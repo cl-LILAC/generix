@@ -208,6 +208,27 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
   (modifiers (sb-alien:unsigned 32))
   (keycode (sb-alien:unsigned 32)))
 
+(sb-alien:define-alien-routine ("hal_inject_pointer_motion" %hal-inject-pointer-motion)
+    sb-alien:void
+  (ctx sb-sys:system-area-pointer)
+  (abs-x sb-alien:single-float)
+  (abs-y sb-alien:single-float))
+
+(sb-alien:define-alien-routine ("hal_inject_pointer_button" %hal-inject-pointer-button)
+    sb-alien:void
+  (ctx sb-sys:system-area-pointer)
+  (button (sb-alien:unsigned 32))
+  (state (sb-alien:unsigned 32))
+  (modifiers (sb-alien:unsigned 32)))
+
+(sb-alien:define-alien-routine ("hal_inject_key" %hal-inject-key)
+    sb-alien:void
+  (ctx sb-sys:system-area-pointer)
+  (keycode (sb-alien:unsigned 32))
+  (keysym (sb-alien:unsigned 32))
+  (modifiers (sb-alien:unsigned 32))
+  (state (sb-alien:unsigned 32)))
+
 ;; Mock helpers (present in libhal_mock.so)
 (sb-alien:define-alien-routine ("hal_mock_inject_surface_map" %hal-mock-inject-surface-map)
     (sb-alien:unsigned 64)
@@ -306,6 +327,8 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
                  event-output-width event-output-height event-output-refresh-mhz
                  event-frame-seq
                  event-key-keycode event-key-keysym event-key-modifiers event-key-state
+                 event-pointer-dx event-pointer-dy event-pointer-abs-x event-pointer-abs-y
+                 event-pointer-button event-pointer-button-state event-pointer-button-modifiers
                  event-surface-map-init-w event-surface-map-init-h
                  event-surface-map-app-id-off event-surface-map-app-id-len
                  event-surface-map-title-off event-surface-map-title-len
@@ -330,6 +353,17 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
 (defun event-key-keysym (sap)         (sb-sys:sap-ref-32 sap 28))
 (defun event-key-modifiers (sap)      (sb-sys:sap-ref-32 sap 32))
 (defun event-key-state (sap)          (sb-sys:sap-ref-32 sap 36))
+
+;; u.pointer_motion at offset 24: dx(24), dy(28), abs_x(32), abs_y(36)
+(defun event-pointer-dx (sap)         (sb-sys:sap-ref-single sap 24))
+(defun event-pointer-dy (sap)         (sb-sys:sap-ref-single sap 28))
+(defun event-pointer-abs-x (sap)      (sb-sys:sap-ref-single sap 32))
+(defun event-pointer-abs-y (sap)      (sb-sys:sap-ref-single sap 36))
+
+;; u.pointer_button at offset 24: button(24), state(28), modifiers(32)
+(defun event-pointer-button (sap)           (sb-sys:sap-ref-32 sap 24))
+(defun event-pointer-button-state (sap)     (sb-sys:sap-ref-32 sap 28))
+(defun event-pointer-button-modifiers (sap) (sb-sys:sap-ref-32 sap 32))
 
 ;; u.surface_map at offset 24: parent(24), kind(32), init_w(36), init_h(40),
 ;; app_id_off(44), app_id_len(48), title_off(52), title_len(56)
@@ -564,3 +598,15 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
 
 (defun hal-mock-get-last-op-count (backend)
   (%hal-mock-get-last-op-count (c-hal-backend-ctx backend)))
+
+;; General synthetic input injection (works on both mock and wlroots backends)
+(defun hal-inject-pointer-motion (backend abs-x abs-y)
+  (%hal-inject-pointer-motion (c-hal-backend-ctx backend)
+                              (float abs-x 1.0f0)
+                              (float abs-y 1.0f0)))
+
+(defun hal-inject-pointer-button (backend button state &optional (modifiers 0))
+  (%hal-inject-pointer-button (c-hal-backend-ctx backend) button state modifiers))
+
+(defun hal-inject-key (backend keycode keysym modifiers state)
+  (%hal-inject-key (c-hal-backend-ctx backend) keycode keysym modifiers state))

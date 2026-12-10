@@ -334,6 +334,41 @@ int hal_capture_rgba(hal_ctx_t *ctx, hal_handle_t output_id,
     return -1;
 }
 
+void hal_inject_pointer_motion(hal_ctx_t *ctx, float abs_x, float abs_y) {
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->producer_lock);
+    hal_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = HAL_EV_POINTER_MOTION;
+    ev.time_ns = monotonic_ns();
+    ev.target = ctx->primary_seat;
+    ev.u.pointer_motion.abs_x = abs_x;
+    ev.u.pointer_motion.abs_y = abs_y;
+    ring_push_event_locked(ctx, &ev);
+    pthread_mutex_unlock(&ctx->producer_lock);
+}
+
+void hal_inject_pointer_button(hal_ctx_t *ctx, uint32_t button, uint32_t state,
+                               uint32_t modifiers) {
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->producer_lock);
+    hal_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = HAL_EV_POINTER_BUTTON;
+    ev.time_ns = monotonic_ns();
+    ev.target = ctx->primary_seat;
+    ev.u.pointer_button.button = button;
+    ev.u.pointer_button.state = state;
+    ev.u.pointer_button.modifiers = modifiers;
+    ring_push_event_locked(ctx, &ev);
+    pthread_mutex_unlock(&ctx->producer_lock);
+}
+
+void hal_inject_key(hal_ctx_t *ctx, uint32_t keycode, uint32_t keysym,
+                    uint32_t modifiers, uint32_t state) {
+    hal_mock_inject_key(ctx, keycode, keysym, modifiers, state);
+}
+
 hal_handle_t hal_mock_inject_surface_map(hal_ctx_t *ctx, const char *app_id,
                                          const char *title, uint32_t w, uint32_t h) {
     if (!ctx) return HAL_HANDLE_NULL;

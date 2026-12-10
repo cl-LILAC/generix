@@ -131,6 +131,13 @@
    #:event-key-keysym
    #:event-key-modifiers
    #:event-key-state
+   #:event-pointer-dx
+   #:event-pointer-dy
+   #:event-pointer-abs-x
+   #:event-pointer-abs-y
+   #:event-pointer-button
+   #:event-pointer-button-state
+   #:event-pointer-button-modifiers
    #:event-surface-map-init-w
    #:event-surface-map-init-h
    #:event-surface-map-app-id-off
@@ -151,7 +158,10 @@
    #:hal-mock-inject-surface-map
    #:hal-mock-inject-key
    #:hal-mock-get-scanout-count
-   #:hal-mock-get-last-op-count))
+   #:hal-mock-get-last-op-count
+   #:hal-inject-pointer-motion
+   #:hal-inject-pointer-button
+   #:hal-inject-key))
 
 (defpackage #:lisp-de.tier1
   (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal)
@@ -181,8 +191,16 @@
    #:engine-list-active-surfaces
    #:engine-overlay-texture
    #:engine-overlay-rect
+   #:engine-highlighted-surface-id
+   #:engine-focused-surface-id
+   #:engine-layout-mode
+   #:engine-pointer-x
+   #:engine-pointer-y
+   #:engine-input-callback
+   #:engine-set-layout-mode
    #:engine-tick
-   #:default-tiled-layout))
+   #:default-tiled-layout
+   #:master-stack-layout))
 
 (defpackage #:lisp-de.overlay
   (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal #:lisp-de.tier1)
@@ -197,7 +215,50 @@
    #:canvas-fill-rect
    #:canvas-stroke-rect
    #:canvas-draw-text
+   #:presentation-box
+   #:presentation-box-x
+   #:presentation-box-y
+   #:presentation-box-w
+   #:presentation-box-h
+   #:presentation-box-object
+   #:presentation-box-ptype
+   #:presentation-box-label
+   #:hud-state
+   #:make-hud-state
+   #:hud-hit-boxes
+   #:hud-hovered-box
+   #:hud-inspected-object
+   #:hud-inspected-type
+   #:hud-last-action
+   #:hud-dirty-p
+   #:hud-hit-test
+   #:hud-handle-pointer-motion
+   #:hud-handle-click
+   #:hud-find-box-for-object
    #:render-genera-hud))
+
+(defpackage #:lisp-de.session
+  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
+        #:lisp-de.tier1 #:lisp-de.overlay)
+  (:export
+   #:*active-session*
+   #:desktop-session
+   #:session-backend
+   #:session-engine
+   #:session-hud
+   #:session-canvas
+   #:session-running-p
+   #:make-desktop-session
+   #:destroy-desktop-session
+   #:session-step
+   #:session-sync-hud
+   #:session-start-repl-server
+   #:run-nested-session
+   #:focus-window
+   #:close-window
+   #:inspect-anything
+   #:switch-layout-mode
+   #:reset-layout-hook))
 
 (defpackage #:lisp-de-user
   (:use #:cl #:lisp-de.protocol)

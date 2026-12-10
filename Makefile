@@ -11,7 +11,7 @@ WAYLAND_PROTOCOLS := $(shell pkg-config --variable=pkgdatadir wayland-protocols 
 WLR_CFLAGS        := $(shell pkg-config --cflags wlroots-0.20 wayland-server xkbcommon pixman-1 libdrm 2>/dev/null) -DWLR_USE_UNSTABLE -I$(BUILD_DIR)
 WLR_LIBS          := $(shell pkg-config --libs wlroots-0.20 wayland-server xkbcommon pixman-1 2>/dev/null)
 
-.PHONY: all mock wlroots test test-wlroots clean
+.PHONY: all mock wlroots test test-wlroots test-slice3 run-nested clean
 
 all: mock wlroots
 
@@ -37,6 +37,12 @@ test: mock
 
 test-wlroots: wlroots
 	sbcl --noinform --non-interactive --load tests/test-wlroots.lisp
+
+test-slice3: wlroots
+	sbcl --noinform --non-interactive --load tests/test-slice3.lisp
+
+run-nested: wlroots
+	sbcl --noinform --load scripts/run-nested.lisp
 
 clean:
 	rm -rf $(BUILD_DIR)

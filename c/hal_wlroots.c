@@ -23,14 +23,17 @@
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/render/wlr_texture.h>
 #include <wlr/types/wlr_compositor.h>
+#include <wlr/types/wlr_cursor.h>
 #include <wlr/types/wlr_data_device.h>
 #include <wlr/types/wlr_input_device.h>
 #include <wlr/types/wlr_keyboard.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_output_layout.h>
+#include <wlr/types/wlr_pointer.h>
 #include <wlr/types/wlr_scene.h>
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_subcompositor.h>
+#include <wlr/types/wlr_xcursor_manager.h>
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/edges.h>
 #include <wlr/util/log.h>
@@ -110,13 +113,17 @@ typedef enum ctrl_kind {
     CTRL_TEXTURE_REFRESH,
     CTRL_FRAME_COMMIT,
     CTRL_CAPTURE_REQUEST,
+    CTRL_INJECT_POINTER_MOTION,
+    CTRL_INJECT_POINTER_BUTTON,
+    CTRL_INJECT_KEY,
     CTRL_STOP
 } ctrl_kind_t;
 
 typedef struct ctrl_msg {
     ctrl_kind_t  kind;
     hal_handle_t handle;
-    uint32_t     a, b, c;
+    uint32_t     a, b, c, d;
+    float        fx, fy;
 } ctrl_msg_t;
 
 /* --------------------------------------------------------------------------
@@ -226,6 +233,8 @@ struct hal_ctx {
     struct wlr_scene_output_layout *scene_layout;
     struct wlr_xdg_shell        *xdg_shell;
     struct wlr_seat             *seat;
+    struct wlr_cursor           *cursor;
+    struct wlr_xcursor_manager  *cursor_mgr;
 
     /* Layered scene trees: bg_rect < layer_bg < layer_surfaces < layer_overlay */
     struct wlr_scene_rect       *bg_rect;
@@ -236,6 +245,10 @@ struct hal_ctx {
     struct wl_listener           new_output;
     struct wl_listener           new_xdg_toplevel;
     struct wl_listener           new_input;
+    struct wl_listener           cursor_motion;
+    struct wl_listener           cursor_motion_absolute;
+    struct wl_listener           cursor_button;
+    struct wl_listener           cursor_axis;
     struct wl_event_source      *ctrl_source;
     struct wl_event_source      *headless_timer;
 
@@ -899,10 +912,75 @@ static void on_keyboard_destroy(struct wl_listener *listener, void *data) {
     free(kb);
 }
 
+static void emit_pointer_motion(hal_ctx_t *ctx, float dx, float dy, float abs_x, float abs_y) {
+    hal_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = HAL_EV_POINTER_MOTION;
+    ev.time_ns = monotonic_ns();
+    ev.target = ctx->primary_seat;
+    ev.u.pointer_motion.dx = dx;
+    ev.u.pointer_motion.dy = dy;
+    ev.u.pointer_motion.abs_x = abs_x;
+    ev.u.pointer_motion.abs_y = abs_y;
+    ring_push_event(ctx, &ev);
+}
+
+static void on_cursor_motion(struct wl_listener *listener, void *data) {
+    hal_ctx_t *ctx = wl_container_of(listener, ctx, cursor_motion);
+    struct wlr_pointer_motion_event *ev = data;
+    wlr_cursor_move(ctx->cursor, &ev->pointer->base, ev->delta_x, ev->delta_y);
+    emit_pointer_motion(ctx, (float)ev->delta_x, (float)ev->delta_y,
+                        (float)ctx->cursor->x, (float)ctx->cursor->y);
+}
+
+static void on_cursor_motion_absolute(struct wl_listener *listener, void *data) {
+    hal_ctx_t *ctx = wl_container_of(listener, ctx, cursor_motion_absolute);
+    struct wlr_pointer_motion_absolute_event *ev = data;
+    double old_x = ctx->cursor->x, old_y = ctx->cursor->y;
+    wlr_cursor_warp_absolute(ctx->cursor, &ev->pointer->base, ev->x, ev->y);
+    emit_pointer_motion(ctx, (float)(ctx->cursor->x - old_x), (float)(ctx->cursor->y - old_y),
+                        (float)ctx->cursor->x, (float)ctx->cursor->y);
+}
+
+static void on_cursor_button(struct wl_listener *listener, void *data) {
+    hal_ctx_t *ctx = wl_container_of(listener, ctx, cursor_button);
+    struct wlr_pointer_button_event *bev = data;
+    struct wlr_keyboard *kb = wlr_seat_get_keyboard(ctx->seat);
+    uint32_t mods = kb ? wlr_keyboard_get_modifiers(kb) : 0u;
+
+    hal_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = HAL_EV_POINTER_BUTTON;
+    ev.time_ns = monotonic_ns();
+    ev.target = ctx->primary_seat;
+    ev.u.pointer_button.button = bev->button;
+    ev.u.pointer_button.state = (bev->state == WL_POINTER_BUTTON_STATE_PRESSED) ? 1u : 0u;
+    ev.u.pointer_button.modifiers = mods;
+    ring_push_event(ctx, &ev);
+}
+
+static void on_cursor_axis(struct wl_listener *listener, void *data) {
+    hal_ctx_t *ctx = wl_container_of(listener, ctx, cursor_axis);
+    struct wlr_pointer_axis_event *aev = data;
+    hal_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = HAL_EV_POINTER_AXIS;
+    ev.time_ns = monotonic_ns();
+    ev.target = ctx->primary_seat;
+    ev.u.pointer_axis.source = (uint32_t)aev->source;
+    ev.u.pointer_axis.discrete = aev->delta_discrete;
+    ev.u.pointer_axis.dx = (aev->orientation == WL_POINTER_AXIS_HORIZONTAL_SCROLL) ? (float)aev->delta : 0.0f;
+    ev.u.pointer_axis.dy = (aev->orientation == WL_POINTER_AXIS_VERTICAL_SCROLL) ? (float)aev->delta : 0.0f;
+    ring_push_event(ctx, &ev);
+}
+
 static void on_new_input(struct wl_listener *listener, void *data) {
     hal_ctx_t *ctx = wl_container_of(listener, ctx, new_input);
     struct wlr_input_device *device = data;
-    if (device->type == WLR_INPUT_DEVICE_KEYBOARD) {
+    if (device->type == WLR_INPUT_DEVICE_POINTER) {
+        wlr_cursor_attach_input_device(ctx->cursor, device);
+        wlr_seat_set_capabilities(ctx->seat, WL_SEAT_CAPABILITY_KEYBOARD | WL_SEAT_CAPABILITY_POINTER);
+    } else if (device->type == WLR_INPUT_DEVICE_KEYBOARD) {
         struct wlr_keyboard *wlr_kb = wlr_keyboard_from_input_device(device);
         struct hal_keyboard *kb = calloc(1, sizeof(*kb));
         if (!kb) return;
@@ -1003,6 +1081,40 @@ static int on_ctrl_readable(int fd, uint32_t mask, void *data) {
                 }
             }
             break;
+        case CTRL_INJECT_POINTER_MOTION:
+            emit_pointer_motion(ctx, 0.0f, 0.0f, msg.fx, msg.fy);
+            break;
+        case CTRL_INJECT_POINTER_BUTTON: {
+            hal_event_t ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.kind = HAL_EV_POINTER_BUTTON;
+            ev.time_ns = monotonic_ns();
+            ev.target = ctx->primary_seat;
+            ev.u.pointer_button.button = msg.a;
+            ev.u.pointer_button.state = msg.b;
+            ev.u.pointer_button.modifiers = msg.c;
+            ring_push_event(ctx, &ev);
+            break;
+        }
+        case CTRL_INJECT_KEY: {
+            hal_event_t ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.time_ns = monotonic_ns();
+            ev.target = ctx->primary_seat;
+            uint32_t em_code = atomic_load_explicit(&ctx->emergency_keycode, memory_order_relaxed);
+            uint32_t em_mods = atomic_load_explicit(&ctx->emergency_mods, memory_order_relaxed);
+            if (msg.d == HAL_KEY_PRESSED && em_code != 0u && msg.a == em_code && msg.c == em_mods) {
+                ev.kind = HAL_EV_EMERGENCY_RESET;
+            } else {
+                ev.kind = HAL_EV_KEY;
+                ev.u.key.keycode = msg.a;
+                ev.u.key.keysym = msg.b;
+                ev.u.key.modifiers = msg.c;
+                ev.u.key.state = msg.d;
+            }
+            ring_push_event(ctx, &ev);
+            break;
+        }
         case CTRL_STOP:
             wl_display_terminate(ctx->wl_display);
             break;
@@ -1100,6 +1212,20 @@ static void *wlr_thread_main(void *arg) {
     wl_signal_add(&ctx->xdg_shell->events.new_toplevel, &ctx->new_xdg_toplevel);
 
     ctx->seat = wlr_seat_create(ctx->wl_display, "seat0");
+    ctx->cursor = wlr_cursor_create();
+    wlr_cursor_attach_output_layout(ctx->cursor, ctx->output_layout);
+    ctx->cursor_mgr = wlr_xcursor_manager_create(NULL, 24);
+    wlr_cursor_set_xcursor(ctx->cursor, ctx->cursor_mgr, "default");
+
+    ctx->cursor_motion.notify = on_cursor_motion;
+    wl_signal_add(&ctx->cursor->events.motion, &ctx->cursor_motion);
+    ctx->cursor_motion_absolute.notify = on_cursor_motion_absolute;
+    wl_signal_add(&ctx->cursor->events.motion_absolute, &ctx->cursor_motion_absolute);
+    ctx->cursor_button.notify = on_cursor_button;
+    wl_signal_add(&ctx->cursor->events.button, &ctx->cursor_button);
+    ctx->cursor_axis.notify = on_cursor_axis;
+    wl_signal_add(&ctx->cursor->events.axis, &ctx->cursor_axis);
+
     ctx->new_input.notify = on_new_input;
     wl_signal_add(&ctx->backend->events.new_input, &ctx->new_input);
 
@@ -1136,6 +1262,10 @@ static void *wlr_thread_main(void *arg) {
     wl_list_remove(&ctx->new_output.link);
     wl_list_remove(&ctx->new_xdg_toplevel.link);
     wl_list_remove(&ctx->new_input.link);
+    wl_list_remove(&ctx->cursor_motion.link);
+    wl_list_remove(&ctx->cursor_motion_absolute.link);
+    wl_list_remove(&ctx->cursor_button.link);
+    wl_list_remove(&ctx->cursor_axis.link);
 
     wl_display_destroy_clients(ctx->wl_display);
     for (uint32_t i = 0; i < MAX_TEXTURES; i++) {
@@ -1144,6 +1274,8 @@ static void *wlr_thread_main(void *arg) {
             ctx->textures[i].wlr_buf = NULL;
         }
     }
+    wlr_xcursor_manager_destroy(ctx->cursor_mgr);
+    wlr_cursor_destroy(ctx->cursor);
     wlr_scene_node_destroy(&ctx->scene->tree.node);
     wlr_allocator_destroy(ctx->allocator);
     wlr_renderer_destroy(ctx->renderer);
@@ -1475,4 +1607,35 @@ int hal_capture_rgba(hal_ctx_t *ctx, hal_handle_t output_id,
     ctx->cap_dst = NULL;
     pthread_mutex_unlock(&ctx->cap_lock);
     return rc;
+}
+
+void hal_inject_pointer_motion(hal_ctx_t *ctx, float abs_x, float abs_y) {
+    if (!ctx) return;
+    ctrl_msg_t msg = { .kind = CTRL_INJECT_POINTER_MOTION, .fx = abs_x, .fy = abs_y };
+    push_ctrl(ctx, msg);
+}
+
+void hal_inject_pointer_button(hal_ctx_t *ctx, uint32_t button, uint32_t state,
+                               uint32_t modifiers) {
+    if (!ctx) return;
+    ctrl_msg_t msg = {
+        .kind = CTRL_INJECT_POINTER_BUTTON,
+        .a = button,
+        .b = state,
+        .c = modifiers,
+    };
+    push_ctrl(ctx, msg);
+}
+
+void hal_inject_key(hal_ctx_t *ctx, uint32_t keycode, uint32_t keysym,
+                    uint32_t modifiers, uint32_t state) {
+    if (!ctx) return;
+    ctrl_msg_t msg = {
+        .kind = CTRL_INJECT_KEY,
+        .a = keycode,
+        .b = keysym,
+        .c = modifiers,
+        .d = state,
+    };
+    push_ctrl(ctx, msg);
 }

@@ -291,6 +291,13 @@ int          hal_capture_rgba(hal_ctx_t *ctx, hal_handle_t output_id,
                               uint8_t *out_rgba, uint32_t max_bytes,
                               uint32_t *out_width, uint32_t *out_height);
 
+/* Synthetic Input Injection (for headless automation & scripted replay; safe on all backends) */
+void         hal_inject_pointer_motion(hal_ctx_t *ctx, float abs_x, float abs_y);
+void         hal_inject_pointer_button(hal_ctx_t *ctx, uint32_t button, uint32_t state,
+                                       uint32_t modifiers);
+void         hal_inject_key(hal_ctx_t *ctx, uint32_t keycode, uint32_t keysym,
+                            uint32_t modifiers, uint32_t state);
+
 /* Mock/Test Injection Helpers (only exported by libhal_mock.so) */
 hal_handle_t hal_mock_inject_surface_map(hal_ctx_t *ctx, const char *app_id,
                                          const char *title, uint32_t w, uint32_t h);
