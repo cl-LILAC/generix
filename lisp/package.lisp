@@ -97,6 +97,8 @@
    #:toggle-probe-mode
    #:launch-docs-window
    #:open-editor
+   #:open-shell
+   #:open-palette
    #:edit-source
    #:spawn-terminal
    #:quit-session))
@@ -484,6 +486,7 @@
    #:pane-divider
    #:pane-pill
    #:pane-pill-row
+   #:pane-record-box
    #:pane-input-box
    #:pane-scroll-list))
 
@@ -550,10 +553,58 @@
    #:editor-toggle-sandbox-mode
    #:editor-poll-sandbox))
 
+(defpackage #:lisp-de.shell
+  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
+        #:lisp-de.tier1 #:lisp-de.canvas #:lisp-de.windows)
+  (:export
+   #:load-pty-library
+   #:source-reference
+   #:make-source-reference
+   #:source-reference-path
+   #:source-reference-line
+   #:source-reference-label
+   #:shell-job
+   #:shell-job-command
+   #:shell-job-pid
+   #:shell-job-cwd
+   #:shell-job-status
+   #:shell-job-exit-code
+   #:lisp-shell
+   #:lisp-shell-app
+   #:shell-app-cwd
+   #:shell-app-input-buffer
+   #:shell-app-lines
+   #:shell-app-jobs
+   #:shell-app-active-job
+   #:shell-app-history
+   #:shell-run-command
+   #:shell-poll-output
+   #:shell-interrupt-job
+   #:*visual-commands*))
+
+(defpackage #:lisp-de.palette
+  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
+        #:lisp-de.tier1 #:lisp-de.canvas #:lisp-de.windows #:lisp-de.editor)
+  (:export
+   #:palette-item
+   #:palette-item-kind
+   #:palette-item-label
+   #:palette-item-detail
+   #:palette-item-object
+   #:palette-item-action-fn
+   #:command-palette
+   #:command-palette-app
+   #:palette-query
+   #:palette-results
+   #:palette-selected-index
+   #:palette-refresh-candidates
+   #:palette-execute-selected))
+
 (defpackage #:lisp-de.session
   (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
         #:lisp-de.tier1 #:lisp-de.worker #:lisp-de.canvas
-        #:lisp-de.overlay #:lisp-de.windows #:lisp-de.apps #:lisp-de.editor)
+        #:lisp-de.overlay #:lisp-de.windows #:lisp-de.apps
+        #:lisp-de.editor #:lisp-de.shell #:lisp-de.palette)
   (:export
    #:*active-session*
    #:*global-keymap*
@@ -567,6 +618,8 @@
    #:session-listener-win
    #:session-inspector-win
    #:session-editor-win
+   #:session-shell-win
+   #:session-palette-win
    #:session-workspace-mode
    #:session-running-p
    #:make-desktop-session
@@ -595,6 +648,8 @@
    #:toggle-probe-mode
    #:launch-docs-window
    #:open-editor
+   #:open-shell
+   #:open-palette
    #:edit-source
    #:spawn-terminal
    #:quit-session))

@@ -17,4 +17,6 @@
      (:file "windows")
      (:file "apps")
      (:file "editor")
+     (:file "shell")
+     (:file "palette")
      (:file "session")))))

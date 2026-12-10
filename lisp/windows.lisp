@@ -210,6 +210,10 @@
                                :label label :action-fn action-fn)
         (pane-ctx-boxes pane)))
 
+(defun pane-record-box (pane lx ly bw bh obj ptype label &optional action-fn)
+  "Public helper for custom native pane rows to register a clickable presentation hit-box."
+  (%pane-record-box pane lx ly bw bh obj ptype label action-fn))
+
 (defun pane-header (pane title &key badge (bg-rgba #x171F30FF) (accent-rgba #x7DCFFFFF))
   "Draw a crisp Genera-style window titlebar with optional right badge and close [x] pill."
   (let* ((c (pane-ctx-canvas pane))

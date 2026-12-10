@@ -1,0 +1,335 @@
+(in-package #:lisp-de.palette)
+
+;;; ---------------------------------------------------------------------------
+;;; 1. Palette Candidate Model & Fuzzy Matcher
+;;; ---------------------------------------------------------------------------
+
+(defstruct palette-item
+  (kind :cmd :type symbol) ;; :cmd | :app | :win | :buf | :file | :proto | :setting | :keymap
+  (label "" :type simple-string)
+  (detail "" :type simple-string)
+  (object nil)
+  (action-fn nil))
+
+(defun %fuzzy-score (query text)
+  "Return an integer score if QUERY matches TEXT (prefix > substring > subsequence), or NIL."
+  (let ((qlen (length query))
+        (tlen (length text)))
+    (cond
+      ((zerop qlen) 100)
+      ((> qlen tlen) nil)
+      (t
+       (let ((ql (string-downcase query))
+             (tl (string-downcase text)))
+         (cond
+           ((string= ql tl) 1000)
+           ((and (<= qlen tlen) (string= ql (subseq tl 0 qlen))) 800)
+           ((search ql tl) (- 600 (search ql tl)))
+           (t
+            ;; Ordered subsequence match
+            (let ((qi 0) (score 200) (last-hit -1))
+              (loop for ti from 0 below tlen
+                    while (< qi qlen) do
+                      (when (char= (char tl ti) (char ql qi))
+                        (when (= ti (1+ last-hit)) (incf score 15))
+                        (setf last-hit ti)
+                        (incf qi)))
+              (when (= qi qlen) score)))))))))
+
+(defun %collect-project-files ()
+  "Collect source files under the :lisp-de repository root for instant fuzzy file opening."
+  (let ((root (ignore-errors (asdf:system-source-directory :lisp-de)))
+        (files '()))
+    (when root
+      (dolist (pat '("lisp/*.lisp" "c/*.c" "c/*.h" "tests/*.lisp" "docs/*.md" "scripts/*"
+                     "Makefile" "README.md" "lisp-de.asd"))
+        (dolist (p (ignore-errors (directory (merge-pathnames pat root))))
+          (unless (uiop:directory-pathname-p p)
+            (let* ((full (namestring p))
+                   (rstr (namestring root))
+                   (rel (if (and (>= (length full) (length rstr))
+                                 (string= rstr (subseq full 0 (length rstr))))
+                            (subseq full (length rstr))
+                            (file-namestring p))))
+              (push (cons rel p) files))))))
+    (sort files #'string< :key #'car)))
+
+;;; ---------------------------------------------------------------------------
+;;; 2. Floating Command / File / Symbol / Buffer Palette Application
+;;; ---------------------------------------------------------------------------
+
+(defclass command-palette-app ()
+  ((query          :initform ""  :accessor palette-query)
+   (all-items      :initform nil :accessor %palette-all-items)
+   (results        :initform nil :accessor palette-results)
+   (selected-index :initform 0   :accessor palette-selected-index)
+   (on-close       :initarg :on-close :initform nil :accessor %palette-on-close))
+  (:documentation "Floating fuzzy Command, File, Window, Buffer, and Discovery Palette (Super+p / M-x)."))
+
+(defmethod app-title ((app command-palette-app))
+  (declare (ignore app))
+  "Command Palette")
+
+(defun %refilter-palette (app)
+  (let* ((raw (string-trim '(#\Space) (palette-query app)))
+         (prefix (when (> (length raw) 0) (char raw 0)))
+         (filter-kinds (case prefix
+                         (#\> '(:cmd :app))
+                         (#\@ '(:file))
+                         (#\# '(:win :buf))
+                         (#\? '(:proto :setting :keymap))
+                         (otherwise nil)))
+         (q (if filter-kinds (string-trim '(#\Space) (subseq raw 1)) raw))
+         (scored '()))
+    (dolist (it (%palette-all-items app))
+      (when (or (null filter-kinds) (member (palette-item-kind it) filter-kinds))
+        (let* ((s1 (%fuzzy-score q (palette-item-label it)))
+               (s2 (%fuzzy-score q (palette-item-detail it)))
+               (best (cond ((and s1 s2) (max s1 (truncate s2 2)))
+                           (s1 s1)
+                           (s2 (truncate s2 2))
+                           (t nil))))
+          (when best
+            (push (cons best it) scored)))))
+    (setf scored (sort scored #'> :key #'car)
+          (palette-results app) (mapcar #'cdr scored)
+          (palette-selected-index app) 0)))
+
+(defun palette-refresh-candidates (app engine &optional editor-app)
+  "Populate live candidates across commands, apps, windows, buffers, files, and registries."
+  (let ((items '()))
+    ;; 1) Live Commands
+    (dolist (cd (list-commands))
+      (let ((cname (command-name cd)))
+        (push (make-palette-item
+               :kind :cmd
+               :label (string-downcase (symbol-name cname))
+               :detail (format nil "~@[ (~A)~] ~A"
+                               (command-keybinding-hint cd)
+                               (command-documentation cd))
+               :object cd
+               :action-fn (lambda () (invoke-command cname nil)))
+              items)))
+    ;; 2) Native Applications
+    (dolist (ad (list-applications))
+      (let ((aname (application-name ad)))
+        (unless (eq aname 'command-palette)
+          (push (make-palette-item
+                 :kind :app
+                 :label (format nil "launch ~A" (string-downcase (symbol-name aname)))
+                 :detail (application-title ad)
+                 :object ad
+                 :action-fn (lambda ()
+                              (case aname
+                                (lisp-editor (invoke-command 'open-editor nil))
+                                (lisp-shell  (invoke-command 'open-shell nil))
+                                (document-examiner (invoke-command 'launch-docs-window nil))
+                                (otherwise (launch-application aname engine)))))
+                items))))
+    ;; 3) Active Windows across all Activities
+    (dolist (surf (engine-list-all-active-surfaces engine))
+      (unless (string= (surface-entry-app-id surf) "command-palette")
+        (let ((s surf))
+          (push (make-palette-item
+                 :kind :win
+                 :label (surface-entry-title s)
+                 :detail (format nil "[~S] ~A~A"
+                                 (surface-entry-activity s)
+                                 (surface-entry-kind s)
+                                 (if (surface-entry-floating-p s) " FLOAT" ""))
+                 :object s
+                 :action-fn (lambda ()
+                              (unless (eq (surface-entry-activity s) (engine-active-activity engine))
+                                (invoke-command 'switch-activity (surface-entry-activity s)))
+                              (invoke-command 'focus-window s)))
+                items))))
+    ;; 4) Open Editor Buffers
+    (when editor-app
+      (dolist (buf (editor-buffers editor-app))
+        (let ((b buf))
+          (push (make-palette-item
+                 :kind :buf
+                 :label (format nil "buffer ~A" (buffer-name b))
+                 :detail (format nil "~A (~S)" (buffer-package-name b) (buffer-sandbox-mode b))
+                 :object b
+                 :action-fn (lambda ()
+                              (invoke-command 'open-editor nil)
+                              (setf (editor-current-buffer editor-app) b)))
+                items))))
+    ;; 5) Project Files
+    (dolist (pair (%collect-project-files))
+      (let ((rel (car pair))
+            (path (cdr pair)))
+        (push (make-palette-item
+               :kind :file
+               :label rel
+               :detail "Open in Lisp Editor"
+               :object path
+               :action-fn (lambda () (invoke-command 'edit-source path)))
+              items)))
+    ;; 6) Protocols, Settings & Keymaps
+    (dolist (p (list-protocols))
+      (let ((pr p))
+        (push (make-palette-item
+               :kind :proto
+               :label (format nil "protocol ~A" (string-downcase (symbol-name (protocol-name pr))))
+               :detail (format nil "~D generics" (length (protocol-operations pr)))
+               :object pr
+               :action-fn (lambda () (invoke-command 'inspect-anything pr)))
+              items)))
+    (dolist (s (list-settings))
+      (let ((sd s))
+        (push (make-palette-item
+               :kind :setting
+               :label (format nil "setting ~S" (setting-name sd))
+               :detail (format nil "= ~S" (setting-value (setting-name sd)))
+               :object sd
+               :action-fn (lambda () (invoke-command 'inspect-anything sd)))
+              items)))
+    (dolist (km (list-keymaps))
+      (let ((k km))
+        (push (make-palette-item
+               :kind :keymap
+               :label (format nil "keymap ~S" (keymap-name k))
+               :detail (format nil "~D bindings" (hash-table-count (keymap-bindings k)))
+               :object k
+               :action-fn (lambda () (invoke-command 'inspect-anything k)))
+              items)))
+    (setf (%palette-all-items app) (nreverse items)
+          (palette-query app) ""
+          (palette-selected-index app) 0)
+    (%refilter-palette app)
+    (length (palette-results app))))
+
+(defun palette-execute-selected (app win eng)
+  "Execute the currently highlighted palette candidate and close the floating palette."
+  (declare (ignore eng))
+  (let* ((res (palette-results app))
+         (idx (palette-selected-index app))
+         (chosen (and res (< idx (length res)) (nth idx res))))
+    ;; Close palette first so focus/layout changes apply cleanly to target
+    (invoke-command 'close-window (window-entry win))
+    (when (and chosen (functionp (palette-item-action-fn chosen)))
+      (funcall (palette-item-action-fn chosen)))
+    chosen))
+
+;;; ---------------------------------------------------------------------------
+;;; 3. APPLICATION-PROTOCOL Methods (Render, Key, Click, Scroll)
+;;; ---------------------------------------------------------------------------
+
+(defun %kind-badge (kind)
+  (case kind
+    (:cmd     (values "[CMD]"    #xE0AF68FF))
+    (:app     (values "[APP]"    #xBB9AF7FF))
+    (:win     (values "[WIN]"    #x7DCFFFFF))
+    (:buf     (values "[BUF]"    #x7AA2F7FF))
+    (:file    (values "[FILE]"   #x9ECE6AFF))
+    (:proto   (values "[PROTO]"  #x7AA2F7FF))
+    (:setting (values "[SET]"    #x7DCFFFFF))
+    (:keymap  (values "[KEYMAP]" #xBB9AF7FF))
+    (otherwise (values "[ITEM]"  #x9AA5CEFF))))
+
+(defmethod app-handle-scroll ((app command-palette-app) win eng dx dy discrete)
+  (declare (ignore eng dx))
+  (let ((delta (cond ((/= discrete 0) discrete)
+                     ((> dy 0.0f0) 1)
+                     ((< dy 0.0f0) -1)
+                     (t 0)))
+        (n (length (palette-results app))))
+    (when (and (> n 0) (/= delta 0))
+      (setf (palette-selected-index app)
+            (max 0 (min (1- n) (+ (palette-selected-index app) delta)))
+            (native-window-dirty-p win) t)
+      t)))
+
+(defmethod app-handle-click ((app command-palette-app) win eng box)
+  (let ((idx (position (presentation-box-object box) (palette-results app))))
+    (when idx
+      (setf (palette-selected-index app) idx)
+      (palette-execute-selected app win eng))))
+
+(defmethod app-handle-key ((app command-palette-app) win eng kc ks mods st)
+  (declare (ignore kc))
+  (when (= st +hal-key-pressed+)
+    (let ((ctrl-p (logtest mods #x04))
+          (n (length (palette-results app))))
+      (cond
+        ((= ks #xFF1B) ;; Escape -> close palette
+         (backend-set-input-grab (engine-backend eng) +hal-grab-none+)
+         (invoke-command 'close-window (window-entry win))
+         t)
+        ((= ks #xFF0D) ;; Return -> execute selected
+         (palette-execute-selected app win eng)
+         t)
+        ((or (= ks #xFF54) (and ctrl-p (or (= ks #x6E) (= ks #x6A)))) ;; Down / C-n / C-j
+         (when (> n 0)
+           (setf (palette-selected-index app) (mod (1+ (palette-selected-index app)) n)))
+         t)
+        ((or (= ks #xFF52) (and ctrl-p (or (= ks #x70) (= ks #x6B)))) ;; Up / C-p / C-k
+         (when (> n 0)
+           (setf (palette-selected-index app) (mod (1- (palette-selected-index app)) n)))
+         t)
+        ((= ks #xFF08) ;; BackSpace
+         (let ((q (palette-query app)))
+           (when (> (length q) 0)
+             (setf (palette-query app) (subseq q 0 (1- (length q))))
+             (%refilter-palette app)))
+         t)
+        ((and (>= ks #x20) (<= ks #x7E) (not ctrl-p))
+         (setf (palette-query app)
+               (concatenate 'string (palette-query app) (string (code-char ks))))
+         (%refilter-palette app)
+         t)
+        (t nil)))))
+
+(defmethod app-render ((app command-palette-app) pane)
+  (let* ((c (pane-ctx-canvas pane))
+         (w (pane-ctx-width pane))
+         (h (pane-ctx-height pane))
+         (res (palette-results app))
+         (sel (palette-selected-index app))
+         (n (length res)))
+    (pane-header pane "Command & File Palette"
+                 :badge (format nil "~D MATCH" n)
+                 :accent-rgba #xE0AF68FF)
+    ;; Search input box
+    (pane-input-box pane "M-x / >cmd @file #win ?doc: " (palette-query app)
+                    :focused-p t)
+    ;; Filtered candidates list
+    (let* ((y0 (pane-ctx-cursor-y pane))
+           (row-h 24)
+           (vis (max 1 (truncate (- h y0 22) row-h)))
+           (scroll (max 0 (min (max 0 (- n vis)) (- sel (truncate vis 2))))))
+      (if (null res)
+          (pane-text-line pane "No matching commands, files, windows, or symbols." :color #x7A849EFF)
+          (dotimes (r (min vis (- n scroll)))
+            (let* ((idx (+ scroll r))
+                   (it (nth idx res))
+                   (ry (+ y0 (* r row-h)))
+                   (sel-p (= idx sel)))
+              (multiple-value-bind (badge bcol) (%kind-badge (palette-item-kind it))
+                (canvas-fill-rect c 8 ry (- w 16) (- row-h 2)
+                                  (if sel-p #x243452FF #x131926FF))
+                (when sel-p
+                  (canvas-stroke-rect c 8 ry (- w 16) (- row-h 2) 1 #x7DCFFFFF))
+                (canvas-draw-text c badge 14 (+ ry 4) bcol :scale 1)
+                (let* ((lx 78)
+                       (lbl (truncate-text (palette-item-label it) 30))
+                       (dx (+ lx (measure-text lbl :scale 1) 12)))
+                  (canvas-draw-text c lbl lx (+ ry 4)
+                                    (if sel-p #xFFFFFFFF #xE0E8FFFF) :scale 1)
+                  (when (< dx (- w 24))
+                    (canvas-draw-text c (truncate-text (palette-item-detail it)
+                                                       (max 4 (truncate (- w dx 14) 7)))
+                                      dx (+ ry 4) #x9AA5CEFF :scale 1)))
+                (pane-record-box pane 8 ry (- w 16) (- row-h 2)
+                                 it 'presentation-object (palette-item-label it)))))))
+    ;; Footer hint
+    (canvas-fill-rect c 0 (- h 20) w 20 #x101521FF)
+    (canvas-draw-text c "Enter: run | Up/Down/C-n/C-p: move | Esc: close | > cmd  @ file  # win  ? docs"
+                      10 (- h 16) #x7A849EFF :scale 1)))
+
+(define-application command-palette
+    (:title "Command Palette" :default-activity :dev)
+  "Floating fuzzy launcher for commands, apps, files, windows, buffers, and live desktop registries."
+  (make-instance 'command-palette-app))

@@ -6,6 +6,7 @@ BUILD_DIR   := build
 MOCK_SO     := $(BUILD_DIR)/libhal_mock.so
 WLROOTS_SO  := $(BUILD_DIR)/libhal_wlroots.so
 FONT_SO     := $(BUILD_DIR)/liblispde_font.so
+PTY_SO      := $(BUILD_DIR)/liblispde_pty.so
 XDG_HDR     := $(BUILD_DIR)/xdg-shell-protocol.h
 
 WAYLAND_PROTOCOLS := $(shell pkg-config --variable=pkgdatadir wayland-protocols 2>/dev/null)
@@ -14,9 +15,9 @@ WLR_LIBS          := $(shell pkg-config --libs wlroots-0.20 wayland-server xkbco
 FT_CFLAGS         := $(shell pkg-config --cflags freetype2 2>/dev/null)
 FT_LIBS           := $(shell pkg-config --libs freetype2 2>/dev/null)
 
-.PHONY: all mock wlroots font test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-all run-nested run-standalone clean
+.PHONY: all mock wlroots font pty test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-all run-nested run-standalone clean
 
-all: mock wlroots font
+all: mock wlroots font pty
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -39,6 +40,11 @@ font: $(FONT_SO)
 
 $(FONT_SO): c/font_ft.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(FT_CFLAGS) $(LDFLAGS) -o $@ c/font_ft.c $(FT_LIBS)
+
+pty: $(PTY_SO)
+
+$(PTY_SO): c/pty_helper.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ c/pty_helper.c -lutil
 
 test: mock
 	sbcl --noinform --non-interactive --load tests/run-tests.lisp
@@ -64,7 +70,10 @@ test-floating: wlroots font
 test-editor: wlroots font
 	sbcl --noinform --non-interactive --load tests/test-editor.lisp
 
-test-all: test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor
+test-shell-palette: wlroots font pty
+	sbcl --noinform --non-interactive --load tests/test-shell-palette.lisp
+
+test-all: test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette
 
 run-nested: wlroots font
 	sbcl --noinform --load scripts/run-nested.lisp

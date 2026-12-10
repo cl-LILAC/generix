@@ -27,6 +27,8 @@
    (listener-win       :initarg :listener-win       :initform nil :accessor session-listener-win)
    (inspector-win      :initarg :inspector-win      :initform nil :accessor session-inspector-win)
    (editor-win         :initarg :editor-win         :initform nil :accessor session-editor-win)
+   (shell-win          :initarg :shell-win          :initform nil :accessor session-shell-win)
+   (palette-win        :initarg :palette-win        :initform nil :accessor session-palette-win)
    (prev-layout-mode   :initarg :prev-layout-mode   :initform :master-stack :accessor session-prev-layout-mode)
    ;; Floating window interactive drag/resize state
    (drag-mode          :initform nil :accessor %session-drag-mode)
@@ -327,6 +329,9 @@
                      (when asd-dir
                        (editor-open-file eapp (merge-pathnames "lisp/tier1.lisp" asd-dir)
                                          :symbol-name "default-tiled-layout"))))))
+            ((typep target 'source-reference)
+             (editor-open-file eapp (source-reference-path target)
+                               :line (source-reference-line target)))
             ((symbolp target)
              (editor-jump-to-symbol eapp target))
             ((or (pathnamep target) (stringp target))
@@ -334,12 +339,64 @@
           (%mark-all-native-dirty *active-session*)
           ew)))))
 
+(define-command open-shell ((obj presentation-object))
+    (:keybinding "Super-t")
+  "Open or focus the Genera Presentation Shell (PTY + SGR colors + clickable file:line links)."
+  (declare (ignore obj))
+  (when (and *active-session* (eq (session-workspace-mode *active-session*) :workspace))
+    (let* ((session *active-session*)
+           (eng (session-engine session))
+           (sw (session-shell-win session)))
+      (unless (and sw (surface-entry-active-p (window-entry sw)))
+        (setf sw (launch-application 'lisp-shell eng)
+              (session-shell-win session) sw)
+        (push sw (session-native-windows session)))
+      (let ((entry (window-entry sw)))
+        (unless (eq (surface-entry-activity entry) (engine-active-activity eng))
+          (engine-set-activity eng (surface-entry-activity entry)))
+        (setf (engine-focused-surface-id eng) (surface-entry-id entry))
+        (when (surface-entry-floating-p entry)
+          (engine-raise-window eng (surface-entry-id entry)))
+        (backend-set-input-grab (engine-backend eng) +hal-grab-keyboard+))
+      (%mark-all-native-dirty session)
+      sw)))
+
+(define-command open-palette ((obj presentation-object))
+    (:keybinding "Super-p / Alt-x")
+  "Open the centered floating fuzzy Command, File, Window, Buffer, and Discovery Palette."
+  (declare (ignore obj))
+  (when (and *active-session* (eq (session-workspace-mode *active-session*) :workspace))
+    (let* ((session *active-session*)
+           (eng (session-engine session))
+           (pw (session-palette-win session)))
+      (unless (and pw (surface-entry-active-p (window-entry pw)))
+        (setf pw (launch-application 'command-palette eng)
+              (session-palette-win session) pw)
+        (push pw (session-native-windows session)))
+      (let* ((entry (window-entry pw))
+             (out-w (engine-output-width eng))
+             (out-h (engine-output-height eng))
+             (fw (min 720 (max 480 (truncate (* out-w 54) 100))))
+             (fh (min 440 (max 280 (truncate (* out-h 58) 100))))
+             (fx (max 16 (truncate (- out-w fw) 2)))
+             (fy (max 52 (truncate (- out-h fh) 4)))
+             (eapp (and (session-editor-win session)
+                        (surface-entry-active-p (window-entry (session-editor-win session)))
+                        (native-window-app (session-editor-win session)))))
+        (setf (surface-entry-activity entry) (engine-active-activity eng))
+        (engine-set-floating eng (surface-entry-id entry) t :x fx :y fy :width fw :height fh)
+        (engine-raise-window eng (surface-entry-id entry))
+        (palette-refresh-candidates (native-window-app pw) eng eapp)
+        (setf (engine-focused-surface-id eng) (surface-entry-id entry))
+        (backend-set-input-grab (engine-backend eng) +hal-grab-keyboard+))
+      (%mark-all-native-dirty session)
+      pw)))
+
 (define-command spawn-terminal ((obj presentation-object))
     (:keybinding "Super-Return")
-  "Spawn a native Wayland Alacritty terminal inside the active session."
-  (declare (ignore obj))
+  "Spawn a native Wayland Alacritty terminal (optionally running command string OBJ)."
   (when *active-session*
-    (%spawn-terminal *active-session*)))
+    (%spawn-terminal *active-session* (when (stringp obj) obj))))
 
 (define-command quit-session ((obj presentation-object))
     (:keybinding "Super-Escape")
@@ -440,14 +497,16 @@ presentation pills into scrollback."
         (return-from %hit-test-boxes b)))
     nil))
 
-(defun %spawn-terminal (session)
+(defun %spawn-terminal (session &optional cmd-str)
   (ignore-errors
     (sb-ext:run-program
      "/usr/bin/env"
-     (list "-u" "DISPLAY"
-           (format nil "WAYLAND_DISPLAY=~A" (session-display-name session))
-           "WINIT_UNIX_BACKEND=wayland"
-           "alacritty")
+     (append (list "-u" "DISPLAY"
+                   (format nil "WAYLAND_DISPLAY=~A" (session-display-name session))
+                   "WINIT_UNIX_BACKEND=wayland"
+                   "alacritty")
+             (when (and (stringp cmd-str) (> (length cmd-str) 0))
+               (list "-e" "/bin/sh" "-c" cmd-str)))
      :wait nil :output nil :error nil)))
 
 (defparameter *global-keymap*
@@ -470,7 +529,10 @@ presentation pills into scrollback."
     (#x40 #x32   switch-activity :web)
     (#x40 #x33   switch-activity :kernel)
     (#x40 #x64   launch-docs-window nil)
-    (#x40 #x65   open-editor nil)))
+    (#x40 #x65   open-editor nil)
+    (#x40 #x74   open-shell nil)
+    (#x40 #x70   open-palette nil)
+    (#x08 #x78   open-palette nil)))
 
 (defun %handle-global-chord (session keysym mods)
   "Dispatch a key chord through *GLOBAL-KEYMAP*. Returns T if consumed."
@@ -622,7 +684,9 @@ presentation pills into scrollback."
                                                    (null box)
                                                    (< (- (truncate b) (surface-entry-y surf)) 28))))
                           (setf (engine-focused-surface-id eng) (surface-entry-id surf))
-                          (when (typep (native-window-app nw) 'lisp-editor-app)
+                          (when (or (typep (native-window-app nw) 'lisp-editor-app)
+                                    (typep (native-window-app nw) 'lisp-shell-app)
+                                    (typep (native-window-app nw) 'command-palette-app))
                             (backend-set-input-grab (engine-backend eng) +hal-grab-keyboard+))
                           (if in-titlebar-p
                               (%begin-window-drag session surf :move a b)
@@ -691,12 +755,18 @@ presentation pills into scrollback."
 ;;; ---------------------------------------------------------------------------
 
 (defun %poll-editor-sandboxes (session)
-  "Poll active native Lisp Editor sandbox workers before general Listener worker polling."
+  "Poll active native Lisp Editor sandbox workers and Lisp Shell PTYs."
   (dolist (nw (session-native-windows session))
-    (when (typep (native-window-app nw) 'lisp-editor-app)
-      (when (editor-poll-sandbox (native-window-app nw))
-        (setf (native-window-dirty-p nw) t)
-        (%mark-all-native-dirty session)))))
+    (let ((app (native-window-app nw)))
+      (cond
+        ((typep app 'lisp-editor-app)
+         (when (editor-poll-sandbox app)
+           (setf (native-window-dirty-p nw) t)
+           (%mark-all-native-dirty session)))
+        ((typep app 'lisp-shell-app)
+         (when (shell-poll-output app)
+           (setf (native-window-dirty-p nw) t)
+           (%mark-all-native-dirty session)))))))
 
 (defun %poll-workers (session)
   (%poll-editor-sandboxes session)
@@ -929,6 +999,8 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
     (dolist (wk (list-workers))
       (ignore-errors (destroy-worker wk)))
     (dolist (nw (session-native-windows session))
+      (when (typep (native-window-app nw) 'lisp-shell-app)
+        (ignore-errors (shell-interrupt-job (native-window-app nw))))
       (ignore-errors (destroy-native-lisp-window nw (session-engine session))))
     (setf (session-native-windows session) nil)
     (when (session-repl-socket session)
