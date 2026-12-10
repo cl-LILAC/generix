@@ -11,5 +11,6 @@
      (:file "isolation")
      (:file "hal-abi")
      (:file "tier1")
+     (:file "worker")
      (:file "overlay")
      (:file "session")))))

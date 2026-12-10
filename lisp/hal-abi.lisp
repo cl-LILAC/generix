@@ -45,6 +45,11 @@
 (defconstant +hal-op-glyph-run+       6)
 (defconstant +hal-op-foreign-surface+ 7)
 
+;; Input routing grab flags
+(defconstant +hal-grab-none+     0)
+(defconstant +hal-grab-keyboard+ 1)
+(defconstant +hal-grab-pointer+  2)
+
 ;;; ---------------------------------------------------------------------------
 ;;; Formal Display Backend Protocol (Shared seam for wlroots & future kernel)
 ;;; ---------------------------------------------------------------------------
@@ -81,7 +86,9 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
   (:generic backend-capture-rgba (backend output-id)
    "Capture the latest composited frame as (VALUES OCTETS WIDTH HEIGHT), or NIL on failure.")
   (:generic backend-set-emergency-chord (backend modifiers keycode)
-   "Configure the Tier 0 hardware emergency reset key chord."))
+   "Configure the Tier 0 hardware emergency reset key chord.")
+  (:generic backend-set-input-grab (backend grab-flags)
+   "Control whether Tier 0 forwards keyboard/pointer to Wayland clients or keeps them in Lisp."))
 
 ;;; ---------------------------------------------------------------------------
 ;;; SBCL Native FFI (sb-alien) to c/hal.h
@@ -207,6 +214,11 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
   (ctx sb-sys:system-area-pointer)
   (modifiers (sb-alien:unsigned 32))
   (keycode (sb-alien:unsigned 32)))
+
+(sb-alien:define-alien-routine ("hal_set_input_grab" %hal-set-input-grab)
+    sb-alien:void
+  (ctx sb-sys:system-area-pointer)
+  (grab-flags (sb-alien:unsigned 32)))
 
 (sb-alien:define-alien-routine ("hal_inject_pointer_motion" %hal-inject-pointer-motion)
     sb-alien:void
@@ -585,6 +597,9 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
 
 (defmethod backend-set-emergency-chord ((backend c-hal-backend) modifiers keycode)
   (%hal-set-emergency-chord (c-hal-backend-ctx backend) modifiers keycode))
+
+(defmethod backend-set-input-grab ((backend c-hal-backend) grab-flags)
+  (%hal-set-input-grab (c-hal-backend-ctx backend) grab-flags))
 
 ;; Mock test helpers
 (defun hal-mock-inject-surface-map (backend app-id title w h)

@@ -4,6 +4,8 @@
 
 (defstruct surface-entry
   (id 0 :type (unsigned-byte 64))
+  (x 0 :type fixnum)
+  (y 0 :type fixnum)
   (width 0 :type (unsigned-byte 32))
   (height 0 :type (unsigned-byte 32))
   (active-p nil :type boolean)
@@ -31,6 +33,7 @@
   (highlighted-surface-id 0 :type (unsigned-byte 64))
   (focused-surface-id 0 :type (unsigned-byte 64))
   (layout-mode :tiled :type symbol)
+  (window-gap 12.0f0 :type single-float)
   (pointer-x 0.0f0 :type single-float)
   (pointer-y 0.0f0 :type single-float)
   (input-callback nil))
@@ -84,7 +87,7 @@ and writes flat draw ops directly to FBUF-SAP with zero GC-heap consing."
     (frame-buffer-emit-clear fbuf-sap off-ops #x11151EFF)
     (when (> active-n 0)
       (let* ((rects (make-array (* active-n 4) :element-type 'single-float))
-             (gap 12.0f0)
+             (gap (engine-window-gap engine))
              (tile-w (/ (- out-w (* gap (float (1+ active-n) 1.0f0)))
                         (float active-n 1.0f0)))
              (tile-h (- work-h (* 2.0f0 gap)))
@@ -146,7 +149,7 @@ Hot-swappable at runtime into ENGINE-LAYOUT-HOOK with zero GC-heap consing."
     (frame-buffer-emit-clear fbuf-sap off-ops #x12101EFF)
     (when (> active-n 0)
       (let* ((rects (make-array (* active-n 4) :element-type 'single-float))
-             (gap 12.0f0)
+             (gap (engine-window-gap engine))
              (inner-w (- out-w (* 2.0f0 gap)))
              (inner-h (- work-h (* 2.0f0 gap)))
              (master-w (if (= active-n 1) inner-w (* (- inner-w gap) 0.62f0)))
@@ -230,6 +233,19 @@ Hot-swappable at runtime into ENGINE-LAYOUT-HOOK with zero GC-heap consing."
         when (surface-entry-active-p entry)
           collect entry))
 
+(defun engine-surface-at-point (engine sx sy)
+  "Return the active SURFACE-ENTRY covering screen coordinates (SX, SY), or NIL."
+  (let ((ix (truncate sx))
+        (iy (truncate sy)))
+    (loop for i below (engine-surface-count engine)
+          for entry = (svref (engine-surfaces engine) i)
+          when (and (surface-entry-active-p entry)
+                    (>= ix (surface-entry-x entry))
+                    (< ix (+ (surface-entry-x entry) (surface-entry-width entry)))
+                    (>= iy (surface-entry-y entry))
+                    (< iy (+ (surface-entry-y entry) (surface-entry-height entry))))
+            do (return entry))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Event Processing & Zero-Cons Arena Frame Tick
 ;;; ---------------------------------------------------------------------------
@@ -254,18 +270,22 @@ Hot-swappable at runtime into ENGINE-LAYOUT-HOOK with zero GC-heap consing."
          (active (engine-list-active-surfaces engine))
          (n (length active)))
     (when (> n 0)
-      (let* ((gap 12)
+      (let* ((gap (truncate (engine-window-gap engine)))
              (inner-w (- out-w (* 2 gap)))
              (inner-h (- work-h (* 2 gap))))
         (ecase (engine-layout-mode engine)
           (:tiled
            (let ((tile-w (max 64 (truncate (- out-w (* gap (1+ n))) n)))
                  (tile-h (max 64 inner-h)))
-             (dolist (entry active)
-               (setf (surface-entry-width entry) tile-w
-                     (surface-entry-height entry) tile-h)
-               (backend-configure-surface backend (surface-entry-id entry)
-                                          tile-w tile-h 1))))
+             (loop for entry in active
+                   for idx from 0 do
+                     (let ((tx (+ gap (* idx (+ tile-w gap)))))
+                       (setf (surface-entry-x entry) tx
+                             (surface-entry-y entry) gap
+                             (surface-entry-width entry) tile-w
+                             (surface-entry-height entry) tile-h)
+                       (backend-configure-surface backend (surface-entry-id entry)
+                                                  tile-w tile-h 1)))))
           (:master-stack
            (let* ((master-w (if (= n 1) inner-w (truncate (* (- inner-w gap) 0.62))))
                   (stack-w (if (= n 1) 0 (max 64 (- inner-w master-w gap))))
@@ -275,12 +295,22 @@ Hot-swappable at runtime into ENGINE-LAYOUT-HOOK with zero GC-heap consing."
                                (max 64 (truncate (- inner-h (* gap (1- stack-n))) stack-n)))))
              (loop for entry in active
                    for idx from 0 do
-                     (let ((w (if (= idx 0) master-w stack-w))
+                     (let ((tx (if (= idx 0) gap (+ gap master-w gap)))
+                           (ty (if (= idx 0) gap (+ gap (* (1- idx) (+ stack-h gap)))))
+                           (w (if (= idx 0) master-w stack-w))
                            (h (if (= idx 0) inner-h stack-h)))
-                       (setf (surface-entry-width entry) w
+                       (setf (surface-entry-x entry) tx
+                             (surface-entry-y entry) ty
+                             (surface-entry-width entry) w
                              (surface-entry-height entry) h)
                        (backend-configure-surface backend (surface-entry-id entry)
                                                   w h 1))))))))))
+
+(defun engine-set-window-gap (engine gap-px)
+  "Update window gap in pixels and immediately reconfigure tiled surfaces."
+  (setf (engine-window-gap engine) (float gap-px 1.0f0))
+  (%reconfigure-tiled-surfaces engine)
+  gap-px)
 
 (defun engine-set-layout-mode (engine mode)
   "Hot-swap ENGINE's active layout hook between :TILED and :MASTER-STACK."

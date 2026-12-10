@@ -320,6 +320,10 @@ void hal_set_emergency_chord(hal_ctx_t *ctx, uint32_t modifiers, uint32_t keycod
     pthread_mutex_unlock(&ctx->producer_lock);
 }
 
+void hal_set_input_grab(hal_ctx_t *ctx, uint32_t grab_flags) {
+    (void)ctx; (void)grab_flags;
+}
+
 const char *hal_get_display_name(hal_ctx_t *ctx) {
     (void)ctx;
     return "mock";

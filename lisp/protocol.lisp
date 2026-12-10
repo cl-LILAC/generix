@@ -10,6 +10,7 @@
 (defvar *protocols* (make-hash-table :test #'eq))
 (defvar *commands* (make-hash-table :test #'eq))
 (defvar *presentation-types* (make-hash-table :test #'eq))
+(defvar *settings* (make-hash-table :test #'eq))
 
 (defclass protocol-descriptor ()
   ((name :initarg :name :reader protocol-name)
@@ -30,6 +31,19 @@
    (supertype :initarg :supertype :initform t :reader presentation-type-supertype)
    (documentation :initarg :documentation :reader presentation-type-documentation)
    (source-location :initarg :source-location :reader presentation-type-source-location)))
+
+(defclass setting-descriptor ()
+  ((name :initarg :name :reader setting-name)
+   (value-type :initarg :value-type :reader setting-value-type)
+   (default-value :initarg :default-value :reader setting-default-value)
+   (value :initarg :value :accessor %setting-value)
+   (documentation :initarg :documentation :reader setting-documentation)
+   (modified-by :initarg :modified-by :initform :default :accessor %setting-modified-by)
+   (observers :initform nil :accessor %setting-observers)
+   (source-location :initarg :source-location :reader setting-source-location)))
+
+(defun setting-modified-by (desc)
+  (%setting-modified-by desc))
 
 (defun current-source-pathname ()
   (or *compile-file-truename* *load-truename*))
@@ -173,6 +187,65 @@ TYPED-ARGS is a list of (VAR PRESENTATION-TYPE)."
                   (error "Unknown command: ~S" name))))
     (apply (command-function desc) args)))
 
+;;; ---------------------------------------------------------------------------
+;;; Live Typed Settings (Self-Documenting & Observable)
+;;; ---------------------------------------------------------------------------
+
+(defun %register-setting (name value-type default-value doc source-path)
+  (let ((existing (gethash name *settings*)))
+    (if existing
+        (setf (slot-value existing 'value-type) value-type
+              (slot-value existing 'default-value) default-value
+              (slot-value existing 'documentation) doc
+              (slot-value existing 'source-location) source-path)
+        (setf (gethash name *settings*)
+              (make-instance 'setting-descriptor
+                             :name name
+                             :value-type value-type
+                             :default-value default-value
+                             :value default-value
+                             :documentation doc
+                             :modified-by :default
+                             :source-location source-path)))))
+
+(defmacro define-setting (name value-type default-value docstring)
+  "Register a typed, observable desktop setting in the live registry."
+  (check-type name symbol)
+  (check-type docstring string)
+  `(progn
+     (%register-setting ',name ',value-type ,default-value ,docstring
+                        (current-source-pathname))
+     ',name))
+
+(defun find-setting (name)
+  (gethash name *settings*))
+
+(defun list-settings ()
+  (loop for desc being the hash-values of *settings* collect desc))
+
+(defun setting-value (name)
+  (let ((desc (or (find-setting name)
+                  (error "Unknown setting: ~S" name))))
+    (%setting-value desc)))
+
+(defun (setf setting-value) (new-val name &key (by :user))
+  (let ((desc (or (find-setting name)
+                  (error "Unknown setting: ~S" name))))
+    (unless (typep new-val (setting-value-type desc))
+      (error "Setting ~S expects type ~S, got ~S"
+             name (setting-value-type desc) new-val))
+    (setf (%setting-value desc) new-val
+          (%setting-modified-by desc) by)
+    (dolist (obs (%setting-observers desc))
+      (ignore-errors (funcall obs name new-val)))
+    new-val))
+
+(defun register-setting-observer (name fn)
+  (let ((desc (or (find-setting name)
+                  (error "Unknown setting: ~S" name))))
+    (pushnew fn (%setting-observers desc))
+    fn))
+
 ;;; Base presentation types for the desktop
 (define-presentation-type presentation-object (t)
   "Root presentation type for all inspectable desktop objects.")
@@ -182,3 +255,28 @@ TYPED-ARGS is a list of (VAR PRESENTATION-TYPE)."
 
 (define-presentation-type desktop-output (presentation-object)
   "A physical monitor or nested host output.")
+
+(define-presentation-type desktop-setting (presentation-object)
+  "A live typed desktop configuration setting.")
+
+(define-presentation-type desktop-protocol (presentation-object)
+  "A formal CLOS protocol registered via DEFINE-PROTOCOL.")
+
+(define-presentation-type desktop-command (presentation-object)
+  "A typed interactive command registered via DEFINE-COMMAND.")
+
+(define-presentation-type worker-handle (presentation-object)
+  "An isolated out-of-core SBCL worker image (Layer 2 isolation).")
+
+(define-presentation-type worker-result (presentation-object)
+  "A proxy presentation returned by an out-of-core SBCL worker image.")
+
+;;; Core Desktop Settings
+(define-setting :window-gap (integer 0 64) 12
+  "Pixel gap between tiled windows and screen edges.")
+
+(define-setting :focus-policy (member :click-to-focus :sloppy) :click-to-focus
+  "How pointer interaction selects active Wayland surface keyboard focus.")
+
+(define-setting :hud-height (integer 160 420) 240
+  "Height in pixels of the bottom Presentation Listener & Inspector HUD.")

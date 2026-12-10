@@ -15,9 +15,11 @@
 
 #include <wayland-server-core.h>
 #include <xkbcommon/xkbcommon.h>
+#include <xkbcommon/xkbcommon-keysyms.h>
 
 #include <wlr/backend.h>
 #include <wlr/backend/headless.h>
+#include <wlr/backend/session.h>
 #include <wlr/interfaces/wlr_buffer.h>
 #include <wlr/render/allocator.h>
 #include <wlr/render/wlr_renderer.h>
@@ -218,13 +220,15 @@ struct hal_ctx {
     uint32_t         cap_w;
     uint32_t         cap_h;
 
-    /* Emergency chord */
+    /* Emergency chord & input grab */
     _Atomic uint32_t emergency_mods;
     _Atomic uint32_t emergency_keycode;
+    _Atomic uint32_t input_grab_flags;
 
     /* Tier 0 wlroots objects (touched ONLY on wlr_thread) */
     struct wl_display           *wl_display;
     struct wl_event_loop        *wl_event_loop;
+    struct wlr_session          *wlr_session;
     struct wlr_backend          *backend;
     struct wlr_renderer         *renderer;
     struct wlr_allocator        *allocator;
@@ -886,6 +890,14 @@ static void on_keyboard_key(struct wl_listener *listener, void *data) {
     ev.time_ns = monotonic_ns();
     ev.target = ctx->primary_seat;
 
+    /* Tier 0 hardware VT switching (Ctrl+Alt+F1..F12) for bare DRM standalone safety */
+    if (state == HAL_KEY_PRESSED && ctx->wlr_session &&
+        keysym >= XKB_KEY_XF86Switch_VT_1 && keysym <= XKB_KEY_XF86Switch_VT_12) {
+        unsigned vt = (unsigned)(keysym - XKB_KEY_XF86Switch_VT_1 + 1);
+        wlr_session_change_vt(ctx->wlr_session, vt);
+        return;
+    }
+
     uint32_t em_code = atomic_load_explicit(&ctx->emergency_keycode, memory_order_relaxed);
     uint32_t em_mods = atomic_load_explicit(&ctx->emergency_mods, memory_order_relaxed);
     if (state == HAL_KEY_PRESSED && em_code != 0u && kev->keycode == em_code && mods == em_mods) {
@@ -899,8 +911,13 @@ static void on_keyboard_key(struct wl_listener *listener, void *data) {
     }
     ring_push_event(ctx, &ev);
 
-    wlr_seat_set_keyboard(ctx->seat, kb->wlr_keyboard);
-    wlr_seat_keyboard_notify_key(ctx->seat, kev->time_msec, kev->keycode, kev->state);
+    /* Forward to focused Wayland client only when Lisp isn't grabbing keyboard or using Super chord */
+    uint32_t grab = atomic_load_explicit(&ctx->input_grab_flags, memory_order_relaxed);
+    bool is_super = (mods & WLR_MODIFIER_LOGO) != 0;
+    if (!(grab & HAL_GRAB_KEYBOARD) && !is_super) {
+        wlr_seat_set_keyboard(ctx->seat, kb->wlr_keyboard);
+        wlr_seat_keyboard_notify_key(ctx->seat, kev->time_msec, kev->keycode, kev->state);
+    }
 }
 
 static void on_keyboard_destroy(struct wl_listener *listener, void *data) {
@@ -925,12 +942,41 @@ static void emit_pointer_motion(hal_ctx_t *ctx, float dx, float dy, float abs_x,
     ring_push_event(ctx, &ev);
 }
 
+static void forward_pointer_to_surfaces(hal_ctx_t *ctx, uint32_t time_msec) {
+    uint32_t grab = atomic_load_explicit(&ctx->input_grab_flags, memory_order_relaxed);
+    if (grab & HAL_GRAB_POINTER) {
+        wlr_seat_pointer_clear_focus(ctx->seat);
+        return;
+    }
+    /* If cursor is over an overlay node, keep pointer focus in Lisp rather than client behind it */
+    double osx = 0.0, osy = 0.0;
+    if (wlr_scene_node_at(&ctx->layer_overlay->node, ctx->cursor->x, ctx->cursor->y, &osx, &osy) != NULL) {
+        wlr_seat_pointer_clear_focus(ctx->seat);
+        return;
+    }
+    double sx = 0.0, sy = 0.0;
+    struct wlr_scene_node *node =
+        wlr_scene_node_at(&ctx->layer_surfaces->node, ctx->cursor->x, ctx->cursor->y, &sx, &sy);
+    if (node && node->type == WLR_SCENE_NODE_BUFFER) {
+        struct wlr_scene_buffer *sbuf = wlr_scene_buffer_from_node(node);
+        struct wlr_scene_surface *ssurf = wlr_scene_surface_try_from_buffer(sbuf);
+        if (ssurf && ssurf->surface) {
+            wlr_seat_pointer_notify_enter(ctx->seat, ssurf->surface, sx, sy);
+            wlr_seat_pointer_notify_motion(ctx->seat, time_msec, sx, sy);
+            wlr_seat_pointer_notify_frame(ctx->seat);
+            return;
+        }
+    }
+    wlr_seat_pointer_clear_focus(ctx->seat);
+}
+
 static void on_cursor_motion(struct wl_listener *listener, void *data) {
     hal_ctx_t *ctx = wl_container_of(listener, ctx, cursor_motion);
     struct wlr_pointer_motion_event *ev = data;
     wlr_cursor_move(ctx->cursor, &ev->pointer->base, ev->delta_x, ev->delta_y);
     emit_pointer_motion(ctx, (float)ev->delta_x, (float)ev->delta_y,
                         (float)ctx->cursor->x, (float)ctx->cursor->y);
+    forward_pointer_to_surfaces(ctx, ev->time_msec);
 }
 
 static void on_cursor_motion_absolute(struct wl_listener *listener, void *data) {
@@ -940,6 +986,7 @@ static void on_cursor_motion_absolute(struct wl_listener *listener, void *data) 
     wlr_cursor_warp_absolute(ctx->cursor, &ev->pointer->base, ev->x, ev->y);
     emit_pointer_motion(ctx, (float)(ctx->cursor->x - old_x), (float)(ctx->cursor->y - old_y),
                         (float)ctx->cursor->x, (float)ctx->cursor->y);
+    forward_pointer_to_surfaces(ctx, ev->time_msec);
 }
 
 static void on_cursor_button(struct wl_listener *listener, void *data) {
@@ -957,6 +1004,15 @@ static void on_cursor_button(struct wl_listener *listener, void *data) {
     ev.u.pointer_button.state = (bev->state == WL_POINTER_BUTTON_STATE_PRESSED) ? 1u : 0u;
     ev.u.pointer_button.modifiers = mods;
     ring_push_event(ctx, &ev);
+
+    uint32_t grab = atomic_load_explicit(&ctx->input_grab_flags, memory_order_relaxed);
+    if (!(grab & HAL_GRAB_POINTER)) {
+        forward_pointer_to_surfaces(ctx, bev->time_msec);
+        if (ctx->seat->pointer_state.focused_surface) {
+            wlr_seat_pointer_notify_button(ctx->seat, bev->time_msec, bev->button, bev->state);
+            wlr_seat_pointer_notify_frame(ctx->seat);
+        }
+    }
 }
 
 static void on_cursor_axis(struct wl_listener *listener, void *data) {
@@ -972,6 +1028,14 @@ static void on_cursor_axis(struct wl_listener *listener, void *data) {
     ev.u.pointer_axis.dx = (aev->orientation == WL_POINTER_AXIS_HORIZONTAL_SCROLL) ? (float)aev->delta : 0.0f;
     ev.u.pointer_axis.dy = (aev->orientation == WL_POINTER_AXIS_VERTICAL_SCROLL) ? (float)aev->delta : 0.0f;
     ring_push_event(ctx, &ev);
+
+    uint32_t grab = atomic_load_explicit(&ctx->input_grab_flags, memory_order_relaxed);
+    if (!(grab & HAL_GRAB_POINTER) && ctx->seat->pointer_state.focused_surface) {
+        wlr_seat_pointer_notify_axis(ctx->seat, aev->time_msec, aev->orientation,
+                                     aev->delta, aev->delta_discrete, aev->source,
+                                     aev->relative_direction);
+        wlr_seat_pointer_notify_frame(ctx->seat);
+    }
 }
 
 static void on_new_input(struct wl_listener *listener, void *data) {
@@ -1164,7 +1228,7 @@ static void *wlr_thread_main(void *arg) {
     if (ctx->cfg.headless_p) {
         ctx->backend = wlr_headless_backend_create(ctx->wl_event_loop);
     } else {
-        ctx->backend = wlr_backend_autocreate(ctx->wl_event_loop, NULL);
+        ctx->backend = wlr_backend_autocreate(ctx->wl_event_loop, &ctx->wlr_session);
     }
     if (!ctx->backend) {
         wl_display_destroy(ctx->wl_display);
@@ -1564,6 +1628,11 @@ void hal_set_emergency_chord(hal_ctx_t *ctx, uint32_t modifiers, uint32_t keycod
     if (!ctx) return;
     atomic_store_explicit(&ctx->emergency_mods, modifiers, memory_order_relaxed);
     atomic_store_explicit(&ctx->emergency_keycode, keycode, memory_order_relaxed);
+}
+
+void hal_set_input_grab(hal_ctx_t *ctx, uint32_t grab_flags) {
+    if (!ctx) return;
+    atomic_store_explicit(&ctx->input_grab_flags, grab_flags, memory_order_relaxed);
 }
 
 const char *hal_get_display_name(hal_ctx_t *ctx) {

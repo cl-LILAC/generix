@@ -32,6 +32,7 @@
       (setf (engine-focused-surface-id eng) (surface-entry-id win)
             (hud-inspected-object hud) win
             (hud-inspected-type hud) 'desktop-window
+            (hud-right-tab hud) :inspector
             (hud-dirty-p hud) t)
       (backend-focus-surface (session-backend *active-session*) 0 (surface-entry-id win))))
   win)
@@ -51,7 +52,14 @@
     (let ((hud (session-hud *active-session*)))
       (setf (hud-inspected-object hud) obj
             (hud-inspected-type hud)
-            (if (typep obj 'surface-entry) 'desktop-window 'presentation-object)
+            (cond
+              ((typep obj 'surface-entry) 'desktop-window)
+              ((typep obj 'setting-descriptor) 'desktop-setting)
+              ((typep obj 'protocol-descriptor) 'desktop-protocol)
+              ((typep obj 'sbcl-worker) 'worker-handle)
+              ((typep obj 'worker-eval-result) 'worker-result)
+              (t 'presentation-object))
+            (hud-right-tab hud) :inspector
             (hud-dirty-p hud) t)))
   obj)
 
@@ -81,6 +89,96 @@
             (hud-dirty-p hud) t)))
   t)
 
+(define-command toggle-probe-mode ((obj presentation-object))
+    (:keybinding "Super-?")
+  "Toggle Visual Probe mode: click any window or HUD element to inspect it live."
+  (declare (ignore obj))
+  (when *active-session*
+    (let* ((hud (session-hud *active-session*))
+           (eng (session-engine *active-session*))
+           (now (not (hud-probe-mode-p hud))))
+      (setf (hud-probe-mode-p hud) now
+            (hud-last-action hud)
+            (if now
+                "VISUAL PROBE ACTIVE: click any Wayland window or HUD element to inspect."
+                "Visual Probe mode exited.")
+            (hud-dirty-p hud) t)
+      (backend-set-input-grab (engine-backend eng)
+                              (if now +hal-grab-pointer+ +hal-grab-none+))
+      now)))
+
+;;; ---------------------------------------------------------------------------
+;;; Interactive Presentation Listener Evaluation
+;;; ---------------------------------------------------------------------------
+
+(defun %obj (splice-id)
+  "Resolve a spliced live presentation object inside the active Listener."
+  (when *active-session*
+    (gethash splice-id (lisp-de.overlay::hud-splice-table (session-hud *active-session*)))))
+
+(defun list-windows ()
+  "Return the list of currently active DESKTOP-WINDOW surface entries."
+  (when *active-session*
+    (engine-list-active-surfaces (session-engine *active-session*))))
+
+(defun %object->presentation-spec (val)
+  (cond
+    ((typep val 'surface-entry)
+     (list val 'desktop-window
+           (format nil "#<DESKTOP-WINDOW ~X ~S>" (surface-entry-id val) (surface-entry-title val))))
+    ((typep val 'setting-descriptor)
+     (list val 'desktop-setting
+           (format nil "#<SETTING ~S=~S>" (setting-name val) (setting-value (setting-name val)))))
+    ((typep val 'protocol-descriptor)
+     (list val 'desktop-protocol
+           (format nil "#<PROTOCOL ~A>" (protocol-name val))))
+    ((typep val 'sbcl-worker)
+     (list val 'worker-handle
+           (format nil "#<WORKER ~S pid=~D ~A>" (worker-name val) (worker-pid val) (worker-status val))))
+    ((typep val 'worker-eval-result)
+     (list val 'worker-result
+           (format nil "#<WORKER-RESULT ~A => ~A (~Dms)>"
+                   (worker-eval-result-worker-name val)
+                   (worker-eval-result-value-str val)
+                   (worker-eval-result-elapsed-ms val))))
+    (t nil)))
+
+(defun %collect-presentation-specs (val)
+  (let ((single (%object->presentation-spec val)))
+    (cond
+      (single (list single))
+      ((and (listp val) val)
+       (loop for item in val
+             for spec = (%object->presentation-spec item)
+             when spec collect spec))
+      (t nil))))
+
+(defun session-eval-listener-input (session &optional explicit-input)
+  "Evaluate EXPLICIT-INPUT (or HUD-INPUT-BUFFER) in LISP-DE.SESSION and record typed
+presentation pills into the Listener scrollback history."
+  (let* ((hud (session-hud session))
+         (input (string-trim '(#\Space #\Tab #\Return #\Newline)
+                             (or explicit-input (hud-input-buffer hud)))))
+    (when (> (length input) 0)
+      (setf (hud-input-buffer hud) "")
+      (let ((*active-session* session)
+            (*package* (find-package '#:lisp-de.session)))
+        (handler-case
+            (let* ((form (read-from-string input))
+                   (val (eval form))
+                   (specs (%collect-presentation-specs val))
+                   (out-str (prin1-to-string val)))
+              (hud-push-history hud input out-str :objects specs)
+              (setf (hud-last-action hud) (format nil "=> ~A" out-str)
+                    (hud-dirty-p hud) t)
+              val)
+          (error (c)
+            (let ((msg (format nil "ERROR: ~A" c)))
+              (hud-push-history hud input msg :error-p t)
+              (setf (hud-last-action hud) msg
+                    (hud-dirty-p hud) t)
+              nil)))))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Session Lifecycle, Event Routing & HUD Sync
 ;;; ---------------------------------------------------------------------------
@@ -93,7 +191,7 @@
       (:pointer-motion
        (hud-handle-pointer-motion hud eng a b))
       (:pointer-button
-       ;; BTN_LEFT = 272 (Linux input-event-codes.h), state 1 = pressed
+       ;; BTN_LEFT = 272, state 1 = pressed
        (when (and (= c 272) (= d 1))
          (hud-handle-click hud eng a b)))
       (:key
@@ -101,13 +199,16 @@
        (when (= d +hal-key-pressed+)
          (let ((super-p (logtest c #x40)))
            (cond
-             ;; Super+Escape (keysym #xFF1B) -> clean shutdown
+             ;; Super+Escape (#xFF1B) -> clean shutdown
              ((and super-p (= b #xFF1B))
               (setf (session-running-p session) nil))
-             ;; Super+Tab (keysym #xFF09) -> hot-swap layout live!
+             ;; Super+Tab (#xFF09) -> hot-swap layout live
              ((and super-p (= b #xFF09))
               (invoke-command 'switch-layout-mode :toggle))
-             ;; Super+Return (keysym #xFF0D) -> launch terminal inside nested session
+             ;; Super+? (#x3F) or Super+/ (#x2F) -> toggle Visual Probe mode
+             ((and super-p (or (= b #x3F) (= b #x2F)))
+              (invoke-command 'toggle-probe-mode nil))
+             ;; Super+Return (#xFF0D) -> launch terminal inside session
              ((and super-p (= b #xFF0D))
               (ignore-errors
                 (sb-ext:run-program
@@ -116,7 +217,25 @@
                        (format nil "WAYLAND_DISPLAY=~A" (session-display-name session))
                        "WINIT_UNIX_BACKEND=wayland"
                        "alacritty")
-                 :wait nil :output nil :error nil))))))))))
+                 :wait nil :output nil :error nil)))
+             ;; Interactive Listener typing when Listener prompt is focused!
+             ((hud-listener-focused-p hud)
+              (cond
+                ((= b #xFF1B) ;; Escape -> unfocus Listener
+                 (setf (hud-listener-focused-p hud) nil
+                       (hud-dirty-p hud) t)
+                 (backend-set-input-grab (engine-backend eng) +hal-grab-none+))
+                ((= b #xFF0D) ;; Return -> eval expression
+                 (session-eval-listener-input session))
+                ((= b #xFF08) ;; Backspace
+                 (let ((buf (hud-input-buffer hud)))
+                   (when (> (length buf) 0)
+                     (setf (hud-input-buffer hud) (subseq buf 0 (1- (length buf)))
+                           (hud-dirty-p hud) t))))
+                ((and (>= b #x20) (<= b #x7E)) ;; Printable ASCII
+                 (setf (hud-input-buffer hud)
+                       (concatenate 'string (hud-input-buffer hud) (string (code-char b)))
+                       (hud-dirty-p hud) t)))))))))))
 
 (defun session-sync-hud (session &key force)
   "Re-render and upload the off-heap Genera HUD texture only when state changed."
@@ -127,6 +246,18 @@
     (when (/= active-n (session-last-surface-count session))
       (setf (session-last-surface-count session) active-n
             (hud-dirty-p hud) t))
+    ;; Poll any busy Layer 2 out-of-core workers without blocking
+    (dolist (wk (list-workers))
+      (let ((res (worker-poll-result wk)))
+        (when res
+          (hud-push-history hud
+                            (format nil "[worker:~A] ~A"
+                                    (worker-eval-result-worker-name res)
+                                    (worker-eval-result-expr res))
+                            (worker-eval-result-value-str res)
+                            :objects (list (%object->presentation-spec res))
+                            :error-p (not (worker-eval-result-ok-p res)))
+          (setf (hud-dirty-p hud) t))))
     (when (or force (hud-dirty-p hud))
       (render-genera-hud canvas eng
                          :display-name (session-display-name session)
@@ -140,24 +271,27 @@
 (defun make-desktop-session (&key (library "build/libhal_wlroots.so")
                                   (nested-p t) (headless-p nil)
                                   (width 1280) (height 720) (refresh-hz 60)
-                                  (hud-height 216)
+                                  (hud-height 236)
                                   (draw-cursor-p nil))
   (load-hal-library library)
+  (ensure-fonts-loaded)
   (let* ((backend (make-c-hal-backend :nested-p nested-p :headless-p headless-p
                                       :width width :height height :refresh-hz refresh-hz))
          (engine (make-tier1-engine backend))
-         (ov-w (- width 24))
-         (ov-h hud-height)
-         (ov-x 12)
-         (ov-y (- height ov-h 12))
-         (canvas (make-rgba-canvas ov-w ov-h))
          (hud (make-hud-state :draw-cursor-p draw-cursor-p))
          (session (%make-desktop-session :backend backend
                                          :engine engine
-                                         :canvas canvas
                                          :hud hud
                                          :running-p t)))
     (setf *active-session* session)
+    (setf (engine-window-gap engine) (float (setting-value :window-gap) 1.0f0))
+    (register-setting-observer
+     :window-gap
+     (lambda (name new-val)
+       (declare (ignore name))
+       (when (eq *active-session* session)
+         (engine-set-window-gap engine new-val)
+         (setf (hud-dirty-p hud) t))))
     (setf *fault-observer*
           (lambda (hook cond)
             (declare (ignore hook cond))
@@ -169,17 +303,25 @@
     (backend-set-emergency-chord backend #x05 111)
     (backend-start backend)
     (setf (session-display-name session) (backend-display-name backend))
-    ;; Wait briefly for initial EV-OUTPUT-ADDED
+    ;; Wait briefly for initial EV-OUTPUT-ADDED so we use the monitor's actual native resolution!
     (backend-wait-events backend 500)
-    (let ((ov-tex (backend-create-texture backend ov-w ov-h)))
-      (setf (session-overlay-tex session) ov-tex
+    (engine-tick engine)
+    (let* ((out-w (engine-output-width engine))
+           (out-h (engine-output-height engine))
+           (ov-w (max 320 (- out-w 24)))
+           (ov-h (min hud-height (max 160 (truncate out-h 3))))
+           (ov-x 12)
+           (ov-y (- out-h ov-h 12))
+           (canvas (make-rgba-canvas ov-w ov-h))
+           (ov-tex (backend-create-texture backend ov-w ov-h)))
+      (setf (session-canvas session) canvas
+            (session-overlay-tex session) ov-tex
             (engine-overlay-texture engine) ov-tex)
       (let ((r (engine-overlay-rect engine)))
         (setf (aref r 0) (float ov-x 1.0f0)
               (aref r 1) (float ov-y 1.0f0)
               (aref r 2) (float ov-w 1.0f0)
               (aref r 3) (float ov-h 1.0f0))))
-    (engine-tick engine)
     (session-sync-hud session :force t)
     (engine-tick engine)
     session))
@@ -187,6 +329,8 @@
 (defun destroy-desktop-session (session)
   (when session
     (setf (session-running-p session) nil)
+    (dolist (wk (list-workers))
+      (ignore-errors (destroy-worker wk)))
     (when (session-repl-socket session)
       (ignore-errors (sb-bsd-sockets:socket-close (session-repl-socket session)))
       (setf (session-repl-socket session) nil))
@@ -268,8 +412,36 @@
            (format t "~%=== lisp-de nested session running ===~%")
            (format t "  WAYLAND_DISPLAY=~A~%" (session-display-name session))
            (format t "  Live REPL (~A): 127.0.0.1:~D~%" repl-kind repl-port)
-           (format t "  Keys: Super+Return (terminal), Super+Tab (hot-swap layout), Super+Esc (quit)~%~%")
+           (format t "  Keys: Super+Return (terminal), Super+Tab (layout), Super+? (probe), Super+Esc (quit)~%~%")
            (finish-output)
+           (loop while (session-running-p session) do
+             (session-step session :timeout-ms 16)))
+      (destroy-desktop-session session))))
+
+(defun run-standalone-session (&key (repl-port 4005) (spawn-terminal-p t))
+  "Launch lisp-de directly on bare DRM/KMS (from a Linux TTY or Wayland session manager).
+Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for safety."
+  (let ((session (make-desktop-session :nested-p nil :headless-p nil
+                                       :width 0 :height 0)))
+    (unwind-protect
+         (let ((repl-kind (session-start-repl-server session :port repl-port)))
+           (format t "~%=== lisp-de standalone DRM/KMS session running ===~%")
+           (format t "  Output: ~Dx~D  WAYLAND_DISPLAY=~A~%"
+                   (engine-output-width (session-engine session))
+                   (engine-output-height (session-engine session))
+                   (session-display-name session))
+           (format t "  Live REPL (~A): 127.0.0.1:~D~%" repl-kind repl-port)
+           (format t "  Safety: Ctrl+Alt+F1..F12 (VT switch in Tier 0), Super+Esc (clean exit)~%~%")
+           (finish-output)
+           (when spawn-terminal-p
+             (ignore-errors
+               (sb-ext:run-program
+                "/usr/bin/env"
+                (list "-u" "DISPLAY"
+                      (format nil "WAYLAND_DISPLAY=~A" (session-display-name session))
+                      "WINIT_UNIX_BACKEND=wayland"
+                      "alacritty")
+                :wait nil :output nil :error nil)))
            (loop while (session-running-p session) do
              (session-step session :timeout-ms 16)))
       (destroy-desktop-session session))))

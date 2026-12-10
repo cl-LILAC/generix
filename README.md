@@ -14,12 +14,13 @@ A Symbolics Genera-inspired, deeply dynamic desktop environment built from the g
 
 - [docs/architecture.md](docs/architecture.md) — Design pillars, 3-tier memory architecture, two-layer fault isolation, discoverability model, and language/DSL strategy.
 - [docs/hal.md](docs/hal.md) — Hardware Abstraction Layer (HAL) contract between the Lisp desktop core and display/input backends (`wlroots` C shim today, bare-metal Lisp kernel tomorrow).
+- [docs/roadmap.md](docs/roadmap.md) — Standalone DRM/KMS launch guide (TTY & SDDM/GDM/greetd) and Option D roadmap (pure-Lisp software framebuffer backend for the concurrent Lisp kernel).
 
 ## Target Environment (Initial)
 
 - **Lisp:** SBCL (amd64, verified on SBCL 2.6.10 with `sb-vm` arenas)
-- **Linux Display/Input Backend:** Thin C11 shim over `wlroots` 0.20 (`wlr_scene` first; Wayland + DRM/KMS + libinput + XWayland)
-- **Development Workflow:** Nested Wayland window inside an existing Linux session, targeting SLIME first (editor-agnostic).
+- **Linux Display/Input Backend:** Thin C11 shim over `wlroots` 0.20 (`wlr_scene`; Wayland + DRM/KMS + libinput + `wlr_session` VT switching) + thin C11 FreeType2 glyph helper (`liblispde_font.so`)
+- **Development Workflow:** Nested Wayland window (`make run-nested`) or standalone bare-DRM/KMS (`./scripts/lisp-de-session.sh`), with live Swank/TCP REPL on `127.0.0.1:4005`.
 
 ## Building & Testing
 
@@ -27,18 +28,17 @@ A Symbolics Genera-inspired, deeply dynamic desktop environment built from the g
 make test          # C11 mock Tier 0 shim + 18 SBCL unit/arena/circuit-breaker tests
 make test-wlroots  # Real wlroots 0.20 headless compositor + 2 Alacritty clients + HUD + PNG capture
 make test-slice3   # Interactive hover highlight, Object Inspector, Master-Stack hot-swap, REPL & fault recovery
+make test-m1       # Milestone 1: FreeType2 Listener, splicing, Visual Probe, Doc Examiner, define-setting & Layer 2 workers
 make run-nested    # Launch lisp-de interactively nested inside your Wayland session (REPL on 127.0.0.1:4005)
+make run-standalone # Launch directly on bare DRM/KMS from a Linux TTY (Ctrl+Alt+F1..F12 safe VT switching)
 ```
 
-- `make test` compiles `build/libhal_mock.so` (C11, `-Wall -Wextra -Werror`) and verifies C11 ↔ SBCL ABI parity, the ring-backed UTF-8 string arena, zero GC-heap consing across 100 arena-backed frames, Tier 0 scanout GC-immunity, protocol/presentation/command discovery, and guarded-hook circuit-breaker rollback (including zero arena pointer leaks after mid-arena faults).
-- `make test-wlroots` compiles `build/libhal_wlroots.so` against `wlroots-0.20` (`wlr_scene`), launches two real Alacritty Wayland clients inside a headless 1280×720 output, verifies zero GC-heap consing across 60 live `wlroots` frames, uploads the off-heap Lisp Presentation Listener HUD, and captures `build/wlroots-slice2.png`.
-- `make test-slice3` drives live pointer motion/clicks and a live TCP REPL against two hosted Alacritty windows, proving:
-  1. Hovering a `#<DESKTOP-WINDOW ...>` presentation pill highlights the actual Wayland window border live.
-  2. Clicking a presentation pill focuses the window and opens the live Object Inspector, and clicking `[LAYOUT -> MASTER-STACK]` hot-swaps the Tier 1 layout hook live with `0 B` GC consing across 60 steady-state frames.
-  3. Injecting a crashing live layout trips the circuit breaker, rolls back to the last-known-good layout without crashing or leaking arena pointers, opens the Fault Recovery Inspector, and resets cleanly on `[RESET-HOOK]`.
+## Progress
 
-## Milestone 0 (Proof of Architecture)
-
-- [x] **Slice 1:** Locked C11 HAL ABI (`c/hal.h`), mock Tier 0 pthread shim (`c/hal_mock.c`), `define-protocol` / presentation / command registry, Tier 1 SBCL arena frame loop, guarded-hook circuit breaker, and automated proof tests.
-- [x] **Slice 2:** Real `wlroots` 0.20 C11 shim (`c/hal_wlroots.c` → `libhal_wlroots.so`), live Wayland socket hosting real clients (Alacritty), off-heap Lisp RGBA canvas + Genera Presentation Listener HUD, and RGBA screenshot readback (`hal_capture_rgba`).
-- [x] **Slice 3:** Interactive nested session (`make run-nested`), pointer hit-testing + clickable `(list-windows)` presentations, hover highlight on real Wayland surfaces, live Object Inspector + Fault Recovery Inspector, Master-Stack hot-swap, and live TCP/Swank REPL server (`127.0.0.1:4005`).
+- [x] **Milestone 0 (Slices 1–3):** Locked C11 HAL ABI (`c/hal.h`), `wlroots 0.20` shim (`c/hal_wlroots.c`), `define-protocol` / presentation / command registry, 0-GC-byte SBCL arena frame loop, hover→window highlight, live Object/Fault Inspector, Master-Stack hot-swap, and live REPL.
+- [x] **Milestone 1 (Options A–C + Standalone DRM/KMS):**
+  - **A:** Pointer/scroll forwarding into hosted Wayland clients, FreeType2 crisp typography (`c/font_ft.c`), interactive typed Listener with live `(%obj N)` presentation splicing, and `Super+?` Visual Probe mode.
+  - **B:** Live Document Examiner (`[DOCS]` tab) + observable `define-setting` (e.g. `:window-gap` live resize).
+  - **C:** Layer 2 out-of-core bounded SBCL worker images (`lisp/worker.lisp`, `[WORKERS]` tab, proxy results, `SIGKILL` survival during infinite `(loop)` at 0 GC bytes/frame).
+  - **Standalone Launch:** Tier 0 `Ctrl+Alt+F1..F12` VT switching via `wlr_session`, native output resolution detection, `scripts/lisp-de-session.sh`, and `packaging/lisp-de.desktop`.
+- [ ] **Next (Option D — Interactive Kernel Track):** Pure-Lisp software framebuffer `display-backend` (zero `wlroots`/C) for the concurrent bare-metal Lisp kernel (see [docs/roadmap.md](docs/roadmap.md)).

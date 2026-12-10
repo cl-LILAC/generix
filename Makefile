@@ -5,15 +5,18 @@ LDFLAGS := -shared -pthread
 BUILD_DIR   := build
 MOCK_SO     := $(BUILD_DIR)/libhal_mock.so
 WLROOTS_SO  := $(BUILD_DIR)/libhal_wlroots.so
+FONT_SO     := $(BUILD_DIR)/liblispde_font.so
 XDG_HDR     := $(BUILD_DIR)/xdg-shell-protocol.h
 
 WAYLAND_PROTOCOLS := $(shell pkg-config --variable=pkgdatadir wayland-protocols 2>/dev/null)
 WLR_CFLAGS        := $(shell pkg-config --cflags wlroots-0.20 wayland-server xkbcommon pixman-1 libdrm 2>/dev/null) -DWLR_USE_UNSTABLE -I$(BUILD_DIR)
 WLR_LIBS          := $(shell pkg-config --libs wlroots-0.20 wayland-server xkbcommon pixman-1 2>/dev/null)
+FT_CFLAGS         := $(shell pkg-config --cflags freetype2 2>/dev/null)
+FT_LIBS           := $(shell pkg-config --libs freetype2 2>/dev/null)
 
-.PHONY: all mock wlroots test test-wlroots test-slice3 run-nested clean
+.PHONY: all mock wlroots font test test-wlroots test-slice3 test-m1 run-nested run-standalone clean
 
-all: mock wlroots
+all: mock wlroots font
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -32,17 +35,28 @@ wlroots: $(WLROOTS_SO)
 $(WLROOTS_SO): c/hal.h c/hal_wlroots.c $(XDG_HDR) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(WLR_CFLAGS) $(LDFLAGS) -o $@ c/hal_wlroots.c $(WLR_LIBS)
 
+font: $(FONT_SO)
+
+$(FONT_SO): c/font_ft.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(FT_CFLAGS) $(LDFLAGS) -o $@ c/font_ft.c $(FT_LIBS)
+
 test: mock
 	sbcl --noinform --non-interactive --load tests/run-tests.lisp
 
-test-wlroots: wlroots
+test-wlroots: wlroots font
 	sbcl --noinform --non-interactive --load tests/test-wlroots.lisp
 
-test-slice3: wlroots
+test-slice3: wlroots font
 	sbcl --noinform --non-interactive --load tests/test-slice3.lisp
 
-run-nested: wlroots
+test-m1: wlroots font
+	sbcl --noinform --non-interactive --load tests/test-m1.lisp
+
+run-nested: wlroots font
 	sbcl --noinform --load scripts/run-nested.lisp
+
+run-standalone: wlroots font
+	sbcl --noinform --load scripts/run-standalone.lisp
 
 clean:
 	rm -rf $(BUILD_DIR)

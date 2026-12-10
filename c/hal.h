@@ -285,6 +285,12 @@ void         hal_texture_upload_region(hal_ctx_t *ctx, hal_handle_t texture_id,
 void         hal_texture_destroy(hal_ctx_t *ctx, hal_handle_t texture_id);
 void         hal_set_emergency_chord(hal_ctx_t *ctx, uint32_t modifiers, uint32_t keycode);
 
+/* Input routing grab flags (bit 0 = keyboard to Lisp only, bit 1 = pointer to Lisp only) */
+#define HAL_GRAB_NONE     0u
+#define HAL_GRAB_KEYBOARD 1u
+#define HAL_GRAB_POINTER  2u
+void         hal_set_input_grab(hal_ctx_t *ctx, uint32_t grab_flags);
+
 /* Display socket name (e.g. "wayland-2") and RGBA frame readback for screenshots/thumbnails */
 const char  *hal_get_display_name(hal_ctx_t *ctx);
 int          hal_capture_rgba(hal_ctx_t *ctx, hal_handle_t output_id,

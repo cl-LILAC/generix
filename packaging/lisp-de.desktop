@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=lisp-de
+Comment=Symbolics-inspired dynamic Common Lisp desktop environment (SBCL + wlroots)
+Exec=/home/swatson/Repos/lisp-de/scripts/lisp-de-session.sh
+Type=Application
+DesktopNames=lisp-de
