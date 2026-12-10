@@ -1,0 +1,21 @@
+# Common Lisp / SBCL
+*.fasl
+*.lx64fsl
+*.dx64fsl
+*.core
+*.log
+
+# C / Native shim build artifacts
+build/
+*.o
+*.so
+*.a
+*.d
+
+# Editors / OS
+*~
+.\#*
+\#*\#
+.DS_Store
+.vscode/
+.idea/
