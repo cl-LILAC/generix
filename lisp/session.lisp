@@ -6,28 +6,41 @@
 (defvar *active-session* nil
   "The currently running interactive DESKTOP-SESSION.")
 
-(defstruct (desktop-session (:constructor %make-desktop-session)
-                            (:conc-name session-))
-  (backend nil)
-  (engine nil)
-  (canvas nil)                   ;; Legacy M1 bottom HUD canvas (NIL in :workspace mode)
-  (hud nil)                      ;; Legacy M1 HUD state (also holds probe-mode flag in :workspace mode)
-  (overlay-tex +hal-handle-null+ :type (unsigned-byte 64))
-  ;; Milestone 2 Unified Workspace Mode slots
-  (workspace-mode :hud :type symbol) ;; :hud (M1) or :workspace (M2 unified native+foreign)
-  (top-bar-canvas nil)
-  (top-bar-tex +hal-handle-null+ :type (unsigned-byte 64))
-  (top-bar-dirty-p t :type boolean)
-  (native-windows nil :type list)
-  (listener-win nil)
-  (inspector-win nil)
-  (prev-layout-mode :master-stack :type symbol)
-  ;; Common session state
-  (display-name "" :type simple-string)
-  (running-p nil :type boolean)
-  (repl-thread nil)
-  (repl-socket nil)
-  (last-surface-count -1 :type fixnum))
+(defstruct %eval-request
+  (form nil)
+  (done-p nil :type boolean)
+  (values nil :type list)
+  (error-string nil))
+
+(defclass desktop-session ()
+  ((backend            :initarg :backend            :initform nil :accessor session-backend)
+   (engine             :initarg :engine             :initform nil :accessor session-engine)
+   (canvas             :initarg :canvas             :initform nil :accessor session-canvas)
+   (hud                :initarg :hud                :initform nil :accessor session-hud)
+   (overlay-tex        :initarg :overlay-tex        :initform +hal-handle-null+ :accessor session-overlay-tex)
+   ;; Milestone 2 Unified Workspace Mode slots
+   (workspace-mode     :initarg :workspace-mode     :initform :hud :accessor session-workspace-mode)
+   (top-bar-canvas     :initarg :top-bar-canvas     :initform nil :accessor session-top-bar-canvas)
+   (top-bar-tex        :initarg :top-bar-tex        :initform +hal-handle-null+ :accessor session-top-bar-tex)
+   (top-bar-dirty-p    :initarg :top-bar-dirty-p    :initform t :accessor session-top-bar-dirty-p)
+   (native-windows     :initarg :native-windows     :initform nil :accessor session-native-windows)
+   (listener-win       :initarg :listener-win       :initform nil :accessor session-listener-win)
+   (inspector-win      :initarg :inspector-win      :initform nil :accessor session-inspector-win)
+   (prev-layout-mode   :initarg :prev-layout-mode   :initform :master-stack :accessor session-prev-layout-mode)
+   ;; Thread-safe main-loop REPL eval mailbox
+   (eval-lock          :initform (sb-thread:make-mutex :name "lisp-de-eval-lock") :reader %session-eval-lock)
+   (eval-cond          :initform (sb-thread:make-waitqueue :name "lisp-de-eval-cond") :reader %session-eval-cond)
+   (eval-queue         :initform nil :accessor %session-eval-queue)
+   ;; Common session state
+   (display-name       :initarg :display-name       :initform "" :accessor session-display-name)
+   (running-p          :initarg :running-p          :initform nil :accessor session-running-p)
+   (repl-thread        :initarg :repl-thread        :initform nil :accessor session-repl-thread)
+   (repl-socket        :initarg :repl-socket        :initform nil :accessor session-repl-socket)
+   (last-surface-count :initarg :last-surface-count :initform -1 :accessor session-last-surface-count))
+  (:documentation "Live desktop session state (CLOS class for live slot evolution)."))
+
+(defun %make-desktop-session (&rest initargs)
+  (apply #'make-instance 'desktop-session initargs))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Core Self-Documenting Desktop & WM Commands
@@ -36,19 +49,16 @@
 (defun %mark-all-native-dirty (session)
   (setf (session-top-bar-dirty-p session) t)
   (dolist (w (session-native-windows session))
-    (setf (native-window-dirty-p w) t)))
+    (setf (native-window-dirty-p w) t))
+  (when (session-engine session)
+    (engine-mark-dirty (session-engine session))))
 
 (defun %session-inspect (session obj &optional ptype)
   (let ((resolved-type
           (or ptype
-              (cond
-                ((typep obj 'surface-entry) 'desktop-window)
-                ((typep obj 'setting-descriptor) 'desktop-setting)
-                ((typep obj 'protocol-descriptor) 'desktop-protocol)
-                ((typep obj 'application-descriptor) 'desktop-application)
-                ((typep obj 'sbcl-worker) 'worker-handle)
-                ((typep obj 'worker-eval-result) 'worker-result)
-                (t 'presentation-object)))))
+              (multiple-value-bind (pt lbl) (present-object obj)
+                (declare (ignore lbl))
+                (or pt 'presentation-object)))))
     (when (session-hud session)
       (setf (hud-inspected-object (session-hud session)) obj
             (hud-inspected-type (session-hud session)) resolved-type
@@ -58,7 +68,9 @@
       (let ((iapp (native-window-app (session-inspector-win session))))
         (setf (inspector-app-target iapp) obj
               (inspector-app-target-type iapp) resolved-type
-              (native-window-dirty-p (session-inspector-win session)) t)))))
+              (native-window-dirty-p (session-inspector-win session)) t)))
+    (when (session-engine session)
+      (engine-mark-dirty (session-engine session)))))
 
 (define-command focus-window ((win desktop-window))
     (:keybinding "Super-f")
@@ -78,20 +90,26 @@
 
 (define-command close-window ((win desktop-window))
     (:keybinding "Super-q")
-  "Request the given window (Wayland or native Lisp) to close cleanly."
-  (when (and *active-session* (typep win 'surface-entry))
-    (let ((eng (session-engine *active-session*)))
-      (if (eq (surface-entry-kind win) :foreign)
-          (backend-close-surface (session-backend *active-session*) (surface-entry-id win))
-          (when (typep (surface-entry-peer win) 'native-lisp-window)
-            (let ((nw (surface-entry-peer win)))
-              (window-close-request nw eng)
-              (setf (session-native-windows *active-session*)
-                    (delete nw (session-native-windows *active-session*))))))
-      (when (session-hud *active-session*)
-        (setf (hud-dirty-p (session-hud *active-session*)) t))
-      (%mark-all-native-dirty *active-session*)))
-  win)
+  "Request WIN (or the currently focused window if NIL) to close cleanly."
+  (when *active-session*
+    (let* ((eng (session-engine *active-session*))
+           (target (if (typep win 'surface-entry)
+                       win
+                       (find (engine-focused-surface-id eng)
+                             (engine-list-active-surfaces eng)
+                             :key #'surface-entry-id))))
+      (when (typep target 'surface-entry)
+        (if (eq (surface-entry-kind target) :foreign)
+            (backend-close-surface (session-backend *active-session*) (surface-entry-id target))
+            (when (typep (surface-entry-peer target) 'native-lisp-window)
+              (let ((nw (surface-entry-peer target)))
+                (window-close-request nw eng)
+                (setf (session-native-windows *active-session*)
+                      (delete nw (session-native-windows *active-session*))))))
+        (when (session-hud *active-session*)
+          (setf (hud-dirty-p (session-hud *active-session*)) t))
+        (%mark-all-native-dirty *active-session*))
+      target)))
 
 (define-command inspect-anything ((obj presentation-object))
     (:keybinding "Super-?")
@@ -166,10 +184,10 @@
 
 (define-command promote-master ((obj presentation-object))
     (:keybinding "Super-Shift-Return")
-  "Promote the focused window into the master slot of the active Activity."
-  (declare (ignore obj))
+  "Promote OBJ (or the focused window) into the master slot of the active Activity."
   (when *active-session*
-    (let ((w (engine-promote-to-master (session-engine *active-session*))))
+    (let* ((sid (when (typep obj 'surface-entry) (surface-entry-id obj)))
+           (w (engine-promote-to-master (session-engine *active-session*) sid)))
       (%mark-all-native-dirty *active-session*)
       w)))
 
@@ -206,6 +224,38 @@
       (%mark-all-native-dirty *active-session*)
       now)))
 
+(define-command eval-listener ((app presentation-object))
+    (:keybinding "Return")
+  "Evaluate the active Presentation Listener's input buffer."
+  (declare (ignore app))
+  (when *active-session*
+    (session-eval-listener-input *active-session*)))
+
+(define-command launch-docs-window ((obj presentation-object))
+    (:keybinding "Super-d")
+  "Launch a tileable Document Examiner window in the active Activity."
+  (declare (ignore obj))
+  (when (and *active-session* (eq (session-workspace-mode *active-session*) :workspace))
+    (let ((dw (launch-application 'document-examiner (session-engine *active-session*))))
+      (push dw (session-native-windows *active-session*))
+      (%mark-all-native-dirty *active-session*)
+      dw)))
+
+(define-command spawn-terminal ((obj presentation-object))
+    (:keybinding "Super-Return")
+  "Spawn a native Wayland Alacritty terminal inside the active session."
+  (declare (ignore obj))
+  (when *active-session*
+    (%spawn-terminal *active-session*)))
+
+(define-command quit-session ((obj presentation-object))
+    (:keybinding "Super-Escape")
+  "Cleanly exit the active desktop session."
+  (declare (ignore obj))
+  (when *active-session*
+    (setf (session-running-p *active-session*) nil))
+  t)
+
 ;;; ---------------------------------------------------------------------------
 ;;; Interactive Presentation Listener Evaluation (Shared by HUD & Native Window)
 ;;; ---------------------------------------------------------------------------
@@ -218,7 +268,7 @@
                       (listener-app-splice-table
                        (native-window-app (session-listener-win *active-session*)))))
         (and (session-hud *active-session*)
-             (gethash splice-id (lisp-de.overlay::hud-splice-table (session-hud *active-session*)))))))
+             (gethash splice-id (hud-splice-table (session-hud *active-session*)))))))
 
 (defun list-windows ()
   "Return active DESKTOP-WINDOW entries in the current Activity."
@@ -226,29 +276,10 @@
     (engine-list-active-surfaces (session-engine *active-session*))))
 
 (defun %object->presentation-spec (val)
-  (cond
-    ((typep val 'surface-entry)
-     (list val 'desktop-window
-           (format nil "#<DESKTOP-WINDOW ~X ~S>" (surface-entry-id val) (surface-entry-title val))))
-    ((typep val 'setting-descriptor)
-     (list val 'desktop-setting
-           (format nil "#<SETTING ~S=~S>" (setting-name val) (setting-value (setting-name val)))))
-    ((typep val 'protocol-descriptor)
-     (list val 'desktop-protocol
-           (format nil "#<PROTOCOL ~A>" (protocol-name val))))
-    ((typep val 'application-descriptor)
-     (list val 'desktop-application
-           (format nil "#<APP ~A>" (application-name val))))
-    ((typep val 'sbcl-worker)
-     (list val 'worker-handle
-           (format nil "#<WORKER ~S pid=~D ~A>" (worker-name val) (worker-pid val) (worker-status val))))
-    ((typep val 'worker-eval-result)
-     (list val 'worker-result
-           (format nil "#<WORKER-RESULT ~A => ~A (~Dms)>"
-                   (worker-eval-result-worker-name val)
-                   (worker-eval-result-value-str val)
-                   (worker-eval-result-elapsed-ms val))))
-    (t nil)))
+  "Open CLOS presentation lookup via PRESENT-OBJECT."
+  (multiple-value-bind (ptype label) (present-object val)
+    (when (and ptype label)
+      (list val ptype label))))
 
 (defun %collect-presentation-specs (val)
   (let ((single (%object->presentation-spec val)))
@@ -326,53 +357,64 @@ presentation pills into scrollback."
            "alacritty")
      :wait nil :output nil :error nil)))
 
-(defun %handle-global-super-chord (session keysym mods)
-  "Handle Super-modified WM chords. Returns T if consumed."
-  (let ((shift-p (logtest mods #x01))
-        (eng (session-engine session)))
-    (cond
-      ((= keysym #xFF1B) ;; Super+Escape -> clean exit
-       (setf (session-running-p session) nil) t)
-      ((= keysym #xFF09) ;; Super+Tab -> cycle layout
-       (invoke-command 'switch-layout-mode :cycle) t)
-      ((or (= keysym #x3F) (= keysym #x2F)) ;; Super+? -> Visual Probe
-       (invoke-command 'toggle-probe-mode nil) t)
-      ((and shift-p (= keysym #xFF0D)) ;; Super+Shift+Return -> promote master
-       (invoke-command 'promote-master nil) t)
-      ((= keysym #xFF0D) ;; Super+Return -> launch terminal
-       (%spawn-terminal session) t)
-      ((= keysym #x6A) ;; Super+j -> focus next
-       (invoke-command 'focus-next-window nil) t)
-      ((= keysym #x6B) ;; Super+k -> focus prev
-       (invoke-command 'focus-prev-window nil) t)
-      ((= keysym #x6D) ;; Super+m -> toggle monocle
-       (invoke-command 'switch-layout-mode :toggle-monocle) t)
-      ((= keysym #x71) ;; Super+q -> close focused window
-       (let ((foc (find (engine-focused-surface-id eng)
-                        (engine-list-active-surfaces eng)
-                        :key #'surface-entry-id)))
-         (when foc (invoke-command 'close-window foc)))
-       t)
-      ((= keysym #x31) ;; Super+1 -> :dev
-       (invoke-command 'switch-activity :dev) t)
-      ((= keysym #x32) ;; Super+2 -> :web
-       (invoke-command 'switch-activity :web) t)
-      ((= keysym #x33) ;; Super+3 -> :kernel
-       (invoke-command 'switch-activity :kernel) t)
-      ((= keysym #x64) ;; Super+d -> launch Document Examiner native window
-       (when (eq (session-workspace-mode session) :workspace)
-         (let ((dw (launch-application 'document-examiner eng)))
-           (setf (lisp-de.apps::%examiner-on-inspect (native-window-app dw))
-                 (lambda (obj ptype) (%session-inspect session obj ptype)))
-           (push dw (session-native-windows session))
-           (%mark-all-native-dirty session)))
-       t)
-      (t nil))))
+(defparameter *global-keymap*
+  (define-keymap :global-wm
+    "Live introspectable global WM keymap (Super = #x40, Shift = #x01). Rebind live via BIND-KEY."
+    (#x40 #xFF1B quit-session nil)
+    (#x40 #xFF09 switch-layout-mode :cycle)
+    (#x40 #x3F   toggle-probe-mode nil)
+    (#x41 #x3F   toggle-probe-mode nil)
+    (#x40 #x2F   toggle-probe-mode nil)
+    (#x41 #xFF0D promote-master nil)
+    (#x40 #xFF0D spawn-terminal nil)
+    (#x40 #x6A   focus-next-window nil)
+    (#x40 #x6B   focus-prev-window nil)
+    (#x40 #x6D   switch-layout-mode :toggle-monocle)
+    (#x40 #x71   close-window nil)
+    (#x40 #x31   switch-activity :dev)
+    (#x40 #x32   switch-activity :web)
+    (#x40 #x33   switch-activity :kernel)
+    (#x40 #x64   launch-docs-window nil)))
+
+(defun %handle-global-chord (session keysym mods)
+  "Dispatch a key chord through *GLOBAL-KEYMAP*. Returns T if consumed."
+  (let* ((*active-session* session)
+         (clean-mods (logand mods #x4D)))
+    (multiple-value-bind (cmd arg found-p)
+        (lookup-key *global-keymap* clean-mods keysym)
+      (when found-p
+        (invoke-command cmd arg)
+        t))))
+
+(defun %resize-top-bar (session new-w)
+  (let* ((backend (session-backend session))
+         (eng (session-engine session))
+         (w (max 320 new-w))
+         (bar-h 28))
+    (when (/= (session-top-bar-tex session) +hal-handle-null+)
+      (backend-destroy-texture backend (session-top-bar-tex session)))
+    (when (session-top-bar-canvas session)
+      (destroy-rgba-canvas (session-top-bar-canvas session)))
+    (let ((bar-canvas (make-rgba-canvas w bar-h))
+          (bar-tex (backend-create-texture backend w bar-h)))
+      (setf (session-top-bar-canvas session) bar-canvas
+            (session-top-bar-tex session) bar-tex
+            (engine-top-bar-texture eng) bar-tex
+            (session-top-bar-dirty-p session) t)
+      (let ((r (engine-top-bar-rect eng)))
+        (setf (aref r 0) 0.0f0
+              (aref r 1) 0.0f0
+              (aref r 2) (float w 1.0f0)
+              (aref r 3) (float bar-h 1.0f0))))))
 
 (defun %handle-workspace-input (session kind a b c d)
-  (let ((eng (session-engine session))
+  (let ((*active-session* session)
+        (eng (session-engine session))
         (hud (session-hud session)))
     (case kind
+      (:output-changed
+       (%resize-top-bar session a)
+       (%mark-all-native-dirty session))
       (:pointer-motion
        (let ((surf (engine-surface-at-point eng a b)))
          (cond
@@ -386,7 +428,14 @@ presentation pills into scrollback."
             (window-handle-hover (surface-entry-peer surf) eng a b))
            (t
             (when (/= (engine-highlighted-surface-id eng) +hal-handle-null+)
-              (setf (engine-highlighted-surface-id eng) +hal-handle-null+))))))
+              (setf (engine-highlighted-surface-id eng) +hal-handle-null+)
+              (engine-mark-dirty eng))))))
+      (:pointer-axis
+       (let ((surf (engine-surface-at-point eng (engine-pointer-x eng) (engine-pointer-y eng))))
+         (when (and surf (eq (surface-entry-kind surf) :native)
+                    (typep (surface-entry-peer surf) 'native-lisp-window))
+           (when (window-handle-scroll (surface-entry-peer surf) eng a b c)
+             (engine-mark-dirty eng)))))
       (:pointer-button
        (when (and (= c 272) (= d 1))
          (let ((tb-box (%hit-test-boxes *top-bar-hit-boxes* a b)))
@@ -422,23 +471,23 @@ presentation pills into scrollback."
                      (%mark-all-native-dirty session))))))))))
       (:key
        (when (= d +hal-key-pressed+)
-         (let ((super-p (logtest c #x40)))
-           (or (and super-p (%handle-global-super-chord session b c))
-               ;; Route key to focused native Lisp window if one has focus
-               (let ((foc (find (engine-focused-surface-id eng)
-                                (engine-list-active-surfaces eng)
-                                :key #'surface-entry-id)))
-                 (when (and foc (eq (surface-entry-kind foc) :native)
-                            (typep (surface-entry-peer foc) 'native-lisp-window))
-                   (when (window-handle-key (surface-entry-peer foc) eng a b c d)
-                     (%mark-all-native-dirty session)))))))))))
+         (or (%handle-global-chord session b c)
+             ;; Route key to focused native Lisp window if one has focus
+             (let ((foc (find (engine-focused-surface-id eng)
+                              (engine-list-active-surfaces eng)
+                              :key #'surface-entry-id)))
+               (when (and foc (eq (surface-entry-kind foc) :native)
+                          (typep (surface-entry-peer foc) 'native-lisp-window))
+                 (when (window-handle-key (surface-entry-peer foc) eng a b c d)
+                   (%mark-all-native-dirty session))))))))))
 
 (defun %handle-session-input (session kind a b c d &optional (e 0))
   (declare (ignore e))
   (if (eq (session-workspace-mode session) :workspace)
       (%handle-workspace-input session kind a b c d)
       ;; Legacy M1 bottom-HUD mode
-      (let ((eng (session-engine session))
+      (let ((*active-session* session)
+            (eng (session-engine session))
             (hud (session-hud session)))
         (case kind
           (:pointer-motion
@@ -448,26 +497,25 @@ presentation pills into scrollback."
              (hud-handle-click hud eng a b)))
           (:key
            (when (= d +hal-key-pressed+)
-             (let ((super-p (logtest c #x40)))
-               (cond
-                 ((and super-p (%handle-global-super-chord session b c)) t)
-                 ((hud-listener-focused-p hud)
-                  (cond
-                    ((= b #xFF1B)
-                     (setf (hud-listener-focused-p hud) nil
-                           (hud-dirty-p hud) t)
-                     (backend-set-input-grab (engine-backend eng) +hal-grab-none+))
-                    ((= b #xFF0D)
-                     (session-eval-listener-input session))
-                    ((= b #xFF08)
-                     (let ((buf (hud-input-buffer hud)))
-                       (when (> (length buf) 0)
-                         (setf (hud-input-buffer hud) (subseq buf 0 (1- (length buf)))
-                               (hud-dirty-p hud) t))))
-                    ((and (>= b #x20) (<= b #x7E))
-                     (setf (hud-input-buffer hud)
-                           (concatenate 'string (hud-input-buffer hud) (string (code-char b)))
-                           (hud-dirty-p hud) t))))))))))))
+             (cond
+               ((%handle-global-chord session b c) t)
+               ((hud-listener-focused-p hud)
+                (cond
+                  ((= b #xFF1B)
+                   (setf (hud-listener-focused-p hud) nil
+                         (hud-dirty-p hud) t)
+                   (backend-set-input-grab (engine-backend eng) +hal-grab-none+))
+                  ((= b #xFF0D)
+                   (session-eval-listener-input session))
+                  ((= b #xFF08)
+                   (let ((buf (hud-input-buffer hud)))
+                     (when (> (length buf) 0)
+                       (setf (hud-input-buffer hud) (subseq buf 0 (1- (length buf)))
+                             (hud-dirty-p hud) t))))
+                  ((and (>= b #x20) (<= b #x7E))
+                   (setf (hud-input-buffer hud)
+                         (concatenate 'string (hud-input-buffer hud) (string (code-char b)))
+                         (hud-dirty-p hud) t)))))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Sync Helpers (HUD Mode & Unified Workspace Mode)
@@ -509,10 +557,7 @@ presentation pills into scrollback."
       (render-top-status-bar
        (session-top-bar-canvas session) eng
        :display-name (session-display-name session)
-       :probe-p (and (session-hud session) (hud-probe-mode-p (session-hud session)))
-       :on-switch-activity (lambda (act) (invoke-command 'switch-activity act))
-       :on-cycle-layout (lambda () (invoke-command 'switch-layout-mode :cycle))
-       :on-toggle-probe (lambda () (invoke-command 'toggle-probe-mode nil)))
+       :probe-p (and (session-hud session) (hud-probe-mode-p (session-hud session))))
       (let ((tc (session-top-bar-canvas session)))
         (backend-upload-texture (session-backend session)
                                 (session-top-bar-tex session)
@@ -671,14 +716,9 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
     (engine-set-layout-mode engine initial-layout)
 
     ;; Launch tileable Native Lisp Windows via DEFINE-APPLICATION!
+    ;; All inter-app communication flows through typed DEFINE-COMMAND calls — zero ad-hoc callbacks.
     (let ((lwin (launch-application 'presentation-listener engine :activity :dev)))
-      (setf (lisp-de.apps::%listener-on-inspect (native-window-app lwin))
-            (lambda (obj ptype) (%session-inspect session obj ptype))
-            (lisp-de.apps::%listener-on-eval (native-window-app lwin))
-            (lambda (app)
-              (declare (ignore app))
-              (session-eval-listener-input session))
-            (session-listener-win session) lwin)
+      (setf (session-listener-win session) lwin)
       (push lwin (session-native-windows session)))
 
     (when launch-inspector-p
@@ -688,8 +728,6 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
 
     (when launch-docs-p
       (let ((dwin (launch-application 'document-examiner engine :activity :dev)))
-        (setf (lisp-de.apps::%examiner-on-inspect (native-window-app dwin))
-              (lambda (obj ptype) (%session-inspect session obj ptype)))
         (push dwin (session-native-windows session))))
 
     (session-sync-workspace session :force t)
@@ -699,6 +737,13 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
 (defun destroy-desktop-session (session)
   (when session
     (setf (session-running-p session) nil)
+    ;; Wake any REPL thread blocked on the main-loop eval mailbox
+    (sb-thread:with-mutex ((%session-eval-lock session))
+      (dolist (req (%session-eval-queue session))
+        (setf (%eval-request-done-p req) t
+              (%eval-request-error-string req) "Session shutting down"))
+      (setf (%session-eval-queue session) nil)
+      (sb-thread:condition-broadcast (%session-eval-cond session)))
     (dolist (wk (list-workers))
       (ignore-errors (destroy-worker wk)))
     (dolist (nw (session-native-windows session))
@@ -724,15 +769,60 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
     (when (eq *active-session* session)
       (setf *active-session* nil))))
 
+;;; ---------------------------------------------------------------------------
+;;; Thread-Safe Main-Loop Eval Mailbox & Idle-Aware Session Step
+;;; ---------------------------------------------------------------------------
+
+(defun %session-enqueue-eval (session form)
+  "Enqueue FORM for race-free execution on the desktop main thread and wait for its result."
+  (let ((req (make-%eval-request :form form)))
+    (sb-thread:with-mutex ((%session-eval-lock session))
+      (setf (%session-eval-queue session)
+            (nconc (%session-eval-queue session) (list req)))
+      (loop until (or (%eval-request-done-p req)
+                      (not (session-running-p session)))
+            do (sb-thread:condition-wait (%session-eval-cond session)
+                                         (%session-eval-lock session)
+                                         :timeout 0.05)))
+    (values (%eval-request-values req) (%eval-request-error-string req))))
+
+(defun %session-drain-eval-queue (session)
+  "Execute any pending REPL forms on the desktop main thread."
+  (let ((pending nil))
+    (sb-thread:with-mutex ((%session-eval-lock session))
+      (setf pending (%session-eval-queue session)
+            (%session-eval-queue session) nil))
+    (when pending
+      (let ((*active-session* session))
+        (dolist (req pending)
+          (handler-case
+              (let ((vals (multiple-value-list (eval (%eval-request-form req)))))
+                (setf (%eval-request-values req) vals)
+                (%mark-all-native-dirty session)
+                (when (session-hud session)
+                  (setf (hud-dirty-p (session-hud session)) t)))
+            (error (c)
+              (setf (%eval-request-error-string req) (princ-to-string c))))))
+      (sb-thread:with-mutex ((%session-eval-lock session))
+        (dolist (req pending)
+          (setf (%eval-request-done-p req) t))
+        (sb-thread:condition-broadcast (%session-eval-cond session))))))
+
 (defun session-step (session &key (timeout-ms 16))
+  "Pump one idle-aware desktop cycle: drain REPL mailbox, wait for HAL events,
+and commit to Tier 0 ONLY when scene or native pane state actually changed."
+  (%session-drain-eval-queue session)
   (backend-wait-events (session-backend session) timeout-ms)
-  (let ((gc-b (engine-tick (session-engine session))))
+  (%session-drain-eval-queue session)
+  (let* ((eng (session-engine session))
+         (gc-b (engine-tick eng :force-commit nil)))
     (when (session-sync-hud session)
-      (engine-tick (session-engine session)))
+      (engine-mark-dirty eng)
+      (engine-tick eng :force-commit nil))
     gc-b))
 
 ;;; ---------------------------------------------------------------------------
-;;; Live TCP REPL / SLIME-Ready Server
+;;; Live TCP REPL / SLIME-Ready Server (Dispatches via Main-Loop Eval Mailbox)
 ;;; ---------------------------------------------------------------------------
 
 (defun %try-start-swank (port)
@@ -761,20 +851,17 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
                                        client :input t :output t :buffering :line)))
                          (unwind-protect
                               (progn
-                                (format stream ";; lisp-de live SBCL REPL (127.0.0.1:~D) — *active-session* bound~%" port)
+                                (format stream ";; lisp-de live SBCL REPL (127.0.0.1:~D) — main-thread mailbox active~%" port)
                                 (loop while (session-running-p session) do
                                   (format stream "LISP-DE> ")
                                   (finish-output stream)
                                   (let ((form (read stream nil :eof)))
                                     (when (eq form :eof) (return))
-                                    (handler-case
-                                        (let ((vals (multiple-value-list (eval form))))
-                                          (format stream "~{~S~^~%~}~%" vals)
-                                          (%mark-all-native-dirty session)
-                                          (when (session-hud session)
-                                            (setf (hud-dirty-p (session-hud session)) t)))
-                                      (error (c)
-                                        (format stream ";; ERROR: ~A~%" c))))))
+                                    (multiple-value-bind (vals err-str)
+                                        (%session-enqueue-eval session form)
+                                      (if err-str
+                                          (format stream ";; ERROR: ~A~%" err-str)
+                                          (format stream "~{~S~^~%~}~%" vals))))))
                            (ignore-errors (close stream))
                            (ignore-errors (sb-bsd-sockets:socket-close client))))
                      (error () (return)))))

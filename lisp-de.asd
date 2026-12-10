@@ -12,6 +12,7 @@
      (:file "hal-abi")
      (:file "tier1")
      (:file "worker")
+     (:file "canvas")
      (:file "overlay")
      (:file "windows")
      (:file "apps")

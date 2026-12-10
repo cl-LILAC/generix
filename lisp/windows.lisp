@@ -21,7 +21,9 @@
   (:generic window-handle-click (window engine screen-x screen-y button)
    "Deliver a pointer click at screen coordinates to WINDOW. Returns hit box or T if consumed.")
   (:generic window-handle-hover (window engine screen-x screen-y)
-   "Deliver pointer motion to WINDOW for presentation hover feedback."))
+   "Deliver pointer motion to WINDOW for presentation hover feedback.")
+  (:generic window-handle-scroll (window engine dx dy discrete)
+   "Deliver pointer scroll axis deltas to WINDOW. Returns T if consumed."))
 
 (define-protocol application-protocol
   "Minimal Genera-style application protocol hosted inside a NATIVE-LISP-WINDOW."
@@ -32,7 +34,9 @@
   (:generic app-handle-key (app window engine keycode keysym modifiers state)
    "Handle a key press when WINDOW is focused. Return T if consumed.")
   (:generic app-handle-click (app window engine hit-box)
-   "Handle a click on HIT-BOX inside WINDOW."))
+   "Handle a click on HIT-BOX inside WINDOW.")
+  (:generic app-handle-scroll (app window engine dx dy discrete)
+   "Handle pointer scroll events inside WINDOW. Return T if consumed."))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Unified CLOS Window Hierarchy
@@ -72,6 +76,23 @@
 (defmethod window-handle-hover ((w foreign-wayland-window) engine sx sy)
   (declare (ignore w engine sx sy))
   nil)
+
+(defmethod window-handle-scroll ((w foreign-wayland-window) engine dx dy discrete)
+  (declare (ignore w engine dx dy discrete))
+  nil)
+
+(defmethod app-handle-scroll (app win engine dx dy discrete)
+  "Default scroll handler for native applications: adjusts NATIVE-WINDOW-SCROLL-OFFSET."
+  (declare (ignore app engine dx))
+  (let ((delta (cond ((/= discrete 0) discrete)
+                     ((> dy 0.0f0) 1)
+                     ((< dy 0.0f0) -1)
+                     (t 0))))
+    (when (/= delta 0)
+      (setf (native-window-scroll-offset win)
+            (max 0 (+ (native-window-scroll-offset win) delta))
+            (native-window-dirty-p win) t)
+      t)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Native Lisp Window (First-Class Peer to Foreign Wayland Surfaces!)
@@ -198,7 +219,7 @@
          (foc-p (= (surface-entry-id entry) (engine-focused-surface-id (pane-ctx-engine pane)))))
     (canvas-fill-rect c 0 0 w 28 (if foc-p #x1D2840FF bg-rgba))
     (canvas-fill-rect c 0 28 w 2 (if foc-p accent-rgba #x344363FF))
-    (canvas-draw-text c (lisp-de.overlay:%truncate-str title (max 14 (truncate (- w 120) 8)))
+    (canvas-draw-text c (truncate-text title (max 14 (truncate (- w 120) 8)))
                       10 6 (if foc-p #xFFFFFFFF #xC0CAF5FF) :scale 2)
     ;; Close [x] presentation pill
     (let ((cx (- w 28)))
@@ -210,7 +231,7 @@
                           (declare (ignore h))
                           (window-close-request win eng))))
     (when badge
-      (let* ((bw (+ (lisp-de.overlay:%measure-text badge :scale 1) 12))
+      (let* ((bw (+ (measure-text badge :scale 1) 12))
              (bx (- w 34 bw)))
         (canvas-fill-rect c bx 5 bw 18 #x101521FF)
         (canvas-stroke-rect c bx 5 bw 18 1 #x7AA2F7FF)
@@ -230,7 +251,7 @@
          (max-ch (max 10 (truncate avail (if (>= scale 2) 9 8)))))
     (when (< y (- (pane-ctx-height pane) 14))
       (canvas-draw-text (pane-ctx-canvas pane)
-                        (lisp-de.overlay:%truncate-str text max-ch)
+                        (truncate-text text max-ch)
                         x y color :scale scale)
       (incf (pane-ctx-cursor-y pane) (if (>= scale 2) 22 17)))))
 
@@ -243,8 +264,8 @@
     (when (< y (- (pane-ctx-height pane) 22))
       (let* ((hl (or (and obj (eq obj (pane-ctx-hovered-obj pane)))
                      (equal label (pane-ctx-hovered-label pane))))
-             (tlbl (lisp-de.overlay:%truncate-str label (max 12 (truncate (- max-w 16) 8))))
-             (bw (min max-w (+ (lisp-de.overlay:%measure-text tlbl :scale 1) 16))))
+             (tlbl (truncate-text label (max 12 (truncate (- max-w 16) 8))))
+             (bw (min max-w (+ (measure-text tlbl :scale 1) 16))))
         (canvas-fill-rect (pane-ctx-canvas pane) x y bw 22 (if hl #x322818FF bg-rgba))
         (canvas-stroke-rect (pane-ctx-canvas pane) x y bw 22 (if hl 2 1) (if hl #xE0AF68FF border-rgba))
         (canvas-draw-text (pane-ctx-canvas pane) tlbl (+ x 8) (+ y 4) (if hl #xFFE5B4FF fg-rgba) :scale 1)
@@ -261,7 +282,7 @@
         (destructuring-bind (label obj ptype border-rgba &optional action-fn) spec
           (let* ((hl (or (and obj (eq obj (pane-ctx-hovered-obj pane)))
                          (equal label (pane-ctx-hovered-label pane))))
-                 (bw (+ (lisp-de.overlay:%measure-text label :scale 1) 14)))
+                 (bw (+ (measure-text label :scale 1) 14)))
             (when (< (+ x bw) limit)
               (canvas-fill-rect (pane-ctx-canvas pane) x y bw 22 (if hl #x322818FF #x192235FF))
               (canvas-stroke-rect (pane-ctx-canvas pane) x y bw 22 (if hl 2 1)
@@ -280,7 +301,7 @@
     (canvas-fill-rect (pane-ctx-canvas pane) x y bw 26 (if focused-p #x1B263BFF #x131926FF))
     (canvas-stroke-rect (pane-ctx-canvas pane) x y bw 26 1 (if focused-p #x7DCFFFFF #x2F3B57FF))
     (canvas-draw-text (pane-ctx-canvas pane)
-                      (lisp-de.overlay:%truncate-str full (max 16 (truncate (- bw 12) 8)))
+                      (truncate-text full (max 16 (truncate (- bw 12) 8)))
                       (+ x 8) (+ y 5) #x7DCFFFFF :scale 2)
     (%pane-record-box pane x y bw 26 :prompt 'presentation-object "[PROMPT]" action-fn)
     (incf (pane-ctx-cursor-y pane) 32)))
@@ -314,6 +335,7 @@
                               0 0 (canvas-width c) (canvas-height c)
                               (canvas-sap c) (* (canvas-width c) 4)))
     (setf (native-window-dirty-p w) nil)
+    (engine-mark-dirty engine)
     t))
 
 (defun native-window-sync (w engine &key force)
@@ -329,7 +351,8 @@
                       (surface-entry-id (presentation-box-object box))
                       +hal-handle-null+)))
       (when (/= new-hl (engine-highlighted-surface-id engine))
-        (setf (engine-highlighted-surface-id engine) new-hl)))
+        (setf (engine-highlighted-surface-id engine) new-hl)
+        (engine-mark-dirty engine)))
     (unless (eq box prev)
       (setf (native-window-dirty-p w) t))
     box))
@@ -348,6 +371,12 @@
 
 (defmethod window-handle-key ((w native-lisp-window) engine kc ks mods st)
   (let ((handled (app-handle-key (native-window-app w) w engine kc ks mods st)))
+    (when handled
+      (setf (native-window-dirty-p w) t))
+    handled))
+
+(defmethod window-handle-scroll ((w native-lisp-window) engine dx dy discrete)
+  (let ((handled (app-handle-scroll (native-window-app w) w engine dx dy discrete)))
     (when handled
       (setf (native-window-dirty-p w) t))
     handled))

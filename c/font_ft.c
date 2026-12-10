@@ -152,3 +152,46 @@ int lispde_font_draw_ascii(lispde_font_t *f, uint8_t *rgba_buf, int buf_w, int b
     }
     return pen_x - x;
 }
+
+/* Premultiplied BGRA8888 (little-endian DRM_FORMAT_ARGB8888) fast-path text renderer */
+int lispde_font_draw_ascii_bgra(lispde_font_t *f, uint8_t *bgra_buf, int buf_w, int buf_h,
+                                int x, int y, uint32_t rgba_u32, const char *text) {
+    if (!f || !bgra_buf || !text) return 0;
+    uint32_t sr = (rgba_u32 >> 24) & 0xFFu;
+    uint32_t sg = (rgba_u32 >> 16) & 0xFFu;
+    uint32_t sb = (rgba_u32 >>  8) & 0xFFu;
+    uint32_t sa = (rgba_u32 >>  0) & 0xFFu;
+
+    int pen_x = x;
+    int baseline = y + f->ascender;
+
+    for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
+        unsigned char ch = (*p < 128) ? *p : (unsigned char)'?';
+        const cached_glyph_t *g = &f->ascii[ch];
+        if (g->alpha) {
+            int gx0 = pen_x + g->left;
+            int gy0 = baseline - g->top;
+            for (int r = 0; r < g->rows; r++) {
+                int dy = gy0 + r;
+                if (dy < 0 || dy >= buf_h) continue;
+                for (int c = 0; c < g->width; c++) {
+                    int dx = gx0 + c;
+                    if (dx < 0 || dx >= buf_w) continue;
+                    uint32_t cov = g->alpha[(size_t)r * (size_t)g->width + (size_t)c];
+                    if (cov == 0) continue;
+                    uint32_t a = (cov * sa + 127u) / 255u;
+                    uint32_t inv = 255u - a;
+                    uint8_t *dst = bgra_buf + ((size_t)dy * (size_t)buf_w + (size_t)dx) * 4u;
+                    /* Premultiplied Porter-Duff over: dst_premul = src_premul + dst_premul * (1 - a) */
+                    dst[0] = (uint8_t)((sb * a + (uint32_t)dst[0] * inv + 127u) / 255u);
+                    dst[1] = (uint8_t)((sg * a + (uint32_t)dst[1] * inv + 127u) / 255u);
+                    dst[2] = (uint8_t)((sr * a + (uint32_t)dst[2] * inv + 127u) / 255u);
+                    uint32_t out_a = a + ((uint32_t)dst[3] * inv + 127u) / 255u;
+                    dst[3] = (uint8_t)(out_a > 255u ? 255u : out_a);
+                }
+            }
+        }
+        pen_x += g->advance;
+    }
+    return pen_x - x;
+}

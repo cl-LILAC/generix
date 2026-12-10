@@ -272,6 +272,10 @@ hal_frame_swap_t   *hal_get_frame_swap(hal_ctx_t *ctx);
 hal_frame_buffer_t *hal_begin_frame(hal_ctx_t *ctx, hal_handle_t output_id);
 void                hal_commit_frame(hal_ctx_t *ctx, hal_frame_buffer_t *buf);
 
+/* Texture pixel formats */
+#define HAL_TEX_FMT_RGBA8888        0u  /* Straight alpha R,G,B,A bytes (C converts to premul ARGB) */
+#define HAL_TEX_FMT_BGRA8888_PREMUL 1u  /* Premultiplied B,G,R,A bytes (zero-swizzle memcpy fast path) */
+
 /* Surface, Cursor, Texture & Emergency Control */
 void         hal_surface_configure(hal_ctx_t *ctx, hal_handle_t surface_id,
                                    uint32_t width, uint32_t height, uint32_t state_flags);
@@ -311,6 +315,9 @@ void         hal_mock_inject_key(hal_ctx_t *ctx, uint32_t keycode, uint32_t keys
                                  uint32_t modifiers, uint32_t state);
 uint64_t     hal_mock_get_scanout_count(hal_ctx_t *ctx);
 uint32_t     hal_mock_get_last_op_count(hal_ctx_t *ctx);
+
+/* Frame commit telemetry (available on all backends for idle 0-commit verification) */
+uint64_t     hal_get_commit_count(hal_ctx_t *ctx);
 
 #ifdef __cplusplus
 }

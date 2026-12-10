@@ -1,283 +1,8 @@
 (in-package #:lisp-de.overlay)
 
 ;;; ---------------------------------------------------------------------------
-;;; Optional FreeType2 Anti-Aliased Font Helper (build/liblispde_font.so)
+;;; Interactive Bottom-HUD State (Legacy M1 HUD — Canvas primitives in lisp-de.canvas)
 ;;; ---------------------------------------------------------------------------
-
-(sb-alien:define-alien-routine ("lispde_font_open" %ft-open)
-    sb-sys:system-area-pointer
-  (path sb-alien:c-string)
-  (px-size sb-alien:int))
-
-(sb-alien:define-alien-routine ("lispde_font_close" %ft-close)
-    sb-alien:void
-  (font sb-sys:system-area-pointer))
-
-(sb-alien:define-alien-routine ("lispde_font_measure_ascii" %ft-measure)
-    sb-alien:int
-  (font sb-sys:system-area-pointer)
-  (text sb-alien:c-string))
-
-(sb-alien:define-alien-routine ("lispde_font_draw_ascii" %ft-draw)
-    sb-alien:int
-  (font sb-sys:system-area-pointer)
-  (rgba-buf sb-sys:system-area-pointer)
-  (buf-w sb-alien:int)
-  (buf-h sb-alien:int)
-  (x sb-alien:int)
-  (y sb-alien:int)
-  (rgba-u32 (sb-alien:unsigned 32))
-  (text sb-alien:c-string))
-
-(defvar *font-lib-loaded* nil)
-(defvar *font-regular* nil)  ;; 13px crisp monospace
-(defvar *font-large* nil)    ;; 15px crisp header/prompt monospace
-
-(defparameter *candidate-mono-fonts*
-  '("/usr/share/fonts/TTF/Hack-Regular.ttf"
-    "/usr/share/fonts/TTF/DejaVuSansMono.ttf"
-    "/usr/share/fonts/TTF/MesloLGLNerdFontMono-Regular.ttf"
-    "/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf"))
-
-(defun load-font-library (&optional (path "build/liblispde_font.so"))
-  (handler-case
-      (let ((truename (namestring (truename path))))
-        (unless *font-lib-loaded*
-          (sb-alien:load-shared-object truename :dont-save t)
-          (setf *font-lib-loaded* t))
-        t)
-    (error () nil)))
-
-(defun ensure-fonts-loaded (&optional (lib-path "build/liblispde_font.so"))
-  (when (and (not *font-regular*) (load-font-library lib-path))
-    (let ((ttf (find-if #'probe-file *candidate-mono-fonts*)))
-      (when ttf
-        (let ((f13 (%ft-open ttf 13))
-              (f15 (%ft-open ttf 15)))
-          (unless (sb-sys:sap= f13 (sb-sys:int-sap 0))
-            (setf *font-regular* f13))
-          (unless (sb-sys:sap= f15 (sb-sys:int-sap 0))
-            (setf *font-large* f15))))))
-  (not (null *font-regular*)))
-
-;;; ---------------------------------------------------------------------------
-;;; Off-Heap RGBA8 Canvas (Lives completely outside SBCL's GC heap!)
-;;; ---------------------------------------------------------------------------
-
-(defstruct (rgba-canvas (:constructor %make-rgba-canvas)
-                        (:conc-name canvas-))
-  (width 0 :type (unsigned-byte 32))
-  (height 0 :type (unsigned-byte 32))
-  (alien nil)
-  (sap (sb-sys:int-sap 0) :type sb-sys:system-area-pointer))
-
-(defun make-rgba-canvas (width height)
-  (let* ((nbytes (* width height 4))
-         (alien (sb-alien:make-alien (sb-alien:unsigned 8) nbytes)))
-    (%make-rgba-canvas :width width
-                       :height height
-                       :alien alien
-                       :sap (sb-alien:alien-sap alien))))
-
-(defun destroy-rgba-canvas (canvas)
-  (when (canvas-alien canvas)
-    (sb-alien:free-alien (canvas-alien canvas))
-    (setf (canvas-alien canvas) nil)))
-
-(defun canvas-fill-rect (canvas x y w h rgba)
-  (declare (type rgba-canvas canvas)
-           (type fixnum x y w h)
-           (type (unsigned-byte 32) rgba)
-           (optimize (speed 3) (safety 1)))
-  (let* ((cw (the fixnum (canvas-width canvas)))
-         (ch (the fixnum (canvas-height canvas)))
-         (sap (canvas-sap canvas))
-         (x0 (max 0 x))
-         (y0 (max 0 y))
-         (x1 (min cw (+ x w)))
-         (y1 (min ch (+ y h)))
-         (r (ldb (byte 8 24) rgba))
-         (g (ldb (byte 8 16) rgba))
-         (b (ldb (byte 8 8) rgba))
-         (a (ldb (byte 8 0) rgba)))
-    (declare (type fixnum cw ch x0 y0 x1 y1))
-    (loop for py fixnum from y0 below y1 do
-      (let ((row-off (the fixnum (* (the fixnum (* py cw)) 4))))
-        (declare (type fixnum row-off))
-        (loop for px fixnum from x0 below x1 do
-          (let ((off (the fixnum (+ row-off (the fixnum (* px 4))))))
-            (setf (sb-sys:sap-ref-8 sap (+ off 0)) r
-                  (sb-sys:sap-ref-8 sap (+ off 1)) g
-                  (sb-sys:sap-ref-8 sap (+ off 2)) b
-                  (sb-sys:sap-ref-8 sap (+ off 3)) a)))))))
-
-(defun canvas-clear (canvas rgba)
-  (canvas-fill-rect canvas 0 0 (canvas-width canvas) (canvas-height canvas) rgba))
-
-(defun canvas-stroke-rect (canvas x y w h thickness rgba)
-  (canvas-fill-rect canvas x y w thickness rgba)
-  (canvas-fill-rect canvas x (+ y (- h thickness)) w thickness rgba)
-  (canvas-fill-rect canvas x y thickness h rgba)
-  (canvas-fill-rect canvas (+ x (- w thickness)) y thickness h rgba))
-
-;;; ---------------------------------------------------------------------------
-;;; Built-In 8x8 Fallback Bitmap Font (Used if FreeType2 is unavailable)
-;;; ---------------------------------------------------------------------------
-
-(defparameter *font-8x8*
-  (let ((tbl (make-hash-table :test #'eql)))
-    (dolist (entry
-             '((#\Space #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00)
-               (#\!     #x18 #x18 #x18 #x18 #x18 #x00 #x18 #x00)
-               (#\"     #x66 #x66 #x24 #x00 #x00 #x00 #x00 #x00)
-               (#\#     #x36 #x7F #x36 #x36 #x7F #x36 #x00 #x00)
-               (#\$     #x18 #x3E #x60 #x3C #x06 #x7C #x18 #x00)
-               (#\%     #x62 #x64 #x08 #x10 #x26 #x46 #x00 #x00)
-               (#\&     #x38 #x44 #x38 #x72 #x4C #x4C #x3A #x00)
-               (#\'     #x18 #x18 #x30 #x00 #x00 #x00 #x00 #x00)
-               (#\(     #x0C #x18 #x30 #x30 #x30 #x18 #x0C #x00)
-               (#\)     #x30 #x18 #x0C #x0C #x0C #x18 #x30 #x00)
-               (#\*     #x00 #x66 #x3C #xFF #x3C #x66 #x00 #x00)
-               (#\+     #x00 #x18 #x18 #x7E #x18 #x18 #x00 #x00)
-               (#\,     #x00 #x00 #x00 #x00 #x00 #x18 #x18 #x30)
-               (#\-     #x00 #x00 #x00 #x7E #x00 #x00 #x00 #x00)
-               (#\.     #x00 #x00 #x00 #x00 #x00 #x18 #x18 #x00)
-               (#\/     #x02 #x04 #x08 #x10 #x20 #x40 #x00 #x00)
-               (#\0     #x3C #x66 #x6E #x76 #x66 #x66 #x3C #x00)
-               (#\1     #x18 #x38 #x18 #x18 #x18 #x18 #x7E #x00)
-               (#\2     #x3C #x66 #x06 #x1C #x30 #x60 #x7E #x00)
-               (#\3     #x3C #x66 #x06 #x1C #x06 #x66 #x3C #x00)
-               (#\4     #x0C #x1C #x3C #x6C #x7E #x0C #x0C #x00)
-               (#\5     #x7E #x60 #x7C #x06 #x06 #x66 #x3C #x00)
-               (#\6     #x1C #x30 #x60 #x7C #x66 #x66 #x3C #x00)
-               (#\7     #x7E #x66 #x0C #x18 #x18 #x18 #x18 #x00)
-               (#\8     #x3C #x66 #x66 #x3C #x66 #x66 #x3C #x00)
-               (#\9     #x3C #x66 #x66 #x3E #x06 #x0C #x38 #x00)
-               (#\:     #x00 #x18 #x18 #x00 #x18 #x18 #x00 #x00)
-               (#\;     #x00 #x18 #x18 #x00 #x18 #x18 #x30 #x00)
-               (#\<     #x0C #x18 #x30 #x60 #x30 #x18 #x0C #x00)
-               (#\=     #x00 #x00 #x7E #x00 #x7E #x00 #x00 #x00)
-               (#\>     #x30 #x18 #x0C #x06 #x0C #x18 #x30 #x00)
-               (#\?     #x3C #x66 #x06 #x1C #x18 #x00 #x18 #x00)
-               (#\@     #x3C #x66 #x6E #x6A #x6E #x60 #x3C #x00)
-               (#\A     #x18 #x3C #x66 #x66 #x7E #x66 #x66 #x00)
-               (#\B     #x7C #x66 #x66 #x7C #x66 #x66 #x7C #x00)
-               (#\C     #x3C #x66 #x60 #x60 #x60 #x66 #x3C #x00)
-               (#\D     #x78 #x6C #x66 #x66 #x66 #x6C #x78 #x00)
-               (#\E     #x7E #x60 #x60 #x7C #x60 #x60 #x7E #x00)
-               (#\F     #x7E #x60 #x60 #x7C #x60 #x60 #x60 #x00)
-               (#\G     #x3C #x66 #x60 #x6E #x66 #x66 #x3E #x00)
-               (#\H     #x66 #x66 #x66 #x7E #x66 #x66 #x66 #x00)
-               (#\I     #x3C #x18 #x18 #x18 #x18 #x18 #x3C #x00)
-               (#\J     #x1E #x0C #x0C #x0C #x6C #x6C #x38 #x00)
-               (#\K     #x66 #x6C #x78 #x70 #x78 #x6C #x66 #x00)
-               (#\L     #x60 #x60 #x60 #x60 #x60 #x60 #x7E #x00)
-               (#\M     #x63 #x77 #x7F #x6B #x63 #x63 #x63 #x00)
-               (#\N     #x66 #x76 #x7E #x7E #x6E #x66 #x66 #x00)
-               (#\O     #x3C #x66 #x66 #x66 #x66 #x66 #x3C #x00)
-               (#\P     #x7C #x66 #x66 #x7C #x60 #x60 #x60 #x00)
-               (#\Q     #x3C #x66 #x66 #x66 #x6A #x6C #x36 #x00)
-               (#\R     #x7C #x66 #x66 #x7C #x6C #x66 #x66 #x00)
-               (#\S     #x3C #x66 #x60 #x3C #x06 #x66 #x3C #x00)
-               (#\T     #x7E #x18 #x18 #x18 #x18 #x18 #x18 #x00)
-               (#\U     #x66 #x66 #x66 #x66 #x66 #x66 #x3C #x00)
-               (#\V     #x66 #x66 #x66 #x66 #x66 #x3C #x18 #x00)
-               (#\W     #x63 #x63 #x63 #x6B #x7F #x77 #x63 #x00)
-               (#\X     #x66 #x66 #x3C #x18 #x3C #x66 #x66 #x00)
-               (#\Y     #x66 #x66 #x66 #x3C #x18 #x18 #x18 #x00)
-               (#\Z     #x7E #x06 #x0C #x18 #x30 #x60 #x7E #x00)
-               (#\[     #x3C #x30 #x30 #x30 #x30 #x30 #x3C #x00)
-               (#\\     #x40 #x20 #x10 #x08 #x04 #x02 #x00 #x00)
-               (#\]     #x3C #x0C #x0C #x0C #x0C #x0C #x3C #x00)
-               (#\^     #x18 #x3C #x66 #x00 #x00 #x00 #x00 #x00)
-               (#\_     #x00 #x00 #x00 #x00 #x00 #x00 #x7E #x00)
-               (#\{     #x0E #x18 #x18 #x70 #x18 #x18 #x0E #x00)
-               (#\|     #x18 #x18 #x18 #x00 #x18 #x18 #x18 #x00)
-               (#\}     #x70 #x18 #x18 #x0E #x18 #x18 #x70 #x00)
-               (#\~     #x36 #x6C #x00 #x00 #x00 #x00 #x00 #x00)
-               (#\a     #x00 #x00 #x3C #x06 #x3E #x66 #x3E #x00)
-               (#\b     #x60 #x60 #x7C #x66 #x66 #x66 #x7C #x00)
-               (#\c     #x00 #x00 #x3C #x66 #x60 #x66 #x3C #x00)
-               (#\d     #x06 #x06 #x3E #x66 #x66 #x66 #x3E #x00)
-               (#\e     #x00 #x00 #x3C #x66 #x7E #x60 #x3C #x00)
-               (#\f     #x1C #x30 #x7C #x30 #x30 #x30 #x30 #x00)
-               (#\g     #x00 #x00 #x3E #x66 #x66 #x3E #x06 #x3C)
-               (#\h     #x60 #x60 #x7C #x66 #x66 #x66 #x66 #x00)
-               (#\i     #x18 #x00 #x38 #x18 #x18 #x18 #x3C #x00)
-               (#\j     #x0C #x00 #x1C #x0C #x0C #x0C #x6C #x38)
-               (#\k     #x60 #x60 #x66 #x6C #x78 #x6C #x66 #x00)
-               (#\l     #x38 #x18 #x18 #x18 #x18 #x18 #x3C #x00)
-               (#\m     #x00 #x00 #x66 #x7F #x7F #x6B #x63 #x00)
-               (#\n     #x00 #x00 #x7C #x66 #x66 #x66 #x66 #x00)
-               (#\o     #x00 #x00 #x3C #x66 #x66 #x66 #x3C #x00)
-               (#\p     #x00 #x00 #x7C #x66 #x66 #x7C #x60 #x60)
-               (#\q     #x00 #x00 #x3E #x66 #x66 #x3E #x06 #x06)
-               (#\r     #x00 #x00 #x6E #x70 #x60 #x60 #x60 #x00)
-               (#\s     #x00 #x00 #x3E #x60 #x3C #x06 #x7C #x00)
-               (#\t     #x30 #x30 #x7C #x30 #x30 #x30 #x1C #x00)
-               (#\u     #x00 #x00 #x66 #x66 #x66 #x66 #x3E #x00)
-               (#\v     #x00 #x00 #x66 #x66 #x66 #x3C #x18 #x00)
-               (#\w     #x00 #x00 #x63 #x6B #x7F #x3E #x36 #x00)
-               (#\x     #x00 #x00 #x66 #x3C #x18 #x3C #x66 #x00)
-               (#\y     #x00 #x00 #x66 #x66 #x66 #x3E #x06 #x3C)
-               (#\z     #x00 #x00 #x7E #x0C #x18 #x30 #x7E #x00)))
-      (setf (gethash (car entry) tbl)
-            (make-array 8 :element-type '(unsigned-byte 8)
-                          :initial-contents (cdr entry))))
-    tbl))
-
-(defun %draw-char-bitmap (canvas ch x y scale rgba)
-  (let ((glyph (or (gethash ch *font-8x8*)
-                   (gethash (char-upcase ch) *font-8x8*)
-                   (gethash #\? *font-8x8*))))
-    (dotimes (row 8)
-      (let ((bits (aref glyph row)))
-        (dotimes (col 8)
-          (when (logbitp (- 7 col) bits)
-            (canvas-fill-rect canvas
-                              (+ x (* col scale))
-                              (+ y (* row scale))
-                              scale scale rgba)))))))
-
-(defun %measure-text (text &key (scale 1))
-  (let ((font (if (>= scale 2) *font-large* *font-regular*)))
-    (if font
-        (%ft-measure font text)
-        (* (length text) 8 scale))))
-
-(defun canvas-draw-text (canvas text x y rgba &key (scale 1))
-  "Draw TEXT using crisp anti-aliased FreeType2 when loaded, falling back to 8x8 bitmap."
-  (let ((font (if (>= scale 2) *font-large* *font-regular*)))
-    (if font
-        (%ft-draw font (canvas-sap canvas)
-                  (canvas-width canvas) (canvas-height canvas)
-                  x y rgba text)
-        (let ((cx x)
-              (step (* 8 scale)))
-          (loop for ch across text do
-            (%draw-char-bitmap canvas ch cx y scale rgba)
-            (incf cx step))
-          (- cx x)))))
-
-;;; ---------------------------------------------------------------------------
-;;; Presentation Bounding Boxes, Listener Scrollback & Interactive HUD State
-;;; ---------------------------------------------------------------------------
-
-(defstruct presentation-box
-  (x 0 :type fixnum)        ;; Screen-space X
-  (y 0 :type fixnum)        ;; Screen-space Y
-  (w 0 :type fixnum)
-  (h 0 :type fixnum)
-  (object nil)              ;; Live Lisp object
-  (ptype t :type symbol)    ;; Presentation type symbol
-  (label "" :type simple-string)
-  (action-fn nil))          ;; Optional (LAMBDA (HUD ENGINE)) on click
-
-(defstruct listener-entry
-  (input "" :type simple-string)
-  (output-label "" :type simple-string)
-  (objects nil :type list)  ;; List of (OBJECT PTYPE LABEL) presentation pills
-  (error-p nil :type boolean))
 
 (defstruct (hud-state (:conc-name hud-))
   (hit-boxes nil :type list)
@@ -351,7 +76,8 @@
               (t +hal-handle-null+))))
       (when (/= new-hl (engine-highlighted-surface-id engine))
         (setf (engine-highlighted-surface-id engine) new-hl
-              changed t)))
+              changed t)
+        (engine-mark-dirty engine)))
     (when (or changed (hud-draw-cursor-p hud))
       (setf (hud-dirty-p hud) t))
     box))
@@ -420,11 +146,6 @@
               (backend-focus-surface (engine-backend engine) 0 (surface-entry-id surf))))))
        nil))))
 
-(defun %truncate-str (s max-chars)
-  (if (> (length s) max-chars)
-      (concatenate 'string (subseq s 0 (max 0 (- max-chars 2))) "..")
-      s))
-
 ;;; ---------------------------------------------------------------------------
 ;;; Symbolics-Inspired Genera HUD: Listener + Inspector + Doc Examiner + Workers
 ;;; ---------------------------------------------------------------------------
@@ -486,7 +207,7 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
                                  (engine-last-gc-bytes engine)
                                  (engine-last-arena-bytes engine)
                                  (if tripped "FALLBACK" "OK")))
-             (pill-w (+ (%measure-text status-str :scale 1) 18))
+             (pill-w (+ (measure-text status-str :scale 1) 18))
              (pill-x (max 12 (- w pill-w 10)))
              (pill-col (if tripped #xF7768EFF #x9ECE6AFF)))
         (canvas-fill-rect canvas pill-x 6 pill-w 20 #x101521FF)
@@ -505,7 +226,7 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
         ;; Clickable prompt box
         (canvas-fill-rect canvas 10 38 (+ lw 4) 24 (if prompt-focused #x1B263BFF #x131926FF))
         (canvas-stroke-rect canvas 10 38 (+ lw 4) 24 1 (if prompt-focused #x7DCFFFFF #x2F3B57FF))
-        (canvas-draw-text canvas (%truncate-str prompt-text (max 20 (truncate lw 8)))
+        (canvas-draw-text canvas (truncate-text prompt-text (max 20 (truncate lw 8)))
                           16 42 #x7DCFFFFF :scale 2)
         (record-box 10 38 (+ lw 4) 24 :listener-prompt 'presentation-object "[PROMPT]"
                     (lambda (h-st eng)
@@ -521,7 +242,7 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
             (dolist (entry (subseq (hud-history hud) 0 (min 2 (length (hud-history hud)))))
               (when (< py (- max-y 26))
                 (canvas-draw-text canvas
-                                  (%truncate-str (format nil "> ~A" (listener-entry-input entry))
+                                  (truncate-text (format nil "> ~A" (listener-entry-input entry))
                                                  (max 20 (truncate lw 8)))
                                   14 py #x7A849EFF :scale 1)
                 (incf py 16)
@@ -530,8 +251,8 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
                       (dolist (obj-spec (listener-entry-objects entry))
                         (destructuring-bind (obj ptype lbl) obj-spec
                           (let* ((hl-p (eq obj hovered-obj))
-                                 (tlbl (%truncate-str lbl 38))
-                                 (bw (min (- lw 12) (+ (%measure-text tlbl :scale 1) 14))))
+                                 (tlbl (truncate-text lbl 38))
+                                 (bw (min (- lw 12) (+ (measure-text tlbl :scale 1) 14))))
                             (when (< (+ px bw) (- split-x 8))
                               (canvas-fill-rect canvas px py bw 20 (if hl-p #x322818FF #x192336FF))
                               (canvas-stroke-rect canvas px py bw 20 1
@@ -546,7 +267,7 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
                       (incf py 24))
                     (progn
                       (canvas-draw-text canvas
-                                        (%truncate-str (listener-entry-output-label entry)
+                                        (truncate-text (listener-entry-output-label entry)
                                                        (max 20 (truncate lw 8)))
                                         18 py (if (listener-entry-error-p entry) #xF7768EFF #x9ECE6AFF) :scale 1)
                       (incf py 18))))))
@@ -566,8 +287,8 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
                                           (surface-entry-title entry)
                                           (surface-entry-width entry)
                                           (surface-entry-height entry)))
-                         (label (%truncate-str raw-lbl (max 20 (truncate (- lw 18) 8))))
-                         (box-w (min lw (+ (%measure-text label :scale 1) 18)))
+                         (label (truncate-text raw-lbl (max 20 (truncate (- lw 18) 8))))
+                         (box-w (min lw (+ (measure-text label :scale 1) 18)))
                          (bg-col (cond (hl-p #x322818FF)
                                        (foc-p #x1B2B3EFF)
                                        (t #x192030FF)))
@@ -583,7 +304,7 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
 
         ;; Action echo line at bottom of Listener pane
         (when hud
-          (let ((echo (%truncate-str (hud-last-action hud) (max 20 (truncate lw 8)))))
+          (let ((echo (truncate-text (hud-last-action hud) (max 20 (truncate lw 8)))))
             (canvas-draw-text canvas echo 12 (- h 49) #x9ECE6AFF :scale 1))))
 
       ;; ---------------- RIGHT PANE: Tabs + Inspector / Docs / Workers ----------------
@@ -597,7 +318,7 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
             (destructuring-bind (tkey tlbl) tab-spec
               (let* ((active-tab (eq right-tab tkey))
                      (hl (equal hovered-label tlbl))
-                     (tw (+ (%measure-text tlbl :scale 1) 14)))
+                     (tw (+ (measure-text tlbl :scale 1) 14)))
                 (canvas-fill-rect canvas tx 38 tw 20
                                   (cond (active-tab #x25324EFF) (hl #x202A40FF) (t #x141A28FF)))
                 (canvas-stroke-rect canvas tx 38 tw 20 1
@@ -624,12 +345,12 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
                                               (guarded-hook-fault-count hook))
                                (+ ix 4) (+ by 24) #xFFD0D8FF :scale 1)
              (canvas-draw-text canvas
-                               (%truncate-str (format nil "ERR: ~A"
+                               (truncate-text (format nil "ERR: ~A"
                                                       (guarded-hook-last-condition-message hook))
                                               (max 20 (truncate iw 8)))
                                (+ ix 4) (+ by 42) #xFFE5B4FF :scale 1)
              (let* ((btn-lbl "[RESET-HOOK]")
-                    (bw (+ (%measure-text btn-lbl :scale 1) 16))
+                    (bw (+ (measure-text btn-lbl :scale 1) 16))
                     (hl (equal hovered-label btn-lbl)))
                (canvas-fill-rect canvas (+ ix 4) (+ by 66) bw 22 (if hl #x3A2028FF #x28161EFF))
                (canvas-stroke-rect canvas (+ ix 4) (+ by 66) bw 22 1 #xF7768EFF)
@@ -651,10 +372,10 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
                    (let* ((lbl (format nil "PROTOCOL ~A (~D ops, ~A)"
                                        (protocol-name p) (length (protocol-operations p))
                                        (if (and ok (null missing)) "100% OK" "PARTIAL")))
-                          (bw (min iw (+ (%measure-text lbl :scale 1) 12))))
+                          (bw (min iw (+ (measure-text lbl :scale 1) 12))))
                      (canvas-fill-rect canvas ix dy bw 18 #x162033FF)
                      (canvas-stroke-rect canvas ix dy bw 18 1 #x7AA2F7FF)
-                     (canvas-draw-text canvas (%truncate-str lbl (truncate iw 8)) (+ ix 6) (+ dy 2) #xE0E8FFFF :scale 1)
+                     (canvas-draw-text canvas (truncate-text lbl (truncate iw 8)) (+ ix 6) (+ dy 2) #xE0E8FFFF :scale 1)
                      (record-box ix dy bw 18 p 'desktop-protocol lbl)
                      (incf dy 22))))
                ;; Live Settings (clickable to inspect/tweak!)
@@ -663,10 +384,10 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
                    (let* ((lbl (format nil "SETTING ~S = ~S (by ~S)"
                                        (setting-name s) (setting-value (setting-name s))
                                        (setting-modified-by s)))
-                          (bw (min iw (+ (%measure-text lbl :scale 1) 12))))
+                          (bw (min iw (+ (measure-text lbl :scale 1) 12))))
                      (canvas-fill-rect canvas ix dy bw 18 #x142228FF)
                      (canvas-stroke-rect canvas ix dy bw 18 1 #x7DCFFFFF)
-                     (canvas-draw-text canvas (%truncate-str lbl (truncate iw 8)) (+ ix 6) (+ dy 2) #xC0F0FFFF :scale 1)
+                     (canvas-draw-text canvas (truncate-text lbl (truncate iw 8)) (+ ix 6) (+ dy 2) #xC0F0FFFF :scale 1)
                      (record-box ix dy bw 18 s 'desktop-setting lbl)
                      (incf dy 22))))
                ;; Summary footer
@@ -700,7 +421,7 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
                               (bw (max 80 (- iw kw 6))))
                          (canvas-fill-rect canvas ix wy bw 20 #x171E2EFF)
                          (canvas-stroke-rect canvas ix wy bw 20 1 col)
-                         (canvas-draw-text canvas (%truncate-str lbl (max 12 (truncate (- bw 10) 8)))
+                         (canvas-draw-text canvas (truncate-text lbl (max 12 (truncate (- bw 10) 8)))
                                            (+ ix 6) (+ wy 3) col :scale 1)
                          (record-box ix wy bw 20 wk 'worker-handle lbl)
                          ;; Clickable [KILL] button when worker is alive
@@ -728,7 +449,7 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
                                                 (surface-entry-x obj) (surface-entry-y obj)
                                                 (surface-entry-width obj) (surface-entry-height obj))
                                  ix (+ by 18) #xE0E8FFFF :scale 1)
-               (canvas-draw-text canvas (%truncate-str (format nil "APP-ID: ~S   TITLE: ~S"
+               (canvas-draw-text canvas (truncate-text (format nil "APP-ID: ~S   TITLE: ~S"
                                                                (surface-entry-app-id obj)
                                                                (surface-entry-title obj))
                                                        (max 16 (truncate iw 8)))
@@ -741,7 +462,7 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
                                  ix (+ by 50) #x7DCFFFFF :scale 1)
                (let* ((next-mode (if (eq (engine-layout-mode engine) :tiled) :master-stack :tiled))
                       (btn-lbl (format nil "[LAYOUT -> ~A]" next-mode))
-                      (bw (+ (%measure-text btn-lbl :scale 1) 16))
+                      (bw (+ (measure-text btn-lbl :scale 1) 16))
                       (hl (equal hovered-label btn-lbl)))
                  (canvas-fill-rect canvas ix (+ by 72) bw 22 (if hl #x2B3854FF #x1C2538FF))
                  (canvas-stroke-rect canvas ix (+ by 72) bw 22 1 #x7DCFFFFF)
@@ -760,7 +481,7 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
                (canvas-draw-text canvas (format nil "VALUE: ~S  (DEFAULT: ~S, BY: ~S)"
                                                 val (setting-default-value s) (setting-modified-by s))
                                  ix (+ by 18) #xE0E8FFFF :scale 1)
-               (canvas-draw-text canvas (%truncate-str (setting-documentation s) (max 16 (truncate iw 8)))
+               (canvas-draw-text canvas (truncate-text (setting-documentation s) (max 16 (truncate iw 8)))
                                  ix (+ by 36) #x9AA5CEFF :scale 1)
                (when (and (integerp val) (eq sname :window-gap))
                  (let ((b1 "[GAP +8]") (b2 "[GAP -8]"))
@@ -786,7 +507,7 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
             ((and hud (typep (hud-inspected-object hud) 'protocol-descriptor))
              (let ((p (hud-inspected-object hud)))
                (canvas-draw-text canvas (format nil "PROTOCOL [~A]" (protocol-name p)) ix by #x7AA2F7FF :scale 1)
-               (canvas-draw-text canvas (%truncate-str (format nil "SRC: ~A" (protocol-source-location p))
+               (canvas-draw-text canvas (truncate-text (format nil "SRC: ~A" (protocol-source-location p))
                                                        (max 16 (truncate iw 8)))
                                  ix (+ by 18) #x9ECE6AFF :scale 1)
                (canvas-draw-text canvas (format nil "OPERATIONS: ~D generics" (length (protocol-operations p)))
@@ -798,10 +519,10 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
                                                 (worker-eval-result-worker-name r)
                                                 (worker-eval-result-elapsed-ms r))
                                  ix by #x9ECE6AFF :scale 1)
-               (canvas-draw-text canvas (%truncate-str (format nil "EXPR: ~A" (worker-eval-result-expr r))
+               (canvas-draw-text canvas (truncate-text (format nil "EXPR: ~A" (worker-eval-result-expr r))
                                                        (max 16 (truncate iw 8)))
                                  ix (+ by 18) #x9AA5CEFF :scale 1)
-               (canvas-draw-text canvas (%truncate-str (format nil "VAL:  ~A" (worker-eval-result-value-str r))
+               (canvas-draw-text canvas (truncate-text (format nil "VAL:  ~A" (worker-eval-result-value-str r))
                                                        (max 16 (truncate iw 8)))
                                  ix (+ by 36) #xE0E8FFFF :scale 1)))
 
@@ -823,12 +544,12 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
         (canvas-fill-rect canvas 2 (- bar-y 1) (- w 4) 1 #x344363FF)
         (let ((prefix (format nil "COMMANDS [~A]: " ctx-type)))
           (canvas-draw-text canvas prefix cx (+ bar-y 8) #xE0AF68FF :scale 1)
-          (incf cx (+ (%measure-text prefix :scale 1) 4)))
+          (incf cx (+ (measure-text prefix :scale 1) 4)))
         (dolist (c cmds)
           (let* ((lbl (format nil "[~A (~A)]"
                               (command-name c)
                               (or (command-keybinding-hint c) "-")))
-                 (cw (+ (%measure-text lbl :scale 1) 12)))
+                 (cw (+ (measure-text lbl :scale 1) 12)))
             (when (< (+ cx cw) (- w 8))
               (let ((hl (equal hovered-label lbl)))
                 (canvas-fill-rect canvas cx (+ bar-y 5) cw 20 (if hl #x302918FF #x1C2232FF))

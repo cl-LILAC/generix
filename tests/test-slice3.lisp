@@ -131,13 +131,23 @@ open(sys.argv[2], 'wb').write(png)"
            (let ((active (engine-list-active-surfaces engine)))
              (check "two real Alacritty surfaces mapped" (= (length active) 2))
 
-             ;; Verify live TCP REPL can query the running desktop session!
-             (let ((reply (repl-eval-over-tcp
-                           4095
-                           "(length (lisp-de.tier1:engine-list-active-surfaces (lisp-de.session:session-engine lisp-de.session:*active-session*)))")))
+             ;; Verify live TCP REPL dispatches race-free onto the main thread via mailbox!
+             (let* ((reply nil)
+                    (done nil)
+                    (client-th
+                      (sb-thread:make-thread
+                       (lambda ()
+                         (setf reply (repl-eval-over-tcp
+                                      4095
+                                      "(length (lisp-de.tier1:engine-list-active-surfaces (lisp-de.session:session-engine lisp-de.session:*active-session*)))")
+                               done t)))))
+               (let ((deadline (+ (get-internal-real-time) (* 3 internal-time-units-per-second))))
+                 (loop while (and (not done) (< (get-internal-real-time) deadline)) do
+                   (session-step session :timeout-ms 10)))
+               (ignore-errors (sb-thread:join-thread client-th))
                (format t "  [INFO] Live TCP REPL eval -> ~S~%" reply)
                (check "live TCP REPL evaluated live window count == 2"
-                      (string= (string-trim '(#\Space #\Tab #\Return) reply) "2")))
+                      (and reply (string= (string-trim '(#\Space #\Tab #\Return) reply) "2"))))
 
              ;; --- STATE 1: Hover second presentation pill -> highlights actual Wayland window ---
              (session-sync-hud session :force t)
@@ -202,7 +212,7 @@ open(sys.argv[2], 'wb').write(png)"
                    (check "circuit breaker tripped & rolled back to master-stack without crashing"
                           (and (guarded-hook-tripped-p hook)
                                (= (guarded-hook-fault-count hook) 1)
-                               (eq (guarded-hook-active-fn hook) #'master-stack-layout)))
+                               (eq (guarded-hook-active-fn hook) 'master-stack-layout)))
                    (check "zero arena leaks after live wlroots mid-arena hook crash"
                           (null (sb-vm:c-find-heap->arena (engine-arena engine))))
                    (check "captured Frame 3 (Fault Recovery Inspector) PNG"

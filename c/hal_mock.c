@@ -436,3 +436,8 @@ uint32_t hal_mock_get_last_op_count(hal_ctx_t *ctx) {
     uint32_t active = atomic_load_explicit(&ctx->swap.active_idx, memory_order_acquire);
     return ctx->swap.buffers[active & 1u].op_count;
 }
+
+uint64_t hal_get_commit_count(hal_ctx_t *ctx) {
+    if (!ctx) return 0;
+    return atomic_load_explicit(&ctx->swap.commit_count, memory_order_acquire);
+}

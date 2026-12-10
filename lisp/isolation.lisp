@@ -5,9 +5,9 @@
 
 (defstruct (guarded-hook (:constructor %make-guarded-hook))
   (name nil :type symbol)
-  (active-fn #'identity :type function)
-  (fallback-fn #'identity :type function)
-  (last-good-fn #'identity :type function)
+  (active-fn 'identity :type (or symbol function))
+  (fallback-fn 'identity :type (or symbol function))
+  (last-good-fn 'identity :type (or symbol function))
   (max-budget-ns 4000000 :type (unsigned-byte 64))
   (fault-count 0 :type fixnum)
   (tripped-p nil :type boolean)
@@ -17,9 +17,10 @@
   (last-fault-time-ns 0 :type (unsigned-byte 64)))
 
 (defun make-guarded-hook (name fallback-fn &key (max-budget-ns 4000000))
-  "Create a guarded hook with FALLBACK-FN as both initial active and safe fallback."
+  "Create a guarded hook with FALLBACK-FN (symbol or function) as initial active and safe fallback.
+Symbol-backed hooks automatically pick up live (DEFUN ...) redefinitions on the next frame."
   (check-type name symbol)
-  (check-type fallback-fn function)
+  (check-type fallback-fn (or symbol function))
   (%make-guarded-hook :name name
                       :active-fn fallback-fn
                       :fallback-fn fallback-fn
@@ -27,9 +28,9 @@
                       :max-budget-ns max-budget-ns))
 
 (defun update-guarded-hook (hook new-fn)
-  "Install NEW-FN while preserving the current healthy active function as LAST-GOOD-FN."
+  "Install NEW-FN (symbol or function) while preserving the current healthy active function as LAST-GOOD-FN."
   (check-type hook guarded-hook)
-  (check-type new-fn function)
+  (check-type new-fn (or symbol function))
   (unless (guarded-hook-tripped-p hook)
     (setf (guarded-hook-last-good-fn hook) (guarded-hook-active-fn hook)))
   (setf (guarded-hook-active-fn hook) new-fn
@@ -75,8 +76,18 @@
         (when (functionp obs)
           (ignore-errors (funcall obs hook safe-cond)))))))
 
+(declaim (inline %resolve-hook-fn))
+(defun %resolve-hook-fn (fn)
+  (declare (type (or symbol function) fn)
+           (optimize (speed 3) (safety 1)))
+  (if (symbolp fn)
+      (symbol-function fn)
+      fn))
+
 (defun invoke-guarded-hook-2 (hook arg1 arg2)
   "Invoke a 2-argument guarded hook with zero heap consing on the healthy path.
+Symbol-backed hooks resolve via SYMBOL-FUNCTION each call so live (DEFUN ...)
+redefinitions take effect on the very next frame.
 If ACTIVE-FN signals any SERIOUS-CONDITION, automatically trips the breaker,
 rolls back to LAST-GOOD-FN (or FALLBACK-FN), and completes the call via fallback."
   (declare (type guarded-hook hook)
@@ -85,7 +96,7 @@ rolls back to LAST-GOOD-FN (or FALLBACK-FN), and completes the call via fallback
     (flet ((on-error (c)
              (%handle-hook-fault hook c)
              (return-from done
-               (funcall (guarded-hook-active-fn hook) arg1 arg2))))
+               (funcall (%resolve-hook-fn (guarded-hook-active-fn hook)) arg1 arg2))))
       (declare (dynamic-extent #'on-error))
       (handler-bind ((serious-condition #'on-error))
-        (funcall (guarded-hook-active-fn hook) arg1 arg2)))))
+        (funcall (%resolve-hook-fn (guarded-hook-active-fn hook)) arg1 arg2)))))

@@ -10,30 +10,55 @@
 (defvar *next-worker-id* 0)
 (defvar *next-job-id* 0)
 
-(defstruct worker-eval-result
-  (job-id 0 :type fixnum)
-  (worker-name "" :type simple-string)
-  (expr "" :type simple-string)
-  (ok-p nil :type boolean)
-  (value-str "" :type simple-string)
-  (elapsed-ms 0 :type fixnum))
+(defclass worker-eval-result ()
+  ((job-id      :initarg :job-id      :initform 0  :accessor worker-eval-result-job-id)
+   (worker-name :initarg :worker-name :initform "" :accessor worker-eval-result-worker-name)
+   (expr        :initarg :expr        :initform "" :accessor worker-eval-result-expr)
+   (ok-p        :initarg :ok-p        :initform nil :accessor worker-eval-result-ok-p)
+   (value-str   :initarg :value-str   :initform "" :accessor worker-eval-result-value-str)
+   (elapsed-ms  :initarg :elapsed-ms  :initform 0  :accessor worker-eval-result-elapsed-ms))
+  (:documentation "Proxy presentation returned from an out-of-core Layer 2 SBCL worker."))
 
-(defstruct (sbcl-worker (:constructor %make-sbcl-worker)
-                        (:conc-name worker-))
-  (id 0 :type fixnum)
-  (name "" :type simple-string)
-  (pid 0 :type fixnum)
-  (status :starting :type symbol) ;; :ready :busy :killed :dead
-  (memory-mb 128 :type fixnum)
-  (socket-path "" :type simple-string)
-  (process nil)
-  (server-sock nil)
-  (client-sock nil)
-  (stream nil)
-  (job-count 0 :type fixnum)
-  (pending-job-id 0 :type fixnum)
-  (pending-expr "" :type simple-string)
-  (last-result nil))
+(defun make-worker-eval-result (&key (job-id 0) (worker-name "") (expr "")
+                                     (ok-p nil) (value-str "") (elapsed-ms 0))
+  (make-instance 'worker-eval-result
+                 :job-id job-id
+                 :worker-name worker-name
+                 :expr expr
+                 :ok-p ok-p
+                 :value-str value-str
+                 :elapsed-ms elapsed-ms))
+
+(defclass sbcl-worker ()
+  ((id              :initarg :id          :initform 0 :accessor worker-id)
+   (name            :initarg :name        :initform "" :accessor worker-name)
+   (pid             :initarg :pid         :initform 0 :accessor worker-pid)
+   (status          :initarg :status      :initform :starting :accessor worker-status)
+   (memory-mb       :initarg :memory-mb   :initform 128 :accessor worker-memory-mb)
+   (socket-path     :initarg :socket-path :initform "" :accessor worker-socket-path)
+   (process         :initarg :process     :initform nil :accessor worker-process)
+   (server-sock     :initarg :server-sock :initform nil :accessor worker-server-sock)
+   (client-sock     :initarg :client-sock :initform nil :accessor worker-client-sock)
+   (stream          :initarg :stream      :initform nil :accessor worker-stream)
+   (job-count       :initarg :job-count   :initform 0 :accessor worker-job-count)
+   (pending-job-id  :initarg :pending-job-id :initform 0 :accessor worker-pending-job-id)
+   (pending-expr    :initarg :pending-expr   :initform "" :accessor worker-pending-expr)
+   (last-result     :initarg :last-result    :initform nil :accessor worker-last-result))
+  (:documentation "Live Layer 2 isolated SBCL worker image (CLOS class for live slot evolution)."))
+
+(defun %make-sbcl-worker (&rest initargs)
+  (apply #'make-instance 'sbcl-worker initargs))
+
+(defmethod present-object ((obj sbcl-worker))
+  (values 'worker-handle
+          (format nil "#<WORKER ~S pid=~D ~A>" (worker-name obj) (worker-pid obj) (worker-status obj))))
+
+(defmethod present-object ((obj worker-eval-result))
+  (values 'worker-result
+          (format nil "#<WORKER-RESULT ~A => ~A (~Dms)>"
+                  (worker-eval-result-worker-name obj)
+                  (worker-eval-result-value-str obj)
+                  (worker-eval-result-elapsed-ms obj))))
 
 (defparameter *worker-bootstrap-code*
   "(let* ((path (car (last sb-ext:*posix-argv*)))

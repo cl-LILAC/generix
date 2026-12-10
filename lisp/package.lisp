@@ -33,12 +33,24 @@
    #:application-documentation
    #:application-constructor
    #:application-source-location
+   #:keymap-descriptor
+   #:keymap-name
+   #:keymap-documentation
+   #:keymap-bindings
    ;; Self-registering defining macros
    #:define-protocol
    #:define-command
    #:define-presentation-type
    #:define-setting
    #:define-application
+   #:define-keymap
+   #:bind-key
+   #:lookup-key
+   #:find-keymap
+   #:list-keymaps
+   ;; Open CLOS Presentation & Inspection generics
+   #:present-object
+   #:inspect-object
    ;; Base presentation types
    #:presentation-object
    #:desktop-window
@@ -66,7 +78,23 @@
    #:presentation-subtypep
    #:find-commands-for-type
    #:invoke-command
-   #:protocol-compliance-report))
+   #:protocol-compliance-report
+   ;; Shared canonical desktop command symbols (usable across apps & session)
+   #:focus-window
+   #:close-window
+   #:inspect-anything
+   #:eval-listener
+   #:switch-layout-mode
+   #:switch-activity
+   #:move-window-to-activity
+   #:promote-master
+   #:focus-next-window
+   #:focus-prev-window
+   #:reset-layout-hook
+   #:toggle-probe-mode
+   #:launch-docs-window
+   #:spawn-terminal
+   #:quit-session))
 
 (defpackage #:lisp-de.isolation
   (:use #:cl)
@@ -125,6 +153,8 @@
    #:+hal-grab-none+
    #:+hal-grab-keyboard+
    #:+hal-grab-pointer+
+   #:+hal-tex-fmt-rgba8888+
+   #:+hal-tex-fmt-bgra8888-premul+
    ;; Display backend protocol
    #:display-backend
    #:backend-start
@@ -143,6 +173,8 @@
    #:backend-capture-rgba
    #:backend-set-emergency-chord
    #:backend-set-input-grab
+   #:backend-commit-count
+   #:backend-fbuf-off-ops
    ;; C11 HAL adapter
    #:c-hal-backend
    #:load-hal-library
@@ -171,6 +203,9 @@
    #:event-pointer-button
    #:event-pointer-button-state
    #:event-pointer-button-modifiers
+   #:event-pointer-axis-dx
+   #:event-pointer-axis-dy
+   #:event-pointer-axis-discrete
    #:event-surface-map-init-w
    #:event-surface-map-init-h
    #:event-surface-map-app-id-off
@@ -187,7 +222,7 @@
    #:frame-buffer-emit-rect
    #:frame-buffer-emit-textured-quad
    #:frame-buffer-emit-foreign-surface
-   ;; Mock injection helpers for testing
+   ;; Mock & synthetic input helpers
    #:hal-mock-inject-surface-map
    #:hal-mock-inject-key
    #:hal-mock-get-scanout-count
@@ -221,6 +256,8 @@
    #:engine-frame-count
    #:engine-last-gc-bytes
    #:engine-last-arena-bytes
+   #:engine-scene-dirty-p
+   #:engine-mark-dirty
    #:engine-emergency-triggered-p
    #:engine-output-id
    #:engine-output-width
@@ -270,6 +307,7 @@
    #:worker-job-count
    #:worker-last-result
    #:worker-eval-result
+   #:make-worker-eval-result
    #:worker-eval-result-worker-name
    #:worker-eval-result-expr
    #:worker-eval-result-ok-p
@@ -284,9 +322,8 @@
    #:list-workers
    #:*workers*))
 
-(defpackage #:lisp-de.overlay
-  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.worker)
+(defpackage #:lisp-de.canvas
+  (:use #:cl)
   (:export
    #:load-font-library
    #:ensure-fonts-loaded
@@ -300,8 +337,8 @@
    #:canvas-fill-rect
    #:canvas-stroke-rect
    #:canvas-draw-text
-   #:%measure-text
-   #:%truncate-str
+   #:measure-text
+   #:truncate-text
    #:presentation-box
    #:make-presentation-box
    #:presentation-box-x
@@ -313,10 +350,46 @@
    #:presentation-box-label
    #:presentation-box-action-fn
    #:listener-entry
+   #:make-listener-entry
+   #:listener-entry-input
+   #:listener-entry-output-label
+   #:listener-entry-objects
+   #:listener-entry-error-p))
+
+(defpackage #:lisp-de.overlay
+  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
+        #:lisp-de.tier1 #:lisp-de.worker #:lisp-de.canvas)
+  (:export
+   ;; Re-export canvas primitives for backwards compatibility with earlier tests
+   #:load-font-library
+   #:ensure-fonts-loaded
+   #:rgba-canvas
+   #:make-rgba-canvas
+   #:destroy-rgba-canvas
+   #:canvas-width
+   #:canvas-height
+   #:canvas-sap
+   #:canvas-clear
+   #:canvas-fill-rect
+   #:canvas-stroke-rect
+   #:canvas-draw-text
+   #:presentation-box
+   #:make-presentation-box
+   #:presentation-box-x
+   #:presentation-box-y
+   #:presentation-box-w
+   #:presentation-box-h
+   #:presentation-box-object
+   #:presentation-box-ptype
+   #:presentation-box-label
+   #:presentation-box-action-fn
+   #:listener-entry
+   #:make-listener-entry
    #:listener-entry-input
    #:listener-entry-output-label
    #:listener-entry-objects
    #:listener-entry-error-p
+   ;; Legacy M1 bottom-HUD exports
    #:hud-state
    #:make-hud-state
    #:hud-hit-boxes
@@ -327,6 +400,7 @@
    #:hud-probe-mode-p
    #:hud-listener-focused-p
    #:hud-input-buffer
+   #:hud-splice-table
    #:hud-history
    #:hud-last-action
    #:hud-dirty-p
@@ -342,7 +416,7 @@
 
 (defpackage #:lisp-de.windows
   (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.overlay)
+        #:lisp-de.tier1 #:lisp-de.canvas)
   (:export
    ;; Protocols
    #:window-protocol
@@ -354,11 +428,13 @@
    #:window-handle-key
    #:window-handle-click
    #:window-handle-hover
+   #:window-handle-scroll
    #:application-protocol
    #:app-title
    #:app-render
    #:app-handle-key
    #:app-handle-click
+   #:app-handle-scroll
    ;; Unified CLOS window classes
    #:desktop-window-base
    #:window-entry
@@ -394,7 +470,7 @@
 
 (defpackage #:lisp-de.apps
   (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.worker #:lisp-de.overlay #:lisp-de.windows)
+        #:lisp-de.tier1 #:lisp-de.worker #:lisp-de.canvas #:lisp-de.windows)
   (:export
    #:presentation-listener
    #:object-inspector
@@ -417,10 +493,11 @@
 
 (defpackage #:lisp-de.session
   (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.worker #:lisp-de.overlay
-        #:lisp-de.windows #:lisp-de.apps)
+        #:lisp-de.tier1 #:lisp-de.worker #:lisp-de.canvas
+        #:lisp-de.overlay #:lisp-de.windows #:lisp-de.apps)
   (:export
    #:*active-session*
+   #:*global-keymap*
    #:desktop-session
    #:session-backend
    #:session-engine
@@ -445,6 +522,7 @@
    #:focus-window
    #:close-window
    #:inspect-anything
+   #:eval-listener
    #:switch-layout-mode
    #:switch-activity
    #:move-window-to-activity
@@ -452,7 +530,10 @@
    #:focus-next-window
    #:focus-prev-window
    #:reset-layout-hook
-   #:toggle-probe-mode))
+   #:toggle-probe-mode
+   #:launch-docs-window
+   #:spawn-terminal
+   #:quit-session))
 
 (defpackage #:lisp-de-user
   (:use #:cl #:lisp-de.protocol)

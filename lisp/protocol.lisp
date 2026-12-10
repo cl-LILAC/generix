@@ -12,6 +12,7 @@
 (defvar *presentation-types* (make-hash-table :test #'eq))
 (defvar *settings* (make-hash-table :test #'eq))
 (defvar *applications* (make-hash-table :test #'eq))
+(defvar *keymaps* (make-hash-table :test #'eq))
 
 (defclass protocol-descriptor ()
   ((name :initarg :name :reader protocol-name)
@@ -192,9 +193,14 @@ TYPED-ARGS is a list of (VAR PRESENTATION-TYPE)."
           collect desc))
 
 (defun invoke-command (name &rest args)
-  (let ((desc (or (find-command name)
-                  (error "Unknown command: ~S" name))))
-    (apply (command-function desc) args)))
+  "Invoke command NAME, resolving its symbol's FDEFINITION dynamically so live
+(DEFUN ...) redefinitions take effect immediately without re-registering."
+  (let* ((desc (or (find-command name)
+                   (error "Unknown command: ~S" name)))
+         (fn (if (fboundp (command-name desc))
+                 (fdefinition (command-name desc))
+                 (command-function desc))))
+    (apply fn args)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Live Typed Settings (Self-Documenting & Observable)
@@ -286,6 +292,111 @@ CONSTRUCTOR-BODY should return an application object implementing APPLICATION-PR
 
 (defun list-applications ()
   (loop for desc being the hash-values of *applications* collect desc))
+
+;;; ---------------------------------------------------------------------------
+;;; Live Introspectable Keymaps (DEFINE-KEYMAP, BIND-KEY, LOOKUP-KEY)
+;;; ---------------------------------------------------------------------------
+
+(defclass keymap-descriptor ()
+  ((name :initarg :name :reader keymap-name)
+   (documentation :initarg :documentation :reader keymap-documentation)
+   (bindings :initform (make-hash-table :test #'equal) :reader keymap-bindings)
+   (source-location :initarg :source-location :reader keymap-source-location)))
+
+(defun %register-keymap (name doc source-path)
+  (let ((existing (gethash name *keymaps*)))
+    (if existing
+        (progn
+          (setf (slot-value existing 'documentation) doc
+                (slot-value existing 'source-location) source-path)
+          existing)
+        (setf (gethash name *keymaps*)
+              (make-instance 'keymap-descriptor
+                             :name name
+                             :documentation doc
+                             :source-location source-path)))))
+
+(defun find-keymap (name)
+  (gethash name *keymaps*))
+
+(defun list-keymaps ()
+  (loop for desc being the hash-values of *keymaps* collect desc))
+
+(defun bind-key (keymap mods keysym command &optional arg)
+  "Bind (MODS, KEYSYM) in KEYMAP to COMMAND with optional ARG.
+MODS is an integer modifier bitmask (or :ANY). KEYSYM is an XKB keysym integer or character."
+  (let ((km (if (typep keymap 'keymap-descriptor)
+                keymap
+                (or (find-keymap keymap)
+                    (error "Unknown keymap: ~S" keymap))))
+        (ks (if (characterp keysym) (char-code keysym) keysym)))
+    (setf (gethash (cons mods ks) (keymap-bindings km))
+          (cons command arg))
+    km))
+
+(defun lookup-key (keymap mods keysym)
+  "Look up (MODS, KEYSYM) in KEYMAP. Checks exact (MODS . KEYSYM) first, then (:ANY . KEYSYM).
+Returns (VALUES COMMAND ARG FOUND-P)."
+  (let ((km (if (typep keymap 'keymap-descriptor)
+                keymap
+                (find-keymap keymap))))
+    (when km
+      (let ((tbl (keymap-bindings km)))
+        (multiple-value-bind (entry hit) (gethash (cons mods keysym) tbl)
+          (if hit
+              (values (car entry) (cdr entry) t)
+              (multiple-value-bind (any-entry any-hit) (gethash (cons :any keysym) tbl)
+                (if any-hit
+                    (values (car any-entry) (cdr any-entry) t)
+                    (values nil nil nil)))))))))
+
+(defmacro define-keymap (name docstring &body bindings)
+  "Define a live, introspectable keymap with initial (MODS KEYSYM COMMAND &OPTIONAL ARG) entries."
+  (check-type name symbol)
+  (check-type docstring string)
+  `(let ((km (%register-keymap ',name ,docstring (current-source-pathname))))
+     ,@(mapcar (lambda (b)
+                 (destructuring-bind (mods keysym cmd &optional arg) b
+                   `(bind-key km ,mods ,keysym ',cmd ,arg)))
+               bindings)
+     km))
+
+;;; ---------------------------------------------------------------------------
+;;; Open CLOS Presentation & Inspection Generics (No Closed CONDs!)
+;;; ---------------------------------------------------------------------------
+
+(defgeneric present-object (object)
+  (:documentation "Return (VALUES PRESENTATION-TYPE LABEL) for OBJECT, or (VALUES NIL NIL).
+Specialize this generic on any class to make it a live clickable presentation."))
+
+(defmethod present-object (object)
+  (declare (ignore object))
+  (values nil nil))
+
+(defmethod present-object ((obj setting-descriptor))
+  (values 'desktop-setting
+          (format nil "#<SETTING ~S=~S>" (setting-name obj) (setting-value (setting-name obj)))))
+
+(defmethod present-object ((obj protocol-descriptor))
+  (values 'desktop-protocol
+          (format nil "#<PROTOCOL ~A>" (protocol-name obj))))
+
+(defmethod present-object ((obj application-descriptor))
+  (values 'desktop-application
+          (format nil "#<APP ~A>" (application-name obj))))
+
+(defmethod present-object ((obj command-descriptor))
+  (values 'desktop-command
+          (format nil "#<COMMAND ~A>" (command-name obj))))
+
+(defmethod present-object ((obj keymap-descriptor))
+  (values 'presentation-object
+          (format nil "#<KEYMAP ~A (~D bindings)>"
+                  (keymap-name obj) (hash-table-count (keymap-bindings obj)))))
+
+(defgeneric inspect-object (object pane)
+  (:documentation "Render an interactive live inspection view of OBJECT into PANE.
+Specialize this generic on any custom class to extend the Object Inspector live."))
 
 ;;; Base presentation types for the desktop
 (define-presentation-type presentation-object (t)

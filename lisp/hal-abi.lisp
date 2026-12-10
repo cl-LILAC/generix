@@ -50,6 +50,10 @@
 (defconstant +hal-grab-keyboard+ 1)
 (defconstant +hal-grab-pointer+  2)
 
+;; Texture pixel formats
+(defconstant +hal-tex-fmt-rgba8888+        0)
+(defconstant +hal-tex-fmt-bgra8888-premul+ 1)
+
 ;;; ---------------------------------------------------------------------------
 ;;; Formal Display Backend Protocol (Shared seam for wlroots & future kernel)
 ;;; ---------------------------------------------------------------------------
@@ -88,7 +92,11 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
   (:generic backend-set-emergency-chord (backend modifiers keycode)
    "Configure the Tier 0 hardware emergency reset key chord.")
   (:generic backend-set-input-grab (backend grab-flags)
-   "Control whether Tier 0 forwards keyboard/pointer to Wayland clients or keeps them in Lisp."))
+   "Control whether Tier 0 forwards keyboard/pointer to Wayland clients or keeps them in Lisp.")
+  (:generic backend-commit-count (backend)
+   "Return the monotonic count of frames committed to Tier 0.")
+  (:generic backend-fbuf-off-ops (backend)
+   "Return the byte offset of the draw-op array inside a frame buffer."))
 
 ;;; ---------------------------------------------------------------------------
 ;;; SBCL Native FFI (sb-alien) to c/hal.h
@@ -266,6 +274,10 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
     (sb-alien:unsigned 32)
   (ctx sb-sys:system-area-pointer))
 
+(sb-alien:define-alien-routine ("hal_get_commit_count" %hal-get-commit-count)
+    (sb-alien:unsigned 64)
+  (ctx sb-sys:system-area-pointer))
+
 (defvar *loaded-hal-library* nil)
 
 (defun load-hal-library (path)
@@ -341,6 +353,7 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
                  event-key-keycode event-key-keysym event-key-modifiers event-key-state
                  event-pointer-dx event-pointer-dy event-pointer-abs-x event-pointer-abs-y
                  event-pointer-button event-pointer-button-state event-pointer-button-modifiers
+                 event-pointer-axis-dx event-pointer-axis-dy event-pointer-axis-discrete
                  event-surface-map-init-w event-surface-map-init-h
                  event-surface-map-app-id-off event-surface-map-app-id-len
                  event-surface-map-title-off event-surface-map-title-len
@@ -376,6 +389,11 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
 (defun event-pointer-button (sap)           (sb-sys:sap-ref-32 sap 24))
 (defun event-pointer-button-state (sap)     (sb-sys:sap-ref-32 sap 28))
 (defun event-pointer-button-modifiers (sap) (sb-sys:sap-ref-32 sap 32))
+
+;; u.pointer_axis at offset 24: source(24), discrete(28), dx(32), dy(36)
+(defun event-pointer-axis-discrete (sap)    (sb-sys:signed-sap-ref-32 sap 28))
+(defun event-pointer-axis-dx (sap)          (sb-sys:sap-ref-single sap 32))
+(defun event-pointer-axis-dy (sap)          (sb-sys:sap-ref-single sap 36))
 
 ;; u.surface_map at offset 24: parent(24), kind(32), init_w(36), init_h(40),
 ;; app_id_off(44), app_id_len(48), title_off(52), title_len(56)
@@ -560,7 +578,7 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
   (%hal-surface-close (c-hal-backend-ctx backend) surface-id))
 
 (defmethod backend-create-texture ((backend c-hal-backend) width height)
-  (%hal-texture-create (c-hal-backend-ctx backend) width height 0))
+  (%hal-texture-create (c-hal-backend-ctx backend) width height +hal-tex-fmt-bgra8888-premul+))
 
 (defmethod backend-upload-texture ((backend c-hal-backend) texture-id x y w h sap stride)
   (%hal-texture-upload-region (c-hal-backend-ctx backend) texture-id x y w h sap stride))
@@ -600,6 +618,12 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
 
 (defmethod backend-set-input-grab ((backend c-hal-backend) grab-flags)
   (%hal-set-input-grab (c-hal-backend-ctx backend) grab-flags))
+
+(defmethod backend-commit-count ((backend c-hal-backend))
+  (%hal-get-commit-count (c-hal-backend-ctx backend)))
+
+(defmethod backend-fbuf-off-ops ((backend c-hal-backend))
+  (c-hal-backend-fbuf-off-ops backend))
 
 ;; Mock test helpers
 (defun hal-mock-inject-surface-map (backend app-id title w h)

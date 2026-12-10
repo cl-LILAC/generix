@@ -114,6 +114,7 @@ typedef enum ctrl_kind {
     CTRL_SURFACE_FOCUS,
     CTRL_SURFACE_CLOSE,
     CTRL_TEXTURE_REFRESH,
+    CTRL_TEXTURE_DESTROY,
     CTRL_FRAME_COMMIT,
     CTRL_CAPTURE_REQUEST,
     CTRL_INJECT_POINTER_MOTION,
@@ -165,10 +166,12 @@ struct hal_surface_slot {
 
 struct hal_texture_slot {
     bool                   in_use;
+    bool                   pending_destroy;
     uint32_t               gen;
     hal_handle_t           handle;
     uint32_t               width;
     uint32_t               height;
+    uint32_t               format;
     uint8_t               *argb_pixels; /* Protected by tex_lock */
     struct hal_wlr_buffer *wlr_buf;     /* Owned by Tier 0 thread */
     bool                   dirty;
@@ -395,6 +398,18 @@ static void refresh_dirty_textures_on_wlr_thread(hal_ctx_t *ctx) {
     pthread_mutex_lock(&ctx->tex_lock);
     for (uint32_t i = 0; i < MAX_TEXTURES; i++) {
         struct hal_texture_slot *slot = &ctx->textures[i];
+        if (slot->pending_destroy) {
+            if (slot->wlr_buf) {
+                wlr_buffer_drop(&slot->wlr_buf->base);
+                slot->wlr_buf = NULL;
+            }
+            free(slot->argb_pixels);
+            slot->argb_pixels = NULL;
+            slot->dirty = false;
+            slot->pending_destroy = false;
+            slot->in_use = false;
+            continue;
+        }
         if (slot->in_use && slot->dirty && slot->argb_pixels) {
             struct hal_wlr_buffer *nb =
                 hal_wlr_buffer_create_copy(slot->argb_pixels, slot->width, slot->height);
@@ -621,6 +636,21 @@ static void on_output_request_state(struct wl_listener *listener, void *data) {
                                 oslot->wlr_output->width,
                                 oslot->wlr_output->height);
     }
+    /* Propagate output resize / mode changes live to Lisp */
+    hal_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = HAL_EV_OUTPUT_CHANGED;
+    ev.time_ns = monotonic_ns();
+    ev.target = oslot->handle;
+    ev.u.output.x = 0;
+    ev.u.output.y = 0;
+    ev.u.output.width = (uint32_t)oslot->wlr_output->width;
+    ev.u.output.height = (uint32_t)oslot->wlr_output->height;
+    ev.u.output.refresh_mhz = oslot->wlr_output->refresh > 0
+        ? (uint32_t)oslot->wlr_output->refresh
+        : (oslot->ctx->cfg.refresh_hz * 1000u);
+    ev.u.output.scale_fp = (uint32_t)(oslot->wlr_output->scale * 65536.0f);
+    ring_push_event(oslot->ctx, &ev);
 }
 
 static void on_output_destroy(struct wl_listener *listener, void *data) {
@@ -765,14 +795,6 @@ static void on_surface_commit(struct wl_listener *listener, void *data) {
         ev.u.surface_commit.buf_h = (uint32_t)slot->toplevel->base->surface->current.height;
         ring_push_event(slot->ctx, &ev);
     }
-}
-
-static void on_surface_meta_change(struct wl_listener *listener, void *data) {
-    (void)data;
-    struct hal_surface_slot *slot = NULL;
-    /* Handle both set_title and set_app_id via listener check */
-    /* We use separate callbacks below for clarity */
-    (void)listener; (void)slot;
 }
 
 static void emit_surface_meta(struct hal_surface_slot *slot) {
@@ -1237,6 +1259,7 @@ static int on_ctrl_readable(int fd, uint32_t mask, void *data) {
             break;
         }
         case CTRL_TEXTURE_REFRESH:
+        case CTRL_TEXTURE_DESTROY:
             apply_frame_packet(ctx, true);
             break;
         case CTRL_FRAME_COMMIT:
@@ -1468,7 +1491,6 @@ static void *wlr_thread_main(void *arg) {
     wlr_renderer_destroy(ctx->renderer);
     wlr_backend_destroy(ctx->backend);
     wl_display_destroy(ctx->wl_display);
-    (void)on_surface_meta_change;
     return NULL;
 }
 
@@ -1680,20 +1702,21 @@ void hal_cursor_set_shape(hal_ctx_t *ctx, hal_handle_t seat_id, uint32_t shape) 
 }
 
 hal_handle_t hal_texture_create(hal_ctx_t *ctx, uint32_t width, uint32_t height, uint32_t format) {
-    (void)format;
     if (!ctx || width == 0 || height == 0) return HAL_HANDLE_NULL;
     pthread_mutex_lock(&ctx->tex_lock);
     hal_handle_t h = HAL_HANDLE_NULL;
     for (uint32_t i = 0; i < MAX_TEXTURES; i++) {
-        if (!ctx->textures[i].in_use) {
+        if (!ctx->textures[i].in_use && !ctx->textures[i].pending_destroy) {
             struct hal_texture_slot *s = &ctx->textures[i];
             s->argb_pixels = calloc((size_t)width * (size_t)height, 4u);
             if (!s->argb_pixels) break;
             s->in_use = true;
+            s->pending_destroy = false;
             s->gen++;
             s->handle = make_handle(s->gen, i);
             s->width = width;
             s->height = height;
+            s->format = format;
             s->wlr_buf = NULL;
             s->dirty = true;
             h = s->handle;
@@ -1711,20 +1734,30 @@ void hal_texture_upload_region(hal_ctx_t *ctx, hal_handle_t texture_id,
     const uint8_t *src = pixels;
     pthread_mutex_lock(&ctx->tex_lock);
     struct hal_texture_slot *s = find_texture(ctx, texture_id);
-    if (s && s->argb_pixels && x + w <= s->width && y + h <= s->height) {
-        for (uint32_t row = 0; row < h; row++) {
-            const uint8_t *sr = src + (size_t)row * (size_t)stride;
-            uint8_t *dr = s->argb_pixels + ((size_t)(y + row) * (size_t)s->width + (size_t)x) * 4u;
-            /* Convert RGBA8 (straight alpha) -> premultiplied little-endian ARGB8888 (B,G,R,A) */
-            for (uint32_t col = 0; col < w; col++) {
-                uint32_t r = sr[col * 4u + 0];
-                uint32_t g = sr[col * 4u + 1];
-                uint32_t b = sr[col * 4u + 2];
-                uint32_t a = sr[col * 4u + 3];
-                dr[col * 4u + 0] = (uint8_t)((b * a + 127u) / 255u);
-                dr[col * 4u + 1] = (uint8_t)((g * a + 127u) / 255u);
-                dr[col * 4u + 2] = (uint8_t)((r * a + 127u) / 255u);
-                dr[col * 4u + 3] = (uint8_t)a;
+    if (s && !s->pending_destroy && s->argb_pixels && x + w <= s->width && y + h <= s->height) {
+        if (s->format == HAL_TEX_FMT_BGRA8888_PREMUL) {
+            /* Zero-swizzle fast path: already premultiplied little-endian ARGB8888 (B,G,R,A) */
+            size_t row_bytes = (size_t)w * 4u;
+            for (uint32_t row = 0; row < h; row++) {
+                const uint8_t *sr = src + (size_t)row * (size_t)stride;
+                uint8_t *dr = s->argb_pixels + ((size_t)(y + row) * (size_t)s->width + (size_t)x) * 4u;
+                memcpy(dr, sr, row_bytes);
+            }
+        } else {
+            for (uint32_t row = 0; row < h; row++) {
+                const uint8_t *sr = src + (size_t)row * (size_t)stride;
+                uint8_t *dr = s->argb_pixels + ((size_t)(y + row) * (size_t)s->width + (size_t)x) * 4u;
+                /* Convert RGBA8 (straight alpha) -> premultiplied little-endian ARGB8888 (B,G,R,A) */
+                for (uint32_t col = 0; col < w; col++) {
+                    uint32_t r = sr[col * 4u + 0];
+                    uint32_t g = sr[col * 4u + 1];
+                    uint32_t b = sr[col * 4u + 2];
+                    uint32_t a = sr[col * 4u + 3];
+                    dr[col * 4u + 0] = (uint8_t)((b * a + 127u) / 255u);
+                    dr[col * 4u + 1] = (uint8_t)((g * a + 127u) / 255u);
+                    dr[col * 4u + 2] = (uint8_t)((r * a + 127u) / 255u);
+                    dr[col * 4u + 3] = (uint8_t)a;
+                }
             }
         }
         s->dirty = true;
@@ -1736,15 +1769,24 @@ void hal_texture_upload_region(hal_ctx_t *ctx, hal_handle_t texture_id,
 
 void hal_texture_destroy(hal_ctx_t *ctx, hal_handle_t texture_id) {
     if (!ctx) return;
+    bool queued = false;
     pthread_mutex_lock(&ctx->tex_lock);
     struct hal_texture_slot *s = find_texture(ctx, texture_id);
     if (s) {
-        free(s->argb_pixels);
-        s->argb_pixels = NULL;
-        s->in_use = false;
+        s->pending_destroy = true;
         s->dirty = false;
+        queued = true;
     }
     pthread_mutex_unlock(&ctx->tex_lock);
+    if (queued) {
+        ctrl_msg_t msg = { .kind = CTRL_TEXTURE_DESTROY, .handle = texture_id };
+        push_ctrl(ctx, msg);
+    }
+}
+
+uint64_t hal_get_commit_count(hal_ctx_t *ctx) {
+    if (!ctx) return 0;
+    return atomic_load_explicit(&ctx->swap.commit_count, memory_order_acquire);
 }
 
 void hal_set_emergency_chord(hal_ctx_t *ctx, uint32_t modifiers, uint32_t keycode) {

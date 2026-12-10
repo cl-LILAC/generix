@@ -16,6 +16,10 @@
   (app-id "" :type simple-string)
   (title "" :type simple-string))
 
+(defmethod present-object ((obj surface-entry))
+  (values 'desktop-window
+          (format nil "#<DESKTOP-WINDOW ~X ~S>" (surface-entry-id obj) (surface-entry-title obj))))
+
 (defstruct (tier1-engine (:constructor %make-tier1-engine)
                          (:conc-name engine-))
   (backend nil)
@@ -25,6 +29,7 @@
   (frame-count 0 :type (unsigned-byte 64))
   (last-gc-bytes 0 :type (unsigned-byte 64))
   (last-arena-bytes 0 :type (unsigned-byte 64))
+  (scene-dirty-p t :type boolean)
   (emergency-triggered-p nil :type boolean)
   (output-id 0 :type (unsigned-byte 64))
   (output-width 1920 :type (unsigned-byte 32))
@@ -297,17 +302,20 @@ and Pass 3 (native Lisp windows + bars on layer_overlay) with zero GC consing."
 ;;; Engine Construction, Window Registry, Activities & WM Navigation
 ;;; ---------------------------------------------------------------------------
 
+(defun engine-mark-dirty (engine)
+  "Mark ENGINE's scene graph dirty so the next ENGINE-TICK commits a frame to Tier 0."
+  (setf (engine-scene-dirty-p engine) t)
+  engine)
+
 (defun make-tier1-engine (backend &key (arena-bytes (* 2 1024 1024)))
   (let ((surfaces (make-array +max-managed-surfaces+)))
     (dotimes (i +max-managed-surfaces+)
       (setf (svref surfaces i) (make-surface-entry)))
     (%make-tier1-engine
      :backend backend
-     :fbuf-off-ops (if (typep backend 'c-hal-backend)
-                       (lisp-de.hal::c-hal-backend-fbuf-off-ops backend)
-                       0)
+     :fbuf-off-ops (backend-fbuf-off-ops backend)
      :arena (sb-vm:new-arena arena-bytes)
-     :layout-hook (make-guarded-hook :layout-frame #'default-tiled-layout)
+     :layout-hook (make-guarded-hook :layout-frame 'default-tiled-layout)
      :surfaces surfaces)))
 
 (defun destroy-tier1-engine (engine)
@@ -355,12 +363,25 @@ and Pass 3 (native Lisp windows + bars on layer_overlay) with zero GC consing."
 (defun %find-surface-entry (engine sid)
   (dotimes (i (engine-surface-count engine))
     (let ((entry (the surface-entry (svref (engine-surfaces engine) i))))
-      (when (= (surface-entry-id entry) sid)
+      (when (and (surface-entry-active-p entry)
+                 (= (surface-entry-id entry) sid))
         (return-from %find-surface-entry entry))))
   nil)
 
+(defun %allocate-surface-slot (engine)
+  "Find an available SURFACE-ENTRY slot index, reclaiming closed/inactive slots first."
+  (let ((surfaces (engine-surfaces engine))
+        (n (engine-surface-count engine)))
+    (dotimes (i n)
+      (unless (surface-entry-active-p (the surface-entry (svref surfaces i)))
+        (return-from %allocate-surface-slot i)))
+    (when (< n +max-managed-surfaces+)
+      (incf (engine-surface-count engine))
+      n)))
+
 (defun engine-reconfigure-surfaces (engine)
   "Recompute geometry for all windows in the active Activity and notify foreign clients."
+  (setf (engine-scene-dirty-p engine) t)
   (let* ((backend (engine-backend engine))
          (out-w (engine-output-width engine))
          (out-h (engine-output-height engine))
@@ -415,8 +436,8 @@ and Pass 3 (native Lisp windows + bars on layer_overlay) with zero GC consing."
                                                         (activity (engine-active-activity engine))
                                                         peer)
   "Register a first-class native Lisp window peer into ENGINE's flat Tier 1 surface table."
-  (let ((idx (engine-surface-count engine)))
-    (when (>= idx +max-managed-surfaces+)
+  (let ((idx (%allocate-surface-slot engine)))
+    (unless idx
       (error "Maximum managed window count (~D) reached" +max-managed-surfaces+))
     (let* ((nid (engine-next-native-id engine))
            (entry (the surface-entry (svref (engine-surfaces engine) idx))))
@@ -431,7 +452,6 @@ and Pass 3 (native Lisp windows + bars on layer_overlay) with zero GC consing."
             (surface-entry-active-p entry) t
             (surface-entry-app-id entry) app-id
             (surface-entry-title entry) title)
-      (incf (engine-surface-count engine))
       (unless (member activity (engine-activities engine))
         (setf (engine-activities engine) (append (engine-activities engine) (list activity))))
       (engine-reconfigure-surfaces engine)
@@ -440,26 +460,32 @@ and Pass 3 (native Lisp windows + bars on layer_overlay) with zero GC consing."
 (defun engine-unregister-window (engine sid)
   (let ((entry (%find-surface-entry engine sid)))
     (when entry
-      (setf (surface-entry-active-p entry) nil)
+      (setf (surface-entry-active-p entry) nil
+            (surface-entry-id entry) +hal-handle-null+
+            (surface-entry-texture-id entry) +hal-handle-null+
+            (surface-entry-peer entry) nil)
       (when (= (engine-focused-surface-id engine) sid)
         (let ((rem (engine-list-active-surfaces engine)))
           (setf (engine-focused-surface-id engine)
                 (if rem (surface-entry-id (first rem)) +hal-handle-null+))))
+      (when (= (engine-highlighted-surface-id engine) sid)
+        (setf (engine-highlighted-surface-id engine) +hal-handle-null+))
       (engine-reconfigure-surfaces engine)
       t)))
 
 (defun engine-set-layout-mode (engine mode)
-  "Hot-swap ENGINE's active layout hook among :TILED, :MASTER-STACK, and :MONOCLE."
+  "Hot-swap ENGINE's active layout hook among :TILED, :MASTER-STACK, and :MONOCLE.
+Uses symbol-backed hooks so live (DEFUN ...) redefinitions take effect immediately."
   (ecase mode
     (:tiled
      (setf (engine-layout-mode engine) :tiled)
-     (update-guarded-hook (engine-layout-hook engine) #'default-tiled-layout))
+     (update-guarded-hook (engine-layout-hook engine) 'default-tiled-layout))
     (:master-stack
      (setf (engine-layout-mode engine) :master-stack)
-     (update-guarded-hook (engine-layout-hook engine) #'master-stack-layout))
+     (update-guarded-hook (engine-layout-hook engine) 'master-stack-layout))
     (:monocle
      (setf (engine-layout-mode engine) :monocle)
-     (update-guarded-hook (engine-layout-hook engine) #'monocle-layout)))
+     (update-guarded-hook (engine-layout-hook engine) 'monocle-layout)))
   (engine-reconfigure-surfaces engine)
   mode)
 
@@ -497,7 +523,8 @@ and Pass 3 (native Lisp windows + bars on layer_overlay) with zero GC consing."
       (let* ((cur-id (engine-focused-surface-id engine))
              (pos (or (position cur-id wins :key #'surface-entry-id) 0))
              (next (nth (mod (+ pos delta) n) wins)))
-        (setf (engine-focused-surface-id engine) (surface-entry-id next))
+        (setf (engine-focused-surface-id engine) (surface-entry-id next)
+              (engine-scene-dirty-p engine) t)
         (when (eq (surface-entry-kind next) :foreign)
           (backend-focus-surface (engine-backend engine) 0 (surface-entry-id next)))
         next))))
@@ -529,8 +556,8 @@ and Pass 3 (native Lisp windows + bars on layer_overlay) with zero GC consing."
 ;;; ---------------------------------------------------------------------------
 
 (defun %register-surface (engine sid w h app-id title)
-  (let ((idx (engine-surface-count engine)))
-    (when (< idx +max-managed-surfaces+)
+  (let ((idx (%allocate-surface-slot engine)))
+    (when idx
       (let ((entry (the surface-entry (svref (engine-surfaces engine) idx))))
         (setf (surface-entry-id entry) sid
               (surface-entry-kind entry) :foreign
@@ -542,7 +569,6 @@ and Pass 3 (native Lisp windows + bars on layer_overlay) with zero GC consing."
               (surface-entry-active-p entry) t
               (surface-entry-app-id entry) app-id
               (surface-entry-title entry) title)
-        (incf (engine-surface-count engine))
         (when (= (engine-focused-surface-id engine) +hal-handle-null+)
           (setf (engine-focused-surface-id engine) sid))
         (engine-reconfigure-surfaces engine)))))
@@ -558,7 +584,19 @@ and Pass 3 (native Lisp windows + bars on layer_overlay) with zero GC consing."
       ((= kind +hal-ev-output-added+)
        (setf (engine-output-id engine) (event-target ev-sap)
              (engine-output-width engine) (event-output-width ev-sap)
-             (engine-output-height engine) (event-output-height ev-sap)))
+             (engine-output-height engine) (event-output-height ev-sap)
+             (engine-scene-dirty-p engine) t))
+      ((= kind +hal-ev-output-changed+)
+       (let ((w (event-output-width ev-sap))
+             (h (event-output-height ev-sap)))
+         (setf (engine-output-width engine) w
+               (engine-output-height engine) h
+               (engine-scene-dirty-p engine) t)
+         (sb-vm:without-arena
+           (engine-reconfigure-surfaces engine)
+           (let ((cb (engine-input-callback engine)))
+             (when (functionp cb)
+               (funcall cb :output-changed w h 0 0))))))
       ((= kind +hal-ev-surface-map+)
        (sb-vm:without-arena
          (let ((app-id (ring-decode-utf8 strings-sap
@@ -584,7 +622,8 @@ and Pass 3 (native Lisp windows + bars on layer_overlay) with zero GC consing."
                                             (event-surface-meta-title-off ev-sap)
                                             (event-surface-meta-title-len ev-sap))))
                (when (> (length app-id) 0) (setf (surface-entry-app-id entry) app-id))
-               (when (> (length title) 0) (setf (surface-entry-title entry) title)))))))
+               (when (> (length title) 0) (setf (surface-entry-title entry) title))
+               (setf (engine-scene-dirty-p engine) t))))))
       ((= kind +hal-ev-surface-unmap+)
        (sb-vm:without-arena
          (engine-unregister-window engine (event-target ev-sap))))
@@ -605,6 +644,14 @@ and Pass 3 (native Lisp windows + bars on layer_overlay) with zero GC consing."
          (when (functionp cb)
            (sb-vm:without-arena
              (funcall cb :pointer-button (engine-pointer-x engine) (engine-pointer-y engine) btn st mods)))))
+      ((= kind +hal-ev-pointer-axis+)
+       (let ((dx (event-pointer-axis-dx ev-sap))
+             (dy (event-pointer-axis-dy ev-sap))
+             (disc (event-pointer-axis-discrete ev-sap))
+             (cb (engine-input-callback engine)))
+         (when (functionp cb)
+           (sb-vm:without-arena
+             (funcall cb :pointer-axis dx dy disc 0)))))
       ((= kind +hal-ev-key+)
        (let ((kc (event-key-keycode ev-sap))
              (ks (event-key-keysym ev-sap))
@@ -615,26 +662,33 @@ and Pass 3 (native Lisp windows + bars on layer_overlay) with zero GC consing."
            (sb-vm:without-arena
              (funcall cb :key kc ks mods st)))))
       ((= kind +hal-ev-emergency-reset+)
-       (setf (engine-emergency-triggered-p engine) t)
+       (setf (engine-emergency-triggered-p engine) t
+             (engine-scene-dirty-p engine) t)
        (reset-guarded-hook (engine-layout-hook engine)))
       (t nil))))
 
-(defun engine-tick (engine)
-  "Execute one Tier 1 frame cycle inside the SBCL per-frame arena (0 GC bytes steady-state)."
+(defun engine-tick (engine &key (force-commit t))
+  "Execute one Tier 1 frame cycle inside the SBCL per-frame arena (0 GC bytes steady-state).
+When FORCE-COMMIT is NIL and ENGINE's scene is clean, drains events without rebuilding
+or committing a redundant frame to Tier 0 (true idle-sleep behavior)."
   (declare (type tier1-engine engine)
            (optimize (speed 3) (safety 1)))
   (let* ((backend (engine-backend engine))
          (arena (engine-arena engine))
-         (gc-before (the fixnum (sb-ext:get-bytes-consed))))
+         (gc-before (the fixnum (sb-ext:get-bytes-consed)))
+         (committed-p nil))
     (declare (type fixnum gc-before))
     (sb-vm:with-arena (arena)
       (flet ((on-event (ev-sap strings-sap)
                (%handle-hal-event engine ev-sap strings-sap)))
         (declare (dynamic-extent #'on-event))
         (backend-drain-events backend #'on-event))
-      (let ((fbuf-sap (backend-begin-frame backend (engine-output-id engine))))
-        (invoke-guarded-hook-2 (engine-layout-hook engine) engine fbuf-sap)
-        (backend-commit-frame backend fbuf-sap)))
+      (when (or force-commit (engine-scene-dirty-p engine))
+        (let ((fbuf-sap (backend-begin-frame backend (engine-output-id engine))))
+          (invoke-guarded-hook-2 (engine-layout-hook engine) engine fbuf-sap)
+          (backend-commit-frame backend fbuf-sap)
+          (setf (engine-scene-dirty-p engine) nil
+                committed-p t))))
     (let* ((arena-used (the fixnum (sb-vm:arena-bytes-used arena)))
            (gc-after (the fixnum (sb-ext:get-bytes-consed)))
            (gc-delta (the fixnum (- gc-after gc-before))))
@@ -642,5 +696,6 @@ and Pass 3 (native Lisp windows + bars on layer_overlay) with zero GC consing."
       (sb-vm:rewind-arena arena)
       (setf (engine-last-arena-bytes engine) arena-used
             (engine-last-gc-bytes engine) gc-delta)
-      (incf (engine-frame-count engine))
+      (when committed-p
+        (incf (engine-frame-count engine)))
       gc-delta)))
