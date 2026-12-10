@@ -25,20 +25,21 @@ A Symbolics Genera-inspired, deeply dynamic desktop environment built from the g
 ## Building & Testing
 
 ```bash
-make test          # C11 mock Tier 0 shim + 18 SBCL unit/arena/circuit-breaker tests
-make test-wlroots  # Real wlroots 0.20 headless compositor + 2 Alacritty clients + HUD + PNG capture
-make test-slice3   # Interactive hover highlight, Object Inspector, Master-Stack hot-swap, REPL & fault recovery
-make test-m1       # Milestone 1: FreeType2 Listener, splicing, Visual Probe, Doc Examiner, define-setting & Layer 2 workers
-make run-nested    # Launch lisp-de interactively nested inside your Wayland session (REPL on 127.0.0.1:4005)
-make run-standalone # Launch directly on bare DRM/KMS from a Linux TTY (Ctrl+Alt+F1..F12 safe VT switching)
+make test           # C11 mock Tier 0 shim + 18 SBCL unit/arena/circuit-breaker tests
+make test-wlroots   # Real wlroots 0.20 headless compositor + 2 Alacritty clients + HUD + PNG capture
+make test-slice3    # Interactive hover highlight, Object Inspector, Master-Stack hot-swap, REPL & fault recovery
+make test-m1        # Milestone 1: FreeType2 Listener, splicing, Visual Probe, Doc Examiner, define-setting & Layer 2 workers
+make test-m2        # Milestone 2 (Slices 1-2): Unified windows, define-application, SSD, Activities & WM chords
+make run-nested     # Launch unified Milestone 2 workspace nested inside your Wayland session (REPL 127.0.0.1:4005)
+make run-standalone # Launch unified Milestone 2 workspace on bare DRM/KMS (Ctrl+Alt+F1..F12 safe VT switching)
 ```
 
 ## Progress
 
 - [x] **Milestone 0 (Slices 1–3):** Locked C11 HAL ABI (`c/hal.h`), `wlroots 0.20` shim (`c/hal_wlroots.c`), `define-protocol` / presentation / command registry, 0-GC-byte SBCL arena frame loop, hover→window highlight, live Object/Fault Inspector, Master-Stack hot-swap, and live REPL.
-- [x] **Milestone 1 (Options A–C + Standalone DRM/KMS):**
-  - **A:** Pointer/scroll forwarding into hosted Wayland clients, FreeType2 crisp typography (`c/font_ft.c`), interactive typed Listener with live `(%obj N)` presentation splicing, and `Super+?` Visual Probe mode.
-  - **B:** Live Document Examiner (`[DOCS]` tab) + observable `define-setting` (e.g. `:window-gap` live resize).
-  - **C:** Layer 2 out-of-core bounded SBCL worker images (`lisp/worker.lisp`, `[WORKERS]` tab, proxy results, `SIGKILL` survival during infinite `(loop)` at 0 GC bytes/frame).
-  - **Standalone Launch:** Tier 0 `Ctrl+Alt+F1..F12` VT switching via `wlr_session`, native output resolution detection, `scripts/lisp-de-session.sh`, and `packaging/lisp-de.desktop`.
-- [ ] **Next (Option D — Interactive Kernel Track):** Pure-Lisp software framebuffer `display-backend` (zero `wlroots`/C) for the concurrent bare-metal Lisp kernel (see [docs/roadmap.md](docs/roadmap.md)).
+- [x] **Milestone 1 (Options A–C + Standalone DRM/KMS):** FreeType2 typography (`c/font_ft.c`), pointer/scroll forwarding, interactive Listener with `(%obj N)` presentation splicing, `Super+?` Visual Probe, observable `define-setting`, Layer 2 out-of-core SBCL worker images (`lisp/worker.lisp`), and standalone DRM/KMS session kit.
+- [x] **Milestone 2 (Slices 1–2 — Paused for Interface Review before Slice 3):**
+  - **Slice 1:** Unified `window-protocol` & `application-protocol`, `define-application`, minimal reusable pane toolkit (`lisp/windows.lisp`), slim 28px top Genera Status & Activity Bar, and graduated tileable `Presentation Listener`, `Object Inspector`, and `Document Examiner` (`lisp/apps.lisp`) running at `0 B` GC consing alongside Wayland apps.
+  - **Slice 2:** `xdg_decoration` Server-Side Decorations (no redundant client titlebars), `xdg_popup` support, Genera Activities (`:dev`, `:web`, `:kernel` via `Super+1..3`), and core keyboard WM chords (`Super+j/k`, `Super+Shift+Return`, `Super+m`, `Super+q`, `Super+d`).
+- [ ] **Milestone 2 Slice 3 (After Interface Review):** Native Lisp Code Editor + live `C-c C-c` eval + jump-to-source from Document Examiner & Fault Recovery Inspector.
+- [ ] **Option D (Interactive Kernel Track):** Pure-Lisp software framebuffer `display-backend` (zero `wlroots`/C) for the concurrent bare-metal Lisp kernel (see [docs/roadmap.md](docs/roadmap.md)).

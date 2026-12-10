@@ -1,0 +1,435 @@
+(in-package #:lisp-de.apps)
+
+;;; ---------------------------------------------------------------------------
+;;; 1. Presentation Listener Application (Graduated to Tileable Native Window)
+;;; ---------------------------------------------------------------------------
+
+(defclass presentation-listener-app ()
+  ((input-buffer   :initform "" :accessor listener-app-input-buffer)
+   (history        :initform nil :accessor listener-app-history)
+   (last-action    :initform "Click CL-USER> to type, or click any pill to inspect/splice."
+                   :accessor listener-app-last-action)
+   (focused-p      :initform nil :accessor listener-app-focused-p)
+   (splice-table   :initform (make-hash-table :test #'eql) :accessor listener-app-splice-table)
+   (next-splice-id :initform 0 :accessor %listener-next-splice-id)
+   (on-inspect     :initarg :on-inspect :initform nil :accessor %listener-on-inspect)
+   (on-eval        :initarg :on-eval :initform nil :accessor %listener-on-eval)))
+
+(defmethod app-title ((app presentation-listener-app))
+  (declare (ignore app))
+  "Presentation Listener")
+
+(defun listener-app-push-history (app input output-label &key objects error-p)
+  (push (lisp-de.overlay::make-listener-entry :input input
+                                              :output-label output-label
+                                              :objects objects
+                                              :error-p error-p)
+        (listener-app-history app))
+  (when (> (length (listener-app-history app)) 20)
+    (setf (listener-app-history app) (subseq (listener-app-history app) 0 20))))
+
+(defun listener-app-splice-object (app obj label)
+  (let ((sid (incf (%listener-next-splice-id app))))
+    (setf (gethash sid (listener-app-splice-table app)) obj
+          (listener-app-input-buffer app)
+          (concatenate 'string (listener-app-input-buffer app) (format nil "(%obj ~D)" sid))
+          (listener-app-last-action app) (format nil "Spliced ~A as (%obj ~D)" label sid))
+    sid))
+
+(defmethod app-render ((app presentation-listener-app) pane)
+  (let* ((eng (pane-ctx-engine pane))
+         (win (pane-ctx-window pane))
+         (active (engine-list-active-surfaces eng)))
+    (pane-header pane "Presentation Listener" :badge "LISTENER")
+    (pane-input-box pane "CL-USER> " (listener-app-input-buffer app)
+                    :focused-p (listener-app-focused-p app)
+                    :action-fn (lambda (h e)
+                                 (declare (ignore h))
+                                 (setf (listener-app-focused-p app) t
+                                       (engine-focused-surface-id e)
+                                       (surface-entry-id (window-entry win)))
+                                 (backend-set-input-grab (engine-backend e) +hal-grab-keyboard+)))
+    ;; Recent evaluated Listener history
+    (when (listener-app-history app)
+      (dolist (entry (subseq (listener-app-history app)
+                             0 (min 3 (length (listener-app-history app)))))
+        (pane-text-line pane (format nil "> ~A" (listener-entry-input entry)) :color #x7A849EFF)
+        (if (listener-entry-objects entry)
+            (pane-pill-row pane
+                           (mapcar (lambda (spec)
+                                     (destructuring-bind (obj ptype lbl) spec
+                                       (list lbl obj ptype
+                                             (cond ((eq ptype 'worker-result) #x9ECE6AFF)
+                                                   ((eq ptype 'desktop-setting) #x7DCFFFFF)
+                                                   (t #xBB9AF7FF)))))
+                                   (listener-entry-objects entry))
+                           :indent 6)
+            (pane-text-line pane (listener-entry-output-label entry)
+                            :color (if (listener-entry-error-p entry) #xF7768EFF #x9ECE6AFF)
+                            :indent 8)))
+      (pane-divider pane))
+    ;; Live Activity windows as clickable Presentations
+    (pane-text-line pane (format nil "ACTIVE WINDOWS [~S]:" (engine-active-activity eng))
+                    :color #x7DCFFFFF)
+    (pane-scroll-list
+     pane active
+     (lambda (p entry)
+       (let ((lbl (format nil "#<~A ~X ~S ~Dx~D>"
+                          (if (eq (surface-entry-kind entry) :native) "NATIVE-WIN" "WAYLAND-WIN")
+                          (surface-entry-id entry)
+                          (surface-entry-title entry)
+                          (surface-entry-width entry)
+                          (surface-entry-height entry))))
+         (pane-pill p lbl entry 'desktop-window
+                    :border-rgba (if (= (surface-entry-id entry) (engine-focused-surface-id eng))
+                                     #x7DCFFFFF
+                                     (if (eq (surface-entry-kind entry) :native) #xBB9AF7FF #x64B5F6FF))))))
+    (pane-divider pane)
+    (pane-text-line pane (listener-app-last-action app) :color #x9ECE6AFF)))
+
+(defmethod app-handle-click ((app presentation-listener-app) win eng box)
+  (declare (ignore win))
+  (cond
+    ((and (listener-app-focused-p app)
+          (> (length (listener-app-input-buffer app)) 0)
+          (presentation-box-object box))
+     (listener-app-splice-object app (presentation-box-object box) (presentation-box-label box)))
+    ((and (presentation-box-object box) (%listener-on-inspect app))
+     (funcall (%listener-on-inspect app) (presentation-box-object box) (presentation-box-ptype box))
+     (when (typep (presentation-box-object box) 'surface-entry)
+       (let ((e (presentation-box-object box)))
+         (setf (engine-focused-surface-id eng) (surface-entry-id e))
+         (when (eq (surface-entry-kind e) :foreign)
+           (backend-focus-surface (engine-backend eng) 0 (surface-entry-id e))))))))
+
+(defmethod app-handle-key ((app presentation-listener-app) win eng kc ks mods st)
+  (declare (ignore win kc mods))
+  (when (and (= st +hal-key-pressed+) (listener-app-focused-p app))
+    (cond
+      ((= ks #xFF1B)
+       (setf (listener-app-focused-p app) nil)
+       (backend-set-input-grab (engine-backend eng) +hal-grab-none+)
+       t)
+      ((= ks #xFF0D)
+       (when (%listener-on-eval app)
+         (funcall (%listener-on-eval app) app))
+       t)
+      ((= ks #xFF08)
+       (let ((buf (listener-app-input-buffer app)))
+         (when (> (length buf) 0)
+           (setf (listener-app-input-buffer app) (subseq buf 0 (1- (length buf))))))
+       t)
+      ((and (>= ks #x20) (<= ks #x7E))
+       (setf (listener-app-input-buffer app)
+             (concatenate 'string (listener-app-input-buffer app) (string (code-char ks))))
+       t)
+      (t nil))))
+
+(define-application presentation-listener
+    (:title "Presentation Listener" :default-activity :dev)
+  "Interactive Genera-style Common Lisp Listener with typed presentations and splicing."
+  (make-instance 'presentation-listener-app))
+
+;;; ---------------------------------------------------------------------------
+;;; 2. Live Object & Fault Recovery Inspector Application
+;;; ---------------------------------------------------------------------------
+
+(defclass object-inspector-app ()
+  ((target      :initform nil :accessor inspector-app-target)
+   (target-type :initform nil :accessor inspector-app-target-type)))
+
+(defmethod app-title ((app object-inspector-app))
+  (declare (ignore app))
+  "Object Inspector")
+
+(defmethod app-render ((app object-inspector-app) pane)
+  (let* ((eng (pane-ctx-engine pane))
+         (hook (engine-layout-hook eng))
+         (tripped (guarded-hook-tripped-p hook))
+         (obj (inspector-app-target app)))
+    (pane-header pane (if tripped "Fault Recovery Inspector" "Object Inspector")
+                 :badge (if tripped "FALLBACK" "INSPECT")
+                 :accent-rgba (if tripped #xF7768EFF #xBB9AF7FF))
+    (cond
+      (tripped
+       (pane-text-line pane "CIRCUIT BREAKER TRIPPED — ROLLED BACK TO LAST-GOOD" :color #xF7768EFF)
+       (pane-text-line pane (format nil "HOOK:   ~S   FAULTS: ~D"
+                                    (guarded-hook-name hook) (guarded-hook-fault-count hook))
+                       :color #xFFD0D8FF)
+       (pane-text-line pane (format nil "ERROR:  ~A" (guarded-hook-last-condition-message hook))
+                       :color #xFFE5B4FF)
+       (pane-divider pane)
+       (pane-pill pane "[RESET-HOOK]" hook 'presentation-object
+                  :border-rgba #xF7768EFF
+                  :action-fn (lambda (h e)
+                               (declare (ignore h))
+                               (reset-guarded-hook (engine-layout-hook e)))))
+      ((typep obj 'surface-entry)
+       (pane-text-line pane (format nil "TYPE:     ~A (~A)"
+                                    'desktop-window (surface-entry-kind obj))
+                       :color #xBB9AF7FF)
+       (pane-text-line pane (format nil "HANDLE:   0x~X" (surface-entry-id obj)))
+       (pane-text-line pane (format nil "APP-ID:   ~S" (surface-entry-app-id obj)))
+       (pane-text-line pane (format nil "TITLE:    ~S" (surface-entry-title obj)))
+       (pane-text-line pane (format nil "ACTIVITY: ~S   GEOM: (~D,~D) ~Dx~D"
+                                    (surface-entry-activity obj)
+                                    (surface-entry-x obj) (surface-entry-y obj)
+                                    (surface-entry-width obj) (surface-entry-height obj))
+                       :color #x7DCFFFFF)
+       (pane-divider pane)
+       (pane-pill-row
+        pane
+        (list (list "[PROMOTE MASTER]" obj 'presentation-object #x7DCFFFFF
+                    (lambda (h e) (declare (ignore h)) (engine-promote-to-master e (surface-entry-id obj))))
+              (list "[MOVE -> :WEB]" obj 'presentation-object #xE0AF68FF
+                    (lambda (h e) (declare (ignore h)) (engine-move-surface-to-activity e (surface-entry-id obj) :web)))
+              (list "[CLOSE]" obj 'presentation-object #xF7768EFF
+                    (lambda (h e)
+                      (declare (ignore h))
+                      (if (eq (surface-entry-kind obj) :foreign)
+                          (backend-close-surface (engine-backend e) (surface-entry-id obj))
+                          (when (surface-entry-peer obj)
+                            (window-close-request (surface-entry-peer obj) e))))))))
+      ((typep obj 'setting-descriptor)
+       (let* ((sname (setting-name obj))
+              (val (setting-value sname)))
+         (pane-text-line pane (format nil "SETTING:  ~S" sname) :color #x7DCFFFFF)
+         (pane-text-line pane (format nil "VALUE:    ~S  (default ~S)" val (setting-default-value obj)))
+         (pane-text-line pane (format nil "TYPE:     ~S  (by ~S)"
+                                      (setting-value-type obj) (setting-modified-by obj)))
+         (pane-text-line pane (setting-documentation obj) :color #x9AA5CEFF)
+         (when (eq sname :window-gap)
+           (pane-divider pane)
+           (pane-pill-row pane
+                          (list (list "[GAP +8]" :gap-inc 'presentation-object #x7DCFFFFF
+                                      (lambda (h e)
+                                        (declare (ignore h e))
+                                        (setf (setting-value :window-gap :by :inspector)
+                                              (min 64 (+ (setting-value :window-gap) 8)))))
+                                (list "[GAP -8]" :gap-dec 'presentation-object #x7DCFFFFF
+                                      (lambda (h e)
+                                        (declare (ignore h e))
+                                        (setf (setting-value :window-gap :by :inspector)
+                                              (max 0 (- (setting-value :window-gap) 8))))))))))
+      ((typep obj 'protocol-descriptor)
+       (pane-text-line pane (format nil "PROTOCOL: ~A" (protocol-name obj)) :color #x7AA2F7FF)
+       (pane-text-line pane (format nil "SOURCE:   ~A" (protocol-source-location obj)) :color #x9ECE6AFF)
+       (pane-text-line pane (format nil "OPS (~D):" (length (protocol-operations obj))) :color #x7DCFFFFF)
+       (dolist (op (protocol-operations obj))
+         (pane-text-line pane (format nil "  ~A ~S" (getf op :name) (getf op :lambda-list))
+                         :color #xC0CAF5FF)))
+      ((typep obj 'application-descriptor)
+       (pane-text-line pane (format nil "APPLICATION: ~A" (application-name obj)) :color #xBB9AF7FF)
+       (pane-text-line pane (format nil "TITLE:       ~S" (application-title obj)))
+       (pane-text-line pane (application-documentation obj) :color #x9AA5CEFF)
+       (pane-divider pane)
+       (pane-pill pane "[LAUNCH APPLICATION]" obj 'presentation-object
+                  :border-rgba #x9ECE6AFF
+                  :action-fn (lambda (h e)
+                               (declare (ignore h))
+                               (launch-application (application-name obj) e))))
+      (t
+       (pane-text-line pane "No object selected." :color #x7A849EFF)
+       (pane-text-line pane "Click any presentation pill or press Super+? to probe a window."
+                       :color #x9AA5CEFF)
+       (pane-divider pane)
+       (pane-text-line pane (format nil "PROTOCOLS: ~D  APPS: ~D  COMMANDS: ~D  SETTINGS: ~D"
+                                    (length (list-protocols))
+                                    (length (list-applications))
+                                    (length (list-commands))
+                                    (length (list-settings)))
+                       :color #x7DCFFFFF)))))
+
+(defmethod app-handle-click ((app object-inspector-app) win eng box)
+  (declare (ignore app win eng box))
+  nil)
+
+(defmethod app-handle-key ((app object-inspector-app) win eng kc ks mods st)
+  (declare (ignore app win eng kc ks mods st))
+  nil)
+
+(define-application object-inspector
+    (:title "Object Inspector" :default-activity :dev)
+  "Live CLOS/struct Object Inspector and automatic Fault Recovery Inspector."
+  (make-instance 'object-inspector-app))
+
+;;; ---------------------------------------------------------------------------
+;;; 3. Live Document Examiner Application (Option B Graduated to Native Window)
+;;; ---------------------------------------------------------------------------
+
+(defclass document-examiner-app ()
+  ((section    :initform :protocols :accessor examiner-app-section)
+   (on-inspect :initarg :on-inspect :initform nil :accessor %examiner-on-inspect)))
+
+(defmethod app-title ((app document-examiner-app))
+  (declare (ignore app))
+  "Document Examiner")
+
+(defmethod app-render ((app document-examiner-app) pane)
+  (let ((sec (examiner-app-section app)))
+    (pane-header pane "Document Examiner" :badge "DOCS" :accent-rgba #xE0AF68FF)
+    (pane-pill-row
+     pane
+     (list (list "[PROTOCOLS]" :protocols 'presentation-object
+                 (if (eq sec :protocols) #x7DCFFFFF #x344363FF)
+                 (lambda (h e) (declare (ignore h e)) (setf (examiner-app-section app) :protocols)))
+           (list "[APPS]" :apps 'presentation-object
+                 (if (eq sec :apps) #x7DCFFFFF #x344363FF)
+                 (lambda (h e) (declare (ignore h e)) (setf (examiner-app-section app) :apps)))
+           (list "[SETTINGS]" :settings 'presentation-object
+                 (if (eq sec :settings) #x7DCFFFFF #x344363FF)
+                 (lambda (h e) (declare (ignore h e)) (setf (examiner-app-section app) :settings)))
+           (list "[COMMANDS]" :commands 'presentation-object
+                 (if (eq sec :commands) #x7DCFFFFF #x344363FF)
+                 (lambda (h e) (declare (ignore h e)) (setf (examiner-app-section app) :commands)))
+           (list "[WORKERS]" :workers 'presentation-object
+                 (if (eq sec :workers) #x7DCFFFFF #x344363FF)
+                 (lambda (h e) (declare (ignore h e)) (setf (examiner-app-section app) :workers)))))
+    (pane-divider pane)
+    (case sec
+      (:protocols
+       (pane-scroll-list
+        pane (list-protocols)
+        (lambda (p proto)
+          (pane-pill p (format nil "PROTOCOL ~A (~D generics)"
+                               (protocol-name proto) (length (protocol-operations proto)))
+                     proto 'desktop-protocol :border-rgba #x7AA2F7FF))))
+      (:apps
+       (pane-scroll-list
+        pane (list-applications)
+        (lambda (p adesc)
+          (pane-pill p (format nil "APP ~A (~S) [~S]"
+                               (application-name adesc) (application-title adesc)
+                               (application-default-activity adesc))
+                     adesc 'desktop-application :border-rgba #xBB9AF7FF))))
+      (:settings
+       (pane-scroll-list
+        pane (list-settings)
+        (lambda (p sdesc)
+          (pane-pill p (format nil "SETTING ~S = ~S (by ~S)"
+                               (setting-name sdesc) (setting-value (setting-name sdesc))
+                               (setting-modified-by sdesc))
+                     sdesc 'desktop-setting :border-rgba #x7DCFFFFF))))
+      (:commands
+       (pane-scroll-list
+        pane (list-commands)
+        (lambda (p cdesc)
+          (pane-pill p (format nil "~A (~A) — ~A"
+                               (command-name cdesc)
+                               (or (command-keybinding-hint cdesc) "-")
+                               (command-documentation cdesc))
+                     cdesc 'desktop-command :border-rgba #xE0AF68FF))))
+      (:workers
+       (let ((ws (list-workers)))
+         (if (null ws)
+             (pane-text-line pane "No active Layer 2 SBCL workers." :color #x7A849EFF)
+             (pane-scroll-list
+              pane ws
+              (lambda (p wk)
+                (pane-pill p (format nil "WORKER ~S pid=~D ~DMB ~A jobs=~D"
+                                     (worker-name wk) (worker-pid wk)
+                                     (worker-memory-mb wk) (worker-status wk)
+                                     (worker-job-count wk))
+                           wk 'worker-handle
+                           :border-rgba (if (eq (worker-status wk) :ready) #x9ECE6AFF #xE0AF68FF))))))))))
+
+(defmethod app-handle-click ((app document-examiner-app) win eng box)
+  (declare (ignore win eng))
+  (when (and (presentation-box-object box) (%examiner-on-inspect app))
+    (funcall (%examiner-on-inspect app) (presentation-box-object box) (presentation-box-ptype box))))
+
+(defmethod app-handle-key ((app document-examiner-app) win eng kc ks mods st)
+  (declare (ignore app win eng kc ks mods st))
+  nil)
+
+(define-application document-examiner
+    (:title "Document Examiner" :default-activity :dev)
+  "Genera-style live hypertext Document Examiner for protocols, apps, settings, commands, and workers."
+  (make-instance 'document-examiner-app))
+
+;;; ---------------------------------------------------------------------------
+;;; 4. Slim 28px Top Genera Status & Activity Bar
+;;; ---------------------------------------------------------------------------
+
+(defvar *top-bar-hit-boxes* nil)
+
+(defun render-top-status-bar (canvas engine &key (display-name "") (probe-p nil)
+                                                 on-switch-activity on-cycle-layout on-toggle-probe)
+  "Render the slim 28px Genera top status, Activity switcher, and Tier 1 telemetry bar."
+  (let* ((w (canvas-width canvas))
+         (h (canvas-height canvas))
+         (hook (engine-layout-hook engine))
+         (tripped (guarded-hook-tripped-p hook))
+         (all-wins (engine-list-all-active-surfaces engine))
+         (cur-act (engine-active-activity engine))
+         (boxes '())
+         (x 10))
+    (flet ((rec (lx ly bw bh obj ptype lbl fn)
+             (push (make-presentation-box :x lx :y ly :w bw :h bh
+                                          :object obj :ptype ptype :label lbl :action-fn fn)
+                   boxes)))
+      (canvas-clear canvas #x131926F4)
+      (canvas-fill-rect canvas 0 (- h 2) w 2 (cond (tripped #xF7768EFF)
+                                                   (probe-p #xE0AF68FF)
+                                                   (t #x3B4B6BFF)))
+      ;; Brand
+      (let ((brand "LISP-DE"))
+        (canvas-draw-text canvas brand x 6 #x7DCFFFFF :scale 2)
+        (incf x (+ (lisp-de.overlay:%measure-text brand :scale 2) 14)))
+
+      ;; Clickable Activity pills: [:DEV (3)] [:WEB (1)] [:KERNEL (0)]
+      (dolist (act (engine-activities engine))
+        (let* ((cnt (count act all-wins :key #'surface-entry-activity))
+               (active-p (eq act cur-act))
+               (lbl (format nil "~S (~D)" act cnt))
+               (bw (+ (lisp-de.overlay:%measure-text lbl :scale 1) 14)))
+          (canvas-fill-rect canvas x 4 bw 20 (if active-p #x243452FF #x101521FF))
+          (canvas-stroke-rect canvas x 4 bw 20 1 (if active-p #x7DCFFFFF #x344363FF))
+          (canvas-draw-text canvas lbl (+ x 7) 7 (if active-p #xFFFFFFFF #x9AA5CEFF) :scale 1)
+          (rec x 4 bw 20 act 'desktop-activity lbl
+               (lambda (h e)
+                 (declare (ignore h))
+                 (if on-switch-activity
+                     (funcall on-switch-activity act)
+                     (engine-set-activity e act))))
+          (incf x (+ bw 6))))
+
+      ;; Clickable Layout Mode badge
+      (incf x 8)
+      (let* ((mlbl (format nil "[~A]" (engine-layout-mode engine)))
+             (mw (+ (lisp-de.overlay:%measure-text mlbl :scale 1) 12)))
+        (canvas-fill-rect canvas x 4 mw 20 #x1A2233FF)
+        (canvas-stroke-rect canvas x 4 mw 20 1 #xBB9AF7FF)
+        (canvas-draw-text canvas mlbl (+ x 6) 7 #xE6ECFFFF :scale 1)
+        (rec x 4 mw 20 (engine-layout-mode engine) 'presentation-object mlbl
+             (lambda (h e)
+               (declare (ignore h e))
+               (when on-cycle-layout (funcall on-cycle-layout))))
+        (incf x (+ mw 6)))
+
+      ;; Clickable [PROBE] toggle
+      (let* ((plbl (if probe-p "[PROBE:ON]" "[PROBE]"))
+             (pw (+ (lisp-de.overlay:%measure-text plbl :scale 1) 12)))
+        (canvas-fill-rect canvas x 4 pw 20 (if probe-p #x322818FF #x1A2233FF))
+        (canvas-stroke-rect canvas x 4 pw 20 1 (if probe-p #xE0AF68FF #x344363FF))
+        (canvas-draw-text canvas plbl (+ x 6) 7 (if probe-p #xFFE5B4FF #x9AA5CEFF) :scale 1)
+        (rec x 4 pw 20 :probe 'presentation-object plbl
+             (lambda (h e)
+               (declare (ignore h e))
+               (when on-toggle-probe (funcall on-toggle-probe)))))
+
+      ;; Right-aligned live Tier 1 telemetry pill
+      (let* ((stat (format nil "~A | FRAMES:~D  GC:~DB  ARENA:~DB  HOOK:~A"
+                           display-name
+                           (engine-frame-count engine)
+                           (engine-last-gc-bytes engine)
+                           (engine-last-arena-bytes engine)
+                           (if tripped "FALLBACK" "OK")))
+             (sw (+ (lisp-de.overlay:%measure-text stat :scale 1) 16))
+             (sx (max (+ x 20) (- w sw 8)))
+             (scol (if tripped #xF7768EFF #x9ECE6AFF)))
+        (canvas-fill-rect canvas sx 4 sw 20 #x0D1119FF)
+        (canvas-stroke-rect canvas sx 4 sw 20 1 scol)
+        (canvas-draw-text canvas stat (+ sx 8) 7 scol :scale 1)))
+
+    (setf *top-bar-hit-boxes* (nreverse boxes))))

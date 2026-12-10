@@ -36,6 +36,7 @@
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_xcursor_manager.h>
+#include <wlr/types/wlr_xdg_decoration_v1.h>
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/edges.h>
 #include <wlr/util/log.h>
@@ -181,6 +182,20 @@ struct hal_keyboard {
     struct wl_listener   destroy;
 };
 
+struct hal_xdg_decor {
+    struct wlr_xdg_toplevel_decoration_v1 *decor;
+    struct wl_listener request_mode;
+    struct wl_listener commit;
+    struct wl_listener destroy;
+};
+
+struct hal_xdg_popup {
+    struct hal_ctx       *ctx;
+    struct wlr_xdg_popup *popup;
+    struct wl_listener    commit;
+    struct wl_listener    destroy;
+};
+
 struct hal_ctx {
     hal_config_t     cfg;
     hal_event_ring_t ring;
@@ -236,6 +251,7 @@ struct hal_ctx {
     struct wlr_output_layout    *output_layout;
     struct wlr_scene_output_layout *scene_layout;
     struct wlr_xdg_shell        *xdg_shell;
+    struct wlr_xdg_decoration_manager_v1 *xdg_decor_mgr;
     struct wlr_seat             *seat;
     struct wlr_cursor           *cursor;
     struct wlr_xcursor_manager  *cursor_mgr;
@@ -248,6 +264,8 @@ struct hal_ctx {
 
     struct wl_listener           new_output;
     struct wl_listener           new_xdg_toplevel;
+    struct wl_listener           new_xdg_popup;
+    struct wl_listener           new_toplevel_decoration;
     struct wl_listener           new_input;
     struct wl_listener           cursor_motion;
     struct wl_listener           cursor_motion_absolute;
@@ -841,6 +859,7 @@ static void on_new_xdg_toplevel(struct wl_listener *listener, void *data) {
     slot->ctx = ctx;
     slot->toplevel = toplevel;
     slot->scene_tree = wlr_scene_xdg_surface_create(ctx->layer_surfaces, toplevel->base);
+    toplevel->base->data = slot->scene_tree;
     if (slot->scene_tree) {
         wlr_scene_node_set_enabled(&slot->scene_tree->node, false);
     }
@@ -861,6 +880,101 @@ static void on_new_xdg_toplevel(struct wl_listener *listener, void *data) {
     wl_signal_add(&toplevel->events.request_maximize, &slot->request_maximize);
     slot->request_fullscreen.notify = on_surface_req_fullscreen;
     wl_signal_add(&toplevel->events.request_fullscreen, &slot->request_fullscreen);
+}
+
+/* --------------------------------------------------------------------------
+ * XDG Server-Side Decoration & XDG Popup Support (Slice 2 WM Primitives)
+ * -------------------------------------------------------------------------- */
+static void on_decor_request_mode(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct hal_xdg_decor *d = wl_container_of(listener, d, request_mode);
+    if (d->decor->toplevel->base->initialized) {
+        wlr_xdg_toplevel_decoration_v1_set_mode(d->decor,
+            WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+    }
+}
+
+static void on_decor_commit(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct hal_xdg_decor *d = wl_container_of(listener, d, commit);
+    if (d->decor->toplevel->base->initial_commit) {
+        wlr_xdg_toplevel_decoration_v1_set_mode(d->decor,
+            WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+    }
+}
+
+static void on_decor_destroy(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct hal_xdg_decor *d = wl_container_of(listener, d, destroy);
+    wl_list_remove(&d->request_mode.link);
+    wl_list_remove(&d->commit.link);
+    wl_list_remove(&d->destroy.link);
+    free(d);
+}
+
+static void on_new_toplevel_decoration(struct wl_listener *listener, void *data) {
+    (void)listener;
+    struct wlr_xdg_toplevel_decoration_v1 *decor = data;
+    struct hal_xdg_decor *d = calloc(1, sizeof(*d));
+    if (!d) return;
+    d->decor = decor;
+    d->request_mode.notify = on_decor_request_mode;
+    wl_signal_add(&decor->events.request_mode, &d->request_mode);
+    d->commit.notify = on_decor_commit;
+    wl_signal_add(&decor->toplevel->base->surface->events.commit, &d->commit);
+    d->destroy.notify = on_decor_destroy;
+    wl_signal_add(&decor->events.destroy, &d->destroy);
+    if (decor->toplevel->base->initialized) {
+        wlr_xdg_toplevel_decoration_v1_set_mode(decor,
+            WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+    }
+}
+
+static void on_popup_commit(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct hal_xdg_popup *p = wl_container_of(listener, p, commit);
+    if (p->popup->base->initial_commit) {
+        struct wlr_box box = {
+            .x = 0, .y = 0,
+            .width = (int)p->ctx->cfg.init_width,
+            .height = (int)p->ctx->cfg.init_height,
+        };
+        for (uint32_t i = 0; i < MAX_OUTPUTS; i++) {
+            if (p->ctx->outputs[i].in_use && p->ctx->outputs[i].wlr_output) {
+                box.width = p->ctx->outputs[i].wlr_output->width;
+                box.height = p->ctx->outputs[i].wlr_output->height;
+                break;
+            }
+        }
+        wlr_xdg_popup_unconstrain_from_box(p->popup, &box);
+        wlr_xdg_surface_schedule_configure(p->popup->base);
+    }
+}
+
+static void on_popup_destroy(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct hal_xdg_popup *p = wl_container_of(listener, p, destroy);
+    wl_list_remove(&p->commit.link);
+    wl_list_remove(&p->destroy.link);
+    free(p);
+}
+
+static void on_new_xdg_popup(struct wl_listener *listener, void *data) {
+    hal_ctx_t *ctx = wl_container_of(listener, ctx, new_xdg_popup);
+    struct wlr_xdg_popup *popup = data;
+    struct wlr_xdg_surface *parent = wlr_xdg_surface_try_from_wlr_surface(popup->parent);
+    struct wlr_scene_tree *parent_tree =
+        (parent && parent->data) ? (struct wlr_scene_tree *)parent->data : ctx->layer_overlay;
+    popup->base->data = wlr_scene_xdg_surface_create(parent_tree, popup->base);
+
+    struct hal_xdg_popup *p = calloc(1, sizeof(*p));
+    if (!p) return;
+    p->ctx = ctx;
+    p->popup = popup;
+    p->commit.notify = on_popup_commit;
+    wl_signal_add(&popup->base->surface->events.commit, &p->commit);
+    p->destroy.notify = on_popup_destroy;
+    wl_signal_add(&popup->events.destroy, &p->destroy);
 }
 
 /* --------------------------------------------------------------------------
@@ -1274,6 +1388,13 @@ static void *wlr_thread_main(void *arg) {
     ctx->xdg_shell = wlr_xdg_shell_create(ctx->wl_display, 3);
     ctx->new_xdg_toplevel.notify = on_new_xdg_toplevel;
     wl_signal_add(&ctx->xdg_shell->events.new_toplevel, &ctx->new_xdg_toplevel);
+    ctx->new_xdg_popup.notify = on_new_xdg_popup;
+    wl_signal_add(&ctx->xdg_shell->events.new_popup, &ctx->new_xdg_popup);
+
+    ctx->xdg_decor_mgr = wlr_xdg_decoration_manager_v1_create(ctx->wl_display);
+    ctx->new_toplevel_decoration.notify = on_new_toplevel_decoration;
+    wl_signal_add(&ctx->xdg_decor_mgr->events.new_toplevel_decoration,
+                  &ctx->new_toplevel_decoration);
 
     ctx->seat = wlr_seat_create(ctx->wl_display, "seat0");
     ctx->cursor = wlr_cursor_create();
@@ -1325,6 +1446,8 @@ static void *wlr_thread_main(void *arg) {
 
     wl_list_remove(&ctx->new_output.link);
     wl_list_remove(&ctx->new_xdg_toplevel.link);
+    wl_list_remove(&ctx->new_xdg_popup.link);
+    wl_list_remove(&ctx->new_toplevel_decoration.link);
     wl_list_remove(&ctx->new_input.link);
     wl_list_remove(&ctx->cursor_motion.link);
     wl_list_remove(&ctx->cursor_motion_absolute.link);

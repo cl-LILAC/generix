@@ -13,4 +13,6 @@
      (:file "tier1")
      (:file "worker")
      (:file "overlay")
+     (:file "windows")
+     (:file "apps")
      (:file "session")))))

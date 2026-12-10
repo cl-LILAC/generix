@@ -11,6 +11,7 @@
 (defvar *commands* (make-hash-table :test #'eq))
 (defvar *presentation-types* (make-hash-table :test #'eq))
 (defvar *settings* (make-hash-table :test #'eq))
+(defvar *applications* (make-hash-table :test #'eq))
 
 (defclass protocol-descriptor ()
   ((name :initarg :name :reader protocol-name)
@@ -44,6 +45,14 @@
 
 (defun setting-modified-by (desc)
   (%setting-modified-by desc))
+
+(defclass application-descriptor ()
+  ((name :initarg :name :reader application-name)
+   (title :initarg :title :reader application-title)
+   (default-activity :initarg :default-activity :initform :dev :reader application-default-activity)
+   (documentation :initarg :documentation :reader application-documentation)
+   (constructor :initarg :constructor :reader application-constructor)
+   (source-location :initarg :source-location :reader application-source-location)))
 
 (defun current-source-pathname ()
   (or *compile-file-truename* *load-truename*))
@@ -246,12 +255,50 @@ TYPED-ARGS is a list of (VAR PRESENTATION-TYPE)."
     (pushnew fn (%setting-observers desc))
     fn))
 
+;;; ---------------------------------------------------------------------------
+;;; Self-Registering Native Applications (DEFINE-APPLICATION)
+;;; ---------------------------------------------------------------------------
+
+(defun %register-application (name title default-activity doc ctor source-path)
+  (setf (gethash name *applications*)
+        (make-instance 'application-descriptor
+                       :name name
+                       :title title
+                       :default-activity default-activity
+                       :documentation doc
+                       :constructor ctor
+                       :source-location source-path)))
+
+(defmacro define-application (name (&key title (default-activity :dev)) docstring &body constructor-body)
+  "Register a native Common Lisp desktop application in the live registry.
+CONSTRUCTOR-BODY should return an application object implementing APPLICATION-PROTOCOL."
+  (check-type name symbol)
+  (check-type docstring string)
+  (let ((resolved-title (or title (string-capitalize (symbol-name name)))))
+    `(progn
+       (%register-application ',name ,resolved-title ,default-activity ,docstring
+                              (lambda () ,@constructor-body)
+                              (current-source-pathname))
+       ',name)))
+
+(defun find-application (name)
+  (gethash name *applications*))
+
+(defun list-applications ()
+  (loop for desc being the hash-values of *applications* collect desc))
+
 ;;; Base presentation types for the desktop
 (define-presentation-type presentation-object (t)
   "Root presentation type for all inspectable desktop objects.")
 
 (define-presentation-type desktop-window (presentation-object)
   "A managed native or foreign desktop window/surface.")
+
+(define-presentation-type desktop-activity (presentation-object)
+  "A named Genera-style Activity / workspace grouping windows.")
+
+(define-presentation-type desktop-application (presentation-object)
+  "A registered native Common Lisp desktop application.")
 
 (define-presentation-type desktop-output (presentation-object)
   "A physical monitor or nested host output.")

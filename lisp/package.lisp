@@ -26,14 +26,24 @@
    #:setting-documentation
    #:setting-modified-by
    #:setting-source-location
+   #:application-descriptor
+   #:application-name
+   #:application-title
+   #:application-default-activity
+   #:application-documentation
+   #:application-constructor
+   #:application-source-location
    ;; Self-registering defining macros
    #:define-protocol
    #:define-command
    #:define-presentation-type
    #:define-setting
+   #:define-application
    ;; Base presentation types
    #:presentation-object
    #:desktop-window
+   #:desktop-activity
+   #:desktop-application
    #:desktop-output
    #:desktop-setting
    #:desktop-protocol
@@ -49,6 +59,8 @@
    #:list-presentation-types
    #:find-setting
    #:list-settings
+   #:find-application
+   #:list-applications
    #:setting-value
    #:register-setting-observer
    #:presentation-subtypep
@@ -189,6 +201,10 @@
   (:export
    #:surface-entry
    #:surface-entry-id
+   #:surface-entry-kind
+   #:surface-entry-texture-id
+   #:surface-entry-activity
+   #:surface-entry-peer
    #:surface-entry-x
    #:surface-entry-y
    #:surface-entry-width
@@ -212,7 +228,19 @@
    #:engine-surface-count
    #:engine-surface-at
    #:engine-list-active-surfaces
+   #:engine-list-all-active-surfaces
    #:engine-surface-at-point
+   #:engine-register-native-window
+   #:engine-unregister-window
+   #:engine-active-activity
+   #:engine-activities
+   #:engine-set-activity
+   #:engine-move-surface-to-activity
+   #:engine-focus-next
+   #:engine-focus-prev
+   #:engine-promote-to-master
+   #:engine-top-bar-texture
+   #:engine-top-bar-rect
    #:engine-overlay-texture
    #:engine-overlay-rect
    #:engine-highlighted-surface-id
@@ -224,9 +252,11 @@
    #:engine-pointer-y
    #:engine-input-callback
    #:engine-set-layout-mode
+   #:engine-reconfigure-surfaces
    #:engine-tick
    #:default-tiled-layout
-   #:master-stack-layout))
+   #:master-stack-layout
+   #:monocle-layout))
 
 (defpackage #:lisp-de.worker
   (:use #:cl #:lisp-de.protocol)
@@ -270,7 +300,10 @@
    #:canvas-fill-rect
    #:canvas-stroke-rect
    #:canvas-draw-text
+   #:%measure-text
+   #:%truncate-str
    #:presentation-box
+   #:make-presentation-box
    #:presentation-box-x
    #:presentation-box-y
    #:presentation-box-w
@@ -278,6 +311,7 @@
    #:presentation-box-object
    #:presentation-box-ptype
    #:presentation-box-label
+   #:presentation-box-action-fn
    #:listener-entry
    #:listener-entry-input
    #:listener-entry-output-label
@@ -306,9 +340,85 @@
    #:hud-splice-presentation
    #:render-genera-hud))
 
+(defpackage #:lisp-de.windows
+  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
+        #:lisp-de.tier1 #:lisp-de.overlay)
+  (:export
+   ;; Protocols
+   #:window-protocol
+   #:window-title
+   #:window-geometry
+   #:window-activity
+   #:window-close-request
+   #:window-render-content
+   #:window-handle-key
+   #:window-handle-click
+   #:window-handle-hover
+   #:application-protocol
+   #:app-title
+   #:app-render
+   #:app-handle-key
+   #:app-handle-click
+   ;; Unified CLOS window classes
+   #:desktop-window-base
+   #:window-entry
+   #:foreign-wayland-window
+   #:native-lisp-window
+   #:native-window-app
+   #:native-window-canvas
+   #:native-window-hit-boxes
+   #:native-window-dirty-p
+   #:native-window-scroll-offset
+   #:make-native-lisp-window
+   #:destroy-native-lisp-window
+   #:native-window-sync
+   #:native-window-hit-test
+   #:launch-application
+   ;; Minimal Reusable Pane Toolkit
+   #:pane-ctx
+   #:pane-ctx-canvas
+   #:pane-ctx-width
+   #:pane-ctx-height
+   #:pane-ctx-cursor-y
+   #:pane-ctx-window
+   #:pane-ctx-engine
+   #:pane-begin
+   #:pane-end
+   #:pane-header
+   #:pane-text-line
+   #:pane-divider
+   #:pane-pill
+   #:pane-pill-row
+   #:pane-input-box
+   #:pane-scroll-list))
+
+(defpackage #:lisp-de.apps
+  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
+        #:lisp-de.tier1 #:lisp-de.worker #:lisp-de.overlay #:lisp-de.windows)
+  (:export
+   #:presentation-listener
+   #:object-inspector
+   #:document-examiner
+   #:presentation-listener-app
+   #:listener-app-input-buffer
+   #:listener-app-history
+   #:listener-app-last-action
+   #:listener-app-focused-p
+   #:listener-app-splice-table
+   #:listener-app-splice-object
+   #:listener-app-push-history
+   #:object-inspector-app
+   #:inspector-app-target
+   #:inspector-app-target-type
+   #:document-examiner-app
+   #:examiner-app-section
+   #:render-top-status-bar
+   #:*top-bar-hit-boxes*))
+
 (defpackage #:lisp-de.session
   (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.worker #:lisp-de.overlay)
+        #:lisp-de.tier1 #:lisp-de.worker #:lisp-de.overlay
+        #:lisp-de.windows #:lisp-de.apps)
   (:export
    #:*active-session*
    #:desktop-session
@@ -316,11 +426,18 @@
    #:session-engine
    #:session-hud
    #:session-canvas
+   #:session-top-bar-canvas
+   #:session-native-windows
+   #:session-listener-win
+   #:session-inspector-win
+   #:session-workspace-mode
    #:session-running-p
    #:make-desktop-session
+   #:make-workspace-session
    #:destroy-desktop-session
    #:session-step
    #:session-sync-hud
+   #:session-sync-workspace
    #:session-eval-listener-input
    #:session-start-repl-server
    #:run-nested-session
@@ -329,6 +446,11 @@
    #:close-window
    #:inspect-anything
    #:switch-layout-mode
+   #:switch-activity
+   #:move-window-to-activity
+   #:promote-master
+   #:focus-next-window
+   #:focus-prev-window
    #:reset-layout-hook
    #:toggle-probe-mode))
 

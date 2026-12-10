@@ -1,0 +1,223 @@
+(require :asdf)
+
+(let* ((this-dir (make-pathname :name nil :type nil :defaults *load-truename*))
+       (root (truename (merge-pathnames "../" this-dir))))
+  (asdf:load-asd (merge-pathnames "lisp-de.asd" root))
+  (asdf:load-system :lisp-de))
+
+(defpackage #:lisp-de.m2-test
+  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
+        #:lisp-de.tier1 #:lisp-de.worker #:lisp-de.overlay
+        #:lisp-de.windows #:lisp-de.apps #:lisp-de.session))
+
+(in-package #:lisp-de.m2-test)
+
+(defvar *passed* 0)
+(defvar *failed* 0)
+
+(defmacro check (label form)
+  `(handler-case
+       (if ,form
+           (progn
+             (incf *passed*)
+             (format t "  [PASS] ~A~%" ,label))
+           (progn
+             (incf *failed*)
+             (format t "  [FAIL] ~A (returned NIL)~%" ,label)))
+     (error (c)
+       (incf *failed*)
+       (format t "  [FAIL] ~A (error: ~A)~%" ,label c))))
+
+(defun save-rgba-as-png (rgba width height png-path)
+  (let ((raw-path (concatenate 'string png-path ".rgba")))
+    (with-open-file (out raw-path :direction :output
+                                  :element-type '(unsigned-byte 8)
+                                  :if-exists :supersede)
+      (write-sequence rgba out))
+    (let ((proc (sb-ext:run-program
+                 "/usr/bin/python3"
+                 (list "-c"
+                       (format nil
+                               "import struct, zlib, sys
+w, h = ~D, ~D
+raw = open(sys.argv[1], 'rb').read()
+def chunk(tag, data):
+    return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data) & 0xffffffff)
+rows = b''.join(b'\\x00' + raw[y*w*4:(y+1)*w*4] for y in range(h))
+png = b'\\x89PNG\\r\\n\\x1a\\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(rows, 6)) + chunk(b'IEND', b'')
+open(sys.argv[2], 'wb').write(png)"
+                               width height)
+                       raw-path png-path)
+                 :wait t)))
+      (ignore-errors (delete-file raw-path))
+      (zerop (sb-ext:process-exit-code proc)))))
+
+(defun pump (session n &optional (dt 0.02))
+  (dotimes (i n)
+    (engine-tick (session-engine session))
+    (session-sync-workspace session)
+    (sleep dt)))
+
+(defun capture-png (session path)
+  (session-sync-workspace session :force t)
+  (dotimes (i 4)
+    (engine-tick (session-engine session))
+    (sleep 0.02))
+  (multiple-value-bind (rgba w h)
+      (backend-capture-rgba (session-backend session)
+                            (engine-output-id (session-engine session)))
+    (and rgba (save-rgba-as-png rgba w h path))))
+
+(defun send-super (session keysym &key shift-p)
+  (let ((b (session-backend session))
+        (mods (if shift-p #x41 #x40)))
+    (hal-inject-key b 0 keysym mods +hal-key-pressed+)
+    (hal-inject-key b 0 keysym mods +hal-key-released+)
+    (pump session 8 0.02)))
+
+(defun spawn-alacritty (wayland-display title cmd-str)
+  (sb-ext:run-program
+   "/usr/bin/env"
+   (list "-u" "DISPLAY"
+         (format nil "WAYLAND_DISPLAY=~A" wayland-display)
+         "WINIT_UNIX_BACKEND=wayland"
+         "alacritty"
+         "--title" title
+         "-e" "/bin/sh" "-c" cmd-str)
+   :wait nil :output nil :error nil))
+
+(defun run-m2-tests ()
+  (format t "~%=== Milestone 2 (Slices 1 & 2): Unified Windows, Native App Toolkit, SSD, Activities & WM Chords ===~%")
+
+  ;; 1. Protocol compliance for new unified window & application protocols
+  (multiple-value-bind (ok1 m1) (protocol-compliance-report 'window-protocol 'native-lisp-window)
+    (multiple-value-bind (ok2 m2) (protocol-compliance-report 'window-protocol 'foreign-wayland-window)
+      (check "window-protocol 100% satisfied by native & foreign window classes"
+             (and ok1 (null m1) ok2 (null m2)))))
+  (multiple-value-bind (ok1 m1) (protocol-compliance-report 'application-protocol 'presentation-listener-app)
+    (multiple-value-bind (ok2 m2) (protocol-compliance-report 'application-protocol 'object-inspector-app)
+      (multiple-value-bind (ok3 m3) (protocol-compliance-report 'application-protocol 'document-examiner-app)
+        (check "application-protocol 100% satisfied by all 3 graduated native apps"
+               (and ok1 (null m1) ok2 (null m2) ok3 (null m3))))))
+  (check "3 native applications self-registered via DEFINE-APPLICATION"
+         (>= (length (list-applications)) 3))
+
+  (let* ((session (make-workspace-session :library "build/libhal_wlroots.so"
+                                          :nested-p nil :headless-p t
+                                          :width 1280 :height 720 :refresh-hz 60
+                                          :initial-layout :master-stack
+                                          :launch-inspector-p t
+                                          :launch-docs-p nil))
+         (backend (session-backend session))
+         (engine (session-engine session))
+         (disp (backend-display-name backend))
+         (children '()))
+    (unwind-protect
+         (progn
+           (check "workspace session started with 2 native windows in :DEV"
+                  (and (eq (engine-active-activity engine) :dev)
+                       (= (length (engine-list-active-surfaces engine)) 2)))
+
+           ;; Launch real Alacritty into :DEV (should negotiate Server-Side Decorations = no CSD titlebar!)
+           (push (spawn-alacritty disp "Dev-Terminal"
+                                  "printf '\\033[1;36m=== lisp-de Milestone 2 Unified Workspace ===\\033[0m\\n\\n'; echo 'Server-Side Decorations (xdg_decoration): NO duplicate titlebar!'; echo 'Tiled seamlessly beside native Presentation Listener + Inspector.'; echo ''; sbcl --version; sleep 30")
+                 children)
+
+           (let ((deadline (+ (get-internal-real-time)
+                              (* 4 internal-time-units-per-second))))
+             (loop while (< (get-internal-real-time) deadline)
+                   until (>= (length (engine-list-active-surfaces engine)) 3)
+                   do (pump session 1 0.02)))
+           (pump session 15 0.02)
+           (check "Alacritty mapped as 3rd peer window alongside 2 native Lisp windows"
+                  (= (length (engine-list-active-surfaces engine)) 3))
+
+           ;; Find Alacritty, focus it, and promote it to Master via Super+Shift+Return!
+           (let ((alac (find :foreign (engine-list-active-surfaces engine) :key #'surface-entry-kind)))
+             (invoke-command 'focus-window alac)
+             (send-super session #xFF0D :shift-p t) ;; Super+Shift+Return -> promote master
+             (pump session 20 0.02)
+             (check "Super+Shift+Return promoted Alacritty into left Master slot"
+                    (eq (first (engine-list-active-surfaces engine)) alac))
+
+             ;; Evaluate (list-windows) inside the tileable Native Presentation Listener!
+             (session-eval-listener-input session "(list-windows)")
+             (pump session 6 0.02)
+
+             ;; Hover Alacritty's presentation pill inside the Native Listener window!
+             (let* ((lwin (session-listener-win session))
+                    (pill (find alac (native-window-hit-boxes lwin)
+                                :key #'presentation-box-object :test #'eq)))
+               (check "tileable Native Listener recorded clickable pill for Alacritty"
+                      (not (null pill)))
+               (hal-inject-pointer-motion backend
+                                          (+ (presentation-box-x pill) 20)
+                                          (+ (presentation-box-y pill) 10))
+               (pump session 4 0.02)
+               (check "hovering pill inside Native Listener highlights peer Wayland window"
+                      (= (engine-highlighted-surface-id engine) (surface-entry-id alac))))
+
+             ;; Verify 0 GC-heap bytes across 60 steady-state unified workspace frames!
+             (engine-tick engine)
+             (let ((gc-total 0))
+               (dotimes (i 60) (incf gc-total (engine-tick engine)))
+               (format t "  [INFO] 60 unified workspace frames (foreign + 2 native + top bar): total GC bytes=~D~%" gc-total)
+               (check "ZERO GC-heap bytes across 60 unified workspace frames" (= gc-total 0)))
+
+             (check "captured Frame 1 (Unified Master-Stack: SSD Alacritty + Native Listener & Inspector)"
+                    (capture-png session "build/m2-1-unified-workspace.png")))
+
+           ;; --- SLICE 2: Activities (Super+2 -> :WEB), Super+d (Docs), Super+j/k, Super+m (Monocle), Super+q ---
+           (send-super session #x32) ;; Super+2 -> :WEB
+           (check "Super+2 switched active Activity to :WEB (0 windows initially)"
+                  (and (eq (engine-active-activity engine) :web)
+                       (= (length (engine-list-active-surfaces engine)) 0)))
+
+           ;; Launch Document Examiner native window via Super+d AND a second Alacritty in :WEB
+           (send-super session #x64) ;; Super+d -> Document Examiner
+           (push (spawn-alacritty disp "Web-Activity-Shell"
+                                  "printf '\\033[1;33m=== Activity :WEB ===\\033[0m\\n\\n'; echo 'Isolated workspace via Super+1..3'; echo 'Document Examiner tiled right beside this terminal!'; sleep 30")
+                 children)
+           (let ((deadline (+ (get-internal-real-time)
+                              (* 4 internal-time-units-per-second))))
+             (loop while (< (get-internal-real-time) deadline)
+                   until (>= (length (engine-list-active-surfaces engine)) 2)
+                   do (pump session 1 0.02)))
+           (pump session 20 0.02)
+           (check ":WEB Activity hosts Document Examiner + Alacritty (2 windows; :DEV still has 3)"
+                  (and (= (length (engine-list-active-surfaces engine)) 2)
+                       (= (length (engine-list-all-active-surfaces engine)) 5)))
+
+           ;; Test Super+j / Super+k focus navigation
+           (let ((before-id (engine-focused-surface-id engine)))
+             (send-super session #x6A) ;; Super+j
+             (check "Super+j cycled keyboard focus to next peer window"
+                    (/= (engine-focused-surface-id engine) before-id)))
+
+           (check "captured Frame 2 (:WEB Activity with Document Examiner + SSD Alacritty)"
+                  (capture-png session "build/m2-2-activities-docs.png"))
+
+           ;; Test Super+m Monocle toggle!
+           (send-super session #x6D) ;; Super+m -> :MONOCLE
+           (pump session 15 0.02)
+           (check "Super+m toggled layout to :MONOCLE"
+                  (eq (engine-layout-mode engine) :monocle))
+           (check "captured Frame 3 (Monocle full-workspace focus mode)"
+                  (capture-png session "build/m2-3-monocle.png"))
+
+           ;; Toggle monocle off and close focused native window via Super+q
+           (send-super session #x6D) ;; back to :master-stack
+           (let ((doc-entry (find :native (engine-list-active-surfaces engine) :key #'surface-entry-kind)))
+             (invoke-command 'focus-window doc-entry)
+             (send-super session #x71) ;; Super+q -> close focused window
+             (check "Super+q cleanly closed focused native Document Examiner window"
+                    (= (length (engine-list-active-surfaces engine)) 1))))
+      (dolist (p children)
+        (ignore-errors (sb-ext:process-kill p 15))
+        (ignore-errors (sb-ext:process-close p)))
+      (destroy-desktop-session session)))
+
+  (format t "~%=== Milestone 2 Summary: ~D passed, ~D failed ===~%" *passed* *failed*)
+  (sb-ext:exit :code (if (zerop *failed*) 0 1)))
+
+(run-m2-tests)
