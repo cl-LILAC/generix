@@ -45,6 +45,7 @@
    #:define-application
    #:define-keymap
    #:bind-key
+   #:bind-prefix
    #:lookup-key
    #:find-keymap
    #:list-keymaps
@@ -95,6 +96,8 @@
    #:reset-layout-hook
    #:toggle-probe-mode
    #:launch-docs-window
+   #:open-editor
+   #:edit-source
    #:spawn-terminal
    #:quit-session))
 
@@ -316,6 +319,7 @@
    #:worker-name
    #:worker-pid
    #:worker-status
+   #:worker-mode
    #:worker-memory-mb
    #:worker-job-count
    #:worker-last-result
@@ -328,8 +332,10 @@
    #:worker-eval-result-elapsed-ms
    #:spawn-worker
    #:worker-eval-async
+   #:worker-eval-in-package-async
    #:worker-poll-result
    #:worker-eval-sync
+   #:worker-eval-in-package-sync
    #:kill-worker
    #:destroy-worker
    #:list-workers
@@ -504,10 +510,50 @@
    #:render-top-status-bar
    #:*top-bar-hit-boxes*))
 
+(defpackage #:lisp-de.editor
+  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
+        #:lisp-de.tier1 #:lisp-de.worker #:lisp-de.canvas #:lisp-de.windows)
+  (:export
+   #:editor-buffer
+   #:make-editor-buffer
+   #:buffer-name
+   #:buffer-pathname
+   #:buffer-lines
+   #:buffer-cursor-line
+   #:buffer-cursor-col
+   #:buffer-scroll-line
+   #:buffer-modified-p
+   #:buffer-package-name
+   #:buffer-sandbox-mode
+   #:buffer-text
+   #:buffer-save
+   #:lisp-editor
+   #:lisp-editor-app
+   #:editor-buffers
+   #:editor-current-buffer
+   #:editor-mode
+   #:editor-minibuffer-active-p
+   #:editor-minibuffer-text
+   #:editor-status-message
+   #:editor-last-eval-result
+   #:editor-last-promoted-object
+   #:editor-pending-form
+   #:editor-sandbox-worker
+   #:editor-open-file
+   #:editor-open-scratch
+   #:editor-switch-buffer
+   #:editor-jump-to-line
+   #:editor-jump-to-symbol
+   #:editor-sandbox-eval-form
+   #:editor-sandbox-eval-buffer
+   #:editor-promote-pending
+   #:editor-toggle-sandbox-mode
+   #:editor-poll-sandbox))
+
 (defpackage #:lisp-de.session
   (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
         #:lisp-de.tier1 #:lisp-de.worker #:lisp-de.canvas
-        #:lisp-de.overlay #:lisp-de.windows #:lisp-de.apps)
+        #:lisp-de.overlay #:lisp-de.windows #:lisp-de.apps #:lisp-de.editor)
   (:export
    #:*active-session*
    #:*global-keymap*
@@ -520,6 +566,7 @@
    #:session-native-windows
    #:session-listener-win
    #:session-inspector-win
+   #:session-editor-win
    #:session-workspace-mode
    #:session-running-p
    #:make-desktop-session
@@ -547,6 +594,8 @@
    #:reset-layout-hook
    #:toggle-probe-mode
    #:launch-docs-window
+   #:open-editor
+   #:edit-source
    #:spawn-terminal
    #:quit-session))
 

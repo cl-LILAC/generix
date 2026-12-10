@@ -195,23 +195,30 @@
     (pane-text-line pane (format nil "TYPE:     ~S  (by ~S)"
                                  (setting-value-type obj) (setting-modified-by obj)))
     (pane-text-line pane (setting-documentation obj) :color #x9AA5CEFF)
-    (when (eq sname :window-gap)
-      (pane-divider pane)
-      (pane-pill-row pane
-                     (list (list "[GAP +8]" :gap-inc 'presentation-object #x7DCFFFFF
-                                 (lambda (h e)
-                                   (declare (ignore h e))
-                                   (setf (setting-value :window-gap :by :inspector)
-                                         (min 64 (+ (setting-value :window-gap) 8)))))
-                           (list "[GAP -8]" :gap-dec 'presentation-object #x7DCFFFFF
-                                 (lambda (h e)
-                                   (declare (ignore h e))
-                                   (setf (setting-value :window-gap :by :inspector)
-                                         (max 0 (- (setting-value :window-gap) 8))))))))))
+    (pane-divider pane)
+    (let ((pills (list (list "[EDIT SOURCE]" obj 'presentation-object #xBB9AF7FF
+                             (lambda (h e) (declare (ignore h e)) (invoke-command 'edit-source obj))))))
+      (when (eq sname :window-gap)
+        (push (list "[GAP -8]" :gap-dec 'presentation-object #x7DCFFFFF
+                    (lambda (h e)
+                      (declare (ignore h e))
+                      (setf (setting-value :window-gap :by :inspector)
+                            (max 0 (- (setting-value :window-gap) 8)))))
+              pills)
+        (push (list "[GAP +8]" :gap-inc 'presentation-object #x7DCFFFFF
+                    (lambda (h e)
+                      (declare (ignore h e))
+                      (setf (setting-value :window-gap :by :inspector)
+                            (min 64 (+ (setting-value :window-gap) 8)))))
+              pills))
+      (pane-pill-row pane pills))))
 
 (defmethod inspect-object ((obj protocol-descriptor) pane)
   (pane-text-line pane (format nil "PROTOCOL: ~A" (protocol-name obj)) :color #x7AA2F7FF)
   (pane-text-line pane (format nil "SOURCE:   ~A" (protocol-source-location obj)) :color #x9ECE6AFF)
+  (pane-pill pane "[EDIT SOURCE]" obj 'presentation-object
+             :border-rgba #xBB9AF7FF
+             :action-fn (lambda (h e) (declare (ignore h e)) (invoke-command 'edit-source obj)))
   (pane-text-line pane (format nil "OPS (~D):" (length (protocol-operations obj))) :color #x7DCFFFFF)
   (pane-scroll-list
    pane (protocol-operations obj)
@@ -224,17 +231,22 @@
   (pane-text-line pane (format nil "TITLE:       ~S" (application-title obj)))
   (pane-text-line pane (application-documentation obj) :color #x9AA5CEFF)
   (pane-divider pane)
-  (pane-pill pane "[LAUNCH APPLICATION]" obj 'presentation-object
-             :border-rgba #x9ECE6AFF
-             :action-fn (lambda (h e)
-                          (declare (ignore h))
-                          (launch-application (application-name obj) e))))
+  (pane-pill-row
+   pane
+   (list (list "[LAUNCH APPLICATION]" obj 'presentation-object #x9ECE6AFF
+               (lambda (h e) (declare (ignore h)) (launch-application (application-name obj) e)))
+         (list "[EDIT SOURCE]" obj 'presentation-object #xBB9AF7FF
+               (lambda (h e) (declare (ignore h e)) (invoke-command 'edit-source obj))))))
 
 (defmethod inspect-object ((obj command-descriptor) pane)
   (pane-text-line pane (format nil "COMMAND:  ~A" (command-name obj)) :color #xE0AF68FF)
   (pane-text-line pane (format nil "KEYBIND:  ~A" (or (command-keybinding-hint obj) "-")))
   (pane-text-line pane (format nil "ARGS:     ~S" (command-arg-specs obj)) :color #x7DCFFFFF)
-  (pane-text-line pane (command-documentation obj) :color #x9AA5CEFF))
+  (pane-text-line pane (command-documentation obj) :color #x9AA5CEFF)
+  (pane-divider pane)
+  (pane-pill pane "[EDIT SOURCE]" obj 'presentation-object
+             :border-rgba #xBB9AF7FF
+             :action-fn (lambda (h e) (declare (ignore h e)) (invoke-command 'edit-source obj))))
 
 (defmethod inspect-object ((obj keymap-descriptor) pane)
   (pane-text-line pane (format nil "KEYMAP:   ~A (~D bindings)"
@@ -292,18 +304,19 @@
                  :accent-rgba (if tripped #xF7768EFF #xBB9AF7FF))
     (if tripped
         (progn
-          (pane-text-line pane "CIRCUIT BREAKER TRIPPED — ROLLED BACK TO LAST-GOOD" :color #xF7768EFF)
+          (pane-text-line pane "CIRCUIT BREAKER TRIPPED - ROLLED BACK TO LAST-GOOD" :color #xF7768EFF)
           (pane-text-line pane (format nil "HOOK:   ~S   FAULTS: ~D"
                                        (guarded-hook-name hook) (guarded-hook-fault-count hook))
                           :color #xFFD0D8FF)
           (pane-text-line pane (format nil "ERROR:  ~A" (guarded-hook-last-condition-message hook))
                           :color #xFFE5B4FF)
           (pane-divider pane)
-          (pane-pill pane "[RESET-HOOK]" hook 'presentation-object
-                     :border-rgba #xF7768EFF
-                     :action-fn (lambda (h e)
-                                  (declare (ignore h e))
-                                  (invoke-command 'reset-layout-hook hook))))
+          (pane-pill-row
+           pane
+           (list (list "[EDIT SOURCE]" hook 'presentation-object #xBB9AF7FF
+                       (lambda (h e) (declare (ignore h e)) (invoke-command 'edit-source hook)))
+                 (list "[RESET-HOOK]" hook 'presentation-object #xF7768EFF
+                       (lambda (h e) (declare (ignore h e)) (invoke-command 'reset-layout-hook hook))))))
         (inspect-object obj pane))))
 
 (defmethod app-handle-click ((app object-inspector-app) win eng box)
@@ -382,7 +395,7 @@
        (pane-scroll-list
         pane (list-commands)
         (lambda (p cdesc)
-          (pane-pill p (format nil "~A (~A) — ~A"
+          (pane-pill p (format nil "~A (~A) - ~A"
                                (command-name cdesc)
                                (or (command-keybinding-hint cdesc) "-")
                                (command-documentation cdesc))

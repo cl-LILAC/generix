@@ -16,4 +16,5 @@
      (:file "overlay")
      (:file "windows")
      (:file "apps")
+     (:file "editor")
      (:file "session")))))

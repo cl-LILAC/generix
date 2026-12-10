@@ -1,0 +1,1253 @@
+(in-package #:lisp-de.editor)
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (require :sb-introspect))
+
+;;; ---------------------------------------------------------------------------
+;;; 1. Editor Buffer (CLOS class: Adjustable Line Vector + Undo + Sandbox Mode)
+;;; ---------------------------------------------------------------------------
+
+(defclass editor-buffer ()
+  ((name         :initarg :name         :initform "*scratch*" :accessor buffer-name)
+   (pathname     :initarg :pathname     :initform nil         :accessor buffer-pathname)
+   (lines        :initarg :lines                              :accessor buffer-lines)
+   (cursor-line  :initarg :cursor-line  :initform 0           :accessor buffer-cursor-line)
+   (cursor-col   :initarg :cursor-col   :initform 0           :accessor buffer-cursor-col)
+   (scroll-line  :initarg :scroll-line  :initform 0           :accessor buffer-scroll-line)
+   (modified-p   :initarg :modified-p   :initform nil         :accessor buffer-modified-p)
+   (undo-stack   :initform nil                                :accessor %buffer-undo-stack)
+   (package-name :initarg :package-name :initform "CL-USER"   :accessor buffer-package-name)
+   (sandbox-mode :initarg :sandbox-mode :initform :bare       :accessor buffer-sandbox-mode))
+  (:documentation "Editable text buffer backed by an adjustable line vector with per-buffer sandbox mode."))
+
+(defun %string->lines-vector (text)
+  (let ((vec (make-array 16 :adjustable t :fill-pointer 0)))
+    (if (or (null text) (zerop (length text)))
+        (vector-push-extend "" vec)
+        (let ((start 0)
+              (len (length text)))
+          (loop for i from 0 below len do
+            (when (char= (char text i) #\Newline)
+              (vector-push-extend (subseq text start i) vec)
+              (setf start (1+ i))))
+          (when (<= start len)
+            (vector-push-extend (subseq text start len) vec))))
+    (when (zerop (length vec))
+      (vector-push-extend "" vec))
+    vec))
+
+(defun %detect-buffer-package (lines)
+  "Scan top of LINES for (in-package ...) and return uppercase package name, or CL-USER."
+  (loop for i from 0 below (min 30 (length lines))
+        for line = (string-trim '(#\Space #\Tab) (aref lines i))
+        when (and (>= (length line) 12)
+                  (string-equal "(in-package " (subseq line 0 12)))
+          do (let* ((rest (string-trim '(#\Space #\Tab #\) #\# #\: #\' #\")
+                                       (subseq line 12)))
+                    (end (or (position-if (lambda (c) (member c '(#\Space #\Tab #\) #\"))) rest)
+                             (length rest))))
+               (when (> end 0)
+                 (return-from %detect-buffer-package (string-upcase (subseq rest 0 end))))))
+  "CL-USER")
+
+(defun %repo-file-p (path)
+  (when path
+    (let* ((pstr (namestring path))
+           (asd (ignore-errors (asdf:system-source-directory :lisp-de))))
+      (and asd (search (namestring asd) pstr)))))
+
+(defun make-editor-buffer (&key (name "*scratch*") pathname (text "") sandbox-mode)
+  (let* ((lines (%string->lines-vector text))
+         (pkg (%detect-buffer-package lines))
+         (smode (or sandbox-mode
+                    (if (or (%repo-file-p pathname)
+                            (and (>= (length pkg) 7) (string-equal "LISP-DE" (subseq pkg 0 7))))
+                        :lisp-de
+                        :bare))))
+    (make-instance 'editor-buffer
+                   :name name
+                   :pathname pathname
+                   :lines lines
+                   :package-name pkg
+                   :sandbox-mode smode)))
+
+(defun buffer-text (buf)
+  (with-output-to-string (out)
+    (let ((lines (buffer-lines buf)))
+      (dotimes (i (length lines))
+        (when (> i 0) (write-char #\Newline out))
+        (write-string (aref lines i) out)))))
+
+(defun buffer-save (buf &optional new-path)
+  (let ((path (or new-path (buffer-pathname buf))))
+    (unless path
+      (error "Buffer ~A has no file path; use :w <path>" (buffer-name buf)))
+    (with-open-file (out path :direction :output :if-exists :supersede :if-does-not-exist :create)
+      (write-string (buffer-text buf) out)
+      (terpri out))
+    (setf (buffer-pathname buf) (pathname path)
+          (buffer-name buf) (file-namestring (pathname path))
+          (buffer-modified-p buf) nil)
+    path))
+
+(defun %buffer-snapshot (buf)
+  (let* ((lines (buffer-lines buf))
+         (copy (make-array (length lines) :adjustable t :fill-pointer (length lines))))
+    (dotimes (i (length lines))
+      (setf (aref copy i) (copy-seq (aref lines i))))
+    (list copy (buffer-cursor-line buf) (buffer-cursor-col buf))))
+
+(defun %buffer-push-undo (buf)
+  (push (%buffer-snapshot buf) (%buffer-undo-stack buf))
+  (when (> (length (%buffer-undo-stack buf)) 64)
+    (setf (%buffer-undo-stack buf) (subseq (%buffer-undo-stack buf) 0 64))))
+
+(defun %buffer-undo (buf)
+  (when (%buffer-undo-stack buf)
+    (destructuring-bind (old-lines old-l old-c) (pop (%buffer-undo-stack buf))
+      (setf (buffer-lines buf) old-lines
+            (buffer-cursor-line buf) old-l
+            (buffer-cursor-col buf) old-c
+            (buffer-modified-p buf) t)
+      t)))
+
+(defun %clamp-cursor (buf &optional (insert-p nil))
+  (let* ((lines (buffer-lines buf))
+         (max-l (max 0 (1- (length lines))))
+         (cl (max 0 (min max-l (buffer-cursor-line buf))))
+         (llen (length (aref lines cl)))
+         (max-c (if insert-p llen (max 0 (1- llen)))))
+    (setf (buffer-cursor-line buf) cl
+          (buffer-cursor-col buf) (max 0 (min max-c (buffer-cursor-col buf))))))
+
+(defmethod present-object ((buf editor-buffer))
+  (values 'presentation-object
+          (format nil "#<BUFFER ~S L~D:~D ~S>"
+                  (buffer-name buf) (1+ (buffer-cursor-line buf))
+                  (buffer-cursor-col buf) (buffer-sandbox-mode buf))))
+
+(defmethod inspect-object ((buf editor-buffer) pane)
+  (pane-text-line pane (format nil "BUFFER:   ~S~A" (buffer-name buf)
+                               (if (buffer-modified-p buf) " [modified]" ""))
+                  :color #xBB9AF7FF)
+  (pane-text-line pane (format nil "PATH:     ~A" (or (buffer-pathname buf) "<scratch>")))
+  (pane-text-line pane (format nil "PACKAGE:  ~A   LINES: ~D   CURSOR: L~D:~D"
+                               (buffer-package-name buf)
+                               (length (buffer-lines buf))
+                               (1+ (buffer-cursor-line buf))
+                               (buffer-cursor-col buf))
+                  :color #x7DCFFFFF)
+  (pane-text-line pane (format nil "SANDBOX:  ~S (Layer 2 worker)" (buffer-sandbox-mode buf))
+                  :color #x9ECE6AFF)
+  (pane-divider pane)
+  (pane-pill-row
+   pane
+   (list (list "[TOGGLE SANDBOX]" buf 'presentation-object #xE0AF68FF
+               (lambda (h e)
+                 (declare (ignore h e))
+                 (setf (buffer-sandbox-mode buf)
+                       (if (eq (buffer-sandbox-mode buf) :lisp-de) :bare :lisp-de))))
+         (list "[SAVE]" buf 'presentation-object #x9ECE6AFF
+               (lambda (h e)
+                 (declare (ignore h e))
+                 (when (buffer-pathname buf) (buffer-save buf)))))))
+
+;;; ---------------------------------------------------------------------------
+;;; 2. Lightweight Lisp Scanner (Syntax Coloring, Paren Match, Top-Level Form, Indent)
+;;; ---------------------------------------------------------------------------
+
+(defparameter *lisp-definers*
+  '("defun" "defmethod" "defgeneric" "defclass" "defstruct" "defmacro"
+    "defvar" "defparameter" "defconstant" "defpackage" "in-package"
+    "define-protocol" "define-command" "define-presentation-type"
+    "define-setting" "define-application" "define-keymap"))
+
+(defparameter *lisp-specials*
+  '("let" "let*" "if" "when" "unless" "cond" "case" "ecase" "typecase"
+    "loop" "dolist" "dotimes" "lambda" "flet" "labels" "progn" "block"
+    "return" "return-from" "unwind-protect" "handler-case" "handler-bind"
+    "setf" "setq" "values" "multiple-value-bind" "destructuring-bind"
+    "declare" "and" "or" "not" "t" "nil" "eval-when"))
+
+(defun %sym-char-p (ch)
+  (and (not (member ch '(#\Space #\Tab #\( #\) #\" #\; #\' #\` #\, #\@)))
+       (graphic-char-p ch)))
+
+(defun %number-token-p (tok)
+  (and (> (length tok) 0)
+       (or (digit-char-p (char tok 0))
+           (and (> (length tok) 1)
+                (member (char tok 0) '(#\- #\+ #\#))
+                (or (digit-char-p (char tok 1))
+                    (member (char tok 1) '(#\x #\X #\b #\B)))))))
+
+(defun %scan-lisp-line (line)
+  "Tokenize LINE into a list of (START END RGBA) spans for fast BGRA syntax coloring."
+  (let ((len (length line))
+        (i 0)
+        (spans '()))
+    (loop while (< i len) do
+      (let ((ch (char line i)))
+        (cond
+          ((member ch '(#\Space #\Tab))
+           (incf i))
+          ((char= ch #\;)
+           (push (list i len #x6B7394FF) spans)
+           (setf i len))
+          ((char= ch #\")
+           (let ((start i))
+             (incf i)
+             (loop while (< i len) do
+               (let ((c (char line i)))
+                 (incf i)
+                 (cond ((char= c #\\) (when (< i len) (incf i)))
+                       ((char= c #\") (return)))))
+             (push (list start i #x9ECE6AFF) spans)))
+          ((member ch '(#\( #\)))
+           (push (list i (1+ i) #x89B4FAFF) spans)
+           (incf i))
+          ((member ch '(#\' #\` #\, #\@))
+           (push (list i (1+ i) #xE0AF68FF) spans)
+           (incf i))
+          (t
+           (let ((start i))
+             (loop while (and (< i len) (%sym-char-p (char line i))) do (incf i))
+             (let* ((tok (subseq line start i))
+                    (col (cond
+                           ((and (> (length tok) 0) (char= (char tok 0) #\:)) #x7DCFFFFF)
+                           ((member tok *lisp-definers* :test #'string-equal) #xBB9AF7FF)
+                           ((member tok *lisp-specials* :test #'string-equal) #xE0AF68FF)
+                           ((%number-token-p tok) #xFF9E64FF)
+                           (t #xE0E8FFFF))))
+               (push (list start i col) spans)))))))
+    (nreverse spans)))
+
+(defun %find-matching-paren (lines cur-line cur-col)
+  "If cursor sits on (or just after) '(' or ')', return (VALUES MATCH-LINE MATCH-COL)."
+  (let* ((nlines (length lines))
+         (line (aref lines cur-line))
+         (llen (length line))
+         (col (cond ((and (< cur-col llen) (member (char line cur-col) '(#\( #\)))) cur-col)
+                    ((and (> cur-col 0) (<= cur-col llen)
+                          (member (char line (1- cur-col)) '(#\( #\))))
+                     (1- cur-col))
+                    (t nil))))
+    (when col
+      (let ((ch (char line col)))
+        (if (char= ch #\()
+            ;; Scan forward
+            (let ((depth 0) (in-str nil))
+              (loop for l from cur-line below (min nlines (+ cur-line 120)) do
+                (let* ((s (aref lines l))
+                       (sl (length s))
+                       (c0 (if (= l cur-line) col 0)))
+                  (loop for c from c0 below sl do
+                    (let ((cc (char s c)))
+                      (cond
+                        (in-str
+                         (cond ((char= cc #\\) (incf c))
+                               ((char= cc #\") (setf in-str nil))))
+                        ((char= cc #\;) (return))
+                        ((char= cc #\") (setf in-str t))
+                        ((char= cc #\() (incf depth))
+                        ((char= cc #\))
+                         (decf depth)
+                         (when (zerop depth)
+                           (return-from %find-matching-paren (values l c))))))))))
+            ;; Scan backward
+            (let ((depth 0))
+              (loop for l from cur-line downto (max 0 (- cur-line 120)) do
+                (let* ((s (aref lines l))
+                       (c-end (if (= l cur-line) col (1- (length s))))
+                       (in-str nil)
+                       (limit (length s)))
+                  ;; Strip comment tail cleanly by finding first unquoted ;
+                  (loop for k from 0 below (length s) do
+                    (let ((kc (char s k)))
+                      (cond (in-str (cond ((char= kc #\\) (incf k))
+                                          ((char= kc #\") (setf in-str nil))))
+                            ((char= kc #\") (setf in-str t))
+                            ((char= kc #\;) (setf limit k) (return)))))
+                  (setf in-str nil)
+                  (loop for c from (min c-end (1- limit)) downto 0 do
+                    (let ((cc (char s c)))
+                      (cond
+                        ((char= cc #\") (setf in-str (not in-str)))
+                        (in-str nil)
+                        ((char= cc #\)) (incf depth))
+                        ((char= cc #\()
+                         (decf depth)
+                         (when (zerop depth)
+                           (return-from %find-matching-paren (values l c))))))))))))))
+  (values nil nil))
+
+(defun %line-starts-toplevel-p (s)
+  (and (> (length s) 0) (char= (char s 0) #\()))
+
+(defun %extract-toplevel-form (lines cur-line)
+  "Find enclosing top-level (...) form containing CUR-LINE.
+Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
+  (let* ((nlines (length lines))
+         (start-line cur-line))
+    ;; Walk upward to column-0 '('
+    (loop while (and (>= start-line 0)
+                     (not (%line-starts-toplevel-p (aref lines start-line))))
+          do (decf start-line))
+    (when (< start-line 0)
+      ;; Fallback: use current non-empty line if it starts with '(' after whitespace
+      (let ((trimmed (string-trim '(#\Space #\Tab) (aref lines cur-line))))
+        (if (and (> (length trimmed) 0) (char= (char trimmed 0) #\())
+            (setf start-line cur-line)
+            (return-from %extract-toplevel-form (values nil nil nil)))))
+    ;; Scan forward tracking paren depth until balanced
+    (let ((depth 0)
+          (started nil)
+          (in-str nil)
+          (end-line start-line))
+      (loop for l from start-line below nlines do
+        (let* ((s (aref lines l))
+               (sl (length s)))
+          (setf end-line l)
+          (loop for c from 0 below sl do
+            (let ((cc (char s c)))
+              (cond
+                (in-str
+                 (cond ((char= cc #\\) (incf c))
+                       ((char= cc #\") (setf in-str nil))))
+                ((char= cc #\;) (return))
+                ((char= cc #\") (setf in-str t))
+                ((char= cc #\() (setf started t) (incf depth))
+                ((char= cc #\))
+                 (decf depth)
+                 (when (and started (<= depth 0))
+                   (let ((txt (with-output-to-string (out)
+                                (loop for k from start-line to l do
+                                  (when (> k start-line) (write-char #\Newline out))
+                                  (write-string (aref lines k) out)))))
+                     (return-from %extract-toplevel-form (values txt start-line l))))))))))
+      ;; Return whatever was gathered so sandbox reports unbalanced paren error cleanly!
+      (let ((txt (with-output-to-string (out)
+                   (loop for k from start-line to end-line do
+                     (when (> k start-line) (write-char #\Newline out))
+                     (write-string (aref lines k) out)))))
+        (values txt start-line end-line)))))
+
+(defun %compute-lisp-indent (lines prev-line-idx)
+  "Compute Lisp-aware indentation in spaces for a new line inserted after PREV-LINE-IDX."
+  (let ((stack '())
+        (in-str nil)
+        (start (max 0 (- prev-line-idx 24))))
+    (loop for l from start to prev-line-idx do
+      (let* ((s (aref lines l))
+             (sl (length s)))
+        (loop for c from 0 below sl do
+          (let ((cc (char s c)))
+            (cond
+              (in-str
+               (cond ((char= cc #\\) (incf c))
+                     ((char= cc #\") (setf in-str nil))))
+              ((char= cc #\;) (return))
+              ((char= cc #\") (setf in-str t))
+              ((char= cc #\()
+               ;; Capture head token right after '('
+               (let* ((t0 (1+ c))
+                      (t1 t0))
+                 (loop while (and (< t1 sl) (%sym-char-p (char s t1))) do (incf t1))
+                 (push (list c (subseq s t0 t1)) stack)))
+              ((char= cc #\))
+               (when stack (pop stack))))))))
+    (if (null stack)
+        0
+        (destructuring-bind (open-col head) (first stack)
+          (if (or (member head *lisp-definers* :test #'string-equal)
+                  (member head *lisp-specials* :test #'string-equal)
+                  (and (>= (length head) 4) (string-equal "with-" (subseq head 0 5))))
+              (+ open-col 2)
+              (+ open-col 2))))))
+
+(defun %symbol-name-at-point (lines cur-line cur-col)
+  (let* ((s (aref lines cur-line))
+         (len (length s)))
+    (when (> len 0)
+      (let ((c (min cur-col (1- len))))
+        (when (%sym-char-p (char s c))
+          (let ((a c) (b c))
+            (loop while (and (> a 0) (%sym-char-p (char s (1- a)))) do (decf a))
+            (loop while (and (< (1+ b) len) (%sym-char-p (char s (1+ b)))) do (incf b))
+            (subseq s a (1+ b))))))))
+
+(defun %resolve-symbol-for-jump (sym-str buf-pkg-name)
+  (when (and sym-str (> (length sym-str) 0))
+    (let* ((clean (string-trim '(#\' #\# #\:) sym-str))
+           (colon (position #\: clean :from-end t))
+           (pkg-part (when colon (string-trim '(#\:) (subseq clean 0 colon))))
+           (name-part (string-upcase (if colon (subseq clean (1+ colon)) clean))))
+      (or (and pkg-part (> (length pkg-part) 0)
+               (let ((p (find-package (string-upcase pkg-part))))
+                 (and p (find-symbol name-part p))))
+          (loop for pname in (list buf-pkg-name "LISP-DE.SESSION" "LISP-DE.PROTOCOL"
+                                   "LISP-DE.TIER1" "LISP-DE.WINDOWS" "LISP-DE.APPS"
+                                   "LISP-DE.EDITOR" "LISP-DE.WORKER" "LISP-DE.ISOLATION"
+                                   "LISP-DE.HAL" "LISP-DE.CANVAS" "CL-USER")
+                for p = (and pname (find-package (string-upcase pname)))
+                for sym = (and p (find-symbol name-part p))
+                when (and sym (or (fboundp sym) (find-class sym nil)
+                                  (find-protocol sym) (find-command sym)
+                                  (find-application sym)))
+                  return sym)))))
+
+(defun %find-symbol-source-location (sym)
+  "Return (VALUES PATHNAME LINE-NUMBER) for SYM via sb-introspect and text search."
+  (when (symbolp sym)
+    (let* ((sources (ignore-errors (sb-introspect:find-definition-sources-by-name sym :function)))
+           (sources (or sources (ignore-errors (sb-introspect:find-definition-sources-by-name sym :macro))))
+           (sources (or sources (ignore-errors (sb-introspect:find-definition-sources-by-name sym :generic-function))))
+           (sources (or sources (ignore-errors (sb-introspect:find-definition-sources-by-name sym :class))))
+           (src (first sources))
+           (path (and src (sb-introspect:definition-source-pathname src))))
+      (when (and path (probe-file path))
+        (values path (symbol-name sym))))))
+
+;;; ---------------------------------------------------------------------------
+;;; 3. Live Introspectable Evil-Mode + Emacs-Chord Prefix Keymaps
+;;; ---------------------------------------------------------------------------
+
+(defparameter *editor-ctrl-c-keymap*
+  (define-keymap :editor-ctrl-c
+    "Editor C-c prefix keymap (sandbox eval, promote to live, whole-buffer check)."
+    (#x04 #x63 :sandbox-eval-form nil)
+    (0    #x63 :sandbox-eval-form nil)
+    (#x04 #x70 :promote-pending nil)
+    (0    #x70 :promote-pending nil)
+    (#x04 #x6B :sandbox-eval-buffer nil)
+    (0    #x6B :sandbox-eval-buffer nil)
+    (#x04 #x73 :toggle-sandbox-mode nil)
+    (0    #x73 :toggle-sandbox-mode nil)))
+
+(defparameter *editor-ctrl-x-keymap*
+  (define-keymap :editor-ctrl-x
+    "Editor C-x prefix keymap (save, open file, switch buffer)."
+    (#x04 #x73 :save-buffer nil)
+    (0    #x73 :save-buffer nil)
+    (#x04 #x66 :prompt-open-file nil)
+    (0    #x66 :prompt-open-file nil)
+    (0    #x62 :next-buffer nil)
+    (#x04 #x62 :next-buffer nil)))
+
+(defparameter *editor-g-keymap*
+  (define-keymap :editor-g
+    "Evil Normal-mode 'g' prefix keymap (gg top, gd jump-to-definition)."
+    (0 #x67 :goto-top nil)
+    (0 #x64 :jump-to-definition nil)))
+
+(defparameter *editor-d-keymap*
+  (define-keymap :editor-d
+    "Evil Normal-mode 'd' prefix keymap (dd delete line)."
+    (0 #x64 :delete-line nil)))
+
+(defparameter *editor-normal-keymap*
+  (define-keymap :editor-normal
+    "Evil Normal-mode keymap + live Emacs/SLIME chords."
+    ;; Motions
+    (0    #x68   :move-left nil)
+    (0    #x6A   :move-down nil)
+    (0    #x6B   :move-up nil)
+    (0    #x6C   :move-right nil)
+    (0    #xFF51 :move-left nil)
+    (0    #xFF54 :move-down nil)
+    (0    #xFF52 :move-up nil)
+    (0    #xFF53 :move-right nil)
+    (0    #x77   :word-forward nil)
+    (0    #x62   :word-backward nil)
+    (0    #x30   :line-start nil)
+    (:any #x24   :line-end nil)
+    (0    #xFF50 :line-start nil)
+    (0    #xFF57 :line-end nil)
+    (0    #xFF55 :page-up nil)
+    (0    #xFF56 :page-down nil)
+    (:any #x47   :goto-bottom nil)
+    ;; Editing & mode transitions
+    (0    #x69   :enter-insert nil)
+    (0    #x61   :append-insert nil)
+    (0    #x6F   :open-below nil)
+    (:any #x4F   :open-above nil)
+    (0    #x78   :delete-char nil)
+    (0    #x75   :undo nil)
+    (:any #x3A   :open-ex-prompt nil)
+    ;; Prefix maps & chords
+    (0    #x67   :prefix :editor-g)
+    (0    #x64   :prefix :editor-d)
+    (#x04 #x63   :prefix :editor-ctrl-c)
+    (#x04 #x78   :prefix :editor-ctrl-x)
+    (#x08 #x2E   :jump-to-definition nil)))
+
+(defparameter *editor-insert-keymap*
+  (define-keymap :editor-insert
+    "Evil Insert-mode keymap + live Emacs/SLIME chords."
+    (0    #xFF1B :enter-normal nil)
+    (0    #xFF0D :newline-and-indent nil)
+    (0    #xFF08 :backspace nil)
+    (0    #xFF09 :insert-tab nil)
+    (0    #xFF51 :move-left nil)
+    (0    #xFF54 :move-down nil)
+    (0    #xFF52 :move-up nil)
+    (0    #xFF53 :move-right nil)
+    (0    #xFF50 :line-start nil)
+    (0    #xFF57 :line-end nil)
+    (0    #xFF55 :page-up nil)
+    (0    #xFF56 :page-down nil)
+    ;; Emacs Insert-mode line chords
+    (#x04 #x61   :line-start nil)
+    (#x04 #x65   :line-end nil)
+    (#x04 #x6B   :kill-to-eol nil)
+    ;; Prefix chords active in Insert mode too!
+    (#x04 #x63   :prefix :editor-ctrl-c)
+    (#x04 #x78   :prefix :editor-ctrl-x)
+    (#x08 #x2E   :jump-to-definition nil)))
+
+;;; ---------------------------------------------------------------------------
+;;; 4. Native Lisp Code Editor Application (LISP-EDITOR-APP)
+;;; ---------------------------------------------------------------------------
+
+(defclass lisp-editor-app ()
+  ((buffers              :initform nil :accessor editor-buffers)
+   (current-buffer       :initform nil :accessor editor-current-buffer)
+   (mode                 :initform :normal :accessor editor-mode) ;; :normal | :insert
+   (pending-prefix       :initform nil :accessor %editor-pending-prefix)
+   (minibuffer-active-p  :initform nil :accessor editor-minibuffer-active-p)
+   (minibuffer-prompt    :initform ":" :accessor %editor-minibuffer-prompt)
+   (minibuffer-text      :initform ""  :accessor editor-minibuffer-text)
+   (status-message       :initform "Evil+Chords: i insert | C-c C-c sandbox | C-c C-p promote | gd/M-. jump | :w save"
+                         :accessor editor-status-message)
+   ;; Sandbox-first Layer 2 worker state
+   (bare-worker          :initform nil :accessor %editor-bare-worker)
+   (lisp-de-worker       :initform nil :accessor %editor-lisp-de-worker)
+   (active-worker        :initform nil :accessor editor-sandbox-worker)
+   (sandbox-state        :initform :idle :accessor %editor-sandbox-state) ;; :idle :running :ok :error :promoted
+   (pending-form         :initform nil :accessor editor-pending-form)
+   (pending-package      :initform nil :accessor %editor-pending-package)
+   (last-eval-result     :initform nil :accessor editor-last-eval-result)
+   (last-promoted-object :initform nil :accessor editor-last-promoted-object)))
+
+(defmethod initialize-instance :after ((app lisp-editor-app) &key)
+  (editor-open-scratch app))
+
+(defmethod app-title ((app lisp-editor-app))
+  (let ((buf (editor-current-buffer app)))
+    (if buf
+        (format nil "Lisp Editor :: ~A~A" (buffer-name buf) (if (buffer-modified-p buf) "*" ""))
+        "Lisp Editor")))
+
+(defun editor-open-scratch (app)
+  (let ((existing (find "*scratch*" (editor-buffers app) :key #'buffer-name :test #'string=)))
+    (if existing
+        (setf (editor-current-buffer app) existing)
+        (let ((buf (make-editor-buffer
+                    :name "*scratch*"
+                    :sandbox-mode :bare
+                    :text (format nil ";; *scratch* — Evil Normal/Insert + SLIME Chords~%;; C-c C-c: sandbox eval in Layer 2 worker | C-c C-p: promote to live desktop~%~%(+ 20 22)~%"))))
+          (push buf (editor-buffers app))
+          (setf (editor-current-buffer app) buf)))))
+
+(defun editor-open-file (app path &key line symbol-name)
+  "Open PATH in APP (reusing existing buffer if open) and optionally jump to LINE or SYMBOL-NAME."
+  (let* ((pn (pathname path))
+         (tn (or (ignore-errors (truename pn)) pn))
+         (existing (find tn (editor-buffers app)
+                         :key (lambda (b)
+                                (and (buffer-pathname b)
+                                     (or (ignore-errors (truename (buffer-pathname b)))
+                                         (buffer-pathname b))))
+                         :test #'equal)))
+    (let ((buf (or existing
+                   (let* ((content (if (probe-file tn)
+                                       (with-open-file (in tn :direction :input)
+                                         (let ((s (make-string (file-length in))))
+                                           (read-sequence s in)
+                                           s))
+                                       ""))
+                          (b (make-editor-buffer :name (file-namestring tn)
+                                                 :pathname tn
+                                                 :text content)))
+                     (push b (editor-buffers app))
+                     b))))
+      (setf (editor-current-buffer app) buf
+            (editor-status-message app) (format nil "Opened ~A [pkg ~A, sandbox ~S]"
+                                                (buffer-name buf)
+                                                (buffer-package-name buf)
+                                                (buffer-sandbox-mode buf)))
+      (cond
+        ((and line (integerp line))
+         (editor-jump-to-line app line))
+        (symbol-name
+         (let ((found-l (%find-definition-line-in-buffer buf symbol-name)))
+           (when found-l (editor-jump-to-line app found-l)))))
+      buf)))
+
+(defun %find-definition-line-in-buffer (buf sym-name)
+  "Locate line index defining SYM-NAME inside BUF's lines."
+  (let* ((lines (buffer-lines buf))
+         (target (string-downcase (princ-to-string sym-name)))
+         (prefixes (list (format nil "(defun ~A" target)
+                         (format nil "(defmethod ~A" target)
+                         (format nil "(defgeneric ~A" target)
+                         (format nil "(defclass ~A" target)
+                         (format nil "(defstruct ~A" target)
+                         (format nil "(defstruct (~A" target)
+                         (format nil "(defmacro ~A" target)
+                         (format nil "(define-protocol ~A" target)
+                         (format nil "(define-command ~A" target)
+                         (format nil "(define-application ~A" target)
+                         (format nil "(define-setting :~A" target)
+                         (format nil "(define-setting ~A" target)
+                         (format nil "(define-keymap ~A" target)
+                         (format nil "(define-keymap :~A" target))))
+    (dotimes (i (length lines))
+      (let ((low (string-downcase (string-trim '(#\Space #\Tab) (aref lines i)))))
+        (when (some (lambda (p)
+                      (and (>= (length low) (length p))
+                           (string= p (subseq low 0 (length p)))))
+                    prefixes)
+          (return-from %find-definition-line-in-buffer (1+ i)))))
+    nil))
+
+(defun editor-switch-buffer (app &optional target-name)
+  (let ((bufs (editor-buffers app)))
+    (when bufs
+      (let ((chosen (if target-name
+                        (find target-name bufs :key #'buffer-name :test #'string-equal)
+                        (let ((pos (or (position (editor-current-buffer app) bufs) 0)))
+                          (nth (mod (1+ pos) (length bufs)) bufs)))))
+        (when chosen
+          (setf (editor-current-buffer app) chosen
+                (editor-status-message app) (format nil "Switched to buffer ~A" (buffer-name chosen))))
+        chosen))))
+
+(defun editor-jump-to-line (app line-1based)
+  (let* ((buf (editor-current-buffer app))
+         (idx (max 0 (min (1- (length (buffer-lines buf))) (1- line-1based)))))
+    (setf (buffer-cursor-line buf) idx
+          (buffer-cursor-col buf) 0
+          (buffer-scroll-line buf) (max 0 (- idx 4)))
+    idx))
+
+(defun editor-jump-to-symbol (app sym-or-name)
+  (let* ((buf (editor-current-buffer app))
+         (sym (if (symbolp sym-or-name)
+                  sym-or-name
+                  (%resolve-symbol-for-jump sym-or-name (buffer-package-name buf)))))
+    (multiple-value-bind (path sname) (%find-symbol-source-location sym)
+      (if path
+          (progn
+            (editor-open-file app path :symbol-name sname)
+            (setf (editor-status-message app)
+                  (format nil "Jumped to ~S in ~A" sym (file-namestring path)))
+            t)
+          (progn
+            (setf (editor-status-message app)
+                  (format nil "No source location found for ~A" sym-or-name))
+            nil)))))
+
+;;; ---------------------------------------------------------------------------
+;;; 5. Layer 2 Sandbox-First Eval & Explicit Promote to Live Desktop
+;;; ---------------------------------------------------------------------------
+
+(defun %ensure-sandbox-worker (app mode)
+  (let ((wk (if (eq mode :lisp-de) (%editor-lisp-de-worker app) (%editor-bare-worker app))))
+    (when (and wk (not (member (worker-status wk) '(:ready :busy))))
+      (ignore-errors (destroy-worker wk))
+      (setf wk nil))
+    (unless wk
+      (setf wk (spawn-worker (if (eq mode :lisp-de) "editor-sandbox-lisp-de" "editor-sandbox-bare")
+                             :mode mode
+                             :memory-mb (if (eq mode :lisp-de) 256 128)))
+      (if (eq mode :lisp-de)
+          (setf (%editor-lisp-de-worker app) wk)
+          (setf (%editor-bare-worker app) wk)))
+    (setf (editor-sandbox-worker app) wk)
+    wk))
+
+(defun %respawn-sandbox-worker (app)
+  (let* ((buf (editor-current-buffer app))
+         (mode (buffer-sandbox-mode buf))
+         (old (if (eq mode :lisp-de) (%editor-lisp-de-worker app) (%editor-bare-worker app))))
+    (when old (ignore-errors (destroy-worker old)))
+    (if (eq mode :lisp-de)
+        (setf (%editor-lisp-de-worker app) nil)
+        (setf (%editor-bare-worker app) nil))
+    (%ensure-sandbox-worker app mode)
+    (setf (%editor-sandbox-state app) :idle
+          (editor-status-message app) (format nil "Respawned clean ~S Layer 2 sandbox worker" mode))))
+
+(defun editor-toggle-sandbox-mode (app)
+  (let* ((buf (editor-current-buffer app))
+         (next (if (eq (buffer-sandbox-mode buf) :lisp-de) :bare :lisp-de)))
+    (setf (buffer-sandbox-mode buf) next
+          (%editor-sandbox-state app) :idle
+          (editor-status-message app) (format nil "Buffer ~A sandbox mode -> ~S" (buffer-name buf) next))
+    next))
+
+(defun editor-sandbox-eval-form (app &key sync)
+  "Evaluate the enclosing top-level form in the buffer's Layer 2 sandbox worker first."
+  (let* ((buf (editor-current-buffer app))
+         (pkg (%detect-buffer-package (buffer-lines buf))))
+    (setf (buffer-package-name buf) pkg)
+    (multiple-value-bind (form-str sline eline)
+        (%extract-toplevel-form (buffer-lines buf) (buffer-cursor-line buf))
+      (declare (ignore sline eline))
+      (unless form-str
+        (setf (editor-status-message app) "No top-level (...) form found at cursor.")
+        (return-from editor-sandbox-eval-form nil))
+      (let ((wk (%ensure-sandbox-worker app (buffer-sandbox-mode buf))))
+        (when (eq (worker-status wk) :busy)
+          (setf (editor-status-message app) "Sandbox worker busy — click [RESPAWN] to kill & restart.")
+          (return-from editor-sandbox-eval-form nil))
+        (setf (editor-pending-form app) form-str
+              (%editor-pending-package app) pkg
+              (%editor-sandbox-state app) :running
+              (editor-status-message app) (format nil "Evaluating in Layer 2 (~S) sandbox..."
+                                                  (buffer-sandbox-mode buf)))
+        (if sync
+            (let ((res (worker-eval-in-package-sync wk form-str pkg :timeout-sec 5.0)))
+              (%apply-sandbox-result app res)
+              res)
+            (progn
+              (worker-eval-in-package-async wk form-str pkg)
+              :submitted))))))
+
+(defun editor-sandbox-eval-buffer (app &key sync)
+  "Evaluate the entire current buffer in its Layer 2 sandbox worker first."
+  (let* ((buf (editor-current-buffer app))
+         (pkg (%detect-buffer-package (buffer-lines buf)))
+         (text (buffer-text buf)))
+    (setf (buffer-package-name buf) pkg)
+    (let ((wk (%ensure-sandbox-worker app (buffer-sandbox-mode buf))))
+      (setf (editor-pending-form app) text
+            (%editor-pending-package app) pkg
+            (%editor-sandbox-state app) :running
+            (editor-status-message app) (format nil "Checking full buffer ~A in Layer 2 (~S)..."
+                                                (buffer-name buf) (buffer-sandbox-mode buf)))
+      (if sync
+          (let ((res (worker-eval-in-package-sync wk text pkg :timeout-sec 5.0)))
+            (%apply-sandbox-result app res)
+            res)
+          (progn
+            (worker-eval-in-package-async wk text pkg)
+            :submitted)))))
+
+(defun %apply-sandbox-result (app res)
+  (when res
+    (setf (editor-last-eval-result app) res)
+    (if (worker-eval-result-ok-p res)
+        (setf (%editor-sandbox-state app) :ok
+              (editor-status-message app)
+              (format nil "SANDBOX OK (~Dms) => ~A | C-c C-p to promote live"
+                      (worker-eval-result-elapsed-ms res)
+                      (worker-eval-result-value-str res)))
+        (setf (%editor-sandbox-state app) :error
+              (editor-status-message app)
+              (format nil "SANDBOX ERR (~Dms): ~A"
+                      (worker-eval-result-elapsed-ms res)
+                      (worker-eval-result-value-str res))))
+    res))
+
+(defun editor-poll-sandbox (app)
+  "Non-blocking poll of APP's active Layer 2 sandbox worker. Returns result if completed."
+  (let ((wk (editor-sandbox-worker app)))
+    (when (and wk (eq (worker-status wk) :busy))
+      (let ((res (worker-poll-result wk)))
+        (when res
+          (%apply-sandbox-result app res))))))
+
+(defun editor-promote-pending (app)
+  "Promote the last sandbox-validated form into the LIVE desktop SBCL image!"
+  (unless (editor-pending-form app)
+    (setf (editor-status-message app) "Nothing to promote — run C-c C-c (sandbox eval) first.")
+    (return-from editor-promote-pending nil))
+  (when (eq (%editor-sandbox-state app) :error)
+    (setf (editor-status-message app) "Refusing to promote failed sandbox form — fix & re-run C-c C-c.")
+    (return-from editor-promote-pending nil))
+  (let* ((code (editor-pending-form app))
+         (pkg-name (or (%editor-pending-package app) "CL-USER"))
+         (*package* (or (find-package (string-upcase pkg-name)) (find-package :cl-user))))
+    (handler-case
+        (let ((pos 0)
+              (len (length code))
+              (last-val nil))
+          (loop
+            (multiple-value-bind (form next-pos)
+                (read-from-string code nil :%eof% :start pos)
+              (when (eq form :%eof%) (return))
+              (setf last-val (eval form)
+                    pos next-pos)
+              (when (>= pos len) (return))))
+          (setf (editor-last-promoted-object app) last-val
+                (%editor-sandbox-state app) :promoted
+                (editor-status-message app) (format nil "PROMOTED LIVE [~A] => ~S"
+                                                    (package-name *package*) last-val))
+          (values last-val t))
+      (error (c)
+        (setf (%editor-sandbox-state app) :error
+              (editor-status-message app) (format nil "PROMOTE ERR: ~A" c))
+        (values nil nil)))))
+
+;;; ---------------------------------------------------------------------------
+;;; 6. Buffer Editing Primitives & Ex-Minibuffer Commands
+;;; ---------------------------------------------------------------------------
+
+(defun %insert-char (buf ch)
+  (%buffer-push-undo buf)
+  (let* ((lines (buffer-lines buf))
+         (l (buffer-cursor-line buf))
+         (c (buffer-cursor-col buf))
+         (s (aref lines l)))
+    (setf (aref lines l)
+          (concatenate 'string (subseq s 0 c) (string ch) (subseq s c))
+          (buffer-cursor-col buf) (1+ c)
+          (buffer-modified-p buf) t)))
+
+(defun %insert-newline-indented (buf)
+  (%buffer-push-undo buf)
+  (let* ((lines (buffer-lines buf))
+         (l (buffer-cursor-line buf))
+         (c (buffer-cursor-col buf))
+         (s (aref lines l))
+         (head (subseq s 0 c))
+         (tail (string-left-trim '(#\Space #\Tab) (subseq s c)))
+         (n (length lines)))
+    (setf (aref lines l) head)
+    (let* ((indent (%compute-lisp-indent lines l))
+           (new-line (concatenate 'string (make-string indent :initial-element #\Space) tail)))
+      (vector-push-extend "" lines)
+      (loop for k from n downto (+ l 2) do
+        (setf (aref lines k) (aref lines (1- k))))
+      (setf (aref lines (1+ l)) new-line
+            (buffer-cursor-line buf) (1+ l)
+            (buffer-cursor-col buf) indent
+            (buffer-modified-p buf) t))))
+
+(defun %backspace-char (buf)
+  (let* ((lines (buffer-lines buf))
+         (l (buffer-cursor-line buf))
+         (c (buffer-cursor-col buf)))
+    (cond
+      ((> c 0)
+       (%buffer-push-undo buf)
+       (let ((s (aref lines l)))
+         (setf (aref lines l) (concatenate 'string (subseq s 0 (1- c)) (subseq s c))
+               (buffer-cursor-col buf) (1- c)
+               (buffer-modified-p buf) t)))
+      ((> l 0)
+       (%buffer-push-undo buf)
+       (let* ((prev (aref lines (1- l)))
+              (cur (aref lines l))
+              (new-col (length prev)))
+         (setf (aref lines (1- l)) (concatenate 'string prev cur))
+         (loop for k from l below (1- (length lines)) do
+           (setf (aref lines k) (aref lines (1+ k))))
+         (decf (fill-pointer lines))
+         (setf (buffer-cursor-line buf) (1- l)
+               (buffer-cursor-col buf) new-col
+               (buffer-modified-p buf) t))))))
+
+(defun %delete-char-at-cursor (buf)
+  (let* ((lines (buffer-lines buf))
+         (l (buffer-cursor-line buf))
+         (c (buffer-cursor-col buf))
+         (s (aref lines l)))
+    (when (< c (length s))
+      (%buffer-push-undo buf)
+      (setf (aref lines l) (concatenate 'string (subseq s 0 c) (subseq s (1+ c)))
+            (buffer-modified-p buf) t)
+      (%clamp-cursor buf nil))))
+
+(defun %delete-line (buf)
+  (%buffer-push-undo buf)
+  (let* ((lines (buffer-lines buf))
+         (l (buffer-cursor-line buf))
+         (n (length lines)))
+    (if (= n 1)
+        (setf (aref lines 0) "" (buffer-cursor-col buf) 0)
+        (progn
+          (loop for k from l below (1- n) do
+            (setf (aref lines k) (aref lines (1+ k))))
+          (decf (fill-pointer lines))))
+    (setf (buffer-modified-p buf) t)
+    (%clamp-cursor buf nil)))
+
+(defun %execute-ex-command (app win eng raw)
+  (declare (ignore eng))
+  (let* ((trimmed (string-trim '(#\Space #\Tab) raw))
+         (sp (position #\Space trimmed))
+         (cmd (if sp (subseq trimmed 0 sp) trimmed))
+         (arg (when sp (string-trim '(#\Space #\Tab) (subseq trimmed (1+ sp))))))
+    (handler-case
+        (cond
+          ((or (string= cmd "w") (string= cmd "write"))
+           (let ((p (buffer-save (editor-current-buffer app)
+                                 (when (and arg (> (length arg) 0)) arg))))
+             (setf (editor-status-message app) (format nil "Wrote ~A" p))))
+          ((or (string= cmd "e") (string= cmd "edit"))
+           (if (and arg (> (length arg) 0))
+               (editor-open-file app arg)
+               (setf (editor-status-message app) "Usage: :e <filepath>")))
+          ((or (string= cmd "b") (string= cmd "buffer"))
+           (editor-switch-buffer app (when (and arg (> (length arg) 0)) arg)))
+          ((string= cmd "sandbox")
+           (cond
+             ((and arg (string-equal arg "bare"))
+              (setf (buffer-sandbox-mode (editor-current-buffer app)) :bare
+                    (editor-status-message app) "Sandbox mode -> :BARE"))
+             ((and arg (string-equal arg "lisp-de"))
+              (setf (buffer-sandbox-mode (editor-current-buffer app)) :lisp-de
+                    (editor-status-message app) "Sandbox mode -> :LISP-DE"))
+             (t (editor-toggle-sandbox-mode app))))
+          ((or (string= cmd "q") (string= cmd "quit"))
+           (invoke-command 'close-window (window-entry win)))
+          ((and (> (length cmd) 0) (every #'digit-char-p cmd))
+           (editor-jump-to-line app (parse-integer cmd)))
+          (t
+           (setf (editor-status-message app) (format nil "Unknown ex command: :~A" trimmed))))
+      (error (c)
+        (setf (editor-status-message app) (format nil "ERR: ~A" c))))))
+
+(defun %ensure-cursor-visible (buf visible-rows)
+  (let ((cl (buffer-cursor-line buf))
+        (sl (buffer-scroll-line buf)))
+    (cond
+      ((< cl sl) (setf (buffer-scroll-line buf) cl))
+      ((>= cl (+ sl visible-rows))
+       (setf (buffer-scroll-line buf) (max 0 (- cl visible-rows -1)))))))
+
+(defun %dispatch-editor-action (app win eng action)
+  (declare (ignore win eng))
+  (let* ((buf (editor-current-buffer app))
+         (lines (buffer-lines buf))
+         (insert-p (eq (editor-mode app) :insert)))
+    (case action
+      (:move-left
+       (setf (buffer-cursor-col buf) (max 0 (1- (buffer-cursor-col buf)))))
+      (:move-right
+       (incf (buffer-cursor-col buf))
+       (%clamp-cursor buf insert-p))
+      (:move-up
+       (setf (buffer-cursor-line buf) (max 0 (1- (buffer-cursor-line buf))))
+       (%clamp-cursor buf insert-p))
+      (:move-down
+       (setf (buffer-cursor-line buf) (min (1- (length lines)) (1+ (buffer-cursor-line buf))))
+       (%clamp-cursor buf insert-p))
+      (:word-forward
+       (let* ((s (aref lines (buffer-cursor-line buf)))
+              (len (length s))
+              (c (buffer-cursor-col buf)))
+         (loop while (and (< c len) (%sym-char-p (char s c))) do (incf c))
+         (loop while (and (< c len) (not (%sym-char-p (char s c)))) do (incf c))
+         (setf (buffer-cursor-col buf) c)
+         (%clamp-cursor buf insert-p)))
+      (:word-backward
+       (let* ((s (aref lines (buffer-cursor-line buf)))
+              (c (max 0 (1- (buffer-cursor-col buf)))))
+         (loop while (and (> c 0) (not (%sym-char-p (char s c)))) do (decf c))
+         (loop while (and (> c 0) (%sym-char-p (char s (1- c)))) do (decf c))
+         (setf (buffer-cursor-col buf) c)))
+      (:line-start (setf (buffer-cursor-col buf) 0))
+      (:line-end
+       (let ((llen (length (aref lines (buffer-cursor-line buf)))))
+         (setf (buffer-cursor-col buf) (if insert-p llen (max 0 (1- llen))))))
+      (:goto-top
+       (setf (buffer-cursor-line buf) 0 (buffer-cursor-col buf) 0 (buffer-scroll-line buf) 0))
+      (:goto-bottom
+       (setf (buffer-cursor-line buf) (1- (length lines)) (buffer-cursor-col buf) 0))
+      (:page-up
+       (setf (buffer-cursor-line buf) (max 0 (- (buffer-cursor-line buf) 12)))
+       (%clamp-cursor buf insert-p))
+      (:page-down
+       (setf (buffer-cursor-line buf) (min (1- (length lines)) (+ (buffer-cursor-line buf) 12)))
+       (%clamp-cursor buf insert-p))
+      (:enter-insert
+       (setf (editor-mode app) :insert
+             (editor-status-message app) "-- INSERT -- (Esc -> Normal | C-c C-c sandbox | C-c C-p promote)"))
+      (:append-insert
+       (setf (editor-mode app) :insert)
+       (incf (buffer-cursor-col buf))
+       (%clamp-cursor buf t)
+       (setf (editor-status-message app) "-- INSERT --"))
+      (:open-below
+       (setf (editor-mode app) :insert
+             (buffer-cursor-col buf) (length (aref lines (buffer-cursor-line buf))))
+       (%insert-newline-indented buf))
+      (:open-above
+       (%buffer-push-undo buf)
+       (let ((l (buffer-cursor-line buf))
+             (n (length lines)))
+         (vector-push-extend "" lines)
+         (loop for k from n downto (1+ l) do
+           (setf (aref lines k) (aref lines (1- k))))
+         (setf (aref lines l) ""
+               (buffer-cursor-col buf) 0
+               (buffer-modified-p buf) t
+               (editor-mode app) :insert)))
+      (:enter-normal
+       (setf (editor-mode app) :normal
+             (editor-status-message app) "-- NORMAL --")
+       (%clamp-cursor buf nil))
+      (:newline-and-indent (%insert-newline-indented buf))
+      (:backspace (%backspace-char buf))
+      (:insert-tab
+       (%insert-char buf #\Space)
+       (%insert-char buf #\Space))
+      (:delete-char (%delete-char-at-cursor buf))
+      (:delete-line (%delete-line buf))
+      (:kill-to-eol
+       (%buffer-push-undo buf)
+       (let ((s (aref lines (buffer-cursor-line buf)))
+             (c (buffer-cursor-col buf)))
+         (setf (aref lines (buffer-cursor-line buf)) (subseq s 0 c)
+               (buffer-modified-p buf) t)))
+      (:undo
+       (if (%buffer-undo buf)
+           (setf (editor-status-message app) "Undo.")
+           (setf (editor-status-message app) "Already at oldest change.")))
+      (:open-ex-prompt
+       (setf (editor-minibuffer-active-p app) t
+             (%editor-minibuffer-prompt app) ":"
+             (editor-minibuffer-text app) ""))
+      (:prompt-open-file
+       (setf (editor-minibuffer-active-p app) t
+             (%editor-minibuffer-prompt app) ":"
+             (editor-minibuffer-text app) "e "))
+      (:save-buffer
+       (handler-case
+           (let ((p (buffer-save buf)))
+             (setf (editor-status-message app) (format nil "Saved ~A" p)))
+         (error (c) (setf (editor-status-message app) (format nil "Save ERR: ~A" c)))))
+      (:next-buffer (editor-switch-buffer app))
+      (:jump-to-definition
+       (let ((sym-str (%symbol-name-at-point lines (buffer-cursor-line buf) (buffer-cursor-col buf))))
+         (if sym-str
+             (editor-jump-to-symbol app sym-str)
+             (setf (editor-status-message app) "No symbol under cursor."))))
+      (:sandbox-eval-form (editor-sandbox-eval-form app))
+      (:sandbox-eval-buffer (editor-sandbox-eval-buffer app))
+      (:promote-pending (editor-promote-pending app))
+      (:toggle-sandbox-mode (editor-toggle-sandbox-mode app)))
+    t))
+
+;;; ---------------------------------------------------------------------------
+;;; 7. APPLICATION-PROTOCOL Methods (Render, Key, Click, Scroll)
+;;; ---------------------------------------------------------------------------
+
+(defmethod app-handle-scroll ((app lisp-editor-app) win eng dx dy discrete)
+  (declare (ignore eng dx))
+  (let* ((buf (editor-current-buffer app))
+         (delta (cond ((/= discrete 0) (* discrete 3))
+                      ((> dy 0.0f0) 3)
+                      ((< dy 0.0f0) -3)
+                      (t 0))))
+    (when (and buf (/= delta 0))
+      (setf (buffer-scroll-line buf)
+            (max 0 (min (max 0 (1- (length (buffer-lines buf))))
+                        (+ (buffer-scroll-line buf) delta)))
+            (native-window-dirty-p win) t)
+      t)))
+
+(defmethod app-handle-click ((app lisp-editor-app) win eng box)
+  (declare (ignore app win eng))
+  (when (presentation-box-object box)
+    (invoke-command 'inspect-anything (presentation-box-object box))))
+
+(defmethod app-handle-key ((app lisp-editor-app) win eng kc ks mods st)
+  (declare (ignore kc))
+  (when (= st +hal-key-pressed+)
+    (let ((clean-mods (logand mods #x0D))) ;; Ctrl | Alt | Shift
+      (cond
+        ;; 1) Active ex-minibuffer prompt
+        ((editor-minibuffer-active-p app)
+         (cond
+           ((= ks #xFF1B)
+            (setf (editor-minibuffer-active-p app) nil
+                  (editor-minibuffer-text app) ""
+                  (editor-status-message app) "Cancelled."))
+           ((= ks #xFF0D)
+            (let ((cmd (editor-minibuffer-text app)))
+              (setf (editor-minibuffer-active-p app) nil
+                    (editor-minibuffer-text app) "")
+              (%execute-ex-command app win eng cmd)))
+           ((= ks #xFF08)
+            (let ((txt (editor-minibuffer-text app)))
+              (when (> (length txt) 0)
+                (setf (editor-minibuffer-text app) (subseq txt 0 (1- (length txt)))))))
+           ((and (>= ks #x20) (<= ks #x7E) (zerop (logand clean-mods #x0C)))
+            (setf (editor-minibuffer-text app)
+                  (concatenate 'string (editor-minibuffer-text app) (string (code-char ks))))))
+         t)
+
+        ;; 2) Active prefix chord map (C-c, C-x, g, d)
+        ((%editor-pending-prefix app)
+         (let ((pmap (%editor-pending-prefix app)))
+           (setf (%editor-pending-prefix app) nil)
+           (if (= ks #xFF1B)
+               (progn (setf (editor-status-message app) "Prefix cancelled.") t)
+               (multiple-value-bind (cmd arg found) (lookup-key pmap clean-mods ks)
+                 (declare (ignore arg))
+                 (if found
+                     (%dispatch-editor-action app win eng cmd)
+                     (progn
+                       (setf (editor-status-message app)
+                             (format nil "Unbound key after ~S (0x~X)" pmap ks))
+                       t))))))
+
+        ;; 3) Active mode keymap (:editor-normal or :editor-insert)
+        (t
+         (let ((km (if (eq (editor-mode app) :insert)
+                       *editor-insert-keymap*
+                       *editor-normal-keymap*)))
+           (multiple-value-bind (cmd arg found) (lookup-key km clean-mods ks)
+             (cond
+               ((and found (eq cmd :prefix))
+                (setf (%editor-pending-prefix app) arg
+                      (editor-status-message app) (format nil "Prefix ~S..." arg))
+                t)
+               (found
+                (%dispatch-editor-action app win eng cmd))
+               ((and (eq (editor-mode app) :insert)
+                     (>= ks #x20) (<= ks #x7E)
+                     (zerop (logand clean-mods #x0C)))
+                (%insert-char (editor-current-buffer app) (code-char ks))
+                t)
+               (t nil)))))))))
+
+(defmethod app-render ((app lisp-editor-app) pane)
+  (let* ((c (pane-ctx-canvas pane))
+         (w (pane-ctx-width pane))
+         (h (pane-ctx-height pane))
+         (buf (editor-current-buffer app))
+         (lines (buffer-lines buf))
+         (nlines (length lines))
+         (mode (editor-mode app))
+         (sstate (%editor-sandbox-state app))
+         (smode (buffer-sandbox-mode buf))
+         (mode-badge (if (eq mode :insert) "INSERT" "NORMAL"))
+         (mode-accent (if (eq mode :insert) #x9ECE6AFF #x7DCFFFFF)))
+    ;; Header bar
+    (pane-header pane (app-title app) :badge mode-badge :accent-rgba mode-accent)
+
+    ;; Sandbox Mode toggle (always visible first) + clickable buffer tabs (active buffer prioritized)
+    (let ((tabs (list (list (format nil "[SANDBOX:~A]" smode) buf 'presentation-object
+                            (if (eq smode :lisp-de) #xBB9AF7FF #xE0AF68FF)
+                            (lambda (h e)
+                              (declare (ignore h e))
+                              (editor-toggle-sandbox-mode app))))))
+      (dolist (b (cons buf (remove buf (editor-buffers app))))
+        (let* ((active-p (eq b buf))
+               (raw-lbl (format nil "~A~A" (buffer-name b) (if (buffer-modified-p b) "*" "")))
+               (lbl (truncate-text raw-lbl 18)))
+          (push (list lbl b 'presentation-object
+                      (if active-p #x7DCFFFFF #x344363FF)
+                      (lambda (h e)
+                        (declare (ignore h e))
+                        (setf (editor-current-buffer app) b)))
+                tabs)))
+      (pane-pill-row pane (nreverse tabs)))
+
+    ;; Code Viewport
+    (let* ((code-y (pane-ctx-cursor-y pane))
+           (footer-h 54)
+           (code-h (max 40 (- h code-y footer-h)))
+           (row-h 17)
+           (vis-rows (max 1 (truncate code-h row-h)))
+           (gutter-w 44)
+           (code-x (+ gutter-w 6)))
+      (%ensure-cursor-visible buf vis-rows)
+      ;; Gutter background & divider
+      (canvas-fill-rect c 0 code-y gutter-w code-h #x101521FF)
+      (canvas-fill-rect c gutter-w code-y 1 code-h #x2C3854FF)
+
+      (multiple-value-bind (match-l match-c)
+          (%find-matching-paren lines (buffer-cursor-line buf) (buffer-cursor-col buf))
+        (let ((start-l (buffer-scroll-line buf)))
+          (dotimes (r vis-rows)
+            (let ((li (+ start-l r))
+                  (ry (+ code-y (* r row-h))))
+              (when (< li nlines)
+                (let* ((line (aref lines li))
+                       (is-cur (= li (buffer-cursor-line buf))))
+                  ;; Active line tint
+                  (when is-cur
+                    (canvas-fill-rect c (1+ gutter-w) ry (- w gutter-w 2) row-h #x161E31FF))
+                  ;; Line number in gutter
+                  (canvas-draw-text c (format nil "~3D" (1+ li)) 6 (+ ry 1)
+                                    (if is-cur #x7DCFFFFF #x565F89FF) :scale 1)
+                  ;; Matching paren highlight box
+                  (when (and match-l (= li match-l))
+                    (let* ((px (+ code-x (measure-text (subseq line 0 (min match-c (length line))) :scale 1)))
+                           (pw (max 8 (measure-text "(" :scale 1))))
+                      (canvas-fill-rect c px ry pw row-h #x343F5EFF)
+                      (canvas-stroke-rect c px ry pw row-h 1 #xE0AF68FF)))
+                  ;; Syntax-colored spans
+                  (dolist (sp (%scan-lisp-line line))
+                    (destructuring-bind (a b col) sp
+                      (let* ((prefix (subseq line 0 a))
+                             (tok (subseq line a b))
+                             (tx (+ code-x (measure-text prefix :scale 1))))
+                        (when (< tx (- w 8))
+                          (canvas-draw-text c (truncate-text tok (max 1 (truncate (- w tx 6) 7)))
+                                            tx (+ ry 1) col :scale 1)))))
+                  ;; Cursor indicator (block in Normal, thin bar in Insert)
+                  (when is-cur
+                    (let* ((cc (min (buffer-cursor-col buf) (length line)))
+                           (cx (+ code-x (measure-text (subseq line 0 cc) :scale 1))))
+                      (if (eq mode :insert)
+                          (canvas-fill-rect c cx ry 2 (- row-h 1) #x9ECE6AFF)
+                          (canvas-stroke-rect c cx ry 9 (- row-h 1) 2 #x7DCFFFFF))))))))))
+
+      ;; Bottom Status + Action / Presentation Bar
+      (let ((fy (- h footer-h)))
+        (canvas-fill-rect c 0 fy w footer-h #x131926FF)
+        (canvas-fill-rect c 0 fy w 1 (case sstate
+                                       (:ok #x9ECE6AFF)
+                                       (:promoted #x7DCFFFFF)
+                                       (:error #xF7768EFF)
+                                       (t #x344363FF)))
+        ;; Status line
+        (let ((stat (format nil "~A | L~D:~D | ~A"
+                            (buffer-package-name buf)
+                            (1+ (buffer-cursor-line buf))
+                            (buffer-cursor-col buf)
+                            (editor-status-message app))))
+          (canvas-draw-text c (truncate-text stat (max 20 (truncate (- w 16) 7)))
+                            10 (+ fy 4)
+                            (case sstate
+                              (:ok #x9ECE6AFF)
+                              (:promoted #x7DCFFFFF)
+                              (:error #xF7768EFF)
+                              (t #xC0CAF5FF))
+                            :scale 1))
+        ;; Minibuffer OR clickable sandbox/promote/result presentation pills!
+        (setf (pane-ctx-cursor-y pane) (+ fy 24))
+        (if (editor-minibuffer-active-p app)
+            (canvas-draw-text c (format nil "~A~A_" (%editor-minibuffer-prompt app) (editor-minibuffer-text app))
+                              10 (+ fy 27) #xE0AF68FF :scale 1)
+            (let ((pills (list (list "[SANDBOX C-c C-c]" buf 'presentation-object #xBB9AF7FF
+                                     (lambda (h e) (declare (ignore h e)) (editor-sandbox-eval-form app))))))
+              (when (member sstate '(:ok :promoted))
+                (push (list "[PROMOTE LIVE C-c C-p]" buf 'presentation-object #x9ECE6AFF
+                            (lambda (h e) (declare (ignore h e)) (editor-promote-pending app)))
+                      pills))
+              (when (eq sstate :error)
+                (push (list "[RESPAWN WORKER]" buf 'presentation-object #xF7768EFF
+                            (lambda (h e) (declare (ignore h e)) (%respawn-sandbox-worker app)))
+                      pills))
+              (when (and (eq sstate :promoted) (editor-last-promoted-object app))
+                (let* ((raw-obj (editor-last-promoted-object app))
+                       (pobj (or (and (symbolp raw-obj) (find-command raw-obj)) raw-obj)))
+                  (multiple-value-bind (pt lbl) (present-object pobj)
+                    (push (list (truncate-text (or lbl (format nil "=> ~S" pobj)) 32)
+                                pobj (or pt 'presentation-object) #x7DCFFFFF)
+                          pills))))
+              (pane-pill-row pane (nreverse pills))))))))
+
+(define-application lisp-editor
+    (:title "Lisp Editor" :default-activity :dev)
+  "Evil-mode + SLIME-chord native Common Lisp editor with Layer 2 sandbox-first evaluation and live promotion."
+  (make-instance 'lisp-editor-app))

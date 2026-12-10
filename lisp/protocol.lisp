@@ -55,8 +55,9 @@
    (constructor :initarg :constructor :reader application-constructor)
    (source-location :initarg :source-location :reader application-source-location)))
 
-(defun current-source-pathname ()
-  (or *compile-file-truename* *load-truename*))
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun current-source-pathname ()
+    (or *compile-file-truename* *load-truename*)))
 
 (defun %register-protocol (name doc operations source-path)
   (setf (gethash name *protocols*)
@@ -84,7 +85,7 @@
     `(progn
        ,@(nreverse defgenerics)
        (%register-protocol ',name ,docstring ',(nreverse op-meta)
-                           (current-source-pathname))
+                           ',(current-source-pathname))
        ',name)))
 
 (defun find-protocol (name)
@@ -132,7 +133,7 @@
   (check-type docstring string)
   `(progn
      (%register-presentation-type ',name ',supertype ,docstring
-                                  (current-source-pathname))
+                                  ',(current-source-pathname))
      ',name))
 
 (defun find-presentation-type (name)
@@ -175,7 +176,7 @@ TYPED-ARGS is a list of (VAR PRESENTATION-TYPE)."
          ,docstring
          ,@body)
        (%register-command ',name ,docstring ',arg-specs ,keybinding #',name
-                          (current-source-pathname))
+                          ',(current-source-pathname))
        ',name)))
 
 (defun find-command (name)
@@ -229,7 +230,7 @@ TYPED-ARGS is a list of (VAR PRESENTATION-TYPE)."
   (check-type docstring string)
   `(progn
      (%register-setting ',name ',value-type ,default-value ,docstring
-                        (current-source-pathname))
+                        ',(current-source-pathname))
      ',name))
 
 (defun find-setting (name)
@@ -284,7 +285,7 @@ CONSTRUCTOR-BODY should return an application object implementing APPLICATION-PR
     `(progn
        (%register-application ',name ,resolved-title ,default-activity ,docstring
                               (lambda () ,@constructor-body)
-                              (current-source-pathname))
+                              ',(current-source-pathname))
        ',name)))
 
 (defun find-application (name)
@@ -334,9 +335,13 @@ MODS is an integer modifier bitmask (or :ANY). KEYSYM is an XKB keysym integer o
           (cons command arg))
     km))
 
+(defun bind-prefix (keymap mods keysym sub-keymap)
+  "Bind (MODS, KEYSYM) in KEYMAP as a prefix chord dispatching into SUB-KEYMAP (symbol or descriptor)."
+  (bind-key keymap mods keysym :prefix sub-keymap))
+
 (defun lookup-key (keymap mods keysym)
   "Look up (MODS, KEYSYM) in KEYMAP. Checks exact (MODS . KEYSYM) first, then (:ANY . KEYSYM).
-Returns (VALUES COMMAND ARG FOUND-P)."
+Returns (VALUES COMMAND ARG FOUND-P). Prefix chords return (VALUES :PREFIX SUB-KEYMAP T)."
   (let ((km (if (typep keymap 'keymap-descriptor)
                 keymap
                 (find-keymap keymap))))
@@ -351,10 +356,11 @@ Returns (VALUES COMMAND ARG FOUND-P)."
                     (values nil nil nil)))))))))
 
 (defmacro define-keymap (name docstring &body bindings)
-  "Define a live, introspectable keymap with initial (MODS KEYSYM COMMAND &OPTIONAL ARG) entries."
+  "Define a live, introspectable keymap with initial (MODS KEYSYM COMMAND &OPTIONAL ARG) entries.
+Use :PREFIX as COMMAND with a sub-keymap name as ARG for multi-key prefix chords (e.g. C-c, C-x)."
   (check-type name symbol)
   (check-type docstring string)
-  `(let ((km (%register-keymap ',name ,docstring (current-source-pathname))))
+  `(let ((km (%register-keymap ',name ,docstring ',(current-source-pathname))))
      ,@(mapcar (lambda (b)
                  (destructuring-bind (mods keysym cmd &optional arg) b
                    `(bind-key km ,mods ,keysym ',cmd ,arg)))

@@ -34,6 +34,7 @@
    (name            :initarg :name        :initform "" :accessor worker-name)
    (pid             :initarg :pid         :initform 0 :accessor worker-pid)
    (status          :initarg :status      :initform :starting :accessor worker-status)
+   (mode            :initarg :mode        :initform :bare :accessor worker-mode)
    (memory-mb       :initarg :memory-mb   :initform 128 :accessor worker-memory-mb)
    (socket-path     :initarg :socket-path :initform "" :accessor worker-socket-path)
    (process         :initarg :process     :initform nil :accessor worker-process)
@@ -61,8 +62,18 @@
                   (worker-eval-result-elapsed-ms obj))))
 
 (defparameter *worker-bootstrap-code*
-  "(let* ((path (car (last sb-ext:*posix-argv*)))
+  "(let* ((args (member \"--worker-args\" sb-ext:*posix-argv* :test #'string=))
+          (path (second args))
+          (asd-path (third args))
+          (sys-name (fourth args))
           (sock (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
+     (when (and asd-path (> (length asd-path) 0) sys-name (> (length sys-name) 0))
+       (ignore-errors
+         (require :asdf)
+         (let ((*standard-output* (make-broadcast-stream))
+               (*error-output* (make-broadcast-stream)))
+           (asdf:load-asd asd-path)
+           (asdf:load-system sys-name))))
      (sb-bsd-sockets:socket-connect sock path)
      (let ((s (sb-bsd-sockets:socket-make-stream sock :input t :output t :buffering :line)))
        (write-line \"(:READY)\" s)
@@ -72,15 +83,26 @@
              do (when (and (consp req) (eq (first req) :eval))
                   (let* ((jid (second req))
                          (expr-str (third req))
+                         (pkg-name (fourth req))
                          (t0 (get-internal-real-time)))
                     (handler-case
-                        (let* ((form (read-from-string expr-str))
-                               (val (eval form))
-                               (ms (truncate (* 1000 (- (get-internal-real-time) t0))
-                                             internal-time-units-per-second)))
-                          (prin1 (list :ok jid (prin1-to-string val) ms) s)
-                          (terpri s)
-                          (finish-output s))
+                        (let* ((*package* (or (and pkg-name (find-package pkg-name))
+                                              (find-package :cl-user)))
+                               (pos 0)
+                               (len (length expr-str))
+                               (last-val nil))
+                          (loop
+                            (multiple-value-bind (form next-pos)
+                                (read-from-string expr-str nil :%eof% :start pos)
+                              (when (eq form :%eof%) (return))
+                              (setf last-val (eval form)
+                                    pos next-pos)
+                              (when (>= pos len) (return))))
+                          (let ((ms (truncate (* 1000 (- (get-internal-real-time) t0))
+                                              internal-time-units-per-second)))
+                            (prin1 (list :ok jid (prin1-to-string last-val) ms) s)
+                            (terpri s)
+                            (finish-output s)))
                       (error (c)
                         (let ((ms (truncate (* 1000 (- (get-internal-real-time) t0))
                                             internal-time-units-per-second)))
@@ -91,10 +113,21 @@
 (defun list-workers ()
   (copy-list *workers*))
 
-(defun spawn-worker (name &key (memory-mb 128))
+(defun spawn-worker (name &key (memory-mb 128) (mode :bare) asd-path preload-system)
   "Spawn an isolated sibling SBCL worker image sharing read-only core pages
-with a bounded --dynamic-space-size MEMORY-MB over a Unix domain socket."
+with a bounded --dynamic-space-size MEMORY-MB over a Unix domain socket.
+When MODE is :LISP-DE (or PRELOAD-SYSTEM is given), preloads the ASDF system
+inside the worker so package-aware sandbox compilation validates against real symbols."
   (let* ((id (incf *next-worker-id*))
+         (resolved-asd (or asd-path
+                           (when (or (eq mode :lisp-de) preload-system)
+                             (let ((p (ignore-errors (asdf:system-source-file :lisp-de))))
+                               (when p (namestring p))))))
+         (resolved-sys (cond (preload-system (string-downcase (princ-to-string preload-system)))
+                             ((eq mode :lisp-de) "lisp-de")
+                             (t "")))
+         (resolved-mem (if (and (eq mode :lisp-de) (< memory-mb 256)) 256 memory-mb))
+         (timeout-sec (if (> (length resolved-sys) 0) 15 5))
          (sock-path (format nil "/tmp/lisp-de-worker-~D-~D-~D.sock"
                             (sb-posix:getpid) id (get-universal-time)))
          (srv (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
@@ -104,14 +137,16 @@ with a bounded --dynamic-space-size MEMORY-MB over a Unix domain socket."
     (setf (sb-bsd-sockets:non-blocking-mode srv) t)
     (let* ((proc (sb-ext:run-program
                   "/usr/bin/sbcl"
-                  (list "--dynamic-space-size" (princ-to-string memory-mb)
+                  (list "--dynamic-space-size" (princ-to-string resolved-mem)
                         "--noinform" "--non-interactive"
                         "--eval" "(require :sb-bsd-sockets)"
+                        "--eval" "(require :asdf)"
                         "--eval" *worker-bootstrap-code*
-                        "--end-toplevel-options" sock-path)
+                        "--end-toplevel-options"
+                        "--worker-args" sock-path (or resolved-asd "") resolved-sys)
                   :wait nil :output nil :error nil))
            (client (let ((deadline (+ (get-internal-real-time)
-                                      (* 5 internal-time-units-per-second))))
+                                      (* timeout-sec internal-time-units-per-second))))
                      (loop while (< (get-internal-real-time) deadline) do
                        (let ((c (ignore-errors (sb-bsd-sockets:socket-accept srv))))
                          (when c (return c)))
@@ -127,7 +162,8 @@ with a bounded --dynamic-space-size MEMORY-MB over a Unix domain socket."
                                    :name name
                                    :pid (sb-ext:process-pid proc)
                                    :status :starting
-                                   :memory-mb memory-mb
+                                   :mode (if (> (length resolved-sys) 0) :lisp-de mode)
+                                   :memory-mb resolved-mem
                                    :socket-path sock-path
                                    :process proc
                                    :server-sock srv
@@ -140,19 +176,24 @@ with a bounded --dynamic-space-size MEMORY-MB over a Unix domain socket."
         (push w *workers*)
         w))))
 
-(defun worker-eval-async (worker expr-string)
-  "Send EXPR-STRING to WORKER without blocking the core desktop loop."
+(defun worker-eval-in-package-async (worker expr-string &optional package-name)
+  "Send EXPR-STRING to WORKER in PACKAGE-NAME without blocking the core desktop loop."
   (unless (eq (worker-status worker) :ready)
     (error "Worker ~A is not ready (status: ~S)" (worker-name worker) (worker-status worker)))
   (let ((jid (incf *next-job-id*))
-        (s (worker-stream worker)))
+        (s (worker-stream worker))
+        (pkg (when package-name (string-upcase (princ-to-string package-name)))))
     (setf (worker-status worker) :busy
           (worker-pending-job-id worker) jid
           (worker-pending-expr worker) expr-string)
-    (prin1 (list :eval jid expr-string) s)
+    (prin1 (list :eval jid expr-string pkg) s)
     (terpri s)
     (finish-output s)
     jid))
+
+(defun worker-eval-async (worker expr-string)
+  "Send EXPR-STRING to WORKER without blocking the core desktop loop."
+  (worker-eval-in-package-async worker expr-string nil))
 
 (defun worker-poll-result (worker)
   "Non-blocking poll for a completed worker result. Returns WORKER-EVAL-RESULT or NIL."
@@ -181,16 +222,20 @@ with a bounded --dynamic-space-size MEMORY-MB over a Unix domain socket."
         (setf (worker-status worker) :dead)
         nil))))
 
-(defun worker-eval-sync (worker expr-string &key (timeout-sec 3.0))
-  "Submit EXPR-STRING to WORKER and wait up to TIMEOUT-SEC for its proxy result."
-  (worker-eval-async worker expr-string)
+(defun worker-eval-in-package-sync (worker expr-string package-name &key (timeout-sec 5.0))
+  "Submit EXPR-STRING in PACKAGE-NAME to WORKER and wait up to TIMEOUT-SEC for its proxy result."
+  (worker-eval-in-package-async worker expr-string package-name)
   (let ((deadline (+ (get-internal-real-time)
                      (truncate (* timeout-sec internal-time-units-per-second)))))
     (loop while (< (get-internal-real-time) deadline) do
       (let ((res (worker-poll-result worker)))
-        (when res (return-from worker-eval-sync res)))
+        (when res (return-from worker-eval-in-package-sync res)))
       (sleep 0.01))
     nil))
+
+(defun worker-eval-sync (worker expr-string &key (timeout-sec 3.0))
+  "Submit EXPR-STRING to WORKER and wait up to TIMEOUT-SEC for its proxy result."
+  (worker-eval-in-package-sync worker expr-string nil :timeout-sec timeout-sec))
 
 (defun kill-worker (worker)
   "Immediately SIGKILL a hung/misbehaving worker image with zero core desktop impact."

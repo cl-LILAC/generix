@@ -26,6 +26,7 @@
    (native-windows     :initarg :native-windows     :initform nil :accessor session-native-windows)
    (listener-win       :initarg :listener-win       :initform nil :accessor session-listener-win)
    (inspector-win      :initarg :inspector-win      :initform nil :accessor session-inspector-win)
+   (editor-win         :initarg :editor-win         :initform nil :accessor session-editor-win)
    (prev-layout-mode   :initarg :prev-layout-mode   :initform :master-stack :accessor session-prev-layout-mode)
    ;; Floating window interactive drag/resize state
    (drag-mode          :initform nil :accessor %session-drag-mode)
@@ -270,6 +271,69 @@
       (%mark-all-native-dirty *active-session*)
       dw)))
 
+(define-command open-editor ((obj presentation-object))
+    (:keybinding "Super-e")
+  "Open or focus the native Evil+chord Lisp Code Editor window."
+  (declare (ignore obj))
+  (when (and *active-session* (eq (session-workspace-mode *active-session*) :workspace))
+    (let* ((session *active-session*)
+           (eng (session-engine session))
+           (ew (session-editor-win session)))
+      (unless (and ew (surface-entry-active-p (window-entry ew)))
+        (setf ew (launch-application 'lisp-editor eng)
+              (session-editor-win session) ew)
+        (push ew (session-native-windows session)))
+      (let ((entry (window-entry ew)))
+        (unless (eq (surface-entry-activity entry) (engine-active-activity eng))
+          (engine-set-activity eng (surface-entry-activity entry)))
+        (setf (engine-focused-surface-id eng) (surface-entry-id entry))
+        (when (surface-entry-floating-p entry)
+          (engine-raise-window eng (surface-entry-id entry)))
+        (backend-set-input-grab (engine-backend eng) +hal-grab-keyboard+))
+      (%mark-all-native-dirty session)
+      ew)))
+
+(define-command edit-source ((target presentation-object))
+    (:keybinding "M-.")
+  "Open TARGET's source file and jump to its definition in the native Lisp Code Editor."
+  (when *active-session*
+    (let ((ew (invoke-command 'open-editor nil)))
+      (when ew
+        (let ((eapp (native-window-app ew)))
+          (cond
+            ((typep target 'protocol-descriptor)
+             (when (protocol-source-location target)
+               (editor-open-file eapp (protocol-source-location target)
+                                 :symbol-name (protocol-name target))))
+            ((typep target 'command-descriptor)
+             (when (command-source-location target)
+               (editor-open-file eapp (command-source-location target)
+                                 :symbol-name (command-name target))))
+            ((typep target 'application-descriptor)
+             (when (application-source-location target)
+               (editor-open-file eapp (application-source-location target)
+                                 :symbol-name (application-name target))))
+            ((typep target 'setting-descriptor)
+             (when (setting-source-location target)
+               (editor-open-file eapp (setting-source-location target)
+                                 :symbol-name (setting-name target))))
+            ((typep target 'guarded-hook)
+             (let ((sym (find-if #'symbolp
+                                 (list (guarded-hook-last-good-fn target)
+                                       (guarded-hook-active-fn target)
+                                       (guarded-hook-fallback-fn target)))))
+               (or (and sym (editor-jump-to-symbol eapp sym))
+                   (let ((asd-dir (ignore-errors (asdf:system-source-directory :lisp-de))))
+                     (when asd-dir
+                       (editor-open-file eapp (merge-pathnames "lisp/tier1.lisp" asd-dir)
+                                         :symbol-name "default-tiled-layout"))))))
+            ((symbolp target)
+             (editor-jump-to-symbol eapp target))
+            ((or (pathnamep target) (stringp target))
+             (editor-open-file eapp target)))
+          (%mark-all-native-dirty *active-session*)
+          ew)))))
+
 (define-command spawn-terminal ((obj presentation-object))
     (:keybinding "Super-Return")
   "Spawn a native Wayland Alacritty terminal inside the active session."
@@ -405,7 +469,8 @@ presentation pills into scrollback."
     (#x40 #x31   switch-activity :dev)
     (#x40 #x32   switch-activity :web)
     (#x40 #x33   switch-activity :kernel)
-    (#x40 #x64   launch-docs-window nil)))
+    (#x40 #x64   launch-docs-window nil)
+    (#x40 #x65   open-editor nil)))
 
 (defun %handle-global-chord (session keysym mods)
   "Dispatch a key chord through *GLOBAL-KEYMAP*. Returns T if consumed."
@@ -557,6 +622,8 @@ presentation pills into scrollback."
                                                    (null box)
                                                    (< (- (truncate b) (surface-entry-y surf)) 28))))
                           (setf (engine-focused-surface-id eng) (surface-entry-id surf))
+                          (when (typep (native-window-app nw) 'lisp-editor-app)
+                            (backend-set-input-grab (engine-backend eng) +hal-grab-keyboard+))
                           (if in-titlebar-p
                               (%begin-window-drag session surf :move a b)
                               (progn
@@ -623,28 +690,41 @@ presentation pills into scrollback."
 ;;; Sync Helpers (HUD Mode & Unified Workspace Mode)
 ;;; ---------------------------------------------------------------------------
 
+(defun %poll-editor-sandboxes (session)
+  "Poll active native Lisp Editor sandbox workers before general Listener worker polling."
+  (dolist (nw (session-native-windows session))
+    (when (typep (native-window-app nw) 'lisp-editor-app)
+      (when (editor-poll-sandbox (native-window-app nw))
+        (setf (native-window-dirty-p nw) t)
+        (%mark-all-native-dirty session)))))
+
 (defun %poll-workers (session)
+  (%poll-editor-sandboxes session)
   (let ((lwin (session-listener-win session))
-        (hud (session-hud session)))
+        (hud (session-hud session))
+        (editor-wks (loop for nw in (session-native-windows session)
+                          when (typep (native-window-app nw) 'lisp-editor-app)
+                            collect (editor-sandbox-worker (native-window-app nw)))))
     (dolist (wk (list-workers))
-      (let ((res (worker-poll-result wk)))
-        (when res
-          (let ((in-str (format nil "[worker:~A] ~A"
-                                (worker-eval-result-worker-name res)
-                                (worker-eval-result-expr res)))
-                (specs (list (%object->presentation-spec res))))
-            (when lwin
-              (listener-app-push-history (native-window-app lwin) in-str
-                                         (worker-eval-result-value-str res)
-                                         :objects specs
-                                         :error-p (not (worker-eval-result-ok-p res)))
-              (setf (native-window-dirty-p lwin) t))
-            (when hud
-              (hud-push-history hud in-str (worker-eval-result-value-str res)
-                                :objects specs
-                                :error-p (not (worker-eval-result-ok-p res)))
-              (setf (hud-dirty-p hud) t))
-            (%mark-all-native-dirty session)))))))
+      (unless (member wk editor-wks :test #'eq)
+        (let ((res (worker-poll-result wk)))
+          (when res
+            (let ((in-str (format nil "[worker:~A] ~A"
+                                  (worker-eval-result-worker-name res)
+                                  (worker-eval-result-expr res)))
+                  (specs (list (%object->presentation-spec res))))
+              (when lwin
+                (listener-app-push-history (native-window-app lwin) in-str
+                                           (worker-eval-result-value-str res)
+                                           :objects specs
+                                           :error-p (not (worker-eval-result-ok-p res)))
+                (setf (native-window-dirty-p lwin) t))
+              (when hud
+                (hud-push-history hud in-str (worker-eval-result-value-str res)
+                                  :objects specs
+                                  :error-p (not (worker-eval-result-ok-p res)))
+                (setf (hud-dirty-p hud) t))
+              (%mark-all-native-dirty session))))))))
 
 (defun session-sync-workspace (session &key force)
   "Re-render only dirty native Lisp windows and the slim 28px top bar."

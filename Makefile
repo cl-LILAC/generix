@@ -14,7 +14,7 @@ WLR_LIBS          := $(shell pkg-config --libs wlroots-0.20 wayland-server xkbco
 FT_CFLAGS         := $(shell pkg-config --cflags freetype2 2>/dev/null)
 FT_LIBS           := $(shell pkg-config --libs freetype2 2>/dev/null)
 
-.PHONY: all mock wlroots font test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-all run-nested run-standalone clean
+.PHONY: all mock wlroots font test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-all run-nested run-standalone clean
 
 all: mock wlroots font
 
@@ -61,7 +61,10 @@ test-hardening: wlroots font
 test-floating: wlroots font
 	sbcl --noinform --non-interactive --load tests/test-floating.lisp
 
-test-all: test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating
+test-editor: wlroots font
+	sbcl --noinform --non-interactive --load tests/test-editor.lisp
+
+test-all: test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor
 
 run-nested: wlroots font
 	sbcl --noinform --load scripts/run-nested.lisp
