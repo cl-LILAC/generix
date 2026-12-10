@@ -4,6 +4,7 @@
 
 #include <drm_fourcc.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -120,6 +121,7 @@ typedef enum ctrl_kind {
     CTRL_INJECT_POINTER_MOTION,
     CTRL_INJECT_POINTER_BUTTON,
     CTRL_INJECT_KEY,
+    CTRL_CLIPBOARD_SET,
     CTRL_STOP
 } ctrl_kind_t;
 
@@ -272,8 +274,18 @@ struct hal_ctx {
     struct wl_listener           cursor_motion_absolute;
     struct wl_listener           cursor_button;
     struct wl_listener           cursor_axis;
+    struct wl_listener           request_set_selection;
     struct wl_event_source      *ctrl_source;
     struct wl_event_source      *headless_timer;
+
+    /* Bidirectional Wayland clipboard (wlr_data_device) */
+    pthread_mutex_t              clip_lock;
+    char                         clip_text[65536];
+    uint32_t                     clip_len;
+    struct wl_event_source      *clip_read_source;
+    int                          clip_read_fd;
+    char                         clip_read_buf[65536];
+    uint32_t                     clip_read_len;
 
     struct hal_output_slot       outputs[MAX_OUTPUTS];
     struct hal_surface_slot      surfaces[MAX_SURFACES];
@@ -1205,6 +1217,8 @@ static void on_new_input(struct wl_listener *listener, void *data) {
 /* --------------------------------------------------------------------------
  * Control Queue & Headless Frame Timer on wl_event_loop
  * -------------------------------------------------------------------------- */
+static void set_selection_from_lisp_on_wlr_thread(hal_ctx_t *ctx);
+
 static int on_ctrl_readable(int fd, uint32_t mask, void *data) {
     (void)mask;
     hal_ctx_t *ctx = data;
@@ -1312,6 +1326,9 @@ static int on_ctrl_readable(int fd, uint32_t mask, void *data) {
             ring_push_event(ctx, &ev);
             break;
         }
+        case CTRL_CLIPBOARD_SET:
+            set_selection_from_lisp_on_wlr_thread(ctx);
+            break;
         case CTRL_STOP:
             wl_display_terminate(ctx->wl_display);
             break;
@@ -1320,6 +1337,161 @@ static int on_ctrl_readable(int fd, uint32_t mask, void *data) {
         }
     }
     return 0;
+}
+
+static int on_headless_timer(void *data);
+
+/* --------------------------------------------------------------------------
+ * Wayland Clipboard (wlr_data_device): Lisp <-> Foreign Wayland Clients
+ * -------------------------------------------------------------------------- */
+struct hal_clip_source {
+    struct wlr_data_source base;
+    char                  *text;
+    uint32_t               len;
+};
+
+static void hal_clip_source_send(struct wlr_data_source *wlr_src,
+                                 const char *mime_type, int32_t fd) {
+    (void)mime_type;
+    struct hal_clip_source *src = wl_container_of(wlr_src, src, base);
+    if (src->text && src->len > 0) {
+        size_t off = 0;
+        while (off < src->len) {
+            ssize_t w = write(fd, src->text + off, src->len - off);
+            if (w <= 0) break;
+            off += (size_t)w;
+        }
+    }
+    close(fd);
+}
+
+static void hal_clip_source_destroy(struct wlr_data_source *wlr_src) {
+    struct hal_clip_source *src = wl_container_of(wlr_src, src, base);
+    free(src->text);
+    free(src);
+}
+
+static const struct wlr_data_source_impl hal_clip_source_impl = {
+    .send = hal_clip_source_send,
+    .destroy = hal_clip_source_destroy,
+};
+
+static void set_selection_from_lisp_on_wlr_thread(hal_ctx_t *ctx) {
+    if (!ctx->seat) return;
+    struct hal_clip_source *src = calloc(1, sizeof(*src));
+    if (!src) return;
+
+    pthread_mutex_lock(&ctx->clip_lock);
+    uint32_t len = ctx->clip_len;
+    src->text = malloc((size_t)len + 1u);
+    if (src->text) {
+        if (len > 0) memcpy(src->text, ctx->clip_text, len);
+        src->text[len] = '\0';
+        src->len = len;
+    }
+    pthread_mutex_unlock(&ctx->clip_lock);
+
+    if (!src->text) {
+        free(src);
+        return;
+    }
+
+    wlr_data_source_init(&src->base, &hal_clip_source_impl);
+    char **m1 = wl_array_add(&src->base.mime_types, sizeof(char *));
+    if (m1) *m1 = strdup("text/plain;charset=utf-8");
+    char **m2 = wl_array_add(&src->base.mime_types, sizeof(char *));
+    if (m2) *m2 = strdup("text/plain");
+    char **m3 = wl_array_add(&src->base.mime_types, sizeof(char *));
+    if (m3) *m3 = strdup("UTF8_STRING");
+
+    uint32_t serial = wl_display_next_serial(ctx->wl_display);
+    wlr_seat_set_selection(ctx->seat, &src->base, serial);
+}
+
+static void cancel_clip_reader(hal_ctx_t *ctx) {
+    if (ctx->clip_read_source) {
+        wl_event_source_remove(ctx->clip_read_source);
+        ctx->clip_read_source = NULL;
+    }
+    if (ctx->clip_read_fd >= 0) {
+        close(ctx->clip_read_fd);
+        ctx->clip_read_fd = -1;
+    }
+    ctx->clip_read_len = 0;
+}
+
+static int on_clip_pipe_readable(int fd, uint32_t mask, void *data) {
+    hal_ctx_t *ctx = data;
+    bool done = false;
+    while (ctx->clip_read_len < sizeof(ctx->clip_read_buf) - 1u) {
+        ssize_t n = read(fd, ctx->clip_read_buf + ctx->clip_read_len,
+                         sizeof(ctx->clip_read_buf) - 1u - ctx->clip_read_len);
+        if (n > 0) {
+            ctx->clip_read_len += (uint32_t)n;
+        } else if (n == 0) {
+            done = true;
+            break;
+        } else {
+            if (errno != EAGAIN && errno != EWOULDBLOCK) done = true;
+            break;
+        }
+    }
+    if (done || (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) ||
+        ctx->clip_read_len >= sizeof(ctx->clip_read_buf) - 1u) {
+        pthread_mutex_lock(&ctx->clip_lock);
+        uint32_t n = ctx->clip_read_len;
+        if (n > sizeof(ctx->clip_text) - 1u) n = (uint32_t)(sizeof(ctx->clip_text) - 1u);
+        if (n > 0) memcpy(ctx->clip_text, ctx->clip_read_buf, n);
+        ctx->clip_text[n] = '\0';
+        ctx->clip_len = n;
+        pthread_mutex_unlock(&ctx->clip_lock);
+        cancel_clip_reader(ctx);
+    }
+    return 0;
+}
+
+static void on_request_set_selection(struct wl_listener *listener, void *data) {
+    hal_ctx_t *ctx = wl_container_of(listener, ctx, request_set_selection);
+    struct wlr_seat_request_set_selection_event *ev = data;
+    wlr_seat_set_selection(ctx->seat, ev->source, ev->serial);
+
+    cancel_clip_reader(ctx);
+    if (!ev->source) {
+        pthread_mutex_lock(&ctx->clip_lock);
+        ctx->clip_text[0] = '\0';
+        ctx->clip_len = 0;
+        pthread_mutex_unlock(&ctx->clip_lock);
+        return;
+    }
+    /* Skip reading back our own Lisp-originated selection */
+    if (ev->source->impl == &hal_clip_source_impl) {
+        return;
+    }
+    const char *chosen_mime = NULL;
+    char **p;
+    wl_array_for_each(p, &ev->source->mime_types) {
+        if (*p && (strcmp(*p, "text/plain;charset=utf-8") == 0 ||
+                   strcmp(*p, "UTF8_STRING") == 0 ||
+                   strcmp(*p, "text/plain") == 0)) {
+            chosen_mime = *p;
+            if (strcmp(*p, "text/plain;charset=utf-8") == 0) break;
+        }
+    }
+    if (!chosen_mime) return;
+
+    int fds[2];
+    if (pipe(fds) != 0) return;
+    int fl = fcntl(fds[0], F_GETFL, 0);
+    if (fl >= 0) fcntl(fds[0], F_SETFL, fl | O_NONBLOCK);
+    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+
+    wlr_data_source_send(ev->source, chosen_mime, fds[1]);
+    /* wlr_data_source_send takes ownership / closes fds[1] */
+    ctx->clip_read_fd = fds[0];
+    ctx->clip_read_len = 0;
+    ctx->clip_read_source = wl_event_loop_add_fd(ctx->wl_event_loop, fds[0],
+                                                 WL_EVENT_READABLE, on_clip_pipe_readable, ctx);
 }
 
 static int on_headless_timer(void *data) {
@@ -1414,6 +1586,8 @@ static void *wlr_thread_main(void *arg) {
                   &ctx->new_toplevel_decoration);
 
     ctx->seat = wlr_seat_create(ctx->wl_display, "seat0");
+    ctx->request_set_selection.notify = on_request_set_selection;
+    wl_signal_add(&ctx->seat->events.request_set_selection, &ctx->request_set_selection);
     ctx->cursor = wlr_cursor_create();
     wlr_cursor_attach_output_layout(ctx->cursor, ctx->output_layout);
     ctx->cursor_mgr = wlr_xcursor_manager_create(NULL, 24);
@@ -1458,9 +1632,11 @@ static void *wlr_thread_main(void *arg) {
     signal_init(ctx, 0);
     wl_display_run(ctx->wl_display);
 
+    cancel_clip_reader(ctx);
     if (ctx->headless_timer) wl_event_source_remove(ctx->headless_timer);
     if (ctx->ctrl_source) wl_event_source_remove(ctx->ctrl_source);
 
+    wl_list_remove(&ctx->request_set_selection.link);
     wl_list_remove(&ctx->new_output.link);
     wl_list_remove(&ctx->new_xdg_toplevel.link);
     wl_list_remove(&ctx->new_xdg_popup.link);
@@ -1556,6 +1732,8 @@ hal_ctx_t *hal_create(const hal_config_t *cfg) {
     pthread_mutex_init(&ctx->tex_lock, NULL);
     pthread_mutex_init(&ctx->cap_lock, NULL);
     pthread_cond_init(&ctx->cap_cond, NULL);
+    pthread_mutex_init(&ctx->clip_lock, NULL);
+    ctx->clip_read_fd = -1;
 
     ctx->primary_seat = make_handle(1, 0);
     return ctx;
@@ -1573,6 +1751,7 @@ void hal_destroy(hal_ctx_t *ctx) {
 
     pthread_cond_destroy(&ctx->cap_cond);
     pthread_mutex_destroy(&ctx->cap_lock);
+    pthread_mutex_destroy(&ctx->clip_lock);
     pthread_mutex_destroy(&ctx->tex_lock);
     pthread_mutex_destroy(&ctx->ctrl_lock);
     pthread_cond_destroy(&ctx->init_cond);
@@ -1781,6 +1960,31 @@ void hal_texture_destroy(hal_ctx_t *ctx, hal_handle_t texture_id) {
 uint64_t hal_get_commit_count(hal_ctx_t *ctx) {
     if (!ctx) return 0;
     return atomic_load_explicit(&ctx->swap.commit_count, memory_order_acquire);
+}
+
+int hal_clipboard_set_text(hal_ctx_t *ctx, const char *utf8, uint32_t len) {
+    if (!ctx || !utf8) return -1;
+    pthread_mutex_lock(&ctx->clip_lock);
+    uint32_t n = len < (uint32_t)(sizeof(ctx->clip_text) - 1u)
+                 ? len : (uint32_t)(sizeof(ctx->clip_text) - 1u);
+    if (n > 0) memcpy(ctx->clip_text, utf8, n);
+    ctx->clip_text[n] = '\0';
+    ctx->clip_len = n;
+    pthread_mutex_unlock(&ctx->clip_lock);
+
+    ctrl_msg_t msg = { .kind = CTRL_CLIPBOARD_SET };
+    push_ctrl(ctx, msg);
+    return (int)n;
+}
+
+int hal_clipboard_get_text(hal_ctx_t *ctx, char *out_buf, uint32_t cap) {
+    if (!ctx || !out_buf || cap == 0) return -1;
+    pthread_mutex_lock(&ctx->clip_lock);
+    uint32_t n = ctx->clip_len < (cap - 1u) ? ctx->clip_len : (cap - 1u);
+    if (n > 0) memcpy(out_buf, ctx->clip_text, n);
+    out_buf[n] = '\0';
+    pthread_mutex_unlock(&ctx->clip_lock);
+    return (int)n;
 }
 
 void hal_set_emergency_chord(hal_ctx_t *ctx, uint32_t modifiers, uint32_t keycode) {

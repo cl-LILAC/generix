@@ -518,7 +518,7 @@ or real non-blocking PTY subprocess."
        (invoke-command 'inspect-anything obj)))))
 
 (defmethod app-handle-key ((app lisp-shell-app) win eng kc ks mods st)
-  (declare (ignore win eng kc))
+  (declare (ignore win kc))
   (when (= st +hal-key-pressed+)
     (let ((ctrl-p (logtest mods #x04)))
       (cond
@@ -529,6 +529,15 @@ or real non-blocking PTY subprocess."
          t)
         ((and ctrl-p (= ks #x6C)) ;; Ctrl+L -> clear scrollback
          (setf (fill-pointer (shell-app-lines app)) 0)
+         t)
+        ((and ctrl-p (= ks #x76)) ;; Ctrl+V -> paste first line from Wayland clipboard
+         (let ((clip (and eng (engine-backend eng)
+                          (backend-clipboard-get (engine-backend eng)))))
+           (when (and clip (> (length clip) 0))
+             (let* ((nl (position-if (lambda (c) (or (char= c #\Newline) (char= c #\Return))) clip))
+                    (seg (if nl (subseq clip 0 nl) clip)))
+               (setf (shell-app-input-buffer app)
+                     (concatenate 'string (shell-app-input-buffer app) seg)))))
          t)
         ((= ks #xFF0D) ;; Return -> run command
          (shell-run-command app (shell-app-input-buffer app))

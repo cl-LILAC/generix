@@ -96,7 +96,11 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
   (:generic backend-commit-count (backend)
    "Return the monotonic count of frames committed to Tier 0.")
   (:generic backend-fbuf-off-ops (backend)
-   "Return the byte offset of the draw-op array inside a frame buffer."))
+   "Return the byte offset of the draw-op array inside a frame buffer.")
+  (:generic backend-clipboard-set (backend text)
+   "Publish UTF-8 TEXT onto the system Wayland clipboard (wlr_data_device).")
+  (:generic backend-clipboard-get (backend)
+   "Return current UTF-8 text from the system Wayland clipboard, or NIL if empty."))
 
 ;;; ---------------------------------------------------------------------------
 ;;; SBCL Native FFI (sb-alien) to c/hal.h
@@ -277,6 +281,18 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
 (sb-alien:define-alien-routine ("hal_get_commit_count" %hal-get-commit-count)
     (sb-alien:unsigned 64)
   (ctx sb-sys:system-area-pointer))
+
+(sb-alien:define-alien-routine ("hal_clipboard_set_text" %hal-clipboard-set-text)
+    sb-alien:int
+  (ctx sb-sys:system-area-pointer)
+  (utf8 sb-sys:system-area-pointer)
+  (len (sb-alien:unsigned 32)))
+
+(sb-alien:define-alien-routine ("hal_clipboard_get_text" %hal-clipboard-get-text)
+    sb-alien:int
+  (ctx sb-sys:system-area-pointer)
+  (out-buf sb-sys:system-area-pointer)
+  (cap (sb-alien:unsigned 32)))
 
 (defvar *loaded-hal-library* nil)
 
@@ -624,6 +640,30 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
 
 (defmethod backend-fbuf-off-ops ((backend c-hal-backend))
   (c-hal-backend-fbuf-off-ops backend))
+
+(defmethod backend-clipboard-set ((backend c-hal-backend) text)
+  (let* ((octets (sb-ext:string-to-octets (or text "") :external-format :utf-8))
+         (len (length octets))
+         (buf (sb-alien:make-alien (sb-alien:unsigned 8) (max 1 len))))
+    (unwind-protect
+         (let ((sap (sb-alien:alien-sap buf)))
+           (dotimes (i len)
+             (setf (sb-sys:sap-ref-8 sap i) (aref octets i)))
+           (%hal-clipboard-set-text (c-hal-backend-ctx backend) sap len))
+      (sb-alien:free-alien buf))))
+
+(defmethod backend-clipboard-get ((backend c-hal-backend))
+  (let* ((cap 65536)
+         (buf (sb-alien:make-alien (sb-alien:unsigned 8) cap)))
+    (unwind-protect
+         (let* ((sap (sb-alien:alien-sap buf))
+                (n (%hal-clipboard-get-text (c-hal-backend-ctx backend) sap cap)))
+           (when (> n 0)
+             (let ((octets (make-array n :element-type '(unsigned-byte 8))))
+               (dotimes (i n)
+                 (setf (aref octets i) (sb-sys:sap-ref-8 sap i)))
+               (sb-ext:octets-to-string octets :external-format :utf-8))))
+      (sb-alien:free-alien buf))))
 
 ;; Mock test helpers
 (defun hal-mock-inject-surface-map (backend app-id title w h)

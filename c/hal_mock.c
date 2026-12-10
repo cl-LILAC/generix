@@ -29,6 +29,8 @@ struct hal_ctx {
     hal_handle_t     primary_output;
     hal_handle_t     primary_seat;
     uint64_t         frame_seq;
+    char             clip_text[65536];
+    uint32_t         clip_len;
 };
 
 static uint64_t monotonic_ns(void) {
@@ -440,4 +442,26 @@ uint32_t hal_mock_get_last_op_count(hal_ctx_t *ctx) {
 uint64_t hal_get_commit_count(hal_ctx_t *ctx) {
     if (!ctx) return 0;
     return atomic_load_explicit(&ctx->swap.commit_count, memory_order_acquire);
+}
+
+int hal_clipboard_set_text(hal_ctx_t *ctx, const char *utf8, uint32_t len) {
+    if (!ctx || !utf8) return -1;
+    pthread_mutex_lock(&ctx->producer_lock);
+    uint32_t n = len < (uint32_t)(sizeof(ctx->clip_text) - 1u)
+                 ? len : (uint32_t)(sizeof(ctx->clip_text) - 1u);
+    if (n > 0) memcpy(ctx->clip_text, utf8, n);
+    ctx->clip_text[n] = '\0';
+    ctx->clip_len = n;
+    pthread_mutex_unlock(&ctx->producer_lock);
+    return (int)n;
+}
+
+int hal_clipboard_get_text(hal_ctx_t *ctx, char *out_buf, uint32_t cap) {
+    if (!ctx || !out_buf || cap == 0) return -1;
+    pthread_mutex_lock(&ctx->producer_lock);
+    uint32_t n = ctx->clip_len < (cap - 1u) ? ctx->clip_len : (cap - 1u);
+    if (n > 0) memcpy(out_buf, ctx->clip_text, n);
+    out_buf[n] = '\0';
+    pthread_mutex_unlock(&ctx->producer_lock);
+    return (int)n;
 }

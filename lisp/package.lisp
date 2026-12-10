@@ -185,6 +185,8 @@
    #:backend-set-input-grab
    #:backend-commit-count
    #:backend-fbuf-off-ops
+   #:backend-clipboard-set
+   #:backend-clipboard-get
    ;; C11 HAL adapter
    #:c-hal-backend
    #:load-hal-library
@@ -540,6 +542,8 @@
    #:editor-mode
    #:editor-minibuffer-active-p
    #:editor-minibuffer-text
+   #:editor-search-pattern
+   #:editor-yank-register
    #:editor-status-message
    #:editor-last-eval-result
    #:editor-last-promoted-object
