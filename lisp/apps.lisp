@@ -72,12 +72,13 @@
     (pane-scroll-list
      pane active
      (lambda (p entry)
-       (let ((lbl (format nil "#<~A ~X ~S ~Dx~D>"
+       (let ((lbl (format nil "#<~A ~X ~S ~Dx~D~A>"
                           (if (eq (surface-entry-kind entry) :native) "NATIVE-WIN" "WAYLAND-WIN")
                           (surface-entry-id entry)
                           (surface-entry-title entry)
                           (surface-entry-width entry)
-                          (surface-entry-height entry))))
+                          (surface-entry-height entry)
+                          (if (surface-entry-floating-p entry) " FLOAT" ""))))
          (pane-pill p lbl entry 'desktop-window
                     :border-rgba (if (= (surface-entry-id entry) (engine-focused-surface-id eng))
                                      #x7DCFFFFF
@@ -165,15 +166,21 @@
   (pane-text-line pane (format nil "HANDLE:   0x~X" (surface-entry-id obj)))
   (pane-text-line pane (format nil "APP-ID:   ~S" (surface-entry-app-id obj)))
   (pane-text-line pane (format nil "TITLE:    ~S" (surface-entry-title obj)))
-  (pane-text-line pane (format nil "ACTIVITY: ~S   GEOM: (~D,~D) ~Dx~D"
+  (pane-text-line pane (format nil "ACTIVITY: ~S   MODE: ~A   GEOM: (~D,~D) ~Dx~D"
                                (surface-entry-activity obj)
+                               (if (surface-entry-floating-p obj)
+                                   (format nil "FLOAT(z=~D)" (surface-entry-z-order obj))
+                                   "TILED")
                                (surface-entry-x obj) (surface-entry-y obj)
                                (surface-entry-width obj) (surface-entry-height obj))
                   :color #x7DCFFFFF)
   (pane-divider pane)
   (pane-pill-row
    pane
-   (list (list "[PROMOTE MASTER]" obj 'presentation-object #x7DCFFFFF
+   (list (list (if (surface-entry-floating-p obj) "[TILE]" "[FLOAT]")
+               obj 'presentation-object #xBB9AF7FF
+               (lambda (h e) (declare (ignore h e)) (invoke-command 'toggle-floating obj)))
+         (list "[PROMOTE MASTER]" obj 'presentation-object #x7DCFFFFF
                (lambda (h e) (declare (ignore h e)) (invoke-command 'promote-master obj)))
          (list "[MOVE -> :WEB]" obj 'presentation-object #xE0AF68FF
                (lambda (h e) (declare (ignore h e)) (invoke-command 'move-window-to-activity obj :web)))

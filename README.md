@@ -31,7 +31,8 @@ make test-slice3    # Interactive hover highlight, Object Inspector, Master-Stac
 make test-m1        # Milestone 1: FreeType2 Listener, splicing, Visual Probe, Doc Examiner, define-setting & Layer 2 workers
 make test-m2        # Milestone 2 (Slices 1-2): Unified windows, define-application, SSD, Activities & WM chords
 make test-hardening # Hardening pass: idle 0-commit, slot/texture reclamation, live DEFUN, open CLOS, keymaps, REPL mailbox
-make test-all       # Run all 6 test suites (102 checks total)
+make test-floating  # Floating windows & unified painter's-order mixed foreign/native Z-stacking + drag/resize
+make test-all       # Run all 7 test suites (114 checks total)
 make run-nested     # Launch unified Milestone 2 workspace nested inside your Wayland session (REPL 127.0.0.1:4005)
 make run-standalone # Launch unified Milestone 2 workspace on bare DRM/KMS (Ctrl+Alt+F1..F12 safe VT switching)
 ```
@@ -46,5 +47,6 @@ make run-standalone # Launch unified Milestone 2 workspace on bare DRM/KMS (Ctrl
 - [x] **Hardening & Refactor Pass (Before Slice 3):**
   - **Substrate Performance & Correctness:** True idle-sleep (`engine-scene-dirty-p` -> 0 commits when idle), `CTRL_TEXTURE_DESTROY` GPU buffer reclamation, 256-window slot reuse, `HAL_EV_OUTPUT_CHANGED` dynamic output resize, `HAL_EV_POINTER_AXIS` scroll routing, and zero-swizzle premultiplied `BGRA8888` canvas & FreeType2 fast path (`lisp/canvas.lisp`).
   - **Live-Editing & Open Extensibility:** Symbol-backed `guarded-hook` & `invoke-command` (live `(defun ...)` takes effect immediately), open CLOS `present-object` & `inspect-object` generics (plus `sb-mop` fallback slot inspector), live introspectable `*global-keymap*` (`define-keymap`/`bind-key`/`lookup-key`), `window-handle-scroll`/`app-handle-scroll`, CLOS `desktop-session`/`sbcl-worker`, zero ad-hoc inter-app callbacks or `::` private reaches, and thread-safe main-loop REPL eval mailbox.
-- [ ] **Milestone 2 Slice 3 (Next):** Native Lisp Code Editor + live `C-c C-c` eval + jump-to-source from Document Examiner & Fault Recovery Inspector.
+- [x] **Unified Painter's-Order Z-Stacking & Floating Windows:** Single `layer_windows` scene tree in [c/hal_wlroots.c](c/hal_wlroots.c) for true mixed foreign/native Z-order & pointer hit-testing, zero-cons Z-sorted floating windows with drop shadows, `Super+Shift+Space`/`Super+Space` float toggle, click-to-raise, `Super+Left-drag` move, `Super+Right-drag` resize, titlebar drag on floating native panes, and auto-float for Wayland transient dialogs.
+- [ ] **Milestone 2 Slice 3 (Next):** Native Evil+chord Lisp Code Editor + Layer 2 sandbox-first eval/promote + jump-to-source from Document Examiner & Fault Recovery Inspector.
 - [ ] **Option D (Interactive Kernel Track):** Pure-Lisp software framebuffer `display-backend` (zero `wlroots`/C) for the concurrent bare-metal Lisp kernel (see [docs/roadmap.md](docs/roadmap.md)).

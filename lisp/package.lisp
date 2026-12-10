@@ -88,6 +88,8 @@
    #:switch-activity
    #:move-window-to-activity
    #:promote-master
+   #:toggle-floating
+   #:raise-window
    #:focus-next-window
    #:focus-prev-window
    #:reset-layout-hook
@@ -244,6 +246,12 @@
    #:surface-entry-y
    #:surface-entry-width
    #:surface-entry-height
+   #:surface-entry-floating-p
+   #:surface-entry-z-order
+   #:surface-entry-float-x
+   #:surface-entry-float-y
+   #:surface-entry-float-width
+   #:surface-entry-float-height
    #:surface-entry-active-p
    #:surface-entry-app-id
    #:surface-entry-title
@@ -276,6 +284,11 @@
    #:engine-focus-next
    #:engine-focus-prev
    #:engine-promote-to-master
+   #:engine-set-floating
+   #:engine-toggle-floating
+   #:engine-raise-window
+   #:engine-move-floating
+   #:engine-resize-floating
    #:engine-top-bar-texture
    #:engine-top-bar-rect
    #:engine-overlay-texture
@@ -527,6 +540,8 @@
    #:switch-activity
    #:move-window-to-activity
    #:promote-master
+   #:toggle-floating
+   #:raise-window
    #:focus-next-window
    #:focus-prev-window
    #:reset-layout-hook

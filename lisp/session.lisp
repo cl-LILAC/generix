@@ -27,6 +27,15 @@
    (listener-win       :initarg :listener-win       :initform nil :accessor session-listener-win)
    (inspector-win      :initarg :inspector-win      :initform nil :accessor session-inspector-win)
    (prev-layout-mode   :initarg :prev-layout-mode   :initform :master-stack :accessor session-prev-layout-mode)
+   ;; Floating window interactive drag/resize state
+   (drag-mode          :initform nil :accessor %session-drag-mode)
+   (drag-surface-id    :initform +hal-handle-null+ :accessor %session-drag-surface-id)
+   (drag-start-px      :initform 0.0f0 :accessor %session-drag-start-px)
+   (drag-start-py      :initform 0.0f0 :accessor %session-drag-start-py)
+   (drag-orig-x        :initform 0 :accessor %session-drag-orig-x)
+   (drag-orig-y        :initform 0 :accessor %session-drag-orig-y)
+   (drag-orig-w        :initform 0 :accessor %session-drag-orig-w)
+   (drag-orig-h        :initform 0 :accessor %session-drag-orig-h)
    ;; Thread-safe main-loop REPL eval mailbox
    (eval-lock          :initform (sb-thread:make-mutex :name "lisp-de-eval-lock") :reader %session-eval-lock)
    (eval-cond          :initform (sb-thread:make-waitqueue :name "lisp-de-eval-cond") :reader %session-eval-cond)
@@ -78,6 +87,8 @@
   (when (and *active-session* (typep win 'surface-entry))
     (let ((eng (session-engine *active-session*)))
       (setf (engine-focused-surface-id eng) (surface-entry-id win))
+      (when (surface-entry-floating-p win)
+        (engine-raise-window eng (surface-entry-id win)))
       (%session-inspect *active-session* win 'desktop-window)
       (if (eq (surface-entry-kind win) :foreign)
           (progn
@@ -188,6 +199,24 @@
   (when *active-session*
     (let* ((sid (when (typep obj 'surface-entry) (surface-entry-id obj)))
            (w (engine-promote-to-master (session-engine *active-session*) sid)))
+      (%mark-all-native-dirty *active-session*)
+      w)))
+
+(define-command toggle-floating ((obj presentation-object))
+    (:keybinding "Super-Shift-Space")
+  "Toggle floating vs tiled mode for OBJ (or the currently focused window)."
+  (when *active-session*
+    (let* ((eng (session-engine *active-session*))
+           (sid (when (typep obj 'surface-entry) (surface-entry-id obj)))
+           (w (engine-toggle-floating eng sid)))
+      (%mark-all-native-dirty *active-session*)
+      w)))
+
+(define-command raise-window ((win desktop-window))
+    (:keybinding nil)
+  "Raise floating window WIN to the top of the Z-order stack."
+  (when (and *active-session* (typep win 'surface-entry))
+    (let ((w (engine-raise-window (session-engine *active-session*) (surface-entry-id win))))
       (%mark-all-native-dirty *active-session*)
       w)))
 
@@ -366,6 +395,8 @@ presentation pills into scrollback."
     (#x41 #x3F   toggle-probe-mode nil)
     (#x40 #x2F   toggle-probe-mode nil)
     (#x41 #xFF0D promote-master nil)
+    (#x41 #x20   toggle-floating nil)
+    (#x40 #x20   toggle-floating nil)
     (#x40 #xFF0D spawn-terminal nil)
     (#x40 #x6A   focus-next-window nil)
     (#x40 #x6B   focus-prev-window nil)
@@ -407,7 +438,37 @@ presentation pills into scrollback."
               (aref r 2) (float w 1.0f0)
               (aref r 3) (float bar-h 1.0f0))))))
 
-(defun %handle-workspace-input (session kind a b c d)
+(defun %begin-window-drag (session surf mode px py)
+  "Begin interactive move or resize on SURF (auto-floating it if currently tiled)."
+  (let* ((eng (session-engine session))
+         (sid (surface-entry-id surf)))
+    (unless (surface-entry-floating-p surf)
+      (engine-set-floating eng sid t
+                           :x (surface-entry-x surf)
+                           :y (surface-entry-y surf)
+                           :width (surface-entry-width surf)
+                           :height (surface-entry-height surf)))
+    (engine-raise-window eng sid)
+    (setf (engine-focused-surface-id eng) sid
+          (%session-drag-mode session) mode
+          (%session-drag-surface-id session) sid
+          (%session-drag-start-px session) (float px 1.0f0)
+          (%session-drag-start-py session) (float py 1.0f0)
+          (%session-drag-orig-x session) (surface-entry-x surf)
+          (%session-drag-orig-y session) (surface-entry-y surf)
+          (%session-drag-orig-w session) (surface-entry-width surf)
+          (%session-drag-orig-h session) (surface-entry-height surf))
+    (backend-set-input-grab (engine-backend eng) +hal-grab-pointer+)
+    (%mark-all-native-dirty session)))
+
+(defun %end-window-drag (session)
+  (when (%session-drag-mode session)
+    (setf (%session-drag-mode session) nil
+          (%session-drag-surface-id session) +hal-handle-null+)
+    (backend-set-input-grab (engine-backend (session-engine session)) +hal-grab-none+)
+    (%mark-all-native-dirty session)))
+
+(defun %handle-workspace-input (session kind a b c d &optional (mods 0))
   (let ((*active-session* session)
         (eng (session-engine session))
         (hud (session-hud session)))
@@ -416,20 +477,37 @@ presentation pills into scrollback."
        (%resize-top-bar session a)
        (%mark-all-native-dirty session))
       (:pointer-motion
-       (let ((surf (engine-surface-at-point eng a b)))
-         (cond
-           ((hud-probe-mode-p hud)
-            (let ((hl (if surf (surface-entry-id surf) +hal-handle-null+)))
-              (when (/= hl (engine-highlighted-surface-id eng))
-                (setf (engine-highlighted-surface-id eng) hl)
-                (%mark-all-native-dirty session))))
-           ((and surf (eq (surface-entry-kind surf) :native)
-                 (typep (surface-entry-peer surf) 'native-lisp-window))
-            (window-handle-hover (surface-entry-peer surf) eng a b))
-           (t
-            (when (/= (engine-highlighted-surface-id eng) +hal-handle-null+)
-              (setf (engine-highlighted-surface-id eng) +hal-handle-null+)
-              (engine-mark-dirty eng))))))
+       (cond
+         ;; Active interactive floating move/resize drag
+         ((%session-drag-mode session)
+          (let* ((sid (%session-drag-surface-id session))
+                 (dx (- (truncate a) (truncate (%session-drag-start-px session))))
+                 (dy (- (truncate b) (truncate (%session-drag-start-py session))))
+                 (entry (if (eq (%session-drag-mode session) :move)
+                            (engine-move-floating eng sid
+                                                  (+ (%session-drag-orig-x session) dx)
+                                                  (+ (%session-drag-orig-y session) dy))
+                            (engine-resize-floating eng sid
+                                                    (+ (%session-drag-orig-w session) dx)
+                                                    (+ (%session-drag-orig-h session) dy)))))
+            (when (and entry (eq (surface-entry-kind entry) :native)
+                       (typep (surface-entry-peer entry) 'native-lisp-window))
+              (setf (native-window-dirty-p (surface-entry-peer entry)) t))))
+         (t
+          (let ((surf (engine-surface-at-point eng a b)))
+            (cond
+              ((hud-probe-mode-p hud)
+               (let ((hl (if surf (surface-entry-id surf) +hal-handle-null+)))
+                 (when (/= hl (engine-highlighted-surface-id eng))
+                   (setf (engine-highlighted-surface-id eng) hl)
+                   (%mark-all-native-dirty session))))
+              ((and surf (eq (surface-entry-kind surf) :native)
+                    (typep (surface-entry-peer surf) 'native-lisp-window))
+               (window-handle-hover (surface-entry-peer surf) eng a b))
+              (t
+               (when (/= (engine-highlighted-surface-id eng) +hal-handle-null+)
+                 (setf (engine-highlighted-surface-id eng) +hal-handle-null+)
+                 (engine-mark-dirty eng))))))))
       (:pointer-axis
        (let ((surf (engine-surface-at-point eng (engine-pointer-x eng) (engine-pointer-y eng))))
          (when (and surf (eq (surface-entry-kind surf) :native)
@@ -437,38 +515,63 @@ presentation pills into scrollback."
            (when (window-handle-scroll (surface-entry-peer surf) eng a b c)
              (engine-mark-dirty eng)))))
       (:pointer-button
-       (when (and (= c 272) (= d 1))
-         (let ((tb-box (%hit-test-boxes *top-bar-hit-boxes* a b)))
-           (cond
-             (tb-box
-              (when (functionp (presentation-box-action-fn tb-box))
-                (funcall (presentation-box-action-fn tb-box) nil eng))
-              (%mark-all-native-dirty session))
-             (t
-              (let ((surf (engine-surface-at-point eng a b)))
-                (when surf
-                  (cond
-                    ((hud-probe-mode-p hud)
-                     (setf (hud-probe-mode-p hud) nil
-                           (engine-highlighted-surface-id eng) (surface-entry-id surf))
-                     (%session-inspect session surf 'desktop-window)
-                     (backend-set-input-grab (engine-backend eng) +hal-grab-none+)
-                     (%mark-all-native-dirty session))
-                    ((and (eq (surface-entry-kind surf) :native)
-                          (typep (surface-entry-peer surf) 'native-lisp-window))
-                     (setf (engine-focused-surface-id eng) (surface-entry-id surf))
-                     (window-handle-click (surface-entry-peer surf) eng a b c)
-                     (%mark-all-native-dirty session))
-                    (t
-                     ;; Unfocus native Listener prompt when clicking a Wayland client
-                     (when (session-listener-win session)
-                       (setf (listener-app-focused-p
-                              (native-window-app (session-listener-win session)))
-                             nil))
-                     (setf (engine-focused-surface-id eng) (surface-entry-id surf))
-                     (backend-set-input-grab (engine-backend eng) +hal-grab-none+)
-                     (backend-focus-surface (engine-backend eng) 0 (surface-entry-id surf))
-                     (%mark-all-native-dirty session))))))))))
+       (let ((super-p (logtest mods #x40)))
+         (cond
+           ;; Release finishes any active move/resize drag
+           ((and (= d 0) (%session-drag-mode session))
+            (%end-window-drag session))
+           ;; Super + Left-button press -> interactive move (auto-floats if tiled)
+           ((and (= d 1) (= c 272) super-p)
+            (let ((surf (engine-surface-at-point eng a b)))
+              (when surf (%begin-window-drag session surf :move a b))))
+           ;; Super + Right-button press -> interactive resize (auto-floats if tiled)
+           ((and (= d 1) (= c 273) super-p)
+            (let ((surf (engine-surface-at-point eng a b)))
+              (when surf (%begin-window-drag session surf :resize a b))))
+           ;; Standard Left-click
+           ((and (= c 272) (= d 1))
+            (let ((tb-box (%hit-test-boxes *top-bar-hit-boxes* a b)))
+              (cond
+                (tb-box
+                 (when (functionp (presentation-box-action-fn tb-box))
+                   (funcall (presentation-box-action-fn tb-box) nil eng))
+                 (%mark-all-native-dirty session))
+                (t
+                 (let ((surf (engine-surface-at-point eng a b)))
+                   (when surf
+                     ;; Click-to-raise any floating window
+                     (when (surface-entry-floating-p surf)
+                       (engine-raise-window eng (surface-entry-id surf)))
+                     (cond
+                       ((hud-probe-mode-p hud)
+                        (setf (hud-probe-mode-p hud) nil
+                              (engine-highlighted-surface-id eng) (surface-entry-id surf))
+                        (%session-inspect session surf 'desktop-window)
+                        (backend-set-input-grab (engine-backend eng) +hal-grab-none+)
+                        (%mark-all-native-dirty session))
+                       ((and (eq (surface-entry-kind surf) :native)
+                             (typep (surface-entry-peer surf) 'native-lisp-window))
+                        (let* ((nw (surface-entry-peer surf))
+                               (box (native-window-hit-test nw a b))
+                               (in-titlebar-p (and (surface-entry-floating-p surf)
+                                                   (null box)
+                                                   (< (- (truncate b) (surface-entry-y surf)) 28))))
+                          (setf (engine-focused-surface-id eng) (surface-entry-id surf))
+                          (if in-titlebar-p
+                              (%begin-window-drag session surf :move a b)
+                              (progn
+                                (window-handle-click nw eng a b c)
+                                (%mark-all-native-dirty session)))))
+                       (t
+                        ;; Unfocus native Listener prompt when clicking a Wayland client
+                        (when (session-listener-win session)
+                          (setf (listener-app-focused-p
+                                 (native-window-app (session-listener-win session)))
+                                nil))
+                        (setf (engine-focused-surface-id eng) (surface-entry-id surf))
+                        (backend-set-input-grab (engine-backend eng) +hal-grab-none+)
+                        (backend-focus-surface (engine-backend eng) 0 (surface-entry-id surf))
+                        (%mark-all-native-dirty session))))))))))))
       (:key
        (when (= d +hal-key-pressed+)
          (or (%handle-global-chord session b c)
@@ -482,9 +585,8 @@ presentation pills into scrollback."
                    (%mark-all-native-dirty session))))))))))
 
 (defun %handle-session-input (session kind a b c d &optional (e 0))
-  (declare (ignore e))
   (if (eq (session-workspace-mode session) :workspace)
-      (%handle-workspace-input session kind a b c d)
+      (%handle-workspace-input session kind a b c d e)
       ;; Legacy M1 bottom-HUD mode
       (let ((*active-session* session)
             (eng (session-engine session))

@@ -259,11 +259,9 @@ struct hal_ctx {
     struct wlr_cursor           *cursor;
     struct wlr_xcursor_manager  *cursor_mgr;
 
-    /* Layered scene trees: bg_rect < layer_bg < layer_surfaces < layer_overlay */
+    /* Unified painter's-order scene tree: bg_rect < layer_windows (tiled, floating, native & foreign) */
     struct wlr_scene_rect       *bg_rect;
-    struct wlr_scene_tree       *layer_bg;
-    struct wlr_scene_tree       *layer_surfaces;
-    struct wlr_scene_tree       *layer_overlay;
+    struct wlr_scene_tree       *layer_windows;
 
     struct wl_listener           new_output;
     struct wl_listener           new_xdg_toplevel;
@@ -387,10 +385,14 @@ static struct hal_texture_slot *find_texture(hal_ctx_t *ctx, hal_handle_t h) {
 /* --------------------------------------------------------------------------
  * Scene Application: Translate Lisp's hal_frame_buffer_t -> wlr_scene
  * -------------------------------------------------------------------------- */
-static void clear_scene_tree_children(struct wlr_scene_tree *tree) {
+static void clear_transient_scene_children(struct wlr_scene_tree *tree) {
+    /* Persistent foreign surface subtrees have node->data != NULL; transient
+     * rects and native Lisp textured quads have node->data == NULL. */
     struct wlr_scene_node *node, *tmp;
     wl_list_for_each_safe(node, tmp, &tree->children, link) {
-        wlr_scene_node_destroy(node);
+        if (node->data == NULL) {
+            wlr_scene_node_destroy(node);
+        }
     }
 }
 
@@ -437,20 +439,18 @@ static void apply_frame_packet(hal_ctx_t *ctx, bool force) {
     uint32_t active = atomic_load_explicit(&ctx->swap.active_idx, memory_order_acquire);
     const hal_frame_buffer_t *fb = &ctx->swap.buffers[active & 1u];
 
-    clear_scene_tree_children(ctx->layer_bg);
-    clear_scene_tree_children(ctx->layer_overlay);
+    clear_transient_scene_children(ctx->layer_windows);
 
     /* Track which foreign surfaces were explicitly placed this frame */
     bool surface_placed[MAX_SURFACES];
     memset(surface_placed, 0, sizeof(surface_placed));
 
-    bool seen_foreign = false;
     uint32_t count = fb->op_count;
     if (count > HAL_MAX_DRAW_OPS) count = HAL_MAX_DRAW_OPS;
 
     for (uint32_t i = 0; i < count; i++) {
         const hal_draw_op_t *op = &fb->ops[i];
-        struct wlr_scene_tree *target_layer = seen_foreign ? ctx->layer_overlay : ctx->layer_bg;
+        struct wlr_scene_tree *target_layer = ctx->layer_windows;
 
         switch (op->kind) {
         case HAL_OP_CLEAR: {
@@ -486,7 +486,6 @@ static void apply_frame_packet(hal_ctx_t *ctx, bool force) {
             break;
         }
         case HAL_OP_FOREIGN_SURFACE: {
-            seen_foreign = true;
             struct hal_surface_slot *slot = find_surface(ctx, op->handle);
             if (slot && slot->mapped && slot->scene_tree) {
                 uint32_t idx = handle_index(op->handle);
@@ -750,6 +749,7 @@ static void on_surface_map(struct wl_listener *listener, void *data) {
     hal_event_t ev;
     memset(&ev, 0, sizeof(ev));
     ev.kind = HAL_EV_SURFACE_MAP;
+    ev.flags = (slot->toplevel->parent != NULL) ? 1u : 0u; /* bit 0: transient dialog -> auto-float */
     ev.time_ns = monotonic_ns();
     ev.target = slot->handle;
     ev.u.surface_map.parent = HAL_HANDLE_NULL;
@@ -880,9 +880,10 @@ static void on_new_xdg_toplevel(struct wl_listener *listener, void *data) {
     slot->handle = make_handle(slot->gen, idx);
     slot->ctx = ctx;
     slot->toplevel = toplevel;
-    slot->scene_tree = wlr_scene_xdg_surface_create(ctx->layer_surfaces, toplevel->base);
+    slot->scene_tree = wlr_scene_xdg_surface_create(ctx->layer_windows, toplevel->base);
     toplevel->base->data = slot->scene_tree;
     if (slot->scene_tree) {
+        slot->scene_tree->node.data = slot; /* non-NULL marks persistent foreign surface subtree */
         wlr_scene_node_set_enabled(&slot->scene_tree->node, false);
     }
 
@@ -986,7 +987,7 @@ static void on_new_xdg_popup(struct wl_listener *listener, void *data) {
     struct wlr_xdg_popup *popup = data;
     struct wlr_xdg_surface *parent = wlr_xdg_surface_try_from_wlr_surface(popup->parent);
     struct wlr_scene_tree *parent_tree =
-        (parent && parent->data) ? (struct wlr_scene_tree *)parent->data : ctx->layer_overlay;
+        (parent && parent->data) ? (struct wlr_scene_tree *)parent->data : ctx->layer_windows;
     popup->base->data = wlr_scene_xdg_surface_create(parent_tree, popup->base);
 
     struct hal_xdg_popup *p = calloc(1, sizeof(*p));
@@ -1084,15 +1085,10 @@ static void forward_pointer_to_surfaces(hal_ctx_t *ctx, uint32_t time_msec) {
         wlr_seat_pointer_clear_focus(ctx->seat);
         return;
     }
-    /* If cursor is over an overlay node, keep pointer focus in Lisp rather than client behind it */
-    double osx = 0.0, osy = 0.0;
-    if (wlr_scene_node_at(&ctx->layer_overlay->node, ctx->cursor->x, ctx->cursor->y, &osx, &osy) != NULL) {
-        wlr_seat_pointer_clear_focus(ctx->seat);
-        return;
-    }
+    /* Unified painter's-order hit-test: topmost node (foreign or native) wins! */
     double sx = 0.0, sy = 0.0;
     struct wlr_scene_node *node =
-        wlr_scene_node_at(&ctx->layer_surfaces->node, ctx->cursor->x, ctx->cursor->y, &sx, &sy);
+        wlr_scene_node_at(&ctx->layer_windows->node, ctx->cursor->x, ctx->cursor->y, &sx, &sy);
     if (node && node->type == WLR_SCENE_NODE_BUFFER) {
         struct wlr_scene_buffer *sbuf = wlr_scene_buffer_from_node(node);
         struct wlr_scene_surface *ssurf = wlr_scene_surface_try_from_buffer(sbuf);
@@ -1404,9 +1400,7 @@ static void *wlr_thread_main(void *arg) {
                                          (int)ctx->cfg.init_width,
                                          (int)ctx->cfg.init_height,
                                          init_bg);
-    ctx->layer_bg = wlr_scene_tree_create(&ctx->scene->tree);
-    ctx->layer_surfaces = wlr_scene_tree_create(&ctx->scene->tree);
-    ctx->layer_overlay = wlr_scene_tree_create(&ctx->scene->tree);
+    ctx->layer_windows = wlr_scene_tree_create(&ctx->scene->tree);
 
     ctx->xdg_shell = wlr_xdg_shell_create(ctx->wl_display, 3);
     ctx->new_xdg_toplevel.notify = on_new_xdg_toplevel;
