@@ -66,6 +66,20 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
    "Atomically publish FRAME-BUF-SAP to Tier 0 for the next VSync scanout.")
   (:generic backend-configure-surface (backend surface-id width height state-flags)
    "Notify a foreign surface of its new geometry and activation flags.")
+  (:generic backend-focus-surface (backend seat-id surface-id)
+   "Give keyboard focus to a foreign surface.")
+  (:generic backend-close-surface (backend surface-id)
+   "Request a foreign surface to close cleanly.")
+  (:generic backend-create-texture (backend width height)
+   "Allocate a GPU/backend texture and return its opaque handle.")
+  (:generic backend-upload-texture (backend texture-id x y w h sap stride)
+   "Upload RGBA8 pixels from foreign memory into TEXTURE-ID.")
+  (:generic backend-destroy-texture (backend texture-id)
+   "Release a previously allocated backend texture.")
+  (:generic backend-display-name (backend)
+   "Return the display/socket identifier (e.g. wayland-2) exposed by the backend.")
+  (:generic backend-capture-rgba (backend output-id)
+   "Capture the latest composited frame as (VALUES OCTETS WIDTH HEIGHT), or NIL on failure.")
   (:generic backend-set-emergency-chord (backend modifiers keycode)
    "Configure the Tier 0 hardware emergency reset key chord."))
 
@@ -140,6 +154,53 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
   (width (sb-alien:unsigned 32))
   (height (sb-alien:unsigned 32))
   (state-flags (sb-alien:unsigned 32)))
+
+(sb-alien:define-alien-routine ("hal_surface_focus" %hal-surface-focus)
+    sb-alien:void
+  (ctx sb-sys:system-area-pointer)
+  (seat-id (sb-alien:unsigned 64))
+  (surface-id (sb-alien:unsigned 64)))
+
+(sb-alien:define-alien-routine ("hal_surface_close" %hal-surface-close)
+    sb-alien:void
+  (ctx sb-sys:system-area-pointer)
+  (surface-id (sb-alien:unsigned 64)))
+
+(sb-alien:define-alien-routine ("hal_texture_create" %hal-texture-create)
+    (sb-alien:unsigned 64)
+  (ctx sb-sys:system-area-pointer)
+  (width (sb-alien:unsigned 32))
+  (height (sb-alien:unsigned 32))
+  (format (sb-alien:unsigned 32)))
+
+(sb-alien:define-alien-routine ("hal_texture_upload_region" %hal-texture-upload-region)
+    sb-alien:void
+  (ctx sb-sys:system-area-pointer)
+  (texture-id (sb-alien:unsigned 64))
+  (x (sb-alien:unsigned 32))
+  (y (sb-alien:unsigned 32))
+  (w (sb-alien:unsigned 32))
+  (h (sb-alien:unsigned 32))
+  (pixels sb-sys:system-area-pointer)
+  (stride (sb-alien:unsigned 32)))
+
+(sb-alien:define-alien-routine ("hal_texture_destroy" %hal-texture-destroy)
+    sb-alien:void
+  (ctx sb-sys:system-area-pointer)
+  (texture-id (sb-alien:unsigned 64)))
+
+(sb-alien:define-alien-routine ("hal_get_display_name" %hal-get-display-name)
+    sb-alien:c-string
+  (ctx sb-sys:system-area-pointer))
+
+(sb-alien:define-alien-routine ("hal_capture_rgba" %hal-capture-rgba)
+    sb-alien:int
+  (ctx sb-sys:system-area-pointer)
+  (output-id (sb-alien:unsigned 64))
+  (out-rgba sb-sys:system-area-pointer)
+  (max-bytes (sb-alien:unsigned 32))
+  (out-width (* (sb-alien:unsigned 32)))
+  (out-height (* (sb-alien:unsigned 32))))
 
 (sb-alien:define-alien-routine ("hal_set_emergency_chord" %hal-set-emergency-chord)
     sb-alien:void
@@ -247,7 +308,9 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
                  event-key-keycode event-key-keysym event-key-modifiers event-key-state
                  event-surface-map-init-w event-surface-map-init-h
                  event-surface-map-app-id-off event-surface-map-app-id-len
-                 event-surface-map-title-off event-surface-map-title-len))
+                 event-surface-map-title-off event-surface-map-title-len
+                 event-surface-meta-title-off event-surface-meta-title-len
+                 event-surface-meta-app-id-off event-surface-meta-app-id-len))
 
 (defun event-kind (sap)        (sb-sys:sap-ref-32 sap 0))
 (defun event-flags (sap)       (sb-sys:sap-ref-32 sap 4))
@@ -277,6 +340,12 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
 (defun event-surface-map-title-off (sap)  (sb-sys:sap-ref-32 sap 52))
 (defun event-surface-map-title-len (sap)  (sb-sys:sap-ref-32 sap 56))
 
+;; u.surface_meta at offset 24: title_off(24), title_len(28), app_id_off(32), app_id_len(36), urgent(40)
+(defun event-surface-meta-title-off (sap)  (sb-sys:sap-ref-32 sap 24))
+(defun event-surface-meta-title-len (sap)  (sb-sys:sap-ref-32 sap 28))
+(defun event-surface-meta-app-id-off (sap) (sb-sys:sap-ref-32 sap 32))
+(defun event-surface-meta-app-id-len (sap) (sb-sys:sap-ref-32 sap 36))
+
 (defun ring-decode-utf8 (strings-sap offset len)
   "Decode a slice from the ring-backed UTF-8 string arena into a Lisp string."
   (declare (type sb-sys:system-area-pointer strings-sap)
@@ -294,7 +363,7 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
 
 (declaim (inline frame-buffer-op-count %write-draw-op
                  frame-buffer-emit-clear frame-buffer-emit-rect
-                 frame-buffer-emit-foreign-surface))
+                 frame-buffer-emit-textured-quad frame-buffer-emit-foreign-surface))
 
 (defun frame-buffer-op-count (fbuf-sap)
   (declare (type sb-sys:system-area-pointer fbuf-sap))
@@ -339,6 +408,12 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
   (%write-draw-op fbuf-sap fbuf-off-ops +hal-op-rect+ 0 0
                   x y w h border-w radius 0.0 0.0
                   fill-rgba border-rgba 0 0))
+
+(defun frame-buffer-emit-textured-quad (fbuf-sap fbuf-off-ops texture-id x y w h
+                                        &key (tint-rgba #xFFFFFFFF))
+  (%write-draw-op fbuf-sap fbuf-off-ops +hal-op-textured-quad+ 0 texture-id
+                  x y w h 0.0 0.0 1.0 1.0
+                  tint-rgba 0 0 0))
 
 (defun frame-buffer-emit-foreign-surface (fbuf-sap fbuf-off-ops surface-id x y w h
                                           &key (opacity 1.0))
@@ -431,6 +506,48 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
 
 (defmethod backend-configure-surface ((backend c-hal-backend) surface-id width height state-flags)
   (%hal-surface-configure (c-hal-backend-ctx backend) surface-id width height state-flags))
+
+(defmethod backend-focus-surface ((backend c-hal-backend) seat-id surface-id)
+  (%hal-surface-focus (c-hal-backend-ctx backend) seat-id surface-id))
+
+(defmethod backend-close-surface ((backend c-hal-backend) surface-id)
+  (%hal-surface-close (c-hal-backend-ctx backend) surface-id))
+
+(defmethod backend-create-texture ((backend c-hal-backend) width height)
+  (%hal-texture-create (c-hal-backend-ctx backend) width height 0))
+
+(defmethod backend-upload-texture ((backend c-hal-backend) texture-id x y w h sap stride)
+  (%hal-texture-upload-region (c-hal-backend-ctx backend) texture-id x y w h sap stride))
+
+(defmethod backend-destroy-texture ((backend c-hal-backend) texture-id)
+  (%hal-texture-destroy (c-hal-backend-ctx backend) texture-id))
+
+(defmethod backend-display-name ((backend c-hal-backend))
+  (%hal-get-display-name (c-hal-backend-ctx backend)))
+
+(defmethod backend-capture-rgba ((backend c-hal-backend) output-id)
+  (let* ((max-w 4096)
+         (max-h 2160)
+         (max-bytes (* max-w max-h 4))
+         (buf (sb-alien:make-alien (sb-alien:unsigned 8) max-bytes)))
+    (unwind-protect
+         (sb-alien:with-alien ((w (sb-alien:unsigned 32))
+                               (h (sb-alien:unsigned 32)))
+           (let ((rc (%hal-capture-rgba (c-hal-backend-ctx backend)
+                                        output-id
+                                        (sb-alien:alien-sap buf)
+                                        max-bytes
+                                        (sb-alien:addr w)
+                                        (sb-alien:addr h))))
+             (if (zerop rc)
+                 (let* ((nbytes (* w h 4))
+                        (out (make-array nbytes :element-type '(unsigned-byte 8)))
+                        (sap (sb-alien:alien-sap buf)))
+                   (dotimes (i nbytes)
+                     (setf (aref out i) (sb-sys:sap-ref-8 sap i)))
+                   (values out w h))
+                 (values nil 0 0))))
+      (sb-alien:free-alien buf))))
 
 (defmethod backend-set-emergency-chord ((backend c-hal-backend) modifiers keycode)
   (%hal-set-emergency-chord (c-hal-backend-ctx backend) modifiers keycode))

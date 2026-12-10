@@ -24,7 +24,10 @@
   (output-width 1920 :type (unsigned-byte 32))
   (output-height 1080 :type (unsigned-byte 32))
   (surface-count 0 :type fixnum)
-  (surfaces (make-array +max-managed-surfaces+) :type simple-vector))
+  (surfaces (make-array +max-managed-surfaces+) :type simple-vector)
+  (overlay-texture 0 :type (unsigned-byte 64))
+  (overlay-rect (make-array 4 :element-type 'single-float :initial-element 0.0f0)
+                :type (simple-array single-float (4))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Default Built-In Safe Layout (Also serves as Circuit Breaker Fallback)
@@ -39,38 +42,65 @@ and writes flat draw ops directly to FBUF-SAP with zero GC-heap consing."
   (let* ((off-ops (engine-fbuf-off-ops engine))
          (out-w (float (engine-output-width engine) 1.0f0))
          (out-h (float (engine-output-height engine) 1.0f0))
-         (n (engine-surface-count engine)))
-    (frame-buffer-emit-clear fbuf-sap off-ops #x14171FFF)
-    (when (> n 0)
+         (ov-tex (engine-overlay-texture engine))
+         (ov-rect (engine-overlay-rect engine))
+         (has-ov (/= ov-tex +hal-handle-null+))
+         (work-h (if has-ov
+                     (max 120.0f0 (- out-h (aref ov-rect 3) 8.0f0))
+                     out-h))
+         (n (engine-surface-count engine))
+         (active-n 0)
+         (surfaces (engine-surfaces engine)))
+    (declare (type fixnum n active-n))
+    (dotimes (i n)
+      (when (surface-entry-active-p (the surface-entry (svref surfaces i)))
+        (incf active-n)))
+    (frame-buffer-emit-clear fbuf-sap off-ops #x11151EFF)
+    (when (> active-n 0)
       ;; Allocate scratch geometry inside the active SBCL arena (0 GC heap bytes!)
-      (let* ((rects (make-array (* n 4) :element-type 'single-float))
-             (gap 8.0f0)
-             (tile-w (/ (- out-w (* gap (float (1+ n) 1.0f0))) (float n 1.0f0)))
-             (tile-h (- out-h (* 2.0f0 gap)))
-             (surfaces (engine-surfaces engine)))
+      (let* ((rects (make-array (* active-n 4) :element-type 'single-float))
+             (gap 12.0f0)
+             (tile-w (/ (- out-w (* gap (float (1+ active-n) 1.0f0)))
+                        (float active-n 1.0f0)))
+             (tile-h (- work-h (* 2.0f0 gap)))
+             (slot-i 0))
+        (declare (type fixnum slot-i))
+        ;; Pass 1: compute tile geometry & emit window borders on layer_bg
         (dotimes (i n)
-          (let ((base (* i 4))
-                (x (+ gap (* (float i 1.0f0) (+ tile-w gap)))))
-            (setf (aref rects (+ base 0)) x
-                  (aref rects (+ base 1)) gap
-                  (aref rects (+ base 2)) tile-w
-                  (aref rects (+ base 3)) tile-h)))
-        (dotimes (i n)
-          (let* ((entry (the surface-entry (svref surfaces i)))
-                 (base (* i 4))
-                 (x (aref rects (+ base 0)))
-                 (y (aref rects (+ base 1)))
-                 (w (aref rects (+ base 2)))
-                 (h (aref rects (+ base 3))))
+          (let ((entry (the surface-entry (svref surfaces i))))
             (when (surface-entry-active-p entry)
-              (frame-buffer-emit-rect fbuf-sap off-ops
-                                      (- x 2.0f0) (- y 2.0f0) (+ w 4.0f0) (+ h 4.0f0)
-                                      :fill-rgba #x1E222DFF
-                                      :border-rgba #x7AA2F7FF
-                                      :border-w 2.0f0)
-              (frame-buffer-emit-foreign-surface fbuf-sap off-ops
-                                                 (surface-entry-id entry)
-                                                 x y w h))))))
+              (let ((base (* slot-i 4))
+                    (x (+ gap (* (float slot-i 1.0f0) (+ tile-w gap)))))
+                (setf (aref rects (+ base 0)) x
+                      (aref rects (+ base 1)) gap
+                      (aref rects (+ base 2)) tile-w
+                      (aref rects (+ base 3)) tile-h)
+                (frame-buffer-emit-rect fbuf-sap off-ops
+                                        (- x 2.0f0) (- gap 2.0f0)
+                                        (+ tile-w 4.0f0) (+ tile-h 4.0f0)
+                                        :fill-rgba #x1A1F2CFF
+                                        :border-rgba #x64B5F6FF
+                                        :border-w 2.0f0)
+                (incf slot-i)))))
+        ;; Pass 2: emit foreign Wayland surfaces on layer_surfaces
+        (setf slot-i 0)
+        (dotimes (i n)
+          (let ((entry (the surface-entry (svref surfaces i))))
+            (when (surface-entry-active-p entry)
+              (let* ((base (* slot-i 4))
+                     (x (aref rects (+ base 0)))
+                     (y (aref rects (+ base 1)))
+                     (w (aref rects (+ base 2)))
+                     (h (aref rects (+ base 3))))
+                (frame-buffer-emit-foreign-surface fbuf-sap off-ops
+                                                   (surface-entry-id entry)
+                                                   x y w h)
+                (incf slot-i)))))))
+    ;; Pass 3: emit native Lisp overlay on layer_overlay (always above foreign windows)
+    (when has-ov
+      (frame-buffer-emit-textured-quad fbuf-sap off-ops ov-tex
+                                       (aref ov-rect 0) (aref ov-rect 1)
+                                       (aref ov-rect 2) (aref ov-rect 3)))
     t))
 
 ;;; ---------------------------------------------------------------------------
@@ -108,6 +138,35 @@ and writes flat draw ops directly to FBUF-SAP with zero GC-heap consing."
 ;;; Event Processing & Zero-Cons Arena Frame Tick
 ;;; ---------------------------------------------------------------------------
 
+(defun %find-surface-entry (engine sid)
+  (dotimes (i (engine-surface-count engine))
+    (let ((entry (the surface-entry (svref (engine-surfaces engine) i))))
+      (when (= (surface-entry-id entry) sid)
+        (return-from %find-surface-entry entry))))
+  nil)
+
+(defun %reconfigure-tiled-surfaces (engine)
+  "Send tiled geometry hints to active foreign Wayland surfaces."
+  (let* ((backend (engine-backend engine))
+         (out-w (engine-output-width engine))
+         (out-h (engine-output-height engine))
+         (ov-tex (engine-overlay-texture engine))
+         (ov-h (if (/= ov-tex +hal-handle-null+)
+                   (truncate (aref (engine-overlay-rect engine) 3))
+                   0))
+         (work-h (max 120 (- out-h ov-h (if (> ov-h 0) 8 0))))
+         (active (engine-list-active-surfaces engine))
+         (n (length active)))
+    (when (> n 0)
+      (let* ((gap 12)
+             (tile-w (max 64 (truncate (- out-w (* gap (1+ n))) n)))
+             (tile-h (max 64 (- work-h (* 2 gap)))))
+        (dolist (entry active)
+          (setf (surface-entry-width entry) tile-w
+                (surface-entry-height entry) tile-h)
+          (backend-configure-surface backend (surface-entry-id entry)
+                                     tile-w tile-h 1))))))
+
 (defun %register-surface (engine sid w h app-id title)
   (let ((idx (engine-surface-count engine)))
     (when (< idx +max-managed-surfaces+)
@@ -118,7 +177,8 @@ and writes flat draw ops directly to FBUF-SAP with zero GC-heap consing."
               (surface-entry-active-p entry) t
               (surface-entry-app-id entry) app-id
               (surface-entry-title entry) title)
-        (incf (engine-surface-count engine))))))
+        (incf (engine-surface-count engine))
+        (%reconfigure-tiled-surfaces engine)))))
 
 (defun %handle-hal-event (engine ev-sap strings-sap)
   (declare (type tier1-engine engine)
@@ -148,6 +208,24 @@ and writes flat draw ops directly to FBUF-SAP with zero GC-heap consing."
                               (event-surface-map-init-h ev-sap)
                               app-id
                               title))))
+      ((= kind +hal-ev-surface-meta+)
+       (sb-vm:without-arena
+         (let ((entry (%find-surface-entry engine (event-target ev-sap))))
+           (when entry
+             (let ((app-id (ring-decode-utf8 strings-sap
+                                             (event-surface-meta-app-id-off ev-sap)
+                                             (event-surface-meta-app-id-len ev-sap)))
+                   (title (ring-decode-utf8 strings-sap
+                                            (event-surface-meta-title-off ev-sap)
+                                            (event-surface-meta-title-len ev-sap))))
+               (when (> (length app-id) 0) (setf (surface-entry-app-id entry) app-id))
+               (when (> (length title) 0) (setf (surface-entry-title entry) title)))))))
+      ((= kind +hal-ev-surface-unmap+)
+       (sb-vm:without-arena
+         (let ((entry (%find-surface-entry engine (event-target ev-sap))))
+           (when entry
+             (setf (surface-entry-active-p entry) nil)
+             (%reconfigure-tiled-surfaces engine)))))
       ((= kind +hal-ev-emergency-reset+)
        (setf (engine-emergency-triggered-p engine) t)
        (reset-guarded-hook (engine-layout-hook engine)))

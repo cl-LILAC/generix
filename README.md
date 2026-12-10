@@ -21,16 +21,18 @@ A Symbolics Genera-inspired, deeply dynamic desktop environment built from the g
 - **Linux Display/Input Backend:** Thin C11 shim over `wlroots` 0.20 (`wlr_scene` first; Wayland + DRM/KMS + libinput + XWayland)
 - **Development Workflow:** Nested Wayland window inside an existing Linux session, targeting SLIME first (editor-agnostic).
 
-## Building & Testing (Slice 1)
+## Building & Testing
 
 ```bash
-make test
+make test          # C11 mock Tier 0 shim + 18 SBCL unit/arena/circuit-breaker tests
+make test-wlroots  # Real wlroots 0.20 headless compositor + 2 Alacritty clients + HUD + PNG capture
 ```
 
-Compiles `build/libhal_mock.so` (C11, `-Wall -Wextra -Werror`) and runs the SBCL test suite verifying C11 ↔ SBCL ABI parity, the ring-backed UTF-8 string arena, zero GC-heap consing across 100 arena-backed frames, Tier 0 scanout GC-immunity, protocol/presentation/command discovery, and guarded-hook circuit-breaker rollback (including zero arena pointer leaks after mid-arena faults).
+- `make test` compiles `build/libhal_mock.so` (C11, `-Wall -Wextra -Werror`) and verifies C11 ↔ SBCL ABI parity, the ring-backed UTF-8 string arena, zero GC-heap consing across 100 arena-backed frames, Tier 0 scanout GC-immunity, protocol/presentation/command discovery, and guarded-hook circuit-breaker rollback (including zero arena pointer leaks after mid-arena faults).
+- `make test-wlroots` compiles `build/libhal_wlroots.so` against `wlroots-0.20` (`wlr_scene`), launches two real Alacritty Wayland clients inside a headless 1280×720 output, verifies zero GC-heap consing across 60 live `wlroots` frames, uploads the off-heap Lisp Presentation Listener HUD, and captures `build/wlroots-slice2.png`.
 
 ## Milestone 0 (Proof of Architecture)
 
 - [x] **Slice 1:** Locked C11 HAL ABI (`c/hal.h`), mock Tier 0 pthread shim (`c/hal_mock.c`), `define-protocol` / presentation / command registry, Tier 1 SBCL arena frame loop, guarded-hook circuit breaker, and automated proof tests.
-- [ ] **Slice 2:** Install `wlroots0.20` + `wayland-protocols` and build `c/hal_wlroots.c` (`libhal_wlroots.so`), runnable nested and headless.
-- [ ] **Slice 3:** Wire SBCL to `libhal_wlroots.so`, host real Wayland apps, and render the first live Lisp overlay + clickable `(list-windows)` Presentation Listener.
+- [x] **Slice 2:** Real `wlroots` 0.20 C11 shim (`c/hal_wlroots.c` → `libhal_wlroots.so`), live Wayland socket hosting real clients (Alacritty), off-heap Lisp RGBA canvas + Genera Presentation Listener HUD, and RGBA screenshot readback (`hal_capture_rgba`).
+- [ ] **Slice 3:** Interactive nested session entrypoint (`make run-nested`), pointer hit-testing + clickable `(list-windows)` presentations, hover highlight on real Wayland surfaces, and live SLIME/REPL hook-redefinition workflow.

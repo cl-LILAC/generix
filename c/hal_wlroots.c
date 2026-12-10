@@ -1,0 +1,1478 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "hal.h"
+
+#include <drm_fourcc.h>
+#include <errno.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/eventfd.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <wayland-server-core.h>
+#include <xkbcommon/xkbcommon.h>
+
+#include <wlr/backend.h>
+#include <wlr/backend/headless.h>
+#include <wlr/interfaces/wlr_buffer.h>
+#include <wlr/render/allocator.h>
+#include <wlr/render/wlr_renderer.h>
+#include <wlr/render/wlr_texture.h>
+#include <wlr/types/wlr_compositor.h>
+#include <wlr/types/wlr_data_device.h>
+#include <wlr/types/wlr_input_device.h>
+#include <wlr/types/wlr_keyboard.h>
+#include <wlr/types/wlr_output.h>
+#include <wlr/types/wlr_output_layout.h>
+#include <wlr/types/wlr_scene.h>
+#include <wlr/types/wlr_seat.h>
+#include <wlr/types/wlr_subcompositor.h>
+#include <wlr/types/wlr_xdg_shell.h>
+#include <wlr/util/edges.h>
+#include <wlr/util/log.h>
+
+#define MAX_OUTPUTS  16u
+#define MAX_SURFACES 256u
+#define MAX_TEXTURES 128u
+#define MAX_CTRL_Q   256u
+
+/* --------------------------------------------------------------------------
+ * Custom CPU-backed wlr_buffer for Lisp-uploaded textures (ARGB8888)
+ * -------------------------------------------------------------------------- */
+struct hal_wlr_buffer {
+    struct wlr_buffer base;
+    uint8_t          *data;
+    size_t            stride;
+    uint32_t          format;
+};
+
+static void hal_buf_destroy(struct wlr_buffer *wlr_buf) {
+    struct hal_wlr_buffer *buf = wl_container_of(wlr_buf, buf, base);
+    free(buf->data);
+    free(buf);
+}
+
+static bool hal_buf_begin_data_ptr_access(struct wlr_buffer *wlr_buf,
+                                          uint32_t flags,
+                                          void **data,
+                                          uint32_t *format,
+                                          size_t *stride) {
+    if (flags & WLR_BUFFER_DATA_PTR_ACCESS_WRITE) {
+        return false;
+    }
+    struct hal_wlr_buffer *buf = wl_container_of(wlr_buf, buf, base);
+    *data = buf->data;
+    *format = buf->format;
+    *stride = buf->stride;
+    return true;
+}
+
+static void hal_buf_end_data_ptr_access(struct wlr_buffer *wlr_buf) {
+    (void)wlr_buf;
+}
+
+static const struct wlr_buffer_impl hal_wlr_buffer_impl = {
+    .destroy = hal_buf_destroy,
+    .begin_data_ptr_access = hal_buf_begin_data_ptr_access,
+    .end_data_ptr_access = hal_buf_end_data_ptr_access,
+};
+
+static struct hal_wlr_buffer *hal_wlr_buffer_create_copy(const uint8_t *argb_src,
+                                                         uint32_t width,
+                                                         uint32_t height) {
+    struct hal_wlr_buffer *buf = calloc(1, sizeof(*buf));
+    if (!buf) return NULL;
+    size_t stride = (size_t)width * 4u;
+    buf->data = malloc(stride * (size_t)height);
+    if (!buf->data) {
+        free(buf);
+        return NULL;
+    }
+    memcpy(buf->data, argb_src, stride * (size_t)height);
+    buf->stride = stride;
+    buf->format = DRM_FORMAT_ARGB8888;
+    wlr_buffer_init(&buf->base, &hal_wlr_buffer_impl, (int)width, (int)height);
+    return buf;
+}
+
+/* --------------------------------------------------------------------------
+ * Control Commands (Tier 1 Lisp -> Tier 0 wl_event_loop)
+ * -------------------------------------------------------------------------- */
+typedef enum ctrl_kind {
+    CTRL_NONE = 0,
+    CTRL_SURFACE_CONFIGURE,
+    CTRL_SURFACE_FOCUS,
+    CTRL_SURFACE_CLOSE,
+    CTRL_TEXTURE_REFRESH,
+    CTRL_FRAME_COMMIT,
+    CTRL_CAPTURE_REQUEST,
+    CTRL_STOP
+} ctrl_kind_t;
+
+typedef struct ctrl_msg {
+    ctrl_kind_t  kind;
+    hal_handle_t handle;
+    uint32_t     a, b, c;
+} ctrl_msg_t;
+
+/* --------------------------------------------------------------------------
+ * Tracked Slots (Outputs, Foreign Surfaces, Textures, Keyboards)
+ * -------------------------------------------------------------------------- */
+struct hal_output_slot {
+    bool                     in_use;
+    uint32_t                 gen;
+    hal_handle_t             handle;
+    struct hal_ctx          *ctx;
+    struct wlr_output       *wlr_output;
+    struct wlr_scene_output *scene_output;
+    struct wl_listener       frame;
+    struct wl_listener       request_state;
+    struct wl_listener       destroy;
+    uint64_t                 frame_seq;
+};
+
+struct hal_surface_slot {
+    bool                     in_use;
+    bool                     mapped;
+    uint32_t                 gen;
+    hal_handle_t             handle;
+    struct hal_ctx          *ctx;
+    struct wlr_xdg_toplevel *toplevel;
+    struct wlr_scene_tree   *scene_tree;
+    struct wl_listener       map;
+    struct wl_listener       unmap;
+    struct wl_listener       commit;
+    struct wl_listener       destroy;
+    struct wl_listener       set_title;
+    struct wl_listener       set_app_id;
+    struct wl_listener       request_maximize;
+    struct wl_listener       request_fullscreen;
+};
+
+struct hal_texture_slot {
+    bool                   in_use;
+    uint32_t               gen;
+    hal_handle_t           handle;
+    uint32_t               width;
+    uint32_t               height;
+    uint8_t               *argb_pixels; /* Protected by tex_lock */
+    struct hal_wlr_buffer *wlr_buf;     /* Owned by Tier 0 thread */
+    bool                   dirty;
+};
+
+struct hal_keyboard {
+    struct hal_ctx      *ctx;
+    struct wlr_keyboard *wlr_keyboard;
+    struct wl_listener   modifiers;
+    struct wl_listener   key;
+    struct wl_listener   destroy;
+};
+
+struct hal_ctx {
+    hal_config_t     cfg;
+    hal_event_ring_t ring;
+    hal_frame_swap_t swap;
+
+    int              wake_fd;    /* Tier 0 -> Lisp event wakeup */
+    int              ctrl_fd;    /* Lisp -> Tier 0 control wakeup */
+
+    pthread_t        wlr_thread;
+    _Atomic bool     running;
+    bool             thread_started;
+
+    /* Startup sync */
+    pthread_mutex_t  init_lock;
+    pthread_cond_t   init_cond;
+    bool             init_done;
+    int              init_rc;
+    char             display_name[64];
+
+    /* Control queue */
+    pthread_mutex_t  ctrl_lock;
+    ctrl_msg_t       ctrl_q[MAX_CTRL_Q];
+    uint32_t         ctrl_head;
+    uint32_t         ctrl_tail;
+
+    /* Texture pixel upload lock */
+    pthread_mutex_t  tex_lock;
+
+    /* Frame capture handshake */
+    pthread_mutex_t  cap_lock;
+    pthread_cond_t   cap_cond;
+    bool             cap_pending;
+    bool             cap_done;
+    int              cap_rc;
+    uint8_t         *cap_dst;
+    uint32_t         cap_max_bytes;
+    uint32_t         cap_w;
+    uint32_t         cap_h;
+
+    /* Emergency chord */
+    _Atomic uint32_t emergency_mods;
+    _Atomic uint32_t emergency_keycode;
+
+    /* Tier 0 wlroots objects (touched ONLY on wlr_thread) */
+    struct wl_display           *wl_display;
+    struct wl_event_loop        *wl_event_loop;
+    struct wlr_backend          *backend;
+    struct wlr_renderer         *renderer;
+    struct wlr_allocator        *allocator;
+    struct wlr_scene            *scene;
+    struct wlr_output_layout    *output_layout;
+    struct wlr_scene_output_layout *scene_layout;
+    struct wlr_xdg_shell        *xdg_shell;
+    struct wlr_seat             *seat;
+
+    /* Layered scene trees: bg_rect < layer_bg < layer_surfaces < layer_overlay */
+    struct wlr_scene_rect       *bg_rect;
+    struct wlr_scene_tree       *layer_bg;
+    struct wlr_scene_tree       *layer_surfaces;
+    struct wlr_scene_tree       *layer_overlay;
+
+    struct wl_listener           new_output;
+    struct wl_listener           new_xdg_toplevel;
+    struct wl_listener           new_input;
+    struct wl_event_source      *ctrl_source;
+    struct wl_event_source      *headless_timer;
+
+    struct hal_output_slot       outputs[MAX_OUTPUTS];
+    struct hal_surface_slot      surfaces[MAX_SURFACES];
+    struct hal_texture_slot      textures[MAX_TEXTURES];
+    hal_handle_t                 primary_seat;
+    uint64_t                     last_applied_commit;
+};
+
+/* --------------------------------------------------------------------------
+ * Utilities
+ * -------------------------------------------------------------------------- */
+static uint64_t monotonic_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static hal_handle_t make_handle(uint32_t gen, uint32_t idx) {
+    return (((uint64_t)gen) << 32) | (uint64_t)(idx + 1u);
+}
+
+static uint32_t handle_index(hal_handle_t h) {
+    uint32_t idx1 = (uint32_t)(h & 0xFFFFFFFFu);
+    return idx1 > 0 ? (idx1 - 1u) : UINT32_MAX;
+}
+
+static uint32_t handle_gen(hal_handle_t h) {
+    return (uint32_t)(h >> 32);
+}
+
+static void rgba_u32_to_float4(uint32_t rgba, float out[4]) {
+    out[0] = (float)((rgba >> 24) & 0xFFu) / 255.0f;
+    out[1] = (float)((rgba >> 16) & 0xFFu) / 255.0f;
+    out[2] = (float)((rgba >>  8) & 0xFFu) / 255.0f;
+    out[3] = (float)((rgba >>  0) & 0xFFu) / 255.0f;
+}
+
+static void notify_lisp(hal_ctx_t *ctx) {
+    uint64_t one = 1;
+    ssize_t r = write(ctx->wake_fd, &one, sizeof(one));
+    (void)r;
+}
+
+static void ring_push_string(hal_event_ring_t *ring, const char *s,
+                             uint32_t *out_off, uint32_t *out_len) {
+    if (!s || s[0] == '\0') {
+        *out_off = 0;
+        *out_len = 0;
+        return;
+    }
+    size_t len = strlen(s);
+    if (len > HAL_STRING_ARENA_SIZE - 1u) {
+        len = HAL_STRING_ARENA_SIZE - 1u;
+    }
+    uint32_t pos = atomic_load_explicit(&ring->str_write_pos, memory_order_relaxed);
+    if (pos + (uint32_t)len + 1u > HAL_STRING_ARENA_SIZE) {
+        pos = 0;
+    }
+    memcpy(&ring->strings[pos], s, len);
+    ring->strings[pos + len] = '\0';
+    atomic_store_explicit(&ring->str_write_pos, pos + (uint32_t)len + 1u, memory_order_release);
+    *out_off = pos;
+    *out_len = (uint32_t)len;
+}
+
+static bool ring_push_event(hal_ctx_t *ctx, const hal_event_t *ev) {
+    hal_event_ring_t *ring = &ctx->ring;
+    uint32_t w = atomic_load_explicit(&ring->write_idx, memory_order_relaxed);
+    uint32_t r = atomic_load_explicit(&ring->read_idx, memory_order_acquire);
+    if ((w - r) >= HAL_EVENT_RING_CAPACITY) {
+        atomic_fetch_add_explicit(&ring->dropped_events, 1, memory_order_relaxed);
+        return false;
+    }
+    ring->events[w & HAL_EVENT_RING_MASK] = *ev;
+    atomic_store_explicit(&ring->write_idx, w + 1u, memory_order_release);
+    notify_lisp(ctx);
+    return true;
+}
+
+static void push_ctrl(hal_ctx_t *ctx, ctrl_msg_t msg) {
+    pthread_mutex_lock(&ctx->ctrl_lock);
+    uint32_t next = (ctx->ctrl_head + 1u) % MAX_CTRL_Q;
+    if (next != ctx->ctrl_tail) {
+        ctx->ctrl_q[ctx->ctrl_head] = msg;
+        ctx->ctrl_head = next;
+    }
+    pthread_mutex_unlock(&ctx->ctrl_lock);
+    uint64_t one = 1;
+    ssize_t r = write(ctx->ctrl_fd, &one, sizeof(one));
+    (void)r;
+}
+
+static struct hal_surface_slot *find_surface(hal_ctx_t *ctx, hal_handle_t h) {
+    uint32_t idx = handle_index(h);
+    if (idx >= MAX_SURFACES) return NULL;
+    struct hal_surface_slot *slot = &ctx->surfaces[idx];
+    if (!slot->in_use || slot->gen != handle_gen(h)) return NULL;
+    return slot;
+}
+
+static struct hal_texture_slot *find_texture(hal_ctx_t *ctx, hal_handle_t h) {
+    uint32_t idx = handle_index(h);
+    if (idx >= MAX_TEXTURES) return NULL;
+    struct hal_texture_slot *slot = &ctx->textures[idx];
+    if (!slot->in_use || slot->gen != handle_gen(h)) return NULL;
+    return slot;
+}
+
+/* --------------------------------------------------------------------------
+ * Scene Application: Translate Lisp's hal_frame_buffer_t -> wlr_scene
+ * -------------------------------------------------------------------------- */
+static void clear_scene_tree_children(struct wlr_scene_tree *tree) {
+    struct wlr_scene_node *node, *tmp;
+    wl_list_for_each_safe(node, tmp, &tree->children, link) {
+        wlr_scene_node_destroy(node);
+    }
+}
+
+static void refresh_dirty_textures_on_wlr_thread(hal_ctx_t *ctx) {
+    pthread_mutex_lock(&ctx->tex_lock);
+    for (uint32_t i = 0; i < MAX_TEXTURES; i++) {
+        struct hal_texture_slot *slot = &ctx->textures[i];
+        if (slot->in_use && slot->dirty && slot->argb_pixels) {
+            struct hal_wlr_buffer *nb =
+                hal_wlr_buffer_create_copy(slot->argb_pixels, slot->width, slot->height);
+            if (nb) {
+                if (slot->wlr_buf) {
+                    wlr_buffer_drop(&slot->wlr_buf->base);
+                }
+                slot->wlr_buf = nb;
+                slot->dirty = false;
+            }
+        }
+    }
+    pthread_mutex_unlock(&ctx->tex_lock);
+}
+
+static void apply_frame_packet(hal_ctx_t *ctx, bool force) {
+    refresh_dirty_textures_on_wlr_thread(ctx);
+
+    uint64_t commits = atomic_load_explicit(&ctx->swap.commit_count, memory_order_acquire);
+    if (!force && commits == ctx->last_applied_commit) {
+        return;
+    }
+    ctx->last_applied_commit = commits;
+
+    uint32_t active = atomic_load_explicit(&ctx->swap.active_idx, memory_order_acquire);
+    const hal_frame_buffer_t *fb = &ctx->swap.buffers[active & 1u];
+
+    clear_scene_tree_children(ctx->layer_bg);
+    clear_scene_tree_children(ctx->layer_overlay);
+
+    /* Track which foreign surfaces were explicitly placed this frame */
+    bool surface_placed[MAX_SURFACES];
+    memset(surface_placed, 0, sizeof(surface_placed));
+
+    bool seen_foreign = false;
+    uint32_t count = fb->op_count;
+    if (count > HAL_MAX_DRAW_OPS) count = HAL_MAX_DRAW_OPS;
+
+    for (uint32_t i = 0; i < count; i++) {
+        const hal_draw_op_t *op = &fb->ops[i];
+        struct wlr_scene_tree *target_layer = seen_foreign ? ctx->layer_overlay : ctx->layer_bg;
+
+        switch (op->kind) {
+        case HAL_OP_CLEAR: {
+            float c[4];
+            rgba_u32_to_float4(op->color_rgba, c);
+            wlr_scene_rect_set_color(ctx->bg_rect, c);
+            break;
+        }
+        case HAL_OP_RECT: {
+            int x = (int)op->x, y = (int)op->y;
+            int w = (int)op->w, h = (int)op->h;
+            if (w <= 0 || h <= 0) break;
+
+            if ((op->color_rgba & 0xFFu) > 0u) {
+                float fill[4];
+                rgba_u32_to_float4(op->color_rgba, fill);
+                struct wlr_scene_rect *r = wlr_scene_rect_create(target_layer, w, h, fill);
+                if (r) wlr_scene_node_set_position(&r->node, x, y);
+            }
+            int bw = (int)op->u0;
+            if (bw > 0 && (op->border_rgba & 0xFFu) > 0u) {
+                float bc[4];
+                rgba_u32_to_float4(op->border_rgba, bc);
+                struct wlr_scene_rect *top = wlr_scene_rect_create(target_layer, w, bw, bc);
+                if (top) wlr_scene_node_set_position(&top->node, x, y);
+                struct wlr_scene_rect *bot = wlr_scene_rect_create(target_layer, w, bw, bc);
+                if (bot) wlr_scene_node_set_position(&bot->node, x, y + h - bw);
+                struct wlr_scene_rect *lft = wlr_scene_rect_create(target_layer, bw, h, bc);
+                if (lft) wlr_scene_node_set_position(&lft->node, x, y);
+                struct wlr_scene_rect *rgt = wlr_scene_rect_create(target_layer, bw, h, bc);
+                if (rgt) wlr_scene_node_set_position(&rgt->node, x + w - bw, y);
+            }
+            break;
+        }
+        case HAL_OP_FOREIGN_SURFACE: {
+            seen_foreign = true;
+            struct hal_surface_slot *slot = find_surface(ctx, op->handle);
+            if (slot && slot->mapped && slot->scene_tree) {
+                uint32_t idx = handle_index(op->handle);
+                surface_placed[idx] = true;
+                wlr_scene_node_set_enabled(&slot->scene_tree->node, true);
+                wlr_scene_node_set_position(&slot->scene_tree->node, (int)op->x, (int)op->y);
+                wlr_scene_node_raise_to_top(&slot->scene_tree->node);
+            }
+            break;
+        }
+        case HAL_OP_TEXTURED_QUAD: {
+            struct hal_texture_slot *ts = find_texture(ctx, op->handle);
+            if (ts && ts->wlr_buf) {
+                struct wlr_scene_buffer *sb =
+                    wlr_scene_buffer_create(target_layer, &ts->wlr_buf->base);
+                if (sb) {
+                    wlr_scene_node_set_position(&sb->node, (int)op->x, (int)op->y);
+                    int dw = (int)op->w, dh = (int)op->h;
+                    if (dw > 0 && dh > 0) {
+                        wlr_scene_buffer_set_dest_size(sb, dw, dh);
+                    }
+                }
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
+
+    /* Hide mapped surfaces not included in the current Lisp frame packet */
+    for (uint32_t i = 0; i < MAX_SURFACES; i++) {
+        struct hal_surface_slot *slot = &ctx->surfaces[i];
+        if (slot->in_use && slot->scene_tree && !surface_placed[i]) {
+            wlr_scene_node_set_enabled(&slot->scene_tree->node, false);
+        }
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * Output Render + Optional Pixel Readback (Screenshot Capture)
+ * -------------------------------------------------------------------------- */
+static void render_output_slot(struct hal_output_slot *oslot) {
+    hal_ctx_t *ctx = oslot->ctx;
+    apply_frame_packet(ctx, false);
+
+    struct wlr_output *out = oslot->wlr_output;
+    struct wlr_scene_output *sout = oslot->scene_output;
+
+    bool want_capture = false;
+    pthread_mutex_lock(&ctx->cap_lock);
+    want_capture = ctx->cap_pending;
+    pthread_mutex_unlock(&ctx->cap_lock);
+
+    if (want_capture) {
+        struct wlr_output_state state;
+        wlr_output_state_init(&state);
+        if (wlr_scene_output_build_state(sout, &state, NULL) && state.buffer) {
+            int bw = state.buffer->width;
+            int bh = state.buffer->height;
+            uint32_t needed = (uint32_t)bw * (uint32_t)bh * 4u;
+            int rc = -1;
+
+            pthread_mutex_lock(&ctx->cap_lock);
+            if (ctx->cap_dst && ctx->cap_max_bytes >= needed) {
+                struct wlr_texture *tex = wlr_texture_from_buffer(ctx->renderer, state.buffer);
+                if (tex) {
+                    uint8_t *tmp = malloc(needed);
+                    if (tmp) {
+                        struct wlr_texture_read_pixels_options opts = {
+                            .data = tmp,
+                            .format = DRM_FORMAT_ARGB8888,
+                            .stride = (uint32_t)bw * 4u,
+                            .dst_x = 0,
+                            .dst_y = 0,
+                        };
+                        if (wlr_texture_read_pixels(tex, &opts)) {
+                            /* Convert little-endian ARGB8888 (B,G,R,A bytes) -> R,G,B,A */
+                            for (uint32_t p = 0; p < needed; p += 4u) {
+                                ctx->cap_dst[p + 0] = tmp[p + 2];
+                                ctx->cap_dst[p + 1] = tmp[p + 1];
+                                ctx->cap_dst[p + 2] = tmp[p + 0];
+                                ctx->cap_dst[p + 3] = tmp[p + 3];
+                            }
+                            ctx->cap_w = (uint32_t)bw;
+                            ctx->cap_h = (uint32_t)bh;
+                            rc = 0;
+                        }
+                        free(tmp);
+                    }
+                    wlr_texture_destroy(tex);
+                }
+            }
+            ctx->cap_rc = rc;
+            ctx->cap_pending = false;
+            ctx->cap_done = true;
+            pthread_cond_broadcast(&ctx->cap_cond);
+            pthread_mutex_unlock(&ctx->cap_lock);
+
+            wlr_output_commit_state(out, &state);
+        } else {
+            pthread_mutex_lock(&ctx->cap_lock);
+            ctx->cap_rc = -1;
+            ctx->cap_pending = false;
+            ctx->cap_done = true;
+            pthread_cond_broadcast(&ctx->cap_cond);
+            pthread_mutex_unlock(&ctx->cap_lock);
+        }
+        wlr_output_state_finish(&state);
+    } else {
+        wlr_scene_output_commit(sout, NULL);
+    }
+
+    struct timespec now_ts;
+    clock_gettime(CLOCK_MONOTONIC, &now_ts);
+    wlr_scene_output_send_frame_done(sout, &now_ts);
+
+    atomic_fetch_add_explicit(&ctx->swap.scanout_count, 1, memory_order_release);
+
+    uint64_t now = monotonic_ns();
+    uint32_t hz = ctx->cfg.refresh_hz ? ctx->cfg.refresh_hz : 60u;
+    oslot->frame_seq++;
+
+    hal_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = HAL_EV_FRAME_TICK;
+    ev.time_ns = now;
+    ev.target = oslot->handle;
+    ev.u.frame.frame_seq = oslot->frame_seq;
+    ev.u.frame.present_time_ns = now;
+    ev.u.frame.next_deadline_ns = now + (1000000000ULL / (uint64_t)hz);
+    ring_push_event(ctx, &ev);
+}
+
+static void on_output_frame(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct hal_output_slot *oslot = wl_container_of(listener, oslot, frame);
+    render_output_slot(oslot);
+}
+
+static void on_output_request_state(struct wl_listener *listener, void *data) {
+    struct hal_output_slot *oslot = wl_container_of(listener, oslot, request_state);
+    const struct wlr_output_event_request_state *event = data;
+    wlr_output_commit_state(oslot->wlr_output, event->state);
+    if (oslot->ctx->bg_rect) {
+        wlr_scene_rect_set_size(oslot->ctx->bg_rect,
+                                oslot->wlr_output->width,
+                                oslot->wlr_output->height);
+    }
+}
+
+static void on_output_destroy(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct hal_output_slot *oslot = wl_container_of(listener, oslot, destroy);
+    wl_list_remove(&oslot->frame.link);
+    wl_list_remove(&oslot->request_state.link);
+    wl_list_remove(&oslot->destroy.link);
+    oslot->in_use = false;
+}
+
+static void on_new_output(struct wl_listener *listener, void *data) {
+    hal_ctx_t *ctx = wl_container_of(listener, ctx, new_output);
+    struct wlr_output *wlr_output = data;
+
+    if (!wlr_output_init_render(wlr_output, ctx->allocator, ctx->renderer)) {
+        return;
+    }
+
+    struct wlr_output_state state;
+    wlr_output_state_init(&state);
+    wlr_output_state_set_enabled(&state, true);
+    struct wlr_output_mode *mode = wlr_output_preferred_mode(wlr_output);
+    if (mode != NULL) {
+        wlr_output_state_set_mode(&state, mode);
+    } else if (ctx->cfg.init_width > 0 && ctx->cfg.init_height > 0) {
+        wlr_output_state_set_custom_mode(&state,
+                                         (int32_t)ctx->cfg.init_width,
+                                         (int32_t)ctx->cfg.init_height,
+                                         (int32_t)((ctx->cfg.refresh_hz ? ctx->cfg.refresh_hz : 60u) * 1000u));
+    }
+    wlr_output_commit_state(wlr_output, &state);
+    wlr_output_state_finish(&state);
+
+    struct hal_output_slot *oslot = NULL;
+    uint32_t slot_idx = 0;
+    for (uint32_t i = 0; i < MAX_OUTPUTS; i++) {
+        if (!ctx->outputs[i].in_use) {
+            oslot = &ctx->outputs[i];
+            slot_idx = i;
+            break;
+        }
+    }
+    if (!oslot) return;
+
+    oslot->in_use = true;
+    oslot->gen++;
+    oslot->handle = make_handle(oslot->gen, slot_idx);
+    oslot->ctx = ctx;
+    oslot->wlr_output = wlr_output;
+    oslot->frame_seq = 0;
+
+    struct wlr_output_layout_output *l_out = wlr_output_layout_add_auto(ctx->output_layout, wlr_output);
+    oslot->scene_output = wlr_scene_output_create(ctx->scene, wlr_output);
+    wlr_scene_output_layout_add_output(ctx->scene_layout, l_out, oslot->scene_output);
+
+    if (ctx->bg_rect) {
+        wlr_scene_rect_set_size(ctx->bg_rect, wlr_output->width, wlr_output->height);
+    }
+
+    oslot->frame.notify = on_output_frame;
+    wl_signal_add(&wlr_output->events.frame, &oslot->frame);
+    oslot->request_state.notify = on_output_request_state;
+    wl_signal_add(&wlr_output->events.request_state, &oslot->request_state);
+    oslot->destroy.notify = on_output_destroy;
+    wl_signal_add(&wlr_output->events.destroy, &oslot->destroy);
+
+    hal_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = HAL_EV_OUTPUT_ADDED;
+    ev.time_ns = monotonic_ns();
+    ev.target = oslot->handle;
+    ev.u.output.x = 0;
+    ev.u.output.y = 0;
+    ev.u.output.width = (uint32_t)wlr_output->width;
+    ev.u.output.height = (uint32_t)wlr_output->height;
+    ev.u.output.refresh_mhz = wlr_output->refresh > 0 ? (uint32_t)wlr_output->refresh : (ctx->cfg.refresh_hz * 1000u);
+    ev.u.output.scale_fp = (uint32_t)(wlr_output->scale * 65536.0f);
+    ring_push_event(ctx, &ev);
+}
+
+/* --------------------------------------------------------------------------
+ * XDG Toplevel Foreign Surface Listeners
+ * -------------------------------------------------------------------------- */
+static void on_surface_map(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct hal_surface_slot *slot = wl_container_of(listener, slot, map);
+    hal_ctx_t *ctx = slot->ctx;
+    slot->mapped = true;
+
+    uint32_t app_off = 0, app_len = 0, title_off = 0, title_len = 0;
+    ring_push_string(&ctx->ring, slot->toplevel->app_id, &app_off, &app_len);
+    ring_push_string(&ctx->ring, slot->toplevel->title, &title_off, &title_len);
+
+    struct wlr_box geo = slot->toplevel->base->geometry;
+
+    hal_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = HAL_EV_SURFACE_MAP;
+    ev.time_ns = monotonic_ns();
+    ev.target = slot->handle;
+    ev.u.surface_map.parent = HAL_HANDLE_NULL;
+    ev.u.surface_map.kind = HAL_SURFACE_TOPLEVEL;
+    ev.u.surface_map.init_w = geo.width > 0 ? (uint32_t)geo.width : (uint32_t)slot->toplevel->base->surface->current.width;
+    ev.u.surface_map.init_h = geo.height > 0 ? (uint32_t)geo.height : (uint32_t)slot->toplevel->base->surface->current.height;
+    ev.u.surface_map.app_id_off = app_off;
+    ev.u.surface_map.app_id_len = app_len;
+    ev.u.surface_map.title_off = title_off;
+    ev.u.surface_map.title_len = title_len;
+    ring_push_event(ctx, &ev);
+}
+
+static void on_surface_unmap(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct hal_surface_slot *slot = wl_container_of(listener, slot, unmap);
+    slot->mapped = false;
+    if (slot->scene_tree) {
+        wlr_scene_node_set_enabled(&slot->scene_tree->node, false);
+    }
+    hal_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = HAL_EV_SURFACE_UNMAP;
+    ev.time_ns = monotonic_ns();
+    ev.target = slot->handle;
+    ring_push_event(slot->ctx, &ev);
+}
+
+static void on_surface_commit(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct hal_surface_slot *slot = wl_container_of(listener, slot, commit);
+    if (slot->toplevel->base->initial_commit) {
+        wlr_xdg_toplevel_set_size(slot->toplevel, 0, 0);
+        return;
+    }
+    if (slot->mapped) {
+        hal_event_t ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.kind = HAL_EV_SURFACE_COMMIT;
+        ev.time_ns = monotonic_ns();
+        ev.target = slot->handle;
+        ev.u.surface_commit.buf_w = (uint32_t)slot->toplevel->base->surface->current.width;
+        ev.u.surface_commit.buf_h = (uint32_t)slot->toplevel->base->surface->current.height;
+        ring_push_event(slot->ctx, &ev);
+    }
+}
+
+static void on_surface_meta_change(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct hal_surface_slot *slot = NULL;
+    /* Handle both set_title and set_app_id via listener check */
+    /* We use separate callbacks below for clarity */
+    (void)listener; (void)slot;
+}
+
+static void emit_surface_meta(struct hal_surface_slot *slot) {
+    hal_ctx_t *ctx = slot->ctx;
+    uint32_t app_off = 0, app_len = 0, title_off = 0, title_len = 0;
+    ring_push_string(&ctx->ring, slot->toplevel->app_id, &app_off, &app_len);
+    ring_push_string(&ctx->ring, slot->toplevel->title, &title_off, &title_len);
+    hal_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = HAL_EV_SURFACE_META;
+    ev.time_ns = monotonic_ns();
+    ev.target = slot->handle;
+    ev.u.surface_meta.title_off = title_off;
+    ev.u.surface_meta.title_len = title_len;
+    ev.u.surface_meta.app_id_off = app_off;
+    ev.u.surface_meta.app_id_len = app_len;
+    ring_push_event(ctx, &ev);
+}
+
+static void on_surface_set_title(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct hal_surface_slot *slot = wl_container_of(listener, slot, set_title);
+    emit_surface_meta(slot);
+}
+
+static void on_surface_set_app_id(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct hal_surface_slot *slot = wl_container_of(listener, slot, set_app_id);
+    emit_surface_meta(slot);
+}
+
+static void on_surface_req_maximize(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct hal_surface_slot *slot = wl_container_of(listener, slot, request_maximize);
+    if (slot->toplevel->base->initialized) {
+        wlr_xdg_surface_schedule_configure(slot->toplevel->base);
+    }
+}
+
+static void on_surface_req_fullscreen(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct hal_surface_slot *slot = wl_container_of(listener, slot, request_fullscreen);
+    if (slot->toplevel->base->initialized) {
+        wlr_xdg_surface_schedule_configure(slot->toplevel->base);
+    }
+}
+
+static void on_surface_destroy(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct hal_surface_slot *slot = wl_container_of(listener, slot, destroy);
+    wl_list_remove(&slot->map.link);
+    wl_list_remove(&slot->unmap.link);
+    wl_list_remove(&slot->commit.link);
+    wl_list_remove(&slot->destroy.link);
+    wl_list_remove(&slot->set_title.link);
+    wl_list_remove(&slot->set_app_id.link);
+    wl_list_remove(&slot->request_maximize.link);
+    wl_list_remove(&slot->request_fullscreen.link);
+    slot->mapped = false;
+    slot->in_use = false;
+    slot->toplevel = NULL;
+    slot->scene_tree = NULL;
+}
+
+static void on_new_xdg_toplevel(struct wl_listener *listener, void *data) {
+    hal_ctx_t *ctx = wl_container_of(listener, ctx, new_xdg_toplevel);
+    struct wlr_xdg_toplevel *toplevel = data;
+
+    struct hal_surface_slot *slot = NULL;
+    uint32_t idx = 0;
+    for (uint32_t i = 0; i < MAX_SURFACES; i++) {
+        if (!ctx->surfaces[i].in_use) {
+            slot = &ctx->surfaces[i];
+            idx = i;
+            break;
+        }
+    }
+    if (!slot) return;
+
+    slot->in_use = true;
+    slot->mapped = false;
+    slot->gen++;
+    slot->handle = make_handle(slot->gen, idx);
+    slot->ctx = ctx;
+    slot->toplevel = toplevel;
+    slot->scene_tree = wlr_scene_xdg_surface_create(ctx->layer_surfaces, toplevel->base);
+    if (slot->scene_tree) {
+        wlr_scene_node_set_enabled(&slot->scene_tree->node, false);
+    }
+
+    slot->map.notify = on_surface_map;
+    wl_signal_add(&toplevel->base->surface->events.map, &slot->map);
+    slot->unmap.notify = on_surface_unmap;
+    wl_signal_add(&toplevel->base->surface->events.unmap, &slot->unmap);
+    slot->commit.notify = on_surface_commit;
+    wl_signal_add(&toplevel->base->surface->events.commit, &slot->commit);
+    slot->destroy.notify = on_surface_destroy;
+    wl_signal_add(&toplevel->events.destroy, &slot->destroy);
+    slot->set_title.notify = on_surface_set_title;
+    wl_signal_add(&toplevel->events.set_title, &slot->set_title);
+    slot->set_app_id.notify = on_surface_set_app_id;
+    wl_signal_add(&toplevel->events.set_app_id, &slot->set_app_id);
+    slot->request_maximize.notify = on_surface_req_maximize;
+    wl_signal_add(&toplevel->events.request_maximize, &slot->request_maximize);
+    slot->request_fullscreen.notify = on_surface_req_fullscreen;
+    wl_signal_add(&toplevel->events.request_fullscreen, &slot->request_fullscreen);
+}
+
+/* --------------------------------------------------------------------------
+ * Input Listeners (Keyboard)
+ * -------------------------------------------------------------------------- */
+static void on_keyboard_modifiers(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct hal_keyboard *kb = wl_container_of(listener, kb, modifiers);
+    wlr_seat_set_keyboard(kb->ctx->seat, kb->wlr_keyboard);
+    wlr_seat_keyboard_notify_modifiers(kb->ctx->seat, &kb->wlr_keyboard->modifiers);
+}
+
+static void on_keyboard_key(struct wl_listener *listener, void *data) {
+    struct hal_keyboard *kb = wl_container_of(listener, kb, key);
+    struct wlr_keyboard_key_event *kev = data;
+    hal_ctx_t *ctx = kb->ctx;
+
+    uint32_t mods = wlr_keyboard_get_modifiers(kb->wlr_keyboard);
+    uint32_t keycode = kev->keycode + 8u;
+    const xkb_keysym_t *syms = NULL;
+    int nsyms = xkb_state_key_get_syms(kb->wlr_keyboard->xkb_state, keycode, &syms);
+    uint32_t keysym = (nsyms > 0 && syms) ? (uint32_t)syms[0] : 0u;
+    uint32_t state = (kev->state == WL_KEYBOARD_KEY_STATE_PRESSED) ? HAL_KEY_PRESSED : HAL_KEY_RELEASED;
+
+    hal_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.time_ns = monotonic_ns();
+    ev.target = ctx->primary_seat;
+
+    uint32_t em_code = atomic_load_explicit(&ctx->emergency_keycode, memory_order_relaxed);
+    uint32_t em_mods = atomic_load_explicit(&ctx->emergency_mods, memory_order_relaxed);
+    if (state == HAL_KEY_PRESSED && em_code != 0u && kev->keycode == em_code && mods == em_mods) {
+        ev.kind = HAL_EV_EMERGENCY_RESET;
+    } else {
+        ev.kind = HAL_EV_KEY;
+        ev.u.key.keycode = kev->keycode;
+        ev.u.key.keysym = keysym;
+        ev.u.key.modifiers = mods;
+        ev.u.key.state = state;
+    }
+    ring_push_event(ctx, &ev);
+
+    wlr_seat_set_keyboard(ctx->seat, kb->wlr_keyboard);
+    wlr_seat_keyboard_notify_key(ctx->seat, kev->time_msec, kev->keycode, kev->state);
+}
+
+static void on_keyboard_destroy(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct hal_keyboard *kb = wl_container_of(listener, kb, destroy);
+    wl_list_remove(&kb->modifiers.link);
+    wl_list_remove(&kb->key.link);
+    wl_list_remove(&kb->destroy.link);
+    free(kb);
+}
+
+static void on_new_input(struct wl_listener *listener, void *data) {
+    hal_ctx_t *ctx = wl_container_of(listener, ctx, new_input);
+    struct wlr_input_device *device = data;
+    if (device->type == WLR_INPUT_DEVICE_KEYBOARD) {
+        struct wlr_keyboard *wlr_kb = wlr_keyboard_from_input_device(device);
+        struct hal_keyboard *kb = calloc(1, sizeof(*kb));
+        if (!kb) return;
+        kb->ctx = ctx;
+        kb->wlr_keyboard = wlr_kb;
+
+        struct xkb_context *xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+        struct xkb_keymap *keymap = xkb_keymap_new_from_names(xkb_ctx, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS);
+        wlr_keyboard_set_keymap(wlr_kb, keymap);
+        xkb_keymap_unref(keymap);
+        xkb_context_unref(xkb_ctx);
+        wlr_keyboard_set_repeat_info(wlr_kb, 25, 600);
+
+        kb->modifiers.notify = on_keyboard_modifiers;
+        wl_signal_add(&wlr_kb->events.modifiers, &kb->modifiers);
+        kb->key.notify = on_keyboard_key;
+        wl_signal_add(&wlr_kb->events.key, &kb->key);
+        kb->destroy.notify = on_keyboard_destroy;
+        wl_signal_add(&device->events.destroy, &kb->destroy);
+
+        wlr_seat_set_keyboard(ctx->seat, wlr_kb);
+        wlr_seat_set_capabilities(ctx->seat, WL_SEAT_CAPABILITY_KEYBOARD | WL_SEAT_CAPABILITY_POINTER);
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * Control Queue & Headless Frame Timer on wl_event_loop
+ * -------------------------------------------------------------------------- */
+static int on_ctrl_readable(int fd, uint32_t mask, void *data) {
+    (void)mask;
+    hal_ctx_t *ctx = data;
+    uint64_t val = 0;
+    ssize_t n = read(fd, &val, sizeof(val));
+    (void)n;
+
+    for (;;) {
+        ctrl_msg_t msg = {0};
+        bool have = false;
+        pthread_mutex_lock(&ctx->ctrl_lock);
+        if (ctx->ctrl_tail != ctx->ctrl_head) {
+            msg = ctx->ctrl_q[ctx->ctrl_tail];
+            ctx->ctrl_tail = (ctx->ctrl_tail + 1u) % MAX_CTRL_Q;
+            have = true;
+        }
+        pthread_mutex_unlock(&ctx->ctrl_lock);
+        if (!have) break;
+
+        switch (msg.kind) {
+        case CTRL_SURFACE_CONFIGURE: {
+            struct hal_surface_slot *slot = find_surface(ctx, msg.handle);
+            if (slot && slot->toplevel && slot->toplevel->base->initialized) {
+                wlr_xdg_toplevel_set_size(slot->toplevel, (int32_t)msg.a, (int32_t)msg.b);
+                wlr_xdg_toplevel_set_tiled(slot->toplevel,
+                    WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT);
+                wlr_xdg_toplevel_set_activated(slot->toplevel, (msg.c & 1u) != 0u);
+            }
+            break;
+        }
+        case CTRL_SURFACE_FOCUS: {
+            struct hal_surface_slot *slot = find_surface(ctx, msg.handle);
+            if (slot && slot->toplevel && slot->mapped) {
+                wlr_xdg_toplevel_set_activated(slot->toplevel, true);
+                struct wlr_keyboard *kb = wlr_seat_get_keyboard(ctx->seat);
+                if (kb) {
+                    wlr_seat_keyboard_notify_enter(ctx->seat, slot->toplevel->base->surface,
+                                                   kb->keycodes, kb->num_keycodes, &kb->modifiers);
+                }
+            }
+            break;
+        }
+        case CTRL_SURFACE_CLOSE: {
+            struct hal_surface_slot *slot = find_surface(ctx, msg.handle);
+            if (slot && slot->toplevel) {
+                wlr_xdg_toplevel_send_close(slot->toplevel);
+            }
+            break;
+        }
+        case CTRL_TEXTURE_REFRESH:
+            apply_frame_packet(ctx, true);
+            break;
+        case CTRL_FRAME_COMMIT:
+            apply_frame_packet(ctx, false);
+            for (uint32_t i = 0; i < MAX_OUTPUTS; i++) {
+                if (ctx->outputs[i].in_use) {
+                    if (ctx->cfg.headless_p) {
+                        render_output_slot(&ctx->outputs[i]);
+                    } else {
+                        wlr_output_schedule_frame(ctx->outputs[i].wlr_output);
+                    }
+                }
+            }
+            break;
+        case CTRL_CAPTURE_REQUEST:
+            for (uint32_t i = 0; i < MAX_OUTPUTS; i++) {
+                if (ctx->outputs[i].in_use) {
+                    render_output_slot(&ctx->outputs[i]);
+                    break;
+                }
+            }
+            break;
+        case CTRL_STOP:
+            wl_display_terminate(ctx->wl_display);
+            break;
+        default:
+            break;
+        }
+    }
+    return 0;
+}
+
+static int on_headless_timer(void *data) {
+    hal_ctx_t *ctx = data;
+    for (uint32_t i = 0; i < MAX_OUTPUTS; i++) {
+        if (ctx->outputs[i].in_use) {
+            render_output_slot(&ctx->outputs[i]);
+        }
+    }
+    uint32_t hz = ctx->cfg.refresh_hz ? ctx->cfg.refresh_hz : 60u;
+    int ms = (int)(1000u / hz);
+    if (ms < 1) ms = 1;
+    wl_event_source_timer_update(ctx->headless_timer, ms);
+    return 0;
+}
+
+/* --------------------------------------------------------------------------
+ * Tier 0 wlroots Main Thread
+ * -------------------------------------------------------------------------- */
+static void signal_init(hal_ctx_t *ctx, int rc) {
+    pthread_mutex_lock(&ctx->init_lock);
+    ctx->init_rc = rc;
+    ctx->init_done = true;
+    pthread_cond_broadcast(&ctx->init_cond);
+    pthread_mutex_unlock(&ctx->init_lock);
+}
+
+static void *wlr_thread_main(void *arg) {
+    hal_ctx_t *ctx = arg;
+    wlr_log_init(WLR_ERROR, NULL);
+
+    ctx->wl_display = wl_display_create();
+    if (!ctx->wl_display) {
+        signal_init(ctx, -1);
+        return NULL;
+    }
+    ctx->wl_event_loop = wl_display_get_event_loop(ctx->wl_display);
+
+    if (ctx->cfg.headless_p) {
+        ctx->backend = wlr_headless_backend_create(ctx->wl_event_loop);
+    } else {
+        ctx->backend = wlr_backend_autocreate(ctx->wl_event_loop, NULL);
+    }
+    if (!ctx->backend) {
+        wl_display_destroy(ctx->wl_display);
+        signal_init(ctx, -2);
+        return NULL;
+    }
+
+    ctx->renderer = wlr_renderer_autocreate(ctx->backend);
+    if (!ctx->renderer) {
+        wlr_backend_destroy(ctx->backend);
+        wl_display_destroy(ctx->wl_display);
+        signal_init(ctx, -3);
+        return NULL;
+    }
+    wlr_renderer_init_wl_display(ctx->renderer, ctx->wl_display);
+
+    ctx->allocator = wlr_allocator_autocreate(ctx->backend, ctx->renderer);
+    if (!ctx->allocator) {
+        wlr_renderer_destroy(ctx->renderer);
+        wlr_backend_destroy(ctx->backend);
+        wl_display_destroy(ctx->wl_display);
+        signal_init(ctx, -4);
+        return NULL;
+    }
+
+    wlr_compositor_create(ctx->wl_display, 6, ctx->renderer);
+    wlr_subcompositor_create(ctx->wl_display);
+    wlr_data_device_manager_create(ctx->wl_display);
+
+    ctx->output_layout = wlr_output_layout_create(ctx->wl_display);
+    ctx->scene = wlr_scene_create();
+    ctx->scene_layout = wlr_scene_attach_output_layout(ctx->scene, ctx->output_layout);
+
+    float init_bg[4] = {0.08f, 0.09f, 0.12f, 1.0f};
+    ctx->bg_rect = wlr_scene_rect_create(&ctx->scene->tree,
+                                         (int)ctx->cfg.init_width,
+                                         (int)ctx->cfg.init_height,
+                                         init_bg);
+    ctx->layer_bg = wlr_scene_tree_create(&ctx->scene->tree);
+    ctx->layer_surfaces = wlr_scene_tree_create(&ctx->scene->tree);
+    ctx->layer_overlay = wlr_scene_tree_create(&ctx->scene->tree);
+
+    ctx->xdg_shell = wlr_xdg_shell_create(ctx->wl_display, 3);
+    ctx->new_xdg_toplevel.notify = on_new_xdg_toplevel;
+    wl_signal_add(&ctx->xdg_shell->events.new_toplevel, &ctx->new_xdg_toplevel);
+
+    ctx->seat = wlr_seat_create(ctx->wl_display, "seat0");
+    ctx->new_input.notify = on_new_input;
+    wl_signal_add(&ctx->backend->events.new_input, &ctx->new_input);
+
+    ctx->new_output.notify = on_new_output;
+    wl_signal_add(&ctx->backend->events.new_output, &ctx->new_output);
+
+    const char *socket = wl_display_add_socket_auto(ctx->wl_display);
+    if (!socket) {
+        signal_init(ctx, -5);
+        return NULL;
+    }
+    snprintf(ctx->display_name, sizeof(ctx->display_name), "%s", socket);
+
+    if (!wlr_backend_start(ctx->backend)) {
+        signal_init(ctx, -6);
+        return NULL;
+    }
+
+    if (ctx->cfg.headless_p) {
+        wlr_headless_add_output(ctx->backend, ctx->cfg.init_width, ctx->cfg.init_height);
+        ctx->headless_timer = wl_event_loop_add_timer(ctx->wl_event_loop, on_headless_timer, ctx);
+        wl_event_source_timer_update(ctx->headless_timer, 16);
+    }
+
+    ctx->ctrl_source = wl_event_loop_add_fd(ctx->wl_event_loop, ctx->ctrl_fd,
+                                            WL_EVENT_READABLE, on_ctrl_readable, ctx);
+
+    signal_init(ctx, 0);
+    wl_display_run(ctx->wl_display);
+
+    if (ctx->headless_timer) wl_event_source_remove(ctx->headless_timer);
+    if (ctx->ctrl_source) wl_event_source_remove(ctx->ctrl_source);
+
+    wl_list_remove(&ctx->new_output.link);
+    wl_list_remove(&ctx->new_xdg_toplevel.link);
+    wl_list_remove(&ctx->new_input.link);
+
+    wl_display_destroy_clients(ctx->wl_display);
+    for (uint32_t i = 0; i < MAX_TEXTURES; i++) {
+        if (ctx->textures[i].wlr_buf) {
+            wlr_buffer_drop(&ctx->textures[i].wlr_buf->base);
+            ctx->textures[i].wlr_buf = NULL;
+        }
+    }
+    wlr_scene_node_destroy(&ctx->scene->tree.node);
+    wlr_allocator_destroy(ctx->allocator);
+    wlr_renderer_destroy(ctx->renderer);
+    wlr_backend_destroy(ctx->backend);
+    wl_display_destroy(ctx->wl_display);
+    (void)on_surface_meta_change;
+    return NULL;
+}
+
+/* --------------------------------------------------------------------------
+ * Public C11 HAL ABI Entrypoints (matching c/hal.h)
+ * -------------------------------------------------------------------------- */
+uint32_t hal_abi_check(uint32_t *out_event_size,
+                       uint32_t *out_op_size,
+                       uint32_t *out_ring_off_write,
+                       uint32_t *out_ring_off_read,
+                       uint32_t *out_ring_off_events,
+                       uint32_t *out_ring_off_strings,
+                       uint32_t *out_swap_off_active,
+                       uint32_t *out_swap_off_buf0,
+                       uint32_t *out_swap_buf_stride,
+                       uint32_t *out_fbuf_off_ops) {
+    if (out_event_size)       *out_event_size       = (uint32_t)sizeof(hal_event_t);
+    if (out_op_size)          *out_op_size          = (uint32_t)sizeof(hal_draw_op_t);
+    if (out_ring_off_write)   *out_ring_off_write   = (uint32_t)offsetof(hal_event_ring_t, write_idx);
+    if (out_ring_off_read)    *out_ring_off_read    = (uint32_t)offsetof(hal_event_ring_t, read_idx);
+    if (out_ring_off_events)  *out_ring_off_events  = (uint32_t)offsetof(hal_event_ring_t, events);
+    if (out_ring_off_strings) *out_ring_off_strings = (uint32_t)offsetof(hal_event_ring_t, strings);
+    if (out_swap_off_active)  *out_swap_off_active  = (uint32_t)offsetof(hal_frame_swap_t, active_idx);
+    if (out_swap_off_buf0)    *out_swap_off_buf0    = (uint32_t)offsetof(hal_frame_swap_t, buffers);
+    if (out_swap_buf_stride)  *out_swap_buf_stride  = (uint32_t)sizeof(hal_frame_buffer_t);
+    if (out_fbuf_off_ops)     *out_fbuf_off_ops     = (uint32_t)offsetof(hal_frame_buffer_t, ops);
+    return HAL_ABI_VERSION;
+}
+
+hal_ctx_t *hal_create(const hal_config_t *cfg) {
+    hal_ctx_t *ctx = NULL;
+    if (posix_memalign((void **)&ctx, 64, sizeof(hal_ctx_t)) != 0 || !ctx) {
+        return NULL;
+    }
+    memset(ctx, 0, sizeof(hal_ctx_t));
+
+    if (cfg) {
+        ctx->cfg = *cfg;
+    } else {
+        ctx->cfg.headless_p = 1;
+        ctx->cfg.init_width = 1280;
+        ctx->cfg.init_height = 720;
+        ctx->cfg.refresh_hz = 60;
+    }
+    if (ctx->cfg.init_width == 0)  ctx->cfg.init_width = 1280;
+    if (ctx->cfg.init_height == 0) ctx->cfg.init_height = 720;
+    if (ctx->cfg.refresh_hz == 0)  ctx->cfg.refresh_hz = 60;
+
+    ctx->ring.magic = HAL_MAGIC;
+    ctx->ring.abi_version = HAL_ABI_VERSION;
+    ctx->ring.capacity = HAL_EVENT_RING_CAPACITY;
+    ctx->ring.string_arena_size = HAL_STRING_ARENA_SIZE;
+
+    ctx->swap.magic = HAL_MAGIC;
+    ctx->swap.abi_version = HAL_ABI_VERSION;
+
+    ctx->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ctx->ctrl_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (ctx->wake_fd < 0 || ctx->ctrl_fd < 0) {
+        if (ctx->wake_fd >= 0) close(ctx->wake_fd);
+        if (ctx->ctrl_fd >= 0) close(ctx->ctrl_fd);
+        free(ctx);
+        return NULL;
+    }
+
+    pthread_mutex_init(&ctx->init_lock, NULL);
+    pthread_cond_init(&ctx->init_cond, NULL);
+    pthread_mutex_init(&ctx->ctrl_lock, NULL);
+    pthread_mutex_init(&ctx->tex_lock, NULL);
+    pthread_mutex_init(&ctx->cap_lock, NULL);
+    pthread_cond_init(&ctx->cap_cond, NULL);
+
+    ctx->primary_seat = make_handle(1, 0);
+    return ctx;
+}
+
+void hal_destroy(hal_ctx_t *ctx) {
+    if (!ctx) return;
+    hal_stop(ctx);
+    pthread_mutex_lock(&ctx->tex_lock);
+    for (uint32_t i = 0; i < MAX_TEXTURES; i++) {
+        free(ctx->textures[i].argb_pixels);
+        ctx->textures[i].argb_pixels = NULL;
+    }
+    pthread_mutex_unlock(&ctx->tex_lock);
+
+    pthread_cond_destroy(&ctx->cap_cond);
+    pthread_mutex_destroy(&ctx->cap_lock);
+    pthread_mutex_destroy(&ctx->tex_lock);
+    pthread_mutex_destroy(&ctx->ctrl_lock);
+    pthread_cond_destroy(&ctx->init_cond);
+    pthread_mutex_destroy(&ctx->init_lock);
+    if (ctx->wake_fd >= 0) close(ctx->wake_fd);
+    if (ctx->ctrl_fd >= 0) close(ctx->ctrl_fd);
+    free(ctx);
+}
+
+int hal_start(hal_ctx_t *ctx) {
+    if (!ctx) return -1;
+    if (atomic_exchange(&ctx->running, true)) return 0;
+
+    ctx->init_done = false;
+    ctx->init_rc = -1;
+    if (pthread_create(&ctx->wlr_thread, NULL, wlr_thread_main, ctx) != 0) {
+        atomic_store(&ctx->running, false);
+        return -1;
+    }
+    ctx->thread_started = true;
+
+    pthread_mutex_lock(&ctx->init_lock);
+    while (!ctx->init_done) {
+        pthread_cond_wait(&ctx->init_cond, &ctx->init_lock);
+    }
+    int rc = ctx->init_rc;
+    pthread_mutex_unlock(&ctx->init_lock);
+
+    if (rc != 0) {
+        pthread_join(ctx->wlr_thread, NULL);
+        ctx->thread_started = false;
+        atomic_store(&ctx->running, false);
+    }
+    return rc;
+}
+
+void hal_stop(hal_ctx_t *ctx) {
+    if (!ctx) return;
+    if (!atomic_exchange(&ctx->running, false)) return;
+    if (ctx->thread_started) {
+        ctrl_msg_t msg = { .kind = CTRL_STOP };
+        push_ctrl(ctx, msg);
+        pthread_join(ctx->wlr_thread, NULL);
+        ctx->thread_started = false;
+    }
+}
+
+int hal_wait_events(hal_ctx_t *ctx, int timeout_ms) {
+    if (!ctx) return -1;
+    uint32_t w = atomic_load_explicit(&ctx->ring.write_idx, memory_order_acquire);
+    uint32_t r = atomic_load_explicit(&ctx->ring.read_idx, memory_order_relaxed);
+    if (w != r) return 1;
+
+    struct pollfd pfd = { .fd = ctx->wake_fd, .events = POLLIN, .revents = 0 };
+    int rc = poll(&pfd, 1, timeout_ms);
+    if (rc > 0) {
+        uint64_t val = 0;
+        ssize_t n = read(ctx->wake_fd, &val, sizeof(val));
+        (void)n;
+        return 1;
+    }
+    return rc;
+}
+
+hal_event_ring_t *hal_get_event_ring(hal_ctx_t *ctx) {
+    return ctx ? &ctx->ring : NULL;
+}
+
+hal_frame_swap_t *hal_get_frame_swap(hal_ctx_t *ctx) {
+    return ctx ? &ctx->swap : NULL;
+}
+
+hal_frame_buffer_t *hal_begin_frame(hal_ctx_t *ctx, hal_handle_t output_id) {
+    if (!ctx) return NULL;
+    uint32_t active = atomic_load_explicit(&ctx->swap.active_idx, memory_order_acquire);
+    uint32_t back = (active ^ 1u) & 1u;
+    hal_frame_buffer_t *buf = &ctx->swap.buffers[back];
+    buf->output_id = output_id;
+    buf->op_count = 0;
+    buf->glyph_count = 0;
+    return buf;
+}
+
+void hal_commit_frame(hal_ctx_t *ctx, hal_frame_buffer_t *buf) {
+    if (!ctx || !buf) return;
+    uint32_t idx = (buf == &ctx->swap.buffers[1]) ? 1u : 0u;
+    atomic_store_explicit(&ctx->swap.active_idx, idx, memory_order_release);
+    atomic_fetch_add_explicit(&ctx->swap.commit_count, 1, memory_order_release);
+    ctrl_msg_t msg = { .kind = CTRL_FRAME_COMMIT };
+    push_ctrl(ctx, msg);
+}
+
+void hal_surface_configure(hal_ctx_t *ctx, hal_handle_t surface_id,
+                           uint32_t width, uint32_t height, uint32_t state_flags) {
+    if (!ctx) return;
+    ctrl_msg_t msg = {
+        .kind = CTRL_SURFACE_CONFIGURE,
+        .handle = surface_id,
+        .a = width,
+        .b = height,
+        .c = state_flags,
+    };
+    push_ctrl(ctx, msg);
+}
+
+void hal_surface_focus(hal_ctx_t *ctx, hal_handle_t seat_id, hal_handle_t surface_id) {
+    (void)seat_id;
+    if (!ctx) return;
+    ctrl_msg_t msg = { .kind = CTRL_SURFACE_FOCUS, .handle = surface_id };
+    push_ctrl(ctx, msg);
+}
+
+void hal_surface_close(hal_ctx_t *ctx, hal_handle_t surface_id) {
+    if (!ctx) return;
+    ctrl_msg_t msg = { .kind = CTRL_SURFACE_CLOSE, .handle = surface_id };
+    push_ctrl(ctx, msg);
+}
+
+void hal_cursor_set_shape(hal_ctx_t *ctx, hal_handle_t seat_id, uint32_t shape) {
+    (void)ctx; (void)seat_id; (void)shape;
+}
+
+hal_handle_t hal_texture_create(hal_ctx_t *ctx, uint32_t width, uint32_t height, uint32_t format) {
+    (void)format;
+    if (!ctx || width == 0 || height == 0) return HAL_HANDLE_NULL;
+    pthread_mutex_lock(&ctx->tex_lock);
+    hal_handle_t h = HAL_HANDLE_NULL;
+    for (uint32_t i = 0; i < MAX_TEXTURES; i++) {
+        if (!ctx->textures[i].in_use) {
+            struct hal_texture_slot *s = &ctx->textures[i];
+            s->argb_pixels = calloc((size_t)width * (size_t)height, 4u);
+            if (!s->argb_pixels) break;
+            s->in_use = true;
+            s->gen++;
+            s->handle = make_handle(s->gen, i);
+            s->width = width;
+            s->height = height;
+            s->wlr_buf = NULL;
+            s->dirty = true;
+            h = s->handle;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&ctx->tex_lock);
+    return h;
+}
+
+void hal_texture_upload_region(hal_ctx_t *ctx, hal_handle_t texture_id,
+                               uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                               const void *pixels, uint32_t stride) {
+    if (!ctx || !pixels || w == 0 || h == 0) return;
+    const uint8_t *src = pixels;
+    pthread_mutex_lock(&ctx->tex_lock);
+    struct hal_texture_slot *s = find_texture(ctx, texture_id);
+    if (s && s->argb_pixels && x + w <= s->width && y + h <= s->height) {
+        for (uint32_t row = 0; row < h; row++) {
+            const uint8_t *sr = src + (size_t)row * (size_t)stride;
+            uint8_t *dr = s->argb_pixels + ((size_t)(y + row) * (size_t)s->width + (size_t)x) * 4u;
+            /* Convert RGBA8 (straight alpha) -> premultiplied little-endian ARGB8888 (B,G,R,A) */
+            for (uint32_t col = 0; col < w; col++) {
+                uint32_t r = sr[col * 4u + 0];
+                uint32_t g = sr[col * 4u + 1];
+                uint32_t b = sr[col * 4u + 2];
+                uint32_t a = sr[col * 4u + 3];
+                dr[col * 4u + 0] = (uint8_t)((b * a + 127u) / 255u);
+                dr[col * 4u + 1] = (uint8_t)((g * a + 127u) / 255u);
+                dr[col * 4u + 2] = (uint8_t)((r * a + 127u) / 255u);
+                dr[col * 4u + 3] = (uint8_t)a;
+            }
+        }
+        s->dirty = true;
+    }
+    pthread_mutex_unlock(&ctx->tex_lock);
+    ctrl_msg_t msg = { .kind = CTRL_TEXTURE_REFRESH, .handle = texture_id };
+    push_ctrl(ctx, msg);
+}
+
+void hal_texture_destroy(hal_ctx_t *ctx, hal_handle_t texture_id) {
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->tex_lock);
+    struct hal_texture_slot *s = find_texture(ctx, texture_id);
+    if (s) {
+        free(s->argb_pixels);
+        s->argb_pixels = NULL;
+        s->in_use = false;
+        s->dirty = false;
+    }
+    pthread_mutex_unlock(&ctx->tex_lock);
+}
+
+void hal_set_emergency_chord(hal_ctx_t *ctx, uint32_t modifiers, uint32_t keycode) {
+    if (!ctx) return;
+    atomic_store_explicit(&ctx->emergency_mods, modifiers, memory_order_relaxed);
+    atomic_store_explicit(&ctx->emergency_keycode, keycode, memory_order_relaxed);
+}
+
+const char *hal_get_display_name(hal_ctx_t *ctx) {
+    return ctx ? ctx->display_name : "";
+}
+
+int hal_capture_rgba(hal_ctx_t *ctx, hal_handle_t output_id,
+                     uint8_t *out_rgba, uint32_t max_bytes,
+                     uint32_t *out_width, uint32_t *out_height) {
+    (void)output_id;
+    if (!ctx || !out_rgba || !atomic_load(&ctx->running)) return -1;
+
+    pthread_mutex_lock(&ctx->cap_lock);
+    ctx->cap_dst = out_rgba;
+    ctx->cap_max_bytes = max_bytes;
+    ctx->cap_w = 0;
+    ctx->cap_h = 0;
+    ctx->cap_rc = -1;
+    ctx->cap_done = false;
+    ctx->cap_pending = true;
+    pthread_mutex_unlock(&ctx->cap_lock);
+
+    ctrl_msg_t msg = { .kind = CTRL_CAPTURE_REQUEST };
+    push_ctrl(ctx, msg);
+
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += 2;
+
+    pthread_mutex_lock(&ctx->cap_lock);
+    while (!ctx->cap_done) {
+        if (pthread_cond_timedwait(&ctx->cap_cond, &ctx->cap_lock, &deadline) == ETIMEDOUT) {
+            ctx->cap_pending = false;
+            pthread_mutex_unlock(&ctx->cap_lock);
+            return -2;
+        }
+    }
+    int rc = ctx->cap_rc;
+    if (out_width) *out_width = ctx->cap_w;
+    if (out_height) *out_height = ctx->cap_h;
+    ctx->cap_dst = NULL;
+    pthread_mutex_unlock(&ctx->cap_lock);
+    return rc;
+}

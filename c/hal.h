@@ -285,6 +285,12 @@ void         hal_texture_upload_region(hal_ctx_t *ctx, hal_handle_t texture_id,
 void         hal_texture_destroy(hal_ctx_t *ctx, hal_handle_t texture_id);
 void         hal_set_emergency_chord(hal_ctx_t *ctx, uint32_t modifiers, uint32_t keycode);
 
+/* Display socket name (e.g. "wayland-2") and RGBA frame readback for screenshots/thumbnails */
+const char  *hal_get_display_name(hal_ctx_t *ctx);
+int          hal_capture_rgba(hal_ctx_t *ctx, hal_handle_t output_id,
+                              uint8_t *out_rgba, uint32_t max_bytes,
+                              uint32_t *out_width, uint32_t *out_height);
+
 /* Mock/Test Injection Helpers (only exported by libhal_mock.so) */
 hal_handle_t hal_mock_inject_surface_map(hal_ctx_t *ctx, const char *app_id,
                                          const char *title, uint32_t w, uint32_t h);

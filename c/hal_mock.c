@@ -320,6 +320,20 @@ void hal_set_emergency_chord(hal_ctx_t *ctx, uint32_t modifiers, uint32_t keycod
     pthread_mutex_unlock(&ctx->producer_lock);
 }
 
+const char *hal_get_display_name(hal_ctx_t *ctx) {
+    (void)ctx;
+    return "mock";
+}
+
+int hal_capture_rgba(hal_ctx_t *ctx, hal_handle_t output_id,
+                     uint8_t *out_rgba, uint32_t max_bytes,
+                     uint32_t *out_width, uint32_t *out_height) {
+    (void)ctx; (void)output_id; (void)out_rgba; (void)max_bytes;
+    if (out_width) *out_width = 0;
+    if (out_height) *out_height = 0;
+    return -1;
+}
+
 hal_handle_t hal_mock_inject_surface_map(hal_ctx_t *ctx, const char *app_id,
                                          const char *title, uint32_t w, uint32_t h) {
     if (!ctx) return HAL_HANDLE_NULL;

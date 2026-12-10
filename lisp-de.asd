@@ -10,4 +10,5 @@
      (:file "protocol")
      (:file "isolation")
      (:file "hal-abi")
-     (:file "tier1")))))
+     (:file "tier1")
+     (:file "overlay")))))

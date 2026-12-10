@@ -102,6 +102,13 @@
    #:backend-begin-frame
    #:backend-commit-frame
    #:backend-configure-surface
+   #:backend-focus-surface
+   #:backend-close-surface
+   #:backend-create-texture
+   #:backend-upload-texture
+   #:backend-destroy-texture
+   #:backend-display-name
+   #:backend-capture-rgba
    #:backend-set-emergency-chord
    ;; C11 HAL adapter
    #:c-hal-backend
@@ -130,10 +137,15 @@
    #:event-surface-map-app-id-len
    #:event-surface-map-title-off
    #:event-surface-map-title-len
+   #:event-surface-meta-title-off
+   #:event-surface-meta-title-len
+   #:event-surface-meta-app-id-off
+   #:event-surface-meta-app-id-len
    #:ring-decode-utf8
    #:frame-buffer-op-count
    #:frame-buffer-emit-clear
    #:frame-buffer-emit-rect
+   #:frame-buffer-emit-textured-quad
    #:frame-buffer-emit-foreign-surface
    ;; Mock injection helpers for testing
    #:hal-mock-inject-surface-map
@@ -167,8 +179,25 @@
    #:engine-surface-count
    #:engine-surface-at
    #:engine-list-active-surfaces
+   #:engine-overlay-texture
+   #:engine-overlay-rect
    #:engine-tick
    #:default-tiled-layout))
+
+(defpackage #:lisp-de.overlay
+  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal #:lisp-de.tier1)
+  (:export
+   #:rgba-canvas
+   #:make-rgba-canvas
+   #:destroy-rgba-canvas
+   #:canvas-width
+   #:canvas-height
+   #:canvas-sap
+   #:canvas-clear
+   #:canvas-fill-rect
+   #:canvas-stroke-rect
+   #:canvas-draw-text
+   #:render-genera-hud))
 
 (defpackage #:lisp-de-user
   (:use #:cl #:lisp-de.protocol)
