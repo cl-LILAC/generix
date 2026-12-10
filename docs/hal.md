@@ -124,14 +124,18 @@ On the Lisp side, the HAL is formally described using the self-documenting proto
 
 ---
 
-## 5. Open Design Questions (To Settle Before Milestone 0 Code)
+## 5. Settled Decisions & Remaining Open Questions
 
+### Settled (Slice 1)
+- **C shim language:** Plain **C11** (`c/hal.h`, `c/hal_mock.c`) for zero friction with `wlroots` C macros/`pkg-config`. Zig remains an option later if we want to modernize the shim.
+- **Event string transport:** Ring-backed 64 KiB UTF-8 string arena inside `hal_event_ring_t` (`off` + `len` pairs on events) so Tier 0 never `malloc`s per event.
+- **Milestone 0 `wlroots` renderer:** Use `wlroots` 0.20 + `wlr_scene` behind `c/hal.h` first to get real foreign Wayland surfaces and native Lisp overlays on screen quickly, then upgrade the shim's internals to custom GLES2/Vulkan instanced shaders without changing Lisp above the HAL.
+- **Interactive REPL:** Target SLIME first while keeping core protocols editor-agnostic.
+
+### Remaining Open Questions (For Slice 2/3)
 1. **Text shaping & rasterization ownership:**
-   - *Option A:* Keep HarfBuzz + FreeType in Lisp via CFFI (writing rasterized glyphs into an off-heap static-vector and uploading sub-rects to a GPU glyph atlas via `hal-texture-upload-region`). Keeps the C shim ultra-thin and lets Lisp own all font metrics, line breaking, and presentation hit-testing cleanly. *(Leaning Option A.)*
-   - *Option B:* Put font rasterization inside the C shim. Slightly simpler CFFI, but splits layout metrics across the C/Lisp boundary.
+   - *Leaning Option A:* Keep FreeType + HarfBuzz in Lisp via FFI (writing rasterized glyphs into off-heap memory and uploading sub-rects to a GPU glyph atlas via `hal-texture-upload-region`) so Lisp owns all font metrics, line breaking, and presentation hit-testing cleanly.
 2. **Damage tracking granularity:**
-   - Start with full-output draw-list rebuilds on dirty frames (with GPU instancing, drawing a few thousand rects + glyphs takes <0.3 ms on any modern GPU), and add dirty-rect clipping later only if profiling or software-rendering on the Lisp kernel calls for it.
+   - Start with full-output draw-list rebuilds on dirty frames; add dirty-rect clipping later only if profiling or bare-metal software rendering calls for it.
 3. **Worker-image IPC transport:**
    - Length-prefixed binary frames over Unix domain sockets + `SCM_RIGHTS` `memfd` descriptors for large buffers vs. shared-memory ring buffers matching the HAL pattern.
-4. **C shim language:**
-   - Plain C11 (zero extra toolchain friction with `wlroots` headers and `pkg-config`) vs. Zig. C11 is likely simplest given `wlroots`'s C macro usage.

@@ -1,0 +1,13 @@
+(asdf:defsystem "lisp-de"
+  :description "Symbolics-inspired dynamic Common Lisp desktop environment"
+  :version "0.1.0"
+  :serial t
+  :components
+  ((:module "lisp"
+    :serial t
+    :components
+    ((:file "package")
+     (:file "protocol")
+     (:file "isolation")
+     (:file "hal-abi")
+     (:file "tier1")))))

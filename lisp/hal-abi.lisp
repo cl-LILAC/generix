@@ -1,0 +1,449 @@
+(in-package #:lisp-de.hal)
+
+;;; ---------------------------------------------------------------------------
+;;; HAL Constants (must match c/hal.h)
+;;; ---------------------------------------------------------------------------
+
+(defconstant +hal-abi-version+         1)
+(defconstant +hal-magic+               #x4C444548)
+(defconstant +hal-handle-null+         0)
+(defconstant +hal-event-ring-capacity+ 4096)
+(defconstant +hal-event-ring-mask+     4095)
+(defconstant +hal-string-arena-size+   65536)
+(defconstant +hal-event-size+          64)
+(defconstant +hal-draw-op-size+        64)
+(defconstant +hal-max-draw-ops+        4096)
+
+;; Event kinds
+(defconstant +hal-ev-none+            0)
+(defconstant +hal-ev-output-added+    1)
+(defconstant +hal-ev-output-changed+  2)
+(defconstant +hal-ev-output-removed+  3)
+(defconstant +hal-ev-frame-tick+      4)
+(defconstant +hal-ev-key+             16)
+(defconstant +hal-ev-pointer-motion+  17)
+(defconstant +hal-ev-pointer-button+  18)
+(defconstant +hal-ev-pointer-axis+    19)
+(defconstant +hal-ev-surface-map+     32)
+(defconstant +hal-ev-surface-unmap+   33)
+(defconstant +hal-ev-surface-commit+  34)
+(defconstant +hal-ev-surface-meta+    35)
+(defconstant +hal-ev-surface-request+ 36)
+(defconstant +hal-ev-emergency-reset+ 255)
+
+;; Key states
+(defconstant +hal-key-released+ 0)
+(defconstant +hal-key-pressed+  1)
+(defconstant +hal-key-repeat+   2)
+
+;; Draw op kinds
+(defconstant +hal-op-clear+           1)
+(defconstant +hal-op-push-clip+       2)
+(defconstant +hal-op-pop-clip+        3)
+(defconstant +hal-op-rect+            4)
+(defconstant +hal-op-textured-quad+   5)
+(defconstant +hal-op-glyph-run+       6)
+(defconstant +hal-op-foreign-surface+ 7)
+
+;;; ---------------------------------------------------------------------------
+;;; Formal Display Backend Protocol (Shared seam for wlroots & future kernel)
+;;; ---------------------------------------------------------------------------
+
+(define-protocol display-backend
+  "Low-level display, input, and surface compositing interface.
+Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a future Lisp kernel."
+  (:generic backend-start (backend)
+   "Initialize the backend and start its scanout/input loop.")
+  (:generic backend-stop (backend)
+   "Stop scanout/input and release native resources.")
+  (:generic backend-wait-events (backend timeout-ms)
+   "Block until events are available in the upbound ring or TIMEOUT-MS elapses.")
+  (:generic backend-drain-events (backend handler-fn)
+   "Drain pending upbound events, invoking (HANDLER-FN EVENT-SAP RING-STRINGS-SAP) without consing.")
+  (:generic backend-begin-frame (backend output-id)
+   "Acquire the writable back-buffer SAP for OUTPUT-ID.")
+  (:generic backend-commit-frame (backend frame-buf-sap)
+   "Atomically publish FRAME-BUF-SAP to Tier 0 for the next VSync scanout.")
+  (:generic backend-configure-surface (backend surface-id width height state-flags)
+   "Notify a foreign surface of its new geometry and activation flags.")
+  (:generic backend-set-emergency-chord (backend modifiers keycode)
+   "Configure the Tier 0 hardware emergency reset key chord."))
+
+;;; ---------------------------------------------------------------------------
+;;; SBCL Native FFI (sb-alien) to c/hal.h
+;;; ---------------------------------------------------------------------------
+
+(sb-alien:define-alien-type hal-config
+  (sb-alien:struct hal-config
+    (nested-p    (sb-alien:unsigned 32))
+    (headless-p  (sb-alien:unsigned 32))
+    (init-width  (sb-alien:unsigned 32))
+    (init-height (sb-alien:unsigned 32))
+    (refresh-hz  (sb-alien:unsigned 32))))
+
+(sb-alien:define-alien-routine ("hal_abi_check" %hal-abi-check)
+    (sb-alien:unsigned 32)
+  (out-event-size      (* (sb-alien:unsigned 32)))
+  (out-op-size         (* (sb-alien:unsigned 32)))
+  (out-ring-off-write  (* (sb-alien:unsigned 32)))
+  (out-ring-off-read   (* (sb-alien:unsigned 32)))
+  (out-ring-off-events (* (sb-alien:unsigned 32)))
+  (out-ring-off-strings (* (sb-alien:unsigned 32)))
+  (out-swap-off-active (* (sb-alien:unsigned 32)))
+  (out-swap-off-buf0   (* (sb-alien:unsigned 32)))
+  (out-swap-buf-stride (* (sb-alien:unsigned 32)))
+  (out-fbuf-off-ops    (* (sb-alien:unsigned 32))))
+
+(sb-alien:define-alien-routine ("hal_create" %hal-create)
+    sb-sys:system-area-pointer
+  (cfg (* hal-config)))
+
+(sb-alien:define-alien-routine ("hal_destroy" %hal-destroy)
+    sb-alien:void
+  (ctx sb-sys:system-area-pointer))
+
+(sb-alien:define-alien-routine ("hal_start" %hal-start)
+    sb-alien:int
+  (ctx sb-sys:system-area-pointer))
+
+(sb-alien:define-alien-routine ("hal_stop" %hal-stop)
+    sb-alien:void
+  (ctx sb-sys:system-area-pointer))
+
+(sb-alien:define-alien-routine ("hal_wait_events" %hal-wait-events)
+    sb-alien:int
+  (ctx sb-sys:system-area-pointer)
+  (timeout-ms sb-alien:int))
+
+(sb-alien:define-alien-routine ("hal_get_event_ring" %hal-get-event-ring)
+    sb-sys:system-area-pointer
+  (ctx sb-sys:system-area-pointer))
+
+(sb-alien:define-alien-routine ("hal_get_frame_swap" %hal-get-frame-swap)
+    sb-sys:system-area-pointer
+  (ctx sb-sys:system-area-pointer))
+
+(sb-alien:define-alien-routine ("hal_begin_frame" %hal-begin-frame)
+    sb-sys:system-area-pointer
+  (ctx sb-sys:system-area-pointer)
+  (output-id (sb-alien:unsigned 64)))
+
+(sb-alien:define-alien-routine ("hal_commit_frame" %hal-commit-frame)
+    sb-alien:void
+  (ctx sb-sys:system-area-pointer)
+  (buf sb-sys:system-area-pointer))
+
+(sb-alien:define-alien-routine ("hal_surface_configure" %hal-surface-configure)
+    sb-alien:void
+  (ctx sb-sys:system-area-pointer)
+  (surface-id (sb-alien:unsigned 64))
+  (width (sb-alien:unsigned 32))
+  (height (sb-alien:unsigned 32))
+  (state-flags (sb-alien:unsigned 32)))
+
+(sb-alien:define-alien-routine ("hal_set_emergency_chord" %hal-set-emergency-chord)
+    sb-alien:void
+  (ctx sb-sys:system-area-pointer)
+  (modifiers (sb-alien:unsigned 32))
+  (keycode (sb-alien:unsigned 32)))
+
+;; Mock helpers (present in libhal_mock.so)
+(sb-alien:define-alien-routine ("hal_mock_inject_surface_map" %hal-mock-inject-surface-map)
+    (sb-alien:unsigned 64)
+  (ctx sb-sys:system-area-pointer)
+  (app-id sb-alien:c-string)
+  (title sb-alien:c-string)
+  (w (sb-alien:unsigned 32))
+  (h (sb-alien:unsigned 32)))
+
+(sb-alien:define-alien-routine ("hal_mock_inject_key" %hal-mock-inject-key)
+    sb-alien:void
+  (ctx sb-sys:system-area-pointer)
+  (keycode (sb-alien:unsigned 32))
+  (keysym (sb-alien:unsigned 32))
+  (modifiers (sb-alien:unsigned 32))
+  (state (sb-alien:unsigned 32)))
+
+(sb-alien:define-alien-routine ("hal_mock_get_scanout_count" %hal-mock-get-scanout-count)
+    (sb-alien:unsigned 64)
+  (ctx sb-sys:system-area-pointer))
+
+(sb-alien:define-alien-routine ("hal_mock_get_last_op_count" %hal-mock-get-last-op-count)
+    (sb-alien:unsigned 32)
+  (ctx sb-sys:system-area-pointer))
+
+(defvar *loaded-hal-library* nil)
+
+(defun load-hal-library (path)
+  "Load a C11 HAL shared library (e.g. build/libhal_mock.so or build/libhal_wlroots.so)."
+  (let ((truename (namestring (truename path))))
+    (sb-alien:load-shared-object truename :dont-save t)
+    (setf *loaded-hal-library* truename)))
+
+;;; ---------------------------------------------------------------------------
+;;; Runtime-Verified Struct Offsets
+;;; ---------------------------------------------------------------------------
+
+(defstruct hal-layout
+  (abi-version     0 :type (unsigned-byte 32))
+  (event-size      0 :type (unsigned-byte 32))
+  (op-size         0 :type (unsigned-byte 32))
+  (ring-off-write  0 :type (unsigned-byte 32))
+  (ring-off-read   0 :type (unsigned-byte 32))
+  (ring-off-events 0 :type (unsigned-byte 32))
+  (ring-off-strings 0 :type (unsigned-byte 32))
+  (swap-off-active 0 :type (unsigned-byte 32))
+  (swap-off-buf0   0 :type (unsigned-byte 32))
+  (swap-buf-stride 0 :type (unsigned-byte 32))
+  (fbuf-off-ops    0 :type (unsigned-byte 32)))
+
+(defun verify-hal-abi ()
+  "Query the loaded C shim for exact ABI version and struct offsets, asserting parity."
+  (sb-alien:with-alien ((ev-sz (sb-alien:unsigned 32))
+                        (op-sz (sb-alien:unsigned 32))
+                        (r-wr  (sb-alien:unsigned 32))
+                        (r-rd  (sb-alien:unsigned 32))
+                        (r-ev  (sb-alien:unsigned 32))
+                        (r-st  (sb-alien:unsigned 32))
+                        (s-ac  (sb-alien:unsigned 32))
+                        (s-b0  (sb-alien:unsigned 32))
+                        (s-st  (sb-alien:unsigned 32))
+                        (fb-op (sb-alien:unsigned 32)))
+    (let ((ver (%hal-abi-check (sb-alien:addr ev-sz)
+                               (sb-alien:addr op-sz)
+                               (sb-alien:addr r-wr)
+                               (sb-alien:addr r-rd)
+                               (sb-alien:addr r-ev)
+                               (sb-alien:addr r-st)
+                               (sb-alien:addr s-ac)
+                               (sb-alien:addr s-b0)
+                               (sb-alien:addr s-st)
+                               (sb-alien:addr fb-op))))
+      (unless (= ver +hal-abi-version+)
+        (error "HAL ABI mismatch: C=~D Lisp=~D" ver +hal-abi-version+))
+      (unless (= ev-sz +hal-event-size+)
+        (error "hal_event_t size mismatch: C=~D Lisp=~D" ev-sz +hal-event-size+))
+      (unless (= op-sz +hal-draw-op-size+)
+        (error "hal_draw_op_t size mismatch: C=~D Lisp=~D" op-sz +hal-draw-op-size+))
+      (make-hal-layout :abi-version ver
+                       :event-size ev-sz
+                       :op-size op-sz
+                       :ring-off-write r-wr
+                       :ring-off-read r-rd
+                       :ring-off-events r-ev
+                       :ring-off-strings r-st
+                       :swap-off-active s-ac
+                       :swap-off-buf0 s-b0
+                       :swap-buf-stride s-st
+                       :fbuf-off-ops fb-op))))
+
+;;; ---------------------------------------------------------------------------
+;;; Zero-Cons Event Field Accessors (direct SAP loads matching c/hal.h)
+;;; ---------------------------------------------------------------------------
+
+(declaim (inline event-kind event-flags event-time-ns event-target
+                 event-output-width event-output-height event-output-refresh-mhz
+                 event-frame-seq
+                 event-key-keycode event-key-keysym event-key-modifiers event-key-state
+                 event-surface-map-init-w event-surface-map-init-h
+                 event-surface-map-app-id-off event-surface-map-app-id-len
+                 event-surface-map-title-off event-surface-map-title-len))
+
+(defun event-kind (sap)        (sb-sys:sap-ref-32 sap 0))
+(defun event-flags (sap)       (sb-sys:sap-ref-32 sap 4))
+(defun event-time-ns (sap)     (sb-sys:sap-ref-64 sap 8))
+(defun event-target (sap)      (sb-sys:sap-ref-64 sap 16))
+
+;; u.output at offset 24: x(24), y(28), width(32), height(36), refresh_mhz(40), scale_fp(44)
+(defun event-output-width (sap)       (sb-sys:sap-ref-32 sap 32))
+(defun event-output-height (sap)      (sb-sys:sap-ref-32 sap 36))
+(defun event-output-refresh-mhz (sap) (sb-sys:sap-ref-32 sap 40))
+
+;; u.frame at offset 24: frame_seq(24), present_time_ns(32), next_deadline_ns(40)
+(defun event-frame-seq (sap)          (sb-sys:sap-ref-64 sap 24))
+
+;; u.key at offset 24: keycode(24), keysym(28), modifiers(32), state(36)
+(defun event-key-keycode (sap)        (sb-sys:sap-ref-32 sap 24))
+(defun event-key-keysym (sap)         (sb-sys:sap-ref-32 sap 28))
+(defun event-key-modifiers (sap)      (sb-sys:sap-ref-32 sap 32))
+(defun event-key-state (sap)          (sb-sys:sap-ref-32 sap 36))
+
+;; u.surface_map at offset 24: parent(24), kind(32), init_w(36), init_h(40),
+;; app_id_off(44), app_id_len(48), title_off(52), title_len(56)
+(defun event-surface-map-init-w (sap)     (sb-sys:sap-ref-32 sap 36))
+(defun event-surface-map-init-h (sap)     (sb-sys:sap-ref-32 sap 40))
+(defun event-surface-map-app-id-off (sap) (sb-sys:sap-ref-32 sap 44))
+(defun event-surface-map-app-id-len (sap) (sb-sys:sap-ref-32 sap 48))
+(defun event-surface-map-title-off (sap)  (sb-sys:sap-ref-32 sap 52))
+(defun event-surface-map-title-len (sap)  (sb-sys:sap-ref-32 sap 56))
+
+(defun ring-decode-utf8 (strings-sap offset len)
+  "Decode a slice from the ring-backed UTF-8 string arena into a Lisp string."
+  (declare (type sb-sys:system-area-pointer strings-sap)
+           (type (unsigned-byte 32) offset len))
+  (if (or (zerop len) (> (+ offset len) +hal-string-arena-size+))
+      ""
+      (let ((octets (make-array len :element-type '(unsigned-byte 8))))
+        (dotimes (i len)
+          (setf (aref octets i) (sb-sys:sap-ref-8 strings-sap (+ offset i))))
+        (sb-ext:octets-to-string octets :external-format :utf-8))))
+
+;;; ---------------------------------------------------------------------------
+;;; Zero-Cons Draw-Op Writers (direct SAP stores into hal_frame_buffer_t)
+;;; ---------------------------------------------------------------------------
+
+(declaim (inline frame-buffer-op-count %write-draw-op
+                 frame-buffer-emit-clear frame-buffer-emit-rect
+                 frame-buffer-emit-foreign-surface))
+
+(defun frame-buffer-op-count (fbuf-sap)
+  (declare (type sb-sys:system-area-pointer fbuf-sap))
+  (sb-sys:sap-ref-32 fbuf-sap 16))
+
+(defun %write-draw-op (fbuf-sap fbuf-off-ops kind flags handle
+                       x y w h u0 v0 u1 v1 color-rgba border-rgba aux0 aux1)
+  (declare (type sb-sys:system-area-pointer fbuf-sap)
+           (type (unsigned-byte 32) fbuf-off-ops kind flags color-rgba border-rgba aux0 aux1)
+           (type (unsigned-byte 64) handle)
+           (type single-float x y w h u0 v0 u1 v1)
+           (optimize (speed 3) (safety 0)))
+  (let ((count (sb-sys:sap-ref-32 fbuf-sap 16)))
+    (when (< count +hal-max-draw-ops+)
+      (let ((off (+ fbuf-off-ops (the (unsigned-byte 32) (* count +hal-draw-op-size+)))))
+        (setf (sb-sys:sap-ref-32 fbuf-sap (+ off 0))  kind
+              (sb-sys:sap-ref-32 fbuf-sap (+ off 4))  flags
+              (sb-sys:sap-ref-64 fbuf-sap (+ off 8))  handle
+              (sb-sys:sap-ref-single fbuf-sap (+ off 16)) x
+              (sb-sys:sap-ref-single fbuf-sap (+ off 20)) y
+              (sb-sys:sap-ref-single fbuf-sap (+ off 24)) w
+              (sb-sys:sap-ref-single fbuf-sap (+ off 28)) h
+              (sb-sys:sap-ref-single fbuf-sap (+ off 32)) u0
+              (sb-sys:sap-ref-single fbuf-sap (+ off 36)) v0
+              (sb-sys:sap-ref-single fbuf-sap (+ off 40)) u1
+              (sb-sys:sap-ref-single fbuf-sap (+ off 44)) v1
+              (sb-sys:sap-ref-32 fbuf-sap (+ off 48)) color-rgba
+              (sb-sys:sap-ref-32 fbuf-sap (+ off 52)) border-rgba
+              (sb-sys:sap-ref-32 fbuf-sap (+ off 56)) aux0
+              (sb-sys:sap-ref-32 fbuf-sap (+ off 60)) aux1)
+        (setf (sb-sys:sap-ref-32 fbuf-sap 16) (1+ count))))
+    count))
+
+(defun frame-buffer-emit-clear (fbuf-sap fbuf-off-ops color-rgba)
+  (%write-draw-op fbuf-sap fbuf-off-ops +hal-op-clear+ 0 0
+                  0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                  color-rgba 0 0 0))
+
+(defun frame-buffer-emit-rect (fbuf-sap fbuf-off-ops x y w h
+                               &key (fill-rgba #x222630FF) (border-rgba #x64B5F6FF)
+                                    (border-w 2.0) (radius 0.0))
+  (%write-draw-op fbuf-sap fbuf-off-ops +hal-op-rect+ 0 0
+                  x y w h border-w radius 0.0 0.0
+                  fill-rgba border-rgba 0 0))
+
+(defun frame-buffer-emit-foreign-surface (fbuf-sap fbuf-off-ops surface-id x y w h
+                                          &key (opacity 1.0))
+  (%write-draw-op fbuf-sap fbuf-off-ops +hal-op-foreign-surface+ 0 surface-id
+                  x y w h opacity 0.0 0.0 0.0
+                  #xFFFFFFFF 0 0 0))
+
+;;; ---------------------------------------------------------------------------
+;;; C11 HAL Backend Implementation of DISPLAY-BACKEND Protocol
+;;; ---------------------------------------------------------------------------
+
+(defclass c-hal-backend ()
+  ((ctx            :initarg :ctx :reader c-hal-backend-ctx)
+   (layout         :initarg :layout :reader c-hal-backend-layout)
+   (ring-sap       :initarg :ring-sap :reader c-hal-backend-ring-sap)
+   (events-sap     :initarg :events-sap :reader c-hal-backend-events-sap)
+   (strings-sap    :initarg :strings-sap :reader c-hal-backend-strings-sap)
+   (fbuf-off-ops   :initarg :fbuf-off-ops :reader c-hal-backend-fbuf-off-ops)))
+
+(defun make-c-hal-backend (&key (nested-p nil) (headless-p t)
+                                (width 1920) (height 1080) (refresh-hz 120))
+  (let ((layout (verify-hal-abi)))
+    (sb-alien:with-alien ((cfg hal-config))
+      (setf (sb-alien:slot cfg 'nested-p)    (if nested-p 1 0)
+            (sb-alien:slot cfg 'headless-p)  (if headless-p 1 0)
+            (sb-alien:slot cfg 'init-width)  width
+            (sb-alien:slot cfg 'init-height) height
+            (sb-alien:slot cfg 'refresh-hz)  refresh-hz)
+      (let ((ctx (%hal-create (sb-alien:addr cfg))))
+        (when (sb-sys:sap= ctx (sb-sys:int-sap 0))
+          (error "hal_create returned NULL"))
+        (let* ((ring-sap (%hal-get-event-ring ctx))
+               (events-sap (sb-sys:sap+ ring-sap (hal-layout-ring-off-events layout)))
+               (strings-sap (sb-sys:sap+ ring-sap (hal-layout-ring-off-strings layout))))
+          (make-instance 'c-hal-backend
+                         :ctx ctx
+                         :layout layout
+                         :ring-sap ring-sap
+                         :events-sap events-sap
+                         :strings-sap strings-sap
+                         :fbuf-off-ops (hal-layout-fbuf-off-ops layout)))))))
+
+(defun destroy-c-hal-backend (backend)
+  (%hal-destroy (c-hal-backend-ctx backend)))
+
+(defmethod backend-start ((backend c-hal-backend))
+  (let ((rc (%hal-start (c-hal-backend-ctx backend))))
+    (unless (zerop rc)
+      (error "hal_start failed with code ~D" rc))
+    t))
+
+(defmethod backend-stop ((backend c-hal-backend))
+  (%hal-stop (c-hal-backend-ctx backend)))
+
+(defmethod backend-wait-events ((backend c-hal-backend) timeout-ms)
+  (%hal-wait-events (c-hal-backend-ctx backend) timeout-ms))
+
+(defmethod backend-drain-events ((backend c-hal-backend) handler-fn)
+  (declare (type function handler-fn)
+           (optimize (speed 3) (safety 1)))
+  (let* ((layout (c-hal-backend-layout backend))
+         (ring-sap (c-hal-backend-ring-sap backend))
+         (events-sap (c-hal-backend-events-sap backend))
+         (strings-sap (c-hal-backend-strings-sap backend))
+         (off-write (hal-layout-ring-off-write layout))
+         (off-read (hal-layout-ring-off-read layout))
+         (w (sb-sys:sap-ref-32 ring-sap off-write))
+         (r (sb-sys:sap-ref-32 ring-sap off-read))
+         (count 0))
+    (declare (type (unsigned-byte 32) off-write off-read w r)
+             (type fixnum count))
+    (sb-thread:barrier (:read))
+    (loop while (/= r w) do
+      (let* ((slot (logand r +hal-event-ring-mask+))
+             (ev-off (the (unsigned-byte 32) (* slot +hal-event-size+)))
+             (ev-sap (sb-sys:sap+ events-sap ev-off)))
+        (funcall handler-fn ev-sap strings-sap)
+        (setf r (logand (1+ r) #xFFFFFFFF))
+        (incf count)))
+    (when (> count 0)
+      (sb-thread:barrier (:write))
+      (setf (sb-sys:sap-ref-32 ring-sap off-read) r))
+    count))
+
+(defmethod backend-begin-frame ((backend c-hal-backend) output-id)
+  (%hal-begin-frame (c-hal-backend-ctx backend) output-id))
+
+(defmethod backend-commit-frame ((backend c-hal-backend) frame-buf-sap)
+  (%hal-commit-frame (c-hal-backend-ctx backend) frame-buf-sap))
+
+(defmethod backend-configure-surface ((backend c-hal-backend) surface-id width height state-flags)
+  (%hal-surface-configure (c-hal-backend-ctx backend) surface-id width height state-flags))
+
+(defmethod backend-set-emergency-chord ((backend c-hal-backend) modifiers keycode)
+  (%hal-set-emergency-chord (c-hal-backend-ctx backend) modifiers keycode))
+
+;; Mock test helpers
+(defun hal-mock-inject-surface-map (backend app-id title w h)
+  (%hal-mock-inject-surface-map (c-hal-backend-ctx backend) app-id title w h))
+
+(defun hal-mock-inject-key (backend keycode keysym modifiers state)
+  (%hal-mock-inject-key (c-hal-backend-ctx backend) keycode keysym modifiers state))
+
+(defun hal-mock-get-scanout-count (backend)
+  (%hal-mock-get-scanout-count (c-hal-backend-ctx backend)))
+
+(defun hal-mock-get-last-op-count (backend)
+  (%hal-mock-get-last-op-count (c-hal-backend-ctx backend)))

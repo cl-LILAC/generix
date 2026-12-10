@@ -17,13 +17,20 @@ A Symbolics Genera-inspired, deeply dynamic desktop environment built from the g
 
 ## Target Environment (Initial)
 
-- **Lisp:** SBCL (amd64, verified on SBCL 2.6.x)
-- **Linux Display/Input Backend:** Thin C shim over `wlroots` (Wayland + DRM/KMS + libinput + XWayland)
-- **Development Workflow:** Nested Wayland window inside an existing Linux session with live SLY/SLIME attachment.
+- **Lisp:** SBCL (amd64, verified on SBCL 2.6.10 with `sb-vm` arenas)
+- **Linux Display/Input Backend:** Thin C11 shim over `wlroots` 0.20 (`wlr_scene` first; Wayland + DRM/KMS + libinput + XWayland)
+- **Development Workflow:** Nested Wayland window inside an existing Linux session, targeting SLIME first (editor-agnostic).
+
+## Building & Testing (Slice 1)
+
+```bash
+make test
+```
+
+Compiles `build/libhal_mock.so` (C11, `-Wall -Wextra -Werror`) and runs the SBCL test suite verifying C11 ↔ SBCL ABI parity, the ring-backed UTF-8 string arena, zero GC-heap consing across 100 arena-backed frames, Tier 0 scanout GC-immunity, protocol/presentation/command discovery, and guarded-hook circuit-breaker rollback (including zero arena pointer leaks after mid-arena faults).
 
 ## Milestone 0 (Proof of Architecture)
 
-1. Thin `wlroots` C shim exposing the HAL ring-buffer/draw-list ABI, runnable nested in a window.
-2. SBCL connects to the HAL, hosts 1–2 real Linux Wayland apps (terminal + browser) at native refresh rate with zero-consing steady-state frames.
-3. One native Lisp overlay surface: a presentation-aware Listener + Object Inspector.
-4. Prove the "Symbolics moment": evaluate `(list-windows)`, hover/click live window presentations to highlight the real Wayland surfaces, invoke typed commands on them, and hot-redefine the window layout live without a single dropped frame—plus prove that injecting a broken layout method trips the circuit breaker into a recovery inspector instead of freezing the desktop.
+- [x] **Slice 1:** Locked C11 HAL ABI (`c/hal.h`), mock Tier 0 pthread shim (`c/hal_mock.c`), `define-protocol` / presentation / command registry, Tier 1 SBCL arena frame loop, guarded-hook circuit breaker, and automated proof tests.
+- [ ] **Slice 2:** Install `wlroots0.20` + `wayland-protocols` and build `c/hal_wlroots.c` (`libhal_wlroots.so`), runnable nested and headless.
+- [ ] **Slice 3:** Wire SBCL to `libhal_wlroots.so`, host real Wayland apps, and render the first live Lisp overlay + clickable `(list-windows)` Presentation Listener.

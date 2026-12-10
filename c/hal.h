@@ -1,0 +1,300 @@
+#ifndef LISP_DE_HAL_H
+#define LISP_DE_HAL_H
+
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define HAL_ABI_VERSION          1u
+#define HAL_MAGIC                0x4C444548u /* "LDEH" */
+
+#define HAL_EVENT_RING_CAPACITY  4096u       /* Must be power of 2 */
+#define HAL_EVENT_RING_MASK      (HAL_EVENT_RING_CAPACITY - 1u)
+#define HAL_STRING_ARENA_SIZE    65536u      /* Ring-backed UTF-8 pool; no per-event malloc */
+
+#define HAL_MAX_DRAW_OPS         4096u
+#define HAL_MAX_GLYPHS           16384u
+
+/* 64-bit generational opaque handle: low 32 bits = index, high 32 bits = generation */
+typedef uint64_t hal_handle_t;
+#define HAL_HANDLE_NULL          ((hal_handle_t)0)
+
+/* --------------------------------------------------------------------------
+ * Event Types (Tier 0 -> Tier 1)
+ * -------------------------------------------------------------------------- */
+typedef enum hal_event_kind {
+    HAL_EV_NONE            = 0,
+    HAL_EV_OUTPUT_ADDED    = 1,
+    HAL_EV_OUTPUT_CHANGED  = 2,
+    HAL_EV_OUTPUT_REMOVED  = 3,
+    HAL_EV_FRAME_TICK      = 4,
+
+    HAL_EV_KEY             = 16,
+    HAL_EV_POINTER_MOTION  = 17,
+    HAL_EV_POINTER_BUTTON  = 18,
+    HAL_EV_POINTER_AXIS    = 19,
+
+    HAL_EV_SURFACE_MAP     = 32,
+    HAL_EV_SURFACE_UNMAP   = 33,
+    HAL_EV_SURFACE_COMMIT  = 34,
+    HAL_EV_SURFACE_META    = 35,
+    HAL_EV_SURFACE_REQUEST = 36,
+
+    HAL_EV_EMERGENCY_RESET = 255
+} hal_event_kind_t;
+
+typedef enum hal_key_state {
+    HAL_KEY_RELEASED = 0,
+    HAL_KEY_PRESSED  = 1,
+    HAL_KEY_REPEAT   = 2
+} hal_key_state_t;
+
+typedef enum hal_surface_kind {
+    HAL_SURFACE_TOPLEVEL = 1,
+    HAL_SURFACE_POPUP    = 2
+} hal_surface_kind_t;
+
+typedef enum hal_surface_request_kind {
+    HAL_REQ_MOVE       = 1,
+    HAL_REQ_RESIZE     = 2,
+    HAL_REQ_MAXIMIZE   = 3,
+    HAL_REQ_FULLSCREEN = 4,
+    HAL_REQ_CLOSE      = 5
+} hal_surface_request_kind_t;
+
+/* Fixed 64-byte event record (single cache line, zero heap pointers) */
+typedef struct hal_event {
+    uint32_t     kind;      /* offset 0  */
+    uint32_t     flags;     /* offset 4  */
+    uint64_t     time_ns;   /* offset 8  */
+    hal_handle_t target;    /* offset 16 (output_id, seat_id, or surface_id) */
+    union {
+        struct {
+            int32_t  x;
+            int32_t  y;
+            uint32_t width;
+            uint32_t height;
+            uint32_t refresh_mhz;
+            uint32_t scale_fp;    /* 16.16 fixed-point HiDPI scale */
+        } output;
+        struct {
+            uint64_t frame_seq;
+            uint64_t present_time_ns;
+            uint64_t next_deadline_ns;
+        } frame;
+        struct {
+            uint32_t keycode;
+            uint32_t keysym;
+            uint32_t modifiers;
+            uint32_t state;
+        } key;
+        struct {
+            float dx;
+            float dy;
+            float abs_x;
+            float abs_y;
+        } pointer_motion;
+        struct {
+            uint32_t button;
+            uint32_t state;
+            uint32_t modifiers;
+        } pointer_button;
+        struct {
+            uint32_t source;
+            int32_t  discrete;
+            float    dx;
+            float    dy;
+        } pointer_axis;
+        struct {
+            hal_handle_t parent;
+            uint32_t kind;
+            uint32_t init_w;
+            uint32_t init_h;
+            uint32_t app_id_off;
+            uint32_t app_id_len;
+            uint32_t title_off;
+            uint32_t title_len;
+        } surface_map;
+        struct {
+            uint32_t buf_w;
+            uint32_t buf_h;
+            int32_t  damage_x;
+            int32_t  damage_y;
+            uint32_t damage_w;
+            uint32_t damage_h;
+        } surface_commit;
+        struct {
+            uint32_t title_off;
+            uint32_t title_len;
+            uint32_t app_id_off;
+            uint32_t app_id_len;
+            uint32_t urgent;
+        } surface_meta;
+        struct {
+            uint32_t request_kind;
+            uint32_t edges;
+        } surface_request;
+        uint8_t raw[40];
+    } u;                    /* offset 24..63 */
+} hal_event_t;
+
+_Static_assert(sizeof(hal_event_t) == 64, "hal_event_t must be exactly 64 bytes");
+_Static_assert(offsetof(hal_event_t, target) == 16, "hal_event_t.target offset must be 16");
+_Static_assert(offsetof(hal_event_t, u) == 24, "hal_event_t.u offset must be 24");
+
+/* Lock-free SPSC event ring + ring-backed UTF-8 string arena */
+typedef struct hal_event_ring {
+    uint32_t magic;
+    uint32_t abi_version;
+    uint32_t capacity;
+    uint32_t string_arena_size;
+
+    _Alignas(64) _Atomic uint32_t write_idx;       /* Written by Tier 0 */
+    _Atomic uint64_t              dropped_events;  /* Written by Tier 0 */
+    _Atomic uint32_t              str_write_pos;   /* Monotonic offset mod HAL_STRING_ARENA_SIZE */
+
+    _Alignas(64) _Atomic uint32_t read_idx;        /* Written by Tier 1 (Lisp) */
+
+    _Alignas(64) hal_event_t      events[HAL_EVENT_RING_CAPACITY];
+    _Alignas(64) uint8_t          strings[HAL_STRING_ARENA_SIZE];
+} hal_event_ring_t;
+
+/* --------------------------------------------------------------------------
+ * Draw Ops & Double-Buffered Frame Packet (Tier 1 -> Tier 0)
+ * -------------------------------------------------------------------------- */
+typedef enum hal_draw_op_kind {
+    HAL_OP_NONE            = 0,
+    HAL_OP_CLEAR           = 1,
+    HAL_OP_PUSH_CLIP       = 2,
+    HAL_OP_POP_CLIP        = 3,
+    HAL_OP_RECT            = 4,
+    HAL_OP_TEXTURED_QUAD   = 5,
+    HAL_OP_GLYPH_RUN       = 6,
+    HAL_OP_FOREIGN_SURFACE = 7
+} hal_draw_op_kind_t;
+
+/* Fixed 64-byte draw command */
+typedef struct hal_draw_op {
+    uint32_t     kind;        /* offset 0  */
+    uint32_t     flags;       /* offset 4  */
+    hal_handle_t handle;      /* offset 8  (texture_id or surface_id) */
+    float        x;           /* offset 16 */
+    float        y;           /* offset 20 */
+    float        w;           /* offset 24 */
+    float        h;           /* offset 28 */
+    float        u0;          /* offset 32 (src rect or border_w/radius) */
+    float        v0;          /* offset 36 */
+    float        u1;          /* offset 40 */
+    float        v1;          /* offset 44 */
+    uint32_t     color_rgba;  /* offset 48 (0xRRGGBBAA) */
+    uint32_t     border_rgba; /* offset 52 (0xRRGGBBAA) */
+    uint32_t     aux0;        /* offset 56 (glyph offset / extra) */
+    uint32_t     aux1;        /* offset 60 (glyph count / extra) */
+} hal_draw_op_t;
+
+_Static_assert(sizeof(hal_draw_op_t) == 64, "hal_draw_op_t must be exactly 64 bytes");
+
+typedef struct hal_glyph_instance {
+    float x, y, w, h;
+    float u0, v0, u1, v1;
+} hal_glyph_instance_t;
+
+_Static_assert(sizeof(hal_glyph_instance_t) == 32, "hal_glyph_instance_t must be 32 bytes");
+
+typedef struct hal_frame_buffer {
+    uint64_t             frame_seq;
+    hal_handle_t         output_id;
+    uint32_t             op_count;
+    uint32_t             glyph_count;
+    uint32_t             reserved0;
+    uint32_t             reserved1;
+    _Alignas(64) hal_draw_op_t        ops[HAL_MAX_DRAW_OPS];
+    _Alignas(64) hal_glyph_instance_t glyphs[HAL_MAX_GLYPHS];
+} hal_frame_buffer_t;
+
+typedef struct hal_frame_swap {
+    uint32_t         magic;
+    uint32_t         abi_version;
+    _Alignas(64) _Atomic uint32_t active_idx;    /* 0 or 1: published to Tier 0 */
+    _Atomic uint64_t              commit_count;  /* Incremented by Tier 1 */
+    _Alignas(64) _Atomic uint64_t scanout_count; /* Incremented by Tier 0 */
+    _Alignas(64) hal_frame_buffer_t buffers[2];
+} hal_frame_swap_t;
+
+/* --------------------------------------------------------------------------
+ * Configuration & Control API
+ * -------------------------------------------------------------------------- */
+typedef enum hal_cursor_shape {
+    HAL_CURSOR_DEFAULT = 0,
+    HAL_CURSOR_POINTER = 1,
+    HAL_CURSOR_TEXT    = 2,
+    HAL_CURSOR_PROBE   = 3,
+    HAL_CURSOR_RESIZE  = 4
+} hal_cursor_shape_t;
+
+typedef struct hal_config {
+    uint32_t nested_p;
+    uint32_t headless_p;
+    uint32_t init_width;
+    uint32_t init_height;
+    uint32_t refresh_hz;   /* Target tick rate for mock/headless backends */
+} hal_config_t;
+
+typedef struct hal_ctx hal_ctx_t;
+
+/* Runtime ABI verification (returns HAL_ABI_VERSION) */
+uint32_t hal_abi_check(uint32_t *out_event_size,
+                       uint32_t *out_op_size,
+                       uint32_t *out_ring_off_write,
+                       uint32_t *out_ring_off_read,
+                       uint32_t *out_ring_off_events,
+                       uint32_t *out_ring_off_strings,
+                       uint32_t *out_swap_off_active,
+                       uint32_t *out_swap_off_buf0,
+                       uint32_t *out_swap_buf_stride,
+                       uint32_t *out_fbuf_off_ops);
+
+/* Lifecycle */
+hal_ctx_t *hal_create(const hal_config_t *cfg);
+void       hal_destroy(hal_ctx_t *ctx);
+int        hal_start(hal_ctx_t *ctx);
+void       hal_stop(hal_ctx_t *ctx);
+
+/* Event & Frame Access */
+int                 hal_wait_events(hal_ctx_t *ctx, int timeout_ms);
+hal_event_ring_t   *hal_get_event_ring(hal_ctx_t *ctx);
+hal_frame_swap_t   *hal_get_frame_swap(hal_ctx_t *ctx);
+hal_frame_buffer_t *hal_begin_frame(hal_ctx_t *ctx, hal_handle_t output_id);
+void                hal_commit_frame(hal_ctx_t *ctx, hal_frame_buffer_t *buf);
+
+/* Surface, Cursor, Texture & Emergency Control */
+void         hal_surface_configure(hal_ctx_t *ctx, hal_handle_t surface_id,
+                                   uint32_t width, uint32_t height, uint32_t state_flags);
+void         hal_surface_focus(hal_ctx_t *ctx, hal_handle_t seat_id, hal_handle_t surface_id);
+void         hal_surface_close(hal_ctx_t *ctx, hal_handle_t surface_id);
+void         hal_cursor_set_shape(hal_ctx_t *ctx, hal_handle_t seat_id, uint32_t shape);
+hal_handle_t hal_texture_create(hal_ctx_t *ctx, uint32_t width, uint32_t height, uint32_t format);
+void         hal_texture_upload_region(hal_ctx_t *ctx, hal_handle_t texture_id,
+                                       uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                                       const void *pixels, uint32_t stride);
+void         hal_texture_destroy(hal_ctx_t *ctx, hal_handle_t texture_id);
+void         hal_set_emergency_chord(hal_ctx_t *ctx, uint32_t modifiers, uint32_t keycode);
+
+/* Mock/Test Injection Helpers (only exported by libhal_mock.so) */
+hal_handle_t hal_mock_inject_surface_map(hal_ctx_t *ctx, const char *app_id,
+                                         const char *title, uint32_t w, uint32_t h);
+void         hal_mock_inject_key(hal_ctx_t *ctx, uint32_t keycode, uint32_t keysym,
+                                 uint32_t modifiers, uint32_t state);
+uint64_t     hal_mock_get_scanout_count(hal_ctx_t *ctx);
+uint32_t     hal_mock_get_last_op_count(hal_ctx_t *ctx);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* LISP_DE_HAL_H */

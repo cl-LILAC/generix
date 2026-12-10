@@ -1,0 +1,175 @@
+(defpackage #:lisp-de.protocol
+  (:use #:cl)
+  (:export
+   ;; Registry descriptors
+   #:protocol-descriptor
+   #:protocol-name
+   #:protocol-documentation
+   #:protocol-operations
+   #:protocol-source-location
+   #:command-descriptor
+   #:command-name
+   #:command-documentation
+   #:command-arg-specs
+   #:command-keybinding-hint
+   #:command-function
+   #:command-source-location
+   #:presentation-type-descriptor
+   #:presentation-type-name
+   #:presentation-type-supertype
+   #:presentation-type-documentation
+   #:presentation-type-source-location
+   ;; Self-registering defining macros
+   #:define-protocol
+   #:define-command
+   #:define-presentation-type
+   ;; Base presentation types
+   #:presentation-object
+   #:desktop-window
+   #:desktop-output
+   ;; Live discovery & introspection
+   #:find-protocol
+   #:list-protocols
+   #:find-command
+   #:list-commands
+   #:find-presentation-type
+   #:list-presentation-types
+   #:presentation-subtypep
+   #:find-commands-for-type
+   #:invoke-command
+   #:protocol-compliance-report))
+
+(defpackage #:lisp-de.isolation
+  (:use #:cl)
+  (:export
+   #:guarded-hook
+   #:make-guarded-hook
+   #:guarded-hook-name
+   #:guarded-hook-active-fn
+   #:guarded-hook-fallback-fn
+   #:guarded-hook-last-good-fn
+   #:guarded-hook-fault-count
+   #:guarded-hook-tripped-p
+   #:guarded-hook-last-condition
+   #:guarded-hook-last-condition-type
+   #:guarded-hook-last-condition-message
+   #:guarded-hook-max-budget-ns
+   #:update-guarded-hook
+   #:reset-guarded-hook
+   #:invoke-guarded-hook-2
+   #:*fault-observer*))
+
+(defpackage #:lisp-de.hal
+  (:use #:cl #:lisp-de.protocol)
+  (:export
+   ;; Constants
+   #:+hal-abi-version+
+   #:+hal-magic+
+   #:+hal-handle-null+
+   #:+hal-event-ring-capacity+
+   #:+hal-event-ring-mask+
+   #:+hal-ev-none+
+   #:+hal-ev-output-added+
+   #:+hal-ev-output-changed+
+   #:+hal-ev-output-removed+
+   #:+hal-ev-frame-tick+
+   #:+hal-ev-key+
+   #:+hal-ev-pointer-motion+
+   #:+hal-ev-pointer-button+
+   #:+hal-ev-pointer-axis+
+   #:+hal-ev-surface-map+
+   #:+hal-ev-surface-unmap+
+   #:+hal-ev-surface-commit+
+   #:+hal-ev-surface-meta+
+   #:+hal-ev-surface-request+
+   #:+hal-ev-emergency-reset+
+   #:+hal-key-released+
+   #:+hal-key-pressed+
+   #:+hal-key-repeat+
+   #:+hal-op-clear+
+   #:+hal-op-push-clip+
+   #:+hal-op-pop-clip+
+   #:+hal-op-rect+
+   #:+hal-op-textured-quad+
+   #:+hal-op-glyph-run+
+   #:+hal-op-foreign-surface+
+   ;; Display backend protocol
+   #:display-backend
+   #:backend-start
+   #:backend-stop
+   #:backend-wait-events
+   #:backend-drain-events
+   #:backend-begin-frame
+   #:backend-commit-frame
+   #:backend-configure-surface
+   #:backend-set-emergency-chord
+   ;; C11 HAL adapter
+   #:c-hal-backend
+   #:load-hal-library
+   #:make-c-hal-backend
+   #:destroy-c-hal-backend
+   #:c-hal-backend-ctx
+   #:c-hal-backend-layout
+   #:verify-hal-abi
+   ;; Zero-cons event & draw-op helpers
+   #:event-kind
+   #:event-flags
+   #:event-time-ns
+   #:event-target
+   #:event-output-width
+   #:event-output-height
+   #:event-output-refresh-mhz
+   #:event-frame-seq
+   #:event-key-keycode
+   #:event-key-keysym
+   #:event-key-modifiers
+   #:event-key-state
+   #:event-surface-map-init-w
+   #:event-surface-map-init-h
+   #:event-surface-map-app-id-off
+   #:event-surface-map-app-id-len
+   #:event-surface-map-title-off
+   #:event-surface-map-title-len
+   #:ring-decode-utf8
+   #:frame-buffer-op-count
+   #:frame-buffer-emit-clear
+   #:frame-buffer-emit-rect
+   #:frame-buffer-emit-foreign-surface
+   ;; Mock injection helpers for testing
+   #:hal-mock-inject-surface-map
+   #:hal-mock-inject-key
+   #:hal-mock-get-scanout-count
+   #:hal-mock-get-last-op-count))
+
+(defpackage #:lisp-de.tier1
+  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal)
+  (:export
+   #:surface-entry
+   #:surface-entry-id
+   #:surface-entry-width
+   #:surface-entry-height
+   #:surface-entry-active-p
+   #:surface-entry-app-id
+   #:surface-entry-title
+   #:tier1-engine
+   #:make-tier1-engine
+   #:destroy-tier1-engine
+   #:engine-backend
+   #:engine-arena
+   #:engine-layout-hook
+   #:engine-frame-count
+   #:engine-last-gc-bytes
+   #:engine-last-arena-bytes
+   #:engine-emergency-triggered-p
+   #:engine-output-id
+   #:engine-output-width
+   #:engine-output-height
+   #:engine-surface-count
+   #:engine-surface-at
+   #:engine-list-active-surfaces
+   #:engine-tick
+   #:default-tiled-layout))
+
+(defpackage #:lisp-de-user
+  (:use #:cl #:lisp-de.protocol)
+  (:documentation "Curated high-level Common Lisp surface for interactive desktop users."))
