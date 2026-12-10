@@ -29,6 +29,7 @@
    (editor-win         :initarg :editor-win         :initform nil :accessor session-editor-win)
    (shell-win          :initarg :shell-win          :initform nil :accessor session-shell-win)
    (palette-win        :initarg :palette-win        :initform nil :accessor session-palette-win)
+   (settings-win       :initarg :settings-win       :initform nil :accessor session-settings-win)
    (prev-layout-mode   :initarg :prev-layout-mode   :initform :master-stack :accessor session-prev-layout-mode)
    ;; Floating window interactive drag/resize state
    (drag-mode          :initform nil :accessor %session-drag-mode)
@@ -392,6 +393,28 @@
       (%mark-all-native-dirty session)
       pw)))
 
+(define-command open-settings ((obj presentation-object))
+    (:keybinding "Super-,")
+  "Open or focus the interactive WM Settings & Keybinding Studio."
+  (declare (ignore obj))
+  (when (and *active-session* (eq (session-workspace-mode *active-session*) :workspace))
+    (let* ((session *active-session*)
+           (eng (session-engine session))
+           (sw (session-settings-win session)))
+      (unless (and sw (surface-entry-active-p (window-entry sw)))
+        (setf sw (launch-application 'wm-settings eng)
+              (session-settings-win session) sw)
+        (push sw (session-native-windows session)))
+      (let ((entry (window-entry sw)))
+        (unless (eq (surface-entry-activity entry) (engine-active-activity eng))
+          (engine-set-activity eng (surface-entry-activity entry)))
+        (setf (engine-focused-surface-id eng) (surface-entry-id entry))
+        (when (surface-entry-floating-p entry)
+          (engine-raise-window eng (surface-entry-id entry)))
+        (backend-set-input-grab (engine-backend eng) +hal-grab-keyboard+))
+      (%mark-all-native-dirty session)
+      sw)))
+
 (define-command spawn-terminal ((obj presentation-object))
     (:keybinding "Super-Return")
   "Spawn a native Wayland Alacritty terminal (optionally running command string OBJ)."
@@ -532,6 +555,7 @@ presentation pills into scrollback."
     (#x40 #x65   open-editor nil)
     (#x40 #x74   open-shell nil)
     (#x40 #x70   open-palette nil)
+    (#x40 #x2C   open-settings nil)
     (#x08 #x78   open-palette nil)))
 
 (defun %handle-global-chord (session keysym mods)
@@ -622,6 +646,23 @@ presentation pills into scrollback."
               (setf (native-window-dirty-p (surface-entry-peer entry)) t))))
          (t
           (let ((surf (engine-surface-at-point eng a b)))
+            ;; Live :SLOPPY focus-follows-mouse policy (configurable in Settings Studio!)
+            (when (and surf
+                       (eq (setting-value :focus-policy) :sloppy)
+                       (not (hud-probe-mode-p hud))
+                       (/= (surface-entry-id surf) (engine-focused-surface-id eng)))
+              (setf (engine-focused-surface-id eng) (surface-entry-id surf))
+              (if (eq (surface-entry-kind surf) :foreign)
+                  (progn
+                    (backend-set-input-grab (engine-backend eng) +hal-grab-none+)
+                    (backend-focus-surface (engine-backend eng) 0 (surface-entry-id surf)))
+                  (when (and (typep (surface-entry-peer surf) 'native-lisp-window)
+                             (or (typep (native-window-app (surface-entry-peer surf)) 'lisp-editor-app)
+                                 (typep (native-window-app (surface-entry-peer surf)) 'lisp-shell-app)
+                                 (typep (native-window-app (surface-entry-peer surf)) 'command-palette-app)
+                                 (typep (native-window-app (surface-entry-peer surf)) 'wm-settings-app)))
+                    (backend-set-input-grab (engine-backend eng) +hal-grab-keyboard+)))
+              (%mark-all-native-dirty session))
             (cond
               ((hud-probe-mode-p hud)
                (let ((hl (if surf (surface-entry-id surf) +hal-handle-null+)))
@@ -686,7 +727,8 @@ presentation pills into scrollback."
                           (setf (engine-focused-surface-id eng) (surface-entry-id surf))
                           (when (or (typep (native-window-app nw) 'lisp-editor-app)
                                     (typep (native-window-app nw) 'lisp-shell-app)
-                                    (typep (native-window-app nw) 'command-palette-app))
+                                    (typep (native-window-app nw) 'command-palette-app)
+                                    (typep (native-window-app nw) 'wm-settings-app))
                             (backend-set-input-grab (engine-backend eng) +hal-grab-keyboard+))
                           (if in-titlebar-p
                               (%begin-window-drag session surf :move a b)
@@ -705,15 +747,22 @@ presentation pills into scrollback."
                         (%mark-all-native-dirty session))))))))))))
       (:key
        (when (= d +hal-key-pressed+)
-         (or (%handle-global-chord session b c)
-             ;; Route key to focused native Lisp window if one has focus
-             (let ((foc (find (engine-focused-surface-id eng)
-                              (engine-list-active-surfaces eng)
-                              :key #'surface-entry-id)))
-               (when (and foc (eq (surface-entry-kind foc) :native)
-                          (typep (surface-entry-peer foc) 'native-lisp-window))
-                 (when (window-handle-key (surface-entry-peer foc) eng a b c d)
-                   (%mark-all-native-dirty session))))))))))
+         (let* ((foc (find (engine-focused-surface-id eng)
+                           (engine-list-active-surfaces eng)
+                           :key #'surface-entry-id))
+                (foc-nw (and foc (eq (surface-entry-kind foc) :native)
+                             (typep (surface-entry-peer foc) 'native-lisp-window)
+                             (surface-entry-peer foc)))
+                (capturing-p (and foc-nw
+                                  (typep (native-window-app foc-nw) 'wm-settings-app)
+                                  (settings-capturing-p (native-window-app foc-nw)))))
+           (if capturing-p
+               ;; Press-to-rebind capture intercepts ALL chords (including Super+...) before *global-keymap*!
+               (when (window-handle-key foc-nw eng a b c d)
+                 (%mark-all-native-dirty session))
+               (or (%handle-global-chord session b c)
+                   (when (and foc-nw (window-handle-key foc-nw eng a b c d))
+                     (%mark-all-native-dirty session))))))))))
 
 (defun %handle-session-input (session kind a b c d &optional (e 0))
   (if (eq (session-workspace-mode session) :workspace)
@@ -938,6 +987,13 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
        (when (eq *active-session* session)
          (engine-set-window-gap engine new-val)
          (%mark-all-native-dirty session))))
+    (register-setting-observer
+     :default-layout
+     (lambda (name new-val)
+       (declare (ignore name))
+       (when (eq *active-session* session)
+         (engine-set-layout-mode engine new-val)
+         (%mark-all-native-dirty session))))
     (setf *fault-observer*
           (lambda (hook cond)
             (declare (ignore hook cond))
@@ -1128,14 +1184,16 @@ and commit to Tier 0 ONLY when scene or native pane state actually changed."
                                          :width width :height height
                                          :initial-layout :master-stack)))
     (unwind-protect
-         (let ((repl-kind (session-start-repl-server session :port repl-port)))
-           (format t "~%=== lisp-de nested workspace running ===~%")
-           (format t "  WAYLAND_DISPLAY=~A~%" (session-display-name session))
-           (format t "  Live REPL (~A): 127.0.0.1:~D~%" repl-kind repl-port)
-           (format t "  Keys: Super+Return (term), Super+j/k (focus), Super+Shift+Return (master), Super+m (monocle), Super+1..3 (activities), Super+d (docs), Super+? (probe), Super+q (close), Super+Esc (quit)~%~%")
-           (finish-output)
-           (loop while (session-running-p session) do
-             (session-step session :timeout-ms 16)))
+         (progn
+           (ignore-errors (load-user-config))
+           (let ((repl-kind (session-start-repl-server session :port repl-port)))
+             (format t "~%=== lisp-de nested workspace running ===~%")
+             (format t "  WAYLAND_DISPLAY=~A~%" (session-display-name session))
+             (format t "  Live REPL (~A): 127.0.0.1:~D~%" repl-kind repl-port)
+             (format t "  Keys: Super+p (palette), Super+e (editor), Super+t (shell), Super+, (settings), Super+d (docs), Super+Return (term), Super+Shift+Space (float), Super+1..3 (activities), Super+Esc (quit)~%~%")
+             (finish-output)
+             (loop while (session-running-p session) do
+               (session-step session :timeout-ms 16))))
       (destroy-desktop-session session))))
 
 (defun run-standalone-session (&key (repl-port 4005) (spawn-terminal-p t))
@@ -1145,17 +1203,19 @@ Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for saf
                                          :width 0 :height 0
                                          :initial-layout :master-stack)))
     (unwind-protect
-         (let ((repl-kind (session-start-repl-server session :port repl-port)))
-           (format t "~%=== lisp-de standalone DRM/KMS workspace running ===~%")
-           (format t "  Output: ~Dx~D  WAYLAND_DISPLAY=~A~%"
-                   (engine-output-width (session-engine session))
-                   (engine-output-height (session-engine session))
-                   (session-display-name session))
-           (format t "  Live REPL (~A): 127.0.0.1:~D~%" repl-kind repl-port)
-           (format t "  Safety: Ctrl+Alt+F1..F12 (VT switch in Tier 0), Super+Esc (clean exit)~%~%")
-           (finish-output)
-           (when spawn-terminal-p
-             (%spawn-terminal session))
-           (loop while (session-running-p session) do
-             (session-step session :timeout-ms 16)))
+         (progn
+           (ignore-errors (load-user-config))
+           (let ((repl-kind (session-start-repl-server session :port repl-port)))
+             (format t "~%=== lisp-de standalone DRM/KMS workspace running ===~%")
+             (format t "  Output: ~Dx~D  WAYLAND_DISPLAY=~A~%"
+                     (engine-output-width (session-engine session))
+                     (engine-output-height (session-engine session))
+                     (session-display-name session))
+             (format t "  Live REPL (~A): 127.0.0.1:~D~%" repl-kind repl-port)
+             (format t "  Safety: Ctrl+Alt+F1..F12 (VT switch in Tier 0), Super+Esc (clean exit)~%~%")
+             (finish-output)
+             (when spawn-terminal-p
+               (%spawn-terminal session))
+             (loop while (session-running-p session) do
+               (session-step session :timeout-ms 16))))
       (destroy-desktop-session session))))

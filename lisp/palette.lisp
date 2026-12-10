@@ -123,6 +123,7 @@
                               (case aname
                                 (lisp-editor (invoke-command 'open-editor nil))
                                 (lisp-shell  (invoke-command 'open-shell nil))
+                                (wm-settings (invoke-command 'open-settings nil))
                                 (document-examiner (invoke-command 'launch-docs-window nil))
                                 (otherwise (launch-application aname engine)))))
                 items))))

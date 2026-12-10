@@ -19,4 +19,5 @@
      (:file "editor")
      (:file "shell")
      (:file "palette")
+     (:file "settings")
      (:file "session")))))

@@ -259,8 +259,9 @@
     (pane-scroll-list
      pane (nreverse entries)
      (lambda (p pair)
-       (pane-text-line p (format nil "  mods=0x~X sym=0x~X -> ~A~@[ ~S~]"
-                                 (caar pair) (cdar pair) (cadr pair) (cddr pair))
+       (pane-text-line p (format nil "  ~18A -> ~A~@[ ~S~]"
+                                 (format-key-chord (caar pair) (cdar pair))
+                                 (cadr pair) (cddr pair))
                        :color #xC0CAF5FF)))))
 
 (defmethod inspect-object ((obj sbcl-worker) pane)

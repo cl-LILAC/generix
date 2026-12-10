@@ -339,6 +339,46 @@ MODS is an integer modifier bitmask (or :ANY). KEYSYM is an XKB keysym integer o
   "Bind (MODS, KEYSYM) in KEYMAP as a prefix chord dispatching into SUB-KEYMAP (symbol or descriptor)."
   (bind-key keymap mods keysym :prefix sub-keymap))
 
+(defun unbind-key (keymap mods keysym)
+  "Remove the binding for (MODS, KEYSYM) from KEYMAP. Returns T if a binding was removed."
+  (let ((km (if (typep keymap 'keymap-descriptor)
+                keymap
+                (find-keymap keymap)))
+        (ks (if (characterp keysym) (char-code keysym) keysym)))
+    (when km
+      (remhash (cons mods ks) (keymap-bindings km)))))
+
+(defun format-key-chord (mods keysym)
+  "Format (MODS, KEYSYM) into a human-readable key chord string such as \"Super+Shift+Space\"."
+  (let ((parts '()))
+    (when (integerp mods)
+      (when (logtest mods #x40) (push "Super" parts))
+      (when (logtest mods #x04) (push "Ctrl" parts))
+      (when (logtest mods #x08) (push "Alt" parts))
+      (when (logtest mods #x01) (push "Shift" parts)))
+    (let ((key-name
+            (case keysym
+              (#x20   "Space")
+              (#xFF08 "BackSpace")
+              (#xFF09 "Tab")
+              (#xFF0D "Return")
+              (#xFF1B "Esc")
+              (#xFF50 "Home")
+              (#xFF51 "Left")
+              (#xFF52 "Up")
+              (#xFF53 "Right")
+              (#xFF54 "Down")
+              (#xFF55 "PgUp")
+              (#xFF56 "PgDn")
+              (#xFF57 "End")
+              (#xFFFF "Del")
+              (otherwise
+               (if (and (integerp keysym) (>= keysym #x21) (<= keysym #x7E))
+                   (string (code-char keysym))
+                   (format nil "0x~X" keysym))))))
+      (push key-name parts)
+      (format nil "~{~A~^+~}" (nreverse parts)))))
+
 (defun lookup-key (keymap mods keysym)
   "Look up (MODS, KEYSYM) in KEYMAP. Checks exact (MODS . KEYSYM) first, then (:ANY . KEYSYM).
 Returns (VALUES COMMAND ARG FOUND-P). Prefix chords return (VALUES :PREFIX SUB-KEYMAP T)."
@@ -444,3 +484,9 @@ Specialize this generic on any custom class to extend the Object Inspector live.
 
 (define-setting :hud-height (integer 160 420) 240
   "Height in pixels of the bottom Presentation Listener & Inspector HUD.")
+
+(define-setting :default-layout (member :master-stack :tiled :monocle) :master-stack
+  "Active tiling layout mode for the workspace (:MASTER-STACK, :TILED, or :MONOCLE).")
+
+(define-setting :auto-float-dialogs boolean t
+  "Automatically float transient Wayland child dialogs (file pickers, popups).")

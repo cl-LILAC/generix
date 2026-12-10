@@ -46,7 +46,9 @@
    #:define-keymap
    #:bind-key
    #:bind-prefix
+   #:unbind-key
    #:lookup-key
+   #:format-key-chord
    #:find-keymap
    #:list-keymaps
    ;; Open CLOS Presentation & Inspection generics
@@ -99,6 +101,7 @@
    #:open-editor
    #:open-shell
    #:open-palette
+   #:open-settings
    #:edit-source
    #:spawn-terminal
    #:quit-session))
@@ -600,11 +603,27 @@
    #:palette-refresh-candidates
    #:palette-execute-selected))
 
+(defpackage #:lisp-de.settings
+  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
+        #:lisp-de.tier1 #:lisp-de.canvas #:lisp-de.windows)
+  (:export
+   #:wm-settings
+   #:wm-settings-app
+   #:settings-app-tab
+   #:settings-app-keymap-name
+   #:settings-app-filter
+   #:settings-capturing-p
+   #:settings-capture-target
+   #:settings-app-status
+   #:settings-default-config-path
+   #:export-user-config
+   #:load-user-config))
+
 (defpackage #:lisp-de.session
   (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
         #:lisp-de.tier1 #:lisp-de.worker #:lisp-de.canvas
         #:lisp-de.overlay #:lisp-de.windows #:lisp-de.apps
-        #:lisp-de.editor #:lisp-de.shell #:lisp-de.palette)
+        #:lisp-de.editor #:lisp-de.shell #:lisp-de.palette #:lisp-de.settings)
   (:export
    #:*active-session*
    #:*global-keymap*
@@ -620,6 +639,7 @@
    #:session-editor-win
    #:session-shell-win
    #:session-palette-win
+   #:session-settings-win
    #:session-workspace-mode
    #:session-running-p
    #:make-desktop-session
@@ -650,6 +670,7 @@
    #:open-editor
    #:open-shell
    #:open-palette
+   #:open-settings
    #:edit-source
    #:spawn-terminal
    #:quit-session))

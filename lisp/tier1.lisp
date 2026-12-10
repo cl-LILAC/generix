@@ -765,7 +765,7 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
               (surface-entry-title entry) title)
         (when (= (engine-focused-surface-id engine) +hal-handle-null+)
           (setf (engine-focused-surface-id engine) sid))
-        (if transient-p
+        (if (and transient-p (setting-value :auto-float-dialogs))
             (engine-set-floating engine sid t
                                  :width (when (> w 160) w)
                                  :height (when (> h 100) h))
