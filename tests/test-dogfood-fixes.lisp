@@ -123,7 +123,33 @@
                   (string= (setting-value :xkb-options) "ctrl:nocaps"))
            (setf (setting-value :xkb-options) "")
 
-           ;; 6) Clean quit via Super+Shift+e AND Super+Esc (with REPL server thread running!)
+           ;; 6) Real non-Alacritty GTK4 Wayland client maps without SIGFPE (MXCSR fesetenv regression guard)
+           (when (probe-file "/usr/bin/zenity")
+             (let* ((disp (backend-display-name backend))
+                    (zproc (sb-ext:run-program
+                            "/usr/bin/env"
+                            (list "-u" "DISPLAY"
+                                  (format nil "WAYLAND_DISPLAY=~A" disp)
+                                  "GDK_BACKEND=wayland"
+                                  "/usr/bin/zenity" "--info" "--text=Generix-GTK4-Regression")
+                            :wait nil :output nil :error nil)))
+               (unwind-protect
+                    (progn
+                      (let ((deadline (+ (get-internal-real-time)
+                                         (* 5 internal-time-units-per-second))))
+                        (loop while (and (< (get-internal-real-time) deadline)
+                                         (not (find "zenity" (engine-list-all-active-surfaces eng)
+                                                    :key #'surface-entry-app-id :test #'string-equal)))
+                              do (session-step session :timeout-ms 20)
+                                 (sleep 0.02)))
+                      (check "real GTK4 Wayland client (zenity) mapped cleanly without SIGFPE"
+                             (not (null (find "zenity" (engine-list-all-active-surfaces eng)
+                                              :key #'surface-entry-app-id :test #'string-equal)))))
+                 (ignore-errors (sb-ext:process-kill zproc 15))
+                 (ignore-errors (sb-ext:process-wait zproc))
+                 (pump session 2 0.01))))
+
+           ;; 7) Clean quit via Super+Shift+e AND Super+Esc (with REPL server thread running!)
            (session-start-repl-server session :port 4097)
            (send-key session #x45 #x41) ;; Super+Shift+E
            (check "Super+Shift+e triggered clean quit-session (running-p = NIL)"

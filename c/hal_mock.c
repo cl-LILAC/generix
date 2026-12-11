@@ -3,6 +3,7 @@
 #include "hal.h"
 
 #include <errno.h>
+#include <fenv.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -90,6 +91,7 @@ static bool ring_push_event_locked(hal_ctx_t *ctx, const hal_event_t *ev) {
 /* Tier 0 non-Lisp scanout thread: ticks continuously and is NEVER stopped by SBCL GC. */
 static void *scanout_thread_main(void *arg) {
     hal_ctx_t *ctx = (hal_ctx_t *)arg;
+    fesetenv(FE_DFL_ENV);
     uint32_t hz = ctx->cfg.refresh_hz ? ctx->cfg.refresh_hz : 120u;
     uint64_t period_ns = 1000000000ULL / (uint64_t)hz;
 

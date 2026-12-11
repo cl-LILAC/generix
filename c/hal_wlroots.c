@@ -5,6 +5,7 @@
 #include <drm_fourcc.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fenv.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -2073,6 +2074,10 @@ static void signal_init(hal_ctx_t *ctx, int rc) {
 
 static void *wlr_thread_main(void *arg) {
     hal_ctx_t *ctx = arg;
+    /* SBCL enables FP exception traps (FE_DIVBYZERO / FE_INVALID / FE_OVERFLOW) in MXCSR,
+     * which pthread_create inherits. Reset Tier 0 (wlroots + Mesa/Gallium + Pixman) to
+     * standard IEEE-754 C semantics (all FP traps masked) before spawning any GPU threads! */
+    fesetenv(FE_DFL_ENV);
     wlr_log_init(WLR_ERROR, NULL);
 
     ctx->wl_display = wl_display_create();
