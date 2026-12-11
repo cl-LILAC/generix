@@ -688,13 +688,24 @@ static void on_new_output(struct wl_listener *listener, void *data) {
     if (mode != NULL) {
         wlr_output_state_set_mode(&state, mode);
     } else if (ctx->cfg.init_width > 0 && ctx->cfg.init_height > 0) {
+        /* Wayland/nested outputs reject non-zero refresh in custom_mode; use 0 there. */
+        int32_t refresh_mhz = ctx->cfg.headless_p
+            ? (int32_t)((ctx->cfg.refresh_hz ? ctx->cfg.refresh_hz : 60u) * 1000u)
+            : 0;
         wlr_output_state_set_custom_mode(&state,
                                          (int32_t)ctx->cfg.init_width,
                                          (int32_t)ctx->cfg.init_height,
-                                         (int32_t)((ctx->cfg.refresh_hz ? ctx->cfg.refresh_hz : 60u) * 1000u));
+                                         refresh_mhz);
     }
-    wlr_output_commit_state(wlr_output, &state);
+    if (!wlr_output_commit_state(wlr_output, &state)) {
+        /* Fallback: enable output with backend-chosen default mode */
+        wlr_output_state_finish(&state);
+        wlr_output_state_init(&state);
+        wlr_output_state_set_enabled(&state, true);
+        wlr_output_commit_state(wlr_output, &state);
+    }
     wlr_output_state_finish(&state);
+    wlr_output_schedule_frame(wlr_output);
 
     struct hal_output_slot *oslot = NULL;
     uint32_t slot_idx = 0;
