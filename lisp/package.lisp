@@ -90,6 +90,7 @@
    #:switch-layout-mode
    #:switch-activity
    #:move-window-to-activity
+   #:move-focused-to-activity
    #:promote-master
    #:toggle-floating
    #:toggle-fullscreen
@@ -375,7 +376,10 @@
    #:engine-tick
    #:default-tiled-layout
    #:master-stack-layout
-   #:monocle-layout))
+   #:monocle-layout
+   #:tabbed-layout
+   #:+tab-bar-height+
+   #:engine-set-tab-bar-quad))
 
 (defpackage #:generix.worker
   (:use #:cl #:generix.protocol)
@@ -809,6 +813,8 @@
    #:front-panel-subpanel-hit-test
    #:render-motif-front-panel
    #:render-front-panel-subpanel
+   #:*tab-bar-hit-boxes*
+   #:render-motif-tab-bar
    #:audio-get-state
    #:audio-adjust-volume
    #:audio-toggle-mute
@@ -882,6 +888,7 @@
    #:switch-layout-mode
    #:switch-activity
    #:move-window-to-activity
+   #:move-focused-to-activity
    #:promote-master
    #:toggle-floating
    #:toggle-fullscreen

@@ -12,7 +12,8 @@
 
 (defpackage #:generix.dogfood-fixes-test
   (:use #:cl #:generix.protocol #:generix.hal #:generix.tier1
-        #:generix.windows #:generix.palette #:generix.settings #:generix.session))
+        #:generix.overlay #:generix.windows #:generix.palette #:generix.settings
+        #:generix.front-panel #:generix.session))
 
 (in-package #:generix.dogfood-fixes-test)
 
@@ -210,6 +211,59 @@
                  (ignore-errors (sb-ext:process-kill zproc 15))
                  (ignore-errors (sb-ext:process-wait zproc))
                  (pump session 2 0.01))))
+
+           ;; 6b) :TABBED Motif folder-tab container (Super+w) + clickable tabs + 0 B GC + Super+Shift+1..4!
+           (let* ((l-entry (window-entry (session-listener-win session)))
+                  (i-entry (window-entry (session-inspector-win session))))
+             (send-key session #x77 #x40) ;; Super+w -> :TABBED
+             (session-sync-workspace session :force t)
+             (pump session 2 0.01)
+             (check "Super+w switched layout to :TABBED Motif folder-tab container"
+                    (and (eq (engine-layout-mode eng) :tabbed)
+                         (>= (length *tab-bar-hit-boxes*) 4)
+                         (= (surface-entry-y l-entry)
+                            (+ (truncate (engine-window-gap eng)) +tab-bar-height+))))
+             ;; Click the Listener tab in *tab-bar-hit-boxes* to switch maximized tab!
+             (let ((ltab (find l-entry *tab-bar-hit-boxes* :key #'presentation-box-object :test #'eq)))
+               (check "Motif tab bar exposed clickable presentation box for Listener tab"
+                      (not (null ltab)))
+               (when ltab
+                 (let ((cx (+ (presentation-box-x ltab) (truncate (presentation-box-w ltab) 2)))
+                       (cy (+ (presentation-box-y ltab) (truncate (presentation-box-h ltab) 2))))
+                   (hal-inject-pointer-motion backend (float cx 1.0f0) (float cy 1.0f0))
+                   (pump session 2 0.01)
+                   (hal-inject-pointer-button backend 272 1 0)
+                   (pump session 2 0.01)
+                   (hal-inject-pointer-button backend 272 0 0)
+                   (pump session 2 0.01)
+                   (check "clicking Listener folder tab switched active maximized window"
+                          (= (engine-focused-surface-id eng) (surface-entry-id l-entry))))))
+             ;; Verify 0 B steady-state GC across 60 frames in :TABBED mode
+             (dotimes (i 3) (engine-tick eng))
+             (let ((gc-total 0))
+               (dotimes (i 60) (incf gc-total (engine-tick eng)))
+               (check "ZERO GC-heap bytes across 60 steady-state frames in :TABBED layout"
+                      (= gc-total 0)))
+             ;; Send focused window (Listener) to :WEB via Super+Shift+2 (US Shift+2 = '@' #x40)
+             (send-key session #x40 #x41) ;; Super+Shift+@ (Shift+2)
+             (check "Super+Shift+2 moved focused window to :WEB and kept focus on remaining :DEV window"
+                    (and (eq (surface-entry-activity l-entry) :web)
+                         (= (engine-focused-surface-id eng) (surface-entry-id i-entry))))
+             ;; Switch to :WEB via Super+2, verify Listener is focused there, then send it back via Super+Shift+1 ('!' #x21)
+             (send-key session #x32 #x40) ;; Super+2 -> :web
+             (check "Super+2 switched to :WEB with moved Listener window focused"
+                    (and (eq (engine-active-activity eng) :web)
+                         (= (engine-focused-surface-id eng) (surface-entry-id l-entry))))
+             (send-key session #x21 #x41) ;; Super+Shift+! (Shift+1) -> :dev
+             (send-key session #x31 #x40) ;; Super+1 -> :dev
+             (check "Super+Shift+1 sent window back to :DEV cleanly"
+                    (eq (surface-entry-activity l-entry) :dev))
+             ;; Toggle :TABBED off with Super+w
+             (send-key session #x77 #x40)
+             (session-sync-workspace session :force t)
+             (check "Second Super+w toggled :TABBED off and cleared tab bar cleanly"
+                    (and (eq (engine-layout-mode eng) :master-stack)
+                         (null *tab-bar-hit-boxes*))))
 
            ;; 7) Clean quit via Super+Shift+e AND Super+Esc (with REPL server thread running!)
            (session-start-repl-server session :port 4097)

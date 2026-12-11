@@ -32,6 +32,10 @@
    (front-panel-tex    :initarg :front-panel-tex    :initform +hal-handle-null+ :accessor %session-front-panel-tex)
    (subpanel-canvas    :initarg :subpanel-canvas    :initform nil :accessor %session-subpanel-canvas)
    (subpanel-tex       :initarg :subpanel-tex       :initform +hal-handle-null+ :accessor %session-subpanel-tex)
+   ;; Motif :TABBED layout folder-tab strip
+   (tab-bar-canvas     :initform nil :accessor %session-tab-bar-canvas)
+   (tab-bar-tex        :initform +hal-handle-null+ :accessor %session-tab-bar-tex)
+   (tab-bar-dirty-p    :initform t   :accessor %session-tab-bar-dirty-p)
    ;; Desktop Notification Toast overlay & Session Lock screen
    (toast-canvas       :initform nil :accessor %session-toast-canvas)
    (toast-tex          :initform +hal-handle-null+ :accessor %session-toast-tex)
@@ -140,7 +144,8 @@
                                        +hal-grab-none+))))))))
 
 (defun %mark-all-native-dirty (session)
-  (setf (session-top-bar-dirty-p session) t)
+  (setf (session-top-bar-dirty-p session) t
+        (%session-tab-bar-dirty-p session) t)
   (when (session-front-panel session)
     (setf (front-panel-dirty-p (session-front-panel session)) t))
   (dolist (w (session-native-windows session))
@@ -309,21 +314,28 @@
 
 (define-command switch-layout-mode ((mode presentation-object))
     (:keybinding "Super-Tab")
-  "Hot-swap the Tier 1 layout hook live (:TILED, :MASTER-STACK, or :MONOCLE)."
+  "Hot-swap the Tier 1 layout hook live (:TILED, :MASTER-STACK, :TABBED, or :MONOCLE)."
   (when *active-session*
     (let* ((eng (session-engine *active-session*))
            (hud (session-hud *active-session*))
            (cur (engine-layout-mode eng))
            (next (cond
-                   ((member mode '(:tiled :master-stack :monocle)) mode)
+                   ((member mode '(:tiled :master-stack :tabbed :monocle)) mode)
                    ((eq mode :toggle-monocle)
                     (if (eq cur :monocle)
                         (session-prev-layout-mode *active-session*)
                         (progn
                           (setf (session-prev-layout-mode *active-session*) cur)
                           :monocle)))
+                   ((eq mode :toggle-tabbed)
+                    (if (eq cur :tabbed)
+                        (session-prev-layout-mode *active-session*)
+                        (progn
+                          (setf (session-prev-layout-mode *active-session*) cur)
+                          :tabbed)))
                    ((eq cur :tiled) :master-stack)
-                   ((eq cur :master-stack) :monocle)
+                   ((eq cur :master-stack) :tabbed)
+                   ((eq cur :tabbed) :monocle)
                    (t :tiled))))
       (engine-set-layout-mode eng next)
       (when hud
@@ -343,13 +355,33 @@
       activity)))
 
 (define-command move-window-to-activity ((win desktop-window) (activity desktop-activity))
-    (:keybinding "Super-Shift-1..3")
+    (:keybinding nil)
   "Move WIN to the target Genera Activity."
   (when (and *active-session* (typep win 'surface-entry))
     (engine-move-surface-to-activity (session-engine *active-session*)
                                      (surface-entry-id win) activity)
+    (%sync-focus-to-backend *active-session*)
     (%mark-all-native-dirty *active-session*)
     win))
+
+(define-command move-focused-to-activity ((activity desktop-activity))
+    (:keybinding "Super-Shift-1..4")
+  "Send the currently focused window to target Genera Activity (:DEV, :WEB, :KERNEL, :DOCS)."
+  (when (and *active-session* (keywordp activity))
+    (let* ((eng (session-engine *active-session*))
+           (fid (engine-focused-surface-id eng))
+           (win (or (find fid (engine-list-active-surfaces eng) :key #'surface-entry-id)
+                    (first (engine-list-active-surfaces eng)))))
+      (when win
+        (engine-move-surface-to-activity eng (surface-entry-id win) activity)
+        (%sync-focus-to-backend *active-session*)
+        (%mark-all-native-dirty *active-session*)
+        (when (session-front-panel *active-session*)
+          (front-panel-set-mouse-doc
+           (session-front-panel *active-session*)
+           (format nil "Moved ~S -> ~S" (surface-entry-title win) activity)
+           "Switch with Super+1..4" "Focus" "Inspect" win))
+        win))))
 
 (define-command focus-next-window ((obj presentation-object))
     (:keybinding "Super-j")
@@ -818,6 +850,7 @@ presentation pills into scrollback."
     (#x40 #x6A   focus-next-window nil)
     (#x40 #x6B   focus-prev-window nil)
     (#x40 #x6D   switch-layout-mode :toggle-monocle)
+    (#x40 #x77   switch-layout-mode :toggle-tabbed)
     (#x40 #x66   toggle-fullscreen nil)
     (#x41 #x6C   lock-session nil)
     (#x41 #x4C   lock-session nil)
@@ -829,6 +862,15 @@ presentation pills into scrollback."
     (#x40 #x32   switch-activity :web)
     (#x40 #x33   switch-activity :kernel)
     (#x40 #x34   switch-activity :docs)
+    ;; Send focused window to Activity (:dev/:web/:kernel/:docs) — both US shifted symbols & raw digits
+    (#x41 #x21   move-focused-to-activity :dev)
+    (#x41 #x31   move-focused-to-activity :dev)
+    (#x41 #x40   move-focused-to-activity :web)
+    (#x41 #x32   move-focused-to-activity :web)
+    (#x41 #x23   move-focused-to-activity :kernel)
+    (#x41 #x33   move-focused-to-activity :kernel)
+    (#x41 #x24   move-focused-to-activity :docs)
+    (#x41 #x34   move-focused-to-activity :docs)
     (#x40 #x64   launch-docs-window nil)
     (#x40 #x65   open-editor nil)
     (#x40 #x74   open-shell nil)
@@ -1052,6 +1094,47 @@ and any open pop-up subpanel drawer."
                       (front-panel-subpanel-hit-boxes fp) nil)
                 (engine-mark-dirty eng))))))))
 
+(defun %sync-tab-bar (session &key force)
+  "Render & upload the Motif folder-tab strip when :TABBED layout is active (0 B GC steady state)."
+  (let* ((eng (session-engine session))
+         (backend (session-backend session))
+         (tabbed-p (eq (engine-layout-mode eng) :tabbed))
+         (tiled (and tabbed-p (remove-if #'surface-entry-floating-p (engine-list-active-surfaces eng)))))
+    (if (and tabbed-p tiled)
+        (let* ((out-w (max 320 (engine-output-width eng)))
+               (gap (truncate (engine-window-gap eng)))
+               (top-h (if (/= (engine-top-bar-texture eng) +hal-handle-null+)
+                          (truncate (aref (engine-top-bar-rect eng) 3))
+                          0))
+               (tx gap)
+               (ty (+ top-h gap))
+               (tw (max 120 (- out-w (* 2 gap))))
+               (th +tab-bar-height+)
+               (cur-c (%session-tab-bar-canvas session))
+               (need-resize (or (null cur-c)
+                                (= (%session-tab-bar-tex session) +hal-handle-null+)
+                                (/= (canvas-width cur-c) tw)
+                                (/= (canvas-height cur-c) th))))
+          (when (or force need-resize (%session-tab-bar-dirty-p session))
+            (when need-resize
+              (when (/= (%session-tab-bar-tex session) +hal-handle-null+)
+                (backend-destroy-texture backend (%session-tab-bar-tex session)))
+              (when cur-c (destroy-rgba-canvas cur-c))
+              (setf cur-c (make-rgba-canvas tw th)
+                    (%session-tab-bar-canvas session) cur-c
+                    (%session-tab-bar-tex session) (backend-create-texture backend tw th)))
+            (render-motif-tab-bar cur-c eng tx ty)
+            (backend-upload-texture backend (%session-tab-bar-tex session)
+                                    0 0 tw th (canvas-sap cur-c) (* tw 4))
+            (engine-set-tab-bar-quad eng (%session-tab-bar-tex session) tx ty tw th)
+            (setf (%session-tab-bar-dirty-p session) nil)
+            (engine-mark-dirty eng)
+            t))
+        (when *tab-bar-hit-boxes*
+          (setf *tab-bar-hit-boxes* nil)
+          (engine-set-tab-bar-quad eng +hal-handle-null+ 0 0 0 0)
+          nil))))
+
 (defun %sync-foreign-ssd-frames (session &key force)
   "Render unified 5px Motif SSD frames for active foreign Wayland surfaces (0 B GC steady state)."
   (let* ((eng (session-engine session))
@@ -1147,13 +1230,26 @@ and any open pop-up subpanel drawer."
     (when fp
       (let* ((sp-box (front-panel-subpanel-hit-test fp sx sy))
              (fp-box (unless sp-box (front-panel-hit-test fp sx sy)))
-             (tb-box (unless (or sp-box fp-box) (%hit-test-boxes *top-bar-hit-boxes* sx sy))))
+             (tb-box (unless (or sp-box fp-box) (%hit-test-boxes *top-bar-hit-boxes* sx sy)))
+             (tab-box (unless (or sp-box fp-box tb-box) (%hit-test-boxes *tab-bar-hit-boxes* sx sy))))
         (cond
           ((and hud (hud-probe-mode-p hud))
            (%set-cursor-shape-cached session +hal-cursor-probe+))
-          ((or sp-box fp-box tb-box)
+          ((or sp-box fp-box tb-box tab-box)
            (%set-cursor-shape-cached session +hal-cursor-pointer+)))
         (cond
+          (tab-box
+           (let ((obj (presentation-box-object tab-box)))
+             (cond
+               ((and (consp obj) (eq (car obj) :tab-close))
+                (front-panel-set-mouse-doc fp (format nil "#<CLOSE-TAB ~S>" (surface-entry-title (cdr obj)))
+                                           "Close Window" "Pop Out (Float)" "Inspect" (cdr obj)))
+               ((typep obj 'surface-entry)
+                (front-panel-set-mouse-doc fp (format nil "#<TAB ~S>" (surface-entry-title obj))
+                                           "Switch to Tab" "Pop Out (Float)" "Inspect Window" obj))
+               (t
+                (front-panel-set-mouse-doc fp (presentation-box-label tab-box)
+                                           "Cycle Layout Mode" "Toggle Tabbed" "Inspect" obj)))))
           (sp-box
            (front-panel-set-mouse-doc fp (format nil "#<SUBPANEL ~A>" (presentation-box-label sp-box))
                                       "Execute Drawer Item" "Close Drawer" "Inspect" sp-box))
@@ -1357,6 +1453,28 @@ and any open pop-up subpanel drawer."
            ((and (= d 1) (= c 273) super-p)
             (let ((surf (engine-surface-at-point eng a b)))
               (when surf (%begin-window-drag session surf :resize a b))))
+           ;; Middle-click on a :TABBED folder tab pops that window out to floating
+           ((and (= c 274) (= d 1) (not (engine-locked-p eng)))
+            (let ((tab-box (%hit-test-boxes *tab-bar-hit-boxes* a b)))
+              (when tab-box
+                (let* ((obj (presentation-box-object tab-box))
+                       (surf (cond ((typep obj 'surface-entry) obj)
+                                   ((and (consp obj) (eq (car obj) :tab-close)) (cdr obj))
+                                   (t nil))))
+                  (when surf
+                    (invoke-command 'toggle-floating surf)
+                    (%mark-all-native-dirty session))))))
+           ;; Right-click (without Super) on a :TABBED folder tab inspects that window
+           ((and (= c 273) (= d 1) (not super-p) (not (engine-locked-p eng)))
+            (let ((tab-box (%hit-test-boxes *tab-bar-hit-boxes* a b)))
+              (when tab-box
+                (let* ((obj (presentation-box-object tab-box))
+                       (surf (cond ((typep obj 'surface-entry) obj)
+                                   ((and (consp obj) (eq (car obj) :tab-close)) (cdr obj))
+                                   (t nil))))
+                  (when surf
+                    (invoke-command 'inspect-anything surf)
+                    (%mark-all-native-dirty session))))))
            ;; Standard Left-click
            ((and (= c 272) (= d 1) (not (engine-locked-p eng)))
             (let* ((t-box (toast-hit-test a b))
@@ -1364,7 +1482,9 @@ and any open pop-up subpanel drawer."
                    (sp-box (and (null t-box) fp (front-panel-subpanel-hit-test fp a b)))
                    (fp-box (and (null t-box) fp (null sp-box) (front-panel-hit-test fp a b)))
                    (tb-box (and (null t-box) (null sp-box) (null fp-box)
-                                (%hit-test-boxes *top-bar-hit-boxes* a b))))
+                                (%hit-test-boxes *top-bar-hit-boxes* a b)))
+                   (tab-box (and (null t-box) (null sp-box) (null fp-box) (null tb-box)
+                                 (%hit-test-boxes *tab-bar-hit-boxes* a b))))
               (cond
                 (t-box
                  (when (functionp (presentation-box-action-fn t-box))
@@ -1382,6 +1502,11 @@ and any open pop-up subpanel drawer."
                  (when fp (front-panel-close-drawers fp))
                  (when (functionp (presentation-box-action-fn tb-box))
                    (funcall (presentation-box-action-fn tb-box) nil eng))
+                 (%mark-all-native-dirty session))
+                (tab-box
+                 (when fp (front-panel-close-drawers fp))
+                 (when (functionp (presentation-box-action-fn tab-box))
+                   (funcall (presentation-box-action-fn tab-box) nil eng))
                  (%mark-all-native-dirty session))
                 (t
                  (when fp (front-panel-close-drawers fp))
@@ -1635,6 +1760,8 @@ unified foreign Wayland SSD frames, and native Lisp windows."
       (setf (session-top-bar-dirty-p session) nil
             changed t))
     (when (%sync-front-panel session :force force)
+      (setf changed t))
+    (when (%sync-tab-bar session :force force)
       (setf changed t))
     (when (%sync-notifications session :force force)
       (setf changed t))
@@ -1905,6 +2032,14 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
                                               (%session-subpanel-tex session))))
     (when (%session-subpanel-canvas session)
       (destroy-rgba-canvas (%session-subpanel-canvas session)))
+    (setf *tab-bar-hit-boxes* nil)
+    (when (session-engine session)
+      (engine-set-tab-bar-quad (session-engine session) +hal-handle-null+ 0 0 0 0))
+    (when (/= (%session-tab-bar-tex session) +hal-handle-null+)
+      (ignore-errors (backend-destroy-texture (session-backend session)
+                                              (%session-tab-bar-tex session))))
+    (when (%session-tab-bar-canvas session)
+      (destroy-rgba-canvas (%session-tab-bar-canvas session)))
     (stop-dbus-notification-bridge)
     (dismiss-notification :all)
     (when (/= (%session-toast-tex session) +hal-handle-null+)

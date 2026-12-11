@@ -255,6 +255,7 @@
               (tstr (format nil "~2,'0D:~2,'0D" hr min))
               (lstr (case (engine-layout-mode engine)
                       (:master-stack "MASTER")
+                      (:tabbed "TABBED")
                       (:monocle "MONOCLE")
                       (t "TILED"))))
           (canvas-draw-text c dname (+ x 8) (+ y 4) (bevel-ramp-fg cr) :font :mono-small)
@@ -718,3 +719,104 @@ integrated Genera Mouse-Documentation Strip into CANVAS."
                   boxes))
           (incf y 25))))
     (setf (front-panel-subpanel-hit-boxes fp) (nreverse boxes))))
+
+;;; ---------------------------------------------------------------------------
+;;; 6. Motif Folder-Tab Strip Renderer (:TABBED Layout Mode)
+;;; ---------------------------------------------------------------------------
+
+(defvar *tab-bar-hit-boxes* nil
+  "Interactive screen-space PRESENTATION-BOX list for the :TABBED layout folder-tab strip.")
+
+(defun render-motif-tab-bar (canvas engine screen-x screen-y)
+  "Render a CDE/Motif folder-tab strip for all tiled windows in ENGINE's active Activity.
+Returns the updated *TAB-BAR-HIT-BOXES* list (screen coordinates)."
+  (let* ((w (canvas-width canvas))
+         (h (canvas-height canvas))
+         (th (active-theme))
+         (cr (theme-chrome-ramp th))
+         (ar (theme-active-ramp th))
+         (tiled (remove-if #'surface-entry-floating-p (engine-list-active-surfaces engine)))
+         (n (length tiled))
+         (foc-id (engine-focused-surface-id engine))
+         (active-entry (or (find foc-id tiled :key #'surface-entry-id) (first tiled)))
+         (boxes '()))
+    ;; Recessed Motif tab-tray background + bottom ridge line
+    (canvas-fill-bevel-rect canvas 0 0 w h (bevel-ramp-sel cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                            :bevel 1 :sunken-p t)
+    (canvas-fill-rect canvas 0 (1- h) w 1 (bevel-ramp-lo cr))
+    (when (> n 0)
+      (let* ((active-idx (1+ (or (position active-entry tiled) 0)))
+             (badge (format nil "TABBED ~D/~D" active-idx n))
+             (badge-w (+ (measure-text badge :font :mono-small) 16))
+             (avail-w (max 80 (- w badge-w 12)))
+             (tab-gap 3)
+             (tab-w (max 76 (min 260 (truncate (- avail-w (* tab-gap (1- n))) n))))
+             (tx 4))
+        (loop for entry in tiled
+              for idx from 1 do
+                (let* ((e entry)
+                       (act-p (eq e active-entry))
+                       (ty (if act-p 2 5))
+                       (th-h (- h ty (if act-p 0 1)))
+                       (ramp (if act-p ar cr))
+                       (raw-title (if (> (length (surface-entry-title e)) 0)
+                                      (surface-entry-title e)
+                                      (surface-entry-app-id e)))
+                       (close-w 18)
+                       (close-y (+ ty (max 2 (truncate (- th-h 14) 2))))
+                       (max-chars (max 4 (truncate (- tab-w close-w 26) 7)))
+                       (lbl (format nil "~D: ~A" idx (truncate-text raw-title max-chars))))
+                  (when (< (+ tx 32) (- w badge-w 4))
+                    (let ((draw-w (min tab-w (- w badge-w 6 tx))))
+                      ;; Raised Motif folder tab (active merges seamlessly downward!)
+                      (canvas-fill-bevel-rect canvas tx ty draw-w th-h
+                                              (bevel-ramp-base ramp) (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
+                                              :bevel (if act-p 2 1))
+                      (when act-p
+                        ;; Seamless open bottom seam on the active tab
+                        (canvas-fill-rect canvas (+ tx 2) (- h 2) (max 4 (- draw-w 4)) 2
+                                          (bevel-ramp-base ramp)))
+                      (canvas-draw-text canvas lbl (+ tx 8) (+ ty (if act-p 5 4))
+                                        (bevel-ramp-fg ramp)
+                                        :font (if act-p :ui-bold :ui-small))
+                      ;; Inline [x] close control on the tab's right edge
+                      (when (>= draw-w 60)
+                        (let ((cx (+ tx draw-w (- close-w) -3)))
+                          (canvas-fill-bevel-rect canvas cx close-y 14 14
+                                                  (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                                  :bevel 1)
+                          (canvas-draw-text canvas "x" (+ cx 4) (+ close-y 0)
+                                            (bevel-ramp-fg cr) :font :mono-small)
+                          (push (make-presentation-box
+                                 :x (+ screen-x cx) :y (+ screen-y close-y) :w 14 :h 14
+                                 :object (cons :tab-close e) :ptype 'desktop-window
+                                 :label (format nil "[x] ~A" raw-title)
+                                 :action-fn (lambda (hh eng)
+                                              (declare (ignore hh eng))
+                                              (invoke-command 'close-window e)))
+                                boxes)))
+                      ;; Main tab body hit-box (click = focus tab!)
+                      (push (make-presentation-box
+                             :x (+ screen-x tx) :y (+ screen-y ty)
+                             :w (max 20 (- draw-w close-w 4)) :h th-h
+                             :object e :ptype 'desktop-window
+                             :label (format nil "Tab ~D: ~A" idx raw-title)
+                             :action-fn (lambda (hh eng)
+                                          (declare (ignore hh eng))
+                                          (invoke-command 'focus-window e)))
+                            boxes)
+                      (incf tx (+ draw-w tab-gap))))))
+        ;; Right-side [TABBED i/N] badge pill (click cycles layout)
+        (let ((bx (- w badge-w 4)))
+          (canvas-fill-bevel-rect canvas bx 4 badge-w (- h 8)
+                                  (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr) :bevel 1)
+          (canvas-draw-text canvas badge (+ bx 8) 7 (bevel-ramp-fg cr) :font :mono-small)
+          (push (make-presentation-box
+                 :x (+ screen-x bx) :y (+ screen-y 4) :w badge-w :h (- h 8)
+                 :object :tabbed-badge :ptype 'presentation-object
+                 :label badge
+                 :action-fn (lambda (hh eng)
+                              (declare (ignore hh eng))
+                              (invoke-command 'switch-layout-mode :cycle)))
+                boxes))))
+    (setf *tab-bar-hit-boxes* (nreverse boxes))))
