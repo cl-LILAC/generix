@@ -84,10 +84,10 @@ test-motif-theme: wlroots font pty
 
 test-all: test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme
 
-run-nested: wlroots font
+run-nested: wlroots font pty
 	sbcl --noinform --load scripts/run-nested.lisp
 
-run-standalone: wlroots font
+run-standalone: wlroots font pty
 	sbcl --noinform --load scripts/run-standalone.lisp
 
 clean:

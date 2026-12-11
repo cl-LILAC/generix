@@ -11,8 +11,8 @@ export QT_QPA_PLATFORM=wayland
 export WINIT_UNIX_BACKEND=wayland
 
 # Ensure shared libraries are built before entering DRM/KMS
-if [[ ! -f build/libhal_wlroots.so || ! -f build/liblispde_font.so ]]; then
-    make wlroots font
+if [[ ! -f build/libhal_wlroots.so || ! -f build/liblispde_font.so || ! -f build/liblispde_pty.so ]]; then
+    make wlroots font pty
 fi
 
 exec sbcl --noinform --load scripts/run-standalone.lisp 2>&1 | tee /tmp/lisp-de-session.log
