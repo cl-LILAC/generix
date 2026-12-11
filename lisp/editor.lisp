@@ -14,6 +14,7 @@
    (cursor-line  :initarg :cursor-line  :initform 0           :accessor buffer-cursor-line)
    (cursor-col   :initarg :cursor-col   :initform 0           :accessor buffer-cursor-col)
    (scroll-line  :initarg :scroll-line  :initform 0           :accessor buffer-scroll-line)
+   (scroll-col   :initarg :scroll-col   :initform 0           :accessor buffer-scroll-col)
    (modified-p   :initarg :modified-p   :initform nil         :accessor buffer-modified-p)
    (undo-stack         :initform nil                                :accessor %buffer-undo-stack)
    (visual-anchor-line :initform 0                                  :accessor %buffer-visual-anchor-line)
@@ -432,7 +433,9 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
     (#x04 #x6B :sandbox-eval-buffer nil)
     (0    #x6B :sandbox-eval-buffer nil)
     (#x04 #x73 :toggle-sandbox-mode nil)
-    (0    #x73 :toggle-sandbox-mode nil)))
+    (0    #x73 :toggle-sandbox-mode nil)
+    (#x04 #x67 :prompt-project-grep nil)
+    (0    #x67 :prompt-project-grep nil)))
 
 (defparameter *editor-ctrl-x-keymap*
   (define-keymap :editor-ctrl-x
@@ -497,6 +500,8 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
     (0    #x6E   :search-next nil)
     (:any #x4E   :search-prev nil)
     ;; Prefix maps & chords
+    (0    #xFF0D :follow-line-ref nil)
+    (#x04 #x73   :save-buffer nil)
     (0    #x67   :prefix :editor-g)
     (0    #x64   :prefix :editor-d)
     (0    #x79   :prefix :editor-y)
@@ -523,6 +528,7 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
     (#x04 #x61   :line-start nil)
     (#x04 #x65   :line-end nil)
     (#x04 #x6B   :kill-to-eol nil)
+    (#x04 #x73   :save-buffer nil)
     (#x04 #x76   :paste-insert nil)
     ;; Prefix chords active in Insert mode too!
     (#x04 #x63   :prefix :editor-ctrl-c)
@@ -1120,6 +1126,69 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
           (setf (editor-status-message app) (format nil "Pattern not found: /~A" pattern))
           nil))))
 
+(defun editor-project-grep (app pattern)
+  "Search project source files for PATTERN (case-insensitive) and open clickable *grep* buffer."
+  (let* ((pat (string-trim '(#\Space #\Tab) (or pattern "")))
+         (root (ignore-errors (asdf:system-source-directory :generix)))
+         (hits '()))
+    (when (zerop (length pat))
+      (setf (editor-status-message app) "Usage: :grep <pattern>")
+      (return-from editor-project-grep nil))
+    (when root
+      (dolist (glob '("lisp/*.lisp" "c/*.c" "c/*.h" "tests/*.lisp" "docs/*.md" "scripts/*"))
+        (dolist (p (ignore-errors (directory (merge-pathnames glob root))))
+          (unless (uiop:directory-pathname-p p)
+            (let* ((full (namestring p))
+                   (rstr (namestring root))
+                   (rel (if (and (>= (length full) (length rstr))
+                                 (string= rstr (subseq full 0 (length rstr))))
+                            (subseq full (length rstr))
+                            (file-namestring p))))
+              (ignore-errors
+                (with-open-file (in p :direction :input :external-format :utf-8)
+                  (loop for line = (read-line in nil nil)
+                        for lno from 1
+                        while (and line (< (length hits) 120)) do
+                          (when (search pat line :test #'char-equal)
+                            (push (format nil "~A:~D: ~A" rel lno
+                                          (string-trim '(#\Space #\Tab) line))
+                                  hits))))))))))
+    (setf hits (nreverse hits))
+    (let* ((header (format nil ";; Project grep for ~S (~D matches) - press Return on any line to jump!"
+                           pat (length hits)))
+           (text (format nil "~A~%~{~A~^~%~}" header (or hits (list ";; (no matches)"))))
+           (existing (find "*grep*" (editor-buffers app) :key #'buffer-name :test #'string=))
+           (buf (or existing (make-editor-buffer :name "*grep*" :text text :sandbox-mode :generix))))
+      (setf (buffer-lines buf) (%string->lines-vector text)
+            (buffer-cursor-line buf) (if hits 1 0)
+            (buffer-cursor-col buf) 0
+            (buffer-scroll-line buf) 0
+            (buffer-scroll-col buf) 0
+            (buffer-modified-p buf) nil)
+      (unless existing
+        (push buf (editor-buffers app)))
+      (setf (editor-current-buffer app) buf
+            (editor-mode app) :normal
+            (editor-status-message app) (format nil "Grep ~S -> ~D matches" pat (length hits)))
+      (length hits))))
+
+(defun %follow-line-ref (app)
+  "If current line starts with path:line: (e.g. inside *grep*), open that file at that line."
+  (let* ((buf (editor-current-buffer app))
+         (line (aref (buffer-lines buf) (buffer-cursor-line buf)))
+         (c1 (position #\: line)))
+    (when (and c1 (> c1 1) (< (1+ c1) (length line)))
+      (let* ((path-part (subseq line 0 c1))
+             (rest (subseq line (1+ c1)))
+             (c2 (position #\: rest))
+             (lstr (if c2 (subseq rest 0 c2) rest))
+             (lno (and (> (length lstr) 0) (every #'digit-char-p lstr) (parse-integer lstr)))
+             (root (ignore-errors (asdf:system-source-directory :generix)))
+             (full (and lno root (probe-file (merge-pathnames path-part root)))))
+        (when full
+          (editor-open-file app full :line lno)
+          t)))))
+
 (defun %execute-ex-command (app win eng raw)
   (declare (ignore eng))
   (let* ((trimmed (string-trim '(#\Space #\Tab) raw))
@@ -1138,6 +1207,8 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
                (setf (editor-status-message app) "Usage: :e <filepath>")))
           ((or (string= cmd "b") (string= cmd "buffer"))
            (editor-switch-buffer app (when (and arg (> (length arg) 0)) arg)))
+          ((string= cmd "grep")
+           (editor-project-grep app arg))
           ((string= cmd "sandbox")
            (cond
              ((and arg (string-equal arg "bare"))
@@ -1156,13 +1227,20 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
       (error (c)
         (setf (editor-status-message app) (format nil "ERR: ~A" c))))))
 
-(defun %ensure-cursor-visible (buf visible-rows)
+(defun %ensure-cursor-visible (buf visible-rows &optional (visible-cols 72))
   (let ((cl (buffer-cursor-line buf))
-        (sl (buffer-scroll-line buf)))
+        (sl (buffer-scroll-line buf))
+        (cc (buffer-cursor-col buf))
+        (sc (buffer-scroll-col buf))
+        (vc (max 16 visible-cols)))
     (cond
       ((< cl sl) (setf (buffer-scroll-line buf) cl))
       ((>= cl (+ sl visible-rows))
-       (setf (buffer-scroll-line buf) (max 0 (- cl visible-rows -1)))))))
+       (setf (buffer-scroll-line buf) (max 0 (- cl visible-rows -1)))))
+    (cond
+      ((< cc sc) (setf (buffer-scroll-col buf) cc))
+      ((>= cc (+ sc vc))
+       (setf (buffer-scroll-col buf) (max 0 (- cc vc -4)))))))
 
 (defun %dispatch-editor-action (app win eng action)
   (declare (ignore win))
@@ -1302,6 +1380,11 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
        (setf (editor-minibuffer-active-p app) t
              (%editor-minibuffer-prompt app) ":"
              (editor-minibuffer-text app) "e "))
+      (:prompt-project-grep
+       (setf (editor-minibuffer-active-p app) t
+             (%editor-minibuffer-prompt app) ":"
+             (editor-minibuffer-text app) "grep "))
+      (:follow-line-ref (%follow-line-ref app))
       (:save-buffer
        (handler-case
            (let ((p (buffer-save buf)))
@@ -1365,10 +1448,13 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
               (target-l (min (max 0 (1- (length lines)))
                              (+ (buffer-scroll-line buf) row)))
               (insert-p (eq (editor-mode app) :insert))
-              (target-c (%col-for-pixel-x (aref lines target-l)
-                                          (%editor-viewport-code-x app)
-                                          lx
-                                          insert-p)))
+              (sc (buffer-scroll-col buf))
+              (raw-line (aref lines target-l))
+              (vis-line (if (< sc (length raw-line)) (subseq raw-line sc) ""))
+              (target-c (+ sc (%col-for-pixel-x vis-line
+                                                (%editor-viewport-code-x app)
+                                                lx
+                                                insert-p))))
          (when (member (editor-mode app) '(:visual :visual-line))
            (setf (editor-mode app) :normal))
          (setf (buffer-cursor-line buf) target-l
@@ -1528,7 +1614,7 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
       (setf (%editor-viewport-code-x app) code-x
             (%editor-viewport-code-y app) code-y
             (%editor-viewport-row-h app) row-h)
-      (%ensure-cursor-visible buf vis-rows)
+      (%ensure-cursor-visible buf vis-rows (max 16 (truncate (- code-right code-x) 8)))
 
       ;; Sunken Motif data well backdrop + gutter
       (canvas-fill-bevel-rect c well-x well-y well-w well-h
@@ -1553,12 +1639,15 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
         (multiple-value-bind (match-l match-c)
             (%find-matching-paren lines (buffer-cursor-line buf) (buffer-cursor-col buf))
           (let ((start-l (buffer-scroll-line buf))
+                (scol (buffer-scroll-col buf))
                 (vis-fill (bevel-ramp-base ar)))
             (dotimes (r vis-rows)
               (let ((li (+ start-l r))
                     (ry (+ code-y (* r row-h))))
                 (when (< li nlines)
-                  (let* ((line (aref lines li))
+                  (let* ((full-line (aref lines li))
+                         (full-len (length full-line))
+                         (line (if (< scol full-len) (subseq full-line scol) ""))
                          (llen (length line))
                          (is-cur (= li (buffer-cursor-line buf))))
                     ;; Active line tint
@@ -1586,8 +1675,8 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
                           (canvas-fill-rect c (+ well-x 3 gutter-w) ry
                                             (max 4 (- code-right (+ well-x 3 gutter-w)))
                                             row-h vis-fill)
-                          (let* ((hs (if (= li v-sl) (min v-sc llen) 0))
-                                 (he (if (= li v-el) (min (1+ v-ec) llen) llen))
+                          (let* ((hs (if (= li v-sl) (max 0 (min (- v-sc scol) llen)) 0))
+                                 (he (if (= li v-el) (max 0 (min (- (1+ v-ec) scol) llen)) llen))
                                  (hx1 (+ code-x (measure-text (subseq line 0 hs) :scale 1)))
                                  (hx2 (+ code-x (measure-text (subseq line 0 (max hs he)) :scale 1)))
                                  (hw (max 9 (- hx2 hx1))))
@@ -1596,23 +1685,27 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
                     (canvas-draw-text c (format nil "~3D" (1+ li)) (+ well-x 4) (+ ry 1)
                                       (if is-cur (theme-syn-kw th) (theme-muted-fg th)) :font :mono)
                     ;; Matching paren highlight box
-                    (when (and match-l (= li match-l))
-                      (let* ((px (+ code-x (measure-text (subseq line 0 (min match-c llen)) :scale 1)))
+                    (when (and match-l (= li match-l) (>= match-c scol))
+                      (let* ((mc (- match-c scol))
+                             (px (+ code-x (measure-text (subseq line 0 (min mc llen)) :scale 1)))
                              (pw (max 8 (measure-text "(" :scale 1))))
                         (canvas-fill-rect c px ry pw row-h (theme-search-bg th))
                         (canvas-stroke-rect c px ry pw row-h 1 (theme-search-border th))))
-                    ;; Syntax-colored spans
-                    (dolist (sp (%scan-lisp-line line th))
+                    ;; Syntax-colored spans (adjusted for horizontal scroll)
+                    (dolist (sp (%scan-lisp-line full-line th))
                       (destructuring-bind (a b col) sp
-                        (let* ((prefix (subseq line 0 a))
-                               (tok (subseq line a b))
-                               (tx (+ code-x (measure-text prefix :scale 1))))
-                          (when (< tx (- code-right 4))
-                            (canvas-draw-text c (truncate-text tok (max 1 (truncate (- code-right tx) 7)))
-                                              tx (+ ry 1) col :font :mono)))))
+                        (when (> b scol)
+                          (let* ((va (max 0 (- a scol)))
+                                 (vb (min llen (- b scol)))
+                                 (prefix (subseq line 0 va))
+                                 (tok (subseq line va vb))
+                                 (tx (+ code-x (measure-text prefix :scale 1))))
+                            (when (and (> (length tok) 0) (< tx (- code-right 4)))
+                              (canvas-draw-text c (truncate-text tok (max 1 (truncate (- code-right tx) 7)))
+                                                tx (+ ry 1) col :font :mono))))))
                     ;; Cursor indicator (block in Normal/Visual, thin bar in Insert)
                     (when is-cur
-                      (let* ((cc (min (buffer-cursor-col buf) llen))
+                      (let* ((cc (max 0 (min (- (buffer-cursor-col buf) scol) llen)))
                              (cx-pos (+ code-x (measure-text (subseq line 0 cc) :scale 1))))
                         (if (eq mode :insert)
                             (canvas-fill-rect c cx-pos ry 2 (- row-h 1) (theme-ok-fg th))

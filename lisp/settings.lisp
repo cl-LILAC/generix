@@ -31,6 +31,19 @@
         (let ((sname (setting-name s)))
           (format out "(setf (setting-value ~S :by :config) ~S)~%"
                   sname (setting-value sname))))
+      (format out "~%;;; --- Active Workspace Layout & Theme ---~%")
+      (format out "(when (and (boundp '*active-session*) *active-session*)~%")
+      (format out "  (let ((eng (session-engine *active-session*)))~%")
+      (format out "    (when eng~%")
+      (format out "      (invoke-command 'switch-layout-mode ~S))))~%"
+              (let ((sess-pkg (find-package :generix.session)))
+                (or (when sess-pkg
+                      (let* ((sym (find-symbol "*ACTIVE-SESSION*" sess-pkg))
+                             (sess (and sym (boundp sym) (symbol-value sym)))
+                             (efn (find-symbol "SESSION-ENGINE" sess-pkg))
+                             (eng (and sess efn (fboundp efn) (funcall efn sess))))
+                        (when eng (engine-layout-mode eng))))
+                    :master-stack)))
       (format out "~%;;; --- Global WM Keymap (:global-wm) ---~%")
       (let ((km (find-keymap :global-wm)))
         (when km

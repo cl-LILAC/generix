@@ -208,7 +208,7 @@ GLib.MainLoop().run()
           (canvas-fill-rect canvas 4 (+ y 4) 5 (- card-h 8) bar-col)
           ;; Header row: App name + close [x] gadget
           (canvas-draw-text canvas (truncate-text (string-upcase (notification-app-name n)) 18)
-                            14 (+ y 5) (theme-syn-kw th) :font :mono-small)
+                            14 (+ y 5) (bevel-ramp-base ar) :font :mono-bold)
           (let ((cx (- w 24))
                 (cy (+ y 4)))
             (canvas-fill-bevel-rect canvas cx cy 18 16
@@ -227,7 +227,7 @@ GLib.MainLoop().run()
                             14 (+ y 22) (bevel-ramp-fg cr) :font :ui-bold)
           (when (> (length (notification-body n)) 0)
             (canvas-draw-text canvas (truncate-text (notification-body n) 38)
-                              14 (+ y 42) (theme-muted-fg th) :font :ui-small))
+                              14 (+ y 42) (bevel-ramp-fg cr) :font :ui-small))
           ;; Card body click action
           (push (make-presentation-box :x (+ screen-x 2) :y (+ screen-y y 2) :w (- w 28) :h (- card-h 4)
                                        :object nobj :ptype 'presentation-object
@@ -269,7 +269,7 @@ GLib.MainLoop().run()
     ;; Time + prompt
     (multiple-value-bind (sec min hr) (get-decoded-time)
       (declare (ignore sec))
-      (canvas-draw-text canvas (format nil "~2,'0D:~2,'0D  —  Enter passphrase + Return to unlock" hr min)
+      (canvas-draw-text canvas (format nil "~2,'0D:~2,'0D  -  Enter passphrase + Return to unlock" hr min)
                         (+ bx 20) (+ by 48) (bevel-ramp-fg cr) :font :ui))
     ;; Sunken password well
     (canvas-fill-bevel-rect canvas (+ bx 20) (+ by 80) (- bw 40) 32
@@ -284,4 +284,4 @@ GLib.MainLoop().run()
     (when (and status-msg (> (length status-msg) 0))
       (canvas-draw-text canvas status-msg (+ bx 20) (+ by 126) (theme-warn-fg th) :font :mono-small))
     (canvas-draw-text canvas "Ctrl+Alt+F1..F12 emergency VT switch active in Tier 0"
-                      (+ bx 20) (+ by 154) (theme-muted-fg th) :font :ui-small)))
+                      (+ bx 20) (+ by 154) (bevel-ramp-fg cr) :font :ui-small)))

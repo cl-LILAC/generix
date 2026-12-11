@@ -653,6 +653,7 @@
    #:buffer-cursor-line
    #:buffer-cursor-col
    #:buffer-scroll-line
+   #:buffer-scroll-col
    #:buffer-modified-p
    #:buffer-package-name
    #:buffer-sandbox-mode
@@ -677,6 +678,7 @@
    #:editor-switch-buffer
    #:editor-jump-to-line
    #:editor-jump-to-symbol
+   #:editor-project-grep
    #:editor-sandbox-eval-form
    #:editor-sandbox-eval-buffer
    #:editor-promote-pending
@@ -710,6 +712,7 @@
    #:shell-run-command
    #:shell-poll-output
    #:shell-interrupt-job
+   #:shell-tab-complete
    #:*visual-commands*))
 
 (defpackage #:generix.palette

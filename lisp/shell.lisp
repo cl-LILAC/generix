@@ -517,6 +517,59 @@ or real non-blocking PTY subprocess."
       (obj
        (invoke-command 'inspect-anything obj)))))
 
+(defun %common-prefix (strings)
+  (when strings
+    (let ((pref (first strings)))
+      (dolist (s (rest strings))
+        (let ((mm (or (mismatch pref s) (min (length pref) (length s)))))
+          (setf pref (subseq pref 0 mm))))
+      pref)))
+
+(defun shell-tab-complete (app)
+  "Complete the current token in SHELL-APP-INPUT-BUFFER against files/dirs in CWD or common commands."
+  (let* ((buf (shell-app-input-buffer app))
+         (sp (position #\Space buf :from-end t))
+         (head (if sp (subseq buf 0 (1+ sp)) ""))
+         (tok (if sp (subseq buf (1+ sp)) buf))
+         (slash (position #\/ tok :from-end t))
+         (dir-prefix (if slash (subseq tok 0 (1+ slash)) ""))
+         (name-prefix (if slash (subseq tok (1+ slash)) tok))
+         (search-dir (if (> (length dir-prefix) 0)
+                         (merge-pathnames dir-prefix (uiop:ensure-directory-pathname (shell-app-cwd app)))
+                         (uiop:ensure-directory-pathname (shell-app-cwd app))))
+         (matches '()))
+    ;; 1) Directory & file matches in CWD/dir-prefix
+    (dolist (p (ignore-errors (directory (merge-pathnames (make-pathname :name :wild :type :wild) search-dir))))
+      (let* ((dir-p (uiop:directory-pathname-p p))
+             (base (if dir-p
+                       (concatenate 'string (car (last (pathname-directory p))) "/")
+                       (file-namestring p))))
+        (when (and base
+                   (>= (length base) (length name-prefix))
+                   (string= name-prefix (subseq base 0 (length name-prefix))))
+          (push (concatenate 'string dir-prefix base) matches))))
+    ;; 2) If completing first token with no slash, also match built-in / common commands
+    (when (and (null sp) (null slash))
+      (dolist (cmd '("cd" "clear" "ls" "git" "make" "rg" "grep" "cat" "sbcl" "alacritty" "firefox"))
+        (when (and (>= (length cmd) (length tok))
+                   (string= tok (subseq cmd 0 (length tok))))
+          (pushnew cmd matches :test #'string=))))
+    (setf matches (sort (remove-duplicates matches :test #'string=) #'string<))
+    (cond
+      ((null matches) nil)
+      ((= (length matches) 1)
+       (setf (shell-app-input-buffer app) (concatenate 'string head (first matches)))
+       (first matches))
+      (t
+       (let ((cp (%common-prefix matches)))
+         (when (> (length cp) (length tok))
+           (setf (shell-app-input-buffer app) (concatenate 'string head cp)))
+         (%shell-append-line app
+                             (format nil "completions: ~{~A~^  ~}"
+                                     (subseq matches 0 (min 8 (length matches))))
+                             :color #x9AA5CEFF)
+         cp)))))
+
 (defmethod app-handle-key ((app lisp-shell-app) win eng kc ks mods st)
   (declare (ignore win kc))
   (when (= st +hal-key-pressed+)
@@ -538,6 +591,18 @@ or real non-blocking PTY subprocess."
                     (seg (if nl (subseq clip 0 nl) clip)))
                (setf (shell-app-input-buffer app)
                      (concatenate 'string (shell-app-input-buffer app) seg)))))
+         t)
+        ((= ks #xFF09) ;; Tab -> path/command completion
+         (shell-tab-complete app)
+         t)
+        ((= ks #xFF55) ;; Page Up -> scrollback older
+         (setf (%shell-scroll-from-bottom app)
+               (min (max 0 (1- (length (shell-app-lines app))))
+                    (+ (%shell-scroll-from-bottom app) 8)))
+         t)
+        ((= ks #xFF56) ;; Page Down -> scrollback newer
+         (setf (%shell-scroll-from-bottom app)
+               (max 0 (- (%shell-scroll-from-bottom app) 8)))
          t)
         ((= ks #xFF0D) ;; Return -> run command
          (shell-run-command app (shell-app-input-buffer app))
