@@ -91,6 +91,54 @@
 ;;; Core Self-Documenting Desktop & WM Commands
 ;;; ---------------------------------------------------------------------------
 
+(defun %native-app-wants-kbd-grab-p (nw)
+  (let ((app (native-window-app nw)))
+    (or (typep app 'lisp-editor-app)
+        (typep app 'lisp-shell-app)
+        (typep app 'command-palette-app)
+        (typep app 'run-launcher-app)
+        (typep app 'wm-settings-app)
+        (and (typep app 'presentation-listener-app)
+             (listener-app-focused-p app)))))
+
+(defun %sync-focus-to-backend (session)
+  "Keep Tier 0 Wayland keyboard focus & input grab 100% synchronized with ENGINE-FOCUSED-SURFACE-ID."
+  (when (and session (session-engine session))
+    (let* ((eng (session-engine session))
+           (backend (engine-backend eng))
+           (fid (engine-focused-surface-id eng))
+           (active (engine-list-active-surfaces eng))
+           (entry (or (find fid active :key #'surface-entry-id)
+                      (first active))))
+      (when (and entry (/= (surface-entry-id entry) fid))
+        (setf (engine-focused-surface-id eng) (surface-entry-id entry)))
+      (cond
+        ((null entry)
+         (%disarm-key-repeat session)
+         (backend-focus-surface backend 0 +hal-handle-null+)
+         (backend-set-input-grab backend +hal-grab-none+))
+        ((eq (surface-entry-kind entry) :foreign)
+         (%disarm-key-repeat session)
+         (when (session-listener-win session)
+           (setf (listener-app-focused-p
+                  (native-window-app (session-listener-win session)))
+                 nil))
+         (backend-set-input-grab backend +hal-grab-none+)
+         (backend-focus-surface backend 0 (surface-entry-id entry)))
+        (t
+         (backend-focus-surface backend 0 +hal-handle-null+)
+         (let ((nw (and (typep (surface-entry-peer entry) 'native-lisp-window)
+                        (surface-entry-peer entry))))
+           (when (and (session-listener-win session)
+                      (not (eq nw (session-listener-win session))))
+             (setf (listener-app-focused-p
+                    (native-window-app (session-listener-win session)))
+                   nil))
+           (backend-set-input-grab backend
+                                   (if (and nw (%native-app-wants-kbd-grab-p nw))
+                                       +hal-grab-keyboard+
+                                       +hal-grab-none+))))))))
+
 (defun %mark-all-native-dirty (session)
   (setf (session-top-bar-dirty-p session) t)
   (when (session-front-panel session)
@@ -123,7 +171,7 @@
       (engine-mark-dirty (session-engine session)))))
 
 (define-command focus-window ((win desktop-window))
-    (:keybinding "Super-f")
+    (:keybinding nil)
   "Focus the given desktop window (native or foreign) and open it in the Inspector."
   (when (and *active-session* (typep win 'surface-entry))
     (let ((eng (session-engine *active-session*)))
@@ -131,15 +179,7 @@
       (when (surface-entry-floating-p win)
         (engine-raise-window eng (surface-entry-id win)))
       (%session-inspect *active-session* win 'desktop-window)
-      (if (eq (surface-entry-kind win) :foreign)
-          (progn
-            (setf (%session-repeat-active-p *active-session*) nil)
-            (backend-set-input-grab (engine-backend eng) +hal-grab-none+)
-            (backend-focus-surface (session-backend *active-session*) 0 (surface-entry-id win)))
-          (progn
-            (backend-focus-surface (session-backend *active-session*) 0 +hal-handle-null+)
-            (when (typep (surface-entry-peer win) 'native-lisp-window)
-              (setf (native-window-dirty-p (surface-entry-peer win)) t))))
+      (%sync-focus-to-backend *active-session*)
       (%mark-all-native-dirty *active-session*)))
   win)
 
@@ -245,6 +285,7 @@
                       (delete nw (session-native-windows *active-session*))))))
         (when (session-hud *active-session*)
           (setf (hud-dirty-p (session-hud *active-session*)) t))
+        (%sync-focus-to-backend *active-session*)
         (%mark-all-native-dirty *active-session*))
       target)))
 
@@ -281,14 +322,12 @@
       next)))
 
 (define-command switch-activity ((activity desktop-activity))
-    (:keybinding "Super-1..3")
+    (:keybinding "Super-1..4")
   "Switch the active Genera Activity / workspace."
   (when *active-session*
     (let ((eng (session-engine *active-session*)))
       (engine-set-activity eng activity)
-      (let ((wins (engine-list-active-surfaces eng)))
-        (when (and wins (eq (surface-entry-kind (first wins)) :foreign))
-          (backend-focus-surface (engine-backend eng) 0 (surface-entry-id (first wins)))))
+      (%sync-focus-to-backend *active-session*)
       (%mark-all-native-dirty *active-session*)
       activity)))
 
@@ -307,6 +346,7 @@
   (declare (ignore obj))
   (when *active-session*
     (let ((w (engine-focus-next (session-engine *active-session*))))
+      (%sync-focus-to-backend *active-session*)
       (%mark-all-native-dirty *active-session*)
       w)))
 
@@ -316,6 +356,7 @@
   (declare (ignore obj))
   (when *active-session*
     (let ((w (engine-focus-prev (session-engine *active-session*))))
+      (%sync-focus-to-backend *active-session*)
       (%mark-all-native-dirty *active-session*)
       w)))
 
@@ -333,8 +374,14 @@
   "Toggle floating vs tiled mode for OBJ (or the currently focused window)."
   (when *active-session*
     (let* ((eng (session-engine *active-session*))
-           (sid (when (typep obj 'surface-entry) (surface-entry-id obj)))
-           (w (engine-toggle-floating eng sid)))
+           (sid (or (when (typep obj 'surface-entry) (surface-entry-id obj))
+                    (let ((fid (engine-focused-surface-id eng)))
+                      (if (/= fid +hal-handle-null+)
+                          fid
+                          (let ((first-w (first (engine-list-active-surfaces eng))))
+                            (when first-w (surface-entry-id first-w)))))))
+           (w (when sid (engine-toggle-floating eng sid))))
+      (%sync-focus-to-backend *active-session*)
       (%mark-all-native-dirty *active-session*)
       w)))
 
@@ -486,16 +533,23 @@
 
 (define-command open-palette ((obj presentation-object))
     (:keybinding "Super-p / Alt-x")
-  "Open the centered floating fuzzy Command, File, Window, Buffer, and Discovery Palette."
+  "Toggle the centered floating fuzzy Command, File, Window, Buffer, and Discovery Palette."
   (declare (ignore obj))
   (when (and *active-session* (eq (session-workspace-mode *active-session*) :workspace))
     (let* ((session *active-session*)
            (eng (session-engine session))
-           (pw (session-palette-win session)))
-      (unless (and pw (surface-entry-active-p (window-entry pw)))
-        (setf pw (launch-application 'command-palette eng)
-              (session-palette-win session) pw)
-        (push pw (session-native-windows session)))
+           (pw (session-palette-win session))
+           (lw (session-launcher-win session)))
+      ;; Close Run Launcher if open so modals never stack on each other
+      (when (and lw (surface-entry-active-p (window-entry lw)))
+        (invoke-command 'close-window (window-entry lw)))
+      ;; If Palette is already open on the current Activity, toggle it closed!
+      (when (and pw (surface-entry-active-p (window-entry pw)))
+        (invoke-command 'close-window (window-entry pw))
+        (return-from open-palette nil))
+      (setf pw (launch-application 'command-palette eng)
+            (session-palette-win session) pw)
+      (push pw (session-native-windows session))
       (let* ((entry (window-entry pw))
              (out-w (engine-output-width eng))
              (out-h (engine-output-height eng))
@@ -511,23 +565,29 @@
         (engine-raise-window eng (surface-entry-id entry))
         (palette-refresh-candidates (native-window-app pw) eng eapp)
         (setf (engine-focused-surface-id eng) (surface-entry-id entry))
-        (backend-focus-surface (engine-backend eng) 0 +hal-handle-null+)
-        (backend-set-input-grab (engine-backend eng) +hal-grab-keyboard+))
+        (%sync-focus-to-backend session))
       (%mark-all-native-dirty session)
       pw)))
 
 (define-command open-launcher ((obj presentation-object))
     (:keybinding "Super-Space / Super-r")
-  "Open the fast dmenu-style Run Launcher for installed .desktop apps and $PATH executables."
+  "Toggle the fast dmenu-style Run Launcher for installed .desktop apps and $PATH executables."
   (declare (ignore obj))
   (when (and *active-session* (eq (session-workspace-mode *active-session*) :workspace))
     (let* ((session *active-session*)
            (eng (session-engine session))
-           (lw (session-launcher-win session)))
-      (unless (and lw (surface-entry-active-p (window-entry lw)))
-        (setf lw (launch-application 'run-launcher eng)
-              (session-launcher-win session) lw)
-        (push lw (session-native-windows session)))
+           (lw (session-launcher-win session))
+           (pw (session-palette-win session)))
+      ;; Close Command Palette if open so modals never stack on each other
+      (when (and pw (surface-entry-active-p (window-entry pw)))
+        (invoke-command 'close-window (window-entry pw)))
+      ;; If Run Launcher is already open, toggle it closed cleanly!
+      (when (and lw (surface-entry-active-p (window-entry lw)))
+        (invoke-command 'close-window (window-entry lw))
+        (return-from open-launcher nil))
+      (setf lw (launch-application 'run-launcher eng)
+            (session-launcher-win session) lw)
+      (push lw (session-native-windows session))
       (let* ((entry (window-entry lw))
              (out-w (engine-output-width eng))
              (out-h (engine-output-height eng))
@@ -540,8 +600,7 @@
         (engine-raise-window eng (surface-entry-id entry))
         (launcher-refresh-candidates (native-window-app lw) eng)
         (setf (engine-focused-surface-id eng) (surface-entry-id entry))
-        (backend-focus-surface (engine-backend eng) 0 +hal-handle-null+)
-        (backend-set-input-grab (engine-backend eng) +hal-grab-keyboard+))
+        (%sync-focus-to-backend session))
       (%mark-all-native-dirty session)
       lw)))
 
@@ -773,8 +832,19 @@ presentation pills into scrollback."
          (clean-mods (logand mods #x4D)))
     (multiple-value-bind (cmd arg found-p)
         (lookup-key *global-keymap* clean-mods keysym)
+      (when (and (not found-p) (<= #x41 keysym #x5A))
+        (multiple-value-setq (cmd arg found-p)
+          (lookup-key *global-keymap* clean-mods (+ keysym 32))))
       (when found-p
         (invoke-command cmd arg)
+        (let ((fp (session-front-panel session)))
+          (when fp
+            (front-panel-set-mouse-doc
+             fp
+             (format nil "[WM] ~A -> ~A"
+                     (format-key-chord clean-mods keysym)
+                     (string-downcase (symbol-name cmd)))
+             "Focus / Interact" "Splice into Listener" "Inspect / Actions" nil)))
         t))))
 
 (defun %resize-top-bar (session new-w)

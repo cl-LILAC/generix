@@ -1478,16 +1478,32 @@ static void on_keyboard_modifiers(struct wl_listener *listener, void *data) {
     wlr_seat_keyboard_notify_modifiers(kb->ctx->seat, &kb->wlr_keyboard->modifiers);
 }
 
+static uint32_t combined_keyboard_modifiers(hal_ctx_t *ctx, struct wlr_keyboard *primary) {
+    uint32_t mods = primary ? wlr_keyboard_get_modifiers(primary) : 0u;
+    struct hal_keyboard *k;
+    wl_list_for_each(k, &ctx->keyboards, link) {
+        if (k->wlr_keyboard) {
+            mods |= wlr_keyboard_get_modifiers(k->wlr_keyboard);
+        }
+    }
+    return mods;
+}
+
 static void on_keyboard_key(struct wl_listener *listener, void *data) {
     struct hal_keyboard *kb = wl_container_of(listener, kb, key);
     struct wlr_keyboard_key_event *kev = data;
     hal_ctx_t *ctx = kb->ctx;
 
-    uint32_t mods = wlr_keyboard_get_modifiers(kb->wlr_keyboard);
+    uint32_t mods = combined_keyboard_modifiers(ctx, kb->wlr_keyboard);
     uint32_t keycode = kev->keycode + 8u;
     const xkb_keysym_t *syms = NULL;
     int nsyms = xkb_state_key_get_syms(kb->wlr_keyboard->xkb_state, keycode, &syms);
     uint32_t keysym = (nsyms > 0 && syms) ? (uint32_t)syms[0] : 0u;
+    /* Normalize Space (evdev 57) & Escape (evdev 1) when Super is held so XKB shift-levels never break WM chords */
+    if (mods & WLR_MODIFIER_LOGO) {
+        if (kev->keycode == 57u) keysym = XKB_KEY_space;
+        else if (kev->keycode == 1u) keysym = XKB_KEY_Escape;
+    }
     uint32_t state = (kev->state == WL_KEYBOARD_KEY_STATE_PRESSED) ? HAL_KEY_PRESSED : HAL_KEY_RELEASED;
 
     hal_event_t ev;

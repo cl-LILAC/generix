@@ -994,8 +994,8 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
               (surface-entry-z-order entry) 0
               (surface-entry-float-x entry) 0
               (surface-entry-float-y entry) 0
-              (surface-entry-float-width entry) (if (> w 0) w 0)
-              (surface-entry-float-height entry) (if (> h 0) h 0)
+              (surface-entry-float-width entry) 0
+              (surface-entry-float-height entry) 0
               (surface-entry-active-p entry) t
               (surface-entry-app-id entry) app-id
               (surface-entry-title entry) title)

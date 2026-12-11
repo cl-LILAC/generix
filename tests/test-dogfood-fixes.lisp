@@ -96,7 +96,13 @@
                ;; Esc closes launcher cleanly
                (send-key session #xFF1B 0)
                (check "Esc closed dmenu Run Launcher cleanly"
-                      (not (surface-entry-active-p (window-entry lw))))))
+                      (not (surface-entry-active-p (window-entry lw))))
+               ;; Pressing Super+Space twice toggles launcher open then closed cleanly
+               (send-key session #x20 #x40)
+               (let ((lw2 (session-launcher-win session)))
+                 (send-key session #x20 #x40)
+                 (check "Second Super+Space toggled dmenu Run Launcher closed cleanly"
+                        (and lw2 (not (surface-entry-active-p (window-entry lw2))))))))
 
            ;; 4) Small 6px click jitter on tiled titlebar does NOT float window
            (let* ((e (window-entry (session-listener-win session)))
@@ -142,9 +148,20 @@
                                                     :key #'surface-entry-app-id :test #'string-equal)))
                               do (session-step session :timeout-ms 20)
                                  (sleep 0.02)))
-                      (check "real GTK4 Wayland client (zenity) mapped cleanly without SIGFPE"
-                             (not (null (find "zenity" (engine-list-all-active-surfaces eng)
-                                              :key #'surface-entry-app-id :test #'string-equal)))))
+                      (let ((zwin (find "zenity" (engine-list-all-active-surfaces eng)
+                                        :key #'surface-entry-app-id :test #'string-equal)))
+                        (check "real GTK4 Wayland client (zenity) mapped cleanly without SIGFPE"
+                               (not (null zwin)))
+                        (when zwin
+                          (setf (engine-focused-surface-id eng) (surface-entry-id zwin))
+                          (send-key session #x20 #x41) ;; Super+Shift+Space -> float
+                          (check "Super+Shift+Space floats foreign window centered (not stuck at 0,0)"
+                                 (and (surface-entry-floating-p zwin)
+                                      (> (surface-entry-float-x zwin) 0)
+                                      (> (surface-entry-float-y zwin) 0)))
+                          (send-key session #x20 #x41) ;; Super+Shift+Space -> tile back
+                          (check "Second Super+Shift+Space tiles foreign window back cleanly"
+                                 (not (surface-entry-floating-p zwin))))))
                  (ignore-errors (sb-ext:process-kill zproc 15))
                  (ignore-errors (sb-ext:process-wait zproc))
                  (pump session 2 0.01))))

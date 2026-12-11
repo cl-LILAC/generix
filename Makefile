@@ -25,7 +25,7 @@ $(BUILD_DIR):
 mock: $(MOCK_SO)
 
 $(MOCK_SO): c/hal.h c/hal_mock.c | $(BUILD_DIR)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ c/hal_mock.c
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@.tmp c/hal_mock.c && mv -f $@.tmp $@
 
 $(XDG_HDR): | $(BUILD_DIR)
 	wayland-scanner server-header \
@@ -34,17 +34,17 @@ $(XDG_HDR): | $(BUILD_DIR)
 wlroots: $(WLROOTS_SO)
 
 $(WLROOTS_SO): c/hal.h c/hal_wlroots.c $(XDG_HDR) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) $(WLR_CFLAGS) $(LDFLAGS) -o $@ c/hal_wlroots.c $(WLR_LIBS)
+	$(CC) $(CFLAGS) $(WLR_CFLAGS) $(LDFLAGS) -o $@.tmp c/hal_wlroots.c $(WLR_LIBS) && mv -f $@.tmp $@
 
 font: $(FONT_SO)
 
 $(FONT_SO): c/font_ft.c | $(BUILD_DIR)
-	$(CC) $(CFLAGS) $(FT_CFLAGS) $(LDFLAGS) -o $@ c/font_ft.c $(FT_LIBS)
+	$(CC) $(CFLAGS) $(FT_CFLAGS) $(LDFLAGS) -o $@.tmp c/font_ft.c $(FT_LIBS) && mv -f $@.tmp $@
 
 pty: $(PTY_SO)
 
 $(PTY_SO): c/pty_helper.c | $(BUILD_DIR)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ c/pty_helper.c -lutil
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@.tmp c/pty_helper.c -lutil && mv -f $@.tmp $@
 
 test: mock
 	sbcl --noinform --non-interactive --load tests/run-tests.lisp
