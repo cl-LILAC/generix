@@ -64,7 +64,8 @@ typedef enum hal_surface_request_kind {
     HAL_REQ_RESIZE     = 2,
     HAL_REQ_MAXIMIZE   = 3,
     HAL_REQ_FULLSCREEN = 4,
-    HAL_REQ_CLOSE      = 5
+    HAL_REQ_CLOSE      = 5,
+    HAL_REQ_ACTIVATE   = 6
 } hal_surface_request_kind_t;
 
 /* Fixed 64-byte event record (single cache line, zero heap pointers) */
@@ -295,8 +296,9 @@ void         hal_set_emergency_chord(hal_ctx_t *ctx, uint32_t modifiers, uint32_
 #define HAL_GRAB_POINTER  2u
 void         hal_set_input_grab(hal_ctx_t *ctx, uint32_t grab_flags);
 
-/* Display socket name (e.g. "wayland-2") and RGBA frame readback for screenshots/thumbnails */
+/* Display socket name (e.g. "wayland-2"), XWayland DISPLAY (e.g. ":0"), and RGBA readback */
 const char  *hal_get_display_name(hal_ctx_t *ctx);
+const char  *hal_get_xwayland_display(hal_ctx_t *ctx);
 int          hal_capture_rgba(hal_ctx_t *ctx, hal_handle_t output_id,
                               uint8_t *out_rgba, uint32_t max_bytes,
                               uint32_t *out_width, uint32_t *out_height);

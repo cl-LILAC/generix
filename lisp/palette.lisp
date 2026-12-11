@@ -94,14 +94,16 @@
     (refresh-desktop-apps))
   *desktop-app-cache*)
 
-(defun launch-desktop-app (entry &optional display-name)
-  "Launch a DESKTOP-APP-ENTRY asynchronously with Generix's Wayland display environment."
+(defun launch-desktop-app (entry &optional display-name xdisplay-name)
+  "Launch a DESKTOP-APP-ENTRY asynchronously with Generix's Wayland + XWayland environment."
   (let* ((cmd (desktop-app-exec entry))
          (shell-cmd (if (desktop-app-terminal-p entry)
                         (format nil "alacritty -e /bin/sh -c ~S" cmd)
                         cmd))
          (env-args (append (when (and (stringp display-name) (> (length display-name) 0))
                              (list (format nil "WAYLAND_DISPLAY=~A" display-name)))
+                           (when (and (stringp xdisplay-name) (> (length xdisplay-name) 0))
+                             (list (format nil "DISPLAY=~A" xdisplay-name)))
                            (list "XDG_SESSION_TYPE=wayland"
                                  "XDG_CURRENT_DESKTOP=generix"
                                  "MOZ_ENABLE_WAYLAND=1"
@@ -230,7 +232,8 @@
                                 (otherwise (launch-application aname engine)))))
                 items))))
     ;; 2b) Installed Linux XDG .desktop Applications
-    (let ((disp (ignore-errors (backend-display-name (engine-backend engine)))))
+    (let ((disp (ignore-errors (backend-display-name (engine-backend engine))))
+          (xdisp (ignore-errors (backend-xwayland-display (engine-backend engine)))))
       (dolist (dapp (list-desktop-apps))
         (let ((da dapp))
           (push (make-palette-item
@@ -240,7 +243,7 @@
                              (desktop-app-comment da)
                              (desktop-app-exec da))
                  :object da
-                 :action-fn (lambda () (launch-desktop-app da disp)))
+                 :action-fn (lambda () (launch-desktop-app da disp xdisp)))
                 items))))
     ;; 3) Active Windows across all Activities
     (dolist (surf (engine-list-all-active-surfaces engine))

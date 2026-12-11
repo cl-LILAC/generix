@@ -42,6 +42,7 @@
 (defconstant +hal-req-maximize+   3)
 (defconstant +hal-req-fullscreen+ 4)
 (defconstant +hal-req-close+      5)
+(defconstant +hal-req-activate+   6)
 
 ;; Cursor shapes (HAL_CURSOR_*)
 (defconstant +hal-cursor-default+ 0)
@@ -101,6 +102,8 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
    "Release a previously allocated backend texture.")
   (:generic backend-display-name (backend)
    "Return the display/socket identifier (e.g. wayland-2) exposed by the backend.")
+  (:generic backend-xwayland-display (backend)
+   "Return the lazy XWayland DISPLAY name (e.g. :0) if active, or empty string.")
   (:generic backend-capture-rgba (backend output-id)
    "Capture the latest composited frame as (VALUES OCTETS WIDTH HEIGHT), or NIL on failure.")
   (:generic backend-set-emergency-chord (backend modifiers keycode)
@@ -231,6 +234,10 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
   (texture-id (sb-alien:unsigned 64)))
 
 (sb-alien:define-alien-routine ("hal_get_display_name" %hal-get-display-name)
+    sb-alien:c-string
+  (ctx sb-sys:system-area-pointer))
+
+(sb-alien:define-alien-routine ("hal_get_xwayland_display" %hal-get-xwayland-display)
     sb-alien:c-string
   (ctx sb-sys:system-area-pointer))
 
@@ -404,9 +411,12 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
 (defun event-target (sap)      (sb-sys:sap-ref-64 sap 16))
 
 ;; u.output at offset 24: x(24), y(28), width(32), height(36), refresh_mhz(40), scale_fp(44)
+(defun event-output-x (sap)           (sb-sys:signed-sap-ref-32 sap 24))
+(defun event-output-y (sap)           (sb-sys:signed-sap-ref-32 sap 28))
 (defun event-output-width (sap)       (sb-sys:sap-ref-32 sap 32))
 (defun event-output-height (sap)      (sb-sys:sap-ref-32 sap 36))
 (defun event-output-refresh-mhz (sap) (sb-sys:sap-ref-32 sap 40))
+(defun event-output-scale-fp (sap)    (sb-sys:sap-ref-32 sap 44))
 
 ;; u.frame at offset 24: frame_seq(24), present_time_ns(32), next_deadline_ns(40)
 (defun event-frame-seq (sap)          (sb-sys:sap-ref-64 sap 24))
@@ -630,6 +640,9 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
 
 (defmethod backend-display-name ((backend c-hal-backend))
   (%hal-get-display-name (c-hal-backend-ctx backend)))
+
+(defmethod backend-xwayland-display ((backend c-hal-backend))
+  (%hal-get-xwayland-display (c-hal-backend-ctx backend)))
 
 (defmethod backend-capture-rgba ((backend c-hal-backend) output-id)
   (let* ((max-w 4096)

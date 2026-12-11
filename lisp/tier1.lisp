@@ -1,6 +1,16 @@
 (in-package #:generix.tier1)
 
 (defconstant +max-managed-surfaces+ 256)
+(defconstant +max-managed-outputs+ 16)
+
+(defstruct output-entry
+  (id 0 :type (unsigned-byte 64))
+  (x 0 :type fixnum)
+  (y 0 :type fixnum)
+  (width 0 :type (unsigned-byte 32))
+  (height 0 :type (unsigned-byte 32))
+  (scale-fp 65536 :type (unsigned-byte 32))
+  (active-p nil :type boolean))
 
 (defstruct surface-entry
   (id 0 :type (unsigned-byte 64))
@@ -45,6 +55,8 @@
   (output-id 0 :type (unsigned-byte 64))
   (output-width 1920 :type (unsigned-byte 32))
   (output-height 1080 :type (unsigned-byte 32))
+  (outputs (make-array +max-managed-outputs+) :type simple-vector)
+  (output-count 0 :type fixnum)
   (surface-count 0 :type fixnum)
   (surfaces (make-array +max-managed-surfaces+) :type simple-vector)
   (active-activity :dev :type symbol)
@@ -454,15 +466,69 @@ cleanly in true painter's order."
   engine)
 
 (defun make-tier1-engine (backend &key (arena-bytes (* 2 1024 1024)))
-  (let ((surfaces (make-array +max-managed-surfaces+)))
+  (let ((surfaces (make-array +max-managed-surfaces+))
+        (outputs (make-array +max-managed-outputs+)))
     (dotimes (i +max-managed-surfaces+)
       (setf (svref surfaces i) (make-surface-entry)))
+    (dotimes (i +max-managed-outputs+)
+      (setf (svref outputs i) (make-output-entry)))
     (%make-tier1-engine
      :backend backend
      :fbuf-off-ops (backend-fbuf-off-ops backend)
      :arena (sb-vm:new-arena arena-bytes)
      :layout-hook (make-guarded-hook :layout-frame 'default-tiled-layout)
+     :outputs outputs
      :surfaces surfaces)))
+
+(defun engine-list-outputs (engine)
+  "Return a list of all active connected OUTPUT-ENTRY records."
+  (loop for i below (engine-output-count engine)
+        for o = (svref (engine-outputs engine) i)
+        when (output-entry-active-p o) collect o))
+
+(defun %upsert-output (engine oid ox oy ow oh scale-fp)
+  (let ((outs (engine-outputs engine))
+        (n (engine-output-count engine))
+        (found nil))
+    (dotimes (i n)
+      (let ((o (the output-entry (svref outs i))))
+        (when (and (output-entry-active-p o) (= (output-entry-id o) oid))
+          (setf found o)
+          (return))))
+    (unless found
+      (dotimes (i n)
+        (let ((o (the output-entry (svref outs i))))
+          (unless (output-entry-active-p o)
+            (setf found o)
+            (return))))
+      (when (and (null found) (< n +max-managed-outputs+))
+        (setf found (the output-entry (svref outs n)))
+        (incf (engine-output-count engine))))
+    (when found
+      (setf (output-entry-id found) oid
+            (output-entry-x found) ox
+            (output-entry-y found) oy
+            (output-entry-width found) ow
+            (output-entry-height found) oh
+            (output-entry-scale-fp found) (if (> scale-fp 0) scale-fp 65536)
+            (output-entry-active-p found) t))
+    found))
+
+(defun %remove-output (engine oid)
+  (let ((outs (engine-outputs engine))
+        (n (engine-output-count engine)))
+    (dotimes (i n)
+      (let ((o (the output-entry (svref outs i))))
+        (when (and (output-entry-active-p o) (= (output-entry-id o) oid))
+          (setf (output-entry-active-p o) nil
+                (output-entry-id o) +hal-handle-null+))))
+    (when (= (engine-output-id engine) oid)
+      (let ((fallback (first (engine-list-outputs engine))))
+        (if fallback
+            (setf (engine-output-id engine) (output-entry-id fallback)
+                  (engine-output-width engine) (output-entry-width fallback)
+                  (engine-output-height engine) (output-entry-height fallback))
+            (setf (engine-output-id engine) +hal-handle-null+))))))
 
 (defun destroy-tier1-engine (engine)
   (when (engine-arena engine)
@@ -932,21 +998,42 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
       ((= kind +hal-ev-frame-tick+)
        nil)
       ((= kind +hal-ev-output-added+)
-       (setf (engine-output-id engine) (event-target ev-sap)
-             (engine-output-width engine) (event-output-width ev-sap)
-             (engine-output-height engine) (event-output-height ev-sap)
-             (engine-scene-dirty-p engine) t))
+       (let ((oid (event-target ev-sap))
+             (ox (event-output-x ev-sap))
+             (oy (event-output-y ev-sap))
+             (ow (event-output-width ev-sap))
+             (oh (event-output-height ev-sap))
+             (sc (event-output-scale-fp ev-sap)))
+         (%upsert-output engine oid ox oy ow oh sc)
+         (when (= (engine-output-id engine) +hal-handle-null+)
+           (setf (engine-output-id engine) oid
+                 (engine-output-width engine) ow
+                 (engine-output-height engine) oh))
+         (setf (engine-scene-dirty-p engine) t)))
       ((= kind +hal-ev-output-changed+)
-       (let ((w (event-output-width ev-sap))
-             (h (event-output-height ev-sap)))
-         (setf (engine-output-width engine) w
-               (engine-output-height engine) h
-               (engine-scene-dirty-p engine) t)
+       (let ((oid (event-target ev-sap))
+             (ox (event-output-x ev-sap))
+             (oy (event-output-y ev-sap))
+             (w (event-output-width ev-sap))
+             (h (event-output-height ev-sap))
+             (sc (event-output-scale-fp ev-sap)))
+         (%upsert-output engine oid ox oy w h sc)
+         (when (or (= (engine-output-id engine) oid)
+                   (= (engine-output-id engine) +hal-handle-null+))
+           (setf (engine-output-id engine) oid
+                 (engine-output-width engine) w
+                 (engine-output-height engine) h))
+         (setf (engine-scene-dirty-p engine) t)
          (sb-vm:without-arena
            (engine-reconfigure-surfaces engine)
            (let ((cb (engine-input-callback engine)))
              (when (functionp cb)
                (funcall cb :output-changed w h 0 0))))))
+      ((= kind +hal-ev-output-removed+)
+       (sb-vm:without-arena
+         (%remove-output engine (event-target ev-sap))
+         (setf (engine-scene-dirty-p engine) t)
+         (engine-reconfigure-surfaces engine)))
       ((= kind +hal-ev-surface-map+)
        (sb-vm:without-arena
          (let ((app-id (ring-decode-utf8 strings-sap

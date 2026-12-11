@@ -85,7 +85,10 @@ test-motif-theme: wlroots font pty
 test-dogfood-a: wlroots font pty
 	sbcl --noinform --non-interactive --load tests/test-dogfood-a.lisp
 
-test-all: test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-dogfood-a
+test-dogfood-b-protocols: wlroots font pty
+	sbcl --noinform --non-interactive --load tests/test-dogfood-b-protocols.lisp
+
+test-all: test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-dogfood-a test-dogfood-b-protocols
 
 run-nested: wlroots font pty
 	sbcl --noinform --load scripts/run-nested.lisp

@@ -987,7 +987,11 @@ and any open pop-up subpanel drawer."
              ((= b +hal-req-move+)
               (%begin-window-drag session surf :move (engine-pointer-x eng) (engine-pointer-y eng)))
              ((= b +hal-req-resize+)
-              (%begin-window-drag session surf :resize (engine-pointer-x eng) (engine-pointer-y eng)))))))
+              (%begin-window-drag session surf :resize (engine-pointer-x eng) (engine-pointer-y eng)))
+             ((= b +hal-req-activate+)
+              (unless (eq (surface-entry-activity surf) (engine-active-activity eng))
+                (invoke-command 'switch-activity (surface-entry-activity surf)))
+              (invoke-command 'focus-window surf))))))
       (:pointer-motion
        (cond
          ;; Pending tiled-titlebar drag: trigger auto-float move once pointer moves > 5px
@@ -1689,18 +1693,23 @@ wait for HAL events, and commit to Tier 0 ONLY when scene or native pane state a
                (session-step session :timeout-ms 16))))
       (destroy-desktop-session session))))
 
-(defun %export-dbus-wayland-env (display-name)
-  "Propagate WAYLAND_DISPLAY and XDG_CURRENT_DESKTOP to systemd/D-Bus for portals & browsers."
+(defun %export-dbus-wayland-env (display-name &optional xdisplay-name)
+  "Propagate WAYLAND_DISPLAY, DISPLAY (XWayland), and XDG_CURRENT_DESKTOP to systemd/D-Bus."
   (when (and (stringp display-name) (> (length display-name) 0))
-    (ignore-errors
-      (sb-ext:run-program
-       "/usr/bin/env"
-       (list (format nil "WAYLAND_DISPLAY=~A" display-name)
-             "XDG_CURRENT_DESKTOP=generix"
-             "XDG_SESSION_TYPE=wayland"
-             "dbus-update-activation-environment" "--systemd"
-             "WAYLAND_DISPLAY" "XDG_CURRENT_DESKTOP" "XDG_SESSION_TYPE")
-       :wait nil :output nil :error nil))))
+    (let* ((has-x (and (stringp xdisplay-name) (> (length xdisplay-name) 0)))
+           (env-vars (append (list (format nil "WAYLAND_DISPLAY=~A" display-name)
+                                   "XDG_CURRENT_DESKTOP=generix"
+                                   "XDG_SESSION_TYPE=wayland")
+                             (when has-x (list (format nil "DISPLAY=~A" xdisplay-name)))))
+           (names (append '("WAYLAND_DISPLAY" "XDG_CURRENT_DESKTOP" "XDG_SESSION_TYPE")
+                          (when has-x '("DISPLAY")))))
+      (ignore-errors
+        (sb-ext:run-program
+         "/usr/bin/env"
+         (append env-vars
+                 (list "dbus-update-activation-environment" "--systemd")
+                 names)
+         :wait nil :output nil :error nil)))))
 
 (defun run-standalone-session (&key (repl-port 4005) (spawn-terminal-p t))
   "Launch generix directly on bare DRM/KMS (Milestone 2 unified workspace).
@@ -1711,7 +1720,8 @@ Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for saf
     (unwind-protect
          (progn
            (ignore-errors (load-user-config))
-           (%export-dbus-wayland-env (session-display-name session))
+           (%export-dbus-wayland-env (session-display-name session)
+                                     (backend-xwayland-display (session-backend session)))
            (let ((repl-kind (session-start-repl-server session :port repl-port)))
              (format t "~%=== generix standalone DRM/KMS workspace running ===~%")
              (format t "  Output: ~Dx~D  WAYLAND_DISPLAY=~A~%"

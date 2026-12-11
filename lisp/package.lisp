@@ -162,6 +162,7 @@
    #:+hal-req-maximize+
    #:+hal-req-fullscreen+
    #:+hal-req-close+
+   #:+hal-req-activate+
    #:+hal-cursor-default+
    #:+hal-cursor-pointer+
    #:+hal-cursor-text+
@@ -194,6 +195,7 @@
    #:backend-upload-texture
    #:backend-destroy-texture
    #:backend-display-name
+   #:backend-xwayland-display
    #:backend-capture-rgba
    #:backend-set-emergency-chord
    #:backend-set-input-grab
@@ -215,9 +217,12 @@
    #:event-flags
    #:event-time-ns
    #:event-target
+   #:event-output-x
+   #:event-output-y
    #:event-output-width
    #:event-output-height
    #:event-output-refresh-mhz
+   #:event-output-scale-fp
    #:event-frame-seq
    #:event-key-keycode
    #:event-key-keysym
@@ -299,9 +304,18 @@
    #:engine-scene-dirty-p
    #:engine-mark-dirty
    #:engine-emergency-triggered-p
+   #:output-entry
+   #:output-entry-id
+   #:output-entry-x
+   #:output-entry-y
+   #:output-entry-width
+   #:output-entry-height
+   #:output-entry-scale-fp
+   #:output-entry-active-p
    #:engine-output-id
    #:engine-output-width
    #:engine-output-height
+   #:engine-list-outputs
    #:engine-surface-count
    #:engine-surface-at
    #:engine-list-active-surfaces
