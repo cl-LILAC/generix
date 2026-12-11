@@ -650,7 +650,8 @@ integrated Genera Mouse-Documentation Strip into CANVAS."
   (case drawer
     (:editor
      (let ((items '()))
-       (when (and editor-win (typep (native-window-app editor-win) 'lisp-editor-app))
+       (when (and (native-window-live-p editor-win)
+                  (typep (native-window-app editor-win) 'lisp-editor-app))
          (let ((eapp (native-window-app editor-win)))
            (dolist (b (subseq (editor-buffers eapp) 0 (min 4 (length (editor-buffers eapp)))))
              (let ((buf b))

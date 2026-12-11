@@ -596,6 +596,7 @@
    #:native-window-scroll-offset
    #:make-native-lisp-window
    #:destroy-native-lisp-window
+   #:native-window-live-p
    #:native-window-sync
    #:native-window-hit-test
    #:launch-application

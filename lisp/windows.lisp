@@ -120,17 +120,27 @@
     (setf (slot-value win 'entry) entry)
     win))
 
+(defun native-window-live-p (win)
+  "Return T iff WIN is a currently open NATIVE-LISP-WINDOW whose SURFACE-ENTRY slot
+has NOT been closed or recycled by another window (foreign or native)."
+  (and (typep win 'native-lisp-window)
+       (let ((entry (window-entry win)))
+         (and (typep entry 'surface-entry)
+              (surface-entry-active-p entry)
+              (eq (surface-entry-kind entry) :native)
+              (eq (surface-entry-peer entry) win)))))
+
 (defun destroy-native-lisp-window (win engine)
   (let ((entry (window-entry win)))
-    (when (and entry (/= (surface-entry-texture-id entry) +hal-handle-null+))
-      (ignore-errors (backend-destroy-texture (engine-backend engine)
-                                              (surface-entry-texture-id entry)))
-      (setf (surface-entry-texture-id entry) +hal-handle-null+))
+    (when (and entry (eq (surface-entry-peer entry) win))
+      (when (/= (surface-entry-texture-id entry) +hal-handle-null+)
+        (ignore-errors (backend-destroy-texture (engine-backend engine)
+                                                (surface-entry-texture-id entry)))
+        (setf (surface-entry-texture-id entry) +hal-handle-null+))
+      (engine-unregister-window engine (surface-entry-id entry)))
     (when (native-window-canvas win)
       (destroy-rgba-canvas (native-window-canvas win))
-      (setf (native-window-canvas win) nil))
-    (when entry
-      (engine-unregister-window engine (surface-entry-id entry)))))
+      (setf (native-window-canvas win) nil))))
 
 (defun %ensure-native-backing (win engine)
   (let* ((entry (window-entry win))

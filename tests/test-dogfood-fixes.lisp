@@ -64,6 +64,51 @@
            (check "clean startup opens 0 unsolicited Listener/Inspector windows"
                   (null (engine-list-active-surfaces eng)))
 
+           ;; 1b) Exact slot-0 reuse regression test:
+           ;; Open launcher via Super+r (allocates slot 0), close it, map a real Wayland app
+           ;; (which reclaims slot 0!), then press Super+Space -> foreign app MUST stay alive!
+           (when (probe-file "/usr/bin/zenity")
+             (send-key session #x72 #x40) ;; Super+r -> allocates slot 0
+             (let ((stale-lw (session-launcher-win session)))
+               (send-key session #xFF1B 0) ;; Esc -> closes launcher, frees slot 0
+               (check "closing launcher cleared session-launcher-win & native-window-live-p = NIL"
+                      (and (null (session-launcher-win session))
+                           (not (native-window-live-p stale-lw))))
+               (let* ((disp (backend-display-name backend))
+                      (zproc (sb-ext:run-program
+                              "/usr/bin/env"
+                              (list "-u" "DISPLAY"
+                                    (format nil "WAYLAND_DISPLAY=~A" disp)
+                                    "GDK_BACKEND=wayland"
+                                    "/usr/bin/zenity" "--info" "--text=Slot0-Reuse-Guard")
+                              :wait nil :output nil :error nil)))
+                 (unwind-protect
+                      (progn
+                        (let ((deadline (+ (get-internal-real-time)
+                                           (* 5 internal-time-units-per-second))))
+                          (loop while (and (< (get-internal-real-time) deadline)
+                                           (not (find "zenity" (engine-list-all-active-surfaces eng)
+                                                      :key #'surface-entry-app-id :test #'string-equal)))
+                                do (session-step session :timeout-ms 20)
+                                   (sleep 0.02)))
+                        (let ((zwin (find "zenity" (engine-list-all-active-surfaces eng)
+                                          :key #'surface-entry-app-id :test #'string-equal)))
+                          (check "foreign client reclaimed slot 0 while stale launcher stays dead"
+                                 (and zwin
+                                      (eq zwin (window-entry stale-lw))
+                                      (not (native-window-live-p stale-lw))))
+                          ;; Now press Super+Space! Must NOT close zenity!
+                          (send-key session #x20 #x40)
+                          (pump session 4 0.02)
+                          (check "Super+Space after slot-0 reuse opens launcher WITHOUT closing foreign app"
+                                 (and (surface-entry-active-p zwin)
+                                      (native-window-live-p (session-launcher-win session))))
+                          ;; Toggle launcher back off cleanly with Esc
+                          (send-key session #xFF1B 0)))
+                   (ignore-errors (sb-ext:process-kill zproc 15))
+                   (ignore-errors (sb-ext:process-wait zproc))
+                   (pump session 3 0.015)))))
+
            ;; 2) On-demand Listener (Super+l) and Inspector (Super+i)
            (send-key session #x6C #x40) ;; Super+l
            (check "Super+l opened Presentation Listener on demand"
