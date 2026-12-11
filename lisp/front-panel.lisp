@@ -1,4 +1,4 @@
-(in-package #:lisp-de.front-panel)
+(in-package #:generix.front-panel)
 
 ;;; ---------------------------------------------------------------------------
 ;;; 1. Extensible Hardware Instrument Protocol (PANEL-INSTRUMENT-PROTOCOL)
@@ -180,7 +180,7 @@
     (let* ((cr (theme-chrome-ramp th))
            (ws (list-workers))
            (bare-w (find-if (lambda (wk) (eq (worker-mode wk) :bare)) ws))
-           (lde-w  (find-if (lambda (wk) (eq (worker-mode wk) :lisp-de)) ws)))
+           (lde-w  (find-if (lambda (wk) (eq (worker-mode wk) :generix)) ws)))
       (canvas-fill-bevel-rect c x y w h (bevel-ramp-sel cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
                               :bevel 2 :sunken-p t)
       (canvas-draw-text c "L2 WORKERS" (+ x 6) (+ y 4) (bevel-ramp-fg cr) :font :mono-small)

@@ -2,7 +2,7 @@
 
 (let* ((this-dir (make-pathname :name nil :type nil :defaults *load-truename*))
        (root (truename (merge-pathnames "../" this-dir))))
-  (asdf:load-asd (merge-pathnames "lisp-de.asd" root))
-  (asdf:load-system :lisp-de))
+  (asdf:load-asd (merge-pathnames "generix.asd" root))
+  (asdf:load-system :generix))
 
-(lisp-de.session:run-standalone-session :repl-port 4005 :spawn-terminal-p t)
+(generix.session:run-standalone-session :repl-port 4005 :spawn-terminal-p t)

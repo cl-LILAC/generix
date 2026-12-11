@@ -1,10 +1,10 @@
-(in-package #:lisp-de.shell)
+(in-package #:generix.shell)
 
 ;;; ---------------------------------------------------------------------------
-;;; 1. Thin C11 POSIX PTY FFI (build/liblispde_pty.so)
+;;; 1. Thin C11 POSIX PTY FFI (build/libgenerix_pty.so)
 ;;; ---------------------------------------------------------------------------
 
-(sb-alien:define-alien-routine ("lispde_pty_spawn" %pty-spawn)
+(sb-alien:define-alien-routine ("generix_pty_spawn" %pty-spawn)
     sb-alien:int
   (cmd sb-alien:c-string)
   (cwd sb-alien:c-string)
@@ -12,35 +12,35 @@
   (rows sb-alien:int)
   (out-pid (* sb-alien:int)))
 
-(sb-alien:define-alien-routine ("lispde_pty_read" %pty-read)
+(sb-alien:define-alien-routine ("generix_pty_read" %pty-read)
     sb-alien:int
   (master-fd sb-alien:int)
   (buf sb-sys:system-area-pointer)
   (cap sb-alien:int))
 
-(sb-alien:define-alien-routine ("lispde_pty_write" %pty-write)
+(sb-alien:define-alien-routine ("generix_pty_write" %pty-write)
     sb-alien:int
   (master-fd sb-alien:int)
   (buf sb-sys:system-area-pointer)
   (len sb-alien:int))
 
-(sb-alien:define-alien-routine ("lispde_pty_wait" %pty-wait)
+(sb-alien:define-alien-routine ("generix_pty_wait" %pty-wait)
     sb-alien:int
   (pid sb-alien:int)
   (out-code (* sb-alien:int)))
 
-(sb-alien:define-alien-routine ("lispde_pty_signal" %pty-signal)
+(sb-alien:define-alien-routine ("generix_pty_signal" %pty-signal)
     sb-alien:void
   (pid sb-alien:int)
   (sig sb-alien:int))
 
-(sb-alien:define-alien-routine ("lispde_pty_close" %pty-close)
+(sb-alien:define-alien-routine ("generix_pty_close" %pty-close)
     sb-alien:void
   (master-fd sb-alien:int))
 
 (defvar *pty-lib-loaded* nil)
 
-(defun load-pty-library (&optional (path "build/liblispde_pty.so"))
+(defun load-pty-library (&optional (path "build/libgenerix_pty.so"))
   (handler-case
       (let ((truename (namestring (truename path))))
         (unless *pty-lib-loaded*
@@ -283,7 +283,7 @@
   (load-pty-library)
   (unless (slot-boundp app 'cwd)
     (setf (shell-app-cwd app)
-          (namestring (or (ignore-errors (asdf:system-source-directory :lisp-de))
+          (namestring (or (ignore-errors (asdf:system-source-directory :generix))
                           (truename ".")))))
   (setf (%shell-read-buf app) (sb-alien:make-alien (sb-alien:unsigned 8) 4096))
   (%shell-append-line app "Genera Presentation Shell :: PTY + SGR colors + clickable file:line & Lisp eval"
@@ -367,7 +367,7 @@ or real non-blocking PTY subprocess."
         ;; 3) Inline Common Lisp S-expression (Emacs eshell / Genera Listener style!)
         ((char= (char trimmed 0) #\()
          (handler-case
-             (let* ((*package* (or (find-package :lisp-de.session) (find-package :cl-user)))
+             (let* ((*package* (or (find-package :generix.session) (find-package :cl-user)))
                     (form (read-from-string trimmed))
                     (val (eval form))
                     (pres '()))

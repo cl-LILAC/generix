@@ -3,15 +3,15 @@
 
 (let* ((this-dir (make-pathname :name nil :type nil :defaults *load-truename*))
        (root (truename (merge-pathnames "../" this-dir))))
-  (asdf:load-asd (merge-pathnames "lisp-de.asd" root))
-  (asdf:load-system :lisp-de))
+  (asdf:load-asd (merge-pathnames "generix.asd" root))
+  (asdf:load-system :generix))
 
-(defpackage #:lisp-de.hardening-test
-  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.worker #:lisp-de.canvas
-        #:lisp-de.overlay #:lisp-de.windows #:lisp-de.apps #:lisp-de.session))
+(defpackage #:generix.hardening-test
+  (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
+        #:generix.tier1 #:generix.worker #:generix.canvas
+        #:generix.overlay #:generix.windows #:generix.apps #:generix.session))
 
-(in-package #:lisp-de.hardening-test)
+(in-package #:generix.hardening-test)
 
 (defvar *passed* 0)
 (defvar *failed* 0)
@@ -68,7 +68,7 @@
              (write-line expr-str s)
              (finish-output s)
              (let ((line (read-line s nil "")))
-               (let ((pos (search "LISP-DE> " line :from-end t)))
+               (let ((pos (search "GENERIX> " line :from-end t)))
                  (if pos (subseq line (+ pos 9)) line)))))
       (ignore-errors (sb-bsd-sockets:socket-close sock)))))
 
@@ -184,7 +184,7 @@
 
            ;; 7) Open CLOS present-object & inspect-object on custom third-party class
            (let ((sensor (make-instance 'custom-sensor :name "cpu-die" :reading 54)))
-             (session-eval-listener-input session "(make-instance 'lisp-de.hardening-test::custom-sensor :name \"gpu0\" :reading 61)")
+             (session-eval-listener-input session "(make-instance 'generix.hardening-test::custom-sensor :name \"gpu0\" :reading 61)")
              (let* ((lapp (native-window-app lwin))
                     (hist (first (listener-app-history lapp))))
                (check "Listener produced clickable presentation pill for custom CLOS class via PRESENT-OBJECT"
@@ -229,7 +229,7 @@
                        (lambda ()
                          (setf reply (repl-eval-over-tcp
                                       4096
-                                      "(eq sb-thread:*current-thread* lisp-de.hardening-test::*main-thread*)")
+                                      "(eq sb-thread:*current-thread* generix.hardening-test::*main-thread*)")
                                done t)))))
                (let ((deadline (+ (get-internal-real-time) (* 3 internal-time-units-per-second))))
                  (loop while (and (not done) (< (get-internal-real-time) deadline)) do

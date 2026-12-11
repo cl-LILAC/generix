@@ -2,16 +2,16 @@
 
 (let* ((this-dir (make-pathname :name nil :type nil :defaults *load-truename*))
        (root (truename (merge-pathnames "../" this-dir))))
-  (asdf:load-asd (merge-pathnames "lisp-de.asd" root))
-  (asdf:load-system :lisp-de))
+  (asdf:load-asd (merge-pathnames "generix.asd" root))
+  (asdf:load-system :generix))
 
-(defpackage #:lisp-de.shell-palette-test
-  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.canvas #:lisp-de.overlay #:lisp-de.windows
-        #:lisp-de.apps #:lisp-de.editor #:lisp-de.shell
-        #:lisp-de.palette #:lisp-de.session))
+(defpackage #:generix.shell-palette-test
+  (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
+        #:generix.tier1 #:generix.canvas #:generix.overlay #:generix.windows
+        #:generix.apps #:generix.editor #:generix.shell
+        #:generix.palette #:generix.session))
 
-(in-package #:lisp-de.shell-palette-test)
+(in-package #:generix.shell-palette-test)
 
 (defvar *passed* 0)
 (defvar *failed* 0)
@@ -122,7 +122,7 @@ open(sys.argv[2], 'wb').write(png)"
              ;; 3) Run real POSIX PTY command emitting ANSI SGR colors + real file:line hits!
              (shell-run-command
               sapp
-              "printf '\\033[1;32m[OK]\\033[0m \\033[36mlisp-de PTY\\033[0m: check c/hal_wlroots.c:455\\n'; grep -Hn 'defun master-stack-layout' lisp/tier1.lisp")
+              "printf '\\033[1;32m[OK]\\033[0m \\033[36mgenerix PTY\\033[0m: check c/hal_wlroots.c:455\\n'; grep -Hn 'defun master-stack-layout' lisp/tier1.lisp")
              (check "PTY command completed non-blockingly with exit code 0"
                     (and (wait-shell-idle session sapp 4.0)
                          (shell-app-jobs sapp)
@@ -132,7 +132,7 @@ open(sys.argv[2], 'wb').write(png)"
              (shell-run-command sapp "(+ 100 23)")
              (pump session 3 0.01)
              (check "inline Lisp S-expr (+ 100 23) evaluated inside Presentation Shell"
-                    (some (lambda (l) (search "=> 123" (lisp-de.shell::shell-line-raw l)))
+                    (some (lambda (l) (search "=> 123" (generix.shell::shell-line-raw l)))
                           (coerce (shell-app-lines sapp) 'list)))
 
              ;; 5) Built-in cd + return to repo root

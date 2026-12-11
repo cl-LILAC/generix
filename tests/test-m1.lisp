@@ -2,14 +2,14 @@
 
 (let* ((this-dir (make-pathname :name nil :type nil :defaults *load-truename*))
        (root (truename (merge-pathnames "../" this-dir))))
-  (asdf:load-asd (merge-pathnames "lisp-de.asd" root))
-  (asdf:load-system :lisp-de))
+  (asdf:load-asd (merge-pathnames "generix.asd" root))
+  (asdf:load-system :generix))
 
-(defpackage #:lisp-de.m1-test
-  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.worker #:lisp-de.overlay #:lisp-de.session))
+(defpackage #:generix.m1-test
+  (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
+        #:generix.tier1 #:generix.worker #:generix.overlay #:generix.session))
 
-(in-package #:lisp-de.m1-test)
+(in-package #:generix.m1-test)
 
 (defvar *passed* 0)
 (defvar *failed* 0)
@@ -121,7 +121,7 @@ open(sys.argv[2], 'wb').write(png)"
 
            ;; Spawn two real Alacritty Wayland clients
            (push (spawn-alacritty disp "Genera-Term"
-                                  "printf '\\033[1;36m=== lisp-de Milestone 1 ===\\033[0m\\n\\n'; echo 'FreeType2 HUD + Interactive Listener'; echo 'Visual Probe (Super+?) + Doc Examiner'; echo 'Layer 2 Out-of-Core SBCL Workers'; sleep 30")
+                                  "printf '\\033[1;36m=== generix Milestone 1 ===\\033[0m\\n\\n'; echo 'FreeType2 HUD + Interactive Listener'; echo 'Visual Probe (Super+?) + Doc Examiner'; echo 'Layer 2 Out-of-Core SBCL Workers'; sleep 30")
                  children)
            (push (spawn-alacritty disp "Kernel-Notes"
                                   "printf '\\033[1;32m=== Concurrent Lisp Kernel HAL ===\\033[0m\\n\\n'; echo 'Option D queued: pure-Lisp framebuffer backend'; echo 'Standalone DRM/KMS ready: Ctrl+Alt+F1..12 safe'; sleep 30")

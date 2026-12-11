@@ -1,4 +1,4 @@
-(in-package #:lisp-de.protocol)
+(in-package #:generix.protocol)
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (require :sb-introspect))

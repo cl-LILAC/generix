@@ -2,16 +2,16 @@
 
 (let* ((this-dir (make-pathname :name nil :type nil :defaults *load-truename*))
        (root (truename (merge-pathnames "../" this-dir))))
-  (asdf:load-asd (merge-pathnames "lisp-de.asd" root))
-  (asdf:load-system :lisp-de))
+  (asdf:load-asd (merge-pathnames "generix.asd" root))
+  (asdf:load-system :generix))
 
-(defpackage #:lisp-de.motif-test
-  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.canvas #:lisp-de.theme #:lisp-de.windows
-        #:lisp-de.apps #:lisp-de.editor #:lisp-de.shell #:lisp-de.settings
-        #:lisp-de.front-panel #:lisp-de.session))
+(defpackage #:generix.motif-test
+  (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
+        #:generix.tier1 #:generix.canvas #:generix.theme #:generix.windows
+        #:generix.apps #:generix.editor #:generix.shell #:generix.settings
+        #:generix.front-panel #:generix.session))
 
-(in-package #:lisp-de.motif-test)
+(in-package #:generix.motif-test)
 
 (defvar *passed* 0)
 (defvar *failed* 0)
@@ -149,8 +149,8 @@ open(sys.argv[2], 'wb').write(png)"
                   (eapp (native-window-app ewin))
                   (buf (make-editor-buffer
                         :name "theme-motif.lisp"
-                        :sandbox-mode :lisp-de
-                        :text (format nil "(in-package #:lisp-de.theme)~%~%;; Parametric CDE bevel ramp (1 base color -> 5 tones)~%(defun compute-bevel-ramp (base-rgba)~%  (let* ((hi  (adjust-rgba-luma base-rgba +0.38f0))~%         (lo  (adjust-rgba-luma base-rgba -0.42f0))~%         (sel (adjust-rgba-luma base-rgba -0.15f0))~%         (fg  (auto-contrast-fg base-rgba)))~%    (make-bevel-ramp :base base-rgba :hi hi :lo lo :sel sel :fg fg)))~%~%;; C-c C-p promotes live -> entire desktop repaints!~%(setf (setting-value :active-theme) :motif-crimson)"))))
+                        :sandbox-mode :generix
+                        :text (format nil "(in-package #:generix.theme)~%~%;; Parametric CDE bevel ramp (1 base color -> 5 tones)~%(defun compute-bevel-ramp (base-rgba)~%  (let* ((hi  (adjust-rgba-luma base-rgba +0.38f0))~%         (lo  (adjust-rgba-luma base-rgba -0.42f0))~%         (sel (adjust-rgba-luma base-rgba -0.15f0))~%         (fg  (auto-contrast-fg base-rgba)))~%    (make-bevel-ramp :base base-rgba :hi hi :lo lo :sel sel :fg fg)))~%~%;; C-c C-p promotes live -> entire desktop repaints!~%(setf (setting-value :active-theme) :motif-crimson)"))))
              (push buf (editor-buffers eapp))
              (setf (editor-current-buffer eapp) buf
                    (editor-search-pattern eapp) "bevel-ramp"

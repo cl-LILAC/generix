@@ -45,7 +45,7 @@
 #define MAX_OUTPUTS  16u
 #define MAX_SURFACES 256u
 #define MAX_TEXTURES 128u
-#define MAX_CTRL_Q   256u
+#define MAX_CTRL_Q   2048u
 
 /* --------------------------------------------------------------------------
  * Custom CPU-backed wlr_buffer for Lisp-uploaded textures (ARGB8888)
@@ -1957,9 +1957,18 @@ void hal_texture_destroy(hal_ctx_t *ctx, hal_handle_t texture_id) {
     pthread_mutex_lock(&ctx->tex_lock);
     struct hal_texture_slot *s = find_texture(ctx, texture_id);
     if (s) {
-        s->pending_destroy = true;
-        s->dirty = false;
-        queued = true;
+        if (s->wlr_buf == NULL) {
+            /* Never materialized as a wlroots buffer yet: reclaim slot immediately. */
+            free(s->argb_pixels);
+            s->argb_pixels = NULL;
+            s->dirty = false;
+            s->pending_destroy = false;
+            s->in_use = false;
+        } else {
+            s->pending_destroy = true;
+            s->dirty = false;
+            queued = true;
+        }
     }
     pthread_mutex_unlock(&ctx->tex_lock);
     if (queued) {

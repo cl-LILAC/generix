@@ -2,13 +2,13 @@
 
 (let* ((this-dir (make-pathname :name nil :type nil :defaults *load-truename*))
        (root (truename (merge-pathnames "../" this-dir))))
-  (asdf:load-asd (merge-pathnames "lisp-de.asd" root))
-  (asdf:load-system :lisp-de))
+  (asdf:load-asd (merge-pathnames "generix.asd" root))
+  (asdf:load-system :generix))
 
-(defpackage #:lisp-de.tests
-  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal #:lisp-de.tier1))
+(defpackage #:generix.tests
+  (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal #:generix.tier1))
 
-(in-package #:lisp-de.tests)
+(in-package #:generix.tests)
 
 (defvar *passed* 0)
 (defvar *failed* 0)
@@ -62,9 +62,9 @@
   (load-hal-library "build/libhal_mock.so")
   (let ((layout (verify-hal-abi)))
     (check "C11 HAL ABI version & struct sizes verified"
-           (and (= (lisp-de.hal::hal-layout-abi-version layout) 1)
-                (= (lisp-de.hal::hal-layout-event-size layout) 64)
-                (= (lisp-de.hal::hal-layout-op-size layout) 64))))
+           (and (= (generix.hal::hal-layout-abi-version layout) 1)
+                (= (generix.hal::hal-layout-event-size layout) 64)
+                (= (generix.hal::hal-layout-op-size layout) 64))))
 
   (let* ((backend (make-c-hal-backend :headless-p t :width 1920 :height 1080 :refresh-hz 200))
          (engine (make-tier1-engine backend)))

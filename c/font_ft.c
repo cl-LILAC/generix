@@ -17,7 +17,7 @@ typedef struct cached_glyph {
     uint8_t *alpha;
 } cached_glyph_t;
 
-typedef struct lispde_font {
+typedef struct generix_font {
     FT_Library     ft;
     FT_Face        face;
     int            px_size;
@@ -25,9 +25,9 @@ typedef struct lispde_font {
     int            cell_h;
     int            ascender;
     cached_glyph_t ascii[128];
-} lispde_font_t;
+} generix_font_t;
 
-static void load_ascii_glyph(lispde_font_t *f, unsigned char ch) {
+static void load_ascii_glyph(generix_font_t *f, unsigned char ch) {
     if (ch >= 128 || f->ascii[ch].loaded) return;
     cached_glyph_t *g = &f->ascii[ch];
     g->loaded = 1;
@@ -55,9 +55,9 @@ static void load_ascii_glyph(lispde_font_t *f, unsigned char ch) {
     }
 }
 
-lispde_font_t *lispde_font_open(const char *path, int px_size) {
+generix_font_t *generix_font_open(const char *path, int px_size) {
     if (!path || px_size <= 0) return NULL;
-    lispde_font_t *f = calloc(1, sizeof(*f));
+    generix_font_t *f = calloc(1, sizeof(*f));
     if (!f) return NULL;
     if (FT_Init_FreeType(&f->ft) != 0) {
         free(f);
@@ -85,7 +85,7 @@ lispde_font_t *lispde_font_open(const char *path, int px_size) {
     return f;
 }
 
-void lispde_font_close(lispde_font_t *f) {
+void generix_font_close(generix_font_t *f) {
     if (!f) return;
     for (int i = 0; i < 128; i++) {
         free(f->ascii[i].alpha);
@@ -95,14 +95,14 @@ void lispde_font_close(lispde_font_t *f) {
     free(f);
 }
 
-void lispde_font_metrics(lispde_font_t *f, int *out_cell_w, int *out_cell_h, int *out_ascender) {
+void generix_font_metrics(generix_font_t *f, int *out_cell_w, int *out_cell_h, int *out_ascender) {
     if (!f) return;
     if (out_cell_w) *out_cell_w = f->cell_w;
     if (out_cell_h) *out_cell_h = f->cell_h;
     if (out_ascender) *out_ascender = f->ascender;
 }
 
-int lispde_font_measure_ascii(lispde_font_t *f, const char *text) {
+int generix_font_measure_ascii(generix_font_t *f, const char *text) {
     if (!f || !text) return 0;
     int pen = 0;
     for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
@@ -112,7 +112,7 @@ int lispde_font_measure_ascii(lispde_font_t *f, const char *text) {
     return pen;
 }
 
-int lispde_font_draw_ascii(lispde_font_t *f, uint8_t *rgba_buf, int buf_w, int buf_h,
+int generix_font_draw_ascii(generix_font_t *f, uint8_t *rgba_buf, int buf_w, int buf_h,
                            int x, int y, uint32_t rgba_u32, const char *text) {
     if (!f || !rgba_buf || !text) return 0;
     uint32_t sr = (rgba_u32 >> 24) & 0xFFu;
@@ -154,7 +154,7 @@ int lispde_font_draw_ascii(lispde_font_t *f, uint8_t *rgba_buf, int buf_w, int b
 }
 
 /* Premultiplied BGRA8888 (little-endian DRM_FORMAT_ARGB8888) fast-path text renderer */
-int lispde_font_draw_ascii_bgra(lispde_font_t *f, uint8_t *bgra_buf, int buf_w, int buf_h,
+int generix_font_draw_ascii_bgra(generix_font_t *f, uint8_t *bgra_buf, int buf_w, int buf_h,
                                 int x, int y, uint32_t rgba_u32, const char *text) {
     if (!f || !bgra_buf || !text) return 0;
     uint32_t sr = (rgba_u32 >> 24) & 0xFFu;

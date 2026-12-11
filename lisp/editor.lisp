@@ -1,4 +1,4 @@
-(in-package #:lisp-de.editor)
+(in-package #:generix.editor)
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (require :sb-introspect))
@@ -55,7 +55,7 @@
 (defun %repo-file-p (path)
   (when path
     (let* ((pstr (namestring path))
-           (asd (ignore-errors (asdf:system-source-directory :lisp-de))))
+           (asd (ignore-errors (asdf:system-source-directory :generix))))
       (and asd (search (namestring asd) pstr)))))
 
 (defun make-editor-buffer (&key (name "*scratch*") pathname (text "") sandbox-mode)
@@ -63,8 +63,8 @@
          (pkg (%detect-buffer-package lines))
          (smode (or sandbox-mode
                     (if (or (%repo-file-p pathname)
-                            (and (>= (length pkg) 7) (string-equal "LISP-DE" (subseq pkg 0 7))))
-                        :lisp-de
+                            (and (>= (length pkg) 7) (string-equal "GENERIX" (subseq pkg 0 7))))
+                        :generix
                         :bare))))
     (make-instance 'editor-buffer
                    :name name
@@ -148,7 +148,7 @@
                (lambda (h e)
                  (declare (ignore h e))
                  (setf (buffer-sandbox-mode buf)
-                       (if (eq (buffer-sandbox-mode buf) :lisp-de) :bare :lisp-de))))
+                       (if (eq (buffer-sandbox-mode buf) :generix) :bare :generix))))
          (list "[SAVE]" buf 'presentation-object #x9ECE6AFF
                (lambda (h e)
                  (declare (ignore h e))
@@ -393,10 +393,12 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
       (or (and pkg-part (> (length pkg-part) 0)
                (let ((p (find-package (string-upcase pkg-part))))
                  (and p (find-symbol name-part p))))
-          (loop for pname in (list buf-pkg-name "LISP-DE.SESSION" "LISP-DE.PROTOCOL"
-                                   "LISP-DE.TIER1" "LISP-DE.WINDOWS" "LISP-DE.APPS"
-                                   "LISP-DE.EDITOR" "LISP-DE.WORKER" "LISP-DE.ISOLATION"
-                                   "LISP-DE.HAL" "LISP-DE.CANVAS" "CL-USER")
+          (loop for pname in (list buf-pkg-name "GENERIX.SESSION" "GENERIX.PROTOCOL"
+                                   "GENERIX.TIER1" "GENERIX.THEME" "GENERIX.FRONT-PANEL"
+                                   "GENERIX.WINDOWS" "GENERIX.APPS"
+                                   "GENERIX.EDITOR" "GENERIX.SHELL" "GENERIX.PALETTE"
+                                   "GENERIX.SETTINGS" "GENERIX.WORKER" "GENERIX.ISOLATION"
+                                   "GENERIX.HAL" "GENERIX.CANVAS" "CL-USER")
                 for p = (and pname (find-package (string-upcase pname)))
                 for sym = (and p (find-symbol name-part p))
                 when (and sym (or (fboundp sym) (find-class sym nil)
@@ -548,7 +550,7 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
                          :accessor editor-status-message)
    ;; Sandbox-first Layer 2 worker state
    (bare-worker          :initform nil :accessor %editor-bare-worker)
-   (lisp-de-worker       :initform nil :accessor %editor-lisp-de-worker)
+   (generix-worker       :initform nil :accessor %editor-generix-worker)
    (active-worker        :initform nil :accessor editor-sandbox-worker)
    (sandbox-state        :initform :idle :accessor %editor-sandbox-state) ;; :idle :running :ok :error :promoted
    (pending-form         :initform nil :accessor editor-pending-form)
@@ -680,16 +682,16 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
 ;;; ---------------------------------------------------------------------------
 
 (defun %ensure-sandbox-worker (app mode)
-  (let ((wk (if (eq mode :lisp-de) (%editor-lisp-de-worker app) (%editor-bare-worker app))))
+  (let ((wk (if (eq mode :generix) (%editor-generix-worker app) (%editor-bare-worker app))))
     (when (and wk (not (member (worker-status wk) '(:ready :busy))))
       (ignore-errors (destroy-worker wk))
       (setf wk nil))
     (unless wk
-      (setf wk (spawn-worker (if (eq mode :lisp-de) "editor-sandbox-lisp-de" "editor-sandbox-bare")
+      (setf wk (spawn-worker (if (eq mode :generix) "editor-sandbox-generix" "editor-sandbox-bare")
                              :mode mode
-                             :memory-mb (if (eq mode :lisp-de) 256 128)))
-      (if (eq mode :lisp-de)
-          (setf (%editor-lisp-de-worker app) wk)
+                             :memory-mb (if (eq mode :generix) 256 128)))
+      (if (eq mode :generix)
+          (setf (%editor-generix-worker app) wk)
           (setf (%editor-bare-worker app) wk)))
     (setf (editor-sandbox-worker app) wk)
     wk))
@@ -697,10 +699,10 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
 (defun %respawn-sandbox-worker (app)
   (let* ((buf (editor-current-buffer app))
          (mode (buffer-sandbox-mode buf))
-         (old (if (eq mode :lisp-de) (%editor-lisp-de-worker app) (%editor-bare-worker app))))
+         (old (if (eq mode :generix) (%editor-generix-worker app) (%editor-bare-worker app))))
     (when old (ignore-errors (destroy-worker old)))
-    (if (eq mode :lisp-de)
-        (setf (%editor-lisp-de-worker app) nil)
+    (if (eq mode :generix)
+        (setf (%editor-generix-worker app) nil)
         (setf (%editor-bare-worker app) nil))
     (%ensure-sandbox-worker app mode)
     (setf (%editor-sandbox-state app) :idle
@@ -708,7 +710,7 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
 
 (defun editor-toggle-sandbox-mode (app)
   (let* ((buf (editor-current-buffer app))
-         (next (if (eq (buffer-sandbox-mode buf) :lisp-de) :bare :lisp-de)))
+         (next (if (eq (buffer-sandbox-mode buf) :generix) :bare :generix)))
     (setf (buffer-sandbox-mode buf) next
           (%editor-sandbox-state app) :idle
           (editor-status-message app) (format nil "Buffer ~A sandbox mode -> ~S" (buffer-name buf) next))
@@ -1141,9 +1143,9 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
              ((and arg (string-equal arg "bare"))
               (setf (buffer-sandbox-mode (editor-current-buffer app)) :bare
                     (editor-status-message app) "Sandbox mode -> :BARE"))
-             ((and arg (string-equal arg "lisp-de"))
-              (setf (buffer-sandbox-mode (editor-current-buffer app)) :lisp-de
-                    (editor-status-message app) "Sandbox mode -> :LISP-DE"))
+             ((and arg (string-equal arg "generix"))
+              (setf (buffer-sandbox-mode (editor-current-buffer app)) :generix
+                    (editor-status-message app) "Sandbox mode -> :GENERIX"))
              (t (editor-toggle-sandbox-mode app))))
           ((or (string= cmd "q") (string= cmd "quit"))
            (invoke-command 'close-window (window-entry win)))
@@ -1487,7 +1489,7 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
 
     ;; Sandbox Mode toggle + clickable buffer tabs (Motif raised bevel buttons)
     (let ((tabs (list (list (format nil "[SANDBOX:~A]" smode) buf 'presentation-object
-                            (if (eq smode :lisp-de) #xBB9AF7FF #xE0AF68FF)
+                            (if (eq smode :generix) #xBB9AF7FF #xE0AF68FF)
                             (lambda (h e)
                               (declare (ignore h e))
                               (editor-toggle-sandbox-mode app))))))

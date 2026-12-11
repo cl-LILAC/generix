@@ -1,7 +1,7 @@
-(in-package #:lisp-de.overlay)
+(in-package #:generix.overlay)
 
 ;;; ---------------------------------------------------------------------------
-;;; Interactive Bottom-HUD State (Legacy M1 HUD — Canvas primitives in lisp-de.canvas)
+;;; Interactive Bottom-HUD State (Legacy M1 HUD — Canvas primitives in generix.canvas)
 ;;; ---------------------------------------------------------------------------
 
 (defstruct (hud-state (:conc-name hud-))
@@ -194,7 +194,7 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
       (canvas-fill-rect canvas 2 2 (- w 4) 30 #x171F30FF)
       (canvas-fill-rect canvas 2 32 (- w 4) 2 #x344363FF)
       (canvas-draw-text canvas
-                        (format nil "LISP-DE // SBCL ~A // ~A // ~A~A"
+                        (format nil "GENERIX // SBCL ~A // ~A // ~A~A"
                                 (lisp-implementation-version)
                                 display-name
                                 (engine-layout-mode engine)

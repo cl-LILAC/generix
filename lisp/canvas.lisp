@@ -1,25 +1,25 @@
-(in-package #:lisp-de.canvas)
+(in-package #:generix.canvas)
 
 ;;; ---------------------------------------------------------------------------
-;;; Optional FreeType2 Anti-Aliased Font Helper (build/liblispde_font.so)
+;;; Optional FreeType2 Anti-Aliased Font Helper (build/libgenerix_font.so)
 ;;; Renders directly into premultiplied BGRA8888 (zero-swizzle HAL fast path!)
 ;;; ---------------------------------------------------------------------------
 
-(sb-alien:define-alien-routine ("lispde_font_open" %ft-open)
+(sb-alien:define-alien-routine ("generix_font_open" %ft-open)
     sb-sys:system-area-pointer
   (path sb-alien:c-string)
   (px-size sb-alien:int))
 
-(sb-alien:define-alien-routine ("lispde_font_close" %ft-close)
+(sb-alien:define-alien-routine ("generix_font_close" %ft-close)
     sb-alien:void
   (font sb-sys:system-area-pointer))
 
-(sb-alien:define-alien-routine ("lispde_font_measure_ascii" %ft-measure)
+(sb-alien:define-alien-routine ("generix_font_measure_ascii" %ft-measure)
     sb-alien:int
   (font sb-sys:system-area-pointer)
   (text sb-alien:c-string))
 
-(sb-alien:define-alien-routine ("lispde_font_draw_ascii_bgra" %ft-draw-bgra)
+(sb-alien:define-alien-routine ("generix_font_draw_ascii_bgra" %ft-draw-bgra)
     sb-alien:int
   (font sb-sys:system-area-pointer)
   (bgra-buf sb-sys:system-area-pointer)
@@ -66,7 +66,7 @@
       (unless (sb-sys:sap= f (sb-sys:int-sap 0))
         f))))
 
-(defun load-font-library (&optional (path "build/liblispde_font.so"))
+(defun load-font-library (&optional (path "build/libgenerix_font.so"))
   (handler-case
       (let ((truename (namestring (truename path))))
         (unless *font-lib-loaded*
@@ -75,7 +75,7 @@
         t)
     (error () nil)))
 
-(defun ensure-fonts-loaded (&optional (lib-path "build/liblispde_font.so"))
+(defun ensure-fonts-loaded (&optional (lib-path "build/libgenerix_font.so"))
   (when (and (not *font-regular*) (load-font-library lib-path))
     (let ((mono      (find-if #'probe-file *candidate-mono-fonts*))
           (mono-bold (find-if #'probe-file *candidate-mono-bold-fonts*))

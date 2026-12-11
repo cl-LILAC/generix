@@ -2,15 +2,15 @@
 
 (let* ((this-dir (make-pathname :name nil :type nil :defaults *load-truename*))
        (root (truename (merge-pathnames "../" this-dir))))
-  (asdf:load-asd (merge-pathnames "lisp-de.asd" root))
-  (asdf:load-system :lisp-de))
+  (asdf:load-asd (merge-pathnames "generix.asd" root))
+  (asdf:load-system :generix))
 
-(defpackage #:lisp-de.editor-test
-  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.worker #:lisp-de.canvas
-        #:lisp-de.windows #:lisp-de.apps #:lisp-de.editor #:lisp-de.session))
+(defpackage #:generix.editor-test
+  (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
+        #:generix.tier1 #:generix.worker #:generix.canvas
+        #:generix.windows #:generix.apps #:generix.editor #:generix.session))
 
-(in-package #:lisp-de.editor-test)
+(in-package #:generix.editor-test)
 
 (defvar *passed* 0)
 (defvar *failed* 0)
@@ -103,7 +103,7 @@ open(sys.argv[2], 'wb').write(png)"
   (check "lisp-editor is registered via DEFINE-APPLICATION"
          (not (null (find-application 'lisp-editor))))
 
-  (let* ((tmp-path "/tmp/lisp-de-editor-slice3-test.lisp")
+  (let* ((tmp-path "/tmp/generix-editor-slice3-test.lisp")
          (session (make-workspace-session :library "build/libhal_wlroots.so"
                                           :nested-p nil :headless-p t
                                           :width 1280 :height 720 :refresh-hz 60
@@ -115,7 +115,9 @@ open(sys.argv[2], 'wb').write(png)"
     (unwind-protect
          (progn
            ;; 2) Launch native Lisp Editor via Super+e chord & promote to Master slot!
+           (pump session 3 0.015)
            (send-key session #x65 #x40) ;; Super+e
+           (pump session 3 0.015)
            (let* ((ewin (session-editor-win session))
                   (eapp (and ewin (native-window-app ewin))))
              (check "Super+e launched and focused native Lisp Editor window"
@@ -179,20 +181,20 @@ open(sys.argv[2], 'wb').write(png)"
              (check "C-c C-p promoted validated form to live desktop image (val == 42)"
                     (eql (editor-last-promoted-object eapp) 42))
 
-             ;; 5) Layer 2 :LISP-DE Preloaded Sandbox Eval — Error Rejection + Live Hot-Patch!
+             ;; 5) Layer 2 :GENERIX Preloaded Sandbox Eval — Error Rejection + Live Hot-Patch!
              (let ((live-buf (make-editor-buffer
                               :name "hotpatch.lisp"
-                              :sandbox-mode :lisp-de
-                              :text (format nil "(in-package #:lisp-de.session)~%~%(progn (/ 1 0))~%~%(define-command editor-hotpatch-demo ((x presentation-object))~%    (:keybinding nil)~%  \"Hot-patched live from the Evil+chord Lisp Editor!\"~%  (declare (ignore x))~%  :patched-from-editor)~%"))))
+                              :sandbox-mode :generix
+                              :text (format nil "(in-package #:generix.session)~%~%(progn (/ 1 0))~%~%(define-command editor-hotpatch-demo ((x presentation-object))~%    (:keybinding nil)~%  \"Hot-patched live from the Evil+chord Lisp Editor!\"~%  (declare (ignore x))~%  :patched-from-editor)~%"))))
                (push live-buf (editor-buffers eapp))
                (setf (editor-current-buffer eapp) live-buf))
 
-             ;; First: deliberate runtime error in Layer 2 :lisp-de worker -> blocked from promoting!
+             ;; First: deliberate runtime error in Layer 2 :generix worker -> blocked from promoting!
              (editor-jump-to-line eapp 3)
              (setf (editor-last-eval-result eapp) nil)
              (editor-sandbox-eval-form eapp)
              (let ((err-res (wait-sandbox session eapp 15.0)))
-               (check "Layer 2 :LISP-DE worker caught (/ 1 0) error without harming core desktop"
+               (check "Layer 2 :GENERIX worker caught (/ 1 0) error without harming core desktop"
                       (and err-res (not (worker-eval-result-ok-p err-res))))
                (check "promote refuses failed sandbox form"
                       (null (editor-promote-pending eapp))))
@@ -202,8 +204,8 @@ open(sys.argv[2], 'wb').write(png)"
              (setf (editor-last-eval-result eapp) nil)
              (editor-sandbox-eval-form eapp)
              (let ((ok-res (wait-sandbox session eapp 10.0))
-                   (cmd-sym (intern "EDITOR-HOTPATCH-DEMO" :lisp-de.session)))
-               (check "Layer 2 :LISP-DE worker validated hot-patch DEFINE-COMMAND cleanly"
+                   (cmd-sym (intern "EDITOR-HOTPATCH-DEMO" :generix.session)))
+               (check "Layer 2 :GENERIX worker validated hot-patch DEFINE-COMMAND cleanly"
                       (and ok-res (worker-eval-result-ok-p ok-res)))
                (check "live desktop does NOT have hot-patched command BEFORE explicit promote"
                       (null (find-command cmd-sym)))
@@ -218,9 +220,9 @@ open(sys.argv[2], 'wb').write(png)"
              (invoke-command 'edit-source (find-protocol 'display-backend))
              (pump session 4 0.01)
              (let ((cb (editor-current-buffer eapp)))
-               (check "edit-source on DISPLAY-BACKEND opened hal-abi.lisp at definition with :LISP-DE sandbox"
+               (check "edit-source on DISPLAY-BACKEND opened hal-abi.lisp at definition with :GENERIX sandbox"
                       (and (string= (buffer-name cb) "hal-abi.lisp")
-                           (eq (buffer-sandbox-mode cb) :lisp-de)
+                           (eq (buffer-sandbox-mode cb) :generix)
                            (search "display-backend"
                                    (aref (buffer-lines cb) (buffer-cursor-line cb))))))
              (check "captured Frame 2 (Jump-to-Source from Document Examiner -> hal-abi.lisp) PNG"

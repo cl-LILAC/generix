@@ -5,8 +5,8 @@ LDFLAGS := -shared -pthread
 BUILD_DIR   := build
 MOCK_SO     := $(BUILD_DIR)/libhal_mock.so
 WLROOTS_SO  := $(BUILD_DIR)/libhal_wlroots.so
-FONT_SO     := $(BUILD_DIR)/liblispde_font.so
-PTY_SO      := $(BUILD_DIR)/liblispde_pty.so
+FONT_SO     := $(BUILD_DIR)/libgenerix_font.so
+PTY_SO      := $(BUILD_DIR)/libgenerix_pty.so
 XDG_HDR     := $(BUILD_DIR)/xdg-shell-protocol.h
 
 WAYLAND_PROTOCOLS := $(shell pkg-config --variable=pkgdatadir wayland-protocols 2>/dev/null)

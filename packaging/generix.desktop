@@ -1,6 +1,6 @@
 [Desktop Entry]
 Name=Generix (LILAC)
 Comment=Symbolics Genera x Motif/CDE dynamic Common Lisp desktop environment (SBCL + wlroots)
-Exec=/home/swatson/Repos/lilac/generix/scripts/lisp-de-session.sh
+Exec=/home/swatson/Repos/lilac/generix/scripts/generix-session.sh
 Type=Application
-DesktopNames=generix;lisp-de
+DesktopNames=generix

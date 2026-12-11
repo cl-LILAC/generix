@@ -1,4 +1,4 @@
-(in-package #:lisp-de.apps)
+(in-package #:generix.apps)
 
 ;;; ---------------------------------------------------------------------------
 ;;; 1. Presentation Listener Application (Graduated to Tileable Native Window)
@@ -525,7 +525,7 @@
                               (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
                               :bevel 2)
       ;; Brand
-      (let* ((brand "LISP-DE")
+      (let* ((brand "GENERIX")
              (bw (+ (measure-text brand :font :ui-bold) 12)))
         (canvas-fill-bevel-rect canvas x 3 bw (- h 6)
                                 (bevel-ramp-base ar) (bevel-ramp-hi ar) (bevel-ramp-lo ar)

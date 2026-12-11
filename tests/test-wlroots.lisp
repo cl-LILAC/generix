@@ -2,14 +2,14 @@
 
 (let* ((this-dir (make-pathname :name nil :type nil :defaults *load-truename*))
        (root (truename (merge-pathnames "../" this-dir))))
-  (asdf:load-asd (merge-pathnames "lisp-de.asd" root))
-  (asdf:load-system :lisp-de))
+  (asdf:load-asd (merge-pathnames "generix.asd" root))
+  (asdf:load-system :generix))
 
-(defpackage #:lisp-de.wlroots-test
-  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.overlay))
+(defpackage #:generix.wlroots-test
+  (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
+        #:generix.tier1 #:generix.overlay))
 
-(in-package #:lisp-de.wlroots-test)
+(in-package #:generix.wlroots-test)
 
 (defvar *passed* 0)
 (defvar *failed* 0)
@@ -122,10 +122,10 @@ open(sys.argv[2], 'wb').write(png)"
 
              ;; Launch two real Linux Wayland clients (Alacritty) into our compositor!
              (push (spawn-alacritty disp "SBCL-REPL"
-                                    "printf '\\033[1;36m=== lisp-de hosted Wayland client #1 ===\\033[0m\\n\\n'; sbcl --version; echo ''; echo 'Running live inside wlroots 0.20 + SBCL Tier-1 compositor!'; sleep 30")
+                                    "printf '\\033[1;36m=== generix hosted Wayland client #1 ===\\033[0m\\n\\n'; sbcl --version; echo ''; echo 'Running live inside wlroots 0.20 + SBCL Tier-1 compositor!'; sleep 30")
                    children)
              (push (spawn-alacritty disp "System-Info"
-                                    "printf '\\033[1;35m=== lisp-de hosted Wayland client #2 ===\\033[0m\\n\\n'; uname -srm; echo \"WAYLAND_DISPLAY=$WAYLAND_DISPLAY\"; echo ''; ls -la c/ lisp/; sleep 30")
+                                    "printf '\\033[1;35m=== generix hosted Wayland client #2 ===\\033[0m\\n\\n'; uname -srm; echo \"WAYLAND_DISPLAY=$WAYLAND_DISPLAY\"; echo ''; ls -la c/ lisp/; sleep 30")
                    children)
 
              ;; Pump compositor ticks until both real Wayland apps map (up to 4s wall-clock)

@@ -1,4 +1,4 @@
-(in-package #:lisp-de.windows)
+(in-package #:generix.windows)
 
 ;;; ---------------------------------------------------------------------------
 ;;; Formal Protocols: Unified Window & Native Application Interfaces
@@ -108,7 +108,7 @@
    (scroll-offset :initform 0 :accessor native-window-scroll-offset)
    (dirty-p       :initform t :accessor native-window-dirty-p)))
 
-(defun make-native-lisp-window (engine app &key title (app-id "lisp-de")
+(defun make-native-lisp-window (engine app &key title (app-id "generix")
                                                 (activity (engine-active-activity engine)))
   "Create a first-class tileable NATIVE-LISP-WINDOW hosting APP."
   (let* ((win (make-instance 'native-lisp-window :app app))

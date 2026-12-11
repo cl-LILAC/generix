@@ -1,4 +1,4 @@
-(in-package #:lisp-de.palette)
+(in-package #:generix.palette)
 
 ;;; ---------------------------------------------------------------------------
 ;;; 1. Palette Candidate Model & Fuzzy Matcher
@@ -37,12 +37,12 @@
               (when (= qi qlen) score)))))))))
 
 (defun %collect-project-files ()
-  "Collect source files under the :lisp-de repository root for instant fuzzy file opening."
-  (let ((root (ignore-errors (asdf:system-source-directory :lisp-de)))
+  "Collect source files under the :generix repository root for instant fuzzy file opening."
+  (let ((root (ignore-errors (asdf:system-source-directory :generix)))
         (files '()))
     (when root
       (dolist (pat '("lisp/*.lisp" "c/*.c" "c/*.h" "tests/*.lisp" "docs/*.md" "scripts/*"
-                     "Makefile" "README.md" "lisp-de.asd"))
+                     "Makefile" "README.md" "generix.asd"))
         (dolist (p (ignore-errors (directory (merge-pathnames pat root))))
           (unless (uiop:directory-pathname-p p)
             (let* ((full (namestring p))

@@ -3,14 +3,14 @@
 
 (let* ((this-dir (make-pathname :name nil :type nil :defaults *load-truename*))
        (root (truename (merge-pathnames "../" this-dir))))
-  (asdf:load-asd (merge-pathnames "lisp-de.asd" root))
-  (asdf:load-system :lisp-de))
+  (asdf:load-asd (merge-pathnames "generix.asd" root))
+  (asdf:load-system :generix))
 
-(defpackage #:lisp-de.slice3-test
-  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.overlay #:lisp-de.session))
+(defpackage #:generix.slice3-test
+  (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
+        #:generix.tier1 #:generix.overlay #:generix.session))
 
-(in-package #:lisp-de.slice3-test)
+(in-package #:generix.slice3-test)
 
 (defvar *passed* 0)
 (defvar *failed* 0)
@@ -85,7 +85,7 @@ open(sys.argv[2], 'wb').write(png)"
              (finish-output s)
              (let ((line (read-line s nil "")))
                ;; Strip leading prompt(s) if echoed inline
-               (let ((pos (search "LISP-DE> " line :from-end t)))
+               (let ((pos (search "GENERIX> " line :from-end t)))
                  (if pos (subseq line (+ pos 9)) line)))))
       (ignore-errors (sb-bsd-sockets:socket-close sock)))))
 
@@ -114,10 +114,10 @@ open(sys.argv[2], 'wb').write(png)"
 
            ;; Spawn two real Alacritty Wayland clients
            (push (spawn-alacritty disp "SBCL-REPL"
-                                  "printf '\\033[1;36m=== lisp-de interactive host #1 ===\\033[0m\\n\\n'; sbcl --version; echo ''; echo 'Slice 3: hover pill -> amber window highlight!'; echo 'Click pill -> live Object Inspector + layout swap!'; sleep 30")
+                                  "printf '\\033[1;36m=== generix interactive host #1 ===\\033[0m\\n\\n'; sbcl --version; echo ''; echo 'Slice 3: hover pill -> amber window highlight!'; echo 'Click pill -> live Object Inspector + layout swap!'; sleep 30")
                  children)
            (push (spawn-alacritty disp "System-Info"
-                                  "printf '\\033[1;35m=== lisp-de interactive host #2 ===\\033[0m\\n\\n'; uname -srm; echo ''; echo 'Live master-stack resize & fault recovery test'; sleep 30")
+                                  "printf '\\033[1;35m=== generix interactive host #2 ===\\033[0m\\n\\n'; uname -srm; echo ''; echo 'Live master-stack resize & fault recovery test'; sleep 30")
                  children)
 
            ;; Wait up to 4s wall-clock for both surfaces to map
@@ -139,7 +139,7 @@ open(sys.argv[2], 'wb').write(png)"
                        (lambda ()
                          (setf reply (repl-eval-over-tcp
                                       4095
-                                      "(length (lisp-de.tier1:engine-list-active-surfaces (lisp-de.session:session-engine lisp-de.session:*active-session*)))")
+                                      "(length (generix.tier1:engine-list-active-surfaces (generix.session:session-engine generix.session:*active-session*)))")
                                done t)))))
                (let ((deadline (+ (get-internal-real-time) (* 3 internal-time-units-per-second))))
                  (loop while (and (not done) (< (get-internal-real-time) deadline)) do

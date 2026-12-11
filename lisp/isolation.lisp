@@ -1,4 +1,4 @@
-(in-package #:lisp-de.isolation)
+(in-package #:generix.isolation)
 
 (defvar *fault-observer* nil
   "Optional callback (LAMBDA (HOOK CONDITION)) notified when a guarded hook trips.")

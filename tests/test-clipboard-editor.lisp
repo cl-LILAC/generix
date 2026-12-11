@@ -2,15 +2,15 @@
 
 (let* ((this-dir (make-pathname :name nil :type nil :defaults *load-truename*))
        (root (truename (merge-pathnames "../" this-dir))))
-  (asdf:load-asd (merge-pathnames "lisp-de.asd" root))
-  (asdf:load-system :lisp-de))
+  (asdf:load-asd (merge-pathnames "generix.asd" root))
+  (asdf:load-system :generix))
 
-(defpackage #:lisp-de.clipboard-editor-test
-  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.canvas #:lisp-de.windows
-        #:lisp-de.apps #:lisp-de.editor #:lisp-de.shell #:lisp-de.session))
+(defpackage #:generix.clipboard-editor-test
+  (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
+        #:generix.tier1 #:generix.canvas #:generix.windows
+        #:generix.apps #:generix.editor #:generix.shell #:generix.session))
 
-(in-package #:lisp-de.clipboard-editor-test)
+(in-package #:generix.clipboard-editor-test)
 
 (defvar *passed* 0)
 (defvar *failed* 0)
@@ -103,11 +103,11 @@ open(sys.argv[2], 'wb').write(png)"
     (unwind-protect
          (progn
            ;; 1) Direct Wayland wlr_data_device clipboard round-trip
-           (backend-clipboard-set backend "hello from lisp-de wlr_data_device!")
+           (backend-clipboard-set backend "hello from generix wlr_data_device!")
            (pump session 4 0.015)
            (check "backend-clipboard-set / get round-trip in wlroots 0.20"
                   (string= (backend-clipboard-get backend)
-                           "hello from lisp-de wlr_data_device!"))
+                           "hello from generix wlr_data_device!"))
 
            ;; Optional real Wayland client interop if wl-paste exists on host
            (let ((wl-paste (probe-file "/usr/bin/wl-paste"))
@@ -147,8 +147,8 @@ open(sys.argv[2], 'wb').write(png)"
              ;; Populate a clean sample Lisp file buffer for deterministic click/search/visual testing
              (let ((buf (make-editor-buffer
                          :name "demo-layout.lisp"
-                         :sandbox-mode :lisp-de
-                         :text (format nil "(in-package #:lisp-de.tier1)~%~%(defun demo-layout-one (gap)~%  (list :layout :master :gap gap))~%~%(defun demo-layout-two (gap)~%  (list :layout :monocle :gap gap))~%~%(defun demo-helper (x)~%  (* x 2))"))))
+                         :sandbox-mode :generix
+                         :text (format nil "(in-package #:generix.tier1)~%~%(defun demo-layout-one (gap)~%  (list :layout :master :gap gap))~%~%(defun demo-layout-two (gap)~%  (list :layout :monocle :gap gap))~%~%(defun demo-helper (x)~%  (* x 2))"))))
                (push buf (editor-buffers eapp))
                (setf (editor-current-buffer eapp) buf)
                (setf (native-window-dirty-p ewin) t)

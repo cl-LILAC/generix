@@ -1,4 +1,4 @@
-(in-package #:lisp-de.hal)
+(in-package #:generix.hal)
 
 ;;; ---------------------------------------------------------------------------
 ;;; HAL Constants (must match c/hal.h)

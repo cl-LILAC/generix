@@ -1,4 +1,4 @@
-(in-package #:lisp-de.session)
+(in-package #:generix.session)
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (require :sb-bsd-sockets))
@@ -53,8 +53,8 @@
    (drag-orig-w        :initform 0 :accessor %session-drag-orig-w)
    (drag-orig-h        :initform 0 :accessor %session-drag-orig-h)
    ;; Thread-safe main-loop REPL eval mailbox
-   (eval-lock          :initform (sb-thread:make-mutex :name "lisp-de-eval-lock") :reader %session-eval-lock)
-   (eval-cond          :initform (sb-thread:make-waitqueue :name "lisp-de-eval-cond") :reader %session-eval-cond)
+   (eval-lock          :initform (sb-thread:make-mutex :name "generix-eval-lock") :reader %session-eval-lock)
+   (eval-cond          :initform (sb-thread:make-waitqueue :name "generix-eval-cond") :reader %session-eval-cond)
    (eval-queue         :initform nil :accessor %session-eval-queue)
    ;; Common session state
    (display-name       :initarg :display-name       :initform "" :accessor session-display-name)
@@ -343,7 +343,7 @@
                                        (guarded-hook-active-fn target)
                                        (guarded-hook-fallback-fn target)))))
                (or (and sym (editor-jump-to-symbol eapp sym))
-                   (let ((asd-dir (ignore-errors (asdf:system-source-directory :lisp-de))))
+                   (let ((asd-dir (ignore-errors (asdf:system-source-directory :generix))))
                      (when asd-dir
                        (editor-open-file eapp (merge-pathnames "lisp/tier1.lisp" asd-dir)
                                          :symbol-name "default-tiled-layout"))))))
@@ -494,7 +494,7 @@ presentation pills into scrollback."
       (when lapp (setf (listener-app-input-buffer lapp) ""))
       (when hud (setf (hud-input-buffer hud) ""))
       (let ((*active-session* session)
-            (*package* (find-package '#:lisp-de.session)))
+            (*package* (find-package '#:generix.session)))
         (handler-case
             (let* ((form (read-from-string input))
                    (val (eval form))
@@ -1481,9 +1481,9 @@ and commit to Tier 0 ONLY when scene or native pane state actually changed."
                                        client :input t :output t :buffering :line)))
                          (unwind-protect
                               (progn
-                                (format stream ";; lisp-de live SBCL REPL (127.0.0.1:~D) — main-thread mailbox active~%" port)
+                                (format stream ";; generix live SBCL REPL (127.0.0.1:~D) — main-thread mailbox active~%" port)
                                 (loop while (session-running-p session) do
-                                  (format stream "LISP-DE> ")
+                                  (format stream "GENERIX> ")
                                   (finish-output stream)
                                   (let ((form (read stream nil :eof)))
                                     (when (eq form :eof) (return))
@@ -1495,11 +1495,11 @@ and commit to Tier 0 ONLY when scene or native pane state actually changed."
                            (ignore-errors (close stream))
                            (ignore-errors (sb-bsd-sockets:socket-close client))))
                      (error () (return)))))
-               :name "lisp-de-repl"))
+               :name "generix-repl"))
         :tcp-repl)))
 
 (defun run-nested-session (&key (width 1280) (height 720) (repl-port 4005))
-  "Launch lisp-de nested inside an existing Wayland desktop (Milestone 2 unified workspace)."
+  "Launch generix nested inside an existing Wayland desktop (Milestone 2 unified workspace)."
   (let ((session (make-workspace-session :nested-p t :headless-p nil
                                          :width width :height height
                                          :initial-layout :master-stack)))
@@ -1507,7 +1507,7 @@ and commit to Tier 0 ONLY when scene or native pane state actually changed."
          (progn
            (ignore-errors (load-user-config))
            (let ((repl-kind (session-start-repl-server session :port repl-port)))
-             (format t "~%=== lisp-de nested workspace running ===~%")
+             (format t "~%=== generix nested workspace running ===~%")
              (format t "  WAYLAND_DISPLAY=~A~%" (session-display-name session))
              (format t "  Live REPL (~A): 127.0.0.1:~D~%" repl-kind repl-port)
              (format t "  Keys: Super+p (palette), Super+e (editor), Super+t (shell), Super+, (settings), Super+d (docs), Super+Return (term), Super+Shift+Space (float), Super+1..3 (activities), Super+Esc (quit)~%~%")
@@ -1517,7 +1517,7 @@ and commit to Tier 0 ONLY when scene or native pane state actually changed."
       (destroy-desktop-session session))))
 
 (defun run-standalone-session (&key (repl-port 4005) (spawn-terminal-p t))
-  "Launch lisp-de directly on bare DRM/KMS (Milestone 2 unified workspace).
+  "Launch generix directly on bare DRM/KMS (Milestone 2 unified workspace).
 Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for safety."
   (let ((session (make-workspace-session :nested-p nil :headless-p nil
                                          :width 0 :height 0
@@ -1526,7 +1526,7 @@ Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for saf
          (progn
            (ignore-errors (load-user-config))
            (let ((repl-kind (session-start-repl-server session :port repl-port)))
-             (format t "~%=== lisp-de standalone DRM/KMS workspace running ===~%")
+             (format t "~%=== generix standalone DRM/KMS workspace running ===~%")
              (format t "  Output: ~Dx~D  WAYLAND_DISPLAY=~A~%"
                      (engine-output-width (session-engine session))
                      (engine-output-height (session-engine session))

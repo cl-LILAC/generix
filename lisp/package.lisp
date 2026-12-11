@@ -1,4 +1,4 @@
-(defpackage #:lisp-de.protocol
+(defpackage #:generix.protocol
   (:use #:cl)
   (:export
    ;; Registry descriptors
@@ -106,7 +106,7 @@
    #:spawn-terminal
    #:quit-session))
 
-(defpackage #:lisp-de.isolation
+(defpackage #:generix.isolation
   (:use #:cl)
   (:export
    #:guarded-hook
@@ -126,8 +126,8 @@
    #:invoke-guarded-hook-2
    #:*fault-observer*))
 
-(defpackage #:lisp-de.hal
-  (:use #:cl #:lisp-de.protocol)
+(defpackage #:generix.hal
+  (:use #:cl #:generix.protocol)
   (:export
    ;; Constants
    #:+hal-abi-version+
@@ -243,8 +243,8 @@
    #:hal-inject-pointer-button
    #:hal-inject-key))
 
-(defpackage #:lisp-de.tier1
-  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal)
+(defpackage #:generix.tier1
+  (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal)
   (:export
    #:surface-entry
    #:surface-entry-id
@@ -332,8 +332,8 @@
    #:master-stack-layout
    #:monocle-layout))
 
-(defpackage #:lisp-de.worker
-  (:use #:cl #:lisp-de.protocol)
+(defpackage #:generix.worker
+  (:use #:cl #:generix.protocol)
   (:export
    #:sbcl-worker
    #:worker-id
@@ -362,7 +362,7 @@
    #:list-workers
    #:*workers*))
 
-(defpackage #:lisp-de.canvas
+(defpackage #:generix.canvas
   (:use #:cl)
   (:export
    #:load-font-library
@@ -402,8 +402,8 @@
    #:listener-entry-objects
    #:listener-entry-error-p))
 
-(defpackage #:lisp-de.theme
-  (:use #:cl #:lisp-de.protocol #:lisp-de.canvas)
+(defpackage #:generix.theme
+  (:use #:cl #:generix.protocol #:generix.canvas)
   (:export
    ;; Protocol & generics
    #:theme-protocol
@@ -460,9 +460,9 @@
    #:set-active-theme
    #:theme-generation))
 
-(defpackage #:lisp-de.overlay
-  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.worker #:lisp-de.canvas #:lisp-de.theme)
+(defpackage #:generix.overlay
+  (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
+        #:generix.tier1 #:generix.worker #:generix.canvas #:generix.theme)
   (:export
    ;; Re-export canvas primitives for backwards compatibility with earlier tests
    #:load-font-library
@@ -518,9 +518,9 @@
    #:hud-splice-presentation
    #:render-genera-hud))
 
-(defpackage #:lisp-de.windows
-  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.canvas #:lisp-de.theme)
+(defpackage #:generix.windows
+  (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
+        #:generix.tier1 #:generix.canvas #:generix.theme)
   (:export
    ;; Protocols
    #:window-protocol
@@ -577,9 +577,9 @@
    #:pane-input-box
    #:pane-scroll-list))
 
-(defpackage #:lisp-de.apps
-  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.worker #:lisp-de.canvas #:lisp-de.theme #:lisp-de.windows)
+(defpackage #:generix.apps
+  (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
+        #:generix.tier1 #:generix.worker #:generix.canvas #:generix.theme #:generix.windows)
   (:export
    #:presentation-listener
    #:object-inspector
@@ -600,9 +600,9 @@
    #:render-top-status-bar
    #:*top-bar-hit-boxes*))
 
-(defpackage #:lisp-de.editor
-  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.worker #:lisp-de.canvas #:lisp-de.theme #:lisp-de.windows)
+(defpackage #:generix.editor
+  (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
+        #:generix.tier1 #:generix.worker #:generix.canvas #:generix.theme #:generix.windows)
   (:export
    #:editor-buffer
    #:make-editor-buffer
@@ -642,9 +642,9 @@
    #:editor-toggle-sandbox-mode
    #:editor-poll-sandbox))
 
-(defpackage #:lisp-de.shell
-  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.canvas #:lisp-de.theme #:lisp-de.windows)
+(defpackage #:generix.shell
+  (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
+        #:generix.tier1 #:generix.canvas #:generix.theme #:generix.windows)
   (:export
    #:load-pty-library
    #:source-reference
@@ -671,9 +671,9 @@
    #:shell-interrupt-job
    #:*visual-commands*))
 
-(defpackage #:lisp-de.palette
-  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.canvas #:lisp-de.theme #:lisp-de.windows #:lisp-de.editor)
+(defpackage #:generix.palette
+  (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
+        #:generix.tier1 #:generix.canvas #:generix.theme #:generix.windows #:generix.editor)
   (:export
    #:palette-item
    #:palette-item-kind
@@ -689,9 +689,9 @@
    #:palette-refresh-candidates
    #:palette-execute-selected))
 
-(defpackage #:lisp-de.settings
-  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.canvas #:lisp-de.theme #:lisp-de.windows)
+(defpackage #:generix.settings
+  (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
+        #:generix.tier1 #:generix.canvas #:generix.theme #:generix.windows)
   (:export
    #:wm-settings
    #:wm-settings-app
@@ -705,10 +705,10 @@
    #:export-user-config
    #:load-user-config))
 
-(defpackage #:lisp-de.front-panel
-  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.worker #:lisp-de.canvas #:lisp-de.theme #:lisp-de.windows
-        #:lisp-de.editor #:lisp-de.shell)
+(defpackage #:generix.front-panel
+  (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
+        #:generix.tier1 #:generix.worker #:generix.canvas #:generix.theme #:generix.windows
+        #:generix.editor #:generix.shell)
   (:export
    #:panel-instrument-protocol
    #:panel-instrument
@@ -740,12 +740,12 @@
    #:render-motif-front-panel
    #:render-front-panel-subpanel))
 
-(defpackage #:lisp-de.session
-  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.worker #:lisp-de.canvas #:lisp-de.theme
-        #:lisp-de.overlay #:lisp-de.windows #:lisp-de.apps
-        #:lisp-de.editor #:lisp-de.shell #:lisp-de.palette #:lisp-de.settings
-        #:lisp-de.front-panel)
+(defpackage #:generix.session
+  (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
+        #:generix.tier1 #:generix.worker #:generix.canvas #:generix.theme
+        #:generix.overlay #:generix.windows #:generix.apps
+        #:generix.editor #:generix.shell #:generix.palette #:generix.settings
+        #:generix.front-panel)
   (:export
    #:*active-session*
    #:*global-keymap*
@@ -798,6 +798,6 @@
    #:spawn-terminal
    #:quit-session))
 
-(defpackage #:lisp-de-user
-  (:use #:cl #:lisp-de.protocol)
+(defpackage #:generix-user
+  (:use #:cl #:generix.protocol)
   (:documentation "Curated high-level Common Lisp surface for interactive desktop users."))

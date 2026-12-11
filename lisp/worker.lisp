@@ -1,4 +1,4 @@
-(in-package #:lisp-de.worker)
+(in-package #:generix.worker)
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (require :sb-bsd-sockets)
@@ -116,19 +116,19 @@
 (defun spawn-worker (name &key (memory-mb 128) (mode :bare) asd-path preload-system)
   "Spawn an isolated sibling SBCL worker image sharing read-only core pages
 with a bounded --dynamic-space-size MEMORY-MB over a Unix domain socket.
-When MODE is :LISP-DE (or PRELOAD-SYSTEM is given), preloads the ASDF system
+When MODE is :GENERIX (or PRELOAD-SYSTEM is given), preloads the ASDF system
 inside the worker so package-aware sandbox compilation validates against real symbols."
   (let* ((id (incf *next-worker-id*))
          (resolved-asd (or asd-path
-                           (when (or (eq mode :lisp-de) preload-system)
-                             (let ((p (ignore-errors (asdf:system-source-file :lisp-de))))
+                           (when (or (eq mode :generix) preload-system)
+                             (let ((p (ignore-errors (asdf:system-source-file :generix))))
                                (when p (namestring p))))))
          (resolved-sys (cond (preload-system (string-downcase (princ-to-string preload-system)))
-                             ((eq mode :lisp-de) "lisp-de")
+                             ((eq mode :generix) "generix")
                              (t "")))
-         (resolved-mem (if (and (eq mode :lisp-de) (< memory-mb 256)) 256 memory-mb))
+         (resolved-mem (if (and (eq mode :generix) (< memory-mb 256)) 256 memory-mb))
          (timeout-sec (if (> (length resolved-sys) 0) 15 5))
-         (sock-path (format nil "/tmp/lisp-de-worker-~D-~D-~D.sock"
+         (sock-path (format nil "/tmp/generix-worker-~D-~D-~D.sock"
                             (sb-posix:getpid) id (get-universal-time)))
          (srv (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
     (ignore-errors (delete-file sock-path))
@@ -162,7 +162,7 @@ inside the worker so package-aware sandbox compilation validates against real sy
                                    :name name
                                    :pid (sb-ext:process-pid proc)
                                    :status :starting
-                                   :mode (if (> (length resolved-sys) 0) :lisp-de mode)
+                                   :mode (if (> (length resolved-sys) 0) :generix mode)
                                    :memory-mb resolved-mem
                                    :socket-path sock-path
                                    :process proc

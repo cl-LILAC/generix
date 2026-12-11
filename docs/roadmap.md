@@ -7,17 +7,17 @@ When running directly from a Linux TTY or Display Manager (SDDM / GDM / greetd):
 ### Safety Escape Hatches Built Into Tier 0
 - **`Ctrl+Alt+F1..F12`:** Handled directly inside the non-Lisp Tier 0 C thread (`wlr_session_change_vt`) — switches back to another Linux VT even if SBCL were paused or wedged.
 - **`Super+Escape`:** Cleanly shuts down the compositor and returns to your TTY / login manager.
-- **Session log:** `/tmp/lisp-de-session.log` records full startup & runtime output.
+- **Session log:** `/tmp/generix-session.log` records full startup & runtime output.
 - **Live remote REPL:** Bound on `127.0.0.1:4005` (`nc 127.0.0.1 4005` from VT2 or SSH, or Emacs SLIME if Swank is loaded).
 
 ### Option 1 — Quick Test from a Linux TTY (No System Files Touched)
 1. Switch to a free VT (e.g., `Ctrl+Alt+F3`) and log in.
 2. Run:
    ```bash
-   cd ~/Repos/lisp-de
-   ./scripts/lisp-de-session.sh
+   cd ~/Repos/lilac/generix
+   ./scripts/generix-session.sh
    ```
-3. Inside `lisp-de`:
+3. Inside `generix`:
    - `Super+Return` — launch Alacritty
    - `Super+Tab` — hot-swap Tiled ↔ Master-Stack
    - `Super+?` — toggle Visual Probe mode (click any window or HUD element to inspect)
@@ -27,9 +27,9 @@ When running directly from a Linux TTY or Display Manager (SDDM / GDM / greetd):
 
 ### Option 2 — Install into Wayland Display Manager (SDDM / GDM / greetd)
 ```bash
-sudo install -m 644 ~/Repos/lisp-de/packaging/lisp-de.desktop /usr/share/wayland-sessions/lisp-de.desktop
+sudo install -m 644 ~/Repos/lilac/generix/packaging/generix.desktop /usr/share/wayland-sessions/generix.desktop
 ```
-Then pick **lisp-de** from your session selector at the login screen.
+Then pick **generix** from your session selector at the login screen.
 
 ---
 

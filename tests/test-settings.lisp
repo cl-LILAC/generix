@@ -2,15 +2,15 @@
 
 (let* ((this-dir (make-pathname :name nil :type nil :defaults *load-truename*))
        (root (truename (merge-pathnames "../" this-dir))))
-  (asdf:load-asd (merge-pathnames "lisp-de.asd" root))
-  (asdf:load-system :lisp-de))
+  (asdf:load-asd (merge-pathnames "generix.asd" root))
+  (asdf:load-system :generix))
 
-(defpackage #:lisp-de.settings-test
-  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.canvas #:lisp-de.windows
-        #:lisp-de.apps #:lisp-de.settings #:lisp-de.session))
+(defpackage #:generix.settings-test
+  (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
+        #:generix.tier1 #:generix.canvas #:generix.windows
+        #:generix.apps #:generix.settings #:generix.session))
 
-(in-package #:lisp-de.settings-test)
+(in-package #:generix.settings-test)
 
 (defvar *passed* 0)
 (defvar *failed* 0)
@@ -104,7 +104,7 @@ open(sys.argv[2], 'wb').write(png)"
   (check "wm-settings registered via DEFINE-APPLICATION"
          (not (null (find-application 'wm-settings))))
 
-  (let* ((tmp-cfg "/tmp/lisp-de-test-config.lisp")
+  (let* ((tmp-cfg "/tmp/generix-test-config.lisp")
          (session (make-workspace-session :library "build/libhal_wlroots.so"
                                           :nested-p nil :headless-p t
                                           :width 1280 :height 720 :refresh-hz 60

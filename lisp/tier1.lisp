@@ -1,4 +1,4 @@
-(in-package #:lisp-de.tier1)
+(in-package #:generix.tier1)
 
 (defconstant +max-managed-surfaces+ 256)
 
@@ -586,7 +586,7 @@ Checks floating windows in descending Z-order first, then tiled windows."
               (fy (max (+ work-y 4) (surface-entry-float-y entry))))
           (apply-geom entry fx fy fw fh))))))
 
-(defun engine-register-native-window (engine title &key (app-id "lisp-de")
+(defun engine-register-native-window (engine title &key (app-id "generix")
                                                         (activity (engine-active-activity engine))
                                                         peer)
   "Register a first-class native Lisp window peer into ENGINE's flat Tier 1 surface table."

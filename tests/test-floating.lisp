@@ -2,15 +2,15 @@
 
 (let* ((this-dir (make-pathname :name nil :type nil :defaults *load-truename*))
        (root (truename (merge-pathnames "../" this-dir))))
-  (asdf:load-asd (merge-pathnames "lisp-de.asd" root))
-  (asdf:load-system :lisp-de))
+  (asdf:load-asd (merge-pathnames "generix.asd" root))
+  (asdf:load-system :generix))
 
-(defpackage #:lisp-de.floating-test
-  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.canvas #:lisp-de.windows
-        #:lisp-de.apps #:lisp-de.session))
+(defpackage #:generix.floating-test
+  (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
+        #:generix.tier1 #:generix.canvas #:generix.windows
+        #:generix.apps #:generix.session))
 
-(in-package #:lisp-de.floating-test)
+(in-package #:generix.floating-test)
 
 (defvar *passed* 0)
 (defvar *failed* 0)

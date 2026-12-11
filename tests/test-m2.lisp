@@ -2,15 +2,15 @@
 
 (let* ((this-dir (make-pathname :name nil :type nil :defaults *load-truename*))
        (root (truename (merge-pathnames "../" this-dir))))
-  (asdf:load-asd (merge-pathnames "lisp-de.asd" root))
-  (asdf:load-system :lisp-de))
+  (asdf:load-asd (merge-pathnames "generix.asd" root))
+  (asdf:load-system :generix))
 
-(defpackage #:lisp-de.m2-test
-  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.worker #:lisp-de.overlay
-        #:lisp-de.windows #:lisp-de.apps #:lisp-de.session))
+(defpackage #:generix.m2-test
+  (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
+        #:generix.tier1 #:generix.worker #:generix.overlay
+        #:generix.windows #:generix.apps #:generix.session))
 
-(in-package #:lisp-de.m2-test)
+(in-package #:generix.m2-test)
 
 (defvar *passed* 0)
 (defvar *failed* 0)
@@ -120,7 +120,7 @@ open(sys.argv[2], 'wb').write(png)"
 
            ;; Launch real Alacritty into :DEV (should negotiate Server-Side Decorations = no CSD titlebar!)
            (push (spawn-alacritty disp "Dev-Terminal"
-                                  "printf '\\033[1;36m=== lisp-de Milestone 2 Unified Workspace ===\\033[0m\\n\\n'; echo 'Server-Side Decorations (xdg_decoration): NO duplicate titlebar!'; echo 'Tiled seamlessly beside native Presentation Listener + Inspector.'; echo ''; sbcl --version; sleep 30")
+                                  "printf '\\033[1;36m=== generix Milestone 2 Unified Workspace ===\\033[0m\\n\\n'; echo 'Server-Side Decorations (xdg_decoration): NO duplicate titlebar!'; echo 'Tiled seamlessly beside native Presentation Listener + Inspector.'; echo ''; sbcl --version; sleep 30")
                  children)
 
            (let ((deadline (+ (get-internal-real-time)

@@ -1,4 +1,4 @@
-(in-package #:lisp-de.theme)
+(in-package #:generix.theme)
 
 ;;; ---------------------------------------------------------------------------
 ;;; 1. Parametric CDE / Motif Color Math & 5-Tone Bevel Ramps
@@ -489,7 +489,7 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
 
 (setf *active-theme* (find-theme :motif-crimson))
 
-;; Live observable desktop settings wired into Settings Studio & ~/.config/lisp-de/config.lisp!
+;; Live observable desktop settings wired into Settings Studio & ~/.config/generix/config.lisp!
 (define-setting :active-theme
   (member :motif-crimson :motif-indigo :motif-obsidian :motif-broica :motif-parchment)
   :motif-crimson
