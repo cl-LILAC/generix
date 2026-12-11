@@ -13,6 +13,7 @@
      (:file "tier1")
      (:file "worker")
      (:file "canvas")
+     (:file "theme")
      (:file "overlay")
      (:file "windows")
      (:file "apps")
@@ -20,4 +21,5 @@
      (:file "shell")
      (:file "palette")
      (:file "settings")
+     (:file "front-panel")
      (:file "session")))))

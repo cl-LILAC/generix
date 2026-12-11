@@ -250,6 +250,11 @@
    #:surface-entry-id
    #:surface-entry-kind
    #:surface-entry-texture-id
+   #:surface-entry-chrome-texture-id
+   #:surface-entry-chrome-canvas
+   #:surface-entry-chrome-w
+   #:surface-entry-chrome-h
+   #:surface-entry-chrome-dirty-p
    #:surface-entry-activity
    #:surface-entry-peer
    #:surface-entry-x
@@ -301,8 +306,17 @@
    #:engine-resize-floating
    #:engine-top-bar-texture
    #:engine-top-bar-rect
+   #:engine-backdrop-texture
+   #:engine-front-panel-texture
+   #:engine-front-panel-rect
+   #:engine-subpanel-texture
+   #:engine-subpanel-rect
    #:engine-overlay-texture
    #:engine-overlay-rect
+   #:engine-foreign-inset-x
+   #:engine-foreign-inset-top
+   #:engine-foreign-inset-bottom
+   #:engine-clear-rgba
    #:engine-highlighted-surface-id
    #:engine-focused-surface-id
    #:engine-layout-mode
@@ -353,6 +367,7 @@
   (:export
    #:load-font-library
    #:ensure-fonts-loaded
+   #:*ui-font-use-mono-p*
    #:rgba-canvas
    #:make-rgba-canvas
    #:destroy-rgba-canvas
@@ -362,6 +377,11 @@
    #:canvas-clear
    #:canvas-fill-rect
    #:canvas-stroke-rect
+   #:canvas-fill-bevel-rect
+   #:canvas-draw-groove
+   #:canvas-draw-triangle
+   #:canvas-draw-scrollbar
+   #:canvas-draw-sparkline
    #:canvas-draw-text
    #:measure-text
    #:truncate-text
@@ -382,9 +402,67 @@
    #:listener-entry-objects
    #:listener-entry-error-p))
 
+(defpackage #:lisp-de.theme
+  (:use #:cl #:lisp-de.protocol #:lisp-de.canvas)
+  (:export
+   ;; Protocol & generics
+   #:theme-protocol
+   #:theme-name
+   #:theme-chrome-ramp
+   #:theme-active-ramp
+   #:theme-backdrop-base
+   #:theme-well-base
+   #:theme-backdrop-pattern
+   #:theme-backdrop-contrast
+   #:draw-window-frame
+   #:render-backdrop-canvas
+   #:describe-pointer-actions
+   ;; Parametric color ramp math
+   #:bevel-ramp
+   #:bevel-ramp-base
+   #:bevel-ramp-hi
+   #:bevel-ramp-lo
+   #:bevel-ramp-sel
+   #:bevel-ramp-fg
+   #:adjust-rgba-luma
+   #:rgba-relative-luminance
+   #:auto-contrast-fg
+   #:compute-bevel-ramp
+   ;; Motif theme CLOS class & accessors
+   #:motif-theme
+   #:theme-documentation
+   #:theme-active-base
+   #:theme-chrome-base
+   #:theme-frame-border-w
+   #:theme-titlebar-h
+   #:theme-well-light-p
+   #:theme-well-fg
+   #:theme-gutter-bg
+   #:theme-cur-line-bg
+   #:theme-muted-fg
+   #:theme-syn-def
+   #:theme-syn-kw
+   #:theme-syn-str
+   #:theme-syn-com
+   #:theme-syn-num
+   #:theme-search-bg
+   #:theme-search-border
+   #:theme-ok-fg
+   #:theme-warn-fg
+   #:theme-err-fg
+   ;; Registry & live active theme
+   #:*themes*
+   #:*active-theme*
+   #:define-theme
+   #:find-theme
+   #:list-themes
+   #:active-theme
+   #:set-active-theme
+   #:theme-generation))
+
 (defpackage #:lisp-de.overlay
   (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.worker #:lisp-de.canvas)
+        #:lisp-de.tier1 #:lisp-de.worker #:lisp-de.canvas #:lisp-de.theme)
   (:export
    ;; Re-export canvas primitives for backwards compatibility with earlier tests
    #:load-font-library
@@ -442,7 +520,7 @@
 
 (defpackage #:lisp-de.windows
   (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.canvas)
+        #:lisp-de.tier1 #:lisp-de.canvas #:lisp-de.theme)
   (:export
    ;; Protocols
    #:window-protocol
@@ -484,6 +562,10 @@
    #:pane-ctx-cursor-y
    #:pane-ctx-window
    #:pane-ctx-engine
+   #:pane-ctx-content-x
+   #:pane-ctx-content-y
+   #:pane-ctx-content-w
+   #:pane-ctx-content-h
    #:pane-begin
    #:pane-end
    #:pane-header
@@ -497,7 +579,7 @@
 
 (defpackage #:lisp-de.apps
   (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.worker #:lisp-de.canvas #:lisp-de.windows)
+        #:lisp-de.tier1 #:lisp-de.worker #:lisp-de.canvas #:lisp-de.theme #:lisp-de.windows)
   (:export
    #:presentation-listener
    #:object-inspector
@@ -520,7 +602,7 @@
 
 (defpackage #:lisp-de.editor
   (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.worker #:lisp-de.canvas #:lisp-de.windows)
+        #:lisp-de.tier1 #:lisp-de.worker #:lisp-de.canvas #:lisp-de.theme #:lisp-de.windows)
   (:export
    #:editor-buffer
    #:make-editor-buffer
@@ -562,7 +644,7 @@
 
 (defpackage #:lisp-de.shell
   (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.canvas #:lisp-de.windows)
+        #:lisp-de.tier1 #:lisp-de.canvas #:lisp-de.theme #:lisp-de.windows)
   (:export
    #:load-pty-library
    #:source-reference
@@ -591,7 +673,7 @@
 
 (defpackage #:lisp-de.palette
   (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.canvas #:lisp-de.windows #:lisp-de.editor)
+        #:lisp-de.tier1 #:lisp-de.canvas #:lisp-de.theme #:lisp-de.windows #:lisp-de.editor)
   (:export
    #:palette-item
    #:palette-item-kind
@@ -609,7 +691,7 @@
 
 (defpackage #:lisp-de.settings
   (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.canvas #:lisp-de.windows)
+        #:lisp-de.tier1 #:lisp-de.canvas #:lisp-de.theme #:lisp-de.windows)
   (:export
    #:wm-settings
    #:wm-settings-app
@@ -623,11 +705,47 @@
    #:export-user-config
    #:load-user-config))
 
+(defpackage #:lisp-de.front-panel
+  (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
+        #:lisp-de.tier1 #:lisp-de.worker #:lisp-de.canvas #:lisp-de.theme #:lisp-de.windows
+        #:lisp-de.editor #:lisp-de.shell)
+  (:export
+   #:panel-instrument-protocol
+   #:panel-instrument
+   #:instrument-name
+   #:instrument-width
+   #:instrument-render
+   #:instrument-handle-click
+   #:define-panel-instrument
+   #:list-panel-instruments
+   #:find-panel-instrument
+   #:front-panel-state
+   #:make-front-panel-state
+   #:front-panel-open-drawer
+   #:front-panel-drawer-anchor-x
+   #:front-panel-hit-boxes
+   #:front-panel-subpanel-hit-boxes
+   #:front-panel-dirty-p
+   #:front-panel-hovered-obj
+   #:front-panel-mouse-doc-obj
+   #:front-panel-mouse-doc-left
+   #:front-panel-mouse-doc-mid
+   #:front-panel-mouse-doc-right
+   #:front-panel-set-mouse-doc
+   #:front-panel-sample-telemetry
+   #:front-panel-toggle-drawer
+   #:front-panel-close-drawers
+   #:front-panel-hit-test
+   #:front-panel-subpanel-hit-test
+   #:render-motif-front-panel
+   #:render-front-panel-subpanel))
+
 (defpackage #:lisp-de.session
   (:use #:cl #:lisp-de.protocol #:lisp-de.isolation #:lisp-de.hal
-        #:lisp-de.tier1 #:lisp-de.worker #:lisp-de.canvas
+        #:lisp-de.tier1 #:lisp-de.worker #:lisp-de.canvas #:lisp-de.theme
         #:lisp-de.overlay #:lisp-de.windows #:lisp-de.apps
-        #:lisp-de.editor #:lisp-de.shell #:lisp-de.palette #:lisp-de.settings)
+        #:lisp-de.editor #:lisp-de.shell #:lisp-de.palette #:lisp-de.settings
+        #:lisp-de.front-panel)
   (:export
    #:*active-session*
    #:*global-keymap*
@@ -637,6 +755,7 @@
    #:session-hud
    #:session-canvas
    #:session-top-bar-canvas
+   #:session-front-panel
    #:session-native-windows
    #:session-listener-win
    #:session-inspector-win

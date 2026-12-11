@@ -183,18 +183,24 @@
                 (or (digit-char-p (char tok 1))
                     (member (char tok 1) '(#\x #\X #\b #\B)))))))
 
-(defun %scan-lisp-line (line)
-  "Tokenize LINE into a list of (START END RGBA) spans for fast BGRA syntax coloring."
+(defun %scan-lisp-line (line &optional (theme (active-theme)))
+  "Tokenize LINE into a list of (START END RGBA) spans using THEME's live syntax palette."
   (let ((len (length line))
         (i 0)
-        (spans '()))
+        (spans '())
+        (c-com (theme-syn-com theme))
+        (c-str (theme-syn-str theme))
+        (c-def (theme-syn-def theme))
+        (c-kw  (theme-syn-kw theme))
+        (c-num (theme-syn-num theme))
+        (c-fg  (theme-well-fg theme)))
     (loop while (< i len) do
       (let ((ch (char line i)))
         (cond
           ((member ch '(#\Space #\Tab))
            (incf i))
           ((char= ch #\;)
-           (push (list i len #x6B7394FF) spans)
+           (push (list i len c-com) spans)
            (setf i len))
           ((char= ch #\")
            (let ((start i))
@@ -204,23 +210,23 @@
                  (incf i)
                  (cond ((char= c #\\) (when (< i len) (incf i)))
                        ((char= c #\") (return)))))
-             (push (list start i #x9ECE6AFF) spans)))
+             (push (list start i c-str) spans)))
           ((member ch '(#\( #\)))
-           (push (list i (1+ i) #x89B4FAFF) spans)
+           (push (list i (1+ i) c-kw) spans)
            (incf i))
           ((member ch '(#\' #\` #\, #\@))
-           (push (list i (1+ i) #xE0AF68FF) spans)
+           (push (list i (1+ i) c-num) spans)
            (incf i))
           (t
            (let ((start i))
              (loop while (and (< i len) (%sym-char-p (char line i))) do (incf i))
              (let* ((tok (subseq line start i))
                     (col (cond
-                           ((and (> (length tok) 0) (char= (char tok 0) #\:)) #x7DCFFFFF)
-                           ((member tok *lisp-definers* :test #'string-equal) #xBB9AF7FF)
-                           ((member tok *lisp-specials* :test #'string-equal) #xE0AF68FF)
-                           ((%number-token-p tok) #xFF9E64FF)
-                           (t #xE0E8FFFF))))
+                           ((and (> (length tok) 0) (char= (char tok 0) #\:)) c-kw)
+                           ((member tok *lisp-definers* :test #'string-equal) c-def)
+                           ((member tok *lisp-specials* :test #'string-equal) c-kw)
+                           ((%number-token-p tok) c-num)
+                           (t c-fg))))
                (push (list start i col) spans)))))))
     (nreverse spans)))
 
@@ -1462,8 +1468,9 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
 
 (defmethod app-render ((app lisp-editor-app) pane)
   (let* ((c (pane-ctx-canvas pane))
-         (w (pane-ctx-width pane))
-         (h (pane-ctx-height pane))
+         (th (active-theme))
+         (cr (theme-chrome-ramp th))
+         (ar (theme-active-ramp th))
          (buf (editor-current-buffer app))
          (lines (buffer-lines buf))
          (nlines (length lines))
@@ -1474,15 +1481,11 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
                        (:insert "INSERT")
                        (:visual "VISUAL")
                        (:visual-line "V-LINE")
-                       (t "NORMAL")))
-         (mode-accent (case mode
-                        (:insert #x9ECE6AFF)
-                        ((:visual :visual-line) #xBB9AF7FF)
-                        (t #x7DCFFFFF))))
-    ;; Header bar
-    (pane-header pane (app-title app) :badge mode-badge :accent-rgba mode-accent)
+                       (t "NORMAL"))))
+    ;; Unified 5px Motif window frame + titlebar
+    (pane-header pane (app-title app) :badge mode-badge)
 
-    ;; Sandbox Mode toggle (always visible first) + clickable buffer tabs (active buffer prioritized)
+    ;; Sandbox Mode toggle + clickable buffer tabs (Motif raised bevel buttons)
     (let ((tabs (list (list (format nil "[SANDBOX:~A]" smode) buf 'presentation-object
                             (if (eq smode :lisp-de) #xBB9AF7FF #xE0AF68FF)
                             (lambda (h e)
@@ -1498,33 +1501,57 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
                         (declare (ignore h e))
                         (setf (editor-current-buffer app) b)))
                 tabs)))
-      (pane-pill-row pane (nreverse tabs)))
+      (pane-pill-row pane (nreverse tabs) :font :mono))
+    (pane-divider pane)
 
-    ;; Code Viewport
-    (let* ((code-y (pane-ctx-cursor-y pane))
-           (footer-h 54)
-           (code-h (max 40 (- h code-y footer-h)))
+    ;; Motif Sunken Code Well + Recessed Scrollbar
+    (let* ((cx (pane-ctx-content-x pane))
+           (cy-end (+ (pane-ctx-content-y pane) (pane-ctx-content-h pane)))
+           (cw (pane-ctx-content-w pane))
+           (well-x (+ cx 4))
+           (well-y (pane-ctx-cursor-y pane))
+           (footer-h 58)
+           (sb-w 15)
+           (well-w (max 80 (- cw sb-w 11)))
+           (well-h (max 44 (- cy-end well-y footer-h 4)))
+           (code-y (+ well-y 2))
+           (code-h (max 36 (- well-h 4)))
            (row-h 17)
            (vis-rows (max 1 (truncate code-h row-h)))
-           (gutter-w 44)
-           (code-x (+ gutter-w 6))
+           (gutter-w 34)
+           (code-x (+ well-x 2 gutter-w 4))
+           (code-right (+ well-x well-w -3))
            (spat (editor-search-pattern app))
            (visual-p (member mode '(:visual :visual-line))))
       (setf (%editor-viewport-code-x app) code-x
             (%editor-viewport-code-y app) code-y
             (%editor-viewport-row-h app) row-h)
       (%ensure-cursor-visible buf vis-rows)
+
+      ;; Sunken Motif data well backdrop + gutter
+      (canvas-fill-bevel-rect c well-x well-y well-w well-h
+                              (theme-well-base th) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                              :bevel 2 :sunken-p t)
+      (canvas-fill-rect c (+ well-x 2) code-y gutter-w code-h (theme-gutter-bg th))
+      (canvas-fill-rect c (+ well-x 2 gutter-w) code-y 1 code-h (bevel-ramp-lo cr))
+
+      ;; Recessed Motif scrollbar on right of code well
+      (canvas-draw-scrollbar c (+ well-x well-w 3) well-y sb-w well-h
+                             nlines vis-rows (buffer-scroll-line buf)
+                             (bevel-ramp-base cr) (bevel-ramp-hi cr)
+                             (bevel-ramp-lo cr) (bevel-ramp-sel cr)
+                             (bevel-ramp-fg cr))
+
       ;; Register viewport hit-box for pixel-accurate click-to-position cursor
-      (pane-record-box pane 0 code-y w code-h :code-viewport 'presentation-object "[CODE-VIEWPORT]")
-      ;; Gutter background & divider
-      (canvas-fill-rect c 0 code-y gutter-w code-h #x101521FF)
-      (canvas-fill-rect c gutter-w code-y 1 code-h #x2C3854FF)
+      (pane-record-box pane (+ well-x 2) code-y (- well-w 4) code-h
+                       :code-viewport 'presentation-object "[CODE-VIEWPORT]")
 
       (multiple-value-bind (v-sl v-sc v-el v-ec)
           (if visual-p (%visual-bounds buf mode) (values -1 0 -1 0))
         (multiple-value-bind (match-l match-c)
             (%find-matching-paren lines (buffer-cursor-line buf) (buffer-cursor-col buf))
-          (let ((start-l (buffer-scroll-line buf)))
+          (let ((start-l (buffer-scroll-line buf))
+                (vis-fill (bevel-ramp-base ar)))
             (dotimes (r vis-rows)
               (let ((li (+ start-l r))
                     (ry (+ code-y (* r row-h))))
@@ -1534,7 +1561,9 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
                          (is-cur (= li (buffer-cursor-line buf))))
                     ;; Active line tint
                     (when is-cur
-                      (canvas-fill-rect c (1+ gutter-w) ry (- w gutter-w 2) row-h #x161E31FF))
+                      (canvas-fill-rect c (+ well-x 3 gutter-w) ry
+                                        (max 4 (- code-right (+ well-x 3 gutter-w)))
+                                        row-h (theme-cur-line-bg th)))
                     ;; /search match highlights (drawn under visual selection)
                     (when (> (length spat) 0)
                       (let ((pos 0)
@@ -1543,74 +1572,72 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
                               while hit do
                                 (let* ((sx (+ code-x (measure-text (subseq line 0 hit) :scale 1)))
                                        (sw (max 8 (measure-text (subseq line hit (min llen (+ hit plen))) :scale 1))))
-                                  (when (< sx (- w 8))
-                                    (canvas-fill-rect c sx ry (min sw (max 0 (- w sx 4))) row-h #x45351CFF)
-                                    (canvas-stroke-rect c sx ry (min sw (max 0 (- w sx 4))) row-h 1 #xE0AF68FF)))
+                                  (when (< sx (- code-right 4))
+                                    (canvas-fill-rect c sx ry (min sw (max 0 (- code-right sx))) row-h
+                                                      (theme-search-bg th))
+                                    (canvas-stroke-rect c sx ry (min sw (max 0 (- code-right sx))) row-h 1
+                                                        (theme-search-border th))))
                                 (setf pos (+ hit (max 1 plen))))))
                     ;; Visual selection highlight (drawn over search matches, under text)
                     (when (and visual-p (<= v-sl li v-el))
                       (if (eq mode :visual-line)
-                          (canvas-fill-rect c (1+ gutter-w) ry (- w gutter-w 2) row-h #x2E284EFF)
+                          (canvas-fill-rect c (+ well-x 3 gutter-w) ry
+                                            (max 4 (- code-right (+ well-x 3 gutter-w)))
+                                            row-h vis-fill)
                           (let* ((hs (if (= li v-sl) (min v-sc llen) 0))
                                  (he (if (= li v-el) (min (1+ v-ec) llen) llen))
                                  (hx1 (+ code-x (measure-text (subseq line 0 hs) :scale 1)))
                                  (hx2 (+ code-x (measure-text (subseq line 0 (max hs he)) :scale 1)))
                                  (hw (max 9 (- hx2 hx1))))
-                            (canvas-fill-rect c hx1 ry (min hw (max 0 (- w hx1 4))) row-h #x3E2F6BFF))))
+                            (canvas-fill-rect c hx1 ry (min hw (max 0 (- code-right hx1))) row-h vis-fill))))
                     ;; Line number in gutter
-                    (canvas-draw-text c (format nil "~3D" (1+ li)) 6 (+ ry 1)
-                                      (if is-cur #x7DCFFFFF #x565F89FF) :scale 1)
+                    (canvas-draw-text c (format nil "~3D" (1+ li)) (+ well-x 4) (+ ry 1)
+                                      (if is-cur (theme-syn-kw th) (theme-muted-fg th)) :font :mono)
                     ;; Matching paren highlight box
                     (when (and match-l (= li match-l))
                       (let* ((px (+ code-x (measure-text (subseq line 0 (min match-c llen)) :scale 1)))
                              (pw (max 8 (measure-text "(" :scale 1))))
-                        (canvas-fill-rect c px ry pw row-h #x343F5EFF)
-                        (canvas-stroke-rect c px ry pw row-h 1 #xE0AF68FF)))
+                        (canvas-fill-rect c px ry pw row-h (theme-search-bg th))
+                        (canvas-stroke-rect c px ry pw row-h 1 (theme-search-border th))))
                     ;; Syntax-colored spans
-                    (dolist (sp (%scan-lisp-line line))
+                    (dolist (sp (%scan-lisp-line line th))
                       (destructuring-bind (a b col) sp
                         (let* ((prefix (subseq line 0 a))
                                (tok (subseq line a b))
                                (tx (+ code-x (measure-text prefix :scale 1))))
-                          (when (< tx (- w 8))
-                            (canvas-draw-text c (truncate-text tok (max 1 (truncate (- w tx 6) 7)))
-                                              tx (+ ry 1) col :scale 1)))))
+                          (when (< tx (- code-right 4))
+                            (canvas-draw-text c (truncate-text tok (max 1 (truncate (- code-right tx) 7)))
+                                              tx (+ ry 1) col :font :mono)))))
                     ;; Cursor indicator (block in Normal/Visual, thin bar in Insert)
                     (when is-cur
                       (let* ((cc (min (buffer-cursor-col buf) llen))
-                             (cx (+ code-x (measure-text (subseq line 0 cc) :scale 1))))
+                             (cx-pos (+ code-x (measure-text (subseq line 0 cc) :scale 1))))
                         (if (eq mode :insert)
-                            (canvas-fill-rect c cx ry 2 (- row-h 1) #x9ECE6AFF)
-                            (canvas-stroke-rect c cx ry 9 (- row-h 1) 2
-                                                (if visual-p #xBB9AF7FF #x7DCFFFFF))))))))))))
+                            (canvas-fill-rect c cx-pos ry 2 (- row-h 1) (theme-ok-fg th))
+                            (canvas-stroke-rect c cx-pos ry 9 (- row-h 1) 2
+                                                (if visual-p (bevel-ramp-hi ar) (theme-syn-kw th))))))))))))
 
-      ;; Bottom Status + Action / Presentation Bar
-      (let ((fy (- h footer-h)))
-        (canvas-fill-rect c 0 fy w footer-h #x131926FF)
-        (canvas-fill-rect c 0 fy w 1 (case sstate
-                                       (:ok #x9ECE6AFF)
-                                       (:promoted #x7DCFFFFF)
-                                       (:error #xF7768EFF)
-                                       (t #x344363FF)))
+      ;; Bottom Motif Etched Groove + Status & Action Bar
+      (let ((fy (- cy-end footer-h)))
+        (canvas-draw-groove c (+ cx 2) fy (- cw 4) :orientation :horizontal
+                            :hi-rgba (bevel-ramp-hi cr) :lo-rgba (bevel-ramp-lo cr))
         ;; Status line
         (let ((stat (format nil "~A | L~D:~D | ~A"
                             (buffer-package-name buf)
                             (1+ (buffer-cursor-line buf))
                             (buffer-cursor-col buf)
                             (editor-status-message app))))
-          (canvas-draw-text c (truncate-text stat (max 20 (truncate (- w 16) 7)))
-                            10 (+ fy 4)
-                            (case sstate
-                              (:ok #x9ECE6AFF)
-                              (:promoted #x7DCFFFFF)
-                              (:error #xF7768EFF)
-                              (t #xC0CAF5FF))
-                            :scale 1))
-        ;; Minibuffer OR clickable sandbox/promote/result presentation pills!
-        (setf (pane-ctx-cursor-y pane) (+ fy 24))
+          (canvas-draw-text c (truncate-text stat (max 20 (truncate (- cw 16) 7)))
+                            (+ cx 6) (+ fy 6) (bevel-ramp-fg cr) :font :mono-small))
+        ;; Minibuffer sunken well OR clickable Motif sandbox/promote/result buttons!
+        (setf (pane-ctx-cursor-y pane) (+ fy 26))
         (if (editor-minibuffer-active-p app)
-            (canvas-draw-text c (format nil "~A~A_" (%editor-minibuffer-prompt app) (editor-minibuffer-text app))
-                              10 (+ fy 27) #xE0AF68FF :scale 1)
+            (progn
+              (canvas-fill-bevel-rect c (+ cx 4) (+ fy 24) (- cw 8) 24
+                                      (theme-well-base th) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                      :bevel 2 :sunken-p t)
+              (canvas-draw-text c (format nil "~A~A_" (%editor-minibuffer-prompt app) (editor-minibuffer-text app))
+                                (+ cx 10) (+ fy 29) (theme-syn-num th) :font :mono))
             (let ((pills (list (list "[SANDBOX C-c C-c]" buf 'presentation-object #xBB9AF7FF
                                      (lambda (h e) (declare (ignore h e)) (editor-sandbox-eval-form app))))))
               (when (member sstate '(:ok :promoted))
@@ -1628,7 +1655,7 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
                     (push (list (truncate-text (or lbl (format nil "=> ~S" pobj)) 32)
                                 pobj (or pt 'presentation-object) #x7DCFFFFF)
                           pills))))
-              (pane-pill-row pane (nreverse pills))))))))
+              (pane-pill-row pane (nreverse pills) :font :mono-small))))))))
 
 (define-application lisp-editor
     (:title "Lisp Editor" :default-activity :dev)

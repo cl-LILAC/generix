@@ -173,13 +173,20 @@ open(sys.argv[2], 'wb').write(png)"
              (check "captured Frame 3 (WM Settings Studio - [SETTINGS] live controls tab)"
                     (capture-png session "build/settings-3-live-settings.png"))
 
-             ;; Click [+4] on :window-gap (default 12 -> 16)
+             ;; Scroll down to :window-gap (now 9th setting after Motif theme settings) & click [+4]
+             (setf (native-window-scroll-offset swin) 4
+                   (native-window-dirty-p swin) t)
+             (session-sync-workspace session :force t)
              (let ((gap-inc (find "[+4]" (native-window-hit-boxes swin)
                                   :key #'presentation-box-label :test #'string=)))
                (when gap-inc (click-box session gap-inc))
                (check "clicking [+4] updated :window-gap setting & live engine gap to 16px"
                       (and (= (setting-value :window-gap) 16)
                            (= (truncate (engine-window-gap engine)) 16))))
+             ;; Scroll back up so :focus-policy and :default-layout are in view
+             (setf (native-window-scroll-offset swin) 0
+                   (native-window-dirty-p swin) t)
+             (session-sync-workspace session :force t)
 
              ;; Click [:SLOPPY] on :focus-policy -> verify pointer hover focuses Object Inspector!
              (let ((sloppy-btn (find "[:SLOPPY]" (native-window-hit-boxes swin)

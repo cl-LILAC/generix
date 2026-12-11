@@ -68,7 +68,7 @@
       (pane-divider pane))
     ;; Live Activity windows as clickable Presentations
     (pane-text-line pane (format nil "ACTIVE WINDOWS [~S]:" (engine-active-activity eng))
-                    :color #x7DCFFFFF)
+                    :font :ui-bold)
     (pane-scroll-list
      pane active
      (lambda (p entry)
@@ -84,7 +84,7 @@
                                      #x7DCFFFFF
                                      (if (eq (surface-entry-kind entry) :native) #xBB9AF7FF #x64B5F6FF))))))
     (pane-divider pane)
-    (pane-text-line pane (listener-app-last-action app) :color #x9ECE6AFF)))
+    (pane-text-line pane (listener-app-last-action app) :font :ui-small)))
 
 (defmethod app-handle-click ((app presentation-listener-app) win eng box)
   (declare (ignore win eng))
@@ -143,22 +143,72 @@
 
 (defmethod inspect-object ((obj null) pane)
   (declare (ignore obj))
-  (pane-text-line pane "No object selected." :color #x7A849EFF)
-  (pane-text-line pane "Click any presentation pill or press Super+? to probe a window."
-                  :color #x9AA5CEFF)
+  (pane-text-line pane "No object selected." :font :ui-bold)
+  (pane-text-line pane "Click any presentation button or press Super+? to probe a window.")
   (pane-divider pane)
-  (pane-text-line pane (format nil "PROTOCOLS: ~D  APPS: ~D  COMMANDS: ~D  SETTINGS: ~D  KEYMAPS: ~D"
+  (pane-text-line pane (format nil "PROTOCOLS: ~D  APPS: ~D  COMMANDS: ~D  SETTINGS: ~D  KEYMAPS: ~D  THEMES: ~D"
                                (length (list-protocols))
                                (length (list-applications))
                                (length (list-commands))
                                (length (list-settings))
-                               (length (list-keymaps)))
-                  :color #x7DCFFFFF))
+                               (length (list-keymaps))
+                               (length (list-themes)))
+                  :font :mono-small))
+
+(defmethod inspect-object ((obj motif-theme) pane)
+  (let ((cr (theme-chrome-ramp obj))
+        (ar (theme-active-ramp obj)))
+    (pane-text-line pane (format nil "THEME:    ~S" (theme-name obj)) :font :ui-bold)
+    (pane-text-line pane (theme-documentation obj) :font :ui-small)
+    (pane-text-line pane (format nil "ACTIVE:   #x~8,'0X   CHROME:   #x~8,'0X"
+                                 (theme-active-base obj) (theme-chrome-base obj)) :font :mono-small)
+    (pane-text-line pane (format nil "BACKDROP: #x~8,'0X (~S)  WELL: #x~8,'0X"
+                                 (theme-backdrop-base obj) (theme-backdrop-pattern obj)
+                                 (theme-well-base obj)) :font :mono-small)
+    (pane-text-line pane (format nil "RAMPS:    chrome hi=#x~8,'0X lo=#x~8,'0X | active hi=#x~8,'0X"
+                                 (bevel-ramp-hi cr) (bevel-ramp-lo cr) (bevel-ramp-hi ar)) :font :mono-small)
+    (pane-divider pane)
+    (pane-pill-row
+     pane
+     (list (list "[ACTIVATE THEME]" obj 'presentation-object #x7DCFFFFF
+                 (lambda (h e) (declare (ignore h e))
+                   (setf (setting-value :active-theme :by :inspector) (theme-name obj))))
+           (list "[EDIT SOURCE]" obj 'presentation-object #xBB9AF7FF
+                 (lambda (h e) (declare (ignore h e))
+                   (invoke-command 'edit-source obj)))))))
+
+;;; Open Genera Mouse-Documentation pointer action descriptions for core desktop objects
+(defmethod describe-pointer-actions ((obj surface-entry))
+  (values (format nil "#<~A ~S ~Dx~D>"
+                  (if (eq (surface-entry-kind obj) :native) "NATIVE-WIN" "WAYLAND-WIN")
+                  (surface-entry-title obj) (surface-entry-width obj) (surface-entry-height obj))
+          "Focus Window / Drag if Floating"
+          "Splice Window into Listener"
+          "Inspect / Toggle Float"))
+
+(defmethod describe-pointer-actions ((obj command-descriptor))
+  (values (format nil "#<COMMAND ~A>" (command-name obj))
+          "Inspect Command"
+          "Splice into Listener"
+          "Edit Command Source"))
+
+(defmethod describe-pointer-actions ((obj setting-descriptor))
+  (values (format nil "#<SETTING ~S = ~S>" (setting-name obj) (setting-value (setting-name obj)))
+          "Inspect / Adjust Setting"
+          "Splice into Listener"
+          "Reset / Edit Source"))
+
+(defmethod describe-pointer-actions ((obj sbcl-worker))
+  (values (format nil "#<SBCL-WORKER ~S pid=~D ~S>"
+                  (worker-name obj) (worker-pid obj) (worker-status obj))
+          "Inspect Sandbox Worker"
+          "Splice Worker into Listener"
+          "Kill / Respawn Worker"))
 
 (defmethod inspect-object (obj pane)
   "Generic fallback inspector for any Lisp / CLOS object via SB-MOP."
-  (pane-text-line pane (format nil "TYPE: ~S" (type-of obj)) :color #xBB9AF7FF)
-  (pane-text-line pane (format nil "VALUE: ~S" obj) :color #xE0E8FFFF)
+  (pane-text-line pane (format nil "TYPE: ~S" (type-of obj)) :font :ui-bold)
+  (pane-text-line pane (format nil "VALUE: ~S" obj) :font :mono-small)
   (when (typep obj 'standard-object)
     (pane-divider pane)
     (let ((slots (sb-mop:class-slots (class-of obj))))
@@ -167,14 +217,14 @@
        (lambda (p sd)
          (let* ((sname (sb-mop:slot-definition-name sd))
                 (val (if (slot-boundp obj sname) (slot-value obj sname) :unbound)))
-           (pane-text-line p (format nil "  ~S: ~S" sname val) :color #xC0CAF5FF)))))))
+           (pane-text-line p (format nil "  ~S: ~S" sname val) :font :mono-small)))))))
 
 (defmethod inspect-object ((obj surface-entry) pane)
   (pane-text-line pane (format nil "TYPE:     ~A (~A)"
                                'desktop-window (surface-entry-kind obj))
-                  :color #xBB9AF7FF)
-  (pane-text-line pane (format nil "HANDLE:   0x~X" (surface-entry-id obj)))
-  (pane-text-line pane (format nil "APP-ID:   ~S" (surface-entry-app-id obj)))
+                  :font :ui-bold)
+  (pane-text-line pane (format nil "HANDLE:   0x~X" (surface-entry-id obj)) :font :mono-small)
+  (pane-text-line pane (format nil "APP-ID:   ~S" (surface-entry-app-id obj)) :font :mono-small)
   (pane-text-line pane (format nil "TITLE:    ~S" (surface-entry-title obj)))
   (pane-text-line pane (format nil "ACTIVITY: ~S   MODE: ~A   GEOM: (~D,~D) ~Dx~D"
                                (surface-entry-activity obj)
@@ -183,7 +233,7 @@
                                    "TILED")
                                (surface-entry-x obj) (surface-entry-y obj)
                                (surface-entry-width obj) (surface-entry-height obj))
-                  :color #x7DCFFFFF)
+                  :font :mono-small)
   (pane-divider pane)
   (pane-pill-row
    pane
@@ -200,11 +250,11 @@
 (defmethod inspect-object ((obj setting-descriptor) pane)
   (let* ((sname (setting-name obj))
          (val (setting-value sname)))
-    (pane-text-line pane (format nil "SETTING:  ~S" sname) :color #x7DCFFFFF)
-    (pane-text-line pane (format nil "VALUE:    ~S  (default ~S)" val (setting-default-value obj)))
+    (pane-text-line pane (format nil "SETTING:  ~S" sname) :font :ui-bold)
+    (pane-text-line pane (format nil "VALUE:    ~S  (default ~S)" val (setting-default-value obj)) :font :mono-small)
     (pane-text-line pane (format nil "TYPE:     ~S  (by ~S)"
-                                 (setting-value-type obj) (setting-modified-by obj)))
-    (pane-text-line pane (setting-documentation obj) :color #x9AA5CEFF)
+                                 (setting-value-type obj) (setting-modified-by obj)) :font :mono-small)
+    (pane-text-line pane (setting-documentation obj) :font :ui-small)
     (pane-divider pane)
     (let ((pills (list (list "[EDIT SOURCE]" obj 'presentation-object #xBB9AF7FF
                              (lambda (h e) (declare (ignore h e)) (invoke-command 'edit-source obj))))))
@@ -224,22 +274,22 @@
       (pane-pill-row pane pills))))
 
 (defmethod inspect-object ((obj protocol-descriptor) pane)
-  (pane-text-line pane (format nil "PROTOCOL: ~A" (protocol-name obj)) :color #x7AA2F7FF)
-  (pane-text-line pane (format nil "SOURCE:   ~A" (protocol-source-location obj)) :color #x9ECE6AFF)
+  (pane-text-line pane (format nil "PROTOCOL: ~A" (protocol-name obj)) :font :ui-bold)
+  (pane-text-line pane (format nil "SOURCE:   ~A" (protocol-source-location obj)) :font :mono-small)
   (pane-pill pane "[EDIT SOURCE]" obj 'presentation-object
              :border-rgba #xBB9AF7FF
              :action-fn (lambda (h e) (declare (ignore h e)) (invoke-command 'edit-source obj)))
-  (pane-text-line pane (format nil "OPS (~D):" (length (protocol-operations obj))) :color #x7DCFFFFF)
+  (pane-text-line pane (format nil "OPS (~D):" (length (protocol-operations obj))) :font :ui-bold)
   (pane-scroll-list
    pane (protocol-operations obj)
    (lambda (p op)
      (pane-text-line p (format nil "  ~A ~S" (getf op :name) (getf op :lambda-list))
-                     :color #xC0CAF5FF))))
+                     :font :mono-small))))
 
 (defmethod inspect-object ((obj application-descriptor) pane)
-  (pane-text-line pane (format nil "APPLICATION: ~A" (application-name obj)) :color #xBB9AF7FF)
+  (pane-text-line pane (format nil "APPLICATION: ~A" (application-name obj)) :font :ui-bold)
   (pane-text-line pane (format nil "TITLE:       ~S" (application-title obj)))
-  (pane-text-line pane (application-documentation obj) :color #x9AA5CEFF)
+  (pane-text-line pane (application-documentation obj) :font :ui-small)
   (pane-divider pane)
   (pane-pill-row
    pane
@@ -249,10 +299,10 @@
                (lambda (h e) (declare (ignore h e)) (invoke-command 'edit-source obj))))))
 
 (defmethod inspect-object ((obj command-descriptor) pane)
-  (pane-text-line pane (format nil "COMMAND:  ~A" (command-name obj)) :color #xE0AF68FF)
-  (pane-text-line pane (format nil "KEYBIND:  ~A" (or (command-keybinding-hint obj) "-")))
-  (pane-text-line pane (format nil "ARGS:     ~S" (command-arg-specs obj)) :color #x7DCFFFFF)
-  (pane-text-line pane (command-documentation obj) :color #x9AA5CEFF)
+  (pane-text-line pane (format nil "COMMAND:  ~A" (command-name obj)) :font :ui-bold)
+  (pane-text-line pane (format nil "KEYBIND:  ~A" (or (command-keybinding-hint obj) "-")) :font :mono-small)
+  (pane-text-line pane (format nil "ARGS:     ~S" (command-arg-specs obj)) :font :mono-small)
+  (pane-text-line pane (command-documentation obj) :font :ui-small)
   (pane-divider pane)
   (pane-pill pane "[EDIT SOURCE]" obj 'presentation-object
              :border-rgba #xBB9AF7FF
@@ -261,8 +311,8 @@
 (defmethod inspect-object ((obj keymap-descriptor) pane)
   (pane-text-line pane (format nil "KEYMAP:   ~A (~D bindings)"
                                (keymap-name obj) (hash-table-count (keymap-bindings obj)))
-                  :color #x7DCFFFFF)
-  (pane-text-line pane (keymap-documentation obj) :color #x9AA5CEFF)
+                  :font :ui-bold)
+  (pane-text-line pane (keymap-documentation obj) :font :ui-small)
   (pane-divider pane)
   (let ((entries '()))
     (maphash (lambda (k v) (push (cons k v) entries)) (keymap-bindings obj))
@@ -272,13 +322,14 @@
        (pane-text-line p (format nil "  ~18A -> ~A~@[ ~S~]"
                                  (format-key-chord (caar pair) (cdar pair))
                                  (cadr pair) (cddr pair))
-                       :color #xC0CAF5FF)))))
+                       :font :mono-small)))))
 
 (defmethod inspect-object ((obj sbcl-worker) pane)
   (pane-text-line pane (format nil "WORKER:   ~S (pid=~D)" (worker-name obj) (worker-pid obj))
-                  :color #x9ECE6AFF)
+                  :font :ui-bold)
   (pane-text-line pane (format nil "STATUS:   ~S   LIMIT: ~DMB   JOBS: ~D"
-                               (worker-status obj) (worker-memory-mb obj) (worker-job-count obj)))
+                               (worker-status obj) (worker-memory-mb obj) (worker-job-count obj))
+                  :font :mono-small)
   (when (member (worker-status obj) '(:ready :busy))
     (pane-divider pane)
     (pane-pill pane "[KILL WORKER]" obj 'presentation-object
@@ -289,9 +340,9 @@
   (pane-text-line pane (format nil "WORKER RESULT [~A] (~Dms)"
                                (worker-eval-result-worker-name obj)
                                (worker-eval-result-elapsed-ms obj))
-                  :color #x9ECE6AFF)
-  (pane-text-line pane (format nil "EXPR: ~A" (worker-eval-result-expr obj)) :color #x9AA5CEFF)
-  (pane-text-line pane (format nil "VAL:  ~A" (worker-eval-result-value-str obj)) :color #xE0E8FFFF))
+                  :font :ui-bold)
+  (pane-text-line pane (format nil "EXPR: ~A" (worker-eval-result-expr obj)) :font :mono-small)
+  (pane-text-line pane (format nil "VAL:  ~A" (worker-eval-result-value-str obj)) :font :mono-small))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 2. Live Object & Fault Recovery Inspector Application
@@ -454,85 +505,98 @@
 
 (defun render-top-status-bar (canvas engine &key (display-name "") (probe-p nil)
                                                  on-switch-activity on-cycle-layout on-toggle-probe)
-  "Render the slim 28px Genera top status, Activity switcher, and Tier 1 telemetry bar."
+  "Render the optional slim 24px Motif top status strip (used when :chrome-mode = :front-panel+top-strip)."
   (let* ((w (canvas-width canvas))
          (h (canvas-height canvas))
+         (th (active-theme))
+         (cr (theme-chrome-ramp th))
+         (ar (theme-active-ramp th))
          (hook (engine-layout-hook engine))
          (tripped (guarded-hook-tripped-p hook))
          (all-wins (engine-list-all-active-surfaces engine))
          (cur-act (engine-active-activity engine))
          (boxes '())
-         (x 10))
+         (x 8))
     (flet ((rec (lx ly bw bh obj ptype lbl fn)
              (push (make-presentation-box :x lx :y ly :w bw :h bh
                                           :object obj :ptype ptype :label lbl :action-fn fn)
                    boxes)))
-      (canvas-clear canvas #x131926F4)
-      (canvas-fill-rect canvas 0 (- h 2) w 2 (cond (tripped #xF7768EFF)
-                                                   (probe-p #xE0AF68FF)
-                                                   (t #x3B4B6BFF)))
+      (canvas-fill-bevel-rect canvas 0 0 w h
+                              (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                              :bevel 2)
       ;; Brand
-      (let ((brand "LISP-DE"))
-        (canvas-draw-text canvas brand x 6 #x7DCFFFFF :scale 2)
-        (incf x (+ (measure-text brand :scale 2) 14)))
+      (let* ((brand "LISP-DE")
+             (bw (+ (measure-text brand :font :ui-bold) 12)))
+        (canvas-fill-bevel-rect canvas x 3 bw (- h 6)
+                                (bevel-ramp-base ar) (bevel-ramp-hi ar) (bevel-ramp-lo ar)
+                                :bevel 1)
+        (canvas-draw-text canvas brand (+ x 6) 5 (bevel-ramp-fg ar) :font :ui-bold)
+        (incf x (+ bw 8)))
 
-      ;; Clickable Activity pills: [:DEV (3)] [:WEB (1)] [:KERNEL (0)]
+      ;; Clickable Activity buttons
       (dolist (act (engine-activities engine))
         (let* ((cnt (count act all-wins :key #'surface-entry-activity))
                (active-p (eq act cur-act))
                (lbl (format nil "~S (~D)" act cnt))
-               (bw (+ (measure-text lbl :scale 1) 14)))
-          (canvas-fill-rect canvas x 4 bw 20 (if active-p #x243452FF #x101521FF))
-          (canvas-stroke-rect canvas x 4 bw 20 1 (if active-p #x7DCFFFFF #x344363FF))
-          (canvas-draw-text canvas lbl (+ x 7) 7 (if active-p #xFFFFFFFF #x9AA5CEFF) :scale 1)
-          (rec x 4 bw 20 act 'desktop-activity lbl
-               (lambda (h e)
-                 (declare (ignore h e))
-                 (if on-switch-activity
-                     (funcall on-switch-activity act)
-                     (invoke-command 'switch-activity act))))
-          (incf x (+ bw 6))))
+               (bw (+ (measure-text lbl :font :mono-small) 12))
+               (r (if active-p ar cr)))
+          (canvas-fill-bevel-rect canvas x 3 bw (- h 6)
+                                  (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r)
+                                  :bevel 1 :sunken-p active-p)
+          (canvas-draw-text canvas lbl (+ x 6) 6 (bevel-ramp-fg r) :font :mono-small)
+          (let ((target-act act))
+            (rec x 3 bw (- h 6) target-act 'desktop-activity lbl
+                 (lambda (hh e)
+                   (declare (ignore hh e))
+                   (if on-switch-activity
+                       (funcall on-switch-activity target-act)
+                       (invoke-command 'switch-activity target-act)))))
+          (incf x (+ bw 5))))
 
-      ;; Clickable Layout Mode badge
-      (incf x 8)
+      ;; Clickable Layout Mode button
+      (incf x 4)
       (let* ((mlbl (format nil "[~A]" (engine-layout-mode engine)))
-             (mw (+ (measure-text mlbl :scale 1) 12)))
-        (canvas-fill-rect canvas x 4 mw 20 #x1A2233FF)
-        (canvas-stroke-rect canvas x 4 mw 20 1 #xBB9AF7FF)
-        (canvas-draw-text canvas mlbl (+ x 6) 7 #xE6ECFFFF :scale 1)
-        (rec x 4 mw 20 (engine-layout-mode engine) 'presentation-object mlbl
-             (lambda (h e)
-               (declare (ignore h e))
+             (mw (+ (measure-text mlbl :font :mono-small) 10)))
+        (canvas-fill-bevel-rect canvas x 3 mw (- h 6)
+                                (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                :bevel 1)
+        (canvas-draw-text canvas mlbl (+ x 5) 6 (bevel-ramp-fg cr) :font :mono-small)
+        (rec x 3 mw (- h 6) (engine-layout-mode engine) 'presentation-object mlbl
+             (lambda (hh e)
+               (declare (ignore hh e))
                (if on-cycle-layout
                    (funcall on-cycle-layout)
                    (invoke-command 'switch-layout-mode :cycle))))
-        (incf x (+ mw 6)))
+        (incf x (+ mw 5)))
 
       ;; Clickable [PROBE] toggle
       (let* ((plbl (if probe-p "[PROBE:ON]" "[PROBE]"))
-             (pw (+ (measure-text plbl :scale 1) 12)))
-        (canvas-fill-rect canvas x 4 pw 20 (if probe-p #x322818FF #x1A2233FF))
-        (canvas-stroke-rect canvas x 4 pw 20 1 (if probe-p #xE0AF68FF #x344363FF))
-        (canvas-draw-text canvas plbl (+ x 6) 7 (if probe-p #xFFE5B4FF #x9AA5CEFF) :scale 1)
-        (rec x 4 pw 20 :probe 'presentation-object plbl
-             (lambda (h e)
-               (declare (ignore h e))
+             (pw (+ (measure-text plbl :font :mono-small) 10))
+             (r (if probe-p ar cr)))
+        (canvas-fill-bevel-rect canvas x 3 pw (- h 6)
+                                (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r)
+                                :bevel 1 :sunken-p probe-p)
+        (canvas-draw-text canvas plbl (+ x 5) 6 (bevel-ramp-fg r) :font :mono-small)
+        (rec x 3 pw (- h 6) :probe 'presentation-object plbl
+             (lambda (hh e)
+               (declare (ignore hh e))
                (if on-toggle-probe
                    (funcall on-toggle-probe)
                    (invoke-command 'toggle-probe-mode nil)))))
 
-      ;; Right-aligned live Tier 1 telemetry pill
+      ;; Right-aligned recessed Tier 1 telemetry well
       (let* ((stat (format nil "~A | FRAMES:~D  GC:~DB  ARENA:~DB  HOOK:~A"
                            display-name
                            (engine-frame-count engine)
                            (engine-last-gc-bytes engine)
                            (engine-last-arena-bytes engine)
-                           (if tripped "FALLBACK" "OK")))
-             (sw (+ (measure-text stat :scale 1) 16))
-             (sx (max (+ x 20) (- w sw 8)))
-             (scol (if tripped #xF7768EFF #x9ECE6AFF)))
-        (canvas-fill-rect canvas sx 4 sw 20 #x0D1119FF)
-        (canvas-stroke-rect canvas sx 4 sw 20 1 scol)
-        (canvas-draw-text canvas stat (+ sx 8) 7 scol :scale 1)))
-
+                           (if tripped "FAULT" "OK")))
+             (sw (+ (measure-text stat :font :mono-small) 14))
+             (sx (max (+ x 8) (- w sw 8))))
+        (canvas-fill-bevel-rect canvas sx 3 sw (- h 6)
+                                (theme-well-base th) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                :bevel 1 :sunken-p t)
+        (canvas-draw-text canvas stat (+ sx 7) 6
+                          (if tripped (theme-err-fg th) (theme-ok-fg th))
+                          :font :mono-small)))
     (setf *top-bar-hit-boxes* (nreverse boxes))))

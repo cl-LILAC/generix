@@ -33,12 +33,38 @@
 (defvar *font-lib-loaded* nil)
 (defvar *font-regular* nil)
 (defvar *font-large* nil)
+(defvar *font-mono-bold* nil)
+(defvar *font-mono-small* nil)
+(defvar *font-ui-regular* nil)
+(defvar *font-ui-bold* nil)
+(defvar *font-ui-small* nil)
+(defvar *ui-font-use-mono-p* nil)
 
 (defparameter *candidate-mono-fonts*
   '("/usr/share/fonts/TTF/Hack-Regular.ttf"
     "/usr/share/fonts/TTF/DejaVuSansMono.ttf"
     "/usr/share/fonts/TTF/MesloLGLNerdFontMono-Regular.ttf"
     "/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf"))
+
+(defparameter *candidate-mono-bold-fonts*
+  '("/usr/share/fonts/TTF/Hack-Bold.ttf"
+    "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf"))
+
+(defparameter *candidate-ui-fonts*
+  '("/usr/share/fonts/TTF/DejaVuSans.ttf"
+    "/usr/share/fonts/TTF/LiberationSans-Regular.ttf"
+    "/usr/share/fonts/TTF/NotoSans-Regular.ttf"))
+
+(defparameter *candidate-ui-bold-fonts*
+  '("/usr/share/fonts/TTF/DejaVuSans-Bold.ttf"
+    "/usr/share/fonts/TTF/LiberationSans-Bold.ttf"
+    "/usr/share/fonts/TTF/NotoSans-Bold.ttf"))
+
+(defun %open-ft-checked (path px-size)
+  (when path
+    (let ((f (%ft-open path px-size)))
+      (unless (sb-sys:sap= f (sb-sys:int-sap 0))
+        f))))
 
 (defun load-font-library (&optional (path "build/liblispde_font.so"))
   (handler-case
@@ -51,14 +77,18 @@
 
 (defun ensure-fonts-loaded (&optional (lib-path "build/liblispde_font.so"))
   (when (and (not *font-regular*) (load-font-library lib-path))
-    (let ((ttf (find-if #'probe-file *candidate-mono-fonts*)))
-      (when ttf
-        (let ((f13 (%ft-open ttf 13))
-              (f15 (%ft-open ttf 15)))
-          (unless (sb-sys:sap= f13 (sb-sys:int-sap 0))
-            (setf *font-regular* f13))
-          (unless (sb-sys:sap= f15 (sb-sys:int-sap 0))
-            (setf *font-large* f15))))))
+    (let ((mono      (find-if #'probe-file *candidate-mono-fonts*))
+          (mono-bold (find-if #'probe-file *candidate-mono-bold-fonts*))
+          (ui        (find-if #'probe-file *candidate-ui-fonts*))
+          (ui-bold   (find-if #'probe-file *candidate-ui-bold-fonts*)))
+      (when mono
+        (setf *font-regular*    (%open-ft-checked mono 13)
+              *font-large*      (%open-ft-checked mono 15)
+              *font-mono-small* (%open-ft-checked mono 11)))
+      (setf *font-mono-bold*  (or (%open-ft-checked mono-bold 13) *font-regular*)
+            *font-ui-regular* (or (%open-ft-checked ui 13) *font-regular*)
+            *font-ui-bold*    (or (%open-ft-checked ui-bold 13) *font-mono-bold* *font-regular*)
+            *font-ui-small*   (or (%open-ft-checked ui 11) *font-mono-small* *font-regular*))))
   (not (null *font-regular*)))
 
 ;;; ---------------------------------------------------------------------------
@@ -129,6 +159,113 @@
   (canvas-fill-rect canvas x (+ y (- h thickness)) w thickness rgba)
   (canvas-fill-rect canvas x y thickness h rgba)
   (canvas-fill-rect canvas (+ x (- w thickness)) y thickness h rgba))
+
+;;; ---------------------------------------------------------------------------
+;;; Motif / CDE 3D Chiseled Bevel, Groove, Scrollbar & Instrument Primitives
+;;; ---------------------------------------------------------------------------
+
+(defun canvas-fill-bevel-rect (canvas x y w h fill-rgba hi-rgba lo-rgba &key (bevel 2) sunken-p)
+  "Draw a crisp Motif 3D beveled rectangle (raised by default, or sunken when SUNKEN-P is T)."
+  (when (and (> w 0) (> h 0))
+    (let ((tl (if sunken-p lo-rgba hi-rgba))
+          (br (if sunken-p hi-rgba lo-rgba))
+          (b (min bevel (truncate w 2) (truncate h 2))))
+      (canvas-fill-rect canvas x y w h fill-rgba)
+      (when (> b 0)
+        ;; Top & left bevels
+        (canvas-fill-rect canvas x y w b tl)
+        (canvas-fill-rect canvas x y b h tl)
+        ;; Bottom & right bevels (stepped 1px per bevel layer for crisp 45-deg miter corners!)
+        (dotimes (i b)
+          (canvas-fill-rect canvas (+ x i) (+ y h (- (1+ i))) (- w i) 1 br)
+          (canvas-fill-rect canvas (+ x w (- (1+ i))) (+ y i) 1 (- h i) br))))))
+
+(defun canvas-draw-groove (canvas x y length &key (orientation :horizontal) hi-rgba lo-rgba)
+  "Draw a 2px etched Motif groove (1px shadow immediately paired with 1px highlight)."
+  (if (eq orientation :vertical)
+      (progn
+        (canvas-fill-rect canvas x y 1 length lo-rgba)
+        (canvas-fill-rect canvas (1+ x) y 1 length hi-rgba))
+      (progn
+        (canvas-fill-rect canvas x y length 1 lo-rgba)
+        (canvas-fill-rect canvas x (1+ y) length 1 hi-rgba))))
+
+(defun canvas-draw-triangle (canvas cx cy size direction rgba)
+  "Draw a crisp pixel-aligned geometric triangle centered at (CX, CY) pointing DIRECTION."
+  (case direction
+    (:up
+     (dotimes (r size)
+       (let ((span (1+ (* r 2))))
+         (canvas-fill-rect canvas (- cx r) (+ (- cy (truncate size 2)) r) span 1 rgba))))
+    (:down
+     (dotimes (r size)
+       (let ((span (1+ (* (- size 1 r) 2))))
+         (canvas-fill-rect canvas (- cx (- size 1 r)) (+ (- cy (truncate size 2)) r) span 1 rgba))))
+    (:left
+     (dotimes (c size)
+       (let ((span (1+ (* c 2))))
+         (canvas-fill-rect canvas (+ (- cx (truncate size 2)) c) (- cy c) 1 span rgba))))
+    (:right
+     (dotimes (c size)
+       (let ((span (1+ (* (- size 1 c) 2))))
+         (canvas-fill-rect canvas (+ (- cx (truncate size 2)) c) (- cy (- size 1 c)) 1 span rgba))))))
+
+(defun canvas-draw-scrollbar (canvas x y w h total visible offset base-rgba hi-rgba lo-rgba sel-rgba fg-rgba)
+  "Draw an authentic Motif recessed scrollbar with raised up/down arrow buttons and proportional thumb."
+  (when (and (>= w 10) (>= h 36))
+    (canvas-fill-bevel-rect canvas x y w h sel-rgba hi-rgba lo-rgba :bevel 2 :sunken-p t)
+    (let* ((btn-h (min 14 (truncate (- h 12) 2)))
+           (ix (+ x 2))
+           (iw (- w 4))
+           (top-y (+ y 2))
+           (bot-y (- (+ y h) btn-h 2))
+           (track-y (+ top-y btn-h 2))
+           (track-h (max 8 (- bot-y track-y 2))))
+      ;; Up / Down arrow buttons
+      (canvas-fill-bevel-rect canvas ix top-y iw btn-h base-rgba hi-rgba lo-rgba :bevel 1)
+      (canvas-draw-triangle canvas (+ ix (truncate iw 2)) (+ top-y (truncate btn-h 2)) 3 :up fg-rgba)
+      (canvas-fill-bevel-rect canvas ix bot-y iw btn-h base-rgba hi-rgba lo-rgba :bevel 1)
+      (canvas-draw-triangle canvas (+ ix (truncate iw 2)) (+ bot-y (truncate btn-h 2)) 3 :down fg-rgba)
+      ;; Proportional thumb
+      (let* ((tot (max 1 total))
+             (vis (max 1 (min tot visible)))
+             (max-off (max 1 (- tot vis)))
+             (clamped-off (max 0 (min max-off offset)))
+             (thumb-h (max 14 (min track-h (truncate (* track-h vis) tot))))
+             (thumb-y (+ track-y (if (<= tot vis)
+                                     0
+                                     (truncate (* (- track-h thumb-h) clamped-off) max-off)))))
+        (canvas-fill-bevel-rect canvas ix thumb-y iw thumb-h base-rgba hi-rgba lo-rgba :bevel 2)))))
+
+(defun canvas-draw-sparkline (canvas x y w h samples max-val bg-rgba grid-rgba trace-rgba
+                              &key secondary-samples secondary-rgba)
+  "Draw a crisp oscilloscope sparkline well for Front Panel hardware instruments."
+  (when (and (> w 8) (> h 8))
+    (canvas-fill-rect canvas x y w h bg-rgba)
+    ;; Subtle horizontal scope grid lines
+    (canvas-fill-rect canvas x (+ y (truncate h 3)) w 1 grid-rgba)
+    (canvas-fill-rect canvas x (+ y (truncate (* h 2) 3)) w 1 grid-rgba)
+    (labels ((draw-series (vec col)
+               (let* ((n (length vec))
+                      (mv (max 1.0f0 (float max-val 1.0f0)))
+                      (prev-x nil)
+                      (prev-y nil))
+                 (when (> n 0)
+                   (dotimes (i n)
+                     (let* ((sx (+ x 1 (if (= n 1) 0 (truncate (* (- w 3) i) (1- n)))))
+                            (v (max 0.0f0 (min mv (float (aref vec i) 1.0f0))))
+                            (sy (- (+ y h -2) (truncate (* (- h 4) v) mv))))
+                       (when prev-x
+                         ;; Connect adjacent points cleanly with vertical + horizontal segments
+                         (let ((y0 (min prev-y sy))
+                               (y1 (max prev-y sy)))
+                           (canvas-fill-rect canvas prev-x prev-y (max 1 (- sx prev-x)) 2 col)
+                           (canvas-fill-rect canvas sx y0 2 (max 2 (1+ (- y1 y0))) col)))
+                       (canvas-fill-rect canvas sx sy 2 2 col)
+                       (setf prev-x sx prev-y sy)))))))
+      (when (and secondary-samples secondary-rgba)
+        (draw-series secondary-samples secondary-rgba))
+      (draw-series samples trace-rgba))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Built-In 8x8 Fallback Bitmap Font (Used if FreeType2 is unavailable)
@@ -249,10 +386,19 @@
                               (+ y (* row scale))
                               scale scale rgba)))))))
 
-(defun measure-text (text &key (scale 1))
-  (let ((font (if (>= scale 2) *font-large* *font-regular*)))
-    (if font
-        (%ft-measure font text)
+(defun %resolve-font (scale font)
+  (case font
+    (:ui-bold    (if *ui-font-use-mono-p* *font-mono-bold* *font-ui-bold*))
+    (:ui         (if *ui-font-use-mono-p* *font-regular*   *font-ui-regular*))
+    (:ui-small   (if *ui-font-use-mono-p* *font-mono-small* *font-ui-small*))
+    (:mono-bold  *font-mono-bold*)
+    (:mono-small *font-mono-small*)
+    (otherwise   (if (>= scale 2) *font-large* *font-regular*))))
+
+(defun measure-text (text &key (scale 1) font)
+  (let ((f (%resolve-font scale font)))
+    (if f
+        (%ft-measure f text)
         (* (length text) 8 scale))))
 
 (defun truncate-text (s max-chars)
@@ -260,11 +406,11 @@
       (concatenate 'string (subseq s 0 (max 0 (- max-chars 2))) "..")
       s))
 
-(defun canvas-draw-text (canvas text x y rgba &key (scale 1))
+(defun canvas-draw-text (canvas text x y rgba &key (scale 1) font)
   "Draw TEXT using crisp anti-aliased FreeType2 (BGRA fast path) or 8x8 bitmap fallback."
-  (let ((font (if (>= scale 2) *font-large* *font-regular*)))
-    (if font
-        (%ft-draw-bgra font (canvas-sap canvas)
+  (let ((f (%resolve-font scale font)))
+    (if f
+        (%ft-draw-bgra f (canvas-sap canvas)
                        (canvas-width canvas) (canvas-height canvas)
                        x y rgba text)
         (let ((cx x)

@@ -169,10 +169,14 @@
 
 (defun %render-keybinds-tab (app pane)
   (let* ((c (pane-ctx-canvas pane))
-         (w (pane-ctx-width pane))
-         (h (pane-ctx-height pane))
+         (th (active-theme))
+         (cr (theme-chrome-ramp th))
+         (ar (theme-active-ramp th))
+         (cx0 (pane-ctx-content-x pane))
+         (cw (pane-ctx-content-w pane))
+         (cy-end (+ (pane-ctx-content-y pane) (pane-ctx-content-h pane)))
          (cur-km (settings-app-keymap-name app)))
-    ;; Keymap selector pills (compact labels so all 7 keymaps fit on one row!)
+    ;; Keymap selector pills (compact labels so all 8 keymaps fit on one row!)
     (pane-pill-row
      pane
      (mapcar (lambda (km)
@@ -187,30 +191,36 @@
                                (settings-app-status app)
                                (format nil "Viewing keymap ~S (~D bindings)"
                                        kname (hash-table-count (keymap-bindings km))))))))
-             (%ordered-keymaps)))
+             (%ordered-keymaps))
+     :font :mono-small)
 
     ;; Live capture banner OR live filter box
     (if (settings-capturing-p app)
         (destructuring-bind (km-name old-mods old-ks cmd arg) (settings-capture-target app)
           (declare (ignore km-name arg))
           (let ((y (pane-ctx-cursor-y pane)))
-            (canvas-fill-rect c 10 y (- w 20) 28 #x322818FF)
-            (canvas-stroke-rect c 10 y (- w 20) 28 2 #xE0AF68FF)
+            (canvas-fill-bevel-rect c (+ cx0 4) y (- cw 8) 28
+                                    (bevel-ramp-base ar) (bevel-ramp-hi ar) (bevel-ramp-lo ar)
+                                    :bevel 2)
             (canvas-draw-text c
                               (format nil "PRESS NEW KEY CHORD FOR ~A (was ~A) - Esc to cancel"
                                       cmd (format-key-chord old-mods old-ks))
-                              18 (+ y 6) #xFFE5B4FF :scale 1)
+                              (+ cx0 12) (+ y 6) (bevel-ramp-fg ar) :font :ui-bold)
             (incf (pane-ctx-cursor-y pane) 34)))
         (pane-input-box pane "Filter: " (settings-app-filter app) :focused-p t))
 
-    ;; Scrollable bindings table
+    ;; Scrollable bindings table inside Motif chrome
     (let* ((entries (%filtered-keymap-entries app))
            (off (max 0 (native-window-scroll-offset (pane-ctx-window pane))))
            (visible (nthcdr (min off (length entries)) entries))
-           (row-h 26)
-           (limit (- h 30)))
+           (row-h 25)
+           (y-start (pane-ctx-cursor-y pane))
+           (limit (- cy-end 28))
+           (sb-w 15)
+           (row-w (- cw sb-w 12))
+           (shown 0))
       (if (null visible)
-          (pane-text-line pane "No matching bindings in this keymap." :color #x7A849EFF)
+          (pane-text-line pane "No matching bindings in this keymap.")
           (dolist (pair visible)
             (let ((y (pane-ctx-cursor-y pane)))
               (when (>= y (- limit row-h)) (return))
@@ -220,33 +230,33 @@
                      (arg (cddr pair))
                      (chord (format-key-chord mods ks))
                      (cdesc (find-command cmd))
-                     (prefix-p (eq cmd :prefix))
-                     (btn-u-w 62)
-                     (btn-r-w 68)
-                     (btn-u-x (- w btn-u-w 10))
-                     (btn-r-x (- btn-u-x btn-r-w 6))
-                     (chord-w (max 118 (+ (measure-text chord :scale 1) 14))))
-                ;; Row backdrop
-                (canvas-fill-rect c 10 y (- w 20) 22 #x141B2AFF)
-                ;; Chord badge
-                (canvas-fill-rect c 12 (+ y 1) chord-w 20 #x1B263BFF)
-                (canvas-stroke-rect c 12 (+ y 1) chord-w 20 1 (if prefix-p #xBB9AF7FF #x7DCFFFFF))
-                (canvas-draw-text c chord 18 (+ y 4) (if prefix-p #xE6D4FFFF #x7DCFFFFF) :scale 1)
+                     (btn-u-w 60)
+                     (btn-r-w 64)
+                     (row-x (+ cx0 4))
+                     (btn-u-x (- (+ row-x row-w) btn-u-w 2))
+                     (btn-r-x (- btn-u-x btn-r-w 4))
+                     (chord-w (max 114 (+ (measure-text chord :font :mono-small) 12))))
+                ;; Recessed chord badge well
+                (canvas-fill-bevel-rect c row-x (+ y 1) chord-w 21
+                                        (theme-well-base th) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                        :bevel 1 :sunken-p t)
+                (canvas-draw-text c chord (+ row-x 6) (+ y 4) (theme-syn-kw th) :font :mono-small)
                 ;; Command label (clickable to inspect command!)
-                (let* ((cx (+ 18 chord-w))
+                (let* ((cx (+ row-x chord-w 8))
                        (cmd-str (if arg
                                     (format nil "~A ~S" (string-downcase (symbol-name cmd)) arg)
                                     (string-downcase (symbol-name cmd))))
-                       (avail-w (max 40 (- btn-r-x cx 8)))
-                       (shown (truncate-text cmd-str (max 8 (truncate avail-w 8)))))
-                  (canvas-draw-text c shown cx (+ y 4) #xE0E8FFFF :scale 1)
+                       (avail-w (max 40 (- btn-r-x cx 6)))
+                       (shown-s (truncate-text cmd-str (max 8 (truncate avail-w 7)))))
+                  (canvas-draw-text c shown-s cx (+ y 4) (bevel-ramp-fg cr) :font :mono-small)
                   (when cdesc
                     (pane-record-box pane cx y avail-w 22 cdesc 'desktop-command cmd-str)))
-                ;; [REBIND] pill
-                (canvas-fill-rect c btn-r-x (+ y 1) btn-r-w 20 #x282115FF)
-                (canvas-stroke-rect c btn-r-x (+ y 1) btn-r-w 20 1 #xE0AF68FF)
-                (canvas-draw-text c "REBIND" (+ btn-r-x 10) (+ y 4) #xFFE5B4FF :scale 1)
-                (pane-record-box pane btn-r-x (+ y 1) btn-r-w 20
+                ;; [REBIND] Motif raised button
+                (canvas-fill-bevel-rect c btn-r-x (+ y 1) btn-r-w 21
+                                        (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                        :bevel 2)
+                (canvas-draw-text c "REBIND" (+ btn-r-x 9) (+ y 5) (bevel-ramp-fg cr) :font :ui-small)
+                (pane-record-box pane btn-r-x (+ y 1) btn-r-w 21
                                  pair 'presentation-object (format nil "[REBIND:~A]" cmd)
                                  (lambda (hh e)
                                    (declare (ignore hh e))
@@ -255,18 +265,26 @@
                                          (list cur-km mods ks cmd arg)
                                          (settings-app-status app)
                                          (format nil "Capturing new chord for ~A..." cmd))))
-                ;; [UNBIND] pill
-                (canvas-fill-rect c btn-u-x (+ y 1) btn-u-w 20 #x28161EFF)
-                (canvas-stroke-rect c btn-u-x (+ y 1) btn-u-w 20 1 #xF7768EFF)
-                (canvas-draw-text c "UNBIND" (+ btn-u-x 8) (+ y 4) #xFFD0D8FF :scale 1)
-                (pane-record-box pane btn-u-x (+ y 1) btn-u-w 20
+                ;; [UNBIND] Motif raised button
+                (canvas-fill-bevel-rect c btn-u-x (+ y 1) btn-u-w 21
+                                        (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                        :bevel 2)
+                (canvas-draw-text c "UNBIND" (+ btn-u-x 8) (+ y 5) (bevel-ramp-fg cr) :font :ui-small)
+                (pane-record-box pane btn-u-x (+ y 1) btn-u-w 21
                                  pair 'presentation-object (format nil "[UNBIND:~A]" cmd)
                                  (lambda (hh e)
                                    (declare (ignore hh e))
                                    (unbind-key cur-km mods ks)
                                    (setf (settings-app-status app)
                                          (format nil "Unbound ~A (~A) from ~S" chord cmd cur-km))))
-                (incf (pane-ctx-cursor-y pane) row-h))))))))
+                (incf shown)
+                (incf (pane-ctx-cursor-y pane) row-h)))))
+      (when (> (length entries) 0)
+        (canvas-draw-scrollbar c (- (+ cx0 cw) sb-w 4) y-start sb-w (max 36 (- limit y-start))
+                               (length entries) (max 1 shown) off
+                               (bevel-ramp-base cr) (bevel-ramp-hi cr)
+                               (bevel-ramp-lo cr) (bevel-ramp-sel cr)
+                               (bevel-ramp-fg cr))))))
 
 (defun %render-settings-tab (app pane)
   (let* ((settings (sort (copy-list (list-settings)) #'string<
@@ -280,8 +298,8 @@
               (def (setting-default-value s)))
          (pane-text-line p (format nil "~S = ~S   (default ~S, by ~S)"
                                    sname val def (setting-modified-by s))
-                         :color #x7DCFFFFF)
-         (pane-text-line p (setting-documentation s) :color #x9AA5CEFF :indent 8)
+                         :font :ui-bold)
+         (pane-text-line p (setting-documentation s) :indent 8 :font :ui-small)
          (let ((controls '()))
            (cond
              ;; Integer range: (INTEGER LO HI)
@@ -339,13 +357,12 @@
                          (declare (ignore hh e))
                          (invoke-command 'edit-source s)))
                  controls)
-           (pane-pill-row p (nreverse controls) :indent 8))
-         (pane-divider p))))))
+           (pane-pill-row p (nreverse controls) :indent 8 :font :mono-small :wrap-p t))
+         (pane-divider p)))
+     :bottom-margin 32 :min-row-h 62)))
 
 (defmethod app-render ((app wm-settings-app) pane)
   (let* ((c (pane-ctx-canvas pane))
-         (w (pane-ctx-width pane))
-         (h (pane-ctx-height pane))
          (tab (settings-app-tab app)))
     (pane-header pane (app-title app)
                  :badge (if (settings-capturing-p app) "CAPTURE" (if (eq tab :keybinds) "KEYS" "CONF"))
@@ -385,13 +402,15 @@
         (%render-keybinds-tab app pane)
         (%render-settings-tab app pane))
 
-    ;; Bottom status bar
-    (canvas-fill-rect c 0 (- h 24) w 24 #x131926FF)
-    (canvas-fill-rect c 0 (- h 24) w 1 (if (settings-capturing-p app) #xE0AF68FF #x344363FF))
-    (canvas-draw-text c (truncate-text (settings-app-status app) (max 20 (truncate (- w 16) 7)))
-                      10 (- h 19)
-                      (if (settings-capturing-p app) #xFFE5B4FF #x9ECE6AFF)
-                      :scale 1)))
+    ;; Bottom Motif status groove & bar
+    (let* ((cr (theme-chrome-ramp (active-theme)))
+           (cx0 (pane-ctx-content-x pane))
+           (cw (pane-ctx-content-w pane))
+           (fy (- (+ (pane-ctx-content-y pane) (pane-ctx-content-h pane)) 24)))
+      (canvas-draw-groove c (+ cx0 2) fy (- cw 4) :orientation :horizontal
+                          :hi-rgba (bevel-ramp-hi cr) :lo-rgba (bevel-ramp-lo cr))
+      (canvas-draw-text c (truncate-text (settings-app-status app) (max 20 (truncate (- cw 16) 7)))
+                        (+ cx0 6) (+ fy 5) (bevel-ramp-fg cr) :font :ui-small))))
 
 (define-application wm-settings
     (:title "Settings & Keybinds" :default-activity :dev)

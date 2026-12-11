@@ -173,19 +173,25 @@
   (screen-y 0 :type fixnum)
   (width 0 :type fixnum)
   (height 0 :type fixnum)
-  (pad 10 :type fixnum)
+  (content-x 6 :type fixnum)
+  (content-y 31 :type fixnum)
+  (content-w 0 :type fixnum)
+  (content-h 0 :type fixnum)
+  (pad 12 :type fixnum)
   (cursor-y 0 :type fixnum)
   (hovered-obj nil)
   (hovered-label nil)
   (boxes nil :type list))
 
-(defun pane-begin (win engine &key (bg-rgba #x0D1119FF))
+(defun pane-begin (win engine &key bg-rgba)
   (let* ((canvas (native-window-canvas win))
          (entry (window-entry win))
          (w (canvas-width canvas))
          (h (canvas-height canvas))
+         (th (active-theme))
+         (cr (theme-chrome-ramp th))
          (hb (%native-window-hovered-box win)))
-    (canvas-clear canvas bg-rgba)
+    (canvas-clear canvas (or bg-rgba (bevel-ramp-base cr)))
     (make-pane-ctx :window win
                    :engine engine
                    :canvas canvas
@@ -193,7 +199,12 @@
                    :screen-y (surface-entry-y entry)
                    :width w
                    :height h
-                   :cursor-y 0
+                   :content-x 6
+                   :content-y 31
+                   :content-w (max 20 (- w 12))
+                   :content-h (max 20 (- h 37))
+                   :pad 12
+                   :cursor-y 36
                    :hovered-obj (and hb (presentation-box-object hb))
                    :hovered-label (and hb (presentation-box-label hb)))))
 
@@ -214,110 +225,176 @@
   "Public helper for custom native pane rows to register a clickable presentation hit-box."
   (%pane-record-box pane lx ly bw bh obj ptype label action-fn))
 
-(defun pane-header (pane title &key badge (bg-rgba #x171F30FF) (accent-rgba #x7DCFFFFF))
-  "Draw a crisp Genera-style window titlebar with optional right badge and close [x] pill."
+(defun pane-header (pane title &key badge bg-rgba accent-rgba)
+  "Draw the unified 5px Motif chiseled window frame + 24px titlebar via THEME-PROTOCOL."
+  (declare (ignore bg-rgba accent-rgba))
   (let* ((c (pane-ctx-canvas pane))
          (w (pane-ctx-width pane))
+         (h (pane-ctx-height pane))
          (win (pane-ctx-window pane))
+         (eng (pane-ctx-engine pane))
          (entry (window-entry win))
-         (foc-p (= (surface-entry-id entry) (engine-focused-surface-id (pane-ctx-engine pane)))))
-    (canvas-fill-rect c 0 0 w 28 (if foc-p #x1D2840FF bg-rgba))
-    (canvas-fill-rect c 0 28 w 2 (if foc-p accent-rgba #x344363FF))
-    (canvas-draw-text c (truncate-text title (max 14 (truncate (- w 120) 8)))
-                      10 6 (if foc-p #xFFFFFFFF #xC0CAF5FF) :scale 2)
-    ;; Close [x] presentation pill
-    (let ((cx (- w 28)))
-      (canvas-fill-rect c cx 4 22 20 #x2A1822FF)
-      (canvas-stroke-rect c cx 4 22 20 1 #xF7768EFF)
-      (canvas-draw-text c "x" (+ cx 7) 7 #xFFD0D8FF :scale 1)
-      (%pane-record-box pane cx 4 22 20 win 'presentation-object "[CLOSE]"
-                        (lambda (h eng)
-                          (declare (ignore h))
-                          (window-close-request win eng))))
-    (when badge
-      (let* ((bw (+ (measure-text badge :scale 1) 12))
-             (bx (- w 34 bw)))
-        (canvas-fill-rect c bx 5 bw 18 #x101521FF)
-        (canvas-stroke-rect c bx 5 bw 18 1 #x7AA2F7FF)
-        (canvas-draw-text c badge (+ bx 6) 7 #x9AA5CEFF :scale 1)))
-    (setf (pane-ctx-cursor-y pane) 36)))
+         (sid (surface-entry-id entry))
+         (foc-p (= sid (engine-focused-surface-id eng)))
+         (hl-p (= sid (engine-highlighted-surface-id eng)))
+         (th (active-theme)))
+    (multiple-value-bind (cx cy cw ch menu-r title-r float-r close-r)
+        (draw-window-frame th c w h title
+                           :focused-p foc-p
+                           :hovered-p hl-p
+                           :badge badge
+                           :floating-p (surface-entry-floating-p entry))
+      (declare (ignore title-r))
+      (setf (pane-ctx-content-x pane) cx
+            (pane-ctx-content-y pane) cy
+            (pane-ctx-content-w pane) cw
+            (pane-ctx-content-h pane) ch
+            (pane-ctx-pad pane) (+ cx 6)
+            (pane-ctx-cursor-y pane) (+ cy 5))
+      ;; Window menu button (`---`) -> inspect window
+      (%pane-record-box pane (first menu-r) (second menu-r) (third menu-r) (fourth menu-r)
+                        entry 'desktop-window "[MENU]"
+                        (lambda (hh e)
+                          (declare (ignore hh e))
+                          (invoke-command 'inspect-anything entry)))
+      ;; Float / Tile toggle gadget (`[]`)
+      (%pane-record-box pane (first float-r) (second float-r) (third float-r) (fourth float-r)
+                        entry 'desktop-window "[FLOAT]"
+                        (lambda (hh e)
+                          (declare (ignore hh e))
+                          (invoke-command 'toggle-floating entry)))
+      ;; Close gadget (`x`)
+      (%pane-record-box pane (first close-r) (second close-r) (third close-r) (fourth close-r)
+                        win 'presentation-object "[CLOSE]"
+                        (lambda (hh e)
+                          (declare (ignore hh))
+                          (window-close-request win e))))))
 
-(defun pane-divider (pane &optional (rgba #x2C3854FF))
-  (let ((y (pane-ctx-cursor-y pane)))
-    (canvas-fill-rect (pane-ctx-canvas pane) (pane-ctx-pad pane) y
-                      (- (pane-ctx-width pane) (* 2 (pane-ctx-pad pane))) 1 rgba)
-    (incf (pane-ctx-cursor-y pane) 6)))
+(defun pane-divider (pane &optional rgba)
+  (declare (ignore rgba))
+  (let* ((y (pane-ctx-cursor-y pane))
+         (cr (theme-chrome-ramp (active-theme)))
+         (cx (pane-ctx-content-x pane))
+         (cw (pane-ctx-content-w pane)))
+    (canvas-draw-groove (pane-ctx-canvas pane) (+ cx 2) y (max 4 (- cw 4))
+                        :orientation :horizontal
+                        :hi-rgba (bevel-ramp-hi cr)
+                        :lo-rgba (bevel-ramp-lo cr))
+    (incf (pane-ctx-cursor-y pane) 7)))
 
-(defun pane-text-line (pane text &key (color #xE0E8FFFF) (scale 1) (indent 0))
+(defun pane-text-line (pane text &key color (scale 1) (indent 0) (font :ui))
   (let* ((y (pane-ctx-cursor-y pane))
          (x (+ (pane-ctx-pad pane) indent))
-         (avail (- (pane-ctx-width pane) x (pane-ctx-pad pane)))
-         (max-ch (max 10 (truncate avail (if (>= scale 2) 9 8)))))
-    (when (< y (- (pane-ctx-height pane) 14))
+         (avail (- (+ (pane-ctx-content-x pane) (pane-ctx-content-w pane)) x 6))
+         (max-ch (max 10 (truncate avail (if (>= scale 2) 9 7))))
+         (cr (theme-chrome-ramp (active-theme)))
+         (col (or color (bevel-ramp-fg cr))))
+    (when (< y (- (+ (pane-ctx-content-y pane) (pane-ctx-content-h pane)) 14))
       (canvas-draw-text (pane-ctx-canvas pane)
                         (truncate-text text max-ch)
-                        x y color :scale scale)
+                        x y col :scale scale :font font)
       (incf (pane-ctx-cursor-y pane) (if (>= scale 2) 22 17)))))
 
-(defun pane-pill (pane label obj ptype &key (border-rgba #xBB9AF7FF) (bg-rgba #x192235FF)
-                                            (fg-rgba #xE6ECFFFF) (indent 0) action-fn)
-  "Draw a full-row clickable presentation pill and advance cursor-y."
+(defun pane-pill (pane label obj ptype &key border-rgba bg-rgba fg-rgba (indent 0) action-fn (font :mono))
+  "Draw a full-row tactile Motif raised-bevel presentation button and advance cursor-y."
+  (declare (ignore border-rgba bg-rgba fg-rgba))
   (let* ((y (pane-ctx-cursor-y pane))
          (x (+ (pane-ctx-pad pane) indent))
-         (max-w (- (pane-ctx-width pane) x (pane-ctx-pad pane))))
-    (when (< y (- (pane-ctx-height pane) 22))
+         (max-w (- (+ (pane-ctx-content-x pane) (pane-ctx-content-w pane)) x 6))
+         (limit-y (- (+ (pane-ctx-content-y pane) (pane-ctx-content-h pane)) 22))
+         (th (active-theme))
+         (cr (theme-chrome-ramp th))
+         (ar (theme-active-ramp th)))
+    (when (< y limit-y)
       (let* ((hl (or (and obj (eq obj (pane-ctx-hovered-obj pane)))
                      (equal label (pane-ctx-hovered-label pane))))
-             (tlbl (truncate-text label (max 12 (truncate (- max-w 16) 8))))
-             (bw (min max-w (+ (measure-text tlbl :scale 1) 16))))
-        (canvas-fill-rect (pane-ctx-canvas pane) x y bw 22 (if hl #x322818FF bg-rgba))
-        (canvas-stroke-rect (pane-ctx-canvas pane) x y bw 22 (if hl 2 1) (if hl #xE0AF68FF border-rgba))
-        (canvas-draw-text (pane-ctx-canvas pane) tlbl (+ x 8) (+ y 4) (if hl #xFFE5B4FF fg-rgba) :scale 1)
+             (tlbl (truncate-text label (max 12 (truncate (- max-w 16) 7))))
+             (bw (min max-w (+ (measure-text tlbl :font font) 18)))
+             (ramp (if hl ar cr)))
+        (canvas-fill-bevel-rect (pane-ctx-canvas pane) x y bw 22
+                                (bevel-ramp-base ramp) (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
+                                :bevel 2 :sunken-p hl)
+        (canvas-draw-text (pane-ctx-canvas pane) tlbl (+ x 9) (+ y 4)
+                          (bevel-ramp-fg ramp) :font font)
         (%pane-record-box pane x y bw 22 obj ptype label action-fn)
         (incf (pane-ctx-cursor-y pane) 26)))))
 
-(defun pane-pill-row (pane specs &key (indent 0))
-  "Draw a horizontal row of clickable pills. Each spec is (LABEL OBJ PTYPE BORDER-RGBA &OPTIONAL ACTION-FN)."
+(defun pane-pill-row (pane specs &key (indent 0) (font :ui) wrap-p)
+  "Draw a horizontal row of Motif beveled buttons (wrapping to next line when WRAP-P is T)."
   (let* ((y (pane-ctx-cursor-y pane))
-         (x (+ (pane-ctx-pad pane) indent))
-         (limit (- (pane-ctx-width pane) (pane-ctx-pad pane))))
-    (when (< y (- (pane-ctx-height pane) 22))
+         (start-x (+ (pane-ctx-pad pane) indent))
+         (x start-x)
+         (limit (- (+ (pane-ctx-content-x pane) (pane-ctx-content-w pane)) 22))
+         (limit-y (- (+ (pane-ctx-content-y pane) (pane-ctx-content-h pane)) 22))
+         (th (active-theme))
+         (cr (theme-chrome-ramp th))
+         (ar (theme-active-ramp th)))
+    (when (< y limit-y)
       (dolist (spec specs)
         (destructuring-bind (label obj ptype border-rgba &optional action-fn) spec
           (let* ((hl (or (and obj (eq obj (pane-ctx-hovered-obj pane)))
                          (equal label (pane-ctx-hovered-label pane))))
-                 (bw (+ (measure-text label :scale 1) 14)))
-            (when (< (+ x bw) limit)
-              (canvas-fill-rect (pane-ctx-canvas pane) x y bw 22 (if hl #x322818FF #x192235FF))
-              (canvas-stroke-rect (pane-ctx-canvas pane) x y bw 22 (if hl 2 1)
-                                  (if hl #xE0AF68FF border-rgba))
-              (canvas-draw-text (pane-ctx-canvas pane) label (+ x 7) (+ y 4)
-                                (if hl #xFFE5B4FF #xE6ECFFFF) :scale 1)
+                 (active-tab-p (and (integerp border-rgba)
+                                    (member border-rgba '(#x7DCFFFFF #xBB9AF7FF #x9ECE6AFF))))
+                 (ramp (cond (hl ar) (active-tab-p ar) (t cr)))
+                 (bw (+ (measure-text label :font font) 16)))
+            (when (and wrap-p (> x start-x) (>= (+ x bw) limit))
+              (setf x start-x)
+              (incf y 25))
+            (when (and (< (+ x bw) limit) (< y limit-y))
+              (canvas-fill-bevel-rect (pane-ctx-canvas pane) x y bw 22
+                                      (if active-tab-p (bevel-ramp-base ramp) (bevel-ramp-base cr))
+                                      (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
+                                      :bevel 2 :sunken-p hl)
+              (canvas-draw-text (pane-ctx-canvas pane) label (+ x 8) (+ y 4)
+                                (bevel-ramp-fg ramp) :font font)
               (%pane-record-box pane x y bw 22 obj ptype label action-fn)
-              (incf x (+ bw 6))))))
-      (incf (pane-ctx-cursor-y pane) 28))))
+              (incf x (+ bw 5))))))
+      (setf (pane-ctx-cursor-y pane) (+ y 27)))))
 
 (defun pane-input-box (pane prompt text &key focused-p action-fn)
+  "Draw an authentic Motif sunken data input well with active focus highlight."
   (let* ((y (pane-ctx-cursor-y pane))
          (x (pane-ctx-pad pane))
-         (bw (- (pane-ctx-width pane) (* 2 x)))
+         (bw (- (+ (pane-ctx-content-x pane) (pane-ctx-content-w pane)) x 6))
+         (th (active-theme))
+         (cr (theme-chrome-ramp th))
+         (ar (theme-active-ramp th))
          (full (format nil "~A~A~A" prompt text (if focused-p "_" ""))))
-    (canvas-fill-rect (pane-ctx-canvas pane) x y bw 26 (if focused-p #x1B263BFF #x131926FF))
-    (canvas-stroke-rect (pane-ctx-canvas pane) x y bw 26 1 (if focused-p #x7DCFFFFF #x2F3B57FF))
+    (canvas-fill-bevel-rect (pane-ctx-canvas pane) x y bw 26
+                            (theme-well-base th) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                            :bevel 2 :sunken-p t)
+    (when focused-p
+      (canvas-stroke-rect (pane-ctx-canvas pane) (1- x) (1- y) (+ bw 2) 28 1 (bevel-ramp-base ar)))
     (canvas-draw-text (pane-ctx-canvas pane)
-                      (truncate-text full (max 16 (truncate (- bw 12) 8)))
-                      (+ x 8) (+ y 5) #x7DCFFFFF :scale 2)
+                      (truncate-text full (max 16 (truncate (- bw 14) 8)))
+                      (+ x 8) (+ y 6) (theme-well-fg th) :font :mono)
     (%pane-record-box pane x y bw 26 :prompt 'presentation-object "[PROMPT]" action-fn)
     (incf (pane-ctx-cursor-y pane) 32)))
 
-(defun pane-scroll-list (pane items render-item-fn)
-  "Render scrollable ITEMS starting at the window's scroll offset until pane bottom."
-  (let* ((off (max 0 (native-window-scroll-offset (pane-ctx-window pane))))
-         (visible (nthcdr (min off (length items)) items)))
+(defun pane-scroll-list (pane items render-item-fn &key (bottom-margin 10) (min-row-h 24))
+  "Render scrollable ITEMS inside a recessed Motif well with a proportional scrollbar."
+  (let* ((start-y (pane-ctx-cursor-y pane))
+         (end-y (- (+ (pane-ctx-content-y pane) (pane-ctx-content-h pane)) bottom-margin))
+         (list-h (max 36 (- end-y start-y)))
+         (sb-w 15)
+         (sb-x (- (+ (pane-ctx-content-x pane) (pane-ctx-content-w pane)) sb-w 4))
+         (off (max 0 (native-window-scroll-offset (pane-ctx-window pane))))
+         (total (length items))
+         (visible (nthcdr (min off total) items))
+         (shown 0)
+         (cr (theme-chrome-ramp (active-theme))))
     (dolist (item visible)
-      (when (>= (pane-ctx-cursor-y pane) (- (pane-ctx-height pane) 26))
+      (when (>= (pane-ctx-cursor-y pane) (- end-y min-row-h))
         (return))
-      (funcall render-item-fn pane item))))
+      (funcall render-item-fn pane item)
+      (incf shown))
+    (when (and (> total 0) (>= list-h 40))
+      (canvas-draw-scrollbar (pane-ctx-canvas pane) sb-x start-y sb-w list-h
+                             total (max 1 shown) off
+                             (bevel-ramp-base cr) (bevel-ramp-hi cr)
+                             (bevel-ramp-lo cr) (bevel-ramp-sel cr)
+                             (bevel-ramp-fg cr)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Native Window Protocol Methods & Launch Helper

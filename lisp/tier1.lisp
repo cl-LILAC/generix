@@ -6,6 +6,11 @@
   (id 0 :type (unsigned-byte 64))
   (kind :foreign :type symbol)           ;; :foreign (Wayland) or :native (Lisp window)
   (texture-id 0 :type (unsigned-byte 64)) ;; GPU texture handle for :native windows
+  (chrome-texture-id 0 :type (unsigned-byte 64)) ;; Unified SSD Motif chrome texture for :foreign windows
+  (chrome-canvas nil)                    ;; Off-heap BGRA canvas for :foreign SSD frame
+  (chrome-w 0 :type fixnum)
+  (chrome-h 0 :type fixnum)
+  (chrome-dirty-p t :type boolean)
   (activity :dev :type symbol)           ;; Genera Activity / Workspace tag
   (peer nil)                             ;; Optional Tier 2 CLOS desktop-window-base
   (x 0 :type fixnum)
@@ -43,15 +48,26 @@
   (surface-count 0 :type fixnum)
   (surfaces (make-array +max-managed-surfaces+) :type simple-vector)
   (active-activity :dev :type symbol)
-  (activities (list :dev :web :kernel) :type list)
+  (activities (list :dev :web :kernel :docs) :type list)
   (next-native-id #x8000000000000001 :type (unsigned-byte 64))
   (next-z-order 1 :type fixnum)
+  (clear-rgba #x11151EFF :type (unsigned-byte 32))
+  (backdrop-texture 0 :type (unsigned-byte 64))
   (top-bar-texture 0 :type (unsigned-byte 64))
   (top-bar-rect (make-array 4 :element-type 'single-float :initial-element 0.0f0)
                 :type (simple-array single-float (4)))
+  (front-panel-texture 0 :type (unsigned-byte 64))
+  (front-panel-rect (make-array 4 :element-type 'single-float :initial-element 0.0f0)
+                    :type (simple-array single-float (4)))
+  (subpanel-texture 0 :type (unsigned-byte 64))
+  (subpanel-rect (make-array 4 :element-type 'single-float :initial-element 0.0f0)
+                 :type (simple-array single-float (4)))
   (overlay-texture 0 :type (unsigned-byte 64))
   (overlay-rect (make-array 4 :element-type 'single-float :initial-element 0.0f0)
                 :type (simple-array single-float (4)))
+  (foreign-inset-x 0 :type fixnum)
+  (foreign-inset-top 0 :type fixnum)
+  (foreign-inset-bottom 0 :type fixnum)
   (highlighted-surface-id 0 :type (unsigned-byte 64))
   (focused-surface-id 0 :type (unsigned-byte 64))
   (layout-mode :tiled :type symbol)      ;; :tiled | :master-stack | :monocle
@@ -65,7 +81,7 @@
 ;;; ---------------------------------------------------------------------------
 
 (declaim (inline %entry-visible-p %entry-tiled-visible-p %entry-floating-visible-p
-                 %work-bounds %emit-window-chrome %emit-bars))
+                 %work-bounds %emit-backdrop %emit-window-chrome %emit-one-window %emit-bars))
 
 (defun %entry-visible-p (engine entry)
   (declare (type tier1-engine engine)
@@ -89,7 +105,7 @@
        (surface-entry-floating-p entry)))
 
 (defun %work-bounds (engine)
-  "Return (VALUES WORK-Y WORK-W WORK-H) accounting for optional top bar and bottom overlay."
+  "Return (VALUES WORK-Y WORK-W WORK-H) accounting for optional top bar, Front Panel, and overlay."
   (declare (type tier1-engine engine)
            (optimize (speed 3) (safety 1)))
   (let* ((out-w (float (engine-output-width engine) 1.0f0))
@@ -97,8 +113,25 @@
          (has-top (/= (engine-top-bar-texture engine) +hal-handle-null+))
          (top-h (if has-top (aref (engine-top-bar-rect engine) 3) 0.0f0))
          (has-ov (/= (engine-overlay-texture engine) +hal-handle-null+))
-         (bot-h (if has-ov (+ (aref (engine-overlay-rect engine) 3) 8.0f0) 0.0f0)))
+         (ov-h (if has-ov (+ (aref (engine-overlay-rect engine) 3) 8.0f0) 0.0f0))
+         (has-fp (/= (engine-front-panel-texture engine) +hal-handle-null+))
+         (fp-h (if has-fp (+ (aref (engine-front-panel-rect engine) 3) 6.0f0) 0.0f0))
+         (bot-h (max ov-h fp-h)))
     (values top-h out-w (max 120.0f0 (- out-h top-h bot-h)))))
+
+(defun %emit-backdrop (engine fbuf-sap off-ops)
+  "Emit base clear + optional cached procedural BGRA backdrop texture (0 B GC)."
+  (declare (type tier1-engine engine)
+           (type sb-sys:system-area-pointer fbuf-sap)
+           (type (unsigned-byte 32) off-ops)
+           (optimize (speed 3) (safety 1)))
+  (frame-buffer-emit-clear fbuf-sap off-ops (engine-clear-rgba engine))
+  (let ((btex (engine-backdrop-texture engine)))
+    (when (/= btex +hal-handle-null+)
+      (frame-buffer-emit-textured-quad fbuf-sap off-ops btex
+                                       0.0f0 0.0f0
+                                       (float (engine-output-width engine) 1.0f0)
+                                       (float (engine-output-height engine) 1.0f0)))))
 
 (defun %emit-window-chrome (engine fbuf-sap off-ops sid kind x y w h)
   (declare (type tier1-engine engine)
@@ -121,6 +154,39 @@
                             :border-rgba border-col
                             :border-w bw)))
 
+(defun %emit-one-window (engine fbuf-sap off-ops entry x y w h)
+  "Emit a single native or foreign window with unified Motif SSD frame or legacy fallback (0 B GC)."
+  (declare (type tier1-engine engine)
+           (type sb-sys:system-area-pointer fbuf-sap)
+           (type (unsigned-byte 32) off-ops)
+           (type surface-entry entry)
+           (type single-float x y w h)
+           (optimize (speed 3) (safety 1)))
+  (let ((sid (surface-entry-id entry))
+        (kind (surface-entry-kind entry))
+        (motif-p (> (engine-foreign-inset-top engine) 0)))
+    (if (eq kind :foreign)
+        (let ((ctex (surface-entry-chrome-texture-id entry)))
+          (if (and motif-p (/= ctex +hal-handle-null+))
+              (let* ((ix (float (engine-foreign-inset-x engine) 1.0f0))
+                     (itop (float (engine-foreign-inset-top engine) 1.0f0))
+                     (ibot (float (engine-foreign-inset-bottom engine) 1.0f0)))
+                (frame-buffer-emit-textured-quad fbuf-sap off-ops ctex x y w h)
+                (frame-buffer-emit-foreign-surface fbuf-sap off-ops sid
+                                                   (+ x ix) (+ y itop)
+                                                   (max 32.0f0 (- w (* 2.0f0 ix)))
+                                                   (max 32.0f0 (- h itop ibot))))
+              (progn
+                (%emit-window-chrome engine fbuf-sap off-ops sid kind x y w h)
+                (frame-buffer-emit-foreign-surface fbuf-sap off-ops sid x y w h))))
+        (progn
+          (unless motif-p
+            (%emit-window-chrome engine fbuf-sap off-ops sid kind x y w h))
+          (when (/= (surface-entry-texture-id entry) +hal-handle-null+)
+            (frame-buffer-emit-textured-quad fbuf-sap off-ops
+                                             (surface-entry-texture-id entry)
+                                             x y w h))))))
+
 (defun %emit-bars (engine fbuf-sap off-ops)
   (declare (type tier1-engine engine)
            (type sb-sys:system-area-pointer fbuf-sap)
@@ -131,10 +197,20 @@
       (let ((r (engine-top-bar-rect engine)))
         (frame-buffer-emit-textured-quad fbuf-sap off-ops top-tex
                                          (aref r 0) (aref r 1) (aref r 2) (aref r 3)))))
+  (let ((fp-tex (engine-front-panel-texture engine)))
+    (when (/= fp-tex +hal-handle-null+)
+      (let ((r (engine-front-panel-rect engine)))
+        (frame-buffer-emit-textured-quad fbuf-sap off-ops fp-tex
+                                         (aref r 0) (aref r 1) (aref r 2) (aref r 3)))))
   (let ((ov-tex (engine-overlay-texture engine)))
     (when (/= ov-tex +hal-handle-null+)
       (let ((r (engine-overlay-rect engine)))
         (frame-buffer-emit-textured-quad fbuf-sap off-ops ov-tex
+                                         (aref r 0) (aref r 1) (aref r 2) (aref r 3)))))
+  (let ((sp-tex (engine-subpanel-texture engine)))
+    (when (/= sp-tex +hal-handle-null+)
+      (let ((r (engine-subpanel-rect engine)))
+        (frame-buffer-emit-textured-quad fbuf-sap off-ops sp-tex
                                          (aref r 0) (aref r 1) (aref r 2) (aref r 3))))))
 
 (defun %emit-visible-windows (engine fbuf-sap off-ops rects)
@@ -156,18 +232,7 @@
                  (y (aref rects (+ base 1)))
                  (w (aref rects (+ base 2)))
                  (h (aref rects (+ base 3))))
-            (%emit-window-chrome engine fbuf-sap off-ops
-                                 (surface-entry-id entry)
-                                 (surface-entry-kind entry)
-                                 x y w h)
-            (if (eq (surface-entry-kind entry) :foreign)
-                (frame-buffer-emit-foreign-surface fbuf-sap off-ops
-                                                   (surface-entry-id entry)
-                                                   x y w h)
-                (when (/= (surface-entry-texture-id entry) +hal-handle-null+)
-                  (frame-buffer-emit-textured-quad fbuf-sap off-ops
-                                                   (surface-entry-texture-id entry)
-                                                   x y w h)))
+            (%emit-one-window engine fbuf-sap off-ops entry x y w h)
             (incf slot-i)))))))
 
 (defun %emit-floating-windows (engine fbuf-sap off-ops)
@@ -221,18 +286,7 @@ cleanly in true painter's order."
                                     :fill-rgba #x030509B0
                                     :border-rgba 0
                                     :border-w 0.0f0)
-            (%emit-window-chrome engine fbuf-sap off-ops
-                                 (surface-entry-id entry)
-                                 (surface-entry-kind entry)
-                                 x y w h)
-            (if (eq (surface-entry-kind entry) :foreign)
-                (frame-buffer-emit-foreign-surface fbuf-sap off-ops
-                                                   (surface-entry-id entry)
-                                                   x y w h)
-                (when (/= (surface-entry-texture-id entry) +hal-handle-null+)
-                  (frame-buffer-emit-textured-quad fbuf-sap off-ops
-                                                   (surface-entry-texture-id entry)
-                                                   x y w h)))))))))
+            (%emit-one-window engine fbuf-sap off-ops entry x y w h)))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Zero-Cons Arena Layouts (Tile Foreign + Native Windows, Float Above in Z-Order!)
@@ -251,7 +305,7 @@ cleanly in true painter's order."
     (dotimes (i n)
       (when (%entry-tiled-visible-p engine (the surface-entry (svref surfaces i)))
         (incf active-n)))
-    (frame-buffer-emit-clear fbuf-sap off-ops #x11151EFF)
+    (%emit-backdrop engine fbuf-sap off-ops)
     (when (> active-n 0)
       (multiple-value-bind (work-y out-w work-h) (%work-bounds engine)
         (let* ((rects (make-array (* active-n 4) :element-type 'single-float))
@@ -289,7 +343,7 @@ cleanly in true painter's order."
     (dotimes (i n)
       (when (%entry-tiled-visible-p engine (the surface-entry (svref surfaces i)))
         (incf active-n)))
-    (frame-buffer-emit-clear fbuf-sap off-ops #x10131DFF)
+    (%emit-backdrop engine fbuf-sap off-ops)
     (when (> active-n 0)
       (multiple-value-bind (work-y out-w work-h) (%work-bounds engine)
         (let* ((rects (make-array (* active-n 4) :element-type 'single-float))
@@ -342,7 +396,7 @@ cleanly in true painter's order."
         (when (%entry-tiled-visible-p engine entry)
           (when (or (null chosen) (= (surface-entry-id entry) foc-id))
             (setf chosen entry)))))
-    (frame-buffer-emit-clear fbuf-sap off-ops #x0E111AFF)
+    (%emit-backdrop engine fbuf-sap off-ops)
     (when chosen
       (multiple-value-bind (work-y out-w work-h) (%work-bounds engine)
         (let* ((gap (engine-window-gap engine))
@@ -350,17 +404,7 @@ cleanly in true painter's order."
                (y (+ work-y gap))
                (w (- out-w (* 2.0f0 gap)))
                (h (- work-h (* 2.0f0 gap))))
-          (%emit-window-chrome engine fbuf-sap off-ops
-                               (surface-entry-id chosen)
-                               (surface-entry-kind chosen)
-                               x y w h)
-          (if (eq (surface-entry-kind chosen) :foreign)
-              (frame-buffer-emit-foreign-surface fbuf-sap off-ops
-                                                 (surface-entry-id chosen) x y w h)
-              (when (/= (surface-entry-texture-id chosen) +hal-handle-null+)
-                (frame-buffer-emit-textured-quad fbuf-sap off-ops
-                                                 (surface-entry-texture-id chosen)
-                                                 x y w h))))))
+          (%emit-one-window engine fbuf-sap off-ops chosen x y w h))))
     (%emit-floating-windows engine fbuf-sap off-ops)
     (%emit-bars engine fbuf-sap off-ops)
     t))
@@ -478,19 +522,32 @@ Checks floating windows in descending Z-order first, then tiled windows."
          (ov-h (if (/= (engine-overlay-texture engine) +hal-handle-null+)
                    (+ (truncate (aref (engine-overlay-rect engine) 3)) 8)
                    0))
+         (fp-h (if (/= (engine-front-panel-texture engine) +hal-handle-null+)
+                   (+ (truncate (aref (engine-front-panel-rect engine) 3)) 6)
+                   0))
+         (bot-h (max ov-h fp-h))
          (work-y top-h)
-         (work-h (max 120 (- out-h top-h ov-h)))
+         (work-h (max 120 (- out-h top-h bot-h)))
+         (ix (engine-foreign-inset-x engine))
+         (itop (engine-foreign-inset-top engine))
+         (ibot (engine-foreign-inset-bottom engine))
          (active (engine-list-active-surfaces engine))
          (tiled (remove-if #'surface-entry-floating-p active))
          (floating (remove-if-not #'surface-entry-floating-p active))
          (n (length tiled)))
     (flet ((apply-geom (entry tx ty w h)
+             (when (or (/= (surface-entry-width entry) w)
+                       (/= (surface-entry-height entry) h))
+               (setf (surface-entry-chrome-dirty-p entry) t))
              (setf (surface-entry-x entry) tx
                    (surface-entry-y entry) ty
                    (surface-entry-width entry) w
                    (surface-entry-height entry) h)
              (when (eq (surface-entry-kind entry) :foreign)
-               (backend-configure-surface backend (surface-entry-id entry) w h 1))))
+               (backend-configure-surface backend (surface-entry-id entry)
+                                          (max 32 (- w (* 2 ix)))
+                                          (max 32 (- h itop ibot))
+                                          1))))
       ;; Tiled windows
       (when (> n 0)
         (let* ((gap (truncate (engine-window-gap engine)))
@@ -563,11 +620,18 @@ Checks floating windows in descending Z-order first, then tiled windows."
 (defun engine-unregister-window (engine sid)
   (let ((entry (%find-surface-entry engine sid)))
     (when entry
+      (when (/= (surface-entry-chrome-texture-id entry) +hal-handle-null+)
+        (backend-destroy-texture (engine-backend engine) (surface-entry-chrome-texture-id entry)))
       (setf (surface-entry-active-p entry) nil
             (surface-entry-floating-p entry) nil
             (surface-entry-z-order entry) 0
             (surface-entry-id entry) +hal-handle-null+
             (surface-entry-texture-id entry) +hal-handle-null+
+            (surface-entry-chrome-texture-id entry) +hal-handle-null+
+            (surface-entry-chrome-canvas entry) nil
+            (surface-entry-chrome-w entry) 0
+            (surface-entry-chrome-h entry) 0
+            (surface-entry-chrome-dirty-p entry) t
             (surface-entry-peer entry) nil)
       (when (= (engine-focused-surface-id engine) sid)
         (let ((rem (engine-list-active-surfaces engine)))
@@ -734,9 +798,14 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
               (surface-entry-float-height entry) ch
               (surface-entry-width entry) cw
               (surface-entry-height entry) ch
+              (surface-entry-chrome-dirty-p entry) t
               (engine-scene-dirty-p engine) t)
         (when (eq (surface-entry-kind entry) :foreign)
-          (backend-configure-surface (engine-backend engine) sid cw ch 1))
+          (backend-configure-surface (engine-backend engine) sid
+                                     (max 32 (- cw (* 2 (engine-foreign-inset-x engine))))
+                                     (max 32 (- ch (engine-foreign-inset-top engine)
+                                                (engine-foreign-inset-bottom engine)))
+                                     1))
         entry))))
 
 ;;; ---------------------------------------------------------------------------

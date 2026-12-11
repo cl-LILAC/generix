@@ -23,6 +23,18 @@
    (top-bar-canvas     :initarg :top-bar-canvas     :initform nil :accessor session-top-bar-canvas)
    (top-bar-tex        :initarg :top-bar-tex        :initform +hal-handle-null+ :accessor session-top-bar-tex)
    (top-bar-dirty-p    :initarg :top-bar-dirty-p    :initform t :accessor session-top-bar-dirty-p)
+   ;; Motif / CDE Backdrop, Bottom Front Panel & Pop-Up Subpanel Drawers
+   (backdrop-canvas    :initarg :backdrop-canvas    :initform nil :accessor %session-backdrop-canvas)
+   (backdrop-tex       :initarg :backdrop-tex       :initform +hal-handle-null+ :accessor %session-backdrop-tex)
+   (backdrop-gen       :initarg :backdrop-gen       :initform 0 :accessor %session-backdrop-gen)
+   (front-panel        :initarg :front-panel        :initform nil :accessor session-front-panel)
+   (front-panel-canvas :initarg :front-panel-canvas :initform nil :accessor %session-front-panel-canvas)
+   (front-panel-tex    :initarg :front-panel-tex    :initform +hal-handle-null+ :accessor %session-front-panel-tex)
+   (subpanel-canvas    :initarg :subpanel-canvas    :initform nil :accessor %session-subpanel-canvas)
+   (subpanel-tex       :initarg :subpanel-tex       :initform +hal-handle-null+ :accessor %session-subpanel-tex)
+   (last-theme-gen     :initarg :last-theme-gen     :initform 0 :accessor %session-last-theme-gen)
+   (last-focused-id    :initarg :last-focused-id    :initform +hal-handle-null+ :accessor %session-last-focused-id)
+   (last-hl-id         :initarg :last-hl-id         :initform +hal-handle-null+ :accessor %session-last-hl-id)
    (native-windows     :initarg :native-windows     :initform nil :accessor session-native-windows)
    (listener-win       :initarg :listener-win       :initform nil :accessor session-listener-win)
    (inspector-win      :initarg :inspector-win      :initform nil :accessor session-inspector-win)
@@ -61,9 +73,14 @@
 
 (defun %mark-all-native-dirty (session)
   (setf (session-top-bar-dirty-p session) t)
+  (when (session-front-panel session)
+    (setf (front-panel-dirty-p (session-front-panel session)) t))
   (dolist (w (session-native-windows session))
     (setf (native-window-dirty-p w) t))
   (when (session-engine session)
+    (dolist (s (engine-list-all-active-surfaces (session-engine session)))
+      (when (eq (surface-entry-kind s) :foreign)
+        (setf (surface-entry-chrome-dirty-p s) t)))
     (engine-mark-dirty (session-engine session))))
 
 (defun %session-inspect (session obj &optional ptype)
@@ -551,6 +568,7 @@ presentation pills into scrollback."
     (#x40 #x31   switch-activity :dev)
     (#x40 #x32   switch-activity :web)
     (#x40 #x33   switch-activity :kernel)
+    (#x40 #x34   switch-activity :docs)
     (#x40 #x64   launch-docs-window nil)
     (#x40 #x65   open-editor nil)
     (#x40 #x74   open-shell nil)
@@ -572,7 +590,8 @@ presentation pills into scrollback."
   (let* ((backend (session-backend session))
          (eng (session-engine session))
          (w (max 320 new-w))
-         (bar-h 28))
+         (bar-h 24)
+         (show-top-p (eq (setting-value :chrome-mode) :front-panel+top-strip)))
     (when (/= (session-top-bar-tex session) +hal-handle-null+)
       (backend-destroy-texture backend (session-top-bar-tex session)))
     (when (session-top-bar-canvas session)
@@ -581,13 +600,218 @@ presentation pills into scrollback."
           (bar-tex (backend-create-texture backend w bar-h)))
       (setf (session-top-bar-canvas session) bar-canvas
             (session-top-bar-tex session) bar-tex
-            (engine-top-bar-texture eng) bar-tex
+            (engine-top-bar-texture eng) (if show-top-p bar-tex +hal-handle-null+)
             (session-top-bar-dirty-p session) t)
       (let ((r (engine-top-bar-rect eng)))
         (setf (aref r 0) 0.0f0
               (aref r 1) 0.0f0
               (aref r 2) (float w 1.0f0)
               (aref r 3) (float bar-h 1.0f0))))))
+
+(defun %sync-chrome-mode (session)
+  "Apply :CHROME-MODE (:front-panel pure CDE vs :front-panel+top-strip) live."
+  (let* ((eng (session-engine session))
+         (show-top-p (eq (setting-value :chrome-mode) :front-panel+top-strip)))
+    (setf (engine-top-bar-texture eng)
+          (if (and show-top-p (/= (session-top-bar-tex session) +hal-handle-null+))
+              (session-top-bar-tex session)
+              +hal-handle-null+))
+    (unless show-top-p
+      (setf *top-bar-hit-boxes* nil))
+    (engine-reconfigure-surfaces eng)
+    (%mark-all-native-dirty session)))
+
+(defun %sync-backdrop (session &key force)
+  "Render & cache the procedural BGRA backdrop tile once per resize or theme change (0 B GC steady state)."
+  (let* ((eng (session-engine session))
+         (backend (session-backend session))
+         (out-w (max 64 (engine-output-width eng)))
+         (out-h (max 64 (engine-output-height eng)))
+         (th (active-theme))
+         (tgen (theme-generation))
+         (cur-c (%session-backdrop-canvas session)))
+    (setf (engine-clear-rgba eng) (theme-backdrop-base th))
+    (when (or force
+              (null cur-c)
+              (/= (canvas-width cur-c) out-w)
+              (/= (canvas-height cur-c) out-h)
+              (/= (%session-backdrop-gen session) tgen))
+      (when (or (null cur-c) (/= (canvas-width cur-c) out-w) (/= (canvas-height cur-c) out-h))
+        (when (/= (%session-backdrop-tex session) +hal-handle-null+)
+          (backend-destroy-texture backend (%session-backdrop-tex session)))
+        (when cur-c (destroy-rgba-canvas cur-c))
+        (setf cur-c (make-rgba-canvas out-w out-h)
+              (%session-backdrop-canvas session) cur-c
+              (%session-backdrop-tex session) (backend-create-texture backend out-w out-h)))
+      (render-backdrop-canvas th cur-c)
+      (backend-upload-texture backend (%session-backdrop-tex session)
+                              0 0 out-w out-h (canvas-sap cur-c) (* out-w 4))
+      (setf (engine-backdrop-texture eng) (%session-backdrop-tex session)
+            (%session-backdrop-gen session) tgen)
+      (engine-mark-dirty eng)
+      t)))
+
+(defun %sync-front-panel (session &key force)
+  "Sync the centered bottom CDE Front Panel, live hardware instruments, Genera Mouse-Doc strip,
+and any open pop-up subpanel drawer."
+  (let* ((fp (session-front-panel session))
+         (eng (session-engine session))
+         (backend (session-backend session)))
+    (when fp
+      (let* ((out-w (max 640 (engine-output-width eng)))
+             (out-h (max 240 (engine-output-height eng)))
+             (fp-w (min 1140 (max 620 (- out-w 24))))
+             (fp-h 94)
+             (fp-x (max 4 (truncate (- out-w fp-w) 2)))
+             (fp-y (max 4 (- out-h fp-h 4)))
+             (cur-c (%session-front-panel-canvas session))
+             (size-changed (or (null cur-c) (/= (canvas-width cur-c) fp-w) (/= (canvas-height cur-c) fp-h))))
+        (when size-changed
+          (when (/= (%session-front-panel-tex session) +hal-handle-null+)
+            (backend-destroy-texture backend (%session-front-panel-tex session)))
+          (when cur-c (destroy-rgba-canvas cur-c))
+          (setf cur-c (make-rgba-canvas fp-w fp-h)
+                (%session-front-panel-canvas session) cur-c
+                (%session-front-panel-tex session) (backend-create-texture backend fp-w fp-h)
+                (engine-front-panel-texture eng) (%session-front-panel-tex session)
+                (front-panel-dirty-p fp) t)
+          (let ((r (engine-front-panel-rect eng)))
+            (setf (aref r 0) (float fp-x 1.0f0)
+                  (aref r 1) (float fp-y 1.0f0)
+                  (aref r 2) (float fp-w 1.0f0)
+                  (aref r 3) (float fp-h 1.0f0))))
+        (when (or force size-changed (front-panel-dirty-p fp))
+          (front-panel-sample-telemetry fp eng)
+          (render-motif-front-panel cur-c eng fp fp-x fp-y)
+          (backend-upload-texture backend (%session-front-panel-tex session)
+                                  0 0 fp-w fp-h (canvas-sap cur-c) (* fp-w 4))
+          (engine-mark-dirty eng))
+        ;; Pop-up subpanel drawer above Front Panel
+        (let ((drawer (front-panel-open-drawer fp)))
+          (if drawer
+              (let* ((sw 196)
+                     (sh 140)
+                     (sx (max 8 (min (- out-w sw 8) (front-panel-drawer-anchor-x fp))))
+                     (sy (max 8 (- fp-y sh 2)))
+                     (sc (%session-subpanel-canvas session)))
+                (when (null sc)
+                  (setf sc (make-rgba-canvas sw sh)
+                        (%session-subpanel-canvas session) sc
+                        (%session-subpanel-tex session) (backend-create-texture backend sw sh)))
+                (when (or force size-changed (front-panel-dirty-p fp)
+                          (= (engine-subpanel-texture eng) +hal-handle-null+))
+                  (render-front-panel-subpanel sc fp sx sy :editor-win (session-editor-win session))
+                  (backend-upload-texture backend (%session-subpanel-tex session)
+                                          0 0 sw sh (canvas-sap sc) (* sw 4))
+                  (setf (engine-subpanel-texture eng) (%session-subpanel-tex session))
+                  (let ((r (engine-subpanel-rect eng)))
+                    (setf (aref r 0) (float sx 1.0f0)
+                          (aref r 1) (float sy 1.0f0)
+                          (aref r 2) (float sw 1.0f0)
+                          (aref r 3) (float sh 1.0f0)))
+                  (engine-mark-dirty eng)))
+              (when (/= (engine-subpanel-texture eng) +hal-handle-null+)
+                (setf (engine-subpanel-texture eng) +hal-handle-null+
+                      (front-panel-subpanel-hit-boxes fp) nil)
+                (engine-mark-dirty eng))))))))
+
+(defun %sync-foreign-ssd-frames (session &key force)
+  "Render unified 5px Motif SSD frames for active foreign Wayland surfaces (0 B GC steady state)."
+  (let* ((eng (session-engine session))
+         (backend (session-backend session))
+         (th (active-theme))
+         (foc-id (engine-focused-surface-id eng))
+         (hl-id (engine-highlighted-surface-id eng))
+         (changed nil))
+    (dolist (entry (engine-list-active-surfaces eng))
+      (when (eq (surface-entry-kind entry) :foreign)
+        (let* ((w (max 64 (surface-entry-width entry)))
+               (h (max 48 (surface-entry-height entry)))
+               (need-resize (or (null (surface-entry-chrome-canvas entry))
+                                (= (surface-entry-chrome-texture-id entry) +hal-handle-null+)
+                                (/= (surface-entry-chrome-w entry) w)
+                                (/= (surface-entry-chrome-h entry) h))))
+          (when (or force need-resize (surface-entry-chrome-dirty-p entry))
+            (when need-resize
+              (when (/= (surface-entry-chrome-texture-id entry) +hal-handle-null+)
+                (backend-destroy-texture backend (surface-entry-chrome-texture-id entry)))
+              (when (surface-entry-chrome-canvas entry)
+                (destroy-rgba-canvas (surface-entry-chrome-canvas entry)))
+              (setf (surface-entry-chrome-canvas entry) (make-rgba-canvas w h)
+                    (surface-entry-chrome-texture-id entry) (backend-create-texture backend w h)
+                    (surface-entry-chrome-w entry) w
+                    (surface-entry-chrome-h entry) h))
+            (let ((c (surface-entry-chrome-canvas entry))
+                  (sid (surface-entry-id entry)))
+              (draw-window-frame th c w h
+                                 (let ((ttl (surface-entry-title entry)))
+                                   (if (> (length ttl) 0) ttl (surface-entry-app-id entry)))
+                                 :focused-p (= sid foc-id)
+                                 :hovered-p (= sid hl-id)
+                                 :floating-p (surface-entry-floating-p entry))
+              (backend-upload-texture backend (surface-entry-chrome-texture-id entry)
+                                      0 0 w h (canvas-sap c) (* w 4))
+              (setf (surface-entry-chrome-dirty-p entry) nil
+                    changed t))))))
+    (when changed (engine-mark-dirty eng))
+    changed))
+
+(defun %update-mouse-doc-for-point (session sx sy)
+  "Update the Front Panel's live Genera Mouse-Documentation Strip from pointer coordinates."
+  (let ((fp (session-front-panel session))
+        (eng (session-engine session)))
+    (when fp
+      (let* ((sp-box (front-panel-subpanel-hit-test fp sx sy))
+             (fp-box (unless sp-box (front-panel-hit-test fp sx sy)))
+             (tb-box (unless (or sp-box fp-box) (%hit-test-boxes *top-bar-hit-boxes* sx sy))))
+        (cond
+          (sp-box
+           (front-panel-set-mouse-doc fp (format nil "#<SUBPANEL ~A>" (presentation-box-label sp-box))
+                                      "Execute Drawer Item" "Close Drawer" "Inspect" sp-box))
+          (fp-box
+           (let ((obj (presentation-box-object fp-box)))
+             (cond
+               ((and (consp obj) (eq (first obj) :drawer))
+                (front-panel-set-mouse-doc fp (format nil "#<SUBPANEL ~S>" (second obj))
+                                           "Toggle Pop-Up Drawer" "Inspect Front Panel" "Close Drawers" obj))
+               ((keywordp obj)
+                (front-panel-set-mouse-doc fp (format nil "#<ACTIVITY ~S>" obj)
+                                           (format nil "Switch to ~S" obj) "Move Focused Here" "Inspect Activity" obj))
+               (t
+                (multiple-value-bind (ol l m r) (describe-pointer-actions obj)
+                  (front-panel-set-mouse-doc fp ol l m r obj))))))
+          (tb-box
+           (front-panel-set-mouse-doc fp (presentation-box-label tb-box)
+                                      "Activate Top Strip Control" "Inspect" "Toggle Top Strip" tb-box))
+          (t
+           (let ((surf (engine-surface-at-point eng sx sy)))
+             (if (null surf)
+                 (front-panel-set-mouse-doc fp (format nil "#<BACKDROP ~S>" (theme-backdrop-pattern (active-theme)))
+                                            "Desktop Backdrop" "Open Palette (Super+p)" "Settings (Super+,)" nil)
+                 (let* ((nw (and (eq (surface-entry-kind surf) :native)
+                                 (typep (surface-entry-peer surf) 'native-lisp-window)
+                                 (surface-entry-peer surf)))
+                        (box (when nw (native-window-hit-test nw sx sy)))
+                        (lx (- (truncate sx) (surface-entry-x surf)))
+                        (ly (- (truncate sy) (surface-entry-y surf))))
+                   (cond
+                     ((and box (eq (presentation-box-object box) :code-viewport))
+                      (front-panel-set-mouse-doc fp (format nil "#<EDITOR ~S>" (surface-entry-title surf))
+                                                 "Click to Position Cursor" "Paste Clipboard" "Visual / Search" box))
+                     ((and box (presentation-box-object box))
+                      (multiple-value-bind (ol l m r) (describe-pointer-actions (presentation-box-object box))
+                        (front-panel-set-mouse-doc fp ol l m r (presentation-box-object box))))
+                     ((< ly 30)
+                      (front-panel-set-mouse-doc fp (format nil "#<TITLEBAR ~S>" (surface-entry-title surf))
+                                                 "Focus / Drag if Floating" "Toggle Float" "Inspect Window" surf))
+                     ((or (< lx 6) (< ly 6)
+                          (> lx (- (surface-entry-width surf) 7))
+                          (> ly (- (surface-entry-height surf) 7)))
+                      (front-panel-set-mouse-doc fp (format nil "#<MOTIF-FRAME ~S>" (surface-entry-title surf))
+                                                 "Super+Left Drag Move" "Super+Right Drag Resize" "Toggle Float" surf))
+                     (t
+                      (multiple-value-bind (ol l m r) (describe-pointer-actions surf)
+                        (front-panel-set-mouse-doc fp ol l m r surf)))))))))))))
 
 (defun %begin-window-drag (session surf mode px py)
   "Begin interactive move or resize on SURF (auto-floating it if currently tiled)."
@@ -626,6 +850,8 @@ presentation pills into scrollback."
     (case kind
       (:output-changed
        (%resize-top-bar session a)
+       (%sync-backdrop session :force t)
+       (%sync-front-panel session :force t)
        (%mark-all-native-dirty session))
       (:pointer-motion
        (cond
@@ -645,6 +871,7 @@ presentation pills into scrollback."
                        (typep (surface-entry-peer entry) 'native-lisp-window))
               (setf (native-window-dirty-p (surface-entry-peer entry)) t))))
          (t
+          (%update-mouse-doc-for-point session a b)
           (let ((surf (engine-surface-at-point eng a b)))
             ;; Live :SLOPPY focus-follows-mouse policy (configurable in Settings Studio!)
             (when (and surf
@@ -698,13 +925,27 @@ presentation pills into scrollback."
               (when surf (%begin-window-drag session surf :resize a b))))
            ;; Standard Left-click
            ((and (= c 272) (= d 1))
-            (let ((tb-box (%hit-test-boxes *top-bar-hit-boxes* a b)))
+            (let* ((fp (session-front-panel session))
+                   (sp-box (and fp (front-panel-subpanel-hit-test fp a b)))
+                   (fp-box (and fp (null sp-box) (front-panel-hit-test fp a b)))
+                   (tb-box (and (null sp-box) (null fp-box)
+                                (%hit-test-boxes *top-bar-hit-boxes* a b))))
               (cond
+                (sp-box
+                 (when (functionp (presentation-box-action-fn sp-box))
+                   (funcall (presentation-box-action-fn sp-box) nil eng))
+                 (%mark-all-native-dirty session))
+                (fp-box
+                 (when (functionp (presentation-box-action-fn fp-box))
+                   (funcall (presentation-box-action-fn fp-box) nil eng))
+                 (%mark-all-native-dirty session))
                 (tb-box
+                 (when fp (front-panel-close-drawers fp))
                  (when (functionp (presentation-box-action-fn tb-box))
                    (funcall (presentation-box-action-fn tb-box) nil eng))
                  (%mark-all-native-dirty session))
                 (t
+                 (when fp (front-panel-close-drawers fp))
                  (let ((surf (engine-surface-at-point eng a b)))
                    (when surf
                      ;; Click-to-raise any floating window
@@ -723,7 +964,7 @@ presentation pills into scrollback."
                                (box (native-window-hit-test nw a b))
                                (in-titlebar-p (and (surface-entry-floating-p surf)
                                                    (null box)
-                                                   (< (- (truncate b) (surface-entry-y surf)) 28))))
+                                                   (< (- (truncate b) (surface-entry-y surf)) 31))))
                           (setf (engine-focused-surface-id eng) (surface-entry-id surf))
                           (when (or (typep (native-window-app nw) 'lisp-editor-app)
                                     (typep (native-window-app nw) 'lisp-shell-app)
@@ -736,15 +977,29 @@ presentation pills into scrollback."
                                 (window-handle-click nw eng a b c)
                                 (%mark-all-native-dirty session)))))
                        (t
-                        ;; Unfocus native Listener prompt when clicking a Wayland client
-                        (when (session-listener-win session)
-                          (setf (listener-app-focused-p
-                                 (native-window-app (session-listener-win session)))
-                                nil))
-                        (setf (engine-focused-surface-id eng) (surface-entry-id surf))
-                        (backend-set-input-grab (engine-backend eng) +hal-grab-none+)
-                        (backend-focus-surface (engine-backend eng) 0 (surface-entry-id surf))
-                        (%mark-all-native-dirty session))))))))))))
+                        ;; Foreign Wayland client with unified 5px Motif SSD frame!
+                        (let* ((lx (- (truncate a) (surface-entry-x surf)))
+                               (ly (- (truncate b) (surface-entry-y surf)))
+                               (sw (surface-entry-width surf)))
+                          ;; Unfocus native Listener prompt when clicking a Wayland client
+                          (when (session-listener-win session)
+                            (setf (listener-app-focused-p
+                                   (native-window-app (session-listener-win session)))
+                                  nil))
+                          (setf (engine-focused-surface-id eng) (surface-entry-id surf))
+                          (cond
+                            ((and (< ly 31) (>= lx (- sw 30)))
+                             (invoke-command 'close-window surf))
+                            ((and (< ly 31) (>= lx (- sw 54)))
+                             (invoke-command 'toggle-floating surf))
+                            ((and (< ly 31) (< lx 30))
+                             (invoke-command 'inspect-anything surf))
+                            ((and (< ly 31) (surface-entry-floating-p surf))
+                             (%begin-window-drag session surf :move a b))
+                            (t
+                             (backend-set-input-grab (engine-backend eng) +hal-grab-none+)
+                             (backend-focus-surface (engine-backend eng) 0 (surface-entry-id surf))
+                             (%mark-all-native-dirty session)))))))))))))))
       (:key
        (when (= d +hal-key-pressed+)
          (let* ((foc (find (engine-focused-surface-id eng)
@@ -846,15 +1101,28 @@ presentation pills into scrollback."
               (%mark-all-native-dirty session))))))))
 
 (defun session-sync-workspace (session &key force)
-  "Re-render only dirty native Lisp windows and the slim 28px top bar."
+  "Re-render only dirty Motif surfaces: cached backdrop, optional top strip, bottom Front Panel,
+unified foreign Wayland SSD frames, and native Lisp windows."
   (%poll-workers session)
   (let* ((eng (session-engine session))
          (changed nil)
-         (active-n (length (engine-list-all-active-surfaces eng))))
-    (when (/= active-n (session-last-surface-count session))
-      (setf (session-last-surface-count session) active-n)
+         (active-n (length (engine-list-all-active-surfaces eng)))
+         (tgen (theme-generation))
+         (foc-id (engine-focused-surface-id eng))
+         (hl-id (engine-highlighted-surface-id eng)))
+    (when (or (/= active-n (session-last-surface-count session))
+              (/= tgen (%session-last-theme-gen session))
+              (/= foc-id (%session-last-focused-id session))
+              (/= hl-id (%session-last-hl-id session)))
+      (setf (session-last-surface-count session) active-n
+            (%session-last-theme-gen session) tgen
+            (%session-last-focused-id session) foc-id
+            (%session-last-hl-id session) hl-id)
       (%mark-all-native-dirty session))
-    (when (or force (session-top-bar-dirty-p session))
+    (when (%sync-backdrop session :force force)
+      (setf changed t))
+    (when (and (/= (engine-top-bar-texture eng) +hal-handle-null+)
+               (or force (session-top-bar-dirty-p session)))
       (render-top-status-bar
        (session-top-bar-canvas session) eng
        :display-name (session-display-name session)
@@ -866,6 +1134,10 @@ presentation pills into scrollback."
                                 (canvas-sap tc) (* (canvas-width tc) 4)))
       (setf (session-top-bar-dirty-p session) nil
             changed t))
+    (when (%sync-front-panel session :force force)
+      (setf changed t))
+    (when (%sync-foreign-ssd-frames session :force force)
+      (setf changed t))
     (dolist (nw (session-native-windows session))
       (when (and (surface-entry-active-p (window-entry nw))
                  (eq (surface-entry-activity (window-entry nw))
@@ -979,7 +1251,13 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
                                          :workspace-mode :workspace
                                          :running-p t)))
     (setf *active-session* session)
-    (setf (engine-window-gap engine) (float (setting-value :window-gap) 1.0f0))
+    ;; Enable unified 5px Motif SSD frame insets for foreign Wayland surfaces!
+    (setf (engine-foreign-inset-x engine) 6
+          (engine-foreign-inset-top engine) 31
+          (engine-foreign-inset-bottom engine) 6
+          (engine-window-gap engine) (float (setting-value :window-gap) 1.0f0)
+          *ui-font-use-mono-p* (eq (setting-value :ui-font-mode) :mono))
+    (set-active-theme (setting-value :active-theme))
     (register-setting-observer
      :window-gap
      (lambda (name new-val)
@@ -994,6 +1272,34 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
        (when (eq *active-session* session)
          (engine-set-layout-mode engine new-val)
          (%mark-all-native-dirty session))))
+    (register-setting-observer
+     :active-theme
+     (lambda (name new-val)
+       (declare (ignore name))
+       (when (eq *active-session* session)
+         (let ((th (set-active-theme new-val)))
+           (setf (setting-value :backdrop-pattern :by :theme) (theme-backdrop-pattern th))
+           (%mark-all-native-dirty session)))))
+    (register-setting-observer
+     :backdrop-pattern
+     (lambda (name new-val)
+       (declare (ignore name))
+       (when (eq *active-session* session)
+         (setf (theme-backdrop-pattern (active-theme)) new-val)
+         (%mark-all-native-dirty session))))
+    (register-setting-observer
+     :chrome-mode
+     (lambda (name new-val)
+       (declare (ignore name new-val))
+       (when (eq *active-session* session)
+         (%sync-chrome-mode session))))
+    (register-setting-observer
+     :ui-font-mode
+     (lambda (name new-val)
+       (declare (ignore name))
+       (when (eq *active-session* session)
+         (setf *ui-font-use-mono-p* (eq new-val :mono))
+         (%mark-all-native-dirty session))))
     (setf *fault-observer*
           (lambda (hook cond)
             (declare (ignore hook cond))
@@ -1003,23 +1309,17 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
             (%handle-session-input session kind a b c d e)))
     (backend-set-emergency-chord backend #x05 111)
     (backend-start backend)
-    (setf (session-display-name session) (backend-display-name backend))
+    (setf (session-display-name session) (backend-display-name backend)
+          (session-front-panel session) (make-front-panel-state :display-name (session-display-name session)))
     (backend-wait-events backend 500)
     (engine-tick engine)
 
-    ;; Slim 28px top Genera status & Activity bar
-    (let* ((out-w (engine-output-width engine))
-           (bar-h 28)
-           (bar-canvas (make-rgba-canvas out-w bar-h))
-           (bar-tex (backend-create-texture backend out-w bar-h)))
-      (setf (session-top-bar-canvas session) bar-canvas
-            (session-top-bar-tex session) bar-tex
-            (engine-top-bar-texture engine) bar-tex)
-      (let ((r (engine-top-bar-rect engine)))
-        (setf (aref r 0) 0.0f0
-              (aref r 1) 0.0f0
-              (aref r 2) (float out-w 1.0f0)
-              (aref r 3) (float bar-h 1.0f0))))
+    ;; Allocate optional slim 24px Motif top strip (hidden by default in pure :FRONT-PANEL mode!)
+    (%resize-top-bar session (engine-output-width engine))
+    ;; Initialize procedural BGRA backdrop & bottom CDE Front Panel before first window layout!
+    (%sync-backdrop session :force t)
+    (%sync-front-panel session :force t)
+    (%sync-chrome-mode session)
 
     (engine-set-layout-mode engine initial-layout)
 
@@ -1067,6 +1367,26 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
                                               (session-top-bar-tex session))))
     (when (session-top-bar-canvas session)
       (destroy-rgba-canvas (session-top-bar-canvas session)))
+    (when (/= (%session-backdrop-tex session) +hal-handle-null+)
+      (ignore-errors (backend-destroy-texture (session-backend session)
+                                              (%session-backdrop-tex session))))
+    (when (%session-backdrop-canvas session)
+      (destroy-rgba-canvas (%session-backdrop-canvas session)))
+    (when (/= (%session-front-panel-tex session) +hal-handle-null+)
+      (ignore-errors (backend-destroy-texture (session-backend session)
+                                              (%session-front-panel-tex session))))
+    (when (%session-front-panel-canvas session)
+      (destroy-rgba-canvas (%session-front-panel-canvas session)))
+    (when (/= (%session-subpanel-tex session) +hal-handle-null+)
+      (ignore-errors (backend-destroy-texture (session-backend session)
+                                              (%session-subpanel-tex session))))
+    (when (%session-subpanel-canvas session)
+      (destroy-rgba-canvas (%session-subpanel-canvas session)))
+    (when (session-engine session)
+      (dolist (s (engine-list-all-active-surfaces (session-engine session)))
+        (when (surface-entry-chrome-canvas s)
+          (ignore-errors (destroy-rgba-canvas (surface-entry-chrome-canvas s)))
+          (setf (surface-entry-chrome-canvas s) nil))))
     (when (/= (session-overlay-tex session) +hal-handle-null+)
       (ignore-errors (backend-destroy-texture (session-backend session)
                                               (session-overlay-tex session))))
