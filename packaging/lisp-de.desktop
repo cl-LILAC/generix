@@ -1,6 +1,6 @@
 [Desktop Entry]
-Name=lisp-de
-Comment=Symbolics-inspired dynamic Common Lisp desktop environment (SBCL + wlroots)
-Exec=/home/swatson/Repos/lisp-de/scripts/lisp-de-session.sh
+Name=Generix (LILAC)
+Comment=Symbolics Genera x Motif/CDE dynamic Common Lisp desktop environment (SBCL + wlroots)
+Exec=/home/swatson/Repos/lilac/generix/scripts/lisp-de-session.sh
 Type=Application
-DesktopNames=lisp-de
+DesktopNames=generix;lisp-de

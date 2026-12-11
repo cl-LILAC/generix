@@ -1,6 +1,8 @@
-# lisp-de
+# Generix (`lisp-de`)
 
-A Symbolics Genera-inspired, deeply dynamic desktop environment built from the ground up in Common Lisp (SBCL on amd64), targeting Linux via Wayland (`wlroots`) first—with a strict Hardware Abstraction Layer (HAL) designed so the upper desktop stack can eventually ride on top of a custom Lisp kernel.
+> Part of the **[LILAC](https://github.com/cl-LILAC)** (*Lisp-Integrated Linux Architecture & Core*) project alongside [lilac-init](https://github.com/cl-LILAC/lilac-init) and [lilac-os](https://github.com/cl-LILAC/lilac-os). Runs 100% standalone on any Linux desktop today.
+
+A Symbolics Genera × Motif/CDE-inspired, deeply dynamic desktop environment built from the ground up in Common Lisp (SBCL on amd64), targeting Linux via Wayland (`wlroots`) first—with a strict Hardware Abstraction Layer (HAL) designed so the upper desktop stack can eventually ride on top of a custom Lisp kernel.
 
 ## Core Vision
 
