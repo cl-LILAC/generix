@@ -15,4 +15,5 @@ if [[ ! -f build/libhal_wlroots.so || ! -f build/libgenerix_font.so || ! -f buil
     make wlroots font pty
 fi
 
+# Note: WAYLAND_DISPLAY is exported to systemd/D-Bus by generix once the Wayland socket opens.
 exec sbcl --noinform --load scripts/run-standalone.lisp 2>&1 | tee /tmp/generix-session.log

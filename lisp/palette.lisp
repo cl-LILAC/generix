@@ -5,11 +5,112 @@
 ;;; ---------------------------------------------------------------------------
 
 (defstruct palette-item
-  (kind :cmd :type symbol) ;; :cmd | :app | :win | :buf | :file | :proto | :setting | :keymap
+  (kind :cmd :type symbol) ;; :cmd | :app | :desk | :win | :buf | :file | :proto | :setting | :keymap
   (label "" :type simple-string)
   (detail "" :type simple-string)
   (object nil)
   (action-fn nil))
+
+(defstruct (desktop-app-entry (:conc-name desktop-app-))
+  (name "" :type simple-string)
+  (exec "" :type simple-string)
+  (comment "" :type simple-string)
+  (terminal-p nil :type boolean)
+  (path "" :type simple-string))
+
+(defvar *desktop-app-cache* nil)
+(defvar *desktop-app-scanned-p* nil)
+
+(defun %strip-desktop-field-codes (exec-str)
+  "Strip XDG Desktop Entry %f/%F/%u/%U/%i/%c/%k field codes from EXEC-STR."
+  (let ((out (make-string-output-stream))
+        (len (length exec-str))
+        (i 0))
+    (loop while (< i len) do
+      (let ((ch (char exec-str i)))
+        (if (and (char= ch #\%) (< (1+ i) len))
+            (let ((nx (char exec-str (1+ i))))
+              (if (char= nx #\%)
+                  (progn (write-char #\% out) (incf i 2))
+                  (incf i 2)))
+            (progn (write-char ch out) (incf i)))))
+    (string-trim '(#\Space #\Tab) (get-output-stream-string out))))
+
+(defun %parse-desktop-file (path)
+  "Parse a freedesktop .desktop file into a DESKTOP-APP-ENTRY, or NIL if hidden/non-app."
+  (ignore-errors
+    (with-open-file (in path :direction :input :external-format :utf-8)
+      (let ((in-entry nil)
+            (type-ok nil)
+            (hidden nil)
+            (name nil)
+            (exec nil)
+            (comment "")
+            (term nil))
+        (loop for line = (read-line in nil nil) while line do
+          (let ((trimmed (string-trim '(#\Space #\Tab #\Return) line)))
+            (cond
+              ((or (zerop (length trimmed)) (char= (char trimmed 0) #\#)) nil)
+              ((char= (char trimmed 0) #\[)
+               (if (string= trimmed "[Desktop Entry]")
+                   (setf in-entry t)
+                   (when in-entry (return))))
+              (in-entry
+               (let ((eq-pos (position #\= trimmed)))
+                 (when eq-pos
+                   (let ((k (subseq trimmed 0 eq-pos))
+                         (v (subseq trimmed (1+ eq-pos))))
+                     (cond
+                       ((string= k "Type") (setf type-ok (string= v "Application")))
+                       ((or (string= k "NoDisplay") (string= k "Hidden"))
+                        (when (string-equal v "true") (setf hidden t)))
+                       ((and (string= k "Name") (null name)) (setf name v))
+                       ((and (string= k "Exec") (null exec)) (setf exec (%strip-desktop-field-codes v)))
+                       ((and (string= k "Comment") (zerop (length comment))) (setf comment v))
+                       ((string= k "Terminal") (setf term (string-equal v "true")))))))))))
+        (when (and type-ok (not hidden) name exec (> (length name) 0) (> (length exec) 0))
+          (make-desktop-app-entry :name name :exec exec :comment comment
+                                  :terminal-p term :path (namestring path)))))))
+
+(defun refresh-desktop-apps ()
+  "Scan system and user XDG application directories for launchable .desktop apps."
+  (let ((dirs (list #P"/usr/share/applications/"
+                    #P"/usr/local/share/applications/"
+                    (merge-pathnames ".local/share/applications/" (user-homedir-pathname))))
+        (seen (make-hash-table :test #'equalp))
+        (entries '()))
+    (dolist (dir dirs)
+      (dolist (p (ignore-errors (directory (merge-pathnames "*.desktop" dir))))
+        (let ((ent (%parse-desktop-file p)))
+          (when (and ent (not (gethash (desktop-app-name ent) seen)))
+            (setf (gethash (desktop-app-name ent) seen) t)
+            (push ent entries)))))
+    (setf *desktop-app-cache* (sort entries #'string-lessp :key #'desktop-app-name)
+          *desktop-app-scanned-p* t)
+    *desktop-app-cache*))
+
+(defun list-desktop-apps ()
+  (unless *desktop-app-scanned-p*
+    (refresh-desktop-apps))
+  *desktop-app-cache*)
+
+(defun launch-desktop-app (entry &optional display-name)
+  "Launch a DESKTOP-APP-ENTRY asynchronously with Generix's Wayland display environment."
+  (let* ((cmd (desktop-app-exec entry))
+         (shell-cmd (if (desktop-app-terminal-p entry)
+                        (format nil "alacritty -e /bin/sh -c ~S" cmd)
+                        cmd))
+         (env-args (append (when (and (stringp display-name) (> (length display-name) 0))
+                             (list (format nil "WAYLAND_DISPLAY=~A" display-name)))
+                           (list "XDG_SESSION_TYPE=wayland"
+                                 "XDG_CURRENT_DESKTOP=generix"
+                                 "MOZ_ENABLE_WAYLAND=1"
+                                 "QT_QPA_PLATFORM=wayland"
+                                 "WINIT_UNIX_BACKEND=wayland"
+                                 "/bin/sh" "-c" shell-cmd))))
+    (ignore-errors
+      (sb-ext:run-program "/usr/bin/env" env-args :wait nil :output nil :error nil))
+    entry))
 
 (defun %fuzzy-score (query text)
   "Return an integer score if QUERY matches TEXT (prefix > substring > subsequence), or NIL."
@@ -75,6 +176,7 @@
          (prefix (when (> (length raw) 0) (char raw 0)))
          (filter-kinds (case prefix
                          (#\> '(:cmd :app))
+                         (#\! '(:desk))
                          (#\@ '(:file))
                          (#\# '(:win :buf))
                          (#\? '(:proto :setting :keymap))
@@ -126,6 +228,19 @@
                                 (wm-settings (invoke-command 'open-settings nil))
                                 (document-examiner (invoke-command 'launch-docs-window nil))
                                 (otherwise (launch-application aname engine)))))
+                items))))
+    ;; 2b) Installed Linux XDG .desktop Applications
+    (let ((disp (ignore-errors (backend-display-name (engine-backend engine)))))
+      (dolist (dapp (list-desktop-apps))
+        (let ((da dapp))
+          (push (make-palette-item
+                 :kind :desk
+                 :label (desktop-app-name da)
+                 :detail (if (> (length (desktop-app-comment da)) 0)
+                             (desktop-app-comment da)
+                             (desktop-app-exec da))
+                 :object da
+                 :action-fn (lambda () (launch-desktop-app da disp)))
                 items))))
     ;; 3) Active Windows across all Activities
     (dolist (surf (engine-list-all-active-surfaces engine))
@@ -222,6 +337,7 @@
   (case kind
     (:cmd     (values "[CMD]"    #xE0AF68FF))
     (:app     (values "[APP]"    #xBB9AF7FF))
+    (:desk    (values "[DESK]"   #xF7768EFF))
     (:win     (values "[WIN]"    #x7DCFFFFF))
     (:buf     (values "[BUF]"    #x7AA2F7FF))
     (:file    (values "[FILE]"   #x9ECE6AFF))
@@ -294,7 +410,7 @@
     (pane-header pane "Command & File Palette"
                  :badge (format nil "~D MATCH" n))
     ;; Search input sunken well
-    (pane-input-box pane "M-x / >cmd @file #win ?doc: " (palette-query app)
+    (pane-input-box pane "M-x / !app >cmd @file #win ?doc: " (palette-query app)
                     :focused-p t)
     ;; Filtered candidates list inside sunken Motif well
     (let* ((cx (pane-ctx-content-x pane))
@@ -342,7 +458,7 @@
     (let ((fy (- (+ (pane-ctx-content-y pane) (pane-ctx-content-h pane)) 20)))
       (canvas-draw-groove c (+ (pane-ctx-content-x pane) 2) fy (- (pane-ctx-content-w pane) 4)
                           :orientation :horizontal :hi-rgba (bevel-ramp-hi cr) :lo-rgba (bevel-ramp-lo cr))
-      (canvas-draw-text c "Enter: run | Up/Down/C-n/C-p: move | Esc: close | > cmd  @ file  # win  ? docs"
+      (canvas-draw-text c "Enter: run | Up/Down/C-n/C-p: move | Esc: close | ! app  > cmd  @ file  # win  ? docs"
                         (+ (pane-ctx-content-x pane) 6) (+ fy 4) (bevel-ramp-fg cr) :font :ui-small))))
 
 (define-application command-palette

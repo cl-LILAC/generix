@@ -52,6 +52,17 @@
    (drag-orig-y        :initform 0 :accessor %session-drag-orig-y)
    (drag-orig-w        :initform 0 :accessor %session-drag-orig-w)
    (drag-orig-h        :initform 0 :accessor %session-drag-orig-h)
+   (pending-drag-surf  :initform nil :accessor %session-pending-drag-surf)
+   (pending-drag-px    :initform 0.0f0 :accessor %session-pending-drag-px)
+   (pending-drag-py    :initform 0.0f0 :accessor %session-pending-drag-py)
+   ;; Native Lisp window key repeat (zero GC when idle)
+   (repeat-active-p    :initform nil :accessor %session-repeat-active-p)
+   (repeat-kc          :initform 0 :accessor %session-repeat-kc)
+   (repeat-ks          :initform 0 :accessor %session-repeat-ks)
+   (repeat-mods        :initform 0 :accessor %session-repeat-mods)
+   (repeat-next-ts     :initform 0 :accessor %session-repeat-next-ts)
+   ;; Cached cursor shape to avoid redundant control messages
+   (last-cursor-shape  :initform -1 :accessor %session-last-cursor-shape)
    ;; Thread-safe main-loop REPL eval mailbox
    (eval-lock          :initform (sb-thread:make-mutex :name "generix-eval-lock") :reader %session-eval-lock)
    (eval-cond          :initform (sb-thread:make-waitqueue :name "generix-eval-cond") :reader %session-eval-cond)
@@ -113,12 +124,51 @@
       (%session-inspect *active-session* win 'desktop-window)
       (if (eq (surface-entry-kind win) :foreign)
           (progn
+            (setf (%session-repeat-active-p *active-session*) nil)
             (backend-set-input-grab (engine-backend eng) +hal-grab-none+)
             (backend-focus-surface (session-backend *active-session*) 0 (surface-entry-id win)))
-          (when (typep (surface-entry-peer win) 'native-lisp-window)
-            (setf (native-window-dirty-p (surface-entry-peer win)) t)))
+          (progn
+            (backend-focus-surface (session-backend *active-session*) 0 +hal-handle-null+)
+            (when (typep (surface-entry-peer win) 'native-lisp-window)
+              (setf (native-window-dirty-p (surface-entry-peer win)) t))))
       (%mark-all-native-dirty *active-session*)))
   win)
+
+(define-command toggle-fullscreen ((win desktop-window))
+    (:keybinding "Super-f")
+  "Toggle true edge-to-edge fullscreen on WIN (or the currently focused window)."
+  (when *active-session*
+    (let* ((eng (session-engine *active-session*))
+           (sid (if (typep win 'surface-entry)
+                    (surface-entry-id win)
+                    (engine-focused-surface-id eng))))
+      (when (/= sid +hal-handle-null+)
+        (prog1 (engine-toggle-fullscreen eng sid)
+          (%mark-all-native-dirty *active-session*))))))
+
+(define-command volume-up ()
+    (:keybinding "XF86AudioRaiseVolume")
+  "Raise PipeWire default audio sink volume by 5%."
+  (multiple-value-bind (pct muted) (audio-adjust-volume 5)
+    (when (and *active-session* (session-front-panel *active-session*))
+      (setf (front-panel-dirty-p (session-front-panel *active-session*)) t))
+    (values pct muted)))
+
+(define-command volume-down ()
+    (:keybinding "XF86AudioLowerVolume")
+  "Lower PipeWire default audio sink volume by 5%."
+  (multiple-value-bind (pct muted) (audio-adjust-volume -5)
+    (when (and *active-session* (session-front-panel *active-session*))
+      (setf (front-panel-dirty-p (session-front-panel *active-session*)) t))
+    (values pct muted)))
+
+(define-command volume-mute ()
+    (:keybinding "XF86AudioMute")
+  "Toggle mute on the PipeWire default audio sink."
+  (multiple-value-bind (pct muted) (audio-toggle-mute)
+    (when (and *active-session* (session-front-panel *active-session*))
+      (setf (front-panel-dirty-p (session-front-panel *active-session*)) t))
+    (values pct muted)))
 
 (define-command close-window ((win desktop-window))
     (:keybinding "Super-q")
@@ -564,7 +614,11 @@ presentation pills into scrollback."
     (#x40 #x6A   focus-next-window nil)
     (#x40 #x6B   focus-prev-window nil)
     (#x40 #x6D   switch-layout-mode :toggle-monocle)
+    (#x40 #x66   toggle-fullscreen nil)
     (#x40 #x71   close-window nil)
+    (#x00 #x1008FF13 volume-up nil)
+    (#x00 #x1008FF11 volume-down nil)
+    (#x00 #x1008FF12 volume-mute nil)
     (#x40 #x31   switch-activity :dev)
     (#x40 #x32   switch-activity :web)
     (#x40 #x33   switch-activity :kernel)
@@ -660,7 +714,7 @@ and any open pop-up subpanel drawer."
     (when fp
       (let* ((out-w (max 640 (engine-output-width eng)))
              (out-h (max 240 (engine-output-height eng)))
-             (fp-w (min 1140 (max 620 (- out-w 24))))
+             (fp-w (min 1256 (max 620 (- out-w 24))))
              (fp-h 94)
              (fp-x (max 4 (truncate (- out-w fp-w) 2)))
              (fp-y (max 4 (- out-h fp-h 4)))
@@ -756,14 +810,66 @@ and any open pop-up subpanel drawer."
     (when changed (engine-mark-dirty eng))
     changed))
 
+(defun %set-cursor-shape-cached (session shape)
+  (when (/= shape (%session-last-cursor-shape session))
+    (setf (%session-last-cursor-shape session) shape)
+    (backend-set-cursor-shape (session-backend session) 0 shape)))
+
+(defun %modifier-keysym-p (ks)
+  (or (= ks #xFFE1) (= ks #xFFE2) (= ks #xFFE3) (= ks #xFFE4)
+      (= ks #xFFE9) (= ks #xFFEA) (= ks #xFFEB) (= ks #xFFEC)
+      (= ks #xFFE5) (= ks #xFE03)))
+
+(defun %disarm-key-repeat (session)
+  (setf (%session-repeat-active-p session) nil))
+
+(defun %arm-key-repeat (session kc ks mods)
+  (unless (%modifier-keysym-p ks)
+    (let ((delay-ticks (truncate (* 450 internal-time-units-per-second) 1000)))
+      (setf (%session-repeat-active-p session) t
+            (%session-repeat-kc session) kc
+            (%session-repeat-ks session) ks
+            (%session-repeat-mods session) mods
+            (%session-repeat-next-ts session) (+ (get-internal-real-time) delay-ticks)))))
+
+(defun %tick-key-repeat (session)
+  "Fire held native-window key repeats at ~30 Hz without consing when idle."
+  (when (%session-repeat-active-p session)
+    (let ((now (get-internal-real-time)))
+      (when (>= now (%session-repeat-next-ts session))
+        (let* ((eng (session-engine session))
+               (foc (find (engine-focused-surface-id eng)
+                          (engine-list-active-surfaces eng)
+                          :key #'surface-entry-id))
+               (foc-nw (and foc (eq (surface-entry-kind foc) :native)
+                            (typep (surface-entry-peer foc) 'native-lisp-window)
+                            (surface-entry-peer foc))))
+          (if foc-nw
+              (let ((interval (max 1 (truncate (* 33 internal-time-units-per-second) 1000))))
+                (setf (%session-repeat-next-ts session) (+ now interval))
+                (let ((*active-session* session))
+                  (when (window-handle-key foc-nw eng
+                                           (%session-repeat-kc session)
+                                           (%session-repeat-ks session)
+                                           (%session-repeat-mods session)
+                                           +hal-key-pressed+)
+                    (%mark-all-native-dirty session))))
+              (%disarm-key-repeat session)))))))
+
 (defun %update-mouse-doc-for-point (session sx sy)
-  "Update the Front Panel's live Genera Mouse-Documentation Strip from pointer coordinates."
+  "Update the Front Panel's live Genera Mouse-Documentation Strip and pointer cursor shape."
   (let ((fp (session-front-panel session))
-        (eng (session-engine session)))
+        (eng (session-engine session))
+        (hud (session-hud session)))
     (when fp
       (let* ((sp-box (front-panel-subpanel-hit-test fp sx sy))
              (fp-box (unless sp-box (front-panel-hit-test fp sx sy)))
              (tb-box (unless (or sp-box fp-box) (%hit-test-boxes *top-bar-hit-boxes* sx sy))))
+        (cond
+          ((and hud (hud-probe-mode-p hud))
+           (%set-cursor-shape-cached session +hal-cursor-probe+))
+          ((or sp-box fp-box tb-box)
+           (%set-cursor-shape-cached session +hal-cursor-pointer+)))
         (cond
           (sp-box
            (front-panel-set-mouse-doc fp (format nil "#<SUBPANEL ~A>" (presentation-box-label sp-box))
@@ -786,14 +892,26 @@ and any open pop-up subpanel drawer."
           (t
            (let ((surf (engine-surface-at-point eng sx sy)))
              (if (null surf)
-                 (front-panel-set-mouse-doc fp (format nil "#<BACKDROP ~S>" (theme-backdrop-pattern (active-theme)))
-                                            "Desktop Backdrop" "Open Palette (Super+p)" "Settings (Super+,)" nil)
+                 (progn
+                   (unless (and hud (hud-probe-mode-p hud))
+                     (%set-cursor-shape-cached session +hal-cursor-default+))
+                   (front-panel-set-mouse-doc fp (format nil "#<BACKDROP ~S>" (theme-backdrop-pattern (active-theme)))
+                                              "Desktop Backdrop" "Open Palette (Super+p)" "Settings (Super+,)" nil))
                  (let* ((nw (and (eq (surface-entry-kind surf) :native)
                                  (typep (surface-entry-peer surf) 'native-lisp-window)
                                  (surface-entry-peer surf)))
                         (box (when nw (native-window-hit-test nw sx sy)))
                         (lx (- (truncate sx) (surface-entry-x surf)))
                         (ly (- (truncate sy) (surface-entry-y surf))))
+                   (unless (and hud (hud-probe-mode-p hud))
+                     (%set-cursor-shape-cached
+                      session
+                      (cond
+                        ((and box (eq (presentation-box-object box) :code-viewport)) +hal-cursor-text+)
+                        (box +hal-cursor-pointer+)
+                        ((and nw (< ly 31)) +hal-cursor-pointer+)
+                        ((and (eq (surface-entry-kind surf) :foreign) (< ly 31)) +hal-cursor-pointer+)
+                        (t +hal-cursor-default+))))
                    (cond
                      ((and box (eq (presentation-box-object box) :code-viewport))
                       (front-panel-set-mouse-doc fp (format nil "#<EDITOR ~S>" (surface-entry-title surf))
@@ -803,7 +921,7 @@ and any open pop-up subpanel drawer."
                         (front-panel-set-mouse-doc fp ol l m r (presentation-box-object box))))
                      ((< ly 30)
                       (front-panel-set-mouse-doc fp (format nil "#<TITLEBAR ~S>" (surface-entry-title surf))
-                                                 "Focus / Drag if Floating" "Toggle Float" "Inspect Window" surf))
+                                                 "Focus / Drag to Float & Move" "Toggle Float" "Inspect Window" surf))
                      ((or (< lx 6) (< ly 6)
                           (> lx (- (surface-entry-width surf) 7))
                           (> ly (- (surface-entry-height surf) 7)))
@@ -834,13 +952,16 @@ and any open pop-up subpanel drawer."
           (%session-drag-orig-w session) (surface-entry-width surf)
           (%session-drag-orig-h session) (surface-entry-height surf))
     (backend-set-input-grab (engine-backend eng) +hal-grab-pointer+)
+    (%set-cursor-shape-cached session +hal-cursor-resize+)
     (%mark-all-native-dirty session)))
 
 (defun %end-window-drag (session)
+  (setf (%session-pending-drag-surf session) nil)
   (when (%session-drag-mode session)
     (setf (%session-drag-mode session) nil
           (%session-drag-surface-id session) +hal-handle-null+)
     (backend-set-input-grab (engine-backend (session-engine session)) +hal-grab-none+)
+    (%set-cursor-shape-cached session +hal-cursor-default+)
     (%mark-all-native-dirty session)))
 
 (defun %handle-workspace-input (session kind a b c d &optional (mods 0))
@@ -853,8 +974,33 @@ and any open pop-up subpanel drawer."
        (%sync-backdrop session :force t)
        (%sync-front-panel session :force t)
        (%mark-all-native-dirty session))
+      (:surface-request
+       ;; a=sid, b=req-kind, c=flags, d=edges
+       (let ((surf (find a (engine-list-all-active-surfaces eng) :key #'surface-entry-id)))
+         (when surf
+           (cond
+             ((= b +hal-req-fullscreen+)
+              (engine-set-fullscreen eng a (/= c 0))
+              (%mark-all-native-dirty session))
+             ((= b +hal-req-maximize+)
+              (invoke-command 'switch-layout-mode :toggle-monocle))
+             ((= b +hal-req-move+)
+              (%begin-window-drag session surf :move (engine-pointer-x eng) (engine-pointer-y eng)))
+             ((= b +hal-req-resize+)
+              (%begin-window-drag session surf :resize (engine-pointer-x eng) (engine-pointer-y eng)))))))
       (:pointer-motion
        (cond
+         ;; Pending tiled-titlebar drag: trigger auto-float move once pointer moves > 5px
+         ((and (null (%session-drag-mode session))
+               (%session-pending-drag-surf session)
+               (> (+ (abs (- a (%session-pending-drag-px session)))
+                     (abs (- b (%session-pending-drag-py session))))
+                  5.0f0))
+          (let ((ps (%session-pending-drag-surf session))
+                (px (%session-pending-drag-px session))
+                (py (%session-pending-drag-py session)))
+            (setf (%session-pending-drag-surf session) nil)
+            (%begin-window-drag session ps :move px py)))
          ;; Active interactive floating move/resize drag
          ((%session-drag-mode session)
           (let* ((sid (%session-drag-surface-id session))
@@ -912,8 +1058,8 @@ and any open pop-up subpanel drawer."
       (:pointer-button
        (let ((super-p (logtest mods #x40)))
          (cond
-           ;; Release finishes any active move/resize drag
-           ((and (= d 0) (%session-drag-mode session))
+           ;; Release finishes any active or pending move/resize drag
+           ((= d 0)
             (%end-window-drag session))
            ;; Super + Left-button press -> interactive move (auto-floats if tiled)
            ((and (= d 1) (= c 272) super-p)
@@ -962,62 +1108,87 @@ and any open pop-up subpanel drawer."
                              (typep (surface-entry-peer surf) 'native-lisp-window))
                         (let* ((nw (surface-entry-peer surf))
                                (box (native-window-hit-test nw a b))
-                               (in-titlebar-p (and (surface-entry-floating-p surf)
-                                                   (null box)
+                               (on-titlebar-p (and (null box)
+                                                   (/= (engine-fullscreen-surface-id eng) (surface-entry-id surf))
                                                    (< (- (truncate b) (surface-entry-y surf)) 31))))
                           (setf (engine-focused-surface-id eng) (surface-entry-id surf))
+                          (backend-focus-surface (engine-backend eng) 0 +hal-handle-null+)
                           (when (or (typep (native-window-app nw) 'lisp-editor-app)
                                     (typep (native-window-app nw) 'lisp-shell-app)
                                     (typep (native-window-app nw) 'command-palette-app)
                                     (typep (native-window-app nw) 'wm-settings-app))
                             (backend-set-input-grab (engine-backend eng) +hal-grab-keyboard+))
-                          (if in-titlebar-p
-                              (%begin-window-drag session surf :move a b)
-                              (progn
-                                (window-handle-click nw eng a b c)
-                                (%mark-all-native-dirty session)))))
+                          (cond
+                            ((and on-titlebar-p (surface-entry-floating-p surf))
+                             (%begin-window-drag session surf :move a b))
+                            (on-titlebar-p
+                             (setf (%session-pending-drag-surf session) surf
+                                   (%session-pending-drag-px session) (float a 1.0f0)
+                                   (%session-pending-drag-py session) (float b 1.0f0))
+                             (%mark-all-native-dirty session))
+                            (t
+                             (window-handle-click nw eng a b c)
+                             (%mark-all-native-dirty session)))))
                        (t
                         ;; Foreign Wayland client with unified 5px Motif SSD frame!
                         (let* ((lx (- (truncate a) (surface-entry-x surf)))
                                (ly (- (truncate b) (surface-entry-y surf)))
-                               (sw (surface-entry-width surf)))
+                               (sw (surface-entry-width surf))
+                               (fs-p (= (engine-fullscreen-surface-id eng) (surface-entry-id surf))))
                           ;; Unfocus native Listener prompt when clicking a Wayland client
+                          (%disarm-key-repeat session)
                           (when (session-listener-win session)
                             (setf (listener-app-focused-p
                                    (native-window-app (session-listener-win session)))
                                   nil))
                           (setf (engine-focused-surface-id eng) (surface-entry-id surf))
                           (cond
-                            ((and (< ly 31) (>= lx (- sw 30)))
+                            ((and (not fs-p) (< ly 31) (>= lx (- sw 30)))
                              (invoke-command 'close-window surf))
-                            ((and (< ly 31) (>= lx (- sw 54)))
+                            ((and (not fs-p) (< ly 31) (>= lx (- sw 54)))
                              (invoke-command 'toggle-floating surf))
-                            ((and (< ly 31) (< lx 30))
+                            ((and (not fs-p) (< ly 31) (< lx 30))
                              (invoke-command 'inspect-anything surf))
-                            ((and (< ly 31) (surface-entry-floating-p surf))
+                            ((and (not fs-p) (< ly 31) (surface-entry-floating-p surf))
                              (%begin-window-drag session surf :move a b))
+                            ((and (not fs-p) (< ly 31))
+                             (setf (%session-pending-drag-surf session) surf
+                                   (%session-pending-drag-px session) (float a 1.0f0)
+                                   (%session-pending-drag-py session) (float b 1.0f0))
+                             (backend-set-input-grab (engine-backend eng) +hal-grab-none+)
+                             (backend-focus-surface (engine-backend eng) 0 (surface-entry-id surf))
+                             (%mark-all-native-dirty session))
                             (t
                              (backend-set-input-grab (engine-backend eng) +hal-grab-none+)
                              (backend-focus-surface (engine-backend eng) 0 (surface-entry-id surf))
                              (%mark-all-native-dirty session)))))))))))))))
       (:key
-       (when (= d +hal-key-pressed+)
-         (let* ((foc (find (engine-focused-surface-id eng)
-                           (engine-list-active-surfaces eng)
-                           :key #'surface-entry-id))
-                (foc-nw (and foc (eq (surface-entry-kind foc) :native)
-                             (typep (surface-entry-peer foc) 'native-lisp-window)
-                             (surface-entry-peer foc)))
-                (capturing-p (and foc-nw
-                                  (typep (native-window-app foc-nw) 'wm-settings-app)
-                                  (settings-capturing-p (native-window-app foc-nw)))))
-           (if capturing-p
-               ;; Press-to-rebind capture intercepts ALL chords (including Super+...) before *global-keymap*!
-               (when (window-handle-key foc-nw eng a b c d)
-                 (%mark-all-native-dirty session))
-               (or (%handle-global-chord session b c)
-                   (when (and foc-nw (window-handle-key foc-nw eng a b c d))
-                     (%mark-all-native-dirty session))))))))))
+       (cond
+         ((= d +hal-key-released+)
+          (when (and (%session-repeat-active-p session)
+                     (= b (%session-repeat-ks session)))
+            (%disarm-key-repeat session)))
+         ((= d +hal-key-pressed+)
+          (let* ((foc (find (engine-focused-surface-id eng)
+                            (engine-list-active-surfaces eng)
+                            :key #'surface-entry-id))
+                 (foc-nw (and foc (eq (surface-entry-kind foc) :native)
+                              (typep (surface-entry-peer foc) 'native-lisp-window)
+                              (surface-entry-peer foc)))
+                 (capturing-p (and foc-nw
+                                   (typep (native-window-app foc-nw) 'wm-settings-app)
+                                   (settings-capturing-p (native-window-app foc-nw)))))
+            (if capturing-p
+                ;; Press-to-rebind capture intercepts ALL chords (including Super+...) before *global-keymap*!
+                (when (window-handle-key foc-nw eng a b c d)
+                  (%mark-all-native-dirty session))
+                (or (progn
+                      (let ((handled (%handle-global-chord session b c)))
+                        (when handled (%disarm-key-repeat session))
+                        handled))
+                    (when (and foc-nw (window-handle-key foc-nw eng a b c d))
+                      (%arm-key-repeat session a b c)
+                      (%mark-all-native-dirty session)))))))))))
 
 (defun %handle-session-input (session kind a b c d &optional (e 0))
   (if (eq (session-workspace-mode session) :workspace)
@@ -1439,11 +1610,13 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
         (sb-thread:condition-broadcast (%session-eval-cond session))))))
 
 (defun session-step (session &key (timeout-ms 16))
-  "Pump one idle-aware desktop cycle: drain REPL mailbox, wait for HAL events,
-and commit to Tier 0 ONLY when scene or native pane state actually changed."
+  "Pump one idle-aware desktop cycle: drain REPL mailbox, tick native key repeat,
+wait for HAL events, and commit to Tier 0 ONLY when scene or native pane state actually changed."
   (%session-drain-eval-queue session)
-  (backend-wait-events (session-backend session) timeout-ms)
+  (backend-wait-events (session-backend session)
+                       (if (%session-repeat-active-p session) (min timeout-ms 16) timeout-ms))
   (%session-drain-eval-queue session)
+  (%tick-key-repeat session)
   (let* ((eng (session-engine session))
          (gc-b (engine-tick eng :force-commit nil)))
     (when (session-sync-hud session)
@@ -1516,6 +1689,19 @@ and commit to Tier 0 ONLY when scene or native pane state actually changed."
                (session-step session :timeout-ms 16))))
       (destroy-desktop-session session))))
 
+(defun %export-dbus-wayland-env (display-name)
+  "Propagate WAYLAND_DISPLAY and XDG_CURRENT_DESKTOP to systemd/D-Bus for portals & browsers."
+  (when (and (stringp display-name) (> (length display-name) 0))
+    (ignore-errors
+      (sb-ext:run-program
+       "/usr/bin/env"
+       (list (format nil "WAYLAND_DISPLAY=~A" display-name)
+             "XDG_CURRENT_DESKTOP=generix"
+             "XDG_SESSION_TYPE=wayland"
+             "dbus-update-activation-environment" "--systemd"
+             "WAYLAND_DISPLAY" "XDG_CURRENT_DESKTOP" "XDG_SESSION_TYPE")
+       :wait nil :output nil :error nil))))
+
 (defun run-standalone-session (&key (repl-port 4005) (spawn-terminal-p t))
   "Launch generix directly on bare DRM/KMS (Milestone 2 unified workspace).
 Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for safety."
@@ -1525,6 +1711,7 @@ Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for saf
     (unwind-protect
          (progn
            (ignore-errors (load-user-config))
+           (%export-dbus-wayland-env (session-display-name session))
            (let ((repl-kind (session-start-repl-server session :port repl-port)))
              (format t "~%=== generix standalone DRM/KMS workspace running ===~%")
              (format t "  Output: ~Dx~D  WAYLAND_DISPLAY=~A~%"

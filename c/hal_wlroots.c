@@ -27,6 +27,7 @@
 #include <wlr/render/wlr_texture.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_cursor.h>
+#include <wlr/types/wlr_cursor_shape_v1.h>
 #include <wlr/types/wlr_data_device.h>
 #include <wlr/types/wlr_input_device.h>
 #include <wlr/types/wlr_keyboard.h>
@@ -122,6 +123,7 @@ typedef enum ctrl_kind {
     CTRL_INJECT_POINTER_BUTTON,
     CTRL_INJECT_KEY,
     CTRL_CLIPBOARD_SET,
+    CTRL_CURSOR_SHAPE,
     CTRL_STOP
 } ctrl_kind_t;
 
@@ -164,6 +166,8 @@ struct hal_surface_slot {
     struct wl_listener       set_app_id;
     struct wl_listener       request_maximize;
     struct wl_listener       request_fullscreen;
+    struct wl_listener       request_move;
+    struct wl_listener       request_resize;
 };
 
 struct hal_texture_slot {
@@ -260,6 +264,8 @@ struct hal_ctx {
     struct wlr_seat             *seat;
     struct wlr_cursor           *cursor;
     struct wlr_xcursor_manager  *cursor_mgr;
+    struct wlr_cursor_shape_manager_v1 *cursor_shape_mgr;
+    bool                         pointer_on_foreign;
 
     /* Unified painter's-order scene tree: bg_rect < layer_windows (tiled, floating, native & foreign) */
     struct wlr_scene_rect       *bg_rect;
@@ -275,6 +281,8 @@ struct hal_ctx {
     struct wl_listener           cursor_button;
     struct wl_listener           cursor_axis;
     struct wl_listener           request_set_selection;
+    struct wl_listener           request_set_cursor;
+    struct wl_listener           request_set_cursor_shape;
     struct wl_event_source      *ctrl_source;
     struct wl_event_source      *headless_timer;
 
@@ -849,12 +857,27 @@ static void on_surface_set_app_id(struct wl_listener *listener, void *data) {
     emit_surface_meta(slot);
 }
 
+static void emit_surface_request(struct hal_surface_slot *slot,
+                                 uint32_t req_kind, uint32_t flags, uint32_t edges) {
+    hal_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = HAL_EV_SURFACE_REQUEST;
+    ev.flags = flags;
+    ev.time_ns = monotonic_ns();
+    ev.target = slot->handle;
+    ev.u.surface_request.request_kind = req_kind;
+    ev.u.surface_request.edges = edges;
+    ring_push_event(slot->ctx, &ev);
+}
+
 static void on_surface_req_maximize(struct wl_listener *listener, void *data) {
     (void)data;
     struct hal_surface_slot *slot = wl_container_of(listener, slot, request_maximize);
     if (slot->toplevel->base->initialized) {
         wlr_xdg_surface_schedule_configure(slot->toplevel->base);
     }
+    emit_surface_request(slot, HAL_REQ_MAXIMIZE,
+                         slot->toplevel->requested.maximized ? 1u : 0u, 0u);
 }
 
 static void on_surface_req_fullscreen(struct wl_listener *listener, void *data) {
@@ -863,6 +886,20 @@ static void on_surface_req_fullscreen(struct wl_listener *listener, void *data) 
     if (slot->toplevel->base->initialized) {
         wlr_xdg_surface_schedule_configure(slot->toplevel->base);
     }
+    emit_surface_request(slot, HAL_REQ_FULLSCREEN,
+                         slot->toplevel->requested.fullscreen ? 1u : 0u, 0u);
+}
+
+static void on_surface_req_move(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct hal_surface_slot *slot = wl_container_of(listener, slot, request_move);
+    emit_surface_request(slot, HAL_REQ_MOVE, 0u, 0u);
+}
+
+static void on_surface_req_resize(struct wl_listener *listener, void *data) {
+    struct wlr_xdg_toplevel_resize_event *rev = data;
+    struct hal_surface_slot *slot = wl_container_of(listener, slot, request_resize);
+    emit_surface_request(slot, HAL_REQ_RESIZE, 0u, rev ? rev->edges : 0u);
 }
 
 static void on_surface_destroy(struct wl_listener *listener, void *data) {
@@ -876,6 +913,8 @@ static void on_surface_destroy(struct wl_listener *listener, void *data) {
     wl_list_remove(&slot->set_app_id.link);
     wl_list_remove(&slot->request_maximize.link);
     wl_list_remove(&slot->request_fullscreen.link);
+    wl_list_remove(&slot->request_move.link);
+    wl_list_remove(&slot->request_resize.link);
     slot->mapped = false;
     slot->in_use = false;
     slot->toplevel = NULL;
@@ -926,6 +965,10 @@ static void on_new_xdg_toplevel(struct wl_listener *listener, void *data) {
     wl_signal_add(&toplevel->events.request_maximize, &slot->request_maximize);
     slot->request_fullscreen.notify = on_surface_req_fullscreen;
     wl_signal_add(&toplevel->events.request_fullscreen, &slot->request_fullscreen);
+    slot->request_move.notify = on_surface_req_move;
+    wl_signal_add(&toplevel->events.request_move, &slot->request_move);
+    slot->request_resize.notify = on_surface_req_resize;
+    wl_signal_add(&toplevel->events.request_resize, &slot->request_resize);
 }
 
 /* --------------------------------------------------------------------------
@@ -1102,10 +1145,40 @@ static void emit_pointer_motion(hal_ctx_t *ctx, float dx, float dy, float abs_x,
     ring_push_event(ctx, &ev);
 }
 
+static const char *hal_cursor_shape_to_xcursor(uint32_t shape) {
+    switch (shape) {
+    case HAL_CURSOR_POINTER: return "pointer";
+    case HAL_CURSOR_TEXT:    return "text";
+    case HAL_CURSOR_PROBE:   return "crosshair";
+    case HAL_CURSOR_RESIZE:  return "grabbing";
+    case HAL_CURSOR_DEFAULT:
+    default:                 return "default";
+    }
+}
+
+static void on_request_set_cursor(struct wl_listener *listener, void *data) {
+    hal_ctx_t *ctx = wl_container_of(listener, ctx, request_set_cursor);
+    struct wlr_seat_pointer_request_set_cursor_event *ev = data;
+    if (ctx->seat->pointer_state.focused_client == ev->seat_client) {
+        wlr_cursor_set_surface(ctx->cursor, ev->surface, ev->hotspot_x, ev->hotspot_y);
+    }
+}
+
+static void on_request_set_cursor_shape(struct wl_listener *listener, void *data) {
+    hal_ctx_t *ctx = wl_container_of(listener, ctx, request_set_cursor_shape);
+    struct wlr_cursor_shape_manager_v1_request_set_shape_event *ev = data;
+    if (ev->device_type == WLR_CURSOR_SHAPE_MANAGER_V1_DEVICE_TYPE_POINTER &&
+        ctx->seat->pointer_state.focused_client == ev->seat_client) {
+        const char *name = wlr_cursor_shape_v1_name(ev->shape);
+        wlr_cursor_set_xcursor(ctx->cursor, ctx->cursor_mgr, name ? name : "default");
+    }
+}
+
 static void forward_pointer_to_surfaces(hal_ctx_t *ctx, uint32_t time_msec) {
     uint32_t grab = atomic_load_explicit(&ctx->input_grab_flags, memory_order_relaxed);
     if (grab & HAL_GRAB_POINTER) {
         wlr_seat_pointer_clear_focus(ctx->seat);
+        ctx->pointer_on_foreign = false;
         return;
     }
     /* Unified painter's-order hit-test: topmost node (foreign or native) wins! */
@@ -1116,11 +1189,16 @@ static void forward_pointer_to_surfaces(hal_ctx_t *ctx, uint32_t time_msec) {
         struct wlr_scene_buffer *sbuf = wlr_scene_buffer_from_node(node);
         struct wlr_scene_surface *ssurf = wlr_scene_surface_try_from_buffer(sbuf);
         if (ssurf && ssurf->surface) {
+            ctx->pointer_on_foreign = true;
             wlr_seat_pointer_notify_enter(ctx->seat, ssurf->surface, sx, sy);
             wlr_seat_pointer_notify_motion(ctx->seat, time_msec, sx, sy);
             wlr_seat_pointer_notify_frame(ctx->seat);
             return;
         }
+    }
+    if (ctx->pointer_on_foreign) {
+        ctx->pointer_on_foreign = false;
+        wlr_cursor_set_xcursor(ctx->cursor, ctx->cursor_mgr, "default");
     }
     wlr_seat_pointer_clear_focus(ctx->seat);
 }
@@ -1253,14 +1331,23 @@ static int on_ctrl_readable(int fd, uint32_t mask, void *data) {
         case CTRL_SURFACE_CONFIGURE: {
             struct hal_surface_slot *slot = find_surface(ctx, msg.handle);
             if (slot && slot->toplevel && slot->toplevel->base->initialized) {
+                bool activated = (msg.c & 1u) != 0u;
+                bool fullscreen = (msg.c & 2u) != 0u;
+                bool maximized = (msg.c & 4u) != 0u;
                 wlr_xdg_toplevel_set_size(slot->toplevel, (int32_t)msg.a, (int32_t)msg.b);
+                wlr_xdg_toplevel_set_fullscreen(slot->toplevel, fullscreen);
+                wlr_xdg_toplevel_set_maximized(slot->toplevel, maximized);
                 wlr_xdg_toplevel_set_tiled(slot->toplevel,
-                    WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT);
-                wlr_xdg_toplevel_set_activated(slot->toplevel, (msg.c & 1u) != 0u);
+                    fullscreen ? 0u : (WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT));
+                wlr_xdg_toplevel_set_activated(slot->toplevel, activated);
             }
             break;
         }
         case CTRL_SURFACE_FOCUS: {
+            if (msg.handle == HAL_HANDLE_NULL) {
+                wlr_seat_keyboard_notify_clear_focus(ctx->seat);
+                break;
+            }
             struct hal_surface_slot *slot = find_surface(ctx, msg.handle);
             if (slot && slot->toplevel && slot->mapped) {
                 wlr_xdg_toplevel_set_activated(slot->toplevel, true);
@@ -1339,6 +1426,12 @@ static int on_ctrl_readable(int fd, uint32_t mask, void *data) {
         }
         case CTRL_CLIPBOARD_SET:
             set_selection_from_lisp_on_wlr_thread(ctx);
+            break;
+        case CTRL_CURSOR_SHAPE:
+            if (!ctx->pointer_on_foreign && ctx->cursor && ctx->cursor_mgr) {
+                wlr_cursor_set_xcursor(ctx->cursor, ctx->cursor_mgr,
+                                       hal_cursor_shape_to_xcursor(msg.a));
+            }
             break;
         case CTRL_STOP:
             wl_display_terminate(ctx->wl_display);
@@ -1599,10 +1692,15 @@ static void *wlr_thread_main(void *arg) {
     ctx->seat = wlr_seat_create(ctx->wl_display, "seat0");
     ctx->request_set_selection.notify = on_request_set_selection;
     wl_signal_add(&ctx->seat->events.request_set_selection, &ctx->request_set_selection);
+    ctx->request_set_cursor.notify = on_request_set_cursor;
+    wl_signal_add(&ctx->seat->events.request_set_cursor, &ctx->request_set_cursor);
     ctx->cursor = wlr_cursor_create();
     wlr_cursor_attach_output_layout(ctx->cursor, ctx->output_layout);
     ctx->cursor_mgr = wlr_xcursor_manager_create(NULL, 24);
     wlr_cursor_set_xcursor(ctx->cursor, ctx->cursor_mgr, "default");
+    ctx->cursor_shape_mgr = wlr_cursor_shape_manager_v1_create(ctx->wl_display, 1);
+    ctx->request_set_cursor_shape.notify = on_request_set_cursor_shape;
+    wl_signal_add(&ctx->cursor_shape_mgr->events.request_set_shape, &ctx->request_set_cursor_shape);
 
     ctx->cursor_motion.notify = on_cursor_motion;
     wl_signal_add(&ctx->cursor->events.motion, &ctx->cursor_motion);
@@ -1648,6 +1746,8 @@ static void *wlr_thread_main(void *arg) {
     if (ctx->ctrl_source) wl_event_source_remove(ctx->ctrl_source);
 
     wl_list_remove(&ctx->request_set_selection.link);
+    wl_list_remove(&ctx->request_set_cursor.link);
+    wl_list_remove(&ctx->request_set_cursor_shape.link);
     wl_list_remove(&ctx->new_output.link);
     wl_list_remove(&ctx->new_xdg_toplevel.link);
     wl_list_remove(&ctx->new_xdg_popup.link);
@@ -1882,7 +1982,10 @@ void hal_surface_close(hal_ctx_t *ctx, hal_handle_t surface_id) {
 }
 
 void hal_cursor_set_shape(hal_ctx_t *ctx, hal_handle_t seat_id, uint32_t shape) {
-    (void)ctx; (void)seat_id; (void)shape;
+    (void)seat_id;
+    if (!ctx) return;
+    ctrl_msg_t msg = { .kind = CTRL_CURSOR_SHAPE, .a = shape };
+    push_ctrl(ctx, msg);
 }
 
 hal_handle_t hal_texture_create(hal_ctx_t *ctx, uint32_t width, uint32_t height, uint32_t format) {

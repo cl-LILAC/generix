@@ -139,8 +139,10 @@ open(sys.argv[2], 'wb').write(png)"
                        (= (engine-top-bar-texture engine) +hal-handle-null+)
                        (/= (engine-front-panel-texture engine) +hal-handle-null+)
                        (/= (engine-backdrop-texture engine) +hal-handle-null+)))
-           (check "All 4 built-in Front Panel hardware instruments registered"
-                  (= (length (list-panel-instruments)) 4))
+           (check "Core built-in Front Panel hardware instruments registered"
+                  (and (>= (length (list-panel-instruments)) 4)
+                       (every #'find-panel-instrument
+                              '(:gc-scope :worker-leds :hook-breaker :clock-display))))
 
            ;; Open Lisp Editor (Master) + Lisp Shell (Right stack)
            (send-key session #x65 #x40) ;; Super+e

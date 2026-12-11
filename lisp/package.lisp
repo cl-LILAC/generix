@@ -92,6 +92,10 @@
    #:move-window-to-activity
    #:promote-master
    #:toggle-floating
+   #:toggle-fullscreen
+   #:volume-up
+   #:volume-down
+   #:volume-mute
    #:raise-window
    #:focus-next-window
    #:focus-prev-window
@@ -153,6 +157,16 @@
    #:+hal-key-released+
    #:+hal-key-pressed+
    #:+hal-key-repeat+
+   #:+hal-req-move+
+   #:+hal-req-resize+
+   #:+hal-req-maximize+
+   #:+hal-req-fullscreen+
+   #:+hal-req-close+
+   #:+hal-cursor-default+
+   #:+hal-cursor-pointer+
+   #:+hal-cursor-text+
+   #:+hal-cursor-probe+
+   #:+hal-cursor-resize+
    #:+hal-op-clear+
    #:+hal-op-push-clip+
    #:+hal-op-pop-clip+
@@ -187,6 +201,7 @@
    #:backend-fbuf-off-ops
    #:backend-clipboard-set
    #:backend-clipboard-get
+   #:backend-set-cursor-shape
    ;; C11 HAL adapter
    #:c-hal-backend
    #:load-hal-library
@@ -228,6 +243,8 @@
    #:event-surface-meta-title-len
    #:event-surface-meta-app-id-off
    #:event-surface-meta-app-id-len
+   #:event-surface-request-kind
+   #:event-surface-request-edges
    #:ring-decode-utf8
    #:frame-buffer-op-count
    #:frame-buffer-emit-clear
@@ -301,6 +318,9 @@
    #:engine-promote-to-master
    #:engine-set-floating
    #:engine-toggle-floating
+   #:engine-fullscreen-surface-id
+   #:engine-set-fullscreen
+   #:engine-toggle-fullscreen
    #:engine-raise-window
    #:engine-move-floating
    #:engine-resize-floating
@@ -687,7 +707,16 @@
    #:palette-results
    #:palette-selected-index
    #:palette-refresh-candidates
-   #:palette-execute-selected))
+   #:palette-execute-selected
+   #:desktop-app-entry
+   #:desktop-app-name
+   #:desktop-app-exec
+   #:desktop-app-comment
+   #:desktop-app-terminal-p
+   #:desktop-app-path
+   #:list-desktop-apps
+   #:refresh-desktop-apps
+   #:launch-desktop-app))
 
 (defpackage #:generix.settings
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
@@ -738,7 +767,10 @@
    #:front-panel-hit-test
    #:front-panel-subpanel-hit-test
    #:render-motif-front-panel
-   #:render-front-panel-subpanel))
+   #:render-front-panel-subpanel
+   #:audio-get-state
+   #:audio-adjust-volume
+   #:audio-toggle-mute))
 
 (defpackage #:generix.session
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
@@ -784,6 +816,10 @@
    #:move-window-to-activity
    #:promote-master
    #:toggle-floating
+   #:toggle-fullscreen
+   #:volume-up
+   #:volume-down
+   #:volume-mute
    #:raise-window
    #:focus-next-window
    #:focus-prev-window

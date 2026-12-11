@@ -70,6 +70,7 @@
   (foreign-inset-bottom 0 :type fixnum)
   (highlighted-surface-id 0 :type (unsigned-byte 64))
   (focused-surface-id 0 :type (unsigned-byte 64))
+  (fullscreen-surface-id 0 :type (unsigned-byte 64))
   (layout-mode :tiled :type symbol)      ;; :tiled | :master-stack | :monocle
   (window-gap 12.0f0 :type single-float)
   (pointer-x 0.0f0 :type single-float)
@@ -81,7 +82,8 @@
 ;;; ---------------------------------------------------------------------------
 
 (declaim (inline %entry-visible-p %entry-tiled-visible-p %entry-floating-visible-p
-                 %work-bounds %emit-backdrop %emit-window-chrome %emit-one-window %emit-bars))
+                 %work-bounds %emit-backdrop %emit-window-chrome %emit-one-window %emit-bars
+                 %emit-fullscreen-if-active))
 
 (defun %entry-visible-p (engine entry)
   (declare (type tier1-engine engine)
@@ -213,6 +215,33 @@
         (frame-buffer-emit-textured-quad fbuf-sap off-ops sp-tex
                                          (aref r 0) (aref r 1) (aref r 2) (aref r 3))))))
 
+(defun %emit-fullscreen-if-active (engine fbuf-sap off-ops)
+  "If a surface on the active Activity is fullscreen, emit ONLY it edge-to-edge (0 B GC) and return T."
+  (declare (type tier1-engine engine)
+           (type sb-sys:system-area-pointer fbuf-sap)
+           (type (unsigned-byte 32) off-ops)
+           (optimize (speed 3) (safety 1)))
+  (let ((fs-id (engine-fullscreen-surface-id engine)))
+    (when (/= fs-id +hal-handle-null+)
+      (let ((n (engine-surface-count engine))
+            (surfaces (engine-surfaces engine)))
+        (declare (type fixnum n))
+        (dotimes (i n)
+          (let ((entry (the surface-entry (svref surfaces i))))
+            (when (and (%entry-visible-p engine entry)
+                       (= (surface-entry-id entry) fs-id))
+              (let ((ow (float (engine-output-width engine) 1.0f0))
+                    (oh (float (engine-output-height engine) 1.0f0)))
+                (frame-buffer-emit-clear fbuf-sap off-ops #x000000FF)
+                (if (eq (surface-entry-kind entry) :foreign)
+                    (frame-buffer-emit-foreign-surface fbuf-sap off-ops fs-id 0.0f0 0.0f0 ow oh)
+                    (when (/= (surface-entry-texture-id entry) +hal-handle-null+)
+                      (frame-buffer-emit-textured-quad fbuf-sap off-ops
+                                                       (surface-entry-texture-id entry)
+                                                       0.0f0 0.0f0 ow oh))))
+              (return-from %emit-fullscreen-if-active t))))))
+    nil))
+
 (defun %emit-visible-windows (engine fbuf-sap off-ops rects)
   "Emit tiled windows in painter's order (chrome then window content) with zero GC consing."
   (declare (type tier1-engine engine)
@@ -302,6 +331,8 @@ cleanly in true painter's order."
          (active-n 0)
          (surfaces (engine-surfaces engine)))
     (declare (type fixnum n active-n))
+    (when (%emit-fullscreen-if-active engine fbuf-sap off-ops)
+      (return-from default-tiled-layout t))
     (dotimes (i n)
       (when (%entry-tiled-visible-p engine (the surface-entry (svref surfaces i)))
         (incf active-n)))
@@ -340,6 +371,8 @@ cleanly in true painter's order."
          (active-n 0)
          (surfaces (engine-surfaces engine)))
     (declare (type fixnum n active-n))
+    (when (%emit-fullscreen-if-active engine fbuf-sap off-ops)
+      (return-from master-stack-layout t))
     (dotimes (i n)
       (when (%entry-tiled-visible-p engine (the surface-entry (svref surfaces i)))
         (incf active-n)))
@@ -391,6 +424,8 @@ cleanly in true painter's order."
          (foc-id (engine-focused-surface-id engine))
          (chosen nil))
     (declare (type fixnum n))
+    (when (%emit-fullscreen-if-active engine fbuf-sap off-ops)
+      (return-from monocle-layout t))
     (dotimes (i n)
       (let ((entry (the surface-entry (svref surfaces i))))
         (when (%entry-tiled-visible-p engine entry)
@@ -461,8 +496,14 @@ Checks floating windows in descending Z-order first, then tiled windows."
         (act (engine-active-activity engine))
         (monocle-p (eq (engine-layout-mode engine) :monocle))
         (foc-id (engine-focused-surface-id engine))
+        (fs-id (engine-fullscreen-surface-id engine))
         (best-float nil)
         (best-z most-negative-fixnum))
+    ;; 0) Fullscreen surface covers entire output
+    (when (/= fs-id +hal-handle-null+)
+      (let ((fse (%find-surface-entry engine fs-id)))
+        (when (and fse (eq (surface-entry-activity fse) act))
+          (return-from engine-surface-at-point fse))))
     ;; 1) Topmost floating window covering (ix, iy)
     (loop for i below (engine-surface-count engine)
           for entry = (svref (engine-surfaces engine) i)
@@ -584,7 +625,19 @@ Checks floating windows in descending Z-order first, then tiled windows."
               (fh (max 140 (surface-entry-float-height entry)))
               (fx (surface-entry-float-x entry))
               (fy (max (+ work-y 4) (surface-entry-float-y entry))))
-          (apply-geom entry fx fy fw fh))))))
+          (apply-geom entry fx fy fw fh)))
+      ;; Fullscreen window overrides to full edge-to-edge output geometry with fullscreen state flag
+      (let ((fs-id (engine-fullscreen-surface-id engine)))
+        (when (/= fs-id +hal-handle-null+)
+          (let ((fse (%find-surface-entry engine fs-id)))
+            (when (and fse (eq (surface-entry-activity fse) (engine-active-activity engine)))
+              (setf (surface-entry-x fse) 0
+                    (surface-entry-y fse) 0
+                    (surface-entry-width fse) out-w
+                    (surface-entry-height fse) out-h
+                    (surface-entry-chrome-dirty-p fse) t)
+              (when (eq (surface-entry-kind fse) :foreign)
+                (backend-configure-surface backend fs-id out-w out-h 3)))))))))
 
 (defun engine-register-native-window (engine title &key (app-id "generix")
                                                         (activity (engine-active-activity engine))
@@ -639,8 +692,38 @@ Checks floating windows in descending Z-order first, then tiled windows."
                 (if rem (surface-entry-id (first rem)) +hal-handle-null+))))
       (when (= (engine-highlighted-surface-id engine) sid)
         (setf (engine-highlighted-surface-id engine) +hal-handle-null+))
+      (when (= (engine-fullscreen-surface-id engine) sid)
+        (setf (engine-fullscreen-surface-id engine) +hal-handle-null+))
       (engine-reconfigure-surfaces engine)
       t)))
+
+(defun engine-set-fullscreen (engine sid fullscreen-p)
+  "Enter or exit true edge-to-edge fullscreen for SID."
+  (let* ((old-id (engine-fullscreen-surface-id engine))
+         (target (and fullscreen-p (%find-surface-entry engine sid))))
+    (setf (engine-fullscreen-surface-id engine)
+          (if target sid +hal-handle-null+))
+    (when (and (/= old-id +hal-handle-null+) (/= old-id (engine-fullscreen-surface-id engine)))
+      (let ((old (%find-surface-entry engine old-id)))
+        (when (and old (eq (surface-entry-kind old) :foreign))
+          (backend-configure-surface (engine-backend engine) old-id
+                                     (max 32 (- (surface-entry-width old) (* 2 (engine-foreign-inset-x engine))))
+                                     (max 32 (- (surface-entry-height old)
+                                                (engine-foreign-inset-top engine)
+                                                (engine-foreign-inset-bottom engine)))
+                                     1))))
+    (when target
+      (setf (engine-focused-surface-id engine) sid))
+    (engine-reconfigure-surfaces engine)
+    (/= (engine-fullscreen-surface-id engine) +hal-handle-null+)))
+
+(defun engine-toggle-fullscreen (engine &optional sid)
+  "Toggle edge-to-edge fullscreen on SID (or currently focused surface)."
+  (let ((target-id (or sid (engine-focused-surface-id engine))))
+    (if (= (engine-fullscreen-surface-id engine) target-id)
+        (engine-set-fullscreen engine target-id nil)
+        (when (/= target-id +hal-handle-null+)
+          (engine-set-fullscreen engine target-id t)))))
 
 (defun engine-set-layout-mode (engine mode)
   "Hot-swap ENGINE's active layout hook among :TILED, :MASTER-STACK, and :MONOCLE.
@@ -895,6 +978,15 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
       ((= kind +hal-ev-surface-unmap+)
        (sb-vm:without-arena
          (engine-unregister-window engine (event-target ev-sap))))
+      ((= kind +hal-ev-surface-request+)
+       (let ((sid (event-target ev-sap))
+             (req (event-surface-request-kind ev-sap))
+             (fl  (event-flags ev-sap))
+             (edg (event-surface-request-edges ev-sap))
+             (cb  (engine-input-callback engine)))
+         (when (functionp cb)
+           (sb-vm:without-arena
+             (funcall cb :surface-request sid req fl edg)))))
       ((= kind +hal-ev-pointer-motion+)
        (let ((ax (event-pointer-abs-x ev-sap))
              (ay (event-pointer-abs-y ev-sap)))

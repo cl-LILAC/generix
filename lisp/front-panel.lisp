@@ -266,6 +266,96 @@
     (invoke-command 'switch-layout-mode :cycle)))
 
 ;;; ---------------------------------------------------------------------------
+;;; 3b. PipeWire Audio Controller & Front Panel Volume Instrument
+;;; ---------------------------------------------------------------------------
+
+(defvar *audio-cached-pct* 50)
+(defvar *audio-cached-muted* nil)
+(defvar *audio-last-poll-ts* 0)
+
+(defun %parse-wpctl-volume (line)
+  "Parse output like 'Volume: 0.65 [MUTED]' into (VALUES PCT MUTED-P)."
+  (let* ((muted (not (null (search "MUTED" line))))
+         (colon (position #\: line))
+         (rest (if colon (string-trim '(#\Space #\Tab) (subseq line (1+ colon))) ""))
+         (sp (position #\Space rest))
+         (num-str (if sp (subseq rest 0 sp) rest))
+         (val (ignore-errors (read-from-string num-str))))
+    (values (if (numberp val)
+                (max 0 (min 150 (round (* val 100))))
+                *audio-cached-pct*)
+            muted)))
+
+(defun audio-get-state (&key force)
+  "Return (VALUES VOLUME-PCT MUTED-P) from PipeWire via wpctl (cached 2s to preserve 0 B GC)."
+  (let ((now (get-internal-real-time))
+        (ttl (* 2 internal-time-units-per-second)))
+    (when (or force (zerop *audio-last-poll-ts*) (>= (- now *audio-last-poll-ts*) ttl))
+      (setf *audio-last-poll-ts* now)
+      (ignore-errors
+        (let* ((out (with-output-to-string (s)
+                      (sb-ext:run-program "/usr/bin/wpctl"
+                                          '("get-volume" "@DEFAULT_AUDIO_SINK@")
+                                          :wait t :output s :error nil))))
+          (when (> (length out) 0)
+            (multiple-value-bind (pct muted) (%parse-wpctl-volume out)
+              (setf *audio-cached-pct* pct
+                    *audio-cached-muted* muted)))))))
+  (values *audio-cached-pct* *audio-cached-muted*))
+
+(defun audio-adjust-volume (delta-pct)
+  "Adjust default PipeWire audio sink volume by DELTA-PCT (e.g. +5 or -5)."
+  (let ((arg (if (>= delta-pct 0)
+                 (format nil "~D%+" delta-pct)
+                 (format nil "~D%-" (- delta-pct)))))
+    (ignore-errors
+      (sb-ext:run-program "/usr/bin/wpctl"
+                          (list "set-volume" "-l" "1.0" "@DEFAULT_AUDIO_SINK@" arg)
+                          :wait t :output nil :error nil)))
+  (audio-get-state :force t))
+
+(defun audio-toggle-mute ()
+  "Toggle mute on the default PipeWire audio sink."
+  (ignore-errors
+    (sb-ext:run-program "/usr/bin/wpctl"
+                        '("set-mute" "@DEFAULT_AUDIO_SINK@" "toggle")
+                        :wait t :output nil :error nil))
+  (audio-get-state :force t))
+
+(define-panel-instrument :volume-meter
+  :width 86
+  :documentation "Live PipeWire audio sink level meter & click-to-mute control."
+  :render-fn
+  (lambda (inst c x y w h engine fp th)
+    (declare (ignore inst engine fp))
+    (multiple-value-bind (pct muted) (audio-get-state)
+      (let* ((cr (theme-chrome-ramp th))
+             (ar (theme-active-ramp th))
+             (bar-x (+ x 6))
+             (bar-y (+ y 24))
+             (bar-w (- w 12))
+             (bar-h 14)
+             (fill-w (truncate (* (min 100 pct) (- bar-w 2)) 100)))
+        (canvas-fill-bevel-rect c x y w h (bevel-ramp-sel cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                :bevel 2 :sunken-p t)
+        (canvas-draw-text c "AUDIO" (+ x 6) (+ y 4) (bevel-ramp-fg cr) :font :mono-small)
+        (canvas-fill-rect c bar-x bar-y bar-w bar-h #x0E1216FF)
+        (when (> fill-w 0)
+          (canvas-fill-rect c (+ bar-x 1) (+ bar-y 1) fill-w (- bar-h 2)
+                            (if muted #x6A5058FF (bevel-ramp-base ar))))
+        (canvas-stroke-rect c bar-x bar-y bar-w bar-h 1 (bevel-ramp-lo cr))
+        (let ((lbl (if muted "MUTE" (format nil "~D%" pct))))
+          (canvas-draw-text c lbl (+ x (max 6 (truncate (- w (measure-text lbl :font :mono-small)) 2)))
+                            (+ y 42)
+                            (if muted (theme-warn-fg th) (bevel-ramp-fg cr))
+                            :font :mono-small)))))
+  :click-fn
+  (lambda (inst engine fp)
+    (declare (ignore inst engine))
+    (audio-toggle-mute)
+    (setf (front-panel-dirty-p fp) t)))
+
+;;; ---------------------------------------------------------------------------
 ;;; 4. Motif / CDE Front Panel Renderer (Console + Instruments + Mouse-Doc)
 ;;; ---------------------------------------------------------------------------
 

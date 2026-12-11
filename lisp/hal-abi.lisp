@@ -36,6 +36,20 @@
 (defconstant +hal-key-pressed+  1)
 (defconstant +hal-key-repeat+   2)
 
+;; Surface client request kinds (HAL_EV_SURFACE_REQUEST)
+(defconstant +hal-req-move+       1)
+(defconstant +hal-req-resize+     2)
+(defconstant +hal-req-maximize+   3)
+(defconstant +hal-req-fullscreen+ 4)
+(defconstant +hal-req-close+      5)
+
+;; Cursor shapes (HAL_CURSOR_*)
+(defconstant +hal-cursor-default+ 0)
+(defconstant +hal-cursor-pointer+ 1)
+(defconstant +hal-cursor-text+    2)
+(defconstant +hal-cursor-probe+   3)
+(defconstant +hal-cursor-resize+  4)
+
 ;; Draw op kinds
 (defconstant +hal-op-clear+           1)
 (defconstant +hal-op-push-clip+       2)
@@ -100,7 +114,9 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
   (:generic backend-clipboard-set (backend text)
    "Publish UTF-8 TEXT onto the system Wayland clipboard (wlr_data_device).")
   (:generic backend-clipboard-get (backend)
-   "Return current UTF-8 text from the system Wayland clipboard, or NIL if empty."))
+   "Return current UTF-8 text from the system Wayland clipboard, or NIL if empty.")
+  (:generic backend-set-cursor-shape (backend seat-id shape)
+   "Set the compositor pointer cursor shape (HAL_CURSOR_*)."))
 
 ;;; ---------------------------------------------------------------------------
 ;;; SBCL Native FFI (sb-alien) to c/hal.h
@@ -184,6 +200,12 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
     sb-alien:void
   (ctx sb-sys:system-area-pointer)
   (surface-id (sb-alien:unsigned 64)))
+
+(sb-alien:define-alien-routine ("hal_cursor_set_shape" %hal-cursor-set-shape)
+    sb-alien:void
+  (ctx sb-sys:system-area-pointer)
+  (seat-id (sb-alien:unsigned 64))
+  (shape (sb-alien:unsigned 32)))
 
 (sb-alien:define-alien-routine ("hal_texture_create" %hal-texture-create)
     (sb-alien:unsigned 64)
@@ -426,6 +448,10 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
 (defun event-surface-meta-app-id-off (sap) (sb-sys:sap-ref-32 sap 32))
 (defun event-surface-meta-app-id-len (sap) (sb-sys:sap-ref-32 sap 36))
 
+;; u.surface_request at offset 24: request_kind(24), edges(28)
+(defun event-surface-request-kind (sap)  (sb-sys:sap-ref-32 sap 24))
+(defun event-surface-request-edges (sap) (sb-sys:sap-ref-32 sap 28))
+
 (defun ring-decode-utf8 (strings-sap offset len)
   "Decode a slice from the ring-backed UTF-8 string arena into a Lisp string."
   (declare (type sb-sys:system-area-pointer strings-sap)
@@ -664,6 +690,9 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
                  (setf (aref octets i) (sb-sys:sap-ref-8 sap i)))
                (sb-ext:octets-to-string octets :external-format :utf-8))))
       (sb-alien:free-alien buf))))
+
+(defmethod backend-set-cursor-shape ((backend c-hal-backend) seat-id shape)
+  (%hal-cursor-set-shape (c-hal-backend-ctx backend) seat-id shape))
 
 ;; Mock test helpers
 (defun hal-mock-inject-surface-map (backend app-id title w h)
