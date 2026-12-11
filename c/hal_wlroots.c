@@ -1700,7 +1700,14 @@ static void on_cursor_axis(struct wl_listener *listener, void *data) {
     ev.time_ns = monotonic_ns();
     ev.target = ctx->primary_seat;
     ev.u.pointer_axis.source = (uint32_t)aev->source;
-    ev.u.pointer_axis.discrete = aev->delta_discrete;
+    /* wlroots 0.20 reports delta_discrete in 120ths of a wheel detent (WLR_POINTER_AXIS_DISCRETE_STEP).
+     * Normalize to whole detents for Lisp while forwarding the raw value120 untouched to Wayland clients. */
+    int32_t steps = 0;
+    if (aev->delta_discrete != 0) {
+        steps = aev->delta_discrete / WLR_POINTER_AXIS_DISCRETE_STEP;
+        if (steps == 0) steps = (aev->delta_discrete > 0) ? 1 : -1;
+    }
+    ev.u.pointer_axis.discrete = steps;
     ev.u.pointer_axis.dx = (aev->orientation == WL_POINTER_AXIS_HORIZONTAL_SCROLL) ? (float)aev->delta : 0.0f;
     ev.u.pointer_axis.dy = (aev->orientation == WL_POINTER_AXIS_VERTICAL_SCROLL) ? (float)aev->delta : 0.0f;
     ring_push_event(ctx, &ev);

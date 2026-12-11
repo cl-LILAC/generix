@@ -594,6 +594,9 @@
    #:native-window-hit-boxes
    #:native-window-dirty-p
    #:native-window-scroll-offset
+   #:native-window-scroll-by
+   #:normalize-scroll-steps
+   #:pane-draw-scrollbar
    #:make-native-lisp-window
    #:destroy-native-lisp-window
    #:native-window-live-p

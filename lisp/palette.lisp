@@ -351,10 +351,7 @@
 
 (defmethod app-handle-scroll ((app command-palette-app) win eng dx dy discrete)
   (declare (ignore eng dx))
-  (let ((delta (cond ((/= discrete 0) discrete)
-                     ((> dy 0.0f0) 1)
-                     ((< dy 0.0f0) -1)
-                     (t 0)))
+  (let ((delta (normalize-scroll-steps dy discrete))
         (n (length (palette-results app))))
     (when (and (> n 0) (/= delta 0))
       (setf (palette-selected-index app)
@@ -617,10 +614,7 @@
 
 (defmethod app-handle-scroll ((app run-launcher-app) win eng dx dy discrete)
   (declare (ignore eng dx))
-  (let ((delta (cond ((/= discrete 0) discrete)
-                     ((> dy 0.0f0) 1)
-                     ((< dy 0.0f0) -1)
-                     (t 0)))
+  (let ((delta (normalize-scroll-steps dy discrete))
         (n (length (launcher-results app))))
     (when (and (> n 0) (/= delta 0))
       (setf (launcher-selected-index app)

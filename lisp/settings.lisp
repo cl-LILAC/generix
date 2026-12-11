@@ -131,7 +131,7 @@
     (invoke-command 'inspect-anything (presentation-box-object box))))
 
 (defmethod app-handle-key ((app wm-settings-app) win eng kc ks mods st)
-  (declare (ignore win eng kc))
+  (declare (ignore eng kc))
   (when (= st +hal-key-pressed+)
     (cond
       ;; 1) Live Press-to-Rebind Capture Mode!
@@ -146,21 +146,29 @@
          (t
           (%complete-rebind-capture app mods ks)
           t)))
-      ;; 2) Filter input on [KEYBINDS] tab
+      ;; 2) Keyboard scrolling in both [KEYBINDS] and [SETTINGS] tabs
+      ((= ks #xFF52) (native-window-scroll-by win -1) t) ;; Up
+      ((= ks #xFF54) (native-window-scroll-by win 1) t)  ;; Down
+      ((= ks #xFF55) (native-window-scroll-by win -8) t) ;; PageUp
+      ((= ks #xFF56) (native-window-scroll-by win 8) t)  ;; PageDown
+      ;; 3) Filter input on [KEYBINDS] tab
       ((eq (settings-app-tab app) :keybinds)
        (let ((ctrl-p (logtest mods #x04)))
          (cond
            ((= ks #xFF1B)
-            (setf (settings-app-filter app) "")
+            (setf (settings-app-filter app) ""
+                  (native-window-scroll-offset win) 0)
             t)
            ((= ks #xFF08)
             (let ((f (settings-app-filter app)))
               (when (> (length f) 0)
-                (setf (settings-app-filter app) (subseq f 0 (1- (length f))))))
+                (setf (settings-app-filter app) (subseq f 0 (1- (length f)))
+                      (native-window-scroll-offset win) 0)))
             t)
            ((and (>= ks #x20) (<= ks #x7E) (not ctrl-p))
             (setf (settings-app-filter app)
-                  (concatenate 'string (settings-app-filter app) (string (code-char ks))))
+                  (concatenate 'string (settings-app-filter app) (string (code-char ks)))
+                  (native-window-scroll-offset win) 0)
             t)
            (t nil))))
       (t nil))))
@@ -224,11 +232,14 @@
 
     ;; Scrollable bindings table inside Motif chrome
     (let* ((entries (%filtered-keymap-entries app))
-           (off (max 0 (native-window-scroll-offset (pane-ctx-window pane))))
-           (visible (nthcdr (min off (length entries)) entries))
+           (total (length entries))
            (row-h 25)
            (y-start (pane-ctx-cursor-y pane))
            (limit (- cy-end 28))
+           (vis-cap (max 1 (truncate (max row-h (- limit y-start)) row-h)))
+           (max-off (max 0 (- total vis-cap)))
+           (off (max 0 (min max-off (native-window-scroll-offset (pane-ctx-window pane)))))
+           (visible (nthcdr off entries))
            (sb-w 15)
            (row-w (- cw sb-w 12))
            (shown 0))
@@ -292,12 +303,9 @@
                                          (format nil "Unbound ~A (~A) from ~S" chord cmd cur-km))))
                 (incf shown)
                 (incf (pane-ctx-cursor-y pane) row-h)))))
-      (when (> (length entries) 0)
-        (canvas-draw-scrollbar c (- (+ cx0 cw) sb-w 4) y-start sb-w (max 36 (- limit y-start))
-                               (length entries) (max 1 shown) off
-                               (bevel-ramp-base cr) (bevel-ramp-hi cr)
-                               (bevel-ramp-lo cr) (bevel-ramp-sel cr)
-                               (bevel-ramp-fg cr))))))
+      (when (> total 0)
+        (pane-draw-scrollbar pane (- (+ cx0 cw) sb-w 4) y-start sb-w (max 36 (- limit y-start))
+                             total (max 1 shown) off)))))
 
 (defun %render-settings-tab (app pane)
   (let* ((settings (sort (copy-list (list-settings)) #'string<

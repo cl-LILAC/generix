@@ -164,6 +164,34 @@ open(sys.argv[2], 'wb').write(png)"
                  (check "Super+y re-tiled window cleanly"
                         (not (surface-entry-floating-p (window-entry swin))))))
 
+             ;; 3b) Interactive Motif scrollbar & wlroots value120 mousewheel scroll verification!
+             (setf (settings-app-filter sapp) ""
+                   (native-window-scroll-offset swin) 0
+                   (native-window-dirty-p swin) t)
+             (session-sync-workspace session :force t)
+             ;; Simulate wlroots 0.20 value120 wheel notch (+120) -> must scroll by 1 row, NOT +120!
+             (window-handle-scroll swin engine 0.0f0 15.0f0 120)
+             (session-sync-workspace session :force t)
+             (check "wlroots value120 wheel notch (+120) scrolled smoothly by 1 row (not +120)"
+                    (= (native-window-scroll-offset swin) 1))
+             ;; Click interactive scrollbar [SCROLL-DOWN] arrow button
+             (let ((sb-dn (find "[SCROLL-DOWN]" (native-window-hit-boxes swin)
+                                :key #'presentation-box-label :test #'string=)))
+               (check "Keybinds tab exposed clickable Motif scrollbar [SCROLL-DOWN] button"
+                      (not (null sb-dn)))
+               (when sb-dn (click-box session sb-dn))
+               (check "clicking scrollbar [SCROLL-DOWN] advanced scroll offset cleanly"
+                      (= (native-window-scroll-offset swin) 3)))
+             ;; Click interactive scrollbar [SCROLL-UP] arrow button
+             (let ((sb-up (find "[SCROLL-UP]" (native-window-hit-boxes swin)
+                                :key #'presentation-box-label :test #'string=)))
+               (when sb-up (click-box session sb-up))
+               (check "clicking scrollbar [SCROLL-UP] scrolled back cleanly"
+                      (= (native-window-scroll-offset swin) 1)))
+             (setf (native-window-scroll-offset swin) 0
+                   (native-window-dirty-p swin) t)
+             (session-sync-workspace session :force t)
+
              ;; 4) Switch to [SETTINGS] tab & test live inline controls!
              (let ((stab (find "[SETTINGS]" (native-window-hit-boxes swin)
                                :key #'presentation-box-label :test #'string=)))

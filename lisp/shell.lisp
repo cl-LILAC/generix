@@ -496,10 +496,7 @@ or real non-blocking PTY subprocess."
 
 (defmethod app-handle-scroll ((app lisp-shell-app) win eng dx dy discrete)
   (declare (ignore eng dx))
-  (let ((delta (cond ((/= discrete 0) (* discrete 3))
-                     ((> dy 0.0f0) 3)
-                     ((< dy 0.0f0) -3)
-                     (t 0))))
+  (let ((delta (* (normalize-scroll-steps dy discrete) 3)))
     (when (/= delta 0)
       ;; Scroll up increases scroll-from-bottom; scroll down returns toward live bottom
       (setf (%shell-scroll-from-bottom app)

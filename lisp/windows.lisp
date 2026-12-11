@@ -81,17 +81,34 @@
   (declare (ignore w engine dx dy discrete))
   nil)
 
+(defun normalize-scroll-steps (dy discrete)
+  "Normalize Wayland pointer-axis DY / DISCRETE (handling both raw wlroots value120
+multiples of 120 and unit detents, plus smooth touchpad deltas) into integer wheel steps."
+  (cond
+    ((/= discrete 0)
+     (if (>= (abs discrete) 60)
+         (let ((q (truncate discrete 120)))
+           (if (zerop q) (if (plusp discrete) 1 -1) q))
+         discrete))
+    ((> dy 0.0f0) 1)
+    ((< dy 0.0f0) -1)
+    (t 0)))
+
+(defun native-window-scroll-by (win delta)
+  "Adjust WIN's scroll offset by DELTA, clamped to [0, MAX-SCROLL], and mark dirty."
+  (let* ((max-s (max 0 (%native-window-max-scroll win)))
+         (cur (native-window-scroll-offset win))
+         (next (max 0 (if (> max-s 0) (min max-s (+ cur delta)) (+ cur delta)))))
+    (setf (native-window-scroll-offset win) next
+          (native-window-dirty-p win) t)
+    next))
+
 (defmethod app-handle-scroll (app win engine dx dy discrete)
   "Default scroll handler for native applications: adjusts NATIVE-WINDOW-SCROLL-OFFSET."
   (declare (ignore app engine dx))
-  (let ((delta (cond ((/= discrete 0) discrete)
-                     ((> dy 0.0f0) 1)
-                     ((< dy 0.0f0) -1)
-                     (t 0))))
-    (when (/= delta 0)
-      (setf (native-window-scroll-offset win)
-            (max 0 (+ (native-window-scroll-offset win) delta))
-            (native-window-dirty-p win) t)
+  (let ((steps (normalize-scroll-steps dy discrete)))
+    (when (/= steps 0)
+      (native-window-scroll-by win steps)
       t)))
 
 ;;; ---------------------------------------------------------------------------
@@ -106,6 +123,7 @@
    (hit-boxes     :initform nil :accessor native-window-hit-boxes)
    (hovered-box   :initform nil :accessor %native-window-hovered-box)
    (scroll-offset :initform 0 :accessor native-window-scroll-offset)
+   (max-scroll    :initform 0 :accessor %native-window-max-scroll)
    (dirty-p       :initform t :accessor native-window-dirty-p)))
 
 (defun make-native-lisp-window (engine app &key title (app-id "generix")
@@ -382,29 +400,88 @@ has NOT been closed or recycled by another window (foreign or native)."
     (%pane-record-box pane x y bw 26 :prompt 'presentation-object "[PROMPT]" action-fn)
     (incf (pane-ctx-cursor-y pane) 32)))
 
+(defun pane-draw-scrollbar (pane x y w h total visible offset)
+  "Render an interactive Motif recessed scrollbar with clickable up/down arrows and page-up/down track."
+  (let* ((win (pane-ctx-window pane))
+         (cr (theme-chrome-ramp (active-theme)))
+         (tot (max 1 total))
+         (vis (max 1 (min tot visible)))
+         (max-off (max 0 (- tot vis)))
+         (clamped-off (max 0 (min max-off offset))))
+    (setf (%native-window-max-scroll win) max-off)
+    (when (/= (native-window-scroll-offset win) clamped-off)
+      (setf (native-window-scroll-offset win) clamped-off))
+    (when (and (>= w 10) (>= h 36))
+      (canvas-draw-scrollbar (pane-ctx-canvas pane) x y w h tot vis clamped-off
+                             (bevel-ramp-base cr) (bevel-ramp-hi cr)
+                             (bevel-ramp-lo cr) (bevel-ramp-sel cr)
+                             (bevel-ramp-fg cr))
+      (let* ((btn-h (min 14 (truncate (- h 12) 2)))
+             (top-y (+ y 2))
+             (bot-y (- (+ y h) btn-h 2))
+             (track-y (+ top-y btn-h 2))
+             (track-h (max 8 (- bot-y track-y 2)))
+             (denom (max 1 max-off))
+             (thumb-h (max 14 (min track-h (truncate (* track-h vis) tot))))
+             (thumb-y (+ track-y (if (<= tot vis)
+                                     0
+                                     (truncate (* (- track-h thumb-h) clamped-off) denom))))
+             (page-step (max 1 (- vis 2))))
+        ;; Up arrow button
+        (%pane-record-box pane x y w (+ btn-h 4) :scroll-up 'presentation-object "[SCROLL-UP]"
+                          (lambda (hh e)
+                            (declare (ignore hh e))
+                            (native-window-scroll-by win -2)))
+        ;; Track above thumb -> page up
+        (when (> thumb-y track-y)
+          (%pane-record-box pane x track-y w (- thumb-y track-y)
+                            :scroll-page-up 'presentation-object "[PAGE-UP]"
+                            (lambda (hh e)
+                              (declare (ignore hh e))
+                              (native-window-scroll-by win (- page-step)))))
+        ;; Thumb itself -> informative hit-box
+        (%pane-record-box pane x thumb-y w thumb-h
+                          :scroll-thumb 'presentation-object
+                          (format nil "[SCROLL ~D-~D/~D]" (1+ clamped-off) (min tot (+ clamped-off vis)) tot)
+                          (lambda (hh e) (declare (ignore hh e)) nil))
+        ;; Track below thumb -> page down
+        (let ((below-y (+ thumb-y thumb-h))
+              (track-end (+ track-y track-h)))
+          (when (< below-y track-end)
+            (%pane-record-box pane x below-y w (- track-end below-y)
+                              :scroll-page-down 'presentation-object "[PAGE-DOWN]"
+                              (lambda (hh e)
+                                (declare (ignore hh e))
+                                (native-window-scroll-by win page-step)))))
+        ;; Down arrow button
+        (%pane-record-box pane x (- bot-y 2) w (+ btn-h 4) :scroll-down 'presentation-object "[SCROLL-DOWN]"
+                          (lambda (hh e)
+                            (declare (ignore hh e))
+                            (native-window-scroll-by win 2)))))))
+
 (defun pane-scroll-list (pane items render-item-fn &key (bottom-margin 10) (min-row-h 24))
-  "Render scrollable ITEMS inside a recessed Motif well with a proportional scrollbar."
-  (let* ((start-y (pane-ctx-cursor-y pane))
+  "Render scrollable ITEMS inside a recessed Motif well with an interactive proportional scrollbar."
+  (let* ((win (pane-ctx-window pane))
+         (start-y (pane-ctx-cursor-y pane))
          (end-y (- (+ (pane-ctx-content-y pane) (pane-ctx-content-h pane)) bottom-margin))
          (list-h (max 36 (- end-y start-y)))
          (sb-w 15)
          (sb-x (- (+ (pane-ctx-content-x pane) (pane-ctx-content-w pane)) sb-w 4))
-         (off (max 0 (native-window-scroll-offset (pane-ctx-window pane))))
          (total (length items))
+         (max-s (max 0 (%native-window-max-scroll win)))
+         (off (max 0 (min (max 0 (1- total))
+                          (if (> max-s 0)
+                              (min max-s (native-window-scroll-offset win))
+                              (native-window-scroll-offset win)))))
          (visible (nthcdr (min off total) items))
-         (shown 0)
-         (cr (theme-chrome-ramp (active-theme))))
+         (shown 0))
     (dolist (item visible)
       (when (>= (pane-ctx-cursor-y pane) (- end-y min-row-h))
         (return))
       (funcall render-item-fn pane item)
       (incf shown))
     (when (and (> total 0) (>= list-h 40))
-      (canvas-draw-scrollbar (pane-ctx-canvas pane) sb-x start-y sb-w list-h
-                             total (max 1 shown) off
-                             (bevel-ramp-base cr) (bevel-ramp-hi cr)
-                             (bevel-ramp-lo cr) (bevel-ramp-sel cr)
-                             (bevel-ramp-fg cr)))))
+      (pane-draw-scrollbar pane sb-x start-y sb-w list-h total (max 1 shown) off))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Native Window Protocol Methods & Launch Helper
