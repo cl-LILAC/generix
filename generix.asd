@@ -22,4 +22,5 @@
      (:file "palette")
      (:file "settings")
      (:file "front-panel")
+     (:file "notifications")
      (:file "session")))))

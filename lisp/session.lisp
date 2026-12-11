@@ -32,6 +32,14 @@
    (front-panel-tex    :initarg :front-panel-tex    :initform +hal-handle-null+ :accessor %session-front-panel-tex)
    (subpanel-canvas    :initarg :subpanel-canvas    :initform nil :accessor %session-subpanel-canvas)
    (subpanel-tex       :initarg :subpanel-tex       :initform +hal-handle-null+ :accessor %session-subpanel-tex)
+   ;; Desktop Notification Toast overlay & Session Lock screen
+   (toast-canvas       :initform nil :accessor %session-toast-canvas)
+   (toast-tex          :initform +hal-handle-null+ :accessor %session-toast-tex)
+   (lock-canvas        :initform nil :accessor %session-lock-canvas)
+   (lock-tex           :initform +hal-handle-null+ :accessor %session-lock-tex)
+   (lock-input         :initform ""  :accessor %session-lock-input)
+   (lock-status        :initform ""  :accessor %session-lock-status)
+   (lock-dirty-p       :initform nil :accessor %session-lock-dirty-p)
    (last-theme-gen     :initarg :last-theme-gen     :initform 0 :accessor %session-last-theme-gen)
    (last-focused-id    :initarg :last-focused-id    :initform +hal-handle-null+ :accessor %session-last-focused-id)
    (last-hl-id         :initarg :last-hl-id         :initform +hal-handle-null+ :accessor %session-last-hl-id)
@@ -146,29 +154,72 @@
         (prog1 (engine-toggle-fullscreen eng sid)
           (%mark-all-native-dirty *active-session*))))))
 
-(define-command volume-up ()
+(define-command volume-up ((ignored presentation-object))
     (:keybinding "XF86AudioRaiseVolume")
   "Raise PipeWire default audio sink volume by 5%."
+  (declare (ignore ignored))
   (multiple-value-bind (pct muted) (audio-adjust-volume 5)
     (when (and *active-session* (session-front-panel *active-session*))
       (setf (front-panel-dirty-p (session-front-panel *active-session*)) t))
     (values pct muted)))
 
-(define-command volume-down ()
+(define-command volume-down ((ignored presentation-object))
     (:keybinding "XF86AudioLowerVolume")
   "Lower PipeWire default audio sink volume by 5%."
+  (declare (ignore ignored))
   (multiple-value-bind (pct muted) (audio-adjust-volume -5)
     (when (and *active-session* (session-front-panel *active-session*))
       (setf (front-panel-dirty-p (session-front-panel *active-session*)) t))
     (values pct muted)))
 
-(define-command volume-mute ()
+(define-setting :lock-passphrase string ""
+  "Optional passphrase required to unlock the Motif session lock screen (empty = Return unlocks).")
+
+(define-command volume-mute ((ignored presentation-object))
     (:keybinding "XF86AudioMute")
   "Toggle mute on the PipeWire default audio sink."
+  (declare (ignore ignored))
   (multiple-value-bind (pct muted) (audio-toggle-mute)
     (when (and *active-session* (session-front-panel *active-session*))
       (setf (front-panel-dirty-p (session-front-panel *active-session*)) t))
     (values pct muted)))
+
+(define-command lock-session ((ignored presentation-object))
+    (:keybinding "Super-Shift-l")
+  "Engage the Motif workstation session lock screen (hides all windows & grabs input)."
+  (declare (ignore ignored))
+  (when *active-session*
+    (let ((eng (session-engine *active-session*)))
+      (%disarm-key-repeat *active-session*)
+      (setf (engine-locked-p eng) t
+            (%session-lock-input *active-session*) ""
+            (%session-lock-status *active-session*) ""
+            (%session-lock-dirty-p *active-session*) t)
+      (backend-set-input-grab (engine-backend eng) (logior +hal-grab-keyboard+ +hal-grab-pointer+))
+      (backend-focus-surface (engine-backend eng) 0 +hal-handle-null+)
+      (engine-mark-dirty eng)
+      t)))
+
+(define-command unlock-session ((ignored presentation-object))
+    ()
+  "Unlock the Motif workstation session lock screen."
+  (declare (ignore ignored))
+  (when *active-session*
+    (let ((eng (session-engine *active-session*)))
+      (setf (engine-locked-p eng) nil
+            (%session-lock-input *active-session*) ""
+            (%session-lock-status *active-session*) ""
+            (%session-lock-dirty-p *active-session*) nil)
+      (backend-set-input-grab (engine-backend eng) +hal-grab-none+)
+      (%mark-all-native-dirty *active-session*)
+      t)))
+
+(define-command notify-user ((summary string))
+    ()
+  "Display a Motif/Genera desktop notification toast with SUMMARY."
+  (push-notification :app-name "generix"
+                     :summary (if (and (stringp summary) (> (length summary) 0)) summary "Notification")
+                     :body "Click to dismiss"))
 
 (define-command close-window ((win desktop-window))
     (:keybinding "Super-q")
@@ -615,6 +666,8 @@ presentation pills into scrollback."
     (#x40 #x6B   focus-prev-window nil)
     (#x40 #x6D   switch-layout-mode :toggle-monocle)
     (#x40 #x66   toggle-fullscreen nil)
+    (#x41 #x6C   lock-session nil)
+    (#x41 #x4C   lock-session nil)
     (#x40 #x71   close-window nil)
     (#x00 #x1008FF13 volume-up nil)
     (#x00 #x1008FF11 volume-down nil)
@@ -704,6 +757,72 @@ presentation pills into scrollback."
             (%session-backdrop-gen session) tgen)
       (engine-mark-dirty eng)
       t)))
+
+(defun %sync-notifications (session &key force)
+  "Sync clickable Motif notification toast overlay in top-right corner (0 ops/GC when empty)."
+  (poll-dbus-notifications)
+  (expire-notifications)
+  (let* ((eng (session-engine session))
+         (backend (session-backend session))
+         (notes (list-notifications)))
+    (cond
+      ((null notes)
+       (when (/= (engine-toast-texture eng) +hal-handle-null+)
+         (setf (engine-toast-texture eng) +hal-handle-null+)
+         (mark-notifications-clean)
+         (engine-mark-dirty eng)
+         t))
+      ((or force (notifications-dirty-p) (= (engine-toast-texture eng) +hal-handle-null+))
+       (let* ((out-w (max 400 (engine-output-width eng)))
+              (tw 320)
+              (th (min 300 (+ (* (length notes) 74) 4)))
+              (tx (max 8 (- out-w tw 14)))
+              (ty (if (/= (engine-top-bar-texture eng) +hal-handle-null+) 32 14))
+              (cur-c (%session-toast-canvas session)))
+         (when (or (null cur-c) (/= (canvas-width cur-c) tw) (/= (canvas-height cur-c) th))
+           (when (/= (%session-toast-tex session) +hal-handle-null+)
+             (backend-destroy-texture backend (%session-toast-tex session)))
+           (when cur-c (destroy-rgba-canvas cur-c))
+           (setf cur-c (make-rgba-canvas tw th)
+                 (%session-toast-canvas session) cur-c
+                 (%session-toast-tex session) (backend-create-texture backend tw th)))
+         (render-notification-toasts cur-c tx ty)
+         (backend-upload-texture backend (%session-toast-tex session)
+                                 0 0 tw th (canvas-sap cur-c) (* tw 4))
+         (setf (engine-toast-texture eng) (%session-toast-tex session))
+         (let ((r (engine-toast-rect eng)))
+           (setf (aref r 0) (float tx 1.0f0)
+                 (aref r 1) (float ty 1.0f0)
+                 (aref r 2) (float tw 1.0f0)
+                 (aref r 3) (float th 1.0f0)))
+         (mark-notifications-clean)
+         (engine-mark-dirty eng)
+         t)))))
+
+(defun %sync-lock-screen (session &key force)
+  "Render & upload the Motif session lock screen when locked."
+  (let* ((eng (session-engine session))
+         (backend (session-backend session)))
+    (when (and (engine-locked-p eng)
+               (or force (%session-lock-dirty-p session)
+                   (= (engine-lock-texture eng) +hal-handle-null+)))
+      (let* ((w (max 320 (engine-output-width eng)))
+             (h (max 240 (engine-output-height eng)))
+             (cur-c (%session-lock-canvas session)))
+        (when (or (null cur-c) (/= (canvas-width cur-c) w) (/= (canvas-height cur-c) h))
+          (when (/= (%session-lock-tex session) +hal-handle-null+)
+            (backend-destroy-texture backend (%session-lock-tex session)))
+          (when cur-c (destroy-rgba-canvas cur-c))
+          (setf cur-c (make-rgba-canvas w h)
+                (%session-lock-canvas session) cur-c
+                (%session-lock-tex session) (backend-create-texture backend w h)))
+        (render-lock-screen cur-c (length (%session-lock-input session)) (%session-lock-status session))
+        (backend-upload-texture backend (%session-lock-tex session)
+                                0 0 w h (canvas-sap cur-c) (* w 4))
+        (setf (engine-lock-texture eng) (%session-lock-tex session)
+              (%session-lock-dirty-p session) nil)
+        (engine-mark-dirty eng)
+        t))))
 
 (defun %sync-front-panel (session &key force)
   "Sync the centered bottom CDE Front Panel, live hardware instruments, Genera Mouse-Doc strip,
@@ -1074,13 +1193,18 @@ and any open pop-up subpanel drawer."
             (let ((surf (engine-surface-at-point eng a b)))
               (when surf (%begin-window-drag session surf :resize a b))))
            ;; Standard Left-click
-           ((and (= c 272) (= d 1))
-            (let* ((fp (session-front-panel session))
-                   (sp-box (and fp (front-panel-subpanel-hit-test fp a b)))
-                   (fp-box (and fp (null sp-box) (front-panel-hit-test fp a b)))
-                   (tb-box (and (null sp-box) (null fp-box)
+           ((and (= c 272) (= d 1) (not (engine-locked-p eng)))
+            (let* ((t-box (toast-hit-test a b))
+                   (fp (session-front-panel session))
+                   (sp-box (and (null t-box) fp (front-panel-subpanel-hit-test fp a b)))
+                   (fp-box (and (null t-box) fp (null sp-box) (front-panel-hit-test fp a b)))
+                   (tb-box (and (null t-box) (null sp-box) (null fp-box)
                                 (%hit-test-boxes *top-bar-hit-boxes* a b))))
               (cond
+                (t-box
+                 (when (functionp (presentation-box-action-fn t-box))
+                   (funcall (presentation-box-action-fn t-box) nil eng))
+                 (%mark-all-native-dirty session))
                 (sp-box
                  (when (functionp (presentation-box-action-fn sp-box))
                    (funcall (presentation-box-action-fn sp-box) nil eng))
@@ -1168,6 +1292,32 @@ and any open pop-up subpanel drawer."
                              (%mark-all-native-dirty session)))))))))))))))
       (:key
        (cond
+         ;; While locked, consume ALL keys directly in the lock screen dialog
+         ((engine-locked-p eng)
+          (when (= d +hal-key-pressed+)
+            (cond
+              ((= b #xFF0D) ;; Return -> verify passphrase
+               (let ((expected (or (setting-value :lock-passphrase) "")))
+                 (if (or (zerop (length expected))
+                         (string= (%session-lock-input session) expected))
+                     (invoke-command 'unlock-session nil)
+                     (setf (%session-lock-input session) ""
+                           (%session-lock-status session) "Incorrect passphrase — try again."
+                           (%session-lock-dirty-p session) t))))
+              ((= b #xFF08) ;; BackSpace
+               (let ((in (%session-lock-input session)))
+                 (when (> (length in) 0)
+                   (setf (%session-lock-input session) (subseq in 0 (1- (length in)))
+                         (%session-lock-dirty-p session) t))))
+              ((= b #xFF1B) ;; Esc clears typed input
+               (setf (%session-lock-input session) ""
+                     (%session-lock-status session) ""
+                     (%session-lock-dirty-p session) t))
+              ((and (>= b #x20) (<= b #x7E) (not (logtest c #x44)))
+               (setf (%session-lock-input session)
+                     (concatenate 'string (%session-lock-input session) (string (code-char b)))
+                     (%session-lock-status session) ""
+                     (%session-lock-dirty-p session) t)))))
          ((= d +hal-key-released+)
           (when (and (%session-repeat-active-p session)
                      (= b (%session-repeat-ks session)))
@@ -1310,6 +1460,10 @@ unified foreign Wayland SSD frames, and native Lisp windows."
       (setf (session-top-bar-dirty-p session) nil
             changed t))
     (when (%sync-front-panel session :force force)
+      (setf changed t))
+    (when (%sync-notifications session :force force)
+      (setf changed t))
+    (when (%sync-lock-screen session :force force)
       (setf changed t))
     (when (%sync-foreign-ssd-frames session :force force)
       (setf changed t))
@@ -1557,6 +1711,18 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
                                               (%session-subpanel-tex session))))
     (when (%session-subpanel-canvas session)
       (destroy-rgba-canvas (%session-subpanel-canvas session)))
+    (stop-dbus-notification-bridge)
+    (dismiss-notification :all)
+    (when (/= (%session-toast-tex session) +hal-handle-null+)
+      (ignore-errors (backend-destroy-texture (session-backend session)
+                                              (%session-toast-tex session))))
+    (when (%session-toast-canvas session)
+      (destroy-rgba-canvas (%session-toast-canvas session)))
+    (when (/= (%session-lock-tex session) +hal-handle-null+)
+      (ignore-errors (backend-destroy-texture (session-backend session)
+                                              (%session-lock-tex session))))
+    (when (%session-lock-canvas session)
+      (destroy-rgba-canvas (%session-lock-canvas session)))
     (when (session-engine session)
       (dolist (s (engine-list-all-active-surfaces (session-engine session)))
         (when (surface-entry-chrome-canvas s)
@@ -1722,6 +1888,7 @@ Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for saf
            (ignore-errors (load-user-config))
            (%export-dbus-wayland-env (session-display-name session)
                                      (backend-xwayland-display (session-backend session)))
+           (start-dbus-notification-bridge)
            (let ((repl-kind (session-start-repl-server session :port repl-port)))
              (format t "~%=== generix standalone DRM/KMS workspace running ===~%")
              (format t "  Output: ~Dx~D  WAYLAND_DISPLAY=~A~%"

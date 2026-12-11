@@ -96,6 +96,9 @@
    #:volume-up
    #:volume-down
    #:volume-mute
+   #:lock-session
+   #:unlock-session
+   #:notify-user
    #:raise-window
    #:focus-next-window
    #:focus-prev-window
@@ -347,6 +350,10 @@
    #:engine-subpanel-rect
    #:engine-overlay-texture
    #:engine-overlay-rect
+   #:engine-toast-texture
+   #:engine-toast-rect
+   #:engine-lock-texture
+   #:engine-locked-p
    #:engine-foreign-inset-x
    #:engine-foreign-inset-top
    #:engine-foreign-inset-bottom
@@ -784,14 +791,40 @@
    #:render-front-panel-subpanel
    #:audio-get-state
    #:audio-adjust-volume
-   #:audio-toggle-mute))
+   #:audio-toggle-mute
+   #:network-get-state
+   #:battery-get-state))
+
+(defpackage #:generix.notifications
+  (:use #:cl #:generix.protocol #:generix.hal #:generix.tier1
+        #:generix.canvas #:generix.theme #:generix.overlay)
+  (:export
+   #:desktop-notification
+   #:notification-id
+   #:notification-app-name
+   #:notification-summary
+   #:notification-body
+   #:notification-urgency
+   #:notification-timeout-ms
+   #:list-notifications
+   #:notifications-dirty-p
+   #:mark-notifications-clean
+   #:push-notification
+   #:dismiss-notification
+   #:expire-notifications
+   #:toast-hit-test
+   #:start-dbus-notification-bridge
+   #:stop-dbus-notification-bridge
+   #:poll-dbus-notifications
+   #:render-notification-toasts
+   #:render-lock-screen))
 
 (defpackage #:generix.session
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
         #:generix.tier1 #:generix.worker #:generix.canvas #:generix.theme
         #:generix.overlay #:generix.windows #:generix.apps
         #:generix.editor #:generix.shell #:generix.palette #:generix.settings
-        #:generix.front-panel)
+        #:generix.front-panel #:generix.notifications)
   (:export
    #:*active-session*
    #:*global-keymap*
@@ -834,6 +867,9 @@
    #:volume-up
    #:volume-down
    #:volume-mute
+   #:lock-session
+   #:unlock-session
+   #:notify-user
    #:raise-window
    #:focus-next-window
    #:focus-prev-window

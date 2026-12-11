@@ -356,6 +356,127 @@
     (setf (front-panel-dirty-p fp) t)))
 
 ;;; ---------------------------------------------------------------------------
+;;; 3c. Pure-Sysfs Network & Battery Hardware Gauges (Zero Subprocesses, 0 B GC)
+;;; ---------------------------------------------------------------------------
+
+(defvar *net-cached-label* "OFF")
+(defvar *net-cached-up* nil)
+(defvar *net-last-poll-ts* 0)
+
+(defun %read-sysfs-line (path)
+  (ignore-errors
+    (with-open-file (in path :direction :input)
+      (string-trim '(#\Space #\Tab #\Return #\Newline) (or (read-line in nil "") "")))))
+
+(defun network-get-state (&key force)
+  "Read primary non-loopback link status directly from /sys/class/net (cached 5s)."
+  (let ((now (get-internal-real-time))
+        (ttl (* 5 internal-time-units-per-second)))
+    (when (or force (zerop *net-last-poll-ts*) (>= (- now *net-last-poll-ts*) ttl))
+      (setf *net-last-poll-ts* now)
+      (let ((up nil) (lbl "OFF"))
+        (dolist (p (ignore-errors (directory #P"/sys/class/net/*/operstate")))
+          (let* ((dirs (pathname-directory p))
+                 (iface (car (last dirs))))
+            (when (and (stringp iface)
+                       (not (string= iface "lo"))
+                       (not (eql 0 (search "docker" iface)))
+                       (not (eql 0 (search "veth" iface)))
+                       (not (eql 0 (search "br-" iface)))
+                       (not (eql 0 (search "tailscale" iface))))
+              (let ((st (%read-sysfs-line p)))
+                (when (string-equal st "up")
+                  (setf up t
+                        lbl (if (or (eql 0 (search "wl" iface))
+                                    (probe-file (format nil "/sys/class/net/~A/wireless" iface)))
+                                "WIFI"
+                                "ETH"))
+                  (return))))))
+        (setf *net-cached-up* up
+              *net-cached-label* lbl))))
+  (values *net-cached-label* *net-cached-up*))
+
+(define-panel-instrument :network-badge
+  :width 74
+  :documentation "Pure-sysfs network link status LED (ETH / WIFI / OFF)."
+  :render-fn
+  (lambda (inst c x y w h engine fp th)
+    (declare (ignore inst engine fp))
+    (multiple-value-bind (lbl up-p) (network-get-state)
+      (let ((cr (theme-chrome-ramp th)))
+        (canvas-fill-bevel-rect c x y w h (bevel-ramp-sel cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                :bevel 2 :sunken-p t)
+        (canvas-draw-text c "NET" (+ x 6) (+ y 4) (bevel-ramp-fg cr) :font :mono-small)
+        (canvas-fill-rect c (+ x 8) (+ y 24) 10 10 #x0E1216FF)
+        (canvas-fill-rect c (+ x 9) (+ y 25) 8 8 (if up-p #x52D17AFF #xF25567FF))
+        (canvas-draw-text c lbl (+ x 24) (+ y 23) (bevel-ramp-fg cr) :font :mono-bold)
+        (canvas-draw-text c (if up-p "LINK" "DOWN") (+ x 14) (+ y 42)
+                          (if up-p (theme-ok-fg th) (theme-warn-fg th)) :font :mono-small))))
+  :click-fn
+  (lambda (inst engine fp)
+    (declare (ignore inst engine))
+    (network-get-state :force t)
+    (setf (front-panel-dirty-p fp) t)))
+
+(defvar *bat-cached-pct* nil)
+(defvar *bat-cached-status* "AC")
+(defvar *bat-last-poll-ts* 0)
+
+(defun battery-get-state (&key force)
+  "Read laptop battery capacity & status from /sys/class/power_supply/BAT* (cached 10s)."
+  (let ((now (get-internal-real-time))
+        (ttl (* 10 internal-time-units-per-second)))
+    (when (or force (zerop *bat-last-poll-ts*) (>= (- now *bat-last-poll-ts*) ttl))
+      (setf *bat-last-poll-ts* now)
+      (let ((found-pct nil) (found-st "AC"))
+        (dolist (p (ignore-errors (directory #P"/sys/class/power_supply/BAT*/capacity")))
+          (let* ((pct-str (%read-sysfs-line p))
+                 (pct (and pct-str (ignore-errors (parse-integer pct-str :junk-allowed t))))
+                 (st-path (make-pathname :name "status" :type nil :defaults p))
+                 (st (or (%read-sysfs-line st-path) "Unknown")))
+            (when pct
+              (setf found-pct (max 0 (min 100 pct))
+                    found-st (cond ((string-equal st "Charging") "CHG")
+                                   ((string-equal st "Discharging") "BAT")
+                                   ((string-equal st "Full") "FULL")
+                                   (t "PWR")))
+              (return))))
+        (setf *bat-cached-pct* found-pct
+              *bat-cached-status* found-st))))
+  (values *bat-cached-pct* *bat-cached-status*))
+
+(define-panel-instrument :battery-gauge
+  :width 74
+  :documentation "Pure-sysfs laptop battery / AC power instrument."
+  :render-fn
+  (lambda (inst c x y w h engine fp th)
+    (declare (ignore inst engine fp))
+    (multiple-value-bind (pct st) (battery-get-state)
+      (let ((cr (theme-chrome-ramp th)))
+        (canvas-fill-bevel-rect c x y w h (bevel-ramp-sel cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                :bevel 2 :sunken-p t)
+        (canvas-draw-text c "PWR" (+ x 6) (+ y 4) (bevel-ramp-fg cr) :font :mono-small)
+        (if pct
+            (let* ((bx (+ x 6)) (by (+ y 22)) (bw (- w 12)) (bh 13)
+                   (fw (truncate (* pct (- bw 2)) 100))
+                   (fcol (cond ((<= pct 20) #xF25567FF)
+                               ((string= st "CHG") #x52D17AFF)
+                               (t #xE5B869FF))))
+              (canvas-fill-rect c bx by bw bh #x0E1216FF)
+              (when (> fw 0) (canvas-fill-rect c (+ bx 1) (+ by 1) fw (- bh 2) fcol))
+              (canvas-stroke-rect c bx by bw bh 1 (bevel-ramp-lo cr))
+              (canvas-draw-text c (format nil "~D% ~A" pct st) (+ x 8) (+ y 41)
+                                (bevel-ramp-fg cr) :font :mono-small))
+            (progn
+              (canvas-draw-text c "AC OK" (+ x 14) (+ y 23) (theme-ok-fg th) :font :mono-bold)
+              (canvas-draw-text c "DESK" (+ x 18) (+ y 41) (bevel-ramp-fg cr) :font :mono-small))))))
+  :click-fn
+  (lambda (inst engine fp)
+    (declare (ignore inst engine))
+    (battery-get-state :force t)
+    (setf (front-panel-dirty-p fp) t)))
+
+;;; ---------------------------------------------------------------------------
 ;;; 4. Motif / CDE Front Panel Renderer (Console + Instruments + Mouse-Doc)
 ;;; ---------------------------------------------------------------------------
 

@@ -1,0 +1,287 @@
+(in-package #:generix.notifications)
+
+;;; ---------------------------------------------------------------------------
+;;; 1. Motif / Genera Desktop Notification Data Model
+;;; ---------------------------------------------------------------------------
+
+(defstruct (desktop-notification (:conc-name notification-))
+  (id 0 :type fixnum)
+  (app-name "generix" :type simple-string)
+  (summary "" :type simple-string)
+  (body "" :type simple-string)
+  (urgency :normal :type symbol) ;; :low | :normal | :critical
+  (created-ts 0 :type integer)
+  (timeout-ms 6000 :type fixnum)
+  (action-fn nil))
+
+(defmethod present-object ((n desktop-notification))
+  (values 'presentation-object
+          (format nil "#<NOTIFICATION #~D ~A: ~A>"
+                  (notification-id n) (notification-app-name n) (notification-summary n))))
+
+(defvar *notifications* nil)
+(defvar *next-notification-id* 1)
+(defvar *notifications-dirty-p* nil)
+(defvar *toast-hit-boxes* nil)
+
+(defun list-notifications ()
+  (copy-list *notifications*))
+
+(defun notifications-dirty-p ()
+  *notifications-dirty-p*)
+
+(defun mark-notifications-clean ()
+  (setf *notifications-dirty-p* nil))
+
+(defun push-notification (&key (app-name "generix") (summary "Notice") (body "")
+                               (urgency :normal) (timeout-ms 6000) action-fn)
+  "Enqueue a clickable Motif/Genera desktop notification toast."
+  (let* ((id (prog1 *next-notification-id* (incf *next-notification-id*)))
+         (n (make-desktop-notification
+             :id id
+             :app-name (or app-name "generix")
+             :summary (or summary "")
+             :body (or body "")
+             :urgency urgency
+             :created-ts (get-internal-real-time)
+             :timeout-ms timeout-ms
+             :action-fn action-fn)))
+    (push n *notifications*)
+    ;; Cap visible toast stack at 4 newest items
+    (when (> (length *notifications*) 4)
+      (setf *notifications* (subseq *notifications* 0 4)))
+    (setf *notifications-dirty-p* t)
+    n))
+
+(defun dismiss-notification (id)
+  "Dismiss notification with numeric ID (or :ALL to clear all)."
+  (let ((before (length *notifications*)))
+    (if (eq id :all)
+        (setf *notifications* nil)
+        (setf *notifications* (remove id *notifications* :key #'notification-id :test #'=)))
+    (when (/= before (length *notifications*))
+      (setf *notifications-dirty-p* t)
+      t)))
+
+(defun expire-notifications ()
+  "Remove expired notifications. Returns T if any expired (0 work when empty)."
+  (when *notifications*
+    (let ((now (get-internal-real-time))
+          (before (length *notifications*)))
+      (setf *notifications*
+            (remove-if
+             (lambda (n)
+               (let ((ms (notification-timeout-ms n)))
+                 (and (> ms 0)
+                      (>= (- now (notification-created-ts n))
+                          (truncate (* ms internal-time-units-per-second) 1000)))))
+             *notifications*))
+      (when (/= before (length *notifications*))
+        (setf *notifications-dirty-p* t)
+        t))))
+
+(defun toast-hit-test (sx sy)
+  (let ((ix (truncate sx))
+        (iy (truncate sy)))
+    (dolist (b *toast-hit-boxes*)
+      (when (and (>= ix (presentation-box-x b))
+                 (< ix (+ (presentation-box-x b) (presentation-box-w b)))
+                 (>= iy (presentation-box-y b))
+                 (< iy (+ (presentation-box-y b) (presentation-box-h b))))
+        (return-from toast-hit-test b)))
+    nil))
+
+;;; ---------------------------------------------------------------------------
+;;; 2. Optional D-Bus org.freedesktop.Notifications Bridge (Standalone Safe)
+;;; ---------------------------------------------------------------------------
+
+(defvar *dbus-bridge-proc* nil)
+(defvar *dbus-bridge-stream* nil)
+
+(defparameter *dbus-bridge-py*
+  "import sys, json
+try:
+    import dbus, dbus.service, dbus.mainloop.glib
+    from gi.repository import GLib
+except Exception:
+    sys.exit(0)
+dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+bus = dbus.SessionBus()
+if bus.name_has_owner('org.freedesktop.Notifications'):
+    sys.exit(0)
+bus_name = dbus.service.BusName('org.freedesktop.Notifications', bus)
+nid = 0
+class Server(dbus.service.Object):
+    @dbus.service.method('org.freedesktop.Notifications', in_signature='susssasa{sv}i', out_signature='u')
+    def Notify(self, app_name, replaces_id, app_icon, summary, body, actions, hints, expire_timeout):
+        global nid
+        nid += 1
+        urg = int(hints.get('urgency', 1)) if hints else 1
+        print(json.dumps({'app': str(app_name), 'summary': str(summary), 'body': str(body),
+                          'urg': urg, 'timeout': int(expire_timeout)}), flush=True)
+        return nid
+    @dbus.service.method('org.freedesktop.Notifications', in_signature='u', out_signature='')
+    def CloseNotification(self, id):
+        pass
+    @dbus.service.method('org.freedesktop.Notifications', in_signature='', out_signature='as')
+    def GetCapabilities(self):
+        return ['body']
+    @dbus.service.method('org.freedesktop.Notifications', in_signature='', out_signature='ssss')
+    def GetServerInformation(self):
+        return ('generix', 'cl-LILAC', '0.1', '1.2')
+Server(bus_name, '/org/freedesktop/Notifications')
+GLib.MainLoop().run()
+")
+
+(defun start-dbus-notification-bridge ()
+  "Start optional org.freedesktop.Notifications D-Bus bridge if unclaimed on SessionBus."
+  (when (null *dbus-bridge-proc*)
+    (ignore-errors
+      (let ((p (sb-ext:run-program "/usr/bin/python3" (list "-c" *dbus-bridge-py*)
+                                   :wait nil :output :stream :error nil)))
+        (when p
+          (setf *dbus-bridge-proc* p
+                *dbus-bridge-stream* (sb-ext:process-output p))))))
+  (not (null *dbus-bridge-proc*)))
+
+(defun stop-dbus-notification-bridge ()
+  (when *dbus-bridge-proc*
+    (ignore-errors (sb-ext:process-kill *dbus-bridge-proc* 15))
+    (ignore-errors (sb-ext:process-close *dbus-bridge-proc*))
+    (setf *dbus-bridge-proc* nil
+          *dbus-bridge-stream* nil)))
+
+(defun %extract-json-str (line key)
+  (let* ((pat (format nil "\"~A\": \"" key))
+         (pos (search pat line)))
+    (when pos
+      (let* ((start (+ pos (length pat)))
+             (end (position #\" line :start start)))
+        (when end (subseq line start end))))))
+
+(defun poll-dbus-notifications ()
+  "Non-blockingly drain any incoming D-Bus notification lines into PUSH-NOTIFICATION."
+  (when (and *dbus-bridge-stream* (open-stream-p *dbus-bridge-stream*))
+    (let ((got nil))
+      (loop while (ignore-errors (listen *dbus-bridge-stream*)) do
+        (let ((line (ignore-errors (read-line *dbus-bridge-stream* nil nil))))
+          (when (and line (> (length line) 2))
+            (let ((app (or (%extract-json-str line "app") "dbus"))
+                  (sum (or (%extract-json-str line "summary") "Notification"))
+                  (bdy (or (%extract-json-str line "body") "")))
+              (push-notification :app-name app :summary sum :body bdy)
+              (setf got t)))))
+      got)))
+
+;;; ---------------------------------------------------------------------------
+;;; 3. Motif Presentation Toast Renderer & Session Lock Screen Renderer
+;;; ---------------------------------------------------------------------------
+
+(defun render-notification-toasts (canvas screen-x screen-y)
+  "Render active Motif/Genera notification cards into CANVAS and record clickable hit-boxes."
+  (let* ((w (canvas-width canvas))
+         (h (canvas-height canvas))
+         (th (active-theme))
+         (cr (theme-chrome-ramp th))
+         (ar (theme-active-ramp th))
+         (notes *notifications*)
+         (card-h 66)
+         (gap 8)
+         (y 0)
+         (boxes '()))
+    (canvas-clear canvas #x00000000)
+    (dolist (n notes)
+      (when (<= (+ y card-h) h)
+        (let* ((urg (notification-urgency n))
+               (bar-col (case urg
+                          (:critical #xF25567FF)
+                          (:low      #x7AA2F7FF)
+                          (otherwise (bevel-ramp-base ar))))
+               (nid (notification-id n))
+               (nobj n))
+          ;; Dark outline + raised Motif card
+          (canvas-fill-rect canvas 0 y w card-h #x12161CFF)
+          (canvas-fill-bevel-rect canvas 1 (+ y 1) (- w 2) (- card-h 2)
+                                  (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                  :bevel 2)
+          ;; Left urgency accent stripe
+          (canvas-fill-rect canvas 4 (+ y 4) 5 (- card-h 8) bar-col)
+          ;; Header row: App name + close [x] gadget
+          (canvas-draw-text canvas (truncate-text (string-upcase (notification-app-name n)) 18)
+                            14 (+ y 5) (theme-syn-kw th) :font :mono-small)
+          (let ((cx (- w 24))
+                (cy (+ y 4)))
+            (canvas-fill-bevel-rect canvas cx cy 18 16
+                                    (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                    :bevel 1)
+            (canvas-draw-text canvas "x" (+ cx 6) (+ cy 1) (bevel-ramp-fg cr) :font :mono-small)
+            (push (make-presentation-box :x (+ screen-x cx) :y (+ screen-y cy) :w 18 :h 16
+                                         :object nobj :ptype 'presentation-object
+                                         :label (format nil "[DISMISS:~D]" nid)
+                                         :action-fn (lambda (hh e)
+                                                      (declare (ignore hh e))
+                                                      (dismiss-notification nid)))
+                  boxes))
+          ;; Summary + Body lines
+          (canvas-draw-text canvas (truncate-text (notification-summary n) 34)
+                            14 (+ y 22) (bevel-ramp-fg cr) :font :ui-bold)
+          (when (> (length (notification-body n)) 0)
+            (canvas-draw-text canvas (truncate-text (notification-body n) 38)
+                              14 (+ y 42) (theme-muted-fg th) :font :ui-small))
+          ;; Card body click action
+          (push (make-presentation-box :x (+ screen-x 2) :y (+ screen-y y 2) :w (- w 28) :h (- card-h 4)
+                                       :object nobj :ptype 'presentation-object
+                                       :label (format nil "[TOAST:~D]" nid)
+                                       :action-fn (lambda (hh e)
+                                                    (declare (ignore hh e))
+                                                    (when (functionp (notification-action-fn nobj))
+                                                      (funcall (notification-action-fn nobj)))
+                                                    (dismiss-notification nid)))
+                boxes)
+          (incf y (+ card-h gap)))))
+    (setf *toast-hit-boxes* (nreverse boxes))
+    *toast-hit-boxes*))
+
+(defun render-lock-screen (canvas input-len &optional status-msg)
+  "Render a crisp Motif / Symbolics workstation session lock screen into CANVAS."
+  (let* ((w (canvas-width canvas))
+         (h (canvas-height canvas))
+         (th (active-theme))
+         (cr (theme-chrome-ramp th))
+         (ar (theme-active-ramp th))
+         (bw 420)
+         (bh 190)
+         (bx (max 16 (truncate (- w bw) 2)))
+         (by (max 16 (truncate (- h bh) 2))))
+    (render-backdrop-canvas th canvas)
+    ;; Outer drop shadow + Motif dialog frame
+    (canvas-fill-rect canvas (+ bx 8) (+ by 8) bw bh #x06080CFF)
+    (canvas-fill-rect canvas bx by bw bh #x12161CFF)
+    (canvas-fill-bevel-rect canvas (+ bx 2) (+ by 2) (- bw 4) (- bh 4)
+                            (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                            :bevel 3)
+    ;; Titlebar
+    (canvas-fill-bevel-rect canvas (+ bx 6) (+ by 6) (- bw 12) 26
+                            (bevel-ramp-base ar) (bevel-ramp-hi ar) (bevel-ramp-lo ar)
+                            :bevel 2)
+    (canvas-draw-text canvas "GENERIX WORKSTATION :: SESSION LOCKED"
+                      (+ bx 16) (+ by 12) (bevel-ramp-fg ar) :font :mono-bold)
+    ;; Time + prompt
+    (multiple-value-bind (sec min hr) (get-decoded-time)
+      (declare (ignore sec))
+      (canvas-draw-text canvas (format nil "~2,'0D:~2,'0D  —  Enter passphrase + Return to unlock" hr min)
+                        (+ bx 20) (+ by 48) (bevel-ramp-fg cr) :font :ui))
+    ;; Sunken password well
+    (canvas-fill-bevel-rect canvas (+ bx 20) (+ by 80) (- bw 40) 32
+                            (theme-well-base th) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                            :bevel 2 :sunken-p t)
+    (let ((dots (if (> input-len 0)
+                    (make-string (min 36 input-len) :initial-element #\*)
+                    "(press Return to unlock)")))
+      (canvas-draw-text canvas dots (+ bx 30) (+ by 88)
+                        (if (> input-len 0) (theme-syn-kw th) (theme-muted-fg th))
+                        :font :mono-bold))
+    (when (and status-msg (> (length status-msg) 0))
+      (canvas-draw-text canvas status-msg (+ bx 20) (+ by 126) (theme-warn-fg th) :font :mono-small))
+    (canvas-draw-text canvas "Ctrl+Alt+F1..F12 emergency VT switch active in Tier 0"
+                      (+ bx 20) (+ by 154) (theme-muted-fg th) :font :ui-small)))
