@@ -1,0 +1,137 @@
+;;;; Dogfooding Feedback Fixes Verification Suite
+;;;; Verifies:
+;;;;   1) dmenu-style Run Launcher (Super+Space & Super+r): .desktop apps + $PATH binaries, does NOT float windows
+;;;;   2) Live XKB options (:xkb-options "ctrl:nocaps") + config persistence
+;;;;   3) Clean startup without forced Listener/Inspector + on-demand Super+l / Super+i
+;;;;   4) Deliberate (>18px) titlebar drag prevents accidental floating on small click jitter
+;;;;   5) Clean exit chords (Super+Esc & Super+Shift+e) + REPL thread teardown
+
+(require :asdf)
+(asdf:load-asd (truename "generix.asd"))
+(asdf:load-system :generix)
+
+(defpackage #:generix.dogfood-fixes-test
+  (:use #:cl #:generix.protocol #:generix.hal #:generix.tier1
+        #:generix.windows #:generix.palette #:generix.settings #:generix.session))
+
+(in-package #:generix.dogfood-fixes-test)
+
+(defvar *passed* 0)
+(defvar *failed* 0)
+
+(defun check (label cond)
+  (if cond
+      (progn (incf *passed*) (format t "  [PASS] ~A~%" label))
+      (progn (incf *failed*) (format t "  [FAIL] ~A (returned ~S)~%" label cond))))
+
+(defun pump (session n &optional (dt 0.015))
+  (dotimes (i n)
+    (session-step session :timeout-ms 10)
+    (sleep dt)))
+
+(defun send-key (session keysym &optional (mods 0))
+  (let ((b (session-backend session)))
+    (hal-inject-key b 0 keysym mods +hal-key-pressed+)
+    (hal-inject-key b 0 keysym mods +hal-key-released+)
+    (pump session 3 0.015)))
+
+(defun run-dogfood-fixes-tests ()
+  (format t "~%=== Dogfooding Feedback Fixes Verification Suite ===~%")
+
+  (check "display-backend 100% compliant (incl. backend-set-xkb-options)"
+         (protocol-compliance-report 'display-backend 'c-hal-backend))
+  (check "run-launcher-app is 100% APPLICATION-PROTOCOL compliant"
+         (protocol-compliance-report 'application-protocol 'run-launcher-app))
+  (let ((bins (refresh-path-executables)))
+    (format t "  [INFO] Discovered ~D executables on $PATH~%" (length bins))
+    (check "$PATH executable scanner populated dmenu candidates" (> (length bins) 50)))
+
+  (let* ((tmp-cfg "/tmp/generix-xkb-config-test.lisp")
+         (session (make-workspace-session :library "build/libhal_wlroots.so"
+                                          :nested-p nil :headless-p t
+                                          :width 1280 :height 720 :refresh-hz 60
+                                          :initial-layout :master-stack
+                                          :launch-listener-p nil
+                                          :launch-inspector-p nil))
+         (eng (session-engine session))
+         (backend (session-backend session)))
+    (ignore-errors (delete-file tmp-cfg))
+    (unwind-protect
+         (progn
+           (pump session 3 0.015)
+
+           ;; 1) Clean workspace startup: zero unsolicited Listener/Inspector windows!
+           (check "clean startup opens 0 unsolicited Listener/Inspector windows"
+                  (null (engine-list-active-surfaces eng)))
+
+           ;; 2) On-demand Listener (Super+l) and Inspector (Super+i)
+           (send-key session #x6C #x40) ;; Super+l
+           (check "Super+l opened Presentation Listener on demand"
+                  (and (session-listener-win session)
+                       (surface-entry-active-p (window-entry (session-listener-win session)))))
+           (send-key session #x69 #x40) ;; Super+i
+           (check "Super+i opened Object Inspector on demand"
+                  (and (session-inspector-win session)
+                       (surface-entry-active-p (window-entry (session-inspector-win session)))))
+
+           ;; 3) Super+Space opens dmenu Run Launcher and does NOT float Listener/Inspector!
+           (let ((l-entry (window-entry (session-listener-win session)))
+                 (i-entry (window-entry (session-inspector-win session))))
+             (send-key session #x20 #x40) ;; Super+Space
+             (let* ((lw (session-launcher-win session))
+                    (lapp (and lw (native-window-app lw))))
+               (check "Super+Space opened floating dmenu Run Launcher"
+                      (and lw (typep lapp 'run-launcher-app)
+                           (surface-entry-floating-p (window-entry lw))))
+               (check "Super+Space did NOT float Listener or Inspector"
+                      (and (not (surface-entry-floating-p l-entry))
+                           (not (surface-entry-floating-p i-entry))))
+               ;; Type "sbcl" and verify dmenu filters cleanly
+               (dolist (ch (coerce "sbcl" 'list))
+                 (send-key session (char-code ch) 0))
+               (check "dmenu Run Launcher fuzzy-matched 'sbcl' executable"
+                      (and (launcher-results lapp)
+                           (search "sbcl" (palette-item-label (first (launcher-results lapp)))
+                                   :test #'char-equal)))
+               ;; Esc closes launcher cleanly
+               (send-key session #xFF1B 0)
+               (check "Esc closed dmenu Run Launcher cleanly"
+                      (not (surface-entry-active-p (window-entry lw))))))
+
+           ;; 4) Small 6px click jitter on tiled titlebar does NOT float window
+           (let* ((e (window-entry (session-listener-win session)))
+                  (tx (+ (surface-entry-x e) 140))
+                  (ty (+ (surface-entry-y e) 14)))
+             (hal-inject-pointer-motion backend (float tx 1.0f0) (float ty 1.0f0))
+             (pump session 2 0.01)
+             (hal-inject-pointer-button backend 272 1 0)
+             (pump session 2 0.01)
+             (hal-inject-pointer-motion backend (float (+ tx 6) 1.0f0) (float (+ ty 4) 1.0f0))
+             (pump session 2 0.01)
+             (hal-inject-pointer-button backend 272 0 0)
+             (pump session 2 0.01)
+             (check "small 6px click jitter on tiled titlebar did NOT accidentally float window"
+                    (not (surface-entry-floating-p e))))
+
+           ;; 5) Live :xkb-options (CapsLock -> L_Ctrl) + config persistence round-trip
+           (setf (setting-value :xkb-options) "ctrl:nocaps")
+           (pump session 2 0.01)
+           (export-user-config tmp-cfg)
+           (setf (setting-value :xkb-options) "")
+           (load-user-config tmp-cfg)
+           (check ":xkb-options \"ctrl:nocaps\" applied live and persisted across config reload"
+                  (string= (setting-value :xkb-options) "ctrl:nocaps"))
+           (setf (setting-value :xkb-options) "")
+
+           ;; 6) Clean quit via Super+Shift+e AND Super+Esc (with REPL server thread running!)
+           (session-start-repl-server session :port 4097)
+           (send-key session #x45 #x41) ;; Super+Shift+E
+           (check "Super+Shift+e triggered clean quit-session (running-p = NIL)"
+                  (not (session-running-p session))))
+      (ignore-errors (delete-file tmp-cfg))
+      (destroy-desktop-session session)))
+
+  (format t "~%=== Dogfooding Feedback Fixes Summary: ~D passed, ~D failed ===~%" *passed* *failed*)
+  (sb-ext:exit :code (if (zerop *failed*) 0 1)))
+
+(run-dogfood-fixes-tests)

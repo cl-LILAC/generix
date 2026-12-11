@@ -108,6 +108,9 @@
    #:open-editor
    #:open-shell
    #:open-palette
+   #:open-launcher
+   #:open-listener
+   #:open-inspector
    #:open-settings
    #:edit-source
    #:spawn-terminal
@@ -207,6 +210,7 @@
    #:backend-clipboard-set
    #:backend-clipboard-get
    #:backend-set-cursor-shape
+   #:backend-set-xkb-options
    ;; C11 HAL adapter
    #:c-hal-backend
    #:load-hal-library
@@ -740,7 +744,16 @@
    #:desktop-app-path
    #:list-desktop-apps
    #:refresh-desktop-apps
-   #:launch-desktop-app))
+   #:launch-desktop-app
+   #:list-path-executables
+   #:refresh-path-executables
+   #:run-launcher
+   #:run-launcher-app
+   #:launcher-query
+   #:launcher-results
+   #:launcher-selected-index
+   #:launcher-refresh-candidates
+   #:launcher-execute-selected))
 
 (defpackage #:generix.settings
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
@@ -844,6 +857,7 @@
    #:session-editor-win
    #:session-shell-win
    #:session-palette-win
+   #:session-launcher-win
    #:session-settings-win
    #:session-workspace-mode
    #:session-running-p
@@ -882,6 +896,9 @@
    #:open-editor
    #:open-shell
    #:open-palette
+   #:open-launcher
+   #:open-listener
+   #:open-inspector
    #:open-settings
    #:edit-source
    #:spawn-terminal

@@ -325,6 +325,9 @@ uint64_t     hal_get_commit_count(hal_ctx_t *ctx);
 int          hal_clipboard_set_text(hal_ctx_t *ctx, const char *utf8, uint32_t len);
 int          hal_clipboard_get_text(hal_ctx_t *ctx, char *out_buf, uint32_t cap);
 
+/* Live XKB keyboard options (e.g. "ctrl:nocaps", "ctrl:swapcaps", "") */
+int          hal_set_xkb_options(hal_ctx_t *ctx, const char *options);
+
 #ifdef __cplusplus
 }
 #endif

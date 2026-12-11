@@ -94,7 +94,10 @@ test-dogfood-b-desktop: wlroots font pty
 test-dogfood-c-qol: wlroots font pty
 	sbcl --noinform --non-interactive --load tests/test-dogfood-c-qol.lisp
 
-test-all: test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-dogfood-a test-dogfood-b-protocols test-dogfood-b-desktop test-dogfood-c-qol
+test-dogfood-fixes: wlroots font pty
+	sbcl --noinform --non-interactive --load tests/test-dogfood-fixes.lisp
+
+test-all: test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-dogfood-a test-dogfood-b-protocols test-dogfood-b-desktop test-dogfood-c-qol test-dogfood-fixes
 
 run-nested: wlroots font pty
 	sbcl --noinform --load scripts/run-nested.lisp

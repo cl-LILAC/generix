@@ -49,6 +49,7 @@
    (editor-win         :initarg :editor-win         :initform nil :accessor session-editor-win)
    (shell-win          :initarg :shell-win          :initform nil :accessor session-shell-win)
    (palette-win        :initarg :palette-win        :initform nil :accessor session-palette-win)
+   (launcher-win       :initarg :launcher-win       :initform nil :accessor session-launcher-win)
    (settings-win       :initarg :settings-win       :initform nil :accessor session-settings-win)
    (prev-layout-mode   :initarg :prev-layout-mode   :initform :master-stack :accessor session-prev-layout-mode)
    ;; Floating window interactive drag/resize state
@@ -174,6 +175,9 @@
 
 (define-setting :lock-passphrase string ""
   "Optional passphrase required to unlock the Motif session lock screen (empty = Return unlocks).")
+
+(define-setting :xkb-options string ""
+  "Live XKB keyboard options string (e.g. \"ctrl:nocaps\" for CapsLock -> L_Ctrl, \"ctrl:swapcaps\", or \"\").")
 
 (define-command volume-mute ((ignored presentation-object))
     (:keybinding "XF86AudioMute")
@@ -507,9 +511,83 @@
         (engine-raise-window eng (surface-entry-id entry))
         (palette-refresh-candidates (native-window-app pw) eng eapp)
         (setf (engine-focused-surface-id eng) (surface-entry-id entry))
+        (backend-focus-surface (engine-backend eng) 0 +hal-handle-null+)
         (backend-set-input-grab (engine-backend eng) +hal-grab-keyboard+))
       (%mark-all-native-dirty session)
       pw)))
+
+(define-command open-launcher ((obj presentation-object))
+    (:keybinding "Super-Space / Super-r")
+  "Open the fast dmenu-style Run Launcher for installed .desktop apps and $PATH executables."
+  (declare (ignore obj))
+  (when (and *active-session* (eq (session-workspace-mode *active-session*) :workspace))
+    (let* ((session *active-session*)
+           (eng (session-engine session))
+           (lw (session-launcher-win session)))
+      (unless (and lw (surface-entry-active-p (window-entry lw)))
+        (setf lw (launch-application 'run-launcher eng)
+              (session-launcher-win session) lw)
+        (push lw (session-native-windows session)))
+      (let* ((entry (window-entry lw))
+             (out-w (engine-output-width eng))
+             (out-h (engine-output-height eng))
+             (fw (min 760 (max 480 (truncate (* out-w 56) 100))))
+             (fh (min 340 (max 240 (truncate (* out-h 46) 100))))
+             (fx (max 16 (truncate (- out-w fw) 2)))
+             (fy (max 36 (truncate (- out-h fh) 6))))
+        (setf (surface-entry-activity entry) (engine-active-activity eng))
+        (engine-set-floating eng (surface-entry-id entry) t :x fx :y fy :width fw :height fh)
+        (engine-raise-window eng (surface-entry-id entry))
+        (launcher-refresh-candidates (native-window-app lw) eng)
+        (setf (engine-focused-surface-id eng) (surface-entry-id entry))
+        (backend-focus-surface (engine-backend eng) 0 +hal-handle-null+)
+        (backend-set-input-grab (engine-backend eng) +hal-grab-keyboard+))
+      (%mark-all-native-dirty session)
+      lw)))
+
+(define-command open-listener ((obj presentation-object))
+    (:keybinding "Super-l")
+  "Open or focus the Genera Presentation Listener window on demand."
+  (declare (ignore obj))
+  (when (and *active-session* (eq (session-workspace-mode *active-session*) :workspace))
+    (let* ((session *active-session*)
+           (eng (session-engine session))
+           (lw (session-listener-win session)))
+      (unless (and lw (surface-entry-active-p (window-entry lw)))
+        (setf lw (launch-application 'presentation-listener eng)
+              (session-listener-win session) lw)
+        (push lw (session-native-windows session)))
+      (let ((entry (window-entry lw)))
+        (unless (eq (surface-entry-activity entry) (engine-active-activity eng))
+          (engine-set-activity eng (surface-entry-activity entry)))
+        (setf (engine-focused-surface-id eng) (surface-entry-id entry))
+        (when (surface-entry-floating-p entry)
+          (engine-raise-window eng (surface-entry-id entry)))
+        (backend-focus-surface (engine-backend eng) 0 +hal-handle-null+))
+      (%mark-all-native-dirty session)
+      lw)))
+
+(define-command open-inspector ((obj presentation-object))
+    (:keybinding "Super-i")
+  "Open or focus the Genera Object Inspector window on demand."
+  (declare (ignore obj))
+  (when (and *active-session* (eq (session-workspace-mode *active-session*) :workspace))
+    (let* ((session *active-session*)
+           (eng (session-engine session))
+           (iw (session-inspector-win session)))
+      (unless (and iw (surface-entry-active-p (window-entry iw)))
+        (setf iw (launch-application 'object-inspector eng)
+              (session-inspector-win session) iw)
+        (push iw (session-native-windows session)))
+      (let ((entry (window-entry iw)))
+        (unless (eq (surface-entry-activity entry) (engine-active-activity eng))
+          (engine-set-activity eng (surface-entry-activity entry)))
+        (setf (engine-focused-surface-id eng) (surface-entry-id entry))
+        (when (surface-entry-floating-p entry)
+          (engine-raise-window eng (surface-entry-id entry)))
+        (backend-focus-surface (engine-backend eng) 0 +hal-handle-null+))
+      (%mark-all-native-dirty session)
+      iw)))
 
 (define-command open-settings ((obj presentation-object))
     (:keybinding "Super-,")
@@ -654,13 +732,19 @@ presentation pills into scrollback."
   (define-keymap :global-wm
     "Live introspectable global WM keymap (Super = #x40, Shift = #x01). Rebind live via BIND-KEY."
     (#x40 #xFF1B quit-session nil)
+    (#x41 #xFF1B quit-session nil)
+    (#x41 #x65   quit-session nil)
+    (#x41 #x45   quit-session nil)
     (#x40 #xFF09 switch-layout-mode :cycle)
     (#x40 #x3F   toggle-probe-mode nil)
     (#x41 #x3F   toggle-probe-mode nil)
     (#x40 #x2F   toggle-probe-mode nil)
     (#x41 #xFF0D promote-master nil)
     (#x41 #x20   toggle-floating nil)
-    (#x40 #x20   toggle-floating nil)
+    (#x40 #x20   open-launcher nil)
+    (#x40 #x72   open-launcher nil)
+    (#x40 #x6C   open-listener nil)
+    (#x40 #x69   open-inspector nil)
     (#x40 #xFF0D spawn-terminal nil)
     (#x40 #x6A   focus-next-window nil)
     (#x40 #x6B   focus-prev-window nil)
@@ -1113,12 +1197,12 @@ and any open pop-up subpanel drawer."
               (invoke-command 'focus-window surf))))))
       (:pointer-motion
        (cond
-         ;; Pending tiled-titlebar drag: trigger auto-float move once pointer moves > 5px
+         ;; Pending tiled-titlebar drag: trigger auto-float move only after deliberate > 18px drag
          ((and (null (%session-drag-mode session))
                (%session-pending-drag-surf session)
                (> (+ (abs (- a (%session-pending-drag-px session)))
                      (abs (- b (%session-pending-drag-py session))))
-                  5.0f0))
+                  18.0f0))
           (let ((ps (%session-pending-drag-surf session))
                 (px (%session-pending-drag-px session))
                 (py (%session-pending-drag-py session)))
@@ -1156,6 +1240,7 @@ and any open pop-up subpanel drawer."
                              (or (typep (native-window-app (surface-entry-peer surf)) 'lisp-editor-app)
                                  (typep (native-window-app (surface-entry-peer surf)) 'lisp-shell-app)
                                  (typep (native-window-app (surface-entry-peer surf)) 'command-palette-app)
+                                 (typep (native-window-app (surface-entry-peer surf)) 'run-launcher-app)
                                  (typep (native-window-app (surface-entry-peer surf)) 'wm-settings-app)))
                     (backend-set-input-grab (engine-backend eng) +hal-grab-keyboard+)))
               (%mark-all-native-dirty session))
@@ -1241,11 +1326,21 @@ and any open pop-up subpanel drawer."
                                                    (< (- (truncate b) (surface-entry-y surf)) 31))))
                           (setf (engine-focused-surface-id eng) (surface-entry-id surf))
                           (backend-focus-surface (engine-backend eng) 0 +hal-handle-null+)
-                          (when (or (typep (native-window-app nw) 'lisp-editor-app)
-                                    (typep (native-window-app nw) 'lisp-shell-app)
-                                    (typep (native-window-app nw) 'command-palette-app)
-                                    (typep (native-window-app nw) 'wm-settings-app))
-                            (backend-set-input-grab (engine-backend eng) +hal-grab-keyboard+))
+                          ;; Unfocus Listener prompt whenever clicking a different native window
+                          (when (and (session-listener-win session)
+                                     (not (eq nw (session-listener-win session))))
+                            (setf (listener-app-focused-p
+                                   (native-window-app (session-listener-win session)))
+                                  nil))
+                          (if (or (typep (native-window-app nw) 'lisp-editor-app)
+                                  (typep (native-window-app nw) 'lisp-shell-app)
+                                  (typep (native-window-app nw) 'command-palette-app)
+                                  (typep (native-window-app nw) 'run-launcher-app)
+                                  (typep (native-window-app nw) 'wm-settings-app))
+                              (backend-set-input-grab (engine-backend eng) +hal-grab-keyboard+)
+                              (unless (and (typep (native-window-app nw) 'presentation-listener-app)
+                                           (listener-app-focused-p (native-window-app nw)))
+                                (backend-set-input-grab (engine-backend eng) +hal-grab-none+)))
                           (cond
                             ((and on-titlebar-p (surface-entry-floating-p surf))
                              (%begin-window-drag session surf :move a b))
@@ -1537,6 +1632,9 @@ unified foreign Wayland SSD frames, and native Lisp windows."
             (%handle-session-input session kind a b c d e)))
     (backend-set-emergency-chord backend #x05 111)
     (backend-start backend)
+    (let ((xkb-opt (setting-value :xkb-options)))
+      (when (and (stringp xkb-opt) (> (length xkb-opt) 0))
+        (backend-set-xkb-options backend xkb-opt)))
     (setf (session-display-name session) (backend-display-name backend))
     (backend-wait-events backend 500)
     (engine-tick engine)
@@ -1564,6 +1662,7 @@ unified foreign Wayland SSD frames, and native Lisp windows."
                                     (nested-p t) (headless-p nil)
                                     (width 1280) (height 720) (refresh-hz 60)
                                     (initial-layout :master-stack)
+                                    (launch-listener-p t)
                                     (launch-inspector-p t)
                                     (launch-docs-p nil))
   "Create a Milestone 2 unified desktop session: slim 28px top Genera status &
@@ -1629,6 +1728,12 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
        (when (eq *active-session* session)
          (setf *ui-font-use-mono-p* (eq new-val :mono))
          (%mark-all-native-dirty session))))
+    (register-setting-observer
+     :xkb-options
+     (lambda (name new-val)
+       (declare (ignore name))
+       (when (eq *active-session* session)
+         (backend-set-xkb-options backend (or new-val "")))))
     (setf *fault-observer*
           (lambda (hook cond)
             (declare (ignore hook cond))
@@ -1638,6 +1743,9 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
             (%handle-session-input session kind a b c d e)))
     (backend-set-emergency-chord backend #x05 111)
     (backend-start backend)
+    (let ((xkb-opt (setting-value :xkb-options)))
+      (when (and (stringp xkb-opt) (> (length xkb-opt) 0))
+        (backend-set-xkb-options backend xkb-opt)))
     (setf (session-display-name session) (backend-display-name backend)
           (session-front-panel session) (make-front-panel-state :display-name (session-display-name session)))
     (backend-wait-events backend 500)
@@ -1654,9 +1762,10 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
 
     ;; Launch tileable Native Lisp Windows via DEFINE-APPLICATION!
     ;; All inter-app communication flows through typed DEFINE-COMMAND calls — zero ad-hoc callbacks.
-    (let ((lwin (launch-application 'presentation-listener engine :activity :dev)))
-      (setf (session-listener-win session) lwin)
-      (push lwin (session-native-windows session)))
+    (when launch-listener-p
+      (let ((lwin (launch-application 'presentation-listener engine :activity :dev)))
+        (setf (session-listener-win session) lwin)
+        (push lwin (session-native-windows session))))
 
     (when launch-inspector-p
       (let ((iwin (launch-application 'object-inspector engine :activity :dev)))
@@ -1691,6 +1800,11 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
     (when (session-repl-socket session)
       (ignore-errors (sb-bsd-sockets:socket-close (session-repl-socket session)))
       (setf (session-repl-socket session) nil))
+    (when (and (session-repl-thread session)
+               (sb-thread:thread-alive-p (session-repl-thread session))
+               (not (eq (session-repl-thread session) sb-thread:*current-thread*)))
+      (ignore-errors (sb-thread:terminate-thread (session-repl-thread session)))
+      (setf (session-repl-thread session) nil))
     (when (/= (session-top-bar-tex session) +hal-handle-null+)
       (ignore-errors (backend-destroy-texture (session-backend session)
                                               (session-top-bar-tex session))))
@@ -1842,10 +1956,12 @@ wait for HAL events, and commit to Tier 0 ONLY when scene or native pane state a
         :tcp-repl)))
 
 (defun run-nested-session (&key (width 1280) (height 720) (repl-port 4005))
-  "Launch generix nested inside an existing Wayland desktop (Milestone 2 unified workspace)."
+  "Launch generix nested inside an existing Wayland desktop (clean daily-driver workspace)."
   (let ((session (make-workspace-session :nested-p t :headless-p nil
                                          :width width :height height
-                                         :initial-layout :master-stack)))
+                                         :initial-layout :master-stack
+                                         :launch-listener-p nil
+                                         :launch-inspector-p nil)))
     (unwind-protect
          (progn
            (ignore-errors (load-user-config))
@@ -1853,7 +1969,7 @@ wait for HAL events, and commit to Tier 0 ONLY when scene or native pane state a
              (format t "~%=== generix nested workspace running ===~%")
              (format t "  WAYLAND_DISPLAY=~A~%" (session-display-name session))
              (format t "  Live REPL (~A): 127.0.0.1:~D~%" repl-kind repl-port)
-             (format t "  Keys: Super+p (palette), Super+e (editor), Super+t (shell), Super+, (settings), Super+d (docs), Super+Return (term), Super+Shift+Space (float), Super+1..3 (activities), Super+Esc (quit)~%~%")
+             (format t "  Keys: Super+Space/r (dmenu launcher), Super+p (palette), Super+Return (term), Super+e (editor), Super+t (shell), Super+l (listener), Super+i (inspector), Super+, (settings), Super+Shift+Space (float), Super+f (fullscreen), Super+Esc / Super+Shift+e (quit)~%~%")
              (finish-output)
              (loop while (session-running-p session) do
                (session-step session :timeout-ms 16))))
@@ -1878,11 +1994,13 @@ wait for HAL events, and commit to Tier 0 ONLY when scene or native pane state a
          :wait nil :output nil :error nil)))))
 
 (defun run-standalone-session (&key (repl-port 4005) (spawn-terminal-p t))
-  "Launch generix directly on bare DRM/KMS (Milestone 2 unified workspace).
+  "Launch generix directly on bare DRM/KMS (clean daily-driver workspace).
 Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for safety."
   (let ((session (make-workspace-session :nested-p nil :headless-p nil
                                          :width 0 :height 0
-                                         :initial-layout :master-stack)))
+                                         :initial-layout :master-stack
+                                         :launch-listener-p nil
+                                         :launch-inspector-p nil)))
     (unwind-protect
          (progn
            (ignore-errors (load-user-config))
@@ -1896,7 +2014,8 @@ Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for saf
                      (engine-output-height (session-engine session))
                      (session-display-name session))
              (format t "  Live REPL (~A): 127.0.0.1:~D~%" repl-kind repl-port)
-             (format t "  Safety: Ctrl+Alt+F1..F12 (VT switch in Tier 0), Super+Esc (clean exit)~%~%")
+             (format t "  Safety: Ctrl+Alt+F1..F12 (VT switch in Tier 0), Super+Esc / Super+Shift+e (clean exit)~%")
+             (format t "  Keys: Super+Space/r (dmenu launcher), Super+Return (term), Super+l (listener), Super+i (inspector), Super+, (settings)~%~%")
              (finish-output)
              (when spawn-terminal-p
                (%spawn-terminal session))

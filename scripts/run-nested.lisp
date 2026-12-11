@@ -6,3 +6,4 @@
   (asdf:load-system :generix))
 
 (generix.session:run-nested-session :width 1280 :height 720 :repl-port 4005)
+(sb-ext:exit :code 0)

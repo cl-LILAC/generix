@@ -357,7 +357,24 @@
                                 (declare (ignore hh e))
                                 (setf (setting-value sname :by :settings-ui) ch
                                       (settings-app-status app) (format nil "~S -> ~S" sname ch))))
-                        controls)))))
+                        controls))))
+             ;; XKB Keyboard Options presets (live CapsLock -> L_Ctrl, Swap, Esc)
+             ((eq sname :xkb-options)
+              (dolist (spec '(("[Default]"        "")
+                              ("[Caps -> L_Ctrl]" "ctrl:nocaps")
+                              ("[Swap Caps/Ctrl]" "ctrl:swapcaps")
+                              ("[Caps -> Esc]"    "caps:escape")))
+                (destructuring-bind (lbl opt) spec
+                  (let ((o opt)
+                        (active-p (string= (or val "") opt)))
+                    (push (list lbl s 'presentation-object
+                                (if active-p #x9ECE6AFF #x344363FF)
+                                (lambda (hh e)
+                                  (declare (ignore hh e))
+                                  (setf (setting-value sname :by :settings-ui) o
+                                        (settings-app-status app)
+                                        (format nil "XKB options live -> ~S" o))))
+                          controls))))))
            ;; Always offer [RESET] and [EDIT SOURCE]
            (push (list "[RESET]" s 'presentation-object #xE0AF68FF
                        (lambda (hh e)

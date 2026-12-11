@@ -663,14 +663,17 @@ integrated Genera Mouse-Documentation Strip into CANVAS."
        (push (list "Open Lisp Editor" (lambda () (invoke-command 'open-editor nil))) items)
        (nreverse items)))
     (:shell
-     (list (list "Lisp Shell (Super+t)" (lambda () (invoke-command 'open-shell nil)))
-           (list "Alacritty Terminal"   (lambda () (invoke-command 'spawn-terminal nil)))
-           (list "Command Palette"      (lambda () (invoke-command 'open-palette nil)))))
+     (list (list "Run Launcher (Sup+Spc)" (lambda () (invoke-command 'open-launcher nil)))
+           (list "Lisp Shell (Super+t)"   (lambda () (invoke-command 'open-shell nil)))
+           (list "Alacritty Terminal"     (lambda () (invoke-command 'spawn-terminal nil)))
+           (list "Command Palette"        (lambda () (invoke-command 'open-palette nil)))))
     (:tools
-     (list (list "Settings & Themes"    (lambda () (invoke-command 'open-settings nil)))
-           (list "Document Examiner"    (lambda () (invoke-command 'launch-docs-window nil)))
-           (list "Command Palette"      (lambda () (invoke-command 'open-palette nil)))
-           (list "Visual Probe (Sup+?)" (lambda () (invoke-command 'toggle-probe-mode nil)))))))
+     (list (list "Settings & Keys"        (lambda () (invoke-command 'open-settings nil)))
+           (list "Lisp Listener (Sup+l)"  (lambda () (invoke-command 'open-listener nil)))
+           (list "Object Inspector (Sup+i)" (lambda () (invoke-command 'open-inspector nil)))
+           (list "Document Examiner"      (lambda () (invoke-command 'launch-docs-window nil)))
+           (list "Visual Probe (Sup+?)"   (lambda () (invoke-command 'toggle-probe-mode nil)))
+           (list "Quit Session (Sup+Esc)" (lambda () (invoke-command 'quit-session nil)))))))
 
 (defun render-front-panel-subpanel (canvas fp screen-x screen-y &key editor-win)
   "Render the open CDE pop-up subpanel drawer into CANVAS and return its hit-boxes."

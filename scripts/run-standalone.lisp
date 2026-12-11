@@ -6,3 +6,4 @@
   (asdf:load-system :generix))
 
 (generix.session:run-standalone-session :repl-port 4005 :spawn-terminal-p t)
+(sb-ext:exit :code 0)

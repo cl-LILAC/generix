@@ -136,6 +136,7 @@ typedef enum ctrl_kind {
     CTRL_INJECT_KEY,
     CTRL_CLIPBOARD_SET,
     CTRL_CURSOR_SHAPE,
+    CTRL_SET_XKB_OPTIONS,
     CTRL_STOP
 } ctrl_kind_t;
 
@@ -204,6 +205,7 @@ struct hal_texture_slot {
 };
 
 struct hal_keyboard {
+    struct wl_list       link;
     struct hal_ctx      *ctx;
     struct wlr_keyboard *wlr_keyboard;
     struct wl_listener   modifiers;
@@ -318,6 +320,10 @@ struct hal_ctx {
     struct wl_listener           request_set_primary_selection;
     struct wl_listener           request_set_cursor;
     struct wl_listener           request_set_cursor_shape;
+    struct wl_listener           session_active;
+    struct wl_list               keyboards;
+    pthread_mutex_t              xkb_lock;
+    char                         xkb_options[256];
     struct wl_event_source      *ctrl_source;
     struct wl_event_source      *headless_timer;
 
@@ -1427,6 +1433,43 @@ static void on_xw_new_surface(struct wl_listener *listener, void *data) {
 /* --------------------------------------------------------------------------
  * Input Listeners (Keyboard)
  * -------------------------------------------------------------------------- */
+static void apply_xkb_keymap_to_keyboard(hal_ctx_t *ctx, struct hal_keyboard *kb) {
+    if (!ctx || !kb || !kb->wlr_keyboard) return;
+    char opts[256];
+    pthread_mutex_lock(&ctx->xkb_lock);
+    snprintf(opts, sizeof(opts), "%s", ctx->xkb_options);
+    pthread_mutex_unlock(&ctx->xkb_lock);
+
+    struct xkb_rule_names rules = {0};
+    if (opts[0] != '\0') {
+        rules.options = opts;
+    }
+    struct xkb_context *xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    if (!xkb_ctx) return;
+    struct xkb_keymap *keymap =
+        xkb_keymap_new_from_names(xkb_ctx, &rules, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    if (!keymap) {
+        keymap = xkb_keymap_new_from_names(xkb_ctx, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    }
+    if (keymap) {
+        wlr_keyboard_set_keymap(kb->wlr_keyboard, keymap);
+        xkb_keymap_unref(keymap);
+    }
+    xkb_context_unref(xkb_ctx);
+}
+
+static void on_session_active(struct wl_listener *listener, void *data) {
+    (void)data;
+    hal_ctx_t *ctx = wl_container_of(listener, ctx, session_active);
+    if (ctx->wlr_session && ctx->wlr_session->active) {
+        for (uint32_t i = 0; i < MAX_OUTPUTS; i++) {
+            if (ctx->outputs[i].in_use && ctx->outputs[i].wlr_output) {
+                wlr_output_schedule_frame(ctx->outputs[i].wlr_output);
+            }
+        }
+    }
+}
+
 static void on_keyboard_modifiers(struct wl_listener *listener, void *data) {
     (void)data;
     struct hal_keyboard *kb = wl_container_of(listener, kb, modifiers);
@@ -1455,12 +1498,29 @@ static void on_keyboard_key(struct wl_listener *listener, void *data) {
         wlr_idle_notifier_v1_notify_activity(ctx->idle_notifier, ctx->seat);
     }
 
-    /* Tier 0 hardware VT switching (Ctrl+Alt+F1..F12) for bare DRM standalone safety */
-    if (state == HAL_KEY_PRESSED && ctx->wlr_session &&
-        keysym >= XKB_KEY_XF86Switch_VT_1 && keysym <= XKB_KEY_XF86Switch_VT_12) {
-        unsigned vt = (unsigned)(keysym - XKB_KEY_XF86Switch_VT_1 + 1);
-        wlr_session_change_vt(ctx->wlr_session, vt);
-        return;
+    /* Tier 0 hardware VT switching (Ctrl+Alt+F1..F12) for bare DRM standalone safety.
+     * Check both XKB XF86Switch_VT_* keysyms AND raw evdev KEY_F1..F12 + Ctrl+Alt fallback. */
+    if (state == HAL_KEY_PRESSED && ctx->wlr_session) {
+        unsigned vt = 0u;
+        for (int si = 0; si < nsyms; si++) {
+            if (syms[si] >= XKB_KEY_XF86Switch_VT_1 && syms[si] <= XKB_KEY_XF86Switch_VT_12) {
+                vt = (unsigned)(syms[si] - XKB_KEY_XF86Switch_VT_1 + 1);
+                break;
+            }
+        }
+        if (vt == 0u && (mods & WLR_MODIFIER_CTRL) && (mods & WLR_MODIFIER_ALT)) {
+            if (kev->keycode >= 59u && kev->keycode <= 68u) {
+                vt = (unsigned)(kev->keycode - 59u + 1u); /* KEY_F1..KEY_F10 */
+            } else if (kev->keycode == 87u) {
+                vt = 11u; /* KEY_F11 */
+            } else if (kev->keycode == 88u) {
+                vt = 12u; /* KEY_F12 */
+            }
+        }
+        if (vt >= 1u && vt <= 12u) {
+            wlr_session_change_vt(ctx->wlr_session, vt);
+            return;
+        }
     }
 
     uint32_t em_code = atomic_load_explicit(&ctx->emergency_keycode, memory_order_relaxed);
@@ -1488,6 +1548,7 @@ static void on_keyboard_key(struct wl_listener *listener, void *data) {
 static void on_keyboard_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct hal_keyboard *kb = wl_container_of(listener, kb, destroy);
+    wl_list_remove(&kb->link);
     wl_list_remove(&kb->modifiers.link);
     wl_list_remove(&kb->key.link);
     wl_list_remove(&kb->destroy.link);
@@ -1648,12 +1709,9 @@ static void on_new_input(struct wl_listener *listener, void *data) {
         if (!kb) return;
         kb->ctx = ctx;
         kb->wlr_keyboard = wlr_kb;
+        wl_list_insert(&ctx->keyboards, &kb->link);
 
-        struct xkb_context *xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-        struct xkb_keymap *keymap = xkb_keymap_new_from_names(xkb_ctx, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS);
-        wlr_keyboard_set_keymap(wlr_kb, keymap);
-        xkb_keymap_unref(keymap);
-        xkb_context_unref(xkb_ctx);
+        apply_xkb_keymap_to_keyboard(ctx, kb);
         wlr_keyboard_set_repeat_info(wlr_kb, 25, 600);
 
         kb->modifiers.notify = on_keyboard_modifiers;
@@ -1814,6 +1872,15 @@ static int on_ctrl_readable(int fd, uint32_t mask, void *data) {
                                        hal_cursor_shape_to_xcursor(msg.a));
             }
             break;
+        case CTRL_SET_XKB_OPTIONS: {
+            struct hal_keyboard *kb;
+            wl_list_for_each(kb, &ctx->keyboards, link) {
+                apply_xkb_keymap_to_keyboard(ctx, kb);
+                wlr_seat_set_keyboard(ctx->seat, kb->wlr_keyboard);
+                wlr_seat_keyboard_notify_modifiers(ctx->seat, &kb->wlr_keyboard->modifiers);
+            }
+            break;
+        }
         case CTRL_STOP:
             wl_display_terminate(ctx->wl_display);
             break;
@@ -2025,6 +2092,11 @@ static void *wlr_thread_main(void *arg) {
         signal_init(ctx, -2);
         return NULL;
     }
+    wl_list_init(&ctx->keyboards);
+    if (ctx->wlr_session) {
+        ctx->session_active.notify = on_session_active;
+        wl_signal_add(&ctx->wlr_session->events.active, &ctx->session_active);
+    }
 
     ctx->renderer = wlr_renderer_autocreate(ctx->backend);
     if (!ctx->renderer) {
@@ -2173,6 +2245,9 @@ static void *wlr_thread_main(void *arg) {
         wlr_xwayland_destroy(ctx->xwayland);
         ctx->xwayland = NULL;
     }
+    if (ctx->wlr_session) {
+        wl_list_remove(&ctx->session_active.link);
+    }
     wl_list_remove(&ctx->new_output.link);
     wl_list_remove(&ctx->new_xdg_toplevel.link);
     wl_list_remove(&ctx->new_xdg_popup.link);
@@ -2196,6 +2271,10 @@ static void *wlr_thread_main(void *arg) {
     wlr_allocator_destroy(ctx->allocator);
     wlr_renderer_destroy(ctx->renderer);
     wlr_backend_destroy(ctx->backend);
+    if (ctx->wlr_session) {
+        wlr_session_destroy(ctx->wlr_session);
+        ctx->wlr_session = NULL;
+    }
     wl_display_destroy(ctx->wl_display);
     return NULL;
 }
@@ -2270,6 +2349,11 @@ hal_ctx_t *hal_create(const hal_config_t *cfg) {
     pthread_cond_init(&ctx->cap_cond, NULL);
     pthread_mutex_init(&ctx->clip_lock, NULL);
     ctx->clip_read_fd = -1;
+    pthread_mutex_init(&ctx->xkb_lock, NULL);
+    const char *env_xkb = getenv("XKB_DEFAULT_OPTIONS");
+    if (env_xkb && env_xkb[0] != '\0') {
+        snprintf(ctx->xkb_options, sizeof(ctx->xkb_options), "%s", env_xkb);
+    }
 
     ctx->primary_seat = make_handle(1, 0);
     return ctx;
@@ -2288,6 +2372,7 @@ void hal_destroy(hal_ctx_t *ctx) {
     pthread_cond_destroy(&ctx->cap_cond);
     pthread_mutex_destroy(&ctx->cap_lock);
     pthread_mutex_destroy(&ctx->clip_lock);
+    pthread_mutex_destroy(&ctx->xkb_lock);
     pthread_mutex_destroy(&ctx->tex_lock);
     pthread_mutex_destroy(&ctx->ctrl_lock);
     pthread_cond_destroy(&ctx->init_cond);
@@ -2622,4 +2707,14 @@ void hal_inject_key(hal_ctx_t *ctx, uint32_t keycode, uint32_t keysym,
         .d = state,
     };
     push_ctrl(ctx, msg);
+}
+
+int hal_set_xkb_options(hal_ctx_t *ctx, const char *options) {
+    if (!ctx) return -1;
+    pthread_mutex_lock(&ctx->xkb_lock);
+    snprintf(ctx->xkb_options, sizeof(ctx->xkb_options), "%s", options ? options : "");
+    pthread_mutex_unlock(&ctx->xkb_lock);
+    ctrl_msg_t msg = { .kind = CTRL_SET_XKB_OPTIONS };
+    push_ctrl(ctx, msg);
+    return 0;
 }

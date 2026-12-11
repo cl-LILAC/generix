@@ -119,7 +119,9 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
   (:generic backend-clipboard-get (backend)
    "Return current UTF-8 text from the system Wayland clipboard, or NIL if empty.")
   (:generic backend-set-cursor-shape (backend seat-id shape)
-   "Set the compositor pointer cursor shape (HAL_CURSOR_*)."))
+   "Set the compositor pointer cursor shape (HAL_CURSOR_*).")
+  (:generic backend-set-xkb-options (backend options)
+   "Apply XKB keyboard options string live (e.g. \"ctrl:nocaps\" or \"ctrl:swapcaps\")."))
 
 ;;; ---------------------------------------------------------------------------
 ;;; SBCL Native FFI (sb-alien) to c/hal.h
@@ -322,6 +324,11 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
   (ctx sb-sys:system-area-pointer)
   (out-buf sb-sys:system-area-pointer)
   (cap (sb-alien:unsigned 32)))
+
+(sb-alien:define-alien-routine ("hal_set_xkb_options" %hal-set-xkb-options)
+    sb-alien:int
+  (ctx sb-sys:system-area-pointer)
+  (options sb-alien:c-string))
 
 (defvar *loaded-hal-library* nil)
 
@@ -706,6 +713,9 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
 
 (defmethod backend-set-cursor-shape ((backend c-hal-backend) seat-id shape)
   (%hal-cursor-set-shape (c-hal-backend-ctx backend) seat-id shape))
+
+(defmethod backend-set-xkb-options ((backend c-hal-backend) options)
+  (%hal-set-xkb-options (c-hal-backend-ctx backend) (or options "")))
 
 ;; Mock test helpers
 (defun hal-mock-inject-surface-map (backend app-id title w h)

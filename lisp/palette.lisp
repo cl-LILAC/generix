@@ -468,3 +468,268 @@
     (:title "Command Palette" :default-activity :dev)
   "Floating fuzzy launcher for commands, apps, files, windows, buffers, and live desktop registries."
   (make-instance 'command-palette-app))
+
+;;; ---------------------------------------------------------------------------
+;;; 4. Dedicated dmenu-Style Run Launcher (Super+Space / Super+r)
+;;; ---------------------------------------------------------------------------
+
+(defvar *path-bin-cache* nil)
+(defvar *path-bin-scanned-p* nil)
+
+(defun %split-colon-path (str)
+  (let ((res '()) (start 0) (len (length str)))
+    (loop for i from 0 to len do
+      (when (or (= i len) (char= (char str i) #\:))
+        (when (> i start)
+          (push (subseq str start i) res))
+        (setf start (1+ i))))
+    (nreverse res)))
+
+(defun refresh-path-executables ()
+  "Scan $PATH directories once and cache sorted unique executable command names (dmenu_run style)."
+  (let ((path-str (or (sb-ext:posix-getenv "PATH") "/usr/local/bin:/usr/bin:/bin"))
+        (seen (make-hash-table :test #'equal))
+        (bins '()))
+    (dolist (dir (%split-colon-path path-str))
+      (let ((dp (ignore-errors (uiop:ensure-directory-pathname dir))))
+        (when dp
+          (dolist (p (ignore-errors (directory (merge-pathnames (make-pathname :name :wild :type :wild) dp))))
+            (unless (uiop:directory-pathname-p p)
+              (let ((name (file-namestring p)))
+                (when (and name (> (length name) 0) (not (gethash name seen)))
+                  (setf (gethash name seen) t)
+                  (push name bins))))))))
+    (setf *path-bin-cache* (sort bins #'string<)
+          *path-bin-scanned-p* t)
+    *path-bin-cache*))
+
+(defun list-path-executables ()
+  (unless *path-bin-scanned-p*
+    (refresh-path-executables))
+  *path-bin-cache*)
+
+(defun %spawn-raw-command (cmd-str display-name xdisplay-name)
+  "Launch an arbitrary shell command line asynchronously with Generix's Wayland/XWayland env."
+  (let ((env-args (append (when (and (stringp display-name) (> (length display-name) 0))
+                            (list (format nil "WAYLAND_DISPLAY=~A" display-name)))
+                          (when (and (stringp xdisplay-name) (> (length xdisplay-name) 0))
+                            (list (format nil "DISPLAY=~A" xdisplay-name)))
+                          (list "XDG_SESSION_TYPE=wayland"
+                                "XDG_CURRENT_DESKTOP=generix"
+                                "MOZ_ENABLE_WAYLAND=1"
+                                "QT_QPA_PLATFORM=wayland"
+                                "WINIT_UNIX_BACKEND=wayland"
+                                "/bin/sh" "-c" cmd-str))))
+    (ignore-errors
+      (sb-ext:run-program "/usr/bin/env" env-args :wait nil :output nil :error nil))
+    cmd-str))
+
+(defclass run-launcher-app ()
+  ((query          :initform ""  :accessor launcher-query)
+   (all-items      :initform nil :accessor %launcher-all-items)
+   (results        :initform nil :accessor launcher-results)
+   (selected-index :initform 0   :accessor launcher-selected-index)
+   (display-name   :initform ""  :accessor %launcher-display-name)
+   (xdisplay-name  :initform ""  :accessor %launcher-xdisplay-name))
+  (:documentation "Fast dmenu-style application & $PATH executable launcher (Super+Space / Super+r)."))
+
+(defmethod app-title ((app run-launcher-app))
+  (declare (ignore app))
+  "Run Launcher (dmenu)")
+
+(defun %refilter-launcher (app)
+  (let* ((q (string-trim '(#\Space #\Tab) (launcher-query app)))
+         (sp (position #\Space q))
+         (prog-q (if sp (subseq q 0 sp) q))
+         (scored '()))
+    (dolist (it (%launcher-all-items app))
+      (let* ((s1 (%fuzzy-score prog-q (palette-item-label it)))
+             (s2 (when (eq (palette-item-kind it) :desk)
+                   (%fuzzy-score prog-q (palette-item-detail it))))
+             (bonus (if (eq (palette-item-kind it) :desk) 40 0))
+             (best (cond ((and s1 s2) (+ bonus (max s1 (truncate s2 2))))
+                         (s1 (+ bonus s1))
+                         (s2 (+ bonus (truncate s2 2)))
+                         (t nil))))
+        (when best
+          (push (cons best it) scored))))
+    (setf scored (sort scored #'> :key #'car)
+          (launcher-results app) (mapcar #'cdr (subseq scored 0 (min 60 (length scored))))
+          (launcher-selected-index app) 0)))
+
+(defun launcher-refresh-candidates (app engine)
+  "Populate dmenu candidates from installed XDG .desktop apps + $PATH executables."
+  (let ((disp (ignore-errors (backend-display-name (engine-backend engine))))
+        (xdisp (ignore-errors (backend-xwayland-display (engine-backend engine))))
+        (seen-names (make-hash-table :test #'equalp))
+        (items '()))
+    (setf (%launcher-display-name app) (or disp "")
+          (%launcher-xdisplay-name app) (or xdisp ""))
+    ;; 1) Installed XDG .desktop applications first
+    (dolist (dapp (list-desktop-apps))
+      (let ((da dapp))
+        (setf (gethash (desktop-app-name da) seen-names) t)
+        (push (make-palette-item
+               :kind :desk
+               :label (desktop-app-name da)
+               :detail (if (> (length (desktop-app-comment da)) 0)
+                           (desktop-app-comment da)
+                           (desktop-app-exec da))
+               :object da
+               :action-fn (lambda () (launch-desktop-app da disp xdisp)))
+              items)))
+    ;; 2) All executables on $PATH (dmenu_run parity)
+    (dolist (bin (list-path-executables))
+      (unless (gethash bin seen-names)
+        (let ((b bin))
+          (push (make-palette-item
+                 :kind :bin
+                 :label b
+                 :detail "Executable on $PATH"
+                 :object b
+                 :action-fn (lambda () (%spawn-raw-command b disp xdisp)))
+                items))))
+    (setf (%launcher-all-items app) (nreverse items)
+          (launcher-query app) ""
+          (launcher-selected-index app) 0)
+    (%refilter-launcher app)
+    (length (launcher-results app))))
+
+(defun launcher-execute-selected (app win eng &key force-raw-p)
+  "Launch highlighted app/binary (or raw typed command if FORCE-RAW-P or arguments present)."
+  (let* ((raw (string-trim '(#\Space #\Tab) (launcher-query app)))
+         (res (launcher-results app))
+         (idx (launcher-selected-index app))
+         (chosen (and (not force-raw-p)
+                      (null (position #\Space raw))
+                      res (< idx (length res)) (nth idx res))))
+    (backend-set-input-grab (engine-backend eng) +hal-grab-none+)
+    (invoke-command 'close-window (window-entry win))
+    (cond
+      (chosen
+       (when (functionp (palette-item-action-fn chosen))
+         (funcall (palette-item-action-fn chosen)))
+       chosen)
+      ((> (length raw) 0)
+       (%spawn-raw-command raw (%launcher-display-name app) (%launcher-xdisplay-name app))
+       raw)
+      (t nil))))
+
+(defmethod app-handle-scroll ((app run-launcher-app) win eng dx dy discrete)
+  (declare (ignore eng dx))
+  (let ((delta (cond ((/= discrete 0) discrete)
+                     ((> dy 0.0f0) 1)
+                     ((< dy 0.0f0) -1)
+                     (t 0)))
+        (n (length (launcher-results app))))
+    (when (and (> n 0) (/= delta 0))
+      (setf (launcher-selected-index app)
+            (max 0 (min (1- n) (+ (launcher-selected-index app) delta)))
+            (native-window-dirty-p win) t)
+      t)))
+
+(defmethod app-handle-click ((app run-launcher-app) win eng box)
+  (let ((idx (position (presentation-box-object box) (launcher-results app))))
+    (when idx
+      (setf (launcher-selected-index app) idx)
+      (launcher-execute-selected app win eng))))
+
+(defmethod app-handle-key ((app run-launcher-app) win eng kc ks mods st)
+  (declare (ignore kc))
+  (when (= st +hal-key-pressed+)
+    (let ((ctrl-p (logtest mods #x04))
+          (shift-p (logtest mods #x01))
+          (n (length (launcher-results app))))
+      (cond
+        ((= ks #xFF1B) ;; Escape -> close launcher cleanly
+         (backend-set-input-grab (engine-backend eng) +hal-grab-none+)
+         (invoke-command 'close-window (window-entry win))
+         t)
+        ((= ks #xFF0D) ;; Return -> launch selected (Shift+Return forces raw typed command)
+         (launcher-execute-selected app win eng :force-raw-p shift-p)
+         t)
+        ((or (= ks #xFF09) (= ks #xFF54) (and ctrl-p (or (= ks #x6E) (= ks #x6A)))) ;; Tab/Down/C-n
+         (when (> n 0)
+           (setf (launcher-selected-index app) (mod (1+ (launcher-selected-index app)) n)))
+         t)
+        ((or (= ks #xFF52) (and ctrl-p (or (= ks #x70) (= ks #x6B)))) ;; Up/C-p
+         (when (> n 0)
+           (setf (launcher-selected-index app) (mod (1- (launcher-selected-index app)) n)))
+         t)
+        ((= ks #xFF08) ;; BackSpace
+         (let ((q (launcher-query app)))
+           (when (> (length q) 0)
+             (setf (launcher-query app) (subseq q 0 (1- (length q))))
+             (%refilter-launcher app)))
+         t)
+        ((and (>= ks #x20) (<= ks #x7E) (not ctrl-p))
+         (setf (launcher-query app)
+               (concatenate 'string (launcher-query app) (string (code-char ks))))
+         (%refilter-launcher app)
+         t)
+        (t nil)))))
+
+(defmethod app-render ((app run-launcher-app) pane)
+  (let* ((c (pane-ctx-canvas pane))
+         (th (active-theme))
+         (cr (theme-chrome-ramp th))
+         (ar (theme-active-ramp th))
+         (res (launcher-results app))
+         (sel (launcher-selected-index app))
+         (n (length res)))
+    (pane-header pane "Run Launcher (dmenu)"
+                 :badge (format nil "~D APPS" n))
+    (pane-input-box pane "RUN: " (launcher-query app) :focused-p t)
+    (let* ((cx (pane-ctx-content-x pane))
+           (cw (pane-ctx-content-w pane))
+           (cy-end (+ (pane-ctx-content-y pane) (pane-ctx-content-h pane)))
+           (well-x (+ cx 4))
+           (y0 (pane-ctx-cursor-y pane))
+           (well-w (max 80 (- cw 8)))
+           (well-h (max 36 (- cy-end y0 24)))
+           (row-h 24)
+           (vis (max 1 (truncate (- well-h 6) row-h)))
+           (scroll (max 0 (min (max 0 (- n vis)) (- sel (truncate vis 2))))))
+      (canvas-fill-bevel-rect c well-x y0 well-w well-h
+                              (theme-well-base th) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                              :bevel 2 :sunken-p t)
+      (if (null res)
+          (canvas-draw-text c (format nil "Press Return to run raw command: ~A" (launcher-query app))
+                            (+ well-x 8) (+ y0 8) (theme-syn-kw th) :font :mono)
+          (dotimes (r (min vis (- n scroll)))
+            (let* ((idx (+ scroll r))
+                   (it (nth idx res))
+                   (ry (+ y0 3 (* r row-h)))
+                   (sel-p (= idx sel))
+                   (desk-p (eq (palette-item-kind it) :desk))
+                   (badge (if desk-p "[APP]" "[BIN]"))
+                   (bcol (if desk-p #xF7768EFF #x9ECE6AFF)))
+              (when sel-p
+                (canvas-fill-bevel-rect c (+ well-x 3) ry (- well-w 6) (- row-h 2)
+                                        (bevel-ramp-base ar) (bevel-ramp-hi ar) (bevel-ramp-lo ar)
+                                        :bevel 1))
+              (canvas-draw-text c badge (+ well-x 8) (+ ry 4)
+                                (if sel-p (bevel-ramp-fg ar) bcol) :font :mono-small)
+              (let* ((lx (+ well-x 60))
+                     (lbl (truncate-text (palette-item-label it) 32))
+                     (dx (+ lx (measure-text lbl :font :mono) 12)))
+                (canvas-draw-text c lbl lx (+ ry 4)
+                                  (if sel-p (bevel-ramp-fg ar) (theme-well-fg th)) :font :mono)
+                (when (< dx (- (+ well-x well-w) 18))
+                  (canvas-draw-text c (truncate-text (palette-item-detail it)
+                                                     (max 4 (truncate (- (+ well-x well-w) dx 10) 7)))
+                                    dx (+ ry 4)
+                                    (if sel-p (bevel-ramp-fg ar) (theme-muted-fg th))
+                                    :font :ui-small)))
+              (pane-record-box pane (+ well-x 3) ry (- well-w 6) (- row-h 2)
+                               it 'presentation-object (palette-item-label it))))))
+    (let ((fy (- (+ (pane-ctx-content-y pane) (pane-ctx-content-h pane)) 20)))
+      (canvas-draw-groove c (+ (pane-ctx-content-x pane) 2) fy (- (pane-ctx-content-w pane) 4)
+                          :orientation :horizontal :hi-rgba (bevel-ramp-hi cr) :lo-rgba (bevel-ramp-lo cr))
+      (canvas-draw-text c "Enter: launch | Shift+Enter: run exact command | Tab/Up/Down: select | Esc: close"
+                        (+ (pane-ctx-content-x pane) 6) (+ fy 4) (bevel-ramp-fg cr) :font :ui-small))))
+
+(define-application run-launcher
+    (:title "Run Launcher (dmenu)" :default-activity :dev)
+  "Fast dmenu-style launcher for installed .desktop apps and $PATH executables."
+  (make-instance 'run-launcher-app))

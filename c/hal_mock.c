@@ -336,6 +336,11 @@ const char *hal_get_xwayland_display(hal_ctx_t *ctx) {
     return "";
 }
 
+int hal_set_xkb_options(hal_ctx_t *ctx, const char *options) {
+    (void)ctx; (void)options;
+    return 0;
+}
+
 int hal_capture_rgba(hal_ctx_t *ctx, hal_handle_t output_id,
                      uint8_t *out_rgba, uint32_t max_bytes,
                      uint32_t *out_width, uint32_t *out_height) {
