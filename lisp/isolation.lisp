@@ -73,7 +73,7 @@ Symbol-backed hooks automatically pick up live (DEFUN ...) redefinitions on the 
                           (guarded-hook-last-good-fn hook))))
         (setf (guarded-hook-active-fn hook) recovery))
       (let ((obs *fault-observer*))
-        (when (functionp obs)
+        (when (or (functionp obs) (and (symbolp obs) (fboundp obs)))
           (ignore-errors (funcall obs hook safe-cond)))))))
 
 (declaim (inline %resolve-hook-fn))
