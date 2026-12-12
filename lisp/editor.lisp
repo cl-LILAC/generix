@@ -1,7 +1,11 @@
 (in-package #:generix.editor)
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (require :sb-introspect))
+  (require :sb-introspect)
+  (export '(buffer-revision buffer-move buffer-insert-char buffer-insert-text
+            buffer-newline buffer-backspace buffer-delete-char buffer-delete-line buffer-undo
+            buffer-replace-text buffer-syntax-spans buffer-matching-paren buffer-form-at-point
+            buffer-definition-line buffer-source-location)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 1. Editor Buffer (CLOS class: Adjustable Line Vector + Undo + Sandbox Mode)
@@ -16,6 +20,7 @@
    (scroll-line  :initarg :scroll-line  :initform 0           :accessor buffer-scroll-line)
    (scroll-col   :initarg :scroll-col   :initform 0           :accessor buffer-scroll-col)
    (modified-p   :initarg :modified-p   :initform nil         :accessor buffer-modified-p)
+   (revision           :initform 0 :accessor buffer-revision)
    (undo-stack         :initform nil                                :accessor %buffer-undo-stack)
    (visual-anchor-line :initform 0                                  :accessor %buffer-visual-anchor-line)
    (visual-anchor-col  :initform 0                                  :accessor %buffer-visual-anchor-col)
@@ -101,17 +106,20 @@
     (list copy (buffer-cursor-line buf) (buffer-cursor-col buf))))
 
 (defun %buffer-push-undo (buf)
+  (incf (buffer-revision buf))
   (push (%buffer-snapshot buf) (%buffer-undo-stack buf))
   (when (> (length (%buffer-undo-stack buf)) 64)
     (setf (%buffer-undo-stack buf) (subseq (%buffer-undo-stack buf) 0 64))))
 
-(defun %buffer-undo (buf)
+(defun buffer-undo (buf)
   (when (%buffer-undo-stack buf)
+    (incf (buffer-revision buf))
     (destructuring-bind (old-lines old-l old-c) (pop (%buffer-undo-stack buf))
       (setf (buffer-lines buf) old-lines
             (buffer-cursor-line buf) old-l
             (buffer-cursor-col buf) old-c
-            (buffer-modified-p buf) t)
+            (buffer-modified-p buf) t
+            (buffer-package-name buf) (%detect-buffer-package old-lines))
       t)))
 
 (defun %clamp-cursor (buf &optional (insert-p nil))
@@ -221,6 +229,7 @@
           (t
            (let ((start i))
              (loop while (and (< i len) (%sym-char-p (char line i))) do (incf i))
+             (when (= i start) (incf i)) ; control character outside a token
              (let* ((tok (subseq line start i))
                     (col (cond
                            ((and (> (length tok) 0) (char= (char tok 0) #\:)) c-kw)
@@ -358,21 +367,10 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
               ((char= cc #\;) (return))
               ((char= cc #\") (setf in-str t))
               ((char= cc #\()
-               ;; Capture head token right after '('
-               (let* ((t0 (1+ c))
-                      (t1 t0))
-                 (loop while (and (< t1 sl) (%sym-char-p (char s t1))) do (incf t1))
-                 (push (list c (subseq s t0 t1)) stack)))
+               (push c stack))
               ((char= cc #\))
                (when stack (pop stack))))))))
-    (if (null stack)
-        0
-        (destructuring-bind (open-col head) (first stack)
-          (if (or (member head *lisp-definers* :test #'string-equal)
-                  (member head *lisp-specials* :test #'string-equal)
-                  (and (>= (length head) 4) (string-equal "with-" (subseq head 0 5))))
-              (+ open-col 2)
-              (+ open-col 2))))))
+    (if stack (+ (car stack) 2) 0)))
 
 (defun %symbol-name-at-point (lines cur-line cur-col)
   (let* ((s (aref lines cur-line))
@@ -408,7 +406,7 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
                   return sym)))))
 
 (defun %find-symbol-source-location (sym)
-  "Return (VALUES PATHNAME LINE-NUMBER) for SYM via sb-introspect and text search."
+  "Return (VALUES PATHNAME DEFINITION-NAME) for SYM via SB-INTROSPECT."
   (when (symbolp sym)
     (let* ((sources (ignore-errors (sb-introspect:find-definition-sources-by-name sym :function)))
            (sources (or sources (ignore-errors (sb-introspect:find-definition-sources-by-name sym :macro))))
@@ -615,12 +613,12 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
         ((and line (integerp line))
          (editor-jump-to-line app line))
         (symbol-name
-         (let ((found-l (%find-definition-line-in-buffer buf symbol-name)))
+         (let ((found-l (buffer-definition-line buf symbol-name)))
            (when found-l (editor-jump-to-line app found-l)))))
       buf)))
 
-(defun %find-definition-line-in-buffer (buf sym-name)
-  "Locate line index defining SYM-NAME inside BUF's lines."
+(defun buffer-definition-line (buf sym-name)
+  "Return the one-based line defining SYM-NAME in BUF."
   (let* ((lines (buffer-lines buf))
          (target (string-downcase (princ-to-string sym-name)))
          (prefixes (list (format nil "(defun ~A" target)
@@ -643,7 +641,7 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
                       (and (>= (length low) (length p))
                            (string= p (subseq low 0 (length p)))))
                     prefixes)
-          (return-from %find-definition-line-in-buffer (1+ i)))))
+          (return-from buffer-definition-line (1+ i)))))
     nil))
 
 (defun editor-switch-buffer (app &optional target-name)
@@ -666,12 +664,41 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
           (buffer-scroll-line buf) (max 0 (- idx 4)))
     idx))
 
+(defun buffer-syntax-spans (buf line &optional (theme (active-theme)))
+  (%scan-lisp-line (aref (buffer-lines buf) line) theme))
+
+(defun buffer-matching-paren (buf)
+  (%find-matching-paren (buffer-lines buf) (buffer-cursor-line buf) (buffer-cursor-col buf)))
+
+(defun buffer-form-at-point (buf)
+  "Return source text and its inclusive, zero-based start/end lines."
+  (%extract-toplevel-form (buffer-lines buf) (buffer-cursor-line buf)))
+
+(defun buffer-source-location (buf &optional (name (%symbol-name-at-point
+                                                    (buffer-lines buf) (buffer-cursor-line buf)
+                                                    (buffer-cursor-col buf))))
+  "Return a definition pathname and symbol name suitable for BUFFER-DEFINITION-LINE."
+  (when name
+    (%find-symbol-source-location
+     (if (symbolp name) name (%resolve-symbol-for-jump name (buffer-package-name buf))))))
+
+(defun buffer-replace-text (buf text)
+  "Replace the document as one undoable edit, retaining its identity."
+  (%buffer-push-undo buf)
+  (let ((lines (%string->lines-vector text)))
+    (setf (buffer-lines buf) lines
+          (buffer-package-name buf) (%detect-buffer-package lines)
+          (buffer-cursor-line buf) 0 (buffer-cursor-col buf) 0
+          (buffer-scroll-line buf) 0 (buffer-scroll-col buf) 0
+          (buffer-modified-p buf) t))
+  buf)
+
 (defun editor-jump-to-symbol (app sym-or-name)
   (let* ((buf (editor-current-buffer app))
          (sym (if (symbolp sym-or-name)
                   sym-or-name
                   (%resolve-symbol-for-jump sym-or-name (buffer-package-name buf)))))
-    (multiple-value-bind (path sname) (%find-symbol-source-location sym)
+    (multiple-value-bind (path sname) (buffer-source-location buf sym)
       (if path
           (progn
             (editor-open-file app path :symbol-name sname)
@@ -689,12 +716,12 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
 
 (defun %ensure-sandbox-worker (app mode)
   (let ((wk (if (eq mode :generix) (%editor-generix-worker app) (%editor-bare-worker app))))
-    (when (and wk (not (member (worker-status wk) '(:ready :busy))))
+    (when (and wk (not (member (worker-status wk) '(:starting :ready :busy))))
       (ignore-errors (destroy-worker wk))
       (setf wk nil))
     (unless wk
       (setf wk (spawn-worker (if (eq mode :generix) "editor-sandbox-generix" "editor-sandbox-bare")
-                             :mode mode
+                             :mode mode :wait-p nil
                              :memory-mb (if (eq mode :generix) 256 128)))
       (if (eq mode :generix)
           (setf (%editor-generix-worker app) wk)
@@ -728,7 +755,7 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
          (pkg (%detect-buffer-package (buffer-lines buf))))
     (setf (buffer-package-name buf) pkg)
     (multiple-value-bind (form-str sline eline)
-        (%extract-toplevel-form (buffer-lines buf) (buffer-cursor-line buf))
+        (buffer-form-at-point buf)
       (declare (ignore sline eline))
       (unless form-str
         (setf (editor-status-message app) "No top-level (...) form found at cursor.")
@@ -789,7 +816,7 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
 (defun editor-poll-sandbox (app)
   "Non-blocking poll of APP's active Layer 2 sandbox worker. Returns result if completed."
   (let ((wk (editor-sandbox-worker app)))
-    (when (and wk (eq (worker-status wk) :busy))
+    (when wk
       (let ((res (worker-poll-result wk)))
         (when res
           (%apply-sandbox-result app res))))))
@@ -830,7 +857,7 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
 ;;; 6. Buffer Editing Primitives & Ex-Minibuffer Commands
 ;;; ---------------------------------------------------------------------------
 
-(defun %insert-char (buf ch)
+(defun buffer-insert-char (buf ch)
   (%buffer-push-undo buf)
   (let* ((lines (buffer-lines buf))
          (l (buffer-cursor-line buf))
@@ -841,7 +868,7 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
           (buffer-cursor-col buf) (1+ c)
           (buffer-modified-p buf) t)))
 
-(defun %insert-newline-indented (buf)
+(defun buffer-newline (buf)
   (%buffer-push-undo buf)
   (let* ((lines (buffer-lines buf))
          (l (buffer-cursor-line buf))
@@ -861,7 +888,7 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
             (buffer-cursor-col buf) indent
             (buffer-modified-p buf) t))))
 
-(defun %backspace-char (buf)
+(defun buffer-backspace (buf)
   (let* ((lines (buffer-lines buf))
          (l (buffer-cursor-line buf))
          (c (buffer-cursor-col buf)))
@@ -885,7 +912,7 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
                (buffer-cursor-col buf) new-col
                (buffer-modified-p buf) t))))))
 
-(defun %delete-char-at-cursor (buf)
+(defun buffer-delete-char (buf)
   (let* ((lines (buffer-lines buf))
          (l (buffer-cursor-line buf))
          (c (buffer-cursor-col buf))
@@ -896,7 +923,7 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
             (buffer-modified-p buf) t)
       (%clamp-cursor buf nil))))
 
-(defun %delete-line (buf)
+(defun buffer-delete-line (buf)
   (%buffer-push-undo buf)
   (let* ((lines (buffer-lines buf))
          (l (buffer-cursor-line buf))
@@ -1013,6 +1040,14 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
     (when (or (null text) (zerop (length text)))
       (setf (editor-status-message app) "Clipboard and yank register are empty.")
       (return-from %paste-text nil))
+    (buffer-insert-text buf text :before-p before-p :insert-p insert-p)
+    (setf (editor-status-message app) (format nil "Pasted ~D chars." (length text)))
+    t))
+
+(defun buffer-insert-text (buf text &key before-p (insert-p t))
+  "Insert literal (possibly multiline) TEXT with one undo record. In normal
+mode a trailing newline uses linewise paste semantics."
+  (when (plusp (length text))
     (%buffer-push-undo buf)
     (let* ((lines (buffer-lines buf))
            (l (buffer-cursor-line buf))
@@ -1060,8 +1095,7 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
                   (setf (aref lines (+ l extra)) (concatenate 'string (aref plines (1- k)) tail)
                         (buffer-cursor-line buf) (+ l extra)
                         (buffer-cursor-col buf) (length (aref plines (1- k)))))))))
-    (setf (buffer-modified-p buf) t
-          (editor-status-message app) (format nil "Pasted ~D chars." (length text)))
+    (setf (buffer-modified-p buf) t)
     (%clamp-cursor buf insert-p)
     t))
 
@@ -1242,11 +1276,9 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
       ((>= cc (+ sc vc))
        (setf (buffer-scroll-col buf) (max 0 (- cc vc -4)))))))
 
-(defun %dispatch-editor-action (app win eng action)
-  (declare (ignore win))
-  (let* ((buf (editor-current-buffer app))
-         (lines (buffer-lines buf))
-         (insert-p (eq (editor-mode app) :insert)))
+(defun buffer-move (buf action &key insert-p)
+  "Apply a navigation action; return true when recognized."
+  (let ((lines (buffer-lines buf)))
     (case action
       (:move-left
        (setf (buffer-cursor-col buf) (max 0 (1- (buffer-cursor-col buf)))))
@@ -1287,6 +1319,17 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
       (:page-down
        (setf (buffer-cursor-line buf) (min (1- (length lines)) (+ (buffer-cursor-line buf) 12)))
        (%clamp-cursor buf insert-p))
+      (otherwise (return-from buffer-move nil)))
+    t))
+
+(defun %dispatch-editor-action (app win eng action)
+  (declare (ignore win))
+  (let* ((buf (editor-current-buffer app))
+         (lines (buffer-lines buf))
+         (insert-p (eq (editor-mode app) :insert)))
+    (when (buffer-move buf action :insert-p insert-p)
+      (return-from %dispatch-editor-action t))
+    (case action
       (:enter-insert
        (setf (editor-mode app) :insert
              (editor-status-message app) "-- INSERT -- (Esc -> Normal | C-c C-c sandbox | C-c C-p promote)"))
@@ -1298,7 +1341,7 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
       (:open-below
        (setf (editor-mode app) :insert
              (buffer-cursor-col buf) (length (aref lines (buffer-cursor-line buf))))
-       (%insert-newline-indented buf))
+       (buffer-newline buf))
       (:open-above
        (%buffer-push-undo buf)
        (let ((l (buffer-cursor-line buf))
@@ -1352,16 +1395,16 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
              (editor-minibuffer-text app) ""))
       (:search-next (%search-in-buffer app (editor-search-pattern app) :backward-p nil))
       (:search-prev (%search-in-buffer app (editor-search-pattern app) :backward-p t))
-      (:newline-and-indent (%insert-newline-indented buf))
-      (:backspace (%backspace-char buf))
+      (:newline-and-indent (buffer-newline buf))
+      (:backspace (buffer-backspace buf))
       (:insert-tab
-       (%insert-char buf #\Space)
-       (%insert-char buf #\Space))
-      (:delete-char (%delete-char-at-cursor buf))
+       (buffer-insert-char buf #\Space)
+       (buffer-insert-char buf #\Space))
+      (:delete-char (buffer-delete-char buf))
       (:delete-line
        (let ((line-text (concatenate 'string (aref lines (buffer-cursor-line buf)) (string #\Newline))))
          (%yank-text app eng line-text "deleted line")
-         (%delete-line buf)))
+         (buffer-delete-line buf)))
       (:kill-to-eol
        (%buffer-push-undo buf)
        (let ((s (aref lines (buffer-cursor-line buf)))
@@ -1369,7 +1412,7 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
          (setf (aref lines (buffer-cursor-line buf)) (subseq s 0 c)
                (buffer-modified-p buf) t)))
       (:undo
-       (if (%buffer-undo buf)
+       (if (buffer-undo buf)
            (setf (editor-status-message app) "Undo.")
            (setf (editor-status-message app) "Already at oldest change.")))
       (:open-ex-prompt
@@ -1547,7 +1590,7 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
                ((and (eq (editor-mode app) :insert)
                      (>= ks #x20) (<= ks #x7E)
                      (zerop (logand clean-mods #x0C)))
-                (%insert-char (editor-current-buffer app) (code-char ks))
+                (buffer-insert-char (editor-current-buffer app) (code-char ks))
                 t)
                (t nil)))))))))
 
@@ -1634,7 +1677,7 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
       (multiple-value-bind (v-sl v-sc v-el v-ec)
           (if visual-p (%visual-bounds buf mode) (values -1 0 -1 0))
         (multiple-value-bind (match-l match-c)
-            (%find-matching-paren lines (buffer-cursor-line buf) (buffer-cursor-col buf))
+            (buffer-matching-paren buf)
           (let ((start-l (buffer-scroll-line buf))
                 (scol (buffer-scroll-col buf))
                 (vis-fill (bevel-ramp-base ar)))
@@ -1689,7 +1732,7 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
                         (canvas-fill-rect c px ry pw row-h (theme-search-bg th))
                         (canvas-stroke-rect c px ry pw row-h 1 (theme-search-border th))))
                     ;; Syntax-colored spans (adjusted for horizontal scroll)
-                    (dolist (sp (%scan-lisp-line full-line th))
+                    (dolist (sp (buffer-syntax-spans buf li th))
                       (destructuring-bind (a b col) sp
                         (when (> b scol)
                           (let* ((va (max 0 (- a scol)))
