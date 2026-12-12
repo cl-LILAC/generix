@@ -16,6 +16,8 @@
      (:file "theme")
      (:file "overlay")
      (:file "windows")
+     (:file "ui-core")
+     (:file "ui-widgets")
      (:file "apps")
      (:file "editor")
      (:file "shell")

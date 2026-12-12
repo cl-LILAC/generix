@@ -154,8 +154,9 @@ int generix_font_draw_ascii(generix_font_t *f, uint8_t *rgba_buf, int buf_w, int
 }
 
 /* Premultiplied BGRA8888 (little-endian DRM_FORMAT_ARGB8888) fast-path text renderer */
-int generix_font_draw_ascii_bgra(generix_font_t *f, uint8_t *bgra_buf, int buf_w, int buf_h,
-                                int x, int y, uint32_t rgba_u32, const char *text) {
+int generix_font_draw_clipped(generix_font_t *f, uint8_t *bgra_buf, int buf_w, int buf_h,
+                                int x, int y, uint32_t rgba_u32, const char *text,
+                              int x0, int y0, int x1, int y1) {
     if (!f || !bgra_buf || !text) return 0;
     uint32_t sr = (rgba_u32 >> 24) & 0xFFu;
     uint32_t sg = (rgba_u32 >> 16) & 0xFFu;
@@ -173,10 +174,10 @@ int generix_font_draw_ascii_bgra(generix_font_t *f, uint8_t *bgra_buf, int buf_w
             int gy0 = baseline - g->top;
             for (int r = 0; r < g->rows; r++) {
                 int dy = gy0 + r;
-                if (dy < 0 || dy >= buf_h) continue;
+                if (dy < 0 || dy >= buf_h || dy < y0 || dy >= y1) continue;
                 for (int c = 0; c < g->width; c++) {
                     int dx = gx0 + c;
-                    if (dx < 0 || dx >= buf_w) continue;
+                    if (dx < 0 || dx >= buf_w || dx < x0 || dx >= x1) continue;
                     uint32_t cov = g->alpha[(size_t)r * (size_t)g->width + (size_t)c];
                     if (cov == 0) continue;
                     uint32_t a = (cov * sa + 127u) / 255u;
@@ -194,4 +195,10 @@ int generix_font_draw_ascii_bgra(generix_font_t *f, uint8_t *bgra_buf, int buf_w
         pen_x += g->advance;
     }
     return pen_x - x;
+}
+
+int generix_font_draw_ascii_bgra(generix_font_t *f, uint8_t *bgra_buf, int buf_w, int buf_h,
+                                int x, int y, uint32_t rgba_u32, const char *text) {
+    return generix_font_draw_clipped(f, bgra_buf, buf_w, buf_h, x, y, rgba_u32, text,
+                                     0, 0, buf_w, buf_h);
 }

@@ -435,6 +435,7 @@
    #:canvas-width
    #:canvas-height
    #:canvas-sap
+   #:with-canvas-clip
    #:canvas-clear
    #:canvas-fill-rect
    #:canvas-stroke-rect
@@ -475,6 +476,7 @@
    #:theme-well-base
    #:theme-backdrop-pattern
    #:theme-backdrop-contrast
+   #:frame-content-geometry
    #:draw-window-frame
    #:render-backdrop-canvas
    #:describe-pointer-actions
@@ -592,6 +594,10 @@
    #:window-render-content
    #:window-handle-key
    #:window-handle-click
+   #:window-handle-pointer-motion #:window-handle-pointer-button
+   #:app-pointer-motion #:app-pointer-button #:app-wants-keyboard-grab-p
+   #:app-capturing-chords-p #:app-repeat-target #:app-repeatable-key-p
+   #:app-content-uploaded #:app-window-closing
    #:window-handle-hover
    #:window-handle-scroll
    #:application-protocol
@@ -641,6 +647,24 @@
    #:pane-record-box
    #:pane-input-box
    #:pane-scroll-list))
+
+(defpackage #:generix.ui
+  (:use #:cl #:generix.protocol #:generix.canvas #:generix.windows #:generix.theme
+        #:generix.hal #:generix.tier1)
+  (:export #:ui-widget-protocol #:ui-node #:ui-container #:ui-root #:ui-window-app
+           #:ui-app-root #:ui-parent #:ui-children #:ui-id #:ui-object #:ui-object-bound-p
+           #:ui-ptype #:ui-label-text #:ui-visible-p #:ui-enabled-p #:ui-focusable-p
+           #:ui-x #:ui-y #:ui-w #:ui-h #:ui-min-w #:ui-min-h #:ui-weight
+           #:ui-root-of #:ui-invalidate #:ui-attach #:ui-detach #:ui-rebuild-children
+           #:ui-focus #:ui-focused-node #:ui-hovered-node #:ui-layout-count
+           #:ui-paint-count #:ui-upload-count #:ui-measure #:ui-layout #:ui-render
+           #:ui-hit-test #:ui-handle-key #:ui-handle-pointer #:ui-handle-scroll
+           #:ui-mouse-doc #:ui-pointer-action #:ui-repeatable-key-p #:ui-active-children
+           #:ui-vstack #:ui-hstack #:ui-split-pane #:ui-tab-view #:ui-scroll-view
+           #:ui-label #:ui-divider #:ui-button #:ui-toggle #:ui-radio-group #:ui-slider
+           #:ui-text-input #:ui-presentation-chip #:ui-tree #:ui-table #:ui-sparkline
+           #:ui-value #:ui-action #:ui-selected-index #:ui-sash-position
+           #:ui-scroll-x #:ui-scroll-y #:ui-rows #:ui-samples #:ui-draw-x #:ui-draw-y))
 
 (defpackage #:generix.apps
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal

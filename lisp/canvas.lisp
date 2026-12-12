@@ -30,6 +30,18 @@
   (rgba-u32 (sb-alien:unsigned 32))
   (text sb-alien:c-string))
 
+(sb-alien:define-alien-routine ("generix_font_draw_clipped" %ft-draw-clipped)
+    sb-alien:int
+  (font sb-sys:system-area-pointer)
+  (bgra-buf sb-sys:system-area-pointer)
+  (buf-w sb-alien:int)
+  (buf-h sb-alien:int)
+  (x sb-alien:int)
+  (y sb-alien:int)
+  (rgba-u32 (sb-alien:unsigned 32))
+  (text sb-alien:c-string)
+  (x0 sb-alien:int) (y0 sb-alien:int) (x1 sb-alien:int) (y1 sb-alien:int))
+
 (defvar *font-lib-loaded* nil)
 (defvar *font-regular* nil)
 (defvar *font-large* nil)
@@ -192,28 +204,49 @@
          (pb (truncate (+ (* b a) 127) 255)))
     (logior (ash a 24) (ash pr 16) (ash pg 8) pb)))
 
+(defvar *canvas-clips* nil)
+
+(defun %clip-bounds (canvas)
+  (let ((clip (assoc canvas *canvas-clips*)))
+    (if clip
+        (values-list (cdr clip))
+        (values 0 0 (canvas-width canvas) (canvas-height canvas)))))
+
+(defun %call-with-clip (canvas x y w h function)
+  (multiple-value-bind (left top right bottom) (%clip-bounds canvas)
+    (let ((x0 (max x left)) (y0 (max y top))
+          (x1 (min right (+ x w))) (y1 (min bottom (+ y h))))
+      (when (and (< x0 x1) (< y0 y1))
+        ;; Special bindings unwind automatically, including through THROW.
+        (let ((*canvas-clips* (acons canvas (list x0 y0 x1 y1) *canvas-clips*)))
+          (funcall function))))))
+
+(defmacro with-canvas-clip ((canvas x y width height) &body body)
+  "Paint within the intersection with CANVAS's enclosing half-open clip."
+  `(%call-with-clip ,canvas ,x ,y ,width ,height (lambda () ,@body)))
+
 (defun canvas-fill-rect (canvas x y w h rgba)
   "Fill rect using 32-bit packed premultiplied ARGB8888 (little-endian BGRA) stores."
   (declare (type rgba-canvas canvas)
            (type fixnum x y w h)
            (type (unsigned-byte 32) rgba)
            (optimize (speed 3) (safety 1)))
-  (let* ((cw (the fixnum (canvas-width canvas)))
-         (ch (the fixnum (canvas-height canvas)))
-         (sap (canvas-sap canvas))
-         (x0 (max 0 x))
-         (y0 (max 0 y))
-         (x1 (min cw (+ x w)))
-         (y1 (min ch (+ y h)))
-         (px32 (%rgba->premul-argb32 rgba)))
-    (declare (type fixnum cw ch x0 y0 x1 y1)
-             (type (unsigned-byte 32) px32))
-    (loop for py fixnum from y0 below y1 do
-      (let ((row-off (the fixnum (* (the fixnum (* py cw)) 4))))
-        (declare (type fixnum row-off))
-        (loop for px fixnum from x0 below x1 do
-          (setf (sb-sys:sap-ref-32 sap (the fixnum (+ row-off (the fixnum (* px 4)))))
-                px32))))))
+  (multiple-value-bind (left top right bottom) (%clip-bounds canvas)
+    (let* ((cw (the fixnum (canvas-width canvas)))
+           (sap (canvas-sap canvas))
+           (x0 (max left x))
+           (y0 (max top y))
+           (x1 (min right (+ x w)))
+           (y1 (min bottom (+ y h)))
+           (px32 (%rgba->premul-argb32 rgba)))
+      (declare (type fixnum cw x0 y0 x1 y1)
+               (type (unsigned-byte 32) px32))
+      (loop for py fixnum from y0 below y1 do
+        (let ((row-off (the fixnum (* (the fixnum (* py cw)) 4))))
+          (declare (type fixnum row-off))
+          (loop for px fixnum from x0 below x1 do
+            (setf (sb-sys:sap-ref-32 sap (the fixnum (+ row-off (the fixnum (* px 4)))))
+                  px32)))))))
 
 (defun canvas-clear (canvas rgba)
   (canvas-fill-rect canvas 0 0 (canvas-width canvas) (canvas-height canvas) rgba))
@@ -470,13 +503,50 @@
       (concatenate 'string (subseq s 0 (max 0 (- max-chars 2))) "..")
       s))
 
+(defvar *font-scratch* (make-array 0 :element-type '(unsigned-byte 32)))
+(defvar *font-scratch-lock* (sb-thread:make-mutex :name "legacy font scratch"))
+(defvar *clipped-font-available* :unknown)
+
+(defun %clipped-font-available-p ()
+  (when (eq *clipped-font-available* :unknown)
+    (setf *clipped-font-available*
+          (not (null (sb-sys:find-foreign-symbol-address "generix_font_draw_clipped")))))
+  *clipped-font-available*)
+
+(defun %legacy-clipped-text (font canvas text x y color left top right bottom)
+  (let* ((w (- right left)) (h (- bottom top)) (size (* w h))
+         (sap (canvas-sap canvas)) (stride (canvas-width canvas)))
+    (sb-thread:with-mutex (*font-scratch-lock*)
+      (when (< (length *font-scratch*) size)
+        (setf *font-scratch* (make-array size :element-type '(unsigned-byte 32))))
+      (let ((pixels *font-scratch*))
+        (flet ((copy-rows (restore-p)
+                 (dotimes (row h)
+                   (let ((start (+ (* (+ top row) stride) left)))
+                     (dotimes (col w)
+                       (let ((index (+ (* row w) col)) (offset (* 4 (+ start col))))
+                         (if restore-p
+                             (setf (sb-sys:sap-ref-32 sap offset) (aref pixels index))
+                             (setf (aref pixels index) (sb-sys:sap-ref-32 sap offset)))))))))
+          (copy-rows nil)
+          (prog1
+              (sb-sys:with-pinned-objects (pixels)
+                (%ft-draw-bgra font (sb-sys:vector-sap pixels) w h
+                               (- x left) (- y top) color text))
+            (copy-rows t)))))))
+
 (defun canvas-draw-text (canvas text x y rgba &key (scale 1) font)
   "Draw TEXT using crisp anti-aliased FreeType2 (BGRA fast path) or 8x8 bitmap fallback."
   (let ((f (%resolve-font scale font)))
     (if f
-        (%ft-draw-bgra f (canvas-sap canvas)
-                       (canvas-width canvas) (canvas-height canvas)
-                       x y rgba text)
+        (multiple-value-bind (left top right bottom) (%clip-bounds canvas)
+          (cond ((and (zerop left) (zerop top) (= right (canvas-width canvas))
+                      (= bottom (canvas-height canvas)))
+                 (%ft-draw-bgra f (canvas-sap canvas) right bottom x y rgba text))
+                ((%clipped-font-available-p)
+                 (%ft-draw-clipped f (canvas-sap canvas) (canvas-width canvas)
+                                   (canvas-height canvas) x y rgba text left top right bottom))
+                (t (%legacy-clipped-text f canvas text x y rgba left top right bottom))))
         (let ((cx x)
               (step (* 8 scale)))
           (loop for ch across text do

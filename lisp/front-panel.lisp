@@ -97,6 +97,8 @@
         (rh (or right "Inspect / Actions")))
     (when (or (not (string= ol (front-panel-mouse-doc-obj fp)))
               (not (string= lh (front-panel-mouse-doc-left fp)))
+              (not (string= mh (front-panel-mouse-doc-mid fp)))
+              (not (string= rh (front-panel-mouse-doc-right fp)))
               (not (eq hovered-obj (front-panel-hovered-obj fp))))
       (setf (front-panel-mouse-doc-obj fp) ol
             (front-panel-mouse-doc-left fp) lh

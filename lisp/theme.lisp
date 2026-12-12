@@ -210,6 +210,13 @@ an 0xRRGGBBAA color while preserving alpha."
 ;;; 4. Unified 5px Motif Window Frame Decorator (Native Panes + Wayland SSD!)
 ;;; ---------------------------------------------------------------------------
 
+(defgeneric frame-content-geometry (theme width height)
+  (:documentation "Return the content origin and extent shared by frame painting and input."))
+(defmethod frame-content-geometry ((theme motif-theme) width height)
+  (let ((inset (1+ (theme-frame-border-w theme))) (title (1+ (theme-titlebar-h theme))))
+    (values inset (+ inset title) (max 20 (- width (* 2 inset)))
+            (max 16 (- (max 20 (- height (* 2 inset))) title)))))
+
 (defmethod draw-window-frame ((theme motif-theme) canvas w h title
                               &key focused-p hovered-p badge floating-p)
   "Render the full 5px chiseled Motif outer frame with 4 corner resize grip notches
@@ -237,9 +244,7 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
          (close-x (- (+ ix iw) btn-w))
          (float-x (- close-x btn-w))
          (title-x (+ menu-x btn-w))
-         (title-w (max 20 (- float-x title-x)))
-         (cy (+ iy th 1))
-         (ch (max 16 (- ih th 1))))
+         (title-w (max 20 (- float-x title-x))))
     ;; 1) Outer 1px crisp dark border + 5px chiseled Motif frame
     (canvas-fill-rect canvas 0 0 w h dark-line)
     (canvas-fill-bevel-rect canvas 1 1 (- w 2) (- h 2) f-base f-hi f-lo :bevel 2)
@@ -299,11 +304,12 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
     ;; Bottom titlebar separator line
     (canvas-fill-rect canvas ix (+ iy th) iw 1 dark-line)
 
-    (values ix cy iw ch
+    (multiple-value-bind (cx cy cw ch) (frame-content-geometry theme w h)
+      (values cx cy cw ch
             (list menu-x iy btn-w th)
             (list title-x iy title-w th)
             (list float-x iy btn-w th)
-            (list close-x iy btn-w th))))
+            (list close-x iy btn-w th)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 5. Cached Procedural BGRA Backdrop Tile Renderer (0 B GC Steady State!)
