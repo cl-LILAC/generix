@@ -203,11 +203,30 @@
 ;;; 2. Floating Command / File / Symbol / Buffer Palette Application
 ;;; ---------------------------------------------------------------------------
 
-(defclass command-palette-app ()
-  ((query          :initform ""  :accessor palette-query)
+(eval-when (:load-toplevel :execute)
+  ;; ASDF replaces methods with matching specializers. The old concrete methods
+  ;; would otherwise shadow the shared chooser and UI-WINDOW-APP after a live upgrade.
+  (dolist (name '(command-palette-app run-launcher-app))
+    (let ((class (find-class name nil)))
+      (when (and class (not (subtypep name 'ui-window-app)))
+        (dolist (spec '((app-render t) (app-handle-key t t t t t t)
+                        (app-handle-click t t t) (app-handle-scroll t t t t t)))
+          (let* ((gf (fdefinition (first spec)))
+                 (method (find-method gf nil (cons class (mapcar #'find-class (rest spec))) nil)))
+            (when method (remove-method gf method))))))))
+
+(defclass candidate-chooser (ui-window-app)
+  ((field :initform (make-instance 'ui-text-input :weight 1) :reader chooser-field)
+   (count-label :initform (make-instance 'ui-label) :reader chooser-count-label)
+   (rows :initform (make-instance 'ui-vstack :padding 0 :gap 0) :reader chooser-rows)
+   (view :initform nil :accessor chooser-view)
+   (engine :initform nil :accessor chooser-engine)))
+
+(defclass command-palette-app (candidate-chooser)
+  ((query          :initform ""  :accessor palette-query :reader chooser-query)
    (all-items      :initform nil :accessor %palette-all-items)
-   (results        :initform nil :accessor palette-results)
-   (selected-index :initform 0   :accessor palette-selected-index)
+   (results        :initform nil :accessor palette-results :reader chooser-results)
+   (selected-index :initform 0   :accessor palette-selected-index :reader chooser-index)
    (on-close       :initarg :on-close :initform nil :accessor %palette-on-close))
   (:documentation "Floating fuzzy Command, File, Window, Buffer, and Discovery Palette (Super+p / M-x)."))
 
@@ -374,142 +393,13 @@
       (funcall (palette-item-action-fn chosen)))
     chosen))
 
-;;; ---------------------------------------------------------------------------
-;;; 3. APPLICATION-PROTOCOL Methods (Render, Key, Click, Scroll)
-;;; ---------------------------------------------------------------------------
-
-(defun %kind-badge (kind)
-  (case kind
-    (:cmd     (values "[CMD]"    #xE0AF68FF))
-    (:app     (values "[APP]"    #xBB9AF7FF))
-    (:desk    (values "[DESK]"   #xF7768EFF))
-    (:win     (values "[WIN]"    #x7DCFFFFF))
-    (:buf     (values "[BUF]"    #x7AA2F7FF))
-    (:file    (values "[FILE]"   #x9ECE6AFF))
-    (:proto   (values "[PROTO]"  #x7AA2F7FF))
-    (:setting (values "[SET]"    #x7DCFFFFF))
-    (:keymap  (values "[KEYMAP]" #xBB9AF7FF))
-    (otherwise (values "[ITEM]"  #x9AA5CEFF))))
-
-(defmethod app-handle-scroll ((app command-palette-app) win eng dx dy discrete)
-  (declare (ignore eng dx))
-  (let ((delta (normalize-scroll-steps dy discrete))
-        (n (length (palette-results app))))
-    (when (and (> n 0) (/= delta 0))
-      (setf (palette-selected-index app)
-            (max 0 (min (1- n) (+ (palette-selected-index app) delta)))
-            (native-window-dirty-p win) t)
-      t)))
-
-(defmethod app-handle-click ((app command-palette-app) win eng box)
-  (let ((idx (position (presentation-box-object box) (palette-results app))))
-    (when idx
-      (setf (palette-selected-index app) idx)
-      (palette-execute-selected app win eng))))
-
-(defmethod app-handle-key ((app command-palette-app) win eng kc ks mods st)
-  (declare (ignore kc))
-  (when (= st +hal-key-pressed+)
-    (let ((ctrl-p (logtest mods #x04))
-          (n (length (palette-results app))))
-      (cond
-        ((= ks #xFF1B) ;; Escape -> close palette
-         (backend-set-input-grab (engine-backend eng) +hal-grab-none+)
-         (invoke-command 'close-window (window-entry win))
-         t)
-        ((= ks #xFF0D) ;; Return -> execute selected
-         (palette-execute-selected app win eng)
-         t)
-        ((or (= ks #xFF54) (and ctrl-p (or (= ks #x6E) (= ks #x6A)))) ;; Down / C-n / C-j
-         (when (> n 0)
-           (setf (palette-selected-index app) (mod (1+ (palette-selected-index app)) n)))
-         t)
-        ((or (= ks #xFF52) (and ctrl-p (or (= ks #x70) (= ks #x6B)))) ;; Up / C-p / C-k
-         (when (> n 0)
-           (setf (palette-selected-index app) (mod (1- (palette-selected-index app)) n)))
-         t)
-        ((= ks #xFF08) ;; BackSpace
-         (let ((q (palette-query app)))
-           (when (> (length q) 0)
-             (setf (palette-query app) (subseq q 0 (1- (length q))))
-             (%refilter-palette app)))
-         t)
-        ((and (>= ks #x20) (<= ks #x7E) (not ctrl-p))
-         (setf (palette-query app)
-               (concatenate 'string (palette-query app) (string (code-char ks))))
-         (%refilter-palette app)
-         t)
-        (t nil)))))
-
-(defmethod app-render ((app command-palette-app) pane)
-  (let* ((c (pane-ctx-canvas pane))
-         (th (active-theme))
-         (cr (theme-chrome-ramp th))
-         (ar (theme-active-ramp th))
-         (res (palette-results app))
-         (sel (palette-selected-index app))
-         (n (length res)))
-    (pane-header pane "Command & File Palette"
-                 :badge (format nil "~D MATCH" n))
-    ;; Search input sunken well
-    (pane-input-box pane "M-x / !app >cmd @file #win ?doc: " (palette-query app)
-                    :focused-p t)
-    ;; Filtered candidates list inside sunken Motif well
-    (let* ((cx (pane-ctx-content-x pane))
-           (cw (pane-ctx-content-w pane))
-           (cy-end (+ (pane-ctx-content-y pane) (pane-ctx-content-h pane)))
-           (well-x (+ cx 4))
-           (y0 (pane-ctx-cursor-y pane))
-           (well-w (max 80 (- cw 8)))
-           (well-h (max 36 (- cy-end y0 24)))
-           (row-h 24)
-           (vis (max 1 (truncate (- well-h 6) row-h)))
-           (scroll (max 0 (min (max 0 (- n vis)) (- sel (truncate vis 2))))))
-      (canvas-fill-bevel-rect c well-x y0 well-w well-h
-                              (theme-well-base th) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                              :bevel 2 :sunken-p t)
-      (if (null res)
-          (canvas-draw-text c "No matching commands, files, windows, or symbols."
-                            (+ well-x 8) (+ y0 8) (theme-muted-fg th) :font :ui)
-          (dotimes (r (min vis (- n scroll)))
-            (let* ((idx (+ scroll r))
-                   (it (nth idx res))
-                   (ry (+ y0 3 (* r row-h)))
-                   (sel-p (= idx sel)))
-              (multiple-value-bind (badge bcol) (%kind-badge (palette-item-kind it))
-                (when sel-p
-                  (canvas-fill-bevel-rect c (+ well-x 3) ry (- well-w 6) (- row-h 2)
-                                          (bevel-ramp-base ar) (bevel-ramp-hi ar) (bevel-ramp-lo ar)
-                                          :bevel 1))
-                (canvas-draw-text c badge (+ well-x 8) (+ ry 4)
-                                  (if sel-p (bevel-ramp-fg ar) bcol) :font :mono-small)
-                (let* ((lx (+ well-x 72))
-                       (lbl (truncate-text (palette-item-label it) 30))
-                       (dx (+ lx (measure-text lbl :font :mono) 12)))
-                  (canvas-draw-text c lbl lx (+ ry 4)
-                                    (if sel-p (bevel-ramp-fg ar) (theme-well-fg th)) :font :mono)
-                  (when (< dx (- (+ well-x well-w) 18))
-                    (canvas-draw-text c (truncate-text (palette-item-detail it)
-                                                       (max 4 (truncate (- (+ well-x well-w) dx 10) 7)))
-                                      dx (+ ry 4)
-                                      (if sel-p (bevel-ramp-fg ar) (theme-muted-fg th))
-                                      :font :ui-small)))
-                (pane-record-box pane (+ well-x 3) ry (- well-w 6) (- row-h 2)
-                                 it 'presentation-object (palette-item-label it)))))))
-    ;; Footer hint
-    (let ((fy (- (+ (pane-ctx-content-y pane) (pane-ctx-content-h pane)) 20)))
-      (canvas-draw-groove c (+ (pane-ctx-content-x pane) 2) fy (- (pane-ctx-content-w pane) 4)
-                          :orientation :horizontal :hi-rgba (bevel-ramp-hi cr) :lo-rgba (bevel-ramp-lo cr))
-      (canvas-draw-text c "Enter: run | Up/Down/C-n/C-p: move | Esc: close | ! app  > cmd  @ file  # win  ? docs"
-                        (+ (pane-ctx-content-x pane) 6) (+ fy 4) (bevel-ramp-fg cr) :font :ui-small))))
-
 (define-application command-palette
     (:title "Command Palette" :default-activity :dev)
   "Floating fuzzy launcher for commands, apps, files, windows, buffers, and live desktop registries."
   (make-instance 'command-palette-app))
 
 ;;; ---------------------------------------------------------------------------
-;;; 4. Dedicated dmenu-Style Run Launcher (Super+Space / Super+r)
+;;; 3. Dedicated dmenu-Style Run Launcher (Super+Space / Super+r)
 ;;; ---------------------------------------------------------------------------
 
 (defvar *path-bin-cache* nil)
@@ -563,11 +453,11 @@
       (sb-ext:run-program "/usr/bin/env" env-args :wait nil :output nil :error nil))
     cmd-str))
 
-(defclass run-launcher-app ()
-  ((query          :initform ""  :accessor launcher-query)
+(defclass run-launcher-app (candidate-chooser)
+  ((query          :initform ""  :accessor launcher-query :reader chooser-query)
    (all-items      :initform nil :accessor %launcher-all-items)
-   (results        :initform nil :accessor launcher-results)
-   (selected-index :initform 0   :accessor launcher-selected-index)
+   (results        :initform nil :accessor launcher-results :reader chooser-results)
+   (selected-index :initform 0   :accessor launcher-selected-index :reader chooser-index)
    (display-name   :initform ""  :accessor %launcher-display-name)
    (xdisplay-name  :initform ""  :accessor %launcher-xdisplay-name))
   (:documentation "Fast dmenu-style application & $PATH executable launcher (Super+Space / Super+r)."))
@@ -654,116 +544,179 @@
        raw)
       (t nil))))
 
-(defmethod app-handle-scroll ((app run-launcher-app) win eng dx dy discrete)
-  (declare (ignore eng dx))
-  (let ((delta (normalize-scroll-steps dy discrete))
-        (n (length (launcher-results app))))
-    (when (and (> n 0) (/= delta 0))
-      (setf (launcher-selected-index app)
-            (max 0 (min (1- n) (+ (launcher-selected-index app) delta)))
-            (native-window-dirty-p win) t)
+(defclass candidate-viewport (ui-scroll-view) ())
+
+(defmethod ui-measure ((view candidate-viewport) width height)
+  ;; The list takes the space remaining below the search field and above the hints.
+  (values 42 42))
+
+(defmethod ui-render :before ((view candidate-viewport) canvas theme root)
+  (canvas-fill-rect canvas (ui-draw-x view root) (ui-draw-y view root) (ui-w view) (ui-h view)
+                    (theme-well-base theme)))
+
+(defclass empty-results-label (ui-label) ())
+(defmethod ui-render ((label empty-results-label) canvas theme root)
+  (canvas-draw-text canvas (ui-label-text label) (+ 6 (ui-draw-x label root))
+                    (+ 4 (ui-draw-y label root)) (theme-well-fg theme) :font :ui))
+
+(defclass candidate-row (ui-presentation-chip)
+  ((app :initarg :app :reader row-app)
+   (index :initarg :index :reader row-index)))
+
+(defparameter *candidate-height* 25)
+
+(defmethod ui-measure ((row candidate-row) width height)
+  (values 0 *candidate-height*))
+
+(defun candidate-badge (kind)
+  (case kind
+    (:cmd "CMD") (:app "APP") (:desk "DESK") (:win "WIN") (:buf "BUF")
+    (:file "FILE") (:proto "PROTO") (:setting "SET") (:keymap "KEYMAP")
+    (:bin "BIN") (otherwise "ITEM")))
+
+(defmethod ui-render ((row candidate-row) canvas theme root)
+  (let* ((item (ui-object row)) (x (ui-draw-x row root)) (y (ui-draw-y row root))
+         (selected (= (row-index row) (chooser-index (row-app row))))
+         (active (or selected (eq row (ui-hovered-node root))))
+         (ramp (if active (theme-active-ramp theme) (theme-chrome-ramp theme)))
+         (fg (if active (bevel-ramp-fg ramp) (theme-well-fg theme)))
+         (detail-x (+ x (max 150 (floor (ui-w row) 2)))))
+    (canvas-fill-rect canvas x y (ui-w row) (ui-h row)
+                      (if active (bevel-ramp-base ramp) (theme-well-base theme)))
+    (canvas-draw-text canvas (candidate-badge (palette-item-kind item)) (+ x 8) (+ y 6)
+                      (if active fg (theme-syn-kw theme)) :font :mono-small)
+    (with-canvas-clip (canvas (+ x 62) y (max 0 (- detail-x x 68)) (ui-h row))
+      (canvas-draw-text canvas (palette-item-label item) (+ x 62) (+ y 4) fg :font :ui))
+    (canvas-draw-text canvas (palette-item-detail item) detail-x (+ y 5)
+                      (if active fg (theme-muted-fg theme)) :font :ui-small)))
+
+(defmethod select-candidate ((app command-palette-app) index)
+  (setf (palette-selected-index app) index))
+(defmethod select-candidate ((app run-launcher-app) index)
+  (setf (launcher-selected-index app) index))
+
+(defmethod execute-candidate ((app command-palette-app) win engine raw-p)
+  (declare (ignore raw-p))
+  (palette-execute-selected app win engine))
+(defmethod execute-candidate ((app run-launcher-app) win engine raw-p)
+  (launcher-execute-selected app win engine :force-raw-p raw-p))
+
+(defun activate-candidate (row)
+  (let ((app (row-app row)))
+    (select-candidate app (row-index row))
+    (execute-candidate app (generix.ui::root-window (ui-app-root app)) (chooser-engine app) nil)))
+
+(defun refresh-candidate-rows (app)
+  (let ((results (chooser-results app)))
+    (setf (ui-label-text (chooser-count-label app)) (format nil "~D matches" (length results))
+          (ui-scroll-y (chooser-view app)) 0)
+    (ui-rebuild-children
+     (chooser-rows app)
+     (if results
+         (loop for item in results for index from 0
+               collect (make-instance 'candidate-row :app app :index index
+                                      :object item :ptype 'presentation-object
+                                      :label (palette-item-label item) :action #'activate-candidate))
+         (list (make-instance 'empty-results-label :text (if (typep app 'run-launcher-app)
+                                                  "Enter runs the typed command"
+                                                  "No matching candidates")))))))
+
+(defmethod (setf palette-results) :after (items (app command-palette-app))
+  (refresh-candidate-rows app))
+(defmethod (setf launcher-results) :after (items (app run-launcher-app))
+  (refresh-candidate-rows app))
+
+(defun reveal-selection (app index)
+  (let* ((view (chooser-view app)) (offset (ui-scroll-y view))
+         (height (max *candidate-height* (generix.ui::viewport-height view)))
+         (y (* index *candidate-height*)))
+    (setf (ui-scroll-y view) (max 0 (min y (max offset (- (+ y *candidate-height*) height)))))))
+
+(defmethod (setf palette-selected-index) :after (index (app command-palette-app))
+  (reveal-selection app index))
+(defmethod (setf launcher-selected-index) :after (index (app run-launcher-app))
+  (reveal-selection app index))
+
+(defun sync-query-field (app text)
+  (let ((field (chooser-field app)))
+    (unless (eq text (ui-value field))
+      (setf (ui-value field) text)
+      (generix.ui::text-move field (length text) nil))))
+
+(defmethod (setf palette-query) :after (text (app command-palette-app))
+  (sync-query-field app text))
+(defmethod (setf launcher-query) :after (text (app run-launcher-app))
+  (sync-query-field app text))
+
+(defmethod edit-query ((app command-palette-app) text)
+  (setf (palette-query app) text)
+  (%refilter-palette app))
+(defmethod edit-query ((app run-launcher-app) text)
+  (setf (launcher-query app) text)
+  (%refilter-launcher app))
+
+(defun initialize-chooser-view (app)
+  (let* ((launcher (typep app 'run-launcher-app))
+         (field (chooser-field app))
+         (view (make-instance 'candidate-viewport :weight 1 :children (list (chooser-rows app)))))
+    (setf (chooser-view app) view)
+    (ui-attach (ui-app-root app)
+      (make-instance 'ui-vstack :padding 8 :gap 5 :children
+        (list (make-instance 'ui-hstack :padding 0 :children
+                (list (make-instance 'ui-label :text (if launcher "Run" "Search"))
+                      field (chooser-count-label app)))
+              view
+              (make-instance 'ui-label :text
+                (if launcher "Tab / arrows   Select     Enter   Launch     Shift+Enter   Run exact     Esc   Close"
+                    "> Commands     ! Apps     @ Files     # Windows & buffers     ? Discover")))))
+    (sync-query-field app (chooser-query app))
+    (refresh-candidate-rows app)
+    (reveal-selection app (chooser-index app))
+    (ui-focus (ui-app-root app) field)))
+
+(defmethod shared-initialize :after ((app candidate-chooser) slots &key)
+  (when (or (eq slots t) (member 'field slots))
+    (initialize-chooser-view app)))
+
+(defmethod app-pointer-button :before ((app candidate-chooser) win eng x y button state mods)
+  (setf (chooser-engine app) eng))
+
+(defmethod app-handle-scroll ((app candidate-chooser) win eng dx dy discrete)
+  (let ((delta (normalize-scroll-steps dy discrete)) (count (length (chooser-results app))))
+    (when (and (plusp count) (not (zerop delta)))
+      (select-candidate app (max 0 (min (1- count) (+ (chooser-index app) delta))))
       t)))
 
-(defmethod app-handle-click ((app run-launcher-app) win eng box)
-  (let ((idx (position (presentation-box-object box) (launcher-results app))))
-    (when idx
-      (setf (launcher-selected-index app) idx)
-      (launcher-execute-selected app win eng))))
+(defmethod app-handle-click ((app candidate-chooser) win eng box)
+  (let ((index (position (presentation-box-object box) (chooser-results app))))
+    (when index
+      (select-candidate app index)
+      (execute-candidate app win eng nil))))
 
-(defmethod app-handle-key ((app run-launcher-app) win eng kc ks mods st)
-  (declare (ignore kc))
-  (when (= st +hal-key-pressed+)
-    (let ((ctrl-p (logtest mods #x04))
-          (shift-p (logtest mods #x01))
-          (n (length (launcher-results app))))
-      (cond
-        ((= ks #xFF1B) ;; Escape -> close launcher cleanly
-         (backend-set-input-grab (engine-backend eng) +hal-grab-none+)
-         (invoke-command 'close-window (window-entry win))
-         t)
-        ((= ks #xFF0D) ;; Return -> launch selected (Shift+Return forces raw typed command)
-         (launcher-execute-selected app win eng :force-raw-p shift-p)
-         t)
-        ((or (= ks #xFF09) (= ks #xFF54) (and ctrl-p (or (= ks #x6E) (= ks #x6A)))) ;; Tab/Down/C-n
-         (when (> n 0)
-           (setf (launcher-selected-index app) (mod (1+ (launcher-selected-index app)) n)))
-         t)
-        ((or (= ks #xFF52) (and ctrl-p (or (= ks #x70) (= ks #x6B)))) ;; Up/C-p
-         (when (> n 0)
-           (setf (launcher-selected-index app) (mod (1- (launcher-selected-index app)) n)))
-         t)
-        ((= ks #xFF08) ;; BackSpace
-         (let ((q (launcher-query app)))
-           (when (> (length q) 0)
-             (setf (launcher-query app) (subseq q 0 (1- (length q))))
-             (%refilter-launcher app)))
-         t)
-        ((and (>= ks #x20) (<= ks #x7E) (not ctrl-p))
-         (setf (launcher-query app)
-               (concatenate 'string (launcher-query app) (string (code-char ks))))
-         (%refilter-launcher app)
-         t)
-        (t nil)))))
+(defmethod app-handle-key ((app candidate-chooser) win eng kc ks mods state)
+  (when (= state +hal-key-pressed+)
+    (let* ((ctrl (logbitp 2 mods)) (count (length (chooser-results app)))
+           (delta (cond ((or (= ks #xff54) (and ctrl (member ks '(#x6e #x6a)))
+                             (and (= ks #xff09) (typep app 'run-launcher-app))) 1)
+                        ((or (= ks #xff52) (and ctrl (member ks '(#x70 #x6b)))) -1))))
+      (cond ((= ks #xff1b)
+             (backend-set-input-grab (engine-backend eng) +hal-grab-none+)
+             (invoke-command 'close-window (window-entry win)) t)
+            ((= ks #xff0d) (execute-candidate app win eng (logbitp 0 mods)) t)
+            (delta
+             (when (plusp count) (select-candidate app (mod (+ (chooser-index app) delta) count)))
+             t)
+            (t
+             (let* ((field (chooser-field app)) (old (ui-value field))
+                    (generix.ui::*input-engine* eng)
+                    (handled (ui-handle-key field kc ks mods state)))
+               (when handled
+                 (ui-focus (ui-app-root app) field)
+                 (unless (eq old (ui-value field)) (edit-query app (ui-value field))))
+               handled))))))
 
-(defmethod app-render ((app run-launcher-app) pane)
-  (let* ((c (pane-ctx-canvas pane))
-         (th (active-theme))
-         (cr (theme-chrome-ramp th))
-         (ar (theme-active-ramp th))
-         (res (launcher-results app))
-         (sel (launcher-selected-index app))
-         (n (length res)))
-    (pane-header pane "Run Launcher (dmenu)"
-                 :badge (format nil "~D APPS" n))
-    (pane-input-box pane "RUN: " (launcher-query app) :focused-p t)
-    (let* ((cx (pane-ctx-content-x pane))
-           (cw (pane-ctx-content-w pane))
-           (cy-end (+ (pane-ctx-content-y pane) (pane-ctx-content-h pane)))
-           (well-x (+ cx 4))
-           (y0 (pane-ctx-cursor-y pane))
-           (well-w (max 80 (- cw 8)))
-           (well-h (max 36 (- cy-end y0 24)))
-           (row-h 24)
-           (vis (max 1 (truncate (- well-h 6) row-h)))
-           (scroll (max 0 (min (max 0 (- n vis)) (- sel (truncate vis 2))))))
-      (canvas-fill-bevel-rect c well-x y0 well-w well-h
-                              (theme-well-base th) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                              :bevel 2 :sunken-p t)
-      (if (null res)
-          (canvas-draw-text c (format nil "Press Return to run raw command: ~A" (launcher-query app))
-                            (+ well-x 8) (+ y0 8) (theme-syn-kw th) :font :mono)
-          (dotimes (r (min vis (- n scroll)))
-            (let* ((idx (+ scroll r))
-                   (it (nth idx res))
-                   (ry (+ y0 3 (* r row-h)))
-                   (sel-p (= idx sel))
-                   (desk-p (eq (palette-item-kind it) :desk))
-                   (badge (if desk-p "[APP]" "[BIN]"))
-                   (bcol (if desk-p #xF7768EFF #x9ECE6AFF)))
-              (when sel-p
-                (canvas-fill-bevel-rect c (+ well-x 3) ry (- well-w 6) (- row-h 2)
-                                        (bevel-ramp-base ar) (bevel-ramp-hi ar) (bevel-ramp-lo ar)
-                                        :bevel 1))
-              (canvas-draw-text c badge (+ well-x 8) (+ ry 4)
-                                (if sel-p (bevel-ramp-fg ar) bcol) :font :mono-small)
-              (let* ((lx (+ well-x 60))
-                     (lbl (truncate-text (palette-item-label it) 32))
-                     (dx (+ lx (measure-text lbl :font :mono) 12)))
-                (canvas-draw-text c lbl lx (+ ry 4)
-                                  (if sel-p (bevel-ramp-fg ar) (theme-well-fg th)) :font :mono)
-                (when (< dx (- (+ well-x well-w) 18))
-                  (canvas-draw-text c (truncate-text (palette-item-detail it)
-                                                     (max 4 (truncate (- (+ well-x well-w) dx 10) 7)))
-                                    dx (+ ry 4)
-                                    (if sel-p (bevel-ramp-fg ar) (theme-muted-fg th))
-                                    :font :ui-small)))
-              (pane-record-box pane (+ well-x 3) ry (- well-w 6) (- row-h 2)
-                               it 'presentation-object (palette-item-label it))))))
-    (let ((fy (- (+ (pane-ctx-content-y pane) (pane-ctx-content-h pane)) 20)))
-      (canvas-draw-groove c (+ (pane-ctx-content-x pane) 2) fy (- (pane-ctx-content-w pane) 4)
-                          :orientation :horizontal :hi-rgba (bevel-ramp-hi cr) :lo-rgba (bevel-ramp-lo cr))
-      (canvas-draw-text c "Enter: launch | Shift+Enter: run exact command | Tab/Up/Down: select | Esc: close"
-                        (+ (pane-ctx-content-x pane) 6) (+ fy 4) (bevel-ramp-fg cr) :font :ui-small))))
+(defmethod app-repeatable-key-p ((app candidate-chooser) ks mods)
+  (or (and (zerop mods) (member ks '(#xff52 #xff54))) (call-next-method)))
 
 (define-application run-launcher
     (:title "Run Launcher (dmenu)" :default-activity :dev)
