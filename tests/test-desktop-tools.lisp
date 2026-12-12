@@ -2,8 +2,10 @@
 (require :asdf)
 (asdf:load-asd (truename "generix.asd"))
 (asdf:load-system :generix)
-(load "lisp/file-browser.lisp")
-(load "lisp/process-inspector.lisp")
+(unless (find-package :generix.file-browser)
+  (load "lisp/file-browser.lisp"))
+(unless (find-package :generix.process-inspector)
+  (load "lisp/process-inspector.lisp"))
 
 (defpackage #:generix.desktop-tools-tests
   (:use #:cl #:generix.ui #:generix.windows #:generix.protocol #:generix.session #:generix.tier1 #:generix.hal)

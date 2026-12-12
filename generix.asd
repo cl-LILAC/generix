@@ -31,4 +31,6 @@
      (:file "workbench-tour")
      (:file "workbench")
      (:file "side2-ui")
-     (:file "session")))))
+     (:file "session")
+     (:file "file-browser")
+     (:file "process-inspector")))))

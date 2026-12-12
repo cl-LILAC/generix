@@ -171,11 +171,17 @@ test-workbench: mock wlroots font
 	sbcl --noinform --non-interactive --load tests/test-workbench.lisp
 	GENERIX_WORKBENCH_CAPTURE=1 sbcl --noinform --non-interactive --load tests/test-workbench.lisp
 
-.PHONY: test-fb-backend
+.PHONY: test-fb-backend test-activities-rules test-desktop-tools
 test-fb-backend:
 	sbcl --noinform --non-interactive --load tests/test-fb-backend.lisp
 
-test-all: test-fb-backend test-workbench-core test-workbench test-ui-toolkit test-side2 test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-dogfood-a test-dogfood-b-protocols test-dogfood-b-desktop test-dogfood-c-qol test-dogfood-fixes
+test-activities-rules: mock wlroots font
+	sbcl --noinform --non-interactive --load tests/test-activities-rules.lisp
+
+test-desktop-tools: mock wlroots font
+	sbcl --noinform --non-interactive --load tests/test-desktop-tools.lisp
+
+test-all: test-fb-backend test-activities-rules test-desktop-tools test-workbench-core test-workbench test-ui-toolkit test-side2 test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-dogfood-a test-dogfood-b-protocols test-dogfood-b-desktop test-dogfood-c-qol test-dogfood-fixes
 
 run-nested: wlroots font pty
 	sbcl --noinform --disable-debugger --load scripts/run-nested.lisp
