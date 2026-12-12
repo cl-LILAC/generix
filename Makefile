@@ -128,7 +128,15 @@ test-ui-toolkit: mock wlroots font
 	sbcl --noinform --non-interactive --load tests/test-ui-toolkit.lisp
 	GENERIX_UI_CAPTURE=1 sbcl --noinform --non-interactive --load tests/test-ui-toolkit.lisp
 
-test-all: test-ui-toolkit test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-dogfood-a test-dogfood-b-protocols test-dogfood-b-desktop test-dogfood-c-qol test-dogfood-fixes
+.PHONY: test-workbench-core test-workbench
+test-workbench-core:
+	sbcl --noinform --non-interactive --load tests/test-workbench-core.lisp
+
+test-workbench: mock wlroots font
+	sbcl --noinform --non-interactive --load tests/test-workbench.lisp
+	GENERIX_WORKBENCH_CAPTURE=1 sbcl --noinform --non-interactive --load tests/test-workbench.lisp
+
+test-all: test-workbench-core test-workbench test-ui-toolkit test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-dogfood-a test-dogfood-b-protocols test-dogfood-b-desktop test-dogfood-c-qol test-dogfood-fixes
 
 run-nested: wlroots font pty
 	sbcl --noinform --disable-debugger --load scripts/run-nested.lisp

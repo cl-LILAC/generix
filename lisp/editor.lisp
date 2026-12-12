@@ -1,11 +1,7 @@
 (in-package #:generix.editor)
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (require :sb-introspect)
-  (export '(buffer-revision buffer-move buffer-insert-char buffer-insert-text
-            buffer-newline buffer-backspace buffer-delete-char buffer-delete-line buffer-undo
-            buffer-replace-text buffer-syntax-spans buffer-matching-paren buffer-form-at-point
-            buffer-definition-line buffer-source-location)))
+  (require :sb-introspect))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 1. Editor Buffer (CLOS class: Adjustable Line Vector + Undo + Sandbox Mode)
@@ -298,57 +294,6 @@
                          (when (zerop depth)
                            (return-from %find-matching-paren (values l c))))))))))))))
   (values nil nil))
-
-(defun %line-starts-toplevel-p (s)
-  (and (> (length s) 0) (char= (char s 0) #\()))
-
-(defun %extract-toplevel-form (lines cur-line)
-  "Find enclosing top-level (...) form containing CUR-LINE.
-Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
-  (let* ((nlines (length lines))
-         (start-line cur-line))
-    ;; Walk upward to column-0 '('
-    (loop while (and (>= start-line 0)
-                     (not (%line-starts-toplevel-p (aref lines start-line))))
-          do (decf start-line))
-    (when (< start-line 0)
-      ;; Fallback: use current non-empty line if it starts with '(' after whitespace
-      (let ((trimmed (string-trim '(#\Space #\Tab) (aref lines cur-line))))
-        (if (and (> (length trimmed) 0) (char= (char trimmed 0) #\())
-            (setf start-line cur-line)
-            (return-from %extract-toplevel-form (values nil nil nil)))))
-    ;; Scan forward tracking paren depth until balanced
-    (let ((depth 0)
-          (started nil)
-          (in-str nil)
-          (end-line start-line))
-      (loop for l from start-line below nlines do
-        (let* ((s (aref lines l))
-               (sl (length s)))
-          (setf end-line l)
-          (loop for c from 0 below sl do
-            (let ((cc (char s c)))
-              (cond
-                (in-str
-                 (cond ((char= cc #\\) (incf c))
-                       ((char= cc #\") (setf in-str nil))))
-                ((char= cc #\;) (return))
-                ((char= cc #\") (setf in-str t))
-                ((char= cc #\() (setf started t) (incf depth))
-                ((char= cc #\))
-                 (decf depth)
-                 (when (and started (<= depth 0))
-                   (let ((txt (with-output-to-string (out)
-                                (loop for k from start-line to l do
-                                  (when (> k start-line) (write-char #\Newline out))
-                                  (write-string (aref lines k) out)))))
-                     (return-from %extract-toplevel-form (values txt start-line l))))))))))
-      ;; Return whatever was gathered so sandbox reports unbalanced paren error cleanly!
-      (let ((txt (with-output-to-string (out)
-                   (loop for k from start-line to end-line do
-                     (when (> k start-line) (write-char #\Newline out))
-                     (write-string (aref lines k) out)))))
-        (values txt start-line end-line)))))
 
 (defun %compute-lisp-indent (lines prev-line-idx)
   "Compute Lisp-aware indentation in spaces for a new line inserted after PREV-LINE-IDX."
@@ -670,9 +615,45 @@ Returns (VALUES FORM-STRING START-LINE END-LINE) or (VALUES NIL NIL NIL)."
 (defun buffer-matching-paren (buf)
   (%find-matching-paren (buffer-lines buf) (buffer-cursor-line buf) (buffer-cursor-col buf)))
 
+(defun next-form-start (source pos)
+  "Skip inter-form whitespace and comments, including nested block comments."
+  (let ((end (length source)))
+    (loop while (< pos end) for ch = (char source pos)
+          do (cond ((member ch '(#\Space #\Tab #\Newline #\Return #\Page)) (incf pos))
+                   ((char= ch #\;) (setf pos (or (position #\Newline source :start pos) end)))
+                   ((and (char= ch #\#) (< (1+ pos) end) (char= (char source (1+ pos)) #\|))
+                    (incf pos 2)
+                    (loop with depth = 1 while (and (plusp depth) (< pos end))
+                          for a = (char source pos) for b = (when (< (1+ pos) end) (char source (1+ pos)))
+                          do (cond ((and (char= a #\#) (eql b #\|)) (incf depth) (incf pos 2))
+                                   ((and (char= a #\|) (eql b #\#)) (decf depth) (incf pos 2))
+                                   (t (incf pos)))))
+                   (t (return))))
+    pos))
+
 (defun buffer-form-at-point (buf)
-  "Return source text and its inclusive, zero-based start/end lines."
-  (%extract-toplevel-form (buffer-lines buf) (buffer-cursor-line buf)))
+  "Return a top-level form's exact source and inclusive zero-based lines.
+Use the standard suppressed reader to measure boundaries without constructing
+objects, interning symbols or executing reader evaluation on the UI thread."
+  (let* ((source (buffer-text buf)) (lines (buffer-lines buf)) (line (buffer-cursor-line buf))
+         (point (+ (loop for i below line sum (1+ (length (aref lines i)))) (buffer-cursor-col buf)))
+         (size (length source)) (previous nil) (*read-eval* nil) (*read-suppress* t)
+         (*readtable* (copy-readtable nil)))
+    (labels ((emit (start end)
+               (values (subseq source start end) (count #\Newline source :end start)
+                       (count #\Newline source :end end))))
+      (loop for start = (next-form-start source 0) then (next-form-start source end)
+            while (< start size)
+            for end = (handler-case
+                          (nth-value 1 (read-from-string source t nil :start start :preserve-whitespace t))
+                        ;; Let the evaluator diagnose an incomplete form with its original text.
+                        (reader-error () size) (end-of-file () size))
+            when (or (<= start point (1- end))
+                     (and (< point start) (not (find #\Newline source :start point :end start))))
+              return (emit start end)
+            when (> start point) return (when previous (emit (car previous) (cdr previous)))
+            do (setf previous (cons start end))
+            finally (when previous (return (emit (car previous) (cdr previous))))))))
 
 (defun buffer-source-location (buf &optional (name (%symbol-name-at-point
                                                     (buffer-lines buf) (buffer-cursor-line buf)

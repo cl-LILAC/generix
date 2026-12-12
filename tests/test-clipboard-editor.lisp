@@ -134,12 +134,12 @@ open(sys.argv[2], 'wb').write(png)"
                  (sb-ext:process-wait proc)
                  (format t "  [INFO] wl-paste external client check -> ~S~%" out))))
 
-           ;; 2) Launch Lisp Editor via Super+e and open a structured multi-line Lisp buffer
-           (send-key session #x65 #x40) ;; Super+e
+           ;; 2) Launch Lisp Editor and open a structured multi-line Lisp buffer
+           (invoke-command 'open-editor nil)
            (let* ((ewin (find-if (lambda (w) (typep (native-window-app w) 'lisp-editor-app))
                                  (session-native-windows session)))
                   (eapp (and ewin (native-window-app ewin))))
-             (check "Super+e opens Lisp Editor" (not (null eapp)))
+             (check "open-editor opens Lisp Editor" (not (null eapp)))
              ;; Promote editor to Master so it has crisp generous width
              (invoke-command 'promote-master (window-entry ewin))
              (pump session 4 0.015)

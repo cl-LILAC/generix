@@ -1,14 +1,3 @@
-(defpackage #:generix.workbench-tour
-  (:use #:cl)
-  (:local-nicknames (#:editor #:generix.editor) (#:ev #:generix.workbench-eval)
-                    (#:registry #:generix.protocol))
-  (:export #:tour-cards #:card-id #:card-title #:card-prompt #:card-source #:card-target
-           #:card-targets #:card-revert-scope #:open-lesson #:lesson-buffer #:lesson-evaluator
-           #:run-lesson #:revert-lesson #:close-lesson
-           #:explorer-rows #:inspector-rows #:object-preview #:row-label #:row-value
-           #:row-bound-p #:row-preview #:make-inspector #:inspector-object
-           #:inspect-row #:inspector-back #:inspector-breadcrumbs))
-
 (in-package #:generix.workbench-tour)
 
 (defstruct (card (:constructor card (id title prompt target revert-scope source &optional setting)))
@@ -48,17 +37,20 @@
   (%make-lesson :card card :buffer (editor:make-editor-buffer
                                     :name (card-title card) :text (card-source card))))
 
-(defun run-lesson (lesson &key (target (card-target (lesson-card lesson))))
-  "Call from the view. Each lesson owns its document and evaluator."
+(defun submit-lesson-source (lesson source target package)
+  "Use this lesson's sandbox and record its declared setting before a live run."
   (when (lesson-closed-p lesson) (error "Lesson closed"))
-  (let* ((card (lesson-card lesson)) (setting (card-setting card))
-         (buffer (lesson-buffer lesson)))
-    (unless (member target (card-targets card)) (error "Unsupported lesson target ~S" target))
-    (when (and setting (not (lesson-recorded-p lesson)))
+  (let ((setting (card-setting (lesson-card lesson))))
+    (when (and (eq target :live) setting (not (lesson-recorded-p lesson)))
       (setf (lesson-recorded-value lesson) (registry:setting-value setting)
-            (lesson-recorded-p lesson) t))
-    (ev:submit-evaluation (lesson-evaluator lesson) (editor:buffer-text buffer)
-                          :target target :revision (editor:buffer-revision buffer))))
+            (lesson-recorded-p lesson) t)))
+  (ev:submit-evaluation (lesson-evaluator lesson) source :target target :package package
+                        :revision (editor:buffer-revision (lesson-buffer lesson))))
+
+(defun run-lesson (lesson &key (target (card-target (lesson-card lesson))))
+  (unless (member target (card-targets (lesson-card lesson))) (error "Unsupported lesson target ~S" target))
+  (let ((buffer (lesson-buffer lesson)))
+    (submit-lesson-source lesson (editor:buffer-text buffer) target (editor:buffer-package-name buffer))))
 
 (defun revert-lesson (lesson)
   (when (lesson-closed-p lesson) (error "Lesson closed"))

@@ -114,13 +114,13 @@ open(sys.argv[2], 'wb').write(png)"
     (ignore-errors (delete-file tmp-path))
     (unwind-protect
          (progn
-           ;; 2) Launch native Lisp Editor via Super+e chord & promote to Master slot!
+           ;; 2) Launch native Lisp Editor & promote to Master slot!
            (pump session 3 0.015)
-           (send-key session #x65 #x40) ;; Super+e
+           (invoke-command 'open-editor nil)
            (pump session 3 0.015)
            (let* ((ewin (session-editor-win session))
                   (eapp (and ewin (native-window-app ewin))))
-             (check "Super+e launched and focused native Lisp Editor window"
+             (check "open-editor launched and focused native Lisp Editor window"
                     (and ewin
                          (typep eapp 'lisp-editor-app)
                          (= (engine-focused-surface-id engine)

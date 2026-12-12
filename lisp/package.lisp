@@ -108,6 +108,7 @@
    #:toggle-probe-mode
    #:launch-docs-window
    #:open-editor
+   #:open-workbench
    #:open-shell
    #:open-palette
    #:open-launcher
@@ -694,6 +695,21 @@
         #:generix.tier1 #:generix.worker #:generix.canvas #:generix.theme #:generix.windows)
   (:export
    #:editor-buffer
+   #:buffer-revision
+   #:buffer-move
+   #:buffer-insert-char
+   #:buffer-insert-text
+   #:buffer-newline
+   #:buffer-backspace
+   #:buffer-delete-char
+   #:buffer-delete-line
+   #:buffer-undo
+   #:buffer-replace-text
+   #:buffer-syntax-spans
+   #:buffer-matching-paren
+   #:buffer-form-at-point
+   #:buffer-definition-line
+   #:buffer-source-location
    #:make-editor-buffer
    #:buffer-name
    #:buffer-pathname
@@ -884,6 +900,32 @@
    #:render-notification-toasts
    #:render-lock-screen))
 
+(defpackage #:generix.workbench-eval
+  (:use #:cl)
+  (:local-nicknames (#:worker #:generix.worker))
+  (:export #:make-evaluator #:submit-evaluation #:job-id #:job-target #:job-snapshot #:job-changed-p #:desktop-commands-pending-p
+           #:resume-job #:cancel-job #:close-evaluator #:reset-sandbox #:expire-evaluations
+           #:queue-desktop-command #:drain-desktop-commands #:command-snapshot
+           #:capture-incident #:with-incident-capture))
+
+(defpackage #:generix.workbench-tour
+  (:use #:cl)
+  (:local-nicknames (#:editor #:generix.editor) (#:ev #:generix.workbench-eval)
+                    (#:registry #:generix.protocol))
+  (:export #:tour-cards #:card-id #:card-title #:card-prompt #:card-source #:card-target
+           #:card-targets #:card-revert-scope #:open-lesson #:lesson-buffer #:lesson-evaluator
+           #:run-lesson #:submit-lesson-source #:revert-lesson #:close-lesson
+           #:explorer-rows #:inspector-rows #:object-preview #:row-label #:row-value
+           #:row-bound-p #:row-preview #:make-inspector #:inspector-object
+           #:inspect-row #:inspector-back #:inspector-breadcrumbs))
+
+(defpackage #:generix.workbench
+  (:use #:cl #:generix.ui #:generix.protocol #:generix.windows #:generix.canvas #:generix.theme)
+  (:local-nicknames (#:ed #:generix.editor) (#:ev #:generix.workbench-eval)
+                    (#:tour #:generix.workbench-tour))
+  (:export #:lisp-workbench #:workbench-app #:ui-code-view #:code-buffer #:workbench-code
+           #:workbench-sync #:workbench-evaluate #:refresh-explorer #:result-object))
+
 (defpackage #:generix.session
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
         #:generix.tier1 #:generix.worker #:generix.canvas #:generix.theme
@@ -904,6 +946,8 @@
    #:session-listener-win
    #:session-inspector-win
    #:session-editor-win
+   #:session-workbench-win
+   #:session-incidents
    #:session-shell-win
    #:session-palette-win
    #:session-launcher-win
@@ -949,6 +993,7 @@
    #:toggle-probe-mode
    #:launch-docs-window
    #:open-editor
+   #:open-workbench
    #:open-shell
    #:open-palette
    #:open-launcher

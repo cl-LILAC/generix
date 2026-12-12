@@ -65,13 +65,12 @@
          (progn
            (pump session 4 0.015)
 
-           ;; 4a) Open Editor via Super+e and verify native key repeat!
-           (hal-inject-key backend 0 #x65 #x40 +hal-key-pressed+)
-           (hal-inject-key backend 0 #x65 #x40 +hal-key-released+)
+           ;; 4a) Open Editor and verify native key repeat!
+           (invoke-command 'open-editor nil)
            (pump session 4 0.015)
            (let* ((ewin (session-editor-win session))
                   (eapp (and ewin (native-window-app ewin))))
-             (check "Super+e opened Lisp Editor" (and ewin (typep eapp 'lisp-editor-app)))
+             (check "open-editor opened Lisp Editor" (and ewin (typep eapp 'lisp-editor-app)))
              ;; Enter Insert mode ('i')
              (hal-inject-key backend 0 (char-code #\i) 0 +hal-key-pressed+)
              (hal-inject-key backend 0 (char-code #\i) 0 +hal-key-released+)

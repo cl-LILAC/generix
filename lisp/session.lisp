@@ -50,6 +50,8 @@
    (native-windows     :initarg :native-windows     :initform nil :accessor session-native-windows)
    (listener-win       :initarg :listener-win       :initform nil :accessor session-listener-win)
    (inspector-win      :initarg :inspector-win      :initform nil :accessor session-inspector-win)
+   (workbench-win :initform nil :accessor session-workbench-win)
+   (incidents :initform nil :accessor session-incidents)
    (editor-win         :initarg :editor-win         :initform nil :accessor session-editor-win)
    (shell-win          :initarg :shell-win          :initform nil :accessor session-shell-win)
    (palette-win        :initarg :palette-win        :initform nil :accessor session-palette-win)
@@ -334,6 +336,7 @@
   (when (eq (session-listener-win session) nw)  (setf (session-listener-win session) nil))
   (when (eq (session-inspector-win session) nw) (setf (session-inspector-win session) nil))
   (when (eq (session-editor-win session) nw)    (setf (session-editor-win session) nil))
+  (when (eq (session-workbench-win session) nw) (setf (session-workbench-win session) nil))
   (when (eq (session-shell-win session) nw)     (setf (session-shell-win session) nil))
   (when (eq (session-palette-win session) nw)   (setf (session-palette-win session) nil))
   (when (eq (session-launcher-win session) nw)  (setf (session-launcher-win session) nil))
@@ -567,8 +570,39 @@
       (%mark-all-native-dirty *active-session*)
       dw)))
 
-(define-command open-editor ((obj presentation-object))
+(define-command open-workbench ((obj presentation-object))
     (:keybinding "Super-e")
+  "Open or focus the Interactive Lisp Workbench."
+  (declare (ignore obj))
+  (let ((session *active-session*))
+    (when (and session (eq :workspace (session-workspace-mode session)))
+      (let* ((eng (session-engine session)) (win (session-workbench-win session)))
+        (unless (native-window-live-p win)
+          (setf win (launch-application 'generix.workbench:lisp-workbench eng)
+                (session-workbench-win session) win)
+          (push win (session-native-windows session))
+          (let ((app (native-window-app win)))
+            (setf (generix.workbench::window-source app)
+                  (lambda ()
+                    (loop for entry in (engine-list-all-active-surfaces eng)
+                          collect (list entry (surface-entry-title entry))))
+                  (generix.workbench::repaint-workspace app) (lambda () (%mark-all-native-dirty session))
+                  (generix.workbench::on-close app)
+                  (lambda (closing)
+                    (%clear-session-native-win-ref session closing)
+                    (setf (session-native-windows session) (remove closing (session-native-windows session)))))
+            (generix.workbench:refresh-explorer app)))
+        (let ((entry (window-entry win)))
+          (unless (eq (surface-entry-activity entry) (engine-active-activity eng))
+            (engine-set-activity eng (surface-entry-activity entry)))
+          (setf (engine-focused-surface-id eng) (surface-entry-id entry))
+          (when (surface-entry-floating-p entry) (engine-raise-window eng (surface-entry-id entry)))
+          (%sync-focus-to-backend session))
+        (%mark-all-native-dirty session)
+        win))))
+
+(define-command open-editor ((obj presentation-object))
+    ()
   "Open or focus the native Evil+chord Lisp Code Editor window."
   (declare (ignore obj))
   (when (and *active-session* (eq (session-workspace-mode *active-session*) :workspace))
@@ -815,6 +849,7 @@
     (handler-case
         (progn
           (asdf:load-system :generix)
+          (generix.workbench-eval:expire-evaluations)
           (ignore-errors (load-user-config))
           (when *active-session*
             (let ((eng (session-engine *active-session*)))
@@ -1009,7 +1044,7 @@ presentation pills into scrollback."
     (#x41 #x24   move-focused-to-activity :docs)
     (#x41 #x34   move-focused-to-activity :docs)
     (#x40 #x64   launch-docs-window nil)
-    (#x40 #x65   open-editor nil)
+    (#x40 #x65   open-workbench nil)
     (#x40 #x74   open-shell nil)
     (#x40 #x70   open-palette nil)
     (#x40 #x2C   open-settings nil)
@@ -1937,6 +1972,8 @@ and any open pop-up subpanel drawer."
 unified foreign Wayland SSD frames, and native Lisp windows."
   (validate-input-owners session)
   (%poll-workers session)
+  (let ((win (session-workbench-win session)))
+    (when win (generix.workbench:workbench-sync (native-window-app win) (session-incidents session))))
   (let* ((eng (session-engine session))
          (changed nil)
          (active-n (loop for i below (engine-surface-count eng) count (surface-entry-active-p (engine-surface-at eng i))))
@@ -2351,20 +2388,37 @@ wait for HAL events, and commit to Tier 0 ONLY when scene or native pane state a
       (engine-tick eng :force-commit nil))
     gc-b))
 
+(defun record-compositor-incident (session condition)
+  (unless (typep condition 'sb-sys:interactive-interrupt)
+    ;; Both the snapshot and its history spine must outlive a Tier 1 arena rewind.
+    (sb-vm:without-arena
+      (let* ((snapshot (generix.workbench-eval:capture-incident condition :compositor :session-step))
+             (previous (first (session-incidents session)))
+             (repeated (and previous
+                            (equal (getf previous :condition) (getf snapshot :condition))
+                            (equal (getf previous :message) (getf snapshot :message))
+                            (equal (getf previous :frames) (getf snapshot :frames)))))
+        (when repeated (pop (session-incidents session)))
+        (setf (getf snapshot :count) (if repeated (1+ (getf previous :count 1)) 1))
+        (push snapshot (session-incidents session))
+        (let ((tail (nthcdr 7 (session-incidents session)))) (when tail (setf (cdr tail) nil)))))))
+
 (defun session-step-guarded (session &key (timeout-ms 16) step-fn)
   "Run one compositor cycle inside a Genera-style Fault Guard so a live-edit typo or runtime
 error inside rendering/input NEVER kills the compositor, Wayland clients, or :4005 REPL."
   (handler-case
-      (if step-fn
-          (funcall step-fn session)
-          (session-step session :timeout-ms timeout-ms))
+      (handler-bind ((error (lambda (condition)
+                              (ignore-errors (record-compositor-incident session condition)))))
+        (if step-fn
+            (funcall step-fn session)
+            (session-step session :timeout-ms timeout-ms)))
     (sb-sys:interactive-interrupt ()
       (setf (session-running-p session) nil)
       0)
     (error (c)
       (ignore-errors (cancel-ui-capture session))
       (%disarm-key-repeat session)
-      (let ((msg (format nil "~A" c)))
+      (let ((msg (or (getf (first (session-incidents session)) :message) (symbol-name (type-of c)))))
         (incf (session-fault-count session))
         (setf (session-last-fault session) msg)
         (format *error-output* "~&[generix] FAULT CAUGHT (#~D, desktop kept alive): ~A~%"
@@ -2460,7 +2514,7 @@ error inside rendering/input NEVER kills the compositor, Wayland clients, or :40
              (format t "~%=== generix nested workspace running ===~%")
              (format t "  WAYLAND_DISPLAY=~A~%" (session-display-name session))
              (format t "  Live REPL (~A): 127.0.0.1:~D~%" repl-kind repl-port)
-             (format t "  Keys: Super+Space/r (dmenu launcher), Super+p (palette), Super+Return (term), Super+e (editor), Super+t (shell), Super+l (listener), Super+i (inspector), Super+, (settings), Super+Shift+Space (float), Super+Arrows/u/o/n/. (snap), Super+f (fullscreen), Super+Esc / Super+Shift+e (quit)~%~%")
+             (format t "  Keys: Super+Space/r (dmenu launcher), Super+p (palette), Super+Return (term), Super+e (Workbench), Super+t (shell), Super+l (listener), Super+i (inspector), Super+, (settings), Super+Shift+Space (float), Super+Arrows/u/o/n/. (snap), Super+f (fullscreen), Super+Esc / Super+Shift+e (quit)~%~%")
              (finish-output)
              (loop while (session-running-p session) do
                (session-step-guarded session :timeout-ms 16))))

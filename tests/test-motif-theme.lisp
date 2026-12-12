@@ -145,7 +145,7 @@ open(sys.argv[2], 'wb').write(png)"
                               '(:gc-scope :worker-leds :hook-breaker :clock-display))))
 
            ;; Open Lisp Editor (Master) + Lisp Shell (Right stack)
-           (send-key session #x65 #x40) ;; Super+e
+           (invoke-command 'open-editor nil)
            (let* ((ewin (find-if (lambda (w) (typep (native-window-app w) 'lisp-editor-app))
                                  (session-native-windows session)))
                   (eapp (native-window-app ewin))

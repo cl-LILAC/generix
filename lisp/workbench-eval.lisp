@@ -1,11 +1,3 @@
-(defpackage #:generix.workbench-eval
-  (:use #:cl)
-  (:local-nicknames (#:worker #:generix.worker))
-  (:export #:make-evaluator #:submit-evaluation #:job-id #:job-target #:job-snapshot
-           #:resume-job #:cancel-job #:close-evaluator #:reset-sandbox #:expire-evaluations
-           #:queue-desktop-command #:drain-desktop-commands #:command-snapshot
-           #:capture-incident #:with-incident-capture))
-
 (in-package #:generix.workbench-eval)
 
 (defstruct (evaluator (:constructor %make-evaluator))
@@ -26,6 +18,14 @@
   job function (state :queued) value)
 
 (defvar *live-job* nil "Bound exclusively inside a trusted evaluation.")
+
+(defun job-changed-p (job state generation)
+  "Cheap observation for the compositor. Construct a snapshot only on change."
+  (sb-thread:with-mutex ((evaluator-lock (job-owner job)))
+    (or (not (eq state (job-state job))) (/= generation (job-generation job)))))
+
+(defun desktop-commands-pending-p (owner)
+  (sb-thread:with-mutex ((evaluator-lock owner)) (not (null (evaluator-commands owner)))))
 
 (defun job-snapshot (job)
   "A consistent read-only model. :OK may contain NIL. Values from :SANDBOX

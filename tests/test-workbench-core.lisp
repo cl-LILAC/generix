@@ -3,10 +3,7 @@
 (let ((root (uiop:pathname-parent-directory-pathname
              (uiop:pathname-directory-pathname *load-truename*))))
   (asdf:load-asd (merge-pathnames "generix.asd" root))
-  (asdf:load-system :generix)
-  ;; Worker B's standalone gate precedes ASDF/UI integration.
-  (dolist (file '("lisp/workbench-eval.lisp" "lisp/workbench-tour.lisp"))
-    (load (merge-pathnames file root))))
+  (asdf:load-system :generix))
 
 (defpackage #:generix.workbench-core-test
   (:use #:cl)
@@ -70,6 +67,10 @@
         (and (> (ed:buffer-revision buf) before) (ed:buffer-undo buf)
              (string= (ed:buffer-text buf) source)
              (> (ed:buffer-revision buf) (1+ before)))))
+    (ed:buffer-replace-text buf "(list 1) nil #| ignore (this) |# (list 2)")
+    (setf (ed:buffer-cursor-col buf) 10)
+    (check "Eval Form selects a literal between adjacent forms"
+      (equal "nil" (ed:buffer-form-at-point buf)))
     (ed:buffer-replace-text buf "generix.editor:buffer-save")
     (multiple-value-bind (path name) (ed:buffer-source-location buf)
       (check "Definition lookup works without a source window"

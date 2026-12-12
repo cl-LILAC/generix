@@ -80,11 +80,11 @@
              (check "Shell PgUp/PgDn scrollback handled cleanly" t))
 
            ;; 2) Lisp Editor: :grep + Return jump, horizontal scroll, Ctrl+S save
-           (send-key session #x65 #x40) ;; Super+e -> Editor
+           (invoke-command 'open-editor nil)
            (pump session 3 0.015)
            (let* ((ewin (session-editor-win session))
                   (eapp (and ewin (native-window-app ewin))))
-             (check "Super+e opened Lisp Editor" (not (null eapp)))
+             (check "open-editor opened Lisp Editor" (not (null eapp)))
 
              ;; 2a) Project-wide :grep opens *grep* buffer & Return jumps to file:line
              (let ((hits (editor-project-grep eapp "compute-bevel-ramp")))

@@ -25,4 +25,7 @@
      (:file "settings")
      (:file "front-panel")
      (:file "notifications")
+     (:file "workbench-eval")
+     (:file "workbench-tour")
+     (:file "workbench")
      (:file "session")))))
