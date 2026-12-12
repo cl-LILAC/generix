@@ -183,12 +183,145 @@
     (check "Click-to-cursor follows the scrolled code viewport"
       (and (plusp first) (= first (ed:buffer-cursor-line (buffer)))))))
 
+(defun doc-section (section) (click (find-id (list :docs section))))
+(defun doc-rows () (ui-rows (find-id :docs-items)))
+(defun filter-docs (text) (setf (ui-value (find-id :docs-filter)) text) (pump))
+
+(defun docs-tests ()
+  (let ((prior (buffer)) (source-command (find-command 'open-editor)))
+    (check "Exported Docs command opens the singleton Workbench"
+      (and (eq *win* (invoke-command 'wb:open-workbench-docs nil))
+           (= 1 (ui-selected-index (find-id :center)))))
+    (pump)
+    (loop for (section object) in
+          (list (list :protocols (find-protocol 'generix.hal:display-backend))
+                (list :apps (find-application 'wb:lisp-workbench))
+                (list :settings (find-setting :window-gap))
+                (list :commands source-command)
+                (list :keymaps (find-keymap :global-wm))
+                (list :workers (first (generix.worker:list-workers))))
+          do (doc-section section)
+             (check (format nil "Docs ~A presents current registry entries" section)
+               (and (eq section (wb::docs-section *app*))
+                    (if object (assoc object (doc-rows))
+                        (search "No active" (ui-label-text (find-id :docs-context))))))
+             (when object
+               (generix.ui::activate (find object (ui-children (find-id :docs-items)) :key #'ui-object))
+               (generix.ui::activate (find-id :doc-source)) (pump)
+               (multiple-value-bind (path operator name) (tour::doc-definition object)
+                 (declare (ignore name))
+                 (check (format nil "~A entry visits its defining form" section)
+                   (and (zerop (ui-selected-index (find-id :center)))
+                        (equal (truename path) (ed:buffer-pathname (buffer)))
+                        (search operator (aref (ed:buffer-lines (buffer)) (ed:buffer-cursor-line (buffer)))
+                                :test #'char-equal))))
+               (invoke-command 'wb:open-workbench-docs *app*) (pump)))
+    (wb::select-buffer *app* prior)
+    (invoke-command 'wb:open-workbench-docs *app*) (pump)
+    (doc-section :commands)
+    (click (find-id :docs-filter))
+    (loop for ch across "OpEn-EdItOr" do (key (char-code ch)))
+    (check "Typing filters command documentation case-insensitively"
+      (and (= 1 (length (doc-rows))) (eq source-command (caar (doc-rows)))))
+    (let ((row (first (ui-children (find-id :docs-items)))))
+      (click row)
+      (check "Docs chip selects the actual descriptor in the Workbench Inspector"
+        (and (typep row 'ui-presentation-chip) (eq source-command (tour:inspector-object (wb::inspector *app*)))
+             (zerop (ui-selected-index (find-id :right))) (ui-enabled-p (find-id :doc-source))))
+      (click row 274)
+      (check "Middle click splices an evaluable reference into the current buffer"
+        (let* ((text (ed:buffer-text prior)) (at (search "(generix.workbench:result-object " text)))
+          (and (eq prior (buffer)) (zerop (ui-selected-index (find-id :center)))
+               at (eq source-command (eval (read-from-string text t nil :start at)))))))
+    (invoke-command 'wb:open-workbench-docs *app*) (pump)
+    (click (first (ui-children (find-id :docs-items))) 273)
+    (click (find-id :doc-source))
+    (check "Open Source visits the defining command line inside the Workbench"
+      (and (zerop (ui-selected-index (find-id :center))) (eq (view) (ui-focused-node (ui-app-root *app*)))
+           (equal (truename (command-source-location source-command)) (ed:buffer-pathname (buffer)))
+           (search "(define-command open-editor " (aref (ed:buffer-lines (buffer)) (ed:buffer-cursor-line (buffer))))
+           (null (session-editor-win *session*))))
+    (click (find-id :keys))
+    (check "? KEYS opens shortcuts and unfiltered live keymaps"
+      (and (eq :keymaps (wb::docs-section *app*)) (equal "" (ui-value (find-id :docs-filter)))
+           (search "keymaps" (nth-value 1 (ui-mouse-doc (find-id :keys))))
+           (every (lambda (key) (find key (ui-rows (find-id :shortcuts)) :key #'second :test #'string=))
+                  '("Ctrl+Enter" "Ctrl+S" "Ctrl+Z" "Tab / Shift+Tab" "Middle-click" "Right-click"))))
+    (let* ((km (find-keymap :global-wm)) (ks #x1008ffff) (mods #x41)
+           (key (cons mods ks)) (saved (gethash key (keymap-bindings km))) (chord (format-key-chord mods ks)))
+      (unwind-protect
+           (progn (filter-docs chord) (bind-key km mods ks 'open-editor) (pump)
+                  (check "An open Docs tab discovers a new WM binding"
+                    (and (equal chord (second (first (doc-rows)))) (eq source-command (caar (doc-rows)))))
+                  (bind-key km mods ks 'open-workbench) (pump)
+                  (check "Rebinding the same chord refreshes its command"
+                    (eq (find-command 'open-workbench) (caar (doc-rows)))))
+        (if saved (setf (gethash key (keymap-bindings km)) saved) (unbind-key km mods ks))))
+    (filter-docs "")
+    (allocation-test)
+    (wb::select-buffer *app* prior) (pump)))
+
+(defun new-tour-tests ()
+  (let ((original (wb::selected-lesson *app*)))
+    (flet ((select (id)
+             (generix.ui::activate (find id (ui-children (find-id :cards))
+                                        :key (lambda (n) (tour:card-id (ui-object n))))))
+           (run ()
+             (generix.ui::activate (find-id :run-live)) (await-state :ok)
+             (ui-object (current-chip)))
+           (revert () (generix.ui::activate (find-id :revert)) (pump)))
+      (select :keymaps)
+      (check "Keybinding Tour resolves the live command descriptor"
+        (eq (find-command (lookup-key :global-wm #x40 #\e)) (run)))
+      (select :themes)
+      (let ((theme (setting-value :active-theme)) (backdrop (setting-value :backdrop-pattern)))
+        (unwind-protect
+             (let ((first (progn (run) (setting-value :active-theme))))
+               (run)
+               (check "Theme preview alternates Genera BeOS and Amiga Workbench"
+                 (equal '(:amiga-wb3 :genera-beos)
+                        (sort (list first (setting-value :active-theme)) #'string<))))
+          (revert))
+        (check "Theme Revert restores the recorded theme and backdrop"
+          (and (eq theme (setting-value :active-theme)) (eq backdrop (setting-value :backdrop-pattern)))))
+      (select :workspace)
+      (let ((old (list-window-rules)) (activities (list-activities))
+            (before (engine-active-activity (session-engine *session*))))
+        (unwind-protect
+             (destructuring-bind (activity rules) (run)
+               (let ((name (activity-name activity)))
+                 (check "Activity Tour returns a live descriptor and a matching routing rule"
+                   (and (member activity (list-activities)) (eq name (getf (cdr (assoc name rules)) :activity))
+                        (eq name (getf (cdr (assoc name (match-window-rules "tour.notebook" ""))) :activity))))
+                 (check "Repeating the lesson reuses its Activity" (eq activity (first (run))))))
+          (revert))
+        (check "Workspace Revert removes only the Tour rule and Activity"
+          (and (equal activities (list-activities)) (equal old (list-window-rules))
+               (eq before (engine-active-activity (session-engine *session*))))))
+      (let* ((activity (first (run))) (name (activity-name activity)))
+        (unwind-protect
+             (progn
+               (generix.session::register-window-rule name :app-id "personal.notes" :activity name)
+               (revert)
+               (check "Revert preserves an edited rule and the Activity it references"
+                 (and (member activity (list-activities))
+                      (assoc name (match-window-rules "personal.notes" "")))))
+          (remove-window-rule name)
+          (delete-activity name :session *session*)))
+      (wb::select-card *app* (tour::lesson-card original))
+      (setf (wb::run-target *app*) :live)
+      (pump))))
+
 (defun lifecycle-tests ()
   (replace-code "(error \"Reload this stop\")")
   (click (find-id :eval-buffer)) (await-state :stopped)
+  (invoke-command 'wb:open-workbench-docs nil) (pump)
   (let ((b (buffer)) (sash (ui-sash-position (find-id :outer))) (job (wb::active-job *app*)))
     (check "reload-generix succeeds with a parked Workbench" (invoke-command 'reload-generix nil))
     (await-state :reloaded)
+    (check "Live reload preserves Docs selection and the editor buffer"
+      (and (= 1 (ui-selected-index (find-id :center))) (eq b (buffer))
+           (assoc (find-keymap :global-wm) (doc-rows))))
     (check "Reload retains document and sash and expires the live restart ticket"
       (and (eq b (buffer)) (= sash (ui-sash-position (find-id :outer)))
            (not (ev:resume-job job (ev:job-id job) 1 0)))))
@@ -200,24 +333,7 @@
            (eq incident (first (wb::incidents *app*))) (find-id :incidents)
            (zerop (count-if (lambda (n) (consp (ui-id n))) (ui-children (find-id :stop))))))))
 
-(defun capture-demo ()
-  (generix.ui::activate (named-row (find-id :cards) "Resume a stopped calculation"))
-  (replace-code ";; Start with a known result.
-(mapcar (lambda (x) (* 2 x)) '(3 5 8))
-
-;; Evaluate this form, then supply 21 at the stop.
-(* 2
-   (restart-case
-       (error \"Choose a value for the calculation\")
-     (use-value (n)
-       :report \"Supply the missing factor\"
-       n)))")
-  (setf (ed:buffer-cursor-line (buffer)) 1)
-  (generix.ui::activate (find-id :eval-form))
-  (await-state :ok)
-  (setf (ed:buffer-cursor-line (buffer)) 4)
-  (generix.ui::activate (find-id :eval-form))
-  (await-state :stopped)
+(defun save-capture (path)
   (loop repeat 6 do (pump) (sleep .02))
   (multiple-value-bind (rgba w h)
       (backend-capture-rgba (session-backend *session*) (engine-output-id (session-engine *session*)))
@@ -237,9 +353,37 @@ def chunk(tag, data):
 rows = b''.join(bytes(1) + raw[i:i+w*4] for i in range(0, len(raw), w*4))
 png = bytes.fromhex('89504e470d0a1a0a') + chunk(b'IHDR', struct.pack('>IIBBBBB', w,h,8,6,0,0,0)) + chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b'')
 pathlib.Path(sys.argv[4]).write_bytes(png)"
-                    (princ-to-string w) (princ-to-string h) raw "build/workbench-demo.png")))
+                    (princ-to-string w) (princ-to-string h) raw path)))
         (delete-file raw))))
-  (check "Captured headless wlroots output" (probe-file "build/workbench-demo.png")))
+  (check (format nil "Captured headless wlroots output ~A" path) (probe-file path)))
+
+(defun capture-demo ()
+  (generix.ui::activate (named-row (find-id :cards) "Resume a stopped calculation"))
+  (replace-code ";; Start with a known result.
+(mapcar (lambda (x) (* 2 x)) '(3 5 8))
+
+;; Evaluate this form, then supply 21 at the stop.
+(* 2
+   (restart-case
+       (error \"Choose a value for the calculation\")
+     (use-value (n)
+       :report \"Supply the missing factor\"
+       n)))")
+  (setf (ed:buffer-cursor-line (buffer)) 1)
+  (generix.ui::activate (find-id :eval-form))
+  (await-state :ok)
+  (setf (ed:buffer-cursor-line (buffer)) 4)
+  (generix.ui::activate (find-id :eval-form))
+  (await-state :stopped)
+  (save-capture "build/workbench-demo.png")
+  (generix.ui::activate (find-id :cancel))
+  (await-state :cancelled)
+  (generix.ui::activate (named-row (find-id :cards) "Follow a live keybinding"))
+  (generix.ui::activate (find-id :run-live))
+  (await-state :ok)
+  (generix.ui::activate (find-id :keys)) (pump)
+  (generix.ui::activate (find (find-keymap :global-wm) (ui-children (find-id :docs-items)) :key #'ui-object))
+  (save-capture "build/workbench-docs-demo.png"))
 
 (let* ((capture (uiop:getenvp "GENERIX_WORKBENCH_CAPTURE"))
        (*real-output* capture)
@@ -256,7 +400,7 @@ pathlib.Path(sys.argv[4]).write_bytes(png)"
            (pump 4)
            (if capture (capture-demo)
                (progn (allocation-test) (navigation-tests) (code-tests)
-                      (restart-tests :sandbox) (restart-tests :live) (edit-during-stop) (scroll-test) (lifecycle-tests)))
+                      (restart-tests :sandbox) (restart-tests :live) (edit-during-stop) (scroll-test) (docs-tests) (new-tour-tests) (lifecycle-tests)))
            (let ((job (wb::active-job *app*)))
              (window-close-request *win* (session-engine *session*))
              (check "Direct window close clears the session reference and expires jobs"
