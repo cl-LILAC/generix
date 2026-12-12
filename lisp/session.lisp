@@ -1243,7 +1243,7 @@ presentation pills into scrollback."
     (#x41 #x33   move-focused-to-activity 3)
     (#x41 #x24   move-focused-to-activity 4)
     (#x41 #x34   move-focused-to-activity 4)
-    (#x40 #x64   launch-docs-window nil)
+    (#x40 #x64   generix.workbench:open-workbench-docs nil)
     (#x40 #x65   open-workbench nil)
     (#x40 #x61   open-side2-mission-control nil)
     (#x40 #x74   open-shell nil)

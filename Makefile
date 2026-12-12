@@ -101,87 +101,95 @@ side2 side2-mock:
 	@echo "side2 client skipped: no side2 checkout at SIDE2_DIR=$(SIDE2_DIR) or no $(CXX). Generix runs without it."
 endif
 
+TEST_HOME := $(CURDIR)/$(BUILD_DIR)/test-home
+TEST_PREP := mkdir -p $(TEST_HOME) && rm -rf $(TEST_HOME)/.config $(TEST_HOME)/.local
+TEST_ENV  := HOME=$(TEST_HOME) XDG_CONFIG_HOME=$(TEST_HOME)/.config XDG_CACHE_HOME=$(HOME)/.cache
+TEST_SBCL := $(TEST_PREP) && $(TEST_ENV) sbcl --noinform --non-interactive
+
 test: mock
-	sbcl --noinform --non-interactive --load tests/run-tests.lisp
+	$(TEST_SBCL) --load tests/run-tests.lisp
 
 # Mock-daemon suite, then a headless wlroots screenshot of Mission Control.
 # Both runs skip cleanly on hosts where the side2 shim was not built.
 test-side2: mock wlroots font side2 side2-mock
-	sbcl --noinform --non-interactive --load tests/test-side2.lisp
-	GENERIX_SIDE2_CAPTURE=1 sbcl --noinform --non-interactive --load tests/test-side2.lisp
+	$(TEST_SBCL) --load tests/test-side2.lisp
+	$(TEST_PREP) && GENERIX_SIDE2_CAPTURE=1 $(TEST_ENV) sbcl --noinform --non-interactive --load tests/test-side2.lisp
 
 test-wlroots: wlroots font
-	sbcl --noinform --non-interactive --load tests/test-wlroots.lisp
+	$(TEST_SBCL) --load tests/test-wlroots.lisp
 
 test-slice3: wlroots font
-	sbcl --noinform --non-interactive --load tests/test-slice3.lisp
+	$(TEST_SBCL) --load tests/test-slice3.lisp
 
 test-m1: wlroots font
-	sbcl --noinform --non-interactive --load tests/test-m1.lisp
+	$(TEST_SBCL) --load tests/test-m1.lisp
 
 test-m2: wlroots font
-	sbcl --noinform --non-interactive --load tests/test-m2.lisp
+	$(TEST_SBCL) --load tests/test-m2.lisp
 
 test-hardening: wlroots font
-	sbcl --noinform --non-interactive --load tests/test-hardening.lisp
+	$(TEST_SBCL) --load tests/test-hardening.lisp
 
 test-floating: wlroots font
-	sbcl --noinform --non-interactive --load tests/test-floating.lisp
+	$(TEST_SBCL) --load tests/test-floating.lisp
 
 test-editor: wlroots font
-	sbcl --noinform --non-interactive --load tests/test-editor.lisp
+	$(TEST_SBCL) --load tests/test-editor.lisp
 
 test-shell-palette: wlroots font pty
-	sbcl --noinform --non-interactive --load tests/test-shell-palette.lisp
+	$(TEST_SBCL) --load tests/test-shell-palette.lisp
 
 test-settings: wlroots font
-	sbcl --noinform --non-interactive --load tests/test-settings.lisp
+	$(TEST_SBCL) --load tests/test-settings.lisp
 
 test-clipboard-editor: wlroots font pty
-	sbcl --noinform --non-interactive --load tests/test-clipboard-editor.lisp
+	$(TEST_SBCL) --load tests/test-clipboard-editor.lisp
 
 test-motif-theme: wlroots font pty
-	sbcl --noinform --non-interactive --load tests/test-motif-theme.lisp
+	$(TEST_SBCL) --load tests/test-motif-theme.lisp
 
 test-dogfood-a: wlroots font pty
-	sbcl --noinform --non-interactive --load tests/test-dogfood-a.lisp
+	$(TEST_SBCL) --load tests/test-dogfood-a.lisp
 
 test-dogfood-b-protocols: wlroots font pty
-	sbcl --noinform --non-interactive --load tests/test-dogfood-b-protocols.lisp
+	$(TEST_SBCL) --load tests/test-dogfood-b-protocols.lisp
 
 test-dogfood-b-desktop: wlroots font pty
-	sbcl --noinform --non-interactive --load tests/test-dogfood-b-desktop.lisp
+	$(TEST_SBCL) --load tests/test-dogfood-b-desktop.lisp
 
 test-dogfood-c-qol: wlroots font pty
-	sbcl --noinform --non-interactive --load tests/test-dogfood-c-qol.lisp
+	$(TEST_SBCL) --load tests/test-dogfood-c-qol.lisp
 
 test-dogfood-fixes: wlroots font pty
-	sbcl --noinform --non-interactive --load tests/test-dogfood-fixes.lisp
+	$(TEST_SBCL) --load tests/test-dogfood-fixes.lisp
 
 .PHONY: test-ui-toolkit
 test-ui-toolkit: mock wlroots font
-	sbcl --noinform --non-interactive --load tests/test-ui-toolkit.lisp
-	GENERIX_UI_CAPTURE=1 sbcl --noinform --non-interactive --load tests/test-ui-toolkit.lisp
+	$(TEST_SBCL) --load tests/test-ui-toolkit.lisp
+	$(TEST_PREP) && GENERIX_UI_CAPTURE=1 $(TEST_ENV) sbcl --noinform --non-interactive --load tests/test-ui-toolkit.lisp
 
 .PHONY: test-workbench-core test-workbench
 test-workbench-core:
-	sbcl --noinform --non-interactive --load tests/test-workbench-core.lisp
+	$(TEST_SBCL) --load tests/test-workbench-core.lisp
 
 test-workbench: mock wlroots font
-	sbcl --noinform --non-interactive --load tests/test-workbench.lisp
-	GENERIX_WORKBENCH_CAPTURE=1 sbcl --noinform --non-interactive --load tests/test-workbench.lisp
+	$(TEST_SBCL) --load tests/test-workbench.lisp
+	$(TEST_PREP) && GENERIX_WORKBENCH_CAPTURE=1 $(TEST_ENV) sbcl --noinform --non-interactive --load tests/test-workbench.lisp
 
-.PHONY: test-fb-backend test-activities-rules test-desktop-tools
+.PHONY: test-fb-backend test-activities-rules test-desktop-tools test-wave-a-wm
 test-fb-backend:
-	sbcl --noinform --non-interactive --load tests/test-fb-backend.lisp
+	$(TEST_SBCL) --load tests/test-fb-backend.lisp
 
 test-activities-rules: mock wlroots font
-	sbcl --noinform --non-interactive --load tests/test-activities-rules.lisp
+	$(TEST_SBCL) --load tests/test-activities-rules.lisp
 
 test-desktop-tools: mock wlroots font
-	sbcl --noinform --non-interactive --load tests/test-desktop-tools.lisp
+	$(TEST_SBCL) --load tests/test-desktop-tools.lisp
 
-test-all: test-fb-backend test-activities-rules test-desktop-tools test-workbench-core test-workbench test-ui-toolkit test-side2 test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-dogfood-a test-dogfood-b-protocols test-dogfood-b-desktop test-dogfood-c-qol test-dogfood-fixes
+test-wave-a-wm: mock wlroots font
+	$(TEST_SBCL) --load tests/test-wave-a-wm.lisp
+
+test-all: test-fb-backend test-activities-rules test-desktop-tools test-wave-a-wm test-workbench-core test-workbench test-ui-toolkit test-side2 test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-dogfood-a test-dogfood-b-protocols test-dogfood-b-desktop test-dogfood-c-qol test-dogfood-fixes
 
 run-nested: wlroots font pty
 	sbcl --noinform --disable-debugger --load scripts/run-nested.lisp
