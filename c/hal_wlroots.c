@@ -9,6 +9,7 @@
 #include <fenv.h>
 #include <poll.h>
 #include <pthread.h>
+#include <linux/input-event-codes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -165,6 +166,9 @@ struct hal_output_slot {
     struct wl_listener       request_state;
     struct wl_listener       destroy;
     uint64_t                 frame_seq;
+    bool                     announced;
+    struct wlr_box           logical_box;
+    uint32_t                 logical_scale;
 };
 
 struct hal_surface_slot {
@@ -172,6 +176,8 @@ struct hal_surface_slot {
     bool                     mapped;
     bool                     is_xwayland;
     bool                     xw_associated;
+    bool                     client_decorated;
+    struct wl_listener       set_decorations;
     uint32_t                 gen;
     hal_handle_t             handle;
     struct hal_ctx          *ctx;
@@ -213,6 +219,9 @@ struct hal_keyboard {
     struct wl_list       link;
     struct hal_ctx      *ctx;
     struct wlr_keyboard *wlr_keyboard;
+    bool                 switch_tab_down;
+    bool                 switch_escape_down;
+    bool                 alt_forwarded;
     struct wl_listener   modifiers;
     struct wl_listener   key;
     struct wl_listener   destroy;
@@ -287,6 +296,7 @@ struct hal_ctx {
     struct wlr_compositor       *compositor;
     struct wlr_scene            *scene;
     struct wlr_output_layout    *output_layout;
+    struct wl_listener           layout_change;
     struct wlr_scene_output_layout *scene_layout;
     struct wlr_output_manager_v1 *output_mgr;
     struct wlr_xdg_shell        *xdg_shell;
@@ -559,10 +569,9 @@ static void apply_frame_packet(hal_ctx_t *ctx, bool force) {
                 wlr_scene_node_set_enabled(&slot->scene_tree->node, true);
                 int px = (int)op->x;
                 int py = (int)op->y;
-                if (!slot->is_xwayland && slot->toplevel && slot->toplevel->base) {
-                    px -= slot->toplevel->base->geometry.x;
-                    py -= slot->toplevel->base->geometry.y;
-                } else if (slot->is_xwayland && slot->xsurface) {
+                /* scene_xdg_surface_create already positions the surface relative
+                 * to xdg_surface.geometry. The node origin is the window origin. */
+                if (slot->is_xwayland && slot->xsurface && slot->xsurface->width && slot->xsurface->height) {
                     if (slot->xsurface->x != (int16_t)px || slot->xsurface->y != (int16_t)py) {
                         wlr_xwayland_surface_configure(slot->xsurface, (int16_t)px, (int16_t)py,
                                                        slot->xsurface->width, slot->xsurface->height);
@@ -703,30 +712,53 @@ static void on_output_frame(struct wl_listener *listener, void *data) {
     render_output_slot(oslot);
 }
 
-static void on_output_request_state(struct wl_listener *listener, void *data) {
-    struct hal_output_slot *oslot = wl_container_of(listener, oslot, request_state);
-    const struct wlr_output_event_request_state *event = data;
-    wlr_output_commit_state(oslot->wlr_output, event->state);
-    if (oslot->ctx->bg_rect) {
-        wlr_scene_rect_set_size(oslot->ctx->bg_rect,
-                                oslot->wlr_output->width,
-                                oslot->wlr_output->height);
+/* Output positions can change even when a different output was hotplugged. */
+static void publish_output_geometry(struct hal_output_slot *slot) {
+    struct wlr_output *out = slot->wlr_output;
+    struct wlr_box box;
+    wlr_output_layout_get_box(slot->ctx->output_layout, out, &box);
+    uint32_t scale = (uint32_t)(out->scale * 65536.0f);
+    hal_event_t ev = { .target = slot->handle, .time_ns = monotonic_ns() };
+    if (wlr_box_empty(&box) || !out->enabled) {
+        if (!slot->announced) return;
+        ev.kind = HAL_EV_OUTPUT_REMOVED;
+        slot->announced = false;
+    } else {
+        if (slot->announced && wlr_box_equal(&box, &slot->logical_box) &&
+            scale == slot->logical_scale) return;
+        ev.kind = slot->announced ? HAL_EV_OUTPUT_CHANGED : HAL_EV_OUTPUT_ADDED;
+        slot->announced = true;
+        slot->logical_box = box;
+        slot->logical_scale = scale;
+        ev.u.output.x = box.x;
+        ev.u.output.y = box.y;
+        ev.u.output.width = box.width;
+        ev.u.output.height = box.height;
+        ev.u.output.refresh_mhz = out->refresh > 0 ? (uint32_t)out->refresh : slot->ctx->cfg.refresh_hz * 1000u;
+        ev.u.output.scale_fp = scale;
     }
-    /* Propagate output resize / mode changes live to Lisp */
-    hal_event_t ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.kind = HAL_EV_OUTPUT_CHANGED;
-    ev.time_ns = monotonic_ns();
-    ev.target = oslot->handle;
-    ev.u.output.x = 0;
-    ev.u.output.y = 0;
-    ev.u.output.width = (uint32_t)oslot->wlr_output->width;
-    ev.u.output.height = (uint32_t)oslot->wlr_output->height;
-    ev.u.output.refresh_mhz = oslot->wlr_output->refresh > 0
-        ? (uint32_t)oslot->wlr_output->refresh
-        : (oslot->ctx->cfg.refresh_hz * 1000u);
-    ev.u.output.scale_fp = (uint32_t)(oslot->wlr_output->scale * 65536.0f);
-    ring_push_event(oslot->ctx, &ev);
+    ring_push_event(slot->ctx, &ev);
+}
+
+static void on_layout_change(struct wl_listener *listener, void *data) {
+    (void)data;
+    hal_ctx_t *ctx = wl_container_of(listener, ctx, layout_change);
+    for (uint32_t i = 0; i < MAX_OUTPUTS; i++) {
+        struct hal_output_slot *slot = &ctx->outputs[i];
+        if (slot->in_use && slot->scene_output) publish_output_geometry(slot);
+    }
+    if (ctx->bg_rect) {
+        struct wlr_box box;
+        wlr_output_layout_get_box(ctx->output_layout, NULL, &box);
+        wlr_scene_node_set_position(&ctx->bg_rect->node, box.x, box.y);
+        wlr_scene_rect_set_size(ctx->bg_rect, box.width, box.height);
+    }
+}
+
+static void on_output_request_state(struct wl_listener *listener, void *data) {
+    struct hal_output_slot *slot = wl_container_of(listener, slot, request_state);
+    const struct wlr_output_event_request_state *event = data;
+    if (wlr_output_commit_state(slot->wlr_output, event->state)) publish_output_geometry(slot);
 }
 
 static void update_output_manager_config(hal_ctx_t *ctx) {
@@ -778,6 +810,8 @@ static void apply_output_mgr_config(hal_ctx_t *ctx, struct wlr_output_configurat
                 ok = false;
             } else if (head->state.enabled) {
                 wlr_output_layout_add(ctx->output_layout, out, head->state.x, head->state.y);
+            } else {
+                wlr_output_layout_remove(ctx->output_layout, out);
             }
         }
         wlr_output_state_finish(&state);
@@ -810,7 +844,8 @@ static void on_output_destroy(struct wl_listener *listener, void *data) {
     ev.kind = HAL_EV_OUTPUT_REMOVED;
     ev.time_ns = monotonic_ns();
     ev.target = oslot->handle;
-    ring_push_event(ctx, &ev);
+    if (oslot->announced) ring_push_event(ctx, &ev);
+    oslot->announced = false;
     wl_list_remove(&oslot->frame.link);
     wl_list_remove(&oslot->request_state.link);
     wl_list_remove(&oslot->destroy.link);
@@ -881,14 +916,12 @@ static void on_new_output(struct wl_listener *listener, void *data) {
     oslot->ctx = ctx;
     oslot->wlr_output = wlr_output;
     oslot->frame_seq = 0;
+    oslot->scene_output = NULL;
+    oslot->announced = false;
 
     struct wlr_output_layout_output *l_out = wlr_output_layout_add_auto(ctx->output_layout, wlr_output);
     oslot->scene_output = wlr_scene_output_create(ctx->scene, wlr_output);
     wlr_scene_output_layout_add_output(ctx->scene_layout, l_out, oslot->scene_output);
-
-    if (ctx->bg_rect) {
-        wlr_scene_rect_set_size(ctx->bg_rect, wlr_output->width, wlr_output->height);
-    }
 
     oslot->frame.notify = on_output_frame;
     wl_signal_add(&wlr_output->events.frame, &oslot->frame);
@@ -897,24 +930,38 @@ static void on_new_output(struct wl_listener *listener, void *data) {
     oslot->destroy.notify = on_output_destroy;
     wl_signal_add(&wlr_output->events.destroy, &oslot->destroy);
 
-    hal_event_t ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.kind = HAL_EV_OUTPUT_ADDED;
-    ev.time_ns = monotonic_ns();
-    ev.target = oslot->handle;
-    ev.u.output.x = 0;
-    ev.u.output.y = 0;
-    ev.u.output.width = (uint32_t)wlr_output->width;
-    ev.u.output.height = (uint32_t)wlr_output->height;
-    ev.u.output.refresh_mhz = wlr_output->refresh > 0 ? (uint32_t)wlr_output->refresh : (ctx->cfg.refresh_hz * 1000u);
-    ev.u.output.scale_fp = (uint32_t)(wlr_output->scale * 65536.0f);
-    ring_push_event(ctx, &ev);
+    publish_output_geometry(oslot);
     update_output_manager_config(ctx);
 }
 
 /* --------------------------------------------------------------------------
  * XDG Toplevel Foreign Surface Listeners
  * -------------------------------------------------------------------------- */
+/* Decoration ownership travels with MAP and META, without changing the ring ABI.
+ * Bit 0 on MAP remains the transient flag. */
+enum { SURFACE_CSD = 2u, SURFACE_DECOR_KNOWN = 4u };
+
+static bool client_decorated(struct hal_surface_slot *slot) {
+    if (slot->is_xwayland) {
+        return slot->xsurface->override_redirect ||
+               (slot->xsurface->decorations & WLR_XWAYLAND_SURFACE_DECORATIONS_NO_TITLE);
+    }
+    struct wlr_xdg_toplevel_decoration_v1 *d;
+    wl_list_for_each(d, &slot->ctx->xdg_decor_mgr->decorations, link) {
+        if (d->toplevel == slot->toplevel)
+            return d->current.mode != WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE;
+    }
+    return true; /* Plain xdg-shell clients own their decorations. */
+}
+
+static uint32_t decoration_flags(struct hal_surface_slot *slot) {
+    slot->client_decorated = client_decorated(slot);
+    return SURFACE_DECOR_KNOWN | (slot->client_decorated ? SURFACE_CSD : 0u);
+}
+
+static void emit_surface_meta(struct hal_surface_slot *slot);
+static void emit_surface_request(struct hal_surface_slot *slot, uint32_t kind, uint32_t flags, uint32_t edges);
+
 static void on_surface_map(struct wl_listener *listener, void *data) {
     (void)data;
     struct hal_surface_slot *slot = wl_container_of(listener, slot, map);
@@ -934,6 +981,7 @@ static void on_surface_map(struct wl_listener *listener, void *data) {
     ev.time_ns = monotonic_ns();
     ev.target = slot->handle;
     ev.u.surface_map.parent = HAL_HANDLE_NULL;
+    ev.flags |= decoration_flags(slot);
     ev.u.surface_map.kind = HAL_SURFACE_TOPLEVEL;
     ev.u.surface_map.init_w = geo.width > 0 ? (uint32_t)geo.width : (uint32_t)slot->toplevel->base->surface->current.width;
     ev.u.surface_map.init_h = geo.height > 0 ? (uint32_t)geo.height : (uint32_t)slot->toplevel->base->surface->current.height;
@@ -942,6 +990,7 @@ static void on_surface_map(struct wl_listener *listener, void *data) {
     ev.u.surface_map.title_off = title_off;
     ev.u.surface_map.title_len = title_len;
     ring_push_event(ctx, &ev);
+    if (slot->toplevel->requested.maximized) emit_surface_request(slot, HAL_REQ_MAXIMIZE, 1u, 0u);
 }
 
 static void on_surface_unmap(struct wl_listener *listener, void *data) {
@@ -963,10 +1012,11 @@ static void on_surface_commit(struct wl_listener *listener, void *data) {
     (void)data;
     struct hal_surface_slot *slot = wl_container_of(listener, slot, commit);
     if (slot->toplevel->base->initial_commit) {
-        wlr_xdg_toplevel_set_size(slot->toplevel, 0, 0);
+        wlr_xdg_surface_schedule_configure(slot->toplevel->base);
         return;
     }
     if (slot->mapped) {
+        if (client_decorated(slot) != slot->client_decorated) emit_surface_meta(slot);
         hal_event_t ev;
         memset(&ev, 0, sizeof(ev));
         ev.kind = HAL_EV_SURFACE_COMMIT;
@@ -986,6 +1036,7 @@ static void emit_surface_meta(struct hal_surface_slot *slot) {
     hal_event_t ev;
     memset(&ev, 0, sizeof(ev));
     ev.kind = HAL_EV_SURFACE_META;
+    ev.flags = decoration_flags(slot);
     ev.time_ns = monotonic_ns();
     ev.target = slot->handle;
     ev.u.surface_meta.title_off = title_off;
@@ -1025,11 +1076,10 @@ static void on_surface_req_maximize(struct wl_listener *listener, void *data) {
     struct hal_surface_slot *slot = wl_container_of(listener, slot, request_maximize);
     if (!slot || !slot->toplevel || !slot->toplevel->base) return;
     bool want = slot->toplevel->requested.maximized;
-    if (slot->toplevel->base->initialized) {
-        wlr_xdg_toplevel_set_maximized(slot->toplevel, want);
+    if (slot->mapped)
+        emit_surface_request(slot, HAL_REQ_MAXIMIZE, want ? 1u : 0u, 0u);
+    else if (slot->toplevel->base->initialized)
         wlr_xdg_surface_schedule_configure(slot->toplevel->base);
-    }
-    emit_surface_request(slot, HAL_REQ_MAXIMIZE, want ? 1u : 0u, 0u);
 }
 
 static void on_surface_req_fullscreen(struct wl_listener *listener, void *data) {
@@ -1140,21 +1190,26 @@ static void on_new_xdg_toplevel(struct wl_listener *listener, void *data) {
 /* --------------------------------------------------------------------------
  * XDG Server-Side Decoration & XDG Popup Support (Slice 2 WM Primitives)
  * -------------------------------------------------------------------------- */
+static void negotiate_decoration(struct wlr_xdg_toplevel_decoration_v1 *decor) {
+    if (!decor->toplevel->base->initialized) return;
+    enum wlr_xdg_toplevel_decoration_v1_mode mode =
+        decor->requested_mode == WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE
+        ? WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE
+        : WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE;
+    wlr_xdg_toplevel_decoration_v1_set_mode(decor, mode);
+}
+
 static void on_decor_request_mode(struct wl_listener *listener, void *data) {
     (void)data;
     struct hal_xdg_decor *d = wl_container_of(listener, d, request_mode);
-    if (d->decor->toplevel->base->initialized) {
-        wlr_xdg_toplevel_decoration_v1_set_mode(d->decor,
-            WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
-    }
+    negotiate_decoration(d->decor);
 }
 
 static void on_decor_commit(struct wl_listener *listener, void *data) {
     (void)data;
     struct hal_xdg_decor *d = wl_container_of(listener, d, commit);
     if (d->decor->toplevel->base->initial_commit) {
-        wlr_xdg_toplevel_decoration_v1_set_mode(d->decor,
-            WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+        negotiate_decoration(d->decor);
     }
 }
 
@@ -1179,10 +1234,7 @@ static void on_new_toplevel_decoration(struct wl_listener *listener, void *data)
     wl_signal_add(&decor->toplevel->base->surface->events.commit, &d->commit);
     d->destroy.notify = on_decor_destroy;
     wl_signal_add(&decor->events.destroy, &d->destroy);
-    if (decor->toplevel->base->initialized) {
-        wlr_xdg_toplevel_decoration_v1_set_mode(decor,
-            WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
-    }
+    negotiate_decoration(decor);
 }
 
 static void on_popup_commit(struct wl_listener *listener, void *data) {
@@ -1286,6 +1338,7 @@ static void on_xw_surface_map(struct wl_listener *listener, void *data) {
     ev.flags = (xs->override_redirect || xs->parent != NULL || xs->modal) ? 1u : 0u;
     ev.time_ns = monotonic_ns();
     ev.target = slot->handle;
+    ev.flags |= decoration_flags(slot);
     ev.u.surface_map.kind = HAL_SURFACE_TOPLEVEL;
     ev.u.surface_map.init_w = xs->width ? xs->width : 640u;
     ev.u.surface_map.init_h = xs->height ? xs->height : 480u;
@@ -1294,6 +1347,7 @@ static void on_xw_surface_map(struct wl_listener *listener, void *data) {
     ev.u.surface_map.title_off = title_off;
     ev.u.surface_map.title_len = title_len;
     ring_push_event(ctx, &ev);
+    if (xs->maximized_horz && xs->maximized_vert) emit_surface_request(slot, HAL_REQ_MAXIMIZE, 1u, 0u);
 }
 
 static void on_xw_surface_unmap(struct wl_listener *listener, void *data) {
@@ -1336,6 +1390,7 @@ static void on_xw_dissociate(struct wl_listener *listener, void *data) {
 static void on_xw_request_configure(struct wl_listener *listener, void *data) {
     struct wlr_xwayland_surface_configure_event *ev = data;
     struct hal_surface_slot *slot = wl_container_of(listener, slot, xw_request_configure);
+    if (!slot->mapped || !ev->width || !ev->height) return;
     wlr_xwayland_surface_configure(slot->xsurface, ev->x, ev->y, ev->width, ev->height);
 }
 
@@ -1344,7 +1399,7 @@ static void on_xw_request_maximize(struct wl_listener *listener, void *data) {
     struct hal_surface_slot *slot = wl_container_of(listener, slot, request_maximize);
     if (!slot || !slot->xsurface) return;
     bool want = slot->xsurface->maximized_horz || slot->xsurface->maximized_vert;
-    wlr_xwayland_surface_set_maximized(slot->xsurface, want, want);
+    if (!slot->mapped) return;
     emit_surface_request(slot, HAL_REQ_MAXIMIZE, want ? 1u : 0u, 0u);
 }
 
@@ -1367,9 +1422,7 @@ static void on_xw_request_activate(struct wl_listener *listener, void *data) {
     emit_surface_request(slot, HAL_REQ_ACTIVATE, 1u, 0u);
 }
 
-static void on_xw_set_meta(struct wl_listener *listener, void *data) {
-    (void)data;
-    struct hal_surface_slot *slot = wl_container_of(listener, slot, set_title);
+static void emit_xw_meta(struct hal_surface_slot *slot) {
     if (!slot->in_use || !slot->xsurface) return;
     hal_ctx_t *ctx = slot->ctx;
     uint32_t app_off = 0, app_len = 0, title_off = 0, title_len = 0;
@@ -1378,6 +1431,7 @@ static void on_xw_set_meta(struct wl_listener *listener, void *data) {
     hal_event_t ev;
     memset(&ev, 0, sizeof(ev));
     ev.kind = HAL_EV_SURFACE_META;
+    ev.flags = decoration_flags(slot);
     ev.time_ns = monotonic_ns();
     ev.target = slot->handle;
     ev.u.surface_meta.app_id_off = app_off;
@@ -1387,24 +1441,20 @@ static void on_xw_set_meta(struct wl_listener *listener, void *data) {
     ring_push_event(ctx, &ev);
 }
 
+static void on_xw_set_meta(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct hal_surface_slot *slot = wl_container_of(listener, slot, set_title);
+    emit_xw_meta(slot);
+}
 static void on_xw_set_class(struct wl_listener *listener, void *data) {
     (void)data;
     struct hal_surface_slot *slot = wl_container_of(listener, slot, set_app_id);
-    if (!slot->in_use || !slot->xsurface) return;
-    hal_ctx_t *ctx = slot->ctx;
-    uint32_t app_off = 0, app_len = 0, title_off = 0, title_len = 0;
-    ring_push_string(&ctx->ring, slot->xsurface->class ? slot->xsurface->class : "xwayland", &app_off, &app_len);
-    ring_push_string(&ctx->ring, slot->xsurface->title ? slot->xsurface->title : "", &title_off, &title_len);
-    hal_event_t ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.kind = HAL_EV_SURFACE_META;
-    ev.time_ns = monotonic_ns();
-    ev.target = slot->handle;
-    ev.u.surface_meta.app_id_off = app_off;
-    ev.u.surface_meta.app_id_len = app_len;
-    ev.u.surface_meta.title_off = title_off;
-    ev.u.surface_meta.title_len = title_len;
-    ring_push_event(ctx, &ev);
+    emit_xw_meta(slot);
+}
+static void on_xw_set_decorations(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct hal_surface_slot *slot = wl_container_of(listener, slot, set_decorations);
+    emit_xw_meta(slot);
 }
 
 static void on_xw_destroy(struct wl_listener *listener, void *data) {
@@ -1422,6 +1472,7 @@ static void on_xw_destroy(struct wl_listener *listener, void *data) {
     wl_list_remove(&slot->request_minimize.link);
     wl_list_remove(&slot->request_fullscreen.link);
     wl_list_remove(&slot->xw_request_activate.link);
+    wl_list_remove(&slot->set_decorations.link);
     wl_list_remove(&slot->set_title.link);
     wl_list_remove(&slot->set_app_id.link);
     wl_list_remove(&slot->destroy.link);
@@ -1487,6 +1538,8 @@ static void on_xw_new_surface(struct wl_listener *listener, void *data) {
     wl_signal_add(&xsurf->events.request_fullscreen, &slot->request_fullscreen);
     slot->xw_request_activate.notify = on_xw_request_activate;
     wl_signal_add(&xsurf->events.request_activate, &slot->xw_request_activate);
+    slot->set_decorations.notify = on_xw_set_decorations;
+    wl_signal_add(&xsurf->events.set_decorations, &slot->set_decorations);
     slot->set_title.notify = on_xw_set_meta;
     wl_signal_add(&xsurf->events.set_title, &slot->set_title);
     slot->set_app_id.notify = on_xw_set_class;
@@ -1620,7 +1673,19 @@ static void on_keyboard_key(struct wl_listener *listener, void *data) {
     /* Forward to focused Wayland client only when Lisp isn't grabbing keyboard or using Super chord */
     uint32_t grab = atomic_load_explicit(&ctx->input_grab_flags, memory_order_relaxed);
     bool is_super = (mods & WLR_MODIFIER_LOGO) != 0;
-    if (!(grab & HAL_GRAB_KEYBOARD) && !is_super) {
+    bool tab = kev->keycode == KEY_TAB;
+    bool alt = keysym == XKB_KEY_Alt_L || keysym == XKB_KEY_Alt_R;
+    bool alt_release = alt && state == HAL_KEY_RELEASED && kb->alt_forwarded;
+    bool switch_chord = tab && ((mods & WLR_MODIFIER_ALT) || kb->switch_tab_down);
+    if (switch_chord) kb->switch_tab_down = state == HAL_KEY_PRESSED;
+    if (keysym == XKB_KEY_Escape && (grab & HAL_GRAB_KEYBOARD) && state == HAL_KEY_PRESSED)
+        kb->switch_escape_down = true;
+    if (keysym == XKB_KEY_Escape && state == HAL_KEY_RELEASED && kb->switch_escape_down) {
+        kb->switch_escape_down = false;
+        switch_chord = true;
+    }
+    if ((!(grab & HAL_GRAB_KEYBOARD) || alt_release) && !is_super && !switch_chord) {
+        if (alt) kb->alt_forwarded = state == HAL_KEY_PRESSED;
         wlr_seat_set_keyboard(ctx->seat, kb->wlr_keyboard);
         wlr_seat_keyboard_notify_key(ctx->seat, kev->time_msec, kev->keycode, kev->state);
     }
@@ -1841,6 +1906,7 @@ static int on_ctrl_readable(int fd, uint32_t mask, void *data) {
         switch (msg.kind) {
         case CTRL_SURFACE_CONFIGURE: {
             struct hal_surface_slot *slot = find_surface(ctx, msg.handle);
+            if (!slot || !slot->mapped || !msg.a || !msg.b || msg.a > INT32_MAX || msg.b > INT32_MAX) break;
             bool activated = (msg.c & 1u) != 0u;
             bool fullscreen = (msg.c & 2u) != 0u;
             bool maximized = (msg.c & 4u) != 0u;
@@ -1852,7 +1918,7 @@ static int on_ctrl_readable(int fd, uint32_t mask, void *data) {
                 wlr_xdg_toplevel_set_tiled(slot->toplevel,
                     (fullscreen || floating || maximized) ? 0u : (WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT));
                 wlr_xdg_toplevel_set_activated(slot->toplevel, activated);
-            } else if (slot && slot->is_xwayland && slot->xsurface) {
+            } else if (slot->is_xwayland && slot->xsurface && msg.a <= UINT16_MAX && msg.b <= UINT16_MAX) {
                 wlr_xwayland_surface_configure(slot->xsurface,
                                                slot->xsurface->x, slot->xsurface->y,
                                                (uint16_t)msg.a, (uint16_t)msg.b);
@@ -2301,6 +2367,8 @@ static void *wlr_thread_main(void *arg) {
     ctx->output_layout = wlr_output_layout_create(ctx->wl_display);
     ctx->scene = wlr_scene_create();
     ctx->scene_layout = wlr_scene_attach_output_layout(ctx->scene, ctx->output_layout);
+    ctx->layout_change.notify = on_layout_change;
+    wl_signal_add(&ctx->output_layout->events.change, &ctx->layout_change);
     ctx->output_mgr = wlr_output_manager_v1_create(ctx->wl_display);
     ctx->output_mgr_apply.notify = on_output_mgr_apply;
     wl_signal_add(&ctx->output_mgr->events.apply, &ctx->output_mgr_apply);
@@ -2439,6 +2507,7 @@ cleanup_full:
     }
     wlr_xcursor_manager_destroy(ctx->cursor_mgr);
     wlr_cursor_destroy(ctx->cursor);
+    wl_list_remove(&ctx->layout_change.link);
     wlr_scene_node_destroy(&ctx->scene->tree.node);
     wlr_allocator_destroy(ctx->allocator);
     wlr_renderer_destroy(ctx->renderer);
@@ -2639,7 +2708,7 @@ void hal_commit_frame(hal_ctx_t *ctx, hal_frame_buffer_t *buf) {
 
 void hal_surface_configure(hal_ctx_t *ctx, hal_handle_t surface_id,
                            uint32_t width, uint32_t height, uint32_t state_flags) {
-    if (!ctx) return;
+    if (!ctx || !width || !height || width > INT32_MAX || height > INT32_MAX) return;
     ctrl_msg_t msg = {
         .kind = CTRL_SURFACE_CONFIGURE,
         .handle = surface_id,
