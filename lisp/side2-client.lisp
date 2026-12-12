@@ -9,13 +9,46 @@
 ;;; interned CLOS objects.
 ;;;
 ;;; The companion never attaches or resizes a terminal and never publishes
-;;; EditorContext. Its only mutating request is the user's own PromptAnswer.
+;;; EditorContext. Four requests change daemon state, each sent once for one
+;;; user action: PromptAnswer, BufferResolveHunk, TerminalPaste and BufferOpen.
+;;; Everything else it sends is a read.
+
+;; The reviewer's additions are exported here so lisp/package.lisp, which other
+;; work owns, stays as it is.
+(export '(side2-reviewer-available-p
+          ;; UTF-8 geometry
+          utf8-boundary-p utf8-floor utf8-char-count utf8-column-byte utf8-line-starts
+          utf8-string
+          ;; Buffers under review
+          side2-find-buffer side2-buffer-label side2-buffer-text-state side2-buffer-octets
+          side2-buffer-string side2-buffer-line-count side2-buffer-line-bounds
+          side2-buffer-line-string side2-buffer-byte-line side2-buffer-byte-position
+          side2-buffer-position-byte
+          side2-buffer-highlights side2-buffer-proposals side2-buffer-hunks
+          side2-buffer-diagnostics side2-buffer-annotations side2-buffer-stamp
+          side2-buffer-watched-p side2-watch-buffer side2-unwatch-buffer side2-open-buffer
+          ;; Proposals and hunks
+          side2-proposal side2-proposal-buffer side2-proposal-label side2-proposal-hunks
+          side2-hunk side2-hunk-proposal side2-hunk-buffer side2-hunk-index side2-hunk-start
+          side2-hunk-end side2-hunk-replacement side2-hunk-status side2-hunk-note
+          side2-hunk-open-p side2-hunk-name side2-hunk-preview side2-hunk-patched-string
+          side2-resolve-hunk
+          ;; Diagnostics and annotations
+          side2-diagnostic side2-diagnostic-buffer side2-diagnostic-line
+          side2-diagnostic-column side2-diagnostic-end-line side2-diagnostic-end-column
+          side2-diagnostic-severity side2-diagnostic-severity-label side2-diagnostic-message
+          side2-annotation side2-annotation-buffer side2-annotation-line side2-annotation-text
+          ;; Talking to an agent
+          side2-send-to-agent
+          ;; Commands
+          accept-hunk reject-hunk send-to-side2-agent open-side2-buffer))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 1. Foreign interface
 ;;; ---------------------------------------------------------------------------
 
-(defconstant +abi-version+ 1)
+(defparameter *shim-abi* 2
+  "The shim ABI this file speaks. ABI 2 added buffers, proposals and paste.")
 (defconstant +open-minimal+ 1
   "Hydrate with WorkspaceGet + AgentStatusList only (wire probes).")
 
@@ -43,6 +76,18 @@
   (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
   (prompt-id (sb-alien:unsigned 64)) (prompt-epoch (sb-alien:unsigned 64))
   (idempotency-key sb-alien:c-string) (option-index sb-alien:int))
+(sb-alien:define-alien-routine ("gx_side2_resolve_hunk" %resolve-hunk) sb-alien:int
+  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
+  (buffer-id (sb-alien:unsigned 64)) (proposal-id (sb-alien:unsigned 64))
+  (hunk-index sb-alien:unsigned-int) (accept sb-alien:int))
+(sb-alien:define-alien-routine ("gx_side2_terminal_paste" %terminal-paste) sb-alien:int
+  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
+  (session-id (sb-alien:unsigned 64)) (utf8 (sb-alien:c-string :external-format :utf-8)))
+(sb-alien:define-alien-routine ("gx_side2_open_buffer" %open-buffer) sb-alien:int
+  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
+  (path (sb-alien:c-string :external-format :utf-8)))
+(sb-alien:define-alien-routine ("gx_side2_watch_buffer" %watch-buffer) sb-alien:int
+  (handle sb-sys:system-area-pointer) (buffer-id (sb-alien:unsigned 64)) (on sb-alien:int))
 (sb-alien:define-alien-routine ("gx_side2_counter" %counter) (sb-alien:unsigned 64)
   (handle sb-sys:system-area-pointer) (which sb-alien:int))
 (sb-alien:define-alien-routine ("gx_side2_fixture" %fixture) sb-alien:int
@@ -79,15 +124,21 @@ without a side2 checkout simply has no shim and Generix runs without it."
               (handler-case
                   (progn
                     (sb-alien:load-shared-object (namestring file) :dont-save t)
-                    (unless (= (%abi-version) +abi-version+)
+                    (unless (= (%abi-version) *shim-abi*)
                       (error "shim ABI ~D, expected ~D; rebuild with make side2"
-                             (%abi-version) +abi-version+))
+                             (%abi-version) *shim-abi*))
                     (setf *pending-sap* (%pending-ptr) *library-loaded* t))
                 (error (c)
                   (setf *library-problem* (format nil "~A" c))
                   nil))))))))
 
 (defun side2-available-p () (and *library-loaded* t))
+
+(defun side2-reviewer-available-p ()
+  "True when the loaded shim can read buffers and proposals. An image that
+loaded the first shim keeps it until Generix restarts."
+  (and *library-loaded*
+       (not (null (sb-sys:find-foreign-symbol-address "gx_side2_watch_buffer")))))
 
 (defun side2-protocol-info ()
   "Describe the side2 protocol the shim was compiled against."
@@ -198,7 +249,59 @@ belongs to the editor the user is actually typing in."
 (defclass side2-buffer (side2-object)
   ((path :initform "" :accessor side2-buffer-path)
    (revision :initform 0 :accessor side2-buffer-revision)
-   (dirty :initform nil :accessor side2-buffer-dirty-p)))
+   (dirty :initform nil :accessor side2-buffer-dirty-p)
+   ;; Review state. Text, highlights, diagnostics and annotations are held
+   ;; only while the buffer is watched; proposals are always current.
+   (watched :initform nil :accessor side2-buffer-watched-p)
+   ;; NIL, :loading, :ready, :too-large or :missing.
+   (text-state :initform nil :accessor side2-buffer-text-state)
+   (octets :initform nil :accessor side2-buffer-octets)
+   (line-starts :initform nil :accessor side2-buffer-line-starts)
+   (highlights :initform nil :accessor side2-buffer-highlights)
+   (highlight-revision :initform -1 :accessor side2-buffer-highlight-revision)
+   (proposals :initform nil :accessor side2-buffer-proposals)
+   (diagnostics :initform nil :accessor side2-buffer-diagnostics)
+   (annotations :initform nil :accessor side2-buffer-annotations)
+   (stamp :initform 0 :accessor side2-buffer-stamp))
+  (:documentation "A side2d editor buffer. Its text is UTF-8 octets: every offset
+side2d reports is a byte offset. STAMP changes whenever anything a review shows
+about the buffer changes."))
+
+(defclass side2-proposal (side2-object)
+  ((buffer :initarg :buffer :reader side2-proposal-buffer)
+   (label :initform "" :accessor side2-proposal-label)
+   (hunks :initform nil :accessor side2-proposal-hunks))
+  (:documentation "A set of edits an agent proposes for one buffer. Its id is the proposal id."))
+
+(defclass side2-hunk (side2-object)
+  ((proposal :initarg :proposal :reader side2-hunk-proposal)
+   (index :initarg :index :reader side2-hunk-index)
+   (start :initform 0 :accessor side2-hunk-start)
+   (end :initform 0 :accessor side2-hunk-end)
+   (replacement :initform (make-array 0 :element-type '(unsigned-byte 8))
+                :accessor side2-hunk-replacement)
+   ;; :open, :accepting, :rejecting, :accepted, :rejected or :gone.
+   (status :initform :open :accessor side2-hunk-status)
+   (note :initform "" :accessor side2-hunk-note))
+  (:documentation "One edit of a proposal: replace the bytes [START, END) with
+REPLACEMENT. Its id is (proposal-id . index)."))
+
+(defclass side2-diagnostic (side2-object)
+  ((buffer :initarg :buffer :reader side2-diagnostic-buffer)
+   (line :initform 1 :accessor side2-diagnostic-line)
+   (column :initform 1 :accessor side2-diagnostic-column)
+   (end-line :initform 1 :accessor side2-diagnostic-end-line)
+   (end-column :initform 1 :accessor side2-diagnostic-end-column)
+   (severity :initform 1 :accessor side2-diagnostic-severity)
+   (message :initform "" :accessor side2-diagnostic-message))
+  (:documentation "A language-server finding. Lines and columns are 1-based and
+columns count characters, as side2d reports them."))
+
+(defclass side2-annotation (side2-object)
+  ((buffer :initarg :buffer :reader side2-annotation-buffer)
+   (line :initarg :line :reader side2-annotation-line)
+   (text :initform "" :accessor side2-annotation-text))
+  (:documentation "A note an agent left on a line (1-based). Its id is (buffer-id . line)."))
 
 (defclass side2-agent (side2-object)
   ((state :initform :unknown :accessor side2-agent-state)
@@ -262,6 +365,23 @@ belongs to the editor the user is actually typing in."
              table)
     (dolist (key dead) (remhash key table))))
 
+(defun %retain-where (daemon class test keep)
+  "Forget interned CLASS instances that satisfy TEST and are not in KEEP.
+Returns the forgotten instances."
+  (let ((table (%daemon-tables daemon)) (dead nil))
+    (maphash (lambda (key object)
+               (when (and (eq (car key) class) (funcall test object) (not (member object keep)))
+                 (push (cons key object) dead)))
+             table)
+    (dolist (entry dead) (remhash (car entry) table))
+    (mapcar #'cdr dead)))
+
+(defun side2-find-buffer (daemon buffer-id) (%lookup daemon 'side2-buffer buffer-id))
+(defun side2-hunk-buffer (hunk) (side2-proposal-buffer (side2-hunk-proposal hunk)))
+(defun side2-hunk-open-p (hunk) (eq (side2-hunk-status hunk) :open))
+(defun side2-buffer-hunks (buffer)
+  "Every pending hunk of BUFFER, in proposal order."
+  (loop for proposal in (side2-buffer-proposals buffer) append (side2-proposal-hunks proposal)))
 (defun side2-find-terminal (daemon session-id) (%lookup daemon 'side2-terminal session-id))
 (defun side2-find-agent (daemon session-id) (%lookup daemon 'side2-agent session-id))
 (defun side2-agent-terminal (agent)
@@ -300,6 +420,176 @@ first endpoint (:none without one). Unknown and exited sessions are not counted.
                   (t (endpoint-state (first *endpoints*)))))))
 
 ;;; ---------------------------------------------------------------------------
+;;; 2b. UTF-8 geometry
+;;; ---------------------------------------------------------------------------
+;;;
+;;; side2d addresses buffer text by byte offset. A view needs lines and
+;;; character columns. These functions map between the two without decoding
+;;; more than the line being asked about.
+
+(deftype octet-vector () '(simple-array (unsigned-byte 8) (*)))
+
+(declaim (inline %continuation-byte-p))
+(defun %continuation-byte-p (byte) (= #x80 (logand #xC0 byte)))
+
+(defun utf8-boundary-p (octets index)
+  "True when INDEX does not fall inside a multi-byte character of OCTETS."
+  (or (<= index 0) (>= index (length octets))
+      (not (%continuation-byte-p (aref octets index)))))
+
+(defun utf8-floor (octets index)
+  "INDEX clamped to OCTETS and moved back to the start of its character."
+  (let ((index (max 0 (min index (length octets)))))
+    (loop until (utf8-boundary-p octets index) do (decf index))
+    index))
+
+(defun utf8-char-count (octets start end)
+  "Characters that start in the bytes [START, END) of OCTETS."
+  (loop for i from (max 0 start) below (min end (length octets))
+        count (not (%continuation-byte-p (aref octets i)))))
+
+(defun utf8-column-byte (octets start end column)
+  "Byte offset of character COLUMN (0-based) in the bytes [START, END),
+clamped to END."
+  (let ((i start))
+    (loop while (and (plusp column) (< i end))
+          do (incf i)
+             (loop while (and (< i end) (%continuation-byte-p (aref octets i))) do (incf i))
+             (decf column))
+    i))
+
+(defun utf8-string (octets &optional (start 0) (end (length octets)))
+  (sb-ext:octets-to-string octets :start start :end end
+                                  :external-format (list :utf-8 :replacement (code-char #xFFFD))))
+
+(defun utf8-line-starts (octets)
+  "Byte offset at which each line of OCTETS starts. There is always a first line."
+  (let ((starts (list 0)))
+    (dotimes (i (length octets))
+      (when (= 10 (aref octets i)) (push (1+ i) starts)))
+    (coerce (nreverse starts) 'simple-vector)))
+
+(defun %line-of-byte (starts byte)
+  "Index of the last line that starts at or before BYTE."
+  (let ((low 0) (high (1- (length starts))))
+    (loop while (< low high)
+          do (let ((middle (ceiling (+ low high) 2)))
+               (if (<= (svref starts middle) byte) (setf low middle) (setf high (1- middle)))))
+    low))
+
+(defun side2-buffer-line-count (buffer)
+  "Lines of BUFFER's loaded text. A final newline does not start another line."
+  (let ((octets (side2-buffer-octets buffer)) (starts (side2-buffer-line-starts buffer)))
+    (cond ((null octets) 0)
+          ((and (> (length starts) 1)
+                (= (svref starts (1- (length starts))) (length octets)))
+           (1- (length starts)))
+          (t (length starts)))))
+
+(defun side2-buffer-line-bounds (buffer line)
+  "Byte range of LINE (0-based) of BUFFER, without its line terminator."
+  (let* ((octets (side2-buffer-octets buffer)) (starts (side2-buffer-line-starts buffer))
+         (line (max 0 (min line (1- (length starts)))))
+         (start (svref starts line))
+         (end (if (< (1+ line) (length starts)) (1- (svref starts (1+ line))) (length octets))))
+    (when (and (> end start) (= 13 (aref octets (1- end)))) (decf end))
+    (values start end)))
+
+(defun side2-buffer-line-string (buffer line)
+  (multiple-value-bind (start end) (side2-buffer-line-bounds buffer line)
+    (utf8-string (side2-buffer-octets buffer) start end)))
+
+(defun side2-buffer-byte-line (buffer byte)
+  "The 0-based line of BUFFER that holds byte offset BYTE."
+  (%line-of-byte (side2-buffer-line-starts buffer) byte))
+
+(defun side2-buffer-byte-position (buffer byte)
+  "Line and character column, both 0-based, of byte offset BYTE in BUFFER."
+  (let* ((octets (side2-buffer-octets buffer)) (starts (side2-buffer-line-starts buffer))
+         (byte (utf8-floor octets byte))
+         (line (%line-of-byte starts byte)))
+    (values line (utf8-char-count octets (svref starts line) byte))))
+
+(defun side2-buffer-position-byte (buffer line column)
+  "Byte offset of character COLUMN on LINE (both 0-based), clamped to the line."
+  (multiple-value-bind (start end) (side2-buffer-line-bounds buffer line)
+    (utf8-column-byte (side2-buffer-octets buffer) start end column)))
+
+(defun side2-buffer-string (buffer)
+  "BUFFER's loaded text as a string, or NIL."
+  (let ((octets (side2-buffer-octets buffer))) (and octets (utf8-string octets))))
+
+(defun %hunk-fits-p (hunk octets)
+  (let ((start (side2-hunk-start hunk)) (end (side2-hunk-end hunk)))
+    (and octets (<= 0 start end (length octets))
+         (utf8-boundary-p octets start) (utf8-boundary-p octets end))))
+
+(defun %hunk-region (hunk octets starts)
+  "The whole lines HUNK touches. Values: first line, and the byte range of
+those lines with their terminators. Lines inserted between two lines touch none."
+  (let* ((start (side2-hunk-start hunk)) (end (side2-hunk-end hunk))
+         (replacement (side2-hunk-replacement hunk))
+         (first (%line-of-byte starts start)))
+    (if (and (= start end) (= start (svref starts first))
+             (or (= start (length octets))
+                 (and (plusp (length replacement))
+                      (= 10 (aref replacement (1- (length replacement)))))))
+        (values first start start)
+        (let ((last (%line-of-byte starts (if (> end start) (1- end) start))))
+          (values first (svref starts first)
+                  (if (< (1+ last) (length starts)) (svref starts (1+ last)) (length octets)))))))
+
+(defun %region-lines (octets mark-start mark-end)
+  "Split OCTETS into lines. Each is (string from to): the character columns of
+the bytes [MARK-START, MARK-END) that lie on that line."
+  (let ((lines nil) (pos 0) (n (length octets)))
+    (loop while (< pos n) do
+      (let* ((newline (position 10 octets :start pos))
+             (end (or newline n))
+             (text-end (if (and (> end pos) (= 13 (aref octets (1- end)))) (1- end) end))
+             (from (max pos (min mark-start text-end)))
+             (to (max from (min mark-end text-end))))
+        (push (list (utf8-string octets pos text-end)
+                    (utf8-char-count octets pos from)
+                    (utf8-char-count octets pos to))
+              lines)
+        (setf pos (if newline (1+ newline) n))))
+    (nreverse lines)))
+
+(defun side2-hunk-preview (hunk)
+  "How HUNK changes its buffer, as whole lines: a plist of :FIRST-LINE (0-based),
+:OLD and :NEW. Each line is (string from to), where the characters at columns
+[from, to) are the ones the hunk replaces or inserts. NIL while the buffer's
+text is not loaded or the hunk no longer fits it."
+  (let* ((buffer (side2-hunk-buffer hunk)) (octets (side2-buffer-octets buffer)))
+    (when (%hunk-fits-p hunk octets)
+      (multiple-value-bind (first region-start region-end)
+          (%hunk-region hunk octets (side2-buffer-line-starts buffer))
+        (let* ((start (side2-hunk-start hunk)) (end (side2-hunk-end hunk))
+               (replacement (side2-hunk-replacement hunk))
+               (offset (- start region-start)))
+          (list :first-line first
+                :old (%region-lines (subseq octets region-start region-end)
+                                    offset (- end region-start))
+                :new (%region-lines (concatenate 'octet-vector
+                                                 (subseq octets region-start start)
+                                                 replacement
+                                                 (subseq octets end region-end))
+                                    offset (+ offset (length replacement)))))))))
+
+(defun side2-hunk-patched-string (hunk)
+  "The buffer's whole text with HUNK applied, and the character range the
+replacement occupies in it. NIL when the hunk does not fit the loaded text."
+  (let* ((buffer (side2-hunk-buffer hunk)) (octets (side2-buffer-octets buffer)))
+    (when (%hunk-fits-p hunk octets)
+      (let* ((start (side2-hunk-start hunk)) (replacement (side2-hunk-replacement hunk))
+             (from (utf8-char-count octets 0 start)))
+        (values (utf8-string (concatenate 'octet-vector (subseq octets 0 start) replacement
+                                          (subseq octets (side2-hunk-end hunk))))
+                from
+                (+ from (utf8-char-count replacement 0 (length replacement))))))))
+
+;;; ---------------------------------------------------------------------------
 ;;; 3. Event records
 ;;; ---------------------------------------------------------------------------
 
@@ -330,6 +620,9 @@ first endpoint (:none without one). Unknown and exited sessions are not counted.
   (let* ((n (rd-u32 r)) (start (rd-bytes r n)))
     (sb-ext:octets-to-string (reader-octets r) :start start :end (+ start n)
                              :external-format '(:utf-8 :replacement #\?))))
+(defun rd-octets (r)
+  (let* ((n (rd-u32 r)) (start (rd-bytes r n)))
+    (subseq (reader-octets r) start (+ start n))))
 (defun rd-count (r)
   (let ((n (rd-u32 r)))
     (when (> n (length (reader-octets r))) (error 'side2-decode-error :detail "implausible count"))
@@ -339,7 +632,10 @@ first endpoint (:none without one). Unknown and exited sessions are not counted.
 
 (defparameter *event-kinds*
   #(nil :state :terminals :buffers :workspace :agents :prompts :prompt-result
-    :terminal-status :buffer :error :ack :synced :reply))
+    :terminal-status :buffer :error :ack :synced :reply
+    :buffer-text :buffer-delta :highlights :proposals :diagnostics :annotations))
+(defparameter *highlight-kinds*
+  #(:keyword :type :function :string :comment :number :operator :property :constant))
 (defparameter *link-states* #(:disconnected :connecting :connected :version-mismatch :closed))
 (defparameter *agent-states* #(:unknown :idle :working :blocked :exited))
 (defparameter *pane-kinds* #(:terminal :editor :custom))
@@ -406,7 +702,42 @@ first endpoint (:none without one). Unknown and exited sessions are not counted.
                (:buffer (list :id (rd-u64 r) :revision (rd-u64 r) :dirty (rd-flag r)))
                (:error (list :code (rd-u32 r) :message (rd-string r)))
                ((:ack :synced) nil)
-               (:reply (list :opcode (rd-u32 r))))))))
+               (:reply (list :opcode (rd-u32 r)))
+               (:buffer-text
+                (list :id (rd-u64 r) :revision (rd-u64 r) :dirty (rd-flag r) :cursor (rd-u64 r)
+                      :path (rd-string r) :text (rd-octets r)
+                      :truncated (logbitp 1 flags) :missing (logbitp 2 flags)))
+               (:buffer-delta
+                (list :id (rd-u64 r) :revision (rd-u64 r) :dirty (rd-flag r)
+                      :start (rd-u64 r) :end (rd-u64 r) :replacement (rd-octets r)))
+               (:highlights
+                (list :id (rd-u64 r) :revision (rd-u64 r)
+                      ;; Flat (start end kind) triples: a large file has many.
+                      :spans (let* ((n (rd-count r)) (spans (make-array (* 3 n))))
+                               (dotimes (i n spans)
+                                 (setf (svref spans (* 3 i)) (rd-u32 r)
+                                       (svref spans (+ 1 (* 3 i))) (rd-u32 r)
+                                       (svref spans (+ 2 (* 3 i)))
+                                       (%enum *highlight-kinds* (rd-u8 r)))))))
+               (:proposals
+                (list :id (rd-u64 r)
+                      :items
+                      (rd-list r (lambda (r)
+                                   (list :proposal-id (rd-u64 r) :label (rd-string r)
+                                         :hunks
+                                         (rd-list r (lambda (r)
+                                                      (list :start (rd-u64 r) :end (rd-u64 r)
+                                                            :index (rd-u32 r)
+                                                            :replacement (rd-octets r)))))))))
+               (:diagnostics
+                (list :id (rd-u64 r)
+                      :items (rd-list r (lambda (r)
+                                          (list :line (rd-u32 r) :column (rd-u32 r)
+                                                :end-line (rd-u32 r) :end-column (rd-u32 r)
+                                                :severity (rd-u32 r) :message (rd-string r))))))
+               (:annotations
+                (list :id (rd-u64 r)
+                      :items (rd-list r (lambda (r) (list :line (rd-u32 r) :text (rd-string r)))))))))))
 
 (defun %copy-foreign (sap length)
   (let ((octets (make-array length :element-type '(unsigned-byte 8))))
@@ -474,7 +805,12 @@ and return the event plist, :IGNORED for traffic the companion skips, or
             (when daemon
               (dolist (prompt (side2-daemon-prompts daemon))
                 (when (eq (side2-prompt-status prompt) :answering)
-                  (setf (side2-prompt-status prompt) :open)))))))
+                  (setf (side2-prompt-status prompt) :open)))
+              (dolist (buffer (side2-daemon-buffers daemon))
+                (dolist (hunk (side2-buffer-hunks buffer))
+                  (when (member (side2-hunk-status hunk) '(:accepting :rejecting))
+                    (setf (side2-hunk-status hunk) :open)
+                    (%bump buffer))))))))
     (unless (eq state previous) (%signal :link endpoint))))
 
 (defun %apply-terminals (daemon event)
@@ -488,15 +824,206 @@ and return the event plist, :IGNORED for traffic the companion skips, or
               collect terminal))
   (%retain daemon 'side2-terminal (side2-daemon-terminals daemon)))
 
+(defun %bump (buffer)
+  (setf (side2-buffer-stamp buffer)
+        (logand (1+ (side2-buffer-stamp buffer)) most-positive-fixnum)))
+
+(defun %set-buffer-text (buffer octets)
+  (setf (side2-buffer-octets buffer) octets
+        (side2-buffer-line-starts buffer) (and octets (utf8-line-starts octets))))
+
+(defun %prune-review (daemon)
+  "Forget proposals, hunks, diagnostics and annotations of buffers that are gone."
+  (flet ((orphan (reader)
+           (lambda (object) (not (member (funcall reader object) (side2-daemon-buffers daemon))))))
+    (%retain-where daemon 'side2-proposal (orphan #'side2-proposal-buffer) nil)
+    (%retain-where daemon 'side2-hunk (orphan #'side2-hunk-buffer) nil)
+    (%retain-where daemon 'side2-diagnostic (orphan #'side2-diagnostic-buffer) nil)
+    (%retain-where daemon 'side2-annotation (orphan #'side2-annotation-buffer) nil)))
+
 (defun %apply-buffers (daemon event)
   (setf (side2-daemon-buffers daemon)
         (loop for item in (getf event :items)
               for buffer = (%intern daemon 'side2-buffer (getf item :id))
               do (setf (side2-buffer-path buffer) (getf item :path)
-                       (side2-buffer-revision buffer) (getf item :revision)
                        (side2-buffer-dirty-p buffer) (getf item :dirty))
+                 ;; Loaded text carries its own revision: a listing must not
+                 ;; move it past edits that are still on their way.
+                 (unless (side2-buffer-octets buffer)
+                   (setf (side2-buffer-revision buffer) (getf item :revision)))
               collect buffer))
-  (%retain daemon 'side2-buffer (side2-daemon-buffers daemon)))
+  (%retain daemon 'side2-buffer (side2-daemon-buffers daemon))
+  (%prune-review daemon))
+
+(defun %buffer-for-event (daemon id)
+  "The buffer ID names. One side2d has not listed to us yet is interned bare and
+a fresh listing is requested to fill it in."
+  (multiple-value-bind (buffer new) (%intern daemon 'side2-buffer id)
+    (when new
+      (setf (side2-daemon-buffers daemon) (append (side2-daemon-buffers daemon) (list buffer)))
+      (let* ((endpoint (side2-daemon-endpoint daemon))
+             (handle (and endpoint (endpoint-handle endpoint))))
+        (when handle (%refresh handle))))
+    buffer))
+
+(defun %apply-buffer-text (daemon event)
+  (let* ((id (getf event :id))
+         (buffer (if (getf event :missing)
+                     (%lookup daemon 'side2-buffer id)
+                     (%buffer-for-event daemon id))))
+    (when buffer
+      (cond ((getf event :missing)
+             (%set-buffer-text buffer nil)
+             (setf (side2-buffer-text-state buffer) :missing
+                   (side2-buffer-highlights buffer) nil))
+            (t
+             (when (plusp (length (getf event :path)))
+               (setf (side2-buffer-path buffer) (getf event :path)))
+             (setf (side2-buffer-revision buffer) (getf event :revision)
+                   (side2-buffer-dirty-p buffer) (getf event :dirty))
+             ;; Text is kept only for a watched buffer: nothing would keep an
+             ;; unwatched copy current.
+             (when (side2-buffer-watched-p buffer)
+               (cond ((getf event :truncated)
+                      (%set-buffer-text buffer nil)
+                      (setf (side2-buffer-text-state buffer) :too-large))
+                     (t
+                      (%set-buffer-text buffer (getf event :text))
+                      (setf (side2-buffer-text-state buffer) :ready)))
+               (unless (eql (side2-buffer-highlight-revision buffer)
+                            (side2-buffer-revision buffer))
+                 (setf (side2-buffer-highlights buffer) nil)))))
+      (%bump buffer))))
+
+(defun %shift-hunks (buffer start end inserted)
+  "What side2d's store does to pending hunks on an edit: drop the ones the edit
+overlaps and move the ones behind it. Doing the same here keeps every hunk
+aligned with the text until side2d's own listing arrives."
+  (let ((delta (- inserted (- end start))))
+    (dolist (proposal (side2-buffer-proposals buffer))
+      (setf (side2-proposal-hunks proposal)
+            (remove-if (lambda (hunk)
+                         (let ((from (side2-hunk-start hunk)) (to (side2-hunk-end hunk)))
+                           (cond ((and (= from start) (or (= from to) (= start end))) t)
+                                 ((<= to start) nil)
+                                 ((< from end) t)
+                                 (t (setf (side2-hunk-start hunk) (+ from delta)
+                                          (side2-hunk-end hunk) (+ to delta))
+                                    nil))))
+                       (side2-proposal-hunks proposal))))
+    (setf (side2-buffer-proposals buffer)
+          (remove-if-not #'side2-proposal-hunks (side2-buffer-proposals buffer)))))
+
+(defun %apply-buffer-delta (endpoint daemon event)
+  (let ((buffer (%lookup daemon 'side2-buffer (getf event :id)))
+        (handle (endpoint-handle endpoint)))
+    (if (null buffer)
+        (when handle (%refresh handle))
+        (let ((octets (side2-buffer-octets buffer)) (previous (side2-buffer-revision buffer))
+              (revision (getf event :revision)) (start (getf event :start))
+              (end (getf event :end)) (replacement (getf event :replacement)))
+          (cond ((null octets)
+                 ;; No text held: only the summary moves.
+                 (setf (side2-buffer-revision buffer) revision
+                       (side2-buffer-dirty-p buffer) (getf event :dirty)))
+                ((<= revision previous))        ; already in our snapshot
+                ((and (= revision (1+ previous)) (<= 0 start end (length octets))
+                      (utf8-boundary-p octets start) (utf8-boundary-p octets end))
+                 (%set-buffer-text buffer (concatenate 'octet-vector (subseq octets 0 start)
+                                                       replacement (subseq octets end)))
+                 (%shift-hunks buffer start end (length replacement))
+                 (setf (side2-buffer-revision buffer) revision
+                       (side2-buffer-dirty-p buffer) (getf event :dirty)
+                       (side2-buffer-highlights buffer) nil))
+                (t
+                 ;; An edit went missing. Read the buffer again rather than guess.
+                 (%set-buffer-text buffer nil)
+                 (setf (side2-buffer-revision buffer) revision
+                       (side2-buffer-dirty-p buffer) (getf event :dirty)
+                       (side2-buffer-text-state buffer) :loading
+                       (side2-buffer-highlights buffer) nil)
+                 (when (and handle (side2-reviewer-available-p))
+                   (%watch-buffer handle (side2-object-id buffer) 1))))
+          (%bump buffer)))))
+
+(defun %apply-highlights (daemon event)
+  (let ((buffer (%lookup daemon 'side2-buffer (getf event :id))))
+    ;; Spans for a revision we have moved past would colour the wrong bytes.
+    (when (and buffer (side2-buffer-octets buffer)
+               (= (getf event :revision) (side2-buffer-revision buffer)))
+      (setf (side2-buffer-highlights buffer) (getf event :spans)
+            (side2-buffer-highlight-revision buffer) (getf event :revision))
+      (%bump buffer))))
+
+(defun %apply-proposals (daemon event)
+  (let ((buffer (%buffer-for-event daemon (getf event :id))) (hunks nil))
+    (setf (side2-buffer-proposals buffer)
+          (loop for item in (getf event :items)
+                for proposal = (%intern daemon 'side2-proposal (getf item :proposal-id)
+                                        :buffer buffer)
+                do (setf (side2-proposal-label proposal) (getf item :label)
+                         (side2-proposal-hunks proposal)
+                         (loop for entry in (getf item :hunks)
+                               for hunk = (%intern daemon 'side2-hunk
+                                                   (cons (getf item :proposal-id)
+                                                         (getf entry :index))
+                                                   :proposal proposal :index (getf entry :index))
+                               do (setf (side2-hunk-start hunk) (getf entry :start)
+                                        (side2-hunk-end hunk) (getf entry :end)
+                                        (side2-hunk-replacement hunk) (getf entry :replacement))
+                                  (push hunk hunks)
+                               collect hunk))
+                collect proposal))
+    (%retain-where daemon 'side2-proposal
+                   (lambda (proposal) (eq buffer (side2-proposal-buffer proposal)))
+                   (side2-buffer-proposals buffer))
+    ;; A hunk that left the listing was resolved, by us or by someone else.
+    (dolist (hunk (%retain-where daemon 'side2-hunk
+                                 (lambda (hunk) (eq buffer (side2-hunk-buffer hunk))) hunks))
+      (setf (side2-hunk-status hunk)
+            (case (side2-hunk-status hunk)
+              (:accepting :accepted) (:rejecting :rejected) (:open :gone)
+              (t (side2-hunk-status hunk)))))
+    (%bump buffer)))
+
+(defun %apply-diagnostics (daemon event)
+  (let ((buffer (%lookup daemon 'side2-buffer (getf event :id))))
+    (when buffer
+      (setf (side2-buffer-diagnostics buffer)
+            (loop for item in (getf event :items)
+                  for diagnostic = (%intern daemon 'side2-diagnostic
+                                            (list (getf event :id) (getf item :line)
+                                                  (getf item :column) (getf item :end-line)
+                                                  (getf item :end-column) (getf item :severity)
+                                                  (getf item :message))
+                                            :buffer buffer)
+                  do (setf (side2-diagnostic-line diagnostic) (getf item :line)
+                           (side2-diagnostic-column diagnostic) (getf item :column)
+                           (side2-diagnostic-end-line diagnostic) (getf item :end-line)
+                           (side2-diagnostic-end-column diagnostic) (getf item :end-column)
+                           (side2-diagnostic-severity diagnostic) (getf item :severity)
+                           (side2-diagnostic-message diagnostic) (getf item :message))
+                  collect diagnostic))
+      (%retain-where daemon 'side2-diagnostic
+                     (lambda (diagnostic) (eq buffer (side2-diagnostic-buffer diagnostic)))
+                     (side2-buffer-diagnostics buffer))
+      (%bump buffer))))
+
+(defun %apply-annotations (daemon event)
+  (let ((buffer (%lookup daemon 'side2-buffer (getf event :id))))
+    (when buffer
+      (setf (side2-buffer-annotations buffer)
+            (sort (loop for item in (getf event :items)
+                        for annotation = (%intern daemon 'side2-annotation
+                                                  (cons (getf event :id) (getf item :line))
+                                                  :buffer buffer :line (getf item :line))
+                        do (setf (side2-annotation-text annotation) (getf item :text))
+                        collect annotation)
+                  #'< :key #'side2-annotation-line))
+      (%retain-where daemon 'side2-annotation
+                     (lambda (annotation) (eq buffer (side2-annotation-buffer annotation)))
+                     (side2-buffer-annotations buffer))
+      (%bump buffer))))
 
 (defun %ensure-terminal (daemon session-id)
   (multiple-value-bind (terminal new) (%intern daemon 'side2-terminal session-id)
@@ -647,7 +1174,13 @@ and return the event plist, :IGNORED for traffic the companion skips, or
                   (setf (side2-buffer-revision buffer) (getf event :revision)
                         (side2-buffer-dirty-p buffer) (getf event :dirty))
                   ;; A buffer opened after our snapshot: fetch its path.
-                  (when (endpoint-handle endpoint) (%refresh (endpoint-handle endpoint))))))))))
+                  (when (endpoint-handle endpoint) (%refresh (endpoint-handle endpoint))))))
+           (:buffer-text (%apply-buffer-text daemon event))
+           (:buffer-delta (%apply-buffer-delta endpoint daemon event))
+           (:highlights (%apply-highlights daemon event))
+           (:proposals (%apply-proposals daemon event))
+           (:diagnostics (%apply-diagnostics daemon event))
+           (:annotations (%apply-annotations daemon event))))))
     (let* ((request (getf event :request))
            (continuation (and (plusp request) (gethash request (endpoint-continuations endpoint)))))
       (when continuation
@@ -717,6 +1250,9 @@ PROBE limits hydration to WorkspaceGet + AgentStatusList."
   "Close ENDPOINT's connection and forget it. Its objects stay inspectable."
   (let ((handle (shiftf (endpoint-handle endpoint) nil)))
     (when handle (%close handle)))
+  ;; The watches went with the connection.
+  (let ((daemon (endpoint-daemon endpoint)))
+    (when daemon (mapc #'side2-unwatch-buffer (side2-daemon-buffers daemon))))
   (%fail-continuations endpoint "closed")
   (setf (endpoint-state endpoint) :closed (endpoint-synced-p endpoint) nil
         *endpoints* (remove endpoint *endpoints*))
@@ -776,6 +1312,127 @@ request was queued."
                (t (remhash request (endpoint-continuations endpoint))
                   (values nil "side2d is not connected"))))))))
 
+;;; Requests made for one user action each.
+
+(defun %live-handle (daemon)
+  (let ((endpoint (side2-daemon-endpoint daemon)))
+    (and endpoint (side2-daemon-live-p daemon) (endpoint-handle endpoint))))
+
+(defun %send (daemon continuation send)
+  "Queue one request to DAEMON. SEND receives the shim handle and a fresh
+request id and returns the shim's result code. CONTINUATION, if given, later
+receives the reply event on the compositor thread. Returns true when queued,
+else NIL and the reason."
+  (let ((handle (%live-handle daemon)) (endpoint (side2-daemon-endpoint daemon)))
+    (cond ((null handle) (values nil "side2d is not connected"))
+          ((not (side2-reviewer-available-p))
+           (values nil "restart Generix to load the rebuilt side2 client library"))
+          (t (let* ((request (%next-request-id endpoint continuation))
+                    (rc (funcall send handle request)))
+               (cond ((zerop rc) (%touch) t)
+                     (t (remhash request (endpoint-continuations endpoint))
+                        (values nil (case rc
+                                      (-2 "side2d is not connected")
+                                      (-3 "the text is empty, too long or not valid UTF-8")
+                                      (t "the request was refused"))))))))))
+
+(defun side2-watch-buffer (buffer)
+  "Keep BUFFER's text, highlights, diagnostics and annotations current until
+SIDE2-UNWATCH-BUFFER. Read-only. Watching a watched buffer reads it again.
+Returns true when the watch was placed, else NIL and the reason."
+  (let* ((endpoint (side2-daemon-endpoint (side2-object-daemon buffer)))
+         (handle (and endpoint (endpoint-handle endpoint))))
+    (cond ((not (side2-reviewer-available-p))
+           (values nil "restart Generix to load the rebuilt side2 client library"))
+          ((null handle) (values nil "side2d is not connected"))
+          (t (setf (side2-buffer-watched-p buffer) t)
+             (unless (side2-buffer-octets buffer)
+               (setf (side2-buffer-text-state buffer) :loading))
+             (%watch-buffer handle (side2-object-id buffer) 1)
+             (%bump buffer)
+             (%touch)
+             t))))
+
+(defun side2-unwatch-buffer (buffer)
+  "Stop following BUFFER and drop what was held for it. Its proposals stay."
+  (when (side2-buffer-watched-p buffer)
+    (let* ((endpoint (side2-daemon-endpoint (side2-object-daemon buffer)))
+           (handle (and endpoint (endpoint-handle endpoint))))
+      (when (and handle (side2-reviewer-available-p))
+        (%watch-buffer handle (side2-object-id buffer) 0)))
+    (%set-buffer-text buffer nil)
+    (setf (side2-buffer-watched-p buffer) nil
+          (side2-buffer-text-state buffer) nil
+          (side2-buffer-highlights buffer) nil
+          (side2-buffer-diagnostics buffer) nil
+          (side2-buffer-annotations buffer) nil)
+    (%bump buffer)
+    (%touch))
+  buffer)
+
+(defun side2-resolve-hunk (hunk accept &optional continuation)
+  "Accept (apply) or reject (discard) HUNK in side2d. Accepting edits the
+daemon's buffer and leaves it modified; it does not save the file.
+CONTINUATION, if given, receives the reply event. Returns true when the request
+was queued, else NIL and the reason."
+  (let ((buffer (side2-hunk-buffer hunk)))
+    (if (not (side2-hunk-open-p hunk))
+        (values nil "that hunk is no longer pending")
+        (multiple-value-bind (sent problem)
+            (%send (side2-object-daemon hunk)
+                   (lambda (event)
+                     (when (member (side2-hunk-status hunk) '(:accepting :rejecting))
+                       (if (eq (getf event :kind) :ack)
+                           (setf (side2-hunk-status hunk) (if accept :accepted :rejected))
+                           (setf (side2-hunk-status hunk) :open
+                                 (side2-hunk-note hunk)
+                                 (or (getf event :message) "side2d did not answer"))))
+                     (%bump buffer)
+                     (when continuation (funcall continuation event)))
+                   (lambda (handle request)
+                     (%resolve-hunk handle request (side2-object-id buffer)
+                                    (side2-object-id (side2-hunk-proposal hunk))
+                                    (side2-hunk-index hunk) (if accept 1 0))))
+          (when sent
+            (setf (side2-hunk-status hunk) (if accept :accepting :rejecting)
+                  (side2-hunk-note hunk) "")
+            (%bump buffer))
+          (values sent problem)))))
+
+(defun side2-send-to-agent (agent text &optional continuation)
+  "Paste TEXT into the input of AGENT's terminal, the way a paste in the side2
+window would. It does not press Enter: the agent's user submits it. Returns
+true when the request was queued, else NIL and the reason."
+  (let* ((text (remove (code-char 0) (if (stringp text) text (princ-to-string text))))
+         (terminal (side2-agent-terminal agent)))
+    (cond ((zerop (length (string-trim '(#\Space #\Tab #\Newline #\Return) text)))
+           (values nil "there is nothing to send"))
+          ((> (length text) 65536) (values nil "the message is too long"))
+          ((or (eq (side2-agent-state agent) :exited)
+               (and terminal (not (side2-terminal-alive-p terminal))))
+           (values nil "that terminal has exited"))
+          (t (%send (side2-object-daemon agent) continuation
+                    (lambda (handle request)
+                      (%terminal-paste handle request (side2-object-id agent) text)))))))
+
+(defun side2-open-buffer (endpoint path &optional continuation)
+  "Ask side2d to open the file at PATH as a buffer, or find the buffer it
+already has for it. This can add a buffer to the daemon, so it is for a user
+action only; a review of an existing buffer never needs it. CONTINUATION, if
+given, receives the SIDE2-BUFFER, or NIL and the reason."
+  (let ((daemon (endpoint-daemon endpoint)))
+    (cond ((null daemon) (values nil "side2d is not connected"))
+          ((not (and (stringp path) (plusp (length path)) (char= #\/ (char path 0))))
+           (values nil "an absolute path is required"))
+          (t (%send daemon
+                    (lambda (event)
+                      (when continuation
+                        (if (eq (getf event :kind) :buffer-text)
+                            (funcall continuation (side2-find-buffer daemon (getf event :id)) nil)
+                            (funcall continuation nil
+                                     (or (getf event :message) "side2d did not answer")))))
+                    (lambda (handle request) (%open-buffer handle request path)))))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; 6. Presentations, inspection and commands
 ;;; ---------------------------------------------------------------------------
@@ -793,13 +1450,18 @@ request was queued."
 (define-presentation-type side2-buffer (side2-object) "A side2d editor buffer.")
 (define-presentation-type side2-agent (side2-object) "The agent status of a side2 terminal session.")
 (define-presentation-type side2-prompt (side2-object) "A question an agent is asking the user.")
+(define-presentation-type side2-proposal (side2-object) "Edits an agent proposes for a side2d buffer.")
+(define-presentation-type side2-hunk (side2-object) "One proposed edit, waiting to be accepted or rejected.")
+(define-presentation-type side2-diagnostic (side2-object) "A language-server finding in a side2d buffer.")
+(define-presentation-type side2-annotation (side2-object) "A note an agent left on a line of a side2d buffer.")
 
 (defun display-text (text &optional (limit 96))
-  "TEXT as one printable ASCII line, for the ASCII canvas fonts."
+  "TEXT as one printable line. Line breaks and tabs become spaces and control
+characters become ?; the canvas fonts draw the rest of Unicode."
   (let* ((string (if (stringp text) text (princ-to-string text)))
          (clean (map 'string (lambda (ch)
                                (cond ((member ch '(#\Newline #\Return #\Tab)) #\Space)
-                                     ((<= 32 (char-code ch) 126) ch)
+                                     ((or (<= 32 (char-code ch) 126) (>= (char-code ch) 160)) ch)
                                      (t #\?)))
                      string)))
     (if (> (length clean) limit)
@@ -830,6 +1492,21 @@ request was queued."
            (buffer (format nil "edit ~A" (file-namestring (side2-buffer-path buffer))))
            (t (format nil "~(~A~) pane" (side2-pane-kind pane))))
      48)))
+
+(defun side2-buffer-label (buffer)
+  (let ((name (file-namestring (side2-buffer-path buffer))))
+    (display-text (if (plusp (length name)) name (format nil "buffer #~D" (side2-object-id buffer)))
+                  40)))
+
+(defun side2-hunk-name (hunk)
+  "Short display name: the proposal's label and the hunk's number in it."
+  (let ((label (side2-proposal-label (side2-hunk-proposal hunk))))
+    (format nil "~A #~D" (if (plusp (length label)) (display-text label 20) "proposal")
+            (1+ (side2-hunk-index hunk)))))
+
+(defun side2-diagnostic-severity-label (diagnostic)
+  (case (side2-diagnostic-severity diagnostic)
+    (1 "error") (2 "warning") (3 "info") (4 "hint") (t "note")))
 
 (defmethod print-object ((object side2-object) stream)
   (print-unreadable-object (object stream :type t) (format stream "~A" (side2-object-id object))))
@@ -862,6 +1539,24 @@ request was queued."
           (format nil "#<SIDE2-BUFFER ~A~:[~; *~]>"
                   (display-text (file-namestring (side2-buffer-path object)) 32)
                   (side2-buffer-dirty-p object))))
+(defmethod present-object ((object side2-proposal))
+  (values 'side2-proposal
+          (format nil "#<SIDE2-PROPOSAL ~A, ~D hunk~:P>"
+                  (display-text (side2-proposal-label object) 24)
+                  (length (side2-proposal-hunks object)))))
+(defmethod present-object ((object side2-hunk))
+  (values 'side2-hunk
+          (format nil "#<SIDE2-HUNK ~A~:[ ~(~A~)~;~*~]>" (side2-hunk-name object)
+                  (side2-hunk-open-p object) (side2-hunk-status object))))
+(defmethod present-object ((object side2-diagnostic))
+  (values 'side2-diagnostic
+          (format nil "#<SIDE2-DIAGNOSTIC ~A ~D:~D ~A>" (side2-diagnostic-severity-label object)
+                  (side2-diagnostic-line object) (side2-diagnostic-column object)
+                  (display-text (side2-diagnostic-message object) 28))))
+(defmethod present-object ((object side2-annotation))
+  (values 'side2-annotation
+          (format nil "#<SIDE2-ANNOTATION line ~D ~A>" (side2-annotation-line object)
+                  (display-text (side2-annotation-text object) 28))))
 (defmethod present-object ((object side2-agent))
   (values 'side2-agent
           (format nil "#<SIDE2-AGENT ~A ~A>" (side2-agent-name object)
@@ -953,7 +1648,72 @@ request was queued."
   (pane-text-line pane (format nil "SIDE2 BUFFER  #~D" (side2-object-id object)) :font :ui-bold)
   (%line pane "PATH:     ~A" (side2-buffer-path object))
   (%line pane "REVISION: ~D   ~:[clean~;modified~]" (side2-buffer-revision object)
-         (side2-buffer-dirty-p object)))
+         (side2-buffer-dirty-p object))
+  (%line pane "TEXT:     ~A"
+         (case (side2-buffer-text-state object)
+           (:ready (format nil "~D lines, ~D bytes" (side2-buffer-line-count object)
+                           (length (side2-buffer-octets object))))
+           (:loading "loading")
+           (:too-large "too large to review")
+           (:missing "side2d has closed this buffer")
+           (t "not loaded (open it in the Reviewer)")))
+  (%line pane "REVIEW:   ~D pending hunk~:P, ~D diagnostic~:P, ~D annotation~:P"
+         (length (side2-buffer-hunks object)) (length (side2-buffer-diagnostics object))
+         (length (side2-buffer-annotations object)))
+  (pane-divider pane)
+  (dolist (proposal (side2-buffer-proposals object)) (%link pane proposal))
+  (dolist (diagnostic (side2-buffer-diagnostics object)) (%link pane diagnostic))
+  (dolist (annotation (side2-buffer-annotations object)) (%link pane annotation)))
+
+(defmethod inspect-object ((object side2-proposal) pane)
+  (pane-text-line pane (format nil "SIDE2 PROPOSAL  #~D" (side2-object-id object)) :font :ui-bold)
+  (%line pane "LABEL:  ~A" (side2-proposal-label object))
+  (%line pane "HUNKS:  ~D pending" (length (side2-proposal-hunks object)))
+  (pane-divider pane)
+  (%link pane (side2-proposal-buffer object))
+  (dolist (hunk (side2-proposal-hunks object)) (%link pane hunk)))
+
+(defmethod inspect-object ((object side2-hunk) pane)
+  (pane-text-line pane (format nil "SIDE2 HUNK  ~A" (side2-hunk-name object)) :font :ui-bold)
+  (%line pane "BYTES:   ~D to ~D, replaced by ~D" (side2-hunk-start object)
+         (side2-hunk-end object) (length (side2-hunk-replacement object)))
+  (%line pane "STATUS:  ~(~A~)~@[   ~A~]" (side2-hunk-status object)
+         (and (plusp (length (side2-hunk-note object))) (side2-hunk-note object)))
+  (let ((preview (side2-hunk-preview object)))
+    (cond (preview
+           (%line pane "LINES:   from ~D" (1+ (getf preview :first-line)))
+           (pane-divider pane)
+           (loop for (text) in (getf preview :old) repeat 12 do (%line pane "- ~A" text))
+           (loop for (text) in (getf preview :new) repeat 12 do (%line pane "+ ~A" text)))
+          (t (%line pane "LINES:   open the buffer in the Reviewer to see the change"))))
+  (pane-divider pane)
+  (%link pane (side2-hunk-proposal object))
+  (%link pane (side2-hunk-buffer object))
+  (when (side2-hunk-open-p object)
+    (pane-pill-row
+     pane
+     (list (list "[ACCEPT HUNK]" object 'presentation-object #x7EE29FFF
+                 (lambda (h e) (declare (ignore h e)) (invoke-command 'accept-hunk object)))
+           (list "[REJECT HUNK]" object 'presentation-object #xF7768EFF
+                 (lambda (h e) (declare (ignore h e)) (invoke-command 'reject-hunk object)))))))
+
+(defmethod inspect-object ((object side2-diagnostic) pane)
+  (pane-text-line pane (format nil "SIDE2 DIAGNOSTIC  ~A"
+                               (side2-diagnostic-severity-label object))
+                  :font :ui-bold)
+  (%line pane "AT:  line ~D column ~D to line ~D column ~D" (side2-diagnostic-line object)
+         (side2-diagnostic-column object) (side2-diagnostic-end-line object)
+         (side2-diagnostic-end-column object))
+  (pane-text-line pane (display-text (side2-diagnostic-message object) 200))
+  (pane-divider pane)
+  (%link pane (side2-diagnostic-buffer object)))
+
+(defmethod inspect-object ((object side2-annotation) pane)
+  (pane-text-line pane (format nil "SIDE2 ANNOTATION  line ~D" (side2-annotation-line object))
+                  :font :ui-bold)
+  (pane-text-line pane (display-text (side2-annotation-text object) 200))
+  (pane-divider pane)
+  (%link pane (side2-annotation-buffer object)))
 
 (defmethod inspect-object ((object side2-agent) pane)
   (pane-text-line pane (format nil "SIDE2 AGENT  ~A" (side2-agent-name object)) :font :ui-bold)
@@ -1004,3 +1764,19 @@ request was queued."
   "Ask side2d for a fresh read-only snapshot of its workspace and agents."
   (let ((handle (endpoint-handle endpoint)))
     (and handle (zerop (%refresh handle)))))
+
+(define-command accept-hunk ((hunk side2-hunk)) ()
+  "Apply a proposed hunk to its side2d buffer. The buffer is left modified, not saved."
+  (side2-resolve-hunk hunk t))
+
+(define-command reject-hunk ((hunk side2-hunk)) ()
+  "Discard a proposed hunk without changing the buffer."
+  (side2-resolve-hunk hunk nil))
+
+(define-command send-to-side2-agent ((agent side2-agent) (text presentation-object)) ()
+  "Paste TEXT into the agent's terminal input. The agent's user presses Enter."
+  (side2-send-to-agent agent text))
+
+(define-command open-side2-buffer ((endpoint side2-endpoint) (path presentation-object)) ()
+  "Ask side2d to open the file at PATH as a buffer."
+  (side2-open-buffer endpoint path))
