@@ -498,8 +498,13 @@
   (label "" :type simple-string)
   (action-fn nil))
 
-(defstruct listener-entry
-  (input "" :type simple-string)
-  (output-label "" :type simple-string)
-  (objects nil :type list)
-  (error-p nil :type boolean))
+(defclass listener-entry ()
+  ((input        :initarg :input        :initform ""  :accessor listener-entry-input)
+   (output-label :initarg :output-label :initform ""  :accessor listener-entry-output-label)
+   (objects      :initarg :objects      :initform nil :accessor listener-entry-objects)
+   (error-p      :initarg :error-p      :initform nil :accessor listener-entry-error-p))
+  (:documentation "CLOS presentation listener history entry (live-migratable across reloads)."))
+
+(defun make-listener-entry (&key (input "") (output-label "") objects error-p)
+  (make-instance 'listener-entry :input input :output-label output-label
+                                 :objects objects :error-p error-p))

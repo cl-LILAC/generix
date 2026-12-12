@@ -67,25 +67,28 @@
 ;;; 2. Front Panel Live State (Telemetry Ring, Drawers, Genera Mouse-Doc Strip)
 ;;; ---------------------------------------------------------------------------
 
-(defstruct (front-panel-state (:constructor %make-front-panel-state)
-                              (:conc-name front-panel-))
-  (open-drawer nil :type symbol)           ;; NIL | :editor | :shell | :tools
-  (drawer-anchor-x 0 :type fixnum)
-  (hit-boxes nil :type list)
-  (subpanel-hit-boxes nil :type list)
-  (dirty-p t :type boolean)
-  (hovered-obj nil)
-  (mouse-doc-obj "#<DESKTOP-SESSION :DEV>" :type simple-string)
-  (mouse-doc-left "Focus / Interact" :type simple-string)
-  (mouse-doc-mid "Splice Object into Listener" :type simple-string)
-  (mouse-doc-right "Inspect / Context Actions" :type simple-string)
-  ;; Rolling 36-sample telemetry rings for the GC/Arena oscilloscope
-  (arena-samples (make-array 36 :element-type 'fixnum :initial-element 8208))
-  (gc-samples    (make-array 36 :element-type 'fixnum :initial-element 0))
-  (display-name  "wayland-0" :type simple-string))
+(defclass front-panel-state ()
+  ((open-drawer       :initarg :open-drawer       :initform nil :accessor front-panel-open-drawer)
+   (drawer-anchor-x   :initarg :drawer-anchor-x   :initform 0   :accessor front-panel-drawer-anchor-x)
+   (hit-boxes         :initarg :hit-boxes         :initform nil :accessor front-panel-hit-boxes)
+   (subpanel-hit-boxes :initarg :subpanel-hit-boxes :initform nil :accessor front-panel-subpanel-hit-boxes)
+   (dirty-p           :initarg :dirty-p           :initform t   :accessor front-panel-dirty-p)
+   (hovered-obj       :initarg :hovered-obj       :initform nil :accessor front-panel-hovered-obj)
+   (mouse-doc-obj     :initarg :mouse-doc-obj     :initform "#<DESKTOP-SESSION :DEV>" :accessor front-panel-mouse-doc-obj)
+   (mouse-doc-left    :initarg :mouse-doc-left    :initform "Focus / Interact" :accessor front-panel-mouse-doc-left)
+   (mouse-doc-mid     :initarg :mouse-doc-mid     :initform "Splice Object into Listener" :accessor front-panel-mouse-doc-mid)
+   (mouse-doc-right   :initarg :mouse-doc-right   :initform "Inspect / Context Actions" :accessor front-panel-mouse-doc-right)
+   (arena-samples     :initarg :arena-samples
+                      :initform (make-array 36 :element-type 'fixnum :initial-element 8208)
+                      :accessor front-panel-arena-samples)
+   (gc-samples        :initarg :gc-samples
+                      :initform (make-array 36 :element-type 'fixnum :initial-element 0)
+                      :accessor front-panel-gc-samples)
+   (display-name      :initarg :display-name      :initform "wayland-0" :accessor front-panel-display-name))
+  (:documentation "CLOS CDE Front Panel live state (live-migratable across hot reloads)."))
 
 (defun make-front-panel-state (&key (display-name "wayland-0"))
-  (%make-front-panel-state :display-name display-name))
+  (make-instance 'front-panel-state :display-name display-name))
 
 (defun front-panel-set-mouse-doc (fp obj-label left mid right &optional hovered-obj)
   (let ((ol (or obj-label "#<DESKTOP-SESSION>"))

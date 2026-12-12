@@ -4,21 +4,27 @@
 ;;; Interactive Bottom-HUD State (Legacy M1 HUD — Canvas primitives in generix.canvas)
 ;;; ---------------------------------------------------------------------------
 
-(defstruct (hud-state (:conc-name hud-))
-  (hit-boxes nil :type list)
-  (hovered-box nil)
-  (inspected-object nil)
-  (inspected-type nil :type symbol)
-  (right-tab :inspector :type symbol) ;; :inspector | :docs | :workers
-  (probe-mode-p nil :type boolean)
-  (listener-focused-p nil :type boolean)
-  (input-buffer "" :type simple-string)
-  (splice-table (make-hash-table :test #'eql))
-  (next-splice-id 0 :type fixnum)
-  (history nil :type list)
-  (last-action "Ready. Click CL-USER> prompt to type, or click any presentation pill." :type simple-string)
-  (dirty-p t :type boolean)
-  (draw-cursor-p nil :type boolean))
+(defclass hud-state ()
+  ((hit-boxes          :initarg :hit-boxes          :initform nil :accessor hud-hit-boxes)
+   (hovered-box        :initarg :hovered-box        :initform nil :accessor hud-hovered-box)
+   (inspected-object   :initarg :inspected-object   :initform nil :accessor hud-inspected-object)
+   (inspected-type     :initarg :inspected-type     :initform nil :accessor hud-inspected-type)
+   (right-tab          :initarg :right-tab          :initform :inspector :accessor hud-right-tab)
+   (probe-mode-p       :initarg :probe-mode-p       :initform nil :accessor hud-probe-mode-p)
+   (listener-focused-p :initarg :listener-focused-p :initform nil :accessor hud-listener-focused-p)
+   (input-buffer       :initarg :input-buffer       :initform ""  :accessor hud-input-buffer)
+   (splice-table       :initarg :splice-table       :initform (make-hash-table :test #'eql) :accessor hud-splice-table)
+   (next-splice-id     :initarg :next-splice-id     :initform 0   :accessor hud-next-splice-id)
+   (history            :initarg :history            :initform nil :accessor hud-history)
+   (last-action        :initarg :last-action
+                       :initform "Ready. Click CL-USER> prompt to type, or click any presentation pill."
+                       :accessor hud-last-action)
+   (dirty-p            :initarg :dirty-p            :initform t   :accessor hud-dirty-p)
+   (draw-cursor-p      :initarg :draw-cursor-p      :initform nil :accessor hud-draw-cursor-p))
+  (:documentation "CLOS HUD state (live-migratable across hot reloads)."))
+
+(defun make-hud-state (&rest initargs)
+  (apply #'make-instance 'hud-state initargs))
 
 (defun hud-push-history (hud input output-label &key objects error-p)
   (push (make-listener-entry :input input

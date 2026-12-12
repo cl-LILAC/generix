@@ -118,10 +118,14 @@
 ;;; 3. SGR ANSI Color Parser (No VT-100 cursor esoterica!) & Link Extractor
 ;;; ---------------------------------------------------------------------------
 
-(defstruct shell-line
-  (raw "" :type simple-string)
-  (spans nil :type list)          ;; list of (TEXT . RGBA)
-  (presentations nil :type list)) ;; list of (OBJ PTYPE LABEL BORDER-RGBA)
+(defclass shell-line ()
+  ((raw           :initarg :raw           :initform ""  :accessor shell-line-raw)
+   (spans         :initarg :spans         :initform nil :accessor shell-line-spans)
+   (presentations :initarg :presentations :initform nil :accessor shell-line-presentations))
+  (:documentation "CLOS parsed PTY output line with SGR spans & presentation links."))
+
+(defun make-shell-line (&key (raw "") spans presentations)
+  (make-instance 'shell-line :raw raw :spans spans :presentations presentations))
 
 (defun %sgr-code->rgba (code bold-p current-col)
   (case code

@@ -10,7 +10,8 @@
   (width 0 :type (unsigned-byte 32))
   (height 0 :type (unsigned-byte 32))
   (scale-fp 65536 :type (unsigned-byte 32))
-  (active-p nil :type boolean))
+  (active-p nil :type boolean)
+  (ext nil))
 
 (defstruct surface-entry
   (id 0 :type (unsigned-byte 64))
@@ -35,7 +36,8 @@
   (float-height 0 :type (unsigned-byte 32))
   (active-p nil :type boolean)
   (app-id "" :type simple-string)
-  (title "" :type simple-string))
+  (title "" :type simple-string)
+  (ext nil))
 
 (defmethod present-object ((obj surface-entry))
   (values 'desktop-window
@@ -92,7 +94,8 @@
   (window-gap 12.0f0 :type single-float)
   (pointer-x 0.0f0 :type single-float)
   (pointer-y 0.0f0 :type single-float)
-  (input-callback nil))
+  (input-callback nil)
+  (ext nil))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Shared Zero-Cons Chrome & Window Emission Helpers (Tier 1)

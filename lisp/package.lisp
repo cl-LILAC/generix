@@ -307,6 +307,8 @@
    #:surface-entry-active-p
    #:surface-entry-app-id
    #:surface-entry-title
+   #:surface-entry-ext
+   #:engine-ext
    #:tier1-engine
    #:make-tier1-engine
    #:destroy-tier1-engine
@@ -327,6 +329,7 @@
    #:output-entry-height
    #:output-entry-scale-fp
    #:output-entry-active-p
+   #:output-entry-ext
    #:engine-output-id
    #:engine-output-width
    #:engine-output-height
@@ -887,6 +890,10 @@
    #:make-workspace-session
    #:destroy-desktop-session
    #:session-step
+   #:session-step-guarded
+   #:session-fault-count
+   #:session-last-fault
+   #:reload-generix
    #:session-sync-hud
    #:session-sync-workspace
    #:session-eval-listener-input

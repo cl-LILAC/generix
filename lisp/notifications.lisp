@@ -4,15 +4,19 @@
 ;;; 1. Motif / Genera Desktop Notification Data Model
 ;;; ---------------------------------------------------------------------------
 
-(defstruct (desktop-notification (:conc-name notification-))
-  (id 0 :type fixnum)
-  (app-name "generix" :type simple-string)
-  (summary "" :type simple-string)
-  (body "" :type simple-string)
-  (urgency :normal :type symbol) ;; :low | :normal | :critical
-  (created-ts 0 :type integer)
-  (timeout-ms 6000 :type fixnum)
-  (action-fn nil))
+(defclass desktop-notification ()
+  ((id         :initarg :id         :initform 0         :accessor notification-id)
+   (app-name   :initarg :app-name   :initform "generix" :accessor notification-app-name)
+   (summary    :initarg :summary    :initform ""        :accessor notification-summary)
+   (body       :initarg :body       :initform ""        :accessor notification-body)
+   (urgency    :initarg :urgency    :initform :normal   :accessor notification-urgency)
+   (created-ts :initarg :created-ts :initform 0         :accessor notification-created-ts)
+   (timeout-ms :initarg :timeout-ms :initform 6000      :accessor notification-timeout-ms)
+   (action-fn  :initarg :action-fn  :initform nil       :accessor notification-action-fn))
+  (:documentation "CLOS Motif desktop notification toast (live-migratable across hot reloads)."))
+
+(defun make-desktop-notification (&rest initargs)
+  (apply #'make-instance 'desktop-notification initargs))
 
 (defmethod present-object ((n desktop-notification))
   (values 'presentation-object

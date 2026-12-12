@@ -85,7 +85,9 @@
    (running-p          :initarg :running-p          :initform nil :accessor session-running-p)
    (repl-thread        :initarg :repl-thread        :initform nil :accessor session-repl-thread)
    (repl-socket        :initarg :repl-socket        :initform nil :accessor session-repl-socket)
-   (last-surface-count :initarg :last-surface-count :initform -1 :accessor session-last-surface-count))
+   (last-surface-count :initarg :last-surface-count :initform -1  :accessor session-last-surface-count)
+   (fault-count        :initform 0   :accessor session-fault-count)
+   (last-fault         :initform nil :accessor session-last-fault))
   (:documentation "Live desktop session state (CLOS class for live slot evolution)."))
 
 (defun %make-desktop-session (&rest initargs)
@@ -749,6 +751,37 @@
     (setf (session-running-p *active-session*) nil))
   t)
 
+(define-command reload-generix ((ignored presentation-object))
+    (:keybinding "Super-Shift-r")
+  "Hot-reload the :GENERIX Lisp system live, re-apply user config overrides, and redraw all surfaces."
+  (declare (ignore ignored))
+  (let ((*suppress-config-autosave* t))
+    (handler-case
+        (progn
+          (asdf:load-system :generix)
+          (ignore-errors (load-user-config))
+          (when *active-session*
+            (let ((eng (session-engine *active-session*)))
+              (set-active-theme (setting-value :active-theme))
+              (when eng (engine-reconfigure-surfaces eng))
+              (%mark-all-native-dirty *active-session*)
+              (push-notification :app-name "generix"
+                                 :summary "Generix Hot-Reloaded"
+                                 :body "Lisp system reloaded & user config re-applied live."
+                                 :timeout-ms 3500)))
+          t)
+      (error (c)
+        (let ((msg (format nil "Hot-reload failed (desktop kept alive): ~A" c)))
+          (format *error-output* "~&[generix] ~A~%" msg)
+          (push-notification :app-name "generix-fault"
+                             :summary "Hot-Reload Error"
+                             :body msg
+                             :urgency :critical
+                             :timeout-ms 7000)
+          (when *active-session*
+            (%mark-all-native-dirty *active-session*))
+          nil)))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Interactive Presentation Listener Evaluation (Shared by HUD & Native Window)
 ;;; ---------------------------------------------------------------------------
@@ -869,6 +902,8 @@ presentation pills into scrollback."
     (#x41 #x20   toggle-floating nil)
     (#x40 #x20   open-launcher nil)
     (#x40 #x72   open-launcher nil)
+    (#x41 #x72   reload-generix nil)
+    (#x41 #x52   reload-generix nil)
     (#x40 #x6C   open-listener nil)
     (#x40 #x69   open-inspector nil)
     (#x40 #xFF0D spawn-terminal nil)
@@ -1869,6 +1904,72 @@ unified foreign Wayland SSD frames, and native Lisp windows."
             t)))))
 
 ;;; ---------------------------------------------------------------------------
+;;; Declarative Live-Reloadable Setting Handlers (Zero Stale Startup Closures!)
+;;; ---------------------------------------------------------------------------
+
+(defvar *session-setting-handlers* (make-hash-table :test #'eq)
+  "Maps setting keyword -> (LAMBDA (SESSION NEW-VAL)) so reloading updates live handlers in place.")
+
+(defun %dispatch-session-setting-handler (name new-val)
+  (let ((fn (gethash name *session-setting-handlers*))
+        (sess *active-session*))
+    (when (and fn sess)
+      (funcall fn sess new-val))))
+
+(defmacro define-session-setting-handler (setting-name (session-var val-var) &body body)
+  "Register a live-reloadable setting observer for SETTING-NAME (replaces in-place on reload)."
+  `(progn
+     (setf (gethash ,setting-name *session-setting-handlers*)
+           (lambda (,session-var ,val-var)
+             (declare (ignorable ,session-var ,val-var))
+             ,@body))
+     (when (find-setting ,setting-name)
+       (register-setting-observer ,setting-name '%dispatch-session-setting-handler))
+     ,setting-name))
+
+(define-session-setting-handler :window-gap (session new-val)
+  (when (session-engine session)
+    (engine-set-window-gap (session-engine session) new-val))
+  (when (session-hud session)
+    (setf (hud-dirty-p (session-hud session)) t))
+  (%mark-all-native-dirty session))
+
+(define-session-setting-handler :default-layout (session new-val)
+  (when (session-engine session)
+    (engine-set-layout-mode (session-engine session) new-val)
+    (%mark-all-native-dirty session)))
+
+(define-session-setting-handler :active-theme (session new-val)
+  (let ((th (set-active-theme new-val)))
+    (setf (setting-value :backdrop-pattern :by :config) (theme-backdrop-pattern th))
+    (%mark-all-native-dirty session)))
+
+(define-session-setting-handler :backdrop-pattern (session new-val)
+  (setf (theme-backdrop-pattern (active-theme)) new-val)
+  (%mark-all-native-dirty session))
+
+(define-session-setting-handler :chrome-mode (session new-val)
+  (declare (ignore new-val))
+  (%sync-chrome-mode session))
+
+(define-session-setting-handler :ui-font-mode (session new-val)
+  (setf *ui-font-use-mono-p* (eq new-val :mono))
+  (%mark-all-native-dirty session))
+
+(define-session-setting-handler :xkb-options (session new-val)
+  (when (session-backend session)
+    (backend-set-xkb-options (session-backend session) (or new-val ""))))
+
+(defun %on-tier1-hook-fault (hook cond)
+  (declare (ignore hook cond))
+  (when *active-session*
+    (when (session-hud *active-session*)
+      (setf (hud-dirty-p (session-hud *active-session*)) t
+            (hud-last-action (session-hud *active-session*))
+            "!! CIRCUIT BREAKER TRIPPED -> ROLLED BACK TO LAST-GOOD !!"))
+    (%mark-all-native-dirty *active-session*)))
+
+;;; ---------------------------------------------------------------------------
 ;;; Session Constructors (M1 Legacy HUD & M2 Unified Workspace Mode)
 ;;; ---------------------------------------------------------------------------
 
@@ -1890,18 +1991,7 @@ unified foreign Wayland SSD frames, and native Lisp windows."
                                          :running-p t)))
     (setf *active-session* session)
     (setf (engine-window-gap engine) (float (setting-value :window-gap) 1.0f0))
-    (register-setting-observer
-     :window-gap
-     (lambda (name new-val)
-       (declare (ignore name))
-       (when (eq *active-session* session)
-         (engine-set-window-gap engine new-val)
-         (setf (hud-dirty-p hud) t))))
-    (setf *fault-observer*
-          (lambda (hook cond)
-            (declare (ignore hook cond))
-            (setf (hud-dirty-p hud) t
-                  (hud-last-action hud) "!! CIRCUIT BREAKER TRIPPED -> ROLLED BACK TO LAST-GOOD !!")))
+    (setf *fault-observer* '%on-tier1-hook-fault)
     (setf (engine-input-callback engine)
           (lambda (kind a b c d &optional (e 0))
             (%handle-session-input session kind a b c d e)))
@@ -1964,58 +2054,7 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
                    (engine-window-gap engine) (float (setting-value :window-gap) 1.0f0)
                    *ui-font-use-mono-p* (eq (setting-value :ui-font-mode) :mono))
              (set-active-theme (setting-value :active-theme))
-             (register-setting-observer
-              :window-gap
-              (lambda (name new-val)
-                (declare (ignore name))
-                (when (eq *active-session* session)
-                  (engine-set-window-gap engine new-val)
-                  (%mark-all-native-dirty session))))
-             (register-setting-observer
-              :default-layout
-              (lambda (name new-val)
-                (declare (ignore name))
-                (when (eq *active-session* session)
-                  (engine-set-layout-mode engine new-val)
-                  (%mark-all-native-dirty session))))
-             (register-setting-observer
-              :active-theme
-              (lambda (name new-val)
-                (declare (ignore name))
-                (when (eq *active-session* session)
-                  (let ((th (set-active-theme new-val)))
-                    (setf (setting-value :backdrop-pattern :by :theme) (theme-backdrop-pattern th))
-                    (%mark-all-native-dirty session)))))
-             (register-setting-observer
-              :backdrop-pattern
-              (lambda (name new-val)
-                (declare (ignore name))
-                (when (eq *active-session* session)
-                  (setf (theme-backdrop-pattern (active-theme)) new-val)
-                  (%mark-all-native-dirty session))))
-             (register-setting-observer
-              :chrome-mode
-              (lambda (name new-val)
-                (declare (ignore name new-val))
-                (when (eq *active-session* session)
-                  (%sync-chrome-mode session))))
-             (register-setting-observer
-              :ui-font-mode
-              (lambda (name new-val)
-                (declare (ignore name))
-                (when (eq *active-session* session)
-                  (setf *ui-font-use-mono-p* (eq new-val :mono))
-                  (%mark-all-native-dirty session))))
-             (register-setting-observer
-              :xkb-options
-              (lambda (name new-val)
-                (declare (ignore name))
-                (when (eq *active-session* session)
-                  (backend-set-xkb-options backend (or new-val "")))))
-             (setf *fault-observer*
-                   (lambda (hook cond)
-                     (declare (ignore hook cond))
-                     (%mark-all-native-dirty session)))
+             (setf *fault-observer* '%on-tier1-hook-fault)
              (setf (engine-input-callback engine)
                    (lambda (kind a b c d &optional (e 0))
                      (%handle-session-input session kind a b c d e)))
@@ -2207,6 +2246,42 @@ wait for HAL events, and commit to Tier 0 ONLY when scene or native pane state a
       (engine-tick eng :force-commit nil))
     gc-b))
 
+(defun session-step-guarded (session &key (timeout-ms 16) step-fn)
+  "Run one compositor cycle inside a Genera-style Fault Guard so a live-edit typo or runtime
+error inside rendering/input NEVER kills the compositor, Wayland clients, or :4005 REPL."
+  (handler-case
+      (if step-fn
+          (funcall step-fn session)
+          (session-step session :timeout-ms timeout-ms))
+    (sb-sys:interactive-interrupt ()
+      (setf (session-running-p session) nil)
+      0)
+    (error (c)
+      (let ((msg (format nil "~A" c)))
+        (incf (session-fault-count session))
+        (setf (session-last-fault session) msg)
+        (format *error-output* "~&[generix] FAULT CAUGHT (#~D, desktop kept alive): ~A~%"
+                (session-fault-count session) msg)
+        (ignore-errors
+          (push-notification :app-name "generix-fault"
+                             :summary (format nil "Live Fault #~D (Desktop Alive)"
+                                              (session-fault-count session))
+                             :body msg
+                             :urgency :critical
+                             :timeout-ms 7000))
+        (when (session-front-panel session)
+          (ignore-errors
+            (front-panel-set-mouse-doc
+             (session-front-panel session)
+             (format nil "[FAULT #~D] ~A" (session-fault-count session) msg)
+             "Fix & Super+Shift+r Reload" "Open Listener (Super+l)" "Inspect" nil)))
+        (when (native-window-live-p (session-listener-win session))
+          (ignore-errors
+            (listener-app-push-history
+             (native-window-app (session-listener-win session))
+             "[compositor-fault-guard]" msg :error-p t)))
+        0))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Live TCP REPL / SLIME-Ready Server (Dispatches via Main-Loop Eval Mailbox)
 ;;; ---------------------------------------------------------------------------
@@ -2280,11 +2355,8 @@ wait for HAL events, and commit to Tier 0 ONLY when scene or native pane state a
              (format t "  Live REPL (~A): 127.0.0.1:~D~%" repl-kind repl-port)
              (format t "  Keys: Super+Space/r (dmenu launcher), Super+p (palette), Super+Return (term), Super+e (editor), Super+t (shell), Super+l (listener), Super+i (inspector), Super+, (settings), Super+Shift+Space (float), Super+Arrows/u/o/n/. (snap), Super+f (fullscreen), Super+Esc / Super+Shift+e (quit)~%~%")
              (finish-output)
-             (handler-case
-                 (loop while (session-running-p session) do
-                   (session-step session :timeout-ms 16))
-               (sb-sys:interactive-interrupt ()
-                 (setf (session-running-p session) nil)))))
+             (loop while (session-running-p session) do
+               (session-step-guarded session :timeout-ms 16))))
       (setf *auto-save-config-p* nil)
       (destroy-desktop-session session))))
 
@@ -2333,10 +2405,7 @@ Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for saf
              (finish-output)
              (when spawn-terminal-p
                (%spawn-terminal session))
-             (handler-case
-                 (loop while (session-running-p session) do
-                   (session-step session :timeout-ms 16))
-               (sb-sys:interactive-interrupt ()
-                 (setf (session-running-p session) nil)))))
+             (loop while (session-running-p session) do
+               (session-step-guarded session :timeout-ms 16))))
       (setf *auto-save-config-p* nil)
       (destroy-desktop-session session))))

@@ -334,6 +334,26 @@
                       (and (eq (engine-layout-mode eng) :master-stack)
                            (not (surface-entry-floating-p l-entry))))))
 
+           ;; 6d) Hot-Reload Hardening: CLOS UI state classes, Tier 1 ext slots, Fault Guard & reload-generix!
+           (check "Migrated UI state models are live-migratable CLOS standard-objects"
+                  (and (typep (session-front-panel session) 'standard-object)
+                       (typep (session-hud session) 'standard-object)
+                       (typep (make-instance 'palette-item :label "x") 'standard-object)
+                       (typep (make-instance 'desktop-app-entry :name "x") 'standard-object)))
+           (check "Tier 1 structs expose ext slots for zero-restart future extensions"
+                  (progn
+                    (setf (engine-ext eng) '(:probe t))
+                    (equal (engine-ext eng) '(:probe t))))
+           (let ((before-faults (session-fault-count session)))
+             (session-step-guarded session :step-fn (lambda (s) (declare (ignore s)) (error "synthetic live-edit bug")))
+             (check "Compositor Fault Guard caught runtime error and kept session alive"
+                    (and (session-running-p session)
+                         (= (session-fault-count session) (1+ before-faults))
+                         (search "synthetic live-edit bug" (or (session-last-fault session) "")))))
+           (check "reload-generix command registered and bound to Super+Shift+r"
+                  (and (find-command 'reload-generix)
+                       (eq (lookup-key :global-wm #x41 #x72) 'reload-generix)))
+
            ;; 7) Clean quit via Super+Shift+e AND Super+Esc (with REPL server thread running!)
            (session-start-repl-server session :port 4097)
            (send-key session #x45 #x41) ;; Super+Shift+E

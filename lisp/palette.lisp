@@ -4,19 +4,27 @@
 ;;; 1. Palette Candidate Model & Fuzzy Matcher
 ;;; ---------------------------------------------------------------------------
 
-(defstruct palette-item
-  (kind :cmd :type symbol) ;; :cmd | :app | :desk | :win | :buf | :file | :proto | :setting | :keymap
-  (label "" :type simple-string)
-  (detail "" :type simple-string)
-  (object nil)
-  (action-fn nil))
+(defclass palette-item ()
+  ((kind      :initarg :kind      :initform :cmd :accessor palette-item-kind)
+   (label     :initarg :label     :initform ""   :accessor palette-item-label)
+   (detail    :initarg :detail    :initform ""   :accessor palette-item-detail)
+   (object    :initarg :object    :initform nil  :accessor palette-item-object)
+   (action-fn :initarg :action-fn :initform nil  :accessor palette-item-action-fn))
+  (:documentation "CLOS palette/launcher candidate item (live-migratable across reloads)."))
 
-(defstruct (desktop-app-entry (:conc-name desktop-app-))
-  (name "" :type simple-string)
-  (exec "" :type simple-string)
-  (comment "" :type simple-string)
-  (terminal-p nil :type boolean)
-  (path "" :type simple-string))
+(defun make-palette-item (&rest initargs)
+  (apply #'make-instance 'palette-item initargs))
+
+(defclass desktop-app-entry ()
+  ((name       :initarg :name       :initform ""  :accessor desktop-app-name)
+   (exec       :initarg :exec       :initform ""  :accessor desktop-app-exec)
+   (comment    :initarg :comment    :initform ""  :accessor desktop-app-comment)
+   (terminal-p :initarg :terminal-p :initform nil :accessor desktop-app-terminal-p)
+   (path       :initarg :path       :initform ""  :accessor desktop-app-path))
+  (:documentation "CLOS XDG .desktop application entry (live-migratable across reloads)."))
+
+(defun make-desktop-app-entry (&rest initargs)
+  (apply #'make-instance 'desktop-app-entry initargs))
 
 (defvar *desktop-app-cache* nil)
 (defvar *desktop-app-scanned-p* nil)
