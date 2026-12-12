@@ -295,9 +295,9 @@
       (setf *audio-last-poll-ts* now)
       (ignore-errors
         (let* ((out (with-output-to-string (s)
-                      (sb-ext:run-program "/usr/bin/wpctl"
+                      (sb-ext:run-program "wpctl"
                                           '("get-volume" "@DEFAULT_AUDIO_SINK@")
-                                          :wait t :output s :error nil))))
+                                          :search t :wait t :output s :error nil))))
           (when (> (length out) 0)
             (multiple-value-bind (pct muted) (%parse-wpctl-volume out)
               (setf *audio-cached-pct* pct
@@ -310,17 +310,17 @@
                  (format nil "~D%+" delta-pct)
                  (format nil "~D%-" (- delta-pct)))))
     (ignore-errors
-      (sb-ext:run-program "/usr/bin/wpctl"
+      (sb-ext:run-program "wpctl"
                           (list "set-volume" "-l" "1.0" "@DEFAULT_AUDIO_SINK@" arg)
-                          :wait t :output nil :error nil)))
+                          :search t :wait t :output nil :error nil)))
   (audio-get-state :force t))
 
 (defun audio-toggle-mute ()
   "Toggle mute on the default PipeWire audio sink."
   (ignore-errors
-    (sb-ext:run-program "/usr/bin/wpctl"
+    (sb-ext:run-program "wpctl"
                         '("set-mute" "@DEFAULT_AUDIO_SINK@" "toggle")
-                        :wait t :output nil :error nil))
+                        :search t :wait t :output nil :error nil))
   (audio-get-state :force t))
 
 (define-panel-instrument :volume-meter
@@ -667,7 +667,7 @@ integrated Genera Mouse-Documentation Strip into CANVAS."
     (:shell
      (list (list "Run Launcher (Sup+Spc)" (lambda () (invoke-command 'open-launcher nil)))
            (list "Lisp Shell (Super+t)"   (lambda () (invoke-command 'open-shell nil)))
-           (list "Alacritty Terminal"     (lambda () (invoke-command 'spawn-terminal nil)))
+           (list "External Terminal"      (lambda () (invoke-command 'spawn-terminal nil)))
            (list "Command Palette"        (lambda () (invoke-command 'open-palette nil)))))
     (:tools
      (list (list "Settings & Keys"        (lambda () (invoke-command 'open-settings nil)))

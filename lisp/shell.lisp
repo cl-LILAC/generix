@@ -386,9 +386,10 @@ or real non-blocking PTY subprocess."
              (%shell-append-line app (format nil "LISP ERROR: ~A" c) :color #xF7768EFF)
              nil)))
 
-        ;; 4) Visual full-screen TUI handoff -> spawn Alacritty!
+        ;; 4) Visual full-screen TUI handoff -> spawn configured/detected external terminal!
         ((member head *visual-commands* :test #'string=)
-         (%shell-append-line app (format nil "[VISUAL TUI] Launching ~S in Alacritty..." trimmed)
+         (%shell-append-line app (format nil "[VISUAL TUI] Launching ~S in ~A..."
+                                         trimmed (or (resolve-terminal-command) "terminal"))
                              :color #xE0AF68FF)
          (ignore-errors (invoke-command 'spawn-terminal trimmed))
          :visual-handoff)

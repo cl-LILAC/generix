@@ -15,7 +15,7 @@ WLR_LIBS          := $(shell pkg-config --libs wlroots-0.20 wayland-server xkbco
 FT_CFLAGS         := $(shell pkg-config --cflags freetype2 2>/dev/null)
 FT_LIBS           := $(shell pkg-config --libs freetype2 2>/dev/null)
 
-.PHONY: all mock wlroots font pty test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
+.PHONY: all mock wlroots font pty check-wlroots-deps check-font-deps build-container test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
 
 all: mock wlroots font pty
 
@@ -27,18 +27,44 @@ mock: $(MOCK_SO)
 $(MOCK_SO): c/hal.h c/hal_mock.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@.tmp c/hal_mock.c && mv -f $@.tmp $@
 
+check-wlroots-deps:
+	@missing=""; \
+	command -v wayland-scanner >/dev/null 2>&1 || missing="$$missing wayland-scanner"; \
+	for pkg in wayland-protocols wlroots-0.20 wayland-server xkbcommon pixman-1 libdrm; do \
+		pkg-config --exists "$$pkg" 2>/dev/null || missing="$$missing pkgconfig($$pkg)"; \
+	done; \
+	if [ -n "$$missing" ]; then \
+		echo "ERROR: Missing Wayland/wlroots build dependencies:$$missing" >&2; \
+		echo "  Install the matching -devel packages, or on immutable/atomic distros (e.g. Bazzite)" >&2; \
+		echo "  build the C shims in a matching container with: make build-container" >&2; \
+		exit 1; \
+	fi
+
+check-font-deps:
+	@if ! pkg-config --exists freetype2 2>/dev/null; then \
+		echo "ERROR: Missing FreeType2 build dependency: pkgconfig(freetype2)" >&2; \
+		echo "  Install freetype-devel (or freetype2), or run: make build-container" >&2; \
+		exit 1; \
+	fi
+
+build-container:
+	./scripts/build-container.sh all
+
 $(XDG_HDR): | $(BUILD_DIR)
+	@$(MAKE) --no-print-directory check-wlroots-deps
 	wayland-scanner server-header \
 		$(WAYLAND_PROTOCOLS)/stable/xdg-shell/xdg-shell.xml $@
 
 wlroots: $(WLROOTS_SO)
 
 $(WLROOTS_SO): c/hal.h c/hal_wlroots.c $(XDG_HDR) | $(BUILD_DIR)
+	@$(MAKE) --no-print-directory check-wlroots-deps
 	$(CC) $(CFLAGS) $(WLR_CFLAGS) $(LDFLAGS) -o $@.tmp c/hal_wlroots.c $(WLR_LIBS) && mv -f $@.tmp $@
 
 font: $(FONT_SO)
 
 $(FONT_SO): c/font_ft.c | $(BUILD_DIR)
+	@$(MAKE) --no-print-directory check-font-deps
 	$(CC) $(CFLAGS) $(FT_CFLAGS) $(LDFLAGS) -o $@.tmp c/font_ft.c $(FT_LIBS) && mv -f $@.tmp $@
 
 pty: $(PTY_SO)
@@ -100,10 +126,10 @@ test-dogfood-fixes: wlroots font pty
 test-all: test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-dogfood-a test-dogfood-b-protocols test-dogfood-b-desktop test-dogfood-c-qol test-dogfood-fixes
 
 run-nested: wlroots font pty
-	sbcl --noinform --load scripts/run-nested.lisp
+	sbcl --noinform --disable-debugger --load scripts/run-nested.lisp
 
-run-standalone: wlroots font pty
-	sbcl --noinform --load scripts/run-standalone.lisp
+run-standalone:
+	./scripts/generix-session.sh
 
 clean:
 	rm -rf $(BUILD_DIR)

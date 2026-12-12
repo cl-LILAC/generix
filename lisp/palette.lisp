@@ -72,11 +72,44 @@
           (make-desktop-app-entry :name name :exec exec :comment comment
                                   :terminal-p term :path (namestring path)))))))
 
+(defun %xdg-application-dirs ()
+  "Return deduplicated XDG application directories (user, system, and Flatpak exports)."
+  (let* ((home (user-homedir-pathname))
+         (data-home (let ((v (sb-ext:posix-getenv "XDG_DATA_HOME")))
+                      (if (and v (> (length v) 0))
+                          (pathname (if (char= (char v (1- (length v))) #\/)
+                                        v
+                                        (concatenate 'string v "/")))
+                          (merge-pathnames ".local/share/" home))))
+         (data-dirs-raw (or (sb-ext:posix-getenv "XDG_DATA_DIRS")
+                            "/usr/local/share:/usr/share"))
+         (raw-dirs (list (merge-pathnames "applications/" data-home)
+                         (merge-pathnames ".local/share/flatpak/exports/share/applications/" home)
+                         #P"/var/lib/flatpak/exports/share/applications/"))
+         (seen (make-hash-table :test #'equal))
+         (result '()))
+    ;; Split XDG_DATA_DIRS on ':'
+    (let ((start 0)
+          (len (length data-dirs-raw)))
+      (loop for i from 0 to len do
+        (when (or (= i len) (char= (char data-dirs-raw i) #\:))
+          (let ((seg (subseq data-dirs-raw start i)))
+            (when (> (length seg) 0)
+              (let ((dir (if (char= (char seg (1- (length seg))) #\/)
+                             (concatenate 'string seg "applications/")
+                             (concatenate 'string seg "/applications/"))))
+                (setf raw-dirs (append raw-dirs (list (pathname dir)))))))
+          (setf start (1+ i)))))
+    (dolist (d raw-dirs)
+      (let ((k (namestring d)))
+        (unless (gethash k seen)
+          (setf (gethash k seen) t)
+          (push d result))))
+    (nreverse result)))
+
 (defun refresh-desktop-apps ()
-  "Scan system and user XDG application directories for launchable .desktop apps."
-  (let ((dirs (list #P"/usr/share/applications/"
-                    #P"/usr/local/share/applications/"
-                    (merge-pathnames ".local/share/applications/" (user-homedir-pathname))))
+  "Scan system, user, and Flatpak XDG application directories for launchable .desktop apps."
+  (let ((dirs (%xdg-application-dirs))
         (seen (make-hash-table :test #'equalp))
         (entries '()))
     (dolist (dir dirs)
@@ -97,9 +130,10 @@
 (defun launch-desktop-app (entry &optional display-name xdisplay-name)
   "Launch a DESKTOP-APP-ENTRY asynchronously with Generix's Wayland + XWayland environment."
   (let* ((cmd (desktop-app-exec entry))
-         (shell-cmd (if (desktop-app-terminal-p entry)
-                        (format nil "alacritty -e /bin/sh -c ~S" cmd)
-                        cmd))
+         (exec-argv (if (desktop-app-terminal-p entry)
+                        (or (terminal-command-argv cmd)
+                            (list "/bin/sh" "-c" cmd))
+                        (list "/bin/sh" "-c" cmd)))
          (env-args (append (when (and (stringp display-name) (> (length display-name) 0))
                              (list (format nil "WAYLAND_DISPLAY=~A" display-name)))
                            (when (and (stringp xdisplay-name) (> (length xdisplay-name) 0))
@@ -108,8 +142,8 @@
                                  "XDG_CURRENT_DESKTOP=generix"
                                  "MOZ_ENABLE_WAYLAND=1"
                                  "QT_QPA_PLATFORM=wayland"
-                                 "WINIT_UNIX_BACKEND=wayland"
-                                 "/bin/sh" "-c" shell-cmd))))
+                                 "WINIT_UNIX_BACKEND=wayland")
+                           exec-argv)))
     (ignore-errors
       (sb-ext:run-program "/usr/bin/env" env-args :wait nil :output nil :error nil))
     entry))

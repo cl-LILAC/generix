@@ -115,7 +115,11 @@
    #:open-settings
    #:edit-source
    #:spawn-terminal
-   #:quit-session))
+   #:quit-session
+   ;; Distro-agnostic executable & terminal discovery
+   #:find-executable-in-path
+   #:resolve-terminal-command
+   #:terminal-command-argv))
 
 (defpackage #:generix.isolation
   (:use #:cl)
@@ -913,7 +917,11 @@
    #:open-settings
    #:edit-source
    #:spawn-terminal
-   #:quit-session))
+   #:quit-session
+   ;; Distro-agnostic executable & terminal discovery
+   #:find-executable-in-path
+   #:resolve-terminal-command
+   #:terminal-command-argv))
 
 (defpackage #:generix-user
   (:use #:cl #:generix.protocol)

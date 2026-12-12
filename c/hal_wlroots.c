@@ -2,6 +2,7 @@
 
 #include "hal.h"
 
+#include <dirent.h>
 #include <drm_fourcc.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -12,6 +13,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -833,9 +836,20 @@ static void on_new_output(struct wl_listener *listener, void *data) {
         wlr_output_state_finish(&state);
         wlr_output_state_init(&state);
         wlr_output_state_set_enabled(&state, true);
-        wlr_output_commit_state(wlr_output, &state);
+        if (!wlr_output_commit_state(wlr_output, &state)) {
+            wlr_log(WLR_ERROR, "generix: failed to commit initial output state for %s",
+                    wlr_output->name ? wlr_output->name : "(unnamed)");
+            wlr_output_state_finish(&state);
+            return;
+        }
     }
     wlr_output_state_finish(&state);
+    if (wlr_output->width <= 0 || wlr_output->height <= 0) {
+        wlr_log(WLR_ERROR, "generix: output %s has non-positive dimensions (%dx%d), skipping",
+                wlr_output->name ? wlr_output->name : "(unnamed)",
+                wlr_output->width, wlr_output->height);
+        return;
+    }
     wlr_output_schedule_frame(wlr_output);
 
     struct hal_output_slot *oslot = NULL;
@@ -2095,13 +2109,54 @@ static void signal_init(hal_ctx_t *ctx, int rc) {
     pthread_mutex_unlock(&ctx->init_lock);
 }
 
+static bool detect_live_wayland_display(char *out, size_t cap) {
+    const char *runtime_dir = getenv("XDG_RUNTIME_DIR");
+    if (!runtime_dir || runtime_dir[0] == '\0' || !out || cap == 0) {
+        return false;
+    }
+    DIR *dir = opendir(runtime_dir);
+    if (!dir) return false;
+
+    char best[64] = {0};
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL) {
+        const char *name = de->d_name;
+        if (strncmp(name, "wayland-", 8) != 0) continue;
+        size_t nlen = strlen(name);
+        if (nlen >= 5 && strcmp(name + nlen - 5, ".lock") == 0) continue;
+        if (nlen >= sizeof(best)) continue;
+
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        int plen = snprintf(addr.sun_path, sizeof(addr.sun_path), "%s/%s", runtime_dir, name);
+        if (plen <= 0 || (size_t)plen >= sizeof(addr.sun_path)) continue;
+
+        int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd < 0) continue;
+        int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+        close(fd);
+        if (rc == 0) {
+            if (best[0] == '\0' || strcmp(name, best) < 0) {
+                snprintf(best, sizeof(best), "%s", name);
+            }
+        }
+    }
+    closedir(dir);
+
+    if (best[0] == '\0') return false;
+    snprintf(out, cap, "%s", best);
+    return true;
+}
+
 static void *wlr_thread_main(void *arg) {
     hal_ctx_t *ctx = arg;
     /* SBCL enables FP exception traps (FE_DIVBYZERO / FE_INVALID / FE_OVERFLOW) in MXCSR,
      * which pthread_create inherits. Reset Tier 0 (wlroots + Mesa/Gallium + Pixman) to
      * standard IEEE-754 C semantics (all FP traps masked) before spawning any GPU threads! */
     fesetenv(FE_DFL_ENV);
-    wlr_log_init(WLR_ERROR, NULL);
+    const char *wlr_dbg = getenv("GENERIX_WLR_DEBUG");
+    wlr_log_init((wlr_dbg && strcmp(wlr_dbg, "1") == 0) ? WLR_DEBUG : WLR_ERROR, NULL);
 
     ctx->wl_display = wl_display_create();
     if (!ctx->wl_display) {
@@ -2113,6 +2168,29 @@ static void *wlr_thread_main(void *arg) {
     if (ctx->cfg.headless_p) {
         ctx->backend = wlr_headless_backend_create(ctx->wl_event_loop);
     } else {
+        if (ctx->cfg.nested_p) {
+            const char *wld = getenv("WAYLAND_DISPLAY");
+            const char *x11 = getenv("DISPLAY");
+            const char *wb  = getenv("WLR_BACKENDS");
+            bool have_host = (wld && wld[0] != '\0') ||
+                             (x11 && x11[0] != '\0') ||
+                             (wb  && wb[0]  != '\0');
+            if (!have_host) {
+                char detected[64];
+                if (detect_live_wayland_display(detected, sizeof(detected))) {
+                    fprintf(stderr, "generix: WAYLAND_DISPLAY unset; auto-detected nested host socket '%s'\n",
+                            detected);
+                    setenv("WAYLAND_DISPLAY", detected, 0);
+                    have_host = true;
+                }
+            }
+            if (!have_host) {
+                fprintf(stderr, "generix: nested mode requires WAYLAND_DISPLAY or DISPLAY; refusing to fall back to bare DRM/KMS\n");
+                wl_display_destroy(ctx->wl_display);
+                signal_init(ctx, -2);
+                return NULL;
+            }
+        }
         ctx->backend = wlr_backend_autocreate(ctx->wl_event_loop, &ctx->wlr_session);
     }
     if (!ctx->backend) {
@@ -2128,7 +2206,12 @@ static void *wlr_thread_main(void *arg) {
 
     ctx->renderer = wlr_renderer_autocreate(ctx->backend);
     if (!ctx->renderer) {
+        if (ctx->wlr_session) wl_list_remove(&ctx->session_active.link);
         wlr_backend_destroy(ctx->backend);
+        if (ctx->wlr_session) {
+            wlr_session_destroy(ctx->wlr_session);
+            ctx->wlr_session = NULL;
+        }
         wl_display_destroy(ctx->wl_display);
         signal_init(ctx, -3);
         return NULL;
@@ -2137,8 +2220,13 @@ static void *wlr_thread_main(void *arg) {
 
     ctx->allocator = wlr_allocator_autocreate(ctx->backend, ctx->renderer);
     if (!ctx->allocator) {
+        if (ctx->wlr_session) wl_list_remove(&ctx->session_active.link);
         wlr_renderer_destroy(ctx->renderer);
         wlr_backend_destroy(ctx->backend);
+        if (ctx->wlr_session) {
+            wlr_session_destroy(ctx->wlr_session);
+            ctx->wlr_session = NULL;
+        }
         wl_display_destroy(ctx->wl_display);
         signal_init(ctx, -4);
         return NULL;
@@ -2218,8 +2306,8 @@ static void *wlr_thread_main(void *arg) {
 
     const char *socket = wl_display_add_socket_auto(ctx->wl_display);
     if (!socket) {
-        signal_init(ctx, -5);
-        return NULL;
+        ctx->init_rc = -5;
+        goto cleanup_partial;
     }
     snprintf(ctx->display_name, sizeof(ctx->display_name), "%s", socket);
 
@@ -2240,8 +2328,8 @@ static void *wlr_thread_main(void *arg) {
     }
 
     if (!wlr_backend_start(ctx->backend)) {
-        signal_init(ctx, -6);
-        return NULL;
+        ctx->init_rc = -6;
+        goto cleanup_partial;
     }
 
     if (ctx->cfg.headless_p) {
@@ -2255,7 +2343,12 @@ static void *wlr_thread_main(void *arg) {
 
     signal_init(ctx, 0);
     wl_display_run(ctx->wl_display);
+    goto cleanup_full;
 
+cleanup_partial:
+    signal_init(ctx, ctx->init_rc);
+
+cleanup_full:
     cancel_clip_reader(ctx);
     if (ctx->headless_timer) wl_event_source_remove(ctx->headless_timer);
     if (ctx->ctrl_source) wl_event_source_remove(ctx->ctrl_source);

@@ -1,7 +1,8 @@
 (in-package #:generix.protocol)
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (require :sb-introspect))
+  (require :sb-introspect)
+  (require :sb-posix))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Central Live Registry (Documentation & Discovery as a First-Class Pillar)
@@ -490,3 +491,83 @@ Specialize this generic on any custom class to extend the Object Inspector live.
 
 (define-setting :auto-float-dialogs boolean t
   "Automatically float transient Wayland child dialogs (file pickers, popups).")
+
+(define-setting :terminal-command string ""
+  "External Wayland terminal emulator binary (empty = auto-detect from $TERMINAL or $PATH).")
+
+;;; ---------------------------------------------------------------------------
+;;; Distro-Agnostic Executable & Terminal Resolution
+;;; ---------------------------------------------------------------------------
+
+(defparameter *candidate-terminals*
+  '("alacritty" "foot" "kitty" "ghostty" "wezterm"
+    "ptyxis" "konsole" "gnome-terminal" "xfce4-terminal" "xterm")
+  "Ordered fallback list of terminal emulators searched on $PATH.")
+
+(defun %executable-file-p (path-str)
+  (and (stringp path-str)
+       (> (length path-str) 0)
+       (ignore-errors
+         (let ((st (sb-posix:stat path-str)))
+           (and (sb-posix:s-isreg (sb-posix:stat-mode st))
+                (zerop (sb-posix:access path-str sb-posix:x-ok)))))))
+
+(defun %split-colon-path (str)
+  (let ((parts '())
+        (start 0)
+        (len (length str)))
+    (loop for i from 0 to len do
+      (when (or (= i len) (char= (char str i) #\:))
+        (let ((seg (subseq str start i)))
+          (when (> (length seg) 0)
+            (push seg parts)))
+        (setf start (1+ i))))
+    (nreverse parts)))
+
+(defun find-executable-in-path (name)
+  "Return the full path to executable NAME on $PATH (or NAME itself if it contains #\\/), or NIL."
+  (when (and (stringp name) (> (length name) 0))
+    (if (find #\/ name)
+        (when (%executable-file-p name) name)
+        (let ((path-str (or (sb-ext:posix-getenv "PATH")
+                            "/usr/local/bin:/usr/bin:/bin")))
+          (dolist (dir (%split-colon-path path-str))
+            (let* ((sep (if (char= (char dir (1- (length dir))) #\/) "" "/"))
+                   (cand (concatenate 'string dir sep name)))
+              (when (%executable-file-p cand)
+                (return-from find-executable-in-path cand))))
+          nil))))
+
+(defun resolve-terminal-command ()
+  "Resolve the external terminal emulator from :TERMINAL-COMMAND, $TERMINAL, or $PATH."
+  (let ((configured (string-trim '(#\Space #\Tab #\Newline)
+                                 (or (setting-value :terminal-command) ""))))
+    (when (> (length configured) 0)
+      (return-from resolve-terminal-command configured)))
+  (let ((env-term (string-trim '(#\Space #\Tab #\Newline)
+                               (or (sb-ext:posix-getenv "TERMINAL") ""))))
+    (when (and (> (length env-term) 0) (find-executable-in-path env-term))
+      (return-from resolve-terminal-command env-term)))
+  (dolist (cand *candidate-terminals*)
+    (when (find-executable-in-path cand)
+      (return-from resolve-terminal-command cand)))
+  nil)
+
+(defun %basename-downcase (path-str)
+  (let ((slash (position #\/ path-str :from-end t)))
+    (string-downcase (if slash (subseq path-str (1+ slash)) path-str))))
+
+(defun terminal-command-argv (&optional cmd-str)
+  "Return an argv list to spawn the resolved external terminal (optionally running CMD-STR), or NIL."
+  (let ((term (resolve-terminal-command)))
+    (when term
+      (if (and (stringp cmd-str) (> (length cmd-str) 0))
+          (let ((base (%basename-downcase term)))
+            (cond
+              ((string= base "wezterm")
+               (list term "start" "--" "/bin/sh" "-c" cmd-str))
+              ((or (string= base "ptyxis") (string= base "gnome-terminal"))
+               (list term "--" "/bin/sh" "-c" cmd-str))
+              (t
+               (list term "-e" "/bin/sh" "-c" cmd-str))))
+          (list term)))))

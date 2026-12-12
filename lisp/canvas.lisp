@@ -41,24 +41,79 @@
 (defvar *ui-font-use-mono-p* nil)
 
 (defparameter *candidate-mono-fonts*
-  '("/usr/share/fonts/TTF/Hack-Regular.ttf"
+  '(;; Arch / CachyOS
+    "/usr/share/fonts/TTF/Hack-Regular.ttf"
     "/usr/share/fonts/TTF/DejaVuSansMono.ttf"
     "/usr/share/fonts/TTF/MesloLGLNerdFontMono-Regular.ttf"
-    "/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf"))
+    "/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf"
+    ;; Fedora / Bazzite
+    "/usr/share/fonts/source-foundry-hack-fonts/Hack-Regular.ttf"
+    "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf"
+    "/usr/share/fonts/google-noto/NotoSansMono-Regular.ttf"
+    "/usr/share/fonts/jetbrains-mono-fonts/JetBrainsMono-Regular.ttf"
+    ;; Debian / Ubuntu
+    "/usr/share/fonts/truetype/hack/Hack-Regular.ttf"
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
+    "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf"))
 
 (defparameter *candidate-mono-bold-fonts*
-  '("/usr/share/fonts/TTF/Hack-Bold.ttf"
-    "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf"))
+  '(;; Arch / CachyOS
+    "/usr/share/fonts/TTF/Hack-Bold.ttf"
+    "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf"
+    ;; Fedora / Bazzite
+    "/usr/share/fonts/source-foundry-hack-fonts/Hack-Bold.ttf"
+    "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono-Bold.ttf"
+    "/usr/share/fonts/google-noto/NotoSansMono-Bold.ttf"
+    ;; Debian / Ubuntu
+    "/usr/share/fonts/truetype/hack/Hack-Bold.ttf"
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf"
+    "/usr/share/fonts/truetype/noto/NotoSansMono-Bold.ttf"))
 
 (defparameter *candidate-ui-fonts*
-  '("/usr/share/fonts/TTF/DejaVuSans.ttf"
+  '(;; Arch / CachyOS
+    "/usr/share/fonts/TTF/DejaVuSans.ttf"
     "/usr/share/fonts/TTF/LiberationSans-Regular.ttf"
-    "/usr/share/fonts/TTF/NotoSans-Regular.ttf"))
+    "/usr/share/fonts/TTF/NotoSans-Regular.ttf"
+    ;; Fedora / Bazzite
+    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf"
+    "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf"
+    "/usr/share/fonts/google-noto/NotoSans-Regular.ttf"
+    ;; Debian / Ubuntu
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"))
 
 (defparameter *candidate-ui-bold-fonts*
-  '("/usr/share/fonts/TTF/DejaVuSans-Bold.ttf"
+  '(;; Arch / CachyOS
+    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf"
     "/usr/share/fonts/TTF/LiberationSans-Bold.ttf"
-    "/usr/share/fonts/TTF/NotoSans-Bold.ttf"))
+    "/usr/share/fonts/TTF/NotoSans-Bold.ttf"
+    ;; Fedora / Bazzite
+    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf"
+    "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Bold.ttf"
+    "/usr/share/fonts/google-noto/NotoSans-Bold.ttf"
+    ;; Debian / Ubuntu
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"
+    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"))
+
+(defun %fc-match-font (pattern)
+  "Resolve a Fontconfig PATTERN to an existing font file path via fc-match, or NIL."
+  (ignore-errors
+    (let* ((out (with-output-to-string (s)
+                  (sb-ext:run-program "fc-match"
+                                      (list "-f" "%{file}" pattern)
+                                      :search t :wait t :output s :error nil)))
+           (trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) out)))
+      (when (and (> (length trimmed) 0) (probe-file trimmed))
+        trimmed))))
+
+(defun %find-font-path (candidates fc-patterns)
+  "Find the first existing font path in CANDIDATES, falling back to Fontconfig FC-PATTERNS."
+  (or (find-if #'probe-file candidates)
+      (loop for pat in fc-patterns
+            for hit = (%fc-match-font pat)
+            when hit return hit)))
 
 (defun %open-ft-checked (path px-size)
   (when path
@@ -77,10 +132,19 @@
 
 (defun ensure-fonts-loaded (&optional (lib-path "build/libgenerix_font.so"))
   (when (and (not *font-regular*) (load-font-library lib-path))
-    (let ((mono      (find-if #'probe-file *candidate-mono-fonts*))
-          (mono-bold (find-if #'probe-file *candidate-mono-bold-fonts*))
-          (ui        (find-if #'probe-file *candidate-ui-fonts*))
-          (ui-bold   (find-if #'probe-file *candidate-ui-bold-fonts*)))
+    (let ((mono      (%find-font-path *candidate-mono-fonts*
+                                      '("Hack:style=Regular" "DejaVu Sans Mono:style=Regular"
+                                        "monospace:style=Regular" "monospace")))
+          (mono-bold (%find-font-path *candidate-mono-bold-fonts*
+                                      '("Hack:style=Bold" "DejaVu Sans Mono:style=Bold"
+                                        "monospace:style=Bold")))
+          (ui        (%find-font-path *candidate-ui-fonts*
+                                      '("DejaVu Sans:style=Regular" "Liberation Sans:style=Regular"
+                                        "Noto Sans:style=Regular" "sans-serif:style=Regular"
+                                        "sans-serif")))
+          (ui-bold   (%find-font-path *candidate-ui-bold-fonts*
+                                      '("DejaVu Sans:style=Bold" "Liberation Sans:style=Bold"
+                                        "Noto Sans:style=Bold" "sans-serif:style=Bold"))))
       (when mono
         (setf *font-regular*    (%open-ft-checked mono 13)
               *font-large*      (%open-ft-checked mono 15)

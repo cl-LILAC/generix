@@ -714,7 +714,7 @@
 
 (define-command spawn-terminal ((obj presentation-object))
     (:keybinding "Super-Return")
-  "Spawn a native Wayland Alacritty terminal (optionally running command string OBJ)."
+  "Spawn a Wayland terminal emulator via :TERMINAL-COMMAND, $TERMINAL, or $PATH (optionally running OBJ)."
   (when *active-session*
     (%spawn-terminal *active-session* (when (stringp obj) obj))))
 
@@ -818,16 +818,18 @@ presentation pills into scrollback."
     nil))
 
 (defun %spawn-terminal (session &optional cmd-str)
-  (ignore-errors
-    (sb-ext:run-program
-     "/usr/bin/env"
-     (append (list "-u" "DISPLAY"
-                   (format nil "WAYLAND_DISPLAY=~A" (session-display-name session))
-                   "WINIT_UNIX_BACKEND=wayland"
-                   "alacritty")
-             (when (and (stringp cmd-str) (> (length cmd-str) 0))
-               (list "-e" "/bin/sh" "-c" cmd-str)))
-     :wait nil :output nil :error nil)))
+  (let ((argv (terminal-command-argv cmd-str)))
+    (when argv
+      (ignore-errors
+        (sb-ext:run-program
+         "/usr/bin/env"
+         (append (list "-u" "DISPLAY"
+                       (format nil "WAYLAND_DISPLAY=~A" (session-display-name session))
+                       "XDG_SESSION_TYPE=wayland"
+                       "QT_QPA_PLATFORM=wayland"
+                       "WINIT_UNIX_BACKEND=wayland")
+                 argv)
+         :wait nil :output nil :error nil)))))
 
 (defparameter *global-keymap*
   (define-keymap :global-wm
@@ -1885,107 +1887,123 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
                                          :hud hud
                                          :workspace-mode :workspace
                                          :running-p t)))
-    (setf *active-session* session)
-    ;; Enable unified 5px Motif SSD frame insets for foreign Wayland surfaces!
-    (setf (engine-foreign-inset-x engine) 6
-          (engine-foreign-inset-top engine) 31
-          (engine-foreign-inset-bottom engine) 6
-          (engine-window-gap engine) (float (setting-value :window-gap) 1.0f0)
-          *ui-font-use-mono-p* (eq (setting-value :ui-font-mode) :mono))
-    (set-active-theme (setting-value :active-theme))
-    (register-setting-observer
-     :window-gap
-     (lambda (name new-val)
-       (declare (ignore name))
-       (when (eq *active-session* session)
-         (engine-set-window-gap engine new-val)
-         (%mark-all-native-dirty session))))
-    (register-setting-observer
-     :default-layout
-     (lambda (name new-val)
-       (declare (ignore name))
-       (when (eq *active-session* session)
-         (engine-set-layout-mode engine new-val)
-         (%mark-all-native-dirty session))))
-    (register-setting-observer
-     :active-theme
-     (lambda (name new-val)
-       (declare (ignore name))
-       (when (eq *active-session* session)
-         (let ((th (set-active-theme new-val)))
-           (setf (setting-value :backdrop-pattern :by :theme) (theme-backdrop-pattern th))
-           (%mark-all-native-dirty session)))))
-    (register-setting-observer
-     :backdrop-pattern
-     (lambda (name new-val)
-       (declare (ignore name))
-       (when (eq *active-session* session)
-         (setf (theme-backdrop-pattern (active-theme)) new-val)
-         (%mark-all-native-dirty session))))
-    (register-setting-observer
-     :chrome-mode
-     (lambda (name new-val)
-       (declare (ignore name new-val))
-       (when (eq *active-session* session)
-         (%sync-chrome-mode session))))
-    (register-setting-observer
-     :ui-font-mode
-     (lambda (name new-val)
-       (declare (ignore name))
-       (when (eq *active-session* session)
-         (setf *ui-font-use-mono-p* (eq new-val :mono))
-         (%mark-all-native-dirty session))))
-    (register-setting-observer
-     :xkb-options
-     (lambda (name new-val)
-       (declare (ignore name))
-       (when (eq *active-session* session)
-         (backend-set-xkb-options backend (or new-val "")))))
-    (setf *fault-observer*
-          (lambda (hook cond)
-            (declare (ignore hook cond))
-            (%mark-all-native-dirty session)))
-    (setf (engine-input-callback engine)
-          (lambda (kind a b c d &optional (e 0))
-            (%handle-session-input session kind a b c d e)))
-    (backend-set-emergency-chord backend #x05 111)
-    (backend-start backend)
-    (let ((xkb-opt (setting-value :xkb-options)))
-      (when (and (stringp xkb-opt) (> (length xkb-opt) 0))
-        (backend-set-xkb-options backend xkb-opt)))
-    (setf (session-display-name session) (backend-display-name backend)
-          (session-front-panel session) (make-front-panel-state :display-name (session-display-name session)))
-    (backend-wait-events backend 500)
-    (engine-tick engine)
+    (let ((completed-p nil))
+      (unwind-protect
+           (progn
+             (setf *active-session* session)
+             ;; Enable unified 5px Motif SSD frame insets for foreign Wayland surfaces!
+             (setf (engine-foreign-inset-x engine) 6
+                   (engine-foreign-inset-top engine) 31
+                   (engine-foreign-inset-bottom engine) 6
+                   (engine-window-gap engine) (float (setting-value :window-gap) 1.0f0)
+                   *ui-font-use-mono-p* (eq (setting-value :ui-font-mode) :mono))
+             (set-active-theme (setting-value :active-theme))
+             (register-setting-observer
+              :window-gap
+              (lambda (name new-val)
+                (declare (ignore name))
+                (when (eq *active-session* session)
+                  (engine-set-window-gap engine new-val)
+                  (%mark-all-native-dirty session))))
+             (register-setting-observer
+              :default-layout
+              (lambda (name new-val)
+                (declare (ignore name))
+                (when (eq *active-session* session)
+                  (engine-set-layout-mode engine new-val)
+                  (%mark-all-native-dirty session))))
+             (register-setting-observer
+              :active-theme
+              (lambda (name new-val)
+                (declare (ignore name))
+                (when (eq *active-session* session)
+                  (let ((th (set-active-theme new-val)))
+                    (setf (setting-value :backdrop-pattern :by :theme) (theme-backdrop-pattern th))
+                    (%mark-all-native-dirty session)))))
+             (register-setting-observer
+              :backdrop-pattern
+              (lambda (name new-val)
+                (declare (ignore name))
+                (when (eq *active-session* session)
+                  (setf (theme-backdrop-pattern (active-theme)) new-val)
+                  (%mark-all-native-dirty session))))
+             (register-setting-observer
+              :chrome-mode
+              (lambda (name new-val)
+                (declare (ignore name new-val))
+                (when (eq *active-session* session)
+                  (%sync-chrome-mode session))))
+             (register-setting-observer
+              :ui-font-mode
+              (lambda (name new-val)
+                (declare (ignore name))
+                (when (eq *active-session* session)
+                  (setf *ui-font-use-mono-p* (eq new-val :mono))
+                  (%mark-all-native-dirty session))))
+             (register-setting-observer
+              :xkb-options
+              (lambda (name new-val)
+                (declare (ignore name))
+                (when (eq *active-session* session)
+                  (backend-set-xkb-options backend (or new-val "")))))
+             (setf *fault-observer*
+                   (lambda (hook cond)
+                     (declare (ignore hook cond))
+                     (%mark-all-native-dirty session)))
+             (setf (engine-input-callback engine)
+                   (lambda (kind a b c d &optional (e 0))
+                     (%handle-session-input session kind a b c d e)))
+             (backend-set-emergency-chord backend #x05 111)
+             (backend-start backend)
+             (let ((xkb-opt (setting-value :xkb-options)))
+               (when (and (stringp xkb-opt) (> (length xkb-opt) 0))
+                 (backend-set-xkb-options backend xkb-opt)))
+             (setf (session-display-name session) (backend-display-name backend)
+                   (session-front-panel session) (make-front-panel-state :display-name (session-display-name session)))
+             (backend-wait-events backend 500)
+             (engine-tick engine)
+             ;; On bare DRM/KMS, allow brief output discovery retries before giving up cleanly.
+             (loop repeat 10
+                   while (or (<= (engine-output-width engine) 0)
+                             (<= (engine-output-height engine) 0))
+                   do (backend-wait-events backend 150)
+                      (engine-tick engine))
+             (when (or (<= (engine-output-width engine) 0)
+                       (<= (engine-output-height engine) 0))
+               (error "No active Wayland/DRM output initialized (~Dx~D). If launching from kmscon, use kmscon-launch-gui."
+                      (engine-output-width engine) (engine-output-height engine)))
 
-    ;; Allocate optional slim 24px Motif top strip (hidden by default in pure :FRONT-PANEL mode!)
-    (%resize-top-bar session (engine-output-width engine))
-    ;; Initialize procedural BGRA backdrop & bottom CDE Front Panel before first window layout!
-    (%sync-backdrop session :force t)
-    (%sync-front-panel session :force t)
-    (%sync-chrome-mode session)
+             ;; Allocate optional slim 24px Motif top strip (hidden by default in pure :FRONT-PANEL mode!)
+             (%resize-top-bar session (engine-output-width engine))
+             ;; Initialize procedural BGRA backdrop & bottom CDE Front Panel before first window layout!
+             (%sync-backdrop session :force t)
+             (%sync-front-panel session :force t)
+             (%sync-chrome-mode session)
 
-    (engine-set-layout-mode engine initial-layout)
+             (engine-set-layout-mode engine initial-layout)
 
-    ;; Launch tileable Native Lisp Windows via DEFINE-APPLICATION!
-    ;; All inter-app communication flows through typed DEFINE-COMMAND calls — zero ad-hoc callbacks.
-    (when launch-listener-p
-      (let ((lwin (launch-application 'presentation-listener engine :activity :dev)))
-        (setf (session-listener-win session) lwin)
-        (push lwin (session-native-windows session))))
+             ;; Launch tileable Native Lisp Windows via DEFINE-APPLICATION!
+             ;; All inter-app communication flows through typed DEFINE-COMMAND calls — zero ad-hoc callbacks.
+             (when launch-listener-p
+               (let ((lwin (launch-application 'presentation-listener engine :activity :dev)))
+                 (setf (session-listener-win session) lwin)
+                 (push lwin (session-native-windows session))))
 
-    (when launch-inspector-p
-      (let ((iwin (launch-application 'object-inspector engine :activity :dev)))
-        (setf (session-inspector-win session) iwin)
-        (push iwin (session-native-windows session))))
+             (when launch-inspector-p
+               (let ((iwin (launch-application 'object-inspector engine :activity :dev)))
+                 (setf (session-inspector-win session) iwin)
+                 (push iwin (session-native-windows session))))
 
-    (when launch-docs-p
-      (let ((dwin (launch-application 'document-examiner engine :activity :dev)))
-        (push dwin (session-native-windows session))))
+             (when launch-docs-p
+               (let ((dwin (launch-application 'document-examiner engine :activity :dev)))
+                 (push dwin (session-native-windows session))))
 
-    (session-sync-workspace session :force t)
-    (engine-tick engine)
-    session))
+             (session-sync-workspace session :force t)
+             (engine-tick engine)
+             (setf completed-p t)
+             session)
+        (unless completed-p
+          (ignore-errors (destroy-desktop-session session)))))))
 
 (defun destroy-desktop-session (session)
   (when session
@@ -2186,8 +2204,11 @@ wait for HAL events, and commit to Tier 0 ONLY when scene or native pane state a
              (format t "  Live REPL (~A): 127.0.0.1:~D~%" repl-kind repl-port)
              (format t "  Keys: Super+Space/r (dmenu launcher), Super+p (palette), Super+Return (term), Super+e (editor), Super+t (shell), Super+l (listener), Super+i (inspector), Super+, (settings), Super+Shift+Space (float), Super+f (fullscreen), Super+Esc / Super+Shift+e (quit)~%~%")
              (finish-output)
-             (loop while (session-running-p session) do
-               (session-step session :timeout-ms 16))))
+             (handler-case
+                 (loop while (session-running-p session) do
+                   (session-step session :timeout-ms 16))
+               (sb-sys:interactive-interrupt ()
+                 (setf (session-running-p session) nil)))))
       (destroy-desktop-session session))))
 
 (defun %export-dbus-wayland-env (display-name &optional xdisplay-name)
@@ -2234,6 +2255,9 @@ Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for saf
              (finish-output)
              (when spawn-terminal-p
                (%spawn-terminal session))
-             (loop while (session-running-p session) do
-               (session-step session :timeout-ms 16))))
+             (handler-case
+                 (loop while (session-running-p session) do
+                   (session-step session :timeout-ms 16))
+               (sb-sys:interactive-interrupt ()
+                 (setf (session-running-p session) nil)))))
       (destroy-desktop-session session))))

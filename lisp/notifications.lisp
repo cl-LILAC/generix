@@ -137,8 +137,11 @@ GLib.MainLoop().run()
   "Start optional org.freedesktop.Notifications D-Bus bridge if unclaimed on SessionBus."
   (when (null *dbus-bridge-proc*)
     (ignore-errors
-      (let ((p (sb-ext:run-program "/usr/bin/python3" (list "-c" *dbus-bridge-py*)
-                                   :wait nil :output :stream :error nil)))
+      ;; Prefer system /usr/bin/python3 when present so distro dbus/gi bindings are found
+      ;; even if a user-space Python (Homebrew, pyenv, venv) shadows python3 on $PATH.
+      (let* ((py (if (probe-file "/usr/bin/python3") "/usr/bin/python3" "python3"))
+             (p (sb-ext:run-program py (list "-c" *dbus-bridge-py*)
+                                    :search t :wait nil :output :stream :error nil)))
         (when p
           (setf *dbus-bridge-proc* p
                 *dbus-bridge-stream* (sb-ext:process-output p))))))

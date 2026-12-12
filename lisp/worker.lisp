@@ -135,8 +135,12 @@ inside the worker so package-aware sandbox compilation validates against real sy
     (sb-bsd-sockets:socket-bind srv sock-path)
     (sb-bsd-sockets:socket-listen srv 1)
     (setf (sb-bsd-sockets:non-blocking-mode srv) t)
-    (let* ((proc (sb-ext:run-program
-                  "/usr/bin/sbcl"
+    (let* ((sbcl-bin (or (and (boundp 'sb-ext:*runtime-pathname*)
+                              sb-ext:*runtime-pathname*
+                              (namestring sb-ext:*runtime-pathname*))
+                         "sbcl"))
+           (proc (sb-ext:run-program
+                  sbcl-bin
                   (list "--dynamic-space-size" (princ-to-string resolved-mem)
                         "--noinform" "--non-interactive"
                         "--eval" "(require :sb-bsd-sockets)"
@@ -144,7 +148,7 @@ inside the worker so package-aware sandbox compilation validates against real sy
                         "--eval" *worker-bootstrap-code*
                         "--end-toplevel-options"
                         "--worker-args" sock-path (or resolved-asd "") resolved-sys)
-                  :wait nil :output nil :error nil))
+                  :search t :wait nil :output nil :error nil))
            (client (let ((deadline (+ (get-internal-real-time)
                                       (* timeout-sec internal-time-units-per-second))))
                      (loop while (< (get-internal-real-time) deadline) do
