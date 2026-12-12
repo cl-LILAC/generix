@@ -2,7 +2,8 @@
 (require :asdf)
 (asdf:load-asd (truename "generix.asd"))
 (asdf:load-system :generix)
-(load "lisp/backend-fb.lisp")
+(unless (find-package :generix.fb-backend)
+  (load "lisp/backend-fb.lisp"))
 
 (defpackage #:generix.fb-tests
   (:use #:cl #:generix.hal #:generix.fb-backend #:generix.tier1 #:generix.protocol

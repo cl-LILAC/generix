@@ -10,6 +10,7 @@
      (:file "protocol")
      (:file "isolation")
      (:file "hal-abi")
+     (:file "backend-fb")
      (:file "tier1")
      (:file "worker")
      (:file "canvas")

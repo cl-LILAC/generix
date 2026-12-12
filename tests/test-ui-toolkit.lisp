@@ -399,6 +399,7 @@ ENDFONT" out)
         (let ((old-layout (ui-layout-count root)) (sash (ui-sash-position split)) (offset (ui-scroll-y scroll)))
           (eval '(defclass reload-chip (ui-presentation-chip) ((version :initform 2 :reader chip-version))))
           (check "reload-generix succeeds" (invoke-command 'reload-generix nil))
+          (sb-ext:gc :full t)
           (pump)
           (check "reload repairs existing instances and transient state"
             (and (= 2 (funcall 'chip-version chip)) (eq chip (ui-focused-node root))
