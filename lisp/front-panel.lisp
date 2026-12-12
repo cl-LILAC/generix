@@ -73,7 +73,9 @@ instrument named AFTER, or the last bay; redefinition keeps its bay."
 ;;; ---------------------------------------------------------------------------
 
 (defclass front-panel-state ()
-  ((open-drawer       :initarg :open-drawer       :initform nil :accessor front-panel-open-drawer)
+  ((activity-page :initform 0 :accessor activity-page)
+   (last-active :initform nil :accessor last-active)
+   (open-drawer       :initarg :open-drawer       :initform nil :accessor front-panel-open-drawer)
    (drawer-anchor-x   :initarg :drawer-anchor-x   :initform 0   :accessor front-panel-drawer-anchor-x)
    (hit-boxes         :initarg :hit-boxes         :initform nil :accessor front-panel-hit-boxes)
    (subpanel-hit-boxes :initarg :subpanel-hit-boxes :initform nil :accessor front-panel-subpanel-hit-boxes)
@@ -615,13 +617,28 @@ integrated Genera Mouse-Documentation Strip into CANVAS."
       ;; Center 2x2 Physical Activity Rocker Switch Bay
       (let* ((bay-w 176)
              (bay-h (- main-h 10))
-             (acts (let ((a (engine-activities engine)))
-                     (subseq (append a '(:dev :web :kernel :docs)) 0 4)))
-             (sw-w (truncate (- bay-w 14) 2))
+             (activities (engine-activities engine))
+             (pages (ceiling (length activities) 4))
+             (page (if (eq cur-act (last-active fp))
+                       (min (activity-page fp) (1- pages))
+                       (floor (position cur-act activities) 4)))
+             (acts (nthcdr (* 4 page) activities))
+             (sw-w (truncate (- bay-w 14 (if (> pages 1) 22 0)) 2))
              (sw-h (truncate (- bay-h 12) 2)))
         (canvas-fill-bevel-rect canvas x 5 bay-w bay-h
                                 (bevel-ramp-sel cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
                                 :bevel 2 :sunken-p t)
+        (setf (activity-page fp) page (last-active fp) cur-act)
+        (when (> pages 1)
+          (let ((px (+ x bay-w -24)))
+            (canvas-fill-bevel-rect canvas px 9 19 (- bay-h 8)
+                                    (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr))
+            (canvas-draw-text canvas ">" (+ px 5) (truncate main-h 2) (bevel-ramp-fg cr))
+            (rec px 9 19 (- bay-h 8) 'activity-pages 'presentation-object "Next activity page"
+                 (lambda (hud engine)
+                   (declare (ignore hud engine))
+                   (setf (activity-page fp) (mod (1+ page) pages)
+                         (front-panel-dirty-p fp) t)))))
         (loop for act in acts
               for idx from 0 below 4 do
                 (let* ((col (mod idx 2))
@@ -635,10 +652,11 @@ integrated Genera Mouse-Documentation Strip into CANVAS."
                   (canvas-fill-bevel-rect canvas sx sy sw-w sw-h
                                           (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r)
                                           :bevel 2 :sunken-p active-p)
-                  (canvas-draw-text canvas lbl
+                  (with-canvas-clip (canvas (+ sx 2) sy (- sw-w 4) sw-h)
+                    (canvas-draw-text canvas lbl
                                     (+ sx (max 4 (truncate (- sw-w (measure-text lbl :font :mono-small)) 2)))
                                     (+ sy (max 3 (truncate (- sw-h 12) 2)))
-                                    (bevel-ramp-fg r) :font :mono-small)
+                                    (bevel-ramp-fg r) :font :mono-small))
                   (let ((target-act act))
                     (rec sx sy sw-w sw-h target-act 'desktop-activity lbl
                          (lambda (hh e)

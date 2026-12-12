@@ -58,7 +58,6 @@
    (palette-win        :initarg :palette-win        :initform nil :accessor session-palette-win)
    (launcher-win       :initarg :launcher-win       :initform nil :accessor session-launcher-win)
    (settings-win       :initarg :settings-win       :initform nil :accessor session-settings-win)
-   (prev-layout-mode   :initarg :prev-layout-mode   :initform :master-stack :accessor session-prev-layout-mode)
    ;; Floating window interactive drag/resize state
    (drag-mode          :initform nil :accessor %session-drag-mode)
    (drag-surface-id    :initform +hal-handle-null+ :accessor %session-drag-surface-id)
@@ -96,6 +95,8 @@
    (running-p          :initarg :running-p          :initform nil :accessor session-running-p)
    (repl-thread        :initarg :repl-thread        :initform nil :accessor session-repl-thread)
    (repl-socket        :initarg :repl-socket        :initform nil :accessor session-repl-socket)
+   (last-activities :initform nil :accessor session-last-activities)
+   (last-activity :initform nil :accessor session-last-activity)
    (last-surface-count :initarg :last-surface-count :initform -1  :accessor session-last-surface-count)
    (fault-count        :initform 0   :accessor session-fault-count)
    (last-fault         :initform nil :accessor session-last-fault))
@@ -173,16 +174,19 @@
         (%change-hover-window session nil))))
   (validate-input-owners session))
 
-(defmethod generix.ui::host-presentation-action ((session desktop-session) node action)
-  (let* ((*active-session* session) (object (generix.ui:ui-object node)))
-    (case action
-      (:inspect (let ((win (invoke-command 'open-inspector nil)))
-             (when win (%session-inspect session object (generix.ui:ui-ptype node)))))
+(defun %presentation-action (session object type label action)
+  (let ((*active-session* session))
+    (ecase action
+      (:inspect (when (invoke-command 'open-inspector nil)
+                  (%session-inspect session object type)))
       (:splice (let ((win (invoke-command 'open-listener nil)))
-             (when win
-               (listener-app-splice-object (native-window-app win) object
-                                           (nth-value 0 (generix.ui:ui-mouse-doc node)))
-               (setf (native-window-dirty-p win) t)))))))
+                 (when win
+                   (listener-app-splice-object (native-window-app win) object label)
+                   (setf (native-window-dirty-p win) t)))))))
+
+(defmethod generix.ui::host-presentation-action ((session desktop-session) node action)
+  (%presentation-action session (generix.ui:ui-object node) (generix.ui:ui-ptype node)
+                        (nth-value 0 (generix.ui:ui-mouse-doc node)) action))
 
 (defun %sync-focus-to-backend (session)
   (let* ((eng (session-engine session))
@@ -383,26 +387,14 @@
     (let* ((eng (session-engine *active-session*))
            (hud (session-hud *active-session*))
            (cur (engine-layout-mode eng))
+           (activity (engine-find-activity eng (engine-active-activity eng)))
+           (toggle (case mode (:toggle-monocle :monocle) (:toggle-tabbed :tabbed)
+                              (:toggle-floating-layout :floating)))
            (next (cond
-                   ((member mode '(:tiled :master-stack :tabbed :monocle :floating)) mode)
-                   ((eq mode :toggle-monocle)
-                    (if (eq cur :monocle)
-                        (session-prev-layout-mode *active-session*)
-                        (progn
-                          (setf (session-prev-layout-mode *active-session*) cur)
-                          :monocle)))
-                   ((eq mode :toggle-tabbed)
-                    (if (eq cur :tabbed)
-                        (session-prev-layout-mode *active-session*)
-                        (progn
-                          (setf (session-prev-layout-mode *active-session*) cur)
-                          :tabbed)))
-                   ((eq mode :toggle-floating-layout)
-                    (if (eq cur :floating)
-                        (session-prev-layout-mode *active-session*)
-                        (progn
-                          (setf (session-prev-layout-mode *active-session*) cur)
-                          :floating)))
+                   ((typep mode 'generix.tier1::activity-layout-mode) mode)
+                   (toggle (if (eq cur toggle) (generix.tier1::activity-previous-layout activity)
+                               (progn (setf (generix.tier1::activity-previous-layout activity) cur)
+                                      toggle)))
                    ((eq cur :tiled) :master-stack)
                    ((eq cur :master-stack) :tabbed)
                    ((eq cur :tabbed) :monocle)
@@ -415,11 +407,104 @@
       (%mark-all-native-dirty *active-session*)
       next)))
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(activity-descriptor activity-name activity-layout list-activities create-activity rename-activity delete-activity
+            define-window-rule list-window-rules remove-window-rule match-window-rules
+            save-workspace-session restore-workspace-session)))
+
+(defun list-activities (&key (session *active-session*))
+  "Return this session's descriptors in Front Panel order."
+  (let ((engine (session-engine session)))
+    (loop for key in (engine-activities engine) collect (engine-find-activity engine key))))
+
+(defun create-activity (name &key (session *active-session*) (layout (engine-layout-mode (session-engine session))))
+  "Append a keyword-named workspace and return its live descriptor."
+  (prog1 (engine-create-activity (session-engine session) name :layout layout)
+    (%mark-all-native-dirty session)))
+
+(defun rename-activity (activity new-name &key (session *active-session*))
+  "Rename a workspace in place. Listener splices continue to denote the same object."
+  (prog1 (engine-rename-activity (session-engine session) activity new-name)
+    (%mark-all-native-dirty session)))
+
+(defun delete-activity (activity &key (session *active-session*))
+  "Move the residents of ACTIVITY to the permanent :DEV workspace."
+  (prog1 (engine-delete-activity (session-engine session) activity)
+    (%sync-focus-to-backend session)
+    (%mark-all-native-dirty session)))
+
+(defmethod generix.apps::render-inspection ((activity activity-descriptor) (body generix.apps::item-list))
+  (generix.apps::show-rows body (list (format nil "Activity   ~S" (activity-name activity))
+                                      (format nil "Preferred layout   ~S" (activity-layout activity)))))
+
+(defvar *window-rules* nil "Ordered (name . property-list) definitions, retained across a live reload.")
+
+(defun register-window-rule (name &rest options &key app-id title activity
+                                  (floating-p nil float-given) snap (fullscreen nil fullscreen-given))
+  (check-type name symbol)
+  (unless (or app-id title) (error "Rule ~S needs :APP-ID or :TITLE." name))
+  (dolist (pattern (remove nil (list app-id title)))
+    (unless (and (stringp pattern) (plusp (length pattern))) (error "Invalid pattern ~S" pattern)))
+  (when activity (check-type activity keyword))
+  (when snap (check-type snap (member :left :right :top-left :top-right :bottom-left :bottom-right :maximize)))
+  (when float-given (check-type floating-p boolean))
+  (when fullscreen-given (check-type fullscreen boolean))
+  (unless (or activity snap float-given fullscreen-given) (error "Rule ~S has no action." name))
+  (let ((existing (assoc name *window-rules*)))
+    (if existing (setf (cdr existing) options)
+        (setf *window-rules* (append *window-rules* (list (cons name options))))))
+  name)
+
+(defmacro define-window-rule (name &rest options)
+  "Define or replace NAME in place. Both optional substring filters must match.
+Matching rules run in definition order. :ACTIVITY creates a missing target.
+:SNAP floats the window. A later rule can override an earlier action."
+  `(register-window-rule ',name ,@options))
+
+(defun list-window-rules ()
+  "Return copies of the named rule definitions in application order."
+  (copy-tree *window-rules*))
+
+(defun remove-window-rule (name)
+  (when (assoc name *window-rules*)
+    (setf *window-rules* (remove name *window-rules* :key #'car))
+    t))
+
+(defun match-window-rules (app-id title)
+  "Return matching definitions in application order."
+  (loop for rule in *window-rules* for options = (cdr rule)
+        for id = (getf options :app-id) for caption = (getf options :title)
+        when (and (or (null id) (search id app-id :test #'char-equal))
+                  (or (null caption) (search caption title :test #'char-equal)))
+          collect rule))
+
+(defun apply-mapped-window-rules (engine entry)
+  (let ((sid (surface-entry-id entry)))
+    (dolist (rule (match-window-rules (surface-entry-app-id entry) (surface-entry-title entry)))
+      (let ((options (cdr rule)))
+        (when (getf options :activity)
+          (engine-move-surface-to-activity engine sid (getf options :activity)))
+        (unless (eq :absent (getf options :floating-p :absent))
+          (engine-set-floating engine sid (getf options :floating-p)))
+        (when (getf options :snap)
+          (engine-snap-window engine sid (getf options :snap) :force-maximize-p t))
+        (when (and (not (eq :absent (getf options :fullscreen :absent)))
+                   (or (getf options :fullscreen) (= sid (engine-fullscreen-surface-id engine))))
+          (engine-set-fullscreen engine sid (getf options :fullscreen)))))))
+
+(setf *window-mapped-hook* 'apply-mapped-window-rules)
+
+(defun shortcut-activity (engine designator)
+  ;; Numeric WM bindings follow rocker order through rename and deletion.
+  (if (typep designator '(integer 1 4)) (nth (1- designator) (engine-activities engine)) designator))
+
 (define-command switch-activity ((activity desktop-activity))
     (:keybinding "Super-1..4")
   "Switch the active Genera Activity / workspace."
   (when *active-session*
     (let ((eng (session-engine *active-session*)))
+      (setf activity (shortcut-activity eng activity))
+      (unless activity (return-from switch-activity nil))
       (engine-set-activity eng activity)
       (%sync-focus-to-backend *active-session*)
       (%mark-all-native-dirty *active-session*)
@@ -437,8 +522,10 @@
 
 (define-command move-focused-to-activity ((activity desktop-activity))
     (:keybinding "Super-Shift-1..4")
-  "Send the currently focused window to target Genera Activity (:DEV, :WEB, :KERNEL, :DOCS)."
-  (when (and *active-session* (keywordp activity))
+  "Send the currently focused window to target Genera Activity or numbered rocker."
+  (when *active-session*
+    (setf activity (shortcut-activity (session-engine *active-session*) activity))
+    (unless activity (return-from move-focused-to-activity nil))
     (let* ((eng (session-engine *active-session*))
            (fid (engine-focused-surface-id eng))
            (win (or (find fid (engine-list-active-surfaces eng) :key #'surface-entry-id)
@@ -733,7 +820,7 @@
       (when (native-window-live-p pw)
         (invoke-command 'close-window (window-entry pw))
         (return-from open-palette nil))
-      (setf pw (launch-application 'command-palette eng)
+      (setf pw (let ((*window-mapped-hook* nil)) (launch-application 'command-palette eng))
             (session-palette-win session) pw)
       (push pw (session-native-windows session))
       (let* ((entry (window-entry pw))
@@ -745,8 +832,11 @@
              (fy (max 52 (truncate (- out-h fh) 4)))
              (eapp (and (native-window-live-p (session-editor-win session))
                         (native-window-app (session-editor-win session)))))
-        (setf (surface-entry-activity entry) (engine-active-activity eng))
         (engine-set-floating eng (surface-entry-id entry) t :x fx :y fy :width fw :height fh)
+        ;; Modal placement is a launch default. Apply map policy once, after it.
+        (when *window-mapped-hook* (funcall *window-mapped-hook* eng entry))
+        (unless (eq (surface-entry-activity entry) (engine-active-activity eng))
+          (engine-set-activity eng (surface-entry-activity entry)))
         (engine-raise-window eng (surface-entry-id entry))
         (palette-refresh-candidates (native-window-app pw) eng eapp)
         (setf (engine-focused-surface-id eng) (surface-entry-id entry))
@@ -770,7 +860,7 @@
       (when (native-window-live-p lw)
         (invoke-command 'close-window (window-entry lw))
         (return-from open-launcher nil))
-      (setf lw (launch-application 'run-launcher eng)
+      (setf lw (let ((*window-mapped-hook* nil)) (launch-application 'run-launcher eng))
             (session-launcher-win session) lw)
       (push lw (session-native-windows session))
       (let* ((entry (window-entry lw))
@@ -780,8 +870,11 @@
              (fh (min 340 (max 240 (truncate (* out-h 46) 100))))
              (fx (max 16 (truncate (- out-w fw) 2)))
              (fy (max 36 (truncate (- out-h fh) 6))))
-        (setf (surface-entry-activity entry) (engine-active-activity eng))
         (engine-set-floating eng (surface-entry-id entry) t :x fx :y fy :width fw :height fh)
+        ;; Modal placement is a launch default. Apply map policy once, after it.
+        (when *window-mapped-hook* (funcall *window-mapped-hook* eng entry))
+        (unless (eq (surface-entry-activity entry) (engine-active-activity eng))
+          (engine-set-activity eng (surface-entry-activity entry)))
         (engine-raise-window eng (surface-entry-id entry))
         (launcher-refresh-candidates (native-window-app lw) eng)
         (setf (engine-focused-surface-id eng) (surface-entry-id entry))
@@ -1058,19 +1151,19 @@ presentation pills into scrollback."
     (#x00 #x1008FF13 volume-up nil)
     (#x00 #x1008FF11 volume-down nil)
     (#x00 #x1008FF12 volume-mute nil)
-    (#x40 #x31   switch-activity :dev)
-    (#x40 #x32   switch-activity :web)
-    (#x40 #x33   switch-activity :kernel)
-    (#x40 #x34   switch-activity :docs)
-    ;; Send focused window to Activity (:dev/:web/:kernel/:docs) — both US shifted symbols & raw digits
-    (#x41 #x21   move-focused-to-activity :dev)
-    (#x41 #x31   move-focused-to-activity :dev)
-    (#x41 #x40   move-focused-to-activity :web)
-    (#x41 #x32   move-focused-to-activity :web)
-    (#x41 #x23   move-focused-to-activity :kernel)
-    (#x41 #x33   move-focused-to-activity :kernel)
-    (#x41 #x24   move-focused-to-activity :docs)
-    (#x41 #x34   move-focused-to-activity :docs)
+    (#x40 #x31   switch-activity 1)
+    (#x40 #x32   switch-activity 2)
+    (#x40 #x33   switch-activity 3)
+    (#x40 #x34   switch-activity 4)
+    ;; Send focused window to a numbered activity — both US shifted symbols & raw digits
+    (#x41 #x21   move-focused-to-activity 1)
+    (#x41 #x31   move-focused-to-activity 1)
+    (#x41 #x40   move-focused-to-activity 2)
+    (#x41 #x32   move-focused-to-activity 2)
+    (#x41 #x23   move-focused-to-activity 3)
+    (#x41 #x33   move-focused-to-activity 3)
+    (#x41 #x24   move-focused-to-activity 4)
+    (#x41 #x34   move-focused-to-activity 4)
     (#x40 #x64   launch-docs-window nil)
     (#x40 #x65   open-workbench nil)
     (#x40 #x61   open-side2-mission-control nil)
@@ -1457,9 +1550,9 @@ and any open pop-up subpanel drawer."
                ((and (consp obj) (eq (first obj) :drawer))
                 (front-panel-set-mouse-doc fp (format nil "#<SUBPANEL ~S>" (second obj))
                                            "Toggle Pop-Up Drawer" "Inspect Front Panel" "Close Drawers" obj))
-               ((keywordp obj)
+               ((eq (presentation-box-ptype fp-box) 'desktop-activity)
                 (front-panel-set-mouse-doc fp (format nil "#<ACTIVITY ~S>" obj)
-                                           (format nil "Switch to ~S" obj) "Move Focused Here" "Inspect Activity" obj))
+                                           (format nil "Switch to ~S" obj) "Splice Activity" "Inspect Activity" (engine-find-activity eng obj)))
                (t
                 (multiple-value-bind (ol l m r) (describe-pointer-actions obj)
                   (front-panel-set-mouse-doc fp ol l m r obj))))))
@@ -1743,6 +1836,11 @@ and any open pop-up subpanel drawer."
                             (surf (if (and (consp obj) (eq (car obj) :tab-close)) (cdr obj) obj)))
                        (when (typep surf 'surface-entry)
                          (invoke-command (if (= c 274) 'toggle-floating 'inspect-anything) surf))))
+                    ((and overlay (eq (presentation-box-ptype overlay) 'desktop-activity))
+                     (let ((activity (engine-find-activity eng (presentation-box-object overlay))))
+                       (when activity
+                         (%presentation-action session activity 'desktop-activity (presentation-box-label overlay)
+                                               (if (= c 274) :splice :inspect)))))
                     ((or overlay (hud-probe-mode-p hud)) nil)
                     (t (let ((surf (engine-surface-at-point eng a b)))
                          (when (and surf (eq (surface-entry-kind surf) :native))
@@ -2018,11 +2116,15 @@ unified foreign Wayland SSD frames, and native Lisp windows."
          (changed nil)
          (active-n (loop for i below (engine-surface-count eng) count (surface-entry-active-p (engine-surface-at eng i))))
          (tgen (theme-generation)))
-    (when (or (/= active-n (session-last-surface-count session))
+    (when (or (not (eq (engine-activities eng) (session-last-activities session)))
+              (not (eq (engine-active-activity eng) (session-last-activity session)))
+              (/= active-n (session-last-surface-count session))
               (/= tgen (%session-last-theme-gen session))
               (workspace-focus-changed-p eng (%session-last-focused-id session) (%session-last-hl-id session)))
       (unless (= tgen (%session-last-theme-gen session)) (invalidate-ui-layouts session))
-      (setf (session-last-surface-count session) active-n
+      (setf (session-last-activities session) (engine-activities eng)
+            (session-last-activity session) (engine-active-activity eng)
+            (session-last-surface-count session) active-n
             (%session-last-theme-gen session) tgen
             (%session-last-focused-id session) (engine-focused-surface-id eng)
             (%session-last-hl-id session) (engine-highlighted-surface-id eng))
@@ -2290,6 +2392,165 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
              session)
         (unless completed-p
           (ignore-errors (destroy-desktop-session session)))))))
+
+;;; Workspace snapshots store descriptive data only. Reopening through the desktop
+;;; commands installs the same callbacks, session references and cleanup as a user launch.
+(defparameter *workspace-applications*
+  '((:listener presentation-listener-app listener-win open-listener)
+    (:inspector object-inspector-app inspector-win open-inspector)
+    (:settings wm-settings-app settings-win open-settings)
+    (:editor lisp-editor-app editor-win open-editor)
+    (:shell lisp-shell-app shell-win open-shell)
+    (:workbench generix.workbench:workbench-app workbench-win open-workbench)
+    (:mission-control generix.side2-ui:mission-control-app side2-win open-side2-mission-control)
+    (:documents document-examiner-app nil launch-docs-window)))
+
+(defun workspace-session-path ()
+  (merge-pathnames ".local/state/generix/session.sexp" (user-homedir-pathname)))
+
+(defun window-application-spec (win)
+  (find-if (lambda (spec) (typep (native-window-app win) (second spec))) *workspace-applications*))
+
+(defun file-buffer-state (buffers selected)
+  (flet ((file (buf) (when (and buf (buffer-pathname buf))
+                       (namestring (uiop:ensure-absolute-pathname (buffer-pathname buf) *default-pathname-defaults*)))))
+    (list :files (loop for buf in (reverse buffers) for path = (file buf) when path collect path)
+          :selected (file selected))))
+
+(defun workspace-window-record (win spec)
+  (let ((app (native-window-app win)) (entry (window-entry win)))
+    (list* (first spec) :activity (window-activity win)
+           :geometry (when (surface-entry-floating-p entry)
+                       (list (surface-entry-float-x entry) (surface-entry-float-y entry)
+                             (surface-entry-float-width entry) (surface-entry-float-height entry)))
+           (typecase app
+             (lisp-editor-app (file-buffer-state (editor-buffers app) (editor-current-buffer app)))
+             (generix.workbench:workbench-app
+              (file-buffer-state (generix.workbench::documents app)
+                                 (generix.workbench:code-buffer (generix.workbench:workbench-code app))))
+             (lisp-shell-app (list :cwd (shell-app-cwd app)))))))
+
+(defun workspace-native-windows (engine)
+  ;; The surface table also includes peers created directly with LAUNCH-APPLICATION.
+  (loop for entry in (engine-list-all-active-surfaces engine)
+        for win = (surface-entry-peer entry)
+        when (and (native-window-live-p win) (window-application-spec win)) collect win))
+
+(defun save-workspace-session (&key (session *active-session*) (path (workspace-session-path)))
+  "Atomically save workspace membership, layout, file-backed buffers and shell directories."
+  (let* ((target (uiop:ensure-absolute-pathname path *default-pathname-defaults*))
+         (snapshot (list :version 1
+                         :activities (loop for a in (list-activities :session session)
+                                           collect (list (activity-name a) (activity-layout a)))
+                         :active (engine-active-activity (session-engine session))
+                         :windows (loop for win in (workspace-native-windows (session-engine session))
+                                        collect (workspace-window-record win (window-application-spec win))))))
+    (ensure-directories-exist target)
+    (uiop:with-temporary-file (:stream out :pathname tmp :directory (uiop:pathname-directory-pathname target)
+                               :direction :output :prefix ".workspace-")
+      (with-standard-io-syntax
+        (write snapshot :stream out :readably nil :pretty t :escape t)
+        (terpri out))
+      (close out)
+      (uiop:rename-file-overwriting-target tmp target))
+    target))
+
+(defun valid-workspace-record-p (record activities)
+  (destructuring-bind (kind &key activity geometry files selected cwd) record
+    (and (assoc kind *workspace-applications*) (assoc activity activities)
+         (or (null geometry)
+             (destructuring-bind (x y w h) geometry
+               (and (typep x 'fixnum) (typep y 'fixnum)
+                    (typep w '(integer 1 #xffffffff)) (typep h '(integer 1 #xffffffff)))))
+         (if (eq kind :shell) (stringp cwd) (null cwd))
+         (if (member kind '(:workbench :editor))
+             (and (listp files) (every #'stringp files)
+                  (or (null selected) (member selected files :test #'equal)))
+             (not (or files selected))))))
+
+(defun read-workspace-snapshot (path)
+  (with-open-file (in path :external-format :utf-8)
+    (with-standard-io-syntax
+      (let ((*read-eval* nil) (*readtable* (copy-readtable nil)) (eof (gensym)))
+        ;; The wire format needs only lists, keywords, strings and integers.
+        (set-macro-character #\# (lambda (stream char) (declare (ignore stream char))
+                                   (error "Unexpected reader dispatch in workspace snapshot.")) t)
+        (let ((snapshot (read in t)))
+          (destructuring-bind (&key version activities active windows) snapshot
+            (unless (and (eql version 1) (eq eof (read in nil eof))
+                         (every (lambda (a)
+                                  (destructuring-bind (name layout) a
+                                    (and (keywordp name) (typep layout 'generix.tier1::activity-layout-mode))))
+                                activities)
+                         (assoc :dev activities) (assoc active activities)
+                         (= (length activities) (length (remove-duplicates activities :key #'first)))
+                         (every (lambda (record) (valid-workspace-record-p record activities)) windows))
+              (error "Invalid or unsupported workspace snapshot ~A." path)))
+          snapshot)))))
+
+(defun restore-window-content (win options)
+  (let ((app (native-window-app win))
+        (files (getf options :files))
+        (selected (getf options :selected)))
+    (typecase app
+      (lisp-editor-app
+       (let ((scratch (find nil (editor-buffers app) :key #'buffer-pathname)))
+         (dolist (path files) (editor-open-file app path))
+         (cond (selected (editor-open-file app selected))
+               (scratch (setf (editor-current-buffer app) scratch)))))
+      (generix.workbench:workbench-app
+       (let ((scratch (find nil (generix.workbench::documents app) :key #'buffer-pathname)))
+         (dolist (path files)
+           (if (uiop:file-exists-p path) (generix.workbench::open-document app path)
+               (warn "Workbench file is missing: ~A" path)))
+         (cond ((and selected (uiop:file-exists-p selected)) (generix.workbench::open-document app selected))
+               (scratch (generix.workbench::select-buffer app scratch)))))
+      (lisp-shell-app
+       (let ((cwd (getf options :cwd)))
+         (if (uiop:directory-exists-p cwd) (setf (shell-app-cwd app) cwd)
+             (warn "Shell directory is missing: ~A" cwd)))))))
+
+(defun reopen-workspace-window (session spec)
+  (let* ((slot (third spec)) (previous (and slot (slot-value session slot))))
+    ;; Multiple instances can have been opened via LAUNCH-APPLICATION.
+    (when slot (setf (slot-value session slot) nil))
+    (unwind-protect (invoke-command (fourth spec) nil)
+      (when (and slot (null (slot-value session slot))) (setf (slot-value session slot) previous)))))
+
+(defun restore-workspace-session (&key (session *active-session*) (path (workspace-session-path)))
+  "Restore a versioned workspace, reopening files from disk and replacing the set
+of managed native applications. Foreign clients stay connected. Return SESSION."
+  (destructuring-bind (&key version activities active windows) (read-workspace-snapshot path)
+    (declare (ignore version))
+    (let* ((*active-session* session) (*window-mapped-hook* nil)
+           (engine (session-engine session))
+           (existing (workspace-native-windows engine))
+           (others (- (length (engine-list-all-active-surfaces engine)) (length existing)))
+           (reusable (loop for record in windows
+                           for spec = (assoc (first record) *workspace-applications*)
+                           for win = (find spec existing :key #'window-application-spec)
+                           when win do (setf existing (remove win existing))
+                           collect win)))
+      (when (> (+ others (length windows)) generix.tier1::+max-managed-surfaces+)
+        (error "Insufficient surface slots for this workspace."))
+      (generix.tier1::restore-activity-layouts engine activities active)
+      (dolist (obsolete existing) (invoke-command 'close-window (window-entry obsolete)))
+      (loop for record in windows for previous in reusable do
+        (let* ((spec (assoc (first record) *workspace-applications*))
+               (options (rest record))
+               (win (or previous (reopen-workspace-window session spec)))
+               (sid (surface-entry-id (window-entry win)))
+               (geometry (getf options :geometry)))
+          (pushnew win (session-native-windows session))
+          (when (third spec) (setf (slot-value session (third spec)) win))
+          (engine-move-surface-to-activity engine sid (getf options :activity))
+          (if geometry
+              (destructuring-bind (x y w h) geometry
+                (engine-set-floating engine sid t :x x :y y :width w :height h))
+              (engine-set-floating engine sid nil))
+          (restore-window-content win options)))
+      (invoke-command 'switch-activity active)
+      session)))
 
 (defun destroy-desktop-session (session)
   (when session

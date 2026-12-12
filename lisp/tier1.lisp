@@ -534,17 +534,8 @@ cleanly in true painter's order."
     t))
 
 (defun floating-layout (engine fbuf-sap)
-  "Floating-tiling layout: all windows float in Z-order and can be snapped to halves/quarters/center (0 B GC)."
-  (declare (type tier1-engine engine)
-           (type sb-sys:system-area-pointer fbuf-sap)
-           (optimize (speed 3) (safety 1)))
-  (let ((off-ops (engine-fbuf-off-ops engine)))
-    (when (%emit-fullscreen-if-active engine fbuf-sap off-ops)
-      (return-from floating-layout t))
-    (%emit-backdrop engine fbuf-sap off-ops)
-    (%emit-floating-windows engine fbuf-sap off-ops)
-    (%emit-bars engine fbuf-sap off-ops)
-    t))
+  ;; Float by default. A rule can still explicitly tile a client under the floats.
+  (default-tiled-layout engine fbuf-sap))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Engine Construction, Window Registry, Activities & WM Navigation
@@ -755,7 +746,7 @@ Checks floating windows in descending Z-order first, then tiled windows."
                (inner-w (- out-w (* 2 gap)))
                (inner-h (- work-h (* 2 gap))))
           (ecase (engine-layout-mode engine)
-            (:tiled
+            ((:tiled :floating)
              (let ((tile-w (max 64 (truncate (- out-w (* gap (1+ n))) n)))
                    (tile-h (max 64 inner-h)))
                (loop for entry in tiled
@@ -783,9 +774,7 @@ Checks floating windows in descending Z-order first, then tiled windows."
              (let ((tab-y (+ work-y gap +tab-bar-height+))
                    (tab-h (max 64 (- inner-h +tab-bar-height+))))
                (dolist (entry tiled)
-                 (apply-geom entry gap tab-y (max 64 inner-w) tab-h 5))))
-            (:floating
-             nil))))
+                 (apply-geom entry gap tab-y (max 64 inner-w) tab-h 5)))))))
       ;; Floating windows preserve explicit float geometry (flags: 9 = active+floating, 13 = active+maximized+floating)
       (let* ((gap (truncate (engine-window-gap engine)))
              (max-w (max 64 (- out-w (* 2 gap))))
@@ -810,6 +799,74 @@ Checks floating windows in descending Z-order first, then tiled windows."
               (when (eq (surface-entry-kind fse) :foreign)
                 (backend-configure-surface backend fs-id out-w out-h 3)))))))))
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(activity-descriptor activity-name activity-layout engine-find-activity
+            engine-create-activity engine-rename-activity engine-delete-activity
+            *window-mapped-hook*)))
+
+(defclass activity-descriptor ()
+  ((name :initarg :name :reader activity-name)
+   (layout :initarg :layout :reader activity-layout)
+   (previous-layout :initform :master-stack :accessor activity-previous-layout))
+  (:documentation "Stable presentation identity for a workspace, including across renames."))
+
+(defmethod present-object ((activity activity-descriptor))
+  (values 'desktop-activity (format nil "~S (~A)" (activity-name activity) (activity-layout activity))))
+
+(deftype activity-layout-mode () '(member :tiled :master-stack :monocle :tabbed :floating))
+
+(defun %activity-descriptors (engine)
+  ;; EXT lets engines already alive when this file is loaded acquire the model.
+  (or (getf (engine-ext engine) :activity-descriptors)
+      (setf (getf (engine-ext engine) :activity-descriptors)
+            (loop for name in (engine-activities engine)
+                  collect (make-instance 'activity-descriptor :name name :layout (engine-layout-mode engine))))))
+
+(defun engine-find-activity (engine designator)
+  (if (typep designator 'activity-descriptor)
+      (find designator (%activity-descriptors engine))
+      (find designator (%activity-descriptors engine) :key #'activity-name)))
+
+(defun %publish-activities (engine descriptors)
+  (setf (getf (engine-ext engine) :activity-descriptors) descriptors
+        (engine-activities engine) (mapcar #'activity-name descriptors))
+  (engine-mark-dirty engine))
+
+(defun engine-create-activity (engine name &key (layout (engine-layout-mode engine)))
+  (check-type name keyword)
+  (check-type layout activity-layout-mode)
+  (when (engine-find-activity engine name) (error "Activity ~S already exists." name))
+  (let ((descriptor (make-instance 'activity-descriptor :name name :layout layout)))
+    (%publish-activities engine (append (%activity-descriptors engine) (list descriptor)))
+    descriptor))
+
+(defun %ensure-activity (engine designator)
+  (or (engine-find-activity engine designator) (engine-create-activity engine designator)))
+
+(defun %reassign-activity (engine old new)
+  (dolist (entry (engine-list-all-active-surfaces engine))
+    (when (eq old (surface-entry-activity entry)) (setf (surface-entry-activity entry) new))))
+
+(defun %mutable-activity (engine designator)
+  (let ((activity (engine-find-activity engine designator)))
+    (unless activity (error "Unknown activity ~S." designator))
+    (when (eq :dev (activity-name activity)) (error ":DEV is the permanent home activity."))
+    activity))
+
+(defun engine-rename-activity (engine designator new-name)
+  (check-type new-name keyword)
+  (let* ((activity (%mutable-activity engine designator)) (old (activity-name activity)))
+    (unless (eq old new-name)
+      (when (engine-find-activity engine new-name) (error "Activity ~S already exists." new-name))
+      (%reassign-activity engine old new-name)
+      (when (eq old (engine-active-activity engine)) (setf (engine-active-activity engine) new-name))
+      (setf (slot-value activity 'name) new-name)
+      (%publish-activities engine (%activity-descriptors engine)))
+    activity))
+
+(defvar *window-mapped-hook* nil
+  "Symbol-backed Tier 2 policy invoked once with ENGINE and a newly registered entry.")
+
 (defun engine-register-native-window (engine title &key (app-id "generix")
                                                         (activity (engine-active-activity engine))
                                                         peer)
@@ -817,13 +874,14 @@ Checks floating windows in descending Z-order first, then tiled windows."
   (let ((idx (%allocate-surface-slot engine)))
     (unless idx
       (error "Maximum managed window count (~D) reached" +max-managed-surfaces+))
-    (let* ((nid (engine-next-native-id engine))
+    (let* ((descriptor (%ensure-activity engine activity))
+           (nid (engine-next-native-id engine))
            (entry (the surface-entry (svref (engine-surfaces engine) idx))))
       (incf (engine-next-native-id engine))
       (setf (surface-entry-id entry) nid
             (surface-entry-kind entry) :native
             (surface-entry-texture-id entry) +hal-handle-null+
-            (surface-entry-activity entry) activity
+            (surface-entry-activity entry) (activity-name descriptor)
             (surface-entry-peer entry) peer
             (surface-entry-width entry) 400
             (surface-entry-height entry) 300
@@ -836,11 +894,10 @@ Checks floating windows in descending Z-order first, then tiled windows."
             (surface-entry-active-p entry) t
             (surface-entry-app-id entry) app-id
             (surface-entry-title entry) title)
-      (unless (member activity (engine-activities engine))
-        (setf (engine-activities engine) (append (engine-activities engine) (list activity))))
-      (if (eq (engine-layout-mode engine) :floating)
+      (if (eq (activity-layout descriptor) :floating)
           (%spawn-floated-entry engine nid)
           (engine-reconfigure-surfaces engine))
+      (when *window-mapped-hook* (funcall *window-mapped-hook* engine entry))
       entry)))
 
 (defun engine-unregister-window (engine sid)
@@ -885,7 +942,7 @@ Checks floating windows in descending Z-order first, then tiled windows."
                                                 (engine-foreign-inset-top engine)
                                                 (engine-foreign-inset-bottom engine)))
                                      1))))
-    (when target
+    (when (and target (eq (surface-entry-activity target) (engine-active-activity engine)))
       (setf (engine-focused-surface-id engine) sid))
     (engine-reconfigure-surfaces engine)
     (/= (engine-fullscreen-surface-id engine) +hal-handle-null+)))
@@ -916,26 +973,22 @@ Checks floating windows in descending Z-order first, then tiled windows."
            (fy (max (+ wy 8) (min (- (+ wy wh) fh 8) (+ wy (truncate (- wh fh) 2) step)))))
       (engine-set-floating engine sid t :x fx :y fy :width fw :height fh))))
 
+(defun %install-layout-hook (engine mode)
+  (let ((hook (ecase mode
+                (:tiled 'default-tiled-layout)
+                (:master-stack 'master-stack-layout)
+                (:monocle 'monocle-layout)
+                (:tabbed 'tabbed-layout)
+                (:floating 'floating-layout))))
+    (setf (engine-layout-mode engine) mode)
+    (update-guarded-hook (engine-layout-hook engine) hook)))
+
 (defun engine-set-layout-mode (engine mode)
   "Hot-swap ENGINE's active layout hook among :TILED, :MASTER-STACK, :TABBED, :MONOCLE, and :FLOATING.
 Uses symbol-backed hooks so live (DEFUN ...) redefinitions take effect immediately."
   (let ((prev (engine-layout-mode engine)))
-    (ecase mode
-      (:tiled
-       (setf (engine-layout-mode engine) :tiled)
-       (update-guarded-hook (engine-layout-hook engine) 'default-tiled-layout))
-      (:master-stack
-       (setf (engine-layout-mode engine) :master-stack)
-       (update-guarded-hook (engine-layout-hook engine) 'master-stack-layout))
-      (:monocle
-       (setf (engine-layout-mode engine) :monocle)
-       (update-guarded-hook (engine-layout-hook engine) 'monocle-layout))
-      (:tabbed
-       (setf (engine-layout-mode engine) :tabbed)
-       (update-guarded-hook (engine-layout-hook engine) 'tabbed-layout))
-      (:floating
-       (setf (engine-layout-mode engine) :floating)
-       (update-guarded-hook (engine-layout-hook engine) 'floating-layout)))
+    (%install-layout-hook engine mode)
+    (setf (slot-value (%ensure-activity engine (engine-active-activity engine)) 'layout) mode)
     (cond
       ((eq mode :floating)
        (dolist (entry (engine-list-active-surfaces engine))
@@ -957,9 +1010,11 @@ Uses symbol-backed hooks so live (DEFUN ...) redefinitions take effect immediate
 
 (defun engine-set-activity (engine activity)
   "Switch active Genera Activity / workspace and focus its first window if any."
-  (unless (member activity (engine-activities engine))
-    (setf (engine-activities engine) (append (engine-activities engine) (list activity))))
-  (setf (engine-active-activity engine) activity)
+  (let ((descriptor (%ensure-activity engine activity)))
+    (setf activity (activity-name descriptor)
+          (engine-active-activity engine) activity)
+    ;; Switching workspaces must preserve individually floated or snapped windows.
+    (%install-layout-hook engine (activity-layout descriptor)))
   (let ((wins (engine-list-active-surfaces engine)))
     (setf (engine-focused-surface-id engine)
           (if wins (surface-entry-id (first wins)) +hal-handle-null+)))
@@ -970,9 +1025,11 @@ Uses symbol-backed hooks so live (DEFUN ...) redefinitions take effect immediate
   "Move window SID to ACTIVITY and reconfigure."
   (let ((entry (%find-surface-entry engine sid)))
     (when entry
-      (unless (member activity (engine-activities engine))
-        (setf (engine-activities engine) (append (engine-activities engine) (list activity))))
+      (setf activity (activity-name (%ensure-activity engine activity)))
       (setf (surface-entry-activity entry) activity)
+      (when (and (eq :floating (activity-layout (engine-find-activity engine activity)))
+                 (not (surface-entry-floating-p entry)))
+        (%spawn-floated-entry engine sid))
       (when (and (= (engine-fullscreen-surface-id engine) sid)
                  (not (eq activity (engine-active-activity engine))))
         (setf (engine-fullscreen-surface-id engine) +hal-handle-null+))
@@ -983,6 +1040,27 @@ Uses symbol-backed hooks so live (DEFUN ...) redefinitions take effect immediate
                 (if rem (surface-entry-id (first rem)) +hal-handle-null+))))
       (engine-reconfigure-surfaces engine)
       entry)))
+
+(defun engine-delete-activity (engine designator)
+  (let* ((activity (%mutable-activity engine designator)) (name (activity-name activity)))
+    (%reassign-activity engine name :dev)
+    (%publish-activities engine (remove activity (%activity-descriptors engine)))
+    (if (eq name (engine-active-activity engine))
+        (engine-set-activity engine :dev)
+        (engine-reconfigure-surfaces engine))
+    activity))
+
+(defun restore-activity-layouts (engine layouts active)
+  ;; Retain the identity of descriptors already spliced into a live Listener.
+  (dolist (name (engine-activities engine))
+    (unless (assoc name layouts) (%reassign-activity engine name :dev)))
+  (%publish-activities engine
+    (loop for (name mode) in layouts
+          for descriptor = (or (engine-find-activity engine name)
+                               (make-instance 'activity-descriptor :name name :layout mode))
+          do (setf (slot-value descriptor 'layout) mode)
+          collect descriptor))
+  (engine-set-activity engine active))
 
 (defun %cycle-focus (engine delta)
   (let* ((wins (engine-list-active-surfaces engine))
@@ -1181,7 +1259,9 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
                                  :width (when (> w 220) (min w (truncate (* (engine-output-width engine) 75) 100)))
                                  :height (when (> h 160) (min h (truncate (* (engine-output-height engine) 75) 100)))))
           (t
-           (engine-reconfigure-surfaces engine)))))))
+           (engine-reconfigure-surfaces engine)))
+        (when *window-mapped-hook* (funcall *window-mapped-hook* engine entry))
+        entry))))
 
 (defun %handle-hal-event (engine ev-sap strings-sap)
   (declare (type tier1-engine engine)
