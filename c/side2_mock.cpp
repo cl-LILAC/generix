@@ -3,9 +3,12 @@
 // It listens on a caller-supplied Unix socket and speaks the real binary wire
 // format through side2's own shared/protocol.cpp. Tests drive it through the
 // gx_mock_* calls below. It answers the read-only requests a passive client
-// may send plus PromptAnswer, and counts everything else as unexpected.
+// may send, plus the four a user action may cause (PromptAnswer,
+// BufferResolveHunk, TerminalPaste, BufferOpen), and counts everything else as
+// unexpected. Buffers, proposals and edits follow side2d's store semantics.
 #include "shared/protocol.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstring>
@@ -49,8 +52,13 @@ struct Mock {
   std::map<uint64_t, AgentStatusUpdate> agents;
   std::map<uint64_t, PromptOpened> prompts;
   uint64_t next_prompt{}, epoch{}, seq{};
-  uint64_t counters[16]{};
-  std::string last_client_name, last_answer_key;
+  std::map<uint64_t, std::string> texts;
+  std::map<uint64_t, std::vector<ProposalCreated>> pending;
+  std::map<uint64_t, std::vector<Diagnostic>> diagnostics;
+  std::map<uint64_t, std::vector<Annotation>> notes;
+  uint64_t next_proposal{};
+  uint64_t counters[32]{};
+  std::string last_client_name, last_answer_key, last_paste;
 };
 enum Counter {
   Hellos = 0,
@@ -65,6 +73,17 @@ enum Counter {
   TerminalLists = 9,
   BufferLists = 10,
   HelloVersion = 11,
+  BufferGets = 12,
+  HighlightReads = 13,
+  ProposalLists = 14,
+  DiagnosticReads = 15,
+  AnnotationReads = 16,
+  Resolves = 17,
+  Accepts = 18,
+  Rejects = 19,
+  Pastes = 20,
+  LastPasteSession = 21,
+  BufferOpens = 22,
 };
 
 SplitNode terminal_leaf(uint64_t sid, const char *harness) {
@@ -124,6 +143,10 @@ void seed(Mock &m) {
     m.terminals.push_back({SessionId{sid}, 120, 40, true, -1, Generation{1}});
   m.buffers.push_back(
       {BufferId{1}, "/home/dev/generix/lisp/session.lisp", BufferRev{7}, false});
+  m.texts[1] = "(in-package #:generix.session)\n\n"
+               ";; Session wiring.\n"
+               "(defun session-ready-p (session)\n"
+               "  (and session t))\n";
   m.agents[1] = {SessionId{1}, AgentState::Working, "hook",
                  "Editing lisp/session.lisp", "claude", "ext-claude-1", ++m.seq};
   m.agents[2] = {SessionId{2}, AgentState::Idle, "screen", "", "codex",
@@ -147,6 +170,105 @@ void broadcast(Mock &m, const Message &msg) {
   for (auto &p : m.peers)
     if (p.ready)
       send_all(p.fd, bytes);
+}
+
+BufferSummary *find_buffer(Mock &m, uint64_t id) {
+  for (auto &b : m.buffers)
+    if (b.buffer_id.value == id)
+      return &b;
+  return nullptr;
+}
+BufferSnapshot snapshot(Mock &m, const BufferSummary &b) {
+  return {b.buffer_id, b.path, m.texts[b.buffer_id.value], b.buffer_rev, b.dirty,
+          0};
+}
+ProposalListing listing(Mock &m, uint64_t id) {
+  auto it = m.pending.find(id);
+  return {BufferId{id},
+          it == m.pending.end() ? std::vector<ProposalCreated>{} : it->second};
+}
+
+// side2d's Store::shift: an edit drops the pending hunks it overlaps and
+// moves the ones behind it.
+void shift(Mock &m, uint64_t id, uint64_t start, uint64_t end, size_t inserted) {
+  auto it = m.pending.find(id);
+  if (it == m.pending.end())
+    return;
+  for (auto &proposal : it->second)
+    std::erase_if(proposal.hunks, [&](DiffHunk &h) {
+      if (h.start_byte == start && (h.start_byte == h.end_byte || start == end))
+        return true;
+      if (h.end_byte <= start)
+        return false;
+      if (h.start_byte < end)
+        return true;
+      h.start_byte = h.start_byte - (end - start) + inserted;
+      h.end_byte = h.end_byte - (end - start) + inserted;
+      return false;
+    });
+  std::erase_if(it->second, [](const auto &p) { return p.hunks.empty(); });
+}
+
+// Applies one edit the way side2d's store does and returns its broadcast.
+BufferUpdated edit(Mock &m, BufferSummary &b, uint64_t start, uint64_t end,
+                   const std::string &replacement, bool dirty) {
+  auto &text = m.texts[b.buffer_id.value];
+  start = std::min<uint64_t>(start, text.size());
+  end = std::max(start, std::min<uint64_t>(end, text.size()));
+  text.replace(start, end - start, replacement);
+  b.buffer_rev.value++;
+  b.dirty = dirty;
+  shift(m, b.buffer_id.value, start, end, replacement.size());
+  return {b.buffer_id, b.buffer_rev, dirty, start + replacement.size(), start, end,
+          replacement};
+}
+
+// A small stand-in for side2d's syntax spans: enough Lisp to colour a diff.
+std::vector<HighlightSpan> lex(const std::string &t) {
+  std::vector<HighlightSpan> out;
+  auto word_end = [&](size_t i) {
+    while (i < t.size() && !strchr(" \t\n()\"';", t[i]))
+      i++;
+    return i;
+  };
+  for (size_t i = 0; i < t.size();) {
+    char ch = t[i];
+    if (ch == ';') {
+      size_t e = t.find('\n', i);
+      e = e == t.npos ? t.size() : e;
+      out.push_back({uint32_t(i), uint32_t(e), HighlightKind::Comment});
+      i = e;
+    } else if (ch == '"') {
+      size_t e = i + 1;
+      while (e < t.size() && t[e] != '"')
+        e += t[e] == '\\' ? 2 : 1;
+      e = std::min(t.size(), e + 1);
+      out.push_back({uint32_t(i), uint32_t(e), HighlightKind::String});
+      i = e;
+    } else if (ch == '(' && t.compare(i + 1, 3, "def") == 0) {
+      size_t e = word_end(i + 1);
+      out.push_back({uint32_t(i + 1), uint32_t(e), HighlightKind::Keyword});
+      size_t name = e;
+      while (name < t.size() && t[name] == ' ')
+        name++;
+      size_t name_end = word_end(name);
+      if (name_end > name)
+        out.push_back({uint32_t(name), uint32_t(name_end), HighlightKind::Function});
+      i = std::max(name_end, e);
+    } else if (ch == ':' || (ch == '#' && i + 1 < t.size() && t[i + 1] == ':')) {
+      size_t e = word_end(i + 1);
+      out.push_back({uint32_t(i), uint32_t(e), HighlightKind::Constant});
+      i = e;
+    } else if (ch >= '0' && ch <= '9' &&
+               (i == 0 || strchr(" \t\n(", t[i - 1]))) {
+      size_t e = word_end(i);
+      out.push_back({uint32_t(i), uint32_t(e), HighlightKind::Number});
+      i = e;
+    } else {
+      i++;
+    }
+  }
+  return out;
 }
 
 Message respond(Mock &m, Peer &peer, const Message &msg) {
@@ -205,6 +327,84 @@ Message respond(Mock &m, Peer &peer, const Message &msg) {
     m.prompts.erase(it);
     broadcast(m, r); // side2d emits the result to every client first
     return r;
+  }
+  if (auto *g = std::get_if<BufferGet>(&msg)) {
+    m.counters[BufferGets]++;
+    if (auto *b = find_buffer(m, g->buffer_id.value))
+      return snapshot(m, *b);
+    return ErrorResponse{ErrorCode::Missing, "unknown buffer"};
+  }
+  if (auto *o = std::get_if<BufferOpen>(&msg)) {
+    m.counters[BufferOpens]++;
+    for (auto &b : m.buffers)
+      if (b.path == o->path)
+        return snapshot(m, b);
+    uint64_t id = 1;
+    for (auto &b : m.buffers)
+      id = std::max(id, b.buffer_id.value + 1);
+    m.buffers.push_back({BufferId{id}, o->path, BufferRev{1}, false});
+    m.texts[id] = "";
+    return snapshot(m, m.buffers.back());
+  }
+  if (auto *h = std::get_if<BufferHighlightsRead>(&msg)) {
+    m.counters[HighlightReads]++;
+    if (auto *b = find_buffer(m, h->buffer_id.value))
+      return BufferHighlights{b->buffer_id, b->buffer_rev,
+                              lex(m.texts[b->buffer_id.value])};
+    return ErrorResponse{ErrorCode::Missing, "unknown buffer"};
+  }
+  if (auto *l = std::get_if<BufferListProposals>(&msg)) {
+    m.counters[ProposalLists]++;
+    return listing(m, l->buffer_id.value);
+  }
+  if (auto *d = std::get_if<DiagnosticsRead>(&msg)) {
+    m.counters[DiagnosticReads]++;
+    if (!find_buffer(m, d->buffer_id.value))
+      return ErrorResponse{ErrorCode::Missing, "unknown buffer"};
+    return BufferDiagnostics{d->buffer_id, m.diagnostics[d->buffer_id.value]};
+  }
+  if (auto *a = std::get_if<AnnotationsRead>(&msg)) {
+    m.counters[AnnotationReads]++;
+    return AnnotationsUpdated{a->buffer_id, m.notes[a->buffer_id.value]};
+  }
+  if (auto *r = std::get_if<BufferResolveHunk>(&msg)) {
+    m.counters[Resolves]++;
+    auto *b = find_buffer(m, r->buffer_id.value);
+    if (!b)
+      return ErrorResponse{ErrorCode::Missing, "unknown buffer"};
+    for (auto &p : m.pending[b->buffer_id.value])
+      if (p.proposal_id == r->proposal_id)
+        for (auto &h : p.hunks)
+          if (h.index == r->hunk_index) {
+            m.counters[r->accept ? Accepts : Rejects]++;
+            if (r->accept) {
+              DiffHunk taken = h;
+              // side2d emits the edit, then the remaining proposals, then Ack.
+              broadcast(m, edit(m, *b, taken.start_byte, taken.end_byte,
+                                taken.replacement_utf8, true));
+            }
+            for (auto &other : m.pending[b->buffer_id.value])
+              if (other.proposal_id == r->proposal_id)
+                std::erase_if(other.hunks, [&](auto &v) {
+                  return v.index == r->hunk_index;
+                });
+            std::erase_if(m.pending[b->buffer_id.value],
+                          [](const auto &q) { return q.hunks.empty(); });
+            broadcast(m, ProposalsUpdated{listing(m, b->buffer_id.value)});
+            return Ack{};
+          }
+    return ErrorResponse{ErrorCode::Missing,
+                         "hunk already resolved or invalidated"};
+  }
+  if (auto *t = std::get_if<TerminalPaste>(&msg)) {
+    m.counters[Pastes]++;
+    for (auto &term : m.terminals)
+      if (term.session_id == t->session_id) {
+        m.counters[LastPasteSession] = t->session_id.value;
+        m.last_paste = t->utf8;
+        return Ack{};
+      }
+    return ErrorResponse{ErrorCode::Missing, "unknown terminal"};
   }
   m.counters[Unexpected]++;
   m.counters[LastUnexpectedOpcode] = msg.index();
@@ -366,7 +566,7 @@ GX_API int gx_mock_drop_clients(void *handle) {
 GX_API uint64_t gx_mock_counter(void *handle, int which) {
   auto *m = static_cast<Mock *>(handle);
   std::lock_guard lock(m->mu);
-  return which >= 0 && which < 16 ? m->counters[which] : 0;
+  return which >= 0 && which < 32 ? m->counters[which] : 0;
 }
 
 GX_API int gx_mock_live_clients(void *handle) {
@@ -454,8 +654,10 @@ GX_API int gx_mock_push_noise(void *handle, int repeats) {
     auto *m = static_cast<Mock *>(handle);
     std::lock_guard lock(m->mu);
     for (int i = 0; i < repeats; i++) {
-      broadcast(*m, BufferUpdated{BufferId{1}, BufferRev{uint64_t(8 + i)}, false,
-                                  0, 0, 0, "x"});
+      // A keystroke and its undo: the text ends up unchanged.
+      if (auto *b = find_buffer(*m, 1))
+        broadcast(*m, i % 2 ? edit(*m, *b, 0, 1, "", false)
+                            : edit(*m, *b, 0, 0, "x", false));
       TerminalFrame frame;
       frame.session_id = SessionId{1};
       frame.generation = Generation{uint64_t(2 + i)};
@@ -473,18 +675,149 @@ GX_API int gx_mock_push_noise(void *handle, int repeats) {
   });
 }
 
-// Marks buffer 1 dirty the way an edit in the side2 GUI would.
+// Types one character at the start of a buffer, the way the side2 GUI would.
 GX_API int gx_mock_edit_buffer(void *handle, uint64_t buffer_id, int dirty) {
   return guarded([&] {
     auto *m = static_cast<Mock *>(handle);
     std::lock_guard lock(m->mu);
-    for (auto &b : m->buffers)
-      if (b.buffer_id.value == buffer_id) {
-        b.dirty = dirty;
-        b.buffer_rev.value++;
-        broadcast(*m, BufferUpdated{b.buffer_id, b.buffer_rev, bool(dirty), 0, 0,
-                                    0, "y"});
-      }
+    if (auto *b = find_buffer(*m, buffer_id))
+      broadcast(*m, edit(*m, *b, 0, 0, "y", dirty != 0));
     return 0;
   });
+}
+
+// Reviewer fixtures. Offsets are byte offsets into the buffer's UTF-8 text.
+
+GX_API int gx_mock_add_buffer(void *handle, const char *path, const char *text) {
+  return guarded([&] {
+    auto *m = static_cast<Mock *>(handle);
+    std::lock_guard lock(m->mu);
+    uint64_t id = 1;
+    for (auto &b : m->buffers)
+      id = std::max(id, b.buffer_id.value + 1);
+    m->buffers.push_back({BufferId{id}, path, BufferRev{1}, false});
+    m->texts[id] = text;
+    return int(id);
+  });
+}
+
+// Removes a buffer without telling anyone, as a BufferClose from the GUI does.
+GX_API int gx_mock_close_buffer(void *handle, uint64_t buffer_id) {
+  return guarded([&] {
+    auto *m = static_cast<Mock *>(handle);
+    std::lock_guard lock(m->mu);
+    std::erase_if(m->buffers,
+                  [&](auto &b) { return b.buffer_id.value == buffer_id; });
+    m->texts.erase(buffer_id);
+    m->pending.erase(buffer_id);
+    return 0;
+  });
+}
+
+// Adds one hunk. PROPOSAL_ID 0 starts a new proposal named LABEL. Returns the
+// proposal id; the hunk's index is its position in the proposal.
+GX_API int gx_mock_propose(void *handle, uint64_t buffer_id, uint64_t proposal_id,
+                           const char *label, uint64_t start, uint64_t end,
+                           const char *replacement) {
+  return guarded([&] {
+    auto *m = static_cast<Mock *>(handle);
+    std::lock_guard lock(m->mu);
+    if (!find_buffer(*m, buffer_id))
+      return -1;
+    auto &list = m->pending[buffer_id];
+    ProposalCreated *target = nullptr;
+    for (auto &p : list)
+      if (p.proposal_id == proposal_id)
+        target = &p;
+    if (!target) {
+      if (proposal_id)
+        return -1;
+      list.push_back({++m->next_proposal, label, {}});
+      target = &list.back();
+    }
+    uint32_t index = 0;
+    for (auto &h : target->hunks)
+      index = std::max(index, h.index + 1);
+    target->hunks.push_back({start, end, replacement, index});
+    broadcast(*m, ProposalsUpdated{listing(*m, buffer_id)});
+    return int(target->proposal_id);
+  });
+}
+
+// An edit made in the side2 GUI while a review is open.
+GX_API int gx_mock_edit_text(void *handle, uint64_t buffer_id, uint64_t start,
+                             uint64_t end, const char *replacement) {
+  return guarded([&] {
+    auto *m = static_cast<Mock *>(handle);
+    std::lock_guard lock(m->mu);
+    auto *b = find_buffer(*m, buffer_id);
+    if (!b)
+      return -1;
+    bool had = !m->pending[buffer_id].empty();
+    broadcast(*m, edit(*m, *b, start, end, replacement, true));
+    if (had)
+      broadcast(*m, ProposalsUpdated{listing(*m, buffer_id)});
+    return int(b->buffer_rev.value);
+  });
+}
+
+// SEVERITY 0 clears the buffer's diagnostics. Lines and columns are 1-based;
+// columns count characters, as side2d reports them.
+GX_API int gx_mock_diagnose(void *handle, uint64_t buffer_id, uint32_t line,
+                            uint32_t col, uint32_t end_line, uint32_t end_col,
+                            uint32_t severity, const char *message) {
+  return guarded([&] {
+    auto *m = static_cast<Mock *>(handle);
+    std::lock_guard lock(m->mu);
+    auto &items = m->diagnostics[buffer_id];
+    if (severity)
+      items.push_back({line, col, end_line, end_col, severity, message});
+    else
+      items.clear();
+    broadcast(*m, BufferDiagnostics{BufferId{buffer_id}, items});
+    return int(items.size());
+  });
+}
+
+// An empty TEXT clears the note on LINE.
+GX_API int gx_mock_annotate(void *handle, uint64_t buffer_id, uint32_t line,
+                            const char *text) {
+  return guarded([&] {
+    auto *m = static_cast<Mock *>(handle);
+    std::lock_guard lock(m->mu);
+    auto &items = m->notes[buffer_id];
+    std::erase_if(items, [&](auto &v) { return v.line == line; });
+    if (text && *text)
+      items.push_back({line, text});
+    broadcast(*m, AnnotationsUpdated{BufferId{buffer_id}, items});
+    return int(items.size());
+  });
+}
+
+static int copy_out(const std::string &s, char *out, uint32_t cap) {
+  if (s.size() + 1 > cap)
+    return -1;
+  memcpy(out, s.c_str(), s.size() + 1);
+  return int(s.size());
+}
+
+GX_API int gx_mock_buffer_text(void *handle, uint64_t buffer_id, char *out,
+                               uint32_t cap) {
+  auto *m = static_cast<Mock *>(handle);
+  std::lock_guard lock(m->mu);
+  auto it = m->texts.find(buffer_id);
+  return it == m->texts.end() ? -1 : copy_out(it->second, out, cap);
+}
+
+GX_API int gx_mock_buffer_rev(void *handle, uint64_t buffer_id) {
+  auto *m = static_cast<Mock *>(handle);
+  std::lock_guard lock(m->mu);
+  auto *b = find_buffer(*m, buffer_id);
+  return b ? int(b->buffer_rev.value) : -1;
+}
+
+GX_API int gx_mock_last_paste(void *handle, char *out, uint32_t cap) {
+  auto *m = static_cast<Mock *>(handle);
+  std::lock_guard lock(m->mu);
+  return copy_out(m->last_paste, out, cap);
 }

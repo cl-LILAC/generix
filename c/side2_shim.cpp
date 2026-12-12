@@ -13,6 +13,14 @@
 //     gx_side2_pending_ptr() and drains with next_event/pop_event.
 //   * No C++ exception crosses an extern "C" boundary.
 //
+// What the companion may send. Read-only requests are issued by the I/O
+// thread on its own: the workspace snapshot, the proposals of every buffer,
+// and text, highlights, diagnostics and annotations of the buffers the
+// consumer watches. Four requests change daemon state and are only ever sent
+// by an explicit gx_side2_* call made for a user action: PromptAnswer,
+// BufferResolveHunk, TerminalPaste and BufferOpen. It never attaches or
+// resizes a terminal and never publishes EditorContext.
+//
 // Event records are little-endian and independent of side2's wire layout:
 //   u32 kind, u32 flags, u64 request_id, body...
 // Strings are u32 byte length followed by UTF-8 bytes.
@@ -28,6 +36,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -44,13 +53,31 @@
 namespace {
 using namespace side2;
 
-constexpr uint32_t abi_version = 1;
-// The revision of the protocol.hpp this shim was compiled against. The
-// handshake is pinned to it: Hello announces it and Welcome must echo it.
+constexpr uint32_t abi_version = 2;
+// The protocol revision this shim speaks: Hello announces it. side2d answers
+// with its own revision, which may be newer: revisions only append messages
+// and a daemon keeps serving older clients, so anything at or above ours is
+// accepted (wire v5 welcomes every client with 5). Features a newer revision
+// adds stay off until a client negotiates them, which this shim never does.
 constexpr uint16_t built_revision = config_server_revision;
 constexpr uint64_t internal_bit = uint64_t(1) << 63;
 constexpr size_t ring_slots = 1024;
 constexpr int handshake_timeout_ms = 6000;
+// A watched buffer's highlights are re-read this long after its last edit.
+constexpr int highlight_debounce_ms = 150;
+// Buffer text above this size is reported, not copied.
+constexpr size_t text_cap = size_t(4) << 20;
+constexpr size_t paste_cap = size_t(1) << 20; // side2d's own paste limit
+// Internal request ids of per-buffer reads: internal_bit | tag << 48 | buffer.
+constexpr uint64_t fetch_shift = 48;
+constexpr uint64_t fetch_id_mask = (uint64_t(1) << fetch_shift) - 1;
+enum FetchTag : uint64_t {
+  FetchText = 1,
+  FetchHighlights = 2,
+  FetchProposals = 3,
+  FetchDiagnostics = 4,
+  FetchAnnotations = 5,
+};
 
 enum EventKind : uint32_t {
   EvState = 1,
@@ -66,6 +93,12 @@ enum EventKind : uint32_t {
   EvAck = 11,
   EvSynced = 12,
   EvReply = 13,
+  EvBufferText = 14,
+  EvBufferDelta = 15,
+  EvHighlights = 16,
+  EvProposals = 17,
+  EvDiagnostics = 18,
+  EvAnnotations = 19,
 };
 enum ConnState : uint32_t {
   Disconnected = 0,
@@ -75,6 +108,8 @@ enum ConnState : uint32_t {
   Closed = 4,
 };
 constexpr uint32_t flag_full = 1; // a listing that replaces its set
+constexpr uint32_t flag_truncated = 2; // buffer text withheld: over text_cap
+constexpr uint32_t flag_missing = 4;   // side2d no longer has this buffer
 // gx_side2_open flags.
 constexpr uint32_t open_minimal = 1; // hydrate with WorkspaceGet + AgentStatusList only
 
@@ -188,6 +223,21 @@ void put_buffers(Ev &e, const std::vector<BufferSummary> &list) {
     e.str(b.path);
   }
 }
+void put_proposals(Ev &e, const ProposalListing &l) {
+  e.u64(l.buffer_id.value);
+  e.u32(uint32_t(l.proposals.size()));
+  for (auto &p : l.proposals) {
+    e.u64(p.proposal_id);
+    e.str(p.label);
+    e.u32(uint32_t(p.hunks.size()));
+    for (auto &h : p.hunks) {
+      e.u64(h.start_byte);
+      e.u64(h.end_byte);
+      e.u32(h.index);
+      e.str(h.replacement_utf8);
+    }
+  }
+}
 Ev state_event(ConnState state, uint32_t flags, uint32_t attempt,
                uint32_t retry_ms, uint64_t daemon, uint32_t version,
                const std::string &message) {
@@ -203,8 +253,14 @@ Ev state_event(ConnState state, uint32_t flags, uint32_t attempt,
 
 // Translate one daemon message. Returns nothing for traffic a passive
 // companion ignores (terminal frames, editor navigation, config sync...).
-std::optional<Ev> translate(const Packet &p, std::map<uint64_t, bool> &dirty) {
+// WATCHED names the buffers whose edits and diagnostics the consumer wants;
+// null means every buffer. SOLICITED marks the reply to one of our own reads.
+std::optional<Ev> translate(const Packet &p, std::map<uint64_t, bool> &dirty,
+                            const std::set<uint64_t> *watched, bool solicited) {
   uint64_t req = p.request_id.value;
+  auto wanted = [&](BufferId id) {
+    return solicited || req || !watched || watched->count(id.value);
+  };
   return std::visit(
       [&](const auto &m) -> std::optional<Ev> {
         using T = std::decay_t<decltype(m)>;
@@ -271,7 +327,76 @@ std::optional<Ev> translate(const Packet &p, std::map<uint64_t, bool> &dirty) {
           Ev e(EvBuffers, flag_full, req);
           put_buffers(e, m.buffers);
           return e;
+        } else if constexpr (std::is_same_v<T, BufferSnapshot>) {
+          dirty[m.buffer_id.value] = m.dirty;
+          bool big = m.text.size() > text_cap;
+          Ev e(EvBufferText, big ? flag_truncated : 0, req);
+          e.u64(m.buffer_id.value);
+          e.u64(m.buffer_rev.value);
+          e.u8(m.dirty);
+          e.u64(m.cursor_byte_offset);
+          e.str(m.path);
+          e.str(big ? std::string() : m.text);
+          return e;
+        } else if constexpr (std::is_same_v<T, BufferHighlights>) {
+          Ev e(EvHighlights, flag_full, req);
+          e.u64(m.buffer_id.value);
+          e.u64(m.buffer_rev.value);
+          e.u32(uint32_t(m.spans.size()));
+          for (auto &s : m.spans) {
+            e.u32(s.start_byte);
+            e.u32(s.end_byte);
+            e.u8(uint8_t(s.kind));
+          }
+          return e;
+        } else if constexpr (std::is_same_v<T, ProposalListing>) {
+          Ev e(EvProposals, flag_full, req);
+          put_proposals(e, m);
+          return e;
+        } else if constexpr (std::is_same_v<T, ProposalsUpdated>) {
+          Ev e(EvProposals, flag_full, req);
+          put_proposals(e, m.listing);
+          return e;
+        } else if constexpr (std::is_same_v<T, BufferDiagnostics>) {
+          // A language server republishes on every edit of any buffer.
+          if (!wanted(m.buffer_id))
+            return std::nullopt;
+          Ev e(EvDiagnostics, flag_full, req);
+          e.u64(m.buffer_id.value);
+          e.u32(uint32_t(m.items.size()));
+          for (auto &d : m.items) {
+            e.u32(d.line);
+            e.u32(d.col);
+            e.u32(d.end_line);
+            e.u32(d.end_col);
+            e.u32(d.severity);
+            e.str(d.message);
+          }
+          return e;
+        } else if constexpr (std::is_same_v<T, AnnotationsUpdated>) {
+          if (!wanted(m.buffer_id))
+            return std::nullopt;
+          Ev e(EvAnnotations, flag_full, req);
+          e.u64(m.buffer_id.value);
+          e.u32(uint32_t(m.items.size()));
+          for (auto &a : m.items) {
+            e.u32(a.line);
+            e.str(a.text);
+          }
+          return e;
         } else if constexpr (std::is_same_v<T, BufferUpdated>) {
+          if (!watched || watched->count(m.buffer_id.value)) {
+            // A watched buffer gets the edit itself.
+            dirty[m.buffer_id.value] = m.dirty;
+            Ev e(EvBufferDelta, 0, req);
+            e.u64(m.buffer_id.value);
+            e.u64(m.buffer_rev.value);
+            e.u8(m.dirty);
+            e.u64(m.start_byte);
+            e.u64(m.end_byte);
+            e.str(m.replacement_utf8);
+            return e;
+          }
           // Every keystroke in the side2 GUI is broadcast. Only a change of
           // the dirty flag, or a buffer we have not seen, is news here.
           auto it = dirty.find(m.buffer_id.value);
@@ -301,6 +426,12 @@ std::optional<Ev> translate(const Packet &p, std::map<uint64_t, bool> &dirty) {
       p.message);
 }
 
+int64_t now_ms() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
 struct Slot {
   uint8_t *data{};
   uint32_t len{};
@@ -325,12 +456,16 @@ struct Client {
 
   std::mutex out_mu;
   std::deque<Bytes> outgoing;
+  // Watch requests from the consumer: (buffer id, on).
+  std::deque<std::pair<uint64_t, bool>> watch_ops;
 
   // I/O thread only.
   int fd{-1};
   Bytes incoming, sending;
   size_t send_pos{};
   std::map<uint64_t, bool> dirty;
+  std::set<uint64_t> watched;
+  std::map<uint64_t, int64_t> highlight_due; // buffer id -> steady ms
   uint32_t attempt{};
   int sync_waiting{};
   uint64_t daemon_id{};
@@ -372,6 +507,56 @@ struct Client {
     std::lock_guard lock(out_mu);
     outgoing.push_back(encode({{internal_bit | id}, std::move(m)}));
   }
+  void queue_fetch(FetchTag tag, uint64_t buffer, Message m) {
+    if (buffer > fetch_id_mask)
+      return;
+    queue_internal(uint64_t(tag) << fetch_shift | buffer, std::move(m));
+  }
+  void fetch_proposals(uint64_t buffer) {
+    queue_fetch(FetchProposals, buffer, BufferListProposals{BufferId{buffer}});
+  }
+  void fetch_highlights(uint64_t buffer) {
+    queue_fetch(FetchHighlights, buffer,
+                BufferHighlightsRead{BufferId{buffer}, 0, UINT32_MAX});
+  }
+  // Everything the reviewer shows for one buffer. All of it is read-only.
+  void fetch_buffer(uint64_t buffer) {
+    queue_fetch(FetchText, buffer, BufferGet{BufferId{buffer}});
+    fetch_highlights(buffer);
+    fetch_proposals(buffer);
+    queue_fetch(FetchDiagnostics, buffer, DiagnosticsRead{BufferId{buffer}});
+    queue_fetch(FetchAnnotations, buffer, AnnotationsRead{BufferId{buffer}});
+    highlight_due.erase(buffer);
+  }
+  // After a buffer listing: pending proposals of every buffer, and the
+  // watched buffers in full.
+  void hydrate_buffers(const std::vector<BufferSummary> &buffers) {
+    if (open_flags & open_minimal)
+      return;
+    size_t n = 0;
+    for (auto &b : buffers)
+      if (!watched.count(b.buffer_id.value) && n++ < 256)
+        fetch_proposals(b.buffer_id.value);
+    for (auto id : watched)
+      fetch_buffer(id);
+  }
+  void apply_watch_ops() {
+    std::deque<std::pair<uint64_t, bool>> ops;
+    {
+      std::lock_guard lock(out_mu);
+      ops.swap(watch_ops);
+    }
+    for (auto &[id, on] : ops) {
+      if (on) {
+        watched.insert(id);
+        if (state.load() == Connected)
+          fetch_buffer(id); // watching a watched buffer re-reads it
+      } else {
+        watched.erase(id);
+        highlight_due.erase(id);
+      }
+    }
+  }
   void request_snapshot(bool with_lists) {
     queue_internal(2, WorkspaceGet{});
     queue_internal(3, AgentStatusList{});
@@ -395,6 +580,7 @@ struct Client {
     send_pos = 0;
     sync_waiting = 0;
     dirty.clear();
+    highlight_due.clear();
     std::lock_guard lock(out_mu);
     outgoing.clear();
   }
@@ -442,13 +628,13 @@ void handle(Client &c, const Packet &p) {
       throw Failure{Disconnected, "expected Welcome"};
     c.daemon_id = w->daemon_id.value;
     c.daemon_version = w->version;
-    if (w->version != built_revision)
+    if (w->version < built_revision)
       throw Failure{VersionMismatch,
                     "side2d speaks protocol revision " +
-                        std::to_string(w->version) + ", this shim was built for " +
+                        std::to_string(w->version) + ", older than the " +
                         std::to_string(built_revision) +
-                        "; rebuild libgenerix_side2.so (make side2) and "
-                        "restart Generix"};
+                        " this shim needs; restart side2d from a current "
+                        "side2 tree"};
     c.set_state(Connected, 0, "");
     Ev terminals(EvTerminals, flag_full, 0);
     put_terminals(terminals, w->terminals);
@@ -459,10 +645,33 @@ void handle(Client &c, const Packet &p) {
     put_buffers(buffers, w->buffers);
     c.publish(std::move(buffers));
     c.request_snapshot(false);
+    c.hydrate_buffers(w->buffers);
     return;
   }
   if (req & internal_bit) {
     uint64_t id = req & ~internal_bit;
+    if (uint64_t tag = id >> fetch_shift) {
+      uint64_t buffer = id & fetch_id_mask;
+      if (std::holds_alternative<ErrorResponse>(p.message)) {
+        // Highlights, diagnostics and annotations are optional. Text is not:
+        // the buffer was closed while we were asking.
+        if (tag == FetchText && c.watched.count(buffer)) {
+          Ev e(EvBufferText, flag_missing, 0);
+          e.u64(buffer);
+          e.u64(0);
+          e.u8(0);
+          e.u64(0);
+          e.str("");
+          e.str("");
+          c.publish(std::move(e));
+        }
+        return;
+      }
+      Packet as_push{{}, p.message};
+      if (auto ev = translate(as_push, c.dirty, &c.watched, true))
+        c.publish(std::move(*ev));
+      return;
+    }
     if (auto *err = std::get_if<ErrorResponse>(&p.message)) {
       if (id == 2)
         throw Failure{VersionMismatch,
@@ -470,8 +679,10 @@ void handle(Client &c, const Packet &p) {
       // Agent status and prompt listings are optional on older daemons.
     } else {
       Packet as_push{{}, p.message};
-      if (auto ev = translate(as_push, c.dirty))
+      if (auto ev = translate(as_push, c.dirty, &c.watched, true))
         c.publish(std::move(*ev));
+      if (auto *listing = std::get_if<BufferListing>(&p.message))
+        c.hydrate_buffers(listing->buffers);
     }
     if (c.sync_waiting > 0 && --c.sync_waiting == 0) {
       c.attempt = 0;
@@ -479,10 +690,13 @@ void handle(Client &c, const Packet &p) {
     }
     return;
   }
-  if (auto ev = translate(p, c.dirty))
+  if (auto ev = translate(p, c.dirty, &c.watched, false))
     c.publish(std::move(*ev));
   else
     c.ignored_frames.fetch_add(1);
+  if (auto *edit = std::get_if<BufferUpdated>(&p.message))
+    if (c.watched.count(edit->buffer_id.value))
+      c.highlight_due[edit->buffer_id.value] = now_ms() + highlight_debounce_ms;
 }
 
 void read_frames(Client &c) {
@@ -564,12 +778,6 @@ void drain_wake(Client &c) {
   }
 }
 
-int64_t now_ms() {
-  return std::chrono::duration_cast<std::chrono::milliseconds>(
-             std::chrono::steady_clock::now().time_since_epoch())
-      .count();
-}
-
 void session(Client &c) {
   open_socket(c);
   c.state.store(Connecting);
@@ -583,24 +791,37 @@ void session(Client &c) {
     bool flushed = flush_output(c);
     pollfd fds[2] = {{c.fd, short(POLLIN | (flushed ? 0 : POLLOUT)), 0},
                      {c.wake_fd, POLLIN, 0}};
-    int timeout = -1;
+    int64_t timeout = -1, now = now_ms();
     if (c.state.load() == Connecting || c.sync_waiting > 0) {
-      int64_t left = deadline - now_ms();
+      int64_t left = deadline - now;
       if (left <= 0)
         throw Failure{Disconnected, "side2d handshake timed out"};
-      timeout = int(left);
+      timeout = left;
     }
-    int rc = poll(fds, 2, timeout);
+    for (auto &[id, due] : c.highlight_due) {
+      int64_t left = std::max<int64_t>(0, due - now);
+      timeout = timeout < 0 ? left : std::min(timeout, left);
+    }
+    int rc = poll(fds, 2, int(timeout));
     if (rc < 0 && errno != EINTR)
       throw Failure{Disconnected, std::string("poll: ") + strerror(errno)};
-    if (rc <= 0)
-      continue;
-    if (fds[1].revents)
-      drain_wake(c);
-    if (fds[0].revents & (POLLIN | POLLHUP | POLLERR))
-      read_frames(c);
+    if (rc > 0) {
+      if (fds[1].revents)
+        drain_wake(c);
+      if (fds[0].revents & (POLLIN | POLLHUP | POLLERR))
+        read_frames(c);
+    }
     if (c.state.load() != Connected)
       continue;
+    c.apply_watch_ops();
+    now = now_ms();
+    for (auto it = c.highlight_due.begin(); it != c.highlight_due.end();)
+      if (it->second <= now) {
+        c.fetch_highlights(it->first);
+        it = c.highlight_due.erase(it);
+      } else {
+        ++it;
+      }
     // The consumer fell behind and events were dropped: every category is a
     // full replacement, so one fresh snapshot converges again.
     bool resync = c.want_refresh.exchange(false);
@@ -640,7 +861,7 @@ void *thread_main(void *arg) {
       break;
     if (was_synced)
       delay = c.backoff_min_ms;
-    // A revision mismatch cannot heal without a daemon or shim rebuild.
+    // A revision mismatch cannot heal until side2d itself is replaced.
     int wait = failure.state == VersionMismatch ? c.backoff_max_ms : delay;
     try {
       c.set_state(failure.state, uint32_t(wait), failure.message);
@@ -673,6 +894,22 @@ template <class F> int guarded(F &&f) {
   } catch (...) {
     return -1;
   }
+}
+
+// Queue one request made for a user action. -1 invalid, -2 not connected.
+int send_request(void *handle, uint64_t request_id, Message m) {
+  auto *c = static_cast<Client *>(handle);
+  if (!c || !request_id || (request_id & internal_bit))
+    return -1;
+  if (c->state.load() != Connected)
+    return -2;
+  auto bytes = encode({{request_id}, std::move(m)});
+  {
+    std::lock_guard lock(c->out_mu);
+    c->outgoing.push_back(std::move(bytes));
+  }
+  wake(*c);
+  return 0;
 }
 
 // Deterministic samples for byte-exact wire fixtures.
@@ -741,6 +978,49 @@ std::optional<Packet> fixture(const std::string &name) {
     return Packet{{}, TerminalStatusUpdate{SessionId{7}, true, false, true, -1}};
   if (name == "workspace-state-updated")
     return Packet{{}, WorkspaceStateUpdated{ws}};
+  ProposalListing proposals{
+      BufferId{4},
+      {ProposalCreated{12, "rename", {DiffHunk{10, 14, "\xce\xbb", 0},
+                                      DiffHunk{30, 30, "x\n", 1}}}}};
+  if (name == "buffer-get")
+    return Packet{{31}, BufferGet{BufferId{4}}};
+  if (name == "buffer-open")
+    return Packet{{32}, BufferOpen{"/src/a.lisp"}};
+  if (name == "buffer-snapshot")
+    return Packet{{31}, BufferSnapshot{BufferId{4}, "/src/a.lisp",
+                                       "(\xce\xbb x)\n", BufferRev{6}, true, 3}};
+  if (name == "buffer-updated")
+    return Packet{{}, BufferUpdated{BufferId{4}, BufferRev{7}, true, 4, 1, 3,
+                                    "\xe2\x86\x92"}};
+  if (name == "buffer-highlights-read")
+    return Packet{{33}, BufferHighlightsRead{BufferId{4}, 0, UINT32_MAX}};
+  if (name == "buffer-highlights")
+    return Packet{{33},
+                  BufferHighlights{BufferId{4},
+                                   BufferRev{6},
+                                   {HighlightSpan{1, 3, HighlightKind::Keyword},
+                                    HighlightSpan{4, 5, HighlightKind::Constant}}}};
+  if (name == "buffer-list-proposals")
+    return Packet{{34}, BufferListProposals{BufferId{4}}};
+  if (name == "proposal-listing")
+    return Packet{{34}, proposals};
+  if (name == "proposals-updated")
+    return Packet{{}, ProposalsUpdated{proposals}};
+  if (name == "buffer-resolve-hunk")
+    return Packet{{35}, BufferResolveHunk{BufferId{4}, 12, 1, true}};
+  if (name == "diagnostics-read")
+    return Packet{{36}, DiagnosticsRead{BufferId{4}}};
+  if (name == "buffer-diagnostics")
+    return Packet{{}, BufferDiagnostics{BufferId{4},
+                                        {Diagnostic{3, 5, 3, 9, 1, "unbound"}}}};
+  if (name == "annotations-read")
+    return Packet{{37}, AnnotationsRead{BufferId{4}}};
+  if (name == "annotations-updated")
+    return Packet{{}, AnnotationsUpdated{BufferId{4}, {Annotation{2, "check"}}}};
+  if (name == "terminal-paste")
+    return Packet{{38}, TerminalPaste{SessionId{7}, "fix \xce\xbb"}};
+  if (name == "ack")
+    return Packet{{35}, Ack{}};
   if (name == "error-version")
     return Packet{{1},
                   ErrorResponse{ErrorCode::Version,
@@ -868,24 +1148,69 @@ GX_API int gx_side2_reconnect_now(void *handle) {
   return 0;
 }
 
-// The only mutating request of the passive companion: the user's own answer
-// to an agent question. Returns -2 when not connected.
+// The requests below change daemon state. Each is sent once, for one user
+// action, and returns -2 when not connected.
+
+// The user's own answer to an agent question.
 GX_API int gx_side2_answer_prompt(void *handle, uint64_t request_id,
                                   uint64_t prompt_id, uint64_t prompt_epoch,
                                   const char *idempotency_key,
                                   int32_t option_index) {
   return guarded([&] {
-    auto *c = static_cast<Client *>(handle);
-    if (!c || !request_id || (request_id & internal_bit) || !idempotency_key)
+    if (!idempotency_key)
       return -1;
-    if (c->state.load() != Connected)
-      return -2;
-    auto bytes = encode({{request_id},
-                         PromptAnswer{prompt_id, prompt_epoch, idempotency_key,
-                                      option_index}});
+    return send_request(handle, request_id,
+                        PromptAnswer{prompt_id, prompt_epoch, idempotency_key,
+                                     option_index});
+  });
+}
+
+// Accept or reject one hunk of a pending proposal. Accepting edits the
+// daemon's buffer; it does not save the file.
+GX_API int gx_side2_resolve_hunk(void *handle, uint64_t request_id,
+                                 uint64_t buffer_id, uint64_t proposal_id,
+                                 uint32_t hunk_index, int accept) {
+  return guarded([&] {
+    return send_request(handle, request_id,
+                        BufferResolveHunk{BufferId{buffer_id}, proposal_id,
+                                          hunk_index, accept != 0});
+  });
+}
+
+// Paste text into a terminal's input, as the side2 GUI would. It does not
+// press Enter. Returns -3 for empty, oversized or non-UTF-8 text.
+GX_API int gx_side2_terminal_paste(void *handle, uint64_t request_id,
+                                   uint64_t session_id, const char *utf8) {
+  return guarded([&] {
+    std::string text = utf8 ? utf8 : "";
+    if (text.empty() || text.size() > paste_cap || !valid_utf8(text))
+      return -3;
+    return send_request(handle, request_id,
+                        TerminalPaste{SessionId{session_id}, std::move(text)});
+  });
+}
+
+// Open (or find) the daemon's buffer for a file. The reply is its snapshot.
+GX_API int gx_side2_open_buffer(void *handle, uint64_t request_id,
+                                const char *path) {
+  return guarded([&] {
+    if (!path || !*path)
+      return -1;
+    return send_request(handle, request_id, BufferOpen{path});
+  });
+}
+
+// Read-only. While a buffer is watched the I/O thread keeps its text,
+// highlights, proposals, diagnostics and annotations flowing as events, and
+// re-reads them after every reconnect. Watching again re-reads it now.
+GX_API int gx_side2_watch_buffer(void *handle, uint64_t buffer_id, int on) {
+  return guarded([&] {
+    auto *c = static_cast<Client *>(handle);
+    if (!c || buffer_id > fetch_id_mask)
+      return -1;
     {
       std::lock_guard lock(c->out_mu);
-      c->outgoing.push_back(std::move(bytes));
+      c->watch_ops.emplace_back(buffer_id, on != 0);
     }
     wake(*c);
     return 0;
@@ -937,7 +1262,7 @@ GX_API int gx_side2_frame_to_event(const uint8_t *frame, uint32_t len,
     if (payload_size(all.first(4)) != len - 4)
       return -1;
     std::map<uint64_t, bool> dirty;
-    auto ev = translate(decode(all.subspan(4)), dirty);
+    auto ev = translate(decode(all.subspan(4)), dirty, nullptr, false);
     if (!ev)
       return 0;
     if (ev->b.size() > cap)
