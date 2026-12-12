@@ -15,11 +15,23 @@
   (:generic instrument-handle-click (inst engine fp-state)
    "Handle a left-click on hardware instrument INST."))
 
-(defclass panel-instrument ()
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(define-bar-widget list-bar-items set-bar-item-enabled move-bar-item
+            remove-bar-widget export-bar-layout apply-bar-layout bar-customizer-app
+            open-bar-customizer bar-item bar-widget bar-item-bar bar-item-slot bar-item-order bar-item-enabled-p)))
+
+(defvar generix.session:*active-session* nil)
+(defclass bar-item ()
   ((name          :initarg :name          :reader instrument-name)
    (width         :initarg :width         :initform 116 :reader instrument-width)
    (documentation :initarg :documentation :initform ""  :reader %instrument-doc)
-   (render-fn     :initarg :render-fn     :reader %instrument-render-fn)
+   (bar :initarg :bar :initform :front-panel :reader default-bar)
+   (slot :initarg :slot :initform :center :reader default-slot)
+   (order :initarg :order :initform nil :reader default-order)
+   (enabled :initarg :enabled-p :initform t :reader default-enabled-p)))
+
+(defclass panel-instrument (bar-item)
+  ((render-fn     :initarg :render-fn     :reader %instrument-render-fn)
    (click-fn      :initarg :click-fn      :initform nil :reader %instrument-click-fn))
   (:documentation "Live Front Panel hardware instrument registered via DEFINE-PANEL-INSTRUMENT."))
 
@@ -44,7 +56,8 @@
 (defvar *panel-instrument-order* nil)
 
 (defun find-panel-instrument (name)
-  (gethash name *panel-instruments*))
+  (or (gethash name *panel-instruments*)
+      (and (eq name :audio-gauge) (gethash :volume-meter *panel-instruments*))))
 
 (defun list-panel-instruments ()
   (loop for name in *panel-instrument-order*
@@ -54,6 +67,8 @@
 (defun define-panel-instrument (name &key (width 116) (documentation "") render-fn click-fn after)
   "Register instrument NAME. On first registration it takes the bay after the
 instrument named AFTER, or the last bay; redefinition keeps its bay."
+  (when (and (fboundp 'bar-item) (typep (bar-item name) 'bar-widget))
+    (error "A retained widget already owns ~S." name))
   (let ((inst (make-instance 'panel-instrument
                              :name name
                              :width width
@@ -66,6 +81,7 @@ instrument named AFTER, or the last bay; redefinition keeps its bay."
         (if tail
             (setf (cdr tail) (cons name (cdr tail)))
             (setf *panel-instrument-order* (append *panel-instrument-order* (list name))))))
+    (when (fboundp 'bar-definitions-changed) (bar-definitions-changed))
     inst))
 
 ;;; ---------------------------------------------------------------------------
@@ -73,7 +89,17 @@ instrument named AFTER, or the last bay; redefinition keeps its bay."
 ;;; ---------------------------------------------------------------------------
 
 (defclass front-panel-state ()
-  ((activity-page :initform 0 :accessor activity-page)
+  ((mounts :initform nil :accessor panel-mounts)
+   (session :initform nil :accessor panel-session)
+   (theme-generation :initform nil :accessor panel-generation)
+   (hover :initform nil :accessor hovered-mount)
+   (focus :initform nil :accessor focused-mount)
+   (focus-surface :initform nil :accessor panel-focus-surface)
+   (capture :initform nil :accessor captured-mount)
+   (target :initform nil :accessor captured-node)
+   (button :initform nil :accessor captured-button)
+   (swallow :initform nil :accessor pending-release)
+   (activity-page :initform 0 :accessor activity-page)
    (last-active :initform nil :accessor last-active)
    (open-drawer       :initarg :open-drawer       :initform nil :accessor front-panel-open-drawer)
    (drawer-anchor-x   :initarg :drawer-anchor-x   :initform 0   :accessor front-panel-drawer-anchor-x)
@@ -130,6 +156,8 @@ instrument named AFTER, or the last bay; redefinition keeps its bay."
         (if (eq (front-panel-open-drawer fp) drawer-name) nil drawer-name)
         (front-panel-drawer-anchor-x fp) anchor-x
         (front-panel-dirty-p fp) t)
+  (when (and (panel-session fp) (front-panel-open-drawer fp))
+    (setf (engine-subpanel-texture (generix.session:session-engine (panel-session fp))) +hal-handle-null+))
   (front-panel-open-drawer fp))
 
 (defun front-panel-close-drawers (fp)
@@ -149,12 +177,536 @@ instrument named AFTER, or the last bay; redefinition keeps its bay."
     nil))
 
 (defun front-panel-hit-test (fp sx sy)
-  (%box-hit-test (front-panel-hit-boxes fp) sx sy))
+  (or (widget-hit-box fp :front-panel sx sy) (%box-hit-test (front-panel-hit-boxes fp) sx sy)))
 
 (defun front-panel-subpanel-hit-test (fp sx sy)
-  (%box-hit-test (front-panel-subpanel-hit-boxes fp) sx sy))
+  (when (front-panel-open-drawer fp)
+    (or (widget-hit-box fp :drawer sx sy) (%box-hit-test (front-panel-subpanel-hit-boxes fp) sx sy))))
 
 ;;; ---------------------------------------------------------------------------
+;;; Layout records contain only data. Keeping preferences separate from definitions
+;;; allows config to be loaded before the application which supplies a widget.
+(defclass bar-widget (bar-item)
+  ((builder :initarg :builder :reader widget-builder)
+   (drawer :initarg :drawer-fn :reader widget-drawer)))
+
+(defmethod present-object ((item bar-widget))
+  (values 'presentation-object (format nil "Bar widget ~S" (instrument-name item))))
+
+(defvar *widgets* nil)
+(defvar *bar-layout* nil)
+(defvar *bar-panels* (make-hash-table :weakness :key))
+
+
+(defun bar-item (name)
+  (or (find name *widgets* :key #'instrument-name) (find-panel-instrument name)))
+
+(defun layout-row (item) (assoc (instrument-name item) *bar-layout*))
+(defun bar-item-bar (item) (or (second (layout-row item)) (default-bar item)))
+(defun bar-item-slot (item) (or (third (layout-row item)) (default-slot item)))
+(defun bar-item-order (item)
+  (or (fourth (layout-row item)) (default-order item)
+      (position (instrument-name item) *panel-instrument-order*) 0))
+(defun bar-item-enabled-p (item)
+  (let ((row (layout-row item))) (if row (fifth row) (default-enabled-p item))))
+
+(defun item-precedes-p (a b)
+  (let ((as (position (bar-item-slot a) '(:left :center :right)))
+        (bs (position (bar-item-slot b) '(:left :center :right))))
+    (or (< as bs) (and (= as bs) (< (bar-item-order a) (bar-item-order b))))))
+
+(defun list-bar-items (&key bar enabled-only)
+  "Return descriptions in display order, including disabled items unless ENABLED-ONLY."
+  (stable-sort (loop for item in (append (list-panel-instruments) *widgets*)
+                     when (and (or (null bar) (eq bar (bar-item-bar item)))
+                               (or (not enabled-only) (bar-item-enabled-p item)))
+                       collect item)
+               #'item-precedes-p))
+
+(defun define-bar-widget (name &key (bar :front-panel) (slot :left) (order 0)
+                                    (width 116) (enabled-p t) builder drawer-fn (doc ""))
+  "Mount a retained subtree. BUILDER and optional DRAWER-FN are nullary function
+designators returning a fresh UI-NODE per panel. SLOT selects the :LEFT,
+:CENTER or :RIGHT group within the instrument area; ORDER sorts within a group.
+Redefinition replaces live trees and preserves the user's layout preferences."
+  (check-type name keyword)
+  (check-type bar (member :front-panel :top-strip))
+  (check-type slot (member :left :center :right))
+  (check-type order integer)
+  (check-type width (integer 1 65535))
+  (check-type enabled-p boolean)
+  (check-type doc string)
+  (unless (or (functionp builder) (and (symbolp builder) (fboundp builder)))
+    (error "Invalid builder for ~S: ~S" name builder))
+  (when (and drawer-fn (not (or (functionp drawer-fn) (and (symbolp drawer-fn) (fboundp drawer-fn)))))
+    (error "Invalid drawer for ~S: ~S" name drawer-fn))
+  (when (find-panel-instrument name) (error "An instrument already owns ~S." name))
+  (let ((old (find name *widgets* :key #'instrument-name))
+        (item (make-instance 'bar-widget :name name :bar bar :slot slot :order order
+                             :width width :enabled-p enabled-p :documentation doc
+                             :builder builder :drawer-fn drawer-fn)))
+    (setf *widgets* (if old (substitute item old *widgets*) (append *widgets* (list item))))
+    (bar-definitions-changed)
+    item))
+
+(defun item-record (item)
+  (list (instrument-name item) (bar-item-bar item) (bar-item-slot item)
+        (bar-item-order item) (bar-item-enabled-p item)))
+
+(defun export-bar-layout (&optional path)
+  "Return a fresh, readable (:BAR-LAYOUT 1 rows) spec. Optionally save it atomically."
+  (let ((spec (list :bar-layout 1
+                    (append (mapcar #'item-record (list-bar-items))
+                            (loop for row in *bar-layout* unless (bar-item (first row))
+                                  collect (copy-list row))))))
+    (when path
+      (ensure-directories-exist path)
+      (uiop:with-temporary-file (:stream out :pathname tmp
+                                  :directory (uiop:pathname-directory-pathname (merge-pathnames path))
+                                  :keep t)
+        (unwind-protect
+             (progn (with-standard-io-syntax (write spec :stream out)) (terpri out) (close out)
+                    (uiop:rename-file-overwriting-target tmp path))
+          (when (probe-file tmp) (delete-file tmp)))))
+    spec))
+
+(defun read-layout (stream)
+  (with-standard-io-syntax
+    (let ((*read-eval* nil) (*readtable* (copy-readtable nil)))
+      ;; No reader dispatch, including evaluation, structure constructors or circular data.
+      (set-macro-character #\# (lambda (s c) (declare (ignore s c)) (error "Invalid layout syntax")))
+      (let ((spec (read stream t)) (end (gensym)))
+        (unless (eq end (read stream nil end)) (error "Trailing layout data"))
+        spec))))
+
+(defun layout-rows (spec)
+  (unless (and (= 3 (or (list-length spec) -1)) (eq (first spec) :bar-layout)
+               (eql (second spec) 1) (list-length (third spec)))
+    (error "Invalid bar layout header"))
+  (let ((seen nil))
+    (dolist (row (third spec))
+      (unless (and (= 5 (or (list-length row) -1)) (symbolp (first row)) (first row)
+                   (not (member (first row) seen)) (member (second row) '(:front-panel :top-strip))
+                   (member (third row) '(:left :center :right)) (integerp (fourth row))
+                   (typep (fifth row) 'boolean))
+        (error "Invalid or duplicated bar layout item"))
+      (push (first row) seen)))
+  (copy-tree (third spec)))
+
+(defun load-layout-setting (name value)
+  (declare (ignore name))
+  (setf *bar-layout* (unless (zerop (length value))
+                       (with-input-from-string (in value) (layout-rows (read-layout in)))))
+  (bar-definitions-changed))
+
+(defun valid-layout-string-p (text)
+  (and (stringp text)
+       (or (zerop (length text))
+           (handler-case (with-input-from-string (in text) (layout-rows (read-layout in)) t)
+             (error () nil)))))
+
+(define-setting :bar-layout (satisfies valid-layout-string-p) ""
+  "Saved Front Panel and top strip item positions and visibility.")
+(register-setting-observer :bar-layout 'load-layout-setting)
+
+(defun apply-bar-layout (spec)
+  "Apply a complete layout spec or read it from a pathname. Validate before publishing."
+  (when (or (pathnamep spec) (stringp spec))
+    (setf spec (with-open-file (in spec) (read-layout in))))
+  (layout-rows spec)
+  (setf (setting-value :bar-layout) (with-standard-io-syntax (write-to-string spec)))
+  spec)
+
+(defun set-bar-item-enabled (name enabled)
+  (check-type enabled boolean)
+  (let* ((item (or (bar-item name) (error "Unknown bar item ~S" name)))
+         (spec (export-bar-layout)))
+    (setf (fifth (assoc (instrument-name item) (third spec))) enabled)
+    (apply-bar-layout spec)
+    enabled))
+
+(defun move-bar-item (name direction)
+  "Move one place :LEFT or :RIGHT on the item's current bar, crossing slot groups as needed."
+  (check-type direction (member :left :right))
+  (let* ((item (or (bar-item name) (error "Unknown bar item ~S" name)))
+         (items (list-bar-items :bar (bar-item-bar item)))
+         (pos (position item items))
+         (to (+ pos (if (eq direction :left) -1 1))))
+    (when (< -1 to (length items))
+      (let ((spec (export-bar-layout)) (slots (mapcar #'bar-item-slot items)))
+        (rotatef (nth pos items) (nth to items))
+        (loop for entry in items for slot in slots for i from 0
+              for row = (assoc (instrument-name entry) (third spec))
+              do (setf (third row) slot (fourth row) i))
+        (apply-bar-layout spec)))
+    item))
+
+(defun remove-bar-widget (name)
+  "Unregister a retained widget and discard its saved position."
+  (let ((old (find name *widgets* :key #'instrument-name)))
+    (when old
+      (setf *widgets* (remove old *widgets*))
+      (let ((spec (export-bar-layout)))
+        (setf (third spec) (remove name (third spec) :key #'first))
+        (apply-bar-layout spec))
+      t)))
+
+;;; Each panel owns its widget trees. Geometry is relative to the widget root
+;;; for toolkit events, canvas-local for painting, and screen-local for picking.
+(defclass bar-mount ()
+  ((item :initarg :item :reader mounted-item)
+   (panel :initarg :panel :reader mount-panel)
+   (surface :initarg :surface :reader mount-surface)
+   (root :initarg :root :reader mount-root)
+   (x :initform 0 :accessor mount-x) (y :initform 0 :accessor mount-y)
+   (visible :initform nil :accessor mount-visible-p)
+   (dirty :initform t :accessor native-window-dirty-p)
+   (damage :initform nil :accessor generix.windows::window-damage)))
+
+(defvar *backend-panels* (make-hash-table :weakness :key))
+
+(defun dirty-mount (mount)
+  (let* ((fp (mount-panel mount)) (s (panel-session fp)))
+    (when (mount-visible-p mount)
+      (ecase (mount-surface mount)
+        (:front-panel (setf (front-panel-dirty-p fp) t))
+        (:top-strip (when s (setf (generix.session::session-top-bar-dirty-p s) t)))
+        (:drawer (when s (setf (engine-subpanel-texture (generix.session:session-engine s))
+                               +hal-handle-null+)))))))
+
+(defmethod (setf native-window-dirty-p) :after (value (mount bar-mount))
+  (when value (dirty-mount mount)))
+
+(defun sync-bar-grab (fp)
+  (when (panel-session fp) (generix.session::sync-input-grab (panel-session fp))))
+
+(defun release-bar-capture (fp &key cancel)
+  (when (captured-mount fp)
+    (let ((node (captured-node fp)) (button (captured-button fp)))
+      (setf (captured-mount fp) nil (captured-node fp) nil (captured-button fp) nil)
+      (when cancel
+        (pushnew button (pending-release fp))
+        (generix.ui:ui-handle-pointer node :cancel 0 0 button 0))
+      (sync-bar-grab fp))))
+
+(defmethod generix.ui::host-repair-input ((mount bar-mount) root)
+  (let ((fp (mount-panel mount)))
+    (when (and (eq mount (captured-mount fp))
+               (not (generix.ui::eligible-p (captured-node fp) root)))
+      (release-bar-capture fp :cancel t))))
+
+(defmethod generix.ui::host-presentation-action ((mount bar-mount) node action)
+  (let ((session (panel-session (mount-panel mount))))
+    (when session (generix.ui::host-presentation-action session node action))))
+
+(defun bar-mount-for (fp item surface)
+  (or (find-if (lambda (m) (and (eq item (mounted-item m)) (eq surface (mount-surface m))))
+               (panel-mounts fp))
+      (let* ((node (funcall (if (eq surface :drawer) (widget-drawer item) (widget-builder item))))
+             (root (progn
+                     (check-type node generix.ui:ui-node)
+                     (when (or (generix.ui:ui-parent node)
+                               (and (typep node 'generix.ui:ui-root) (generix.ui::root-window node)))
+                       (error "The builder for ~S returned an already mounted widget." (instrument-name item)))
+                     (if (typep node 'generix.ui:ui-root) node
+                         (make-instance 'generix.ui:ui-root :children (list node)))))
+             (mount (make-instance 'bar-mount :item item :panel fp :surface surface :root root)))
+        (setf (generix.ui::root-window root) mount (generix.ui::root-host root) mount)
+        (push mount (panel-mounts fp))
+        mount)))
+
+(defun paint-bar-widget (fp item surface canvas x y w h sx sy)
+  (let* ((mount (bar-mount-for fp item surface)) (root (mount-root mount)))
+    (setf (mount-visible-p mount) t (mount-x mount) (+ sx x) (mount-y mount) (+ sy y)
+          (generix.ui::root-origin-x root) x (generix.ui::root-origin-y root) y)
+    (generix.ui::ensure-layout root w h)
+    (generix.ui:ui-render root canvas (active-theme) root)
+    (setf (generix.windows::window-damage mount) nil (native-window-dirty-p mount) nil)
+    mount))
+
+(defun prepare-bar (fp engine surface)
+  (unless (eql (theme-generation) (panel-generation fp))
+    (release-bar-capture fp :cancel t)
+    (when (front-panel-open-drawer fp) (setf (engine-subpanel-texture engine) +hal-handle-null+))
+    (setf (panel-generation fp) (theme-generation)))
+  (dolist (mount (panel-mounts fp))
+    (when (eq surface (mount-surface mount)) (setf (mount-visible-p mount) nil)))
+  (let ((session generix.session:*active-session*))
+    (when (and session (eq fp (generix.session:session-front-panel session))
+               (eq engine (generix.session:session-engine session))
+               (null (panel-session fp)))
+      (let ((next (engine-input-callback engine)))
+        (setf (panel-session fp) session (gethash fp *bar-panels*) t
+              (gethash (engine-backend engine) *backend-panels*) fp
+              (engine-input-callback engine)
+              (lambda (kind a b c d &optional (mods 0))
+                (unless (route-bar-input fp kind a b c d mods)
+                  (when next (funcall next kind a b c d mods)))))))))
+
+(defun active-mount-p (m)
+  (and m (mount-visible-p m)
+       (let ((fp (mount-panel m)))
+         (ecase (mount-surface m)
+           (:drawer (eq (front-panel-open-drawer fp) (mounted-item m)))
+           (:top-strip (and (panel-session fp)
+                            (/= +hal-handle-null+ (engine-top-bar-texture
+                                                  (generix.session:session-engine (panel-session fp))))))
+           (:front-panel t)))))
+
+(defun bar-pick (fp sx sy &optional surface)
+  (loop for m in (panel-mounts fp) when (and (or (null surface) (eq surface (mount-surface m)))
+                                              (active-mount-p m))
+        do (let ((node (generix.ui:ui-hit-test (mount-root m) (- (floor sx) (mount-x m))
+                                               (- (floor sy) (mount-y m)))))
+             (when node (return (values m node))))))
+
+(defun widget-hit-box (fp surface sx sy)
+  (multiple-value-bind (m node) (bar-pick fp sx sy surface)
+    (when node
+      (make-presentation-box :x (+ (mount-x m) (generix.ui:ui-x node))
+                             :y (+ (mount-y m) (generix.ui:ui-y node))
+                             :w (generix.ui:ui-w node) :h (generix.ui:ui-h node)
+                             :object (generix.ui:ui-object node) :ptype (generix.ui:ui-ptype node)
+                             :label (generix.ui:ui-mouse-doc node)
+                             :action-fn (lambda (hud eng)
+                                          (declare (ignore hud eng))
+                                          (bar-button fp m node sx sy 272 1 0)
+                                          (bar-button fp m node sx sy 272 0 0))))))
+
+(defun bar-focus (fp mount node)
+  (let ((old (focused-mount fp)))
+    (unless (eq old mount)
+      (when old (generix.ui:ui-focus (mount-root old) nil))
+      (setf (focused-mount fp) mount
+            (panel-focus-surface fp) (and mount (panel-session fp) (engine-focused-surface-id
+                                                (generix.session:session-engine (panel-session fp))))))
+    (when mount (generix.ui:ui-focus (mount-root mount) node))
+    (unless (eq old mount) (sync-bar-grab fp))))
+
+(defun bar-hover (fp mount node)
+  (let ((old (hovered-mount fp)))
+    (when (and old (not (eq old mount))) (generix.ui::set-hover (mount-root old) nil))
+    (setf (hovered-mount fp) mount)
+    (when mount
+      (generix.ui::set-hover (mount-root mount) node)
+      (multiple-value-bind (label left mid right) (generix.ui:ui-mouse-doc node)
+        (front-panel-set-mouse-doc fp label left mid right (generix.ui:ui-object node))))))
+
+(defun bar-button (fp mount node sx sy button state mods)
+  (let* ((root (mount-root mount)) (x (- (floor sx) (mount-x mount))) (y (- (floor sy) (mount-y mount)))
+         (phase (if (= state 1) :press :release))
+         (generix.ui::*captured-target* (captured-node fp)))
+    (when (and (= button 272) (= state 1))
+      (let ((focus (loop for n = node then (generix.ui:ui-parent n) while n
+                         when (generix.ui:ui-focusable-p n) return n)))
+        (bar-focus fp (and focus mount) focus)))
+    (unwind-protect
+         (loop for n = node then (generix.ui:ui-parent n) while n do
+           (multiple-value-bind (handled capture) (generix.ui:ui-handle-pointer n phase x y button mods)
+             (when handled
+               (when (and capture (= state 1) (active-mount-p mount) (generix.ui::eligible-p capture root))
+                 (setf (captured-mount fp) mount (captured-node fp) capture (captured-button fp) button)
+                 (sync-bar-grab fp))
+               (return)))
+           finally (when (and (= state 1) (member button '(273 274)))
+                     (generix.ui::host-presentation-action mount node (generix.ui:ui-pointer-action node button))))
+      (when (and (zerop state) (eql button (captured-button fp))) (release-bar-capture fp))))
+  t)
+
+(defun reconcile-bar-input (fp)
+  (let ((focus (focused-mount fp)) (capture (captured-mount fp)))
+    (when (and focus (or (not (active-mount-p focus))
+                         (and (panel-session fp)
+                              (/= (panel-focus-surface fp)
+                                  (engine-focused-surface-id (generix.session:session-engine (panel-session fp)))))))
+      (bar-focus fp nil nil))
+    (when (and capture (not (active-mount-p capture))) (release-bar-capture fp :cancel t))
+    (when (and (hovered-mount fp) (not (active-mount-p (hovered-mount fp)))) (bar-hover fp nil nil))))
+
+(defun route-bar-input (fp kind a b c d mods)
+  (let* ((s (panel-session fp)) (eng (generix.session:session-engine s))
+         (generix.session:*active-session* s)
+         (generix.ui::*input-engine* eng))
+    (unless (member kind '(:key :pointer-motion :pointer-axis :pointer-button))
+      (return-from route-bar-input nil))
+    (reconcile-bar-input fp)
+    (when (and (eq kind :pointer-button) (zerop d) (member c (pending-release fp)))
+      (setf (pending-release fp) (delete c (pending-release fp)))
+      (return-from route-bar-input t))
+    (when (or (engine-locked-p eng)
+              (and (/= +hal-handle-null+ (engine-fullscreen-surface-id eng))
+                   (let ((entry (generix.tier1::%find-surface-entry eng (engine-fullscreen-surface-id eng))))
+                     (and entry (eq (surface-entry-activity entry) (engine-active-activity eng)))))
+              (generix.session::switcher-ids s)
+              (generix.session::capture-window s) (generix.session::%session-drag-mode s)
+              (generix.overlay:hud-probe-mode-p (generix.session:session-hud s)))
+      (release-bar-capture fp :cancel t)
+      (bar-focus fp nil nil)
+      (bar-hover fp nil nil)
+      (return-from route-bar-input nil))
+    (when (eq kind :key)
+      (return-from route-bar-input
+        (when (and (focused-mount fp) (not (logtest c #x48)))
+          (let ((root (mount-root (focused-mount fp))))
+            (or (loop for n = (generix.ui:ui-focused-node root) then (generix.ui:ui-parent n) while n
+                      thereis (generix.ui:ui-handle-key n a b c d))
+                (and (= d 1) (member b '(#xff09 #xfe20)) (generix.ui::traverse-focus root (logbitp 0 c))))))))
+    (let* ((sx (if (eq kind :pointer-axis) (engine-pointer-x eng) a))
+           (sy (if (eq kind :pointer-axis) (engine-pointer-y eng) b))
+           (capture (captured-mount fp)))
+      (multiple-value-bind (mount node)
+          (if capture (values capture (captured-node fp))
+              (unless (generix.notifications:toast-hit-test sx sy) (bar-pick fp sx sy)))
+        (case kind
+          (:pointer-motion
+           (bar-hover fp mount node)
+           (when mount
+             (generix.session::%change-hover-window s nil)
+             (generix.session::%set-cursor-shape-cached s +hal-cursor-pointer+)
+             (let ((generix.ui::*captured-target* (captured-node fp)))
+               (generix.ui:ui-handle-pointer node :motion (- (floor sx) (mount-x mount))
+                                             (- (floor sy) (mount-y mount)) 0 mods))
+             t))
+          (:pointer-axis
+           (when mount
+             (loop for n = node then (generix.ui:ui-parent n) while n
+                   thereis (generix.ui:ui-handle-scroll n a b c))
+             t))
+          (:pointer-button
+           (cond ((and capture (/= c (captured-button fp)))
+                  (when (= d 1) (pushnew c (pending-release fp))) t)
+                 (mount
+                  (when (and (= d 1) (not (eq (mount-surface mount) :drawer)))
+                    (front-panel-close-drawers fp))
+                  (bar-button fp mount node sx sy c d mods))
+                 ((= d 1) (bar-focus fp nil nil) nil))))))))
+
+;; Preserve the session's keyboard/probe/lock grab bits when a bar owns input.
+(defmethod backend-set-input-grab :around (backend flags)
+  (let ((fp (gethash backend *backend-panels*)))
+    (call-next-method backend
+                      (logior flags (if (and fp (captured-mount fp)) +hal-grab-pointer+ 0)
+                              (if (and fp (focused-mount fp)) +hal-grab-keyboard+ 0)))))
+
+(defun forget-mount (fp m)
+  (when (eq m (captured-mount fp)) (release-bar-capture fp :cancel t))
+  (when (eq m (focused-mount fp)) (bar-focus fp nil nil))
+  (when (eq m (hovered-mount fp)) (bar-hover fp nil nil))
+  (when (eq (mounted-item m) (front-panel-open-drawer fp)) (front-panel-close-drawers fp))
+  (setf (mount-visible-p m) nil
+        (generix.ui::root-window (mount-root m)) nil
+        (generix.ui::root-host (mount-root m)) nil))
+
+(defun bar-definitions-changed ()
+  (loop for fp being the hash-keys of *bar-panels*
+        for s = (panel-session fp)
+        when (and s (generix.session:session-running-p s)) do
+          (setf (panel-mounts fp)
+                (loop for m in (panel-mounts fp) for item = (mounted-item m)
+                      if (and (eq item (bar-item (instrument-name item))) (bar-item-enabled-p item)
+                              (or (eq :drawer (mount-surface m))
+                                  (eq (mount-surface m) (bar-item-bar item))))
+                        collect m else do (forget-mount fp m))
+                (front-panel-dirty-p fp) t
+                (generix.session::session-top-bar-dirty-p s) t)
+          (dolist (win (generix.session:session-native-windows s))
+            (when (and (native-window-live-p win) (typep (native-window-app win) 'bar-customizer-app))
+              (refresh-customizer (native-window-app win))))))
+
+;;; The status strip is painted by the legacy apps renderer. Composite its
+;;; retained bays into the same CPU pixels at the existing texture upload.
+;;; Its activity/layout buttons keep their original geometry and hit boxes.
+(defun paint-top-items (canvas fp items)
+  (let* ((s (panel-session fp)) (eng (generix.session:session-engine s))
+         (theme (active-theme)) (ramp (theme-chrome-ramp theme))
+         (boxes generix.apps:*top-bar-hit-boxes*)
+         (x (+ 6 (loop for b in boxes maximize (+ (presentation-box-x b) (presentation-box-w b)))))
+         (end (- (canvas-width canvas) 4)) (h (- (canvas-height canvas) 4)))
+    (prepare-bar fp eng :top-strip)
+    (when (and items (< x end))
+      (dolist (item items)
+        (let ((w (if (typep item 'bar-widget) (min (- end x) (instrument-width item))
+                     (instrument-width item)))
+              (anchor x))
+          (when (and (plusp w) (<= (+ x w) end))
+            (canvas-fill-rect canvas x 2 w h (bevel-ramp-base ramp))
+            (if (typep item 'bar-widget)
+                (let ((arrow (if (widget-drawer item) (min w 16) 0)))
+                  (paint-bar-widget fp item :top-strip canvas x 2 (- w arrow) h 0 0)
+                  (when (plusp arrow)
+                    (let ((ax (+ x w (- arrow))) (open (eq item (front-panel-open-drawer fp))))
+                      (canvas-fill-bevel-rect canvas ax 2 arrow h (bevel-ramp-base ramp)
+                                              (bevel-ramp-hi ramp) (bevel-ramp-lo ramp))
+                      (canvas-draw-triangle canvas (+ ax (floor arrow 2)) (floor h 2) 3 :down (bevel-ramp-fg ramp))
+                      (push (make-presentation-box
+                             :x ax :y 2 :w arrow :h h :object item :label (%instrument-doc item)
+                             :ptype 'presentation-object :action-fn
+                             (lambda (hud engine) (declare (ignore hud engine))
+                               (unless open (front-panel-toggle-drawer fp item anchor))))
+                            generix.apps:*top-bar-hit-boxes*))))
+                (let ((instrument item))
+                  (with-canvas-clip (canvas x 2 w h)
+                    (instrument-render instrument canvas x 2 w h eng fp theme))
+                  (push (make-presentation-box
+                         :x x :y 2 :w w :h h :object instrument :label (%instrument-doc instrument)
+                         :ptype 'presentation-object :action-fn
+                         (lambda (hud engine) (declare (ignore hud)) (instrument-handle-click instrument engine fp)))
+                        generix.apps:*top-bar-hit-boxes*)))
+            (incf x (+ w 4))))))))
+
+(defmethod backend-upload-texture :before (backend texture-id x y w h sap stride)
+  (declare (ignore w h sap stride))
+  (let* ((fp (gethash backend *backend-panels*)) (s (and fp (panel-session fp))))
+    (when (and s (zerop x) (zerop y) (= texture-id (generix.session::session-top-bar-tex s)))
+      (paint-top-items (generix.session:session-top-bar-canvas s) fp
+                       (list-bar-items :bar :top-strip :enabled-only t)))))
+
+(defclass bar-customizer-app (generix.ui:ui-window-app)
+  ((rows :initform (make-instance 'generix.ui:ui-vstack :gap 3 :padding 2) :reader customizer-rows))
+  (:default-initargs :title "Bar Customizer"))
+
+(defun customizer-row (item first-p last-p)
+  (let ((name (instrument-name item)))
+    (flet ((move-button (label direction enabled)
+             (make-instance 'generix.ui:ui-button :label label :id (list name direction)
+                            :enabled-p enabled :action (lambda (n) (declare (ignore n)) (move-bar-item name direction)))))
+      (make-instance 'generix.ui:ui-hstack :padding 0 :gap 5
+                     :children
+                     (list (make-instance 'generix.ui:ui-toggle :label "Show" :id (list name :enabled)
+                                          :value (bar-item-enabled-p item)
+                                          :action (lambda (n) (set-bar-item-enabled name (generix.ui:ui-value n))))
+                           (make-instance 'generix.ui:ui-presentation-chip :object item :id (list name :inspect) :weight 1
+                                          :label (string-capitalize (substitute #\Space #\- (symbol-name name))))
+                           (move-button "Left" :left (not first-p))
+                           (move-button "Right" :right (not last-p)))))))
+
+(defun refresh-customizer (app)
+  (generix.ui:ui-rebuild-children
+   (customizer-rows app)
+   (loop for bar in '(:front-panel :top-strip) for items = (list-bar-items :bar bar)
+         append (cons (make-instance 'generix.ui:ui-label
+                                     :label (if (eq bar :front-panel) "Front Panel" "Top Strip"))
+                      (loop for (item . rest) on items for i from 0
+                            collect (customizer-row item (zerop i) (null rest)))))))
+
+(defmethod initialize-instance :after ((app bar-customizer-app) &key)
+  (generix.ui:ui-attach (generix.ui:ui-app-root app)
+                        (make-instance 'generix.ui:ui-scroll-view :children (list (customizer-rows app))))
+  (refresh-customizer app))
+
+(define-application bar-customizer (:title "Bar Customizer")
+  "Arrange the live desktop bars." (make-instance 'bar-customizer-app))
+
+(define-command open-bar-customizer ((object presentation-object)) ()
+  "Toggle and reorder instruments and retained widgets on the live desktop."
+  (declare (ignore object))
+  (let ((s generix.session:*active-session*))
+    (when s
+      (let ((win (launch-application 'bar-customizer (generix.session:session-engine s))))
+        (push win (generix.session:session-native-windows s))
+        (invoke-command 'generix.session:focus-window (window-entry win))
+        win))))
+
 ;;; 3. Default Built-In Lisp-Machine Hardware Instruments (4 Console Bays)
 ;;; ---------------------------------------------------------------------------
 
@@ -304,6 +856,7 @@ instrument named AFTER, or the last bay; redefinition keeps its bay."
               (tstr (format nil "~2,'0D:~2,'0D" hr min))
               (lstr (case (engine-layout-mode engine)
                       (:master-stack "MASTER")
+                      (:bsp "BSP")
                       (:tabbed "TABBED")
                       (:monocle "MONOCLE")
                       (:floating "FLOAT")
@@ -671,22 +1224,42 @@ integrated Genera Mouse-Documentation Strip into CANVAS."
       (incf x 8)
 
       ;; Right Wing: Extensible Live Lisp-Machine Hardware Instruments!
+      (prepare-bar fp engine :front-panel)
       (let ((inst-limit (- w 22)))
-        (dolist (inst (list-panel-instruments))
-          (let ((iw (instrument-width inst)))
-            (when (<= (+ x iw) inst-limit)
-              (instrument-render inst canvas x 5 iw (- main-h 10) engine fp th)
-              (let ((cur-inst inst))
-                (rec x 5 iw (- main-h 10) cur-inst 'presentation-object
-                     (format nil "[INSTRUMENT:~A]" (instrument-name cur-inst))
-                     (lambda (hh e)
-                       (declare (ignore hh))
-                       (front-panel-close-drawers fp)
-                       (instrument-handle-click cur-inst e fp))))
+        (dolist (inst (list-bar-items :bar :front-panel :enabled-only t))
+          (let ((iw (if (typep inst 'bar-widget) (min (- inst-limit x) (instrument-width inst))
+                        (instrument-width inst))))
+            (when (and (plusp iw) (<= (+ x iw) inst-limit))
+              (if (typep inst 'bar-widget)
+                  (let* ((drawer (widget-drawer inst)) (dy (if drawer 14 0))
+                         (anchor (+ screen-x x)))
+                    (when drawer
+                      (canvas-fill-bevel-rect canvas x 5 iw dy (bevel-ramp-base cr)
+                                              (bevel-ramp-hi cr) (bevel-ramp-lo cr))
+                      (canvas-draw-triangle canvas (+ x (floor iw 2)) 12 3 :up (bevel-ramp-fg cr))
+                      (rec x 5 iw dy (list :drawer (instrument-name inst)) 'presentation-object
+                           (%instrument-doc inst)
+                           (lambda (hud engine)
+                             (declare (ignore hud engine))
+                             (front-panel-toggle-drawer fp inst anchor))))
+                    (paint-bar-widget fp inst :front-panel canvas x (+ 5 dy) iw (- main-h 10 dy)
+                                      screen-x screen-y))
+                  (progn
+                    (instrument-render inst canvas x 5 iw (- main-h 10) engine fp th)
+                    (let ((cur-inst inst))
+                      (rec x 5 iw (- main-h 10) cur-inst 'presentation-object
+                           (format nil "[INSTRUMENT:~A]" (instrument-name cur-inst))
+                           (lambda (hh e)
+                             (declare (ignore hh))
+                             (front-panel-close-drawers fp)
+                             (instrument-handle-click cur-inst e fp))))))
               (incf x (+ iw 6))))))
 
       ;; Right sculpted handle
       (draw-handle (- w 18))
+      (rec (- w 18) 6 12 (- main-h 12) (find-command 'open-bar-customizer) 'desktop-command
+           "Customize bars" (lambda (hud engine) (declare (ignore hud engine))
+                              (invoke-command 'open-bar-customizer nil)))
 
       ;; Bottom Integrated Genera Mouse-Documentation Strip!
       (let ((my main-h))
@@ -706,6 +1279,7 @@ integrated Genera Mouse-Documentation Strip into CANVAS."
           (canvas-draw-text canvas (truncate-text hints max-hint-ch)
                             12 (+ my 5) (theme-syn-kw th) :font :mono-small)
           (canvas-draw-text canvas obj-str obj-x (+ my 5) (theme-syn-num th) :font :mono-small))))
+    (reconcile-bar-input fp)
     (setf (front-panel-hit-boxes fp) (nreverse boxes)
           (front-panel-dirty-p fp) nil)))
 
@@ -762,8 +1336,13 @@ integrated Genera Mouse-Documentation Strip into CANVAS."
     (canvas-fill-bevel-rect canvas 4 4 (- w 8) 20
                             (bevel-ramp-base ar) (bevel-ramp-hi ar) (bevel-ramp-lo ar)
                             :bevel 1)
-    (canvas-draw-text canvas (format nil "~A DRAWER" drawer)
-                      10 7 (bevel-ramp-fg ar) :font :ui-bold)
+    (with-canvas-clip (canvas 8 4 (- w 16) 20)
+      (canvas-draw-text canvas (if (typep drawer 'bar-item)
+                                   (string-capitalize (substitute #\Space #\- (symbol-name (instrument-name drawer))))
+                                   (format nil "~A DRAWER" drawer))
+                        10 7 (bevel-ramp-fg ar) :font :ui-bold))
+    (when (typep drawer 'bar-widget)
+      (paint-bar-widget fp drawer :drawer canvas 6 y (- w 12) (- h y 6) screen-x screen-y))
     ;; Clickable Motif item buttons
     (dolist (spec items)
       (destructuring-bind (lbl fn) spec
