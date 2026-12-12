@@ -109,6 +109,7 @@
    #:launch-docs-window
    #:open-editor
    #:open-workbench
+   #:open-side2-mission-control
    #:open-shell
    #:open-palette
    #:open-launcher
@@ -836,6 +837,49 @@
    #:export-user-config
    #:load-user-config))
 
+(defpackage #:generix.side2
+  (:use #:cl #:generix.protocol #:generix.windows)
+  (:documentation "Passive side2d companion client: shim FFI, interned object model, commands.")
+  (:export
+   ;; Shim and protocol
+   #:load-side2-library #:side2-available-p #:side2-protocol-info #:default-socket-path
+   #:side2-wire-fixture #:side2-decode-frame #:decode-event #:side2-decode-error
+   ;; Connections
+   #:side2-endpoint #:side2-forwarded-endpoint #:endpoint-name #:endpoint-label
+   #:endpoint-socket-path #:endpoint-remote-host #:endpoint-remote-socket
+   #:endpoint-mode #:endpoint-resize-policy #:endpoint-may-publish-editor-context-p
+   #:endpoint-state #:endpoint-message #:endpoint-attempt #:endpoint-retry-ms
+   #:endpoint-synced-p #:endpoint-daemon #:endpoint-counters
+   #:side2-connect #:side2-disconnect #:side2-disconnect-all #:side2-endpoints
+   #:side2-poll #:side2-model-generation #:*side2-event-hook*
+   ;; Object model
+   #:side2-object #:side2-object-daemon #:side2-object-id
+   #:side2-daemon #:side2-daemon-id #:side2-daemon-endpoint #:side2-daemon-version
+   #:side2-daemon-workspace-rev #:side2-daemon-active-space-id #:side2-daemon-spaces
+   #:side2-daemon-terminals #:side2-daemon-buffers #:side2-daemon-agents
+   #:side2-daemon-prompts #:side2-daemon-live-p #:side2-daemons
+   #:side2-space #:side2-space-name #:side2-space-cwd #:side2-space-active-tab-id
+   #:side2-space-tabs #:side2-space-labels
+   #:side2-tab #:side2-tab-space #:side2-tab-title #:side2-tab-pinned-p #:side2-tab-panes
+   #:side2-tab-labels
+   #:side2-pane #:side2-pane-tab #:side2-pane-index #:side2-pane-kind #:side2-pane-terminal
+   #:side2-pane-buffer #:side2-pane-name #:side2-pane-harness #:side2-pane-cwd
+   #:side2-pane-active-p #:side2-pane-label
+   #:side2-terminal #:side2-terminal-cols #:side2-terminal-rows #:side2-terminal-alive-p
+   #:side2-terminal-exit-status #:side2-terminal-attention-p #:side2-terminal-unread-p
+   #:side2-terminal-agent #:side2-terminal-pane #:side2-find-terminal
+   #:side2-buffer #:side2-buffer-path #:side2-buffer-revision #:side2-buffer-dirty-p
+   #:side2-agent #:side2-agent-state #:side2-agent-harness #:side2-agent-detail
+   #:side2-agent-source #:side2-agent-external-session-id #:side2-agent-seq
+   #:side2-agent-terminal #:side2-agent-name #:side2-find-agent #:side2-all-agents
+   #:side2-agent-summary #:agent-state-label
+   #:side2-prompt #:side2-prompt-epoch #:side2-prompt-session-id #:side2-prompt-question
+   #:side2-prompt-options #:side2-prompt-status #:side2-prompt-choice #:side2-prompt-agent
+   #:side2-prompt-open-p #:side2-open-prompts #:side2-send-prompt-answer
+   #:display-text
+   ;; Commands
+   #:side2-answer-prompt #:side2-cancel-prompt #:side2-reconnect #:side2-refresh))
+
 (defpackage #:generix.front-panel
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
         #:generix.tier1 #:generix.worker #:generix.canvas #:generix.theme #:generix.windows
@@ -928,6 +972,13 @@
   (:export #:lisp-workbench #:workbench-app #:ui-code-view #:code-buffer #:workbench-code
            #:workbench-sync #:workbench-evaluate #:refresh-explorer #:result-object))
 
+(defpackage #:generix.side2-ui
+  (:use #:cl #:generix.ui #:generix.protocol #:generix.windows #:generix.canvas #:generix.theme
+        #:generix.notifications #:generix.side2)
+  (:documentation "Side2 Mission Control window and the desktop toasts for waiting agents.")
+  (:export #:side2-mission-control #:mission-control-app #:mission-control-sync
+           #:side2-flush-attention #:ensure-side2-connection #:*side2-auto-connect*))
+
 (defpackage #:generix.session
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
         #:generix.tier1 #:generix.worker #:generix.canvas #:generix.theme
@@ -949,6 +1000,7 @@
    #:session-inspector-win
    #:session-editor-win
    #:session-workbench-win
+   #:session-side2-win
    #:session-incidents
    #:session-shell-win
    #:session-palette-win
@@ -996,6 +1048,7 @@
    #:launch-docs-window
    #:open-editor
    #:open-workbench
+   #:open-side2-mission-control
    #:open-shell
    #:open-palette
    #:open-launcher

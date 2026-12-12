@@ -7,6 +7,9 @@ MOCK_SO     := $(BUILD_DIR)/libhal_mock.so
 WLROOTS_SO  := $(BUILD_DIR)/libhal_wlroots.so
 FONT_SO     := $(BUILD_DIR)/libgenerix_font.so
 PTY_SO      := $(BUILD_DIR)/libgenerix_pty.so
+SIDE2_SO    := $(BUILD_DIR)/libgenerix_side2.so
+SIDE2_MOCK_SO := $(BUILD_DIR)/libgenerix_side2_mock.so
+SIDE2_PROTO_O := $(BUILD_DIR)/side2_protocol.o
 XDG_HDR     := $(BUILD_DIR)/xdg-shell-protocol.h
 
 WAYLAND_PROTOCOLS := $(shell pkg-config --variable=pkgdatadir wayland-protocols 2>/dev/null)
@@ -15,9 +18,18 @@ WLR_LIBS          := $(shell pkg-config --libs wlroots-0.20 wayland-server xkbco
 FT_CFLAGS         := $(shell pkg-config --cflags freetype2 2>/dev/null)
 FT_LIBS           := $(shell pkg-config --libs freetype2 2>/dev/null)
 
-.PHONY: all mock wlroots font pty check-wlroots-deps check-font-deps build-container test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
+# Optional side2d companion client. The wire codec is compiled from a side2
+# checkout, so hosts without one (or without a C++20 compiler) simply skip it.
+SIDE2_DIR   ?= /home/swatson/Repos/side2
+CXX         ?= g++
+# -O1 without debug info: the 110-way std::variant codec needs over 2 GiB and
+# minutes of compiler time at -O2 -g, and only carries control-plane traffic.
+SIDE2_CXXFLAGS := -std=c++20 -O1 -fPIC -pthread -fvisibility=hidden -I$(SIDE2_DIR)
+SIDE2_AVAILABLE := $(shell test -f $(SIDE2_DIR)/shared/protocol.cpp && command -v $(CXX) >/dev/null 2>&1 && echo yes)
 
-all: mock wlroots font pty
+.PHONY: all mock wlroots font pty side2 side2-mock test-side2 check-wlroots-deps check-font-deps build-container test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
+
+all: mock wlroots font pty side2
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -72,8 +84,31 @@ pty: $(PTY_SO)
 $(PTY_SO): c/pty_helper.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@.tmp c/pty_helper.c -lutil && mv -f $@.tmp $@
 
+ifeq ($(SIDE2_AVAILABLE),yes)
+side2: $(SIDE2_SO)
+side2-mock: $(SIDE2_MOCK_SO)
+
+$(SIDE2_PROTO_O): $(SIDE2_DIR)/shared/protocol.cpp $(SIDE2_DIR)/shared/protocol.hpp | $(BUILD_DIR)
+	$(CXX) $(SIDE2_CXXFLAGS) -c -o $@.tmp.o $(SIDE2_DIR)/shared/protocol.cpp && mv -f $@.tmp.o $@
+
+$(SIDE2_SO): c/side2_shim.cpp $(SIDE2_PROTO_O) | $(BUILD_DIR)
+	$(CXX) $(SIDE2_CXXFLAGS) -Wall -Wextra -Werror $(LDFLAGS) -o $@.tmp c/side2_shim.cpp $(SIDE2_PROTO_O) && mv -f $@.tmp $@
+
+$(SIDE2_MOCK_SO): c/side2_mock.cpp $(SIDE2_PROTO_O) | $(BUILD_DIR)
+	$(CXX) $(SIDE2_CXXFLAGS) -Wall -Wextra -Werror $(LDFLAGS) -o $@.tmp c/side2_mock.cpp $(SIDE2_PROTO_O) && mv -f $@.tmp $@
+else
+side2 side2-mock:
+	@echo "side2 client skipped: no side2 checkout at SIDE2_DIR=$(SIDE2_DIR) or no $(CXX). Generix runs without it."
+endif
+
 test: mock
 	sbcl --noinform --non-interactive --load tests/run-tests.lisp
+
+# Mock-daemon suite, then a headless wlroots screenshot of Mission Control.
+# Both runs skip cleanly on hosts where the side2 shim was not built.
+test-side2: mock wlroots font side2 side2-mock
+	sbcl --noinform --non-interactive --load tests/test-side2.lisp
+	GENERIX_SIDE2_CAPTURE=1 sbcl --noinform --non-interactive --load tests/test-side2.lisp
 
 test-wlroots: wlroots font
 	sbcl --noinform --non-interactive --load tests/test-wlroots.lisp
@@ -136,7 +171,7 @@ test-workbench: mock wlroots font
 	sbcl --noinform --non-interactive --load tests/test-workbench.lisp
 	GENERIX_WORKBENCH_CAPTURE=1 sbcl --noinform --non-interactive --load tests/test-workbench.lisp
 
-test-all: test-workbench-core test-workbench test-ui-toolkit test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-dogfood-a test-dogfood-b-protocols test-dogfood-b-desktop test-dogfood-c-qol test-dogfood-fixes
+test-all: test-workbench-core test-workbench test-ui-toolkit test-side2 test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-dogfood-a test-dogfood-b-protocols test-dogfood-b-desktop test-dogfood-c-qol test-dogfood-fixes
 
 run-nested: wlroots font pty
 	sbcl --noinform --disable-debugger --load scripts/run-nested.lisp

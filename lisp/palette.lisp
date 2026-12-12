@@ -290,6 +290,8 @@
                                 (lisp-shell  (invoke-command 'open-shell nil))
                                 (wm-settings (invoke-command 'open-settings nil))
                                 (document-examiner (invoke-command 'launch-docs-window nil))
+                                (generix.side2-ui:side2-mission-control
+                                 (invoke-command 'open-side2-mission-control nil))
                                 (otherwise (launch-application aname engine)))))
                 items))))
     ;; 2b) Installed Linux XDG .desktop Applications

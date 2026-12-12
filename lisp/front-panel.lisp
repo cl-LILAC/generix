@@ -51,7 +51,9 @@
         for inst = (gethash name *panel-instruments*)
         when inst collect inst))
 
-(defun define-panel-instrument (name &key (width 116) (documentation "") render-fn click-fn)
+(defun define-panel-instrument (name &key (width 116) (documentation "") render-fn click-fn after)
+  "Register instrument NAME. On first registration it takes the bay after the
+instrument named AFTER, or the last bay; redefinition keeps its bay."
   (let ((inst (make-instance 'panel-instrument
                              :name name
                              :width width
@@ -60,7 +62,10 @@
                              :click-fn click-fn)))
     (setf (gethash name *panel-instruments*) inst)
     (unless (member name *panel-instrument-order*)
-      (setf *panel-instrument-order* (append *panel-instrument-order* (list name))))
+      (let ((tail (member after *panel-instrument-order*)))
+        (if tail
+            (setf (cdr tail) (cons name (cdr tail)))
+            (setf *panel-instrument-order* (append *panel-instrument-order* (list name))))))
     inst))
 
 ;;; ---------------------------------------------------------------------------
@@ -214,6 +219,43 @@
       (if ws
           (invoke-command 'inspect-anything (first ws))
           (invoke-command 'launch-docs-window nil)))))
+
+(define-panel-instrument :side2-agents
+  :width 132
+  :after :worker-leds
+  :documentation "Live side2d coding-agent LED bank: link, blocked, working, idle agents and open prompts."
+  :render-fn
+  (lambda (inst c x y w h engine fp th)
+    (declare (ignore inst engine fp))
+    (let ((cr (theme-chrome-ramp th)))
+      (canvas-fill-bevel-rect c x y w h (bevel-ramp-sel cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                              :bevel 2 :sunken-p t)
+      (multiple-value-bind (blocked working idle prompts link) (generix.side2:side2-agent-summary)
+        (let ((link-text (case link
+                           (:connected "LINK") (:connecting "DIAL") (:version-mismatch "VER!")
+                           (:none "OFF") (:unavailable "N/A") (t "DOWN"))))
+          (canvas-draw-text c "SIDE2" (+ x 6) (+ y 4) (bevel-ramp-fg cr) :font :mono-small)
+          (canvas-draw-text c link-text (- (+ x w) (measure-text link-text :font :mono-small) 6)
+                            (+ y 4)
+                            (case link
+                              (:connected (theme-ok-fg th))
+                              ((:none :unavailable) (bevel-ramp-fg cr))
+                              (t (theme-warn-fg th)))
+                            :font :mono-small))
+        (flet ((led (lx ly label count lit)
+                 (canvas-fill-rect c lx (+ ly 3) 9 9 #x0E1216FF)
+                 (canvas-fill-rect c (+ lx 1) (+ ly 4) 7 7 (if (plusp count) lit #x4E5A66FF))
+                 (canvas-draw-text c (format nil "~A ~D" label (min count 99)) (+ lx 13) ly
+                                   (bevel-ramp-fg cr) :font :mono-small)))
+          (let ((left (+ x 7)) (right (+ x 7 (floor w 2))))
+            (led left (+ y 20) "BLK" blocked #xF25567FF)
+            (led right (+ y 20) "RUN" working #xF5B942FF)
+            (led left (+ y 36) "ASK" prompts #xF25567FF)
+            (led right (+ y 36) "IDL" idle #x52D17AFF))))))
+  :click-fn
+  (lambda (inst engine fp)
+    (declare (ignore inst engine fp))
+    (invoke-command 'open-side2-mission-control nil)))
 
 (define-panel-instrument :hook-breaker
   :width 114
