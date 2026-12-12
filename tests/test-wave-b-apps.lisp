@@ -2,8 +2,10 @@
 (require :asdf)
 (asdf:load-asd (truename "generix.asd"))
 (asdf:load-system :generix)
-(load "lisp/ai-quota.lisp")
-(load "lisp/switchyard-app.lisp")
+(unless (find-package :generix.ai-quota)
+  (load "apps/ai-quota/ai-quota.lisp"))
+(unless (find-package :generix.switchyard-app)
+  (load "apps/switchyard/switchyard-app.lisp"))
 (defpackage #:generix.wave-b-tests
   (:use #:cl #:generix.ui #:generix.windows #:generix.protocol #:generix.session #:generix.tier1 #:generix.hal)
   (:local-nicknames (#:q #:generix.ai-quota) (#:sy #:generix.switchyard-app) (#:fp #:generix.front-panel)))
@@ -228,7 +230,7 @@ Path(sys.argv[4]).write_bytes(bytes.fromhex('89504e470d0a1a0a')+chunk(b'IHDR',st
       (let ((host (first (first (ui-rows (first tables)))))
             (bucket (first (q:provider-buckets (first (q:quota-providers))))))
         (sy:refresh-switchyard)
-        (load "lisp/ai-quota.lisp") (load "lisp/switchyard-app.lisp")
+        (load "apps/ai-quota/ai-quota.lisp") (load "apps/switchyard/switchyard-app.lisp")
         (check "Open apps reload while a refresh is in flight" (reload-in-fixture dir))
         (until-refresh s)
         (check "Reload and refresh retain widget and presentation identity"

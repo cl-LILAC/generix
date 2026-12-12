@@ -176,7 +176,7 @@ test-workbench: mock wlroots font
 	$(TEST_SBCL) --load tests/test-workbench.lisp
 	$(TEST_PREP) && GENERIX_WORKBENCH_CAPTURE=1 $(TEST_ENV) sbcl --noinform --non-interactive --load tests/test-workbench.lisp
 
-.PHONY: test-fb-backend test-activities-rules test-desktop-tools test-wave-a-wm
+.PHONY: test-fb-backend test-activities-rules test-desktop-tools test-wave-a-wm test-wave-b-apps test-extensible-bar
 test-fb-backend:
 	$(TEST_SBCL) --load tests/test-fb-backend.lisp
 
@@ -189,7 +189,13 @@ test-desktop-tools: mock wlroots font
 test-wave-a-wm: mock wlroots font
 	$(TEST_SBCL) --load tests/test-wave-a-wm.lisp
 
-test-all: test-fb-backend test-activities-rules test-desktop-tools test-wave-a-wm test-workbench-core test-workbench test-ui-toolkit test-side2 test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-dogfood-a test-dogfood-b-protocols test-dogfood-b-desktop test-dogfood-c-qol test-dogfood-fixes
+test-wave-b-apps: mock wlroots font
+	$(TEST_SBCL) --load tests/test-wave-b-apps.lisp
+
+test-extensible-bar: mock wlroots font
+	$(TEST_SBCL) --load tests/test-extensible-bar.lisp
+
+test-all: test-fb-backend test-activities-rules test-desktop-tools test-wave-a-wm test-wave-b-apps test-extensible-bar test-workbench-core test-workbench test-ui-toolkit test-side2 test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-dogfood-a test-dogfood-b-protocols test-dogfood-b-desktop test-dogfood-c-qol test-dogfood-fixes
 
 run-nested: wlroots font pty
 	sbcl --noinform --disable-debugger --load scripts/run-nested.lisp

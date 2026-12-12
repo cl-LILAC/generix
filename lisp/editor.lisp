@@ -1150,7 +1150,7 @@ mode a trailing newline uses linewise paste semantics."
       (setf (editor-status-message app) "Usage: :grep <pattern>")
       (return-from editor-project-grep nil))
     (when root
-      (dolist (glob '("lisp/*.lisp" "c/*.c" "c/*.h" "tests/*.lisp" "docs/*.md" "scripts/*"))
+      (dolist (glob '("lisp/*.lisp" "apps/*/*.lisp" "c/*.c" "c/*.cpp" "c/*.h" "tests/*.lisp" "docs/*.md" "scripts/*"))
         (dolist (p (ignore-errors (directory (merge-pathnames glob root))))
           (unless (uiop:directory-pathname-p p)
             (let* ((full (namestring p))

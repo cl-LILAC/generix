@@ -1302,7 +1302,7 @@ steps ran while the worker was busy."
 
 ;;; ACCEPT & RELOAD on Generix's own source. The buffer holds this checkout's
 ;;; lisp/side2-ui.lisp, in the mock's memory; the file itself is only read.
-(defvar *ui-source-path* (namestring (truename "lisp/side2-ui.lisp")))
+(defvar *ui-source-path* (namestring (truename "apps/side2/side2-ui.lisp")))
 (defvar *ui* nil "Buffer id of the side2-ui.lisp buffer in the mock.")
 (defun file-octets (path)
   (with-open-file (in path :element-type '(unsigned-byte 8))
@@ -1459,8 +1459,8 @@ steps ran while the worker was busy."
           (if home (sb-posix:setenv "HOME" home 1) (sb-posix:unsetenv "HOME")))))
     ;; Re-evaluate both side2 files in place, as an edited hot reload would.
     (let ((*error-output* (make-broadcast-stream)))
-      (load "lisp/side2-client.lisp")
-      (load "lisp/side2-ui.lisp"))
+      (load "apps/side2/side2-client.lisp")
+      (load "apps/side2/side2-ui.lisp"))
     ;; Collect the compiler's garbage now. The first full GC after compiling
     ;; leaves one deferred allocation (it appears with no stepping at all),
     ;; which must not be charged to the idle gate that follows.

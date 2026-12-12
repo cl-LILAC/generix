@@ -169,7 +169,9 @@
       (when *want-desk* (setf *want-desk* nil) (refresh-switchyard))
       (mapc #'update-desk *desk-windows*)
       (setf (fp:front-panel-dirty-p fp) t)))
-  (when (>= ticks *next-poll*)
+  (when (and (or generix.settings:*auto-save-config-p*
+                 (not (eq *switchyard-source* 'cli-source)))
+             (>= ticks *next-poll*))
     (setf *next-poll* (+ ticks (* 60 internal-time-units-per-second)))
     (refresh-switchyard :full (not (null *desk-windows*)))))
 (pushnew 'poll-switchyard quota::*panel-pollers*)

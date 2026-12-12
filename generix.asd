@@ -1,9 +1,10 @@
-(asdf:defsystem "generix"
-  :description "Symbolics-inspired dynamic Common Lisp desktop environment"
+(asdf:defsystem "generix/core"
+  :description "Generix core compositor, HAL, Motif/BeOS/Amiga themes, retained UI toolkit, and core shell/workbench/side2 session"
   :version "0.1.0"
   :serial t
   :components
-  ((:module "lisp"
+  ((:module "lisp-core"
+    :pathname "lisp"
     :serial t
     :components
     ((:file "package")
@@ -23,14 +24,77 @@
      (:file "editor")
      (:file "shell")
      (:file "palette")
-     (:file "settings")
-     (:file "side2-client")
-     (:file "front-panel")
-     (:file "notifications")
-     (:file "workbench-eval")
+     (:file "settings")))
+   (:module "side2-client"
+    :pathname "apps/side2"
+    :serial t
+    :components
+    ((:file "side2-client")))
+   (:module "lisp-bars"
+    :pathname "lisp"
+    :serial t
+    :components
+    ((:file "front-panel")
+     (:file "notifications")))
+   (:module "workbench"
+    :pathname "apps/workbench"
+    :serial t
+    :components
+    ((:file "workbench-eval")
      (:file "workbench-tour")
-     (:file "workbench")
-     (:file "side2-ui")
-     (:file "session")
-     (:file "file-browser")
-     (:file "process-inspector")))))
+     (:file "workbench")))
+   (:module "side2-ui"
+    :pathname "apps/side2"
+    :serial t
+    :components
+    ((:file "side2-ui")))
+   (:module "lisp-session"
+    :pathname "lisp"
+    :serial t
+    :components
+    ((:file "session")))))
+
+(asdf:defsystem "generix/file-browser"
+  :description "Genera-style typed filesystem and object browser"
+  :version "0.1.0"
+  :depends-on ("generix/core")
+  :components
+  ((:module "apps/file-browser"
+    :serial t
+    :components ((:file "file-browser")))))
+
+(asdf:defsystem "generix/process-inspector"
+  :description "Pure-Lisp /proc process table and lilac-init service inspector"
+  :version "0.1.0"
+  :depends-on ("generix/core")
+  :components
+  ((:module "apps/process-inspector"
+    :serial t
+    :components ((:file "process-inspector")))))
+
+(asdf:defsystem "generix/ai-quota"
+  :description "Passive AI model quota bar instrument and detail view (kde-ai-quota port)"
+  :version "0.1.0"
+  :depends-on ("generix/core")
+  :components
+  ((:module "apps/ai-quota"
+    :serial t
+    :components ((:file "ai-quota")))))
+
+(asdf:defsystem "generix/switchyard"
+  :description "Native Switchyard fleet, lease, compute pool, and artifact desk"
+  :version "0.1.0"
+  :depends-on ("generix/core")
+  :components
+  ((:module "apps/switchyard"
+    :serial t
+    :components ((:file "switchyard-app")))))
+
+(asdf:defsystem "generix"
+  :description "Symbolics-inspired dynamic Common Lisp desktop environment"
+  :version "0.1.0"
+  :depends-on ("generix/core"
+               "generix/file-browser"
+               "generix/process-inspector"
+               "generix/ai-quota"
+               "generix/switchyard"))

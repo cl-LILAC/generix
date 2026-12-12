@@ -186,7 +186,7 @@
   (let ((root (ignore-errors (asdf:system-source-directory :generix)))
         (files '()))
     (when root
-      (dolist (pat '("lisp/*.lisp" "c/*.c" "c/*.h" "tests/*.lisp" "docs/*.md" "scripts/*"
+      (dolist (pat '("lisp/*.lisp" "apps/*/*.lisp" "c/*.c" "c/*.cpp" "c/*.h" "tests/*.lisp" "docs/*.md" "scripts/*"
                      "Makefile" "README.md" "generix.asd"))
         (dolist (p (ignore-errors (directory (merge-pathnames pat root))))
           (unless (uiop:directory-pathname-p p)

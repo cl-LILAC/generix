@@ -318,7 +318,7 @@
   (loop for c across text for cx from x by 8 do
     (generix.canvas::%draw-char-bitmap canvas c cx y 1 color)))
 
-(fp:define-panel-instrument :ai-quota :after :gc-scope :width 105
+(fp:define-panel-instrument :ai-quota :after :side2-agents :width 105
   :documentation "Claude, Codex and Antigravity remaining quota. Open the snapshot."
   :render-fn (lambda (inst c x y w h engine fp th)
                (declare (ignore inst h engine fp))

@@ -206,6 +206,7 @@ pathlib.Path(sys.argv[4]).write_bytes(bytes.fromhex('89504e470d0a1a0a')+chunk(b'
           ;; Exercise actual source redefinition while roots and an input callback are live.
           (load (asdf:system-relative-pathname :generix "lisp/front-panel.lisp") :verbose nil)
           (check "Live system reload completed" (invoke-command 'reload-generix nil))
+          (sb-ext:gc :full t)
           (pump s)
           (check "Reload preserved the mounted tree, preferences and builder count"
                  (and (eq mounted (mount fp :frame-sampler :front-panel)) (= n *builds*))))

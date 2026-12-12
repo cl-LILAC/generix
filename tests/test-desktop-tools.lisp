@@ -3,9 +3,9 @@
 (asdf:load-asd (truename "generix.asd"))
 (asdf:load-system :generix)
 (unless (find-package :generix.file-browser)
-  (load "lisp/file-browser.lisp"))
+  (load "apps/file-browser/file-browser.lisp"))
 (unless (find-package :generix.process-inspector)
-  (load "lisp/process-inspector.lisp"))
+  (load "apps/process-inspector/process-inspector.lisp"))
 
 (defpackage #:generix.desktop-tools-tests
   (:use #:cl #:generix.ui #:generix.windows #:generix.protocol #:generix.session #:generix.tier1 #:generix.hal)
@@ -286,7 +286,7 @@ Path(sys.argv[4]).write_bytes(bytes.fromhex('89504e470d0a1a0a')+chunk(b'IHDR',st
       (close-tool (session-inspector-win s))
       (setf (ui-value (pi-app::process-filter-input process-app)) "")
       (pi-app:sort-processes process-app :rss)
-      (load "lisp/file-browser.lisp") (load "lisp/process-inspector.lisp")
+      (load "apps/file-browser/file-browser.lisp") (load "apps/process-inspector/process-inspector.lisp")
       (check "Live reload preserves both open retained apps"
         (and (reload-in-fixture dir) (eq pt (pi-app::process-table process-app))
              (eq table (fb::browser-table app)) (eq pr (ui-app-root process-app))
