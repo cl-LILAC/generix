@@ -72,16 +72,6 @@
   (values 'presentation-object
           (format nil "#<SRC ~A>" (source-reference-label ref))))
 
-(defmethod inspect-object ((ref source-reference) pane)
-  (pane-text-line pane (format nil "SOURCE REF: ~A" (source-reference-label ref)) :color #x7DCFFFFF)
-  (pane-text-line pane (format nil "PATH:       ~A" (source-reference-path ref)) :color #x9ECE6AFF)
-  (when (source-reference-line ref)
-    (pane-text-line pane (format nil "LINE:       ~D" (source-reference-line ref))))
-  (pane-divider pane)
-  (pane-pill pane "[OPEN IN EDITOR]" ref 'presentation-object
-             :border-rgba #xBB9AF7FF
-             :action-fn (lambda (h e) (declare (ignore h e)) (invoke-command 'edit-source ref))))
-
 (defclass shell-job ()
   ((command    :initarg :command    :reader shell-job-command)
    (pid        :initarg :pid        :initform 0 :accessor shell-job-pid)
@@ -98,21 +88,46 @@
           (format nil "#<JOB pid=~D ~A ~S>"
                   (shell-job-pid job) (shell-job-status job) (shell-job-command job))))
 
-(defmethod inspect-object ((job shell-job) pane)
-  (pane-text-line pane (format nil "SHELL JOB: ~S" (shell-job-command job)) :color #xE0AF68FF)
-  (pane-text-line pane (format nil "PID:       ~D   STATUS: ~S   EXIT: ~S (~Dms)"
-                               (shell-job-pid job) (shell-job-status job)
-                               (shell-job-exit-code job) (%shell-job-elapsed-ms job))
-                  :color #x7DCFFFFF)
-  (pane-text-line pane (format nil "CWD:       ~A" (shell-job-cwd job)) :color #x9AA5CEFF)
-  (when (eq (shell-job-status job) :running)
-    (pane-divider pane)
-    (pane-pill pane "[KILL JOB]" job 'presentation-object
-               :border-rgba #xF7768EFF
-               :action-fn (lambda (h e)
-                            (declare (ignore h e))
-                            (%pty-signal (shell-job-pid job) 9)
-                            (setf (shell-job-status job) :killed)))))
+(defun inspect-shell-details (context lines object label action)
+  "Draw widget details in the desktop Object Inspector and publish its action to that host."
+  (with-slots ((canvas generix.windows::canvas) (x generix.windows::content-x)
+               (y generix.windows::content-y) (width generix.windows::content-w)
+               (height generix.windows::content-h) (screen-x generix.windows::screen-x)
+               (screen-y generix.windows::screen-y) (boxes generix.windows::boxes)) context
+    (let* ((button (when action (make-instance 'ui-button :text label)))
+           (stack (make-instance 'ui-vstack :align :start :children
+                    (append (loop for text in lines collect (make-instance 'ui-label :text text))
+                            (when button (list button)))))
+           (root (make-instance 'ui-root :children (list stack))))
+      (ui-layout root x y width height)
+      (ui-render root canvas (active-theme) root)
+      ;; The desktop Inspector dispatches through screen-space presentation boxes.
+      (when (and button (plusp (ui-h button)))
+        (push (make-presentation-box :x (+ screen-x (ui-x button))
+                                     :y (+ screen-y (ui-y button))
+                                     :w (ui-w button) :h (ui-h button) :label label
+                                     :object object :ptype 'presentation-object :action-fn action)
+              boxes)))))
+
+(defmethod inspect-object ((ref source-reference) context)
+  (inspect-shell-details context
+    (list (source-reference-label ref) (namestring (source-reference-path ref))
+          (format nil "~@[Line ~D~]" (source-reference-line ref)))
+    ref "Open in editor" (lambda (hit engine)
+                           (declare (ignore hit engine))
+                           (invoke-command 'edit-source ref))))
+
+(defmethod inspect-object ((job shell-job) context)
+  (inspect-shell-details context
+    (list (shell-job-command job) (shell-job-cwd job)
+          (format nil "PID ~D   ~A   Exit ~A   ~D ms" (shell-job-pid job) (shell-job-status job)
+                  (shell-job-exit-code job) (%shell-job-elapsed-ms job)))
+    job "Kill job" (when (eq (shell-job-status job) :running)
+                     (lambda (hit engine)
+                       (declare (ignore hit engine))
+                       (when (eq (shell-job-status job) :running)
+                         (%pty-signal (shell-job-pid job) 9)
+                         (setf (shell-job-status job) :killed))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 3. SGR ANSI Color Parser (No VT-100 cursor esoterica!) & Link Extractor
@@ -266,11 +281,64 @@
 ;;; 4. Genera Presentation Shell Application (LISP-SHELL-APP)
 ;;; ---------------------------------------------------------------------------
 
-(defparameter *visual-commands*
+(defvar *visual-commands*
   '("htop" "btop" "top" "vim" "nvim" "less" "tmux" "man" "alsamixer" "mc")
   "Full-screen TUI commands automatically handed off to a real Wayland Alacritty window.")
 
-(defclass lisp-shell-app ()
+(defclass shell-transcript (ui-scroll-view) ())
+
+(defmethod ui-measure ((view shell-transcript) width height)
+  (values 42 42))
+
+(defmethod ui-render :before ((view shell-transcript) canvas theme root)
+  (canvas-fill-rect canvas (ui-draw-x view root) (ui-draw-y view root) (ui-w view) (ui-h view)
+                    (theme-well-base theme)))
+
+(defun scroll-transcript-lines (view delta)
+  ;; Count transcript entries, including their variable-height presentation rows.
+  (let* ((stack (first (ui-children view))) (rows (ui-children stack))
+         (height (generix.ui::viewport-height view))
+         (padding (generix.ui::stack-padding stack))
+         (bottom (+ (ui-scroll-y view) height)))
+    (when rows
+      (flet ((row-end (row) (+ (- (ui-y row) (ui-y stack)) (ui-h row) padding)))
+        (let* ((index (or (position-if (lambda (row) (<= (row-end row) bottom)) rows :from-end t) 0))
+               (next (max 0 (min (1- (length rows)) (+ index delta)))))
+          (generix.ui::scroll-to view :y (- (row-end (nth next rows)) height)))))))
+
+(defmethod ui-handle-scroll ((view shell-transcript) dx dy discrete)
+  (if (zerop discrete) (call-next-method)
+      (scroll-transcript-lines view (* 3 (normalize-scroll-steps dy discrete)))))
+
+(defmethod ui-handle-key ((view shell-transcript) kc ks mods state)
+  (when (= state +hal-key-pressed+)
+    (case ks
+      (#xff55 (scroll-transcript-lines view -8))
+      (#xff56 (scroll-transcript-lines view 8)))))
+
+(defclass shell-output-label (ui-label)
+  ((spans :initarg :spans :reader output-spans)))
+
+(defmethod ui-measure ((label shell-output-label) width height)
+  (values (+ 8 (measure-text (ui-label-text label) :font :mono)) 19))
+
+(defmethod ui-render ((label shell-output-label) canvas theme root)
+  (let ((x (+ 4 (ui-draw-x label root))) (y (+ 2 (ui-draw-y label root))))
+    (dolist (span (output-spans label))
+      (let ((color (cdr span)))
+        (canvas-draw-text canvas (car span) x y
+          (if (and (theme-well-light-p theme) (= color #xE0E8FFFF)) (theme-well-fg theme) color)
+          :font :mono)
+        (incf x (measure-text (car span) :font :mono))))))
+
+(eval-when (:load-toplevel :execute)
+  ;; Drop the old primary renderer once when upgrading an open desktop.
+  (let ((class (find-class 'lisp-shell-app nil)))
+    (when (and class (not (subtypep 'lisp-shell-app 'ui-window-app)))
+      (let ((method (find-method #'app-render nil (list class (find-class t)) nil)))
+        (when method (remove-method #'app-render method))))))
+
+(defclass lisp-shell-app (ui-window-app)
   ((cwd          :initarg :cwd :accessor shell-app-cwd)
    (input-buffer :initform ""  :accessor shell-app-input-buffer)
    (lines        :initform (make-array 32 :adjustable t :fill-pointer 0) :accessor shell-app-lines)
@@ -279,7 +347,10 @@
    (active-job   :initform nil :accessor shell-app-active-job)
    (history      :initform nil :accessor shell-app-history)
    (history-idx  :initform -1  :accessor %shell-history-idx)
-   (scroll-from-bottom :initform 0 :accessor %shell-scroll-from-bottom)
+   (field :initform (make-instance 'ui-text-input :weight 1) :reader shell-field)
+   (rows :initform (make-instance 'ui-vstack :gap 0 :padding 3) :reader shell-rows)
+   (view :initform (make-instance 'shell-transcript :weight 1) :reader shell-view)
+   (submit :initform (make-instance 'ui-button :text "Run") :reader shell-submit)
    (read-buf     :initform nil :accessor %shell-read-buf))
   (:documentation "Genera-style Presentation Shell with real PTY streaming, SGR colors, and clickable file:line links."))
 
@@ -300,6 +371,65 @@
                     cwd)))
     (format nil "Lisp Shell :: ~A" short)))
 
+(defmethod (setf shell-app-input-buffer) :after (value (app lisp-shell-app))
+  (let ((field (shell-field app)))
+    (unless (eq value (ui-value field))
+      (setf (ui-value field) value)
+      (generix.ui::text-move field (length value) nil))))
+
+(defmethod (setf shell-app-active-job) :after (job (app lisp-shell-app))
+  (setf (ui-label-text (shell-submit app)) (if job "Interrupt" "Run")))
+
+(defun source-jump (chip)
+  (invoke-command 'edit-source (ui-object chip)))
+
+(defun shell-line-widget (line)
+  (let ((label (make-instance 'shell-output-label :text (shell-line-raw line)
+                              :spans (shell-line-spans line))))
+    (if (null (shell-line-presentations line)) label
+        (make-instance 'ui-vstack :gap 0 :padding 0 :children
+          (list label
+                (make-instance 'ui-hstack :padding 1 :children
+                  (loop for (object type text) in (shell-line-presentations line)
+                        collect (make-instance 'ui-presentation-chip :object object :ptype type
+                                  :label text :action (when (typep object 'source-reference)
+                                                        #'source-jump)))))))))
+
+(defun initialize-shell-view (app)
+  (let ((field (shell-field app)) (submit (shell-submit app)) (root (ui-app-root app)))
+    (setf (ui-action submit)
+          (lambda (node)
+            (declare (ignore node))
+            (if (shell-app-active-job app) (shell-interrupt-job app)
+                (shell-run-command app (shell-app-input-buffer app)))
+            (ui-focus root field)))
+    (ui-attach (shell-view app) (shell-rows app))
+    (ui-attach root
+      (make-instance 'ui-vstack :gap 4 :padding 6 :children
+        (list (shell-view app)
+              (make-instance 'ui-hstack :padding 0 :children
+                (list (make-instance 'ui-label :text "$") field submit)))))
+    (ui-rebuild-children (shell-rows app)
+                         (map 'list #'shell-line-widget (shell-app-lines app)))
+    (setf (ui-value field) (shell-app-input-buffer app)
+          (ui-label-text submit) (if (shell-app-active-job app) "Interrupt" "Run")
+          (ui-scroll-y (shell-view app)) most-positive-fixnum)
+    (generix.ui::text-move field (length (ui-value field)) nil)
+    (ui-focus root field)))
+
+(defmethod shared-initialize :after ((app lisp-shell-app) slots &key)
+  (when (or (eq slots t) (member 'field slots))
+    (initialize-shell-view app)))
+
+(defmethod (setf shell-app-lines) :after (lines (app lisp-shell-app))
+  (ui-rebuild-children (shell-rows app) (map 'list #'shell-line-widget lines))
+  (setf (ui-scroll-y (shell-view app)) most-positive-fixnum))
+
+(defun clear-shell-lines (app)
+  (setf (fill-pointer (shell-app-lines app)) 0)
+  (ui-rebuild-children (shell-rows app) nil)
+  (setf (ui-scroll-y (shell-view app)) 0))
+
 (defun %shell-append-line (app raw-text &key color presentations)
   (multiple-value-bind (spans plain)
       (if color
@@ -311,13 +441,13 @@
                                    :presentations auto-pres))
            (vec (shell-app-lines app)))
       (vector-push-extend entry vec)
-      ;; Bound scrollback to 400 lines so memory stays compact
-      (when (> (length vec) 400)
-        (let ((new-vec (make-array 400 :adjustable t :fill-pointer 0)))
-          (loop for i from 100 below (length vec) do
-            (vector-push-extend (aref vec i) new-vec))
-          (setf (shell-app-lines app) new-vec)))
-      (setf (%shell-scroll-from-bottom app) 0)
+      ;; Bound both the model and its widgets to the same scrollback.
+      (if (> (length vec) 400)
+          (setf (shell-app-lines app)
+                (make-array (- (length vec) 100) :initial-contents (subseq vec 100)
+                                                 :adjustable t :fill-pointer t))
+          (ui-attach (shell-rows app) (shell-line-widget entry)))
+      (setf (ui-scroll-y (shell-view app)) most-positive-fixnum)
       entry)))
 
 (defun %first-word (str)
@@ -347,8 +477,8 @@ or real non-blocking PTY subprocess."
       (cond
         ;; 1) Built-in clear
         ((string= head "clear")
-         (setf (fill-pointer (shell-app-lines app)) 0
-               (%shell-partial-line app) "")
+         (clear-shell-lines app)
+         (setf (%shell-partial-line app) "")
          :cleared)
 
         ;; 2) Built-in cd
@@ -382,6 +512,8 @@ or real non-blocking PTY subprocess."
                  (try-add val)
                  (when (and (null pres) (listp val))
                    (dolist (x (subseq val 0 (min 6 (length val)))) (try-add x))))
+               (unless pres
+                 (push (list val 'presentation-object (prin1-to-string val) #xBB9AF7FF) pres))
                (%shell-append-line app (format nil "=> ~S" val)
                                    :color #x9ECE6AFF
                                    :presentations (nreverse pres))
@@ -402,8 +534,7 @@ or real non-blocking PTY subprocess."
         (t
          (unless *pty-lib-loaded*
            (load-pty-library))
-         (when (and (shell-app-active-job app)
-                    (eq (shell-job-status (shell-app-active-job app)) :running))
+         (when (shell-app-active-job app)
            (%shell-append-line app "A job is already running (press Ctrl-C to interrupt)." :color #xE0AF68FF)
            (return-from shell-run-command nil))
          (sb-alien:with-alien ((pid-box sb-alien:int 0))
@@ -447,7 +578,7 @@ or real non-blocking PTY subprocess."
   "Non-blocking drain of active PTY job output & exit status. Returns T if anything changed."
   (let ((job (shell-app-active-job app))
         (changed nil))
-    (when (and job (eq (shell-job-status job) :running))
+    (when (and job (member (shell-job-status job) '(:running :killed)))
       (let* ((fd (%shell-job-fd job))
              (rbuf (%shell-read-buf app))
              (rsap (sb-alien:alien-sap rbuf))
@@ -469,7 +600,7 @@ or real non-blocking PTY subprocess."
         ;; Check process exit
         (sb-alien:with-alien ((code-box sb-alien:int 0))
           (let ((wrc (%pty-wait (shell-job-pid job) (sb-alien:addr code-box))))
-            (when (or (= wrc 1) eof-p)
+            (when (or (= wrc 1) (and eof-p (minusp wrc)))
               ;; Flush any remaining partial line
               (when (> (length (%shell-partial-line app)) 0)
                 (%shell-append-line app (%shell-partial-line app))
@@ -481,7 +612,9 @@ or real non-blocking PTY subprocess."
                                   internal-time-units-per-second)))
                 (setf (%shell-job-elapsed-ms job) ms
                       (shell-job-exit-code job) (if (= wrc 1) code-box 0)
-                      (shell-job-status job) (if (zerop (shell-job-exit-code job)) :done :error)
+                      (shell-job-status job) (cond ((eq (shell-job-status job) :killed) :killed)
+                                                   ((zerop (shell-job-exit-code job)) :done)
+                                                   (t :error))
                       (shell-app-active-job app) nil
                       changed t)
                 (%shell-append-line
@@ -500,24 +633,11 @@ or real non-blocking PTY subprocess."
 ;;; ---------------------------------------------------------------------------
 
 (defmethod app-handle-scroll ((app lisp-shell-app) win eng dx dy discrete)
-  (declare (ignore eng dx))
-  (let ((delta (* (normalize-scroll-steps dy discrete) 3)))
-    (when (/= delta 0)
-      ;; Scroll up increases scroll-from-bottom; scroll down returns toward live bottom
-      (setf (%shell-scroll-from-bottom app)
-            (max 0 (min (max 0 (1- (length (shell-app-lines app))))
-                        (- (%shell-scroll-from-bottom app) delta)))
-            (native-window-dirty-p win) t)
-      t)))
+  (ui-handle-scroll (shell-view app) dx dy discrete))
 
 (defmethod app-handle-click ((app lisp-shell-app) win eng box)
-  (declare (ignore app win eng))
-  (let ((obj (presentation-box-object box)))
-    (cond
-      ((typep obj 'source-reference)
-       (invoke-command 'edit-source obj))
-      (obj
-       (invoke-command 'inspect-anything obj)))))
+  (let ((object (presentation-box-object box)))
+    (invoke-command (if (typep object 'source-reference) 'edit-source 'inspect-anything) object)))
 
 (defun %common-prefix (strings)
   (when strings
@@ -573,7 +693,6 @@ or real non-blocking PTY subprocess."
          cp)))))
 
 (defmethod app-handle-key ((app lisp-shell-app) win eng kc ks mods st)
-  (declare (ignore win kc))
   (when (= st +hal-key-pressed+)
     (let ((ctrl-p (logtest mods #x04)))
       (cond
@@ -583,36 +702,16 @@ or real non-blocking PTY subprocess."
              (setf (shell-app-input-buffer app) ""))
          t)
         ((and ctrl-p (= ks #x6C)) ;; Ctrl+L -> clear scrollback
-         (setf (fill-pointer (shell-app-lines app)) 0)
-         t)
-        ((and ctrl-p (= ks #x76)) ;; Ctrl+V -> paste first line from Wayland clipboard
-         (let ((clip (and eng (engine-backend eng)
-                          (backend-clipboard-get (engine-backend eng)))))
-           (when (and clip (> (length clip) 0))
-             (let* ((nl (position-if (lambda (c) (or (char= c #\Newline) (char= c #\Return))) clip))
-                    (seg (if nl (subseq clip 0 nl) clip)))
-               (setf (shell-app-input-buffer app)
-                     (concatenate 'string (shell-app-input-buffer app) seg)))))
+         (clear-shell-lines app)
          t)
         ((= ks #xFF09) ;; Tab -> path/command completion
          (shell-tab-complete app)
          t)
-        ((= ks #xFF55) ;; Page Up -> scrollback older
-         (setf (%shell-scroll-from-bottom app)
-               (min (max 0 (1- (length (shell-app-lines app))))
-                    (+ (%shell-scroll-from-bottom app) 8)))
-         t)
-        ((= ks #xFF56) ;; Page Down -> scrollback newer
-         (setf (%shell-scroll-from-bottom app)
-               (max 0 (- (%shell-scroll-from-bottom app) 8)))
+        ((member ks '(#xff55 #xff56))
+         (ui-handle-key (shell-view app) kc ks mods st)
          t)
         ((= ks #xFF0D) ;; Return -> run command
          (shell-run-command app (shell-app-input-buffer app))
-         t)
-        ((= ks #xFF08) ;; BackSpace
-         (let ((buf (shell-app-input-buffer app)))
-           (when (> (length buf) 0)
-             (setf (shell-app-input-buffer app) (subseq buf 0 (1- (length buf))))))
          t)
         ((= ks #xFF52) ;; Up -> history older
          (let* ((hist (shell-app-history app))
@@ -628,92 +727,16 @@ or real non-blocking PTY subprocess."
                (setf (%shell-history-idx app) -1 (shell-app-input-buffer app) "")
                (setf (%shell-history-idx app) next (shell-app-input-buffer app) (nth next hist))))
          t)
-        ((and (>= ks #x20) (<= ks #x7E) (not ctrl-p))
-         (setf (shell-app-input-buffer app)
-               (concatenate 'string (shell-app-input-buffer app) (string (code-char ks))))
-         t)
-        (t nil)))))
+        (t
+         (let* ((field (shell-field app)) (generix.ui::*input-engine* eng)
+                (handled (ui-handle-key field kc ks mods st)))
+           (when handled
+             (ui-focus (ui-app-root app) field)
+             (setf (shell-app-input-buffer app) (ui-value field)))
+           handled))))))
 
-(defmethod app-render ((app lisp-shell-app) pane)
-  (let* ((c (pane-ctx-canvas pane))
-         (th (active-theme))
-         (cr (theme-chrome-ramp th))
-         (running-p (and (shell-app-active-job app)
-                         (eq (shell-job-status (shell-app-active-job app)) :running)))
-         (lines (shell-app-lines app))
-         (n (length lines)))
-    (pane-header pane (app-title app)
-                 :badge (if running-p "RUNNING" "IDLE"))
-    (let* ((cx (pane-ctx-content-x pane))
-           (cw (pane-ctx-content-w pane))
-           (cy-end (+ (pane-ctx-content-y pane) (pane-ctx-content-h pane)))
-           (prompt-h 36)
-           (sb-w 15)
-           (well-x (+ cx 4))
-           (well-y (pane-ctx-cursor-y pane))
-           (well-w (max 80 (- cw sb-w 11)))
-           (well-h (max 36 (- cy-end well-y prompt-h 6)))
-           (body-y (+ well-y 4))
-           (body-limit (+ well-y well-h -4)))
-      ;; Sunken Motif terminal well + recessed scrollbar
-      (canvas-fill-bevel-rect c well-x well-y well-w well-h
-                              (theme-well-base th) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                              :bevel 2 :sunken-p t)
-      ;; Compute visible tail of lines (accounting for scroll-from-bottom & pill rows)
-      (let* ((end-idx (max 0 (- n (%shell-scroll-from-bottom app))))
-             (start-idx end-idx)
-             (used-h 0)
-             (avail-h (max 24 (- body-limit body-y))))
-        (loop while (> start-idx 0) do
-          (let* ((entry (aref lines (1- start-idx)))
-                 (eh (+ 17 (if (shell-line-presentations entry) 26 0))))
-            (when (> (+ used-h eh) avail-h) (return))
-            (incf used-h eh)
-            (decf start-idx)))
-        (canvas-draw-scrollbar c (+ well-x well-w 3) well-y sb-w well-h
-                               (max 1 n) (max 1 (- end-idx start-idx)) start-idx
-                               (bevel-ramp-base cr) (bevel-ramp-hi cr)
-                               (bevel-ramp-lo cr) (bevel-ramp-sel cr)
-                               (bevel-ramp-fg cr))
-        ;; Render visible scrollback lines with SGR colors + clickable presentation buttons
-        (setf (pane-ctx-cursor-y pane) body-y)
-        (loop for idx from start-idx below end-idx do
-          (let* ((entry (aref lines idx))
-                 (ry (pane-ctx-cursor-y pane)))
-            (when (< ry (- body-limit 14))
-              (let ((x (+ well-x 6))
-                    (rx (+ well-x well-w -6)))
-                (dolist (sp (shell-line-spans entry))
-                  (let* ((txt (car sp))
-                         (raw-col (cdr sp))
-                         (col (if (and (theme-well-light-p th) (= raw-col #xE0E8FFFF))
-                                  (theme-well-fg th)
-                                  raw-col))
-                         (avail-ch (max 0 (truncate (- rx x) 7))))
-                    (when (> avail-ch 0)
-                      (let ((shown (truncate-text txt avail-ch)))
-                        (canvas-draw-text c shown x ry col :font :mono)
-                        (incf x (measure-text shown :font :mono)))))))
-              (incf (pane-ctx-cursor-y pane) 17)
-              (when (and (shell-line-presentations entry)
-                         (< (pane-ctx-cursor-y pane) (- body-limit 22)))
-                (pane-pill-row pane
-                               (mapcar (lambda (p)
-                                         (destructuring-bind (obj ptype lbl border) p
-                                           (list lbl obj ptype border)))
-                                       (shell-line-presentations entry))
-                               :indent 4 :font :mono-small))))))
-
-      ;; Bottom etched groove + sunken interactive prompt well
-      (let ((py (- cy-end prompt-h)))
-        (canvas-draw-groove c (+ cx 2) py (- cw 4) :orientation :horizontal
-                            :hi-rgba (bevel-ramp-hi cr) :lo-rgba (bevel-ramp-lo cr))
-        (setf (pane-ctx-cursor-y pane) (+ py 5))
-        (pane-input-box pane "$ " (shell-app-input-buffer app)
-                        :focused-p t
-                        :action-fn (lambda (hh e)
-                                     (declare (ignore hh))
-                                     (backend-set-input-grab (engine-backend e) +hal-grab-keyboard+)))))))
+(defmethod app-repeatable-key-p ((app lisp-shell-app) ks mods)
+  (or (and (zerop mods) (member ks '(#xff52 #xff54))) (call-next-method)))
 
 (define-application lisp-shell
     (:title "Lisp Shell" :default-activity :dev)

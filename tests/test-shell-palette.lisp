@@ -8,7 +8,7 @@
 (defpackage #:generix.shell-palette-test
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
         #:generix.tier1 #:generix.canvas #:generix.overlay #:generix.windows
-        #:generix.apps #:generix.editor #:generix.shell
+        #:generix.ui #:generix.apps #:generix.editor #:generix.shell
         #:generix.palette #:generix.session))
 
 (in-package #:generix.shell-palette-test)
@@ -87,6 +87,122 @@ open(sys.argv[2], 'wb').write(png)"
       (unless (shell-app-active-job sapp)
         (return t)))))
 
+(defun find-widget (root predicate)
+  (or (when (funcall predicate root) root)
+      (loop for child in (ui-active-children root) thereis (find-widget child predicate))))
+
+(defun widget-of-type (app type)
+  (find-widget (ui-app-root app) (lambda (widget) (typep widget type))))
+
+(defun retained-tree-p (app)
+  (and (typep app 'ui-window-app)
+       (every (lambda (type) (widget-of-type app type))
+              '(ui-vstack ui-hstack ui-scroll-view ui-text-input ui-button ui-label))))
+
+(defun point-at-widget (session win node)
+  (let* ((entry (window-entry win)) (root (ui-app-root (native-window-app win)))
+         (x (+ (surface-entry-x entry) (ui-draw-x node root) 5))
+         (y (+ (surface-entry-y entry) (ui-draw-y node root) 7)))
+    (hal-inject-pointer-motion (session-backend session) (float x 1f0) (float y 1f0))
+    (pump session 2 .01)
+    (assert (eq node (generix.ui::window-node-at win x y)))))
+
+(defun click-widget (session win node &optional (button 272))
+  (point-at-widget session win node)
+  (dolist (state '(1 0))
+    (hal-inject-pointer-button (session-backend session) button state 0)
+    (pump session 2 .01)))
+
+(defun wheel (session steps)
+  (generix.session::%handle-workspace-input session :pointer-axis 0f0 (float steps 1f0) steps 0)
+  (pump session 2 .01))
+
+(defun test-idle (session apps)
+  (generix.notifications:dismiss-notification :all)
+  (dotimes (i 64) (session-step session :timeout-ms 0))
+  (let* ((roots (mapcar #'ui-app-root apps))
+         (uploads (mapcar #'ui-upload-count roots)))
+    (sb-ext:gc :full t)
+    (let ((before (sb-ext:get-bytes-consed)))
+      (dotimes (i 4096) (session-step session :timeout-ms 0))
+      (let ((bytes (- (sb-ext:get-bytes-consed) before)))
+        (check (format nil "4096 idle session steps with ~{~A~^ + ~}: ~D B"
+                       (mapcar #'type-of apps) bytes)
+               (and (zerop bytes) (equal uploads (mapcar #'ui-upload-count roots))))))))
+
+(defun test-shell-widgets (session win app)
+  (check "Shell transcript, prompt and actions are retained widgets" (retained-tree-p app))
+  (let ((view (widget-of-type app 'ui-scroll-view)))
+    (let ((bottom (ui-scroll-y view)))
+      ;; Move onto a visible output chip before delivering a wheel event.
+      (let ((job (first (shell-app-jobs app))))
+        (point-at-widget session win
+          (find-widget view (lambda (w) (and (typep w 'ui-presentation-chip) (eq (ui-object w) job))))))
+      (wheel session -1)
+      (check "Shell wheel moves the visible transcript" (< (ui-scroll-y view) bottom))
+      (wheel session 1)
+      (check "Shell wheel returns to the live bottom" (= bottom (ui-scroll-y view)))
+      (send-key session #xff55)
+      (check "Page Up reaches older shell entries" (< (ui-scroll-y view) bottom))
+      (send-key session #xff56)
+      (check "Page Down returns to the live bottom" (= (ui-scroll-y view) bottom))))
+  (shell-run-command app "(identity nil)")
+  (pump session 2 .01)
+  (let* ((root (ui-app-root app))
+         (chip (find-widget root (lambda (w) (and (typep w 'ui-presentation-chip)
+                                                  (ui-object-bound-p w) (null (ui-object w))))))
+         (inspector (native-window-app (session-inspector-win session)))
+         (listener (native-window-app (session-listener-win session)))
+         (table (listener-app-splice-table listener)))
+    (check "NIL result has an object-bound presentation chip" chip)
+    (setf (inspector-app-target inspector) :before-click)
+    (click-widget session win chip 273)
+    (check "Right click inspects the actual NIL" (null (inspector-app-target inspector)))
+    (click-widget session win chip 274)
+    (check "Middle click splices the actual NIL into the Listener"
+           (and (equal '(nil t) (multiple-value-list (gethash 1 table)))
+                (search "(%obj 1)" (listener-app-input-buffer listener))))
+    (invoke-command 'open-shell nil)
+    (let ((field (widget-of-type app 'ui-text-input)))
+      (setf (shell-app-input-buffer app) "(+ 4 5)")
+      (pump session 2 .01)
+      (click-widget session win (generix.shell::shell-submit app))
+      (check "Retained Run button submits the prompt and restores keyboard focus"
+        (and (eq field (ui-focused-node root)) (string= "" (ui-value field))
+             (string= "=> 9" (generix.shell::shell-line-raw (elt (shell-app-lines app)
+                                                                  (1- (length (shell-app-lines app)))))))))))
+
+(defun test-launcher-widgets (session shell)
+  (send-key session #x72 #x40)
+  (let* ((win (session-launcher-win session)) (app (native-window-app win))
+         (field (widget-of-type app 'ui-text-input)))
+    (check "Launcher has a retained result list and focused query"
+           (and (retained-tree-p app) (eq field (ui-focused-node (ui-app-root app)))))
+    (send-key session #xff09)
+    (check "Launcher Tab selects the next candidate" (= 1 (launcher-selected-index app)))
+    ;; OPEN-PALETTE normally dismisses OPEN-LAUNCHER. Applications can also be
+    ;; launched independently through the public application registry.
+    (let* ((eng (session-engine session)) (other (launch-application 'command-palette eng))
+           (palette (native-window-app other)))
+      (push other (session-native-windows session))
+      (unwind-protect
+           (progn (palette-refresh-candidates palette eng)
+                  (test-idle session (list shell app palette)))
+        (invoke-command 'close-window (window-entry other)))
+      (invoke-command 'focus-window (window-entry win))
+      (pump session 2 .01))
+    (send-string session "sbcl")
+    (let* ((item (first (launcher-results app)))
+           (row (find-widget (ui-app-root app) (lambda (node) (eq item (ui-object node)))))
+           (ran 0))
+      (check "Launcher keeps the public query and visible field in sync"
+             (and (string= (launcher-query app) "sbcl") (string= (launcher-query app) (ui-value field))))
+      (test-idle session (list shell app))
+      (setf (palette-item-action-fn item) (lambda () (incf ran)))
+      (click-widget session win row)
+      (check "Click launches the pointed candidate exactly once and closes the launcher"
+             (and (= ran 1) (null (session-launcher-win session)))))))
+
 (defun run-shell-palette-tests ()
   (format t "~%=== Genera Presentation Shell & Floating Command Palette Suite ===~%")
 
@@ -104,7 +220,6 @@ open(sys.argv[2], 'wb').write(png)"
                                           :width 1280 :height 720 :refresh-hz 60
                                           :initial-layout :master-stack
                                           :launch-inspector-p t))
-         (backend (session-backend session))
          (engine (session-engine session)))
     (unwind-protect
          (progn
@@ -163,22 +278,28 @@ open(sys.argv[2], 'wb').write(png)"
              (check "captured Frame 1 (Genera Presentation Shell with SGR colors & clickable pills)"
                     (capture-png session "build/shell-1-ansi-presentations.png"))
 
+             (check "Captured headless wlroots Shell" (capture-png session "build/shell-ui-demo.png"))
+             (test-shell-widgets session swin sapp)
+
              ;; 7) Click the extracted lisp/tier1.lisp:<line> presentation pill -> jumps into Editor!
-             (let ((src-box (find-if (lambda (b)
-                                       (and (typep (presentation-box-object b) 'source-reference)
-                                            (search "tier1.lisp:" (presentation-box-label b))))
-                                     (native-window-hit-boxes swin))))
-               (check "shell extracted clickable source-reference pill for lisp/tier1.lisp:<line>"
-                      (not (null src-box)))
-               (when src-box
-                 (let ((cx (+ (presentation-box-x src-box) (truncate (presentation-box-w src-box) 2)))
-                       (cy (+ (presentation-box-y src-box) (truncate (presentation-box-h src-box) 2))))
-                   (hal-inject-pointer-motion backend (float cx 1.0f0) (float cy 1.0f0))
-                   (pump session 2 0.01)
-                   (hal-inject-pointer-button backend 272 1 0)
-                   (pump session 2 0.01)
-                   (hal-inject-pointer-button backend 272 0 0)
-                   (pump session 6 0.02))
+             (let* ((ref (loop for i downfrom (1- (length (shell-app-lines sapp))) to 0
+                               thereis (loop for (obj) in (generix.shell::shell-line-presentations
+                                                            (aref (shell-app-lines sapp) i))
+                                             when (and (typep obj 'source-reference)
+                                                       (search "tier1.lisp:" (source-reference-label obj)))
+                                               return obj)))
+                    (chip (and ref (find-widget (ui-app-root sapp) (lambda (w) (eq (ui-object w) ref))))))
+               (check "Shell extracted a retained chip for lisp/tier1.lisp:<line>"
+                      (typep chip 'ui-presentation-chip))
+               (when chip
+                 (click-widget session swin chip 273)
+                 (let* ((win (session-inspector-win session)) (inspector (native-window-app win)))
+                   (check "Source inspection retains its Open in editor action"
+                          (and (eq ref (inspector-app-target inspector))
+                               (find-if (lambda (box) (and (eq ref (presentation-box-object box))
+                                                          (presentation-box-action-fn box)))
+                                        (native-window-hit-boxes win)))))
+                 (click-widget session swin chip)
                  (let* ((ewin (session-editor-win session))
                         (eapp (and ewin (native-window-app ewin)))
                         (cb (and eapp (editor-current-buffer eapp))))
@@ -198,6 +319,23 @@ open(sys.argv[2], 'wb').write(png)"
                       (and pwin (typep papp 'command-palette-app)
                            (surface-entry-floating-p (window-entry pwin))
                            (> (length (palette-results papp)) 15)))
+               (check "Palette has a retained result list and focused query"
+                      (and (retained-tree-p papp)
+                           (eq (widget-of-type papp 'ui-text-input) (ui-focused-node (ui-app-root papp)))))
+               (point-at-widget session pwin (widget-of-type papp 'ui-presentation-chip))
+               (wheel session 2)
+               (check "Wheel advances the palette selection" (= 2 (palette-selected-index papp)))
+               (send-key session #xff52)
+               (check "Up arrow moves the highlight back" (= 1 (palette-selected-index papp)))
+               (send-string session "@ui")
+               (let ((root (ui-app-root papp)) (history (shell-app-history sapp)))
+                 (check "Reload keeps the open Shell and Palette, their history and query"
+                        (and (invoke-command 'reload-generix nil)
+                             (eq root (ui-app-root papp)) (eq history (shell-app-history sapp))
+                             (string= (palette-query papp) "@ui"))))
+               (test-idle session (list sapp papp))
+               (check "Captured headless wlroots Palette" (capture-png session "build/palette-ui-demo.png"))
+               (send-key session #x61 #x04)
                ;; Type "@hal-abi" to fuzzy-filter project files
                (send-string session "@hal-abi")
                (check "typing '@hal-abi' fuzzy-filtered to lisp/hal-abi.lisp"
@@ -226,6 +364,17 @@ open(sys.argv[2], 'wb').write(png)"
                       (hud-probe-mode-p (session-hud session)))
                ;; Turn probe back off cleanly
                (invoke-command 'toggle-probe-mode nil))
+
+             (let* ((win (invoke-command 'open-palette nil)) (app (native-window-app win))
+                    (ran 0))
+               (pump session 2 .01)
+               (let* ((item (second (palette-results app)))
+                      (row (find-widget (ui-app-root app) (lambda (w) (eq item (ui-object w))))))
+                 (setf (palette-item-action-fn item) (lambda () (incf ran)))
+                 (click-widget session win row)
+                 (check "Palette pointer activates a candidate other than the keyboard selection"
+                        (and (= ran 1) (null (session-palette-win session))))))
+             (test-launcher-widgets session sapp)
 
              ;; 10) Zero-GC steady-state proof with Shell + Editor + Listener + Inspector open!
              (engine-tick engine)
