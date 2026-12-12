@@ -8,7 +8,7 @@
 (defpackage #:generix.m2-test
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
         #:generix.tier1 #:generix.worker #:generix.overlay
-        #:generix.windows #:generix.apps #:generix.session))
+        #:generix.ui #:generix.windows #:generix.apps #:generix.session))
 
 (in-package #:generix.m2-test)
 
@@ -75,6 +75,71 @@ open(sys.argv[2], 'wb').write(png)"
     (hal-inject-key b 0 keysym mods +hal-key-released+)
     (pump session 8 0.02)))
 
+(defun find-widget (node predicate)
+  (or (when (funcall predicate node) node)
+      (loop for child in (ui-active-children node) thereis (find-widget child predicate))))
+
+(defun move-to-widget (session window node)
+  (let* ((root (ui-app-root (native-window-app window))) (entry (window-entry window))
+         (x (+ (surface-entry-x entry) (ui-draw-x node root) 5))
+         (y (+ (surface-entry-y entry) (ui-draw-y node root) 7)))
+    (assert (eq node (generix.ui::window-node-at window x y)))
+    (hal-inject-pointer-motion (session-backend session) (float x 1f0) (float y 1f0))
+    (pump session 2 .01)))
+
+(defun click-widget (session window node button)
+  (move-to-widget session window node)
+  (dolist (state '(1 0))
+    (hal-inject-pointer-button (session-backend session) button state 0)
+    (pump session 2 .01)))
+
+(defun native-app-tests (session)
+  (let* ((dw (invoke-command 'launch-docs-window nil))
+         (lw (session-listener-win session)) (iw (session-inspector-win session))
+         (listener (native-window-app lw)) (inspector (native-window-app iw))
+         (examiner (native-window-app dw)) (roots (mapcar #'ui-app-root (list listener inspector examiner))))
+    (unwind-protect
+         (progn
+           (session-eval-listener-input session "(identity nil)")
+           (pump session 4)
+           (let ((chip (find-widget (first roots)
+                         (lambda (n) (and (typep n 'ui-presentation-chip) (ui-object-bound-p n) (null (ui-object n)))))))
+             (click-widget session lw chip 274)
+             (check "Middle click splices the actual NIL result"
+                    (equal '(nil t) (multiple-value-list (gethash 1 (listener-app-splice-table listener)))))
+             (click-widget session lw chip 273)
+             (check "Right click inspects NIL as a value"
+                    (and (null (inspector-app-target inspector))
+                         (find-widget (second roots) (lambda (n) (equal "Value   NIL" (ui-label-text n)))))))
+           (setf (examiner-app-section examiner) :apps)
+           (pump session 2)
+           (let* ((app (find-application 'presentation-listener))
+                  (chip (find-widget (third roots) (lambda (n) (eq app (ui-object n))))))
+             (click-widget session dw chip 272)
+             (check "Examiner's application tab inspects the selected descriptor"
+                    (eq app (inspector-app-target inspector))))
+           (check "Reload preserves live roots, selection and splices"
+                  (and (invoke-command 'reload-generix nil)
+                       (eq (third roots) (ui-app-root examiner))
+                       (eq (examiner-app-section examiner) :apps)
+                       (nth-value 1 (gethash 1 (listener-app-splice-table listener)))))
+           (generix.notifications:dismiss-notification :all)
+           (session-eval-listener-input session "(list-windows)")
+           (session-eval-listener-input session "(length (list-windows))")
+           (pump session 4)
+           (check "Captured Listener, Object Inspector and Document Examiner on headless wlroots"
+                  (capture-png session "build/apps-ui-demo.png"))
+           (dotimes (i 64) (session-step session :timeout-ms 0))
+           (let ((uploads (mapcar #'ui-upload-count roots)))
+             (sb-ext:gc :full t)
+             (let ((before (sb-ext:get-bytes-consed)))
+               (dotimes (i 4096) (session-step session :timeout-ms 0))
+               (let ((bytes (- (sb-ext:get-bytes-consed) before)))
+                 (check (format nil "4096 idle session steps with all three apps open: ~D B" bytes)
+                        (and (zerop bytes) (equal uploads (mapcar #'ui-upload-count roots))))))))
+      (invoke-command 'close-window (window-entry dw))
+      (setf (listener-app-history listener) nil))))
+
 (defun spawn-alacritty (wayland-display title cmd-str)
   (sb-ext:run-program
    "/usr/bin/env"
@@ -118,6 +183,8 @@ open(sys.argv[2], 'wb').write(png)"
                   (and (eq (engine-active-activity engine) :dev)
                        (= (length (engine-list-active-surfaces engine)) 2)))
 
+           (native-app-tests session)
+
            ;; Launch real Alacritty into :DEV (should negotiate Server-Side Decorations = no CSD titlebar!)
            (push (spawn-alacritty disp "Dev-Terminal"
                                   "printf '\\033[1;36m=== generix Milestone 2 Unified Workspace ===\\033[0m\\n\\n'; echo 'Server-Side Decorations (xdg_decoration): NO duplicate titlebar!'; echo 'Tiled seamlessly beside native Presentation Listener + Inspector.'; echo ''; sbcl --version; sleep 30")
@@ -146,13 +213,10 @@ open(sys.argv[2], 'wb').write(png)"
 
              ;; Hover Alacritty's presentation pill inside the Native Listener window!
              (let* ((lwin (session-listener-win session))
-                    (pill (find alac (native-window-hit-boxes lwin)
-                                :key #'presentation-box-object :test #'eq)))
-               (check "tileable Native Listener recorded clickable pill for Alacritty"
-                      (not (null pill)))
-               (hal-inject-pointer-motion backend
-                                          (+ (presentation-box-x pill) 20)
-                                          (+ (presentation-box-y pill) 10))
+                    (pill (find-widget (ui-app-root (native-window-app lwin))
+                            (lambda (node) (and (typep node 'ui-presentation-chip) (eq alac (ui-object node)))))))
+               (check "Listener presents Alacritty as a retained chip" pill)
+               (move-to-widget session lwin pill)
                (pump session 4 0.02)
                (check "hovering pill inside Native Listener highlights peer Wayland window"
                       (= (engine-highlighted-surface-id engine) (surface-entry-id alac))))

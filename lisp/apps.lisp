@@ -1,27 +1,114 @@
 (in-package #:generix.apps)
 
-;;; ---------------------------------------------------------------------------
-;;; 1. Presentation Listener Application (Graduated to Tileable Native Window)
-;;; ---------------------------------------------------------------------------
+(eval-when (:load-toplevel :execute)
+  ;; Reloading definitions only replaces methods with identical specializers.
+  ;; Retire the built-in context methods and two no-op keyboard handlers on the
+  ;; first upgrade. Third-party inspection methods stay installed.
+  (when (and (find-class 'object-inspector-app nil)
+             (not (subtypep 'object-inspector-app 'ui-window-app)))
+    (flet ((retire (generic specializers)
+             (let ((method (find-method generic nil specializers nil)))
+               (when method (remove-method generic method)))))
+      (dolist (name '(null motif-theme surface-entry setting-descriptor protocol-descriptor
+                      application-descriptor command-descriptor keymap-descriptor sbcl-worker worker-eval-result))
+        (retire #'inspect-object (list (find-class name) (find-class t))))
+      (dolist (name '(object-inspector-app document-examiner-app))
+        (retire #'app-handle-key (cons (find-class name) (make-list 6 :initial-element (find-class t))))))))
 
-(defclass presentation-listener-app ()
-  ((input-buffer   :initform "" :accessor listener-app-input-buffer)
-   (history        :initform nil :accessor listener-app-history)
-   (last-action    :initform "Click CL-USER> to type, or click any pill to inspect/splice."
-                   :accessor listener-app-last-action)
-   (focused-p      :initform nil :accessor listener-app-focused-p)
-   (splice-table   :initform (make-hash-table :test #'eql) :accessor listener-app-splice-table)
-   (next-splice-id :initform 0 :accessor %listener-next-splice-id)))
+;;; Desktop applications refresh their live data on a dirty paint. Rows keep
+;;; their identity across paints, including the press and release of a button.
+(defclass desktop-ui-app (ui-window-app)
+  ((engine :accessor app-engine)))
 
-(defmethod app-title ((app presentation-listener-app))
-  (declare (ignore app))
-  "Presentation Listener")
+(defmethod app-render :before ((app desktop-ui-app) context)
+  (setf (app-engine app) (slot-value context 'generix.windows::engine)))
+
+(defclass item-list (ui-vstack)
+  ((model :initform nil :accessor list-model))
+  (:default-initargs :padding 2 :gap 2))
+
+(defclass item-chip (ui-presentation-chip)
+  ((operation :initarg :operation :reader chip-operation)))
+
+(defun chip-app (chip)
+  (native-window-app (generix.ui::root-window (ui-root-of chip))))
+
+(defun perform-chip-operation (chip)
+  (let ((op (chip-operation chip)) (obj (ui-object chip)))
+    (etypecase op
+      (function (funcall op chip))
+      (symbol (invoke-command op obj))
+      (cons (apply #'invoke-command (first op) obj (rest op))))))
+
+(defun item (text object type &optional action)
+  (list text object type action))
+
+(defclass transcript-label (ui-label)
+  ((role :initarg :role :reader label-role)))
+
+(defmethod ui-render ((node transcript-label) canvas theme root)
+  (let ((x (ui-draw-x node root)) (y (ui-draw-y node root)))
+    (canvas-fill-rect canvas x y (ui-w node) (ui-h node) (theme-well-base theme))
+    (canvas-draw-text canvas (ui-label-text node) (+ x 5) (+ y 4)
+                      (ecase (label-role node)
+                        (:input (theme-well-fg theme))
+                        (:error (theme-err-fg theme)) (:result (theme-ok-fg theme)))
+                      :font :mono)))
+
+(defmethod ui-measure ((node transcript-label) w h)
+  (values (+ 10 (measure-text (ui-label-text node) :font :mono)) 24))
+
+(defun row-widget (row)
+  (cond ((stringp row) (make-instance 'ui-label :text row))
+        ((keywordp (first row))
+         (make-instance 'transcript-label :role (first row) :text (second row)))
+        (t (destructuring-bind (text object type action) row
+             (make-instance 'item-chip :label text :object object :ptype type :operation action
+                            :action (and action #'perform-chip-operation))))))
+
+(defun same-row-p (a b)
+  ;; Presented values may be cyclic or EQUAL but distinct objects.
+  (cond ((stringp a) (and (stringp b) (string= a b)))
+        ((not (consp b)) nil)
+        ((keywordp (first a)) (and (eq (first a) (first b)) (string= (second a) (second b))))
+        (t (and (stringp (first b)) (string= (first a) (first b)) (eql (second a) (second b))
+                (eq (third a) (third b)) (equal (fourth a) (fourth b))))))
+
+(defun show-rows (body rows)
+  (unless (and (= (length rows) (length (list-model body)))
+               (every #'same-row-p rows (list-model body)))
+    (ui-rebuild-children body (mapcar #'row-widget rows))
+    (setf (list-model body) rows))
+  body)
+
+(defclass list-viewport (ui-scroll-view) ()
+  (:default-initargs :weight 1))
+
+(defmethod ui-measure ((view list-viewport) w h)
+  ;; Reserve the prompt/footer even with an arbitrarily long document.
+  (values 48 40))
+
+(defmethod present-object ((object null))
+  (values 'presentation-object "NIL"))
+
+;;; Listener
+
+(defclass presentation-listener-app (desktop-ui-app)
+  ((input-buffer :initform "" :accessor listener-app-input-buffer)
+   (history :initform nil :accessor listener-app-history)
+   (last-action :initform "Click CL-USER> to type, or click any pill to inspect/splice."
+                :accessor listener-app-last-action)
+   (focused-p :initform nil :accessor listener-app-focused-p)
+   (splice-table :initform (make-hash-table :test #'eql) :accessor listener-app-splice-table)
+   (next-splice-id :initform 0 :accessor %listener-next-splice-id)
+   (field :initform (make-instance 'ui-text-input :weight 1) :reader listener-field)
+   (body :initform (make-instance 'item-list) :reader listener-body)
+   (status :initform (make-instance 'ui-label) :reader listener-status)))
+
+(defmethod app-title ((app presentation-listener-app)) "Presentation Listener")
 
 (defun listener-app-push-history (app input output-label &key objects error-p)
-  (push (make-listener-entry :input input
-                             :output-label output-label
-                             :objects objects
-                             :error-p error-p)
+  (push (make-listener-entry :input input :output-label output-label :objects objects :error-p error-p)
         (listener-app-history app))
   (when (> (length (listener-app-history app)) 20)
     (setf (listener-app-history app) (subseq (listener-app-history app) 0 20))))
@@ -34,148 +121,106 @@
           (listener-app-last-action app) (format nil "Spliced ~A as (%obj ~D)" label sid))
     sid))
 
-(defmethod app-render ((app presentation-listener-app) pane)
-  (let* ((eng (pane-ctx-engine pane))
-         (win (pane-ctx-window pane))
-         (active (engine-list-active-surfaces eng)))
-    (pane-header pane "Presentation Listener" :badge "LISTENER")
-    (pane-input-box pane "CL-USER> " (listener-app-input-buffer app)
-                    :focused-p (listener-app-focused-p app)
-                    :action-fn (lambda (h e)
-                                 (declare (ignore h))
-                                 (setf (listener-app-focused-p app) t
-                                       (engine-focused-surface-id e)
-                                       (surface-entry-id (window-entry win)))
-                                 (backend-set-input-grab (engine-backend e) +hal-grab-keyboard+)))
-    ;; Recent evaluated Listener history
-    (when (listener-app-history app)
-      (dolist (entry (subseq (listener-app-history app)
-                             0 (min 3 (length (listener-app-history app)))))
-        (pane-text-line pane (format nil "> ~A" (listener-entry-input entry)) :color #x7A849EFF)
-        (if (listener-entry-objects entry)
-            (pane-pill-row pane
-                           (mapcar (lambda (spec)
-                                     (destructuring-bind (obj ptype lbl) spec
-                                       (list lbl obj ptype
-                                             (cond ((eq ptype 'worker-result) #x9ECE6AFF)
-                                                   ((eq ptype 'desktop-setting) #x7DCFFFFF)
-                                                   (t #xBB9AF7FF)))))
-                                   (listener-entry-objects entry))
-                           :indent 6)
-            (pane-text-line pane (listener-entry-output-label entry)
-                            :color (if (listener-entry-error-p entry) #xF7768EFF #x9ECE6AFF)
-                            :indent 8)))
-      (pane-divider pane))
-    ;; Live Activity windows as clickable Presentations
-    (pane-text-line pane (format nil "ACTIVE WINDOWS [~S]:" (engine-active-activity eng))
-                    :font :ui-bold)
-    (pane-scroll-list
-     pane active
-     (lambda (p entry)
-       (let ((lbl (format nil "#<~A ~X ~S ~Dx~D~A>"
-                          (if (eq (surface-entry-kind entry) :native) "NATIVE-WIN" "WAYLAND-WIN")
-                          (surface-entry-id entry)
-                          (surface-entry-title entry)
-                          (surface-entry-width entry)
-                          (surface-entry-height entry)
-                          (if (surface-entry-floating-p entry) " FLOAT" ""))))
-         (pane-pill p lbl entry 'desktop-window
-                    :border-rgba (if (= (surface-entry-id entry) (engine-focused-surface-id eng))
-                                     #x7DCFFFFF
-                                     (if (eq (surface-entry-kind entry) :native) #xBB9AF7FF #x64B5F6FF))))))
-    (pane-divider pane)
-    (pane-text-line pane (listener-app-last-action app) :font :ui-small)))
+(defun sync-listener-field (app)
+  (let ((field (listener-field app)) (text (listener-app-input-buffer app)))
+    (unless (eq text (ui-value field))
+      (setf (ui-value field) text)
+      (generix.ui::text-move field (length text) nil))))
+
+(defmethod (setf listener-app-input-buffer) :after (value (app presentation-listener-app))
+  (sync-listener-field app))
+(defmethod (setf listener-app-history) :after (value (app presentation-listener-app))
+  (ui-invalidate (listener-body app)))
+(defmethod (setf listener-app-last-action) :after (value (app presentation-listener-app))
+  (setf (ui-label-text (listener-status app)) value))
+(defmethod (setf listener-app-focused-p) :after (focused (app presentation-listener-app))
+  (let ((root (ui-app-root app)) (field (listener-field app)))
+    (cond (focused (ui-focus root field))
+          ((eq field (ui-focused-node root)) (ui-focus root nil)))))
+
+(defun submit-listener (node)
+  (invoke-command 'eval-listener (chip-app node)))
+
+(defmethod shared-initialize :after ((app presentation-listener-app) slots &key)
+  (when (or (eq slots t) (member 'field slots))
+    (let ((field (listener-field app)))
+      (setf (ui-action field) #'submit-listener
+            (ui-label-text (listener-status app)) (listener-app-last-action app))
+      (ui-attach (ui-app-root app)
+        (make-instance 'ui-vstack :children
+          (list (make-instance 'ui-hstack :padding 0 :children
+                  (list (make-instance 'ui-label :text "CL-USER>") field
+                        (make-instance 'ui-button :text "Eval" :action #'submit-listener)))
+                (make-instance 'list-viewport :children (list (listener-body app)))
+                (listener-status app))))
+      (sync-listener-field app)
+      (when (listener-app-focused-p app) (ui-focus (ui-app-root app) field)))))
+
+(defun listener-choose (app object label)
+  (cond ((and (listener-app-focused-p app) (plusp (length (listener-app-input-buffer app))))
+         (listener-app-splice-object app object label))
+        ((typep object 'surface-entry) (invoke-command 'focus-window object))
+        (t (invoke-command 'inspect-anything object))))
+
+(defun choose-listener-chip (node)
+  (listener-choose (chip-app node) (ui-object node) (ui-label-text node)))
+
+(defmethod app-render ((app presentation-listener-app) context)
+  (let* ((engine (app-engine app))
+         (history (listener-app-history app))
+         (rows
+           (append
+            (loop for entry in history repeat 3
+                  collect (list :input (format nil "> ~A" (listener-entry-input entry)))
+                  append (or (loop for (obj type label) in (listener-entry-objects entry)
+                                   collect (item label obj type #'choose-listener-chip))
+                             (list (list (if (listener-entry-error-p entry) :error :result)
+                                         (listener-entry-output-label entry)))))
+            (list (format nil "Active windows  [~S]" (engine-active-activity engine)))
+            (loop for entry in (engine-list-active-surfaces engine)
+                  collect (item (format nil "~A   ~A   ~D x ~D~@[   ~A~]"
+                                        (surface-entry-title entry) (surface-entry-kind entry)
+                                        (surface-entry-width entry) (surface-entry-height entry)
+                                        (and (surface-entry-floating-p entry) "FLOAT"))
+                                entry 'desktop-window #'choose-listener-chip)))))
+    (show-rows (listener-body app) rows))
+  (call-next-method))
 
 (defmethod app-handle-click ((app presentation-listener-app) win eng box)
-  (declare (ignore win eng))
-  (let ((obj (presentation-box-object box)))
-    (cond
-      ((and (listener-app-focused-p app)
-            (> (length (listener-app-input-buffer app)) 0)
-            obj)
-       (listener-app-splice-object app obj (presentation-box-label box)))
-      ((typep obj 'surface-entry)
-       (invoke-command 'focus-window obj))
-      (obj
-       (invoke-command 'inspect-anything obj)))))
+  (listener-choose app (presentation-box-object box) (presentation-box-label box)))
 
-(defmethod app-handle-key ((app presentation-listener-app) win eng kc ks mods st)
-  (declare (ignore win kc))
-  (when (and (= st +hal-key-pressed+) (listener-app-focused-p app))
-    (let ((ctrl-p (logtest mods #x04)))
-      (cond
-        ((= ks #xFF1B)
+(defmethod app-pointer-motion :after ((app desktop-ui-app) win eng x y)
+  (let* ((node (ui-hovered-node (ui-app-root app)))
+         (id (if (and node (eq (ui-ptype node) 'desktop-window) (typep (ui-object node) 'surface-entry))
+                 (surface-entry-id (ui-object node)) +hal-handle-null+)))
+    (unless (= id (engine-highlighted-surface-id eng))
+      (setf (engine-highlighted-surface-id eng) id)
+      (engine-mark-dirty eng))))
+
+(defmethod app-pointer-button :after ((app presentation-listener-app) win eng x y button state mods)
+  (when (and (= button 272) (= state 1) (eq (ui-focused-node (ui-app-root app)) (listener-field app)))
+    (setf (listener-app-focused-p app) t)
+    (backend-set-input-grab (engine-backend eng) +hal-grab-keyboard+)))
+
+(defmethod app-handle-key ((app presentation-listener-app) win eng kc ks mods state)
+  (cond ((and (= state +hal-key-pressed+) (= ks #xff1b) (listener-app-focused-p app))
          (setf (listener-app-focused-p app) nil)
-         (backend-set-input-grab (engine-backend eng) +hal-grab-none+)
-         t)
-        ((= ks #xFF0D)
-         (invoke-command 'eval-listener app)
-         t)
-        ((= ks #xFF08)
-         (let ((buf (listener-app-input-buffer app)))
-           (when (> (length buf) 0)
-             (setf (listener-app-input-buffer app) (subseq buf 0 (1- (length buf))))))
-         t)
-        ((and ctrl-p (= ks #x76)) ;; Ctrl+V -> paste first line from Wayland clipboard
-         (let ((clip (and eng (engine-backend eng)
-                          (backend-clipboard-get (engine-backend eng)))))
-           (when (and clip (> (length clip) 0))
-             (let* ((nl (position-if (lambda (c) (or (char= c #\Newline) (char= c #\Return))) clip))
-                    (seg (if nl (subseq clip 0 nl) clip)))
-               (setf (listener-app-input-buffer app)
-                     (concatenate 'string (listener-app-input-buffer app) seg)))))
-         t)
-        ((and (>= ks #x20) (<= ks #x7E) (not ctrl-p))
-         (setf (listener-app-input-buffer app)
-               (concatenate 'string (listener-app-input-buffer app) (string (code-char ks))))
-         t)
-        (t nil)))))
+         (backend-set-input-grab (engine-backend eng) +hal-grab-none+) t)
+        ((listener-app-focused-p app)
+         (let* ((field (listener-field app)) (generix.ui::*input-engine* eng)
+                (handled (ui-handle-key field kc ks mods state)))
+           (when handled (setf (listener-app-input-buffer app) (ui-value field)))
+           handled))
+        (t (let ((handled (call-next-method)))
+             (when (eq (ui-focused-node (ui-app-root app)) (listener-field app))
+               (setf (listener-app-focused-p app) t)
+               (backend-set-input-grab (engine-backend eng) +hal-grab-keyboard+))
+             handled))))
 
 (define-application presentation-listener
     (:title "Presentation Listener" :default-activity :dev)
   "Interactive Genera-style Common Lisp Listener with typed presentations and splicing."
   (make-instance 'presentation-listener-app))
-
-;;; ---------------------------------------------------------------------------
-;;; Open CLOS Object Inspection Methods (INSPECT-OBJECT generic)
-;;; Any application or user class can specialize (INSPECT-OBJECT OBJ PANE) live!
-;;; ---------------------------------------------------------------------------
-
-(defmethod inspect-object ((obj null) pane)
-  (declare (ignore obj))
-  (pane-text-line pane "No object selected." :font :ui-bold)
-  (pane-text-line pane "Click any presentation button or press Super+? to probe a window.")
-  (pane-divider pane)
-  (pane-text-line pane (format nil "PROTOCOLS: ~D  APPS: ~D  COMMANDS: ~D  SETTINGS: ~D  KEYMAPS: ~D  THEMES: ~D"
-                               (length (list-protocols))
-                               (length (list-applications))
-                               (length (list-commands))
-                               (length (list-settings))
-                               (length (list-keymaps))
-                               (length (list-themes)))
-                  :font :mono-small))
-
-(defmethod inspect-object ((obj motif-theme) pane)
-  (let ((cr (theme-chrome-ramp obj))
-        (ar (theme-active-ramp obj)))
-    (pane-text-line pane (format nil "THEME:    ~S" (theme-name obj)) :font :ui-bold)
-    (pane-text-line pane (theme-documentation obj) :font :ui-small)
-    (pane-text-line pane (format nil "ACTIVE:   #x~8,'0X   CHROME:   #x~8,'0X"
-                                 (theme-active-base obj) (theme-chrome-base obj)) :font :mono-small)
-    (pane-text-line pane (format nil "BACKDROP: #x~8,'0X (~S)  WELL: #x~8,'0X"
-                                 (theme-backdrop-base obj) (theme-backdrop-pattern obj)
-                                 (theme-well-base obj)) :font :mono-small)
-    (pane-text-line pane (format nil "RAMPS:    chrome hi=#x~8,'0X lo=#x~8,'0X | active hi=#x~8,'0X"
-                                 (bevel-ramp-hi cr) (bevel-ramp-lo cr) (bevel-ramp-hi ar)) :font :mono-small)
-    (pane-divider pane)
-    (pane-pill-row
-     pane
-     (list (list "[ACTIVATE THEME]" obj 'presentation-object #x7DCFFFFF
-                 (lambda (h e) (declare (ignore h e))
-                   (setf (setting-value :active-theme :by :inspector) (theme-name obj))))
-           (list "[EDIT SOURCE]" obj 'presentation-object #xBB9AF7FF
-                 (lambda (h e) (declare (ignore h e))
-                   (invoke-command 'edit-source obj)))))))
 
 ;;; Open Genera Mouse-Documentation pointer action descriptions for core desktop objects
 (defmethod describe-pointer-actions ((obj surface-entry))
@@ -205,299 +250,343 @@
           "Splice Worker into Listener"
           "Kill / Respawn Worker"))
 
-(defmethod inspect-object (obj pane)
-  "Generic fallback inspector for any Lisp / CLOS object via SB-MOP."
-  (pane-text-line pane (format nil "TYPE: ~S" (type-of obj)) :font :ui-bold)
-  (pane-text-line pane (format nil "VALUE: ~S" obj) :font :mono-small)
-  (when (typep obj 'standard-object)
-    (pane-divider pane)
-    (let ((slots (sb-mop:class-slots (class-of obj))))
-      (pane-scroll-list
-       pane slots
-       (lambda (p sd)
-         (let* ((sname (sb-mop:slot-definition-name sd))
-                (val (if (slot-boundp obj sname) (slot-value obj sname) :unbound)))
-           (pane-text-line p (format nil "  ~S: ~S" sname val) :font :mono-small)))))))
 
-(defmethod inspect-object ((obj surface-entry) pane)
-  (pane-text-line pane (format nil "TYPE:     ~A (~A)"
-                               'desktop-window (surface-entry-kind obj))
-                  :font :ui-bold)
-  (pane-text-line pane (format nil "HANDLE:   0x~X" (surface-entry-id obj)) :font :mono-small)
-  (pane-text-line pane (format nil "APP-ID:   ~S" (surface-entry-app-id obj)) :font :mono-small)
-  (pane-text-line pane (format nil "TITLE:    ~S" (surface-entry-title obj)))
-  (pane-text-line pane (format nil "ACTIVITY: ~S   MODE: ~A   GEOM: (~D,~D) ~Dx~D"
-                               (surface-entry-activity obj)
-                               (if (surface-entry-floating-p obj)
-                                   (format nil "FLOAT(z=~D)" (surface-entry-z-order obj))
-                                   "TILED")
-                               (surface-entry-x obj) (surface-entry-y obj)
-                               (surface-entry-width obj) (surface-entry-height obj))
-                  :font :mono-small)
-  (pane-divider pane)
-  (pane-pill-row
-   pane
-   (list (list (if (surface-entry-floating-p obj) "[TILE]" "[FLOAT]")
-               obj 'presentation-object #xBB9AF7FF
-               (lambda (h e) (declare (ignore h e)) (invoke-command 'toggle-floating obj)))
-         (list "[PROMOTE MASTER]" obj 'presentation-object #x7DCFFFFF
-               (lambda (h e) (declare (ignore h e)) (invoke-command 'promote-master obj)))
-         (list "[MOVE -> :WEB]" obj 'presentation-object #xE0AF68FF
-               (lambda (h e) (declare (ignore h e)) (invoke-command 'move-window-to-activity obj :web)))
-         (list "[CLOSE]" obj 'presentation-object #xF7768EFF
-               (lambda (h e) (declare (ignore h e)) (invoke-command 'close-window obj))))))
+;;; Object Inspector. Built-in inspection methods describe a live list of
+;;; widgets. An extension can specialize the second argument on UI-VSTACK.
 
-(defmethod inspect-object ((obj setting-descriptor) pane)
-  (let* ((sname (setting-name obj))
-         (val (setting-value sname)))
-    (pane-text-line pane (format nil "SETTING:  ~S" sname) :font :ui-bold)
-    (pane-text-line pane (format nil "VALUE:    ~S  (default ~S)" val (setting-default-value obj)) :font :mono-small)
-    (pane-text-line pane (format nil "TYPE:     ~S  (by ~S)"
-                                 (setting-value-type obj) (setting-modified-by obj)) :font :mono-small)
-    (pane-text-line pane (setting-documentation obj) :font :ui-small)
-    (pane-divider pane)
-    (let ((pills (list (list "[EDIT SOURCE]" obj 'presentation-object #xBB9AF7FF
-                             (lambda (h e) (declare (ignore h e)) (invoke-command 'edit-source obj))))))
-      (when (eq sname :window-gap)
-        (push (list "[GAP -8]" :gap-dec 'presentation-object #x7DCFFFFF
-                    (lambda (h e)
-                      (declare (ignore h e))
-                      (setf (setting-value :window-gap :by :inspector)
-                            (max 0 (- (setting-value :window-gap) 8)))))
-              pills)
-        (push (list "[GAP +8]" :gap-inc 'presentation-object #x7DCFFFFF
-                    (lambda (h e)
-                      (declare (ignore h e))
-                      (setf (setting-value :window-gap :by :inspector)
-                            (min 64 (+ (setting-value :window-gap) 8)))))
-              pills))
-      (pane-pill-row pane pills))))
+(defun edit-source-item (obj)
+  (item "[EDIT SOURCE]" obj 'presentation-object 'edit-source))
 
-(defmethod inspect-object ((obj protocol-descriptor) pane)
-  (pane-text-line pane (format nil "PROTOCOL: ~A" (protocol-name obj)) :font :ui-bold)
-  (pane-text-line pane (format nil "SOURCE:   ~A" (protocol-source-location obj)) :font :mono-small)
-  (pane-pill pane "[EDIT SOURCE]" obj 'presentation-object
-             :border-rgba #xBB9AF7FF
-             :action-fn (lambda (h e) (declare (ignore h e)) (invoke-command 'edit-source obj)))
-  (pane-text-line pane (format nil "OPS (~D):" (length (protocol-operations obj))) :font :ui-bold)
-  (pane-scroll-list
-   pane (protocol-operations obj)
-   (lambda (p op)
-     (pane-text-line p (format nil "  ~A ~S" (getf op :name) (getf op :lambda-list))
-                     :font :mono-small))))
+(defmethod render-inspection (obj (body item-list))
+  (let ((*print-circle* t) (*print-length* 12) (*print-level* 4))
+    (show-rows body
+      (list* (format nil "Type   ~S" (type-of obj)) (format nil "Value   ~S" obj)
+             (when (typep obj 'standard-object)
+               (loop for slot in (sb-mop:class-slots (class-of obj))
+                     for name = (sb-mop:slot-definition-name slot)
+                     collect (if (slot-boundp obj name)
+                                 (let ((value (slot-value obj name)))
+                                   (item (format nil "~A   ~S" name value) value 'presentation-object))
+                                 (format nil "~A   <unbound>" name))))))))
 
-(defmethod inspect-object ((obj application-descriptor) pane)
-  (pane-text-line pane (format nil "APPLICATION: ~A" (application-name obj)) :font :ui-bold)
-  (pane-text-line pane (format nil "TITLE:       ~S" (application-title obj)))
-  (pane-text-line pane (application-documentation obj) :font :ui-small)
-  (pane-divider pane)
-  (pane-pill-row
-   pane
-   (list (list "[LAUNCH APPLICATION]" obj 'presentation-object #x9ECE6AFF
-               (lambda (h e) (declare (ignore h)) (launch-application (application-name obj) e)))
-         (list "[EDIT SOURCE]" obj 'presentation-object #xBB9AF7FF
-               (lambda (h e) (declare (ignore h e)) (invoke-command 'edit-source obj))))))
+(defmethod render-inspection ((obj null) (body item-list))
+  (show-rows body '("Type   NULL" "Value   NIL")))
 
-(defmethod inspect-object ((obj command-descriptor) pane)
-  (pane-text-line pane (format nil "COMMAND:  ~A" (command-name obj)) :font :ui-bold)
-  (pane-text-line pane (format nil "KEYBIND:  ~A" (or (command-keybinding-hint obj) "-")) :font :mono-small)
-  (pane-text-line pane (format nil "ARGS:     ~S" (command-arg-specs obj)) :font :mono-small)
-  (pane-text-line pane (command-documentation obj) :font :ui-small)
-  (pane-divider pane)
-  (pane-pill pane "[EDIT SOURCE]" obj 'presentation-object
-             :border-rgba #xBB9AF7FF
-             :action-fn (lambda (h e) (declare (ignore h e)) (invoke-command 'edit-source obj))))
+(defun activate-inspected-theme (node)
+  (setf (setting-value :active-theme :by :inspector) (theme-name (ui-object node))))
 
-(defmethod inspect-object ((obj keymap-descriptor) pane)
-  (pane-text-line pane (format nil "KEYMAP:   ~A (~D bindings)"
-                               (keymap-name obj) (hash-table-count (keymap-bindings obj)))
-                  :font :ui-bold)
-  (pane-text-line pane (keymap-documentation obj) :font :ui-small)
-  (pane-divider pane)
-  (let ((entries '()))
-    (maphash (lambda (k v) (push (cons k v) entries)) (keymap-bindings obj))
-    (pane-scroll-list
-     pane (nreverse entries)
-     (lambda (p pair)
-       (pane-text-line p (format nil "  ~18A -> ~A~@[ ~S~]"
-                                 (format-key-chord (caar pair) (cdar pair))
-                                 (cadr pair) (cddr pair))
-                       :font :mono-small)))))
+(defmethod render-inspection ((obj motif-theme) (body item-list))
+  (let ((cr (theme-chrome-ramp obj)) (ar (theme-active-ramp obj)))
+    (show-rows body
+      (list (format nil "Theme   ~S" (theme-name obj)) (theme-documentation obj)
+            (format nil "Active #x~8,'0X   Chrome #x~8,'0X" (theme-active-base obj) (theme-chrome-base obj))
+            (format nil "Backdrop #x~8,'0X (~S)   Well #x~8,'0X"
+                    (theme-backdrop-base obj) (theme-backdrop-pattern obj) (theme-well-base obj))
+            (format nil "Chrome hi #x~8,'0X   lo #x~8,'0X   Active hi #x~8,'0X"
+                    (bevel-ramp-hi cr) (bevel-ramp-lo cr) (bevel-ramp-hi ar))
+            (item "[ACTIVATE THEME]" obj 'presentation-object #'activate-inspected-theme)
+            (edit-source-item obj)))))
 
-(defmethod inspect-object ((obj sbcl-worker) pane)
-  (pane-text-line pane (format nil "WORKER:   ~S (pid=~D)" (worker-name obj) (worker-pid obj))
-                  :font :ui-bold)
-  (pane-text-line pane (format nil "STATUS:   ~S   LIMIT: ~DMB   JOBS: ~D"
-                               (worker-status obj) (worker-memory-mb obj) (worker-job-count obj))
-                  :font :mono-small)
-  (when (member (worker-status obj) '(:ready :busy))
-    (pane-divider pane)
-    (pane-pill pane "[KILL WORKER]" obj 'presentation-object
-               :border-rgba #xF7768EFF
-               :action-fn (lambda (h e) (declare (ignore h e)) (kill-worker obj)))))
+(defmethod render-inspection ((obj surface-entry) (body item-list))
+  (show-rows body
+    (list (format nil "~A   ~A" (surface-entry-kind obj) (surface-entry-title obj))
+          (format nil "Handle #x~X   App ID ~S" (surface-entry-id obj) (surface-entry-app-id obj))
+          (format nil "Activity ~S   ~A   (~D, ~D)   ~D x ~D"
+                  (surface-entry-activity obj)
+                  (if (surface-entry-floating-p obj) (format nil "Floating z=~D" (surface-entry-z-order obj)) "Tiled")
+                  (surface-entry-x obj) (surface-entry-y obj) (surface-entry-width obj) (surface-entry-height obj))
+          (item (if (surface-entry-floating-p obj) "[TILE]" "[FLOAT]") obj 'desktop-window 'toggle-floating)
+          (item "[PROMOTE MASTER]" obj 'desktop-window 'promote-master)
+          (item "[MOVE -> :WEB]" obj 'desktop-window '(move-window-to-activity :web))
+          (item "[CLOSE]" obj 'desktop-window 'close-window))))
 
-(defmethod inspect-object ((obj worker-eval-result) pane)
-  (pane-text-line pane (format nil "WORKER RESULT [~A] (~Dms)"
-                               (worker-eval-result-worker-name obj)
-                               (worker-eval-result-elapsed-ms obj))
-                  :font :ui-bold)
-  (pane-text-line pane (format nil "EXPR: ~A" (worker-eval-result-expr obj)) :font :mono-small)
-  (pane-text-line pane (format nil "VAL:  ~A" (worker-eval-result-value-str obj)) :font :mono-small))
+(defun adjust-inspected-gap (node)
+  (setf (setting-value :window-gap :by :inspector)
+        (max 0 (min 64 (+ (setting-value :window-gap) (if (eq (ui-object node) :gap-inc) 8 -8))))))
 
-;;; ---------------------------------------------------------------------------
-;;; 2. Live Object & Fault Recovery Inspector Application
-;;; ---------------------------------------------------------------------------
+(defmethod render-inspection ((obj setting-descriptor) (body item-list))
+  (let ((name (setting-name obj)))
+    (show-rows body
+      (append (list (format nil "Setting   ~S" name)
+                    (format nil "Value ~S   Default ~S" (setting-value name) (setting-default-value obj))
+                    (format nil "Type ~S   Modified by ~S" (setting-value-type obj) (setting-modified-by obj))
+                    (setting-documentation obj))
+              (when (eq name :window-gap)
+                (list (item "[GAP +8]" :gap-inc 'presentation-object #'adjust-inspected-gap)
+                      (item "[GAP -8]" :gap-dec 'presentation-object #'adjust-inspected-gap)))
+              (list (edit-source-item obj))))))
 
-(defclass object-inspector-app ()
-  ((target      :initform nil :accessor inspector-app-target)
-   (target-type :initform nil :accessor inspector-app-target-type)))
+(defmethod render-inspection ((obj protocol-descriptor) (body item-list))
+  (show-rows body
+    (list* (format nil "Protocol   ~A" (protocol-name obj))
+           (format nil "Source   ~A" (protocol-source-location obj)) (edit-source-item obj)
+           (format nil "Operations (~D)" (length (protocol-operations obj)))
+           (loop for op in (protocol-operations obj)
+                 collect (format nil "~A ~S" (getf op :name) (getf op :lambda-list))))))
+
+(defun launch-inspected-app (node)
+  (let* ((host (generix.ui::root-host (ui-root-of node)))
+         (engine (or generix.ui::*input-engine* (app-engine (chip-app node))))
+         (win (launch-application (application-name (ui-object node)) engine)))
+    (when host (pushnew win (generix.session:session-native-windows host)))
+    win))
+
+(defmethod render-inspection ((obj application-descriptor) (body item-list))
+  (show-rows body
+    (list (format nil "Application   ~A" (application-name obj)) (application-title obj)
+          (application-documentation obj)
+          (item "[LAUNCH APPLICATION]" obj 'desktop-application #'launch-inspected-app)
+          (edit-source-item obj))))
+
+(defmethod render-inspection ((obj command-descriptor) (body item-list))
+  (show-rows body
+    (list (format nil "Command   ~A" (command-name obj))
+          (format nil "Keybinding   ~A" (or (command-keybinding-hint obj) "-"))
+          (format nil "Arguments   ~S" (command-arg-specs obj)) (command-documentation obj)
+          (edit-source-item obj))))
+
+(defmethod render-inspection ((obj keymap-descriptor) (body item-list))
+  (show-rows body
+    (list* (format nil "Keymap   ~A (~D bindings)" (keymap-name obj) (hash-table-count (keymap-bindings obj)))
+           (keymap-documentation obj)
+           (loop for chord being the hash-keys of (keymap-bindings obj) using (hash-value binding)
+                 collect (format nil "~18A   ~A~@[ ~S~]" (format-key-chord (car chord) (cdr chord))
+                                 (car binding) (cdr binding))))))
+
+(defun kill-inspected-worker (node) (kill-worker (ui-object node)))
+(defmethod render-inspection ((obj sbcl-worker) (body item-list))
+  (show-rows body
+    (list* (format nil "Worker   ~S   PID ~D" (worker-name obj) (worker-pid obj))
+           (format nil "Status ~S   Limit ~D MB   Jobs ~D"
+                   (worker-status obj) (worker-memory-mb obj) (worker-job-count obj))
+           (when (member (worker-status obj) '(:ready :busy))
+             (list (item "[KILL WORKER]" obj 'worker-handle #'kill-inspected-worker))))))
+
+(defmethod render-inspection ((obj worker-eval-result) (body item-list))
+  (show-rows body
+    (list (format nil "Worker result   ~A (~D ms)" (worker-eval-result-worker-name obj)
+                  (worker-eval-result-elapsed-ms obj))
+          (format nil "Expression   ~A" (worker-eval-result-expr obj))
+          (format nil "Value   ~A" (worker-eval-result-value-str obj)))))
+
+(defmethod inspect-object (object (body item-list))
+  (render-inspection object body))
+
+(defun publish-inspector-actions (context body root view)
+  "Expose visible Inspector chips to existing native presentation consumers."
+  (with-slots ((sx generix.windows::screen-x) (sy generix.windows::screen-y)
+               (boxes generix.windows::boxes)) context
+    (let* ((left (ui-draw-x view root)) (top (ui-draw-y view root))
+           (right (+ left (if (typep view 'ui-scroll-view) (generix.ui::viewport-width view) (ui-w view))))
+           (bottom (+ top (if (typep view 'ui-scroll-view) (generix.ui::viewport-height view) (ui-h view)))))
+      (dolist (child (ui-children body))
+        (when (typep child 'ui-presentation-chip)
+          (let* ((node child) (x (ui-draw-x node root)) (y (ui-draw-y node root))
+                 (x1 (max x left)) (y1 (max y top))
+                 (width (- (min right (+ x (ui-w node))) x1))
+                 (height (- (min bottom (+ y (ui-h node))) y1)))
+            (when (and (plusp width) (plusp height))
+              (push (make-presentation-box
+                     :x (+ sx x1) :y (+ sy y1) :w width :h height
+                     :label (ui-label-text node) :ptype (ui-ptype node) :object (ui-object node)
+                     :action-fn (lambda (hit engine)
+                                  (declare (ignore hit))
+                                  (let ((generix.ui::*input-engine* engine))
+                                    (if (ui-action node) (funcall (ui-action node) node)
+                                        (invoke-command 'inspect-anything (ui-object node))))))
+                    boxes))))))))
+
+(defmethod inspect-object (object context)
+  "Present built-in inspection rows to callers using the original drawing context."
+  (with-slots ((canvas generix.windows::canvas) (x generix.windows::content-x)
+               (y generix.windows::content-y) (w generix.windows::content-w) (h generix.windows::content-h)
+               (cursor generix.windows::cursor-y) (win generix.windows::window)) context
+    (let* ((body (make-instance 'item-list)) (root (make-instance 'ui-root :children (list body)))
+           (start (max cursor y)))
+      ;; CALL-NEXT-METHOD from a legacy extension must not redispatch to that
+      ;; same extension with a different kind of destination.
+      (render-inspection object body)
+      (setf (generix.ui::root-window root) win)
+      (ui-layout root x start w (max 0 (- (+ y h) start)))
+      (ui-render root canvas (active-theme) root)
+      (publish-inspector-actions context body root root)
+      (setf cursor (+ start (min (ui-h root) (nth-value 1 (ui-measure body w h))))))))
+
+;;; Old extension methods take an unrestricted drawing context. Keep their
+;;; drawing and published actions together. A captured button keeps its widget
+;;; identity even when the extension publishes fresh boxes during a repaint.
+(defclass extension-view (ui-container) ())
+(defclass extension-chip (ui-presentation-chip)
+  ((box :initarg :box :accessor extension-box)))
+
+(defmethod ui-render ((view extension-view) canvas theme root)
+  ;; The external method paints its own controls as part of INSPECT-OBJECT.
+  nil)
+
+(defun invoke-extension-action (node)
+  (let ((action (presentation-box-action-fn (extension-box node))))
+    (if action (funcall action nil (app-engine (chip-app node)))
+        (invoke-command 'inspect-anything (ui-object node)))))
+
+(defun sync-extension-actions (view boxes context)
+  (with-slots ((sx generix.windows::screen-x) (sy generix.windows::screen-y)
+               (cx generix.windows::content-x) (cy generix.windows::content-y)) context
+    (let ((old (ui-children view)))
+      (let ((nodes
+              (loop for box in boxes for prior = (pop old)
+                    for obj = (presentation-box-object box) for label = (presentation-box-label box)
+                    for type = (presentation-box-ptype box)
+                    for node = (if (and prior (eql obj (ui-object prior)) (equal label (ui-label-text prior))
+                                        (eq type (ui-ptype prior)))
+                                   prior
+                                   (make-instance 'extension-chip :object obj :label label :ptype type
+                                                  :action #'invoke-extension-action))
+                    do (setf (extension-box node) box)
+                       (ui-layout node (- (presentation-box-x box) sx cx) (- (presentation-box-y box) sy cy)
+                                  (presentation-box-w box) (presentation-box-h box))
+                    collect node)))
+        (unless (equal nodes (ui-children view)) (ui-rebuild-children view nodes))))))
+
+(defmethod ui-layout ((view extension-view) x y w h)
+  ;; The extension owns child geometry. Only the viewport bounds follow the host.
+  nil)
+
+(defun inspection-method (object body)
+  (find-if (lambda (method) (null (method-qualifiers method)))
+           (compute-applicable-methods #'inspect-object (list object body))))
+
+(defclass object-inspector-app (desktop-ui-app)
+  ((target :initform nil :accessor inspector-app-target)
+   (target-type :initform nil :accessor inspector-app-target-type)
+   (chosen :initform nil :accessor inspector-chosen-p)
+   (installed-method :initform nil :accessor installed-inspection-method)
+   (body :initform (make-instance 'item-list) :reader inspector-body)
+   (view :initform (make-instance 'list-viewport) :reader inspector-view)
+   (extension :initform (make-instance 'extension-view) :reader inspector-extension)))
 
 (defmethod app-title ((app object-inspector-app))
-  (declare (ignore app))
-  "Object Inspector")
+  (if (and (slot-boundp app 'engine) (guarded-hook-tripped-p (engine-layout-hook (app-engine app))))
+      "Fault Recovery Inspector" "Object Inspector"))
 
-(defmethod app-render ((app object-inspector-app) pane)
-  (let* ((eng (pane-ctx-engine pane))
-         (hook (engine-layout-hook eng))
-         (tripped (guarded-hook-tripped-p hook))
-         (obj (inspector-app-target app)))
-    (pane-header pane (if tripped "Fault Recovery Inspector" "Object Inspector")
-                 :badge (if tripped "FALLBACK" "INSPECT")
-                 :accent-rgba (if tripped #xF7768EFF #xBB9AF7FF))
-    (if tripped
-        (progn
-          (pane-text-line pane "CIRCUIT BREAKER TRIPPED - ROLLED BACK TO LAST-GOOD" :color #xF7768EFF)
-          (pane-text-line pane (format nil "HOOK:   ~S   FAULTS: ~D"
-                                       (guarded-hook-name hook) (guarded-hook-fault-count hook))
-                          :color #xFFD0D8FF)
-          (pane-text-line pane (format nil "ERROR:  ~A" (guarded-hook-last-condition-message hook))
-                          :color #xFFE5B4FF)
-          (pane-divider pane)
-          (pane-pill-row
-           pane
-           (list (list "[EDIT SOURCE]" hook 'presentation-object #xBB9AF7FF
-                       (lambda (h e) (declare (ignore h e)) (invoke-command 'edit-source hook)))
-                 (list "[RESET-HOOK]" hook 'presentation-object #xF7768EFF
-                       (lambda (h e) (declare (ignore h e)) (invoke-command 'reset-layout-hook hook))))))
-        (inspect-object obj pane))))
+(defmethod shared-initialize :after ((app object-inspector-app) slots &key)
+  (when (or (eq slots t) (member 'body slots))
+    (setf (inspector-chosen-p app) (or (inspector-app-target app) (inspector-app-target-type app)))
+    (ui-attach (inspector-view app) (inspector-body app))
+    (ui-attach (ui-app-root app) (inspector-view app))))
 
-(defmethod app-handle-click ((app object-inspector-app) win eng box)
-  (declare (ignore app win eng box))
-  nil)
+(defmethod (setf inspector-app-target) :after (value (app object-inspector-app))
+  (setf (installed-inspection-method app) nil (inspector-chosen-p app) t (ui-scroll-y (inspector-view app)) 0)
+  (ui-invalidate (ui-app-root app)))
 
-(defmethod app-handle-key ((app object-inspector-app) win eng kc ks mods st)
-  (declare (ignore app win eng kc ks mods st))
-  nil)
+(defun inspector-welcome (body)
+  (show-rows body
+    (list "No object selected." "Right-click a presentation or use Super+? to probe a window."
+          (format nil "~D protocols   ~D apps   ~D commands   ~D settings   ~D keymaps   ~D themes"
+                  (length (list-protocols)) (length (list-applications)) (length (list-commands))
+                  (length (list-settings)) (length (list-keymaps)) (length (list-themes))))))
+
+(defmethod app-render ((app object-inspector-app) context)
+  (let* ((body (inspector-body app)) (object (inspector-app-target app))
+         (hook (engine-layout-hook (app-engine app))) (tripped (guarded-hook-tripped-p hook))
+         (method (and (not tripped) (inspector-chosen-p app) (inspection-method object body)))
+         (destination (and method (second (sb-mop:method-specializers method))))
+         (legacy (eq destination (find-class t)))
+         (root (ui-app-root app)) (view (if legacy (inspector-extension app) (inspector-view app))))
+    (unless (eq view (first (ui-children root))) (ui-rebuild-children root (list view)))
+    (cond (tripped
+           (show-rows body
+             (list "Circuit breaker tripped. Restored last good layout."
+                   (format nil "Hook ~S   Faults ~D" (guarded-hook-name hook) (guarded-hook-fault-count hook))
+                   (format nil "Error   ~A" (guarded-hook-last-condition-message hook))
+                   (edit-source-item hook) (item "[RESET-HOOK]" hook 'presentation-object 'reset-layout-hook))))
+          ((not (inspector-chosen-p app)) (inspector-welcome body))
+          ((eq destination (find-class 'item-list)) (inspect-object object body))
+          ((and (not legacy) (not (eq method (installed-inspection-method app))))
+           ;; A retained third-party inspector owns its children until the next
+           ;; selection or method redefinition. It can update them in place.
+           (ui-rebuild-children body nil)
+           (setf (list-model body) nil)
+           (inspect-object object body)))
+    (setf (installed-inspection-method app) method)
+    (call-next-method)
+    (if legacy
+        (with-slots ((boxes generix.windows::boxes)) context
+          (let ((frame-boxes boxes))
+            (inspect-object object context)
+            (sync-extension-actions view (reverse (ldiff boxes frame-boxes)) context)))
+        (publish-inspector-actions context body root view))))
 
 (define-application object-inspector
     (:title "Object Inspector" :default-activity :dev)
   "Live CLOS/struct Object Inspector and automatic Fault Recovery Inspector."
   (make-instance 'object-inspector-app))
 
-;;; ---------------------------------------------------------------------------
-;;; 3. Live Document Examiner Application (Option B Graduated to Native Window)
-;;; ---------------------------------------------------------------------------
+;;; Document Examiner
 
-(defclass document-examiner-app ()
-  ((section :initform :protocols :accessor examiner-app-section)))
+(defparameter *examiner-sections* '(:protocols :apps :settings :commands :keymaps :workers))
 
-(defmethod app-title ((app document-examiner-app))
-  (declare (ignore app))
-  "Document Examiner")
+(defclass examiner-tabs (ui-tab-view)
+  ((app :initarg :app :reader tabs-app)))
 
-(defmethod app-render ((app document-examiner-app) pane)
-  (let ((sec (examiner-app-section app)))
-    (pane-header pane "Document Examiner" :badge "DOCS" :accent-rgba #xE0AF68FF)
-    (pane-pill-row
-     pane
-     (list (list "[PROTOCOLS]" :protocols 'presentation-object
-                 (if (eq sec :protocols) #x7DCFFFFF #x344363FF)
-                 (lambda (h e) (declare (ignore h e)) (setf (examiner-app-section app) :protocols)))
-           (list "[APPS]" :apps 'presentation-object
-                 (if (eq sec :apps) #x7DCFFFFF #x344363FF)
-                 (lambda (h e) (declare (ignore h e)) (setf (examiner-app-section app) :apps)))
-           (list "[SETTINGS]" :settings 'presentation-object
-                 (if (eq sec :settings) #x7DCFFFFF #x344363FF)
-                 (lambda (h e) (declare (ignore h e)) (setf (examiner-app-section app) :settings)))
-           (list "[COMMANDS]" :commands 'presentation-object
-                 (if (eq sec :commands) #x7DCFFFFF #x344363FF)
-                 (lambda (h e) (declare (ignore h e)) (setf (examiner-app-section app) :commands)))
-           (list "[KEYMAPS]" :keymaps 'presentation-object
-                 (if (eq sec :keymaps) #x7DCFFFFF #x344363FF)
-                 (lambda (h e) (declare (ignore h e)) (setf (examiner-app-section app) :keymaps)))
-           (list "[WORKERS]" :workers 'presentation-object
-                 (if (eq sec :workers) #x7DCFFFFF #x344363FF)
-                 (lambda (h e) (declare (ignore h e)) (setf (examiner-app-section app) :workers)))))
-    (pane-divider pane)
-    (case sec
-      (:protocols
-       (pane-scroll-list
-        pane (list-protocols)
-        (lambda (p proto)
-          (pane-pill p (format nil "PROTOCOL ~A (~D generics)"
-                               (protocol-name proto) (length (protocol-operations proto)))
-                     proto 'desktop-protocol :border-rgba #x7AA2F7FF))))
-      (:apps
-       (pane-scroll-list
-        pane (list-applications)
-        (lambda (p adesc)
-          (pane-pill p (format nil "APP ~A (~S) [~S]"
-                               (application-name adesc) (application-title adesc)
-                               (application-default-activity adesc))
-                     adesc 'desktop-application :border-rgba #xBB9AF7FF))))
-      (:settings
-       (pane-scroll-list
-        pane (list-settings)
-        (lambda (p sdesc)
-          (pane-pill p (format nil "SETTING ~S = ~S (by ~S)"
-                               (setting-name sdesc) (setting-value (setting-name sdesc))
-                               (setting-modified-by sdesc))
-                     sdesc 'desktop-setting :border-rgba #x7DCFFFFF))))
-      (:commands
-       (pane-scroll-list
-        pane (list-commands)
-        (lambda (p cdesc)
-          (pane-pill p (format nil "~A (~A) - ~A"
-                               (command-name cdesc)
-                               (or (command-keybinding-hint cdesc) "-")
-                               (command-documentation cdesc))
-                     cdesc 'desktop-command :border-rgba #xE0AF68FF))))
-      (:keymaps
-       (pane-scroll-list
-        pane (list-keymaps)
-        (lambda (p km)
-          (pane-pill p (format nil "KEYMAP ~A (~D bindings)"
-                               (keymap-name km) (hash-table-count (keymap-bindings km)))
-                     km 'presentation-object :border-rgba #x7DCFFFFF))))
-      (:workers
-       (let ((ws (list-workers)))
-         (if (null ws)
-             (pane-text-line pane "No active Layer 2 SBCL workers." :color #x7A849EFF)
-             (pane-scroll-list
-              pane ws
-              (lambda (p wk)
-                (pane-pill p (format nil "WORKER ~S pid=~D ~DMB ~A jobs=~D"
-                                     (worker-name wk) (worker-pid wk)
-                                     (worker-memory-mb wk) (worker-status wk)
-                                     (worker-job-count wk))
-                           wk 'worker-handle
-                           :border-rgba (if (eq (worker-status wk) :ready) #x9ECE6AFF #xE0AF68FF))))))))))
+(defclass document-examiner-app (desktop-ui-app)
+  ((section :initform :protocols :accessor examiner-app-section)
+   (tabs :accessor examiner-tabs)))
+
+(defmethod app-title ((app document-examiner-app)) "Document Examiner")
+
+(defmethod (setf ui-selected-index) :after (index (tabs examiner-tabs))
+  (let ((section (nth index *examiner-sections*)) (app (tabs-app tabs)))
+    (unless (eq section (examiner-app-section app)) (setf (examiner-app-section app) section))))
+
+(defmethod (setf examiner-app-section) :after (section (app document-examiner-app))
+  (let ((index (position section *examiner-sections*)) (tabs (examiner-tabs app)))
+    (when (and index (/= index (ui-selected-index tabs))) (setf (ui-selected-index tabs) index))))
+
+(defmethod shared-initialize :after ((app document-examiner-app) slots &key)
+  (when (or (eq slots t) (member 'tabs slots))
+    (let ((tabs (make-instance 'examiner-tabs :app app :titles '("Protocols" "Apps" "Settings" "Commands" "Keymaps" "Workers")
+                               :selected-index (or (position (examiner-app-section app) *examiner-sections*) 0)
+                               :children (loop repeat (length *examiner-sections*)
+                                               collect (make-instance 'list-viewport :children (list (make-instance 'item-list)))))))
+      (setf (examiner-tabs app) tabs)
+      (ui-attach (ui-app-root app) tabs))))
+
+(defun examiner-items (section)
+  (ecase section
+    (:protocols (loop for p in (list-protocols) collect
+                  (item (format nil "~A (~D generics)" (protocol-name p) (length (protocol-operations p)))
+                        p 'desktop-protocol 'inspect-anything)))
+    (:apps (loop for app in (list-applications) collect
+             (item (format nil "~A   ~A   [~S]" (application-name app) (application-title app)
+                           (application-default-activity app)) app 'desktop-application 'inspect-anything)))
+    (:settings (loop for s in (list-settings) collect
+                 (item (format nil "~S = ~S   (by ~S)" (setting-name s) (setting-value (setting-name s))
+                               (setting-modified-by s)) s 'desktop-setting 'inspect-anything)))
+    (:commands (loop for c in (list-commands) collect
+                 (item (format nil "~A (~A)   ~A" (command-name c) (or (command-keybinding-hint c) "-")
+                               (command-documentation c)) c 'desktop-command 'inspect-anything)))
+    (:keymaps (loop for km in (list-keymaps) collect
+                (item (format nil "~A (~D bindings)" (keymap-name km) (hash-table-count (keymap-bindings km)))
+                      km 'presentation-object 'inspect-anything)))
+    (:workers (or (loop for w in (list-workers) collect
+                    (item (format nil "~S   PID ~D   ~D MB   ~A   ~D jobs" (worker-name w) (worker-pid w)
+                                  (worker-memory-mb w) (worker-status w) (worker-job-count w))
+                          w 'worker-handle 'inspect-anything))
+                  (list "No active Layer 2 SBCL workers.")))))
+
+(defmethod app-render ((app document-examiner-app) context)
+  (let ((view (first (ui-active-children (examiner-tabs app)))))
+    (show-rows (first (ui-children view)) (examiner-items (examiner-app-section app))))
+  (call-next-method))
 
 (defmethod app-handle-click ((app document-examiner-app) win eng box)
-  (declare (ignore app win eng))
-  (when (presentation-box-object box)
-    (invoke-command 'inspect-anything (presentation-box-object box))))
-
-(defmethod app-handle-key ((app document-examiner-app) win eng kc ks mods st)
-  (declare (ignore app win eng kc ks mods st))
-  nil)
+  (invoke-command 'inspect-anything (presentation-box-object box)))
 
 (define-application document-examiner
     (:title "Document Examiner" :default-activity :dev)
   "Genera-style live hypertext Document Examiner for protocols, apps, settings, commands, and workers."
   (make-instance 'document-examiner-app))
 
-;;; ---------------------------------------------------------------------------
 ;;; 4. Slim 28px Top Genera Status & Activity Bar
 ;;; ---------------------------------------------------------------------------
 

@@ -9,7 +9,7 @@
 (defpackage #:generix.hardening-test
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
         #:generix.tier1 #:generix.worker #:generix.canvas
-        #:generix.overlay #:generix.windows #:generix.apps #:generix.session))
+        #:generix.overlay #:generix.ui #:generix.windows #:generix.apps #:generix.session))
 
 (in-package #:generix.hardening-test)
 
@@ -53,10 +53,46 @@
           (format nil "#<SENSOR ~A=~D>" (sensor-name s) (sensor-reading s))))
 
 (defmethod inspect-object ((s custom-sensor) pane)
+  (call-next-method)
   (setf *custom-inspector-ran* (sensor-name s))
   (pane-text-line pane (format nil "CUSTOM SENSOR: ~A (~DC)" (sensor-name s) (sensor-reading s))
                   :color #x9ECE6AFF)
-  (pane-pill pane "[CALIBRATE SENSOR]" s 'presentation-object :border-rgba #x7DCFFFFF))
+  (pane-pill pane "[CALIBRATE SENSOR]" s 'presentation-object :border-rgba #x7DCFFFFF
+             :action-fn (lambda (hit eng)
+                          (declare (ignore hit eng))
+                          (setf (slot-value s 'reading) 55))))
+
+(defclass retained-sensor (custom-sensor) ())
+
+(defmethod inspect-object ((sensor retained-sensor) (body ui-vstack))
+  (ui-attach body
+    (make-instance 'ui-button :label "Calibrate sensor"
+                   :action (lambda (button)
+                             (declare (ignore button))
+                             (setf *custom-inspector-ran* :calibrated)))))
+
+(defun named-widget (node label)
+  (if (equal label (ui-label-text node)) node
+      (loop for child in (ui-active-children node) thereis (named-widget child label))))
+
+(defun await-input (session predicate)
+  (let ((deadline (+ (get-internal-real-time) (* 2 internal-time-units-per-second))))
+    (loop do (session-step session :timeout-ms 10)
+          until (funcall predicate)
+          when (> (get-internal-real-time) deadline) do (error "Timed out waiting for compositor input"))))
+
+(defun click-control (session win widget)
+  (let* ((root (ui-app-root (native-window-app win))) (entry (window-entry win))
+         (x (+ 4 (surface-entry-x entry) (ui-draw-x widget root)))
+         (y (+ 4 (surface-entry-y entry) (ui-draw-y widget root)))
+         (be (session-backend session)) (engine (session-engine session)))
+    (assert (eq widget (generix.ui::window-node-at win x y)))
+    (hal-inject-pointer-motion be (float x 1f0) (float y 1f0))
+    (await-input session (lambda () (and (= x (engine-pointer-x engine)) (= y (engine-pointer-y engine)))))
+    (hal-inject-pointer-button be 272 1 0)
+    (await-input session (lambda () (eq widget (generix.session::capture-target session))))
+    (hal-inject-pointer-button be 272 0 0)
+    (await-input session (lambda () (null (generix.session::capture-target session))))))
 
 (defun repl-eval-over-tcp (port expr-str)
   (let ((sock (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
@@ -197,7 +233,19 @@
              (check "Object Inspector dispatched open INSPECT-OBJECT method for custom class"
                     (and (equal *custom-inspector-ran* "cpu-die")
                          (find "[CALIBRATE SENSOR]" (native-window-hit-boxes iwin)
-                               :key #'presentation-box-label :test #'string=))))
+                               :key #'presentation-box-label :test #'string=)))
+             (let* ((root (ui-app-root (native-window-app iwin))) (chip (named-widget root "[CALIBRATE SENSOR]")))
+               (click-control session iwin chip)
+               (check "Existing extension actions work through a retained presentation chip"
+                      (and (typep chip 'ui-presentation-chip) (= 55 (sensor-reading sensor))))
+               (invoke-command 'inspect-anything (make-instance 'retained-sensor :name "nic" :reading 30))
+               (native-window-sync iwin engine :force t)
+               (let ((button (named-widget root "Calibrate sensor")))
+                 (native-window-sync iwin engine :force t)
+                 (click-control session iwin button)
+                 (check "A retained INSPECT-OBJECT extension keeps its controls across paints"
+                        (and (eq button (named-widget root "Calibrate sensor"))
+                             (eq :calibrated *custom-inspector-ran*))))))
 
            ;; 8) Live introspectable *global-keymap* rebinding
            (check ":global-wm keymap is registered and inspectable"
@@ -213,11 +261,19 @@
                   (eq *rebound-hit* :live-rebound))
 
            ;; 9) Scroll protocol delivery to native Lisp window
-           (setf (native-window-scroll-offset lwin) 0)
-           (window-handle-scroll lwin engine 0.0f0 15.0f0 3)
-           (check "window-handle-scroll adjusted native window scroll offset and marked dirty"
-                  (and (= (native-window-scroll-offset lwin) 3)
-                       (native-window-dirty-p lwin)))
+           (let* ((listener (native-window-app lwin)) (root (ui-app-root listener)))
+             (listener-app-push-history listener "present sensors" "sensors"
+               :objects (loop for i below 36 collect (list i 'presentation-object (format nil "Sensor ~D" i))))
+             (native-window-sync lwin engine :force t)
+             (let* ((row (named-widget root "Sensor 0")) (view (ui-parent (ui-parent row)))
+                    (entry (window-entry lwin)))
+               (hal-inject-pointer-motion backend
+                 (float (+ (surface-entry-x entry) (ui-draw-x row root) 8) 1f0)
+                 (float (+ (surface-entry-y entry) (ui-draw-y row root) 8) 1f0))
+               (await-input session (lambda () (eq row (ui-hovered-node root))))
+               (check "Window scroll moves the retained Listener viewport and marks it dirty"
+                      (and (window-handle-scroll lwin engine 0f0 15f0 3)
+                           (plusp (ui-scroll-y view)) (native-window-dirty-p lwin)))))
 
            ;; 10) Thread-safe main-loop REPL eval mailbox proof
            (let ((rk (session-start-repl-server session :port 4096)))
