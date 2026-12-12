@@ -201,12 +201,15 @@ open(sys.argv[2], 'wb').write(png)"
              (check "captured Frame 3 (WM Settings Studio - [SETTINGS] live controls tab)"
                     (capture-png session "build/settings-3-live-settings.png"))
 
-             ;; Scroll down to :window-gap (now 9th setting after Motif theme settings) & click [+4]
-             (setf (native-window-scroll-offset swin) 4
-                   (native-window-dirty-p swin) t)
-             (session-sync-workspace session :force t)
-             (let ((gap-inc (find "[+4]" (native-window-hit-boxes swin)
-                                  :key #'presentation-box-label :test #'string=)))
+             ;; Scroll down until :window-gap's [+4] button is in view, then click it!
+             (let ((gap-inc nil))
+               (loop for off from 0 to 16
+                     until gap-inc do
+                       (setf (native-window-scroll-offset swin) off
+                             (native-window-dirty-p swin) t)
+                       (session-sync-workspace session :force t)
+                       (setf gap-inc (find "[+4]" (native-window-hit-boxes swin)
+                                           :key #'presentation-box-label :test #'string=)))
                (when gap-inc (click-box session gap-inc))
                (check "clicking [+4] updated :window-gap setting & live engine gap to 16px"
                       (and (= (setting-value :window-gap) 16)

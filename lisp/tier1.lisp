@@ -530,6 +530,19 @@ cleanly in true painter's order."
     (%emit-bars engine fbuf-sap off-ops)
     t))
 
+(defun floating-layout (engine fbuf-sap)
+  "Floating-tiling layout: all windows float in Z-order and can be snapped to halves/quarters/center (0 B GC)."
+  (declare (type tier1-engine engine)
+           (type sb-sys:system-area-pointer fbuf-sap)
+           (optimize (speed 3) (safety 1)))
+  (let ((off-ops (engine-fbuf-off-ops engine)))
+    (when (%emit-fullscreen-if-active engine fbuf-sap off-ops)
+      (return-from floating-layout t))
+    (%emit-backdrop engine fbuf-sap off-ops)
+    (%emit-floating-windows engine fbuf-sap off-ops)
+    (%emit-bars engine fbuf-sap off-ops)
+    t))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Engine Construction, Window Registry, Activities & WM Navigation
 ;;; ---------------------------------------------------------------------------
@@ -720,7 +733,7 @@ Checks floating windows in descending Z-order first, then tiled windows."
          (tiled (remove-if #'surface-entry-floating-p active))
          (floating (remove-if-not #'surface-entry-floating-p active))
          (n (length tiled)))
-    (flet ((apply-geom (entry tx ty w h)
+    (flet ((apply-geom (entry tx ty w h &optional (cfg-flags 1))
              (when (or (/= (surface-entry-width entry) w)
                        (/= (surface-entry-height entry) h))
                (setf (surface-entry-chrome-dirty-p entry) t))
@@ -732,7 +745,7 @@ Checks floating windows in descending Z-order first, then tiled windows."
                (backend-configure-surface backend (surface-entry-id entry)
                                           (max 32 (- w (* 2 ix)))
                                           (max 32 (- h itop ibot))
-                                          1))))
+                                          cfg-flags))))
       ;; Tiled windows
       (when (> n 0)
         (let* ((gap (truncate (engine-window-gap engine)))
@@ -745,7 +758,7 @@ Checks floating windows in descending Z-order first, then tiled windows."
                (loop for entry in tiled
                      for idx from 0 do
                        (apply-geom entry (+ gap (* idx (+ tile-w gap))) (+ work-y gap)
-                                   tile-w tile-h))))
+                                   tile-w tile-h 1))))
             (:master-stack
              (let* ((master-w (if (= n 1) inner-w (truncate (* (- inner-w gap) 0.56))))
                     (stack-w (if (= n 1) 0 (max 64 (- inner-w master-w gap))))
@@ -756,25 +769,31 @@ Checks floating windows in descending Z-order first, then tiled windows."
                (loop for entry in tiled
                      for idx from 0 do
                        (if (= idx 0)
-                           (apply-geom entry gap (+ work-y gap) master-w inner-h)
+                           (apply-geom entry gap (+ work-y gap) master-w inner-h 1)
                            (apply-geom entry (+ gap master-w gap)
                                        (+ work-y gap (* (1- idx) (+ stack-h gap)))
-                                       stack-w stack-h)))))
+                                       stack-w stack-h 1)))))
             (:monocle
              (dolist (entry tiled)
-               (apply-geom entry gap (+ work-y gap) (max 64 inner-w) (max 64 inner-h))))
+               (apply-geom entry gap (+ work-y gap) (max 64 inner-w) (max 64 inner-h) 5)))
             (:tabbed
              (let ((tab-y (+ work-y gap +tab-bar-height+))
                    (tab-h (max 64 (- inner-h +tab-bar-height+))))
                (dolist (entry tiled)
-                 (apply-geom entry gap tab-y (max 64 inner-w) tab-h)))))))
-      ;; Floating windows preserve explicit float geometry
-      (dolist (entry floating)
-        (let ((fw (max 220 (surface-entry-float-width entry)))
-              (fh (max 140 (surface-entry-float-height entry)))
-              (fx (surface-entry-float-x entry))
-              (fy (max (+ work-y 4) (surface-entry-float-y entry))))
-          (apply-geom entry fx fy fw fh)))
+                 (apply-geom entry gap tab-y (max 64 inner-w) tab-h 5))))
+            (:floating
+             nil))))
+      ;; Floating windows preserve explicit float geometry (flags: 9 = active+floating, 13 = active+maximized+floating)
+      (let* ((gap (truncate (engine-window-gap engine)))
+             (max-w (max 64 (- out-w (* 2 gap))))
+             (max-h (max 64 (- work-h (* 2 gap)))))
+        (dolist (entry floating)
+          (let* ((fw (max 220 (surface-entry-float-width entry)))
+                 (fh (max 140 (surface-entry-float-height entry)))
+                 (fx (surface-entry-float-x entry))
+                 (fy (max (+ work-y 4) (surface-entry-float-y entry)))
+                 (max-p (and (>= fw (- max-w 4)) (>= fh (- max-h 4)))))
+            (apply-geom entry fx fy fw fh (if max-p 13 9)))))
       ;; Fullscreen window overrides to full edge-to-edge output geometry with fullscreen state flag
       (let ((fs-id (engine-fullscreen-surface-id engine)))
         (when (/= fs-id +hal-handle-null+)
@@ -816,7 +835,9 @@ Checks floating windows in descending Z-order first, then tiled windows."
             (surface-entry-title entry) title)
       (unless (member activity (engine-activities engine))
         (setf (engine-activities engine) (append (engine-activities engine) (list activity))))
-      (engine-reconfigure-surfaces engine)
+      (if (eq (engine-layout-mode engine) :floating)
+          (%spawn-floated-entry engine nid)
+          (engine-reconfigure-surfaces engine))
       entry)))
 
 (defun engine-unregister-window (engine sid)
@@ -874,24 +895,56 @@ Checks floating windows in descending Z-order first, then tiled windows."
         (when (/= target-id +hal-handle-null+)
           (engine-set-fullscreen engine target-id t)))))
 
+(defun %modal-app-id-p (app-id)
+  (or (string= app-id "command-palette")
+      (string= app-id "run-launcher")))
+
+(defun %spawn-floated-entry (engine sid &key width height)
+  "Float a newly spawned window with centered, gently cascaded geometry."
+  (multiple-value-bind (work-y out-w work-h) (%work-bounds engine)
+    (let* ((ow (truncate out-w))
+           (wy (truncate work-y))
+           (wh (truncate work-h))
+           (n-float (count-if #'surface-entry-floating-p (engine-list-active-surfaces engine)))
+           (step (* 26 (mod n-float 6)))
+           (fw (max 320 (min (- ow 32) (or width (truncate (* ow 58) 100)))))
+           (fh (max 220 (min (- wh 24) (or height (truncate (* wh 66) 100)))))
+           (fx (max 12 (min (- ow fw 12) (+ (truncate (- ow fw) 2) step))))
+           (fy (max (+ wy 8) (min (- (+ wy wh) fh 8) (+ wy (truncate (- wh fh) 2) step)))))
+      (engine-set-floating engine sid t :x fx :y fy :width fw :height fh))))
+
 (defun engine-set-layout-mode (engine mode)
-  "Hot-swap ENGINE's active layout hook among :TILED, :MASTER-STACK, and :MONOCLE.
+  "Hot-swap ENGINE's active layout hook among :TILED, :MASTER-STACK, :TABBED, :MONOCLE, and :FLOATING.
 Uses symbol-backed hooks so live (DEFUN ...) redefinitions take effect immediately."
-  (ecase mode
-    (:tiled
-     (setf (engine-layout-mode engine) :tiled)
-     (update-guarded-hook (engine-layout-hook engine) 'default-tiled-layout))
-    (:master-stack
-     (setf (engine-layout-mode engine) :master-stack)
-     (update-guarded-hook (engine-layout-hook engine) 'master-stack-layout))
-    (:monocle
-     (setf (engine-layout-mode engine) :monocle)
-     (update-guarded-hook (engine-layout-hook engine) 'monocle-layout))
-    (:tabbed
-     (setf (engine-layout-mode engine) :tabbed)
-     (update-guarded-hook (engine-layout-hook engine) 'tabbed-layout)))
-  (engine-reconfigure-surfaces engine)
-  mode)
+  (let ((prev (engine-layout-mode engine)))
+    (ecase mode
+      (:tiled
+       (setf (engine-layout-mode engine) :tiled)
+       (update-guarded-hook (engine-layout-hook engine) 'default-tiled-layout))
+      (:master-stack
+       (setf (engine-layout-mode engine) :master-stack)
+       (update-guarded-hook (engine-layout-hook engine) 'master-stack-layout))
+      (:monocle
+       (setf (engine-layout-mode engine) :monocle)
+       (update-guarded-hook (engine-layout-hook engine) 'monocle-layout))
+      (:tabbed
+       (setf (engine-layout-mode engine) :tabbed)
+       (update-guarded-hook (engine-layout-hook engine) 'tabbed-layout))
+      (:floating
+       (setf (engine-layout-mode engine) :floating)
+       (update-guarded-hook (engine-layout-hook engine) 'floating-layout)))
+    (cond
+      ((eq mode :floating)
+       (dolist (entry (engine-list-active-surfaces engine))
+         (unless (surface-entry-floating-p entry)
+           (%spawn-floated-entry engine (surface-entry-id entry)))))
+      ((and (eq prev :floating) (not (eq mode :floating)))
+       (dolist (entry (engine-list-active-surfaces engine))
+         (when (and (surface-entry-floating-p entry)
+                    (not (%modal-app-id-p (surface-entry-app-id entry))))
+           (setf (surface-entry-floating-p entry) nil)))))
+    (engine-reconfigure-surfaces engine)
+    mode))
 
 (defun engine-set-window-gap (engine gap-px)
   "Update window gap in pixels and immediately reconfigure tiled surfaces."
@@ -1013,6 +1066,44 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
     (when entry
       (engine-set-floating engine target-id (not (surface-entry-floating-p entry))))))
 
+(defun engine-snap-window (engine sid region &key force-maximize-p)
+  "Snap window SID to a work-area REGION (auto-floating it if currently tiled):
+:LEFT, :RIGHT, :TOP, :BOTTOM, :TOP-LEFT, :TOP-RIGHT, :BOTTOM-LEFT, :BOTTOM-RIGHT, :MAXIMIZE, :CENTER."
+  (let ((entry (%find-surface-entry engine sid)))
+    (when entry
+      (multiple-value-bind (work-y out-w work-h) (%work-bounds engine)
+        (let* ((gap (truncate (engine-window-gap engine)))
+               (wy (+ (truncate work-y) gap))
+               (iw (max 240 (- (truncate out-w) (* 2 gap))))
+               (ih (max 160 (- (truncate work-h) (* 2 gap))))
+               (hw (max 220 (truncate (- iw gap) 2)))
+               (rw (max 220 (- iw hw gap)))
+               (hh (max 140 (truncate (- ih gap) 2)))
+               (bh (max 140 (- ih hh gap)))
+               (cw (max 320 (min iw (truncate (* iw 62) 100))))
+               (ch (max 220 (min ih (truncate (* ih 68) 100))))
+               (already-max-p (and (surface-entry-floating-p entry)
+                                   (<= (abs (- (surface-entry-float-width entry) iw)) 4)
+                                   (<= (abs (- (surface-entry-float-height entry) ih)) 4)))
+               (eff-region (if (and (eq region :maximize) (not force-maximize-p) already-max-p)
+                               :center
+                               region)))
+          (multiple-value-bind (sx sy sw sh)
+              (case eff-region
+                (:left         (values gap wy hw ih))
+                (:right        (values (+ gap hw gap) wy rw ih))
+                (:top          (values gap wy iw hh))
+                (:bottom       (values gap (+ wy hh gap) iw bh))
+                (:top-left     (values gap wy hw hh))
+                (:top-right    (values (+ gap hw gap) wy rw hh))
+                (:bottom-left  (values gap (+ wy hh gap) hw bh))
+                (:bottom-right (values (+ gap hw gap) (+ wy hh gap) rw bh))
+                (:maximize     (values gap wy iw ih))
+                (otherwise     (values (+ gap (truncate (- iw cw) 2))
+                                       (+ wy (truncate (- ih ch) 2))
+                                       cw ch)))
+            (engine-set-floating engine sid t :x sx :y sy :width sw :height sh)))))))
+
 (defun engine-move-floating (engine sid new-x new-y)
   "Move floating window SID to (NEW-X, NEW-Y) with top-bar clamping."
   (let ((entry (%find-surface-entry engine sid)))
@@ -1077,11 +1168,17 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
               (surface-entry-title entry) title)
         (when (= (engine-focused-surface-id engine) +hal-handle-null+)
           (setf (engine-focused-surface-id engine) sid))
-        (if (and transient-p (setting-value :auto-float-dialogs))
-            (engine-set-floating engine sid t
-                                 :width (when (> w 160) w)
-                                 :height (when (> h 100) h))
-            (engine-reconfigure-surfaces engine))))))
+        (cond
+          ((and transient-p (setting-value :auto-float-dialogs))
+           (engine-set-floating engine sid t
+                                :width (when (> w 160) w)
+                                :height (when (> h 100) h)))
+          ((eq (engine-layout-mode engine) :floating)
+           (%spawn-floated-entry engine sid
+                                 :width (when (> w 220) (min w (truncate (* (engine-output-width engine) 75) 100)))
+                                 :height (when (> h 160) (min h (truncate (* (engine-output-height engine) 75) 100)))))
+          (t
+           (engine-reconfigure-surfaces engine)))))))
 
 (defun %handle-hal-event (engine ev-sap strings-sap)
   (declare (type tier1-engine engine)

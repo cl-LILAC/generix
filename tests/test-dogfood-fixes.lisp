@@ -265,6 +265,75 @@
                     (and (eq (engine-layout-mode eng) :master-stack)
                          (null *tab-bar-hit-boxes*))))
 
+           ;; 6c) :FLOATING (floating-tiling) layout + half/quarter/maximize snap keybinds + 0 B GC!
+           (let* ((l-entry (window-entry (session-listener-win session)))
+                  (i-entry (window-entry (session-inspector-win session)))
+                  (gap (truncate (engine-window-gap eng))))
+             (send-key session #x66 #x41) ;; Super+Shift+f -> :FLOATING
+             (check "Super+Shift+f switched to :FLOATING layout and floated active windows"
+                    (and (eq (engine-layout-mode eng) :floating)
+                         (surface-entry-floating-p l-entry)
+                         (surface-entry-floating-p i-entry)))
+             ;; New window opened in :FLOATING mode automatically spawns floating!
+             (send-key session #x74 #x40) ;; Super+t -> Lisp Shell
+             (let ((s-entry (window-entry (session-shell-win session))))
+               (check "Window spawned in :FLOATING mode spawns floating automatically"
+                      (and s-entry (surface-entry-floating-p s-entry)))
+               ;; Snap Left (Super+Left), Right (Super+Right), Quarters (Super+u/o/n/.), Maximize (Super+Up)
+               (send-key session #xFF51 #x40) ;; Super+Left
+               (check "Super+Left snapped focused window to left half"
+                      (and (= (surface-entry-x s-entry) gap)
+                           (< (surface-entry-width s-entry) (truncate (engine-output-width eng) 2))))
+               (send-key session #xFF53 #x40) ;; Super+Right
+               (check "Super+Right snapped focused window to right half"
+                      (> (surface-entry-x s-entry) (truncate (engine-output-width eng) 2)))
+               (send-key session #x75 #x40) ;; Super+u -> top-left quarter
+               (let ((tl-x (surface-entry-x s-entry))
+                     (tl-y (surface-entry-y s-entry))
+                     (tl-h (surface-entry-height s-entry)))
+                 (send-key session #x6F #x40) ;; Super+o -> top-right quarter
+                 (let ((tr-x (surface-entry-x s-entry))
+                       (tr-y (surface-entry-y s-entry)))
+                   (send-key session #x6E #x40) ;; Super+n -> bottom-left quarter
+                   (let ((bl-x (surface-entry-x s-entry))
+                         (bl-y (surface-entry-y s-entry)))
+                     (send-key session #x2E #x40) ;; Super+. -> bottom-right quarter
+                     (check "Super+u/o/n/. snapped cleanly to all 4 quadrants (TL/TR/BL/BR)"
+                            (and (= tl-x gap) (= bl-x gap)
+                                 (> tr-x tl-x) (> (surface-entry-x s-entry) bl-x)
+                                 (= tr-y tl-y) (> bl-y (+ tl-y (truncate tl-h 2)))
+                                 (= (surface-entry-y s-entry) bl-y))))))
+               (send-key session #xFF52 #x40) ;; Super+Up -> maximize within work area
+               (let ((max-w (surface-entry-width s-entry)))
+                 (check "Super+Up snapped window to full work-area maximize"
+                        (>= max-w (- (engine-output-width eng) (* 2 gap) 4)))
+                 (send-key session #xFF52 #x40) ;; Second Super+Up -> toggles back to center!
+                 (check "Second Super+Up restored centered float geometry"
+                        (< (surface-entry-width s-entry) max-w)))
+               ;; 0 B steady-state GC in :FLOATING layout
+               (dotimes (i 3) (engine-tick eng))
+               (let ((gc-total 0))
+                 (dotimes (i 60) (incf gc-total (engine-tick eng)))
+                 (check "ZERO GC-heap bytes across 60 steady-state frames in :FLOATING layout"
+                        (= gc-total 0)))
+               ;; Delta-only config export preserves new default keybinds (no clrhash!)
+               (let ((delta-cfg "/tmp/generix-delta-config-test.lisp"))
+                 (unwind-protect
+                      (progn
+                        (export-user-config delta-cfg)
+                        (let ((txt (with-open-file (in delta-cfg)
+                                     (let ((s (make-string (file-length in))))
+                                       (read-sequence s in) s))))
+                          (check "export-user-config uses delta overrides (no clrhash wiping future defaults)"
+                                 (null (search "clrhash" txt)))))
+                   (ignore-errors (delete-file delta-cfg))))
+               ;; Close Shell & return to :MASTER-STACK
+               (invoke-command 'close-window s-entry)
+               (send-key session #x66 #x41) ;; Super+Shift+f toggles back to :master-stack
+               (check "Second Super+Shift+f returned to :MASTER-STACK and re-tiled windows"
+                      (and (eq (engine-layout-mode eng) :master-stack)
+                           (not (surface-entry-floating-p l-entry))))))
+
            ;; 7) Clean quit via Super+Shift+e AND Super+Esc (with REPL server thread running!)
            (session-start-repl-server session :port 4097)
            (send-key session #x45 #x41) ;; Super+Shift+E

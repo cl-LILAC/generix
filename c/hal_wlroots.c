@@ -186,6 +186,7 @@ struct hal_surface_slot {
     struct wl_listener       set_app_id;
     struct wl_listener       request_maximize;
     struct wl_listener       request_fullscreen;
+    struct wl_listener       request_minimize;
     struct wl_listener       request_move;
     struct wl_listener       request_resize;
     /* XWayland-specific listeners */
@@ -556,7 +557,18 @@ static void apply_frame_packet(hal_ctx_t *ctx, bool force) {
                 uint32_t idx = handle_index(op->handle);
                 surface_placed[idx] = true;
                 wlr_scene_node_set_enabled(&slot->scene_tree->node, true);
-                wlr_scene_node_set_position(&slot->scene_tree->node, (int)op->x, (int)op->y);
+                int px = (int)op->x;
+                int py = (int)op->y;
+                if (!slot->is_xwayland && slot->toplevel && slot->toplevel->base) {
+                    px -= slot->toplevel->base->geometry.x;
+                    py -= slot->toplevel->base->geometry.y;
+                } else if (slot->is_xwayland && slot->xsurface) {
+                    if (slot->xsurface->x != (int16_t)px || slot->xsurface->y != (int16_t)py) {
+                        wlr_xwayland_surface_configure(slot->xsurface, (int16_t)px, (int16_t)py,
+                                                       slot->xsurface->width, slot->xsurface->height);
+                    }
+                }
+                wlr_scene_node_set_position(&slot->scene_tree->node, px, py);
                 wlr_scene_node_raise_to_top(&slot->scene_tree->node);
             }
             break;
@@ -1011,21 +1023,34 @@ static void emit_surface_request(struct hal_surface_slot *slot,
 static void on_surface_req_maximize(struct wl_listener *listener, void *data) {
     (void)data;
     struct hal_surface_slot *slot = wl_container_of(listener, slot, request_maximize);
+    if (!slot || !slot->toplevel || !slot->toplevel->base) return;
+    bool want = slot->toplevel->requested.maximized;
     if (slot->toplevel->base->initialized) {
+        wlr_xdg_toplevel_set_maximized(slot->toplevel, want);
         wlr_xdg_surface_schedule_configure(slot->toplevel->base);
     }
-    emit_surface_request(slot, HAL_REQ_MAXIMIZE,
-                         slot->toplevel->requested.maximized ? 1u : 0u, 0u);
+    emit_surface_request(slot, HAL_REQ_MAXIMIZE, want ? 1u : 0u, 0u);
 }
 
 static void on_surface_req_fullscreen(struct wl_listener *listener, void *data) {
     (void)data;
     struct hal_surface_slot *slot = wl_container_of(listener, slot, request_fullscreen);
+    if (!slot || !slot->toplevel || !slot->toplevel->base) return;
+    bool want = slot->toplevel->requested.fullscreen;
+    if (slot->toplevel->base->initialized) {
+        wlr_xdg_toplevel_set_fullscreen(slot->toplevel, want);
+        wlr_xdg_surface_schedule_configure(slot->toplevel->base);
+    }
+    emit_surface_request(slot, HAL_REQ_FULLSCREEN, want ? 1u : 0u, 0u);
+}
+
+static void on_surface_req_minimize(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct hal_surface_slot *slot = wl_container_of(listener, slot, request_minimize);
+    if (!slot || !slot->toplevel || !slot->toplevel->base) return;
     if (slot->toplevel->base->initialized) {
         wlr_xdg_surface_schedule_configure(slot->toplevel->base);
     }
-    emit_surface_request(slot, HAL_REQ_FULLSCREEN,
-                         slot->toplevel->requested.fullscreen ? 1u : 0u, 0u);
 }
 
 static void on_surface_req_move(struct wl_listener *listener, void *data) {
@@ -1051,6 +1076,7 @@ static void on_surface_destroy(struct wl_listener *listener, void *data) {
     wl_list_remove(&slot->set_app_id.link);
     wl_list_remove(&slot->request_maximize.link);
     wl_list_remove(&slot->request_fullscreen.link);
+    wl_list_remove(&slot->request_minimize.link);
     wl_list_remove(&slot->request_move.link);
     wl_list_remove(&slot->request_resize.link);
     slot->mapped = false;
@@ -1103,6 +1129,8 @@ static void on_new_xdg_toplevel(struct wl_listener *listener, void *data) {
     wl_signal_add(&toplevel->events.request_maximize, &slot->request_maximize);
     slot->request_fullscreen.notify = on_surface_req_fullscreen;
     wl_signal_add(&toplevel->events.request_fullscreen, &slot->request_fullscreen);
+    slot->request_minimize.notify = on_surface_req_minimize;
+    wl_signal_add(&toplevel->events.request_minimize, &slot->request_minimize);
     slot->request_move.notify = on_surface_req_move;
     wl_signal_add(&toplevel->events.request_move, &slot->request_move);
     slot->request_resize.notify = on_surface_req_resize;
@@ -1311,6 +1339,22 @@ static void on_xw_request_configure(struct wl_listener *listener, void *data) {
     wlr_xwayland_surface_configure(slot->xsurface, ev->x, ev->y, ev->width, ev->height);
 }
 
+static void on_xw_request_maximize(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct hal_surface_slot *slot = wl_container_of(listener, slot, request_maximize);
+    if (!slot || !slot->xsurface) return;
+    bool want = slot->xsurface->maximized_horz || slot->xsurface->maximized_vert;
+    wlr_xwayland_surface_set_maximized(slot->xsurface, want, want);
+    emit_surface_request(slot, HAL_REQ_MAXIMIZE, want ? 1u : 0u, 0u);
+}
+
+static void on_xw_request_minimize(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct hal_surface_slot *slot = wl_container_of(listener, slot, request_minimize);
+    if (!slot || !slot->xsurface) return;
+    wlr_xwayland_surface_set_minimized(slot->xsurface, false);
+}
+
 static void on_xw_request_fullscreen(struct wl_listener *listener, void *data) {
     (void)data;
     struct hal_surface_slot *slot = wl_container_of(listener, slot, request_fullscreen);
@@ -1374,6 +1418,8 @@ static void on_xw_destroy(struct wl_listener *listener, void *data) {
     wl_list_remove(&slot->xw_associate.link);
     wl_list_remove(&slot->xw_dissociate.link);
     wl_list_remove(&slot->xw_request_configure.link);
+    wl_list_remove(&slot->request_maximize.link);
+    wl_list_remove(&slot->request_minimize.link);
     wl_list_remove(&slot->request_fullscreen.link);
     wl_list_remove(&slot->xw_request_activate.link);
     wl_list_remove(&slot->set_title.link);
@@ -1433,6 +1479,10 @@ static void on_xw_new_surface(struct wl_listener *listener, void *data) {
     wl_signal_add(&xsurf->events.dissociate, &slot->xw_dissociate);
     slot->xw_request_configure.notify = on_xw_request_configure;
     wl_signal_add(&xsurf->events.request_configure, &slot->xw_request_configure);
+    slot->request_maximize.notify = on_xw_request_maximize;
+    wl_signal_add(&xsurf->events.request_maximize, &slot->request_maximize);
+    slot->request_minimize.notify = on_xw_request_minimize;
+    wl_signal_add(&xsurf->events.request_minimize, &slot->request_minimize);
     slot->request_fullscreen.notify = on_xw_request_fullscreen;
     wl_signal_add(&xsurf->events.request_fullscreen, &slot->request_fullscreen);
     slot->xw_request_activate.notify = on_xw_request_activate;
@@ -1794,12 +1844,13 @@ static int on_ctrl_readable(int fd, uint32_t mask, void *data) {
             bool activated = (msg.c & 1u) != 0u;
             bool fullscreen = (msg.c & 2u) != 0u;
             bool maximized = (msg.c & 4u) != 0u;
+            bool floating = (msg.c & 8u) != 0u;
             if (slot && !slot->is_xwayland && slot->toplevel && slot->toplevel->base->initialized) {
                 wlr_xdg_toplevel_set_size(slot->toplevel, (int32_t)msg.a, (int32_t)msg.b);
                 wlr_xdg_toplevel_set_fullscreen(slot->toplevel, fullscreen);
                 wlr_xdg_toplevel_set_maximized(slot->toplevel, maximized);
                 wlr_xdg_toplevel_set_tiled(slot->toplevel,
-                    fullscreen ? 0u : (WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT));
+                    (fullscreen || floating || maximized) ? 0u : (WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT));
                 wlr_xdg_toplevel_set_activated(slot->toplevel, activated);
             } else if (slot && slot->is_xwayland && slot->xsurface) {
                 wlr_xwayland_surface_configure(slot->xsurface,
@@ -2263,7 +2314,7 @@ static void *wlr_thread_main(void *arg) {
                                          init_bg);
     ctx->layer_windows = wlr_scene_tree_create(&ctx->scene->tree);
 
-    ctx->xdg_shell = wlr_xdg_shell_create(ctx->wl_display, 3);
+    ctx->xdg_shell = wlr_xdg_shell_create(ctx->wl_display, 5);
     ctx->new_xdg_toplevel.notify = on_new_xdg_toplevel;
     wl_signal_add(&ctx->xdg_shell->events.new_toplevel, &ctx->new_xdg_toplevel);
     ctx->new_xdg_popup.notify = on_new_xdg_popup;

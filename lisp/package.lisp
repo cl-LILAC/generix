@@ -93,6 +93,7 @@
    #:move-focused-to-activity
    #:promote-master
    #:toggle-floating
+   #:snap-window
    #:toggle-fullscreen
    #:volume-up
    #:volume-down
@@ -119,7 +120,9 @@
    ;; Distro-agnostic executable & terminal discovery
    #:find-executable-in-path
    #:resolve-terminal-command
-   #:terminal-command-argv))
+   #:terminal-command-argv
+   #:*setting-change-hook*
+   #:keymap-default-bindings))
 
 (defpackage #:generix.isolation
   (:use #:cl)
@@ -382,6 +385,8 @@
    #:master-stack-layout
    #:monocle-layout
    #:tabbed-layout
+   #:floating-layout
+   #:engine-snap-window
    #:+tab-bar-height+
    #:engine-set-tab-bar-quad))
 
@@ -780,6 +785,9 @@
    #:settings-capture-target
    #:settings-app-status
    #:settings-default-config-path
+   #:*auto-save-config-p*
+   #:*suppress-config-autosave*
+   #:auto-save-user-config
    #:export-user-config
    #:load-user-config))
 
@@ -895,6 +903,7 @@
    #:move-focused-to-activity
    #:promote-master
    #:toggle-floating
+   #:snap-window
    #:toggle-fullscreen
    #:volume-up
    #:volume-down
@@ -921,7 +930,9 @@
    ;; Distro-agnostic executable & terminal discovery
    #:find-executable-in-path
    #:resolve-terminal-command
-   #:terminal-command-argv))
+   #:terminal-command-argv
+   #:*setting-change-hook*
+   #:keymap-default-bindings))
 
 (defpackage #:generix-user
   (:use #:cl #:generix.protocol)

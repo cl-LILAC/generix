@@ -314,13 +314,13 @@
 
 (define-command switch-layout-mode ((mode presentation-object))
     (:keybinding "Super-Tab")
-  "Hot-swap the Tier 1 layout hook live (:TILED, :MASTER-STACK, :TABBED, or :MONOCLE)."
+  "Hot-swap the Tier 1 layout hook live (:TILED, :MASTER-STACK, :TABBED, :MONOCLE, or :FLOATING)."
   (when *active-session*
     (let* ((eng (session-engine *active-session*))
            (hud (session-hud *active-session*))
            (cur (engine-layout-mode eng))
            (next (cond
-                   ((member mode '(:tiled :master-stack :tabbed :monocle)) mode)
+                   ((member mode '(:tiled :master-stack :tabbed :monocle :floating)) mode)
                    ((eq mode :toggle-monocle)
                     (if (eq cur :monocle)
                         (session-prev-layout-mode *active-session*)
@@ -333,9 +333,16 @@
                         (progn
                           (setf (session-prev-layout-mode *active-session*) cur)
                           :tabbed)))
+                   ((eq mode :toggle-floating-layout)
+                    (if (eq cur :floating)
+                        (session-prev-layout-mode *active-session*)
+                        (progn
+                          (setf (session-prev-layout-mode *active-session*) cur)
+                          :floating)))
                    ((eq cur :tiled) :master-stack)
                    ((eq cur :master-stack) :tabbed)
                    ((eq cur :tabbed) :monocle)
+                   ((eq cur :monocle) :floating)
                    (t :tiled))))
       (engine-set-layout-mode eng next)
       (when hud
@@ -424,6 +431,22 @@
                           (let ((first-w (first (engine-list-active-surfaces eng))))
                             (when first-w (surface-entry-id first-w)))))))
            (w (when sid (engine-toggle-floating eng sid))))
+      (%sync-focus-to-backend *active-session*)
+      (%mark-all-native-dirty *active-session*)
+      w)))
+
+(define-command snap-window ((region presentation-object))
+    (:keybinding "Super-Arrows / Super-u/o/n/.")
+  "Snap the focused window to REGION (:LEFT, :RIGHT, :TOP, :BOTTOM, :TOP-LEFT, :TOP-RIGHT, :BOTTOM-LEFT, :BOTTOM-RIGHT, :MAXIMIZE, :CENTER)."
+  (when *active-session*
+    (let* ((eng (session-engine *active-session*))
+           (fid (engine-focused-surface-id eng))
+           (sid (if (/= fid +hal-handle-null+)
+                    fid
+                    (let ((first-w (first (engine-list-active-surfaces eng))))
+                      (when first-w (surface-entry-id first-w)))))
+           (reg (if (keywordp region) region :center))
+           (w (when sid (engine-snap-window eng sid reg))))
       (%sync-focus-to-backend *active-session*)
       (%mark-all-native-dirty *active-session*)
       w)))
@@ -853,6 +876,23 @@ presentation pills into scrollback."
     (#x40 #x6B   focus-prev-window nil)
     (#x40 #x6D   switch-layout-mode :toggle-monocle)
     (#x40 #x77   switch-layout-mode :toggle-tabbed)
+    (#x41 #x66   switch-layout-mode :toggle-floating-layout)
+    (#x41 #x46   switch-layout-mode :toggle-floating-layout)
+    ;; Floating-tiling snap regions (halves, quarters, maximize, center)
+    (#x40 #xFF51 snap-window :left)
+    (#x40 #xFF53 snap-window :right)
+    (#x40 #xFF52 snap-window :maximize)
+    (#x40 #xFF54 snap-window :center)
+    (#x41 #xFF52 snap-window :top)
+    (#x41 #xFF54 snap-window :bottom)
+    (#x41 #xFF51 snap-window :top-left)
+    (#x41 #xFF53 snap-window :top-right)
+    (#x44 #xFF51 snap-window :bottom-left)
+    (#x44 #xFF53 snap-window :bottom-right)
+    (#x40 #x75   snap-window :top-left)
+    (#x40 #x6F   snap-window :top-right)
+    (#x40 #x6E   snap-window :bottom-left)
+    (#x40 #x2E   snap-window :bottom-right)
     (#x40 #x66   toggle-fullscreen nil)
     (#x41 #x6C   lock-session nil)
     (#x41 #x4C   lock-session nil)
@@ -1300,6 +1340,17 @@ and any open pop-up subpanel drawer."
                      ((and box (presentation-box-object box))
                       (multiple-value-bind (ol l m r) (describe-pointer-actions (presentation-box-object box))
                         (front-panel-set-mouse-doc fp ol l m r (presentation-box-object box))))
+                     ((and (eq (surface-entry-kind surf) :foreign) (< ly 31)
+                           (>= lx (- (surface-entry-width surf) 30)))
+                      (front-panel-set-mouse-doc fp (format nil "#<CLOSE-BTN ~S>" (surface-entry-title surf))
+                                                 "Close Window" "Toggle Float" "Inspect Window" surf))
+                     ((and (eq (surface-entry-kind surf) :foreign) (< ly 31)
+                           (>= lx (- (surface-entry-width surf) 54)))
+                      (front-panel-set-mouse-doc fp (format nil "#<FLOAT-BTN ~S>" (surface-entry-title surf))
+                                                 "Toggle Float / Tile" "Snap Maximize (Super+Up)" "Inspect Window" surf))
+                     ((and (eq (surface-entry-kind surf) :foreign) (< ly 31) (< lx 30))
+                      (front-panel-set-mouse-doc fp (format nil "#<MENU-BTN ~S>" (surface-entry-title surf))
+                                                 "Inspect Window" "Toggle Float" "Close Window" surf))
                      ((< ly 30)
                       (front-panel-set-mouse-doc fp (format nil "#<TITLEBAR ~S>" (surface-entry-title surf))
                                                  "Focus / Drag to Float & Move" "Toggle Float" "Inspect Window" surf))
@@ -1364,7 +1415,22 @@ and any open pop-up subpanel drawer."
               (engine-set-fullscreen eng a (/= c 0))
               (%mark-all-native-dirty session))
              ((= b +hal-req-maximize+)
-              (invoke-command 'switch-layout-mode :toggle-monocle))
+              ;; Always focus the requesting window first so maximize never hides it behind another window!
+              (setf (engine-focused-surface-id eng) a)
+              (%sync-focus-to-backend session)
+              (cond
+                ((or (surface-entry-floating-p surf)
+                     (eq (engine-layout-mode eng) :floating))
+                 (if (/= c 0)
+                     (engine-snap-window eng a :maximize :force-maximize-p t)
+                     (engine-snap-window eng a :center)))
+                (t
+                 (if (/= c 0)
+                     (unless (eq (engine-layout-mode eng) :monocle)
+                       (invoke-command 'switch-layout-mode :toggle-monocle))
+                     (when (eq (engine-layout-mode eng) :monocle)
+                       (invoke-command 'switch-layout-mode :toggle-monocle)))))
+              (%mark-all-native-dirty session))
              ((= b +hal-req-move+)
               (%begin-window-drag session surf :move (engine-pointer-x eng) (engine-pointer-y eng)))
              ((= b +hal-req-resize+)
@@ -2188,6 +2254,15 @@ wait for HAL events, and commit to Tier 0 ONLY when scene or native pane state a
                :name "generix-repl"))
         :tcp-repl)))
 
+(defun %load-user-config-safe ()
+  "Load ~/.config/generix/config.lisp at session startup, reporting any error cleanly."
+  (let ((path (settings-default-config-path)))
+    (handler-case
+        (when (load-user-config path)
+          (format t "  Loaded user config: ~A~%" path))
+      (error (c)
+        (format *error-output* "~&[generix] Warning loading ~A: ~A~%" path c)))))
+
 (defun run-nested-session (&key (width 1280) (height 720) (repl-port 4005))
   "Launch generix nested inside an existing Wayland desktop (clean daily-driver workspace)."
   (let ((session (make-workspace-session :nested-p t :headless-p nil
@@ -2197,18 +2272,20 @@ wait for HAL events, and commit to Tier 0 ONLY when scene or native pane state a
                                          :launch-inspector-p nil)))
     (unwind-protect
          (progn
-           (ignore-errors (load-user-config))
+           (%load-user-config-safe)
+           (setf *auto-save-config-p* t)
            (let ((repl-kind (session-start-repl-server session :port repl-port)))
              (format t "~%=== generix nested workspace running ===~%")
              (format t "  WAYLAND_DISPLAY=~A~%" (session-display-name session))
              (format t "  Live REPL (~A): 127.0.0.1:~D~%" repl-kind repl-port)
-             (format t "  Keys: Super+Space/r (dmenu launcher), Super+p (palette), Super+Return (term), Super+e (editor), Super+t (shell), Super+l (listener), Super+i (inspector), Super+, (settings), Super+Shift+Space (float), Super+f (fullscreen), Super+Esc / Super+Shift+e (quit)~%~%")
+             (format t "  Keys: Super+Space/r (dmenu launcher), Super+p (palette), Super+Return (term), Super+e (editor), Super+t (shell), Super+l (listener), Super+i (inspector), Super+, (settings), Super+Shift+Space (float), Super+Arrows/u/o/n/. (snap), Super+f (fullscreen), Super+Esc / Super+Shift+e (quit)~%~%")
              (finish-output)
              (handler-case
                  (loop while (session-running-p session) do
                    (session-step session :timeout-ms 16))
                (sb-sys:interactive-interrupt ()
                  (setf (session-running-p session) nil)))))
+      (setf *auto-save-config-p* nil)
       (destroy-desktop-session session))))
 
 (defun %export-dbus-wayland-env (display-name &optional xdisplay-name)
@@ -2239,7 +2316,8 @@ Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for saf
                                          :launch-inspector-p nil)))
     (unwind-protect
          (progn
-           (ignore-errors (load-user-config))
+           (%load-user-config-safe)
+           (setf *auto-save-config-p* t)
            (%export-dbus-wayland-env (session-display-name session)
                                      (backend-xwayland-display (session-backend session)))
            (start-dbus-notification-bridge)
@@ -2251,7 +2329,7 @@ Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for saf
                      (session-display-name session))
              (format t "  Live REPL (~A): 127.0.0.1:~D~%" repl-kind repl-port)
              (format t "  Safety: Ctrl+Alt+F1..F12 (VT switch in Tier 0), Super+Esc / Super+Shift+e (clean exit)~%")
-             (format t "  Keys: Super+Space/r (dmenu launcher), Super+Return (term), Super+l (listener), Super+i (inspector), Super+, (settings)~%~%")
+             (format t "  Keys: Super+Space/r (dmenu launcher), Super+Return (term), Super+Arrows/u/o/n/. (snap), Super+Shift+f (:floating), Super+l (listener), Super+i (inspector), Super+, (settings)~%~%")
              (finish-output)
              (when spawn-terminal-p
                (%spawn-terminal session))
@@ -2260,4 +2338,5 @@ Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for saf
                    (session-step session :timeout-ms 16))
                (sb-sys:interactive-interrupt ()
                  (setf (session-running-p session) nil)))))
+      (setf *auto-save-config-p* nil)
       (destroy-desktop-session session))))

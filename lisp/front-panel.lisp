@@ -257,6 +257,7 @@
                       (:master-stack "MASTER")
                       (:tabbed "TABBED")
                       (:monocle "MONOCLE")
+                      (:floating "FLOAT")
                       (t "TILED"))))
           (canvas-draw-text c dname (+ x 8) (+ y 4) (bevel-ramp-fg cr) :font :mono-small)
           (canvas-draw-text c tstr (+ x 24) (+ y 20) (bevel-ramp-fg cr) :font :mono-bold)

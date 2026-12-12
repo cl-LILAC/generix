@@ -245,6 +245,9 @@ TYPED-ARGS is a list of (VAR PRESENTATION-TYPE)."
                   (error "Unknown setting: ~S" name))))
     (%setting-value desc)))
 
+(defvar *setting-change-hook* nil
+  "Optional global callback (FN NAME NEW-VAL BY) invoked after (SETF SETTING-VALUE) for auto-persistence.")
+
 (defun (setf setting-value) (new-val name &key (by :user))
   (let ((desc (or (find-setting name)
                   (error "Unknown setting: ~S" name))))
@@ -255,6 +258,9 @@ TYPED-ARGS is a list of (VAR PRESENTATION-TYPE)."
           (%setting-modified-by desc) by)
     (dolist (obs (%setting-observers desc))
       (ignore-errors (funcall obs name new-val)))
+    (when (and (functionp *setting-change-hook*)
+               (not (member by '(:config :default))))
+      (ignore-errors (funcall *setting-change-hook* name new-val by)))
     new-val))
 
 (defun register-setting-observer (name fn)
@@ -303,6 +309,7 @@ CONSTRUCTOR-BODY should return an application object implementing APPLICATION-PR
   ((name :initarg :name :reader keymap-name)
    (documentation :initarg :documentation :reader keymap-documentation)
    (bindings :initform (make-hash-table :test #'equal) :reader keymap-bindings)
+   (default-bindings :initform (make-hash-table :test #'equal) :reader keymap-default-bindings)
    (source-location :initarg :source-location :reader keymap-source-location)))
 
 (defun %register-keymap (name doc source-path)
@@ -402,9 +409,14 @@ Use :PREFIX as COMMAND with a sub-keymap name as ARG for multi-key prefix chords
   (check-type name symbol)
   (check-type docstring string)
   `(let ((km (%register-keymap ',name ,docstring ',(current-source-pathname))))
+     (clrhash (keymap-default-bindings km))
      ,@(mapcar (lambda (b)
                  (destructuring-bind (mods keysym cmd &optional arg) b
-                   `(bind-key km ,mods ,keysym ',cmd ,arg)))
+                   `(progn
+                      (bind-key km ,mods ,keysym ',cmd ,arg)
+                      (setf (gethash (cons ,mods (if (characterp ,keysym) (char-code ,keysym) ,keysym))
+                                     (keymap-default-bindings km))
+                            (cons ',cmd ,arg)))))
                bindings)
      km))
 
@@ -486,8 +498,8 @@ Specialize this generic on any custom class to extend the Object Inspector live.
 (define-setting :hud-height (integer 160 420) 240
   "Height in pixels of the bottom Presentation Listener & Inspector HUD.")
 
-(define-setting :default-layout (member :master-stack :tiled :tabbed :monocle) :master-stack
-  "Active tiling layout mode for the workspace (:MASTER-STACK, :TILED, :TABBED, or :MONOCLE).")
+(define-setting :default-layout (member :master-stack :tiled :tabbed :monocle :floating) :master-stack
+  "Active tiling layout mode for the workspace (:MASTER-STACK, :TILED, :TABBED, :MONOCLE, or :FLOATING).")
 
 (define-setting :auto-float-dialogs boolean t
   "Automatically float transient Wayland child dialogs (file pickers, popups).")
