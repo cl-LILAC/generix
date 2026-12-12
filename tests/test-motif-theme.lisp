@@ -96,6 +96,162 @@ open(sys.argv[2], 'wb').write(png)"
          "-e" "/bin/sh" "-c" cmd)
    :wait nil :output nil :error nil))
 
+(defun family-frame-tests (theme)
+  (let* ((amiga (eq :amiga-wb3 (theme-name theme)))
+         (canvas (make-rgba-canvas 360 96)))
+    (unwind-protect
+         (labels ((frame (focused &key foreign)
+                    (multiple-value-list
+                     (if foreign
+                         (draw-window-frame theme canvas 360 96 "Studio" :focused-p focused :floating-p t)
+                         (draw-window-frame theme canvas 360 96 "Studio" :focused-p focused :badge nil))))
+                  (pixel (x y) (sb-sys:sap-ref-32 (canvas-sap canvas) (* 4 (+ x (* y 360))))))
+           (let* ((regions (frame t)) (menu (fifth regions)) (title (sixth regions))
+                  (zoom (seventh regions)) (close (eighth regions))
+                  (tx (+ (first title) 2)) (ty (+ (second title) 2))
+                  (active (pixel tx ty)))
+             (check "Frame returns the same content geometry used for input and partial uploads"
+                    (equal (subseq regions 0 4) (multiple-value-list (frame-content-geometry theme 360 96))))
+             (check "Native close, zoom and menu/depth have separate on-screen targets"
+                    (and (< (first close) (first zoom) (first menu))
+                         (every (lambda (r) (destructuring-bind (x y w h) r
+                                              (and (<= 0 x) (<= 0 y) (plusp w) (plusp h)
+                                                   (<= (+ x w) 360) (<= (+ y h) (second regions)))))
+                                (list close zoom menu))))
+             (check "Active bar uses the theme accent"
+                    (= active (generix.theme::%pack-premul-bgra32 (theme-active-base theme))))
+             (if amiga
+                 (check "Workbench pinstripes alternate with exposed cobalt in the drag area"
+                        (/= (pixel 220 (+ ty 2)) (pixel 220 (+ ty 3))))
+                 (check "Gold is confined to a compact tab near the left edge"
+                        (and (< (first zoom) 180) (/= active (pixel 220 ty)))))
+             (frame nil)
+             (check "Inactive title has a distinct face" (/= active (pixel tx ty))))
+           (let ((regions (frame t :foreign t)))
+             (check "Foreign decoration keeps the compositor's inspect, float, close order and insets"
+                    (and (equal (subseq regions 0 4) '(6 31 348 59))
+                         (= 6 (first (fifth regions))) (= 306 (first (seventh regions)))
+                         (= 330 (first (eighth regions)))))))
+      (destroy-rgba-canvas canvas))))
+
+(defun family-tile-tests (theme)
+  (let ((canvas (make-rgba-canvas 41 31)))
+    (unwind-protect
+         (multiple-value-bind (tile size) (generix.theme::theme-backdrop-tile theme)
+           (render-backdrop-canvas theme canvas)
+           (check "Procedural backdrop tiles repeat across odd-sized canvas edges"
+                  (and (> (length (remove-duplicates tile)) 1)
+                       (loop for y below 31 always
+                         (loop for x below 41 always
+                           (= (aref tile (+ (mod x size) (* size (mod y size))))
+                              (sb-sys:sap-ref-32 (canvas-sap canvas) (* 4 (+ x (* 41 y))))))))))
+      (destroy-rgba-canvas canvas))))
+
+(defun select-theme-in-studio (session window name)
+  (let* ((app (native-window-app window)) (root (generix.ui:ui-app-root app))
+         (entry (window-entry window)) (backend (session-backend session)))
+    (labels ((find-control (node)
+               (if (and (typep node 'generix.ui:ui-radio-group) (eq :active-theme (generix.ui:ui-id node)))
+                   node
+                   (some #'find-control (generix.ui:ui-active-children node)))))
+      (let* ((group (or (find-control root) (error "Missing theme selector in Settings")))
+             (index (position name (generix.ui::radio-options group))))
+        (hal-inject-pointer-motion backend
+          (float (+ (surface-entry-x entry) (generix.ui:ui-draw-x group root) 10) 1f0)
+          (float (+ (surface-entry-y entry) (generix.ui:ui-draw-y group root) (* 22 index) 10) 1f0))
+        (pump session 2)
+        (hal-inject-pointer-button backend 272 1 0) (pump session 2)
+        (hal-inject-pointer-button backend 272 0 0) (pump session 2)
+        (and (eq name (generix.ui:ui-value group))
+             (eq :settings-ui (setting-modified-by (find-setting :active-theme))))))))
+
+(defun family-workspace-tests (session)
+  (let* ((engine (session-engine session))
+         (settings (launch-application 'wm-settings engine :activity :web))
+         (shell (launch-application 'lisp-shell engine :activity :web))
+         (app (native-window-app settings)) (root (generix.ui:ui-app-root app)))
+    (push shell (session-native-windows session))
+    (push settings (session-native-windows session))
+    (invoke-command 'switch-activity :web)
+    (setf (settings-app-tab app) :settings)
+    (engine-set-floating engine (surface-entry-id (window-entry shell)) t :x 646 :y 138 :width 584 :height 372)
+    (engine-set-floating engine (surface-entry-id (window-entry settings)) t :x 48 :y 44 :width 576 :height 504)
+    (invoke-command 'focus-window (window-entry settings))
+    (shell-run-command (native-window-app shell) "cd /")
+    (pump session 4)
+    (dolist (spec '((:genera-beos "build/theme-beos-demo.png") (:amiga-wb3 "build/theme-amiga-demo.png")))
+      (destructuring-bind (name path) spec
+        (let* ((*auto-save-config-p* t) (family (find-theme name))
+               (other (if (eq name :genera-beos) :amiga-wb3 :genera-beos)))
+          (check "switch-theme activates a named family through the setting registry"
+                 (and (eq (invoke-command 'switch-theme other) (find-theme other))
+                      (eq other (setting-value :active-theme))))
+          (pump session 3)
+          (check "Settings Studio radio selects the theme using wlroots pointer input"
+                 (select-theme-in-studio session settings name))
+          (check "Settings selects the family's registered instance and procedural backdrop"
+                 (and (eq family (active-theme)) (eq (setting-value :backdrop-pattern)
+                                                      (theme-backdrop-pattern family))))
+          (family-frame-tests family)
+          (family-tile-tests family)
+          ;; Exercise actual source redefinition as well as the session reload command.
+          (let ((*suppress-config-autosave* t))
+            (setf (setting-value :backdrop-pattern) :solid)
+            (load (asdf:system-relative-pathname :generix "lisp/theme.lisp") :verbose nil :print nil)
+            (check "Source reload preserves theme identity and the live backdrop override"
+                   (and (eq family (active-theme)) (eq family (find-theme name))
+                        (eq :solid (theme-backdrop-pattern family)))))
+          (let ((*suppress-config-autosave* t))
+            (setf (setting-value :active-theme) other))
+          (check "Reload restores the persisted family while Settings stays open"
+                 (and (probe-file (settings-default-config-path)) (invoke-command 'reload-generix nil)
+                      (eq family (active-theme)) (eq name (setting-value :active-theme))
+                      (eq root (generix.ui:ui-app-root (native-window-app settings)))))
+          (generix.notifications:dismiss-notification :all)
+          (let ((sh (native-window-app shell)))
+            (shell-run-command sh "clear")
+            (shell-run-command sh "(theme-name (active-theme))")
+            (shell-run-command sh "(theme-backdrop-pattern (active-theme))")
+            (shell-run-command sh "(active-theme)"))
+          ;; Refresh the mouse documentation after the configuration reload.
+          (hal-inject-pointer-motion (session-backend session) 36f0 34f0)
+          (pump session 5)
+          (check "Native hit testing routes the left close gadget to the window"
+                 (let* ((entry (window-entry settings))
+                        (box (native-window-hit-test settings (+ 16 (surface-entry-x entry))
+                                                            (+ 16 (surface-entry-y entry)))))
+                   (and box (equal "[CLOSE]" (presentation-box-label box))
+                        (eq settings (presentation-box-object box)))))
+          (check "Demo shows two live retained applications with an active Front Panel"
+                 (and (plusp (generix.ui:ui-upload-count root))
+                      (plusp (generix.ui:ui-upload-count (generix.ui:ui-app-root (native-window-app shell))))
+                      (/= +hal-handle-null+ (engine-front-panel-texture engine))
+                      (front-panel-hit-boxes (session-front-panel session))))
+          (check (format nil "Headless wlroots captured ~A" path) (capture-png session path))
+          (generix.notifications:dismiss-notification :all)
+          (sb-ext:gc :full t)
+          ;; Drain queued input and warm CLOS caches after the explicit GC.
+          (dotimes (i 64) (engine-tick engine) (session-step session :timeout-ms 0))
+          (let ((paint (generix.ui:ui-paint-count root)) (before (sb-ext:get-bytes-consed)))
+            (dotimes (i 60) (engine-tick engine))
+            (let ((frames (- (sb-ext:get-bytes-consed) before)))
+              (setf before (sb-ext:get-bytes-consed))
+              (dotimes (i 60) (session-step session :timeout-ms 0))
+              (let ((idle (- (sb-ext:get-bytes-consed) before)))
+                (check (format nil "~S: 60 committed frames (~D B), 60 idle session steps (~D B)" name frames idle)
+                       (and (zerop frames) (zerop idle) (= paint (generix.ui:ui-paint-count root))))))))))))
+
+(require :sb-posix)
+(defun test-families-in-private-home (session)
+  ;; Config save/load and reload-generix must exercise the default config path.
+  (let ((previous (uiop:getenv "HOME"))
+        (directory (uiop:ensure-directory-pathname
+                    (sb-posix:mkdtemp (namestring (merge-pathnames "build/theme-home-XXXXXX" (uiop:getcwd)))))))
+    (unwind-protect
+         (progn (setf (uiop:getenv "HOME") (namestring directory)) (family-workspace-tests session))
+      (setf (uiop:getenv "HOME") previous)
+      (uiop:delete-directory-tree directory :validate t))))
+
 (defun run-motif-theme-tests ()
   (format t "~%=== Motif / CDE x Lisp-Machine Theme & Front Panel Suite ===~%")
 
@@ -106,12 +262,17 @@ open(sys.argv[2], 'wb').write(png)"
          (protocol-compliance-report 'panel-instrument-protocol 'panel-instrument))
   (check "All 5 curated Motif presets registered with :motif-crimson default"
          (and (eq (theme-name (active-theme)) :motif-crimson)
-              (= (length (list-themes)) 5)
               (find-theme :motif-crimson)
               (find-theme :motif-indigo)
               (find-theme :motif-obsidian)
               (find-theme :motif-broica)
               (find-theme :motif-parchment)))
+  (dolist (name '(:genera-beos :amiga-wb3))
+    (let ((theme (find-theme name)))
+      (check (format nil "~S registered as a compliant theme subclass and selectable setting" name)
+             (and theme (typep theme 'motif-theme) (not (eq (class-of theme) (find-class 'motif-theme)))
+                  (protocol-compliance-report 'theme-protocol (class-name (class-of theme)))
+                  (typep name (setting-value-type (find-setting :active-theme)))))))
   (let ((r-dark (compute-bevel-ramp #x3B4554FF))
         (r-light (compute-bevel-ramp #xB8B1A5FF)))
     (check "Parametric compute-bevel-ramp derives lighter hi, darker lo, and WCAG auto-fg"
@@ -273,7 +434,8 @@ open(sys.argv[2], 'wb').write(png)"
                (when (> (engine-last-gc-bytes engine) max-gc)
                  (setf max-gc (engine-last-gc-bytes engine))))
              (check (format nil "60 steady-state Motif frames (backdrop+SSD+FrontPanel) = 0 B GC (max=~D)" max-gc)
-                    (= max-gc 0))))
+                    (= max-gc 0)))
+           (test-families-in-private-home session))
       ;; Always restore defaults & clean up
       (setf (setting-value :chrome-mode :by :default) :front-panel
             (setting-value :active-theme :by :default) :motif-crimson

@@ -76,7 +76,9 @@ an 0xRRGGBBAA color while preserving alpha."
   (:generic theme-backdrop-contrast (theme)
    "Return the procedural backdrop tile contrast factor.")
   (:generic draw-window-frame (theme canvas width height title &key focused-p hovered-p badge floating-p)
-   "Render unified 5px Motif frame + titlebar for both native panes and foreign Wayland SSD clients.")
+   "Draw chrome and return content bounds, then menu, title, float and close rectangles.
+Native frames supply :BADGE (possibly NIL). Foreign SSDs supply :FLOATING-P without
+:BADGE and require the compositor's fixed menu, float and close positions.")
   (:generic render-backdrop-canvas (theme canvas)
    "Tile THEME's procedural backdrop pattern into a cached off-heap BGRA canvas."))
 
@@ -141,11 +143,32 @@ an 0xRRGGBBAA color while preserving alpha."
    (err-fg            :initform #xF27988FF :accessor theme-err-fg))
   (:documentation "Parametric Motif/CDE theme computing 5-tone bevel ramps and syntax tones from 4 base colors."))
 
+(defclass genera-beos-theme (motif-theme) ()
+  (:documentation "Left-anchored document tabs on a charcoal presentation desktop."))
+
+(defclass amiga-wb3-theme (motif-theme) ()
+  (:documentation "Workbench steel, cobalt, and single-pixel light and shadow pens."))
+
+(defgeneric theme-bevel-ramp (theme base))
+
+(defmethod theme-bevel-ramp ((theme motif-theme) base)
+  (compute-bevel-ramp base))
+
+(defmethod theme-bevel-ramp ((theme genera-beos-theme) base)
+  (make-bevel-ramp :base base :hi (adjust-rgba-luma base 0.24)
+                   :lo (adjust-rgba-luma base -0.52) :sel (adjust-rgba-luma base -0.15)
+                   :fg (auto-contrast-fg base)))
+
+(defmethod theme-bevel-ramp ((theme amiga-wb3-theme) base)
+  (make-bevel-ramp :base base :hi #xffffffff :lo #x101418ff
+                   :sel (adjust-rgba-luma base -0.20)
+                   :fg (if (> (rgba-relative-luminance base) 0.52) #x101418ff #xffffffff)))
+
 (defun %recompute-theme-derived (theme)
   (let* ((well (theme-well-base theme))
          (light-p (> (rgba-relative-luminance well) 0.52f0)))
-    (setf (theme-chrome-ramp theme) (compute-bevel-ramp (theme-chrome-base theme))
-          (theme-active-ramp theme) (compute-bevel-ramp (theme-active-base theme))
+    (setf (theme-chrome-ramp theme) (theme-bevel-ramp theme (theme-chrome-base theme))
+          (theme-active-ramp theme) (theme-bevel-ramp theme (theme-active-base theme))
           (theme-well-light-p theme) light-p
           (theme-well-fg theme) (if light-p #x181B22FF #xE3E8F2FF)
           (theme-gutter-bg theme) (if light-p
@@ -197,11 +220,11 @@ an 0xRRGGBBAA color while preserving alpha."
 
 (defmethod present-object ((theme motif-theme))
   (values 'presentation-object
-          (format nil "#<MOTIF-THEME ~S (~S)>"
-                  (theme-name theme) (theme-backdrop-pattern theme))))
+          (format nil "#<~A ~S (~S)>"
+                  (class-name (class-of theme)) (theme-name theme) (theme-backdrop-pattern theme))))
 
 (defmethod describe-pointer-actions ((theme motif-theme))
-  (values (format nil "#<MOTIF-THEME ~S>" (theme-name theme))
+  (values (format nil "#<~A ~S>" (class-name (class-of theme)) (theme-name theme))
           "Activate / Inspect Theme"
           "Splice Theme into Listener"
           "Edit Theme Source"))
@@ -312,6 +335,129 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
             (list close-x iy btn-w th)))))
 
 ;;; ---------------------------------------------------------------------------
+;;; Native PANE-HEADER supplies :BADGE even for an unbadged app; the foreign
+;;; SSD renderer supplies only its floating state. Its compositor hit targets
+;;; are fixed at left/menu, right/float, far-right/close. Preserve these until
+;;; the foreign input path can consume the decorator's returned gadget rects.
+(defun frame-gadget (canvas rect icon fill hi lo ink)
+  (destructuring-bind (x y w h) rect
+    (with-canvas-clip (canvas x y w h)
+      (canvas-fill-bevel-rect canvas x y w h fill hi lo :bevel 1)
+      (let ((cx (+ x (floor w 2))) (cy (+ y (floor h 2))))
+        (ecase icon
+          (:inspect
+           (canvas-stroke-rect canvas (- cx 5) (- cy 5) 10 10 1 ink)
+           (canvas-fill-rect canvas (- cx 2) (1- cy) 5 1 ink)
+           (canvas-fill-rect canvas (- cx 2) (+ cy 2) 3 1 ink))
+          (:close
+           (canvas-stroke-rect canvas (- cx 5) (- cy 5) 10 10 1 ink)
+           (canvas-fill-bevel-rect canvas (- cx 4) (- cy 4) 8 8 fill hi lo :bevel 1))
+          (:zoom
+           (canvas-stroke-rect canvas (- cx 6) (- cy 5) 12 10 1 ink)
+           (canvas-stroke-rect canvas (- cx 5) (- cy 4) 6 5 1 ink))
+          (:depth
+           (canvas-stroke-rect canvas (- cx 6) (- cy 5) 9 7 1 ink)
+           (canvas-fill-rect canvas (- cx 2) (- cy 2) 9 7 fill)
+           (canvas-stroke-rect canvas (- cx 2) (- cy 2) 9 7 1 ink)))))))
+
+(defun frame-caption (canvas rect text ink &key (font :ui-bold))
+  (destructuring-bind (x y w h) rect
+    (with-canvas-clip (canvas (+ x 3) y (max 0 (- w 6)) h)
+      (canvas-draw-text canvas text (+ x 5) (+ y (max 0 (floor (- h 16) 2))) ink :font font))))
+
+(defun tab-button (canvas target icon fill hi lo ink)
+  ;; Keep a full-height mouse target but inset the little square Be-style control.
+  (destructuring-bind (x y w h) target
+    (let* ((side (min w h 16))
+           (square (list (+ x (floor (- w side) 2)) (+ y (floor (- h side) 2)) side side)))
+      (frame-gadget canvas square icon fill hi lo ink))))
+
+(defmethod draw-window-frame ((theme genera-beos-theme) canvas w h title
+                              &key focused-p hovered-p (badge nil badge-p) (floating-p nil floating-state-p))
+  (multiple-value-bind (cx cy cw ch) (frame-content-geometry theme w h)
+    (let* ((external (and floating-state-p (not badge-p)))
+           (chrome (theme-chrome-ramp theme)) (tab (theme-active-ramp theme))
+           (body (bevel-ramp-base chrome)) (edge (bevel-ramp-lo chrome))
+           (face (if focused-p (bevel-ramp-base tab) #x596875ff))
+           (light (if focused-p (bevel-ramp-hi tab) #x89969fff))
+           (shadow (if focused-p (bevel-ramp-lo tab) #x323d47ff))
+           (ink (if focused-p (bevel-ramp-fg tab) #xf0f2eeff))
+           (accent (if (or focused-p hovered-p) #x68c5bdff #x526369ff))
+           (y cx) (th (- cy y 1)) (gw (min 24 (floor cw 4)))
+           (tab-w (min (- cw gw (if external gw 0))
+                       (max (+ (* 2 gw) 8)
+                            (min (floor (* 2 cw) 3)
+                                 (+ (measure-text (or title "") :font :ui-bold) (* 2 gw) 14)))))
+           (last-x (- (+ cx cw) gw))
+           (menu (list (if external cx last-x) y gw th))
+           (close (list (if external last-x cx) y gw th))
+           (zoom (list (if external (- last-x gw) (- (+ cx tab-w) gw)) y gw th))
+           (caption (list (+ cx gw) y (- tab-w (* gw (if external 1 2))) th)))
+      (canvas-fill-bevel-rect canvas 0 0 w h body (bevel-ramp-hi chrome) edge :bevel 1)
+      ;; Recessed rail behind the short, stepped tab. Keep it visibly draggable.
+      (canvas-fill-rect canvas cx y cw th #x252d32ff)
+      (canvas-fill-rect canvas cx (+ cy -2) cw 1 edge)
+      ;; Stepped shoulders and a gold lip distinguish the tab from the flat rail.
+      (canvas-fill-rect canvas cx (+ y 2) tab-w (- th 2) shadow)
+      (canvas-fill-rect canvas (+ cx 1) (1+ y) (- tab-w 2) (- th 2) face)
+      (canvas-fill-rect canvas (+ cx 3) y (- tab-w 6) 1 light)
+      (canvas-fill-rect canvas cx (+ y 3) 1 (- th 4) light)
+      (frame-caption canvas caption (or title "") ink)
+      (tab-button canvas close :close (if external body face)
+                    (if external (bevel-ramp-hi chrome) light) edge
+                    (if external (bevel-ramp-fg chrome) ink))
+      (tab-button canvas zoom :zoom (if external body face)
+                    (if external (bevel-ramp-hi chrome) light) edge
+                    (if external (bevel-ramp-fg chrome) ink))
+      (tab-button canvas menu :inspect (if external face body)
+                    (if external light (bevel-ramp-hi chrome)) edge (if external ink accent))
+      (let ((tag (or badge (when floating-p "FLOAT"))))
+        (when tag
+          (let ((start (+ cx tab-w 8)) (end (if external (first zoom) (first menu))))
+            (frame-caption canvas (list start y (max 0 (- end start)) th) tag accent :font :mono-small))))
+      (canvas-fill-rect canvas cx (1- cy) tab-w 1 accent)
+      (values cx cy cw ch menu caption zoom close))))
+
+(defmethod draw-window-frame ((theme amiga-wb3-theme) canvas w h title
+                              &key focused-p hovered-p (badge nil badge-p) (floating-p nil floating-state-p))
+  (multiple-value-bind (cx cy cw ch) (frame-content-geometry theme w h)
+    (let* ((external (and floating-state-p (not badge-p)))
+           (chrome (theme-chrome-ramp theme)) (active (theme-active-ramp theme))
+           (steel (bevel-ramp-base chrome)) (white (bevel-ramp-hi chrome)) (black (bevel-ramp-lo chrome))
+           (bar (if focused-p (bevel-ramp-base active) steel))
+           (ink (if focused-p (bevel-ramp-fg active) (bevel-ramp-fg chrome)))
+           (y cx) (th (- cy y 1)) (gw (min 24 (floor cw 4)))
+           (last-x (- (+ cx cw) gw)) (middle-x (- last-x gw))
+           (depth (list (if external cx last-x) y gw th))
+           (zoom (list middle-x y gw th)) (close (list (if external last-x cx) y gw th))
+           (caption (list (+ cx gw) y (- cw (* 3 gw)) th))
+           (tag (or badge (when floating-p "FLOAT"))))
+      (canvas-fill-bevel-rect canvas 0 0 w h steel white black :bevel 1)
+      (canvas-stroke-rect canvas (1- cx) (1- y) (+ cw 2) (+ th 2) 1 black)
+      (canvas-fill-rect canvas cx y cw th bar)
+      ;; Draw the title on a solid cartouche, leaving ruled drag space beyond it.
+      (let* ((label (or title "")) (left (first caption)) (room (third caption))
+             (label-w (min room (+ 12 (measure-text label :font :ui-bold))))
+             (tag-w (if tag (+ 12 (measure-text tag :font :mono-small)) 0))
+             (show-tag (and tag (> (- room label-w) (+ tag-w 24))))
+             (end (- middle-x (if show-tag tag-w 0)))
+             (start (+ left label-w 2)))
+        (loop for sy from (+ y 4) below (- (+ y th) 3) by 4 do
+          (canvas-fill-rect canvas start sy (max 0 (- end start 3)) 1
+                            (if focused-p #x93b5daff (bevel-ramp-sel chrome))))
+        (frame-caption canvas (list left y label-w th) label ink)
+        (when show-tag (frame-caption canvas (list end y tag-w th) tag ink :font :mono-small)))
+      (frame-gadget canvas depth (if external :inspect :depth) bar white black ink)
+      (frame-gadget canvas zoom :zoom bar white black ink)
+      (frame-gadget canvas close :close bar white black ink)
+      ;; Black recessed content border and the bottom-right sizing ridges.
+      (canvas-stroke-rect canvas (1- cx) (1- cy) (+ cw 2) (+ ch 2) 1 black)
+      (loop for dx from 3 to 9 by 3 do
+        (canvas-fill-rect canvas (- w dx 1) (- h 4) 1 2 (if hovered-p white black)))
+      (values cx cy cw ch depth caption zoom close))))
+
+;;; ---------------------------------------------------------------------------
+
 ;;; 5. Cached Procedural BGRA Backdrop Tile Renderer (0 B GC Steady State!)
 ;;; ---------------------------------------------------------------------------
 
@@ -377,6 +523,36 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
            (put x 2 p-hi)))))
     (values tile sz)))
 
+(defgeneric theme-backdrop-tile (theme)
+  (:documentation "Build the repeating BGRA cell when the backdrop cache is invalidated."))
+
+(defmethod theme-backdrop-tile ((theme motif-theme))
+  (%build-pattern-tile (theme-backdrop-pattern theme) (theme-backdrop-base theme)
+                       (theme-backdrop-contrast theme)))
+
+(defmethod theme-backdrop-tile ((theme genera-beos-theme))
+  (if (eq (theme-backdrop-pattern theme) :stipple)
+      ;; Sparse, staggered pairs of mineral flecks in otherwise flat slate.
+      (let* ((base (theme-backdrop-base theme))
+             (grain (%pack-premul-bgra32 (adjust-rgba-luma base (theme-backdrop-contrast theme))))
+             (tile (make-array 256 :element-type '(unsigned-byte 32)
+                                   :initial-element (%pack-premul-bgra32 base))))
+        (setf (aref tile 18) grain (aref tile 19) grain (aref tile 155) grain)
+        (values tile 16))
+      (call-next-method)))
+
+(defmethod theme-backdrop-tile ((theme amiga-wb3-theme))
+  (if (eq (theme-backdrop-pattern theme) :linen)
+      ;; A two-pen Workbench screen pattern: alternating two-pixel stitches.
+      (let* ((base (theme-backdrop-base theme))
+             (thread (%pack-premul-bgra32 (adjust-rgba-luma base (theme-backdrop-contrast theme))))
+             (tile (make-array 16 :element-type '(unsigned-byte 32)
+                                  :initial-element (%pack-premul-bgra32 base))))
+        (setf (aref tile 0) thread (aref tile 1) thread
+              (aref tile 10) thread (aref tile 11) thread)
+        (values tile 4))
+      (call-next-method)))
+
 (defmethod render-backdrop-canvas ((theme motif-theme) canvas)
   "Tile the procedural backdrop pattern into CANVAS once (fast sap-ref-32 loop)."
   (let* ((w (the fixnum (canvas-width canvas)))
@@ -387,7 +563,7 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
     (if (eq pat :solid)
         (canvas-clear canvas base)
         (multiple-value-bind (tile sz)
-            (%build-pattern-tile pat base (theme-backdrop-contrast theme))
+            (theme-backdrop-tile theme)
           (declare (type (simple-array (unsigned-byte 32) (*)) tile)
                    (type fixnum w h sz)
                    (optimize (speed 3) (safety 1)))
@@ -402,7 +578,7 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
   canvas)
 
 ;;; ---------------------------------------------------------------------------
-;;; 6. Theme Registry, All 5 Bundled Motif Presets & Live Settings
+;;; 6. Theme Registry, Bundled Families & Live Settings
 ;;; ---------------------------------------------------------------------------
 
 (defvar *themes* (make-hash-table :test #'eq)
@@ -416,19 +592,22 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
                             (backdrop-pattern :weave) (backdrop-contrast 0.08f0)
                             (frame-border-w 5) (titlebar-h 24)
                             (documentation ""))
-  (let ((th (make-instance class
-                           :name name
-                           :documentation documentation
-                           :active-base active-base
-                           :chrome-base chrome-base
-                           :backdrop-base backdrop-base
-                           :well-base well-base
-                           :backdrop-pattern backdrop-pattern
-                           :backdrop-contrast backdrop-contrast
-                           :frame-border-w frame-border-w
-                           :titlebar-h titlebar-h)))
-    (setf (gethash name *themes*) th)
-    th))
+  (let ((args (list :name name :documentation documentation
+                    :active-base active-base :chrome-base chrome-base
+                    :backdrop-base backdrop-base :well-base well-base
+                    :backdrop-pattern backdrop-pattern :backdrop-contrast backdrop-contrast
+                    :frame-border-w frame-border-w :titlebar-h titlebar-h))
+        (old (gethash name *themes*)))
+    ;; A live Inspector or the desktop may hold this very instance.
+    (if old
+        (progn
+          (unless (eq (class-of old) (if (symbolp class) (find-class class) class)) (change-class old class))
+          (apply #'reinitialize-instance old args)
+          old)
+        (setf (gethash name *themes*) (apply #'make-instance class args)))))
+
+(defmethod reinitialize-instance :after ((theme motif-theme) &key)
+  (%recompute-theme-derived theme))
 
 (defun find-theme (name)
   (gethash name *themes*))
@@ -493,13 +672,45 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
   :backdrop-pattern :linen
   :documentation "Symbolics Warm Parchment light-paper code wells with plum/linen Motif chrome.")
 
-(setf *active-theme* (find-theme :motif-crimson))
+(define-theme :genera-beos :class 'genera-beos-theme
+  :active-base #xf2bc51ff :chrome-base #x353e44ff
+  :backdrop-base #x25343eff :well-base #x171e23ff
+  :backdrop-pattern :stipple :backdrop-contrast 0.047f0
+  :documentation "Charcoal workstation with amber document tabs and a teal presentation rule.")
+
+(define-theme :amiga-wb3 :class 'amiga-wb3-theme
+  :active-base #x27599fff :chrome-base #xabaeb1ff
+  :backdrop-base #x506981ff :well-base #x232c39ff
+  :backdrop-pattern :linen :backdrop-contrast 0.045f0
+  :documentation "Workbench steel and cobalt with ruled title bars and black-and-white gadget pens.")
+
+(unless *active-theme* (setf *active-theme* (find-theme :motif-crimson)))
+;; Source reload may follow a live backdrop override without a saved config.
+(when (and (find-setting :backdrop-pattern) (find-setting :active-theme)
+           (eq (setting-value :active-theme) (theme-name *active-theme*)))
+  (setf (theme-backdrop-pattern *active-theme*) (setting-value :backdrop-pattern)))
 
 ;; Live observable desktop settings wired into Settings Studio & ~/.config/generix/config.lisp!
 (define-setting :active-theme
-  (member :motif-crimson :motif-indigo :motif-obsidian :motif-broica :motif-parchment)
+  (member :motif-crimson :motif-indigo :motif-obsidian :motif-broica :motif-parchment
+          :genera-beos :amiga-wb3)
   :motif-crimson
-  "Active Motif / CDE desktop color theme preset (hot-swappable live).")
+  "Active desktop frame, control palette, and backdrop (hot-swappable live).")
+
+(define-command switch-theme ((target presentation-object)) ()
+  "Select a theme by name or object. A NIL target cycles through Settings Studio's choices."
+  (let* ((choices (rest (setting-value-type (find-setting :active-theme))))
+         (name (typecase target
+                 (null (or (second (member (setting-value :active-theme) choices)) (first choices)))
+                 (motif-theme (theme-name target))
+                 (t target)))
+         (theme (or (find-theme name) (error "Unknown desktop theme ~S" name))))
+    (setf (setting-value :active-theme :by :command) name)
+    ;; Interactive sessions apply the change through their setting observer.
+    (unless (eq theme (active-theme)) (set-active-theme theme))
+    theme))
+
+(export 'switch-theme)
 
 (define-setting :backdrop-pattern
   (member :weave :grid :stipple :parens :linen :solid)
