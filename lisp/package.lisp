@@ -669,7 +669,8 @@
 
 (defpackage #:generix.apps
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
-        #:generix.tier1 #:generix.worker #:generix.canvas #:generix.theme #:generix.windows)
+        #:generix.tier1 #:generix.worker #:generix.canvas #:generix.theme
+        #:generix.windows #:generix.ui)
   (:export
    #:presentation-listener
    #:object-inspector
@@ -751,7 +752,7 @@
 
 (defpackage #:generix.shell
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
-        #:generix.tier1 #:generix.canvas #:generix.theme #:generix.windows)
+        #:generix.tier1 #:generix.canvas #:generix.theme #:generix.windows #:generix.ui)
   (:export
    #:load-pty-library
    #:source-reference
@@ -781,7 +782,8 @@
 
 (defpackage #:generix.palette
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
-        #:generix.tier1 #:generix.canvas #:generix.theme #:generix.windows #:generix.editor)
+        #:generix.tier1 #:generix.canvas #:generix.theme #:generix.windows #:generix.ui
+        #:generix.editor)
   (:export
    #:palette-item
    #:palette-item-kind
@@ -817,7 +819,7 @@
 
 (defpackage #:generix.settings
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
-        #:generix.tier1 #:generix.canvas #:generix.theme #:generix.windows)
+        #:generix.tier1 #:generix.canvas #:generix.theme #:generix.windows #:generix.ui)
   (:export
    #:wm-settings
    #:wm-settings-app
