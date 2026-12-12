@@ -145,7 +145,27 @@ multiples of 120 and unit detents, plus smooth touchpad deltas) into integer whe
    (hovered-box   :initform nil :accessor %native-window-hovered-box)
    (scroll-offset :initform 0 :accessor native-window-scroll-offset)
    (max-scroll    :initform 0 :accessor %native-window-max-scroll)
-   (dirty-p       :initform t :accessor native-window-dirty-p)))
+   (dirty-p       :initform t :accessor native-window-dirty-p)
+   ;; When dirty, NIL means the entire backing store. Otherwise these are
+   ;; half-open content coordinates, independent of the window's screen position.
+   (damage :initform nil :accessor window-damage)
+   (painted-theme :initform nil :accessor window-painted-theme)))
+
+(defmethod (setf native-window-dirty-p) :after (value (win native-lisp-window))
+  (declare (ignore value))
+  ;; Existing callers that set the dirty bit request a complete repaint.
+  (setf (window-damage win) nil))
+
+(defun invalidate-content-rect (win left top right bottom)
+  (when (and (< left right) (< top bottom))
+    (let ((old (window-damage win)))
+      (cond (old
+             (destructuring-bind (x0 y0 x1 y1) old
+               (setf (window-damage win)
+                     (list (min x0 left) (min y0 top) (max x1 right) (max y1 bottom)))))
+            ((not (native-window-dirty-p win))
+             (setf (native-window-dirty-p win) t
+                   (window-damage win) (list left top right bottom)))))))
 
 (defun make-native-lisp-window (engine app &key title (app-id "generix")
                                                 (activity (engine-active-activity engine)))
@@ -512,26 +532,43 @@ has NOT been closed or recycled by another window (foreign or native)."
 (defmethod window-close-request ((w native-lisp-window) engine)
   (destroy-native-lisp-window w engine))
 
+(defun repaint-native-region (win engine canvas x y width height)
+  (with-canvas-clip (canvas x y width height)
+    (let ((pane (pane-begin win engine)))
+      (app-render (native-window-app win) pane)
+      (pane-end pane)))
+  (let ((stride (* 4 (canvas-width canvas))))
+    ;; HAL x/y address the destination only. Each source row starts at
+    ;; sub-sap + row*stride, including when the rectangle is a single column.
+    (backend-upload-texture (engine-backend engine) (surface-entry-texture-id (window-entry win))
+                            x y width height
+                            (sb-sys:sap+ (canvas-sap canvas) (+ (* y stride) (* 4 x))) stride))
+  (app-content-uploaded (native-window-app win))
+  (engine-mark-dirty engine))
+
 (defmethod window-render-content ((w native-lisp-window) engine)
   (%ensure-native-backing w engine)
-  (when (native-window-dirty-p w)
-    ;; Preserve invalidations raised during a render, including failed renders.
-    (setf (native-window-dirty-p w) nil)
-    (let ((completed nil))
-      (unwind-protect
-           (progn
-             (let ((pane (pane-begin w engine)))
-               (app-render (native-window-app w) pane)
-               (pane-end pane))
-             (let ((c (native-window-canvas w)))
-               (backend-upload-texture (engine-backend engine)
-                                       (surface-entry-texture-id (window-entry w))
-                                       0 0 (canvas-width c) (canvas-height c)
-                                       (canvas-sap c) (* (canvas-width c) 4)))
-             (app-content-uploaded (native-window-app w))
-             (engine-mark-dirty engine)
-             (setf completed t))
-        (unless completed (setf (native-window-dirty-p w) t))))))
+  (let ((generation (theme-generation)))
+    (unless (eql generation (window-painted-theme w))
+      (setf (native-window-dirty-p w) t))
+    (when (native-window-dirty-p w)
+      (let* ((canvas (native-window-canvas w)) (width (canvas-width canvas))
+             (height (canvas-height canvas)) (damage (window-damage w)) (completed nil))
+        ;; Detach this batch first. Invalidations from app-render belong to the next one.
+        (setf (native-window-dirty-p w) nil)
+        (unwind-protect
+             (progn
+               (if damage
+                   (multiple-value-bind (cx cy cw ch) (frame-content-geometry (active-theme) width height)
+                     (destructuring-bind (left top right bottom) damage
+                       (let ((x (max 0 cx (+ cx left))) (y (max 0 cy (+ cy top)))
+                             (r (min width (+ cx cw) (+ cx right)))
+                             (b (min height (+ cy ch) (+ cy bottom))))
+                         (when (and (< x r) (< y b))
+                           (repaint-native-region w engine canvas x y (- r x) (- b y))))))
+                   (repaint-native-region w engine canvas 0 0 width height))
+               (setf (window-painted-theme w) generation completed t))
+          (unless completed (setf (native-window-dirty-p w) t)))))))
 
 (defun native-window-sync (w engine &key force)
   (when force (setf (native-window-dirty-p w) t))
@@ -566,13 +603,13 @@ has NOT been closed or recycled by another window (foreign or native)."
 
 (defmethod window-handle-key ((w native-lisp-window) engine kc ks mods st)
   (let ((handled (app-handle-key (native-window-app w) w engine kc ks mods st)))
-    (when handled
+    (when (and handled (not (native-window-dirty-p w)))
       (setf (native-window-dirty-p w) t))
     handled))
 
 (defmethod window-handle-scroll ((w native-lisp-window) engine dx dy discrete)
   (let ((handled (app-handle-scroll (native-window-app w) w engine dx dy discrete)))
-    (when handled
+    (when (and handled (not (native-window-dirty-p w)))
       (setf (native-window-dirty-p w) t))
     handled))
 

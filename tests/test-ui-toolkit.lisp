@@ -53,6 +53,112 @@
                   (every (lambda (p) (= p #xffffffff)) (pixels other)))))
       (destroy-rgba-canvas other) (destroy-rgba-canvas c))))
 
+(sb-alien:define-alien-routine ("generix_font_draw_ascii" test-draw-rgba) sb-alien:int
+  (font sb-sys:system-area-pointer) (buf sb-sys:system-area-pointer)
+  (w sb-alien:int) (h sb-alien:int) (x sb-alien:int) (y sb-alien:int)
+  (color (sb-alien:unsigned 32)) (text (sb-alien:c-string :external-format :utf-8)))
+
+(sb-alien:define-alien-routine ("generix_font_measure_ascii" measure-octets) sb-alien:int
+  (font sb-sys:system-area-pointer) (bytes sb-sys:system-area-pointer))
+
+(defun unicode-tests ()
+  (let* ((text "─│┌┐└┘ ⠋⠙⠹⠸ →⇒✓ café") (width 208) (height 28)
+         (canvas (make-rgba-canvas width height)) (font generix.canvas::*font-regular*))
+    (unwind-protect
+         (flet ((draw (s)
+                  (canvas-clear canvas 0)
+                  (canvas-draw-text canvas s 3 2 #xa05087ff)
+                  (pixels canvas)))
+           (check "UTF-8 DSO exports fallback registration" (generix.canvas::%unicode-font-available-p))
+           (let ((missing (draw (string (code-char #x10ffff)))))
+             (dolist (group '("─│┌┐└┘" "⠋⠙⠹⠸" "→⇒✓" "éñç"))
+               (let ((glyphs (loop for ch across group collect (draw (string ch)))))
+                 (check (format nil "~A has distinct ink for every scalar, including fallback faces" group)
+                   (and (= (length group) (length (remove-duplicates glyphs :test #'equal)))
+                        (every (lambda (ink) (and (some #'plusp ink) (not (equal ink missing)))) glyphs))))))
+           (let ((expected (draw text)) (advance (measure-text text)))
+             (canvas-clear canvas 0)
+             (check "Unicode BGRA measurement and half-open clip agree with the full rendering"
+               (and (= advance (loop for ch across text sum (measure-text (string ch)))
+                       (with-canvas-clip (canvas 8 5 104 8)
+                         (canvas-draw-text canvas text 3 2 #xa05087ff)))
+                    (loop for px in (pixels canvas) for full in expected for i from 0
+                          always (= px (if (and (<= 8 (mod i width) 111) (<= 5 (floor i width) 12))
+                                           full 0)))))
+             (canvas-clear canvas 0)
+             (check "Original RGBA ABI draws the same glyphs with red and blue exchanged"
+               (and (= advance (test-draw-rgba font (canvas-sap canvas) width height 3 2 #xa05087ff text))
+                    (loop for px in (pixels canvas) for bgra in expected
+                          always (= px (logior (logand bgra #xff00ff00)
+                                               (ash (ldb (byte 8 0) bgra) 16) (ldb (byte 8 16) bgra))))))
+             ;; More distinct keys than cache slots, including missing glyphs.
+             (measure-text (map 'string #'code-char (loop for cp from #x3000 below #x4500 collect cp)))
+             (check "Eviction and reload preserve glyph pixels and advance"
+               (and (equal expected (draw text)) (= advance (measure-text text)))))
+           (let ((bytes (make-array 3 :element-type '(unsigned-byte 8) :initial-contents '(#xf0 #x9f 0))))
+             (sb-sys:with-pinned-objects (bytes)
+               (check "Truncated UTF-8 recovers at each invalid byte"
+                 (= (measure-octets font (sb-sys:vector-sap bytes)) (* 2 (measure-text "�"))))))
+           (let ((generix.canvas::*font-fallback-available* nil))
+             (check "Legacy DSO receives one replacement per non-ASCII character"
+               (and (= (measure-text "a⠋é") (measure-text "a??"))
+                    (equal (draw "a⠋é") (draw "a??"))))))
+      (destroy-rgba-canvas canvas))))
+
+(defun fallback-test ()
+  ;; Give the primary a known repertoire and advance independent of distro font versions.
+  (uiop:with-temporary-file (:stream out :pathname path :type "bdf")
+    (write-line "STARTFONT 2.1
+FONT -Generix-Test-Medium-R-Normal--13-130-72-72-C-20-ISO10646-1
+SIZE 13 72 72
+FONTBOUNDINGBOX 2 13 0 -2
+STARTPROPERTIES 5
+FONT_ASCENT 11
+FONT_DESCENT 2
+PIXEL_SIZE 13
+CHARSET_REGISTRY \"ISO10646\"
+CHARSET_ENCODING \"1\"
+ENDPROPERTIES
+CHARS 1
+STARTCHAR question
+ENCODING 63
+SWIDTH 154 0
+DWIDTH 2 0
+BBX 2 1 0 0
+BITMAP
+C0
+ENDCHAR
+ENDFONT" out)
+    (finish-output out)
+    (let* ((primary (generix.canvas::%open-ft-checked (namestring path) 13))
+           (fallback (generix.canvas::%find-font-path generix.canvas::*candidate-ui-fonts* '("sans-serif")))
+           (reference (generix.canvas::%open-ft-checked fallback 13))
+           (canvas (make-rgba-canvas 32 24)))
+      (unwind-protect
+           (let ((generix.canvas::*font-regular* primary))
+             (assert (and primary reference))
+             (check "Missing glyph uses the primary replacement before fallback registration"
+               (= 2 (measure-text "é")))
+             (check "Registering a face replaces a cached miss with its real advance"
+               (and (zerop (generix.canvas::%ft-add-fallback primary "/no/such/generix/font.ttf"))
+                    (plusp (generix.canvas::%ft-add-fallback primary fallback))
+                    (< 2 (measure-text "é"))
+                    (= (measure-text "é") (generix.canvas::%ft-measure reference "é"))
+                    (= 2 (measure-text "?"))))
+             (canvas-clear canvas 0)
+             (canvas-draw-text canvas "é" 4 4 #xffffffff)
+             (let ((full (pixels canvas)))
+               (canvas-clear canvas 0)
+               (with-canvas-clip (canvas 5 4 4 16) (canvas-draw-text canvas "é" 4 4 #xffffffff))
+               (check "Fallback bitmap obeys the same baseline and pixel clip"
+                 (let ((part (pixels canvas)))
+                   (and (some #'plusp part) (not (equal part full))
+                        (loop for px in part for f in full for i from 0
+                              always (= px (if (and (<= 5 (mod i 32) 8) (<= 4 (floor i 32) 19)) f 0))))))))
+        (when primary (generix.canvas::%ft-close primary))
+        (when reference (generix.canvas::%ft-close reference))
+        (destroy-rgba-canvas canvas)))))
+
 (defvar *last-grab* 0)
 (defmethod backend-set-input-grab :after ((backend c-hal-backend) mask)
   (setf *last-grab* mask))
@@ -98,6 +204,104 @@
     (dotimes (i 4096) (funcall thunk))
     (let ((delta (- (sb-ext:get-bytes-consed) before)))
       (check (format nil "~A: ~D B in 4096 calls" name delta) (zerop delta)))))
+
+;; The mock HAL deliberately stores no pixels. Observe the actual upload call
+;; on both backends, then independently read back the real compositor output.
+(defvar *watched-window* nil)
+(defvar *upload* nil)
+(defvar *fail-upload* nil)
+(defmethod backend-upload-texture :before ((backend c-hal-backend) texture x y w h sap stride)
+  (when (and *watched-window* (eql texture (surface-entry-texture-id (window-entry *watched-window*))))
+    (setf *upload* (list x y w h (sb-sys:sap-int sap) stride))
+    (when *fail-upload* (throw 'failed :failed))))
+
+(defun window-pixels (canvas)
+  (let* ((size (* (canvas-width canvas) (canvas-height canvas)))
+         (out (make-array size :element-type '(unsigned-byte 32))))
+    (dotimes (i size out) (setf (aref out i) (sb-sys:sap-ref-32 (canvas-sap canvas) (* 4 i))))))
+
+(defun captured-window (s win)
+  (let ((eng (session-engine s)) (entry (window-entry win)))
+    (engine-tick eng)
+    (multiple-value-bind (rgba width height)
+        (backend-capture-rgba (session-backend s) (engine-output-id eng))
+      (let* ((x (surface-entry-x entry)) (y (surface-entry-y entry))
+             (w (surface-entry-width entry)) (h (surface-entry-height entry))
+             (out (make-array (* w h 4) :element-type '(unsigned-byte 8))))
+        (assert (and rgba (<= 0 x (- width w)) (<= 0 y (- height h))))
+        (dotimes (row h out)
+          (let ((start (* 4 (+ x (* width (+ y row))))))
+            (replace out rgba :start1 (* 4 row w) :start2 start :end2 (+ start (* 4 w)))))))))
+
+(defun damage-tests (s win root field slider &key readback)
+  (let* ((eng (session-engine s)) (canvas (native-window-canvas win))
+         (width (canvas-width canvas)) (height (canvas-height canvas))
+         (base (sb-sys:sap-int (canvas-sap canvas))) (stride (* 4 width))
+         (*watched-window* win) (*upload* nil))
+    (labels ((expected (x y w h) (list x y w h (+ base (* 4 x) (* y stride)) stride))
+             (upload () (setf *upload* nil) (native-window-sync win eng) *upload*)
+             (full-p () (equal *upload* (expected 0 0 width height))))
+      (native-window-sync win eng :force t)
+      (let ((before (and readback (captured-window s win)))
+            (border (sb-sys:sap-ref-32 (canvas-sap canvas) 0)))
+        ;; A write outside the dirty rect detects an accidental full paint even
+        ;; if the upload arguments and final composited pixels look correct.
+        (setf (sb-sys:sap-ref-32 (canvas-sap canvas) 0) (logxor border #xffffff))
+        (setf (ui-value slider) (if (= 61 (ui-value slider)) 22 61))
+        (check "Single widget uploads its exact sub-SAP and original row stride"
+          (and (equal (upload) (expected (ui-draw-x slider root) (ui-draw-y slider root)
+                                         (ui-w slider) (ui-h slider)))
+               (< (* (ui-w slider) (ui-h slider)) (* width height))
+               (= (sb-sys:sap-ref-32 (canvas-sap canvas) 0) (logxor border #xffffff))))
+        (setf (sb-sys:sap-ref-32 (canvas-sap canvas) 0) border)
+        (let ((partial (window-pixels canvas)) (screen (and readback (captured-window s win))))
+          (native-window-sync win eng :force t)
+          (check "Partial canvas is byte-identical to a forced full repaint"
+            (and (full-p) (equalp partial (window-pixels canvas))))
+          (when readback
+            (check "Headless wlroots displays changed pixels identical to a full texture upload"
+              (and (not (equalp before screen)) (equalp screen (captured-window s win)))))))
+      (ui-invalidate field) (ui-invalidate slider)
+      (let* ((x (min (ui-draw-x field root) (ui-draw-x slider root)))
+             (y (min (ui-draw-y field root) (ui-draw-y slider root)))
+             (r (max (+ (ui-draw-x field root) (ui-w field)) (+ (ui-draw-x slider root) (ui-w slider))))
+             (b (max (+ (ui-draw-y field root) (ui-h field)) (+ (ui-draw-y slider root) (ui-h slider)))))
+        (check "Two invalidations union into one bounding rectangle"
+          (equal (upload) (expected x y (- r x) (- b y)))))
+      (ui-invalidate slider)
+      (ui-invalidate field :layout t)
+      (ui-invalidate slider)
+      (upload)
+      (check "Pending layout damage takes precedence over widget damage" (full-p))
+      (ui-invalidate slider)
+      (let ((layouts (ui-layout-count root)))
+        (set-active-theme (active-theme))
+        (upload)
+        (check "Theme generation promotes damage and recomputes layout"
+          (and (full-p) (> (ui-layout-count root) layouts))))
+      (ui-invalidate slider)
+      (let ((*fail-upload* t))
+        (check "Interrupted partial upload preserves pending damage" (eq :failed (catch 'failed (upload)))))
+      (upload)
+      (check "Retry repairs the entire backing texture" (full-p))
+      (ui-invalidate slider)
+      (check "Reload succeeds with a pending sub-rectangle" (invoke-command 'reload-generix nil))
+      (upload)
+      (check "Reload of an existing window promotes pending damage to a full upload" (full-p))
+      (let* ((entry (window-entry win)) (original-width (surface-entry-width entry))
+             (old-texture (surface-entry-texture-id entry)) (new-width (+ width 13)))
+        (unwind-protect
+             (progn
+               (ui-invalidate slider)
+               (setf (surface-entry-width entry) new-width)
+               (upload)
+               (check "Resize replaces the texture and uploads all rows from its new canvas"
+                 (and (/= old-texture (surface-entry-texture-id entry))
+                      (equal *upload* (list 0 0 new-width height
+                                            (sb-sys:sap-int (canvas-sap (native-window-canvas win)))
+                                            (* new-width 4))))))
+          (setf (surface-entry-width entry) original-width)
+          (native-window-sync win eng))))))
 
 (defun session-tests (s)
   (multiple-value-bind (win root split scroll chip field slider tabs tree) (demo s)
@@ -213,6 +417,8 @@
           (check "paint-only invalidation repaints and uploads once"
             (and (= layout (ui-layout-count root)) (= (1+ paint) (ui-paint-count root))
                  (= (1+ upload) (ui-upload-count root)))))
+        (damage-tests s win root field slider)
+        (generix.notifications:dismiss-notification :all) (pump)
         (point chip) (button 272 1)
         (let ((parent (ui-parent chip)))
           (ui-detach chip)
@@ -256,7 +462,9 @@
 
 (defun capture-demo (session)
   (multiple-value-bind (win root split scroll chip field slider) (demo session)
-    (declare (ignore split scroll chip field))
+    (declare (ignore split scroll chip))
+    (damage-tests session win root field slider :readback t)
+    (generix.notifications:dismiss-notification :all)
     (dotimes (i 5) (session-step session :timeout-ms 16) (sleep 0.02))
   (multiple-value-bind (rgba w h)
       (backend-capture-rgba (session-backend session) (engine-output-id (session-engine session)))
@@ -285,5 +493,5 @@ pathlib.Path(sys.argv[4]).write_bytes(png)"
                                   :headless-p t :nested-p nil :width 760 :height 540
                                   :launch-listener-p nil :launch-inspector-p nil)))
   (unwind-protect
-       (if capture (capture-demo s) (progn (clip-tests) (session-tests s)))
+       (if capture (capture-demo s) (progn (clip-tests) (unicode-tests) (fallback-test) (session-tests s)))
     (destroy-desktop-session s)))

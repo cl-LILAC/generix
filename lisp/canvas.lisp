@@ -14,10 +14,15 @@
     sb-alien:void
   (font sb-sys:system-area-pointer))
 
+(sb-alien:define-alien-routine ("generix_font_add_fallback" %ft-add-fallback)
+    sb-alien:int
+  (font sb-sys:system-area-pointer)
+  (path sb-alien:c-string))
+
 (sb-alien:define-alien-routine ("generix_font_measure_ascii" %ft-measure)
     sb-alien:int
   (font sb-sys:system-area-pointer)
-  (text sb-alien:c-string))
+  (text (sb-alien:c-string :external-format :utf-8)))
 
 (sb-alien:define-alien-routine ("generix_font_draw_ascii_bgra" %ft-draw-bgra)
     sb-alien:int
@@ -28,7 +33,7 @@
   (x sb-alien:int)
   (y sb-alien:int)
   (rgba-u32 (sb-alien:unsigned 32))
-  (text sb-alien:c-string))
+  (text (sb-alien:c-string :external-format :utf-8)))
 
 (sb-alien:define-alien-routine ("generix_font_draw_clipped" %ft-draw-clipped)
     sb-alien:int
@@ -39,7 +44,7 @@
   (x sb-alien:int)
   (y sb-alien:int)
   (rgba-u32 (sb-alien:unsigned 32))
-  (text sb-alien:c-string)
+  (text (sb-alien:c-string :external-format :utf-8))
   (x0 sb-alien:int) (y0 sb-alien:int) (x1 sb-alien:int) (y1 sb-alien:int))
 
 (defvar *font-lib-loaded* nil)
@@ -109,16 +114,20 @@
     "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"
     "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"))
 
-(defun %fc-match-font (pattern)
-  "Resolve a Fontconfig PATTERN to an existing font file path via fc-match, or NIL."
+(defun %fc-match-font (pattern &optional exact-family)
+  "Resolve PATTERN, optionally rejecting Fontconfig's substitute for an absent family."
   (ignore-errors
-    (let* ((out (with-output-to-string (s)
+    (let* ((out (with-output-to-string (stream)
                   (sb-ext:run-program "fc-match"
-                                      (list "-f" "%{file}" pattern)
-                                      :search t :wait t :output s :error nil)))
-           (trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) out)))
-      (when (and (> (length trimmed) 0) (probe-file trimmed))
-        trimmed))))
+                    (list "-f" (format nil "%{family}~%%{file}") pattern)
+                    :search t :wait t :output stream :error nil)))
+           (separator (position #\Newline out)))
+      (when (and separator
+                 (or (null exact-family)
+                     (member exact-family (uiop:split-string (subseq out 0 separator) :separator '(#\,))
+                             :test #'string-equal)))
+        (let ((path (uiop:parse-native-namestring (subseq out (1+ separator)))))
+          (when (probe-file path) (uiop:native-namestring path)))))))
 
 (defun %find-font-path (candidates fc-patterns)
   "Find the first existing font path in CANDIDATES, falling back to Fontconfig FC-PATTERNS."
@@ -127,10 +136,53 @@
             for hit = (%fc-match-font pat)
             when hit return hit)))
 
-(defun %open-ft-checked (path px-size)
+(defparameter *fallback-fonts*
+  '(("DejaVu Sans Mono" "/usr/share/fonts/TTF/DejaVuSansMono.ttf"
+                        "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf"
+                        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf")
+    ("Noto Sans Symbols 2" "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf"
+                           "/usr/share/fonts/google-noto/NotoSansSymbols2-Regular.ttf"
+                           "/usr/share/fonts/google-noto-sans-symbols-2-fonts/NotoSansSymbols2-Regular.ttf"
+                           "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf")
+    ("Symbols Nerd Font Mono" "/usr/share/fonts/TTF/SymbolsNerdFontMono-Regular.ttf")
+    ("Symbols Nerd Font" "/usr/share/fonts/TTF/SymbolsNerdFont-Regular.ttf")
+    ("Noto Sans Mono" "/usr/share/fonts/noto/NotoSansMono-Regular.ttf"
+                      "/usr/share/fonts/google-noto/NotoSansMono-Regular.ttf"
+                      "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf")
+    ;; Also covers Braille on minimal installations without Symbols2.
+    ("DejaVu Sans" "/usr/share/fonts/TTF/DejaVuSans.ttf"
+                   "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf"
+                   "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")))
+
+(defun %installed-fallbacks ()
+  (remove-duplicates
+   (loop for (family . paths) in *fallback-fonts*
+         for path = (or (find-if #'probe-file paths) (%fc-match-font family family))
+         when path collect (truename (uiop:parse-native-namestring path)))
+   :test #'equal :from-end t))
+
+(defvar *font-fallback-available* :unknown)
+
+(defun %unicode-font-available-p ()
+  (when (eq *font-fallback-available* :unknown)
+    (setf *font-fallback-available*
+          (not (null (sb-sys:find-foreign-symbol-address "generix_font_add_fallback")))))
+  *font-fallback-available*)
+
+(defun %font-text (text)
+  ;; Old DSOs interpret individual bytes as glyphs. Preserve character counts
+  ;; and caret positioning when reloading Lisp into such an image.
+  (if (or (%unicode-font-available-p) (every (lambda (ch) (< (char-code ch) 128)) text))
+      text
+      (substitute-if #\? (lambda (ch) (>= (char-code ch) 128)) text)))
+
+(defun %open-ft-checked (path px-size &optional fallbacks)
   (when path
     (let ((f (%ft-open path px-size)))
       (unless (sb-sys:sap= f (sb-sys:int-sap 0))
+        (dolist (fallback fallbacks)
+          (unless (equal (truename (uiop:parse-native-namestring path)) fallback)
+            (%ft-add-fallback f (uiop:native-namestring fallback))))
         f))))
 
 (defun load-font-library (&optional (path "build/libgenerix_font.so"))
@@ -144,7 +196,10 @@
 
 (defun ensure-fonts-loaded (&optional (lib-path "build/libgenerix_font.so"))
   (when (and (not *font-regular*) (load-font-library lib-path))
-    (let ((mono      (%find-font-path *candidate-mono-fonts*
+    (let ((fallbacks
+            ;; A running image may still have the original ASCII-only DSO.
+            (when (%unicode-font-available-p) (%installed-fallbacks)))
+          (mono      (%find-font-path *candidate-mono-fonts*
                                       '("Hack:style=Regular" "DejaVu Sans Mono:style=Regular"
                                         "monospace:style=Regular" "monospace")))
           (mono-bold (%find-font-path *candidate-mono-bold-fonts*
@@ -158,13 +213,13 @@
                                       '("DejaVu Sans:style=Bold" "Liberation Sans:style=Bold"
                                         "Noto Sans:style=Bold" "sans-serif:style=Bold"))))
       (when mono
-        (setf *font-regular*    (%open-ft-checked mono 13)
-              *font-large*      (%open-ft-checked mono 15)
-              *font-mono-small* (%open-ft-checked mono 11)))
-      (setf *font-mono-bold*  (or (%open-ft-checked mono-bold 13) *font-regular*)
-            *font-ui-regular* (or (%open-ft-checked ui 13) *font-regular*)
-            *font-ui-bold*    (or (%open-ft-checked ui-bold 13) *font-mono-bold* *font-regular*)
-            *font-ui-small*   (or (%open-ft-checked ui 11) *font-mono-small* *font-regular*))))
+        (setf *font-regular*    (%open-ft-checked mono 13 fallbacks)
+              *font-large*      (%open-ft-checked mono 15 fallbacks)
+              *font-mono-small* (%open-ft-checked mono 11 fallbacks)))
+      (setf *font-mono-bold*  (or (%open-ft-checked mono-bold 13 fallbacks) *font-regular*)
+            *font-ui-regular* (or (%open-ft-checked ui 13 fallbacks) *font-regular*)
+            *font-ui-bold*    (or (%open-ft-checked ui-bold 13 fallbacks) *font-mono-bold* *font-regular*)
+            *font-ui-small*   (or (%open-ft-checked ui 11 fallbacks) *font-mono-small* *font-regular*))))
   (not (null *font-regular*)))
 
 ;;; ---------------------------------------------------------------------------
@@ -495,7 +550,7 @@
 (defun measure-text (text &key (scale 1) font)
   (let ((f (%resolve-font scale font)))
     (if f
-        (%ft-measure f text)
+        (%ft-measure f (%font-text text))
         (* (length text) 8 scale))))
 
 (defun truncate-text (s max-chars)
@@ -539,14 +594,15 @@
   "Draw TEXT using crisp anti-aliased FreeType2 (BGRA fast path) or 8x8 bitmap fallback."
   (let ((f (%resolve-font scale font)))
     (if f
-        (multiple-value-bind (left top right bottom) (%clip-bounds canvas)
-          (cond ((and (zerop left) (zerop top) (= right (canvas-width canvas))
-                      (= bottom (canvas-height canvas)))
-                 (%ft-draw-bgra f (canvas-sap canvas) right bottom x y rgba text))
-                ((%clipped-font-available-p)
-                 (%ft-draw-clipped f (canvas-sap canvas) (canvas-width canvas)
-                                   (canvas-height canvas) x y rgba text left top right bottom))
-                (t (%legacy-clipped-text f canvas text x y rgba left top right bottom))))
+        (let ((text (%font-text text)))
+          (multiple-value-bind (left top right bottom) (%clip-bounds canvas)
+            (cond ((and (zerop left) (zerop top) (= right (canvas-width canvas))
+                        (= bottom (canvas-height canvas)))
+                   (%ft-draw-bgra f (canvas-sap canvas) right bottom x y rgba text))
+                  ((%clipped-font-available-p)
+                   (%ft-draw-clipped f (canvas-sap canvas) (canvas-width canvas)
+                                     (canvas-height canvas) x y rgba text left top right bottom))
+                  (t (%legacy-clipped-text f canvas text x y rgba left top right bottom)))))
         (let ((cx x)
               (step (* 8 scale)))
           (loop for ch across text do

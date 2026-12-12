@@ -40,6 +40,7 @@
    (hovered :initform nil :accessor ui-hovered-node)
    (origin-x :initform 0 :accessor root-origin-x)
    (origin-y :initform 0 :accessor root-origin-y)
+   (layout-theme :initform nil :accessor root-layout-theme)
    (layout-dirty :initform t :accessor root-layout-dirty-p)
    (layout-count :initform 0 :accessor ui-layout-count)
    (paint-count :initform 0 :accessor ui-paint-count)
@@ -69,7 +70,14 @@
   (let ((root (ui-root-of node)))
     (when root
       (when layout (setf (root-layout-dirty-p root) t))
-      (when (root-window root) (setf (native-window-dirty-p (root-window root)) t))))
+      (let ((win (root-window root)))
+        (when win
+          (if (root-layout-dirty-p root)
+              (setf (native-window-dirty-p win) t)
+              (generix.windows::invalidate-content-rect
+               win (max 0 (ui-x node)) (max 0 (ui-y node))
+               (min (ui-w root) (+ (ui-x node) (ui-w node)))
+               (min (ui-h root) (+ (ui-y node) (ui-h node)))))))))
   node)
 
 (defun repair-root (root)
@@ -122,9 +130,10 @@
 (defun ui-focus (root node)
   (when (and (or (null node) (and (ui-focusable-p node) (eligible-p node root)))
              (not (eq node (ui-focused-node root))))
+    (when (ui-focused-node root) (ui-invalidate (ui-focused-node root)))
     (setf (ui-focused-node root) node)
     (when (root-host root) (host-repair-input (root-host root) root))
-    (ui-invalidate root))
+    (when node (ui-invalidate node)))
   (ui-focused-node root))
 
 (defmacro invalidate-setters (class layout &rest names)
@@ -205,10 +214,12 @@
 (defvar *input-engine* nil)
 
 (defun ensure-layout (root w h)
-  (when (or (root-layout-dirty-p root) (/= w (ui-w root)) (/= h (ui-h root)))
+  (when (or (root-layout-dirty-p root) (not (eql (root-layout-theme root) (theme-generation)))
+            (/= w (ui-w root)) (/= h (ui-h root)))
     (setf (root-layout-dirty-p root) nil)
     (handler-case (progn (ui-measure root w h) (ui-layout root 0 0 w h))
       (error (c) (setf (root-layout-dirty-p root) t) (error c)))
+    (setf (root-layout-theme root) (theme-generation))
     (incf (ui-layout-count root))))
 
 (defmethod app-render ((app ui-window-app) pane)
@@ -250,8 +261,9 @@
 
 (defun set-hover (root target)
   (unless (eq target (ui-hovered-node root))
+    (when (ui-hovered-node root) (ui-invalidate (ui-hovered-node root)))
     (setf (ui-hovered-node root) target)
-    (ui-invalidate root)))
+    (when target (ui-invalidate target))))
 
 (defmethod app-pointer-motion ((app ui-window-app) win eng sx sy)
   (multiple-value-bind (x y) (window-point win sx sy)
