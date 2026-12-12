@@ -55,6 +55,7 @@
 #include <wlr/types/wlr_xcursor_manager.h>
 #include <wlr/types/wlr_xdg_activation_v1.h>
 #include <wlr/types/wlr_xdg_decoration_v1.h>
+#include <wlr/types/wlr_xdg_output_v1.h>
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/edges.h>
 #include <wlr/util/log.h>
@@ -178,6 +179,12 @@ struct hal_surface_slot {
     bool                     xw_associated;
     bool                     client_decorated;
     struct wl_listener       set_decorations;
+    bool                     xw_has_pos;
+    bool                     xw_has_size;
+    int16_t                  xw_x;
+    int16_t                  xw_y;
+    uint16_t                 xw_w;
+    uint16_t                 xw_h;
     uint32_t                 gen;
     hal_handle_t             handle;
     struct hal_ctx          *ctx;
@@ -571,10 +578,17 @@ static void apply_frame_packet(hal_ctx_t *ctx, bool force) {
                 int py = (int)op->y;
                 /* scene_xdg_surface_create already positions the surface relative
                  * to xdg_surface.geometry. The node origin is the window origin. */
-                if (slot->is_xwayland && slot->xsurface && slot->xsurface->width && slot->xsurface->height) {
-                    if (slot->xsurface->x != (int16_t)px || slot->xsurface->y != (int16_t)py) {
-                        wlr_xwayland_surface_configure(slot->xsurface, (int16_t)px, (int16_t)py,
-                                                       slot->xsurface->width, slot->xsurface->height);
+                if (slot->is_xwayland && slot->xsurface) {
+                    int16_t nx = (int16_t)px;
+                    int16_t ny = (int16_t)py;
+                    uint16_t nw = slot->xw_has_size ? slot->xw_w : slot->xsurface->width;
+                    uint16_t nh = slot->xw_has_size ? slot->xw_h : slot->xsurface->height;
+                    slot->xw_has_pos = true;
+                    slot->xw_x = nx;
+                    slot->xw_y = ny;
+                    if (!slot->xsurface->override_redirect && nw > 0 && nh > 0 &&
+                        (slot->xsurface->x != nx || slot->xsurface->y != ny)) {
+                        wlr_xwayland_surface_configure(slot->xsurface, nx, ny, nw, nh);
                     }
                 }
                 wlr_scene_node_set_position(&slot->scene_tree->node, px, py);
@@ -997,6 +1011,8 @@ static void on_surface_unmap(struct wl_listener *listener, void *data) {
     (void)data;
     struct hal_surface_slot *slot = wl_container_of(listener, slot, unmap);
     slot->mapped = false;
+    slot->xw_has_pos = false;
+    slot->xw_has_size = false;
     if (slot->scene_tree) {
         wlr_scene_node_set_enabled(&slot->scene_tree->node, false);
     }
@@ -1152,6 +1168,14 @@ static void on_new_xdg_toplevel(struct wl_listener *listener, void *data) {
 
     slot->in_use = true;
     slot->mapped = false;
+    slot->is_xwayland = false;
+    slot->xw_associated = false;
+    slot->xw_has_pos = false;
+    slot->xw_has_size = false;
+    slot->xw_x = 0;
+    slot->xw_y = 0;
+    slot->xw_w = 0;
+    slot->xw_h = 0;
     slot->gen++;
     slot->handle = make_handle(slot->gen, idx);
     slot->ctx = ctx;
@@ -1354,6 +1378,8 @@ static void on_xw_surface_unmap(struct wl_listener *listener, void *data) {
     (void)data;
     struct hal_surface_slot *slot = wl_container_of(listener, slot, unmap);
     slot->mapped = false;
+    slot->xw_has_pos = false;
+    slot->xw_has_size = false;
     if (slot->scene_tree) {
         wlr_scene_node_destroy(&slot->scene_tree->node);
         slot->scene_tree = NULL;
@@ -1390,8 +1416,21 @@ static void on_xw_dissociate(struct wl_listener *listener, void *data) {
 static void on_xw_request_configure(struct wl_listener *listener, void *data) {
     struct wlr_xwayland_surface_configure_event *ev = data;
     struct hal_surface_slot *slot = wl_container_of(listener, slot, xw_request_configure);
-    if (!slot->mapped || !ev->width || !ev->height) return;
-    wlr_xwayland_surface_configure(slot->xsurface, ev->x, ev->y, ev->width, ev->height);
+    if (!slot || !slot->xsurface || !ev->width || !ev->height) return;
+    if (slot->xsurface->override_redirect || !slot->mapped) {
+        wlr_xwayland_surface_configure(slot->xsurface, ev->x, ev->y, ev->width, ev->height);
+        return;
+    }
+    /* Keep managed XWayland windows at the compositor's authoritative position
+     * (and size once configured) so client ConfigureRequests cannot move the X11
+     * window past the root screen edge and clip XWayland pointer input. */
+    int16_t cx = slot->xw_has_pos ? slot->xw_x : 0;
+    int16_t cy = slot->xw_has_pos ? slot->xw_y : 0;
+    uint16_t cw = slot->xw_has_size ? slot->xw_w : ev->width;
+    uint16_t ch = slot->xw_has_size ? slot->xw_h : ev->height;
+    if (cw > 0 && ch > 0) {
+        wlr_xwayland_surface_configure(slot->xsurface, cx, cy, cw, ch);
+    }
 }
 
 static void on_xw_request_maximize(struct wl_listener *listener, void *data) {
@@ -1483,6 +1522,12 @@ static void on_xw_destroy(struct wl_listener *listener, void *data) {
     slot->in_use = false;
     slot->mapped = false;
     slot->is_xwayland = false;
+    slot->xw_has_pos = false;
+    slot->xw_has_size = false;
+    slot->xw_x = 0;
+    slot->xw_y = 0;
+    slot->xw_w = 0;
+    slot->xw_h = 0;
     slot->xsurface = NULL;
 }
 
@@ -1517,6 +1562,12 @@ static void on_xw_new_surface(struct wl_listener *listener, void *data) {
     slot->mapped = false;
     slot->is_xwayland = true;
     slot->xw_associated = false;
+    slot->xw_has_pos = false;
+    slot->xw_has_size = false;
+    slot->xw_x = 0;
+    slot->xw_y = 0;
+    slot->xw_w = 0;
+    slot->xw_h = 0;
     slot->gen++;
     slot->handle = make_handle(slot->gen, idx);
     slot->ctx = ctx;
@@ -1919,9 +1970,16 @@ static int on_ctrl_readable(int fd, uint32_t mask, void *data) {
                     (fullscreen || floating || maximized) ? 0u : (WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT));
                 wlr_xdg_toplevel_set_activated(slot->toplevel, activated);
             } else if (slot->is_xwayland && slot->xsurface && msg.a <= UINT16_MAX && msg.b <= UINT16_MAX) {
-                wlr_xwayland_surface_configure(slot->xsurface,
-                                               slot->xsurface->x, slot->xsurface->y,
-                                               (uint16_t)msg.a, (uint16_t)msg.b);
+                if (!slot->xsurface->override_redirect) {
+                    int16_t cx = slot->xw_has_pos ? slot->xw_x : 0;
+                    int16_t cy = slot->xw_has_pos ? slot->xw_y : 0;
+                    uint16_t cw = (uint16_t)msg.a;
+                    uint16_t ch = (uint16_t)msg.b;
+                    slot->xw_has_size = true;
+                    slot->xw_w = cw;
+                    slot->xw_h = ch;
+                    wlr_xwayland_surface_configure(slot->xsurface, cx, cy, cw, ch);
+                }
                 wlr_xwayland_surface_set_fullscreen(slot->xsurface, fullscreen);
                 wlr_xwayland_surface_set_maximized(slot->xsurface, maximized, maximized);
                 wlr_xwayland_surface_activate(slot->xsurface, activated);
@@ -2365,6 +2423,7 @@ static void *wlr_thread_main(void *arg) {
     wl_signal_add(&ctx->xdg_activation->events.request_activate, &ctx->xdg_activation_request);
 
     ctx->output_layout = wlr_output_layout_create(ctx->wl_display);
+    wlr_xdg_output_manager_v1_create(ctx->wl_display, ctx->output_layout);
     ctx->scene = wlr_scene_create();
     ctx->scene_layout = wlr_scene_attach_output_layout(ctx->scene, ctx->output_layout);
     ctx->layout_change.notify = on_layout_change;

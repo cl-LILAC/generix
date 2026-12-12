@@ -504,7 +504,7 @@ Specialize this generic on any custom class to extend the Object Inspector live.
 (define-setting :auto-float-dialogs boolean t
   "Automatically float transient Wayland child dialogs (file pickers, popups).")
 
-(define-setting :terminal-command string ""
+(define-setting :terminal-command string "alacritty"
   "External Wayland terminal emulator binary (empty = auto-detect from $TERMINAL or $PATH).")
 
 ;;; ---------------------------------------------------------------------------
@@ -583,3 +583,4 @@ Specialize this generic on any custom class to extend the Object Inspector live.
               (t
                (list term "-e" "/bin/sh" "-c" cmd-str))))
           (list term)))))
+
