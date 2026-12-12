@@ -8,7 +8,7 @@
 (defpackage #:generix.settings-test
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
         #:generix.tier1 #:generix.canvas #:generix.windows
-        #:generix.apps #:generix.settings #:generix.session))
+        #:generix.ui #:generix.apps #:generix.settings #:generix.session))
 
 (in-package #:generix.settings-test)
 
@@ -52,12 +52,6 @@ open(sys.argv[2], 'wb').write(png)"
       (ignore-errors (delete-file raw-path))
       (zerop (sb-ext:process-exit-code proc)))))
 
-(defun pump (session n &optional (dt 0.015))
-  (dotimes (i n)
-    (engine-tick (session-engine session))
-    (session-sync-workspace session)
-    (sleep dt)))
-
 (defun capture-png (session path)
   (session-sync-workspace session :force t)
   (dotimes (i 4)
@@ -68,205 +62,252 @@ open(sys.argv[2], 'wb').write(png)"
                             (engine-output-id (session-engine session)))
     (and rgba (save-rgba-as-png rgba w h path))))
 
-(defun send-key (session keysym &optional (mods 0))
-  (let ((b (session-backend session)))
-    (hal-inject-key b 0 keysym mods +hal-key-pressed+)
-    (hal-inject-key b 0 keysym mods +hal-key-released+)
-    (pump session 3 0.01)))
+(defvar *session*)
+(defvar *win*)
+(defvar *root*)
 
-(defun send-string (session str)
-  (loop for ch across str do
-    (send-key session (char-code ch) 0)))
+(defun pump (&optional (count 3) (timeout-ms 16))
+  (dotimes (i count) (session-step *session* :timeout-ms timeout-ms)))
 
-(defun click-box (session box)
-  (let ((b (session-backend session))
-        (cx (+ (presentation-box-x box) (truncate (presentation-box-w box) 2)))
-        (cy (+ (presentation-box-y box) (truncate (presentation-box-h box) 2))))
-    (hal-inject-pointer-motion b (float cx 1.0f0) (float cy 1.0f0))
-    (pump session 2 0.01)
-    (hal-inject-pointer-button b 272 1 0)
-    (pump session 2 0.01)
-    (hal-inject-pointer-button b 272 0 0)
-    (pump session 4 0.01)))
+(defun key (keysym &optional (mods 0))
+  (let ((backend (session-backend *session*)))
+    (hal-inject-key backend 0 keysym mods +hal-key-pressed+)
+    (hal-inject-key backend 0 keysym mods +hal-key-released+)
+    (pump)))
+
+(defun widget (predicate &optional (node *root*))
+  (or (and (funcall predicate node) node)
+      (when (typep node 'ui-container)
+        (loop for child in (ui-active-children node) thereis (widget predicate child)))))
+
+(defun named-widget (name &optional (parent *root*))
+  (or (widget (lambda (w) (equal name (ui-id w))) parent)
+      (error "Missing active Settings widget ~S" name)))
+
+(defun motion (node x y)
+  (let ((entry (window-entry *win*)))
+    (hal-inject-pointer-motion (session-backend *session*)
+      (float (+ x (ui-draw-x node *root*) (surface-entry-x entry)) 1f0)
+      (float (+ y (ui-draw-y node *root*) (surface-entry-y entry)) 1f0))
+    (pump)))
+
+(defun button (state)
+  (hal-inject-pointer-button (session-backend *session*) 272 state 0)
+  (pump))
+
+(defun click (node &key (x 5) (y 9))
+  (motion node x y)
+  (assert (eq node (ui-hit-test *root* (+ x (ui-x node)) (+ y (ui-y node)))) ()
+          "Clipped or obscured click target ~S" node)
+  (button 1) (button 0))
+
+(defun reveal (node)
+  (let ((scroll (loop for p = (ui-parent node) then (ui-parent p) while p
+                      when (typep p 'ui-scroll-view) return p)))
+    (incf (ui-scroll-y scroll) (- (ui-y node) (ui-y scroll) 32))
+    (pump))
+  node)
+
+(defun choose-option (id value)
+  (let ((group (reveal (named-widget id))))
+    (check-type group ui-radio-group)
+    (click group :y (+ 9 (* 22 (position value (generix.ui::radio-options group) :test #'equal))))))
+
+(defun keybinding-tests (app)
+  (let* ((tabs (widget (lambda (n) (typep n 'ui-tab-view))))
+         (field (named-widget :filter))
+         (scroll (named-widget :bindings))
+         (editor-map (widget (lambda (n) (eq (ui-object n) (find-keymap :editor-normal))))))
+    (check "New Settings window focuses the real filter input"
+           (and (typep field 'ui-text-input) (eq field (ui-focused-node *root*))))
+    (click editor-map)
+    (check "Keymap chooser presents the editor keymap and selects it"
+           (and (typep editor-map 'ui-presentation-chip) (eq :editor-normal (settings-app-keymap-name app))))
+    (let* ((map (find-keymap :editor-normal))
+           (count (hash-table-count (keymap-bindings map))))
+      (click (named-widget :unbind))
+      (check "Unbind edits only the selected keymap" (= (1- count) (hash-table-count (keymap-bindings map)))))
+    (setf (settings-app-keymap-name app) :global-wm)
+    (click field)
+    (loop for c across "float" do (key (char-code c)))
+    (check "Typing filters the retained binding rows"
+           (and (string= "float" (ui-value field)) (string= "float" (settings-app-filter app))
+                (< (length (ui-children (first (ui-children scroll))))
+                   (hash-table-count (keymap-bindings (find-keymap :global-wm))))))
+    (let* ((desc (find-command 'toggle-floating))
+           (chip (widget (lambda (w) (and (typep w 'ui-presentation-chip) (eq desc (ui-object w))))))
+           (rebind (named-widget :rebind (ui-parent chip))))
+      (click rebind)
+      (check "Rebind receives global chords before WM dispatch"
+             (and (app-capturing-chords-p app) (ui-visible-p (named-widget :capture-prompt))
+                  (search "TOGGLE-FLOATING" (ui-label-text (named-widget :capture-prompt)))
+                  (eq (fourth (settings-capture-target app)) (command-name desc))))
+      (key #xffeb #x40)
+      (check "Bare Super leaves capture armed" (settings-capturing-p app))
+      (key #xff1b)
+      (check "Escape cancels capture and keeps the binding"
+             (and (null (settings-capture-target app)) (not (app-capturing-chords-p app))
+                  (eq field (ui-focused-node *root*))))
+      (click rebind)
+      (key #x79 #x40)
+      (check "Captured Super+y binds the presented command"
+             (and (not (settings-capturing-p app)) (eq (lookup-key :global-wm #x40 #x79) 'toggle-floating)))
+      (key #x79 #x40)
+      (check "New chord floats the focused Settings window" (surface-entry-floating-p (window-entry *win*)))
+      (key #x79 #x40)
+      (check "New chord also retiles the window" (not (surface-entry-floating-p (window-entry *win*)))))
+    (key #xff1b)
+    (check "Escape clears the model and the same text input"
+           (and (eq field (named-widget :filter)) (equal "" (settings-app-filter app)) (equal "" (ui-value field))))
+    (motion scroll 32 12)
+    (window-handle-scroll *win* (session-engine *session*) 0f0 15f0 120)
+    (pump)
+    (check "One wlroots value120 notch scrolls 20 pixels" (= 20 (ui-scroll-y scroll)))
+    (click scroll :x (- (ui-w scroll) 7) :y (- (ui-h scroll) 21))
+    (check "Clicking the scrollbar arrow advances the viewport" (> (ui-scroll-y scroll) 20))
+    (click tabs :x (floor (* 3 (ui-w tabs)) 4))
+    (check "Pointer tab selection updates the public model"
+           (and (eq :settings (settings-app-tab app)) (= 1 (ui-selected-index tabs))
+                (typep (named-widget :settings) 'ui-scroll-view)))))
+
+(defun setting-tests (app)
+  (choose-option :active-theme :motif-broica)
+  (check "Theme radio changes the live Motif theme"
+         (eq :motif-broica (generix.theme:theme-name (generix.theme:active-theme))))
+  (let ((toggle (reveal (named-widget :auto-float-dialogs))))
+    (check-type toggle ui-toggle)
+    (click toggle)
+    (check "Boolean toggle writes NIL through the setting registry"
+           (and (null (setting-value :auto-float-dialogs)) (null (ui-value toggle)))))
+  (choose-option :xkb-options "Caps to Ctrl")
+  (check "XKB preset writes the actual option string" (equal "ctrl:nocaps" (setting-value :xkb-options)))
+  (choose-option :default-layout :tiled)
+  (check "Selecting the layout reconfigures Tier 1" (eq :tiled (engine-layout-mode (session-engine *session*))))
+  (let ((slider (reveal (named-widget :window-gap))))
+    (check-type slider ui-slider)
+    (motion slider 13 10) (button 1)
+    (let ((pressed-value (ui-value slider)))
+      (motion slider 50 10) (button 0)
+      (check "Dragging the same slider changes the registry and engine gap"
+             (and (eq slider (named-widget :window-gap))
+                  (< pressed-value (ui-value slider))
+                  (= (ui-value slider) (setting-value :window-gap)
+                     (engine-window-gap (session-engine *session*))))))
+    (let ((increment (widget (lambda (n) (equal "+4" (ui-label-text n))) (ui-parent slider)))
+          (old (ui-value slider)))
+      (click increment)
+      (check "Increment button retains the original four-pixel step" (= (+ old 4) (ui-value slider)))))
+  (choose-option :focus-policy :sloppy)
+  (let ((inspector (window-entry (session-inspector-win *session*))))
+    (hal-inject-pointer-motion (session-backend *session*)
+      (float (+ 40 (surface-entry-x inspector)) 1f0) (float (+ 40 (surface-entry-y inspector)) 1f0))
+    (pump)
+    (check "Sloppy focus moves to the Inspector on hover"
+           (= (surface-entry-id inspector) (engine-focused-surface-id (session-engine *session*)))))
+  (invoke-command 'focus-window (window-entry *win*))
+  (pump)
+  (let ((tabs (widget (lambda (n) (typep n 'ui-tab-view)))))
+    (setf (settings-app-tab app) :keybinds)
+    (pump)
+    (check "Listener tab accessor updates the retained tab and restores filter focus"
+           (and (zerop (ui-selected-index tabs)) (eq (named-widget :filter) (ui-focused-node *root*))))))
+
+(defun persistence-tests (app)
+  (let* ((path (settings-default-config-path)) (gap (setting-value :window-gap))
+         (forms (let ((*package* (find-package :generix.session))) (uiop:read-file-forms path)))
+         (binds (remove-if-not (lambda (form) (and (consp form) (eq 'bind-key (car form)))) forms)))
+    (check "UI autosave writes the global keymap delta to the default config"
+           (and (= 1 (length binds)) (equal (subseq (first binds) 1 4) '(:global-wm 64 121))
+                (find 'unbind-key forms :key (lambda (f) (when (consp f) (first f))))))
+    (let ((*auto-save-config-p* nil))
+      (setf (setting-value :window-gap) 0 (setting-value :xkb-options) "")
+      (unbind-key :global-wm #x40 #x79)
+      (bind-key :global-wm 0 #xffcf 'toggle-floating)
+      (check "Loading restores changes while preserving a binding introduced after export"
+             (and (load-user-config) (= gap (setting-value :window-gap))
+                  (equal "ctrl:nocaps" (setting-value :xkb-options))
+                  (eq 'toggle-floating (lookup-key :global-wm #x40 #x79))
+                  (eq 'toggle-floating (lookup-key :global-wm 0 #xffcf))))
+      (unbind-key :global-wm 0 #xffcf))
+    (setf (settings-app-filter app) "float")
+    (pump)
+    (let ((field (named-widget :filter)) (layouts (ui-layout-count *root*)))
+      (check "reload-generix succeeds with Settings open" (invoke-command 'reload-generix nil))
+      (pump)
+      (check "Reload preserves the Settings root, filter, and bindings and recomputes geometry"
+             (and (eq *root* (ui-app-root app)) (eq field (named-widget :filter))
+                  (string= "float" (ui-value field)) (> (ui-layout-count *root*) layouts)
+                  (eq 'toggle-floating (lookup-key :global-wm #x40 #x79)))))))
+
+(defun idle-tests ()
+  (generix.notifications:dismiss-notification :all)
+  (pump 80 0)
+  (let ((engine (session-engine *session*)))
+    (engine-tick engine)
+    (check "60 steady-state Tier 1 frames with Settings open allocate zero bytes"
+           (zerop (loop repeat 60 sum (engine-tick engine)))))
+  (let ((paints (ui-paint-count *root*)) (uploads (ui-upload-count *root*))
+        (layouts (ui-layout-count *root*)))
+    (sb-ext:gc :full t)
+    (let ((before (sb-ext:get-bytes-consed)))
+      (pump 4096 0)
+      (let ((bytes (- (sb-ext:get-bytes-consed) before)))
+        (check (format nil "4096 whole idle session steps with Settings open allocated ~D B" bytes)
+               (and (zerop bytes) (= layouts (ui-layout-count *root*))
+                    (= paints (ui-paint-count *root*)) (= uploads (ui-upload-count *root*))))))))
 
 (defun run-settings-tests ()
-  (format t "~%=== WM Settings & Keybinding Studio Suite ===~%")
-
-  ;; 1) Chord formatter & protocol checks
-  (check "format-key-chord renders human-readable Super+Shift+Space / Alt+x / Ctrl+c / Super+,"
-         (and (string= (format-key-chord #x41 #x20) "Super+Shift+Space")
-              (string= (format-key-chord #x08 #x78) "Alt+x")
-              (string= (format-key-chord #x04 #x63) "Ctrl+c")
-              (string= (format-key-chord #x40 #x2C) "Super+,")
-              (string= (format-key-chord 0 #xFF0D) "Return")))
-  (check "wm-settings-app is 100% APPLICATION-PROTOCOL compliant"
-         (protocol-compliance-report 'application-protocol 'wm-settings-app))
-  (check "wm-settings registered via DEFINE-APPLICATION"
-         (not (null (find-application 'wm-settings))))
-
-  (let* ((tmp-cfg "/tmp/generix-test-config.lisp")
-         (session (make-workspace-session :library "build/libhal_wlroots.so"
-                                          :nested-p nil :headless-p t
-                                          :width 1280 :height 720 :refresh-hz 60
-                                          :initial-layout :master-stack
-                                          :launch-inspector-p t))
-         (backend (session-backend session))
-         (engine (session-engine session))
-         (iwin (session-inspector-win session)))
-    (ignore-errors (delete-file tmp-cfg))
+  (check "Human-readable WM key chords"
+         (and (equal (format-key-chord #x41 #x20) "Super+Shift+Space")
+              (equal (format-key-chord #x08 #x78) "Alt+x")
+              (equal (format-key-chord #x04 #x63) "Ctrl+c")
+              (equal (format-key-chord #x40 #x2C) "Super+,")
+              (equal (format-key-chord 0 #xff0d) "Return")))
+  (check "Settings Studio is registered and implements application-protocol"
+         (and (find-application 'wm-settings)
+              (protocol-compliance-report 'application-protocol 'wm-settings-app)))
+  (let* ((*auto-save-config-p* t)
+         (*session* (make-workspace-session :nested-p nil :headless-p t :width 1280 :height 720
+                                            :launch-listener-p nil :launch-inspector-p t)))
     (unwind-protect
          (progn
-           ;; 2) Open WM Settings & Keybinding Studio via Super+, and promote to Master
-           (send-key session #x2C #x40) ;; Super+,
-           (let* ((swin (session-settings-win session))
-                  (sapp (and swin (native-window-app swin))))
-             (check "Super+, launched and focused WM Settings & Keybinding Studio"
-                    (and swin (typep sapp 'wm-settings-app)
-                         (= (engine-focused-surface-id engine)
-                            (surface-entry-id (window-entry swin)))))
-             (invoke-command 'promote-master (window-entry swin))
-             (pump session 4 0.01)
+           (key #x2c #x40)
+           (let* ((*win* (session-settings-win *session*)) (app (native-window-app *win*))
+                  (*root* (ui-app-root app)))
+             (check "Super+, opens and focuses Settings as a native toolkit app"
+                    (and (typep app 'wm-settings-app) (typep app 'ui-window-app)
+                         (= (engine-focused-surface-id (session-engine *session*))
+                            (surface-entry-id (window-entry *win*)))))
+             (invoke-command 'promote-master (window-entry *win*))
+             (pump)
+             (keybinding-tests app)
+             (setting-tests app)
+             (persistence-tests app)
+             (setf (settings-app-tab app) :settings)
+             (pump)
+             (let* ((descriptor (find-setting :window-gap))
+                    (chip (widget (lambda (node) (and (typep node 'ui-presentation-chip)
+                                                      (eq descriptor (ui-object node)))))))
+               (click (reveal chip))
+               (check "Setting chip inspects the live descriptor beside its controls"
+                      (eq descriptor (inspector-app-target
+                                      (native-window-app (session-inspector-win *session*))))))
+             (generix.notifications:dismiss-notification :all)
+             (check "Captured Settings from the headless wlroots output"
+                    (capture-png *session* "build/settings-ui-demo.png"))
+             (idle-tests)))
+      (destroy-desktop-session *session*))))
 
-             (check "captured Frame 1 (WM Settings Studio - [KEYBINDS] tab)"
-                    (capture-png session "build/settings-1-keybinds.png"))
-
-             ;; 3) Live filter for "float" & click [REBIND] -> interactive capture mode!
-             (send-string session "float")
-             (session-sync-workspace session :force t)
-             (let ((rebind-box (find "[REBIND:TOGGLE-FLOATING]" (native-window-hit-boxes swin)
-                                     :key #'presentation-box-label :test #'string=)))
-               (check "filtering 'float' exposed clickable [REBIND:TOGGLE-FLOATING] pill"
-                      (not (null rebind-box)))
-               (when rebind-box
-                 (click-box session rebind-box)
-                 (check "clicking [REBIND] entered press-to-rebind CAPTURE mode"
-                        (settings-capturing-p sapp))
-                 (check "captured Frame 2 (Live Press-to-Rebind Capture Banner)"
-                        (capture-png session "build/settings-2-rebind-capture.png"))
-
-                 ;; Bare modifier Super_L (#xFFEB) must be ignored while capturing!
-                 (send-key session #xFFEB #x40)
-                 (check "bare modifier press (Super_L) ignored during chord capture"
-                        (settings-capturing-p sapp))
-
-                 ;; Real chord Super+y (#x79, #x40) completes rebind immediately!
-                 (send-key session #x79 #x40)
-                 (check "pressing Super+y rebound TOGGLE-FLOATING live and exited capture"
-                        (and (not (settings-capturing-p sapp))
-                             (eq (lookup-key :global-wm #x40 #x79) 'toggle-floating)))
-
-                 ;; Test the newly rebound Super+y live on the focused Settings window!
-                 (send-key session #x79 #x40)
-                 (check "newly rebound Super+y immediately floated focused window live!"
-                        (surface-entry-floating-p (window-entry swin)))
-                 ;; Re-tile via Super+y again
-                 (send-key session #x79 #x40)
-                 (check "Super+y re-tiled window cleanly"
-                        (not (surface-entry-floating-p (window-entry swin))))))
-
-             ;; 3b) Interactive Motif scrollbar & wlroots value120 mousewheel scroll verification!
-             (setf (settings-app-filter sapp) ""
-                   (native-window-scroll-offset swin) 0
-                   (native-window-dirty-p swin) t)
-             (session-sync-workspace session :force t)
-             ;; Simulate wlroots 0.20 value120 wheel notch (+120) -> must scroll by 1 row, NOT +120!
-             (window-handle-scroll swin engine 0.0f0 15.0f0 120)
-             (session-sync-workspace session :force t)
-             (check "wlroots value120 wheel notch (+120) scrolled smoothly by 1 row (not +120)"
-                    (= (native-window-scroll-offset swin) 1))
-             ;; Click interactive scrollbar [SCROLL-DOWN] arrow button
-             (let ((sb-dn (find "[SCROLL-DOWN]" (native-window-hit-boxes swin)
-                                :key #'presentation-box-label :test #'string=)))
-               (check "Keybinds tab exposed clickable Motif scrollbar [SCROLL-DOWN] button"
-                      (not (null sb-dn)))
-               (when sb-dn (click-box session sb-dn))
-               (check "clicking scrollbar [SCROLL-DOWN] advanced scroll offset cleanly"
-                      (= (native-window-scroll-offset swin) 3)))
-             ;; Click interactive scrollbar [SCROLL-UP] arrow button
-             (let ((sb-up (find "[SCROLL-UP]" (native-window-hit-boxes swin)
-                                :key #'presentation-box-label :test #'string=)))
-               (when sb-up (click-box session sb-up))
-               (check "clicking scrollbar [SCROLL-UP] scrolled back cleanly"
-                      (= (native-window-scroll-offset swin) 1)))
-             (setf (native-window-scroll-offset swin) 0
-                   (native-window-dirty-p swin) t)
-             (session-sync-workspace session :force t)
-
-             ;; 4) Switch to [SETTINGS] tab & test live inline controls!
-             (let ((stab (find "[SETTINGS]" (native-window-hit-boxes swin)
-                               :key #'presentation-box-label :test #'string=)))
-               (check "exposed clickable [SETTINGS] tab pill" (not (null stab)))
-               (when stab (click-box session stab)))
-             (session-sync-workspace session :force t)
-             (check "captured Frame 3 (WM Settings Studio - [SETTINGS] live controls tab)"
-                    (capture-png session "build/settings-3-live-settings.png"))
-
-             ;; Scroll down until :window-gap's [+4] button is in view, then click it!
-             (let ((gap-inc nil))
-               (loop for off from 0 to 16
-                     until gap-inc do
-                       (setf (native-window-scroll-offset swin) off
-                             (native-window-dirty-p swin) t)
-                       (session-sync-workspace session :force t)
-                       (setf gap-inc (find "[+4]" (native-window-hit-boxes swin)
-                                           :key #'presentation-box-label :test #'string=)))
-               (when gap-inc (click-box session gap-inc))
-               (check "clicking [+4] updated :window-gap setting & live engine gap to 16px"
-                      (and (= (setting-value :window-gap) 16)
-                           (= (truncate (engine-window-gap engine)) 16))))
-             ;; Scroll back up so :focus-policy and :default-layout are in view
-             (setf (native-window-scroll-offset swin) 0
-                   (native-window-dirty-p swin) t)
-             (session-sync-workspace session :force t)
-
-             ;; Click [:SLOPPY] on :focus-policy -> verify pointer hover focuses Object Inspector!
-             (let ((sloppy-btn (find "[:SLOPPY]" (native-window-hit-boxes swin)
-                                     :key #'presentation-box-label :test #'string=)))
-               (when sloppy-btn (click-box session sloppy-btn))
-               (check "clicking [:SLOPPY] activated focus-follows-mouse policy"
-                      (eq (setting-value :focus-policy) :sloppy))
-               ;; Move mouse over Object Inspector without clicking
-               (let* ((ie (window-entry iwin))
-                      (ix (+ (surface-entry-x ie) 40))
-                      (iy (+ (surface-entry-y ie) 40)))
-                 (hal-inject-pointer-motion backend (float ix 1.0f0) (float iy 1.0f0))
-                 (pump session 4 0.01)
-                 (check "sloppy focus automatically focused Object Inspector on pointer hover"
-                        (= (engine-focused-surface-id engine) (surface-entry-id ie)))))
-
-             ;; Click [:TILED] on :default-layout -> verify layout hot-swaps live!
-             (let ((tiled-btn (find "[:TILED]" (native-window-hit-boxes swin)
-                                    :key #'presentation-box-label :test #'string=)))
-               (when tiled-btn (click-box session tiled-btn))
-               (check "clicking [:TILED] hot-swapped live Tier 1 layout to :TILED"
-                      (eq (engine-layout-mode engine) :tiled)))
-
-             ;; 5) Lisp-Native Config Export & Round-Trip Load!
-             (export-user-config tmp-cfg)
-             (check "export-user-config wrote clean Common Lisp config file"
-                    (probe-file tmp-cfg))
-             ;; Reset settings & unbind Super+y, then reload exported config!
-             (setf (setting-value :window-gap :by :default) 12
-                   (setting-value :focus-policy :by :default) :click-to-focus
-                   (setting-value :default-layout :by :default) :master-stack)
-             (unbind-key :global-wm #x40 #x79)
-             (check "load-user-config restored saved :window-gap=16, :sloppy, and Super+y rebind"
-                    (and (load-user-config tmp-cfg)
-                         (= (setting-value :window-gap) 16)
-                         (eq (setting-value :focus-policy) :sloppy)
-                         (eq (lookup-key :global-wm #x40 #x79) 'toggle-floating)))
-
-             ;; 6) 0-GC steady-state frames with Settings Studio open!
-             (engine-tick engine)
-             (let ((gc-total 0))
-               (dotimes (i 60) (incf gc-total (engine-tick engine)))
-               (format t "  [INFO] 60 frames with Settings Studio open: total GC bytes=~D~%" gc-total)
-               (check "ZERO GC-heap bytes across 60 steady-state frames with Settings Studio open"
-                      (= gc-total 0)))))
-      (ignore-errors (delete-file tmp-cfg))
-      (destroy-desktop-session session)))
-
-  (format t "~%=== Settings & Keybinding Studio Summary: ~D passed, ~D failed ===~%" *passed* *failed*)
-  (sb-ext:exit :code (if (zerop *failed*) 0 1)))
-
-(run-settings-tests)
+;; Exercise the actual default path, autosave and hot reload without reading
+;; the desktop user's config. mkdtemp also isolates concurrent test processes.
+(require :sb-posix)
+(let* ((home (uiop:getenv "HOME"))
+       (temporary (uiop:ensure-directory-pathname
+                   (sb-posix:mkdtemp (namestring (merge-pathnames "build/settings-home-XXXXXX"
+                                                                  (uiop:getcwd)))))))
+  (unwind-protect
+       (progn (setf (uiop:getenv "HOME") (namestring temporary)) (run-settings-tests))
+    (setf (uiop:getenv "HOME") home)
+    (uiop:delete-directory-tree temporary :validate t)))
+(format t "~&Settings Studio: ~D passed, ~D failed.~%" *passed* *failed*)
+(sb-ext:exit :code (if (zerop *failed*) 0 1))

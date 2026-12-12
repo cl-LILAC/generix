@@ -126,14 +126,25 @@ new default keybinds are never wiped out by a saved config file."
   "Return T for bare XKB modifier keysyms (Shift, Control, Caps, Alt, Super, Hyper)."
   (and (integerp ks) (>= ks #xFFE1) (<= ks #xFFEE)))
 
-(defclass wm-settings-app ()
+(defclass wm-settings-app (ui-window-app)
   ((tab            :initform :keybinds  :accessor settings-app-tab)         ;; :keybinds | :settings
    (keymap-name    :initform :global-wm :accessor settings-app-keymap-name)
    (filter         :initform ""         :accessor settings-app-filter)
    (capturing-p    :initform nil        :accessor settings-capturing-p)
    (capture-target :initform nil        :accessor settings-capture-target)  ;; (KM-NAME OLD-MODS OLD-KS CMD ARG)
    (status         :initform "Click [REBIND] to capture a new chord live, or switch to [SETTINGS]."
-                   :accessor settings-app-status))
+                   :accessor settings-app-status)
+   (tabs :initform nil :accessor studio-tabs)
+   (input :accessor studio-filter)
+   (capture-prompt :accessor studio-capture-prompt)
+   (keymap-bar :accessor studio-keymap-bar)
+   (key-scroll :accessor studio-key-scroll)
+   (settings-scroll :accessor studio-settings-scroll)
+   (status-label :accessor studio-status-label)
+   (keymap-snapshot :initform nil :accessor studio-keymaps)
+   (binding-snapshot :initform nil :accessor studio-bindings)
+   (binding-map :initform nil :accessor studio-binding-map)
+   (rows-dirty :initform t :accessor studio-rows-dirty-p))
   (:documentation "Interactive WM Settings & Keybinding Studio with press-to-rebind capture and Lisp config export."))
 
 (defmethod app-title ((app wm-settings-app))
@@ -141,10 +152,8 @@ new default keybinds are never wiped out by a saved config file."
       (format nil "Settings & Keybinds :: ~S" (settings-app-keymap-name app))
       "Settings & Keybinds :: Live Settings"))
 
-(defun %filtered-keymap-entries (app)
-  (let* ((km (find-keymap (settings-app-keymap-name app)))
-         (entries (%sorted-keymap-entries km))
-         (q (string-downcase (string-trim '(#\Space) (settings-app-filter app)))))
+(defun %filtered-keymap-entries (app entries)
+  (let ((q (string-downcase (string-trim '(#\Space) (settings-app-filter app)))))
     (if (zerop (length q))
         entries
         (remove-if-not
@@ -170,58 +179,6 @@ new default keybinds are never wiped out by a saved config file."
               (format nil "REBOUND ~A in ~S: ~A -> ~A (live & saved!)"
                       cmd km-name old-str new-str))))))
 
-;;; ---------------------------------------------------------------------------
-;;; 3. APPLICATION-PROTOCOL Methods (Render, Key, Click, Scroll)
-;;; ---------------------------------------------------------------------------
-
-(defmethod app-handle-click ((app wm-settings-app) win eng box)
-  (declare (ignore app win eng))
-  (when (presentation-box-object box)
-    (invoke-command 'inspect-anything (presentation-box-object box))))
-
-(defmethod app-handle-key ((app wm-settings-app) win eng kc ks mods st)
-  (declare (ignore eng kc))
-  (when (= st +hal-key-pressed+)
-    (cond
-      ;; 1) Live Press-to-Rebind Capture Mode!
-      ((settings-capturing-p app)
-       (cond
-         ((%modifier-keysym-p ks) t) ;; Ignore bare modifier presses while holding Super/Ctrl/Alt/Shift
-         ((= ks #xFF1B)              ;; Escape cancels capture
-          (setf (settings-capturing-p app) nil
-                (settings-capture-target app) nil
-                (settings-app-status app) "Rebind cancelled.")
-          t)
-         (t
-          (%complete-rebind-capture app mods ks)
-          t)))
-      ;; 2) Keyboard scrolling in both [KEYBINDS] and [SETTINGS] tabs
-      ((= ks #xFF52) (native-window-scroll-by win -1) t) ;; Up
-      ((= ks #xFF54) (native-window-scroll-by win 1) t)  ;; Down
-      ((= ks #xFF55) (native-window-scroll-by win -8) t) ;; PageUp
-      ((= ks #xFF56) (native-window-scroll-by win 8) t)  ;; PageDown
-      ;; 3) Filter input on [KEYBINDS] tab
-      ((eq (settings-app-tab app) :keybinds)
-       (let ((ctrl-p (logtest mods #x04)))
-         (cond
-           ((= ks #xFF1B)
-            (setf (settings-app-filter app) ""
-                  (native-window-scroll-offset win) 0)
-            t)
-           ((= ks #xFF08)
-            (let ((f (settings-app-filter app)))
-              (when (> (length f) 0)
-                (setf (settings-app-filter app) (subseq f 0 (1- (length f)))
-                      (native-window-scroll-offset win) 0)))
-            t)
-           ((and (>= ks #x20) (<= ks #x7E) (not ctrl-p))
-            (setf (settings-app-filter app)
-                  (concatenate 'string (settings-app-filter app) (string (code-char ks)))
-                  (native-window-scroll-offset win) 0)
-            t)
-           (t nil))))
-      (t nil))))
-
 (defun %ordered-keymaps ()
   (let* ((all (list-keymaps))
          (g (find :global-wm all :key #'keymap-name)))
@@ -237,268 +194,299 @@ new default keybinds are never wiped out by a saved config file."
        (concatenate 'string "ED:" (subseq s 7)))
       (t s))))
 
-(defun %render-keybinds-tab (app pane)
-  (let* ((c (pane-ctx-canvas pane))
-         (th (active-theme))
-         (cr (theme-chrome-ramp th))
-         (ar (theme-active-ramp th))
-         (cx0 (pane-ctx-content-x pane))
-         (cw (pane-ctx-content-w pane))
-         (cy-end (+ (pane-ctx-content-y pane) (pane-ctx-content-h pane)))
-         (cur-km (settings-app-keymap-name app)))
-    ;; Keymap selector pills (compact labels so all 8 keymaps fit on one row!)
-    (pane-pill-row
-     pane
-     (mapcar (lambda (km)
-               (let* ((kname (keymap-name km))
-                      (active-p (eq kname cur-km)))
-                 (list (%short-keymap-label kname) km 'presentation-object
-                       (if active-p #x7DCFFFFF #x344363FF)
-                       (lambda (hh e)
-                         (declare (ignore hh e))
-                         (setf (settings-app-keymap-name app) kname
-                               (native-window-scroll-offset (pane-ctx-window pane)) 0
-                               (settings-app-status app)
-                               (format nil "Viewing keymap ~S (~D bindings)"
-                                       kname (hash-table-count (keymap-bindings km))))))))
-             (%ordered-keymaps))
-     :font :mono-small)
+;;; Keep the exported model accessors usable from the Listener as well as from
+;;; widgets. The equality checks also break the two-way notification cycle.
+(defclass studio-tab-view (ui-tab-view)
+  ((app :initarg :app :reader studio-app)))
+(defclass studio-filter-input (ui-text-input)
+  ((app :initarg :app :reader studio-app)))
 
-    ;; Live capture banner OR live filter box
-    (if (settings-capturing-p app)
-        (destructuring-bind (km-name old-mods old-ks cmd arg) (settings-capture-target app)
-          (declare (ignore km-name arg))
-          (let ((y (pane-ctx-cursor-y pane)))
-            (canvas-fill-bevel-rect c (+ cx0 4) y (- cw 8) 28
-                                    (bevel-ramp-base ar) (bevel-ramp-hi ar) (bevel-ramp-lo ar)
-                                    :bevel 2)
-            (canvas-draw-text c
-                              (format nil "PRESS NEW KEY CHORD FOR ~A (was ~A) - Esc to cancel"
-                                      cmd (format-key-chord old-mods old-ks))
-                              (+ cx0 12) (+ y 6) (bevel-ramp-fg ar) :font :ui-bold)
-            (incf (pane-ctx-cursor-y pane) 34)))
-        (pane-input-box pane "Filter: " (settings-app-filter app) :focused-p t))
+(defmethod (setf ui-selected-index) :after (index (tabs studio-tab-view))
+  (let ((app (studio-app tabs)) (tab (if (zerop index) :keybinds :settings)))
+    (unless (eq tab (settings-app-tab app)) (setf (settings-app-tab app) tab))))
 
-    ;; Scrollable bindings table inside Motif chrome
-    (let* ((entries (%filtered-keymap-entries app))
-           (total (length entries))
-           (row-h 25)
-           (y-start (pane-ctx-cursor-y pane))
-           (limit (- cy-end 28))
-           (vis-cap (max 1 (truncate (max row-h (- limit y-start)) row-h)))
-           (max-off (max 0 (- total vis-cap)))
-           (off (max 0 (min max-off (native-window-scroll-offset (pane-ctx-window pane)))))
-           (visible (nthcdr off entries))
-           (sb-w 15)
-           (row-w (- cw sb-w 12))
-           (shown 0))
-      (if (null visible)
-          (pane-text-line pane "No matching bindings in this keymap.")
-          (dolist (pair visible)
-            (let ((y (pane-ctx-cursor-y pane)))
-              (when (>= y (- limit row-h)) (return))
-              (let* ((mods (caar pair))
-                     (ks (cdar pair))
-                     (cmd (cadr pair))
-                     (arg (cddr pair))
-                     (chord (format-key-chord mods ks))
-                     (cdesc (find-command cmd))
-                     (btn-u-w 60)
-                     (btn-r-w 64)
-                     (row-x (+ cx0 4))
-                     (btn-u-x (- (+ row-x row-w) btn-u-w 2))
-                     (btn-r-x (- btn-u-x btn-r-w 4))
-                     (chord-w (max 114 (+ (measure-text chord :font :mono-small) 12))))
-                ;; Recessed chord badge well
-                (canvas-fill-bevel-rect c row-x (+ y 1) chord-w 21
-                                        (theme-well-base th) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                                        :bevel 1 :sunken-p t)
-                (canvas-draw-text c chord (+ row-x 6) (+ y 4) (theme-syn-kw th) :font :mono-small)
-                ;; Command label (clickable to inspect command!)
-                (let* ((cx (+ row-x chord-w 8))
-                       (cmd-str (if arg
-                                    (format nil "~A ~S" (string-downcase (symbol-name cmd)) arg)
-                                    (string-downcase (symbol-name cmd))))
-                       (avail-w (max 40 (- btn-r-x cx 6)))
-                       (shown-s (truncate-text cmd-str (max 8 (truncate avail-w 7)))))
-                  (canvas-draw-text c shown-s cx (+ y 4) (bevel-ramp-fg cr) :font :mono-small)
-                  (when cdesc
-                    (pane-record-box pane cx y avail-w 22 cdesc 'desktop-command cmd-str)))
-                ;; [REBIND] Motif raised button
-                (canvas-fill-bevel-rect c btn-r-x (+ y 1) btn-r-w 21
-                                        (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                                        :bevel 2)
-                (canvas-draw-text c "REBIND" (+ btn-r-x 9) (+ y 5) (bevel-ramp-fg cr) :font :ui-small)
-                (pane-record-box pane btn-r-x (+ y 1) btn-r-w 21
-                                 pair 'presentation-object (format nil "[REBIND:~A]" cmd)
-                                 (lambda (hh e)
-                                   (declare (ignore hh e))
-                                   (setf (settings-capturing-p app) t
-                                         (settings-capture-target app)
-                                         (list cur-km mods ks cmd arg)
-                                         (settings-app-status app)
-                                         (format nil "Capturing new chord for ~A..." cmd))))
-                ;; [UNBIND] Motif raised button
-                (canvas-fill-bevel-rect c btn-u-x (+ y 1) btn-u-w 21
-                                        (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                                        :bevel 2)
-                (canvas-draw-text c "UNBIND" (+ btn-u-x 8) (+ y 5) (bevel-ramp-fg cr) :font :ui-small)
-                (pane-record-box pane btn-u-x (+ y 1) btn-u-w 21
-                                 pair 'presentation-object (format nil "[UNBIND:~A]" cmd)
-                                 (lambda (hh e)
-                                   (declare (ignore hh e))
-                                   (unbind-key cur-km mods ks)
-                                   (auto-save-user-config)
-                                   (setf (settings-app-status app)
-                                         (format nil "Unbound ~A (~A) from ~S (saved)" chord cmd cur-km))))
-                (incf shown)
-                (incf (pane-ctx-cursor-y pane) row-h)))))
-      (when (> total 0)
-        (pane-draw-scrollbar pane (- (+ cx0 cw) sb-w 4) y-start sb-w (max 36 (- limit y-start))
-                             total (max 1 shown) off)))))
+(defmethod (setf settings-app-tab) :after (tab (app wm-settings-app))
+  (when (studio-tabs app)
+    (let ((index (if (eq tab :keybinds) 0 1)))
+      (unless (= index (ui-selected-index (studio-tabs app)))
+        (setf (ui-selected-index (studio-tabs app)) index))
+      (if (zerop index)
+          (progn (setf (ui-scroll-y (studio-key-scroll app)) 0)
+                 (ui-focus (ui-app-root app) (studio-filter app)))
+          (setf (settings-capturing-p app) nil (settings-capture-target app) nil
+                (ui-scroll-y (studio-settings-scroll app)) 0)))))
 
-(defun %render-settings-tab (app pane)
-  (let* ((settings (sort (copy-list (list-settings)) #'string<
-                         :key (lambda (s) (symbol-name (setting-name s))))))
-    (pane-scroll-list
-     pane settings
-     (lambda (p s)
-       (let* ((sname (setting-name s))
-              (val (setting-value sname))
-              (vtype (setting-value-type s))
-              (def (setting-default-value s)))
-         (pane-text-line p (format nil "~S = ~S   (default ~S, by ~S)"
-                                   sname val def (setting-modified-by s))
-                         :font :ui-bold)
-         (pane-text-line p (setting-documentation s) :indent 8 :font :ui-small)
-         (let ((controls '()))
-           (cond
-             ;; Integer range: (INTEGER LO HI)
-             ((and (consp vtype) (eq (first vtype) 'integer))
-              (let* ((lo (or (second vtype) 0))
-                     (hi (or (third vtype) 1000))
-                     (step (if (> (- hi lo) 100) 20 4)))
-                (push (list (format nil "[-~D]" step) s 'presentation-object #x7DCFFFFF
-                            (lambda (hh e)
-                              (declare (ignore hh e))
-                              (let ((nv (max lo (- (setting-value sname) step))))
-                                (setf (setting-value sname :by :settings-ui) nv
-                                      (settings-app-status app) (format nil "~S -> ~S" sname nv)))))
-                      controls)
-                (push (list (format nil "[+~D]" step) s 'presentation-object #x7DCFFFFF
-                            (lambda (hh e)
-                              (declare (ignore hh e))
-                              (let ((nv (min hi (+ (setting-value sname) step))))
-                                (setf (setting-value sname :by :settings-ui) nv
-                                      (settings-app-status app) (format nil "~S -> ~S" sname nv)))))
-                      controls)))
-             ;; Enum: (MEMBER A B C)
-             ((and (consp vtype) (eq (first vtype) 'member))
-              (dolist (choice (cdr vtype))
-                (let ((ch choice)
-                      (active-p (eql choice val)))
-                  (push (list (format nil "[~S]" ch) s 'presentation-object
-                              (if active-p #x9ECE6AFF #x344363FF)
-                              (lambda (hh e)
-                                (declare (ignore hh e))
-                                (setf (setting-value sname :by :settings-ui) ch
-                                      (settings-app-status app) (format nil "~S -> ~S" sname ch))))
-                        controls))))
-             ;; Boolean
-             ((eq vtype 'boolean)
-              (dolist (choice '(t nil))
-                (let ((ch choice)
-                      (active-p (eq choice val)))
-                  (push (list (if ch "[ON (T)]" "[OFF (NIL)]") s 'presentation-object
-                              (if active-p #x9ECE6AFF #x344363FF)
-                              (lambda (hh e)
-                                (declare (ignore hh e))
-                                (setf (setting-value sname :by :settings-ui) ch
-                                      (settings-app-status app) (format nil "~S -> ~S" sname ch))))
-                        controls))))
-             ;; XKB Keyboard Options presets (live CapsLock -> L_Ctrl, Swap, Esc)
-             ((eq sname :xkb-options)
-              (dolist (spec '(("[Default]"        "")
-                              ("[Caps -> L_Ctrl]" "ctrl:nocaps")
-                              ("[Swap Caps/Ctrl]" "ctrl:swapcaps")
-                              ("[Caps -> Esc]"    "caps:escape")))
-                (destructuring-bind (lbl opt) spec
-                  (let ((o opt)
-                        (active-p (string= (or val "") opt)))
-                    (push (list lbl s 'presentation-object
-                                (if active-p #x9ECE6AFF #x344363FF)
-                                (lambda (hh e)
-                                  (declare (ignore hh e))
-                                  (setf (setting-value sname :by :settings-ui) o
-                                        (settings-app-status app)
-                                        (format nil "XKB options live -> ~S" o))))
-                          controls))))))
-           ;; Always offer [RESET] and [EDIT SOURCE]
-           (push (list "[RESET]" s 'presentation-object #xE0AF68FF
-                       (lambda (hh e)
-                         (declare (ignore hh e))
-                         (setf (setting-value sname :by :default) def
-                               (settings-app-status app) (format nil "Reset ~S -> ~S" sname def))))
-                 controls)
-           (push (list "[EDIT SOURCE]" s 'presentation-object #xBB9AF7FF
-                       (lambda (hh e)
-                         (declare (ignore hh e))
-                         (invoke-command 'edit-source s)))
-                 controls)
-           (pane-pill-row p (nreverse controls) :indent 8 :font :mono-small :wrap-p t))
-         (pane-divider p)))
-     :bottom-margin 32 :min-row-h 62)))
+(defmethod (setf ui-value) :after (text (input studio-filter-input))
+  (unless (string= text (settings-app-filter (studio-app input)))
+    (setf (settings-app-filter (studio-app input)) text)))
 
-(defmethod app-render ((app wm-settings-app) pane)
-  (let* ((c (pane-ctx-canvas pane))
-         (tab (settings-app-tab app)))
-    (pane-header pane (app-title app)
-                 :badge (if (settings-capturing-p app) "CAPTURE" (if (eq tab :keybinds) "KEYS" "CONF"))
-                 :accent-rgba (if (settings-capturing-p app) #xE0AF68FF #x7DCFFFFF))
+(defun invalidate-binding-rows (app)
+  (setf (studio-rows-dirty-p app) t)
+  (when (studio-tabs app)
+    (setf (ui-scroll-y (studio-key-scroll app)) 0)))
 
-    ;; Top tab strip + Lisp config export/edit buttons
-    (pane-pill-row
-     pane
-     (list (list "[KEYBINDS]" :keybinds 'presentation-object
-                 (if (eq tab :keybinds) #x7DCFFFFF #x344363FF)
-                 (lambda (hh e)
-                   (declare (ignore hh e))
-                   (setf (settings-app-tab app) :keybinds
-                         (native-window-scroll-offset (pane-ctx-window pane)) 0)))
-           (list "[SETTINGS]" :settings 'presentation-object
-                 (if (eq tab :settings) #x7DCFFFFF #x344363FF)
-                 (lambda (hh e)
-                   (declare (ignore hh e))
-                   (setf (settings-app-tab app) :settings
-                         (settings-capturing-p app) nil
-                         (native-window-scroll-offset (pane-ctx-window pane)) 0)))
-           (list "[EXPORT CONFIG]" :export 'presentation-object #x9ECE6AFF
-                 (lambda (hh e)
-                   (declare (ignore hh e))
-                   (let ((p (export-user-config)))
-                     (setf (settings-app-status app) (format nil "Exported Lisp config -> ~A" p)))))
-           (list "[EDIT CONFIG]" :edit-cfg 'presentation-object #xBB9AF7FF
-                 (lambda (hh e)
-                   (declare (ignore hh e))
-                   (let ((p (settings-default-config-path)))
-                     (unless (probe-file p) (export-user-config p))
-                     (invoke-command 'edit-source p))))))
-    (pane-divider pane)
+(defmethod (setf settings-app-filter) :after (text (app wm-settings-app))
+  (when (studio-tabs app)
+    (unless (string= text (ui-value (studio-filter app)))
+      (setf (ui-value (studio-filter app)) text)
+      ;; The public setter replaces the query; further typing appends to it.
+      (ui-handle-key (studio-filter app) 0 #xff57 0 +hal-key-pressed+)))
+  (invalidate-binding-rows app))
 
-    ;; Active tab body
-    (if (eq tab :keybinds)
-        (%render-keybinds-tab app pane)
-        (%render-settings-tab app pane))
+(defmethod (setf settings-app-keymap-name) :after (name (app wm-settings-app))
+  (declare (ignore name))
+  (setf (studio-keymaps app) nil)
+  (invalidate-binding-rows app))
 
-    ;; Bottom Motif status groove & bar
-    (let* ((cr (theme-chrome-ramp (active-theme)))
-           (cx0 (pane-ctx-content-x pane))
-           (cw (pane-ctx-content-w pane))
-           (fy (- (+ (pane-ctx-content-y pane) (pane-ctx-content-h pane)) 24)))
-      (canvas-draw-groove c (+ cx0 2) fy (- cw 4) :orientation :horizontal
-                          :hi-rgba (bevel-ramp-hi cr) :lo-rgba (bevel-ramp-lo cr))
-      (canvas-draw-text c (truncate-text (settings-app-status app) (max 20 (truncate (- cw 16) 7)))
-                        (+ cx0 6) (+ fy 5) (bevel-ramp-fg cr) :font :ui-small))))
+(defmethod (setf settings-app-status) :after (status (app wm-settings-app))
+  (when (studio-tabs app) (setf (ui-label-text (studio-status-label app)) status)))
+
+(defun sync-capture-prompt (app)
+  (let* ((prompt (studio-capture-prompt app)) (field-row (ui-parent (studio-filter app)))
+         (active (settings-capturing-p app)) (target (settings-capture-target app)))
+    (when active
+      (setf (ui-label-text prompt)
+            (if target
+                (destructuring-bind (map mods ks cmd arg) target
+                  (declare (ignore map arg))
+                  (format nil "New chord for ~A (was ~A).  Esc cancels." cmd (format-key-chord mods ks)))
+                "Press a new chord.  Esc cancels.")))
+    (setf (ui-visible-p field-row) (not active) (ui-visible-p prompt) active)))
+
+(defmethod (setf settings-capturing-p) :after (active (app wm-settings-app))
+  (declare (ignore active))
+  (when (studio-tabs app) (sync-capture-prompt app)))
+
+(defmethod (setf settings-capture-target) :after (target (app wm-settings-app))
+  (declare (ignore target))
+  (when (and (studio-tabs app) (settings-capturing-p app)) (sync-capture-prompt app)))
+
+(defun studio-button (label object action &key id)
+  (make-instance 'ui-button :label label :object object :id id
+                 :action (lambda (button) (declare (ignore button)) (funcall action))))
+
+(defun binding-row (app map-name pair)
+  (destructuring-bind ((mods . ks) cmd . arg) pair
+    (let ((chord (format-key-chord mods ks))
+          (desc (find-command cmd))
+          (label (format nil "~(~A~)~@[ ~S~]" cmd arg)))
+      (make-instance 'ui-hstack :padding 0 :gap 3 :children
+        (list (make-instance 'ui-label :label chord :min-w 120)
+              (studio-button "Rebind" pair
+                (lambda ()
+                  (setf (settings-capture-target app) (list map-name mods ks cmd arg)
+                        (settings-capturing-p app) t
+                        (settings-app-status app)
+                        (format nil "Press a new chord for ~A (~A), or Escape to cancel." cmd chord)))
+                :id :rebind)
+              (studio-button "Unbind" pair
+                (lambda ()
+                  (unbind-key map-name mods ks)
+                  (auto-save-user-config)
+                  (setf (settings-app-status app)
+                        (format nil "Unbound ~A (~A) from ~S" chord cmd map-name)))
+                :id :unbind)
+              (if desc (make-instance 'ui-presentation-chip :label label :object desc :weight 1)
+                  (make-instance 'ui-label :label label)))))))
+
+(defun refresh-bindings (app)
+  (let* ((name (settings-app-keymap-name app)) (km (find-keymap name))
+         (table (and km (keymap-bindings km))) (snapshot (studio-bindings app)))
+    ;; Compare the live map before sorting. A Listener rebind can change a
+    ;; command without changing the hash-table count.
+    (unless (and (eq km (studio-binding-map app))
+                 (= (length snapshot) (if table (hash-table-count table) 0))
+                 (every (lambda (pair) (equal (cdr pair) (gethash (car pair) table))) snapshot))
+      (setf (studio-binding-map app) km
+            (studio-bindings app) (%sorted-keymap-entries km)
+            (studio-rows-dirty-p app) t))
+    (when (studio-rows-dirty-p app)
+      (let ((matches (%filtered-keymap-entries app (studio-bindings app))))
+        (ui-rebuild-children (first (ui-children (studio-key-scroll app)))
+          (if matches (mapcar (lambda (pair) (binding-row app name pair)) matches)
+              (list (make-instance 'ui-label :label "No matching bindings in this keymap.")))))
+      (setf (studio-rows-dirty-p app) nil))))
+
+(defun keymap-chip (app km)
+  (let ((name (keymap-name km)))
+    (make-instance 'ui-presentation-chip :object km :label (%short-keymap-label name)
+      :latched (eq name (settings-app-keymap-name app))
+      :action (lambda (node)
+                (setf (settings-app-keymap-name app) name
+                      (settings-app-status app)
+                      (format nil "Viewing ~S (~D bindings)" name
+                              (hash-table-count (keymap-bindings (ui-object node)))))
+                (ui-focus (ui-app-root app) (studio-filter app))))))
+
+(defun refresh-keymaps (app)
+  (let ((maps (%ordered-keymaps)))
+    (unless (equal maps (studio-keymaps app))
+      (setf (studio-keymaps app) maps)
+      (ui-rebuild-children (studio-keymap-bar app)
+        (loop for group on maps by (lambda (tail) (nthcdr 4 tail))
+              collect (make-instance 'ui-hstack :padding 0 :gap 3 :children
+                        (loop for km in group repeat 4 collect (keymap-chip app km))))))))
+
+(defparameter *xkb-presets*
+  '(("Default" . "") ("Caps to Ctrl" . "ctrl:nocaps") ("Swap Caps/Ctrl" . "ctrl:swapcaps")
+    ("Caps to Esc" . "caps:escape")))
+
+(defun write-studio-setting (app name value &optional (by :settings-ui))
+  (setf (setting-value name :by by) value
+        (settings-app-status app) (format nil "~S = ~S" name value)))
+
+(defclass studio-setting-row (ui-vstack)
+  ((descriptor :initarg :descriptor :reader row-descriptor)
+   (schema :initarg :schema :reader row-schema)
+   (control :initform nil :accessor row-control)
+   (summary :accessor row-summary))
+  (:default-initargs :align :start :gap 1 :padding 2))
+
+(defclass studio-radio-group (ui-radio-group) ())
+
+(defmethod ui-measure ((group studio-radio-group) w h)
+  ;; Include the radio indicator and the button's text inset at the active font.
+  (multiple-value-bind (width height) (call-next-method)
+    (values (+ width (measure-text "<*> " :font :ui)) height)))
+
+(defun setting-controls (app row)
+  (let* ((desc (row-descriptor row)) (name (setting-name desc)) (type (setting-value-type desc))
+         (commit (lambda (node) (write-studio-setting app name (ui-value node)))))
+    (cond
+      ((and (consp type) (eq 'integer (first type))
+            (integerp (or (second type) 0)) (integerp (or (third type) 1000)))
+       (let* ((lo (or (second type) 0)) (hi (or (third type) 1000))
+              (step (if (> (- hi lo) 100) 20 4)))
+         (list (studio-button (format nil "-~D" step) desc
+                 (lambda () (write-studio-setting app name (max lo (- (setting-value name) step)))))
+               (setf (row-control row)
+                     (make-instance 'ui-slider :id name :object desc :min lo :max hi :min-w 150 :action commit))
+               (studio-button (format nil "+~D" step) desc
+                 (lambda () (write-studio-setting app name (min hi (+ (setting-value name) step))))))))
+      ((or (eq name :xkb-options) (and (consp type) (eq 'member (first type))))
+       (list (setf (row-control row)
+                   (if (eq name :xkb-options)
+                       (make-instance 'studio-radio-group :id name :object desc :options (mapcar #'car *xkb-presets*)
+                         :action (lambda (node)
+                                   (write-studio-setting app name
+                                     (cdr (assoc (ui-value node) *xkb-presets* :test #'equal)))))
+                       (make-instance 'studio-radio-group :id name :object desc :options (cdr type) :action commit)))))
+      ((eq type 'boolean)
+       (list (setf (row-control row)
+                   (make-instance 'ui-toggle :id name :object desc :label "Enabled" :action commit)))))))
+
+(defun make-setting-row (app desc)
+  (let* ((name (setting-name desc))
+         (row (make-instance 'studio-setting-row :descriptor desc
+                :schema (list (setting-value-type desc) (setting-documentation desc))))
+         (heading (make-instance 'ui-hstack :padding 0 :children
+                   (list (make-instance 'ui-presentation-chip :label (symbol-name name) :object desc)
+                         (setf (row-summary row) (make-instance 'ui-label)))))
+         (buttons (make-instance 'ui-hstack :padding 0 :align :start :children
+                    (append (setting-controls app row)
+                            (list (studio-button "Reset" desc
+                                    (lambda () (write-studio-setting app name (setting-default-value desc) :default)))
+                                  (studio-button "Edit source" desc (lambda () (invoke-command 'edit-source desc))))))))
+    (ui-rebuild-children row
+      (list heading (make-instance 'ui-label :label (setting-documentation desc)) buttons))
+    row))
+
+(defun refresh-settings (app)
+  (let* ((rows (first (ui-children (studio-settings-scroll app))))
+         (descs (sort (list-settings) #'string< :key (lambda (d) (symbol-name (setting-name d))))))
+    (unless (and (= (length descs) (length (ui-children rows)))
+                 (every (lambda (desc row)
+                          (and (eq desc (row-descriptor row))
+                               (equal (setting-value-type desc) (first (row-schema row)))
+                               (equal (setting-documentation desc) (second (row-schema row)))))
+                        descs (ui-children rows)))
+      (ui-rebuild-children rows (mapcar (lambda (desc) (make-setting-row app desc)) descs)))
+    (dolist (row (ui-children rows))
+      (let* ((desc (row-descriptor row)) (name (setting-name desc)) (value (setting-value name))
+             (summary (format nil "~S   (default ~S, by ~S)" value (setting-default-value desc)
+                              (setting-modified-by desc)))
+             (selection (if (eq name :xkb-options) (car (rassoc value *xkb-presets* :test #'equal)) value)))
+        (unless (equal summary (ui-label-text (row-summary row)))
+          (setf (ui-label-text (row-summary row)) summary))
+        (when (and (row-control row) (not (equal selection (ui-value (row-control row)))))
+          (setf (ui-value (row-control row)) selection))))))
+
+(defun studio-scroll (id)
+  (make-instance 'ui-scroll-view :id id :weight 1
+                 :children (list (make-instance 'ui-vstack :padding 1))))
+
+(defun ensure-studio-widgets (app)
+  ;; Lazy installation also upgrades existing instances after class redefinition.
+  (unless (studio-tabs app)
+    (let* ((filter (make-instance 'studio-filter-input :app app :id :filter :weight 1
+                                  :value (settings-app-filter app)))
+           (prompt (make-instance 'ui-label :id :capture-prompt :visible-p nil))
+           (bar (make-instance 'ui-vstack :padding 0 :gap 2))
+           (bindings (studio-scroll :bindings))
+           (settings (studio-scroll :settings))
+           (status (make-instance 'ui-label :label (settings-app-status app)))
+           (keys (make-instance 'ui-vstack :padding 0 :children
+                    (list bar (make-instance 'ui-hstack :padding 0 :children
+                                (list (make-instance 'ui-label :label "Filter") filter)) prompt bindings)))
+           (tabs (make-instance 'studio-tab-view :app app :weight 1 :titles '("Keybindings" "Settings")
+                                 :selected-index (if (eq (settings-app-tab app) :keybinds) 0 1)
+                                 :children (list keys settings)))
+           (toolbar (make-instance 'ui-hstack :padding 0 :children
+                      (list (studio-button "Export config" :export
+                              (lambda () (setf (settings-app-status app)
+                                         (format nil "Exported config to ~A" (export-user-config)))))
+                            (studio-button "Edit config" :edit-cfg
+                              (lambda () (let ((path (settings-default-config-path)))
+                                           (unless (probe-file path) (export-user-config path))
+                                           (invoke-command 'edit-source path))))
+                            status))))
+      (setf (studio-capture-prompt app) prompt (studio-filter app) filter
+            (studio-keymap-bar app) bar (studio-key-scroll app) bindings
+            (studio-settings-scroll app) settings (studio-status-label app) status (studio-tabs app) tabs)
+      (ui-rebuild-children (ui-app-root app)
+        (list (make-instance 'ui-vstack :children (list toolbar tabs))))
+      (sync-capture-prompt app)
+      (ui-handle-key filter 0 #xff57 0 +hal-key-pressed+)
+      (when (eq (settings-app-tab app) :keybinds) (ui-focus (ui-app-root app) filter)))))
+
+(defmethod app-render ((app wm-settings-app) context)
+  (ensure-studio-widgets app)
+  (if (eq (settings-app-tab app) :keybinds)
+      (progn (refresh-keymaps app) (refresh-bindings app))
+      (refresh-settings app))
+  (call-next-method))
+
+(defmethod app-handle-click ((app wm-settings-app) win engine box)
+  ;; Replace the legacy specialization in images upgraded in place.
+  (call-next-method))
+
+(defmethod app-handle-key ((app wm-settings-app) win engine kc ks mods state)
+  (ensure-studio-widgets app)
+  (let ((keys (eq (settings-app-tab app) :keybinds)))
+    (cond
+      ((settings-capturing-p app)
+       (when (= state +hal-key-pressed+)
+         (cond ((%modifier-keysym-p ks))
+               ((= ks #xff1b)
+                (setf (settings-capturing-p app) nil (settings-capture-target app) nil
+                      (settings-app-status app) "Rebind cancelled."))
+               (t (%complete-rebind-capture app mods ks)))
+         (unless (settings-capturing-p app)
+           (ui-focus (ui-app-root app) (studio-filter app))))
+       t)
+      ((and keys (= state +hal-key-pressed+) (= ks #xff1b))
+       (setf (settings-app-filter app) "")
+       (ui-focus (ui-app-root app) (studio-filter app)) t)
+      ((call-next-method))
+      ((and (= state +hal-key-pressed+) (member ks '(#xff52 #xff54 #xff55 #xff56)))
+       (let ((scroll (if keys (studio-key-scroll app) (studio-settings-scroll app))))
+         (if (member ks '(#xff55 #xff56))
+             (ui-handle-key scroll kc ks mods state)
+             (ui-handle-scroll scroll 0 (if (= ks #xff52) -24 24) 0))))
+      ((and keys (= state +hal-key-pressed+) (zerop (logand mods #x4c))
+            (or (= ks #xff08) (<= #x20 ks #x7e)))
+       (ui-focus (ui-app-root app) (studio-filter app))
+       (ui-handle-key (studio-filter app) kc ks mods state)))))
 
 (define-application wm-settings
     (:title "Settings & Keybinds" :default-activity :dev)
