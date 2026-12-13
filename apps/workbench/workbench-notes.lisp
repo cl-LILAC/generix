@@ -267,13 +267,54 @@ SilverBullet space lays them out. Symbolic links and hidden folders are skipped.
   (let ((buffer (entry-buffer entry)))
     (and buffer (/= (ed:buffer-revision buffer) (entry-synced entry)))))
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(register-note-source unregister-note-source list-note-sources)))
+
+(defstruct (note-source (:include extension)) list-fn open-fn)
+(defvar *note-sources* (make-hash-table))
+
+(defun list-note-sources ()
+  "External Notes roots, in the order displayed after the two built-in notebooks."
+  (sorted-extensions *note-sources*))
+
+(defun refresh-note-sources ()
+  (maphash (lambda (app live)
+             (declare (ignore live))
+             (when (notes-model app) (update-note-rows app)))
+           *live-workbenches*))
+
+(defun register-note-source (id &key label (order 50) list-fn open-fn)
+  "Add a collapsible Notes root. LIST-FN takes APP and returns (string-id title)
+pairs. OPEN-FN takes APP and the selected string ID. Call on the UI thread."
+  (check-type id keyword)
+  (when (member id '(:silverbullet :switchyard :artifact :local)) (error "Reserved Notes ID ~S" id))
+  (check-type order real)
+  (check-type label (or null string))
+  (let ((source (make-note-source :id id :label (or label (string-capitalize id)) :order order
+                                  :list-fn list-fn :open-fn open-fn :error-handler *extension-error-handler*)))
+    (setf (gethash id *note-sources*) source)
+    (refresh-note-sources)
+    source))
+(defun unregister-note-source (id)
+  (when (remhash id *note-sources*) (refresh-note-sources) t))
+
+(defun external-note-pages (app)
+  (loop for source in (list-note-sources) append
+        (handler-case
+            (loop for (id title) in (funcall (note-source-list-fn source) app)
+                  do (check-type id string) (check-type title string)
+                  collect (make-page :kind (extension-id source) :id id :title title))
+          (error (c) (extension-problem source app c) nil))))
+
 (defun note-tag (state page)
   (case (page-kind page)
     (:local (let* ((id (page-id page)) (slash (position #\/ id)))
               (if slash (subseq id 0 slash) "SilverBullet")))
     (:artifact "Artifact")
-    (t (let ((entry (find page (note-entries state) :key #'entry-page)))
-         (cond ((null entry) "Switchyard")
+    (t (let ((source (gethash (page-kind page) *note-sources*))
+             (entry (find page (note-entries state) :key #'entry-page)))
+         (cond (source (extension-label source))
+               ((null entry) "Switchyard")
                ((entry-sending entry) "syncing")
                ((entry-conflict-p entry) "conflict")
                ((entry-retry-ms entry) "queued")
@@ -281,7 +322,7 @@ SilverBullet space lays them out. Symbolic links and hidden folders are skipped.
                ((null (page-id page)) "draft")
                (t "Switchyard"))))))
 
-;;; The sidebar is a tree with two sections. "SilverBullet" holds the local
+;;; The sidebar starts with two built-in sections. "SilverBullet" holds the local
 ;;; pages under the folders of the notebook directory; "Switchyard Notes" holds
 ;;; the Switchyard notes and artifacts. A section or a folder is a branch row:
 ;;; a click folds or unfolds it. A page row shows its title, and on the right
@@ -312,7 +353,8 @@ SilverBullet space lays them out. Symbolic links and hidden folders are skipped.
   (let ((row (or (gethash key (branch-rows table))
                  (setf (gethash key (branch-rows table))
                        (make-instance 'note-branch-row :owner table :object key :key key :title title)))))
-    (setf (branch-count row) count
+    (setf (slot-value row 'title) title
+          (branch-count row) count
           (slot-value row 'generix.ui::depth) depth
           (ui-label-text row) (format nil "~A ~A" (if (branch-collapsed-p table key) "▸" "▾") title)
           (slot-value row 'generix.ui::cells) (list (ui-label-text row)))
@@ -328,7 +370,7 @@ SilverBullet space lays them out. Symbolic links and hidden folders are skipped.
             (loop for folder in (page-folders page)
                   for key = (format nil "~A/" folder) then (format nil "~A~A/" key folder)
                   collect key))
-      (list :switchyard)))
+      (list (if (gethash (page-kind page) *note-sources*) (page-kind page) :switchyard))))
 
 (defun arrange-note-rows (table)
   "Rebuild the rows on screen from the table's page rows: the two sections and
@@ -353,15 +395,21 @@ the folder tree, or the flat list of matches while a filter is typed."
                      (unless (branch-collapsed-p table key) (folder key (1+ depth) inside))))
                  (dolist (row rows)
                    (unless (nth (1- depth) (page-folders (ui-object row))) (place row depth)))))
-             (section (key rows fill)
-               (push (branch-row table key (cdr (assoc key *note-sections*)) 0 (length rows)) nodes)
+             (section (key rows fill &optional (title (cdr (assoc key *note-sections*))))
+               (push (branch-row table key title 0 (length rows)) nodes)
                (unless (branch-collapsed-p table key) (funcall fill rows))))
       (if flat
           (dolist (row pages) (place row 0))
-          (flet ((local-p (row) (eq :local (page-kind (ui-object row)))))
-            (let ((local (remove-if-not #'local-p pages)) (remote (remove-if #'local-p pages)))
-            (section :silverbullet local (lambda (rows) (folder "" 1 rows)))
-              (section :switchyard remote (lambda (rows) (dolist (row rows) (place row 1))))))))
+          (flet ((in-section (row) (page-kind (ui-object row)))
+                 (flat-rows (rows) (dolist (row rows) (place row 1))))
+            (section :silverbullet (remove-if-not (lambda (row) (eq :local (in-section row))) pages)
+                     (lambda (rows) (folder "" 1 rows)))
+            (section :switchyard (remove-if-not (lambda (row) (member (in-section row) '(:switchyard :artifact))) pages)
+                     #'flat-rows)
+            (dolist (source (list-note-sources))
+              (section (extension-id source)
+                       (remove-if-not (lambda (row) (eq (extension-id source) (in-section row))) pages)
+                       #'flat-rows (extension-label source))))))
     (ui-rebuild-children table (nreverse nodes))
     (ui-invalidate table :layout t)))
 
@@ -428,7 +476,7 @@ the folder tree, or the flat list of matches while a filter is typed."
          (unlisted (loop for entry in (note-entries state)
                          unless (member (entry-page entry) (remote-pages state)) collect (entry-page entry))))
     (setf (ui-rows (widget app :note-pages))
-          (loop for page in (append (local-pages state) unlisted (remote-pages state))
+          (loop for page in (append (local-pages state) unlisted (remote-pages state) (external-note-pages app))
                 when (or (fuzzy-note-p filter (page-title page)) (fuzzy-note-p filter (or (page-id page) "")))
                   collect (list page (page-title page))))))
 (defclass note-filter (ui-text-input) ((app :initarg :app :reader note-host)))
@@ -631,6 +679,11 @@ the folder tree, or the flat list of matches while a filter is typed."
   (when page
     (let ((state (notes-model app)))
       (dolist (entry (note-entries state)) (setf (entry-wanted-p entry) nil))
+      (let ((source (gethash (page-kind page) *note-sources*)))
+        (when source
+          (return-from visit-note
+            (handler-case (funcall (note-source-open-fn source) app (page-id page))
+              (error (c) (extension-problem source app c))))))
       (case (page-kind page)
         (:local
          (handler-case
