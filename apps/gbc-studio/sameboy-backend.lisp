@@ -471,7 +471,6 @@
     (:none +gx-gbc-pal-none+)
     (:bg   +gx-gbc-pal-bg+)
     (:obj  +gx-gbc-pal-obj+)
-    (:auto +gx-gbc-pal-auto+)
     (otherwise +gx-gbc-pal-auto+)))
 
 (defun %map-select->code (sel)
@@ -529,16 +528,23 @@
     (otherwise '("cgb_boot_fast.bin" "cgb_boot.bin"))))
 
 (defun %boot-rom-search-dirs ()
-  (remove nil
-          (list (and *default-boot-rom-dir*
-                     (uiop:ensure-directory-pathname *default-boot-rom-dir*))
-                #P"/home/swatson/Repos/SameBoy/build/bin/BootROMs/"
-                (merge-pathnames #P"Repos/SameBoy/build/bin/BootROMs/"
-                                 (user-homedir-pathname))
-                #P"build/bootroms/"
-                (ignore-errors
-                 (uiop:ensure-directory-pathname
-                  (asdf:system-relative-pathname :generix "build/bootroms/"))))))
+  (let ((env-boot (ignore-errors (sb-posix:getenv "GENERIX_GBC_BOOT_ROM_DIR")))
+        (env-sameboy (ignore-errors (sb-posix:getenv "SAMEBOY_DIR"))))
+    (remove nil
+            (list (and *default-boot-rom-dir*
+                       (uiop:ensure-directory-pathname *default-boot-rom-dir*))
+                  (and env-boot (plusp (length env-boot))
+                       (uiop:ensure-directory-pathname env-boot))
+                  (and env-sameboy (plusp (length env-sameboy))
+                       (merge-pathnames #P"build/bin/BootROMs/"
+                                        (uiop:ensure-directory-pathname env-sameboy)))
+                  #P"build/bootroms/"
+                  (ignore-errors
+                   (uiop:ensure-directory-pathname
+                    (asdf:system-relative-pathname :generix "build/bootroms/")))
+                  #P"/home/swatson/Repos/SameBoy/build/bin/BootROMs/"
+                  (merge-pathnames #P"Repos/SameBoy/build/bin/BootROMs/"
+                                   (user-homedir-pathname))))))
 
 (defun %discover-boot-rom-path (model)
   (let ((names (%boot-rom-filenames-for-model model)))

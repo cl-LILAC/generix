@@ -127,6 +127,22 @@
     :serial t
     :components ((:file "agentic")))))
 
+(asdf:defsystem "generix/gbc-studio"
+  :description "Native Game Boy Color emulator, debugger, VRAM/OAM inspector, and agent MCP studio over libsameboy"
+  :version "0.1.0"
+  :depends-on ("generix/core" "generix/agentic")
+  :components
+  ((:module "apps/gbc-studio"
+    :serial t
+    :components ((:file "package")
+                 (:file "protocol")
+                 (:file "symbols")
+                 (:file "disasm")
+                 (:file "sameboy-backend")
+                 (:file "studio-ui")
+                 (:file "agentic")
+                 (:file "mcp-server")))))
+
 (asdf:defsystem "generix"
   :description "Symbolics-inspired dynamic Common Lisp desktop environment"
   :version "0.1.0"
@@ -137,4 +153,5 @@
                "generix/switchyard"
                "generix/nyxt-bridge"
                "generix/displays"
-               "generix/agentic"))
+               "generix/agentic"
+               "generix/gbc-studio"))

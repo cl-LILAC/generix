@@ -45,12 +45,25 @@ into TMP-DIR if no prebuilt fixture exists."
               (error () nil)))))))
 
 (defun %boot-until-active (m &key (max-frames 240))
-  "Step frames until the test ROM finishes the boot ROM and increments WRAM $C000."
-  (loop repeat max-frames
-        do (gbc-step-frame m)
-        when (plusp (gbc-read-u8 m #xC000))
-          return t
-        finally (return nil)))
+  "Step frames until the CGB boot ROM finishes, MainLoop is running, and WRAM $C000
+reliably increments across consecutive frames (SameBoy randomizes CGB WRAM at power-on)."
+  (let ((prev nil)
+        (streak 0))
+    (loop repeat max-frames
+          do (gbc-step-frame m)
+             (let* ((cpu (gbc-snapshot-cpu m))
+                    (cur (gbc-read-u8 m #xC000)))
+               (if (and (cpu-cgb-mode-p cpu)
+                        (logbitp 7 (cpu-lcdc cpu))
+                        (>= (cpu-pc cpu) #x0040)
+                        prev
+                        (= cur (logand (1+ prev) #xFF)))
+                   (incf streak)
+                   (setf streak 0))
+               (setf prev cur))
+          when (>= streak 2)
+            return t
+          finally (return nil))))
 
 (defun %canvas-pixel-u32 (canvas x y)
   (let ((sap (generix.canvas::canvas-sap canvas))

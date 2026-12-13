@@ -18,14 +18,8 @@
 
 (require :asdf)
 (asdf:load-asd (truename "generix.asd"))
-(asdf:load-system "generix/core")
+(asdf:load-system "generix/gbc-studio")
 (load (merge-pathnames "test-helpers.lisp" *load-truename*))
-(unless (find-package :generix.gbc-studio)
-  (load "apps/gbc-studio/package.lisp"))
-(unless (fboundp (find-symbol "MAKE-MOCK-GBC-MACHINE" :generix.gbc-studio))
-  (load "apps/gbc-studio/protocol.lisp"))
-(unless (find-class (find-symbol "GBC-STUDIO-APP" :generix.gbc-studio) nil)
-  (load "apps/gbc-studio/studio-ui.lisp"))
 
 (defpackage #:generix.gbc-ui-tests
   (:use #:cl #:generix.ui #:generix.windows #:generix.protocol #:generix.session
@@ -42,9 +36,7 @@
 ;;; ---------------------------------------------------------------------------
 
 (defun pump (s &optional (n 4))
-  (dotimes (i n)
-    (declare (ignore i))
-    (session-step s :timeout-ms 8)))
+  (loop repeat n do (session-step s :timeout-ms 8)))
 
 (defun inject-motion (s x y)
   (let ((b (session-backend s)))
@@ -307,13 +299,9 @@
 
       ;; Save / Load Slot 0 via toolbar buttons
       (gbc:gbc-studio-reset app)
-      (dotimes (i 5)
-        (declare (ignore i))
-        (gbc:gbc-studio-step-frame app))
+      (loop repeat 5 do (gbc:gbc-studio-step-frame app))
       (click-id s win app :btn-save0)
-      (dotimes (i 4)
-        (declare (ignore i))
-        (gbc:gbc-studio-step-frame app))
+      (loop repeat 4 do (gbc:gbc-studio-step-frame app))
       (check "Machine advanced past saved slot frame"
              (= 9 (gbc:cpu-frame-count (gbc:gbc-snapshot-cpu m))))
       (click-id s win app :btn-load0)
@@ -329,8 +317,7 @@
         (gbc:gbc-studio-hit-test-screen app 82 66 :select t)
         (gbc::%studio-sync app :force t)
         (session-sync-workspace s :force t)
-        (dotimes (i 5)
-          (declare (ignore i))
+        (loop repeat 5 do
           (engine-tick (session-engine s))
           (sleep 0.02))
         (multiple-value-bind (path w h) (capture-session-png s "build/gbc-studio-demo.png")
@@ -346,12 +333,13 @@
           (let ((sym (find-symbol "*NEXT-CHECK*" quota-pkg)))
             (when (and sym (boundp sym))
               (setf (symbol-value sym) most-positive-fixnum)))))
-      (sb-ext:gc :full t)
       (pump s 12)
-      (dotimes (i 80)
-        (declare (ignore i))
-        (session-step s :timeout-ms 0))
+      (loop repeat 80 do (session-step s :timeout-ms 0))
       (dotimes (i 64) (gbc:gbc-studio-tick i))
+      (sb-ext:gc :full t)
+      (sb-impl::run-pending-finalizers)
+      (sb-ext:gc :full t)
+      (sleep 0.05)
       (let ((paints (ui-paint-count root))
             (layouts (ui-layout-count root))
             (tick-start (sb-ext:get-bytes-consed)))
@@ -359,11 +347,17 @@
         (let ((tick-bytes (- (sb-ext:get-bytes-consed) tick-start)))
           (check (format nil "4096 idle gbc-studio-tick calls allocated ~D B" tick-bytes)
                  (zerop tick-bytes)))
+        ;; Warm one more step after record-check output so any stream/GC state settles
+        (loop repeat 16 do (session-step s :timeout-ms 0))
         (let ((sess-start (sb-ext:get-bytes-consed)))
-          (dotimes (i 4096)
-            (declare (ignore i))
-            (session-step s :timeout-ms 0))
+          (loop repeat 4096 do (session-step s :timeout-ms 0))
           (let ((sess-bytes (- (sb-ext:get-bytes-consed) sess-start)))
+            (when (plusp sess-bytes)
+              (let ((c0 (sb-ext:get-bytes-consed)))
+                (session-step s :timeout-ms 0)
+                (format *error-output* "~&[diag] 1 step=~D B, pollers=~S~%"
+                        (- (sb-ext:get-bytes-consed) c0)
+                        (mapcar #'car generix.session::*session-step-pollers*))))
             (check (format nil "4096 idle session-step frames with GBC Studio open allocated ~D B" sess-bytes)
                    (zerop sess-bytes))))
         (check "Idle frames neither repaint nor re-lay out GBC Studio"

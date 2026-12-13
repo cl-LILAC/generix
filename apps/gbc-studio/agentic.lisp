@@ -313,7 +313,7 @@ Returns (VALUES PATH WIDTH HEIGHT PIXEL-HASH-U32)."
          (b (logior (ash b5 3) (ash b5 -2))))
     (format nil "#~2,'0X~2,'0X~2,'0X" r g b)))
 
-(defun %format-cpu-flags (cpu)
+(defun %agent-format-cpu-flags (cpu)
   (format nil "~C~C~C~C"
           (if (cpu-flag-z-p cpu) #\Z #\-)
           (if (cpu-flag-n-p cpu) #\N #\-)
@@ -465,7 +465,7 @@ when Track 2 is loaded, or a raw-byte fallback otherwise."
             "Registers" (format nil "AF=$~4,'0X BC=$~4,'0X DE=$~4,'0X HL=$~4,'0X SP=$~4,'0X"
                                 (cpu-af cpu) (cpu-bc cpu) (cpu-de cpu) (cpu-hl cpu) (cpu-sp cpu))
             "Flags" (format nil "~A  IME=~:[0~;1~]  HALT=~:[0~;1~]"
-                            (%format-cpu-flags cpu) (cpu-ime-p cpu) (cpu-halted-p cpu))
+                            (%agent-format-cpu-flags cpu) (cpu-ime-p cpu) (cpu-halted-p cpu))
             "Banks" (format nil "ROM0=~D ROM=~D VRAM=~D WRAM=~D SRAM=~D"
                             (cpu-rom0-bank cpu) (cpu-rom-bank cpu) (cpu-vram-bank cpu)
                             (cpu-wram-bank cpu) (cpu-sram-bank cpu))
@@ -512,7 +512,7 @@ when Track 2 is loaded, or a raw-byte fallback otherwise."
                    "PC" (format nil "$~4,'0X" (cpu-pc cpu))
                    "SP" (format nil "$~4,'0X" (cpu-sp cpu))
                    "AF" (format nil "$~4,'0X (A=$~2,'0X F=$~2,'0X [~A])"
-                                (cpu-af cpu) (cpu-a cpu) (cpu-f cpu) (%format-cpu-flags cpu))
+                                (cpu-af cpu) (cpu-a cpu) (cpu-f cpu) (%agent-format-cpu-flags cpu))
                    "BC / DE / HL" (format nil "BC=$~4,'0X  DE=$~4,'0X  HL=$~4,'0X"
                                           (cpu-bc cpu) (cpu-de cpu) (cpu-hl cpu))
                    "Control" (format nil "IME=~:[0~;1~] HALT=~:[0~;1~] ~A~:[~; 2x~]"

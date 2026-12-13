@@ -30,7 +30,7 @@
    ;; Execution & input
    #:gbc-step-instruction #:gbc-step-frame #:gbc-step-frames
    #:gbc-step-scanline #:gbc-run-until-break
-   #:gbc-key-mask #:(setf gbc-key-mask) #:gbc-set-button
+   #:gbc-key-mask #:gbc-set-button
 
    ;; CPU, Memory, Graphics inspection
    #:gbc-cpu-state #:make-gbc-cpu-state

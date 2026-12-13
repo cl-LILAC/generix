@@ -31,9 +31,18 @@ CXX         ?= g++
 SIDE2_CXXFLAGS := -std=c++20 -O1 -fPIC -pthread -fvisibility=hidden -I$(SIDE2_DIR)
 SIDE2_AVAILABLE := $(shell test -f $(SIDE2_DIR)/shared/protocol.cpp && command -v $(CXX) >/dev/null 2>&1 && echo yes)
 
-.PHONY: all mock wlroots font pty side2 side2-mock test-side2 check-wlroots-deps check-font-deps build-container bazzite-build bazzite-rebuild-image bazzite-run-nested bazzite-run-standalone test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
+# Optional Game Boy Color emulator shim (libsameboy).
+# Hosts without a built SameBoy checkout skip it cleanly; Generix GBC Studio
+# still loads with its headless mock backend.
+SAMEBOY_DIR ?= $(HOME)/Repos/SameBoy
+GBC_SO      := $(BUILD_DIR)/libgenerix_gbc.so
+GBC_TEST_ROM := $(BUILD_DIR)/test_rom.gbc
+GBC_TEST_SYM := $(BUILD_DIR)/test_rom.sym
+GBC_AVAILABLE := $(shell test -f $(SAMEBOY_DIR)/Core/gb.h && test -f $(SAMEBOY_DIR)/build/lib/libsameboy.so && echo yes)
 
-all: mock wlroots font pty side2
+.PHONY: all mock wlroots font pty side2 side2-mock gbc gbc-test-rom test-side2 test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-studio check-wlroots-deps check-font-deps build-container bazzite-build bazzite-rebuild-image bazzite-run-nested bazzite-run-standalone test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
+
+all: mock wlroots font pty side2 gbc
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -119,6 +128,32 @@ else
 side2 side2-mock:
 	@echo "side2 client skipped: no side2 checkout at SIDE2_DIR=$(SIDE2_DIR) or no $(CXX). Generix runs without it."
 endif
+
+ifeq ($(GBC_AVAILABLE),yes)
+gbc: $(GBC_SO)
+
+$(GBC_SO): c/gbc_sameboy_shim.h c/gbc_sameboy_shim.c $(SAMEBOY_DIR)/build/lib/libsameboy.so | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -I$(SAMEBOY_DIR)/Core $(LDFLAGS) -o $@.tmp c/gbc_sameboy_shim.c \
+		-L$(SAMEBOY_DIR)/build/lib -Wl,-rpath,$(SAMEBOY_DIR)/build/lib -lsameboy -lm && mv -f $@.tmp $@
+	@if [ -d "$(SAMEBOY_DIR)/build/bin/BootROMs" ]; then \
+		mkdir -p $(BUILD_DIR)/bootroms && cp -f "$(SAMEBOY_DIR)"/build/bin/BootROMs/*.bin $(BUILD_DIR)/bootroms/ 2>/dev/null || true; \
+	fi
+else
+gbc:
+	@echo "gbc shim skipped: no built SameBoy at SAMEBOY_DIR=$(SAMEBOY_DIR) (need Core/gb.h + build/lib/libsameboy.so)."
+endif
+
+gbc-test-rom: $(GBC_TEST_ROM)
+
+$(GBC_TEST_ROM): tests/gbc-fixtures/test_rom.asm | $(BUILD_DIR)
+	@if command -v rgbasm >/dev/null 2>&1 && command -v rgblink >/dev/null 2>&1 && command -v rgbfix >/dev/null 2>&1; then \
+		rgbasm -o $(BUILD_DIR)/test_rom.o tests/gbc-fixtures/test_rom.asm && \
+		rgblink -n $(GBC_TEST_SYM) -o $@.tmp $(BUILD_DIR)/test_rom.o && \
+		rgbfix -v -p 0xFF -C $@.tmp && \
+		mv -f $@.tmp $@; \
+	else \
+		echo "gbc-test-rom skipped: rgbds (rgbasm/rgblink/rgbfix) not installed."; \
+	fi
 
 TEST_HOME := $(CURDIR)/$(BUILD_DIR)/test-home
 TEST_PREP := mkdir -p $(TEST_HOME) && rm -rf $(TEST_HOME)/.config $(TEST_HOME)/.local
@@ -261,7 +296,22 @@ test-wave-g4a: mock font
 test-wave-g4b: wlroots font
 	$(TEST_SBCL) --load tests/test-wave-g4b.lisp
 
-test-all: test-plugins test-wave-g1a test-wave-g1b test-wave-g2 test-wave-g3 test-wave-g4a test-wave-g4b test-fb-backend test-activities-rules test-desktop-tools test-wave-a-wm test-wave-b-apps test-extensible-bar test-wave-c1 test-wave-f1 test-wave-f2 test-nyxt-bridge test-displays test-multimon test-agentic test-switchyard-cli-stub test-workbench-core test-workbench test-ui-toolkit test-side2 test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-dogfood-a test-dogfood-b-protocols test-dogfood-b-desktop test-dogfood-c-qol test-dogfood-fixes
+test-gbc-shim: gbc gbc-test-rom
+	$(TEST_SBCL) --load tests/test-gbc-shim.lisp
+
+test-gbc-symbols:
+	$(TEST_SBCL) --load tests/test-gbc-symbols.lisp
+
+test-gbc-ui: mock font
+	$(TEST_SBCL) --load tests/test-gbc-ui.lisp
+	$(TEST_PREP) && GENERIX_GBC_CAPTURE=1 $(TEST_ENV) sbcl --noinform --non-interactive --load tests/test-gbc-ui.lisp
+
+test-gbc-agent:
+	$(TEST_SBCL) --load tests/test-gbc-agent.lisp
+
+test-gbc-studio: test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent
+
+test-all: test-gbc-studio test-plugins test-wave-g1a test-wave-g1b test-wave-g2 test-wave-g3 test-wave-g4a test-wave-g4b test-fb-backend test-activities-rules test-desktop-tools test-wave-a-wm test-wave-b-apps test-extensible-bar test-wave-c1 test-wave-f1 test-wave-f2 test-nyxt-bridge test-displays test-multimon test-agentic test-switchyard-cli-stub test-workbench-core test-workbench test-ui-toolkit test-side2 test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-dogfood-a test-dogfood-b-protocols test-dogfood-b-desktop test-dogfood-c-qol test-dogfood-fixes
 
 run-nested: wlroots font pty
 	sbcl --noinform --disable-debugger --load scripts/run-nested.lisp
