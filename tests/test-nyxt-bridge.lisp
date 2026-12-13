@@ -1,4 +1,4 @@
-;;;; Standalone. Run under agent-heavy with HOME=/tmp/generix-test-nyxt.
+;;;; Standalone. Run under agent-heavy with a private HOME.
 (require :asdf)
 (asdf:load-asd (truename "generix.asd"))
 (asdf:load-system :generix)
@@ -17,7 +17,8 @@
   (format t "~&[PASS] ~A~%" label))
 
 ;; Only names for the source reader. No browser dependency or client-side EVAL.
-(dolist (spec '(("NYXT") ("NYXT/MODE/BOOKMARK") ("NFILES" "CONTENT") ("PS" "CHAIN")
+(dolist (spec '(("NYXT") ("NYXT/MODE/BOOKMARK") ("NYXT/MODE/EMACS" "EMACS-MODE")
+                ("NFILES" "CONTENT") ("PS" "CHAIN")
                 ("THEME" "THEME") ("IOLIB" "WITH-OPEN-SOCKET")))
   (unless (find-package (first spec))
     (let ((package (make-package (first spec) :use nil)))
@@ -77,7 +78,7 @@
   (assert (not (n:nyxt-busy-p))))
 
 (defun wire-tests ()
-  (let ((n:*nyxt-socket-path* "/tmp/generix-test-nyxt/missing.sock"))
+  (let ((n:*nyxt-socket-path* (merge-pathnames "missing.sock" (user-homedir-pathname))))
     (n:refresh-nyxt) (settle)
     (check "Absent Nyxt stays offline" (not (n:nyxt-connected-p))))
   (let* ((gate (sb-thread:make-semaphore))
@@ -98,6 +99,31 @@
                      (make-string (1+ n::+reply-limit+) :initial-element #\a)))
     (check "Untrusted or oversized reply rejected"
            (handler-case (progn (n::parse-reply bad) nil) (error () t)))))
+
+(defun read-config (option)
+  ;; Read every top-level form as data. No Nyxt macro expansion or execution.
+  (let ((text (invoke-command 'n:nyxt-generate-generix-config option)))
+    (with-standard-io-syntax
+      (let ((*read-eval* nil) (*package* (find-package :generix.nyxt-tests)))
+        (with-input-from-string (stream text)
+          (loop for form = (read stream nil :eof) until (eq form :eof) collect form))))))
+
+(defun config-tests ()
+  (destructuring-bind (package modes browser) (read-config :no-theme)
+    (check "Offline config keeps existing modes and opts into the private Nyxt socket"
+           (and (eq (first package) 'in-package) (string= (second package) "NYXT-USER")
+                (equal modes '(define-configuration (buffer web-buffer prompt-buffer)
+                               ((default-modes (adjoin 'nyxt/mode/emacs:emacs-mode %slot-value%)))))
+                (equal browser '(define-configuration browser ((remote-execution-p t))))
+                (not (n:nyxt-busy-p)))))
+  (dolist (name '(:motif-crimson :genera-beos :amiga-wb3))
+    (let* ((generix.theme:*active-theme* (generix.theme:find-theme name))
+           (constructor (third (read-source (n:nyxt-theme-form name)))))
+      (destructuring-bind (package modes browser) (read-config nil)
+        (declare (ignore package modes))
+        (check (format nil "Startup config matches every live ~A color" name)
+               (equal browser `(define-configuration browser
+                                 ((remote-execution-p t) (theme ,constructor)))))))))
 
 (defun socket-test ()
   ;; Reproduce Nyxt's EOF-delimited request and connect back on the private
@@ -249,6 +275,13 @@ pathlib.Path('build/nyxt-bridge-demo.png').write_bytes(png)"
            (and (typep app 'n:nyxt-bridge-app) (plusp (ui-paint-count root))
                 (= 8 (length (ui-rows buffers))) (eq (n:active-nyxt-buffer) (ui-value buffers))))
     (capture s)
+    (let ((calls *calls*))
+      (click s window (find-widget root :copy-config))
+      (check "Copy config publishes the snippet locally without a Nyxt request"
+             (and (equal (backend-clipboard-get (session-backend s))
+                         (n:nyxt-generate-generix-config nil))
+                  (search "Config copied" (ui-label-text (n::desk-message app)))
+                  (eq calls *calls*) (not (n:nyxt-busy-p)))))
     (idle-test s root)
     (click s window (find-widget root :sync)) (settle s)
     (check "Desk sync uses the active palette"
@@ -285,6 +318,7 @@ pathlib.Path('build/nyxt-bridge-demo.png').write_bytes(png)"
 
 (ensure-directories-exist "build/")
 (wire-tests)
+(config-tests)
 (socket-test)
 (let ((n:*nyxt-endpoint* "fixture") (n:*nyxt-transport* #'mock-transport))
   (model-tests)

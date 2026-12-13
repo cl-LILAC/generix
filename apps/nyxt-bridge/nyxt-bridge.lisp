@@ -16,7 +16,7 @@
            #:nyxt-buffers #:nyxt-bookmarks #:nyxt-history #:active-nyxt-buffer
            #:nyxt-palette-candidates #:on-generix-theme-switched #:nyxt-theme-form
            #:nyxt-bridge-app #:open-nyxt-bridge #:nyxt-open-url #:nyxt-focus-buffer
-           #:nyxt-sync-theme #:nyxt-splice-buffer-to-workbench))
+           #:nyxt-sync-theme #:nyxt-splice-buffer-to-workbench #:nyxt-generate-generix-config))
 
 (in-package #:generix.nyxt-bridge)
 
@@ -365,15 +365,35 @@ strings (id title url mode excerpt). A splice returns (\"splice\" row).")
         :action-color (theme-syn-kw theme) :highlight-color (theme-search-border theme)
         :success-color (theme-ok-fg theme) :warning-color (theme-warn-fg theme)))
 
+(defun theme-constructor (theme indent)
+  ;; The config initializes a browser slot before there is a live *browser*.
+  (with-output-to-string (out)
+    (write-string "(make-instance 'theme:theme" out)
+    (loop for (key rgba) on (theme-colors theme) by #'cddr
+          do (format out "~%~A:~(~A~) ~S" indent key (css-color rgba)))
+    (write-char #\) out)))
+
 (defun nyxt-theme-form (&optional name)
   "Return readable Nyxt source without needing Nyxt packages in Generix."
   (let ((theme (if name (find-theme name) (active-theme))))
     (when theme
-      (with-output-to-string (out)
-        (write-string "(setf (nyxt::theme nyxt::*browser*) (make-instance 'theme:theme" out)
-        (loop for (key rgba) on (theme-colors theme) by #'cddr
-              do (format out "~%  :~(~A~) ~S" key (css-color rgba)))
-        (write-string "))" out)))))
+      (format nil "(setf (nyxt::theme nyxt::*browser*) ~A)" (theme-constructor theme "  ")))))
+
+(define-command nyxt-generate-generix-config ((option presentation-object)) ()
+  "Return Nyxt config.lisp text without touching disk or contacting Nyxt.
+NIL includes the active Generix colors. Pass :NO-THEME to keep Nyxt's theme."
+  (with-output-to-string (out)
+    (write-string "(in-package #:nyxt-user)
+
+(define-configuration (buffer web-buffer prompt-buffer)
+  ((default-modes (adjoin 'nyxt/mode/emacs:emacs-mode %slot-value%))))
+
+;; Only enable this on a private socket. Clients can execute Lisp as you.
+(define-configuration browser
+  ((remote-execution-p t)" out)
+    (unless (eq option :no-theme)
+      (format out "~%   (theme ~A)" (theme-constructor (active-theme) "            ")))
+    (write-line "))" out)))
 
 (defun literal (text)
   (with-standard-io-syntax (let ((*print-readably* nil)) (write-to-string text))))
@@ -552,6 +572,16 @@ strings (id title url mode excerpt). A splice returns (\"splice\" row).")
     (update-selection app)
     (ui-invalidate (ui-app-root app))))
 
+(defun copy-config (app)
+  (let* ((session session:*active-session*)
+         (text (nyxt-generate-generix-config nil))
+         (result (when session
+                   (generix.hal:backend-clipboard-set (session:session-backend session) text))))
+    (setf (ui-label-text (desk-message app))
+          (if (or (equal result text) (eql result (length text)))
+              "Config copied. Review remote execution before pasting into Nyxt."
+              "Could not copy Nyxt config."))))
+
 (defmethod initialize-instance :after ((app nyxt-bridge-app) &key)
   (labels ((button (id label action &optional primary)
              (make-instance 'ui-button :id id :label label :primary primary
@@ -584,7 +614,8 @@ strings (id title url mode excerpt). A splice returns (\"splice\" row).")
                         filter (button :refresh "Refresh" #'refresh-nyxt)))
                 (make-instance 'desk-split :weight 1 :children (list tabs preview))
                 (make-instance 'ui-hstack :padding 0 :gap 6 :children
-                  (list focus open sync splice))
+                  (list focus open sync splice
+                        (button :copy-config "Copy config" (lambda () (copy-config app)))))
                 (desk-message app))))
       (push app *desks*)
       (refresh-nyxt)
