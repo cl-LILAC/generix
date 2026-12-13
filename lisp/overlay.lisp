@@ -465,7 +465,7 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
                                                     "T" "NIL")
                                                 (truncate (engine-window-gap engine)))
                                  ix (+ by 50) #x7DCFFFFF :scale 1)
-               (let* ((next-mode (if (eq (engine-layout-mode engine) :tiled) :master-stack :tiled))
+               (let* ((next-mode (if (eq (engine-layout-mode engine) :bsp) :tabbed :bsp))
                       (btn-lbl (format nil "[LAYOUT -> ~A]" next-mode))
                       (bw (+ (measure-text btn-lbl :scale 1) 16))
                       (hl (equal hovered-label btn-lbl)))

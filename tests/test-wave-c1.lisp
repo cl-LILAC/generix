@@ -80,6 +80,8 @@
       (click s x y) (click s x y 273) (click s 5 180 273)
       (check "Ordinary chip click, widget and backdrop right-click leave Inspector closed"
              (null (session-inspector-win s)))
+      ;; Backdrop right-click now opens the Desktop Context Menu; dismiss it before testing Super+?
+      (key s #xff1b 0)
       (key s #x3f #x41)
       (check "Super+? arms Inspection Mode" *inspection-mode-p*)
       (key s #xff1b 0)
@@ -124,8 +126,11 @@
 
 (defun check-launcher (s)
   (key s #x20 #x40)
+  (check "Super+Space opened Meta-Run" (not (null (generix.session::meta-run-window))))
+  (key s #xff1b 0)
+  (invoke-command 'open-launcher nil) (pump s)
   (let* ((win (generix.session::session-launcher-win s)) (app (native-window-app win)))
-    (check "Super+Space opened the Run Launcher" (typep app 'generix.palette:run-launcher-app))
+    (check "open-launcher opened the Run Launcher" (typep app 'generix.palette:run-launcher-app))
     (let ((items (generix.palette::%launcher-all-items app)))
       (check "Launcher includes every registered native application"
              (every (lambda (ad) (find ad items :key #'generix.palette:palette-item-object)) (list-applications)))

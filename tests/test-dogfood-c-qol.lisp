@@ -103,15 +103,20 @@
              (let* ((buf (editor-current-buffer eapp))
                     (long-line (concatenate 'string "(defparameter *long* \""
                                             (make-string 100 :initial-element #\a) "\")")))
-               (setf (aref (buffer-lines buf) 0) long-line
-                     (buffer-cursor-line buf) 0
-                     (buffer-cursor-col buf) (1- (length long-line))
-                     (buffer-modified-p buf) t)
-               (native-window-sync ewin eng :force t)
-               (format t "  [INFO] Long-line cursor col=~D -> scroll-col=~D~%"
-                       (buffer-cursor-col buf) (buffer-scroll-col buf))
-               (check "horizontal scroll panned automatically for 130-char line"
-                      (> (buffer-scroll-col buf) 0))
+               (let ((prev-wrap (setting-value :editor-line-wrap)))
+                 (unwind-protect
+                      (progn
+                        (setf (setting-value :editor-line-wrap) nil)
+                        (setf (aref (buffer-lines buf) 0) long-line
+                              (buffer-cursor-line buf) 0
+                              (buffer-cursor-col buf) (1- (length long-line))
+                              (buffer-modified-p buf) t)
+                        (native-window-sync ewin eng :force t)
+                        (format t "  [INFO] Long-line cursor col=~D -> scroll-col=~D~%"
+                                (buffer-cursor-col buf) (buffer-scroll-col buf))
+                        (check "horizontal scroll panned automatically for 130-char line"
+                               (> (buffer-scroll-col buf) 0)))
+                   (setf (setting-value :editor-line-wrap) prev-wrap)))
 
                ;; 2c) Ctrl+S saves buffer immediately to disk
                (send-key session #x73 #x04)

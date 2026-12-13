@@ -318,7 +318,10 @@
     (setf (brightness-percent widget) n (brightness-text widget) (if n (format nil "☀ ~D%" n) "☀ --")) t))
 (defmethod bar-widget-poll ((w brightness-widget) now ctx)
   (declare (ignore ctx))
-  (when (>= now (brightness-deadline w))
+  (when (and (>= now (brightness-deadline w))
+             (or generix.settings:*auto-save-config-p*
+                 (not (equal (ignore-errors (symbol-value (find-symbol "*BRIGHTNESS-SYSFS-ROOT*" :generix.brightness)))
+                             #p"/sys/class/backlight/"))))
     (setf (brightness-deadline w) (+ now 2000))
     (update-brightness w (and (brightness-call "BRIGHTNESS-AVAILABLE-P")
                               (brightness-call "BRIGHTNESS-GET-PERCENT")))))
@@ -427,7 +430,9 @@ Process CPU is interval usage, where one saturated core is 100%. The first obser
       (setf (host-pending w) nil)
       (when (and (eq (car reply) :ok) (not (equal (second reply) (snapshot w))))
         (setf (snapshot w) (second reply)) (format-host w) (setf changed t)))
-    (when (and (not (host-pending w)) (>= now (host-deadline w)))
+    (when (and (not (host-pending w)) (>= now (host-deadline w))
+               (or generix.settings:*auto-save-config-p*
+                   (not (eq *host-activity-sampler* #'sample-host-activity))))
       (let ((sampler *host-activity-sampler*))
         (setf (host-deadline w) (+ now 2000) (host-pending w) t)
         (generix.async:submit-async-job (lambda () (let ((*host-history* (history w))) (funcall sampler)))

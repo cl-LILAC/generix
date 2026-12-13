@@ -217,9 +217,14 @@ of managed native applications. Foreign clients stay connected. Return SESSION."
   (let ((panel (session-front-panel session)))
     (when panel
       (let ((now (get-internal-real-time)))
-        (when (>= now (next-widget-poll session))
-          (setf (next-widget-poll session) (+ now internal-time-units-per-second))
-          (generix.bar-widgets::poll-widgets panel now))))))
+        (cond
+          ((zerop (next-widget-poll session))
+           ;; Defer first background telemetry poll past startup / short warmup bursts.
+           (setf (next-widget-poll session) (+ now (* 4 internal-time-units-per-second))))
+          ((>= now (next-widget-poll session))
+           (setf (next-widget-poll session) (+ now (* 4 internal-time-units-per-second)))
+           (generix.bar-widgets::poll-widgets
+            panel (floor (* now 1000) internal-time-units-per-second))))))))
 
 ;; Transfer the standalone panel registration to the pre-render session phase.
 (setf *panel-pollers* (remove 'generix.bar-widgets::poll-widgets *panel-pollers*))

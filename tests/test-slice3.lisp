@@ -176,9 +176,9 @@ open(sys.argv[2], 'wb').write(png)"
                              (= (engine-focused-surface-id engine)
                                 (surface-entry-id target-win))))
 
-                 ;; Click the [LAYOUT -> MASTER-STACK] button inside the Object Inspector!
-                 (let ((layout-box (hud-find-box-for-object hud :master-stack)))
-                   (check "Object Inspector exposed clickable [LAYOUT -> MASTER-STACK] pill"
+                 ;; Click the [LAYOUT -> TABBED] button inside the Object Inspector!
+                 (let ((layout-box (hud-find-box-for-object hud :tabbed)))
+                   (check "Object Inspector exposed clickable [LAYOUT -> TABBED] pill"
                           (not (null layout-box)))
                    (let ((lx (+ (presentation-box-x layout-box) (truncate (presentation-box-w layout-box) 2)))
                          (ly (+ (presentation-box-y layout-box) (truncate (presentation-box-h layout-box) 2))))
@@ -187,19 +187,19 @@ open(sys.argv[2], 'wb').write(png)"
                      (hal-inject-pointer-button backend 272 1)
                      (pump-session session 3 0.02)
                      (hal-inject-pointer-button backend 272 0)
-                     ;; Give Alacritty time to re-render at new Master-Stack geometry
+                     ;; Give Alacritty time to re-render at new Tabbed geometry
                      (pump-session session 25 0.02)))
 
-                 (check "live layout hot-swapped to :MASTER-STACK"
-                        (eq (engine-layout-mode engine) :master-stack))
+                 (check "live layout hot-swapped to :TABBED"
+                        (eq (engine-layout-mode engine) :tabbed))
                  ;; Flush any prior Tier 2 TLAB residual from HUD render, then verify 0 GC bytes on 60 frames!
                  (engine-tick engine)
                  (let ((gc-total 0))
                    (dotimes (i 60) (incf gc-total (engine-tick engine)))
-                   (format t "  [INFO] 60 Master-Stack wlroots frames: total GC bytes=~D~%" gc-total)
-                   (check "ZERO GC-heap bytes across 60 steady-state Master-Stack frames"
+                   (format t "  [INFO] 60 Tabbed wlroots frames: total GC bytes=~D~%" gc-total)
+                   (check "ZERO GC-heap bytes across 60 steady-state Tabbed frames"
                           (= gc-total 0)))
-                 (check "captured Frame 2 (Object Inspector + Master-Stack) PNG"
+                 (check "captured Frame 2 (Object Inspector + Tabbed) PNG"
                         (capture-png session "build/slice3-2-inspect-master.png"))
 
                  ;; --- STATE 3: Inject broken live layout -> Circuit Breaker + Fault Recovery Inspector ---
@@ -209,10 +209,10 @@ open(sys.argv[2], 'wb').write(png)"
                                         (error "Live-edit bug: division by zero in custom layout")))
                  (pump-session session 8 0.02)
                  (let ((hook (engine-layout-hook engine)))
-                   (check "circuit breaker tripped & rolled back to master-stack without crashing"
+                   (check "circuit breaker tripped & rolled back to tabbed without crashing"
                           (and (guarded-hook-tripped-p hook)
                                (= (guarded-hook-fault-count hook) 1)
-                               (eq (guarded-hook-active-fn hook) 'master-stack-layout)))
+                               (eq (guarded-hook-active-fn hook) 'tabbed-layout)))
                    (check "zero arena leaks after live wlroots mid-arena hook crash"
                           (null (sb-vm:c-find-heap->arena (engine-arena engine))))
                    (check "captured Frame 3 (Fault Recovery Inspector) PNG"

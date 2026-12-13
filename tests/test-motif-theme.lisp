@@ -246,11 +246,16 @@ open(sys.argv[2], 'wb').write(png)"
   ;; Config save/load and reload-generix must exercise the default config path.
   (let ((previous (uiop:getenv "HOME"))
         (generix.switchyard-app::*next-poll* most-positive-fixnum)
+        (prev-widget-poll (generix.session::next-widget-poll session))
         (directory (uiop:ensure-directory-pathname
                     (sb-posix:mkdtemp (namestring (merge-pathnames "build/theme-home-XXXXXX" (uiop:getcwd)))))))
     (unwind-protect
-         (progn (setf (uiop:getenv "HOME") (namestring directory)) (family-workspace-tests session))
-      (setf (uiop:getenv "HOME") previous)
+         (progn
+           (setf (generix.session::next-widget-poll session) most-positive-fixnum
+                 (uiop:getenv "HOME") (namestring directory))
+           (family-workspace-tests session))
+      (setf (generix.session::next-widget-poll session) prev-widget-poll
+            (uiop:getenv "HOME") previous)
       (uiop:delete-directory-tree directory :validate t))))
 
 (defun run-motif-theme-tests ()

@@ -149,23 +149,25 @@
                (engine-toggle-floating eng (surface-entry-id e))
                (pump session 2 0.01))
 
-             ;; 4d) Command Palette exposes !app filter for installed XDG .desktop apps
+             ;; 4d) Super+p opens Meta-Run and '!' filters to apps/executables (incl. XDG .desktop apps)
              (hal-inject-key backend 0 #x70 #x40 +hal-key-pressed+)
              (hal-inject-key backend 0 #x70 #x40 +hal-key-released+)
              (pump session 3 0.015)
-             (let* ((pwin (session-palette-win session))
+             (let* ((pwin (or (generix.session::meta-run-window)
+                              (session-palette-win session)))
                     (papp (and pwin (native-window-app pwin))))
-               (check "Super+p opened Command Palette" (not (null papp)))
+               (check "Super+p opened Meta-Run" (not (null papp)))
                (when papp
-                 ;; Type '!' to filter strictly to installed .desktop apps
+                 ;; Type '!' to filter strictly to apps/executables
                  (hal-inject-key backend 0 (char-code #\!) 0 +hal-key-pressed+)
                  (hal-inject-key backend 0 (char-code #\!) 0 +hal-key-released+)
                  (pump session 2 0.01)
-                 (check "'!' prefix filters Command Palette to XDG .desktop apps"
-                        (and (> (length (palette-results papp)) 0)
-                             (every (lambda (it) (eq (palette-item-kind it) :desk))
-                                    (palette-results papp))))
-                 ;; Close palette
+                 (check "'!' prefix filters Meta-Run to apps & XDG .desktop launchers"
+                        (let ((res (generix.palette::chooser-results papp)))
+                          (and (> (length res) 0)
+                               (some (lambda (it) (eq (palette-item-kind it) :desk))
+                                     res))))
+                 ;; Close launcher
                  (hal-inject-key backend 0 #xFF1B 0 +hal-key-pressed+)
                  (hal-inject-key backend 0 #xFF1B 0 +hal-key-released+)
                  (pump session 2 0.01)))

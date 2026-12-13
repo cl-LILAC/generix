@@ -433,8 +433,7 @@ what it names, so that the word \"buffer\" does not match every buffer equally."
 
 (defun %nyxt-items ()
   "Nyxt tabs and bookmarks, from the bridge's cache alone.
-The bridge is asked only while it reports a live connection, and its refresh
-deadline is held in the future for the call, so listing candidates never opens a
+The bridge is asked only while it reports a live connection, and never opens a
 socket, schedules a request or starts a browser. The Browser Desk keeps the cache
 fresh. Returns NIL when generix/nyxt-bridge is not loaded or not connected."
   (let* ((pkg (find-package :generix.nyxt-bridge))
@@ -442,11 +441,12 @@ fresh. Returns NIL when generix/nyxt-bridge is not loaded or not connected."
          (candidates (and pkg (find-symbol "NYXT-PALETTE-CANDIDATES" pkg)))
          (deadline (and pkg (find-symbol "*NEXT-PALETTE-REFRESH*" pkg))))
     (when (and connected-p candidates (fboundp connected-p) (fboundp candidates)
-               deadline (boundp deadline)
                (ignore-errors (funcall connected-p)))
       (let ((items (ignore-errors
-                    (progv (list deadline) (list most-positive-fixnum)
-                      (funcall candidates)))))
+                    (if (and deadline (boundp deadline))
+                        (progv (list deadline) (list most-positive-fixnum)
+                          (funcall candidates))
+                        (funcall candidates)))))
         (dolist (item items items)
           (setf (palette-item-kind item)
                 (if (eq (palette-item-kind item) :bookmark) :nyxt-bookmark :nyxt-tab)))))))

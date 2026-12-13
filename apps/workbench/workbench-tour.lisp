@@ -103,7 +103,7 @@
                                           return key)))
                         (setf (lesson-recorded-value lesson)
                               (make-workspace-preview :session session :name name :activity
-                                (generix.session::create-activity name :session session :layout :tiled)))))))
+                                (generix.session::create-activity name :session session :layout :bsp)))))))
        (unless (workspace-preview-rule demo)
          (let ((name (workspace-preview-name demo)))
            (generix.session::register-window-rule name :app-id app-id :activity name)
@@ -132,7 +132,7 @@
            ;; Leave an Activity that the user renamed, selected or populated.
            (when (and (eq (workspace-preview-activity record) (generix.tier1:engine-find-activity engine name))
                       (not (eq name (generix.tier1:engine-active-activity engine)))
-                      (eq :tiled (generix.tier1:activity-layout (workspace-preview-activity record)))
+                      (eq :bsp (generix.tier1:activity-layout (workspace-preview-activity record)))
                       (not (find name (generix.session::list-window-rules)
                                  :key (lambda (rule) (getf (cdr rule) :activity))))
                       (not (find name (generix.tier1:engine-list-all-active-surfaces engine)

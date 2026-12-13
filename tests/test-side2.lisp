@@ -643,7 +643,9 @@ carry a 32-bit count."
                            (sb-sys:sap-ref-32 (canvas-sap canvas) 0))
       (destroy-rgba-canvas canvas))))
 (defun blocked-led () (front-panel-canvas-pixel (instrument-box) 11 27))
-(defun working-led () (front-panel-canvas-pixel (instrument-box) (+ 11 66) 27))
+(defun working-led ()
+  (let ((box (instrument-box)))
+    (front-panel-canvas-pixel box (+ 11 (floor (presentation-box-w box) 2)) 27)))
 
 (defun front-panel-tests ()
   (pump 4)

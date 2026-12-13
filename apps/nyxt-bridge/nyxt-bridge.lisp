@@ -661,7 +661,7 @@ NIL includes the active Generix colors. Pass :NO-THEME to keep Nyxt's theme."
                    (generix.hal:backend-clipboard-set (session:session-backend session) text))))
     (setf (ui-label-text (desk-message app))
           (if (or (equal result text) (eql result (length text)))
-              "Bridge config copied."
+              "Config copied (bridge)."
               "Could not copy Nyxt config."))))
 
 (defun install-config (app)
