@@ -68,8 +68,65 @@ static void input(struct wlr_keyboard *kb, uint32_t code, uint32_t state) {
     struct wlr_keyboard_key_event ev = {.keycode=code, .state=state, .update_state=true};
     wlr_keyboard_notify_key(kb, &ev);
 }
+static void *run_display(void *arg) {
+    wl_display_run(arg);
+    return NULL;
+}
+
+static void test_full_control_queue_stop(void) {
+    hal_ctx_t *ctx = hal_create(NULL);
+    ctx->wl_display = wl_display_create();
+    struct wl_event_source *src = wl_event_loop_add_fd(wl_display_get_event_loop(ctx->wl_display),
+        ctx->ctrl_fd, WL_EVENT_READABLE, on_ctrl_readable, ctx);
+    assert(src);
+    ctx->ctrl_head = MAX_CTRL_Q - 1;
+    atomic_store(&ctx->running, true);
+    ctx->thread_started = true;
+    assert(pthread_create(&ctx->wlr_thread, NULL, run_display, ctx->wl_display) == 0);
+    hal_stop(ctx);
+    assert(!ctx->thread_started && ctx->ctrl_tail == 0);
+    wl_event_source_remove(src);
+    wl_display_destroy(ctx->wl_display);
+    hal_destroy(ctx);
+}
+
+static _Atomic bool capture_returned;
+static void *capture_caller(void *arg) {
+    uint8_t dst[4];
+    assert(hal_capture_rgba(arg, 0, dst, sizeof(dst), NULL, NULL) == -2);
+    atomic_store(&capture_returned, true);
+    return NULL;
+}
+
+static void test_capture_timeout(void) {
+    hal_ctx_t *ctx = hal_create(NULL);
+    atomic_store(&ctx->running, true);
+    pthread_t caller;
+    assert(pthread_create(&caller, NULL, capture_caller, ctx) == 0);
+    struct pollfd ready = {.fd = ctx->ctrl_fd, .events = POLLIN};
+    assert(poll(&ready, 1, 1000) == 1);
+    pthread_mutex_lock(&ctx->cap_lock);
+    assert(ctx->cap_pending && ctx->cap_dst);
+    ctx->cap_in_progress = true; // hold a renderer borrow across the deadline
+    uint8_t *borrow = ctx->cap_dst;
+    while (ctx->cap_dst) {
+        pthread_mutex_unlock(&ctx->cap_lock);
+        nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+        pthread_mutex_lock(&ctx->cap_lock);
+    }
+    assert(!ctx->cap_pending && !atomic_load(&capture_returned));
+    *borrow = 1;
+    ctx->cap_in_progress = false;
+    pthread_cond_broadcast(&ctx->cap_cond);
+    pthread_mutex_unlock(&ctx->cap_lock);
+    pthread_join(caller, NULL);
+    assert(atomic_load(&capture_returned));
+    hal_destroy(ctx);
+}
+
 static void test_input(void) {
     hal_ctx_t *ctx = hal_create(NULL);
+    atomic_store(&ctx->running, true);
     ctx->wl_display = wl_display_create();
     ctx->seat = wlr_seat_create(ctx->wl_display, \"test\");
     wl_list_init(&ctx->keyboards);
@@ -209,6 +266,9 @@ static int xclient(void) {
 }
 int main(int argc, char **argv) {
     if (argc > 1) return xclient();
+    alarm(12);
+    test_capture_timeout();
+    test_full_control_queue_stop();
     test_input();
     return 0;
 }")
@@ -242,19 +302,19 @@ int main(int argc, char **argv) {
                       (cond ((eql popup (event-target ev)) (setf popup nil))
                             ((eql owner (event-target ev)) (setf owner nil))
                             (t (error "Unmap of unknown window ~D" (event-target ev)))))))
-             (until (predicate)
+             (until (stage predicate)
                (loop with deadline = (+ (get-internal-real-time) (* 5 internal-time-units-per-second))
                      do (backend-wait-events be 10) (backend-drain-events be #'observe)
                      when (funcall predicate) return t
-                     do (assert (< (get-internal-real-time) deadline) () "XWayland timeout: ~D maps/~D unmaps" maps unmaps)))
+                     do (assert (< (get-internal-real-time) deadline) () "XWayland timeout at ~A: ~D maps/~D unmaps" stage maps unmaps)))
              (owner-focused ()
                (send "focus") (equal "owner" (read-line (uiop:process-info-output proc) nil))))
       (unwind-protect
            (progn
-             (until (lambda () owner))
+             (until :owner-map (lambda () owner))
              ;; Wait for the tooltip's pixels before asserting it never mapped
              ;; as a toplevel. A timeout alone could pass before XWayland maps it.
-             (until (lambda ()
+             (until :popup-pixels (lambda ()
                       (multiple-value-bind (pixels w h) (backend-capture-rgba be 0)
                         (declare (ignore h))
                         (when pixels
@@ -263,30 +323,30 @@ int main(int argc, char **argv) {
                                (= #x56 (aref pixels (+ i 2)))))))))
              (assert (and (= maps 1) (not popup)))
              (backend-focus-surface be 0 owner)
-             (until #'owner-focused)
+             (until :owner-focus #'owner-focused)
              (loop for type in '("TOOLTIP" "POPUP_MENU" "DROPDOWN_MENU" "COMBO" "NOTIFICATION" "DND" "SPLASH")
                    for width from 121 do
                (send "_NET_WM_WINDOW_TYPE_NORMAL")
-               (until (lambda () popup))
+               (until :managed-popup (lambda () popup))
                (backend-configure-surface be popup width 80 1)
-               (until (lambda ()
+               (until :geometry (lambda ()
                         (send "geometry")
                         (= width (parse-integer (read-line (uiop:process-info-output proc))))))
                (assert (owner-focused))
                (send (concatenate 'string "_NET_WM_WINDOW_TYPE_" type))
-               (until (lambda () (null popup)))
+               (until :passive (lambda () (null popup)))
                (assert (owner-focused)))
              (assert (= maps 8)) (assert (= unmaps 7))
              (format t "[PASS] Seven non-override-redirect EWMH roles are passive; configuring a background X11 window preserves focus~%")
              (send "global")
              (send "_NET_WM_WINDOW_TYPE_NORMAL")
-             (until (lambda () popup))
+             (until :managed-popup (lambda () popup))
              (backend-focus-surface be 0 popup)
-             (until (lambda () (send "accept") (equal "accepted" (read-line (uiop:process-info-output proc)))))
-             (until (lambda () (send "focus") (equal "popup" (read-line (uiop:process-info-output proc)))))
+             (until :accept (lambda () (send "accept") (equal "accepted" (read-line (uiop:process-info-output proc)))))
+             (until :focus (lambda () (send "focus") (equal "popup" (read-line (uiop:process-info-output proc)))))
              (format t "[PASS] Globally active X11 client accepted WM_TAKE_FOCUS~%")
              (send "unmap")
-             (until (lambda () (not (or owner popup)))))
+             (until :unmap (lambda () (not (or owner popup)))))
         ;; The lazy XWayland process may have inherited a pipe descriptor.
         ;; Give the test client an explicit exit command instead of awaiting EOF.
         (ignore-errors (send "quit"))
@@ -311,5 +371,5 @@ int main(int argc, char **argv) {
         (close file)
         (compile-fixture exe)
         (uiop:run-program (list (namestring exe)) :error-output *error-output*)
-        (format t "[PASS] wlroots seat enter and release routing, ctrl:nocaps Ctrl+L and Return, and pinch signal payloads~%")
+        (format t "[PASS] capture cancellation, saturated queue shutdown, wlroots seat enter and release routing, ctrl:nocaps Ctrl+L and Return, and pinch signal payloads~%")
         (run "build/libhal_wlroots.so" exe))))

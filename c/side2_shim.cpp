@@ -37,6 +37,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <climits>
 #include <cstdlib>
 #include <cstring>
@@ -116,6 +117,7 @@ enum EventKind : uint32_t {
   // The reply that names what a request made or changed: u32 what (1 Space,
   // 2 Tab, 3 terminal), u64 id.
   EvObject = 20,
+  EvOverflow = 21,
 };
 enum ConnState : uint32_t {
   Disconnected = 0,
@@ -139,12 +141,21 @@ static_assert(std::atomic<uint32_t>::is_always_lock_free);
 // signal blocked (writing to an eventfd, say); never a Lisp callback.
 typedef void (*gx_wake_fn)(void *);
 std::mutex g_wake_mu;
-gx_wake_fn g_wake_cb = nullptr;
-void *g_wake_user = nullptr;
+struct WakeTarget {
+  gx_wake_fn cb{};
+  void *user{};
+  unsigned active{};
+  bool replacing{};
+};
+WakeTarget g_wake;
+std::mutex g_wake_setter;
+std::condition_variable g_wake_drained;
 
 struct Ev {
   std::vector<uint8_t> b;
-  Ev(uint32_t kind, uint32_t flags, uint64_t req) {
+  bool control;
+  Ev(uint32_t kind, uint32_t flags, uint64_t req)
+      : control(req || kind == EvState || kind == EvSynced || kind == EvOverflow) {
     u32(kind);
     u32(flags);
     u64(req);
@@ -486,7 +497,7 @@ int64_t now_ms() {
 // generix_side2_paint_terminal. Nothing about a frame is turned into an event
 // record, so a busy terminal costs the Lisp side one counter read per step.
 // ---------------------------------------------------------------------------
-constexpr uint32_t term_max_rows = 512, term_max_cols = 1024;
+constexpr uint32_t term_max_rows = 512, term_max_cols = 512;
 constexpr size_t input_cap = 4096; // side2d's own limit for one key event
 constexpr uint32_t ghostty_key_max = 175; // GHOSTTY_KEY_PASTE, the last key
 
@@ -618,8 +629,8 @@ void copy_row(GxCell *dst, uint32_t cols, const Row &row) {
 
 void apply_frame(Term &t, const TerminalFrame &f) {
   std::lock_guard lock(t.mu);
-  uint32_t cols = std::min<uint32_t>(f.cols, term_max_cols),
-           rows = std::min<uint32_t>(f.rows, term_max_rows);
+  uint32_t cols = std::min<uint32_t>(f.cols, term_max_cols);
+  uint32_t rows = std::min<uint32_t>({f.rows, term_max_rows, 32768 / std::max(1u, cols)});
   if (cols != t.cols || rows != t.rows) {
     t.resize(cols, rows);
     t.offset = std::min<uint64_t>(t.offset, t.sb_total);
@@ -660,14 +671,17 @@ std::optional<TerminalScrollbackRead> history_request(Term &t,
     return std::nullopt;
   if (!t.wants_history(first, count) && !(refresh && t.offset && t.rows))
     return std::nullopt;
-  // Two screens of margin above and below, so a wheel notch rarely waits.
-  uint64_t start = first > 2 * uint64_t(t.rows) ? first - 2 * t.rows : 0;
+  if (!t.cols) return std::nullopt;
+  const uint64_t budget = 32768 / t.cols;
+  const uint64_t visible = std::min(count, budget);
+  const uint64_t margin = std::min<uint64_t>(2 * t.rows, (budget - visible) / 2);
+  const uint64_t start = first - std::min(first, margin);
   t.sb_waiting = true;
   t.sb_req_start = start;
   t.sb_req_frames = t.frames;
   return TerminalScrollbackRead{SessionId{t.session},
                                 uint32_t(std::min<uint64_t>(start, UINT32_MAX)),
-                                5 * t.rows};
+                                uint32_t(std::min<uint64_t>(budget, first - start + visible + 2 * t.rows))};
 }
 
 void apply_history(Term &t, const ScrollbackRows &h) {
@@ -686,7 +700,7 @@ void apply_history(Term &t, const ScrollbackRows &h) {
   }
   if (!h.rows.empty() && t.cols) {
     t.sb_start = t.sb_req_start;
-    t.sb_rows = uint32_t(h.rows.size());
+    t.sb_rows = uint32_t(std::min<size_t>(h.rows.size(), 32768 / t.cols));
     t.sb.assign(size_t(t.sb_rows) * t.cols, GxCell{});
     for (uint32_t i = 0; i < t.sb_rows; i++)
       copy_row(&t.sb[size_t(i) * t.cols], t.cols, h.rows[i]);
@@ -1099,10 +1113,6 @@ void paint_row(const Painter &p, const Term &t, const GxCell *cells, int ox,
   }
 }
 
-struct Slot {
-  uint8_t *data{};
-  uint32_t len{};
-};
 
 struct Client {
   std::string path, name;
@@ -1113,11 +1123,14 @@ struct Client {
   int wake_fd{-1};
   std::atomic<bool> stop{false}, kick{false}, want_refresh{false};
   std::atomic<uint32_t> state{Disconnected};
+  std::atomic<uint64_t> connection_generation{0};
   std::atomic<uint64_t> dropped_events{0}, ignored_frames{0},
       unknown_frames{0}, connect_attempts{0};
 
   // SPSC ring: the I/O thread advances tail, the consumer advances head.
-  Slot ring[ring_slots];
+  Bytes ring[ring_slots];
+  std::mutex ring_mu;
+  std::condition_variable ring_space;
   std::atomic<uint32_t> head{0}, tail{0};
   std::atomic<bool> overflow{false};
 
@@ -1141,9 +1154,7 @@ struct Client {
   bool ws_known{};
 
   // Per-client wake callback; the process-wide one applies when unset.
-  bool wake_set{};
-  gx_wake_fn wake_cb{};
-  void *wake_user{};
+  WakeTarget local_wake;
   std::atomic<uint64_t> wakes{0};
 
   // I/O thread only.
@@ -1179,39 +1190,54 @@ struct Client {
     news = false;
     gx_wake_fn cb;
     void *user;
+    WakeTarget *target;
     {
-      std::lock_guard lock(g_wake_mu);
-      cb = wake_set ? wake_cb : g_wake_cb;
-      user = wake_set ? wake_user : g_wake_user;
+      std::unique_lock lock(g_wake_mu);
+      g_wake_drained.wait(lock, [&] {
+        return !local_wake.replacing && (local_wake.cb || !g_wake.replacing);
+      });
+      target = local_wake.cb ? &local_wake : &g_wake;
+      cb = target->cb;
+      user = target->user;
+      if (cb) ++target->active;
     }
     wakes.fetch_add(1);
-    if (cb)
+    if (cb) {
       cb(user);
+      std::lock_guard lock(g_wake_mu);
+      if (!--target->active) g_wake_drained.notify_all();
+    }
   }
 
   bool publish(Ev &&e) {
     news = true;
     uint32_t t = tail.load(std::memory_order_relaxed);
     uint32_t next = (t + 1) % ring_slots;
+    const auto used = (ring_slots + t - head.load(std::memory_order_acquire)) % ring_slots;
+    if (!e.control && used >= ring_slots - 32) {
+      dropped_events.fetch_add(1);
+      if (!overflow.exchange(true)) publish(Ev(EvOverflow, 0, 0));
+      return false;
+    }
     if (next == head.load(std::memory_order_acquire)) {
-      overflow.store(true);
-      dropped_events.fetch_add(1);
-      return false;
+      // All reserved slots hold reliable events. Wake the consumer before
+      // applying backpressure. Closing also releases this wait.
+      notify();
+      std::unique_lock lock(ring_mu);
+      ring_space.wait(lock, [&]{ return stop.load() || next != head.load(); });
+      if (stop.load()) return false;
     }
-    auto *copy = static_cast<uint8_t *>(malloc(e.b.size()));
-    if (!copy) {
-      overflow.store(true);
-      dropped_events.fetch_add(1);
-      return false;
-    }
-    memcpy(copy, e.b.data(), e.b.size());
-    ring[t] = {copy, uint32_t(e.b.size())};
-    tail.store(next, std::memory_order_release);
+    ring[t] = std::move(e.b);
     g_pending.fetch_add(1, std::memory_order_release);
+    tail.store(next, std::memory_order_release);
+    news = true;
     return true;
   }
   void set_state(ConnState s, uint32_t retry_ms, const std::string &message) {
-    state.store(s);
+    {
+      std::lock_guard lock(out_mu);
+      state.store(s);
+    }
     // A daemon that stays down retries quietly: one event per distinct cause.
     if (s == last_state && message == last_message)
       return;
@@ -1314,6 +1340,13 @@ struct Client {
     }
   }
   void drop_connection() {
+    {
+      std::lock_guard lock(out_mu);
+      state.store(Disconnected);
+      ++connection_generation;
+      outgoing.clear();
+      term_ops.clear(); // a new connection attaches every grid again
+    }
     if (fd >= 0)
       close(fd);
     fd = -1;
@@ -1338,9 +1371,6 @@ struct Client {
       g_term_serial.fetch_add(1, std::memory_order_release);
       news = true;
     }
-    std::lock_guard lock(out_mu);
-    outgoing.clear();
-    term_ops.clear(); // a new connection attaches every grid again
   }
 };
 
@@ -1412,9 +1442,16 @@ void term_reply(Client &c, uint64_t tag, uint64_t session, const Message &m) {
     {
       std::lock_guard lock(t->mu);
       if (auto *h = std::get_if<ScrollbackRows>(&m)) {
+        const uint64_t previous_start = t->sb_req_start;
+        const auto previous_total = t->sb_total;
         apply_history(*t, *h);
         // The total moved under the view, or frames overtook the answer.
         more = history_request(*t, t->sb_stale);
+        // A short/empty page for the same range will never fill the view by retrying.
+        if (more && previous_start == more->start_row && h->total == previous_total) {
+          more.reset();
+          t->sb_waiting = false;
+        }
       } else {
         t->sb_waiting = false;
       }
@@ -1640,9 +1677,9 @@ void drain_wake(Client &c) {
 
 void session(Client &c) {
   open_socket(c);
-  c.state.store(Connecting);
   {
     std::lock_guard lock(c.out_mu);
+    c.state.store(Connecting);
     c.outgoing.push_back(
         encode({{internal_bit | 1}, Hello{built_revision, c.name}}));
   }
@@ -1687,7 +1724,7 @@ void session(Client &c) {
     // The consumer fell behind and events were dropped: every category is a
     // full replacement, so one fresh snapshot converges again.
     bool resync = c.want_refresh.exchange(false);
-    if (c.overflow.load() && c.head.load() == c.tail.load()) {
+    if (c.overflow.load() && c.sync_waiting == 0 && c.head.load() == c.tail.load()) {
       c.overflow.store(false);
       resync = true;
     }
@@ -1759,20 +1796,26 @@ template <class F> int guarded(F &&f) {
   }
 }
 
+int enqueue_request(Client &c, uint64_t generation, uint64_t request_id, Message m) {
+  if (c.state.load() != Connected)
+    return -2;
+  auto bytes = encode({{request_id}, std::move(m)});
+  {
+    std::lock_guard lock(c.out_mu);
+    if (c.state.load() != Connected || c.connection_generation.load() != generation || c.stop.load())
+      return -2;
+    c.outgoing.push_back(std::move(bytes));
+  }
+  wake(c);
+  return 0;
+}
+
 // Queue one request made for a user action. -1 invalid, -2 not connected.
 int send_request(void *handle, uint64_t request_id, Message m) {
   auto *c = static_cast<Client *>(handle);
   if (!c || !request_id || (request_id & internal_bit))
     return -1;
-  if (c->state.load() != Connected)
-    return -2;
-  auto bytes = encode({{request_id}, std::move(m)});
-  {
-    std::lock_guard lock(c->out_mu);
-    c->outgoing.push_back(std::move(bytes));
-  }
-  wake(*c);
-  return 0;
+  return enqueue_request(*c, c->connection_generation.load(), request_id, std::move(m));
 }
 
 // --- Spaces, tabs and split layouts ------------------------------------------
@@ -2128,14 +2171,17 @@ GX_API void gx_side2_close(void *handle) {
   if (!c)
     return;
   try {
-    c->stop.store(true);
+    {
+      std::lock_guard lock(c->ring_mu);
+      c->stop.store(true);
+    }
+    c->ring_space.notify_one();
     wake(*c);
     if (c->started)
       pthread_join(c->thread, nullptr);
     c->drop_connection();
     for (uint32_t h = c->head.load(); h != c->tail.load();
          h = (h + 1) % ring_slots) {
-      free(c->ring[h].data);
       g_pending.fetch_sub(1);
     }
     close(c->wake_fd);
@@ -2158,8 +2204,8 @@ GX_API int gx_side2_next_event(void *handle, const uint8_t **data,
   uint32_t h = c->head.load(std::memory_order_relaxed);
   if (h == c->tail.load(std::memory_order_acquire))
     return 0;
-  *data = c->ring[h].data;
-  *len = c->ring[h].len;
+  *data = c->ring[h].data();
+  *len = uint32_t(c->ring[h].size());
   return 1;
 }
 
@@ -2170,9 +2216,12 @@ GX_API void gx_side2_pop_event(void *handle) {
   uint32_t h = c->head.load(std::memory_order_relaxed);
   if (h == c->tail.load(std::memory_order_acquire))
     return;
-  free(c->ring[h].data);
-  c->ring[h] = {};
-  c->head.store((h + 1) % ring_slots, std::memory_order_release);
+  {
+    std::lock_guard lock(c->ring_mu);
+    Bytes{}.swap(c->ring[h]);
+    c->head.store((h + 1) % ring_slots, std::memory_order_release);
+  }
+  c->ring_space.notify_one();
   g_pending.fetch_sub(1, std::memory_order_release);
   if (c->overflow.load())
     wake(*c);
@@ -2277,6 +2326,7 @@ GX_API int gx_side2_space_rename(void *handle, uint64_t request_id,
       return -1;
     if (!text_ok(name, 256, false))
       return -3;
+    const auto generation = c->connection_generation.load();
     std::optional<SpaceUpdate> update;
     {
       std::lock_guard lock(c->ws_mu);
@@ -2287,7 +2337,8 @@ GX_API int gx_side2_space_rename(void *handle, uint64_t request_id,
     }
     if (!update)
       return c->state.load() == Connected ? -4 : -2;
-    return send_request(handle, request_id, std::move(*update));
+    if (!request_id || (request_id & internal_bit)) return -1;
+    return enqueue_request(*c, generation, request_id, std::move(*update));
   });
 }
 
@@ -2331,6 +2382,7 @@ GX_API int gx_side2_tab_update(void *handle, uint64_t request_id,
       return -2;
     if (!text_ok(cwd, 4096, true))
       return -3;
+    const auto generation = c->connection_generation.load();
     std::optional<TabUpdate> update;
     {
       std::lock_guard lock(c->ws_mu);
@@ -2347,7 +2399,8 @@ GX_API int gx_side2_tab_update(void *handle, uint64_t request_id,
     }
     if (!update)
       return -3;
-    return send_request(handle, request_id, std::move(*update));
+    if (!request_id || (request_id & internal_bit)) return -1;
+    return enqueue_request(*c, generation, request_id, std::move(*update));
   });
 }
 
@@ -2375,7 +2428,7 @@ GX_API int gx_side2_terminal_create(void *handle, uint64_t request_id,
                                     uint32_t cols, uint32_t rows,
                                     const char *cwd) {
   return guarded([&] {
-    if (cols < 2 || rows < 1 || cols > term_max_cols || rows > term_max_rows)
+    if (cols < 2 || rows < 1 || cols > term_max_cols || rows > term_max_rows || cols * rows > 32768)
       return -1;
     if (!text_ok(cwd, 4096, true))
       return -3;
@@ -2416,15 +2469,15 @@ GX_API const uint32_t *gx_side2_term_serial_ptr(void) {
 GX_API void generix_side2_set_wake_callback(void *ctx, void (*cb)(void *),
                                             void *user) {
   auto *c = static_cast<Client *>(ctx);
-  std::lock_guard lock(g_wake_mu);
-  if (c) {
-    c->wake_set = cb != nullptr;
-    c->wake_cb = cb;
-    c->wake_user = user;
-  } else {
-    g_wake_cb = cb;
-    g_wake_user = user;
-  }
+  std::lock_guard setter(g_wake_setter);
+  std::unique_lock lock(g_wake_mu);
+  auto &target = c ? c->local_wake : g_wake;
+  target.replacing = true;
+  g_wake_drained.wait(lock, [&]{ return !target.active; });
+  target.user = user;
+  target.cb = cb;
+  target.replacing = false;
+  g_wake_drained.notify_all();
 }
 
 // Read-only. Attach as an observer: side2d sends this client the terminal's
@@ -2461,9 +2514,11 @@ GX_API int gx_side2_terminal_attach(void *handle, uint64_t session_id, int on) {
 // at: each needs the terminal attached, and not refused by side2d, and
 // returns -1 without it, -2 when not connected and -3 for input side2d would
 // refuse.
-int send_term_input(void *handle, uint64_t session_id, Message m) {
+int send_term_input(void *handle, uint64_t session_id, Message m, uint64_t request = 0) {
   auto *c = static_cast<Client *>(handle);
-  auto t = c ? c->find_term(session_id) : nullptr;
+  if (!c) return -1;
+  const auto generation = c->connection_generation.load();
+  auto t = c->find_term(session_id);
   if (!t)
     return -1;
   {
@@ -2473,9 +2528,8 @@ int send_term_input(void *handle, uint64_t session_id, Message m) {
   }
   if (c->state.load() != Connected)
     return -2;
-  c->queue_fetch(FetchTermInput, session_id, std::move(m));
-  wake(*c);
-  return 0;
+  if (!request) request = internal_bit | (uint64_t(FetchTermInput) << fetch_shift) | session_id;
+  return enqueue_request(*c, generation, request, std::move(m));
 }
 
 // One key, for side2d's own encoder: it knows the terminal's cursor-key and
@@ -2512,18 +2566,24 @@ GX_API int gx_side2_terminal_input(void *handle, uint64_t session_id,
 
 // Claim the terminal's size. Every other side2 client sees the change, so
 // this is never sent by attaching: only by the user's own request.
-GX_API int gx_side2_terminal_resize(void *handle, uint64_t session_id,
+GX_API int gx_side2_terminal_resize_request(void *handle, uint64_t request, uint64_t session_id,
                                     uint32_t cols, uint32_t rows,
                                     uint32_t cell_w_px, uint32_t cell_h_px) {
   return guarded([&] {
-    if (cols < 2 || rows < 1 || cols > term_max_cols || rows > term_max_rows ||
-        cell_w_px > 255 || cell_h_px > 255)
+    if ((request & internal_bit) || cols < 2 || rows < 1 || cols > term_max_cols ||
+        rows > term_max_rows || cols * rows > 32768 || cell_w_px > 255 || cell_h_px > 255)
       return -3;
     return send_term_input(handle, session_id,
                            TerminalResize{SessionId{session_id}, uint16_t(cols),
                                           uint16_t(rows), uint16_t(cell_w_px),
-                                          uint16_t(cell_h_px)});
+                                          uint16_t(cell_h_px)}, request);
   });
+}
+
+GX_API int gx_side2_terminal_resize(void *handle, uint64_t session_id,
+                                    uint32_t cols, uint32_t rows,
+                                    uint32_t cell_w_px, uint32_t cell_h_px) {
+  return gx_side2_terminal_resize_request(handle, 0, session_id, cols, rows, cell_w_px, cell_h_px);
 }
 
 // Move the view through the scrollback. MODE 0: AMOUNT lines (positive is
@@ -2534,7 +2594,9 @@ GX_API int64_t gx_side2_term_scroll(void *handle, uint64_t session_id, int mode,
                                     int64_t amount) {
   try {
     auto *c = static_cast<Client *>(handle);
-    auto t = c ? c->find_term(session_id) : nullptr;
+    if (!c) return -1;
+    const auto generation = c->connection_generation.load();
+    auto t = c->find_term(session_id);
     if (!t)
       return -1;
     std::optional<TerminalScrollbackRead> read;
@@ -2585,10 +2647,9 @@ GX_API int64_t gx_side2_term_scroll(void *handle, uint64_t session_id, int mode,
       } else {
         t->want = -1;
       }
-    }
-    if (read) {
-      c->queue_fetch(FetchTermHistory, session_id, *read);
-      wake(*c);
+      if (read && enqueue_request(*c, generation,
+          internal_bit | (uint64_t(FetchTermHistory) << fetch_shift) | session_id, *read) != 0)
+        t->sb_waiting = false;
     }
     return offset;
   } catch (...) {

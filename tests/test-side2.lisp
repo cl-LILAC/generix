@@ -301,6 +301,53 @@ window under it. Mission Control's last tabs sit in that corner."
          (eq :none (nth-value 4 (side2-agent-summary)))
          (null (side2-endpoints)))))
 
+(defun mock-socket-ownership-test ()
+  (let* ((path (socket-path "owned")) (mock (mock-start path 4 1)))
+    (assert (plusp (sb-sys:sap-int mock)))
+    (unwind-protect
+         (progn
+           (check "A second mock cannot displace the listening mock"
+             (zerop (sb-sys:sap-int (mock-start path 4 2))))
+           (sb-posix:unlink path)
+           (with-open-file (out path :direction :output :if-does-not-exist :create)
+             (write-line "replacement" out)))
+      (mock-stop mock))
+    (check "Stopping the mock preserves a replacement at its old socket path"
+      (with-open-file (in path) (string= (read-line in) "replacement")))
+    (delete-file path)))
+
+(defun lazy-wake-tests ()
+  (multiple-value-bind (entered signal-entry) (sb-posix:pipe)
+    (multiple-value-bind (gate release) (sb-posix:pipe)
+      (let ((pair (sb-alien:make-alien sb-alien:int 2))
+            (started (sb-thread:make-semaphore))
+            (done (sb-thread:make-semaphore))
+            (thread nil) (endpoint nil))
+        (unwind-protect
+             (progn
+               (setf (sb-alien:deref pair 0) signal-entry (sb-alien:deref pair 1) gate)
+               (assert (not (side2-available-p)))
+               (side2-set-wake-callback (sb-sys:find-foreign-symbol-address "gx_mock_blocking_wake")
+                                        (sb-sys:sap-int (sb-alien:alien-sap pair)))
+               (setf endpoint (side2-connect :socket-path (socket-path "wake-test")))
+               (check "A first lazy connect installs the previously requested wake callback"
+                 (sb-sys:wait-until-fd-usable entered :input 3))
+               (setf thread
+                     (sb-thread:make-thread
+                      (lambda ()
+                        (sb-thread:signal-semaphore started)
+                        (side2-set-wake-callback 0 0)
+                        (sb-thread:signal-semaphore done))))
+               (sb-thread:wait-on-semaphore started)
+               (check "Unregister waits for the native callback already using its context"
+                 (not (sb-thread:wait-on-semaphore done :timeout 0.1))))
+          (sb-posix:close release)
+          (when thread (sb-thread:join-thread thread))
+          (side2-set-wake-callback 0 0)
+          (when endpoint (side2-disconnect endpoint))
+          (mapc #'sb-posix:close (list entered signal-entry gate))
+          (sb-alien:free-alien pair))))))
+
 (defparameter *pinned-frames*
   ;; Byte-exact frames from side2 protocol revision 4. A failure here means the
   ;; side2 tree changed its wire format: review the client before re-pinning.
@@ -808,7 +855,8 @@ carry a 32-bit count."
                 (third (row-cells :terminals (side2-find-terminal (daemon) 3)))))))
 
 (defun overflow-tests ()
-  (let ((lists (mock-counter *mock* +terminal-lists+)))
+  (let ((lists (mock-counter *mock* +terminal-lists+)) (failure nil))
+    (generix.side2::%next-request-id *endpoint* (lambda (event) (setf failure event)))
     (dotimes (i 3000)
       (mock-set-agent *mock* 3 (if (evenp i) +working+ +idle+) "" (format nil "burst ~D" i) "test"))
     (mock-set-agent *mock* 3 +working+ "aider" "final burst state" "test")
@@ -822,7 +870,8 @@ carry a 32-bit count."
                 (lambda () (equal "final burst state" (side2-agent-detail (agent 3)))))
     (pump 2)
     (check "After the overflow one fresh snapshot restores the exact daemon state"
-      (and (= 1 (mock-counter *mock* +terminal-lists+))
+      (and (search "overflow" (getf failure :message))
+           (= 1 (mock-counter *mock* +terminal-lists+))
            (eq :working (side2-agent-state (agent 3)))
            (equal "aider #3" (side2-agent-name (agent 3)))
            (equal '("aider #3" "WORKING" "final burst state") (row-cells :agents (agent 3)))
@@ -2161,6 +2210,31 @@ steps ran while the worker was busy."
           (and (zerop (term-info :offset)) (ui-value (find-id :follow-tail))
                (equal '(1 19) (subseq (term-info :cursor) 0 2))))))))
 
+(defun wide-terminal-scrollback-tests ()
+  (let ((terminal (shown-term)))
+    (unwind-protect
+         (progn
+           (check "Oversized dimensions and cell counts are refused"
+             (every (lambda (size) (null (apply #'side2-claim-terminal-size terminal size)))
+                    '((513 1) (2 513) (512 65))))
+           (assert (side2-claim-terminal-size terminal 200 80))
+           (wait-until "200x80 grid" (lambda () (= (term-info :columns) 200)))
+           (term-write (with-output-to-string (s)
+                         (dotimes (i 600) (format s "wide-~D~C~%" i #\Return))))
+           (side2-scroll-terminal terminal :lines 200)
+           (wait-until "all 80 wide history rows"
+                       (lambda () (and (= (term-info :offset) 200)
+                                       (not (term-info :history-waiting))
+                                       (term-row 79) (search "wide-" (term-row 79)))))
+           (let ((reads (mock-counter *mock* +history-reads+)))
+             (pump 12)
+             (check "200x80 viewport loads every visible row and stops requesting pages"
+               (and (loop for i below 80 always (search "wide-" (term-row i)))
+                    (= reads (mock-counter *mock* +history-reads+))))))
+      (side2-scroll-terminal terminal :tail)
+      (side2-claim-terminal-size terminal 64 20)
+      (wait-until "original terminal size" (lambda () (= 64 (term-info :columns)))))))
+
 (defun stream-one-frame (terminal)
   "One scripted frame from the mock, taken all the way to the canvas."
   (let ((target (1+ (side2-terminal-frames terminal))) (spins 0))
@@ -3342,14 +3416,15 @@ gets both the next time it refreshes, as one left open across reload-generix doe
          (null (side2-terminal-info terminal)))))
 
 (defun close-tests ()
-  (let ((app *app*) (buffer (buf *geo*)) (node (term-node)) (terminal (shown-term)))
+  (let ((app *app*) (buffer (buf *geo*)) (node (term-node)) (terminal (shown-term))
+        (resizes (mock-counter *mock* +resizes+)))
     ;; Close with a size claimed: the claim must not outlive the window.
     (click (find-id :claim-size))
-    (wait-until "the claim before closing" (lambda () (= 5 (mock-counter *mock* +resizes+))))
+    (wait-until "the claim before closing" (lambda () (= (1+ resizes) (mock-counter *mock* +resizes+))))
     (pump 2)
     (window-close-request *win* (session-engine *session*))
     (pump 4)
-    (wait-until "the size given back on close" (lambda () (= 6 (mock-counter *mock* +resizes+))))
+    (wait-until "the size given back on close" (lambda () (= (+ 2 resizes) (mock-counter *mock* +resizes+))))
     (check "Closing with a claimed size gives the terminal back the size it had"
       (and (= 64 (mock-counter *mock* +last-resize-cols+))
            (= 20 (mock-counter *mock* +last-resize-rows+)) (null (mc::term-claim app))))
@@ -3378,14 +3453,14 @@ gets both the next time it refreshes, as one left open across reload-generix doe
          (zerop (+ (mock-term-attached *mock* 1) (mock-term-attached *mock* 2)
                    (mock-term-attached *mock* 3)))
          (= (mock-counter *mock* +attaches+) (1+ (mock-counter *mock* +detaches+)))))
-  (check "Across every scenario side2d saw only reads, prompt answers, hunk resolves, two pastes, one open, the keys typed into the attached terminal and the six resizes the user asked for"
+  (check "Across every scenario side2d saw only reads, prompt answers, hunk resolves, two pastes, one open, the keys typed into the attached terminal and the eight explicit resizes"
     (and (zerop (mock-counter *mock* +unexpected+))
          ;; The workspace edits all went to the lab daemon.
          (every #'zerop (edit-counters))
          (zerop (mock-counter *mock* +workspace-refusals+))
          (= 1 (mock-counter *mock* +buffer-opens+))
          (= 2 (mock-counter *mock* +pastes+))
-         (= 6 (mock-counter *mock* +resizes+))
+         (= 8 (mock-counter *mock* +resizes+)) ; includes the 200x80 scrollback test
          (= 1 (mock-counter *mock* +inputs+))
          (= (mock-counter *mock* +resolves+)
             (+ (mock-counter *mock* +accepts+) (mock-counter *mock* +rejects+)))))
@@ -3611,7 +3686,7 @@ hunks, one that a second Generix image accepts and one it refuses."
           (sb-alien:load-shared-object (namestring (truename "build/libgenerix_side2_mock.so"))
                                        :dont-save t)
           (unless capture
-            (wire-tests) (workspace-wire-tests) (layout-function-tests) (key-table-tests))
+            (mock-socket-ownership-test) (lazy-wake-tests) (wire-tests) (workspace-wire-tests) (layout-function-tests) (key-table-tests))
           (let* ((*real-output* capture)
                  (*session* (make-workspace-session
                              :library (if capture "build/libhal_wlroots.so" "build/libhal_mock.so")
@@ -3639,6 +3714,7 @@ hunks, one that a second Generix image accepts and one it refuses."
                          (terminal-attach-tests) (terminal-paint-tests)
                          (terminal-wake-tests) (terminal-input-tests)
                          (terminal-claim-tests) (terminal-scrollback-tests)
+                         (wide-terminal-scrollback-tests)
                          (terminal-session-tests)
                          (idle-allocation-test
                           "Terminal tab attached to a live session, focused")

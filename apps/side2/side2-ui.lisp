@@ -121,6 +121,7 @@ opened a prompt gets the prompt toast only."
    (term-note :initform "" :accessor term-note)
    (term-claim :initform nil :accessor term-claim)
    (term-claim-restore :initform nil :accessor term-claim-restore)
+   (term-pending-size :initform nil :accessor term-pending-size)
    (term-claimed-size :initform nil :accessor term-claimed-size)
    ;; The engine of the last render, for uploads made between renders.
    (render-engine :initform nil :accessor render-engine)
@@ -1429,9 +1430,10 @@ backgrounds, the cursor and the box-drawing the shim draws itself."
   (destructuring-bind (&optional font bold (cell-w 8) (cell-h 16) ascent)
       (first (terminal-fonts))
     (declare (ignore font bold ascent))
-    (values (max 2 (min 1024 (floor (- (ui-w node) (* 2 +term-inset+)) cell-w)))
-            (max 1 (min 512 (floor (- (ui-h node) (* 2 +term-inset+)) cell-h)))
-            cell-w cell-h)))
+    (let ((cols (max 2 (min 512 (floor (- (ui-w node) (* 2 +term-inset+)) cell-w)))))
+      (values cols (max 1 (min 512 (floor 32768 cols)
+                               (floor (- (ui-h node) (* 2 +term-inset+)) cell-h)))
+              cell-w cell-h))))
 
 (defun lay-out-terminal (node canvas theme root)
   "Describe NODE's place in CANVAS to the painter. Returns true when the
@@ -1662,7 +1664,7 @@ steady path allocates nothing."
                (3 "unavailable")
                (t (format nil "~Dx~D ~:[observer~;claimed~]   ~:[~D of ~D line~:P back~;~
                                live tail~2*~]~:[~;   link lost~]"
-                          cols rows (eq terminal (term-claim app))
+                          cols rows (and (eq terminal (term-claim app)) (term-claimed-size app))
                           (zerop offset) offset total (= state 4))))))))
 
 (defun set-toggle (node value)
@@ -1690,7 +1692,7 @@ steady path allocates nothing."
 (defun release-terminal-claim (app)
   "Give a claimed terminal back the size it had."
   (let ((terminal (shiftf (term-claim app) nil)) (size (shiftf (term-claim-restore app) nil)))
-    (setf (term-claimed-size app) nil)
+    (setf (term-claimed-size app) nil (term-pending-size app) nil)
     (when (and terminal size (side2-terminal-attached-p terminal))
       (side2-claim-terminal-size terminal (car size) (cdr size)))))
 
@@ -1700,17 +1702,27 @@ steady path allocates nothing."
     (when (and terminal (plusp (ui-w node)))
       (multiple-value-bind (cols rows cell-w cell-h) (terminal-grid-size node)
         (multiple-value-bind (now-cols now-rows) (side2-terminal-geometry terminal)
-          (cond ((equal (term-claimed-size app) (cons cols rows)) nil)
-                (t (multiple-value-bind (sent problem)
-                       (side2-claim-terminal-size terminal cols rows
-                                                  :cell-width cell-w :cell-height cell-h)
-                     (setf (term-note app) (if sent "" (or problem "")))
-                     (when sent
-                       (unless (eq terminal (term-claim app))
-                         (setf (term-claim app) terminal
-                               (term-claim-restore app) (cons now-cols now-rows)))
-                       (setf (term-claimed-size app) (cons cols rows)))
-                     sent))))))))
+          (let ((size (cons cols rows)))
+            (unless (equal size (or (term-pending-size app) (term-claimed-size app)))
+              (flet ((confirmed (reply)
+                       (when (eq size (term-pending-size app))
+                         (setf (term-pending-size app) nil)
+                         (if (eq (getf reply :kind) :ack)
+                             (setf (term-claimed-size app) size)
+                             (setf (term-claimed-size app) nil (term-claim app) nil
+                                   (term-claim-restore app) nil
+                                   (term-note app) (or (getf reply :message) "Size claim refused")))
+                         (refresh-terminal-status app))))
+                (multiple-value-bind (sent problem)
+                    (side2-claim-terminal-size terminal cols rows :cell-width cell-w :cell-height cell-h
+                                               :continuation #'confirmed)
+                  (setf (term-note app) (or problem ""))
+                  (when sent
+                    (unless (eq terminal (term-claim app))
+                      (setf (term-claim app) terminal
+                            (term-claim-restore app) (cons now-cols now-rows)))
+                    (setf (term-pending-size app) size))
+                  sent)))))))))
 
 (defun focus-terminal (app)
   "Header controls act on the terminal: typing goes on where it was."
@@ -2267,19 +2279,22 @@ collapses are theirs to keep."
   (refresh-terminal app)
   (refresh-hosts app)
   (refresh-layout app)
-  (let ((endpoint (first (side2-endpoints))))
+  (let* ((endpoints (side2-endpoints))
+         (endpoint (or (find "local" endpoints :key #'endpoint-name :test #'string=)
+                       (first endpoints))))
     (set-text (widget app :link)
               (if endpoint
                   (display-text (format nil "~A  ~A" (endpoint-label endpoint) (link-text endpoint)) 48)
                   "No side2d endpoint"))
     (set-text (widget app :detail)
-              (display-text
-               (cond ((null endpoint) "Connect to a side2d to see its spaces and agents.")
-                     ((plusp (length (endpoint-message endpoint))) (endpoint-message endpoint))
-                     (t (multiple-value-bind (blocked working idle prompts) (side2-agent-summary)
-                          (format nil "~D blocked   ~D working   ~D idle   ~D open prompt~:P"
-                                  blocked working idle prompts))))
-               110))))
+              (cond ((null endpoint) "Connect to a side2d to see its spaces and agents.")
+                    ((member (endpoint-state endpoint) '(:disconnected :unavailable))
+                     (format nil "~A  ~A" (endpoint-socket-path endpoint)
+                             (endpoint-message endpoint)))
+                    ((plusp (length (endpoint-message endpoint))) (endpoint-message endpoint))
+                    (t (multiple-value-bind (blocked working idle prompts) (side2-agent-summary)
+                         (format nil "~D blocked   ~D working   ~D idle   ~D open prompt~:P"
+                                 blocked working idle prompts)))))))
 
 (defun mission-control-sync (app)
   "Compositor thread only. An unchanged model leaves the retained tree untouched.

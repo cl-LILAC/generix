@@ -39,9 +39,9 @@ fi
 FEDORA_VERSION="${FEDORA_VERSION:-45}"
 
 BASE_IMAGE="${BASE_IMAGE:-registry.fedoraproject.org/fedora:${FEDORA_VERSION}}"
-IMAGE_TAG="${GENERIX_BUILD_IMAGE:-localhost/generix-build:fedora-${FEDORA_VERSION}-cxx}"
+IMAGE_TAG="${GENERIX_BUILD_IMAGE:-localhost/generix-build:fedora-${FEDORA_VERSION}-v2}"
 
-if [[ "$REBUILD_IMAGE" -eq 1 ]] || ! "$RUNTIME" image exists "$IMAGE_TAG" 2>/dev/null; then
+if [[ "$REBUILD_IMAGE" -eq 1 ]] || ! "$RUNTIME" image inspect "$IMAGE_TAG" >/dev/null 2>&1; then
     echo "==> Building cached container image ${IMAGE_TAG} (base: ${BASE_IMAGE})..."
     "$RUNTIME" build -t "$IMAGE_TAG" - <<EOF
 FROM ${BASE_IMAGE}
@@ -61,13 +61,33 @@ for candidate in "${SIDE2_DIR:-}" "${REPO_DIR}/../../side2" /home/swatson/Repos/
         side2_root="$(cd -- "$candidate" && pwd -P)"
         mounts+=(-v "${side2_root}:/side2:ro")
         make_vars+=(SIDE2_DIR=/side2)
+        echo "==> Side2 checkout mounted read-only: ${side2_root} -> /side2"
         break
     fi
 done
 
+if (( ! ${#make_vars[@]} )); then
+    echo "==> Side2 checkout unavailable; companion libraries skipped."
+fi
+
 echo "==> Building [${TARGETS[*]}] inside ${IMAGE_TAG}..."
-exec "$RUNTIME" run --rm \
+"$RUNTIME" run --rm \
     "${mounts[@]}" \
     -w /src \
     "$IMAGE_TAG" \
-    make "${make_vars[@]}" "${TARGETS[@]}"
+    sh -ec '
+        if [ "$1" = SIDE2_DIR=/side2 ] && ! [ -r /side2/shared/protocol.cpp ]; then
+            echo "error: the Side2 checkout is mounted but its protocol source is unreadable inside the build image" >&2
+            exit 1
+        fi
+        exec make "$@"
+    ' sh "${make_vars[@]}" "${TARGETS[@]}"
+
+if (( ${#make_vars[@]} )); then
+    case " ${TARGETS[*]} " in
+        *" all "*|*" side2 "*)
+            test -s "${REPO_DIR}/build/libgenerix_side2.so"
+            echo "==> Side2 client built: build/libgenerix_side2.so" ;;
+        *) echo "==> Side2 client build was not requested by these targets." ;;
+    esac
+fi
