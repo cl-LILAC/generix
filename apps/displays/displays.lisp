@@ -29,7 +29,7 @@
    ;; Model
    #:display-mode #:make-display-mode #:mode-width #:mode-height #:mode-refresh-mhz
    #:mode-preferred-p
-   #:display-output #:copy-display-output #:output-name #:output-make #:output-model
+   #:display-output #:output-id #:copy-display-output #:output-name #:output-make #:output-model
    #:output-serial #:output-edid-fingerprint #:output-x #:output-y #:output-width
    #:output-height #:output-refresh-mhz #:output-scale #:output-transform
    #:output-enabled-p #:output-primary-p #:output-available-modes #:output-extra
@@ -116,7 +116,8 @@ the last resort for a display without any EDID."
             (t (format nil "port-~(~16,'0X~)" (fnv1a-64 (clean name))))))))
 
 (defclass display-output ()
-  ((name :initarg :name :reader output-name)
+  ((id :initarg :id :initform nil :reader output-id) ; live HAL generation, never persisted
+   (name :initarg :name :reader output-name)
    (make :initarg :make :initform "" :reader output-make)
    (model :initarg :model :initform "" :reader output-model)
    (serial :initarg :serial :initform "" :reader output-serial)
@@ -155,7 +156,7 @@ the last resort for a display without any EDID."
 (defun copy-display-output (output)
   "Return an independent copy. Modes are immutable and stay shared."
   (make-instance 'display-output
-    :name (output-name output) :make (output-make output) :model (output-model output)
+    :id (output-id output) :name (output-name output) :make (output-make output) :model (output-model output)
     :serial (output-serial output) :edid-fingerprint (output-edid-fingerprint output)
     :x (output-x output) :y (output-y output) :width (output-width output)
     :height (output-height output) :refresh-mhz (output-refresh-mhz output)
@@ -689,7 +690,7 @@ Signal DISPLAY-CONFIG-ERROR when the file is not a valid version 1 profile list.
   "The requests the default adapter received, newest first, at most 32.")
 
 (defun apply-layout-in-memory (layout reason)
-  "Default apply adapter. It drives no hardware: it records the request.
+  "Record the configuration for sessions using the in-memory adapter.
 LAYOUT is a DISPLAY-PROFILE and REASON is :APPLY, :REVERT or :PROFILE. The
 manager itself holds the resulting in-memory outputs."
   (push (list :reason reason
@@ -700,10 +701,38 @@ manager itself holds the resulting in-memory outputs."
     (when tail (setf (cdr tail) nil)))
   t)
 
-(defvar *display-apply-fn* 'apply-layout-in-memory
-  "Function of a DISPLAY-PROFILE and a reason that makes the layout real.
-It returns normally on success and signals an error when the layout was
-refused. Batch 2 binds this to the wlr_output_manager_v1 adapter.")
+(defun apply-session-layout (layout reason)
+  (let ((session generix.session:*active-session*))
+    (if (or (null session) (not (typep (generix.session:session-backend session) 'generix.hal:c-hal-backend)))
+        (apply-layout-in-memory layout reason)
+        (let* ((outputs (profile-outputs layout))
+               (backend (generix.session:session-backend session))
+               (engine (generix.session:session-engine session))
+               (heads (loop for o in outputs collect
+                        (list :id (output-id o) :x (output-x o) :y (output-y o)
+                              :width (output-width o) :height (output-height o)
+                              :refresh-mhz (output-refresh-mhz o) :scale (output-scale o)
+                              :transform (position (output-transform o) *transforms*)
+                              :enabled (output-enabled-p o)))))
+          (unless (generix.hal:backend-apply-output-config backend heads)
+            (error "The compositor rejected the output configuration."))
+          ;; The HAL publishes logical geometry events. Primary and panel
+          ;; selection are compositor policy, applied only after backend success.
+          (let* ((primary (find-if #'output-primary-p outputs))
+                 (id (output-id primary)))
+            (multiple-value-bind (w h) (output-logical-size primary)
+              (setf (generix.tier1:engine-output-id engine) id
+                    (generix.tier1:engine-output-width engine) w
+                    (generix.tier1:engine-output-height engine) h))
+            (setf (generix.tier1:engine-panel-output-id engine)
+                  (if (profile-front-panel-output layout) (output-id (profile-front-panel-display layout)) 0))
+            (generix.session::%resize-top-bar session (generix.tier1:engine-output-width engine))
+            (generix.session::%sync-front-panel session :force t)
+            (generix.tier1:engine-reconfigure-surfaces engine)
+            t)))))
+
+(defvar *display-apply-fn* 'apply-session-layout
+  "Function of a complete display profile and reason. Signal an error on rejection.")
 
 (defun monotonic-ms ()
   (floor (* 1000 (get-internal-real-time)) internal-time-units-per-second))
@@ -721,7 +750,9 @@ refused. Batch 2 binds this to the wlr_output_manager_v1 adapter.")
                      (apply-error-cause condition)))))
 
 (defclass display-manager ()
-  ((layout :initform nil :accessor manager-layout)
+  ((backend :initform nil :accessor manager-backend)
+   (generation :initform -1 :accessor manager-generation)
+   (layout :initform nil :accessor manager-layout)
    (profiles :initform nil :accessor manager-profiles)
    (profiles-loaded-p :initform nil :accessor manager-profiles-loaded-p)
    (config-problem :initform nil :accessor manager-config-problem)
@@ -816,38 +847,55 @@ confirmation: it was kept before. An unknown set is adopted as reported."
     profile))
 
 (defun probe-session-outputs ()
-  "Describe the outputs of the running session. The HAL reports geometry only,
-so each output has a single mode and is identified by its position in the list."
   (let ((session generix.session:*active-session*))
     (when session
       (let ((engine (generix.session:session-engine session)))
-        (loop for entry in (generix.tier1:engine-list-outputs engine)
-              for index from 1
-              collect (make-instance 'display-output
-                        :name (format nil "OUTPUT-~D" index)
-                        :x (generix.tier1:output-entry-x entry)
-                        :y (generix.tier1:output-entry-y entry)
-                        :width (generix.tier1:output-entry-width entry)
-                        :height (generix.tier1:output-entry-height entry)
-                        :refresh-mhz 60000
-                        :primary-p (= (generix.tier1:output-entry-id entry)
-                                      (generix.tier1:engine-output-id engine))
-                        :available-modes
-                        (list (make-display-mode (generix.tier1:output-entry-width entry)
-                                                 (generix.tier1:output-entry-height entry)
-                                                 60000 t))))))))
+        (unless (typep (generix.session:session-backend session) 'generix.hal:c-hal-backend)
+          ;; Software framebuffer sessions have no physical connector metadata.
+          (return-from probe-session-outputs
+            (loop for e in (generix.tier1:engine-list-outputs engine) for i from 1
+                  for w = (generix.tier1:output-entry-width e) for h = (generix.tier1:output-entry-height e)
+                  collect (make-instance 'display-output :name (format nil "OUTPUT-~D" i)
+                            :id (generix.tier1:output-entry-id e)
+                            :x (generix.tier1:output-entry-x e) :y (generix.tier1:output-entry-y e)
+                            :primary-p (= (generix.tier1:output-entry-id e) (generix.tier1:engine-output-id engine))
+                            :available-modes (list (make-display-mode w h 60000 t))))))
+        (loop for head in (generix.hal:backend-probe-outputs (generix.session:session-backend session))
+              collect (destructuring-bind (&key id name make model serial x y width height refresh-mhz
+                                                 scale transform enabled modes) head
+                        (make-instance 'display-output :id id :name name :make make :model model :serial serial
+                          ;; Without a unit serial, two identical heads still need distinct rocker targets.
+                          :edid-fingerprint (if (plusp (length serial))
+                                                (compute-edid-fingerprint :make make :model model :serial serial)
+                                                (compute-edid-fingerprint :name name))
+                          :x x :y y :width width :height height :refresh-mhz refresh-mhz
+                          :scale scale :transform (nth transform *transforms*) :enabled-p enabled
+                          :primary-p (= id (generix.tier1:engine-output-id engine))
+                          :available-modes (loop for mode in modes collect (apply #'make-display-mode mode)))))))))
 
 (defvar *display-probe-fn* 'probe-session-outputs
   "Function of no arguments returning the connected outputs, or NIL when unknown.")
 
 (defun refresh-displays (&key (manager *display-manager*) force)
   "Probe the connected outputs and re-match profiles when the set changed."
+  (when (and (eq *display-probe-fn* 'probe-session-outputs) generix.session:*active-session*)
+    (let ((eng (generix.session:session-engine generix.session:*active-session*)))
+      (unless (eq eng (manager-backend manager)) (setf force t))
+      (setf (manager-backend manager) eng
+            (manager-generation manager) (generix.tier1::engine-output-generation eng))))
   (let ((probed (funcall *display-probe-fn*)))
-    (when (and probed
+    (cond ((and probed
                (or force (null (manager-layout manager))
                    (not (equal (fingerprint-set probed)
                                (profile-fingerprint-set (manager-layout manager))))))
-      (update-connected-displays probed :manager manager)))
+      (update-connected-displays probed :manager manager))
+          ((and probed (eq :idle (manager-state manager))
+                (or (not (layout= probed (profile-outputs (manager-layout manager))))
+                    (not (equal (mapcar #'output-id probed)
+                                (mapcar #'output-id (profile-outputs (manager-layout manager)))))))
+           (setf (manager-layout manager)
+                 (make-display-profile probed :front-panel-output (profile-front-panel-output (manager-layout manager))))
+           (announce manager :connected))))
   (manager-layout manager))
 
 (defun apply-display-layout (outputs &key front-panel-output (manager *display-manager*)
@@ -922,12 +970,14 @@ signalled after the confirmation has ended."
       ;; Leave the pending state first: a failing backend must not be retried
       ;; on every frame by the countdown.
       (setf (manager-state manager) :idle (manager-snapshot manager) nil)
-      (unwind-protect
-           (when previous
-             (setf (manager-layout manager) previous)
-             (funcall *display-apply-fn* previous :revert))
-        (announce manager reason))
-      reason)))
+      (handler-case
+          (when previous
+            (funcall *display-apply-fn* previous :revert)
+            (setf (manager-layout manager) previous))
+        (error (condition)
+          (announce manager :failed)
+          (error 'display-apply-error :cause condition)))
+      (announce manager reason))))
 
 (defun tick-display-confirm (now-ms &key (manager *display-manager*))
   "Advance the confirmation countdown to NOW-MS.
@@ -944,6 +994,14 @@ Return NIL when nothing is pending, the milliseconds left while waiting, or
 
 (defun poll-displays (front-panel ticks)
   (declare (ignore front-panel ticks))
+  (let ((s generix.session:*active-session*) (manager *display-manager*))
+    (when (and s (eq *display-probe-fn* 'probe-session-outputs))
+      (let* ((eng (generix.session:session-engine s))
+             (generation (generix.tier1::engine-output-generation eng))
+             (changed-session (not (eq eng (manager-backend manager)))))
+        (when (or changed-session (/= generation (manager-generation manager)))
+          (setf (manager-backend manager) eng (manager-generation manager) generation)
+          (refresh-displays :manager manager :force changed-session)))))
   (when (eq (manager-state *display-manager*) :pending-confirm)
     (tick-display-confirm (funcall *display-clock-fn*))))
 (pushnew 'poll-displays quota::*panel-pollers*)

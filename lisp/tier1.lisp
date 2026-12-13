@@ -14,6 +14,7 @@
   (ext nil))
 
 (defstruct surface-entry
+  (output-id 0 :type (unsigned-byte 64))
   (id 0 :type (unsigned-byte 64))
   (kind :foreign :type symbol)           ;; :foreign (Wayland) or :native (Lisp window)
   (texture-id 0 :type (unsigned-byte 64)) ;; GPU texture handle for :native windows
@@ -55,6 +56,10 @@
   (scene-dirty-p t :type boolean)
   (emergency-triggered-p nil :type boolean)
   (output-id 0 :type (unsigned-byte 64))
+  (geometry-generation 0 :type fixnum)
+  (output-generation 0 :type fixnum)
+  (focused-output-id 0 :type (unsigned-byte 64))
+  (panel-output-id 0 :type (unsigned-byte 64))
   (output-width 1920 :type (unsigned-byte 32))
   (output-height 1080 :type (unsigned-byte 32))
   (outputs (make-array +max-managed-outputs+) :type simple-vector)
@@ -102,8 +107,7 @@
 ;;; ---------------------------------------------------------------------------
 
 (declaim (inline %entry-visible-p %entry-tiled-visible-p %entry-floating-visible-p
-                 %work-bounds %emit-backdrop %emit-window-chrome %emit-one-window %emit-bars
-                 %emit-fullscreen-if-active))
+                 %work-bounds %emit-backdrop %emit-window-chrome %emit-one-window %emit-bars))
 
 (defun %entry-visible-p (engine entry)
   (declare (type tier1-engine engine)
@@ -141,34 +145,48 @@
       (max 1 (- h (if insets (+ (engine-foreign-inset-top engine) (engine-foreign-inset-bottom engine)) 0)))
       flags)))
 
-(defun %work-bounds (engine)
-  "Return (VALUES WORK-Y WORK-W WORK-H) accounting for optional top bar, Front Panel, and overlay."
-  (declare (type tier1-engine engine)
-           (optimize (speed 3) (safety 1)))
-  (let* ((out-w (float (engine-output-width engine) 1.0f0))
-         (out-h (float (engine-output-height engine) 1.0f0))
-         (has-top (/= (engine-top-bar-texture engine) +hal-handle-null+))
-         (top-h (if has-top (aref (engine-top-bar-rect engine) 3) 0.0f0))
-         (has-ov (and (/= (engine-overlay-texture engine) +hal-handle-null+) (not (getf (engine-ext engine) :switcher))))
-         (ov-h (if has-ov (+ (aref (engine-overlay-rect engine) 3) 8.0f0) 0.0f0))
-         (has-fp (/= (engine-front-panel-texture engine) +hal-handle-null+))
-         (fp-h (if has-fp (+ (aref (engine-front-panel-rect engine) 3) 6.0f0) 0.0f0))
-         (bot-h (max ov-h fp-h)))
-    (values top-h out-w (max 120.0f0 (- out-h top-h bot-h)))))
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(surface-entry-output-id engine-focused-output-id engine-panel-output-id
+            engine-find-output engine-panel-output engine-move-to-output)))
 
-(defun %emit-backdrop (engine fbuf-sap off-ops)
-  "Emit base clear + optional cached procedural BGRA backdrop texture (0 B GC)."
-  (declare (type tier1-engine engine)
-           (type sb-sys:system-area-pointer fbuf-sap)
-           (type (unsigned-byte 32) off-ops)
-           (optimize (speed 3) (safety 1)))
-  (frame-buffer-emit-clear fbuf-sap off-ops (engine-clear-rgba engine))
-  (let ((btex (engine-backdrop-texture engine)))
-    (when (/= btex +hal-handle-null+)
-      (frame-buffer-emit-textured-quad fbuf-sap off-ops btex
-                                       0.0f0 0.0f0
-                                       (float (engine-output-width engine) 1.0f0)
-                                       (float (engine-output-height engine) 1.0f0)))))
+(defun engine-find-output (engine id)
+  (loop for i below (engine-output-count engine)
+        for o = (the output-entry (svref (engine-outputs engine) i))
+        when (and (output-entry-active-p o) (= (output-entry-id o) id)) return o))
+
+(defun engine-panel-output (engine)
+  (or (engine-find-output engine (engine-panel-output-id engine))
+      (engine-find-output engine (engine-output-id engine))))
+
+(defun output-work-area (engine output)
+  (let* ((primary (or (null output) (= (output-entry-id output) (engine-output-id engine))))
+         (top (if (and (eq output (engine-panel-output engine)) (/= (engine-top-bar-texture engine) +hal-handle-null+))
+                  (truncate (aref (engine-top-bar-rect engine) 3)) 0))
+         (panel (if (and (eq output (engine-panel-output engine))
+                         (/= (engine-front-panel-texture engine) +hal-handle-null+))
+                    (+ 6 (truncate (aref (engine-front-panel-rect engine) 3))) 0))
+         (overlay (if (and primary (/= (engine-overlay-texture engine) +hal-handle-null+)
+                           (not (getf (engine-ext engine) :switcher)))
+                      (+ 8 (truncate (aref (engine-overlay-rect engine) 3))) 0)))
+    (values (if output (output-entry-x output) 0) (+ top (if output (output-entry-y output) 0))
+            (if output (output-entry-width output) (engine-output-width engine))
+            (max 1 (- (if output (output-entry-height output) (engine-output-height engine))
+                      top (max panel overlay))))))
+
+(defun %work-bounds (engine)
+  (multiple-value-bind (x y w h) (output-work-area engine (engine-find-output engine (engine-output-id engine)))
+    (declare (ignore x))
+    (values (float y 1f0) (float w 1f0) (float h 1f0))))
+
+(defun %emit-backdrop (engine sap off)
+  (frame-buffer-emit-clear sap off (engine-clear-rgba engine))
+  (unless (zerop (engine-backdrop-texture engine))
+    (dotimes (i (engine-output-count engine))
+      (let ((o (the output-entry (svref (engine-outputs engine) i))))
+        (when (output-entry-active-p o)
+          (frame-buffer-emit-textured-quad sap off (engine-backdrop-texture engine)
+            (float (output-entry-x o) 1f0) (float (output-entry-y o) 1f0)
+            (float (output-entry-width o) 1f0) (float (output-entry-height o) 1f0)))))))
 
 (defun %emit-window-chrome (engine fbuf-sap off-ops sid kind x y w h)
   (declare (type tier1-engine engine)
@@ -268,64 +286,6 @@
                                          (aref r 0) (aref r 1) (aref r 2) (aref r 3)))))
   (%emit-overlay engine fbuf-sap off-ops))
 
-(defun %emit-fullscreen-if-active (engine fbuf-sap off-ops)
-  "If session is locked OR a surface on active Activity is fullscreen, emit ONLY it (0 B GC) and return T."
-  (declare (type tier1-engine engine)
-           (type sb-sys:system-area-pointer fbuf-sap)
-           (type (unsigned-byte 32) off-ops)
-           (optimize (speed 3) (safety 1)))
-  (when (engine-locked-p engine)
-    (let ((ow (float (engine-output-width engine) 1.0f0))
-          (oh (float (engine-output-height engine) 1.0f0))
-          (ltex (engine-lock-texture engine)))
-      (frame-buffer-emit-clear fbuf-sap off-ops #x0E1218FF)
-      (when (/= ltex +hal-handle-null+)
-        (frame-buffer-emit-textured-quad fbuf-sap off-ops ltex 0.0f0 0.0f0 ow oh)))
-    (return-from %emit-fullscreen-if-active t))
-  (let ((fs-id (engine-fullscreen-surface-id engine)))
-    (when (/= fs-id +hal-handle-null+)
-      (let ((n (engine-surface-count engine))
-            (surfaces (engine-surfaces engine)))
-        (declare (type fixnum n))
-        (dotimes (i n)
-          (let ((entry (the surface-entry (svref surfaces i))))
-            (when (and (%entry-visible-p engine entry)
-                       (= (surface-entry-id entry) fs-id))
-              (let ((ow (float (engine-output-width engine) 1.0f0))
-                    (oh (float (engine-output-height engine) 1.0f0)))
-                (frame-buffer-emit-clear fbuf-sap off-ops #x000000FF)
-                (if (eq (surface-entry-kind entry) :foreign)
-                    (frame-buffer-emit-foreign-surface fbuf-sap off-ops fs-id 0.0f0 0.0f0 ow oh)
-                    (when (/= (surface-entry-texture-id entry) +hal-handle-null+)
-                      (frame-buffer-emit-textured-quad fbuf-sap off-ops
-                                                       (surface-entry-texture-id entry)
-                                                       0.0f0 0.0f0 ow oh))))
-              (when (getf (engine-ext engine) :switcher) (%emit-overlay engine fbuf-sap off-ops))
-              (return-from %emit-fullscreen-if-active t))))))
-    nil))
-
-(defun %emit-visible-windows (engine fbuf-sap off-ops rects)
-  "Emit tiled windows in painter's order (chrome then window content) with zero GC consing."
-  (declare (type tier1-engine engine)
-           (type sb-sys:system-area-pointer fbuf-sap)
-           (type (unsigned-byte 32) off-ops)
-           (type (simple-array single-float (*)) rects)
-           (optimize (speed 3) (safety 1)))
-  (let ((n (engine-surface-count engine))
-        (surfaces (engine-surfaces engine))
-        (slot-i 0))
-    (declare (type fixnum n slot-i))
-    (dotimes (i n)
-      (let ((entry (the surface-entry (svref surfaces i))))
-        (when (%entry-tiled-visible-p engine entry)
-          (let* ((base (* slot-i 4))
-                 (x (aref rects (+ base 0)))
-                 (y (aref rects (+ base 1)))
-                 (w (aref rects (+ base 2)))
-                 (h (aref rects (+ base 3))))
-            (%emit-one-window engine fbuf-sap off-ops entry x y w h)
-            (incf slot-i)))))))
-
 (defun %emit-floating-windows (engine fbuf-sap off-ops)
   "Emit visible floating windows in ascending Z-order (shadow + chrome + surface/quad)
 using only per-frame arena scratch (0 GC bytes). Foreign and native windows interleave
@@ -383,98 +343,6 @@ cleanly in true painter's order."
 ;;; Zero-Cons Arena Layouts (Tile Foreign + Native Windows, Float Above in Z-Order!)
 ;;; ---------------------------------------------------------------------------
 
-(defun default-tiled-layout (engine fbuf-sap)
-  "Side-by-side equal-width tiling layout (unified foreign + native + floating windows)."
-  (declare (type tier1-engine engine)
-           (type sb-sys:system-area-pointer fbuf-sap)
-           (optimize (speed 3) (safety 1)))
-  (let* ((off-ops (engine-fbuf-off-ops engine))
-         (n (engine-surface-count engine))
-         (active-n 0)
-         (surfaces (engine-surfaces engine)))
-    (declare (type fixnum n active-n))
-    (when (%emit-fullscreen-if-active engine fbuf-sap off-ops)
-      (return-from default-tiled-layout t))
-    (dotimes (i n)
-      (when (%entry-tiled-visible-p engine (the surface-entry (svref surfaces i)))
-        (incf active-n)))
-    (%emit-backdrop engine fbuf-sap off-ops)
-    (when (> active-n 0)
-      (multiple-value-bind (work-y out-w work-h) (%work-bounds engine)
-        (let* ((rects (make-array (* active-n 4) :element-type 'single-float))
-               (gap (engine-window-gap engine))
-               (tile-w (/ (- out-w (* gap (float (1+ active-n) 1.0f0)))
-                          (float active-n 1.0f0)))
-               (tile-h (- work-h (* 2.0f0 gap)))
-               (slot-i 0))
-          (declare (type fixnum slot-i))
-          (dotimes (i n)
-            (when (%entry-tiled-visible-p engine (the surface-entry (svref surfaces i)))
-              (let ((base (* slot-i 4))
-                    (x (+ gap (* (float slot-i 1.0f0) (+ tile-w gap))))
-                    (y (+ work-y gap)))
-                (setf (aref rects (+ base 0)) x
-                      (aref rects (+ base 1)) y
-                      (aref rects (+ base 2)) tile-w
-                      (aref rects (+ base 3)) tile-h)
-                (incf slot-i))))
-          (%emit-visible-windows engine fbuf-sap off-ops rects))))
-    (%emit-floating-windows engine fbuf-sap off-ops)
-    (%emit-bars engine fbuf-sap off-ops)
-    t))
-
-(defun master-stack-layout (engine fbuf-sap)
-  "Master-stack tiling layout (56% master left, stacked right; unified foreign + native + floating)."
-  (declare (type tier1-engine engine)
-           (type sb-sys:system-area-pointer fbuf-sap)
-           (optimize (speed 3) (safety 1)))
-  (let* ((off-ops (engine-fbuf-off-ops engine))
-         (n (engine-surface-count engine))
-         (active-n 0)
-         (surfaces (engine-surfaces engine)))
-    (declare (type fixnum n active-n))
-    (when (%emit-fullscreen-if-active engine fbuf-sap off-ops)
-      (return-from master-stack-layout t))
-    (dotimes (i n)
-      (when (%entry-tiled-visible-p engine (the surface-entry (svref surfaces i)))
-        (incf active-n)))
-    (%emit-backdrop engine fbuf-sap off-ops)
-    (when (> active-n 0)
-      (multiple-value-bind (work-y out-w work-h) (%work-bounds engine)
-        (let* ((rects (make-array (* active-n 4) :element-type 'single-float))
-               (gap (engine-window-gap engine))
-               (inner-w (- out-w (* 2.0f0 gap)))
-               (inner-h (- work-h (* 2.0f0 gap)))
-               (master-w (if (= active-n 1) inner-w (* (- inner-w gap) 0.56f0)))
-               (stack-w (if (= active-n 1) 0.0f0 (- inner-w master-w gap)))
-               (stack-n (max 1 (1- active-n)))
-               (stack-h (if (= active-n 1)
-                            inner-h
-                            (/ (- inner-h (* gap (float (1- stack-n) 1.0f0)))
-                               (float stack-n 1.0f0))))
-               (slot-i 0))
-          (declare (type fixnum slot-i stack-n))
-          (dotimes (i n)
-            (when (%entry-tiled-visible-p engine (the surface-entry (svref surfaces i)))
-              (let ((base (* slot-i 4)))
-                (if (= slot-i 0)
-                    (setf (aref rects (+ base 0)) gap
-                          (aref rects (+ base 1)) (+ work-y gap)
-                          (aref rects (+ base 2)) master-w
-                          (aref rects (+ base 3)) inner-h)
-                    (let* ((si (1- slot-i))
-                           (sx (+ gap master-w gap))
-                           (sy (+ work-y gap (* (float si 1.0f0) (+ stack-h gap)))))
-                      (setf (aref rects (+ base 0)) sx
-                            (aref rects (+ base 1)) sy
-                            (aref rects (+ base 2)) stack-w
-                            (aref rects (+ base 3)) stack-h)))
-                (incf slot-i))))
-          (%emit-visible-windows engine fbuf-sap off-ops rects))))
-    (%emit-floating-windows engine fbuf-sap off-ops)
-    (%emit-bars engine fbuf-sap off-ops)
-    t))
-
 (defconstant +tab-bar-height+ 28)
 
 (defvar *tab-bar-owner* nil)
@@ -494,77 +362,68 @@ cleanly in true painter's order."
           (aref r 3) (float h 1.0f0)))
   texture-id)
 
-(defun monocle-layout (engine fbuf-sap)
-  "Monocle / fullscreen-within-bar layout showing focused tiled window + any floating windows above."
-  (declare (type tier1-engine engine)
-           (type sb-sys:system-area-pointer fbuf-sap)
-           (optimize (speed 3) (safety 1)))
-  (let* ((off-ops (engine-fbuf-off-ops engine))
-         (n (engine-surface-count engine))
-         (surfaces (engine-surfaces engine))
-         (foc-id (engine-focused-surface-id engine))
-         (chosen nil))
-    (declare (type fixnum n))
-    (when (%emit-fullscreen-if-active engine fbuf-sap off-ops)
-      (return-from monocle-layout t))
+(defun selected-tile-id (engine output focus)
+  (if (and focus (%entry-tiled-visible-p engine focus) output
+           (= (surface-entry-output-id focus) (output-entry-id output)))
+      (surface-entry-id focus)
+      (and output (getf (output-entry-ext output) :selected))))
+
+(defun emit-desktop-layout (engine sap)
+  "Paint the same output-local geometries used for configure and pointer routing."
+  (let* ((off (engine-fbuf-off-ops engine)) (n (engine-surface-count engine))
+         (stacked (member (engine-layout-mode engine) '(:monocle :tabbed)))
+         (focus (and stacked (%find-surface-entry engine (engine-focused-surface-id engine))))
+         (chosen (make-array +max-managed-outputs+ :element-type 'fixnum :initial-element -1))
+         (fs nil))
+    (when (engine-locked-p engine)
+      (frame-buffer-emit-clear sap off #x0E1218FF)
+      (dotimes (i (engine-output-count engine))
+        (let ((o (the output-entry (svref (engine-outputs engine) i))))
+          (when (and (output-entry-active-p o) (plusp (engine-lock-texture engine)))
+            (frame-buffer-emit-textured-quad sap off (engine-lock-texture engine)
+              (float (output-entry-x o) 1f0) (float (output-entry-y o) 1f0)
+              (float (output-entry-width o) 1f0) (float (output-entry-height o) 1f0)))))
+      (return-from emit-desktop-layout t))
+    (%emit-backdrop engine sap off)
     (dotimes (i n)
-      (let ((entry (the surface-entry (svref surfaces i))))
-        (when (%entry-tiled-visible-p engine entry)
-          (when (or (null chosen) (= (surface-entry-id entry) foc-id))
-            (setf chosen entry)))))
-    (%emit-backdrop engine fbuf-sap off-ops)
-    (when chosen
-      (multiple-value-bind (work-y out-w work-h) (%work-bounds engine)
-        (let* ((gap (engine-window-gap engine))
-               (x gap)
-               (y (+ work-y gap))
-               (w (- out-w (* 2.0f0 gap)))
-               (h (- work-h (* 2.0f0 gap))))
-          (%emit-one-window engine fbuf-sap off-ops chosen x y w h))))
-    (%emit-floating-windows engine fbuf-sap off-ops)
-    (%emit-bars engine fbuf-sap off-ops)
+      (let ((e (the surface-entry (svref (engine-surfaces engine) i))))
+        (when (%entry-visible-p engine e)
+          (when (= (surface-entry-id e) (engine-fullscreen-surface-id engine)) (setf fs e))
+          (when (and stacked (not (surface-entry-floating-p e)))
+            (let ((slot (or (position (surface-entry-output-id e) (engine-outputs engine)
+                                      :key #'output-entry-id :end (engine-output-count engine)) 0)))
+              (when (or (minusp (aref chosen slot))
+                        (eql (surface-entry-id e) (selected-tile-id engine (svref (engine-outputs engine) slot) focus)))
+                (setf (aref chosen slot) i)))))))
+    (dotimes (i n)
+      (let ((e (the surface-entry (svref (engine-surfaces engine) i))))
+        (when (and (%entry-tiled-visible-p engine e) (or (not stacked) (position i chosen)))
+          (%emit-one-window engine sap off e (float (surface-entry-x e) 1f0) (float (surface-entry-y e) 1f0)
+                            (float (surface-entry-width e) 1f0) (float (surface-entry-height e) 1f0)))))
+    (when (and (eq (engine-layout-mode engine) :tabbed) (eq engine *tab-bar-owner*) (plusp *tab-bar-texture*))
+      (let ((r *tab-bar-rect*))
+        (frame-buffer-emit-textured-quad sap off *tab-bar-texture* (aref r 0) (aref r 1) (aref r 2) (aref r 3))))
+    (when (eq (engine-layout-mode engine) :tabbed)
+      (loop for (texture x y w h) in (getf (engine-ext engine) :tab-quads) do
+        (frame-buffer-emit-textured-quad sap off texture x y w h)))
+    (%emit-floating-windows engine sap off)
+    (%emit-bars engine sap off)
+    (when fs
+      (let ((x (float (surface-entry-x fs) 1f0)) (y (float (surface-entry-y fs) 1f0))
+            (w (float (surface-entry-width fs) 1f0)) (h (float (surface-entry-height fs) 1f0)))
+        (frame-buffer-emit-rect sap off x y w h :fill-rgba #x000000ff :border-rgba 0 :border-w 0f0)
+        (if (eq (surface-entry-kind fs) :foreign)
+            (frame-buffer-emit-foreign-surface sap off (surface-entry-id fs) x y w h)
+            (frame-buffer-emit-textured-quad sap off (surface-entry-texture-id fs) x y w h))
+        (when (getf (engine-ext engine) :switcher) (%emit-overlay engine sap off))))
     t))
 
-(defun tabbed-layout (engine fbuf-sap)
-  "Motif tabbed container layout: folder-tab strip across the top + active tiled window maximized beneath."
-  (declare (type tier1-engine engine)
-           (type sb-sys:system-area-pointer fbuf-sap)
-           (optimize (speed 3) (safety 1)))
-  (let* ((off-ops (engine-fbuf-off-ops engine))
-         (n (engine-surface-count engine))
-         (surfaces (engine-surfaces engine))
-         (foc-id (engine-focused-surface-id engine))
-         (chosen nil))
-    (declare (type fixnum n))
-    (when (%emit-fullscreen-if-active engine fbuf-sap off-ops)
-      (return-from tabbed-layout t))
-    (dotimes (i n)
-      (let ((entry (the surface-entry (svref surfaces i))))
-        (when (%entry-tiled-visible-p engine entry)
-          (when (or (null chosen) (= (surface-entry-id entry) foc-id))
-            (setf chosen entry)))))
-    (%emit-backdrop engine fbuf-sap off-ops)
-    (when chosen
-      (multiple-value-bind (work-y out-w work-h) (%work-bounds engine)
-        (let* ((gap (engine-window-gap engine))
-               (tab-h (float +tab-bar-height+ 1.0f0))
-               (x gap)
-               (y (+ work-y gap tab-h))
-               (w (- out-w (* 2.0f0 gap)))
-               (h (max 64.0f0 (- work-h (* 2.0f0 gap) tab-h))))
-          (when (and (eq *tab-bar-owner* engine)
-                     (/= *tab-bar-texture* +hal-handle-null+))
-            (let ((r *tab-bar-rect*))
-              (frame-buffer-emit-textured-quad fbuf-sap off-ops *tab-bar-texture*
-                                               (aref r 0) (aref r 1) (aref r 2) (aref r 3))))
-          (%emit-one-window engine fbuf-sap off-ops chosen x y w h))))
-    (%emit-floating-windows engine fbuf-sap off-ops)
-    (%emit-bars engine fbuf-sap off-ops)
-    t))
-
-(defun floating-layout (engine fbuf-sap)
-  ;; Float by default. A rule can still explicitly tile a client under the floats.
-  (default-tiled-layout engine fbuf-sap))
+(defun default-tiled-layout (engine sap) (emit-desktop-layout engine sap))
+(defun master-stack-layout (engine sap) (emit-desktop-layout engine sap))
+(defun monocle-layout (engine sap) (emit-desktop-layout engine sap))
+(defun tabbed-layout (engine sap) (emit-desktop-layout engine sap))
+(defun floating-layout (engine sap) (emit-desktop-layout engine sap))
+(defun bsp-layout (engine sap) (emit-desktop-layout engine sap))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Engine Construction, Window Registry, Activities & WM Navigation
@@ -596,7 +455,18 @@ cleanly in true painter's order."
         for o = (svref (engine-outputs engine) i)
         when (output-entry-active-p o) collect o))
 
+(defun translate-output-windows (engine old-id new-id dx dy)
+  ;; Floating and unmaximize coordinates are global, including on inactive activities.
+  (loop for i below (engine-surface-count engine) for e = (svref (engine-surfaces engine) i)
+        when (and (surface-entry-active-p e) (= old-id (surface-entry-output-id e))) do
+          (setf (surface-entry-output-id e) new-id)
+          (when (plusp (surface-entry-float-width e))
+            (incf (surface-entry-float-x e) dx) (incf (surface-entry-float-y e) dy))
+          (let ((saved (getf (surface-entry-ext e) :before-maximize)))
+            (when saved (incf (second saved) dx) (incf (third saved) dy)))))
+
 (defun %upsert-output (engine oid ox oy ow oh scale-fp)
+  (incf (engine-output-generation engine))
   (let ((outs (engine-outputs engine))
         (n (engine-output-count engine))
         (found nil))
@@ -615,6 +485,9 @@ cleanly in true painter's order."
         (setf found (the output-entry (svref outs n)))
         (incf (engine-output-count engine))))
     (when found
+      (unless (output-entry-active-p found) (setf (output-entry-ext found) nil))
+      (when (output-entry-active-p found)
+        (translate-output-windows engine oid oid (- ox (output-entry-x found)) (- oy (output-entry-y found))))
       (setf (output-entry-id found) oid
             (output-entry-x found) ox
             (output-entry-y found) oy
@@ -625,20 +498,21 @@ cleanly in true painter's order."
     found))
 
 (defun %remove-output (engine oid)
-  (let ((outs (engine-outputs engine))
-        (n (engine-output-count engine)))
-    (dotimes (i n)
-      (let ((o (the output-entry (svref outs i))))
-        (when (and (output-entry-active-p o) (= (output-entry-id o) oid))
-          (setf (output-entry-active-p o) nil
-                (output-entry-id o) +hal-handle-null+))))
-    (when (= (engine-output-id engine) oid)
-      (let ((fallback (first (engine-list-outputs engine))))
-        (if fallback
-            (setf (engine-output-id engine) (output-entry-id fallback)
-                  (engine-output-width engine) (output-entry-width fallback)
-                  (engine-output-height engine) (output-entry-height fallback))
-            (setf (engine-output-id engine) +hal-handle-null+))))))
+  (incf (engine-output-generation engine))
+  (let ((old (engine-find-output engine oid)))
+    (when old
+      (setf (output-entry-active-p old) nil)
+      (let* ((fallback (or (engine-find-output engine (engine-output-id engine))
+                           (first (engine-list-outputs engine))))
+             (id (if fallback (output-entry-id fallback) +hal-handle-null+)))
+        (when (= (engine-output-id engine) oid)
+          (setf (engine-output-id engine) id)
+          (when fallback
+            (setf (engine-output-width engine) (output-entry-width fallback)
+                  (engine-output-height engine) (output-entry-height fallback))))
+        (when (= (engine-focused-output-id engine) oid) (setf (engine-focused-output-id engine) id))
+        (translate-output-windows engine oid id (- (if fallback (output-entry-x fallback) 0) (output-entry-x old))
+                                                (- (if fallback (output-entry-y fallback) 0) (output-entry-y old)))))))
 
 (defun destroy-tier1-engine (engine)
   (when (engine-arena engine)
@@ -655,13 +529,16 @@ cleanly in true painter's order."
         when (surface-entry-active-p entry)
           collect entry))
 
+(defvar *listing-output* nil "Optional monitor filter for output-local tab presentations.")
+
 (defun engine-list-active-surfaces (engine)
   "Return active windows belonging to ENGINE's current Activity."
   (let ((act (engine-active-activity engine)))
     (loop for i below (engine-surface-count engine)
           for entry = (svref (engine-surfaces engine) i)
           when (and (surface-entry-active-p entry)
-                    (eq (surface-entry-activity entry) act))
+                    (eq (surface-entry-activity entry) act)
+                      (or (null *listing-output*) (= *listing-output* (surface-entry-output-id entry))))
             collect entry)))
 
 (defun engine-surface-at-point (engine sx sy)
@@ -679,7 +556,9 @@ Checks floating windows in descending Z-order first, then tiled windows."
     ;; 0) Fullscreen surface covers entire output
     (when (/= fs-id +hal-handle-null+)
       (let ((fse (%find-surface-entry engine fs-id)))
-        (when (and fse (eq (surface-entry-activity fse) act))
+        (when (and fse (eq (surface-entry-activity fse) act)
+                   (<= (surface-entry-x fse) ix) (< ix (+ (surface-entry-x fse) (surface-entry-width fse)))
+                   (<= (surface-entry-y fse) iy) (< iy (+ (surface-entry-y fse) (surface-entry-height fse))))
           (return-from engine-surface-at-point fse))))
     ;; 1) Topmost floating window covering (ix, iy)
     (loop for i below (engine-surface-count engine)
@@ -709,7 +588,10 @@ Checks floating windows in descending Z-order first, then tiled windows."
                       (< iy (+ (surface-entry-y entry) (surface-visible-height entry))))
               do (if (or (not stacked-p) (= (surface-entry-id entry) foc-id))
                      (return-from engine-surface-at-point entry)
-                     (unless fallback-tiled (setf fallback-tiled entry))))
+                     (when (or (null fallback-tiled)
+                               (eql (surface-entry-id entry)
+                                    (selected-tile-id engine (engine-find-output engine (surface-entry-output-id entry)) nil)))
+                       (setf fallback-tiled entry))))
       fallback-tiled)))
 
 (defun %find-surface-entry (engine sid)
@@ -746,108 +628,83 @@ Checks floating windows in descending Z-order first, then tiled windows."
                        (if horizontal (+ x first space) x) (if horizontal y (+ y first space))
                        (if horizontal second w) (if horizontal h second) (not horizontal) ratio gap place))))
 
-(defun bsp-layout (engine sap)
-  "Emit the cached BSP leaves used for configure and hit-testing."
-  (declare (type tier1-engine engine) (optimize (speed 3)))
-  (let ((off (engine-fbuf-off-ops engine)))
-    (unless (%emit-fullscreen-if-active engine sap off)
-      (%emit-backdrop engine sap off)
-      (dotimes (i (engine-surface-count engine))
-        (let ((entry (the surface-entry (svref (engine-surfaces engine) i))))
-          (when (%entry-tiled-visible-p engine entry)
-            (%emit-one-window engine sap off entry (float (surface-entry-x entry) 1f0)
-                              (float (surface-entry-y entry) 1f0) (float (surface-entry-width entry) 1f0)
-                              (float (surface-entry-height entry) 1f0)))))
-      (%emit-floating-windows engine sap off)
-      (%emit-bars engine sap off))
-    t))
+(defun reconfigure-output (engine output active)
+  (multiple-value-bind (origin-x work-y out-w work-h) (output-work-area engine output)
+    (let* ((tiled (remove-if #'surface-entry-floating-p active))
+           (floating (remove-if-not #'surface-entry-floating-p active))
+           (n (length tiled)))
+      (flet ((apply-geom (entry tx ty w h &optional (cfg-flags 1))
+               (when (or (/= (surface-entry-width entry) w)
+                         (/= (surface-entry-height entry) h))
+                 (setf (surface-entry-chrome-dirty-p entry) t))
+               (setf (surface-entry-x entry) (+ origin-x tx)
+                     (surface-entry-y entry) ty
+                     (surface-entry-width entry) w
+                     (surface-entry-height entry) h)
+               (when (eq (surface-entry-kind entry) :foreign)
+                 (configure-entry engine entry w h cfg-flags))))
+        ;; Tiled windows
+        (when (> n 0)
+          (let* ((gap (min (truncate (engine-window-gap engine)) (floor out-w (+ n 2)) (floor work-h (+ n 2))))
+                 (inner-w (- out-w (* 2 gap)))
+                 (inner-h (- work-h (* 2 gap))))
+            (ecase (engine-layout-mode engine)
+              ((:tiled :floating)
+               (let ((tile-w (max 1 (truncate (- out-w (* gap (1+ n))) n)))
+                     (tile-h (max 1 inner-h)))
+                 (loop for entry in tiled
+                       for idx from 0 do
+                         (apply-geom entry (+ gap (* idx (+ tile-w gap))) (+ work-y gap)
+                                     tile-w tile-h 1))))
+              (:bsp
+               (partition-bsp tiled n gap (+ work-y gap) (max 1 inner-w) (max 1 inner-h) t
+                              (getf (engine-ext engine) :bsp-ratio 1/2) gap #'apply-geom))
+              (:master-stack
+               (let* ((master-w (if (= n 1) inner-w (truncate (* (- inner-w gap) 0.56))))
+                      (stack-w (if (= n 1) 0 (max 1 (- inner-w master-w gap))))
+                      (stack-n (max 1 (1- n)))
+                      (stack-h (if (= n 1)
+                                   inner-h
+                                   (max 1 (truncate (- inner-h (* gap (1- stack-n))) stack-n)))))
+                 (loop for entry in tiled
+                       for idx from 0 do
+                         (if (= idx 0)
+                             (apply-geom entry gap (+ work-y gap) master-w inner-h 1)
+                             (apply-geom entry (+ gap master-w gap)
+                                         (+ work-y gap (* (1- idx) (+ stack-h gap)))
+                                         stack-w stack-h 1)))))
+              (:monocle
+               (dolist (entry tiled)
+                 (apply-geom entry gap (+ work-y gap) (max 1 inner-w) (max 1 inner-h))))
+              (:tabbed
+               (let ((tab-y (+ work-y gap +tab-bar-height+))
+                     (tab-h (max 1 (- inner-h +tab-bar-height+))))
+                 (dolist (entry tiled)
+                   (apply-geom entry gap tab-y (max 1 inner-w) tab-h)))))))
+        ;; Floating windows preserve explicit float geometry (flags: 9 = active+floating, 13 = active+maximized+floating)
+        (dolist (entry floating)
+          (apply-geom entry (- (surface-entry-float-x entry) origin-x) (surface-entry-float-y entry)
+                      (max 220 (surface-entry-float-width entry)) (max 140 (surface-entry-float-height entry))
+                      (if (getf (surface-entry-ext entry) :maximized) 13 9)))
+        (let ((fs (find (engine-fullscreen-surface-id engine) active :key #'surface-entry-id)))
+          (when fs
+            (setf (surface-entry-x fs) origin-x (surface-entry-y fs) (if output (output-entry-y output) 0)
+                  (surface-entry-width fs) out-w
+                  (surface-entry-height fs) (if output (output-entry-height output) (engine-output-height engine)))
+            (when (eq :foreign (surface-entry-kind fs))
+              (configure-entry engine fs out-w (surface-entry-height fs) 3))))))))
 
 (defun engine-reconfigure-surfaces (engine)
-  "Recompute geometry for tiled windows and apply floating geometry in the active Activity."
+  (incf (engine-geometry-generation engine))
   (setf (engine-scene-dirty-p engine) t)
-  (let* ((out-w (engine-output-width engine))
-         (out-h (engine-output-height engine))
-         (top-h (if (/= (engine-top-bar-texture engine) +hal-handle-null+)
-                    (truncate (aref (engine-top-bar-rect engine) 3))
-                    0))
-         (ov-h (if (and (/= (engine-overlay-texture engine) +hal-handle-null+) (not (getf (engine-ext engine) :switcher)))
-                   (+ (truncate (aref (engine-overlay-rect engine) 3)) 8)
-                   0))
-         (fp-h (if (/= (engine-front-panel-texture engine) +hal-handle-null+)
-                   (+ (truncate (aref (engine-front-panel-rect engine) 3)) 6)
-                   0))
-         (bot-h (max ov-h fp-h))
-         (work-y top-h)
-         (work-h (max 120 (- out-h top-h bot-h)))
-         (active (engine-list-active-surfaces engine))
-         (tiled (remove-if #'surface-entry-floating-p active))
-         (floating (remove-if-not #'surface-entry-floating-p active))
-         (n (length tiled)))
-    (flet ((apply-geom (entry tx ty w h &optional (cfg-flags 1))
-             (when (or (/= (surface-entry-width entry) w)
-                       (/= (surface-entry-height entry) h))
-               (setf (surface-entry-chrome-dirty-p entry) t))
-             (setf (surface-entry-x entry) tx
-                   (surface-entry-y entry) ty
-                   (surface-entry-width entry) w
-                   (surface-entry-height entry) h)
-             (when (eq (surface-entry-kind entry) :foreign)
-               (configure-entry engine entry w h cfg-flags))))
-      ;; Tiled windows
-      (when (> n 0)
-        (let* ((gap (truncate (engine-window-gap engine)))
-               (inner-w (- out-w (* 2 gap)))
-               (inner-h (- work-h (* 2 gap))))
-          (ecase (engine-layout-mode engine)
-            ((:tiled :floating)
-             (let ((tile-w (max 64 (truncate (- out-w (* gap (1+ n))) n)))
-                   (tile-h (max 64 inner-h)))
-               (loop for entry in tiled
-                     for idx from 0 do
-                       (apply-geom entry (+ gap (* idx (+ tile-w gap))) (+ work-y gap)
-                                   tile-w tile-h 1))))
-            (:bsp
-             (partition-bsp tiled n gap (+ work-y gap) (max 1 inner-w) (max 1 inner-h) t
-                            (getf (engine-ext engine) :bsp-ratio 1/2) gap #'apply-geom))
-            (:master-stack
-             (let* ((master-w (if (= n 1) inner-w (truncate (* (- inner-w gap) 0.56))))
-                    (stack-w (if (= n 1) 0 (max 64 (- inner-w master-w gap))))
-                    (stack-n (max 1 (1- n)))
-                    (stack-h (if (= n 1)
-                                 inner-h
-                                 (max 64 (truncate (- inner-h (* gap (1- stack-n))) stack-n)))))
-               (loop for entry in tiled
-                     for idx from 0 do
-                       (if (= idx 0)
-                           (apply-geom entry gap (+ work-y gap) master-w inner-h 1)
-                           (apply-geom entry (+ gap master-w gap)
-                                       (+ work-y gap (* (1- idx) (+ stack-h gap)))
-                                       stack-w stack-h 1)))))
-            (:monocle
-             (dolist (entry tiled)
-               (apply-geom entry gap (+ work-y gap) (max 64 inner-w) (max 64 inner-h))))
-            (:tabbed
-             (let ((tab-y (+ work-y gap +tab-bar-height+))
-                   (tab-h (max 64 (- inner-h +tab-bar-height+))))
-               (dolist (entry tiled)
-                 (apply-geom entry gap tab-y (max 64 inner-w) tab-h)))))))
-      ;; Floating windows preserve explicit float geometry (flags: 9 = active+floating, 13 = active+maximized+floating)
-      (dolist (entry floating)
-        (apply-geom entry (surface-entry-float-x entry) (surface-entry-float-y entry)
-                    (max 220 (surface-entry-float-width entry)) (max 140 (surface-entry-float-height entry))
-                    (if (getf (surface-entry-ext entry) :maximized) 13 9)))
-      ;; Fullscreen window overrides to full edge-to-edge output geometry with fullscreen state flag
-      (let ((fs-id (engine-fullscreen-surface-id engine)))
-        (when (/= fs-id +hal-handle-null+)
-          (let ((fse (%find-surface-entry engine fs-id)))
-            (when (and fse (eq (surface-entry-activity fse) (engine-active-activity engine)))
-              (setf (surface-entry-x fse) 0
-                    (surface-entry-y fse) 0
-                    (surface-entry-width fse) out-w
-                    (surface-entry-height fse) out-h
-                    (surface-entry-chrome-dirty-p fse) t)
-              (when (eq (surface-entry-kind fse) :foreign)
-                (configure-entry engine fse out-w out-h 3)))))))))
+  (let ((active (engine-list-active-surfaces engine)) (outputs (engine-list-outputs engine)))
+    (dolist (entry active)
+      (unless (engine-find-output engine (surface-entry-output-id entry))
+        (setf (surface-entry-output-id entry) (engine-output-id engine))))
+    (if outputs
+        (dolist (o outputs)
+          (reconfigure-output engine o (remove-if-not (lambda (e) (= (output-entry-id o) (surface-entry-output-id e))) active)))
+        (reconfigure-output engine nil active))))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (export '(activity-descriptor activity-name activity-layout engine-find-activity
@@ -923,6 +780,12 @@ Checks floating windows in descending Z-order first, then tiled windows."
 (defvar *window-mapped-hook* nil
   "Symbol-backed Tier 2 policy invoked once with ENGINE and a newly registered entry.")
 
+(defun new-window-output-id (engine)
+  (let ((focused (%find-surface-entry engine (engine-focused-surface-id engine))))
+    (cond (focused (surface-entry-output-id focused))
+          ((engine-find-output engine (engine-focused-output-id engine)) (engine-focused-output-id engine))
+          (t (engine-output-id engine)))))
+
 (defun engine-register-native-window (engine title &key (app-id "generix")
                                                         (activity (engine-active-activity engine))
                                                         peer)
@@ -935,6 +798,7 @@ Checks floating windows in descending Z-order first, then tiled windows."
            (entry (the surface-entry (svref (engine-surfaces engine) idx))))
       (incf (engine-next-native-id engine))
       (setf (surface-entry-id entry) nid
+            (surface-entry-output-id entry) (new-window-output-id engine)
             (surface-entry-ext entry) nil
             (surface-entry-kind entry) :native
             (surface-entry-texture-id entry) +hal-handle-null+
@@ -1017,7 +881,8 @@ Checks floating windows in descending Z-order first, then tiled windows."
 
 (defun %spawn-floated-entry (engine sid &key width height)
   "Float a newly spawned window with centered, gently cascaded geometry."
-  (multiple-value-bind (work-y out-w work-h) (%work-bounds engine)
+  (multiple-value-bind (left work-y out-w work-h)
+      (output-work-area engine (engine-find-output engine (surface-entry-output-id (%find-surface-entry engine sid))))
     (let* ((ow (truncate out-w))
            (wy (truncate work-y))
            (wh (truncate work-h))
@@ -1027,7 +892,7 @@ Checks floating windows in descending Z-order first, then tiled windows."
            (fh (max 220 (min (- wh 24) (or height (truncate (* wh 66) 100)))))
            (fx (max 12 (min (- ow fw 12) (+ (truncate (- ow fw) 2) step))))
            (fy (max (+ wy 8) (min (- (+ wy wh) fh 8) (+ wy (truncate (- wh fh) 2) step)))))
-      (engine-set-floating engine sid t :x fx :y fy :width fw :height fh))))
+      (engine-set-floating engine sid t :x (+ left fx) :y fy :width fw :height fh))))
 
 (defun engine-set-bsp-ratio (engine ratio)
   "Set the first child's share of each split, between 10% and 90%."
@@ -1184,8 +1049,9 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
             (getf (surface-entry-ext entry) :maximized) maximized)
       (unless maximized (remf (surface-entry-ext entry) :before-maximize))
       (when floating-p
-        (let* ((out-w (engine-output-width engine))
-               (out-h (engine-output-height engine))
+        (let* ((out (engine-find-output engine (surface-entry-output-id entry)))
+               (out-w (if out (output-entry-width out) (engine-output-width engine)))
+               (out-h (if out (output-entry-height out) (engine-output-height engine)))
                (def-w (max 320 (min 760 (truncate (* out-w 56) 100))))
                (def-h (max 220 (min 520 (truncate (* out-h 60) 100))))
                (fw (or width (if (> (surface-entry-float-width entry) 0)
@@ -1196,10 +1062,10 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
                                   def-h)))
                (fx (or x (if (> (surface-entry-float-width entry) 0)
                              (surface-entry-float-x entry)
-                             (max 16 (truncate (- out-w fw) 2)))))
+                             (+ (if out (output-entry-x out) 0) (max 16 (truncate (- out-w fw) 2))))))
                (fy (or y (if (> (surface-entry-float-height entry) 0)
                              (surface-entry-float-y entry)
-                             (max 44 (truncate (- out-h fh) 2))))))
+                             (+ (if out (output-entry-y out) 0) (max 44 (truncate (- out-h fh) 2)))))))
           (setf (surface-entry-float-x entry) fx
                 (surface-entry-float-y entry) fy
                 (surface-entry-float-width entry) fw
@@ -1215,37 +1081,27 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
     (when entry
       (engine-set-floating engine target-id (not (surface-entry-floating-p entry))))))
 
-(defun desktop-bounds (engine &key reserve-panels)
-  "Return the logical union as LEFT, TOP, RIGHT, BOTTOM. Only reserve chrome on an outer edge it occupies."
-  (let* ((outputs (engine-list-outputs engine))
-         (primary (find (engine-output-id engine) outputs :key #'output-entry-id))
-         (primary-y (if primary (output-entry-y primary) 0)))
-    (loop for o in outputs
-          minimize (output-entry-x o) into left minimize (output-entry-y o) into top
-          maximize (+ (output-entry-x o) (output-entry-width o)) into right
-          maximize (+ (output-entry-y o) (output-entry-height o)) into bottom
-          finally
-             (unless outputs
-               (setf left 0 top 0 right (engine-output-width engine) bottom (engine-output-height engine)))
-             (multiple-value-bind (bar width height) (%work-bounds engine)
-               (declare (ignore width))
-               (let ((lower-margin (- (engine-output-height engine) (truncate bar) (truncate height))))
-                 (return (values left
-                                 (if (and reserve-panels (= top primary-y)) (+ top (truncate bar)) top)
-                                 right
-                                 (if (and reserve-panels (= bottom (+ primary-y (engine-output-height engine))))
-                                     (- bottom lower-margin) bottom))))))))
+(defun desktop-bounds (engine)
+  "Return the union of active monitors as LEFT, TOP, RIGHT and BOTTOM."
+  (let ((outputs (engine-list-outputs engine)))
+    (if outputs
+        (loop for o in outputs
+              minimize (output-entry-x o) into left minimize (output-entry-y o) into top
+              maximize (+ (output-entry-x o) (output-entry-width o)) into right
+              maximize (+ (output-entry-y o) (output-entry-height o)) into bottom
+              finally (return (values left top right bottom)))
+        (values 0 0 (engine-output-width engine) (engine-output-height engine)))))
 
 (defun engine-snap-window (engine sid region &key force-maximize-p)
   "Snap window SID to a work-area REGION (auto-floating it if currently tiled):
 :LEFT, :RIGHT, :TOP, :BOTTOM, :TOP-LEFT, :TOP-RIGHT, :BOTTOM-LEFT, :BOTTOM-RIGHT, :MAXIMIZE, :CENTER."
   (let ((entry (%find-surface-entry engine sid)))
     (when entry
-      (multiple-value-bind (left work-y right bottom) (desktop-bounds engine :reserve-panels t)
+      (multiple-value-bind (left work-y width height) (output-work-area engine (engine-find-output engine (surface-entry-output-id entry)))
         (let* ((gap (truncate (engine-window-gap engine)))
                (wy (+ (truncate work-y) gap))
-               (iw (max 240 (- right left (* 2 gap))))
-               (ih (max 160 (- bottom work-y (* 2 gap))))
+               (iw (max 1 (- width (* 2 gap))))
+               (ih (max 1 (- height (* 2 gap))))
                (hw (max 220 (truncate (- iw gap) 2)))
                (rw (max 220 (- iw hw gap)))
                (hh (max 140 (truncate (- ih gap) 2)))
@@ -1283,7 +1139,7 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
   "Move floating window SID to (NEW-X, NEW-Y) with top-bar clamping."
   (let ((entry (%find-surface-entry engine sid)))
     (when (and entry (surface-entry-floating-p entry))
-      (multiple-value-bind (left top right bottom) (desktop-bounds engine :reserve-panels t)
+      (multiple-value-bind (left top right bottom) (desktop-bounds engine)
         (let ((cx (max (+ left 40 (- (surface-entry-width entry))) (min (- right 40) (truncate new-x))))
               (cy (max (+ top 4) (min (- bottom 32) (truncate new-y)))))
           (setf (surface-entry-float-x entry) cx
@@ -1291,7 +1147,25 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
                 (surface-entry-x entry) cx
                 (surface-entry-y entry) cy
                 (engine-scene-dirty-p engine) t)
+          (loop with x = (+ cx (floor (surface-entry-width entry) 2))
+                with y = (+ cy (min 16 (floor (surface-entry-height entry) 2)))
+                for o in (engine-list-outputs engine)
+                when (and (<= (output-entry-x o) x) (< x (+ (output-entry-x o) (output-entry-width o)))
+                          (<= (output-entry-y o) y) (< y (+ (output-entry-y o) (output-entry-height o))))
+                  do (setf (surface-entry-output-id entry) (output-entry-id o))
+                     (when (= sid (engine-focused-surface-id engine))
+                       (setf (engine-focused-output-id engine) (output-entry-id o)))
+                     (return))
           entry)))))
+
+(defun engine-move-to-output (engine entry dest)
+  (let ((old (engine-find-output engine (surface-entry-output-id entry))))
+    (when (and old (surface-entry-floating-p entry))
+      (incf (surface-entry-float-x entry) (- (output-entry-x dest) (output-entry-x old)))
+      (incf (surface-entry-float-y entry) (- (output-entry-y dest) (output-entry-y old))))
+    (setf (surface-entry-output-id entry) (output-entry-id dest))
+    (engine-reconfigure-surfaces engine)
+    entry))
 
 (defun engine-resize-floating (engine sid new-w new-h)
   "Resize floating window SID to (NEW-W, NEW-H) and notify foreign Wayland client if applicable."
@@ -1322,6 +1196,7 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
     (when idx
       (let ((entry (the surface-entry (svref (engine-surfaces engine) idx))))
         (setf (surface-entry-id entry) sid
+              (surface-entry-output-id entry) (new-window-output-id engine)
               (surface-entry-ext entry) (when csd (list :csd t))
               (surface-entry-kind entry) :foreign
               (surface-entry-texture-id entry) +hal-handle-null+
@@ -1354,6 +1229,11 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
         (when *window-mapped-hook* (funcall *window-mapped-hook* engine entry))
         entry))))
 
+(defun output-layout-changed (engine)
+  (engine-reconfigure-surfaces engine)
+  (let ((cb (engine-input-callback engine)))
+    (when cb (funcall cb :output-changed (engine-output-width engine) (engine-output-height engine) 0 0))))
+
 (defun %handle-hal-event (engine ev-sap strings-sap)
   (declare (type tier1-engine engine)
            (type sb-sys:system-area-pointer ev-sap strings-sap)
@@ -1370,11 +1250,12 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
              (oh (event-output-height ev-sap))
              (sc (event-output-scale-fp ev-sap)))
          (%upsert-output engine oid ox oy ow oh sc)
-         (when (= (engine-output-id engine) +hal-handle-null+)
+         (when (or (= (engine-output-id engine) +hal-handle-null+) (= (engine-output-id engine) oid))
+           (translate-output-windows engine +hal-handle-null+ oid ox oy)
            (setf (engine-output-id engine) oid
                  (engine-output-width engine) ow
                  (engine-output-height engine) oh))
-         (setf (engine-scene-dirty-p engine) t)))
+         (sb-vm:without-arena (output-layout-changed engine))))
       ((= kind +hal-ev-output-changed+)
        (let ((oid (event-target ev-sap))
              (ox (event-output-x ev-sap))
@@ -1389,16 +1270,11 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
                  (engine-output-width engine) w
                  (engine-output-height engine) h))
          (setf (engine-scene-dirty-p engine) t)
-         (sb-vm:without-arena
-           (engine-reconfigure-surfaces engine)
-           (let ((cb (engine-input-callback engine)))
-             (when (functionp cb)
-               (funcall cb :output-changed (engine-output-width engine) (engine-output-height engine) 0 0))))))
+         (sb-vm:without-arena (output-layout-changed engine))))
       ((= kind +hal-ev-output-removed+)
        (sb-vm:without-arena
          (%remove-output engine (event-target ev-sap))
-         (setf (engine-scene-dirty-p engine) t)
-         (engine-reconfigure-surfaces engine)))
+         (output-layout-changed engine)))
       ((= kind +hal-ev-surface-map+)
        (sb-vm:without-arena
          (let ((app-id (ring-decode-utf8 strings-sap

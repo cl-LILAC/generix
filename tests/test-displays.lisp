@@ -763,6 +763,7 @@ Path(sys.argv[4]).write_bytes(bytes.fromhex('89504e470d0a1a0a')+chunk(b'IHDR',st
 (defun desktop-tests (s path)
   (d:save-display-profiles (list (laptop-profile) (desk-profile)) path)
   (setf d:*display-manager* (new-manager)
+        d:*display-apply-fn* 'd:apply-layout-in-memory
         d:*display-probe-fn* (constantly nil)
         d:*display-clock-fn* (lambda () *now*))
   (d:update-connected-displays (list (dp) (hdmi)))
