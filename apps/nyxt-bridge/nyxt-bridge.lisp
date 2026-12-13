@@ -599,36 +599,44 @@ Zero allocation when idle; never blocks."
 (defun css-color (rgba)
   (format nil "#~6,'0X" (ash rgba -8)))
 
+(defun rgba-luma (rgba)
+  (let ((r (ldb (byte 8 24) rgba))
+        (g (ldb (byte 8 16) rgba))
+        (b (ldb (byte 8 8) rgba)))
+    (floor (+ (* 299 r) (* 587 g) (* 114 b)) 1000)))
+
 (defun theme-colors (theme)
-  "Full Nyxt 3/4/5 palette derived from Generix's active Motif/CDE theme."
+  "Full Nyxt 3/4/5 palette derived from Generix's active Motif/CDE theme.
+Adapts contrast accents cleanly for light themes such as :motif-parchment."
   (let* ((well (theme-well-base theme))
          (well-fg (theme-well-fg theme))
+         (light-p (> (rgba-luma well) 160))
          (chrome (theme-chrome-base theme))
          (chrome-ramp (theme-chrome-ramp theme))
          (active (theme-active-base theme))
          (active-ramp (theme-active-ramp theme)))
     (list :background-color well
-          :background-color- (bevel-ramp-lo chrome-ramp)
-          :background-color+ chrome
+          :background-color- (if light-p #xE6E0D2FF (bevel-ramp-lo chrome-ramp))
+          :background-color+ (if light-p #xFFFDF8FF chrome)
           :on-background-color well-fg
-          :surface-color chrome
+          :surface-color (if light-p #xECE7DAFF chrome)
           :primary-color active
           :primary-color- (bevel-ramp-lo active-ramp)
           :primary-color+ (bevel-ramp-hi active-ramp)
           :on-primary-color (bevel-ramp-fg active-ramp)
-          :secondary-color chrome
-          :secondary-color- (bevel-ramp-lo chrome-ramp)
-          :secondary-color+ (bevel-ramp-hi chrome-ramp)
-          :on-secondary-color (bevel-ramp-fg chrome-ramp)
-          :button-color chrome
-          :button-color- (bevel-ramp-lo chrome-ramp)
+          :secondary-color (if light-p #xDDD6C7FF chrome)
+          :secondary-color- (if light-p #xC4BBA8FF (bevel-ramp-lo chrome-ramp))
+          :secondary-color+ (if light-p #xECE6D9FF (bevel-ramp-hi chrome-ramp))
+          :on-secondary-color (if light-p well-fg (bevel-ramp-fg chrome-ramp))
+          :button-color (if light-p #xE8E2D4FF chrome)
+          :button-color- (if light-p #xD4CCBCFF (bevel-ramp-lo chrome-ramp))
           :heading-color active
-          :action-color (theme-syn-kw theme)
-          :on-action-color well
-          :highlight-color (theme-search-border theme)
-          :on-highlight-color well
-          :success-color (theme-ok-fg theme)
-          :warning-color (theme-warn-fg theme))))
+          :action-color (if light-p #x1C6E8CFF (theme-syn-kw theme))
+          :on-action-color (if light-p #xFFFDF8FF well)
+          :highlight-color (if light-p #x8A5200FF (theme-search-border theme))
+          :on-highlight-color (if light-p #xFFFDF8FF well)
+          :success-color (if light-p #x1E7A46FF (theme-ok-fg theme))
+          :warning-color (if light-p #xB86B14FF (theme-warn-fg theme)))))
 
 (defun theme-constructor (theme indent)
   ;; The config initializes a browser slot before there is a live *browser*.

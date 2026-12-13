@@ -598,6 +598,14 @@
        \"k\" 'nyxt/mode/document:scroll-up
        \"h\" 'nyxt/mode/document:scroll-left
        \"l\" 'nyxt/mode/document:scroll-right
+       \"down\" 'nyxt/mode/document:scroll-down
+       \"up\" 'nyxt/mode/document:scroll-up
+       \"left\" 'nyxt/mode/document:scroll-left
+       \"right\" 'nyxt/mode/document:scroll-right
+       \"pagedown\" 'nyxt/mode/document:scroll-page-down
+       \"pageup\" 'nyxt/mode/document:scroll-page-up
+       \"home\" 'nyxt/mode/document:scroll-to-top
+       \"end\" 'nyxt/mode/document:scroll-to-bottom
        \"d\" 'generix-scroll-half-page-down
        \"u\" 'generix-scroll-half-page-up
        \"C-d\" 'generix-scroll-half-page-down
@@ -658,10 +666,28 @@
        \"C-z\" 'generix-toggle-passthrough)))))
 
 (nyxt:define-mode generix-prompt-mode ()
-  \"Prompt buffer ergonomics: always Insert mode, C-n/C-p move, Esc/C-g cancel cleanly.\"
+  \"Prompt buffer ergonomics: always Insert mode, arrow/C-n/C-p move, Esc/C-g cancel cleanly.\"
   ((nyxt:visible-in-status-p nil)
    (nyxt:keyscheme-map
     (nkeymaps:define-keyscheme-map \"generix-prompt\" (list :import %slot-value%)
+      nyxt/keyscheme:vi-insert
+      (list
+       \"escape\" 'nyxt/mode/prompt-buffer:quit-prompt-buffer
+       \"C-g\" 'nyxt/mode/prompt-buffer:quit-prompt-buffer
+       \"C-n\" 'nyxt/mode/prompt-buffer:next-suggestion
+       \"C-p\" 'nyxt/mode/prompt-buffer:previous-suggestion
+       \"down\" 'nyxt/mode/prompt-buffer:next-suggestion
+       \"up\" 'nyxt/mode/prompt-buffer:previous-suggestion
+       \"pagedown\" 'nyxt/mode/prompt-buffer:next-page
+       \"pageup\" 'nyxt/mode/prompt-buffer:previous-page
+       \"C-j\" 'nyxt/mode/prompt-buffer:next-source
+       \"C-k\" 'nyxt/mode/prompt-buffer:previous-source
+       \"tab\" 'nyxt/mode/prompt-buffer:insert-current-suggestion
+       \"return\" 'nyxt/mode/prompt-buffer:run-action-on-return
+       \"KP_Enter\" 'nyxt/mode/prompt-buffer:run-action-on-return
+       \"M-return\" 'nyxt/mode/prompt-buffer:set-action-on-return
+       \"C-a\" 'nyxt/mode/prompt-buffer:move-start-of-input
+       \"C-e\" 'nyxt/mode/prompt-buffer:move-end-of-input)
       nyxt/keyscheme:default
       (list
        \"escape\" 'nyxt/mode/prompt-buffer:quit-prompt-buffer
@@ -670,10 +696,13 @@
        \"C-p\" 'nyxt/mode/prompt-buffer:previous-suggestion
        \"down\" 'nyxt/mode/prompt-buffer:next-suggestion
        \"up\" 'nyxt/mode/prompt-buffer:previous-suggestion
+       \"pagedown\" 'nyxt/mode/prompt-buffer:next-page
+       \"pageup\" 'nyxt/mode/prompt-buffer:previous-page
        \"C-j\" 'nyxt/mode/prompt-buffer:next-source
        \"C-k\" 'nyxt/mode/prompt-buffer:previous-source
        \"tab\" 'nyxt/mode/prompt-buffer:insert-current-suggestion
        \"return\" 'nyxt/mode/prompt-buffer:run-action-on-return
+       \"KP_Enter\" 'nyxt/mode/prompt-buffer:run-action-on-return
        \"M-return\" 'nyxt/mode/prompt-buffer:set-action-on-return
        \"C-a\" 'nyxt/mode/prompt-buffer:move-start-of-input
        \"C-e\" 'nyxt/mode/prompt-buffer:move-end-of-input)))))
@@ -685,7 +714,8 @@
       (list \"C-z\" 'generix-toggle-passthrough
             \"escape\" 'generix-evil-escape)))))
 
-(define-configuration (nyxt:input-buffer nyxt:web-buffer)
+;; Apply Evil Normal mode to web buffers only so prompt-buffer never inherits Vi-Normal.
+(define-configuration nyxt:web-buffer
   ((nyxt:default-modes
     (adjoin 'generix-evil-mode
             (adjoin 'nyxt/mode/vi:vi-normal-mode
@@ -695,8 +725,9 @@
   ((nyxt:default-modes
     (adjoin 'generix-prompt-mode
             (adjoin 'nyxt/mode/vi:vi-insert-mode
-                    (remove 'nyxt/mode/vi:vi-normal-mode
-                            (remove 'nyxt/mode/emacs:emacs-mode %slot-value%)))))))
+                    (remove 'generix-evil-mode
+                            (remove 'nyxt/mode/vi:vi-normal-mode
+                                    (remove 'nyxt/mode/emacs:emacs-mode %slot-value%))))))))
 
 ;;; ============================================================================
 ;;; 5. Doom-Style Evil Modeline + Compact Mono Tab Strip + Inline Which-Key
@@ -726,12 +757,15 @@
          (format nil \"~A ▸ ...\" prefix))))))
 
 (defun generix-mode-pill (buf)
-  (cond
-    ((and buf (ignore-errors (nyxt/mode/passthrough:passthrough-mode-p buf)))
-     (values \"PASS\" \"gx-pass\"))
-    ((and buf (ignore-errors (nyxt/mode/vi:vi-insert-mode-p buf)))
-     (values \"INSERT\" \"gx-insert\"))
-    (t (values \"NORMAL\" \"gx-normal\"))))
+  (let* ((w (ignore-errors (nyxt:current-window)))
+         (pb (and w (ignore-errors (nyxt:current-prompt-buffer w)))))
+    (cond
+      (pb (values \"INSERT\" \"gx-insert\"))
+      ((and buf (ignore-errors (nyxt/mode/passthrough:passthrough-mode-p buf)))
+       (values \"PASS\" \"gx-pass\"))
+      ((and buf (ignore-errors (nyxt/mode/vi:vi-insert-mode-p buf)))
+       (values \"INSERT\" \"gx-insert\"))
+      (t (values \"NORMAL\" \"gx-normal\")))))
 
 (defun generix-extra-modes-summary (buf)
   (when buf
@@ -802,6 +836,23 @@
     (ignore-errors (nhooks:add-hook (nyxt:window-set-buffer-hook win) 'generix-schedule-snapshot-push)))
   win)
 
+(defun generix-on-prompt-ready (prompt-buffer)
+  \"Force every Open URL / Execute Command / Switch Buffer prompt straight into Insert mode.\"
+  (when prompt-buffer
+    (ignore-errors (nyxt:disable-modes* '(nyxt/mode/vi:vi-normal-mode
+                                          nyxt/mode/emacs:emacs-mode
+                                          generix-evil-mode)
+                                        prompt-buffer))
+    (ignore-errors (nyxt:enable-modes* '(nyxt/mode/vi:vi-insert-mode
+                                         generix-prompt-mode)
+                                       prompt-buffer))
+    (ignore-errors
+      (nyxt:ps-eval :buffer prompt-buffer
+        (let ((el (ps:chain document (get-element-by-id \"input\"))))
+          (when el (ps:chain el (focus))))))
+    (generix-print-status))
+  prompt-buffer)
+
 (defun generix-on-startup (&rest args)
   (declare (ignore args))
   (generix-refresh-theme)
@@ -814,11 +865,17 @@
 (define-configuration nyxt:browser
   ((nyxt:buffer-after-make-hook (nhooks:add-hook %slot-value% 'generix-attach-buffer-hooks))
    (nyxt:window-make-hook (nhooks:add-hook %slot-value% 'generix-attach-window-hooks))
+   (nyxt:prompt-buffer-make-hook (nhooks:add-hook %slot-value% 'generix-on-prompt-ready))
+   (nyxt:prompt-buffer-ready-hook (nhooks:add-hook %slot-value% 'generix-on-prompt-ready))
    (nyxt:after-startup-hook (nhooks:add-hook %slot-value% 'generix-on-startup))))
 
 (defun generix-activate-live ()
-  \"Apply Evil preset, Doom modeline, hooks, and theme to an already-running Nyxt session.\"
+  \"Apply Evil preset, prompt auto-insert hooks, Doom modeline, and theme to a live Nyxt session.\"
   (when (and (boundp 'nyxt::*browser*) nyxt::*browser*)
+    (ignore-errors (nhooks:add-hook (nyxt:buffer-after-make-hook nyxt:*browser*) 'generix-attach-buffer-hooks))
+    (ignore-errors (nhooks:add-hook (nyxt:window-make-hook nyxt:*browser*) 'generix-attach-window-hooks))
+    (ignore-errors (nhooks:add-hook (nyxt:prompt-buffer-make-hook nyxt:*browser*) 'generix-on-prompt-ready))
+    (ignore-errors (nhooks:add-hook (nyxt:prompt-buffer-ready-hook nyxt:*browser*) 'generix-on-prompt-ready))
     (dolist (win (ignore-errors (nyxt:window-list)))
       (generix-attach-window-hooks win))
     (dolist (buf (ignore-errors (nyxt:buffer-list)))
@@ -962,6 +1019,9 @@
 
 " out)
     (unless (eq option :no-theme)
-      (format out "(define-configuration nyxt:browser~%  ((nyxt:theme ~A)))~%~%"
-              (theme-constructor (active-theme) "               ")))
+      (let ((theme (if (eq option :light)
+                       (or (find-theme :motif-parchment) (active-theme))
+                       (active-theme))))
+        (format out "(define-configuration nyxt:browser~%  ((nyxt:theme ~A)))~%~%"
+                (theme-constructor theme "               "))))
     (write-string *generix-nyxt-preset-body* out)))

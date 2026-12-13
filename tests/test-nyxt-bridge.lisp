@@ -24,6 +24,7 @@
                  "FORMAT-STATUS-NEW-BUFFER" "FORMAT-STATUS-URL" "BUFFER-LOADED-HOOK"
                  "BUFFER-DELETE-HOOK" "CURRENT-KEYMAPS-HOOK" "WINDOW-SET-BUFFER-HOOK"
                  "BUFFER-AFTER-MAKE-HOOK" "WINDOW-MAKE-HOOK" "AFTER-STARTUP-HOOK"
+                 "PROMPT-BUFFER-MAKE-HOOK" "PROMPT-BUFFER-READY-HOOK" "CURRENT-PROMPT-BUFFER"
                  "PS-EVAL" "ECHO" "ECHO-WARNING" "SET-URL" "SET-URL-NEW-BUFFER" "CLIPBOARD-TEXT"
                  "FFI-BUFFER-LOAD" "MAKE-BUFFER-FOCUS" "RELOAD-CURRENT-BUFFER"
                  "SWITCH-BUFFER" "SWITCH-BUFFER-NEXT" "SWITCH-BUFFER-PREVIOUS"
@@ -35,7 +36,8 @@
                  "UNFOCUS-CURRENT-ELEMENT")
                 ("NYXT/MODE/PASSTHROUGH" "PASSTHROUGH-MODE" "PASSTHROUGH-MODE-P")
                 ("NYXT/MODE/DOCUMENT" "SCROLL-DOWN" "SCROLL-UP" "SCROLL-LEFT" "SCROLL-RIGHT"
-                 "SCROLL-TO-TOP" "SCROLL-TO-BOTTOM" "DOCUMENT-MODE")
+                 "SCROLL-PAGE-DOWN" "SCROLL-PAGE-UP" "SCROLL-TO-TOP" "SCROLL-TO-BOTTOM"
+                 "DOCUMENT-MODE")
                 ("NYXT/MODE/HISTORY" "HISTORY-BACKWARDS" "HISTORY-FORWARDS" "LIST-HISTORY"
                  "HISTORY-MODE")
                 ("NYXT/MODE/HINT" "FOLLOW-HINT" "FOLLOW-HINT-NEW-BUFFER"
@@ -43,7 +45,7 @@
                 ("NYXT/MODE/SEARCH-BUFFER" "SEARCH-BUFFER" "REMOVE-SEARCH-MARKS"
                  "SEARCH-BUFFER-MODE")
                 ("NYXT/MODE/PROMPT-BUFFER" "QUIT-PROMPT-BUFFER" "NEXT-SUGGESTION"
-                 "PREVIOUS-SUGGESTION" "NEXT-SOURCE" "PREVIOUS-SOURCE"
+                 "PREVIOUS-SUGGESTION" "NEXT-PAGE" "PREVIOUS-PAGE" "NEXT-SOURCE" "PREVIOUS-SOURCE"
                  "INSERT-CURRENT-SUGGESTION" "RUN-ACTION-ON-RETURN" "SET-ACTION-ON-RETURN"
                  "MOVE-START-OF-INPUT" "MOVE-END-OF-INPUT")
                 ("NYXT/MODE/AUTOFILL" "AUTOFILL-MODE")
@@ -172,7 +174,11 @@
                 (not (n:nyxt-busy-p))))
     (check "Nyxt 5 snapshot source avoids direct nyxt::current-buffer reader symbol"
            (and (not (search "nyxt::current-buffer" (n::snapshot-source) :test #'char-equal))
-                (not (search "nyxt:current-buffer" (n::snapshot-source) :test #'char-equal)))))
+                (not (search "nyxt:current-buffer" (n::snapshot-source) :test #'char-equal))))
+    (check "Light preset uses Generix :motif-parchment light palette"
+           (let* ((light-forms (read-config :light))
+                  (theme-ctor (second (first (third (second light-forms))))))
+             (equal "#F5F1E6" (getf (cddr theme-ctor) :background-color)))))
   (dolist (name '(:motif-crimson :genera-beos :amiga-wb3))
     (let* ((generix.theme:*active-theme* (generix.theme:find-theme name))
            (constructor (third (read-source (n:nyxt-theme-form name))))
