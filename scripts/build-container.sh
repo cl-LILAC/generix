@@ -19,9 +19,11 @@ fi
 
 if command -v podman >/dev/null 2>&1; then
     RUNTIME=podman
-    MOUNT_OPT=":Z"
+    RUN_OPTS=(--security-opt label=disable)
+    MOUNT_OPT=""
 elif command -v docker >/dev/null 2>&1; then
     RUNTIME=docker
+    RUN_OPTS=()
     MOUNT_OPT=""
 else
     echo "error: neither podman nor docker found on PATH" >&2
@@ -56,7 +58,7 @@ fi
 
 mounts=(-v "${REPO_DIR}:/src${MOUNT_OPT}")
 make_vars=()
-for candidate in "${SIDE2_DIR:-}" "${REPO_DIR}/../../side2" /home/swatson/Repos/side2; do
+for candidate in "${SIDE2_DIR:-}" "${REPO_DIR}/../../side2" "${HOME}/Repos/side2" /home/swatson/Repos/side2; do
     if [[ -n "$candidate" && -f "$candidate/shared/protocol.cpp" ]]; then
         side2_root="$(cd -- "$candidate" && pwd -P)"
         mounts+=(-v "${side2_root}:/side2:ro")
@@ -72,6 +74,7 @@ fi
 
 echo "==> Building [${TARGETS[*]}] inside ${IMAGE_TAG}..."
 "$RUNTIME" run --rm \
+    "${RUN_OPTS[@]}" \
     "${mounts[@]}" \
     -w /src \
     "$IMAGE_TAG" \

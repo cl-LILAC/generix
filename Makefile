@@ -24,14 +24,14 @@ FT_LIBS           := $(shell pkg-config --libs freetype2 2>/dev/null)
 
 # Optional side2d companion client. The wire codec is compiled from a side2
 # checkout, so hosts without one (or without a C++20 compiler) simply skip it.
-SIDE2_DIR   ?= /home/swatson/Repos/side2
+SIDE2_DIR   ?= $(HOME)/Repos/side2
 CXX         ?= g++
 # -O1 without debug info: the 110-way std::variant codec needs over 2 GiB and
 # minutes of compiler time at -O2 -g, and only carries control-plane traffic.
 SIDE2_CXXFLAGS := -std=c++20 -O1 -fPIC -pthread -fvisibility=hidden -I$(SIDE2_DIR)
 SIDE2_AVAILABLE := $(shell test -f $(SIDE2_DIR)/shared/protocol.cpp && command -v $(CXX) >/dev/null 2>&1 && echo yes)
 
-.PHONY: all mock wlroots font pty side2 side2-mock test-side2 check-wlroots-deps check-font-deps build-container test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
+.PHONY: all mock wlroots font pty side2 side2-mock test-side2 check-wlroots-deps check-font-deps build-container bazzite-build bazzite-rebuild-image bazzite-run-nested bazzite-run-standalone test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
 
 all: mock wlroots font pty side2
 
@@ -65,6 +65,13 @@ check-font-deps:
 
 build-container:
 	./scripts/build-container.sh all
+
+# Bazzite / atomic-Fedora convenience targets (containerized native builds,
+# zero host -devel layering, kmscon-safe standalone launch).
+bazzite-build: build-container
+
+bazzite-rebuild-image:
+	./scripts/build-container.sh --rebuild-image all
 
 $(XDG_HDR): | $(BUILD_DIR)
 	@$(MAKE) --no-print-directory check-wlroots-deps
@@ -237,6 +244,15 @@ run-nested: wlroots font pty
 	sbcl --noinform --disable-debugger --load scripts/run-nested.lisp
 
 run-standalone:
+	./scripts/generix-session.sh
+
+bazzite-run-nested:
+	@if [ ! -f $(WLROOTS_SO) ] || [ ! -f $(FONT_SO) ] || [ ! -f $(PTY_SO) ]; then \
+		./scripts/build-container.sh all; \
+	fi
+	sbcl --noinform --disable-debugger --load scripts/run-nested.lisp
+
+bazzite-run-standalone:
 	./scripts/generix-session.sh
 
 clean:

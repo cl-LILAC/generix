@@ -25,9 +25,9 @@ in_kmscon() {
 # Ensure shared libraries are built BEFORE handing off DRM/KMS so any build output is visible.
 if [[ ! -f build/libhal_wlroots.so || ! -f build/libgenerix_font.so || ! -f build/libgenerix_pty.so ]]; then
     if command -v wayland-scanner >/dev/null 2>&1 && pkg-config --exists wlroots-0.20 wayland-protocols freetype2 2>/dev/null; then
-        make wlroots font pty
+        make all
     else
-        ./scripts/build-container.sh wlroots font pty
+        ./scripts/build-container.sh all
     fi
 fi
 
