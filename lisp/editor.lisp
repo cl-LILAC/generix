@@ -200,6 +200,7 @@ its sound, and a pulse of the Front Panel's lambda light."
                    :sandbox-mode smode)))
 
 (defun buffer-text (buf)
+  "Join the lines of BUF into a string, preserving intervening newlines."
   (with-output-to-string (out)
     (let ((lines (buffer-lines buf)))
       (dotimes (i (length lines))
@@ -207,6 +208,7 @@ its sound, and a pulse of the Front Panel's lambda light."
         (write-string (aref lines i) out)))))
 
 (defun buffer-save (buf &optional new-path)
+  "Write BUF to NEW-PATH or its visited file as UTF-8. Clear the dirty flag after success."
   (let ((path (or new-path (buffer-pathname buf))))
     (unless path
       (error "Buffer ~A has no file path; use :w <path>" (buffer-name buf)))
@@ -257,6 +259,7 @@ its sound, and a pulse of the Front Panel's lambda light."
     t))
 
 (defun buffer-undo (buf)
+  "Restore the previous buffer snapshot and retain the displaced state for redo."
   (when (%buffer-undo-stack buf)
     (push (%buffer-snapshot buf) (%buffer-redo-stack buf))
     (%buffer-restore buf (pop (%buffer-undo-stack buf)))))
@@ -571,6 +574,7 @@ its sound, and a pulse of the Front Panel's lambda light."
   "Shown in the line-number gutter on every visual row after the first of a wrapped line.")
 
 (defun editor-line-wrap-p ()
+  "Return the effective soft-wrap preference for editor views."
   (if (eq *editor-line-wrap* :setting)
       (and (find-setting :editor-line-wrap) (setting-value :editor-line-wrap) t)
       (and *editor-line-wrap* t)))
@@ -748,6 +752,7 @@ so that a drag past the edge scrolls. Returns line and column."
 ;;; anchor and are turned into the same kind of range by EDITOR-SELECTION-RANGE.
 
 (defun buffer-clear-selection (buf)
+  "Remove the selection anchor without moving point."
   (when (buffer-mark buf) (setf (buffer-mark buf) nil) t))
 
 (defun buffer-selection-bounds (buf)
@@ -789,6 +794,7 @@ or NIL when nothing is selected."
     t))
 
 (defun buffer-selection-text (buf)
+  "Return the selected text, or NIL for an empty selection."
   (multiple-value-bind (sl sc el ec) (buffer-selection-bounds buf)
     (when sl (%region-text buf sl sc el ec))))
 
@@ -1065,7 +1071,8 @@ At the start of a line it joins the line above. Returns the text."
    (click-count          :initform 0   :accessor %editor-click-count)
    (click-time           :initform 0   :accessor %editor-click-time)
    (click-line           :initform -1  :accessor %editor-click-line)
-   (click-col            :initform -1  :accessor %editor-click-col)))
+   (click-col            :initform -1  :accessor %editor-click-col))
+  (:documentation "Modal editing, selection and input state shared by standalone and embedded document views."))
 
 (defgeneric editor-chords-p (core)
   (:documentation "True when Ctrl+C and Ctrl+X without a selection start the SLIME-style
@@ -1085,9 +1092,14 @@ switching). Return true when handled.")
     (declare (ignore command argument window engine))
     nil))
 
-(defun editor-minibuffer-prompt (core) (%editor-minibuffer-prompt core))
-(defun editor-dragging-p (core) (and (%editor-drag-origin core) t))
+(defun editor-minibuffer-prompt (core)
+  "Return the prefix shown before the active search or ex command."
+  (%editor-minibuffer-prompt core))
+(defun editor-dragging-p (core)
+  "Return true while a pointer selection is in progress."
+  (and (%editor-drag-origin core) t))
 (defun editor-mode-label (core)
+  "Return the short display name for the current editing mode."
   (case (editor-mode core)
     (:insert "INSERT") (:visual "VISUAL") (:visual-line "V-LINE") (t "NORMAL")))
 
@@ -1111,6 +1123,7 @@ switching). Return true when handled.")
    (pending-range        :initform nil :accessor %editor-pending-range)
    (last-eval-result     :initform nil :accessor editor-last-eval-result)
    (last-promoted-object :initform nil :accessor editor-last-promoted-object))
+  (:documentation "Standalone multi-buffer editor with sandbox evaluation and live promotion.")
   (:default-initargs
    :status-message "Evil+Chords: i insert | v visual | / search | y/p clip | C-c C-c sandbox | :w save"))
 
@@ -1126,6 +1139,7 @@ switching). Return true when handled.")
         "Lisp Editor")))
 
 (defun editor-open-scratch (app)
+  "Select the scratch buffer in APP, creating it on first use."
   (let ((existing (find "*scratch*" (editor-buffers app) :key #'buffer-name :test #'string=)))
     (if existing
         (setf (editor-current-buffer app) existing)
@@ -1196,6 +1210,7 @@ switching). Return true when handled.")
     nil))
 
 (defun editor-switch-buffer (app &optional target-name)
+  "Visit the buffer named TARGET-NAME, or cycle to the next buffer."
   (let ((bufs (editor-buffers app)))
     (when bufs
       (let ((chosen (if target-name
@@ -1208,6 +1223,7 @@ switching). Return true when handled.")
         chosen))))
 
 (defun editor-jump-to-line (app line-1based)
+  "Move point to the start of a one-based line, clamped to the document."
   (let* ((buf (editor-current-buffer app))
          (idx (max 0 (min (1- (length (buffer-lines buf))) (1- line-1based)))))
     (setf (buffer-cursor-line buf) idx
@@ -1217,11 +1233,13 @@ switching). Return true when handled.")
     idx))
 
 (defun buffer-syntax-spans (buf line &optional (theme (active-theme)))
+  "Return start, end and theme color triples for a zero-based buffer line."
   (if (eq (buffer-syntax buf) :markdown)
       (%scan-markdown-line (aref (buffer-lines buf) line) theme)
       (%scan-lisp-line (aref (buffer-lines buf) line) theme)))
 
 (defun buffer-matching-paren (buf)
+  "Find the line and column of the delimiter matching the one at point."
   (%find-matching-paren (buffer-lines buf) (buffer-cursor-line buf) (buffer-cursor-col buf)))
 
 (defun next-form-start (source pos)
@@ -1284,6 +1302,7 @@ objects, interning symbols or executing reader evaluation on the UI thread."
   buf)
 
 (defun editor-jump-to-symbol (app sym-or-name)
+  "Find the source of SYM-OR-NAME and visit its definition in APP."
   (let* ((buf (editor-current-buffer app))
          (sym (if (symbolp sym-or-name)
                   sym-or-name
@@ -1332,6 +1351,7 @@ objects, interning symbols or executing reader evaluation on the UI thread."
           (editor-status-message app) (format nil "Respawned clean ~S Layer 2 sandbox worker" mode))))
 
 (defun editor-toggle-sandbox-mode (app)
+  "Switch the current buffer between bare SBCL and the Generix sandbox."
   (let* ((buf (editor-current-buffer app))
          (next (if (eq (buffer-sandbox-mode buf) :generix) :bare :generix)))
     (setf (buffer-sandbox-mode buf) next
@@ -1471,6 +1491,7 @@ worker has taken it."
 ;;; ---------------------------------------------------------------------------
 
 (defun buffer-insert-char (buf ch)
+  "Insert CH at point, advance one column and mark BUF modified."
   (%buffer-push-undo buf)
   (let* ((lines (buffer-lines buf))
          (l (buffer-cursor-line buf))
@@ -1482,6 +1503,7 @@ worker has taken it."
           (buffer-modified-p buf) t)))
 
 (defun buffer-newline (buf)
+  "Split the current line at point and indent the new line for its syntax."
   (%buffer-push-undo buf)
   (let* ((lines (buffer-lines buf))
          (l (buffer-cursor-line buf))
@@ -1505,6 +1527,7 @@ worker has taken it."
             (buffer-modified-p buf) t))))
 
 (defun buffer-backspace (buf)
+  "Remove the previous character, joining lines when point is at column zero."
   (let* ((lines (buffer-lines buf))
          (l (buffer-cursor-line buf))
          (c (buffer-cursor-col buf)))
@@ -1529,6 +1552,7 @@ worker has taken it."
                (buffer-modified-p buf) t))))))
 
 (defun buffer-delete-char (buf)
+  "Delete the character at point if it lies within the current line."
   (let* ((lines (buffer-lines buf))
          (l (buffer-cursor-line buf))
          (c (buffer-cursor-col buf))
@@ -1540,6 +1564,7 @@ worker has taken it."
       (%clamp-cursor buf nil))))
 
 (defun buffer-delete-line (buf)
+  "Delete the current line, keeping an empty line in a single-line buffer."
   (%buffer-push-undo buf)
   (let* ((lines (buffer-lines buf))
          (l (buffer-cursor-line buf))
@@ -2537,6 +2562,9 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
   "Pixels from the start of a display row to column COL of its line."
   (measure-text (subseq text start (max start (min col (length text)))) :scale 1))
 
+(defun paint-unsaved-edge (canvas x y width &optional (height 2))
+  (canvas-fill-rect canvas x y width (min height 2) #xF5B942FF))
+
 (defmethod app-render ((app lisp-editor-app) pane)
   (let* ((c (pane-ctx-canvas pane))
          (th (active-theme))
@@ -2559,15 +2587,23 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
                               (editor-toggle-sandbox-mode app))))))
       (dolist (b (cons buf (remove buf (editor-buffers app))))
         (let* ((active-p (eq b buf))
-               (raw-lbl (format nil "~A~A" (buffer-name b) (if (buffer-modified-p b) "*" "")))
-               (lbl (truncate-text raw-lbl 18)))
+               (lbl (if (buffer-modified-p b)
+                        (concatenate 'string (truncate-text (buffer-name b) 17) "*")
+                        (truncate-text (buffer-name b) 18))))
           (push (list lbl b 'presentation-object
                       (if active-p #x7DCFFFFF #x344363FF)
                       (lambda (h e)
                         (declare (ignore h e))
                         (setf (editor-current-buffer app) b)))
                 tabs)))
-      (pane-pill-row pane (nreverse tabs) :font :mono))
+      (let* ((dirty (buffer-modified-p buf))
+             (text (if dirty "● UNSAVED" "✓ SAVED"))
+             (x (+ (pane-ctx-content-x pane) 6)) (y (pane-ctx-cursor-y pane))
+             (width (+ 12 (measure-text text :font :mono-small))))
+        (canvas-fill-bevel-rect c x y width 22 (theme-well-base th)
+                                (bevel-ramp-hi cr) (bevel-ramp-lo cr) :sunken-p t)
+        (canvas-draw-text c text (+ x 6) (+ y 4) (if dirty #xF5B942FF #x52D17AFF) :font :mono-small)
+        (pane-pill-row pane (nreverse tabs) :indent (+ width 5) :font :mono)))
     (pane-divider pane)
 
     ;; Motif Sunken Code Well + Recessed Scrollbar
@@ -2708,6 +2744,8 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
                                                        (bevel-ramp-hi ar)
                                                        (theme-syn-kw th)))))))))))
 
+      (when (buffer-modified-p buf) (paint-unsaved-edge c (+ well-x 2) code-y (- well-w 4)))
+
       ;; Bottom Motif Etched Groove + Status & Action Bar
       (let ((fy (- cy-end footer-h)))
         (canvas-draw-groove c (+ cx 2) fy (- cw 4) :orientation :horizontal
@@ -2752,3 +2790,59 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
     (:title "Lisp Editor" :default-activity :dev)
   "Evil-mode + SLIME-chord native Common Lisp editor with Layer 2 sandbox-first evaluation and live promotion."
   (make-instance 'lisp-editor-app))
+
+;; Public readers generated by DEFCLASS or DEFSTRUCT.
+(setf (documentation 'buffer-name 'function)
+      "Return the display name of the document."
+      (documentation 'buffer-pathname 'function)
+      "Return the visited file pathname, or NIL for an anonymous buffer."
+      (documentation 'buffer-lines 'function)
+      "Return the adjustable vector of text lines without newline characters."
+      (documentation 'buffer-cursor-line 'function)
+      "Return the zero-based index of the line containing point."
+      (documentation 'buffer-cursor-col 'function)
+      "Return the character column of point within its logical line."
+      (documentation 'buffer-scroll-line 'function)
+      "Return the logical line at the top of the viewport."
+      (documentation 'buffer-scroll-col 'function)
+      "Return the leftmost visible column in an unwrapped view."
+      (documentation 'buffer-scroll-row 'function)
+      "Return the visual-row offset within the first visible logical line."
+      (documentation 'buffer-extra-row-line 'function)
+      "Return the line followed by an inline result, or NIL."
+      (documentation 'buffer-modified-p 'function)
+      "Return true when the buffer has changes awaiting a save."
+      (documentation 'buffer-revision 'function)
+      "Return the document revision used to detect edits and stale evaluation results."
+      (documentation 'buffer-mark 'function)
+      "Return the selection anchor as a (line . column) pair, or NIL."
+      (documentation 'buffer-syntax 'function)
+      "Return the syntax used for highlighting and indentation."
+      (documentation 'buffer-package-name 'function)
+      "Return the Lisp package name used to read forms from the buffer."
+      (documentation 'buffer-sandbox-mode 'function)
+      "Return the worker environment selected for this buffer."
+      (documentation 'editor-mode 'function)
+      "Return the current Evil editing mode."
+      (documentation 'editor-minibuffer-active-p 'function)
+      "Return true while the editor is accepting an ex command or search."
+      (documentation 'editor-minibuffer-text 'function)
+      "Return the editable input after the minibuffer prompt."
+      (documentation 'editor-search-pattern 'function)
+      "Return the pattern used to find and highlight matches."
+      (documentation 'editor-yank-register 'function)
+      "Return the text most recently yanked or killed by the editor."
+      (documentation 'editor-status-message 'function)
+      "Return the message presented in the editor status line."
+      (documentation 'editor-wrap-cols 'function)
+      "Return the wrap width from the last layout, or NIL for horizontal scrolling."
+      (documentation 'editor-buffers 'function)
+      "Return the buffers open in this editor instance."
+      (documentation 'editor-sandbox-worker 'function)
+      "Return the worker handling the current sandbox evaluation, if any."
+      (documentation 'editor-pending-form 'function)
+      "Return the source awaiting evaluation or promotion to the live image."
+      (documentation 'editor-last-eval-result 'function)
+      "Return the most recent sandbox evaluation result stored by the editor."
+      (documentation 'editor-last-promoted-object 'function)
+      "Return the live Lisp object produced by the most recent promotion.")
