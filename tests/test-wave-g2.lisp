@@ -708,30 +708,27 @@
 
 (defun check-nyxt-passivity (s)
   (let ((transport n:*nyxt-transport*) (status n::*status*) (buffers n::*buffers*)
-        (bookmarks n::*bookmarks*) (deadline n::*next-palette-refresh*))
+        (bookmarks n::*bookmarks*))
     (unwind-protect
          (progn
            (setf n:*nyxt-transport* 'counting-transport *transport-calls* 0
-                 n::*status* :disconnected n::*next-palette-refresh* 0)
+                 n::*status* :disconnected n::*buffers* nil n::*bookmarks* nil)
            (let* ((win (open-meta-run* s "%")) (app (native-window-app win)))
              (set-query s app "%lisp")
              (dotimes (i 3) (key s #xff09))
              (sleep 0.15) (pump s)
              (check "Disconnected: opening, typing and filtering never reach for Nyxt"
                     (and (zerop *transport-calls*) (not (n:nyxt-busy-p))
-                         (zerop n::*next-palette-refresh*)
                          (not (intersection '(:nyxt-tab :nyxt-bookmark) (all-kinds app)))))
              (key s #xff1b))
-           ;; A connected bridge with a cached tab and bookmark. The refresh deadline
-           ;; has passed, so the bridge would refresh if Meta-Run let it.
+           ;; Opening the chooser on a warm cache must present these exact objects.
            (let ((tab (make-instance 'n:nyxt-buffer :id "g2-tab"))
                  (bookmark (make-instance 'n:nyxt-bookmark :id "g2-bookmark")))
              (setf (n:nyxt-title tab) "Common Lisp HyperSpec" (n:nyxt-url tab) "https://example.invalid/clhs"
                    (n:nyxt-mode tab) "web" (n:nyxt-excerpt tab) ""
                    (n:nyxt-title bookmark) "Lisp Machines" (n:nyxt-url bookmark) "https://example.invalid/lispm"
                    (n:nyxt-mode bookmark) "" (n:nyxt-excerpt bookmark) ""
-                   n::*status* :connected n::*buffers* (list tab) n::*bookmarks* (list bookmark)
-                   n::*next-palette-refresh* 0)
+                   n::*status* :connected n::*buffers* (list tab) n::*bookmarks* (list bookmark))
              (let* ((win (open-meta-run* s "%")) (app (native-window-app win)))
                (check "Connected: % lists the cached tabs and bookmarks under the NYXT badge"
                       (and (equal '(:nyxt-tab :nyxt-bookmark)
@@ -744,11 +741,10 @@
                       (find tab (meta-run-results app) :key #'palette-item-object))
                (sleep 0.15) (pump s)
                (check "Connected: listing reads the cache and still sends Nyxt nothing"
-                      (and (zerop *transport-calls*) (not (n:nyxt-busy-p))
-                           (zerop n::*next-palette-refresh*)))
+                      (and (zerop *transport-calls*) (not (n:nyxt-busy-p))))
                (key s #xff1b))))
       (setf n:*nyxt-transport* transport n::*status* status n::*buffers* buffers
-            n::*bookmarks* bookmarks n::*next-palette-refresh* deadline))))
+            n::*bookmarks* bookmarks))))
 
 (defun check-menu-with-engine (s)
   (desktop-menu-reset-defaults)
