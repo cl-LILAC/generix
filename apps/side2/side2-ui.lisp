@@ -11,6 +11,10 @@
 ;;; place. A hunk to a Lisp file can be compiled in a sandbox worker before it
 ;;; is accepted, and a verified hunk to Generix's own source can be accepted
 ;;; and loaded into the running image in one step.
+;;;
+;;; The Terminal tab shows one side2d terminal live. It attaches as an observer,
+;;; so the terminal keeps the size side2's own windows gave it unless the user
+;;; presses CLAIM SIZE.
 
 (defvar *side2-auto-connect* t
   "When true, opening Mission Control with no endpoint configured connects to
@@ -104,7 +108,15 @@ opened a prompt gets the prompt toast only."
    (job-check :initform nil :accessor job-check)
    (job-state :initform :running :accessor job-state)
    (job-generation :initform 0 :accessor job-generation)
-   (closed :initform nil :accessor closed-p))
+   (closed :initform nil :accessor closed-p)
+   ;; Terminal
+   (term-choice :initform nil :accessor term-choice)
+   (term-note :initform "" :accessor term-note)
+   (term-claim :initform nil :accessor term-claim)
+   (term-claim-restore :initform nil :accessor term-claim-restore)
+   (term-claimed-size :initform nil :accessor term-claimed-size)
+   ;; The engine of the last render, for uploads made between renders.
+   (render-engine :initform nil :accessor render-engine))
   (:default-initargs :title "Side2 Mission Control"))
 
 (defun widget (app id) (gethash id (widgets app)))
@@ -244,7 +256,7 @@ opened a prompt gets the prompt toast only."
 ;;; Reviewer: sandbox checks
 ;;; ---------------------------------------------------------------------------
 
-(defparameter *tab-titles* '("Agents" "Status" "Prompts" "Reviewer"))
+(defparameter *tab-titles* '("Agents" "Status" "Prompts" "Reviewer" "Terminal"))
 (defparameter *reviewer-tab* 3)
 
 (defclass sandbox-check ()
@@ -1107,9 +1119,10 @@ the first buffer with something to review."
          (open (and hunk (side2-hunk-open-p hunk)
                     (side2-daemon-live-p (side2-object-daemon hunk)))))
     (sync-review-watch app buffer)
-    ;; The question card gives its room to the review unless an agent is asking.
+    ;; The question card gives its room to the review, or to a terminal,
+    ;; unless an agent is asking.
     (let* ((right (widget app :right))
-           (collapse (and shown (null (side2-open-prompts)))))
+           (collapse (and (or shown (terminal-shown-p app)) (null (side2-open-prompts)))))
       (unless (eq collapse (and (generix.ui::split-collapsed-p right) t))
         (setf (generix.ui::split-collapsed-p right) collapse)
         (generix.ui::repair-root (ui-app-root app))))
@@ -1258,6 +1271,535 @@ reviewer wrote, and the sandbox verdict if there is a current one."
   (mapc #'side2-unwatch-buffer (shiftf (watched-buffers app) nil)))
 
 ;;; ---------------------------------------------------------------------------
+;;; Terminal: the grid widget
+;;; ---------------------------------------------------------------------------
+;;;
+;;; The shim keeps an attached terminal's cells off the Lisp heap and paints
+;;; them itself. UI-RENDER has it paint the whole grid under the canvas clip.
+;;; Between renders TERMINAL-PAINT-DIRTY has it paint only the rows a frame
+;;; changed, straight into the window's canvas, and uploads just that
+;;; rectangle. Neither allocates per frame.
+
+(defparameter *terminal-tab* 4)
+
+(defconstant +term-view-bytes+ 160 "sizeof (gx_term_view) in c/side2_shim.cpp.")
+(defconstant +term-inset+ 2 "Pixels kept clear around the grid for the focus ring.")
+
+(sb-alien:define-alien-routine ("generix_font_metrics" %font-metrics) sb-alien:void
+  (font sb-sys:system-area-pointer)
+  (cell-w sb-alien:int :out) (cell-h sb-alien:int :out) (ascender sb-alien:int :out))
+
+;;; The sixteen ANSI colours as #xRRGGBB, for a dark and for a light well.
+(defparameter *terminal-ansi-dark*
+  #(#x1d1f21 #xcc6666 #xb5bd68 #xf0c674 #x81a2be #xb294bb #x8abeb7 #xc5c8c6
+    #x969896 #xd54e53 #xb9ca4a #xe7c547 #x7aa6da #xc397d8 #x70c0b1 #xeaeaea))
+(defparameter *terminal-ansi-light*
+  #(#x1d1f21 #xc82829 #x718c00 #xb58900 #x4271ae #x8959a8 #x3e999f #xd6d6d6
+    #x8e908c #xe5484d #x4f9a06 #xc99700 #x2f6fd6 #xa04fc4 #x1f9fa6 #xf4f4f4))
+
+;;; Indices into a terminal view's KEY: what its view was laid out for. A
+;;; change in any of them makes the next paint a full render.
+(defconstant +tk-cols+ 0)
+(defconstant +tk-rows+ 1)
+(defconstant +tk-state+ 2)
+(defconstant +tk-x+ 3)
+(defconstant +tk-y+ 4)
+(defconstant +tk-w+ 5)
+(defconstant +tk-h+ 6)
+(defconstant +tk-canvas-w+ 7)
+(defconstant +tk-canvas-h+ 8)
+(defconstant +tk-cell-w+ 9)
+(defconstant +tk-cell-h+ 10)
+(defconstant +tk-grid-x+ 11)
+(defconstant +tk-grid-y+ 12)
+(defconstant +tk-top+ 13)
+;; What the header last showed.
+(defconstant +tk-offset+ 14)
+(defconstant +tk-total+ 15)
+(defconstant +tk-shown-state+ 16)
+(defconstant +tk-shown-cols+ 17)
+(defconstant +tk-shown-rows+ 18)
+(defconstant +tk-size+ 19)
+
+(defclass ui-side2-terminal (ui-node)
+  ((terminal :initform nil :accessor term-terminal)
+   ;; Foreign: a gx_term_view, then the four int32 of the painted rectangle.
+   (view :initform nil :accessor term-view)
+   (canvas :initform nil :accessor term-canvas)
+   ;; One pointer into the canvas per grid row, so an upload allocates nothing.
+   (row-saps :initform #() :accessor term-row-saps)
+   (key :initform (make-array +tk-size+ :element-type 'fixnum :initial-element -1)
+        :reader term-key)
+   (serial :initform -1 :accessor term-serial)
+   (layouts :initform 0 :accessor term-layouts)
+   (seen-layouts :initform -1 :accessor term-seen-layouts)
+   (wheel :initform 0 :accessor term-wheel)
+   (full-paints :initform 0 :accessor term-full-paints)
+   (direct-paints :initform 0 :accessor term-direct-paints)
+   (direct-rows :initform 0 :accessor term-direct-rows)
+   ;; x, y, width and height of the last direct upload.
+   (last-rect :initform (make-array 4 :element-type 'fixnum :initial-element 0)
+              :reader term-last-rect)
+   ;; True once this widget consumed the input event being dispatched.
+   (took-input :initform nil :accessor term-took-input)
+   (on-input :initarg :on-input :initform nil :accessor term-on-input))
+  (:default-initargs :focusable-p t :weight 1 :min-w 80 :min-h 40)
+  (:documentation "The screen of one attached side2 terminal. Keys typed while
+it has the focus go to the terminal; the wheel and Shift+PageUp/PageDown move
+through its scrollback, and typing returns to the live tail."))
+
+(defmethod ui-measure ((node ui-side2-terminal) width height) (values 160 80))
+(defmethod ui-layout :after ((node ui-side2-terminal) x y w h)
+  (setf (term-layouts node) (logand (1+ (term-layouts node)) most-positive-fixnum)))
+
+(defun terminal-view-sap (node)
+  (or (term-view node)
+      (setf (term-view node)
+            (sb-alien:alien-sap
+             (sb-alien:make-alien (sb-alien:unsigned 8) (+ +term-view-bytes+ 16))))))
+
+(defun release-terminal-view (node)
+  (let ((sap (shiftf (term-view node) nil)))
+    (when sap (sb-alien:free-alien (sb-alien:sap-alien sap (* (sb-alien:unsigned 8))))))
+  (setf (term-canvas node) nil (term-row-saps node) #())
+  (fill (term-key node) -1))
+
+(defun terminal-fonts ()
+  "The faces a grid may use, largest first, each as (font bold-font cell-width
+cell-height ascent). Empty without the font library: the grid then shows
+backgrounds, the cursor and the box-drawing the shim draws itself."
+  (when (sb-sys:find-foreign-symbol-address "generix_font_draw_clipped")
+    (loop for (font bold) in (list (list generix.canvas::*font-regular*
+                                         generix.canvas::*font-mono-bold*)
+                                   (list generix.canvas::*font-mono-small* nil))
+          when font
+            collect (multiple-value-bind (nothing cell-w cell-h ascent) (%font-metrics font)
+                      (declare (ignore nothing)) ; a void routine's first value
+                      (list font bold (max 1 cell-w) (max 1 cell-h) ascent)))))
+
+(defun visible-rect (node root)
+  "NODE's rectangle clipped by every ancestor, in canvas pixels."
+  (let ((left (ui-x node)) (top (ui-y node))
+        (right (+ (ui-x node) (ui-w node))) (bottom (+ (ui-y node) (ui-h node))))
+    (loop for parent = (ui-parent node) then (ui-parent parent) while parent
+          do (setf left (max left (ui-x parent)) top (max top (ui-y parent))
+                   right (min right (+ (ui-x parent) (ui-w parent)))
+                   bottom (min bottom (+ (ui-y parent) (ui-h parent)))))
+    (let ((ox (generix.ui::root-origin-x root)) (oy (generix.ui::root-origin-y root)))
+      (values (+ left ox) (+ top oy) (+ right ox) (+ bottom oy)))))
+
+(defun terminal-grid-size (node)
+  "Columns, rows and cell size NODE has room for in its largest face."
+  (destructuring-bind (&optional font bold (cell-w 8) (cell-h 16) ascent)
+      (first (terminal-fonts))
+    (declare (ignore font bold ascent))
+    (values (max 2 (min 1024 (floor (- (ui-w node) (* 2 +term-inset+)) cell-w)))
+            (max 1 (min 512 (floor (- (ui-h node) (* 2 +term-inset+)) cell-h)))
+            cell-w cell-h)))
+
+(defun lay-out-terminal (node canvas theme root)
+  "Describe NODE's place in CANVAS to the painter. Returns true when the
+terminal has a grid to paint."
+  (multiple-value-bind (cols rows state) (side2-terminal-geometry (term-terminal node))
+    (multiple-value-bind (left top right bottom) (visible-rect node root)
+      (let* ((sap (terminal-view-sap node)) (key (term-key node))
+             (x0 (max 0 (+ left +term-inset+))) (y0 (max 0 (+ top +term-inset+)))
+             (x1 (min (canvas-width canvas) (- right +term-inset+)))
+             (y1 (min (canvas-height canvas) (- bottom +term-inset+)))
+             (fonts (terminal-fonts))
+             ;; The largest face that shows the whole grid, else the smallest.
+             (face (or (find-if (lambda (face)
+                                  (and (<= (* cols (third face)) (- x1 x0))
+                                       (<= (* rows (fourth face)) (- y1 y0))))
+                                fonts)
+                       (car (last fonts))
+                       (list nil nil 8 16 12)))
+             (cell-w (third face)) (cell-h (fourth face))
+             ;; A grid taller than the view keeps its last rows, where the prompt is.
+             (grid-y (if (> (* rows cell-h) (- y1 y0)) (- y1 (* rows cell-h)) y0))
+             (light (theme-well-light-p theme))
+             (draw (and (first face)
+                        (sb-sys:find-foreign-symbol-address "generix_font_draw_clipped")))
+             (layout (list cols rows state (ui-draw-x node root) (ui-draw-y node root)
+                           (ui-w node) (ui-h node) (canvas-width canvas) (canvas-height canvas)
+                           cell-w cell-h x0 grid-y y0)))
+        (flet ((address (font) (if font (sb-sys:sap-int font) 0)))
+          (setf (sb-sys:sap-ref-64 sap 0) (address (first face))
+                (sb-sys:sap-ref-64 sap 8) (address (second face))
+                (sb-sys:sap-ref-64 sap 16) (or draw 0)))
+        (loop for value in (list x0 grid-y x0 y0 x1 y1 x0 y0 x1 y1 cell-w cell-h (fifth face))
+              for offset from 24 by 4
+              do (setf (sb-sys:signed-sap-ref-32 sap offset) value))
+        (setf (sb-sys:sap-ref-32 sap 80) (ash (theme-well-fg theme) -8)
+              (sb-sys:sap-ref-32 sap 84) (ash (theme-well-base theme) -8)
+              (sb-sys:sap-ref-32 sap 88) (ash (theme-well-fg theme) -8))
+        (dotimes (i 16)
+          (setf (sb-sys:sap-ref-32 sap (+ 92 (* 4 i)))
+                (svref (if light *terminal-ansi-light* *terminal-ansi-dark*) i)))
+        (unless (and (eq canvas (term-canvas node))
+                     (loop for value in layout for i from 0 always (= value (aref key i))))
+          (loop for value in layout for i from 0 do (setf (aref key i) value))
+          (setf (term-canvas node) canvas
+                (term-row-saps node)
+                (let ((saps (make-array rows)) (stride (* 4 (canvas-width canvas)))
+                      (last-y (max 0 (1- (canvas-height canvas)))))
+                  (dotimes (row rows saps)
+                    (setf (svref saps row)
+                          (sb-sys:sap+ (canvas-sap canvas)
+                                       (+ (* (min last-y (max y0 (+ grid-y (* row cell-h))))
+                                             stride)
+                                          (* 4 x0))))))))
+        (and (plusp cols) (plusp rows) (< x0 x1) (< y0 y1))))))
+
+(defun terminal-message (terminal)
+  (cond ((null terminal) "No side2 terminal to show.")
+        ((not (side2-terminal-attached-p terminal)) "Not attached.")
+        (t (multiple-value-bind (cols rows state) (side2-terminal-geometry terminal)
+             (declare (ignore cols rows))
+             (if (= state 3)
+                 (display-text (format nil "side2d refused the attach: ~A"
+                                       (side2-terminal-error terminal))
+                               100)
+                 (format nil "Attaching to terminal #~D as an observer ..."
+                         (side2-object-id terminal)))))))
+
+(defmethod ui-render ((node ui-side2-terminal) canvas theme root)
+  (let* ((x (ui-draw-x node root)) (y (ui-draw-y node root))
+         (w (ui-w node)) (h (ui-h node)) (terminal (term-terminal node))
+         (ground (theme-well-base theme)))
+    (if (and terminal (side2-terminal-attached-p terminal)
+             (lay-out-terminal node canvas theme root))
+        (let ((sap (term-view node)))
+          ;; The painter fills everything inside the inset; this is the ring.
+          (canvas-fill-rect canvas x y w +term-inset+ ground)
+          (canvas-fill-rect canvas x (- (+ y h) +term-inset+) w +term-inset+ ground)
+          (canvas-fill-rect canvas x y +term-inset+ h ground)
+          (canvas-fill-rect canvas (- (+ x w) +term-inset+) y +term-inset+ h ground)
+          (multiple-value-bind (left top right bottom) (generix.canvas::%clip-bounds canvas)
+            (setf (sb-sys:signed-sap-ref-32 sap 48) left
+                  (sb-sys:signed-sap-ref-32 sap 52) top
+                  (sb-sys:signed-sap-ref-32 sap 56) right
+                  (sb-sys:signed-sap-ref-32 sap 60) bottom))
+          (setf (sb-sys:sap-ref-32 sap 76)
+                (if (and (eq node (ui-focused-node root)) generix.ui::*window-focused-p*) 1 0))
+          (side2-paint-terminal terminal (sb-sys:sap-int (canvas-sap canvas))
+                                (canvas-width canvas) (canvas-height canvas)
+                                (sb-sys:sap-int sap) t (+ (sb-sys:sap-int sap) +term-view-bytes+))
+          ;; Between renders the damage is the whole grid area.
+          (dotimes (i 4)
+            (setf (sb-sys:signed-sap-ref-32 sap (+ 48 (* 4 i)))
+                  (sb-sys:signed-sap-ref-32 sap (+ 32 (* 4 i)))))
+          (incf (term-full-paints node)))
+        (progn
+          (fill (term-key node) -1 :end +tk-offset+)
+          (canvas-fill-rect canvas x y w h ground)
+          (canvas-draw-text canvas (terminal-message terminal) (+ x 10) (+ y 10)
+                            (theme-muted-fg theme) :font :mono-small)))))
+
+(defun terminal-paint-dirty (app node terminal cols rows state)
+  "Paint the rows of TERMINAL that changed since they were last painted into
+the window's canvas and upload only their rectangle. A grid whose place or
+shape changed since its last render is left to a full render instead. The
+steady path allocates nothing."
+  ;; Painting ahead of a pending partial repaint is safe: that repaint renders
+  ;; the same cells again inside its own rectangle.
+  (let* ((root (ui-app-root app)) (win (generix.ui::root-window root))
+         (engine (render-engine app)) (key (term-key node))
+         (canvas (and win (native-window-canvas win))))
+    (cond ((or (null win) (null engine) (null canvas)) nil)
+          ;; A render of the whole window is due: it paints every row.
+          ((and (native-window-dirty-p win) (null (generix.windows::window-damage win))) nil)
+          ((or (not (eq canvas (term-canvas node)))
+               (/= cols (aref key +tk-cols+)) (/= rows (aref key +tk-rows+))
+               (/= state (aref key +tk-state+))
+               (/= (ui-draw-x node root) (aref key +tk-x+))
+               (/= (ui-draw-y node root) (aref key +tk-y+))
+               (/= (ui-w node) (aref key +tk-w+)) (/= (ui-h node) (aref key +tk-h+))
+               (/= (canvas-width canvas) (aref key +tk-canvas-w+))
+               (/= (canvas-height canvas) (aref key +tk-canvas-h+)))
+           (ui-invalidate node))
+          (t
+           (let* ((sap (term-view node)) (address (sb-sys:sap-int sap))
+                  (painted (side2-paint-terminal
+                            terminal (sb-sys:sap-int (canvas-sap canvas))
+                            (canvas-width canvas) (canvas-height canvas)
+                            address nil (+ address +term-view-bytes+))))
+             (when (plusp painted)
+               (let* ((x (sb-sys:signed-sap-ref-32 sap 160)) (y (sb-sys:signed-sap-ref-32 sap 164))
+                      (w (sb-sys:signed-sap-ref-32 sap 168)) (h (sb-sys:signed-sap-ref-32 sap 172))
+                      (cell-h (aref key +tk-cell-h+)) (grid-y (aref key +tk-grid-y+))
+                      (row (floor (- y grid-y) cell-h)) (saps (term-row-saps node))
+                      (stride (* 4 (canvas-width canvas)))
+                      (texture (generix.tier1:surface-entry-texture-id (window-entry win)))
+                      (rect (term-last-rect node)))
+                 (when (and (plusp w) (plusp h))
+                   (generix.hal:backend-upload-texture
+                    (generix.tier1:engine-backend engine) texture x y w h
+                    (if (and (= x (aref key +tk-grid-x+)) (< -1 row (length saps))
+                             (= y (max (aref key +tk-top+) (+ grid-y (* row cell-h)))))
+                        (svref saps row)
+                        (sb-sys:sap+ (canvas-sap canvas) (+ (* y stride) (* 4 x))))
+                    stride)
+                   (generix.tier1:engine-mark-dirty engine)
+                   (setf (aref rect 0) x (aref rect 1) y (aref rect 2) w (aref rect 3) h)
+                   (incf (term-direct-paints node))
+                   (incf (term-direct-rows node) painted)))))))))
+
+(defmethod ui-repeatable-key-p ((node ui-side2-terminal) ks mods)
+  (not (or (logbitp 6 mods) (<= #xffe1 ks #xffee))))
+
+(defmethod ui-handle-key ((node ui-side2-terminal) kc ks mods state)
+  (let ((terminal (term-terminal node)))
+    (when (and terminal (= state 1) (side2-terminal-attached-p terminal))
+      (cond ((logbitp 6 mods) nil)        ; Super chords belong to the desktop
+            ((<= #xffe1 ks #xffee) nil)   ; a modifier on its own
+            ((and (= (logand mods #x0d) 1) (member ks '(#xff55 #xff56)))
+             (side2-scroll-terminal terminal :pages (if (= ks #xff55) 1 -1))
+             (setf (term-took-input node) t))
+            ;; Ctrl+Shift+V and Shift+Insert paste the clipboard.
+            ((or (and (= (logand mods #x0d) 5) (member ks '(#x56 #x76)))
+                 (and (= (logand mods #x0d) 1) (= ks #xff63)))
+             (let ((text (and generix.ui::*input-engine*
+                              (generix.hal:backend-clipboard-get
+                               (generix.tier1:engine-backend generix.ui::*input-engine*)))))
+               (side2-scroll-terminal terminal :tail)
+               (when (and (stringp text) (plusp (length text)))
+                 (side2-paste-to-terminal terminal text))
+               (setf (term-took-input node) t)))
+            (t
+             ;; Typing is always about the prompt: return to the live tail.
+             (side2-scroll-terminal terminal :tail)
+             (multiple-value-bind (sent problem) (side2-send-terminal-key terminal ks mods)
+               (when (and (term-on-input node) (or sent problem))
+                 (funcall (term-on-input node) sent problem)))
+             (setf (term-took-input node) t))))))
+
+(defmethod ui-handle-scroll ((node ui-side2-terminal) dx dy discrete)
+  (let ((terminal (term-terminal node)))
+    (when (and terminal (side2-terminal-attached-p terminal) (not (zerop dy)))
+      (let ((lines (if (zerop discrete)
+                       (multiple-value-bind (whole rest)
+                           (truncate (+ dy (term-wheel node))
+                                     (max 1 (aref (term-key node) +tk-cell-h+)))
+                         (setf (term-wheel node) rest)
+                         whole)
+                       (* 3 (normalize-scroll-steps dy discrete)))))
+        ;; Wheel down moves toward the tail.
+        (unless (zerop lines) (side2-scroll-terminal terminal :lines (- lines))))
+      (setf (term-took-input node) t))))
+
+(defmethod ui-handle-pointer ((node ui-side2-terminal) phase x y button mods)
+  ;; The toolkit has already given a left press the keyboard focus.
+  (and (eq phase :press) (= button 272)))
+
+;;; ---------------------------------------------------------------------------
+;;; Terminal: the tab
+;;; ---------------------------------------------------------------------------
+
+(defun terminal-shown-p (app)
+  (eql *terminal-tab* (ui-selected-index (widget app :tabs))))
+
+(defun all-terminals ()
+  (loop for daemon in (side2-daemons) append (side2-daemon-terminals daemon)))
+
+(defun choose-terminal (app)
+  "The terminal the user picked while it exists, else the first live one."
+  (let ((terminals (all-terminals)))
+    (setf (term-choice app)
+          (or (find (term-choice app) terminals)
+              (find-if #'side2-terminal-alive-p terminals)
+              (first terminals)))))
+
+(defun terminal-name (terminal)
+  (let ((agent (side2-terminal-agent terminal)))
+    (if agent
+        (side2-agent-name agent)
+        (format nil "terminal #~D" (side2-object-id terminal)))))
+
+(defun terminal-status-text (app terminal)
+  (cond ((null terminal) "No terminal")
+        ((plusp (length (term-note app))) (display-text (term-note app) 80))
+        ((not (side2-terminal-attached-p terminal)) "not attached")
+        (t (multiple-value-bind (cols rows state offset total) (side2-terminal-geometry terminal)
+             (case state
+               (1 "attaching ...")
+               (3 "unavailable")
+               (t (format nil "~Dx~D ~:[observer~;claimed~]   ~:[~D of ~D line~:P back~;~
+                               live tail~2*~]~:[~;   link lost~]"
+                          cols rows (eq terminal (term-claim app))
+                          (zerop offset) offset total (= state 4))))))))
+
+(defun set-toggle (node value)
+  (unless (eq (and value t) (and (ui-value node) t))
+    (setf (ui-value node) (and value t))
+    (ui-invalidate node)))
+
+(defun refresh-terminal-status (app)
+  "Bring the header's size, scrollback and toggle indicators up to date."
+  (let* ((node (widget app :terminal-view)) (terminal (term-terminal node)) (key (term-key node)))
+    (multiple-value-bind (cols rows state offset total)
+        (if (and terminal (side2-terminal-attached-p terminal))
+            (side2-terminal-geometry terminal)
+            (values 0 0 0 0 0))
+      (setf (aref key +tk-shown-cols+) cols (aref key +tk-shown-rows+) rows
+            (aref key +tk-shown-state+) state (aref key +tk-offset+) offset
+            (aref key +tk-total+) total)
+      (set-text (widget app :term-status) (terminal-status-text app terminal))
+      (set-toggle (widget app :claim-size) (and terminal (eq terminal (term-claim app))))
+      (set-toggle (widget app :follow-tail) (and (plusp state) (zerop offset)))
+      (set-enabled (widget app :claim-size)
+                   (and terminal (= state 2) (side2-terminal-alive-p terminal)))
+      (set-enabled (widget app :follow-tail) (plusp state)))))
+
+(defun release-terminal-claim (app)
+  "Give a claimed terminal back the size it had."
+  (let ((terminal (shiftf (term-claim app) nil)) (size (shiftf (term-claim-restore app) nil)))
+    (setf (term-claimed-size app) nil)
+    (when (and terminal size (side2-terminal-attached-p terminal))
+      (side2-claim-terminal-size terminal (car size) (cdr size)))))
+
+(defun claim-terminal-size (app)
+  "Resize the shown terminal to fill the view. Returns true when a request went out."
+  (let* ((node (widget app :terminal-view)) (terminal (term-terminal node)))
+    (when (and terminal (plusp (ui-w node)))
+      (multiple-value-bind (cols rows cell-w cell-h) (terminal-grid-size node)
+        (multiple-value-bind (now-cols now-rows) (side2-terminal-geometry terminal)
+          (cond ((equal (term-claimed-size app) (cons cols rows)) nil)
+                (t (multiple-value-bind (sent problem)
+                       (side2-claim-terminal-size terminal cols rows
+                                                  :cell-width cell-w :cell-height cell-h)
+                     (setf (term-note app) (if sent "" (or problem "")))
+                     (when sent
+                       (unless (eq terminal (term-claim app))
+                         (setf (term-claim app) terminal
+                               (term-claim-restore app) (cons now-cols now-rows)))
+                       (setf (term-claimed-size app) (cons cols rows)))
+                     sent))))))))
+
+(defun focus-terminal (app)
+  "Header controls act on the terminal: typing goes on where it was."
+  (ui-focus (ui-app-root app) (widget app :terminal-view)))
+
+(defun toggle-terminal-claim (app on)
+  (setf (term-note app) "")
+  (if on (claim-terminal-size app) (release-terminal-claim app))
+  (refresh-terminal-status app)
+  (focus-terminal app))
+
+(defun show-terminal (app terminal)
+  "Make TERMINAL the one the view shows. The one it showed is detached, and
+gets back any size claimed for it."
+  (let* ((node (widget app :terminal-view)) (old (term-terminal node)))
+    (unless (eq old terminal)
+      (when old
+        (when (eq old (term-claim app)) (release-terminal-claim app))
+        (side2-detach-terminal old))
+      (setf (term-terminal node) terminal (term-note app) "" (term-wheel node) 0)
+      (fill (term-key node) -1)
+      (ui-invalidate node))))
+
+(defun cycle-terminal (app)
+  (let* ((terminals (all-terminals))
+         (rest (cdr (member (term-terminal (widget app :terminal-view)) terminals))))
+    (when terminals
+      (setf (term-choice app) (or (first rest) (first terminals)))
+      (refresh-terminal app)
+      (focus-terminal app))))
+
+(defun refresh-terminal (app)
+  (let* ((node (widget app :terminal-view)) (terminal (choose-terminal app))
+         (shown (terminal-shown-p app)) (terminals (all-terminals)))
+    (show-terminal app terminal)
+    ;; Only a terminal the user is looking at is attached.
+    (when terminal
+      (cond ((and shown (not (side2-terminal-attached-p terminal)))
+             (multiple-value-bind (attached problem) (side2-attach-terminal terminal)
+               (setf (term-note app) (if attached "" (or problem "")))
+               (fill (term-key node) -1)
+               (ui-invalidate node)))
+            ((and (not shown) (side2-terminal-attached-p terminal))
+             (side2-detach-terminal terminal))))
+    (set-text (widget app :term-session)
+              (if terminal
+                  (format nil "~A  (~D/~D)" (terminal-name terminal)
+                          (1+ (or (position terminal terminals) 0)) (length terminals))
+                  "NO TERMINAL"))
+    (set-enabled (widget app :term-session) (cdr terminals))
+    (let ((strip (widget app :term-chips))
+          (objects (and terminal
+                        (remove nil (list (side2-terminal-agent terminal) terminal)))))
+      (unless (equal objects (mapcar #'ui-object (ui-children strip)))
+        (ui-rebuild-children
+         strip (loop for object in objects
+                     collect (make-instance 'ui-presentation-chip
+                                            :object object :ptype (present-object object))))
+        (ui-invalidate strip :layout t)))
+    (refresh-terminal-status app)))
+
+(defun terminal-step (app node)
+  "Once per compositor step while the Terminal tab is shown. With no new frame
+and no new layout this compares two counters."
+  (let ((serial (side2-terminal-serial)) (layouts (term-layouts node)))
+    (unless (and (= serial (term-serial node)) (= layouts (term-seen-layouts node)))
+      (let ((resized (/= layouts (term-seen-layouts node))) (terminal (term-terminal node)))
+        (setf (term-serial node) serial (term-seen-layouts node) layouts)
+        (when (and terminal (side2-terminal-attached-p terminal))
+          ;; A claimed terminal follows the view's size.
+          (when (and resized (eq terminal (term-claim app)) (claim-terminal-size app))
+            (refresh-terminal-status app))
+          (multiple-value-bind (cols rows state offset total) (side2-terminal-geometry terminal)
+            (let ((key (term-key node)))
+              (unless (and (= cols (aref key +tk-shown-cols+)) (= rows (aref key +tk-shown-rows+))
+                           (= state (aref key +tk-shown-state+))
+                           (= offset (aref key +tk-offset+)) (= total (aref key +tk-total+)))
+                (refresh-terminal-status app)))
+            (terminal-paint-dirty app node terminal cols rows state)))))))
+
+(defun build-terminal (app)
+  "The Terminal tab: two header rows for the session and the terminal's screen."
+  (let ((view (control app 'ui-side2-terminal :terminal-view
+                       :on-input (lambda (sent problem)
+                                   (let ((note (if sent "" (or problem ""))))
+                                     (unless (string= note (term-note app))
+                                       (setf (term-note app) note)
+                                       (refresh-terminal-status app)))))))
+    (control
+     app 'ui-vstack :terminal
+     :children
+     ;; The controls come first in their row: a narrow window clips from the right.
+     (list (strip (control app 'ui-button :term-session :label "NO TERMINAL"
+                           :action (lambda (node) (declare (ignore node)) (cycle-terminal app)))
+                  (control app 'ui-hstack :term-chips))
+           (strip (control app 'ui-toggle :claim-size :label "CLAIM SIZE"
+                           :action (lambda (node) (toggle-terminal-claim app (ui-value node))))
+                  (control app 'ui-toggle :follow-tail :label "FOLLOW TAIL"
+                           :action (lambda (node)
+                                     (declare (ignore node))
+                                     (let ((terminal (term-terminal view)))
+                                       (when terminal (side2-scroll-terminal terminal :tail)))
+                                     (refresh-terminal-status app)
+                                     (focus-terminal app)))
+                  (control app 'status-badge :term-status :weight 1))
+           view))))
+
+(defun ensure-terminal (app)
+  "Give a Mission Control built before the Terminal tab existed its fifth tab."
+  (unless (widget app :terminal)
+    (let ((tabs (widget app :tabs)))
+      (ui-attach tabs (build-terminal app))
+      (setf (slot-value tabs 'generix.ui::titles) (copy-list *tab-titles*)))))
+
+(defun close-terminal (app)
+  (let ((node (widget app :terminal-view)))
+    (when node
+      (let ((terminal (term-terminal node)))
+        (when terminal
+          (when (eq terminal (term-claim app)) (release-terminal-claim app))
+          (side2-detach-terminal terminal)))
+      (setf (term-terminal node) nil)
+      (release-terminal-view node))))
+
+;;; ---------------------------------------------------------------------------
 ;;; Refresh
 ;;; ---------------------------------------------------------------------------
 
@@ -1343,6 +1885,7 @@ collapses are theirs to keep."
 
 (defun refresh (app)
   (ensure-reviewer app)
+  (ensure-terminal app)
   (let ((tree (widget app :tree)) (rows (tree-rows)))
     (expand-new-branches app tree rows)
     (unless (equal rows (ui-rows tree)) (setf (ui-rows tree) rows)))
@@ -1353,6 +1896,7 @@ collapses are theirs to keep."
   (refresh-chips app)
   (refresh-card app)
   (refresh-reviewer app)
+  (refresh-terminal app)
   (let ((endpoint (first (side2-endpoints))))
     (set-text (widget app :link)
               (if endpoint
@@ -1369,7 +1913,8 @@ collapses are theirs to keep."
 
 (defun mission-control-sync (app)
   "Compositor thread only. An unchanged model leaves the retained tree untouched.
-While nothing changed this reads one counter, one tab index and one slot."
+While nothing changed this reads one counter, one tab index and one slot, and
+with the Terminal tab shown two counters more."
   (let ((generation (side2-model-generation)) (changed nil))
     (when (active-job app)
       (when (poll-job app) (setf changed t)))
@@ -1381,9 +1926,44 @@ While nothing changed this reads one counter, one tab index and one slot."
       (setf (seen-generation app) generation)
       (refresh app)
       (setf changed t))
+    (when (eql (last-tab app) *terminal-tab*)
+      (let ((node (widget app :terminal-view)))
+        (when node (terminal-step app node))))
     changed))
 
+(defmethod app-render :before ((app mission-control-app) pane)
+  (setf (render-engine app) (pane-ctx-engine pane)))
+
+;;; The window repaints all of itself after any key or wheel event its app
+;;; handled. Input the terminal took changes nothing but the terminal's own
+;;; rows, which it paints as their frames arrive, so for that input an empty
+;;; damage rectangle stands in for the whole-window repaint.
+(defun call-with-terminal-input (app win handler)
+  (let ((node (widget app :terminal-view)))
+    (if (and node win (not (native-window-dirty-p win)))
+        (progn
+          (setf (term-took-input node) nil)
+          (let ((handled (funcall handler)))
+            (when (and handled (term-took-input node) (not (native-window-dirty-p win)))
+              (setf (native-window-dirty-p win) t
+                    (generix.windows::window-damage win)
+                    (list (ui-x node) (ui-y node) (ui-x node) (ui-y node))))
+            handled))
+        (funcall handler))))
+
+(defmethod app-handle-key :around ((app mission-control-app) win eng kc ks mods state)
+  (call-with-terminal-input app win #'call-next-method))
+
+(defmethod app-handle-scroll :around ((app mission-control-app) win eng dx dy discrete)
+  (call-with-terminal-input app win #'call-next-method))
+
 (defun describe-selection (app object)
+  ;; A session picked anywhere is the one the Terminal tab shows.
+  (let ((terminal (typecase object
+                    (side2-terminal object)
+                    (side2-agent (side2-agent-terminal object))
+                    (side2-pane (side2-pane-terminal object)))))
+    (when terminal (setf (term-choice app) terminal)))
   (setf (note app) (nth-value 1 (present-object object)))
   (setf (card-key app) :unset)
   (refresh-card app))
@@ -1411,7 +1991,7 @@ While nothing changed this reads one counter, one tab index and one slot."
          (tabs (control app 'ui-tab-view :tabs :min-w 120 :min-h 72
                         :titles (copy-list *tab-titles*)
                         :children (append (mapcar #'scroller (list agents status prompts))
-                                          (list (build-reviewer app)))))
+                                          (list (build-reviewer app) (build-terminal app)))))
          (card (make-instance 'ui-scroll-view :weight 1
                               :children (list (control app 'ui-vstack :card))))
          (right (control app 'fraction-split :right :orientation :vertical :fraction 1/2
@@ -1439,6 +2019,7 @@ While nothing changed this reads one counter, one tab index and one slot."
 
 (defmethod app-window-closing :after ((app mission-control-app) win)
   (close-reviewer app)
+  (close-terminal app)
   (when (on-close app) (funcall (shiftf (on-close app) nil) win)))
 
 (define-application side2-mission-control

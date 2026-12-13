@@ -2,7 +2,8 @@
 ;;;;
 ;;;; Every connection here goes to a mock side2d on a private temporary socket.
 ;;;; Nothing in this file may reach the user's running side2d. The buffers under
-;;;; review live in the mock's memory: no file named here is written.
+;;;; review and the terminals live in the mock's memory: no file named here is
+;;;; written and no real terminal is attached, typed into or resized.
 (require :asdf)
 (asdf:load-asd (truename "generix.asd"))
 (asdf:load-system :generix)
@@ -95,6 +96,25 @@
   (mock sb-sys:system-area-pointer) (out sb-sys:system-area-pointer)
   (cap sb-alien:unsigned-int))
 
+(sb-alien:define-alien-routine ("gx_mock_term_write" mock-term-write) sb-alien:int
+  (mock sb-sys:system-area-pointer) (session (sb-alien:unsigned 64))
+  (text (sb-alien:c-string :external-format :utf-8)))
+(sb-alien:define-alien-routine ("gx_mock_term_script" mock-term-script) sb-alien:int
+  (mock sb-sys:system-area-pointer) (session (sb-alien:unsigned 64)) (count sb-alien:int))
+(sb-alien:define-alien-routine ("gx_mock_term_reset" mock-term-reset) sb-alien:int
+  (mock sb-sys:system-area-pointer) (session (sb-alien:unsigned 64))
+  (cols sb-alien:unsigned-int) (rows sb-alien:unsigned-int))
+(sb-alien:define-alien-routine ("gx_mock_term_history" mock-term-history) sb-alien:int
+  (mock sb-sys:system-area-pointer) (session (sb-alien:unsigned 64)))
+(sb-alien:define-alien-routine ("gx_mock_term_attached" mock-term-attached) sb-alien:int
+  (mock sb-sys:system-area-pointer) (session (sb-alien:unsigned 64)))
+(sb-alien:define-alien-routine ("gx_mock_key_log" %mock-key-log) sb-alien:int
+  (mock sb-sys:system-area-pointer) (out sb-sys:system-area-pointer)
+  (cap sb-alien:unsigned-int))
+(sb-alien:define-alien-routine ("gx_mock_input_log" %mock-input-log) sb-alien:int
+  (mock sb-sys:system-area-pointer) (out sb-sys:system-area-pointer)
+  (cap sb-alien:unsigned-int))
+
 (defconstant +hellos+ 0)
 (defconstant +workspace-gets+ 2)
 (defconstant +agent-lists+ 3)
@@ -115,6 +135,16 @@
 (defconstant +pastes+ 20)
 (defconstant +last-paste-session+ 21)
 (defconstant +buffer-opens+ 22)
+(defconstant +attaches+ 23)
+(defconstant +detaches+ 24)
+(defconstant +last-attach-session+ 25)
+(defconstant +resizes+ 26)
+(defconstant +last-resize-cols+ 27)
+(defconstant +last-resize-rows+ 28)
+(defconstant +keys+ 29)
+(defconstant +inputs+ 32)
+(defconstant +history-reads+ 33)
+(defconstant +last-resize-cell+ 36)
 (defconstant +idle+ 1)
 (defconstant +working+ 2)
 (defconstant +blocked+ 3)
@@ -196,7 +226,7 @@
   "Works around a Generix bug in code this suite does not own: when the last
 toast goes, %sync-notifications hides the toast layer but leaves
 *toast-hit-boxes* behind, so clicks where a toast used to be never reach the
-window under it. Mission Control's fourth tab sits in that corner."
+window under it. Mission Control's last tabs sit in that corner."
   (unless (list-notifications) (setf generix.notifications::*toast-hit-boxes* nil)))
 (defun click (node &optional (button 272))
   (drop-stale-toast-boxes)
@@ -263,6 +293,15 @@ window under it. Mission Control's fourth tab sits in that corner."
     ("annotations-read" "00000012004400000000000000250000000000000004")
     ("annotations-updated" "00000023004300000000000000000000000000000004000000010000000200000005636865636B")
     ("terminal-paste" "0000001C005C000000000000002600000000000000070000000666697820CEBB")
+    ;; The terminal: observer attach, the screen, input, the opt-in resize and scrollback.
+    ("terminal-attach" "0000001A0006000000000000002900000000000000070000000000000000")
+    ("terminal-detach" "000000120007000000000000002A0000000000000007")
+    ("terminal-frame" "00000058000E00000000000000000000000000000007000000000000000900000200030000010002010100000001000000020000000200000001000003BB010200000002001020300101000000000000000000000000000000000000")
+    ("terminal-key-event" "0000001E0009000000000000002B0000000000000007000000160100020000000163")
+    ("terminal-input-bytes" "000000190008000000000000002C0000000000000007000000036C730D")
+    ("terminal-resize" "0000001A000A000000000000002D00000000000000070064001E00080010")
+    ("terminal-scrollback-read" "0000001A000B000000000000002E000000000000000700000078000000C8")
+    ("scrollback-rows" "0000003B000C000000000000002E0000000000000007000000000000014100000001000000780000000100000001000003BB01020000000200102030010100")
     ("ack" "0000000A001F0000000000000023")))
 
 (defun wire-tests ()
@@ -924,7 +963,8 @@ steps ran while the worker was busy."
   (pump 3)
   (check "Mission Control has a Reviewer tab built from split, scroll, table, button and chip widgets"
     (and (= 3 (ui-selected-index (find-id :tabs)))
-         (equal '("Agents" "Status" "Prompts" "Reviewer") (generix.ui::tab-titles (find-id :tabs)))
+         (equal '("Agents" "Status" "Prompts" "Reviewer" "Terminal")
+                (generix.ui::tab-titles (find-id :tabs)))
          (typep (find-id :reviewer) 'ui-split-pane)
          (typep (find-id :review-scroll) 'ui-scroll-view)
          (every (lambda (id) (typep (find-id id) 'ui-table))
@@ -1422,15 +1462,23 @@ steps ran while the worker was busy."
     (and (in-sync-p *geo*) (null (mc::current-check *app* hunk))
          (equal '("6  document units #1") (hunk-cells hunk))
          (= (1+ (side2-buffer-line-count buffer)) (length (view-rows)))))
-  ;; A Mission Control built before the Reviewer existed gains the tab on refresh.
-  (let ((old (find-id :reviewer)))
+  ;; A Mission Control built before the Reviewer and the Terminal existed
+  ;; gains both tabs, in order, on refresh.
+  (let ((old (find-id :reviewer)) (old-terminal (find-id :terminal)))
     (ui-detach old)
+    (ui-detach old-terminal)
     (remhash :reviewer (mc::widgets *app*))
+    (remhash :terminal (mc::widgets *app*))
     (setf (ui-selected-index (find-id :tabs)) 0)
     (pump 2)
-    (check "An older Mission Control instance gains the Reviewer tab after a hot reload"
+    (check "An older Mission Control instance gains the Reviewer and Terminal tabs after a hot reload"
       (and (not (eq old (find-id :reviewer))) (typep (find-id :reviewer) 'ui-split-pane)
-           (= 4 (length (ui-children (find-id :tabs))))))
+           (not (eq old-terminal (find-id :terminal)))
+           (typep (find-id :terminal-view) 'mc::ui-side2-terminal)
+           (equal (list (find-id :reviewer) (find-id :terminal))
+                  (nthcdr 3 (ui-children (find-id :tabs))))
+           (equal '("Agents" "Status" "Prompts" "Reviewer" "Terminal")
+                  (generix.ui::tab-titles (find-id :tabs)))))
     (click-tab 3)
     (wait-until "the rebuilt Reviewer" (lambda () (in-sync-p *geo*)))
     (pump 3)
@@ -1488,10 +1536,622 @@ steps ran while the worker was busy."
     (pump 4)
     (reviewer-reload-tests buffer hunk verdict)))
 
+;;; ---------------------------------------------------------------------------
+;;; Phase 3: the terminal
+;;; ---------------------------------------------------------------------------
+
+(defun vt (&rest parts)
+  "Terminal output: ^ in a string stands for ESC and :CRLF for a line break."
+  (apply #'concatenate 'string
+         (loop for part in parts
+               collect (if (eq part :crlf)
+                           (coerce '(#\Return #\Newline) 'string)
+                           (substitute (code-char 27) #\^ part)))))
+
+(defun term-node () (find-id :terminal-view))
+(defun shown-term () (mc::term-terminal (term-node)))
+(defun term-id () (side2-object-id (shown-term)))
+(defun term-info (key) (getf (side2-terminal-info (shown-term)) key))
+(defun term-row (row) (side2-terminal-row-text (shown-term) row))
+(defun term-key (index) (aref (mc::term-key (term-node)) index))
+(defun term-status () (ui-label-text (find-id :term-status)))
+(defun term-write (&rest parts)
+  "Have the program in the shown terminal print PARTS and wait for the frame."
+  (let ((frames (side2-terminal-frames (shown-term))))
+    (mock-term-write *mock* (term-id) (apply #'vt parts))
+    (wait-until "a terminal frame" (lambda () (> (side2-terminal-frames (shown-term)) frames)))
+    (pump 2)))
+(defun key (keysym &optional (mods 0))
+  (hal-inject-key (session-backend *session*) 0 keysym mods 1) (pump)
+  (hal-inject-key (session-backend *session*) 0 keysym mods 0) (pump))
+(defun wheel (notches)
+  "Turn the wheel over the terminal: positive NOTCHES scroll down."
+  (let ((node (term-node)))
+    (at (+ (ui-x node) 30) (+ (ui-y node) 30))
+    (app-handle-scroll *app* *win* (session-engine *session*) 0 (* 15.0 notches) (* 120 notches))
+    (pump 2)))
+(defun mock-key-log () (mock-string (lambda (out cap) (%mock-key-log *mock* out cap))))
+(defun mock-input-log () (mock-string (lambda (out cap) (%mock-input-log *mock* out cap))))
+
+(defun canvas-pixel (x y)
+  "The RGB of one pixel of the Mission Control window's canvas."
+  (let ((canvas (native-window-canvas *win*)))
+    (logand #xffffff (sb-sys:sap-ref-32 (canvas-sap canvas) (* 4 (+ x (* y (canvas-width canvas))))))))
+(defun cell-origin (row column)
+  (values (+ (term-key mc::+tk-grid-x+) (* column (term-key mc::+tk-cell-w+)))
+          (+ (term-key mc::+tk-grid-y+) (* row (term-key mc::+tk-cell-h+)))))
+(defun cell-pixel (row column &optional (dx :middle) (dy :middle))
+  (multiple-value-bind (x y) (cell-origin row column)
+    (canvas-pixel (+ x (if (eq dx :middle) (floor (term-key mc::+tk-cell-w+) 2) dx))
+                  (+ y (if (eq dy :middle) (floor (term-key mc::+tk-cell-h+) 2) dy)))))
+(defun cell-inked-p (row column ground)
+  "True when any pixel of the cell differs from GROUND."
+  (multiple-value-bind (x y) (cell-origin row column)
+    (loop for dy below (term-key mc::+tk-cell-h+)
+            thereis (loop for dx below (term-key mc::+tk-cell-w+)
+                            thereis (/= ground (canvas-pixel (+ x dx) (+ y dy)))))))
+(defun grid-pixels ()
+  "Every pixel of the grid area, to compare two ways of painting it."
+  (let* ((sap (mc::term-view (term-node)))
+         (x0 (sb-sys:signed-sap-ref-32 sap 32)) (y0 (sb-sys:signed-sap-ref-32 sap 36))
+         (x1 (sb-sys:signed-sap-ref-32 sap 40)) (y1 (sb-sys:signed-sap-ref-32 sap 44))
+         (pixels (make-array (* (- x1 x0) (- y1 y0)) :element-type '(unsigned-byte 32))) (i 0))
+    (loop for y from y0 below y1
+          do (loop for x from x0 below x1
+                   do (setf (aref pixels i) (canvas-pixel x y)) (incf i)))
+    pixels))
+(defun row-rect (first-row last-row)
+  "The rectangle the painter reports for grid rows FIRST-ROW to LAST-ROW."
+  (let* ((sap (mc::term-view (term-node))) (cell-h (term-key mc::+tk-cell-h+))
+         (x (term-key mc::+tk-grid-x+))
+         (top (max (sb-sys:signed-sap-ref-32 sap 36)
+                   (+ (term-key mc::+tk-grid-y+) (* first-row cell-h))))
+         (bottom (min (sb-sys:signed-sap-ref-32 sap 44)
+                      (+ (term-key mc::+tk-grid-y+) (* (1+ last-row) cell-h))))
+         (right (min (sb-sys:signed-sap-ref-32 sap 40)
+                     (+ x (* (term-key mc::+tk-cols+) (term-key mc::+tk-cell-w+))))))
+    (list x top (- right x) (- bottom top))))
+(defun last-rect () (coerce (mc::term-last-rect (term-node)) 'list))
+(defun theme-rgb (accessor) (ash (funcall accessor (generix.theme:active-theme)) -8))
+(defun ansi (index)
+  (svref (if (generix.theme:theme-well-light-p (generix.theme:active-theme))
+             mc::*terminal-ansi-light* mc::*terminal-ansi-dark*)
+         index))
+
+(defun ghostty-header-keys ()
+  "Key names and codes from the Ghostty header in the side2 tree, when it is there."
+  (let ((header (loop for root in (list (uiop:getenv "SIDE2_DIR") "../../side2" "../side2")
+                      for path = (and root (probe-file
+                                            (format nil "~A/.tools/src/ghostty/include/ghostty/vt/key/event.h"
+                                                    (string-right-trim "/" root))))
+                      when path return path)))
+    (when header
+      (with-open-file (in header)
+        (let ((keys nil) (next 0) (inside nil))
+          (loop for line = (read-line in nil) while line
+                for text = (string-trim '(#\Space #\Tab) line)
+                do (cond ((and inside (plusp (length text)) (char= #\} (char text 0))) (return))
+                         ;; The key enum follows the action and modifier enums.
+                         ((and (eql 0 (search "GHOSTTY_KEY_" text))
+                               (or inside (eql 0 (search "GHOSTTY_KEY_UNIDENTIFIED" text))))
+                          (setf inside t)
+                          (let* ((end (position-if (lambda (ch) (member ch '(#\, #\Space #\=))) text))
+                                 (name (subseq text 12 end))
+                                 (equals (position #\= text)))
+                            ;; A sentinel set to another constant is not a key.
+                            (let ((value (if equals
+                                             (parse-integer text :start (1+ equals) :junk-allowed t)
+                                             next)))
+                              (when value
+                                (push (cons name value) keys)
+                                (setf next (1+ value))))))))
+          keys)))))
+
+(defun key-table-tests ()
+  (check "Keysyms map to Ghostty key codes, text and modifiers"
+    (and (equal '(20 45 20 6 15 58 53 64 120 78 75 76 77 71 69 74 73 68 72 121 132 63 0)
+                (mapcar #'ghostty-key
+                        '(#x61 #x7a #x41 #x30 #x39 #xff0d #xff08 #xff09 #xff1b #xff52 #xff54
+                          #xff51 #xff53 #xff50 #xff57 #xff55 #xff56 #xffff #xff63 #xffbe #xffc9
+                          #x20 #x21)))
+         (equal '("a" "A" "!" "" "" "é" "λ")
+                (mapcar #'keysym-text (list #x61 #x41 #x21 #xff0d #xffe1 #xe9 #x010003bb)))
+         (equal '(0 1 2 4 8 15) (mapcar #'ghostty-mods '(0 1 4 8 #x40 #x4d)))))
+  (let ((keys (ghostty-header-keys)))
+    (if keys
+        (check (format nil "The key table matches the ~D codes in side2's Ghostty header" (length keys))
+          (and (= 175 (cdr (assoc "PASTE" keys :test #'string=)))
+               (= 175 (reduce #'max keys :key #'cdr))
+               (loop for (name keysym)
+                       in '(("A" #x61) ("Z" #x7a) ("DIGIT_0" #x30) ("DIGIT_9" #x39) ("ENTER" #xff0d)
+                            ("NUMPAD_ENTER" #xff8d) ("BACKSPACE" #xff08) ("TAB" #xff09)
+                            ("ESCAPE" #xff1b) ("DELETE" #xffff) ("INSERT" #xff63) ("HOME" #xff50)
+                            ("END" #xff57) ("PAGE_UP" #xff55) ("PAGE_DOWN" #xff56)
+                            ("ARROW_LEFT" #xff51) ("ARROW_UP" #xff52) ("ARROW_RIGHT" #xff53)
+                            ("ARROW_DOWN" #xff54) ("F1" #xffbe) ("F12" #xffc9) ("NUMPAD_0" #xffb0)
+                            ("NUMPAD_9" #xffb9) ("SPACE" #x20) ("BACKQUOTE" #x60)
+                            ("BACKSLASH" #x5c) ("BRACKET_LEFT" #x5b) ("BRACKET_RIGHT" #x5d)
+                            ("COMMA" #x2c) ("EQUAL" #x3d) ("MINUS" #x2d) ("PERIOD" #x2e)
+                            ("QUOTE" #x27) ("SEMICOLON" #x3b) ("SLASH" #x2f))
+                     always (eql (cdr (assoc name keys :test #'string=)) (ghostty-key keysym)))))
+        (format t "~&[SKIP] no Ghostty header found; the key table was not compared with it~%"))))
+
+(defun terminal-attach-tests ()
+  (check "Before the Terminal tab is shown nothing is attached"
+    (and (zerop (mock-counter *mock* +attaches+)) (zerop (mock-term-attached *mock* 1))
+         (null (side2-terminal-info (side2-find-terminal (daemon) 1)))
+         (side2-terminals-available-p)))
+  (click-tab mc::*terminal-tab*)
+  (wait-until "the attached terminal" (lambda () (and (shown-term) (eq :live (term-info :state)))))
+  (pump 4)
+  (let ((node (term-node)) (terminal (shown-term)))
+    (check "Showing the Terminal tab attaches session 1 as an observer: one TerminalAttach, no TerminalResize"
+      (and (= 1 (side2-object-id terminal)) (side2-terminal-attached-p terminal)
+           (= 1 (mock-counter *mock* +attaches+)) (= 1 (mock-counter *mock* +last-attach-session+))
+           (= 1 (mock-term-attached *mock* 1))
+           (zerop (mock-counter *mock* +resizes+)) (zerop (mock-counter *mock* +keys+))
+           (zerop (mock-counter *mock* +inputs+)) (zerop (mock-counter *mock* +unexpected+))
+           (eq :observer (generix.side2::endpoint-resize-policy *endpoint*))))
+    (check "The grid keeps the size side2 gave it: 120x40, with the prompt and its colours"
+      (and (= 120 (term-info :columns)) (= 40 (term-info :rows))
+           (= 1 (term-info :full-frames)) (zerop (term-info :offset))
+           (search "dev@generix" (term-row 0))
+           (multiple-value-bind (code fg bg attributes) (side2-terminal-cell terminal 0 0)
+             (and (= code (char-code #\d)) (equal fg '(:palette . 2)) (equal bg '(:default . 0))
+                  (null attributes)))
+           (null (term-row 40))))
+    (check "The header names the session and its agent, and shows an observer at the live tail"
+      (and (search "120x40 observer" (term-status)) (search "live tail" (term-status))
+           (search (side2-agent-name (agent 1)) (ui-label-text (find-id :term-session)))
+           (equal (list (agent 1) terminal) (mapcar #'ui-object (ui-children (find-id :term-chips))))
+           (not (ui-value (find-id :claim-size))) (ui-value (find-id :follow-tail))
+           ;; Every header control is on screen, whatever the status says.
+           (every (lambda (id)
+                    (let ((control (find-id id)))
+                      (and (> (ui-w control) 40)
+                           (<= (+ (ui-x control) (ui-w control)) (+ (ui-x node) (ui-w node))))))
+                  '(:term-session :claim-size :follow-tail))
+           (plusp (mc::term-full-paints node))
+           ;; The question card gave its room to the terminal.
+           (generix.ui::split-collapsed-p (find-id :right))))
+    (check "The model describes the attachment: live, at the tail, nothing typed"
+      (and (eq :live (term-info :state)) (zerop (term-info :input-errors))
+           (string= "" (side2-terminal-error terminal))
+           (= 1 (term-info :frames)) (= 1 (side2-terminal-frames terminal))))))
+
+(defun terminal-paint-tests ()
+  ;; Another side2 client makes the terminal small enough to show whole.
+  (let ((node (term-node)) (resizes (mock-counter *mock* +resizes+)))
+    (mock-term-reset *mock* 1 64 20)
+    (wait-until "the resized grid" (lambda () (= 64 (term-info :columns))))
+    (pump 3)
+    (check "A resize by another client is followed, never answered: 64x20 and still no TerminalResize"
+      (and (= 20 (term-info :rows)) (search "64x20 observer" (term-status))
+           (= resizes (mock-counter *mock* +resizes+))
+           (= 64 (term-key mc::+tk-cols+)) (= 20 (term-key mc::+tk-rows+))
+           ;; The whole grid fits the view at this size.
+           (equal (row-rect 0 19)
+                  (list (term-key mc::+tk-grid-x+) (term-key mc::+tk-grid-y+)
+                        (* 64 (term-key mc::+tk-cell-w+)) (* 20 (term-key mc::+tk-cell-h+))))))
+    (term-write "^[2J^[H"
+                "^[3;1H^[41m  ^[0m" "^[3;5H^[48;2;10;20;30m  ^[0m" "^[3;9H^[7m  ^[0m"
+                (format nil "^[3;13H~C~C" (code-char #x2588) (code-char #x2500))
+                "^[3;17H^[4m  ^[0m" "^[3;21H^[1;38;5;196mB^[0m"
+                (format nil "^[3;25H~C" (code-char #x28FF))
+                (format nil "^[7;1H~Ce~Cx" (code-char #x6F22) (code-char #x301))
+                "^[5;1H$ ")
+    (let* ((ground (theme-rgb #'generix.theme:theme-well-base))
+           (ink (theme-rgb #'generix.theme:theme-well-fg))
+           (cell-h (term-key mc::+tk-cell-h+)) (cell-w (term-key mc::+tk-cell-w+)))
+      (check "Backgrounds paint in ANSI, truecolour and inverse; blank cells keep the well colour"
+        (and (= (ansi 1) (cell-pixel 2 0)) (= (ansi 1) (cell-pixel 2 1 0 0))
+             (= #x0a141e (cell-pixel 2 4)) (= ink (cell-pixel 2 8))
+             (= ground (cell-pixel 2 2)) (= ground (cell-pixel 10 40))))
+      (check "Box drawing and Braille are drawn by the painter, edge to edge of the cell"
+        (and (= ink (cell-pixel 2 12 0 0)) (= ink (cell-pixel 2 12 (1- cell-w) (1- cell-h)))
+             ;; The light horizontal line crosses the whole cell at mid height.
+             (= ink (cell-pixel 2 13 0 :middle)) (= ink (cell-pixel 2 13 (1- cell-w) :middle))
+             (= ground (cell-pixel 2 13 :middle 1))
+             (cell-inked-p 2 24 ground) (= ground (cell-pixel 2 24 0 0))))
+      (check "Underline, bold and 256-colour attributes reach the grid and the canvas"
+        (and (multiple-value-bind (code fg bg attributes) (side2-terminal-cell (shown-term) 2 20)
+               (declare (ignore bg))
+               (and (= code (char-code #\B)) (equal fg '(:palette . 196))
+                    (equal attributes '(:bold))))
+             (equal '(:underline) (nth-value 3 (side2-terminal-cell (shown-term) 2 16)))
+             ;; A blank underlined cell is only its underline, in the lower half.
+             (cell-inked-p 2 16 ground)
+             (multiple-value-bind (x y) (cell-origin 2 16)
+               (loop for dy below (floor cell-h 2)
+                     always (loop for dx below cell-w
+                                  always (= ground (canvas-pixel (+ x dx) (+ y dy))))))
+             (or (null generix.canvas::*font-regular*) (cell-inked-p 2 20 ground))))
+      (check "A wide character takes two cells and a combining mark stays with its letter"
+        (and (equal '(:wide) (nth-value 3 (side2-terminal-cell (shown-term) 6 0)))
+             (= (char-code #\x) (side2-terminal-cell (shown-term) 6 3))
+             (string= (format nil "~Ce~Cx" (code-char #x6F22) (code-char #x301)) (term-row 6))
+             (= ground (cell-pixel 6 4))))
+      (check "An unfocused terminal shows a hollow cursor where the program left it"
+        (and (equal '(2 4) (subseq (term-info :cursor) 0 2))
+             (= ink (cell-pixel 4 2 0 0)) (= ground (cell-pixel 4 2)))))
+    (click node)
+    (pump 3)
+    (let ((ink (theme-rgb #'generix.theme:theme-well-fg))
+          (ground (theme-rgb #'generix.theme:theme-well-base))
+          (right (1- (term-key mc::+tk-cell-w+))) (bottom (1- (term-key mc::+tk-cell-h+))))
+      (check "A click gives the terminal the keyboard and a solid cursor"
+        (and (eq node (ui-focused-node (ui-app-root *app*)))
+             (= ink (cell-pixel 4 2)) (= ink (cell-pixel 4 2 right 0))))
+      (term-write "^[5 q")
+      (check "A bar cursor is a bar at the left of its cell"
+        (and (= 0 (fourth (term-info :cursor)))
+             (= ink (cell-pixel 4 2 0 :middle)) (= ground (cell-pixel 4 2 right :middle))))
+      (term-write "^[3 q")
+      (check "An underline cursor is a line under its cell"
+        (and (= 2 (fourth (term-info :cursor)))
+             (= ink (cell-pixel 4 2 :middle bottom)) (= ground (cell-pixel 4 2 :middle 0))))
+      (term-write "^[2 q"))
+    ;; Dirty rows.
+    (let* ((root (ui-app-root *app*)) (paints (ui-paint-count root))
+           (full (mc::term-full-paints node)) (direct (mc::term-direct-paints node))
+           (rows (mc::term-direct-rows node)))
+      (term-write "ab")
+      (check "One changed row is painted and uploaded alone: the dirty rectangle is exactly row 4"
+        (and (= (1+ direct) (mc::term-direct-paints node)) (= (1+ rows) (mc::term-direct-rows node))
+             (= full (mc::term-full-paints node)) (= paints (ui-paint-count root))
+             (equal (row-rect 4 4) (last-rect))
+             (= (fourth (last-rect)) (term-key mc::+tk-cell-h+))
+             (string= "$ ab" (term-row 4)) (zerop (term-info :dirty-rows))))
+      (term-write "^[10;1Hx^[20;5Hy")
+      (check "Rows 4, 9 and 19 changed: three rows are painted and the rectangle bounds them"
+        (and (= (+ 2 direct) (mc::term-direct-paints node)) (= (+ 4 rows) (mc::term-direct-rows node))
+             (equal (row-rect 4 19) (last-rect))
+             (string= "x" (term-row 9)) (string= "    y" (term-row 19))
+             (= paints (ui-paint-count root))))
+      (term-write "^[5;5H")
+      (check "A cursor that only moves repaints the row it left and the row it reached"
+        (and (= (+ 6 rows) (mc::term-direct-rows node)) (equal (row-rect 4 19) (last-rect))
+             (= (theme-rgb #'generix.theme:theme-well-fg) (cell-pixel 4 4))))
+      (let ((incremental (grid-pixels)))
+        (ui-invalidate node)
+        (pump 3)
+        (check "Painting only dirty rows leaves the same pixels as a full render"
+          (and (= (1+ full) (mc::term-full-paints node))
+               (equalp incremental (grid-pixels))))))))
+
+(defun terminal-wake-tests ()
+  (let* ((counter (sb-alien:make-alien (sb-alien:unsigned 64) 1))
+         (probe (sb-sys:find-foreign-symbol-address "gx_mock_wake_probe"))
+         (address (sb-sys:sap-int (sb-alien:alien-sap counter))))
+    (setf (sb-alien:deref counter 0) 0)
+    (unwind-protect
+         (let ((wakes (getf (endpoint-counters *endpoint*) :wakes)))
+           (check "The wake callback is taken for one endpoint"
+             (and probe (side2-set-wake-callback probe address *endpoint*)
+                  (zerop (sb-alien:deref counter 0))))
+           (term-write "c")
+           (let ((after-frame (sb-alien:deref counter 0)))
+             (mock-set-agent *mock* 2 +working+ "codex" "Wake me" "hook")
+             (wait-until "the pushed status"
+                         (lambda () (equal "Wake me" (side2-agent-detail (agent 2)))))
+             (check "The I/O thread calls it for a terminal frame and again for a pushed event"
+               (and (plusp after-frame) (> (sb-alien:deref counter 0) after-frame)
+                    (> (getf (endpoint-counters *endpoint*) :wakes) wakes))))
+           (side2-set-wake-callback 0 0 *endpoint*)
+           (let ((before (sb-alien:deref counter 0)))
+             (term-write "d")
+             (check "Cleared, it is not called again; frames still arrive by polling"
+               (and (= before (sb-alien:deref counter 0)) (string= "$ abcd" (term-row 4))))))
+      (side2-set-wake-callback 0 0 *endpoint*)
+      (sb-alien:free-alien counter))))
+
+(defun terminal-input-tests ()
+  (let ((node (term-node)) (terminal (shown-term)) (full (mc::term-full-paints (term-node)))
+        (paints (ui-paint-count (ui-app-root *app*))))
+    (term-write "^[2J^[H$ ")
+    (key #x68) (key #x69)
+    (wait-until "the echo" (lambda () (string= "$ hi" (term-row 0))))
+    (check "Typed keys go out as TerminalKeyEvent and their echo comes back into the grid"
+      (and (string= "27:0:h;28:0:i;" (mock-key-log)) (= 2 (mock-counter *mock* +keys+))
+           (zerop (mock-counter *mock* +inputs+))
+           ;; Echo is painted by dirty rows: neither the window nor the grid is
+           ;; rendered again for a keystroke.
+           (= full (mc::term-full-paints node)) (= paints (ui-paint-count (ui-app-root *app*)))))
+    (key #xff08) (key #xff0d)
+    (wait-until "the new prompt" (lambda () (string= "$" (term-row 1))))
+    (check "Backspace erases and Enter starts a new prompt line"
+      (and (string= "$ h" (term-row 0)) (equal '(2 1) (subseq (term-info :cursor) 0 2))
+           (search "53:0:;58:0:;" (mock-key-log))))
+    (let ((start (length (mock-key-log))))
+      (key #x63 4)                      ; Ctrl+C
+      (key #x62 8)                      ; Alt+b (Alt+x is the desktop's own palette chord)
+      (key #x41 1)                      ; Shift+a
+      (key #xe9)                        ; e acute
+      (dolist (keysym '(#xff09 #xff1b #xff52 #xff54 #xff51 #xff53 #xff50 #xff57 #xff55 #xff56
+                        #xffff #xffbe))
+        (key keysym))
+      (key #xffe1 1)                    ; Shift alone
+      (wait-until "the last key" (lambda () (search "121:0:;" (mock-key-log) :start2 start)))
+      (pump 2)
+      (check "Ctrl, Alt, Shift, UTF-8, Tab, Escape, arrows, Home/End, PageUp/PageDown, Delete and F1 are encoded; modifiers alone and Super chords are not sent"
+        (and (string= (format nil "22:2:c;21:4:b;20:1:A;0:0:~C;64:0:;120:0:;78:0:;75:0:;76:0:;~
+                                   77:0:;71:0:;69:0:;74:0:;73:0:;68:0:;121:0:;" (code-char #xe9))
+                      (subseq (mock-key-log) start))
+             ;; Super chords belong to the desktop: the widget does not take them.
+             (null (ui-handle-key node 0 #x61 #x40 1))
+             (ui-repeatable-key-p node #x61 0) (not (ui-repeatable-key-p node #xffe1 1))))
+      (check "Ctrl+C and the accented letter echo into the grid"
+        (search (format nil "^CbA~C" (code-char #xe9)) (term-row 1))))
+    (check "Raw text goes out as TerminalInputBytes, byte for byte"
+      (and (side2-send-terminal-text terminal (format nil "echo ~C~C" (code-char #x3bb) #\Return))
+           (progn (wait-until "the bytes" (lambda () (= 1 (mock-counter *mock* +inputs+)))) t)
+           (string= (format nil "echo ~C~C" (code-char #x3bb) #\Return) (mock-input-log))))
+    (let ((pastes (mock-counter *mock* +pastes+))
+          (text (format nil "(area ~C)" (code-char #x3bb))))
+      (backend-clipboard-set (session-backend *session*) text)
+      (if (equal text (backend-clipboard-get (session-backend *session*)))
+          (key #x56 5)                  ; Ctrl+Shift+V
+          (side2-paste-to-terminal terminal text))
+      (wait-until "the paste" (lambda () (= (1+ pastes) (mock-counter *mock* +pastes+))))
+      (check "Ctrl+Shift+V pastes the clipboard as one TerminalPaste"
+        (and (string= text (mock-last-paste))
+             (= 1 (mock-counter *mock* +last-paste-session+)))))
+    (check "Input to an exited or detached terminal is refused before anything is sent"
+      (let ((keys (mock-counter *mock* +keys+)) (other (side2-find-terminal (daemon) 2)))
+        (and (null (side2-send-terminal-key other #x61 0))
+             (null (side2-send-terminal-text other "x"))
+             (null (side2-claim-terminal-size other 80 24))
+             (null (side2-send-terminal-key terminal #xffe1 0))
+             (= keys (mock-counter *mock* +keys+)) (zerop (mock-counter *mock* +resizes+)))))))
+
+(defun terminal-claim-tests ()
+  (let* ((node (term-node)) (toggle (find-id :claim-size)))
+    (multiple-value-bind (cols rows cell-w cell-h) (mc::terminal-grid-size node)
+      (click toggle)
+      (wait-until "the claimed size" (lambda () (= cols (term-info :columns))))
+      (pump 3)
+      (check (format nil "CLAIM SIZE sends one TerminalResize for the view: ~Dx~D cells of ~Dx~D px"
+                     cols rows cell-w cell-h)
+        (and (= 1 (mock-counter *mock* +resizes+))
+             (= cols (mock-counter *mock* +last-resize-cols+))
+             (= rows (mock-counter *mock* +last-resize-rows+))
+             (= (logior (ash cell-w 16) cell-h) (mock-counter *mock* +last-resize-cell+))
+             (= rows (term-info :rows)) (ui-value toggle)
+             (search (format nil "~Dx~D claimed" cols rows) (term-status))
+             (> cols 64)))
+      ;; A narrower view claims a narrower terminal.
+      (let* ((outer (find-id :outer)) (sash (ui-sash-position outer)))
+        (setf (ui-sash-position outer) (+ sash 96))
+        (ui-invalidate outer :layout t)
+        (wait-until "the size to follow the view" (lambda () (= 2 (mock-counter *mock* +resizes+))))
+        (wait-until "the narrower grid"
+                    (lambda () (= (term-info :columns) (mock-counter *mock* +last-resize-cols+))))
+        (pump 3)
+        (let ((narrow (term-info :columns)) (room (mc::terminal-grid-size node)))
+          (setf (ui-sash-position outer) sash)
+          (ui-invalidate outer :layout t)
+          (wait-until "the size to follow the view back"
+                      (lambda () (= 3 (mock-counter *mock* +resizes+))))
+          (wait-until "the wider grid" (lambda () (= cols (term-info :columns))))
+          (pump 3)
+          (check "A claimed terminal follows the view when the layout changes"
+            (and (< narrow cols) (= narrow room)
+                 (= cols (mock-counter *mock* +last-resize-cols+))))))
+      (click toggle)
+      (wait-until "the size given back" (lambda () (= 64 (term-info :columns))))
+      (pump 3)
+      (check "Releasing the claim gives the terminal back the size it had: 64x20, and the keyboard"
+        (and (= 4 (mock-counter *mock* +resizes+)) (= 64 (mock-counter *mock* +last-resize-cols+))
+             (eq node (ui-focused-node (ui-app-root *app*)))
+             (= 20 (mock-counter *mock* +last-resize-rows+)) (not (ui-value toggle))
+             (search "64x20 observer" (term-status)) (null (mc::term-claim *app*)))))))
+
+(defun tick-of (text)
+  "The number in a scripted \"tick N\" line."
+  (let ((at (search "tick " text)))
+    (and at (parse-integer text :start (+ at 5) :junk-allowed t))))
+
+(defun terminal-scrollback-tests ()
+  (let ((terminal (shown-term)) (reads (mock-counter *mock* +history-reads+)))
+    (term-write "^[2J^[H")
+    ;; 960 steps print 60 lines: 41 of them leave the 20-row screen.
+    (let ((frames (side2-terminal-frames terminal)))
+      (mock-term-script *mock* 1 960)
+      (wait-until "the scripted output"
+                  (lambda () (= (+ frames 960) (side2-terminal-frames terminal)))))
+    (pump 3)
+    (let ((history (mock-term-history *mock* 1)))
+      (check "With the view at the tail no scrollback is read, however much scrolls past"
+        (and (= history 41) (zerop (term-info :offset))
+             (= reads (mock-counter *mock* +history-reads+))
+             (eql 959 (tick-of (term-row 18))) (string= "" (term-row 19))))
+      (let ((keys (mock-counter *mock* +keys+)))
+        (key #xff55 1)                  ; Shift+PageUp
+        (wait-until "a page of scrollback"
+                    (lambda () (and (= 19 (term-info :offset)) (not (term-info :history-waiting))
+                                    (term-row 0))))
+        (pump 3)
+        (check "Shift+PageUp pages the view and is not typed into the terminal"
+          (= keys (mock-counter *mock* +keys+))))
+      (check "It shows the page above: 19 history lines, then the top of the screen"
+        (and (= history (term-info :history))
+             (> (mock-counter *mock* +history-reads+) reads)
+             ;; Consecutive lines 16 ticks apart, across the history/screen seam.
+             (loop for row below 19
+                   always (eql (+ 16 (tick-of (term-row row))) (tick-of (term-row (1+ row)))))
+             (eql (- 959 (* 16 37)) (tick-of (term-row 0)))
+             (search "19 of" (term-status)) (not (ui-value (find-id :follow-tail)))))
+      (wheel -1)
+      (wait-until "three more lines" (lambda () (and (= 22 (term-info :offset)) (term-row 0))))
+      (let ((top (tick-of (term-row 0))))
+        (wheel 2)
+        (wait-until "six lines forward" (lambda () (= 16 (term-info :offset))))
+        (pump 2)
+        (check "The wheel moves three lines a notch, back and forward"
+          (and (eql (- 959 (* 16 40)) top)
+               (eql (- 959 (* 16 34)) (tick-of (term-row 0))))))
+      ;; Output arrives while the view is scrolled back.
+      (let ((top (term-row 0)) (frames (side2-terminal-frames terminal)))
+        (mock-term-script *mock* 1 16)
+        (wait-until "a new line under the view"
+                    (lambda () (and (= (+ frames 16) (side2-terminal-frames terminal))
+                                    (= 17 (term-info :offset)) (not (term-info :history-waiting)))))
+        (pump 2)
+        (check "New output does not move a scrolled-back view: the same lines stay in place"
+          (and (string= top (term-row 0)) (= (1+ history) (term-info :history))
+               (= (1+ history) (mock-term-history *mock* 1)))))
+      (side2-scroll-terminal terminal :top)
+      (wait-until "the oldest line"
+                  (lambda () (and (= (1+ history) (term-info :offset))
+                                  (not (term-info :history-waiting)) (term-row 0))))
+      (check "The top of the scrollback is the oldest line side2d holds"
+        (and (eql 15 (tick-of (term-row 0))) (eql 31 (tick-of (term-row 1)))
+             (= (1+ history) (side2-scroll-terminal terminal :pages 5))))
+      (click (find-id :follow-tail))
+      (pump 3)
+      (check "FOLLOW TAIL returns to the live screen"
+        (and (zerop (term-info :offset)) (ui-value (find-id :follow-tail))
+             (search "live tail" (term-status)) (eql 975 (tick-of (term-row 18)))))
+      (click (term-node))
+      (key #xff55 1) (key #xff55 1)
+      (wait-until "two pages back" (lambda () (= 38 (term-info :offset))))
+      (let ((keys (mock-counter *mock* +keys+)))
+        (key #x71)
+        (wait-until "the key" (lambda () (= (1+ keys) (mock-counter *mock* +keys+))))
+        (wait-until "its echo" (lambda () (string= "q" (term-row 19))))
+        (check "A keypress snaps a scrolled-back view to the tail before it is sent"
+          (and (zerop (term-info :offset)) (ui-value (find-id :follow-tail))
+               (equal '(1 19) (subseq (term-info :cursor) 0 2))))))))
+
+(defun stream-one-frame (terminal)
+  "One scripted frame from the mock, taken all the way to the canvas."
+  (let ((target (1+ (side2-terminal-frames terminal))) (spins 0))
+    (declare (fixnum target spins))
+    (mock-term-script *mock* 1 1)
+    (loop until (>= (side2-terminal-frames terminal) target)
+          do (session-step *session* :timeout-ms 0)
+             (when (> (incf spins) 4000000) (error "A scripted frame never arrived")))
+    (session-step *session* :timeout-ms 0)))
+
+(defun terminal-stream-test ()
+  (let* ((node (term-node)) (terminal (shown-term)) (root (ui-app-root *app*)))
+    (term-write "^[2J^[H")
+    (dotimes (i 96) (stream-one-frame terminal))
+    (pump 40)
+    (sb-ext:gc :full t)
+    (let* ((frames (side2-terminal-frames terminal)) (direct (mc::term-direct-paints node))
+           (rows (mc::term-direct-rows node)) (full (mc::term-full-paints node))
+           (paints (ui-paint-count root)) (generation (side2-model-generation))
+           (before (sb-ext:get-bytes-consed)))
+      (dotimes (i 4096) (stream-one-frame terminal))
+      (let ((bytes (- (sb-ext:get-bytes-consed) before)))
+        (check (format nil "~D B across 4096 streamed terminal frames, each painted and uploaded by dirty rows (~D rows)"
+                       bytes (- (mc::term-direct-rows node) rows))
+          (and (zerop bytes) (= (+ frames 4096) (side2-terminal-frames terminal))
+               (= (+ direct 4096) (mc::term-direct-paints node))
+               (>= (- (mc::term-direct-rows node) rows) 4096)
+               (= full (mc::term-full-paints node)) (= paints (ui-paint-count root))
+               (= generation (side2-model-generation))
+               (zerop (term-info :dirty-rows)) (connected-and-synced-p)))))))
+
+(defun terminal-session-tests ()
+  (let ((node (term-node)) (first (shown-term)))
+    (click-tab 0)
+    (wait-until "the detach" (lambda () (zerop (mock-term-attached *mock* 1))))
+    (check "Leaving the Terminal tab detaches: a terminal nobody looks at costs nothing"
+      (and (not (side2-terminal-attached-p first)) (= 1 (mock-counter *mock* +detaches+))
+           (null (side2-terminal-info first)) (eq first (shown-term))))
+    ;; Picking a session anywhere chooses what the tab shows.
+    (mc::describe-selection *app* (agent 2))
+    (click-tab mc::*terminal-tab*)
+    (wait-until "session 2" (lambda () (and (eql 2 (term-id)) (eq :live (term-info :state)))))
+    (pump 3)
+    (check "A session selected elsewhere is the one the tab attaches"
+      (and (= 2 (mock-counter *mock* +attaches+)) (= 2 (mock-counter *mock* +last-attach-session+))
+           (= 1 (mock-term-attached *mock* 2)) (zerop (mock-term-attached *mock* 1))
+           (search "120x40 observer" (term-status))
+           (equal (list (agent 2) (shown-term)) (mapcar #'ui-object (ui-children (find-id :term-chips))))))
+    (click (find-id :term-session))
+    (wait-until "session 3" (lambda () (and (eql 3 (term-id)) (eq :live (term-info :state)))))
+    (click (find-id :term-session))
+    (wait-until "session 1 again" (lambda () (and (eq first (shown-term)) (eq :live (term-info :state)))))
+    (pump 3)
+    (check "The session button cycles through the terminals, attaching one at a time"
+      (and (= 4 (mock-counter *mock* +attaches+)) (= 3 (mock-counter *mock* +detaches+))
+           (= 1 (mock-term-attached *mock* 1))
+           (zerop (+ (mock-term-attached *mock* 2) (mock-term-attached *mock* 3)))
+           (= 64 (term-info :columns))))
+    ;; The link drops and comes back.
+    (let ((hellos (mock-counter *mock* +hellos+)))
+      (mock-drop-clients *mock*)
+      (wait-until "the reattach" (lambda () (and (= 5 (mock-counter *mock* +attaches+))
+                                                 (connected-and-synced-p)
+                                                 (eq :live (term-info :state)))))
+      (pump 3)
+      (check "After a reconnect the shim attaches the shown terminal again by itself"
+        (and (= (1+ hellos) (mock-counter *mock* +hellos+)) (side2-terminal-attached-p first)
+             (= 1 (mock-term-attached *mock* 1)) (search "live tail" (term-status))
+             (not (search "link lost" (term-status))))))
+    ;; A hot reload of both side2 files with a terminal attached.
+    (let ((attaches (mock-counter *mock* +attaches+)) (view (mc::term-view node)))
+      (let ((*error-output* (make-broadcast-stream)))
+        (load "apps/side2/side2-client.lisp")
+        (load "apps/side2/side2-ui.lisp"))
+      (sb-ext:gc :full t)
+      (pump 16)
+      (term-write "^[2J^[Hreloaded")
+      (check "Reloading the side2 files keeps the attachment, the grid and the view"
+        (and (= attaches (mock-counter *mock* +attaches+)) (eq node (term-node))
+             (sb-sys:sap= view (mc::term-view node)) (string= "reloaded" (term-row 0))
+             (side2-terminal-attached-p first))))
+    ;; A terminal side2d does not have.
+    (let ((ghost (make-instance 'side2-terminal :daemon (daemon) :id 99))
+          (attaches (mock-counter *mock* +attaches+)))
+      (side2-attach-terminal ghost)
+      (wait-until "the refused attach"
+                  (lambda () (eq :missing (getf (side2-terminal-info ghost) :state))))
+      (check "An attach side2d refuses is reported with its reason and not retried"
+        (and (search "unknown terminal" (side2-terminal-error ghost))
+             (zerop (getf (side2-terminal-info ghost) :frames))
+             (<= (mock-counter *mock* +attaches+) (1+ attaches))
+             (null (side2-send-terminal-key ghost #x61 0))))
+      (side2-detach-terminal ghost)
+      (pump 4))
+    (invoke-command 'inspect-anything first)
+    (pump 3)
+    (let ((inspector (session-inspector-win *session*)))
+      (check "The inspector shows an attached terminal without a compositor fault"
+        (and (eq first (apps:inspector-app-target (native-window-app inspector)))
+             (getf (side2-terminal-info first) :generation)
+             (zerop (session-fault-count *session*))))
+      (window-close-request inspector (session-engine *session*)))
+    (pump 4)
+    (click node)
+    (pump 3)))
+
+(defun terminal-close-checks (node terminal)
+  "After Mission Control closed with NODE showing TERMINAL."
+  (wait-until "the closing detach" (lambda () (zerop (mock-term-attached *mock* 1))))
+  (check "Closing Mission Control detaches the terminal and frees its view"
+    (and (not (side2-terminal-attached-p terminal)) (null (mc::term-view node))
+         (null (mc::term-terminal node))
+         ;; Every attach was detached, but for the one the dropped link ended.
+         (= (mock-counter *mock* +attaches+) (1+ (mock-counter *mock* +detaches+)))
+         (null (side2-terminal-info terminal)))))
+
 (defun close-tests ()
-  (let ((app *app*) (buffer (buf *geo*)))
+  (let ((app *app*) (buffer (buf *geo*)) (node (term-node)) (terminal (shown-term)))
+    ;; Close with a size claimed: the claim must not outlive the window.
+    (click (find-id :claim-size))
+    (wait-until "the claim before closing" (lambda () (= 5 (mock-counter *mock* +resizes+))))
+    (pump 2)
     (window-close-request *win* (session-engine *session*))
     (pump 4)
+    (wait-until "the size given back on close" (lambda () (= 6 (mock-counter *mock* +resizes+))))
+    (check "Closing with a claimed size gives the terminal back the size it had"
+      (and (= 64 (mock-counter *mock* +last-resize-cols+))
+           (= 20 (mock-counter *mock* +last-resize-rows+)) (null (mc::term-claim app))))
+    (terminal-close-checks node terminal)
     (check "Closing Mission Control clears the session singleton and keeps the link"
       (and (null (session-side2-win *session*)) (connected-and-synced-p)
            (= 1 (mock-live-clients *mock*))))
@@ -1511,12 +2171,17 @@ steps ran while the worker was busy."
   (setf *win* (invoke-command 'open-side2-mission-control nil)
         *app* (native-window-app *win*))
   (pump 4)
-  (check "A reopened Mission Control shows the current model"
-    (equal '("aider #3" "BLOCKED" "Merge conflict") (row-cells :agents (agent 3))))
-  (check "Across every scenario side2d saw only reads, prompt answers, hunk resolves, one paste and one open"
+  (check "A reopened Mission Control shows the current model and attaches no terminal"
+    (and (equal '("aider #3" "BLOCKED" "Merge conflict") (row-cells :agents (agent 3)))
+         (zerop (+ (mock-term-attached *mock* 1) (mock-term-attached *mock* 2)
+                   (mock-term-attached *mock* 3)))
+         (= (mock-counter *mock* +attaches+) (1+ (mock-counter *mock* +detaches+)))))
+  (check "Across every scenario side2d saw only reads, prompt answers, hunk resolves, two pastes, one open, the keys typed into the attached terminal and the six resizes the user asked for"
     (and (zerop (mock-counter *mock* +unexpected+))
          (= 1 (mock-counter *mock* +buffer-opens+))
-         (= 1 (mock-counter *mock* +pastes+))
+         (= 2 (mock-counter *mock* +pastes+))
+         (= 6 (mock-counter *mock* +resizes+))
+         (= 1 (mock-counter *mock* +inputs+))
          (= (mock-counter *mock* +resolves+)
             (+ (mock-counter *mock* +accepts+) (mock-counter *mock* +rejects+)))))
   (side2-disconnect-all)
@@ -1577,6 +2242,7 @@ pathlib.Path(sys.argv[4]).write_bytes(png)"
     (with-open-file (in "build/side2-mission-control.png" :element-type '(unsigned-byte 8))
       (> (file-length in) 4096)))
   (capture-reviewer-demo)
+  (capture-terminal-demo)
   (side2-disconnect-all))
 
 (defun capture-reviewer-demo ()
@@ -1631,6 +2297,58 @@ hunks, one that a second Generix image accepts and one it refuses."
     (with-open-file (in "build/side2-reviewer.png" :element-type '(unsigned-byte 8))
       (> (file-length in) 4096))))
 
+(defun capture-terminal-demo ()
+  "A coding agent's terminal in the Terminal tab, for build/side2-terminal.png."
+  (flet ((box (code) (string (code-char code))))
+    (let* ((bar (make-string 46 :initial-element (code-char #x2500)))
+           (braille (map 'string #'code-char '(#x28FF #x28F7 #x28E7 #x28C7 #x2887 #x2807 #x2803 #x2801)))
+           (shade (map 'string #'code-char '(#x2591 #x2592 #x2593 #x2588 #x2584 #x2580 #x258C #x2590))))
+      (mock-set-agent *mock* 1 +working+ "claude" "Editing lisp/session.lisp" "hook")
+      (setf (ui-selected-index (find-id :tabs)) mc::*terminal-tab*)
+      (wait-until "the attached terminal" (lambda () (and (shown-term) (eq :live (term-info :state)))))
+      (mock-term-reset *mock* 1 96 30)
+      (wait-until "the demo size" (lambda () (= 96 (term-info :columns))))
+      ;; A hundred lines of earlier output, so there is scrollback behind the screen.
+      (mock-term-script *mock* 1 1600)
+      (term-write "^[2J^[H"
+                  "^[32mdev@generix^[0m:^[34m~/generix^[0m$ claude" :crlf
+                  "^[38;5;208m" (box #x256D) bar (box #x256E) "^[0m" :crlf
+                  "^[38;5;208m" (box #x2502) "^[0m ^[1mClaude Code^[0m  ^[2mside2 session #1^[0m"
+                  "^[3;48H^[38;5;208m" (box #x2502) "^[0m" :crlf
+                  "^[38;5;208m" (box #x2570) bar (box #x256F) "^[0m" :crlf :crlf
+                  "^[1;36m>^[0m Wire hal_wake into the side2 reader thread" :crlf :crlf
+                  "^[32m" (box #x25CF) "^[0m ^[1mRead^[0m(lisp/session.lisp)" :crlf
+                  "  ^[2m" (box #x2514) " 2143 lines^[0m" :crlf
+                  "^[32m" (box #x25CF) "^[0m ^[1mUpdate^[0m(c/hal_wlroots.c)" :crlf
+                  "  ^[2m" (box #x2514) "^[0m ^[41;97m - poll(fds, 2, timeout_ms); ^[0m" :crlf
+                  "    ^[42;30m + poll(fds, 3, timeout_ms); ^[0m" :crlf :crlf
+                  "  ^[4munderline^[0m  ^[21mdouble^[0m  ^[3mitalic^[0m  ^[1mbold^[0m  "
+                  "^[7m inverse ^[0m  ^[9mstrike^[0m  ^[2mfaint^[0m" :crlf
+                  "  ^[38;2;255;140;0mtruecolour^[0m ^[48;2;40;60;120m 24-bit ground ^[0m  "
+                  "^[30;103m bright ^[0m ^[97;44m blue ^[0m" :crlf
+                  "  16: ^[40m  ^[41m  ^[42m  ^[43m  ^[44m  ^[45m  ^[46m  ^[47m  "
+                  "^[100m  ^[101m  ^[102m  ^[103m  ^[104m  ^[105m  ^[106m  ^[107m  ^[0m" :crlf
+                  "  256: "
+                  (format nil "~{^[48;5;~Dm ~}" (loop for i from 16 below 88 collect i)) "^[0m" :crlf
+                  "  " (box #x250C) (box #x2500) (box #x252C) (box #x2500) (box #x2510) "  "
+                  (box #x2554) (box #x2550) (box #x2566) (box #x2550) (box #x2557) "  " shade
+                  "  " braille :crlf
+                  "  " (box #x251C) (box #x2500) (box #x253C) (box #x2500) (box #x2524) "  "
+                  (box #x2560) (box #x2550) (box #x256C) (box #x2550) (box #x2563) :crlf
+                  "  " (box #x2514) (box #x2500) (box #x2534) (box #x2500) (box #x2518) "  "
+                  (box #x255A) (box #x2550) (box #x2569) (box #x2550) (box #x255D) :crlf :crlf
+                  "^[33m" (box #x2733) "^[0m Compiling" (box #x2026) " ^[2m(esc to interrupt)^[0m" :crlf :crlf
+                  "^[1;36m>^[0m make test-side2 ")
+      (click (term-node))
+      (loop repeat 12 do (pump) (sleep .02))
+      (save-capture "build/side2-terminal.png")
+      (check "Captured a live side2 terminal with colours, box drawing and a cursor to build/side2-terminal.png"
+        (and (with-open-file (in "build/side2-terminal.png" :element-type '(unsigned-byte 8))
+               (> (file-length in) 4096))
+             (= 96 (term-info :columns)) (zerop (mock-counter *mock* +resizes+))
+             (search "96x30 observer" (term-status))
+             (plusp (mock-term-history *mock* 1)))))))
+
 ;;; ---------------------------------------------------------------------------
 
 (defun cleanup ()
@@ -1657,7 +2375,7 @@ hunks, one that a second Generix image accepts and one it refuses."
           (unless capture (absence-tests))
           (sb-alien:load-shared-object (namestring (truename "build/libgenerix_side2_mock.so"))
                                        :dont-save t)
-          (unless capture (wire-tests))
+          (unless capture (wire-tests) (key-table-tests))
           (let* ((*real-output* capture)
                  (*session* (make-workspace-session
                              :library (if capture "build/libhal_wlroots.so" "build/libhal_mock.so")
@@ -1682,6 +2400,13 @@ hunks, one that a second Generix image accepts and one it refuses."
                          (reload-tests)
                          (idle-allocation-test
                           "After reload-generix, still connected, Reviewer still open")
+                         (terminal-attach-tests) (terminal-paint-tests)
+                         (terminal-wake-tests) (terminal-input-tests)
+                         (terminal-claim-tests) (terminal-scrollback-tests)
+                         (terminal-session-tests)
+                         (idle-allocation-test
+                          "Terminal tab attached to a live session, focused")
+                         (terminal-stream-test)
                          (close-tests))))
               (destroy-desktop-session *session*))))
      (cleanup))))
