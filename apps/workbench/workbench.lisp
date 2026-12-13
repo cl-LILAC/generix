@@ -2,21 +2,32 @@
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (export '(open-workbench-docs open-workbench-inspector open-workbench-shell open-workbench-notes
-            toggle-super-workbench pop-out-super-workbench dock-super-workbench sync-super-workbench-activity)))
+            toggle-super-workbench pop-out-super-workbench dock-super-workbench sync-super-workbench-activity
+            workbench-mode select-mode drawer-open-p toggle-drawer)))
 
+;;; The studio has two zones under one slim header: a mode rail with a single
+;;; primary workspace (Code, REPL, Notes or Docs), and a collapsible context
+;;; drawer (Inspector, Debugger, Buffers, System, Output).
+
+;;; The notebook lives in workbench-notes.lisp and fills this protocol.
 (defgeneric note-buffer-p (app buffer))
 (defgeneric follow-note-link (app))
+(defgeneric notes-page (app) (:documentation "Build the Notes workspace page."))
+(defgeneric open-notes (app) (:documentation "Start the notebook on first entry and focus it."))
+(defgeneric note-shown (app buffer) (:documentation "BUFFER became the note on display."))
+(defgeneric new-note (app))
+(defgeneric sync-notes-now (app))
 
 (defclass workbench-app (ui-window-app)
   ((widgets :initform (make-hash-table) :reader widgets)
    (shell-model :initform nil :accessor shell-model)
+   (repl-busy :initform nil :accessor repl-busy-p)
    (notes-model :initform nil :accessor notes-model)
    (overlay :initform nil :accessor overlay-p)
    (stowed :initform nil :accessor stowed-p)
    (code :reader workbench-code)
    (docs-section :initform :protocols :accessor docs-section)
    (docs-change-test :initform nil :accessor docs-change-test)
-   (docs-installed :initform nil :accessor docs-installed-p)
    (doc-splices :initform nil :accessor doc-splices)
    (buffers :initform nil :accessor documents)
    (lessons :initform nil :accessor lessons)
@@ -88,6 +99,132 @@
 (defmethod ui-layout :before ((node proportional-split) x y w h)
   (when (and (null (ui-sash-position node)) (plusp w))
     (setf (ui-sash-position node) (floor (* (split-fraction node) (max 0 (- w 8)))))))
+
+(defclass help-button (ui-button)
+  ((hint :initarg :hint :reader button-hint)))
+(defmethod ui-mouse-doc ((node help-button))
+  (values (ui-label-text node) (button-hint node) nil nil))
+
+;;; A button that stays pressed and highlighted while its predicate holds:
+;;; the rail's current mode, the open drawer, the selected Docs section.
+(defclass state-button (help-button)
+  ((active :initarg :active :reader button-active-test)))
+(defmethod generix.ui::latched-p ((node state-button)) (funcall (button-active-test node)))
+(defmethod generix.ui::primary-p ((node state-button)) (funcall (button-active-test node)))
+
+;;; A deck shows one child at a time and draws no tab strip. The rail selects
+;;; the workspace page; the header shows the action page of the same mode.
+(defclass deck (ui-tab-view) () (:default-initargs :focusable-p nil))
+(defmethod ui-measure ((node deck) w h)
+  (let ((child (first (ui-active-children node))))
+    (if child (ui-measure child w h) (values 0 0))))
+(defmethod ui-layout ((node deck) x y w h)
+  (dolist (child (ui-active-children node)) (ui-layout child x y w h)))
+(defmethod ui-render ((node deck) canvas theme root)
+  (dolist (child (ui-active-children node)) (ui-render child canvas theme root)))
+(defmethod ui-handle-pointer ((node deck) phase x y button mods) nil)
+(defmethod ui-handle-key ((node deck) kc ks mods state) nil)
+(defmethod ui-pointer-action ((node deck) (button (eql 272))) (values :focus "Focus"))
+
+(defparameter *modes* '(:code :repl :notes :docs))
+(defclass mode-deck (deck) ((app :initarg :app :reader deck-app)))
+(defun workbench-mode (app)
+  "The primary workspace on display: :CODE, :REPL, :NOTES or :DOCS."
+  (nth (ui-selected-index (widget app :center)) *modes*))
+(defun select-mode (app mode)
+  "Show one primary workspace and give it the keyboard."
+  (setf (ui-selected-index (widget app :center))
+        (or (position mode *modes*) (error "Unknown Workbench mode ~S" mode)))
+  mode)
+
+(defclass mode-rail (ui-vstack) () (:default-initargs :min-w 112 :gap 4 :padding 6))
+(defmethod ui-render ((node mode-rail) canvas theme root)
+  (let ((ramp (theme-chrome-ramp theme)))
+    (canvas-fill-bevel-rect canvas (ui-draw-x node root) (ui-draw-y node root) (ui-w node) (ui-h node)
+                            (bevel-ramp-base ramp) (bevel-ramp-hi ramp) (bevel-ramp-lo ramp) :sunken-p t))
+  (call-next-method))
+
+;;; The drawer keeps its share of the window when the window is resized, and
+;;; a collapsed drawer gives all of its width to the workspace.
+(defclass drawer-split (ui-split-pane)
+  ((app :initarg :app :reader split-app)
+   (share :initform nil :accessor drawer-share)
+   (laid-w :initform 0 :accessor split-laid-w)))
+(defun window-width (node) (let ((root (generix.ui::ui-root-of node))) (max 1 (if root (ui-w root) (ui-w node)))))
+(defmethod ui-layout :before ((node drawer-split) x y w h)
+  (when (and (plusp w) (or (null (ui-sash-position node)) (/= w (split-laid-w node))))
+    (let* ((window (window-width node))
+           ;; A quarter of the window until the user drags the sash.
+           (drawer (min (max 240 (round (* (or (drawer-share node) 1/4) window)))
+                        (floor (* w 9) 20))))
+      ;; Not the accessor: placing the sash here must not ask for another layout.
+      (setf (slot-value node 'position) (max 0 (- w drawer)) (split-laid-w node) w))))
+(defmethod (setf ui-sash-position) :after (value (node drawer-split))
+  ;; Only a drag comes through the accessor; remember the width it chose.
+  (when (plusp (ui-w node)) (setf (drawer-share node) (/ (max 0 (- (ui-w node) value)) (window-width node)))))
+
+(defun drawer-open-p (app) (not (generix.ui::split-collapsed-p (widget app :inner))))
+(defun focus-workspace (app)
+  (ui-focus (ui-app-root app)
+            (case (workbench-mode app)
+              (:code (workbench-code app))
+              (:repl (and (shell-model app) (generix.shell::shell-field (shell-model app))))
+              (:notes (if (ui-visible-p (widget app :note-view)) (widget app :note-view) (widget app :note-filter)))
+              (:docs (widget app :docs-filter)))))
+(defun (setf drawer-open-p) (open app)
+  (let ((split (widget app :inner)) (root (ui-app-root app)))
+    (unless (eq (not open) (generix.ui::split-collapsed-p split))
+      (setf (generix.ui::split-collapsed-p split) (not open))
+      (generix.ui::repair-root root)
+      ;; Focus that was inside a closing drawer returns to the workspace.
+      (unless (ui-focused-node root) (focus-workspace app)))
+    open))
+(defun toggle-drawer (app)
+  "Show or hide the context drawer."
+  (setf (drawer-open-p app) (not (drawer-open-p app))))
+(defmethod ui-handle-pointer :around ((node drawer-split) phase x y button mods)
+  (if (and (generix.ui::split-collapsed-p node) (eq phase :press) (= button 272)
+           (>= (- x (ui-x node)) (generix.ui::split-geometry node)))
+      (progn (setf (drawer-open-p (split-app node)) t) t)
+      (call-next-method)))
+
+;;; Drawer tabs take the width their titles need, so five fit a narrow drawer.
+;;; Below that width the two longest titles are shortened instead of clipped.
+(defclass drawer-tabs (ui-tab-view) ((app :initarg :app :reader tabs-app)))
+(defun tab-strip-width (titles) (loop for title in titles sum (+ 8 (measure-text title :font :ui))))
+(defun drawer-tab-titles (tabs)
+  (let ((titles (generix.ui::tab-titles tabs)))
+    (if (>= (ui-w tabs) (tab-strip-width titles))
+        titles
+        (loop for title in titles
+              collect (cond ((equal title "Inspector") "Inspect") ((equal title "Debugger") "Debug") (t title))))))
+(defun drawer-tab-edges (tabs)
+  "Left edge of every tab, then the right edge of the last."
+  (let* ((wants (loop for title in (drawer-tab-titles tabs) collect (+ 8 (measure-text title :font :ui))))
+         (total (max 1 (reduce #'+ wants))) (sum 0))
+    (append (loop for want in wants collect (floor (* (ui-w tabs) sum) total) do (incf sum want))
+            (list (ui-w tabs)))))
+(defmethod ui-render ((node drawer-tabs) canvas theme root)
+  (dolist (child (ui-active-children node)) (ui-render child canvas theme root))
+  (loop with x = (ui-draw-x node root) and y = (ui-draw-y node root)
+        for (left right) on (drawer-tab-edges node)
+        for title in (drawer-tab-titles node) for i from 0
+        do (let ((ramp (if (= i (ui-selected-index node)) (theme-active-ramp theme) (theme-chrome-ramp theme))))
+             (with-canvas-clip (canvas (+ x left) y (- right left) 24)
+               (canvas-fill-bevel-rect canvas (+ x left) y (- right left) 24
+                                       (bevel-ramp-base ramp) (bevel-ramp-hi ramp) (bevel-ramp-lo ramp))
+               (canvas-draw-text canvas title (+ x left 4) (+ y 4) (bevel-ramp-fg ramp) :font :ui)))))
+(defmethod ui-handle-pointer ((node drawer-tabs) phase x y button mods)
+  (when (and (= button 272) (eq phase :press) (< (- y (ui-y node)) 24))
+    (let ((edges (drawer-tab-edges node)) (point (- x (ui-x node))))
+      (setf (ui-selected-index node)
+            (max 0 (min (1- (length (ui-children node)))
+                        (1- (or (position-if (lambda (edge) (> edge point)) edges) (length edges))))))
+      t)))
+(defun show-drawer (app index)
+  (setf (drawer-open-p app) t)
+  (unless (= index (ui-selected-index (widget app :right)))
+    (setf (ui-selected-index (widget app :right)) index)))
 
 ;;; One retained chip per document's latest matching revision. Neither result
 ;;; text nor the chip's display row participates in buffer text or undo.
@@ -209,16 +346,21 @@
             ((and (logbitp 3 mods) (= ks #x2e))
              (multiple-value-bind (path name) (ed:buffer-source-location b)
                (if path
-                   (progn
+                   (let ((code (workbench-code app)))
                      (open-document app path)
-                     (let* ((opened (code-buffer view)) (line (ed:buffer-definition-line opened name)))
+                     (let* ((opened (code-buffer code)) (line (ed:buffer-definition-line opened name)))
                        (when line (setf (ed:buffer-cursor-line opened) (1- line) (ed:buffer-cursor-col opened) 0)))
-                     (reveal-cursor view))
+                     (reveal-cursor code))
                    (status app "No source at cursor"))))
-            ((and (logbitp 2 mods) (= ks #xff0d)) (workbench-evaluate app (if (logbitp 0 mods) :buffer :form)))
+            ((and (logbitp 2 mods) (= ks #xff0d))
+             ;; The Notes editor shares this view class and holds Markdown.
+             (if (eq view (workbench-code app))
+                 (workbench-evaluate app (if (logbitp 0 mods) :buffer :form))
+                 (status app "Notes are not evaluated")))
             ((and (logbitp 2 mods) (= ks #x7a)) (ed:buffer-undo b) (edited view))
             ((and (logbitp 2 mods) (= ks #x73))
-             (handler-case (status app (format nil "Saved ~A" (save-document app b)))
+             (handler-case (let ((saved (save-document app b)))
+                             (when saved (status app (format nil "Saved ~A" saved))))
                (error (c) (status app (princ-to-string c)))))
             ((and (logbitp 2 mods) (= ks #x76))
              (let* ((eng generix.ui::*input-engine*)
@@ -239,14 +381,17 @@
                            (ed:make-editor-buffer :name (file-namestring file) :pathname file
                                                   :text (uiop:read-file-string file))))))
 
-(defun show-inspector (app)
+(defun fill-inspector (app)
   (let ((model (inspector app)))
-    (setf (ui-selected-index (widget app :right)) 0
-          (ui-label-text (widget app :crumbs)) (format nil "~{~A~^ / ~}" (tour:inspector-breadcrumbs model))
+    (setf (ui-label-text (widget app :crumbs)) (format nil "~{~A~^ / ~}" (tour:inspector-breadcrumbs model))
           (ui-rows (widget app :slots))
           (loop for row in (tour:inspector-rows (tour:inspector-object model))
                 collect (list row (tour:row-label row) (tour:row-preview row))))))
+(defun show-inspector (app)
+  (fill-inspector app)
+  (show-drawer app 0))
 (defun inspect-value (app value)
+  "Present VALUE in the Inspector. A collapsed drawer opens for it."
   (setf (inspector app) (tour:make-inspector value))
   (show-inspector app))
 (defun splice-chip (chip)
@@ -270,20 +415,18 @@
       (progn (if (= button 273) (inspect-value (chip-app chip) (ui-object chip)) (splice-chip chip)) t)
       (call-next-method)))
 
-(defclass help-button (ui-button)
-  ((hint :initarg :hint :reader button-hint)))
-(defmethod ui-mouse-doc ((node help-button))
-  (values (ui-label-text node) (button-hint node) nil nil))
 (defmethod ui-mouse-doc ((node toolbar-badge))
-  (values (ui-label-text node) "Use ? KEYS for Workbench and desktop shortcuts" nil nil))
+  (values (ui-label-text node) "Use ? for Workbench and desktop shortcuts" nil nil))
 
 (defparameter *shortcut-rows*
-  '((workbench-evaluate "Ctrl+Enter" "Evaluate form at point")
+  '((select-mode "Ctrl+1 / 2 / 3 / 4" "Show Code / REPL / Notes / Docs")
+    (toggle-drawer "Ctrl+\\" "Show or hide the context drawer")
+    (workbench-evaluate "Ctrl+Enter" "Evaluate form at point")
     (workbench-evaluate "Ctrl+Shift+Enter" "Evaluate buffer")
-    (ed:buffer-save "Ctrl+S" "Save current file")
+    (ed:buffer-save "Ctrl+S" "Save the file, or sync a Switchyard note now")
     (ed:buffer-undo "Ctrl+Z" "Undo edit")
     (ed:buffer-insert-text "Ctrl+V" "Paste clipboard text")
-    (submit-shell "Enter (Shell)" "Run a command or evaluate live Lisp")
+    (submit-shell "Enter (REPL)" "Run a command or evaluate live Lisp")
     (open-document "Alt+." "Open definition or follow note link")
     (ui-focus "Tab / Shift+Tab" "Focus next / previous control")
     (ed:buffer-move "Arrows / Home / End" "Move cursor / jump within line")
@@ -309,7 +452,7 @@
                      (push id (doc-splices app))
                      (setf (gethash id *live-results*) object)
                      (format nil "(generix.workbench:result-object ~D)" id)))))
-    (setf (ui-selected-index (widget app :center)) 0)
+    (unless (eq :code (workbench-mode app)) (select-mode app :code))
     (ed:buffer-insert-text (code-buffer view) text)
     (edited view)
     (ui-focus (ui-app-root app) view)
@@ -355,7 +498,6 @@
             (let* ((view (workbench-code app)))
               (open-document app path)
               (let* ((buffer (code-buffer view)) (line (tour::doc-definition-line buffer operator name)))
-                (setf (ui-selected-index (widget app :center)) 0)
                 (when line (setf (ed:buffer-cursor-line buffer) (1- line) (ed:buffer-cursor-col buffer) 0))
                 (reveal-cursor view)
                 (ui-focus (ui-app-root app) view)
@@ -389,19 +531,34 @@
     (setf (ui-scroll-y (widget (doc-app field) :docs-scroll)) 0)
     (refresh-docs (doc-app field))))
 
-(defclass center-tabs (ui-tab-view) ((app :initarg :app :reader doc-app)))
-(defmethod (setf ui-selected-index) :after (index (tabs center-tabs))
-  (let ((app (doc-app tabs)))
-    (if (= index 1) (refresh-docs app) (setf (docs-change-test app) nil))
-    (case index (2 (enter-shell app)) (3 (enter-notes app)))
-    (when (slot-boundp (workbench-code app) 'buffer) (update-toolbar app))))
+(defmethod (setf ui-selected-index) :after (index (deck mode-deck))
+  (let* ((app (deck-app deck)) (mode (nth index *modes*)) (root (ui-app-root app)))
+    (setf (ui-selected-index (widget app :actions)) index)
+    (if (and (eq mode :docs) (zerop (ui-selected-index (widget app :docs-deck))))
+        (refresh-docs app)
+        (setf (docs-change-test app) nil))
+    (ecase mode
+      (:code (ui-focus root (workbench-code app)))
+      (:repl (enter-shell app))
+      (:notes (open-notes app))
+      (:docs (ui-focus root (widget app :docs-filter))))
+    (update-header app)))
 
 (defun display-docs (app section &key clear-filter)
   (setf (docs-section app) section)
   (when clear-filter (setf (ui-value (widget app :docs-filter)) ""))
   (setf (ui-scroll-y (widget app :docs-scroll)) 0
-        (ui-selected-index (widget app :center)) 1)
+        (ui-selected-index (widget app :docs-deck)) 0)
+  (select-mode app :docs)
   (ui-focus (ui-app-root app) (widget app :docs-filter)))
+
+(defun toggle-tour (app)
+  "Docs shows either the live system Examiner or the Guided Tour lessons."
+  (let ((deck (widget app :docs-deck)))
+    (setf (ui-selected-index deck) (- 1 (ui-selected-index deck)))
+    (if (zerop (ui-selected-index deck))
+        (progn (refresh-docs app) (ui-focus (ui-app-root app) (widget app :docs-filter)))
+        (setf (docs-change-test app) nil))))
 
 (defun docs-pane (app)
   (flet ((rows (id &optional headers)
@@ -410,10 +567,12 @@
     (let ((filter (control app 'docs-filter :docs-filter :app app :weight 1))
           (sections (loop for section in '(:protocols :apps :settings :commands :keymaps :workers)
                           collect (let ((key section))
-                                    (button (string-capitalize key)
-                                            (lambda () (display-docs app key)) :id (list :docs key)))))
+                                    (make-instance 'state-button :id (list :docs key) :label (string-capitalize key)
+                                                   :hint "Browse this live registry"
+                                                   :active (lambda () (eq key (docs-section app)))
+                                                   :action (lambda (n) (declare (ignore n)) (display-docs app key))))))
           (source (control app 'help-button :doc-source :label "OPEN SOURCE" :enabled-p nil
-                           :hint "Visit the selected definition in the editor"
+                           :hint "Visit the selected definition in Code"
                            :action (lambda (n) (declare (ignore n)) (open-doc-source app))))
           (help (rows :shortcuts '("Workbench" "Action")))
           (items (rows :docs-items)))
@@ -422,31 +581,25 @@
               (strip (control app 'ui-label :docs-context :weight 1) source)
               (control app 'ui-scroll-view :docs-scroll :weight 1 :children (list (column help items)))))))
 
-(defun install-docs (app)
-  ;; Also upgrades a Workbench that was already open when these files loaded.
-  (let* ((inner (widget app :inner)) (editor (first (ui-children inner))) (right (widget app :right))
-         (toolbar (ui-parent (widget app :mode)))
-         (tabs (control app 'center-tabs :center :app app :titles '("Editor" "Docs")
-                        :children (list editor (docs-pane app)))))
-    (unless (typep (widget app :slots) 'viewport-table)
-      (change-class (widget app :slots) 'viewport-table))
-    (ui-rebuild-children inner (list tabs right))
-    (let ((keys (control app 'help-button :keys :label "? KEYS"
-                               :hint "Show Workbench shortcuts and live desktop keymaps"
-                               :action (lambda (n) (declare (ignore n)) (display-docs app :keymaps :clear-filter t)))))
-      (ui-rebuild-children toolbar (cons keys (ui-children toolbar))))
-    (let ((cards (widget app :cards)))
-      (dolist (new (tour:tour-cards))
-        (unless (find (tour:card-id new) (ui-rows cards) :key (lambda (r) (tour:card-id (first r))))
-          (setf (ui-rows cards) (append (ui-rows cards) (list (list new (tour:card-title new))))))))
-    (setf (docs-installed-p app) t)))
+(defun tour-pane (app)
+  ;; Lessons opened before a rebuild keep their card, buffer and evaluator.
+  (let ((cards (loop for card in (tour:tour-cards)
+                     collect (or (car (find (tour:card-id card) (lessons app)
+                                            :key (lambda (pair) (tour:card-id (car pair)))))
+                                 card))))
+    (column (make-instance 'paragraph :text "Guided Tour. Choose a lesson to open it in Code, where its prompt and Run buttons sit above the editor.")
+            (scroller (control app 'viewport-table :cards :headers '("Lesson" "Runs in")
+                               :rows (loop for card in cards
+                                           collect (list card (tour:card-title card)
+                                                         (string-capitalize (tour:card-target card))))
+                               :action (lambda (n) (select-card app (ui-value n))))))))
 
 (define-command open-workbench-docs ((target presentation-object)) ()
   "Open Docs in the singleton Workbench. Also accepts an existing Workbench app."
   (let* ((win (unless (typep target 'workbench-app) (surface-workbench)))
          (app (if win (native-window-app win) target)))
     (when (typep app 'workbench-app)
-      (unless (docs-installed-p app) (install-docs app))
+      (ensure-studio app)
       (display-docs app (docs-section app))
       (or win app))))
 
@@ -466,47 +619,67 @@
                               (loop for row in (tour:explorer-rows (tour:row-value group))
                                     collect (list (tour:row-value row) (tour:row-label row))))))))
 
-(defclass navigation-tabs (ui-tab-view)
-  ((app :initarg :app :reader navigation-app)))
-(defmethod (setf ui-selected-index) :after (index (tabs navigation-tabs))
-  (when (= index 1) (refresh-explorer (navigation-app tabs))))
+(defmethod (setf ui-selected-index) :after (index (tabs drawer-tabs))
+  (when (= index 3) (refresh-explorer (tabs-app tabs))))
 
-(defun update-toolbar (app)
-  (let ((b (code-buffer (workbench-code app)))
-        (shell (eql 2 (ui-selected-index (widget app :center)))))
-    (dolist (button (ui-children (ui-parent (widget app :mode))))
-      (when (member (ui-id button) '(:eval-form :eval-buffer))
-        (setf (ui-enabled-p button) (not shell))))
-    (setf (ui-enabled-p (widget app :mode)) (not shell)
-          (ui-label-text (widget app :mode)) (if (or shell (eq (run-target app) :live)) "LIVE" "SANDBOX")
-          (ui-label-text (widget app :package))
-          (format nil "Package  ~A" (if shell "GENERIX.SESSION" (ed:buffer-package-name b)))
-          (ui-label-text (widget app :document-name)) (ed:buffer-name b))))
+(defun update-header (app)
+  (let ((view (workbench-code app)))
+    (when (slot-boundp view 'buffer)
+      (let ((b (code-buffer view)))
+        (setf (ui-label-text (widget app :target)) (if (eq (run-target app) :live) "LIVE" "SANDBOX")
+              (ui-label-text (widget app :package)) (format nil "Package  ~A" (ed:buffer-package-name b))
+              (ui-label-text (widget app :document-name)) (ed:buffer-name b))))))
 
 (defun register-buffer (app buffer)
   (pushnew buffer (documents app))
   (setf (ui-rows (widget app :buffers))
         (loop for b in (documents app) collect (list b (ed:buffer-name b)))))
 
-(defun select-buffer (app buffer)
-  (when (and (docs-installed-p app) (/= 0 (ui-selected-index (widget app :center))))
-    (setf (ui-selected-index (widget app :center)) 0))
+(defun buffer-lesson (app buffer)
+  (cdr (find buffer (lessons app) :key (lambda (pair) (tour:lesson-buffer (cdr pair))))))
+
+(defun show-lesson (app lesson)
+  "A lesson buffer brings its prompt and Run buttons with it; other buffers hide them."
+  (let ((bar (widget app :lesson-bar)))
+    (when lesson
+      (let* ((card (tour:lesson-card lesson)) (cards (mapcar #'first (ui-rows (widget app :cards)))))
+        (setf (selected-lesson app) lesson
+              (ui-value (widget app :cards)) card
+              (ui-label-text (widget app :lesson-title))
+              (format nil "Tour ~D/~D  ·  ~A" (1+ (or (position card cards) 0)) (length cards) (tour:card-title card))
+              (ui-label-text (widget app :prompt)) (tour:card-prompt card)
+              (ui-enabled-p (widget app :run-live)) (member :live (tour:card-targets card))
+              (ui-enabled-p (widget app :run-sandbox)) (member :sandbox (tour:card-targets card)))))
+    (unless (eq (ui-visible-p bar) (not (null lesson)))
+      (setf (ui-visible-p bar) (not (null lesson))))))
+
+(defun display-buffer (app buffer)
+  "Show BUFFER in the editor of its kind and return that workspace. Leaves the mode alone."
   (register-buffer app buffer)
-  (setf (code-buffer (workbench-code app)) buffer
-        (ui-value (widget app :buffers)) buffer)
-  (when (widget app :follow-link)
-    (setf (ui-visible-p (widget app :follow-link)) (and (notes-model app) (note-buffer-p app buffer))))
-  (show-result (workbench-code app))
-  (update-toolbar app)
-  (ui-invalidate (workbench-code app) :layout t))
+  (setf (ui-value (widget app :buffers)) buffer)
+  (if (and (notes-model app) (note-buffer-p app buffer))
+      (let ((view (widget app :note-view)))
+        (setf (code-buffer view) buffer)
+        (note-shown app buffer)
+        (ui-invalidate view :layout t)
+        :notes)
+      (let ((view (workbench-code app)))
+        (setf (code-buffer view) buffer)
+        (show-lesson app (buffer-lesson app buffer))
+        (show-result view)
+        (update-header app)
+        (ui-invalidate view :layout t)
+        :code)))
+
+(defun select-buffer (app buffer)
+  "Show BUFFER and the workspace that edits it: Notes for notebook pages, Code otherwise."
+  (let ((mode (display-buffer app buffer)))
+    (unless (eq mode (workbench-mode app)) (select-mode app mode))))
+
 (defun select-card (app card)
   (let ((lesson (or (cdr (assoc card (lessons app)))
                     (cdar (push (cons card (tour:open-lesson card)) (lessons app))))))
-    (setf (selected-lesson app) lesson (run-target app) (tour:card-target card)
-          (ui-value (widget app :cards)) card
-          (ui-label-text (widget app :prompt)) (tour:card-prompt card)
-          (ui-enabled-p (widget app :run-live)) (member :live (tour:card-targets card))
-          (ui-enabled-p (widget app :run-sandbox)) (member :sandbox (tour:card-targets card)))
+    (setf (run-target app) (tour:card-target card))
     (select-buffer app (tour:lesson-buffer lesson))
     lesson))
 
@@ -519,7 +692,7 @@
 (defun start-job (app job owner b line text)
   (setf (active-job app) job (active-owner app) owner (observed-state app) :running
         (observed-generation app) 0 (submission-buffer app) b (submission-line app) line
-        (submission-text app) text (ui-enabled-p (widget app :cancel)) t)
+        (submission-text app) text (ui-visible-p (widget app :cancel)) t)
   (status app (format nil "~A running" (ev:job-target job)))
   job)
 
@@ -529,7 +702,7 @@
          (lesson (find b (lessons app) :key (lambda (pair) (tour:lesson-buffer (cdr pair)))))
          (owner (if lesson (tour:lesson-evaluator (cdr lesson)) (evaluator app))))
     (setf (ed:buffer-package-name b) pkg)
-    (update-toolbar app)
+    (update-header app)
     (multiple-value-bind (text start end)
         (ecase scope
           (:form (ed:buffer-form-at-point b))
@@ -613,7 +786,8 @@
                   :id (list :restart index) :enabled-p (not (eq kind :unsupported)))))
       (list (label "Backtrace"))
       (loop for frame in (getf (getf stop :incident) :frames) collect (label (frame-label frame)))))
-    (setf (ui-selected-index (widget app :right)) 1)
+    ;; A stop always brings the Debugger forward, opening a collapsed drawer.
+    (show-drawer app 1)
     (status app (format nil "~A stopped" (ev:job-target job)))))
 
 (defun show-incidents (app snapshots)
@@ -633,7 +807,7 @@
                                                              (getf snapshot :message)))
                      (loop for frame in (getf snapshot :frames) collect (label (frame-label frame))))))))
   (when snapshots
-    (setf (ui-selected-index (widget app :right)) 1)
+    (show-drawer app 1)
     (status app "Compositor incident")))
 
 
@@ -723,12 +897,24 @@
       (generix.shell::%shell-append-line model "Enter a Lisp form or shell command. Up/Down recalls history.")
       (ui-attach (widget app :shell) content)
       (change-class field 'shell-input :app app :id :shell-input)
-      (setf (ui-action (generix.shell::shell-submit model))
-            (lambda (n) (declare (ignore n))
-              (if (generix.shell:shell-app-active-job model)
-                  (generix.shell:shell-interrupt-job model) (submit-shell app))
-              (ui-focus (ui-app-root app) field)))))
+      ;; The header's RUN and CLEAR replace the pane's own button.
+      (setf (ui-visible-p (generix.shell::shell-submit model)) nil)))
   (ui-focus (ui-app-root app) (generix.shell::shell-field (shell-model app))))
+
+(defun run-repl (app)
+  "Run the command line, or interrupt the PTY job that is running."
+  (let ((model (shell-model app)))
+    (when model
+      (if (generix.shell:shell-app-active-job model)
+          (generix.shell:shell-interrupt-job model)
+          (submit-shell app))
+      (ui-focus (ui-app-root app) (generix.shell::shell-field model)))))
+
+(defun clear-repl (app)
+  (let ((model (shell-model app)))
+    (when model
+      (generix.shell::clear-shell-lines model)
+      (ui-focus (ui-app-root app) (generix.shell::shell-field model)))))
 
 (defun close-shell (app)
   (let ((model (shell-model app)))
@@ -744,14 +930,11 @@
       (sb-alien:free-alien (generix.shell::%shell-read-buf model))
       (setf (shell-model app) nil))))
 
-(defgeneric save-document (app buffer))
+(defgeneric save-document (app buffer)
+  (:documentation "Save BUFFER and return where it went, or NIL when the method reported it itself."))
 (defmethod save-document ((app workbench-app) buffer) (ed:buffer-save buffer))
 (defgeneric sync-notes (app))
 (defgeneric close-notes (app))
-(defun enter-notes (app)
-  (unless (fboundp 'show-notes)
-    (load (asdf:system-relative-pathname "generix/core" "apps/workbench/workbench-notes.lisp")))
-  (funcall 'show-notes app))
 
 (defun current-session ()
   (declare (special generix.session:*active-session*))
@@ -765,7 +948,8 @@
           (invoke-command 'move-window-to-activity (window-entry win) activity))))
     (invoke-command 'open-workbench nil)))
 
-(defun set-docking (win overlay)
+(defun set-docking (win overlay &key (drawer :keep))
+  "Float or tile the Workbench. DRAWER opens or closes the context drawer with it."
   (let* ((s (current-session)) (engine (generix.session:session-engine s))
          (app (native-window-app win)) (id (generix.tier1:surface-entry-id (window-entry win))))
     (multiple-value-bind (top width height) (generix.tier1::%work-bounds engine)
@@ -773,7 +957,9 @@
         (generix.tier1:engine-set-floating engine id overlay :width w :height h
                                           :x (floor (- width w) 2)
                                           :y (+ (floor top) (floor (- height h) 2)))))
+    (ensure-studio app)
     (setf (overlay-p app) overlay (ui-label-text (widget app :dock)) (if overlay "DOCK" "POP OUT"))
+    (unless (eq drawer :keep) (setf (drawer-open-p app) drawer))
     (invoke-command 'open-workbench nil)))
 
 (defun sync-super-workbench-activity (activity-id)
@@ -792,11 +978,11 @@
      (generix.tier1:engine-active-activity (generix.session:session-engine (current-session))))))
 
 (define-command pop-out-super-workbench ((object presentation-object)) ()
-  "Float the Workbench above the current Activity."
-  (declare (ignore object)) (let ((win (surface-workbench))) (when win (set-docking win t))))
+  "Float the Workbench above the current Activity as a calm overlay: the context drawer closes."
+  (declare (ignore object)) (let ((win (surface-workbench))) (when win (set-docking win t :drawer nil))))
 (define-command dock-super-workbench ((object presentation-object)) ()
-  "Tile the Workbench in the current Activity."
-  (declare (ignore object)) (let ((win (surface-workbench))) (when win (set-docking win nil))))
+  "Tile the Workbench in the current Activity with its context drawer open."
+  (declare (ignore object)) (let ((win (surface-workbench))) (when win (set-docking win nil :drawer t))))
 (defvar *stowing* nil)
 (define-command toggle-super-workbench ((object presentation-object)) ()
   "Surface the Workbench here, or stow its surface while keeping its model alive."
@@ -818,50 +1004,203 @@
             (generix.session::%mark-all-native-dirty s)
             nil)
           (let ((win (surface-workbench)))
-            (when (and win (or (null old) (overlay-p (native-window-app win)))) (set-docking win t))
+            ;; Every drop-down starts as a console: the drawer waits for a result to show.
+            (when (and win (or (null old) (overlay-p (native-window-app win)))) (set-docking win t :drawer nil))
             win)))))
 
-(defun open-center (target index)
+(defun open-mode (target mode)
   (let* ((win (unless (typep target 'workbench-app) (surface-workbench)))
          (app (if win (native-window-app win) target)))
     (when (typep app 'workbench-app)
-      (unless (widget app :dock) (install-super-tabs app))
-      (setf (ui-selected-index (widget app :center)) index)
+      (ensure-studio app)
+      (select-mode app mode)
       (or win app))))
 (define-command open-workbench-shell ((target presentation-object)) ()
-  "Open the Workbench Presentation Shell." (open-center target 2))
+  "Open the Workbench REPL: live Lisp forms and shell commands." (open-mode target :repl))
 (define-command open-workbench-notes ((target presentation-object)) ()
-  "Browse local Markdown pages and Switchyard notes." (open-center target 3))
+  "Browse local Markdown pages and Switchyard notes." (open-mode target :notes))
 (define-command open-workbench-inspector ((object presentation-object)) ()
   "Inspect the supplied object in the Workbench."
-  (let ((win (surface-workbench))) (when win (inspect-value (native-window-app win) object)) win))
+  (let ((win (surface-workbench)))
+    (when win
+      (ensure-studio (native-window-app win))
+      (inspect-value (native-window-app win) object))
+    win))
 
-(defun install-super-tabs (app)
-  (let* ((tabs (widget app :center)) (toolbar (ui-parent (widget app :mode)))
-         (dock (control app 'help-button :dock :label "POP OUT"
-                        :hint "Float above Activities or return to tiling"
-                        :action (lambda (button)
-                                  (declare (ignore button))
-                                  (if (overlay-p app)
-                                      (dock-super-workbench nil)
-                                      (pop-out-super-workbench nil))))))
-    (setf (slot-value tabs 'generix.ui::titles) '("Editor" "Docs" "Shell" "Notes"))
-    (ui-attach tabs (control app 'ui-vstack :shell :weight 1))
-    (ui-attach tabs (control app 'ui-vstack :notes :weight 1))
-    (ui-attach (ui-parent (widget app :document-name))
-      (control app 'ui-button :follow-link :label "Follow [[link]]  Alt+." :visible-p nil
-               :action (lambda (button) (declare (ignore button)) (follow-note-link app))))
-    (let ((buttons (ui-children toolbar)))
-      (ui-rebuild-children toolbar (list* (first buttons) dock (rest buttons))))))
+(defmethod app-handle-key :around ((app workbench-app) win eng kc ks mods state)
+  ;; Studio chords work from any focused control. Shift, Alt and Super pass through.
+  (cond ((or (/= state 1) (/= 4 (logand mods #x4d)) (null (widget app :rail))) (call-next-method))
+        ((= ks #x5c) (toggle-drawer app) t)
+        ((<= #x31 ks #x34) (select-mode app (nth (- ks #x31) *modes*)) t)
+        (t (call-next-method))))
+
+(defun buffers-pane (app)
+  (let ((path (control app 'ui-text-input :path)))
+    (column
+     (button "New buffer" (lambda ()
+                            (select-buffer app (ed:make-editor-buffer
+                                                :name (format nil "scratch-~D" (1+ (length (documents app))))))))
+     (label "File path") path
+     (button "Open file" (lambda ()
+                           (handler-case
+                               (open-document app (ui-value path))
+                             (error (c) (status app (princ-to-string c))))))
+     (control app 'ui-table :buffers :action (lambda (n) (select-buffer app (ui-value n)))))))
+
+(defun build-studio (app)
+  "Build the retained tree: header, mode rail, one workspace deck and the context drawer."
+  (labels ((act (function) (lambda (node) (declare (ignore node)) (funcall function)))
+           (bar (&rest children) (make-instance 'ui-hstack :padding 0 :children children))
+           (rail-button (mode id text hint)
+             (control app 'state-button id :label text :hint hint :min-h 34
+                      :active (lambda () (eq mode (workbench-mode app)))
+                      :action (act (lambda () (select-mode app mode))))))
+    (let* ((code (if (slot-boundp app 'code) (workbench-code app)
+                     (setf (slot-value app 'code) (make-instance 'ui-code-view :id :code :app app))))
+           (code-page
+             (make-instance 'ui-vstack :padding 0 :children
+               (list (strip (control app 'ui-label :document-name :weight 1)
+                            (control app 'toolbar-badge :package))
+                     (control app 'ui-vstack :lesson-bar :padding 0 :visible-p nil :children
+                       (list (strip (control app 'ui-label :lesson-title :weight 1)
+                                    (control app 'ui-button :run-live :label "RUN LIVE"
+                                             :action (act (lambda () (run-card app :live))))
+                                    (control app 'ui-button :run-sandbox :label "RUN SANDBOX"
+                                             :action (act (lambda () (run-card app :sandbox))))
+                                    (button "REVERT" (lambda () (revert-card app)) :id :revert))
+                             (control app 'paragraph :prompt)))
+                     code
+                     (label "Ctrl+Enter  Eval form    /    Ctrl+Shift+Enter  Eval buffer    /    Ctrl+Z  Undo    /    Alt+.  Definition"))))
+           (center (control app 'mode-deck :center :app app :min-w 240 :children
+                     (list code-page
+                           (control app 'ui-vstack :shell :padding 0 :weight 1)
+                           (notes-page app)
+                           (control app 'deck :docs-deck :children (list (docs-pane app) (tour-pane app))))))
+           (inspection
+             (column (button "Back" (lambda () (when (and (inspector app) (tour:inspector-back (inspector app)))
+                                                 (show-inspector app))))
+                     (control app 'paragraph :crumbs :text "Select a result, a Docs entry or a System row.")
+                     (control app 'viewport-table :slots :headers '("Slot" "Value")
+                              :action (lambda (n) (when (tour:inspect-row (inspector app) (ui-value n))
+                                                    (show-inspector app))))))
+           (debugger (column (control app 'ui-vstack :incidents)
+                             (control app 'ui-vstack :stop :children (list (label "No suspended evaluation")))))
+           (explorer
+             (column (button "Refresh system" (lambda () (refresh-explorer app)))
+                     (control app 'ui-tree :explorer :action
+                              (lambda (n) (if (keywordp (ui-value n)) (refresh-explorer app)
+                                              (inspect-value app (ui-value n)))))))
+           (right (control app 'drawer-tabs :right :app app :min-w 100
+                           :titles '("Inspector" "Debugger" "Buffers" "System" "Output")
+                           :children (mapcar #'scroller
+                                             (list inspection debugger (buffers-pane app) explorer
+                                                   (control app 'ui-table :output :headers '("Evaluations"))))))
+           (inner (control app 'drawer-split :inner :app app :weight 1 :children (list center right)))
+           (rail (control app 'mode-rail :rail :children
+                   (list (rail-button :code :rail-code "Code" "Ctrl+1 · Lisp editor and source buffers")
+                         (rail-button :repl :rail-repl "REPL" "Ctrl+2 · live Lisp forms and shell commands")
+                         (rail-button :notes :rail-notes "Notes" "Ctrl+3 · Markdown pages and Switchyard notes")
+                         (rail-button :docs :rail-docs "Docs" "Ctrl+4 · live system Examiner and Guided Tour"))))
+           ;; One page of actions per mode, in the order of *MODES*.
+           (actions
+             (control app 'deck :actions :children
+               (list (bar (button "EVAL FORM" (lambda () (workbench-evaluate app :form)) :id :eval-form
+                                  :hint "Ctrl+Enter · evaluate the form at point" :primary t)
+                          (button "EVAL BUFFER" (lambda () (workbench-evaluate app :buffer)) :id :eval-buffer
+                                  :hint "Ctrl+Shift+Enter · evaluate the active buffer")
+                          (control app 'help-button :target :label "SANDBOX"
+                                   :hint "Evaluate in an isolated sandbox worker, or in the live desktop image"
+                                   :action (act (lambda ()
+                                                  (setf (run-target app) (if (eq (run-target app) :sandbox) :live :sandbox))
+                                                  (update-header app)))))
+                     (bar (button "CLEAR" (lambda () (clear-repl app)) :id :repl-clear
+                                  :hint "Ctrl+L · clear the transcript")
+                          (control app 'help-button :repl-run :label "RUN" :primary t
+                                   :hint "Enter · run the command line, or interrupt the running job"
+                                   :action (act (lambda () (run-repl app))))
+                          (label "Live image  ·  GENERIX.SESSION"))
+                     (bar (control app 'toolbar-badge :note-status :text "Synced" :min-w 190)
+                          (button "NEW NOTE" (lambda () (new-note app)) :id :new-note
+                                  :hint "Start a Switchyard note. It is created there after your first edit")
+                          (button "SYNC NOW" (lambda () (sync-notes-now app)) :id :sync-now
+                                  :hint "Send unsynced notes now and read the Switchyard list again"))
+                     (bar (control app 'state-button :tour :label "TOUR" :hint "Guided Tour lessons"
+                                   :active (lambda () (= 1 (ui-selected-index (widget app :docs-deck))))
+                                   :action (act (lambda () (toggle-tour app))))
+                          (button "REFRESH" (lambda () (refresh-docs app) (refresh-explorer app)) :id :refresh-docs
+                                  :hint "Read the live registries again")))))
+           (header
+             (strip actions
+                    (control app 'toolbar-badge :status :text "Ready" :weight 1)
+                    (control app 'ui-button :cancel :label "CANCEL" :visible-p nil
+                             :action (act (lambda () (when (active-job app) (ev:cancel-job (active-job app))))))
+                    (control app 'help-button :dock :label (if (overlay-p app) "DOCK" "POP OUT")
+                             :hint "Float above Activities or return to tiling"
+                             :action (act (lambda () (if (overlay-p app) (dock-super-workbench nil)
+                                                         (pop-out-super-workbench nil)))))
+                    (control app 'state-button :drawer :label "DRAWER"
+                             :hint "Ctrl+\\ · show or hide Inspector, Debugger, Buffers, System and Output"
+                             :active (lambda () (drawer-open-p app))
+                             :action (act (lambda () (toggle-drawer app))))
+                    (control app 'help-button :keys :label "?"
+                             :hint "Show Workbench shortcuts and live desktop keymaps"
+                             :action (act (lambda () (display-docs app :keymaps :clear-filter t)))))))
+      (ui-rebuild-children
+       (ui-app-root app)
+       (list (make-instance 'ui-vstack :padding 0 :gap 0 :children
+               (list header (make-instance 'ui-hstack :padding 4 :gap 4 :weight 1 :children (list rail inner))))))
+      (refresh-explorer app))))
+
+(defun upgrade-studio (app)
+  "Rebuild the tree around the documents, lessons, jobs and Shell of an open Workbench.
+A live reload calls this for a window that was laid out by an earlier version."
+  (let* ((root (ui-app-root app)) (studio (widget app :rail)) (old (widget app :center))
+         (mode (cond (studio (workbench-mode app))
+                     ;; The tabbed layout ordered its pages Editor, Docs, Shell, Notes.
+                     (old (or (nth (ui-selected-index old) '(:code :docs :repl :notes)) :code))
+                     (t :code)))
+         (open (if studio (drawer-open-p app) (not (overlay-p app))))
+         (text (let ((badge (widget app :status))) (if badge (ui-label-text badge) "Ready")))
+         (view (workbench-code app))
+         (buffer (and (slot-boundp view 'buffer) (code-buffer view)))
+         (shell (and (shell-model app) (ui-parent (generix.shell::shell-view (shell-model app))))))
+    ;; The notebook's widgets go with the old tree. Unsynced notes are sent first.
+    (when (notes-model app) (close-notes app))
+    (clrhash (widgets app))
+    (build-studio app)
+    (when shell
+      (ui-attach (widget app :shell) shell)
+      (setf (ui-visible-p (generix.shell::shell-submit (shell-model app))) nil
+            (repl-busy-p app) nil))
+    (setf (ui-rows (widget app :buffers)) (loop for b in (documents app) collect (list b (ed:buffer-name b)))
+          (ui-rows (widget app :output)) (loop for line in (output-lines app) collect (list line line))
+          (ui-visible-p (widget app :cancel)) (not (null (active-job app)))
+          ;; The next sync shows a parked stop and any incidents again.
+          (observed-state app) :rebuilt
+          (incidents app) nil)
+    (when buffer (display-buffer app buffer))
+    (when (inspector app) (fill-inspector app))
+    (status app text)
+    (setf (drawer-open-p app) open)
+    (select-mode app mode)
+    (ui-invalidate root :layout t)
+    app))
+
+(defun ensure-studio (app)
+  (unless (widget app :rail) (upgrade-studio app)))
 
 (defun workbench-sync (app snapshots)
   "UI thread only. Unchanged and parked jobs leave the retained tree untouched."
-  (unless (docs-installed-p app) (install-docs app))
-  (unless (widget app :dock) (install-super-tabs app))
+  (ensure-studio app)
   (sync-super-state app)
-  (when (and (shell-model app) (generix.shell:shell-app-active-job (shell-model app))
-             (generix.shell:shell-poll-output (shell-model app)))
-    (wire-shell-rows app))
+  (let ((model (shell-model app)))
+    (when model
+      (when (and (generix.shell:shell-app-active-job model) (generix.shell:shell-poll-output model))
+        (wire-shell-rows app))
+      (let ((busy (not (null (generix.shell:shell-app-active-job model)))))
+        (unless (eq busy (repl-busy-p app))
+          (setf (repl-busy-p app) busy
+                (ui-label-text (widget app :repl-run)) (if busy "INTERRUPT" "RUN"))))))
   (when (notes-model app) (sync-notes app))
   (when (and (docs-change-test app) (funcall (docs-change-test app))) (refresh-docs app))
   (let ((job (active-job app)) (owner (active-owner app)))
@@ -882,73 +1221,13 @@
              ;; Every enqueue precedes job completion. Finish the bounded queue
              ;; even if the final command arrived just after the first check.
              (ev:drain-desktop-commands owner :limit 16)
-             (setf (active-job app) nil (active-owner app) nil (ui-enabled-p (widget app :cancel)) nil)))))))
+             (setf (active-job app) nil (active-owner app) nil (ui-visible-p (widget app :cancel)) nil)))))))
   (unless (eq snapshots (incidents app)) (show-incidents app snapshots)))
 
-(defun buffers-pane (app)
-  (let ((path (control app 'ui-text-input :path)))
-    (column
-     (button "New buffer" (lambda ()
-                            (select-buffer app (ed:make-editor-buffer
-                                                :name (format nil "scratch-~D" (1+ (length (documents app))))))))
-     (label "File path") path
-     (button "Open file" (lambda ()
-                           (handler-case
-                               (open-document app (ui-value path))
-                             (error (c) (status app (princ-to-string c))))))
-     (control app 'ui-table :buffers :action (lambda (n) (select-buffer app (ui-value n)))))))
-
 (defmethod initialize-instance :after ((app workbench-app) &key)
-  (let* ((cards (tour:tour-cards))
-         (tour-pane
-           (column
-            (control app 'ui-table :cards :headers '("Guided Tour")
-                     :rows (loop for card in cards collect (list card (tour:card-title card)))
-                     :action (lambda (n) (select-card app (ui-value n))))
-            (control app 'paragraph :prompt)
-            (control app 'ui-button :run-live :label "RUN LIVE" :action (lambda (n) (declare (ignore n)) (run-card app :live)))
-            (control app 'ui-button :run-sandbox :label "RUN SANDBOX"
-                     :action (lambda (n) (declare (ignore n)) (run-card app :sandbox)))
-            (button "REVERT" (lambda () (revert-card app)) :id :revert)))
-         (explorer
-           (column (button "Refresh system" (lambda () (refresh-explorer app)))
-                   (control app 'ui-tree :explorer :action
-                            (lambda (n) (if (keywordp (ui-value n)) (refresh-explorer app)
-                                            (inspect-value app (ui-value n)))))))
-         (left (control app 'navigation-tabs :left :app app :min-w 80 :titles '("Tour" "System" "Buffers")
-                        :children (mapcar #'scroller (list tour-pane explorer (buffers-pane app)))))
-         (code (setf (slot-value app 'code) (make-instance 'ui-code-view :id :code :app app)))
-         (center (column (control app 'ui-label :document-name) code
-                         (label "Ctrl+Enter  Eval form    /    Ctrl+Z  Undo")))
-         (inspection
-           (column (button "Back" (lambda () (when (and (inspector app) (tour:inspector-back (inspector app)))
-                                               (show-inspector app))))
-                   (control app 'paragraph :crumbs :text "Select a result or an Explorer row.")
-                   (control app 'viewport-table :slots :headers '("Slot" "Value")
-                            :action (lambda (n) (when (tour:inspect-row (inspector app) (ui-value n))
-                                                  (show-inspector app))))))
-         (debugger (column (control app 'ui-vstack :incidents)
-                           (control app 'ui-vstack :stop :children (list (label "No suspended evaluation")))))
-         (right (control app 'ui-tab-view :right :min-w 100 :titles '("Inspector" "Debugger" "Output")
-                         :children (mapcar #'scroller
-                                           (list inspection debugger (control app 'ui-table :output :headers '("Evaluations"))))))
-         (inner (control app 'proportional-split :inner :fraction 3/5 :children (list center right)))
-         (outer (control app 'proportional-split :outer :fraction 11/50 :children (list left inner) :weight 1))
-         (toolbar (strip (control app 'ui-button :mode :label "SANDBOX"
-                                  :action (lambda (n) (declare (ignore n))
-                                            (setf (run-target app) (if (eq (run-target app) :sandbox) :live :sandbox))
-                                            (update-toolbar app)))
-                         (button "EVAL FORM" (lambda () (workbench-evaluate app :form)) :id :eval-form :hint "Ctrl+Enter · evaluate the form at point" :primary t)
-                         (button "EVAL BUFFER" (lambda () (workbench-evaluate app :buffer)) :id :eval-buffer :hint "Ctrl+Shift+Enter · evaluate the active buffer")
-                         (control app 'ui-button :cancel :label "Cancel" :enabled-p nil
-                                  :action (lambda (n) (declare (ignore n)) (when (active-job app) (ev:cancel-job (active-job app)))))
-                         (control app 'toolbar-badge :package) (control app 'toolbar-badge :status :text "Ready"))))
-    (ui-attach (ui-app-root app) (column toolbar outer))
-    (install-docs app)
-    (install-super-tabs app)
-    (refresh-explorer app)
-    (select-card app (first cards))
-    (ui-focus (ui-app-root app) code)))
+  (build-studio app)
+  (select-card app (first (first (ui-rows (widget app :cards)))))
+  (ui-focus (ui-app-root app) (workbench-code app)))
 
 (defmethod app-window-closing :after ((app workbench-app) win)
   (unless *stowing*
