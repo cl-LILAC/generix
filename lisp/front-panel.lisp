@@ -136,8 +136,49 @@ Return cached strings to keep idle sampling allocation-free."
                                  (write-string " | " out) (write-string (top-bar-segment-text s) out))))))
     *segment-text*))
 
+(defvar *bar-revision* 0)
+(defstruct bar-image pixels (w 0 :type fixnum) (h 0 :type fixnum) (x 0) (y 0) (revision -1) (theme -1) engine)
+
+(declaim (inline copy-bar-bytes))
+(sb-alien:define-alien-routine ("memcpy" copy-bar-bytes) sb-alien:void
+  (dst sb-sys:system-area-pointer) (src sb-sys:system-area-pointer) (bytes sb-alien:size-t))
+
+(defun transfer-bar-image (image canvas x y save)
+  (declare (type fixnum x y) (optimize (speed 3)))
+  (let* ((pixels (bar-image-pixels image)) (w (bar-image-w image))
+         (stride (* 4 (canvas-width canvas))) (row (* 4 w)))
+    (sb-sys:with-pinned-objects (pixels)
+      (let ((data (sb-sys:vector-sap pixels))
+            (src (sb-sys:sap+ (canvas-sap canvas) (+ (* y stride) (* x 4)))))
+        (flet ((transfer (a b n) (if save (copy-bar-bytes a b n) (copy-bar-bytes b a n))))
+          (declare (inline transfer))
+          (if (= row stride) (transfer data src (* row (bar-image-h image)))
+              (dotimes (i (bar-image-h image))
+                (transfer (sb-sys:sap+ data (* row i)) (sb-sys:sap+ src (* stride i)) row))))))))
+
+(defun bar-image-valid-p (image engine x y w h)
+  (and image (eq engine (bar-image-engine image))
+       (= w (bar-image-w image)) (= h (bar-image-h image))
+       (= x (bar-image-x image)) (= y (bar-image-y image))
+       (= *bar-revision* (bar-image-revision image)) (= (theme-generation) (bar-image-theme image))))
+
+(defun save-bar-image (old canvas engine x y w h canvas-x canvas-y)
+  (let* ((size (* w h 4))
+         (image (or old (make-bar-image))))
+    (unless (= size (length (bar-image-pixels image)))
+      (setf (bar-image-pixels image) (make-array size :element-type '(unsigned-byte 8))))
+    (setf (bar-image-x image) x (bar-image-y image) y (bar-image-w image) w (bar-image-h image) h
+          (bar-image-revision image) *bar-revision* (bar-image-theme image) (theme-generation)
+          (bar-image-engine image) engine)
+    (transfer-bar-image image canvas canvas-x canvas-y t)
+    image))
+
 (defclass front-panel-state ()
-  ((rename-target :initform nil :accessor rename-target)
+  ((widget-engine :initform nil :accessor widget-engine)
+   (front-cache :initform nil :accessor front-cache)
+   (top-cache :initform nil :accessor top-cache)
+   (top-widget-boxes :initform nil :accessor top-widget-boxes)
+   (rename-target :initform nil :accessor rename-target)
    (rename-text :initform "" :accessor rename-text)
    (panel-interactive :initform t :accessor panel-interactive-p)
    (dock-latched :initform nil :accessor dock-latched-p)
@@ -197,6 +238,7 @@ Return cached strings to keep idle sampling allocation-free."
 
 (defun front-panel-sample-telemetry (fp engine)
   "Push latest Tier 1 Arena & GC byte readings into the oscilloscope ring buffer."
+  (setf (front-panel-dirty-p fp) t)
   (let ((a (front-panel-arena-samples fp))
         (g (front-panel-gc-samples fp))
         (n (length (front-panel-arena-samples fp))))
@@ -426,7 +468,8 @@ Redefinition replaces live trees and preserves the user's layout preferences."
     (when (mount-visible-p mount)
       (ecase (mount-surface mount)
         (:front-panel (setf (front-panel-dirty-p fp) t))
-        (:top-strip (when s (setf (generix.session::session-top-bar-dirty-p s) t)))
+        (:top-strip (setf (top-cache fp) nil)
+                    (when s (setf (generix.session::session-top-bar-dirty-p s) t)))
         (:drawer (when s (setf (engine-subpanel-texture (generix.session:session-engine s))
                                +hal-handle-null+)))))))
 
@@ -481,6 +524,7 @@ Redefinition replaces live trees and preserves the user's layout preferences."
     mount))
 
 (defun prepare-bar (fp engine surface)
+  (setf (widget-engine fp) engine)
   (unless (eql (theme-generation) (panel-generation fp))
     (release-bar-capture fp :cancel t)
     (when (front-panel-open-drawer fp) (setf (engine-subpanel-texture engine) +hal-handle-null+))
@@ -516,9 +560,16 @@ Redefinition replaces live trees and preserves the user's layout preferences."
                                                (- (floor sy) (mount-y m)))))
              (when node (return (values m node))))))
 
+(defun top-protocol-box (fp sx sy)
+  (let ((engine (widget-engine fp)))
+    (when (and engine (plusp (engine-top-bar-texture engine)))
+      (let* ((r (engine-top-bar-rect engine)) (x (- sx (aref r 0))) (y (- sy (aref r 1))))
+        (when (and (<= 0 x) (< x (aref r 2)) (<= 0 y) (< y (aref r 3)))
+          (%box-hit-test (top-widget-boxes fp) x y))))))
+
 (defun widget-hit-box (fp surface sx sy)
   (multiple-value-bind (m node) (bar-pick fp sx sy surface)
-    (when node
+    (if node
       (make-presentation-box :x (+ (mount-x m) (generix.ui:ui-x node))
                              :y (+ (mount-y m) (generix.ui:ui-y node))
                              :w (generix.ui:ui-w node) :h (generix.ui:ui-h node)
@@ -527,7 +578,8 @@ Redefinition replaces live trees and preserves the user's layout preferences."
                              :action-fn (lambda (hud eng)
                                           (declare (ignore hud eng))
                                           (bar-button fp m node sx sy 272 1 0)
-                                          (bar-button fp m node sx sy 272 0 0))))))
+                                          (bar-button fp m node sx sy 272 0 0)))
+        (when (eq surface :top-strip) (top-protocol-box fp sx sy)))))
 
 (defun bar-focus (fp mount node)
   (let ((old (focused-mount fp)))
@@ -579,6 +631,8 @@ Redefinition replaces live trees and preserves the user's layout preferences."
     (when (and capture (not (active-mount-p capture))) (release-bar-capture fp :cancel t))
     (when (and (hovered-mount fp) (not (active-mount-p (hovered-mount fp)))) (bar-hover fp nil nil))))
 
+(defvar *protocol-bar-input* nil)
+
 (defun route-bar-input (fp kind a b c d mods)
   (let* ((s (panel-session fp)) (eng (generix.session:session-engine s))
          (generix.session:*active-session* s)
@@ -617,6 +671,11 @@ Redefinition replaces live trees and preserves the user's layout preferences."
       (multiple-value-bind (mount node)
           (if capture (values capture (captured-node fp))
               (unless (generix.notifications:toast-hit-test sx sy) (bar-pick fp sx sy)))
+        (when (and (null mount) *protocol-bar-input*
+                   (not (generix.notifications:toast-hit-test sx sy))
+                   (not (front-panel-subpanel-hit-test fp sx sy))
+                   (funcall *protocol-bar-input* fp kind sx sy c d b))
+          (return-from route-bar-input t))
         (case kind
           (:pointer-motion
            (bar-hover fp mount node)
@@ -657,15 +716,23 @@ Redefinition replaces live trees and preserves the user's layout preferences."
         (generix.ui::root-window (mount-root m)) nil
         (generix.ui::root-host (mount-root m)) nil))
 
+(defvar *item-mounted-in-zone-p* nil)
+
 (defun bar-definitions-changed ()
+  (incf *bar-revision*)
   (loop for fp being the hash-keys of *bar-panels*
         for s = (panel-session fp)
         when (and s (generix.session:session-running-p s)) do
           (setf (panel-mounts fp)
                 (loop for m in (panel-mounts fp) for item = (mounted-item m)
                       if (and (eq item (bar-item (instrument-name item))) (bar-item-enabled-p item)
-                              (or (eq :drawer (mount-surface m))
-                                  (eq (mount-surface m) (bar-item-bar item))))
+                              (if *item-mounted-in-zone-p*
+                                  (if (eq :drawer (mount-surface m))
+                                      (or (funcall *item-mounted-in-zone-p* item :front-panel)
+                                          (funcall *item-mounted-in-zone-p* item :top-strip))
+                                      (funcall *item-mounted-in-zone-p* item (mount-surface m)))
+                                  (or (eq :drawer (mount-surface m))
+                                      (eq (mount-surface m) (bar-item-bar item)))))
                         collect m else do (forget-mount fp m))
                 (front-panel-dirty-p fp) t
                 (generix.session::session-top-bar-dirty-p s) t)
@@ -676,12 +743,30 @@ Redefinition replaces live trees and preserves the user's layout preferences."
 ;;; The status strip is painted by the legacy apps renderer. Composite its
 ;;; retained bays into the same CPU pixels at the existing texture upload.
 ;;; Its activity/layout buttons keep their original geometry and hit boxes.
+(defvar *compose-top-widgets* nil)
+
 (defun paint-top-items (canvas fp items)
   (let* ((s (panel-session fp)) (eng (generix.session:session-engine s))
          (theme (active-theme)) (ramp (theme-chrome-ramp theme))
          (boxes generix.apps:*top-bar-hit-boxes*)
          (x (+ 6 (loop for b in boxes maximize (+ (presentation-box-x b) (presentation-box-w b)))))
          (end (- (canvas-width canvas) 4)) (h (- (canvas-height canvas) 4)))
+    (when *compose-top-widgets*
+      ;; The old session paints stock controls first. Replace its pixels and
+      ;; hit map together when the unified strip owns this upload.
+      (canvas-fill-bevel-rect canvas 0 0 (canvas-width canvas) (canvas-height canvas)
+                              (bevel-ramp-base ramp) (bevel-ramp-hi ramp) (bevel-ramp-lo ramp))
+      (when (and (top-cache fp) (generix.session::session-top-bar-dirty-p s))
+        (setf (bar-image-revision (top-cache fp)) -1))
+      (funcall *compose-top-widgets* canvas fp :engine eng :x 4 :y 2 :width (- end 4) :height h)
+      (setf generix.apps:*top-bar-hit-boxes*
+            (mapcar #'generix.canvas::copy-presentation-box (top-widget-boxes fp)))
+      ;; Session chrome translates canvas-local mount origins after upload.
+      (dolist (m (panel-mounts fp))
+        (when (eq (mount-surface m) :top-strip)
+          (setf (mount-x m) (generix.ui::root-origin-x (mount-root m))
+                (mount-y m) (generix.ui::root-origin-y (mount-root m)))))
+      (return-from paint-top-items))
     (prepare-bar fp eng :top-strip)
     (when (and items (< x end))
       (dolist (item items)
@@ -725,25 +810,33 @@ Redefinition replaces live trees and preserves the user's layout preferences."
   ((rows :initform (make-instance 'generix.ui:ui-vstack :gap 3 :padding 2) :reader customizer-rows))
   (:default-initargs :title "Bar Customizer"))
 
-(defun customizer-row (item first-p last-p)
-  (let ((name (instrument-name item)))
-    (flet ((move-button (label direction enabled)
+(defun customizer-row (item first-p last-p &key (name (instrument-name item))
+                                              (enabled (bar-item-enabled-p item))
+                                              (label (string name)) move toggle)
+  (flet ((move-button (label direction enabled)
              (make-instance 'generix.ui:ui-button :label label :id (list name direction)
-                            :enabled-p enabled :action (lambda (n) (declare (ignore n)) (move-bar-item name direction)))))
+                            :enabled-p enabled :action (lambda (n) (declare (ignore n))
+                                                  (if move (funcall move direction) (move-bar-item name direction))))))
       (make-instance 'generix.ui:ui-hstack :padding 0 :gap 5
                      :children
                      (list (make-instance 'generix.ui:ui-toggle :label "Show" :id (list name :enabled)
-                                          :value (bar-item-enabled-p item)
-                                          :action (lambda (n) (set-bar-item-enabled name (generix.ui:ui-value n))))
+                                          :value enabled
+                                          :action (lambda (n) (if toggle (funcall toggle (generix.ui:ui-value n))
+                                                                  (set-bar-item-enabled name (generix.ui:ui-value n)))))
                            (make-instance 'generix.ui:ui-presentation-chip :object item :id (list name :inspect) :weight 1
                                           :action (lambda (node)
                                                     (generix.ui::host-presentation-action
                                                      (generix.ui::root-host (generix.ui:ui-root-of node)) node :inspect))
-                                          :label (format nil "~:(~A~) [Inspect]" (substitute #\Space #\- (symbol-name name))))
+                                          :label (format nil "~:(~A~) [Inspect]" (substitute #\Space #\- label)))
                            (move-button "Left" :left (not first-p))
-                           (move-button "Right" :right (not last-p)))))))
+                           (move-button "Right" :right (not last-p))))))
+
+(defvar *widget-customizer-rows* nil)
 
 (defun refresh-customizer (app)
+  (when *widget-customizer-rows*
+    (return-from refresh-customizer
+      (generix.ui:ui-rebuild-children (customizer-rows app) (funcall *widget-customizer-rows*))))
   (generix.ui:ui-rebuild-children
    (customizer-rows app)
    (loop for bar in '(:front-panel :top-strip) for items = (list-bar-items :bar bar)
@@ -1147,18 +1240,142 @@ Redefinition replaces live trees and preserves the user's layout preferences."
 ;;; 4. Motif / CDE Front Panel Renderer (Console + Instruments + Mouse-Doc)
 ;;; ---------------------------------------------------------------------------
 
-(defun render-motif-front-panel (canvas engine fp screen-x screen-y)
+(defvar *compose-front-widgets* nil)
+(defvar *record-box* (constantly nil))
+(defvar *bar-screen-x* 0)
+(defvar *bar-screen-y* 0)
+
+(defun paint-workbench-bay (canvas fp x width main-h th &optional (y 5))
+  (let ((cr (theme-chrome-ramp th)) (screen-x *bar-screen-x*))
+    ;; Workbench and its editor drawer share a single bay.
+    (let* ((dkey :editor) (glyph "λ") (title "Workbench")
+           (cmd-sym 'generix.workbench::toggle-super-workbench)
+           (slot-w width)
+           (arr-h 14)
+           (open-p (eq (front-panel-open-drawer fp) dkey))
+           (ax (+ screen-x x)))
+      ;; Pop-up drawer trigger arrow (^)
+      (canvas-fill-bevel-rect canvas x y slot-w arr-h
+                              (if open-p (bevel-ramp-sel cr) (bevel-ramp-base cr))
+                              (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                              :bevel 1 :sunken-p open-p)
+      (canvas-draw-triangle canvas (+ x (truncate slot-w 2)) (+ y (truncate arr-h 2))
+                            3 :up (bevel-ramp-fg cr))
+      (funcall *record-box* x y slot-w arr-h (list :drawer dkey) 'presentation-object
+           (format nil "[DRAWER:~A]" dkey)
+           (lambda (hh e)
+             (declare (ignore hh e))
+             (front-panel-toggle-drawer fp dkey ax)))
+      ;; Main launcher tile
+      (let ((ty (+ y arr-h 2))
+            (th-h (- main-h arr-h 12)))
+        (canvas-fill-bevel-rect canvas x ty slot-w th-h
+                                (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                :bevel 2)
+        ;; Recessed glyph well
+        (canvas-fill-bevel-rect canvas (+ x 16) (+ ty 5) 40 18
+                                (theme-well-base th) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                :bevel 1 :sunken-p t)
+        (canvas-draw-text canvas glyph (+ x 25) (+ ty 7) (theme-syn-kw th) :font :mono-bold)
+        (canvas-draw-text canvas title (+ x (max 6 (truncate (- slot-w (measure-text title :font :ui-small)) 2)))
+                          (+ ty 27) (bevel-ramp-fg cr) :font :ui-small)
+        (funcall *record-box* x ty slot-w th-h (find-command cmd-sym) 'desktop-command
+             (format nil "[LAUNCH:~A]" title)
+             (lambda (hh e)
+               (declare (ignore hh e))
+               (front-panel-close-drawers fp)
+               (invoke-command cmd-sym nil)))))))
+
+(defun paint-activities-bay (canvas fp x width main-h th &optional (y 5))
+  (let* ((engine (widget-engine fp)) (cur-act (engine-active-activity engine))
+         (all-wins (engine-list-all-active-surfaces engine))
+         (ar (theme-active-ramp th)) (cr (theme-chrome-ramp th)))
+    ;; Center 2x2 Physical Activity Rocker Switch Bay
+    (let* ((bay-w width)
+           (bay-h (- main-h 10))
+           (activities (engine-activities engine))
+           (pages (ceiling (length activities) 4))
+           (page (if (eq cur-act (last-active fp))
+                     (min (activity-page fp) (1- pages))
+                     (floor (position cur-act activities) 4)))
+           (acts (nthcdr (* 4 page) activities))
+           (sw-w (truncate (- bay-w 14 (if (> pages 1) 22 0)) 2))
+           (sw-h (truncate (- bay-h 12) 2)))
+      (canvas-fill-bevel-rect canvas x y bay-w bay-h
+                              (bevel-ramp-sel cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                              :bevel 2 :sunken-p t)
+      (setf (activity-page fp) page (last-active fp) cur-act)
+      (when (> pages 1)
+        (let ((px (+ x bay-w -24)))
+          (canvas-fill-bevel-rect canvas px (+ y 4) 19 (- bay-h 8)
+                                  (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr))
+          (canvas-draw-text canvas ">" (+ px 5) (+ y -5 (truncate main-h 2)) (bevel-ramp-fg cr))
+          (funcall *record-box* px (+ y 4) 19 (- bay-h 8) 'activity-pages 'presentation-object "Next activity page"
+               (lambda (hud engine)
+                 (declare (ignore hud engine))
+                 (setf (activity-page fp) (mod (1+ page) pages)
+                       (front-panel-dirty-p fp) t)))))
+      (loop for act in acts
+            for idx from 0 below 4 do
+              (let* ((col (mod idx 2))
+                     (row (truncate idx 2))
+                     (sx (+ x 5 (* col (+ sw-w 4))))
+                     (sy (+ y 4 (* row (+ sw-h 4))))
+                     (active-p (eq act cur-act))
+                     (cnt (count act all-wins :key #'surface-entry-activity))
+                     (lbl (format nil "~S(~D)" act cnt))
+                     (r (if active-p ar cr)))
+                (canvas-fill-bevel-rect canvas sx sy sw-w sw-h
+                                        (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r)
+                                        :bevel 2 :sunken-p active-p)
+                (with-canvas-clip (canvas (+ sx 2) sy (- sw-w 4) sw-h)
+                  (canvas-draw-text canvas lbl
+                                  (+ sx (max 4 (truncate (- sw-w (measure-text lbl :font :mono-small)) 2)))
+                                  (+ sy (max 3 (truncate (- sw-h 12) 2)))
+                                  (bevel-ramp-fg r) :font :mono-small))
+                (let ((target-act act))
+                  (funcall *record-box* sx sy sw-w sw-h target-act 'desktop-activity lbl
+                       (lambda (hh e)
+                         (declare (ignore hh e))
+                         (front-panel-close-drawers fp)
+                         (invoke-command 'switch-activity target-act)))))))))
+
+(defun paint-instrument-bay (inst canvas fp x iw main-h th &optional (y 5))
+  (let ((cr (theme-chrome-ramp th)) (engine (widget-engine fp))
+        (screen-x *bar-screen-x*) (screen-y *bar-screen-y*))
+    (if (typep inst 'bar-widget)
+        (let* ((drawer (widget-drawer inst)) (dy (if drawer 14 0))
+               (anchor (+ screen-x x)))
+          (when drawer
+            (canvas-fill-bevel-rect canvas x y iw dy (bevel-ramp-base cr)
+                                    (bevel-ramp-hi cr) (bevel-ramp-lo cr))
+            (canvas-draw-triangle canvas (+ x (floor iw 2)) (+ y 7) 3 :up (bevel-ramp-fg cr))
+            (funcall *record-box* x y iw dy (list :drawer (instrument-name inst)) 'presentation-object
+                 (%instrument-doc inst)
+                 (lambda (hud engine)
+                   (declare (ignore hud engine))
+                   (front-panel-toggle-drawer fp inst anchor))))
+          (paint-bar-widget fp inst :front-panel canvas x (+ y dy) iw (- main-h 10 dy)
+                            screen-x screen-y))
+        (progn
+          (instrument-render inst canvas x y iw (- main-h 10) engine fp th)
+          (let ((cur-inst inst))
+            (funcall *record-box* x y iw (- main-h 10) cur-inst 'presentation-object
+                 (format nil "[INSTRUMENT:~A]" (instrument-name cur-inst))
+                 (lambda (hh e)
+                   (declare (ignore hh))
+                   (front-panel-close-drawers fp)
+                   (instrument-handle-click cur-inst e fp))))))))
+
+(defun paint-front-panel (canvas engine fp screen-x screen-y)
   "Render the centered bottom CDE Front Panel + extensible hardware instruments +
 integrated Genera Mouse-Documentation Strip into CANVAS."
   (let* ((w (canvas-width canvas))
          (h (canvas-height canvas))
          (th (active-theme))
          (cr (theme-chrome-ramp th))
-         (ar (theme-active-ramp th))
          (doc-h 24)
          (main-h (- h doc-h))
-         (all-wins (engine-list-all-active-surfaces engine))
-         (cur-act (engine-active-activity engine))
          (boxes '())
          (x 6))
     (flet ((rec (lx ly bw bh obj ptype lbl fn)
@@ -1183,141 +1400,25 @@ integrated Genera Mouse-Documentation Strip into CANVAS."
       (draw-handle x)
       (incf x 18)
 
-      ;; Workbench and its editor drawer share a single bay.
-      (let* ((dkey :editor) (glyph "λ") (title "Workbench")
-             (cmd-sym 'generix.workbench::toggle-super-workbench)
-             (slot-w 76)
-             (arr-h 14)
-             (open-p (eq (front-panel-open-drawer fp) dkey))
-             (ax (+ screen-x x)))
-        ;; Pop-up drawer trigger arrow (^)
-        (canvas-fill-bevel-rect canvas x 5 slot-w arr-h
-                                (if open-p (bevel-ramp-sel cr) (bevel-ramp-base cr))
-                                (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                                :bevel 1 :sunken-p open-p)
-        (canvas-draw-triangle canvas (+ x (truncate slot-w 2)) (+ 5 (truncate arr-h 2))
-                              3 :up (bevel-ramp-fg cr))
-        (rec x 5 slot-w arr-h (list :drawer dkey) 'presentation-object
-             (format nil "[DRAWER:~A]" dkey)
-             (lambda (hh e)
-               (declare (ignore hh e))
-               (front-panel-toggle-drawer fp dkey ax)))
-        ;; Main launcher tile
-        (let ((ty (+ 5 arr-h 2))
-              (th-h (- main-h arr-h 12)))
-          (canvas-fill-bevel-rect canvas x ty slot-w th-h
-                                  (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                                  :bevel 2)
-          ;; Recessed glyph well
-          (canvas-fill-bevel-rect canvas (+ x 16) (+ ty 5) 40 18
-                                  (theme-well-base th) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                                  :bevel 1 :sunken-p t)
-          (canvas-draw-text canvas glyph (+ x 25) (+ ty 7) (theme-syn-kw th) :font :mono-bold)
-          (canvas-draw-text canvas title (+ x (max 6 (truncate (- slot-w (measure-text title :font :ui-small)) 2)))
-                            (+ ty 27) (bevel-ramp-fg cr) :font :ui-small)
-          (rec x ty slot-w th-h (find-command cmd-sym) 'desktop-command
-               (format nil "[LAUNCH:~A]" title)
-               (lambda (hh e)
-                 (declare (ignore hh e))
-                 (front-panel-close-drawers fp)
-                 (invoke-command cmd-sym nil))))
-        (incf x (+ slot-w 6)))
-
-      ;; Vertical Motif groove
-      (canvas-draw-groove canvas x 6 (- main-h 12) :orientation :vertical
-                          :hi-rgba (bevel-ramp-hi cr) :lo-rgba (bevel-ramp-lo cr))
-      (incf x 8)
-
-      ;; Center 2x2 Physical Activity Rocker Switch Bay
-      (let* ((bay-w 176)
-             (bay-h (- main-h 10))
-             (activities (engine-activities engine))
-             (pages (ceiling (length activities) 4))
-             (page (if (eq cur-act (last-active fp))
-                       (min (activity-page fp) (1- pages))
-                       (floor (position cur-act activities) 4)))
-             (acts (nthcdr (* 4 page) activities))
-             (sw-w (truncate (- bay-w 14 (if (> pages 1) 22 0)) 2))
-             (sw-h (truncate (- bay-h 12) 2)))
-        (canvas-fill-bevel-rect canvas x 5 bay-w bay-h
-                                (bevel-ramp-sel cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                                :bevel 2 :sunken-p t)
-        (setf (activity-page fp) page (last-active fp) cur-act)
-        (when (> pages 1)
-          (let ((px (+ x bay-w -24)))
-            (canvas-fill-bevel-rect canvas px 9 19 (- bay-h 8)
-                                    (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr))
-            (canvas-draw-text canvas ">" (+ px 5) (truncate main-h 2) (bevel-ramp-fg cr))
-            (rec px 9 19 (- bay-h 8) 'activity-pages 'presentation-object "Next activity page"
-                 (lambda (hud engine)
-                   (declare (ignore hud engine))
-                   (setf (activity-page fp) (mod (1+ page) pages)
-                         (front-panel-dirty-p fp) t)))))
-        (loop for act in acts
-              for idx from 0 below 4 do
-                (let* ((col (mod idx 2))
-                       (row (truncate idx 2))
-                       (sx (+ x 5 (* col (+ sw-w 4))))
-                       (sy (+ 9 (* row (+ sw-h 4))))
-                       (active-p (eq act cur-act))
-                       (cnt (count act all-wins :key #'surface-entry-activity))
-                       (lbl (format nil "~S(~D)" act cnt))
-                       (r (if active-p ar cr)))
-                  (canvas-fill-bevel-rect canvas sx sy sw-w sw-h
-                                          (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r)
-                                          :bevel 2 :sunken-p active-p)
-                  (with-canvas-clip (canvas (+ sx 2) sy (- sw-w 4) sw-h)
-                    (canvas-draw-text canvas lbl
-                                    (+ sx (max 4 (truncate (- sw-w (measure-text lbl :font :mono-small)) 2)))
-                                    (+ sy (max 3 (truncate (- sw-h 12) 2)))
-                                    (bevel-ramp-fg r) :font :mono-small))
-                  (let ((target-act act))
-                    (rec sx sy sw-w sw-h target-act 'desktop-activity lbl
-                         (lambda (hh e)
-                           (declare (ignore hh e))
-                           (front-panel-close-drawers fp)
-                           (invoke-command 'switch-activity target-act))))))
-        (incf x (+ bay-w 8)))
-
-      ;; Vertical Motif groove
-      (canvas-draw-groove canvas x 6 (- main-h 12) :orientation :vertical
-                          :hi-rgba (bevel-ramp-hi cr) :lo-rgba (bevel-ramp-lo cr))
-      (incf x 8)
-
-      ;; Right Wing: Extensible Live Lisp-Machine Hardware Instruments!
       (prepare-bar fp engine :front-panel)
-      (let* ((inst-limit (- w 22))
-             (items (list-bar-items :bar :front-panel :enabled-only t))
-             (slack (max 0 (- inst-limit x (loop for i in items sum (+ 6 (instrument-width i))))))
-             (extra (floor slack (max 1 (count-if-not (lambda (i) (typep i 'bar-widget)) items)))))
-        (dolist (inst items)
-          (let ((iw (if (typep inst 'bar-widget) (min (- inst-limit x) (instrument-width inst))
-                        (+ (instrument-width inst) extra))))
-            (when (and (plusp iw) (<= (+ x iw) inst-limit))
-              (if (typep inst 'bar-widget)
-                  (let* ((drawer (widget-drawer inst)) (dy (if drawer 14 0))
-                         (anchor (+ screen-x x)))
-                    (when drawer
-                      (canvas-fill-bevel-rect canvas x 5 iw dy (bevel-ramp-base cr)
-                                              (bevel-ramp-hi cr) (bevel-ramp-lo cr))
-                      (canvas-draw-triangle canvas (+ x (floor iw 2)) 12 3 :up (bevel-ramp-fg cr))
-                      (rec x 5 iw dy (list :drawer (instrument-name inst)) 'presentation-object
-                           (%instrument-doc inst)
-                           (lambda (hud engine)
-                             (declare (ignore hud engine))
-                             (front-panel-toggle-drawer fp inst anchor))))
-                    (paint-bar-widget fp inst :front-panel canvas x (+ 5 dy) iw (- main-h 10 dy)
-                                      screen-x screen-y))
-                  (progn
-                    (instrument-render inst canvas x 5 iw (- main-h 10) engine fp th)
-                    (let ((cur-inst inst))
-                      (rec x 5 iw (- main-h 10) cur-inst 'presentation-object
-                           (format nil "[INSTRUMENT:~A]" (instrument-name cur-inst))
-                           (lambda (hh e)
-                             (declare (ignore hh))
-                             (front-panel-close-drawers fp)
-                             (instrument-handle-click cur-inst e fp))))))
-              (incf x (+ iw 6))))))
+      (let ((*record-box* #'rec) (*bar-screen-x* screen-x) (*bar-screen-y* screen-y))
+        (if *compose-front-widgets*
+            (funcall *compose-front-widgets* canvas x 5 (max 0 (- w x 22)) (- main-h 10) th fp)
+            (progn
+              (paint-workbench-bay canvas fp x 76 main-h th)
+              (incf x 90)
+              (paint-activities-bay canvas fp x 176 main-h th)
+              (incf x 192)
+              (let* ((items (list-bar-items :bar :front-panel :enabled-only t))
+                     (end (- w 22))
+                     (extra (floor (max 0 (- end x (loop for i in items sum (+ 6 (instrument-width i)))))
+                                   (max 1 (count-if-not (lambda (i) (typep i 'bar-widget)) items)))))
+                (dolist (item items)
+                  (let ((iw (if (typep item 'bar-widget) (min (- end x) (instrument-width item))
+                                (+ extra (instrument-width item)))))
+                    (when (and (plusp iw) (<= (+ x iw) end))
+                      (paint-instrument-bay item canvas fp x iw main-h th)
+                      (incf x (+ iw 6)))))))))
 
       ;; Right sculpted handle
       (draw-handle (- w 18))
@@ -1355,6 +1456,15 @@ integrated Genera Mouse-Documentation Strip into CANVAS."
           (front-panel-dirty-p fp) nil)))
 
 ;;; ---------------------------------------------------------------------------
+(defun render-motif-front-panel (canvas engine fp screen-x screen-y)
+  (let ((cache (front-cache fp)) (w (canvas-width canvas)) (h (canvas-height canvas)))
+    (if (and (not (panel-needs-paint-p fp)) (bar-image-valid-p cache engine screen-x screen-y w h))
+        (transfer-bar-image cache canvas 0 0 nil)
+        (progn
+          (paint-front-panel canvas engine fp screen-x screen-y)
+          (setf (front-cache fp) (save-bar-image cache canvas engine screen-x screen-y w h 0 0))))
+    nil))
+
 ;;; 5. Floating Motif Pop-Up Subpanel Drawer Renderer
 ;;; ---------------------------------------------------------------------------
 
