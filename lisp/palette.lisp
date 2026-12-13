@@ -2,6 +2,17 @@
 
 (defvar generix.session:*active-session*)
 
+;; lisp/package.lisp lists the Command Palette and Run Launcher exports. The
+;; names that Meta-Run adds are exported here.
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(meta-run meta-run-app meta-run-query meta-run-results meta-run-selected-index
+            meta-run-category meta-run-set-category meta-run-cycle-category
+            meta-run-parse-query meta-run-refresh-candidates meta-run-execute-selected
+            meta-run-window open-meta-run meta-run-open-with-prefix
+            open-command-palette open-run-launcher
+            *meta-run-categories* *meta-run-result-limit*
+            candidate-badge readline-edit list-home-files refresh-home-files)))
+
 ;;; ---------------------------------------------------------------------------
 ;;; 1. Palette Candidate Model & Fuzzy Matcher
 ;;; ---------------------------------------------------------------------------
@@ -158,6 +169,13 @@
       (sb-ext:run-program "/usr/bin/env" env-args :wait nil :output nil :error nil))
     entry))
 
+(defun %search-ci (needle text &optional (nlen (length needle)) (tlen (length text)))
+  "The position of NEEDLE in TEXT, ignoring case, or NIL. It allocates nothing."
+  (loop for start from 0 to (- tlen nlen)
+        when (loop for i below nlen
+                   always (char-equal (char needle i) (char text (+ start i))))
+          return start))
+
 (defun %fuzzy-score (query text)
   "Return an integer score if QUERY matches TEXT (prefix > substring > subsequence), or NIL."
   (let ((qlen (length query))
@@ -166,22 +184,70 @@
       ((zerop qlen) 100)
       ((> qlen tlen) nil)
       (t
-       (let ((ql (string-downcase query))
-             (tl (string-downcase text)))
+       (let ((pos (%search-ci query text qlen tlen)))
          (cond
-           ((string= ql tl) 1000)
-           ((and (<= qlen tlen) (string= ql (subseq tl 0 qlen))) 800)
-           ((search ql tl) (- 600 (search ql tl)))
+           ((and pos (zerop pos)) (if (= qlen tlen) 1000 800))
+           (pos (- 600 pos))
            (t
             ;; Ordered subsequence match
             (let ((qi 0) (score 200) (last-hit -1))
               (loop for ti from 0 below tlen
                     while (< qi qlen) do
-                      (when (char= (char tl ti) (char ql qi))
+                      (when (char-equal (char text ti) (char query qi))
                         (when (= ti (1+ last-hit)) (incf score 15))
                         (setf last-hit ti)
                         (incf qi)))
               (when (= qi qlen) score)))))))))
+
+;;; One ranking for the Command Palette, the Run Launcher and Meta-Run.
+
+(defun %kind-bonus (kind mode)
+  "Points that rank one kind of candidate above another of equal match quality."
+  (ecase mode
+    (:launcher (case kind ((:app :cmd) 80) (:desk 40) (t 0)))
+    (:blend (case kind
+              (:app 80) (:win 70) (:cmd 60) (:buf 50) (:desk 40)
+              (:nyxt-tab 35) (:nyxt-bookmark 30) (:file 20)
+              ((:doc :proto :setting :keymap) 10) (t 0)))))
+
+(defun %rank-candidates (items term &key kinds bonus limit strict-detail reverse-ties)
+  "Return the ITEMS that match TERM, the best first.
+KINDS, when given, admits only those kinds. A PATH executable is matched on the
+first word of TERM, so that a command line with arguments still finds its program.
+BONUS is NIL, :LAUNCHER or :BLEND (see %KIND-BONUS); with either, a native or
+desktop application whose title holds the whole multiword TERM comes first.
+STRICT-DETAIL admits a detail text only when it holds TERM, not as a scattered
+subsequence. REVERSE-TIES keeps the order in which the Command Palette and the Run
+Launcher have always listed equal scores."
+  (let* ((term (string-trim '(#\Space #\Tab) term))
+         (space (position #\Space term))
+         (program (if space (subseq term 0 space) term))
+         (scored '()))
+    (dolist (item items)
+      (let ((kind (palette-item-kind item)))
+        (when (or (null kinds) (member kind kinds))
+          (let* ((needle (if (eq kind :bin) program term))
+                 (detail (palette-item-detail item))
+                 (s1 (%fuzzy-score needle (palette-item-label item)))
+                 (s2 (cond ((eq kind :bin) nil)
+                           ((not strict-detail) (%fuzzy-score needle detail))
+                           ((zerop (length needle)) 100)
+                           (t (let ((pos (%search-ci needle detail)))
+                                (and pos (- 600 pos))))))
+                 (best (cond ((and s1 s2) (max s1 (truncate s2 2)))
+                             (s1 s1)
+                             (s2 (truncate s2 2)))))
+            (when best
+              (push (cons (cond ((null bonus) best)
+                                ((and space (member kind '(:app :cmd :desk))
+                                      (%search-ci term (palette-item-label item)))
+                                 (+ best 1100))
+                                (t (+ best (%kind-bonus kind bonus))))
+                          item)
+                    scored))))))
+    (unless reverse-ties (setf scored (nreverse scored)))
+    (setf scored (stable-sort scored #'> :key #'car))
+    (mapcar #'cdr (if (and limit (> (length scored) limit)) (subseq scored 0 limit) scored))))
 
 (defun %collect-project-files ()
   "Collect source files under the :generix repository root for instant fuzzy file opening."
@@ -236,30 +302,17 @@
   (declare (ignore app))
   "Command Palette")
 
+(defparameter *palette-prefix-kinds*
+  '((#\> :cmd :app) (#\! :desk) (#\@ :file) (#\# :win :buf :nyxt-tab)
+    (#\% :nyxt-tab :nyxt-bookmark) (#\? :proto :setting :keymap))
+  "The Command Palette's prefix characters and the candidate kinds each admits.")
+
 (defun %refilter-palette (app)
   (let* ((raw (string-trim '(#\Space) (palette-query app)))
-         (prefix (when (> (length raw) 0) (char raw 0)))
-         (filter-kinds (case prefix
-                         (#\> '(:cmd :app))
-                         (#\! '(:desk))
-                         (#\@ '(:file))
-                         (#\# '(:win :buf))
-                         (#\? '(:proto :setting :keymap))
-                         (otherwise nil)))
-         (q (if filter-kinds (string-trim '(#\Space) (subseq raw 1)) raw))
-         (scored '()))
-    (dolist (it (%palette-all-items app))
-      (when (or (null filter-kinds) (member (palette-item-kind it) filter-kinds))
-        (let* ((s1 (%fuzzy-score q (palette-item-label it)))
-               (s2 (%fuzzy-score q (palette-item-detail it)))
-               (best (cond ((and s1 s2) (max s1 (truncate s2 2)))
-                           (s1 s1)
-                           (s2 (truncate s2 2))
-                           (t nil))))
-          (when best
-            (push (cons best it) scored)))))
-    (setf scored (sort scored #'> :key #'car)
-          (palette-results app) (mapcar #'cdr scored)
+         (kinds (and (plusp (length raw)) (cdr (assoc (char raw 0) *palette-prefix-kinds*))))
+         (term (if kinds (subseq raw 1) raw)))
+    (setf (palette-results app) (%rank-candidates (%palette-all-items app) term
+                                                  :kinds kinds :reverse-ties t)
           (palette-selected-index app) 0)))
 
 (defun native-launch-item (descriptor engine &key command-palette-p)
@@ -271,7 +324,8 @@
                                    ("DOCUMENT-EXAMINER" . "LAUNCH-DOCS-WINDOW") ("LISP-EDITOR" . "OPEN-EDITOR")
                                    ("LISP-SHELL" . "OPEN-SHELL") ("PRESENTATION-LISTENER" . "OPEN-LISTENER")
                                    ("OBJECT-INSPECTOR" . "OPEN-INSPECTOR") ("RUN-LAUNCHER" . "OPEN-LAUNCHER")
-                                   ("COMMAND-PALETTE" . "OPEN-PALETTE") ("SWITCHYARD-DESK" . "OPEN-SWITCHYARD"))
+                                   ("COMMAND-PALETTE" . "OPEN-PALETTE") ("SWITCHYARD-DESK" . "OPEN-SWITCHYARD")
+                                   ("META-RUN" . "OPEN-META-RUN"))
                                  :test #'string=))
                      (format nil "OPEN-~A" name)))
          (cmd (find opener (list-commands) :key (lambda (c) (symbol-name (command-name c))) :test #'string=)))
@@ -286,119 +340,187 @@
                         (invoke-command 'focus-window (window-entry win))
                         win))))))
 
+;;; Candidate sources. Each returns new items in the order they are listed.
+
+(defun %command-items ()
+  (loop for cd in (list-commands)
+        collect (let ((cname (command-name cd)))
+                  (make-palette-item
+                   :kind :cmd
+                   :label (string-downcase (symbol-name cname))
+                   :detail (format nil "~@[ (~A)~] ~A"
+                                   (command-keybinding-hint cd)
+                                   (command-documentation cd))
+                   :object cd
+                   :action-fn (lambda () (invoke-command cname nil))))))
+
+(defun %menu-command-items ()
+  "Commands that the Run Launcher lists under the names of a desktop menu."
+  (loop for (label name) in '(("Theme Switcher" "SWITCH-THEME") ("Docs" "LAUNCH-DOCS-WINDOW")
+                              ("Files" "OPEN-FILE-BROWSER") ("Processes" "OPEN-PROCESS-INSPECTOR")
+                              ("Inspection Mode" "TOGGLE-INSPECTION-MODE"))
+        for cmd = (find name (list-commands)
+                        :key (lambda (c) (symbol-name (command-name c))) :test #'string=)
+        when cmd
+          collect (let ((cmd cmd))
+                    (make-palette-item :kind :cmd :label label :detail (command-documentation cmd)
+                                       :object cmd
+                                       :action-fn (lambda () (invoke-command (command-name cmd) nil))))))
+
+(defun %desktop-app-items (disp xdisp)
+  "Installed Linux XDG .desktop applications."
+  (loop for dapp in (list-desktop-apps)
+        collect (let ((da dapp))
+                  (make-palette-item
+                   :kind :desk
+                   :label (desktop-app-name da)
+                   :detail (if (> (length (desktop-app-comment da)) 0)
+                               (desktop-app-comment da)
+                               (desktop-app-exec da))
+                   :object da
+                   :action-fn (lambda () (launch-desktop-app da disp xdisp))))))
+
+(defun %path-items (disp xdisp desktop-items)
+  "Every executable on $PATH that no desktop application already names (dmenu_run parity)."
+  (let ((seen (make-hash-table :test #'equalp)))
+    (dolist (item desktop-items) (setf (gethash (palette-item-label item) seen) t))
+    (loop for bin in (list-path-executables)
+          unless (gethash bin seen)
+            collect (let ((b bin))
+                      (make-palette-item
+                       :kind :bin
+                       :label b
+                       :detail "Executable on $PATH"
+                       :object b
+                       :action-fn (lambda () (%spawn-raw-command b disp xdisp)))))))
+
+(defparameter *chooser-app-ids* '("command-palette" "run-launcher" "meta-run")
+  "The chooser dialogs themselves, which Meta-Run does not list among the windows.")
+
+(defun %window-items (engine &optional (excluded-app-ids '("command-palette")))
+  "Active windows across all Activities."
+  (loop for surf in (engine-list-all-active-surfaces engine)
+        unless (member (surface-entry-app-id surf) excluded-app-ids :test #'string=)
+          collect (let ((s surf))
+                    (make-palette-item
+                     :kind :win
+                     :label (surface-entry-title s)
+                     :detail (format nil "[~S] ~A~A"
+                                     (surface-entry-activity s)
+                                     (surface-entry-kind s)
+                                     (if (surface-entry-floating-p s) " FLOAT" ""))
+                     :object s
+                     :action-fn (lambda ()
+                                  (unless (eq (surface-entry-activity s) (engine-active-activity engine))
+                                    (invoke-command 'switch-activity (surface-entry-activity s)))
+                                  (invoke-command 'focus-window s))))))
+
+(defun %buffer-items (editor-app &optional plain)
+  "Open editor buffers. With PLAIN the label is the bare name and the detail says
+what it names, so that the word \"buffer\" does not match every buffer equally."
+  (when editor-app
+    (loop for buf in (editor-buffers editor-app)
+          collect (let ((b buf))
+                    (make-palette-item
+                     :kind :buf
+                     :label (format nil "~:[buffer ~;~]~A" plain (buffer-name b))
+                     :detail (format nil "~:[~;buffer ~]~A (~S)" plain
+                                     (buffer-package-name b) (buffer-sandbox-mode b))
+                     :object b
+                     :action-fn (lambda ()
+                                  (invoke-command 'open-editor nil)
+                                  (setf (editor-current-buffer editor-app) b)))))))
+
+(defun %nyxt-items ()
+  "Nyxt tabs and bookmarks, from the bridge's cache alone.
+The bridge is asked only while it reports a live connection, and its refresh
+deadline is held in the future for the call, so listing candidates never opens a
+socket, schedules a request or starts a browser. The Browser Desk keeps the cache
+fresh. Returns NIL when generix/nyxt-bridge is not loaded or not connected."
+  (let* ((pkg (find-package :generix.nyxt-bridge))
+         (connected-p (and pkg (find-symbol "NYXT-CONNECTED-P" pkg)))
+         (candidates (and pkg (find-symbol "NYXT-PALETTE-CANDIDATES" pkg)))
+         (deadline (and pkg (find-symbol "*NEXT-PALETTE-REFRESH*" pkg))))
+    (when (and connected-p candidates (fboundp connected-p) (fboundp candidates)
+               deadline (boundp deadline)
+               (ignore-errors (funcall connected-p)))
+      (let ((items (ignore-errors
+                    (progv (list deadline) (list most-positive-fixnum)
+                      (funcall candidates)))))
+        (dolist (item items items)
+          (setf (palette-item-kind item)
+                (if (eq (palette-item-kind item) :bookmark) :nyxt-bookmark :nyxt-tab)))))))
+
+(defun %file-item (label path detail &optional (kind :file))
+  (make-palette-item :kind kind :label label :detail detail :object path
+                     :action-fn (lambda () (invoke-command 'edit-source path))))
+
+(defun %project-file-items (&key (docs t))
+  "Source files of the :generix repository. Without DOCS, docs/ is left to %DOC-ITEMS."
+  (loop for (rel . path) in (%collect-project-files)
+        when (or docs (not (eql 0 (search "docs/" rel))))
+          collect (%file-item rel path "Open in Lisp Editor")))
+
+(defun %doc-items ()
+  "The Markdown documents under docs/ of the :generix repository."
+  (loop for (rel . path) in (%collect-project-files)
+        when (eql 0 (search "docs/" rel))
+          collect (%file-item (pathname-name path) path rel :doc)))
+
+(defun %discovery-items (&optional plain)
+  "Protocols, settings and keymaps. PLAIN is as for %BUFFER-ITEMS."
+  (append
+   (loop for p in (list-protocols)
+         collect (let ((pr p))
+                   (make-palette-item
+                    :kind :proto
+                    :label (format nil "~:[protocol ~;~]~A" plain
+                                   (string-downcase (symbol-name (protocol-name pr))))
+                    :detail (format nil "~:[~;protocol, ~]~D generics" plain
+                                    (length (protocol-operations pr)))
+                    :object pr
+                    :action-fn (lambda () (invoke-command 'inspect-anything pr)))))
+   (loop for s in (list-settings)
+         collect (let ((sd s))
+                   (make-palette-item
+                    :kind :setting
+                    :label (format nil "~:[setting ~;~]~S" plain (setting-name sd))
+                    :detail (format nil "~:[~;setting ~]= ~S" plain (setting-value (setting-name sd)))
+                    :object sd
+                    :action-fn (lambda () (invoke-command 'inspect-anything sd)))))
+   (loop for km in (list-keymaps)
+         collect (let ((k km))
+                   (make-palette-item
+                    :kind :keymap
+                    :label (format nil "~:[keymap ~;~]~S" plain (keymap-name k))
+                    :detail (format nil "~:[~;keymap, ~]~D bindings" plain
+                                    (hash-table-count (keymap-bindings k)))
+                    :object k
+                    :action-fn (lambda () (invoke-command 'inspect-anything k)))))))
+
+(defun %engine-displays (engine)
+  "The Wayland and XWayland display names that launched programs must be given."
+  (values (ignore-errors (backend-display-name (engine-backend engine)))
+          (ignore-errors (backend-xwayland-display (engine-backend engine)))))
+
 (defun palette-refresh-candidates (app engine &optional editor-app)
   "Populate live candidates across commands, apps, windows, buffers, files, and registries."
-  (let ((items '()))
-    ;; 1) Live Commands
-    (dolist (cd (list-commands))
-      (let ((cname (command-name cd)))
-        (push (make-palette-item
-               :kind :cmd
-               :label (string-downcase (symbol-name cname))
-               :detail (format nil "~@[ (~A)~] ~A"
-                               (command-keybinding-hint cd)
-                               (command-documentation cd))
-               :object cd
-               :action-fn (lambda () (invoke-command cname nil)))
-              items)))
-    (dolist (ad (list-applications))
-      (unless (eq (application-name ad) 'command-palette)
-        (push (native-launch-item ad engine :command-palette-p t) items)))
-    ;; 2b) Installed Linux XDG .desktop Applications
-    (let ((disp (ignore-errors (backend-display-name (engine-backend engine))))
-          (xdisp (ignore-errors (backend-xwayland-display (engine-backend engine)))))
-      (dolist (dapp (list-desktop-apps))
-        (let ((da dapp))
-          (push (make-palette-item
-                 :kind :desk
-                 :label (desktop-app-name da)
-                 :detail (if (> (length (desktop-app-comment da)) 0)
-                             (desktop-app-comment da)
-                             (desktop-app-exec da))
-                 :object da
-                 :action-fn (lambda () (launch-desktop-app da disp xdisp)))
-                items))))
-    ;; 3) Active Windows across all Activities
-    (dolist (surf (engine-list-all-active-surfaces engine))
-      (unless (string= (surface-entry-app-id surf) "command-palette")
-        (let ((s surf))
-          (push (make-palette-item
-                 :kind :win
-                 :label (surface-entry-title s)
-                 :detail (format nil "[~S] ~A~A"
-                                 (surface-entry-activity s)
-                                 (surface-entry-kind s)
-                                 (if (surface-entry-floating-p s) " FLOAT" ""))
-                 :object s
-                 :action-fn (lambda ()
-                              (unless (eq (surface-entry-activity s) (engine-active-activity engine))
-                                (invoke-command 'switch-activity (surface-entry-activity s)))
-                              (invoke-command 'focus-window s)))
-                items))))
-    ;; 4) Open Editor Buffers
-    (when editor-app
-      (dolist (buf (editor-buffers editor-app))
-        (let ((b buf))
-          (push (make-palette-item
-                 :kind :buf
-                 :label (format nil "buffer ~A" (buffer-name b))
-                 :detail (format nil "~A (~S)" (buffer-package-name b) (buffer-sandbox-mode b))
-                 :object b
-                 :action-fn (lambda ()
-                              (invoke-command 'open-editor nil)
-                              (setf (editor-current-buffer editor-app) b)))
-                items))))
-    ;; 4b) Live Nyxt Buffers & Bookmarks (when generix/nyxt-bridge is loaded)
-    (let ((pkg (find-package :generix.nyxt-bridge)))
-      (when pkg
-        (let ((fn (find-symbol "NYXT-PALETTE-CANDIDATES" pkg)))
-          (when (and fn (fboundp fn))
-            (dolist (cand (ignore-errors (funcall fn)))
-              (push cand items))))))
-    ;; 5) Project Files
-    (dolist (pair (%collect-project-files))
-      (let ((rel (car pair))
-            (path (cdr pair)))
-        (push (make-palette-item
-               :kind :file
-               :label rel
-               :detail "Open in Lisp Editor"
-               :object path
-               :action-fn (lambda () (invoke-command 'edit-source path)))
-              items)))
-    ;; 6) Protocols, Settings & Keymaps
-    (dolist (p (list-protocols))
-      (let ((pr p))
-        (push (make-palette-item
-               :kind :proto
-               :label (format nil "protocol ~A" (string-downcase (symbol-name (protocol-name pr))))
-               :detail (format nil "~D generics" (length (protocol-operations pr)))
-               :object pr
-               :action-fn (lambda () (invoke-command 'inspect-anything pr)))
-              items)))
-    (dolist (s (list-settings))
-      (let ((sd s))
-        (push (make-palette-item
-               :kind :setting
-               :label (format nil "setting ~S" (setting-name sd))
-               :detail (format nil "= ~S" (setting-value (setting-name sd)))
-               :object sd
-               :action-fn (lambda () (invoke-command 'inspect-anything sd)))
-              items)))
-    (dolist (km (list-keymaps))
-      (let ((k km))
-        (push (make-palette-item
-               :kind :keymap
-               :label (format nil "keymap ~S" (keymap-name k))
-               :detail (format nil "~D bindings" (hash-table-count (keymap-bindings k)))
-               :object k
-               :action-fn (lambda () (invoke-command 'inspect-anything k)))
-              items)))
-    (setf (%palette-all-items app) (nreverse items)
+  (multiple-value-bind (disp xdisp) (%engine-displays engine)
+    (setf (%palette-all-items app)
+          (append (%command-items)
+                  (loop for ad in (list-applications)
+                        unless (eq (application-name ad) 'command-palette)
+                          collect (native-launch-item ad engine :command-palette-p t))
+                  (%desktop-app-items disp xdisp)
+                  (%window-items engine)
+                  (%buffer-items editor-app)
+                  (%nyxt-items)
+                  (%project-file-items)
+                  (%discovery-items))
           (palette-query app) ""
-          (palette-selected-index app) 0)
-    (%refilter-palette app)
-    (length (palette-results app))))
+          (palette-selected-index app) 0))
+  (%refilter-palette app)
+  (length (palette-results app)))
 
 (defun palette-execute-selected (app win eng)
   "Execute the currently highlighted palette candidate and close the floating palette."
@@ -486,78 +608,27 @@
   "Run Launcher (dmenu)")
 
 (defun %refilter-launcher (app)
-  (let* ((q (string-trim '(#\Space #\Tab) (launcher-query app)))
-         (sp (position #\Space q))
-         (prog-q (if sp (subseq q 0 sp) q))
-         (scored '()))
-    (dolist (it (%launcher-all-items app))
-      (let* ((kind (palette-item-kind it)) (native (member kind '(:app :cmd)))
-             (term (if (eq kind :bin) prog-q q))
-             (s1 (%fuzzy-score term (palette-item-label it)))
-             (s2 (when (or native (eq kind :desk)) (%fuzzy-score term (palette-item-detail it))))
-             ;; An actual multiword application name outranks a binary that
-             ;; matched only the first word. Preserve raw commands with arguments.
-             (title-match (and sp (search q (palette-item-label it) :test #'char-equal)))
-             (bonus (cond ((and title-match (or native (eq kind :desk))) 1100)
-                          (native 80) ((eq kind :desk) 40) (t 0)))
-             (best (cond ((and s1 s2) (+ bonus (max s1 (truncate s2 2))))
-                         (s1 (+ bonus s1))
-                         (s2 (+ bonus (truncate s2 2)))
-                         (t nil))))
-        (when best
-          (push (cons best it) scored))))
-    (setf scored (sort scored #'> :key #'car)
-          (launcher-results app) (mapcar #'cdr (subseq scored 0 (min 60 (length scored))))
-          (launcher-selected-index app) 0)))
+  ;; An actual multiword application name outranks a binary that matched only
+  ;; the first word. Raw commands with arguments are preserved.
+  (setf (launcher-results app) (%rank-candidates (%launcher-all-items app) (launcher-query app)
+                                                 :bonus :launcher :limit 60 :reverse-ties t)
+        (launcher-selected-index app) 0))
 
 (defun launcher-refresh-candidates (app engine)
   "Collect native applications, workspace commands, XDG desktop entries and PATH executables."
-  (let ((disp (ignore-errors (backend-display-name (engine-backend engine))))
-        (xdisp (ignore-errors (backend-xwayland-display (engine-backend engine))))
-        (seen-names (make-hash-table :test #'equalp))
-        (items '()))
-    (setf (%launcher-display-name app) (or disp "")
-          (%launcher-xdisplay-name app) (or xdisp ""))
-    (dolist (app (list-applications))
-      (push (native-launch-item app engine) items))
-    (dolist (spec '(("Theme Switcher" "SWITCH-THEME") ("Docs" "LAUNCH-DOCS-WINDOW")
-                    ("Files" "OPEN-FILE-BROWSER") ("Processes" "OPEN-PROCESS-INSPECTOR")
-                    ("Inspection Mode" "TOGGLE-INSPECTION-MODE")))
-      (let ((cmd (find (second spec) (list-commands)
-                       :key (lambda (c) (symbol-name (command-name c))) :test #'string=)))
-        (when cmd
-          (push (make-palette-item :kind :cmd :label (first spec) :detail (command-documentation cmd)
-                                   :object cmd :action-fn (lambda () (invoke-command (command-name cmd) nil)))
-                items))))
-    ;; XDG desktop applications and PATH executables.
-    (dolist (dapp (list-desktop-apps))
-      (let ((da dapp))
-        (setf (gethash (desktop-app-name da) seen-names) t)
-        (push (make-palette-item
-               :kind :desk
-               :label (desktop-app-name da)
-               :detail (if (> (length (desktop-app-comment da)) 0)
-                           (desktop-app-comment da)
-                           (desktop-app-exec da))
-               :object da
-               :action-fn (lambda () (launch-desktop-app da disp xdisp)))
-              items)))
-    ;; 2) All executables on $PATH (dmenu_run parity)
-    (dolist (bin (list-path-executables))
-      (unless (gethash bin seen-names)
-        (let ((b bin))
-          (push (make-palette-item
-                 :kind :bin
-                 :label b
-                 :detail "Executable on $PATH"
-                 :object b
-                 :action-fn (lambda () (%spawn-raw-command b disp xdisp)))
-                items))))
-    (setf (%launcher-all-items app) (nreverse items)
-          (launcher-query app) ""
-          (launcher-selected-index app) 0)
-    (%refilter-launcher app)
-    (length (launcher-results app))))
+  (multiple-value-bind (disp xdisp) (%engine-displays engine)
+    (let ((desktop (%desktop-app-items disp xdisp)))
+      (setf (%launcher-display-name app) (or disp "")
+            (%launcher-xdisplay-name app) (or xdisp "")
+            (%launcher-all-items app)
+            (append (loop for ad in (list-applications) collect (native-launch-item ad engine))
+                    (%menu-command-items)
+                    desktop
+                    (%path-items disp xdisp desktop))
+            (launcher-query app) ""
+            (launcher-selected-index app) 0)))
+  (%refilter-launcher app)
+  (length (launcher-results app)))
 
 (defun launcher-execute-selected (app win eng &key force-raw-p)
   "Launch highlighted app/binary (or raw typed command if FORCE-RAW-P or arguments present)."
@@ -607,13 +678,23 @@
   (values 0 *candidate-height*))
 
 (defun candidate-badge (kind)
+  "The bracketed category badge shown before a candidate of KIND."
   (case kind
-    (:cmd "CMD") (:app "APP") (:desk "DESK") (:win "WIN") (:buf "BUF")
-    (:file "FILE") (:proto "PROTO") (:setting "SET") (:keymap "KEYMAP")
-    (:bin "BIN") (otherwise "ITEM")))
+    ((:app :desk :bin) "[APP]") (:cmd "[CMD]") ((:win :buf) "[WIN]") (:file "[FILE]")
+    ((:nyxt-tab :nyxt-bookmark :bookmark) "[NYXT]") (:setting "[SET]")
+    ((:doc :proto :keymap) "[DOC]") (otherwise "[ITEM]")))
+
+(defun candidate-badge-color (kind theme)
+  "One colour per badge, taken from the theme so that it follows light and dark wells."
+  (case kind
+    ((:app :desk :bin) (theme-syn-str theme)) (:cmd (theme-syn-kw theme))
+    ((:win :buf) (theme-syn-def theme)) (:file (theme-syn-num theme))
+    ((:nyxt-tab :nyxt-bookmark :bookmark) (theme-err-fg theme)) (:setting (theme-well-fg theme))
+    (otherwise (theme-muted-fg theme))))
 
 (defmethod ui-render ((row candidate-row) canvas theme root)
   (let* ((item (ui-object row)) (x (ui-draw-x row root)) (y (ui-draw-y row root))
+         (kind (palette-item-kind item))
          (selected (= (row-index row) (chooser-index (row-app row))))
          (active (or selected (eq row (ui-hovered-node root))))
          (ramp (if active (theme-active-ramp theme) (theme-chrome-ramp theme)))
@@ -621,10 +702,10 @@
          (detail-x (+ x (max 150 (floor (ui-w row) 2)))))
     (canvas-fill-rect canvas x y (ui-w row) (ui-h row)
                       (if active (bevel-ramp-base ramp) (theme-well-base theme)))
-    (canvas-draw-text canvas (candidate-badge (palette-item-kind item)) (+ x 8) (+ y 6)
-                      (if active fg (theme-syn-kw theme)) :font :mono-small)
-    (with-canvas-clip (canvas (+ x 62) y (max 0 (- detail-x x 68)) (ui-h row))
-      (canvas-draw-text canvas (palette-item-label item) (+ x 62) (+ y 4) fg :font :ui))
+    (canvas-draw-text canvas (candidate-badge kind) (+ x 6) (+ y 6)
+                      (if active fg (candidate-badge-color kind theme)) :font :mono-small)
+    (with-canvas-clip (canvas (+ x 64) y (max 0 (- detail-x x 70)) (ui-h row))
+      (canvas-draw-text canvas (palette-item-label item) (+ x 64) (+ y 4) fg :font :ui))
     (canvas-draw-text canvas (palette-item-detail item) detail-x (+ y 5)
                       (if active fg (theme-muted-fg theme)) :font :ui-small)))
 
@@ -655,9 +736,28 @@
                collect (make-instance 'candidate-row :app app :index index
                                       :object item :ptype 'presentation-object
                                       :label (palette-item-label item) :action #'activate-candidate))
-         (list (make-instance 'empty-results-label :text (if (typep app 'run-launcher-app)
-                                                  "Enter runs the typed command"
-                                                  "No matching candidates")))))))
+         (list (make-instance 'empty-results-label :text (chooser-empty-text app)))))))
+
+(defgeneric chooser-prompt (app)
+  (:documentation "The label before the query field.")
+  (:method ((app candidate-chooser)) "Search")
+  (:method ((app run-launcher-app)) "Run"))
+
+(defgeneric chooser-hint (app)
+  (:documentation "The line of key and prefix hints below the candidates.")
+  (:method ((app candidate-chooser))
+    "> Commands     ! Apps     @ Files     # Windows & buffers     % Nyxt     ? Discover")
+  (:method ((app run-launcher-app))
+    "Tab / arrows   Select     Enter   Launch     Shift+Enter   Run exact     Esc   Close"))
+
+(defgeneric chooser-empty-text (app)
+  (:documentation "What the candidate list says when nothing matches.")
+  (:method ((app candidate-chooser)) "No matching candidates")
+  (:method ((app run-launcher-app)) "Enter runs the typed command"))
+
+(defgeneric chooser-header-nodes (app)
+  (:documentation "Widgets placed above the query row.")
+  (:method ((app candidate-chooser)) nil))
 
 (defmethod (setf palette-results) :after (items (app command-palette-app))
   (refresh-candidate-rows app))
@@ -694,19 +794,17 @@
   (%refilter-launcher app))
 
 (defun initialize-chooser-view (app)
-  (let* ((launcher (typep app 'run-launcher-app))
-         (field (chooser-field app))
+  (let* ((field (chooser-field app))
          (view (make-instance 'candidate-viewport :weight 1 :children (list (chooser-rows app)))))
     (setf (chooser-view app) view)
     (ui-attach (ui-app-root app)
       (make-instance 'ui-vstack :padding 8 :gap 5 :children
-        (list (make-instance 'ui-hstack :padding 0 :children
-                (list (make-instance 'ui-label :text (if launcher "Run" "Search"))
-                      field (chooser-count-label app)))
-              view
-              (make-instance 'ui-label :text
-                (if launcher "Tab / arrows   Select     Enter   Launch     Shift+Enter   Run exact     Esc   Close"
-                    "> Commands     ! Apps     @ Files     # Windows & buffers     ? Discover")))))
+        (append (chooser-header-nodes app)
+                (list (make-instance 'ui-hstack :padding 0 :children
+                        (list (make-instance 'ui-label :text (chooser-prompt app))
+                              field (chooser-count-label app)))
+                      view
+                      (make-instance 'ui-label :text (chooser-hint app))))))
     (sync-query-field app (chooser-query app))
     (refresh-candidate-rows app)
     (reveal-selection app (chooser-index app))
@@ -760,3 +858,475 @@
     (:title "Run Launcher (dmenu)" :default-activity :dev)
   "Launch native apps, workspace commands, installed desktop entries and PATH executables."
   (make-instance 'run-launcher-app))
+
+;;; ---------------------------------------------------------------------------
+;;; 4. Meta-Run: one dialog for applications, commands, windows, files, Nyxt
+;;;    and documentation (see docs/UI_GLOSSARY.md)
+;;; ---------------------------------------------------------------------------
+
+(defparameter *meta-run-categories*
+  '((:all   "All"   nil nil)
+    (:apps  "Apps"  #\! (:app :desk :bin))
+    (:cmds  "Cmds"  #\> (:cmd))
+    (:wins  "Wins"  #\# (:win :buf))
+    (:files "Files" #\@ (:file))
+    (:nyxt  "Nyxt"  #\% (:nyxt-tab :nyxt-bookmark))
+    (:docs  "Docs"  #\? (:doc :proto :setting :keymap)))
+  "Meta-Run's filters in chip order: key, chip label, prefix character and the
+candidate kinds it admits. :ALL has no prefix and admits every kind.")
+
+(defparameter *meta-run-result-limit* 80
+  "The most candidates Meta-Run lists for one query.")
+
+(defun meta-run-parse-query (query)
+  "Return the category that QUERY's prefix character names, and the search term.
+A query without a prefix searches every category."
+  (let* ((raw (string-left-trim '(#\Space #\Tab) query))
+         (entry (and (plusp (length raw))
+                     (find (char raw 0) *meta-run-categories* :key #'third))))
+    (values (if entry (first entry) :all)
+            (string-trim '(#\Space #\Tab) (if entry (subseq raw 1) raw)))))
+
+;;; Home files. A bounded scan of the home directory and the directories directly
+;;; in it, kept until REFRESH-HOME-FILES is called again.
+
+(defvar *home-file-cache* nil)
+(defvar *home-file-scanned-p* nil)
+(defparameter *home-file-limit* 600 "The most home files Meta-Run offers.")
+(defparameter *home-file-types*
+  '("lisp" "asd" "sexp" "el" "scm" "md" "txt" "org" "log" "csv" "json" "toml" "yaml" "yml"
+    "xml" "html" "css" "js" "ts" "py" "rs" "c" "h" "cpp" "hpp" "sh" "fish" "zsh" "lua"
+    "nix" "mk" "conf" "cfg" "ini")
+  "File types that open as text. A file without a type, such as a Makefile, also counts.")
+
+(defun refresh-home-files ()
+  "List text files in the home directory and in each directory directly inside it.
+Hidden names are skipped. Returns a list of (label . pathname), the label
+starting with ~/."
+  (let* ((home (user-homedir-pathname)) (prefix (namestring home)) (files '()) (count 0))
+    (labels ((hidden-p (name) (or (not (stringp name)) (zerop (length name)) (char= #\. (char name 0))))
+             (text-p (path)
+               (let ((type (pathname-type path)))
+                 (or (null type) (member type *home-file-types* :test #'string-equal))))
+             (label (path)
+               (let ((full (namestring path)))
+                 (if (eql 0 (search prefix full))
+                     (concatenate 'string "~/" (subseq full (length prefix)))
+                     full)))
+             (scan (directory quota)
+               (loop for path in (sort (copy-list (ignore-errors (uiop:directory-files directory)))
+                                       #'string< :key #'namestring)
+                     while (and (plusp quota) (< count *home-file-limit*))
+                     do (when (and (not (hidden-p (file-namestring path))) (text-p path))
+                          (push (cons (label path) path) files)
+                          (incf count)
+                          (decf quota)))))
+      (scan home 200)
+      (dolist (directory (sort (copy-list (ignore-errors (uiop:subdirectories home)))
+                               #'string< :key #'namestring))
+        (unless (hidden-p (car (last (pathname-directory directory))))
+          (scan directory 60))))
+    (setf *home-file-cache* (nreverse files)
+          *home-file-scanned-p* t)
+    *home-file-cache*))
+
+(defun list-home-files ()
+  (unless *home-file-scanned-p*
+    (refresh-home-files))
+  *home-file-cache*)
+
+(defun %home-file-items ()
+  (loop for (label . path) in (list-home-files)
+        collect (%file-item label path "Home file")))
+
+;;; libreadline editing. READLINE-EDIT is a pure function of the line; the field
+;;; below applies it to the query.
+
+(defun %word-start (text pos)
+  "Where the word before POS begins. A word is a run of letters and digits."
+  (let ((i pos))
+    (loop while (and (plusp i) (not (alphanumericp (char text (1- i))))) do (decf i))
+    (loop while (and (plusp i) (alphanumericp (char text (1- i)))) do (decf i))
+    i))
+
+(defun %word-end (text pos)
+  "Where the word at or after POS ends."
+  (let ((i pos) (len (length text)))
+    (loop while (and (< i len) (not (alphanumericp (char text i)))) do (incf i))
+    (loop while (and (< i len) (alphanumericp (char text i))) do (incf i))
+    i))
+
+(defun %blank-word-start (text pos)
+  "Where the blank-delimited word before POS begins (unix-word-rubout)."
+  (let ((i pos))
+    (loop while (and (plusp i) (char= #\Space (char text (1- i)))) do (decf i))
+    (loop while (and (plusp i) (char/= #\Space (char text (1- i)))) do (decf i))
+    i))
+
+(defun readline-edit (text cursor keysym mods &optional (kill ""))
+  "Apply one libreadline chord to the line TEXT with its CURSOR.
+Returns the new text, the new cursor and the kill buffer, or NIL when the key is
+not such a chord. TEXT itself is returned when the line does not change.
+
+  Ctrl+A, Ctrl+E                       start and end of line
+  Ctrl+B, Ctrl+F                       back and forward one character
+  Ctrl+Left, Ctrl+Right, Alt+B, Alt+F  back and forward one word
+  Ctrl+W                               kill back to the previous blank
+  Alt+Backspace, Ctrl+Backspace        kill the word before the cursor
+  Alt+D, Ctrl+Delete                   kill the word after the cursor
+  Ctrl+U, Ctrl+K                       kill to the start, to the end of line
+  Ctrl+D, Ctrl+H                       delete the character at, before the cursor
+  Ctrl+Y                               yank the last kill"
+  (let* ((len (length text))
+         (cursor (max 0 (min len cursor)))
+         (chord (logand mods #x4c)))
+    (flet ((move (to) (values text (max 0 (min len to)) kill))
+           (cut (from to &optional (save t))
+             (if (>= from to)
+                 (values text cursor kill)
+                 (values (concatenate 'string (subseq text 0 from) (subseq text to))
+                         from
+                         (if save (subseq text from to) kill)))))
+      (cond
+        ((= chord #x04)
+         (case keysym
+           (#x61 (move 0))
+           (#x65 (move len))
+           (#x62 (move (1- cursor)))
+           (#x66 (move (1+ cursor)))
+           (#xff51 (move (%word-start text cursor)))
+           (#xff53 (move (%word-end text cursor)))
+           (#x77 (cut (%blank-word-start text cursor) cursor))
+           (#xff08 (cut (%word-start text cursor) cursor))
+           (#xffff (cut cursor (%word-end text cursor)))
+           (#x75 (cut 0 cursor))
+           (#x6b (cut cursor len))
+           (#x64 (cut cursor (min len (1+ cursor)) nil))
+           (#x68 (cut (max 0 (1- cursor)) cursor nil))
+           (#x79 (if (zerop (length kill))
+                     (values text cursor kill)
+                     (values (concatenate 'string (subseq text 0 cursor) kill (subseq text cursor))
+                             (+ cursor (length kill))
+                             kill)))
+           (t nil)))
+        ((= chord #x08)
+         (case keysym
+           (#x62 (move (%word-start text cursor)))
+           (#x66 (move (%word-end text cursor)))
+           (#xff08 (cut (%word-start text cursor) cursor))
+           (#x64 (cut cursor (%word-end text cursor)))
+           (t nil)))
+        (t nil)))))
+
+(defclass meta-run-field (ui-text-input)
+  ((kill :initform "" :accessor field-kill))
+  (:documentation "The Meta-Run query: a text input with libreadline chords and a solid cursor."))
+
+(defmethod ui-handle-key ((field meta-run-field) kc ks mods state)
+  (multiple-value-bind (text cursor kill)
+      (and (= state 1)
+           (readline-edit (ui-value field) (generix.ui::text-cursor field) ks mods (field-kill field)))
+    (cond ((null text) (call-next-method))
+          (t (setf (field-kill field) kill)
+             (unless (eq text (ui-value field)) (setf (ui-value field) text))
+             (generix.ui::text-move field cursor nil)
+             t))))
+
+(defmethod ui-repeatable-key-p ((field meta-run-field) ks mods)
+  (or (call-next-method)
+      (let ((chord (logand mods #x4c)))
+        (or (and (= chord #x04) (member ks '(#xff51 #xff53 #xff08 #xffff #x62 #x66 #x64 #x68 #x77)))
+            (and (= chord #x08) (member ks '(#x62 #x66 #x64 #xff08)))))))
+
+(defmethod ui-render :after ((field meta-run-field) canvas theme root)
+  ;; The dialog sends its keys to this field whichever widget has the focus, so
+  ;; the cursor is always drawn, two pixels wide.
+  (let ((x (ui-draw-x field root)) (y (ui-draw-y field root))
+        (px (generix.ui::text-position-x field (generix.ui::text-cursor field))))
+    (with-canvas-clip (canvas (+ x 4) y (max 0 (- (ui-w field) 6)) (ui-h field))
+      (canvas-fill-rect canvas (+ x 4 (- px (generix.ui::text-pan field))) (+ y 3) 2 17
+                        (theme-well-fg theme)))))
+
+;;; The dialog
+
+(defclass meta-run-app (candidate-chooser)
+  ((field          :initform (make-instance 'meta-run-field :weight 1))
+   (query          :initform ""  :accessor meta-run-query :reader chooser-query)
+   (all-items      :initform nil :accessor %meta-run-all-items)
+   (results        :initform nil :accessor meta-run-results :reader chooser-results)
+   (selected-index :initform 0   :accessor meta-run-selected-index :reader chooser-index)
+   (category       :initform :all :reader meta-run-category)
+   (chips          :initform nil :accessor %meta-run-chips)
+   (display-name   :initform ""  :accessor %meta-run-display-name)
+   (xdisplay-name  :initform ""  :accessor %meta-run-xdisplay-name))
+  (:documentation "Meta-Run: the unified fuzzy dialog for applications and PATH
+executables, commands, open windows and buffers, files, Nyxt tabs and bookmarks,
+and Lisp documentation. The query's prefix character selects the category; the
+chips above the query show it and change it."))
+
+(defmethod app-title ((app meta-run-app))
+  (declare (ignore app))
+  "Meta-Run")
+
+(defmethod chooser-prompt ((app meta-run-app)) "Run")
+(defmethod chooser-hint ((app meta-run-app))
+  "! Apps   > Cmds   # Wins   @ Files   % Nyxt   ? Docs      Tab  Filter    Enter  Run    Shift+Enter  Run as typed    Esc  Close")
+(defmethod chooser-empty-text ((app meta-run-app))
+  (if (member (meta-run-category app) '(:all :apps))
+      "Enter runs the typed command"
+      "No matching candidates"))
+
+(defun %refilter-meta-run (app)
+  (multiple-value-bind (category term) (meta-run-parse-query (meta-run-query app))
+    (unless (eq category (meta-run-category app))
+      (setf (slot-value app 'category) category)
+      (mapc #'ui-invalidate (%meta-run-chips app)))
+    (setf (meta-run-results app)
+          (%rank-candidates (%meta-run-all-items app) term
+                            :kinds (fourth (assoc category *meta-run-categories*))
+                            :bonus :blend :strict-detail t :limit *meta-run-result-limit*)
+          (meta-run-selected-index app) 0)))
+
+(defmethod select-candidate ((app meta-run-app) index)
+  (setf (meta-run-selected-index app) index))
+(defmethod (setf meta-run-results) :after (items (app meta-run-app))
+  (refresh-candidate-rows app))
+(defmethod (setf meta-run-selected-index) :after (index (app meta-run-app))
+  (reveal-selection app index))
+(defmethod (setf meta-run-query) :after (text (app meta-run-app))
+  (sync-query-field app text))
+(defmethod edit-query ((app meta-run-app) text)
+  (setf (meta-run-query app) text)
+  (%refilter-meta-run app))
+
+(defun meta-run-set-category (app category)
+  "Show only CATEGORY, a key of *META-RUN-CATEGORIES*, keeping the search term.
+The category lives in the query's prefix character, so this rewrites the query."
+  (let ((entry (or (assoc category *meta-run-categories*)
+                   (error "Unknown Meta-Run category ~S" category)))
+        (term (nth-value 1 (meta-run-parse-query (meta-run-query app)))))
+    (edit-query app (if (third entry) (concatenate 'string (string (third entry)) term) term))
+    category))
+
+(defun meta-run-cycle-category (app &optional backwards)
+  "Move to the next category chip, or the previous one, wrapping around."
+  (let* ((keys (mapcar #'first *meta-run-categories*))
+         (index (or (position (meta-run-category app) keys) 0)))
+    (meta-run-set-category app (nth (mod (+ index (if backwards -1 1)) (length keys)) keys))))
+
+(defclass meta-run-chip (ui-button)
+  ((app :initarg :app :reader chip-app)
+   (category :initarg :category :reader chip-category))
+  (:default-initargs :focusable-p nil)
+  (:documentation "One category filter chip in the Meta-Run header."))
+
+(defmethod ui-render ((chip meta-run-chip) canvas theme root)
+  (let* ((x (ui-draw-x chip root)) (y (ui-draw-y chip root))
+         (category (chip-category chip))
+         (selected (eq category (meta-run-category (chip-app chip)))))
+    (generix.ui::paint-control canvas theme x y (ui-w chip) (ui-h chip) (ui-label-text chip)
+                               (or selected (eq chip (ui-hovered-node root)))
+                               :down (or selected (generix.ui::pressed-p chip)))
+    ;; The stripe repeats the colour of the category's candidate badge.
+    (unless (eq category :all)
+      (canvas-fill-rect canvas (+ x 4) (+ y (ui-h chip) -5) (max 0 (- (ui-w chip) 8)) 2
+                        (candidate-badge-color
+                         (first (fourth (assoc category *meta-run-categories*))) theme)))))
+
+(defun %chip-activated (chip)
+  ;; Clicking the chip of the current category returns to All.
+  (let ((app (chip-app chip)))
+    (meta-run-set-category app (if (eq (chip-category chip) (meta-run-category app))
+                                   :all
+                                   (chip-category chip)))
+    (ui-focus (ui-app-root app) (chooser-field app))))
+
+(defmethod chooser-header-nodes ((app meta-run-app))
+  (let ((chips (loop for (category label) in *meta-run-categories*
+                     collect (make-instance 'meta-run-chip :app app :category category
+                                                           :label label :action #'%chip-activated))))
+    (setf (%meta-run-chips app) chips)
+    (list (make-instance 'ui-hstack :padding 0 :gap 3 :children chips))))
+
+(defun meta-run-refresh-candidates (app engine &key editor-app (query ""))
+  "Collect Meta-Run's candidates from every source and show the matches for QUERY.
+Nyxt candidates come from the bridge's cache alone; see %NYXT-ITEMS."
+  (multiple-value-bind (disp xdisp) (%engine-displays engine)
+    (let ((desktop (%desktop-app-items disp xdisp)))
+      (setf (chooser-engine app) engine
+            (%meta-run-display-name app) (or disp "")
+            (%meta-run-xdisplay-name app) (or xdisp "")
+            (%meta-run-all-items app)
+            (append (loop for ad in (list-applications)
+                          unless (member (application-name ad) '(meta-run command-palette run-launcher))
+                            collect (native-launch-item ad engine))
+                    (%menu-command-items)
+                    (%window-items engine *chooser-app-ids*)
+                    (%buffer-items editor-app t)
+                    (%command-items)
+                    desktop
+                    (%nyxt-items)
+                    (%project-file-items :docs nil)
+                    (%home-file-items)
+                    (%doc-items)
+                    (%discovery-items t)
+                    (%path-items disp xdisp desktop)))))
+  (edit-query app query)
+  (length (meta-run-results app)))
+
+(defun meta-run-execute-selected (app win eng &key force-raw-p)
+  "Run the highlighted candidate and close the dialog. In All and Apps, a query
+with arguments that matched only a program name, a query nothing matches, or
+FORCE-RAW-P runs the typed text as a shell command. Returns the candidate, the
+command line, or NIL when there was nothing to run and the dialog stays open."
+  (multiple-value-bind (category term) (meta-run-parse-query (meta-run-query app))
+    (let* ((runnable (member category '(:all :apps)))
+           (results (meta-run-results app))
+           (index (meta-run-selected-index app))
+           (item (and results (< index (length results)) (nth index results)))
+           (kind (and item (palette-item-kind item)))
+           (chosen (and item
+                        (not (and force-raw-p runnable))
+                        (or (null (position #\Space term))
+                            (not (member kind '(:app :cmd :desk :bin)))
+                            (and (not (eq kind :bin))
+                                 (%search-ci term (palette-item-label item))))
+                        item))
+           (raw (and (not chosen) runnable (plusp (length term)) term)))
+      (when (or chosen raw)
+        (backend-set-input-grab (engine-backend eng) +hal-grab-none+)
+        ;; Close first so that focus and layout changes apply cleanly to the target.
+        (invoke-command 'close-window (window-entry win))
+        (cond (chosen
+               (when (functionp (palette-item-action-fn chosen))
+                 (funcall (palette-item-action-fn chosen)))
+               chosen)
+              (t (%spawn-raw-command raw (%meta-run-display-name app) (%meta-run-xdisplay-name app))
+                 raw))))))
+
+(defmethod execute-candidate ((app meta-run-app) win engine raw-p)
+  (meta-run-execute-selected app win engine :force-raw-p raw-p))
+
+(defmethod app-handle-key ((app meta-run-app) win eng kc ks mods state)
+  (when (= state +hal-key-pressed+)
+    (setf (chooser-engine app) eng)
+    (let* ((chord (logand mods #x4c)) (plain (zerop chord)) (ctrl (= chord #x04))
+           (shift (logbitp 0 mods))
+           (count (length (meta-run-results app)))
+           (index (meta-run-selected-index app)))
+      (flet ((select (to wrap)
+               (when (plusp count)
+                 (select-candidate app (if wrap (mod to count) (max 0 (min (1- count) to)))))
+               t))
+        (cond ((= ks #xff1b)
+               (backend-set-input-grab (engine-backend eng) +hal-grab-none+)
+               (invoke-command 'close-window (window-entry win))
+               t)
+              ((or (and plain (member ks '(#xff0d #xff8d))) (and ctrl (member ks '(#x6a #x6d))))
+               (execute-candidate app win eng shift)
+               t)
+              ;; Tab and Shift+Tab walk the category chips.
+              ((and plain (member ks '(#xff09 #xfe20)))
+               (meta-run-cycle-category app (or shift (= ks #xfe20)))
+               t)
+              ((or (and plain (= ks #xff54)) (and ctrl (= ks #x6e))) (select (1+ index) t))
+              ((or (and plain (= ks #xff52)) (and ctrl (= ks #x70))) (select (1- index) t))
+              ((and plain (= ks #xff56)) (select (+ index 8) nil))
+              ((and plain (= ks #xff55)) (select (- index 8) nil))
+              (t
+               (let* ((field (chooser-field app)) (old (ui-value field))
+                      (generix.ui::*input-engine* eng)
+                      (handled (ui-handle-key field kc ks mods state)))
+                 (when handled
+                   (ui-focus (ui-app-root app) field)
+                   (unless (eq old (ui-value field)) (edit-query app (ui-value field))))
+                 handled)))))))
+
+(define-application meta-run
+    (:title "Meta-Run" :default-activity :dev)
+  "Unified fuzzy dialog: applications, PATH executables, commands, windows, buffers, files, Nyxt and docs."
+  (make-instance 'meta-run-app))
+
+;;; Opening Meta-Run
+
+(defvar *meta-run-window* nil)
+
+(defun meta-run-window ()
+  "The open Meta-Run window, or NIL."
+  (and (native-window-live-p *meta-run-window*) *meta-run-window*))
+
+(defun %prefix-query (prefix)
+  (typecase prefix
+    (character (string prefix))
+    (string prefix)
+    (t "")))
+
+(defun meta-run-open-with-prefix (&optional (prefix "") (session generix.session:*active-session*))
+  "Open Meta-Run with PREFIX as its query: \"\" for every category, or a prefix
+character such as \"!\" or #\\> with any search term after it. An open Meta-Run
+is given the new query instead. Returns the window, or NIL outside a workspace
+session."
+  (when (and session (eq (generix.session:session-workspace-mode session) :workspace))
+    (let ((eng (generix.session:session-engine session))
+          (query (%prefix-query prefix))
+          (win (meta-run-window)))
+      ;; Modal choosers never stack on each other.
+      (dolist (other (list (generix.session:session-palette-win session)
+                           (generix.session:session-launcher-win session)))
+        (when (native-window-live-p other)
+          (invoke-command 'close-window (window-entry other))))
+      (cond
+        (win (edit-query (native-window-app win) query))
+        (t
+         (setf win (let ((*window-mapped-hook* nil)) (launch-application 'meta-run eng))
+               *meta-run-window* win)
+         (push win (generix.session:session-native-windows session))
+         (let* ((entry (window-entry win))
+                (out (engine-find-output eng (surface-entry-output-id entry)))
+                (out-w (if out (output-entry-width out) (engine-output-width eng)))
+                (out-h (if out (output-entry-height out) (engine-output-height eng)))
+                (fw (min 820 (max 520 (truncate (* out-w 56) 100))))
+                (fh (min 460 (max 300 (truncate (* out-h 58) 100))))
+                (fx (max 16 (truncate (- out-w fw) 2)))
+                (fy (max 44 (truncate (- out-h fh) 5)))
+                (editor (generix.session:session-editor-win session)))
+           (engine-set-floating eng (surface-entry-id entry) t
+                                :x (+ fx (if out (output-entry-x out) 0))
+                                :y (+ fy (if out (output-entry-y out) 0)) :width fw :height fh)
+           ;; Modal placement is a launch default. Apply map policy once, after it.
+           (when *window-mapped-hook* (funcall *window-mapped-hook* eng entry))
+           (unless (eq (surface-entry-activity entry) (engine-active-activity eng))
+             (engine-set-activity eng (surface-entry-activity entry)))
+           (meta-run-refresh-candidates (native-window-app win) eng
+                                        :editor-app (and (native-window-live-p editor)
+                                                         (native-window-app editor))
+                                        :query query))))
+      (invoke-command 'focus-window (window-entry win))
+      win)))
+
+(define-command open-meta-run ((prefix presentation-object))
+    (:keybinding "Super-Space")
+  "Open or dismiss Meta-Run, the unified launcher for applications, commands, windows, files, Nyxt and docs. A prefix such as \"!\" or \">\" opens it on that category."
+  (let ((win (meta-run-window))
+        (query (%prefix-query prefix)))
+    (cond ((and win (or (zerop (length query))
+                        (eq (meta-run-parse-query query)
+                            (meta-run-category (native-window-app win)))))
+           ;; Asked again without a prefix, or for the category already showing: dismiss.
+           (when generix.session:*active-session*
+             (backend-set-input-grab
+              (engine-backend (generix.session:session-engine generix.session:*active-session*))
+              +hal-grab-none+))
+           (invoke-command 'close-window (window-entry win))
+           nil)
+          (t (meta-run-open-with-prefix query)))))
+
+;;; The older names, for callers that open one of the two former dialogs.
+
+(defun open-command-palette ()
+  "Open or dismiss the Command Palette (the OPEN-PALETTE command)."
+  (invoke-command 'open-palette nil))
+
+(defun open-run-launcher ()
+  "Open or dismiss the Run Launcher (the OPEN-LAUNCHER command)."
+  (invoke-command 'open-launcher nil))
