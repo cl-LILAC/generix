@@ -23,8 +23,10 @@
 // frames: it never changes a terminal's size. The requests that do change
 // daemon state are only ever sent by an explicit gx_side2_* call made for a
 // user action: PromptAnswer, BufferResolveHunk, TerminalPaste, BufferOpen,
-// TerminalKeyEvent, TerminalInputBytes and TerminalResize. It never publishes
-// EditorContext.
+// TerminalKeyEvent, TerminalInputBytes and TerminalResize, and the workspace
+// edits SpaceCreate, SpaceUpdate, SpaceSelect, TabCreate, TabUpdate, TabClose,
+// TabSelect and TerminalCreate (see "Spaces, tabs and split layouts"). It
+// never publishes EditorContext.
 //
 // Event records are little-endian and independent of side2's wire layout:
 //   u32 kind, u32 flags, u64 request_id, body...
@@ -60,7 +62,7 @@
 namespace {
 using namespace side2;
 
-constexpr uint32_t abi_version = 3;
+constexpr uint32_t abi_version = 4;
 // The protocol revision this shim speaks: Hello announces it. side2d answers
 // with its own revision, which may be newer: revisions only append messages
 // and a daemon keeps serving older clients, so anything at or above ours is
@@ -111,6 +113,9 @@ enum EventKind : uint32_t {
   EvProposals = 17,
   EvDiagnostics = 18,
   EvAnnotations = 19,
+  // The reply that names what a request made or changed: u32 what (1 Space,
+  // 2 Tab, 3 terminal), u64 id.
+  EvObject = 20,
 };
 enum ConnState : uint32_t {
   Disconnected = 0,
@@ -436,6 +441,25 @@ std::optional<Ev> translate(const Packet &p, std::map<uint64_t, bool> &dirty,
           return e;
         } else if constexpr (std::is_same_v<T, Ack>) {
           return Ev(EvAck, 0, req);
+        } else if constexpr (std::is_same_v<T, SpaceState> ||
+                             std::is_same_v<T, TabState> ||
+                             std::is_same_v<T, TerminalCreated>) {
+          // Replies to SpaceCreate/SpaceUpdate/TabSelect, TabCreate/TabUpdate
+          // and TerminalCreate. The workspace itself follows as a push.
+          if (!req)
+            return std::nullopt;
+          Ev e(EvObject, 0, req);
+          if constexpr (std::is_same_v<T, SpaceState>) {
+            e.u32(1);
+            e.u64(m.space_id.value);
+          } else if constexpr (std::is_same_v<T, TabState>) {
+            e.u32(2);
+            e.u64(m.tab_id.value);
+          } else {
+            e.u32(3);
+            e.u64(m.session_id.value);
+          }
+          return e;
         } else {
           if (!req)
             return std::nullopt;
@@ -1109,6 +1133,13 @@ struct Client {
   std::mutex term_mu;
   std::map<uint64_t, std::shared_ptr<Term>> terms;
 
+  // The daemon's last workspace, whole. A layout edit is built from it so
+  // the fields the consumer never sees (keep specs, labels, metadata) go back
+  // to side2d exactly as they came.
+  std::mutex ws_mu;
+  WorkspaceState ws;
+  bool ws_known{};
+
   // Per-client wake callback; the process-wide one applies when unset.
   bool wake_set{};
   gx_wake_fn wake_cb{};
@@ -1292,6 +1323,10 @@ struct Client {
     sync_waiting = 0;
     dirty.clear();
     highlight_due.clear();
+    {
+      std::lock_guard lock(ws_mu);
+      ws_known = false;
+    }
     // The grids keep their last picture, marked as such, until a reconnect
     // delivers a fresh one.
     for (auto &t : all_terms()) {
@@ -1434,6 +1469,15 @@ void handle(Client &c, const Packet &p) {
       c.attach(*t);
     return;
   }
+  if (auto *w = std::get_if<WorkspaceState>(&p.message)) {
+    std::lock_guard lock(c.ws_mu);
+    c.ws = *w;
+    c.ws_known = true;
+  } else if (auto *u = std::get_if<WorkspaceStateUpdated>(&p.message)) {
+    std::lock_guard lock(c.ws_mu);
+    c.ws = u->state;
+    c.ws_known = true;
+  }
   if (req & internal_bit) {
     uint64_t id = req & ~internal_bit;
     if (uint64_t tag = id >> fetch_shift) {
@@ -1480,6 +1524,12 @@ void handle(Client &c, const Packet &p) {
     }
     return;
   }
+  // side2d subscribes whoever creates a terminal to its frames. This client
+  // only follows terminals the consumer attaches, so it hands that back.
+  if (auto *made = std::get_if<TerminalCreated>(&p.message))
+    if (!c.find_term(made->session_id.value))
+      c.queue_fetch(FetchTermDetach, made->session_id.value,
+                    TerminalDetach{made->session_id});
   // Frames of an attached terminal go to its grid, never through the ring.
   std::shared_ptr<Term> framed;
   if (auto *f = std::get_if<TerminalFrame>(&p.message)) {
@@ -1725,6 +1775,123 @@ int send_request(void *handle, uint64_t request_id, Message m) {
   return 0;
 }
 
+// --- Spaces, tabs and split layouts ------------------------------------------
+//
+// One node of a layout the consumer describes, in the order of the tab's node
+// vector (node 0 is the root). A leaf with ORIGIN >= 0 is the tab's current
+// node of that index, carried over whole. A leaf with ORIGIN < 0 is new: a
+// terminal showing SESSION_ID or an editor showing BUFFER_ID. FRESH marks a
+// terminal this client has just created, which is kept the way a shell side2
+// opens itself is.
+struct gx_layout_node {
+  uint8_t is_split, vertical, kind, fresh;
+  uint32_t ratio_milli;
+  uint32_t first, second;
+  int32_t origin;
+  uint32_t reserved;
+  uint64_t session_id, buffer_id;
+};
+static_assert(sizeof(gx_layout_node) == 40);
+
+bool text_ok(const char *s, size_t max, bool may_be_empty) {
+  if (!s)
+    return false;
+  std::string_view v(s);
+  return (may_be_empty || !v.empty()) && v.size() <= max && valid_utf8(v);
+}
+
+// side2d's own rules for a tab's nodes, and one more: every node is reached
+// from the root exactly once, so the vector really is one tree.
+bool layout_ok(const std::vector<SplitNode> &nodes) {
+  if (nodes.empty() || nodes.size() > 64)
+    return false;
+  std::vector<uint8_t> seen(nodes.size());
+  std::vector<uint32_t> stack{0};
+  size_t reached = 0;
+  while (!stack.empty()) {
+    uint32_t i = stack.back();
+    stack.pop_back();
+    if (i >= nodes.size() || seen[i])
+      return false;
+    seen[i] = 1;
+    reached++;
+    const auto &n = nodes[i];
+    if (n.is_split) {
+      if (n.first == n.second || n.ratio_milli < 50 || n.ratio_milli > 950)
+        return false;
+      stack.push_back(n.first);
+      stack.push_back(n.second);
+    }
+  }
+  return reached == nodes.size();
+}
+
+std::optional<std::vector<SplitNode>>
+build_nodes(const TabState *current, const gx_layout_node *in, uint32_t count,
+            const std::string &cwd) {
+  if (!in || !count || count > 64)
+    return std::nullopt;
+  std::vector<SplitNode> out(count);
+  for (uint32_t i = 0; i < count; i++) {
+    const auto &g = in[i];
+    auto &n = out[i];
+    if (g.is_split) {
+      n.is_split = true;
+      n.vertical = g.vertical != 0;
+      n.ratio_milli = g.ratio_milli;
+      n.first = g.first;
+      n.second = g.second;
+    } else if (g.origin >= 0) {
+      if (!current || size_t(g.origin) >= current->nodes.size() ||
+          current->nodes[size_t(g.origin)].is_split)
+        return std::nullopt;
+      n = current->nodes[size_t(g.origin)];
+    } else if (g.kind == uint8_t(PaneKind::Terminal) && g.session_id) {
+      n.session_id = SessionId{g.session_id};
+      if (g.fresh) {
+        n.keep.enabled = true;
+        n.keep.template_name = "shell";
+        n.keep.cwd = cwd;
+      }
+    } else if (g.kind == uint8_t(PaneKind::Editor) && g.buffer_id) {
+      n.kind = PaneKind::Editor;
+      n.buffer_id = BufferId{g.buffer_id};
+    } else {
+      return std::nullopt;
+    }
+  }
+  if (!layout_ok(out))
+    return std::nullopt;
+  return out;
+}
+
+// TabUpdate replaces a tab's title, pin, focus, nodes, labels and metadata
+// together, so whatever is not being changed is sent back as CURRENT has it.
+std::optional<TabUpdate> update_tab(const TabState &current, const char *title,
+                                    int pinned, uint32_t active_leaf,
+                                    const gx_layout_node *in, uint32_t count,
+                                    const std::string &cwd) {
+  if (title && !text_ok(title, 256, false))
+    return std::nullopt;
+  auto nodes = build_nodes(&current, in, count, cwd);
+  if (!nodes || active_leaf >= nodes->size() || (*nodes)[active_leaf].is_split)
+    return std::nullopt;
+  return TabUpdate{current.tab_id,
+                   title ? std::string(title) : current.title,
+                   pinned < 0 ? current.pinned : pinned != 0,
+                   active_leaf,
+                   std::move(*nodes),
+                   current.labels,
+                   current.meta_json};
+}
+
+// SpaceUpdate likewise replaces name, cwd, labels and metadata together. A
+// zero active tab leaves the Space's active tab alone.
+SpaceUpdate rename_space(const SpaceState &current, std::string name) {
+  return SpaceUpdate{current.space_id, std::move(name), current.cwd, TabId{},
+                     current.labels,   current.meta_json};
+}
+
 // Deterministic samples for byte-exact wire fixtures.
 std::optional<Packet> fixture(const std::string &name) {
   AgentStatusUpdate agent{SessionId{7}, AgentState::Blocked, "hook",
@@ -1860,6 +2027,54 @@ std::optional<Packet> fixture(const std::string &name) {
     return Packet{{1},
                   ErrorResponse{ErrorCode::Version,
                                 "unsupported protocol version"}};
+  // Workspace edits, built by the same functions the gx_side2_* calls use.
+  // The sample tab's terminal has a keep spec and the tab has metadata, both
+  // of which an update must send back untouched.
+  tab.nodes[1].keep.enabled = true;
+  tab.nodes[1].keep.template_name = "claude";
+  tab.nodes[1].keep.argv = {"claude", "--resume"};
+  tab.labels = {{"team", "ui"}};
+  tab.meta_json = "{\"icon\":1}";
+  space.meta_json = "{\"hue\":7}";
+  // Split the editor pane: the old leaf and a fresh terminal #8 under node 2.
+  gx_layout_node split_editor[5] = {
+      {1, 1, 0, 0, 500, 1, 2, -1, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0},
+      {1, 0, 0, 0, 400, 3, 4, -1, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0},
+      {0, 0, 0, 1, 0, 0, 0, -1, 0, 8, 0}};
+  gx_layout_node one_terminal[1] = {{0, 0, 0, 1, 0, 0, 0, -1, 0, 8, 0}};
+  if (name == "space-create")
+    return Packet{{51}, SpaceCreate{"notes", "/src/notes", {}, ""}};
+  if (name == "space-update")
+    return Packet{{52}, rename_space(space, "generix-next")};
+  if (name == "space-select")
+    return Packet{{53}, SpaceSelect{SpaceId{1}}};
+  if (name == "tab-create")
+    return Packet{{54},
+                  TabCreate{SpaceId{1},
+                            "shell",
+                            false,
+                            *build_nodes(nullptr, one_terminal, 1,
+                                         "/src/generix"),
+                            {},
+                            ""}};
+  if (name == "tab-update")
+    return Packet{{55}, *update_tab(tab, nullptr, -1, 4, split_editor, 5,
+                                    "/src/generix")};
+  if (name == "tab-close")
+    return Packet{{56}, TabClose{TabId{2}}};
+  if (name == "tab-select")
+    return Packet{{57}, TabSelect{SpaceId{1}, TabId{2}}};
+  if (name == "terminal-create")
+    return Packet{{58}, TerminalCreate{80, 24, "/src/generix", {}}};
+  if (name == "space-state")
+    return Packet{{51}, space};
+  if (name == "tab-state")
+    return Packet{{54}, tab};
+  if (name == "terminal-created")
+    return Packet{{58}, TerminalCreated{SessionId{8},
+                                        TerminalFrame{SessionId{8}, Generation{1},
+                                                      true, 80, 24, 0, Cursor{},
+                                                      {}}}};
   return std::nullopt;
 }
 } // namespace
@@ -2032,6 +2247,140 @@ GX_API int gx_side2_open_buffer(void *handle, uint64_t request_id,
     if (!path || !*path)
       return -1;
     return send_request(handle, request_id, BufferOpen{path});
+  });
+}
+
+// --- Spaces, tabs and split layouts ------------------------------------------
+//
+// Each call below changes side2d's workspace and is made once for one user
+// action. They return 0 when queued, -1 for a bad handle or request id, -2
+// when not connected, -3 for text or a layout side2d would refuse, and -4 when
+// the Space or Tab is not in the workspace this client last received, or that
+// workspace is not the revision the caller worked from. The reply arrives as
+// EvObject, EvWorkspace (SpaceSelect), EvAck (TabClose) or EvError; the new
+// workspace follows as a push to every client.
+
+GX_API int gx_side2_space_create(void *handle, uint64_t request_id,
+                                 const char *name, const char *cwd) {
+  return guarded([&] {
+    if (!text_ok(name, 256, false) || !text_ok(cwd, 4096, true))
+      return -3;
+    return send_request(handle, request_id, SpaceCreate{name, cwd, {}, ""});
+  });
+}
+
+GX_API int gx_side2_space_rename(void *handle, uint64_t request_id,
+                                 uint64_t space_id, const char *name) {
+  return guarded([&] {
+    auto *c = static_cast<Client *>(handle);
+    if (!c)
+      return -1;
+    if (!text_ok(name, 256, false))
+      return -3;
+    std::optional<SpaceUpdate> update;
+    {
+      std::lock_guard lock(c->ws_mu);
+      if (c->ws_known)
+        for (auto &s : c->ws.spaces)
+          if (s.space_id.value == space_id)
+            update = rename_space(s, name);
+    }
+    if (!update)
+      return c->state.load() == Connected ? -4 : -2;
+    return send_request(handle, request_id, std::move(*update));
+  });
+}
+
+GX_API int gx_side2_space_select(void *handle, uint64_t request_id,
+                                 uint64_t space_id) {
+  return guarded([&] {
+    return send_request(handle, request_id, SpaceSelect{SpaceId{space_id}});
+  });
+}
+
+// A new tab in a Space. NODES describes its panes; every leaf is new.
+GX_API int gx_side2_tab_create(void *handle, uint64_t request_id,
+                               uint64_t space_id, const char *title,
+                               const gx_layout_node *nodes, uint32_t count,
+                               const char *cwd) {
+  return guarded([&] {
+    if (!text_ok(title, 256, false) || !text_ok(cwd, 4096, true))
+      return -3;
+    auto built = build_nodes(nullptr, nodes, count, cwd);
+    if (!built)
+      return -3;
+    return send_request(handle, request_id,
+                        TabCreate{SpaceId{space_id}, title, false,
+                                  std::move(*built), {}, ""});
+  });
+}
+
+// Replace a tab's layout. WORKSPACE_REV is the revision the caller built
+// NODES from. TITLE may be null and PINNED negative to keep what the tab has.
+GX_API int gx_side2_tab_update(void *handle, uint64_t request_id,
+                               uint64_t tab_id, uint64_t workspace_rev,
+                               const char *title, int pinned,
+                               uint32_t active_leaf,
+                               const gx_layout_node *nodes, uint32_t count,
+                               const char *cwd) {
+  return guarded([&] {
+    auto *c = static_cast<Client *>(handle);
+    if (!c)
+      return -1;
+    if (c->state.load() != Connected)
+      return -2;
+    if (!text_ok(cwd, 4096, true))
+      return -3;
+    std::optional<TabUpdate> update;
+    {
+      std::lock_guard lock(c->ws_mu);
+      if (!c->ws_known || c->ws.workspace_rev != workspace_rev)
+        return -4;
+      const TabState *current = nullptr;
+      for (auto &t : c->ws.tabs)
+        if (t.tab_id.value == tab_id)
+          current = &t;
+      if (!current)
+        return -4;
+      update = update_tab(*current, title, pinned, active_leaf, nodes, count,
+                          cwd);
+    }
+    if (!update)
+      return -3;
+    return send_request(handle, request_id, std::move(*update));
+  });
+}
+
+// Close a tab. Its terminals keep running in side2d, as they do when side2's
+// own window closes a tab.
+GX_API int gx_side2_tab_close(void *handle, uint64_t request_id,
+                              uint64_t tab_id) {
+  return guarded([&] {
+    return send_request(handle, request_id, TabClose{TabId{tab_id}});
+  });
+}
+
+GX_API int gx_side2_tab_select(void *handle, uint64_t request_id,
+                               uint64_t space_id, uint64_t tab_id) {
+  return guarded([&] {
+    return send_request(handle, request_id,
+                        TabSelect{SpaceId{space_id}, TabId{tab_id}});
+  });
+}
+
+// Start a shell in side2d for a pane about to be added. The reply names the
+// new session; side2d also subscribes this client to its frames, which are
+// ignored unless the consumer attaches.
+GX_API int gx_side2_terminal_create(void *handle, uint64_t request_id,
+                                    uint32_t cols, uint32_t rows,
+                                    const char *cwd) {
+  return guarded([&] {
+    if (cols < 2 || rows < 1 || cols > term_max_cols || rows > term_max_rows)
+      return -1;
+    if (!text_ok(cwd, 4096, true))
+      return -3;
+    return send_request(handle, request_id,
+                        TerminalCreate{uint16_t(cols), uint16_t(rows), cwd, {}});
   });
 }
 

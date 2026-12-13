@@ -5,10 +5,13 @@
 // gx_mock_* calls below. It answers the read-only requests the companion may
 // send, including observer terminal attach and scrollback reads, plus the ones
 // a user action may cause (PromptAnswer, BufferResolveHunk, TerminalPaste,
-// BufferOpen, TerminalKeyEvent, TerminalInputBytes, TerminalResize), and
-// counts everything else as unexpected. Buffers, proposals and edits follow
-// side2d's store semantics; terminals are a small VT screen with scrollback
-// that echoes input like a shell at its prompt.
+// BufferOpen, TerminalKeyEvent, TerminalInputBytes, TerminalResize, and the
+// workspace edits SpaceCreate, SpaceUpdate, SpaceSelect, TabCreate, TabUpdate,
+// TabClose, TabSelect and TerminalCreate), and counts everything else as
+// unexpected. Buffers, proposals, edits and the workspace follow side2d's
+// store semantics, its validation and keep-spec merging included; terminals
+// are a small VT screen with scrollback that echoes input like a shell at its
+// prompt.
 #include "shared/protocol.hpp"
 
 #include <algorithm>
@@ -307,6 +310,7 @@ struct Mock {
   std::map<uint64_t, std::vector<Annotation>> notes;
   uint64_t next_proposal{};
   std::map<uint64_t, MockTerm> terms;
+  uint64_t next_space{3}, next_tab{4}, next_session{4};
   uint64_t counters[48]{};
   std::string last_client_name, last_answer_key, last_paste, key_log, input_log;
 };
@@ -348,6 +352,15 @@ enum Counter {
   LastHistoryStart = 34,
   FramesSent = 35,
   LastResizeCell = 36, // cell width << 16 | cell height, in pixels
+  SpaceCreates = 37,
+  SpaceUpdates = 38,
+  SpaceSelects = 39,
+  TabCreates = 40,
+  TabUpdates = 41,
+  TabCloses = 42,
+  TabSelects = 43,
+  TerminalCreates = 44,
+  WorkspaceRefusals = 45, // workspace edits answered with an error
 };
 
 SplitNode terminal_leaf(uint64_t sid, const char *harness) {
@@ -385,6 +398,15 @@ void seed(Mock &m) {
   split.first = 1;
   split.second = 2;
   agents.nodes = {split, terminal_leaf(1, "claude"), terminal_leaf(2, "codex")};
+  // Fields a companion never models; a layout edit must leave them alone.
+  agents.nodes[1].keep.enabled = true;
+  agents.nodes[1].keep.template_name = "claude";
+  agents.nodes[1].keep.cwd = "/home/dev/generix";
+  agents.nodes[1].keep.argv = {"claude", "--resume"};
+  agents.nodes[1].keep.external_session_id = "ext-claude-1";
+  agents.labels = {{"pane.home.terminal.1", "1"}};
+  agents.meta_json = "{\"icon\":\"robot\"}";
+  generix.meta_json = "{\"hue\":210}";
   TabState editor;
   editor.tab_id = TabId{2};
   editor.space_id = SpaceId{1};
@@ -610,6 +632,290 @@ std::vector<HighlightSpan> lex(const std::string &t) {
   return out;
 }
 
+// --- Workspace edits: side2d's daemon/store.cpp rules ------------------------
+struct Refusal {
+  ErrorCode code;
+  const char *message;
+};
+void check_labels(const std::vector<Label> &labels) {
+  if (labels.size() > 64)
+    throw Refusal{ErrorCode::Limit, "too many labels"};
+  for (auto &l : labels)
+    if (l.key.empty() || l.key.size() > 128 || l.value.size() > 1024 ||
+        !valid_utf8(l.key) || !valid_utf8(l.value))
+      throw Refusal{ErrorCode::Invalid, "invalid label"};
+}
+void check_nodes(const std::vector<SplitNode> &nodes) {
+  if (nodes.empty() || nodes.size() > 64)
+    throw Refusal{ErrorCode::Invalid, "tab must contain 1..64 layout nodes"};
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    const auto &n = nodes[i];
+    if (n.is_split) {
+      if (n.first >= nodes.size() || n.second >= nodes.size() ||
+          n.first == i || n.second == i || n.first == n.second ||
+          n.ratio_milli < 50 || n.ratio_milli > 950)
+        throw Refusal{ErrorCode::Invalid, "invalid split node"};
+    } else if (!valid_utf8(n.pane_name) || !valid_utf8(n.keep.template_name) ||
+               !valid_utf8(n.keep.cwd) || !valid_utf8(n.keep.harness) ||
+               !valid_utf8(n.keep.external_session_id)) {
+      throw Refusal{ErrorCode::Invalid, "invalid leaf metadata"};
+    }
+  }
+}
+void check_meta(const std::string &meta) {
+  if (meta.size() > 65536 || !valid_utf8(meta))
+    throw Refusal{ErrorCode::Invalid, "invalid UTF-8 metadata"};
+}
+void check_title(const std::string &title) {
+  if (title.empty() || title.size() > 256 || !valid_utf8(title))
+    throw Refusal{ErrorCode::Invalid, "invalid tab title"};
+}
+SpaceState *find_space(WorkspaceState &w, SpaceId id) {
+  for (auto &s : w.spaces)
+    if (s.space_id == id)
+      return &s;
+  return nullptr;
+}
+// Commit like the store: one revision per accepted edit, then the push that
+// every client gets before the requester sees its reply.
+void commit_workspace(Mock &m, WorkspaceState next) {
+  ++next.workspace_rev;
+  m.workspace = std::move(next);
+  broadcast(m, WorkspaceStateUpdated{m.workspace});
+}
+
+SpaceState space_create(Mock &m, const SpaceCreate &req) {
+  if (req.name.empty() || req.name.size() > 256 || !valid_utf8(req.name) ||
+      req.cwd.size() > 4096 || !valid_utf8(req.cwd))
+    throw Refusal{ErrorCode::Invalid, "invalid space name or cwd"};
+  if (m.workspace.spaces.size() >= 64)
+    throw Refusal{ErrorCode::Limit, "too many spaces"};
+  check_labels(req.labels);
+  check_meta(req.meta_json);
+  auto next = m.workspace;
+  SpaceState s{SpaceId{m.next_space}, req.name, req.cwd, {}, {}, req.labels,
+               req.meta_json};
+  next.spaces.push_back(s);
+  if (!next.active_space_id.value)
+    next.active_space_id = s.space_id;
+  commit_workspace(m, std::move(next));
+  ++m.next_space;
+  return s;
+}
+SpaceState space_update(Mock &m, const SpaceUpdate &req) {
+  if (req.name.empty() || req.name.size() > 256 || !valid_utf8(req.name) ||
+      req.cwd.size() > 4096 || !valid_utf8(req.cwd))
+    throw Refusal{ErrorCode::Invalid, "invalid space update"};
+  check_labels(req.labels);
+  check_meta(req.meta_json);
+  auto next = m.workspace;
+  auto *s = find_space(next, req.space_id);
+  if (!s)
+    throw Refusal{ErrorCode::Missing, "unknown space"};
+  s->name = req.name;
+  s->cwd = req.cwd;
+  if (req.active_tab_id.value)
+    s->active_tab_id = req.active_tab_id;
+  s->labels = req.labels;
+  s->meta_json = req.meta_json;
+  auto copy = *s;
+  commit_workspace(m, std::move(next));
+  return copy;
+}
+WorkspaceState space_select(Mock &m, SpaceId id) {
+  auto next = m.workspace;
+  if (!find_space(next, id))
+    throw Refusal{ErrorCode::Missing, "unknown space"};
+  next.active_space_id = id;
+  commit_workspace(m, std::move(next));
+  return m.workspace;
+}
+TabState tab_create(Mock &m, const TabCreate &req) {
+  check_title(req.title);
+  if (m.workspace.tabs.size() >= 512)
+    throw Refusal{ErrorCode::Limit, "too many tabs"};
+  check_nodes(req.nodes);
+  check_labels(req.labels);
+  check_meta(req.meta_json);
+  auto next = m.workspace;
+  auto *space = find_space(next, req.space_id);
+  if (!space)
+    throw Refusal{ErrorCode::Missing, "unknown space"};
+  uint32_t leaf = 0;
+  for (uint32_t i = 0; i < req.nodes.size(); ++i)
+    if (!req.nodes[i].is_split) {
+      leaf = i;
+      break;
+    }
+  TabState t{TabId{m.next_tab}, req.space_id, req.title, req.pinned, leaf,
+             req.nodes,         req.labels,   req.meta_json};
+  next.tabs.push_back(t);
+  space->tab_order.push_back(t.tab_id);
+  space->active_tab_id = t.tab_id;
+  next.active_space_id = space->space_id;
+  commit_workspace(m, std::move(next));
+  ++m.next_tab;
+  return t;
+}
+TabState tab_update(Mock &m, const TabUpdate &req) {
+  check_title(req.title);
+  check_nodes(req.nodes);
+  check_labels(req.labels);
+  check_meta(req.meta_json);
+  auto next = m.workspace;
+  for (auto &t : next.tabs) {
+    if (t.tab_id != req.tab_id)
+      continue;
+    // A terminal pane keeps the keep spec it had: a client that sends none
+    // does not erase it.
+    std::map<uint64_t, KeepSpec> existing_keep;
+    for (const auto &old : t.nodes)
+      if (!old.is_split && old.kind == PaneKind::Terminal &&
+          old.session_id.value)
+        existing_keep[old.session_id.value] = old.keep;
+    auto merged = req.nodes;
+    for (size_t i = 0; i < merged.size(); ++i) {
+      auto &n = merged[i];
+      if (n.is_split || n.kind != PaneKind::Terminal)
+        continue;
+      const KeepSpec *prev = nullptr;
+      if (auto it = existing_keep.find(n.session_id.value);
+          it != existing_keep.end())
+        prev = &it->second;
+      else if (!n.session_id.value && i < t.nodes.size()) {
+        const auto &old = t.nodes[i];
+        if (!old.is_split && old.kind == PaneKind::Terminal &&
+            !old.session_id.value)
+          prev = &old.keep;
+      }
+      if (!prev)
+        continue;
+      if (n.keep.harness.empty())
+        n.keep.harness = prev->harness;
+      if (n.keep.harness != prev->harness)
+        continue;
+      if (n.keep.external_session_id.empty())
+        n.keep.external_session_id = prev->external_session_id;
+      if (n.keep.cwd.empty())
+        n.keep.cwd = prev->cwd;
+      n.keep.enabled |=
+          prev->enabled ||
+          (!n.keep.harness.empty() && !n.keep.external_session_id.empty());
+      if (prev->enabled && n.keep.argv.empty())
+        n.keep.argv = prev->argv;
+    }
+    t.title = req.title;
+    t.pinned = req.pinned;
+    t.active_leaf = req.active_leaf < merged.size() ? req.active_leaf : 0;
+    t.nodes = std::move(merged);
+    t.labels = req.labels;
+    t.meta_json = req.meta_json;
+    auto copy = t;
+    commit_workspace(m, std::move(next));
+    return copy;
+  }
+  throw Refusal{ErrorCode::Missing, "unknown tab"};
+}
+void tab_close(Mock &m, TabId id) {
+  auto next = m.workspace;
+  auto it = std::find_if(next.tabs.begin(), next.tabs.end(),
+                         [&](const auto &t) { return t.tab_id == id; });
+  if (it == next.tabs.end())
+    throw Refusal{ErrorCode::Missing, "unknown tab"};
+  auto sid = it->space_id;
+  next.tabs.erase(it);
+  if (auto *s = find_space(next, sid)) {
+    auto pos = std::find(s->tab_order.begin(), s->tab_order.end(), id);
+    size_t idx =
+        pos == s->tab_order.end() ? 0 : size_t(pos - s->tab_order.begin());
+    if (pos != s->tab_order.end())
+      s->tab_order.erase(pos);
+    if (s->active_tab_id == id)
+      s->active_tab_id =
+          s->tab_order.empty()
+              ? TabId{}
+              : s->tab_order[std::min(idx, s->tab_order.size() - 1)];
+  }
+  commit_workspace(m, std::move(next));
+}
+SpaceState tab_select(Mock &m, const TabSelect &req) {
+  auto next = m.workspace;
+  auto *space = find_space(next, req.space_id);
+  if (!space)
+    throw Refusal{ErrorCode::Missing, "unknown space"};
+  if (std::find(space->tab_order.begin(), space->tab_order.end(),
+                req.tab_id) == space->tab_order.end())
+    throw Refusal{ErrorCode::Missing, "tab not in space"};
+  space->active_tab_id = req.tab_id;
+  next.active_space_id = space->space_id;
+  auto copy = *space;
+  commit_workspace(m, std::move(next));
+  return copy;
+}
+
+// The workspace requests, or nothing for any other message.
+std::optional<Message> respond_workspace(Mock &m, Peer &peer,
+                                         const Message &msg) {
+  try {
+    if (auto *r = std::get_if<SpaceCreate>(&msg)) {
+      m.counters[SpaceCreates]++;
+      return space_create(m, *r);
+    }
+    if (auto *r = std::get_if<SpaceUpdate>(&msg)) {
+      m.counters[SpaceUpdates]++;
+      return space_update(m, *r);
+    }
+    if (auto *r = std::get_if<SpaceSelect>(&msg)) {
+      m.counters[SpaceSelects]++;
+      return space_select(m, r->space_id);
+    }
+    if (auto *r = std::get_if<TabCreate>(&msg)) {
+      m.counters[TabCreates]++;
+      return tab_create(m, *r);
+    }
+    if (auto *r = std::get_if<TabUpdate>(&msg)) {
+      m.counters[TabUpdates]++;
+      return tab_update(m, *r);
+    }
+    if (auto *r = std::get_if<TabClose>(&msg)) {
+      m.counters[TabCloses]++;
+      tab_close(m, r->tab_id);
+      return Ack{};
+    }
+    if (auto *r = std::get_if<TabSelect>(&msg)) {
+      m.counters[TabSelects]++;
+      return tab_select(m, *r);
+    }
+    if (auto *r = std::get_if<TerminalCreate>(&msg)) {
+      m.counters[TerminalCreates]++;
+      if (m.terminals.size() >= 128)
+        throw Refusal{ErrorCode::Limit, "terminal limit reached"};
+      if (r->cols < 2 || r->rows < 1 || !valid_utf8(r->cwd))
+        throw Refusal{ErrorCode::Invalid, "invalid terminal"};
+      uint64_t sid = m.next_session++;
+      auto &t = m.terms[sid];
+      t.sid = sid;
+      t.size(r->cols, r->rows);
+      t.write("\x1b[32mdev@generix\x1b[0m:\x1b[34m" +
+              (r->cwd.empty() ? std::string("~") : r->cwd) + "\x1b[0m$ ");
+      auto frame = t.snapshot();
+      m.terminals.push_back({SessionId{sid}, r->cols, r->rows, true, -1,
+                             frame.generation});
+      // side2d subscribes the creator to the terminal it asked for.
+      peer.attached.insert(sid);
+      m.agents[sid] = {SessionId{sid}, AgentState::Unknown, "", "", "", "",
+                       ++m.seq};
+      broadcast(m, TerminalStatusUpdate{SessionId{sid}, false, false, true, -1});
+      broadcast(m, m.agents[sid]);
+      return TerminalCreated{SessionId{sid}, std::move(frame)};
+    }
+  } catch (const Refusal &refusal) {
+    m.counters[WorkspaceRefusals]++;
+    return ErrorResponse{refusal.code, refusal.message};
+  }
+  return std::nullopt;
+}
+
 Message respond(Mock &m, Peer &peer, const Message &msg) {
   if (auto *h = std::get_if<Hello>(&msg)) {
     m.counters[Hellos]++;
@@ -626,6 +932,8 @@ Message respond(Mock &m, Peer &peer, const Message &msg) {
     m.counters[WorkspaceGets]++;
     return m.workspace;
   }
+  if (auto reply = respond_workspace(m, peer, msg))
+    return std::move(*reply);
   if (std::holds_alternative<AgentStatusList>(msg)) {
     m.counters[AgentLists]++;
     AgentStatusListing out;
@@ -1064,6 +1372,80 @@ GX_API int gx_mock_rename_tab(void *handle, uint64_t tab_id, const char *title) 
   });
 }
 
+// What side2's own window does when its user picks another Space.
+GX_API int gx_mock_select_space(void *handle, uint64_t space_id) {
+  return guarded([&] {
+    auto *m = static_cast<Mock *>(handle);
+    std::lock_guard lock(m->mu);
+    try {
+      space_select(*m, SpaceId{space_id});
+    } catch (const Refusal &) {
+      return -1;
+    }
+    return int(m->workspace.workspace_rev);
+  });
+}
+
+// The whole workspace as text, every wire field included, one line per Space,
+// Tab and node:
+//   rev R active S
+//   space ID "name" cwd="..." tab=T order=1,2 labels=k=v meta=...
+//   tab ID space=S "title" pinned=0 leaf=N labels=... meta=...
+//    N split v|h ratio first second
+//    N terminal|editor|custom session=.. buffer=.. name=".." keep=E tpl=".."
+//      cwd=".." argv=a|b harness=".." ext=".."
+int copy_out(const std::string &s, char *out, uint32_t cap);
+GX_API int gx_mock_workspace_text(void *handle, char *out, uint32_t cap) {
+  return guarded([&] {
+    auto *m = static_cast<Mock *>(handle);
+    std::lock_guard lock(m->mu);
+    std::ostringstream o;
+    auto labels = [&](const std::vector<Label> &list) {
+      o << " labels=";
+      for (size_t i = 0; i < list.size(); i++)
+        o << (i ? "," : "") << list[i].key << "=" << list[i].value;
+    };
+    const auto &w = m->workspace;
+    o << "rev " << w.workspace_rev << " active " << w.active_space_id.value
+      << "\n";
+    for (auto &s : w.spaces) {
+      o << "space " << s.space_id.value << " \"" << s.name << "\" cwd=\""
+        << s.cwd << "\" tab=" << s.active_tab_id.value << " order=";
+      for (size_t i = 0; i < s.tab_order.size(); i++)
+        o << (i ? "," : "") << s.tab_order[i].value;
+      labels(s.labels);
+      o << " meta=" << s.meta_json << "\n";
+    }
+    for (auto &t : w.tabs) {
+      o << "tab " << t.tab_id.value << " space=" << t.space_id.value << " \""
+        << t.title << "\" pinned=" << t.pinned << " leaf=" << t.active_leaf;
+      labels(t.labels);
+      o << " meta=" << t.meta_json << "\n";
+      for (size_t i = 0; i < t.nodes.size(); i++) {
+        auto &n = t.nodes[i];
+        o << " " << i;
+        if (n.is_split) {
+          o << " split " << (n.vertical ? "v" : "h") << " " << n.ratio_milli
+            << " " << n.first << " " << n.second << "\n";
+          continue;
+        }
+        o << (n.kind == PaneKind::Terminal
+                  ? " terminal"
+                  : n.kind == PaneKind::Editor ? " editor" : " custom")
+          << " session=" << n.session_id.value
+          << " buffer=" << n.buffer_id.value << " name=\"" << n.pane_name
+          << "\" keep=" << n.keep.enabled << " tpl=\"" << n.keep.template_name
+          << "\" cwd=\"" << n.keep.cwd << "\" argv=";
+        for (size_t a = 0; a < n.keep.argv.size(); a++)
+          o << (a ? "|" : "") << n.keep.argv[a];
+        o << " harness=\"" << n.keep.harness << "\" ext=\""
+          << n.keep.external_session_id << "\"\n";
+      }
+    }
+    return copy_out(o.str(), out, cap);
+  });
+}
+
 // Traffic a passive companion must ignore: editor keystrokes, a terminal
 // frame, a bell, and a frame whose opcode no build knows yet.
 GX_API int gx_mock_push_noise(void *handle, int repeats) {
@@ -1211,7 +1593,7 @@ GX_API int gx_mock_annotate(void *handle, uint64_t buffer_id, uint32_t line,
   });
 }
 
-static int copy_out(const std::string &s, char *out, uint32_t cap) {
+int copy_out(const std::string &s, char *out, uint32_t cap) {
   if (s.size() + 1 > cap)
     return -1;
   memcpy(out, s.c_str(), s.size() + 1);

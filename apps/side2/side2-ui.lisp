@@ -15,6 +15,13 @@
 ;;; The Terminal tab shows one side2d terminal live. It attaches as an observer,
 ;;; so the terminal keeps the size side2's own windows gave it unless the user
 ;;; presses CLAIM SIZE.
+;;;
+;;; The Hosts bar lists the local side2d and the remote ones side by side, each
+;;; with a status light, and adds, reconnects and disconnects remote hosts. The
+;;; SYNC ACTIVITIES checkbox in the toolbar pairs side2 Spaces with Activities. The
+;;; buttons above the tree edit the workspace of the side2d: they add and close
+;;; tabs and split, focus and close panes. The tree shows each tab's splits as
+;;; rows of their own.
 
 (defvar *side2-auto-connect* t
   "When true, opening Mission Control with no endpoint configured connects to
@@ -116,7 +123,14 @@ opened a prompt gets the prompt toast only."
    (term-claim-restore :initform nil :accessor term-claim-restore)
    (term-claimed-size :initform nil :accessor term-claimed-size)
    ;; The engine of the last render, for uploads made between renders.
-   (render-engine :initform nil :accessor render-engine))
+   (render-engine :initform nil :accessor render-engine)
+   ;; Hosts bar and layout buttons
+   (host :initform nil :accessor selected-host)
+   (host-note :initform "" :accessor host-note)
+   (host-chips :initform (make-hash-table :test #'eq) :reader host-chip-table)
+   (layout-target :initform nil :accessor layout-target)
+   (layout-note :initform "" :accessor layout-note)
+   (sync-shown :initform nil :accessor sync-shown))
   (:default-initargs :title "Side2 Mission Control"))
 
 (defun widget (app id) (gethash id (widgets app)))
@@ -185,6 +199,20 @@ opened a prompt gets the prompt toast only."
       (:unavailable "UNAVAILABLE")
       (:closed "CLOSED"))))
 
+(defun layout-rows (tab)
+  "TAB's panes as tree rows. A split is a row that holds its two halves."
+  (labels ((row (index)
+             (let ((node (side2-tab-node tab index)))
+               (typecase node
+                 (side2-split
+                  (list* node (format nil "split  ~A" (side2-split-label node))
+                         (remove nil (list (row (side2-split-first node))
+                                           (row (side2-split-second node))))))
+                 (side2-pane (list node (side2-pane-label node)))))))
+    (if (side2-tab-editable-p tab)
+        (remove nil (list (row 0)))
+        (loop for pane in (side2-tab-panes tab) collect (list pane (side2-pane-label pane))))))
+
 (defun tree-rows ()
   (loop for endpoint in (side2-endpoints)
         for daemon = (endpoint-daemon endpoint)
@@ -207,16 +235,23 @@ opened a prompt gets the prompt toast only."
                                               (format nil "~A~:[~;  [pinned]~]"
                                                       (side2-tab-title tab) (side2-tab-pinned-p tab))
                                               48)
-                                             (loop for pane in (side2-tab-panes tab)
-                                                   collect (list pane (side2-pane-label pane))))))))
+                                             (layout-rows tab))))))
             (list endpoint text))))
 
 (defun agent-rank (agent)
   (or (position (side2-agent-state agent) '(:blocked :working :idle :exited :unknown)) 5))
 
+(defun host-suffix (daemon)
+  "With several daemons on screen, which one a row belongs to; else nothing."
+  (let ((endpoint (side2-daemon-endpoint daemon)))
+    (if (and endpoint (rest (side2-daemons)))
+        (format nil "  @~A" (display-text (endpoint-name endpoint) 16))
+        "")))
+
 (defun agent-rows ()
   (loop for agent in (stable-sort (side2-all-agents) #'< :key #'agent-rank)
-        collect (list agent (side2-agent-name agent)
+        collect (list agent (concatenate 'string (side2-agent-name agent)
+                                         (host-suffix (side2-object-daemon agent)))
                       (agent-state-label (side2-agent-state agent))
                       (display-text (side2-agent-detail agent) 44))))
 
@@ -226,7 +261,8 @@ opened a prompt gets the prompt toast only."
           append (loop for terminal in (side2-daemon-terminals daemon)
                        collect
                        (list terminal
-                             (format nil "terminal #~D" (side2-object-id terminal))
+                             (format nil "terminal #~D~A" (side2-object-id terminal)
+                                     (host-suffix daemon))
                              (format nil "~Dx~D" (side2-terminal-cols terminal)
                                      (side2-terminal-rows terminal))
                              (format nil "~:[exited ~D~;alive~*~]~:[~; attention~]~:[~; unread~]"
@@ -1800,6 +1836,337 @@ and no new layout this compares two counters."
       (release-terminal-view node))))
 
 ;;; ---------------------------------------------------------------------------
+;;; Hosts bar
+;;; ---------------------------------------------------------------------------
+
+(defparameter *led-on* #x9ECE6AFF)
+(defparameter *led-busy* #xE0AF68FF)
+(defparameter *led-fault* #xF7768EFF)
+(defparameter *led-off* #x565F89FF)
+
+(defun managed-host-p (endpoint)
+  (and (typep endpoint 'side2-forwarded-endpoint) (endpoint-managed-p endpoint)))
+
+(defun host-state (endpoint)
+  "Values: one word for ENDPOINT's link and tunnel, and the colour of its light."
+  (let ((link (endpoint-state endpoint))
+        (tunnel (and (managed-host-p endpoint) (endpoint-tunnel-state endpoint))))
+    (cond ((eq link :closed) (values "OFF" *led-off*))
+          ((eq tunnel :failed) (values "NO TUNNEL" *led-fault*))
+          ((eq link :connected)
+           (if (endpoint-synced-p endpoint)
+               (values "LIVE" *led-on*)
+               (values "SYNCING" *led-busy*)))
+          ((eq link :version-mismatch) (values "MISMATCH" *led-fault*))
+          ((eq link :unavailable) (values "UNAVAILABLE" *led-fault*))
+          ((eq tunnel :starting) (values "DIALLING" *led-busy*))
+          ((eq link :connecting) (values "CONNECTING" *led-busy*))
+          (t (values "DOWN" *led-fault*)))))
+
+(defun known-hosts ()
+  "The endpoints of the Hosts bar: the connected ones, then the remote hosts
+that were disconnected and not forgotten."
+  (let ((live (side2-endpoints)))
+    (append live (remove-if (lambda (endpoint) (member endpoint live)) (side2-remote-hosts)))))
+
+;;; A host's button: a status light, the host's name and a word for its state.
+(defclass host-chip (ui-button)
+  ((led :initform *led-off* :accessor chip-led)
+   (selected :initform nil :accessor chip-selected-p)))
+(defmethod ui-measure ((node host-chip) width height)
+  (values (+ 30 (measure-text (ui-label-text node) :font :ui)) 24))
+(defmethod ui-render ((node host-chip) canvas theme root)
+  (let* ((x (ui-draw-x node root)) (y (ui-draw-y node root))
+         (ramp (if (or (chip-selected-p node) (eq node (ui-hovered-node root)))
+                   (theme-active-ramp theme)
+                   (theme-chrome-ramp theme))))
+    (canvas-fill-bevel-rect canvas x y (ui-w node) (ui-h node) (bevel-ramp-base ramp)
+                            (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
+                            :sunken-p (chip-selected-p node))
+    (canvas-fill-rect canvas (+ x 6) (+ y 6) 12 12 (bevel-ramp-lo ramp))
+    (canvas-fill-rect canvas (+ x 7) (+ y 7) 10 10 (chip-led node))
+    (canvas-draw-text canvas (ui-label-text node) (+ x 24) (+ y 4) (bevel-ramp-fg ramp)
+                      :font :ui)))
+
+(defun host-detail (endpoint)
+  "One line on ENDPOINT for the Hosts bar's status field."
+  (display-text
+   (format nil "~A: ~A~@[  ~A~]~@[  ~A~]" (endpoint-label endpoint) (link-text endpoint)
+           (and (managed-host-p endpoint)
+                (format nil "tunnel ~(~A~)" (endpoint-tunnel-state endpoint)))
+           (cond ((and (managed-host-p endpoint)
+                       (plusp (length (endpoint-tunnel-message endpoint))))
+                  (endpoint-tunnel-message endpoint))
+                 ((plusp (length (endpoint-message endpoint))) (endpoint-message endpoint))))
+   110))
+
+(defun select-host (app endpoint)
+  (setf (selected-host app) endpoint (host-note app) "")
+  (refresh-hosts app))
+
+(defun refresh-hosts (app)
+  (let* ((hosts (known-hosts)) (table (host-chip-table app)) (strip (widget app :hosts)))
+    (unless (member (selected-host app) hosts) (setf (selected-host app) (first hosts)))
+    (maphash (lambda (endpoint chip) (declare (ignore chip))
+               (unless (member endpoint hosts) (remhash endpoint table)))
+             table)
+    (let ((chips (loop for endpoint in hosts
+                       collect
+                       (let ((endpoint endpoint))
+                         (or (gethash endpoint table)
+                             (setf (gethash endpoint table)
+                                   (make-instance 'host-chip :object endpoint
+                                                  :ptype (present-object endpoint)
+                                                  :action (lambda (node) (declare (ignore node))
+                                                            (select-host app endpoint)))))))))
+      (loop for chip in chips
+            for endpoint in hosts
+            do (multiple-value-bind (word led) (host-state endpoint)
+                 (set-text chip (display-text (format nil "~A  ~A" (endpoint-name endpoint) word)
+                                              40))
+                 (setf (chip-led chip) led
+                       (chip-selected-p chip) (eq endpoint (selected-host app)))))
+      (unless (equal chips (ui-children strip)) (ui-rebuild-children strip chips))
+      (ui-invalidate strip :layout t))
+    (let ((host (selected-host app)))
+      (set-enabled (widget app :host-reconnect) host)
+      (set-enabled (widget app :host-disconnect) host)
+      (set-text (widget app :host-disconnect)
+                (if (and host (managed-host-p host) (eq (endpoint-state host) :closed))
+                    "FORGET"
+                    "DISCONNECT"))
+      (set-text (widget app :host-status)
+                (cond ((plusp (length (host-note app))) (display-text (host-note app) 110))
+                      (host (host-detail host))
+                      (t "No side2d host. Type a name ssh knows and press + ADD HOST."))))
+    (setf (sync-shown app) (and *side2-sync-activities-p* t))
+    (set-toggle (widget app :sync-activities) (sync-shown app))))
+
+(defun add-host (app)
+  (let* ((input (widget app :host-name))
+         (name (string-trim '(#\Space #\Tab) (ui-value input))))
+    (if (zerop (length name))
+        (setf (host-note app) "Type a host name ssh knows, then press + ADD HOST.")
+        (multiple-value-bind (endpoint problem) (side2-connect-remote-host name)
+          (cond (endpoint
+                 (setf (selected-host app) endpoint (host-note app) "" (ui-value input) "")
+                 (ui-invalidate input))
+                (t (setf (host-note app) (format nil "~A: ~A" name problem))))))
+    (refresh app)))
+
+(defun reconnect-host (app)
+  (let ((host (selected-host app)))
+    (when host
+      (setf (host-note app) "")
+      (cond ((managed-host-p host) (invoke-command 'reconnect-side2-host host))
+            ((eq (endpoint-state host) :closed) (side2-connect :endpoint host))
+            (t (invoke-command 'side2-reconnect host)))
+      (refresh app))))
+
+(defun disconnect-host (app)
+  (let ((host (selected-host app)))
+    (when host
+      (setf (host-note app) "")
+      (cond ((not (typep host 'side2-forwarded-endpoint)) (side2-disconnect host))
+            ((and (managed-host-p host) (eq (endpoint-state host) :closed))
+             (side2-forget-remote-host host))
+            (t (invoke-command 'disconnect-side2-host host)))
+      (refresh app))))
+
+(defun build-hosts-bar (app)
+  (flet ((action (id text thunk)
+           (control app 'ui-button id :label text
+                    :action (lambda (node) (declare (ignore node)) (funcall thunk)))))
+    (control
+     app 'ui-hstack :hosts-bar
+     :children
+     (list (label "HOSTS")
+           (control app 'ui-hstack :hosts :padding 0)
+           ;; Enter in the field adds the host, as the button does.
+           (control app 'ui-text-input :host-name :min-w 120
+                    :action (lambda (node) (declare (ignore node)) (add-host app)))
+           (action :host-add "+ ADD HOST" (lambda () (add-host app)))
+           (action :host-reconnect "RECONNECT" (lambda () (reconnect-host app)))
+           (action :host-disconnect "DISCONNECT" (lambda () (disconnect-host app)))
+           (control app 'status-badge :host-status :weight 1)))))
+
+(defun build-sync-toggle (app)
+  "The checkbox for pairing side2 Spaces with Activities. Unchecked unless the
+user turned pairing on."
+  (control app 'ui-toggle :sync-activities :label "SYNC ACTIVITIES"
+           :value (and *side2-sync-activities-p* t)
+           :action (lambda (node)
+                     (setf *side2-sync-activities-p* (and (ui-value node) t)
+                           (sync-shown app) (and (ui-value node) t)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Layout buttons
+;;; ---------------------------------------------------------------------------
+;;;
+;;; They act on the row picked in the tree. side2d makes the change and its
+;;; broadcast redraws the tree, so nothing here edits the model.
+
+(defun layout-space (target)
+  (typecase target
+    (side2-space target)
+    (side2-tab (side2-tab-space target))
+    (side2-pane (side2-tab-space (side2-pane-tab target)))
+    (side2-split (side2-tab-space (side2-split-tab target)))
+    (side2-daemon (and (side2-daemon-live-p target) (side2-daemon-active-space target)))))
+
+(defun layout-tab (target)
+  (typecase target
+    (side2-tab target)
+    (side2-pane (side2-pane-tab target))
+    (side2-split (side2-split-tab target))))
+
+(defun layout-pane (target)
+  (typecase target
+    (side2-pane target)
+    (side2-tab (and (side2-tab-editable-p target) (side2-tab-active-pane target)))))
+
+(defun layout-target-text (target)
+  (display-text
+   (typecase target
+     (side2-space (format nil "Space ~A" (side2-space-name target)))
+     (side2-tab (format nil "Tab ~A: ~D pane~:P" (side2-tab-title target)
+                        (length (side2-tab-panes target))))
+     (side2-pane (format nil "Pane ~A in ~A" (side2-pane-label target)
+                         (side2-tab-title (side2-pane-tab target))))
+     (side2-split (format nil "Split ~A in ~A" (side2-split-label target)
+                          (side2-tab-title (side2-split-tab target))))
+     (side2-daemon "Daemon: + TAB adds to its active Space")
+     (t "Pick a Space, tab or pane."))
+   64))
+
+(defun refresh-layout (app)
+  (let ((target (layout-target app)))
+    ;; A row that left the tree is no longer picked.
+    (unless (typecase target
+              (null t)
+              (side2-endpoint (member target (side2-endpoints)))
+              (side2-daemon (member (side2-daemon-endpoint target) (side2-endpoints)))
+              (side2-object (and (side2-object-current-p target)
+                                 (member (side2-daemon-endpoint (side2-object-daemon target))
+                                         (side2-endpoints)))))
+      (setf target nil (layout-target app) nil))
+    (let ((live (and target (side2-layout-available-p)
+                     (typep target 'side2-object)
+                     (side2-daemon-live-p (side2-object-daemon target)))))
+      (set-enabled (widget app :layout-add-tab)
+                   (or (and live (layout-space target))
+                       (and (typep target 'side2-daemon) (layout-space target))))
+      (set-enabled (widget app :layout-close-tab) (and live (layout-tab target)))
+      (set-enabled (widget app :layout-select)
+                   (and live (typep target '(or side2-space side2-tab side2-pane))))
+      (set-enabled (widget app :layout-split-v) (and live (layout-pane target)))
+      (set-enabled (widget app :layout-split-h) (and live (layout-pane target)))
+      (set-enabled (widget app :layout-close-pane) (and live (layout-pane target)))
+      (set-enabled (widget app :layout-flip) (and live (typep target 'side2-split))))
+    (set-text (widget app :layout-status)
+              (if (plusp (length (layout-note app)))
+                  (display-text (layout-note app) 64)
+                  (layout-target-text target)))))
+
+(defun layout-act (app action)
+  "Run one layout button. The reply moves the selection to what the edit made."
+  (let* ((target (layout-target app))
+         (space (layout-space target)) (tab (layout-tab target)) (pane (layout-pane target)))
+    (labels ((after (verb choose)
+               (lambda (result problem)
+                 (unless (closed-p app)
+                   (cond (result
+                          (setf (layout-note app) "")
+                          (let ((next (funcall choose result)))
+                            (when next (setf (layout-target app) next))))
+                         (t (setf (layout-note app) (format nil "~A: ~A" verb problem))))
+                   (refresh-layout app))))
+             (active-pane (result) (and (typep result 'side2-tab) (side2-tab-active-pane result)))
+             (same (result) (declare (ignore result)) nil))
+      (setf (layout-note app) "")
+      (ecase action
+        (:add-tab (when space
+                    (side2-create-tab space :continuation
+                                      (after "+ TAB" (lambda (result)
+                                                       (and (typep result 'side2-tab) result))))))
+        (:close-tab (when tab
+                      (let ((home (side2-tab-space tab)))
+                        (side2-close-tab tab (after "CLOSE TAB"
+                                                    (lambda (result) (declare (ignore result))
+                                                      home))))))
+        (:select (typecase target
+                   (side2-space (side2-select-space target (after "SELECT" #'same)))
+                   (side2-tab (side2-select-tab target (after "SELECT" #'same)))
+                   (side2-pane (side2-focus-pane target (after "SELECT" #'active-pane)))))
+        (:split-v (when pane
+                    (side2-split-pane pane :vertical t
+                                           :continuation (after "SPLIT V" #'active-pane))))
+        (:split-h (when pane
+                    (side2-split-pane pane :vertical nil
+                                           :continuation (after "SPLIT H" #'active-pane))))
+        (:close-pane (when pane
+                       (let ((home (side2-pane-tab pane)))
+                         (side2-close-pane
+                          pane (after "CLOSE PANE"
+                                      (lambda (result)
+                                        (cond ((typep result 'side2-tab)
+                                               (side2-tab-active-pane result))
+                                              (t (side2-tab-space home)))))))))
+        (:flip (when (typep target 'side2-split)
+                 (let ((index (side2-split-index target)))
+                   (side2-set-split
+                    target :vertical (not (side2-split-vertical-p target))
+                    :continuation (after "FLIP" (lambda (result)
+                                                  (and (typep result 'side2-tab)
+                                                       (side2-tab-node result index)))))))))
+      (refresh-layout app))))
+
+(defun build-layout-bar (app)
+  "The buttons above the tree, in two rows, and the line that says what they act on."
+  (flet ((action (id text key)
+           (control app 'ui-button id :label text
+                    :action (lambda (node) (declare (ignore node)) (layout-act app key)))))
+    (control
+     app 'ui-vstack :layout-bar :padding 0
+     :children
+     (list (make-instance 'ui-hstack :padding 0
+                          :children (list (action :layout-add-tab "+ TAB" :add-tab)
+                                          (action :layout-close-tab "CLOSE TAB" :close-tab)
+                                          (action :layout-select "SELECT" :select)))
+           (make-instance 'ui-hstack :padding 0
+                          :children (list (action :layout-split-v "SPLIT V" :split-v)
+                                          (action :layout-split-h "SPLIT H" :split-h)
+                                          (action :layout-close-pane "CLOSE PANE" :close-pane)
+                                          (action :layout-flip "FLIP" :flip)))
+           (control app 'status-badge :layout-status)))))
+
+(defun ensure-workspace-controls (app)
+  "Give a Mission Control built before the Hosts bar and the layout buttons
+existed both of them."
+  (let* ((main (first (ui-children (ui-app-root app))))
+         (rows (and main (ui-children main)))
+         (toolbar (first rows)))
+    (when rows
+      (unless (widget app :sync-activities)
+        ;; After RECONNECT and RESNAPSHOT, before the two status fields.
+        (let ((kids (ui-children toolbar)))
+          (ui-rebuild-children toolbar (append (subseq kids 0 (min 2 (length kids)))
+                                               (list (build-sync-toggle app))
+                                               (nthcdr 2 kids)))))
+      (unless (widget app :hosts-bar)
+        (ui-rebuild-children main (list* toolbar (build-hosts-bar app) (rest rows))))))
+  (unless (widget app :layout-bar)
+    (let* ((outer (widget app :outer))
+           (left (and outer (first (ui-children outer))))
+           (right (and outer (second (ui-children outer)))))
+      (when (and left right)
+        (let ((bar (build-layout-bar app)))
+          (setf (ui-weight left) 1)
+          (ui-rebuild-children outer (list (make-instance 'ui-vstack :padding 0 :min-w 80
+                                                                     :children (list bar left))
+                                           right)))))))
+
+;;; ---------------------------------------------------------------------------
 ;;; Refresh
 ;;; ---------------------------------------------------------------------------
 
@@ -1886,6 +2253,7 @@ collapses are theirs to keep."
 (defun refresh (app)
   (ensure-reviewer app)
   (ensure-terminal app)
+  (ensure-workspace-controls app)
   (let ((tree (widget app :tree)) (rows (tree-rows)))
     (expand-new-branches app tree rows)
     (unless (equal rows (ui-rows tree)) (setf (ui-rows tree) rows)))
@@ -1897,6 +2265,8 @@ collapses are theirs to keep."
   (refresh-card app)
   (refresh-reviewer app)
   (refresh-terminal app)
+  (refresh-hosts app)
+  (refresh-layout app)
   (let ((endpoint (first (side2-endpoints))))
     (set-text (widget app :link)
               (if endpoint
@@ -1913,9 +2283,12 @@ collapses are theirs to keep."
 
 (defun mission-control-sync (app)
   "Compositor thread only. An unchanged model leaves the retained tree untouched.
-While nothing changed this reads one counter, one tab index and one slot, and
-with the Terminal tab shown two counters more."
+While nothing changed this reads one counter, one tab index, two slots and the
+Activity pairing switch, and with the Terminal tab shown two counters more."
   (let ((generation (side2-model-generation)) (changed nil))
+    ;; The pairing switch can be set from the REPL or a hook.
+    (unless (eq (sync-shown app) (and *side2-sync-activities-p* t))
+      (setf (seen-generation app) -1))
     (when (active-job app)
       (when (poll-job app) (setf changed t)))
     (let ((tab (ui-selected-index (widget app :tabs))))
@@ -1957,6 +2330,18 @@ with the Terminal tab shown two counters more."
 (defmethod app-handle-scroll :around ((app mission-control-app) win eng dx dy discrete)
   (call-with-terminal-input app win #'call-next-method))
 
+(defun pick-tree-row (app object)
+  "A row of the tree was picked: the layout buttons and the Hosts bar follow."
+  (setf (layout-target app) object (layout-note app) "")
+  (let ((endpoint (typecase object
+                    (side2-endpoint object)
+                    (side2-daemon (side2-daemon-endpoint object)))))
+    (when (and endpoint (member endpoint (known-hosts)))
+      (setf (selected-host app) endpoint (host-note app) "")
+      (refresh-hosts app)))
+  (refresh-layout app)
+  (describe-selection app object))
+
 (defun describe-selection (app object)
   ;; A session picked anywhere is the one the Terminal tab shows.
   (let ((terminal (typecase object
@@ -1970,7 +2355,7 @@ with the Terminal tab shown two counters more."
 
 (defmethod initialize-instance :after ((app mission-control-app) &key)
   (let* ((tree (control app 'ui-tree :tree :headers '("Daemons / Spaces / Tabs / Panes")
-                        :action (lambda (n) (describe-selection app (ui-value n)))))
+                        :action (lambda (n) (pick-tree-row app (ui-value n)))))
          (agents (control app 'ui-table :agents :headers '("Agent" "State" "Detail")
                           :action (lambda (n)
                                     (let* ((agent (ui-value n))
@@ -1997,10 +2382,14 @@ with the Terminal tab shown two counters more."
          (right (control app 'fraction-split :right :orientation :vertical :fraction 1/2
                          :children (list tabs card)))
          (outer (control app 'fraction-split :outer :fraction 3/10 :weight 1
-                         :children (list (make-instance 'ui-scroll-view :min-w 80
-                                                        :children (list tree))
+                         :children (list (make-instance
+                                          'ui-vstack :padding 0 :min-w 80
+                                          :children (list (build-layout-bar app)
+                                                          (make-instance 'ui-scroll-view
+                                                                         :min-w 80 :weight 1
+                                                                         :children (list tree))))
                                          right)))
-         (toolbar (strip (button "RECONNECT"
+         (toolbar (strip (button "RECONNECT ALL"
                                  (lambda ()
                                    (dolist (endpoint (or (side2-endpoints) (ensure-side2-connection)))
                                      (invoke-command 'side2-reconnect endpoint)))
@@ -2010,10 +2399,11 @@ with the Terminal tab shown two counters more."
                                    (dolist (endpoint (side2-endpoints))
                                      (invoke-command 'side2-refresh endpoint)))
                                  :id :resnapshot)
+                         (build-sync-toggle app)
                          (control app 'status-badge :link)
                          (control app 'status-badge :detail :weight 1))))
     (ui-attach (ui-app-root app)
-               (column toolbar (control app 'ui-hstack :chips) outer))
+               (column toolbar (build-hosts-bar app) (control app 'ui-hstack :chips) outer))
     (mission-control-sync app)
     (ui-focus (ui-app-root app) tabs)))
 
