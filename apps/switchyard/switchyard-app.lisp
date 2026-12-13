@@ -1,8 +1,8 @@
 ;;;; Read-only Switchyard views. The worker returns data, never UI nodes.
 (defpackage #:generix.switchyard-app
   (:use #:cl #:generix.protocol #:generix.ui #:generix.canvas #:generix.theme)
-  (:local-nicknames (#:quota #:generix.ai-quota) (#:fp #:generix.front-panel))
-  (:import-from #:generix.ai-quota #:json-field #:parse-json)
+  (:local-nicknames (#:fp #:generix.front-panel))
+  (:shadowing-import-from #:generix.json #:json-field)
   (:export #:open-switchyard #:switchyard-desk-app #:refresh-switchyard #:*switchyard-source*
            #:sy-host #:sy-lease #:sy-artifact #:sy-id #:sy-name))
 (in-package #:generix.switchyard-app)
@@ -29,8 +29,8 @@
     (:hosts "hosts" "hosts") (:fleet "hosts" "fleet") (:android "devices" "android" "devices")
     (:compute "hosts" "compute" "hosts") (:artifacts "artifacts" "artifact" "list")))
 (defun cli-source (topic)
-  (uiop:run-program (append '("timeout" "-k" "1" "6" "switchyard") (cddr (assoc topic *feeds*)))
-                    :output :string :error-output :string :external-format :utf-8))
+  (generix.async:run-bounded-command (cons "switchyard" (cddr (assoc topic *feeds*)))
+                                     :timeout 6 :ignore-error-status nil))
 (defvar *switchyard-source* 'cli-source
   "Function of a feed keyword returning that list command's JSON text.")
 (defvar *desk-windows* nil)
@@ -82,8 +82,8 @@
 
 (defun fetch-topic (topic source)
   (handler-case
-      (let* ((obj (parse-json (funcall source topic)))
-             (items (quota::records obj (second (assoc topic *feeds*)))))
+      (let* ((obj (generix.json:parse-json (funcall source topic)))
+             (items (generix.json:json-records obj (second (assoc topic *feeds*)))))
         (list topic (loop for item across items collect (decode-row topic item)) nil))
     (error (e) (list topic nil (princ-to-string e)))))
 
@@ -174,7 +174,7 @@
              (>= ticks *next-poll*))
     (setf *next-poll* (+ ticks (* 60 internal-time-units-per-second)))
     (refresh-switchyard :full (not (null *desk-windows*)))))
-(pushnew 'poll-switchyard quota::*panel-pollers*)
+(pushnew 'poll-switchyard generix.session:*panel-pollers*)
 
 (defmethod initialize-instance :after ((app switchyard-desk-app) &key)
   (let* ((tables (loop for headers in '(("Device" "Type" "Host / Model" "Status") ("Device" "State" "Owner" "Scope")
@@ -196,16 +196,16 @@
 (define-application switchyard-desk (:title "Switchyard Desk" :default-activity :dev)
   "Read-only fleet, lease, compute and artifact browser." (make-instance 'switchyard-desk-app))
 (define-command open-switchyard ((object presentation-object)) ()
-  "Open the Switchyard fleet desk." (declare (ignore object)) (quota::open-tool 'switchyard-desk))
+  "Open the Switchyard fleet desk." (declare (ignore object)) (generix.session:open-session-tool 'switchyard-desk))
 
 (fp:define-panel-instrument :switchyard-leases :after :ai-quota :width 89
   :documentation "Switchyard lease and blocked-device status."
   :render-fn (lambda (inst c x y w h engine fp theme)
                (declare (ignore inst w h engine fp))
                (let ((fg (bevel-ramp-fg (theme-chrome-ramp theme))))
-                 (quota::panel-text c "LEASES" (+ x 5) (+ y 9) fg)
+                 (generix.session:draw-panel-text c "LEASES" (+ x 5) (+ y 9) fg)
                  (canvas-fill-rect c (+ x 5) (+ y 28) 9 9
                    (case *badge-state* (:unknown (theme-muted-fg theme)) (:alert (theme-err-fg theme))
                          (:held (theme-warn-fg theme)) (t (theme-ok-fg theme))))
-                 (quota::panel-text c *badge* (+ x 19) (+ y 29) fg)))
+                 (generix.session:draw-panel-text c *badge* (+ x 19) (+ y 29) fg)))
   :click-fn (lambda (inst engine fp) (declare (ignore inst engine fp)) (open-switchyard nil)))

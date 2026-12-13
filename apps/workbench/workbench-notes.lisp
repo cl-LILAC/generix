@@ -4,11 +4,6 @@
 ;;;; the Switchyard CLI. Providers only exchange data with the UI thread.
 (in-package #:generix.workbench)
 
-(eval-when (:compile-toplevel :load-toplevel :execute)
-  (export '(*notes-dir* *notes-outbox-dir* *switchyard-notes-provider* *notes-idle-sync-ms* *notes-max-sync-ms*
-            *notes-clock-fn* make-page page page-kind page-id
-            page-title page-revision page-description)))
-
 (defvar *notes-dir* (merge-pathnames "Documents/SilverBulletAiMemory/" (user-homedir-pathname)))
 (defvar *notes-outbox-dir* (merge-pathnames ".local/state/generix/notes-outbox/" (user-homedir-pathname))
   "Private journal of remote edits. Only the UI thread writes or removes entries.")
@@ -69,14 +64,11 @@
 (defmethod present-object ((page page)) (values 'presentation-object (page-title page)))
 
 (defun sy-json (args &optional content)
-  (with-input-from-string (in (or content ""))
-    (multiple-value-bind (output diagnostic exit)
-        (uiop:run-program (append '("timeout" "-k" "1" "12" "switchyard") args)
-                          :input in :output :string :error-output :string :ignore-error-status t
-                          :external-format :utf-8)
-      (unless (zerop exit)
-        (error "Switchyard exited with status ~D. ~A" exit (subseq diagnostic 0 (min 240 (length diagnostic)))))
-      (uiop:symbol-call :generix.ai-quota :parse-json output))))
+  (multiple-value-bind (output diagnostic exit)
+      (generix.async:run-bounded-command (cons "switchyard" args) :input content :timeout 12)
+    (unless (zerop exit)
+      (error "Switchyard exited with status ~D. ~A" exit (subseq diagnostic 0 (min 240 (length diagnostic)))))
+    (generix.json:parse-json output)))
 
 (defun sy-page (record kind)
   (let ((id (gethash "id" record)))
@@ -850,11 +842,6 @@
 
 (defmethod open-notes ((app workbench-app))
   (unless (notes-model app)
-    ;; The full desktop already loads this JSON reader; a core-only session
-    ;; resolves it on the UI thread before starting the default CLI provider.
-    (when (and (eq *switchyard-notes-provider* 'switchyard-note-provider)
-               (not (find-package :generix.ai-quota)))
-      (asdf:load-system "generix/ai-quota"))
     (setf (notes-model app) (make-instance 'notes-state))
     (replay-outbox app)
     (refresh-notes app))

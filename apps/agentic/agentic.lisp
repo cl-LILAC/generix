@@ -908,7 +908,7 @@ again after loading the Process Inspector or File Browser later."
 ;;; ---------------------------------------------------------------------------
 
 (defvar *desktop-thread* nil "The thread that last ran AGENTIC-POLL.")
-(defvar *mailbox* nil "Function designators from other threads, newest first.")
+(defvar *mailbox* nil "Pending desktop callbacks, newest first.")
 (defvar *last-fault* nil "The last error a queued change signalled.")
 (defvar *id-counter* (list 0))
 (defvar *agent-targets* nil "Registered targets in registration order.")
@@ -936,8 +936,7 @@ again after loading the Process Inspector or File Browser later."
 
 (defun post-to-desktop (function)
   "Queue FUNCTION, a designator of no arguments, to run on the compositor thread at its next poll."
-  (loop for old = *mailbox*
-        until (eq old (sb-ext:compare-and-swap (symbol-value '*mailbox*) old (cons function old))))
+  (generix.async:channel-post '*mailbox* function)
   nil)
 
 (defun call-on-desktop (function)
@@ -1458,22 +1457,19 @@ read: in DIRECTORY, or in .generix/agent-inbox/ under the target's workspace."
   "A transport that runs ARGV, a list of strings, once per message in the
 target's workspace with the message on standard input. It runs on its own
 thread for at most TIMEOUT seconds; standard output becomes the dispatch
-response. The whole output is read into memory before it is clipped."
+response. Output is bounded while the command runs."
   (check-type argv (cons string))
   (check-type timeout (integer 1))
   (lambda (target record)
     (let ((message (dispatch-message record))
           (directory (let ((workspace (agent-target-workspace-path target)))
                        (and workspace (uiop:ensure-directory-pathname workspace)))))
-      (sb-thread:make-thread
+      (generix.async:submit-async-job
        (lambda ()
          (handler-case
              (multiple-value-bind (output problems code)
-                 (with-input-from-string (input message)
-                   (uiop:run-program (list* "timeout" "-k" "2" (princ-to-string timeout) argv)
-                                     :input input :output :string :error-output :string
-                                     :ignore-error-status t :directory directory
-                                     :external-format :utf-8))
+                 (generix.async:run-bounded-command argv :input message :directory directory
+                                                    :timeout timeout :kill-after 2 :output-limit 65540)
                (if (eql code 0)
                    (complete-dispatch record :delivered :detail "The agent replied" :response output)
                    (complete-dispatch record :failed
@@ -1585,20 +1581,19 @@ exited lose their target; a question answered elsewhere leaves the queue."
 ;;; ---------------------------------------------------------------------------
 
 (defun drain-mailbox ()
-  (let ((batch (loop for old = *mailbox*
-                     when (eq old (sb-ext:compare-and-swap (symbol-value '*mailbox*) old nil))
-                       return old)))
-    (sb-vm:without-arena
-      (dolist (function (reverse batch))
-        (handler-case (funcall function)
-          (error (condition) (setf *last-fault* (safe-princ condition 400))))))))
+  (let ((batch (generix.async:channel-drain '*mailbox*)))
+    (when batch
+      (sb-vm:without-arena
+        (dolist (function batch)
+          (handler-case (funcall function)
+            (error (condition) (setf *last-fault* (safe-princ condition 400)))))))))
 
 (defun agentic-poll ()
   "Apply changes queued by other threads and follow the Side2 model. Call it
 once per compositor cycle on the compositor thread. With nothing pending it
 reads two variables and allocates nothing."
   (setf *desktop-thread* sb-thread:*current-thread*)
-  (when *mailbox* (drain-mailbox))
+  (drain-mailbox)
   (when *side2-bridge-p*
     (let ((generation (side2:side2-model-generation)))
       (declare (type fixnum generation))
@@ -1987,5 +1982,6 @@ replaces the mounted badge and keeps the user's bar layout."
 (defun reset-agentic-state ()
   "Forget every target, attention item and dispatch. For tests and a clean restart."
   (setf *agent-targets* nil *default-agent-target* nil *attention-items* nil *dispatch-history* nil
-        *staged* nil *mailbox* nil *side2-seen-generation* -1)
+        *staged* nil *side2-seen-generation* -1)
+  (generix.async:channel-drain '*mailbox*)
   (agentic-changed))

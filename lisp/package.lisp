@@ -1,3 +1,11 @@
+(defpackage #:generix.json
+  (:use #:cl)
+  (:export #:parse-json #:json-field #:json-records))
+
+(defpackage #:generix.async
+  (:use #:cl)
+  (:export #:run-bounded-command #:make-async-channel #:channel-post #:channel-drain #:submit-async-job))
+
 (defpackage #:generix.protocol
   (:use #:cl)
   (:export
@@ -285,6 +293,12 @@
 (defpackage #:generix.tier1
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal)
   (:export
+   #:surface-client-decorated-p #:surface-shaded-p #:surface-visible-height #:bsp-layout
+   #:engine-set-bsp-ratio #:surface-entry-output-id #:engine-focused-output-id
+   #:engine-panel-output-id #:engine-find-output #:engine-panel-output #:engine-move-to-output
+   #:engine-output-ready-p #:fullscreen-at-point #:activity-descriptor #:activity-name
+   #:activity-layout #:engine-find-activity #:engine-create-activity #:engine-rename-activity
+   #:engine-delete-activity #:*window-mapped-hook* #:engine-bsp-move-window
    #:surface-entry
    #:surface-entry-id
    #:surface-entry-kind
@@ -755,6 +769,7 @@
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
         #:generix.tier1 #:generix.canvas #:generix.theme #:generix.windows #:generix.ui)
   (:export
+   #:shell-dispose
    #:load-pty-library
    #:source-reference
    #:make-source-reference
@@ -969,7 +984,14 @@
   (:use #:cl #:generix.ui #:generix.protocol #:generix.windows #:generix.canvas #:generix.theme)
   (:local-nicknames (#:ed #:generix.editor) (#:ev #:generix.workbench-eval)
                     (#:tour #:generix.workbench-tour))
-  (:export #:lisp-workbench #:workbench-app #:ui-code-view #:code-buffer #:workbench-code
+  (:export
+   #:open-workbench-docs #:open-workbench-inspector #:open-workbench-shell
+   #:open-workbench-notes #:toggle-super-workbench #:pop-out-super-workbench
+   #:dock-super-workbench #:sync-super-workbench-activity #:workbench-mode #:select-mode
+   #:drawer-open-p #:toggle-drawer #:*notes-dir* #:*notes-outbox-dir*
+   #:*switchyard-notes-provider* #:*notes-idle-sync-ms* #:*notes-max-sync-ms*
+   #:*notes-clock-fn* #:make-page #:page #:page-kind #:page-id #:page-title #:page-revision
+   #:page-description #:lisp-workbench #:workbench-app #:ui-code-view #:code-buffer #:workbench-code
            #:workbench-sync #:workbench-evaluate #:refresh-explorer #:result-object))
 
 (defpackage #:generix.side2-ui
@@ -986,6 +1008,15 @@
         #:generix.editor #:generix.shell #:generix.palette #:generix.settings
         #:generix.front-panel #:generix.notifications)
   (:export
+   #:*inspection-mode-p* #:toggle-inspection-mode #:open-window-menu #:focus-next-output
+   #:move-window-to-next-output #:activity-descriptor #:activity-name #:activity-layout
+   #:list-activities #:create-activity #:rename-activity #:delete-activity #:define-window-rule
+   #:list-window-rules #:remove-window-rule #:match-window-rules #:save-workspace-session
+   #:restore-workspace-session #:move-window-left #:move-window-right #:move-window-up
+   #:move-window-down #:rename-current-activity #:session-handle-gesture-swipe
+   #:toggle-front-panel-reveal #:toggle-shade-window #:register-session-poller
+   #:unregister-session-poller #:*session-step-pollers* #:*panel-pollers* #:open-session-tool
+   #:draw-panel-text
    #:*active-session*
    #:*global-keymap*
    #:desktop-session
@@ -1068,3 +1099,21 @@
 (defpackage #:generix-user
   (:use #:cl #:generix.protocol)
   (:documentation "Curated high-level Common Lisp surface for interactive desktop users."))
+
+;; Preserve installed panel callbacks when an H1 image upgrades the legacy
+;; package name to the shared session registry. Fresh images have no old cell.
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (let* ((package (find-package :generix.ai-quota))
+         (old (and package (find-symbol "*PANEL-POLLERS*" package))))
+    (when (and old (boundp old) (not (eq old 'generix.session:*panel-pollers*)))
+      (setf (symbol-value 'generix.session:*panel-pollers*) (symbol-value old)))))
+
+;; Displays also uses the legacy poller symbol when loaded without the quota app.
+(defpackage #:generix.ai-quota
+  (:use #:cl #:generix.protocol #:generix.ui #:generix.canvas #:generix.theme)
+  (:local-nicknames (#:fp #:generix.front-panel))
+  (:shadowing-import-from #:generix.session #:*panel-pollers*)
+  (:export #:*ai-quota-state-dir* #:*stale-seconds* #:parse-json #:json-field
+           #:ai-quota-app #:ai-quota-provider #:ai-quota-bucket #:open-ai-quota
+           #:quota-providers #:provider-buckets #:quota-name #:quota-state
+           #:remaining-percent #:refresh-quota))
