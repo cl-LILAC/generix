@@ -1,240 +1,590 @@
-;;;; On-demand Linux process snapshots and the read-only cl-init v0 control protocol.
-(defpackage #:generix.process-inspector
-  (:use #:cl #:generix.protocol #:generix.ui)
-  (:export #:process-inspector #:process-inspector-app #:open-process-inspector
-           #:os-process #:process-pid #:process-name #:process-start #:process-rss
-           #:process-cpu #:read-process #:list-processes #:refresh-processes #:sort-processes
-           #:init-service #:service-name #:service-state #:service-properties
-           #:read-init-services #:refresh-services #:request-sigterm))
+;;;; Generix Activity Monitor v2 ("Process, Hardware, Device Tree & Lisp VM Monitor").
+;;;; Pure Common Lisp over /proc, /sys, pidfd, lilac-init v0, and SBCL internals.
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (unless (find-package :generix.process-inspector)
+    (let ((dir (or *load-truename* *compile-file-truename*)))
+      (when dir
+        (load (merge-pathnames "telemetry.lisp" dir))
+        (load (merge-pathnames "device-tree.lisp" dir))))))
+
 (in-package #:generix.process-inspector)
 
-(defclass os-process ()
-  ((pid :initarg :pid :reader process-pid) (name :initarg :name :reader process-name)
-   (state :initarg :state :reader process-state) (uid :initarg :uid :reader process-uid)
-   (start :initarg :start :reader process-start) (rss :initarg :rss :reader process-rss)
-   (cpu :initarg :cpu :reader process-cpu)))
-(define-presentation-type os-process (presentation-object) "A Linux process identified by PID and start ticks.")
-(defmethod present-object ((p os-process))
-  (values 'os-process (format nil "~A [~D]" (process-name p) (process-pid p))))
-(defmethod inspect-object ((p os-process) (body generix.apps::item-list))
-  (generix.apps::show-rows body
-    (list (nth-value 1 (present-object p)) (format nil "State ~A   UID ~D" (process-state p) (process-uid p))
-          (format nil "Resident memory   ~:D bytes" (process-rss p))
-          (format nil "Lifetime CPU   ~:[unavailable~;~:*~,2F%~]" (process-cpu p))
-          (format nil "Started at tick ~D after boot" (process-start p)))))
+;;; ---------------------------------------------------------------------------
+;;; Custom Table / Input / Tab Subclasses
+;;; ---------------------------------------------------------------------------
 
-(defun clock-ticks-per-second ()
-  ;; Linux supplies AT_CLKTCK (17) in its native-word auxiliary vector.
-  (with-open-file (in "/proc/self/auxv" :element-type '(unsigned-byte 8))
-    (let* ((stride sb-vm:n-word-bytes)
-           (pair (make-array (* stride 2) :element-type '(unsigned-byte 8))))
-      (sb-sys:with-pinned-objects (pair)
-        (loop while (= (length pair) (read-sequence pair in))
-              for sap = (sb-sys:vector-sap pair)
-              when (= 17 (sb-sys:sap-ref-word sap 0)) return (sb-sys:sap-ref-word sap stride)
-              finally (error "Linux AT_CLKTCK unavailable"))))))
-(defvar *clock-hz* nil)
-(defun clock-hz ()
-  ;; Some containers hide auxv. Keep process identity and RSS available there.
-  (or *clock-hz*
-      (setf *clock-hz* (or (ignore-errors (clock-ticks-per-second)) :unavailable))))
-(defvar *page-bytes* (sb-posix:getpagesize))
+(defclass process-grid (ui-table)
+  ((app :initarg :app :reader grid-app)))
 
-(defun uptime-seconds ()
-  (with-open-file (in "/proc/uptime")
-    (let* ((s (read-line in)) (end (position #\Space s)) (dot (position #\. s :end end)))
-      (if dot (+ (parse-integer s :end dot)
-                 (/ (parse-integer s :start (1+ dot) :end end) (expt 10 (- end dot 1))))
-          (parse-integer s :end end)))))
-
-(defun read-process (pid &optional (uptime (uptime-seconds)))
-  "Read one process, returning NIL if it disappears or procfs denies access."
-  (check-type pid (integer 1 *))
-  (let ((path (format nil "/proc/~D/stat" pid)))
-    (handler-case
-        (with-open-file (in path :element-type '(unsigned-byte 8))
-          (let* ((bytes (make-array 8192 :element-type '(unsigned-byte 8)))
-                 (n (read-sequence bytes in))
-                 (s (sb-ext:octets-to-string bytes :end n :external-format '(:utf-8 :replacement #\?)))
-                 (left (position #\( s)) (right (position #\) s :from-end t))
-                 ;; comm is parenthesized but may itself contain spaces, LF or ')'.
-                 (fields (and left right (< left right) (< (+ right 2) n)
-                              (coerce (uiop:split-string (subseq s (+ right 2)) :separator " ") 'vector))))
-            (unless (>= (length fields) 22) (return-from read-process nil))
-            (flet ((field (i) (parse-integer (aref fields (- i 3)))))
-              (let* ((start (field 22)) (hz (clock-hz))
-                     (age (and (numberp hz) (- (* uptime hz) start))))
-                (make-instance 'os-process :pid pid :name (subseq s (1+ left) right)
-                  :state (aref fields 0) :uid (sb-posix:stat-uid (sb-posix:fstat (sb-sys:fd-stream-fd in)))
-                  :rss (* *page-bytes* (max 0 (field 24))) :start start
-                  :cpu (when age (if (plusp age) (/ (* 100d0 (+ (field 14) (field 15))) age) 0d0)))))))
-      (file-error () nil) (stream-error () nil) (sb-posix:syscall-error () nil))))
-
-(defun list-processes ()
-  (let ((uptime (uptime-seconds)) result)
-    (sb-ext:map-directory
-     (lambda (p)
-       (let ((name (file-namestring p)))
-         (when (and (plusp (length name)) (every #'digit-char-p name))
-           (let ((proc (read-process (parse-integer name) uptime)))
-             (when proc (push proc result))))))
-     #p"/proc/" :files nil :directories :as-files :classify-symlinks nil)
-    result))
-
-(defun same-process-p (a b)
-  (and a b (= (process-pid a) (process-pid b)) (= (process-start a) (process-start b))))
-(defun signal-eligible-p (p)
-  (and p (> (process-pid p) 1) (/= (process-pid p) (sb-posix:getpid))
-       (= (process-uid p) (sb-posix:geteuid))))
-
-(sb-alien:define-alien-routine ("pidfd_open" %pidfd-open) sb-alien:int
-  (pid sb-alien:int) (flags sb-alien:unsigned-int))
-(sb-alien:define-alien-routine ("pidfd_send_signal" %pidfd-send) sb-alien:int
-  (fd sb-alien:int) (signal sb-alien:int) (info sb-sys:system-area-pointer) (flags sb-alien:unsigned-int))
-
-(defun terminate-selected-process (p)
-  (unless (signal-eligible-p p) (error "Protected process"))
-  (let ((fd (%pidfd-open (process-pid p) 0)))
-    (when (minusp fd) (error "Cannot acquire PID ~D (errno ~D)" (process-pid p) (sb-alien:get-errno)))
-    (unwind-protect
-         (let ((live (read-process (process-pid p))))
-           (unless (and (same-process-p p live) (signal-eligible-p live))
-             (error "Selected process has exited or changed owner"))
-           (when (minusp (%pidfd-send fd sb-posix:sigterm (sb-sys:int-sap 0) 0))
-             (error "SIGTERM refused (errno ~D)" (sb-alien:get-errno))))
-      (sb-posix:close fd))))
-
-(defclass init-service ()
-  ((properties :initarg :properties :reader service-properties)))
-(defun service-name (s) (getf (service-properties s) :name))
-(defun service-state (s) (getf (service-properties s) :state))
-(define-presentation-type init-service (presentation-object) "A read-only lilac-init service snapshot.")
-(defmethod present-object ((s init-service)) (values 'init-service (princ-to-string (service-name s))))
-(defmethod inspect-object ((s init-service) (body generix.apps::item-list))
-  (let ((*print-circle* t) (*print-level* 6) (*print-length* 32))
-    (generix.apps::show-rows body
-      (loop for (key value) on (service-properties s) by #'cddr
-            collect (format nil "~A   ~S" key value)))))
-
-(defun control-reply (stream id op)
-  (format stream "(:id ~D :op :~A :args nil)~%" id (symbol-name op))
-  (finish-output stream)
-  (let* ((line (with-output-to-string (out)
-                 (loop repeat 65536 for ch = (read-char stream) until (char= ch #\Newline)
-                       do (write-char ch out) finally
-                          (unless (char= ch #\Newline) (error "Oversized cl-init response")))))
-         (*read-eval* nil) (*readtable* (copy-readtable nil))
-         (*package* (find-package :generix.process-inspector)))
-    ;; Protocol v0 service summaries are data plists. Disallow all dispatch
-    ;; reader syntax, including circular labels and structure constructors.
-    (set-macro-character #\# (lambda (s c) (declare (ignore s c)) (error "Invalid service data")))
-    (multiple-value-bind (reply end) (read-from-string line)
-      (unless (and (every (lambda (c) (member c '(#\Space #\Tab #\Return))) (subseq line end))
-                   (eql id (getf reply :id)) (eq t (getf reply :ok)))
-        (error "Unexpected cl-init response to ~S" op))
-      (getf reply :result))))
-
-(defun read-init-services (&optional (path "/run/cl-init/control.sock"))
-  "Return service snapshots and a source/status string. Only query a v0 PID 1 supervisor."
-  (handler-case
-      (let ((socket (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
-        (unwind-protect
-             (sb-ext:with-timeout 0.75
-               (sb-bsd-sockets:socket-connect socket path)
-               (let* ((io (sb-bsd-sockets:socket-make-stream socket :input t :output t
-                                                              :element-type 'character :external-format :utf-8))
-                      (ping (control-reply io 1 :ping)))
-                 (if (and (getf ping :pong) (eq t (getf ping :pid1-p))
-                          (eql 1 (getf ping :pid)) (eql 0 (getf ping :protocol-version)))
-                     (values (loop for plist in (control-reply io 2 :list-services)
-                                   do (unless (and (getf plist :name) (getf plist :state))
-                                        (error "Incomplete service record"))
-                                   collect (make-instance 'init-service :properties plist))
-                             "lilac-init PID 1 · read-only")
-                     (values nil "No lilac-init PID 1 supervisor"))))
-          (sb-bsd-sockets:socket-close socket)))
-    (sb-bsd-sockets:socket-error (e)
-      (values nil (if (probe-file path) (format nil "lilac-init unavailable · ~A" e)
-                      "No lilac-init control socket on this host")))
-    (sb-ext:timeout () (values nil "lilac-init request timed out"))
-    (error (e) (values nil (format nil "Service status unavailable · ~A" e)))))
-
-(defclass process-grid (ui-table) ((app :initarg :app :reader grid-app)))
 (defmethod ui-measure ((table process-grid) w h)
   (declare (ignore h))
   ;; Keep all four columns visible, even when one /proc comm is very long.
   (values (max 320 w) (* 24 (1+ (length (ui-children table))))))
-(declaim (ftype function sort-processes))
-(defmethod ui-handle-pointer ((table process-grid) phase x y button mods)
-  (declare (ignore mods))
-  (when (and (eq phase :press) (= button 272) (<= 0 (- y (ui-y table)) 23)
-             (<= 0 (- x (ui-x table)) (1- (ui-w table))))
-    (let ((column (min 3 (floor (- x (ui-x table)) (max 1 (floor (ui-w table) 4))))))
-      (sort-processes (grid-app table) (nth column '(:pid :cpu :rss :name)))
-      t)))
-(defmethod ui-pointer-action ((table process-grid) (button (eql 272))) (values :sort "Sort column"))
 
-(defclass process-filter (ui-text-input) ((app :initarg :app :reader filter-app)))
-(defclass inspector-tabs (ui-tab-view) ((app :initarg :app :reader tabs-app)))
+(defclass process-filter (ui-text-input)
+  ((app :initarg :app :reader filter-app)))
+
+(defclass inspector-tabs (ui-tab-view)
+  ((app :initarg :app :reader tabs-app)))
+
+;;; ---------------------------------------------------------------------------
+;;; Activity Monitor Application Class
+;;; ---------------------------------------------------------------------------
+
+(defvar *active-monitors* nil
+  "Live PROCESS-INSPECTOR-APP instances participating in periodic polling.")
+(defvar *poll-interval-ms* 1500
+  "Refresh interval in milliseconds when live polling is enabled.")
+
 (defclass process-inspector-app (ui-window-app)
-  ((processes :initform nil :accessor processes)
+  (;; Process table state (slot names preserved for compatibility)
+   (processes :initform nil :accessor processes)
    (sort-key :initform :pid :accessor sort-key)
    (ascending :initform t :accessor ascending-p)
+   (tree-mode-p :initform nil :accessor tree-mode-p)
+   (live-p :initform t :accessor live-p)
+   (next-poll-tick :initform 0 :accessor next-poll-tick)
    (table :reader process-table)
+   (proc-tree :reader process-tree-widget)
+   (table-scroller :reader process-table-scroller)
+   (tree-scroller :reader process-tree-scroller)
+   (tree-toggle-btn :reader tree-toggle-button)
+   (live-toggle-btn :reader live-toggle-button)
    (filter :reader process-filter-input)
-   (status :initform (make-instance 'ui-label :id :status) :reader status-label)
+   (status :initform (make-instance 'ui-label :id :status :font :mono-small) :reader status-label)
    (terminate :reader terminate-button)
+   (kill-btn :reader kill-button)
+   (freeze-btn :reader freeze-button)
+   (parent-btn :reader parent-button)
    (armed :initform nil :accessor armed)
-   (services :initform (make-instance 'ui-table :id :services :headers '("Service" "State" "PID" "Restarts"))
+   (armed-signal :initform nil :accessor armed-signal)
+   ;; Process drill-down widgets
+   (detail-cache :initform nil :accessor detail-cache)
+   (detail-header :initform (make-instance 'ui-label :id :detail-header :font :ui-bold :color-role :well :text "Select a process to inspect")
+                  :reader detail-header-label)
+   (detail-sub :initform (make-instance 'ui-label :id :detail-sub :font :mono-small :color-role :well :text "")
+               :reader detail-sub-label)
+   (detail-overview :reader detail-overview-table)
+   (detail-children :reader detail-children-table)
+   (detail-fds :reader detail-fds-table)
+   (detail-maps :reader detail-maps-table)
+   (detail-threads :reader detail-threads-table)
+   ;; Services tab (index 1 — lilac-init v0)
+   (services :initform (make-instance 'ui-table :id :services
+                                      :headers '("Service" "State" "PID" "Restarts")
+                                      :column-weights '(2 1 1 1))
              :reader service-table)
-   (service-status :initform (make-instance 'ui-label :id :service-status) :reader service-status)
-   (service-reader :initarg :service-reader :initform #'read-init-services :reader service-reader))
-  (:default-initargs :title "Process & Service Inspector"))
+   (service-status :initform (make-instance 'ui-label :id :service-status :font :mono-small)
+                   :reader service-status)
+   (service-reader :initarg :service-reader :initform #'read-init-services :reader service-reader)
+   ;; Telemetry & Hardware tab (index 2)
+   (telemetry :initform (make-host-telemetry) :reader app-telemetry)
+   (mini-cpu-spark :reader mini-cpu-spark)
+   (mini-mem-meter :reader mini-mem-meter)
+   (mini-gpu-meter :reader mini-gpu-meter)
+   (mini-sbcl-meter :reader mini-sbcl-meter)
+   (hw-load-label :initform (make-instance 'ui-label :font :mono-small :text "")
+                  :reader hw-load-label)
+   (hw-cpu-spark :reader hw-cpu-spark)
+   (hw-mem-spark :reader hw-mem-spark)
+   (hw-disk-spark :reader hw-disk-spark)
+   (hw-net-spark :reader hw-net-spark)
+   (hw-ram-meter :reader hw-ram-meter)
+   (hw-swap-meter :reader hw-swap-meter)
+   (hw-mem-detail :initform (make-instance 'ui-label :font :mono-small :text "")
+                  :reader hw-mem-detail)
+   (hw-psi-cpu-meter :reader hw-psi-cpu-meter)
+   (hw-psi-mem-meter :reader hw-psi-mem-meter)
+   (hw-psi-io-meter :reader hw-psi-io-meter)
+   (hw-cores-box :reader hw-cores-box)
+   (hw-core-meters :initform nil :accessor hw-core-meters)
+   (hw-gpu-meter :reader hw-gpu-meter)
+   (hw-vram-meter :reader hw-vram-meter)
+   (hw-gpu-spark :reader hw-gpu-spark)
+   (hw-gpu-note :initform (make-instance 'ui-label :font :mono-small :text "")
+                :reader hw-gpu-note)
+   (hw-thermals-box :reader hw-thermals-box)
+   ;; Device Tree tab (index 3)
+   (device-groups :initform nil :accessor app-device-groups)
+   (device-tree :reader device-tree-widget)
+   (device-status :initform (make-instance 'ui-label :font :mono-small :text "") :reader device-status-label)
+   (device-detail-title :initform (make-instance 'ui-label :font :ui-bold :text "Select a device")
+                        :reader device-detail-title)
+   (device-detail-table :reader device-detail-table)
+   ;; Lisp VM tab (index 4)
+   (vm-heap-spark :reader vm-heap-spark)
+   (vm-heap-meter :reader vm-heap-meter)
+   (vm-stats-label :initform (make-instance 'ui-label :font :mono-small :color-role :num :text "")
+                   :reader vm-stats-label)
+   (vm-hooks-label :initform (make-instance 'ui-label :font :mono-small :color-role :ok :text "")
+                   :reader vm-hooks-label)
+   (vm-runtime-label :initform (make-instance 'ui-label :font :mono-small :color-role :well :text "")
+                     :reader vm-runtime-label)
+   (vm-status-label :initform (make-instance 'ui-label :font :mono-small :text "")
+                    :reader vm-status-label)
+   (vm-threads-table :reader vm-threads-table))
+  (:default-initargs :title "Activity Monitor"))
+
+;;; ---------------------------------------------------------------------------
+;;; Helpers & Cross-App Integration (Inspector, Splice, Agentic, Sound)
+;;; ---------------------------------------------------------------------------
+
+(defun play-cue (cue)
+  (let* ((pkg (find-package :generix.sound))
+         (fn (and pkg (find-symbol "PLAY-UI-SOUND" pkg))))
+    (when (and fn (fboundp fn))
+      (ignore-errors (funcall fn cue)))))
+
+(defun action-button (name fn &key primary)
+  (make-instance 'ui-button :text name :primary primary
+                 :action (lambda (n) (declare (ignore n)) (funcall fn))))
+
+(defun scroller (child &key (weight 1) (min-h 80))
+  (make-instance 'ui-scroll-view :weight weight :min-h min-h :children (list child)))
+
+(defun selected-process (app)
+  (if (tree-mode-p app)
+      (let ((obj (ui-value (process-tree-widget app))))
+        (when (typep obj 'os-process) obj))
+      (let ((obj (ui-value (process-table app))))
+        (when (typep obj 'os-process) obj))))
+
+(defun inspect-object-now (obj)
+  (when obj
+    (invoke-command 'open-inspector nil)
+    (invoke-command 'inspect-anything obj)))
+
+(defun splice-object-now (obj)
+  (when obj
+    (let ((s generix.session:*active-session*))
+      (when s
+        (let ((win (invoke-command 'open-listener nil)))
+          (when win
+            (multiple-value-bind (ptype label) (present-object obj)
+              (declare (ignore ptype))
+              (generix.apps:listener-app-splice-object
+               (generix.windows:native-window-app win) obj (or label (princ-to-string obj)))
+              (play-cue :eval))))))))
+
+(defun present-to-agent-now (obj status-lbl)
+  (when obj
+    (let* ((pkg (find-package :generix.agentic))
+           (fn (and pkg (find-symbol "PRESENT-TO-AGENT" pkg))))
+      (if (and fn (fboundp fn))
+          (handler-case
+              (progn (funcall fn obj)
+                     (play-cue :eval)
+                     (when status-lbl
+                       (setf (ui-label-text status-lbl)
+                             (format nil "Sent ~A to Agent Desk" (nth-value 1 (present-object obj))))))
+            (error (e)
+              (when status-lbl (setf (ui-label-text status-lbl) (format nil "Agent send failed: ~A" e)))))
+          (when status-lbl
+            (setf (ui-label-text status-lbl) "Agentic subsystem not loaded"))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Armed Signal Controls (SIGTERM / SIGKILL / Freeze / Thaw)
+;;; ---------------------------------------------------------------------------
 
 (defun disarm (app)
-  (setf (armed app) nil (ui-label-text (terminate-button app)) "SIGTERM"
-        (ui-enabled-p (terminate-button app)) (signal-eligible-p (ui-value (process-table app)))))
+  (let* ((p (selected-process app))
+         (eligible (signal-eligible-p p))
+         (stopped (and p (string= (process-state p) "T"))))
+    (setf (armed app) nil
+          (armed-signal app) nil
+          (ui-label-text (terminate-button app)) "SIGTERM"
+          (ui-enabled-p (terminate-button app)) eligible
+          (ui-label-text (kill-button app)) "SIGKILL"
+          (ui-enabled-p (kill-button app)) eligible
+          (ui-label-text (freeze-button app)) (if stopped "Thaw" "Freeze")
+          (ui-enabled-p (freeze-button app)) eligible)))
+
+(defun request-signal (app sig sig-name button)
+  (let ((p (selected-process app)))
+    (cond
+      ((not (signal-eligible-p p)) (disarm app))
+      ((and (same-process-p p (armed app)) (eql sig (armed-signal app)))
+       (disarm app)
+       (handler-case
+           (progn
+             (send-signal-to-process p sig sig-name)
+             (play-cue :rocker)
+             (setf (ui-label-text (status-label app))
+                   (format nil "Sent ~A to ~A [~D]" sig-name (process-name p) (process-pid p))))
+         (error (e)
+           (setf (ui-label-text (status-label app)) (princ-to-string e)))))
+      (t
+       (disarm app)
+       (setf (armed app) p
+             (armed-signal app) sig
+             (ui-label-text button) (format nil "Confirm ~A ~D" sig-name (process-pid p)))
+       (play-cue :click)))))
 
 (defun request-sigterm (app)
-  (let ((p (ui-value (process-table app))))
-    (cond ((not (signal-eligible-p p)) (disarm app))
-          ((same-process-p p (armed app))
-           (disarm app)
-           (handler-case
-               (progn (terminate-selected-process p)
-                      (setf (ui-label-text (status-label app)) (format nil "Sent SIGTERM to ~D" (process-pid p))))
-             (error (e) (setf (ui-label-text (status-label app)) (princ-to-string e)))))
-          (t (setf (armed app) p (ui-label-text (terminate-button app))
-                   (format nil "Confirm SIGTERM ~D" (process-pid p)))))))
+  (request-signal app sb-posix:sigterm "SIGTERM" (terminate-button app)))
+
+(defun request-sigkill (app)
+  (request-signal app sb-posix:sigkill "SIGKILL" (kill-button app)))
+
+(defun toggle-freeze-process (app)
+  (let ((p (selected-process app)))
+    (when (signal-eligible-p p)
+      (let* ((stopped (string= (process-state p) "T"))
+             (sig (if stopped sb-posix:sigcont sb-posix:sigstop))
+             (label (if stopped "SIGCONT" "SIGSTOP")))
+        (handler-case
+            (progn
+              (send-signal-to-process p sig label)
+              (play-cue :rocker)
+              (setf (ui-label-text (status-label app))
+                    (format nil "Sent ~A to ~A [~D]" label (process-name p) (process-pid p)))
+              (refresh-processes app))
+          (error (e)
+            (setf (ui-label-text (status-label app)) (princ-to-string e))))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Process Tree Builder & Drill-Down Updater
+;;; ---------------------------------------------------------------------------
+
+(defun build-process-tree-rows (procs)
+  (let ((by-pid (make-hash-table :test #'eql))
+        (children-map (make-hash-table :test #'eql))
+        (roots nil))
+    (dolist (p procs) (setf (gethash (process-pid p) by-pid) p))
+    (dolist (p procs)
+      (let ((parent (gethash (process-ppid p) by-pid)))
+        (if (and parent (/= (process-pid p) (process-ppid p)))
+            (push p (gethash (process-ppid p) children-map))
+            (push p roots))))
+    (labels ((make-node (p)
+               (let ((kids (sort (copy-list (gethash (process-pid p) children-map)) #'< :key #'process-pid)))
+                 (list* p
+                        (format nil "~A [~D]  ~A  ~,1F MiB~@[  ~,1F%~]"
+                                (process-name p) (process-pid p) (process-state p)
+                                (/ (process-rss p) 1048576d0) (process-delta-cpu p))
+                        (mapcar #'make-node kids)))))
+      (mapcar #'make-node (sort roots #'< :key #'process-pid)))))
+
+(defun state-color-role (state)
+  (cond ((string= state "R") :ok)
+        ((string= state "D") :warn)
+        ((string= state "T") :kw)
+        ((string= state "Z") :err)
+        (t :well)))
+
+(defun update-process-detail (app &optional force-p)
+  (let ((p (selected-process app)))
+    (unless p
+      (setf (detail-cache app) nil
+            (ui-label-text (detail-header-label app)) "Select a process to drill down"
+            (label-color-role (detail-header-label app)) nil
+            (ui-label-text (detail-sub-label app)) "Click any row · Super+Right-Click for Object Inspector · Middle-Click to Splice"
+            (ui-rows (detail-overview-table app)) nil
+            (ui-rows (detail-children-table app)) nil
+            (ui-rows (detail-fds-table app)) nil
+            (ui-rows (detail-maps-table app)) nil
+            (ui-rows (detail-threads-table app)) nil
+            (ui-enabled-p (parent-button app)) nil)
+      (return-from update-process-detail nil))
+    (let* ((cached (detail-cache app))
+           (detail (if (and (not force-p) cached (= (process-detail-pid cached) (process-pid p)))
+                       cached
+                       (setf (detail-cache app) (read-process-detail p))))
+           (parent (find (process-ppid p) (processes app) :key #'process-pid))
+           (kids (sort (remove-if-not (lambda (x) (= (process-ppid x) (process-pid p))) (processes app))
+                       #'< :key #'process-pid)))
+      (setf (ui-label-text (detail-header-label app))
+            (format nil "~A [PID ~D]  ·  State ~A  ·  ~D thr  ·  Nice ~D"
+                    (process-name p) (process-pid p) (process-state p) (process-threads p) (process-nice p))
+            (label-color-role (detail-header-label app)) (state-color-role (process-state p))
+            (ui-label-text (detail-sub-label app))
+            (format nil "RSS ~A   Live CPU ~:[—~;~:*~,1F%~]   Lifetime ~:[—~;~:*~,2F%~]   FDs ~D   Maps ~D"
+                    (format-bytes-short (process-rss p))
+                    (process-delta-cpu p) (process-cpu p)
+                    (length (process-detail-fds detail))
+                    (length (process-detail-maps detail)))
+            (ui-enabled-p (parent-button app)) (not (null parent))
+            (ui-label-text (parent-button app))
+            (if parent (format nil "Parent ~D" (process-pid parent)) "No Parent"))
+      (setf (ui-rows (detail-overview-table app))
+            (list
+             (list p "Command" (if (plusp (length (process-detail-cmdline detail)))
+                                   (process-detail-cmdline detail)
+                                   (format nil "[~A]" (process-name p))))
+             (list p "Executable" (or (process-detail-exe detail) "—"))
+             (list p "Working Dir" (or (process-detail-cwd detail) "—"))
+             (list p "Cgroup" (if (plusp (length (process-detail-cgroup detail)))
+                                  (process-detail-cgroup detail) "—"))
+             (list p "Memory" (format nil "RSS ~A (Anon ~A / File ~A) · Swap ~A · VSize ~A"
+                                      (format-bytes-short (* 1024 (process-detail-vm-rss-kib detail)))
+                                      (format-bytes-short (* 1024 (process-detail-rss-anon-kib detail)))
+                                      (format-bytes-short (* 1024 (process-detail-rss-file-kib detail)))
+                                      (format-bytes-short (* 1024 (process-detail-vm-swap-kib detail)))
+                                      (format-bytes-short (process-vsize p))))
+             (list p "Disk I/O" (if (or (process-detail-io-read-bytes detail) (process-detail-io-write-bytes detail))
+                                    (format nil "Read ~A   Write ~A"
+                                            (format-bytes-short (process-detail-io-read-bytes detail))
+                                            (format-bytes-short (process-detail-io-write-bytes detail)))
+                                    "unavailable (permission)"))
+             (list p "Ctx Switches" (format nil "Voluntary ~:D   Non-voluntary ~:D"
+                                            (process-detail-vol-ctxt detail)
+                                            (process-detail-nonvol-ctxt detail)))
+             (list p "Identity" (format nil "UID ~D   PPID ~D   Start tick ~:D"
+                                        (process-uid p) (process-ppid p) (process-start p)))))
+      (setf (ui-rows (detail-children-table app))
+            (loop for c in kids
+                  collect (list c (process-pid c) (process-state c)
+                                (format nil "~,1F MiB" (/ (process-rss c) 1048576d0))
+                                (process-name c))))
+      (setf (ui-rows (detail-fds-table app))
+            (loop for fd in (process-detail-fds detail)
+                  collect (list fd (fd-number fd) (string-downcase (symbol-name (fd-kind fd))) (fd-target fd))))
+      (setf (ui-rows (detail-maps-table app))
+            (loop for m in (process-detail-maps detail)
+                  collect (list m (map-perms m) (format-bytes-short (map-size m)) (map-pathname m))))
+      (setf (ui-rows (detail-threads-table app))
+            (loop for th in (process-detail-tasks detail)
+                  collect (list th (thread-tid th) (thread-state th) (thread-ticks th) (thread-name th)))))))
+
+(defun jump-to-process (app target)
+  (when target
+    (setf (ui-value (process-table app)) target
+          (ui-value (process-tree-widget app)) target)
+    (disarm app)
+    (update-process-detail app t)
+    (play-cue :click)))
+
+;;; ---------------------------------------------------------------------------
+;;; Process List Filtering, Sorting & Telemetry Sync
+;;; ---------------------------------------------------------------------------
+
+(defun update-telemetry-widgets (app)
+  (let* ((tel (app-telemetry app))
+         (cpu (telemetry-cpu-pct tel))
+         (sys (telemetry-cpu-sys-pct tel))
+         (mem-pct (telemetry-mem-pct tel))
+         (used-gib (/ (telemetry-mem-used-kib tel) 1048576d0))
+         (tot-gib (/ (telemetry-mem-total-kib tel) 1048576d0))
+         (sbcl-used (telemetry-sbcl-used-bytes tel))
+         (sbcl-lim (telemetry-sbcl-limit-bytes tel))
+         (sbcl-pct (max 0 (min 100 (round (* 100 sbcl-used) sbcl-lim)))))
+    ;; Compact header strip on Processes tab
+    (setf (ui-samples (mini-cpu-spark app)) (telemetry-cpu-history tel)
+          (ui-secondary-samples (mini-cpu-spark app)) (telemetry-cpu-sys-history tel)
+          (spark-readout (mini-cpu-spark app)) (format nil "~D% (sys ~D%)" cpu sys)
+          (ui-value (mini-mem-meter app)) mem-pct
+          (meter-readout (mini-mem-meter app)) (format nil "~,1F/~DG" used-gib (round tot-gib))
+          (ui-value (mini-sbcl-meter app)) sbcl-pct
+          (meter-readout (mini-sbcl-meter app)) (format-bytes-short sbcl-used))
+    (if (telemetry-gpu-pct tel)
+        (setf (ui-label-text (mini-gpu-meter app)) "GPU"
+              (ui-value (mini-gpu-meter app)) (telemetry-gpu-pct tel)
+              (meter-readout (mini-gpu-meter app)) (format nil "~D%" (telemetry-gpu-pct tel)))
+        (let ((psi-val (round (* 10 (or (car (telemetry-psi-mem tel)) 0)))))
+          (setf (ui-label-text (mini-gpu-meter app)) "PSI"
+                (ui-value (mini-gpu-meter app)) (min 100 psi-val)
+                (meter-readout (mini-gpu-meter app)) (format nil "~,1F%" (or (car (telemetry-psi-mem tel)) 0f0)))))
+    ;; Hardware tab scopes & gauges
+    (setf (ui-label-text (hw-load-label app))
+          (format nil "Load: ~A   ·   Cores: ~D" (telemetry-loadavg tel) (length (telemetry-core-pcts tel)))
+          (ui-samples (hw-cpu-spark app)) (telemetry-cpu-history tel)
+          (ui-secondary-samples (hw-cpu-spark app)) (telemetry-cpu-sys-history tel)
+          (spark-readout (hw-cpu-spark app)) (format nil "~D%  sys ~D%" cpu sys)
+          (ui-samples (hw-mem-spark app)) (telemetry-mem-history tel)
+          (spark-readout (hw-mem-spark app)) (format nil "~D%" mem-pct)
+          (ui-samples (hw-disk-spark app)) (telemetry-disk-history tel)
+          (spark-maximum (hw-disk-spark app))
+          (max 10 (round (loop for v across (telemetry-disk-history tel) maximize v)))
+          (spark-readout (hw-disk-spark app))
+          (format nil "R ~A  W ~A" (format-rate-short (telemetry-disk-read-bps tel))
+                  (format-rate-short (telemetry-disk-write-bps tel)))
+          (ui-samples (hw-net-spark app)) (telemetry-net-history tel)
+          (spark-maximum (hw-net-spark app))
+          (max 64 (round (loop for v across (telemetry-net-history tel) maximize v)))
+          (spark-readout (hw-net-spark app))
+          (format nil "RX ~A  TX ~A" (format-rate-short (telemetry-net-rx-bps tel))
+                  (format-rate-short (telemetry-net-tx-bps tel)))
+          (ui-value (hw-ram-meter app)) mem-pct
+          (meter-readout (hw-ram-meter app)) (format nil "~,1F / ~,1F GiB (~D%)" used-gib tot-gib mem-pct)
+          (ui-value (hw-swap-meter app)) (telemetry-swap-pct tel)
+          (meter-readout (hw-swap-meter app))
+          (if (plusp (telemetry-swap-total-kib tel))
+              (format nil "~,1F / ~,1F GiB"
+                      (/ (telemetry-swap-used-kib tel) 1048576d0)
+                      (/ (telemetry-swap-total-kib tel) 1048576d0))
+              "No swap")
+          (ui-label-text (hw-mem-detail app))
+          (format nil "Available ~,1F GiB   ·   Cache+Buffers ~,1F GiB"
+                  (/ (telemetry-mem-avail-kib tel) 1048576d0)
+                  (/ (telemetry-mem-cached-kib tel) 1048576d0)))
+    ;; PSI bars
+    (flet ((set-psi (meter pair)
+             (let ((s (or (car pair) 0f0)) (f (or (cdr pair) 0f0)))
+               (setf (ui-value meter) (min 100 (round (* 10 s)))
+                     (meter-readout meter) (format nil "s:~,1F% f:~,1F%" s f)))))
+      (set-psi (hw-psi-cpu-meter app) (telemetry-psi-cpu tel))
+      (set-psi (hw-psi-mem-meter app) (telemetry-psi-mem tel))
+      (set-psi (hw-psi-io-meter app) (telemetry-psi-io tel)))
+    ;; Per-core CPU LED matrix (build once, update in place)
+    (let* ((cores (telemetry-core-pcts tel))
+           (ncores (length cores)))
+      (when (and (plusp ncores) (/= ncores (length (hw-core-meters app))))
+        (let ((meters (loop for i below ncores
+                            collect (make-instance 'ui-bar-meter
+                                      :text (format nil "C~2,'0D" i) :value 0 :max 100
+                                      :label-width 36 :readout-width 42 :segments 12 :weight 1)))
+              (rows nil))
+          (loop for i from 0 below ncores by 2 do
+            (let ((pair (if (< (1+ i) ncores) (list (nth i meters) (nth (1+ i) meters)) (list (nth i meters)))))
+              (push (make-instance 'ui-hstack :gap 8 :padding 1 :children pair) rows)))
+          (setf (hw-core-meters app) meters)
+          (ui-rebuild-children (hw-cores-box app)
+                               (cons (make-instance 'ui-label :font :ui-bold :text "Per-Core CPU Load")
+                                     (nreverse rows)))))
+      (loop for m in (hw-core-meters app) for i from 0 below ncores
+            for p = (aref cores i) do
+              (setf (ui-value m) p (meter-readout m) (format nil "~3D%" p))))
+    ;; GPU & Thermals
+    (if (telemetry-gpu-name tel)
+        (let* ((busy (or (telemetry-gpu-pct tel) 0))
+               (vu (or (telemetry-gpu-vram-used tel) 0))
+               (vt (max 1 (or (telemetry-gpu-vram-total tel) 1)))
+               (vpct (if (telemetry-gpu-vram-total tel) (round (* 100 vu) vt) 0)))
+          (setf (ui-value (hw-gpu-meter app)) busy
+                (meter-readout (hw-gpu-meter app)) (format nil "~D%" busy)
+                (ui-value (hw-vram-meter app)) vpct
+                (meter-readout (hw-vram-meter app))
+                (if (telemetry-gpu-vram-total tel)
+                    (format nil "~A / ~A" (format-bytes-short vu) (format-bytes-short vt))
+                    "—")
+                (ui-samples (hw-gpu-spark app)) (telemetry-gpu-history tel)
+                (spark-readout (hw-gpu-spark app)) (format nil "~D%" busy)
+                (ui-label-text (hw-gpu-note app))
+                (format nil "DRM ~A~@[  ·  Temp ~D C~]" (telemetry-gpu-name tel) (telemetry-gpu-temp-c tel))))
+        (setf (ui-value (hw-gpu-meter app)) 0 (meter-readout (hw-gpu-meter app)) "n/a"
+              (ui-value (hw-vram-meter app)) 0 (meter-readout (hw-vram-meter app)) "n/a"
+              (ui-samples (hw-gpu-spark app)) (telemetry-gpu-history tel)
+              (spark-readout (hw-gpu-spark app)) "n/a"
+              (ui-label-text (hw-gpu-note app)) "No DRM GPU telemetry sysfs on this host"))
+    (let ((thermals (telemetry-thermals tel)))
+      (ui-rebuild-children
+       (hw-thermals-box app)
+       (cons (make-instance 'ui-label :font :ui-bold :text "Thermal Sensors (hwmon)")
+             (if thermals
+                 (loop for (lbl . deg) in thermals
+                       collect (make-instance 'ui-bar-meter
+                                 :text (if (> (length lbl) 16) (subseq lbl 0 16) lbl)
+                                 :value (max 0 (min 110 deg)) :max 110
+                                 :warn-at 68 :crit-at 82
+                                 :label-width 116 :readout-width 48 :segments 14
+                                 :readout (format nil "~D C" deg)))
+                 (list (make-instance 'ui-label :font :mono-small
+                                      :text "No thermal sensors exposed"))))))
+    ;; Lisp VM Tab
+    (let* ((used-mib (/ sbcl-used 1048576d0))
+           (max-hist (max 64 (ceiling (loop for v across (telemetry-sbcl-history tel) maximize v))))
+           (s generix.session:*active-session*)
+           (eng (and s (generix.session:session-engine s)))
+           (hook (and eng (generix.tier1:engine-layout-hook eng)))
+           (tripped (and hook (generix.isolation:guarded-hook-tripped-p hook)))
+           (faults (if hook (generix.isolation:guarded-hook-fault-count hook) 0)))
+      (setf (ui-samples (vm-heap-spark app)) (telemetry-sbcl-history tel)
+            (spark-maximum (vm-heap-spark app)) max-hist
+            (spark-readout (vm-heap-spark app)) (format nil "~,1F MiB" used-mib)
+            (ui-value (vm-heap-meter app)) sbcl-pct
+            (meter-readout (vm-heap-meter app)) (format nil "~A / ~A" (format-bytes-short sbcl-used) (format-bytes-short sbcl-lim))
+            (ui-label-text (vm-stats-label app))
+            (format nil "Cons rate ~A   ·   Total GC ~:D ms   ·   Threads ~D"
+                    (format-rate-short (telemetry-sbcl-cons-bps tel))
+                    (telemetry-sbcl-gc-ms tel)
+                    (length (telemetry-sbcl-threads tel)))
+            (ui-label-text (vm-hooks-label app))
+            (if hook
+                (format nil "Layout Guard: ~A (faults: ~D)   ·   Active Pollers: ~D"
+                        (if tripped "TRIPPED" "ARMED OK") faults
+                        (length generix.session:*session-step-pollers*))
+                (format nil "Standalone image   ·   Active Pollers: ~D"
+                        (length generix.session:*session-step-pollers*)))
+            (label-color-role (vm-hooks-label app)) (if tripped :err :ok)
+            (ui-label-text (vm-runtime-label app))
+            (format nil "SBCL ~A (~A)   ·   Apps: ~D   ·   Commands: ~D"
+                    (lisp-implementation-version) (machine-type)
+                    (length (list-applications)) (length (list-commands)))
+            (ui-rows (vm-threads-table app))
+            (loop for th in (telemetry-sbcl-threads tel)
+                  collect (list th (lisp-thread-name th)
+                                (if (lisp-thread-alive-p th) "ALIVE" "DEAD")))))))
 
 (defun display-processes (app)
   (let* ((query (ui-value (process-filter-input app)))
-         (selected (ui-value (process-table app)))
-         (key (ecase (sort-key app) (:name #'process-name) (:pid #'process-pid)
-                (:cpu (lambda (p) (or (process-cpu p) -1))) (:rss #'process-rss)))
-         (less (if (eq :name (sort-key app)) #'string-lessp #'<))
-         (filtered (loop for p in (processes app)
-                         when (or (search query (process-name p) :test #'char-equal)
-                                  (search query (write-to-string (process-pid p)))) collect p))
-         (ordered (stable-sort filtered (if (ascending-p app) less (lambda (a b) (funcall less b a))) :key key)))
-    (setf (ui-rows (process-table app))
-          (loop for p in ordered collect (list p (process-pid p) (format nil "~:[—~;~:*~,2F~]" (process-cpu p))
-                                               (format nil "~,1F" (/ (process-rss p) 1048576d0)) (process-name p)))
-          (ui-value (process-table app)) (find selected ordered :test #'same-process-p)
-          (ui-label-text (status-label app))
-          (format nil "~D processes   ·   ~A ~A" (length ordered) (sort-key app)
-                  (if (ascending-p app) "ascending" "descending")))
-    (disarm app)))
+         (selected (selected-process app))
+         (key (ecase (sort-key app)
+                (:name #'process-name)
+                (:pid #'process-pid)
+                (:cpu (lambda (p) (or (process-cpu p) -1)))
+                (:rss #'process-rss)))
+         (less (if (eq :name (sort-key app)) #'string-lessp #'<)))
+    (multiple-value-bind (pred filter-note) (compile-process-filter query)
+      (let* ((filtered (loop for p in (processes app) when (funcall pred p) collect p))
+             (ordered (stable-sort filtered (if (ascending-p app) less (lambda (a b) (funcall less b a))) :key key))
+             (tbl (process-table app))
+             (new-sel (find selected ordered :test #'same-process-p)))
+        (setf (table-sort-key tbl) (sort-key app)
+              (table-sort-ascending tbl) (ascending-p app)
+              (ui-rows tbl)
+              (loop for p in ordered
+                    collect (list p (process-pid p)
+                                  (format nil "~:[—~;~:*~,2F~]" (process-cpu p))
+                                  (format nil "~,1F" (/ (process-rss p) 1048576d0))
+                                  (process-name p)))
+              (ui-value tbl) new-sel
+              (ui-rows (process-tree-widget app)) (build-process-tree-rows ordered)
+              (ui-value (process-tree-widget app)) new-sel
+              (ui-label-text (status-label app))
+              (format nil "~D processes   ·   ~A ~A~@[   ·   ~A~]   ·   [/ filter  j/k nav  t tree  r refresh  1-5 tabs]"
+                      (length ordered) (sort-key app)
+                      (if (ascending-p app) "ascending" "descending")
+                      filter-note))
+        (disarm app)
+        (update-process-detail app)))))
 
 (defun refresh-processes (app)
-  (setf (processes app) (list-processes))
-  (display-processes app))
+  (let ((procs (list-processes)))
+    (setf (processes app) procs)
+    (sample-host-telemetry (app-telemetry app) procs)
+    (update-telemetry-widgets app)
+    (display-processes app)))
+
 (defun sort-processes (app key)
   (setf (ascending-p app) (if (eq key (sort-key app)) (not (ascending-p app)) (member key '(:pid :name)))
         (sort-key app) key)
   (display-processes app))
+
+(defun toggle-tree-mode (app)
+  (let ((on (not (tree-mode-p app))))
+    (setf (tree-mode-p app) on
+          (ui-visible-p (process-table-scroller app)) (not on)
+          (ui-visible-p (process-tree-scroller app)) on
+          (ui-label-text (tree-toggle-button app)) (if on "Flat View" "Tree View"))
+    (play-cue :rocker)
+    (ui-invalidate (ui-app-root app) :layout t)))
+
+(defun toggle-live-mode (app)
+  (let ((on (not (live-p app))))
+    (setf (live-p app) on
+          (ui-label-text (live-toggle-button app)) (if on "Live" "Paused"))
+    (play-cue :rocker)
+    (when on (refresh-processes app))))
+
 (defmethod (setf ui-value) :after (text (input process-filter))
-  (when (slot-boundp (filter-app input) 'filter) (display-processes (filter-app input))))
+  (declare (ignore text))
+  (when (slot-boundp (filter-app input) 'filter)
+    (display-processes (filter-app input))))
+
+;;; ---------------------------------------------------------------------------
+;;; Services & Device Tree Refreshers
+;;; ---------------------------------------------------------------------------
 
 (defun refresh-services (app)
   (multiple-value-bind (services status) (funcall (service-reader app))
@@ -244,49 +594,457 @@
                               (or (getf props :pid) "—") (getf props :restart-count 0)))
           (ui-value (service-table app)) nil
           (ui-label-text (service-status app)) status)))
-(defmethod (setf ui-selected-index) :after (value (tabs inspector-tabs))
-  (disarm (tabs-app tabs))
-  (if (= value 1) (refresh-services (tabs-app tabs)) (refresh-processes (tabs-app tabs))))
 
-(defun inspect-row (table)
-  (when (ui-value table)
-    (invoke-command 'open-inspector nil)
-    (invoke-command 'inspect-anything (ui-value table))))
-(defun action-button (name fn)
-  (make-instance 'ui-button :text name :action (lambda (n) (declare (ignore n)) (funcall fn))))
-(defun scroller (table) (make-instance 'ui-scroll-view :weight 1 :children (list table)))
+(defun update-device-detail (app)
+  (let ((obj (ui-value (device-tree-widget app))))
+    (if (typep obj 'hw-device)
+        (setf (ui-label-text (device-detail-title app)) (format nil "~A  [~A]" (hw-device-name obj) (hw-device-id obj))
+              (ui-rows (device-detail-table app))
+              (loop for (k . v) in (hw-device-attributes obj)
+                    collect (list obj k v)))
+        (setf (ui-label-text (device-detail-title app))
+              (if (keywordp obj) (format nil "Bus: ~A" (string-upcase (symbol-name obj))) "Select a hardware device")
+              (ui-rows (device-detail-table app)) nil))))
+
+(defun refresh-devices (app &key expand-defaults)
+  (let* ((groups (scan-device-tree))
+         (total (loop for (nil . devs) in groups sum (length devs)))
+         (tree (device-tree-widget app)))
+    (setf (app-device-groups app) groups)
+    (when expand-defaults
+      (setf (tree-expanded tree) '(:drm :block :net)))
+    (setf (ui-rows tree) (device-tree-groups groups)
+          (ui-label-text (device-status-label app))
+          (format nil "~D devices across ~D buses (/sys)" total (length groups)))
+    (update-device-detail app)))
+
+(defun run-vm-gc (app)
+  (let ((before (sb-kernel:dynamic-usage)))
+    (sb-ext:gc :full t)
+    (let* ((after (sb-kernel:dynamic-usage))
+           (freed (max 0 (- before after))))
+      (sample-host-telemetry (app-telemetry app))
+      (update-telemetry-widgets app)
+      (play-cue :eval)
+      (setf (ui-label-text (vm-status-label app))
+            (format nil "Full GC complete · reclaimed ~A (~A -> ~A)"
+                    (format-bytes-short freed)
+                    (format-bytes-short before)
+                    (format-bytes-short after))))))
+
+(defun reset-layout-hook-action (app)
+  (let* ((s generix.session:*active-session*)
+         (eng (and s (generix.session:session-engine s)))
+         (hook (and eng (generix.tier1:engine-layout-hook eng))))
+    (if hook
+        (progn
+          (generix.isolation:reset-guarded-hook hook)
+          (play-cue :rocker)
+          (update-telemetry-widgets app)
+          (setf (ui-label-text (vm-status-label app)) "Layout guarded hook reset to armed state"))
+        (setf (ui-label-text (vm-status-label app)) "No active compositor engine in this context"))))
+
+(defmethod (setf ui-selected-index) :after (value (tabs inspector-tabs))
+  (let ((app (tabs-app tabs)))
+    (disarm app)
+    (case value
+      (0 (refresh-processes app))
+      (1 (refresh-services app))
+      (2 (sample-host-telemetry (app-telemetry app)) (update-telemetry-widgets app))
+      (3 (if (app-device-groups app) (update-device-detail app) (refresh-devices app :expand-defaults t)))
+      (4 (sample-host-telemetry (app-telemetry app)) (update-telemetry-widgets app)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Zero-Cons Live Session Poller
+;;; ---------------------------------------------------------------------------
+
+(defun poll-activity-monitors (session)
+  "Periodically refresh live Activity Monitor windows in interactive sessions.
+Allocates 0 B on non-tick frames and stays completely idle in headless tests."
+  (when (and *active-monitors* generix.settings:*auto-save-config-p*)
+    (let ((now (get-internal-real-time))
+          (step-ticks (truncate (* *poll-interval-ms* internal-time-units-per-second) 1000))
+          (wins (generix.session:session-native-windows session)))
+      (dolist (app *active-monitors*)
+        (when (live-p app)
+          (let ((live-win nil))
+            (dolist (w wins)
+              (when (eq app (generix.windows:native-window-app w))
+                (setf live-win w)
+                (return)))
+            (when (and live-win (generix.windows:native-window-live-p live-win))
+              (let ((due (next-poll-tick app)))
+                (cond
+                  ((zerop due) (setf (next-poll-tick app) (+ now step-ticks)))
+                  ((>= now due)
+                   (setf (next-poll-tick app) (+ now step-ticks))
+                   (let ((tab (ui-selected-index (first (ui-children (ui-app-root app))))))
+                     (case tab
+                       (0 (refresh-processes app))
+                       (2 (sample-host-telemetry (app-telemetry app)) (update-telemetry-widgets app))
+                       (4 (sample-host-telemetry (app-telemetry app)) (update-telemetry-widgets app))))
+                   (setf (generix.windows:native-window-dirty-p live-win) t)))))))))))
+
+;;; ---------------------------------------------------------------------------
+;;; UI Construction
+;;; ---------------------------------------------------------------------------
+
 (defmethod initialize-instance :after ((app process-inspector-app) &key)
-  (let* ((table (make-instance 'process-grid :app app :id :processes
-                               :headers '("PID" "CPU % (lifetime)" "RSS (MiB)" "Name")))
+  (let* (;; --- Tab 0: Processes + Telemetry Strip + Drill-Down ---
+         (mini-cpu (make-instance 'ui-sparkline :title "CPU" :readout "0%" :max 100
+                                  :color-role :ok :secondary-role :warn :min-h 32 :weight 1))
+         (mini-mem (make-instance 'ui-bar-meter :text "MEM" :value 0 :max 100
+                                  :label-width 36 :readout-width 68 :segments 14 :weight 1))
+         (mini-gpu (make-instance 'ui-bar-meter :text "GPU" :value 0 :max 100
+                                  :label-width 36 :readout-width 48 :segments 12 :weight 1))
+         (mini-sbcl (make-instance 'ui-bar-meter :text "LISP" :value 0 :max 100 :color-role :kw
+                                   :label-width 40 :readout-width 64 :segments 12 :weight 1))
+         (mini-strip (make-instance 'ui-hstack :raised-p t :gap 10 :padding 4
+                                    :children (list mini-cpu mini-mem mini-gpu mini-sbcl)))
+         (table (make-instance 'process-grid :app app :id :processes
+                               :headers '("PID" "CPU %" "RSS (MiB)" "Name")
+                               :column-weights '(1 1 1 2)
+                               :sort-keys '(:pid :cpu :rss :name)
+                               :sort-key :pid :sort-ascending t
+                               :on-sort (lambda (k) (sort-processes app k))))
+         (ptree (make-instance 'ui-tree :id :process-tree))
+         (tbl-scroll (scroller table :weight 1))
+         (tree-scroll (scroller ptree :weight 1))
          (field (make-instance 'process-filter :app app :id :filter :weight 1))
-         (kill (action-button "SIGTERM" (lambda () (request-sigterm app))))
-         (tools (make-instance 'ui-hstack :children
+         (tree-btn (action-button "Tree View" (lambda () (toggle-tree-mode app))))
+         (live-btn (action-button "Live" (lambda () (toggle-live-mode app))))
+         (kill-term (action-button "SIGTERM" (lambda () (request-sigterm app))))
+         (kill-hard (action-button "SIGKILL" (lambda () (request-sigkill app))))
+         (freeze-btn (action-button "Freeze" (lambda () (toggle-freeze-process app))))
+         (parent-btn (action-button "Parent"
+                       (lambda ()
+                         (let* ((p (selected-process app))
+                                (par (and p (find (process-ppid p) (processes app) :key #'process-pid))))
+                           (when par (jump-to-process app par))))))
+         (tools (make-instance 'ui-hstack :gap 4 :padding 2 :children
                   (list (make-instance 'ui-label :text "Filter") field
+                        tree-btn live-btn
                         (action-button "Refresh" (lambda () (refresh-processes app)))
-                        (action-button "Inspect" (lambda () (inspect-row table))) kill)))
-         (sorting (make-instance 'ui-hstack :children
-                    (cons (make-instance 'ui-label :text "Sort by")
-                          (loop for key in '(:pid :cpu :rss :name)
-                                collect (let ((k key))
-                                          (action-button (if (eq k :name) "Name" (symbol-name k)) (lambda () (sort-processes app k))))))))
-         (process-view (make-instance 'ui-vstack :children (list tools sorting (status-label app) (scroller table))))
-         (service-tools (make-instance 'ui-hstack :children
-                         (list (action-button "Refresh" (lambda () (refresh-services app)))
-                               (action-button "Inspect" (lambda () (inspect-row (service-table app)))))))
-         (service-view (make-instance 'ui-vstack :children
-                        (list service-tools (service-status app) (scroller (service-table app))))))
-    (setf (slot-value app 'table) table (slot-value app 'filter) field (slot-value app 'terminate) kill
-          (ui-action table) (lambda (n) (declare (ignore n)) (disarm app)))
-    (ui-attach (ui-app-root app) (make-instance 'inspector-tabs :app app :id :tabs
-                                  :titles '("Processes" "Services") :children (list process-view service-view)))
+                        (action-button "Inspect" (lambda () (inspect-object-now (selected-process app))))
+                        (action-button "Splice" (lambda () (splice-object-now (selected-process app))))
+                        (action-button "Agent" (lambda () (present-to-agent-now (selected-process app) (status-label app))))
+                        kill-term)))
+         (left-pane (make-instance 'ui-vstack :gap 0 :padding 0 :min-w 340
+                                   :children (list tbl-scroll tree-scroll)))
+         ;; Drill-down right pane
+         (ov-table (make-instance 'ui-table :id :detail-overview
+                                  :headers '("Property" "Value") :column-weights '(1 3)))
+         (ch-table (make-instance 'ui-table :id :detail-children
+                                  :headers '("PID" "St" "RSS" "Child Process") :column-weights '(1 1 1 3)))
+         (fd-table (make-instance 'ui-table :id :detail-fds
+                                  :headers '("FD" "Kind" "Target") :column-weights '(1 1 5)))
+         (mp-table (make-instance 'ui-table :id :detail-maps
+                                  :headers '("Perms" "Size" "Mapping") :column-weights '(1 1 4)))
+         (th-table (make-instance 'ui-table :id :detail-threads
+                                  :headers '("TID" "St" "Ticks" "Thread") :column-weights '(1 1 1 3)))
+         (detail-actions (make-instance 'ui-hstack :gap 4 :padding 2
+                                        :children (list parent-btn freeze-btn kill-hard
+                                                        (action-button "Detail Refresh"
+                                                                       (lambda () (update-process-detail app t))))))
+         (ov-pane (make-instance 'ui-vstack :gap 4 :padding 2
+                                 :children (list (scroller ov-table :weight 2 :min-h 120)
+                                                 (make-instance 'ui-label :font :ui-bold :text "Child Processes (click to jump)")
+                                                 (scroller ch-table :weight 1 :min-h 60))))
+         (detail-tabs (make-instance 'ui-tab-view :id :detail-tabs :weight 1
+                                     :titles '("Overview" "FDs" "Maps" "Threads")
+                                     :children (list ov-pane (scroller fd-table) (scroller mp-table) (scroller th-table))))
+         (right-pane (make-instance 'ui-vstack :gap 4 :padding 4 :min-w 280
+                                    :children (list (make-instance 'ui-vstack :raised-p t :gap 4 :padding 4
+                                                      :children (list (make-instance 'ui-vstack :well-p t :gap 0 :padding 4
+                                                                        :children (list (detail-header-label app)
+                                                                                        (detail-sub-label app)))
+                                                                      detail-actions))
+                                                    detail-tabs)))
+         (proc-split (make-instance 'ui-split-pane :orientation :horizontal :weight 1
+                                    :children (list left-pane right-pane)))
+         (process-view (make-instance 'ui-vstack :gap 4 :padding 4
+                                      :children (list mini-strip tools (status-label app) proc-split)))
+         ;; --- Tab 1: Services (lilac-init v0) ---
+         (service-tools (make-instance 'ui-hstack :gap 4 :padding 2 :children
+                          (list (action-button "Refresh" (lambda () (refresh-services app)))
+                                (action-button "Inspect" (lambda () (inspect-object-now (ui-value (service-table app)))))
+                                (action-button "Splice" (lambda () (splice-object-now (ui-value (service-table app))))))))
+         (service-view (make-instance 'ui-vstack :gap 4 :padding 4
+                                      :children (list service-tools (service-status app)
+                                                      (scroller (service-table app)))))
+         ;; --- Tab 2: Hardware Telemetry (btop x SGI) ---
+         (hw-cpu (make-instance 'ui-sparkline :title "CPU TOTAL / SYS" :readout "0%" :max 100
+                                :color-role :ok :secondary-role :warn :min-h 84 :weight 2))
+         (hw-mem (make-instance 'ui-sparkline :title "MEMORY %" :readout "0%" :max 100
+                                :color-role :num :min-h 84 :weight 1))
+         (hw-dsk (make-instance 'ui-sparkline :title "DISK I/O (MB/s)" :readout "0 B/s" :max 10
+                                :color-role :warn :min-h 84 :weight 1))
+         (hw-net (make-instance 'ui-sparkline :title "NET I/O (KB/s)" :readout "0 B/s" :max 64
+                                :color-role :kw :min-h 84 :weight 1))
+         (hw-ram (make-instance 'ui-bar-meter :text "RAM" :value 0 :max 100
+                                :label-width 48 :readout-width 156 :segments 20))
+         (hw-swp (make-instance 'ui-bar-meter :text "SWAP" :value 0 :max 100 :color-role :kw
+                                :label-width 48 :readout-width 156 :segments 20))
+         (psi-c (make-instance 'ui-bar-meter :text "CPU PSI" :value 0 :max 100
+                               :label-width 64 :readout-width 120 :segments 14))
+         (psi-m (make-instance 'ui-bar-meter :text "MEM PSI" :value 0 :max 100
+                               :label-width 64 :readout-width 120 :segments 14))
+         (psi-i (make-instance 'ui-bar-meter :text "I/O PSI" :value 0 :max 100
+                               :label-width 64 :readout-width 120 :segments 14))
+         (cores-box (make-instance 'ui-vstack :raised-p t :gap 2 :padding 6))
+         (gpu-m (make-instance 'ui-bar-meter :text "GPU" :value 0 :max 100 :color-role :kw
+                               :label-width 48 :readout-width 64 :segments 16))
+         (vram-m (make-instance 'ui-bar-meter :text "VRAM" :value 0 :max 100 :color-role :num
+                                :label-width 48 :readout-width 156 :segments 16))
+         (gpu-sp (make-instance 'ui-sparkline :title "GPU BUSY %" :readout "n/a" :max 100
+                                :color-role :kw :min-h 46))
+         (therm-box (make-instance 'ui-vstack :raised-p t :gap 2 :padding 6 :weight 1))
+         (hw-deck (make-instance 'ui-vstack :gap 8 :padding 6
+                    :children (list
+                               (make-instance 'ui-hstack :gap 8 :padding 0
+                                 :children (list hw-cpu hw-mem hw-dsk hw-net))
+                               (make-instance 'ui-hstack :gap 8 :padding 0
+                                 :children (list
+                                            (make-instance 'ui-vstack :raised-p t :gap 4 :padding 6 :weight 1
+                                              :children (list (make-instance 'ui-label :font :ui-bold :text "Memory & Swap")
+                                                              hw-ram hw-swp (hw-mem-detail app)))
+                                            (make-instance 'ui-vstack :raised-p t :gap 4 :padding 6 :weight 1
+                                              :children (list (make-instance 'ui-label :font :ui-bold :text "Linux Pressure Stall (PSI avg10)")
+                                                              psi-c psi-m psi-i))))
+                               cores-box
+                               (make-instance 'ui-hstack :gap 8 :padding 0
+                                 :children (list
+                                            (make-instance 'ui-vstack :raised-p t :gap 4 :padding 6 :weight 1
+                                              :children (list (make-instance 'ui-label :font :ui-bold :text "GPU / DRM Telemetry")
+                                                              gpu-m vram-m gpu-sp (hw-gpu-note app)))
+                                            therm-box)))))
+         (hw-tools (make-instance 'ui-hstack :gap 6 :padding 2
+                                  :children (list (action-button "Sample Now"
+                                                    (lambda ()
+                                                      (sample-host-telemetry (app-telemetry app))
+                                                      (update-telemetry-widgets app)))
+                                                  (hw-load-label app))))
+         (hw-view (make-instance 'ui-vstack :gap 4 :padding 4
+                                 :children (list hw-tools (scroller hw-deck))))
+         ;; --- Tab 3: Device Tree (/sys) ---
+         (dev-tree (make-instance 'ui-tree :id :device-tree))
+         (dev-detail (make-instance 'ui-table :id :device-detail
+                                    :headers '("Attribute" "Value") :column-weights '(1 2)))
+         (dev-tools (make-instance 'ui-hstack :gap 4 :padding 2
+                                   :children (list (action-button "Rescan /sys" (lambda () (refresh-devices app)))
+                                                   (action-button "Expand All"
+                                                     (lambda ()
+                                                       (setf (tree-expanded dev-tree) '(:drm :block :net :pci :usb)
+                                                             (ui-rows dev-tree) (device-tree-groups (app-device-groups app)))))
+                                                   (action-button "Collapse All"
+                                                     (lambda ()
+                                                       (setf (tree-expanded dev-tree) nil
+                                                             (ui-rows dev-tree) (device-tree-groups (app-device-groups app)))))
+                                                   (action-button "Inspect"
+                                                     (lambda () (when (typep (ui-value dev-tree) 'hw-device)
+                                                                  (inspect-object-now (ui-value dev-tree)))))
+                                                   (action-button "Splice"
+                                                     (lambda () (when (typep (ui-value dev-tree) 'hw-device)
+                                                                  (splice-object-now (ui-value dev-tree)))))
+                                                   (action-button "Agent"
+                                                     (lambda () (when (typep (ui-value dev-tree) 'hw-device)
+                                                                  (present-to-agent-now (ui-value dev-tree)
+                                                                                        (device-status-label app)))))
+                                                   (device-status-label app))))
+         (dev-split (make-instance 'ui-split-pane :orientation :horizontal :weight 1
+                                   :children (list (scroller dev-tree)
+                                                   (make-instance 'ui-vstack :gap 4 :padding 4
+                                                     :children (list (device-detail-title app)
+                                                                     (scroller dev-detail))))))
+         (dev-view (make-instance 'ui-vstack :gap 4 :padding 4
+                                  :children (list dev-tools dev-split)))
+         ;; --- Tab 4: Lisp VM (SBCL + Generix Runtime) ---
+         (vm-sp (make-instance 'ui-sparkline :title "SBCL DYNAMIC SPACE (MiB)" :readout "0 MiB" :max 128
+                               :color-role :kw :min-h 84 :weight 2))
+         (vm-m (make-instance 'ui-bar-meter :text "HEAP" :value 0 :max 100 :color-role :kw
+                              :label-width 48 :readout-width 144 :segments 18))
+         (vm-tbl (make-instance 'ui-table :id :vm-threads
+                                :headers '("SBCL Thread" "Status") :column-weights '(3 1)))
+         (vm-tools (make-instance 'ui-hstack :gap 4 :padding 2
+                                  :children (list (action-button "Sample VM"
+                                                    (lambda ()
+                                                      (sample-host-telemetry (app-telemetry app))
+                                                      (update-telemetry-widgets app)))
+                                                  (action-button "Run Full GC" (lambda () (run-vm-gc app)) :primary t)
+                                                  (action-button "Inspect Thread"
+                                                    (lambda () (inspect-object-now (ui-value vm-tbl))))
+                                                  (action-button "Splice Thread"
+                                                    (lambda () (splice-object-now (ui-value vm-tbl))))
+                                                  (action-button "Reset Layout Guard"
+                                                    (lambda () (reset-layout-hook-action app))))))
+         (vm-top (make-instance 'ui-hstack :gap 8 :padding 0
+                                :children (list vm-sp
+                                                (make-instance 'ui-vstack :raised-p t :gap 4 :padding 6 :weight 1
+                                                  :children (list (make-instance 'ui-label :font :ui-bold :text "SBCL & Generix Runtime")
+                                                                  vm-m
+                                                                  (make-instance 'ui-vstack :well-p t :gap 0 :padding 4
+                                                                    :children (list (vm-stats-label app)
+                                                                                    (vm-hooks-label app)
+                                                                                    (vm-runtime-label app))))))))
+         (vm-view (make-instance 'ui-vstack :gap 4 :padding 4
+                                 :children (list vm-tools (vm-status-label app) vm-top
+                                                 (make-instance 'ui-label :font :ui-bold :text "Live SBCL Threads (click to inspect / splice)")
+                                                 (scroller vm-tbl)))))
+    ;; Wire slots
+    (setf (slot-value app 'table) table
+          (slot-value app 'proc-tree) ptree
+          (slot-value app 'table-scroller) tbl-scroll
+          (slot-value app 'tree-scroller) tree-scroll
+          (slot-value app 'tree-toggle-btn) tree-btn
+          (slot-value app 'live-toggle-btn) live-btn
+          (slot-value app 'filter) field
+          (slot-value app 'terminate) kill-term
+          (slot-value app 'kill-btn) kill-hard
+          (slot-value app 'freeze-btn) freeze-btn
+          (slot-value app 'parent-btn) parent-btn
+          (slot-value app 'detail-overview) ov-table
+          (slot-value app 'detail-children) ch-table
+          (slot-value app 'detail-fds) fd-table
+          (slot-value app 'detail-maps) mp-table
+          (slot-value app 'detail-threads) th-table
+          (slot-value app 'mini-cpu-spark) mini-cpu
+          (slot-value app 'mini-mem-meter) mini-mem
+          (slot-value app 'mini-gpu-meter) mini-gpu
+          (slot-value app 'mini-sbcl-meter) mini-sbcl
+          (slot-value app 'hw-cpu-spark) hw-cpu
+          (slot-value app 'hw-mem-spark) hw-mem
+          (slot-value app 'hw-disk-spark) hw-dsk
+          (slot-value app 'hw-net-spark) hw-net
+          (slot-value app 'hw-ram-meter) hw-ram
+          (slot-value app 'hw-swap-meter) hw-swp
+          (slot-value app 'hw-psi-cpu-meter) psi-c
+          (slot-value app 'hw-psi-mem-meter) psi-m
+          (slot-value app 'hw-psi-io-meter) psi-i
+          (slot-value app 'hw-cores-box) cores-box
+          (slot-value app 'hw-gpu-meter) gpu-m
+          (slot-value app 'hw-vram-meter) vram-m
+          (slot-value app 'hw-gpu-spark) gpu-sp
+          (slot-value app 'hw-thermals-box) therm-box
+          (slot-value app 'device-tree) dev-tree
+          (slot-value app 'device-detail-table) dev-detail
+          (slot-value app 'vm-heap-spark) vm-sp
+          (slot-value app 'vm-heap-meter) vm-m
+          (slot-value app 'vm-threads-table) vm-tbl
+          ;; Initial visibility: Flat table visible, Tree hidden
+          (ui-visible-p tree-scroll) nil
+          ;; Wire callbacks
+          (ui-action table) (lambda (n) (declare (ignore n)) (disarm app) (update-process-detail app))
+          (ui-action ptree) (lambda (n) (declare (ignore n)) (disarm app) (update-process-detail app))
+          (ui-action ch-table) (lambda (n)
+                                 (let ((c (ui-value n)))
+                                   (when (typep c 'os-process) (jump-to-process app c))))
+          (ui-action dev-tree) (lambda (n) (declare (ignore n)) (update-device-detail app)))
+    (ui-attach (ui-app-root app)
+               (make-instance 'inspector-tabs :app app :id :tabs
+                              :titles '("Processes" "Services" "Hardware" "Devices" "Lisp VM")
+                              :children (list process-view service-view hw-view dev-view vm-view)))
+    (pushnew app *active-monitors*)
+    (generix.session:register-session-poller :activity-monitor 'poll-activity-monitors)
     (refresh-processes app)))
 
-(define-application process-inspector (:title "Process & Service Inspector" :default-activity :dev)
-  "Inspect Linux processes and lilac-init services."
+(defun active-primary-table (app)
+  (let ((tab (ui-selected-index (first (ui-children (ui-app-root app))))))
+    (case tab
+      (0 (if (tree-mode-p app) (process-tree-widget app) (process-table app)))
+      (1 (service-table app))
+      (3 (device-tree-widget app))
+      (4 (vm-threads-table app))
+      (t nil))))
+
+(defun active-selected-object (app)
+  (let ((tbl (active-primary-table app)))
+    (when tbl (ui-value tbl))))
+
+(defun refresh-active-tab (app)
+  (let ((tab (ui-selected-index (first (ui-children (ui-app-root app))))))
+    (case tab
+      (0 (refresh-processes app))
+      (1 (refresh-services app))
+      (2 (sample-host-telemetry (app-telemetry app)) (update-telemetry-widgets app))
+      (3 (refresh-devices app))
+      (4 (sample-host-telemetry (app-telemetry app)) (update-telemetry-widgets app)))))
+
+(defmethod generix.windows:app-handle-key ((app process-inspector-app) win eng kc ks mods state)
+  (let* ((root (ui-app-root app))
+         (focused (ui-focused-node root))
+         (tabs (first (ui-children root)))
+         (in-filter-p (eq focused (process-filter-input app))))
+    ;; Filter box escape / enter handoff
+    (when (and (= state 1) in-filter-p (zerop (logand mods #x4c)))
+      (cond
+        ((= ks #xff1b) ;; Escape: clear filter first, then unfocus to table
+         (if (plusp (length (ui-value focused)))
+             (setf (ui-value focused) "")
+             (let* ((tbl (active-primary-table app))
+                    (row (and tbl (or (find (ui-value tbl) (ui-children tbl) :key #'ui-object :test #'eql)
+                                      (first (ui-children tbl))))))
+               (ui-focus root row)))
+         (play-cue :click)
+         (return-from generix.windows:app-handle-key t))
+        ((= ks #xff0d) ;; Return: keep filter, move focus to first/selected row
+         (let* ((tbl (active-primary-table app))
+                (row (and tbl (or (find (ui-value tbl) (ui-children tbl) :key #'ui-object :test #'eql)
+                                  (first (ui-children tbl))))))
+           (when row
+             (setf (ui-value tbl) (ui-object row))
+             (ui-focus root row)
+             (update-process-detail app)))
+         (play-cue :click)
+         (return-from generix.windows:app-handle-key t))))
+    ;; When typing in a text input, let the text input consume keys normally.
+    (when (typep focused 'ui-text-input)
+      (return-from generix.windows:app-handle-key (call-next-method)))
+    ;; Hacker single-key shortcuts when not typing in an input
+    (when (and (= state 1) (zerop (logand mods #x4c)))
+      (cond
+        ((= ks #x2f) ;; '/' -> focus filter on Processes tab
+         (unless (= 0 (ui-selected-index tabs)) (setf (ui-selected-index tabs) 0))
+         (ui-focus root (process-filter-input app))
+         (play-cue :click)
+         (return-from generix.windows:app-handle-key t))
+        ((= ks #x72) ;; 'r' -> refresh active tab
+         (refresh-active-tab app)
+         (play-cue :click)
+         (return-from generix.windows:app-handle-key t))
+        ((and (= ks #x74) (= 0 (ui-selected-index tabs))) ;; 't' -> toggle flat/tree
+         (toggle-tree-mode app)
+         (return-from generix.windows:app-handle-key t))
+        ((= ks #x20) ;; Space -> toggle Live / Paused
+         (unless (typep focused 'ui-button)
+           (toggle-live-mode app)
+           (return-from generix.windows:app-handle-key t)))
+        ((and (<= #x31 ks #x35)) ;; '1'..'5' -> switch tabs
+         (setf (ui-selected-index tabs) (- ks #x31))
+         (play-cue :click)
+         (return-from generix.windows:app-handle-key t))
+        ((or (= ks #x6a) (= ks #xff54)) ;; 'j' / Down -> next row in active table
+         (let ((tbl (active-primary-table app)))
+           (when tbl (table-move-selection tbl 1) (return-from generix.windows:app-handle-key t))))
+        ((or (= ks #x6b) (= ks #xff52)) ;; 'k' / Up -> prev row in active table
+         (let ((tbl (active-primary-table app)))
+           (when tbl (table-move-selection tbl -1) (return-from generix.windows:app-handle-key t))))
+        ((= ks #x69) ;; 'i' -> inspect selected presentation
+         (let ((obj (active-selected-object app)))
+           (when obj (inspect-object-now obj) (return-from generix.windows:app-handle-key t))))
+        ((= ks #x73) ;; 's' -> splice selected presentation
+         (let ((obj (active-selected-object app)))
+           (when obj (splice-object-now obj) (return-from generix.windows:app-handle-key t))))
+        ((and (= ks #x67) (= 4 (ui-selected-index tabs))) ;; 'g' on Lisp VM -> Run Full GC
+         (run-vm-gc app)
+         (return-from generix.windows:app-handle-key t))))
+    (call-next-method)))
+
+(define-application process-inspector (:title "Activity Monitor" :default-activity :dev)
+  "Inspect Linux processes, hardware telemetry, sysfs device tree, lilac-init services, and the live SBCL VM."
   (make-instance 'process-inspector-app))
 
 (define-command open-process-inspector ((object presentation-object)) ()
-  "Open a live Process & Service Inspector in the current Activity."
+  "Open a live Activity Monitor in the current Activity."
   (declare (ignore object))
   (let ((s generix.session:*active-session*))
     (when s

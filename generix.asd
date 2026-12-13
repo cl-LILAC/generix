@@ -77,13 +77,15 @@
     :components ((:file "file-browser")))))
 
 (asdf:defsystem "generix/process-inspector"
-  :description "Pure-Lisp /proc process table and lilac-init service inspector"
-  :version "0.1.0"
+  :description "Activity Monitor v2: pure-Lisp /proc process drill-down, hardware telemetry, /sys device tree, lilac-init services, and SBCL VM monitor"
+  :version "0.2.0"
   :depends-on ("generix/core")
   :components
   ((:module "apps/process-inspector"
     :serial t
-    :components ((:file "process-inspector")))))
+    :components ((:file "telemetry")
+                 (:file "device-tree")
+                 (:file "process-inspector")))))
 
 (asdf:defsystem "generix/ai-quota"
   :description "Passive AI model quota bar instrument and detail view (kde-ai-quota port)"

@@ -686,6 +686,11 @@
            #:ui-vstack #:ui-hstack #:ui-split-pane #:ui-tab-view #:ui-scroll-view
            #:ui-label #:ui-divider #:ui-button #:ui-toggle #:ui-radio-group #:ui-slider
            #:ui-text-input #:ui-presentation-chip #:ui-tree #:ui-table #:ui-sparkline
+           #:ui-bar-meter #:meter-maximum #:meter-readout #:meter-color-role
+           #:ui-secondary-samples #:spark-maximum #:spark-title #:spark-readout #:spark-color-role #:spark-secondary-role
+           #:table-headers #:table-column-weights #:table-sort-keys #:table-sort-key
+           #:table-sort-ascending #:table-on-sort #:tree-expanded #:table-move-selection
+           #:label-font #:label-color-role #:theme-role-color
            #:ui-value #:ui-action #:ui-selected-index #:ui-sash-position
            #:ui-scroll-x #:ui-scroll-y #:ui-rows #:ui-samples #:ui-draw-x #:ui-draw-y))
 

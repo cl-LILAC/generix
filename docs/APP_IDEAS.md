@@ -3,7 +3,35 @@
 Future native `generix.ui` desktop applications and utilities to build as Generix matures.
 All desktop apps live under `apps/<name>/` as standalone ASDF subsystems (`generix/<name>`) so they share `generix.ui`, `generix.theme`, and `generix.protocol` cleanly on Linux today and inside `lilac-os` tomorrow.
 
-## Screenshot & Region Capture Utility
+## Guiding Principles
+
+1. **Common Lisp First, Explicit Exceptions:** Built-in desktop apps should be almost exclusively Common Lisp and deeply integrated into Generix (Presentations, Object Inspector, Workbench/REPL splicing, `present-to-agent`, live redefinition). There are plenty of great standalone Linux apps already—only build a Generix-native app when the Lisp-machine angle adds real value. Whenever a non-Lisp dependency is warranted (thin C codec/media/compositor shims, audited security CLIs, system tools, non-Lisp mobile platforms, or ToS-gated web services), call the exception out explicitly.
+2. **Promote Shared Patterns into `generix.ui`:** When a capability built for one app turns out to be useful in another, use good judgment to extract and generalize it into `generix.ui` instead of accumulating near-identical per-app widgets (see [Toolkit Promotion Candidates](#toolkit-promotion-candidates-generixui) below).
+3. **Hacker Juice & Tactile Craft:** Apps should feel *alive*, flashy, and genuinely fun to operate for classic MIT-sense hackers—live oscilloscopes, tactile Motif/hardware gauges, crisp micro-feedback, instant drill-down, keyboard-first flow, and zero-dead-text presentations.
+
+---
+
+## Core Daily-Driver Apps
+
+### Activity Monitor ("Activity Dashboard")
+- **Status:** Evolves existing `generix/process-inspector` prototype (`apps/process-inspector/process-inspector.lisp`).
+- **Goal:** Full-window companion to the Front Panel Host Activity widget:
+  - Sortable `ps` process table with deep drill-down (ancestry tree, threads, open file descriptors/sockets, memory maps/PSS, cgroup, redacted env view, signal/renice controls).
+  - `btop`/`htop`-style hardware telemetry (per-core CPU, RAM/swap/PSI, GPU/VRAM, disk I/O, network sparklines).
+  - **Device Tree** explorer (`/sys/bus/{pci,usb}`, DRM outputs/GPUs, block/NVMe devices, network links) modeled as inspectable CLOS objects.
+- **Lisp Machine Twist:** Displays live SBCL heap/arena/GC/thread, Layer 2 worker, and `guarded-hook` telemetry right alongside Linux kernel processes, with one-click Object Inspector and `M-.` jump-to-source on Generix internal tasks.
+- **Explicit Exceptions:** None required on Linux (`/proc`, `/sys`, `pidfd` syscalls directly from SBCL; `lilac-init` control socket).
+
+### Native File Browser ("Finder / Dolphin × Dired")
+- **Status:** Evolves existing `generix/file-browser` prototype (`apps/file-browser/file-browser.lisp`).
+- **Goal:** Daily-driver GUI file manager with Places/Bookmarks sidebar, clickable breadcrumbs, list/column views, inline file preview pane (text/code, images, git status, metadata), async copy/move/rename/trash/mkdir, open-with, and "Open Shell / Workbench Here".
+- **Lisp Machine Twist:**
+  - Every file, folder, and archive is a typed presentation (`fs-entry`, `fs-directory`, `fs-lisp-file`, `fs-image-file`, `git-repo`).
+  - Drag or splice any selected file straight into the Generix Workbench REPL or Shell (`#P"/path/to/file"`), or send to an agent via `present-to-agent`.
+  - Filter or batch-operate on the current view with live Lisp predicates (e.g., `(lambda (f) (> (entry-size f) 1048576))`) and Dired-style mark-and-act commands.
+- **Explicit Exceptions:** Shares the thin image decode shim with Image Viewer for thumbnail/preview rendering.
+
+### Screenshot & Region Capture Utility
 - **Goal:** First-class native screenshot tool integrated directly into the compositor (`wlr_output` / scene-graph readback, zero external `grim`/`slurp` dependency required).
 - **Modes:** Full output, active window (by clicking a window presentation), interactive drag-select region overlay (rendered via `generix.ui` with live pixel coordinates and dimensions).
 - **Lisp Machine Twist:** Every captured screenshot becomes a first-class typed presentation (`generix-screenshot`) that can be:
@@ -11,39 +39,84 @@ All desktop apps live under `apps/<name>/` as standalone ASDF subsystems (`gener
   - Saved to `~/Pictures/Screenshots/`
   - Published directly as a Switchyard artifact
   - Sent straight to an AI coding agent via `present-to-agent`
-  - Annotated lightly (arrows/boxes/text callouts) in place before saving or sharing
+  - Annotated lightly (arrows/boxes/text callouts/crop) in place before saving or sharing
 - **Keybinds:** `Print` / `Super+Shift+s` (region capture), `Super+Print` (active window).
+- **Explicit Exceptions:** Compositor framebuffer readback lives in the thin C11 HAL shim (`c/hal_wlroots.c`).
 
-## Native File Browser ("Finder / Dolphin × Dired")
-- **Goal:** Daily-driver GUI file manager (`generix/file-browser`, evolved from the existing prototype) with Places/Bookmarks sidebar, clickable breadcrumbs, list/column views, inline file preview pane (text, images, metadata), copy/move/rename/delete/mkdir, open-with, and "Open Terminal / Workbench Here".
+### Image Viewer & Pixel Loupe
+- **Goal:** Fast, zero-bloat viewer for PNG/JPG/BMP/WebP/SVG with smooth zoom/pan, fit-to-window, directory filmstrip, and pixel-grid loupe mode.
 - **Lisp Machine Twist:**
-  - Every file, folder, and archive is a typed presentation (`pathname`, `git-repo`, `lisp-source`, `image-file`).
-  - Drag or splice any selected file straight into the Generix Super-Workbench REPL to insert `#P"/path/to/file"`.
-  - Filter or batch-operate on the current view with live Lisp predicates (e.g. `(lambda (f) (> (file-size f) 1048576))`) or Dired-style mark-and-act commands.
+  - Pixel color picker produces live `#xAARRGGBB` color presentations you can drop directly into `generix.theme` or inspect in the Workbench.
+  - Natural companion to Screenshot (preview/annotate) and File Browser (inline image preview), plus pixel-art / UI mockup inspection.
+- **Explicit Exceptions:** Thin C image decode shim (`stb_image` or `libpng`/`libjpeg`/`libwebp`) for fast decoding into BGRA surfaces.
 
-## Lisp Calc ("Paper Tape × HP-48")
+### Lisp Calc ("Paper Tape × HP-48 × Symbolics")
 - **Goal:** Crisp Motif scientific & programmer desktop calculator with algebraic + RPN modes and a scrollable paper tape.
 - **Lisp Machine Twist:**
-  - Backed directly by Common Lisp numbers: exact rationals (`1/3 + 1/6 => 1/2`), arbitrary-precision bignums, complex numbers, hex/octal/binary bitfield inspector (handy for `lilac-os` kernel & driver work), and unit conversions.
-  - Every result on the tape is a live presentation clickable/spliceable into the REPL or other apps, and custom buttons/formulas can be defined live in Lisp.
+  - Backed directly by Common Lisp's numeric tower: exact rationals (`1/3 + 1/6 => 1/2`), arbitrary-precision bignums, complex numbers, hex/octal/binary bitfield/register inspector (handy for `lilac-os` kernel & driver work and retro dev), and unit conversions.
+  - Every result on the tape is a live presentation clickable/spliceable into the REPL or other apps, and custom buttons/formulas can be `defun`'d live in Lisp.
+- **Explicit Exceptions:** None (100% pure Common Lisp).
 
-## Image Viewer & Pixel Loupe
-- **Goal:** Fast, zero-bloat viewer for PNG/JPG/BMP/SVG with smooth zoom/pan, fit-to-window, directory filmstrip, and pixel-grid loupe mode.
-- **Lisp Machine Twist:**
-  - Pixel color picker produces live `#xAARRGGBB` color presentations you can drop directly into the Theme Engine or inspect in the Workbench.
-  - Natural companion to the Screenshot Utility and pixel-art / UI mockup inspection.
-
-## Hardware Rack / Control Center
+### Hardware Rack / Control Center
 - **Goal:** Unified Motif hardware control deck for PipeWire per-app audio mixer & output selection, display brightness, battery/power profiles, and Wi-Fi/Bluetooth quick toggles.
-- **Lisp Machine Twist:**
-  - Clean backend protocol (`hardware-control-protocol`) talking to Linux sysfs/PipeWire/NetworkManager today and native `lilac-os` device services tomorrow.
+- **Lisp Machine Twist:** Clean backend protocol (`hardware-control-protocol`) talking to Linux sysfs/PipeWire/`iwd`/BlueZ today and native `lilac-os` device services tomorrow.
+- **Explicit Exceptions:** Talks to existing Linux hardware daemons/CLIs (`wpctl`/`pw-dump`, `iwd`, `bluetoothctl`, sysfs) behind the CLOS protocol.
 
-## Calendar, Clock & Agenda Popover
-- **Goal:** Popover attached to the Front Panel Clock widget showing a crisp month grid, timezones, and daily agenda/reminders.
-- **Lisp Machine Twist:**
-  - Clicking any date opens or creates the linked SilverBullet / Switchyard daily note directly inside the Generix Super-Workbench.
+---
 
-## Deep System Monitor ("Activity Dashboard")
-- **Goal:** Full-window companion to the Front Panel Host Activity widget with live CPU/GPU/RAM/Disk/Network sparklines, sortable process tree, signal/renice controls, and open file descriptors.
-- **Lisp Machine Twist:**
-  - Displays live SBCL heap/arena/GC/thread & hook-guard telemetry right alongside Linux kernel processes, with one-click Object Inspector access on Generix internal tasks.
+## System, Media & Everyday Utilities
+
+### Generix Epoch (Snapshot Manager & World Timeline — Btrfs GUI)
+- **Goal:** Native GUI for Btrfs (the planned default filesystem for `lilac-os`) covering subvolumes, scheduled/manual snapshots, read-only diff inspection, `btrfs send/receive` backups, scrub/balance status, and bootable rollback.
+- **Lisp Machine Twist:** Directly realizes `lilac-os` Pillar 2 (*Persistent, Rollbackable World*) by pairing **Btrfs filesystem snapshots** with **Generix config states and SBCL world generations** into one unified **World Timeline**. Users can inspect snapshot diffs as live `fs-entry` presentations, open historical files side-by-side in Workbench, and annotate/tag generations before risky changes.
+- **Explicit Exceptions:** Invokes `btrfs` tooling (and/or Snapper/privilege-escalation boundary) behind a `snapshot-protocol` CLOS seam rather than reimplementing filesystem management in Lisp.
+
+### Calendar, Clock & Agenda
+- **Goal:** Popover attached to the Front Panel Clock widget (plus expandable full-window calendar/agenda view) showing a crisp month grid, timezones, and daily agenda/reminders.
+- **Backends:** **Portable calendar formats only** — local `.ics` (iCalendar) files and standard CalDAV behind a `calendar-backend-protocol`. Intentionally skips proprietary OAuth flows (no Google Calendar OAuth integration).
+- **Lisp Machine Twist:** Dates and events are live presentations; clicking any date opens or creates the linked SilverBullet / Switchyard daily note directly inside the Generix Workbench, and upcoming events can fire desktop hooks or Front Panel indicators.
+- **Explicit Exceptions:** None beyond standard HTTP/TLS if/when CalDAV sync is enabled.
+
+### Winamp-Style Music Player (Dual-Mode Audio Deck)
+- **Goal:** Tactile Motif/Winamp-inspired music deck (compact faceplate, LCD scroll ticker, transport, EQ, playlist editor, shade mode, live spectrum analyzer / oscilloscope) built around two **100% ToS-clean** modes:
+  1. **Native Player Mode:** Plays local libraries (FLAC, MP3, OGG, Opus, plus chiptune formats like VGM/GBS/NSF), Internet radio (Icecast/SomaFM), and self-hosted **OpenSubsonic / Navidrome / Jellyfin / MPD** servers.
+  2. **"Winamp Cockpit" Mode (for YouTube Music & web players):** Controls the official YouTube Music web player running in a pinned Nyxt buffer (via `generix/nyxt-bridge`) or any MPRIS2-enabled browser/PWA, while tapping **PipeWire's audio output** to drive a real-time FFT spectrum analyzer / oscilloscope. Keeps YouTube Music completely ToS-compliant (zero `yt-dlp` scraping or unofficial stream extraction) while delivering the full Winamp desktop experience.
+- **Lisp Machine Twist:** Tracks, playlists, and radio stations are typed presentations (`audio-track`, `playlist`) usable from the Command Palette, Front Panel mini-transport, or Lisp hooks (e.g., auto-pause or activity-linked playlists).
+- **Explicit Exceptions:** Thin native audio playback/decode shim (`libmpv` or PipeWire + decoders) and PipeWire monitor tap for FFT visualization; official web playback stays inside Nyxt/browser for streaming services.
+
+### Weather App
+- **Goal:** Lightweight Front Panel weather instrument (current temp + condition icon) that opens a clean Motif forecast card (hourly, 7-day, severe weather alerts, optional radar image) over keyless/open feeds (Open-Meteo, NWS).
+- **Lisp Machine Twist:** Forecast and alert objects are presentations polled on the same zero-cons async worker pattern as `generix/ai-quota`, hookable into Front Panel alert lamps or daily notes.
+- **Explicit Exceptions:** None (HTTP JSON client + optional radar image via shared image decoder).
+
+### Phone Companion / KDE Connect Equivalent (*Working names: Generix Relay / Generix Courier*)
+- **Goal:** Lightweight personal bridge between an Android phone and Generix: bidirectional clipboard sync, phone notifications forwarded as Generix toasts, quick file/URL share, media remote, battery/status indicator, and "Ring My Phone". Deliberately distinct from Switchyard's infrastructure/ADB fleet-ops tooling.
+- **Lisp Machine Twist:** Incoming notifications, links, and shared files become live Generix presentations, and any Generix presentation (`fs-entry`, URL, `generix-screenshot`) can implement a `send-to-phone` command.
+- **Explicit Exceptions:** The Android companion app is written in **Kotlin** (non-Lisp platform exception) speaking a small, authenticated LAN/Tailscale protocol to the Common Lisp desktop daemon.
+
+---
+
+## Deferred (Recorded for Later)
+
+### Passwords App (Bitwarden First)
+- **Status:** Deferred until core desktop apps and security plumbing mature; recorded here so the architectural and security boundaries are clear up front.
+- **Goal:** Fast Motif vault browser and palette quick-picker for looking up credentials, TOTP codes, and secure notes without leaving Generix.
+- **Lisp Machine Twist:** Clean `vault-protocol` CLOS interface so **Bitwarden** is the first backend and KeePassXC / `pass` / others can plug in cleanly later; integrates into the Command Palette (`Super+p`) and auto-expiring Wayland clipboard copy.
+- **Explicit Exceptions & Security Boundaries:**
+  - Wraps the **official `bw` CLI binary** behind `vault-protocol` — never reimplements vault cryptography, KDF, or sync protocol in Common Lisp.
+  - Only opaque `vault-entry` metadata (title, username, folder, ID) enters presentations. Secret material must **never** be exposed to `serialize-for-agent`, presentation print strings, REPL history, or debug logs.
+  - Clipboard copies auto-clear after a short timer (verifying clipboard ownership first), and vault sessions lock on idle/suspend.
+
+---
+
+## Toolkit Promotion Candidates (`generix.ui`)
+
+As these apps are built, prefer promoting recurring UI mechanics into `generix.ui` (typically when a second app needs the same pattern) rather than duplicating custom controls:
+
+- **`ui-image-viewport`**: Pan/zoom/fit/pixel-grid BGRA canvas view (Image Viewer, Screenshot preview/annotation, File Browser preview, Weather radar, Music Player album art).
+- **Sortable/filterable `ui-table` headers**: Column sorting, widths, and filter bars (Activity Monitor, File Browser, Snapshot Manager, Switchyard, Passwords).
+- **`ui-breadcrumb-bar`**: Clickable path/hierarchy bar (File Browser, Snapshot Manager, Docs).
+- **`ui-bar-meter` / multi-series `ui-sparkline`**: Telemetry bars, VU meters, and FFT spectrum strips (Activity Monitor, Winamp Player, Hardware Rack, Weather).
+- **`ui-calendar-grid`**: Reusable month grid with clickable date presentations (Calendar/Agenda, Snapshot Manager timeline, Workbench Notes).
+- **Inline confirmation / countdown banner**: Shared destructive-action / revert guard (File Browser, Snapshot Manager, Activity Monitor, Displays KEEP/REVERT).
+- **`ui-secret-input`**: Masked text entry that skips history/serialization (Passwords, pairing/unlock prompts).
