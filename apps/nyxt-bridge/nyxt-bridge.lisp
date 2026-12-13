@@ -1,5 +1,6 @@
-;;;; Native Nyxt desk. Only the transport thread touches sockets. The desktop
-;;;; publishes complete snapshots and owns every presentation and UI node.
+;;;; Native Nyxt desk & bidirectional bridge.
+;;;; Only transport/listener threads touch sockets. The desktop publishes
+;;;; complete snapshots and owns every presentation and UI node.
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (require :sb-bsd-sockets)
   (require :sb-posix))
@@ -10,7 +11,10 @@
                     (#:session #:generix.session) (#:wm #:generix.tier1)
                     (#:wb #:generix.workbench) (#:fp #:generix.front-panel))
   (:export #:*nyxt-socket-path* #:*nyxt-endpoint* #:*nyxt-transport* #:*nyxt-timeout*
+           #:*nyxt-events-socket-path*
            #:nyxt-connected-p #:refresh-nyxt #:poll-nyxt #:nyxt-busy-p
+           #:nyxt-start-event-listener #:nyxt-stop-event-listener #:nyxt-event-listener-running-p
+           #:nyxt-handle-event
            #:nyxt-buffer #:nyxt-bookmark #:nyxt-history-entry #:nyxt-resource
            #:nyxt-id #:nyxt-title #:nyxt-url #:nyxt-mode #:nyxt-excerpt
            #:nyxt-buffers #:nyxt-bookmarks #:nyxt-history #:active-nyxt-buffer
@@ -21,6 +25,7 @@
 (in-package #:generix.nyxt-bridge)
 
 (defvar *nyxt-socket-path* nil "Override the dedicated Generix bridge socket.")
+(defvar *nyxt-events-socket-path* nil "Override the reverse Nyxt->Generix event socket.")
 (defvar *nyxt-endpoint* nil
   "Override the local Nyxt socket path, or use (:tcp PORT) for a loopback
 raw Lisp evaluator returning one printed result line (not a Swank port).")
@@ -29,12 +34,20 @@ raw Lisp evaluator returning one printed result line (not a Swank port).")
 (define-condition oversized-reply (error) ()
   (:report "Nyxt reply exceeds the 512 KiB limit."))
 
+(defun runtime-generix-dir ()
+  (format nil "~A/generix"
+          (or (uiop:getenvp "XDG_RUNTIME_DIR")
+              (format nil "/run/user/~D" (sb-posix:getuid)))))
+
 (defun endpoint ()
   (or *nyxt-endpoint* *nyxt-socket-path*
       (uiop:getenvp "GENERIX_NYXT_SOCKET")
-      (format nil "~A/generix/nyxt-bridge.sock"
-              (or (uiop:getenvp "XDG_RUNTIME_DIR")
-                  (format nil "/run/user/~D" (sb-posix:getuid))))))
+      (format nil "~A/nyxt-bridge.sock" (runtime-generix-dir))))
+
+(defun events-socket-path ()
+  (or *nyxt-events-socket-path*
+      (uiop:getenvp "GENERIX_NYXT_EVENTS_SOCKET")
+      (format nil "~A/nyxt-events.sock" (runtime-generix-dir))))
 
 (defun send-source (socket source)
   (let ((bytes (sb-ext:string-to-octets source :external-format :utf-8)))
@@ -124,7 +137,7 @@ strings (id title url mode excerpt). A splice returns (\"splice\" row).")
                    (#\N (unless (and (<= (+ pos 3) (length text))
                                      (string= "NIL" text :start2 pos :end2 (+ pos 3)))
                           (error "Invalid atom"))
-                        (incf pos) nil)
+                        (incf pos 3) nil)
                    (otherwise (error "Expected string or list")))))
         (prog1 (item 0) (when (peek) (error "Trailing Nyxt data")))))))
 
@@ -135,38 +148,70 @@ strings (id title url mode excerpt). A splice returns (\"splice\" row).")
              always (and (<= (length s) limit)
                          (every (lambda (ch) (>= (char-code ch) 32)) s)))))
 
+(defun valid-snapshot-p (data)
+  (and (listp data) (= 5 (length data))
+       (equal "snapshot" (first data))
+       (stringp (second data))
+       (loop for rows in (cddr data)
+             always (and (listp rows) (<= (length rows) 200)
+                         (every #'valid-row-p rows)
+                         (= (length rows) (length (remove-duplicates rows :key #'car
+                                                                         :test #'equal)))))))
+
 (defun decode-reply (operation text)
   (let ((data (parse-reply text)))
     (unless (and (listp data)
                  (case operation
-                   (:snapshot
-                    (and (= 5 (length data)) (equal "snapshot" (first data)) (stringp (second data))
-                         (loop for rows in (cddr data)
-                               always (and (listp rows) (<= (length rows) 200)
-                                           (every #'valid-row-p rows)
-                                           (= (length rows) (length (remove-duplicates rows :key #'car
-                                                                                           :test #'equal)))))))
+                   (:snapshot (valid-snapshot-p data))
                    (:splice (and (= 2 (length data)) (equal "splice" (first data))
                                  (valid-row-p (second data))))
                    (otherwise (equal data '("ok")))))
       (error "Invalid Nyxt result"))
     data))
 
-;;; Source is read only by Nyxt. Keep package names out of the Generix reader.
-;;; Bookmark and distinct history URLs are their stable IDs. For Nyxt 3 use
-;;; history-initial-suggestions when the newer history API isn't available.
+(defun decode-event (text)
+  "Validate an incoming Nyxt->Generix event against an explicit allowlist.
+Never evaluates code or interns symbols from the wire."
+  (let ((data (parse-reply text)))
+    (unless (and (listp data) (stringp (first data)))
+      (error "Invalid Nyxt event"))
+    (let ((tag (first data)))
+      (cond
+        ((equal tag "snapshot")
+         (unless (valid-snapshot-p data) (error "Invalid Nyxt snapshot event"))
+         data)
+        ((member tag '("splice-workbench" "splice-notes" "present-agent" "inspect-buffer")
+                 :test #'equal)
+         (unless (and (= 2 (length data)) (valid-row-p (second data)))
+           (error "Invalid Nyxt row event"))
+         data)
+        ((member tag '("open-desk" "cycle-theme") :test #'equal)
+         (unless (= 1 (length data)) (error "Invalid Nyxt action event"))
+         data)
+        (t (error "Unknown Nyxt event ~S" tag))))))
+
+;;; Source is read only by Nyxt. Keep version-specific Nyxt symbols out of the
+;;; reader so package-locked Nyxt 5 (which removed CURRENT-BUFFER) never errors.
+;;; Bookmark and distinct history URLs are their stable IDs.
 (defun browser-source (body)
   (format nil
-  "(let ((current (nyxt::current-buffer)))
+  "(let* ((cb-fn (find-symbol \"CURRENT-BUFFER\" :nyxt))
+          (cw-fn (find-symbol \"CURRENT-WINDOW\" :nyxt))
+          (buf-sym (or (find-symbol \"BUFFER\" :nyxt) (find-symbol \"ACTIVE-BUFFER\" :nyxt)))
+          (win (and cw-fn (fboundp cw-fn) (ignore-errors (funcall cw-fn))))
+          (current (or (and cb-fn (fboundp cb-fn) (ignore-errors (funcall cb-fn)))
+                       (and win buf-sym (slot-exists-p win buf-sym) (slot-boundp win buf-sym)
+                            (slot-value win buf-sym))
+                       (first (nyxt::buffer-list)))))
      (labels ((clean (s n)
                 (let ((s (if (stringp s) s \"\")))
-                  (substitute-if #\\Space (subseq s 0 (min n (length s)))
-                                 (lambda (c) (< (char-code c) 32)))))
+                  (substitute-if #\\Space (lambda (c) (< (char-code c) 32))
+                                 (subseq s 0 (min n (length s))))))
               (key (b) (princ-to-string (nyxt::id b)))
               (row (item bufferp)
-                (let ((url (nyxt::render-url (nyxt::url item))))
-                  (when (and (<= (length url) 4096) (or bufferp (plusp (length url))))
-                    (list (if bufferp (key item) url) (clean (nyxt::title item) 512) url
+                (let ((url (ignore-errors (nyxt::render-url (nyxt::url item)))))
+                  (when (and (stringp url) (<= (length url) 4096) (or bufferp (plusp (length url))))
+                    (list (if bufferp (key item) url) (clean (ignore-errors (nyxt::title item)) 512) url
                       (if bufferp (clean (format nil \"~~{~~(~~A~~)~~^, ~~}\"
                         (mapcar (lambda (m) (class-name (class-of m))) (nyxt::modes item))) 256) \"\")
                       (if (and bufferp (or (eq bufferp :splice) (eq item current)))
@@ -179,15 +224,19 @@ strings (id title url mode excerpt). A splice returns (\"splice\" row).")
        ~A))" body))
 
 (defun snapshot-source ()
-  ;; Do not intern a version-specific missing symbol in Nyxt's locked package.
+  ;; Do not intern version-specific symbols in Nyxt's locked package.
   (browser-source
-   "(let ((recent (find-symbol \"RECENT-HISTORY-ENTRIES\" :nyxt)))
+   "(let* ((recent (find-symbol \"RECENT-HISTORY-ENTRIES\" :nyxt))
+           (legacy (find-symbol \"HISTORY-INITIAL-SUGGESTIONS\" :nyxt))
+           (bm-pkg (find-package \"NYXT/MODE/BOOKMARK\"))
+           (bm-fn (and bm-pkg (find-symbol \"BOOKMARKS-FILE\" bm-pkg))))
       (list \"snapshot\" (if current (key current) \"\")
             (rows (nyxt::buffer-list) t)
-            (rows (when current (nfiles:content (nyxt/mode/bookmark::bookmarks-file current))))
-            (rows (if (and recent (fboundp recent))
-                      (funcall recent 150 nyxt::*browser*)
-                      (funcall (find-symbol \"HISTORY-INITIAL-SUGGESTIONS\" :nyxt))))))"))
+            (rows (when (and current bm-fn (fboundp bm-fn))
+                    (ignore-errors (nfiles:content (funcall bm-fn current)))))
+            (rows (ignore-errors
+                    (cond ((and recent (fboundp recent)) (funcall recent 150 nyxt::*browser*))
+                          ((and legacy (fboundp legacy)) (funcall legacy)))))))"))
 
 ;;; Presentation identity is scoped by endpoint, kind and persistent key.
 (defclass nyxt-resource ()
@@ -248,20 +297,36 @@ strings (id title url mode excerpt). A splice returns (\"splice\" row).")
             *message* (format nil "~D buffers    ~D bookmarks    ~D recent"
                                (length buffers) (length bookmarks) (length history))))))
 
+(defun nyxt-surface-p (entry)
+  "True when ENTRY is a mapped foreign Nyxt browser surface."
+  (and (not (eq :native (wm:surface-entry-kind entry)))
+       (let ((app-id (or (wm:surface-entry-app-id entry) ""))
+             (title (or (wm:surface-entry-title entry) "")))
+         (or (search "nyxt" app-id :test #'char-equal)
+             (member app-id '("nyxt" "engineer.atlas.Nyxt" "org.nyxt.Nyxt")
+                     :test #'string-equal)
+             (uiop:string-suffix-p title "Nyxt")
+             (search "－ Nyxt" title)
+             (search "- Nyxt" title)))))
+
 (defun focus-nyxt-window ()
   (when session:*active-session*
     (let* ((engine (session:session-engine session:*active-session*))
-           (entry (find-if (lambda (s)
-                             (and (not (eq :native (wm:surface-entry-kind s)))
-                                  (member (wm:surface-entry-app-id s)
-                                          '("nyxt" "engineer.atlas.Nyxt" "org.nyxt.Nyxt")
-                                          :test #'string-equal)))
+           (entry (find-if #'nyxt-surface-p
                            (wm:engine-list-all-active-surfaces engine))))
       (when entry
         (unless (eq (wm:surface-entry-activity entry) (wm:engine-active-activity engine))
           (invoke-command 'switch-activity (wm:surface-entry-activity entry)))
         (invoke-command 'raise-window entry)
-        (invoke-command 'focus-window entry)))))
+        (invoke-command 'focus-window entry)
+        (wm:engine-mark-dirty engine)
+        entry))))
+
+(defun notify-desktop (title body)
+  (let* ((pkg (find-package :generix.notifications))
+         (fn (and pkg (find-symbol "PUSH-NOTIFICATION" pkg))))
+    (when (and fn (fboundp fn))
+      (ignore-errors (funcall fn title body :source :nyxt)))))
 
 (defun workbench-note (row)
   ;; Always quote the data. Never evaluate web content or replace an edited document.
@@ -278,6 +343,172 @@ strings (id title url mode excerpt). A splice returns (\"splice\" row).")
           (ui-focus (ui-app-root app) (wb:workbench-code app))))
       (setf *message* (if window "Note added to Workbench" "Workbench unavailable"))
       note)))
+
+(defun workbench-markdown-note (row)
+  "Splice a Nyxt buffer as clean Markdown into Workbench Notes + clipboard."
+  (destructuring-bind (id title url mode excerpt) row
+    (declare (ignore mode))
+    (let* ((heading (if (plusp (length title)) title url))
+           (md (format nil "# ~A~%~%Source: <~A>~%~@[~%> ~A~%~]"
+                       heading url (and (plusp (length excerpt)) excerpt)))
+           (session session:*active-session*))
+      (when session
+        (ignore-errors
+          (generix.hal:backend-clipboard-set (session:session-backend session) md)))
+      (let ((window (invoke-command 'open-workbench nil)))
+        (when window
+          (let ((app (win:native-window-app window)))
+            (wb::select-buffer app (generix.editor:make-editor-buffer
+                                    :name (format nil "Nyxt ~A.md" id) :text md))
+            (ui-focus (ui-app-root app) (wb:workbench-code app))))
+        (setf *message* (if window "Markdown clipping added & copied" "Workbench unavailable"))
+        (notify-desktop "Nyxt → Notes" (format nil "Clipped ~A (copied to clipboard)" heading))
+        md))))
+
+(defun present-row-to-agent (row)
+  "Present a Nyxt buffer row to Generix Agent Desk if loaded."
+  (let* ((item (intern-row (endpoint) 'nyxt-buffer row))
+         (pkg (find-package :generix.agentic))
+         (present-fn (and pkg (find-symbol "PRESENT-TO-AGENT" pkg)))
+         (open-cmd (and pkg (find-symbol "OPEN-AGENTIC-DESK" pkg))))
+    (when (and present-fn (fboundp present-fn))
+      (ignore-errors (funcall present-fn item)))
+    (when (and open-cmd (find-command open-cmd))
+      (ignore-errors (invoke-command open-cmd nil)))
+    (setf *message* (format nil "Presented ~A to Agent Desk" (display-title item)))
+    (notify-desktop "Nyxt → Agent Desk" (display-title item))
+    item))
+
+(defun inspect-row-in-desktop (row)
+  "Intern a Nyxt buffer row and open it in the Generix Inspector."
+  (let ((item (intern-row (endpoint) 'nyxt-buffer row)))
+    (when (find-command 'open-inspector)
+      (ignore-errors (invoke-command 'open-inspector nil)))
+    (when (find-command 'inspect-anything)
+      (ignore-errors (invoke-command 'inspect-anything item)))
+    (setf *message* (format nil "Inspecting ~A" (display-title item)))
+    item))
+
+;;; Reverse Nyxt->Generix event listener (allowlisted, zero-eval, passive idle).
+(defvar *events-lock* (sb-thread:make-mutex :name "Nyxt incoming events"))
+(defvar *incoming-events* nil)
+(defvar *incoming-event-pending-p* nil)
+(defvar *event-listener-thread* nil)
+(defvar *event-listener-socket* nil)
+(defvar *event-listener-running-p* nil)
+(defvar *event-listener-path* nil)
+
+(defun nyxt-event-listener-running-p ()
+  (and *event-listener-running-p*
+       *event-listener-thread*
+       (sb-thread:thread-alive-p *event-listener-thread*)))
+
+(defun enqueue-incoming-event (event)
+  (sb-thread:with-mutex (*events-lock*)
+    (if (equal "snapshot" (first event))
+        (setf *incoming-events*
+              (nconc (delete "snapshot" *incoming-events* :key #'first :test #'equal)
+                     (list event)))
+        (when (< (length *incoming-events*) 32)
+          (setf *incoming-events* (nconc *incoming-events* (list event)))))
+    (setf *incoming-event-pending-p* t)))
+
+(defun drain-incoming-events ()
+  (sb-thread:with-mutex (*events-lock*)
+    (prog1 *incoming-events*
+      (setf *incoming-events* nil
+            *incoming-event-pending-p* nil))))
+
+(defun nyxt-handle-event (event)
+  "Apply one validated incoming Nyxt event on the compositor thread."
+  (let ((tag (first event)))
+    (cond
+      ((equal tag "snapshot")
+       (setf *status* :connected)
+       (publish-snapshot (endpoint) event))
+      ((equal tag "splice-workbench")
+       (workbench-note (second event)))
+      ((equal tag "splice-notes")
+       (workbench-markdown-note (second event)))
+      ((equal tag "present-agent")
+       (present-row-to-agent (second event)))
+      ((equal tag "inspect-buffer")
+       (inspect-row-in-desktop (second event)))
+      ((equal tag "open-desk")
+       (invoke-command 'open-nyxt-bridge nil))
+      ((equal tag "cycle-theme")
+       (let* ((pkg (find-package :generix.theme))
+              (cmd (and pkg (find-symbol "SWITCH-THEME" pkg))))
+         (when (and cmd (find-command cmd))
+           (invoke-command cmd nil))))))
+  (mapc #'update-desk *desks*)
+  t)
+
+(defun serve-event-peer (peer)
+  (let ((line (receive-line peer)))
+    (let ((event (decode-event line)))
+      (enqueue-incoming-event event)
+      (send-source peer (format nil "(\"ok\")~%")))))
+
+(defun nyxt-stop-event-listener ()
+  "Stop the passive Nyxt->Generix reverse event listener and unlink its socket."
+  (setf *event-listener-running-p* nil)
+  (let ((sock *event-listener-socket*)
+        (thread *event-listener-thread*)
+        (path *event-listener-path*))
+    (setf *event-listener-socket* nil
+          *event-listener-thread* nil
+          *event-listener-path* nil)
+    (when sock (ignore-errors (sock:socket-close sock)))
+    (when (and thread (sb-thread:thread-alive-p thread)
+               (not (eq thread sb-thread:*current-thread*)))
+      (ignore-errors (sb-thread:terminate-thread thread)))
+    (when (and path (probe-file path))
+      (ignore-errors (sb-posix:unlink path))))
+  t)
+
+(defun nyxt-start-event-listener (&key path sync-if-present-p)
+  "Start the passive Unix domain listener for Nyxt->Generix events and live tab pushes.
+Returns the bound socket path or NIL if startup fails."
+  (when (nyxt-event-listener-running-p)
+    (return-from nyxt-start-event-listener *event-listener-path*))
+  (let* ((target (namestring (or path (events-socket-path))))
+         (parent (uiop:pathname-directory-pathname target))
+         (socket (make-instance 'sock:local-socket :type :stream)))
+    (handler-case
+        (progn
+          (ensure-directories-exist target)
+          (ignore-errors (sb-posix:chmod (string-right-trim "/" (namestring parent)) #o700))
+          (when (probe-file target)
+            (when (sb-posix:s-issock (sb-posix:stat-mode (sb-posix:lstat target)))
+              (sb-posix:unlink target)))
+          (sock:socket-bind socket target)
+          (ignore-errors (sb-posix:chmod target #o600))
+          (sock:socket-listen socket 8)
+          (setf *event-listener-socket* socket
+                *event-listener-path* target
+                *event-listener-running-p* t
+                *event-listener-thread*
+                (sb-thread:make-thread
+                 (lambda ()
+                   (unwind-protect
+                        (loop while *event-listener-running-p*
+                              do (handler-case
+                                     (let ((peer (sock:socket-accept socket)))
+                                       (unwind-protect
+                                            (ignore-errors (serve-event-peer peer))
+                                         (ignore-errors (sock:socket-close peer))))
+                                   (error ()
+                                     (unless *event-listener-running-p* (return))
+                                     (sleep 0.05))))
+                     (ignore-errors (sock:socket-close socket))))
+                 :name "Generix Nyxt event listener"))
+          (when (and sync-if-present-p (bridge-socket-p (endpoint)))
+            (refresh-nyxt))
+          target)
+      (error ()
+        (ignore-errors (sock:socket-close socket))
+        nil))))
 
 ;;; One bounded FIFO. UI polling does no work while idle, and never waits for
 ;;; the transport. Capture dynamic overrides before leaving the caller thread.
@@ -328,46 +559,76 @@ strings (id title url mode excerpt). A splice returns (\"splice\" row).")
     (submit :snapshot (snapshot-source))))
 
 (defun poll-nyxt ()
-  "Publish one finished job on the compositor thread. Never wait for it."
-  (when (and *job* (request-result *job*))
-    (sb-thread:barrier (:read))
-    (let* ((job *job*) (result (request-result job)) (op (request-operation job)))
-      (setf *job* nil)
-      (when *queue* (start-request (pop *queue*)))
-      (cond
-        ((eq result :oversized)
-         (setf *status* :connected
-               *message* "Nyxt reply exceeds 512 KiB. Kept the previous view."))
-        ((keywordp result)
-         (setf *status* :offline
-               *message* (if (eq result :timeout) "Timed out. Check the Nyxt bridge."
-                             *offline-message*)))
-        (t
-         (setf *status* :connected)
-         (ecase op
-           (:snapshot (publish-snapshot (request-endpoint job) result))
-           (:focus (focus-nyxt-window) (refresh-nyxt))
-           (:open (refresh-nyxt))
-           (:theme (setf *message* "Theme applied in Nyxt"))
-           (:splice (workbench-note (second result))))))
-      (mapc #'update-desk *desks*)
-      t)))
+  "Publish finished outbound jobs and incoming Nyxt events on the compositor thread.
+Zero allocation when idle; never blocks."
+  (let ((did-work nil))
+    (when *incoming-event-pending-p*
+      (dolist (ev (drain-incoming-events))
+        (ignore-errors (nyxt-handle-event ev))
+        (setf did-work t)))
+    (when (and *job* (request-result *job*))
+      (sb-thread:barrier (:read))
+      (let* ((job *job*) (result (request-result job)) (op (request-operation job)))
+        (setf *job* nil)
+        (when *queue* (start-request (pop *queue*)))
+        (cond
+          ((eq result :oversized)
+           (setf *status* :connected
+                 *message* "Nyxt reply exceeds 512 KiB. Kept the previous view."))
+          ((keywordp result)
+           (setf *status* :offline
+                 *message* (if (eq result :timeout) "Timed out. Check the Nyxt bridge."
+                               *offline-message*)))
+          (t
+           (setf *status* :connected)
+           (ecase op
+             (:snapshot (publish-snapshot (request-endpoint job) result))
+             (:focus (focus-nyxt-window) (refresh-nyxt))
+             (:open (focus-nyxt-window) (refresh-nyxt))
+             (:theme (setf *message* "Theme applied in Nyxt"))
+             (:splice (workbench-note (second result))))))
+        (mapc #'update-desk *desks*)
+        (setf did-work t)))
+    did-work))
 
 ;; The retained front panel already checks its dirty bit every desktop cycle.
+;; Checking two booleans allocates 0 B when idle.
 (defmethod fp:front-panel-dirty-p :after ((panel fp:front-panel-state))
-  (when *job* (poll-nyxt)))
+  (when (or *job* *incoming-event-pending-p*) (poll-nyxt)))
 
 (defun css-color (rgba)
   (format nil "#~6,'0X" (ash rgba -8)))
 
 (defun theme-colors (theme)
-  (list :background-color (theme-well-base theme) :on-background-color (theme-well-fg theme)
-        :primary-color (theme-active-base theme)
-        :on-primary-color (bevel-ramp-fg (theme-active-ramp theme))
-        :secondary-color (theme-chrome-base theme)
-        :on-secondary-color (bevel-ramp-fg (theme-chrome-ramp theme))
-        :action-color (theme-syn-kw theme) :highlight-color (theme-search-border theme)
-        :success-color (theme-ok-fg theme) :warning-color (theme-warn-fg theme)))
+  "Full Nyxt 3/4/5 palette derived from Generix's active Motif/CDE theme."
+  (let* ((well (theme-well-base theme))
+         (well-fg (theme-well-fg theme))
+         (chrome (theme-chrome-base theme))
+         (chrome-ramp (theme-chrome-ramp theme))
+         (active (theme-active-base theme))
+         (active-ramp (theme-active-ramp theme)))
+    (list :background-color well
+          :background-color- (bevel-ramp-shadow chrome-ramp)
+          :background-color+ chrome
+          :on-background-color well-fg
+          :surface-color chrome
+          :primary-color active
+          :primary-color- (bevel-ramp-shadow active-ramp)
+          :primary-color+ (bevel-ramp-highlight active-ramp)
+          :on-primary-color (bevel-ramp-fg active-ramp)
+          :secondary-color chrome
+          :secondary-color- (bevel-ramp-shadow chrome-ramp)
+          :secondary-color+ (bevel-ramp-highlight chrome-ramp)
+          :on-secondary-color (bevel-ramp-fg chrome-ramp)
+          :button-color chrome
+          :button-color- (bevel-ramp-shadow chrome-ramp)
+          :heading-color active
+          :action-color (theme-syn-kw theme)
+          :on-action-color well
+          :highlight-color (theme-search-border theme)
+          :on-highlight-color well
+          :success-color (theme-ok-fg theme)
+          :warning-color (theme-warn-fg theme))))
 
 (defun theme-constructor (theme indent)
   ;; The config initializes a browser slot before there is a live *browser*.
@@ -383,101 +644,14 @@ strings (id title url mode excerpt). A splice returns (\"splice\" row).")
     (when theme
       (format nil "(setf (nyxt::theme nyxt::*browser*) ~A)" (theme-constructor theme "  ")))))
 
+;; Preset generator lives in apps/nyxt-bridge/nyxt-preset.lisp.
+(defgeneric %render-generix-nyxt-config (option))
+
 (define-command nyxt-generate-generix-config ((option presentation-object)) ()
-  "Return the dedicated Nyxt bridge configuration without touching disk or contacting Nyxt.
+  "Return the first-class Generix Evil/Motif Nyxt 5 preset and bridge config
+without touching disk or contacting Nyxt.
 NIL includes the active Generix colors. Pass :NO-THEME to keep Nyxt's theme."
-  (with-output-to-string (out)
-    (write-string "(in-package #:nyxt-user)
-
-(define-configuration (buffer web-buffer prompt-buffer)
-  ((default-modes (adjoin 'nyxt/mode/emacs:emacs-mode %slot-value%))))
-
-" out)
-    (unless (eq option :no-theme)
-      (format out "(define-configuration browser~%  ((theme ~A)))~%~%"
-              (theme-constructor (active-theme) "            ")))
-    (write-string "(require :sb-bsd-sockets)
-(require :sb-posix)
-
-(defvar *generix-listener-thread* nil)
-
-(defun generix-bridge-call (form)
-  (let ((done (sb-thread:make-semaphore)) (result '(\"error\"))
-        (package (find-package :nyxt-user)))
-    (flet ((run ()
-             (unwind-protect
-                  (let ((*package* package) (*read-eval* nil))
-                    (setf result (handler-case (eval form) (error () '(\"error\")))))
-               (sb-thread:signal-semaphore done))))
-      ;; Nyxt 3 dispatches on BROWSER; Nyxt 4+ dispatches on the renderer.
-      (let ((dispatch (symbol-function 'nyxt::ffi-within-renderer-thread)))
-        (if (= 2 (length (sb-mop:generic-function-lambda-list dispatch)))
-            (funcall dispatch nyxt::*browser* #'run)
-            (funcall dispatch #'run)))
-      (if (sb-thread:wait-on-semaphore done :timeout 3) result '(\"error\")))))
-
-(defun generix-serve-peer (socket)
-  (with-open-stream (io (sb-bsd-sockets:socket-make-stream socket :input t :output t
-                          :buffering :full :external-format :utf-8 :timeout 4))
-    (let* ((*package* (find-package :nyxt-user)) (*read-eval* nil)
-           (source (with-output-to-string (out)
-                     (loop for n from 0 for ch = (read-char io nil nil)
-                           until (or (null ch) (char= ch #\\Newline))
-                           when (= n 65536) do (error \"Request too long\")
-                           do (write-char ch out))))
-           (reply (generix-bridge-call (read-from-string source))))
-      (with-standard-io-syntax
-        (let ((*print-readably* nil) (*print-pretty* nil)) (write reply :stream io)))
-      (terpri io)
-      (finish-output io))))
-
-(defun generix-listen ()
-  (let* ((custom (uiop:getenvp \"GENERIX_NYXT_SOCKET\"))
-         (path (or custom (format nil \"~A/generix/nyxt-bridge.sock\"
-                            (or (uiop:getenvp \"XDG_RUNTIME_DIR\")
-                                (format nil \"/run/user/~D\" (sb-posix:getuid))))))
-         (parent (uiop:pathname-directory-pathname path))
-         (socket (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
-    (unless (and (uiop:absolute-pathname-p path)
-                 (not (uiop:string-suffix-p path \"/nyxt/nyxt.socket\")))
-      (error \"Choose a dedicated absolute Generix socket path\"))
-    (ensure-directories-exist path)
-    (let ((stat (sb-posix:lstat (string-right-trim \"/\" (namestring parent)))))
-      (unless (and (= (sb-posix:stat-uid stat) (sb-posix:getuid))
-                   (sb-posix:s-isdir (sb-posix:stat-mode stat)))
-        (error \"Unsafe Generix bridge directory\"))
-      (unless custom (sb-posix:chmod (namestring parent) #o700))
-      (unless (zerop (logand #o077 (sb-posix:stat-mode (sb-posix:stat (namestring parent)))))
-        (error \"Use a private directory for GENERIX_NYXT_SOCKET\")))
-    ;; Keep the lock for the lifetime of the listener. A crashed Nyxt leaves
-    ;; a socket inode but releases the lock, so the next launch can recover.
-    (let ((lock (sb-posix:open (concatenate 'string path \".lock\")
-                               (logior sb-posix:o-creat sb-posix:o-rdwr) #o600)))
-      (unwind-protect
-           (progn
-             (sb-posix:lockf lock sb-posix:f-tlock 0)
-             (when (probe-file path)
-               (unless (sb-posix:s-issock (sb-posix:stat-mode (sb-posix:lstat path)))
-                 (error \"Bridge path already contains a file\"))
-               (sb-posix:unlink path))
-             (sb-bsd-sockets:socket-bind socket path)
-             (unwind-protect
-                  (progn
-                    (sb-posix:chmod path #o600)
-                    (sb-bsd-sockets:socket-listen socket 4)
-                    (loop for peer = (sb-bsd-sockets:socket-accept socket)
-                          do (unwind-protect (ignore-errors (generix-serve-peer peer))
-                               (ignore-errors (sb-bsd-sockets:socket-close peer)))))
-               (ignore-errors (sb-posix:unlink path))))
-        (sb-bsd-sockets:socket-close socket)
-        (sb-posix:close lock)))))
-
-(unless (and *generix-listener-thread* (sb-thread:thread-alive-p *generix-listener-thread*))
-  (setf *generix-listener-thread*
-        (sb-thread:make-thread (lambda () (handler-case (generix-listen)
-                                            (error (e) (warn \"Generix bridge: ~A\" e))))
-                               :name \"Generix Nyxt bridge\")))
-" out)))
+  (%render-generix-nyxt-config option))
 
 (defun literal (text)
   (with-standard-io-syntax (let ((*print-readably* nil)) (write-to-string text))))
@@ -510,9 +684,12 @@ NIL includes the active Generix colors. Pass :NO-THEME to keep Nyxt's theme."
                             (literal url))))))
 
 (define-command nyxt-sync-theme ((theme-name presentation-object)) ()
-  "Push a Generix theme to Nyxt. NIL uses the active theme."
+  "Push a Generix theme to Nyxt and refresh its live chrome. NIL uses the active theme."
   (let ((form (nyxt-theme-form theme-name)))
-    (when form (submit :theme (format nil "(progn ~A (list \"ok\"))" form)))))
+    (when form
+      (submit :theme
+              (format nil "(progn ~A (let ((fn (find-symbol \"GENERIX-REFRESH-THEME\" :nyxt-user))) (when (and fn (fboundp fn)) (ignore-errors (funcall fn)))) (list \"ok\"))"
+                      form)))))
 
 (defun on-generix-theme-switched (theme-name)
   "Called by the theme switcher. A disconnected browser stays disconnected."
@@ -534,7 +711,10 @@ NIL includes the active Generix colors. Pass :NO-THEME to keep Nyxt's theme."
         (let* ((item resource) (bufferp (typep item 'nyxt-buffer))
                (command (if bufferp 'nyxt-focus-buffer 'nyxt-open-url)))
           (make-instance 'generix.palette:palette-item :kind (if bufferp :buf :bookmark)
-            :label (format nil "Nyxt ~A  ~A" (if bufferp "buffer" "bookmark") (display-title item))
+            :label (if bufferp
+                       (format nil "~A~A" (display-title item)
+                               (if (eq item *active*) "  [active]" ""))
+                       (format nil "~A  [bookmark]" (display-title item)))
             :detail (nyxt-url item) :object item
             :action-fn (lambda () (invoke-command command item))))))
 
@@ -661,7 +841,7 @@ NIL includes the active Generix colors. Pass :NO-THEME to keep Nyxt's theme."
                    (generix.hal:backend-clipboard-set (session:session-backend session) text))))
     (setf (ui-label-text (desk-message app))
           (if (or (equal result text) (eql result (length text)))
-              "Config copied (bridge)."
+              "Config copied (Generix Evil preset + bridge)."
               "Could not copy Nyxt config."))))
 
 (defun install-config (app)
@@ -679,7 +859,7 @@ NIL includes the active Generix colors. Pass :NO-THEME to keep Nyxt's theme."
         (unless (and (probe-file init) (search loader (uiop:read-file-string init)))
           (with-open-file (out init :direction :output :if-exists :append :if-does-not-exist :create)
             (format out "~%~A~%" loader)))
-        (setf *message* "Bridge installed. Restart Nyxt and click Refresh."))
+        (setf *message* "Generix Evil preset installed. Restart Nyxt and click Refresh."))
     (error (e) (setf *message* (format nil "Installation failed: ~A" e))))
   (update-desk app))
 
