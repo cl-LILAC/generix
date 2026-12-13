@@ -949,13 +949,13 @@ measured with the font so wide and fallback glyphs stay aligned."
                                    (bevel-ramp-base (theme-active-ramp theme))))))))
 
 (defmethod ui-handle-pointer ((view review-view) phase x y button mods)
-  (when (eq phase :press)
+  (when (member phase '(:press :motion))
     (let* ((rows (view-rows view))
            (index (floor (- y (ui-y view) 3) *review-row-height*))
            (row (and (< -1 index (length rows)) (aref rows index))))
-      ;; Inspect and splice act on what is under the pointer.
+      ;; Inspect, hover mouse-doc, and splice act on what is under the pointer.
       (setf (ui-object view) (or (and row (row-object view row)) (view-buffer view) view))
-      (when (and row (= button 272) (vrow-hunk row) (view-on-select view))
+      (when (and (eq phase :press) row (= button 272) (vrow-hunk row) (view-on-select view))
         (funcall (view-on-select view) (vrow-hunk row))
         t))))
 
