@@ -58,7 +58,8 @@
     :pathname "lisp"
     :serial t
     :components
-    ((:file "session")
+    ((:file "plugins")
+     (:file "session")
      (:file "session-chrome")
      (:file "session-input")
      (:file "session-workspace")))))

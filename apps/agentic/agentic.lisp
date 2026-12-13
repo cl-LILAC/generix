@@ -681,7 +681,8 @@ character names do not count."
                       (incf count)
                       (push name names))))
       (sb-posix:closedir dir))
-    (let ((shown (subseq (sort names #'string<) 0 (min limit (length names)))))
+    (let* ((sorted (sort names #'string<))
+           (shown (subseq sorted 0 (min limit (length sorted)))))
       (values (loop for name in shown
                     collect (if (ignore-errors
                                  (sb-posix:s-isdir

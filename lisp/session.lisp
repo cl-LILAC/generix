@@ -1696,6 +1696,29 @@ error inside rendering/input NEVER kills the compositor, Wayland clients, or :40
       (error (c)
         (format *error-output* "~&[generix] Warning loading ~A: ~A~%" path c)))))
 
+(defun %load-user-plugins-safe ()
+  "Discover and load external plugins from :plugin-search-paths safely."
+  (handler-case
+      (let ((loaded (generix.plugins:load-generix-plugins)))
+        (when loaded
+          (format t "  Loaded ~D external plugin~:P: ~{~A~^, ~}~%"
+                  (length loaded)
+                  (mapcar #'generix.plugins:plugin-name loaded))))
+    (error (c)
+      (format *error-output* "~&[generix] Warning loading external plugins: ~A~%" c))))
+
+(define-command reload-plugins ((ignored presentation-object))
+    (:keybinding nil)
+  "Reload all external Generix plugins from :plugin-search-paths."
+  (declare (ignore ignored))
+  (let ((loaded (generix.plugins:reload-generix-plugins)))
+    (when *active-session*
+      (push-notification :app-name "generix-plugins"
+                         :summary "Plugins Reloaded"
+                         :body (format nil "~D external plugin~:P active" (length loaded))
+                         :timeout-ms 3000))
+    loaded))
+
 (defun run-nested-session (&key (width 1280) (height 720) (repl-port 4005))
   "Launch generix nested inside an existing Wayland desktop (clean daily-driver workspace)."
   (let ((session (make-workspace-session :nested-p t :headless-p nil
@@ -1706,6 +1729,7 @@ error inside rendering/input NEVER kills the compositor, Wayland clients, or :40
     (unwind-protect
          (progn
            (%load-user-config-safe)
+           (%load-user-plugins-safe)
            (setf *auto-save-config-p* t)
            (let ((repl-kind (session-start-repl-server session :port repl-port)))
              (format t "~%=== generix nested workspace running ===~%")
@@ -1747,6 +1771,7 @@ Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for saf
     (unwind-protect
          (progn
            (%load-user-config-safe)
+           (%load-user-plugins-safe)
            (setf *auto-save-config-p* t)
            (%export-dbus-wayland-env (session-display-name session)
                                      (backend-xwayland-display (session-backend session)))

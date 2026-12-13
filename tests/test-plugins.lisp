@@ -4,7 +4,8 @@
 (asdf:load-asd (truename "generix.asd"))
 (asdf:load-system :generix)
 (load (merge-pathnames "test-helpers.lisp" *load-truename*))
-(load (truename "lisp/plugins.lisp"))
+(unless (find-package :generix.plugins)
+  (load (truename "lisp/plugins.lisp")))
 
 (defpackage #:generix.plugin-tests
   (:use #:cl #:generix.test-helpers #:generix.plugins #:generix.ui)

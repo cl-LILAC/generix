@@ -591,6 +591,7 @@
                (and (equal label badge) (eq badge (mc:side2-workbench-badge))))))))
 
 (defun embedded-tests (s)
+  (side2:side2-disconnect-all)
   (let* ((side-pops 0) (fleet-pops 0)
          (mc:*side2-auto-connect* nil)
          (sy:*switchyard-source* #'fleet-fixture)
@@ -632,10 +633,18 @@
            (check "Each POP OUT calls its own host callback" (= 1 side-pops fleet-pops))
            (note:dismiss-notification :all)
            (hold-other-pollers)
+           (setf (generix.session::next-widget-poll s) most-positive-fixnum)
            (pump s)
            (mc:side2-workbench-poll)
            (sy:switchyard-workbench-poll)
+           (dotimes (i 16)
+             (mc:side2-workbench-badge) (sy:switchyard-workbench-badge)
+             (mc:side2-workbench-poll) (sy:switchyard-workbench-poll)
+             (session-step s :timeout-ms 0))
            (sb-ext:gc :full t)
+           ;; Let SBCL's background finalizer thread finish draining closed-window
+           ;; finalizers before sampling process-wide bytes consed.
+           (sleep 0.05)
            (let ((before (sb-ext:get-bytes-consed)))
              (dotimes (i 4096)
                (mc:side2-workbench-badge) (sy:switchyard-workbench-badge)

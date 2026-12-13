@@ -1,0 +1,1266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Generix — Crunchy Retro + Tactile Luxury Juice Mockup Board</title>
+<style>
+  :root {
+    --page-bg: #0a0b10;
+    --card-bg: #12141e;
+    --card-border: #262a3d;
+    --ink: #e8ebf4;
+    --muted: #939bb4;
+    --accent: #d94a64;
+
+    /* Live Theme Tokens (mutated by JS for the 5 Generix palettes) */
+    --c-base: #36252c;
+    --c-hi: #583e48;
+    --c-lo: #1b1115;
+    --c-sel: #281a20;
+    --c-fg: #f3e8ec;
+    --a-base: #7c263b;
+    --a-hi: #b5455f;
+    --a-lo: #43111e;
+    --a-fg: #fff4f7;
+    --well: #151014;
+    --well-fg: #eedde3;
+    --ok: #52d17a;
+    --warn: #f5b942;
+    --err: #f25567;
+    --syn-kw: #ff8fb1;
+    --syn-num: #ffd180;
+    --syn-str: #8ee5a1;
+    --bg-a: #1a1217;
+    --bg-b: #22171e;
+    --jewel: #d94a64;
+    --anim-ms: 150ms;
+    --anim-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    background: var(--page-bg);
+    color: var(--ink);
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    line-height: 1.45;
+  }
+  code, .mono {
+    font-family: "Hack", "JetBrains Mono", "DejaVu Sans Mono", ui-monospace, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+  .wrap { max-width: 1260px; margin: 0 auto; padding: 18px 16px 48px; }
+
+  /* Header & Controls */
+  .hero {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end;
+    gap: 12px; padding-bottom: 14px; border-bottom: 1px solid var(--card-border); margin-bottom: 16px;
+  }
+  .hero h1 { margin: 0; font-size: 22px; letter-spacing: 0.02em; }
+  .hero .sub { color: var(--muted); font-size: 13px; margin-top: 4px; }
+  .badge {
+    display: inline-block; padding: 3px 9px; border-radius: 999px; font-size: 11px;
+    font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase;
+    background: #2b1821; color: #ff8fb1; border: 1px solid #6b2940;
+  }
+  .nav-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 16px; }
+  .nav-pill {
+    padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    color: var(--ink); background: #181b28; border: 1px solid var(--card-border);
+    text-decoration: none; cursor: pointer;
+  }
+  .nav-pill:hover { border-color: #6b76a1; }
+
+  .stats-strip {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 10px; margin-bottom: 18px;
+  }
+  .stat {
+    background: var(--card-bg); border: 1px solid var(--card-border); border-radius: 8px;
+    padding: 10px 12px;
+  }
+  .stat .k { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .stat .v { font-size: 15px; font-weight: 700; margin-top: 2px; }
+
+  .card {
+    background: var(--card-bg); border: 1px solid var(--card-border);
+    border-radius: 10px; padding: 14px 16px; margin-bottom: 18px;
+  }
+  .card h2 { margin: 0 0 4px; font-size: 16px; }
+  .card .desc { margin: 0 0 12px; font-size: 13px; color: var(--muted); }
+
+  .toolbar {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    padding: 10px 12px; background: #0e1018; border: 1px solid #222638; border-radius: 8px;
+    margin-bottom: 14px;
+  }
+  .toolbar-group { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-right: 10px; }
+  .toolbar-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; margin-right: 4px; }
+  .ctrl-btn {
+    background: #1a1e2e; color: var(--ink); border: 1px solid #303752; border-radius: 6px;
+    padding: 5px 10px; font-size: 12px; font-weight: 600; cursor: pointer;
+    transition: background 90ms, border-color 90ms;
+  }
+  .ctrl-btn:hover { background: #23283d; border-color: #5b6896; }
+  .ctrl-btn.active { background: #5a1f31; border-color: #d94a64; color: #fff; }
+  .ctrl-btn.hot { background: #22352a; border-color: #52d17a; color: #b8f7cb; }
+
+  /* ------------------------------------------------------------------ */
+  /* Bevel / Material Finishes (Flat vs SGI Machined vs Jewel Hybrid)   */
+  /* ------------------------------------------------------------------ */
+  .finish-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 14px;
+  }
+  .finish-box {
+    background: var(--bg-a); border: 1px solid #2d3247; border-radius: 8px; padding: 14px;
+    background-image: repeating-linear-gradient(45deg, var(--bg-a) 0 2px, var(--bg-b) 2px 4px);
+  }
+  .finish-box .tag {
+    display: inline-block; font-size: 11px; font-weight: 700; padding: 2px 7px;
+    border-radius: 4px; background: rgba(0,0,0,0.55); color: #ffd180; margin-bottom: 8px;
+  }
+
+  /* Motif / SGI Primitive Buttons & Panels */
+  .gx-panel {
+    background: var(--c-base); color: var(--c-fg);
+    border-top: 2px solid var(--c-hi); border-left: 2px solid var(--c-hi);
+    border-right: 2px solid var(--c-lo); border-bottom: 2px solid var(--c-lo);
+    padding: 8px; position: relative;
+  }
+  .gx-sunken {
+    background: var(--well); color: var(--well-fg);
+    border-top: 2px solid var(--c-lo); border-left: 2px solid var(--c-lo);
+    border-right: 2px solid var(--c-hi); border-bottom: 2px solid var(--c-hi);
+    padding: 6px 8px;
+  }
+  .gx-btn {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 5px 11px; font-size: 12px; font-weight: 700;
+    background: var(--c-base); color: var(--c-fg);
+    border-top: 2px solid var(--c-hi); border-left: 2px solid var(--c-hi);
+    border-right: 2px solid var(--c-lo); border-bottom: 2px solid var(--c-lo);
+    cursor: pointer; user-select: none; position: relative;
+  }
+  .gx-btn.accent {
+    background: var(--a-base); color: var(--a-fg);
+    border-top-color: var(--a-hi); border-left-color: var(--a-hi);
+    border-right-color: var(--a-lo); border-bottom-color: var(--a-lo);
+  }
+  .gx-btn:active {
+    border-top-color: var(--c-lo); border-left-color: var(--c-lo);
+    border-right-color: var(--c-hi); border-bottom-color: var(--c-hi);
+  }
+
+  /* SGI Machined Finish Overrides */
+  .style-sgi .gx-panel,
+  .style-jewel .gx-panel {
+    outline: 1px solid rgba(0,0,0,0.72);
+    box-shadow: 0 2px 0 rgba(0,0,0,0.55), 0 8px 20px rgba(0,0,0,0.45);
+  }
+  .style-sgi .gx-btn,
+  .style-jewel .gx-btn {
+    background-image: linear-gradient(180deg, rgba(255,255,255,0.09) 0%, rgba(255,255,255,0.0) 48%, rgba(0,0,0,0.12) 100%);
+    outline: 1px solid rgba(0,0,0,0.68);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.10);
+  }
+  .style-sgi .gx-btn:hover,
+  .style-jewel .gx-btn:hover {
+    filter: brightness(1.08);
+  }
+  .style-sgi .gx-btn:active,
+  .style-jewel .gx-btn:active {
+    transform: translate(1px, 1px);
+    background-image: linear-gradient(180deg, rgba(0,0,0,0.18) 0%, rgba(255,255,255,0.03) 100%);
+  }
+  /* CADR / Genera Corner Focus Reticle */
+  .reticle { position: relative; }
+  .style-sgi .reticle::after,
+  .style-jewel .reticle::after {
+    content: ""; position: absolute; inset: -4px; pointer-events: none;
+    background:
+      linear-gradient(var(--warn), var(--warn)) left top / 6px 2px no-repeat,
+      linear-gradient(var(--warn), var(--warn)) left top / 2px 6px no-repeat,
+      linear-gradient(var(--warn), var(--warn)) right top / 6px 2px no-repeat,
+      linear-gradient(var(--warn), var(--warn)) right top / 2px 6px no-repeat,
+      linear-gradient(var(--warn), var(--warn)) left bottom / 6px 2px no-repeat,
+      linear-gradient(var(--warn), var(--warn)) left bottom / 2px 6px no-repeat,
+      linear-gradient(var(--warn), var(--warn)) right bottom / 6px 2px no-repeat,
+      linear-gradient(var(--warn), var(--warn)) right bottom / 2px 6px no-repeat;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Interactive Desktop Simulator                                      */
+  /* ------------------------------------------------------------------ */
+  .desktop-bezel {
+    border: 2px solid #2b3048; border-radius: 10px; overflow: hidden;
+    background: #06070b; box-shadow: 0 12px 36px rgba(0,0,0,0.6);
+  }
+  .desktop-screen {
+    position: relative; width: 100%; height: 590px; overflow: hidden;
+    background-color: var(--bg-a);
+    background-image:
+      repeating-linear-gradient(45deg, transparent 0 3px, rgba(255,255,255,0.025) 3px 4px),
+      repeating-linear-gradient(-45deg, transparent 0 3px, rgba(0,0,0,0.14) 3px 4px);
+    user-select: none;
+  }
+  /* Per-Activity Jewel Strip (2px top accent bar) */
+  .jewel-strip {
+    position: absolute; top: 0; left: 0; right: 0; height: 2px;
+    background: var(--jewel); z-index: 40;
+    box-shadow: 0 0 10px var(--jewel);
+    transition: background 180ms, opacity 180ms;
+  }
+  .jewel-strip.off { opacity: 0; }
+
+  /* Top Status Strip */
+  .top-strip {
+    position: absolute; top: 2px; left: 0; right: 0; height: 26px; z-index: 20;
+    background: var(--c-base); color: var(--c-fg);
+    border-bottom: 2px solid var(--c-lo);
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 8px; font-size: 11px;
+  }
+  .style-sgi .top-strip, .style-jewel .top-strip {
+    background-image: linear-gradient(180deg, rgba(255,255,255,0.07), rgba(0,0,0,0.12));
+  }
+  .top-strip .chip {
+    display: inline-flex; align-items: center; gap: 5px; padding: 2px 7px;
+    background: var(--c-sel); border: 1px solid var(--c-lo); border-right-color: var(--c-hi); border-bottom-color: var(--c-hi);
+  }
+
+  /* Empty Desktop Etched Crest */
+  .empty-crest {
+    position: absolute; inset: 34px 20px 92px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    pointer-events: none; opacity: 0; transition: opacity 200ms;
+    text-align: center;
+  }
+  .empty-crest.visible { opacity: 1; }
+  .empty-crest .crest-box {
+    padding: 20px 28px; border: 1px dashed rgba(255,255,255,0.14);
+    background: rgba(0,0,0,0.18);
+  }
+  .empty-crest .crest-title {
+    font-size: 18px; letter-spacing: 0.22em; font-weight: 800; color: rgba(255,255,255,0.34);
+    margin-top: 8px;
+  }
+  .empty-crest .crest-hints {
+    margin-top: 10px; font-size: 11px; color: rgba(255,255,255,0.42);
+    display: flex; flex-wrap: wrap; gap: 14px; justify-content: center;
+  }
+  .empty-crest kbd {
+    padding: 1px 5px; border: 1px solid rgba(255,255,255,0.22); border-radius: 3px;
+    color: rgba(255,255,255,0.62); font-size: 11px;
+  }
+
+  /* BSP Workspace Grid */
+  .bsp-stage {
+    position: absolute; top: 34px; left: 10px; right: 10px; bottom: 92px;
+    display: grid; grid-template-columns: 1.05fr 0.95fr; grid-template-rows: 1fr 0.85fr; gap: 10px;
+    transition: opacity 150ms;
+  }
+  .bsp-stage.hidden { opacity: 0; pointer-events: none; }
+  .bsp-slot { position: relative; min-height: 0; }
+  .bsp-slot.tall { grid-row: 1 / 3; }
+
+  /* Motif 5px SSD Window */
+  .gx-win {
+    width: 100%; height: 100%; display: flex; flex-direction: column;
+    background: var(--c-base);
+    border: 4px solid var(--c-base);
+    outline: 1px solid rgba(0,0,0,0.8);
+    box-shadow: inset 1px 1px 0 var(--c-hi), inset -1px -1px 0 var(--c-lo), 0 6px 18px rgba(0,0,0,0.45);
+    overflow: hidden;
+    transition: height var(--anim-ms) var(--anim-ease), box-shadow 140ms;
+  }
+  .gx-win.focused {
+    border-color: var(--a-base);
+    box-shadow: inset 1px 1px 0 var(--a-hi), inset -1px -1px 0 var(--a-lo), 0 8px 24px rgba(0,0,0,0.6);
+  }
+  .style-jewel .gx-win.focused {
+    border-top-color: var(--jewel);
+  }
+  .gx-win.shaded { height: 32px !important; }
+  .gx-titlebar {
+    height: 24px; flex: 0 0 24px; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 4px; background: var(--c-base); color: var(--c-fg);
+    border-bottom: 1px solid var(--c-lo); font-size: 11px; font-weight: 700;
+  }
+  .gx-win.focused .gx-titlebar {
+    background: var(--a-base); color: var(--a-fg); border-bottom-color: var(--a-lo);
+  }
+  .style-sgi .gx-titlebar, .style-jewel .gx-titlebar {
+    background-image: linear-gradient(180deg, rgba(255,255,255,0.12), rgba(0,0,0,0.14));
+  }
+  .win-btns { display: flex; gap: 3px; }
+  .win-btn {
+    width: 18px; height: 16px; display: inline-flex; align-items: center; justify-content: center;
+    font-size: 10px; font-weight: 800; cursor: pointer;
+    background: var(--c-base); color: var(--c-fg);
+    border-top: 1px solid var(--c-hi); border-left: 1px solid var(--c-hi);
+    border-right: 1px solid var(--c-lo); border-bottom: 1px solid var(--c-lo);
+  }
+  .win-btn:active { transform: translate(1px, 1px); }
+  .gx-win-body {
+    flex: 1 1 auto; background: var(--well); color: var(--well-fg);
+    border-top: 2px solid var(--c-lo); border-left: 2px solid var(--c-lo);
+    border-right: 1px solid var(--c-hi); border-bottom: 1px solid var(--c-hi);
+    padding: 8px 10px; font-size: 12px; overflow: hidden;
+  }
+
+  /* BSP Swap Wireframe Flash */
+  .swap-flash {
+    position: absolute; inset: -3px; pointer-events: none; z-index: 15;
+    border: 2px solid var(--warn);
+    box-shadow: inset 0 0 18px rgba(245,185,66,0.35), 0 0 14px rgba(245,185,66,0.45);
+    opacity: 0;
+  }
+  .swap-flash.ping { animation: bspFlash 260ms ease-out; }
+  @keyframes bspFlash {
+    0% { opacity: 1; transform: scale(1.015); }
+    100% { opacity: 0; transform: scale(1); }
+  }
+
+  /* SLIME Eval Spark */
+  .code-line { padding: 1px 4px; border-radius: 2px; transition: background 220ms ease-out; }
+  .code-line.spark { background: rgba(245, 185, 66, 0.36); color: #fff8df; }
+
+  /* Generix Super-Workbench Slide-Down Overlay */
+  .wb-overlay {
+    position: absolute; top: 30px; left: 26px; right: 26px; height: 446px; z-index: 30;
+    transform: translateY(-112%); opacity: 0; pointer-events: none;
+    transition: transform var(--anim-ms) var(--anim-ease), opacity var(--anim-ms) ease-out;
+  }
+  .wb-overlay.open { transform: translateY(0); opacity: 1; pointer-events: auto; }
+  .wb-grid { display: grid; grid-template-columns: 132px 1fr 205px; height: 100%; background: var(--c-base); }
+  .wb-rail {
+    background: var(--c-sel); border-right: 2px solid var(--c-lo);
+    padding: 6px; display: flex; flex-direction: column; gap: 4px;
+  }
+  .rail-sep {
+    height: 1px; background: var(--c-lo); border-bottom: 1px solid var(--c-hi);
+    margin: 4px 2px;
+  }
+  .rail-label {
+    font-size: 9px; letter-spacing: 0.08em; text-transform: uppercase;
+    color: var(--muted); padding: 2px 4px 0;
+  }
+  .rail-btn {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 5px 7px; font-size: 11px; font-weight: 700; cursor: pointer;
+    background: var(--c-base); color: var(--c-fg);
+    border-top: 1px solid var(--c-hi); border-left: 1px solid var(--c-hi);
+    border-right: 1px solid var(--c-lo); border-bottom: 1px solid var(--c-lo);
+  }
+  .rail-btn.active {
+    background: var(--a-base); color: var(--a-fg);
+    border-top-color: var(--a-hi); border-left-color: var(--a-hi);
+    border-right-color: var(--a-lo); border-bottom-color: var(--a-lo);
+  }
+  .rail-badge {
+    font-size: 9px; padding: 1px 4px; border-radius: 2px;
+    background: rgba(0,0,0,0.45); color: var(--warn); font-weight: 800;
+  }
+  .rail-badge.ok { color: var(--ok); }
+  .wb-center { display: flex; flex-direction: column; min-width: 0; background: var(--well); }
+  .wb-header {
+    padding: 5px 10px; background: var(--c-base); border-bottom: 2px solid var(--c-lo);
+    display: flex; align-items: center; justify-content: space-between; font-size: 11px;
+  }
+  .wb-body { flex: 1 1 auto; padding: 10px 12px; font-size: 12px; overflow: auto; }
+  .wb-drawer {
+    background: var(--c-sel); border-left: 2px solid var(--c-lo);
+    display: flex; flex-direction: column; font-size: 11px;
+  }
+  .wb-drawer-tabs {
+    display: flex; flex-wrap: wrap; gap: 2px; padding: 4px;
+    background: var(--c-base); border-bottom: 1px solid var(--c-lo);
+  }
+  .wb-drawer-tab {
+    padding: 2px 6px; font-size: 10px; font-weight: 700; background: var(--c-sel);
+    color: var(--c-fg); border: 1px solid var(--c-lo);
+  }
+  .wb-drawer-tab.active { background: var(--a-base); color: var(--a-fg); }
+
+  /* Front Panel (Bottom Dock) */
+  .front-panel {
+    position: absolute; left: 0; right: 0; bottom: 0; height: 84px; z-index: 25;
+    background: var(--c-base); color: var(--c-fg);
+    border-top: 2px solid var(--c-hi);
+    box-shadow: 0 -4px 18px rgba(0,0,0,0.5);
+    display: flex; flex-direction: column;
+    transition: transform var(--anim-ms) var(--anim-ease);
+  }
+  .front-panel.autohide { transform: translateY(72px); }
+  .front-panel.autohide:hover { transform: translateY(0); }
+  .fp-row {
+    flex: 1 1 auto; display: flex; align-items: center; gap: 6px; padding: 4px 8px;
+  }
+  .fp-bay {
+    height: 52px; display: flex; align-items: center; gap: 6px; padding: 4px 8px;
+    background: var(--c-base);
+    border-top: 2px solid var(--c-hi); border-left: 2px solid var(--c-hi);
+    border-right: 2px solid var(--c-lo); border-bottom: 2px solid var(--c-lo);
+    font-size: 11px;
+  }
+  .fp-bay.well {
+    background: var(--well);
+    border-top-color: var(--c-lo); border-left-color: var(--c-lo);
+    border-right-color: var(--c-hi); border-bottom-color: var(--c-hi);
+  }
+  .style-sgi .fp-bay:not(.well), .style-jewel .fp-bay:not(.well) {
+    background-image: linear-gradient(180deg, rgba(255,255,255,0.08), rgba(0,0,0,0.12));
+    outline: 1px solid rgba(0,0,0,0.62);
+  }
+
+  /* Living Lambda Heartbeat LED */
+  .lambda-btn {
+    position: relative; width: 42px; height: 52px; justify-content: center; flex-direction: column;
+    cursor: pointer; gap: 2px;
+  }
+  .led-dot {
+    width: 8px; height: 8px; border-radius: 50%; background: var(--ok);
+    box-shadow: 0 0 6px var(--ok); transition: background 150ms, box-shadow 150ms;
+  }
+  .led-dot.eval { background: var(--syn-num); box-shadow: 0 0 10px var(--syn-num); animation: pulseLed 420ms ease-out; }
+  .led-dot.working { background: var(--warn); box-shadow: 0 0 9px var(--warn); animation: breathe 1.3s infinite ease-in-out; }
+  .led-dot.blocked { background: var(--err); box-shadow: 0 0 10px var(--err); animation: breathe 0.7s infinite ease-in-out; }
+  @keyframes pulseLed { 0% { transform: scale(1.7); } 100% { transform: scale(1); } }
+  @keyframes breathe { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+
+  /* Activity Rockers */
+  .rockers { display: grid; grid-template-columns: 1fr 1fr; gap: 3px; }
+  .rocker {
+    padding: 2px 7px; font-size: 10px; font-weight: 800; cursor: pointer;
+    background: var(--c-sel); color: var(--c-fg);
+    border-top: 1px solid var(--c-hi); border-left: 1px solid var(--c-hi);
+    border-right: 1px solid var(--c-lo); border-bottom: 1px solid var(--c-lo);
+    display: flex; align-items: center; gap: 4px;
+  }
+  .rocker.active {
+    background: var(--a-base); color: var(--a-fg);
+    border-top-color: var(--a-lo); border-left-color: var(--a-lo);
+    border-right-color: var(--a-hi); border-bottom-color: var(--a-hi);
+  }
+  .rocker-led { width: 5px; height: 5px; border-radius: 1px; background: #4a5363; }
+
+  /* Mouse-Doc Strip */
+  .mouse-doc {
+    height: 22px; padding: 0 10px; background: var(--c-sel);
+    border-top: 1px solid var(--c-lo);
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 11px; color: var(--c-fg);
+  }
+
+  /* Icon Kit Grid */
+  .icon-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 10px;
+  }
+  .icon-card {
+    background: var(--c-base); color: var(--c-fg);
+    border-top: 2px solid var(--c-hi); border-left: 2px solid var(--c-hi);
+    border-right: 2px solid var(--c-lo); border-bottom: 2px solid var(--c-lo);
+    padding: 10px 8px; display: flex; flex-direction: column; align-items: center; gap: 6px;
+    text-align: center;
+  }
+  .icon-card canvas { image-rendering: pixelated; image-rendering: crisp-edges; }
+  .icon-card .lbl { font-size: 11px; font-weight: 700; }
+  .icon-card .sub { font-size: 10px; opacity: 0.72; }
+
+  .toast {
+    position: absolute; top: 36px; right: 14px; z-index: 45; width: 250px;
+    background: var(--c-base); color: var(--c-fg);
+    border: 2px solid var(--a-hi); box-shadow: 0 8px 22px rgba(0,0,0,0.65);
+    padding: 8px 10px; font-size: 11px;
+    transform: translateX(120%); opacity: 0;
+    transition: transform 180ms var(--anim-ease), opacity 180ms;
+  }
+  .toast.show { transform: translateX(0); opacity: 1; }
+  .toast-bar { height: 3px; background: var(--a-hi); margin-top: 6px; width: 100%; transform-origin: left; }
+  .toast.show .toast-bar { animation: toastDrain 2.4s linear forwards; }
+  @keyframes toastDrain { from { transform: scaleX(1); } to { transform: scaleX(0); } }
+</style>
+</head>
+<body class="style-jewel">
+<div class="wrap">
+  <div class="hero">
+    <div>
+      <span class="badge">Generix UI Lab · Pass 1</span>
+      <h1>Crunchy Retro + Tactile Luxury Juice Mockup Board</h1>
+      <div class="sub">Interactive exploration of SGI/Motif bevel finishes, 0-B-GC micro-motion, living Front Panel hardware LEDs, 16×16 theme-tinted pixel icons &amp; modular Mega-Workbench modes.</div>
+    </div>
+  </div>
+
+  <div class="nav-pills">
+    <a class="nav-pill" href="#simulator">1. Live Desktop Juice Playground</a>
+    <a class="nav-pill" href="#finishes">2. Bevel &amp; Material Comparison</a>
+    <a class="nav-pill" href="#icons">3. 16×16 Theme-Tinted Motif Icon Kit</a>
+  </div>
+
+  <div class="stats-strip">
+    <div class="stat"><div class="k">Compositor GC Budget</div><div class="v mono" style="color:#52d17a">0 B steady-state</div></div>
+    <div class="stat"><div class="k">Motion Budget</div><div class="v mono">120–180 ms ease-out</div></div>
+    <div class="stat"><div class="k">Icon Format</div><div class="v mono">16×16 2-bit theme-tinted</div></div>
+    <div class="stat"><div class="k">Workbench Plugins</div><div class="v mono">personal-generix-config</div></div>
+  </div>
+
+  <!-- Global Theme + Material Bar -->
+  <div class="toolbar">
+    <div class="toolbar-group">
+      <span class="toolbar-label">Palette:</span>
+      <button class="ctrl-btn active" data-theme="crimson">Crimson</button>
+      <button class="ctrl-btn" data-theme="indigo">Indigo</button>
+      <button class="ctrl-btn" data-theme="obsidian">Obsidian</button>
+      <button class="ctrl-btn" data-theme="broica">Broica</button>
+      <button class="ctrl-btn" data-theme="parchment">Parchment</button>
+    </div>
+    <div class="toolbar-group">
+      <span class="toolbar-label">Finish:</span>
+      <button class="ctrl-btn" data-style="flat">A. Flat Motif</button>
+      <button class="ctrl-btn" data-style="sgi">B. SGI Machined</button>
+      <button class="ctrl-btn active" data-style="jewel">C. Jewel Hybrid</button>
+    </div>
+    <div class="toolbar-group">
+      <span class="toolbar-label">Motion:</span>
+      <button class="ctrl-btn" data-motion="instant">Instant</button>
+      <button class="ctrl-btn active" data-motion="snappy">Snappy 135ms</button>
+      <button class="ctrl-btn" data-motion="smooth">Smooth 190ms</button>
+      <button class="ctrl-btn" data-motion="spring">Springy</button>
+    </div>
+    <div class="toolbar-group">
+      <button class="ctrl-btn" id="btnSound">Sound: OFF</button>
+    </div>
+  </div>
+
+  <!-- SECTION 1: INTERACTIVE DESKTOP JUICE PLAYGROUND -->
+  <div class="card" id="simulator">
+    <h2>1. Live Desktop Juice Playground</h2>
+    <p class="desc">Click the controls below (or interact directly with the desktop, windows, Mode Rail, and Front Panel) to feel each micro-interaction live.</p>
+
+    <div class="toolbar">
+      <button class="ctrl-btn active" id="btnWorkbench">Super+` Super-Workbench</button>
+      <button class="ctrl-btn" id="btnSwap">Swap BSP Tiles (Flash)</button>
+      <button class="ctrl-btn" id="btnShade">Shade Focused Window</button>
+      <button class="ctrl-btn" id="btnEval">Eval Form (C-c C-c Spark)</button>
+      <button class="ctrl-btn" id="btnEmpty">Empty Desktop Crest</button>
+      <button class="ctrl-btn" id="btnAutoHide">Front Panel Auto-Hide</button>
+      <button class="ctrl-btn active" id="btnJewel">Activity Jewel Strip</button>
+      <button class="ctrl-btn" id="btnLed">Cycle [λ] LED State</button>
+      <button class="ctrl-btn" id="btnToast">Test Toast</button>
+    </div>
+
+    <div class="desktop-bezel">
+      <div class="desktop-screen" id="desktop">
+        <div class="jewel-strip" id="jewelStrip"></div>
+
+        <!-- Top Status Strip -->
+        <div class="top-strip mono">
+          <div style="display:flex; gap:6px; align-items:center">
+            <span class="chip" style="font-weight:800">GENERIX</span>
+            <span class="chip" id="topActChip">● :DEV · BSP</span>
+            <span class="chip" style="color:var(--ok)">0 B GC</span>
+          </div>
+          <div style="display:flex; gap:6px; align-items:center">
+            <span class="chip">☀ 78%</span>
+            <span class="chip" id="topClock">13:45 · Sun Dec 13</span>
+          </div>
+        </div>
+
+        <!-- Empty Desktop Etched Crest -->
+        <div class="empty-crest" id="emptyCrest">
+          <div class="crest-box">
+            <canvas id="crestCanvas" width="48" height="48" style="width:64px;height:64px;image-rendering:pixelated;opacity:0.55"></canvas>
+            <div class="crest-title mono">L I L A C  ·  G E N E R I X</div>
+            <div class="crest-hints mono">
+              <span><kbd>Super+Space</kbd> Meta-Run</span>
+              <span><kbd>Super+`</kbd> Super-Workbench</span>
+              <span><kbd>Right-Click</kbd> Desktop Menu</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- BSP Tiled Windows -->
+        <div class="bsp-stage" id="bspStage">
+          <div class="bsp-slot tall" id="slotA">
+            <div class="swap-flash" id="flashA"></div>
+            <div class="gx-win focused" id="winA">
+              <div class="gx-titlebar">
+                <span>[-] &nbsp;Alacritty — ~/Repos/lilac/generix</span>
+                <div class="win-btns">
+                  <span class="win-btn" data-shade="winA" title="Shade / Roll Up">^</span>
+                  <span class="win-btn">□</span>
+                  <span class="win-btn">×</span>
+                </div>
+              </div>
+              <div class="gx-win-body mono">
+                <div style="color:var(--syn-kw)">swatson@bazzite ~/Repos/lilac/generix (main) λ</div>
+                <div style="margin-top:4px; opacity:0.85">$ make bazzite-build &amp;&amp; make bazzite-run-standalone</div>
+                <div style="color:var(--ok); margin-top:4px">==> Side2 client built: build/libgenerix_side2.so</div>
+                <div style="color:var(--ok)">==> 41 suites · 2,202 [PASS], 0 [FAIL] · 0 B GC</div>
+                <div style="margin-top:10px; opacity:0.75">Click <b>Swap BSP Tiles</b> above to see the 180ms slot flash, or click <b>^</b> to feel Venetian-blind window shading.</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="bsp-slot" id="slotB">
+            <div class="swap-flash" id="flashB"></div>
+            <div class="gx-win" id="winB">
+              <div class="gx-titlebar">
+                <span>[-] &nbsp;Nyxt — Common Lisp HyperSpec</span>
+                <div class="win-btns">
+                  <span class="win-btn" data-shade="winB" title="Shade / Roll Up">^</span>
+                  <span class="win-btn">□</span>
+                  <span class="win-btn">×</span>
+                </div>
+              </div>
+              <div class="gx-win-body mono">
+                <div style="color:var(--syn-num)">nyxt-bridge.sock: CONNECTED (dedicated socket)</div>
+                <div style="margin-top:6px; opacity:0.8">define-workbench-mode · define-bar-widget · present-to-agent</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="bsp-slot" id="slotC">
+            <div class="swap-flash" id="flashC"></div>
+            <div class="gx-win" id="winC">
+              <div class="gx-titlebar">
+                <span>[-] &nbsp;File Browser — ~/Repos/lilac</span>
+                <div class="win-btns">
+                  <span class="win-btn" data-shade="winC" title="Shade / Roll Up">^</span>
+                  <span class="win-btn">□</span>
+                  <span class="win-btn">×</span>
+                </div>
+              </div>
+              <div class="gx-win-body mono">
+                <div>▸ generix/ <span style="opacity:0.65">(41 suites)</span></div>
+                <div>▸ lilac-init/ <span style="opacity:0.65">(CL PID 1)</span></div>
+                <div>▸ lilac-os/ <span style="opacity:0.65">(kernel &amp; image)</span></div>
+                <div>▸ personal-generix-config/ <span style="color:var(--syn-str)">(plugin)</span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Generix Super-Workbench Slide-Down Overlay -->
+        <div class="wb-overlay open" id="wbOverlay">
+          <div class="gx-win focused" style="height:100%">
+            <div class="gx-titlebar">
+              <span>[-] &nbsp;Generix Super-Workbench &nbsp;·&nbsp; <span style="opacity:0.8">Super+` Overlay</span></span>
+              <div class="win-btns">
+                <span class="win-btn" id="btnWbClose" title="Hide Super-Workbench">×</span>
+              </div>
+            </div>
+            <div class="wb-grid">
+              <div class="wb-rail mono">
+                <div class="rail-label">Core</div>
+                <div class="rail-btn active" data-wbmode="code"><span>Code</span></div>
+                <div class="rail-btn" data-wbmode="repl"><span>REPL</span></div>
+                <div class="rail-btn" data-wbmode="notes"><span>Notes</span></div>
+                <div class="rail-btn" data-wbmode="docs"><span>Docs</span></div>
+                <div class="rail-sep"></div>
+                <div class="rail-label">Personal Plugins</div>
+                <div class="rail-btn" data-wbmode="side2"><span>Side2</span><span class="rail-badge">2 RUN</span></div>
+                <div class="rail-btn" data-wbmode="fleet"><span>Fleet</span><span class="rail-badge ok">5 UP</span></div>
+              </div>
+
+              <div class="wb-center">
+                <div class="wb-header mono">
+                  <span id="wbHeaderTitle">lisp/bar-widgets.lisp · INSERT · Wrap ON</span>
+                  <div style="display:flex; gap:6px">
+                    <span class="gx-btn" id="btnEvalInline" style="padding:2px 8px;font-size:10px">C-c C-c Eval</span>
+                    <span class="gx-btn accent" style="padding:2px 8px;font-size:10px">Pop Out</span>
+                  </div>
+                </div>
+                <div class="wb-body mono" id="wbBody">
+                  <div class="code-line"><span style="color:var(--syn-kw)">(define-workbench-mode</span> :side2</div>
+                  <div class="code-line" id="evalLine1">&nbsp;&nbsp;:label <span style="color:var(--syn-str)">"Side2"</span> :order <span style="color:var(--syn-num)">60</span></div>
+                  <div class="code-line" id="evalLine2">&nbsp;&nbsp;:badge-fn #'generix.side2:side2-workbench-badge</div>
+                  <div class="code-line" id="evalLine3">&nbsp;&nbsp;:body-builder #'generix.side2:make-side2-workbench-view)</div>
+                  <div style="margin-top:12px; padding:6px 8px; background:rgba(82,209,122,0.12); border-left:3px solid var(--ok)">
+                    =&gt; #&lt;WORKBENCH-MODE :SIDE2 (from ~/Repos/personal-generix-config)&gt;
+                  </div>
+                </div>
+              </div>
+
+              <div class="wb-drawer mono">
+                <div class="wb-drawer-tabs">
+                  <span class="wb-drawer-tab active">Inspect</span>
+                  <span class="wb-drawer-tab">Debug</span>
+                  <span class="wb-drawer-tab">Bufs</span>
+                  <span class="wb-drawer-tab">Sys</span>
+                </div>
+                <div style="padding:8px; line-height:1.5">
+                  <div style="color:var(--syn-kw); font-weight:700">#&lt;GENERIX-PLUGIN&gt;</div>
+                  <div>name: :personal-config</div>
+                  <div>status: <span style="color:var(--ok)">:loaded</span></div>
+                  <div>modes: (:side2 :fleet)</div>
+                  <div>gc: <span style="color:var(--ok)">0 B / frame</span></div>
+                  <div style="margin-top:8px; padding-top:6px; border-top:1px solid var(--c-lo); opacity:0.8">
+                    External repo:<br>esko997/personal-generix-config
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Toast -->
+        <div class="toast mono" id="toastBox">
+          <div style="font-weight:700; color:var(--syn-kw)">Plugin Hot-Reloaded</div>
+          <div style="margin-top:2px">personal-generix-config mounted :side2 + :fleet (0 errors)</div>
+          <div class="toast-bar"></div>
+        </div>
+
+        <!-- Front Panel (Bottom Dock) -->
+        <div class="front-panel" id="frontPanel">
+          <div class="fp-row mono">
+            <div class="fp-bay lambda-btn reticle" id="lambdaBtn" title="Desktop Context Menu + Living Heartbeat LED">
+              <span style="font-size:15px; font-weight:900; color:var(--syn-kw)">λ</span>
+              <span class="led-dot working" id="lambdaLed"></span>
+            </div>
+
+            <div class="fp-bay" style="cursor:pointer" id="fpWbBtn">
+              <canvas class="mini-icon" data-icon="code" width="16" height="16" style="width:16px;height:16px"></canvas>
+              <b>Workbench</b>
+            </div>
+
+            <div class="fp-bay">
+              <div class="rockers">
+                <div class="rocker active" data-act="DEV" data-jewel="#d94a64"><span class="rocker-led" style="background:#d94a64"></span>DEV</div>
+                <div class="rocker" data-act="WEB" data-jewel="#4b9cf5"><span class="rocker-led" style="background:#4b9cf5"></span>WEB</div>
+                <div class="rocker" data-act="KERNEL" data-jewel="#f5b942"><span class="rocker-led" style="background:#f5b942"></span>KRN</div>
+                <div class="rocker" data-act="DOCS" data-jewel="#52d17a"><span class="rocker-led" style="background:#52d17a"></span>DOC</div>
+              </div>
+            </div>
+
+            <div class="fp-bay well" style="flex:1 1 auto; justify-content:space-between; min-width:210px">
+              <div style="font-size:10px; line-height:1.3">
+                <div><span style="color:var(--ok)">CPU 18%</span> · <span style="color:var(--syn-kw)">GPU 12%</span></div>
+                <div><span style="color:var(--syn-num)">MEM 42%</span> · <span style="color:var(--warn)">DSK 61%</span></div>
+              </div>
+              <div style="font-size:10px; line-height:1.25; opacity:0.9">
+                <div>1. sbcl &nbsp;&nbsp;&nbsp;9%</div>
+                <div>2. nyxt &nbsp;&nbsp;&nbsp;5%</div>
+                <div>3. side2d &nbsp;2%</div>
+              </div>
+            </div>
+
+            <div class="fp-bay well" style="flex-direction:column; gap:1px; min-width:96px; justify-content:center">
+              <div style="font-size:14px; font-weight:800; color:var(--a-fg)">13:45</div>
+              <div style="font-size:10px; color:var(--syn-num)">Sun Dec 13</div>
+            </div>
+          </div>
+
+          <div class="mouse-doc mono">
+            <span id="mouseDocObj">#&lt;BAR-WIDGET :MENU-BUTTON&gt;</span>
+            <span>L: Desktop Menu &nbsp;·&nbsp; M: Splice &nbsp;·&nbsp; Super+R: Inspect</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- SECTION 2: BEVEL & MATERIAL COMPARISON -->
+  <div class="card" id="finishes">
+    <h2>2. Bevel &amp; Material Craft Comparison (Click Buttons to Feel Tactility)</h2>
+    <p class="desc">All three keep 100% crunchy retro pixel discipline (no blurry gradients or rounded consumer glass) — compare how hairline outlines, machined vertical sheen, and CADR corner focus reticles sharpen readability.</p>
+    <div class="finish-grid">
+      <div class="finish-box style-flat">
+        <div class="tag">A. Current Classic Flat Motif</div>
+        <div class="gx-panel">
+          <div style="font-size:12px; font-weight:700; margin-bottom:6px">Display Arrangement</div>
+          <div class="gx-sunken mono" style="font-size:11px; margin-bottom:8px">eDP-1 · 2560×1600 @ 120Hz</div>
+          <div style="display:flex; gap:6px">
+            <button class="gx-btn accent">Apply</button>
+            <button class="gx-btn">Revert</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="finish-box style-sgi">
+        <div class="tag">B. SGI Indigo Magic Machined Sheen</div>
+        <div class="gx-panel">
+          <div style="font-size:12px; font-weight:700; margin-bottom:6px">Display Arrangement</div>
+          <div class="gx-sunken mono" style="font-size:11px; margin-bottom:8px">eDP-1 · 2560×1600 @ 120Hz</div>
+          <div style="display:flex; gap:6px">
+            <button class="gx-btn accent reticle">Apply</button>
+            <button class="gx-btn">Revert</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="finish-box style-jewel">
+        <div class="tag">C. Jewel Hybrid (Machined + Activity Accent)</div>
+        <div class="gx-panel" style="border-top:3px solid var(--jewel)">
+          <div style="font-size:12px; font-weight:700; margin-bottom:6px">Display Arrangement</div>
+          <div class="gx-sunken mono" style="font-size:11px; margin-bottom:8px">eDP-1 · 2560×1600 @ 120Hz</div>
+          <div style="display:flex; gap:6px">
+            <button class="gx-btn accent reticle">Apply</button>
+            <button class="gx-btn">Revert</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- SECTION 3: 16x16 THEME-TINTED PIXEL ICON KIT -->
+  <div class="card" id="icons">
+    <h2>3. 16×16 Theme-Tinted Motif Pixel Icon Kit</h2>
+    <p class="desc">Compact 2-bit palette bitmaps (bg / shadow / chrome-fg / accent) rendered nearest-neighbor at 3× below. Switch the palette bar at the top — every icon automatically recolors to the active theme ramp with 0 B GC!</p>
+    <div class="icon-grid" id="iconGrid"></div>
+  </div>
+</div>
+
+<script>
+const THEMES = {
+  crimson:   { cBase:'#36252c', cHi:'#583e48', cLo:'#1b1115', cSel:'#281a20', cFg:'#f3e8ec', aBase:'#7c263b', aHi:'#b5455f', aLo:'#43111e', aFg:'#fff4f7', well:'#151014', wellFg:'#eedde3', synKw:'#ff8fb1', synNum:'#ffd180', synStr:'#8ee5a1', bgA:'#1a1217', bgB:'#22171e', jewel:'#d94a64' },
+  indigo:    { cBase:'#262d42', cHi:'#434f73', cLo:'#121622', cSel:'#1d2334', cFg:'#e7ecf9', aBase:'#36528f', aHi:'#5c82d4', aLo:'#1c2b4f', aFg:'#f4f8ff', well:'#101420', wellFg:'#dce4f7', synKw:'#8db7ff', synNum:'#ffd580', synStr:'#7ce8b1', bgA:'#121726', bgB:'#182034', jewel:'#5c82d4' },
+  obsidian:  { cBase:'#262930', cHi:'#434854', cLo:'#111317', cSel:'#1c1f25', cFg:'#e4e7ee', aBase:'#3e6958', aHi:'#5da185', aLo:'#1f382e', aFg:'#f2fff9', well:'#0e1014', wellFg:'#d6dbe5', synKw:'#7ce0b8', synNum:'#f5c77e', synStr:'#98dc88', bgA:'#111318', bgB:'#171a21', jewel:'#5da185' },
+  broica:    { cBase:'#3b3129', cHi:'#635346', cLo:'#1c1612', cSel:'#2c241d', cFg:'#f4eadf', aBase:'#91532b', aHi:'#cc7a45', aLo:'#4f2912', aFg:'#fff7ef', well:'#18130f', wellFg:'#efe2d3', synKw:'#f2a666', synNum:'#ffe08a', synStr:'#9cd68b', bgA:'#1d1712', bgB:'#261e18', jewel:'#cc7a45' },
+  parchment: { cBase:'#cbc3b4', cHi:'#ece6da', cLo:'#756d5f', cSel:'#b9b09f', cFg:'#1e1b16', aBase:'#7a2d3c', aHi:'#a9475a', aLo:'#48141f', aFg:'#fff6f8', well:'#ede7da', wellFg:'#221d16', synKw:'#8a223b', synNum:'#8c520a', synStr:'#1e6b3a', bgA:'#a89f8e', bgB:'#b5ac9b', jewel:'#8a223b' },
+};
+
+// 16x16 2-bit motif pixel icons: '.' transparent, '1' dark outline, '2' main fg, '3' accent highlight
+const ICONS = [
+  ['lambda', 'LILAC Menu', 'Front Panel', [
+    '................',
+    '....1111........',
+    '...133331.......',
+    '....11231.......',
+    '......1231......',
+    '.....12231......',
+    '....1221231.....',
+    '...1221.1231....',
+    '..1221...1231...',
+    '..121.....1231..',
+    '.1221.....12231.',
+    '.121.......12231',
+    '.111........1331',
+    '............1111',
+    '................',
+    '................',
+  ]],
+  ['code', 'Workbench', 'Code & REPL', [
+    '................',
+    '.11111111111111.',
+    '.13333333333331.',
+    '.11111111111111.',
+    '.12222222222221.',
+    '.12.131...13121.',
+    '.12131.....1311.',
+    '.1231..121..131.',
+    '.12131.121.1311.',
+    '.12.131...13121.',
+    '.12222222222221.',
+    '.12.33333333.21.',
+    '.12222222222221.',
+    '.11111111111111.',
+    '................',
+    '................',
+  ]],
+  ['folder', 'File Browser', 'Finder × Dired', [
+    '................',
+    '................',
+    '.1111111........',
+    '.13333311111111.',
+    '.13333333333331.',
+    '.12222222222221.',
+    '.12333333333321.',
+    '.12222222222221.',
+    '.12222222222221.',
+    '.12222222222221.',
+    '.12222222222221.',
+    '.12222222222221.',
+    '.11111111111111.',
+    '................',
+    '................',
+    '................',
+  ]],
+  ['side2', 'Side2 Agents', 'Plugin Mode', [
+    '................',
+    '..111111111111..',
+    '.12222222222221.',
+    '.12.33....33.21.',
+    '.12.33....33.21.',
+    '.12222222222221.',
+    '.12.11111111.21.',
+    '.12.13322331.21.',
+    '.12.11111111.21.',
+    '..111111111111..',
+    '....12211221....',
+    '...1222222221...',
+    '...1111111111...',
+    '................',
+    '................',
+    '................',
+  ]],
+  ['fleet', 'Switchyard', 'Plugin Mode', [
+    '................',
+    '.11111111111111.',
+    '.12222222222331.',
+    '.11111111111111.',
+    '......1221......',
+    '.11111111111111.',
+    '.12222222222331.',
+    '.11111111111111.',
+    '......1221......',
+    '.11111111111111.',
+    '.12222222222331.',
+    '.11111111111111.',
+    '................',
+    '................',
+    '................',
+    '................',
+  ]],
+  ['bsp', 'BSP Tiling', 'Swap & Split', [
+    '................',
+    '.11111111111111.',
+    '.13333312222221.',
+    '.13333312222221.',
+    '.13333312222221.',
+    '.13333312222221.',
+    '.13333311111111.',
+    '.13333312222221.',
+    '.13333312222221.',
+    '.13333312222221.',
+    '.13333312222221.',
+    '.13333312222221.',
+    '.11111111111111.',
+    '................',
+    '................',
+    '................',
+  ]],
+  ['sun', 'Brightness', 'Sysfs Backlight', [
+    '.......11.......',
+    '.......33.......',
+    '..11...11...11..',
+    '..131......131..',
+    '....11111111....',
+    '...1333333331...',
+    '11.1322222231.11',
+    '33.1322222231.33',
+    '11.1322222231.11',
+    '...1333333331...',
+    '....11111111....',
+    '..131......131..',
+    '..11...11...11..',
+    '.......33.......',
+    '.......11.......',
+    '................',
+  ]],
+  ['note', 'Notes Tree', 'SB + Switchyard', [
+    '................',
+    '..1111111111....',
+    '..12222222211...',
+    '..123333322131..',
+    '..122222222111..',
+    '..123333333221..',
+    '..122222222221..',
+    '..123333332221..',
+    '..122222222221..',
+    '..123333222221..',
+    '..122222222221..',
+    '..122222222221..',
+    '..111111111111..',
+    '................',
+    '................',
+    '................',
+  ]],
+  ['lock', 'Lock Screen', 'Super+Shift+L', [
+    '................',
+    '.....111111.....',
+    '....12222221....',
+    '...121....121...',
+    '...121....121...',
+    '..111111111111..',
+    '..133333333331..',
+    '..133311113331..',
+    '..133312213331..',
+    '..133312213331..',
+    '..133311113331..',
+    '..133333333331..',
+    '..111111111111..',
+    '................',
+    '................',
+    '................',
+  ]],
+];
+
+let currentTheme = THEMES.crimson;
+let soundOn = false;
+let audioCtx = null;
+
+function playClick(freq = 540, dur = 0.025, type = 'triangle') {
+  if (!soundOn) return;
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = type; o.frequency.setValueAtTime(freq, audioCtx.currentTime);
+    g.gain.setValueAtTime(0.06, audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + dur);
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start(); o.stop(audioCtx.currentTime + dur);
+  } catch (e) {}
+}
+
+function drawIcon(canvas, grid, scale = 1) {
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  const pal = { '1': currentTheme.cLo, '2': currentTheme.cFg, '3': currentTheme.synKw };
+  for (let y = 0; y < grid.length; y++) {
+    for (let x = 0; x < grid[y].length; x++) {
+      const ch = grid[y][x];
+      if (pal[ch]) {
+        ctx.fillStyle = pal[ch];
+        ctx.fillRect(x * scale, y * scale, scale, scale);
+      }
+    }
+  }
+}
+
+function renderAllIcons() {
+  const host = document.getElementById('iconGrid');
+  host.innerHTML = '';
+  for (const [id, lbl, sub, grid] of ICONS) {
+    const el = document.createElement('div');
+    el.className = 'icon-card';
+    const cv = document.createElement('canvas');
+    cv.width = 16; cv.height = 16; cv.style.width = '48px'; cv.style.height = '48px';
+    drawIcon(cv, grid, 1);
+    el.appendChild(cv);
+    el.innerHTML += `<div class="lbl">${lbl}</div><div class="sub mono">${sub}</div>`;
+    el.prepend(cv);
+    host.appendChild(el);
+  }
+  document.querySelectorAll('.mini-icon').forEach(cv => {
+    const found = ICONS.find(i => i[0] === cv.dataset.icon);
+    if (found) drawIcon(cv, found[3], 1);
+  });
+  const crest = document.getElementById('crestCanvas');
+  drawIcon(crest, ICONS[0][3], 3);
+}
+
+function applyTheme(name) {
+  const t = THEMES[name]; currentTheme = t;
+  const r = document.documentElement.style;
+  r.setProperty('--c-base', t.cBase); r.setProperty('--c-hi', t.cHi); r.setProperty('--c-lo', t.cLo);
+  r.setProperty('--c-sel', t.cSel); r.setProperty('--c-fg', t.cFg);
+  r.setProperty('--a-base', t.aBase); r.setProperty('--a-hi', t.aHi); r.setProperty('--a-lo', t.aLo); r.setProperty('--a-fg', t.aFg);
+  r.setProperty('--well', t.well); r.setProperty('--well-fg', t.wellFg);
+  r.setProperty('--syn-kw', t.synKw); r.setProperty('--syn-num', t.synNum); r.setProperty('--syn-str', t.synStr);
+  r.setProperty('--bg-a', t.bgA); r.setProperty('--bg-b', t.bgB); r.setProperty('--jewel', t.jewel);
+  renderAllIcons();
+}
+
+// Theme buttons
+document.querySelectorAll('[data-theme]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('[data-theme]').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    applyTheme(btn.dataset.theme);
+    playClick(620, 0.02);
+  });
+});
+
+// Finish buttons
+document.querySelectorAll('[data-style]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('[data-style]').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    document.body.className = 'style-' + btn.dataset.style;
+    playClick(480, 0.02);
+  });
+});
+
+// Motion buttons
+const MOTIONS = {
+  instant: ['0ms', 'linear'],
+  snappy:  ['135ms', 'cubic-bezier(0.22, 1, 0.36, 1)'],
+  smooth:  ['190ms', 'cubic-bezier(0.25, 0.8, 0.25, 1)'],
+  spring:  ['240ms', 'cubic-bezier(0.34, 1.35, 0.64, 1)'],
+};
+document.querySelectorAll('[data-motion]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('[data-motion]').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    const [ms, ease] = MOTIONS[btn.dataset.motion];
+    document.documentElement.style.setProperty('--anim-ms', ms);
+    document.documentElement.style.setProperty('--anim-ease', ease);
+    playClick(520, 0.02);
+  });
+});
+
+// Sound toggle (procedural Symbolics-style triad on enable)
+document.getElementById('btnSound').addEventListener('click', e => {
+  soundOn = !soundOn;
+  e.target.textContent = 'Sound: ' + (soundOn ? 'ON' : 'OFF');
+  e.target.classList.toggle('hot', soundOn);
+  if (soundOn) {
+    playClick(330, 0.09, 'sine');
+    setTimeout(() => playClick(440, 0.09, 'sine'), 65);
+    setTimeout(() => playClick(660, 0.14, 'sine'), 130);
+  }
+});
+
+// Workbench slide-down toggle
+const wb = document.getElementById('wbOverlay');
+const btnWb = document.getElementById('btnWorkbench');
+function toggleWb() {
+  const open = wb.classList.toggle('open');
+  btnWb.classList.toggle('active', open);
+  playClick(open ? 660 : 390, 0.03);
+}
+btnWb.addEventListener('click', toggleWb);
+document.getElementById('btnWbClose').addEventListener('click', toggleWb);
+document.getElementById('fpWbBtn').addEventListener('click', toggleWb);
+
+// Workbench Mode switching (Core + Personal Plugins!)
+const WB_MODES = {
+  code:  ['lisp/bar-widgets.lisp · INSERT · Wrap ON', `
+    <div class="code-line"><span style="color:var(--syn-kw)">(define-workbench-mode</span> :side2</div>
+    <div class="code-line" id="evalLine1">&nbsp;&nbsp;:label <span style="color:var(--syn-str)">"Side2"</span> :order <span style="color:var(--syn-num)">60</span></div>
+    <div class="code-line" id="evalLine2">&nbsp;&nbsp;:badge-fn #'generix.side2:side2-workbench-badge</div>
+    <div class="code-line" id="evalLine3">&nbsp;&nbsp;:body-builder #'generix.side2:make-side2-workbench-view)</div>
+    <div style="margin-top:12px; padding:6px 8px; background:rgba(82,209,122,0.12); border-left:3px solid var(--ok)">=&gt; #&lt;WORKBENCH-MODE :SIDE2 (loaded from personal-generix-config)&gt;</div>`],
+  repl:  ['Live Generix REPL · SBCL 2.6.11 · 0 B idle', `
+    <div style="color:var(--syn-kw)">GENERIX&gt; (list-generix-plugins)</div>
+    <div style="color:var(--ok); margin:4px 0">(#&lt;GENERIX-PLUGIN :PERSONAL-GENERIX-CONFIG :LOADED&gt;)</div>
+    <div style="color:var(--syn-kw)">GENERIX&gt; (mapcar #'bar-widget-id (ordered-items :front-panel))</div>
+    <div style="color:var(--syn-num); margin-top:4px">(:MENU-BUTTON :WORKBENCH :ACTIVITIES :HOST-ACTIVITY :BRIGHTNESS :CLOCK)</div>`],
+  notes: ['Notes · ▾ SilverBullet (42)  |  ▾ Switchyard Notes (18)', `
+    <div style="color:var(--syn-num); font-weight:700">▾ SilverBullet/Projects/cl-lblm.md</div>
+    <div style="margin-top:6px; opacity:0.9">Unified Code + Notes editor core: soft line wrapping, Ctrl+W/Ctrl+Left/Right readline keys, mouse drag-highlight, and Wayland clipboard sync.</div>`],
+  docs:  ['Document Examiner · 47 Protocols · 118 Commands', `
+    <div style="color:var(--syn-kw); font-weight:700">PROTOCOL BAR-WIDGET-PROTOCOL</div>
+    <div style="margin-top:4px; opacity:0.85">Independent, live-reconfigurable widgets mountable on both Front Panel and Top Status Strip.</div>`],
+  side2: ['Side2 Mission Control (Plugin Mode :SIDE2) · Connected', `
+    <div style="color:var(--ok); font-weight:700">● local side2d — 3 Spaces · 2 Working · 0 Blocked</div>
+    <div style="margin-top:8px; padding:6px 8px; background:rgba(245,185,66,0.12); border-left:3px solid var(--warn)">
+      <b>LILAC-W1 (codex)</b> — implementing lisp/plugins.lisp &nbsp;·&nbsp; <span style="color:var(--warn)">WORKING</span>
+    </div>
+    <div style="margin-top:6px; padding:6px 8px; background:rgba(82,209,122,0.1); border-left:3px solid var(--ok)">
+      <b>LILAC-W2 (claude)</b> — ready for next task &nbsp;·&nbsp; <span style="color:var(--ok)">IDLE</span>
+    </div>`],
+  fleet: ['Switchyard Fleet Desk (Plugin Mode :FLEET) · 5 Hosts Up', `
+    <div style="color:var(--ok); font-weight:700">● Chungus2 Authority · 0 Active Leases</div>
+    <div style="margin-top:8px">steam-machine1 &nbsp;·&nbsp; 16 GiB &nbsp;·&nbsp; <span style="color:var(--ok)">LOCAL</span></div>
+    <div>bazzite-laptop &nbsp;·&nbsp; Fedora 45 · <span style="color:var(--ok)">ONLINE</span></div>
+    <div>cachyos-chungus2 · RX 7900 XTX · <span style="color:var(--ok)">IDLE</span></div>`],
+};
+document.querySelectorAll('[data-wbmode]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('[data-wbmode]').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    const [hdr, html] = WB_MODES[btn.dataset.wbmode];
+    document.getElementById('wbHeaderTitle').textContent = hdr;
+    document.getElementById('wbBody').innerHTML = html;
+    playClick(580, 0.02);
+  });
+});
+
+// BSP Swap Flash
+let swapped = false;
+document.getElementById('btnSwap').addEventListener('click', () => {
+  wb.classList.remove('open'); btnWb.classList.remove('active');
+  document.getElementById('bspStage').classList.remove('hidden');
+  document.getElementById('emptyCrest').classList.remove('visible');
+  swapped = !swapped;
+  const a = document.getElementById('slotA');
+  const c = document.getElementById('slotC');
+  const winA = a.querySelector('.gx-win');
+  const winC = c.querySelector('.gx-win');
+  a.appendChild(winC); c.appendChild(winA);
+  ['flashA', 'flashC'].forEach(id => {
+    const f = document.getElementById(id);
+    f.classList.remove('ping'); void f.offsetWidth; f.classList.add('ping');
+  });
+  playClick(420, 0.035);
+});
+
+// Window Shade (Venetian Roll-Up)
+function toggleShade(win) {
+  win.classList.toggle('shaded');
+  playClick(win.classList.contains('shaded') ? 720 : 460, 0.025);
+}
+document.getElementById('btnShade').addEventListener('click', () => {
+  wb.classList.remove('open'); btnWb.classList.remove('active');
+  toggleShade(document.getElementById('winA'));
+});
+document.querySelectorAll('[data-shade]').forEach(b => {
+  b.addEventListener('click', () => toggleShade(document.getElementById(b.dataset.shade)));
+});
+
+// Eval Spark (C-c C-c)
+function triggerEvalSpark() {
+  wb.classList.add('open'); btnWb.classList.add('active');
+  ['evalLine1','evalLine2','evalLine3'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) { el.classList.add('spark'); setTimeout(() => el.classList.remove('spark'), 220); }
+  });
+  const led = document.getElementById('lambdaLed');
+  led.className = 'led-dot eval';
+  setTimeout(() => { led.className = 'led-dot working'; }, 500);
+  playClick(780, 0.03, 'sine');
+}
+document.getElementById('btnEval').addEventListener('click', triggerEvalSpark);
+document.getElementById('btnEvalInline').addEventListener('click', triggerEvalSpark);
+
+// Empty Desktop Crest
+document.getElementById('btnEmpty').addEventListener('click', e => {
+  wb.classList.remove('open'); btnWb.classList.remove('active');
+  const empty = document.getElementById('bspStage').classList.toggle('hidden');
+  document.getElementById('emptyCrest').classList.toggle('visible', empty);
+  e.target.classList.toggle('active', empty);
+  playClick(500, 0.02);
+});
+
+// Front Panel Auto-Hide
+document.getElementById('btnAutoHide').addEventListener('click', e => {
+  const on = document.getElementById('frontPanel').classList.toggle('autohide');
+  e.target.classList.toggle('active', on);
+  playClick(450, 0.02);
+});
+
+// Jewel Strip Toggle
+document.getElementById('btnJewel').addEventListener('click', e => {
+  const off = document.getElementById('jewelStrip').classList.toggle('off');
+  e.target.classList.toggle('active', !off);
+});
+
+// Activity Rockers
+document.querySelectorAll('.rocker').forEach(r => {
+  r.addEventListener('click', () => {
+    document.querySelectorAll('.rocker').forEach(x => x.classList.remove('active'));
+    r.classList.add('active');
+    document.documentElement.style.setProperty('--jewel', r.dataset.jewel);
+    document.getElementById('topActChip').textContent = '● :' + r.dataset.act + ' · BSP';
+    document.getElementById('mouseDocObj').textContent = '#<ACTIVITY :' + r.dataset.act + '>';
+    playClick(560, 0.022);
+  });
+});
+
+// Cycle Lambda LED state
+const LED_STATES = ['idle', 'eval', 'working', 'blocked'];
+let ledIdx = 2;
+document.getElementById('btnLed').addEventListener('click', () => {
+  ledIdx = (ledIdx + 1) % LED_STATES.length;
+  const st = LED_STATES[ledIdx];
+  document.getElementById('lambdaLed').className = 'led-dot ' + (st === 'idle' ? '' : st);
+  document.getElementById('mouseDocObj').textContent = '#<LAMBDA-LED :' + st.toUpperCase() + '>';
+  playClick(640, 0.02);
+});
+
+// Toast test
+document.getElementById('btnToast').addEventListener('click', () => {
+  const t = document.getElementById('toastBox');
+  t.classList.remove('show'); void t.offsetWidth; t.classList.add('show');
+  playClick(700, 0.04, 'sine');
+  setTimeout(() => t.classList.remove('show'), 2500);
+});
+
+applyTheme('crimson');
+</script>
+</body>
+</html>
