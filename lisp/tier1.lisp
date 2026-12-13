@@ -162,7 +162,8 @@
   (let* ((primary (or (null output) (= (output-entry-id output) (engine-output-id engine))))
          (top (if (and (eq output (engine-panel-output engine)) (/= (engine-top-bar-texture engine) +hal-handle-null+))
                   (truncate (aref (engine-top-bar-rect engine) 3)) 0))
-         (panel (if (and (eq output (engine-panel-output engine))
+         (panel (if (and (not (getf (engine-ext engine) :front-panel-auto-hide))
+                         (eq output (engine-panel-output engine))
                          (/= (engine-front-panel-texture engine) +hal-handle-null+))
                     (+ 6 (truncate (aref (engine-front-panel-rect engine) 3))) 0))
          (overlay (if (and primary (/= (engine-overlay-texture engine) +hal-handle-null+)
@@ -713,6 +714,7 @@ Checks floating windows in descending Z-order first, then tiled windows."
 
 (defclass activity-descriptor ()
   ((name :initarg :name :reader activity-name)
+   (config-key :initarg :config-key :initform nil :accessor activity-config-key)
    (layout :initarg :layout :reader activity-layout)
    (previous-layout :initform :master-stack :accessor activity-previous-layout))
   (:documentation "Stable presentation identity for a workspace, including across renames."))
@@ -745,11 +747,46 @@ Checks floating windows in descending Z-order first, then tiled windows."
         (engine-activities engine) (mapcar #'activity-name descriptors))
   (engine-mark-dirty engine))
 
+(defun activity-key (activity)
+  ;; Lazily initialize descriptors created before this slot existed.
+  (or (activity-config-key activity)
+      (setf (activity-config-key activity) (activity-name activity))))
+
+(defun activity-config-records (engine)
+  (loop for a in (%activity-descriptors engine)
+        collect (list (activity-key a) (activity-name a) (activity-layout a))))
+
+(defun apply-activity-config (engine records)
+  "Merge saved names by stable key. Keep live residents, focus, and extra Activities."
+  (let* ((existing (%activity-descriptors engine))
+         (entries (loop for (key name layout) in records
+                        collect (or (find key existing :key #'activity-key :test #'equal)
+                                    (make-instance 'activity-descriptor :config-key key :name name :layout layout))))
+         (registry (append existing (remove-if (lambda (a) (member a existing)) entries)))
+         (changes (loop for a in entries for (nil name) in records
+                        unless (eq name (activity-name a)) collect (cons (activity-name a) name)))
+         (active (engine-active-activity engine)))
+    (when (or changes (/= (length existing) (length registry)))
+      (let ((names (append (mapcar #'second records)
+                           (loop for a in existing unless (member a entries) collect (activity-name a)))))
+        (unless (= (length names) (length (remove-duplicates names)))
+          (error "Saved Activity name conflicts with a live Activity.")))
+      ;; Apply simultaneous renames exactly once to each resident (names can swap).
+      (dolist (e (engine-list-all-active-surfaces engine))
+        (let ((change (assoc (surface-entry-activity e) changes)))
+          (when change (setf (surface-entry-activity e) (cdr change)))))
+      (loop for a in entries for (nil name) in records do (setf (slot-value a 'name) name))
+      (setf (engine-active-activity engine) (or (cdr (assoc active changes)) active))
+      (%publish-activities engine registry))))
+
 (defun engine-create-activity (engine name &key (layout (engine-layout-mode engine)))
   (check-type name keyword)
   (check-type layout activity-layout-mode)
   (when (engine-find-activity engine name) (error "Activity ~S already exists." name))
-  (let ((descriptor (make-instance 'activity-descriptor :name name :layout layout)))
+  (let* ((existing (%activity-descriptors engine))
+         (key (loop for n from 1 for id = (if (= n 1) name (list name n))
+                    unless (find id existing :key #'activity-key :test #'equal) return id))
+         (descriptor (make-instance 'activity-descriptor :name name :layout layout :config-key key)))
     (%publish-activities engine (append (%activity-descriptors engine) (list descriptor)))
     descriptor))
 
@@ -763,14 +800,15 @@ Checks floating windows in descending Z-order first, then tiled windows."
 (defun %mutable-activity (engine designator)
   (let ((activity (engine-find-activity engine designator)))
     (unless activity (error "Unknown activity ~S." designator))
-    (when (eq :dev (activity-name activity)) (error ":DEV is the permanent home activity."))
+    (when (eq (first (engine-activities engine)) (activity-name activity)) (error "The home activity cannot be deleted."))
     activity))
 
 (defun engine-rename-activity (engine designator new-name)
   (check-type new-name keyword)
-  (let* ((activity (%mutable-activity engine designator)) (old (activity-name activity)))
+  (let* ((activity (or (engine-find-activity engine designator) (error "Unknown activity ~S" designator))) (old (activity-name activity)))
     (unless (eq old new-name)
       (when (engine-find-activity engine new-name) (error "Activity ~S already exists." new-name))
+      (activity-key activity)
       (%reassign-activity engine old new-name)
       (when (eq old (engine-active-activity engine)) (setf (engine-active-activity engine) new-name))
       (setf (slot-value activity 'name) new-name)
@@ -974,17 +1012,17 @@ Uses symbol-backed hooks so live (DEFUN ...) redefinitions take effect immediate
 
 (defun engine-delete-activity (engine designator)
   (let* ((activity (%mutable-activity engine designator)) (name (activity-name activity)))
-    (%reassign-activity engine name :dev)
+    (%reassign-activity engine name (first (engine-activities engine)))
     (%publish-activities engine (remove activity (%activity-descriptors engine)))
     (if (eq name (engine-active-activity engine))
-        (engine-set-activity engine :dev)
+        (engine-set-activity engine (first (engine-activities engine)))
         (engine-reconfigure-surfaces engine))
     activity))
 
 (defun restore-activity-layouts (engine layouts active)
   ;; Retain the identity of descriptors already spliced into a live Listener.
   (dolist (name (engine-activities engine))
-    (unless (assoc name layouts) (%reassign-activity engine name :dev)))
+    (unless (assoc name layouts) (%reassign-activity engine name (caar layouts))))
   (%publish-activities engine
     (loop for (name mode) in layouts
           for descriptor = (or (engine-find-activity engine name)
@@ -1008,6 +1046,44 @@ Uses symbol-backed hooks so live (DEFUN ...) redefinitions take effect immediate
 
 (defun engine-focus-next (engine) (%cycle-focus engine 1))
 (defun engine-focus-prev (engine) (%cycle-focus engine -1))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export 'engine-bsp-move-window))
+
+(defun engine-bsp-move-window (engine direction)
+  "Swap the focused BSP leaf with the nearest facing leaf on this output.
+Among equally near edges, prefer the longest shared span."
+  (check-type direction (member :left :right :up :down))
+  (let* ((entries (engine-surfaces engine))
+         (source (%find-surface-entry engine (engine-focused-surface-id engine)))
+         (fullscreen (%find-surface-entry engine (engine-fullscreen-surface-id engine)))
+         (horizontal (member direction '(:left :right)))
+         (forward (member direction '(:right :down)))
+         (nearest nil) (best-gap nil) (best-span 0))
+    (unless (and (eq :bsp (engine-layout-mode engine)) source
+                 (%entry-tiled-visible-p engine source)
+                 (not (and fullscreen (%entry-visible-p engine fullscreen)
+                           (= (surface-entry-output-id fullscreen) (surface-entry-output-id source)))))
+      (return-from engine-bsp-move-window nil))
+    (flet ((bounds (e)
+             (let ((x (surface-entry-x e)) (y (surface-entry-y e))
+                   (w (surface-entry-width e)) (h (surface-entry-height e)))
+               (if horizontal (values x (+ x w) y (+ y h)) (values y (+ y h) x (+ x w))))))
+      (multiple-value-bind (lo hi cross end) (bounds source)
+        (loop for i below (engine-surface-count engine) for other = (svref entries i)
+              when (and (not (eq source other)) (%entry-tiled-visible-p engine other)
+                        (= (surface-entry-output-id source) (surface-entry-output-id other)))
+                do (multiple-value-bind (a b c d) (bounds other)
+                     (let ((gap (if forward (- a hi) (- lo b)))
+                           (span (- (min end d) (max cross c))))
+                       (when (and (>= gap 0) (> span 0)
+                                  (or (null nearest) (< gap best-gap)
+                                      (and (= gap best-gap) (> span best-span))))
+                         (setf nearest i best-gap gap best-span span)))))))
+    (when nearest
+      (rotatef (svref entries (position source entries)) (svref entries nearest))
+      (engine-reconfigure-surfaces engine)
+      source)))
 
 (defun engine-promote-to-master (engine &optional sid)
   "Swap SID (or currently focused window) into slot 0 of the active Activity."

@@ -88,8 +88,63 @@ instrument named AFTER, or the last bay; redefinition keeps its bay."
 ;;; 2. Front Panel Live State (Telemetry Ring, Drawers, Genera Mouse-Doc Strip)
 ;;; ---------------------------------------------------------------------------
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(define-top-bar-segment remove-top-bar-segment set-top-bar-custom-text *top-bar-segments*)))
+
+(defstruct top-bar-segment name function order text)
+(defvar *top-bar-segments* nil)
+(defvar *rendered-segments* nil)
+(defvar *segment-text* "")
+
+(defun define-top-bar-segment (name fn &key (order 0))
+  "Register or replace a small status producer. FN takes no arguments and returns a string or NIL.
+Return cached strings to keep idle sampling allocation-free."
+  (check-type name symbol)
+  (check-type fn (or function symbol))
+  (check-type order real)
+  (setf *top-bar-segments*
+        (stable-sort (append (remove name *top-bar-segments* :key #'top-bar-segment-name)
+                             (list (make-top-bar-segment :name name :function fn :order order)))
+                     #'< :key #'top-bar-segment-order))
+  name)
+
+(defun remove-top-bar-segment (name)
+  (setf *top-bar-segments* (remove name *top-bar-segments* :key #'top-bar-segment-name))
+  name)
+
+(defun set-top-bar-custom-text (string)
+  "Set the final user status segment. An empty string clears it."
+  (check-type string string)
+  (if (zerop (length string)) (remove-top-bar-segment :custom-text)
+      (define-top-bar-segment :custom-text (constantly (copy-seq string)) :order most-positive-fixnum))
+  string)
+
+(defun sample-top-bar-segments ()
+  (let* ((segments *top-bar-segments*) (changed (not (eq segments *rendered-segments*))))
+    (dolist (segment segments)
+      (let ((text (when (top-bar-segment-function segment)
+                    (handler-case (funcall (top-bar-segment-function segment))
+                      (error () (setf (top-bar-segment-function segment) nil))))))
+        (unless (stringp text) (setf text ""))
+        (unless (and (top-bar-segment-text segment) (string= text (top-bar-segment-text segment)))
+          (setf (top-bar-segment-text segment) (copy-seq text) changed t))))
+    (when changed
+      (setf *rendered-segments* segments
+            *segment-text* (with-output-to-string (out)
+                             (dolist (s segments)
+                               (when (plusp (length (top-bar-segment-text s)))
+                                 (write-string " | " out) (write-string (top-bar-segment-text s) out))))))
+    *segment-text*))
+
 (defclass front-panel-state ()
-  ((mounts :initform nil :accessor panel-mounts)
+  ((rename-target :initform nil :accessor rename-target)
+   (rename-text :initform "" :accessor rename-text)
+   (panel-interactive :initform t :accessor panel-interactive-p)
+   (dock-latched :initform nil :accessor dock-latched-p)
+   (edge-revealed :initform nil :accessor edge-revealed-p)
+   (dock-height :initform 94 :accessor dock-height)
+   (super-held :initform nil :accessor super-held-p)
+   (mounts :initform nil :accessor panel-mounts)
    (session :initform nil :accessor panel-session)
    (theme-generation :initform nil :accessor panel-generation)
    (hover :initform nil :accessor hovered-mount)
@@ -177,7 +232,8 @@ instrument named AFTER, or the last bay; redefinition keeps its bay."
     nil))
 
 (defun front-panel-hit-test (fp sx sy)
-  (or (widget-hit-box fp :front-panel sx sy) (%box-hit-test (front-panel-hit-boxes fp) sx sy)))
+  (when (panel-interactive-p fp)
+    (or (widget-hit-box fp :front-panel sx sy) (%box-hit-test (front-panel-hit-boxes fp) sx sy))))
 
 (defun front-panel-subpanel-hit-test (fp sx sy)
   (when (front-panel-open-drawer fp)
@@ -451,7 +507,7 @@ Redefinition replaces live trees and preserves the user's layout preferences."
            (:top-strip (and (panel-session fp)
                             (/= +hal-handle-null+ (engine-top-bar-texture
                                                   (generix.session:session-engine (panel-session fp))))))
-           (:front-panel t)))))
+           (:front-panel (panel-interactive-p fp))))))
 
 (defun bar-pick (fp sx sy &optional surface)
   (loop for m in (panel-mounts fp) when (and (or (null surface) (eq surface (mount-surface m)))
@@ -539,6 +595,7 @@ Redefinition replaces live trees and preserves the user's layout preferences."
                      (and entry (eq (surface-entry-activity entry) (engine-active-activity eng)))))
               (generix.session::switcher-ids s) (generix.session::menu-target s)
               (generix.session::inspect-press s)
+              (rename-target fp)
               (and (eq kind :pointer-button) (= c 273) (logtest mods #x40))
               (generix.session::capture-window s) (generix.session::%session-drag-mode s)
               (generix.overlay:hud-probe-mode-p (generix.session:session-hud s)))
@@ -1125,47 +1182,45 @@ integrated Genera Mouse-Documentation Strip into CANVAS."
       (draw-handle x)
       (incf x 18)
 
-      ;; 3 Launcher Columns with Upward Pop-Up Drawer Arrows (^)
-      (dolist (spec (list (list :editor "(L)" "Editor" 'open-editor)
-                          (list :shell  ">_"  "Shell"  'open-shell)
-                          (list :tools  "SYS" "Tools"  'open-settings)))
-        (destructuring-bind (dkey glyph title cmd-sym) spec
-          (let* ((slot-w 72)
-                 (arr-h 14)
-                 (open-p (eq (front-panel-open-drawer fp) dkey))
-                 (ax (+ screen-x x)))
-            ;; Pop-up drawer trigger arrow (^)
-            (canvas-fill-bevel-rect canvas x 5 slot-w arr-h
-                                    (if open-p (bevel-ramp-sel cr) (bevel-ramp-base cr))
-                                    (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                                    :bevel 1 :sunken-p open-p)
-            (canvas-draw-triangle canvas (+ x (truncate slot-w 2)) (+ 5 (truncate arr-h 2))
-                                  3 :up (bevel-ramp-fg cr))
-            (rec x 5 slot-w arr-h (list :drawer dkey) 'presentation-object
-                 (format nil "[DRAWER:~A]" dkey)
-                 (lambda (hh e)
-                   (declare (ignore hh e))
-                   (front-panel-toggle-drawer fp dkey ax)))
-            ;; Main launcher tile
-            (let ((ty (+ 5 arr-h 2))
-                  (th-h (- main-h arr-h 12)))
-              (canvas-fill-bevel-rect canvas x ty slot-w th-h
-                                      (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                                      :bevel 2)
-              ;; Recessed glyph well
-              (canvas-fill-bevel-rect canvas (+ x 16) (+ ty 5) 40 18
-                                      (theme-well-base th) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                                      :bevel 1 :sunken-p t)
-              (canvas-draw-text canvas glyph (+ x 25) (+ ty 7) (theme-syn-kw th) :font :mono-bold)
-              (canvas-draw-text canvas title (+ x (max 6 (truncate (- slot-w (measure-text title :font :ui-small)) 2)))
-                                (+ ty 27) (bevel-ramp-fg cr) :font :ui-small)
-              (rec x ty slot-w th-h (find-command cmd-sym) 'desktop-command
-                   (format nil "[LAUNCH:~A]" title)
-                   (lambda (hh e)
-                     (declare (ignore hh e))
-                     (front-panel-close-drawers fp)
-                     (invoke-command cmd-sym nil))))
-            (incf x (+ slot-w 6)))))
+      ;; Workbench and its editor drawer share a single bay.
+      (let* ((dkey :editor) (glyph "λ") (title "Workbench")
+             (cmd-sym 'generix.workbench::toggle-super-workbench)
+             (slot-w 76)
+             (arr-h 14)
+             (open-p (eq (front-panel-open-drawer fp) dkey))
+             (ax (+ screen-x x)))
+        ;; Pop-up drawer trigger arrow (^)
+        (canvas-fill-bevel-rect canvas x 5 slot-w arr-h
+                                (if open-p (bevel-ramp-sel cr) (bevel-ramp-base cr))
+                                (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                :bevel 1 :sunken-p open-p)
+        (canvas-draw-triangle canvas (+ x (truncate slot-w 2)) (+ 5 (truncate arr-h 2))
+                              3 :up (bevel-ramp-fg cr))
+        (rec x 5 slot-w arr-h (list :drawer dkey) 'presentation-object
+             (format nil "[DRAWER:~A]" dkey)
+             (lambda (hh e)
+               (declare (ignore hh e))
+               (front-panel-toggle-drawer fp dkey ax)))
+        ;; Main launcher tile
+        (let ((ty (+ 5 arr-h 2))
+              (th-h (- main-h arr-h 12)))
+          (canvas-fill-bevel-rect canvas x ty slot-w th-h
+                                  (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                  :bevel 2)
+          ;; Recessed glyph well
+          (canvas-fill-bevel-rect canvas (+ x 16) (+ ty 5) 40 18
+                                  (theme-well-base th) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                  :bevel 1 :sunken-p t)
+          (canvas-draw-text canvas glyph (+ x 25) (+ ty 7) (theme-syn-kw th) :font :mono-bold)
+          (canvas-draw-text canvas title (+ x (max 6 (truncate (- slot-w (measure-text title :font :ui-small)) 2)))
+                            (+ ty 27) (bevel-ramp-fg cr) :font :ui-small)
+          (rec x ty slot-w th-h (find-command cmd-sym) 'desktop-command
+               (format nil "[LAUNCH:~A]" title)
+               (lambda (hh e)
+                 (declare (ignore hh e))
+                 (front-panel-close-drawers fp)
+                 (invoke-command cmd-sym nil))))
+        (incf x (+ slot-w 6)))
 
       ;; Vertical Motif groove
       (canvas-draw-groove canvas x 6 (- main-h 12) :orientation :vertical
@@ -1279,13 +1334,17 @@ integrated Genera Mouse-Documentation Strip into CANVAS."
         (let* ((obj-str (truncate-text (front-panel-mouse-doc-obj fp) 38))
                (obj-w (measure-text obj-str :font :mono-small))
                (obj-x (max 320 (- w obj-w 12)))
-               (hints (if (and (panel-session fp) (generix.overlay:hud-probe-mode-p
+               (hints (cond ((rename-target fp)
+                             (format nil "Rename ~A: ~A_    Enter to save / Esc to cancel"
+                                     (activity-name (rename-target fp)) (rename-text fp)))
+                            ((and (panel-session fp) (generix.overlay:hud-probe-mode-p
                                                    (generix.session:session-hud (panel-session fp))))
-                          "INSPECTION MODE   Click an object to inspect   Esc to cancel"
+                          "INSPECTION MODE   Click an object to inspect   Esc to cancel")
+                            (t
                           (format nil "[L] ~A   [M] ~A   [R] ~A"
                               (front-panel-mouse-doc-left fp)
                               (front-panel-mouse-doc-mid fp)
-                              (front-panel-mouse-doc-right fp))))
+                              (front-panel-mouse-doc-right fp)))))
                (max-hint-ch (max 20 (truncate (- obj-x 24) 7))))
           (canvas-draw-text canvas (truncate-text hints max-hint-ch)
                             12 (+ my 5) (theme-syn-kw th) :font :mono-small)

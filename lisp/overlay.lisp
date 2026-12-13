@@ -208,8 +208,7 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
                         12 8 (if probe-p #xE0AF68FF #xE0E8FFFF) :scale 2)
 
       ;; Right-aligned telemetry pill + [PROBE] button
-      (let* ((status-str (format nil "FRAMES:~D  GC:~DB  ARENA:~DB  HOOK:~A"
-                                 (engine-frame-count engine)
+      (let* ((status-str (format nil "GC:~DB  ARENA:~DB  HOOK:~A"
                                  (engine-last-gc-bytes engine)
                                  (engine-last-arena-bytes engine)
                                  (if tripped "FALLBACK" "OK")))

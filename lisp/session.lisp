@@ -99,6 +99,10 @@
    (running-p          :initarg :running-p          :initform nil :accessor session-running-p)
    (repl-thread        :initarg :repl-thread        :initform nil :accessor session-repl-thread)
    (repl-socket        :initarg :repl-socket        :initform nil :accessor session-repl-socket)
+   (segment-text :initform "" :accessor session-segment-text)
+   (swipe-active :initform nil :accessor swipe-active-p)
+   (swipe-x :initform 0f0 :accessor swipe-x)
+   (swipe-y :initform 0f0 :accessor swipe-y)
    (menu-target :initform nil :accessor menu-target)
    (menu-activities :initform nil :accessor menu-activities-p)
    (menu-offset :initform 0 :accessor menu-offset)
@@ -146,7 +150,7 @@
          (win (and entry (surface-entry-peer entry))) (locked (engine-locked-p eng))
          (modal (or locked (menu-target session) (switcher-ids session)))
          (inspect (and (session-hud session) (hud-probe-mode-p (session-hud session))))
-         (keyboard (or modal inspect (and entry (surface-shaded-p entry))
+         (keyboard (or modal (and (session-front-panel session) (generix.front-panel::rename-target (session-front-panel session))) inspect (and entry (surface-shaded-p entry))
                        (and (typep win 'native-lisp-window)
                             (app-wants-keyboard-grab-p (native-window-app win)))))
          (pointer (or modal inspect (inspect-press session) (capture-window session) (%session-drag-mode session))))
@@ -554,18 +558,61 @@
 (defun create-activity (name &key (session *active-session*) (layout (engine-layout-mode (session-engine session))))
   "Append a keyword-named workspace and return its live descriptor."
   (prog1 (engine-create-activity (session-engine session) name :layout layout)
-    (%mark-all-native-dirty session)))
+    (%mark-all-native-dirty session)
+    (auto-save-user-config)))
 
 (defun rename-activity (activity new-name &key (session *active-session*))
   "Rename a workspace in place. Listener splices continue to denote the same object."
   (prog1 (engine-rename-activity (session-engine session) activity new-name)
-    (%mark-all-native-dirty session)))
+    (%mark-all-native-dirty session)
+    (auto-save-user-config)))
+
+(define-command rename-current-activity ((object presentation-object)) ()
+  "Rename the current Activity in the Front Panel. Right-click a rocker to rename that Activity."
+  (let* ((session *active-session*)
+         (eng (and session (session-engine session)))
+         (fp (and session (session-front-panel session)))
+         (target (and fp (engine-find-activity eng (or object (engine-active-activity eng))))))
+    (when target
+      (%disarm-key-repeat session)
+      (generix.front-panel::bar-focus fp nil nil)
+      (setf (generix.front-panel::rename-target fp) target
+            (generix.front-panel::rename-text fp) "" (front-panel-dirty-p fp) t)
+      (sync-input-grab session)
+      target)))
+
+(defun end-activity-rename (s fp)
+  (setf (generix.front-panel::rename-target fp) nil (front-panel-dirty-p fp) t)
+  (sync-input-grab s))
+
+(defun activity-rename-key (s fp ks mods state)
+  (when (= state +hal-key-pressed+)
+    (let ((text (generix.front-panel::rename-text fp)))
+      (case ks
+        (#xff1b (end-activity-rename s fp))
+        (#xff0d
+         (let ((name (string-upcase (string-trim " " text))))
+           (unless (zerop (length name))
+             (let* ((eng (session-engine s)) (key (intern name :keyword))
+                    (target (generix.front-panel::rename-target fp))
+                    (existing (engine-find-activity eng key)))
+               (cond ((not (engine-find-activity eng target)) (end-activity-rename s fp))
+                     ((or (null existing) (eq existing target))
+                      (rename-activity target key :session s)
+                      (end-activity-rename s fp))
+                     (t (front-panel-set-mouse-doc fp "Name already in use" nil nil nil)))))))
+        (#xff08 (when (plusp (length text))
+                  (setf (generix.front-panel::rename-text fp) (subseq text 0 (1- (length text))))))
+        (t (when (and (< (length text) 48) (<= 32 ks 126) (zerop (logand mods #x4c)))
+             (setf (generix.front-panel::rename-text fp) (concatenate 'string text (string (code-char ks)))))))
+      (setf (front-panel-dirty-p fp) t))))
 
 (defun delete-activity (activity &key (session *active-session*))
-  "Move the residents of ACTIVITY to the permanent :DEV workspace."
+  "Move the residents of ACTIVITY to the home workspace."
   (prog1 (engine-delete-activity (session-engine session) activity)
     (%sync-focus-to-backend session)
-    (%mark-all-native-dirty session)))
+    (%mark-all-native-dirty session)
+    (auto-save-user-config)))
 
 (defmethod generix.apps::render-inspection ((activity activity-descriptor) (body generix.apps::item-list))
   (generix.apps::show-rows body (list (format nil "Activity   ~S" (activity-name activity))
@@ -739,6 +786,33 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
       (%sync-focus-to-backend *active-session*)
       (%mark-all-native-dirty *active-session*)
       w)))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(move-window-left move-window-right move-window-up move-window-down
+            rename-current-activity session-handle-gesture-swipe toggle-front-panel-reveal)))
+
+(defun move-focused-tile (direction snap-region)
+  (when *active-session*
+    (let ((eng (session-engine *active-session*)))
+      (if (eq (engine-layout-mode eng) :bsp)
+          (engine-bsp-move-window eng direction)
+          (snap-window snap-region)))))
+
+(define-command move-window-left ((object presentation-object)) (:keybinding "Super+Shift+Left")
+  "Move the focused BSP tile left. Outside BSP, snap to the top-left region."
+  (declare (ignore object)) (move-focused-tile :left :top-left))
+
+(define-command move-window-right ((object presentation-object)) (:keybinding "Super+Shift+Right")
+  "Move the focused BSP tile right. Outside BSP, snap to the top-right region."
+  (declare (ignore object)) (move-focused-tile :right :top-right))
+
+(define-command move-window-up ((object presentation-object)) (:keybinding "Super+Shift+Up")
+  "Move the focused BSP tile up. Outside BSP, snap to the top region."
+  (declare (ignore object)) (move-focused-tile :up :top))
+
+(define-command move-window-down ((object presentation-object)) (:keybinding "Super+Shift+Down")
+  "Move the focused BSP tile down. Outside BSP, snap to the bottom region."
+  (declare (ignore object)) (move-focused-tile :down :bottom))
 
 (define-command raise-window ((win desktop-window))
     (:keybinding nil)
@@ -1281,10 +1355,10 @@ presentation pills into scrollback."
     (#x40 #xFF53 snap-window :right)
     (#x40 #xFF52 snap-window :maximize)
     (#x40 #xFF54 snap-window :center)
-    (#x41 #xFF52 snap-window :top)
-    (#x41 #xFF54 snap-window :bottom)
-    (#x41 #xFF51 snap-window :top-left)
-    (#x41 #xFF53 snap-window :top-right)
+    (#x41 #xFF52 move-window-up nil)
+    (#x41 #xFF54 move-window-down nil)
+    (#x41 #xFF51 move-window-left nil)
+    (#x41 #xFF53 move-window-right nil)
     (#x44 #xFF51 snap-window :bottom-left)
     (#x44 #xFF53 snap-window :bottom-right)
     (#x40 #x75   snap-window :top-left)
@@ -1473,6 +1547,66 @@ presentation pills into scrollback."
         (engine-mark-dirty eng)
         t))))
 
+(define-command toggle-front-panel-reveal ((object presentation-object)) ()
+  "Toggle the bottom panel's manual reveal or hide override."
+  (declare (ignore object))
+  (let ((fp (and *active-session* (session-front-panel *active-session*))))
+    (when fp
+      (front-panel-close-drawers fp)
+      (setf (generix.front-panel::dock-latched-p fp) (not (generix.front-panel::dock-latched-p fp))))))
+
+(defun session-handle-gesture-swipe (session phase fingers dx dy cancelled)
+  "Accept relative deltas on :BEGIN/:UPDATE/:END. END may omit the finger count (0 or NIL).
+CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
+  (cond ((or (if (integerp cancelled) (not (zerop cancelled)) cancelled)
+             (if (eq phase :begin) (not (eql fingers 3))
+                 (not (member fingers '(nil 0 3)))) (engine-locked-p (session-engine session))
+             (eq phase :cancel))
+         (setf (swipe-active-p session) nil))
+        ((eq phase :begin)
+         (setf (swipe-active-p session) t (swipe-x session) (float dx 1f0) (swipe-y session) (float dy 1f0)))
+        ((and (swipe-active-p session) (member phase '(:update :end)))
+         (let ((x (incf (swipe-x session) (float dx 1f0)))
+               (y (incf (swipe-y session) (float dy 1f0))))
+           (when (eq phase :end)
+             (setf (swipe-active-p session) nil)
+             (let* ((*active-session* session) (eng (session-engine session))
+                    (threshold (setting-value :swipe-threshold)))
+               (cond ((and (> (abs x) (abs y)) (> (abs x) threshold))
+                      (let* ((activities (engine-activities eng))
+                             (index (position (engine-active-activity eng) activities)))
+                        (switch-activity (nth (mod (+ index (if (minusp x) 1 -1)) (length activities)) activities))))
+                     ((and (> (abs y) (abs x)) (> (abs y) threshold))
+                      (if (minusp y) (generix.workbench:toggle-super-workbench nil)
+                          (toggle-front-panel-reveal nil))))))))))
+
+(defun panel-reveal-height (session fp left bottom width height)
+  (let* ((eng (session-engine session)) (auto (setting-value :front-panel-auto-hide))
+         (latched (generix.front-panel::dock-latched-p fp))
+         (overlay (or auto latched))
+         (x (engine-pointer-x eng)) (y (engine-pointer-y eng))
+         (inside (and (<= left x) (< x (+ left width)) (< y bottom)))
+         (edge (and inside (>= y (- bottom 4))))
+         (drawer (front-panel-open-drawer fp))
+         (in-bay (and inside (>= y (- bottom height (if drawer 142 0)))))
+         (hover (and in-bay (or edge (generix.front-panel::edge-revealed-p fp)
+                                (and drawer (generix.front-panel::panel-interactive-p fp)))))
+         (show (or (not overlay) (and auto latched) hover (generix.front-panel::super-held-p fp)
+                   (generix.front-panel::rename-target fp) (generix.front-panel::captured-mount fp)))
+         (old (generix.front-panel::dock-height fp))
+         (visible (cond ((not overlay) height) (show (min height (+ old 16))) (t (max 0 (- old 16))))))
+    (setf (generix.front-panel::edge-revealed-p fp) hover)
+    (unless (eq overlay (getf (engine-ext eng) :front-panel-auto-hide))
+      (setf (getf (engine-ext eng) :front-panel-auto-hide) overlay))
+    (unless (= old visible)
+      (setf (generix.front-panel::dock-height fp) visible
+            (generix.front-panel::panel-interactive-p fp) (= visible height))
+      (unless show
+        (front-panel-close-drawers fp)
+        (generix.front-panel::reconcile-bar-input fp))
+      (engine-mark-dirty eng))
+    visible))
+
 (defun %sync-front-panel (session &key force)
   "Sync the full-width bottom CDE Front Panel, live hardware instruments, Genera Mouse-Doc strip,
 and any open pop-up subpanel drawer."
@@ -1486,8 +1620,10 @@ and any open pop-up subpanel drawer."
              (fp-h 94)
              (fp-x (if output (output-entry-x output) 0))
              (fp-y (+ (if output (output-entry-y output) 0) (max 0 (- out-h fp-h))))
+             (previous-auto (getf (engine-ext eng) :front-panel-auto-hide))
+             (visible (panel-reveal-height session fp fp-x (+ fp-y fp-h) fp-w fp-h))
              (rect (engine-front-panel-rect eng))
-             (moved (or (/= (aref rect 0) fp-x) (/= (aref rect 1) fp-y)))
+             (moved (or (/= (aref rect 0) fp-x) (/= (+ (aref rect 1) (aref rect 3)) (+ fp-y fp-h))))
              (cur-c (%session-front-panel-canvas session))
              (size-changed (or (null cur-c) (/= (canvas-width cur-c) fp-w) (/= (canvas-height cur-c) fp-h))))
         (when size-changed
@@ -1499,13 +1635,17 @@ and any open pop-up subpanel drawer."
                 (%session-front-panel-tex session) (backend-create-texture backend fp-w fp-h)
                 (engine-front-panel-texture eng) (%session-front-panel-tex session)
                 (front-panel-dirty-p fp) t))
-        (when (or size-changed moved)
+        (setf (engine-front-panel-texture eng)
+              (if (zerop visible) +hal-handle-null+ (%session-front-panel-tex session)))
+        (when (or size-changed moved (/= visible (aref rect 3)))
           (let ((r rect))
             (setf (aref r 0) (float fp-x 1.0f0)
-                  (aref r 1) (float fp-y 1.0f0)
+                  (aref r 1) (float (+ fp-y (- fp-h visible)) 1.0f0)
                   (aref r 2) (float fp-w 1.0f0)
-                  (aref r 3) (float fp-h 1.0f0))))
-        (when (or force size-changed moved (front-panel-dirty-p fp))
+                  (aref r 3) (float visible 1.0f0))))
+        (unless (eq previous-auto (getf (engine-ext eng) :front-panel-auto-hide))
+          (engine-reconfigure-surfaces eng))
+        (when (and (plusp visible) (or force size-changed moved (front-panel-dirty-p fp)))
           (front-panel-sample-telemetry fp eng)
           (render-motif-front-panel cur-c eng fp fp-x fp-y)
           (backend-upload-texture backend (%session-front-panel-tex session)
@@ -1707,7 +1847,7 @@ and any open pop-up subpanel drawer."
                                            "Toggle Pop-Up Drawer" "—" "Super+Right: inspect" obj))
                ((eq (presentation-box-ptype fp-box) 'desktop-activity)
                 (front-panel-set-mouse-doc fp (format nil "#<ACTIVITY ~S>" obj)
-                                           (format nil "Switch to ~S" obj) "Splice Activity" "Super+Right: inspect activity" (engine-find-activity eng obj)))
+                                           (format nil "Switch to ~S" obj) "Splice Activity" "Rename / Super+Right: inspect" (engine-find-activity eng obj)))
                (t
                 (multiple-value-bind (ol l m r) (describe-pointer-actions obj)
                   (front-panel-set-mouse-doc fp ol l m r obj))))))
@@ -1977,6 +2117,18 @@ and any open pop-up subpanel drawer."
   (let ((*active-session* session)
         (eng (session-engine session))
         (hud (session-hud session)))
+    (let ((fp (session-front-panel session)))
+      (when (and fp (eq kind :key))
+        (setf (generix.front-panel::super-held-p fp)
+              (if (member b '(#xffeb #xffec)) (not (zerop d)) (logtest c #x40))))
+      (when (and fp (generix.front-panel::rename-target fp))
+        (cond ((engine-locked-p eng) (end-activity-rename session fp))
+              ((eq kind :key)
+               (activity-rename-key session fp b c d)
+               (return-from %dispatch-workspace-input t))
+              ((and (eq kind :pointer-button) (= d 1))
+               (end-activity-rename session fp)))))
+
     (when (and (menu-target session) (member kind '(:key :pointer-motion :pointer-button :pointer-axis)))
       (let ((entry (generix.tier1::%find-surface-entry eng (menu-target session))))
         (if (and entry (eq (engine-active-activity eng) (surface-entry-activity entry)))
@@ -2148,6 +2300,8 @@ and any open pop-up subpanel drawer."
                             (surf (if (and (consp obj) (eq (car obj) :tab-close)) (cdr obj) obj)))
                        (when (typep surf 'surface-entry)
                          (invoke-command 'toggle-floating surf))))
+                    ((and (= c 273) overlay (eq (presentation-box-ptype overlay) 'desktop-activity))
+                     (rename-current-activity (presentation-box-object overlay)))
                     ((and (= c 274) overlay (eq (presentation-box-ptype overlay) 'desktop-activity))
                      (let ((activity (engine-find-activity eng (presentation-box-object overlay))))
                        (when activity
@@ -2460,11 +2614,17 @@ unified foreign Wayland SSD frames, and native Lisp windows."
       (%mark-all-native-dirty session))
     (when (%sync-backdrop session :force force)
       (setf changed t))
+    (when (/= (engine-top-bar-texture eng) +hal-handle-null+)
+      (let ((text (generix.front-panel::sample-top-bar-segments)))
+        (unless (eq text (session-segment-text session))
+          (setf (session-segment-text session) text (session-top-bar-dirty-p session) t))))
     (when (and (/= (engine-top-bar-texture eng) +hal-handle-null+)
                (or force (session-top-bar-dirty-p session)))
       (render-top-status-bar
        (session-top-bar-canvas session) eng
-       :display-name (session-display-name session)
+       :display-name (session-display-name session) :segment-text (session-segment-text session)
+       :widget-width (loop for item in (list-bar-items :bar :top-strip :enabled-only t)
+                           sum (+ (instrument-width item) 4))
        :probe-p (and (session-hud session) (hud-probe-mode-p (session-hud session))))
       (let ((tc (session-top-bar-canvas session)))
         (backend-upload-texture (session-backend session)
@@ -2825,7 +2985,7 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
                                   (destructuring-bind (name layout) a
                                     (and (keywordp name) (typep layout 'generix.tier1::activity-layout-mode))))
                                 activities)
-                         (assoc :dev activities) (assoc active activities)
+                         (consp activities) (assoc active activities)
                          (= (length activities) (length (remove-duplicates activities :key #'first)))
                          (every (lambda (record) (valid-workspace-record-p record activities)) windows))
               (error "Invalid or unsupported workspace snapshot ~A." path)))
