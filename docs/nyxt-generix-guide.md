@@ -4,29 +4,11 @@
 
 ## Set up Emacs keys and the bridge
 
-Press **Super+p**, run `open-nyxt-bridge` and choose **Copy config**. This works offline and copies the current Generix colors too. Review the text and merge it into `~/.config/nyxt/config.lisp` yourself. The desk never writes that file.
+Open **Super+p → open-nyxt-bridge**. In the offline Browser Desk press **G** or click **[G] Install**. This writes `~/.config/nyxt/generix.lisp` and appends one load form to `~/.config/nyxt/config.lisp` (under `XDG_CONFIG_HOME` if set). Restart Nyxt, then click **Refresh**. The install key works while the offline desk has button focus, so typing in the filter is safe. For manual installation, **Copy config** copies the generated Lisp. The Listener command `(generix.nyxt-bridge:nyxt-generate-generix-config :no-theme)` keeps the browser's existing colors.
 
-**Only enable remote execution on a private Unix socket.** Any process able to connect can run Lisp as your user. For Emacs keys alone, omit the browser form. The Generix Listener command `(generix.nyxt-bridge:nyxt-generate-generix-config nil)` returns the themed snippet. Pass `:no-theme` to keep Nyxt's startup colors as shown below.
+The config enables Emacs bindings and starts a private SBCL Unix stream server. Each request and its reply travel over one connection at `$XDG_RUNTIME_DIR/generix/nyxt-bridge.sock`. A process with access to this socket can evaluate Lisp as your user. Keep its directory private. Nyxt's ordinary URL-opening socket and its remote execution setting are independent.
 
-```lisp
-(in-package #:nyxt-user)
-
-(define-configuration (buffer web-buffer prompt-buffer)
-  ((default-modes (adjoin 'nyxt/mode/emacs:emacs-mode %slot-value%))))
-
-(define-configuration browser
-  ((remote-execution-p t)))
-```
-
-Both [Nyxt 3](https://github.com/atlas-engineer/nyxt/blob/3.12.0/source/mode/emacs.lisp) and [Nyxt 4](https://github.com/atlas-engineer/nyxt/blob/4.0.0/source/mode/emacs.lisp) use this mode class. It selects `keyscheme:emacs`. Keep the other default modes, including the prompt's own bindings. Remove any competing Vi or CUA mode from your custom startup rules.
-
-Quit all Nyxt instances and start a fresh one in the same user session. To make the [Nyxt socket](https://github.com/atlas-engineer/nyxt/blob/4.0.0/source/start.lisp) match the bridge explicitly, run
-
-```sh
-nyxt --socket "$XDG_RUNTIME_DIR/nyxt/nyxt.socket"
-```
-
-Click **Refresh** in the desk. If it stays offline, check Nyxt's startup errors and socket path. For a custom path, set `generix.nyxt-bridge:*nyxt-socket-path*` to that absolute path in Generix. A sandboxed browser also needs access to the private reply socket in the same runtime directory.
+For a custom location, set `GENERIX_NYXT_SOCKET` to an absolute path in a private directory in **both** processes. Generix also accepts `*nyxt-socket-path*` or `*nyxt-endpoint*`. A sandboxed Nyxt needs access to the shared directory. If the desk stays offline, check Nyxt's startup warnings and refresh after the socket appears. Opening the desktop palette only reads previously fetched buffers and bookmarks.
 
 ## Keys that matter
 

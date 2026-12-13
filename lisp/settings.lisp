@@ -8,6 +8,20 @@
   "Reclaim the dock's work area. Touch the bottom edge or hold Super to reveal it.")
 (define-setting :swipe-threshold (integer 8 1024) 80
   "Minimum accumulated touchpad swipe distance on the dominant axis.")
+(define-setting :default-layout (member :bsp :tabbed :floating) :bsp
+  "Tiling policy for the workspace.")
+
+;; Normalize legacy values at the public SETF place before validation. The
+;; registry, its observers and the Studio all see the canonical three choices.
+(defsetf setting-value (name &rest options) (value)
+  `(funcall #'(setf setting-value)
+            (if (eq ,name :default-layout) (generix.tier1:normalize-layout-mode ,value) ,value)
+            ,name ,@options))
+
+(let ((value (setting-value :default-layout)))
+  (unless (eq value (generix.tier1:normalize-layout-mode value))
+    (setf (setting-value :default-layout :by (setting-modified-by (find-setting :default-layout))) value)))
+
 (defvar *auto-save-config-p* nil
   "When T (enabled in interactive desktop sessions), setting & keybind edits auto-save to ~/.config/generix/config.lisp.")
 
@@ -72,7 +86,7 @@ new default keybinds are never wiped out by a saved config file."
                              (eng (and sess efn (fboundp efn) (funcall efn sess))))
                         (when eng (engine-layout-mode eng))))
                     (setting-value :default-layout)
-                    :master-stack)))
+                    :bsp)))
       (format out "~%;;; --- Global WM Keymap Overrides (:global-wm delta vs defaults) ---~%")
       (let ((km (find-keymap :global-wm)))
         (when km

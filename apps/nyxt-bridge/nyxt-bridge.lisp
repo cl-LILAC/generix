@@ -20,11 +20,7 @@
 
 (in-package #:generix.nyxt-bridge)
 
-;;; Nyxt's native --remote socket takes source up to EOF. The result is
-;;; printed in the browser, not sent back to the caller. Give each evaluation
-;;; a private, one-shot reply socket. Nyxt must allow remote execution.
-(defvar *nyxt-socket-path* nil
-  "Override Nyxt's runtime socket, e.g. the path passed to nyxt --socket.")
+(defvar *nyxt-socket-path* nil "Override the dedicated Generix bridge socket.")
 (defvar *nyxt-endpoint* nil
   "Override the local Nyxt socket path, or use (:tcp PORT) for a loopback
 raw Lisp evaluator returning one printed result line (not a Swank port).")
@@ -35,7 +31,8 @@ raw Lisp evaluator returning one printed result line (not a Swank port).")
 
 (defun endpoint ()
   (or *nyxt-endpoint* *nyxt-socket-path*
-      (format nil "~A/nyxt/nyxt.socket"
+      (uiop:getenvp "GENERIX_NYXT_SOCKET")
+      (format nil "~A/generix/nyxt-bridge.sock"
               (or (uiop:getenvp "XDG_RUNTIME_DIR")
                   (format nil "/run/user/~D" (sb-posix:getuid))))))
 
@@ -61,34 +58,25 @@ raw Lisp evaluator returning one printed result line (not a Swank port).")
           (when (>= (length bytes) +reply-limit+) (error 'oversized-reply))
           (vector-push-extend (aref data i) bytes))))))
 
+(defun exchange (socket source)
+  (send-source socket (format nil "~A~%" (substitute #\Space #\Newline source)))
+  (receive-line socket))
+
+(defun bridge-socket-p (path)
+  ;; Accept only a socket inode. In particular, never send forms to Nyxt's
+  ;; URL-opening endpoint, even if an old configuration still names it.
+  (and (not (uiop:string-suffix-p (namestring path) "/nyxt/nyxt.socket"))
+       (handler-case (sb-posix:s-issock (sb-posix:stat-mode (sb-posix:lstat (namestring path))))
+         (sb-posix:syscall-error () nil))))
+
 (defun unix-eval (path source)
-  (let ((socket (make-instance 'sock:local-socket :type :stream))
-        (listener nil) (dir nil) (reply nil) (peer nil))
+  (unless (bridge-socket-p path) (error "Dedicated Nyxt bridge socket unavailable"))
+  (let ((socket (make-instance 'sock:local-socket :type :stream)))
     (unwind-protect
          (progn
-           (setf (sock:non-blocking-mode socket) t)
            (sock:socket-connect socket (namestring path))
-           (setf dir (sb-posix:mkdtemp
-                      (format nil "~A/generix-nyxt-XXXXXX"
-                              (or (uiop:getenvp "XDG_RUNTIME_DIR") "/tmp")))
-                 reply (concatenate 'string dir "/reply")
-                 listener (make-instance 'sock:local-socket :type :stream))
-           (sock:socket-bind listener reply)
-           (sock:socket-listen listener 1)
-           (send-source socket
-             (format nil "(iolib:with-open-socket (out :address-family :local :remote-filename ~S)
-                           (with-standard-io-syntax
-                             (let ((*print-readably* nil))
-                               (write (handler-case ~A (error () (list \"error\"))) :stream out)
-                               (terpri out) (finish-output out))))" reply source))
-           (unless (sb-sys:wait-until-fd-usable (sock:socket-file-descriptor listener)
-                                                :input *nyxt-timeout* nil)
-             (error "No Nyxt callback"))
-           (setf peer (sock:socket-accept listener))
-           (receive-line peer))
-      (dolist (s (list peer listener socket)) (when s (ignore-errors (sock:socket-close s))))
-      (when reply (ignore-errors (sb-posix:unlink reply)))
-      (when dir (ignore-errors (sb-posix:rmdir dir))))))
+           (exchange socket source))
+      (sock:socket-close socket))))
 
 (defun socket-transport (endpoint operation source)
   (declare (ignore operation))
@@ -100,8 +88,7 @@ raw Lisp evaluator returning one printed result line (not a Swank port).")
           (unwind-protect
                (progn
                  (sock:socket-connect s #(127 0 0 1) port)
-                 (send-source s (format nil "~A~%" (substitute #\Space #\Newline source)))
-                 (receive-line s))
+                 (exchange s source))
             (sock:socket-close s))))
       (unix-eval endpoint source)))
 
@@ -232,7 +219,8 @@ strings (id title url mode excerpt). A splice returns (\"splice\" row).")
 (defvar *status* :initial)
 (defvar *message* "Connect to a local Nyxt session")
 (defvar *desks* nil)
-(defvar *next-palette-refresh* 0)
+(defparameter *offline-message*
+  "Nyxt bridge not running — press [G] to install ~/.config/nyxt/generix.lisp and restart Nyxt")
 (defun nyxt-buffers () *buffers*)
 (defun nyxt-bookmarks () *bookmarks*)
 (defun nyxt-history () *history*)
@@ -317,7 +305,15 @@ strings (id title url mode excerpt). A splice returns (\"splice\" row).")
       (sb-thread:make-thread (lambda () (run-request job)) :name "Nyxt remote evaluation")
     (error () (setf (request-result job) :failed))))
 
+(defgeneric update-desk (app))
+
 (defun submit (operation source)
+  (let ((endpoint (endpoint)))
+    (when (and (eq *nyxt-transport* 'socket-transport) (not (consp endpoint))
+               (not (bridge-socket-p endpoint)))
+      (setf *status* :offline *message* *offline-message*)
+      (mapc #'update-desk *desks*)
+      (return-from submit nil)))
   (when (member operation '(:snapshot :theme))
     (setf *queue* (delete operation *queue* :key #'request-operation)))
   (when (< (length *queue*) 12)
@@ -329,10 +325,8 @@ strings (id title url mode excerpt). A splice returns (\"splice\" row).")
 (defun refresh-nyxt ()
   "Schedule a snapshot. An absent browser leaves the last good rows intact."
   (unless (and *job* (eq :snapshot (request-operation *job*)))
-    (setf *next-palette-refresh* (+ (get-internal-real-time) (* 5 internal-time-units-per-second)))
     (submit :snapshot (snapshot-source))))
 
-(defgeneric update-desk (app))
 (defun poll-nyxt ()
   "Publish one finished job on the compositor thread. Never wait for it."
   (when (and *job* (request-result *job*))
@@ -346,8 +340,8 @@ strings (id title url mode excerpt). A splice returns (\"splice\" row).")
                *message* "Nyxt reply exceeds 512 KiB. Kept the previous view."))
         ((keywordp result)
          (setf *status* :offline
-               *message* (if (eq result :timeout) "Timed out. Check Nyxt remote execution."
-                             "Nyxt unavailable. Check the socket and refresh.")))
+               *message* (if (eq result :timeout) "Timed out. Check the Nyxt bridge."
+                             *offline-message*)))
         (t
          (setf *status* :connected)
          (ecase op
@@ -390,7 +384,7 @@ strings (id title url mode excerpt). A splice returns (\"splice\" row).")
       (format nil "(setf (nyxt::theme nyxt::*browser*) ~A)" (theme-constructor theme "  ")))))
 
 (define-command nyxt-generate-generix-config ((option presentation-object)) ()
-  "Return Nyxt config.lisp text without touching disk or contacting Nyxt.
+  "Return the dedicated Nyxt bridge configuration without touching disk or contacting Nyxt.
 NIL includes the active Generix colors. Pass :NO-THEME to keep Nyxt's theme."
   (with-output-to-string (out)
     (write-string "(in-package #:nyxt-user)
@@ -398,12 +392,92 @@ NIL includes the active Generix colors. Pass :NO-THEME to keep Nyxt's theme."
 (define-configuration (buffer web-buffer prompt-buffer)
   ((default-modes (adjoin 'nyxt/mode/emacs:emacs-mode %slot-value%))))
 
-;; Only enable this on a private socket. Clients can execute Lisp as you.
-(define-configuration browser
-  ((remote-execution-p t)" out)
+" out)
     (unless (eq option :no-theme)
-      (format out "~%   (theme ~A)" (theme-constructor (active-theme) "            ")))
-    (write-line "))" out)))
+      (format out "(define-configuration browser~%  ((theme ~A)))~%~%"
+              (theme-constructor (active-theme) "            ")))
+    (write-string "(require :sb-bsd-sockets)
+(require :sb-posix)
+
+(defvar *generix-listener-thread* nil)
+
+(defun generix-bridge-call (form)
+  (let ((done (sb-thread:make-semaphore)) (result '(\"error\"))
+        (package (find-package :nyxt-user)))
+    (flet ((run ()
+             (unwind-protect
+                  (let ((*package* package) (*read-eval* nil))
+                    (setf result (handler-case (eval form) (error () '(\"error\")))))
+               (sb-thread:signal-semaphore done))))
+      ;; Nyxt 3 dispatches on BROWSER; Nyxt 4+ dispatches on the renderer.
+      (let ((dispatch (symbol-function 'nyxt::ffi-within-renderer-thread)))
+        (if (= 2 (length (sb-mop:generic-function-lambda-list dispatch)))
+            (funcall dispatch nyxt::*browser* #'run)
+            (funcall dispatch #'run)))
+      (if (sb-thread:wait-on-semaphore done :timeout 3) result '(\"error\")))))
+
+(defun generix-serve-peer (socket)
+  (with-open-stream (io (sb-bsd-sockets:socket-make-stream socket :input t :output t
+                          :buffering :full :external-format :utf-8 :timeout 4))
+    (let* ((*package* (find-package :nyxt-user)) (*read-eval* nil)
+           (source (with-output-to-string (out)
+                     (loop for n from 0 for ch = (read-char io nil nil)
+                           until (or (null ch) (char= ch #\\Newline))
+                           when (= n 65536) do (error \"Request too long\")
+                           do (write-char ch out))))
+           (reply (generix-bridge-call (read-from-string source))))
+      (with-standard-io-syntax
+        (let ((*print-readably* nil) (*print-pretty* nil)) (write reply :stream io)))
+      (terpri io)
+      (finish-output io))))
+
+(defun generix-listen ()
+  (let* ((custom (uiop:getenvp \"GENERIX_NYXT_SOCKET\"))
+         (path (or custom (format nil \"~A/generix/nyxt-bridge.sock\"
+                            (or (uiop:getenvp \"XDG_RUNTIME_DIR\")
+                                (format nil \"/run/user/~D\" (sb-posix:getuid))))))
+         (parent (uiop:pathname-directory-pathname path))
+         (socket (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
+    (unless (and (uiop:absolute-pathname-p path)
+                 (not (uiop:string-suffix-p path \"/nyxt/nyxt.socket\")))
+      (error \"Choose a dedicated absolute Generix socket path\"))
+    (ensure-directories-exist path)
+    (let ((stat (sb-posix:lstat (string-right-trim \"/\" (namestring parent)))))
+      (unless (and (= (sb-posix:stat-uid stat) (sb-posix:getuid))
+                   (sb-posix:s-isdir (sb-posix:stat-mode stat)))
+        (error \"Unsafe Generix bridge directory\"))
+      (unless custom (sb-posix:chmod (namestring parent) #o700))
+      (unless (zerop (logand #o077 (sb-posix:stat-mode (sb-posix:stat (namestring parent)))))
+        (error \"Use a private directory for GENERIX_NYXT_SOCKET\")))
+    ;; Keep the lock for the lifetime of the listener. A crashed Nyxt leaves
+    ;; a socket inode but releases the lock, so the next launch can recover.
+    (let ((lock (sb-posix:open (concatenate 'string path \".lock\")
+                               (logior sb-posix:o-creat sb-posix:o-rdwr) #o600)))
+      (unwind-protect
+           (progn
+             (sb-posix:lockf lock sb-posix:f-tlock 0)
+             (when (probe-file path)
+               (unless (sb-posix:s-issock (sb-posix:stat-mode (sb-posix:lstat path)))
+                 (error \"Bridge path already contains a file\"))
+               (sb-posix:unlink path))
+             (sb-bsd-sockets:socket-bind socket path)
+             (unwind-protect
+                  (progn
+                    (sb-posix:chmod path #o600)
+                    (sb-bsd-sockets:socket-listen socket 4)
+                    (loop for peer = (sb-bsd-sockets:socket-accept socket)
+                          do (unwind-protect (ignore-errors (generix-serve-peer peer))
+                               (ignore-errors (sb-bsd-sockets:socket-close peer)))))
+               (ignore-errors (sb-posix:unlink path))))
+        (sb-bsd-sockets:socket-close socket)
+        (sb-posix:close lock)))))
+
+(unless (and *generix-listener-thread* (sb-thread:thread-alive-p *generix-listener-thread*))
+  (setf *generix-listener-thread*
+        (sb-thread:make-thread (lambda () (handler-case (generix-listen)
+                                            (error (e) (warn \"Generix bridge: ~A\" e))))
+                               :name \"Generix Nyxt bridge\")))
+" out)))
 
 (defun literal (text)
   (with-standard-io-syntax (let ((*print-readably* nil)) (write-to-string text))))
@@ -455,8 +529,6 @@ NIL includes the active Generix colors. Pass :NO-THEME to keep Nyxt's theme."
 
 (defun nyxt-palette-candidates ()
   "Return native fuzzy candidates immediately, even during a refresh."
-  ;; Retry on a subsequent palette visit, never on an idle timer.
-  (when (>= (get-internal-real-time) *next-palette-refresh*) (refresh-nyxt))
   (loop for resource in (append *buffers* *bookmarks*)
         collect
         (let* ((item resource) (bufferp (typep item 'nyxt-buffer))
@@ -589,8 +661,33 @@ NIL includes the active Generix colors. Pass :NO-THEME to keep Nyxt's theme."
                    (generix.hal:backend-clipboard-set (session:session-backend session) text))))
     (setf (ui-label-text (desk-message app))
           (if (or (equal result text) (eql result (length text)))
-              "Config copied. Review remote execution before pasting into Nyxt."
+              "Bridge config copied."
               "Could not copy Nyxt config."))))
+
+(defun install-config (app)
+  (handler-case
+      (let* ((dir (merge-pathnames "nyxt/" (uiop:xdg-config-home)))
+             (bridge (merge-pathnames "generix.lisp" dir))
+             (init (merge-pathnames "config.lisp" dir))
+             (loader "(load (merge-pathnames \"generix.lisp\" *load-truename*))"))
+        (ensure-directories-exist bridge)
+        (uiop:with-temporary-file (:stream out :pathname tmp :directory dir
+                                   :direction :output :prefix ".generix-" :external-format :utf-8)
+          (write-string (nyxt-generate-generix-config nil) out)
+          (close out)
+          (uiop:rename-file-overwriting-target tmp bridge))
+        (unless (and (probe-file init) (search loader (uiop:read-file-string init)))
+          (with-open-file (out init :direction :output :if-exists :append :if-does-not-exist :create)
+            (format out "~%~A~%" loader)))
+        (setf *message* "Bridge installed. Restart Nyxt and click Refresh."))
+    (error (e) (setf *message* (format nil "Installation failed: ~A" e))))
+  (update-desk app))
+
+(defmethod win:app-handle-key :around ((app nyxt-bridge-app) win eng kc ks mods state)
+  (if (and (eq *status* :offline) (= state 1) (zerop (logand mods #xfc)) (member ks '(#x67 #x47))
+           (not (eq (ui-focused-node (ui-app-root app)) (desk-filter app))))
+      (progn (install-config app) t)
+      (call-next-method)))
 
 (defmethod initialize-instance :after ((app nyxt-bridge-app) &key)
   (labels ((button (id label action &optional primary)
@@ -610,6 +707,7 @@ NIL includes the active Generix colors. Pass :NO-THEME to keep Nyxt's theme."
                                    :action (lambda (node) (declare (ignore node)) (open-address))))
            (preview (make-instance 'preview :id :preview :min-w 180))
            (focus (button :focus "Focus" (lambda () (nyxt-focus-buffer (selected-item app))) t))
+           (install (button :install "[G] Install" (lambda () (install-config app))))
            (open (button :open "Open URL" #'open-address))
            (sync (button :sync "Sync theme" (lambda () (nyxt-sync-theme nil))))
            (splice (button :splice "Splice to Workbench"
@@ -625,12 +723,13 @@ NIL includes the active Generix colors. Pass :NO-THEME to keep Nyxt's theme."
                 (make-instance 'desk-split :weight 1 :children (list tabs preview))
                 (make-instance 'ui-hstack :padding 0 :gap 6 :children
                   (list focus open sync splice
+                        install
                         (button :copy-config "Copy config" (lambda () (copy-config app)))))
                 (desk-message app))))
       (push app *desks*)
       (refresh-nyxt)
       (update-desk app)
-      (ui-focus (ui-app-root app) filter))))
+      (ui-focus (ui-app-root app) (if (eq *status* :offline) install filter)))))
 
 (defmethod win:app-window-closing :after ((app nyxt-bridge-app) window)
   (setf *desks* (delete app *desks*)))
