@@ -97,12 +97,13 @@ new default keybinds are never wiped out by a saved config file."
                   (let* ((mods (car k))
                          (ks (cdr k))
                          (cmd (car v))
+                         (*package* (find-package :generix.session))
                          (arg (cdr v))
                          (chord (format-key-chord mods ks)))
-                    (format out "(bind-key :global-wm ~A #x~X '~A ~S) ; ~A~%"
+                    (format out "(bind-key :global-wm ~A #x~X '~S ~S) ; ~A~%"
                             (if (integerp mods) (format nil "#x~X" mods) (prin1-to-string mods))
                             ks
-                            (string-downcase (symbol-name cmd))
+                            cmd
                             arg
                             chord)))))))))
     (rename-file tmp pn)

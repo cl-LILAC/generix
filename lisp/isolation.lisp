@@ -3,6 +3,17 @@
 (defvar *fault-observer* nil
   "Optional callback (LAMBDA (HOOK CONDITION)) notified when a guarded hook trips.")
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export 'with-bounded-interactive-evaluation))
+
+(defmacro with-bounded-interactive-evaluation (&body body)
+  "Limit synchronous interactive work on the desktop thread, including result printing."
+  `(handler-case
+       (sb-ext:with-timeout 1
+         (let ((*print-circle* t) (*print-level* 8) (*print-length* 64))
+           ,@body))
+     (sb-ext:timeout () (error "Interactive evaluation exceeded one second."))))
+
 (defstruct (guarded-hook (:constructor %make-guarded-hook))
   (name nil :type symbol)
   (active-fn 'identity :type (or symbol function))
@@ -23,16 +34,14 @@ Symbol-backed hooks automatically pick up live (DEFUN ...) redefinitions on the 
   (check-type fallback-fn (or symbol function))
   (%make-guarded-hook :name name
                       :active-fn fallback-fn
-                      :fallback-fn fallback-fn
-                      :last-good-fn fallback-fn
+                      :fallback-fn (coerce fallback-fn 'function)
+                      :last-good-fn (coerce fallback-fn 'function)
                       :max-budget-ns max-budget-ns))
 
 (defun update-guarded-hook (hook new-fn)
   "Install NEW-FN (symbol or function) while preserving the current healthy active function as LAST-GOOD-FN."
   (check-type hook guarded-hook)
   (check-type new-fn (or symbol function))
-  (unless (guarded-hook-tripped-p hook)
-    (setf (guarded-hook-last-good-fn hook) (guarded-hook-active-fn hook)))
   (setf (guarded-hook-active-fn hook) new-fn
         (guarded-hook-tripped-p hook) nil)
   hook)
@@ -67,14 +76,22 @@ Symbol-backed hooks automatically pick up live (DEFUN ...) redefinitions on the 
             (guarded-hook-last-condition hook) safe-cond
             (guarded-hook-last-condition-type hook) cond-type
             (guarded-hook-last-condition-message hook) cond-msg)
-      (let ((recovery (if (eq (guarded-hook-active-fn hook)
-                              (guarded-hook-last-good-fn hook))
-                          (guarded-hook-fallback-fn hook)
-                          (guarded-hook-last-good-fn hook))))
-        (setf (guarded-hook-active-fn hook) recovery))
-      (let ((obs *fault-observer*))
-        (when (or (functionp obs) (and (symbolp obs) (fboundp obs)))
-          (ignore-errors (funcall obs hook safe-cond)))))))
+      (let* ((active (guarded-hook-active-fn hook))
+             (good (guarded-hook-last-good-fn hook))
+             (recovery (if (eq good (if (symbolp active)
+                                       (and (fboundp active) (symbol-function active))
+                                       active))
+                           (guarded-hook-fallback-fn hook) good))
+             (name (nth-value 2 (function-lambda-expression recovery))))
+        ;; Keep the live symbol for subsequent frames only if it still names
+        ;; the saved implementation. Recover this frame with the object itself.
+        (setf (guarded-hook-active-fn hook)
+              (if (and name (symbolp name) (fboundp name) (eq (symbol-function name) recovery))
+                  name recovery))
+        (let ((obs *fault-observer*))
+          (when (or (functionp obs) (and (symbolp obs) (fboundp obs)))
+            (ignore-errors (funcall obs hook safe-cond))))
+        recovery))))
 
 (declaim (inline %resolve-hook-fn))
 (defun %resolve-hook-fn (fn)
@@ -84,7 +101,7 @@ Symbol-backed hooks automatically pick up live (DEFUN ...) redefinitions on the 
       (symbol-function fn)
       fn))
 
-(defun invoke-guarded-hook-2 (hook arg1 arg2)
+(defun invoke-guarded-hook-2 (hook arg1 arg2 &optional prepare-recovery)
   "Invoke a 2-argument guarded hook with zero heap consing on the healthy path.
 Symbol-backed hooks resolve via SYMBOL-FUNCTION each call so live (DEFUN ...)
 redefinitions take effect on the very next frame.
@@ -92,11 +109,17 @@ If ACTIVE-FN signals any SERIOUS-CONDITION, automatically trips the breaker,
 rolls back to LAST-GOOD-FN (or FALLBACK-FN), and completes the call via fallback."
   (declare (type guarded-hook hook)
            (optimize (speed 3) (safety 1)))
+  ;; Engines created before a live upgrade can still hold symbol designators.
+  (when (symbolp (guarded-hook-fallback-fn hook))
+    (setf (guarded-hook-fallback-fn hook) (coerce (guarded-hook-fallback-fn hook) 'function)
+          (guarded-hook-last-good-fn hook) (coerce (guarded-hook-last-good-fn hook) 'function)))
   (block done
     (flet ((on-error (c)
-             (%handle-hook-fault hook c)
-             (return-from done
-               (funcall (%resolve-hook-fn (guarded-hook-active-fn hook)) arg1 arg2))))
+             (let ((recovery (%handle-hook-fault hook c)))
+               (when prepare-recovery (funcall prepare-recovery arg1 arg2))
+               (return-from done (funcall recovery arg1 arg2)))))
       (declare (dynamic-extent #'on-error))
       (handler-bind ((serious-condition #'on-error))
-        (funcall (%resolve-hook-fn (guarded-hook-active-fn hook)) arg1 arg2)))))
+        (let ((fn (%resolve-hook-fn (guarded-hook-active-fn hook))))
+          (multiple-value-prog1 (funcall fn arg1 arg2)
+            (setf (guarded-hook-last-good-fn hook) fn)))))))

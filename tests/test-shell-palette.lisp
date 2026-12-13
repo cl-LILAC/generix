@@ -131,6 +131,20 @@ open(sys.argv[2], 'wb').write(png)"
                (and (zerop bytes) (equal uploads (mapcar #'ui-upload-count roots))))))))
 
 (defun test-shell-widgets (session win app)
+  (let ((model (make-instance 'lisp-shell-app)))
+    (unwind-protect
+         (let ((sap (sb-alien:alien-sap (generix.shell::%shell-read-buf model))))
+           (dolist (byte '(#xce #xbb 13 10))
+             (setf (sb-sys:sap-ref-8 sap 0) byte)
+             (generix.shell::ingest-pty-octets model sap 1))
+           (let ((line (elt (shell-app-lines model) (1- (length (shell-app-lines model))))))
+             (check "Split UTF-8 character survives decoding and SGR parsing"
+                    (equal "λ" (generix.shell::shell-line-raw line))))
+           (shell-run-command model "sleep 10"))
+      (shell-dispose model)
+      (shell-dispose model)
+      (check "Repeated Shell disposal releases PTY ownership and alien storage"
+             (and (null (shell-app-active-job model)) (null (generix.shell::%shell-read-buf model))))))
   (check "Shell transcript, prompt and actions are retained widgets" (retained-tree-p app))
   (let ((view (widget-of-type app 'ui-scroll-view)))
     (let ((bottom (ui-scroll-y view)))

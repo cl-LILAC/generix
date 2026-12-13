@@ -110,6 +110,16 @@
         (check "Auto-hide releases dock space and hit targets"
                (and (> expanded reserved) (zerop (engine-front-panel-texture eng))
                     (not (front-panel-hit-test fp x (1- bottom)))))
+        (let ((calls 0) (legacy 0))
+          (flet ((poll (session) (assert (eq s session)) (incf calls))
+                 (old-poll (panel ticks) (declare (ignore ticks)) (assert (eq panel fp)) (incf legacy)))
+            (let ((generix.ai-quota::*panel-pollers* (list #'old-poll)))
+              (unwind-protect
+                   (progn (register-session-poller :test #'poll)
+                          (pump s 12)
+                          (check "Both poller registries run once per step with hidden dock"
+                                 (= 12 calls legacy)))
+                (unregister-session-poller :test)))))
         (point s (+ x (output-entry-width out)) (1- bottom))
         (check "The adjacent output cannot reveal the dock" (zerop (engine-front-panel-texture eng)))
         (point s x (- bottom 3))
@@ -151,6 +161,15 @@
     (session-handle-gesture-swipe s :end 0 0 0 0)
     (check "HAL end without a finger count completes a recognized swipe"
            (eq (car (last (engine-activities eng))) (engine-active-activity eng)))
+    (generix.notifications:push-notification :summary "Idle toast" :timeout-ms 0)
+    (let ((toast (generix.notifications:push-notification :summary "Dismiss me" :timeout-ms 0)))
+      (pump s)
+      (let* ((rect (generix.tier1::engine-toast-rect eng))
+             (x (+ 6 (aref rect 0))) (y (+ 10 (aref rect 1))))
+        (check "Toast is hittable before dismissal" (generix.notifications:toast-hit-test x y))
+        (generix.notifications:dismiss-notification (generix.notifications:notification-id toast))
+        (check "Removed toast cannot receive a second click before repaint"
+               (not (generix.notifications:toast-hit-test x y)))))
     (pump s 64)
     (sb-ext:gc :full t)
     (let ((start (sb-ext:get-bytes-consed)))
@@ -158,6 +177,69 @@
       (let ((delta (- (sb-ext:get-bytes-consed) start)))
         (check (format nil "4,096 idle session steps allocate ~D B" delta) (zerop delta))))))
 
+(defun check-frame-recovery (s)
+  (let* ((eng (session-engine s)) (original (engine-layout-hook eng))
+         (name (gensym "LAYOUT-")) (counts nil))
+    (unwind-protect
+         (progn
+           (setf (symbol-function name)
+                 (lambda (engine sap)
+                   (sb-vm:without-arena
+                     (push (list (frame-buffer-op-count sap) (sb-sys:sap-ref-32 sap 20)) counts))
+                   (frame-buffer-emit-clear sap (generix.tier1::engine-fbuf-off-ops engine) 0)))
+           (setf (engine-layout-hook eng) (generix.isolation:make-guarded-hook :test name))
+           (engine-tick eng)
+           (setf (symbol-function name)
+                 (lambda (engine sap)
+                   (frame-buffer-emit-clear sap (generix.tier1::engine-fbuf-off-ops engine) 0)
+                   (setf (sb-sys:sap-ref-32 sap 20) 1)
+                   (error "Partial test frame")))
+           (let ((generix.isolation:*fault-observer* nil))
+             (engine-tick eng))
+           (check "Faulty redefinition invokes the saved function with an empty frame"
+                  (and (equal counts '((0 0) (0 0)))
+                       (generix.isolation:guarded-hook-tripped-p (engine-layout-hook eng)))))
+      (setf (engine-layout-hook eng) original)
+      (fmakunbound name))))
+
+(defun check-hardware-swipe ()
+  (let* ((s (make-workspace-session :library "build/libhal_wlroots.so" :width 800 :height 600
+                                    :headless-p t :nested-p nil :launch-listener-p nil :launch-inspector-p nil))
+         (eng (session-engine s)) (be (session-backend s)) (home (engine-active-activity eng)))
+    (unwind-protect
+         (flet ((await (predicate)
+                  (loop repeat 100 until (funcall predicate) do (session-step s :timeout-ms 10))
+                  (assert (funcall predicate))))
+           (dolist (cancel '(t nil))
+             (hal-inject-gesture-swipe be +hal-gesture-begin+ 3 0 0 nil)
+             (await (lambda () (generix.session::swipe-active-p s)))
+             (when cancel
+               ;; Drain full callback traffic in small batches to stay below the HAL ring capacity.
+               (dotimes (batch 65)
+                 (dotimes (i 64) (hal-inject-gesture-swipe be +hal-gesture-update+ 3 1f0 0f0 nil))
+                 (let ((target (* (1+ batch) 64)) (delta 0))
+                   (loop repeat 100 until (= target (generix.session::swipe-x s)) do
+                     (backend-wait-events be 10)
+                     (let ((before (sb-ext:get-bytes-consed)))
+                       (engine-tick eng :force-commit nil)
+                       (incf delta (- (sb-ext:get-bytes-consed) before))))
+                   (assert (= target (generix.session::swipe-x s)))
+                   (unless (zerop batch) (assert (zerop delta)))))
+               (format t "~&[PASS] 4096 wlroots gesture updates allocated 0 B~%"))
+             (hal-inject-gesture-swipe be +hal-gesture-update+ 3 -120 0 nil)
+             (await (lambda () (= (generix.session::swipe-x s) (if cancel (- (* 65 64) 120) -120))))
+             (hal-inject-gesture-swipe be +hal-gesture-end+ 0 0 0 cancel)
+             (await (lambda () (not (generix.session::swipe-active-p s))))
+             (check "wlroots swipe respects its cancellation flag"
+                    (eq cancel (eq home (engine-active-activity eng))))))
+      (destroy-desktop-session s))))
+
+#+h1b-wlroots-test (check-hardware-swipe)
+#-h1b-wlroots-test
+(uiop:run-program (list (namestring sb-ext:*runtime-pathname*) "--noinform" "--non-interactive"
+                        "--eval" "(push :h1b-wlroots-test *features*)" "--load" (namestring *load-truename*))
+                  :output t :error-output t)
+#-h1b-wlroots-test
 (let ((old (uiop:getenv "GENERIX_HEADLESS_OUTPUTS")))
   (unwind-protect
        (progn
@@ -165,6 +247,6 @@
          (let ((s (make-workspace-session :library "build/libhal_mock.so" :width 1280 :height 720
                                           :headless-p t :nested-p nil :launch-listener-p nil :launch-inspector-p nil)))
            (unwind-protect
-                (progn (check-moves s) (check-activities s) (check-panel s) (check-gestures s))
+                (progn (check-moves s) (check-activities s) (check-panel s) (check-gestures s) (check-frame-recovery s))
              (destroy-desktop-session s))))
     (if old (sb-posix:setenv "GENERIX_HEADLESS_OUTPUTS" old 1) (sb-posix:unsetenv "GENERIX_HEADLESS_OUTPUTS"))))

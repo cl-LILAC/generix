@@ -214,7 +214,7 @@
                               (not (char= (char raw i) #\Escape)))
                    do (incf i))
              (when (< i len) (incf i)))
-            ((or (char= ch #\Tab) (and (>= (char-code ch) #x20) (<= (char-code ch) #x7E)))
+            ((or (char= ch #\Tab) (graphic-char-p ch))
              (let ((out-ch (if (char= ch #\Tab) #\Space ch)))
                (write-char out-ch cur)
                (write-char out-ch plain))
@@ -351,6 +351,8 @@
    (rows :initform (make-instance 'ui-vstack :gap 0 :padding 3) :reader shell-rows)
    (view :initform (make-instance 'shell-transcript :weight 1) :reader shell-view)
    (submit :initform (make-instance 'ui-button :text "Run") :reader shell-submit)
+   (pending-return :initform nil :accessor shell-pending-return-p)
+   (utf8-tail :initform #() :accessor shell-utf8-tail)
    (read-buf     :initform nil :accessor %shell-read-buf))
   (:documentation "Genera-style Presentation Shell with real PTY streaming, SGR colors, and clickable file:line links."))
 
@@ -455,6 +457,27 @@
          (sp (position-if (lambda (c) (member c '(#\Space #\Tab))) s)))
     (if sp (subseq s 0 sp) s)))
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export 'shell-dispose))
+
+(defun shell-dispose (app)
+  "Release the app's PTY and native buffer. Reap a running child off the desktop thread."
+  (let ((job (shiftf (shell-app-active-job app) nil))
+        (buffer (shiftf (%shell-read-buf app) nil)))
+    (when buffer (sb-alien:free-alien buffer))
+    (when job
+      (let ((pid (shell-job-pid job)) (fd (shiftf (%shell-job-fd job) -1)))
+        (%pty-signal pid 9)
+        (when (>= fd 0) (%pty-close fd))
+        (setf (shell-job-status job) :killed)
+        (sb-thread:make-thread (lambda () (ignore-errors (sb-posix:waitpid pid 0)))
+                               :name "Reap Shell PTY"))))
+  nil)
+
+(defmethod app-window-closing :before ((app lisp-shell-app) win)
+  (declare (ignore win))
+  (shell-dispose app))
+
 (defun shell-interrupt-job (app)
   "Send SIGINT (or SIGKILL if already interrupted) to the running PTY process group."
   (let ((job (shell-app-active-job app)))
@@ -466,6 +489,7 @@
 (defun shell-run-command (app cmd-str)
   "Execute CMD-STR: Lisp S-expr if starting with '(', built-in cd/clear, visual TUI handoff,
 or real non-blocking PTY subprocess."
+  (unless (%shell-read-buf app) (return-from shell-run-command nil))
   (let ((trimmed (string-trim '(#\Space #\Tab #\Return #\Newline) cmd-str)))
     (when (zerop (length trimmed))
       (return-from shell-run-command nil))
@@ -501,23 +525,24 @@ or real non-blocking PTY subprocess."
         ;; 3) Inline Common Lisp S-expression (Emacs eshell / Genera Listener style!)
         ((char= (char trimmed 0) #\()
          (handler-case
-             (let* ((*package* (or (find-package :generix.session) (find-package :cl-user)))
-                    (form (read-from-string trimmed))
-                    (val (eval form))
-                    (pres '()))
-               (flet ((try-add (item)
-                        (multiple-value-bind (pt lbl) (present-object item)
-                          (when (and pt lbl)
-                            (push (list item pt lbl #xBB9AF7FF) pres)))))
-                 (try-add val)
-                 (when (and (null pres) (listp val))
-                   (dolist (x (subseq val 0 (min 6 (length val)))) (try-add x))))
-               (unless pres
-                 (push (list val 'presentation-object (prin1-to-string val) #xBB9AF7FF) pres))
-               (%shell-append-line app (format nil "=> ~S" val)
-                                   :color #x9ECE6AFF
-                                   :presentations (nreverse pres))
-               val)
+             (with-bounded-interactive-evaluation
+               (let* ((*package* (or (find-package :generix.session) (find-package :cl-user)))
+                      (form (read-from-string trimmed))
+                      (val (eval form))
+                      (pres '()))
+                 (flet ((try-add (item)
+                          (multiple-value-bind (pt lbl) (present-object item)
+                            (when (and pt lbl)
+                              (push (list item pt lbl #xBB9AF7FF) pres)))))
+                   (try-add val)
+                   (when (and (null pres) (listp val))
+                     (dolist (x (subseq val 0 (min 6 (length val)))) (try-add x))))
+                 (unless pres
+                   (push (list val 'presentation-object (prin1-to-string val) #xBB9AF7FF) pres))
+                 (%shell-append-line app (format nil "=> ~S" val)
+                                     :color #x9ECE6AFF
+                                     :presentations (nreverse pres))
+                 val))
            (error (c)
              (%shell-append-line app (format nil "LISP ERROR: ~A" c) :color #xF7768EFF)
              nil)))
@@ -554,25 +579,40 @@ or real non-blocking PTY subprocess."
                          (%shell-partial-line app) "")
                    job)))))))))
 
-(defun %ingest-pty-bytes (app bytes-str)
-  "Process raw PTY bytes handling \\r overwrites and \\n line completions."
-  (let ((buf (%shell-partial-line app))
-        (len (length bytes-str))
-        (i 0))
-    (loop while (< i len) do
-      (let ((ch (char bytes-str i)))
-        (cond
-          ((char= ch #\Newline)
-           (%shell-append-line app buf)
-           (setf buf ""))
-          ((char= ch #\Return)
-           ;; If followed by \n, ignore \r; otherwise reset current line (progress bar behavior)
-           (unless (and (< (1+ i) len) (char= (char bytes-str (1+ i)) #\Newline))
-             (setf buf "")))
-          (t
-           (setf buf (concatenate 'string buf (string ch))))))
-      (incf i))
-    (setf (%shell-partial-line app) buf)))
+(defun %ingest-pty-bytes (app text)
+  "Append decoded PTY text, preserving CR/LF pairs split across reads."
+  (let ((line (%shell-partial-line app))
+        (pending-return (shell-pending-return-p app)))
+    (loop for ch across text do
+      (when (and pending-return (char/= ch #\Newline)) (setf line ""))
+      (setf pending-return (char= ch #\Return))
+      (cond ((char= ch #\Newline)
+             (%shell-append-line app line)
+             (setf line ""))
+            ((not pending-return) (setf line (concatenate 'string line (string ch))))))
+    (setf (%shell-partial-line app) line (shell-pending-return-p app) pending-return)))
+
+(defun ingest-pty-octets (app sap count &key eof)
+  "Decode complete UTF-8 sequences and retain a split final character until the next read."
+  (let* ((tail (shell-utf8-tail app))
+         (size (+ (length tail) count))
+         (bytes (make-array size :element-type '(unsigned-byte 8)))
+         (end size))
+    (replace bytes tail)
+    (dotimes (i count)
+      (setf (aref bytes (+ i (length tail))) (sb-sys:sap-ref-8 sap i)))
+    (unless eof
+      (loop for i downfrom (1- size) to (max 0 (- size 3))
+            for b = (aref bytes i)
+            unless (<= #x80 b #xbf) do
+              (let ((width (cond ((<= #xc2 b #xdf) 2) ((<= #xe0 b #xef) 3)
+                                 ((<= #xf0 b #xf4) 4) (t 1))))
+                (when (< (- size i) width) (setf end i)))
+              (return)))
+    (setf (shell-utf8-tail app) (if (< end size) (subseq bytes end) #()))
+    (when (plusp end)
+      (%ingest-pty-bytes app (sb-ext:octets-to-string bytes :end end
+                              :external-format '(:utf-8 :replacement #\Replacement_Character))))))
 
 (defun shell-poll-output (app)
   "Non-blocking drain of active PTY job output & exit status. Returns T if anything changed."
@@ -582,25 +622,27 @@ or real non-blocking PTY subprocess."
       (let* ((fd (%shell-job-fd job))
              (rbuf (%shell-read-buf app))
              (rsap (sb-alien:alien-sap rbuf))
-             (eof-p nil))
+             (eof-p nil) (more-output-p nil))
         ;; Drain up to 8 chunks per tick (never block main loop!)
         (dotimes (iter 8)
           (let ((n (%pty-read fd rsap 4096)))
             (cond
               ((> n 0)
-               (let ((s (make-string n)))
-                 (dotimes (k n)
-                   (setf (char s k) (code-char (sb-sys:sap-ref-8 rsap k))))
-                 (%ingest-pty-bytes app s)
-                 (setf changed t)))
+               (ingest-pty-octets app rsap n)
+               (setf changed t more-output-p (= iter 7)))
               ((< n 0)
                (setf eof-p t)
                (return))
               (t (return)))))
+        ;; An exited child may still have unread bytes after our per-tick quota.
+        (when more-output-p (return-from shell-poll-output changed))
         ;; Check process exit
         (sb-alien:with-alien ((code-box sb-alien:int 0))
           (let ((wrc (%pty-wait (shell-job-pid job) (sb-alien:addr code-box))))
             (when (or (= wrc 1) (and eof-p (minusp wrc)))
+              (when (plusp (length (shell-utf8-tail app)))
+                (ingest-pty-octets app rsap 0 :eof t))
+              (setf (shell-pending-return-p app) nil)
               ;; Flush any remaining partial line
               (when (> (length (%shell-partial-line app)) 0)
                 (%shell-append-line app (%shell-partial-line app))

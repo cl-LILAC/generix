@@ -4,7 +4,7 @@
 ;;;;   2) Live XKB options (:xkb-options "ctrl:nocaps") + config persistence
 ;;;;   3) Clean startup without forced Listener/Inspector + on-demand Super+l / Super+i
 ;;;;   4) Deliberate (>18px) titlebar drag prevents accidental floating on small click jitter
-;;;;   5) Clean exit chords (Super+Esc & Super+Shift+e) + REPL thread teardown
+;;;;   5) Confirmed exit (Super+Esc) + REPL thread teardown
 
 (require :asdf)
 (asdf:load-asd (truename "generix.asd"))
@@ -354,11 +354,34 @@
                   (and (find-command 'reload-generix)
                        (eq (lookup-key :global-wm #x41 #x72) 'reload-generix)))
 
-           ;; 7) Clean quit via Super+Shift+e AND Super+Esc (with REPL server thread running!)
+           (uiop:with-temporary-file (:pathname path :stream out)
+             (close out)
+             (unwind-protect
+                  (progn
+                    (bind-key :global-wm #x45 #xffc7 'generix.workbench:toggle-super-workbench)
+                    (export-user-config path)
+                    (unbind-key :global-wm #x45 #xffc7)
+                    (generix.settings:load-user-config path)
+                    (check "Saved extension binding preserves the command symbol"
+                           (eq (lookup-key :global-wm #x45 #xffc7) 'generix.workbench:toggle-super-workbench)))
+               (unbind-key :global-wm #x45 #xffc7)))
            (session-start-repl-server session :port 4097)
-           (send-key session #x45 #x41) ;; Super+Shift+E
-           (check "Super+Shift+e triggered clean quit-session (running-p = NIL)"
-                  (not (session-running-p session))))
+           (check "Occupied REPL port leaves desktop running"
+                  (and (null (session-start-repl-server session :port 4097)) (session-running-p session)))
+           (send-key session #x45 #x41)
+           (check "Super+Shift+E leaves desktop running without a prompt"
+                  (and (session-running-p session) (not (generix.session::quit-confirmation-p session))))
+           (send-key session #xff1b #x40)
+           (check "Super+Esc opens the quit overlay"
+                  (and (session-running-p session) (generix.session::quit-confirmation-p session)
+                       (plusp (engine-overlay-texture eng))))
+           (send-key session #xff1b)
+           (check "Escape cancels and clears the overlay"
+                  (and (session-running-p session) (not (generix.session::quit-confirmation-p session))
+                       (zerop (engine-overlay-texture eng))))
+           (send-key session #xff1b #x40)
+           (send-key session #xff0d)
+           (check "Return confirms exit" (not (session-running-p session))))
       (ignore-errors (delete-file tmp-cfg))
       (destroy-desktop-session session)))
 

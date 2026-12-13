@@ -450,6 +450,14 @@ cleanly in true painter's order."
      :outputs outputs
      :surfaces surfaces)))
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(engine-output-ready-p fullscreen-at-point)))
+
+(defun engine-output-ready-p (engine)
+  (and (plusp (engine-output-count engine))
+       (/= +hal-handle-null+ (engine-output-id engine))
+       (plusp (engine-output-width engine)) (plusp (engine-output-height engine))))
+
 (defun engine-list-outputs (engine)
   "Return a list of all active connected OUTPUT-ENTRY records."
   (loop for i below (engine-output-count engine)
@@ -542,6 +550,14 @@ cleanly in true painter's order."
                       (or (null *listing-output*) (= *listing-output* (surface-entry-output-id entry))))
             collect entry)))
 
+(defun fullscreen-at-point (engine x y)
+  (let* ((id (engine-fullscreen-surface-id engine))
+         (entry (unless (= id +hal-handle-null+) (%find-surface-entry engine id))))
+    (when (and entry (eq (surface-entry-activity entry) (engine-active-activity engine))
+               (<= (surface-entry-x entry) x) (< x (+ (surface-entry-x entry) (surface-entry-width entry)))
+               (<= (surface-entry-y entry) y) (< y (+ (surface-entry-y entry) (surface-entry-height entry))))
+      entry)))
+
 (defun engine-surface-at-point (engine sx sy)
   "Return the topmost visible SURFACE-ENTRY covering screen coordinates (SX, SY), or NIL.
 Checks floating windows in descending Z-order first, then tiled windows."
@@ -551,16 +567,10 @@ Checks floating windows in descending Z-order first, then tiled windows."
         (stacked-p (or (eq (engine-layout-mode engine) :monocle)
                        (eq (engine-layout-mode engine) :tabbed)))
         (foc-id (engine-focused-surface-id engine))
-        (fs-id (engine-fullscreen-surface-id engine))
         (best-float nil)
         (best-z most-negative-fixnum))
-    ;; 0) Fullscreen surface covers entire output
-    (when (/= fs-id +hal-handle-null+)
-      (let ((fse (%find-surface-entry engine fs-id)))
-        (when (and fse (eq (surface-entry-activity fse) act)
-                   (<= (surface-entry-x fse) ix) (< ix (+ (surface-entry-x fse) (surface-entry-width fse)))
-                   (<= (surface-entry-y fse) iy) (< iy (+ (surface-entry-y fse) (surface-entry-height fse))))
-          (return-from engine-surface-at-point fse))))
+    (let ((entry (fullscreen-at-point engine ix iy)))
+      (when entry (return-from engine-surface-at-point entry)))
     ;; 1) Topmost floating window covering (ix, iy)
     (loop for i below (engine-surface-count engine)
           for entry = (svref (engine-surfaces engine) i)
@@ -1448,6 +1458,11 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
        (reset-guarded-hook (engine-layout-hook engine)))
       (t nil))))
 
+(defun reset-frame-packet (engine sap)
+  (declare (ignore engine))
+  ;; hal_frame_buffer_t op_count and glyph_count. Keep the output and sequence.
+  (setf (sb-sys:sap-ref-32 sap 16) 0 (sb-sys:sap-ref-32 sap 20) 0))
+
 (defun engine-tick (engine &key (force-commit t))
   "Execute one Tier 1 frame cycle inside the SBCL per-frame arena (0 GC bytes steady-state).
 When FORCE-COMMIT is NIL and ENGINE's scene is clean, drains events without rebuilding
@@ -1459,24 +1474,24 @@ or committing a redundant frame to Tier 0 (true idle-sleep behavior)."
          (gc-before (the fixnum (sb-ext:get-bytes-consed)))
          (committed-p nil))
     (declare (type fixnum gc-before))
-    (sb-vm:with-arena (arena)
-      (flet ((on-event (ev-sap strings-sap)
-               (%handle-hal-event engine ev-sap strings-sap)))
-        (declare (dynamic-extent #'on-event))
-        (backend-drain-events backend #'on-event))
-      (when (or force-commit (engine-scene-dirty-p engine))
-        (let ((fbuf-sap (backend-begin-frame backend (engine-output-id engine))))
-          (invoke-guarded-hook-2 (engine-layout-hook engine) engine fbuf-sap)
-          (backend-commit-frame backend fbuf-sap)
-          (setf (engine-scene-dirty-p engine) nil
-                committed-p t))))
-    (let* ((arena-used (the fixnum (sb-vm:arena-bytes-used arena)))
-           (gc-after (the fixnum (sb-ext:get-bytes-consed)))
+    (unwind-protect
+         (sb-vm:with-arena (arena)
+           (flet ((on-event (ev-sap strings-sap)
+                    (%handle-hal-event engine ev-sap strings-sap)))
+             (declare (dynamic-extent #'on-event))
+             (backend-drain-events backend #'on-event))
+           (when (and (or force-commit (engine-scene-dirty-p engine)) (engine-output-ready-p engine))
+             (let ((fbuf-sap (backend-begin-frame backend (engine-output-id engine))))
+               (invoke-guarded-hook-2 (engine-layout-hook engine) engine fbuf-sap #'reset-frame-packet)
+               (backend-commit-frame backend fbuf-sap)
+               (setf (engine-scene-dirty-p engine) nil
+                     committed-p t))))
+      (setf (engine-last-arena-bytes engine) (sb-vm:arena-bytes-used arena))
+      (sb-vm:rewind-arena arena))
+    (let* ((gc-after (the fixnum (sb-ext:get-bytes-consed)))
            (gc-delta (the fixnum (- gc-after gc-before))))
-      (declare (type fixnum arena-used gc-after gc-delta))
-      (sb-vm:rewind-arena arena)
-      (setf (engine-last-arena-bytes engine) arena-used
-            (engine-last-gc-bytes engine) gc-delta)
+      (declare (type fixnum gc-after gc-delta))
+      (setf (engine-last-gc-bytes engine) gc-delta)
       (when committed-p
         (incf (engine-frame-count engine)))
       gc-delta)))

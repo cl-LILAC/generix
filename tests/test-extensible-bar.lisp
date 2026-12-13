@@ -152,6 +152,19 @@ pathlib.Path(sys.argv[4]).write_bytes(bytes.fromhex('89504e470d0a1a0a')+chunk(b'
         (click s x y 274)
         (check "Middle click spliced the presentation into the Listener"
                (search "(%obj " (generix.apps:listener-app-input-buffer (native-window-app (session-listener-win s))))))
+      (let* ((entry (window-entry (session-inspector-win s))) (before *samples*))
+        (unwind-protect
+             (progn
+               (engine-set-fullscreen eng (surface-entry-id entry) t)
+               (pump s)
+               (multiple-value-bind (x y) (bar-point m :sample)
+                 (check "Fullscreen covers both retained and legacy panel targets"
+                        (and (fullscreen-at-point eng x y)
+                             (null (generix.session::%overlay-at-point s x y))))
+                 (click s x y))
+               (check "Covered button receives no click" (= before *samples*)))
+          (engine-set-fullscreen eng (surface-entry-id entry) nil)
+          (pump s)))
       (multiple-value-call #'click s (bar-point tm :build))
       (check "Top strip routes to its own retained control"
              (ui-value (find-node (generix.front-panel::mount-root tm) :build)))

@@ -103,6 +103,8 @@
    (swipe-active :initform nil :accessor swipe-active-p)
    (swipe-x :initform 0f0 :accessor swipe-x)
    (swipe-y :initform 0f0 :accessor swipe-y)
+   (quit-confirmation :initform nil :accessor quit-confirmation-p)
+   (saved-hud-rect :initform nil :accessor saved-hud-rect)
    (menu-target :initform nil :accessor menu-target)
    (menu-activities :initform nil :accessor menu-activities-p)
    (menu-offset :initform 0 :accessor menu-offset)
@@ -148,7 +150,7 @@
 (defun sync-input-grab (session)
   (let* ((eng (session-engine session)) (entry (focused-entry eng))
          (win (and entry (surface-entry-peer entry))) (locked (engine-locked-p eng))
-         (modal (or locked (menu-target session) (switcher-ids session)))
+         (modal (or locked (quit-confirmation-p session) (menu-target session) (switcher-ids session)))
          (inspect (and (session-hud session) (hud-probe-mode-p (session-hud session))))
          (keyboard (or modal (and (session-front-panel session) (generix.front-panel::rename-target (session-front-panel session))) inspect (and entry (surface-shaded-p entry))
                        (and (typep win 'native-lisp-window)
@@ -437,6 +439,7 @@
   (when *active-session*
     (let ((eng (session-engine *active-session*)))
       (%disarm-key-repeat *active-session*)
+      (when (quit-confirmation-p *active-session*) (dismiss-quit-confirmation *active-session*))
       (when (menu-target *active-session*) (close-window-menu *active-session*))
       (when (hud-probe-mode-p (session-hud *active-session*)) (set-inspection-mode *active-session* nil))
       (setf (inspect-press *active-session*) nil)
@@ -1172,13 +1175,74 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
   (when *active-session*
     (%spawn-terminal *active-session* (when (stringp obj) obj))))
 
+(defun draw-quit-confirmation (session)
+  (let* ((eng (session-engine session))
+         (out (or (engine-find-output eng (engine-focused-output-id eng)) (engine-panel-output eng)))
+         (ow (if out (output-entry-width out) (engine-output-width eng)))
+         (oh (if out (output-entry-height out) (engine-output-height eng)))
+         (w (min ow 300)) (h 92) (r (theme-chrome-ramp (active-theme))))
+    (paint-workspace-popup
+     session w h (+ (if out (output-entry-x out) 0) (floor (- ow w) 2))
+     (+ (if out (output-entry-y out) 0) (max 0 (floor (- oh h) 2)))
+     (lambda (canvas)
+       (flet ((bevel (x y width height)
+                (canvas-fill-bevel-rect canvas x y width height
+                                        (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r))))
+         (bevel 0 0 w h)
+         (canvas-draw-text canvas "Quit Generix session?" 14 14 (bevel-ramp-fg r) :font :ui-bold)
+         (loop for label in '("YES, EXIT" "CANCEL") for i from 0
+               for x = (+ 8 (* i (floor w 2))) do
+                 (bevel x 48 (- (floor w 2) 16) 32)
+                 (canvas-draw-text canvas label (+ x 8) 55 (bevel-ramp-fg r) :font :ui)))))))
+
+(defun dismiss-quit-confirmation (session)
+  (let ((eng (session-engine session)))
+    (setf (quit-confirmation-p session) nil
+          (engine-overlay-texture eng) +hal-handle-null+ (getf (engine-ext eng) :switcher) nil)
+    (let ((rect (shiftf (saved-hud-rect session) nil)))
+      (when rect
+        (paint-workspace-popup
+         session (round (aref rect 2)) (round (aref rect 3)) (aref rect 0) (aref rect 1)
+         (lambda (canvas)
+           (render-genera-hud canvas eng :display-name (session-display-name session) :hud (session-hud session))))
+        (setf (getf (engine-ext eng) :switcher) nil)))
+    (engine-mark-dirty eng)
+    (sync-input-grab session)))
+
 (define-command quit-session ((obj presentation-object))
     (:keybinding "Super-Escape")
-  "Cleanly exit the active desktop session."
-  (declare (ignore obj))
-  (when *active-session*
-    (setf (session-running-p *active-session*) nil))
-  t)
+  "Confirm desktop exit. Pass :FORCE to exit immediately."
+  (let ((s *active-session*))
+    (when s
+      (cond ((eq obj :force) (setf (session-running-p s) nil))
+            ((not (or (quit-confirmation-p s) (engine-locked-p (session-engine s))))
+             (%disarm-key-repeat s)
+             (cancel-ui-capture s)
+             (%end-window-drag s)
+             (when (menu-target s) (close-window-menu s))
+             (when (switcher-ids s) (finish-switcher s nil))
+             (when (eq (session-workspace-mode s) :hud)
+               (setf (saved-hud-rect s) (copy-seq (engine-overlay-rect (session-engine s)))))
+             (draw-quit-confirmation s)
+             (setf (quit-confirmation-p s) t)
+             (sync-input-grab s))))
+    t))
+
+(defun quit-confirmation-input (s kind a b c d)
+  (case kind
+    (:key (when (= d +hal-key-pressed+)
+            (cond ((or (= b #xff0d) (and (= b #xff1b) (logtest c #x40))) (quit-session :force))
+                  ((= b #xff1b) (dismiss-quit-confirmation s)))))
+    (:pointer-button
+     (when (and (= c 272) (= d 1))
+       (let* ((rect (engine-overlay-rect (session-engine s)))
+              (x (- a (aref rect 0))) (y (- b (aref rect 1)))
+              (half (floor (aref rect 2) 2)))
+         (when (and (<= 48 y) (< y 80))
+           (cond ((and (<= 8 x) (< x (- half 8))) (quit-session :force))
+                 ((and (<= (+ half 8) x) (< x (- (* 2 half) 8)))
+                  (pushnew c (cancelled-buttons s))
+                  (dismiss-quit-confirmation s)))))))))
 
 (define-command reload-generix ((ignored presentation-object))
     (:keybinding "Super-Shift-r")
@@ -1189,7 +1253,7 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
         (progn
           (asdf:load-system :generix)
           (generix.workbench-eval:expire-evaluations)
-          (ignore-errors (load-user-config))
+          (load-user-config)
           (when *active-session*
             (let ((eng (session-engine *active-session*)))
               (set-active-theme (setting-value :active-theme))
@@ -1321,13 +1385,19 @@ presentation pills into scrollback."
                  argv)
          :wait nil :output nil :error nil)))))
 
+;; On live upgrade remove the two retired defaults while preserving user rebinds.
+(let ((km (find-keymap :global-wm)))
+  (when km
+    (dolist (key '(#x65 #x45))
+      (when (and (eq (car (gethash (cons #x41 key) (keymap-default-bindings km))) 'quit-session)
+                 (eq (lookup-key km #x41 key) 'quit-session))
+        (unbind-key km #x41 key)))))
+
 (defparameter *global-keymap*
   (define-keymap :global-wm
     "Live introspectable global WM keymap (Super = #x40, Shift = #x01). Rebind live via BIND-KEY."
     (#x40 #xFF1B quit-session nil)
     (#x41 #xFF1B quit-session nil)
-    (#x41 #x65   quit-session nil)
-    (#x41 #x45   quit-session nil)
     (#x40 #xFF09 switch-layout-mode :cycle)
     (#x40 #x62 switch-layout-mode :bsp)
     (#x40 #x73 toggle-shade-window nil)
@@ -1486,17 +1556,17 @@ presentation pills into scrollback."
   (poll-dbus-notifications)
   (expire-notifications)
   (let* ((eng (session-engine session))
-         (backend (session-backend session))
-         (notes (list-notifications)))
+         (backend (session-backend session)))
     (cond
-      ((null notes)
+      ((not (notifications-present-p))
        (when (/= (engine-toast-texture eng) +hal-handle-null+)
          (setf (engine-toast-texture eng) +hal-handle-null+)
          (mark-notifications-clean)
          (engine-mark-dirty eng)
          t))
       ((or force (notifications-dirty-p) (= (engine-toast-texture eng) +hal-handle-null+))
-       (let* ((out-w (max 400 (engine-output-width eng)))
+       (let* ((notes (list-notifications))
+              (out-w (max 400 (engine-output-width eng)))
               (tw 320)
               (th (min 300 (+ (* (length notes) 74) 4)))
               (tx (max 8 (- out-w tw 14)))
@@ -1645,7 +1715,7 @@ and any open pop-up subpanel drawer."
                   (aref r 3) (float visible 1.0f0))))
         (unless (eq previous-auto (getf (engine-ext eng) :front-panel-auto-hide))
           (engine-reconfigure-surfaces eng))
-        (when (and (plusp visible) (or force size-changed moved (front-panel-dirty-p fp)))
+        (when (and (plusp visible) (or force size-changed moved (generix.front-panel::panel-needs-paint-p fp)))
           (front-panel-sample-telemetry fp eng)
           (render-motif-front-panel cur-c eng fp fp-x fp-y)
           (backend-upload-texture backend (%session-front-panel-tex session)
@@ -1663,7 +1733,7 @@ and any open pop-up subpanel drawer."
                   (setf sc (make-rgba-canvas sw sh)
                         (%session-subpanel-canvas session) sc
                         (%session-subpanel-tex session) (backend-create-texture backend sw sh)))
-                (when (or force size-changed moved (front-panel-dirty-p fp)
+                (when (or force size-changed moved (generix.front-panel::panel-needs-paint-p fp)
                           (= (engine-subpanel-texture eng) +hal-handle-null+))
                   (render-front-panel-subpanel sc fp sx sy :editor-win (session-editor-win session))
                   (backend-upload-texture backend (%session-subpanel-tex session)
@@ -1814,10 +1884,11 @@ and any open pop-up subpanel drawer."
         (eng (session-engine session))
         (hud (session-hud session)))
     (when fp
-      (let* ((sp-box (front-panel-subpanel-hit-test fp sx sy))
-             (fp-box (unless sp-box (front-panel-hit-test fp sx sy)))
-             (tb-box (unless (or sp-box fp-box) (%hit-test-boxes *top-bar-hit-boxes* sx sy)))
-             (tab-box (unless (or sp-box fp-box tb-box) (%hit-test-boxes *tab-bar-hit-boxes* sx sy))))
+      (let* ((covered (fullscreen-at-point eng sx sy))
+             (sp-box (unless covered (front-panel-subpanel-hit-test fp sx sy)))
+             (fp-box (unless (or covered sp-box) (front-panel-hit-test fp sx sy)))
+             (tb-box (unless (or covered sp-box fp-box) (%hit-test-boxes *top-bar-hit-boxes* sx sy)))
+             (tab-box (unless (or covered sp-box fp-box tb-box) (%hit-test-boxes *tab-bar-hit-boxes* sx sy))))
         (cond
           ((and hud (hud-probe-mode-p hud))
            (%set-cursor-shape-cached session +hal-cursor-probe+))
@@ -1998,12 +2069,14 @@ and any open pop-up subpanel drawer."
     handled))
 
 (defun %overlay-at-point (session x y)
-  (let ((fp (session-front-panel session)))
-    (or (toast-hit-test x y)
-        (and fp (or (front-panel-subpanel-hit-test fp x y) (front-panel-hit-test fp x y)))
-        (and fp (generix.front-panel::widget-hit-box fp :top-strip x y))
-        (%hit-test-boxes *top-bar-hit-boxes* x y)
-        (%hit-test-boxes *tab-bar-hit-boxes* x y))))
+  (unless (fullscreen-at-point (session-engine session) x y)
+    (let ((fp (session-front-panel session)))
+      (or (toast-hit-test x y)
+          (and fp (front-panel-subpanel-hit-test fp x y))
+          (and fp (front-panel-hit-test fp x y))
+          (and fp (generix.front-panel::widget-hit-box fp :top-strip x y))
+          (%hit-test-boxes *top-bar-hit-boxes* x y)
+          (%hit-test-boxes *tab-bar-hit-boxes* x y)))))
 
 (defun %change-hover-window (session win)
   (let ((old (hover-window session)))
@@ -2097,9 +2170,7 @@ and any open pop-up subpanel drawer."
 
 (defun inspect-at-point (session x y)
   (let* ((eng (session-engine session))
-         (fs (generix.tier1::%find-surface-entry eng (engine-fullscreen-surface-id eng)))
-         (overlay (unless (and fs (eq (surface-entry-activity fs) (engine-active-activity eng)))
-                    (%overlay-at-point session x y)))
+         (overlay (%overlay-at-point session x y))
          (entry (unless overlay (engine-surface-at-point eng x y)))
          (win (and entry (not (surface-shaded-p entry)) (surface-entry-peer entry)))
          (node (and (typep win 'native-lisp-window) (typep (native-window-app win) 'generix.ui:ui-window-app)
@@ -2146,6 +2217,7 @@ and any open pop-up subpanel drawer."
       (return-from %dispatch-workspace-input))
     (case kind
       (:output-changed
+       (when (quit-confirmation-p session) (draw-quit-confirmation session))
        ;; Initial discovery runs before the session has allocated its chrome.
        (when (session-top-bar-canvas session)
          (%resize-top-bar session a)
@@ -2252,7 +2324,7 @@ and any open pop-up subpanel drawer."
            (when (window-handle-scroll (surface-entry-peer surf) eng a b c)
              (engine-mark-dirty eng)))))
       (:gesture-swipe
-       (session-handle-gesture-swipe session a b c d e))
+       (session-handle-gesture-swipe session a b c d mods))
       (:pointer-button
        (let ((super-p (logtest mods #x40)))
          (when (member c (cancelled-buttons session))
@@ -2315,36 +2387,14 @@ and any open pop-up subpanel drawer."
                            (%send-window-button session (surface-entry-peer surf) a b c d mods)))))))
            ;; Standard Left-click
            ((and (= c 272) (= d 1) (not (engine-locked-p eng)))
-            (let* ((t-box (toast-hit-test a b))
-                   (fp (session-front-panel session))
-                   (sp-box (and (null t-box) fp (front-panel-subpanel-hit-test fp a b)))
-                   (fp-box (and (null t-box) fp (null sp-box) (front-panel-hit-test fp a b)))
-                   (tb-box (and (null t-box) (null sp-box) (null fp-box)
-                                (%hit-test-boxes *top-bar-hit-boxes* a b)))
-                   (tab-box (and (null t-box) (null sp-box) (null fp-box) (null tb-box)
-                                 (%hit-test-boxes *tab-bar-hit-boxes* a b))))
+            (let ((box (%overlay-at-point session a b))
+                  (fp (session-front-panel session)))
               (cond
-                (t-box
-                 (when (functionp (presentation-box-action-fn t-box))
-                   (funcall (presentation-box-action-fn t-box) nil eng))
-                 (%mark-all-native-dirty session))
-                (sp-box
-                 (when (functionp (presentation-box-action-fn sp-box))
-                   (funcall (presentation-box-action-fn sp-box) nil eng))
-                 (%mark-all-native-dirty session))
-                (fp-box
-                 (when (functionp (presentation-box-action-fn fp-box))
-                   (funcall (presentation-box-action-fn fp-box) nil eng))
-                 (%mark-all-native-dirty session))
-                (tb-box
-                 (when fp (front-panel-close-drawers fp))
-                 (when (functionp (presentation-box-action-fn tb-box))
-                   (funcall (presentation-box-action-fn tb-box) nil eng))
-                 (%mark-all-native-dirty session))
-                (tab-box
-                 (when fp (front-panel-close-drawers fp))
-                 (when (functionp (presentation-box-action-fn tab-box))
-                   (funcall (presentation-box-action-fn tab-box) nil eng))
+                (box
+                 (when (and fp (or (member box *top-bar-hit-boxes*) (member box *tab-bar-hit-boxes*)))
+                   (front-panel-close-drawers fp))
+                 (when (functionp (presentation-box-action-fn box))
+                   (funcall (presentation-box-action-fn box) nil eng))
                  (%mark-all-native-dirty session))
                 (t
                  (when fp (front-panel-close-drawers fp))
@@ -2477,6 +2527,11 @@ and any open pop-up subpanel drawer."
                       t))))))))))
 
 (defun %handle-session-input (session kind a b c d &optional (e 0))
+  (when (and (quit-confirmation-p session)
+             (member kind '(:key :pointer-button :pointer-motion :pointer-axis :gesture-swipe)))
+    (let ((*active-session* session))
+      (quit-confirmation-input session kind a b c d))
+    (return-from %handle-session-input t))
   (if (eq (session-workspace-mode session) :workspace)
       (%handle-workspace-input session kind a b c d e)
       ;; Legacy M1 bottom-HUD mode
@@ -2673,7 +2728,7 @@ unified foreign Wayland SSD frames, and native Lisp windows."
           (when (/= active-n (session-last-surface-count session))
             (setf (session-last-surface-count session) active-n
                   (hud-dirty-p hud) t))
-          (when (or force (hud-dirty-p hud))
+          (when (and (not (quit-confirmation-p session)) (or force (hud-dirty-p hud)))
             (render-genera-hud canvas eng
                                :display-name (session-display-name session)
                                :hud hud)
@@ -2857,12 +2912,10 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
              (engine-tick engine)
              ;; On bare DRM/KMS, allow brief output discovery retries before giving up cleanly.
              (loop repeat 10
-                   while (or (<= (engine-output-width engine) 0)
-                             (<= (engine-output-height engine) 0))
+                   until (engine-output-ready-p engine)
                    do (backend-wait-events backend 150)
                       (engine-tick engine))
-             (when (or (<= (engine-output-width engine) 0)
-                       (<= (engine-output-height engine) 0))
+             (unless (engine-output-ready-p engine)
                (error "No active Wayland/DRM output initialized (~Dx~D). If launching from kmscon, use kmscon-launch-gui."
                       (engine-output-width engine) (engine-output-height engine)))
 
@@ -3060,6 +3113,7 @@ of managed native applications. Foreign clients stay connected. Return SESSION."
 (defun destroy-desktop-session (session)
   (when session
     (ignore-errors (generix.side2:side2-set-wake-callback 0 0))
+    (ignore-errors (generix.side2:side2-disconnect-all))
     (when (eq session *active-session*) (setf *inspection-mode-p* nil))
     (cancel-ui-capture session)
     (setf (session-running-p session) nil)
@@ -3073,8 +3127,6 @@ of managed native applications. Foreign clients stay connected. Return SESSION."
     (dolist (wk (list-workers))
       (ignore-errors (destroy-worker wk)))
     (dolist (nw (session-native-windows session))
-      (when (typep (native-window-app nw) 'lisp-shell-app)
-        (ignore-errors (shell-interrupt-job (native-window-app nw))))
       (ignore-errors (destroy-native-lisp-window nw (session-engine session))))
     (setf (session-native-windows session) nil)
     (when (session-repl-socket session)
@@ -3166,7 +3218,8 @@ of managed native applications. Foreign clients stay connected. Return SESSION."
       (let ((*active-session* session))
         (dolist (req pending)
           (handler-case
-              (let ((vals (multiple-value-list (eval (%eval-request-form req)))))
+              (let ((vals (with-bounded-interactive-evaluation
+                            (multiple-value-list (eval (%eval-request-form req))))))
                 (setf (%eval-request-values req) vals)
                 (%mark-all-native-dirty session)
                 (when (session-hud session)
@@ -3178,9 +3231,31 @@ of managed native applications. Foreign clients stay connected. Return SESSION."
           (setf (%eval-request-done-p req) t))
         (sb-thread:condition-broadcast (%session-eval-cond session))))))
 
+(defvar *session-step-pollers* nil "Named callbacks invoked with the session before rendering.")
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(register-session-poller unregister-session-poller *session-step-pollers*)))
+
+(defun unregister-session-poller (name)
+  (setf *session-step-pollers* (remove name *session-step-pollers* :key #'car)))
+
+(defun register-session-poller (name fn)
+  "Install or replace NAME. FN receives the desktop session once per step."
+  (check-type fn (or function symbol))
+  (unregister-session-poller name)
+  (push (cons name fn) *session-step-pollers*)
+  name)
+
+(defun poll-session (session)
+  (let ((*active-session* session) (fp (session-front-panel session)))
+    (dolist (poller *session-step-pollers*) (funcall (cdr poller) session))
+    ;; Legacy :before/:after/:around methods dispatch AI Quota's *PANEL-POLLERS*,
+    ;; Nyxt and Agentic. Invoke the generic once, before acquiring any canvas.
+    (when fp (front-panel-dirty-p fp))))
+
 (defun session-step (session &key (timeout-ms 16))
   "Pump one idle-aware desktop cycle: drain REPL mailbox, tick native key repeat,
 wait for HAL events, and commit to Tier 0 ONLY when scene or native pane state actually changed."
+  (poll-session session)
   (%session-drain-eval-queue session)
   (backend-wait-events (session-backend session)
                        (if (%session-repeat-active-p session) (min timeout-ms 16) timeout-ms))
@@ -3261,12 +3336,16 @@ error inside rendering/input NEVER kills the compositor, Wayland clients, or :40
           (return-from %try-start-swank :swank)))))
   nil)
 
-(defun session-start-repl-server (session &key (port 4005))
+(defun %start-repl-server (session port)
   (or (%try-start-swank port)
       (let ((sock (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
         (setf (sb-bsd-sockets:sockopt-reuse-address sock) t)
-        (sb-bsd-sockets:socket-bind sock #(127 0 0 1) port)
-        (sb-bsd-sockets:socket-listen sock 4)
+        (handler-case
+            (progn (sb-bsd-sockets:socket-bind sock #(127 0 0 1) port)
+                   (sb-bsd-sockets:socket-listen sock 4))
+          (sb-bsd-sockets:socket-error (c)
+            (sb-bsd-sockets:socket-close sock)
+            (error c)))
         (setf (session-repl-socket session) sock)
         (setf (session-repl-thread session)
               (sb-thread:make-thread
@@ -3282,18 +3361,27 @@ error inside rendering/input NEVER kills the compositor, Wayland clients, or :40
                                 (loop while (session-running-p session) do
                                   (format stream "GENERIX> ")
                                   (finish-output stream)
-                                  (let ((form (read stream nil :eof)))
+                                  (let* ((*read-eval* nil) (form (read stream nil :eof)))
                                     (when (eq form :eof) (return))
                                     (multiple-value-bind (vals err-str)
                                         (%session-enqueue-eval session form)
                                       (if err-str
                                           (format stream ";; ERROR: ~A~%" err-str)
-                                          (format stream "~{~S~^~%~}~%" vals))))))
+                                          (let ((*print-circle* t) (*print-level* 8) (*print-length* 64))
+                                            (format stream "~{~S~^~%~}~%" vals)))))))
                            (ignore-errors (close stream))
                            (ignore-errors (sb-bsd-sockets:socket-close client))))
                      (error () (return)))))
                :name "generix-repl"))
         :tcp-repl)))
+
+(defun session-start-repl-server (session &key (port 4005))
+  (handler-case (%start-repl-server session port)
+    (sb-bsd-sockets:socket-error (c)
+      (format *error-output* "~&[generix] REPL on port ~D unavailable: ~A~%" port c)
+      (push-notification :app-name "Generix" :summary "REPL unavailable"
+                         :body (format nil "Port ~D: ~A" port c))
+      nil)))
 
 (defun %load-user-config-safe ()
   "Load ~/.config/generix/config.lisp at session startup, reporting any error cleanly."
@@ -3318,8 +3406,8 @@ error inside rendering/input NEVER kills the compositor, Wayland clients, or :40
            (let ((repl-kind (session-start-repl-server session :port repl-port)))
              (format t "~%=== generix nested workspace running ===~%")
              (format t "  WAYLAND_DISPLAY=~A~%" (session-display-name session))
-             (format t "  Live REPL (~A): 127.0.0.1:~D~%" repl-kind repl-port)
-             (format t "  Keys: Super+Space/r (dmenu launcher), Super+p (palette), Super+Return (term), Super+e (Workbench), Super+t (shell), Super+l (listener), Super+i (inspector), Super+, (settings), Super+Shift+Space (float), Super+Arrows/u/o/n/. (snap), Super+f (fullscreen), Super+Esc / Super+Shift+e (quit)~%~%")
+             (when repl-kind (format t "  Live REPL (~A): 127.0.0.1:~D~%" repl-kind repl-port))
+             (format t "  Keys: Super+Space/r (dmenu launcher), Super+p (palette), Super+Return (term), Super+e (Workbench), Super+t (shell), Super+l (listener), Super+i (inspector), Super+, (settings), Super+Shift+Space (float), Super+Arrows/u/o/n/. (snap), Super+f (fullscreen), Super+Esc (quit)~%~%")
              (finish-output)
              (loop while (session-running-p session) do
                (session-step-guarded session :timeout-ms 16))))
@@ -3365,8 +3453,8 @@ Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for saf
                      (engine-output-width (session-engine session))
                      (engine-output-height (session-engine session))
                      (session-display-name session))
-             (format t "  Live REPL (~A): 127.0.0.1:~D~%" repl-kind repl-port)
-             (format t "  Safety: Ctrl+Alt+F1..F12 (VT switch in Tier 0), Super+Esc / Super+Shift+e (clean exit)~%")
+             (when repl-kind (format t "  Live REPL (~A): 127.0.0.1:~D~%" repl-kind repl-port))
+             (format t "  Safety: Ctrl+Alt+F1..F12 (VT switch in Tier 0), Super+Esc (clean exit)~%")
              (format t "  Keys: Super+Space/r (dmenu launcher), Super+Return (term), Super+Arrows/u/o/n/. (snap), Super+Shift+f (:floating), Super+l (listener), Super+i (inspector), Super+, (settings)~%~%")
              (finish-output)
              (when spawn-terminal-p

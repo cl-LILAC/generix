@@ -28,6 +28,11 @@
 (defvar *notifications-dirty-p* nil)
 (defvar *toast-hit-boxes* nil)
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export 'notifications-present-p))
+
+(defun notifications-present-p () (consp *notifications*))
+
 (defun list-notifications ()
   (copy-list *notifications*))
 
@@ -51,6 +56,7 @@
              :timeout-ms timeout-ms
              :action-fn action-fn)))
     (push n *notifications*)
+    (setf *toast-hit-boxes* nil)
     ;; Cap visible toast stack at 4 newest items
     (when (> (length *notifications*) 4)
       (setf *notifications* (subseq *notifications* 0 4)))
@@ -64,29 +70,21 @@
         (setf *notifications* nil)
         (setf *notifications* (remove id *notifications* :key #'notification-id :test #'=)))
     (when (/= before (length *notifications*))
-      (when (null *notifications*)
-        (setf *toast-hit-boxes* nil))
+      (setf *toast-hit-boxes* nil)
       (setf *notifications-dirty-p* t)
       t)))
 
 (defun expire-notifications ()
   "Remove expired notifications. Returns T if any expired (0 work when empty)."
   (when *notifications*
-    (let ((now (get-internal-real-time))
-          (before (length *notifications*)))
-      (setf *notifications*
-            (remove-if
-             (lambda (n)
-               (let ((ms (notification-timeout-ms n)))
-                 (and (> ms 0)
-                      (>= (- now (notification-created-ts n))
-                          (truncate (* ms internal-time-units-per-second) 1000)))))
-             *notifications*))
-      (when (/= before (length *notifications*))
-        (when (null *notifications*)
-          (setf *toast-hit-boxes* nil))
-        (setf *notifications-dirty-p* t)
-        t))))
+    (let ((now (get-internal-real-time)) (changed nil))
+      (dolist (note *notifications* changed)
+        (let ((ms (notification-timeout-ms note)))
+          (when (and (plusp ms)
+                     (>= (- now (notification-created-ts note))
+                         (truncate (* ms internal-time-units-per-second) 1000)))
+            (dismiss-notification (notification-id note))
+            (setf changed t)))))))
 
 (defun toast-hit-test (sx sy)
   (when *notifications*

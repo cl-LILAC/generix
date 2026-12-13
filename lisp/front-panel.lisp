@@ -160,7 +160,7 @@ Return cached strings to keep idle sampling allocation-free."
    (drawer-anchor-x   :initarg :drawer-anchor-x   :initform 0   :accessor front-panel-drawer-anchor-x)
    (hit-boxes         :initarg :hit-boxes         :initform nil :accessor front-panel-hit-boxes)
    (subpanel-hit-boxes :initarg :subpanel-hit-boxes :initform nil :accessor front-panel-subpanel-hit-boxes)
-   (dirty-p           :initarg :dirty-p           :initform t   :accessor front-panel-dirty-p)
+   (dirty-p           :initarg :dirty-p           :initform t   :accessor front-panel-dirty-p :reader panel-needs-paint-p)
    (hovered-obj       :initarg :hovered-obj       :initform nil :accessor front-panel-hovered-obj)
    (mouse-doc-obj     :initarg :mouse-doc-obj     :initform "#<DESKTOP-SESSION :DEV>" :accessor front-panel-mouse-doc-obj)
    (mouse-doc-left    :initarg :mouse-doc-left    :initform "Focus / Interact" :accessor front-panel-mouse-doc-left)
@@ -590,9 +590,10 @@ Redefinition replaces live trees and preserves the user's layout preferences."
       (setf (pending-release fp) (delete c (pending-release fp)))
       (return-from route-bar-input t))
     (when (or (engine-locked-p eng)
-              (and (/= +hal-handle-null+ (engine-fullscreen-surface-id eng))
-                   (let ((entry (generix.tier1::%find-surface-entry eng (engine-fullscreen-surface-id eng))))
-                     (and entry (eq (surface-entry-activity entry) (engine-active-activity eng)))))
+              (generix.session::quit-confirmation-p s)
+              (generix.tier1:fullscreen-at-point
+               eng (if (member kind '(:pointer-motion :pointer-button)) a (engine-pointer-x eng))
+                   (if (member kind '(:pointer-motion :pointer-button)) b (engine-pointer-y eng)))
               (generix.session::switcher-ids s) (generix.session::menu-target s)
               (generix.session::inspect-press s)
               (rename-target fp)
@@ -1385,7 +1386,7 @@ integrated Genera Mouse-Documentation Strip into CANVAS."
            (list "Object Inspector (Sup+i)" (lambda () (invoke-command 'open-inspector nil)))
            (list "Document Examiner"      (lambda () (invoke-command 'launch-docs-window nil)))
            (list "Visual Probe (Sup+?)"   (lambda () (invoke-command 'toggle-probe-mode nil)))
-           (list "Quit Session (Sup+Esc)" (lambda () (invoke-command 'quit-session nil)))))))
+           (list "Quit Session (Sup+Esc)" (lambda () (invoke-command 'generix.session:quit-session nil)))))))
 
 (defun render-front-panel-subpanel (canvas fp screen-x screen-y &key editor-win)
   "Render the open CDE pop-up subpanel drawer into CANVAS and return its hit-boxes."
