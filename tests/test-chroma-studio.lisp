@@ -339,11 +339,23 @@
        (unwind-protect
             (progn
               (chroma-compile-and-load 'chroma-demo :machine sb)
-              ;; Run past CGB boot ROM (fast or full) until WRAM $C000 frame counter ticks.
-              (loop repeat 240
-                    until (>= (gbc:gbc-read-u8 sb #xC000) 2)
-                    do (gbc:gbc-step-frame sb))
-              (gbc:gbc-step-frames sb 4)
+              ;; Run past CGB boot ROM until CGB mode + LCD on + consecutive $C000 ticks
+              ;; (SameBoy randomizes CGB WRAM on power-on).
+              (let ((prev nil) (streak 0))
+                (loop repeat 240
+                      do (gbc:gbc-step-frame sb)
+                         (let* ((cpu (gbc:gbc-snapshot-cpu sb))
+                                (cur (gbc:gbc-read-u8 sb #xC000)))
+                           (if (and (gbc:cpu-cgb-mode-p cpu)
+                                    (logbitp 7 (gbc:cpu-lcdc cpu))
+                                    (>= (gbc:cpu-pc cpu) #x0040)
+                                    prev
+                                    (= cur (logand (1+ prev) #xFF)))
+                               (incf streak)
+                               (setf streak 0))
+                           (setf prev cur))
+                      until (>= streak 2)))
+              (gbc:gbc-step-frames sb 2)
 
               (let ((cpu (gbc:gbc-snapshot-cpu sb)))
                 (check "SameBoy boots pure-Lisp chroma-demo in CGB mode"
@@ -364,18 +376,18 @@
                             (> (distinct-octet-count octets) 4))))
 
               ;; Hold D-pad :right + :down and verify Sprite 0 moves in OAM
-              (let* ((sp0-before (first (gbc:gbc-oam-entries sb)))
+              (let* ((sp0-before (find 0 (gbc:gbc-oam-entries sb) :key #'gbc:sprite-index))
                      (x0 (gbc:sprite-x sp0-before))
                      (y0 (gbc:sprite-y sp0-before)))
                 (setf (gbc:gbc-key-mask sb) (logior gbc:+gbc-key-right+ gbc:+gbc-key-down+))
                 (gbc:gbc-step-frames sb 8)
                 (setf (gbc:gbc-key-mask sb) 0)
                 (gbc:gbc-step-frames sb 2)
-                (let* ((sp0-after (first (gbc:gbc-oam-entries sb)))
+                (let* ((sp0-after (find 0 (gbc:gbc-oam-entries sb) :key #'gbc:sprite-index))
                        (x1 (gbc:sprite-x sp0-after))
                        (y1 (gbc:sprite-y sp0-after)))
                   (check "SameBoy D-pad :right + :down moves Sprite 0 in OAM"
-                         (and (> x1 x0) (> y1 y0)))))
+                         (and sp0-before sp0-after (> x1 x0) (> y1 y0)))))
 
               ;; Live palette hot-patch on SameBoy with ZERO frame reset
               (let ((fc-before (gbc:cpu-frame-count (gbc:gbc-snapshot-cpu sb)))

@@ -172,9 +172,13 @@
       (ld :a #x01)
       (ldh (:ff00+ +rIE+) :a)
       (ei)
+      (jp MainLoop)))
 
-      ;; Main frame loop
-      (label MainLoop)
+  ;; -------------------------------------------------------------------------
+  ;; Main Frame Loop
+  ;; -------------------------------------------------------------------------
+  (defproc MainLoop (:bank :rom0)
+    (asm
       (label .waitFrame)
       (halt)
       (nop)

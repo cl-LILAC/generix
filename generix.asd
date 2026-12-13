@@ -146,6 +146,23 @@
                  (:file "agentic")
                  (:file "mcp-server")))))
 
+(asdf:defsystem "generix/chroma"
+  :description "CHROMA: Color Hardware-Oriented Macro-Assembler, MBC5 linker, asset compiler, and live SameBoy hot-patch bridge"
+  :version "0.1.0"
+  :depends-on ("generix/core" "generix/gbc-studio")
+  :components
+  ((:module "apps/chroma"
+    :serial t
+    :components ((:file "package")
+                 (:file "ir")
+                 (:file "sm83-asm")
+                 (:file "macros")
+                 (:file "linker")
+                 (:file "rgbds-export")
+                 (:file "assets")
+                 (:file "demo-rom")
+                 (:file "studio-bridge")))))
+
 (asdf:defsystem "generix"
   :description "Symbolics-inspired dynamic Common Lisp desktop environment"
   :version "0.1.0"
@@ -157,4 +174,5 @@
                "generix/nyxt-bridge"
                "generix/displays"
                "generix/agentic"
-               "generix/gbc-studio"))
+               "generix/gbc-studio"
+               "generix/chroma"))

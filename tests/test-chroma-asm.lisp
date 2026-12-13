@@ -62,12 +62,12 @@
 
 (defun %section-all-insns-disassemble-p (sec)
   (loop for item across (section-items sec)
-        when (typep item 'chroma-insn)
-          always (let ((dis (%disasm-chroma-insn item #x0150)))
-                   (and (= (insn-size item) (gbc:insn-length dis))
-                        (= (insn-cycles item) (gbc:insn-cycles dis))
-                        (not (and (>= (length (gbc:insn-mnemonic dis)) 3)
-                                  (string= (subseq (gbc:insn-mnemonic dis) 0 3) "DB ")))))))
+        always (or (not (typep item 'chroma-insn))
+                   (let ((dis (%disasm-chroma-insn item #x0150)))
+                     (and (= (insn-size item) (gbc:insn-length dis))
+                          (= (insn-cycles item) (gbc:insn-cycles dis))
+                          (not (and (>= (length (gbc:insn-mnemonic dis)) 3)
+                                    (string= (subseq (gbc:insn-mnemonic dis) 0 3) "DB "))))))))
 
 (with-checks ("chroma-asm")
   ;; -------------------------------------------------------------------------
@@ -78,9 +78,9 @@
     (let ((regs '((:b "B") (:c "C") (:d "D") (:e "E") (:h "H") (:l "L") ((:hl) "(HL)") (:a "A"))))
       (loop for (d dstr) in regs
             always (loop for (s sstr) in regs
-                         when (not (and (equal d '(:hl)) (equal s '(:hl))))
-                           always (%roundtrip-ok-p :ld (list d s)
-                                                   (format nil "LD ~A,~A" dstr sstr))))))
+                         always (or (and (equal d '(:hl)) (equal s '(:hl)))
+                                    (%roundtrip-ok-p :ld (list d s)
+                                                     (format nil "LD ~A,~A" dstr sstr)))))))
 
   (run-check "LD r8/(HL), n8 and LD r16, nn round-trip identically"
     (and (loop for (r rstr) in '((:b "B") (:c "C") (:d "D") (:e "E")

@@ -40,7 +40,7 @@ GBC_TEST_ROM := $(BUILD_DIR)/test_rom.gbc
 GBC_TEST_SYM := $(BUILD_DIR)/test_rom.sym
 GBC_AVAILABLE := $(shell test -f $(SAMEBOY_DIR)/Core/gb.h && test -f $(SAMEBOY_DIR)/build/lib/libsameboy.so && echo yes)
 
-.PHONY: all mock wlroots font pty side2 side2-mock gbc gbc-test-rom test-side2 test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-studio check-wlroots-deps check-font-deps build-container bazzite-build bazzite-rebuild-image bazzite-run-nested bazzite-run-standalone test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
+.PHONY: all mock wlroots font pty side2 side2-mock gbc gbc-test-rom test-side2 test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-studio test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-studio test-chroma check-wlroots-deps check-font-deps build-container bazzite-build bazzite-rebuild-image bazzite-run-nested bazzite-run-standalone test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
 
 all: mock wlroots font pty side2 gbc
 
@@ -323,7 +323,21 @@ test-gbc-agent:
 
 test-gbc-studio: test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent
 
-test-all: test-wave-j1 test-wave-j2 test-wave-j3 test-wave-j4 test-gbc-studio test-plugins test-wave-g1a test-wave-g1b test-wave-g2 test-wave-g3 test-wave-g4a test-wave-g4b test-fb-backend test-activities-rules test-desktop-tools test-wave-a-wm test-wave-b-apps test-extensible-bar test-wave-c1 test-wave-f1 test-wave-f2 test-nyxt-bridge test-displays test-multimon test-agentic test-switchyard-cli-stub test-workbench-core test-workbench test-ui-toolkit test-side2 test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-dogfood-a test-dogfood-b-protocols test-dogfood-b-desktop test-dogfood-c-qol test-dogfood-fixes
+test-chroma-asm:
+	$(TEST_SBCL) --load tests/test-chroma-asm.lisp
+
+test-chroma-linker:
+	$(TEST_SBCL) --load tests/test-chroma-linker.lisp
+
+test-chroma-assets:
+	$(TEST_SBCL) --load tests/test-chroma-assets.lisp
+
+test-chroma-studio: gbc
+	$(TEST_SBCL) --load tests/test-chroma-studio.lisp
+
+test-chroma: test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-studio
+
+test-all: test-wave-j1 test-wave-j2 test-wave-j3 test-wave-j4 test-gbc-studio test-chroma test-plugins test-wave-g1a test-wave-g1b test-wave-g2 test-wave-g3 test-wave-g4a test-wave-g4b test-fb-backend test-activities-rules test-desktop-tools test-wave-a-wm test-wave-b-apps test-extensible-bar test-wave-c1 test-wave-f1 test-wave-f2 test-nyxt-bridge test-displays test-multimon test-agentic test-switchyard-cli-stub test-workbench-core test-workbench test-ui-toolkit test-side2 test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-dogfood-a test-dogfood-b-protocols test-dogfood-b-desktop test-dogfood-c-qol test-dogfood-fixes
 
 run-nested: wlroots font pty
 	sbcl --noinform --disable-debugger --load scripts/run-nested.lisp
