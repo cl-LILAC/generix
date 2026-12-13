@@ -5,6 +5,7 @@
             toggle-super-workbench pop-out-super-workbench dock-super-workbench sync-super-workbench-activity
             workbench-mode select-mode drawer-open-p toggle-drawer)))
 
+;;; The Generix Super-Workbench (see docs/UI_GLOSSARY.md).
 ;;; The studio has two zones under one slim header: a mode rail with a single
 ;;; primary workspace (Code, REPL, Notes or Docs), and a collapsible context
 ;;; drawer (Inspector, Debugger, Buffers, System, Output).
@@ -52,7 +53,7 @@
    (window-source :initform (constantly nil) :accessor window-source)
    (repaint-workspace :initform nil :accessor repaint-workspace)
    (on-close :initform nil :accessor on-close))
-  (:default-initargs :title "Genera Super-Workbench"))
+  (:default-initargs :title "Generix Super-Workbench"))
 
 (defun widget (app id) (gethash id (widgets app)))
 (defun control (app type id &rest args)
@@ -230,12 +231,27 @@
   (unless (= index (ui-selected-index (widget app :right)))
     (setf (ui-selected-index (widget app :right)) index)))
 
+;;; The editor view of both Code and Notes. It mixes in the editing core of
+;;; lisp/editor.lisp, so Evil modes, the / and : prompt, readline keys, mouse
+;;; selection and the clipboard work the same on a Lisp file and on a note.
+;;;
 ;;; One retained chip per document's latest matching revision. Neither result
 ;;; text nor the chip's display row participates in buffer text or undo.
-(defclass ui-code-view (ui-container)
+(defclass ui-code-view (ui-container ed:editor-core)
   ((buffer :initarg :buffer :accessor code-buffer)
    (app :initarg :app :reader code-app))
-  (:default-initargs :focusable-p t :weight 1 :min-h 48))
+  ;; A view opens ready to type. Escape reaches Normal mode.
+  (:default-initargs :focusable-p t :weight 1 :min-h 48 :mode :insert))
+(defmethod ed:editor-current-buffer ((view ui-code-view)) (code-buffer view))
+(defmethod update-instance-for-redefined-class :after ((view ui-code-view) added discarded plist &key)
+  (declare (ignore discarded plist))
+  ;; A view built before a live reload gained its editing core just now.
+  (when (member 'ed::mode added) (setf (ed:editor-mode view) :insert)))
+(defmethod (setf ed:editor-status-message) :after (text (view ui-code-view))
+  ;; The core's messages ("Yanked 12 chars", "-- NORMAL --") go to the header.
+  (let ((app (and (slot-boundp view 'app) (code-app view))))
+    (when (and app (plusp (length text)) (widget app :status)) (status app text))))
+
 (defclass result-chip (ui-presentation-chip)
   ((app :initarg :app :reader chip-app) (buffer :initarg :buffer :reader chip-buffer)
    (line :initarg :line :reader chip-line) (revision :initarg :revision :reader chip-revision)
@@ -250,86 +266,168 @@
 
 (defun show-result (view)
   (let* ((buffer (code-buffer view))
-         (chip (find buffer (results (code-app view)) :key #'chip-buffer)))
-    (ui-rebuild-children view (when (and chip (= (chip-revision chip) (ed:buffer-revision buffer)))
-                                (list chip)))))
-(defun chip-row (view)
-  (let ((chip (first (ui-children view)))) (when chip (1+ (chip-line chip)))))
-(defun display-line (view line)
-  (let ((insert (chip-row view))) (if (and insert (>= line insert)) (1+ line) line)))
-(defun doc-line (view row)
-  (let ((insert (chip-row view))) (if (and insert (>= row insert)) (1- row) row)))
+         (chip (find buffer (results (code-app view)) :key #'chip-buffer))
+         (shown (and chip (= (chip-revision chip) (ed:buffer-revision buffer))
+                     (< (chip-line chip) (length (ed:buffer-lines buffer)))
+                     chip)))
+    ;; The chip takes one display row below the last visual row of its line.
+    (setf (ed:buffer-extra-row-line buffer) (and shown (chip-line shown)))
+    (ui-rebuild-children view (when shown (list shown)))))
 
 (defconstant +row-height+ 21)
 (defconstant +gutter+ 43)
 (defun advance () (max 1 (measure-text "M" :font :mono)))
 (defun visible-rows (view) (max 1 (floor (- (ui-h view) 6) +row-height+)))
 (defun visible-cols (view) (max 1 (floor (- (ui-w view) +gutter+ 6) (advance))))
+(defun wrap-cols (view)
+  "The width at which this view wraps its lines, or NIL when it scrolls sideways.
+One column stays free for the cursor after the last character of a row."
+  (setf (ed:editor-wrap-cols view)
+        (and (ed:editor-line-wrap-p) (> (ui-w view) (+ +gutter+ 6))
+             (max 8 (1- (visible-cols view))))))
+(defun display-rows (view &optional (extra 0))
+  "The display rows on screen, top to bottom: (LINE START END), or (LINE NIL NIL) for the chip."
+  (ed:buffer-display-rows (code-buffer view) (+ (visible-rows view) extra) (wrap-cols view)))
 (defun reveal-cursor (view)
-  (let* ((b (code-buffer view)) (row (display-line view (ed:buffer-cursor-line b)))
-         (col (ed:buffer-cursor-col b)))
-    (setf (ed:buffer-scroll-line b) (max 0 (- row (visible-rows view) -1)
-                                         (min row (ed:buffer-scroll-line b)))
-          (ed:buffer-scroll-col b) (max 0 (- col (visible-cols view) -1)
-                                        (min col (ed:buffer-scroll-col b))))
-    (ui-invalidate view :layout t)))
+  (ed:buffer-reveal-cursor (code-buffer view) (visible-rows view) (wrap-cols view) (visible-cols view))
+  (ui-invalidate view :layout t))
 (defmethod ui-layout ((view ui-code-view) x y w h)
   (let ((chip (first (ui-children view))))
     (when chip
-      (ui-layout chip (+ x +gutter+) (+ y 3 (* +row-height+ (- (chip-row view)
-                                                               (ed:buffer-scroll-line (code-buffer view)))))
-                 (min (max 0 (- w +gutter+ 5)) (+ 16 (measure-text (ui-label-text chip) :font :ui)))
-                 +row-height+))))
+      (let ((index (position-if (lambda (row) (null (second row))) (display-rows view 1))))
+        ;; A chip scrolled out of the view is laid out below it, out of reach.
+        (ui-layout chip (+ x +gutter+)
+                   (if index (+ y 3 (* +row-height+ index)) (+ y h +row-height+))
+                   (min (max 0 (- w +gutter+ 5)) (+ 16 (measure-text (ui-label-text chip) :font :ui)))
+                   +row-height+)))))
+
+(defun paint-code-overlay (view c theme x y)
+  "The mode badge in the bottom right corner, or the : and / prompt along the bottom."
+  (let* ((w (ui-w view)) (h (ui-h view)) (ramp (theme-chrome-ramp theme)))
+    (if (ed:editor-minibuffer-active-p view)
+        (let ((top (+ y (max 0 (- h +row-height+ 1)))))
+          (canvas-fill-bevel-rect c (+ x 1) top (max 0 (- w 2)) +row-height+ (theme-well-base theme)
+                                  (bevel-ramp-hi ramp) (bevel-ramp-lo ramp) :sunken-p t)
+          (canvas-draw-text c (format nil "~A~A_" (ed:editor-minibuffer-prompt view)
+                                      (ed:editor-minibuffer-text view))
+                            (+ x 6) (+ top 3) (theme-well-fg theme) :font :mono))
+        (let* ((label (ed:editor-mode-label view))
+               (insert (eq :insert (ed:editor-mode view)))
+               (badge (if insert ramp (theme-active-ramp theme)))
+               (width (+ 10 (measure-text label :font :mono-small))))
+          (when (> w (+ width +gutter+ 24))
+            (canvas-fill-rect c (- (+ x w) width 3) (- (+ y h) 19) width 16 (bevel-ramp-base badge))
+            (canvas-draw-text c label (- (+ x w) width -2) (- (+ y h) 17)
+                              (if insert (theme-muted-fg theme) (bevel-ramp-fg badge)) :font :mono-small))))))
+
 (defmethod ui-render ((view ui-code-view) c theme root)
   (let* ((b (code-buffer view)) (lines (ed:buffer-lines b))
-         (x (ui-draw-x view root)) (y (ui-draw-y view root)) (scroll (ed:buffer-scroll-col b))
-         (step (advance)) (first (ed:buffer-scroll-line b)) (cw (visible-cols view)))
+         (x (ui-draw-x view root)) (y (ui-draw-y view root))
+         (step (advance)) (cols (wrap-cols view)) (cw (visible-cols view))
+         (scroll (if cols 0 (ed:buffer-scroll-col b)))
+         (text-x (+ x +gutter+))
+         (focused (eq view (ui-focused-node root)))
+         (mode (ed:editor-mode view))
+         (cursor-line (ed:buffer-cursor-line b)) (cursor-col (ed:buffer-cursor-col b))
+         (pattern (ed:editor-search-pattern view))
+         (selected (bevel-ramp-base (theme-active-ramp theme))))
     (canvas-fill-rect c x y (ui-w view) (ui-h view) (theme-well-base theme))
     (canvas-fill-rect c x y (- +gutter+ 5) (ui-h view) (theme-gutter-bg theme))
-    (loop for row from first below (+ first (visible-rows view) 1)
-          for sy from (+ y 3) by +row-height+
-          for line = (doc-line view row)
-          while (< line (length lines))
-          unless (eql row (chip-row view)) do
-            (let ((text (aref lines line)))
-              (when (= line (ed:buffer-cursor-line b))
-                (canvas-fill-rect c (+ x +gutter+ -3) sy (max 0 (- (ui-w view) +gutter+)) +row-height+
-                                  (theme-cur-line-bg theme)))
-              (canvas-draw-text c (format nil "~3D" (1+ line)) (+ x 1) (+ sy 2)
-                                (theme-muted-fg theme) :font :mono-small)
-              (dolist (span (ed:buffer-syntax-spans b line theme))
-                (destructuring-bind (a z color) span
-                  (let ((lo (max scroll a)) (hi (min z (+ scroll cw 1))))
-                    (when (< lo hi)
-                      (canvas-draw-text c (subseq text lo hi) (+ x +gutter+ (* step (- lo scroll)))
-                                        (+ sy 2) color :font :mono)))))
-              (when (and (= line (ed:buffer-cursor-line b)) (eq view (ui-focused-node root))
-                         (>= (ed:buffer-cursor-col b) scroll))
-                (canvas-fill-rect c (+ x +gutter+ (* step (- (ed:buffer-cursor-col b) scroll)))
-                                  (+ sy 2) 2 16 (theme-well-fg theme)))))
-    (call-next-method)))
+    (multiple-value-bind (sl sc el ec linewise) (ed:editor-selection-range view)
+      (loop for (line start end) in (display-rows view 1)
+            for sy from (+ y 3) by +row-height+
+            when start do
+              (let* ((text (aref lines line)) (len (length text)) (lastp (= end len))
+                     ;; The columns of TEXT that this row draws: LO up to HI.
+                     (lo (if cols start (min len scroll)))
+                     (hi (if cols end (min len (+ scroll cw 1)))))
+                (flet ((px (col) (+ text-x (* step (- col lo)))))
+                  (when (= line cursor-line)
+                    (canvas-fill-rect c (- text-x 3) sy (max 0 (- (ui-w view) +gutter+)) +row-height+
+                                      (theme-cur-line-bg theme)))
+                  (when (plusp (length pattern))
+                    (loop with at = lo
+                          for hit = (and (< at hi) (search pattern text :start2 at :end2 hi :test #'char-equal))
+                          while hit
+                          do (canvas-fill-rect c (px hit) sy (* step (length pattern)) +row-height+
+                                               (theme-search-bg theme))
+                             (canvas-stroke-rect c (px hit) sy (* step (length pattern)) +row-height+ 1
+                                                 (theme-search-border theme))
+                             (setf at (+ hit (length pattern)))))
+                  (when (and sl (<= sl line el))
+                    (if linewise
+                        (canvas-fill-rect c (- text-x 3) sy (max 0 (- (ui-w view) +gutter+)) +row-height+ selected)
+                        (let ((from (max lo (if (= line sl) sc 0)))
+                              (to (min hi (if (= line el) ec end)))
+                              ;; A selection that runs on past this line includes its line break.
+                              (break (if (and (< line el) lastp) step 0)))
+                          (when (and (<= from hi) (or (< from to) (plusp break)))
+                            (canvas-fill-rect c (px from) sy (+ (* step (max 0 (- to from))) break)
+                                              +row-height+ selected)))))
+                  ;; The real line number on a line's first row, a marker on its wrapped rows.
+                  (if (zerop start)
+                      (canvas-draw-text c (format nil "~3D" (1+ line)) (+ x 1) (+ sy 2)
+                                        (theme-muted-fg theme) :font :mono-small)
+                      (canvas-draw-text c ed:*wrap-marker* (+ x 20) (+ sy 2)
+                                        (theme-muted-fg theme) :font :mono-small))
+                  (dolist (span (ed:buffer-syntax-spans b line theme))
+                    (destructuring-bind (a z color) span
+                      (let ((a (max lo a)) (z (min z hi)))
+                        (when (< a z)
+                          (canvas-draw-text c (subseq text a z) (px a) (+ sy 2) color :font :mono)))))
+                  (when (and focused (= line cursor-line) (<= lo cursor-col)
+                             (or (< cursor-col end) (and lastp (= cursor-col end))))
+                    (if (eq mode :insert)
+                        (canvas-fill-rect c (px cursor-col) (+ sy 2) 2 16 (theme-well-fg theme))
+                        ;; Normal and Visual modes: a block, with its character cut out of it.
+                        (progn
+                          (canvas-fill-rect c (px cursor-col) (+ sy 2) step 16 (theme-well-fg theme))
+                          (when (< cursor-col len)
+                            (canvas-draw-text c (string (char text cursor-col)) (px cursor-col) (+ sy 2)
+                                              (theme-well-base theme) :font :mono)))))))))
+    (call-next-method)
+    (paint-code-overlay view c theme x y)))
+
+(defun pointer-position (view x y)
+  "The buffer line and insertion column under a point in root coordinates."
+  (let ((rows (display-rows view)) (b (code-buffer view)) (cols (wrap-cols view)))
+    (ed:buffer-row-position b rows (floor (- y (ui-y view) 3) +row-height+)
+                            (+ (if cols 0 (ed:buffer-scroll-col b))
+                               (max 0 (round (- x (ui-x view) +gutter+) (advance))))
+                            cols t)))
+
+(defmethod ui-pointer-action ((view ui-code-view) (button (eql 272)))
+  (values :focus "Place cursor · drag to select · double-click a word · triple-click a line"))
 
 (defmethod ui-handle-pointer ((view ui-code-view) phase x y button mods)
-  (when (and (eq phase :press) (= button 272))
-    (let* ((b (code-buffer view))
-           (row (+ (ed:buffer-scroll-line b) (max 0 (floor (- y (ui-y view) 3) +row-height+))))
-           (line (min (1- (length (ed:buffer-lines b))) (doc-line view row))))
-      (setf (ed:buffer-cursor-line b) line
-            (ed:buffer-cursor-col b)
-            (min (length (aref (ed:buffer-lines b) line))
-                 (+ (ed:buffer-scroll-col b) (max 0 (round (- x (ui-x view) +gutter+) (advance))))))
-      (ui-invalidate view) t)))
+  (declare (ignore mods))
+  (case phase
+    (:press
+     (when (= button 272)
+       (multiple-value-bind (line col) (pointer-position view x y)
+         (ed:editor-pointer-press view line col))
+       (ui-invalidate view)
+       ;; Capture the pointer: the drag goes on outside the view.
+       (values t view)))
+    (:motion
+     (when (and (eq view generix.ui::*captured-target*) (ed:editor-dragging-p view))
+       (multiple-value-bind (line col) (pointer-position view x y)
+         (when (ed:editor-pointer-drag view line col) (reveal-cursor view)))
+       t))
+    ((:release :cancel)
+     (when (ed:editor-dragging-p view)
+       (ed:editor-pointer-release view)
+       t))))
 
 (defmethod ui-handle-scroll ((view ui-code-view) dx dy discrete)
-  (let* ((b (code-buffer view))
-         (old (ed:buffer-scroll-line b)) (col (ed:buffer-scroll-col b))
-         (max-row (max 0 (- (+ (length (ed:buffer-lines b)) (length (ui-children view)))
-                            (visible-rows view))))
-         (delta (if (zerop discrete) (round dy) (* 3 (generix.windows:normalize-scroll-steps dy discrete)))))
-    (setf (ed:buffer-scroll-line b) (min max-row (max 0 (+ old delta)))
-          (ed:buffer-scroll-col b) (max 0 (min (+ col (round dx))
-                                               (loop for s across (ed:buffer-lines b) maximize (length s)))))
-    (when (or (/= old (ed:buffer-scroll-line b)) (/= col (ed:buffer-scroll-col b)))
+  (let* ((b (code-buffer view)) (cols (wrap-cols view))
+         (col (ed:buffer-scroll-col b))
+         (delta (if (zerop discrete) (round dy) (* 3 (generix.windows:normalize-scroll-steps dy discrete))))
+         (moved (ed:buffer-scroll-by b delta (visible-rows view) cols)))
+    (unless cols
+      (setf (ed:buffer-scroll-col b) (max 0 (min (+ col (round dx))
+                                                 (loop for s across (ed:buffer-lines b) maximize (length s))))))
+    (when (or moved (/= col (ed:buffer-scroll-col b)))
       (ui-invalidate view :layout t) t)))
 
 (defun edited (view)
@@ -338,48 +436,88 @@
   (show-result view)
   (reveal-cursor view))
 (defmethod ui-repeatable-key-p ((view ui-code-view) ks mods)
-  (and (zerop (logand mods #x4c))
-       (or (<= 32 ks 126) (member ks '(#xff08 #xffff #xff51 #xff52 #xff53 #xff54)))))
+  (cond ((logtest mods #x40) nil)
+        ;; Word motion and the readline deletes repeat with Ctrl or Alt held.
+        ((logtest mods #x0c)
+         (or (member ks '(#xff51 #xff53 #xff08))
+             (and (logtest mods #x04) (member ks '(#x68 #x64 #x77)))
+             (and (logtest mods #x08) (member ks '(#x62 #x66 #x64)))))
+        (t (or (<= 32 ks 126) (member ks '(#xff08 #xffff #xff51 #xff52 #xff53 #xff54))))))
+
+(defmethod ed:editor-host-action ((view ui-code-view) action window engine)
+  (declare (ignore window engine))
+  (let ((app (code-app view)) (b (code-buffer view)))
+    (case action
+      (:save-buffer
+       (handler-case (let ((saved (save-document app b)))
+                       (when saved (status app (format nil "Saved ~A" saved))))
+         (error (c) (status app (princ-to-string c))))
+       t)
+      (:jump-to-definition
+       (if (and (notes-model app) (note-buffer-p app b)) (follow-note-link app) (visit-definition view))
+       t))))
+
+(defmethod ed:editor-ex-command ((view ui-code-view) command argument window engine)
+  (declare (ignore window engine))
+  (let ((app (code-app view)))
+    (cond ((member command '("w" "write") :test #'string=)
+           (ed:editor-host-action view :save-buffer nil nil))
+          ((and (member command '("e" "edit") :test #'string=) argument (plusp (length argument)))
+           (open-document app argument) t)
+          ((string= command "wrap") (setf (setting-value :editor-line-wrap) t)
+           (ui-invalidate view :layout t) t)
+          ((string= command "nowrap") (setf (setting-value :editor-line-wrap) nil)
+           (ui-invalidate view :layout t) t))))
+
+(defun visit-definition (view)
+  (let ((app (code-app view)))
+    (multiple-value-bind (path name) (ed:buffer-source-location (code-buffer view))
+      (if path
+          (let ((code (workbench-code app)))
+            (open-document app path)
+            (let* ((opened (code-buffer code)) (line (ed:buffer-definition-line opened name)))
+              (when line (setf (ed:buffer-cursor-line opened) (1- line) (ed:buffer-cursor-col opened) 0)))
+            (reveal-cursor code))
+          (status app "No source at cursor")))))
+
 (defmethod ui-handle-key ((view ui-code-view) kc ks mods state)
+  (declare (ignore kc))
   (when (= state 1)
     (let* ((app (code-app view)) (b (code-buffer view))
-           (motion (cdr (assoc ks '((#xff51 . :move-left) (#xff53 . :move-right)
-                                     (#xff52 . :move-up) (#xff54 . :move-down)
-                                     (#xff50 . :line-start) (#xff57 . :line-end)
-                                     (#xff55 . :page-up) (#xff56 . :page-down))))))
-      (cond ((and (logbitp 3 mods) (= ks #x2e) (notes-model app) (note-buffer-p app b))
-             (follow-note-link app))
-            ((and (logbitp 3 mods) (= ks #x2e))
-             (multiple-value-bind (path name) (ed:buffer-source-location b)
-               (if path
-                   (let ((code (workbench-code app)))
-                     (open-document app path)
-                     (let* ((opened (code-buffer code)) (line (ed:buffer-definition-line opened name)))
-                       (when line (setf (ed:buffer-cursor-line opened) (1- line) (ed:buffer-cursor-col opened) 0)))
-                     (reveal-cursor code))
-                   (status app "No source at cursor"))))
-            ((and (logbitp 2 mods) (= ks #xff0d))
+           (ctrl (logbitp 2 mods)) (alt (logbitp 3 mods))
+           (prompt (ed:editor-minibuffer-active-p view)))
+      (cond ((logtest mods #x40) nil)   ; Super belongs to the desktop
+            ;; The / and : prompt takes every key until Enter or Escape.
+            (prompt (ed:editor-handle-key view nil generix.ui::*input-engine* ks mods)
+                    (if (eq b (code-buffer view)) (reveal-cursor view) (ui-invalidate view :layout t))
+                    t)
+            ((and alt (= ks #x2e))
+             (if (and (notes-model app) (note-buffer-p app b)) (follow-note-link app) (visit-definition view))
+             t)
+            ((and ctrl (= ks #xff0d))
              ;; The Notes editor shares this view class and holds Markdown.
              (if (eq view (workbench-code app))
                  (workbench-evaluate app (if (logbitp 0 mods) :buffer :form))
-                 (status app "Notes are not evaluated")))
-            ((and (logbitp 2 mods) (= ks #x7a)) (ed:buffer-undo b) (edited view))
-            ((and (logbitp 2 mods) (= ks #x73))
+                 (status app "Notes are not evaluated"))
+             t)
+            ((and ctrl (member ks '(#x7a #x5a)))
+             (if (logbitp 0 mods) (ed:buffer-redo b) (ed:buffer-undo b))
+             (edited view) t)
+            ((and ctrl (= ks #x73))
              (handler-case (let ((saved (save-document app b :force (logbitp 0 mods))))
                              (when saved (status app (format nil "Saved ~A" saved))))
-               (error (c) (status app (princ-to-string c)))))
-            ((and (logbitp 2 mods) (= ks #x76))
-             (let* ((eng generix.ui::*input-engine*)
-                    (text (and eng (generix.hal:backend-clipboard-get (generix.tier1:engine-backend eng)))))
-               (when text (ed:buffer-insert-text b text) (edited view))))
-            ((not (zerop (logand mods #x4c))) (return-from ui-handle-key nil))
-            (motion (ed:buffer-move b motion :insert-p t) (reveal-cursor view))
-            ((= ks #xff0d) (ed:buffer-newline b) (edited view))
-            ((= ks #xff08) (ed:buffer-backspace b) (edited view))
-            ((= ks #xffff) (ed:buffer-delete-char b) (edited view))
-            ((<= 32 ks 126) (ed:buffer-insert-char b (code-char ks)) (edited view))
-            (t (return-from ui-handle-key nil)))
-      t)))
+               (error (c) (status app (princ-to-string c))))
+             t)
+            ;; Tab moves the keyboard focus, as everywhere in the Workbench.
+            ((member ks '(#xff09 #xfe20)) nil)
+            (t
+             (let ((revision (ed:buffer-revision b)))
+               (wrap-cols view)
+               (when (ed:editor-handle-key view nil generix.ui::*input-engine* ks mods)
+                 (cond ((not (eq b (code-buffer view))) (ui-invalidate view :layout t))
+                       ((/= revision (ed:buffer-revision b)) (edited view))
+                       (t (reveal-cursor view)))
+                 t)))))))
 
 (defun file-version (stat text)
   ;; Include the original text to catch same-size edits within one mtime tick.
@@ -442,7 +580,16 @@
     (workbench-evaluate "Ctrl+Shift+Enter" "Evaluate buffer")
     (ed:buffer-save "Ctrl+S" "Save the file, or sync a Switchyard note now")
     (ed:buffer-undo "Ctrl+Z" "Undo edit")
-    (ed:buffer-insert-text "Ctrl+V" "Paste clipboard text")
+    (ed:buffer-redo "Ctrl+Shift+Z" "Redo edit")
+    (ed:editor-copy "Ctrl+C" "Copy the selection, or the current line")
+    (ed:editor-cut "Ctrl+X" "Cut the selection")
+    (ed:buffer-insert-text "Ctrl+V" "Paste clipboard text, replacing the selection")
+    (ed:editor-pointer-press "Drag / double-click / triple-click" "Select text / a word / a line")
+    (ed:editor-handle-key "Esc, then i" "Evil Normal mode (v, y, d, p, u, / search, : commands) and back to Insert")
+    (ed:buffer-word-left "Ctrl+Left / Right, Alt+B / F" "Jump a word back / forward")
+    (ed:buffer-kill-word-rubout "Ctrl+W, Alt+Backspace / Alt+D" "Delete the word before / after the cursor")
+    (ed:buffer-kill-to-eol "Ctrl+K / Ctrl+U" "Delete to the end / start of the line")
+    (ed:buffer-move "Ctrl+A / Ctrl+E" "Start / end of the line")
     (submit-shell "Enter (REPL)" "Run a command or evaluate live Lisp")
     (open-document "Alt+." "Open definition or follow note link")
     (ui-focus "Tab / Shift+Tab" "Focus next / previous control")
@@ -1089,7 +1236,7 @@
                                     (button "REVERT" (lambda () (revert-card app)) :id :revert))
                              (control app 'paragraph :prompt)))
                      code
-                     (label "Ctrl+Enter  Eval form    /    Ctrl+Shift+Enter  Eval buffer    /    Ctrl+Z  Undo    /    Alt+.  Definition"))))
+                     (label "Ctrl+Enter  Eval form    /    Ctrl+Shift+Enter  Eval buffer    /    Ctrl+Z  Undo    /    Alt+.  Definition    /    Esc  Normal mode"))))
            (center (control app 'mode-deck :center :app app :min-w 240 :children
                      (list code-page
                            (control app 'ui-vstack :shell :padding 0 :weight 1)
@@ -1260,7 +1407,7 @@ A live reload calls this for a window that was laid out by an earlier version."
     (when (on-close app) (funcall (shiftf (on-close app) nil) win))
     (setf (window-source app) (constantly nil) (repaint-workspace app) nil)))
 
-(define-application lisp-workbench (:title "Genera Super-Workbench" :default-activity :dev)
+(define-application lisp-workbench (:title "Generix Super-Workbench" :default-activity :dev)
   "Edit Common Lisp, inspect live objects, and resume evaluations at a restart."
   (let* ((session (current-session)) (old (and session (generix.session:session-workbench-win session)))
          (app (and old (native-window-app old))))
