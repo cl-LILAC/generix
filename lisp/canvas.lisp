@@ -19,6 +19,9 @@
   (font sb-sys:system-area-pointer)
   (path sb-alien:c-string))
 
+(sb-alien:define-alien-routine ("generix_font_has_glyph" %ft-has-glyph) sb-alien:int
+  (font sb-sys:system-area-pointer) (codepoint (sb-alien:unsigned 32)))
+
 (sb-alien:define-alien-routine ("generix_font_measure_ascii" %ft-measure)
     sb-alien:int
   (font sb-sys:system-area-pointer)
@@ -46,6 +49,23 @@
   (rgba-u32 (sb-alien:unsigned 32))
   (text (sb-alien:c-string :external-format :utf-8))
   (x0 sb-alien:int) (y0 sb-alien:int) (x1 sb-alien:int) (y1 sb-alien:int))
+
+;; Inline the alien call so the pinned data pointer stays in a register.
+(declaim (inline %ft-draw-cells))
+(sb-alien:define-alien-routine ("generix_font_draw_cells" %ft-draw-cells) sb-alien:int
+  (font sb-sys:system-area-pointer) (buf sb-sys:system-area-pointer)
+  (w sb-alien:int) (h sb-alien:int) (x sb-alien:int) (y sb-alien:int)
+  (color (sb-alien:unsigned 32)) (text sb-sys:system-area-pointer)
+  (length sb-alien:size-t) (unit sb-alien:int)
+  (x0 sb-alien:int) (y0 sb-alien:int) (x1 sb-alien:int) (y1 sb-alien:int))
+
+(defvar *font-cells-available* :unknown)
+
+(defun %font-cells-available-p ()
+  (when (eq *font-cells-available* :unknown)
+    (setf *font-cells-available*
+          (not (null (sb-sys:find-foreign-symbol-address "generix_font_draw_cells")))))
+  *font-cells-available*)
 
 (defvar *font-lib-loaded* nil)
 (defvar *font-regular* nil)
@@ -144,11 +164,17 @@
                            "/usr/share/fonts/google-noto/NotoSansSymbols2-Regular.ttf"
                            "/usr/share/fonts/google-noto-sans-symbols-2-fonts/NotoSansSymbols2-Regular.ttf"
                            "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf")
+    ("Noto Sans Symbols" "/usr/share/fonts/google-noto-sans-symbols-fonts/NotoSansSymbols-Regular.ttf"
+                         "/usr/share/fonts/google-noto-sans-symbols-fonts/NotoSansSymbols[wght].ttf")
     ("Symbols Nerd Font Mono" "/usr/share/fonts/TTF/SymbolsNerdFontMono-Regular.ttf")
     ("Symbols Nerd Font" "/usr/share/fonts/TTF/SymbolsNerdFont-Regular.ttf")
     ("Noto Sans Mono" "/usr/share/fonts/noto/NotoSansMono-Regular.ttf"
                       "/usr/share/fonts/google-noto/NotoSansMono-Regular.ttf"
                       "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf")
+    ("JetBrains Mono" "/usr/share/fonts/jetbrains-mono-fonts/JetBrainsMono-Regular.ttf")
+    ("Cantarell" "/usr/share/fonts/abattis-cantarell-fonts/Cantarell-Regular.otf"
+                 "/usr/share/fonts/abattis-cantarell-fonts/Cantarell-VF.otf")
+    ("Liberation Sans" "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf")
     ;; Also covers Braille on minimal installations without Symbols2.
     ("DejaVu Sans" "/usr/share/fonts/TTF/DejaVuSans.ttf"
                    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf"
@@ -157,7 +183,8 @@
 (defun %installed-fallbacks ()
   (remove-duplicates
    (loop for (family . paths) in *fallback-fonts*
-         for path = (or (find-if #'probe-file paths) (%fc-match-font family family))
+         for path = (or (find-if #'probe-file paths :key #'uiop:parse-native-namestring)
+                        (%fc-match-font family family))
          when path collect (truename (uiop:parse-native-namestring path)))
    :test #'equal :from-end t))
 
@@ -596,7 +623,16 @@
     (if f
         (let ((text (%font-text text)))
           (multiple-value-bind (left top right bottom) (%clip-bounds canvas)
-            (cond ((and (zerop left) (zerop top) (= right (canvas-width canvas))
+            (cond ((%font-cells-available-p)
+                   (sb-kernel:with-array-data ((data (the string text)) (start) (end (length text))
+                                               :force-inline t)
+                     (let ((unit (if (typep data 'simple-base-string) 1 4)))
+                       (sb-sys:with-pinned-objects (data)
+                         (%ft-draw-cells f (canvas-sap canvas) (canvas-width canvas)
+                                         (canvas-height canvas) x y rgba
+                                         (sb-sys:sap+ (sb-sys:vector-sap data) (* start unit))
+                                         (- end start) unit left top right bottom)))))
+                  ((and (zerop left) (zerop top) (= right (canvas-width canvas))
                         (= bottom (canvas-height canvas)))
                    (%ft-draw-bgra f (canvas-sap canvas) right bottom x y rgba text))
                   ((%clipped-font-available-p)

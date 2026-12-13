@@ -22,6 +22,7 @@ struct hal_ctx {
     int              wake_fd;
     pthread_t        scanout_thread;
     _Atomic bool     running;
+    _Atomic bool     tap_enabled;
     bool             thread_started;
 
     pthread_mutex_t  producer_lock;
@@ -157,6 +158,7 @@ hal_ctx_t *hal_create(const hal_config_t *cfg) {
         return NULL;
     }
     memset(ctx, 0, sizeof(hal_ctx_t));
+    atomic_init(&ctx->tap_enabled, true);
 
     if (cfg) {
         ctx->cfg = *cfg;
@@ -381,6 +383,16 @@ void hal_set_emergency_chord(hal_ctx_t *ctx, uint32_t modifiers, uint32_t keycod
     ctx->emergency_mods = modifiers;
     ctx->emergency_keycode = keycode;
     pthread_mutex_unlock(&ctx->producer_lock);
+}
+
+int hal_get_touchpad_tap(hal_ctx_t *ctx) {
+    return ctx ? atomic_load(&ctx->tap_enabled) : -1;
+}
+
+int hal_set_touchpad_tap(hal_ctx_t *ctx, int enabled) {
+    if (!ctx) return -1;
+    atomic_store(&ctx->tap_enabled, enabled != 0);
+    return 0;
 }
 
 void hal_set_input_grab(hal_ctx_t *ctx, uint32_t grab_flags) {

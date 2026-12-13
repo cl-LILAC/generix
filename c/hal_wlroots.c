@@ -120,6 +120,7 @@ static int on_ctrl_readable(int fd, uint32_t mask, void *data) {
         return 0;
     }
 
+    if (atomic_exchange(&ctx->tap_update_pending, false)) hal_priv_update_touchpads(ctx);
     hal_priv_service_output_request(ctx);
 
     for (;;) {
@@ -457,6 +458,9 @@ hal_ctx_t *hal_create(const hal_config_t *cfg) {
         return NULL;
     }
     memset(ctx, 0, sizeof(hal_ctx_t));
+    atomic_init(&ctx->tap_enabled, true);
+    atomic_init(&ctx->tap_update_pending, false);
+    wl_list_init(&ctx->touchpads);
 
     if (cfg) {
         ctx->cfg = *cfg;
@@ -679,6 +683,22 @@ void hal_set_emergency_chord(hal_ctx_t *ctx, uint32_t modifiers, uint32_t keycod
     if (!ctx) return;
     atomic_store_explicit(&ctx->emergency_mods, modifiers, memory_order_relaxed);
     atomic_store_explicit(&ctx->emergency_keycode, keycode, memory_order_relaxed);
+}
+
+int hal_get_touchpad_tap(hal_ctx_t *ctx) {
+    return ctx ? atomic_load(&ctx->tap_enabled) : -1;
+}
+
+int hal_set_touchpad_tap(hal_ctx_t *ctx, int enabled) {
+    if (!ctx) return -1;
+    atomic_store(&ctx->tap_enabled, enabled != 0);
+    /* Coalesce policy changes without relying on spare control queue slots. */
+    atomic_store(&ctx->tap_update_pending, true);
+    uint64_t one = 1;
+    ssize_t n;
+    do { n = write(ctx->ctrl_fd, &one, sizeof(one)); } while (n < 0 && errno == EINTR);
+    if (n < 0 && errno != EAGAIN) return -1;
+    return 0;
 }
 
 void hal_set_input_grab(hal_ctx_t *ctx, uint32_t grab_flags) {

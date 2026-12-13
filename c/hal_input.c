@@ -11,6 +11,16 @@
 #include <xkbcommon/xkbcommon-keysyms.h>
 
 #include <wlr/backend.h>
+#include <wlr/config.h>
+#if WLR_HAS_LIBINPUT_BACKEND
+#include <wlr/backend/libinput.h>
+/* wlroots loads libinput with its backend. Keep headless embedders from
+ * acquiring a separate link-time dependency on its transitive library. */
+#pragma weak libinput_device_config_tap_get_finger_count
+#pragma weak libinput_device_config_tap_set_enabled
+#pragma weak libinput_device_config_tap_set_button_map
+#pragma weak libinput_device_config_tap_set_drag_enabled
+#endif
 #include <wlr/backend/session.h>
 #include <wlr/types/wlr_cursor.h>
 #include <wlr/types/wlr_cursor_shape_v1.h>
@@ -397,6 +407,26 @@ static void on_pinch_end(struct wl_listener *listener, void *data) {
     pad->pinch_fingers = 0;
 }
 
+#if WLR_HAS_LIBINPUT_BACKEND
+static void apply_tap_policy(struct libinput_device *device, bool enabled) {
+    libinput_device_config_tap_set_button_map(device, LIBINPUT_CONFIG_TAP_MAP_LRM);
+    libinput_device_config_tap_set_drag_enabled(device, LIBINPUT_CONFIG_DRAG_ENABLED);
+    libinput_device_config_tap_set_enabled(device, enabled ? LIBINPUT_CONFIG_TAP_ENABLED
+                                                           : LIBINPUT_CONFIG_TAP_DISABLED);
+}
+#endif
+
+void hal_priv_update_touchpads(hal_ctx_t *ctx) {
+#if WLR_HAS_LIBINPUT_BACKEND
+    bool enabled = atomic_load(&ctx->tap_enabled);
+    struct hal_touchpad *pad;
+    wl_list_for_each(pad, &ctx->touchpads, tap_link)
+        apply_tap_policy(pad->tap_device, enabled);
+#else
+    (void)ctx;
+#endif
+}
+
 static void on_touchpad_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct hal_touchpad *pad = wl_container_of(listener, pad, destroy);
@@ -413,6 +443,7 @@ static void on_touchpad_destroy(struct wl_listener *listener, void *data) {
     wl_list_remove(&pad->pinch_update.link);
     wl_list_remove(&pad->pinch_end.link);
     wl_list_remove(&pad->destroy.link);
+    if (pad->tap_device) wl_list_remove(&pad->tap_link);
     free(pad);
 }
 
@@ -420,6 +451,18 @@ static void listen_for_gestures(hal_ctx_t *ctx, struct wlr_pointer *pointer) {
     struct hal_touchpad *pad = calloc(1, sizeof(*pad));
     if (!pad) return;
     pad->ctx = ctx;
+#if WLR_HAS_LIBINPUT_BACKEND
+    if (wlr_input_device_is_libinput(&pointer->base)) {
+        struct libinput_device *li = wlr_libinput_get_device_handle(&pointer->base);
+        if (li && libinput_device_config_tap_get_finger_count &&
+            libinput_device_config_tap_set_enabled && libinput_device_config_tap_set_button_map &&
+            libinput_device_config_tap_set_drag_enabled && libinput_device_config_tap_get_finger_count(li) > 0) {
+            pad->tap_device = li;
+            wl_list_insert(&ctx->touchpads, &pad->tap_link);
+            apply_tap_policy(li, atomic_load(&ctx->tap_enabled));
+        }
+    }
+#endif
     pad->swipe_begin.notify = on_swipe_begin;
     wl_signal_add(&pointer->events.swipe_begin, &pad->swipe_begin);
     pad->swipe_update.notify = on_swipe_update;

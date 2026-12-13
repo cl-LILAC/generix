@@ -134,6 +134,8 @@ struct hal_keyboard {
  * so simultaneous gestures on different touchpads cannot overwrite it. */
 struct hal_touchpad {
     hal_ctx_t *ctx;
+    struct wl_list tap_link;
+    struct libinput_device *tap_device; /* borrowed until pointer destroy */
     uint32_t swipe_fingers, pinch_fingers;
     struct wl_listener swipe_begin, swipe_update, swipe_end;
     struct wl_listener pinch_begin, pinch_update, pinch_end;
@@ -149,6 +151,8 @@ struct output_request {
 };
 
 struct hal_ctx {
+    struct wl_list touchpads; /* Wayland thread only */
+    _Atomic bool tap_enabled, tap_update_pending;
     /* Synchronous display requests are serviced on the Wayland event loop. */
     struct output_request *output_request;
     bool outputs_online, changing_outputs;
@@ -315,6 +319,7 @@ void hal_priv_surface_command(hal_ctx_t *ctx, ctrl_msg_t msg);
 /* Seat, input devices and clipboard */
 void hal_priv_on_session_active(struct wl_listener *listener, void *data);
 void hal_priv_cancel_clip_reader(hal_ctx_t *ctx);
+void hal_priv_update_touchpads(hal_ctx_t *ctx);
 void hal_priv_init_seat(hal_ctx_t *ctx);
 void hal_priv_input_command(hal_ctx_t *ctx, ctrl_msg_t msg);
 

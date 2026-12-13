@@ -334,6 +334,10 @@ void         hal_set_emergency_chord(hal_ctx_t *ctx, uint32_t modifiers, uint32_
 #define HAL_GRAB_KEYBOARD 1u
 #define HAL_GRAB_POINTER  2u
 #define HAL_HIDE_POPUPS   4u
+/* Tap policy for current and future libinput touchpads. Nonzero enables.
+ * Setter returns 0 on acceptance, getter returns 0/1, errors return -1. */
+int          hal_set_touchpad_tap(hal_ctx_t *ctx, int enabled);
+int          hal_get_touchpad_tap(hal_ctx_t *ctx);
 void         hal_set_input_grab(hal_ctx_t *ctx, uint32_t grab_flags);
 
 /* Display socket name (e.g. "wayland-2"), XWayland DISPLAY (e.g. ":0"), and RGBA readback */

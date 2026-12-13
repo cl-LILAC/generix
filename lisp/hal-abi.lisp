@@ -83,6 +83,9 @@
 ;;; Formal Display Backend Protocol (Shared seam for wlroots & future kernel)
 ;;; ---------------------------------------------------------------------------
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(backend-set-touchpad-tap backend-get-touchpad-tap)))
+
 (define-protocol display-backend
   "Low-level display, input, and surface compositing interface.
 Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a future Lisp kernel."
@@ -118,6 +121,10 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
    "Capture the latest composited frame as (VALUES OCTETS WIDTH HEIGHT), or NIL on failure.")
   (:generic backend-set-emergency-chord (backend modifiers keycode)
    "Configure the Tier 0 hardware emergency reset key chord.")
+  (:generic backend-set-touchpad-tap (backend enabled)
+   "Set tap policy for attached and future touchpads. Accept T/NIL or 1/0.")
+  (:generic backend-get-touchpad-tap (backend)
+   "Return the requested tap policy as 1 (enabled) or 0 (disabled).")
   (:generic backend-set-input-grab (backend grab-flags)
    "Control whether Tier 0 forwards keyboard/pointer to Wayland clients or keeps them in Lisp.")
   (:generic backend-commit-count (backend)
@@ -272,6 +279,11 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
   (ctx sb-sys:system-area-pointer)
   (modifiers (sb-alien:unsigned 32))
   (keycode (sb-alien:unsigned 32)))
+
+(sb-alien:define-alien-routine ("hal_set_touchpad_tap" %hal-set-touchpad-tap) sb-alien:int
+  (ctx sb-sys:system-area-pointer) (enabled sb-alien:int))
+(sb-alien:define-alien-routine ("hal_get_touchpad_tap" %hal-get-touchpad-tap) sb-alien:int
+  (ctx sb-sys:system-area-pointer))
 
 (sb-alien:define-alien-routine ("hal_set_input_grab" %hal-set-input-grab)
     sb-alien:void
@@ -721,6 +733,20 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
 
 (defmethod backend-set-emergency-chord ((backend c-hal-backend) modifiers keycode)
   (%hal-set-emergency-chord (c-hal-backend-ctx backend) modifiers keycode))
+
+;; Backends without configurable touchpads report unsupported.
+(defmethod backend-set-touchpad-tap (backend enabled)
+  (declare (ignore backend enabled)) -1)
+
+(defmethod backend-get-touchpad-tap (backend)
+  (declare (ignore backend)) -1)
+
+(defmethod backend-set-touchpad-tap ((backend c-hal-backend) enabled)
+  (%hal-set-touchpad-tap (c-hal-backend-ctx backend)
+                         (ecase enabled ((t 1) 1) ((nil 0) 0))))
+
+(defmethod backend-get-touchpad-tap ((backend c-hal-backend))
+  (%hal-get-touchpad-tap (c-hal-backend-ctx backend)))
 
 (defmethod backend-set-input-grab ((backend c-hal-backend) grab-flags)
   (%hal-set-input-grab (c-hal-backend-ctx backend) grab-flags))
