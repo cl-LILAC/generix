@@ -629,8 +629,8 @@
   (let ((table (find-id :note-pages)) (filter (find-id :note-filter)) (code (buffer)))
     (check "Notes combines three local pages, two Switchyard notes and an artifact"
       (and (= 6 (length (ui-rows table))) (equal "Synced" (sync-label))))
-    (check "Both Switchyard notes were read ahead in the background, one request each"
-      (and (= 1 (sw-count :list)) (= 1 (sw-count :read "remote")) (= 1 (sw-count :read "plan"))))
+    (check "Listing Switchyard notes avoids eager per-note SSH read-ahead"
+      (and (= 1 (sw-count :list)) (= 0 (sw-count :read "remote")) (= 0 (sw-count :read "plan"))))
     (setf (ui-value filter) "pjts/rd")
     (check "Fuzzy path filter finds the nested project" (equal "Projects/nested/Road" (wb:page-id (caar (ui-rows table)))))
     (setf (ui-value filter) "fstp")
@@ -666,24 +666,24 @@
     (click (find-id :publish-note)) (wait-for-notes)
     (check "Copy to Switchyard publishes the local page as a new note and lists it"
       (and (equal "# A changed guide" (sw-content "note-3")) (= 7 (length (ui-rows table)))))
-    (let ((requests (length *sw-calls*)))
+    (click (note-row "Remote page")) (wait-for-notes)
+    (check "Clicking a Switchyard note fetches it on demand and populates the cache"
+      (and (equal "# Remote page" (ed:buffer-text (note-buffer))) (not (wb::notes-busy-p *app*))
+           (= 1 (sw-count :read "remote")) (not (showing-p :publish-note))
+           (search "Switchyard note" (ui-label-text (find-id :note-title)))))
+    (click (note-row "Plan")) (wait-for-notes)
+    (let ((requests (length *sw-calls*))
+          (plan (note-buffer)))
       (click (note-row "Remote page"))
-      (check "A Switchyard note opens from the cache on the click itself, with no request"
-        (and (equal "# Remote page" (ed:buffer-text (note-buffer))) (not (wb::notes-busy-p *app*))
-             (= requests (length *sw-calls*)) (not (showing-p :publish-note))
-             (search "Switchyard note" (ui-label-text (find-id :note-title)))))
       (click (note-row "Plan"))
-      (let ((plan (note-buffer)))
-        (click (note-row "Remote page"))
-        (click (note-row "Plan"))
-        (check "Switching between cached notes keeps their buffers and makes no request"
-          (and (eq plan (note-buffer)) (equal "# Plan" (ed:buffer-text plan))
-               (= requests (length *sw-calls*)) (not (wb::notes-busy-p *app*)))))
+      (check "Switching between cached notes keeps their buffers and makes no request"
+        (and (eq plan (note-buffer)) (equal "# Plan" (ed:buffer-text plan))
+             (= requests (length *sw-calls*)) (not (wb::notes-busy-p *app*))))
       (rail :code) (rail :notes)
       (check "Leaving Notes and coming back makes no request and returns to the open note"
         (and (= requests (length *sw-calls*)) (not (wb::notes-busy-p *app*))
              (equal "# Plan" (ed:buffer-text (note-buffer)))
-             (eq (note-view) (ui-focused-node (ui-app-root *app*))))))))
+             (eq (note-view) (ui-focused-node (ui-app-root *app*))))))
 
 (defun sync-tests ()
   (let ((first-publishes (sw-count :publish)))
@@ -1063,6 +1063,7 @@ Edited here, in the Workbench. Nothing was sent while I typed.
              (sb-posix:mkdtemp (namestring (merge-pathnames "workbench-f3-XXXXXX" (uiop:temporary-directory))))))
        (wb:*notes-dir* dir)
        (wb:*notes-outbox-dir* (merge-pathnames "outbox/" dir))
+       (wb::*notes-cache-dir* (merge-pathnames "cache/" dir))
        (wb:*notes-clock-fn* (lambda () *now*))
        (generix.switchyard-app::*next-poll* most-positive-fixnum)
        (wb:*switchyard-notes-provider* 'fake-switchyard))

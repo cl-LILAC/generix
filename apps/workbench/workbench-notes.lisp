@@ -21,6 +21,49 @@
                  (load-time-value (max 1 (floor internal-time-units-per-second 1000))))))
 (defvar *notes-clock-fn* 'notes-clock
   "Function of no arguments returning milliseconds on a monotonic clock. Called on the UI thread.")
+(defvar *notes-cache-dir* nil
+  "Optional override for the revision-keyed local Switchyard note disk cache.")
+
+(defun notes-cache-directory ()
+  (uiop:ensure-directory-pathname
+   (or *notes-cache-dir*
+       (merge-pathnames "generix/switchyard-notes/"
+                        (uiop:ensure-directory-pathname
+                         (or (uiop:getenvp "XDG_CACHE_HOME")
+                             (merge-pathnames ".cache/" (user-homedir-pathname))))))))
+
+(defun note-cache-path (id)
+  (when (and (stringp id) (plusp (length id)))
+    (let ((safe (map 'string (lambda (c) (if (or (alphanumericp c) (find c "-_")) c #\_)) id)))
+      (merge-pathnames (format nil "~A.sexp" safe) (notes-cache-directory)))))
+
+(defun read-cached-note (id expected-revision)
+  (let ((path (note-cache-path id)))
+    (when (and path expected-revision (probe-file path))
+      (ignore-errors
+        (let ((form (with-open-file (in path :external-format :utf-8)
+                      (with-standard-io-syntax
+                        (let ((*read-eval* nil)) (read in nil nil))))))
+          (when (and (listp form)
+                     (equal id (getf form :id))
+                     (equal expected-revision (getf form :revision))
+                     (stringp (getf form :content)))
+            (values (getf form :content) (getf form :revision))))))))
+
+(defun write-cached-note (id revision content)
+  (let ((path (note-cache-path id)))
+    (when (and path revision (stringp content))
+      (ignore-errors
+        (ensure-directories-exist path)
+        (uiop:with-temporary-file (:stream out :pathname tmp
+                                   :directory (uiop:pathname-directory-pathname path)
+                                   :direction :output :prefix ".note-cache-" :external-format :utf-8)
+          (with-standard-io-syntax
+            (write (list :version 1 :id id :revision revision :content content)
+                   :stream out :readably nil :escape t)
+            (terpri out))
+          (close out)
+          (uiop:rename-file-overwriting-target tmp path))))))
 
 (defstruct page kind id title path revision description)
 (defmethod present-object ((page page)) (values 'presentation-object (page-title page)))
@@ -534,13 +577,21 @@
           (remove-if (lambda (entry) (and (page-id (entry-page entry)) (null (entry-buffer entry))
                                           (not (member entry listed))))
                      (note-entries state)))
-    ;; Read ahead, so that opening any listed note later is instant.
+    ;; Hydrate from the revision-keyed local disk cache without issuing SSH round-trips.
+    ;; Fetch remotely only for notes already open in an unedited buffer whose revision changed;
+    ;; unopened notes are fetched on demand when clicked.
     (dolist (entry (reverse listed))
-      (let ((latest (page-revision (entry-page entry))))
-        (when (and (not (entry-dirty-p entry)) (not (entry-sending entry))
-                   (or (null (entry-content entry))
-                       (and latest (not (equal latest (entry-revision entry))))))
-          (fetch-entry app entry))))))
+      (let* ((page (entry-page entry))
+             (latest (page-revision page)))
+        (when (and (not (entry-dirty-p entry)) (not (entry-sending entry)))
+          (when (and latest (or (null (entry-content entry)) (not (equal latest (entry-revision entry)))))
+            (multiple-value-bind (cached-text cached-rev) (read-cached-note (page-id page) latest)
+              (when cached-text
+                (accept-note-content app entry cached-text cached-rev))))
+          (when (and (entry-buffer entry)
+                     (or (null (entry-content entry))
+                         (and latest (not (equal latest (entry-revision entry))))))
+            (fetch-entry app entry)))))))
 
 (defun accept-note-content (app entry text revision)
   (let ((buffer (entry-buffer entry)))
@@ -548,6 +599,7 @@
       (setf (entry-wanted-p entry) nil)
       (return-from accept-note-content nil))
     (setf (entry-content entry) text (entry-revision entry) revision)
+    (write-cached-note (page-id (entry-page entry)) revision text)
     (cond ((and buffer (string/= text (ed:buffer-text buffer)))
            ;; Switchyard has a newer copy of a note that is open and unedited.
            (ed:buffer-replace-text buffer text)
@@ -574,6 +626,7 @@
                  (entry-failures entry) 0 (entry-retry-ms entry) nil (entry-conflict-p entry) nil
                  (notes-offline-p state) nil
                  (page-title page) (page-title value) (ed:buffer-name buffer) (page-title value))
+           (write-cached-note (page-id page) (page-revision page) text)
            (if (= sent (ed:buffer-revision buffer))
                (setf (entry-first-dirty-ms entry) nil (entry-last-edit-ms entry) nil
                      (ed:buffer-modified-p buffer) nil)

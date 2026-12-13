@@ -117,16 +117,30 @@
         (and (choose job model row) (await-state job :aborted) (not (choose job model row)))))))
 
 (defun lifecycle-tests (target)
-  (dolist (reason '(:cancelled :closed :timed-out))
+  (dolist (reason '(:cancelled :closed))
     (let ((owner (ev:make-evaluator)))
       (unwind-protect
-           (let* ((job (ev:submit-evaluation owner "(error \"park\")" :target target
-                                             :timeout (if (eq reason :timed-out) 1.5 10)))
+           (let* ((job (ev:submit-evaluation owner "(error \"park\")" :target target :timeout 10))
                   (model (await-state job :stopped)) (row (row-for model :name "ABORT")))
              (case reason (:closed (ev:close-evaluator owner)) (:cancelled (ev:cancel-job job)))
              (check (format nil "~A ~A revokes a parked ticket" target reason)
                (and (null (getf (await-state job reason) :stop)) (not (choose job model row)))))
-        (ev:close-evaluator owner)))))
+        (ev:close-evaluator owner))))
+  (let ((owner (ev:make-evaluator)))
+    (unwind-protect
+         (let* ((job (ev:submit-evaluation owner "(error \"park\")" :target target :timeout 0.5))
+                (model (await-state job :stopped)) (row (row-for model :name "ABORT")))
+           (sleep 0.7)
+           (check (format nil "~A timeout stays paused while stopped in the debugger" target)
+             (and (eq :stopped (getf (ev:job-snapshot job) :state))
+                  (choose job model row) (await-state job :aborted))))
+      (ev:close-evaluator owner)))
+  (let ((owner (ev:make-evaluator)))
+    (unwind-protect
+         (let ((job (ev:submit-evaluation owner "(loop (sleep 0.05))" :target target :timeout 0.8)))
+           (check (format nil "~A running evaluation still times out" target)
+             (eq :timed-out (getf (await-state job :timed-out 8) :state))))
+      (ev:close-evaluator owner))))
 
 (defun ownership-tests (owner)
   (let* ((job (ev:submit-evaluation owner "(error \"park\")"))
