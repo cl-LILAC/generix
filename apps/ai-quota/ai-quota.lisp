@@ -1,92 +1,11 @@
 ;;;; Desktop views of the sanitized schema_version=1 collector snapshot.
-(defpackage #:generix.ai-quota
-  (:use #:cl #:generix.protocol #:generix.ui #:generix.canvas #:generix.theme)
-  (:local-nicknames (#:fp #:generix.front-panel))
-  (:export #:*ai-quota-state-dir* #:*stale-seconds* #:parse-json #:json-field
-           #:ai-quota-app #:ai-quota-provider #:ai-quota-bucket #:open-ai-quota
-           #:quota-providers #:provider-buckets #:quota-name #:quota-state
-           #:remaining-percent #:refresh-quota))
 (in-package #:generix.ai-quota)
 
-(declaim (ftype (function (integer) nil) invalid-json))
-(defun invalid-json (position) (error "Invalid JSON at character ~D" position))
-
 (defun parse-json (text)
-  "Read JSON without interning keys. Arrays are vectors, false is :FALSE, null is NIL."
-  (let ((pos 0) (end (length text)))
-    (labels ((peek () (and (< pos end) (char text pos)))
-             (take () (prog1 (or (peek) (invalid-json pos)) (incf pos)))
-             (accept (c) (when (eql c (peek)) (incf pos)))
-             (spaces () (loop while (member (peek) '(#\Space #\Tab #\Return #\Newline)) do (incf pos)))
-             (literal (word value)
-               (unless (and (<= (+ pos (length word)) end)
-                            (string= word text :start2 pos :end2 (+ pos (length word)))) (invalid-json pos))
-               (incf pos (length word)) value)
-             (hex4 () (loop with n = 0 repeat 4 do
-                        (let ((digit (digit-char-p (take) 16)))
-                          (unless digit (invalid-json pos)) (setf n (+ (* 16 n) digit))) finally (return n)))
-             (unicode ()
-               (let ((n (hex4)))
-                 (cond ((<= #xd800 n #xdbff)
-                        (unless (and (accept #\\) (accept #\u)) (invalid-json pos))
-                        (let ((low (hex4)))
-                          (unless (<= #xdc00 low #xdfff) (invalid-json pos))
-                          (code-char (+ #x10000 (* 1024 (- n #xd800)) (- low #xdc00)))))
-                       ((<= #xdc00 n #xdfff) (invalid-json pos)) (t (code-char n)))))
-             (quoted ()
-               (unless (accept #\") (invalid-json pos))
-               (with-output-to-string (out)
-                 (loop for c = (take) until (char= c #\") do
-                   (write-char (cond ((char= c #\\)
-                                      (case (take)
-                                        (#\" #\") (#\\ #\\) (#\/ #\/) (#\b #\Backspace)
-                                        (#\f #\Page) (#\n #\Newline) (#\r #\Return) (#\t #\Tab)
-                                        (#\u (unicode)) (otherwise (invalid-json pos))))
-                                     ((< (char-code c) 32) (invalid-json pos)) (t c)) out))))
-             (digits ()
-               (let ((start pos))
-                 (loop while (and (peek) (char<= #\0 (peek) #\9)) do (incf pos))
-                 (when (= start pos) (invalid-json pos))))
-             (number-token ()
-               (let ((start pos))
-                 (accept #\-)
-                 (unless (accept #\0) (digits))
-                 (when (accept #\.) (digits))
-                 (when (or (accept #\e) (accept #\E)) (or (accept #\+) (accept #\-)) (digits))
-                 (when (> (- pos start) 128) (invalid-json pos))
-                 (with-standard-io-syntax
-                   (let ((*read-eval* nil) (*read-default-float-format* 'double-float))
-                     (read-from-string text t nil :start start :end pos)))))
-             (value (depth)
-               (when (> depth 64) (invalid-json pos))
-               (spaces)
-               (case (peek)
-                 (#\{ (incf pos) (spaces)
-                      (let ((object (make-hash-table :test 'equal)))
-                        (unless (accept #\})
-                          (loop for key = (quoted) do (spaces) (unless (accept #\:) (invalid-json pos))
-                                (setf (gethash key object) (value (1+ depth)))
-                                (spaces) (when (accept #\}) (return))
-                                (unless (accept #\,) (invalid-json pos)) (spaces)))
-                        object))
-                 (#\[ (incf pos) (spaces)
-                      (if (accept #\]) #()
-                          (coerce (loop collect (value (1+ depth)) do (spaces)
-                                        until (accept #\]) do (unless (accept #\,) (invalid-json pos))) 'vector)))
-                 (#\" (quoted)) (#\t (literal "true" t)) (#\f (literal "false" :false))
-                 (#\n (literal "null" nil)) (otherwise (number-token)))))
-
-      (when (> end (* 8 1024 1024)) (error "JSON snapshot too large"))
-      (prog1 (value 0) (spaces) (unless (= pos end) (invalid-json pos))))))
+  (generix.json:parse-json text))
 
 (defun json-field (object key &optional default)
-  (if (hash-table-p object) (gethash key object default) default))
-
-(defun records (object key)
-  (let ((v (json-field object key)))
-    (unless (typep v 'simple-vector) (error "Expected JSON array in ~A" key))
-    (loop for record across v unless (hash-table-p record) do (error "Invalid ~A record" key))
-    v))
+  (generix.json:json-field object key default))
 
 (defvar *ai-quota-state-dir*
   (uiop:ensure-directory-pathname
@@ -144,13 +63,12 @@
 (defvar *blink-needed* nil)
 (defvar *blink-lit* nil)
 (defvar *next-blink* 0)
-(defvar *panel-pollers* nil)
 
 (defun validate-provider (p)
   (unless (stringp (json-field p "id")) (error "Provider has no ID"))
   (dolist (k '("quota_captured_at" "captured_at"))
     (let ((v (json-field p k))) (unless (or (null v) (realp v)) (error "Invalid ~A" k))))
-  (loop for b across (records p "items") do
+  (loop for b across (generix.json:json-records p "items") do
     (unless (and (stringp (json-field b "key")) (stringp (json-field b "label"))
                  (or (null (json-field b "display_value")) (stringp (json-field b "display_value")))
                  (member (json-field b "kind") '("percent" "credits") :test #'equal))
@@ -160,7 +78,7 @@
 
 (defun install-snapshot (snapshot)
   (unless (eql 1 (json-field snapshot "schema_version")) (error "Unsupported quota schema"))
-  (let ((entries (records snapshot "providers")))
+  (let ((entries (generix.json:json-records snapshot "providers")))
     (map nil #'validate-provider entries)
     (dolist (p *providers*)
       (let ((data (find (quota-id p) entries :test #'equal :key (lambda (e) (json-field e "id")))))
@@ -169,7 +87,7 @@
                                    (remove nil (list (json-field data "model") (json-field data "plan")
                                                      (json-field data "source_host"))))
               (provider-buckets p)
-              (loop for record across (if data (records data "items") #())
+              (loop for record across (if data (generix.json:json-records data "items") #())
                     for id = (json-field record "key")
                     for bucket = (or (gethash id (bucket-cache p))
                                      (setf (gethash id (bucket-cache p))
@@ -288,12 +206,6 @@
     (dolist (app *quota-windows*) (ui-invalidate (ui-app-root app)))))
 (pushnew 'poll-quota *panel-pollers*)
 
-;; The compositor asks this retained panel whether it needs painting even when
-;; no window is dirty. Pollers run on its own thread, before the dirty bit is read.
-(defmethod fp:front-panel-dirty-p :before ((fp fp:front-panel-state))
-  (let ((ticks (get-internal-real-time)))
-    (dolist (poll *panel-pollers*) (funcall poll fp ticks))))
-
 (defmethod initialize-instance :after ((app ai-quota-app) &key)
   (ui-attach (ui-app-root app) (make-instance 'ui-scroll-view :children (list (body app))))
   (push app *quota-windows*)
@@ -303,26 +215,14 @@
 
 (define-application ai-quota (:title "AI Quota" :default-activity :dev)
   "Inspect local quota windows and credit balances." (make-instance 'ai-quota-app))
-(defun open-tool (application)
-  (let ((s generix.session:*active-session*))
-    (when s
-      (let ((win (generix.windows:launch-application application (generix.session:session-engine s))))
-        (push win (generix.session:session-native-windows s))
-        (invoke-command 'focus-window (generix.windows:window-entry win))
-        win))))
 (define-command open-ai-quota ((object presentation-object)) ()
-  "Open the quota monitor." (declare (ignore object)) (open-tool 'ai-quota))
-
-(defun panel-text (canvas text x y color)
-  ;; The built-in bitmap face avoids foreign string marshalling per repaint.
-  (loop for c across text for cx from x by 8 do
-    (generix.canvas::%draw-char-bitmap canvas c cx y 1 color)))
+  "Open the quota monitor." (declare (ignore object)) (generix.session:open-session-tool 'ai-quota))
 
 (fp:define-panel-instrument :ai-quota :after :side2-agents :width 105
   :documentation "Claude, Codex and Antigravity remaining quota. Open the snapshot."
   :render-fn (lambda (inst c x y w h engine fp th)
                (declare (ignore inst h engine fp))
                (loop for p in *providers* for top from (+ y 3) by 17 do
-                 (panel-text c (quota-name p) (+ x 3) (+ top 3) (bevel-ramp-fg (theme-chrome-ramp th)))
+                 (generix.session:draw-panel-text c (quota-name p) (+ x 3) (+ top 3) (bevel-ramp-fg (theme-chrome-ramp th)))
                  (paint-meter c p (+ x 54) (+ top 3) (- w 57) 8 th)))
   :click-fn (lambda (inst engine fp) (declare (ignore inst engine fp)) (open-ai-quota nil)))

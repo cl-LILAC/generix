@@ -1,0 +1,107 @@
+(in-package #:generix.async)
+
+(defun make-async-channel ()
+  "Return a fresh mailbox. A channel is a symbol whose global value is its pending list."
+  (let ((channel (make-symbol "ASYNC-CHANNEL")))
+    (setf (symbol-value channel) nil)
+    channel))
+
+(defun channel-post (channel value)
+  "Publish VALUE to CHANNEL. Values, including NIL, arrive in FIFO order."
+  (sb-vm:without-arena
+    (sb-ext:atomic-push value (symbol-value channel)))
+  value)
+
+(defun channel-drain (channel)
+  "Detach pending messages in FIFO order. An empty drain allocates nothing."
+  (loop for head = (symbol-value channel)
+        while head
+        when (eq head (sb-ext:compare-and-swap (symbol-value channel) head nil))
+          return (nreverse head)))
+
+(defun submit-async-job (function &key (name "Generix async job") channel timeout)
+  "Start FUNCTION on a worker and return its thread. An optional CHANNEL receives
+(:OK . multiple-values) or (:ERROR condition). TIMEOUT is in seconds."
+  (sb-thread:make-thread
+   (lambda ()
+     (let ((reply (handler-case
+                      (cons :ok (multiple-value-list
+                                 (if timeout (sb-ext:with-timeout timeout (funcall function))
+                                     (funcall function))))
+                    (serious-condition (condition) (list :error condition)))))
+       (when channel (channel-post channel reply))
+       reply))
+   :name name))
+
+(defstruct (capture (:constructor make-capture (stream limit)))
+  stream limit
+  (bytes (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+  eof truncated)
+
+(defun read-command-pipe (capture scratch)
+  "Drain one ready chunk, discarding excess bytes while the child is writing."
+  (unless (capture-eof capture)
+    (let ((fd (sb-sys:fd-stream-fd (capture-stream capture))))
+      (when (sb-unix:unix-simple-poll fd :input 0)
+        (multiple-value-bind (count errno)
+            (sb-sys:with-pinned-objects (scratch)
+              (sb-unix:unix-read fd (sb-sys:vector-sap scratch) (length scratch)))
+          (cond ((null count)
+                 (unless (= errno sb-unix:eintr) (error "Cannot read subprocess pipe (errno ~D)" errno)))
+                ((zerop count) (setf (capture-eof capture) t) nil)
+                (t
+                 (let* ((bytes (capture-bytes capture)) (start (length bytes))
+                        (limit (capture-limit capture)) (end (min limit (+ start count))))
+                   (when (> (+ start count) limit) (setf (capture-truncated capture) t))
+                   (when (> end (array-total-size bytes))
+                     (adjust-array bytes (min limit (max end (* 2 (array-total-size bytes))))))
+                   (setf (fill-pointer bytes) end)
+                   (replace bytes scratch :start1 start :end1 end)
+                   t))))))))
+
+(defun captured-text (capture)
+  (sb-ext:octets-to-string (capture-bytes capture)
+                           :external-format '(:utf-8 :replacement #\Replacement_Character)))
+
+(defun run-bounded-command (argv &key (timeout 30) (kill-after 1) input directory
+                                      (output-limit (* 32 1024 1024)) (error-limit 65536)
+                                      (ignore-error-status t))
+  "Run literal ARGV with optional UTF-8 stdin text. Return stdout, stderr, exit
+code and two truncation flags. Limits count bytes per pipe. GNU timeout sends
+TERM after TIMEOUT seconds and KILL after KILL-AFTER more seconds."
+  (check-type argv (cons string))
+  (check-type timeout (integer 1))
+  (check-type kill-after (integer 1))
+  (check-type output-limit (integer 0))
+  (check-type error-limit (integer 0))
+  (let ((command (list* "timeout" "-k" (format nil "~D" kill-after) (format nil "~D" timeout) argv)))
+    (with-input-from-string (stdin (or input ""))
+      (let ((process (sb-ext:run-program (car command) (cdr command) :search t :wait nil
+                                         :directory directory :input stdin :output :stream
+                                         :error :stream :external-format :utf-8)))
+        (unwind-protect
+             (let ((out (make-capture (sb-ext:process-output process) output-limit))
+                   (err (make-capture (sb-ext:process-error process) error-limit))
+                   (scratch (make-array 16384 :element-type '(unsigned-byte 8)))
+                   (deadline (+ (get-internal-real-time)
+                                (* (+ timeout kill-after 1) internal-time-units-per-second))))
+               ;; Alternate pipes even when a child continuously fills one of them.
+               (loop for alive = (sb-ext:process-alive-p process)
+                     for stdout = (read-command-pipe out scratch)
+                     for stderr = (read-command-pipe err scratch)
+                     until (not (or alive stdout stderr))
+                     when (>= (get-internal-real-time) deadline) do (return)
+                     unless (or stdout stderr) do (sleep 0.005))
+               (let ((code (case (sb-ext:process-status process)
+                             (:exited (sb-ext:process-exit-code process))
+                             (:signaled (+ 128 (sb-ext:process-exit-code process)))
+                             (t 124))))
+                 (unless (or (zerop code) ignore-error-status)
+                   (error 'uiop:subprocess-error :command command :code code :process process))
+                 (values (captured-text out) (captured-text err) code
+                         (capture-truncated out) (capture-truncated err))))
+          (when (sb-ext:process-alive-p process)
+            (sb-ext:process-kill process 9 :process-group)
+            (sb-ext:process-kill process 9)
+            (sb-ext:process-wait process))
+          (sb-ext:process-close process))))))

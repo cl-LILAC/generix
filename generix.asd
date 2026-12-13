@@ -8,6 +8,8 @@
     :serial t
     :components
     ((:file "package")
+     (:file "json")
+     (:file "async-jobs")
      (:file "protocol")
      (:file "isolation")
      (:file "hal-abi")
@@ -53,7 +55,10 @@
     :pathname "lisp"
     :serial t
     :components
-    ((:file "session")))))
+    ((:file "session")
+     (:file "session-chrome")
+     (:file "session-input")
+     (:file "session-workspace")))))
 
 (asdf:defsystem "generix/file-browser"
   :description "Genera-style typed filesystem and object browser"
@@ -103,7 +108,7 @@
 (asdf:defsystem "generix/displays"
   :description "EDID-fingerprinted display profiles, KEEP/REVERT timer, and Display Arranger"
   :version "0.1.0"
-  :depends-on ("generix/core" "generix/ai-quota")
+  :depends-on ("generix/core")
   :components
   ((:module "apps/displays"
     :serial t
