@@ -21,6 +21,7 @@
      (:file "worker")
      (:file "canvas")
      (:file "icons")
+     (:file "image-codec")
      (:file "theme")
      (:file "desktop-menu")
      (:file "overlay")
@@ -148,6 +149,17 @@
                  (:file "agentic")
                  (:file "mcp-server")))))
 
+(asdf:defsystem "generix/image-studio"
+  :description "Native Image Viewer & Pixel Loupe and Compositor Screenshot & Capture Studio"
+  :version "0.1.0"
+  :depends-on ("generix/core" "generix/file-browser" "generix/agentic")
+  :components
+  ((:module "apps/image-studio"
+    :serial t
+    :components ((:file "presentations")
+                 (:file "image-viewer")
+                 (:file "screenshot-studio")))))
+
 (asdf:defsystem "generix"
   :description "Symbolics-inspired dynamic Common Lisp desktop environment"
   :version "0.1.0"
@@ -159,4 +171,5 @@
                "generix/nyxt-bridge"
                "generix/displays"
                "generix/agentic"
-               "generix/gbc-studio"))
+               "generix/gbc-studio"
+               "generix/image-studio"))

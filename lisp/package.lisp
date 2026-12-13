@@ -691,6 +691,13 @@
            #:table-headers #:table-column-weights #:table-sort-keys #:table-sort-key
            #:table-sort-ascending #:table-on-sort #:tree-expanded #:table-move-selection
            #:label-font #:label-color-role #:theme-role-color
+           #:ui-image-viewport #:viewport-image #:viewport-fit-p #:viewport-zoom
+           #:viewport-pan-x #:viewport-pan-y #:viewport-grid-p #:viewport-loupe-p
+           #:viewport-mode #:viewport-crop-rect #:viewport-annotations
+           #:viewport-annotation-color #:viewport-on-hover #:viewport-on-pick
+           #:viewport-on-change #:viewport-hover-pixel #:viewport-effective-zoom
+           #:viewport-zoom-step #:viewport-fit #:viewport-actual-size
+           #:viewport-clear-crop #:viewport-undo-annotation
            #:ui-value #:ui-action #:ui-selected-index #:ui-sash-position
            #:ui-scroll-x #:ui-scroll-y #:ui-rows #:ui-samples #:ui-draw-x #:ui-draw-y))
 
