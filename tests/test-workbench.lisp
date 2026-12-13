@@ -683,7 +683,7 @@
       (check "Leaving Notes and coming back makes no request and returns to the open note"
         (and (= requests (length *sw-calls*)) (not (wb::notes-busy-p *app*))
              (equal "# Plan" (ed:buffer-text (note-buffer)))
-             (eq (note-view) (ui-focused-node (ui-app-root *app*))))))
+             (eq (note-view) (ui-focused-node (ui-app-root *app*))))))))
 
 (defun sync-tests ()
   (let ((first-publishes (sw-count :publish)))
