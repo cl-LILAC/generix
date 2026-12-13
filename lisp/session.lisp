@@ -103,6 +103,10 @@
    (swipe-y :initform 0f0 :accessor swipe-y)
    (quit-confirmation :initform nil :accessor quit-confirmation-p)
    (saved-hud-rect :initform nil :accessor saved-hud-rect)
+   (desktop-menu :initform (generix.desktop-menu:make-desktop-menu-state) :reader session-desktop-menu)
+   (menu-canvas :initform nil :accessor session-menu-canvas)
+   (menu-texture :initform +hal-handle-null+ :accessor session-menu-texture)
+   (next-widget-poll :initform (+ (get-internal-real-time) internal-time-units-per-second) :accessor next-widget-poll)
    (menu-target :initform nil :accessor menu-target)
    (menu-activities :initform nil :accessor menu-activities-p)
    (menu-offset :initform 0 :accessor menu-offset)
@@ -250,13 +254,14 @@
     (values pct muted)))
 
 (define-command lock-session ((ignored presentation-object))
-    (:keybinding "Super-Shift-l")
+    (:keybinding "Super-Ctrl-l")
   "Engage the Motif workstation session lock screen (hides all windows & grabs input)."
   (declare (ignore ignored))
   (when *active-session*
     (let ((eng (session-engine *active-session*)))
       (%disarm-key-repeat *active-session*)
       (when (quit-confirmation-p *active-session*) (dismiss-quit-confirmation *active-session*))
+      (close-desktop-menu *active-session*)
       (when (menu-target *active-session*) (close-window-menu *active-session*))
       (when (hud-probe-mode-p (session-hud *active-session*)) (set-inspection-mode *active-session* nil))
       (setf (inspect-press *active-session*) nil)
@@ -339,31 +344,57 @@
 
 (define-command switch-layout-mode ((mode presentation-object))
     (:keybinding "Super-Tab")
-  "Hot-swap the Tier 1 layout hook live (:TILED, :MASTER-STACK, :TABBED, :MONOCLE, or :FLOATING)."
+  "Select a layout or cycle BSP, tabbed and floating."
   (when *active-session*
     (let* ((eng (session-engine *active-session*))
            (hud (session-hud *active-session*))
-           (cur (engine-layout-mode eng))
+           (cur (normalize-layout-mode (engine-layout-mode eng)))
            (activity (engine-find-activity eng (engine-active-activity eng)))
-           (toggle (case mode (:toggle-monocle :monocle) (:toggle-tabbed :tabbed)
+           (toggle (case mode ((:toggle-monocle :toggle-tabbed) :tabbed)
                               (:toggle-floating-layout :floating)))
-           (next (cond
-                   ((typep mode 'generix.tier1::activity-layout-mode) mode)
-                   (toggle (if (eq cur toggle) (generix.tier1::activity-previous-layout activity)
-                               (progn (setf (generix.tier1::activity-previous-layout activity) cur)
-                                      toggle)))
-                   ((eq cur :tiled) :master-stack)
-                   ((eq cur :master-stack) :tabbed)
-                   ((eq cur :tabbed) :monocle)
-                   ((eq cur :monocle) :floating)
-                   ((eq cur :floating) :bsp)
-                   (t :tiled))))
+           (next (cond (toggle
+                        (if (eq cur toggle)
+                            (normalize-layout-mode (generix.tier1::activity-previous-layout activity))
+                            (progn (setf (generix.tier1::activity-previous-layout activity) cur) toggle)))
+                       ((member mode '(nil :cycle))
+                        (ecase cur (:bsp :tabbed) (:tabbed :floating) (:floating :bsp)))
+                       (t (normalize-layout-mode mode)))))
       (engine-set-layout-mode eng next)
       (when hud
         (setf (hud-last-action hud) (format nil "> (SWITCH-LAYOUT-MODE ~S)" next)
               (hud-dirty-p hud) t))
       (%mark-all-native-dirty *active-session*)
       next)))
+
+(define-command cycle-layout-mode ((object presentation-object)) ()
+  "Cycle BSP, tabbed and floating layouts in the current Activity."
+  (declare (ignore object)) (switch-layout-mode :cycle))
+
+(define-command bsp-rotate-window ((delta presentation-object)) (:keybinding "Super+Shift+Tab")
+  "Rotate the focused tile through the output's BSP leaves by DELTA (default one)."
+  (when *active-session* (engine-bsp-rotate-position (session-engine *active-session*) (or delta 1))))
+
+(define-command bsp-move-to-corner ((corner presentation-object)) ()
+  "Exchange the focused tile with :TOP-LEFT, :TOP-RIGHT, :BOTTOM-LEFT or :BOTTOM-RIGHT."
+  (when (and *active-session* corner) (engine-bsp-move-to-corner (session-engine *active-session*) corner)))
+
+(define-command bsp-swap-windows ((first desktop-window) (second desktop-window)) ()
+  "Exchange two tiles on one output. Accept window presentations or surface IDs."
+  (when (and *active-session* first second)
+    (flet ((id (w) (if (typep w 'surface-entry) (surface-entry-id w) w)))
+      (engine-bsp-swap-windows (session-engine *active-session*) (id first) (id second)))))
+
+(defun report-brightness (level)
+  (notify-user (if level (format nil "Brightness ~D%" level) "Backlight unavailable"))
+  level)
+
+(define-command brightness-up ((object presentation-object)) (:keybinding "XF86MonBrightnessUp")
+  "Raise display brightness by five percentage points."
+  (declare (ignore object)) (report-brightness (generix.brightness:brightness-up)))
+
+(define-command brightness-down ((object presentation-object)) (:keybinding "XF86MonBrightnessDown")
+  "Lower display brightness by five percentage points."
+  (declare (ignore object)) (report-brightness (generix.brightness:brightness-down)))
 
 (defun list-activities (&key (session *active-session*))
   "Return this session's descriptors in Front Panel order."
@@ -475,6 +506,7 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
     (let ((eng (session-engine *active-session*)))
       (setf activity (shortcut-activity eng activity))
       (unless activity (return-from switch-activity nil))
+      (close-desktop-menu *active-session*)
       (engine-set-activity eng activity)
       (when (fboundp 'generix.workbench:sync-super-workbench-activity)
         (generix.workbench:sync-super-workbench-activity activity))
@@ -811,7 +843,7 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
       sw)))
 
 (define-command open-palette ((obj presentation-object))
-    (:keybinding "Super-p / Alt-x")
+    (:keybinding nil)
   "Toggle the centered floating fuzzy Command, File, Window, Buffer, and Discovery Palette."
   (declare (ignore obj))
   (when (and *active-session* (eq (session-workspace-mode *active-session*) :workspace))
@@ -819,6 +851,8 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
            (eng (session-engine session))
            (pw (session-palette-win session))
            (lw (session-launcher-win session)))
+      (let ((meta (meta-run-window)))
+        (when meta (invoke-command 'close-window (window-entry meta))))
       ;; Close Run Launcher if open so modals never stack on each other
       (when (native-window-live-p lw)
         (invoke-command 'close-window (window-entry lw)))
@@ -853,7 +887,7 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
       pw)))
 
 (define-command open-launcher ((obj presentation-object))
-    (:keybinding "Super-Space / Super-r")
+    (:keybinding nil)
   "Open or dismiss the Run Launcher for native apps, workspace commands and installed programs."
   (declare (ignore obj))
   (when (and *active-session* (eq (session-workspace-mode *active-session*) :workspace))
@@ -861,6 +895,8 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
            (eng (session-engine session))
            (lw (session-launcher-win session))
            (pw (session-palette-win session)))
+      (let ((meta (meta-run-window)))
+        (when meta (invoke-command 'close-window (window-entry meta))))
       ;; Close Command Palette if open so modals never stack on each other
       (when (native-window-live-p pw)
         (invoke-command 'close-window (window-entry pw)))
@@ -974,6 +1010,7 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
              (%disarm-key-repeat s)
              (cancel-ui-capture s)
              (%end-window-drag s)
+             (close-desktop-menu s)
              (when (menu-target s) (close-window-menu s))
              (when (switcher-ids s) (finish-switcher s nil))
              (when (eq (session-workspace-mode s) :hud)
@@ -1135,8 +1172,8 @@ presentation pills into scrollback."
     (#x41 #x2F   toggle-inspection-mode nil)
     (#x41 #xFF0D promote-master nil)
     (#x41 #x20   toggle-floating nil)
-    (#x40 #x20   open-launcher nil)
-    (#x40 #x72   open-launcher nil)
+    (#x40 #x20   open-meta-run nil)
+    (#x40 #x72   open-meta-run "!")
     (#x41 #x72   reload-generix nil)
     (#x41 #x52   reload-generix nil)
     (#x40 #x6C   open-listener nil)
@@ -1153,6 +1190,14 @@ presentation pills into scrollback."
     (#x40 #xFF53 snap-window :right)
     (#x40 #xFF52 snap-window :maximize)
     (#x40 #xFF54 snap-window :center)
+    (#x41 #xFF09 bsp-rotate-window nil)
+    (#x41 #xFE20 bsp-rotate-window nil)
+    (#x00 #x1008ff02 brightness-up nil)
+    (#x00 #x1008ff03 brightness-down nil)
+    (#x41 #x68 move-window-left nil)
+    (#x41 #x6a move-window-down nil)
+    (#x41 #x6b move-window-up nil)
+    (#x41 #x6c move-window-right nil)
     (#x41 #xFF52 move-window-up nil)
     (#x41 #xFF54 move-window-down nil)
     (#x41 #xFF51 move-window-left nil)
@@ -1164,8 +1209,8 @@ presentation pills into scrollback."
     (#x40 #x6E   snap-window :bottom-left)
     (#x40 #x2E   snap-window :bottom-right)
     (#x40 #x66   toggle-fullscreen nil)
-    (#x41 #x6C   lock-session nil)
-    (#x41 #x4C   lock-session nil)
+    (#x44 #x6C   lock-session nil)
+    (#x44 #x4C   lock-session nil)
     (#x40 #x71   close-window nil)
     (#x00 #x1008FF13 volume-up nil)
     (#x00 #x1008FF11 volume-down nil)
@@ -1188,9 +1233,9 @@ presentation pills into scrollback."
     (#x40 #x65   open-workbench nil)
     (#x40 #x61   open-side2-mission-control nil)
     (#x40 #x74   open-shell nil)
-    (#x40 #x70   open-palette nil)
+    (#x40 #x70   open-meta-run nil)
     (#x40 #x2C   open-settings nil)
-    (#x08 #x78   open-palette nil)))
+    (#x08 #x78   open-meta-run nil)))
 
 (define-command toggle-front-panel-reveal ((object presentation-object)) ()
   "Toggle the bottom panel's manual reveal or hide override."
@@ -1319,6 +1364,11 @@ presentation pills into scrollback."
   (invalidate-ui-layouts session)
   (%mark-all-native-dirty session))
 
+(define-setting :touchpad-tap-to-click boolean t "Enable tap-to-click on supported touchpads.")
+
+(define-session-setting-handler :touchpad-tap-to-click (session enabled)
+  (backend-set-touchpad-tap (session-backend session) (if enabled 1 0)))
+
 (define-session-setting-handler :xkb-options (session new-val)
   (when (session-backend session)
     (backend-set-xkb-options (session-backend session) (or new-val ""))))
@@ -1359,6 +1409,7 @@ presentation pills into scrollback."
           (lambda (kind a b c d &optional (e 0))
             (%handle-session-input session kind a b c d e)))
     (backend-set-emergency-chord backend #x05 111)
+    (backend-set-touchpad-tap backend (if (setting-value :touchpad-tap-to-click) 1 0))
     (backend-start backend)
     (let ((xkb-opt (setting-value :xkb-options)))
       (when (and (stringp xkb-opt) (> (length xkb-opt) 0))
@@ -1389,7 +1440,7 @@ presentation pills into scrollback."
 (defun make-workspace-session (&key (library "build/libhal_wlroots.so")
                                     (nested-p t) (headless-p nil)
                                     (width 1280) (height 720) (refresh-hz 60)
-                                    (initial-layout :master-stack)
+                                    (initial-layout :bsp)
                                     (launch-listener-p t)
                                     (launch-inspector-p t)
                                     (launch-docs-p nil))
@@ -1422,6 +1473,7 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
                    (lambda (kind a b c d &optional (e 0))
                      (%handle-session-input session kind a b c d e)))
              (backend-set-emergency-chord backend #x05 111)
+             (backend-set-touchpad-tap backend (if (setting-value :touchpad-tap-to-click) 1 0))
              (backend-start backend)
              ;; Wire async-safe C hal_wake into Side2 so terminal frames & events wake hal_wait_events with 0 ms latency.
              (when (typep backend 'c-hal-backend)
@@ -1435,6 +1487,7 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
                  (backend-set-xkb-options backend xkb-opt)))
              (setf (session-display-name session) (backend-display-name backend)
                    (session-front-panel session) (make-front-panel-state :display-name (session-display-name session)))
+             (attach-session-bars session)
              (backend-wait-events backend 500)
              (engine-tick engine)
              ;; On bare DRM/KMS, allow brief output discovery retries before giving up cleanly.
@@ -1484,6 +1537,8 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
     (ignore-errors (generix.side2:side2-disconnect-all))
     (when (eq session *active-session*) (setf *inspection-mode-p* nil))
     (cancel-ui-capture session)
+    (free-desktop-menu-canvas session)
+    (detach-session-bars session)
     (setf (session-running-p session) nil)
     ;; Wake any REPL thread blocked on the main-loop eval mailbox
     (sb-thread:with-mutex ((%session-eval-lock session))
@@ -1643,7 +1698,7 @@ error inside rendering/input NEVER kills the compositor, Wayland clients, or :40
   "Launch generix nested inside an existing Wayland desktop (clean daily-driver workspace)."
   (let ((session (make-workspace-session :nested-p t :headless-p nil
                                          :width width :height height
-                                         :initial-layout :master-stack
+                                         :initial-layout :bsp
                                          :launch-listener-p nil
                                          :launch-inspector-p nil)))
     (unwind-protect
@@ -1684,7 +1739,7 @@ error inside rendering/input NEVER kills the compositor, Wayland clients, or :40
 Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for safety."
   (let ((session (make-workspace-session :nested-p nil :headless-p nil
                                          :width 0 :height 0
-                                         :initial-layout :master-stack
+                                         :initial-layout :bsp
                                          :launch-listener-p nil
                                          :launch-inspector-p nil)))
     (unwind-protect

@@ -264,8 +264,8 @@ open(sys.argv[2], 'wb').write(png)"
            ;; Test Super+m Monocle toggle!
            (send-super session #x6D) ;; Super+m -> :MONOCLE
            (pump session 15 0.02)
-           (check "Super+m toggled layout to :MONOCLE"
-                  (eq (engine-layout-mode engine) :monocle))
+           (check "Super+m toggled layout to :TABBED"
+                  (eq (engine-layout-mode engine) :tabbed))
            (check "captured Frame 3 (Monocle full-workspace focus mode)"
                   (capture-png session "build/m2-3-monocle.png"))
 

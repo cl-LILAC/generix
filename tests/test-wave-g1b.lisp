@@ -2,7 +2,8 @@
 (asdf:load-asd (truename (merge-pathnames "../generix.asd" *load-truename*)))
 (asdf:load-system :generix)
 (load (merge-pathnames "test-helpers.lisp" *load-truename*))
-(load (merge-pathnames "../lisp/brightness.lisp" *load-truename*))
+(unless (find-package :generix.brightness)
+  (load (merge-pathnames "../lisp/brightness.lisp" *load-truename*)))
 
 (defpackage #:generix.g1b-tests
   (:use #:cl #:generix.test-helpers #:generix.tier1)

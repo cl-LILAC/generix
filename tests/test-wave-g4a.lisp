@@ -2,8 +2,10 @@
 (load (merge-pathnames "test-helpers.lisp" *load-truename*))
 (asdf:load-asd (truename (merge-pathnames "../generix.asd" *load-truename*)))
 (asdf:load-system :generix)
-(dolist (file '("lisp/brightness.lisp" "lisp/bar-widgets.lisp"))
-  (load (asdf:system-relative-pathname :generix file)))
+(unless (find-package :generix.brightness)
+  (load (asdf:system-relative-pathname :generix "lisp/brightness.lisp")))
+(unless (find-package :generix.bar-widgets)
+  (load (asdf:system-relative-pathname :generix "lisp/bar-widgets.lisp")))
 
 (defpackage #:generix.g4a-tests
   (:use #:cl #:generix.bar-widgets #:generix.protocol #:generix.canvas #:generix.test-helpers)

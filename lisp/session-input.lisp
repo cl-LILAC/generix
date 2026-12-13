@@ -4,6 +4,7 @@
 (defmethod app-wants-keyboard-grab-p ((app lisp-shell-app)) t)
 (defmethod app-wants-keyboard-grab-p ((app command-palette-app)) t)
 (defmethod app-wants-keyboard-grab-p ((app run-launcher-app)) t)
+(defmethod app-wants-keyboard-grab-p ((app meta-run-app)) t)
 (defmethod app-wants-keyboard-grab-p ((app wm-settings-app)) t)
 (defmethod app-wants-keyboard-grab-p ((app presentation-listener-app)) (listener-app-focused-p app))
 (defmethod app-repeatable-key-p ((app lisp-editor-app) ks mods)
@@ -23,7 +24,8 @@
 (defun sync-input-grab (session)
   (let* ((eng (session-engine session)) (entry (focused-entry eng))
          (win (and entry (surface-entry-peer entry))) (locked (engine-locked-p eng))
-         (modal (or locked (quit-confirmation-p session) (menu-target session) (switcher-ids session)))
+         (modal (or locked (generix.desktop-menu:desktop-menu-open-p (session-desktop-menu session))
+                    (quit-confirmation-p session) (menu-target session) (switcher-ids session)))
          (inspect (and (session-hud session) (hud-probe-mode-p (session-hud session))))
          (keyboard (or modal (and (session-front-panel session) (generix.front-panel::rename-target (session-front-panel session))) inspect (and entry (surface-shaded-p entry))
                        (and (typep win 'native-lisp-window)
@@ -453,11 +455,49 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
           (entry (%presentation-action session entry 'desktop-window "" :inspect))
           (t (%presentation-action session (active-theme) nil "Backdrop" :inspect)))))
 
+(defun inside-chrome-rect-p (id rect x y)
+  (and (plusp id)
+       (<= (aref rect 0) x) (< x (+ (aref rect 0) (aref rect 2)))
+       (<= (aref rect 1) y) (< y (+ (aref rect 1) (aref rect 3)))))
+
+(defun backdrop-menu-allowed-p (session x y)
+  (let ((eng (session-engine session)))
+    (and (not (inside-chrome-rect-p (engine-top-bar-texture eng) (engine-top-bar-rect eng) x y))
+         (not (inside-chrome-rect-p (engine-front-panel-texture eng) (engine-front-panel-rect eng) x y))
+         (not (inside-chrome-rect-p (engine-subpanel-texture eng) (engine-subpanel-rect eng) x y))
+         (not (loop for e in (engine-list-active-surfaces eng)
+                    thereis (generix.tier1::%modal-app-id-p (surface-entry-app-id e)))))))
+
+(defun route-desktop-menu-input (session kind a b c d)
+  (let ((menu (session-desktop-menu session)))
+    (when (and (generix.desktop-menu:desktop-menu-open-p menu)
+               (member kind '(:key :pointer-motion :pointer-button :pointer-axis :gesture-swipe)))
+      (unwind-protect
+           (case kind
+             (:key (unless (zerop d) (generix.desktop-menu:desktop-menu-handle-key menu b c)))
+             (:pointer-motion (generix.desktop-menu:desktop-menu-handle-pointer-motion menu a b))
+             (:pointer-button
+              (when (zerop d)
+                (let ((panel (session-front-panel session)))
+                  (setf (generix.front-panel::pending-release panel)
+                        (delete c (generix.front-panel::pending-release panel)))))
+              (generix.desktop-menu:desktop-menu-handle-button menu a b c (plusp d))
+              (when (and (plusp d) (not (generix.desktop-menu:desktop-menu-open-p menu)))
+                (pushnew c (cancelled-buttons session)))))
+        (unless (generix.desktop-menu:desktop-menu-open-p menu)
+          (sync-desktop-menu session)
+          (sync-input-grab session)))
+      t)))
+
 (defun %dispatch-workspace-input (session kind a b c d mods)
   (let ((*active-session* session)
         (eng (session-engine session))
         (hud (session-hud session)))
+    (when (route-desktop-menu-input session kind a b c d)
+      (return-from %dispatch-workspace-input t))
     (let ((fp (session-front-panel session)))
+      (when (and fp (generix.front-panel::route-bar-input fp kind a b c d mods))
+        (return-from %dispatch-workspace-input t))
       (when (and fp (eq kind :key))
         (setf (generix.front-panel::super-held-p fp)
               (if (member b '(#xffeb #xffec)) (not (zerop d)) (logtest c #x40))))
@@ -486,6 +526,7 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
       (return-from %dispatch-workspace-input))
     (case kind
       (:output-changed
+       (close-desktop-menu session)
        (when (quit-confirmation-p session) (draw-quit-confirmation session))
        ;; Initial discovery runs before the session has allocated its chrome.
        (when (session-top-bar-canvas session)
@@ -544,6 +585,7 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
                 (py (%session-pending-drag-py session)))
             (setf (%session-pending-drag-surf session) nil)
             (%begin-window-drag session ps :move px py)))
+         ((eq (%session-drag-mode session) :bsp-swap) nil)
          ;; Active interactive floating move/resize drag
          ((%session-drag-mode session)
           (let* ((sid (%session-drag-surface-id session))
@@ -616,7 +658,13 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
               (inspect-at-point session x y)))
            ((zerop d)
             (if (or (%session-drag-mode session) (%session-pending-drag-surf session))
-                (when (= c (drag-button session)) (%end-window-drag session))
+                (when (= c (drag-button session))
+                  (when (and (eq (%session-drag-mode session) :bsp-swap)
+                             (not (%overlay-at-point session a b)))
+                    (let ((target (engine-surface-at-point eng a b)))
+                      (when target (engine-bsp-swap-windows eng (%session-drag-surface-id session)
+                                                           (surface-entry-id target)))))
+                  (%end-window-drag session))
                 (unless (%overlay-at-point session a b)
                   (let ((surf (engine-surface-at-point eng a b)))
                     (when (and surf (not (surface-shaded-p surf)) (eq (surface-entry-kind surf) :native))
@@ -625,10 +673,18 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
            ((and (= d 1) (member c '(272 273)) (hud-probe-mode-p hud))
             (pushnew c (cancelled-buttons session))
             (inspect-at-point session a b))
-           ;; Super + Left-button press -> interactive move (auto-floats if tiled)
+           ;; Super-drag swaps BSP tiles on release or moves a floating window.
            ((and (= d 1) (= c 272) super-p)
-            (let ((surf (engine-surface-at-point eng a b)))
-              (when surf (%begin-window-drag session surf :move a b))))
+            (let ((surf (unless (%overlay-at-point session a b) (engine-surface-at-point eng a b))))
+              (when surf
+                (if (and (eq :bsp (engine-layout-mode eng)) (not (surface-entry-floating-p surf))
+                         (not (fullscreen-at-point eng a b)))
+                    (progn
+                      (setf (drag-button session) c (%session-drag-mode session) :bsp-swap
+                            (%session-drag-surface-id session) (surface-entry-id surf))
+                      (invoke-command 'focus-window surf)
+                      (sync-input-grab session))
+                    (%begin-window-drag session surf :move a b)))))
            ;; Disambiguate inspection from the existing Super+right drag-to-resize gesture.
            ((and (= d 1) (= c 273) super-p)
             (let ((surf (unless (%overlay-at-point session a b)
@@ -652,6 +708,8 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
                                                :splice))))
                     ((or overlay (hud-probe-mode-p hud)) nil)
                     (t (let ((surf (engine-surface-at-point eng a b)))
+                         (when (and (null surf) (= c 273) (backdrop-menu-allowed-p session a b))
+                           (open-desktop-menu session a b))
                          (when (and surf (not (surface-shaded-p surf)) (eq (surface-entry-kind surf) :native))
                            (%send-window-button session (surface-entry-peer surf) a b c d mods)))))))
            ;; Standard Left-click
@@ -662,8 +720,12 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
                 (box
                  (when (and fp (or (member box *top-bar-hit-boxes*) (member box *tab-bar-hit-boxes*)))
                    (front-panel-close-drawers fp))
-                 (when (functionp (presentation-box-action-fn box))
-                   (funcall (presentation-box-action-fn box) nil eng))
+                 (unless (and fp (member box *top-bar-hit-boxes*)
+                              (let ((r (engine-top-bar-rect eng)))
+                                (generix.bar-widgets:top-bar-widgets-handle-click
+                                 fp (- a (aref r 0)) (- b (aref r 1)) c)))
+                   (when (functionp (presentation-box-action-fn box))
+                     (funcall (presentation-box-action-fn box) nil eng)))
                  (%mark-all-native-dirty session))
                 (t
                  (when fp (front-panel-close-drawers fp))

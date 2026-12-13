@@ -187,7 +187,8 @@ open(sys.argv[2], 'wb').write(png)"
                                                                   (1- (length (shell-app-lines app)))))))))))
 
 (defun test-launcher-widgets (session shell)
-  (send-key session #x72 #x40)
+  (invoke-command 'open-launcher nil)
+  (pump session 2 .01)
   (let* ((win (session-launcher-win session)) (app (native-window-app win))
          (field (widget-of-type app 'ui-text-input)))
     (check "Launcher has a retained result list and focused query"
@@ -325,11 +326,11 @@ open(sys.argv[2], 'wb').write(png)"
              (check "captured Frame 2 (Shell -> click file:line -> Lisp Editor side-by-side)"
                     (capture-png session "build/shell-2-click-to-editor.png"))
 
-             ;; 8) Floating Command & File Palette via Super+p!
-             (send-key session #x70 #x40) ;; Super+p
+             ;; 8) The legacy palette command still opens the standalone chooser.
+             (invoke-command 'open-palette nil) (pump session 4 0.01)
              (let* ((pwin (session-palette-win session))
                     (papp (and pwin (native-window-app pwin))))
-               (check "Super+p launched centered FLOATING Command & File Palette above tiled windows"
+               (check "Open-palette launched centered FLOATING Command & File Palette above tiled windows"
                       (and pwin (typep papp 'command-palette-app)
                            (surface-entry-floating-p (window-entry pwin))
                            (> (length (palette-results papp)) 15)))
@@ -366,10 +367,10 @@ open(sys.argv[2], 'wb').write(png)"
                            (string= (buffer-name (editor-current-buffer (native-window-app (session-editor-win session))))
                                     "hal-abi.lisp"))))
 
-             ;; 9) Alt+x (M-x) also opens floating palette & invokes live desktop command!
-             (send-key session #x78 #x08) ;; Alt+x
+             ;; 9) Reopen the legacy palette and invoke a live command.
+             (invoke-command 'open-palette nil) (pump session 4 0.01)
              (let ((pwin2 (session-palette-win session)))
-               (check "Alt+x (M-x) opened floating Command Palette"
+               (check "Reopened floating Command Palette"
                       (and pwin2 (surface-entry-active-p (window-entry pwin2))))
                (send-string session ">toggle-probe")
                (send-key session #xFF0D 0)

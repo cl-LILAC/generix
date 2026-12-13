@@ -127,9 +127,9 @@
            (setf (setting-value :active-theme) :motif-crimson)
            (invoke-command 'switch-layout-mode :tiled)
            (load-user-config tmp-cfg)
-           (check "export/load-user-config persisted & restored :active-theme (:motif-indigo) and layout (:monocle)"
+           (check "export/load-user-config persisted & restored :active-theme (:motif-indigo) and normalized layout (:tabbed)"
                   (and (eq (setting-value :active-theme) :motif-indigo)
-                       (eq (engine-layout-mode eng) :monocle)))
+                       (eq (engine-layout-mode eng) :tabbed)))
            ;; Restore default crimson theme
            (setf (setting-value :active-theme) :motif-crimson)
 

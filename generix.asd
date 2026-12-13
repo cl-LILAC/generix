@@ -10,6 +10,7 @@
     ((:file "package")
      (:file "json")
      (:file "async-jobs")
+     (:file "brightness")
      (:file "protocol")
      (:file "isolation")
      (:file "hal-abi")
@@ -18,6 +19,7 @@
      (:file "worker")
      (:file "canvas")
      (:file "theme")
+     (:file "desktop-menu")
      (:file "overlay")
      (:file "windows")
      (:file "ui-core")
@@ -37,6 +39,7 @@
     :serial t
     :components
     ((:file "front-panel")
+     (:file "bar-widgets")
      (:file "notifications")))
    (:module "workbench"
     :pathname "apps/workbench"

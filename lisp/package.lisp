@@ -157,6 +157,11 @@
 (defpackage #:generix.hal
   (:use #:cl #:generix.protocol)
   (:export
+   #:+hal-ev-gesture-swipe+ #:+hal-ev-gesture-pinch+ #:+hal-gesture-begin+ #:+hal-gesture-update+
+   #:+hal-gesture-end+ #:hal-inject-gesture-swipe #:hal-ev-gesture-phase #:hal-ev-gesture-fingers
+   #:hal-ev-gesture-cancelled #:hal-ev-gesture-dx #:hal-ev-gesture-dy #:hal-ev-gesture-scale
+   #:hal-ev-gesture-rotation #:backend-set-touchpad-tap #:backend-get-touchpad-tap #:hal-wake
+   #:+hal-hide-popups+ #:backend-probe-outputs #:backend-apply-output-config
    ;; Constants
    #:+hal-abi-version+
    #:+hal-magic+
@@ -293,6 +298,8 @@
 (defpackage #:generix.tier1
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal)
   (:export
+   #:normalize-layout-mode #:activity-last-focused-id #:engine-bsp-swap-windows
+   #:engine-bsp-rotate-position #:engine-bsp-move-to-corner
    #:surface-client-decorated-p #:surface-shaded-p #:surface-visible-height #:bsp-layout
    #:engine-set-bsp-ratio #:surface-entry-output-id #:engine-focused-output-id
    #:engine-panel-output-id #:engine-find-output #:engine-panel-output #:engine-move-to-output
@@ -710,6 +717,17 @@
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
         #:generix.tier1 #:generix.worker #:generix.canvas #:generix.theme #:generix.windows)
   (:export
+   #:*editor-line-wrap* #:editor-line-wrap-p #:*editor-multi-click-ms* #:*wrap-marker*
+   #:buffer-syntax #:buffer-mark #:buffer-scroll-row #:buffer-extra-row-line #:buffer-redo
+   #:buffer-selection-bounds #:buffer-selection-text #:buffer-delete-selection
+   #:buffer-clear-selection #:buffer-select-word #:buffer-select-line #:buffer-word-left
+   #:buffer-word-right #:buffer-kill-word-backward #:buffer-kill-word-forward
+   #:buffer-kill-word-rubout #:buffer-kill-to-eol #:buffer-kill-to-bol #:line-wrap-starts
+   #:buffer-line-rows #:buffer-display-rows #:buffer-cursor-row #:buffer-row-position
+   #:buffer-reveal-cursor #:buffer-scroll-by #:editor-core #:editor-handle-key #:editor-chords-p
+   #:editor-host-action #:editor-ex-command #:editor-selection-range #:editor-copy #:editor-cut
+   #:editor-paste #:editor-pointer-press #:editor-pointer-drag #:editor-pointer-release
+   #:editor-dragging-p #:editor-mode-label #:editor-minibuffer-prompt #:editor-wrap-cols
    #:editor-buffer
    #:buffer-revision
    #:buffer-move
@@ -801,6 +819,12 @@
         #:generix.tier1 #:generix.canvas #:generix.theme #:generix.windows #:generix.ui
         #:generix.editor)
   (:export
+   #:meta-run #:meta-run-app #:meta-run-query #:meta-run-results #:meta-run-selected-index
+   #:meta-run-category #:meta-run-set-category #:meta-run-cycle-category #:meta-run-parse-query
+   #:meta-run-refresh-candidates #:meta-run-execute-selected #:meta-run-window #:open-meta-run
+   #:meta-run-open-with-prefix #:open-command-palette #:open-run-launcher #:*meta-run-categories*
+   #:*meta-run-result-limit* #:candidate-badge #:readline-edit #:list-home-files
+   #:refresh-home-files
    #:palette-item
    #:palette-item-kind
    #:palette-item-label
@@ -1015,6 +1039,8 @@
    #:restore-workspace-session #:move-window-left #:move-window-right #:move-window-up
    #:move-window-down #:rename-current-activity #:session-handle-gesture-swipe
    #:toggle-front-panel-reveal #:toggle-shade-window #:register-session-poller
+   #:session-desktop-menu #:bsp-rotate-window #:bsp-move-to-corner #:bsp-swap-windows
+   #:brightness-up #:brightness-down #:cycle-layout-mode
    #:unregister-session-poller #:*session-step-pollers* #:*panel-pollers* #:open-session-tool
    #:draw-panel-text
    #:*active-session*

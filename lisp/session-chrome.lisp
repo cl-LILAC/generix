@@ -24,6 +24,115 @@
           (getf (engine-ext eng) :switcher) t)
     (engine-mark-dirty eng)))
 
+(defun customizer-zone-rows (zone)
+  "Keep the legacy expansion editable in its own stable order. Explicit
+widget placements use the unified zone ordering, including multi-zone items."
+  (let* ((specs (setting-value (ecase zone (:front-panel :front-panel-widgets)
+                                          (:top-strip :top-bar-widgets))))
+         (shown (generix.bar-widgets:list-bar-widgets zone))
+         (legacy (when (find :legacy-items specs)
+                   (loop for item in (list-bar-items :bar zone)
+                         for id = (generix.bar-widgets:bar-widget-id item)
+                         when (and (eq item (generix.bar-widgets:find-bar-widget id))
+                                   (not (find id specs :test #'equal))
+                                   (not (find (vector :hidden id) specs :test #'equalp)))
+                           collect item)))
+         (others (remove-if-not
+                  (lambda (w) (member (generix.bar-widgets:bar-widget-zones w) (list :both zone)))
+                  (generix.bar-widgets:list-bar-widgets))))
+    (cons
+     (make-instance 'generix.ui:ui-label :label (if (eq zone :front-panel) "Front Panel" "Top Strip"))
+     (append
+      (loop for (item . tail) on legacy
+            collect (generix.front-panel::customizer-row item (eq item (first legacy)) (null tail)))
+      (loop for item in (append shown (set-difference others shown))
+            unless (member item legacy)
+              collect (let ((id (generix.bar-widgets:bar-widget-id item))
+                            (enabled (member item shown)))
+                        (generix.front-panel::customizer-row
+                         item (or (not enabled) (eq item (first shown)))
+                         (or (not enabled) (null (cdr enabled)))
+                         :name id :enabled (not (null enabled)) :label (string id)
+                         :move (lambda (dir) (generix.bar-widgets:move-bar-widget zone id (if (eq dir :left) -1 1)))
+                         :toggle (lambda (on) (unless (eq on (not (null enabled)))
+                                                (generix.bar-widgets:toggle-bar-widget zone id))))))))))
+
+(defun session-customizer-rows ()
+  (append (customizer-zone-rows :front-panel) (customizer-zone-rows :top-strip)))
+
+(setf generix.front-panel::*widget-customizer-rows* 'session-customizer-rows)
+
+(defun attach-session-bars (session)
+  ;; Own input routing here so lock screens and modal menus get first refusal.
+  ;; Register the panel before its first paint (standalone panels attach lazily).
+  (let ((panel (session-front-panel session)))
+    (setf (generix.front-panel::panel-session panel) session
+          (generix.front-panel::widget-engine panel) (session-engine session)
+          (gethash panel generix.front-panel::*bar-panels*) t
+          (gethash (session-backend session) generix.front-panel::*backend-panels*) panel)))
+
+(defun detach-session-bars (session)
+  (let ((panel (session-front-panel session)))
+    (when panel
+      (remhash panel generix.front-panel::*bar-panels*)
+      (remhash (session-backend session) generix.front-panel::*backend-panels*)
+      (setf (generix.front-panel::panel-session panel) nil))))
+
+(defun free-desktop-menu-canvas (session)
+  (when (session-menu-canvas session)
+    (destroy-rgba-canvas (session-menu-canvas session))
+    (backend-destroy-texture (session-backend session) (session-menu-texture session))
+    (setf (session-menu-canvas session) nil (session-menu-texture session) +hal-handle-null+)))
+
+(defun sync-desktop-menu (session &optional force)
+  (let ((menu (session-desktop-menu session)) (eng (session-engine session)))
+    (cond
+      ((generix.desktop-menu:desktop-menu-open-p menu)
+       (when (or force (generix.desktop-menu:desktop-menu-dirty-p menu))
+         (multiple-value-bind (x y w h) (generix.desktop-menu:desktop-menu-bounds menu)
+           (let ((canvas (session-menu-canvas session)) (backend (session-backend session)))
+             (unless (and canvas (= w (canvas-width canvas)) (= h (canvas-height canvas)))
+               (free-desktop-menu-canvas session)
+               (setf canvas (make-rgba-canvas w h) (session-menu-canvas session) canvas
+                     (session-menu-texture session) (backend-create-texture backend w h)))
+             (generix.desktop-menu:desktop-menu-render menu canvas (active-theme))
+             (backend-upload-texture backend (session-menu-texture session) 0 0 w h (canvas-sap canvas) (* 4 w))
+             (let ((r (engine-overlay-rect eng)))
+               (setf (aref r 0) (float x 1f0) (aref r 1) (float y 1f0)
+                     (aref r 2) (float w 1f0) (aref r 3) (float h 1f0)))
+             (setf (engine-overlay-texture eng) (session-menu-texture session)
+                   (getf (engine-ext eng) :switcher) t)
+             (engine-mark-dirty eng)))))
+      ((and (plusp (session-menu-texture session)) (= (engine-overlay-texture eng) (session-menu-texture session)))
+       (setf (engine-overlay-texture eng) +hal-handle-null+ (getf (engine-ext eng) :switcher) nil)
+       (engine-mark-dirty eng)))))
+
+(defun close-desktop-menu (session)
+  (when (generix.desktop-menu:desktop-menu-close (session-desktop-menu session))
+    (sync-desktop-menu session)
+    (sync-input-grab session)))
+
+(defun open-desktop-menu (session x y &optional panel-top)
+  (let* ((engine (session-engine session))
+         (output (find-if (lambda (o)
+                            (and (<= (output-entry-x o) x) (< x (+ (output-entry-x o) (output-entry-width o)))
+                                 (<= (output-entry-y o) y) (< y (+ (output-entry-y o) (output-entry-height o)))))
+                          (engine-list-outputs engine))))
+    (when (and output (not (engine-locked-p engine)) (not (quit-confirmation-p session)))
+      (front-panel-close-drawers (session-front-panel session))
+      (%disarm-key-repeat session)
+      (generix.desktop-menu:desktop-menu-open-at (session-desktop-menu session) x y
+        (output-entry-width output) (if panel-top (max 1 (- panel-top (output-entry-y output)))
+                                       (output-entry-height output))
+        :screen-x (output-entry-x output) :screen-y (output-entry-y output) :engine engine)
+      (sync-input-grab session)
+      (sync-desktop-menu session))))
+
+(defun open-panel-desktop-menu (session x y)
+  (open-desktop-menu session x y (floor (aref (engine-front-panel-rect (session-engine session)) 1))))
+
+(setf generix.bar-widgets:*desktop-menu-trigger-fn* 'open-panel-desktop-menu)
+
 (defun draw-switcher (session)
   (let* ((eng (session-engine session))
          (ids (switcher-ids session)) (selected (switcher-index session))
@@ -533,6 +642,7 @@ unified foreign Wayland SSD frames, and native Lisp windows."
     (let* ((eng (session-engine session)) (entry (generix.tier1::%find-surface-entry eng (menu-target session))))
       (unless (and entry (eq (engine-active-activity eng) (surface-entry-activity entry)))
         (close-window-menu session))))
+  (sync-desktop-menu session force)
   (validate-input-owners session)
   (%poll-workers session)
   (%sync-side2 session)
@@ -573,13 +683,11 @@ unified foreign Wayland SSD frames, and native Lisp windows."
           (setf (session-segment-text session) text (session-top-bar-dirty-p session) t))))
     (when (and (/= (engine-top-bar-texture eng) +hal-handle-null+)
                (or force (session-top-bar-dirty-p session)))
-      (render-top-status-bar
-       (session-top-bar-canvas session) eng
-       :display-name (session-display-name session) :segment-text (session-segment-text session)
-       :widget-width (loop for item in (list-bar-items :bar :top-strip :enabled-only t)
-                           sum (+ (instrument-width item) 4))
-       :probe-p (and (session-hud session) (hud-probe-mode-p (session-hud session))))
-      (let ((tc (session-top-bar-canvas session)))
+      ;; The Front Panel's top-strip upload hook composes the configured
+      ;; widgets, including the sampled status-segments widget, and their boxes.
+      (setf *top-bar-hit-boxes* nil)
+      (let ((tc (session-top-bar-canvas session))
+            (generix.front-panel::*compose-top-widgets* #'generix.bar-widgets:render-top-bar-widgets))
         (backend-upload-texture (session-backend session)
                                 (session-top-bar-tex session)
                                 0 0 (canvas-width tc) (canvas-height tc)

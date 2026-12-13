@@ -42,7 +42,7 @@
   (check "display-backend 100% compliant (incl. backend-set-xkb-options)"
          (protocol-compliance-report 'display-backend 'c-hal-backend))
   (check "run-launcher-app is 100% APPLICATION-PROTOCOL compliant"
-         (protocol-compliance-report 'application-protocol 'run-launcher-app))
+         (protocol-compliance-report 'application-protocol 'generix.palette:meta-run-app))
   (let ((bins (refresh-path-executables)))
     (format t "  [INFO] Discovered ~D executables on $PATH~%" (length bins))
     (check "$PATH executable scanner populated dmenu candidates" (> (length bins) 50)))
@@ -70,10 +70,10 @@
            ;; (which reclaims slot 0!), then press Super+Space -> foreign app MUST stay alive!
            (when (probe-file "/usr/bin/zenity")
              (send-key session #x72 #x40) ;; Super+r -> allocates slot 0
-             (let ((stale-lw (session-launcher-win session)))
+             (let ((stale-lw (generix.palette:meta-run-window)))
                (send-key session #xFF1B 0) ;; Esc -> closes launcher, frees slot 0
-               (check "closing launcher cleared session-launcher-win & native-window-live-p = NIL"
-                      (and (null (session-launcher-win session))
+               (check "closing launcher cleared Meta-Run & native-window-live-p = NIL"
+                      (and (null (generix.palette:meta-run-window))
                            (not (native-window-live-p stale-lw))))
                (let* ((disp (backend-display-name backend))
                       (zproc (sb-ext:run-program
@@ -103,7 +103,7 @@
                           (pump session 4 0.02)
                           (check "Super+Space after slot-0 reuse opens launcher WITHOUT closing foreign app"
                                  (and (surface-entry-active-p zwin)
-                                      (native-window-live-p (session-launcher-win session))))
+                                      (native-window-live-p (generix.palette:meta-run-window))))
                           ;; Toggle launcher back off cleanly with Esc
                           (send-key session #xFF1B 0)))
                    (ignore-errors (sb-ext:process-kill zproc 15))
@@ -120,14 +120,14 @@
                   (and (session-inspector-win session)
                        (surface-entry-active-p (window-entry (session-inspector-win session)))))
 
-           ;; 3) Super+Space opens dmenu Run Launcher and does NOT float Listener/Inspector!
+           ;; 3) Super+Space opens Meta-Run and does NOT float Listener/Inspector!
            (let ((l-entry (window-entry (session-listener-win session)))
                  (i-entry (window-entry (session-inspector-win session))))
              (send-key session #x20 #x40) ;; Super+Space
-             (let* ((lw (session-launcher-win session))
+             (let* ((lw (generix.palette:meta-run-window))
                     (lapp (and lw (native-window-app lw))))
-               (check "Super+Space opened floating dmenu Run Launcher"
-                      (and lw (typep lapp 'run-launcher-app)
+               (check "Super+Space opened floating Meta-Run"
+                      (and lw (typep lapp 'generix.palette:meta-run-app)
                            (surface-entry-floating-p (window-entry lw))))
                (check "Super+Space did NOT float Listener or Inspector"
                       (and (not (surface-entry-floating-p l-entry))
@@ -135,19 +135,19 @@
                ;; Type "sbcl" and verify dmenu filters cleanly
                (dolist (ch (coerce "sbcl" 'list))
                  (send-key session (char-code ch) 0))
-               (check "dmenu Run Launcher fuzzy-matched 'sbcl' executable"
-                      (and (launcher-results lapp)
-                           (search "sbcl" (palette-item-label (first (launcher-results lapp)))
+               (check "Meta-Run fuzzy-matched 'sbcl' executable"
+                      (and (generix.palette:meta-run-results lapp)
+                           (search "sbcl" (palette-item-label (first (generix.palette:meta-run-results lapp)))
                                    :test #'char-equal)))
                ;; Esc closes launcher cleanly
                (send-key session #xFF1B 0)
-               (check "Esc closed dmenu Run Launcher cleanly"
+               (check "Esc closed Meta-Run cleanly"
                       (not (surface-entry-active-p (window-entry lw))))
                ;; Pressing Super+Space twice toggles launcher open then closed cleanly
                (send-key session #x20 #x40)
-               (let ((lw2 (session-launcher-win session)))
+               (let ((lw2 (generix.palette:meta-run-window)))
                  (send-key session #x20 #x40)
-                 (check "Second Super+Space toggled dmenu Run Launcher closed cleanly"
+                 (check "Second Super+Space toggled Meta-Run closed cleanly"
                         (and lw2 (not (surface-entry-active-p (window-entry lw2))))))))
 
            ;; 4) Small 6px click jitter on tiled titlebar does NOT float window
@@ -262,7 +262,7 @@
              (send-key session #x77 #x40)
              (session-sync-workspace session :force t)
              (check "Second Super+w toggled :TABBED off and cleared tab bar cleanly"
-                    (and (eq (engine-layout-mode eng) :master-stack)
+                    (and (eq (engine-layout-mode eng) :bsp)
                          (null *tab-bar-hit-boxes*))))
 
            ;; 6c) :FLOATING (floating-tiling) layout + half/quarter/maximize snap keybinds + 0 B GC!
@@ -329,9 +329,9 @@
                    (ignore-errors (delete-file delta-cfg))))
                ;; Close Shell & return to :MASTER-STACK
                (invoke-command 'close-window s-entry)
-               (send-key session #x66 #x41) ;; Super+Shift+f toggles back to :master-stack
-               (check "Second Super+Shift+f returned to :MASTER-STACK and re-tiled windows"
-                      (and (eq (engine-layout-mode eng) :master-stack)
+               (send-key session #x66 #x41) ;; Return to the canonical BSP layout
+               (check "Second Super+Shift+f returned to :BSP and re-tiled windows"
+                      (and (eq (engine-layout-mode eng) :bsp)
                            (not (surface-entry-floating-p l-entry))))))
 
            ;; 6d) Hot-Reload Hardening: CLOS UI state classes, Tier 1 ext slots, Fault Guard & reload-generix!

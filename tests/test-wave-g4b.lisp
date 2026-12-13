@@ -1,0 +1,161 @@
+;;;; Session wiring exercised through the real headless wlroots event queue.
+(load (merge-pathnames "test-helpers.lisp" *load-truename*))
+(asdf:load-asd (truename (merge-pathnames "../generix.asd" *load-truename*)))
+(asdf:load-system :generix)
+
+(defpackage #:generix.g4b-tests
+  (:use #:cl #:generix.test-helpers #:generix.protocol #:generix.hal #:generix.tier1
+        #:generix.session #:generix.windows #:generix.canvas)
+  (:local-nicknames (#:dm #:generix.desktop-menu) (#:bw #:generix.bar-widgets)
+                    (#:fp #:generix.front-panel) (#:p #:generix.palette)))
+(in-package #:generix.g4b-tests)
+
+(defvar *click* nil)
+(defvar *painted* nil)
+(defvar *scroll* nil)
+(bw:define-bar-widget :g4b-button :width 38 :label "Test widget"
+  :render (lambda (widget canvas x y w h theme panel)
+            (declare (ignore widget theme panel))
+            (setf *painted* t) (canvas-fill-rect canvas x y w h #x234567ff))
+  :scroll (lambda (widget dy panel) (declare (ignore widget panel)) (setf *scroll* dy))
+  :click (lambda (widget x y button panel)
+           (declare (ignore widget panel)) (setf *click* (list x y button))))
+
+(defun pump (s &optional (count 4))
+  (dotimes (i count) (session-step s :timeout-ms 8)))
+
+(defun key (s sym mods)
+  (hal-inject-key (session-backend s) 0 sym mods 1)
+  (hal-inject-key (session-backend s) 0 sym mods 0)
+  (pump s))
+
+(defun point (s x y)
+  (hal-inject-pointer-motion (session-backend s) (float x 1f0) (float y 1f0))
+  (pump s))
+
+(defun button (s code state &optional (mods 0))
+  (hal-inject-pointer-button (session-backend s) code state mods)
+  (pump s))
+
+(defun click (s x y code)
+  (point s x y) (button s code 1) (button s code 0))
+
+(defun menus (s)
+  (let ((menu (session-desktop-menu s)) (eng (session-engine s)))
+    (click s 80 80 273)
+    (run-check "Backdrop right-click uploads a nonempty bounds-local menu overlay"
+      (multiple-value-bind (x y w h) (dm:desktop-menu-bounds menu)
+        (let ((canvas (generix.session::session-menu-canvas s)))
+          (and (dm:desktop-menu-open-p menu) (plusp (engine-overlay-texture eng))
+               (equalp (engine-overlay-rect eng) (vector x y w h))
+               (= w (canvas-width canvas)) (= h (canvas-height canvas))
+               (loop for offset below (* w h 4) by 4 thereis (plusp (sb-sys:sap-ref-32 (canvas-sap canvas) offset)))))))
+    (key s #xff1b 0)
+    (run-check "Escape hides the popup layer" (and (not (dm:desktop-menu-open-p menu))
+                                                   (zerop (engine-overlay-texture eng))))
+    (let ((box (find (bw:find-bar-widget :menu-button) (fp:front-panel-hit-boxes (session-front-panel s))
+                     :key #'presentation-box-object)))
+      (assert box)
+      (click s (+ 2 (presentation-box-x box)) (+ 2 (presentation-box-y box)) 272)
+      (run-check "Lambda button opens the menu above the dock"
+        (multiple-value-bind (x y w h) (dm:desktop-menu-bounds menu)
+          (declare (ignore x w)) (and y (<= (+ y h) (presentation-box-y box)))))
+      (multiple-value-bind (x y) (dm:desktop-menu-item-rect menu :meta-run)
+        (click s (+ x 5) (+ y 3) 272))
+      (run-check "Menu item opens Meta-Run and releases the menu grab"
+        (and (not (dm:desktop-menu-open-p menu)) (p:meta-run-window)))
+      (key s #xff1b 0))))
+
+(defun choosers (s)
+  (let* ((calls 0) (generix.nyxt-bridge:*nyxt-transport*
+                     (lambda (&rest args) (declare (ignore args)) (incf calls) (error "Unexpected Nyxt request"))))
+    (dolist (binding '((#x20 #x40 "") (#x78 #x08 "") (#x70 #x40 "") (#x72 #x40 "!")))
+      (destructuring-bind (sym mods query) binding
+        (key s sym mods)
+        (run-check (format nil "Chord ~X/~X opens the requested Meta-Run category" mods sym)
+          (let ((w (p:meta-run-window)))
+            (and w (surface-entry-floating-p (window-entry w))
+                 (equal query (p:meta-run-query (native-window-app w))))))
+        (key s #xff1b 0)))
+    (invoke-command 'open-palette nil)
+    (key s #x20 #x40)
+    (run-check "Meta-Run replaces the legacy palette"
+      (and (p:meta-run-window) (not (native-window-live-p (session-palette-win s)))))
+    (invoke-command 'open-launcher nil)
+    (run-check "Legacy launcher replaces Meta-Run" (and (null (p:meta-run-window))
+                                                        (native-window-live-p (session-launcher-win s))))
+    (invoke-command 'open-launcher nil)
+    (run-check "Launcher shortcuts leave Nyxt transport idle"
+      (and (zerop calls) (not (generix.nyxt-bridge:nyxt-busy-p))))))
+
+(defun layout-and-input (s)
+  (let* ((eng (session-engine s))
+         (first (window-entry (invoke-command 'open-listener nil)))
+         (second (window-entry (invoke-command 'open-inspector nil))))
+    (invoke-command 'focus-window first)
+    (run-check "BSP is the default and Super+Tab cycles all layouts"
+      (and (eq :bsp (engine-layout-mode eng))
+           (loop for mode in '(:tabbed :floating :bsp) always
+             (progn (key s #xff09 #x40) (eq mode (engine-layout-mode eng))))))
+    (let ((left (surface-entry-x first)) (right (surface-entry-x second)))
+      (key s #xff53 #x41)
+      (run-check "Super+Shift+Right exchanges neighboring tiles"
+        (and (< left right) (= right (surface-entry-x first)) (= left (surface-entry-x second))))
+      (key s #xfe20 #x41)
+      (run-check "Super+Shift+Tab rotates the focused leaf" (= left (surface-entry-x first)))
+      (point s (+ left 45) (+ (surface-entry-y first) 55))
+      (button s 272 1 #x40)
+      (point s (+ right 45) (+ (surface-entry-y second) 55))
+      (button s 272 0)
+      (run-check "Super+drag exchanges the tile positions without floating either window"
+        (and (= right (surface-entry-x first)) (= left (surface-entry-x second))
+             (not (surface-entry-floating-p first)) (not (surface-entry-floating-p second)))))
+    (invoke-command 'switch-layout-mode :tabbed)
+    (invoke-command 'focus-window first)
+    (invoke-command 'switch-activity :web)
+    (invoke-command 'switch-activity :dev)
+    (run-check "Returning to a tabbed Activity restores the second leaf"
+      (= (engine-focused-surface-id eng) (surface-entry-id first)))))
+
+(defun hardware (s)
+  (run-check "Startup applies disabled tap policy before first use" (zerop (backend-get-touchpad-tap (session-backend s))))
+  (setf (setting-value :touchpad-tap-to-click) t)
+  (run-check "Live setting enables HAL tapping" (= 1 (backend-get-touchpad-tap (session-backend s))))
+  (key s #x1008ff02 0)
+  (run-check "XF86 brightness up writes fake sysfs" (= 55 (generix.brightness:brightness-get-percent)))
+  (key s #x1008ff03 0)
+  (run-check "XF86 brightness down writes fake sysfs" (= 50 (generix.brightness:brightness-get-percent))))
+
+(defun test-session (s)
+  (setf (setting-value :chrome-mode) :front-panel+top-strip
+        (setting-value :top-bar-widgets) '(:g4b-button :status-segments))
+  (session-sync-workspace s :force t)
+  (let ((box (find (bw:find-bar-widget :g4b-button) generix.apps:*top-bar-hit-boxes* :key #'presentation-box-object)))
+    (assert box)
+    (click s (+ 3 (presentation-box-x box)) (+ 2 (presentation-box-y box)) 272)
+    (run-check "Custom top widget paints and receives canvas-local click" (and *painted* (equal *click* '(3 2 272))))
+    (funcall (engine-input-callback (session-engine s)) :pointer-axis 0 -10 -1 0 0)
+    (run-check "Scroll at the current pointer reaches the top widget" (eql *scroll* -10)))
+  (menus s)
+  (choosers s)
+  (layout-and-input s)
+  (hardware s)
+  (dolist (n (generix.notifications:list-notifications))
+    (generix.notifications:dismiss-notification (generix.notifications:notification-id n)))
+  (pump s 32)
+  (let ((start (sb-ext:get-bytes-consed)))
+    (dotimes (i 4096) (session-step s :timeout-ms 0))
+    (let ((bytes (- (sb-ext:get-bytes-consed) start)))
+      (record-check "4096 idle steps with closed menu allocate zero Lisp bytes" (zerop bytes) bytes))))
+
+(with-checks ("Wave G4-B")
+  (with-temp-dir (dir "generix-g4b")
+    (let* ((generix.brightness:*brightness-sysfs-root* dir)
+           (level (merge-pathnames "display/brightness" dir)))
+      (ensure-directories-exist level)
+      (with-open-file (out level :direction :output) (write-line "50" out))
+      (with-open-file (out (merge-pathnames "display/max_brightness" dir) :direction :output) (write-line "100" out))
+      (setf (setting-value :touchpad-tap-to-click) nil)
+      (let ((s (make-workspace-session :nested-p nil :headless-p t :width 1100 :height 800
+                                       :launch-listener-p nil :launch-inspector-p nil)))
+        (unwind-protect (test-session s) (destroy-desktop-session s))))))

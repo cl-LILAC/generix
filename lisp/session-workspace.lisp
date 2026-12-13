@@ -87,7 +87,8 @@
             (unless (and (eql version 1) (eq eof (read in nil eof))
                          (every (lambda (a)
                                   (destructuring-bind (name layout) a
-                                    (and (keywordp name) (typep layout 'generix.tier1::activity-layout-mode))))
+                                    (and (keywordp name) (or (typep layout 'generix.tier1::activity-layout-mode)
+                                                             (member layout '(:tiled :master-stack :monocle))))))
                                 activities)
                          (consp activities) (assoc active activities)
                          (= (length activities) (length (remove-duplicates activities :key #'first)))
@@ -211,6 +212,18 @@ of managed native applications. Foreign clients stay connected. Return SESSION."
   (unregister-session-poller name)
   (push (cons name fn) *session-step-pollers*)
   name)
+
+(defun poll-session-widgets (session)
+  (let ((panel (session-front-panel session)))
+    (when panel
+      (let ((now (get-internal-real-time)))
+        (when (>= now (next-widget-poll session))
+          (setf (next-widget-poll session) (+ now internal-time-units-per-second))
+          (generix.bar-widgets::poll-widgets panel now))))))
+
+;; Transfer the standalone panel registration to the pre-render session phase.
+(setf *panel-pollers* (remove 'generix.bar-widgets::poll-widgets *panel-pollers*))
+(register-session-poller :bar-widgets 'poll-session-widgets)
 
 (defmethod front-panel-dirty-p :before ((panel front-panel-state))
   ;; The pre-render getter also invokes compatibility methods from other apps.

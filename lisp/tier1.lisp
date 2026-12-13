@@ -929,7 +929,8 @@ Checks floating windows in descending Z-order first, then tiled windows."
 
 (defun %modal-app-id-p (app-id)
   (or (string= app-id "command-palette")
-      (string= app-id "run-launcher")))
+      (string= app-id "run-launcher")
+      (string= app-id "meta-run")))
 
 (defun %spawn-floated-entry (engine sid &key width height)
   "Float a newly spawned window with centered, gently cascaded geometry."
