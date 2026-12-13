@@ -3,8 +3,9 @@
   (:use #:cl #:generix.protocol #:generix.ui #:generix.canvas #:generix.theme)
   (:local-nicknames (#:fp #:generix.front-panel))
   (:shadowing-import-from #:generix.json #:json-field)
-  (:export #:open-switchyard #:switchyard-desk-app #:refresh-switchyard #:*switchyard-source*
-           #:sy-host #:sy-lease #:sy-artifact #:sy-id #:sy-name))
+  (:export #:open-switchyard #:open-switchyard-desk #:make-switchyard-workbench-view
+           #:switchyard-workbench-badge #:switchyard-workbench-poll #:switchyard-desk-app #:refresh-switchyard #:*switchyard-source*
+           #:sy-host #:sy-lease #:sy-job #:sy-artifact #:sy-id #:sy-name))
 (in-package #:generix.switchyard-app)
 
 (defclass sy-record ()
@@ -12,9 +13,11 @@
    (details :initform nil :accessor details)))
 (defclass sy-host (sy-record) ())
 (defclass sy-lease (sy-record) ())
+(defclass sy-job (sy-record) ())
 (defclass sy-artifact (sy-record) ())
 (define-presentation-type sy-host (presentation-object) "Registered host, pool member or Android device.")
 (define-presentation-type sy-lease (presentation-object) "Switchyard device ledger entry.")
+(define-presentation-type sy-job (presentation-object) "Switchyard compute queue ticket.")
 (define-presentation-type sy-artifact (presentation-object) "Switchyard artifact metadata.")
 (defmethod present-object ((r sy-record)) (values (class-name (class-of r)) (sy-name r)))
 (defmethod inspect-object ((r sy-record) (body generix.apps::item-list))
@@ -27,13 +30,17 @@
 (defparameter *feeds*
   '((:leases "ledgers" "lease" "list" "--json")
     (:hosts "hosts" "hosts") (:fleet "hosts" "fleet") (:android "devices" "android" "devices")
-    (:compute "hosts" "compute" "hosts") (:artifacts "artifacts" "artifact" "list")))
+    (:compute "hosts" "compute" "hosts") (:artifacts "artifacts" "artifact" "list")
+    (:jobs "tickets" "compute" "queue")))
 (defun cli-source (topic)
   (generix.async:run-bounded-command (cons "switchyard" (cddr (assoc topic *feeds*)))
                                      :timeout 6 :ignore-error-status nil))
 (defvar *switchyard-source* 'cli-source
   "Function of a feed keyword returning that list command's JSON text.")
 (defvar *desk-windows* nil)
+;; Widget callbacks own their controller while the host retains the view.
+(defvar *embedded-desks* (make-hash-table :weakness :key))
+(defvar *rail-badge* nil)
 (defvar *rows* (make-hash-table))
 (defvar *errors* (make-hash-table))
 (defvar *interned* (make-hash-table :test 'equal :weakness :value))
@@ -73,6 +80,10 @@
                      (values 'sy-lease (or (json-field current "lease_id") (f "device")) (f "device")
                              (list (cons "State" (lease-state r)) (cons "Owner" (json-field current "owner"))
                                    (cons "Scope" (json-field current "scope"))))))
+          (:jobs (let ((id (or (f "ticket_id") (f "id"))))
+                   (values 'sy-job id id
+                           (list (cons "State" (or (f "status") (f "state")))
+                                 (cons "Owner" (f "owner")) (cons "Scope" (f "scope"))))))
           (:artifacts (values 'sy-artifact (f "id") (f "title")
                               (list (cons "Project" (f "project")) (cons "File" (f "filename"))
                                     (cons "Bytes" (f "size_bytes"))))))
@@ -89,18 +100,24 @@
 
 (defun refresh-switchyard (&key (full t))
   "Start one bounded background fetch. Coalesce requests made before it finishes."
-  (cond (*job* (when (and full (not (fetch-full *job*))) (setf *want-desk* t)))
-        (t
-         (let ((job (make-fetch :full full)) (source *switchyard-source*))
-           (setf *job* job)
-           (handler-case
-               (sb-thread:make-thread
-                (lambda ()
-                  (let ((results (loop for (topic) in *feeds* when (or full (eq topic :leases))
+  (let ((jobs (and full (plusp (hash-table-count *embedded-desks*)))))
+    (cond
+      (*job*
+       (when (and full (or (not (fetch-full *job*))
+                           (and jobs (not (eq :jobs (fetch-full *job*))))))
+         (setf *want-desk* t)))
+      (t
+       (let ((job (make-fetch :full (if jobs :jobs full))) (source *switchyard-source*))
+         (setf *job* job)
+         (handler-case
+             (sb-thread:make-thread
+              (lambda ()
+                (let ((results (loop for (topic) in *feeds*
+                                     when (case topic (:leases t) (:jobs jobs) (t full))
                                        collect (fetch-topic topic source))))
-                    (sb-ext:compare-and-swap (fetch-results job) nil results)))
-                :name "Switchyard read-only refresh")
-             (error (e) (setf *job* nil) (error e))))))
+                  (sb-ext:compare-and-swap (fetch-results job) nil results)))
+              :name "Switchyard read-only refresh")
+           (error (e) (setf *job* nil) (error e)))))))
   nil)
 
 (defun publish-row (topic row)
@@ -122,7 +139,19 @@
                (setf *badge-state* (cond ((plusp alerts) :alert) ((plusp held) :held) (t :free))
                      *badge* (if (plusp alerts) (format nil "~D alert" alerts) (format nil "~D held" held))))))))
 
-(defparameter *tab-feeds* '((:hosts :fleet :android) (:leases) (:compute) (:artifacts)))
+(defun switchyard-workbench-badge ()
+  "Return the cached lease alert/busy count, or the number of fresh fleet hosts."
+  *rail-badge*)
+
+(defun publish-rail-badge ()
+  (let* ((leases (unless (gethash :leases *errors*) (gethash :leases *rows*)))
+         (busy (count-if (lambda (r) (member (third r) '("Blocked" "Suspect" "Held") :test #'equal)) leases))
+         (up (unless (gethash :fleet *errors*)
+               (count "fresh" (gethash :fleet *rows*) :key #'fifth :test #'string-equal))))
+    (setf *rail-badge* (cond ((plusp busy) (format nil "~D BUSY" busy))
+                             ((and up (plusp up)) (format nil "~D UP" up))))))
+
+(defparameter *tab-feeds* '((:hosts :fleet :android) (:leases) (:compute) (:artifacts) (:jobs)))
 (defclass desk-filter (ui-text-input) ((app :initarg :app :reader filter-app)))
 (defclass switchyard-desk-app (ui-window-app)
   ((tabs :accessor desk-tabs) (filter :accessor desk-filter-input)
@@ -148,7 +177,10 @@
           do (setf (ui-rows table)
                    (remove-if-not (lambda (r) (some (lambda (cell) (search filter cell :test #'char-equal))
                                                     (rest r))) rows)))
-    (let ((errors (loop for (topic) in *feeds* when (gethash topic *errors*) collect topic)))
+    (let ((errors (loop for (topic) in *feeds*
+                        when (and (gethash topic *errors*)
+                                  (or (not (eq topic :jobs)) (gethash app *embedded-desks*)))
+                          collect topic)))
       (setf (ui-label-text (desk-status app))
             (cond (*job* "Refreshing…")
                   (errors (format nil "Unavailable: ~{~(~A~)~^, ~}. Showing last received data." errors))
@@ -166,37 +198,65 @@
           (unless error (setf (gethash topic *rows*) (loop for r in rows collect (publish-row topic r))))))
       (setf *job* nil)
       (publish-badge)
+      (publish-rail-badge)
       (when *want-desk* (setf *want-desk* nil) (refresh-switchyard))
       (mapc #'update-desk *desk-windows*)
-      (setf (fp:front-panel-dirty-p fp) t)))
+      (maphash (lambda (app present) (declare (ignore present)) (update-desk app)) *embedded-desks*)
+      (when fp (setf (fp:front-panel-dirty-p fp) t))))
   (when (and (or generix.settings:*auto-save-config-p*
                  (not (eq *switchyard-source* 'cli-source)))
              (>= ticks *next-poll*))
     (setf *next-poll* (+ ticks (* 60 internal-time-units-per-second)))
-    (refresh-switchyard :full (not (null *desk-windows*)))))
+    (refresh-switchyard :full (or (not (null *desk-windows*)) (plusp (hash-table-count *embedded-desks*))))))
 (pushnew 'poll-switchyard generix.session:*panel-pollers*)
 
-(defmethod initialize-instance :after ((app switchyard-desk-app) &key)
-  (let* ((tables (loop for headers in '(("Device" "Type" "Host / Model" "Status") ("Device" "State" "Owner" "Scope")
-                                        ("Host" "CPU threads" "Usable MiB" "Availability") ("Artifact" "Project" "File" "Bytes"))
-                       collect (make-instance 'ui-table :headers headers :action
-                                              (lambda (n) (invoke-command 'inspect-anything (ui-value n))))))
-         (tabs (make-instance 'ui-tab-view :weight 1 :titles '("Hosts & Fleet" "Leases" "Compute Pool" "Artifacts")
-                 :children (loop for table in tables collect (make-instance 'ui-scroll-view :children (list table)))))
+(defun switchyard-workbench-poll ()
+  "Publish completed snapshots and schedule the next read on the usual cadence."
+  (let ((session generix.session:*active-session*))
+    (poll-switchyard (and session (generix.session:session-front-panel session)) (get-internal-real-time))))
+
+(defmethod initialize-instance :after ((app switchyard-desk-app) &key embedded on-pop-out)
+  (let* ((pages '(("Hosts & Fleet" "Device" "Type" "Host / Model" "Status")
+                  ("Leases" "Device" "State" "Owner" "Scope")
+                  ("Compute Pool" "Host" "CPU threads" "Usable MiB" "Availability")
+                  ("Artifacts" "Artifact" "Project" "File" "Bytes")))
+         (pages (if embedded (append pages '(("Jobs" "Ticket" "State" "Owner" "Scope"))) pages))
+         (tables (loop for (nil . headers) in pages collect
+                       (make-instance 'ui-table :headers headers :action
+                                      (lambda (n) (invoke-command 'inspect-anything (ui-value n))))))
+         (tabs (make-instance 'ui-tab-view :weight 1 :titles (mapcar #'first pages)
+                              :children (loop for table in tables collect
+                                              (make-instance 'ui-scroll-view :children (list table)))))
          (filter (make-instance 'desk-filter :app app :weight 1 :value "")))
     (setf (desk-tabs app) tabs (desk-filter-input app) filter (desk-tables app) tables)
-    (ui-attach (ui-app-root app) (make-instance 'ui-vstack :gap 6 :padding 10 :children
-      (list (make-instance 'ui-hstack :gap 6 :children
-              (list (make-instance 'ui-label :text "Filter") filter (make-instance 'ui-button :label "Refresh" :action
-                        (lambda (n) (declare (ignore n)) (refresh-switchyard) (update-desk app)))))
-            tabs (desk-status app))))
-    (push app *desk-windows*) (refresh-switchyard) (update-desk app)))
+    (let* ((refresh (make-instance 'ui-button :label "Refresh" :action
+                                   (lambda (n) (declare (ignore n)) (refresh-switchyard) (update-desk app))))
+           (toolbar (make-instance 'ui-hstack :gap 6 :children
+                                   (list (make-instance 'ui-label :text "Filter") filter refresh)))
+           (body (make-instance 'ui-vstack :gap 6 :padding 10 :weight 1 :children
+                                (list toolbar tabs (desk-status app)))))
+      (when on-pop-out
+        (ui-attach toolbar (make-instance 'ui-button :label "POP OUT" :id :pop-out
+                                          :action (lambda (n) (declare (ignore n)) (funcall on-pop-out)))))
+      (unless embedded (ui-attach (ui-app-root app) body)))
+    (if embedded (setf (gethash app *embedded-desks*) t) (push app *desk-windows*))
+    (refresh-switchyard)
+    (update-desk app)))
+
+(defun make-switchyard-workbench-view (&key on-pop-out)
+  "Return an independent fleet desk body. ON-POP-OUT is a nullary callback."
+  (let ((app (make-instance 'switchyard-desk-app :embedded t :on-pop-out on-pop-out)))
+    (ui-parent (desk-tabs app))))
 (defmethod generix.windows:app-window-closing :after ((app switchyard-desk-app) win)
   (setf *desk-windows* (delete app *desk-windows*)))
 (define-application switchyard-desk (:title "Switchyard Desk" :default-activity :dev)
   "Read-only fleet, lease, compute and artifact browser." (make-instance 'switchyard-desk-app))
 (define-command open-switchyard ((object presentation-object)) ()
   "Open the Switchyard fleet desk." (declare (ignore object)) (generix.session:open-session-tool 'switchyard-desk))
+
+(define-command open-switchyard-desk ((object presentation-object)) ()
+  "Open the standalone Switchyard fleet desk."
+  (open-switchyard object))
 
 (fp:define-panel-instrument :switchyard-leases :after :ai-quota :width 89
   :documentation "Switchyard lease and blocked-device status."

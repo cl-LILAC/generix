@@ -1,5 +1,5 @@
 ;;;; Agentic integration primitives: context packets, agent targets, the
-;;;; attention queue, and the Agent Desk on a headless wlroots output.
+;;;; attention queue, and embeddable Mission Control and Switchyard views.
 ;;;;
 ;;;;   HOME=/tmp/generix-test-agentic sbcl --noinform --non-interactive --load tests/test-agentic.lisp
 ;;;;
@@ -26,7 +26,8 @@
   (:use #:cl #:generix.agentic #:generix.ui #:generix.protocol #:generix.windows
         #:generix.session #:generix.tier1 #:generix.hal #:generix.test-helpers)
   (:local-nicknames (#:fp #:generix.front-panel) (#:note #:generix.notifications)
-                    (#:side2 #:generix.side2) (#:ag #:generix.agentic)))
+                    (#:side2 #:generix.side2) (#:mc #:generix.side2-ui)
+                    (#:sy #:generix.switchyard-app) (#:ag #:generix.agentic)))
 (in-package #:generix.agentic-tests)
 
 ;; A failed or signalling check is reported and the suite goes on, so one run shows every failure.
@@ -533,7 +534,7 @@
       (check "An exited Side2 session loses its target" (null (find-agent-target "side2:7:3"))))))
 
 ;;; ---------------------------------------------------------------------------
-;;; Desktop: badge, desk, real pointer and key events, pixels, idle cost
+;;; Desktop badge, compatibility commands, mounted views and idle cost
 ;;; ---------------------------------------------------------------------------
 
 (defun find-node (root id)
@@ -551,46 +552,11 @@
     (hal-inject-pointer-button backend button 0 mods)
     (pump s)))
 
-(defun desk-node (win id)
-  (or (find-node (ui-app-root (native-window-app win)) id) (error "The desk has no control ~S" id)))
-
-(defun click-node (s win id &optional (button 272) (mods 0))
-  (pump s)
-  (let* ((root (ui-app-root (native-window-app win))) (entry (window-entry win)) (node (desk-node win id)))
-    (click-at s (+ (surface-entry-x entry) (generix.ui::root-origin-x root) (ui-x node) (min 8 (floor (ui-w node) 2)))
-              (+ (surface-entry-y entry) (generix.ui::root-origin-y root) (ui-y node) (floor (ui-h node) 2))
-              button mods)))
-
-(defun type-keys (s text)
-  (loop for ch across text
-        do (hal-inject-key (session-backend s) 0 (char-code ch) 0 +hal-key-pressed+)
-           (hal-inject-key (session-backend s) 0 (char-code ch) 0 +hal-key-released+)
-           (pump s 2)))
-
 (defun badge-mount (fp)
   (find-if (lambda (m) (and (eq :front-panel (generix.front-panel::mount-surface m))
                             (eq :agent-attention (fp:instrument-name (generix.front-panel::mounted-item m)))
                             (generix.front-panel::active-mount-p m)))
            (generix.front-panel::panel-mounts fp)))
-
-(defun capture (s path)
-  (session-sync-workspace s :force t)
-  (dotimes (i 5) (engine-tick (session-engine s)) (sleep 0.025))
-  (multiple-value-bind (rgba w h)
-      (backend-capture-rgba (session-backend s) (engine-output-id (session-engine s)))
-    (assert (and (= w 1400) (= h 800) (= (length rgba) (* 4 w h))))
-    (assert (> (distinct-octet-count rgba) 64))
-    (write-rgba-png path rgba w h)
-    (format t "~&Captured ~A~%" path)
-    rgba))
-
-(defun pixel-count (rgba rgb-color x0 y0 x1 y1)
-  "Pixels inside the rectangle whose red, green and blue match the theme colour #xRRGGBBAA."
-  (let ((r (ldb (byte 8 24) rgb-color)) (g (ldb (byte 8 16) rgb-color)) (b (ldb (byte 8 8) rgb-color)))
-    (loop for y from y0 below y1
-          sum (loop for x from x0 below x1
-                    for i = (* 4 (+ x (* y 1400)))
-                    count (and (= r (aref rgba i)) (= g (aref rgba (+ i 1))) (= b (aref rgba (+ i 2))))))))
 
 (defun hold-other-pollers ()
   "Keep the quota and Switchyard pollers of other subsystems from firing inside the idle window."
@@ -598,238 +564,140 @@
     (let* ((package (find-package (car name))) (symbol (and package (find-symbol (cdr name) package))))
       (when (and symbol (boundp symbol)) (setf (symbol-value symbol) most-positive-fixnum)))))
 
+(defun fleet-fixture (feed)
+  (ecase feed
+    (:leases "{\"ledgers\":[{\"device\":\"test-host\",\"state\":\"held\"}]}")
+    (:fleet "{\"hosts\":[{\"id\":\"test-host\",\"observation\":{\"freshness\":\"fresh\"}}]}")
+    ((:hosts :compute) "{\"hosts\":[]}")
+    (:android "{\"devices\":[]}")
+    (:jobs "{\"tickets\":[{\"ticket_id\":\"ticket-1\",\"status\":\"queued\"}]}")
+    (:artifacts "{\"artifacts\":[]}")))
+
+(defun side2-badge-tests ()
+  (let* ((ep (make-instance 'side2:side2-endpoint :socket-path "unused.sock"))
+         (daemon (make-instance 'side2:side2-daemon :id 1 :endpoint ep))
+         (agent (make-instance 'side2:side2-agent :daemon daemon :id 2))
+         (side2::*endpoints* (list ep))
+         (side2::*model-generation* 0)
+         (mc::*badge-generation* -1) (mc::*workbench-badge* "OFF"))
+    (setf (side2:endpoint-daemon ep) daemon (side2:endpoint-state ep) :connected)
+    (check "Connected idle Side2 reports ON" (equal "ON" (mc:side2-workbench-badge)))
+    (setf (side2:side2-daemon-agents daemon) (list agent))
+    (loop for state in '(:working :blocked) for label in '("1 RUN" "1 BLK") do
+      (setf (side2:side2-agent-state agent) state)
+      (incf side2::*model-generation*)
+      (check "Side2 badge follows agent state and reuses the cached label"
+             (let ((badge (mc:side2-workbench-badge)))
+               (and (equal label badge) (eq badge (mc:side2-workbench-badge))))))))
+
+(defun embedded-tests (s)
+  (let* ((side-pops 0) (fleet-pops 0)
+         (mc:*side2-auto-connect* nil)
+         (sy:*switchyard-source* #'fleet-fixture)
+         (side (mc:make-side2-workbench-view :on-pop-out (lambda () (incf side-pops))))
+         (fleet (sy:make-switchyard-workbench-view :on-pop-out (lambda () (incf fleet-pops))))
+         (win (invoke-command 'open-workbench nil))
+         (root (ui-app-root (native-window-app win)))
+         (original (copy-list (ui-children root)))
+         (body (make-instance 'ui-hstack :children (list side fleet))))
+    (ui-rebuild-children root (list body))
+    (unwind-protect
+         (progn
+           (session-sync-workspace s :force t)
+           (pump s)
+           (mc:side2-workbench-poll)
+           (check "Side2's embedded body mounts its live workspace, terminal and reviewer"
+                  (and (eq root (ui-root-of side)) (member side mc::*mounted-controls*)
+                       (plusp (ui-paint-count root)) (typep (find-node side :tree) 'ui-tree)
+                       (let ((tabs (find-node side :tabs)))
+                         (and (typep tabs 'ui-tab-view)
+                              (some (lambda (title) (has title "Terminal")) (generix.ui::tab-titles tabs))
+                              (some (lambda (title) (has title "Reviewer")) (generix.ui::tab-titles tabs))))))
+           (loop repeat 500 do (sy:switchyard-workbench-poll)
+                 until (null sy::*job*) do (sleep .002))
+           (check "The fleet body shows host and compute ticket presentations in its live tabs"
+                  (let* ((tabs (find-if (lambda (n) (typep n 'ui-tab-view)) (ui-children fleet)))
+                         (table (and tabs (first (ui-children (first (ui-children tabs))))))
+                         (jobs (and tabs (first (ui-children (fifth (ui-children tabs)))))))
+                    (and (typep fleet 'ui-node) (equal (generix.ui::tab-titles tabs)
+                                                       '("Hosts & Fleet" "Leases" "Compute Pool" "Artifacts" "Jobs"))
+                         (typep (caar (ui-rows jobs)) 'sy:sy-job)
+                         (equal "ticket-1" (sy:sy-id (caar (ui-rows jobs))))
+                         (typep (caar (ui-rows table)) 'sy:sy-host)
+                         (equal "test-host" (sy:sy-id (caar (ui-rows table)))))))
+           (check "Rail badges report disconnected Side2 and the held fixture lease"
+                  (and (equal "OFF" (mc:side2-workbench-badge)) (equal "1 BUSY" (sy:switchyard-workbench-badge))))
+           (dolist (view (list side fleet))
+             (ui-handle-key (find-node view :pop-out) 0 #xff0d 0 1))
+           (check "Each POP OUT calls its own host callback" (= 1 side-pops fleet-pops))
+           (note:dismiss-notification :all)
+           (hold-other-pollers)
+           (pump s)
+           (mc:side2-workbench-poll)
+           (sy:switchyard-workbench-poll)
+           (sb-ext:gc :full t)
+           (let ((before (sb-ext:get-bytes-consed)))
+             (dotimes (i 4096)
+               (mc:side2-workbench-badge) (sy:switchyard-workbench-badge)
+               (mc:side2-workbench-poll) (sy:switchyard-workbench-poll)
+               (session-step s :timeout-ms 0))
+             (let ((bytes (- (sb-ext:get-bytes-consed) before)))
+               (check (format nil "4,096 steady session steps, view polls and badge reads: ~D B" bytes)
+                      (zerop bytes)))))
+      (ui-rebuild-children root original)
+      (mc:side2-workbench-poll)
+      (invoke-command 'close-window (window-entry win)))
+    (check "Unmounting Side2 releases the embedded controller"
+           (not (member side mc::*mounted-controls*)))))
+
 (defun desktop-tests (s dir)
-  (let* ((fp (session-front-panel s)) (eng (session-engine s)) (inspector (native-window-app (session-inspector-win s)))
-         (decisions nil) (jumped nil) (sent nil)
-         (transport (lambda (target record) (push (cons (agent-target-id target) (dispatch-message record)) sent) t)))
-    (reset-agentic-state)
-    (note:dismiss-notification :all)
-    (let* ((claude (register-agent-target :claude-main :name "claude-main" :harness :claude :transport-fn transport
-                                                       :workspace-path (namestring dir) :detail "feat/wave-d2-agentic"
-                                                       :jump-fn (lambda (target) (push target jumped))))
-           (codex (register-agent-target :codex-review :name "codex-review" :harness :codex :transport-fn transport
-                                                       :detail "reviewing lisp/session.lisp"))
-           (agy (register-agent-target :agy-ui :name "agy-ui" :harness :agy :transport-fn transport
-                                               :detail "front panel mockups"))
-           (local (register-agent-target :qwen-local :name "qwen-local" :harness :local :transport-fn transport
-                                                     :detail "ollama on chungus2"))
-           (widget (register-agentic-front-panel-widget)))
-      (pump s)
-      (let* ((mount (badge-mount fp)) (badge (and mount (find-node (generix.front-panel::mount-root mount) :agent-attention))))
-        (check "The Front Panel mounts the attention badge as a retained bar widget"
-               (and (typep widget 'fp:bar-widget) (member widget (fp:list-bar-items)) badge
-                    (equal "Agents" (ui-label-text badge)) (eq :quiet ag::*badge-level*)))
-        (let* ((push-item (enqueue-attention-item
-                           :agent claude :kind :approval :title "Run: git push origin feat/wave-d2-agentic"
-                           :summary "Bash tool, 3 commits ahead of origin"
-                           :payload-object (list :tool "Bash" :command "git push origin feat/wave-d2-agentic")
-                           :actions (list (cons :approve (lambda (item) (push (cons :approve item) decisions)))
-                                          (cons :deny (lambda (item) (push (cons :deny item) decisions))))))
-               (question (enqueue-attention-item
-                          :agent codex :kind :question :title "Keep the legacy toast path in session.lisp?"
-                          :summary "Two callers remain; removing it changes hit boxes"
-                          :actions (list (cons :keep (lambda (item) (push (cons :keep item) decisions)))
-                                         (cons :remove (lambda (item) (push (cons :remove item) decisions))))))
-               (blocked (enqueue-attention-item
-                         :agent agy :kind :blocked :title "Waiting for the device lease on thor"
-                         :summary "Held by another session for 4 more minutes"))
-               (delete-item (enqueue-attention-item
-                             :agent local :kind :approval :title "Delete build/ and rebuild the HAL shims"
-                             :summary "rm -rf build && make -j1 wlroots font"
-                             :actions (list (cons :approve (lambda (item) (push (cons :approve item) decisions)))
-                                            (cons :deny (lambda (item) (push (cons :deny item) decisions)))))))
-          (check "Queued items update the badge text, its alert level and the Front Panel's dirty bit"
-                 (and (= 4 (pending-attention-count)) (equal "Agents 4" (ui-label-text badge))
-                      (eq :alert ag::*badge-level*) (fp:front-panel-dirty-p fp)
-                      (eq :waiting-approval (agent-target-state claude)) (eq :blocked (agent-target-state agy))
-                      (= 4 (length (note:list-notifications)))))
-          (pump s)
-          (note:dismiss-notification :all)
-          (pump s)
-          (multiple-value-bind (label left) (ui-mouse-doc badge)
-            (check "The badge documents its count and its click"
-                   (and (equal "4 agent items waiting" label) (equal "Open the Attention Queue" left))))
-          (click-at s (+ (generix.front-panel::mount-x mount) (ui-x badge) (floor (ui-w badge) 2))
-                    (+ (generix.front-panel::mount-y mount) (ui-y badge) (floor (ui-h badge) 2)))
-          (let* ((win ag::*desk-window*) (app (and win (native-window-app win)))
-                 (root (and app (ui-app-root app))) (tabs (and app (ag::desk-tabs app))))
-            (check "Clicking the badge opens the Agent Desk on the Queue tab"
-                   (and win (native-window-live-p win) (typep app 'agentic-desk-app) (member win (session-native-windows s))
-                        (= 0 (ui-selected-index tabs))
-                        (= (surface-entry-id (window-entry win)) (engine-focused-surface-id eng))))
-            (engine-set-floating eng (surface-entry-id (window-entry win)) t :x 110 :y 60 :width 940 :height 580)
-            (pump s 8)
-            (check "The desk is a retained generix.ui tree that has painted, with live tab counts"
-                   (and (plusp (ui-paint-count root)) (plusp (ui-layout-count root))
-                        (equal '("Queue (4)" "Agents (4)" "History (0)") (generix.ui::tab-titles tabs))
-                        (typep (desk-node win (list :attention (attention-item-id push-item) :approve)) 'ui-button)
-                        (typep (desk-node win (list :attention (attention-item-id question) :keep)) 'ui-button)
-                        (null (find-node root (list :attention (attention-item-id blocked) :approve)))))
-            (check "Opening the desk again focuses the same window"
-                   (and (eq win (invoke-command 'open-agentic-desk nil)) (= 1 (length ag::*desks*))))
-            (click-node s win (list :attention (attention-item-id push-item) :approve))
-            (check "One click on APPROVE runs the agent's action and updates queue, badge, tab and status"
-                   (and (equal (list (cons :approve push-item)) decisions) (eq :resolved (attention-item-status push-item))
-                        (= 3 (pending-attention-count)) (equal "Agents 3" (ui-label-text badge))
-                        (equal "Queue (3)" (first (generix.ui::tab-titles tabs))) (eq :working (agent-target-state claude))
-                        (has (ui-label-text (ag::desk-status app)) "APPROVE: Run: git push")
-                        (null (find-node root (list :attention (attention-item-id push-item) :approve)))))
-            (click-node s win (list :attention (attention-item-id delete-item) :deny))
-            (check "One click on DENY runs the deny action"
-                   (and (equal (cons :deny delete-item) (first decisions)) (eq :deny (attention-item-resolution delete-item))
-                        (= 2 (pending-attention-count)) (eq :working (agent-target-state local))))
-            (click-node s win (list :attention (attention-item-id question) :inspect))
-            (check "INSPECT CONTEXT opens the item in the Object Inspector and leaves it pending"
-                   (and (eq question (generix.apps:inspector-app-target inspector))
-                        (eq :pending (attention-item-status question)) (= 2 (pending-attention-count))))
-            (invoke-command 'focus-window (window-entry win))
-            (click-node s win (list :attention (attention-item-id blocked) :chip) 273 #x40)
-            (check "Super+right-clicking an item's chip inspects the item itself"
-                   (eq blocked (generix.apps:inspector-app-target inspector)))
-            (invoke-command 'focus-window (window-entry win))
-            (click-node s win (list :attention (attention-item-id question) :jump))
-            (check "JUMP for an agent without a window shows it on the Agents tab"
-                   (and (= 1 (ui-selected-index tabs)) (eq :pending (attention-item-status question))
-                        (typep (desk-node win (list :agent :codex-review :send)) 'ui-button)))
-            (click-node s win (list :agent :claude-main :jump))
-            (check "JUMP on an agent row runs that agent's own jump action"
-                   (equal (list claude) jumped))
-            (click-node s win (list :agent :qwen-local :send))
-            (check "SEND OBJECT with nothing staged and no prompt explains what is missing"
-                   (and (null sent) (has (ui-label-text (ag::desk-status app)) "Stage an object or type a prompt")))
-            (invoke-command 'inspect-anything 'generix.protocol:invoke-command)
-            (pump s)
-            (click-node s win :stage-inspected)
-            (check "STAGE INSPECTED stages the Inspector's object as a presentation chip"
-                   (and (equal '(generix.protocol:invoke-command t) (multiple-value-list (staged-agent-object)))
-                        (eq 'generix.protocol:invoke-command (ui-object (desk-node win :staged)))))
-            (click-node s win :prompt)
-            (type-keys s "Why late?")
-            (check "Typing reaches the prompt box through real key events"
-                   (equal "Why late?" (ui-value (ag::desk-prompt app))))
-            (click-node s win (list :agent :qwen-local :send))
-            (check "SEND OBJECT delivers the prompt and the staged object's packet to that agent"
-                   (and (= 1 (length sent)) (eq :qwen-local (car (first sent)))
-                        (eql 0 (search "Why late?" (cdr (first sent))))
-                        (has (cdr (first sent)) "### Symbol: GENERIX.PROTOCOL:INVOKE-COMMAND")
-                        (eq local (dispatch-target (first (list-dispatch-history))))
-                        (equal "History (1)" (third (generix.ui::tab-titles tabs)))
-                        (has (ui-label-text (ag::desk-status app)) "Sent to qwen-local")))
-            (click-node s win :prompt)
-            (hal-inject-key (session-backend s) 0 #xff0d 0 +hal-key-pressed+)
-            (hal-inject-key (session-backend s) 0 #xff0d 0 +hal-key-released+)
-            (pump s)
-            (check "Return in the prompt box sends to the default agent, the one used last"
-                   (and (= 2 (length sent)) (eq :qwen-local (car (first sent)))))
-            (present-to-agent (window-entry win) :target codex :prompt "What is on this window?" :notify nil)
-            (present-to-agent (merge-pathnames "notes.lisp" dir) :target agy :notify nil)
-            (setf (ui-selected-index tabs) 2)
-            (pump s)
-            (let ((record (first (last (list-dispatch-history)))))
-              (check "History lists every dispatch, newest first, with status and size"
-                     (and (= 4 (length (list-dispatch-history)))
-                          (typep (desk-node win (list :dispatch (dispatch-id record) :chip)) 'ui-presentation-chip)
-                          (eq record (ui-object (desk-node win (list :dispatch (dispatch-id record) :chip))))))
-              (click-node s win (list :dispatch (dispatch-id record) :payload))
-              (check "Clicking a payload chip inspects the object that was sent"
-                     (eq 'generix.protocol:invoke-command (generix.apps:inspector-app-target inspector)))
-              (invoke-command 'focus-window (window-entry win))
-              (click-node s win (list :dispatch (dispatch-id record) :chip) 273 #x40)
-              (check "Super+right-clicking a dispatch inspects the record" (eq record (generix.apps:inspector-app-target inspector))))
-            (let ((text (markdown (window-entry win) :full)))
-              (check "The desk window describes itself to an agent, widget outline included"
-                     (and (has text "### Window: Agent Desk") (has text "native Lisp window") (has text "AGENTIC-DESK-APP")
-                          (has text "940 x 580 at (110, 60)") (has text "floating") (has text "ui-tab-view")
-                          (has text "ui-presentation-chip") (string= text (markdown win :full)))))
-            (check "An activity lists the windows it holds"
-                   (let ((text (markdown (engine-find-activity eng (engine-active-activity eng)))))
-                     (and (has text "### Activity: ") (has text "**Current**: yes") (has text "Agent Desk"))))
-            (check "The codex dispatch carried the window packet"
-                   (find-if (lambda (entry) (and (eq :codex-review (car entry)) (has (cdr entry) "### Window: Agent Desk")))
-                            sent))
-            ;; Reload the source under the open desk, mounted badge and live queue.
-            (load (merge-pathnames "apps/agentic/agentic.lisp" cl-user::*agentic-root*))
-            (pump s)
-            (check "Reloading the source keeps the queue, history, targets, desk and badge"
-                   (and (= 2 (pending-attention-count)) (= 4 (length (list-dispatch-history)))
-                        (eq claude (find-agent-target :claude-main)) (equal (list app) ag::*desks*)
-                        (eq mount (badge-mount fp)) (equal "Agents 2" (ui-label-text badge))))
-            (invoke-command 'focus-window (window-entry win))
-            (setf (ui-selected-index tabs) 0)
-            (click-node s win (list :attention (attention-item-id question) :keep))
-            (check "After the reload a custom answer button still resolves its question"
-                   (and (equal (cons :keep question) (first decisions)) (eq :keep (attention-item-resolution question))
-                        (= 1 (pending-attention-count)) (eq :working (agent-target-state codex))))
-            (let ((item (sb-thread:join-thread
-                         (sb-thread:make-thread
-                          (lambda () (enqueue-attention-item :agent :agy-ui :kind :question :notify nil
-                                                             :title "Asked from a worker thread"))))))
-              (pump s)
-              (check "The session loop itself takes in an item queued from another thread"
-                     (and (member item (list-pending-attention)) (equal "Agents 2" (ui-label-text badge))
-                          (find-node root (list :attention (attention-item-id item) :dismiss))))
-              (resolve-attention-item item :dismiss))
-            ;; Compose the proof frame: a full queue, a toast, and every LED colour.
-            (let ((approval (enqueue-attention-item
-                             :agent claude :kind :approval :title "Edit lisp/session.lisp (+18 -4)"
-                             :summary "Wire AGENTIC-POLL next to %SYNC-SIDE2" :notify nil
-                             :payload-object (merge-pathnames "lisp/session.lisp" cl-user::*agentic-root*))))
-              (enqueue-attention-item :agent codex :kind :question :title "Squash the three fixup commits?"
-                                      :summary "They touch only tests/test-agentic.lisp" :notify nil
-                                      :actions (list (cons :squash (lambda (item) (declare (ignore item)) nil))
-                                                     (cons :keep (lambda (item) (declare (ignore item)) nil))))
-              (enqueue-attention-item :agent local :kind :completed :title "Summarised 14 failing checks"
-                                      :summary "Reply is on the dispatch record")
-              (pump s 8)
-              (let* ((rgba (capture s "build/agentic-desk-demo.png")) (theme (generix.theme:active-theme))
-                     (entry (window-entry win))
-                     (x0 (surface-entry-x entry)) (y0 (surface-entry-y entry))
-                     (x1 (+ x0 (surface-entry-width entry))) (y1 (+ y0 (surface-entry-height entry))))
-                (check "The composited frame shows the desk's warning, alert, done and idle lamps"
-                       (and (probe-file "build/agentic-desk-demo.png")
-                            (every (lambda (colour) (>= (pixel-count rgba colour x0 y0 x1 y1) 60))
-                                   (list (generix.theme:theme-warn-fg theme) (generix.theme:theme-err-fg theme)
-                                         (generix.theme:theme-ok-fg theme) (generix.theme:theme-muted-fg theme)))))
-                (check "The badge on the Front Panel shows the alert lamp in the same frame"
-                       (>= (pixel-count rgba (generix.theme:theme-err-fg theme)
-                                        (generix.front-panel::mount-x mount) (generix.front-panel::mount-y mount)
-                                        (+ (generix.front-panel::mount-x mount) (ui-w badge))
-                                        (+ (generix.front-panel::mount-y mount) (ui-h badge)))
-                           60)))
-              (setf (ui-selected-index tabs) 1)
-              (pump s)
-              (capture s "build/agentic-desk-agents.png")
-              (setf (ui-selected-index tabs) 2)
-              (pump s)
-              (capture s "build/agentic-desk-history.png")
-              (setf (ui-selected-index tabs) 0)
-              (resolve-attention-item approval :approve))
-            ;; Idle cost with the desk open, the badge mounted and items pending.
-            (note:dismiss-notification :all)
-            (hold-other-pollers)
-            (sb-ext:gc :full t)
-            (pump s 12)
-            (dotimes (i 80) (session-step s :timeout-ms 0))
-            (let ((paints (ui-paint-count root)) (frames (engine-frame-count eng)) (pending (pending-attention-count))
-                  (start (sb-ext:get-bytes-consed)))
-              (dotimes (i 4096) (session-step s :timeout-ms 0))
-              (let ((bytes (- (sb-ext:get-bytes-consed) start)))
-                (check (format nil "4096 idle frames with the desk open, ~D item~:P pending: ~D B, ~D repaints, ~D commits"
-                               pending bytes (- (ui-paint-count root) paints) (- (engine-frame-count eng) frames))
-                       (and (zerop bytes) (= paints (ui-paint-count root)) (= frames (engine-frame-count eng))
-                            (plusp pending)))))
-            (let ((start (sb-ext:get-bytes-consed)))
-              (dotimes (i 4096) (agentic-poll))
-              (let ((bytes (- (sb-ext:get-bytes-consed) start)))
-                (check (format nil "4096 polls with nothing queued: ~D B" bytes) (zerop bytes))))
-            (invoke-command 'close-window (window-entry win))
-            (pump s)
-            (check "Closing the window detaches the desk; the queue and badge live on"
-                   (and (null ag::*desks*) (null ag::*desk-window*) (= 3 (pending-attention-count))
-                        (equal "Agents 3" (ui-label-text badge))))
-            (fp:remove-bar-widget :agent-attention)
-            (pump s)
-            (check "The badge can be removed like any other bar widget" (null (badge-mount fp)))))))))
+  (declare (ignore dir))
+  (reset-agentic-state)
+  (side2-badge-tests)
+  (check "The compatibility command reports an unavailable Side2 application"
+         (let ((generix.protocol::*applications* (make-hash-table)))
+           (has (with-output-to-string (*trace-output*)
+                  (assert (null (open-agent-desk nil)))) "Mission Control is unavailable")))
+  (let* ((fp (session-front-panel s))
+         (mc:*side2-auto-connect* nil)
+         (agent (register-agent-target :reviewer :harness :codex :transport-fn (constantly t)))
+         (item (push-attention-item :agent agent :kind :approval :title "Review the change" :notify nil)))
+    (register-agentic-front-panel-widget)
+    (pump s)
+    (let* ((mount (badge-mount fp))
+           (badge (find-node (generix.front-panel::mount-root mount) :agent-attention)))
+      (check "The attention badge reports the live pending count"
+             (and (equal "Agents 1" (ui-label-text badge)) (member item (list-attention-items))))
+      (check "The retired desk has no application or desktop-menu entry"
+             (and (null (find-application 'ag::agentic-desk)) (null (find-application 'ag::agent-desk))
+                  (null (generix.desktop-menu:find-desktop-menu-item :agent-desk))))
+      (click-at s (+ (generix.front-panel::mount-x mount) (ui-x badge) (floor (ui-w badge) 2))
+                  (+ (generix.front-panel::mount-y mount) (ui-y badge) (floor (ui-h badge) 2)))
+      (let ((win (session-side2-win s)))
+        (check "Badge and both compatibility commands focus the same Mission Control window"
+               (and (native-window-live-p win) (typep (native-window-app win) 'mc:mission-control-app)
+                    (eq win (invoke-command 'open-agent-desk nil)) (eq win (invoke-command 'open-agentic-desk nil))
+                    (= (surface-entry-id (window-entry win)) (engine-focused-surface-id (session-engine s)))))
+        (let* ((*agent-target* :reviewer)
+               (record (present-to-agent (window-entry win) :notify nil))
+               (text (markdown win :full)))
+          (check "A live window and its activity still serialize and dispatch to the selected agent"
+                 (and (eq agent (active-agent-target)) (eq agent (dispatch-target record))
+                      (eq :delivered (dispatch-status record))
+                      (has text "Side2 Mission Control") (has text "native Lisp window")
+                      (has (agent-context-summary (window-entry win)) "Side2 Mission Control")
+                      (has (markdown (engine-find-activity (session-engine s)
+                                     (engine-active-activity (session-engine s)))) "Side2 Mission Control")))
+          (load (merge-pathnames "apps/agentic/agentic.lisp" cl-user::*agentic-root*))
+          (check "Reload preserves targets, dispatch history, queue, and mounted badge"
+                 (and (eq agent (find-agent-target :reviewer)) (member record (list-dispatch-history))
+                      (member item (list-pending-attention)) (eq mount (badge-mount fp)))))
+        (invoke-command 'close-window (window-entry win)))
+      (resolve-attention-item item :approve)
+      (check "Resolving through the protocol updates the mounted badge"
+             (and (eq :resolved (attention-item-status item)) (equal "Agents" (ui-label-text badge))))
+      (embedded-tests s)
+      (fp:remove-bar-widget :agent-attention))))
 
 (ensure-directories-exist "build/")
 (with-checks ("Agentic integration")
@@ -839,8 +707,7 @@
     (dispatch-tests dir)
     (attention-tests)
     (side2-bridge-tests)
-    (unless (and (probe-file "build/libhal_wlroots.so") (probe-file "build/libgenerix_font.so"))
-      (uiop:run-program '("make" "-j1" "wlroots" "font") :output t :error-output t))
+    (assert (and (probe-file "build/libhal_wlroots.so") (probe-file "build/libgenerix_font.so")))
     (let ((s (make-workspace-session :library "build/libhal_wlroots.so" :nested-p nil :headless-p t
                                      :width 1400 :height 800)))
       (unwind-protect (desktop-tests s dir) (destroy-desktop-session s)))))

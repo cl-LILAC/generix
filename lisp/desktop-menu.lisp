@@ -241,7 +241,6 @@ Returns true when there was something to run."
                            (item :browser-desk "Browser Desk" :command "OPEN-NYXT-BRIDGE")
                            (item :display-arranger "Display Arranger"
                                  :command "OPEN-DISPLAY-ARRANGER")
-                           (item :agent-desk "Agent Desk" :command "OPEN-AGENTIC-DESK")
                            (item :process-inspector "Process Inspector"
                                  :command "OPEN-PROCESS-INSPECTOR")
                            (item :settings "Settings Studio" :shortcut "Super+,"
@@ -266,6 +265,9 @@ Returns true when there was something to run."
   "Replace *DESKTOP-MENU* with the stock menu and return it."
   (setf *desktop-menu* (default-desktop-menu)))
 
+(let ((legacy (find-desktop-menu-item :agent-desk)))
+  (when (and legacy (equal (desktop-menu-item-command legacy) "OPEN-AGENTIC-DESK"))
+    (remove-desktop-menu-item :agent-desk)))
 (unless *desktop-menu* (desktop-menu-reset-defaults))
 
 ;;; ---------------------------------------------------------------------------

@@ -3,7 +3,7 @@
 ;;;; Any desktop object can be turned into a bounded context packet
 ;;;; (SERIALIZE-FOR-AGENT), handed to a registered agent session
 ;;;; (PRESENT-TO-AGENT), and every agent that needs the user lands in one
-;;;; attention queue shown by the Front Panel badge and the Agent Desk.
+;;;; attention queue exposed through presentations and the Front Panel badge.
 ;;;;
 ;;;; Loads on top of generix/core. Shared state changes on the compositor
 ;;;; thread only: another thread's change is queued and applied by AGENTIC-POLL.
@@ -27,7 +27,8 @@
    #:agent-target-format #:agent-target-detail #:agent-target-window #:agent-target-jump-fn
    #:agent-target-source #:agent-harness #:agent-state
    #:register-agent-target #:unregister-agent-target #:list-agent-targets #:find-agent-target
-   #:default-agent-target #:jump-to-agent
+   #:default-agent-target #:active-agent-target #:*agent-target* #:jump-to-agent
+   #:agent-context-summary #:push-attention-item #:list-attention-items
    ;; Dispatch
    #:present-to-agent #:agent-dispatch-record #:dispatch-id #:dispatch-target #:dispatch-object
    #:dispatch-packet #:dispatch-prompt #:dispatch-message #:dispatch-status #:dispatch-detail
@@ -45,7 +46,7 @@
    #:find-attention-item #:resolve-attention-item #:pending-attention-count
    #:approve-attention-item #:deny-attention-item
    ;; Desktop integration
-   #:agentic-desk #:agentic-desk-app #:open-agentic-desk #:show-agentic-desk
+   #:open-agent-desk #:open-agentic-desk #:show-agentic-desk
    #:register-agentic-front-panel-widget #:agentic-poll #:post-to-desktop
    #:sync-side2-agents #:*side2-bridge-p* #:reset-agentic-state))
 (in-package #:generix.agentic)
@@ -918,8 +919,6 @@ again after loading the Process Inspector or File Browser later."
 (defvar *dispatch-history-limit* 64 "Dispatch records kept. Each holds its payload object.")
 (defvar *resolved-limit* 32 "Resolved attention items kept.")
 (defvar *staged* nil "NIL, or a one-element list holding the object the desk sends.")
-(defvar *desks* nil "Open Agent Desk applications.")
-(defvar *desk-window* nil)
 (defvar *badges* nil "Weak pointers to mounted Front Panel badges.")
 (declaim (type fixnum *pending-count*))
 (defvar *pending-count* 0)
@@ -945,10 +944,10 @@ again after loading the Process Inspector or File Browser later."
       (post-to-desktop function))
   nil)
 
-(declaim (ftype function update-desk update-badges list-pending-attention attention-item-kind))
+(declaim (ftype function update-badges list-pending-attention attention-item-kind))
 
 (defun agentic-changed ()
-  "Republish queue counts to the badge and every open desk."
+  "Republish queue counts to the mounted badges."
   (if (plusp *batch-depth*)
       (setf *batch-dirty* t)
       (let ((pending (list-pending-attention)))
@@ -959,8 +958,7 @@ again after loading the Process Inspector or File Browser later."
                                    :alert)
                                   ((every (lambda (item) (eq (attention-item-kind item) :completed)) pending) :done)
                                   (t :waiting)))
-        (update-badges)
-        (mapc #'update-desk *desks*)))
+        (update-badges)))
   nil)
 
 (defun note-change ()
@@ -1078,6 +1076,12 @@ recently, else the first registered."
     (note-change)
     target))
 
+(defvar *agent-target* nil "Dynamically selected target designator for PRESENT-TO-AGENT.")
+
+(defun active-agent-target ()
+  "Return the dynamically selected target or the desktop default."
+  (if *agent-target* (find-agent-target *agent-target*) (default-agent-target)))
+
 (defun agent-window (target)
   (let ((engine (desktop-engine)) (key (agent-target-window target)))
     (when (and engine key)
@@ -1091,7 +1095,7 @@ recently, else the first registered."
 (declaim (ftype function show-agentic-desk))
 
 (define-command jump-to-agent ((target agent-target)) ()
-  "Go to the agent: its own jump action, else its window, else its row on the Agent Desk."
+  "Go to the agent: its own jump action, else its window, else Side2 Mission Control."
   (let ((target (find-agent-target target)))
     (when target
       (let ((entry (agent-window target)) (engine (desktop-engine)))
@@ -1386,10 +1390,9 @@ record and announced in the attention queue."
 (defun present-to-agent (object &key target prompt (detail-level :standard) format (notify t))
   "Describe OBJECT with SERIALIZE-FOR-AGENT and send it, after PROMPT if given,
 to TARGET: an AGENT-TARGET, its id or name, or by default DEFAULT-AGENT-TARGET.
-Returns the AGENT-DISPATCH-RECORD, which is also added to the history shown on
-the Agent Desk. A missing target or a failed transport is recorded as a :FAILED
+Returns the AGENT-DISPATCH-RECORD, which is also added to LIST-DISPATCH-HISTORY. A missing target or a failed transport is recorded as a :FAILED
 dispatch, not signalled. FORMAT overrides the target's :MARKDOWN or :SEXP."
-  (let* ((target (if target (find-agent-target target) (default-agent-target)))
+  (let* ((target (if target (find-agent-target target) (active-agent-target)))
          (packet (serialize-for-agent object :detail-level detail-level))
          (prompt (and prompt (let ((text (string-trim '(#\Space #\Tab #\Newline #\Return)
                                                       (princ-to-string prompt))))
@@ -1412,7 +1415,7 @@ dispatch, not signalled. FORMAT overrides the target's :MARKDOWN or :SEXP."
  #.(or *compile-file-truename* *load-truename*))
 
 (define-command stage-for-agent ((object presentation-object)) ()
-  "Stage OBJECT as the context that SEND OBJECT on the Agent Desk sends."
+  "Keep OBJECT available as context for a later dispatch."
   (setf *staged* (list object))
   (note-change)
   object)
@@ -1709,7 +1712,7 @@ reads two variables and allocates nothing."
     (canvas-draw-text canvas (ui-label-text node) (+ x 23) (- middle 8) (bevel-ramp-fg ramp) :font :ui)))
 
 (defmethod ui-mouse-doc ((node attention-badge))
-  (values (format nil "~D agent item~:P waiting" *pending-count*) "Open the Attention Queue"
+  (values (format nil "~D agent item~:P waiting" *pending-count*) "Open Side2 Mission Control"
           "Splice into Listener" "Inspect"))
 
 (defun build-attention-badge ()
@@ -1732,252 +1735,48 @@ reads two variables and allocates nothing."
 
 (defun register-agentic-front-panel-widget (&key (bar :front-panel) (slot :left) (order 0) (width 116))
   "Mount the attention badge on a desktop bar: an LED, the live count of
-pending items, and a click that opens the Attention Queue. Calling it again
+pending items, and a click that opens Side2 Mission Control. Calling it again
 replaces the mounted badge and keeps the user's bar layout."
   (fp:define-bar-widget :agent-attention :bar bar :slot slot :order order :width width
                                          :builder 'build-attention-badge
-                                         :doc "Agents waiting for approval or an answer. Open the Attention Queue."))
+                                         :doc "Agents waiting for approval or an answer. Open Side2 Mission Control."))
 
+;;; Compatibility commands and protocol conveniences
 ;;; ---------------------------------------------------------------------------
-;;; 14. Agent Desk
-;;; ---------------------------------------------------------------------------
-
-(defgeneric led-ink (object theme)
-  (:documentation "The LED colour that stands for OBJECT's state."))
-(defmethod led-ink ((object t) theme) (theme-muted-fg theme))
-(defmethod led-ink ((target agent-target) theme)
-  (ecase (agent-target-state target)
-    (:idle (theme-muted-fg theme)) (:working (theme-ok-fg theme))
-    (:waiting-approval (theme-warn-fg theme)) (:blocked (theme-err-fg theme))))
-(defmethod led-ink ((item agent-attention-item) theme)
-  (cond ((eq :resolved (attention-item-status item)) (theme-muted-fg theme))
-        ((eq :completed (attention-item-kind item)) (theme-ok-fg theme))
-        ((member (attention-item-kind item) '(:approval :question)) (theme-warn-fg theme))
-        (t (theme-err-fg theme))))
-(defmethod led-ink ((record agent-dispatch-record) theme)
-  (ecase (dispatch-status record)
-    (:delivered (theme-ok-fg theme)) (:pending (theme-warn-fg theme)) (:failed (theme-err-fg theme))))
-
-(defclass state-led (ui-node) ()
-  (:default-initargs :min-w 16 :min-h 24)
-  (:documentation "A square lamp coloured by LED-INK of the node's object."))
-(defmethod ui-render ((node state-led) canvas theme root)
-  (let ((x (+ 3 (ui-draw-x node root))) (y (+ 7 (ui-draw-y node root))))
-    (canvas-fill-rect canvas x y 10 10 (led-ink (ui-object node) theme))
-    (canvas-stroke-rect canvas x y 10 10 1 (bevel-ramp-lo (theme-chrome-ramp theme)))))
-
-(defclass agentic-desk-app (ui-window-app)
-  ((tabs :accessor desk-tabs)
-   (queue :initform (make-instance 'ui-vstack :gap 2 :padding 6) :reader desk-queue)
-   (agents :initform (make-instance 'ui-vstack :gap 2 :padding 2) :reader desk-agents)
-   (history :initform (make-instance 'ui-vstack :gap 2 :padding 6) :reader desk-history)
-   (staged :initform (make-instance 'ui-hstack :gap 6 :padding 0) :reader desk-staged)
-   (prompt :accessor desk-prompt)
-   (status :initform (make-instance 'ui-label :id :status :text "Ready") :reader desk-status))
-  (:default-initargs :title "Agent Desk")
-  (:documentation "Attention queue, registered agents and dispatch history in one window."))
-
-(defun text-label (text &rest initargs)
-  (apply #'make-instance 'ui-label :text text initargs))
-
-(defun set-status (app text)
-  (setf (ui-label-text (desk-status app)) (one-line text 110)))
-
-(defun desk-resolve (app item key)
-  (multiple-value-bind (done problem) (resolve-attention-item item key)
-    (set-status app (cond ((null done) problem)
-                          ((eq :resolved (attention-item-status item))
-                           (format nil "~A: ~A" (action-label item key) (attention-item-title item)))
-                          (t (format nil "~A: ~A" (action-label item key) (attention-item-agent-name item)))))))
-
-(defun attention-row (app item)
-  (make-instance 'ui-vstack :gap 2 :padding 2 :children
-    (list (make-instance 'ui-hstack :gap 6 :padding 0 :children
-            (list (make-instance 'state-led :object item)
-                  (make-instance 'ui-presentation-chip
-                                 :id (list :attention (attention-item-id item) :chip) :object item
-                                 :label (format nil "~A  ~A" (attention-item-kind item)
-                                                (clip (attention-item-agent-name item) 22)))
-                  (text-label (clock-label (attention-item-created-ms item)))
-                  (text-label (one-line (attention-item-title item) 56))))
-          (make-instance 'ui-hstack :gap 6 :padding 0 :children
-            (append
-             (loop for key in (ordered-action-keys item)
-                   collect (let ((key key))
-                             (make-instance 'ui-button
-                                            :id (list :attention (attention-item-id item) key)
-                                            :label (action-label item key) :primary (eq key :approve)
-                                            :action (lambda (node)
-                                                      (declare (ignore node))
-                                                      (desk-resolve app item key)))))
-             (list (text-label (one-line (attention-item-summary item) 64)))))
-          (make-instance 'ui-divider))))
-
-(defun resolved-row (item)
-  (make-instance 'ui-hstack :gap 6 :padding 0 :children
-    (list (make-instance 'state-led :object item)
-          (make-instance 'ui-presentation-chip
-                         :object item
-                         :label (format nil "~(~A~)  ~A" (attention-item-resolution item)
-                                        (clip (attention-item-agent-name item) 22)))
-          (text-label (clock-label (or (attention-item-resolved-ms item) (attention-item-created-ms item))))
-          (text-label (one-line (attention-item-title item) 56)))))
-
-(defun queue-rows (app pending)
-  (append (if pending
-              (loop for item in pending collect (attention-row app item))
-              (list (text-label "No agent is waiting for you.")))
-          (let ((done (resolved-attention-items)))
-            (when done
-              (cons (text-label "Recently resolved")
-                    (mapcar #'resolved-row (subseq done 0 (min 5 (length done)))))))))
-
-(defun inspected-object ()
-  "Values: the object the Object Inspector shows, and whether it shows one."
-  (let* ((s session:*active-session*)
-         (window (and s (ignore-errors (session:session-inspector-win s)))))
-    (when (and window (win:native-window-live-p window))
-      (let ((app (win:native-window-app window)))
-        (when (generix.apps::inspector-chosen-p app)
-          (values (generix.apps:inspector-app-target app) t))))))
-
-(defun dispatch-summary (record)
-  (format nil "~A ~A: ~A~@[ (~A)~]"
-          (ecase (dispatch-status record)
-            (:delivered "Sent to") (:pending "Sending to") (:failed "Could not send to"))
-          (dispatch-target-name record) (packet-title (dispatch-packet record))
-          (and (plusp (length (dispatch-detail record))) (dispatch-detail record))))
-
-(defun desk-send (app target)
-  "Send the staged object with the prompt, or the prompt alone, to TARGET."
-  (let ((prompt (string-trim " " (ui-value (desk-prompt app)))))
-    (cond ((null target) (set-status app "Register an agent target first."))
-          ((and (null *staged*) (zerop (length prompt)))
-           (set-status app "Stage an object or type a prompt first."))
-          (t (set-status app (dispatch-summary
-                              (if *staged*
-                                  (present-to-agent (car *staged*) :target target :prompt prompt)
-                                  (present-to-agent prompt :target target))))))))
-
-(defun staged-row (app)
-  (list (text-label "Object" :min-w 56)
-        (if *staged*
-            (make-instance 'ui-presentation-chip :id :staged :object (car *staged*)
-                                                 :label (clip (object-label (car *staged*)) 44))
-            (text-label "Nothing staged"))
-        (make-instance 'ui-button :id :stage-inspected :label "STAGE INSPECTED"
-                       :action (lambda (node)
-                                 (declare (ignore node))
-                                 (multiple-value-bind (object found) (inspected-object)
-                                   (cond (found (stage-for-agent object)
-                                                (set-status app (format nil "Staged ~A" (object-label object))))
-                                         (t (set-status app "The Inspector shows no object."))))))
-        (make-instance 'ui-button :id :unstage :label "CLEAR" :enabled-p (and *staged* t)
-                       :action (lambda (node)
-                                 (declare (ignore node))
-                                 (unstage-agent-object)
-                                 (set-status app "Nothing staged")))))
-
-(defun agent-row (app target)
-  (let ((id (agent-target-id target)))
-    (make-instance 'ui-hstack :gap 6 :padding 0 :children
-      (list (make-instance 'state-led :object target)
-            (make-instance 'ui-presentation-chip :id (list :agent id :chip) :object target :min-w 170
-                                                 :label (clip (agent-target-name target) 22)
-                                                 :primary (eq target (default-agent-target)))
-            (text-label (string-downcase (agent-target-harness target)) :min-w 56)
-            (text-label (substitute #\Space #\- (string-downcase (agent-target-state target))) :min-w 124)
-            (make-instance 'ui-button :id (list :agent id :send) :label "SEND OBJECT"
-                           :action (lambda (node) (declare (ignore node)) (desk-send app target)))
-            (make-instance 'ui-button :id (list :agent id :jump) :label "JUMP"
-                           :action (lambda (node)
-                                     (declare (ignore node))
-                                     (jump-to-agent target)
-                                     (set-status app (format nil "Jumped to ~A" (agent-target-name target)))))
-            (text-label (one-line (let ((detail (agent-target-detail target)))
-                                    (if (plusp (length detail)) detail
-                                        (or (agent-target-workspace-path target) "")))
-                                  40))))))
-
-(defun history-row (record)
-  (make-instance 'ui-hstack :gap 6 :padding 0 :children
-    (list (make-instance 'state-led :object record)
-          (make-instance 'ui-presentation-chip :id (list :dispatch (dispatch-id record) :chip)
-                                               :object record :min-w 170
-                                               :label (format nil "#~D to ~A" (dispatch-id record)
-                                                              (clip (dispatch-target-name record) 18)))
-          (text-label (clock-label (dispatch-created-ms record)))
-          (text-label (format nil "~(~A~), ~:D chars" (dispatch-status record)
-                              (length (dispatch-message record)))
-                      :min-w 150)
-          (make-instance 'ui-presentation-chip :id (list :dispatch (dispatch-id record) :payload)
-                                               :object (dispatch-object record)
-                                               :label (clip (packet-title (dispatch-packet record)) 44)))))
-
-(defun update-desk (app)
-  (let ((pending (list-pending-attention)))
-    (ui-rebuild-children (desk-queue app) (queue-rows app pending))
-    (ui-rebuild-children (desk-agents app)
-                         (or (loop for target in *agent-targets* collect (agent-row app target))
-                             (list (text-label "No agent is registered. See REGISTER-AGENT-TARGET."))))
-    (ui-rebuild-children (desk-history app)
-                         (or (mapcar #'history-row *dispatch-history*)
-                             (list (text-label "Nothing has been presented to an agent yet."))))
-    (ui-rebuild-children (desk-staged app) (staged-row app))
-    (setf (slot-value (desk-tabs app) 'generix.ui::titles)
-          (list (format nil "Queue (~D)" (length pending))
-                (format nil "Agents (~D)" (length *agent-targets*))
-                (format nil "History (~D)" (length *dispatch-history*))))
-    (ui-invalidate (desk-tabs app))))
-
-(defmethod initialize-instance :after ((app agentic-desk-app) &key)
-  (let* ((prompt (make-instance 'ui-text-input :id :prompt :weight 1 :value ""
-                                               :action (lambda (node)
-                                                         (declare (ignore node))
-                                                         (desk-send app (default-agent-target)))))
-         (tabs (make-instance 'ui-tab-view :id :tabs :weight 1 :titles (list "Queue" "Agents" "History")
-                 :children
-                 (list (make-instance 'ui-scroll-view :children (list (desk-queue app)))
-                       (make-instance 'ui-vstack :gap 4 :padding 6 :children
-                         (list (desk-staged app)
-                               (make-instance 'ui-hstack :gap 6 :padding 0 :children
-                                 (list (text-label "Prompt" :min-w 56) prompt))
-                               (make-instance 'ui-divider)
-                               (make-instance 'ui-scroll-view :weight 1 :children (list (desk-agents app)))))
-                       (make-instance 'ui-scroll-view :children (list (desk-history app)))))))
-    (setf (desk-tabs app) tabs (desk-prompt app) prompt)
-    (ui-attach (ui-app-root app)
-               (make-instance 'ui-vstack :gap 4 :padding 8 :children (list tabs (desk-status app))))
-    (push app *desks*)
-    (update-desk app)))
-
-(defmethod win:app-window-closing :after ((app agentic-desk-app) window)
-  (setf *desks* (delete app *desks*))
-  (when (eq window *desk-window*) (setf *desk-window* nil)))
-
-(define-application agentic-desk (:title "Agent Desk" :default-activity :dev)
-  "Approve, answer and dispatch: every agent's pending requests, the registered agents, and what was sent to them."
-  (make-instance 'agentic-desk-app))
 
 (defun show-agentic-desk (&optional tab)
-  "Open the Agent Desk, or focus the one that is open, on TAB: :QUEUE, :AGENTS or :HISTORY."
-  (let* ((s session:*active-session*) (engine (desktop-engine)))
-    (when engine
-      (unless (and *desk-window* (win:native-window-live-p *desk-window*))
-        (setf *desk-window* (win:launch-application 'agentic-desk engine))
-        (push *desk-window* (session:session-native-windows s)))
-      (let ((entry (win:window-entry *desk-window*)) (app (win:native-window-app *desk-window*)))
-        (unless (eq (t1:surface-entry-activity entry) (t1:engine-active-activity engine))
-          (t1:engine-set-activity engine (t1:surface-entry-activity entry)))
-        (invoke-command 'session:focus-window entry)
-        (when tab
-          (setf (ui-selected-index (desk-tabs app)) (or (position tab '(:queue :agents :history)) 0)))
-        *desk-window*))))
+  "Compatibility entry point for callers of the former desk."
+  (declare (ignore tab))
+  (if (and (find-application 'generix.side2-ui:side2-mission-control)
+           (find-command 'open-side2-mission-control))
+      (invoke-command 'open-side2-mission-control nil)
+      (progn (format *trace-output* "~&Side2 Mission Control is unavailable.~%") nil)))
 
-(define-command open-agentic-desk ((object presentation-object)) ()
-  "Open or focus the Agent Desk: attention queue, agents and dispatch history."
+(define-command open-agent-desk ((object presentation-object)) ()
+  "Open Side2 Mission Control."
   (declare (ignore object))
   (show-agentic-desk))
+
+(define-command open-agentic-desk ((object presentation-object)) ()
+  "Compatibility name for OPEN-AGENT-DESK."
+  (open-agent-desk object))
+
+;; Reloads share the application registry with the previous definition.
+(remhash 'agentic-desk generix.protocol::*applications*)
+
+(defun agent-context-summary (&optional (object (let ((engine (desktop-engine)))
+                                               (when engine
+                                                 (t1:engine-find-activity engine (t1:engine-active-activity engine))))))
+  "Return a brief Markdown context packet for OBJECT."
+  (packet-markdown (serialize-for-agent object :detail-level :brief)))
+
+(defun push-attention-item (&rest arguments)
+  "Queue an item with the keyword arguments of ENQUEUE-ATTENTION-ITEM."
+  (apply #'enqueue-attention-item arguments))
+
+(defun list-attention-items ()
+  "Return a snapshot of the retained queue, including resolved items, newest first."
+  (copy-list *attention-items*))
 
 (defun reset-agentic-state ()
   "Forget every target, attention item and dispatch. For tests and a clean restart."

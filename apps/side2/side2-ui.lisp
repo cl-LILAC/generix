@@ -1,5 +1,24 @@
 (in-package #:generix.side2-ui)
 
+(export 'open-side2-mission-control :generix.side2)
+(export '(make-side2-workbench-view side2-workbench-badge side2-workbench-poll))
+
+(defvar *badge-generation* -1)
+(defvar *workbench-badge* "OFF")
+
+(defun side2-workbench-badge ()
+  "Return the cached rail label. Only a model change requires a new summary."
+  (let ((generation (side2-model-generation)))
+    (unless (= generation *badge-generation*)
+      (multiple-value-bind (blocked working idle prompts link) (side2-agent-summary)
+        (declare (ignore idle prompts))
+        (setf *workbench-badge* (cond ((plusp blocked) (format nil "~D BLK" blocked))
+                                      ((plusp working) (format nil "~D RUN" working))
+                                      ((eq link :connected) "ON")
+                                      (t "OFF"))
+              *badge-generation* generation))))
+  *workbench-badge*)
+
 ;;; Side2 Mission Control: a retained generix.ui view of the side2d object
 ;;; model, plus the desktop toasts for agents that need the user.
 ;;;
@@ -117,6 +136,7 @@ opened a prompt gets the prompt toast only."
    (job-generation :initform 0 :accessor job-generation)
    (closed :initform nil :accessor closed-p)
    ;; Terminal
+   (observed-terminal :initform nil :accessor observed-terminal)
    (term-choice :initform nil :accessor term-choice)
    (term-note :initform "" :accessor term-note)
    (term-claim :initform nil :accessor term-claim)
@@ -1027,11 +1047,21 @@ the first buffer with something to review."
         (review-hunk app)
         (setf (review-hunk app) (first hunks)))))
 
+(defvar *buffer-readers* (make-hash-table))
+(defvar *terminal-readers* (make-hash-table))
+
+(defun release-reader (object readers release)
+  (when (and object (zerop (decf (gethash object readers 1))))
+    (remhash object readers)
+    (funcall release object)))
+
 (defun sync-review-watch (app buffer)
   "Follow BUFFER's text only while the Reviewer is the tab on screen."
   (let ((wanted (and (reviewer-shown-p app) (not (closed-p app)) buffer)))
     (dolist (old (watched-buffers app))
-      (unless (eq old wanted) (side2-unwatch-buffer old)))
+      (unless (eq old wanted) (release-reader old *buffer-readers* #'side2-unwatch-buffer)))
+    (when (and wanted (not (member wanted (watched-buffers app))))
+      (incf (gethash wanted *buffer-readers* 0)))
     (setf (watched-buffers app) (and wanted (list wanted)))
     (when (and wanted (not (side2-buffer-watched-p wanted)))
       (side2-watch-buffer wanted))))
@@ -1162,7 +1192,7 @@ the first buffer with something to review."
            (collapse (and (or shown (terminal-shown-p app)) (null (side2-open-prompts)))))
       (unless (eq collapse (and (generix.ui::split-collapsed-p right) t))
         (setf (generix.ui::split-collapsed-p right) collapse)
-        (generix.ui::repair-root (ui-app-root app))))
+        (generix.ui::repair-root (ui-root-of right))))
     (set-rows (widget app :review-buffers) (review-buffer-rows))
     (set-rows (widget app :review-hunks) (review-hunk-rows app buffer))
     (set-rows (widget app :review-notes) (review-note-rows buffer))
@@ -1305,7 +1335,8 @@ reviewer wrote, and the sandbox verdict if there is a current one."
   (loop for (nil evaluator) on (evaluators app) by #'cddr
         do (ignore-errors (generix.workbench-eval:close-evaluator evaluator)))
   (setf (evaluators app) nil)
-  (mapc #'side2-unwatch-buffer (shiftf (watched-buffers app) nil)))
+  (dolist (buffer (shiftf (watched-buffers app) nil))
+    (release-reader buffer *buffer-readers* #'side2-unwatch-buffer)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Terminal: the grid widget
@@ -1726,13 +1757,17 @@ steady path allocates nothing."
 
 (defun focus-terminal (app)
   "Header controls act on the terminal: typing goes on where it was."
-  (ui-focus (ui-app-root app) (widget app :terminal-view)))
+  (let* ((node (widget app :terminal-view)) (root (ui-root-of node)))
+    (when root (ui-focus root node))))
 
 (defun toggle-terminal-claim (app on)
   (setf (term-note app) "")
   (if on (claim-terminal-size app) (release-terminal-claim app))
   (refresh-terminal-status app)
   (focus-terminal app))
+
+(defun release-observed-terminal (app)
+  (release-reader (shiftf (observed-terminal app) nil) *terminal-readers* #'side2-detach-terminal))
 
 (defun show-terminal (app terminal)
   "Make TERMINAL the one the view shows. The one it showed is detached, and
@@ -1741,7 +1776,7 @@ gets back any size claimed for it."
     (unless (eq old terminal)
       (when old
         (when (eq old (term-claim app)) (release-terminal-claim app))
-        (side2-detach-terminal old))
+        (release-observed-terminal app))
       (setf (term-terminal node) terminal (term-note app) "" (term-wheel node) 0)
       (fill (term-key node) -1)
       (ui-invalidate node))))
@@ -1760,13 +1795,16 @@ gets back any size claimed for it."
     (show-terminal app terminal)
     ;; Only a terminal the user is looking at is attached.
     (when terminal
-      (cond ((and shown (not (side2-terminal-attached-p terminal)))
-             (multiple-value-bind (attached problem) (side2-attach-terminal terminal)
-               (setf (term-note app) (if attached "" (or problem "")))
-               (fill (term-key node) -1)
-               (ui-invalidate node)))
-            ((and (not shown) (side2-terminal-attached-p terminal))
-             (side2-detach-terminal terminal))))
+      (cond (shown
+             (unless (eq terminal (observed-terminal app))
+               (incf (gethash terminal *terminal-readers* 0))
+               (setf (observed-terminal app) terminal))
+             (unless (side2-terminal-attached-p terminal)
+               (multiple-value-bind (attached problem) (side2-attach-terminal terminal)
+                 (setf (term-note app) (if attached "" (or problem "")))
+                 (fill (term-key node) -1)
+                 (ui-invalidate node))))
+            (t (release-observed-terminal app))))
     (set-text (widget app :term-session)
               (if terminal
                   (format nil "~A  (~D/~D)" (terminal-name terminal)
@@ -1801,7 +1839,10 @@ and no new layout this compares two counters."
                            (= state (aref key +tk-shown-state+))
                            (= offset (aref key +tk-offset+)) (= total (aref key +tk-total+)))
                 (refresh-terminal-status app)))
-            (terminal-paint-dirty app node terminal cols rows state)))))))
+            ;; The host owns damage tracking and clipping for an embedded grid.
+            (if (eq (ui-root-of node) (ui-app-root app))
+                (terminal-paint-dirty app node terminal cols rows state)
+                (ui-invalidate node))))))))
 
 (defun build-terminal (app)
   "The Terminal tab: two header rows for the session and the terminal's screen."
@@ -1843,7 +1884,7 @@ and no new layout this compares two counters."
       (let ((terminal (term-terminal node)))
         (when terminal
           (when (eq terminal (term-claim app)) (release-terminal-claim app))
-          (side2-detach-terminal terminal)))
+          (release-observed-terminal app)))
       (setf (term-terminal node) nil)
       (release-terminal-view node))))
 
@@ -2155,7 +2196,7 @@ user turned pairing on."
 (defun ensure-workspace-controls (app)
   "Give a Mission Control built before the Hosts bar and the layout buttons
 existed both of them."
-  (let* ((main (first (ui-children (ui-app-root app))))
+  (let* ((main (or (widget app :body) (first (ui-children (ui-app-root app)))))
          (rows (and main (ui-children main)))
          (toolbar (first rows)))
     (when rows
@@ -2368,7 +2409,7 @@ Activity pairing switch, and with the Terminal tab shown two counters more."
   (setf (card-key app) :unset)
   (refresh-card app))
 
-(defmethod initialize-instance :after ((app mission-control-app) &key)
+(defmethod initialize-instance :after ((app mission-control-app) &key embedded on-pop-out)
   (let* ((tree (control app 'ui-tree :tree :headers '("Daemons / Spaces / Tabs / Panes")
                         :action (lambda (n) (pick-tree-row app (ui-value n)))))
          (agents (control app 'ui-table :agents :headers '("Agent" "State" "Detail")
@@ -2417,10 +2458,12 @@ Activity pairing switch, and with the Terminal tab shown two counters more."
                          (build-sync-toggle app)
                          (control app 'status-badge :link)
                          (control app 'status-badge :detail :weight 1))))
-    (ui-attach (ui-app-root app)
-               (column toolbar (build-hosts-bar app) (control app 'ui-hstack :chips) outer))
+    (when on-pop-out (ui-attach toolbar (button "POP OUT" on-pop-out :id :pop-out)))
+    (let ((body (control app 'ui-vstack :body :weight 1 :children
+                         (list toolbar (build-hosts-bar app) (control app 'ui-hstack :chips) outer))))
+      (unless embedded (ui-attach (ui-app-root app) body)))
     (mission-control-sync app)
-    (ui-focus (ui-app-root app) tabs)))
+    (unless embedded (ui-focus (ui-app-root app) tabs))))
 
 (defmethod app-window-closing :after ((app mission-control-app) win)
   (close-reviewer app)
@@ -2431,3 +2474,50 @@ Activity pairing switch, and with the Terminal tab shown two counters more."
     (:title "Side2 Mission Control" :default-activity :dev)
   "Watch side2d spaces, tabs and coding agents live, and answer their questions."
   (make-instance 'mission-control-app))
+
+;;; Keep foreign terminal storage and review jobs only for mounted views.
+;;; Standalone windows continue to use their window close and session sync hooks.
+(defclass workbench-mission-control (ui-vstack)
+  ((app :initarg :app :reader embedded-control))
+  (:default-initargs :weight 1 :gap 0 :padding 0))
+
+(defvar *mounted-controls* nil)
+
+(defmethod ui-layout :after ((view workbench-mission-control) x y w h)
+  (when (and (ui-root-of view) (not (member view *mounted-controls*)))
+    (let ((app (embedded-control view)))
+      (unless *mounted-controls*
+        (generix.session:register-session-poller :side2-view-cleanup 'prune-controls))
+      (push view *mounted-controls*)
+      (setf (closed-p app) nil (seen-generation app) -1))))
+
+(defun retire-control (view)
+  (let ((app (embedded-control view)))
+    (close-reviewer app)
+    (close-terminal app))
+  (setf *mounted-controls* (delete view *mounted-controls*))
+  (unless *mounted-controls*
+    (generix.session:unregister-session-poller :side2-view-cleanup)))
+
+(defun prune-controls (session)
+  (declare (ignore session))
+  (dolist (view *mounted-controls*)
+    (let* ((root (ui-root-of view)) (win (and root (generix.ui::root-window root))))
+      (when (or (null root) (and win (not (native-window-live-p win))))
+        (retire-control view)))))
+
+(defmethod app-window-closing :before ((app ui-window-app) win)
+  (declare (ignore win))
+  (dolist (view *mounted-controls*)
+    (when (eq (ui-root-of view) (ui-app-root app)) (retire-control view))))
+
+(defun side2-workbench-poll ()
+  "After the session drains Side2 events, synchronize the mounted Mission Control bodies."
+  (prune-controls nil)
+  (dolist (view *mounted-controls*) (mission-control-sync (embedded-control view))))
+
+(defun make-side2-workbench-view (&key on-pop-out)
+  "Return a mountable Mission Control body. ON-POP-OUT is a nullary callback."
+  (ensure-side2-connection)
+  (let ((app (make-instance 'mission-control-app :embedded t :on-pop-out on-pop-out)))
+    (make-instance 'workbench-mission-control :app app :children (list (widget app :body)))))
