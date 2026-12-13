@@ -43,6 +43,7 @@
    (code :reader workbench-code)
    (docs-section :initform :protocols :accessor docs-section)
    (docs-change-test :initform nil :accessor docs-change-test)
+   (extension-error-p :initform nil :accessor extension-error-p)
    (doc-splices :initform nil :accessor doc-splices)
    (buffers :initform nil :accessor documents)
    (lessons :initform nil :accessor lessons)
@@ -78,12 +79,24 @@
 (defun status (app text) (setf (ui-label-text (widget app :status)) text))
 
 (defclass toolbar-badge (ui-label) ())
+(defmethod ui-measure ((node toolbar-badge) w h)
+  (declare (ignore w h))
+  ;; Weighted status badges flex to fill spare header space instead of pushing
+  ;; neighboring action buttons off-screen when displaying long messages.
+  (values (max (ui-min-w node)
+               (if (plusp (ui-weight node))
+                   80
+                   (+ 12 (measure-text (ui-label-text node) :font :ui))))
+          24))
 (defmethod ui-render ((node toolbar-badge) canvas theme root)
-  (let ((ramp (theme-chrome-ramp theme)))
-    (canvas-fill-bevel-rect canvas (ui-draw-x node root) (ui-draw-y node root)
-                            (ui-w node) (ui-h node) (bevel-ramp-base ramp)
+  (let ((ramp (theme-chrome-ramp theme))
+        (x (ui-draw-x node root)) (y (ui-draw-y node root))
+        (w (ui-w node)) (h (ui-h node)))
+    (canvas-fill-bevel-rect canvas x y w h (bevel-ramp-base ramp)
                             (bevel-ramp-hi ramp) (bevel-ramp-lo ramp) :sunken-p t)
-    (call-next-method)))
+    (with-canvas-clip (canvas (+ x 2) (+ y 2) (max 0 (- w 4)) (max 0 (- h 4)))
+      (canvas-draw-text canvas (ui-label-text node) (+ x 5) (+ y 4)
+                        (bevel-ramp-fg ramp) :font :ui))))
 
 ;;; A paragraph wraps against its assigned viewport rather than setting the
 ;;; minimum width of the navigation pane to the length of a lesson prompt.
@@ -223,6 +236,7 @@ defined with, or else the bundled icon that shares its name, or NIL."
 
 (defun extension-problem (spec app condition)
   (when (extension-error-handler spec) (funcall (extension-error-handler spec) condition))
+  (setf (extension-error-p app) t)
   (status app (princ-to-string condition)))
 (defun call-extension (spec function app)
   (when function
@@ -1460,6 +1474,9 @@ One column stays free for the cursor after the last character of a row."
           (ui-invalidate (ui-app-root app) :layout t))))))
 
 (defun refresh-one-workbench (app)
+  (when (extension-error-p app)
+    (setf (extension-error-p app) nil)
+    (status app "Ready"))
   (let* ((modes (list-workbench-modes)) (drawers (list-workbench-drawers))
          (center (widget app :center)) (right (widget app :right))
          (focus (ui-focused-node (ui-app-root app)))
