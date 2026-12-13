@@ -219,8 +219,8 @@
       (coerce (+ x (surface-entry-x entry) (generix.ui::root-origin-x root)) 'single-float)
       (coerce (+ y (surface-entry-y entry) (generix.ui::root-origin-y root)) 'single-float))
     (pump)))
-(defun press (button state)
-  (hal-inject-pointer-button (session-backend *session*) button state 0)
+(defun press (button state &optional (mods 0))
+  (hal-inject-pointer-button (session-backend *session*) button state mods)
   (pump))
 (defun drop-stale-toast-boxes ()
   "Works around a Generix bug in code this suite does not own: when the last
@@ -228,11 +228,11 @@ toast goes, %sync-notifications hides the toast layer but leaves
 *toast-hit-boxes* behind, so clicks where a toast used to be never reach the
 window under it. Mission Control's last tabs sit in that corner."
   (unless (list-notifications) (setf generix.notifications::*toast-hit-boxes* nil)))
-(defun click (node &optional (button 272))
+(defun click (node &optional (button 272) (mods 0))
   (drop-stale-toast-boxes)
   (pump 2)
   (at (+ (ui-x node) 5) (+ (ui-y node) 6))
-  (press button 1) (press button 0))
+  (press button 1 mods) (press button 0 mods))
 
 (defun hex-octets (hex)
   (let ((octets (make-array (floor (length hex) 2) :element-type '(unsigned-byte 8))))
@@ -608,10 +608,10 @@ window under it. Mission Control's last tabs sit in that corner."
 
 (defun presentation-tests ()
   (let ((eng (session-engine *session*)))
-    (click (row-for :agents (agent 2)) 273)
+    (click (row-for :agents (agent 2)) 273 #x40)
     (pump 4)
     (let ((inspector (session-inspector-win *session*)))
-      (check "Right-click on an agent row opens it in the Object Inspector"
+      (check "Super+right-click on an agent row opens it in the Object Inspector"
         (and (native-window-live-p inspector)
              (eq (agent 2) (apps:inspector-app-target (native-window-app inspector)))
              (eq 'side2-agent (apps:inspector-app-target-type (native-window-app inspector)))))
@@ -896,13 +896,13 @@ window under it. Mission Control's last tabs sit in that corner."
     (pump 2)
     (at (+ (ui-x tabs) (* index (generix.ui::tab-width tabs)) 8) (+ (ui-y tabs) 8))
     (press 272 1) (press 272 0) (pump 3)))
-(defun click-view-row (row &optional (button 272))
+(defun click-view-row (row &optional (button 272) (mods 0))
   (let ((scroll (find-id :review-scroll)))
     (drop-stale-toast-boxes)
     (pump 2)
     (at (+ (ui-x scroll) mc::*review-gutter* 40)
         (+ (ui-y (review-node)) 3 (* (position row (mc::view-rows (review-node))) mc::*review-row-height*) 8))
-    (press button 1) (press button 0) (pump 2)))
+    (press button 1 mods) (press button 0 mods) (pump 2)))
 (defun select-hunk (hunk)
   (click (row-for :review-hunks hunk))
   (pump 2)
@@ -1138,10 +1138,10 @@ steps ran while the worker was busy."
              (search "tidy geometry #2" (nth-value 1 (present-object hunk)))
              (search "error 10:" (nth-value 1 (present-object problem)))
              (search "line 6" (nth-value 1 (present-object note)))))
-      (click-view-row (view-row :context 3) 273)
+      (click-view-row (view-row :context 3) 273 #x40)
       (pump 4)
       (let ((inspector (session-inspector-win *session*)))
-        (check "Right-click on a marked line opens its diagnostic in the Object Inspector"
+        (check "Super+right-click on a marked line opens its diagnostic in the Object Inspector"
           (and (native-window-live-p inspector)
                (eq warning (apps:inspector-app-target (native-window-app inspector)))))
         (dolist (object (list buffer (side2-hunk-proposal hunk) hunk problem note))
