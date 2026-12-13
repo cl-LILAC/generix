@@ -108,49 +108,39 @@
           (loop for form = (read stream nil :eof) until (eq form :eof) collect form))))))
 
 (defun config-tests ()
-  (destructuring-bind (package modes browser) (read-config :no-theme)
-    (check "Offline config keeps existing modes and opts into the private Nyxt socket"
+  (let* ((forms (read-config :no-theme)) (package (first forms)) (modes (second forms)))
+    (check "Offline config starts a dedicated server and preserves existing modes"
            (and (eq (first package) 'in-package) (string= (second package) "NYXT-USER")
                 (equal modes '(define-configuration (buffer web-buffer prompt-buffer)
                                ((default-modes (adjoin 'nyxt/mode/emacs:emacs-mode %slot-value%)))))
-                (equal browser '(define-configuration browser ((remote-execution-p t))))
+                (assoc 'require (cddr forms))
+                (not (search "remote-execution-p" (n:nyxt-generate-generix-config nil)))
                 (not (n:nyxt-busy-p)))))
   (dolist (name '(:motif-crimson :genera-beos :amiga-wb3))
     (let* ((generix.theme:*active-theme* (generix.theme:find-theme name))
            (constructor (third (read-source (n:nyxt-theme-form name)))))
-      (destructuring-bind (package modes browser) (read-config nil)
-        (declare (ignore package modes))
-        (check (format nil "Startup config matches every live ~A color" name)
-               (equal browser `(define-configuration browser
-                                 ((remote-execution-p t) (theme ,constructor)))))))))
+      (check (format nil "Startup config matches every live ~A color" name)
+             (equal (third (read-config nil)) `(define-configuration browser ((theme ,constructor))))))))
 
 (defun socket-test ()
-  ;; Reproduce Nyxt's EOF-delimited request and connect back on the private
-  ;; response socket. A single in-process peer, no live browser or TCP service.
-  (let* ((dir (sb-posix:mkdtemp "build/nyxt-peer-XXXXXX"))
-         (n:*nyxt-socket-path* (format nil "~A/nyxt.socket" dir))
-         (server (make-instance 'sock:local-socket :type :stream))
-         (reply (make-instance 'sock:local-socket :type :stream))
-         (client nil))
-    (unwind-protect
-         (progn
-           (sock:socket-bind server n:*nyxt-socket-path*)
-           (sock:socket-listen server 1)
-           (n:refresh-nyxt)
-           (assert (sb-sys:wait-until-fd-usable (sock:socket-file-descriptor server) :input 1))
-           (setf client (sock:socket-accept server))
-           (let* ((io (sock:socket-make-stream client :input t :timeout 1 :external-format :utf-8))
-                  (form (read-source (uiop:slurp-stream-string io)))
-                  (address (getf (cdr (second form)) :remote-filename)))
-             (assert (eq (first form) 'iolib:with-open-socket))
-             (sock:socket-connect reply address)
-             (n::send-source reply (format nil "~A~%" (wire (snapshot))))
+  (with-temp-dir (dir "nyxt-peer")
+    (let* ((n:*nyxt-socket-path* (namestring (merge-pathnames "bridge.sock" dir)))
+           (server (make-instance 'sock:local-socket :type :stream)))
+      (unwind-protect
+           (progn
+             (sock:socket-bind server n:*nyxt-socket-path*)
+             (sock:socket-listen server 1)
+             (n:refresh-nyxt)
+             (assert (sb-sys:wait-until-fd-usable (sock:socket-file-descriptor server) :input 1))
+             (let ((peer (sock:socket-accept server)))
+               (unwind-protect
+                    (progn
+                      (assert (eq (car (read-source (n::receive-line peer))) 'let))
+                      (n::send-source peer (format nil "~A~%" (wire (snapshot)))))
+                 (sock:socket-close peer)))
              (settle)
-             (check "Real Unix socket exchange and callback cleanup"
-                    (and (n:nyxt-connected-p) (not (probe-file address))))))
-      (dolist (s (list client reply server)) (when s (sock:socket-close s)))
-      (when (probe-file n:*nyxt-socket-path*) (delete-file n:*nyxt-socket-path*))
-      (sb-posix:rmdir dir))))
+             (check "Unix snapshot reply arrives on the accepted connection" (n:nyxt-connected-p)))
+        (sock:socket-close server)))))
 
 (defun model-tests ()
   (n:refresh-nyxt) (settle)

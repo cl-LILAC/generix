@@ -1,5 +1,13 @@
 (in-package #:generix.tier1)
 
+(deftype activity-layout-mode () '(member :bsp :tabbed :floating))
+
+(defun normalize-layout-mode (mode)
+  (ecase mode
+    ((:master-stack :tiled :bsp) :bsp)
+    ((:monocle :tabbed) :tabbed)
+    (:floating :floating)))
+
 (defconstant +max-managed-surfaces+ 256)
 (defconstant +max-managed-outputs+ 16)
 
@@ -95,7 +103,7 @@
   (highlighted-surface-id 0 :type (unsigned-byte 64))
   (focused-surface-id 0 :type (unsigned-byte 64))
   (fullscreen-surface-id 0 :type (unsigned-byte 64))
-  (layout-mode :tiled :type symbol)      ;; :tiled | :master-stack | :monocle
+  (layout-mode :bsp :type symbol)
   (window-gap 12.0f0 :type single-float)
   (pointer-x 0.0f0 :type single-float)
   (pointer-y 0.0f0 :type single-float)
@@ -446,7 +454,7 @@ cleanly in true painter's order."
      :backend backend
      :fbuf-off-ops (backend-fbuf-off-ops backend)
      :arena (sb-vm:new-arena arena-bytes)
-     :layout-hook (make-guarded-hook :layout-frame 'default-tiled-layout)
+     :layout-hook (make-guarded-hook :layout-frame 'bsp-layout)
      :outputs outputs
      :surfaces surfaces)))
 
@@ -659,8 +667,8 @@ Checks floating windows in descending Z-order first, then tiled windows."
           (let* ((gap (min (truncate (engine-window-gap engine)) (floor out-w (+ n 2)) (floor work-h (+ n 2))))
                  (inner-w (- out-w (* 2 gap)))
                  (inner-h (- work-h (* 2 gap))))
-            (ecase (engine-layout-mode engine)
-              ((:tiled :floating)
+            (ecase (normalize-layout-mode (engine-layout-mode engine))
+              (:floating
                (let ((tile-w (max 1 (truncate (- out-w (* gap (1+ n))) n)))
                      (tile-h (max 1 inner-h)))
                  (loop for entry in tiled
@@ -670,23 +678,6 @@ Checks floating windows in descending Z-order first, then tiled windows."
               (:bsp
                (partition-bsp tiled n gap (+ work-y gap) (max 1 inner-w) (max 1 inner-h) t
                               (getf (engine-ext engine) :bsp-ratio 1/2) gap #'apply-geom))
-              (:master-stack
-               (let* ((master-w (if (= n 1) inner-w (truncate (* (- inner-w gap) 0.56))))
-                      (stack-w (if (= n 1) 0 (max 1 (- inner-w master-w gap))))
-                      (stack-n (max 1 (1- n)))
-                      (stack-h (if (= n 1)
-                                   inner-h
-                                   (max 1 (truncate (- inner-h (* gap (1- stack-n))) stack-n)))))
-                 (loop for entry in tiled
-                       for idx from 0 do
-                         (if (= idx 0)
-                             (apply-geom entry gap (+ work-y gap) master-w inner-h 1)
-                             (apply-geom entry (+ gap master-w gap)
-                                         (+ work-y gap (* (1- idx) (+ stack-h gap)))
-                                         stack-w stack-h 1)))))
-              (:monocle
-               (dolist (entry tiled)
-                 (apply-geom entry gap (+ work-y gap) (max 1 inner-w) (max 1 inner-h))))
               (:tabbed
                (let ((tab-y (+ work-y gap +tab-bar-height+))
                      (tab-h (max 1 (- inner-h +tab-bar-height+))))
@@ -718,7 +709,8 @@ Checks floating windows in descending Z-order first, then tiled windows."
         (reconfigure-output engine nil active))))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (export '(activity-descriptor activity-name activity-layout engine-find-activity
+  (export '(normalize-layout-mode activity-last-focused-id engine-bsp-swap-windows
+            engine-bsp-rotate-position engine-bsp-move-to-corner activity-descriptor activity-name activity-layout engine-find-activity
             engine-create-activity engine-rename-activity engine-delete-activity
             *window-mapped-hook*)))
 
@@ -726,19 +718,16 @@ Checks floating windows in descending Z-order first, then tiled windows."
   ((name :initarg :name :reader activity-name)
    (config-key :initarg :config-key :initform nil :accessor activity-config-key)
    (layout :initarg :layout :reader activity-layout)
-   (previous-layout :initform :master-stack :accessor activity-previous-layout))
+   (last-focused-id :initform +hal-handle-null+ :accessor activity-last-focused-id)
+   (previous-layout :initform :bsp :accessor activity-previous-layout))
   (:documentation "Stable presentation identity for a workspace, including across renames."))
+
+(defmethod activity-layout :around ((activity activity-descriptor))
+  ;; Live descriptors may predate the canonical layout names.
+  (normalize-layout-mode (call-next-method)))
 
 (defmethod present-object ((activity activity-descriptor))
   (values 'desktop-activity (format nil "~S (~A)" (activity-name activity) (activity-layout activity))))
-
-(deftype activity-layout-mode () '(member :tiled :bsp :master-stack :monocle :tabbed :floating))
-
-;; Extend the live descriptor, including in images that already loaded user settings.
-(let ((setting (find-setting :default-layout)))
-  (unless (member :bsp (setting-value-type setting))
-    (setf (slot-value setting 'generix.protocol::value-type)
-          (append (setting-value-type setting) '(:bsp)))))
 
 (defun %activity-descriptors (engine)
   ;; EXT lets engines already alive when this file is loaded acquire the model.
@@ -751,6 +740,20 @@ Checks floating windows in descending Z-order first, then tiled windows."
   (if (typep designator 'activity-descriptor)
       (find designator (%activity-descriptors engine))
       (find designator (%activity-descriptors engine) :key #'activity-name)))
+
+(defun remember-focus (engine id)
+  (let ((entry (%find-surface-entry engine id)))
+    (when (and entry (%entry-visible-p engine entry))
+      (setf (activity-last-focused-id (engine-find-activity engine (surface-entry-activity entry))) id)))
+  (funcall #'(setf engine-focused-surface-id) id engine))
+
+;; Preserve the DEFSTRUCT slot and its representation in running images.
+(defsetf engine-focused-surface-id remember-focus)
+
+(defun forget-resident (engine entry)
+  (let ((activity (engine-find-activity engine (surface-entry-activity entry))))
+    (when (and activity (= (surface-entry-id entry) (activity-last-focused-id activity)))
+      (setf (activity-last-focused-id activity) +hal-handle-null+))))
 
 (defun %publish-activities (engine descriptors)
   (setf (getf (engine-ext engine) :activity-descriptors) descriptors
@@ -771,7 +774,7 @@ Checks floating windows in descending Z-order first, then tiled windows."
   (let* ((existing (%activity-descriptors engine))
          (entries (loop for (key name layout) in records
                         collect (or (find key existing :key #'activity-key :test #'equal)
-                                    (make-instance 'activity-descriptor :config-key key :name name :layout layout))))
+                                    (make-instance 'activity-descriptor :config-key key :name name :layout (normalize-layout-mode layout)))))
          (registry (append existing (remove-if (lambda (a) (member a existing)) entries)))
          (changes (loop for a in entries for (nil name) in records
                         unless (eq name (activity-name a)) collect (cons (activity-name a) name)))
@@ -791,7 +794,7 @@ Checks floating windows in descending Z-order first, then tiled windows."
 
 (defun engine-create-activity (engine name &key (layout (engine-layout-mode engine)))
   (check-type name keyword)
-  (check-type layout activity-layout-mode)
+  (setf layout (normalize-layout-mode layout))
   (when (engine-find-activity engine name) (error "Activity ~S already exists." name))
   (let* ((existing (%activity-descriptors engine))
          (key (loop for n from 1 for id = (if (= n 1) name (list name n))
@@ -872,6 +875,7 @@ Checks floating windows in descending Z-order first, then tiled windows."
 (defun engine-unregister-window (engine sid)
   (let ((entry (%find-surface-entry engine sid)))
     (when entry
+      (forget-resident engine entry)
       (when (/= (surface-entry-chrome-texture-id entry) +hal-handle-null+)
         (backend-destroy-texture (engine-backend engine) (surface-entry-chrome-texture-id entry)))
       (when (and (surface-entry-chrome-canvas entry) (getf (surface-entry-ext entry) :free-canvas))
@@ -951,18 +955,16 @@ Checks floating windows in descending Z-order first, then tiled windows."
 
 (defun %install-layout-hook (engine mode)
   (let ((hook (ecase mode
-                (:tiled 'default-tiled-layout)
                 (:bsp 'bsp-layout)
-                (:master-stack 'master-stack-layout)
-                (:monocle 'monocle-layout)
                 (:tabbed 'tabbed-layout)
                 (:floating 'floating-layout))))
     (setf (engine-layout-mode engine) mode)
     (update-guarded-hook (engine-layout-hook engine) hook)))
 
 (defun engine-set-layout-mode (engine mode)
-  "Hot-swap ENGINE's active layout hook among :TILED, :BSP, :MASTER-STACK, :TABBED, :MONOCLE, and :FLOATING.
+  "Hot-swap ENGINE's active layout hook among :BSP, :TABBED and :FLOATING.
 Uses symbol-backed hooks so live (DEFUN ...) redefinitions take effect immediately."
+  (setf mode (normalize-layout-mode mode))
   (let ((prev (engine-layout-mode engine)))
     (%install-layout-hook engine mode)
     (setf (slot-value (%ensure-activity engine (engine-active-activity engine)) 'layout) mode)
@@ -988,23 +990,27 @@ Uses symbol-backed hooks so live (DEFUN ...) redefinitions take effect immediate
   gap-px)
 
 (defun engine-set-activity (engine activity)
-  "Switch active Genera Activity / workspace and focus its first window if any."
-  (let ((descriptor (%ensure-activity engine activity)))
-    (setf activity (activity-name descriptor)
-          (engine-active-activity engine) activity)
-    ;; Switching workspaces must preserve individually floated or snapped windows.
-    (%install-layout-hook engine (activity-layout descriptor)))
-  (let ((wins (engine-list-active-surfaces engine)))
-    (setf (engine-focused-surface-id engine)
-          (if wins (surface-entry-id (first wins)) +hal-handle-null+)))
-  (engine-reconfigure-surfaces engine)
-  activity)
+  "Restore the last resident that held focus, if it still exists."
+  (let* ((target (%ensure-activity engine activity))
+         (outgoing (engine-find-activity engine (engine-active-activity engine)))
+         (old (%find-surface-entry engine (engine-focused-surface-id engine))))
+    (when (and outgoing old (eq (activity-name outgoing) (surface-entry-activity old)))
+      (setf (activity-last-focused-id outgoing) (surface-entry-id old)))
+    (setf (engine-active-activity engine) (activity-name target))
+    (%install-layout-hook engine (normalize-layout-mode (activity-layout target)))
+    (let* ((wins (engine-list-active-surfaces engine))
+           (next (or (find (activity-last-focused-id target) wins :key #'surface-entry-id)
+                     (first wins))))
+      (setf (engine-focused-surface-id engine) (if next (surface-entry-id next) +hal-handle-null+)))
+    (engine-reconfigure-surfaces engine)
+    (activity-name target)))
 
 (defun engine-move-surface-to-activity (engine sid activity)
   "Move window SID to ACTIVITY and reconfigure."
   (let ((entry (%find-surface-entry engine sid)))
     (when entry
       (setf activity (activity-name (%ensure-activity engine activity)))
+      (unless (eq activity (surface-entry-activity entry)) (forget-resident engine entry))
       (setf (surface-entry-activity entry) activity)
       (when (and (eq :floating (activity-layout (engine-find-activity engine activity)))
                  (not (surface-entry-floating-p entry)))
@@ -1035,9 +1041,10 @@ Uses symbol-backed hooks so live (DEFUN ...) redefinitions take effect immediate
     (unless (assoc name layouts) (%reassign-activity engine name (caar layouts))))
   (%publish-activities engine
     (loop for (name mode) in layouts
+          for canonical = (normalize-layout-mode mode)
           for descriptor = (or (engine-find-activity engine name)
-                               (make-instance 'activity-descriptor :name name :layout mode))
-          do (setf (slot-value descriptor 'layout) mode)
+                               (make-instance 'activity-descriptor :name name :layout canonical))
+          do (setf (slot-value descriptor 'layout) canonical)
           collect descriptor))
   (engine-set-activity engine active))
 
@@ -1060,40 +1067,76 @@ Uses symbol-backed hooks so live (DEFUN ...) redefinitions take effect immediate
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (export 'engine-bsp-move-window))
 
+(defun bsp-leaves (engine source)
+  "Visible BSP leaves in partition order on SOURCE's unobscured output."
+  (when (and source (eq :bsp (engine-layout-mode engine)) (%entry-tiled-visible-p engine source))
+    (let ((output (surface-entry-output-id source))
+          (fs (%find-surface-entry engine (engine-fullscreen-surface-id engine))))
+      (unless (and fs (%entry-visible-p engine fs) (= output (surface-entry-output-id fs)))
+        (loop for entry in (engine-list-active-surfaces engine)
+              when (and (not (surface-entry-floating-p entry)) (= output (surface-entry-output-id entry)))
+                collect entry)))))
+
+(defun swap-leaves (engine source other)
+  (when (and other (not (eq source other)))
+    (let ((entries (engine-surfaces engine)))
+      (rotatef (svref entries (position source entries)) (svref entries (position other entries))))
+    (engine-reconfigure-surfaces engine)
+    source))
+
+(defun engine-bsp-swap-windows (engine sid-a sid-b)
+  (let ((source (%find-surface-entry engine sid-a)))
+    (swap-leaves engine source (find sid-b (bsp-leaves engine source) :key #'surface-entry-id))))
+
+(defun engine-bsp-rotate-position (engine &optional (delta 1))
+  (check-type delta integer)
+  (let* ((source (%find-surface-entry engine (engine-focused-surface-id engine)))
+         (leaves (bsp-leaves engine source)))
+    (when leaves
+      (swap-leaves engine source (nth (mod (+ (position source leaves) delta) (length leaves)) leaves)))))
+
+(defun engine-bsp-move-to-corner (engine corner)
+  (check-type corner (member :top-left :top-right :bottom-left :bottom-right))
+  (let* ((source (%find-surface-entry engine (engine-focused-surface-id engine)))
+         (leaves (bsp-leaves engine source))
+         (right (member corner '(:top-right :bottom-right)))
+         (bottom (member corner '(:bottom-left :bottom-right))))
+    (flet ((x (e) (+ (surface-entry-x e) (if right (surface-entry-width e) 0)))
+           (y (e) (+ (surface-entry-y e) (if bottom (surface-entry-height e) 0))))
+      (when leaves
+        (let ((cx (reduce (if right #'max #'min) leaves :key #'x))
+              (cy (reduce (if bottom #'max #'min) leaves :key #'y)))
+          (swap-leaves engine source
+            (first (stable-sort leaves #'< :key (lambda (e)
+                     (+ (expt (- (x e) cx) 2) (expt (- (y e) cy) 2)))))))))))
+
 (defun engine-bsp-move-window (engine direction)
-  "Swap the focused BSP leaf with the nearest facing leaf on this output.
-Among equally near edges, prefer the longest shared span."
+  "Prefer a facing edge, then the nearest diagonal leaf in the requested half-plane."
   (check-type direction (member :left :right :up :down))
-  (let* ((entries (engine-surfaces engine))
-         (source (%find-surface-entry engine (engine-focused-surface-id engine)))
-         (fullscreen (%find-surface-entry engine (engine-fullscreen-surface-id engine)))
+  (let* ((source (%find-surface-entry engine (engine-focused-surface-id engine)))
+         (leaves (bsp-leaves engine source))
          (horizontal (member direction '(:left :right)))
          (forward (member direction '(:right :down)))
-         (nearest nil) (best-gap nil) (best-span 0))
-    (unless (and (eq :bsp (engine-layout-mode engine)) source
-                 (%entry-tiled-visible-p engine source)
-                 (not (and fullscreen (%entry-visible-p engine fullscreen)
-                           (= (surface-entry-output-id fullscreen) (surface-entry-output-id source)))))
-      (return-from engine-bsp-move-window nil))
+         (neighbor nil) (rank nil))
     (flet ((bounds (e)
              (let ((x (surface-entry-x e)) (y (surface-entry-y e))
                    (w (surface-entry-width e)) (h (surface-entry-height e)))
-               (if horizontal (values x (+ x w) y (+ y h)) (values y (+ y h) x (+ x w))))))
-      (multiple-value-bind (lo hi cross end) (bounds source)
-        (loop for i below (engine-surface-count engine) for other = (svref entries i)
-              when (and (not (eq source other)) (%entry-tiled-visible-p engine other)
-                        (= (surface-entry-output-id source) (surface-entry-output-id other)))
-                do (multiple-value-bind (a b c d) (bounds other)
-                     (let ((gap (if forward (- a hi) (- lo b)))
-                           (span (- (min end d) (max cross c))))
-                       (when (and (>= gap 0) (> span 0)
-                                  (or (null nearest) (< gap best-gap)
-                                      (and (= gap best-gap) (> span best-span))))
-                         (setf nearest i best-gap gap best-span span)))))))
-    (when nearest
-      (rotatef (svref entries (position source entries)) (svref entries nearest))
-      (engine-reconfigure-surfaces engine)
-      source)))
+               (if horizontal (values x (+ x w) y (+ y h)) (values y (+ y h) x (+ x w)))))
+           (better (a b)
+             (loop for x in a for y in b unless (= x y) return (< x y))))
+      (when leaves
+        (multiple-value-bind (lo hi cross end) (bounds source)
+          (dolist (other leaves)
+            (multiple-value-bind (a b c d) (bounds other)
+              (let ((advance (* (if forward 1 -1) (- (+ a b) (+ lo hi))))
+                    (gap (max 0 (if forward (- a hi) (- lo b))))
+                    (span (- (min end d) (max cross c))))
+                (when (plusp advance)
+                  (let ((score (if (plusp span) (list 0 gap (- span))
+                                   (list 1 (+ (* gap gap) (* span span)) advance))))
+                    (when (or (null rank) (better score rank))
+                      (setf rank score neighbor other))))))))))
+    (swap-leaves engine source neighbor)))
 
 (defun engine-promote-to-master (engine &optional sid)
   "Swap SID (or currently focused window) into slot 0 of the active Activity."

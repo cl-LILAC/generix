@@ -44,7 +44,7 @@
     (engine-move-surface-to-activity eng (surface-entry-id entry) lab)
     (engine-set-layout-mode eng :floating)
     (invoke-command 'switch-activity :dev)
-    (check "Switching back restores the original workspace layout" (eq :monocle (engine-layout-mode eng)))
+    (check "Switching back restores the original workspace layout" (eq :tabbed (engine-layout-mode eng)))
     (invoke-command 'switch-activity lab)
     (check "Later layout edits survive a round trip" (eq :floating (engine-layout-mode eng)))
     (rename-activity lab :research)
@@ -76,7 +76,7 @@
     (delete-activity lab)
     (check "Deleting the current workspace returns its residents and layout to home"
            (and (eq :dev (engine-active-activity eng)) (eq :dev (surface-entry-activity entry))
-                (eq :monocle (engine-layout-mode eng)) (null (engine-find-activity eng :research))))
+                (eq :tabbed (engine-layout-mode eng)) (null (engine-find-activity eng :research))))
     (rename-activity :web :network)
     (hal-inject-key (session-backend s) 3 #x32 #x40 +hal-key-pressed+)
     (hal-inject-key (session-backend s) 3 #x32 #x40 +hal-key-released+)
