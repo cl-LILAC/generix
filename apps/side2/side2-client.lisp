@@ -13,8 +13,14 @@
 ;;; resizes it, and never publishes EditorContext. The requests that change
 ;;; daemon state are each sent once for one user action: PromptAnswer,
 ;;; BufferResolveHunk, TerminalPaste, BufferOpen, a key or text typed into an
-;;; attached terminal, and TerminalResize from SIDE2-CLAIM-TERMINAL-SIZE.
-;;; Everything else it sends is a read.
+;;; attached terminal, TerminalResize from SIDE2-CLAIM-TERMINAL-SIZE, and the
+;;; workspace edits of section 5c (a new Space, tab or pane, a changed layout,
+;;; a selected Space or tab). Everything else it sends is a read.
+;;;
+;;; Section 5d reaches a side2d on another host through an ssh tunnel that
+;;; Generix starts and watches. Section 2c is the hook registry that stands in
+;;; for side2's Lua hooks, and section 5e pairs side2 Spaces with Generix
+;;; Activities when the user turns that on.
 
 ;; The reviewer's and the terminal's additions are exported here so
 ;; lisp/package.lisp, which other work owns, stays as it is.
@@ -55,13 +61,52 @@
           accept-hunk reject-hunk send-to-side2-agent open-side2-buffer
           attach-side2-terminal detach-side2-terminal))
 
+;; Spaces, tabs and layouts; remote hosts; hooks; Activity pairing.
+(export '(side2-layout-available-p
+          side2-split side2-split-tab side2-split-index side2-split-vertical-p
+          side2-split-ratio side2-split-first side2-split-second side2-split-label
+          side2-tab-nodes side2-tab-node side2-tab-active-leaf side2-tab-active-pane
+          side2-tab-editable-p side2-find-space side2-find-tab side2-daemon-active-space
+          side2-space-active-tab
+          side2-tab-layout side2-layout-split side2-layout-close side2-layout-leaves
+          side2-layout-valid-p
+          side2-create-space side2-rename-space side2-select-space
+          side2-create-tab side2-close-tab side2-select-tab side2-create-terminal
+          side2-update-tab-layout side2-split-pane side2-close-pane side2-focus-pane
+          side2-set-split
+          create-side2-space rename-side2-space select-side2-space
+          create-side2-tab close-side2-tab select-side2-tab
+          split-side2-pane-right split-side2-pane-down close-side2-pane focus-side2-pane
+          flip-side2-split
+          ;; Remote hosts
+          endpoint-ssh-host endpoint-local-forward-socket endpoint-ssh-process
+          endpoint-tunnel-state endpoint-tunnel-message endpoint-tunnel-attempts
+          endpoint-auto-reconnect-p endpoint-managed-p
+          *ssh-tunnel-starter* *ssh-tunnel-stopper* *ssh-tunnel-alive-p*
+          ssh-tunnel-command valid-ssh-host-p default-remote-socket default-forward-socket
+          *side2-forward-directory*
+          side2-connect-remote-host side2-disconnect-remote-host side2-reconnect-remote-host
+          side2-find-endpoint reconnect-side2-host disconnect-side2-host
+          side2-remote-hosts side2-forget-remote-host side2-object-current-p
+          ;; Hooks
+          define-side2-hook register-side2-hook remove-side2-hook list-side2-hooks
+          find-side2-hook reset-side2-hook side2-hook-events
+          side2-hook side2-hook-name side2-hook-event side2-hook-function
+          side2-hook-documentation side2-hook-runs side2-hook-fault-count
+          side2-hook-tripped-p side2-hook-last-error
+          ;; Activity pairing
+          *side2-sync-activities-p* *side2-sync-endpoint* *side2-space-activity-function*
+          side2-sync-daemon side2-space-activity-name side2-activity-space
+          side2-sync-activity-to-space side2-on-activity-switched))
+
 ;;; ---------------------------------------------------------------------------
 ;;; 1. Foreign interface
 ;;; ---------------------------------------------------------------------------
 
-(defparameter *shim-abi* 3
+(defparameter *shim-abi* 4
   "The shim ABI this file speaks. ABI 2 added buffers, proposals and paste;
-ABI 3 added terminal grids, their painter and the wake callback.")
+ABI 3 added terminal grids, their painter and the wake callback; ABI 4 added
+workspace edits.")
 (defconstant +open-minimal+ 1
   "Hydrate with WorkspaceGet + AgentStatusList only (wire probes).")
 
@@ -99,6 +144,39 @@ ABI 3 added terminal grids, their painter and the wake callback.")
 (sb-alien:define-alien-routine ("gx_side2_open_buffer" %open-buffer) sb-alien:int
   (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
   (path (sb-alien:c-string :external-format :utf-8)))
+(sb-alien:define-alien-routine ("gx_side2_space_create" %space-create) sb-alien:int
+  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
+  (name (sb-alien:c-string :external-format :utf-8))
+  (cwd (sb-alien:c-string :external-format :utf-8)))
+(sb-alien:define-alien-routine ("gx_side2_space_rename" %space-rename) sb-alien:int
+  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
+  (space-id (sb-alien:unsigned 64)) (name (sb-alien:c-string :external-format :utf-8)))
+(sb-alien:define-alien-routine ("gx_side2_space_select" %space-select) sb-alien:int
+  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
+  (space-id (sb-alien:unsigned 64)))
+(sb-alien:define-alien-routine ("gx_side2_tab_create" %tab-create) sb-alien:int
+  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
+  (space-id (sb-alien:unsigned 64)) (title (sb-alien:c-string :external-format :utf-8))
+  (nodes sb-sys:system-area-pointer) (count sb-alien:unsigned-int)
+  (cwd (sb-alien:c-string :external-format :utf-8)))
+;; A NIL title is a null pointer: keep the tab's title.
+(sb-alien:define-alien-routine ("gx_side2_tab_update" %tab-update) sb-alien:int
+  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
+  (tab-id (sb-alien:unsigned 64)) (workspace-rev (sb-alien:unsigned 64))
+  (title (sb-alien:c-string :external-format :utf-8)) (pinned sb-alien:int)
+  (active-leaf sb-alien:unsigned-int)
+  (nodes sb-sys:system-area-pointer) (count sb-alien:unsigned-int)
+  (cwd (sb-alien:c-string :external-format :utf-8)))
+(sb-alien:define-alien-routine ("gx_side2_tab_close" %tab-close) sb-alien:int
+  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
+  (tab-id (sb-alien:unsigned 64)))
+(sb-alien:define-alien-routine ("gx_side2_tab_select" %tab-select) sb-alien:int
+  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
+  (space-id (sb-alien:unsigned 64)) (tab-id (sb-alien:unsigned 64)))
+(sb-alien:define-alien-routine ("gx_side2_terminal_create" %terminal-create) sb-alien:int
+  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
+  (cols sb-alien:unsigned-int) (rows sb-alien:unsigned-int)
+  (cwd (sb-alien:c-string :external-format :utf-8)))
 (sb-alien:define-alien-routine ("gx_side2_watch_buffer" %watch-buffer) sb-alien:int
   (handle sb-sys:system-area-pointer) (buffer-id (sb-alien:unsigned 64)) (on sb-alien:int))
 (sb-alien:define-alien-routine ("gx_side2_term_serial_ptr" %term-serial-ptr)
@@ -196,6 +274,12 @@ loaded the first shim keeps it until Generix restarts."
   (and *library-loaded*
        (not (null (sb-sys:find-foreign-symbol-address "gx_side2_watch_buffer")))))
 
+(defun side2-layout-available-p ()
+  "True when the loaded shim can edit Spaces, tabs and layouts. An image that
+loaded an older shim keeps it until Generix restarts."
+  (and *library-loaded*
+       (not (null (sb-sys:find-foreign-symbol-address "gx_side2_tab_update")))))
+
 (defun side2-protocol-info ()
   "Describe the side2 protocol the shim was compiled against."
   (if (load-side2-library)
@@ -236,10 +320,27 @@ loaded the first shim keeps it until Generix restarts."
   (:documentation "One way to reach a side2d. The base class is a Unix socket on this host."))
 
 (defclass side2-forwarded-endpoint (side2-endpoint)
-  ((remote-host :initarg :remote-host :reader endpoint-remote-host)
-   (remote-socket :initarg :remote-socket :initform nil :reader endpoint-remote-socket))
-  (:documentation "A remote side2d whose socket is forwarded to SOCKET-PATH on this host
-(ssh -L local.sock:remote.sock). The tunnel itself is managed outside Generix."))
+  ((ssh-host :initarg :ssh-host :initarg :remote-host :reader endpoint-ssh-host
+             :reader endpoint-remote-host)
+   (remote-socket :initarg :remote-socket :initform nil :reader endpoint-remote-socket)
+   ;; True when Generix starts, watches and stops the tunnel (section 5d).
+   (managed :initarg :managed :initform nil :reader endpoint-managed-p)
+   (ssh-process :initform nil :accessor endpoint-ssh-process)
+   ;; :external (not managed), :starting, :up, :failed or :stopped.
+   (tunnel-state :initform :external :accessor endpoint-tunnel-state)
+   (tunnel-message :initform "" :accessor endpoint-tunnel-message)
+   (tunnel-attempts :initform 0 :accessor endpoint-tunnel-attempts)
+   (auto-reconnect-p :initarg :auto-reconnect-p :initform t :accessor endpoint-auto-reconnect-p)
+   (next-retry :initform 0 :accessor endpoint-next-retry)
+   (liveness-countdown :initform 0 :accessor endpoint-liveness-countdown))
+  (:documentation "A side2d on another host whose socket is forwarded to SOCKET-PATH on
+this host (ssh -L local.sock:remote.sock). SIDE2-CONNECT-REMOTE-HOST makes a
+managed one, whose tunnel Generix runs. One made by hand and given to
+SIDE2-CONNECT expects a tunnel that something else keeps up."))
+
+(defun endpoint-local-forward-socket (endpoint)
+  "The local socket the remote one is forwarded to: the endpoint's SOCKET-PATH."
+  (endpoint-socket-path endpoint))
 
 (defgeneric endpoint-label (endpoint)
   (:method ((endpoint side2-endpoint)) (endpoint-name endpoint))
@@ -281,7 +382,24 @@ belongs to the editor the user is actually typing in."
    (title :initform "" :accessor side2-tab-title)
    (pinned :initform nil :accessor side2-tab-pinned-p)
    (panes :initform nil :accessor side2-tab-panes)
-   (labels :initform nil :accessor side2-tab-labels)))
+   (labels :initform nil :accessor side2-tab-labels)
+   ;; The split tree as side2d holds it: a vector indexed by node number whose
+   ;; elements are SIDE2-SPLIT or SIDE2-PANE objects (NIL for a node the root
+   ;; does not reach). Node 0 is the root.
+   (nodes :initform #() :accessor side2-tab-nodes)
+   (active-leaf :initform 0 :accessor side2-tab-active-leaf)
+   (tree-p :initform nil :accessor side2-tab-tree-p)))
+
+(defclass side2-split (side2-object)
+  ((tab :initform nil :accessor side2-split-tab)
+   (index :initform 0 :accessor side2-split-index)
+   ;; True for a vertical divider: the two children sit side by side.
+   (vertical :initform nil :accessor side2-split-vertical-p)
+   ;; The first child's share of the split, in thousandths (50 to 950).
+   (ratio :initform 500 :accessor side2-split-ratio)
+   (first :initform 0 :accessor side2-split-first)
+   (second :initform 0 :accessor side2-split-second))
+  (:documentation "A split node of a tab's layout. Its id is (tab-id . node index)."))
 
 (defclass side2-pane (side2-object)
   ((tab :initform nil :accessor side2-pane-tab)
@@ -648,6 +766,180 @@ replacement occupies in it. NIL when the hunk does not fit the loaded text."
                 (+ from (utf8-char-count replacement 0 (length replacement))))))))
 
 ;;; ---------------------------------------------------------------------------
+;;; 2c. Hooks
+;;; ---------------------------------------------------------------------------
+;;;
+;;; Lisp functions the user registers for side2d's lifecycle events, in place
+;;; of side2's own Lua hooks. They run on the compositor thread, after the
+;;; object model has taken the event in. Every hook takes two arguments:
+;;;
+;;;   :on-agent-state-change  the SIDE2-AGENT and the state it had before
+;;;   :on-prompt-open         the SIDE2-PROMPT and the agent asking, or NIL
+;;;   :on-prompt-close        the SIDE2-PROMPT and its final status string
+;;;   :on-proposal-arrived    the new SIDE2-PROPOSAL and its SIDE2-BUFFER
+;;;   :on-space-change        the daemon's newly active SIDE2-SPACE and the
+;;;                           Space that was active before, or NIL
+;;;   :on-endpoint-state      the SIDE2-ENDPOINT and its previous link state
+;;;
+;;; Each hook runs behind a GENERIX.ISOLATION guard. A hook that signals is
+;;; rolled back to the definition it replaced, or switched off if it has none,
+;;; and the fault is kept on the hook for inspection: it never reaches side2d's
+;;; event loop or the compositor. A guard cannot stop a hook that never returns.
+;;; An event nobody hooked costs one vector read.
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defparameter *hook-events*
+    #(:on-agent-state-change :on-prompt-open :on-prompt-close :on-proposal-arrived
+      :on-space-change :on-endpoint-state)))
+
+(defun side2-hook-events () (coerce *hook-events* 'list))
+
+(defclass side2-hook ()
+  ((name :initarg :name :reader side2-hook-name)
+   (event :initarg :event :accessor side2-hook-event)
+   (fn :initarg :function :accessor side2-hook-function)
+   (doc :initarg :documentation :initform nil :accessor side2-hook-documentation)
+   (guard :initarg :guard :reader side2-hook-guard)
+   (runs :initform 0 :accessor side2-hook-runs))
+  (:documentation "One registered side2 hook. RUNS counts the events it was called for."))
+
+(declaim (type simple-vector *hook-table*))
+(defvar *hook-table* (make-array (length *hook-events*) :initial-element nil)
+  "Per event of *HOOK-EVENTS*, its hooks in the order they were first registered.")
+(defvar *hooks* nil "Every registered hook, oldest first.")
+
+(defun %hook-noop (object detail) (declare (ignore object detail)) nil)
+
+(defun %hook-index (event)
+  (or (position event *hook-events*)
+      (error "~S is not a side2 hook event. The events are ~{~S~^, ~}."
+             event (side2-hook-events))))
+
+(defun %rebuild-hook-table ()
+  (let ((table (make-array (length *hook-events*) :initial-element nil)))
+    (dolist (hook (reverse *hooks*))
+      (push hook (svref table (%hook-index (side2-hook-event hook)))))
+    (setf *hook-table* table)))
+
+(defun find-side2-hook (name) (find name *hooks* :key #'side2-hook-name))
+
+(defun list-side2-hooks (&optional event)
+  "The registered hooks, oldest first; those of EVENT when it is given."
+  (if event
+      (copy-list (svref *hook-table* (%hook-index event)))
+      (copy-list *hooks*)))
+
+(defun register-side2-hook (name event function &optional documentation)
+  "Register FUNCTION, a function of two arguments or the name of one, as the
+hook NAME for EVENT. Registering a name again replaces its function and keeps
+its place. Returns the SIDE2-HOOK."
+  (check-type name (and symbol (not null)))
+  (check-type function (or symbol function))
+  (%hook-index event)
+  (let ((hook (find-side2-hook name)))
+    (cond (hook
+           (setf (side2-hook-event hook) event
+                 (side2-hook-function hook) function
+                 (side2-hook-documentation hook) documentation)
+           (generix.isolation:update-guarded-hook (side2-hook-guard hook) function))
+          (t
+           (let ((guard (generix.isolation:make-guarded-hook name '%hook-noop)))
+             (generix.isolation:update-guarded-hook guard function)
+             (setf hook (make-instance 'side2-hook :name name :event event :function function
+                                                   :documentation documentation :guard guard)
+                   *hooks* (append *hooks* (list hook))))))
+    (%rebuild-hook-table)
+    (%touch)
+    hook))
+
+(defmacro define-side2-hook (name (event object detail) &body body)
+  "Define, or redefine, the side2 hook NAME. BODY runs on the compositor thread
+each time EVENT happens, with OBJECT and DETAIL bound as the table in section
+2c lists them. A leading string is the hook's documentation.
+
+  (define-side2-hook announce-blocked (:on-agent-state-change agent previous)
+    \"Say when an agent starts waiting.\"
+    (when (eq (side2-agent-state agent) :blocked)
+      (format t \"~A is waiting (was ~A)~%\" (side2-agent-name agent) previous)))"
+  (let* ((documented (and (stringp (first body)) (rest body)))
+         (forms (if documented (rest body) body)))
+    `(register-side2-hook ',name ,event
+                          (lambda (,object ,detail)
+                            (declare (ignorable ,object ,detail))
+                            ,@forms)
+                          ,(and documented (first body)))))
+
+(defun remove-side2-hook (name)
+  "Unregister the hook NAME. Returns true when there was one."
+  (let ((hook (find-side2-hook name)))
+    (when hook
+      (setf *hooks* (remove hook *hooks*))
+      (%rebuild-hook-table)
+      (%touch)
+      t)))
+
+(defun side2-hook-fault-count (hook)
+  (generix.isolation:guarded-hook-fault-count (side2-hook-guard hook)))
+(defun side2-hook-tripped-p (hook)
+  "True once the hook has signalled: it now runs the definition it replaced, or nothing."
+  (generix.isolation:guarded-hook-tripped-p (side2-hook-guard hook)))
+(defun side2-hook-last-error (hook)
+  "The text of the last condition the hook signalled, or NIL."
+  (let ((message (generix.isolation:guarded-hook-last-condition-message (side2-hook-guard hook))))
+    (and (plusp (length message)) message)))
+
+(defun reset-side2-hook (name)
+  "Put the hook NAME's own function back in service after a fault. Returns the hook."
+  (let ((hook (find-side2-hook name)))
+    (when hook
+      (generix.isolation:update-guarded-hook (side2-hook-guard hook) (side2-hook-function hook))
+      (%touch)
+      hook)))
+
+(defun %switch-hook-off (hook condition)
+  "The definition a faulted hook was rolled back to has failed as well."
+  (let ((guard (side2-hook-guard hook)))
+    (setf (generix.isolation:guarded-hook-active-fn guard) '%hook-noop
+          (generix.isolation:guarded-hook-last-good-fn guard) '%hook-noop
+          (generix.isolation:guarded-hook-tripped-p guard) t
+          (generix.isolation:guarded-hook-last-condition-message guard)
+          (or (ignore-errors (princ-to-string condition)) "unprintable condition"))
+    (incf (generix.isolation:guarded-hook-fault-count guard))))
+
+(defun %run-hooks (hooks object detail)
+  (dolist (hook hooks)
+    (incf (side2-hook-runs hook))
+    (handler-case
+        (generix.isolation:invoke-guarded-hook-2 (side2-hook-guard hook) object detail)
+      (serious-condition (condition) (%switch-hook-off hook condition)))))
+
+(defmacro %fire (event object detail)
+  "Run EVENT's hooks. With none registered this reads one vector element."
+  (let ((index (or (position event *hook-events*) (error "No side2 hook event ~S." event))))
+    `(let ((hooks (svref *hook-table* ,index)))
+       (when hooks (%run-hooks hooks ,object ,detail)))))
+
+;;; State of sections 5d and 5e that the event code below reads.
+(defvar *forwarded-endpoints* nil
+  "Forwarded endpoints whose tunnel Generix runs, for SIDE2-POLL's upkeep.")
+(defvar *remote-hosts* nil
+  "Every remote host added in this session, connected or not, oldest first.
+Kept in memory only.")
+(defvar *side2-sync-activities-p* nil
+  "When true, the active side2 Space and the active Generix Activity follow each
+other (section 5e). Off unless the user turns it on.")
+(defvar *side2-sync-endpoint* nil
+  "The endpoint whose Spaces are paired with Activities, or NIL for the first
+connected one.")
+(defvar *activity-sync-origin* nil
+  ":SIDE2 while an Activity is being switched because a Space changed, :GENERIX
+while a Space is being selected because the Activity changed.")
+
+(defvar *last-activity* nil "The active Activity as SIDE2-POLL last saw it, or NIL.")
+(defvar *pending-space-selects* 0 "SpaceSelect requests of section 5e awaiting their reply.")
+(defvar *requested-space-id* 0 "The Space the newest of those requests asked for.")
+
+;;; ---------------------------------------------------------------------------
 ;;; 3. Event records
 ;;; ---------------------------------------------------------------------------
 
@@ -691,7 +983,8 @@ replacement occupies in it. NIL when the hunk does not fit the loaded text."
 (defparameter *event-kinds*
   #(nil :state :terminals :buffers :workspace :agents :prompts :prompt-result
     :terminal-status :buffer :error :ack :synced :reply
-    :buffer-text :buffer-delta :highlights :proposals :diagnostics :annotations))
+    :buffer-text :buffer-delta :highlights :proposals :diagnostics :annotations :object))
+(defparameter *object-kinds* #(nil :space :tab :terminal))
 (defparameter *highlight-kinds*
   #(:keyword :type :function :string :comment :number :operator :property :constant))
 (defparameter *link-states* #(:disconnected :connecting :connected :version-mismatch :closed))
@@ -761,6 +1054,8 @@ replacement occupies in it. NIL when the hunk does not fit the loaded text."
                (:error (list :code (rd-u32 r) :message (rd-string r)))
                ((:ack :synced) nil)
                (:reply (list :opcode (rd-u32 r)))
+               ;; What a create or update request made: a Space, a tab or a terminal.
+               (:object (list :what (%enum *object-kinds* (rd-u32 r)) :id (rd-u64 r)))
                (:buffer-text
                 (list :id (rd-u64 r) :revision (rd-u64 r) :dirty (rd-flag r) :cursor (rd-u64 r)
                       :path (rd-string r) :text (rd-octets r)
@@ -869,7 +1164,12 @@ and return the event plist, :IGNORED for traffic the companion skips, or
                   (when (member (side2-hunk-status hunk) '(:accepting :rejecting))
                     (setf (side2-hunk-status hunk) :open)
                     (%bump buffer))))))))
-    (unless (eq state previous) (%signal :link endpoint))))
+    (unless (eq state previous)
+      ;; A link that changed is the moment to look at its tunnel.
+      (when (typep endpoint 'side2-forwarded-endpoint)
+        (setf (endpoint-liveness-countdown endpoint) 0))
+      (%signal :link endpoint)
+      (%fire :on-endpoint-state endpoint previous))))
 
 (defun %apply-terminals (daemon event)
   (setf (side2-daemon-terminals daemon)
@@ -1014,11 +1314,14 @@ aligned with the text until side2d's own listing arrives."
       (%bump buffer))))
 
 (defun %apply-proposals (daemon event)
-  (let ((buffer (%buffer-for-event daemon (getf event :id))) (hunks nil))
+  (let ((buffer (%buffer-for-event daemon (getf event :id))) (hunks nil) (arrived nil))
     (setf (side2-buffer-proposals buffer)
           (loop for item in (getf event :items)
-                for proposal = (%intern daemon 'side2-proposal (getf item :proposal-id)
-                                        :buffer buffer)
+                for proposal = (multiple-value-bind (proposal new)
+                                   (%intern daemon 'side2-proposal (getf item :proposal-id)
+                                            :buffer buffer)
+                                 (when new (push proposal arrived))
+                                 proposal)
                 do (setf (side2-proposal-label proposal) (getf item :label)
                          (side2-proposal-hunks proposal)
                          (loop for entry in (getf item :hunks)
@@ -1042,7 +1345,8 @@ aligned with the text until side2d's own listing arrives."
             (case (side2-hunk-status hunk)
               (:accepting :accepted) (:rejecting :rejected) (:open :gone)
               (t (side2-hunk-status hunk)))))
-    (%bump buffer)))
+    (%bump buffer)
+    (dolist (proposal (nreverse arrived)) (%fire :on-proposal-arrived proposal buffer))))
 
 (defun %apply-diagnostics (daemon event)
   (let ((buffer (%lookup daemon 'side2-buffer (getf event :id))))
@@ -1103,34 +1407,81 @@ aligned with the text until side2d's own listing arrives."
       (when (plusp count) (walk 0)))
     (nreverse leaves)))
 
+(defun side2-find-space (daemon space-id) (%lookup daemon 'side2-space space-id))
+(defun side2-find-tab (daemon tab-id) (%lookup daemon 'side2-tab tab-id))
+(defun side2-daemon-active-space (daemon)
+  (side2-find-space daemon (side2-daemon-active-space-id daemon)))
+(defun side2-space-active-tab (space)
+  (find (side2-space-active-tab-id space) (side2-space-tabs space) :key #'side2-object-id))
+(defun side2-tab-node (tab index)
+  "The SIDE2-SPLIT or SIDE2-PANE at node INDEX of TAB, or NIL."
+  (let ((nodes (side2-tab-nodes tab)))
+    (and (< -1 index (length nodes)) (svref nodes index))))
+(defun side2-tab-active-pane (tab)
+  (let ((node (side2-tab-node tab (side2-tab-active-leaf tab))))
+    (if (typep node 'side2-pane) node (first (side2-tab-panes tab)))))
+(defun side2-tab-editable-p (tab)
+  "True when TAB's nodes form one tree, which is what a layout edit needs."
+  (and (side2-tab-tree-p tab) (plusp (length (side2-tab-nodes tab)))))
+
+(defun %apply-tab-nodes (daemon tab item)
+  "Intern TAB's split tree. Values: its panes in visual order, and its splits."
+  (let* ((tab-id (getf item :id)) (nodes (coerce (getf item :nodes) 'simple-vector))
+         (count (length nodes)) (objects (make-array count :initial-element nil))
+         (tree t) (panes nil) (splits nil))
+    (labels ((walk (index)
+               (if (or (>= index count) (svref objects index))
+                   (setf tree nil)
+                   (let ((node (svref nodes index)))
+                     (if (getf node :split)
+                         (let ((split (%intern daemon 'side2-split (cons tab-id index))))
+                           (setf (side2-split-tab split) tab
+                                 (side2-split-index split) index
+                                 (side2-split-vertical-p split) (getf node :vertical)
+                                 (side2-split-ratio split) (getf node :ratio)
+                                 (side2-split-first split) (getf node :first)
+                                 (side2-split-second split) (getf node :second)
+                                 (svref objects index) split)
+                           (push split splits)
+                           (walk (getf node :first))
+                           (walk (getf node :second)))
+                         (let ((pane (%intern daemon 'side2-pane (cons tab-id index))))
+                           (setf (side2-pane-tab pane) tab
+                                 (side2-pane-index pane) index
+                                 (side2-pane-kind pane) (getf node :pane-kind)
+                                 (side2-pane-name pane) (getf node :name)
+                                 (side2-pane-harness pane) (getf node :harness)
+                                 (side2-pane-cwd pane) (getf node :cwd)
+                                 (side2-pane-active-p pane) (= index (getf item :active-leaf))
+                                 (side2-pane-terminal pane)
+                                 (when (and (eq (getf node :pane-kind) :terminal)
+                                            (plusp (getf node :session-id)))
+                                   (%ensure-terminal daemon (getf node :session-id)))
+                                 (side2-pane-buffer pane)
+                                 (when (plusp (getf node :buffer-id))
+                                   (%lookup daemon 'side2-buffer (getf node :buffer-id)))
+                                 (svref objects index) pane)
+                           (push pane panes)))))))
+      (when (plusp count) (walk 0)))
+    (setf (side2-tab-nodes tab) objects
+          (side2-tab-active-leaf tab) (getf item :active-leaf)
+          (side2-tab-tree-p tab) (and tree (plusp count) (null (position nil objects))))
+    (values (nreverse panes) splits)))
+
 (defun %apply-workspace (daemon event)
-  (let ((tabs nil) (panes nil) (spaces nil))
+  (let* ((tabs nil) (panes nil) (splits nil) (spaces nil)
+         (previous-id (side2-daemon-active-space-id daemon))
+         (previous (side2-find-space daemon previous-id)))
     (dolist (item (getf event :tabs))
-      (let ((tab (%intern daemon 'side2-tab (getf item :id))) (nodes (getf item :nodes)))
+      (let ((tab (%intern daemon 'side2-tab (getf item :id))))
         (setf (side2-tab-title tab) (getf item :title)
               (side2-tab-pinned-p tab) (getf item :pinned)
               (side2-tab-labels tab) (getf item :labels)
-              (side2-tab-space tab) nil
-              (side2-tab-panes tab)
-              (loop for index in (%tab-leaves nodes)
-                    for node = (nth index nodes)
-                    for pane = (%intern daemon 'side2-pane (cons (getf item :id) index))
-                    do (setf (side2-pane-tab pane) tab
-                             (side2-pane-index pane) index
-                             (side2-pane-kind pane) (getf node :pane-kind)
-                             (side2-pane-name pane) (getf node :name)
-                             (side2-pane-harness pane) (getf node :harness)
-                             (side2-pane-cwd pane) (getf node :cwd)
-                             (side2-pane-active-p pane) (= index (getf item :active-leaf))
-                             (side2-pane-terminal pane)
-                             (when (and (eq (getf node :pane-kind) :terminal)
-                                        (plusp (getf node :session-id)))
-                               (%ensure-terminal daemon (getf node :session-id)))
-                             (side2-pane-buffer pane)
-                             (when (plusp (getf node :buffer-id))
-                               (%lookup daemon 'side2-buffer (getf node :buffer-id))))
-                       (push pane panes)
-                    collect pane))
+              (side2-tab-space tab) nil)
+        (multiple-value-bind (leaves branches) (%apply-tab-nodes daemon tab item)
+          (setf (side2-tab-panes tab) leaves
+                panes (append leaves panes)
+                splits (append branches splits)))
         (push tab tabs)))
     (dolist (item (getf event :spaces))
       (let ((space (%intern daemon 'side2-space (getf item :id))))
@@ -1149,7 +1500,14 @@ aligned with the text until side2d's own listing arrives."
           (side2-daemon-active-space-id daemon) (getf event :active-space-id))
     (%retain daemon 'side2-space (side2-daemon-spaces daemon))
     (%retain daemon 'side2-tab tabs)
-    (%retain daemon 'side2-pane panes)))
+    (%retain daemon 'side2-pane panes)
+    (%retain daemon 'side2-split splits)
+    (let ((space (side2-daemon-active-space daemon)))
+      (when (and space (/= (side2-object-id space) previous-id))
+        (%fire :on-space-change space previous)
+        ;; The first snapshot of a daemon says where it already was: only a
+        ;; change seen while connected moves the desktop.
+        (when (plusp previous-id) (%space-selected daemon space))))))
 
 (defun %apply-agents (daemon event)
   (let ((seen nil))
@@ -1166,7 +1524,8 @@ aligned with the text until side2d's own listing arrives."
             (setf (side2-daemon-agents daemon) (append (side2-daemon-agents daemon) (list agent))))
           (push agent seen)
           (when (and (eq state :blocked) (not (eq previous :blocked)))
-            (%signal :agent-blocked agent)))))
+            (%signal :agent-blocked agent))
+          (unless (eq state previous) (%fire :on-agent-state-change agent previous)))))
     (when (getf event :full)
       (setf (side2-daemon-agents daemon)
             (remove-if-not (lambda (agent) (member agent seen)) (side2-daemon-agents daemon)))
@@ -1186,13 +1545,16 @@ aligned with the text until side2d's own listing arrives."
                 (side2-prompt-question prompt) (getf item :question)
                 (side2-prompt-options prompt) (getf item :options)
                 (side2-daemon-prompts daemon) (append (side2-daemon-prompts daemon) (list prompt)))
-          (%signal :prompt-opened prompt))
+          (%signal :prompt-opened prompt)
+          (%fire :on-prompt-open prompt (side2-prompt-agent prompt)))
         (push prompt seen)))
     (when (getf event :full)
       ;; A prompt missing from a full listing was resolved while we were away.
       (dolist (prompt (side2-daemon-prompts daemon))
         (unless (member prompt seen)
-          (when (side2-prompt-open-p prompt) (setf (side2-prompt-status prompt) "resolved"))))
+          (when (side2-prompt-open-p prompt)
+            (setf (side2-prompt-status prompt) "resolved")
+            (%fire :on-prompt-close prompt "resolved"))))
       (setf (side2-daemon-prompts daemon) (reverse seen))
       (%retain daemon 'side2-prompt seen))))
 
@@ -1204,7 +1566,8 @@ aligned with the text until side2d's own listing arrives."
             (side2-prompt-choice prompt) (getf event :option)
             (side2-daemon-prompts daemon) (remove prompt (side2-daemon-prompts daemon)))
       (remhash (cons 'side2-prompt (side2-object-id prompt)) (%daemon-tables daemon))
-      (%signal :prompt-resolved prompt))))
+      (%signal :prompt-resolved prompt)
+      (%fire :on-prompt-close prompt (side2-prompt-status prompt)))))
 
 (defun %apply-event (endpoint event)
   (let ((kind (getf event :kind)) (daemon (endpoint-daemon endpoint)))
@@ -1267,12 +1630,19 @@ aligned with the text until side2d's own listing arrives."
 (defun side2-poll ()
   "Compositor thread only. Apply pending daemon events and return true when the
 model changed. While nothing is pending this is one memory read: no foreign
-call and no allocation."
-  (let ((sap *pending-sap*))
+call and no allocation. A managed tunnel adds a countdown per poll, and
+Activity pairing one comparison."
+  (let ((sap *pending-sap*) (changed nil))
     (when (and sap (/= 0 (sb-sys:sap-ref-32 sap 0)))
       (let ((count 0))
         (dolist (endpoint *endpoints*) (incf count (%drain-endpoint endpoint)))
-        (plusp count)))))
+        (setf changed (plusp count))))
+    (when *forwarded-endpoints*
+      (when (%tunnel-upkeep) (setf changed t)))
+    (if *side2-sync-activities-p*
+        (%watch-activity)
+        (setf *last-activity* nil *pending-space-selects* 0))
+    changed))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 5. Connections and requests
@@ -1305,7 +1675,9 @@ PROBE limits hydration to WorkspaceGet + AgentStatusList."
     endpoint))
 
 (defun side2-disconnect (endpoint)
-  "Close ENDPOINT's connection and forget it. Its objects stay inspectable."
+  "Close ENDPOINT's connection and forget it. Its objects stay inspectable. A
+tunnel Generix runs for it is stopped."
+  (when (typep endpoint 'side2-forwarded-endpoint) (%stop-tunnel endpoint))
   (let ((handle (shiftf (endpoint-handle endpoint) nil)))
     (when handle (%close handle)))
   ;; The watches and the terminal grids went with the connection.
@@ -1397,6 +1769,7 @@ else NIL and the reason."
                         (values nil (case rc
                                       (-2 "side2d is not connected")
                                       (-3 "the text is empty, too long or not valid UTF-8")
+                                      (-4 "the side2 workspace changed; try again")
                                       (t "the request was refused"))))))))))
 
 (defun side2-watch-buffer (buffer)
@@ -1780,6 +2153,770 @@ background (each (tag . value): :DEFAULT, :PALETTE with an index or :RGB with
         "")))
 
 ;;; ---------------------------------------------------------------------------
+;;; 5c. Spaces, tabs and layouts
+;;; ---------------------------------------------------------------------------
+;;;
+;;; side2d owns the workspace. Each function here sends one edit, and the model
+;;; changes when side2d's WorkspaceStateUpdated broadcast comes back, the same
+;;; way it does for an edit made in the side2 window. A continuation receives
+;;; the object the edit made or changed (or T), or NIL and the reason.
+;;;
+;;; A layout is a vector of nodes numbered the way side2d numbers them: node 0
+;;; is the root and a split names its two children by index. A leaf taken from
+;;; the tab is named by its index there, and the shim sends side2d's own copy of
+;;; it back, with the keep spec this model never holds. The tab's labels and
+;;; metadata are sent back the same way. The shim refuses an edit computed from
+;;; a workspace revision it has since seen replaced.
+
+(defstruct (layout-node (:conc-name layout-node-))
+  (split-p nil) (vertical-p nil) (ratio 500 :type fixnum)
+  (first 0 :type fixnum) (second 0 :type fixnum)
+  ;; A leaf's index in the tab as side2d has it, or -1 for a leaf to add.
+  (origin -1 :type fixnum)
+  (kind :terminal) (session-id 0) (buffer-id 0)
+  ;; A terminal made for this pane: side2 restarts it as a shell.
+  (fresh-p nil))
+
+(defconstant +layout-max-nodes+ 64)
+(defconstant +layout-node-octets+ 40 "sizeof(gx_layout_node) in the shim.")
+
+(defun side2-tab-layout (tab)
+  "A fresh layout holding TAB's nodes as they are now, or NIL when they are not
+one tree."
+  (when (side2-tab-editable-p tab)
+    (map 'vector
+         (lambda (node)
+           (etypecase node
+             (side2-split (make-layout-node :split-p t
+                                            :vertical-p (side2-split-vertical-p node)
+                                            :ratio (side2-split-ratio node)
+                                            :first (side2-split-first node)
+                                            :second (side2-split-second node)))
+             (side2-pane (make-layout-node :origin (side2-pane-index node)
+                                           :kind (side2-pane-kind node)))))
+         (side2-tab-nodes tab))))
+
+(defun side2-layout-valid-p (layout)
+  "True when LAYOUT is what side2d accepts: 1 to 64 nodes, split ratios from 50
+to 950, and every node reached from the root exactly once."
+  (let* ((count (length layout)) (seen (make-array count :initial-element nil)))
+    (labels ((walk (index)
+               (and (< -1 index count)
+                    (not (svref seen index))
+                    (let ((node (aref layout index)))
+                      (setf (svref seen index) t)
+                      (or (not (layout-node-split-p node))
+                          (and (<= 50 (layout-node-ratio node) 950)
+                               (/= (layout-node-first node) (layout-node-second node))
+                               (walk (layout-node-first node))
+                               (walk (layout-node-second node))))))))
+      (and (<= 1 count +layout-max-nodes+) (walk 0) (every #'identity seen)))))
+
+(defun side2-layout-leaves (layout)
+  "LAYOUT's leaf indices in visual order: left to right, top to bottom."
+  (let ((leaves nil))
+    (labels ((walk (index)
+               (let ((node (aref layout index)))
+                 (cond ((layout-node-split-p node)
+                        (walk (layout-node-first node))
+                        (walk (layout-node-second node)))
+                       (t (push index leaves))))))
+      (when (side2-layout-valid-p layout) (walk 0)))
+    (nreverse leaves)))
+
+(defun %layout-leaf-p (layout index)
+  (and (< -1 index (length layout)) (not (layout-node-split-p (aref layout index)))))
+
+(defun side2-layout-split (layout leaf vertical new-leaf &key (ratio 500))
+  "Split the leaf at index LEAF the way the side2 window does: the node becomes
+a split whose first child is the old leaf and whose second is NEW-LEAF, both
+appended. VERTICAL puts them side by side, otherwise one above the other.
+Values: the new layout and NEW-LEAF's index; NIL when LEAF is not a leaf or
+the tab is full."
+  (let ((count (length layout)))
+    (when (and (%layout-leaf-p layout leaf) (<= (+ count 2) +layout-max-nodes+)
+               (<= 50 ratio 950))
+      (let ((new (make-array (+ count 2))))
+        (dotimes (i count) (setf (aref new i) (copy-layout-node (aref layout i))))
+        (setf (aref new count) (copy-layout-node (aref layout leaf))
+              (aref new (1+ count)) new-leaf
+              (aref new leaf) (make-layout-node :split-p t :vertical-p (and vertical t)
+                                                :ratio ratio :first count :second (1+ count)))
+        (values new (1+ count))))))
+
+(defun side2-layout-close (layout leaf &optional (active leaf))
+  "Remove the leaf at index LEAF: its sibling takes the place of their split,
+and the nodes are renumbered from the root. ACTIVE is the tab's active leaf
+before the edit. Values: the new layout and the leaf to make active; NIL when
+LEAF is the tab's only pane (close the tab instead)."
+  (let* ((count (length layout))
+         (parent (and (%layout-leaf-p layout leaf) (side2-layout-valid-p layout)
+                      (position-if (lambda (node)
+                                     (and (layout-node-split-p node)
+                                          (or (= leaf (layout-node-first node))
+                                              (= leaf (layout-node-second node)))))
+                                   layout))))
+    (when parent
+      (let* ((split (aref layout parent))
+             (sibling (if (= leaf (layout-node-first split))
+                          (layout-node-second split)
+                          (layout-node-first split)))
+             (map (make-array count :initial-element nil))
+             (out (make-array (- count 2)))
+             (next 0))
+        (labels ((source (index) (if (= index parent) sibling index))
+                 (walk (index)
+                   (let* ((from (source index)) (node (copy-layout-node (aref layout from)))
+                          (to next))
+                     (incf next)
+                     (setf (svref map from) to (aref out to) node)
+                     (when (layout-node-split-p node)
+                       (setf (layout-node-first node) (walk (layout-node-first node))
+                             (layout-node-second node) (walk (layout-node-second node))))
+                     to)))
+          (walk 0))
+        (let ((target (and (/= active leaf) (< -1 active count) (svref map active))))
+          (unless (and target (not (layout-node-split-p (aref out target))))
+            (setf target (svref map sibling))
+            (loop while (layout-node-split-p (aref out target))
+                  do (setf target (layout-node-first (aref out target)))))
+          (values out target))))))
+
+(defun %pack-layout (layout)
+  "LAYOUT as an array of the shim's gx_layout_node records."
+  (let ((octets (make-array (* +layout-node-octets+ (length layout))
+                            :element-type '(unsigned-byte 8) :initial-element 0)))
+    (loop for node across layout
+          for base from 0 by +layout-node-octets+
+          do (flet ((put (offset width value)
+                      (dotimes (i width)
+                        (setf (aref octets (+ base offset i)) (ldb (byte 8 (* 8 i)) value)))))
+               (put 0 1 (if (layout-node-split-p node) 1 0))
+               (put 1 1 (if (layout-node-vertical-p node) 1 0))
+               (put 2 1 (or (position (layout-node-kind node) #(:terminal :editor :custom)) 2))
+               (put 3 1 (if (layout-node-fresh-p node) 1 0))
+               (put 4 4 (layout-node-ratio node))
+               (put 8 4 (layout-node-first node))
+               (put 12 4 (layout-node-second node))
+               (put 16 4 (ldb (byte 32 0) (layout-node-origin node)))
+               (put 24 8 (layout-node-session-id node))
+               (put 32 8 (layout-node-buffer-id node))))
+    octets))
+
+(defun %edit-reply (daemon continuation)
+  "A reply handler that gives CONTINUATION what an edit made or changed, or NIL
+and the reason."
+  (and continuation
+       (lambda (event)
+         (case (getf event :kind)
+           (:object
+            (funcall continuation
+                     (or (case (getf event :what)
+                           (:space (side2-find-space daemon (getf event :id)))
+                           (:tab (side2-find-tab daemon (getf event :id)))
+                           (:terminal (%ensure-terminal daemon (getf event :id))))
+                         t)
+                     nil))
+           ((:workspace :ack) (funcall continuation t nil))
+           (t (funcall continuation nil (or (getf event :message) "side2d did not answer")))))))
+
+(defun %refuse (continuation reason)
+  "Report an edit that was not sent. Returns NIL and REASON."
+  (when continuation (funcall continuation nil reason))
+  (values nil reason))
+
+(defun %send-edit (daemon continuation send)
+  "%SEND for a workspace edit: a refusal also reaches CONTINUATION."
+  (cond ((not (side2-layout-available-p))
+         (%refuse continuation "restart Generix to load the rebuilt side2 client library"))
+        (t (multiple-value-bind (sent problem) (%send daemon (%edit-reply daemon continuation) send)
+             (if sent t (%refuse continuation problem))))))
+
+(defun %name-problem (name what)
+  (cond ((not (stringp name)) (format nil "~A must be text" what))
+        ((zerop (length (string-trim '(#\Space #\Tab #\Newline #\Return) name)))
+         (format nil "~A is empty" what))
+        ((> (length name) 256) (format nil "~A is too long" what))
+        ((find (code-char 0) name) (format nil "~A has a NUL in it" what))))
+
+(defun side2-create-space (endpoint name &key (cwd "") continuation)
+  "Ask the side2d of ENDPOINT for a new Space called NAME working in CWD.
+side2d adds it without selecting it. Returns true when the request was queued,
+else NIL and the reason."
+  (let ((daemon (endpoint-daemon endpoint)) (problem (%name-problem name "the Space name")))
+    (cond ((null daemon) (%refuse continuation "side2d is not connected"))
+          (problem (%refuse continuation problem))
+          ((not (and (stringp cwd) (or (zerop (length cwd)) (char= #\/ (char cwd 0)))))
+           (%refuse continuation "the working directory must be an absolute path"))
+          (t (%send-edit daemon continuation
+                         (lambda (handle request) (%space-create handle request name cwd)))))))
+
+(defun side2-rename-space (space name &optional continuation)
+  "Rename SPACE. Its directory, labels, metadata and active tab are kept."
+  (let ((problem (%name-problem name "the Space name")))
+    (if problem
+        (%refuse continuation problem)
+        (%send-edit (side2-object-daemon space) continuation
+                    (lambda (handle request)
+                      (%space-rename handle request (side2-object-id space) name))))))
+
+(defun side2-select-space (space &optional continuation)
+  "Make SPACE the daemon's active Space, as the side2 window's switcher does.
+Every side2 client follows."
+  (%send-edit (side2-object-daemon space) continuation
+              (lambda (handle request) (%space-select handle request (side2-object-id space)))))
+
+(defun side2-create-terminal (daemon &key (cwd "") (cols 80) (rows 24) continuation)
+  "Start a shell on DAEMON in CWD. CONTINUATION receives the SIDE2-TERMINAL. A
+terminal is not in any tab until a layout names it; one that never gets a pane
+keeps running and stays in the daemon's terminal list."
+  (%send-edit daemon continuation
+              (lambda (handle request) (%terminal-create handle request cols rows cwd))))
+
+(defun %new-leaf (terminal buffer fresh)
+  (cond (terminal (make-layout-node :kind :terminal :session-id (side2-object-id terminal)
+                                    :fresh-p fresh))
+        (buffer (make-layout-node :kind :editor :buffer-id (side2-object-id buffer)))))
+
+(defun %with-new-leaf (daemon cwd terminal buffer continuation then)
+  "Call THEN with the layout node of a new pane showing TERMINAL or BUFFER, or
+of a shell started in CWD when neither is given."
+  (cond ((and terminal buffer) (%refuse continuation "a pane shows a terminal or a buffer"))
+        ((or terminal buffer) (funcall then (%new-leaf terminal buffer nil)))
+        (t (side2-create-terminal
+            daemon :cwd cwd
+            :continuation (lambda (created problem)
+                            (if (typep created 'side2-terminal)
+                                (funcall then (%new-leaf created nil t))
+                                (%refuse continuation (or problem "side2d made no terminal"))))))))
+
+(defun side2-create-tab (space &key (title "shell") (cwd (side2-space-cwd space))
+                                 terminal buffer continuation)
+  "Add a tab to SPACE with one pane: TERMINAL or BUFFER when given, else a new
+shell started in CWD. side2d makes the new tab the Space's active one.
+CONTINUATION receives the SIDE2-TAB."
+  (let ((daemon (side2-object-daemon space)) (problem (%name-problem title "the tab title")))
+    (cond (problem (%refuse continuation problem))
+          ((not (side2-daemon-live-p daemon)) (%refuse continuation "side2d is not connected"))
+          (t (%with-new-leaf
+              daemon cwd terminal buffer continuation
+              (lambda (leaf)
+                (let ((octets (%pack-layout (vector leaf))))
+                  (sb-sys:with-pinned-objects (octets)
+                    (%send-edit daemon continuation
+                                (lambda (handle request)
+                                  (%tab-create handle request (side2-object-id space) title
+                                               (sb-sys:vector-sap octets) 1 cwd)))))))))))
+
+(defun side2-close-tab (tab &optional continuation)
+  "Close TAB. Its terminals keep running, as they do when the side2 window
+closes a tab."
+  (%send-edit (side2-object-daemon tab) continuation
+              (lambda (handle request) (%tab-close handle request (side2-object-id tab)))))
+
+(defun side2-select-tab (tab &optional continuation)
+  "Make TAB the active tab of its Space."
+  (let ((space (side2-tab-space tab)))
+    (if space
+        (%send-edit (side2-object-daemon tab) continuation
+                    (lambda (handle request)
+                      (%tab-select handle request (side2-object-id space) (side2-object-id tab))))
+        (%refuse continuation "that tab is in no Space"))))
+
+(defun %tab-current-p (tab)
+  (eq tab (side2-find-tab (side2-object-daemon tab) (side2-object-id tab))))
+
+(defun side2-update-tab-layout (tab layout &key active-leaf title (pinned :keep) (cwd "")
+                                             continuation)
+  "Replace TAB's split tree with LAYOUT, a vector made by SIDE2-TAB-LAYOUT,
+SIDE2-LAYOUT-SPLIT or SIDE2-LAYOUT-CLOSE from TAB as it is now. ACTIVE-LEAF
+defaults to the tab's active pane where LAYOUT still has it. TITLE and PINNED
+change those too. CWD is where a new shell pane restarts. CONTINUATION
+receives the SIDE2-TAB."
+  (let* ((daemon (side2-object-daemon tab))
+         (leaves (and (vectorp layout) (side2-layout-leaves layout)))
+         (active (or active-leaf
+                     (let ((origin (side2-tab-active-leaf tab)))
+                       (find origin leaves
+                             :key (lambda (index) (layout-node-origin (aref layout index)))))
+                     (first leaves)))
+         (problem (and title (%name-problem title "the tab title"))))
+    (cond ((not (%tab-current-p tab)) (%refuse continuation "that tab is gone"))
+          ((null leaves) (%refuse continuation "that is not a layout side2d accepts"))
+          ((not (member active leaves)) (%refuse continuation "the active pane must be a leaf"))
+          (problem (%refuse continuation problem))
+          (t (let ((octets (%pack-layout layout)) (revision (side2-daemon-workspace-rev daemon)))
+               (sb-sys:with-pinned-objects (octets)
+                 (%send-edit daemon continuation
+                             (lambda (handle request)
+                               (%tab-update handle request (side2-object-id tab) revision title
+                                            (case pinned (:keep -1) ((nil) 0) (t 1))
+                                            active (sb-sys:vector-sap octets) (length layout)
+                                            cwd)))))))))
+
+(defun %pane-current-p (pane)
+  (let ((tab (side2-pane-tab pane)))
+    (and tab (%tab-current-p tab) (eq pane (side2-tab-node tab (side2-pane-index pane))))))
+
+(defgeneric side2-object-current-p (object)
+  (:documentation "True while OBJECT is still part of its daemon's workspace. A
+layout edit renumbers a tab's nodes, so a pane or split held from before one
+may no longer be.")
+  (:method ((object t)) nil)
+  (:method ((object side2-space))
+    (eq object (side2-find-space (side2-object-daemon object) (side2-object-id object))))
+  (:method ((object side2-tab)) (%tab-current-p object))
+  (:method ((object side2-pane)) (%pane-current-p object))
+  (:method ((object side2-split))
+    (let ((tab (side2-split-tab object)))
+      (and tab (%tab-current-p tab)
+           (eq object (side2-tab-node tab (side2-split-index object)))))))
+
+(defun %pane-cwd (pane)
+  (let ((space (side2-tab-space (side2-pane-tab pane))))
+    (cond ((plusp (length (side2-pane-cwd pane))) (side2-pane-cwd pane))
+          (space (side2-space-cwd space))
+          (t ""))))
+
+(defun side2-split-pane (pane &key vertical terminal buffer (ratio 500) continuation)
+  "Split PANE in two and make the new half the active pane. VERTICAL puts the
+new pane to the right of PANE, otherwise below it. The new pane shows TERMINAL
+or BUFFER when given, else a new shell started in PANE's directory.
+CONTINUATION receives the SIDE2-TAB."
+  (let ((daemon (side2-object-daemon pane)) (tab (side2-pane-tab pane)) (cwd nil))
+    (cond ((not (%pane-current-p pane)) (%refuse continuation "that pane is gone"))
+          ((not (side2-tab-editable-p tab)) (%refuse continuation "that tab's layout is damaged"))
+          ((> (+ 2 (length (side2-tab-nodes tab))) +layout-max-nodes+)
+           (%refuse continuation "that tab is full"))
+          ((not (side2-daemon-live-p daemon)) (%refuse continuation "side2d is not connected"))
+          (t (setf cwd (%pane-cwd pane))
+             (%with-new-leaf
+              daemon cwd terminal buffer continuation
+              (lambda (leaf)
+                ;; A new shell took a round trip: the tab may have changed.
+                (if (%pane-current-p pane)
+                    (multiple-value-bind (layout active)
+                        (side2-layout-split (side2-tab-layout tab) (side2-pane-index pane)
+                                            vertical leaf :ratio ratio)
+                      (if layout
+                          (side2-update-tab-layout tab layout :active-leaf active :cwd cwd
+                                                              :continuation continuation)
+                          (%refuse continuation "that split is not possible")))
+                    (%refuse continuation "the layout changed; try again"))))))))
+
+(defun side2-close-pane (pane &optional continuation)
+  "Remove PANE from its tab; its sibling takes the room. Closing a tab's only
+pane closes the tab. The pane's terminal keeps running."
+  (let ((tab (side2-pane-tab pane)))
+    (cond ((not (%pane-current-p pane)) (%refuse continuation "that pane is gone"))
+          ((not (side2-tab-editable-p tab)) (%refuse continuation "that tab's layout is damaged"))
+          ((= 1 (length (side2-tab-nodes tab))) (side2-close-tab tab continuation))
+          (t (multiple-value-bind (layout active)
+                 (side2-layout-close (side2-tab-layout tab) (side2-pane-index pane)
+                                     (side2-tab-active-leaf tab))
+               (if layout
+                   (side2-update-tab-layout tab layout :active-leaf active
+                                                       :continuation continuation)
+                   (%refuse continuation "that pane cannot be closed")))))))
+
+(defun side2-focus-pane (pane &optional continuation)
+  "Make PANE its tab's active pane."
+  (let ((tab (side2-pane-tab pane)))
+    (cond ((not (%pane-current-p pane)) (%refuse continuation "that pane is gone"))
+          ((not (side2-tab-editable-p tab)) (%refuse continuation "that tab's layout is damaged"))
+          (t (side2-update-tab-layout tab (side2-tab-layout tab)
+                                      :active-leaf (side2-pane-index pane)
+                                      :continuation continuation)))))
+
+(defun side2-set-split (split &key (vertical nil vertical-given) ratio continuation)
+  "Change SPLIT's direction, its RATIO (the first child's share in thousandths,
+50 to 950), or both."
+  (let* ((tab (side2-split-tab split))
+         (layout (and tab (%tab-current-p tab)
+                      (eq split (side2-tab-node tab (side2-split-index split)))
+                      (side2-tab-layout tab))))
+    (cond ((null layout) (%refuse continuation "that split is gone"))
+          ((and ratio (not (and (integerp ratio) (<= 50 ratio 950))))
+           (%refuse continuation "a split ratio is from 50 to 950"))
+          (t (let ((node (aref layout (side2-split-index split))))
+               (when vertical-given (setf (layout-node-vertical-p node) (and vertical t)))
+               (when ratio (setf (layout-node-ratio node) ratio))
+               (side2-update-tab-layout tab layout :continuation continuation))))))
+
+;;; ---------------------------------------------------------------------------
+;;; 5d. Remote hosts
+;;; ---------------------------------------------------------------------------
+;;;
+;;; A side2d on another host is reached through `ssh -L local.sock:remote.sock`.
+;;; SIDE2-CONNECT-REMOTE-HOST starts that tunnel and connects to its local end;
+;;; SIDE2-POLL then notices a tunnel that exited and, when the endpoint asks for
+;;; it, starts it again with a growing delay. The three variables below are the
+;;; only place a process is made, stopped or examined, so a test binds them and
+;;; no ssh ever runs.
+
+(defvar *ssh-tunnel-starter* 'start-ssh-tunnel
+  "Function of a SIDE2-FORWARDED-ENDPOINT that starts the tunnel from its
+remote socket to its local one without waiting for it. Returns an object that
+stands for the running tunnel, or NIL and the reason.")
+(defvar *ssh-tunnel-stopper* 'stop-ssh-tunnel
+  "Function of the object *SSH-TUNNEL-STARTER* returned that ends the tunnel.")
+(defvar *ssh-tunnel-alive-p* 'ssh-tunnel-alive-p
+  "Function of the object *SSH-TUNNEL-STARTER* returned: true while the tunnel runs.")
+
+(defconstant +tunnel-probe-polls+ 32 "SIDE2-POLL calls between looks at a tunnel.")
+
+(defun valid-ssh-host-p (host)
+  "True for a host name, address or ssh_config alias, with an optional user@
+part, that is safe to give to ssh as one argument."
+  (and (stringp host) (<= 1 (length host) 255)
+       (not (char= #\- (char host 0)))
+       (not (char= #\@ (char host 0)))
+       (<= (count #\@ host) 1)
+       (every (lambda (ch)
+                (or (and (< (char-code ch) 128) (alphanumericp ch)) (find ch ".-_@:[]%")))
+              host)))
+
+(defun %socket-path-problem (path what)
+  (cond ((not (and (stringp path) (plusp (length path)) (char= #\/ (char path 0))))
+         (format nil "the ~A socket must be an absolute path" what))
+        ((> (length path) 100) (format nil "the ~A socket path is too long" what))
+        ((notevery (lambda (ch) (and (graphic-char-p ch) (not (find ch ": "))))
+                   path)
+         (format nil "the ~A socket path has a space, colon or control character in it" what))))
+
+(defun default-remote-socket ()
+  "Where side2d listens on a host whose user id is the same as here."
+  (let ((runtime (sb-posix:getenv "XDG_RUNTIME_DIR")))
+    (if (and runtime (plusp (length runtime)))
+        (format nil "~A/side2/side2d.sock" runtime)
+        (format nil "/run/user/~D/side2/side2d.sock" (sb-posix:getuid)))))
+
+(defvar *side2-forward-directory* nil
+  "Directory for the local ends of tunnels, or NIL for generix/ under
+XDG_RUNTIME_DIR. Only the user may be able to write there.")
+
+(defun default-forward-socket (name)
+  "The local end of the tunnel for the endpoint called NAME."
+  (let ((runtime (sb-posix:getenv "XDG_RUNTIME_DIR"))
+        (safe (substitute-if-not #\_ (lambda (ch)
+                                       (or (and (< (char-code ch) 128) (alphanumericp ch))
+                                           (find ch ".-")))
+                                 name)))
+    (format nil "~A/side2-~A.sock"
+            (cond (*side2-forward-directory* (string-right-trim "/" *side2-forward-directory*))
+                  ((and runtime (plusp (length runtime))) (format nil "~A/generix" runtime))
+                  (t (format nil "/tmp/generix-~D" (sb-posix:getuid))))
+            (subseq safe 0 (min 40 (length safe))))))
+
+(defun ssh-tunnel-command (endpoint)
+  "The program and arguments of ENDPOINT's tunnel. It never asks for a
+password: the host must accept a key or an agent."
+  (list "ssh" "-N" "-T"
+        "-o" "BatchMode=yes"
+        "-o" "ExitOnForwardFailure=yes"
+        "-o" "StreamLocalBindUnlink=yes"
+        "-o" "ServerAliveInterval=15"
+        "-o" "ServerAliveCountMax=3"
+        "-L" (format nil "~A:~A" (endpoint-local-forward-socket endpoint)
+                     (endpoint-remote-socket endpoint))
+        "--" (endpoint-ssh-host endpoint)))
+
+(defun start-ssh-tunnel (endpoint)
+  "The default *SSH-TUNNEL-STARTER*: run ssh, with no shell in between."
+  (handler-case
+      (let ((command (ssh-tunnel-command endpoint)))
+        (ensure-directories-exist (endpoint-local-forward-socket endpoint) :mode #o700)
+        (sb-ext:run-program (first command) (rest command)
+                            :search t :wait nil :input nil :output nil :error nil))
+    (error (condition) (values nil (princ-to-string condition)))))
+
+(defun stop-ssh-tunnel (process)
+  (when (sb-ext:process-p process)
+    (when (sb-ext:process-alive-p process) (sb-ext:process-kill process 15))
+    (sb-ext:process-close process)))
+
+(defun ssh-tunnel-alive-p (process)
+  (and (sb-ext:process-p process) (sb-ext:process-alive-p process)))
+
+(defun %tunnel-alive-p (endpoint)
+  (let ((process (endpoint-ssh-process endpoint)))
+    (and process
+         (handler-case (and (funcall *ssh-tunnel-alive-p* process) t)
+           (error () nil)))))
+
+(defun %tunnel-retry-delay (attempts)
+  "Seconds before start number ATTEMPTS + 1: 1, 2, 4 ... 30."
+  (min 30 (ash 1 (min 5 (max 0 (1- attempts))))))
+
+(defun %tunnel-failed (endpoint reason)
+  (setf (endpoint-ssh-process endpoint) nil
+        (endpoint-tunnel-state endpoint) :failed
+        (endpoint-tunnel-message endpoint) reason
+        (endpoint-next-retry endpoint)
+        (+ (get-internal-real-time)
+           (* internal-time-units-per-second
+              (%tunnel-retry-delay (endpoint-tunnel-attempts endpoint)))))
+  (%touch))
+
+(defun %kill-tunnel (endpoint)
+  (let ((process (shiftf (endpoint-ssh-process endpoint) nil)))
+    (when process
+      (handler-case (funcall *ssh-tunnel-stopper* process)
+        (error (c) (format *error-output* "~&[generix.side2] stopping a tunnel: ~A~%" c))))))
+
+(defun %start-tunnel (endpoint)
+  "Start ENDPOINT's tunnel, replacing one that is running. Returns true when
+the starter gave a process."
+  (%kill-tunnel endpoint)
+  (incf (endpoint-tunnel-attempts endpoint))
+  (setf (endpoint-liveness-countdown endpoint) +tunnel-probe-polls+)
+  (multiple-value-bind (process problem)
+      (handler-case (funcall *ssh-tunnel-starter* endpoint)
+        (error (condition) (values nil (princ-to-string condition))))
+    (cond (process
+           (setf (endpoint-ssh-process endpoint) process
+                 (endpoint-tunnel-state endpoint) :starting
+                 (endpoint-tunnel-message endpoint) "")
+           (%touch)
+           t)
+          (t (%tunnel-failed endpoint (or problem "the tunnel could not be started"))
+             nil))))
+
+(defun %stop-tunnel (endpoint)
+  "End ENDPOINT's tunnel for good: SIDE2-POLL stops looking after it."
+  (%kill-tunnel endpoint)
+  (setf *forwarded-endpoints* (remove endpoint *forwarded-endpoints*))
+  (when (endpoint-managed-p endpoint)
+    (setf (endpoint-tunnel-state endpoint) :stopped
+          (endpoint-tunnel-message endpoint) "")))
+
+(defun %tunnel-upkeep ()
+  "Look after the managed tunnels. Returns true when one changed state."
+  (let ((changed nil))
+    (dolist (endpoint *forwarded-endpoints*)
+      (case (endpoint-tunnel-state endpoint)
+        ((:starting :up)
+         (when (and (eq (endpoint-tunnel-state endpoint) :starting)
+                    (eq (endpoint-state endpoint) :connected))
+           (setf (endpoint-tunnel-state endpoint) :up
+                 (endpoint-tunnel-attempts endpoint) 0
+                 changed t)
+           (%touch))
+         (when (minusp (decf (endpoint-liveness-countdown endpoint)))
+           (setf (endpoint-liveness-countdown endpoint) +tunnel-probe-polls+)
+           (unless (%tunnel-alive-p endpoint)
+             (%kill-tunnel endpoint)
+             (%tunnel-failed endpoint "the ssh tunnel exited")
+             (setf changed t))))
+        (:failed
+         (when (and (endpoint-auto-reconnect-p endpoint)
+                    (>= (get-internal-real-time) (endpoint-next-retry endpoint)))
+           (%start-tunnel endpoint)
+           (setf changed t)))))
+    changed))
+
+(defun side2-find-endpoint (name)
+  "The endpoint called NAME, or NIL: a connected one, or a remote host that
+was disconnected and not forgotten."
+  (or (find name *endpoints* :key #'endpoint-name :test #'string=)
+      (find name *remote-hosts* :key #'endpoint-name :test #'string=)))
+
+(defun side2-remote-hosts ()
+  "The remote hosts added in this session, connected or not, oldest first."
+  (copy-list *remote-hosts*))
+
+(defun side2-forget-remote-host (endpoint)
+  "Disconnect a remote host and drop it from SIDE2-REMOTE-HOSTS."
+  (let ((endpoint (if (stringp endpoint) (side2-find-endpoint endpoint) endpoint)))
+    (when (typep endpoint 'side2-forwarded-endpoint)
+      (when (member endpoint *endpoints*) (side2-disconnect endpoint))
+      (%stop-tunnel endpoint)
+      (setf *remote-hosts* (remove endpoint *remote-hosts*))
+      (%touch)
+      endpoint)))
+
+(defun side2-connect-remote-host (host &key (name host) remote-socket local-socket
+                                         (auto-reconnect-p t)
+                                         (backoff-min-ms 250) (backoff-max-ms 5000))
+  "Reach the side2d on HOST (a name ssh understands, with an optional user@):
+start a tunnel from its REMOTE-SOCKET to LOCAL-SOCKET here and connect to
+that. Returns the SIDE2-FORWARDED-ENDPOINT, whose ENDPOINT-TUNNEL-STATE and
+ENDPOINT-STATE tell how far it got; NIL and the reason when the arguments are
+unusable. Calling it again for a host that is configured reconnects it."
+  (let* ((existing (and (stringp name) (side2-find-endpoint name)))
+         (remote (or remote-socket (default-remote-socket)))
+         (local (or local-socket (and (stringp name) (default-forward-socket name))))
+         (problem (cond ((not (valid-ssh-host-p host)) "that is not a host name ssh accepts")
+                        ((%name-problem name "the endpoint name"))
+                        ((%socket-path-problem remote "remote"))
+                        ((%socket-path-problem local "local"))
+                        ((and existing (not (typep existing 'side2-forwarded-endpoint)))
+                         (format nil "~A is already the name of a local endpoint" name))
+                        ((find-if (lambda (other)
+                                    (and (not (eq other existing))
+                                         (string= local (endpoint-socket-path other))))
+                                  (union *endpoints* *remote-hosts*))
+                         "another endpoint uses that local socket"))))
+    (cond (problem (values nil problem))
+          (existing (side2-reconnect-remote-host existing))
+          (t (let ((endpoint (make-instance 'side2-forwarded-endpoint
+                                            :name name :ssh-host host :remote-socket remote
+                                            :socket-path local :managed t
+                                            :auto-reconnect-p auto-reconnect-p)))
+               (%start-tunnel endpoint)
+               (push endpoint *forwarded-endpoints*)
+               (setf *remote-hosts* (append *remote-hosts* (list endpoint)))
+               (side2-connect :endpoint endpoint :backoff-min-ms backoff-min-ms
+                                                 :backoff-max-ms backoff-max-ms)
+               endpoint)))))
+
+(defun side2-reconnect-remote-host (endpoint)
+  "Start ENDPOINT's tunnel afresh and try its socket again now. Also brings back
+an endpoint that was disconnected. Returns the endpoint."
+  (check-type endpoint side2-forwarded-endpoint)
+  (when (endpoint-managed-p endpoint)
+    (setf (endpoint-tunnel-attempts endpoint) 0)
+    (%start-tunnel endpoint)
+    (pushnew endpoint *forwarded-endpoints*))
+  (let ((handle (endpoint-handle endpoint)))
+    (if handle
+        (%reconnect-now handle)
+        (side2-connect :endpoint endpoint)))
+  (%touch)
+  endpoint)
+
+(defun side2-disconnect-remote-host (endpoint)
+  "Close the connection to a remote side2d and stop its tunnel. ENDPOINT is the
+endpoint or its name. Returns the endpoint, or NIL when there is none."
+  (let ((endpoint (if (stringp endpoint) (side2-find-endpoint endpoint) endpoint)))
+    (when (typep endpoint 'side2-forwarded-endpoint)
+      (side2-disconnect endpoint))))
+
+;;; ---------------------------------------------------------------------------
+;;; 5e. Spaces and Activities
+;;; ---------------------------------------------------------------------------
+;;;
+;;; Off unless *SIDE2-SYNC-ACTIVITIES-P* is true. With it on, one daemon's
+;;; active Space and the desktop's active Activity follow each other: selecting
+;;; a Space, here or in the side2 window, switches to the Activity named after
+;;; it, creating the Activity the first time; switching Activity selects the
+;;; Space of that name when there is one. A Space is never created or deleted
+;;; by this.
+;;;
+;;; Neither direction can set off the other. A switch this code makes is marked
+;;; in *ACTIVITY-SYNC-ORIGIN*, recorded as the Activity already seen, and both
+;;; directions do nothing when the two sides already agree. While a SpaceSelect
+;;; sent from here is unanswered, the daemon's Space changes are taken for its
+;;; echo, and the two sides are compared once the last answer is in.
+
+(defvar *side2-space-activity-function* 'side2-space-activity-name
+  "Function from a Space's name to the keyword naming its Activity, or NIL for
+a Space that has none.")
+
+(defun side2-space-activity-name (name)
+  "The Activity for the Space called NAME: letters and digits upcased, anything
+else a hyphen. \"Generix next\" gives :GENERIX-NEXT."
+  (let ((out (make-string-output-stream)) (gap nil) (length 0))
+    (loop for ch across name
+          while (< length 48)
+          do (cond ((alphanumericp ch)
+                    (when (and gap (plusp length)) (write-char #\- out) (incf length))
+                    (write-char (char-upcase ch) out)
+                    (incf length)
+                    (setf gap nil))
+                   (t (setf gap t))))
+    (let ((text (get-output-stream-string out)))
+      (and (plusp (length text)) (intern text :keyword)))))
+
+(defun %space-activity (space)
+  (let ((name (handler-case (funcall *side2-space-activity-function* (side2-space-name space))
+                (error () nil))))
+    (and (keywordp name) name)))
+
+(defun side2-sync-daemon ()
+  "The daemon whose Spaces are paired with Activities: *SIDE2-SYNC-ENDPOINT*'s,
+or the first connected one."
+  (if *side2-sync-endpoint*
+      (let ((daemon (endpoint-daemon *side2-sync-endpoint*)))
+        (and daemon (side2-daemon-live-p daemon) daemon))
+      (find-if #'side2-daemon-live-p (side2-daemons))))
+
+(defun side2-activity-space (activity-name &optional (daemon (side2-sync-daemon)))
+  "The Space of DAEMON that is paired with the Activity ACTIVITY-NAME, or NIL."
+  (and daemon
+       (find activity-name (side2-daemon-spaces daemon) :key #'%space-activity)))
+
+(defun %session-engine ()
+  "The running session's window engine, or NIL outside a session."
+  (let ((session (and (boundp 'generix.session:*active-session*)
+                      (symbol-value 'generix.session:*active-session*))))
+    (and session (fboundp 'generix.session:session-engine)
+         (funcall 'generix.session:session-engine session))))
+
+(defun side2-sync-activity-to-space (space)
+  "Switch to the Activity paired with SPACE, creating it when it is new. Does
+nothing when it is active already. Returns the Activity's name when it
+switched."
+  (let ((engine (%session-engine)) (name (%space-activity space)))
+    (when (and engine name (not (eq name (generix.tier1:engine-active-activity engine))))
+      (let ((*activity-sync-origin* :side2))
+        (unless (generix.tier1:engine-find-activity engine name)
+          (generix.tier1:engine-create-activity engine name))
+        (if (find-command 'generix.session:switch-activity)
+            (invoke-command 'generix.session:switch-activity name)
+            (generix.tier1:engine-set-activity engine name)))
+      (setf *last-activity* (generix.tier1:engine-active-activity engine))
+      (%touch)
+      name)))
+
+(defun %space-selected (daemon space)
+  "DAEMON's active Space changed to SPACE while we were connected."
+  (when (and *side2-sync-activities-p* (null *activity-sync-origin*)
+             (zerop *pending-space-selects*) (eq daemon (side2-sync-daemon)))
+    (side2-sync-activity-to-space space)))
+
+(defun side2-on-activity-switched (activity-name)
+  "Tell side2 that the Activity ACTIVITY-NAME became the active one. With
+*SIDE2-SYNC-ACTIVITIES-P* on, the paired daemon is asked to select the Space
+of that name, unless it is its active Space already. SIDE2-POLL calls this
+when it sees the active Activity change, so calling it as well is harmless.
+Returns the Space when a selection was sent."
+  (when (and *side2-sync-activities-p* (null *activity-sync-origin*))
+    (setf *last-activity* activity-name)
+    (let* ((daemon (side2-sync-daemon))
+           (space (and daemon (side2-activity-space activity-name daemon))))
+      (when (and space
+                 (/= (side2-object-id space) (side2-daemon-active-space-id daemon))
+                 ;; Asked for already, and side2d has not answered yet.
+                 (not (and (plusp *pending-space-selects*)
+                           (= (side2-object-id space) *requested-space-id*))))
+        (let ((*activity-sync-origin* :generix))
+          (incf *pending-space-selects*)
+          (setf *requested-space-id* (side2-object-id space))
+          (if (side2-select-space
+               space
+               (lambda (result problem)
+                 (declare (ignore problem))
+                 (setf *pending-space-selects* (max 0 (1- *pending-space-selects*)))
+                 ;; Someone moved the daemon again behind our request: follow.
+                 (when (and result (zerop *pending-space-selects*))
+                   (let ((active (side2-daemon-active-space daemon)))
+                     (when active (%space-selected daemon active))))))
+              space
+              nil))))))
+
+(defun %watch-activity ()
+  "Notice a change of the desktop's active Activity. One comparison when idle."
+  (let ((engine (%session-engine)))
+    (when engine
+      (let ((active (generix.tier1:engine-active-activity engine))
+            (last *last-activity*))
+        (unless (eq active last)
+          (setf *last-activity* active)
+          ;; The first look after pairing is turned on only takes note.
+          (when last (side2-on-activity-switched active)))))))
+
+;;; ---------------------------------------------------------------------------
 ;;; 6. Presentations, inspection and commands
 ;;; ---------------------------------------------------------------------------
 
@@ -1792,6 +2929,12 @@ background (each (tag . value): :DEFAULT, :PALETTE with an index or :RGB with
 (define-presentation-type side2-space (side2-object) "A side2 Space: a named project workspace.")
 (define-presentation-type side2-tab (side2-object) "A side2 Tab: one pane layout in a Space.")
 (define-presentation-type side2-pane (side2-object) "A terminal or editor pane in a side2 Tab.")
+(define-presentation-type side2-split (side2-object)
+  "A split in a side2 Tab's layout: two panes or splits side by side, or one above the other.")
+(define-presentation-type side2-forwarded-endpoint (side2-endpoint)
+  "A side2d on another host, reached through an ssh tunnel.")
+(define-presentation-type side2-hook (presentation-object)
+  "A Lisp function the user registered for a side2 event.")
 (define-presentation-type side2-terminal (side2-object) "A side2d terminal session.")
 (define-presentation-type side2-buffer (side2-object) "A side2d editor buffer.")
 (define-presentation-type side2-agent (side2-object) "The agent status of a side2 terminal session.")
@@ -1839,6 +2982,12 @@ characters become ?; the canvas fonts draw the rest of Unicode."
            (t (format nil "~(~A~) pane" (side2-pane-kind pane))))
      48)))
 
+(defun side2-split-label (split)
+  "The split's direction and the share each side has, in percent."
+  (let ((share (round (side2-split-ratio split) 10)))
+    (format nil "~:[top / bottom~;left | right~]  ~D:~D" (side2-split-vertical-p split)
+            share (- 100 share))))
+
 (defun side2-buffer-label (buffer)
   (let ((name (file-namestring (side2-buffer-path buffer))))
     (display-text (if (plusp (length name)) name (format nil "buffer #~D" (side2-object-id buffer)))
@@ -1858,10 +3007,18 @@ characters become ?; the canvas fonts draw the rest of Unicode."
   (print-unreadable-object (object stream :type t) (format stream "~A" (side2-object-id object))))
 (defmethod print-object ((object side2-daemon) stream)
   (print-unreadable-object (object stream :type t) (format stream "~D" (side2-daemon-id object))))
+(defmethod print-object ((object side2-hook) stream)
+  (print-unreadable-object (object stream :type t)
+    (format stream "~S ~S~:[~; tripped~]" (side2-hook-name object) (side2-hook-event object)
+            (side2-hook-tripped-p object))))
 (defmethod print-object ((object side2-endpoint) stream)
   (print-unreadable-object (object stream :type t)
     (format stream "~A ~S" (endpoint-name object) (endpoint-state object))))
 
+(defmethod present-object ((object side2-forwarded-endpoint))
+  (values 'side2-forwarded-endpoint
+          (format nil "#<SIDE2-HOST ~A ~A>" (display-text (endpoint-label object) 32)
+                  (endpoint-state object))))
 (defmethod present-object ((object side2-endpoint))
   (values 'side2-endpoint
           (format nil "#<SIDE2-ENDPOINT ~A ~A>" (display-text (endpoint-label object) 24)
@@ -1875,6 +3032,11 @@ characters become ?; the canvas fonts draw the rest of Unicode."
   (values 'side2-tab (format nil "#<SIDE2-TAB ~A>" (display-text (side2-tab-title object) 32))))
 (defmethod present-object ((object side2-pane))
   (values 'side2-pane (format nil "#<SIDE2-PANE ~A>" (side2-pane-label object))))
+(defmethod present-object ((object side2-split))
+  (values 'side2-split (format nil "#<SIDE2-SPLIT ~A>" (side2-split-label object))))
+(defmethod present-object ((object side2-hook))
+  (values 'side2-hook (format nil "#<SIDE2-HOOK ~A ~A>" (side2-hook-name object)
+                              (side2-hook-event object))))
 (defmethod present-object ((object side2-terminal))
   (values 'side2-terminal
           (format nil "#<SIDE2-TERMINAL ~D ~Dx~D~:[ exited~;~]>" (side2-object-id object)
@@ -1977,6 +3139,75 @@ characters become ?; the canvas fonts draw the rest of Unicode."
   (%link pane (side2-pane-tab object))
   (%link pane (side2-pane-terminal object))
   (%link pane (side2-pane-buffer object)))
+
+(defun %action (label object rgba command &rest arguments)
+  "A pill-row entry that runs COMMAND on OBJECT and ARGUMENTS."
+  (list label object 'presentation-object rgba
+        (lambda (h e) (declare (ignore h e)) (apply #'invoke-command command object arguments))))
+
+(defmethod inspect-object :after ((object side2-forwarded-endpoint) pane)
+  (pane-divider pane)
+  (%line pane "SSH HOST: ~A" (endpoint-ssh-host object))
+  (%line pane "REMOTE:   ~A" (or (endpoint-remote-socket object) "(not given)"))
+  (%line pane "TUNNEL:   ~A~@[  (start ~D)~]~:[~;  restarts by itself~]"
+         (endpoint-tunnel-state object)
+         (and (plusp (endpoint-tunnel-attempts object)) (endpoint-tunnel-attempts object))
+         (and (endpoint-managed-p object) (endpoint-auto-reconnect-p object)))
+  (when (plusp (length (endpoint-tunnel-message object)))
+    (%line pane "          ~A" (endpoint-tunnel-message object)))
+  (when (endpoint-managed-p object)
+    (pane-pill-row pane (list (%action "[RECONNECT HOST]" object #x7DCFFFFF 'reconnect-side2-host)
+                              (%action "[DISCONNECT HOST]" object #xF7768EFF
+                                       'disconnect-side2-host)))))
+
+(defmethod inspect-object :after ((object side2-space) pane)
+  (pane-pill-row pane (list (%action "[SELECT SPACE]" object #x7DCFFFFF 'select-side2-space)
+                            (%action "[+ TAB]" object #x9ECE6AFF 'create-side2-tab))))
+
+(defmethod inspect-object :after ((object side2-tab) pane)
+  (pane-divider pane)
+  (%line pane "LAYOUT: ~D panes, ~D splits~:[   (damaged: not editable)~;~]"
+         (length (side2-tab-panes object))
+         (count-if (lambda (node) (typep node 'side2-split)) (side2-tab-nodes object))
+         (side2-tab-editable-p object))
+  (loop for node across (side2-tab-nodes object)
+        when (typep node 'side2-split) do (%link pane node))
+  (pane-pill-row pane (list (%action "[SELECT TAB]" object #x7DCFFFFF 'select-side2-tab)
+                            (%action "[CLOSE TAB]" object #xF7768EFF 'close-side2-tab))))
+
+(defmethod inspect-object :after ((object side2-pane) pane)
+  (pane-pill-row pane (list (%action "[SPLIT V]" object #x9ECE6AFF 'split-side2-pane-right)
+                            (%action "[SPLIT H]" object #x9ECE6AFF 'split-side2-pane-down)
+                            (%action "[FOCUS]" object #x7DCFFFFF 'focus-side2-pane)
+                            (%action "[CLOSE PANE]" object #xF7768EFF 'close-side2-pane))))
+
+(defmethod inspect-object ((object side2-split) pane)
+  (pane-text-line pane (format nil "SIDE2 SPLIT  ~A" (side2-split-label object)) :font :ui-bold)
+  (%line pane "NODE: ~D   RATIO: ~D / 1000" (side2-split-index object) (side2-split-ratio object))
+  (pane-divider pane)
+  (let ((tab (side2-split-tab object)))
+    (%link pane tab)
+    (when tab
+      (%link pane (side2-tab-node tab (side2-split-first object)))
+      (%link pane (side2-tab-node tab (side2-split-second object)))))
+  (pane-pill-row pane (list (%action "[FLIP]" object #xBB9AF7FF 'flip-side2-split))))
+
+(defmethod inspect-object ((object side2-hook) pane)
+  (pane-text-line pane (format nil "SIDE2 HOOK  ~A" (side2-hook-name object)) :font :ui-bold)
+  (%line pane "EVENT:  ~S" (side2-hook-event object))
+  (when (side2-hook-documentation object)
+    (%line pane "DOC:    ~A" (side2-hook-documentation object)))
+  (%line pane "RUNS:   ~D   FAULTS: ~D~:[~;   (tripped: its own function is out of service)~]"
+         (side2-hook-runs object) (side2-hook-fault-count object) (side2-hook-tripped-p object))
+  (when (side2-hook-last-error object) (%line pane "ERROR:  ~A" (side2-hook-last-error object)))
+  (pane-pill-row
+   pane
+   (list (list "[RESET]" object 'presentation-object #x7DCFFFFF
+               (lambda (h e) (declare (ignore h e)) (reset-side2-hook (side2-hook-name object))))
+         (list "[REMOVE]" object 'presentation-object #xF7768EFF
+               (lambda (h e)
+                 (declare (ignore h e))
+                 (remove-side2-hook (side2-hook-name object)))))))
 
 (defmethod inspect-object ((object side2-terminal) pane)
   (pane-text-line pane (format nil "SIDE2 TERMINAL  #~D" (side2-object-id object)) :font :ui-bold)
@@ -2104,7 +3335,11 @@ characters become ?; the canvas fonts draw the rest of Unicode."
   (side2-send-prompt-answer prompt -1))
 
 (define-command side2-reconnect ((endpoint side2-endpoint)) ()
-  "Skip the reconnect backoff and try the side2d socket again now."
+  "Skip the reconnect backoff and try the side2d socket again now. A tunnel
+Generix runs for the endpoint is started again first if it is down."
+  (when (and (typep endpoint 'side2-forwarded-endpoint) (endpoint-managed-p endpoint)
+             (not (%tunnel-alive-p endpoint)))
+    (%start-tunnel endpoint))
   (let ((handle (endpoint-handle endpoint)))
     (if handle
         (zerop (%reconnect-now handle))
@@ -2138,3 +3373,55 @@ characters become ?; the canvas fonts draw the rest of Unicode."
 (define-command detach-side2-terminal ((terminal side2-terminal)) ()
   "Stop watching a side2d terminal's screen."
   (side2-detach-terminal terminal))
+
+(define-command create-side2-space ((endpoint side2-endpoint) (name presentation-object)) ()
+  "Add a Space called NAME to the endpoint's side2d."
+  (side2-create-space endpoint name))
+
+(define-command rename-side2-space ((space side2-space) (name presentation-object)) ()
+  "Rename a side2 Space."
+  (side2-rename-space space name))
+
+(define-command select-side2-space ((space side2-space)) ()
+  "Make this the active Space of its side2d. Every side2 window follows."
+  (side2-select-space space))
+
+(define-command create-side2-tab ((space side2-space)) ()
+  "Add a tab with a new shell to a side2 Space."
+  (side2-create-tab space))
+
+(define-command select-side2-tab ((tab side2-tab)) ()
+  "Make this the active tab of its side2 Space."
+  (side2-select-tab tab))
+
+(define-command close-side2-tab ((tab side2-tab)) ()
+  "Close a side2 tab. Its terminals keep running."
+  (side2-close-tab tab))
+
+(define-command split-side2-pane-right ((pane side2-pane)) ()
+  "Split a side2 pane with a vertical divider: a new shell opens to its right."
+  (side2-split-pane pane :vertical t))
+
+(define-command split-side2-pane-down ((pane side2-pane)) ()
+  "Split a side2 pane with a horizontal divider: a new shell opens below it."
+  (side2-split-pane pane :vertical nil))
+
+(define-command focus-side2-pane ((pane side2-pane)) ()
+  "Make this the active pane of its side2 tab."
+  (side2-focus-pane pane))
+
+(define-command close-side2-pane ((pane side2-pane)) ()
+  "Remove a pane from its side2 tab. Its terminal keeps running."
+  (side2-close-pane pane))
+
+(define-command flip-side2-split ((split side2-split)) ()
+  "Turn a side2 split from side by side to one above the other, or back."
+  (side2-set-split split :vertical (not (side2-split-vertical-p split))))
+
+(define-command reconnect-side2-host ((endpoint side2-forwarded-endpoint)) ()
+  "Start a remote side2d's ssh tunnel afresh and connect to it again."
+  (side2-reconnect-remote-host endpoint))
+
+(define-command disconnect-side2-host ((endpoint side2-forwarded-endpoint)) ()
+  "Close the connection to a remote side2d and stop its ssh tunnel."
+  (side2-disconnect-remote-host endpoint))

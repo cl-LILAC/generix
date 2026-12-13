@@ -4,6 +4,8 @@
 ;;;; Nothing in this file may reach the user's running side2d. The buffers under
 ;;;; review and the terminals live in the mock's memory: no file named here is
 ;;;; written and no real terminal is attached, typed into or resized.
+;;;; Remote hosts are mocks too: the ssh tunnel starter is replaced by a test
+;;;; double before anything connects, so no ssh process is ever started.
 (require :asdf)
 (asdf:load-asd (truename "generix.asd"))
 (asdf:load-system :generix)
@@ -31,6 +33,25 @@
 (defun socket-path (name) (format nil "~A/~A.sock" *directory* name))
 (sb-posix:setenv "SIDE2_SOCKET" (socket-path "nothing-listens-here") 1)
 (setf mc:*side2-auto-connect* nil)
+
+;;; No ssh may run from this process either. A remote host's tunnel is a struct,
+;;; and the local end of it is a socket in the private directory, where a mock
+;;; listens when the scenario wants the host to be up.
+(defstruct fake-tunnel endpoint (alive t) (stopped nil))
+(defvar *tunnels* nil "Every tunnel the fake starter made, newest first.")
+(defvar *tunnel-refusals* nil "ssh hosts whose tunnel the fake starter will not start.")
+(defun fake-tunnel-starter (endpoint)
+  (if (member (endpoint-ssh-host endpoint) *tunnel-refusals* :test #'string=)
+      (values nil (format nil "ssh: connect to host ~A: no route to host"
+                          (endpoint-ssh-host endpoint)))
+      (first (push (make-fake-tunnel :endpoint endpoint) *tunnels*))))
+(defun fake-tunnel-stopper (tunnel)
+  (setf (fake-tunnel-alive tunnel) nil (fake-tunnel-stopped tunnel) t))
+(defun fake-tunnel-alive-p (tunnel) (fake-tunnel-alive tunnel))
+(setf *ssh-tunnel-starter* 'fake-tunnel-starter
+      *ssh-tunnel-stopper* 'fake-tunnel-stopper
+      *ssh-tunnel-alive-p* 'fake-tunnel-alive-p
+      *side2-forward-directory* *directory*)
 
 ;;; ---------------------------------------------------------------------------
 ;;; Mock side2d (build/libgenerix_side2_mock.so)
@@ -115,6 +136,11 @@
   (mock sb-sys:system-area-pointer) (out sb-sys:system-area-pointer)
   (cap sb-alien:unsigned-int))
 
+(sb-alien:define-alien-routine ("gx_mock_select_space" mock-select-space) sb-alien:int
+  (mock sb-sys:system-area-pointer) (space (sb-alien:unsigned 64)))
+(sb-alien:define-alien-routine ("gx_mock_workspace_text" %mock-workspace-text) sb-alien:int
+  (mock sb-sys:system-area-pointer) (out sb-sys:system-area-pointer) (cap sb-alien:unsigned-int))
+
 (defconstant +hellos+ 0)
 (defconstant +workspace-gets+ 2)
 (defconstant +agent-lists+ 3)
@@ -145,6 +171,15 @@
 (defconstant +inputs+ 32)
 (defconstant +history-reads+ 33)
 (defconstant +last-resize-cell+ 36)
+(defconstant +space-creates+ 37)
+(defconstant +space-updates+ 38)
+(defconstant +space-selects+ 39)
+(defconstant +tab-creates+ 40)
+(defconstant +tab-updates+ 41)
+(defconstant +tab-closes+ 42)
+(defconstant +tab-selects+ 43)
+(defconstant +terminal-creates+ 44)
+(defconstant +workspace-refusals+ 45)
 (defconstant +idle+ 1)
 (defconstant +working+ 2)
 (defconstant +blocked+ 3)
@@ -302,7 +337,19 @@ window under it. Mission Control's last tabs sit in that corner."
     ("terminal-resize" "0000001A000A000000000000002D00000000000000070064001E00080010")
     ("terminal-scrollback-read" "0000001A000B000000000000002E000000000000000700000078000000C8")
     ("scrollback-rows" "0000003B000C000000000000002E0000000000000007000000000000014100000001000000780000000100000001000003BB01020000000200102030010100")
-    ("ack" "0000000A001F0000000000000023")))
+    ("ack" "0000000A001F0000000000000023")
+    ;; Workspace edits and their replies.
+    ("space-create" "00000029004D0000000000000033000000056E6F7465730000000A2F7372632F6E6F7465730000000000000000")
+    ("space-update" "0000005C004E000000000000003400000000000000010000000C67656E657269782D6E6578740000000C2F7372632F67656E6572697800000000000000000000000100000004686F7374000000056C6F63616C000000097B22687565223A377D")
+    ("space-select" "00000012005000000000000000350000000000000001")
+    ("tab-create" "00000071005100000000000000360000000000000001000000057368656C6C00000000010000000001F4000000000000000000000000000000000800000000000000000000000001000000057368656C6C0000000C2F7372632F67656E657269780000000000000000000000000000000000000000")
+    ("tab-update" "00000190005200000000000000370000000000000002000000066167656E74730000000004000000050101000001F400000001000000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001F400000000000000000000000000000000070000000000000000000000000100000006636C61756465000000000000000200000006636C61756465000000082D2D726573756D6500000006636C617564650000000001000000019000000003000000040000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001F400000000000000000100000000000000000000000000000004000000000000000000000000000000000000000000000000000000000001F4000000000000000000000000000000000800000000000000000000000001000000057368656C6C0000000C2F7372632F67656E6572697800000000000000000000000000000001000000047465616D0000000275690000000A7B2269636F6E223A317D")
+    ("tab-close" "00000012005400000000000000380000000000000002")
+    ("tab-select" "0000001A0055000000000000003900000000000000010000000000000002")
+    ("terminal-create" "000000220002000000000000003A005000180000000C2F7372632F67656E6572697800000000")
+    ("space-state" "000000630059000000000000003300000000000000010000000767656E657269780000000C2F7372632F67656E6572697800000000000000020000000100000000000000020000000100000004686F7374000000056C6F63616C000000097B22687565223A377D")
+    ("tab-state" "00000117005A000000000000003600000000000000020000000000000001000000066167656E74730000000001000000030101000001F400000001000000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001F400000000000000000000000000000000070000000000000000000000000100000006636C61756465000000000000000200000006636C61756465000000082D2D726573756D6500000006636C61756465000000000000000001F4000000000000000001000000000000000000000000000000040000000000000000000000000000000000000000000000000000000001000000047465616D0000000275690000000A7B2269636F6E223A317D")
+    ("terminal-created" "000000320003000000000000003A00000000000000080000000000000008000000000000000101005000180000000000000000000000")))
 
 (defun wire-tests ()
   (let ((info (side2-protocol-info)))
@@ -391,6 +438,96 @@ window under it. Mission Control's last tabs sit in that corner."
 ;;; ---------------------------------------------------------------------------
 ;;; Phase 1: mock daemon scenarios
 ;;; ---------------------------------------------------------------------------
+
+(defun frame-reader (octets)
+  "A reader of side2's wire fields in OCTETS, starting after the frame header:
+length, opcode and request id. Integers are big-endian; a string and a list
+carry a 32-bit count."
+  (let ((position 14))
+    (labels ((int (width)
+               (let ((value 0))
+                 (dotimes (i width value)
+                   (setf value (+ (* 256 value) (aref octets position)))
+                   (incf position))))
+             (text ()
+               (let* ((length (int 4)) (end (+ position length)))
+                 (prog1 (sb-ext:octets-to-string (subseq octets position end)
+                                                 :external-format :utf-8)
+                   (setf position end))))
+             (many (reader) (loop repeat (int 4) collect (funcall reader))))
+      (lambda (kind)
+        (ecase kind
+          (:u8 (int 1)) (:u16 (int 2)) (:u32 (int 4)) (:u64 (int 8))
+          (:string (text)) (:strings (many #'text))
+          (:labels (many (lambda () (cons (text) (text)))))
+          (:end (= position (length octets))))))))
+
+(defun read-fields (reader &rest kinds) (mapcar (lambda (kind) (funcall reader kind)) kinds))
+(defun read-split-nodes (reader)
+  "A vector<SplitNode>, each node with its KeepSpec, in protocol.hpp's field order."
+  (loop repeat (funcall reader :u32)
+        collect (read-fields reader :u8 :u8 :u32 :u32 :u32 :u8 :u64 :u64 :string
+                             :u8 :string :string :strings :string :string)))
+
+(defun workspace-wire-tests ()
+  "The edits Generix sends, field by field as shared/protocol.hpp declares them."
+  (flet ((fixture (name) (frame-reader (side2-wire-fixture name)))
+         (header (name) (let ((octets (side2-wire-fixture name)))
+                          (list (+ (* 256 (aref octets 4)) (aref octets 5)) (aref octets 13)
+                                (= (- (length octets) 4)
+                                   (+ (ash (aref octets 2) 8) (aref octets 3)))))))
+    (check "SpaceCreate, SpaceUpdate and SpaceSelect carry protocol.hpp's fields in order"
+      (and (equal '(77 51 t) (header "space-create"))
+           (equal '("notes" "/src/notes" nil "" t)
+                  (read-fields (fixture "space-create") :string :string :labels :string :end))
+           ;; A rename sends the Space's directory, labels and metadata back, and
+           ;; a zero tab id, which side2d reads as "keep the active tab".
+           (equal '(78 52 t) (header "space-update"))
+           (equal '(1 "generix-next" "/src/generix" 0 (("host" . "local")) "{\"hue\":7}" t)
+                  (read-fields (fixture "space-update")
+                               :u64 :string :string :u64 :labels :string :end))
+           (equal '(80 53 t) (header "space-select"))
+           (equal '(1 t) (read-fields (fixture "space-select") :u64 :end))))
+    (check "TabCreate, TabClose, TabSelect and TerminalCreate carry protocol.hpp's fields in order"
+      (and (equal '(81 54 t) (header "tab-create"))
+           (let ((reader (fixture "tab-create")))
+             (and (equal '(1 "shell" 0) (read-fields reader :u64 :string :u8))
+                  ;; One new terminal pane, kept by side2 as a shell in its directory.
+                  (equal '((0 0 500 0 0 0 8 0 "" 1 "shell" "/src/generix" nil "" ""))
+                         (read-split-nodes reader))
+                  (equal '(nil "" t) (read-fields reader :labels :string :end))))
+           (equal '(84 56 t) (header "tab-close"))
+           (equal '(2 t) (read-fields (fixture "tab-close") :u64 :end))
+           (equal '(85 57 t) (header "tab-select"))
+           (equal '(1 2 t) (read-fields (fixture "tab-select") :u64 :u64 :end))
+           (equal '(2 58 t) (header "terminal-create"))
+           (equal '(80 24 "/src/generix" nil t)
+                  (read-fields (fixture "terminal-create") :u16 :u16 :string :strings :end))))
+    (check "TabUpdate carries the whole tab: title, pin, active leaf, every node with its keep spec, labels, metadata"
+      (let ((reader (fixture "tab-update")))
+        (and (equal '(82 55 t) (header "tab-update"))
+             (equal '(2 "agents" 0 4) (read-fields reader :u64 :string :u8 :u32))
+             (equal '((1 1 500 1 2 0 0 0 "" 0 "" "" nil "" "")
+                      ;; The claude pane goes back as side2d had it.
+                      (0 0 500 0 0 0 7 0 "" 1 "claude" "" ("claude" "--resume") "claude" "")
+                      (1 0 400 3 4 0 0 0 "" 0 "" "" nil "" "")
+                      (0 0 500 0 0 1 0 4 "" 0 "" "" nil "" "")
+                      (0 0 500 0 0 0 8 0 "" 1 "shell" "/src/generix" nil "" ""))
+                    (read-split-nodes reader))
+             (equal '((("team" . "ui")) "{\"icon\":1}" t)
+                    (read-fields reader :labels :string :end)))))
+    (check "SpaceState, TabState and TerminalCreated replies decode to what the request made"
+      (and (equal '(:kind :object :full nil :request 51 :what :space :id 1)
+                  (side2-decode-frame (side2-wire-fixture "space-state")))
+           (equal '(:kind :object :full nil :request 54 :what :tab :id 2)
+                  (side2-decode-frame (side2-wire-fixture "tab-state")))
+           (equal '(:kind :object :full nil :request 58 :what :terminal :id 8)
+                  (side2-decode-frame (side2-wire-fixture "terminal-created")))
+           ;; The requests themselves are nothing a client reads.
+           (eq :reply (getf (side2-decode-frame (side2-wire-fixture "tab-update")) :kind))))
+    (check "Phase 4 starts switched off: no Activity pairing, no hook, no remote host"
+      (and (null *side2-sync-activities-p*) (null (list-side2-hooks))
+           (null (side2-remote-hosts)) (side2-layout-available-p)))))
 
 (defun connect-tests ()
   (setf *mock* (mock-start (socket-path "side2d") *revision* 9001))
@@ -499,12 +636,13 @@ window under it. Mission Control's last tabs sit in that corner."
          (typep (find-id :tabs) 'ui-tab-view) (typep (find-id :tree) 'ui-tree)
          (every (lambda (id) (typep (find-id id) 'ui-table))
                 '(:agents :terminals :buffers :prompts))))
-  (check "Tree shows the daemon, 2 Spaces, 3 Tabs and 4 Panes"
+  (check "Tree shows the daemon, 2 Spaces, 3 Tabs, the one split and 4 Panes"
     (let ((labels (row-labels :tree)))
-      (and (= 10 (length labels))
+      (and (= 11 (length labels))
            (search "CONNECTED rev 4" (first labels))
            (equal (rest labels)
-                  '("generix  (active)" "agents" "claude #1  WORKING" "codex #2  IDLE"
+                  '("generix  (active)" "agents" "split  left | right  50:50"
+                    "claude #1  WORKING" "codex #2  IDLE"
                     "session.lisp" "edit session.lisp" "side2" "shell" "shell #3  --")))))
   (check "Agents table lists every session, busiest first"
     (and (equal '("claude #1" "codex #2" "shell #3") (row-labels :agents))
@@ -707,7 +845,7 @@ window under it. Mission Control's last tabs sit in that corner."
     (check "Objects keep their identity across the reconnect; no toast is repeated"
       (and (eq daemon (daemon)) (eq claude (agent 1))
            (eq space (first (side2-daemon-spaces (daemon))))
-           (= 10 (length (row-labels :tree)))
+           (= 11 (length (row-labels :tree)))
            (null (list-notifications)))))
   ;; Daemon restart with state that must not survive it.
   (let* ((daemon (daemon)) (prompt (open-prompt 2 "Unanswered when the daemon dies?" '("Yes" "No")))
@@ -722,7 +860,7 @@ window under it. Mission Control's last tabs sit in that corner."
     (check "Daemon gone: the link reports OFFLINE and live tables empty, the tree keeps its shape"
       (and (search "OFFLINE" (ui-label-text (find-id :link)))
            (search "OFFLINE" (first (row-labels :tree)))
-           (= 10 (length (row-labels :tree)))
+           (= 11 (length (row-labels :tree)))
            (null (ui-children (find-id :agents)))
            (null (side2-all-agents))
            (not (side2-daemon-live-p daemon))
@@ -823,12 +961,12 @@ window under it. Mission Control's last tabs sit in that corner."
            (not (eq (daemon) (endpoint-daemon endpoint)))
            (= 2 (length (side2-daemons)))
            (= 6 (length (side2-all-agents)))
-           (= 20 (length (row-labels :tree)))))
+           (= 22 (length (row-labels :tree)))))
     (side2-disconnect endpoint)
     (mock-stop mock)
     (pump 2)
     (check "Disconnecting it leaves one daemon on screen"
-      (and (= 10 (length (row-labels :tree))) (= 3 (length (row-labels :agents)))))))
+      (and (= 11 (length (row-labels :tree))) (= 3 (length (row-labels :agents)))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Phase 2: the Reviewer
@@ -2129,6 +2267,1070 @@ steps ran while the worker was busy."
     (click node)
     (pump 3)))
 
+;;; ---------------------------------------------------------------------------
+;;; Phase 4: workspace edits, remote hosts, hooks and Activity pairing
+;;; ---------------------------------------------------------------------------
+;;;
+;;; These run against a second mock side2d, the lab, so the first one's
+;;; workspace stays as every other scenario expects it. Remote hosts are more
+;;; mocks on private sockets; the tunnel to each is a FAKE-TUNNEL struct.
+
+(defvar *lab* nil "The mock side2d whose workspace the Phase 4 scenarios edit.")
+(defvar *lab-endpoint* nil)
+(defvar *remote-mocks* nil "Mocks standing in for side2d on other hosts.")
+(defvar *hook-log* nil "What the recording hooks saw, newest first.")
+(defvar *main-mock* nil "The first mock, while *MOCK* is bound to the lab.")
+
+(defmacro with-lab (&body body)
+  "Run BODY with the harness helpers pointed at the lab."
+  `(let ((*mock* *lab*) (*endpoint* *lab-endpoint*)) ,@body))
+
+(defun workspace-lines (&optional (mock *mock*))
+  (uiop:split-string (mock-string (lambda (out cap) (%mock-workspace-text mock out cap)))
+                     :separator '(#\Newline)))
+(defun workspace-line-p (line) (and (find line (workspace-lines) :test #'string=) t))
+(defun tab-text (tab-id)
+  "The mock's lines for one tab: its header and its nodes."
+  (let* ((lines (workspace-lines))
+         (start (position-if (lambda (line)
+                               (eql 0 (search (format nil "tab ~D " tab-id) line)))
+                             lines)))
+    (and start
+         (cons (nth start lines)
+               (loop for line in (nthcdr (1+ start) lines)
+                     while (and (plusp (length line)) (char= #\Space (char line 0)))
+                     collect line)))))
+(defun space-named (name) (find name (side2-daemon-spaces (daemon)) :key #'side2-space-name
+                                                                    :test #'string=))
+(defun tab-of (id) (side2-find-tab (daemon) id))
+(defun pane-of (tab-id index) (side2-tab-node (tab-of tab-id) index))
+(defun pane-sessions (tab-id)
+  (mapcar (lambda (pane)
+            (and (side2-pane-terminal pane) (side2-object-id (side2-pane-terminal pane))))
+          (side2-tab-panes (tab-of tab-id))))
+(defun layout-flags ()
+  (enabled-flags :layout-add-tab :layout-close-tab :layout-select :layout-split-v
+                 :layout-split-h :layout-close-pane :layout-flip))
+(defun layout-status () (ui-label-text (find-id :layout-status)))
+(defun pick (object) (mc::pick-tree-row *app* object) (pump 2))
+(defun edit-counters (&optional (mock *mock*))
+  (loop for which in (list +space-creates+ +space-updates+ +space-selects+ +tab-creates+
+                           +tab-updates+ +tab-closes+ +tab-selects+ +terminal-creates+)
+        collect (mock-counter mock which)))
+(defmacro awaiting ((what result problem) request &body checks)
+  "Send REQUEST, which takes a continuation, and wait for its reply."
+  (let ((done (gensym "DONE")) (sent (gensym "SENT")))
+    `(let* ((,result nil) (,problem nil) (,done nil)
+            (,sent (funcall ,request (lambda (r p) (setf ,result r ,problem p ,done t)))))
+       (declare (ignorable ,sent ,result ,problem))
+       (wait-until ,what (lambda () ,done))
+       (pump 2)
+       ,@checks)))
+
+(defun layout-function-tests ()
+  "The layout arithmetic, with no daemon."
+  (flet ((leaf (origin) (generix.side2::make-layout-node :origin origin))
+         (split (vertical first second &optional (ratio 500))
+           (generix.side2::make-layout-node :split-p t :vertical-p vertical :ratio ratio
+                                            :first first :second second))
+         (shape (layout)
+           (map 'list (lambda (node)
+                        (if (generix.side2::layout-node-split-p node)
+                            (list (if (generix.side2::layout-node-vertical-p node) :v :h)
+                                  (generix.side2::layout-node-first node)
+                                  (generix.side2::layout-node-second node))
+                            (generix.side2::layout-node-origin node)))
+                layout)))
+    (let ((two (vector (split t 1 2) (leaf 1) (leaf 2))))
+      (check "A layout's leaves come in visual order and a valid tree is recognised"
+        (and (side2-layout-valid-p two) (equal '(1 2) (side2-layout-leaves two))
+             (side2-layout-valid-p (vector (leaf 0)))
+             ;; A child out of range, a node used twice, an orphan, a bad ratio.
+             (not (side2-layout-valid-p (vector (split t 1 5) (leaf 1) (leaf 2))))
+             (not (side2-layout-valid-p (vector (split t 1 1) (leaf 1) (leaf 2))))
+             (not (side2-layout-valid-p (vector (leaf 0) (leaf 1))))
+             (not (side2-layout-valid-p (vector (split t 1 2 20) (leaf 1) (leaf 2))))
+             (not (side2-layout-valid-p (vector)))
+             (null (side2-layout-leaves (vector (split t 0 1) (leaf 1))))))
+      (multiple-value-bind (three new) (side2-layout-split two 1 nil (leaf -1))
+        (check "Splitting a leaf the way side2 does: it becomes a split of itself and the new pane"
+          (and (= 4 new) (side2-layout-valid-p three)
+               (equal '((:v 1 2) (:h 3 4) 2 1 -1) (shape three))
+               (equal '(3 4 2) (side2-layout-leaves three))
+               ;; The layout it was made from is untouched.
+               (equal '((:v 1 2) 1 2) (shape two))
+               (null (side2-layout-split two 0 t (leaf -1)))
+               (null (side2-layout-split two 7 t (leaf -1)))))
+        (multiple-value-bind (closed active) (side2-layout-close three 3 4)
+          (check "Closing a leaf gives its sibling the room and renumbers from the root"
+            (and (equal '((:v 1 2) -1 2) (shape closed)) (= 1 active)
+                 (side2-layout-valid-p closed))))
+        (multiple-value-bind (closed active) (side2-layout-close three 2 2)
+          (check "Closing the active leaf moves to the first pane of what took its place"
+            (and (equal '((:h 1 2) 1 -1) (shape closed)) (= 1 active))))
+        (check "A tab's only pane cannot be closed out of its layout, and a full tab cannot split"
+          (and (null (side2-layout-close (vector (leaf 0)) 0))
+               (null (side2-layout-close three 1))
+               (let ((layout (vector (leaf 0))))
+                 (loop repeat 31
+                       do (setf layout (side2-layout-split layout (1- (length layout)) t
+                                                           (leaf -1))))
+                 (and (= 63 (length layout)) (side2-layout-valid-p layout)
+                      (null (side2-layout-split layout 62 t (leaf -1)))))))))))
+
+(defun lab-connect ()
+  (setf *main-mock* *mock*
+        *lab* (mock-start (socket-path "lab") *revision* 7007)
+        *lab-endpoint* (side2-connect :socket-path (socket-path "lab") :name "lab"
+                                      :backoff-min-ms 20 :backoff-max-ms 200))
+  (wait-until "the lab daemon" (lambda () (connected-and-synced-p *lab-endpoint*)))
+  (pump 2))
+
+(defun workspace-edit-tests ()
+  (with-lab
+    (check "The lab daemon starts with the seeded workspace: one split, a kept claude pane"
+      (and (= 22 (length (row-labels :tree)))
+           (equal (tab-text 1)
+                  '("tab 1 space=1 \"agents\" pinned=0 leaf=1 labels=pane.home.terminal.1=1 meta={\"icon\":\"robot\"}"
+                    " 0 split v 500 1 2"
+                    " 1 terminal session=1 buffer=0 name=\"\" keep=1 tpl=\"claude\" cwd=\"/home/dev/generix\" argv=claude|--resume harness=\"claude\" ext=\"ext-claude-1\""
+                    " 2 terminal session=2 buffer=0 name=\"\" keep=0 tpl=\"\" cwd=\"\" argv= harness=\"codex\" ext=\"\""))
+           (let ((tab (tab-of 1)))
+             (and (side2-tab-editable-p tab) (= 1 (side2-tab-active-leaf tab))
+                  (typep (side2-tab-node tab 0) 'side2-split)
+                  (side2-split-vertical-p (side2-tab-node tab 0))
+                  (eq (pane-of 1 1) (side2-tab-active-pane tab))
+                  (equal "left | right  50:50" (side2-split-label (side2-tab-node tab 0)))))
+           (every #'zerop (edit-counters))))
+    ;; Spaces
+    (awaiting ("SpaceCreate" space problem)
+        (lambda (k) (side2-create-space *endpoint* "notes" :cwd "/home/dev/notes" :continuation k))
+      (check "side2-create-space adds a Space; side2d does not switch to it"
+        (and (typep space 'side2-space) (null problem) (eq space (space-named "notes"))
+             (= 3 (side2-object-id space)) (equal "/home/dev/notes" (side2-space-cwd space))
+             (= 1 (side2-daemon-active-space-id (daemon)))
+             (workspace-line-p "space 3 \"notes\" cwd=\"/home/dev/notes\" tab=0 order= labels= meta=")
+             (equal '(1 0 0 0 0 0 0 0) (edit-counters)))))
+    (check "A name side2d would refuse never leaves Generix"
+      (and (equal '(nil "the Space name is empty")
+                  (multiple-value-list (side2-create-space *endpoint* "   ")))
+           (null (side2-create-space *endpoint* (make-string 300 :initial-element #\a)))
+           (null (side2-create-space *endpoint* "x" :cwd "relative"))
+           (null (side2-rename-space (space-named "notes") ""))
+           (equal '(1 0 0 0 0 0 0 0) (edit-counters))
+           (zerop (mock-counter *mock* +workspace-refusals+))))
+    (awaiting ("SpaceUpdate" space problem)
+        (lambda (k) (side2-rename-space (space-named "generix") "generix-next" k))
+      (check "side2-rename-space keeps the Space's directory, labels, metadata and active tab"
+        (and (typep space 'side2-space) (equal "generix-next" (side2-space-name space))
+             (workspace-line-p "space 1 \"generix-next\" cwd=\"/home/dev/generix\" tab=1 order=1,2 labels=host=local meta={\"hue\":210}")
+             (= 1 (mock-counter *mock* +space-updates+)))))
+    (awaiting ("the name put back" space problem)
+        (lambda (k) (side2-rename-space (space-named "generix-next") "generix" k))
+      (check "A Space can be renamed back" (and space (space-named "generix"))))
+    (awaiting ("SpaceSelect" result problem)
+        (lambda (k) (side2-select-space (space-named "side2") k))
+      (check "side2-select-space makes it the daemon's active Space"
+        (and result (null problem) (= 2 (side2-daemon-active-space-id (daemon)))
+             (eq (space-named "side2") (side2-daemon-active-space (daemon)))
+             (equal "rev 5 active 2" (first (workspace-lines)))
+             (= 1 (mock-counter *mock* +space-selects+)))))
+    (awaiting ("SpaceSelect back" result problem)
+        (lambda (k) (side2-select-space (space-named "generix") k))
+      (check "And back" (= 1 (side2-daemon-active-space-id (daemon)))))
+    ;; Tabs
+    (let ((detaches (mock-counter *mock* +detaches+)))
+      (awaiting ("TabCreate" tab problem)
+          (lambda (k) (side2-create-tab (space-named "notes") :continuation k))
+        (check "side2-create-tab starts a shell in the Space's directory and gives it a tab"
+          (and (typep tab 'side2-tab) (null problem) (= 4 (side2-object-id tab))
+               (eq (space-named "notes") (side2-tab-space tab))
+               (equal "shell" (side2-tab-title tab))
+               (equal '(4) (pane-sessions 4))
+               (equal (tab-text 4)
+                      '("tab 4 space=3 \"shell\" pinned=0 leaf=0 labels= meta="
+                        " 0 terminal session=4 buffer=0 name=\"\" keep=1 tpl=\"shell\" cwd=\"/home/dev/notes\" argv= harness=\"\" ext=\"\""))
+               (= 1 (mock-counter *mock* +terminal-creates+))
+               (= 1 (mock-counter *mock* +tab-creates+))))
+        (wait-until "the new terminal's frames to be given back"
+                    (lambda () (= (1+ detaches) (mock-counter *mock* +detaches+))))
+        (check "Generix does not keep watching a terminal it only created"
+          (and (zerop (mock-term-attached *mock* 4))
+               (find 4 (side2-daemon-terminals (daemon)) :key #'side2-object-id)
+               (not (side2-terminal-attached-p (side2-find-terminal (daemon) 4)))))))
+    ;; A tree row is a click away, splits included. This one is the first
+    ;; daemon's: selecting sends nothing.
+    (let* ((first-daemon (endpoint-daemon (first (side2-endpoints))))
+           (split (side2-tab-node (side2-find-tab first-daemon 1) 0))
+           (rows (length (row-labels :tree))))
+      (click (row-for :tree split))
+      (pump 2)
+      (check "Clicking a split row in the tree selects that split for the layout buttons"
+        (and (eq split (mc::layout-target *app*))
+             (equal '(t t nil nil nil nil t) (layout-flags))
+             (equal "Split left | right  50:50 in agents" (layout-status))
+             (search "SIDE2-SPLIT" (mc::note *app*))
+             ;; Like any branch of the tree, the click also folded it.
+             (= (- rows 2) (length (row-labels :tree)))))
+      (click (row-for :tree split))
+      (pump 2)
+      (check "A split row folds and unfolds like any branch of the tree"
+        (and (= rows (length (row-labels :tree))) (eq split (mc::layout-target *app*)))))
+    ;; SPLIT V on the claude pane
+    (pick (pane-of 1 1))
+    (check "Picking a pane enables the pane buttons"
+      (and (equal '(t t t t t t nil) (layout-flags))
+           (equal "Pane claude #1  WORKING in agents" (layout-status))))
+    (click (find-id :layout-split-v))
+    (wait-until "the SPLIT V round trip"
+                (lambda () (and (= 3 (length (side2-tab-panes (tab-of 1))))
+                                (typep (mc::layout-target *app*) 'side2-pane)
+                                (eq (tab-of 1) (side2-pane-tab (mc::layout-target *app*)))
+                                (= 4 (side2-pane-index (mc::layout-target *app*))))))
+    (pump 2)
+    (check "SPLIT V starts a shell and puts it to the right of the pane, which keeps everything side2 knew about it"
+      (and (equal (tab-text 1)
+                  '("tab 1 space=1 \"agents\" pinned=0 leaf=4 labels=pane.home.terminal.1=1 meta={\"icon\":\"robot\"}"
+                    " 0 split v 500 1 2"
+                    " 1 split v 500 3 4"
+                    " 2 terminal session=2 buffer=0 name=\"\" keep=0 tpl=\"\" cwd=\"\" argv= harness=\"codex\" ext=\"\""
+                    " 3 terminal session=1 buffer=0 name=\"\" keep=1 tpl=\"claude\" cwd=\"/home/dev/generix\" argv=claude|--resume harness=\"claude\" ext=\"ext-claude-1\""
+                    " 4 terminal session=5 buffer=0 name=\"\" keep=1 tpl=\"shell\" cwd=\"/home/dev/generix\" argv= harness=\"\" ext=\"\""))
+           (equal '(1 5 2) (pane-sessions 1))
+           (= 4 (side2-tab-active-leaf (tab-of 1)))
+           (= 2 (mock-counter *mock* +terminal-creates+))
+           (= 1 (mock-counter *mock* +tab-updates+))
+           (equal "" (mc::layout-note *app*))))
+    (check "The tree shows the new split and its panes, and the selection moved to the new pane"
+      (let ((labels (row-labels :tree)))
+        ;; The first daemon's split, and now two in the lab.
+        (and (= 3 (count "split  left | right  50:50" labels :test #'string=))
+             (find "shell #5  --" labels :test #'string=)
+             (eq (pane-of 1 4) (mc::layout-target *app*))
+             (equal "Pane shell #5  -- in agents" (layout-status)))))
+    ;; SPLIT H on the pane it just made
+    (click (find-id :layout-split-h))
+    (wait-until "the SPLIT H round trip"
+                (lambda () (and (= 4 (length (side2-tab-panes (tab-of 1))))
+                                (eq (pane-of 1 6) (mc::layout-target *app*)))))
+    (pump 2)
+    (check "SPLIT H puts the next shell below it"
+      (and (equal (subseq (tab-text 1) 5)
+                  '(" 4 split h 500 5 6"
+                    " 5 terminal session=5 buffer=0 name=\"\" keep=1 tpl=\"shell\" cwd=\"/home/dev/generix\" argv= harness=\"\" ext=\"\""
+                    " 6 terminal session=6 buffer=0 name=\"\" keep=1 tpl=\"shell\" cwd=\"/home/dev/generix\" argv= harness=\"\" ext=\"\""))
+           (search "leaf=6 " (first (tab-text 1)))
+           (equal '(1 5 6 2) (pane-sessions 1))
+           (find "split  top / bottom  50:50" (row-labels :tree) :test #'string=)))
+    ;; FLIP and the ratio
+    (pick (side2-tab-node (tab-of 1) 4))
+    (check "Picking a split enables FLIP and not the pane buttons"
+      (equal '(t t nil nil nil nil t) (layout-flags)))
+    (click (find-id :layout-flip))
+    (wait-until "the flip" (lambda () (side2-split-vertical-p (side2-tab-node (tab-of 1) 4))))
+    (pump 2)
+    (check "FLIP turns the split and leaves its panes alone"
+      (and (equal " 4 split v 500 5 6" (nth 5 (tab-text 1)))
+           (equal '(1 5 6 2) (pane-sessions 1))
+           (eq (side2-tab-node (tab-of 1) 4) (mc::layout-target *app*))))
+    (awaiting ("the new ratio" tab problem)
+        (lambda (k) (side2-set-split (side2-tab-node (tab-of 1) 0) :ratio 300 :continuation k))
+      (check "side2-set-split changes a split's share; a share side2d refuses is not sent"
+        (and tab (equal " 0 split v 300 1 2" (second (tab-text 1)))
+             (equal "left | right  30:70" (side2-split-label (side2-tab-node (tab-of 1) 0)))
+             (null (side2-set-split (side2-tab-node (tab-of 1) 0) :ratio 990)))))
+    ;; SELECT focuses a pane
+    (pick (pane-of 1 2))
+    (click (find-id :layout-select))
+    (wait-until "the focus" (lambda () (= 2 (side2-tab-active-leaf (tab-of 1)))))
+    (pump 2)
+    (check "SELECT on a pane makes it the tab's active pane"
+      (and (search "leaf=2 " (first (tab-text 1))) (side2-pane-active-p (pane-of 1 2))
+           (eq (pane-of 1 2) (side2-tab-active-pane (tab-of 1)))))
+    ;; CLOSE PANE
+    (let ((updates (mock-counter *mock* +tab-updates+)))
+      (pick (pane-of 1 6))
+      (click (find-id :layout-close-pane))
+      (wait-until "the pane to close" (lambda () (= 3 (length (side2-tab-panes (tab-of 1))))))
+      (pump 2)
+      (check "CLOSE PANE gives the sibling the room; the closed pane's terminal keeps running"
+        (and (equal (rest (tab-text 1))
+                    '(" 0 split v 300 1 4"
+                      " 1 split v 500 2 3"
+                      " 2 terminal session=1 buffer=0 name=\"\" keep=1 tpl=\"claude\" cwd=\"/home/dev/generix\" argv=claude|--resume harness=\"claude\" ext=\"ext-claude-1\""
+                      " 3 terminal session=5 buffer=0 name=\"\" keep=1 tpl=\"shell\" cwd=\"/home/dev/generix\" argv= harness=\"\" ext=\"\""
+                      " 4 terminal session=2 buffer=0 name=\"\" keep=0 tpl=\"\" cwd=\"\" argv= harness=\"codex\" ext=\"\""))
+             ;; The codex pane was active and still is, under its new number.
+             (search "leaf=4 " (first (tab-text 1)))
+             (= (1+ updates) (mock-counter *mock* +tab-updates+))
+             (find 6 (side2-daemon-terminals (daemon)) :key #'side2-object-id)
+             (side2-terminal-alive-p (side2-find-terminal (daemon) 6))
+             (eq (pane-of 1 4) (mc::layout-target *app*)))))
+    ;; An edit worked out from a workspace that has since changed
+    (let* ((tab (tab-of 1)) (layout (side2-tab-layout tab))
+           (updates (mock-counter *mock* +tab-updates+)))
+      (mock-rename-tab *mock* 2 "session")
+      (sleep 0.3)                       ; the shim has the new revision; Lisp has not polled
+      (check "An edit worked out from a replaced workspace revision is refused before it is sent"
+        (and (equal '(nil "the side2 workspace changed; try again")
+                    (multiple-value-list (side2-update-tab-layout tab layout :active-leaf 2)))
+             (= updates (mock-counter *mock* +tab-updates+))))
+      (wait-until "the rename" (lambda () (equal "session" (side2-tab-title (tab-of 2)))))
+      (awaiting ("the edit tried again" result problem)
+          (lambda (k) (side2-update-tab-layout (tab-of 1) (side2-tab-layout (tab-of 1))
+                                               :active-leaf 2 :continuation k))
+        (check "Tried again from the current workspace it goes through"
+          (and (typep result 'side2-tab) (= 2 (side2-tab-active-leaf (tab-of 1)))
+               (= (1+ updates) (mock-counter *mock* +tab-updates+))))))
+    (check "A layout that is not a tree, or a stale pane, is refused here"
+      (let ((tab (tab-of 1)) (updates (mock-counter *mock* +tab-updates+)))
+        (and (null (side2-update-tab-layout tab (subseq (side2-tab-layout tab) 0 3)))
+             (null (side2-update-tab-layout tab (side2-tab-layout tab) :active-leaf 0))
+             (null (side2-update-tab-layout tab (side2-tab-layout tab) :title ""))
+             (= updates (mock-counter *mock* +tab-updates+)))))
+    ;; + TAB and CLOSE TAB from the buttons
+    (pick (space-named "notes"))
+    (check "Picking a Space enables + TAB and SELECT only"
+      (equal '(t nil t nil nil nil nil) (layout-flags)))
+    (click (find-id :layout-add-tab))
+    (wait-until "+ TAB" (lambda () (and (tab-of 5) (eq (tab-of 5) (mc::layout-target *app*)))))
+    (pump 2)
+    (check "+ TAB adds a shell tab to the picked Space and selects it"
+      (and (equal '(4 5) (mapcar #'side2-object-id (side2-space-tabs (space-named "notes"))))
+           (equal '(7) (pane-sessions 5))
+           (workspace-line-p "space 3 \"notes\" cwd=\"/home/dev/notes\" tab=5 order=4,5 labels= meta=")
+           (equal '(t t t t t t nil) (layout-flags))
+           (equal "Tab shell: 1 pane" (layout-status))))
+    (awaiting ("TabSelect" result problem)
+        (lambda (k) (side2-select-tab (tab-of 4) k))
+      (check "side2-select-tab makes it the Space's active tab"
+        (and result (= 4 (side2-space-active-tab-id (space-named "notes")))
+             (eq (tab-of 4) (side2-space-active-tab (space-named "notes")))
+             (= 1 (mock-counter *mock* +tab-selects+)))))
+    (pick (tab-of 5))
+    (click (find-id :layout-close-tab))
+    (wait-until "CLOSE TAB" (lambda () (null (tab-of 5))))
+    (pump 2)
+    (check "CLOSE TAB closes the tab; its shell keeps running and the selection falls to the Space"
+      (and (equal '(4) (mapcar #'side2-object-id (side2-space-tabs (space-named "notes"))))
+           (null (tab-text 5)) (= 1 (mock-counter *mock* +tab-closes+))
+           (find 7 (side2-daemon-terminals (daemon)) :key #'side2-object-id)
+           (eq (space-named "notes") (mc::layout-target *app*))))
+    ;; side2d says no
+    (let ((tab (tab-of 4)) (first-reply nil) (second-reply nil))
+      (side2-close-tab tab (lambda (r p) (setf first-reply (list r p))))
+      (side2-close-tab tab (lambda (r p) (setf second-reply (list r p))))
+      (wait-until "both replies" (lambda () (and first-reply second-reply)))
+      (pump 2)
+      (check "A refusal from side2d reaches the caller with side2d's reason"
+        (and (equal '(t nil) first-reply) (null (first second-reply))
+             (stringp (second second-reply)) (plusp (length (second second-reply)))
+             (= 1 (mock-counter *mock* +workspace-refusals+))
+             (null (tab-of 4)) (null (side2-space-tabs (space-named "notes"))))))
+    (check "Closing the last pane of a tab closes the tab"
+      (let ((closes (mock-counter *mock* +tab-closes+)) (done nil))
+        (side2-close-pane (pane-of 3 0) (lambda (r p) (declare (ignore p)) (setf done r)))
+        (wait-until "the tab to go" (lambda () done))
+        (pump 2)
+        (and (null (tab-of 3)) (= (1+ closes) (mock-counter *mock* +tab-closes+)))))
+    (check "Every edit is a typed command on the object it changes"
+      (and (every #'find-command
+                  '(create-side2-space rename-side2-space select-side2-space create-side2-tab
+                    select-side2-tab close-side2-tab split-side2-pane-right
+                    split-side2-pane-down focus-side2-pane close-side2-pane flip-side2-split
+                    reconnect-side2-host disconnect-side2-host))
+           (subsetp '(split-side2-pane-right split-side2-pane-down focus-side2-pane
+                      close-side2-pane)
+                    (mapcar #'command-name (find-commands-for-type 'side2-pane)))
+           (member 'flip-side2-split
+                   (mapcar #'command-name (find-commands-for-type 'side2-split)))))
+    (check "The lab daemon was sent nothing it does not serve, and the first daemon no edit at all"
+      (and (zerop (mock-counter *mock* +unexpected+))
+           (every #'zerop (edit-counters *main-mock*))))))
+
+;;; Hooks ----------------------------------------------------------------------
+
+(defun hook-entries (event) (reverse (remove event *hook-log* :key #'first :test-not #'eq)))
+(defun hook-runs (name) (side2-hook-runs (find-side2-hook name)))
+
+(defun hook-tests ()
+  (with-lab
+    (check "No hook is registered until the user defines one"
+      (and (null (list-side2-hooks))
+           (equal '(:on-agent-state-change :on-prompt-open :on-prompt-close
+                    :on-proposal-arrived :on-space-change :on-endpoint-state)
+                  (side2-hook-events))))
+    (define-side2-hook log-agent (:on-agent-state-change agent previous)
+      "Record each agent state change."
+      (push (list :on-agent-state-change agent previous (side2-agent-state agent)) *hook-log*))
+    (define-side2-hook log-prompt-open (:on-prompt-open prompt agent)
+      (push (list :on-prompt-open prompt agent) *hook-log*))
+    (define-side2-hook log-prompt-close (:on-prompt-close prompt status)
+      (push (list :on-prompt-close prompt status) *hook-log*))
+    (define-side2-hook log-proposal (:on-proposal-arrived proposal buffer)
+      (push (list :on-proposal-arrived proposal buffer) *hook-log*))
+    (define-side2-hook log-space (:on-space-change space previous)
+      (push (list :on-space-change space previous) *hook-log*))
+    (define-side2-hook log-endpoint (:on-endpoint-state endpoint previous)
+      (push (list :on-endpoint-state endpoint previous (endpoint-state endpoint)) *hook-log*))
+    (check "define-side2-hook registers inspectable hooks, in order, each on its event"
+      (let ((hooks (list-side2-hooks)))
+        (and (equal '(log-agent log-prompt-open log-prompt-close log-proposal log-space
+                      log-endpoint)
+                    (mapcar #'side2-hook-name hooks))
+             (equal (list (find-side2-hook 'log-space)) (list-side2-hooks :on-space-change))
+             (equal "Record each agent state change."
+                    (side2-hook-documentation (find-side2-hook 'log-agent)))
+             (null (side2-hook-documentation (find-side2-hook 'log-space)))
+             (every (lambda (hook)
+                      (and (zerop (side2-hook-runs hook)) (zerop (side2-hook-fault-count hook))
+                           (not (side2-hook-tripped-p hook)) (null (side2-hook-last-error hook))))
+                    hooks)
+             (search "LOG-AGENT" (nth-value 1 (present-object (find-side2-hook 'log-agent))))
+             (handler-case (progn (register-side2-hook 'nope :on-nothing #'list) nil)
+               (error () t))
+             (= 6 (length (list-side2-hooks))))))
+    ;; Agent
+    (mock-set-agent *mock* 2 +blocked+ "codex" "Needs approval" "hook")
+    (wait-until "the blocked lab agent" (lambda () (eq :blocked (side2-agent-state (agent 2)))))
+    (pump 2)
+    (check ":on-agent-state-change runs with the agent and the state it had"
+      (and (equal (list (list :on-agent-state-change (agent 2) :idle :blocked))
+                  (hook-entries :on-agent-state-change))
+           (= 1 (hook-runs 'log-agent))))
+    (mock-set-agent *mock* 2 +blocked+ "codex" "Still needs approval" "hook")
+    (wait-until "the new detail"
+                (lambda () (equal "Still needs approval" (side2-agent-detail (agent 2)))))
+    (check "An update that leaves the state alone runs no hook"
+      (= 1 (hook-runs 'log-agent)))
+    ;; Prompt
+    (let ((prompt (open-prompt 2 "Run the migration?" '("Yes" "No"))))
+      (check ":on-prompt-open runs with the prompt and the agent asking"
+        (equal (list (list :on-prompt-open prompt (agent 2))) (hook-entries :on-prompt-open)))
+      (side2-send-prompt-answer prompt 0)
+      (wait-until "the answer" (lambda () (null (side2-open-prompts))))
+      (pump 2)
+      (check ":on-prompt-close runs once with the prompt and how it ended"
+        (equal (list (list :on-prompt-close prompt "answered"))
+               (hook-entries :on-prompt-close))))
+    ;; Proposal
+    (propose 1 0 "tidy" "(and session t)" "(not (null session))")
+    (wait-hunks 1 1)
+    (let ((buffer (buf 1)))
+      (check ":on-proposal-arrived runs with the new proposal and its buffer"
+        (and (equal (list (list :on-proposal-arrived (first (side2-buffer-proposals buffer))
+                                buffer))
+                    (hook-entries :on-proposal-arrived))
+             (equal "tidy" (side2-proposal-label (first (side2-buffer-proposals buffer))))))
+      (propose 1 (side2-object-id (first (side2-buffer-proposals buffer))) "tidy"
+               "(defun session-ready-p" "(defun session-live-p")
+      (wait-hunks 1 2)
+      (check "A second hunk of the same proposal is not a new proposal"
+        (= 1 (hook-runs 'log-proposal))))
+    ;; Space
+    (let ((before (side2-daemon-active-space (daemon))))
+      (mock-select-space *mock* 2)
+      (wait-until "the Space switch made in side2"
+                  (lambda () (= 2 (side2-daemon-active-space-id (daemon)))))
+      (pump 2)
+      (check ":on-space-change runs with the new active Space and the one before"
+        (equal (list :on-space-change (space-named "side2") before)
+               (first (last (hook-entries :on-space-change)))))
+      (mock-select-space *mock* 1)
+      (wait-until "the Space switched back"
+                  (lambda () (= 1 (side2-daemon-active-space-id (daemon))))))
+    ;; Endpoint
+    (setf *hook-log* (remove :on-endpoint-state *hook-log* :key #'first))
+    (mock-drop-clients *mock*)
+    (wait-until "the lab link to drop and come back"
+                (lambda () (and (connected-and-synced-p)
+                                (find :connected (hook-entries :on-endpoint-state)
+                                      :key #'fourth))))
+    (pump 2)
+    (check ":on-endpoint-state runs with the endpoint and its previous link state"
+      (let ((entries (hook-entries :on-endpoint-state)))
+        (and (equal (list :on-endpoint-state *endpoint* :connected)
+                    (subseq (first entries) 0 3))
+             (not (eq :connected (fourth (first entries))))
+             (eq :connected (fourth (first (last entries))))
+             (every (lambda (entry) (eq *endpoint* (second entry))) entries)
+             (every (lambda (entry) (not (eq (third entry) (fourth entry)))) entries))))
+    ;; A hook that signals
+    (let ((faults (generix.side2::endpoint-decode-faults *endpoint*)) (seen nil))
+      (define-side2-hook exploding (:on-agent-state-change agent previous)
+        "A user hook with a bug in it."
+        (error "boom: ~A was ~A" (side2-agent-name agent) previous))
+      (define-side2-hook after-exploding (:on-agent-state-change agent previous)
+        (push (side2-agent-state agent) seen))
+      (mock-set-agent *mock* 2 +working+ "codex" "Running the migration" "hook")
+      (wait-until "the update a hook choked on"
+                  (lambda () (eq :working (side2-agent-state (agent 2)))))
+      (pump 4)
+      (check "A hook that signals is cut out; the model, the later hooks and the link carry on"
+        (let ((hook (find-side2-hook 'exploding)))
+          (and (side2-hook-tripped-p hook) (= 1 (side2-hook-fault-count hook))
+               (equal "boom: codex #2 was BLOCKED" (side2-hook-last-error hook))
+               (equal '(:working) seen)
+               (= 2 (hook-runs 'log-agent))
+               (equal "Running the migration" (side2-agent-detail (agent 2)))
+               (connected-and-synced-p)
+               (= faults (generix.side2::endpoint-decode-faults *endpoint*))
+               (search "tripped" (prin1-to-string hook)))))
+      (mock-set-agent *mock* 2 +idle+ "codex" "" "screen")
+      (wait-until "the next update" (lambda () (eq :idle (side2-agent-state (agent 2)))))
+      (pump 2)
+      (check "Once tripped it stays out of service: no second fault, the rest still run"
+        (let ((hook (find-side2-hook 'exploding)))
+          (and (= 1 (side2-hook-fault-count hook)) (= 2 (side2-hook-runs hook))
+               (equal '(:idle :working) seen) (= 3 (hook-runs 'log-agent)))))
+      ;; Redefining is the fix.
+      (define-side2-hook exploding (:on-agent-state-change agent previous)
+        (push (list :fixed previous) seen))
+      (mock-set-agent *mock* 2 +working+ "codex" "Again" "hook")
+      (wait-until "the update after the fix"
+                  (lambda () (eq :working (side2-agent-state (agent 2)))))
+      (pump 2)
+      (check "Defining the hook again puts it back in service, in its old place"
+        (let ((hook (find-side2-hook 'exploding)))
+          (and (not (side2-hook-tripped-p hook))
+               (equal '(:working (:fixed :idle)) (subseq seen 0 2))
+               (equal '(log-agent exploding after-exploding)
+                      (mapcar #'side2-hook-name
+                              (list-side2-hooks :on-agent-state-change))))))
+      ;; A new definition that fails falls back to the one it replaced.
+      (define-side2-hook exploding (:on-agent-state-change agent previous)
+        (funcall 'no-such-side2-function agent previous))
+      (mock-set-agent *mock* 2 +idle+ "codex" "" "screen")
+      (wait-until "the update a bad redefinition met"
+                  (lambda () (eq :idle (side2-agent-state (agent 2)))))
+      (pump 2)
+      (check "A redefinition that signals falls back to the definition it replaced"
+        (let ((hook (find-side2-hook 'exploding)))
+          (and (side2-hook-tripped-p hook) (= 2 (side2-hook-fault-count hook))
+               (equal '(:idle (:fixed :working)) (subseq seen 0 2)))))
+      (check "reset-side2-hook and remove-side2-hook work by name"
+        (and (eq (find-side2-hook 'exploding) (reset-side2-hook 'exploding))
+             (not (side2-hook-tripped-p (find-side2-hook 'exploding)))
+             (remove-side2-hook 'exploding) (remove-side2-hook 'after-exploding)
+             (not (remove-side2-hook 'exploding))
+             (null (find-side2-hook 'exploding))
+             (= 6 (length (list-side2-hooks)))))
+      (let ((count (length seen)))
+        (mock-set-agent *mock* 2 +working+ "codex" "Once more" "hook")
+        (wait-until "an update after the removal"
+                    (lambda () (eq :working (side2-agent-state (agent 2)))))
+        (pump 2)
+        (check "A removed hook is not called again"
+          (and (= count (length seen)) (= 6 (hook-runs 'log-agent))))))
+    (check "Through all of it the lab daemon saw nothing unexpected and no toast is a hook's fault"
+      (and (zerop (mock-counter *mock* +unexpected+))
+           (notany (lambda (note) (search "hook" (notification-summary note)))
+                   (list-notifications))))))
+
+;;; Remote hosts -----------------------------------------------------------------
+
+(defun start-remote (name daemon-id)
+  "A mock side2d listening where the tunnel for the host NAME would end."
+  (let ((mock (mock-start (default-forward-socket name) *revision* daemon-id)))
+    (push (cons name mock) *remote-mocks*)
+    mock))
+(defun remote-mock (name) (cdr (assoc name *remote-mocks* :test #'string=)))
+(defun host-chips () (ui-children (find-id :hosts)))
+(defun host-chip (name)
+  (find name (host-chips) :key (lambda (chip) (endpoint-name (ui-object chip))) :test #'string=))
+(defun host-labels () (mapcar #'ui-label-text (host-chips)))
+(defun host-status () (ui-label-text (find-id :host-status)))
+(defun host-up-p (endpoint)
+  (and (connected-and-synced-p endpoint) (eq :up (endpoint-tunnel-state endpoint))))
+
+(defun remote-host-tests ()
+  (check "No ssh can run from this file: the tunnel starter, stopper and probe are test doubles"
+    (and (eq *ssh-tunnel-starter* 'fake-tunnel-starter)
+         (eq *ssh-tunnel-stopper* 'fake-tunnel-stopper)
+         (eq *ssh-tunnel-alive-p* 'fake-tunnel-alive-p)
+         (equal *directory* *side2-forward-directory*) (null *tunnels*)))
+  (check "The tunnel Generix would run is one ssh, with no shell, no password prompt and both sockets"
+    (let ((endpoint (make-instance 'side2-forwarded-endpoint
+                                   :name "chungus2" :ssh-host "dev@chungus2"
+                                   :remote-socket "/run/user/1000/side2/side2d.sock"
+                                   :socket-path "/run/user/1000/generix/side2-chungus2.sock")))
+      (and (equal (ssh-tunnel-command endpoint)
+                  '("ssh" "-N" "-T" "-o" "BatchMode=yes" "-o" "ExitOnForwardFailure=yes"
+                    "-o" "StreamLocalBindUnlink=yes" "-o" "ServerAliveInterval=15"
+                    "-o" "ServerAliveCountMax=3" "-L"
+                    "/run/user/1000/generix/side2-chungus2.sock:/run/user/1000/side2/side2d.sock"
+                    "--" "dev@chungus2"))
+           ;; One made by hand is not Generix's to start or stop.
+           (not (endpoint-managed-p endpoint)) (eq :external (endpoint-tunnel-state endpoint))
+           (equal (format nil "~A/side2-chungus2.sock" *directory*)
+                  (default-forward-socket "chungus2")))))
+  (check "A host name ssh could take for an option, or a socket path that would confuse -L, starts nothing"
+    (and (every (lambda (host) (null (side2-connect-remote-host host)))
+                '("-oProxyCommand=id" "host;id" "two words" "" "@host" "a@b@c" "host$(id)" 7))
+         (equal '(nil "that is not a host name ssh accepts")
+                (multiple-value-list (side2-connect-remote-host "-oProxyCommand=id")))
+         (null (side2-connect-remote-host "chungus2" :remote-socket "relative.sock"))
+         (null (side2-connect-remote-host "chungus2" :remote-socket "/run/a:b.sock"))
+         (null (side2-connect-remote-host "chungus2" :local-socket "/tmp/with space.sock"))
+         (null (side2-connect-remote-host "chungus2" :name "lab"))
+         (every #'valid-ssh-host-p '("chungus2" "dev@chungus2.lan" "10.0.0.7" "fe80::1%eth0"))
+         (null *tunnels*) (null (side2-remote-hosts))))
+  (let* ((remote (start-remote "chungus2" 8008))
+         (endpoint (side2-connect-remote-host
+                    "chungus2" :remote-socket "/run/user/1000/side2/side2d.sock"
+                    :backoff-min-ms 20 :backoff-max-ms 200))
+         (tunnel (first *tunnels*)))
+    (check "side2-connect-remote-host starts one tunnel and returns a forwarded endpoint"
+      (and (typep endpoint 'side2-forwarded-endpoint) (endpoint-managed-p endpoint)
+           (equal "chungus2" (endpoint-ssh-host endpoint))
+           (equal "chungus2" (endpoint-remote-host endpoint))
+           (equal "/run/user/1000/side2/side2d.sock" (endpoint-remote-socket endpoint))
+           (equal (default-forward-socket "chungus2") (endpoint-local-forward-socket endpoint))
+           (= 1 (length *tunnels*)) (eq tunnel (endpoint-ssh-process endpoint))
+           (eq endpoint (fake-tunnel-endpoint tunnel))
+           (eq :starting (endpoint-tunnel-state endpoint))
+           (endpoint-auto-reconnect-p endpoint)
+           (member endpoint (side2-endpoints))
+           (equal (list endpoint) (side2-remote-hosts))
+           (eq endpoint (side2-find-endpoint "chungus2"))))
+    (wait-until "the remote daemon through its tunnel" (lambda () (host-up-p endpoint)))
+    (pump 2)
+    (check "Through the tunnel it is one more daemon beside the local ones"
+      (and (= 8008 (side2-daemon-id (endpoint-daemon endpoint)))
+           (equal "chungus2 (ssh chungus2)" (endpoint-label endpoint))
+           (= 3 (length (side2-daemon-agents (endpoint-daemon endpoint))))
+           (= 3 (length (side2-daemons)))
+           (= 1 (mock-live-clients remote))
+           (zerop (endpoint-tunnel-attempts endpoint))))
+    (check "With several daemons on screen an agent's row says whose it is"
+      (and (equal "claude #1  @chungus2"
+                  (first (row-cells :agents (side2-find-agent (endpoint-daemon endpoint) 1))))
+           (equal "claude #1  @local"
+                  (first (row-cells :agents (side2-find-agent
+                                             (endpoint-daemon (first (side2-endpoints))) 1))))
+           (search "@chungus2"
+                   (first (row-cells :terminals
+                                     (side2-find-terminal (endpoint-daemon endpoint) 1))))))
+    (check "The Hosts bar shows local and remote daemons side by side, each with a light"
+      (and (equal '("local  LIVE" "lab  LIVE" "chungus2  LIVE") (host-labels))
+           (every (lambda (chip) (eql mc::*led-on* (mc::chip-led chip))) (host-chips))
+           (equal '("+ ADD HOST" "RECONNECT" "DISCONNECT")
+                  (mapcar (lambda (id) (ui-label-text (find-id id)))
+                          '(:host-add :host-reconnect :host-disconnect)))
+           (typep (find-id :host-name) 'ui-text-input)))
+    ;; The tunnel dies
+    (let ((starts (length *tunnels*)))
+      (setf (fake-tunnel-alive tunnel) nil)
+      (mock-drop-clients remote)
+      (wait-until "the dead tunnel to be noticed"
+                  (lambda () (eq :failed (endpoint-tunnel-state endpoint))))
+      (check "A tunnel that exits is noticed and shown"
+        (and (equal "the ssh tunnel exited" (endpoint-tunnel-message endpoint))
+             (null (endpoint-ssh-process endpoint)) (fake-tunnel-stopped tunnel)
+             (= starts (length *tunnels*))
+             (progn (pump 2) (equal "chungus2  NO TUNNEL" (ui-label-text (host-chip "chungus2"))))
+             (eql mc::*led-fault* (mc::chip-led (host-chip "chungus2")))))
+      (wait-until "the tunnel started again by itself" (lambda () (host-up-p endpoint)))
+      (pump 2)
+      (check "With auto-reconnect it is started again after a pause, and the daemon comes back"
+        (and (= (1+ starts) (length *tunnels*))
+             (eq (first *tunnels*) (endpoint-ssh-process endpoint))
+             (= 8008 (side2-daemon-id (endpoint-daemon endpoint)))
+             (equal "chungus2  LIVE" (ui-label-text (host-chip "chungus2")))
+             (find (list endpoint :connected) (hook-entries :on-endpoint-state)
+                   :key (lambda (entry) (list (second entry) (fourth entry))) :test #'equal))))
+    ;; Without auto-reconnect it waits for the user
+    (let ((starts (length *tunnels*)))
+      (setf (endpoint-auto-reconnect-p endpoint) nil
+            (fake-tunnel-alive (endpoint-ssh-process endpoint)) nil)
+      (mock-drop-clients remote)
+      (wait-until "the second dead tunnel"
+                  (lambda () (eq :failed (endpoint-tunnel-state endpoint))))
+      (loop repeat 260 do (pump) (sleep 0.005))
+      (check "Without auto-reconnect a dead tunnel stays down"
+        (and (eq :failed (endpoint-tunnel-state endpoint)) (= starts (length *tunnels*))))
+      (check "side2-reconnect-remote-host starts it again on request"
+        (and (eq endpoint (side2-reconnect-remote-host endpoint))
+             (= (1+ starts) (length *tunnels*))
+             (eq :starting (endpoint-tunnel-state endpoint))))
+      (wait-until "the requested reconnect" (lambda () (host-up-p endpoint)))
+      (setf (endpoint-auto-reconnect-p endpoint) t))
+    ;; + ADD HOST, with a tunnel that will not start
+    (push "bazzite" *tunnel-refusals*)
+    (let ((starts (length *tunnels*)))
+      (setf (ui-value (find-id :host-name)) "   ")
+      (click (find-id :host-add))
+      (pump 2)
+      (check "+ ADD HOST with no name asks for one"
+        (and (search "Type a host name" (host-status)) (= 3 (length (host-chips)))))
+      (setf (ui-value (find-id :host-name)) "-oProxyCommand=id")
+      (click (find-id :host-add))
+      (pump 2)
+      (check "+ ADD HOST shows why a name was refused"
+        (and (search "not a host name ssh accepts" (host-status)) (= 3 (length (host-chips)))))
+      ;; This time with Enter in the field instead of the button.
+      (setf (ui-value (find-id :host-name)) "bazzite")
+      (generix.ui::notify-control (find-id :host-name))
+      (pump 2)
+      (let ((bazzite (side2-find-endpoint "bazzite")))
+        (check "+ ADD HOST adds the host; a tunnel that cannot start shows a red light and the reason"
+          (and (typep bazzite 'side2-forwarded-endpoint) (eq :failed (endpoint-tunnel-state bazzite))
+               (equal "ssh: connect to host bazzite: no route to host"
+                      (endpoint-tunnel-message bazzite))
+               (equal '("local  LIVE" "lab  LIVE" "chungus2  LIVE" "bazzite  NO TUNNEL")
+                      (host-labels))
+               (eql mc::*led-fault* (mc::chip-led (host-chip "bazzite")))
+               (eq bazzite (mc::selected-host *app*))
+               (mc::chip-selected-p (host-chip "bazzite"))
+               (search "no route to host" (host-status))
+               (equal "" (ui-value (find-id :host-name)))
+               (= starts (length *tunnels*))))
+        (wait-until "a second try by itself"
+                    (lambda () (>= (endpoint-tunnel-attempts bazzite) 2)))
+        (check "It is tried again by itself, without piling up processes"
+          (and (eq :failed (endpoint-tunnel-state bazzite)) (= starts (length *tunnels*))
+               (null (endpoint-ssh-process bazzite))))
+        ;; The host comes up; RECONNECT does not wait for the next try.
+        (setf *tunnel-refusals* nil)
+        (start-remote "bazzite" 8009)
+        (click (host-chip "bazzite"))
+        (click (find-id :host-reconnect))
+        (wait-until "bazzite after RECONNECT" (lambda () (host-up-p bazzite)))
+        (pump 2)
+        (check "RECONNECT starts the picked host's tunnel now"
+          (and (equal "bazzite  LIVE" (ui-label-text (host-chip "bazzite")))
+               (eql mc::*led-on* (mc::chip-led (host-chip "bazzite")))
+               (= 8009 (side2-daemon-id (endpoint-daemon bazzite)))
+               (search "bazzite (ssh bazzite): CONNECTED rev 4" (host-status))
+               (search "tunnel up" (host-status))
+               (= 4 (length (side2-daemons)))))
+        ;; Clicking a host selects it
+        (click (host-chip "local"))
+        (pump 2)
+        (check "Clicking a host's light selects it"
+          (and (eq (first (side2-endpoints)) (mc::selected-host *app*))
+               (search "local: CONNECTED rev 4" (host-status))
+               (mc::chip-selected-p (host-chip "local"))
+               (not (mc::chip-selected-p (host-chip "bazzite")))))
+        ;; DISCONNECT, RECONNECT, FORGET
+        (let ((tunnel (endpoint-ssh-process bazzite)) (starts (length *tunnels*)))
+          (click (host-chip "bazzite"))
+          (click (find-id :host-disconnect))
+          (wait-until "bazzite's side2d to see us leave"
+                      (lambda () (zerop (mock-live-clients (remote-mock "bazzite")))))
+          (pump 2)
+          (check "DISCONNECT closes the link and stops the tunnel; the host stays in the bar, dark"
+            (and (fake-tunnel-stopped tunnel) (null (endpoint-ssh-process bazzite))
+                 (eq :closed (endpoint-state bazzite))
+                 (eq :stopped (endpoint-tunnel-state bazzite))
+                 (not (member bazzite (side2-endpoints)))
+                 (member bazzite (side2-remote-hosts))
+                 (equal "bazzite  OFF" (ui-label-text (host-chip "bazzite")))
+                 (eql mc::*led-off* (mc::chip-led (host-chip "bazzite")))
+                 (equal "FORGET" (ui-label-text (find-id :host-disconnect)))
+                 (= 3 (length (side2-daemons)))))
+          (loop repeat 260 do (pump) (sleep 0.005))
+          (check "A disconnected host is left alone: no tunnel is started behind the user's back"
+            (and (= starts (length *tunnels*)) (eq :stopped (endpoint-tunnel-state bazzite))))
+          (click (find-id :host-reconnect))
+          (wait-until "bazzite again" (lambda () (host-up-p bazzite)))
+          (pump 2)
+          (check "RECONNECT brings a disconnected host back"
+            (and (= (1+ starts) (length *tunnels*)) (member bazzite (side2-endpoints))
+                 (equal "bazzite  LIVE" (ui-label-text (host-chip "bazzite")))
+                 (equal "DISCONNECT" (ui-label-text (find-id :host-disconnect)))))
+          (check "side2-disconnect-remote-host takes the endpoint or its name"
+            (and (eq bazzite (side2-disconnect-remote-host "bazzite"))
+                 (fake-tunnel-stopped (first *tunnels*))
+                 (null (side2-disconnect-remote-host "no-such-host"))
+                 (null (side2-disconnect-remote-host "local"))
+                 (= 3 (length (side2-endpoints)))))
+          (pump 2)
+          (click (host-chip "bazzite"))
+          (click (find-id :host-disconnect))
+          (pump 2)
+          (check "FORGET drops a disconnected host from the bar"
+            (and (equal '("local  LIVE" "lab  LIVE" "chungus2  LIVE") (host-labels))
+                 (equal (list endpoint) (side2-remote-hosts))
+                 (null (side2-find-endpoint "bazzite")))))))
+    (check "Every tunnel this run started was a test double, and every one but chungus2's is stopped"
+      (and (every #'fake-tunnel-p *tunnels*)
+           (= 1 (count-if #'fake-tunnel-alive *tunnels*))
+           (eq (endpoint-ssh-process endpoint) (find-if #'fake-tunnel-alive *tunnels*))
+           (zerop (mock-counter remote +unexpected+))))))
+
+;;; Activities -------------------------------------------------------------------
+
+(defun active-activity () (engine-active-activity (session-engine *session*)))
+(defun activity-p (name) (and (engine-find-activity (session-engine *session*) name) t))
+(defun go-to-activity (name) (invoke-command 'switch-activity name) (pump 2))
+(defun settle () (loop repeat 40 do (pump) (sleep 0.005)))
+
+(defun activity-sync-tests ()
+  (with-lab
+    (let ((selects (mock-counter *mock* +space-selects+)))
+      (check "Activity pairing is off unless asked for, and names map predictably"
+        (and (null *side2-sync-activities-p*) (not (ui-value (find-id :sync-activities)))
+             (eq :dev (active-activity))
+             (eq :generix (side2-space-activity-name "generix"))
+             (eq :generix-next (side2-space-activity-name "Generix  next"))
+             (eq :a-b-c (side2-space-activity-name "/a/b c/"))
+             (null (side2-space-activity-name " -- "))))
+      (setf *side2-sync-endpoint* *endpoint*)
+      ;; Off: nothing follows anything.
+      (mock-select-space *mock* 2)
+      (wait-until "a Space switch with pairing off"
+                  (lambda () (= 2 (side2-daemon-active-space-id (daemon)))))
+      (settle)
+      (check "Off: a Space switch in side2 leaves the Activities alone"
+        (and (eq :dev (active-activity)) (not (activity-p :side2)) (not (activity-p :generix))))
+      (go-to-activity :scratch)
+      (settle)
+      (check "Off: an Activity switch sends side2d nothing"
+        (and (eq :scratch (active-activity))
+             (null (side2-on-activity-switched :generix))
+             (= selects (mock-counter *mock* +space-selects+))
+             (= 2 (side2-daemon-active-space-id (daemon)))))
+      (go-to-activity :dev)
+      ;; The checkbox turns it on.
+      (click (find-id :sync-activities))
+      (pump 2)
+      (check "The SYNC ACTIVITIES checkbox turns pairing on"
+        (and (eq t *side2-sync-activities-p*) (ui-value (find-id :sync-activities))
+             (equal "[x] SYNC ACTIVITIES"
+                    (generix.ui::control-label (find-id :sync-activities)))))
+      (settle)
+      (check "Turning it on moves nothing by itself"
+        (and (eq :dev (active-activity)) (= 2 (side2-daemon-active-space-id (daemon)))
+             (not (activity-p :side2))
+             (= selects (mock-counter *mock* +space-selects+))))
+      ;; side2 -> Generix
+      (mock-select-space *mock* 1)
+      (wait-until "the Activity to follow the Space" (lambda () (eq :generix (active-activity))))
+      (settle)
+      (check "On: selecting a Space in side2 creates its Activity and switches to it, with no echo"
+        (and (activity-p :generix) (= 1 (side2-daemon-active-space-id (daemon)))
+             (= selects (mock-counter *mock* +space-selects+))))
+      (mock-select-space *mock* 3)
+      (wait-until "the second Activity" (lambda () (eq :notes (active-activity))))
+      (mock-select-space *mock* 1)
+      (wait-until "back to an Activity that exists" (lambda () (eq :generix (active-activity))))
+      (settle)
+      (check "An Activity that exists is switched to, not created again"
+        (and (= 1 (count :generix (engine-activities (session-engine *session*))))
+             (= 1 (count :notes (engine-activities (session-engine *session*))))
+             (= selects (mock-counter *mock* +space-selects+))))
+      ;; Generix -> side2
+      (go-to-activity :notes)
+      (wait-until "the Space to follow the Activity"
+                  (lambda () (= 3 (side2-daemon-active-space-id (daemon)))))
+      (settle)
+      (check "On: switching Activity selects its Space once, and the answer sets nothing off"
+        (and (eq :notes (active-activity))
+             (= (1+ selects) (mock-counter *mock* +space-selects+))
+             (search " active 3" (first (workspace-lines)))))
+      ;; The session may also say so itself: still one request.
+      (go-to-activity :generix)
+      (check "side2-on-activity-switched may be called as well as the watch: one request"
+        (null (side2-on-activity-switched :generix)))
+      (wait-until "the Space to follow again"
+                  (lambda () (= 1 (side2-daemon-active-space-id (daemon)))))
+      (settle)
+      (check "Called for an Activity whose Space is already active it sends nothing"
+        (and (= (+ 2 selects) (mock-counter *mock* +space-selects+))
+             (null (side2-on-activity-switched :generix))
+             (= (+ 2 selects) (mock-counter *mock* +space-selects+))
+             (eq :generix (active-activity))))
+      ;; An Activity with no Space of its name
+      (go-to-activity :scratch)
+      (settle)
+      (check "An Activity with no Space of its name leaves side2 where it was"
+        (and (eq :scratch (active-activity)) (= 1 (side2-daemon-active-space-id (daemon)))
+             (= (+ 2 selects) (mock-counter *mock* +space-selects+))
+             (null (space-named "scratch"))))
+      ;; Two switches before side2d answers the first
+      (go-to-activity :generix)
+      (settle)
+      (let ((engine (session-engine *session*)) (before (mock-counter *mock* +space-selects+)))
+        (engine-set-activity engine :side2)
+        (side2-on-activity-switched :side2)
+        (engine-set-activity engine :notes)
+        (side2-on-activity-switched :notes)
+        (wait-until "both selections answered"
+                    (lambda () (and (= (+ 2 before) (mock-counter *mock* +space-selects+))
+                                    (= 3 (side2-daemon-active-space-id (daemon))))))
+        (settle)
+        (check "Two quick switches end on the last one: the first answer does not pull the desktop back"
+          (and (eq :notes (active-activity)) (= 3 (side2-daemon-active-space-id (daemon)))
+               (= (+ 2 before) (mock-counter *mock* +space-selects+))
+               (zerop generix.side2::*pending-space-selects*))))
+      (check "Each Space change also reached the :on-space-change hook"
+        (let ((entries (hook-entries :on-space-change)))
+          (and (eq (space-named "notes") (second (first (last entries))))
+               (every (lambda (entry) (typep (second entry) 'side2-space)) entries))))
+      ;; Off again
+      (go-to-activity :dev)
+      (settle)
+      (let ((before (mock-counter *mock* +space-selects+)))
+        (click (find-id :sync-activities))
+        (pump 2)
+        (mock-select-space *mock* 1)
+        (wait-until "a Space switch with pairing off again"
+                    (lambda () (= 1 (side2-daemon-active-space-id (daemon)))))
+        (settle)
+        (check "Unchecking it stops both directions"
+          (and (null *side2-sync-activities-p*) (not (ui-value (find-id :sync-activities)))
+               (eq :dev (active-activity))
+               (progn (go-to-activity :notes) (settle) (go-to-activity :dev) (settle) t)
+               (= before (mock-counter *mock* +space-selects+))
+               (= 1 (side2-daemon-active-space-id (daemon))))))
+      (check "No Space was created, renamed or closed for an Activity's sake"
+        (and (equal '("generix" "side2" "notes")
+                    (mapcar #'side2-space-name (side2-daemon-spaces (daemon))))
+             (= 1 (mock-counter *mock* +space-creates+))
+             (zerop (mock-counter *mock* +unexpected+)))))))
+
+(defun phase4-idle-test ()
+  "Every hook registered, a remote host up behind a managed tunnel and Activity
+pairing on: an idle frame still allocates nothing and runs no hook."
+  (setf *side2-sync-activities-p* t)
+  (pump 4)
+  (let ((runs (mapcar #'side2-hook-runs (list-side2-hooks))) (starts (length *tunnels*)))
+    (idle-allocation-test
+     "Six hooks registered, a managed remote host up and Activity pairing on")
+    (check "Across those idle frames no hook ran, no tunnel was touched and no Activity moved"
+      (and (= 6 (length (list-side2-hooks)))
+           (equal runs (mapcar #'side2-hook-runs (list-side2-hooks)))
+           (= starts (length *tunnels*)) (eq :dev (active-activity))
+           (host-up-p (side2-find-endpoint "chungus2"))
+           (connected-and-synced-p *lab-endpoint*))))
+  (setf *side2-sync-activities-p* nil)
+  (pump 2))
+
+(defun phase4-cleanup ()
+  "Leave the first daemon alone on screen, as the closing scenarios expect."
+  (let ((chungus2 (side2-find-endpoint "chungus2")))
+    (side2-forget-remote-host chungus2)
+    (check "Forgetting the last remote host stops its tunnel"
+      (and (null (side2-remote-hosts)) (notany #'fake-tunnel-alive *tunnels*)
+           (every #'fake-tunnel-stopped *tunnels*)
+           (null generix.side2::*forwarded-endpoints*))))
+  (mapc #'remove-side2-hook (mapcar #'side2-hook-name (list-side2-hooks)))
+  (setf *side2-sync-endpoint* nil)
+  (let ((space (first (side2-daemon-spaces (endpoint-daemon *lab-endpoint*))))
+        (edits (edit-counters *lab*)) (reply nil))
+    (side2-disconnect *lab-endpoint*)
+    (wait-until "the lab to see us leave" (lambda () (zerop (mock-live-clients *lab*))))
+    (check "An edit for a daemon that is not connected is refused with the reason"
+      (and (equal '(nil "side2d is not connected")
+                  (multiple-value-list
+                   (side2-select-space space (lambda (r p) (setf reply (list r p))))))
+           (equal '(nil "side2d is not connected") reply)
+           (null (side2-create-tab space))
+           (equal edits (edit-counters *lab*)))))
+  (dolist (entry *remote-mocks*) (mock-stop (cdr entry)))
+  (mock-stop *lab*)
+  (setf *remote-mocks* nil *lab* nil)
+  (pump 4)
+  (dismiss-notification :all)
+  (check "With the lab and the remote hosts gone the first daemon is all that is on screen"
+    (and (equal (list *endpoint*) (side2-endpoints)) (= 11 (length (row-labels :tree)))
+         (equal '("local  LIVE") (host-labels)) (null (list-side2-hooks))
+         (connected-and-synced-p)))
+  (check "A picked row that left the tree is no longer the layout buttons' target"
+    (and (null (mc::layout-target *app*))
+         (equal '(nil nil nil nil nil nil nil) (layout-flags))
+         (equal "Pick a Space, tab or pane." (layout-status)))))
+
+(defun retrofit-test ()
+  "A Mission Control built before the Hosts bar and the layout buttons existed
+gets both the next time it refreshes, as one left open across reload-generix does."
+  (let* ((app (make-instance 'mc::mission-control-app))
+         (widgets (mc::widgets app))
+         (main (first (ui-children (ui-app-root app))))
+         (toolbar (first (ui-children main)))
+         (outer (gethash :outer widgets))
+         (left (first (ui-children outer)))
+         (scroll (second (ui-children left)))
+         (tree (gethash :tree widgets)))
+    ;; Take it back to the Phase 3 shape: toolbar, chips, and the tree's scroll
+    ;; view directly in the split.
+    (ui-rebuild-children main (remove (gethash :hosts-bar widgets) (ui-children main)))
+    (ui-rebuild-children outer (list scroll (second (ui-children outer))))
+    (ui-rebuild-children toolbar (remove (gethash :sync-activities widgets)
+                                         (ui-children toolbar)))
+    (dolist (id '(:hosts-bar :hosts :host-name :host-add :host-reconnect :host-disconnect
+                  :sync-activities :host-status :layout-bar :layout-add-tab :layout-close-tab
+                  :layout-select :layout-split-v :layout-split-h :layout-close-pane
+                  :layout-flip :layout-status))
+      (remhash id widgets))
+    (check "The stand-in is the old shape: three rows, no Hosts bar, no layout buttons, no checkbox"
+      (and (= 3 (length (ui-children main))) (eq scroll (first (ui-children outer)))
+           (= 4 (length (ui-children toolbar)))
+           (null (find-id :sync-activities (ui-app-root app)))
+           (null (find-id :hosts-bar (ui-app-root app)))
+           (null (find-id :layout-bar (ui-app-root app)))))
+    (mc::refresh app)
+    (check "Refreshing it adds the Hosts bar under the toolbar, the layout buttons over the tree and the checkbox"
+      (let ((rows (ui-children main)) (left (first (ui-children outer))))
+        (and (= 4 (length rows)) (eq (second rows) (gethash :hosts-bar widgets))
+             (eq toolbar (first rows))
+             (eq (gethash :sync-activities widgets) (third (ui-children toolbar)))
+             (equal '(:reconnect :resnapshot :sync-activities :link :detail)
+                    (mapcar #'ui-id (ui-children toolbar)))
+             (eq (gethash :hosts-bar widgets) (find-id :hosts-bar (ui-app-root app)))
+             (eq outer (fourth rows))
+             (equal (list (gethash :layout-bar widgets) scroll) (ui-children left))
+             (eq tree (find-id :tree (ui-app-root app)))
+             (= 2 (length (ui-children outer)))
+             (every (lambda (id) (find-id id (ui-app-root app)))
+                    '(:host-add :host-reconnect :host-disconnect :sync-activities
+                      :layout-add-tab :layout-close-tab :layout-split-v :layout-split-h))
+             (equal (host-labels)
+                    (mapcar #'ui-label-text (ui-children (gethash :hosts widgets)))))))
+    (mc::close-reviewer app)
+    (mc::close-terminal app)))
+
+(defun phase4-inspector-test ()
+  (with-lab
+    (let* ((eng (session-engine *session*)) (faults (session-fault-count *session*))
+           (host (side2-find-endpoint "chungus2"))
+           (first-daemon (endpoint-daemon (first (side2-endpoints))))
+           (split (side2-tab-node (side2-find-tab first-daemon 1) 0))
+           (rows (length (row-labels :tree))))
+      (click (row-for :tree split) 273 #x40)
+      (pump 4)
+      (let ((inspector (session-inspector-win *session*)))
+        (check "Super+right-click on a split row opens the split in the Object Inspector"
+          (and (native-window-live-p inspector)
+               (eq split (apps:inspector-app-target (native-window-app inspector)))
+               (eq 'side2-split (apps:inspector-app-target-type (native-window-app inspector)))
+               (= rows (length (row-labels :tree)))))
+        (dolist (object (list (side2-tab-node (tab-of 1) 0) (pane-of 1 2) (tab-of 1)
+                              (space-named "notes") (find-side2-hook 'log-agent) host))
+          (invoke-command 'inspect-anything object)
+          (pump 3))
+        (check "The Inspector renders a split, a pane, a tab and a Space with their layout actions, a hook and a remote host"
+          (and (eq host (apps:inspector-app-target (native-window-app inspector)))
+               (eq 'side2-forwarded-endpoint
+                   (apps:inspector-app-target-type (native-window-app inspector)))
+               (= faults (session-fault-count *session*))))
+        (window-close-request inspector eng))
+      (pump 4)
+      (invoke-command 'open-side2-mission-control nil)
+      (pump 4))))
+
+(defun phase4-tests ()
+  (lab-connect)
+  (workspace-edit-tests)
+  (hook-tests)
+  (remote-host-tests)
+  (activity-sync-tests)
+  (phase4-inspector-test)
+  (retrofit-test)
+  (phase4-idle-test)
+  (phase4-cleanup))
+
 (defun terminal-close-checks (node terminal)
   "After Mission Control closed with NODE showing TERMINAL."
   (wait-until "the closing detach" (lambda () (zerop (mock-term-attached *mock* 1))))
@@ -2178,6 +3380,9 @@ steps ran while the worker was busy."
          (= (mock-counter *mock* +attaches+) (1+ (mock-counter *mock* +detaches+)))))
   (check "Across every scenario side2d saw only reads, prompt answers, hunk resolves, two pastes, one open, the keys typed into the attached terminal and the six resizes the user asked for"
     (and (zerop (mock-counter *mock* +unexpected+))
+         ;; The workspace edits all went to the lab daemon.
+         (every #'zerop (edit-counters))
+         (zerop (mock-counter *mock* +workspace-refusals+))
          (= 1 (mock-counter *mock* +buffer-opens+))
          (= 2 (mock-counter *mock* +pastes+))
          (= 6 (mock-counter *mock* +resizes+))
@@ -2236,11 +3441,41 @@ pathlib.Path(sys.argv[4]).write_bytes(png)"
                '("Apply and run the gate" "Show me the diff first" "Skip for now"))
   (mock-set-agent *mock* 1 +blocked+ "claude" "Waiting for your answer" "prompt")
   (wait-until "the asking agent" (lambda () (eq :blocked (side2-agent-state (agent 1)))))
+  ;; Two remote hosts, one of which cannot be reached, a pane split from here
+  ;; and Activity pairing switched on. The hosts are mocks behind fake tunnels.
+  (setf *revision* (getf (side2-protocol-info) :revision))
+  (start-remote "chungus2" 9002)
+  (push "bazzite" *tunnel-refusals*)
+  (let ((chungus2 (side2-connect-remote-host "chungus2" :backoff-min-ms 20 :backoff-max-ms 200)))
+    (side2-connect-remote-host "bazzite")
+    (wait-until "the remote daemon" (lambda () (host-up-p chungus2))))
+  (pick (pane-of 1 1))
+  (click (find-id :layout-split-h))
+  (wait-until "the pane split from Generix"
+              (lambda () (and (= 3 (length (side2-tab-panes (tab-of 1))))
+                              (typep (mc::layout-target *app*) 'side2-pane)
+                              (= 4 (side2-pane-index (mc::layout-target *app*))))))
+  (click (find-id :sync-activities))
   (loop repeat 8 do (pump) (sleep .02))
   (save-capture "build/side2-mission-control.png")
   (check "Captured headless wlroots Mission Control to build/side2-mission-control.png"
     (with-open-file (in "build/side2-mission-control.png" :element-type '(unsigned-byte 8))
       (> (file-length in) 4096)))
+  (check "The capture shows three hosts with their lights, a split made from Generix and pairing on"
+    (and (equal '("local  LIVE" "chungus2  LIVE" "bazzite  NO TUNNEL") (host-labels))
+         (equal (list mc::*led-on* mc::*led-on* mc::*led-fault*)
+                (mapcar #'mc::chip-led (host-chips)))
+         (find "split  top / bottom  50:50" (row-labels :tree) :test #'string=)
+         (equal "Pane shell #4  -- in agents" (layout-status))
+         (eq t *side2-sync-activities-p*)
+         (equal "[x] SYNC ACTIVITIES" (generix.ui::control-label (find-id :sync-activities)))
+         (every #'fake-tunnel-p *tunnels*)))
+  ;; The other two captures show the first daemon alone, as before.
+  (click (find-id :sync-activities))
+  (mapc #'side2-forget-remote-host (side2-remote-hosts))
+  (dolist (entry *remote-mocks*) (mock-stop (cdr entry)))
+  (setf *remote-mocks* nil *tunnel-refusals* nil)
+  (pump 4)
   (capture-reviewer-demo)
   (capture-terminal-demo)
   (side2-disconnect-all))
@@ -2375,7 +3610,8 @@ hunks, one that a second Generix image accepts and one it refuses."
           (unless capture (absence-tests))
           (sb-alien:load-shared-object (namestring (truename "build/libgenerix_side2_mock.so"))
                                        :dont-save t)
-          (unless capture (wire-tests) (key-table-tests))
+          (unless capture
+            (wire-tests) (workspace-wire-tests) (layout-function-tests) (key-table-tests))
           (let* ((*real-output* capture)
                  (*session* (make-workspace-session
                              :library (if capture "build/libhal_wlroots.so" "build/libhal_mock.so")
@@ -2407,6 +3643,7 @@ hunks, one that a second Generix image accepts and one it refuses."
                          (idle-allocation-test
                           "Terminal tab attached to a live session, focused")
                          (terminal-stream-test)
+                         (phase4-tests)
                          (close-tests))))
               (destroy-desktop-session *session*))))
      (cleanup))))
