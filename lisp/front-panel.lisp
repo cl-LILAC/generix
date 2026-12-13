@@ -175,6 +175,11 @@ Return cached strings to keep idle sampling allocation-free."
 
 (defclass front-panel-state ()
   ((widget-engine :initform nil :accessor widget-engine)
+   (finish :initform nil :accessor panel-finish)
+   (lambda-state :initform :idle :accessor lambda-led-state)
+   (lambda-model-state :initform :idle :accessor lambda-model-state)
+   (lambda-generation :initform -1 :accessor lambda-generation)
+   (lambda-pulse-until :initform 0 :accessor lambda-pulse-until)
    (front-cache :initform nil :accessor front-cache)
    (top-cache :initform nil :accessor top-cache)
    (top-widget-boxes :initform nil :accessor top-widget-boxes)
@@ -219,6 +224,53 @@ Return cached strings to keep idle sampling allocation-free."
 (defun make-front-panel-state (&key (display-name "wayland-0"))
   (make-instance 'front-panel-state :display-name display-name))
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export 'front-panel-pulse-lambda-led))
+
+(defun lambda-agent-state ()
+  ;; The public enumeration helpers copy lists. Walk the compositor-owned live
+  ;; endpoints read-only here so even a burst of agent updates allocates nothing.
+  (let ((state :idle))
+    (dolist (endpoint generix.side2::*endpoints* state)
+      (let ((daemon (generix.side2:endpoint-daemon endpoint)))
+        (when (and daemon (generix.side2:side2-daemon-live-p daemon))
+          (dolist (agent (generix.side2:side2-daemon-agents daemon))
+            (case (generix.side2:side2-agent-state agent)
+              (:blocked (return-from lambda-agent-state :blocked))
+              (:working (setf state :working)))))))))
+
+(defun update-lambda-led (fp)
+  (let ((generation (generix.side2:side2-model-generation)))
+    (unless (= generation (lambda-generation fp))
+      (setf (lambda-generation fp) generation (lambda-model-state fp) (lambda-agent-state))))
+  (when (and (plusp (lambda-pulse-until fp))
+             (>= (get-internal-real-time) (lambda-pulse-until fp)))
+    (setf (lambda-pulse-until fp) 0))
+  (let ((state (if (and (eq :idle (lambda-model-state fp)) (plusp (lambda-pulse-until fp)))
+                   :eval (lambda-model-state fp))))
+    (unless (eq state (lambda-led-state fp))
+      (setf (lambda-led-state fp) state (front-panel-dirty-p fp) t))
+    state))
+
+(defun front-panel-pulse-lambda-led (fp &optional (kind :eval))
+  "Flash gold for 450 ms after an evaluation. Active agent signals take priority."
+  (when (eq kind :eval)
+    (setf (lambda-pulse-until fp)
+          (+ (get-internal-real-time) (ceiling (* 450 internal-time-units-per-second) 1000)))
+    (update-lambda-led fp)))
+
+(defmethod panel-needs-paint-p :before ((fp front-panel-state))
+  (let ((finish (generix.ui::chrome-finish)))
+    (unless (eq finish (panel-finish fp))
+      (setf (panel-finish fp) finish (top-cache fp) nil (front-panel-dirty-p fp) t)
+      (when (panel-session fp)
+        (let ((session (panel-session fp)))
+          (setf (generix.session::session-top-bar-dirty-p session) t)
+          (when (front-panel-open-drawer fp)
+            (setf (engine-subpanel-texture (generix.session:session-engine session))
+                  +hal-handle-null+))))))
+  (update-lambda-led fp))
+
 (defun front-panel-set-mouse-doc (fp obj-label left mid right &optional hovered-obj)
   (let ((ol (or obj-label "#<DESKTOP-SESSION>"))
         (lh (or left "Focus / Interact"))
@@ -247,6 +299,12 @@ Return cached strings to keep idle sampling allocation-free."
             (aref g i) (aref g (1+ i))))
     (setf (aref a (1- n)) (engine-last-arena-bytes engine)
           (aref g (1- n)) (engine-last-gc-bytes engine))))
+
+(defmethod (setf front-panel-open-drawer) :around (value (fp front-panel-state))
+  (let ((old (front-panel-open-drawer fp)))
+    (prog1 (call-next-method)
+      (unless (eq old value)
+        (generix.ui::play-sound (if value :open :close))))))
 
 (defun front-panel-toggle-drawer (fp drawer-name anchor-x)
   (setf (front-panel-open-drawer fp)
@@ -1255,7 +1313,7 @@ Redefinition replaces live trees and preserves the user's layout preferences."
            (open-p (eq (front-panel-open-drawer fp) dkey))
            (ax (+ screen-x x)))
       ;; Pop-up drawer trigger arrow (^)
-      (canvas-fill-bevel-rect canvas x y slot-w arr-h
+      (generix.ui::paint-bevel canvas x y slot-w arr-h
                               (if open-p (bevel-ramp-sel cr) (bevel-ramp-base cr))
                               (bevel-ramp-hi cr) (bevel-ramp-lo cr)
                               :bevel 1 :sunken-p open-p)
@@ -1269,22 +1327,31 @@ Redefinition replaces live trees and preserves the user's layout preferences."
       ;; Main launcher tile
       (let ((ty (+ y arr-h 2))
             (th-h (- main-h arr-h 12)))
-        (canvas-fill-bevel-rect canvas x ty slot-w th-h
+        (generix.ui::paint-bevel canvas x ty slot-w th-h
                                 (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
                                 :bevel 2)
-        ;; Recessed glyph well
-        (canvas-fill-bevel-rect canvas (+ x 16) (+ ty 5) 40 18
-                                (theme-well-base th) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                                :bevel 1 :sunken-p t)
-        (canvas-draw-text canvas glyph (+ x 25) (+ ty 7) (theme-syn-kw th) :font :mono-bold)
-        (canvas-draw-text canvas title (+ x (max 6 (truncate (- slot-w (measure-text title :font :ui-small)) 2)))
-                          (+ ty 27) (bevel-ramp-fg cr) :font :ui-small)
+        (let* ((tw (measure-text title :font :ui-small))
+               (beside (>= width (+ tw 34)))
+               (ix (if beside (+ x 4) (+ x (floor (- width 24) 2))))
+               (iy (if beside (+ ty (floor (- th-h 24) 2)) (+ ty 2))))
+          (unless (generix.ui::draw-icon canvas :workbench ix iy 24)
+            (canvas-draw-text canvas glyph (+ ix 6) (+ iy 3) (theme-syn-kw th) :font :mono-bold))
+          (canvas-draw-text canvas title (if beside (+ ix 28) (+ x (max 2 (floor (- width tw) 2))))
+                            (if beside (+ ty (floor (- th-h 12) 2)) (+ ty 27))
+                            (bevel-ramp-fg cr) :font :ui-small))
         (funcall *record-box* x ty slot-w th-h (find-command cmd-sym) 'desktop-command
              (format nil "[LAUNCH:~A]" title)
              (lambda (hh e)
                (declare (ignore hh e))
                (front-panel-close-drawers fp)
                (invoke-command cmd-sym nil)))))))
+
+(defun activity-jewel (name theme active)
+  (let* ((fn (generix.ui::chrome-function :generix.theme "THEME-JEWEL-COLOR"))
+         (color (if fn (funcall fn name theme)
+                    (case name (:dev #x52D17AFF) (:web #x64B5F6FF) (:kernel #xF25567FF)
+                          (:docs #xFFD180FF) (otherwise (theme-syn-kw theme))))))
+    (if active color (adjust-rgba-luma color -0.5))))
 
 (defun paint-activities-bay (canvas fp x width main-h th &optional (y 5))
   (let* ((engine (widget-engine fp)) (cur-act (engine-active-activity engine))
@@ -1301,13 +1368,13 @@ Redefinition replaces live trees and preserves the user's layout preferences."
            (acts (nthcdr (* 4 page) activities))
            (sw-w (truncate (- bay-w 14 (if (> pages 1) 22 0)) 2))
            (sw-h (truncate (- bay-h 12) 2)))
-      (canvas-fill-bevel-rect canvas x y bay-w bay-h
+      (generix.ui::paint-bevel canvas x y bay-w bay-h
                               (bevel-ramp-sel cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
                               :bevel 2 :sunken-p t)
       (setf (activity-page fp) page (last-active fp) cur-act)
       (when (> pages 1)
         (let ((px (+ x bay-w -24)))
-          (canvas-fill-bevel-rect canvas px (+ y 4) 19 (- bay-h 8)
+          (generix.ui::paint-bevel canvas px (+ y 4) 19 (- bay-h 8)
                                   (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr))
           (canvas-draw-text canvas ">" (+ px 5) (+ y -5 (truncate main-h 2)) (bevel-ramp-fg cr))
           (funcall *record-box* px (+ y 4) 19 (- bay-h 8) 'activity-pages 'presentation-object "Next activity page"
@@ -1325,12 +1392,14 @@ Redefinition replaces live trees and preserves the user's layout preferences."
                      (cnt (count act all-wins :key #'surface-entry-activity))
                      (lbl (format nil "~S(~D)" act cnt))
                      (r (if active-p ar cr)))
-                (canvas-fill-bevel-rect canvas sx sy sw-w sw-h
+                (generix.ui::paint-bevel canvas sx sy sw-w sw-h
                                         (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r)
                                         :bevel 2 :sunken-p active-p)
-                (with-canvas-clip (canvas (+ sx 2) sy (- sw-w 4) sw-h)
+                (canvas-fill-rect canvas (+ sx 4) (+ sy (floor (- sw-h 5) 2)) 5 5
+                                  (activity-jewel act th active-p))
+                (with-canvas-clip (canvas (+ sx 11) sy (- sw-w 13) sw-h)
                   (canvas-draw-text canvas lbl
-                                  (+ sx (max 4 (truncate (- sw-w (measure-text lbl :font :mono-small)) 2)))
+                                  (+ sx (max 11 (truncate (+ 8 sw-w (- (measure-text lbl :font :mono-small))) 2)))
                                   (+ sy (max 3 (truncate (- sw-h 12) 2)))
                                   (bevel-ramp-fg r) :font :mono-small))
                 (let ((target-act act))
@@ -1338,6 +1407,7 @@ Redefinition replaces live trees and preserves the user's layout preferences."
                        (lambda (hh e)
                          (declare (ignore hh e))
                          (front-panel-close-drawers fp)
+                         (generix.ui::play-sound :rocker)
                          (invoke-command 'switch-activity target-act)))))))))
 
 (defun paint-instrument-bay (inst canvas fp x iw main-h th &optional (y 5))
@@ -1392,7 +1462,7 @@ integrated Genera Mouse-Documentation Strip into CANVAS."
                                    :hi-rgba (bevel-ramp-hi cr) :lo-rgba (bevel-ramp-lo cr)))))
       ;; Outer dark outline + 2px raised Motif panel body
       (canvas-fill-rect canvas 0 0 w h #x161B20FF)
-      (canvas-fill-bevel-rect canvas 1 1 (- w 2) (- h 2)
+      (generix.ui::paint-bevel canvas 1 1 (- w 2) (- h 2)
                               (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
                               :bevel 2)
 
@@ -1501,20 +1571,29 @@ integrated Genera Mouse-Documentation Strip into CANVAS."
 (defun render-front-panel-subpanel (canvas fp screen-x screen-y &key editor-win)
   "Render the open CDE pop-up subpanel drawer into CANVAS and return its hit-boxes."
   (let* ((drawer (front-panel-open-drawer fp))
-         (w (canvas-width canvas))
-         (h (canvas-height canvas))
+         (jewel (not (eq :flat-motif (generix.ui::chrome-finish))))
+         (w (- (canvas-width canvas) (if jewel 6 0)))
+         (h (- (canvas-height canvas) (if jewel 5 0)))
          (th (active-theme))
          (cr (theme-chrome-ramp th))
          (ar (theme-active-ramp th))
          (items (%subpanel-items drawer editor-win))
          (boxes '())
          (y 26))
+    (when jewel
+      (canvas-clear canvas 0)
+      (let ((shadow (generix.ui::chrome-function :generix.canvas "CANVAS-FILL-DROP-SHADOW")))
+        (if shadow
+            (progn (funcall shadow canvas 0 0 w h :offset-x 4 :offset-y 4 :spread 2 :alpha 60)
+                   (funcall shadow canvas 0 0 w h :offset-x 2 :offset-y 2 :spread 1 :alpha 112))
+            (progn (canvas-fill-rect canvas 4 4 (+ w 2) (+ h 1) #x0000003C)
+                   (canvas-fill-rect canvas 2 2 (+ w 1) (+ h 1) #x00000070)))))
     (canvas-fill-rect canvas 0 0 w h #x161B20FF)
-    (canvas-fill-bevel-rect canvas 1 1 (- w 2) (- h 2)
+    (generix.ui::paint-bevel canvas 1 1 (- w 2) (- h 2)
                             (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
                             :bevel 2)
     ;; Subpanel header strip
-    (canvas-fill-bevel-rect canvas 4 4 (- w 8) 20
+    (generix.ui::paint-bevel canvas 4 4 (- w 8) 20
                             (bevel-ramp-base ar) (bevel-ramp-hi ar) (bevel-ramp-lo ar)
                             :bevel 1)
     (with-canvas-clip (canvas 8 4 (- w 16) 20)
@@ -1527,8 +1606,8 @@ integrated Genera Mouse-Documentation Strip into CANVAS."
     ;; Clickable Motif item buttons
     (dolist (spec items)
       (destructuring-bind (lbl fn) spec
-        (when (< (+ y 24) (- h 4))
-          (canvas-fill-bevel-rect canvas 6 y (- w 12) 22
+        (when (<= (+ y 22) (- h 2))
+          (generix.ui::paint-bevel canvas 6 y (- w 12) 22
                                   (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
                                   :bevel 2)
           (canvas-draw-text canvas lbl 13 (+ y 4) (bevel-ramp-fg cr) :font :ui)
