@@ -759,6 +759,10 @@ fresh. Returns NIL when generix/nyxt-bridge is not loaded or not connected."
   (:documentation "Widgets placed above the query row.")
   (:method ((app candidate-chooser)) nil))
 
+(defgeneric chooser-panel-class (app)
+  (:documentation "The class of the stack that holds the whole dialog.")
+  (:method ((app candidate-chooser)) 'ui-vstack))
+
 (defmethod (setf palette-results) :after (items (app command-palette-app))
   (refresh-candidate-rows app))
 (defmethod (setf launcher-results) :after (items (app run-launcher-app))
@@ -798,7 +802,7 @@ fresh. Returns NIL when generix/nyxt-bridge is not loaded or not connected."
          (view (make-instance 'candidate-viewport :weight 1 :children (list (chooser-rows app)))))
     (setf (chooser-view app) view)
     (ui-attach (ui-app-root app)
-      (make-instance 'ui-vstack :padding 8 :gap 5 :children
+      (make-instance (chooser-panel-class app) :padding 8 :gap 5 :children
         (append (chooser-header-nodes app)
                 (list (make-instance 'ui-hstack :padding 0 :children
                         (list (make-instance 'ui-label :text (chooser-prompt app))
@@ -1040,12 +1044,14 @@ not such a chord. TEXT itself is returned when the line does not change.
 
 (defmethod ui-render :after ((field meta-run-field) canvas theme root)
   ;; The dialog sends its keys to this field whichever widget has the focus, so
-  ;; the cursor is always drawn, two pixels wide.
+  ;; the cursor is always drawn, two pixels wide, and the field always carries
+  ;; the corner brackets of the focus reticle.
   (let ((x (ui-draw-x field root)) (y (ui-draw-y field root))
         (px (generix.ui::text-position-x field (generix.ui::text-cursor field))))
     (with-canvas-clip (canvas (+ x 4) y (max 0 (- (ui-w field) 6)) (ui-h field))
       (canvas-fill-rect canvas (+ x 4 (- px (generix.ui::text-pan field))) (+ y 3) 2 17
-                        (theme-well-fg theme)))))
+                        (theme-well-fg theme)))
+    (generix.jewel:jewel-reticle canvas x y (ui-w field) (ui-h field) (theme-warn-fg theme))))
 
 ;;; The dialog
 
@@ -1123,10 +1129,16 @@ The category lives in the query's prefix character, so this rewrites the query."
 (defmethod ui-render ((chip meta-run-chip) canvas theme root)
   (let* ((x (ui-draw-x chip root)) (y (ui-draw-y chip root))
          (category (chip-category chip))
-         (selected (eq category (meta-run-category (chip-app chip)))))
-    (generix.ui::paint-control canvas theme x y (ui-w chip) (ui-h chip) (ui-label-text chip)
-                               (or selected (eq chip (ui-hovered-node root)))
-                               :down (or selected (generix.ui::pressed-p chip)))
+         (selected (eq category (meta-run-category (chip-app chip))))
+         (ramp (if (or selected (eq chip (ui-hovered-node root)))
+                   (theme-active-ramp theme)
+                   (theme-chrome-ramp theme))))
+    ;; A machined key: lit while the pointer is on it, held down while it filters.
+    (generix.jewel:jewel-bevel canvas x y (ui-w chip) (ui-h chip) (bevel-ramp-base ramp)
+                               (bevel-ramp-hi ramp) (bevel-ramp-lo ramp) :bevel 1
+                               :sunken-p (or selected (generix.ui::pressed-p chip)))
+    (canvas-draw-text canvas (ui-label-text chip) (+ x 6) (+ y (max 1 (floor (- (ui-h chip) 15) 2)))
+                      (bevel-ramp-fg ramp) :font :ui)
     ;; The stripe repeats the colour of the category's candidate badge.
     (unless (eq category :all)
       (canvas-fill-rect canvas (+ x 4) (+ y (ui-h chip) -5) (max 0 (- (ui-w chip) 8)) 2
@@ -1141,12 +1153,43 @@ The category lives in the query's prefix character, so this rewrites the query."
                                    (chip-category chip)))
     (ui-focus (ui-app-root app) (chooser-field app))))
 
+(defclass meta-run-header (ui-hstack) ()
+  (:default-initargs :padding 3 :gap 3)
+  (:documentation "The bar of category chips: a raised machined strip under an accent line."))
+
+(defmethod ui-render ((header meta-run-header) canvas theme root)
+  (let ((ramp (theme-chrome-ramp theme)))
+    (generix.jewel:jewel-bevel canvas (ui-draw-x header root) (ui-draw-y header root)
+                               (ui-w header) (ui-h header) (bevel-ramp-base ramp)
+                               (bevel-ramp-hi ramp) (bevel-ramp-lo ramp) :bevel 1
+                               :accent-top-rgba (bevel-ramp-base (theme-active-ramp theme))))
+  (call-next-method))
+
+(defclass meta-run-panel (ui-vstack) ()
+  (:documentation "The body of the Meta-Run dialog: a machined slab on which the
+header bar casts its shadow."))
+
+(defmethod ui-render ((panel meta-run-panel) canvas theme root)
+  (let ((ramp (theme-chrome-ramp theme))
+        (header (find-if (lambda (node) (typep node 'meta-run-header)) (ui-children panel))))
+    (generix.jewel:jewel-bevel canvas (ui-draw-x panel root) (ui-draw-y panel root)
+                               (ui-w panel) (ui-h panel) (bevel-ramp-base ramp)
+                               (bevel-ramp-hi ramp) (bevel-ramp-lo ramp) :bevel 2)
+    ;; The slab is painted afresh above, so the shadow never darkens twice.
+    (when header
+      (generix.jewel:jewel-shadow canvas (ui-draw-x header root) (ui-draw-y header root)
+                                  (ui-w header) (ui-h header)
+                                  :offset-x 2 :offset-y 3 :spread 2 :alpha 96)))
+  (call-next-method))
+
+(defmethod chooser-panel-class ((app meta-run-app)) 'meta-run-panel)
+
 (defmethod chooser-header-nodes ((app meta-run-app))
   (let ((chips (loop for (category label) in *meta-run-categories*
                      collect (make-instance 'meta-run-chip :app app :category category
                                                            :label label :action #'%chip-activated))))
     (setf (%meta-run-chips app) chips)
-    (list (make-instance 'ui-hstack :padding 0 :gap 3 :children chips))))
+    (list (make-instance 'meta-run-header :children chips))))
 
 (defun meta-run-refresh-candidates (app engine &key editor-app (query ""))
   "Collect Meta-Run's candidates from every source and show the matches for QUERY.

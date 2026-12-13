@@ -1,19 +1,193 @@
-;;;; Desktop Context Menu: the cascading Motif popup opened by right-clicking the
+;;;; Desktop Context Menu: the cascading popup opened by right-clicking the
 ;;;; Desktop Backdrop (see docs/UI_GLOSSARY.md).
 ;;;;
 ;;;; This file holds the menu tree and a popup model with no session knowledge:
 ;;;; the host passes pointer and key events in output coordinates and paints the
 ;;;; result with DESKTOP-MENU-RENDER. A closed menu allocates nothing.
+;;;;
+;;;; It opens with the Jewel Hybrid chrome services, which the menu, Meta-Run,
+;;;; the editor and the Super-Workbench share.
+
+;;; ---------------------------------------------------------------------------
+;;; 0. Jewel Hybrid chrome services
+;;; ---------------------------------------------------------------------------
+
+;;; Machined bevels, drop shadows, icons, interface sounds and the Front Panel's
+;;; lambda light come from files that may not be loaded: the canvas and theme of
+;;; a build without them, or a headless test. Each service is looked up by name
+;;; when it is used. A missing drawing service falls back to a plain rendering
+;;; with the same geometry; a missing icon, sound or light does nothing, and
+;;; allocates nothing.
+;;;
+;;; They are defined here because this is the first file in the load order that
+;;; draws with them.
+
+(defpackage #:generix.jewel
+  (:use #:cl #:generix.canvas)
+  (:export
+   #:jewel-function
+   #:jewel-flat-p
+   #:jewel-bevel
+   #:jewel-shadow
+   #:jewel-reticle
+   #:jewel-icon
+   #:jewel-icons-available-p
+   #:jewel-icon-known-p
+   #:*jewel-icon-ids*
+   #:jewel-sound
+   #:jewel-pulse-lambda))
+
+(in-package #:generix.jewel)
+
+(defvar generix.session:*active-session*)
+
+(defun jewel-function (package name)
+  "The function named NAME in PACKAGE, both strings, or NIL when it is not there."
+  (let* ((found (find-package package))
+         (symbol (and found (find-symbol name found))))
+    (and symbol (fboundp symbol) (symbol-function symbol))))
+
+(defun jewel-flat-p ()
+  "True when the setting :UI-CHROME-FINISH asks for plain Motif chrome."
+  (let ((finish (jewel-function "GENERIX.THEME" "THEME-CHROME-FINISH")))
+    (and finish (eq :flat-motif (funcall finish)))))
+
+(defconstant +hairline+ #x080a0eff "The dark rule around a machined control.")
+
+(defun lighten (rgba percent)
+  (flet ((channel (shift) (min 255 (round (* (ldb (byte 8 shift) rgba) (+ 100 percent)) 100))))
+    (logior (ash (channel 24) 24) (ash (channel 16) 16) (ash (channel 8) 8) (ldb (byte 8 0) rgba))))
+
+(defun jewel-bevel (canvas x y w h base hi lo
+                    &key (bevel 2) sunken-p (hairline-p t) (sheen-p t) accent-top-rgba)
+  "Fill a machined control: a dark hairline, a bevel of BEVEL pixels inside it, a
+face with a soft sheen, and a two pixel stripe of ACCENT-TOP-RGBA along the top
+of the face when one is given. The control keeps inside X, Y, W, H."
+  (let ((machined (and (not (jewel-flat-p))
+                       (jewel-function "GENERIX.CANVAS" "CANVAS-FILL-MACHINED-BEVEL"))))
+    (cond
+      (machined
+       (funcall machined canvas x y w h base hi lo :bevel bevel :sunken-p sunken-p
+                :hairline-p hairline-p :sheen-p sheen-p :accent-top-rgba accent-top-rgba))
+      ((and (plusp w) (plusp h))
+       (let ((flat (jewel-flat-p)))
+         (when (and hairline-p (not flat))
+           (canvas-stroke-rect canvas x y w h 1 +hairline+)
+           (incf x) (incf y) (decf w 2) (decf h 2))
+         (let ((b (max 0 (min bevel (floor w 2) (floor h 2)))))
+           (canvas-fill-bevel-rect canvas x y w h base hi lo :bevel b :sunken-p sunken-p)
+           (incf x b) (incf y b) (decf w (* 2 b)) (decf h (* 2 b))
+           (when (and (plusp w) (plusp h))
+             (when (and sheen-p (not flat))
+               ;; One lighter band stands in for the graded sheen.
+               (canvas-fill-rect canvas x (if sunken-p (+ y (- h (floor h 3))) y) w (floor h 3)
+                                 (lighten base 5)))
+             (when accent-top-rgba
+               (canvas-fill-rect canvas x y w (min 2 h) accent-top-rgba)))))))))
+
+(defun shade-pixels (canvas x y w h offset-x offset-y spread alpha)
+  "Darken what lies around the rectangle X, Y, W, H: ALPHA where the rectangle
+moved by the offsets covers, a third of it in a skirt of SPREAD pixels beyond."
+  (declare (type fixnum x y w h offset-x offset-y spread) (type (unsigned-byte 8) alpha))
+  (let* ((sx (+ x offset-x)) (sy (+ y offset-y)) (ex (+ sx w)) (ey (+ sy h))
+         (sap (canvas-sap canvas)) (stride (canvas-width canvas))
+         (skirt (round alpha 3)))
+    (declare (type fixnum sx sy ex ey stride skirt))
+    (multiple-value-bind (left top right bottom) (generix.canvas::%clip-bounds canvas)
+      (declare (type fixnum left top right bottom))
+      (loop for py fixnum from (max top (- sy spread)) below (min bottom (+ ey spread)) do
+        (loop for px fixnum from (max left (- sx spread)) below (min right (+ ex spread))
+              unless (and (<= x px) (< px (+ x w)) (<= y py) (< py (+ y h)))
+                do (let* ((index (* 4 (+ (* py stride) px)))
+                          (pixel (sb-sys:sap-ref-32 sap index))
+                          (shade (if (and (<= sx px) (< px ex) (<= sy py) (< py ey)) alpha skirt))
+                          (keep (- 255 shade)))
+                     (declare (type fixnum index shade keep) (type (unsigned-byte 32) pixel))
+                     ;; Black over a premultiplied pixel: every channel is scaled down,
+                     ;; and the shade is added to the alpha.
+                     (flet ((scaled (shift) (truncate (+ (* (ldb (byte 8 shift) pixel) keep) 127) 255)))
+                       (setf (sb-sys:sap-ref-32 sap index)
+                             (logior (ash (+ shade (scaled 24)) 24) (ash (scaled 16) 16)
+                                     (ash (scaled 8) 8) (scaled 0))))))))))
+
+(defun jewel-shadow (canvas x y w h &key (offset-x 3) (offset-y 4) (spread 4) (alpha 110))
+  "Cast the two layer drop shadow of the rectangle X, Y, W, H on what is already
+painted around it. Paint the shadow first and the control over it."
+  (unless (jewel-flat-p)
+    (let ((shadow (jewel-function "GENERIX.CANVAS" "CANVAS-FILL-DROP-SHADOW")))
+      (cond (shadow (funcall shadow canvas x y w h :offset-x offset-x :offset-y offset-y
+                             :spread spread :alpha alpha))
+            ((and (plusp w) (plusp h) (plusp alpha))
+             (shade-pixels canvas x y w h offset-x offset-y (max 0 spread) alpha))))))
+
+(defun jewel-reticle (canvas x y w h rgba &key (arm 6) (thickness 2))
+  "Mark the four corners of the rectangle with brackets: the focus reticle."
+  (unless (jewel-flat-p)
+    (let ((reticle (jewel-function "GENERIX.CANVAS" "CANVAS-DRAW-CORNER-RETICLE")))
+      (cond (reticle (funcall reticle canvas x y w h rgba :arm arm :thickness thickness))
+            ((and (plusp w) (plusp h) (plusp arm) (plusp thickness))
+             (let ((aw (min arm w)) (ah (min arm h)) (tw (min thickness w)) (th (min thickness h)))
+               (dotimes (bottom 2)
+                 (dotimes (right 2)
+                   (canvas-fill-rect canvas (if (zerop right) x (+ x (- w aw)))
+                                     (if (zerop bottom) y (+ y (- h th))) aw th rgba)
+                   (canvas-fill-rect canvas (if (zerop right) x (+ x (- w tw)))
+                                     (if (zerop bottom) y (+ y (- h ah))) tw ah rgba)))))))))
+
+(defvar *jewel-icon-ids* '(:lambda :sun :workbench :files :side2 :fleet :displays :notes :settings :lock)
+  "The names of the bundled icons. Push the name of an icon you add.")
+
+(defun jewel-icon-known-p (id)
+  "True when ID names a bundled icon."
+  (and (member id *jewel-icon-ids*) t))
+
+(defun jewel-icons-available-p ()
+  "True when icons can be drawn in this image."
+  (and (jewel-function "GENERIX.ICONS" "CANVAS-DRAW-ICON") t))
+
+(defun jewel-icon (canvas id x y &key (size 16) (alpha 255))
+  "Draw the icon named ID with its corner at X, Y. Returns true when icons can be
+drawn and ID is not NIL, so a caller knows whether to leave room for it."
+  (let ((draw (and id (jewel-function "GENERIX.ICONS" "CANVAS-DRAW-ICON"))))
+    (when draw
+      (funcall draw canvas id x y :size size :alpha alpha)
+      t)))
+
+(defun jewel-sound (kind)
+  "Play the interface sound KIND, such as :OPEN, :CLICK or :EVAL. Returns true
+when it was played. A sound that fails never disturbs what it accompanies."
+  (let ((play (jewel-function "GENERIX.SOUND" "PLAY-UI-SOUND")))
+    (when play
+      (handler-case (progn (funcall play kind) t)
+        (error () nil)))))
+
+(defun jewel-pulse-lambda (&optional (kind :eval))
+  "Pulse the lambda light of the active session's Front Panel. Returns true when
+there was a panel to pulse."
+  (let* ((pulse (jewel-function "GENERIX.FRONT-PANEL" "FRONT-PANEL-PULSE-LAMBDA-LED"))
+         (session (and pulse (boundp 'generix.session:*active-session*)
+                       generix.session:*active-session*))
+         (panel (and session (fboundp 'generix.session:session-front-panel)
+                     (funcall 'generix.session:session-front-panel session))))
+    (when panel
+      (handler-case (progn (funcall pulse panel kind) t)
+        (error () nil)))))
+
+;;; ---------------------------------------------------------------------------
+;;; The Desktop Context Menu
+;;; ---------------------------------------------------------------------------
 
 (defpackage #:generix.desktop-menu
-  (:use #:cl #:generix.protocol #:generix.canvas #:generix.theme)
+  (:use #:cl #:generix.protocol #:generix.canvas #:generix.theme #:generix.jewel)
   (:export
    ;; The live menu tree
    #:*desktop-menu*
+   #:*desktop-menu-stock-icons*
    #:desktop-menu-item
    #:make-desktop-menu-item
    #:desktop-menu-item-id
    #:desktop-menu-item-label
+   #:desktop-menu-item-icon
    #:desktop-menu-item-shortcut
    #:desktop-menu-item-kind
    #:desktop-menu-item-command
@@ -56,6 +230,8 @@
 (defclass desktop-menu-item ()
   ((id :initarg :id :initform nil :reader desktop-menu-item-id)
    (label :initarg :label :initform "" :accessor desktop-menu-item-label)
+   (icon :initarg :icon :initform nil :accessor desktop-menu-item-icon
+         :documentation "The name of a 16 pixel icon drawn before the label, or NIL.")
    (shortcut :initarg :shortcut :initform nil :accessor desktop-menu-item-shortcut
              :documentation "Key chord shown beside the label, or NIL.")
    (kind :initarg :kind :initform :action :accessor desktop-menu-item-kind
@@ -78,10 +254,31 @@ names, or a list of those of which the first registered one is used.")
   (print-unreadable-object (item stream :type t)
     (format stream "~S ~S" (desktop-menu-item-id item) (desktop-menu-item-label item))))
 
-(defun make-desktop-menu-item (&rest initargs &key children kind &allow-other-keys)
-  "Make an item. An item with :CHILDREN is a submenu unless :KIND says otherwise."
+(defvar *desktop-menu-stock-icons*
+  '((:workbench . :workbench) (:file-browser . :files) (:side2 . :side2)
+    (:display-arranger . :displays) (:displays . :displays) (:settings . :settings)
+    (:lock . :lock))
+  "Item names and the icons they carry when they are made without :ICON.")
+
+(defun stock-icon (id)
+  (cdr (assoc id *desktop-menu-stock-icons* :test #'equal)))
+
+(defun make-desktop-menu-item (&rest initargs &key id children kind (icon nil icon-p)
+                               &allow-other-keys)
+  "Make an item. An item with :CHILDREN is a submenu unless :KIND says otherwise.
+An item made without :ICON takes the icon *DESKTOP-MENU-STOCK-ICONS* gives its
+name; pass :ICON NIL for none."
+  (declare (ignore icon))
   (apply #'make-instance 'desktop-menu-item
-         :kind (or kind (if children :submenu :action)) initargs))
+         :kind (or kind (if children :submenu :action))
+         (if icon-p initargs (list* :icon (stock-icon id) initargs))))
+
+(defmethod update-instance-for-redefined-class :after
+    ((item desktop-menu-item) added discarded plist &key)
+  (declare (ignore discarded plist))
+  ;; A menu built before a live reload gained its icon slot just now.
+  (when (member 'icon added)
+    (setf (desktop-menu-item-icon item) (stock-icon (desktop-menu-item-id item)))))
 
 (defvar *desktop-menu* nil
   "The Desktop Context Menu: a list of DESKTOP-MENU-ITEMs. Edit it at any time with
@@ -186,9 +383,10 @@ See ENSURE-DESKTOP-MENU-ITEM for OPTIONS."
   "Run ITEM: call its action with ENGINE, or invoke its command with its argument.
 Returns true when there was something to run."
   (let ((action (desktop-menu-item-action item)))
-    (cond (action (funcall action engine) t)
+    (cond (action (jewel-sound :click) (funcall action engine) t)
           (t (let ((command (resolve-command (desktop-menu-item-command item))))
                (when command
+                 (jewel-sound :click)
                  (invoke-command command (desktop-menu-item-argument item))
                  t))))))
 
@@ -277,11 +475,21 @@ Returns true when there was something to run."
 (defconstant +row-height+ 24)
 (defconstant +separator-height+ 8)
 (defconstant +padding+ 3 "Pixels between a panel's edge and its rows.")
-(defconstant +label-inset+ 22 "Room for the check mark before a label.")
+(defconstant +label-inset+ 22 "Room for the check mark or the icon before a label.")
 (defconstant +shortcut-gap+ 24)
 (defconstant +arrow-gutter+ 18)
 (defconstant +minimum-width+ 150)
 (defconstant +overlap+ 3 "How far a submenu panel overlaps the panel that opened it.")
+;; A panel's drop shadow falls to its right and below it. The room it takes is
+;; part of the panel's rectangle and of the menu's bounds, so that the host's
+;; canvas holds it, but not of the panel's face: a press on a shadow is a press
+;; off the menu.
+(defconstant +shadow-offset-x+ 3)
+(defconstant +shadow-offset-y+ 4)
+(defconstant +shadow-spread+ 4)
+(defconstant +shadow-right+ (+ +shadow-offset-x+ +shadow-spread+))
+(defconstant +shadow-bottom+ (+ +shadow-offset-y+ +shadow-spread+))
+(defconstant +icon-size+ 16)
 
 (defconstant +flag-enabled+ 1)
 (defconstant +flag-checked+ 2)
@@ -292,6 +500,7 @@ Returns true when there was something to run."
   (items #() :type simple-vector)
   (flags #() :type simple-vector)
   (tops #() :type simple-vector)        ; row offsets below the panel's top edge
+  ;; The face of the panel. Its shadow lies outside this rectangle.
   (x 0 :type fixnum) (y 0 :type fixnum) (w 0 :type fixnum) (h 0 :type fixnum)
   (selected -1 :type fixnum)
   (shortcut-x 0 :type fixnum))
@@ -368,7 +577,7 @@ Returns true when there was something to run."
 
 (defun place-root (state panel x y)
   "Put the panel's corner at the pointer, on the far side of it near an edge."
-  (let ((w (panel-w panel)) (h (panel-h panel)))
+  (let ((w (+ (panel-w panel) +shadow-right+)) (h (+ (panel-h panel) +shadow-bottom+)))
     (setf (panel-x panel) (clamp (if (> (+ x w) (state-right state)) (- x w) x)
                                  (state-left state) (max (state-left state) (- (state-right state) w)))
           (panel-y panel) (clamp (if (> (+ y h) (state-bottom state)) (- y h) y)
@@ -376,14 +585,14 @@ Returns true when there was something to run."
 
 (defun place-submenu (state panel parent row)
   "Cascade to the right of the parent's row, or to its left and upwards near an edge."
-  (let* ((w (panel-w panel)) (h (panel-h panel))
+  (let* ((w (+ (panel-w panel) +shadow-right+)) (h (+ (panel-h panel) +shadow-bottom+))
          (row-y (+ (panel-y parent) (aref (panel-tops parent) row)))
          (x (- (+ (panel-x parent) (panel-w parent)) +overlap+))
          (y (- row-y +padding+)))
     (when (> (+ x w) (state-right state))
-      (setf x (+ (- (panel-x parent) w) +overlap+)))
+      (setf x (+ (- (panel-x parent) (panel-w panel)) +overlap+)))
     (when (> (+ y h) (state-bottom state))
-      (setf y (- (+ row-y +row-height+ +padding+) h)))
+      (setf y (- (+ row-y +row-height+ +padding+) (panel-h panel))))
     (setf (panel-x panel) (clamp x (state-left state) (max (state-left state) (- (state-right state) w)))
           (panel-y panel) (clamp y (state-top state) (max (state-top state) (- (state-bottom state) h))))))
 
@@ -408,24 +617,27 @@ the Workspaces submenu and is passed to item actions. Returns STATE."
     (place-root state panel (floor x) (floor y))
     (setf (state-panels state) (list panel) (state-open state) t
           (desktop-menu-dirty-p state) t))
+  (jewel-sound :open)
   state)
 
 (defun desktop-menu-bounds (state)
-  "The rectangle around every open panel as X, Y, width and height, or NIL when closed."
+  "The rectangle around every open panel and its shadow as X, Y, width and
+height, or NIL when closed."
   (when (state-open state)
     (let ((x0 most-positive-fixnum) (y0 most-positive-fixnum) (x1 0) (y1 0))
       (declare (type fixnum x0 y0 x1 y1))
       (dolist (panel (state-panels state))
         (setf x0 (min x0 (panel-x panel)) y0 (min y0 (panel-y panel))
-              x1 (max x1 (+ (panel-x panel) (panel-w panel)))
-              y1 (max y1 (+ (panel-y panel) (panel-h panel)))))
+              x1 (max x1 (+ (panel-x panel) (panel-w panel) +shadow-right+))
+              y1 (max y1 (+ (panel-y panel) (panel-h panel) +shadow-bottom+))))
       (values x0 y0 (- x1 x0) (- y1 y0)))))
 
 (defun desktop-menu-panel-rect (state depth)
-  "The rectangle of the open panel at DEPTH (0 is the root), or NIL."
+  "The rectangle of the open panel at DEPTH (0 is the root) with its shadow, or NIL."
   (let ((panel (nth depth (state-panels state))))
     (when panel
-      (values (panel-x panel) (panel-y panel) (panel-w panel) (panel-h panel)))))
+      (values (panel-x panel) (panel-y panel)
+              (+ (panel-w panel) +shadow-right+) (+ (panel-h panel) +shadow-bottom+)))))
 
 (defun desktop-menu-item-rect (state id)
   "The rectangle of the visible row whose item is named ID, and the depth of its panel."
@@ -452,7 +664,7 @@ the Workspaces submenu and is passed to item actions. Returns STATE."
   (and (selectable-p panel index) (logtest (aref (panel-flags panel) index) +flag-submenu+)))
 
 (defun panel-at (state x y)
-  "The deepest panel under the point and its depth."
+  "The deepest panel whose face is under the point, and its depth."
   (declare (type fixnum x y))
   (let ((found nil) (found-depth -1) (depth 0))
     (declare (type fixnum found-depth depth))
@@ -605,11 +817,13 @@ or NIL when the menu is closed or the key is a Control, Alt or Super chord."
 
 (defun render-panel (canvas theme panel x y)
   (let* ((chrome (theme-chrome-ramp theme)) (active (theme-active-ramp theme))
-         (w (panel-w panel)) (inner (- w (* 2 +padding+)))
+         (w (panel-w panel)) (h (panel-h panel)) (inner (- w (* 2 +padding+)))
          (items (panel-items panel)) (flags (panel-flags panel)) (tops (panel-tops panel)))
-    ;; A dark outline around a raised slab gives the chiselled Motif edge.
-    (canvas-fill-bevel-rect canvas x y w (panel-h panel) (bevel-ramp-base chrome)
-                            (bevel-ramp-hi chrome) (bevel-ramp-lo chrome) :bevel 2)
+    ;; The shadow goes down first, over the backdrop or the panel that opened this one.
+    (jewel-shadow canvas x y w h :offset-x +shadow-offset-x+ :offset-y +shadow-offset-y+
+                                 :spread +shadow-spread+)
+    (jewel-bevel canvas x y w h (bevel-ramp-base chrome) (bevel-ramp-hi chrome)
+                 (bevel-ramp-lo chrome) :bevel 2)
     (dotimes (i (length items))
       (let* ((item (aref items i)) (flag (aref flags i))
              (row-x (+ x +padding+)) (row-y (+ y (aref tops i))))
@@ -624,15 +838,22 @@ or NIL when the menu is closed or the key is a Control, Alt or Super chord."
                             (enabled (bevel-ramp-fg chrome))
                             (t (bevel-ramp-lo chrome)))))
              (when armed
-               (canvas-fill-bevel-rect canvas row-x row-y inner +row-height+ (bevel-ramp-base active)
-                                       (bevel-ramp-hi active) (bevel-ramp-lo active) :bevel 1))
-             (when (logtest flag +flag-checked+)
-               ;; The Motif toggle indicator: a small sunken well holding a filled square.
-               (let ((ramp (if armed active chrome)))
-                 (canvas-fill-bevel-rect canvas (+ row-x 6) (+ row-y 7) 10 10 (bevel-ramp-sel ramp)
-                                         (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
-                                         :bevel 1 :sunken-p t)
-                 (canvas-fill-rect canvas (+ row-x 9) (+ row-y 10) 4 4 fg)))
+               ;; The hover bar: a machined key in the active colours.
+               (jewel-bevel canvas row-x row-y inner +row-height+ (bevel-ramp-base active)
+                            (bevel-ramp-hi active) (bevel-ramp-lo active) :bevel 1))
+             (cond
+               ((logtest flag +flag-checked+)
+                ;; The Motif toggle indicator: a small sunken well holding a filled square.
+                (let ((ramp (if armed active chrome)))
+                  (canvas-fill-bevel-rect canvas (+ row-x 6) (+ row-y 7) 10 10 (bevel-ramp-sel ramp)
+                                          (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
+                                          :bevel 1 :sunken-p t)
+                  (canvas-fill-rect canvas (+ row-x 9) (+ row-y 10) 4 4 fg)))
+               ;; The icon takes the toggle's place: no stock item has both.
+               ((desktop-menu-item-icon item)
+                (jewel-icon canvas (desktop-menu-item-icon item) (+ row-x 3)
+                            (+ row-y (floor (- +row-height+ +icon-size+) 2))
+                            :size +icon-size+ :alpha (if enabled 255 110))))
              (canvas-draw-text canvas (desktop-menu-item-label item) (+ row-x +label-inset+)
                                (+ row-y 4) fg :font :ui)
              (when (desktop-menu-item-shortcut item)
@@ -647,7 +868,8 @@ or NIL when the menu is closed or the key is a Control, Alt or Super chord."
   "Paint every open panel on CANVAS and mark the menu clean. The canvas shows the
 rectangle of DESKTOP-MENU-BOUNDS; pass ORIGIN-X and ORIGIN-Y to paint on a canvas
 whose corner is elsewhere, such as one that covers the output. With CLEAR, the
-canvas is first made transparent, since the panels do not fill their bounds.
+canvas is first made transparent, since the panels do not fill their bounds and
+their shadows are translucent.
 Returns true when something was painted, and NIL without allocating when closed."
   (when (state-open state)
     (multiple-value-bind (x y) (desktop-menu-bounds state)

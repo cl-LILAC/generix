@@ -18,7 +18,10 @@
             editor-core editor-handle-key editor-chords-p editor-host-action editor-ex-command
             editor-selection-range editor-copy editor-cut editor-paste
             editor-pointer-press editor-pointer-drag editor-pointer-release editor-dragging-p
-            editor-mode-label editor-minibuffer-prompt editor-wrap-cols)))
+            editor-mode-label editor-minibuffer-prompt editor-wrap-cols
+            editor-trigger-eval-spark editor-spark-active-p editor-spark-alpha
+            editor-spark-line-p editor-spark-tint editor-spark-tick editor-eval-feedback
+            *editor-spark-now-fn* *editor-spark-rgba* *editor-spark-peak*)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 1. Editor Buffer (CLOS class: Adjustable Line Vector + Undo + Sandbox Mode)
@@ -48,8 +51,96 @@
    (visual-anchor-line :initform 0                                  :accessor %buffer-visual-anchor-line)
    (visual-anchor-col  :initform 0                                  :accessor %buffer-visual-anchor-col)
    (package-name       :initarg :package-name :initform "CL-USER"   :accessor buffer-package-name)
-   (sandbox-mode :initarg :sandbox-mode :initform :bare       :accessor buffer-sandbox-mode))
+   (sandbox-mode :initarg :sandbox-mode :initform :bare       :accessor buffer-sandbox-mode)
+   ;; The eval spark: the lines it lights, when it ends and how long it lasts.
+   ;; SPARK-UNTIL-MS is 0 when there is none.
+   (spark-start-line   :initform 0 :accessor %buffer-spark-start-line)
+   (spark-end-line     :initform 0 :accessor %buffer-spark-end-line)
+   (spark-until-ms     :initform 0 :accessor %buffer-spark-until-ms)
+   (spark-duration-ms  :initform 1 :accessor %buffer-spark-duration-ms))
   (:documentation "Editable text buffer backed by an adjustable line vector with per-buffer sandbox mode."))
+
+;;; ---------------------------------------------------------------------------
+;;; 1b. The eval spark
+;;; ---------------------------------------------------------------------------
+
+;;; Evaluating a form lights its lines with a warm glow that fades away, the way
+;;; SLIME flashes the region it sends. The spark is four numbers on the buffer.
+;;; A view reads its strength when it paints and tints the rows it covers; a host
+;;; asks EDITOR-SPARK-TICK on each step whether to paint again. A buffer with no
+;;; spark costs one comparison and allocates nothing.
+
+(defconstant +spark-ticks-per-ms+ (max 1 (floor internal-time-units-per-second 1000)))
+
+(defun spark-clock-ms ()
+  (values (truncate (get-internal-real-time) +spark-ticks-per-ms+)))
+
+(defvar *editor-spark-now-fn* 'spark-clock-ms
+  "A function of no arguments that returns the time in whole milliseconds.")
+
+(defparameter *editor-spark-rgba* #xFFC24AFF "The warm gold of the eval spark.")
+(defparameter *editor-spark-peak* 120
+  "How strongly a new spark tints its lines: 0 leaves them alone, 255 paints them gold.")
+
+(defun editor-trigger-eval-spark (buf start-line &optional (end-line start-line) (duration-ms 220))
+  "Light the lines START-LINE to END-LINE of BUF, zero-based and inclusive, with
+a glow that fades over DURATION-MS, and play the eval sound. Returns BUF."
+  (let* ((last (max 0 (1- (length (buffer-lines buf)))))
+         (start (max 0 (min start-line end-line last)))
+         (end (max start (min (max start-line end-line) last)))
+         (duration (max 1 (floor duration-ms))))
+    (setf (%buffer-spark-start-line buf) start
+          (%buffer-spark-end-line buf) end
+          (%buffer-spark-duration-ms buf) duration
+          (%buffer-spark-until-ms buf) (+ (funcall *editor-spark-now-fn*) duration))
+    (generix.jewel:jewel-sound :eval)
+    buf))
+
+(defun editor-spark-active-p (buf)
+  "True while BUF's eval spark is still glowing."
+  (let ((until (%buffer-spark-until-ms buf)))
+    (and (plusp until) (< (funcall *editor-spark-now-fn*) until))))
+
+(defun editor-spark-alpha (buf)
+  "The strength of BUF's eval spark now, from *EDITOR-SPARK-PEAK* down to 0. It
+falls with the square of the time left, so the glow ends without a visible step."
+  (let ((until (%buffer-spark-until-ms buf)))
+    (if (plusp until)
+        (let ((left (- until (funcall *editor-spark-now-fn*)))
+              (duration (%buffer-spark-duration-ms buf)))
+          (if (plusp left)
+              (let ((left (min left duration)))
+                (values (floor (* *editor-spark-peak* left left) (* duration duration))))
+              0))
+        0)))
+
+(defun editor-spark-line-p (buf line)
+  "True when the zero-based LINE is one that BUF's eval spark lights."
+  (<= (%buffer-spark-start-line buf) line (%buffer-spark-end-line buf)))
+
+(defun editor-spark-tint (base-rgba alpha)
+  "BASE-RGBA with the spark's gold laid over it at the strength ALPHA of 255."
+  (let ((gold *editor-spark-rgba*))
+    (flet ((mix (shift)
+             (let ((base (ldb (byte 8 shift) base-rgba)))
+               (+ base (round (* (- (ldb (byte 8 shift) gold) base) alpha) 255)))))
+      (logior (ash (mix 24) 24) (ash (mix 16) 16) (ash (mix 8) 8) (ldb (byte 8 0) base-rgba)))))
+
+(defun editor-spark-tick (buf)
+  "Ask once per step whether BUF must be painted again for its eval spark: true
+on every step while it glows and once more when it has ended, to wipe it."
+  (let ((until (%buffer-spark-until-ms buf)))
+    (when (plusp until)
+      (when (>= (funcall *editor-spark-now-fn*) until)
+        (setf (%buffer-spark-until-ms buf) 0))
+      t)))
+
+(defun editor-eval-feedback (buf start-line &optional (end-line start-line))
+  "What the desktop does when lines of BUF are evaluated: the eval spark with
+its sound, and a pulse of the Front Panel's lambda light."
+  (editor-trigger-eval-spark buf start-line end-line)
+  (generix.jewel:jewel-pulse-lambda :eval)
+  buf)
 
 (defun %string->lines-vector (text)
   (let ((vec (make-array 16 :adjustable t :fill-pointer 0)))
@@ -1016,6 +1107,8 @@ switching). Return true when handled.")
    (pending-job-id       :initform nil :accessor %editor-pending-job-id)
    (pending-form         :initform nil :accessor editor-pending-form)
    (pending-package      :initform nil :accessor %editor-pending-package)
+   ;; The buffer and lines of the pending form, as (BUFFER START END).
+   (pending-range        :initform nil :accessor %editor-pending-range)
    (last-eval-result     :initform nil :accessor editor-last-eval-result)
    (last-promoted-object :initform nil :accessor editor-last-promoted-object))
   (:default-initargs
@@ -1264,13 +1357,20 @@ objects, interning symbols or executing reader evaluation on the UI thread."
                       (worker-eval-result-value-str res))))
     res))
 
-(defun editor-poll-sandbox (app)
-  "Non-blocking poll of APP's active Layer 2 sandbox worker. Returns result if completed."
+(defun %poll-sandbox-result (app)
   (let ((wk (editor-sandbox-worker app)))
     (when wk
       (let ((res (worker-poll-result wk)))
         (when res
           (%apply-sandbox-result app res))))))
+
+(defun editor-poll-sandbox (app)
+  "Non-blocking poll of APP's active Layer 2 sandbox worker. Returns the result
+when one completed. Otherwise returns T while the current buffer's eval spark
+wants another frame. Either way the host paints the window again."
+  (or (%poll-sandbox-result app)
+      (let ((buf (editor-current-buffer app)))
+        (and buf (editor-spark-tick buf)))))
 
 (defun %submit-sandbox (app source sync)
   ;; Both entry points use the ID returned by the actual submission. A busy
@@ -1296,7 +1396,7 @@ objects, interning symbols or executing reader evaluation on the UI thread."
             (editor-status-message app) (format nil "Evaluating in Layer 2 (~S) sandbox..." mode))
       (if sync
           (loop with deadline = (+ (get-internal-real-time) (* 5 internal-time-units-per-second))
-                for result = (editor-poll-sandbox app)
+                for result = (%poll-sandbox-result app)
                 when result return result
                 when (>= (get-internal-real-time) deadline)
                   do (kill-worker wk)
@@ -1306,15 +1406,26 @@ objects, interning symbols or executing reader evaluation on the UI thread."
                 do (sleep 0.005))
           :submitted))))
 
+(defun %submit-lines (app buf source start end sync)
+  "Submit SOURCE, the lines START to END of BUF, and light those lines once the
+worker has taken it."
+  (let ((submitted (%submit-sandbox app source sync)))
+    (when submitted
+      (setf (%editor-pending-range app) (list buf start end))
+      (editor-eval-feedback buf start end))
+    submitted))
+
 (defun editor-sandbox-eval-form (app &key sync)
   "Evaluate the enclosing top-level form in the buffer's Layer 2 sandbox worker first."
-  (let ((source (buffer-form-at-point (editor-current-buffer app))))
-    (if source (%submit-sandbox app source sync)
-        (progn (setf (editor-status-message app) "No top-level (...) form found at cursor.") nil))))
+  (let ((buf (editor-current-buffer app)))
+    (multiple-value-bind (source start end) (buffer-form-at-point buf)
+      (if source (%submit-lines app buf source start end sync)
+          (progn (setf (editor-status-message app) "No top-level (...) form found at cursor.") nil)))))
 
 (defun editor-sandbox-eval-buffer (app &key sync)
   "Evaluate the entire current buffer in its Layer 2 sandbox worker first."
-  (%submit-sandbox app (buffer-text (editor-current-buffer app)) sync))
+  (let ((buf (editor-current-buffer app)))
+    (%submit-lines app buf (buffer-text buf) 0 (1- (length (buffer-lines buf))) sync)))
 
 (defun editor-promote-pending (app)
   "Promote the last sandbox-validated form into the LIVE desktop SBCL image!"
@@ -1345,6 +1456,10 @@ objects, interning symbols or executing reader evaluation on the UI thread."
                 (%editor-sandbox-state app) :promoted
                 (editor-status-message app) (format nil "PROMOTED LIVE [~A] => ~S"
                                                     (package-name *package*) last-val))
+          ;; The promoted lines light up again, wherever their buffer is shown.
+          (destructuring-bind (&optional buf start end) (%editor-pending-range app)
+            (when (and buf (member buf (editor-buffers app)))
+              (editor-eval-feedback buf start end)))
           (values last-val t))
       (error (c)
         (setf (%editor-sandbox-state app) :error
@@ -2507,7 +2622,8 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
         (multiple-value-bind (match-l match-c) (buffer-matching-paren buf)
           (let ((sel-fill (bevel-ramp-base ar))
                 (cur-l (buffer-cursor-line buf))
-                (cur-c (buffer-cursor-col buf)))
+                (cur-c (buffer-cursor-col buf))
+                (spark (editor-spark-alpha buf)))
             (loop for (li start end) in (buffer-display-rows buf vis-rows wrap-cols)
                   for ry from code-y by row-h
                   when start
@@ -2523,6 +2639,15 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
                        (when is-cur
                          (canvas-fill-rect c text-left ry (max 4 (- code-right text-left))
                                            row-h (theme-cur-line-bg th)))
+                       ;; Eval spark: a fading gold tint, and a brighter mark at the gutter's edge
+                       (when (and (plusp spark) (editor-spark-line-p buf li))
+                         (canvas-fill-rect c text-left ry (max 4 (- code-right text-left)) row-h
+                                           (editor-spark-tint (if is-cur (theme-cur-line-bg th)
+                                                                  (theme-well-base th))
+                                                              spark))
+                         (canvas-fill-rect c (+ well-x gutter-w -1) ry 3 row-h
+                                           (editor-spark-tint (theme-gutter-bg th)
+                                                              (min 255 (* 2 spark)))))
                        ;; /search match highlights (drawn under the selection)
                        (when (> (length spat) 0)
                          (let ((pos from) (plen (length spat)))

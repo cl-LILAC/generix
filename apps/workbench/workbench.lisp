@@ -6,7 +6,8 @@
             workbench-mode select-mode drawer-open-p toggle-drawer
             define-workbench-mode remove-workbench-mode find-workbench-mode list-workbench-modes
             define-workbench-drawer remove-workbench-drawer find-workbench-drawer list-workbench-drawers
-            extension-id extension-label extension-description extension-order refresh-workbench-extensions)))
+            extension-id extension-label extension-description extension-order refresh-workbench-extensions
+            workbench-mode-icon)))
 
 ;;; The Generix Super-Workbench (see docs/UI_GLOSSARY.md).
 ;;; The studio has two zones under one slim header: a mode rail with a single
@@ -151,6 +152,9 @@
 (defvar *registering-builtins* nil)
 (defvar *live-workbenches* (make-hash-table :weakness :key))
 (defvar *extension-error-handler* nil "Bound by a plugin loader while installing definitions.")
+;; A side table, so that a live reload does not change the layout of EXTENSION.
+(defvar *mode-icons* (make-hash-table :test 'eq :weakness :key)
+  "The icon each mode descriptor was defined with.")
 
 (defun sorted-extensions (registry)
   (sort (loop for item being the hash-values of registry collect item)
@@ -168,8 +172,12 @@
   (check-type order real)
   (check-type label (or null string))
   (check-type (getf options :key-chord) (or null string))
+  (check-type (getf options :icon) (or null keyword))
   (let ((entry (apply #'make-extension :id id :label (or label (string-capitalize id))
-                      :order order :error-handler *extension-error-handler* options)))
+                      :order order :error-handler *extension-error-handler*
+                      :allow-other-keys t options)))
+    ;; Recorded before the open Workbenches build this mode's rail button.
+    (when (getf options :icon) (setf (gethash entry *mode-icons*) (getf options :icon)))
     (let ((defaults (if (eq registry *mode-registry*) *builtin-modes* *builtin-drawers*)))
       (when *registering-builtins*
         ;; A core reload updates the fallback beneath an active override.
@@ -181,13 +189,22 @@
     (refresh-workbench-extensions)
     entry))
 (defun define-workbench-mode (id &key label (order 50) key-chord badge-fn header-builder body-builder
-                                   on-enter on-leave poll-fn description)
+                                   on-enter on-leave poll-fn description icon)
   "Install or replace a workspace. KEY-CHORD is a display string such as Ctrl+5.
-BADGE-FN returns a string or NIL. All callbacks receive the Workbench instance."
+BADGE-FN returns a string or NIL. All callbacks receive the Workbench instance.
+ICON names the 16 pixel icon of the mode's rail button. A mode defined without
+one takes the bundled icon that shares its name, if there is one."
   (install-extension *mode-registry* id label order
                      (list :key-chord key-chord :badge-fn badge-fn :header-builder header-builder
                            :body-builder body-builder :on-enter on-enter :on-leave on-leave
-                           :poll-fn poll-fn :description description)))
+                           :poll-fn poll-fn :description description :icon icon)))
+(defun workbench-mode-icon (mode)
+  "The icon of MODE, a mode descriptor or the name of one: the :ICON it was
+defined with, or else the bundled icon that shares its name, or NIL."
+  (let ((spec (if (extension-p mode) mode (find-workbench-mode mode))))
+    (when spec
+      (or (gethash spec *mode-icons*)
+          (and (generix.jewel:jewel-icon-known-p (extension-id spec)) (extension-id spec))))))
 (defun define-workbench-drawer (id &key label (order 50) badge-fn body-builder on-enter description)
   "Install or replace a context drawer. Builder and callbacks take the Workbench."
   (install-extension *drawer-registry* id label order
@@ -223,6 +240,49 @@ BADGE-FN returns a string or NIL. All callbacks receive the Workbench instance."
         (or (position mode (published-modes app) :key #'extension-id)
             (error "Unknown Workbench mode ~S" mode)))
   mode)
+
+;;; One mode of the rail: its icon and its label. The current mode is a lit
+;;; machined tab under an accent line; the others are plain keys.
+(defclass rail-button (state-button)
+  ((icon :initarg :icon :initform nil :reader rail-button-icon)))
+(defconstant +rail-icon-size+ 16)
+(defmethod ui-measure ((node rail-button) w h)
+  (multiple-value-bind (width height) (call-next-method)
+    (values (+ width (if (and (rail-button-icon node) (generix.jewel:jewel-icons-available-p))
+                         (+ +rail-icon-size+ 4)
+                         0))
+            height)))
+(defmethod ui-render ((node rail-button) canvas theme root)
+  (let* ((x (ui-draw-x node root)) (y (ui-draw-y node root)) (w (ui-w node)) (h (ui-h node))
+         (current (funcall (button-active-test node)))
+         (pressed (generix.ui::pressed-p node))
+         (ramp (if (or current (eq node (ui-hovered-node root)))
+                   (theme-active-ramp theme)
+                   (theme-chrome-ramp theme))))
+    (if current
+        (generix.jewel:jewel-bevel canvas x y w h (bevel-ramp-base ramp) (bevel-ramp-hi ramp)
+                                   (bevel-ramp-lo ramp) :bevel 2 :sunken-p pressed
+                                   :accent-top-rgba (theme-warn-fg theme))
+        (canvas-fill-bevel-rect canvas x y w h (bevel-ramp-base ramp) (bevel-ramp-hi ramp)
+                                (bevel-ramp-lo ramp) :sunken-p pressed))
+    (let ((room (if (generix.jewel:jewel-icon canvas (rail-button-icon node) (+ x 6)
+                                              (+ y (floor (- h +rail-icon-size+) 2))
+                                              :size +rail-icon-size+)
+                    (+ +rail-icon-size+ 4)
+                    0)))
+      (canvas-draw-text canvas (ui-label-text node) (+ x 6 room) (+ y (max 1 (floor (- h 15) 2)))
+                        (if (ui-enabled-p node) (bevel-ramp-fg ramp) (bevel-ramp-lo ramp))
+                        :font :ui))))
+
+;;; The header across the top of the studio: one machined bar that holds the
+;;; current mode's actions, the status badge and the window controls.
+(defclass workbench-header (ui-hstack) ())
+(defmethod ui-render ((node workbench-header) canvas theme root)
+  (let ((ramp (theme-chrome-ramp theme)))
+    (generix.jewel:jewel-bevel canvas (ui-draw-x node root) (ui-draw-y node root) (ui-w node) (ui-h node)
+                               (bevel-ramp-base ramp) (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
+                               :bevel 1))
+  (call-next-method))
 
 (defclass mode-rail (ui-vstack) () (:default-initargs :min-w 112 :gap 4 :padding 6))
 (defmethod ui-render ((node mode-rail) canvas theme root)
@@ -414,7 +474,8 @@ One column stays free for the cursor after the last character of a row."
          (mode (ed:editor-mode view))
          (cursor-line (ed:buffer-cursor-line b)) (cursor-col (ed:buffer-cursor-col b))
          (pattern (ed:editor-search-pattern view))
-         (selected (bevel-ramp-base (theme-active-ramp theme))))
+         (selected (bevel-ramp-base (theme-active-ramp theme)))
+         (spark (ed:editor-spark-alpha b)))
     (canvas-fill-rect c x y (ui-w view) (ui-h view) (theme-well-base theme))
     (canvas-fill-rect c x y (- +gutter+ 5) (ui-h view) (theme-gutter-bg theme))
     (multiple-value-bind (sl sc el ec linewise) (ed:editor-selection-range view)
@@ -429,6 +490,16 @@ One column stays free for the cursor after the last character of a row."
                   (when (= line cursor-line)
                     (canvas-fill-rect c (- text-x 3) sy (max 0 (- (ui-w view) +gutter+)) +row-height+
                                       (theme-cur-line-bg theme)))
+                  ;; The eval spark: a fading gold tint and a brighter mark beside the gutter.
+                  (when (and (plusp spark) (ed:editor-spark-line-p b line))
+                    (canvas-fill-rect c (- text-x 3) sy (max 0 (- (ui-w view) +gutter+)) +row-height+
+                                      (ed:editor-spark-tint (if (= line cursor-line)
+                                                                (theme-cur-line-bg theme)
+                                                                (theme-well-base theme))
+                                                            spark))
+                    (canvas-fill-rect c (- text-x 5) sy 2 +row-height+
+                                      (ed:editor-spark-tint (theme-well-base theme)
+                                                            (min 255 (* 2 spark)))))
                   (when (plusp (length pattern))
                     (loop with at = lo
                           for hit = (and (< at hi) (search pattern text :start2 at :end2 hi :test #'char-equal))
@@ -539,6 +610,18 @@ One column stays free for the cursor after the last character of a row."
        t)
       (:jump-to-definition
        (if (and (notes-model app) (note-buffer-p app b)) (follow-note-link app) (visit-definition view))
+       t)
+      ;; The SLIME chords of a host that keeps them: C-c C-c, C-c C-k and C-c C-p.
+      ((:sandbox-eval-form :sandbox-eval-buffer :promote-pending)
+       (cond ((not (eq view (workbench-code app))) (status app "Notes are not evaluated"))
+             ((eq action :promote-pending)
+              ;; Promoting is evaluating the form in the live image, this once.
+              (let ((target (run-target app)))
+                (setf (run-target app) :live)
+                (unwind-protect (workbench-evaluate app :form)
+                  (setf (run-target app) target)
+                  (update-header app))))
+             (t (workbench-evaluate app (if (eq action :sandbox-eval-buffer) :buffer :form))))
        t))))
 
 (defmethod ed:editor-ex-command ((view ui-code-view) command argument window engine)
@@ -954,13 +1037,14 @@ One column stays free for the cursor after the last character of a row."
         (ecase scope
           (:form (ed:buffer-form-at-point b))
           (:buffer (values (ed:buffer-text b) 0 (1- (length (ed:buffer-lines b))))))
-      (declare (ignore start))
       (if text
-          (start-job app (if lesson
-                             (tour:submit-lesson-source (cdr lesson) text (run-target app) pkg)
-                             (ev:submit-evaluation owner text :target (run-target app) :package pkg
-                                                   :revision (ed:buffer-revision b)))
-                     owner b end text)
+          (prog1 (start-job app (if lesson
+                                    (tour:submit-lesson-source (cdr lesson) text (run-target app) pkg)
+                                    (ev:submit-evaluation owner text :target (run-target app) :package pkg
+                                                          :revision (ed:buffer-revision b)))
+                            owner b end text)
+            ;; The submitted lines glow and the Front Panel's lambda light pulses.
+            (ed:editor-eval-feedback b start end))
           (status app "No form at cursor")))))
 
 (defun run-card (app target)
@@ -968,8 +1052,9 @@ One column stays free for the cursor after the last character of a row."
   (let* ((lesson (selected-lesson app)) (b (tour:lesson-buffer lesson)))
     (setf (run-target app) target)
     (select-buffer app b)
-    (start-job app (tour:run-lesson lesson :target target) (tour:lesson-evaluator lesson)
-               b (1- (length (ed:buffer-lines b))) (ed:buffer-text b))))
+    (prog1 (start-job app (tour:run-lesson lesson :target target) (tour:lesson-evaluator lesson)
+                      b (1- (length (ed:buffer-lines b))) (ed:buffer-text b))
+      (ed:editor-eval-feedback b 0 (1- (length (ed:buffer-lines b)))))))
 
 (defun revert-card (app)
   (let* ((lesson (selected-lesson app)) (b (tour:lesson-buffer lesson))
@@ -1341,8 +1426,9 @@ One column stays free for the cursor after the last character of a row."
               (if mode-p
                   (list body (extension-pane app spec (extension-header-builder spec)
                                              (gethash (cons :header id) (core-panes app)))
-                        (control app 'state-button (intern (format nil "RAIL-~A" id) :keyword)
+                        (control app 'rail-button (intern (format nil "RAIL-~A" id) :keyword)
                                  :min-h 34 :label (extension-label spec)
+                                 :icon (workbench-mode-icon spec)
                                  :hint (or (extension-description spec) (extension-label spec))
                                  :active (lambda () (eq (workbench-mode app) id))
                                  :action (lambda (button) (declare (ignore button)) (select-mode app id))))
@@ -1398,6 +1484,9 @@ One column stays free for the cursor after the last character of a row."
     (when (and drawer (nth draw-index drawers) (not (eq drawer (nth draw-index drawers))))
       (setf (ui-selected-index right) draw-index))
     (refresh-extension-badges app)
+    ;; A studio laid out before a live reload gets the machined header now.
+    (let ((header (ui-parent (widget app :actions))))
+      (when (and header (eq (type-of header) 'ui-hstack)) (change-class header 'workbench-header)))
     (generix.ui::repair-root (ui-app-root app))
     (when (and focus (eq old (nth index modes))) (ui-focus (ui-app-root app) focus))
     (ui-invalidate (ui-app-root app) :layout t)))
@@ -1408,11 +1497,11 @@ One column stays free for the cursor after the last character of a row."
            *live-workbenches*))
 
 (let ((*registering-builtins* t))
-  (define-workbench-mode :code :label "Code" :order 10 :key-chord "Ctrl+1"
+  (define-workbench-mode :code :label "Code" :order 10 :key-chord "Ctrl+1" :icon :workbench
     :description "Ctrl+1 · Lisp editor and source buffers" :on-enter #'focus-workspace)
   (define-workbench-mode :repl :label "REPL" :order 20 :key-chord "Ctrl+2"
     :description "Ctrl+2 · live Lisp forms and shell commands" :on-enter #'enter-shell)
-  (define-workbench-mode :notes :label "Notes" :order 30 :key-chord "Ctrl+3"
+  (define-workbench-mode :notes :label "Notes" :order 30 :key-chord "Ctrl+3" :icon :notes
     :description "Ctrl+3 · Markdown pages and Switchyard notes" :on-enter #'open-notes)
   (define-workbench-mode :docs :label "Docs" :order 40 :key-chord "Ctrl+4"
     :description "Ctrl+4 · live system Examiner and Guided Tour"
@@ -1502,7 +1591,8 @@ One column stays free for the cursor after the last character of a row."
                           (button "REFRESH" (lambda () (refresh-docs app) (refresh-explorer app)) :id :refresh-docs
                                   :hint "Read the live registries again")))))
            (header
-             (strip actions
+             (make-instance 'workbench-header :children
+               (list actions
                     (control app 'toolbar-badge :status :text "Ready" :weight 1)
                     (control app 'ui-button :cancel :label "CANCEL" :visible-p nil
                              :action (act (lambda () (when (active-job app) (ev:cancel-job (active-job app))))))
@@ -1516,7 +1606,7 @@ One column stays free for the cursor after the last character of a row."
                              :action (act (lambda () (toggle-drawer app))))
                     (control app 'help-button :keys :label "?"
                              :hint "Show Workbench shortcuts and live desktop keymaps"
-                             :action (act (lambda () (display-docs app :keymaps :clear-filter t)))))))
+                             :action (act (lambda () (display-docs app :keymaps :clear-filter t))))))))
       (ui-rebuild-children
        (ui-app-root app)
        (list (make-instance 'ui-vstack :padding 0 :gap 0 :children
@@ -1583,6 +1673,10 @@ A live reload calls this for a window that was laid out by an earlier version."
                 (ui-label-text (widget app :repl-run)) (if busy "INTERRUPT" "RUN"))))))
   (when (notes-model app) (sync-notes app))
   (when (and (docs-change-test app) (funcall (docs-change-test app))) (refresh-docs app))
+  ;; An eval spark is painted again on every step until it has faded.
+  (let ((view (workbench-code app)))
+    (when (and (slot-boundp view 'buffer) (ed:editor-spark-tick (code-buffer view)))
+      (ui-invalidate view)))
   (let ((job (active-job app)) (owner (active-owner app)))
     (when job
       (when (ev:desktop-commands-pending-p owner) (ev:drain-desktop-commands owner))
