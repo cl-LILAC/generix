@@ -4,6 +4,10 @@
 ;;; 1. Lisp-Native User Config Export & Load (~/.config/generix/config.lisp)
 ;;; ---------------------------------------------------------------------------
 
+(define-setting :front-panel-auto-hide boolean nil
+  "Reclaim the dock's work area. Touch the bottom edge or hold Super to reveal it.")
+(define-setting :swipe-threshold (integer 8 1024) 80
+  "Minimum accumulated touchpad swipe distance on the dominant axis.")
 (defvar *auto-save-config-p* nil
   "When T (enabled in interactive desktop sessions), setting & keybind edits auto-save to ~/.config/generix/config.lisp.")
 
@@ -50,6 +54,11 @@ new default keybinds are never wiped out by a saved config file."
         (let ((sname (setting-name s)))
           (format out "(setf (setting-value ~S :by :config) ~S)~%"
                   sname (setting-value sname))))
+      (let* ((session (and (boundp 'generix.session:*active-session*) generix.session:*active-session*))
+             (eng (and session (generix.session:session-engine session))))
+        (when eng
+          (format out "(when *active-session* (generix.tier1::apply-activity-config (session-engine *active-session*) '~S))~%"
+                  (generix.tier1::activity-config-records eng))))
       (format out "~%;;; --- Active Workspace Layout ---~%")
       (format out "(when (and (boundp '*active-session*) *active-session*)~%")
       (format out "  (let ((eng (session-engine *active-session*)))~%")

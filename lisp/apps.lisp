@@ -592,7 +592,7 @@
 
 (defvar *top-bar-hit-boxes* nil)
 
-(defun render-top-status-bar (canvas engine &key (display-name "") (probe-p nil)
+(defun render-top-status-bar (canvas engine &key (display-name "") (probe-p nil) (segment-text "") (widget-width 0)
                                                  on-switch-activity on-cycle-layout on-toggle-probe)
   "Render the optional slim 24px Motif top status strip (used when :chrome-mode = :front-panel+top-strip)."
   (let* ((w (canvas-width canvas))
@@ -671,17 +671,20 @@
                (declare (ignore hh e))
                (if on-toggle-probe
                    (funcall on-toggle-probe)
-                   (invoke-command 'toggle-probe-mode nil)))))
+                   (invoke-command 'toggle-probe-mode nil))))
+        (incf x pw))
 
       ;; Right-aligned recessed Tier 1 telemetry well
-      (let* ((stat (format nil "~A | FRAMES:~D  GC:~DB  ARENA:~DB  HOOK:~A"
-                           display-name
-                           (engine-frame-count engine)
-                           (engine-last-gc-bytes engine)
-                           (engine-last-arena-bytes engine)
-                           (if tripped "FAULT" "OK")))
+      (let* ((start (+ x widget-width 8))
+             (telemetry (format nil "~A | GC:~DB  ARENA:~DB  HOOK:~A" display-name
+                                (engine-last-gc-bytes engine) (engine-last-arena-bytes engine)
+                                (if tripped "FAULT" "OK")))
+             (combined (concatenate 'string telemetry segment-text))
+             (stat (if (and (plusp (length segment-text))
+                            (> (+ start 22 (measure-text combined :font :mono-small)) w))
+                       (string-left-trim " |" segment-text) combined))
              (sw (+ (measure-text stat :font :mono-small) 14))
-             (sx (max (+ x 8) (- w sw 8))))
+             (sx (max start (- w sw 8))))
         (canvas-fill-bevel-rect canvas sx 3 sw (- h 6)
                                 (theme-well-base th) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
                                 :bevel 1 :sunken-p t)
