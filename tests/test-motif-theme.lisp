@@ -245,6 +245,7 @@ open(sys.argv[2], 'wb').write(png)"
 (defun test-families-in-private-home (session)
   ;; Config save/load and reload-generix must exercise the default config path.
   (let ((previous (uiop:getenv "HOME"))
+        (generix.switchyard-app::*next-poll* most-positive-fixnum)
         (directory (uiop:ensure-directory-pathname
                     (sb-posix:mkdtemp (namestring (merge-pathnames "build/theme-home-XXXXXX" (uiop:getcwd)))))))
     (unwind-protect
