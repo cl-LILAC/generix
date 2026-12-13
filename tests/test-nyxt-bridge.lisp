@@ -167,6 +167,13 @@
                (inspect-object obj body)
                (check "Typed presentation has inspector rows"
                       (and (eq class (present-object obj)) (ui-children body)))))
+    (dolist (text (list (make-string (1+ n::+reply-limit+) :initial-element #\a)
+                        (make-string (1+ (floor n::+reply-limit+ 2)) :initial-element #\λ)))
+      (let ((n:*nyxt-transport* (constantly text)))
+        (n:refresh-nyxt) (settle)
+        (check "Over 512 KiB of UTF-8 keeps the connection and last good snapshot"
+               (and (n:nyxt-connected-p) (search "512 KiB" n::*message*)
+                    (eq (first items) (first (n:nyxt-buffers)))))))
     (let ((n:*nyxt-transport* (constantly "(\"snapshot\" \"12\" ((\"broken\")) NIL NIL)")))
       (n:refresh-nyxt) (settle)
       (check "Malformed refresh cannot replace good state"

@@ -30,6 +30,8 @@
 raw Lisp evaluator returning one printed result line (not a Swank port).")
 (defvar *nyxt-timeout* 2)
 (defconstant +reply-limit+ 524288)
+(define-condition oversized-reply (error) ()
+  (:report "Nyxt reply exceeds the 512 KiB limit."))
 
 (defun endpoint ()
   (or *nyxt-endpoint* *nyxt-socket-path*
@@ -56,7 +58,7 @@ raw Lisp evaluator returning one printed result line (not a Swank port).")
         (dotimes (i size)
           (when (= (aref data i) 10)
             (return-from receive-line (sb-ext:octets-to-string bytes :external-format :utf-8)))
-          (when (>= (length bytes) +reply-limit+) (error "Nyxt reply too large"))
+          (when (>= (length bytes) +reply-limit+) (error 'oversized-reply))
           (vector-push-extend (aref data i) bytes))))))
 
 (defun unix-eval (path source)
@@ -112,8 +114,12 @@ strings (id title url mode excerpt). A splice returns (\"splice\" row).")
 (defun parse-reply (text)
   ;; Only the string reader is needed. Never intern symbols from the wire,
   ;; dispatch reader macros, accept dotted/cyclic data, or read a second form.
-  (unless (and (stringp text) (<= (length text) +reply-limit+))
-    (error "Invalid Nyxt reply size"))
+  (check-type text string)
+  ;; The injectable transport returns characters. Apply the same byte budget.
+  (when (or (> (length text) +reply-limit+)
+            (and (> (length text) (floor +reply-limit+ 4))
+                 (> (length (sb-ext:string-to-octets text :external-format :utf-8)) +reply-limit+)))
+    (error 'oversized-reply))
   (with-standard-io-syntax
     (let ((*read-eval* nil) (pos 0) (nodes 0))
       (labels ((peek ()
@@ -300,6 +306,7 @@ strings (id title url mode excerpt). A splice returns (\"splice\" row).")
                (sb-ext:with-timeout *nyxt-timeout*
                  (decode-reply op (funcall (request-transport job)
                                           (request-endpoint job) op (request-source job))))
+             (oversized-reply () :oversized)
              (sb-ext:timeout () :timeout)
              (error () :failed))))
     (sb-ext:compare-and-swap (request-result job) nil result)))
@@ -334,6 +341,9 @@ strings (id title url mode excerpt). A splice returns (\"splice\" row).")
       (setf *job* nil)
       (when *queue* (start-request (pop *queue*)))
       (cond
+        ((eq result :oversized)
+         (setf *status* :connected
+               *message* "Nyxt reply exceeds 512 KiB. Kept the previous view."))
         ((keywordp result)
          (setf *status* :offline
                *message* (if (eq result :timeout) "Timed out. Check Nyxt remote execution."

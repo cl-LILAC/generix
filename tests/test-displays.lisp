@@ -5,14 +5,17 @@
 ;;;;     --load tests/test-displays.lisp
 (require :sb-posix)
 ;; Hermetic by construction: nothing below can read or write the real home.
-(let ((home "/tmp/generix-test-displays/"))
+(let* ((caller (or (sb-posix:getenv "HOME") ""))
+       (home (if (eql 0 (search "/tmp/generix-test-" caller))
+                 (concatenate 'string (string-right-trim "/" caller) "/")
+                 "/tmp/generix-test-displays/")))
   (ensure-directories-exist home)
   (sb-posix:setenv "HOME" home 1)
   (sb-posix:setenv "XDG_CONFIG_HOME" (concatenate 'string home ".config") 1))
 (require :asdf)
 (asdf:load-asd (truename "generix.asd"))
 (asdf:load-system :generix)
-(load "apps/displays/displays.lisp")
+(unless (find-package :generix.displays) (load "apps/displays/displays.lisp"))
 
 (defpackage #:generix.displays-tests
   (:use #:cl #:generix.ui #:generix.windows #:generix.protocol #:generix.session
@@ -157,7 +160,7 @@
 
 (defun persistence-tests (path)
   (check "The default profile path is inside the hermetic HOME"
-         (equal "/tmp/generix-test-displays/.config/generix/displays.sexp"
+         (equal (namestring (merge-pathnames ".config/generix/displays.sexp" (user-homedir-pathname)))
                 (namestring (let ((d:*displays-config-path* nil)) (d:displays-config-path)))))
   (check "A missing file means no profiles" (null (d:load-display-profiles path)))
   (let ((saved (list (laptop-profile) (desk-profile))))
@@ -255,6 +258,11 @@
   (d:save-display-profiles (list (laptop-profile) (desk-profile)) path)
   (let ((m (new-manager)))
     (setf d:*display-apply-log* nil)
+    (let ((d:*display-apply-fn* (lambda (&rest args) (declare (ignore args)) (error "Unsupported mode"))))
+      (check "A rejected saved profile leaves the reported outputs usable"
+             (and (null (d:update-connected-displays (list (laptop)) :manager m))
+                  (null (d:manager-active-profile m)) (eq :failed (d:manager-last-event m))
+                  (= 1 (length (live m))))))
     (let ((profile (d:update-connected-displays (list (laptop)) :manager m)))
       (check "The laptop panel alone selects the Laptop profile"
              (and profile (equal "Laptop" (d:profile-name profile))
@@ -370,6 +378,13 @@
                       (d:apply-display-layout before :manager m :now-ms 60000))
                     (equal '(:revert :apply) calls) (eq :idle (d:manager-state m))
                     (d:layout= wanted (live m)))))
+      (let ((d:*display-manager* m) (d:*display-clock-fn* (constantly 10000))
+            (d:*display-probe-fn* (constantly nil)))
+        (d:apply-display-layout before :manager m :now-ms 0)
+        (let ((d:*display-apply-fn* (lambda (&rest args) (declare (ignore args)) (error "Rollback rejected"))))
+          (d::poll-displays)
+          (check "A rejected timed revert stays inside the poller and ends the countdown"
+                 (and (eq :idle (d:manager-state m)) (eq :failed (d:manager-last-event m))))))
       (check "A layout with every output disabled is refused"
              (signals-p error
                (d:apply-display-layout
@@ -707,8 +722,13 @@ Path(sys.argv[4]).write_bytes(bytes.fromhex('89504e470d0a1a0a')+chunk(b'IHDR',st
                       (search "not applied yet" (text-of app :status))
                       (= 1.25 (d:output-scale
                                (named (d:profile-outputs
-                                       (d:find-matching-profile (live m) (d:load-display-profiles path)))
+                                       (d:find-matching-profile (live m)
+                                         (d:load-display-profiles (d::display-drafts-path))))
                                       "DP-1")))))
+          (let ((other (new-manager)))
+            (d:update-connected-displays (list (dp) (hdmi)) :manager other)
+            (check "Reconnect only restores the last confirmed layout"
+                   (and (equal kept-file (file-text path)) (d:layout= wanted (live other)))))
           (click s win app :reset))))))
 
 (defun idle-test (s root)
@@ -791,7 +811,7 @@ Path(sys.argv[4]).write_bytes(bytes.fromhex('89504e470d0a1a0a')+chunk(b'IHDR',st
 
 (ensure-directories-exist "build/")
 (let* ((dir (uiop:ensure-directory-pathname
-             (sb-posix:mkdtemp "/tmp/generix-test-displays/run-XXXXXX")))
+             (sb-posix:mkdtemp (namestring (merge-pathnames "run-XXXXXX" (user-homedir-pathname))))))
        (path (merge-pathnames "displays.sexp" dir))
        (d:*displays-config-path* path))
   (unwind-protect

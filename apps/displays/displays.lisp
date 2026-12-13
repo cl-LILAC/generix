@@ -837,11 +837,19 @@ confirmation: it was kept before. An unknown set is adopted as reported."
   ;; The layout a pending confirmation would restore belongs to the old set.
   (setf (manager-state manager) :idle (manager-snapshot manager) nil)
   (let ((profile (find-matching-profile outputs (manager-profiles manager))))
-    (cond (profile
-           (let ((layout (profile-layout-for profile outputs)))
-             (funcall *display-apply-fn* layout :profile)
-             (setf (manager-layout manager) layout)))
-          (t (setf (manager-layout manager) (make-display-profile outputs))))
+    (setf (manager-layout manager) (make-display-profile outputs)
+          (manager-active-profile manager) nil)
+    (when profile
+      (handler-case
+          (let ((layout (profile-layout-for profile outputs)))
+            (funcall *display-apply-fn* layout :profile)
+            (setf (manager-layout manager) layout))
+        (error (condition)
+          ;; Keep the reported layout and permit manual recovery.
+          (announce manager :connected)
+          (announce manager :failed)
+          (format *error-output* "~&Display profile rejected: ~A~%" condition)
+          (return-from update-connected-displays nil))))
     (setf (manager-active-profile manager) profile)
     (announce manager :connected)
     profile))
@@ -929,6 +937,24 @@ again while a confirmation is pending keeps the original remembered layout."
     (announce manager :applied)
     :pending-confirm))
 
+(defun display-drafts-path ()
+  ;; Never let an older desktop mistake a saved preview for a kept profile.
+  (let ((path (displays-config-path)))
+    (make-pathname :name (concatenate 'string (pathname-name path) "-drafts") :defaults path)))
+
+(defun store-display-draft (layout)
+  (let* ((path (display-drafts-path))
+         (drafts (load-display-profiles path))
+         (old (find-matching-profile (profile-outputs layout) drafts)))
+    (save-display-profiles (cons layout (remove old drafts)) path)
+    layout))
+
+(defun forget-display-draft (layout)
+  (let* ((path (display-drafts-path))
+         (drafts (load-display-profiles path))
+         (old (find-matching-profile (profile-outputs layout) drafts)))
+    (when old (save-display-profiles (remove old drafts) path))))
+
 (defun save-layout-as-profile (layout &key (manager *display-manager*))
   "Save LAYOUT as the profile for its set of monitors and return that profile.
 An existing profile for the set keeps its name and unknown fields."
@@ -960,7 +986,10 @@ The layout stays in force even when the file cannot be written; that error is
 signalled after the confirmation has ended."
   (when (eq (manager-state manager) :pending-confirm)
     (setf (manager-state manager) :idle (manager-snapshot manager) nil)
-    (unwind-protect (save-layout-as-profile (manager-layout manager) :manager manager)
+    (unwind-protect
+         (prog1 (save-layout-as-profile (manager-layout manager) :manager manager)
+           (handler-case (forget-display-draft (manager-layout manager))
+             (error (e) (format *error-output* "~&Display draft cleanup failed: ~A~%" e))))
       (announce manager :kept))))
 
 (defun revert-display-changes (&key (manager *display-manager*) (reason :reverted))
@@ -992,7 +1021,7 @@ Return NIL when nothing is pending, the milliseconds left while waiting, or
              remaining)
             (t (revert-display-changes :manager manager :reason :expired))))))
 
-(defun poll-displays (front-panel ticks)
+(defun poll-displays (&optional front-panel ticks)
   (declare (ignore front-panel ticks))
   (let ((s generix.session:*active-session*) (manager *display-manager*))
     (when (and s (eq *display-probe-fn* 'probe-session-outputs))
@@ -1003,8 +1032,17 @@ Return NIL when nothing is pending, the milliseconds left while waiting, or
           (setf (manager-backend manager) eng (manager-generation manager) generation)
           (refresh-displays :manager manager :force changed-session)))))
   (when (eq (manager-state *display-manager*) :pending-confirm)
-    (tick-display-confirm (funcall *display-clock-fn*))))
-(pushnew 'poll-displays quota::*panel-pollers*)
+    (handler-case (tick-display-confirm (funcall *display-clock-fn*))
+      (display-apply-error (e) (format *error-output* "~&Display rollback failed: ~A~%" e)))))
+
+;; Older sessions only expose the panel pollers. Prefer the independent
+;; session tick so rollback also runs with the panel hidden.
+(let ((register (find-symbol "REGISTER-SESSION-POLLER" :generix.session)))
+  (if (and register (fboundp register))
+      (progn
+        (setf quota::*panel-pollers* (remove 'poll-displays quota::*panel-pollers*))
+        (funcall register #'poll-displays))
+      (pushnew 'poll-displays quota::*panel-pollers*)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Display Arranger
@@ -1299,8 +1337,13 @@ drawn touching."
 
 ;;; Edits to the draft
 
-(defun reset-draft (app)
-  (let* ((layout (manager-layout (arranger-manager app)))
+(defun reset-draft (app &key restore)
+  (let* ((live (manager-layout (arranger-manager app)))
+         (saved (when (and restore live)
+                  (handler-case
+                      (find-matching-profile (profile-outputs live) (load-display-profiles (display-drafts-path)))
+                    (error (e) (format *error-output* "~&Cannot load display drafts: ~A~%" e) nil))))
+         (layout (if saved (profile-layout-for saved (profile-outputs live)) live))
          (name (and (arranger-selected app) (output-name (arranger-selected app))))
          (draft (and layout (mapcar #'copy-display-output (profile-outputs layout)))))
     (setf (arranger-draft app) draft
@@ -1457,10 +1500,9 @@ were on."
   "Save the draft as the profile for the connected monitors without applying it."
   (when (and (arranger-draft app) (eq :idle (manager-state (arranger-manager app))))
     (handler-case
-        (let ((profile (save-layout-as-profile
+        (let ((profile (store-display-draft
                         (make-display-profile (arranger-draft app)
-                                              :front-panel-output (arranger-front-panel app))
-                        :manager (arranger-manager app))))
+                                              :front-panel-output (arranger-front-panel app)))))
           (setf (arranger-message app)
                 (format nil "Saved profile ~A~:[~; (not applied yet)~]" (profile-name profile)
                         (arranger-dirty-p app)))
@@ -1504,9 +1546,9 @@ were on."
              (format nil "Not confirmed within ~D s: the previous layout is back"
                      (round *display-confirm-timeout-ms* 1000))))
       ;; The draft is kept so the refused layout can be adjusted and tried again.
-      (:failed nil)
+      (:failed (setf (arranger-message app) "The display backend rejected the layout"))
       (:connected
-       (reset-draft app)
+       (reset-draft app :restore t)
        (setf (arranger-message app)
              (let ((profile (manager-active-profile manager)))
                (and profile (format nil "Restored profile ~A" (profile-name profile)))))))
@@ -1645,7 +1687,7 @@ were on."
                          banner actions)))))
   (push app *arranger-windows*)
   (refresh-displays :manager (arranger-manager app))
-  (reset-draft app)
+  (reset-draft app :restore t)
   (sync-arranger app))
 
 (defmethod generix.windows:app-window-closing :after ((app display-arranger-app) window)

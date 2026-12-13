@@ -86,9 +86,9 @@
   (let ((path (or new-path (buffer-pathname buf))))
     (unless path
       (error "Buffer ~A has no file path; use :w <path>" (buffer-name buf)))
-    (with-open-file (out path :direction :output :if-exists :supersede :if-does-not-exist :create)
-      (write-string (buffer-text buf) out)
-      (terpri out))
+    (with-open-file (out path :direction :output :if-exists :supersede :if-does-not-exist :create
+                              :external-format :utf-8)
+      (write-string (buffer-text buf) out))
     (setf (buffer-pathname buf) (pathname path)
           (buffer-name buf) (file-namestring (pathname path))
           (buffer-modified-p buf) nil)
@@ -502,6 +502,7 @@
    (generix-worker       :initform nil :accessor %editor-generix-worker)
    (active-worker        :initform nil :accessor editor-sandbox-worker)
    (sandbox-state        :initform :idle :accessor %editor-sandbox-state) ;; :idle :running :ok :error :promoted
+   (pending-job-id       :initform nil :accessor %editor-pending-job-id)
    (pending-form         :initform nil :accessor editor-pending-form)
    (pending-package      :initform nil :accessor %editor-pending-package)
    (last-eval-result     :initform nil :accessor editor-last-eval-result)
@@ -539,10 +540,7 @@
                          :test #'equal)))
     (let ((buf (or existing
                    (let* ((content (if (probe-file tn)
-                                       (with-open-file (in tn :direction :input)
-                                         (let ((s (make-string (file-length in))))
-                                           (read-sequence s in)
-                                           s))
+                                       (uiop:read-file-string tn :external-format :utf-8)
                                        ""))
                           (b (make-editor-buffer :name (file-namestring tn)
                                                  :pathname tn
@@ -730,56 +728,10 @@ objects, interning symbols or executing reader evaluation on the UI thread."
           (editor-status-message app) (format nil "Buffer ~A sandbox mode -> ~S" (buffer-name buf) next))
     next))
 
-(defun editor-sandbox-eval-form (app &key sync)
-  "Evaluate the enclosing top-level form in the buffer's Layer 2 sandbox worker first."
-  (let* ((buf (editor-current-buffer app))
-         (pkg (%detect-buffer-package (buffer-lines buf))))
-    (setf (buffer-package-name buf) pkg)
-    (multiple-value-bind (form-str sline eline)
-        (buffer-form-at-point buf)
-      (declare (ignore sline eline))
-      (unless form-str
-        (setf (editor-status-message app) "No top-level (...) form found at cursor.")
-        (return-from editor-sandbox-eval-form nil))
-      (let ((wk (%ensure-sandbox-worker app (buffer-sandbox-mode buf))))
-        (when (eq (worker-status wk) :busy)
-          (setf (editor-status-message app) "Sandbox worker busy — click [RESPAWN] to kill & restart.")
-          (return-from editor-sandbox-eval-form nil))
-        (setf (editor-pending-form app) form-str
-              (%editor-pending-package app) pkg
-              (%editor-sandbox-state app) :running
-              (editor-status-message app) (format nil "Evaluating in Layer 2 (~S) sandbox..."
-                                                  (buffer-sandbox-mode buf)))
-        (if sync
-            (let ((res (worker-eval-in-package-sync wk form-str pkg :timeout-sec 5.0)))
-              (%apply-sandbox-result app res)
-              res)
-            (progn
-              (worker-eval-in-package-async wk form-str pkg)
-              :submitted))))))
-
-(defun editor-sandbox-eval-buffer (app &key sync)
-  "Evaluate the entire current buffer in its Layer 2 sandbox worker first."
-  (let* ((buf (editor-current-buffer app))
-         (pkg (%detect-buffer-package (buffer-lines buf)))
-         (text (buffer-text buf)))
-    (setf (buffer-package-name buf) pkg)
-    (let ((wk (%ensure-sandbox-worker app (buffer-sandbox-mode buf))))
-      (setf (editor-pending-form app) text
-            (%editor-pending-package app) pkg
-            (%editor-sandbox-state app) :running
-            (editor-status-message app) (format nil "Checking full buffer ~A in Layer 2 (~S)..."
-                                                (buffer-name buf) (buffer-sandbox-mode buf)))
-      (if sync
-          (let ((res (worker-eval-in-package-sync wk text pkg :timeout-sec 5.0)))
-            (%apply-sandbox-result app res)
-            res)
-          (progn
-            (worker-eval-in-package-async wk text pkg)
-            :submitted)))))
-
 (defun %apply-sandbox-result (app res)
-  (when res
+  (when (and res (eq (%editor-sandbox-state app) :running)
+             (eql (%editor-pending-job-id app) (generix.worker::worker-eval-result-job-id res))
+             (equal (editor-pending-form app) (worker-eval-result-expr res)))
     (setf (editor-last-eval-result app) res)
     (if (worker-eval-result-ok-p res)
         (setf (%editor-sandbox-state app) :ok
@@ -802,14 +754,61 @@ objects, interning symbols or executing reader evaluation on the UI thread."
         (when res
           (%apply-sandbox-result app res))))))
 
+(defun %submit-sandbox (app source sync)
+  ;; Both entry points use the ID returned by the actual submission. A busy
+  ;; worker must never acquire a different source while its reply is pending.
+  (let* ((buf (editor-current-buffer app))
+         (mode (buffer-sandbox-mode buf))
+         (pkg (%detect-buffer-package (buffer-lines buf))))
+    (when (and (editor-sandbox-worker app) (eq (worker-status (editor-sandbox-worker app)) :busy))
+      (setf (editor-status-message app) "Sandbox worker busy — wait or respawn.")
+      (return-from %submit-sandbox nil))
+    (let* ((wk (%ensure-sandbox-worker app mode))
+           (id (handler-case (worker-eval-in-package-async wk source pkg)
+                 (error (e)
+                   (setf (%editor-sandbox-state app) :error
+                         (editor-status-message app) (format nil "Sandbox submission failed: ~A" e))
+                   (return-from %submit-sandbox nil)))))
+      (setf (buffer-package-name buf) pkg
+            (%editor-pending-job-id app) id
+            (editor-pending-form app) source
+            (%editor-pending-package app) pkg
+            (editor-last-eval-result app) nil
+            (%editor-sandbox-state app) :running
+            (editor-status-message app) (format nil "Evaluating in Layer 2 (~S) sandbox..." mode))
+      (if sync
+          (loop with deadline = (+ (get-internal-real-time) (* 5 internal-time-units-per-second))
+                for result = (editor-poll-sandbox app)
+                when result return result
+                when (>= (get-internal-real-time) deadline)
+                  do (kill-worker wk)
+                     (setf (%editor-sandbox-state app) :error
+                           (editor-status-message app) "Sandbox timed out")
+                     (return nil)
+                do (sleep 0.005))
+          :submitted))))
+
+(defun editor-sandbox-eval-form (app &key sync)
+  "Evaluate the enclosing top-level form in the buffer's Layer 2 sandbox worker first."
+  (let ((source (buffer-form-at-point (editor-current-buffer app))))
+    (if source (%submit-sandbox app source sync)
+        (progn (setf (editor-status-message app) "No top-level (...) form found at cursor.") nil))))
+
+(defun editor-sandbox-eval-buffer (app &key sync)
+  "Evaluate the entire current buffer in its Layer 2 sandbox worker first."
+  (%submit-sandbox app (buffer-text (editor-current-buffer app)) sync))
+
 (defun editor-promote-pending (app)
   "Promote the last sandbox-validated form into the LIVE desktop SBCL image!"
   (unless (editor-pending-form app)
     (setf (editor-status-message app) "Nothing to promote — run C-c C-c (sandbox eval) first.")
     (return-from editor-promote-pending nil))
-  (when (eq (%editor-sandbox-state app) :error)
-    (setf (editor-status-message app) "Refusing to promote failed sandbox form — fix & re-run C-c C-c.")
-    (return-from editor-promote-pending nil))
+  (let ((result (editor-last-eval-result app)))
+    (unless (and (eq (%editor-sandbox-state app) :ok) result (worker-eval-result-ok-p result)
+                 (eql (%editor-pending-job-id app) (generix.worker::worker-eval-result-job-id result))
+                 (equal (editor-pending-form app) (worker-eval-result-expr result)))
+      (setf (editor-status-message app) "Promotion requires a successful matching sandbox result.")
+      (return-from editor-promote-pending nil)))
   (let* ((code (editor-pending-form app))
          (pkg-name (or (%editor-pending-package app) "CL-USER"))
          (*package* (or (find-package (string-upcase pkg-name)) (find-package :cl-user))))

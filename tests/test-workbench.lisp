@@ -1,7 +1,6 @@
 (require :asdf)
 (asdf:load-asd (truename "generix.asd"))
 (asdf:load-system :generix)
-(load (asdf:system-relative-pathname :generix "apps/workbench/workbench-notes.lisp"))
 
 (defpackage #:generix.workbench-tests
   (:use #:cl #:generix.ui #:generix.windows #:generix.protocol #:generix.session
@@ -260,6 +259,25 @@
     (click (first (ui-children (ui-parent (find-id :crumbs)))))
     (check "Back restores the parent object" (typep (tour:inspector-object (wb::inspector *app*)) 'inspector-fixture))))
 
+(defun debugger-timeout-test ()
+  (let ((owner (ev:make-evaluator)))
+    (unwind-protect
+         (let ((job (ev:submit-evaluation owner
+                       "(restart-case (error \"choose\") (continue () (sleep 5)))"
+                       :target :live :timeout 0.4)))
+           (loop repeat 1000 until (eq :stopped (getf (ev:job-snapshot job) :state)) do (sleep .002))
+           (sleep .5)
+           (let* ((snapshot (ev:job-snapshot job))
+                  (row (find "CONTINUE" (getf (getf snapshot :stop) :restarts)
+                             :key (lambda (r) (getf r :name)) :test #'equal)))
+             (check "A debugger stop outlives the running time budget"
+               (and row (eq :stopped (getf snapshot :state)) (null (ev::job-timer job))))
+             (check "The debugger resumes the budget when the chosen restart runs"
+               (ev:resume-job job (getf snapshot :id) (getf snapshot :generation) (getf row :index))))
+           (loop repeat 1000 while (eq :running (getf (ev:job-snapshot job) :state)) do (sleep .002))
+           (check "A resumed job can still time out" (eq :timed-out (getf (ev:job-snapshot job) :state))))
+      (ev:close-evaluator owner))))
+
 (defun restart-tests (target)
   (unless (eq target (wb::run-target *app*)) (click (find-id :target)))
   (replace-code "(restart-case
@@ -503,6 +521,8 @@
     (check "REPL history recalls the previous form" (equal "(list)" (ui-value (find-id :shell-input))))
     (setf (ui-value (find-id :shell-input)) "(* 6 7)")
     (click (find-id :repl-run)) (await-state :ok)
+    (check "Interactive live REPL jobs have no kill budget"
+      (null (ev::job-remaining (ev::evaluator-current (wb::evaluator *app*)))))
     (check "The header's Run evaluates the command line"
       (find "(* 6 7)" (generix.shell:shell-app-lines model) :key #'generix.shell::shell-line-raw :test #'search))
     (setf (ui-value (find-id :shell-input)) "printf 'hello from the Workbench\\n'")
@@ -556,7 +576,8 @@
          (let ((note (and id (or (assoc id *sw-notes* :test #'equal) (error "No note ~A" id)))))
            (cond (note
                   (when (and revision (not (equal revision (princ-to-string (fourth note)))))
-                    (error "Revision conflict: ~A changed on Switchyard" id))
+                    ;; Opaque for the structural (read-after-error) conflict test.
+                    (error "Update refused for ~A" id))
                   (setf (third note) content)
                   (incf (fourth note)))
                  (t (setf note (list (format nil "note-~D" (1+ (length *sw-notes*))) title content 1)
@@ -629,6 +650,16 @@
       (check "Ctrl+S atomically replaces the fixture page with the edited text"
         (and (equal "# A changed guide" (uiop:read-file-string path))
              (/= inode (sb-posix:stat-ino (sb-posix:stat path))) (not (ed:buffer-modified-p (note-buffer))))))
+    (let ((path (ed:buffer-pathname (note-buffer))))
+      (write-fixture "Skills/Guide.md" "# A changed GUide")
+      (ed:buffer-replace-text (note-buffer) "# A changed guide")
+      (wb::edited (note-view))
+      (check "An external edit of the same size blocks a silent local overwrite"
+        (and (handler-case (progn (wb::save-document *app* (note-buffer)) nil) (error () t))
+             (ed:buffer-modified-p (note-buffer)) (equal "# A changed GUide" (uiop:read-file-string path))))
+      (wb::save-document *app* (note-buffer) :force t)
+      (check "Explicit force saves the local page and advances its disk version"
+        (and (wb::save-document *app* (note-buffer)) (equal "# A changed guide" (uiop:read-file-string path)))))
     (key #xff0d #x04)
     (check "Ctrl+Enter in a note evaluates nothing" (and (null (wb::active-job *app*)) (eq :notes (mode))))
     (setf (ui-value filter) "") (pump)
@@ -749,12 +780,17 @@
           (and (equal "# Plan B" (ed:buffer-text (note-buffer))) (not (dirty)) (= 7 (publishes))
                (equal "Synced" (sync-label))))
         (type-in-note "g")
+        (check "Real Switchyard wording is recognized" (wb::conflict-message-p "Note modified elsewhere"))
+        (let ((entry (find (note-buffer) (wb::open-entries (wb::notes-model *app*)) :key #'wb::entry-buffer)))
+          (wb::accept-note-content *app* entry "# Plan C" "8")
+          (check "A late read cannot advance the base revision of a dirty note"
+            (and (equal "7" (wb::entry-revision entry)) (equal "g# Plan B" (ed:buffer-text (note-buffer))))))
         (sb-thread:with-mutex (*sw-lock*)
           (let ((note (assoc "plan" *sw-notes* :test #'equal)))
             (setf (third note) "# Plan C" (fourth note) 8)))
         (setf *now* (+ start 900000)) (pump) (wait-for-notes)
-        (check "A sync against a stale revision is refused and neither copy is lost"
-          (and (= 8 (publishes)) (equal "# Plan C" (sw-content "plan")) (dirty)
+        (check "A changed server revision is detected even with opaque CLI wording"
+          (and (>= (sw-count :read "plan") 3) (= 8 (publishes)) (equal "# Plan C" (sw-content "plan")) (dirty)
                (uiop:string-prefix-p "Conflict" (sync-label))))
         (setf *now* (+ start 2000000)) (pump 4)
         (check "A conflict is never retried on a timer" (and (= 8 (publishes)) (not (wb::notes-busy-p *app*))))
@@ -857,6 +893,44 @@
              (eq history (generix.shell:shell-app-history (wb::shell-model *app*)))
              (eq (find-id :shell) (ui-parent (ui-parent (generix.shell::shell-view (wb::shell-model *app*)))))
              (null (wb::notes-model *app*)))))))
+
+(defun outbox-tests ()
+  (flet ((files () (directory (merge-pathnames "*.note" wb:*notes-outbox-dir*))))
+    (open-note "Plan")
+    (let* ((before (sw-note "plan")) (base (princ-to-string (fourth before)))
+           (text (format nil "# Plan~%offline λ~%~%")))
+      (setf *sw-offline* t)
+      (ed:buffer-replace-text (note-buffer) text)
+      (wb::edited (note-view))
+      (check "An edit is durable before the next session step" (= 1 (length (files))))
+      (wb::close-notes *app*)
+      (check "Offline shutdown retains the journal and leaves the server untouched"
+        (and (= 1 (length (files))) (equal before (sw-note "plan"))))
+      (wb::open-notes *app*) (wait-for-notes)
+      (open-note "Plan")
+      (let ((entry (find (note-buffer) (wb::open-entries (wb::notes-model *app*)) :key #'wb::entry-buffer)))
+        (check "Reopen offline recovers the exact UTF-8 text and pinned revision"
+          (and entry (wb::entry-dirty-p entry) (equal base (wb::entry-revision entry))
+               (equal text (ed:buffer-text (note-buffer)))))
+        (setf *sw-offline* nil)
+        (wb::sync-entry-now *app* entry)
+        ;; No session step yet. The UI must own the base revision.
+        (loop repeat 2000 while (wb::note-worker (wb::notes-model *app*)) do (sleep .001))
+        (check "The worker posts success without touching the live base or journal"
+          (and (equal text (sw-content "plan")) (equal base (wb::entry-revision entry)) (files)))
+        (wait-for-notes)
+        (check "Acknowledged replay retires the outbox" (and (null (files)) (not (wb::entry-dirty-p entry)))))
+      (wb::refresh-notes *app*) (wait-for-notes)
+      (let ((gate (sb-thread:make-semaphore)))
+        (setf *sw-gate* gate)
+        (type-in-note "p")
+        (key #x73 #x04)
+        (type-in-note "q")
+        (sb-thread:signal-semaphore gate)
+        (wb::close-notes *app*)
+        (check "Closing during a publish flushes newer edits with the acknowledged revision"
+          (and (equal (concatenate 'string "pq" text) (sw-content "plan")) (null (files)))))
+      (wb::open-notes *app*) (wait-for-notes))))
 
 (defun flush-test ()
   "Closing the window with an unsent edit hands it to the worker once more."
@@ -973,9 +1047,9 @@ Edited here, in the Workbench. Nothing was sent while I typed.
              (pump 4)
              (if capture (capture-demo)
                  (progn (allocation-test) (studio-tests) (navigation-tests) (code-tests)
-                        (restart-tests :sandbox) (restart-tests :live) (edit-during-stop) (scroll-test)
+                        (debugger-timeout-test) (restart-tests :sandbox) (restart-tests :live) (edit-during-stop) (scroll-test)
                         (docs-tests) (new-tour-tests) (lifecycle-tests) (repl-tests)
-                        (notebook-tests) (sync-tests) (overlay-tests)))
+                        (notebook-tests) (sync-tests) (outbox-tests) (overlay-tests)))
              (let ((job (wb::active-job *app*)))
                (if capture
                    (window-close-request *win* (session-engine *session*))
@@ -988,6 +1062,7 @@ Edited here, in the Workbench. Nothing was sent while I typed.
 (let* ((dir (uiop:ensure-directory-pathname
              (sb-posix:mkdtemp (namestring (merge-pathnames "workbench-f3-XXXXXX" (uiop:temporary-directory))))))
        (wb:*notes-dir* dir)
+       (wb:*notes-outbox-dir* (merge-pathnames "outbox/" dir))
        (wb:*notes-clock-fn* (lambda () *now*))
        (generix.switchyard-app::*next-poll* most-positive-fixnum)
        (wb:*switchyard-notes-provider* 'fake-switchyard))
