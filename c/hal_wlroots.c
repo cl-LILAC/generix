@@ -141,6 +141,7 @@ typedef enum ctrl_kind {
     CTRL_INJECT_POINTER_MOTION,
     CTRL_INJECT_POINTER_BUTTON,
     CTRL_INJECT_KEY,
+    CTRL_INJECT_SWIPE,
     CTRL_CLIPBOARD_SET,
     CTRL_CURSOR_SHAPE,
     CTRL_SET_XKB_OPTIONS,
@@ -183,6 +184,8 @@ struct hal_surface_slot {
     bool                     xw_popup; /* management policy for this map */
     struct wl_listener       xw_geometry;
     struct wl_listener       xw_override;
+    struct wl_listener       xw_type;
+    struct wl_listener       xw_focus_in;
     bool                     client_decorated;
     struct wl_listener       set_decorations;
     bool                     xw_has_pos;
@@ -233,10 +236,8 @@ struct hal_keyboard {
     struct hal_ctx      *ctx;
     struct wlr_keyboard *wlr_keyboard;
     bool                 vt_down[12];
-    bool                 arrow_down[4];
-    bool                 switch_tab_down;
-    bool                 switch_escape_down;
-    bool                 alt_forwarded;
+    /* The press decides where the whole physical key sequence is delivered. */
+    enum { KEY_UP_IDLE, KEY_WM_DOWN, KEY_CLIENT_DOWN } delivery[KEY_CNT];
     struct wl_listener   modifiers;
     struct wl_listener   key;
     struct wl_listener   destroy;
@@ -353,6 +354,7 @@ struct hal_ctx {
     struct wl_listener           new_xdg_popup;
     struct wl_listener           new_toplevel_decoration;
     struct wl_listener           xdg_activation_request;
+    hal_handle_t                 offered_xw_focus;
     struct wl_listener           xw_ready;
     struct wl_listener           xw_new_surface;
     struct wl_listener           new_input;
@@ -1510,13 +1512,43 @@ static void on_request_set_primary_selection(struct wl_listener *listener, void 
     wlr_seat_set_primary_selection(ctx->seat, ev->source, ev->serial);
 }
 
+static bool xw_is_popup(const struct wlr_xwayland_surface *xs) {
+    static const enum wlr_xwayland_net_wm_window_type passive_types[] = {
+        WLR_XWAYLAND_NET_WM_WINDOW_TYPE_TOOLTIP, WLR_XWAYLAND_NET_WM_WINDOW_TYPE_POPUP_MENU,
+        WLR_XWAYLAND_NET_WM_WINDOW_TYPE_DROPDOWN_MENU, WLR_XWAYLAND_NET_WM_WINDOW_TYPE_COMBO,
+        WLR_XWAYLAND_NET_WM_WINDOW_TYPE_NOTIFICATION, WLR_XWAYLAND_NET_WM_WINDOW_TYPE_DND,
+        WLR_XWAYLAND_NET_WM_WINDOW_TYPE_SPLASH,
+    };
+    if (xs->override_redirect) return true;
+    /* wlroots resolves and caches these atoms for the lifetime of its XWM. */
+    for (size_t i = 0; i < sizeof(passive_types) / sizeof(passive_types[0]); ++i)
+        if (wlr_xwayland_surface_has_window_type(xs, passive_types[i])) return true;
+    return false;
+}
+
+static void enter_keyboard_focus(hal_ctx_t *ctx, struct wlr_surface *surface) {
+    struct wlr_keyboard *kb = wlr_seat_get_keyboard(ctx->seat);
+    struct wlr_keyboard_modifiers empty = {0};
+    /* A held compositor shortcut must never seed repeat in the new client. */
+    wlr_seat_keyboard_notify_enter(ctx->seat, surface, NULL, 0, kb ? &kb->modifiers : &empty);
+}
+
+static void on_xw_focus_in(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct hal_surface_slot *slot = wl_container_of(listener, slot, xw_focus_in);
+    if (!slot->mapped || slot->xw_popup || slot->ctx->offered_xw_focus != slot->handle) return;
+    slot->ctx->offered_xw_focus = HAL_HANDLE_NULL;
+    wlr_xwayland_surface_activate(slot->xsurface, true);
+    enter_keyboard_focus(slot->ctx, slot->xsurface->surface);
+}
+
 static void on_xw_surface_map(struct wl_listener *listener, void *data) {
     (void)data;
     struct hal_surface_slot *slot = wl_container_of(listener, slot, map);
     hal_ctx_t *ctx = slot->ctx;
     struct wlr_xwayland_surface *xs = slot->xsurface;
     slot->mapped = true;
-    slot->xw_popup = xs->override_redirect;
+    slot->xw_popup = xw_is_popup(xs);
 
     if (xs->surface && !slot->scene_tree) {
         struct wlr_scene_tree *parent = slot->xw_popup ? ctx->layer_xw_popups : ctx->layer_windows;
@@ -1557,6 +1589,7 @@ static void on_xw_surface_map(struct wl_listener *listener, void *data) {
 static void on_xw_surface_unmap(struct wl_listener *listener, void *data) {
     (void)data;
     struct hal_surface_slot *slot = wl_container_of(listener, slot, unmap);
+    if (slot->ctx->offered_xw_focus == slot->handle) slot->ctx->offered_xw_focus = HAL_HANDLE_NULL;
     slot->mapped = false;
     slot->xw_has_pos = false;
     slot->xw_has_size = false;
@@ -1594,15 +1627,28 @@ static void on_xw_dissociate(struct wl_listener *listener, void *data) {
     }
 }
 
-static void on_xw_override(struct wl_listener *listener, void *data) {
-    struct hal_surface_slot *slot = wl_container_of(listener, slot, xw_override);
-    if (!slot->mapped || slot->xw_popup == slot->xsurface->override_redirect) return;
+static void update_xw_role(struct hal_surface_slot *slot, void *data) {
+    if (!slot->mapped || slot->xw_popup == xw_is_popup(slot->xsurface)) return;
 
     /* A mapped X window can change roles. Retire its previous identity so
      * queued configure/focus operations cannot target the replacement. */
+    if (slot->ctx->seat->keyboard_state.focused_surface == slot->xsurface->surface) {
+        wlr_seat_keyboard_notify_clear_focus(slot->ctx->seat);
+        wlr_xwayland_surface_activate(slot->xsurface, false);
+    }
     on_xw_surface_unmap(&slot->unmap, data);
     slot->handle = make_handle(++slot->gen, handle_index(slot->handle));
     on_xw_surface_map(&slot->map, data);
+}
+
+static void on_xw_override(struct wl_listener *listener, void *data) {
+    struct hal_surface_slot *slot = wl_container_of(listener, slot, xw_override);
+    update_xw_role(slot, data);
+}
+
+static void on_xw_type(struct wl_listener *listener, void *data) {
+    struct hal_surface_slot *slot = wl_container_of(listener, slot, xw_type);
+    update_xw_role(slot, data);
 }
 
 static void on_xw_geometry(struct wl_listener *listener, void *data) {
@@ -1616,7 +1662,7 @@ static void on_xw_request_configure(struct wl_listener *listener, void *data) {
     struct wlr_xwayland_surface_configure_event *ev = data;
     struct hal_surface_slot *slot = wl_container_of(listener, slot, xw_request_configure);
     if (!slot || !slot->xsurface || !ev->width || !ev->height) return;
-    if (slot->xsurface->override_redirect || !slot->mapped) {
+    if (slot->xw_popup || !slot->mapped) {
         wlr_xwayland_surface_configure(slot->xsurface, ev->x, ev->y, ev->width, ev->height);
         return;
     }
@@ -1707,6 +1753,8 @@ static void on_xw_destroy(struct wl_listener *listener, void *data) {
     wl_list_remove(&slot->xw_dissociate.link);
     wl_list_remove(&slot->xw_geometry.link);
     wl_list_remove(&slot->xw_override.link);
+    wl_list_remove(&slot->xw_type.link);
+    wl_list_remove(&slot->xw_focus_in.link);
     wl_list_remove(&slot->xw_request_configure.link);
     wl_list_remove(&slot->request_maximize.link);
     wl_list_remove(&slot->request_minimize.link);
@@ -1776,7 +1824,11 @@ static void on_xw_new_surface(struct wl_listener *listener, void *data) {
     slot->xsurface = xsurf;
     slot->scene_tree = NULL;
 
-    slot->xw_popup = xsurf->override_redirect;
+    slot->xw_popup = xw_is_popup(xsurf);
+    slot->xw_type.notify = on_xw_type;
+    wl_signal_add(&xsurf->events.set_window_type, &slot->xw_type);
+    slot->xw_focus_in.notify = on_xw_focus_in;
+    wl_signal_add(&xsurf->events.focus_in, &slot->xw_focus_in);
     slot->xw_override.notify = on_xw_override;
     wl_signal_add(&xsurf->events.set_override_redirect, &slot->xw_override);
     slot->xw_geometry.notify = on_xw_geometry;
@@ -1915,11 +1967,11 @@ static void on_keyboard_key(struct wl_listener *listener, void *data) {
     case KEY_UP: arrow = 2; break;
     case KEY_DOWN: arrow = 3; break;
     }
-    bool reserved_arrow = arrow < 4 && ((mods & WLR_MODIFIER_LOGO) || kb->arrow_down[arrow]);
+    bool reserved_arrow = arrow < 4 && ((mods & WLR_MODIFIER_LOGO) ||
+                                       kb->delivery[kev->keycode] == KEY_WM_DOWN);
     if (reserved_arrow) {
         static const uint32_t arrows[] = { XKB_KEY_Left, XKB_KEY_Right, XKB_KEY_Up, XKB_KEY_Down };
         keysym = arrows[arrow];
-        kb->arrow_down[arrow] = state == HAL_KEY_PRESSED;
     }
 
     uint32_t em_code = atomic_load_explicit(&ctx->emergency_keycode, memory_order_relaxed);
@@ -1935,22 +1987,18 @@ static void on_keyboard_key(struct wl_listener *listener, void *data) {
     }
     ring_push_event(ctx, &ev);
 
-    /* Forward to focused Wayland client only when Lisp isn't grabbing keyboard or using Super chord */
+    /* Route the press once. Modifier and grab changes cannot split a key pair. */
     uint32_t grab = atomic_load_explicit(&ctx->input_grab_flags, memory_order_relaxed);
     bool is_super = (mods & WLR_MODIFIER_LOGO) != 0;
-    bool tab = kev->keycode == KEY_TAB;
-    bool alt = keysym == XKB_KEY_Alt_L || keysym == XKB_KEY_Alt_R;
-    bool alt_release = alt && state == HAL_KEY_RELEASED && kb->alt_forwarded;
-    bool switch_chord = tab && ((mods & WLR_MODIFIER_ALT) || kb->switch_tab_down);
-    if (switch_chord) kb->switch_tab_down = state == HAL_KEY_PRESSED;
-    if (keysym == XKB_KEY_Escape && (grab & HAL_GRAB_KEYBOARD) && state == HAL_KEY_PRESSED)
-        kb->switch_escape_down = true;
-    if (keysym == XKB_KEY_Escape && state == HAL_KEY_RELEASED && kb->switch_escape_down) {
-        kb->switch_escape_down = false;
-        switch_chord = true;
+    bool switch_chord = kev->keycode == KEY_TAB && (mods & WLR_MODIFIER_ALT);
+    bool forward = !(is_super || reserved_arrow || switch_chord || (grab & HAL_GRAB_KEYBOARD));
+    if (kev->keycode < KEY_CNT) {
+        if (state == HAL_KEY_PRESSED && kb->delivery[kev->keycode] == KEY_UP_IDLE)
+            kb->delivery[kev->keycode] = forward ? KEY_CLIENT_DOWN : KEY_WM_DOWN;
+        forward = kb->delivery[kev->keycode] == KEY_CLIENT_DOWN;
+        if (state == HAL_KEY_RELEASED) kb->delivery[kev->keycode] = KEY_UP_IDLE;
     }
-    if ((!(grab & HAL_GRAB_KEYBOARD) || alt_release) && !is_super && !reserved_arrow && !switch_chord) {
-        if (alt) kb->alt_forwarded = state == HAL_KEY_PRESSED;
+    if (forward) {
         wlr_seat_set_keyboard(ctx->seat, kb->wlr_keyboard);
         wlr_seat_keyboard_notify_key(ctx->seat, kev->time_msec, kev->keycode, kev->state);
     }
@@ -2120,10 +2168,114 @@ static void on_cursor_axis(struct wl_listener *listener, void *data) {
     }
 }
 
+/* End events omit the finger count. Keep it on the originating pointer
+ * so simultaneous gestures on different touchpads cannot overwrite it. */
+struct hal_touchpad {
+    hal_ctx_t *ctx;
+    uint32_t swipe_fingers, pinch_fingers;
+    struct wl_listener swipe_begin, swipe_update, swipe_end;
+    struct wl_listener pinch_begin, pinch_update, pinch_end;
+    struct wl_listener destroy;
+};
+
+static void emit_gesture(hal_ctx_t *ctx, hal_event_kind_t kind, hal_gesture_phase_t phase,
+                         uint32_t fingers, float dx, float dy, float scale, float rotation,
+                         bool cancelled) {
+    hal_event_t ev = {.kind = kind, .time_ns = monotonic_ns(), .target = ctx->primary_seat,
+                      .u.gesture = {phase, fingers, cancelled, dx, dy, scale, rotation}};
+    ring_push_event(ctx, &ev);
+}
+
+static void on_swipe_begin(struct wl_listener *listener, void *data) {
+    struct hal_touchpad *pad = wl_container_of(listener, pad, swipe_begin);
+    const struct wlr_pointer_swipe_begin_event *ev = data;
+    pad->swipe_fingers = ev->fingers;
+    emit_gesture(pad->ctx, HAL_EV_GESTURE_SWIPE, HAL_GESTURE_BEGIN,
+                 ev->fingers, 0, 0, 1, 0, false);
+}
+
+static void on_swipe_update(struct wl_listener *listener, void *data) {
+    struct hal_touchpad *pad = wl_container_of(listener, pad, swipe_update);
+    const struct wlr_pointer_swipe_update_event *ev = data;
+    emit_gesture(pad->ctx, HAL_EV_GESTURE_SWIPE, HAL_GESTURE_UPDATE,
+                 ev->fingers, ev->dx, ev->dy, 1, 0, false);
+}
+
+static void on_swipe_end(struct wl_listener *listener, void *data) {
+    struct hal_touchpad *pad = wl_container_of(listener, pad, swipe_end);
+    const struct wlr_pointer_swipe_end_event *ev = data;
+    emit_gesture(pad->ctx, HAL_EV_GESTURE_SWIPE, HAL_GESTURE_END,
+                 pad->swipe_fingers, 0, 0, 1, 0, ev->cancelled);
+    pad->swipe_fingers = 0;
+}
+
+static void on_pinch_begin(struct wl_listener *listener, void *data) {
+    struct hal_touchpad *pad = wl_container_of(listener, pad, pinch_begin);
+    const struct wlr_pointer_pinch_begin_event *ev = data;
+    pad->pinch_fingers = ev->fingers;
+    emit_gesture(pad->ctx, HAL_EV_GESTURE_PINCH, HAL_GESTURE_BEGIN,
+                 ev->fingers, 0, 0, 1, 0, false);
+}
+
+static void on_pinch_update(struct wl_listener *listener, void *data) {
+    struct hal_touchpad *pad = wl_container_of(listener, pad, pinch_update);
+    const struct wlr_pointer_pinch_update_event *ev = data;
+    emit_gesture(pad->ctx, HAL_EV_GESTURE_PINCH, HAL_GESTURE_UPDATE,
+                 ev->fingers, ev->dx, ev->dy, ev->scale, ev->rotation, false);
+}
+
+static void on_pinch_end(struct wl_listener *listener, void *data) {
+    struct hal_touchpad *pad = wl_container_of(listener, pad, pinch_end);
+    const struct wlr_pointer_pinch_end_event *ev = data;
+    emit_gesture(pad->ctx, HAL_EV_GESTURE_PINCH, HAL_GESTURE_END,
+                 pad->pinch_fingers, 0, 0, 1, 0, ev->cancelled);
+    pad->pinch_fingers = 0;
+}
+
+static void on_touchpad_destroy(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct hal_touchpad *pad = wl_container_of(listener, pad, destroy);
+    if (pad->swipe_fingers)
+        emit_gesture(pad->ctx, HAL_EV_GESTURE_SWIPE, HAL_GESTURE_END,
+                     pad->swipe_fingers, 0, 0, 1, 0, true);
+    if (pad->pinch_fingers)
+        emit_gesture(pad->ctx, HAL_EV_GESTURE_PINCH, HAL_GESTURE_END,
+                     pad->pinch_fingers, 0, 0, 1, 0, true);
+    wl_list_remove(&pad->swipe_begin.link);
+    wl_list_remove(&pad->swipe_update.link);
+    wl_list_remove(&pad->swipe_end.link);
+    wl_list_remove(&pad->pinch_begin.link);
+    wl_list_remove(&pad->pinch_update.link);
+    wl_list_remove(&pad->pinch_end.link);
+    wl_list_remove(&pad->destroy.link);
+    free(pad);
+}
+
+static void listen_for_gestures(hal_ctx_t *ctx, struct wlr_pointer *pointer) {
+    struct hal_touchpad *pad = calloc(1, sizeof(*pad));
+    if (!pad) return;
+    pad->ctx = ctx;
+    pad->swipe_begin.notify = on_swipe_begin;
+    wl_signal_add(&pointer->events.swipe_begin, &pad->swipe_begin);
+    pad->swipe_update.notify = on_swipe_update;
+    wl_signal_add(&pointer->events.swipe_update, &pad->swipe_update);
+    pad->swipe_end.notify = on_swipe_end;
+    wl_signal_add(&pointer->events.swipe_end, &pad->swipe_end);
+    pad->pinch_begin.notify = on_pinch_begin;
+    wl_signal_add(&pointer->events.pinch_begin, &pad->pinch_begin);
+    pad->pinch_update.notify = on_pinch_update;
+    wl_signal_add(&pointer->events.pinch_update, &pad->pinch_update);
+    pad->pinch_end.notify = on_pinch_end;
+    wl_signal_add(&pointer->events.pinch_end, &pad->pinch_end);
+    pad->destroy.notify = on_touchpad_destroy;
+    wl_signal_add(&pointer->base.events.destroy, &pad->destroy);
+}
+
 static void on_new_input(struct wl_listener *listener, void *data) {
     hal_ctx_t *ctx = wl_container_of(listener, ctx, new_input);
     struct wlr_input_device *device = data;
     if (device->type == WLR_INPUT_DEVICE_POINTER) {
+        listen_for_gestures(ctx, wlr_pointer_from_input_device(device));
         wlr_cursor_attach_input_device(ctx->cursor, device);
         wlr_seat_set_capabilities(ctx->seat, WL_SEAT_CAPABILITY_KEYBOARD | WL_SEAT_CAPABILITY_POINTER);
     } else if (device->type == WLR_INPUT_DEVICE_KEYBOARD) {
@@ -2208,31 +2360,39 @@ static int on_ctrl_readable(int fd, uint32_t mask, void *data) {
                     slot->xw_h = ch;
                     wlr_xwayland_surface_configure(slot->xsurface, cx, cy, cw, ch);
                 }
+                /* X activation changes X input focus. A geometry transaction
+                 * for a background window must not redirect keyboard input. */
                 wlr_xwayland_surface_set_fullscreen(slot->xsurface, fullscreen);
                 wlr_xwayland_surface_set_maximized(slot->xsurface, maximized, maximized);
-                wlr_xwayland_surface_activate(slot->xsurface, activated);
             }
             break;
         }
         case CTRL_SURFACE_FOCUS: {
-            if (msg.handle == HAL_HANDLE_NULL) {
+            if (!msg.handle) {
+                ctx->offered_xw_focus = HAL_HANDLE_NULL;
                 wlr_seat_keyboard_notify_clear_focus(ctx->seat);
                 break;
             }
             struct hal_surface_slot *slot = find_surface(ctx, msg.handle);
-            if (slot && !slot->is_xwayland && slot->toplevel && slot->mapped) {
+            if (!slot || !slot->mapped || (slot->is_xwayland && slot->xw_popup)) break;
+            ctx->offered_xw_focus = HAL_HANDLE_NULL;
+            if (!slot->is_xwayland && slot->toplevel) {
                 wlr_xdg_toplevel_set_activated(slot->toplevel, true);
-                struct wlr_keyboard *kb = wlr_seat_get_keyboard(ctx->seat);
-                if (kb) {
-                    wlr_seat_keyboard_notify_enter(ctx->seat, slot->toplevel->base->surface,
-                                                   kb->keycodes, kb->num_keycodes, &kb->modifiers);
-                }
-            } else if (slot && slot->is_xwayland && !slot->xw_popup && slot->xsurface && slot->mapped && slot->xsurface->surface) {
-                wlr_xwayland_surface_activate(slot->xsurface, true);
-                struct wlr_keyboard *kb = wlr_seat_get_keyboard(ctx->seat);
-                if (kb) {
-                    wlr_seat_keyboard_notify_enter(ctx->seat, slot->xsurface->surface,
-                                                   kb->keycodes, kb->num_keycodes, &kb->modifiers);
+                enter_keyboard_focus(ctx, slot->toplevel->base->surface);
+            } else if (slot->xsurface && slot->xsurface->surface) {
+                struct wlr_xwayland_surface *xs = slot->xsurface;
+                enum wlr_xwayland_icccm_input_model model = wlr_xwayland_surface_icccm_input_model(xs);
+                if (model == WLR_ICCCM_INPUT_MODEL_NONE) {
+                    wlr_seat_keyboard_notify_clear_focus(ctx->seat);
+                } else if (model == WLR_ICCCM_INPUT_MODEL_GLOBAL) {
+                    if (ctx->seat->keyboard_state.focused_surface != xs->surface) {
+                        wlr_seat_keyboard_notify_clear_focus(ctx->seat);
+                        ctx->offered_xw_focus = slot->handle;
+                        wlr_xwayland_surface_offer_focus(xs);
+                    }
+                } else {
+                    wlr_xwayland_surface_activate(xs, true);
+                    enter_keyboard_focus(ctx, xs->surface);
                 }
             }
             break;
@@ -2285,6 +2445,9 @@ static int on_ctrl_readable(int fd, uint32_t mask, void *data) {
             ring_push_event(ctx, &ev);
             break;
         }
+        case CTRL_INJECT_SWIPE:
+            emit_gesture(ctx, HAL_EV_GESTURE_SWIPE, msg.a, msg.b, msg.fx, msg.fy, 1, 0, msg.c);
+            break;
         case CTRL_INJECT_KEY: {
             hal_event_t ev;
             memset(&ev, 0, sizeof(ev));
@@ -2314,11 +2477,16 @@ static int on_ctrl_readable(int fd, uint32_t mask, void *data) {
             }
             break;
         case CTRL_SET_XKB_OPTIONS: {
+            struct wlr_keyboard *active = wlr_seat_get_keyboard(ctx->seat);
             struct hal_keyboard *kb;
             wl_list_for_each(kb, &ctx->keyboards, link) {
                 apply_xkb_keymap_to_keyboard(ctx, kb);
-                wlr_seat_set_keyboard(ctx->seat, kb->wlr_keyboard);
-                wlr_seat_keyboard_notify_modifiers(ctx->seat, &kb->wlr_keyboard->modifiers);
+            }
+            /* Refresh the selected device without replacing it with the last
+             * keyboard enumerated (often an idle consumer-control interface). */
+            if (active) {
+                wlr_seat_set_keyboard(ctx->seat, active);
+                wlr_seat_keyboard_notify_modifiers(ctx->seat, &active->modifiers);
             }
             break;
         }
@@ -3267,6 +3435,14 @@ void hal_inject_pointer_button(hal_ctx_t *ctx, uint32_t button, uint32_t state,
         .c = modifiers,
     };
     push_ctrl(ctx, msg);
+}
+
+void hal_inject_gesture_swipe(hal_ctx_t *ctx, uint32_t phase, uint32_t fingers,
+                              float dx, float dy, uint32_t cancelled) {
+    if (!ctx || phase > HAL_GESTURE_END) return;
+    /* The Wayland event loop is the sole producer of this backend's ring. */
+    push_ctrl(ctx, (ctrl_msg_t){.kind = CTRL_INJECT_SWIPE, .a = phase, .b = fingers,
+                                .c = !!cancelled, .fx = dx, .fy = dy});
 }
 
 void hal_inject_key(hal_ctx_t *ctx, uint32_t keycode, uint32_t keysym,

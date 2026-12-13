@@ -39,14 +39,14 @@ fi
 FEDORA_VERSION="${FEDORA_VERSION:-45}"
 
 BASE_IMAGE="${BASE_IMAGE:-registry.fedoraproject.org/fedora:${FEDORA_VERSION}}"
-IMAGE_TAG="${GENERIX_BUILD_IMAGE:-localhost/generix-build:fedora-${FEDORA_VERSION}}"
+IMAGE_TAG="${GENERIX_BUILD_IMAGE:-localhost/generix-build:fedora-${FEDORA_VERSION}-cxx}"
 
 if [[ "$REBUILD_IMAGE" -eq 1 ]] || ! "$RUNTIME" image exists "$IMAGE_TAG" 2>/dev/null; then
     echo "==> Building cached container image ${IMAGE_TAG} (base: ${BASE_IMAGE})..."
     "$RUNTIME" build -t "$IMAGE_TAG" - <<EOF
 FROM ${BASE_IMAGE}
 RUN dnf install -y --setopt=install_weak_deps=False \
-        gcc make pkgconf-pkg-config \
+        gcc gcc-c++ make pkgconf-pkg-config \
         wayland-devel wayland-protocols-devel \
         wlroots-devel libxkbcommon-devel pixman-devel \
         libdrm-devel freetype-devel \
@@ -54,9 +54,20 @@ RUN dnf install -y --setopt=install_weak_deps=False \
 EOF
 fi
 
+mounts=(-v "${REPO_DIR}:/src${MOUNT_OPT}")
+make_vars=()
+for candidate in "${SIDE2_DIR:-}" "${REPO_DIR}/../../side2" /home/swatson/Repos/side2; do
+    if [[ -n "$candidate" && -f "$candidate/shared/protocol.cpp" ]]; then
+        side2_root="$(cd -- "$candidate" && pwd -P)"
+        mounts+=(-v "${side2_root}:/side2:ro")
+        make_vars+=(SIDE2_DIR=/side2)
+        break
+    fi
+done
+
 echo "==> Building [${TARGETS[*]}] inside ${IMAGE_TAG}..."
 exec "$RUNTIME" run --rm \
-    -v "${REPO_DIR}:/src${MOUNT_OPT}" \
+    "${mounts[@]}" \
     -w /src \
     "$IMAGE_TAG" \
-    make "${TARGETS[@]}"
+    make "${make_vars[@]}" "${TARGETS[@]}"

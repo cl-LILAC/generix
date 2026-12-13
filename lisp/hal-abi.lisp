@@ -24,6 +24,16 @@
 (defconstant +hal-ev-pointer-motion+  17)
 (defconstant +hal-ev-pointer-button+  18)
 (defconstant +hal-ev-pointer-axis+    19)
+(defconstant +hal-ev-gesture-swipe+   20)
+(defconstant +hal-ev-gesture-pinch+   21)
+(defconstant +hal-gesture-begin+       0)
+(defconstant +hal-gesture-update+      1)
+(defconstant +hal-gesture-end+         2)
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(+hal-ev-gesture-swipe+ +hal-ev-gesture-pinch+ +hal-gesture-begin+
+            +hal-gesture-update+ +hal-gesture-end+ hal-inject-gesture-swipe
+            hal-ev-gesture-phase hal-ev-gesture-fingers hal-ev-gesture-cancelled
+            hal-ev-gesture-dx hal-ev-gesture-dy hal-ev-gesture-scale hal-ev-gesture-rotation)))
 (defconstant +hal-ev-surface-map+     32)
 (defconstant +hal-ev-surface-unmap+   33)
 (defconstant +hal-ev-surface-commit+  34)
@@ -281,6 +291,10 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
   (state (sb-alien:unsigned 32))
   (modifiers (sb-alien:unsigned 32)))
 
+(sb-alien:define-alien-routine ("hal_inject_gesture_swipe" %hal-inject-gesture-swipe) sb-alien:void
+  (ctx sb-sys:system-area-pointer) (phase (sb-alien:unsigned 32)) (fingers (sb-alien:unsigned 32))
+  (dx sb-alien:single-float) (dy sb-alien:single-float) (cancelled (sb-alien:unsigned 32)))
+
 (sb-alien:define-alien-routine ("hal_inject_key" %hal-inject-key)
     sb-alien:void
   (ctx sb-sys:system-area-pointer)
@@ -416,6 +430,16 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
                  event-surface-map-title-off event-surface-map-title-len
                  event-surface-meta-title-off event-surface-meta-title-len
                  event-surface-meta-app-id-off event-surface-meta-app-id-len))
+
+(declaim (inline hal-ev-gesture-phase hal-ev-gesture-fingers hal-ev-gesture-cancelled
+                 hal-ev-gesture-dx hal-ev-gesture-dy hal-ev-gesture-scale hal-ev-gesture-rotation))
+(defun hal-ev-gesture-phase (sap)     (sb-sys:sap-ref-32 sap 24))
+(defun hal-ev-gesture-fingers (sap)   (sb-sys:sap-ref-32 sap 28))
+(defun hal-ev-gesture-cancelled (sap) (sb-sys:sap-ref-32 sap 32))
+(defun hal-ev-gesture-dx (sap)        (sb-sys:sap-ref-single sap 36))
+(defun hal-ev-gesture-dy (sap)        (sb-sys:sap-ref-single sap 40))
+(defun hal-ev-gesture-scale (sap)     (sb-sys:sap-ref-single sap 44))
+(defun hal-ev-gesture-rotation (sap)  (sb-sys:sap-ref-single sap 48))
 
 (defun event-kind (sap)        (sb-sys:sap-ref-32 sap 0))
 (defun event-flags (sap)       (sb-sys:sap-ref-32 sap 4))
@@ -558,8 +582,21 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
    (layout         :initarg :layout :reader c-hal-backend-layout)
    (ring-sap       :initarg :ring-sap :reader c-hal-backend-ring-sap)
    (events-sap     :initarg :events-sap :reader c-hal-backend-events-sap)
+   (event-slots    :reader c-hal-backend-event-slots)
    (strings-sap    :initarg :strings-sap :reader c-hal-backend-strings-sap)
    (fbuf-off-ops   :initarg :fbuf-off-ops :reader c-hal-backend-fbuf-off-ops)))
+
+;; An indirect callback takes a boxed SAP. The ring never moves: box each
+;; address once, including when this class is updated in a running image.
+(defmethod shared-initialize :after ((backend c-hal-backend) slot-names &key)
+  (declare (ignore slot-names))
+  (unless (slot-boundp backend 'event-slots)
+    (sb-vm:without-arena
+      (let ((slots (make-array +hal-event-ring-capacity+))
+            (base (c-hal-backend-events-sap backend)))
+        (dotimes (i (length slots))
+          (setf (svref slots i) (sb-sys:sap+ base (* i +hal-event-size+))))
+        (setf (slot-value backend 'event-slots) slots)))))
 
 (defun make-c-hal-backend (&key (nested-p nil) (headless-p t)
                                 (width 1920) (height 1080) (refresh-hz 120))
@@ -608,7 +645,7 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
            (optimize (speed 3) (safety 1)))
   (let* ((layout (c-hal-backend-layout backend))
          (ring-sap (c-hal-backend-ring-sap backend))
-         (events-sap (c-hal-backend-events-sap backend))
+         (event-slots (the simple-vector (c-hal-backend-event-slots backend)))
          (strings-sap (c-hal-backend-strings-sap backend))
          (off-write (hal-layout-ring-off-write layout))
          (off-read (hal-layout-ring-off-read layout))
@@ -619,10 +656,8 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
              (type fixnum count))
     (sb-thread:barrier (:read))
     (loop while (/= r w) do
-      (let* ((slot (logand r +hal-event-ring-mask+))
-             (ev-off (the (unsigned-byte 32) (* slot +hal-event-size+)))
-             (ev-sap (sb-sys:sap+ events-sap ev-off)))
-        (funcall handler-fn ev-sap strings-sap)
+      (let ((slot (logand r +hal-event-ring-mask+)))
+        (funcall handler-fn (svref event-slots slot) strings-sap)
         (setf r (logand (1+ r) #xFFFFFFFF))
         (incf count)))
     (when (> count 0)
@@ -747,6 +782,11 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
 
 (defun hal-inject-pointer-button (backend button state &optional (modifiers 0))
   (%hal-inject-pointer-button (c-hal-backend-ctx backend) button state modifiers))
+
+(defun hal-inject-gesture-swipe (backend phase fingers dx dy cancelled)
+  (%hal-inject-gesture-swipe (c-hal-backend-ctx backend) phase fingers
+                             (float dx 1f0) (float dy 1f0)
+                             (if (or (null cancelled) (eql cancelled 0)) 0 1)))
 
 (defun hal-inject-key (backend keycode keysym modifiers state)
   (%hal-inject-key (c-hal-backend-ctx backend) keycode keysym modifiers state))

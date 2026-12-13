@@ -38,6 +38,8 @@ typedef enum hal_event_kind {
     HAL_EV_POINTER_MOTION  = 17,
     HAL_EV_POINTER_BUTTON  = 18,
     HAL_EV_POINTER_AXIS    = 19,
+    HAL_EV_GESTURE_SWIPE   = 20,
+    HAL_EV_GESTURE_PINCH   = 21,
 
     HAL_EV_SURFACE_MAP     = 32,
     HAL_EV_SURFACE_UNMAP   = 33,
@@ -47,6 +49,10 @@ typedef enum hal_event_kind {
 
     HAL_EV_EMERGENCY_RESET = 255
 } hal_event_kind_t;
+
+typedef enum hal_gesture_phase {
+    HAL_GESTURE_BEGIN, HAL_GESTURE_UPDATE, HAL_GESTURE_END
+} hal_gesture_phase_t;
 
 typedef enum hal_key_state {
     HAL_KEY_RELEASED = 0,
@@ -112,6 +118,11 @@ typedef struct hal_event {
             float    dy;
         } pointer_axis;
         struct {
+            uint32_t phase, fingers, cancelled; /* hal_gesture_phase_t; cancelled is 0/1 */
+            float dx, dy;                       /* delta since the previous update */
+            float scale, rotation;              /* scale since begin, clockwise delta in degrees */
+        } gesture;
+        struct {
             hal_handle_t parent;
             uint32_t kind;
             uint32_t init_w;
@@ -145,6 +156,7 @@ typedef struct hal_event {
 } hal_event_t;
 
 _Static_assert(sizeof(hal_event_t) == 64, "hal_event_t must be exactly 64 bytes");
+_Static_assert(offsetof(hal_event_t, u.gesture.rotation) == 48, "gesture fields must match the Lisp ABI");
 _Static_assert(offsetof(hal_event_t, target) == 16, "hal_event_t.target offset must be 16");
 _Static_assert(offsetof(hal_event_t, u) == 24, "hal_event_t.u offset must be 24");
 
@@ -335,6 +347,8 @@ int          hal_capture_rgba(hal_ctx_t *ctx, hal_handle_t output_id,
 void         hal_inject_pointer_motion(hal_ctx_t *ctx, float abs_x, float abs_y);
 void         hal_inject_pointer_button(hal_ctx_t *ctx, uint32_t button, uint32_t state,
                                        uint32_t modifiers);
+void         hal_inject_gesture_swipe(hal_ctx_t *ctx, uint32_t phase, uint32_t fingers,
+                                      float dx, float dy, uint32_t cancelled);
 void         hal_inject_key(hal_ctx_t *ctx, uint32_t keycode, uint32_t keysym,
                             uint32_t modifiers, uint32_t state);
 

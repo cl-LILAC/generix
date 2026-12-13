@@ -441,6 +441,16 @@ void hal_inject_pointer_button(hal_ctx_t *ctx, uint32_t button, uint32_t state,
     pthread_mutex_unlock(&ctx->producer_lock);
 }
 
+void hal_inject_gesture_swipe(hal_ctx_t *ctx, uint32_t phase, uint32_t fingers,
+                              float dx, float dy, uint32_t cancelled) {
+    if (!ctx || phase > HAL_GESTURE_END) return;
+    hal_event_t ev = {.kind = HAL_EV_GESTURE_SWIPE, .target = ctx->primary_seat,
+                      .time_ns = monotonic_ns(), .u.gesture = {phase, fingers, !!cancelled, dx, dy, 1, 0}};
+    pthread_mutex_lock(&ctx->producer_lock);
+    ring_push_event_locked(ctx, &ev);
+    pthread_mutex_unlock(&ctx->producer_lock);
+}
+
 void hal_inject_key(hal_ctx_t *ctx, uint32_t keycode, uint32_t keysym,
                     uint32_t modifiers, uint32_t state) {
     hal_mock_inject_key(ctx, keycode, keysym, modifiers, state);
