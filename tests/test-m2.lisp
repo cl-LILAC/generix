@@ -87,10 +87,10 @@ open(sys.argv[2], 'wb').write(png)"
     (hal-inject-pointer-motion (session-backend session) (float x 1f0) (float y 1f0))
     (pump session 2 .01)))
 
-(defun click-widget (session window node button)
+(defun click-widget (session window node button &optional (mods 0))
   (move-to-widget session window node)
   (dolist (state '(1 0))
-    (hal-inject-pointer-button (session-backend session) button state 0)
+    (hal-inject-pointer-button (session-backend session) button state mods)
     (pump session 2 .01)))
 
 (defun native-app-tests (session)
@@ -107,8 +107,8 @@ open(sys.argv[2], 'wb').write(png)"
              (click-widget session lw chip 274)
              (check "Middle click splices the actual NIL result"
                     (equal '(nil t) (multiple-value-list (gethash 1 (listener-app-splice-table listener)))))
-             (click-widget session lw chip 273)
-             (check "Right click inspects NIL as a value"
+             (click-widget session lw chip 273 #x40)
+             (check "Super+right click inspects NIL as a value"
                     (and (null (inspector-app-target inspector))
                          (find-widget (second roots) (lambda (n) (equal "Value   NIL" (ui-label-text n)))))))
            (setf (examiner-app-section examiner) :apps)

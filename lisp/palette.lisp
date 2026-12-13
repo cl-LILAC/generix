@@ -1,5 +1,7 @@
 (in-package #:generix.palette)
 
+(defvar generix.session:*active-session*)
+
 ;;; ---------------------------------------------------------------------------
 ;;; 1. Palette Candidate Model & Fuzzy Matcher
 ;;; ---------------------------------------------------------------------------
@@ -260,6 +262,30 @@
           (palette-results app) (mapcar #'cdr scored)
           (palette-selected-index app) 0)))
 
+(defun native-launch-item (descriptor engine &key command-palette-p)
+  ;; Prefer the app's opening command: it knows about singleton windows,
+  ;; workspace membership, and app-specific initialization.
+  (let* ((name (application-name descriptor))
+         (opener (or (cdr (assoc (symbol-name name)
+                                 '(("LISP-WORKBENCH" . "OPEN-WORKBENCH") ("WM-SETTINGS" . "OPEN-SETTINGS")
+                                   ("DOCUMENT-EXAMINER" . "LAUNCH-DOCS-WINDOW") ("LISP-EDITOR" . "OPEN-EDITOR")
+                                   ("LISP-SHELL" . "OPEN-SHELL") ("PRESENTATION-LISTENER" . "OPEN-LISTENER")
+                                   ("OBJECT-INSPECTOR" . "OPEN-INSPECTOR") ("RUN-LAUNCHER" . "OPEN-LAUNCHER")
+                                   ("COMMAND-PALETTE" . "OPEN-PALETTE") ("SWITCHYARD-DESK" . "OPEN-SWITCHYARD"))
+                                 :test #'string=))
+                     (format nil "OPEN-~A" name)))
+         (cmd (find opener (list-commands) :key (lambda (c) (symbol-name (command-name c))) :test #'string=)))
+    (make-palette-item
+     :kind :app :label (if command-palette-p (format nil "launch ~(~A~)" name) (application-title descriptor))
+     :detail (if command-palette-p (application-title descriptor) (format nil "Generix  ~A  ~A" name opener))
+     :object descriptor
+     :action-fn (lambda ()
+                  (if cmd (invoke-command (command-name cmd) nil)
+                      (let ((win (launch-application name engine)))
+                        (push win (generix.session:session-native-windows generix.session:*active-session*))
+                        (invoke-command 'focus-window (window-entry win))
+                        win))))))
+
 (defun palette-refresh-candidates (app engine &optional editor-app)
   "Populate live candidates across commands, apps, windows, buffers, files, and registries."
   (let ((items '()))
@@ -275,25 +301,9 @@
                :object cd
                :action-fn (lambda () (invoke-command cname nil)))
               items)))
-    ;; 2) Native Applications
     (dolist (ad (list-applications))
-      (let ((aname (application-name ad)))
-        (unless (eq aname 'command-palette)
-          (push (make-palette-item
-                 :kind :app
-                 :label (format nil "launch ~A" (string-downcase (symbol-name aname)))
-                 :detail (application-title ad)
-                 :object ad
-                 :action-fn (lambda ()
-                              (case aname
-                                (lisp-editor (invoke-command 'open-editor nil))
-                                (lisp-shell  (invoke-command 'open-shell nil))
-                                (wm-settings (invoke-command 'open-settings nil))
-                                (document-examiner (invoke-command 'launch-docs-window nil))
-                                (generix.side2-ui:side2-mission-control
-                                 (invoke-command 'open-side2-mission-control nil))
-                                (otherwise (launch-application aname engine)))))
-                items))))
+      (unless (eq (application-name ad) 'command-palette)
+        (push (native-launch-item ad engine :command-palette-p t) items)))
     ;; 2b) Installed Linux XDG .desktop Applications
     (let ((disp (ignore-errors (backend-display-name (engine-backend engine))))
           (xdisp (ignore-errors (backend-xwayland-display (engine-backend engine)))))
@@ -474,10 +484,15 @@
          (prog-q (if sp (subseq q 0 sp) q))
          (scored '()))
     (dolist (it (%launcher-all-items app))
-      (let* ((s1 (%fuzzy-score prog-q (palette-item-label it)))
-             (s2 (when (eq (palette-item-kind it) :desk)
-                   (%fuzzy-score prog-q (palette-item-detail it))))
-             (bonus (if (eq (palette-item-kind it) :desk) 40 0))
+      (let* ((kind (palette-item-kind it)) (native (member kind '(:app :cmd)))
+             (term (if (eq kind :bin) prog-q q))
+             (s1 (%fuzzy-score term (palette-item-label it)))
+             (s2 (when (or native (eq kind :desk)) (%fuzzy-score term (palette-item-detail it))))
+             ;; An actual multiword application name outranks a binary that
+             ;; matched only the first word. Preserve raw commands with arguments.
+             (title-match (and sp (search q (palette-item-label it) :test #'char-equal)))
+             (bonus (cond ((and title-match (or native (eq kind :desk))) 1100)
+                          (native 80) ((eq kind :desk) 40) (t 0)))
              (best (cond ((and s1 s2) (+ bonus (max s1 (truncate s2 2))))
                          (s1 (+ bonus s1))
                          (s2 (+ bonus (truncate s2 2)))
@@ -489,14 +504,25 @@
           (launcher-selected-index app) 0)))
 
 (defun launcher-refresh-candidates (app engine)
-  "Populate dmenu candidates from installed XDG .desktop apps + $PATH executables."
+  "Collect native applications, workspace commands, XDG desktop entries and PATH executables."
   (let ((disp (ignore-errors (backend-display-name (engine-backend engine))))
         (xdisp (ignore-errors (backend-xwayland-display (engine-backend engine))))
         (seen-names (make-hash-table :test #'equalp))
         (items '()))
     (setf (%launcher-display-name app) (or disp "")
           (%launcher-xdisplay-name app) (or xdisp ""))
-    ;; 1) Installed XDG .desktop applications first
+    (dolist (app (list-applications))
+      (push (native-launch-item app engine) items))
+    (dolist (spec '(("Theme Switcher" "SWITCH-THEME") ("Docs" "LAUNCH-DOCS-WINDOW")
+                    ("Files" "OPEN-FILE-BROWSER") ("Processes" "OPEN-PROCESS-INSPECTOR")
+                    ("Inspection Mode" "TOGGLE-INSPECTION-MODE")))
+      (let ((cmd (find (second spec) (list-commands)
+                       :key (lambda (c) (symbol-name (command-name c))) :test #'string=)))
+        (when cmd
+          (push (make-palette-item :kind :cmd :label (first spec) :detail (command-documentation cmd)
+                                   :object cmd :action-fn (lambda () (invoke-command (command-name cmd) nil)))
+                items))))
+    ;; XDG desktop applications and PATH executables.
     (dolist (dapp (list-desktop-apps))
       (let ((da dapp))
         (setf (gethash (desktop-app-name da) seen-names) t)
@@ -532,8 +558,11 @@
          (res (launcher-results app))
          (idx (launcher-selected-index app))
          (chosen (and (not force-raw-p)
-                      (null (position #\Space raw))
-                      res (< idx (length res)) (nth idx res))))
+                      res (< idx (length res))
+                      (or (null (position #\Space raw))
+                          (and (member (palette-item-kind (nth idx res)) '(:app :cmd :desk))
+                               (search raw (palette-item-label (nth idx res)) :test #'char-equal)))
+                      (nth idx res))))
     (backend-set-input-grab (engine-backend eng) +hal-grab-none+)
     (invoke-command 'close-window (window-entry win))
     (cond
@@ -722,5 +751,5 @@
 
 (define-application run-launcher
     (:title "Run Launcher (dmenu)" :default-activity :dev)
-  "Fast dmenu-style launcher for installed .desktop apps and $PATH executables."
+  "Launch native apps, workspace commands, installed desktop entries and PATH executables."
   (make-instance 'run-launcher-app))

@@ -177,6 +177,9 @@ struct hal_surface_slot {
     bool                     mapped;
     bool                     is_xwayland;
     bool                     xw_associated;
+    bool                     xw_popup; /* management policy for this map */
+    struct wl_listener       xw_geometry;
+    struct wl_listener       xw_override;
     bool                     client_decorated;
     struct wl_listener       set_decorations;
     bool                     xw_has_pos;
@@ -226,6 +229,8 @@ struct hal_keyboard {
     struct wl_list       link;
     struct hal_ctx      *ctx;
     struct wlr_keyboard *wlr_keyboard;
+    bool                 vt_down[12];
+    bool                 arrow_down[4];
     bool                 switch_tab_down;
     bool                 switch_escape_down;
     bool                 alt_forwarded;
@@ -319,10 +324,12 @@ struct hal_ctx {
     struct wlr_xcursor_manager  *cursor_mgr;
     struct wlr_cursor_shape_manager_v1 *cursor_shape_mgr;
     bool                         pointer_on_foreign;
+    bool                         super_right_down;
 
     /* Unified painter's-order scene tree: bg_rect < layer_windows (tiled, floating, native & foreign) */
     struct wlr_scene_rect       *bg_rect;
     struct wlr_scene_tree       *layer_windows;
+    struct wlr_scene_tree       *layer_xw_popups;
 
     struct wl_listener           new_output;
     struct wl_listener           output_mgr_apply;
@@ -396,8 +403,12 @@ static void rgba_u32_to_float4(uint32_t rgba, float out[4]) {
 
 static void notify_lisp(hal_ctx_t *ctx) {
     uint64_t one = 1;
-    ssize_t r = write(ctx->wake_fd, &one, sizeof(one));
-    (void)r;
+    ssize_t r;
+    do { r = write(ctx->wake_fd, &one, sizeof(one)); } while (r < 0 && errno == EINTR);
+}
+
+void hal_wake(hal_ctx_t *ctx) {
+    if (ctx) notify_lisp(ctx);
 }
 
 static void ring_push_string(hal_event_ring_t *ring, const char *s,
@@ -512,6 +523,9 @@ static void refresh_dirty_textures_on_wlr_thread(hal_ctx_t *ctx) {
 
 static void apply_frame_packet(hal_ctx_t *ctx, bool force) {
     refresh_dirty_textures_on_wlr_thread(ctx);
+    if (ctx->layer_xw_popups)
+        wlr_scene_node_set_enabled(&ctx->layer_xw_popups->node,
+            !(atomic_load_explicit(&ctx->input_grab_flags, memory_order_relaxed) & HAL_HIDE_POPUPS));
 
     uint64_t commits = atomic_load_explicit(&ctx->swap.commit_count, memory_order_acquire);
     if (!force && commits == ctx->last_applied_commit) {
@@ -570,7 +584,7 @@ static void apply_frame_packet(hal_ctx_t *ctx, bool force) {
         }
         case HAL_OP_FOREIGN_SURFACE: {
             struct hal_surface_slot *slot = find_surface(ctx, op->handle);
-            if (slot && slot->mapped && slot->scene_tree) {
+            if (slot && slot->mapped && slot->scene_tree && !(slot->is_xwayland && slot->xw_popup)) {
                 uint32_t idx = handle_index(op->handle);
                 surface_placed[idx] = true;
                 wlr_scene_node_set_enabled(&slot->scene_tree->node, true);
@@ -619,7 +633,7 @@ static void apply_frame_packet(hal_ctx_t *ctx, bool force) {
     /* Hide mapped surfaces not included in the current Lisp frame packet */
     for (uint32_t i = 0; i < MAX_SURFACES; i++) {
         struct hal_surface_slot *slot = &ctx->surfaces[i];
-        if (slot->in_use && slot->scene_tree && !surface_placed[i]) {
+        if (slot->in_use && slot->scene_tree && !(slot->is_xwayland && slot->xw_popup) && !surface_placed[i]) {
             wlr_scene_node_set_enabled(&slot->scene_tree->node, false);
         }
     }
@@ -1076,6 +1090,7 @@ static void on_surface_set_app_id(struct wl_listener *listener, void *data) {
 
 static void emit_surface_request(struct hal_surface_slot *slot,
                                  uint32_t req_kind, uint32_t flags, uint32_t edges) {
+    if (slot->is_xwayland && (!slot->mapped || slot->xw_popup)) return;
     hal_event_t ev;
     memset(&ev, 0, sizeof(ev));
     ev.kind = HAL_EV_SURFACE_REQUEST;
@@ -1343,13 +1358,20 @@ static void on_xw_surface_map(struct wl_listener *listener, void *data) {
     hal_ctx_t *ctx = slot->ctx;
     struct wlr_xwayland_surface *xs = slot->xsurface;
     slot->mapped = true;
+    slot->xw_popup = xs->override_redirect;
 
     if (xs->surface && !slot->scene_tree) {
-        slot->scene_tree = wlr_scene_subsurface_tree_create(ctx->layer_windows, xs->surface);
+        struct wlr_scene_tree *parent = slot->xw_popup ? ctx->layer_xw_popups : ctx->layer_windows;
+        if (parent) slot->scene_tree = wlr_scene_subsurface_tree_create(parent, xs->surface);
         if (slot->scene_tree) {
             slot->scene_tree->node.data = slot;
             wlr_scene_node_set_enabled(&slot->scene_tree->node, true);
         }
+    }
+
+    if (slot->xw_popup) {
+        if (slot->scene_tree) wlr_scene_node_set_position(&slot->scene_tree->node, xs->x, xs->y);
+        return;
     }
 
     uint32_t app_off = 0, app_len = 0, title_off = 0, title_len = 0;
@@ -1359,7 +1381,7 @@ static void on_xw_surface_map(struct wl_listener *listener, void *data) {
     hal_event_t ev;
     memset(&ev, 0, sizeof(ev));
     ev.kind = HAL_EV_SURFACE_MAP;
-    ev.flags = (xs->override_redirect || xs->parent != NULL || xs->modal) ? 1u : 0u;
+    ev.flags = (xs->parent != NULL || xs->modal) ? 1u : 0u;
     ev.time_ns = monotonic_ns();
     ev.target = slot->handle;
     ev.flags |= decoration_flags(slot);
@@ -1384,6 +1406,7 @@ static void on_xw_surface_unmap(struct wl_listener *listener, void *data) {
         wlr_scene_node_destroy(&slot->scene_tree->node);
         slot->scene_tree = NULL;
     }
+    if (slot->xw_popup) return;
     hal_event_t ev;
     memset(&ev, 0, sizeof(ev));
     ev.kind = HAL_EV_SURFACE_UNMAP;
@@ -1411,6 +1434,24 @@ static void on_xw_dissociate(struct wl_listener *listener, void *data) {
         wl_list_remove(&slot->unmap.link);
         slot->xw_associated = false;
     }
+}
+
+static void on_xw_override(struct wl_listener *listener, void *data) {
+    struct hal_surface_slot *slot = wl_container_of(listener, slot, xw_override);
+    if (!slot->mapped || slot->xw_popup == slot->xsurface->override_redirect) return;
+
+    /* A mapped X window can change roles. Retire its previous identity so
+     * queued configure/focus operations cannot target the replacement. */
+    on_xw_surface_unmap(&slot->unmap, data);
+    slot->handle = make_handle(++slot->gen, handle_index(slot->handle));
+    on_xw_surface_map(&slot->map, data);
+}
+
+static void on_xw_geometry(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct hal_surface_slot *slot = wl_container_of(listener, slot, xw_geometry);
+    if (slot->mapped && slot->xw_popup && slot->scene_tree)
+        wlr_scene_node_set_position(&slot->scene_tree->node, slot->xsurface->x, slot->xsurface->y);
 }
 
 static void on_xw_request_configure(struct wl_listener *listener, void *data) {
@@ -1462,7 +1503,7 @@ static void on_xw_request_activate(struct wl_listener *listener, void *data) {
 }
 
 static void emit_xw_meta(struct hal_surface_slot *slot) {
-    if (!slot->in_use || !slot->xsurface) return;
+    if (!slot->in_use || !slot->mapped || slot->xw_popup || !slot->xsurface) return;
     hal_ctx_t *ctx = slot->ctx;
     uint32_t app_off = 0, app_len = 0, title_off = 0, title_len = 0;
     ring_push_string(&ctx->ring, slot->xsurface->class ? slot->xsurface->class : "xwayland", &app_off, &app_len);
@@ -1506,6 +1547,8 @@ static void on_xw_destroy(struct wl_listener *listener, void *data) {
     }
     wl_list_remove(&slot->xw_associate.link);
     wl_list_remove(&slot->xw_dissociate.link);
+    wl_list_remove(&slot->xw_geometry.link);
+    wl_list_remove(&slot->xw_override.link);
     wl_list_remove(&slot->xw_request_configure.link);
     wl_list_remove(&slot->request_maximize.link);
     wl_list_remove(&slot->request_minimize.link);
@@ -1575,6 +1618,11 @@ static void on_xw_new_surface(struct wl_listener *listener, void *data) {
     slot->xsurface = xsurf;
     slot->scene_tree = NULL;
 
+    slot->xw_popup = xsurf->override_redirect;
+    slot->xw_override.notify = on_xw_override;
+    wl_signal_add(&xsurf->events.set_override_redirect, &slot->xw_override);
+    slot->xw_geometry.notify = on_xw_geometry;
+    wl_signal_add(&xsurf->events.set_geometry, &slot->xw_geometry);
     slot->xw_associate.notify = on_xw_associate;
     wl_signal_add(&xsurf->events.associate, &slot->xw_associate);
     slot->xw_dissociate.notify = on_xw_dissociate;
@@ -1683,29 +1731,37 @@ static void on_keyboard_key(struct wl_listener *listener, void *data) {
         wlr_idle_notifier_v1_notify_activity(ctx->idle_notifier, ctx->seat);
     }
 
-    /* Tier 0 hardware VT switching (Ctrl+Alt+F1..F12) for bare DRM standalone safety.
-     * Check both XKB XF86Switch_VT_* keysyms AND raw evdev KEY_F1..F12 + Ctrl+Alt fallback. */
-    if (state == HAL_KEY_PRESSED && ctx->wlr_session) {
-        unsigned vt = 0u;
-        for (int si = 0; si < nsyms; si++) {
-            if (syms[si] >= XKB_KEY_XF86Switch_VT_1 && syms[si] <= XKB_KEY_XF86Switch_VT_12) {
-                vt = (unsigned)(syms[si] - XKB_KEY_XF86Switch_VT_1 + 1);
-                break;
-            }
+    /* XKB options can translate an arbitrary key to XF86Switch_VT_n. Only a
+     * physical function key with Ctrl+Alt is a seat-switch gesture. */
+    unsigned vt = 0;
+    if (kev->keycode >= KEY_F1 && kev->keycode <= KEY_F10) vt = kev->keycode - KEY_F1 + 1;
+    else if (kev->keycode == KEY_F11 || kev->keycode == KEY_F12) vt = kev->keycode - KEY_F11 + 11;
+    uint32_t chord = mods & (WLR_MODIFIER_SHIFT | WLR_MODIFIER_CTRL | WLR_MODIFIER_ALT | WLR_MODIFIER_LOGO);
+    if (vt && ctx->wlr_session) {
+        if (state == HAL_KEY_RELEASED && kb->vt_down[vt - 1]) {
+            kb->vt_down[vt - 1] = false;
+            return;
         }
-        if (vt == 0u && (mods & WLR_MODIFIER_CTRL) && (mods & WLR_MODIFIER_ALT)) {
-            if (kev->keycode >= 59u && kev->keycode <= 68u) {
-                vt = (unsigned)(kev->keycode - 59u + 1u); /* KEY_F1..KEY_F10 */
-            } else if (kev->keycode == 87u) {
-                vt = 11u; /* KEY_F11 */
-            } else if (kev->keycode == 88u) {
-                vt = 12u; /* KEY_F12 */
-            }
-        }
-        if (vt >= 1u && vt <= 12u) {
+        if (state == HAL_KEY_PRESSED && chord == (WLR_MODIFIER_CTRL | WLR_MODIFIER_ALT)) {
+            kb->vt_down[vt - 1] = true;
             wlr_session_change_vt(ctx->wlr_session, vt);
             return;
         }
+    }
+    /* Modern XKB keymaps can assign a VT keysym to Logo+arrow. Deliver the
+     * physical direction to the WM and consume its release even if Logo is up. */
+    unsigned arrow = 4;
+    switch (kev->keycode) {
+    case KEY_LEFT: arrow = 0; break;
+    case KEY_RIGHT: arrow = 1; break;
+    case KEY_UP: arrow = 2; break;
+    case KEY_DOWN: arrow = 3; break;
+    }
+    bool reserved_arrow = arrow < 4 && ((mods & WLR_MODIFIER_LOGO) || kb->arrow_down[arrow]);
+    if (reserved_arrow) {
+        static const uint32_t arrows[] = { XKB_KEY_Left, XKB_KEY_Right, XKB_KEY_Up, XKB_KEY_Down };
+        keysym = arrows[arrow];
+        kb->arrow_down[arrow] = state == HAL_KEY_PRESSED;
     }
 
     uint32_t em_code = atomic_load_explicit(&ctx->emergency_keycode, memory_order_relaxed);
@@ -1735,7 +1791,7 @@ static void on_keyboard_key(struct wl_listener *listener, void *data) {
         kb->switch_escape_down = false;
         switch_chord = true;
     }
-    if ((!(grab & HAL_GRAB_KEYBOARD) || alt_release) && !is_super && !switch_chord) {
+    if ((!(grab & HAL_GRAB_KEYBOARD) || alt_release) && !is_super && !reserved_arrow && !switch_chord) {
         if (alt) kb->alt_forwarded = state == HAL_KEY_PRESSED;
         wlr_seat_set_keyboard(ctx->seat, kb->wlr_keyboard);
         wlr_seat_keyboard_notify_key(ctx->seat, kev->time_msec, kev->keycode, kev->state);
@@ -1862,6 +1918,11 @@ static void on_cursor_button(struct wl_listener *listener, void *data) {
     ring_push_event(ctx, &ev);
 
     uint32_t grab = atomic_load_explicit(&ctx->input_grab_flags, memory_order_relaxed);
+    bool pressed = bev->state == WL_POINTER_BUTTON_STATE_PRESSED;
+    if (bev->button == BTN_RIGHT && (pressed ? (mods & WLR_MODIFIER_LOGO) : ctx->super_right_down)) {
+        ctx->super_right_down = pressed;
+        return;
+    }
     if (!(grab & HAL_GRAB_POINTER)) {
         forward_pointer_to_surfaces(ctx, bev->time_msec);
         if (ctx->seat->pointer_state.focused_surface) {
@@ -1957,7 +2018,7 @@ static int on_ctrl_readable(int fd, uint32_t mask, void *data) {
         switch (msg.kind) {
         case CTRL_SURFACE_CONFIGURE: {
             struct hal_surface_slot *slot = find_surface(ctx, msg.handle);
-            if (!slot || !slot->mapped || !msg.a || !msg.b || msg.a > INT32_MAX || msg.b > INT32_MAX) break;
+            if (!slot || !slot->mapped || (slot->is_xwayland && slot->xw_popup) || !msg.a || !msg.b || msg.a > INT32_MAX || msg.b > INT32_MAX) break;
             bool activated = (msg.c & 1u) != 0u;
             bool fullscreen = (msg.c & 2u) != 0u;
             bool maximized = (msg.c & 4u) != 0u;
@@ -1999,7 +2060,7 @@ static int on_ctrl_readable(int fd, uint32_t mask, void *data) {
                     wlr_seat_keyboard_notify_enter(ctx->seat, slot->toplevel->base->surface,
                                                    kb->keycodes, kb->num_keycodes, &kb->modifiers);
                 }
-            } else if (slot && slot->is_xwayland && slot->xsurface && slot->mapped && slot->xsurface->surface) {
+            } else if (slot && slot->is_xwayland && !slot->xw_popup && slot->xsurface && slot->mapped && slot->xsurface->surface) {
                 wlr_xwayland_surface_activate(slot->xsurface, true);
                 struct wlr_keyboard *kb = wlr_seat_get_keyboard(ctx->seat);
                 if (kb) {
@@ -2013,7 +2074,7 @@ static int on_ctrl_readable(int fd, uint32_t mask, void *data) {
             struct hal_surface_slot *slot = find_surface(ctx, msg.handle);
             if (slot && !slot->is_xwayland && slot->toplevel) {
                 wlr_xdg_toplevel_send_close(slot->toplevel);
-            } else if (slot && slot->is_xwayland && slot->xsurface) {
+            } else if (slot && slot->is_xwayland && !slot->xw_popup && slot->xsurface) {
                 wlr_xwayland_surface_close(slot->xsurface);
             }
             break;
@@ -2440,6 +2501,7 @@ static void *wlr_thread_main(void *arg) {
                                          (int)ctx->cfg.init_height,
                                          init_bg);
     ctx->layer_windows = wlr_scene_tree_create(&ctx->scene->tree);
+    ctx->layer_xw_popups = wlr_scene_tree_create(&ctx->scene->tree);
 
     ctx->xdg_shell = wlr_xdg_shell_create(ctx->wl_display, 5);
     ctx->new_xdg_toplevel.notify = on_new_xdg_toplevel;

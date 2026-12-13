@@ -46,6 +46,35 @@ if [[ -z "${WAYLAND_DISPLAY:-}" && "${GENERIX_KMSCON_WRAPPED:-0}" != "1" ]] && i
     fi
 fi
 
+# On a foreground Linux console the kernel keymap is a second consumer of
+# physical keys (including Console_Decr/Incr). Quiesce only our login VT;
+# libseat/logind still owns device/session switching. A pty or display-manager
+# handoff has no controlling console to modify here.
+console=$(tty 2>/dev/null || true)
+if [[ -z ${DISPLAY:-}${WAYLAND_DISPLAY:-} && ${GENERIX_KMSCON_WRAPPED:-0} != 1 &&
+      $console =~ ^/dev/tty[1-9][0-9]*$ && -r /sys/class/tty/tty0/active &&
+      ${console##*/} == "$(cat /sys/class/tty/tty0/active)" ]]; then
+    console_mode() {
+        python3 - "$console" "$@" <<'PY'
+import array, fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_NOCTTY)
+if len(sys.argv) == 2:
+    mode = array.array('i', [0])
+    fcntl.ioctl(fd, 0x4B44, mode)  # KDGKBMODE
+    print(mode[0])
+else:
+    fcntl.ioctl(fd, 0x4B45, int(sys.argv[2]))  # KDSKBMODE
+PY
+    }
+    if original_mode=$(console_mode) && [[ $original_mode != 4 ]]; then
+        # Install cleanup before disabling console input, including interrupted launches.
+        trap 'console_mode "$original_mode"' EXIT
+        if ! console_mode 4; then  # K_OFF on the local controlling VT
+            trap - EXIT
+        fi
+    fi
+fi
+
 export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=generix
 export MOZ_ENABLE_WAYLAND=1

@@ -201,7 +201,7 @@
   (case button
     (272 (values :focus "Focus"))
     (274 (values :splice "Splice into Listener"))
-    (273 (values :inspect "Inspect"))))
+    (273 (values nil "Super+Right: inspect"))))
 (defmethod ui-mouse-doc ((node ui-node))
   (multiple-value-bind (pt label) (present-object (ui-object node))
     (declare (ignore pt))
@@ -282,7 +282,7 @@
       (loop for n = target then (ui-parent n) while n do
         (multiple-value-bind (handled capture) (ui-handle-pointer n phase x y button mods)
           (when handled (return-from app-pointer-button (values t capture)))))
-      (when (and *input-host* (= state 1) (member button '(273 274)))
+      (when (and *input-host* (= state 1) (= button 274))
         (host-presentation-action *input-host* target (ui-pointer-action target button))
         t))))
 

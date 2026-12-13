@@ -107,10 +107,10 @@ open(sys.argv[2], 'wb').write(png)"
     (pump session 2 .01)
     (assert (eq node (generix.ui::window-node-at win x y)))))
 
-(defun click-widget (session win node &optional (button 272))
+(defun click-widget (session win node &optional (button 272) (mods 0))
   (point-at-widget session win node)
   (dolist (state '(1 0))
-    (hal-inject-pointer-button (session-backend session) button state 0)
+    (hal-inject-pointer-button (session-backend session) button state mods)
     (pump session 2 .01)))
 
 (defun wheel (session steps)
@@ -156,8 +156,8 @@ open(sys.argv[2], 'wb').write(png)"
          (table (listener-app-splice-table listener)))
     (check "NIL result has an object-bound presentation chip" chip)
     (setf (inspector-app-target inspector) :before-click)
-    (click-widget session win chip 273)
-    (check "Right click inspects the actual NIL" (null (inspector-app-target inspector)))
+    (click-widget session win chip 273 #x40)
+    (check "Super+right click inspects the actual NIL" (null (inspector-app-target inspector)))
     (click-widget session win chip 274)
     (check "Middle click splices the actual NIL into the Listener"
            (and (equal '(nil t) (multiple-value-list (gethash 1 table)))
@@ -292,7 +292,7 @@ open(sys.argv[2], 'wb').write(png)"
                (check "Shell extracted a retained chip for lisp/tier1.lisp:<line>"
                       (typep chip 'ui-presentation-chip))
                (when chip
-                 (click-widget session swin chip 273)
+                 (click-widget session swin chip 273 #x40)
                  (let* ((win (session-inspector-win session)) (inspector (native-window-app win)))
                    (check "Source inspection retains its Open in editor action"
                           (and (eq ref (inspector-app-target inspector))

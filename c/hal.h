@@ -267,6 +267,8 @@ int        hal_start(hal_ctx_t *ctx);
 void       hal_stop(hal_ctx_t *ctx);
 
 /* Event & Frame Access */
+/* Wake a waiting event consumer from any thread. The caller owns a live context. */
+void                hal_wake(hal_ctx_t *ctx);
 int                 hal_wait_events(hal_ctx_t *ctx, int timeout_ms);
 hal_event_ring_t   *hal_get_event_ring(hal_ctx_t *ctx);
 hal_frame_swap_t   *hal_get_frame_swap(hal_ctx_t *ctx);
@@ -294,6 +296,7 @@ void         hal_set_emergency_chord(hal_ctx_t *ctx, uint32_t modifiers, uint32_
 #define HAL_GRAB_NONE     0u
 #define HAL_GRAB_KEYBOARD 1u
 #define HAL_GRAB_POINTER  2u
+#define HAL_HIDE_POPUPS   4u
 void         hal_set_input_grab(hal_ctx_t *ctx, uint32_t grab_flags);
 
 /* Display socket name (e.g. "wayland-2"), XWayland DISPLAY (e.g. ":0"), and RGBA readback */

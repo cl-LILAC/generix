@@ -508,7 +508,7 @@ Redefinition replaces live trees and preserves the user's layout preferences."
                  (setf (captured-mount fp) mount (captured-node fp) capture (captured-button fp) button)
                  (sync-bar-grab fp))
                (return)))
-           finally (when (and (= state 1) (member button '(273 274)))
+           finally (when (and (= state 1) (= button 274))
                      (generix.ui::host-presentation-action mount node (generix.ui:ui-pointer-action node button))))
       (when (and (zerop state) (eql button (captured-button fp))) (release-bar-capture fp))))
   t)
@@ -537,7 +537,9 @@ Redefinition replaces live trees and preserves the user's layout preferences."
               (and (/= +hal-handle-null+ (engine-fullscreen-surface-id eng))
                    (let ((entry (generix.tier1::%find-surface-entry eng (engine-fullscreen-surface-id eng))))
                      (and entry (eq (surface-entry-activity entry) (engine-active-activity eng)))))
-              (generix.session::switcher-ids s)
+              (generix.session::switcher-ids s) (generix.session::menu-target s)
+              (generix.session::inspect-press s)
+              (and (eq kind :pointer-button) (= c 273) (logtest mods #x40))
               (generix.session::capture-window s) (generix.session::%session-drag-mode s)
               (generix.overlay:hud-probe-mode-p (generix.session:session-hud s)))
       (release-bar-capture fp :cancel t)
@@ -676,7 +678,10 @@ Redefinition replaces live trees and preserves the user's layout preferences."
                                           :value (bar-item-enabled-p item)
                                           :action (lambda (n) (set-bar-item-enabled name (generix.ui:ui-value n))))
                            (make-instance 'generix.ui:ui-presentation-chip :object item :id (list name :inspect) :weight 1
-                                          :label (string-capitalize (substitute #\Space #\- (symbol-name name))))
+                                          :action (lambda (node)
+                                                    (generix.ui::host-presentation-action
+                                                     (generix.ui::root-host (generix.ui:ui-root-of node)) node :inspect))
+                                          :label (format nil "~:(~A~) [Inspect]" (substitute #\Space #\- (symbol-name name))))
                            (move-button "Left" :left (not first-p))
                            (move-button "Right" :right (not last-p)))))))
 
@@ -1225,10 +1230,13 @@ integrated Genera Mouse-Documentation Strip into CANVAS."
 
       ;; Right Wing: Extensible Live Lisp-Machine Hardware Instruments!
       (prepare-bar fp engine :front-panel)
-      (let ((inst-limit (- w 22)))
-        (dolist (inst (list-bar-items :bar :front-panel :enabled-only t))
+      (let* ((inst-limit (- w 22))
+             (items (list-bar-items :bar :front-panel :enabled-only t))
+             (slack (max 0 (- inst-limit x (loop for i in items sum (+ 6 (instrument-width i))))))
+             (extra (floor slack (max 1 (count-if-not (lambda (i) (typep i 'bar-widget)) items)))))
+        (dolist (inst items)
           (let ((iw (if (typep inst 'bar-widget) (min (- inst-limit x) (instrument-width inst))
-                        (instrument-width inst))))
+                        (+ (instrument-width inst) extra))))
             (when (and (plusp iw) (<= (+ x iw) inst-limit))
               (if (typep inst 'bar-widget)
                   (let* ((drawer (widget-drawer inst)) (dy (if drawer 14 0))
@@ -1271,10 +1279,13 @@ integrated Genera Mouse-Documentation Strip into CANVAS."
         (let* ((obj-str (truncate-text (front-panel-mouse-doc-obj fp) 38))
                (obj-w (measure-text obj-str :font :mono-small))
                (obj-x (max 320 (- w obj-w 12)))
-               (hints (format nil "[L] ~A   [M] ~A   [R] ~A"
+               (hints (if (and (panel-session fp) (generix.overlay:hud-probe-mode-p
+                                                   (generix.session:session-hud (panel-session fp))))
+                          "INSPECTION MODE   Click an object to inspect   Esc to cancel"
+                          (format nil "[L] ~A   [M] ~A   [R] ~A"
                               (front-panel-mouse-doc-left fp)
                               (front-panel-mouse-doc-mid fp)
-                              (front-panel-mouse-doc-right fp)))
+                              (front-panel-mouse-doc-right fp))))
                (max-hint-ch (max 20 (truncate (- obj-x 24) 7))))
           (canvas-draw-text canvas (truncate-text hints max-hint-ch)
                             12 (+ my 5) (theme-syn-kw th) :font :mono-small)

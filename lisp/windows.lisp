@@ -321,12 +321,12 @@ has NOT been closed or recycled by another window (foreign or native)."
             (pane-ctx-content-h pane) ch
             (pane-ctx-pad pane) (+ cx 6)
             (pane-ctx-cursor-y pane) (+ cy 5))
-      ;; Window menu button (`---`) -> inspect window
+      ;; The session owns the transient action menu for this window.
       (%pane-record-box pane (first menu-r) (second menu-r) (third menu-r) (fourth menu-r)
                         entry 'desktop-window "[MENU]"
                         (lambda (hh e)
                           (declare (ignore hh e))
-                          (invoke-command 'inspect-anything entry)))
+                          (invoke-command 'generix.session::open-window-menu entry)))
       ;; Float / Tile toggle gadget (`[]`)
       (%pane-record-box pane (first float-r) (second float-r) (third float-r) (fourth float-r)
                         entry 'desktop-window "[FLOAT]"

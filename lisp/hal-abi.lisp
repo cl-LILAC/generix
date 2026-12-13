@@ -164,6 +164,11 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
     sb-alien:void
   (ctx sb-sys:system-area-pointer))
 
+(eval-when (:compile-toplevel :load-toplevel :execute) (export '(hal-wake +hal-hide-popups+)))
+(defconstant +hal-hide-popups+ 4)
+(sb-alien:define-alien-routine ("hal_wake" %hal-wake) sb-alien:void
+  (ctx sb-sys:system-area-pointer))
+
 (sb-alien:define-alien-routine ("hal_wait_events" %hal-wait-events)
     sb-alien:int
   (ctx sb-sys:system-area-pointer)
@@ -590,6 +595,10 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
 
 (defmethod backend-stop ((backend c-hal-backend))
   (%hal-stop (c-hal-backend-ctx backend)))
+
+(defun hal-wake (backend)
+  "Interrupt a wlroots backend wait from another thread. Join producers before destroying BACKEND."
+  (%hal-wake (c-hal-backend-ctx backend)))
 
 (defmethod backend-wait-events ((backend c-hal-backend) timeout-ms)
   (%hal-wait-events (c-hal-backend-ctx backend) timeout-ms))
