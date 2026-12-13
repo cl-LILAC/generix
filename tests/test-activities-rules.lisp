@@ -21,12 +21,12 @@
 
 (defun pump (session) (session-step session :timeout-ms 0))
 
-(defun click-box (session box button)
+(defun click-box (session box button &optional (mods 0))
   (let ((be (session-backend session)))
     (hal-inject-pointer-motion be (float (+ 2 (presentation-box-x box)) 1f0)
                               (float (+ 2 (presentation-box-y box)) 1f0))
-    (hal-inject-pointer-button be button 1 0)
-    (hal-inject-pointer-button be button 0 0)
+    (hal-inject-pointer-button be button 1 mods)
+    (hal-inject-pointer-button be button 0 mods)
     (pump session)))
 
 (defun rocker (session name)
@@ -61,8 +61,8 @@
     (check "Middle-click splices the live descriptor"
            (loop for obj being the hash-values of (listener-app-splice-table (native-window-app (session-listener-win s)))
                  thereis (eq lab obj)))
-    (click-box s (rocker s :research) 273)
-    (check "Right-click inspects the same object"
+    (click-box s (rocker s :research) 273 #x40)
+    (check "Super+right-click inspects the same object"
            (eq lab (inspector-app-target (native-window-app (session-inspector-win s)))))
     (let ((rows (make-instance 'generix.apps::item-list)))
       (inspect-object lab rows)

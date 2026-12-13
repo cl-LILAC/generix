@@ -708,6 +708,11 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
     (setf (setting-value :active-theme :by :command) name)
     ;; Interactive sessions apply the change through their setting observer.
     (unless (eq theme (active-theme)) (set-active-theme theme))
+    (let ((pkg (find-package :generix.nyxt-bridge)))
+      (when pkg
+        (let ((fn (find-symbol "ON-GENERIX-THEME-SWITCHED" pkg)))
+          (when (and fn (fboundp fn))
+            (ignore-errors (funcall fn name))))))
     theme))
 
 (export 'switch-theme)

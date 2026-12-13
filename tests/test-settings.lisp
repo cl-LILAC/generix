@@ -91,15 +91,15 @@ open(sys.argv[2], 'wb').write(png)"
       (float (+ y (ui-draw-y node *root*) (surface-entry-y entry)) 1f0))
     (pump)))
 
-(defun button (state)
-  (hal-inject-pointer-button (session-backend *session*) 272 state 0)
+(defun button (state &optional (which 272) (mods 0))
+  (hal-inject-pointer-button (session-backend *session*) which state mods)
   (pump))
 
-(defun click (node &key (x 5) (y 9))
+(defun click (node &key (x 5) (y 9) (which 272) (mods 0))
   (motion node x y)
   (assert (eq node (ui-hit-test *root* (+ x (ui-x node)) (+ y (ui-y node)))) ()
           "Clipped or obscured click target ~S" node)
-  (button 1) (button 0))
+  (button 1 which mods) (button 0 which mods))
 
 (defun reveal (node)
   (let ((scroll (loop for p = (ui-parent node) then (ui-parent p) while p
@@ -288,8 +288,8 @@ open(sys.argv[2], 'wb').write(png)"
              (let* ((descriptor (find-setting :window-gap))
                     (chip (widget (lambda (node) (and (typep node 'ui-presentation-chip)
                                                       (eq descriptor (ui-object node)))))))
-               (click (reveal chip))
-               (check "Setting chip inspects the live descriptor beside its controls"
+               (click (reveal chip) :which 273 :mods #x40)
+               (check "Setting chip inspects the live descriptor on Super+right click"
                       (eq descriptor (inspector-app-target
                                       (native-window-app (session-inspector-win *session*))))))
              (generix.notifications:dismiss-notification :all)

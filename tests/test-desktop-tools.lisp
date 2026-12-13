@@ -160,7 +160,7 @@
 (defun pump (s &optional (count 4))
   (dotimes (i count) (session-step s :timeout-ms 8)))
 
-(defun click-node (s win node button)
+(defun click-node (s win node button &optional (mods 0))
   (pump s)
   (let* ((root (ui-app-root (native-window-app win))) (entry (window-entry win))
          (x (+ (surface-entry-x entry) (generix.ui::root-origin-x root) (ui-x node) 5))
@@ -168,9 +168,9 @@
          (backend (session-backend s)))
     (hal-inject-pointer-motion backend (float x 1f0) (float y 1f0))
     (pump s)
-    (hal-inject-pointer-button backend button 1 0)
+    (hal-inject-pointer-button backend button 1 mods)
     (pump s)
-    (hal-inject-pointer-button backend button 0 0)
+    (hal-inject-pointer-button backend button 0 mods)
     (pump s)))
 
 (defun close-tool (win) (invoke-command 'close-window (window-entry win)))
@@ -239,8 +239,8 @@ Path(sys.argv[4]).write_bytes(bytes.fromhex('89504e470d0a1a0a')+chunk(b'IHDR',st
                             (generix.apps:listener-app-splice-table (native-window-app listener))
                           thereis (equal value (fb:entry-path src)))))
         (close-tool listener))
-      (click-node s bw (row) 273)
-      (check "Right click inspects the typed entry"
+      (click-node s bw (row) 273 #x40)
+      (check "Super+right click inspects the typed entry"
         (eq src (generix.apps:inspector-app-target (native-window-app (session-inspector-win s)))))
       (close-tool (session-inspector-win s))
       (let ((ew (invoke-command 'fb:edit-lisp-file src)))
@@ -267,8 +267,8 @@ Path(sys.argv[4]).write_bytes(bytes.fromhex('89504e470d0a1a0a')+chunk(b'IHDR',st
            (pt (pi-app::process-table process-app)) (pr (ui-app-root process-app)))
       (setf (ui-value (pi-app::process-filter-input process-app)) (write-to-string (sb-posix:getpid)))
       (pump s)
-      (click-node s pw (first (ui-children pt)) 273)
-      (check "Right-click process rows inspect os-process objects"
+      (click-node s pw (first (ui-children pt)) 273 #x40)
+      (check "Super+right-click process rows inspect os-process objects"
         (typep (generix.apps:inspector-app-target (native-window-app (session-inspector-win s))) 'pi-app:os-process))
       (close-tool (session-inspector-win s))
       ;; A bound NIL on a table row is data, even in these extension apps.
@@ -279,7 +279,7 @@ Path(sys.argv[4]).write_bytes(bytes.fromhex('89504e470d0a1a0a')+chunk(b'IHDR',st
             (gethash 1 (generix.apps:listener-app-splice-table (native-window-app (session-listener-win s))))
           (and present (null v))))
       (close-tool (session-listener-win s))
-      (click-node s pw (first (ui-children pt)) 273)
+      (click-node s pw (first (ui-children pt)) 273 #x40)
       (check "NIL remains a valid inspected object"
         (let ((ins (native-window-app (session-inspector-win s))))
           (and (null (generix.apps:inspector-app-target ins)) (generix.apps::inspector-chosen-p ins))))

@@ -42,7 +42,8 @@
     :components
     ((:file "workbench-eval")
      (:file "workbench-tour")
-     (:file "workbench")))
+     (:file "workbench")
+     (:file "workbench-notes")))
    (:module "side2-ui"
     :pathname "apps/side2"
     :serial t
@@ -90,6 +91,15 @@
     :serial t
     :components ((:file "switchyard-app")))))
 
+(asdf:defsystem "generix/nyxt-bridge"
+  :description "Asynchronous Common Lisp bridge and Browser Desk for Nyxt"
+  :version "0.1.0"
+  :depends-on ("generix/core")
+  :components
+  ((:module "apps/nyxt-bridge"
+    :serial t
+    :components ((:file "nyxt-bridge")))))
+
 (asdf:defsystem "generix"
   :description "Symbolics-inspired dynamic Common Lisp desktop environment"
   :version "0.1.0"
@@ -97,4 +107,5 @@
                "generix/file-browser"
                "generix/process-inspector"
                "generix/ai-quota"
-               "generix/switchyard"))
+               "generix/switchyard"
+               "generix/nyxt-bridge"))

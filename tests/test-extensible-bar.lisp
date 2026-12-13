@@ -44,12 +44,12 @@
   (hal-inject-pointer-motion (session-backend s) x y)
   (pump s))
 
-(defun button (s which state)
-  (hal-inject-pointer-button (session-backend s) which state)
+(defun button (s which state &optional (mods 0))
+  (hal-inject-pointer-button (session-backend s) which state mods)
   (pump s))
 
-(defun click (s x y &optional (which 272))
-  (point-at s x y) (button s which 1) (button s which 0))
+(defun click (s x y &optional (which 272) (mods 0))
+  (point-at s x y) (button s which 1 mods) (button s which 0 mods))
 
 (defun node-center (root id ox oy)
   (let ((node (or (find-node root id) (error "Missing control ~S" id))))
@@ -146,8 +146,8 @@ pathlib.Path(sys.argv[4]).write_bytes(bytes.fromhex('89504e470d0a1a0a')+chunk(b'
           (check "A NIL presentation still owns its hit box"
                  (and box (null (generix.canvas:presentation-box-object box)) (ui-object-bound-p chip))))
         (setf (generix.apps:inspector-app-target (native-window-app (session-inspector-win s))) :before)
-        (click s x y 273)
-        (check "Right click inspected the actual NIL object"
+        (click s x y 273 #x40)
+        (check "Super+right click inspected the actual NIL object"
                (null (generix.apps:inspector-app-target (native-window-app (session-inspector-win s)))))
         (click s x y 274)
         (check "Middle click spliced the presentation into the Listener"

@@ -348,6 +348,13 @@
                               (invoke-command 'open-editor nil)
                               (setf (editor-current-buffer editor-app) b)))
                 items))))
+    ;; 4b) Live Nyxt Buffers & Bookmarks (when generix/nyxt-bridge is loaded)
+    (let ((pkg (find-package :generix.nyxt-bridge)))
+      (when pkg
+        (let ((fn (find-symbol "NYXT-PALETTE-CANDIDATES" pkg)))
+          (when (and fn (fboundp fn))
+            (dolist (cand (ignore-errors (funcall fn)))
+              (push cand items))))))
     ;; 5) Project Files
     (dolist (pair (%collect-project-files))
       (let ((rel (car pair))
