@@ -1,0 +1,390 @@
+;;;; Standalone Generix GBC Studio UI tests (mock backend, zero-alloc idle gate,
+;;;; interactive pointer/keyboard checks, and optional 1280x800 demo PNG capture).
+;;;;
+;;;;   HOME=/tmp/generix-test-gbc-ui sbcl --noinform --non-interactive \
+;;;;     --load tests/test-gbc-ui.lisp
+;;;;
+;;;;   GENERIX_GBC_CAPTURE=1 HOME=/tmp/generix-test-gbc-ui sbcl --noinform \
+;;;;     --non-interactive --load tests/test-gbc-ui.lisp
+
+(require :sb-posix)
+(let* ((caller (or (sb-posix:getenv "HOME") ""))
+       (home (if (eql 0 (search "/tmp/generix-test-" caller))
+                 (concatenate 'string (string-right-trim "/" caller) "/")
+                 "/tmp/generix-test-gbc-ui/")))
+  (ensure-directories-exist home)
+  (sb-posix:setenv "HOME" home 1)
+  (sb-posix:setenv "XDG_CONFIG_HOME" (concatenate 'string home ".config") 1))
+
+(require :asdf)
+(asdf:load-asd (truename "generix.asd"))
+(asdf:load-system "generix/core")
+(load (merge-pathnames "test-helpers.lisp" *load-truename*))
+(unless (find-package :generix.gbc-studio)
+  (load "apps/gbc-studio/package.lisp"))
+(unless (fboundp (find-symbol "MAKE-MOCK-GBC-MACHINE" :generix.gbc-studio))
+  (load "apps/gbc-studio/protocol.lisp"))
+(unless (find-class (find-symbol "GBC-STUDIO-APP" :generix.gbc-studio) nil)
+  (load "apps/gbc-studio/studio-ui.lisp"))
+
+(defpackage #:generix.gbc-ui-tests
+  (:use #:cl #:generix.ui #:generix.windows #:generix.protocol #:generix.session
+        #:generix.tier1 #:generix.hal #:generix.test-helpers)
+  (:local-nicknames (#:gbc #:generix.gbc-studio)
+                    (#:fb #:generix.fb-backend)))
+(in-package #:generix.gbc-ui-tests)
+
+(defun check (label ok &optional detail)
+  (record-check label ok detail))
+
+;;; ---------------------------------------------------------------------------
+;;; Headless Session & Input Helpers
+;;; ---------------------------------------------------------------------------
+
+(defun pump (s &optional (n 4))
+  (dotimes (i n)
+    (declare (ignore i))
+    (session-step s :timeout-ms 8)))
+
+(defun inject-motion (s x y)
+  (let ((b (session-backend s)))
+    (if (typep b 'fb:lisp-framebuffer-backend)
+        (fb:fb-inject-pointer-motion b (float x 1f0) (float y 1f0))
+        (hal-inject-pointer-motion b (float x 1f0) (float y 1f0)))))
+
+(defun inject-button (s state &optional (code 272) (mods 0))
+  (let ((b (session-backend s)))
+    (if (typep b 'fb:lisp-framebuffer-backend)
+        (fb:fb-inject-pointer-button b code state mods)
+        (hal-inject-pointer-button b code state mods))))
+
+(defun inject-key (s keycode keysym modifiers state)
+  (let ((b (session-backend s)))
+    (if (typep b 'fb:lisp-framebuffer-backend)
+        (fb:fb-inject-key b keycode keysym modifiers state)
+        (hal-inject-key b keycode keysym modifiers state))))
+
+(defun point-at (s win node local-x local-y)
+  (let ((root (ui-app-root (native-window-app win)))
+        (entry (window-entry win)))
+    (inject-motion s
+                   (+ (surface-entry-x entry) (generix.ui::root-origin-x root) (ui-x node) local-x)
+                   (+ (surface-entry-y entry) (generix.ui::root-origin-y root) (ui-y node) local-y))
+    (pump s 2)))
+
+(defun click-node (s win node &optional (local-x 8) (local-y 8))
+  (pump s 2)
+  (point-at s win node local-x local-y)
+  (inject-button s 1)
+  (pump s 2)
+  (inject-button s 0)
+  (pump s 2))
+
+(defun click-id (s win app id)
+  (let ((node (gbc::%studio-widget app id)))
+    (assert node () "GBC Studio widget ~S not found" id)
+    (click-node s win node 8 8)))
+
+(defun call-with-gbc-session (capture fn)
+  (let ((wlroots (probe-file "build/libhal_wlroots.so"))
+        (mock-so (probe-file "build/libhal_mock.so")))
+    (cond
+      ((and capture wlroots)
+       (let ((s (make-workspace-session :library "build/libhal_wlroots.so"
+                                        :nested-p nil :headless-p t
+                                        :width 1280 :height 800
+                                        :launch-listener-p nil :launch-inspector-p nil)))
+         (unwind-protect (funcall fn s) (destroy-desktop-session s))))
+      ((and (not capture) mock-so)
+       (let ((s (make-workspace-session :library "build/libhal_mock.so"
+                                        :nested-p nil :headless-p t
+                                        :width 1280 :height 800
+                                        :launch-listener-p nil :launch-inspector-p nil)))
+         (unwind-protect (funcall fn s) (destroy-desktop-session s))))
+      (t
+       ;; Pure-Lisp framebuffer backend fallback (requires zero C .so builds)
+       (let* ((names '(load-hal-library make-c-hal-backend destroy-c-hal-backend))
+              (old (mapcar #'symbol-function names))
+              (factory (lambda (&key (width 1280) (height 800) (refresh-hz 60) &allow-other-keys)
+                         (let ((b (fb:make-lisp-framebuffer-backend
+                                   :width width :height height :refresh-hz refresh-hz)))
+                           (backend-start b)
+                           b))))
+         (unwind-protect
+              (progn
+                (setf (symbol-function 'load-hal-library) #'identity
+                      (symbol-function 'make-c-hal-backend) factory
+                      (symbol-function 'destroy-c-hal-backend) #'backend-stop)
+                (let ((s (make-workspace-session :headless-p t :nested-p nil
+                                                 :width 1280 :height 800
+                                                 :launch-listener-p nil :launch-inspector-p nil)))
+                  (unwind-protect (funcall fn s) (destroy-desktop-session s))))
+           (mapc (lambda (sym orig) (setf (symbol-function sym) orig)) names old)))))))
+
+;;; ---------------------------------------------------------------------------
+;;; 1. Presentations, Inspector & Application Registration Tests
+;;; ---------------------------------------------------------------------------
+
+(defun presentation-tests ()
+  (let* ((m (gbc:make-mock-gbc-machine))
+         (cpu (gbc:gbc-snapshot-cpu m))
+         (sp (first (gbc:gbc-oam-entries m)))
+         (tile (make-instance 'gbc:gbc-vram-tile :bank 0 :index 1 :address #x8010
+                              :pixels (make-array 16 :element-type '(unsigned-byte 8) :initial-element #xAA)))
+         (pal (first (multiple-value-list (gbc:gbc-palettes m))))
+         (pal0 (first pal))
+         (bp (gbc:gbc-add-breakpoint m #x0100 :symbol-name "main"))
+         (sym (make-instance 'gbc:gbc-symbol :name "update_player" :bank 1 :address #x4120))
+         (stop (gbc:gbc-step-instruction m))
+         (items (list (cons 'gbc:gbc-machine m)
+                      (cons 'gbc:gbc-cpu-state cpu)
+                      (cons 'gbc:gbc-oam-sprite sp)
+                      (cons 'gbc:gbc-vram-tile tile)
+                      (cons 'gbc:gbc-palette pal0)
+                      (cons 'gbc:gbc-breakpoint bp)
+                      (cons 'gbc:gbc-symbol sym)
+                      (cons 'gbc:gbc-stop-event stop))))
+    (dolist (pair items)
+      (destructuring-bind (expected-type . obj) pair
+        (multiple-value-bind (ptype label) (present-object obj)
+          (check (format nil "present-object works for ~A" expected-type)
+                 (and (eq ptype expected-type)
+                      (stringp label) (plusp (length label))
+                      (presentation-subtypep ptype 'presentation-object))))
+        (let ((body (make-instance 'generix.apps::item-list)))
+          (inspect-object obj body)
+          (check (format nil "inspect-object populates rows for ~A" expected-type)
+                 (plusp (length (ui-children body)))))))
+    (check "gbc-studio application and open-gbc-studio command are registered"
+           (and (find-application 'gbc:gbc-studio)
+                (find-command 'gbc:open-gbc-studio)))))
+
+;;; ---------------------------------------------------------------------------
+;;; 2. Full Headless Desktop UI, Hit-Test, Joypad, Slots & 0-B Idle Tests
+;;; ---------------------------------------------------------------------------
+
+(defun studio-desktop-tests (s capture)
+  (multiple-value-bind (win app) (gbc:launch-gbc-studio-with-rom nil :backend :mock)
+    (let* ((m (gbc:studio-machine app))
+           (root (ui-app-root app))
+           (screen (gbc::%studio-widget app :screen))
+           (tabs (gbc::%studio-widget app :inspector-tabs)))
+      (pump s 6)
+      (check "GBC Studio window opens with mock machine and laid-out widgets"
+             (and (typep app 'gbc:gbc-studio-app)
+                  (typep m 'gbc:mock-gbc-machine)
+                  (eq app gbc:*active-gbc-studio*)
+                  (member app gbc:*gbc-studios*)
+                  (typep screen 'gbc:ui-gbc-screen)
+                  (plusp (ui-w screen)) (plusp (ui-h screen))
+                  (plusp (ui-w tabs)) (plusp (ui-h tabs))))
+
+      ;; All 5 tabs render and switch cleanly
+      (dolist (tab '(:cpu :vram :oam :memory :breaks))
+        (gbc:gbc-studio-select-tab app tab)
+        (pump s 3)
+        (check (format nil "Tab ~S activates and lays out cleanly" tab)
+               (and (eq tab (gbc:studio-active-tab app))
+                    (= (position tab gbc::*studio-tabs*) (ui-selected-index tabs)))))
+
+      ;; VRAM tab: tileset click & palette click
+      (gbc:gbc-studio-select-tab app :vram)
+      (pump s 3)
+      (let ((tileset (gbc::%studio-widget app :tileset))
+            (palettes (gbc::%studio-widget app :palettes)))
+        (check "VRAM tileset and palettes widgets have non-zero bounds"
+               (and (typep tileset 'gbc:ui-gbc-tileset)
+                    (typep palettes 'gbc:ui-gbc-palettes)
+                    (plusp (ui-w tileset)) (plusp (ui-h tileset))
+                    (plusp (ui-w palettes)) (plusp (ui-h palettes))))
+        (multiple-value-bind (bx by bw bh sc) (gbc::%tileset-blit-rect tileset)
+          (declare (ignore bw bh))
+          (click-node s win tileset (+ bx (* 10 sc)) (+ by (* 10 sc)))
+          (check "Clicking ui-gbc-tileset selects a live gbc-vram-tile presentation"
+                 (typep (gbc:studio-selected-object app) 'gbc:gbc-vram-tile)))
+        (multiple-value-bind (rx ry rw rh) (gbc::%palette-row-rect palettes :bg 2)
+          (click-node s win palettes (+ rx (floor rw 2)) (+ ry (floor rh 2)))
+          (check "Clicking a palette row selects that live gbc-palette presentation"
+                 (and (typep (gbc:studio-selected-object app) 'gbc:gbc-palette)
+                      (eq :bg (gbc:palette-kind (gbc:studio-selected-object app)))
+                      (= 2 (gbc:palette-index (gbc:studio-selected-object app)))))))
+
+      ;; OAM tab: 40 rows and clicking a row selects that sprite
+      (gbc:gbc-studio-select-tab app :oam)
+      (pump s 3)
+      (let ((oam-table (gbc::%studio-widget app :oam-table)))
+        (check "OAM table lists all 40 hardware sprites"
+               (= 40 (length (ui-rows oam-table))))
+        (let ((row1 (second (ui-children oam-table))))
+          (when row1 (generix.ui::activate row1))
+          (pump s 2)
+          (check "Activating OAM row #1 selects gbc-oam-sprite #1"
+                 (and (typep (gbc:studio-selected-object app) 'gbc:gbc-oam-sprite)
+                      (= 1 (gbc:sprite-index (gbc:studio-selected-object app)))))))
+
+      ;; Memory tab: quick jump buttons work
+      (gbc:gbc-studio-select-tab app :memory)
+      (pump s 3)
+      (click-id s win app :btn-mem-wram)
+      (check "WRAM jump button moves hex viewer to $C000"
+             (= #xC000 (gbc::%studio-memory-base app)))
+      (click-id s win app :btn-mem-oam)
+      (check "OAM jump button moves hex viewer to $FE00"
+             (= #xFE00 (gbc::%studio-memory-base app)))
+
+      ;; Return to CPU tab for execution, joypad, screen-click & save-slot tests
+      (gbc:gbc-studio-select-tab app :cpu)
+      (pump s 3)
+
+      ;; Step frame & step instruction
+      (let ((f0 (gbc:cpu-frame-count (gbc:gbc-snapshot-cpu m)))
+            (pc0 (gbc:cpu-pc (gbc:gbc-snapshot-cpu m))))
+        (gbc:gbc-studio-step-frame app)
+        (pump s 2)
+        (check "gbc-studio-step-frame advances frame counter"
+               (= (1+ f0) (gbc:cpu-frame-count (gbc:gbc-snapshot-cpu m))))
+        (gbc:gbc-studio-step-instruction app)
+        (pump s 2)
+        (check "gbc-studio-step-instruction advances PC"
+               (= (logand (1+ pc0) #xFFFF) (gbc:cpu-pc (gbc:gbc-snapshot-cpu m)))))
+
+      ;; Toggle run & tick
+      (check "gbc-studio-toggle-run enables running state"
+             (and (gbc:gbc-studio-toggle-run app) (gbc:gbc-running-p m)))
+      (let ((f-before (gbc:cpu-frame-count (gbc:gbc-snapshot-cpu m))))
+        (gbc:gbc-studio-tick 1)
+        (check "gbc-studio-tick advances a running studio"
+               (> (gbc:cpu-frame-count (gbc:gbc-snapshot-cpu m)) f-before)))
+      (check "gbc-studio-toggle-run pauses running state"
+             (and (not (gbc:gbc-studio-toggle-run app)) (not (gbc:gbc-running-p m))))
+
+      ;; Joypad keyboard presses & releases + debugger shortcuts
+      (ui-focus root screen)
+      (pump s 2)
+      (inject-key s 0 #xFF53 0 1) ; Right press
+      (inject-key s 0 #x7A 0 1)   ; 'z' (A) press
+      (inject-key s 0 #xFF0D 0 1) ; Return (Start) press
+      (pump s 3)
+      (check "Joypad key presses set Right + A + Start bits"
+             (= (gbc:gbc-key-mask m)
+                (logior gbc:+gbc-key-right+ gbc:+gbc-key-a+ gbc:+gbc-key-start+)))
+      (inject-key s 0 #xFF53 0 0) ; Right release
+      (inject-key s 0 #x7A 0 0)   ; A release
+      (inject-key s 0 #xFF0D 0 0) ; Start release
+      (pump s 3)
+      (check "Joypad key releases clear all bits back to 0"
+             (zerop (gbc:gbc-key-mask m)))
+
+      ;; F9 shortcut toggles breakpoint at PC
+      (let ((pc-now (gbc:cpu-pc (gbc:gbc-snapshot-cpu m))))
+        (inject-key s 0 #xFFC6 0 1) ; F9 press
+        (pump s 3)
+        (check "F9 adds an execution breakpoint at current PC"
+               (not (null (find pc-now (gbc:gbc-list-breakpoints m) :key #'gbc:bp-address))))
+        (inject-key s 0 #xFFC6 0 1) ; F9 toggle off
+        (pump s 3)
+        (check "F9 toggles the breakpoint at current PC off"
+               (null (find pc-now (gbc:gbc-list-breakpoints m) :key #'gbc:bp-address))))
+
+      ;; Screen pointer click hit-testing: seeded sprite #0 vs empty background tile
+      (multiple-value-bind (bx by bw bh sc) (gbc::%screen-blit-rect screen)
+        (declare (ignore bw bh))
+        ;; Seeded sprite #0 is at raw (X=40, Y=48) -> screen (32..39, 32..39)
+        (click-node s win screen (+ bx (* 35 sc) (floor sc 2)) (+ by (* 35 sc) (floor sc 2)))
+        (check "Clicking seeded sprite #0 on ui-gbc-screen selects gbc-oam-sprite #0"
+               (and (typep (gbc:studio-selected-object app) 'gbc:gbc-oam-sprite)
+                    (= 0 (gbc:sprite-index (gbc:studio-selected-object app)))))
+        ;; Direct hit-test checks for sprites #1..#3
+        (check "gbc-studio-hit-test-screen hits seeded sprites #1, #2, #3"
+               (and (= 1 (gbc:sprite-index (gbc:gbc-studio-hit-test-screen app 50 35)))
+                    (= 2 (gbc:sprite-index (gbc:gbc-studio-hit-test-screen app 82 66)))
+                    (= 3 (gbc:sprite-index (gbc:gbc-studio-hit-test-screen app 115 86)))))
+        ;; Empty BG pixel at (10, 10)
+        (click-node s win screen (+ bx (* 10 sc) (floor sc 2)) (+ by (* 10 sc) (floor sc 2)))
+        (check "Clicking background on ui-gbc-screen selects a live gbc-vram-tile"
+               (and (typep (gbc:studio-selected-object app) 'gbc:gbc-vram-tile)
+                    (search "VRAM-TILE" (ui-label-text (gbc::%studio-widget app :selection-chip))))))
+
+      ;; Save / Load Slot 0 via toolbar buttons
+      (gbc:gbc-studio-reset app)
+      (dotimes (i 5)
+        (declare (ignore i))
+        (gbc:gbc-studio-step-frame app))
+      (click-id s win app :btn-save0)
+      (dotimes (i 4)
+        (declare (ignore i))
+        (gbc:gbc-studio-step-frame app))
+      (check "Machine advanced past saved slot frame"
+             (= 9 (gbc:cpu-frame-count (gbc:gbc-snapshot-cpu m))))
+      (click-id s win app :btn-load0)
+      (check "LOAD 0 button restores saved frame count from slot-0"
+             (= 5 (gbc:cpu-frame-count (gbc:gbc-snapshot-cpu m))))
+
+      ;; Optional 1280x800 Demo PNG Capture
+      (when capture
+        (gbc:gbc-add-breakpoint m #x0102 :symbol-name "loop_body")
+        (gbc::%studio-bump-revision app)
+        (gbc:gbc-studio-select-tab app :cpu)
+        ;; Highlight seeded sprite #2 on the LCD for the screenshot
+        (gbc:gbc-studio-hit-test-screen app 82 66 :select t)
+        (gbc::%studio-sync app :force t)
+        (session-sync-workspace s :force t)
+        (dotimes (i 5)
+          (declare (ignore i))
+          (engine-tick (session-engine s))
+          (sleep 0.02))
+        (multiple-value-bind (path w h) (capture-session-png s "build/gbc-studio-demo.png")
+          (check (format nil "Captured ~A (~Dx~D)" path w h)
+                 (and (probe-file path) (= w 1280) (= h 800)))))
+
+      ;; 4096-frame 0-B idle allocation gate
+      (setf (gbc:gbc-running-p m) nil)
+      (generix.notifications:dismiss-notification :all)
+      (setf (generix.session::next-widget-poll s) most-positive-fixnum)
+      (let ((quota-pkg (find-package :generix.ai-quota)))
+        (when quota-pkg
+          (let ((sym (find-symbol "*NEXT-CHECK*" quota-pkg)))
+            (when (and sym (boundp sym))
+              (setf (symbol-value sym) most-positive-fixnum)))))
+      (sb-ext:gc :full t)
+      (pump s 12)
+      (dotimes (i 80)
+        (declare (ignore i))
+        (session-step s :timeout-ms 0))
+      (dotimes (i 64) (gbc:gbc-studio-tick i))
+      (let ((paints (ui-paint-count root))
+            (layouts (ui-layout-count root))
+            (tick-start (sb-ext:get-bytes-consed)))
+        (dotimes (i 4096) (gbc:gbc-studio-tick i))
+        (let ((tick-bytes (- (sb-ext:get-bytes-consed) tick-start)))
+          (check (format nil "4096 idle gbc-studio-tick calls allocated ~D B" tick-bytes)
+                 (zerop tick-bytes)))
+        (let ((sess-start (sb-ext:get-bytes-consed)))
+          (dotimes (i 4096)
+            (declare (ignore i))
+            (session-step s :timeout-ms 0))
+          (let ((sess-bytes (- (sb-ext:get-bytes-consed) sess-start)))
+            (check (format nil "4096 idle session-step frames with GBC Studio open allocated ~D B" sess-bytes)
+                   (zerop sess-bytes))))
+        (check "Idle frames neither repaint nor re-lay out GBC Studio"
+               (and (= paints (ui-paint-count root))
+                    (= layouts (ui-layout-count root)))))
+
+      ;; Window close detaches studio cleanly
+      (invoke-command 'close-window (window-entry win))
+      (pump s 3)
+      (check "Closing GBC Studio window removes it from *gbc-studios*"
+             (not (member app gbc:*gbc-studios*))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Run Suite
+;;; ---------------------------------------------------------------------------
+
+(ensure-directories-exist "build/")
+(with-checks ("Generix GBC Studio UI")
+  (presentation-tests)
+  (let ((capture (let ((v (uiop:getenv "GENERIX_GBC_CAPTURE")))
+                   (and v (plusp (length v)) (not (string= v "0"))))))
+    (call-with-gbc-session capture
+      (lambda (s) (studio-desktop-tests s capture)))))
+(format t "~&Generix GBC Studio UI checks passed.~%")
