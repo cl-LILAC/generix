@@ -1041,7 +1041,7 @@ Return NIL when nothing is pending, the milliseconds left while waiting, or
   (if (and register (fboundp register))
       (progn
         (setf quota::*panel-pollers* (remove 'poll-displays quota::*panel-pollers*))
-        (funcall register #'poll-displays))
+        (funcall register :displays 'poll-displays))
       (pushnew 'poll-displays quota::*panel-pollers*)))
 
 ;;; ---------------------------------------------------------------------------
