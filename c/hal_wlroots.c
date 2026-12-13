@@ -47,6 +47,7 @@
 #include <wlr/types/wlr_primary_selection.h>
 #include <wlr/types/wlr_primary_selection_v1.h>
 #include <wlr/types/wlr_scene.h>
+#include <wlr/types/wlr_output_swapchain_manager.h>
 #include <wlr/types/wlr_screencopy_v1.h>
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_session_lock_v1.h>
@@ -61,7 +62,7 @@
 #include <wlr/util/log.h>
 #include <wlr/xwayland.h>
 
-#define MAX_OUTPUTS  16u
+#define MAX_OUTPUTS  HAL_MAX_OUTPUTS
 #define MAX_SURFACES 256u
 #define MAX_TEXTURES 128u
 #define MAX_CTRL_Q   2048u
@@ -170,6 +171,8 @@ struct hal_output_slot {
     bool                     announced;
     struct wlr_box           logical_box;
     uint32_t                 logical_scale;
+    int32_t                  mode_w, mode_h, mode_refresh;
+    enum wl_output_transform last_transform;
 };
 
 struct hal_surface_slot {
@@ -253,7 +256,18 @@ struct hal_xdg_popup {
     struct wl_listener    destroy;
 };
 
+struct output_request {
+    const hal_output_config_t *heads;
+    hal_output_info_t *info;
+    hal_output_mode_t *modes;
+    uint32_t index, count;
+    int result;
+};
+
 struct hal_ctx {
+    /* Synchronous display requests are serviced on the Wayland event loop. */
+    struct output_request *output_request;
+    bool outputs_online, changing_outputs;
     hal_config_t     cfg;
     hal_event_ring_t ring;
     hal_frame_swap_t swap;
@@ -288,6 +302,7 @@ struct hal_ctx {
     bool             cap_pending;
     bool             cap_done;
     int              cap_rc;
+    hal_handle_t     cap_output;
     uint8_t         *cap_dst;
     uint32_t         cap_max_bytes;
     uint32_t         cap_w;
@@ -644,6 +659,7 @@ static void apply_frame_packet(hal_ctx_t *ctx, bool force) {
  * -------------------------------------------------------------------------- */
 static void render_output_slot(struct hal_output_slot *oslot) {
     hal_ctx_t *ctx = oslot->ctx;
+    if (!oslot->wlr_output->enabled) return;
     apply_frame_packet(ctx, false);
 
     struct wlr_output *out = oslot->wlr_output;
@@ -651,7 +667,7 @@ static void render_output_slot(struct hal_output_slot *oslot) {
 
     bool want_capture = false;
     pthread_mutex_lock(&ctx->cap_lock);
-    want_capture = ctx->cap_pending;
+    want_capture = ctx->cap_pending && (ctx->cap_output == HAL_HANDLE_NULL || ctx->cap_output == oslot->handle);
     pthread_mutex_unlock(&ctx->cap_lock);
 
     if (want_capture) {
@@ -753,7 +769,13 @@ static void publish_output_geometry(struct hal_output_slot *slot) {
         slot->announced = false;
     } else {
         if (slot->announced && wlr_box_equal(&box, &slot->logical_box) &&
-            scale == slot->logical_scale) return;
+            scale == slot->logical_scale && slot->mode_w == out->width &&
+            slot->mode_h == out->height && slot->mode_refresh == out->refresh &&
+            slot->last_transform == out->transform) return;
+        slot->mode_w = out->width;
+        slot->mode_h = out->height;
+        slot->mode_refresh = out->refresh;
+        slot->last_transform = out->transform;
         ev.kind = slot->announced ? HAL_EV_OUTPUT_CHANGED : HAL_EV_OUTPUT_ADDED;
         slot->announced = true;
         slot->logical_box = box;
@@ -771,6 +793,7 @@ static void publish_output_geometry(struct hal_output_slot *slot) {
 static void on_layout_change(struct wl_listener *listener, void *data) {
     (void)data;
     hal_ctx_t *ctx = wl_container_of(listener, ctx, layout_change);
+    if (ctx->changing_outputs) return;
     for (uint32_t i = 0; i < MAX_OUTPUTS; i++) {
         struct hal_output_slot *slot = &ctx->outputs[i];
         if (slot->in_use && slot->scene_output) publish_output_geometry(slot);
@@ -783,22 +806,27 @@ static void on_layout_change(struct wl_listener *listener, void *data) {
     }
 }
 
+static void update_output_manager_config(hal_ctx_t *ctx);
+
 static void on_output_request_state(struct wl_listener *listener, void *data) {
     struct hal_output_slot *slot = wl_container_of(listener, slot, request_state);
     const struct wlr_output_event_request_state *event = data;
-    if (wlr_output_commit_state(slot->wlr_output, event->state)) publish_output_geometry(slot);
+    if (wlr_output_commit_state(slot->wlr_output, event->state)) {
+        publish_output_geometry(slot);
+        update_output_manager_config(slot->ctx);
+    }
 }
 
-static void update_output_manager_config(hal_ctx_t *ctx) {
-    if (!ctx->output_mgr) return;
+static struct wlr_output_configuration_v1 *current_configuration(hal_ctx_t *ctx) {
     struct wlr_output_configuration_v1 *config = wlr_output_configuration_v1_create();
-    if (!config) return;
+    if (!config) return NULL;
     for (uint32_t i = 0; i < MAX_OUTPUTS; i++) {
         if (!ctx->outputs[i].in_use || !ctx->outputs[i].wlr_output) continue;
         struct wlr_output *out = ctx->outputs[i].wlr_output;
         struct wlr_output_configuration_head_v1 *head =
             wlr_output_configuration_head_v1_create(config, out);
-        if (head) {
+        if (!head) { wlr_output_configuration_v1_destroy(config); return NULL; }
+        {
             struct wlr_box box;
             wlr_output_layout_get_box(ctx->output_layout, out, &box);
             head->state.enabled = out->enabled;
@@ -808,42 +836,89 @@ static void update_output_manager_config(hal_ctx_t *ctx) {
             head->state.transform = out->transform;
         }
     }
-    wlr_output_manager_v1_set_configuration(ctx->output_mgr, config);
+    return config;
 }
 
-static void apply_output_mgr_config(hal_ctx_t *ctx, struct wlr_output_configuration_v1 *config, bool test_only) {
-    bool ok = true;
+static void update_output_manager_config(hal_ctx_t *ctx) {
+    if (!ctx->output_mgr) return;
+    struct wlr_output_configuration_v1 *config = current_configuration(ctx);
+    if (config) wlr_output_manager_v1_set_configuration(ctx->output_mgr, config);
+}
+
+static bool position_heads(hal_ctx_t *ctx, struct wlr_output_configuration_v1 *config) {
     struct wlr_output_configuration_head_v1 *head;
     wl_list_for_each(head, &config->heads, link) {
         struct wlr_output *out = head->state.output;
-        struct wlr_output_state state;
-        wlr_output_state_init(&state);
-        wlr_output_state_set_enabled(&state, head->state.enabled);
-        if (head->state.enabled) {
-            if (head->state.mode) {
-                wlr_output_state_set_mode(&state, head->state.mode);
-            } else if (head->state.custom_mode.width > 0 && head->state.custom_mode.height > 0) {
-                wlr_output_state_set_custom_mode(&state,
-                                                 head->state.custom_mode.width,
-                                                 head->state.custom_mode.height,
-                                                 head->state.custom_mode.refresh);
-            }
-            wlr_output_state_set_scale(&state, head->state.scale);
-            wlr_output_state_set_transform(&state, head->state.transform);
+        if (!head->state.enabled) {
+            wlr_output_layout_remove(ctx->output_layout, out);
+            continue;
         }
-        if (test_only) {
-            if (!wlr_output_test_state(out, &state)) ok = false;
-        } else {
-            if (!wlr_output_commit_state(out, &state)) {
-                ok = false;
-            } else if (head->state.enabled) {
-                wlr_output_layout_add(ctx->output_layout, out, head->state.x, head->state.y);
-            } else {
-                wlr_output_layout_remove(ctx->output_layout, out);
-            }
+        bool attach = !wlr_output_layout_get(ctx->output_layout, out);
+        struct wlr_output_layout_output *lo =
+            wlr_output_layout_add(ctx->output_layout, out, head->state.x, head->state.y);
+        if (!lo) return false;
+        if (attach) {
+            struct wlr_scene_output *scene = wlr_scene_get_scene_output(ctx->scene, out);
+            wlr_scene_output_layout_add_output(ctx->scene_layout, lo, scene);
         }
-        wlr_output_state_finish(&state);
     }
+    return true;
+}
+
+/* Prepare scanout buffers for all heads together. A DRM modeset can require a
+ * buffer of the new size in the very same commit that selects the mode. */
+static bool submit_configuration(hal_ctx_t *ctx, struct wlr_output_configuration_v1 *config,
+                                 bool test_only, bool *attempted) {
+    size_t n = 0;
+    struct wlr_backend_output_state *states = wlr_output_configuration_v1_build_state(config, &n);
+    if (!states) return false;
+    struct wlr_output_swapchain_manager manager;
+    wlr_output_swapchain_manager_init(&manager, ctx->backend);
+    bool ok = wlr_output_swapchain_manager_prepare(&manager, states, n);
+    if (ok && !test_only) {
+        for (size_t i = 0; i < n && ok; i++) {
+            struct wlr_output *out = states[i].output;
+            struct wlr_scene_output_state_options options = {
+                .swapchain = wlr_output_swapchain_manager_get_swapchain(&manager, out),
+            };
+            if (options.swapchain) {
+                struct wlr_scene_output *scene = wlr_scene_get_scene_output(ctx->scene, out);
+                ok = scene && wlr_scene_output_build_state(scene, &states[i].base, &options);
+            }
+        }
+        if (ok) {
+            *attempted = true;
+            ok = wlr_backend_commit(ctx->backend, states, n);
+            if (ok) wlr_output_swapchain_manager_apply(&manager);
+        }
+    }
+    wlr_output_swapchain_manager_finish(&manager);
+    for (size_t i = 0; i < n; i++) wlr_output_state_finish(&states[i].base);
+    free(states);
+    return ok;
+}
+
+/* Suppress intermediate layout events while applying, including rollback on
+ * backends which cannot commit atomically across independent devices. */
+static bool configure_outputs(hal_ctx_t *ctx, struct wlr_output_configuration_v1 *config, bool test_only) {
+    bool attempted = false;
+    if (test_only) return submit_configuration(ctx, config, true, &attempted);
+    struct wlr_output_configuration_v1 *saved = current_configuration(ctx);
+    if (!saved) return false;
+    ctx->changing_outputs = true;
+    bool ok = submit_configuration(ctx, config, false, &attempted) && position_heads(ctx, config);
+    if (!ok && attempted) {
+        if (!submit_configuration(ctx, saved, false, &attempted) || !position_heads(ctx, saved))
+            wlr_log(WLR_ERROR, "generix: backend could not restore previous display configuration");
+    }
+    ctx->changing_outputs = false;
+    on_layout_change(&ctx->layout_change, NULL);
+    wlr_output_configuration_v1_destroy(saved);
+    return ok;
+}
+
+static void apply_output_mgr_config(hal_ctx_t *ctx, struct wlr_output_configuration_v1 *config, bool test_only) {
+    bool ok = configure_outputs(ctx, config, test_only);
     if (ok) {
         wlr_output_configuration_v1_send_succeeded(config);
     } else {
@@ -851,6 +926,82 @@ static void apply_output_mgr_config(hal_ctx_t *ctx, struct wlr_output_configurat
     }
     wlr_output_configuration_v1_destroy(config);
     if (!test_only) update_output_manager_config(ctx);
+}
+
+static int apply_heads(hal_ctx_t *ctx, const hal_output_config_t *heads, uint32_t count) {
+    uint32_t connected = 0, enabled = 0;
+    for (unsigned i = 0; i < MAX_OUTPUTS; i++) connected += ctx->outputs[i].in_use;
+    if (!heads || !count || count != connected) return -1;
+    struct wlr_output_configuration_v1 *config = wlr_output_configuration_v1_create();
+    if (!config) return -1;
+    bool seen[MAX_OUTPUTS] = {false};
+    int rc = -1;
+    for (unsigned i = 0; i < count; i++) {
+        const hal_output_config_t *c = &heads[i];
+        unsigned idx = handle_index(c->id);
+        if (idx >= MAX_OUTPUTS || seen[idx] || !ctx->outputs[idx].in_use ||
+            ctx->outputs[idx].handle != c->id || c->enabled > 1) goto done;
+        seen[idx] = true;
+        struct wlr_output *out = ctx->outputs[idx].wlr_output;
+        struct wlr_output_configuration_head_v1 *h = wlr_output_configuration_head_v1_create(config, out);
+        if (!h) goto done;
+        h->state.enabled = c->enabled;
+        if (!c->enabled) continue;
+        enabled++;
+        if (!(c->scale >= 0.125f && c->scale <= 16.0f) || c->transform > 7 ||
+            c->width <= 0 || c->height <= 0 || c->width > 32768 || c->height > 32768 ||
+            c->refresh_mhz < 0 || c->x > INT32_MAX - 262144 || c->y > INT32_MAX - 262144) goto done;
+        h->state.x = c->x;
+        h->state.y = c->y;
+        h->state.scale = c->scale;
+        h->state.transform = c->transform;
+        h->state.mode = NULL;
+        struct wlr_output_mode *mode;
+        wl_list_for_each(mode, &out->modes, link) {
+            if (mode->width == c->width && mode->height == c->height && mode->refresh == c->refresh_mhz) {
+                h->state.mode = mode;
+                break;
+            }
+        }
+        if (!h->state.mode) {
+            h->state.custom_mode.width = c->width;
+            h->state.custom_mode.height = c->height;
+            h->state.custom_mode.refresh = c->refresh_mhz;
+        }
+    }
+    if (enabled && configure_outputs(ctx, config, false)) rc = 0;
+done:
+    wlr_output_configuration_v1_destroy(config);
+    update_output_manager_config(ctx);
+    return rc;
+}
+
+static int probe_output(hal_ctx_t *ctx, struct output_request *r) {
+    if (r->index >= MAX_OUTPUTS || !ctx->outputs[r->index].in_use) return -1;
+    struct hal_output_slot *slot = &ctx->outputs[r->index];
+    struct wlr_output *out = slot->wlr_output;
+    hal_output_info_t *info = r->info;
+    struct wlr_box box = slot->logical_box;
+    if (out->enabled) wlr_output_layout_get_box(ctx->output_layout, out, &box);
+    info->config = (hal_output_config_t){slot->handle, box.x, box.y,
+                                         out->enabled ? out->width : slot->mode_w,
+                                         out->enabled ? out->height : slot->mode_h,
+                                         out->enabled ? out->refresh : slot->mode_refresh, out->scale, out->transform, out->enabled};
+    snprintf(info->name, sizeof(info->name), "%s", out->name ? out->name : "");
+    snprintf(info->make, sizeof(info->make), "%s", out->make ? out->make : "");
+    snprintf(info->model, sizeof(info->model), "%s", out->model ? out->model : "");
+    snprintf(info->serial, sizeof(info->serial), "%s", out->serial ? out->serial : "");
+    unsigned n = 0;
+    struct wlr_output_mode *m;
+    wl_list_for_each(m, &out->modes, link) {
+        if (n < r->count) r->modes[n] = (hal_output_mode_t){m->width, m->height, m->refresh, m->preferred};
+        n++;
+    }
+    if (!n && info->config.width > 0) {
+        if (r->count) r->modes[0] = (hal_output_mode_t){info->config.width, info->config.height, info->config.refresh_mhz, 1};
+        n++;
+    }
+    return (int)n;
 }
 
 static void on_output_mgr_apply(struct wl_listener *listener, void *data) {
@@ -872,7 +1023,8 @@ static void on_output_destroy(struct wl_listener *listener, void *data) {
     ev.kind = HAL_EV_OUTPUT_REMOVED;
     ev.time_ns = monotonic_ns();
     ev.target = oslot->handle;
-    if (oslot->announced) ring_push_event(ctx, &ev);
+    /* Unplugging an already disabled connector still changes the probe set. */
+    ring_push_event(ctx, &ev);
     oslot->announced = false;
     wl_list_remove(&oslot->frame.link);
     wl_list_remove(&oslot->request_state.link);
@@ -948,7 +1100,13 @@ static void on_new_output(struct wl_listener *listener, void *data) {
     oslot->announced = false;
 
     struct wlr_output_layout_output *l_out = wlr_output_layout_add_auto(ctx->output_layout, wlr_output);
-    oslot->scene_output = wlr_scene_output_create(ctx->scene, wlr_output);
+    oslot->scene_output = l_out ? wlr_scene_output_create(ctx->scene, wlr_output) : NULL;
+    if (!oslot->scene_output) {
+        oslot->in_use = false;
+        oslot->wlr_output = NULL;
+        if (l_out) wlr_output_layout_remove(ctx->output_layout, wlr_output);
+        return;
+    }
     wlr_scene_output_layout_add_output(ctx->scene_layout, l_out, oslot->scene_output);
 
     oslot->frame.notify = on_output_frame;
@@ -2003,6 +2161,15 @@ static int on_ctrl_readable(int fd, uint32_t mask, void *data) {
     ssize_t n = read(fd, &val, sizeof(val));
     (void)n;
 
+    pthread_mutex_lock(&ctx->init_lock);
+    struct output_request *r = ctx->output_request;
+    if (r) {
+        r->result = r->info ? probe_output(ctx, r) : apply_heads(ctx, r->heads, r->count);
+        ctx->output_request = NULL;
+        pthread_cond_broadcast(&ctx->init_cond);
+    }
+    pthread_mutex_unlock(&ctx->init_lock);
+
     for (;;) {
         ctrl_msg_t msg = {0};
         bool have = false;
@@ -2573,7 +2740,10 @@ static void *wlr_thread_main(void *arg) {
     }
 
     if (ctx->cfg.headless_p) {
-        wlr_headless_add_output(ctx->backend, ctx->cfg.init_width, ctx->cfg.init_height);
+        const char *requested = getenv("GENERIX_HEADLESS_OUTPUTS");
+        long count = requested ? strtol(requested, NULL, 10) : 1;
+        for (long i = 0; i < (count > 0 && count <= MAX_OUTPUTS ? count : 1); i++)
+            wlr_headless_add_output(ctx->backend, ctx->cfg.init_width, ctx->cfg.init_height);
         ctx->headless_timer = wl_event_loop_add_timer(ctx->wl_event_loop, on_headless_timer, ctx);
         wl_event_source_timer_update(ctx->headless_timer, 16);
     }
@@ -2581,6 +2751,9 @@ static void *wlr_thread_main(void *arg) {
     ctx->ctrl_source = wl_event_loop_add_fd(ctx->wl_event_loop, ctx->ctrl_fd,
                                             WL_EVENT_READABLE, on_ctrl_readable, ctx);
 
+    pthread_mutex_lock(&ctx->init_lock);
+    ctx->outputs_online = ctx->ctrl_source != NULL;
+    pthread_mutex_unlock(&ctx->init_lock);
     signal_init(ctx, 0);
     wl_display_run(ctx->wl_display);
     goto cleanup_full;
@@ -2589,6 +2762,11 @@ cleanup_partial:
     signal_init(ctx, ctx->init_rc);
 
 cleanup_full:
+    pthread_mutex_lock(&ctx->init_lock);
+    ctx->outputs_online = false;
+    ctx->output_request = NULL;
+    pthread_cond_broadcast(&ctx->init_cond);
+    pthread_mutex_unlock(&ctx->init_lock);
     cancel_clip_reader(ctx);
     if (ctx->headless_timer) wl_event_source_remove(ctx->headless_timer);
     if (ctx->ctrl_source) wl_event_source_remove(ctx->ctrl_source);
@@ -2780,6 +2958,39 @@ void hal_stop(hal_ctx_t *ctx) {
         pthread_join(ctx->wlr_thread, NULL);
         ctx->thread_started = false;
     }
+}
+
+static int request_outputs(hal_ctx_t *ctx, struct output_request *r) {
+    if (!ctx) return -1;
+    pthread_mutex_lock(&ctx->init_lock);
+    while (ctx->outputs_online && ctx->output_request)
+        pthread_cond_wait(&ctx->init_cond, &ctx->init_lock);
+    if (ctx->outputs_online) {
+        ctx->output_request = r;
+        uint64_t one = 1;
+        ssize_t rc;
+        do { rc = write(ctx->ctrl_fd, &one, sizeof(one)); } while (rc < 0 && errno == EINTR);
+        if (rc < 0 && errno != EAGAIN) {
+            ctx->output_request = NULL;
+            pthread_cond_broadcast(&ctx->init_cond);
+        }
+        while (ctx->output_request == r)
+            pthread_cond_wait(&ctx->init_cond, &ctx->init_lock);
+    }
+    pthread_mutex_unlock(&ctx->init_lock);
+    return r->result;
+}
+
+int hal_apply_output_config(hal_ctx_t *ctx, const hal_output_config_t *heads, uint32_t count) {
+    struct output_request r = {.heads = heads, .count = count, .result = -1};
+    return request_outputs(ctx, &r);
+}
+
+int hal_probe_output(hal_ctx_t *ctx, uint32_t slot, hal_output_info_t *info,
+                     hal_output_mode_t *modes, uint32_t capacity) {
+    if (!info || (!modes && capacity)) return -1;
+    struct output_request r = {.index = slot, .info = info, .modes = modes, .count = capacity, .result = -1};
+    return request_outputs(ctx, &r);
 }
 
 int hal_wait_events(hal_ctx_t *ctx, int timeout_ms) {
@@ -3004,10 +3215,10 @@ const char *hal_get_xwayland_display(hal_ctx_t *ctx) {
 int hal_capture_rgba(hal_ctx_t *ctx, hal_handle_t output_id,
                      uint8_t *out_rgba, uint32_t max_bytes,
                      uint32_t *out_width, uint32_t *out_height) {
-    (void)output_id;
     if (!ctx || !out_rgba || !atomic_load(&ctx->running)) return -1;
 
     pthread_mutex_lock(&ctx->cap_lock);
+    ctx->cap_output = output_id;
     ctx->cap_dst = out_rgba;
     ctx->cap_max_bytes = max_bytes;
     ctx->cap_w = 0;

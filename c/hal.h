@@ -248,6 +248,31 @@ typedef struct hal_config {
 
 typedef struct hal_ctx hal_ctx_t;
 
+#define HAL_MAX_OUTPUTS 16
+typedef struct {
+    hal_handle_t id;
+    int32_t x, y, width, height, refresh_mhz;
+    float scale;
+    uint32_t transform, enabled;
+} hal_output_config_t;
+
+typedef struct {
+    hal_output_config_t config;
+    char name[128], make[128], model[128], serial[128];
+} hal_output_info_t;
+
+typedef struct {
+    int32_t width, height, refresh_mhz, preferred;
+} hal_output_mode_t;
+
+/* Probe a connected slot (also when disabled). Returns mode count, or -1 for
+ * an empty slot. If capacity is insufficient, repeat with a larger array. */
+int hal_probe_output(hal_ctx_t *ctx, uint32_t slot, hal_output_info_t *info,
+                     hal_output_mode_t *modes, uint32_t capacity);
+/* Synchronous complete-head transaction. Zero on success. */
+int hal_apply_output_config(hal_ctx_t *ctx, const hal_output_config_t *heads, uint32_t count);
+
+
 /* Runtime ABI verification (returns HAL_ABI_VERSION) */
 uint32_t hal_abi_check(uint32_t *out_event_size,
                        uint32_t *out_op_size,

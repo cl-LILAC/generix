@@ -5,6 +5,8 @@
 #include <errno.h>
 #include <fenv.h>
 #include <poll.h>
+#include <math.h>
+#include <stdio.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +29,8 @@ struct hal_ctx {
     uint32_t         next_texture_idx;
     uint32_t         emergency_mods;
     uint32_t         emergency_keycode;
+    hal_output_config_t outputs[HAL_MAX_OUTPUTS];
+    uint32_t output_count;
     hal_handle_t     primary_output;
     hal_handle_t     primary_seat;
     uint64_t         frame_seq;
@@ -196,24 +200,79 @@ void hal_destroy(hal_ctx_t *ctx) {
     free(ctx);
 }
 
+static void publish_mock_output(hal_ctx_t *ctx, hal_output_config_t *c, uint32_t kind) {
+    hal_event_t ev = {.kind = kind, .time_ns = monotonic_ns(), .target = c->id};
+    ev.u.output.x = c->x;
+    ev.u.output.y = c->y;
+    ev.u.output.width = lroundf((c->transform % 2 ? c->height : c->width) / c->scale);
+    ev.u.output.height = lroundf((c->transform % 2 ? c->width : c->height) / c->scale);
+    ev.u.output.refresh_mhz = c->refresh_mhz;
+    ev.u.output.scale_fp = (uint32_t)(c->scale * 65536);
+    ring_push_event_locked(ctx, &ev);
+}
+
+int hal_probe_output(hal_ctx_t *ctx, uint32_t slot, hal_output_info_t *info,
+                     hal_output_mode_t *modes, uint32_t capacity) {
+    if (!ctx || !info || (!modes && capacity)) return -1;
+    pthread_mutex_lock(&ctx->producer_lock);
+    int n = -1;
+    if (slot < ctx->output_count) {
+        hal_output_config_t c = ctx->outputs[slot];
+        *info = (hal_output_info_t){.config = c, .make = "Generix", .model = "Mock"};
+        snprintf(info->name, sizeof(info->name), "MOCK-%u", slot + 1);
+        snprintf(info->serial, sizeof(info->serial), "%u", slot + 1);
+        if (capacity) modes[0] = (hal_output_mode_t){c.width, c.height, c.refresh_mhz, 1};
+        n = 1;
+    }
+    pthread_mutex_unlock(&ctx->producer_lock);
+    return n;
+}
+
+int hal_apply_output_config(hal_ctx_t *ctx, const hal_output_config_t *heads, uint32_t count) {
+    if (!ctx || !heads || !count || count > HAL_MAX_OUTPUTS) return -1;
+    pthread_mutex_lock(&ctx->producer_lock);
+    int rc = -1;
+    bool seen[HAL_MAX_OUTPUTS] = {false};
+    uint32_t enabled = 0;
+    if (count != ctx->output_count) goto done;
+    for (uint32_t i = 0; i < count; i++) {
+        const hal_output_config_t *c = &heads[i];
+        uint32_t slot = (uint32_t)c->id - 1;
+        if (slot >= count || ctx->outputs[slot].id != c->id || seen[slot] || c->enabled > 1 ||
+            !(c->scale >= .125f && c->scale <= 16) || c->transform > 7 ||
+            c->width <= 0 || c->height <= 0 || c->width > 32768 || c->height > 32768 ||
+            c->refresh_mhz < 0) goto done;
+        seen[slot] = true;
+        enabled += c->enabled;
+    }
+    if (!enabled) goto done;
+    for (uint32_t i = 0; i < count; i++) {
+        hal_output_config_t *old = &ctx->outputs[(uint32_t)heads[i].id - 1];
+        bool was_enabled = old->enabled;
+        *old = heads[i];
+        if (old->enabled || was_enabled)
+            publish_mock_output(ctx, old, !old->enabled ? HAL_EV_OUTPUT_REMOVED :
+                                was_enabled ? HAL_EV_OUTPUT_CHANGED : HAL_EV_OUTPUT_ADDED);
+    }
+    rc = 0;
+done:
+    pthread_mutex_unlock(&ctx->producer_lock);
+    return rc;
+}
+
 int hal_start(hal_ctx_t *ctx) {
     if (!ctx) return -1;
     if (atomic_exchange(&ctx->running, true)) return 0;
 
-    /* Emit initial output announcement */
     pthread_mutex_lock(&ctx->producer_lock);
-    hal_event_t ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.kind = HAL_EV_OUTPUT_ADDED;
-    ev.time_ns = monotonic_ns();
-    ev.target = ctx->primary_output;
-    ev.u.output.x = 0;
-    ev.u.output.y = 0;
-    ev.u.output.width = ctx->cfg.init_width;
-    ev.u.output.height = ctx->cfg.init_height;
-    ev.u.output.refresh_mhz = ctx->cfg.refresh_hz * 1000u;
-    ev.u.output.scale_fp = 1u << 16; /* 1.0 in 16.16 */
-    ring_push_event_locked(ctx, &ev);
+    const char *requested = getenv("GENERIX_HEADLESS_OUTPUTS");
+    long count = requested ? strtol(requested, NULL, 10) : 1;
+    ctx->output_count = count > 0 && count <= HAL_MAX_OUTPUTS ? (uint32_t)count : 1;
+    for (unsigned i = 0; i < ctx->output_count; i++) {
+        ctx->outputs[i] = (hal_output_config_t){make_handle(1, i + 1), i * ctx->cfg.init_width, 0,
+            ctx->cfg.init_width, ctx->cfg.init_height, ctx->cfg.refresh_hz * 1000, 1.0f, 0, 1};
+        publish_mock_output(ctx, &ctx->outputs[i], HAL_EV_OUTPUT_ADDED);
+    }
     pthread_mutex_unlock(&ctx->producer_lock);
 
     if (pthread_create(&ctx->scanout_thread, NULL, scanout_thread_main, ctx) != 0) {

@@ -750,3 +750,69 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
 
 (defun hal-inject-key (backend keycode keysym modifiers state)
   (%hal-inject-key (c-hal-backend-ctx backend) keycode keysym modifiers state))
+
+;;; Output transactions are cold-path operations. All coordinates are logical,
+;;; while mode dimensions and refresh rates are physical pixels and millihertz.
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(backend-probe-outputs backend-apply-output-config)))
+
+(sb-alien:define-alien-type output-config
+  (sb-alien:struct output-config
+    (id (sb-alien:unsigned 64)) (x sb-alien:int) (y sb-alien:int)
+    (width sb-alien:int) (height sb-alien:int) (refresh-mhz sb-alien:int)
+    (scale sb-alien:float) (transform (sb-alien:unsigned 32)) (enabled (sb-alien:unsigned 32))))
+(sb-alien:define-alien-type output-mode
+  (sb-alien:struct output-mode (width sb-alien:int) (height sb-alien:int)
+                               (refresh-mhz sb-alien:int) (preferred sb-alien:int)))
+(sb-alien:define-alien-type output-info
+  (sb-alien:struct output-info (config output-config)
+    (name (array sb-alien:char 128)) (make (array sb-alien:char 128))
+    (model (array sb-alien:char 128)) (serial (array sb-alien:char 128))))
+(sb-alien:define-alien-routine ("hal_probe_output" %probe-output) sb-alien:int
+  (ctx sb-sys:system-area-pointer) (index (sb-alien:unsigned 32)) (info (* output-info))
+  (modes (* output-mode)) (capacity (sb-alien:unsigned 32)))
+(sb-alien:define-alien-routine ("hal_apply_output_config" %apply-output-config) sb-alien:int
+  (ctx sb-sys:system-area-pointer) (configs (* output-config)) (count (sb-alien:unsigned 32)))
+
+(defgeneric backend-probe-outputs (backend))
+(defgeneric backend-apply-output-config (backend configs))
+
+(defun probe-head (backend index)
+  (sb-alien:with-alien ((info output-info))
+    (loop with capacity = 16
+          for modes = (sb-alien:make-alien output-mode capacity)
+          do (unwind-protect
+                 (let ((n (%probe-output (c-hal-backend-ctx backend) index (sb-alien:addr info) modes capacity)))
+                   (cond ((minusp n) (return nil))
+                         ((> n capacity) (setf capacity n))
+                         (t (let ((config (sb-alien:slot info 'config)))
+                              (macrolet ((value (key) `(sb-alien:slot config ',key))
+                                         (label (key) `(sb-alien:cast (sb-alien:slot info ',key) sb-alien:c-string)))
+                                (return
+                                  (list :id (value id) :x (value x) :y (value y)
+                                        :width (value width) :height (value height)
+                                        :refresh-mhz (value refresh-mhz) :scale (value scale)
+                                        :transform (value transform) :enabled (plusp (value enabled))
+                                        :name (label name) :make (label make) :model (label model) :serial (label serial)
+                                        :modes (loop for i below n for m = (sb-alien:deref modes i)
+                                                     collect (list (sb-alien:slot m 'width) (sb-alien:slot m 'height)
+                                                                   (sb-alien:slot m 'refresh-mhz)
+                                                                   (plusp (sb-alien:slot m 'preferred)))))))))))
+               (sb-alien:free-alien modes)))))
+
+(defmethod backend-probe-outputs ((backend c-hal-backend))
+  (loop for i below 16 for head = (probe-head backend i) when head collect head))
+
+(defmethod backend-apply-output-config ((backend c-hal-backend) configs)
+  (let* ((n (length configs)) (heads (sb-alien:make-alien output-config (max 1 n))))
+    (unwind-protect
+         (progn
+           (loop for spec in configs for i from 0 for h = (sb-alien:deref heads i)
+                 do (macrolet ((assign (&rest names)
+                                 `(setf ,@(loop for name in names append
+                                                `((sb-alien:slot h ',name) (getf spec ,(intern (string name) :keyword)))))))
+                      (assign id x y width height refresh-mhz transform))
+                    (setf (sb-alien:slot h 'scale) (float (getf spec :scale) 1f0)
+                          (sb-alien:slot h 'enabled) (if (getf spec :enabled) 1 0)))
+           (zerop (%apply-output-config (c-hal-backend-ctx backend) heads n)))
+      (sb-alien:free-alien heads))))
