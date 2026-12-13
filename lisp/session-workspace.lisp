@@ -269,27 +269,40 @@ of managed native applications. Foreign clients stay connected. Return SESSION."
               (sb-thread:make-thread
                (lambda ()
                  (loop while (session-running-p session) do
-                   (handler-case
-                       (let* ((client (sb-bsd-sockets:socket-accept sock))
-                              (stream (sb-bsd-sockets:socket-make-stream
-                                       client :input t :output t :buffering :line)))
-                         (unwind-protect
-                              (progn
-                                (format stream ";; generix live SBCL REPL (127.0.0.1:~D) — main-thread mailbox active~%" port)
-                                (loop while (session-running-p session) do
-                                  (format stream "GENERIX> ")
-                                  (finish-output stream)
-                                  (let* ((*read-eval* nil) (form (read stream nil :eof)))
-                                    (when (eq form :eof) (return))
-                                    (multiple-value-bind (vals err-str)
-                                        (%session-enqueue-eval session form)
-                                      (if err-str
-                                          (format stream ";; ERROR: ~A~%" err-str)
-                                          (let ((*print-circle* t) (*print-level* 8) (*print-length* 64))
-                                            (format stream "~{~S~^~%~}~%" vals)))))))
-                           (ignore-errors (close stream))
-                           (ignore-errors (sb-bsd-sockets:socket-close client))))
-                     (error () (return)))))
+                   (let ((client (handler-case (sb-bsd-sockets:socket-accept sock)
+                                   (error () (return)))))
+                     (handler-case
+                         (let ((stream (sb-bsd-sockets:socket-make-stream
+                                        client :input t :output t :buffering :line)))
+                           (unwind-protect
+                                (progn
+                                  (format stream ";; generix live SBCL REPL (127.0.0.1:~D) — main-thread mailbox active~%" port)
+                                  (loop while (session-running-p session) do
+                                    (format stream "GENERIX> ")
+                                    (finish-output stream)
+                                    (multiple-value-bind (form read-err)
+                                        (handler-case
+                                            (let ((*read-eval* nil))
+                                              (values (read stream nil :eof) nil))
+                                          (end-of-file () (values :eof nil))
+                                          (stream-error () (values :eof nil))
+                                          (error (c)
+                                            (ignore-errors (read-line stream nil))
+                                            (values :read-error (princ-to-string c))))
+                                      (cond
+                                        ((eq form :eof) (return))
+                                        ((eq form :read-error)
+                                         (format stream ";; READ ERROR: ~A~%" read-err))
+                                        (t
+                                         (multiple-value-bind (vals err-str)
+                                             (%session-enqueue-eval session form)
+                                           (if err-str
+                                               (format stream ";; ERROR: ~A~%" err-str)
+                                               (let ((*print-circle* t) (*print-level* 8) (*print-length* 64))
+                                                 (format stream "~{~S~^~%~}~%" vals)))))))))
+                             (ignore-errors (close stream))
+                             (ignore-errors (sb-bsd-sockets:socket-close client))))
+                       (error () (ignore-errors (sb-bsd-sockets:socket-close client)))))))
                :name "generix-repl"))
         :tcp-repl)))
 
