@@ -1,7 +1,7 @@
 (in-package #:generix.workbench-tour)
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (export '(preview-theme preview-workspace)))
+  (export '(preview-theme preview-workspace lesson-card)))
 
 (defstruct (card (:constructor card (id title prompt target revert-scope source &optional setting)))
   id title prompt target revert-scope source setting)
@@ -36,7 +36,7 @@
          "Run twice to try Genera BeOS and Amiga Workbench. Revert restores your theme and backdrop. The preview is not saved."
          :live :theme "(generix.workbench-tour:preview-theme)")
    (card :keymaps "Follow a live keybinding"
-         "Look up Super+E in the live window-manager keymap. Inspect the returned command, then open Keys to explore other bindings. Revert resets this snippet."
+         "Look up Super+E in the live window-manager keymap. Inspect the returned command, then press ? to explore other bindings. Revert resets this snippet."
          :live :snippet "(let ((binding (generix.protocol:lookup-key :global-wm #x40 #\\e)))
   (generix.protocol:find-command binding))")
    (card :workspace "Route a window to an Activity"
