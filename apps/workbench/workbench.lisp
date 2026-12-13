@@ -436,12 +436,16 @@ defined with, or else the bundled icon that shares its name, or NIL."
 ;;; text nor the chip's display row participates in buffer text or undo.
 (defclass ui-code-view (ui-container ed:editor-core)
   ((buffer :initarg :buffer :accessor code-buffer)
-   (app :initarg :app :reader code-app))
+   (app :initarg :app :reader code-app)
+   (unsaved-fn :initarg :unsaved-fn :initform nil :reader code-unsaved-fn))
   (:documentation "Focusable viewport presenting one editor buffer and its inline evaluation results.")
   ;; A view opens ready to type. Escape reaches Normal mode.
   (:default-initargs :focusable-p t :weight 1 :min-h 48 :mode :insert))
 (defgeneric viewport-unsaved-p (view)
-  (:method ((view ui-code-view)) (ed:buffer-modified-p (code-buffer view))))
+  (:method ((view ui-code-view))
+    (or (ed:buffer-modified-p (code-buffer view))
+        (let ((fn (code-unsaved-fn view)))
+          (and fn (funcall fn view))))))
 (defmethod ed:editor-current-buffer ((view ui-code-view)) (code-buffer view))
 (defmethod update-instance-for-redefined-class :after ((view ui-code-view) added discarded plist &key)
   (declare (ignore discarded plist))

@@ -995,7 +995,7 @@ canvas of their own: the rest of the desktop may call these functions directly."
                                                      :test #'equal)))))
                 (find-node root (lambda (node)
                                   (and (typep node 'wb::rail-button)
-                                       (equal "Code" (ui-label-text node)))))))
+                                       (equal "Editor" (ui-label-text node)))))))
 
     ;; Evaluation: the spark on the Code view, its sound and the lambda light.
     (let* ((view (wb:workbench-code app))

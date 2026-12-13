@@ -23,6 +23,7 @@
      (:file "icons")
      (:file "image-codec")
      (:file "theme")
+     (:file "overview")
      (:file "desktop-menu")
      (:file "overlay")
      (:file "windows")
@@ -51,6 +52,7 @@
     :components
     ((:file "workbench-eval")
      (:file "workbench-tour")
+     (:file "workbench-handbook")
      (:file "workbench")
      (:file "workbench-notes")))
    (:module "side2-ui"

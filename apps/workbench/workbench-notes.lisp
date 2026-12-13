@@ -343,12 +343,11 @@ pairs. OPEN-FN takes APP and the selected string ID. Call on the UI thread."
    (branches :initform (make-hash-table :test #'equal) :reader branch-rows)
    ;; The row of every page in UI-ROWS, shown or folded away.
    (page-rows :initform nil :accessor page-rows)))
-(defclass note-code-view (ui-code-view) ())
-(defmethod viewport-unsaved-p ((view note-code-view))
-  (or (call-next-method)
-      (let* ((state (notes-model (code-app view)))
-             (entry (and state (find (code-buffer view) (open-entries state) :key #'entry-buffer))))
-        (and entry (entry-dirty-p entry)))))
+(defun note-view-unsaved-p (view)
+  "True when VIEW's current buffer is a dirty/unsynced Switchyard note entry."
+  (let* ((state (notes-model (code-app view)))
+         (entry (and state (find (code-buffer view) (open-entries state) :key #'entry-buffer))))
+    (and entry (entry-dirty-p entry))))
 
 (defclass note-row (generix.ui::data-row)
   ((marked :initform nil :accessor marked-row-p)))
@@ -1019,7 +1018,8 @@ the folder tree, or the flat list of matches while a filter is typed."
   (let* ((act (lambda (function) (lambda (node) (declare (ignore node)) (funcall function app))))
          (table (control app 'note-table :note-pages :app app
                          :action (lambda (n) (visit-note app (ui-value n)))))
-         (view (control app 'note-code-view :note-view :app app :visible-p nil
+         (view (control app 'ui-code-view :note-view :app app :visible-p nil
+                        :unsaved-fn #'note-view-unsaved-p
                         :buffer (ed:make-editor-buffer :name "Notes" :syntax :markdown)))
          (pages (make-instance 'ui-vstack :padding 0 :min-w 160 :children
                   (list (strip (label "Find")

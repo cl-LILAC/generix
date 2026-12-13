@@ -41,6 +41,7 @@
       (and (typep node 'ui-container) (loop for kid in (ui-children node) thereis (find-id id kid)))))
 (defun named-row (table name)
   (or (find name (ui-children table) :key #'ui-label-text :test #'string=)
+      (find (concatenate 'string "● " name) (ui-children table) :key #'ui-label-text :test #'string=)
       (error "Missing row ~A" name)))
 (defun view () (wb:workbench-code *app*))
 (defun buffer () (wb:code-buffer (view)))

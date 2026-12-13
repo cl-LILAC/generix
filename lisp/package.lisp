@@ -1051,7 +1051,10 @@
    #:restore-workspace-session #:move-window-left #:move-window-right #:move-window-up
    #:move-window-down #:rename-current-activity #:session-handle-gesture-swipe
    #:toggle-front-panel-reveal #:toggle-shade-window #:register-session-poller
-   #:session-desktop-menu #:bsp-rotate-window #:bsp-move-to-corner #:bsp-swap-windows
+   #:session-desktop-menu #:session-overview #:toggle-mission-control
+   #:bsp-rotate-window #:bsp-move-to-corner #:bsp-swap-windows
+   #:bsp-flip-split #:bsp-flip-parent-split #:bsp-toggle-split-axis
+   #:bsp-rotate-tree #:bsp-resize-split-grow #:bsp-resize-split-shrink #:bsp-equalize
    #:brightness-up #:brightness-down #:cycle-layout-mode
    #:unregister-session-poller #:*session-step-pollers* #:*panel-pollers* #:open-session-tool
    #:draw-panel-text

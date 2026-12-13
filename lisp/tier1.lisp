@@ -146,7 +146,11 @@
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (export '(surface-client-decorated-p surface-shaded-p surface-visible-height surface-render-height surface-render-y
             engine-chrome-jewel-p engine-jewel-accent-rgba engine-swap-flash-rect engine-swap-flash-rgba
-            bsp-layout engine-set-bsp-ratio)))
+            bsp-layout engine-set-bsp-ratio *overview-emit-fn*)))
+
+(defvar *overview-emit-fn* nil
+  "Optional zero-cons callback (FN ENGINE FBUF-SAP OFF-OPS) invoked after backdrop emission
+to render Mission Control / Exposé chrome and live scaled thumbnails in place of desktop windows.")
 
 (defun surface-client-decorated-p (entry) (getf (surface-entry-ext entry) :csd))
 (defun surface-shaded-p (entry) (not (null (getf (surface-entry-ext entry) :shade-height))))
@@ -436,6 +440,9 @@ cleanly in true painter's order."
               (float (output-entry-width o) 1f0) (float (output-entry-height o) 1f0)))))
       (return-from emit-desktop-layout t))
     (%emit-backdrop engine sap off)
+    (let ((ov-fn *overview-emit-fn*))
+      (when (and ov-fn (funcall ov-fn engine sap off))
+        (return-from emit-desktop-layout t)))
     (dotimes (i n)
       (let ((e (the surface-entry (svref (engine-surfaces engine) i))))
         (when (%entry-visible-p engine e)
