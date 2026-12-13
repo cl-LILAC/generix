@@ -1,0 +1,330 @@
+#ifndef GENERIX_HAL_WLROOTS_PRIV_H
+#define GENERIX_HAL_WLROOTS_PRIV_H
+
+#include "hal.h"
+#include <linux/input-event-codes.h>
+#include <pthread.h>
+#include <time.h>
+#include <wayland-server-protocol.h>
+#include <wayland-server-core.h>
+#include <wlr/util/box.h>
+
+#define MAX_OUTPUTS  HAL_MAX_OUTPUTS
+#define MAX_SURFACES 256u
+#define MAX_TEXTURES 128u
+#define MAX_CTRL_Q   2048u
+
+/* --------------------------------------------------------------------------
+ * Control Commands (Tier 1 Lisp -> Tier 0 wl_event_loop)
+ * -------------------------------------------------------------------------- */
+typedef enum ctrl_kind {
+    CTRL_NONE = 0,
+    CTRL_SURFACE_CONFIGURE,
+    CTRL_SURFACE_FOCUS,
+    CTRL_SURFACE_CLOSE,
+    CTRL_TEXTURE_REFRESH,
+    CTRL_TEXTURE_DESTROY,
+    CTRL_FRAME_COMMIT,
+    CTRL_CAPTURE_REQUEST,
+    CTRL_INJECT_POINTER_MOTION,
+    CTRL_INJECT_POINTER_BUTTON,
+    CTRL_INJECT_KEY,
+    CTRL_INJECT_SWIPE,
+    CTRL_CLIPBOARD_SET,
+    CTRL_CURSOR_SHAPE,
+    CTRL_SET_XKB_OPTIONS
+} ctrl_kind_t;
+
+typedef struct ctrl_msg {
+    ctrl_kind_t  kind;
+    hal_handle_t handle;
+    uint32_t     a, b, c, d;
+    float        fx, fy;
+} ctrl_msg_t;
+
+/* --------------------------------------------------------------------------
+ * Tracked Slots (Outputs, Foreign Surfaces, Textures, Keyboards)
+ * -------------------------------------------------------------------------- */
+struct hal_output_slot {
+    bool                     in_use;
+    uint32_t                 gen;
+    hal_handle_t             handle;
+    struct hal_ctx          *ctx;
+    struct wlr_output       *wlr_output;
+    struct wlr_scene_output *scene_output;
+    struct wl_listener       frame;
+    struct wl_listener       request_state;
+    struct wl_listener       destroy;
+    uint64_t                 frame_seq;
+    bool                     announced;
+    struct wlr_box           logical_box;
+    uint32_t                 logical_scale;
+    int32_t                  mode_w, mode_h, mode_refresh;
+    enum wl_output_transform last_transform;
+};
+
+struct hal_surface_slot {
+    bool                     in_use;
+    bool                     mapped;
+    bool                     is_xwayland;
+    bool                     xw_associated;
+    bool                     xw_popup; /* management policy for this map */
+    struct wl_listener       xw_geometry;
+    struct wl_listener       xw_override;
+    struct wl_listener       xw_type;
+    struct wl_listener       xw_focus_in;
+    bool                     client_decorated;
+    struct wl_listener       set_decorations;
+    bool                     xw_has_pos;
+    bool                     xw_has_size;
+    int16_t                  xw_x;
+    int16_t                  xw_y;
+    uint16_t                 xw_w;
+    uint16_t                 xw_h;
+    uint32_t                 gen;
+    hal_handle_t             handle;
+    struct hal_ctx          *ctx;
+    struct wlr_xdg_toplevel *toplevel;
+    struct wlr_xwayland_surface *xsurface;
+    struct wlr_scene_tree   *scene_tree;
+    struct wl_listener       map;
+    struct wl_listener       unmap;
+    struct wl_listener       commit;
+    struct wl_listener       destroy;
+    struct wl_listener       set_title;
+    struct wl_listener       set_app_id;
+    struct wl_listener       request_maximize;
+    struct wl_listener       request_fullscreen;
+    struct wl_listener       request_minimize;
+    struct wl_listener       request_move;
+    struct wl_listener       request_resize;
+    /* XWayland-specific listeners */
+    struct wl_listener       xw_associate;
+    struct wl_listener       xw_dissociate;
+    struct wl_listener       xw_request_configure;
+    struct wl_listener       xw_request_activate;
+};
+
+struct hal_texture_slot {
+    bool                   in_use;
+    bool                   pending_destroy;
+    uint32_t               gen;
+    hal_handle_t           handle;
+    uint32_t               width;
+    uint32_t               height;
+    uint32_t               format;
+    uint8_t               *argb_pixels; /* Protected by tex_lock */
+    struct hal_wlr_buffer *wlr_buf;     /* Owned by Tier 0 thread */
+    bool                   dirty;
+};
+
+struct hal_keyboard {
+    struct wl_list       link;
+    struct hal_ctx      *ctx;
+    struct wlr_keyboard *wlr_keyboard;
+    bool                 vt_down[12];
+    /* The press decides where the whole physical key sequence is delivered. */
+    enum { KEY_UP_IDLE, KEY_WM_DOWN, KEY_CLIENT_DOWN } delivery[KEY_CNT];
+    struct wl_listener   modifiers;
+    struct wl_listener   key;
+    struct wl_listener   destroy;
+};
+
+/* End events omit the finger count. Keep it on the originating pointer
+ * so simultaneous gestures on different touchpads cannot overwrite it. */
+struct hal_touchpad {
+    hal_ctx_t *ctx;
+    uint32_t swipe_fingers, pinch_fingers;
+    struct wl_listener swipe_begin, swipe_update, swipe_end;
+    struct wl_listener pinch_begin, pinch_update, pinch_end;
+    struct wl_listener destroy;
+};
+
+struct output_request {
+    const hal_output_config_t *heads;
+    hal_output_info_t *info;
+    hal_output_mode_t *modes;
+    uint32_t index, count;
+    int result;
+};
+
+struct hal_ctx {
+    /* Synchronous display requests are serviced on the Wayland event loop. */
+    struct output_request *output_request;
+    bool outputs_online, changing_outputs;
+    hal_config_t     cfg;
+    hal_event_ring_t ring;
+    hal_frame_swap_t swap;
+
+    int              wake_fd;    /* Tier 0 -> Lisp event wakeup */
+    int              ctrl_fd;    /* Lisp -> Tier 0 control wakeup */
+
+    pthread_t        wlr_thread;
+    _Atomic bool     running;
+    bool             thread_started;
+
+    /* Startup sync */
+    pthread_mutex_t  init_lock;
+    pthread_cond_t   init_cond;
+    bool             init_done;
+    int              init_rc;
+    char             display_name[64];
+    char             xdisplay_name[64];
+
+    /* Control queue */
+    pthread_mutex_t  ctrl_lock;
+    ctrl_msg_t       ctrl_q[MAX_CTRL_Q];
+    uint32_t         ctrl_head;
+    uint32_t         ctrl_tail;
+
+    /* Texture pixel upload lock */
+    pthread_mutex_t  tex_lock;
+
+    /* Frame capture handshake */
+    pthread_mutex_t  cap_lock;
+    pthread_cond_t   cap_cond;
+    bool             cap_pending;
+    bool             cap_in_progress;
+    bool             cap_done;
+    int              cap_rc;
+    hal_handle_t     cap_output;
+    uint8_t         *cap_dst;
+    uint32_t         cap_max_bytes;
+    uint32_t         cap_w;
+    uint32_t         cap_h;
+
+    /* Emergency chord & input grab */
+    _Atomic uint32_t emergency_mods;
+    _Atomic uint32_t emergency_keycode;
+    _Atomic uint32_t input_grab_flags;
+
+    /* Tier 0 wlroots objects (touched ONLY on wlr_thread) */
+    struct wl_display           *wl_display;
+    struct wl_event_loop        *wl_event_loop;
+    struct wlr_session          *wlr_session;
+    struct wlr_backend          *backend;
+    struct wlr_renderer         *renderer;
+    struct wlr_allocator        *allocator;
+    struct wlr_compositor       *compositor;
+    struct wlr_scene            *scene;
+    struct wlr_output_layout    *output_layout;
+    struct wl_listener           layout_change;
+    struct wlr_scene_output_layout *scene_layout;
+    struct wlr_output_manager_v1 *output_mgr;
+    struct wlr_xdg_shell        *xdg_shell;
+    struct wlr_xdg_decoration_manager_v1 *xdg_decor_mgr;
+    struct wlr_xdg_activation_v1 *xdg_activation;
+    struct wlr_idle_notifier_v1 *idle_notifier;
+    struct wlr_idle_inhibit_manager_v1 *idle_inhibit_mgr;
+    struct wlr_pointer_gestures_v1 *pointer_gestures;
+    struct wlr_session_lock_manager_v1 *session_lock_mgr;
+    struct wlr_xwayland         *xwayland;
+    struct wlr_seat             *seat;
+    struct wlr_cursor           *cursor;
+    struct wlr_xcursor_manager  *cursor_mgr;
+    struct wlr_cursor_shape_manager_v1 *cursor_shape_mgr;
+    bool                         pointer_on_foreign;
+    bool                         super_right_down;
+
+    /* Unified painter's-order scene tree: bg_rect < layer_windows (tiled, floating, native & foreign) */
+    struct wlr_scene_rect       *bg_rect;
+    struct wlr_scene_tree       *layer_windows;
+    struct wlr_scene_tree       *layer_xw_popups;
+
+    struct wl_listener           new_output;
+    struct wl_listener           output_mgr_apply;
+    struct wl_listener           output_mgr_test;
+    struct wl_listener           new_xdg_toplevel;
+    struct wl_listener           new_xdg_popup;
+    struct wl_listener           new_toplevel_decoration;
+    struct wl_listener           xdg_activation_request;
+    hal_handle_t                 offered_xw_focus;
+    struct wl_listener           xw_ready;
+    struct wl_listener           xw_new_surface;
+    struct wl_listener           new_input;
+    struct wl_listener           cursor_motion;
+    struct wl_listener           cursor_motion_absolute;
+    struct wl_listener           cursor_button;
+    struct wl_listener           cursor_axis;
+    struct wl_listener           request_set_selection;
+    struct wl_listener           request_set_primary_selection;
+    struct wl_listener           request_set_cursor;
+    struct wl_listener           request_set_cursor_shape;
+    struct wl_listener           session_active;
+    struct wl_list               keyboards;
+    pthread_mutex_t              xkb_lock;
+    char                         xkb_options[256];
+    struct wl_event_source      *ctrl_source;
+    struct wl_event_source      *headless_timer;
+
+    /* Bidirectional Wayland clipboard (wlr_data_device) */
+    pthread_mutex_t              clip_lock;
+    char                         clip_text[65536];
+    uint32_t                     clip_len;
+    struct wl_event_source      *clip_read_source;
+    int                          clip_read_fd;
+    char                         clip_read_buf[65536];
+    uint32_t                     clip_read_len;
+
+    struct hal_output_slot       outputs[MAX_OUTPUTS];
+    struct hal_surface_slot      surfaces[MAX_SURFACES];
+    struct hal_texture_slot      textures[MAX_TEXTURES];
+    hal_handle_t                 primary_seat;
+    uint64_t                     last_applied_commit;
+};
+
+static inline uint64_t monotonic_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static inline hal_handle_t make_handle(uint32_t gen, uint32_t idx) {
+    return (((uint64_t)gen) << 32) | (uint64_t)(idx + 1u);
+}
+
+static inline uint32_t handle_index(hal_handle_t h) {
+    uint32_t idx1 = (uint32_t)(h & 0xFFFFFFFFu);
+    return idx1 > 0 ? (idx1 - 1u) : UINT32_MAX;
+}
+
+static inline uint32_t handle_gen(hal_handle_t h) {
+    return (uint32_t)(h >> 32);
+}
+
+/* Cross-unit interfaces of the wlroots backend, outside the public HAL ABI. */
+#pragma GCC visibility push(hidden)
+
+/* Scene rendering and readback */
+void hal_priv_render_output_slot(struct hal_output_slot *oslot);
+int hal_priv_on_headless_timer(void *data);
+void hal_priv_drop_scene_buffers(hal_ctx_t *ctx);
+void hal_priv_scene_command(hal_ctx_t *ctx, ctrl_msg_t msg);
+
+/* Output discovery and configuration */
+void hal_priv_on_new_output(struct wl_listener *listener, void *data);
+void hal_priv_service_output_request(hal_ctx_t *ctx);
+void hal_priv_init_output_manager(hal_ctx_t *ctx);
+
+/* Foreign window protocols */
+void hal_priv_on_xdg_activation_request(struct wl_listener *listener, void *data);
+void hal_priv_init_xdg_shell(hal_ctx_t *ctx);
+void hal_priv_init_xwayland(hal_ctx_t *ctx);
+void hal_priv_surface_command(hal_ctx_t *ctx, ctrl_msg_t msg);
+
+/* Seat, input devices and clipboard */
+void hal_priv_on_session_active(struct wl_listener *listener, void *data);
+void hal_priv_cancel_clip_reader(hal_ctx_t *ctx);
+void hal_priv_init_seat(hal_ctx_t *ctx);
+void hal_priv_input_command(hal_ctx_t *ctx, ctrl_msg_t msg);
+
+/* Event ring and control queue */
+void hal_priv_ring_push_string(hal_event_ring_t *ring, const char *s,
+                              uint32_t *out_off, uint32_t *out_len);
+bool hal_priv_ring_push_event(hal_ctx_t *ctx, const hal_event_t *ev);
+void hal_priv_push_ctrl(hal_ctx_t *ctx, ctrl_msg_t msg);
+struct hal_surface_slot *hal_priv_find_surface(hal_ctx_t *ctx, hal_handle_t h);
+
+#pragma GCC visibility pop
+
+#endif

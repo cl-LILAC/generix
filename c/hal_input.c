@@ -1,0 +1,716 @@
+#define _POSIX_C_SOURCE 200809L
+#include "hal_wlroots_priv.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <xkbcommon/xkbcommon.h>
+#include <xkbcommon/xkbcommon-keysyms.h>
+
+#include <wlr/backend.h>
+#include <wlr/backend/session.h>
+#include <wlr/types/wlr_cursor.h>
+#include <wlr/types/wlr_cursor_shape_v1.h>
+#include <wlr/types/wlr_data_device.h>
+#include <wlr/types/wlr_idle_notify_v1.h>
+#include <wlr/types/wlr_keyboard.h>
+#include <wlr/types/wlr_output_layout.h>
+#include <wlr/types/wlr_pointer.h>
+#include <wlr/types/wlr_primary_selection.h>
+#include <wlr/types/wlr_scene.h>
+#include <wlr/types/wlr_seat.h>
+#include <wlr/types/wlr_xcursor_manager.h>
+#include <wlr/types/wlr_xdg_shell.h>
+#include <wlr/xwayland.h>
+
+static void on_request_set_primary_selection(struct wl_listener *listener, void *data) {
+    hal_ctx_t *ctx = wl_container_of(listener, ctx, request_set_primary_selection);
+    struct wlr_seat_request_set_primary_selection_event *ev = data;
+    wlr_seat_set_primary_selection(ctx->seat, ev->source, ev->serial);
+}
+
+/* --------------------------------------------------------------------------
+ * Input Listeners (Keyboard)
+ * -------------------------------------------------------------------------- */
+static void apply_xkb_keymap_to_keyboard(hal_ctx_t *ctx, struct hal_keyboard *kb) {
+    if (!ctx || !kb || !kb->wlr_keyboard) return;
+    char opts[256];
+    pthread_mutex_lock(&ctx->xkb_lock);
+    snprintf(opts, sizeof(opts), "%s", ctx->xkb_options);
+    pthread_mutex_unlock(&ctx->xkb_lock);
+
+    struct xkb_rule_names rules = {0};
+    if (opts[0] != '\0') {
+        rules.options = opts;
+    }
+    struct xkb_context *xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    if (!xkb_ctx) return;
+    struct xkb_keymap *keymap =
+        xkb_keymap_new_from_names(xkb_ctx, &rules, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    if (!keymap) {
+        keymap = xkb_keymap_new_from_names(xkb_ctx, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    }
+    if (keymap) {
+        wlr_keyboard_set_keymap(kb->wlr_keyboard, keymap);
+        xkb_keymap_unref(keymap);
+    }
+    xkb_context_unref(xkb_ctx);
+}
+
+void hal_priv_on_session_active(struct wl_listener *listener, void *data) {
+    (void)data;
+    hal_ctx_t *ctx = wl_container_of(listener, ctx, session_active);
+    if (ctx->wlr_session && ctx->wlr_session->active) {
+        for (uint32_t i = 0; i < MAX_OUTPUTS; i++) {
+            if (ctx->outputs[i].in_use && ctx->outputs[i].wlr_output) {
+                wlr_output_schedule_frame(ctx->outputs[i].wlr_output);
+            }
+        }
+    }
+}
+
+static void on_keyboard_modifiers(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct hal_keyboard *kb = wl_container_of(listener, kb, modifiers);
+    wlr_seat_set_keyboard(kb->ctx->seat, kb->wlr_keyboard);
+    wlr_seat_keyboard_notify_modifiers(kb->ctx->seat, &kb->wlr_keyboard->modifiers);
+}
+
+static uint32_t combined_keyboard_modifiers(hal_ctx_t *ctx, struct wlr_keyboard *primary) {
+    uint32_t mods = primary ? wlr_keyboard_get_modifiers(primary) : 0u;
+    struct hal_keyboard *k;
+    wl_list_for_each(k, &ctx->keyboards, link) {
+        if (k->wlr_keyboard) {
+            mods |= wlr_keyboard_get_modifiers(k->wlr_keyboard);
+        }
+    }
+    return mods;
+}
+
+static void on_keyboard_key(struct wl_listener *listener, void *data) {
+    struct hal_keyboard *kb = wl_container_of(listener, kb, key);
+    struct wlr_keyboard_key_event *kev = data;
+    hal_ctx_t *ctx = kb->ctx;
+
+    uint32_t mods = combined_keyboard_modifiers(ctx, kb->wlr_keyboard);
+    uint32_t keycode = kev->keycode + 8u;
+    const xkb_keysym_t *syms = NULL;
+    int nsyms = xkb_state_key_get_syms(kb->wlr_keyboard->xkb_state, keycode, &syms);
+    uint32_t keysym = (nsyms > 0 && syms) ? (uint32_t)syms[0] : 0u;
+    /* Normalize Space (evdev 57) & Escape (evdev 1) when Super is held so XKB shift-levels never break WM chords */
+    if (mods & WLR_MODIFIER_LOGO) {
+        if (kev->keycode == 57u) keysym = XKB_KEY_space;
+        else if (kev->keycode == 1u) keysym = XKB_KEY_Escape;
+    }
+    uint32_t state = (kev->state == WL_KEYBOARD_KEY_STATE_PRESSED) ? HAL_KEY_PRESSED : HAL_KEY_RELEASED;
+
+    hal_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.time_ns = monotonic_ns();
+    ev.target = ctx->primary_seat;
+
+    if (ctx->idle_notifier && ctx->seat) {
+        wlr_idle_notifier_v1_notify_activity(ctx->idle_notifier, ctx->seat);
+    }
+
+    /* XKB options can translate an arbitrary key to XF86Switch_VT_n. Only a
+     * physical function key with Ctrl+Alt is a seat-switch gesture. */
+    unsigned vt = 0;
+    if (kev->keycode >= KEY_F1 && kev->keycode <= KEY_F10) vt = kev->keycode - KEY_F1 + 1;
+    else if (kev->keycode == KEY_F11 || kev->keycode == KEY_F12) vt = kev->keycode - KEY_F11 + 11;
+    uint32_t chord = mods & (WLR_MODIFIER_SHIFT | WLR_MODIFIER_CTRL | WLR_MODIFIER_ALT | WLR_MODIFIER_LOGO);
+    if (vt && ctx->wlr_session) {
+        if (state == HAL_KEY_RELEASED && kb->vt_down[vt - 1]) {
+            kb->vt_down[vt - 1] = false;
+            return;
+        }
+        if (state == HAL_KEY_PRESSED && chord == (WLR_MODIFIER_CTRL | WLR_MODIFIER_ALT)) {
+            kb->vt_down[vt - 1] = true;
+            wlr_session_change_vt(ctx->wlr_session, vt);
+            return;
+        }
+    }
+    /* Modern XKB keymaps can assign a VT keysym to Logo+arrow. Deliver the
+     * physical direction to the WM and consume its release even if Logo is up. */
+    unsigned arrow = 4;
+    switch (kev->keycode) {
+    case KEY_LEFT: arrow = 0; break;
+    case KEY_RIGHT: arrow = 1; break;
+    case KEY_UP: arrow = 2; break;
+    case KEY_DOWN: arrow = 3; break;
+    }
+    bool reserved_arrow = arrow < 4 && ((mods & WLR_MODIFIER_LOGO) ||
+                                       kb->delivery[kev->keycode] == KEY_WM_DOWN);
+    if (reserved_arrow) {
+        static const uint32_t arrows[] = { XKB_KEY_Left, XKB_KEY_Right, XKB_KEY_Up, XKB_KEY_Down };
+        keysym = arrows[arrow];
+    }
+
+    uint32_t em_code = atomic_load_explicit(&ctx->emergency_keycode, memory_order_relaxed);
+    uint32_t em_mods = atomic_load_explicit(&ctx->emergency_mods, memory_order_relaxed);
+    if (state == HAL_KEY_PRESSED && em_code != 0u && kev->keycode == em_code && mods == em_mods) {
+        ev.kind = HAL_EV_EMERGENCY_RESET;
+    } else {
+        ev.kind = HAL_EV_KEY;
+        ev.u.key.keycode = kev->keycode;
+        ev.u.key.keysym = keysym;
+        ev.u.key.modifiers = mods;
+        ev.u.key.state = state;
+    }
+    hal_priv_ring_push_event(ctx, &ev);
+
+    /* Route the press once. Modifier and grab changes cannot split a key pair. */
+    uint32_t grab = atomic_load_explicit(&ctx->input_grab_flags, memory_order_relaxed);
+    bool is_super = (mods & WLR_MODIFIER_LOGO) != 0;
+    bool switch_chord = kev->keycode == KEY_TAB && (mods & WLR_MODIFIER_ALT);
+    bool forward = !(is_super || reserved_arrow || switch_chord || (grab & HAL_GRAB_KEYBOARD));
+    if (kev->keycode < KEY_CNT) {
+        if (state == HAL_KEY_PRESSED && kb->delivery[kev->keycode] == KEY_UP_IDLE)
+            kb->delivery[kev->keycode] = forward ? KEY_CLIENT_DOWN : KEY_WM_DOWN;
+        forward = kb->delivery[kev->keycode] == KEY_CLIENT_DOWN;
+        if (state == HAL_KEY_RELEASED) kb->delivery[kev->keycode] = KEY_UP_IDLE;
+    }
+    if (forward) {
+        wlr_seat_set_keyboard(ctx->seat, kb->wlr_keyboard);
+        wlr_seat_keyboard_notify_key(ctx->seat, kev->time_msec, kev->keycode, kev->state);
+    }
+}
+
+static void on_keyboard_destroy(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct hal_keyboard *kb = wl_container_of(listener, kb, destroy);
+    wl_list_remove(&kb->link);
+    wl_list_remove(&kb->modifiers.link);
+    wl_list_remove(&kb->key.link);
+    wl_list_remove(&kb->destroy.link);
+    free(kb);
+}
+
+static void emit_pointer_motion(hal_ctx_t *ctx, float dx, float dy, float abs_x, float abs_y) {
+    hal_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = HAL_EV_POINTER_MOTION;
+    ev.time_ns = monotonic_ns();
+    ev.target = ctx->primary_seat;
+    ev.u.pointer_motion.dx = dx;
+    ev.u.pointer_motion.dy = dy;
+    ev.u.pointer_motion.abs_x = abs_x;
+    ev.u.pointer_motion.abs_y = abs_y;
+    hal_priv_ring_push_event(ctx, &ev);
+}
+
+static const char *hal_cursor_shape_to_xcursor(uint32_t shape) {
+    switch (shape) {
+    case HAL_CURSOR_POINTER: return "pointer";
+    case HAL_CURSOR_TEXT:    return "text";
+    case HAL_CURSOR_PROBE:   return "crosshair";
+    case HAL_CURSOR_RESIZE:  return "grabbing";
+    case HAL_CURSOR_DEFAULT:
+    default:                 return "default";
+    }
+}
+
+static void on_request_set_cursor(struct wl_listener *listener, void *data) {
+    hal_ctx_t *ctx = wl_container_of(listener, ctx, request_set_cursor);
+    struct wlr_seat_pointer_request_set_cursor_event *ev = data;
+    if (ctx->seat->pointer_state.focused_client == ev->seat_client) {
+        wlr_cursor_set_surface(ctx->cursor, ev->surface, ev->hotspot_x, ev->hotspot_y);
+    }
+}
+
+static void on_request_set_cursor_shape(struct wl_listener *listener, void *data) {
+    hal_ctx_t *ctx = wl_container_of(listener, ctx, request_set_cursor_shape);
+    struct wlr_cursor_shape_manager_v1_request_set_shape_event *ev = data;
+    if (ev->device_type == WLR_CURSOR_SHAPE_MANAGER_V1_DEVICE_TYPE_POINTER &&
+        ctx->seat->pointer_state.focused_client == ev->seat_client) {
+        const char *name = wlr_cursor_shape_v1_name(ev->shape);
+        wlr_cursor_set_xcursor(ctx->cursor, ctx->cursor_mgr, name ? name : "default");
+    }
+}
+
+static void forward_pointer_to_surfaces(hal_ctx_t *ctx, uint32_t time_msec) {
+    uint32_t grab = atomic_load_explicit(&ctx->input_grab_flags, memory_order_relaxed);
+    if (grab & HAL_GRAB_POINTER) {
+        wlr_seat_pointer_clear_focus(ctx->seat);
+        ctx->pointer_on_foreign = false;
+        return;
+    }
+    /* Unified painter's-order hit-test: topmost node (foreign or native) wins! */
+    double sx = 0.0, sy = 0.0;
+    struct wlr_scene_node *node =
+        wlr_scene_node_at(&ctx->layer_windows->node, ctx->cursor->x, ctx->cursor->y, &sx, &sy);
+    if (node && node->type == WLR_SCENE_NODE_BUFFER) {
+        struct wlr_scene_buffer *sbuf = wlr_scene_buffer_from_node(node);
+        struct wlr_scene_surface *ssurf = wlr_scene_surface_try_from_buffer(sbuf);
+        if (ssurf && ssurf->surface) {
+            ctx->pointer_on_foreign = true;
+            wlr_seat_pointer_notify_enter(ctx->seat, ssurf->surface, sx, sy);
+            wlr_seat_pointer_notify_motion(ctx->seat, time_msec, sx, sy);
+            wlr_seat_pointer_notify_frame(ctx->seat);
+            return;
+        }
+    }
+    if (ctx->pointer_on_foreign) {
+        ctx->pointer_on_foreign = false;
+        wlr_cursor_set_xcursor(ctx->cursor, ctx->cursor_mgr, "default");
+    }
+    wlr_seat_pointer_clear_focus(ctx->seat);
+}
+
+static void on_cursor_motion(struct wl_listener *listener, void *data) {
+    hal_ctx_t *ctx = wl_container_of(listener, ctx, cursor_motion);
+    struct wlr_pointer_motion_event *ev = data;
+    if (ctx->idle_notifier && ctx->seat) {
+        wlr_idle_notifier_v1_notify_activity(ctx->idle_notifier, ctx->seat);
+    }
+    wlr_cursor_move(ctx->cursor, &ev->pointer->base, ev->delta_x, ev->delta_y);
+    emit_pointer_motion(ctx, (float)ev->delta_x, (float)ev->delta_y,
+                        (float)ctx->cursor->x, (float)ctx->cursor->y);
+    forward_pointer_to_surfaces(ctx, ev->time_msec);
+}
+
+static void on_cursor_motion_absolute(struct wl_listener *listener, void *data) {
+    hal_ctx_t *ctx = wl_container_of(listener, ctx, cursor_motion_absolute);
+    struct wlr_pointer_motion_absolute_event *ev = data;
+    double old_x = ctx->cursor->x, old_y = ctx->cursor->y;
+    wlr_cursor_warp_absolute(ctx->cursor, &ev->pointer->base, ev->x, ev->y);
+    emit_pointer_motion(ctx, (float)(ctx->cursor->x - old_x), (float)(ctx->cursor->y - old_y),
+                        (float)ctx->cursor->x, (float)ctx->cursor->y);
+    forward_pointer_to_surfaces(ctx, ev->time_msec);
+}
+
+static void on_cursor_button(struct wl_listener *listener, void *data) {
+    hal_ctx_t *ctx = wl_container_of(listener, ctx, cursor_button);
+    struct wlr_pointer_button_event *bev = data;
+    struct wlr_keyboard *kb = wlr_seat_get_keyboard(ctx->seat);
+    uint32_t mods = kb ? wlr_keyboard_get_modifiers(kb) : 0u;
+
+    hal_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = HAL_EV_POINTER_BUTTON;
+    ev.time_ns = monotonic_ns();
+    ev.target = ctx->primary_seat;
+    ev.u.pointer_button.button = bev->button;
+    ev.u.pointer_button.state = (bev->state == WL_POINTER_BUTTON_STATE_PRESSED) ? 1u : 0u;
+    ev.u.pointer_button.modifiers = mods;
+    hal_priv_ring_push_event(ctx, &ev);
+
+    uint32_t grab = atomic_load_explicit(&ctx->input_grab_flags, memory_order_relaxed);
+    bool pressed = bev->state == WL_POINTER_BUTTON_STATE_PRESSED;
+    if (bev->button == BTN_RIGHT && (pressed ? (mods & WLR_MODIFIER_LOGO) : ctx->super_right_down)) {
+        ctx->super_right_down = pressed;
+        return;
+    }
+    if (!(grab & HAL_GRAB_POINTER)) {
+        forward_pointer_to_surfaces(ctx, bev->time_msec);
+        if (ctx->seat->pointer_state.focused_surface) {
+            wlr_seat_pointer_notify_button(ctx->seat, bev->time_msec, bev->button, bev->state);
+            wlr_seat_pointer_notify_frame(ctx->seat);
+        }
+    }
+}
+
+static void on_cursor_axis(struct wl_listener *listener, void *data) {
+    hal_ctx_t *ctx = wl_container_of(listener, ctx, cursor_axis);
+    struct wlr_pointer_axis_event *aev = data;
+    hal_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = HAL_EV_POINTER_AXIS;
+    ev.time_ns = monotonic_ns();
+    ev.target = ctx->primary_seat;
+    ev.u.pointer_axis.source = (uint32_t)aev->source;
+    /* wlroots 0.20 reports delta_discrete in 120ths of a wheel detent (WLR_POINTER_AXIS_DISCRETE_STEP).
+     * Normalize to whole detents for Lisp while forwarding the raw value120 untouched to Wayland clients. */
+    int32_t steps = 0;
+    if (aev->delta_discrete != 0) {
+        steps = aev->delta_discrete / WLR_POINTER_AXIS_DISCRETE_STEP;
+        if (steps == 0) steps = (aev->delta_discrete > 0) ? 1 : -1;
+    }
+    ev.u.pointer_axis.discrete = steps;
+    ev.u.pointer_axis.dx = (aev->orientation == WL_POINTER_AXIS_HORIZONTAL_SCROLL) ? (float)aev->delta : 0.0f;
+    ev.u.pointer_axis.dy = (aev->orientation == WL_POINTER_AXIS_VERTICAL_SCROLL) ? (float)aev->delta : 0.0f;
+    hal_priv_ring_push_event(ctx, &ev);
+
+    uint32_t grab = atomic_load_explicit(&ctx->input_grab_flags, memory_order_relaxed);
+    if (!(grab & HAL_GRAB_POINTER) && ctx->seat->pointer_state.focused_surface) {
+        wlr_seat_pointer_notify_axis(ctx->seat, aev->time_msec, aev->orientation,
+                                     aev->delta, aev->delta_discrete, aev->source,
+                                     aev->relative_direction);
+        wlr_seat_pointer_notify_frame(ctx->seat);
+    }
+}
+
+static void emit_gesture(hal_ctx_t *ctx, hal_event_kind_t kind, hal_gesture_phase_t phase,
+                         uint32_t fingers, float dx, float dy, float scale, float rotation,
+                         bool cancelled) {
+    hal_event_t ev = {.kind = kind, .time_ns = monotonic_ns(), .target = ctx->primary_seat,
+                      .u.gesture = {phase, fingers, cancelled, dx, dy, scale, rotation}};
+    hal_priv_ring_push_event(ctx, &ev);
+}
+
+static void on_swipe_begin(struct wl_listener *listener, void *data) {
+    struct hal_touchpad *pad = wl_container_of(listener, pad, swipe_begin);
+    const struct wlr_pointer_swipe_begin_event *ev = data;
+    pad->swipe_fingers = ev->fingers;
+    emit_gesture(pad->ctx, HAL_EV_GESTURE_SWIPE, HAL_GESTURE_BEGIN,
+                 ev->fingers, 0, 0, 1, 0, false);
+}
+
+static void on_swipe_update(struct wl_listener *listener, void *data) {
+    struct hal_touchpad *pad = wl_container_of(listener, pad, swipe_update);
+    const struct wlr_pointer_swipe_update_event *ev = data;
+    emit_gesture(pad->ctx, HAL_EV_GESTURE_SWIPE, HAL_GESTURE_UPDATE,
+                 ev->fingers, ev->dx, ev->dy, 1, 0, false);
+}
+
+static void on_swipe_end(struct wl_listener *listener, void *data) {
+    struct hal_touchpad *pad = wl_container_of(listener, pad, swipe_end);
+    const struct wlr_pointer_swipe_end_event *ev = data;
+    emit_gesture(pad->ctx, HAL_EV_GESTURE_SWIPE, HAL_GESTURE_END,
+                 pad->swipe_fingers, 0, 0, 1, 0, ev->cancelled);
+    pad->swipe_fingers = 0;
+}
+
+static void on_pinch_begin(struct wl_listener *listener, void *data) {
+    struct hal_touchpad *pad = wl_container_of(listener, pad, pinch_begin);
+    const struct wlr_pointer_pinch_begin_event *ev = data;
+    pad->pinch_fingers = ev->fingers;
+    emit_gesture(pad->ctx, HAL_EV_GESTURE_PINCH, HAL_GESTURE_BEGIN,
+                 ev->fingers, 0, 0, 1, 0, false);
+}
+
+static void on_pinch_update(struct wl_listener *listener, void *data) {
+    struct hal_touchpad *pad = wl_container_of(listener, pad, pinch_update);
+    const struct wlr_pointer_pinch_update_event *ev = data;
+    emit_gesture(pad->ctx, HAL_EV_GESTURE_PINCH, HAL_GESTURE_UPDATE,
+                 ev->fingers, ev->dx, ev->dy, ev->scale, ev->rotation, false);
+}
+
+static void on_pinch_end(struct wl_listener *listener, void *data) {
+    struct hal_touchpad *pad = wl_container_of(listener, pad, pinch_end);
+    const struct wlr_pointer_pinch_end_event *ev = data;
+    emit_gesture(pad->ctx, HAL_EV_GESTURE_PINCH, HAL_GESTURE_END,
+                 pad->pinch_fingers, 0, 0, 1, 0, ev->cancelled);
+    pad->pinch_fingers = 0;
+}
+
+static void on_touchpad_destroy(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct hal_touchpad *pad = wl_container_of(listener, pad, destroy);
+    if (pad->swipe_fingers)
+        emit_gesture(pad->ctx, HAL_EV_GESTURE_SWIPE, HAL_GESTURE_END,
+                     pad->swipe_fingers, 0, 0, 1, 0, true);
+    if (pad->pinch_fingers)
+        emit_gesture(pad->ctx, HAL_EV_GESTURE_PINCH, HAL_GESTURE_END,
+                     pad->pinch_fingers, 0, 0, 1, 0, true);
+    wl_list_remove(&pad->swipe_begin.link);
+    wl_list_remove(&pad->swipe_update.link);
+    wl_list_remove(&pad->swipe_end.link);
+    wl_list_remove(&pad->pinch_begin.link);
+    wl_list_remove(&pad->pinch_update.link);
+    wl_list_remove(&pad->pinch_end.link);
+    wl_list_remove(&pad->destroy.link);
+    free(pad);
+}
+
+static void listen_for_gestures(hal_ctx_t *ctx, struct wlr_pointer *pointer) {
+    struct hal_touchpad *pad = calloc(1, sizeof(*pad));
+    if (!pad) return;
+    pad->ctx = ctx;
+    pad->swipe_begin.notify = on_swipe_begin;
+    wl_signal_add(&pointer->events.swipe_begin, &pad->swipe_begin);
+    pad->swipe_update.notify = on_swipe_update;
+    wl_signal_add(&pointer->events.swipe_update, &pad->swipe_update);
+    pad->swipe_end.notify = on_swipe_end;
+    wl_signal_add(&pointer->events.swipe_end, &pad->swipe_end);
+    pad->pinch_begin.notify = on_pinch_begin;
+    wl_signal_add(&pointer->events.pinch_begin, &pad->pinch_begin);
+    pad->pinch_update.notify = on_pinch_update;
+    wl_signal_add(&pointer->events.pinch_update, &pad->pinch_update);
+    pad->pinch_end.notify = on_pinch_end;
+    wl_signal_add(&pointer->events.pinch_end, &pad->pinch_end);
+    pad->destroy.notify = on_touchpad_destroy;
+    wl_signal_add(&pointer->base.events.destroy, &pad->destroy);
+}
+
+static void on_new_input(struct wl_listener *listener, void *data) {
+    hal_ctx_t *ctx = wl_container_of(listener, ctx, new_input);
+    struct wlr_input_device *device = data;
+    if (device->type == WLR_INPUT_DEVICE_POINTER) {
+        listen_for_gestures(ctx, wlr_pointer_from_input_device(device));
+        wlr_cursor_attach_input_device(ctx->cursor, device);
+        wlr_seat_set_capabilities(ctx->seat, WL_SEAT_CAPABILITY_KEYBOARD | WL_SEAT_CAPABILITY_POINTER);
+    } else if (device->type == WLR_INPUT_DEVICE_KEYBOARD) {
+        struct wlr_keyboard *wlr_kb = wlr_keyboard_from_input_device(device);
+        struct hal_keyboard *kb = calloc(1, sizeof(*kb));
+        if (!kb) return;
+        kb->ctx = ctx;
+        kb->wlr_keyboard = wlr_kb;
+        wl_list_insert(&ctx->keyboards, &kb->link);
+
+        apply_xkb_keymap_to_keyboard(ctx, kb);
+        wlr_keyboard_set_repeat_info(wlr_kb, 25, 600);
+
+        kb->modifiers.notify = on_keyboard_modifiers;
+        wl_signal_add(&wlr_kb->events.modifiers, &kb->modifiers);
+        kb->key.notify = on_keyboard_key;
+        wl_signal_add(&wlr_kb->events.key, &kb->key);
+        kb->destroy.notify = on_keyboard_destroy;
+        wl_signal_add(&device->events.destroy, &kb->destroy);
+
+        wlr_seat_set_keyboard(ctx->seat, wlr_kb);
+        wlr_seat_set_capabilities(ctx->seat, WL_SEAT_CAPABILITY_KEYBOARD | WL_SEAT_CAPABILITY_POINTER);
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * Wayland Clipboard (wlr_data_device): Lisp <-> Foreign Wayland Clients
+ * -------------------------------------------------------------------------- */
+struct hal_clip_source {
+    struct wlr_data_source base;
+    char                  *text;
+    uint32_t               len;
+};
+
+static void hal_clip_source_send(struct wlr_data_source *wlr_src,
+                                 const char *mime_type, int32_t fd) {
+    (void)mime_type;
+    struct hal_clip_source *src = wl_container_of(wlr_src, src, base);
+    if (src->text && src->len > 0) {
+        size_t off = 0;
+        while (off < src->len) {
+            ssize_t w = write(fd, src->text + off, src->len - off);
+            if (w <= 0) break;
+            off += (size_t)w;
+        }
+    }
+    close(fd);
+}
+
+static void hal_clip_source_destroy(struct wlr_data_source *wlr_src) {
+    struct hal_clip_source *src = wl_container_of(wlr_src, src, base);
+    free(src->text);
+    free(src);
+}
+
+static const struct wlr_data_source_impl hal_clip_source_impl = {
+    .send = hal_clip_source_send,
+    .destroy = hal_clip_source_destroy,
+};
+
+static void set_selection_from_lisp_on_wlr_thread(hal_ctx_t *ctx) {
+    if (!ctx->seat) return;
+    struct hal_clip_source *src = calloc(1, sizeof(*src));
+    if (!src) return;
+
+    pthread_mutex_lock(&ctx->clip_lock);
+    uint32_t len = ctx->clip_len;
+    src->text = malloc((size_t)len + 1u);
+    if (src->text) {
+        if (len > 0) memcpy(src->text, ctx->clip_text, len);
+        src->text[len] = '\0';
+        src->len = len;
+    }
+    pthread_mutex_unlock(&ctx->clip_lock);
+
+    if (!src->text) {
+        free(src);
+        return;
+    }
+
+    wlr_data_source_init(&src->base, &hal_clip_source_impl);
+    char **m1 = wl_array_add(&src->base.mime_types, sizeof(char *));
+    if (m1) *m1 = strdup("text/plain;charset=utf-8");
+    char **m2 = wl_array_add(&src->base.mime_types, sizeof(char *));
+    if (m2) *m2 = strdup("text/plain");
+    char **m3 = wl_array_add(&src->base.mime_types, sizeof(char *));
+    if (m3) *m3 = strdup("UTF8_STRING");
+
+    uint32_t serial = wl_display_next_serial(ctx->wl_display);
+    wlr_seat_set_selection(ctx->seat, &src->base, serial);
+}
+
+void hal_priv_cancel_clip_reader(hal_ctx_t *ctx) {
+    if (ctx->clip_read_source) {
+        wl_event_source_remove(ctx->clip_read_source);
+        ctx->clip_read_source = NULL;
+    }
+    if (ctx->clip_read_fd >= 0) {
+        close(ctx->clip_read_fd);
+        ctx->clip_read_fd = -1;
+    }
+    ctx->clip_read_len = 0;
+}
+
+static int on_clip_pipe_readable(int fd, uint32_t mask, void *data) {
+    hal_ctx_t *ctx = data;
+    bool done = false;
+    while (ctx->clip_read_len < sizeof(ctx->clip_read_buf) - 1u) {
+        ssize_t n = read(fd, ctx->clip_read_buf + ctx->clip_read_len,
+                         sizeof(ctx->clip_read_buf) - 1u - ctx->clip_read_len);
+        if (n > 0) {
+            ctx->clip_read_len += (uint32_t)n;
+        } else if (n == 0) {
+            done = true;
+            break;
+        } else {
+            if (errno != EAGAIN && errno != EWOULDBLOCK) done = true;
+            break;
+        }
+    }
+    if (done || (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) ||
+        ctx->clip_read_len >= sizeof(ctx->clip_read_buf) - 1u) {
+        pthread_mutex_lock(&ctx->clip_lock);
+        uint32_t n = ctx->clip_read_len;
+        if (n > sizeof(ctx->clip_text) - 1u) n = (uint32_t)(sizeof(ctx->clip_text) - 1u);
+        if (n > 0) memcpy(ctx->clip_text, ctx->clip_read_buf, n);
+        ctx->clip_text[n] = '\0';
+        ctx->clip_len = n;
+        pthread_mutex_unlock(&ctx->clip_lock);
+        hal_priv_cancel_clip_reader(ctx);
+    }
+    return 0;
+}
+
+static void on_request_set_selection(struct wl_listener *listener, void *data) {
+    hal_ctx_t *ctx = wl_container_of(listener, ctx, request_set_selection);
+    struct wlr_seat_request_set_selection_event *ev = data;
+    wlr_seat_set_selection(ctx->seat, ev->source, ev->serial);
+
+    hal_priv_cancel_clip_reader(ctx);
+    if (!ev->source) {
+        pthread_mutex_lock(&ctx->clip_lock);
+        ctx->clip_text[0] = '\0';
+        ctx->clip_len = 0;
+        pthread_mutex_unlock(&ctx->clip_lock);
+        return;
+    }
+    /* Skip reading back our own Lisp-originated selection */
+    if (ev->source->impl == &hal_clip_source_impl) {
+        return;
+    }
+    const char *chosen_mime = NULL;
+    char **p;
+    wl_array_for_each(p, &ev->source->mime_types) {
+        if (*p && (strcmp(*p, "text/plain;charset=utf-8") == 0 ||
+                   strcmp(*p, "UTF8_STRING") == 0 ||
+                   strcmp(*p, "text/plain") == 0)) {
+            chosen_mime = *p;
+            if (strcmp(*p, "text/plain;charset=utf-8") == 0) break;
+        }
+    }
+    if (!chosen_mime) return;
+
+    int fds[2];
+    if (pipe(fds) != 0) return;
+    int fl = fcntl(fds[0], F_GETFL, 0);
+    if (fl >= 0) fcntl(fds[0], F_SETFL, fl | O_NONBLOCK);
+    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+
+    wlr_data_source_send(ev->source, chosen_mime, fds[1]);
+    /* wlr_data_source_send takes ownership / closes fds[1] */
+    ctx->clip_read_fd = fds[0];
+    ctx->clip_read_len = 0;
+    ctx->clip_read_source = wl_event_loop_add_fd(ctx->wl_event_loop, fds[0],
+                                                 WL_EVENT_READABLE, on_clip_pipe_readable, ctx);
+}
+
+void hal_priv_init_seat(hal_ctx_t *ctx) {
+    ctx->seat = wlr_seat_create(ctx->wl_display, "seat0");
+    ctx->request_set_selection.notify = on_request_set_selection;
+    wl_signal_add(&ctx->seat->events.request_set_selection, &ctx->request_set_selection);
+    ctx->request_set_primary_selection.notify = on_request_set_primary_selection;
+    wl_signal_add(&ctx->seat->events.request_set_primary_selection, &ctx->request_set_primary_selection);
+    ctx->request_set_cursor.notify = on_request_set_cursor;
+    wl_signal_add(&ctx->seat->events.request_set_cursor, &ctx->request_set_cursor);
+    ctx->cursor = wlr_cursor_create();
+    wlr_cursor_attach_output_layout(ctx->cursor, ctx->output_layout);
+    ctx->cursor_mgr = wlr_xcursor_manager_create(NULL, 24);
+    wlr_cursor_set_xcursor(ctx->cursor, ctx->cursor_mgr, "default");
+    ctx->cursor_shape_mgr = wlr_cursor_shape_manager_v1_create(ctx->wl_display, 1);
+    ctx->request_set_cursor_shape.notify = on_request_set_cursor_shape;
+    wl_signal_add(&ctx->cursor_shape_mgr->events.request_set_shape, &ctx->request_set_cursor_shape);
+
+    ctx->cursor_motion.notify = on_cursor_motion;
+    wl_signal_add(&ctx->cursor->events.motion, &ctx->cursor_motion);
+    ctx->cursor_motion_absolute.notify = on_cursor_motion_absolute;
+    wl_signal_add(&ctx->cursor->events.motion_absolute, &ctx->cursor_motion_absolute);
+    ctx->cursor_button.notify = on_cursor_button;
+    wl_signal_add(&ctx->cursor->events.button, &ctx->cursor_button);
+    ctx->cursor_axis.notify = on_cursor_axis;
+    wl_signal_add(&ctx->cursor->events.axis, &ctx->cursor_axis);
+
+    ctx->new_input.notify = on_new_input;
+    wl_signal_add(&ctx->backend->events.new_input, &ctx->new_input);
+}
+
+void hal_priv_input_command(hal_ctx_t *ctx, ctrl_msg_t msg) {
+    switch (msg.kind) {
+    case CTRL_INJECT_POINTER_MOTION:
+        emit_pointer_motion(ctx, 0.0f, 0.0f, msg.fx, msg.fy);
+        break;
+    case CTRL_INJECT_POINTER_BUTTON: {
+        hal_event_t ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.kind = HAL_EV_POINTER_BUTTON;
+        ev.time_ns = monotonic_ns();
+        ev.target = ctx->primary_seat;
+        ev.u.pointer_button.button = msg.a;
+        ev.u.pointer_button.state = msg.b;
+        ev.u.pointer_button.modifiers = msg.c;
+        hal_priv_ring_push_event(ctx, &ev);
+        break;
+    }
+    case CTRL_INJECT_SWIPE:
+        emit_gesture(ctx, HAL_EV_GESTURE_SWIPE, msg.a, msg.b, msg.fx, msg.fy, 1, 0, msg.c);
+        break;
+    case CTRL_INJECT_KEY: {
+        hal_event_t ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.time_ns = monotonic_ns();
+        ev.target = ctx->primary_seat;
+        uint32_t em_code = atomic_load_explicit(&ctx->emergency_keycode, memory_order_relaxed);
+        uint32_t em_mods = atomic_load_explicit(&ctx->emergency_mods, memory_order_relaxed);
+        if (msg.d == HAL_KEY_PRESSED && em_code != 0u && msg.a == em_code && msg.c == em_mods) {
+            ev.kind = HAL_EV_EMERGENCY_RESET;
+        } else {
+            ev.kind = HAL_EV_KEY;
+            ev.u.key.keycode = msg.a;
+            ev.u.key.keysym = msg.b;
+            ev.u.key.modifiers = msg.c;
+            ev.u.key.state = msg.d;
+        }
+        hal_priv_ring_push_event(ctx, &ev);
+        break;
+    }
+    case CTRL_CLIPBOARD_SET:
+        set_selection_from_lisp_on_wlr_thread(ctx);
+        break;
+    case CTRL_CURSOR_SHAPE:
+        if (!ctx->pointer_on_foreign && ctx->cursor && ctx->cursor_mgr) {
+            wlr_cursor_set_xcursor(ctx->cursor, ctx->cursor_mgr,
+                                   hal_cursor_shape_to_xcursor(msg.a));
+        }
+        break;
+    case CTRL_SET_XKB_OPTIONS: {
+        struct wlr_keyboard *active = wlr_seat_get_keyboard(ctx->seat);
+        struct hal_keyboard *kb;
+        wl_list_for_each(kb, &ctx->keyboards, link) {
+            apply_xkb_keymap_to_keyboard(ctx, kb);
+        }
+        /* Refresh the selected device without replacing it with the last
+         * keyboard enumerated (often an idle consumer-control interface). */
+        if (active) {
+            wlr_seat_set_keyboard(ctx->seat, active);
+            wlr_seat_keyboard_notify_modifiers(ctx->seat, &active->modifiers);
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}

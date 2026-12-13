@@ -4,11 +4,15 @@ LDFLAGS := -shared -pthread
 
 BUILD_DIR   := build
 MOCK_SO     := $(BUILD_DIR)/libhal_mock.so
+WLROOTS_SRC := c/hal_wlroots.c c/hal_scene.c c/hal_outputs.c c/hal_xwayland.c c/hal_input.c
+WLROOTS_OBJ := $(patsubst c/%.c,$(BUILD_DIR)/%.o,$(WLROOTS_SRC))
 WLROOTS_SO  := $(BUILD_DIR)/libhal_wlroots.so
 FONT_SO     := $(BUILD_DIR)/libgenerix_font.so
 PTY_SO      := $(BUILD_DIR)/libgenerix_pty.so
 SIDE2_SO    := $(BUILD_DIR)/libgenerix_side2.so
 SIDE2_MOCK_SO := $(BUILD_DIR)/libgenerix_side2_mock.so
+SIDE2_PAINTER_O := $(BUILD_DIR)/side2_term_painter.o
+SIDE2_SHIM_O := $(BUILD_DIR)/side2_shim.o
 SIDE2_PROTO_O := $(BUILD_DIR)/side2_protocol.o
 XDG_HDR     := $(BUILD_DIR)/xdg-shell-protocol.h
 
@@ -69,9 +73,11 @@ $(XDG_HDR): | $(BUILD_DIR)
 
 wlroots: $(WLROOTS_SO)
 
-$(WLROOTS_SO): c/hal.h c/hal_wlroots.c $(XDG_HDR) | $(BUILD_DIR)
-	@$(MAKE) --no-print-directory check-wlroots-deps
-	$(CC) $(CFLAGS) $(WLR_CFLAGS) $(LDFLAGS) -o $@.tmp c/hal_wlroots.c $(WLR_LIBS) && mv -f $@.tmp $@
+$(WLROOTS_OBJ): $(BUILD_DIR)/%.o: c/%.c c/hal.h c/hal_wlroots_priv.h $(XDG_HDR) | $(BUILD_DIR) check-wlroots-deps
+	$(CC) $(CFLAGS) $(WLR_CFLAGS) -c -o $@.tmp $< && mv -f $@.tmp $@
+
+$(WLROOTS_SO): $(WLROOTS_OBJ)
+	$(CC) $(LDFLAGS) -o $@.tmp $^ $(WLR_LIBS) && mv -f $@.tmp $@
 
 font: $(FONT_SO)
 
@@ -91,8 +97,14 @@ side2-mock: $(SIDE2_MOCK_SO)
 $(SIDE2_PROTO_O): $(SIDE2_DIR)/shared/protocol.cpp $(SIDE2_DIR)/shared/protocol.hpp | $(BUILD_DIR)
 	$(CXX) $(SIDE2_CXXFLAGS) -c -o $@.tmp.o $(SIDE2_DIR)/shared/protocol.cpp && mv -f $@.tmp.o $@
 
-$(SIDE2_SO): c/side2_shim.cpp $(SIDE2_PROTO_O) | $(BUILD_DIR)
-	$(CXX) $(SIDE2_CXXFLAGS) -Wall -Wextra -Werror $(LDFLAGS) -o $@.tmp c/side2_shim.cpp $(SIDE2_PROTO_O) && mv -f $@.tmp $@
+$(SIDE2_PAINTER_O): c/side2_term_painter.cpp c/side2_term_painter.hpp | $(BUILD_DIR)
+	$(CXX) -std=c++17 -O2 -fPIC -fvisibility=hidden -Wall -Wextra -Werror -c -o $@.tmp $< && mv -f $@.tmp $@
+
+$(SIDE2_SHIM_O): c/side2_shim.cpp c/side2_term_painter.hpp $(SIDE2_DIR)/shared/protocol.hpp | $(BUILD_DIR)
+	$(CXX) $(SIDE2_CXXFLAGS) -Wall -Wextra -Werror -c -o $@.tmp $< && mv -f $@.tmp $@
+
+$(SIDE2_SO): $(SIDE2_SHIM_O) $(SIDE2_PAINTER_O) $(SIDE2_PROTO_O)
+	$(CXX) $(LDFLAGS) -o $@.tmp $^ && mv -f $@.tmp $@
 
 $(SIDE2_MOCK_SO): c/side2_mock.cpp $(SIDE2_PROTO_O) | $(BUILD_DIR)
 	$(CXX) $(SIDE2_CXXFLAGS) -Wall -Wextra -Werror $(LDFLAGS) -o $@.tmp c/side2_mock.cpp $(SIDE2_PROTO_O) && mv -f $@.tmp $@
@@ -172,7 +184,7 @@ test-ui-toolkit: mock wlroots font
 test-workbench-core:
 	$(TEST_SBCL) --load tests/test-workbench-core.lisp
 
-test-workbench: mock wlroots font
+test-workbench: mock wlroots font pty
 	$(TEST_SBCL) --load tests/test-workbench.lisp
 	$(TEST_PREP) && GENERIX_WORKBENCH_CAPTURE=1 $(TEST_ENV) sbcl --noinform --non-interactive --load tests/test-workbench.lisp
 
