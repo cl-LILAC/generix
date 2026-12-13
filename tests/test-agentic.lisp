@@ -519,24 +519,24 @@
 
 (defun pump (s &optional (n 4)) (dotimes (i n) (session-step s :timeout-ms 8)))
 
-(defun click-at (s x y &optional (button 272))
+(defun click-at (s x y &optional (button 272) (mods 0))
   (let ((backend (session-backend s)))
     (hal-inject-pointer-motion backend (float x 1f0) (float y 1f0))
     (pump s)
-    (hal-inject-pointer-button backend button 1 0)
+    (hal-inject-pointer-button backend button 1 mods)
     (pump s)
-    (hal-inject-pointer-button backend button 0 0)
+    (hal-inject-pointer-button backend button 0 mods)
     (pump s)))
 
 (defun desk-node (win id)
   (or (find-node (ui-app-root (native-window-app win)) id) (error "The desk has no control ~S" id)))
 
-(defun click-node (s win id &optional (button 272))
+(defun click-node (s win id &optional (button 272) (mods 0))
   (pump s)
   (let* ((root (ui-app-root (native-window-app win))) (entry (window-entry win)) (node (desk-node win id)))
     (click-at s (+ (surface-entry-x entry) (generix.ui::root-origin-x root) (ui-x node) (min 8 (floor (ui-w node) 2)))
               (+ (surface-entry-y entry) (generix.ui::root-origin-y root) (ui-y node) (floor (ui-h node) 2))
-              button)))
+              button mods)))
 
 (defun type-keys (s text)
   (loop for ch across text
@@ -674,8 +674,8 @@ Path(sys.argv[4]).write_bytes(bytes.fromhex('89504e470d0a1a0a')+chunk(b'IHDR',st
                    (and (eq question (generix.apps:inspector-app-target inspector))
                         (eq :pending (attention-item-status question)) (= 2 (pending-attention-count))))
             (invoke-command 'focus-window (window-entry win))
-            (click-node s win (list :attention (attention-item-id blocked) :chip) 273)
-            (check "Right-clicking an item's chip inspects the item itself"
+            (click-node s win (list :attention (attention-item-id blocked) :chip) 273 #x40)
+            (check "Super+right-clicking an item's chip inspects the item itself"
                    (eq blocked (generix.apps:inspector-app-target inspector)))
             (invoke-command 'focus-window (window-entry win))
             (click-node s win (list :attention (attention-item-id question) :jump))
@@ -725,8 +725,8 @@ Path(sys.argv[4]).write_bytes(bytes.fromhex('89504e470d0a1a0a')+chunk(b'IHDR',st
               (check "Clicking a payload chip inspects the object that was sent"
                      (eq 'generix.protocol:invoke-command (generix.apps:inspector-app-target inspector)))
               (invoke-command 'focus-window (window-entry win))
-              (click-node s win (list :dispatch (dispatch-id record) :chip) 273)
-              (check "Right-clicking a dispatch inspects the record" (eq record (generix.apps:inspector-app-target inspector))))
+              (click-node s win (list :dispatch (dispatch-id record) :chip) 273 #x40)
+              (check "Super+right-clicking a dispatch inspects the record" (eq record (generix.apps:inspector-app-target inspector))))
             (let ((text (markdown (window-entry win) :full)))
               (check "The desk window describes itself to an agent, widget outline included"
                      (and (has text "### Window: Agent Desk") (has text "native Lisp window") (has text "AGENTIC-DESK-APP")
