@@ -99,4 +99,48 @@
    #:chroma-compile-and-load #:chroma-hot-patch-palette #:chroma-hot-patch-section
    #:chroma-eval-form #:chroma-disassemble-section #:chroma-program-summary
    #:register-chroma-mcp-tools #:unregister-chroma-mcp-tools
-   #:chroma-build-and-run #:chroma-reload-demo))
+   #:chroma-build-and-run #:chroma-reload-demo
+
+   ;; Phase 2B Shared Schema Registry (ir.lisp)
+   #:*current-entity-schema*
+   #:program-structs #:program-entities #:program-vblank-queues #:program-far-trampolines
+   #:chroma-field-schema #:make-chroma-field-schema
+   #:field-name #:field-type #:field-offset #:field-size #:field-init
+   #:field-enum-values #:field-bit-names #:field-label #:field-hi-label
+   #:chroma-struct-schema #:make-chroma-struct-schema
+   #:struct-name #:struct-bank #:struct-base-label #:struct-fields
+   #:struct-total-size #:struct-fixed-address
+   #:chroma-state-schema #:make-chroma-state-schema
+   #:state-name #:state-id #:state-enter-label #:state-tick-label #:state-exit-label
+   #:chroma-entity-schema #:make-chroma-entity-schema
+   #:entity-name #:entity-pool-size #:entity-bank #:entity-metasprite
+   #:entity-fields #:entity-states #:entity-soa-labels
+   #:entity-init-label #:entity-spawn-label #:entity-despawn-label
+   #:entity-go-state-label #:entity-tick-all-label #:entity-tick-table-label
+   #:find-struct-schema #:find-entity-schema #:find-field-schema #:find-state-schema
+   #:decode-field-value #:encode-field-value
+
+   ;; Phase 2B Track 1: Typed WRAM Structs & Static-Lisp Expressions (types-exprs.lisp)
+   #:defwram #:emit-init-struct
+   #:goal #:compile-goal-form #:compile-goal-body
+   #:field #:self #:set! #:inc! #:dec! #:add! #:sub! #:neg! #:clamp!
+   #:set-flag! #:clear-flag! #:flag? #:state=? #:zero? #:nonzero? #:bit-set?
+   #:gwhen #:gunless #:gif #:gwhile #:gtimes #:gcall #:button-held?
+
+   ;; Phase 2B Track 2: GOAL Entities (SoA), State Machines & Runtime (entities.lisp, runtime.lisp)
+   #:defentity #:go-state #:emit-entity-init-pool #:emit-entity-spawn
+   #:emit-entity-despawn #:emit-entity-tick-all #:emit-entity-oam-sync
+   #:emit-far-call-trampoline #:emit-far-call
+   #:define-vblank-queue #:emit-vblank-queue-init #:emit-vblank-queue-push #:emit-vblank-queue-flush
+
+   ;; Phase 2B Track 3: Playable GOAL Mini-Game Demo (goal-game.lisp)
+   #:chroma-slime-arena #:build-chroma-slime-arena
+
+   ;; Phase 2B Track 4: Semantic Debug, Cycle Profiler, Scenarios & MCP (semantic-debug.lisp, scenarios.lisp)
+   #:chroma-read-struct #:chroma-write-struct-field
+   #:chroma-read-entities #:chroma-force-entity-state
+   #:chroma-profile-procs
+   #:chroma-scenario-result #:scenario-passed-p #:scenario-checks #:scenario-frames-run
+   #:scenario-screenshots #:scenario-failures
+   #:*chroma-scenarios* #:defgbc-scenario #:run-gbc-scenario #:run-scenario-steps
+   #:register-chroma-2b-mcp-tools #:unregister-chroma-2b-mcp-tools))

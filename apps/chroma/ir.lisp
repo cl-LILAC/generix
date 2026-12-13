@@ -233,9 +233,16 @@
    (tiles           :initform nil      :accessor program-tiles)
    (metasprites     :initform nil      :accessor program-metasprites)
    (blobs           :initform nil      :accessor program-blobs)
+   (structs         :initform nil      :accessor program-structs)
+   (entities        :initform nil      :accessor program-entities)
+   (vblank-queues   :initform nil      :accessor program-vblank-queues)
+   (far-trampolines :initform nil      :accessor program-far-trampolines)
    (bank-usage      :initform nil      :accessor program-bank-usage)
    (compile-time-ms :initform 0.0d0    :accessor program-compile-time-ms)
    (last-parent-lbl :initform nil      :accessor %program-last-parent-label)))
+
+(defvar *current-entity-schema* nil
+  "Dynamically bound CHROMA-ENTITY-SCHEMA while compiling a DEFENTITY state body.")
 
 (defvar *current-program* nil
   "Dynamically bound CHROMA-PROGRAM being constructed.")
@@ -389,3 +396,138 @@ and compound forms: (+ a b ...), (- a b ...), (* a b), (/ a b), (mod a b),
                        :format-control "Invalid CHROMA expression: ~S"
                        :format-arguments (list e))))))
     (ev expr)))
+
+;;; ---------------------------------------------------------------------------
+;;; 5. Phase 2B Schema Registry (Typed Structs & GOAL SoA Entities)
+;;; ---------------------------------------------------------------------------
+
+(defstruct (chroma-field-schema (:conc-name field-))
+  (name "" :type string)
+  ;; :u8, :s8, :u16, :s16, :fixed8.8, :enum, :bits
+  (type :u8 :type keyword)
+  (offset 0 :type fixnum)
+  (size 1 :type fixnum)
+  (init 0)
+  (enum-values nil :type list)   ; alist: ((:idle . 0) (:run . 1) ...)
+  (bit-names nil :type list)     ; alist: ((:facing-left . 0) (:grounded . 1) ...)
+  (label nil)                    ; global WRAM label for this field (or low-byte SoA array)
+  (hi-label nil))                ; optional high-byte SoA array label for 16-bit entity fields
+
+(defstruct (chroma-struct-schema (:conc-name struct-))
+  (name "" :type string)
+  (bank 0 :type fixnum)
+  (base-label "" :type string)
+  (fields nil :type list)
+  (total-size 0 :type fixnum)
+  (fixed-address nil))
+
+(defstruct (chroma-state-schema (:conc-name state-))
+  (name :idle :type keyword)
+  (id 0 :type fixnum)
+  (enter-label nil)
+  (tick-label nil)
+  (exit-label nil))
+
+(defstruct (chroma-entity-schema (:conc-name entity-))
+  (name "" :type string)
+  (pool-size 8 :type fixnum)
+  (bank 0 :type fixnum)
+  (metasprite nil)
+  (fields nil :type list)
+  (states nil :type list)
+  (soa-labels nil :type list)
+  (init-label "" :type string)
+  (spawn-label "" :type string)
+  (despawn-label "" :type string)
+  (go-state-label "" :type string)
+  (tick-all-label "" :type string)
+  (tick-table-label "" :type string))
+
+(defun find-struct-schema (name &optional (program (or *current-program* *active-chroma-program*)))
+  (when program
+    (let ((key (normalize-symbol-name name)))
+      (find key (program-structs program) :key #'struct-name :test #'string-equal))))
+
+(defun find-entity-schema (name &optional (program (or *current-program* *active-chroma-program*)))
+  (when program
+    (let ((key (normalize-symbol-name name)))
+      (find key (program-entities program) :key #'entity-name :test #'string-equal))))
+
+(defun find-field-schema (schema field-name)
+  (let ((key (normalize-symbol-name field-name))
+        (fields (etypecase schema
+                  (chroma-struct-schema (struct-fields schema))
+                  (chroma-entity-schema (entity-fields schema)))))
+    (find key fields :key #'field-name :test #'string-equal)))
+
+(defun find-state-schema (entity-schema state-name)
+  (let ((key (if (keywordp state-name)
+                 state-name
+                 (intern (string-upcase (normalize-symbol-name state-name)) :keyword))))
+    (find key (entity-states entity-schema) :key #'state-name :test #'eq)))
+
+(defun decode-field-value (field raw-int)
+  "Decode RAW-INT (unsigned 8- or 16-bit integer) into its semantic Lisp value according to FIELD."
+  (ecase (field-type field)
+    (:u8 (logand raw-int #xFF))
+    (:s8 (let ((b (logand raw-int #xFF)))
+           (if (>= b 128) (- b 256) b)))
+    (:u16 (logand raw-int #xFFFF))
+    (:s16 (let ((w (logand raw-int #xFFFF)))
+            (if (>= w 32768) (- w 65536) w)))
+    (:fixed8.8
+     (let* ((w (logand raw-int #xFFFF))
+            (signed (if (>= w 32768) (- w 65536) w)))
+       (/ (float signed 1.0d0) 256.0d0)))
+    (:enum
+     (let* ((b (logand raw-int #xFF))
+            (pair (rassoc b (field-enum-values field))))
+       (if pair (car pair) b)))
+    (:bits
+     (let ((b (logand raw-int #xFF)))
+       (loop for (flag . bit) in (field-bit-names field)
+             when (logbitp bit b) collect flag)))))
+
+(defun encode-field-value (field value)
+  "Encode semantic Lisp VALUE into an unsigned 8- or 16-bit integer according to FIELD."
+  (ecase (field-type field)
+    (:u8 (logand (truncate value) #xFF))
+    (:s8 (logand (truncate value) #xFF))
+    (:u16 (logand (truncate value) #xFFFF))
+    (:s16 (logand (truncate value) #xFFFF))
+    (:fixed8.8
+     (let ((scaled (if (integerp value)
+                       (if (> (abs value) 255) value (* value 256))
+                       (round (* value 256.0d0)))))
+       (logand scaled #xFFFF)))
+    (:enum
+     (cond
+       ((integerp value) (logand value #xFF))
+       (t
+        (let* ((kw (if (keywordp value)
+                       value
+                       (intern (string-upcase (normalize-symbol-name value)) :keyword)))
+               (pair (assoc kw (field-enum-values field))))
+          (unless pair
+            (error 'chroma-error :format-control "Unknown enum value ~S for field ~A (valid: ~S)"
+                                 :format-arguments (list value (field-name field)
+                                                         (mapcar #'car (field-enum-values field)))))
+          (cdr pair)))))
+    (:bits
+     (cond
+       ((integerp value) (logand value #xFF))
+       ((listp value)
+        (let ((mask 0))
+          (dolist (flag value mask)
+            (let* ((kw (if (keywordp flag)
+                           flag
+                           (intern (string-upcase (normalize-symbol-name flag)) :keyword)))
+                   (pair (assoc kw (field-bit-names field))))
+              (unless pair
+                (error 'chroma-error :format-control "Unknown bitflag ~S for field ~A (valid: ~S)"
+                                     :format-arguments (list flag (field-name field)
+                                                             (mapcar #'car (field-bit-names field)))))
+              (setf mask (logior mask (ash 1 (cdr pair))))))))
+       ((or (keywordp value) (symbolp value) (stringp value))
+        (encode-field-value field (list value)))
+       (t (error 'chroma-error :format-control "Invalid bitfield value ~S" :format-arguments (list value)))))))
