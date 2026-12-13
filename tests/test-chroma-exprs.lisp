@@ -16,18 +16,7 @@
       (load (truename "apps/gbc-studio/sameboy-backend.lisp"))
       (load (truename "apps/gbc-studio/symbols.lisp"))
       (load (truename "apps/gbc-studio/disasm.lisp"))))
-(if (asdf:find-system :generix/chroma nil)
-    (progn
-      (asdf:load-system :generix/chroma)
-      (unless (fboundp 'chroma:compile-goal-form)
-        (load (truename "apps/chroma/types-exprs.lisp"))))
-    (progn
-      (load (truename "apps/chroma/package.lisp"))
-      (load (truename "apps/chroma/ir.lisp"))
-      (load (truename "apps/chroma/sm83-asm.lisp"))
-      (load (truename "apps/chroma/macros.lisp"))
-      (load (truename "apps/chroma/linker.lisp"))
-      (load (truename "apps/chroma/types-exprs.lisp"))))
+(asdf:load-system :generix/chroma)
 (load (merge-pathnames "test-helpers.lisp" *load-truename*))
 
 (defpackage #:generix.chroma-exprs-tests

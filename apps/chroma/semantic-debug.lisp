@@ -70,8 +70,10 @@ access for banked CGB WRAMX banks 2..7."
 
 (defun %resolve-entity-field-addrs (program schema field)
   "Resolve (VALUES LO-ADDR HI-ADDR) for an entity SoA field array."
-  (let* ((soa-pair (assoc (field-name field) (entity-soa-labels schema)
-                          :key #'normalize-symbol-name :test #'string-equal))
+  (let* ((soa-labels (entity-soa-labels schema))
+         (soa-pair (when (and soa-labels (consp (first soa-labels)))
+                     (assoc (field-name field) soa-labels
+                            :key #'normalize-symbol-name :test #'string-equal)))
          (lo-label (or (field-label field)
                        (and soa-pair
                             (if (consp (cdr soa-pair)) (cadr soa-pair) (cdr soa-pair)))
@@ -451,7 +453,7 @@ with hotspots sorted descending by :CYCLES."
               (new-val (chroma-write-struct-field machine prog struct-name field-name val))
               (updated (%struct-plist->json (chroma-read-struct machine prog struct-name))))
          (setf (gethash "mutated" updated) t
-               (gethash "mutated_field" field-name)
+               (gethash "mutated_field" updated) field-name
                (gethash "new_value" updated) (%semantic-value->json new-val (and fschema (field-type fschema))))
          updated))
       (struct-name

@@ -593,21 +593,21 @@ return (VALUES encoded-int T); otherwise return (VALUES NIL NIL)."
   "Emit unsigned 16-bit comparison branch (HL vs DE) for =, /=, <, <=, >, >=. Preserves C."
   ;; Normalize all 6 ops to = or < BEFORE emitting operand loads so we never double-emit!
   (case op
-    ((> cl:>)
+    (>
      (return-from %compile-cmp-16-branch
        (%compile-cmp-16-branch '< rhs lhs target-field jump-if-true target-lbl)))
-    ((<= cl:<=)
+    (<=
      (return-from %compile-cmp-16-branch
        (%compile-cmp-16-branch '< rhs lhs target-field (not jump-if-true) target-lbl)))
-    ((/= cl:/=)
+    (/=
      (return-from %compile-cmp-16-branch
        (%compile-cmp-16-branch '= lhs rhs target-field (not jump-if-true) target-lbl)))
-    ((>= cl:>=)
+    (>=
      (return-from %compile-cmp-16-branch
        (%compile-cmp-16-branch '< lhs rhs target-field (not jump-if-true) target-lbl))))
   (%emit-load-u16-pair lhs rhs target-field)
   (ecase op
-    ((= cl:=)
+    (=
      (if jump-if-true
          (let ((skip (%gen-local-label "EQ16_NO")))
            (emit-asm :ld :a :h)
@@ -624,7 +624,7 @@ return (VALUES encoded-int T); otherwise return (VALUES NIL NIL)."
            (emit-asm :ld :a :l)
            (emit-asm :cp :e)
            (emit-asm :jp :nz target-lbl))))
-    ((< cl:<)
+    (<
      (if jump-if-true
          ;; Jump if HL < DE
          (let ((skip (%gen-local-label "LT16_NO")))
@@ -771,7 +771,7 @@ return (VALUES encoded-int T); otherwise return (VALUES NIL NIL)."
          (emit-asm :jp (if jump-if-true :nz :z) target-lbl)))
 
       ;; Comparisons: = /= < <= > >=
-      ((member op '(= cl:= /= cl:/= < cl:< <= cl:<= > cl:> >= cl:>=))
+      ((member op '(= /= < <= > >=))
        (unless (= (length args) 2)
          (%asm-error "Comparison ~S expects 2 operands, got ~S" op test))
        (let* ((lhs (first args))
@@ -784,23 +784,23 @@ return (VALUES encoded-int T); otherwise return (VALUES NIL NIL)."
              (%compile-cmp-16-branch op lhs rhs tf jump-if-true target-lbl)
              ;; 8-bit unsigned comparison
              (ecase op
-               ((= cl:=)
+               (=
                 (%emit-cmp-u8 lhs rhs tf)
                 (emit-asm :jp (if jump-if-true :z :nz) target-lbl))
-               ((/= cl:/=)
+               (/=
                 (%emit-cmp-u8 lhs rhs tf)
                 (emit-asm :jp (if jump-if-true :nz :z) target-lbl))
-               ((< cl:<)
+               (<
                 (%emit-cmp-u8 lhs rhs tf)
                 (emit-asm :jp (if jump-if-true :c :nc) target-lbl))
-               ((>= cl:>=)
+               (>=
                 (%emit-cmp-u8 lhs rhs tf)
                 (emit-asm :jp (if jump-if-true :nc :c) target-lbl))
-               ((> cl:>)
+               (>
                 ;; a > b  <=>  b < a
                 (%emit-cmp-u8 rhs lhs tf)
                 (emit-asm :jp (if jump-if-true :c :nc) target-lbl))
-               ((<= cl:<=)
+               (<=
                 ;; a <= b  <=>  b >= a
                 (%emit-cmp-u8 rhs lhs tf)
                 (emit-asm :jp (if jump-if-true :nc :c) target-lbl))))))

@@ -161,7 +161,7 @@
                  (:file "screenshot-studio")))))
 
 (asdf:defsystem "generix/chroma"
-  :description "CHROMA: Color Hardware-Oriented Macro-Assembler, MBC5 linker, asset compiler, and live SameBoy hot-patch bridge"
+  :description "CHROMA: Color Hardware-Oriented Macro-Assembler, GOAL Layer 2 structs/entities, MBC5 linker, asset compiler, and live SameBoy semantic debug/MCP bridge"
   :version "0.1.0"
   :depends-on ("generix/core" "generix/gbc-studio")
   :components
@@ -174,8 +174,14 @@
                  (:file "linker")
                  (:file "rgbds-export")
                  (:file "assets")
+                 (:file "runtime")
+                 (:file "types-exprs")
+                 (:file "entities")
                  (:file "demo-rom")
-                 (:file "studio-bridge")))))
+                 (:file "goal-game")
+                 (:file "studio-bridge")
+                 (:file "scenarios")
+                 (:file "semantic-debug")))))
 
 (asdf:defsystem "generix"
   :description "Symbolics-inspired dynamic Common Lisp desktop environment"

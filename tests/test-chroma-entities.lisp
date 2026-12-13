@@ -13,10 +13,7 @@
                             :directory (butlast (pathname-directory *load-truename*))
                             :defaults *load-truename*)))
   (asdf:load-asd (merge-pathnames "generix.asd" root))
-  (asdf:load-system "generix/chroma")
-  (dolist (rel '("apps/chroma/runtime.lisp"
-                 "apps/chroma/entities.lisp"))
-    (load (merge-pathnames rel root))))
+  (asdf:load-system "generix/chroma"))
 
 (defpackage #:generix.chroma-entities-tests
   (:use #:cl #:generix.test-helpers #:generix.chroma)
@@ -34,7 +31,8 @@
          (progn
            (gbc:gbc-load-rom-octets m (program-rom-octets prog) :title (program-title prog))
            (setf (gbc:gbc-symbol-table m) (program-symbol-table prog))
-           (gbc:gbc-step-frames m frames)
+           ;; CGB boot ROM (cgb_boot_fast.bin) takes ~30 frames to finish and jump to $0100.
+           (gbc:gbc-step-frames m (+ 120 frames))
            (funcall fn m))
       (gbc:gbc-close m))))
 

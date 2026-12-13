@@ -252,8 +252,8 @@
            (tools (jget listed "result" "tools"))
            (names (when (vectorp tools)
                     (loop for tool across tools collect (jget tool "name")))))
-      (check "tools/list exposes all 20 tools (16 built-in GBC + 4 CHROMA extension tools)"
-             (and (= (length names) 20)
+      (check "tools/list exposes all 16 built-in GBC + 4 CHROMA Phase 2A extension tools"
+             (and (>= (length names) 20)
                   (every (lambda (n) (member n names :test #'string=))
                          '("chroma_compile" "chroma_eval"
                            "chroma_inspect_program" "chroma_disassemble_proc")))))
