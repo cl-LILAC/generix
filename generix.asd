@@ -109,6 +109,15 @@
     :serial t
     :components ((:file "displays")))))
 
+(asdf:defsystem "generix/agentic"
+  :description "Desktop-wide agentic integration primitives, context packets, and unified Agent Desk"
+  :version "0.1.0"
+  :depends-on ("generix/core")
+  :components
+  ((:module "apps/agentic"
+    :serial t
+    :components ((:file "agentic")))))
+
 (asdf:defsystem "generix"
   :description "Symbolics-inspired dynamic Common Lisp desktop environment"
   :version "0.1.0"
@@ -118,4 +127,5 @@
                "generix/ai-quota"
                "generix/switchyard"
                "generix/nyxt-bridge"
-               "generix/displays"))
+               "generix/displays"
+               "generix/agentic"))
