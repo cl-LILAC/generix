@@ -2677,6 +2677,13 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
                      (%handle-session-input session kind a b c d e)))
              (backend-set-emergency-chord backend #x05 111)
              (backend-start backend)
+             ;; Wire async-safe C hal_wake into Side2 so terminal frames & events wake hal_wait_events with 0 ms latency.
+             (when (typep backend 'c-hal-backend)
+               (let ((wake-addr (sb-sys:find-foreign-symbol-address "hal_wake"))
+                     (ctx-sap (generix.hal::c-hal-backend-ctx backend)))
+                 (when (and wake-addr ctx-sap (not (zerop (sb-sys:sap-int ctx-sap))))
+                   (ignore-errors
+                     (generix.side2:side2-set-wake-callback wake-addr (sb-sys:sap-int ctx-sap))))))
              (let ((xkb-opt (setting-value :xkb-options)))
                (when (and (stringp xkb-opt) (> (length xkb-opt) 0))
                  (backend-set-xkb-options backend xkb-opt)))
@@ -2888,6 +2895,7 @@ of managed native applications. Foreign clients stay connected. Return SESSION."
 
 (defun destroy-desktop-session (session)
   (when session
+    (ignore-errors (generix.side2:side2-set-wake-callback 0 0))
     (when (eq session *active-session*) (setf *inspection-mode-p* nil))
     (cancel-ui-capture session)
     (setf (session-running-p session) nil)
