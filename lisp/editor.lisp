@@ -3,6 +3,23 @@
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (require :sb-introspect))
 
+;;; The editing core below is shared by the standalone Lisp Editor and by the
+;;; Workbench's Code and Notes views. These names are exported here because the
+;;; package definition lists only the original editor.
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(*editor-line-wrap* editor-line-wrap-p *editor-multi-click-ms* *wrap-marker*
+            buffer-syntax buffer-mark buffer-scroll-row buffer-extra-row-line buffer-redo
+            buffer-selection-bounds buffer-selection-text buffer-delete-selection
+            buffer-clear-selection buffer-select-word buffer-select-line
+            buffer-word-left buffer-word-right buffer-kill-word-backward buffer-kill-word-forward
+            buffer-kill-word-rubout buffer-kill-to-eol buffer-kill-to-bol
+            line-wrap-starts buffer-line-rows buffer-display-rows buffer-cursor-row
+            buffer-row-position buffer-reveal-cursor buffer-scroll-by
+            editor-core editor-handle-key editor-chords-p editor-host-action editor-ex-command
+            editor-selection-range editor-copy editor-cut editor-paste
+            editor-pointer-press editor-pointer-drag editor-pointer-release editor-dragging-p
+            editor-mode-label editor-minibuffer-prompt editor-wrap-cols)))
+
 ;;; ---------------------------------------------------------------------------
 ;;; 1. Editor Buffer (CLOS class: Adjustable Line Vector + Undo + Sandbox Mode)
 ;;; ---------------------------------------------------------------------------
@@ -18,6 +35,16 @@
    (modified-p   :initarg :modified-p   :initform nil         :accessor buffer-modified-p)
    (revision           :initform 0 :accessor buffer-revision)
    (undo-stack         :initform nil                                :accessor %buffer-undo-stack)
+   (redo-stack         :initform nil                                :accessor %buffer-redo-stack)
+   ;; The other end of a mouse or Shift selection, as (LINE . COL), or NIL.
+   ;; The selection runs from the mark to the cursor and excludes its far end.
+   (mark               :initform nil                                :accessor buffer-mark)
+   ;; With soft wrap the view starts SCROLL-ROW visual rows into SCROLL-LINE.
+   (scroll-row         :initform 0                                  :accessor buffer-scroll-row)
+   (goal-col           :initform nil                                :accessor %buffer-goal-col)
+   ;; A view may show one extra display row (a result chip) below this line.
+   (extra-row-line     :initform nil                                :accessor buffer-extra-row-line)
+   (syntax             :initarg :syntax :initform :lisp             :accessor buffer-syntax)
    (visual-anchor-line :initform 0                                  :accessor %buffer-visual-anchor-line)
    (visual-anchor-col  :initform 0                                  :accessor %buffer-visual-anchor-col)
    (package-name       :initarg :package-name :initform "CL-USER"   :accessor buffer-package-name)
@@ -60,7 +87,8 @@
            (asd (ignore-errors (asdf:system-source-directory :generix))))
       (and asd (search (namestring asd) pstr)))))
 
-(defun make-editor-buffer (&key (name "*scratch*") pathname (text "") sandbox-mode)
+(defun make-editor-buffer (&key (name "*scratch*") pathname (text "") sandbox-mode syntax)
+  "SYNTAX is :LISP or :MARKDOWN. It defaults from the type of PATHNAME."
   (let* ((lines (%string->lines-vector text))
          (pkg (%detect-buffer-package lines))
          (smode (or sandbox-mode
@@ -73,6 +101,11 @@
                    :pathname pathname
                    :lines lines
                    :package-name pkg
+                   :syntax (or syntax
+                               (if (and pathname (member (pathname-type pathname) '("md" "markdown" "txt")
+                                                         :test #'equalp))
+                                   :markdown
+                                   :lisp))
                    :sandbox-mode smode)))
 
 (defun buffer-text (buf)
@@ -101,22 +134,47 @@
       (setf (aref copy i) (copy-seq (aref lines i))))
     (list copy (buffer-cursor-line buf) (buffer-cursor-col buf))))
 
+(defvar *undo-grouped* nil
+  "True inside %WITH-SINGLE-UNDO: the edits that follow belong to the record already pushed.")
+
 (defun %buffer-push-undo (buf)
+  ;; Every edit comes through here, so this is also where a selection, the
+  ;; column kept by vertical motion and the redo history end.
   (incf (buffer-revision buf))
-  (push (%buffer-snapshot buf) (%buffer-undo-stack buf))
-  (when (> (length (%buffer-undo-stack buf)) 64)
-    (setf (%buffer-undo-stack buf) (subseq (%buffer-undo-stack buf) 0 64))))
+  (setf (buffer-mark buf) nil (%buffer-goal-col buf) nil)
+  (unless *undo-grouped*
+    (setf (%buffer-redo-stack buf) nil)
+    (push (%buffer-snapshot buf) (%buffer-undo-stack buf))
+    (when (> (length (%buffer-undo-stack buf)) 64)
+      (setf (%buffer-undo-stack buf) (subseq (%buffer-undo-stack buf) 0 64)))))
+
+(defmacro %with-single-undo ((buf) &body body)
+  "Run BODY's edits of BUF as one undo record."
+  `(progn (%buffer-push-undo ,buf)
+          (let ((*undo-grouped* t)) ,@body)))
+
+(defun %buffer-restore (buf snapshot)
+  (destructuring-bind (lines line col) snapshot
+    (incf (buffer-revision buf))
+    (setf (buffer-lines buf) lines
+          (buffer-cursor-line buf) line
+          (buffer-cursor-col buf) col
+          (buffer-mark buf) nil
+          (%buffer-goal-col buf) nil
+          (buffer-modified-p buf) t
+          (buffer-package-name buf) (%detect-buffer-package lines))
+    t))
 
 (defun buffer-undo (buf)
   (when (%buffer-undo-stack buf)
-    (incf (buffer-revision buf))
-    (destructuring-bind (old-lines old-l old-c) (pop (%buffer-undo-stack buf))
-      (setf (buffer-lines buf) old-lines
-            (buffer-cursor-line buf) old-l
-            (buffer-cursor-col buf) old-c
-            (buffer-modified-p buf) t
-            (buffer-package-name buf) (%detect-buffer-package old-lines))
-      t)))
+    (push (%buffer-snapshot buf) (%buffer-redo-stack buf))
+    (%buffer-restore buf (pop (%buffer-undo-stack buf)))))
+
+(defun buffer-redo (buf)
+  "Reapply the edit that the last BUFFER-UNDO took back."
+  (when (%buffer-redo-stack buf)
+    (push (%buffer-snapshot buf) (%buffer-undo-stack buf))
+    (%buffer-restore buf (pop (%buffer-redo-stack buf)))))
 
 (defun %clamp-cursor (buf &optional (insert-p nil))
   (let* ((lines (buffer-lines buf))
@@ -363,6 +421,397 @@
         (values path (symbol-name sym))))))
 
 ;;; ---------------------------------------------------------------------------
+;;; 2b. Markdown spans, soft wrap, selections and word editing
+;;; ---------------------------------------------------------------------------
+;;;
+;;; Everything here works on a buffer alone, so the standalone editor and the
+;;; Workbench views lay out, select and edit text in exactly the same way.
+
+(defun %scan-markdown-line (line &optional (theme (active-theme)))
+  "Colour a line of prose: headings, quotes, list markers, `code` and [[links]]."
+  (let* ((len (length line))
+         (fg (theme-well-fg theme))
+         (indent (or (position-if-not (lambda (c) (member c '(#\Space #\Tab))) line) len)))
+    (cond
+      ((= indent len) nil)
+      ((char= (char line indent) #\#) (list (list indent len (theme-syn-def theme))))
+      ((char= (char line indent) #\>) (list (list indent len (theme-syn-com theme))))
+      (t
+       (let ((spans nil) (plain indent) (i indent))
+         (flet ((emit (start end colour)
+                  (when (< plain start) (push (list plain start fg) spans))
+                  (push (list start end colour) spans)
+                  (setf plain end i end)))
+           ;; A list marker: -, * or + followed by a space, or digits and a dot.
+           (let ((digits (or (position-if-not #'digit-char-p line :start indent) len)))
+             (cond ((and (find (char line indent) "-*+") (< (1+ indent) len)
+                         (char= (char line (1+ indent)) #\Space))
+                    (emit indent (1+ indent) (theme-syn-kw theme)))
+                   ((and (> digits indent) (< digits len) (char= (char line digits) #\.))
+                    (emit indent (1+ digits) (theme-syn-kw theme)))))
+           (loop while (< i len) do
+             (let ((ch (char line i)))
+               (cond
+                 ((char= ch #\`)
+                  (let ((close (position #\` line :start (1+ i))))
+                    (if close (emit i (1+ close) (theme-syn-str theme)) (incf i))))
+                 ((and (char= ch #\[) (< (1+ i) len) (char= (char line (1+ i)) #\[))
+                  (let ((close (search "]]" line :start2 (+ i 2))))
+                    (if close (emit i (+ close 2) (theme-syn-kw theme)) (incf i))))
+                 ((char= ch #\[)
+                  (let* ((close (position #\] line :start (1+ i)))
+                         (paren (and close (< (1+ close) len) (char= (char line (1+ close)) #\()
+                                     (position #\) line :start (1+ close)))))
+                    (if paren (emit i (1+ paren) (theme-syn-kw theme)) (incf i))))
+                 (t (incf i))))))
+         (when (< plain len) (push (list plain len fg) spans))
+         (nreverse spans))))))
+
+;;; Soft wrap. A long line is shown on several visual rows. A row ends after
+;;; the last space that fits; a token longer than the row is cut at the edge.
+
+(define-setting :editor-line-wrap boolean t
+  "Wrap long lines at the edge of the editor instead of scrolling sideways. Applies to the Lisp Editor and to the Workbench's Code and Notes.")
+
+(defvar *editor-line-wrap* :setting
+  "T or NIL overrides the :EDITOR-LINE-WRAP setting; :SETTING follows it.")
+
+(defvar *wrap-marker* "↪"
+  "Shown in the line-number gutter on every visual row after the first of a wrapped line.")
+
+(defun editor-line-wrap-p ()
+  (if (eq *editor-line-wrap* :setting)
+      (and (find-setting :editor-line-wrap) (setting-value :editor-line-wrap) t)
+      (and *editor-line-wrap* t)))
+
+(declaim (inline %blank-char-p))
+(defun %blank-char-p (ch) (or (char= ch #\Space) (char= ch #\Tab)))
+
+(defun %wrap-break (line start cols)
+  "Where the visual row after the one beginning at START begins, or NIL when
+that row is the last. COLS NIL means no wrapping."
+  (let ((len (length line)))
+    (when (and cols (> (- len start) cols))
+      (let* ((limit (+ start cols))
+             ;; A space exactly at the edge hangs past it and ends the row.
+             (space (loop for i from (min limit (1- len)) above start
+                          when (%blank-char-p (char line i)) return i))
+             (next (if space (1+ space) limit)))
+        (when (< next len) next)))))
+
+(defun line-wrap-starts (line cols)
+  "The column at which each visual row of LINE begins. Always starts with 0."
+  (cons 0 (loop for start = (%wrap-break line 0 cols) then (%wrap-break line start cols)
+                while start collect start)))
+
+(defun %text-rows (line cols)
+  (if cols
+      (loop for start = 0 then next
+            for next = (%wrap-break line start cols)
+            count t while next)
+      1))
+
+(defun buffer-line-rows (buf line cols)
+  "How many display rows LINE takes: its visual rows and the extra row below it, if any."
+  (+ (%text-rows (aref (buffer-lines buf) line) cols)
+     (if (eql line (buffer-extra-row-line buf)) 1 0)))
+
+(defun %row-of-col (line cols col)
+  "Return the visual row of LINE that holds COL, and that row's start and end."
+  (loop for row from 0
+        for start = 0 then next
+        for next = (%wrap-break line start cols)
+        when (or (null next) (< col next))
+          return (values row start (or next (length line)))))
+
+(defun %row-bounds (line cols row)
+  "Start and end of visual row ROW of LINE, and whether it is the last row."
+  (loop for r from 0
+        for start = 0 then next
+        for next = (%wrap-break line start cols)
+        when (or (null next) (= r row))
+          return (values start (or next (length line)) (null next))))
+
+(defun %normalize-scroll (buf cols)
+  (let* ((lines (buffer-lines buf))
+         (line (max 0 (min (1- (length lines)) (buffer-scroll-line buf)))))
+    (setf (buffer-scroll-line buf) line
+          (buffer-scroll-row buf) (max 0 (min (1- (buffer-line-rows buf line cols)) (buffer-scroll-row buf))))
+    (when cols (setf (buffer-scroll-col buf) 0))))
+
+(defun %step-rows (buf cols line row delta)
+  "The display row DELTA rows from row ROW of LINE, stopping at either end of the buffer."
+  (let ((last (1- (length (buffer-lines buf)))))
+    (loop while (plusp delta) do
+      (let ((left (- (buffer-line-rows buf line cols) row 1)))
+        (cond ((<= delta left) (incf row delta) (setf delta 0))
+              ((= line last) (incf row left) (setf delta 0))
+              (t (decf delta (1+ left)) (incf line) (setf row 0)))))
+    (loop while (minusp delta) do
+      (cond ((<= (- delta) row) (incf row delta) (setf delta 0))
+            ((zerop line) (setf row 0 delta 0))
+            (t (incf delta (1+ row)) (decf line)
+               (setf row (1- (buffer-line-rows buf line cols))))))
+    (values line row)))
+
+(defun %scroll-limit (buf rows cols)
+  "The furthest scroll position: the last display row sits at the bottom of the view."
+  (let ((last (1- (length (buffer-lines buf)))))
+    (%step-rows buf cols last (1- (buffer-line-rows buf last cols)) (- 1 (max 1 rows)))))
+
+(defun buffer-scroll-by (buf delta rows cols)
+  "Scroll by DELTA display rows in a view ROWS high whose lines wrap at COLS
+(NIL for no wrap). Returns true when the view moved."
+  (%normalize-scroll buf cols)
+  (let ((old-line (buffer-scroll-line buf)) (old-row (buffer-scroll-row buf)))
+    (multiple-value-bind (line row) (%step-rows buf cols old-line old-row delta)
+      (multiple-value-bind (max-line max-row) (%scroll-limit buf rows cols)
+        (when (or (> line max-line) (and (= line max-line) (> row max-row)))
+          (setf line max-line row max-row))
+        ;; A view already past the limit (a short buffer) does not jump back.
+        (when (and (plusp delta) (or (< line old-line) (and (= line old-line) (< row old-row))))
+          (setf line old-line row old-row))
+        (setf (buffer-scroll-line buf) line (buffer-scroll-row buf) row)
+        (or (/= line old-line) (/= row old-row))))))
+
+(defun buffer-cursor-row (buf cols)
+  "The cursor's line, its visual row within that line and that row's first column."
+  (let ((line (buffer-cursor-line buf)))
+    (multiple-value-bind (row start)
+        (%row-of-col (aref (buffer-lines buf) line) cols (buffer-cursor-col buf))
+      (values line row start))))
+
+(defun buffer-reveal-cursor (buf rows cols &optional (hcols 72))
+  "Scroll just far enough that the cursor is inside a view of ROWS display rows.
+Lines wrap at COLS; with COLS NIL the view scrolls sideways within HCOLS columns."
+  (%normalize-scroll buf cols)
+  (let ((rows (max 1 rows)) (sl (buffer-scroll-line buf)) (sr (buffer-scroll-row buf)))
+    (multiple-value-bind (cl cr) (buffer-cursor-row buf cols)
+      (cond ((or (< cl sl) (and (= cl sl) (< cr sr)))
+             (setf (buffer-scroll-line buf) cl (buffer-scroll-row buf) cr))
+            ((or (>= (- cl sl) rows)
+                 (>= (+ (- sr) cr (loop for line from sl below cl sum (buffer-line-rows buf line cols)))
+                     rows))
+             (multiple-value-bind (line row) (%step-rows buf cols cl cr (- 1 rows))
+               (setf (buffer-scroll-line buf) line (buffer-scroll-row buf) row)))))
+    (unless cols
+      (let ((col (buffer-cursor-col buf)) (width (max 1 hcols)))
+        (setf (buffer-scroll-col buf)
+              (max 0 (- col width -1) (min col (buffer-scroll-col buf))))))
+    buf))
+
+(defun buffer-display-rows (buf rows cols)
+  "The display rows of a view ROWS high, from the scroll position down. Each is
+(LINE START END): columns START to END of LINE. The extra row of a line is
+(LINE NIL NIL)."
+  (%normalize-scroll buf cols)
+  (let ((lines (buffer-lines buf)) (result nil) (count 0))
+    (loop for line from (buffer-scroll-line buf) below (length lines)
+          while (< count rows) do
+            (let ((text (aref lines line)))
+              (loop for row from 0
+                    for start = 0 then next
+                    for next = (%wrap-break text start cols)
+                    do (when (and (< count rows)
+                                  (or (> line (buffer-scroll-line buf)) (>= row (buffer-scroll-row buf))))
+                         (push (list line start (or next (length text))) result)
+                         (incf count))
+                    while next)
+              (when (and (eql line (buffer-extra-row-line buf)) (< count rows))
+                (push (list line nil nil) result)
+                (incf count))))
+    (nreverse result)))
+
+(defun %clamp-row-col (text start end lastp x-col insert-p)
+  (min (+ start (max 0 x-col))
+       (if (and lastp insert-p) end (max start (1- end)))))
+
+(defun buffer-row-position (buf display-rows index x-col cols &optional (insert-p t))
+  "The buffer position under column X-COL of display row INDEX of DISPLAY-ROWS.
+An index above or below those rows names the text row just outside the view,
+so that a drag past the edge scrolls. Returns line and column."
+  (let* ((lines (buffer-lines buf))
+         (count (length display-rows))
+         (outside (cond ((minusp index) -1) ((>= index count) 1) (t 0)))
+         (row (cond ((null display-rows) nil)
+                    ((minusp outside) (first display-rows))
+                    ((plusp outside) (car (last display-rows)))
+                    (t (nth index display-rows)))))
+    (if (null row)
+        (values (buffer-cursor-line buf) (buffer-cursor-col buf))
+        (destructuring-bind (line start end) row
+          (declare (ignore end))
+          (let* ((text (aref lines line))
+                 (text-rows (%text-rows text cols))
+                 ;; The extra row stands for the last text row of its line.
+                 (r (if start (%row-of-col text cols start) (1- text-rows))))
+            (unless (zerop outside)
+              (multiple-value-setq (line r) (%step-rows buf cols line (if start r text-rows) outside))
+              (setf text (aref lines line)
+                    r (min r (1- (%text-rows text cols)))))
+            (multiple-value-bind (s e lastp) (%row-bounds text cols r)
+              (values line (%clamp-row-col text s e lastp x-col insert-p))))))))
+
+;;; Selections. The mark is one end and the cursor the other; the range excludes
+;;; its far end, as in any GUI editor. Evil's Visual modes keep their own
+;;; anchor and are turned into the same kind of range by EDITOR-SELECTION-RANGE.
+
+(defun buffer-clear-selection (buf)
+  (when (buffer-mark buf) (setf (buffer-mark buf) nil) t))
+
+(defun buffer-selection-bounds (buf)
+  "Ordered start line, start column, end line and end column of the selection,
+or NIL when nothing is selected."
+  (let ((mark (buffer-mark buf)))
+    (when mark
+      (let* ((lines (buffer-lines buf)) (last (1- (length lines)))
+             (ml (max 0 (min last (car mark))))
+             (mc (max 0 (min (length (aref lines ml)) (cdr mark))))
+             (cl (max 0 (min last (buffer-cursor-line buf))))
+             (cc (max 0 (min (length (aref lines cl)) (buffer-cursor-col buf)))))
+        (cond ((and (= ml cl) (= mc cc)) nil)
+              ((or (< ml cl) (and (= ml cl) (< mc cc))) (values ml mc cl cc))
+              (t (values cl cc ml mc)))))))
+
+(defun %region-text (buf sl sc el ec)
+  (let ((lines (buffer-lines buf)))
+    (if (= sl el)
+        (subseq (aref lines sl) sc ec)
+        (with-output-to-string (out)
+          (write-string (aref lines sl) out :start sc)
+          (loop for line from (1+ sl) below el
+                do (terpri out) (write-string (aref lines line) out))
+          (terpri out)
+          (write-string (aref lines el) out :end ec)))))
+
+(defun %delete-region (buf sl sc el ec)
+  "Remove the text from (SL, SC) up to but excluding (EL, EC) and leave the cursor at its start."
+  (%buffer-push-undo buf)
+  (let* ((lines (buffer-lines buf)) (drop (- el sl)))
+    (setf (aref lines sl) (concatenate 'string (subseq (aref lines sl) 0 sc) (subseq (aref lines el) ec)))
+    (when (plusp drop)
+      (loop for k from (1+ el) below (length lines)
+            do (setf (aref lines (- k drop)) (aref lines k)))
+      (decf (fill-pointer lines) drop))
+    (setf (buffer-cursor-line buf) sl (buffer-cursor-col buf) sc
+          (buffer-modified-p buf) t)
+    t))
+
+(defun buffer-selection-text (buf)
+  (multiple-value-bind (sl sc el ec) (buffer-selection-bounds buf)
+    (when sl (%region-text buf sl sc el ec))))
+
+(defun buffer-delete-selection (buf)
+  "Delete the selected text as one undoable edit. Returns the deleted text, or NIL."
+  (multiple-value-bind (sl sc el ec) (buffer-selection-bounds buf)
+    (if sl
+        (prog1 (%region-text buf sl sc el ec) (%delete-region buf sl sc el ec))
+        (progn (buffer-clear-selection buf) nil))))
+
+(defun %word-char-p (ch) (or (alphanumericp ch) (char= ch #\_) (char= ch #\-)))
+
+(defun buffer-select-word (buf line col)
+  "Select the word at LINE and COL, or the single character there. Returns its
+start and end columns."
+  (let* ((text (aref (buffer-lines buf) line)) (len (length text)))
+    (if (zerop len)
+        (progn (setf (buffer-mark buf) nil (buffer-cursor-line buf) line (buffer-cursor-col buf) 0)
+               (values 0 0))
+        (let* ((at (max 0 (min (1- len) col))) (start at) (end (1+ at)))
+          (when (%word-char-p (char text at))
+            (loop while (and (plusp start) (%word-char-p (char text (1- start)))) do (decf start))
+            (loop while (and (< end len) (%word-char-p (char text end))) do (incf end)))
+          (setf (buffer-mark buf) (cons line start)
+                (buffer-cursor-line buf) line (buffer-cursor-col buf) end)
+          (values start end)))))
+
+(defun buffer-select-line (buf line)
+  "Select all of logical line LINE."
+  (setf (buffer-mark buf) (cons line 0)
+        (buffer-cursor-line buf) line
+        (buffer-cursor-col buf) (length (aref (buffer-lines buf) line)))
+  line)
+
+;;; Readline word motion and kills. A word is a run of letters and digits, and
+;;; a motion that runs out of line goes on in the next one.
+
+(defun %word-right-position (buf line col)
+  (let* ((lines (buffer-lines buf)) (last (1- (length lines))))
+    (loop
+      (let* ((text (aref lines line)) (len (length text)))
+        (loop while (and (< col len) (not (alphanumericp (char text col)))) do (incf col))
+        (cond ((< col len)
+               (loop while (and (< col len) (alphanumericp (char text col))) do (incf col))
+               (return (values line col)))
+              ((= line last) (return (values line len)))
+              (t (incf line) (setf col 0)))))))
+
+(defun %word-left-position (buf line col)
+  (let ((lines (buffer-lines buf)))
+    (loop
+      (let ((text (aref lines line)))
+        (setf col (min col (length text)))
+        (loop while (and (plusp col) (not (alphanumericp (char text (1- col))))) do (decf col))
+        (cond ((plusp col)
+               (loop while (and (plusp col) (alphanumericp (char text (1- col)))) do (decf col))
+               (return (values line col)))
+              ((zerop line) (return (values 0 0)))
+              (t (decf line) (setf col (length (aref lines line)))))))))
+
+(defun buffer-word-right (buf)
+  "Move to the end of the next word (readline forward-word)."
+  (multiple-value-bind (line col) (%word-right-position buf (buffer-cursor-line buf) (buffer-cursor-col buf))
+    (setf (buffer-cursor-line buf) line (buffer-cursor-col buf) col (%buffer-goal-col buf) nil)
+    t))
+
+(defun buffer-word-left (buf)
+  "Move to the start of the previous word (readline backward-word)."
+  (multiple-value-bind (line col) (%word-left-position buf (buffer-cursor-line buf) (buffer-cursor-col buf))
+    (setf (buffer-cursor-line buf) line (buffer-cursor-col buf) col (%buffer-goal-col buf) nil)
+    t))
+
+(defun %kill-between (buf sl sc el ec)
+  "Delete an ordered range and return its text, or NIL when it is empty."
+  (unless (and (= sl el) (= sc ec))
+    (prog1 (%region-text buf sl sc el ec) (%delete-region buf sl sc el ec))))
+
+(defun buffer-kill-word-forward (buf)
+  "Delete from the cursor to the end of the next word. Returns the text."
+  (let ((line (buffer-cursor-line buf)) (col (buffer-cursor-col buf)))
+    (multiple-value-bind (el ec) (%word-right-position buf line col)
+      (%kill-between buf line col el ec))))
+
+(defun buffer-kill-word-backward (buf)
+  "Delete from the start of the previous word to the cursor. Returns the text."
+  (let ((line (buffer-cursor-line buf)) (col (buffer-cursor-col buf)))
+    (multiple-value-bind (sl sc) (%word-left-position buf line col)
+      (%kill-between buf sl sc line col))))
+
+(defun buffer-kill-word-rubout (buf)
+  "Delete back to the previous white space (readline unix-word-rubout, Ctrl+W).
+At the start of a line it joins the line above. Returns the text."
+  (let* ((line (buffer-cursor-line buf)) (text (aref (buffer-lines buf) line))
+         (col (min (buffer-cursor-col buf) (length text))) (start col))
+    (cond ((and (zerop col) (plusp line))
+           (%kill-between buf (1- line) (length (aref (buffer-lines buf) (1- line))) line 0))
+          (t (loop while (and (plusp start) (%blank-char-p (char text (1- start)))) do (decf start))
+             (loop while (and (plusp start) (not (%blank-char-p (char text (1- start))))) do (decf start))
+             (%kill-between buf line start line col)))))
+
+(defun buffer-kill-to-eol (buf)
+  "Delete from the cursor to the end of the line; at the end, join the next line. Returns the text."
+  (let* ((lines (buffer-lines buf)) (line (buffer-cursor-line buf))
+         (len (length (aref lines line))) (col (min (buffer-cursor-col buf) len)))
+    (cond ((< col len) (%kill-between buf line col line len))
+          ((< line (1- (length lines))) (%kill-between buf line col (1+ line) 0)))))
+
+(defun buffer-kill-to-bol (buf)
+  "Delete from the start of the line to the cursor. Returns the text."
+  (let* ((line (buffer-cursor-line buf))
+         (col (min (buffer-cursor-col buf) (length (aref (buffer-lines buf) line)))))
+    (%kill-between buf line 0 line col)))
+
+;;; ---------------------------------------------------------------------------
 ;;; 3. Live Introspectable Evil-Mode + Emacs-Chord Prefix Keymaps
 ;;; ---------------------------------------------------------------------------
 
@@ -392,9 +841,11 @@
 
 (defparameter *editor-g-keymap*
   (define-keymap :editor-g
-    "Evil Normal-mode 'g' prefix keymap (gg top, gd jump-to-definition)."
+    "Evil Normal-mode 'g' prefix keymap (gg top, gd jump-to-definition, gj/gk by visual row)."
     (0 #x67 :goto-top nil)
-    (0 #x64 :jump-to-definition nil)))
+    (0 #x64 :jump-to-definition nil)
+    (0 #x6A :move-down nil)
+    (0 #x6B :move-up nil)))
 
 (defparameter *editor-d-keymap*
   (define-keymap :editor-d
@@ -410,10 +861,13 @@
   (define-keymap :editor-normal
     "Evil Normal-mode keymap + live Emacs/SLIME chords."
     ;; Motions
+    ;; j and k go by logical line; the arrows and gj/gk go by visual row.
     (0    #x68   :move-left nil)
-    (0    #x6A   :move-down nil)
-    (0    #x6B   :move-up nil)
+    (0    #x6A   :line-down nil)
+    (0    #x6B   :line-up nil)
     (0    #x6C   :move-right nil)
+    (#x04 #xFF51 :word-left nil)
+    (#x04 #xFF53 :word-right nil)
     (0    #xFF51 :move-left nil)
     (0    #xFF54 :move-down nil)
     (0    #xFF52 :move-up nil)
@@ -437,7 +891,9 @@
     (0    #x70   :paste-after nil)
     (:any #x50   :paste-before nil)
     (0    #x78   :delete-char nil)
+    (0    #xFFFF :delete-char nil)
     (0    #x75   :undo nil)
+    (#x04 #x72   :redo nil)
     (:any #x3A   :open-ex-prompt nil)
     (:any #x2F   :open-search-prompt nil)
     (0    #x6E   :search-next nil)
@@ -467,10 +923,23 @@
     (0    #xFF57 :line-end nil)
     (0    #xFF55 :page-up nil)
     (0    #xFF56 :page-down nil)
-    ;; Emacs Insert-mode line & clipboard chords
+    (0    #xFFFF :delete-char-forward nil)
+    ;; Readline: word motion and kills. Killed text goes to the yank register
+    ;; (Ctrl+Y brings it back), never to the system clipboard.
+    (#x04 #xFF51 :word-left nil)
+    (#x04 #xFF53 :word-right nil)
+    (#x08 #x62   :word-left nil)
+    (#x08 #x66   :word-right nil)
+    (#x04 #x77   :kill-word-rubout nil)
+    (#x08 #xFF08 :kill-word-backward nil)
+    (#x08 #x64   :kill-word-forward nil)
     (#x04 #x61   :line-start nil)
     (#x04 #x65   :line-end nil)
     (#x04 #x6B   :kill-to-eol nil)
+    (#x04 #x75   :kill-to-bol nil)
+    (#x04 #x68   :backspace nil)
+    (#x04 #x64   :delete-char-forward nil)
+    (#x04 #x79   :yank-kill nil)
     (#x04 #x73   :save-buffer nil)
     (#x04 #x76   :paste-insert nil)
     ;; Prefix chords active in Insert mode too!
@@ -482,21 +951,63 @@
 ;;; 4. Native Lisp Code Editor Application (LISP-EDITOR-APP)
 ;;; ---------------------------------------------------------------------------
 
-(defclass lisp-editor-app ()
-  ((buffers              :initform nil :accessor editor-buffers)
-   (current-buffer       :initform nil :accessor editor-current-buffer)
-   (mode                 :initform :normal :accessor editor-mode) ;; :normal | :insert | :visual | :visual-line
+;;; The editing core: Evil modes, the ex and search prompt, the yank register
+;;; and mouse selection. A host mixes it in and says which buffer is current.
+;;; The standalone editor below and the Workbench's Code and Notes views are
+;;; both hosts, so a key or a drag means the same thing in all three.
+(defgeneric editor-current-buffer (core)
+  (:documentation "The buffer that CORE's keys and pointer act on."))
+
+(defclass editor-core ()
+  ((mode                 :initarg :mode :initform :normal :accessor editor-mode) ;; :normal | :insert | :visual | :visual-line
    (pending-prefix       :initform nil :accessor %editor-pending-prefix)
    (minibuffer-active-p  :initform nil :accessor editor-minibuffer-active-p)
    (minibuffer-prompt    :initform ":" :accessor %editor-minibuffer-prompt)
    (minibuffer-text      :initform ""  :accessor editor-minibuffer-text)
    (search-pattern       :initform ""  :accessor editor-search-pattern)
    (yank-register        :initform ""  :accessor editor-yank-register)
+   (status-message       :initarg :status-message :initform "" :accessor editor-status-message)
+   ;; The host records the wrap width of its last layout here: NIL for no wrap.
+   (wrap-cols            :initform nil :accessor editor-wrap-cols)
+   ;; Where button 1 went down, while a drag may still follow.
+   (drag-origin          :initform nil :accessor %editor-drag-origin)
+   (click-count          :initform 0   :accessor %editor-click-count)
+   (click-time           :initform 0   :accessor %editor-click-time)
+   (click-line           :initform -1  :accessor %editor-click-line)
+   (click-col            :initform -1  :accessor %editor-click-col)))
+
+(defgeneric editor-chords-p (core)
+  (:documentation "True when Ctrl+C and Ctrl+X without a selection start the SLIME-style
+prefix chords. Otherwise they are always Copy and Cut.")
+  (:method ((core editor-core)) nil))
+
+(defgeneric editor-host-action (core action window engine)
+  (:documentation "Perform an action that belongs to the host (saving, evaluation, buffer
+switching). Return true when handled.")
+  (:method ((core editor-core) action window engine)
+    (declare (ignore action window engine))
+    nil))
+
+(defgeneric editor-ex-command (core command argument window engine)
+  (:documentation "Run the ex command COMMAND with its ARGUMENT string or NIL. Return true when known.")
+  (:method ((core editor-core) command argument window engine)
+    (declare (ignore command argument window engine))
+    nil))
+
+(defun editor-minibuffer-prompt (core) (%editor-minibuffer-prompt core))
+(defun editor-dragging-p (core) (and (%editor-drag-origin core) t))
+(defun editor-mode-label (core)
+  (case (editor-mode core)
+    (:insert "INSERT") (:visual "VISUAL") (:visual-line "V-LINE") (t "NORMAL")))
+
+(defclass lisp-editor-app (editor-core)
+  ((buffers              :initform nil :accessor editor-buffers)
+   (current-buffer       :initform nil :accessor editor-current-buffer)
    (viewport-code-x      :initform 50  :accessor %editor-viewport-code-x)
    (viewport-code-y      :initform 62  :accessor %editor-viewport-code-y)
    (viewport-row-h       :initform 17  :accessor %editor-viewport-row-h)
-   (status-message       :initform "Evil+Chords: i insert | v visual | / search | y/p clip | C-c C-c sandbox | :w save"
-                         :accessor editor-status-message)
+   (viewport-rows        :initform 24  :accessor %editor-viewport-rows)
+   (dragging             :initform nil :accessor %editor-pointer-down-p)
    ;; Sandbox-first Layer 2 worker state
    (bare-worker          :initform nil :accessor %editor-bare-worker)
    (generix-worker       :initform nil :accessor %editor-generix-worker)
@@ -506,7 +1017,11 @@
    (pending-form         :initform nil :accessor editor-pending-form)
    (pending-package      :initform nil :accessor %editor-pending-package)
    (last-eval-result     :initform nil :accessor editor-last-eval-result)
-   (last-promoted-object :initform nil :accessor editor-last-promoted-object)))
+   (last-promoted-object :initform nil :accessor editor-last-promoted-object))
+  (:default-initargs
+   :status-message "Evil+Chords: i insert | v visual | / search | y/p clip | C-c C-c sandbox | :w save"))
+
+(defmethod editor-chords-p ((app lisp-editor-app)) t)
 
 (defmethod initialize-instance :after ((app lisp-editor-app) &key)
   (editor-open-scratch app))
@@ -604,11 +1119,14 @@
          (idx (max 0 (min (1- (length (buffer-lines buf))) (1- line-1based)))))
     (setf (buffer-cursor-line buf) idx
           (buffer-cursor-col buf) 0
-          (buffer-scroll-line buf) (max 0 (- idx 4)))
+          (buffer-scroll-line buf) (max 0 (- idx 4))
+          (buffer-scroll-row buf) 0)
     idx))
 
 (defun buffer-syntax-spans (buf line &optional (theme (active-theme)))
-  (%scan-lisp-line (aref (buffer-lines buf) line) theme))
+  (if (eq (buffer-syntax buf) :markdown)
+      (%scan-markdown-line (aref (buffer-lines buf) line) theme)
+      (%scan-lisp-line (aref (buffer-lines buf) line) theme)))
 
 (defun buffer-matching-paren (buf)
   (%find-matching-paren (buffer-lines buf) (buffer-cursor-line buf) (buffer-cursor-col buf)))
@@ -668,7 +1186,7 @@ objects, interning symbols or executing reader evaluation on the UI thread."
     (setf (buffer-lines buf) lines
           (buffer-package-name buf) (%detect-buffer-package lines)
           (buffer-cursor-line buf) 0 (buffer-cursor-col buf) 0
-          (buffer-scroll-line buf) 0 (buffer-scroll-col buf) 0
+          (buffer-scroll-line buf) 0 (buffer-scroll-col buf) 0 (buffer-scroll-row buf) 0
           (buffer-modified-p buf) t))
   buf)
 
@@ -858,7 +1376,10 @@ objects, interning symbols or executing reader evaluation on the UI thread."
          (tail (string-left-trim '(#\Space #\Tab) (subseq s c)))
          (n (length lines)))
     (setf (aref lines l) head)
-    (let* ((indent (%compute-lisp-indent lines l))
+    (let* ((indent (if (eq (buffer-syntax buf) :markdown)
+                       ;; Prose continues at the indentation of its own line.
+                       (min c (or (position-if-not #'%blank-char-p head) (length head)))
+                       (%compute-lisp-indent lines l)))
            (new-line (concatenate 'string (make-string indent :initial-element #\Space) tail)))
       (vector-push-extend "" lines)
       (loop for k from n downto (+ l 2) do
@@ -1203,61 +1724,82 @@ mode a trailing newline uses linewise paste semantics."
           (editor-open-file app full :line lno)
           t)))))
 
-(defun %execute-ex-command (app win eng raw)
-  (declare (ignore eng))
+(defun %execute-ex-command (core win eng raw)
   (let* ((trimmed (string-trim '(#\Space #\Tab) raw))
          (sp (position #\Space trimmed))
          (cmd (if sp (subseq trimmed 0 sp) trimmed))
          (arg (when sp (string-trim '(#\Space #\Tab) (subseq trimmed (1+ sp))))))
     (handler-case
         (cond
-          ((or (string= cmd "w") (string= cmd "write"))
-           (let ((p (buffer-save (editor-current-buffer app)
-                                 (when (and arg (> (length arg) 0)) arg))))
-             (setf (editor-status-message app) (format nil "Wrote ~A" p))))
-          ((or (string= cmd "e") (string= cmd "edit"))
-           (if (and arg (> (length arg) 0))
-               (editor-open-file app arg)
-               (setf (editor-status-message app) "Usage: :e <filepath>")))
-          ((or (string= cmd "b") (string= cmd "buffer"))
-           (editor-switch-buffer app (when (and arg (> (length arg) 0)) arg)))
-          ((string= cmd "grep")
-           (editor-project-grep app arg))
-          ((string= cmd "sandbox")
-           (cond
-             ((and arg (string-equal arg "bare"))
-              (setf (buffer-sandbox-mode (editor-current-buffer app)) :bare
-                    (editor-status-message app) "Sandbox mode -> :BARE"))
-             ((and arg (string-equal arg "generix"))
-              (setf (buffer-sandbox-mode (editor-current-buffer app)) :generix
-                    (editor-status-message app) "Sandbox mode -> :GENERIX"))
-             (t (editor-toggle-sandbox-mode app))))
-          ((or (string= cmd "q") (string= cmd "quit"))
-           (invoke-command 'close-window (window-entry win)))
           ((and (> (length cmd) 0) (every #'digit-char-p cmd))
-           (editor-jump-to-line app (parse-integer cmd)))
+           (editor-jump-to-line core (parse-integer cmd)))
+          ((editor-ex-command core cmd arg win eng))
           (t
-           (setf (editor-status-message app) (format nil "Unknown ex command: :~A" trimmed))))
+           (setf (editor-status-message core) (format nil "Unknown ex command: :~A" trimmed))))
       (error (c)
-        (setf (editor-status-message app) (format nil "ERR: ~A" c))))))
+        (setf (editor-status-message core) (format nil "ERR: ~A" c))))))
 
-(defun %ensure-cursor-visible (buf visible-rows &optional (visible-cols 72))
-  (let ((cl (buffer-cursor-line buf))
-        (sl (buffer-scroll-line buf))
-        (cc (buffer-cursor-col buf))
-        (sc (buffer-scroll-col buf))
-        (vc (max 16 visible-cols)))
-    (cond
-      ((< cl sl) (setf (buffer-scroll-line buf) cl))
-      ((>= cl (+ sl visible-rows))
-       (setf (buffer-scroll-line buf) (max 0 (- cl visible-rows -1)))))
-    (cond
-      ((< cc sc) (setf (buffer-scroll-col buf) cc))
-      ((>= cc (+ sc vc))
-       (setf (buffer-scroll-col buf) (max 0 (- cc vc -4)))))))
+(defmethod editor-ex-command ((app lisp-editor-app) cmd arg win eng)
+  (declare (ignore eng))
+  (cond
+    ((or (string= cmd "w") (string= cmd "write"))
+     (let ((p (buffer-save (editor-current-buffer app)
+                           (when (and arg (> (length arg) 0)) arg))))
+       (setf (editor-status-message app) (format nil "Wrote ~A" p))))
+    ((or (string= cmd "e") (string= cmd "edit"))
+     (if (and arg (> (length arg) 0))
+         (editor-open-file app arg)
+         (setf (editor-status-message app) "Usage: :e <filepath>")))
+    ((or (string= cmd "b") (string= cmd "buffer"))
+     (editor-switch-buffer app (when (and arg (> (length arg) 0)) arg)))
+    ((string= cmd "grep")
+     (editor-project-grep app arg))
+    ((string= cmd "sandbox")
+     (cond
+       ((and arg (string-equal arg "bare"))
+        (setf (buffer-sandbox-mode (editor-current-buffer app)) :bare
+              (editor-status-message app) "Sandbox mode -> :BARE"))
+       ((and arg (string-equal arg "generix"))
+        (setf (buffer-sandbox-mode (editor-current-buffer app)) :generix
+              (editor-status-message app) "Sandbox mode -> :GENERIX"))
+       (t (editor-toggle-sandbox-mode app))))
+    ((or (string= cmd "q") (string= cmd "quit"))
+     (invoke-command 'close-window (window-entry win)))
+    (t (return-from editor-ex-command nil)))
+  t)
 
-(defun buffer-move (buf action &key insert-p)
-  "Apply a navigation action; return true when recognized."
+(defun %ensure-cursor-visible (buf visible-rows &optional (visible-cols 72) wrap-cols)
+  (buffer-reveal-cursor buf visible-rows wrap-cols (max 16 visible-cols)))
+
+(defun %move-vertically (buf direction cols insert-p)
+  "Move one visual row up or down, keeping the column the motion started from."
+  (let* ((lines (buffer-lines buf))
+         (line (buffer-cursor-line buf))
+         (col (buffer-cursor-col buf))
+         (text (aref lines line))
+         (kept (%buffer-goal-col buf)))
+    (multiple-value-bind (row start) (%row-of-col text cols col)
+      ;; The goal survives only while the cursor is where the last such motion left it.
+      (let ((goal (if (and kept (= line (second kept)) (= col (third kept)))
+                      (first kept)
+                      (- col start)))
+            (rows (%text-rows text cols)))
+        (cond ((and (plusp direction) (< (1+ row) rows)) (incf row))
+              ((plusp direction)
+               (when (< line (1- (length lines))) (incf line) (setf row 0)))
+              ((plusp row) (decf row))
+              ((plusp line)
+               (decf line)
+               (setf row (1- (%text-rows (aref lines line) cols)))))
+        (let ((target (aref lines line)))
+          (multiple-value-bind (s e lastp) (%row-bounds target cols row)
+            (setf (buffer-cursor-line buf) line
+                  (buffer-cursor-col buf) (%clamp-row-col target s e lastp goal insert-p)
+                  (%buffer-goal-col buf) (list goal line (buffer-cursor-col buf)))))))))
+
+(defun buffer-move (buf action &key insert-p cols)
+  "Apply a navigation action; return true when recognized. With COLS the lines
+wrap at that width and :MOVE-UP and :MOVE-DOWN go by visual row."
   (let ((lines (buffer-lines buf)))
     (case action
       (:move-left
@@ -1265,12 +1807,12 @@ mode a trailing newline uses linewise paste semantics."
       (:move-right
        (incf (buffer-cursor-col buf))
        (%clamp-cursor buf insert-p))
-      (:move-up
-       (setf (buffer-cursor-line buf) (max 0 (1- (buffer-cursor-line buf))))
-       (%clamp-cursor buf insert-p))
-      (:move-down
-       (setf (buffer-cursor-line buf) (min (1- (length lines)) (1+ (buffer-cursor-line buf))))
-       (%clamp-cursor buf insert-p))
+      (:move-up (%move-vertically buf -1 cols insert-p))
+      (:move-down (%move-vertically buf 1 cols insert-p))
+      (:line-up (%move-vertically buf -1 nil insert-p))
+      (:line-down (%move-vertically buf 1 nil insert-p))
+      (:word-left (buffer-word-left buf) (%clamp-cursor buf insert-p))
+      (:word-right (buffer-word-right buf) (%clamp-cursor buf insert-p))
       (:word-forward
        (let* ((s (aref lines (buffer-cursor-line buf)))
               (len (length s))
@@ -1290,7 +1832,8 @@ mode a trailing newline uses linewise paste semantics."
        (let ((llen (length (aref lines (buffer-cursor-line buf)))))
          (setf (buffer-cursor-col buf) (if insert-p llen (max 0 (1- llen))))))
       (:goto-top
-       (setf (buffer-cursor-line buf) 0 (buffer-cursor-col buf) 0 (buffer-scroll-line buf) 0))
+       (setf (buffer-cursor-line buf) 0 (buffer-cursor-col buf) 0
+             (buffer-scroll-line buf) 0 (buffer-scroll-row buf) 0))
       (:goto-bottom
        (setf (buffer-cursor-line buf) (1- (length lines)) (buffer-cursor-col buf) 0))
       (:page-up
@@ -1302,24 +1845,150 @@ mode a trailing newline uses linewise paste semantics."
       (otherwise (return-from buffer-move nil)))
     t))
 
-(defun %dispatch-editor-action (app win eng action)
-  (declare (ignore win))
-  (let* ((buf (editor-current-buffer app))
+;;; ---------------------------------------------------------------------------
+;;; 6c. The shared editing core: selection range, clipboard, actions and keys
+;;; ---------------------------------------------------------------------------
+
+(defun editor-selection-range (core)
+  "What is selected in CORE's buffer: start line and column, end line and
+column (excluded), and whether whole lines are selected. NIL when nothing is.
+Covers a mouse or Shift selection and both Visual modes."
+  (let* ((buf (editor-current-buffer core)) (mode (editor-mode core)))
+    (case mode
+      ((:visual :visual-line)
+       (multiple-value-bind (sl sc el ec) (%visual-bounds buf mode)
+         (let ((end (length (aref (buffer-lines buf) el))))
+           (if (eq mode :visual-line)
+               (values sl 0 el end t)
+               (values sl (min sc (length (aref (buffer-lines buf) sl))) el (min (1+ ec) end) nil)))))
+      (t (buffer-selection-bounds buf)))))
+
+(defun %clipboard-text (core eng)
+  "The system clipboard, or the yank register when the clipboard is empty."
+  (let ((clip (and eng (engine-backend eng) (backend-clipboard-get (engine-backend eng)))))
+    (if (and clip (plusp (length clip))) clip (editor-yank-register core))))
+
+(defun %leave-visual (core line col)
+  (let ((buf (editor-current-buffer core)))
+    (when (member (editor-mode core) '(:visual :visual-line))
+      (setf (editor-mode core) :normal
+            (buffer-cursor-line buf) line
+            (buffer-cursor-col buf) col)
+      (%clamp-cursor buf nil))))
+
+(defun editor-copy (core eng)
+  "Copy the selection, or the current line when nothing is selected, to the
+system clipboard and the yank register."
+  (let ((buf (editor-current-buffer core)))
+    (multiple-value-bind (sl sc el ec linewise) (editor-selection-range core)
+      (cond (sl
+             (%yank-text core eng
+                         (if linewise
+                             (%extract-range-text buf sl 0 el 0 t)
+                             (%region-text buf sl sc el ec))
+                         (if linewise "lines" "selection"))
+             (%leave-visual core sl sc))
+            (t
+             (%yank-text core eng
+                         (format nil "~A~%" (aref (buffer-lines buf) (buffer-cursor-line buf)))
+                         "line")))
+      t)))
+
+(defun editor-cut (core eng)
+  "Move the selection to the system clipboard and the yank register."
+  (let ((buf (editor-current-buffer core)))
+    (multiple-value-bind (sl sc el ec linewise) (editor-selection-range core)
+      (cond ((null sl)
+             (setf (editor-status-message core) "Nothing selected to cut.")
+             nil)
+            (linewise
+             (%yank-text core eng (%extract-range-text buf sl 0 el 0 t) "cut lines")
+             (%delete-range buf sl 0 el 0 t)
+             (setf (editor-mode core) :normal)
+             t)
+            (t
+             (%yank-text core eng (%region-text buf sl sc el ec) "cut selection")
+             (%delete-region buf sl sc el ec)
+             (when (member (editor-mode core) '(:visual :visual-line))
+               (setf (editor-mode core) :normal)
+               (%clamp-cursor buf nil))
+             t)))))
+
+(defun editor-paste (core eng)
+  "Insert the system clipboard at the cursor, in place of the selection if there is one."
+  (let ((buf (editor-current-buffer core))
+        (text (%clipboard-text core eng))
+        (insert-p (eq (editor-mode core) :insert)))
+    (when (or (null text) (zerop (length text)))
+      (setf (editor-status-message core) "Clipboard and yank register are empty.")
+      (return-from editor-paste nil))
+    (multiple-value-bind (sl sc el ec linewise) (editor-selection-range core)
+      (cond ((null sl)
+             (buffer-insert-text buf text :insert-p insert-p))
+            (linewise
+             (%with-single-undo (buf)
+               (%delete-range buf sl 0 el 0 t)
+               (buffer-insert-text buf text :before-p t :insert-p nil))
+             (setf (editor-mode core) :normal))
+            (t
+             (%with-single-undo (buf)
+               (%delete-region buf sl sc el ec)
+               (buffer-insert-text buf text :insert-p t))
+             (unless insert-p
+               (setf (editor-mode core) :normal)
+               (%clamp-cursor buf nil)))))
+    (setf (editor-status-message core) (format nil "Pasted ~D chars." (length text)))
+    t))
+
+(defun %keep-kill (core text)
+  "Killed text goes to the yank register, where Ctrl+Y and p find it."
+  (when (and text (plusp (length text)))
+    (setf (editor-yank-register core) text))
+  t)
+
+(defun %insert-char (core ch)
+  "Type CH, replacing the selection if there is one."
+  (let ((buf (editor-current-buffer core)))
+    (multiple-value-bind (sl sc el ec) (buffer-selection-bounds buf)
+      (if sl
+          (%with-single-undo (buf)
+            (%delete-region buf sl sc el ec)
+            (buffer-insert-char buf ch))
+          (buffer-insert-char buf ch)))
+    t))
+
+(defun %dispatch-editor-action (core win eng action)
+  (let* ((buf (editor-current-buffer core))
          (lines (buffer-lines buf))
-         (insert-p (eq (editor-mode app) :insert)))
-    (when (buffer-move buf action :insert-p insert-p)
+         (insert-p (eq (editor-mode core) :insert)))
+    ;; A selection made with the mouse or Shift: deleting removes it, typing a
+    ;; line break replaces it, and anything else lets go of it.
+    (when (buffer-mark buf)
+      (case action
+        ((:backspace :delete-char-forward :delete-char)
+         (buffer-delete-selection buf)
+         (return-from %dispatch-editor-action t))
+        ((:newline-and-indent :insert-tab)
+         (multiple-value-bind (sl sc el ec) (buffer-selection-bounds buf)
+           (when sl
+             (%with-single-undo (buf)
+               (%delete-region buf sl sc el ec)
+               (%dispatch-editor-action core win eng action))
+             (return-from %dispatch-editor-action t))))
+        (otherwise (buffer-clear-selection buf))))
+    (when (buffer-move buf action :insert-p insert-p :cols (editor-wrap-cols core))
       (return-from %dispatch-editor-action t))
     (case action
       (:enter-insert
-       (setf (editor-mode app) :insert
-             (editor-status-message app) "-- INSERT -- (Esc -> Normal | C-c C-c sandbox | C-c C-p promote)"))
+       (setf (editor-mode core) :insert
+             (editor-status-message core) "-- INSERT --"))
       (:append-insert
-       (setf (editor-mode app) :insert)
+       (setf (editor-mode core) :insert)
        (incf (buffer-cursor-col buf))
        (%clamp-cursor buf t)
-       (setf (editor-status-message app) "-- INSERT --"))
+       (setf (editor-status-message core) "-- INSERT --"))
       (:open-below
-       (setf (editor-mode app) :insert
+       (setf (editor-mode core) :insert
              (buffer-cursor-col buf) (length (aref lines (buffer-cursor-line buf))))
        (buffer-newline buf))
       (:open-above
@@ -1332,73 +2001,98 @@ mode a trailing newline uses linewise paste semantics."
          (setf (aref lines l) ""
                (buffer-cursor-col buf) 0
                (buffer-modified-p buf) t
-               (editor-mode app) :insert)))
+               (editor-mode core) :insert)))
       (:enter-normal
-       (setf (editor-mode app) :normal
-             (editor-status-message app) "-- NORMAL --")
+       (setf (editor-mode core) :normal
+             (editor-status-message core) "-- NORMAL --")
        (%clamp-cursor buf nil))
       (:enter-visual
-       (setf (editor-mode app) :visual
+       (setf (editor-mode core) :visual
              (%buffer-visual-anchor-line buf) (buffer-cursor-line buf)
              (%buffer-visual-anchor-col buf) (buffer-cursor-col buf)
-             (editor-status-message app) "-- VISUAL -- (h/j/k/l move | y yank | d delete | Esc cancel)"))
+             (editor-status-message core) "-- VISUAL -- (h/j/k/l move | y yank | d delete | Esc cancel)"))
       (:enter-visual-line
-       (setf (editor-mode app) :visual-line
+       (setf (editor-mode core) :visual-line
              (%buffer-visual-anchor-line buf) (buffer-cursor-line buf)
              (%buffer-visual-anchor-col buf) 0
-             (editor-status-message app) "-- VISUAL LINE -- (j/k move | y yank | d delete | Esc cancel)"))
+             (editor-status-message core) "-- VISUAL LINE -- (j/k move | y yank | d delete | Esc cancel)"))
       (:yank-line
        (let ((line-text (concatenate 'string (aref lines (buffer-cursor-line buf)) (string #\Newline))))
-         (%yank-text app eng line-text "line")))
+         (%yank-text core eng line-text "line")))
       (:yank-selection
-       (let ((linewise-p (eq (editor-mode app) :visual-line)))
-         (multiple-value-bind (sl sc el ec) (%visual-bounds buf (editor-mode app))
+       (let ((linewise-p (eq (editor-mode core) :visual-line)))
+         (multiple-value-bind (sl sc el ec) (%visual-bounds buf (editor-mode core))
            (let ((txt (%extract-range-text buf sl sc el ec linewise-p)))
-             (%yank-text app eng txt (if linewise-p "visual lines" "visual selection"))
-             (setf (editor-mode app) :normal
+             (%yank-text core eng txt (if linewise-p "visual lines" "visual selection"))
+             (setf (editor-mode core) :normal
                    (buffer-cursor-line buf) sl
                    (buffer-cursor-col buf) (if linewise-p 0 sc))
              (%clamp-cursor buf nil)))))
       (:delete-selection
-       (let ((linewise-p (eq (editor-mode app) :visual-line)))
-         (multiple-value-bind (sl sc el ec) (%visual-bounds buf (editor-mode app))
+       (let ((linewise-p (eq (editor-mode core) :visual-line)))
+         (multiple-value-bind (sl sc el ec) (%visual-bounds buf (editor-mode core))
            (let ((txt (%extract-range-text buf sl sc el ec linewise-p)))
-             (%yank-text app eng txt "deleted selection")
+             (%yank-text core eng txt "deleted selection")
              (%delete-range buf sl sc el ec linewise-p)
-             (setf (editor-mode app) :normal)))))
-      (:paste-after (%paste-text app eng :before-p nil :insert-p nil))
-      (:paste-before (%paste-text app eng :before-p t :insert-p nil))
-      (:paste-insert (%paste-text app eng :before-p nil :insert-p t))
+             (setf (editor-mode core) :normal)))))
+      (:paste-after (%paste-text core eng :before-p nil :insert-p nil))
+      (:paste-before (%paste-text core eng :before-p t :insert-p nil))
+      (:paste-insert (editor-paste core eng))
       (:open-search-prompt
-       (setf (editor-minibuffer-active-p app) t
-             (%editor-minibuffer-prompt app) "/"
-             (editor-minibuffer-text app) ""))
-      (:search-next (%search-in-buffer app (editor-search-pattern app) :backward-p nil))
-      (:search-prev (%search-in-buffer app (editor-search-pattern app) :backward-p t))
+       (setf (editor-minibuffer-active-p core) t
+             (%editor-minibuffer-prompt core) "/"
+             (editor-minibuffer-text core) ""))
+      (:search-next (%search-in-buffer core (editor-search-pattern core) :backward-p nil))
+      (:search-prev (%search-in-buffer core (editor-search-pattern core) :backward-p t))
       (:newline-and-indent (buffer-newline buf))
       (:backspace (buffer-backspace buf))
       (:insert-tab
-       (buffer-insert-char buf #\Space)
-       (buffer-insert-char buf #\Space))
+       (%with-single-undo (buf)
+         (buffer-insert-char buf #\Space)
+         (buffer-insert-char buf #\Space)))
       (:delete-char (buffer-delete-char buf))
+      (:delete-char-forward
+       ;; In Insert mode Delete at the end of a line joins the next one.
+       (let ((line (buffer-cursor-line buf)) (col (buffer-cursor-col buf)))
+         (cond ((< col (length (aref lines line)))
+                (%delete-region buf line col line (1+ col)))
+               ((< line (1- (length lines)))
+                (%delete-region buf line col (1+ line) 0)))))
       (:delete-line
        (let ((line-text (concatenate 'string (aref lines (buffer-cursor-line buf)) (string #\Newline))))
-         (%yank-text app eng line-text "deleted line")
+         (%yank-text core eng line-text "deleted line")
          (buffer-delete-line buf)))
-      (:kill-to-eol
-       (%buffer-push-undo buf)
-       (let ((s (aref lines (buffer-cursor-line buf)))
-             (c (buffer-cursor-col buf)))
-         (setf (aref lines (buffer-cursor-line buf)) (subseq s 0 c)
-               (buffer-modified-p buf) t)))
+      (:kill-to-eol (%keep-kill core (buffer-kill-to-eol buf)))
+      (:kill-to-bol (%keep-kill core (buffer-kill-to-bol buf)))
+      (:kill-word-rubout (%keep-kill core (buffer-kill-word-rubout buf)))
+      (:kill-word-backward (%keep-kill core (buffer-kill-word-backward buf)))
+      (:kill-word-forward (%keep-kill core (buffer-kill-word-forward buf)))
+      (:yank-kill
+       (let ((text (editor-yank-register core)))
+         (when (plusp (length text)) (buffer-insert-text buf text :insert-p insert-p))))
       (:undo
        (if (buffer-undo buf)
-           (setf (editor-status-message app) "Undo.")
-           (setf (editor-status-message app) "Already at oldest change.")))
+           (setf (editor-status-message core) "Undo.")
+           (setf (editor-status-message core) "Already at oldest change."))
+       (%clamp-cursor buf insert-p))
+      (:redo
+       (if (buffer-redo buf)
+           (setf (editor-status-message core) "Redo.")
+           (setf (editor-status-message core) "Already at newest change."))
+       (%clamp-cursor buf insert-p))
       (:open-ex-prompt
-       (setf (editor-minibuffer-active-p app) t
-             (%editor-minibuffer-prompt app) ":"
-             (editor-minibuffer-text app) ""))
+       (setf (editor-minibuffer-active-p core) t
+             (%editor-minibuffer-prompt core) ":"
+             (editor-minibuffer-text core) ""))
+      (otherwise
+       (unless (editor-host-action core action win eng)
+         (setf (editor-status-message core) (format nil "~(~A~) is not available here." action)))))
+    t))
+
+(defmethod editor-host-action ((app lisp-editor-app) action win eng)
+  (declare (ignore win eng))
+  (let* ((buf (editor-current-buffer app)) (lines (buffer-lines buf)))
+    (case action
       (:prompt-open-file
        (setf (editor-minibuffer-active-p app) t
              (%editor-minibuffer-prompt app) ":"
@@ -1422,22 +2116,225 @@ mode a trailing newline uses linewise paste semantics."
       (:sandbox-eval-form (editor-sandbox-eval-form app))
       (:sandbox-eval-buffer (editor-sandbox-eval-buffer app))
       (:promote-pending (editor-promote-pending app))
-      (:toggle-sandbox-mode (editor-toggle-sandbox-mode app)))
+      (:toggle-sandbox-mode (editor-toggle-sandbox-mode app))
+      (otherwise (return-from editor-host-action nil)))
     t))
+
+(defun %keysym-char (ks)
+  "The character a key types: ASCII, Latin-1 or a Unicode keysym. NIL for a function key."
+  (cond ((or (<= #x20 ks #x7E) (<= #xA0 ks #xFF)) (code-char ks))
+        ((<= #x1000100 ks #x110FFFF) (code-char (- ks #x1000000)))))
+
+(defun %selecting-motion (ks clean-mods)
+  "The motion that Shift with this key extends the selection by, in Insert mode."
+  (when (= 1 (logand clean-mods #x09))
+    (if (logtest clean-mods #x04)
+        (case ks (#xFF51 :word-left) (#xFF53 :word-right))
+        (case ks
+          (#xFF51 :move-left) (#xFF53 :move-right) (#xFF52 :move-up) (#xFF54 :move-down)
+          (#xFF50 :line-start) (#xFF57 :line-end) (#xFF55 :page-up) (#xFF56 :page-down)))))
+
+(defun editor-handle-key (core win eng ks mods)
+  "One key press for the editing core. WIN and ENG are passed on to host
+actions and the clipboard; either may be NIL. Returns true when consumed."
+  (let ((clean-mods (logand mods #x0D)) ;; Ctrl | Alt | Shift
+        (buf (editor-current-buffer core)))
+    ;; A key ends a drag, and the next press starts a new click sequence.
+    (setf (%editor-drag-origin core) nil
+          (%editor-click-line core) -1)
+    (cond
+      ;; 1) Active minibuffer prompt (: ex-command OR / search)
+      ((editor-minibuffer-active-p core)
+       (cond
+         ((= ks #xFF1B)
+          (setf (editor-minibuffer-active-p core) nil
+                (editor-minibuffer-text core) ""
+                (editor-status-message core) "Cancelled."))
+         ((= ks #xFF0D)
+          (let ((prompt (%editor-minibuffer-prompt core))
+                (cmd (editor-minibuffer-text core)))
+            (setf (editor-minibuffer-active-p core) nil
+                  (editor-minibuffer-text core) "")
+            (if (string= prompt "/")
+                (progn
+                  (setf (editor-search-pattern core) cmd)
+                  (%search-in-buffer core cmd :backward-p nil))
+                (%execute-ex-command core win eng cmd))))
+         ((= ks #xFF08)
+          (let ((txt (editor-minibuffer-text core)))
+            (when (> (length txt) 0)
+              (setf (editor-minibuffer-text core) (subseq txt 0 (1- (length txt)))))))
+         ((and (zerop (logand clean-mods #x0C)) (%keysym-char ks))
+          (setf (editor-minibuffer-text core)
+                (concatenate 'string (editor-minibuffer-text core) (string (%keysym-char ks))))))
+       t)
+
+      ;; 2) Active prefix chord map (C-c, C-x, g, d, y)
+      ((%editor-pending-prefix core)
+       (let ((pmap (%editor-pending-prefix core)))
+         (setf (%editor-pending-prefix core) nil)
+         (if (= ks #xFF1B)
+             (progn (setf (editor-status-message core) "Prefix cancelled.") t)
+             (multiple-value-bind (cmd arg found) (lookup-key pmap clean-mods ks)
+               (declare (ignore arg))
+               (if found
+                   (%dispatch-editor-action core win eng cmd)
+                   (progn
+                     (setf (editor-status-message core)
+                           (format nil "Unbound key after ~S (0x~X)" pmap ks))
+                     t))))))
+
+      ;; 3) Clipboard. With a selection Ctrl+C and Ctrl+X always copy and cut.
+      ;; Without one they still do, unless the host keeps them as prefix chords.
+      ((and (= clean-mods #x04) (= ks #x63)
+            (or (editor-selection-range core) (not (editor-chords-p core))))
+       (editor-copy core eng))
+      ((and (= clean-mods #x04) (= ks #x78)
+            (or (editor-selection-range core) (not (editor-chords-p core))))
+       (editor-cut core eng)
+       t)
+      ((and (= clean-mods #x04) (= ks #x76))
+       (editor-paste core eng)
+       t)
+
+      ;; 4) Active Visual / Visual-Line selection mode
+      ((member (editor-mode core) '(:visual :visual-line))
+       (cond
+         ((= ks #xFF1B) (%dispatch-editor-action core win eng :enter-normal))
+         ((and (zerop clean-mods) (= ks #x79)) (%dispatch-editor-action core win eng :yank-selection))
+         ((and (zerop clean-mods) (or (= ks #x64) (= ks #x78)))
+          (%dispatch-editor-action core win eng :delete-selection))
+         ((and (zerop clean-mods) (= ks #x76))
+          (%dispatch-editor-action core win eng (if (eq (editor-mode core) :visual) :enter-normal :enter-visual)))
+         ((= ks #x56)
+          (%dispatch-editor-action core win eng (if (eq (editor-mode core) :visual-line) :enter-normal :enter-visual-line)))
+         (t
+          (multiple-value-bind (cmd arg found) (lookup-key *editor-normal-keymap* clean-mods ks)
+            (cond
+              ((and found (eq cmd :prefix))
+               (setf (%editor-pending-prefix core) arg
+                     (editor-status-message core) (format nil "Prefix ~S..." arg))
+               t)
+              (found
+               (%dispatch-editor-action core win eng cmd))
+              (t nil))))))
+
+      ;; 5) Active mode keymap (:editor-normal or :editor-insert)
+      (t
+       (let* ((insert-p (eq (editor-mode core) :insert))
+              (km (if insert-p *editor-insert-keymap* *editor-normal-keymap*))
+              (extend (and insert-p (%selecting-motion ks clean-mods))))
+         (multiple-value-bind (cmd arg found) (lookup-key km clean-mods ks)
+           (cond
+             (extend
+              (unless (buffer-mark buf)
+                (setf (buffer-mark buf) (cons (buffer-cursor-line buf) (buffer-cursor-col buf))))
+              (buffer-move buf extend :insert-p t :cols (editor-wrap-cols core)))
+             ((and found (eq cmd :prefix))
+              (when (or (editor-chords-p core)
+                        (not (member arg '(:editor-ctrl-c :editor-ctrl-x))))
+                (setf (%editor-pending-prefix core) arg
+                      (editor-status-message core) (format nil "Prefix ~S..." arg))
+                t))
+             (found
+              (%dispatch-editor-action core win eng cmd))
+             ((and insert-p (zerop (logand clean-mods #x0C)) (%keysym-char ks))
+              (%insert-char core (%keysym-char ks)))
+             (t nil))))))))
+
+;;; The pointer. A host turns a pixel into a line and an insertion column and
+;;; calls these. Button 1 down places the cursor and may start a drag; a second
+;;; and third press in the same place select the word and the line.
+
+(defvar *editor-multi-click-ms* 400
+  "Two presses in the same place within this many milliseconds are a double click.")
+
+(defun %clamp-position (buf line col)
+  (let* ((lines (buffer-lines buf))
+         (line (max 0 (min (1- (length lines)) line))))
+    (values line (max 0 (min (length (aref lines line)) col)))))
+
+(defun editor-pointer-press (core line col &key (now (get-internal-real-time)))
+  "Button 1 went down over LINE and COL. Returns 1, 2 or 3: the click count."
+  (let ((buf (editor-current-buffer core)))
+    (multiple-value-bind (line col) (%clamp-position buf line col)
+      (let* ((ms (floor (* 1000 (- now (%editor-click-time core))) internal-time-units-per-second))
+             (again (and (= line (%editor-click-line core))
+                         (<= (abs (- col (%editor-click-col core))) 1)
+                         (<= 0 ms *editor-multi-click-ms*)))
+             (count (if again (1+ (mod (%editor-click-count core) 3)) 1))
+             (insert-p (eq (editor-mode core) :insert)))
+        (setf (%editor-click-count core) count (%editor-click-time core) now
+              (%editor-click-line core) line (%editor-click-col core) col
+              (%editor-pending-prefix core) nil
+              (%editor-drag-origin core) nil
+              (buffer-mark buf) nil
+              (%buffer-goal-col buf) nil)
+        (when (member (editor-mode core) '(:visual :visual-line))
+          (setf (editor-mode core) :normal))
+        (ecase count
+          (1 (setf (buffer-cursor-line buf) line (buffer-cursor-col buf) col
+                   (%editor-drag-origin core) (cons line col))
+             (%clamp-cursor buf insert-p))
+          (2 (multiple-value-bind (start end) (buffer-select-word buf line col)
+               ;; Outside Insert mode the same characters become a Visual selection.
+               (unless insert-p
+                 (setf (buffer-mark buf) nil)
+                 (when (< start end)
+                   (setf (editor-mode core) :visual
+                         (%buffer-visual-anchor-line buf) line
+                         (%buffer-visual-anchor-col buf) start
+                         (buffer-cursor-col buf) (1- end))))))
+          (3 (if insert-p
+                 (buffer-select-line buf line)
+                 (setf (editor-mode core) :visual-line
+                       (%buffer-visual-anchor-line buf) line
+                       (%buffer-visual-anchor-col buf) 0
+                       (buffer-cursor-line buf) line
+                       (buffer-cursor-col buf) 0))))
+        count))))
+
+(defun editor-pointer-drag (core line col)
+  "The pointer moved to LINE and COL with button 1 held. Returns true when the selection changed."
+  (let ((origin (%editor-drag-origin core)) (buf (editor-current-buffer core)))
+    (when origin
+      (multiple-value-bind (line col) (%clamp-position buf line col)
+        (let ((old-line (buffer-cursor-line buf)) (old-col (buffer-cursor-col buf))
+              (old-mode (editor-mode core)) (old-mark (buffer-mark buf)))
+          (cond
+            ((eq old-mode :insert)
+             (setf (buffer-mark buf) (or old-mark (cons (car origin) (cdr origin)))
+                   (buffer-cursor-line buf) line (buffer-cursor-col buf) col))
+            ((or (eq old-mode :visual) (/= line (car origin)) (/= col (cdr origin)))
+             ;; Evil: a drag outside Insert mode is a Visual selection.
+             (setf (editor-mode core) :visual
+                   (%buffer-visual-anchor-line buf) (car origin)
+                   (%buffer-visual-anchor-col buf)
+                   (max 0 (min (cdr origin) (1- (length (aref (buffer-lines buf) (car origin))))))
+                   (buffer-cursor-line buf) line (buffer-cursor-col buf) col)
+             (%clamp-cursor buf nil)))
+          (or (/= old-line (buffer-cursor-line buf)) (/= old-col (buffer-cursor-col buf))
+              (not (eq old-mode (editor-mode core))) (not (eq old-mark (buffer-mark buf)))))))))
+
+(defun editor-pointer-release (core)
+  "Button 1 came up: the drag, if any, is over and its selection stays."
+  (setf (%editor-drag-origin core) nil)
+  t)
 
 ;;; ---------------------------------------------------------------------------
 ;;; 7. APPLICATION-PROTOCOL Methods (Render, Key, Click, Scroll)
 ;;; ---------------------------------------------------------------------------
 
+(defun %viewport-wrap-cols (app)
+  (and (editor-line-wrap-p) (editor-wrap-cols app)))
+
 (defmethod app-handle-scroll ((app lisp-editor-app) win eng dx dy discrete)
   (declare (ignore eng dx))
   (let* ((buf (editor-current-buffer app))
          (delta (* (normalize-scroll-steps dy discrete) 3)))
-    (when (and buf (/= delta 0))
-      (setf (buffer-scroll-line buf)
-            (max 0 (min (max 0 (1- (length (buffer-lines buf))))
-                        (+ (buffer-scroll-line buf) delta)))
-            (native-window-dirty-p win) t)
+    (when (and buf (/= delta 0)
+               (buffer-scroll-by buf delta (%editor-viewport-rows app) (%viewport-wrap-cols app)))
+      (setf (native-window-dirty-p win) t)
       t)))
 
 (defun %col-for-pixel-x (line code-x click-x insert-p)
@@ -1454,125 +2351,76 @@ mode a trailing newline uses linewise paste semantics."
           (setf prev-w next-w)))
       (if insert-p len (max 0 (1- len))))))
 
+(defun %viewport-position (app win eng)
+  "The buffer line and insertion column under the pointer in APP's code viewport."
+  (let* ((buf (editor-current-buffer app))
+         (lines (buffer-lines buf))
+         (entry (window-entry win))
+         (lx (- (truncate (engine-pointer-x eng)) (surface-entry-x entry)))
+         (ly (- (truncate (engine-pointer-y eng)) (surface-entry-y entry)))
+         (row-h (max 1 (%editor-viewport-row-h app)))
+         (cols (%viewport-wrap-cols app))
+         (rows (buffer-display-rows buf (%editor-viewport-rows app) cols))
+         (index (floor (- ly (%editor-viewport-code-y app)) row-h))
+         (row (and (<= 0 index) (nth index rows))))
+    (if (and row (second row))
+        ;; Inside a text row: measure the glyphs for a pixel-exact column.
+        (destructuring-bind (line start end) row
+          (let* ((full (aref lines line))
+                 (scroll (if cols 0 (min (buffer-scroll-col buf) end)))
+                 (from (+ start scroll))
+                 (col (+ from (%col-for-pixel-x (subseq full from end) (%editor-viewport-code-x app) lx t))))
+            ;; The end of a wrapped row is the start of the next one.
+            (values line (if (= end (length full)) col (min col (max from (1- end)))))))
+        (buffer-row-position buf rows (if (minusp index) -1 (max index (length rows)))
+                             (max 0 (round (- lx (%editor-viewport-code-x app)) 8)) cols t))))
+
 (defmethod app-handle-click ((app lisp-editor-app) win eng box)
   (let ((obj (presentation-box-object box)))
     (cond
       ((eq obj :code-viewport)
-       (let* ((buf (editor-current-buffer app))
-              (lines (buffer-lines buf))
-              (entry (window-entry win))
-              (lx (- (truncate (engine-pointer-x eng)) (surface-entry-x entry)))
-              (ly (- (truncate (engine-pointer-y eng)) (surface-entry-y entry)))
-              (row-h (max 1 (%editor-viewport-row-h app)))
-              (row (max 0 (truncate (- ly (%editor-viewport-code-y app)) row-h)))
-              (target-l (min (max 0 (1- (length lines)))
-                             (+ (buffer-scroll-line buf) row)))
-              (insert-p (eq (editor-mode app) :insert))
-              (sc (buffer-scroll-col buf))
-              (raw-line (aref lines target-l))
-              (vis-line (if (< sc (length raw-line)) (subseq raw-line sc) ""))
-              (target-c (+ sc (%col-for-pixel-x vis-line
-                                                (%editor-viewport-code-x app)
-                                                lx
-                                                insert-p))))
-         (when (member (editor-mode app) '(:visual :visual-line))
-           (setf (editor-mode app) :normal))
-         (setf (buffer-cursor-line buf) target-l
-               (buffer-cursor-col buf) target-c
-               (editor-status-message app)
-               (format nil "Cursor -> L~D:~D" (1+ target-l) target-c)
-               (native-window-dirty-p win) t)
+       (let ((buf (editor-current-buffer app)))
+         (multiple-value-bind (line col) (%viewport-position app win eng)
+           (let ((clicks (editor-pointer-press app line col)))
+             (setf (%editor-pointer-down-p app) t
+                   (editor-status-message app)
+                   (case clicks
+                     (2 "Word selected.")
+                     (3 "Line selected.")
+                     (t (format nil "Cursor -> L~D:~D" (1+ (buffer-cursor-line buf))
+                                (buffer-cursor-col buf))))
+                   (native-window-dirty-p win) t)))
          t))
       (obj
        (invoke-command 'inspect-anything obj)))))
 
+;;; This window has no pointer capture, so a drag is followed for as long as
+;;; the pointer stays over it; the release, a key or the next press ends it.
+(defmethod app-pointer-button :around ((app lisp-editor-app) win eng x y button state mods)
+  (declare (ignore x y mods))
+  (when (and (= button 272) (zerop state))
+    (setf (%editor-pointer-down-p app) nil)
+    (editor-pointer-release app))
+  (call-next-method))
+
+(defmethod app-pointer-motion :around ((app lisp-editor-app) win eng x y)
+  (declare (ignore x y))
+  (if (and (%editor-pointer-down-p app) (editor-dragging-p app))
+      (multiple-value-bind (line col) (%viewport-position app win eng)
+        (when (editor-pointer-drag app line col)
+          (setf (native-window-dirty-p win) t))
+        t)
+      (call-next-method)))
+
 (defmethod app-handle-key ((app lisp-editor-app) win eng kc ks mods st)
   (declare (ignore kc))
   (when (= st +hal-key-pressed+)
-    (let ((clean-mods (logand mods #x0D))) ;; Ctrl | Alt | Shift
-      (cond
-        ;; 1) Active minibuffer prompt (: ex-command OR / search)
-        ((editor-minibuffer-active-p app)
-         (cond
-           ((= ks #xFF1B)
-            (setf (editor-minibuffer-active-p app) nil
-                  (editor-minibuffer-text app) ""
-                  (editor-status-message app) "Cancelled."))
-           ((= ks #xFF0D)
-            (let ((prompt (%editor-minibuffer-prompt app))
-                  (cmd (editor-minibuffer-text app)))
-              (setf (editor-minibuffer-active-p app) nil
-                    (editor-minibuffer-text app) "")
-              (if (string= prompt "/")
-                  (progn
-                    (setf (editor-search-pattern app) cmd)
-                    (%search-in-buffer app cmd :backward-p nil))
-                  (%execute-ex-command app win eng cmd))))
-           ((= ks #xFF08)
-            (let ((txt (editor-minibuffer-text app)))
-              (when (> (length txt) 0)
-                (setf (editor-minibuffer-text app) (subseq txt 0 (1- (length txt)))))))
-           ((and (>= ks #x20) (<= ks #x7E) (zerop (logand clean-mods #x0C)))
-            (setf (editor-minibuffer-text app)
-                  (concatenate 'string (editor-minibuffer-text app) (string (code-char ks))))))
-         t)
+    (setf (%editor-pointer-down-p app) nil)
+    (editor-handle-key app win eng ks mods)))
 
-        ;; 2) Active prefix chord map (C-c, C-x, g, d, y)
-        ((%editor-pending-prefix app)
-         (let ((pmap (%editor-pending-prefix app)))
-           (setf (%editor-pending-prefix app) nil)
-           (if (= ks #xFF1B)
-               (progn (setf (editor-status-message app) "Prefix cancelled.") t)
-               (multiple-value-bind (cmd arg found) (lookup-key pmap clean-mods ks)
-                 (declare (ignore arg))
-                 (if found
-                     (%dispatch-editor-action app win eng cmd)
-                     (progn
-                       (setf (editor-status-message app)
-                             (format nil "Unbound key after ~S (0x~X)" pmap ks))
-                       t))))))
-
-        ;; 3) Active Visual / Visual-Line selection mode
-        ((member (editor-mode app) '(:visual :visual-line))
-         (cond
-           ((= ks #xFF1B) (%dispatch-editor-action app win eng :enter-normal))
-           ((and (zerop clean-mods) (= ks #x79)) (%dispatch-editor-action app win eng :yank-selection))
-           ((and (zerop clean-mods) (or (= ks #x64) (= ks #x78)))
-            (%dispatch-editor-action app win eng :delete-selection))
-           ((and (zerop clean-mods) (= ks #x76))
-            (%dispatch-editor-action app win eng (if (eq (editor-mode app) :visual) :enter-normal :enter-visual)))
-           ((= ks #x56)
-            (%dispatch-editor-action app win eng (if (eq (editor-mode app) :visual-line) :enter-normal :enter-visual-line)))
-           (t
-            (multiple-value-bind (cmd arg found) (lookup-key *editor-normal-keymap* clean-mods ks)
-              (cond
-                ((and found (eq cmd :prefix))
-                 (setf (%editor-pending-prefix app) arg
-                       (editor-status-message app) (format nil "Prefix ~S..." arg))
-                 t)
-                (found
-                 (%dispatch-editor-action app win eng cmd))
-                (t nil))))))
-
-        ;; 4) Active mode keymap (:editor-normal or :editor-insert)
-        (t
-         (let ((km (if (eq (editor-mode app) :insert)
-                       *editor-insert-keymap*
-                       *editor-normal-keymap*)))
-           (multiple-value-bind (cmd arg found) (lookup-key km clean-mods ks)
-             (cond
-               ((and found (eq cmd :prefix))
-                (setf (%editor-pending-prefix app) arg
-                      (editor-status-message app) (format nil "Prefix ~S..." arg))
-                t)
-               (found
-                (%dispatch-editor-action app win eng cmd))
-               ((and (eq (editor-mode app) :insert)
-                     (>= ks #x20) (<= ks #x7E)
-                     (zerop (logand clean-mods #x0C)))
-                (buffer-insert-char (editor-current-buffer app) (code-char ks))
-                t)
-               (t nil)))))))))
+(defun %row-x (text start col)
+  "Pixels from the start of a display row to column COL of its line."
+  (measure-text (subseq text start (max start (min col (length text)))) :scale 1))
 
 (defmethod app-render ((app lisp-editor-app) pane)
   (let* ((c (pane-ctx-canvas pane))
@@ -1584,14 +2432,9 @@ mode a trailing newline uses linewise paste semantics."
          (nlines (length lines))
          (mode (editor-mode app))
          (sstate (%editor-sandbox-state app))
-         (smode (buffer-sandbox-mode buf))
-         (mode-badge (case mode
-                       (:insert "INSERT")
-                       (:visual "VISUAL")
-                       (:visual-line "V-LINE")
-                       (t "NORMAL"))))
+         (smode (buffer-sandbox-mode buf)))
     ;; Unified 5px Motif window frame + titlebar
-    (pane-header pane (app-title app) :badge mode-badge)
+    (pane-header pane (app-title app) :badge (editor-mode-label app))
 
     ;; Sandbox Mode toggle + clickable buffer tabs (Motif raised bevel buttons)
     (let ((tabs (list (list (format nil "[SANDBOX:~A]" smode) buf 'presentation-object
@@ -1629,12 +2472,18 @@ mode a trailing newline uses linewise paste semantics."
            (gutter-w 34)
            (code-x (+ well-x 2 gutter-w 4))
            (code-right (+ well-x well-w -3))
-           (spat (editor-search-pattern app))
-           (visual-p (member mode '(:visual :visual-line))))
+           (text-left (+ well-x 3 gutter-w))
+           (advance (max 1 (measure-text "M" :scale 1)))
+           (hcols (max 16 (truncate (- code-right code-x) advance)))
+           ;; One column is kept free for the cursor after the last character.
+           (wrap-cols (and (editor-line-wrap-p) (max 8 (1- hcols))))
+           (spat (editor-search-pattern app)))
       (setf (%editor-viewport-code-x app) code-x
             (%editor-viewport-code-y app) code-y
-            (%editor-viewport-row-h app) row-h)
-      (%ensure-cursor-visible buf vis-rows (max 16 (truncate (- code-right code-x) 8)))
+            (%editor-viewport-row-h app) row-h
+            (%editor-viewport-rows app) vis-rows
+            (editor-wrap-cols app) wrap-cols)
+      (buffer-reveal-cursor buf vis-rows wrap-cols hcols)
 
       ;; Sunken Motif data well backdrop + gutter
       (canvas-fill-bevel-rect c well-x well-y well-w well-h
@@ -1654,83 +2503,85 @@ mode a trailing newline uses linewise paste semantics."
       (pane-record-box pane (+ well-x 2) code-y (- well-w 4) code-h
                        :code-viewport 'presentation-object "[CODE-VIEWPORT]")
 
-      (multiple-value-bind (v-sl v-sc v-el v-ec)
-          (if visual-p (%visual-bounds buf mode) (values -1 0 -1 0))
-        (multiple-value-bind (match-l match-c)
-            (buffer-matching-paren buf)
-          (let ((start-l (buffer-scroll-line buf))
-                (scol (buffer-scroll-col buf))
-                (vis-fill (bevel-ramp-base ar)))
-            (dotimes (r vis-rows)
-              (let ((li (+ start-l r))
-                    (ry (+ code-y (* r row-h))))
-                (when (< li nlines)
-                  (let* ((full-line (aref lines li))
-                         (full-len (length full-line))
-                         (line (if (< scol full-len) (subseq full-line scol) ""))
-                         (llen (length line))
-                         (is-cur (= li (buffer-cursor-line buf))))
-                    ;; Active line tint
-                    (when is-cur
-                      (canvas-fill-rect c (+ well-x 3 gutter-w) ry
-                                        (max 4 (- code-right (+ well-x 3 gutter-w)))
-                                        row-h (theme-cur-line-bg th)))
-                    ;; /search match highlights (drawn under visual selection)
-                    (when (> (length spat) 0)
-                      (let ((pos 0)
-                            (plen (length spat)))
-                        (loop for hit = (search spat line :start2 pos :test #'char-equal)
-                              while hit do
-                                (let* ((sx (+ code-x (measure-text (subseq line 0 hit) :scale 1)))
-                                       (sw (max 8 (measure-text (subseq line hit (min llen (+ hit plen))) :scale 1))))
-                                  (when (< sx (- code-right 4))
-                                    (canvas-fill-rect c sx ry (min sw (max 0 (- code-right sx))) row-h
-                                                      (theme-search-bg th))
-                                    (canvas-stroke-rect c sx ry (min sw (max 0 (- code-right sx))) row-h 1
-                                                        (theme-search-border th))))
-                                (setf pos (+ hit (max 1 plen))))))
-                    ;; Visual selection highlight (drawn over search matches, under text)
-                    (when (and visual-p (<= v-sl li v-el))
-                      (if (eq mode :visual-line)
-                          (canvas-fill-rect c (+ well-x 3 gutter-w) ry
-                                            (max 4 (- code-right (+ well-x 3 gutter-w)))
-                                            row-h vis-fill)
-                          (let* ((hs (if (= li v-sl) (max 0 (min (- v-sc scol) llen)) 0))
-                                 (he (if (= li v-el) (max 0 (min (- (1+ v-ec) scol) llen)) llen))
-                                 (hx1 (+ code-x (measure-text (subseq line 0 hs) :scale 1)))
-                                 (hx2 (+ code-x (measure-text (subseq line 0 (max hs he)) :scale 1)))
-                                 (hw (max 9 (- hx2 hx1))))
-                            (canvas-fill-rect c hx1 ry (min hw (max 0 (- code-right hx1))) row-h vis-fill))))
-                    ;; Line number in gutter
-                    (canvas-draw-text c (format nil "~3D" (1+ li)) (+ well-x 4) (+ ry 1)
-                                      (if is-cur (theme-syn-kw th) (theme-muted-fg th)) :font :mono)
-                    ;; Matching paren highlight box
-                    (when (and match-l (= li match-l) (>= match-c scol))
-                      (let* ((mc (- match-c scol))
-                             (px (+ code-x (measure-text (subseq line 0 (min mc llen)) :scale 1)))
-                             (pw (max 8 (measure-text "(" :scale 1))))
-                        (canvas-fill-rect c px ry pw row-h (theme-search-bg th))
-                        (canvas-stroke-rect c px ry pw row-h 1 (theme-search-border th))))
-                    ;; Syntax-colored spans (adjusted for horizontal scroll)
-                    (dolist (sp (buffer-syntax-spans buf li th))
-                      (destructuring-bind (a b col) sp
-                        (when (> b scol)
-                          (let* ((va (max 0 (- a scol)))
-                                 (vb (min llen (- b scol)))
-                                 (prefix (subseq line 0 va))
-                                 (tok (subseq line va vb))
-                                 (tx (+ code-x (measure-text prefix :scale 1))))
-                            (when (and (> (length tok) 0) (< tx (- code-right 4)))
-                              (canvas-draw-text c (truncate-text tok (max 1 (truncate (- code-right tx) 7)))
-                                                tx (+ ry 1) col :font :mono))))))
-                    ;; Cursor indicator (block in Normal/Visual, thin bar in Insert)
-                    (when is-cur
-                      (let* ((cc (max 0 (min (- (buffer-cursor-col buf) scol) llen)))
-                             (cx-pos (+ code-x (measure-text (subseq line 0 cc) :scale 1))))
-                        (if (eq mode :insert)
-                            (canvas-fill-rect c cx-pos ry 2 (- row-h 1) (theme-ok-fg th))
-                            (canvas-stroke-rect c cx-pos ry 9 (- row-h 1) 2
-                                                (if visual-p (bevel-ramp-hi ar) (theme-syn-kw th))))))))))))
+      (multiple-value-bind (sel-sl sel-sc sel-el sel-ec sel-lines) (editor-selection-range app)
+        (multiple-value-bind (match-l match-c) (buffer-matching-paren buf)
+          (let ((sel-fill (bevel-ramp-base ar))
+                (cur-l (buffer-cursor-line buf))
+                (cur-c (buffer-cursor-col buf)))
+            (loop for (li start end) in (buffer-display-rows buf vis-rows wrap-cols)
+                  for ry from code-y by row-h
+                  when start
+                  do (let* ((full (aref lines li))
+                            (full-len (length full))
+                            (lastp (= end full-len))
+                            ;; Without wrap a row is the whole line, scrolled sideways.
+                            (from (if wrap-cols start (min full-len (buffer-scroll-col buf))))
+                            (is-cur (= li cur-l))
+                            (cur-here (and is-cur (<= start cur-c)
+                                           (or (< cur-c end) (and lastp (= cur-c end))))))
+                       ;; Active line tint
+                       (when is-cur
+                         (canvas-fill-rect c text-left ry (max 4 (- code-right text-left))
+                                           row-h (theme-cur-line-bg th)))
+                       ;; /search match highlights (drawn under the selection)
+                       (when (> (length spat) 0)
+                         (let ((pos from) (plen (length spat)))
+                           (loop for hit = (search spat full :start2 pos :end2 end :test #'char-equal)
+                                 while hit do
+                                   (let* ((sx (+ code-x (%row-x full from hit)))
+                                          (sw (max 8 (- (%row-x full from (+ hit plen)) (%row-x full from hit)))))
+                                     (when (< sx (- code-right 4))
+                                       (canvas-fill-rect c sx ry (min sw (max 0 (- code-right sx))) row-h
+                                                         (theme-search-bg th))
+                                       (canvas-stroke-rect c sx ry (min sw (max 0 (- code-right sx))) row-h 1
+                                                           (theme-search-border th))))
+                                   (setf pos (+ hit (max 1 plen))))))
+                       ;; Selection highlight (over search matches, under the text)
+                       (when (and sel-sl (<= sel-sl li sel-el))
+                         (if sel-lines
+                             (canvas-fill-rect c text-left ry (max 4 (- code-right text-left)) row-h sel-fill)
+                             (let ((lo (max from (if (= li sel-sl) sel-sc 0)))
+                                   (hi (min end (if (= li sel-el) sel-ec end))))
+                               (when (or (< lo hi) (and (< li sel-el) lastp (<= lo end)))
+                                 (let* ((hx1 (+ code-x (%row-x full from lo)))
+                                        (hx2 (+ code-x (%row-x full from (max lo hi))
+                                                ;; The line break itself is selected.
+                                                (if (and (< li sel-el) lastp) advance 0)))
+                                        (hw (max 2 (- hx2 hx1))))
+                                   (canvas-fill-rect c hx1 ry (min hw (max 0 (- code-right hx1)))
+                                                     row-h sel-fill))))))
+                       ;; Gutter: the line number on a line's first row, a marker on the rest
+                       (if (zerop start)
+                           (canvas-draw-text c (format nil "~3D" (1+ li)) (+ well-x 4) (+ ry 1)
+                                             (if is-cur (theme-syn-kw th) (theme-muted-fg th)) :font :mono)
+                           (canvas-draw-text c *wrap-marker* (+ well-x 4 (* 2 advance)) (+ ry 1)
+                                             (theme-muted-fg th) :font :mono))
+                       ;; Matching paren highlight box
+                       (when (and match-l (= li match-l) (<= from match-c) (< match-c end))
+                         (let ((px (+ code-x (%row-x full from match-c)))
+                               (pw (max 8 (measure-text "(" :scale 1))))
+                           (canvas-fill-rect c px ry pw row-h (theme-search-bg th))
+                           (canvas-stroke-rect c px ry pw row-h 1 (theme-search-border th))))
+                       ;; Syntax-colored spans, cut to this row
+                       (dolist (sp (buffer-syntax-spans buf li th))
+                         (destructuring-bind (a b col) sp
+                           (let ((va (max a from)) (vb (min b end)))
+                             (when (< va vb)
+                               (let ((tx (+ code-x (%row-x full from va))))
+                                 (when (< tx (- code-right 4))
+                                   (canvas-draw-text
+                                    c (truncate-text (subseq full va vb)
+                                                     (max 1 (truncate (- code-right tx) 7)))
+                                    tx (+ ry 1) col :font :mono)))))))
+                       ;; Cursor indicator (block in Normal/Visual, thin bar in Insert)
+                       (when (and cur-here (>= cur-c from))
+                         (let ((cx-pos (+ code-x (%row-x full from cur-c))))
+                           (if (eq mode :insert)
+                               (canvas-fill-rect c cx-pos ry 2 (- row-h 1) (theme-ok-fg th))
+                               (canvas-stroke-rect c cx-pos ry 9 (- row-h 1) 2
+                                                   (if (member mode '(:visual :visual-line))
+                                                       (bevel-ramp-hi ar)
+                                                       (theme-syn-kw th)))))))))))
 
       ;; Bottom Motif Etched Groove + Status & Action Bar
       (let ((fy (- cy-end footer-h)))
@@ -1770,7 +2621,7 @@ mode a trailing newline uses linewise paste semantics."
                     (push (list (truncate-text (or lbl (format nil "=> ~S" pobj)) 32)
                                 pobj (or pt 'presentation-object) #x7DCFFFFF)
                           pills))))
-              (pane-pill-row pane (nreverse pills) :font :mono-small))))))))
+              (pane-pill-row pane (nreverse pills) :font :mono-small)))))))
 
 (define-application lisp-editor
     (:title "Lisp Editor" :default-activity :dev)

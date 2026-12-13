@@ -1,4 +1,7 @@
-;;;; Workbench notebook. Local Markdown pages are files under *NOTES-DIR*.
+;;;; Generix Super-Workbench notebook. Local Markdown pages are files under
+;;;; *NOTES-DIR*, the SilverBullet space, and are listed as its folder tree.
+;;;; Switchyard notes have their own section of the sidebar. Both are edited in
+;;;; the same editor view as Code (see UI-CODE-VIEW in workbench.lisp).
 ;;;; Switchyard edits are journaled locally until acknowledged. One background
 ;;;; worker lists, reads and publishes them, so no click or keystroke waits for
 ;;;; the Switchyard CLI. Providers only exchange data with the UI thread.
@@ -96,34 +99,39 @@
   "Function (operation &key id title content revision). :LIST returns PAGE objects,
 :READ returns Markdown and revision, :PUBLISH returns the published PAGE. Called on a worker.")
 
+(defun hidden-note-name-p (name)
+  "True for a file or folder the notebook leaves alone: dot files and _plug-style folders."
+  (or (not (stringp name)) (zerop (length name)) (find (char name 0) "._")))
 (defun note-path-under-root-p (path)
+  "True when PATH is a Markdown page of this notebook: really below its root,
+at any depth, and in no hidden folder."
   (let ((root (probe-file (uiop:ensure-directory-pathname *notes-dir*))) (actual (probe-file path)))
     (and root actual (uiop:subpathp actual root)
          (equal (pathname-type actual) "md")
-         (member (first (rest (pathname-directory (pathname (enough-namestring actual root)))))
-                 '("Memory" "Skills" "Projects") :test #'equal))))
+         (notany #'hidden-note-name-p
+                 (rest (pathname-directory (pathname (enough-namestring actual root))))))))
 (defun markdown-title (path)
   (with-open-file (s path :external-format :utf-8)
     (loop repeat 100 for line = (read-line s nil nil) while line
           when (uiop:string-prefix-p "# " line) return (string-trim " " (subseq line 2))
           finally (return (pathname-name path)))))
 (defun scan-pages ()
+  "Every Markdown page of the notebook: its root and all of its folders, as the
+SilverBullet space lays them out. Symbolic links and hidden folders are skipped."
   (let ((root (uiop:ensure-directory-pathname *notes-dir*)) pages)
     (labels ((visit (dir)
                (sb-ext:map-directory
                 (lambda (path)
                   (let ((mode (sb-posix:stat-mode (sb-posix:lstat path))))
-                    (cond ((sb-posix:s-isdir mode) (visit (uiop:ensure-directory-pathname path)))
+                    (cond ((hidden-note-name-p (file-namestring path)))
+                          ((sb-posix:s-isdir mode) (visit (uiop:ensure-directory-pathname path)))
                           ((and (sb-posix:s-isreg mode) (equal "md" (pathname-type path))
                                 (note-path-under-root-p path))
                            (let ((id (enough-namestring (make-pathname :type nil :defaults path) root)))
                              (push (make-page :kind :local :id id :path (truename path)
                                               :title (markdown-title path)) pages))))))
                 dir :directories :as-files :classify-symlinks nil)))
-      (dolist (category '("Memory" "Skills" "Projects"))
-        (let ((dir (merge-pathnames category root)))
-          (when (and (probe-file dir) (sb-posix:s-isdir (sb-posix:stat-mode (sb-posix:lstat dir))))
-            (visit (uiop:ensure-directory-pathname dir))))))
+      (when (probe-file root) (visit root)))
     (sort pages #'string-lessp :key #'page-id)))
 
 ;;; The cache of one Switchyard note. CONTENT at REVISION is the server's copy
@@ -261,7 +269,8 @@
 
 (defun note-tag (state page)
   (case (page-kind page)
-    (:local (let ((id (page-id page))) (subseq id 0 (or (position #\/ id) (length id)))))
+    (:local (let* ((id (page-id page)) (slash (position #\/ id)))
+              (if slash (subseq id 0 slash) "SilverBullet")))
     (:artifact "Artifact")
     (t (let ((entry (find page (note-entries state) :key #'entry-page)))
          (cond ((null entry) "Switchyard")
@@ -272,28 +281,147 @@
                ((null (page-id page)) "draft")
                (t "Switchyard"))))))
 
-;;; One row per page: its title, and on the right where it lives or how far
-;;; its sync has come.
-(defclass note-table (viewport-table) ((app :initarg :app :reader note-host)))
+;;; The sidebar is a tree with two sections. "SilverBullet" holds the local
+;;; pages under the folders of the notebook directory; "Switchyard Notes" holds
+;;; the Switchyard notes and artifacts. A section or a folder is a branch row:
+;;; a click folds or unfolds it. A page row shows its title, and on the right
+;;; where it lives or how far its sync has come.
+;;;
+;;; The table's UI-ROWS stay what they were: one row per page that matches the
+;;; filter. The tree is how those rows are arranged on screen. While a filter
+;;; is typed the matches are listed flat, each tagged with its place.
+(defparameter *note-sections* '((:silverbullet . "SilverBullet") (:switchyard . "Switchyard Notes")))
+(defclass note-table (viewport-table)
+  ((app :initarg :app :reader note-host)
+   ;; Keys of the folded branches: a section keyword or a folder path such as "Projects/nested/".
+   (collapsed :initform nil :accessor collapsed-branches)
+   (branches :initform (make-hash-table :test #'equal) :reader branch-rows)
+   ;; The row of every page in UI-ROWS, shown or folded away.
+   (page-rows :initform nil :accessor page-rows)))
 (defclass note-row (generix.ui::data-row) ())
+(defclass note-branch-row (generix.ui::data-row)
+  ((key :initarg :key :reader branch-key)
+   (title :initarg :title :reader branch-title)
+   (count :initform 0 :accessor branch-count)))
 (defmethod ui-measure ((table note-table) w h) (values 120 (* 24 (length (ui-children table)))))
-(defmethod (setf ui-rows) :after (rows (table note-table))
-  (dolist (row (ui-children table))
-    (unless (typep row 'note-row) (change-class row 'note-row))))
 (defmethod ui-pointer-action ((row note-row) (button (eql 272))) (values :select "Open page"))
+(defmethod ui-pointer-action ((row note-branch-row) (button (eql 272))) (values :select "Expand or collapse"))
+
+(defun branch-collapsed-p (table key) (and (member key (collapsed-branches table) :test #'equal) t))
+(defun branch-row (table key title depth count)
+  (let ((row (or (gethash key (branch-rows table))
+                 (setf (gethash key (branch-rows table))
+                       (make-instance 'note-branch-row :owner table :object key :key key :title title)))))
+    (setf (branch-count row) count
+          (slot-value row 'generix.ui::depth) depth
+          (ui-label-text row) (format nil "~A ~A" (if (branch-collapsed-p table key) "▸" "▾") title)
+          (slot-value row 'generix.ui::cells) (list (ui-label-text row)))
+    row))
+
+(defun page-folders (page)
+  "The folders that hold a local page, outermost first: \"Projects/nested/Road\" is in (\"Projects\" \"nested\")."
+  (butlast (uiop:split-string (page-id page) :separator "/")))
+(defun page-branch-keys (page)
+  "The branches that must be unfolded for PAGE's row to show."
+  (if (eq :local (page-kind page))
+      (cons :silverbullet
+            (loop for folder in (page-folders page)
+                  for key = (format nil "~A/" folder) then (format nil "~A~A/" key folder)
+                  collect key))
+      (list :switchyard)))
+
+(defun arrange-note-rows (table)
+  "Rebuild the rows on screen from the table's page rows: the two sections and
+the folder tree, or the flat list of matches while a filter is typed."
+  (let* ((app (note-host table)) (field (widget app :note-filter))
+         (pages (page-rows table))
+         (flat (or (null (notes-model app)) (and field (plusp (length (ui-value field))))))
+         (nodes nil))
+    (labels ((place (row depth) (setf (slot-value row 'generix.ui::depth) depth) (push row nodes))
+             (folder (prefix depth rows)
+               ;; ROWS are the pages below PREFIX. Folders first, then this folder's own pages.
+               (let ((names nil))
+                 (dolist (row rows)
+                   (let ((name (nth (1- depth) (page-folders (ui-object row)))))
+                     (when name (pushnew name names :test #'equal))))
+                 (dolist (name (sort names #'string-lessp))
+                   (let* ((key (format nil "~A~A/" prefix name))
+                          (inside (remove-if-not
+                                   (lambda (row) (equal name (nth (1- depth) (page-folders (ui-object row)))))
+                                   rows)))
+                     (push (branch-row table key name depth (length inside)) nodes)
+                     (unless (branch-collapsed-p table key) (folder key (1+ depth) inside))))
+                 (dolist (row rows)
+                   (unless (nth (1- depth) (page-folders (ui-object row))) (place row depth)))))
+             (section (key rows fill)
+               (push (branch-row table key (cdr (assoc key *note-sections*)) 0 (length rows)) nodes)
+               (unless (branch-collapsed-p table key) (funcall fill rows))))
+      (if flat
+          (dolist (row pages) (place row 0))
+          (flet ((local-p (row) (eq :local (page-kind (ui-object row)))))
+            (let ((local (remove-if-not #'local-p pages)) (remote (remove-if #'local-p pages)))
+            (section :silverbullet local (lambda (rows) (folder "" 1 rows)))
+              (section :switchyard remote (lambda (rows) (dolist (row rows) (place row 1))))))))
+    (ui-rebuild-children table (nreverse nodes))
+    (ui-invalidate table :layout t)))
+
+(defmethod (setf ui-rows) :after (rows (table note-table))
+  ;; The toolkit has just made one row per page. Keep them all, then show the tree.
+  (dolist (row (ui-children table))
+    (unless (typep row 'note-row) (change-class row 'note-row)))
+  (setf (page-rows table) (copy-list (ui-children table)))
+  (arrange-note-rows table))
+
+(defun toggle-note-branch (table key)
+  "Fold or unfold a section or folder of the sidebar."
+  (setf (collapsed-branches table)
+        (if (branch-collapsed-p table key)
+            (remove key (collapsed-branches table) :test #'equal)
+            (cons key (collapsed-branches table))))
+  (arrange-note-rows table))
+(defmethod generix.ui::activate ((row note-branch-row))
+  ;; A branch is not a page: it folds, and the selection stays where it was.
+  (toggle-note-branch (generix.ui::row-owner row) (branch-key row)))
+(defun reveal-note-row (app page)
+  "Unfold whatever hides PAGE's row."
+  (let* ((table (widget app :note-pages)) (keys (page-branch-keys page)))
+    (when (intersection keys (collapsed-branches table) :test #'equal)
+      (setf (collapsed-branches table) (set-difference (collapsed-branches table) keys :test #'equal))
+      (arrange-note-rows table))))
+
+(defun paint-row-tag (canvas theme row root text selected)
+  (let* ((x (ui-draw-x row root)) (y (ui-draw-y row root)) (w (ui-w row))
+         (width (measure-text text :font :mono-small))
+         (ramp (if selected (theme-active-ramp theme) (theme-chrome-ramp theme))))
+    (when (> w (+ width 40 (* 14 (generix.ui::row-depth row))))
+      (canvas-fill-rect canvas (- (+ x w) width 12) (+ y 2) (+ width 10) (max 0 (- (ui-h row) 4))
+                        (bevel-ramp-base ramp))
+      (canvas-draw-text canvas text (- (+ x w) width 7) (+ y 6) (bevel-ramp-fg ramp) :font :mono-small))))
+
 (defmethod ui-render ((row note-row) canvas theme root)
   (let* ((table (generix.ui::row-owner row)) (state (notes-model (note-host table)))
-         (selected (eql (ui-value table) (ui-object row)))
+         (page (ui-object row)) (depth (generix.ui::row-depth row)) (indent (* 14 depth))
+         (selected (eql (ui-value table) page))
          (x (ui-draw-x row root)) (y (ui-draw-y row root)) (w (ui-w row)))
-    (generix.ui::paint-control canvas theme x y w (ui-h row) (ui-label-text row) selected)
-    (when state
-      (let* ((tag (note-tag state (ui-object row))) (width (measure-text tag :font :mono-small))
-             (ramp (if selected (theme-active-ramp theme) (theme-chrome-ramp theme))))
-        (when (> w (+ width 40))
-          (canvas-fill-rect canvas (- (+ x w) width 12) (+ y 2) (+ width 10) (max 0 (- (ui-h row) 4))
-                            (bevel-ramp-base ramp))
-          (canvas-draw-text canvas tag (- (+ x w) width 7) (+ y 6)
-                            (bevel-ramp-fg ramp) :font :mono-small))))))
+    (canvas-fill-rect canvas x y (min w indent) (ui-h row) (bevel-ramp-base (theme-chrome-ramp theme)))
+    (generix.ui::paint-control canvas theme (+ x indent) y (max 0 (- w indent)) (ui-h row)
+                               (ui-label-text row) selected)
+    ;; In the tree a local page already sits under its folder; its tag would repeat it.
+    (when (and state (not (and (plusp depth) (eq :local (page-kind page)))))
+      (paint-row-tag canvas theme row root (note-tag state page) selected))))
+
+(defmethod ui-render ((row note-branch-row) canvas theme root)
+  (let* ((depth (generix.ui::row-depth row)) (indent (* 14 depth)) (ramp (theme-chrome-ramp theme))
+         (x (ui-draw-x row root)) (y (ui-draw-y row root)) (w (ui-w row)) (h (ui-h row))
+         (hover (eq row (ui-hovered-node root))))
+    (canvas-fill-rect canvas x y w h (bevel-ramp-base ramp))
+    (when (or hover (zerop depth))
+      ;; A section header is a raised bar; a folder lights up under the pointer.
+      (canvas-fill-bevel-rect canvas (+ x indent) y (max 0 (- w indent)) h (bevel-ramp-base ramp)
+                              (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)))
+    (canvas-draw-text canvas (ui-label-text row) (+ x indent 6) (+ y (max 1 (floor (- h 15) 2)))
+                      (bevel-ramp-fg ramp) :font (if (zerop depth) :ui-bold :ui))
+    (paint-row-tag canvas theme row root (princ-to-string (branch-count row)) nil)))
 
 (defun update-note-rows (app)
   (let* ((state (notes-model app)) (filter (ui-value (widget app :note-filter)))
@@ -479,6 +607,7 @@
           (format nil "~A   ·   ~A" (page-title page)
                   (if local (format nil "~A.md" (page-id page)) "Switchyard note"))
           (ui-value table) page)
+    (reveal-note-row app page)
     (ui-invalidate table)))
 
 (defun edit-note (app buffer page)
@@ -490,7 +619,8 @@
   "Open a cached Switchyard note. No request is made."
   (let ((page (entry-page entry)))
     (unless (entry-buffer entry)
-      (let ((buffer (ed:make-editor-buffer :name (page-title page) :text (or (entry-content entry) ""))))
+      (let ((buffer (ed:make-editor-buffer :name (page-title page) :text (or (entry-content entry) "")
+                                           :syntax :markdown)))
         (setf (entry-buffer entry) buffer
               (entry-seen entry) (ed:buffer-revision buffer)
               (entry-synced entry) (ed:buffer-revision buffer))
@@ -704,8 +834,10 @@
 (defun reset-notes-page (app)
   (when (widget app :note-pages)
     (setf (ui-rows (widget app :note-pages)) nil
-          (ui-value (widget app :note-pages)) nil
-          (ui-label-text (widget app :note-title)) "Notebook"
+          (ui-value (widget app :note-pages)) nil)
+    ;; A closed notebook shows no sections either.
+    (ui-rebuild-children (widget app :note-pages) nil)
+    (setf (ui-label-text (widget app :note-title)) "Notebook"
           (ui-label-text (widget app :note-status)) "Synced")
     (dolist (id '(:note-view :follow-link :publish-note))
       (when (ui-visible-p (widget app id)) (setf (ui-visible-p (widget app id)) nil)))
@@ -789,7 +921,7 @@
          (table (control app 'note-table :note-pages :app app
                          :action (lambda (n) (visit-note app (ui-value n)))))
          (view (control app 'ui-code-view :note-view :app app :visible-p nil
-                        :buffer (ed:make-editor-buffer :name "Notes")))
+                        :buffer (ed:make-editor-buffer :name "Notes" :syntax :markdown)))
          (pages (make-instance 'ui-vstack :padding 0 :min-w 160 :children
                   (list (strip (label "Find")
                                (control app 'note-filter :note-filter :app app :weight 1 :value ""))
@@ -802,7 +934,7 @@
                                 (control app 'help-button :publish-note :label "COPY TO SWITCHYARD" :visible-p nil
                                          :hint "Publish this local page as a new Switchyard note"
                                          :action (funcall act #'publish-note)))
-                         (control app 'paragraph :note-hint :text "Choose a page on the left, or press NEW NOTE. Switchyard notes are edited here and sent in the background: ten seconds after you stop typing, and at least every ten minutes while you keep typing. Ctrl+S saves a local page, or sends a Switchyard note at once.")
+                         (control app 'paragraph :note-hint :text "Choose a page on the left, or press NEW NOTE. SilverBullet pages are listed under their folders and Switchyard notes in their own section: click a section or a folder to fold it. Notes are edited with the same editor as Code. Switchyard notes are sent in the background: ten seconds after you stop typing, and at least every ten minutes while you keep typing. Ctrl+S saves a local page, or sends a Switchyard note at once.")
                          view))))
     (control app 'proportional-split :notes :fraction 3/10 :children (list pages editor))))
 
@@ -816,7 +948,7 @@
         (error "Invalid journal header in ~A" path))
       (let* ((base (unless (zerop (length revision)) revision))
              (page (make-page :kind :switchyard :title title :revision base :id (and base id)))
-             (buffer (ed:make-editor-buffer :name title :text text))
+             (buffer (ed:make-editor-buffer :name title :text text :syntax :markdown))
              (entry (make-instance 'note-entry :page page :revision base :journal path)))
         ;; An interrupted create has no server ID. Require explicit sync to
         ;; avoid automatically creating a second copy on an uncertain result.
