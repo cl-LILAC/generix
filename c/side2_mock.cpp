@@ -2,10 +2,13 @@
 //
 // It listens on a caller-supplied Unix socket and speaks the real binary wire
 // format through side2's own shared/protocol.cpp. Tests drive it through the
-// gx_mock_* calls below. It answers the read-only requests a passive client
-// may send, plus the four a user action may cause (PromptAnswer,
-// BufferResolveHunk, TerminalPaste, BufferOpen), and counts everything else as
-// unexpected. Buffers, proposals and edits follow side2d's store semantics.
+// gx_mock_* calls below. It answers the read-only requests the companion may
+// send, including observer terminal attach and scrollback reads, plus the ones
+// a user action may cause (PromptAnswer, BufferResolveHunk, TerminalPaste,
+// BufferOpen, TerminalKeyEvent, TerminalInputBytes, TerminalResize), and
+// counts everything else as unexpected. Buffers, proposals and edits follow
+// side2d's store semantics; terminals are a small VT screen with scrollback
+// that echoes input like a shell at its prompt.
 #include "shared/protocol.hpp"
 
 #include <algorithm>
@@ -14,8 +17,10 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <poll.h>
 #include <pthread.h>
+#include <set>
 #include <signal.h>
 #include <sstream>
 #include <string>
@@ -31,10 +36,254 @@
 namespace {
 using namespace side2;
 
+// --- Terminals ---------------------------------------------------------------
+// A small screen model: enough VT to produce the frames side2d would. It
+// understands printable UTF-8, CR, LF, BS, TAB, SGR colours and attributes,
+// cursor addressing (CSI H, A-D), erase (CSI K, CSI 2 J), the cursor shape
+// (CSI n SP q) and its visibility (CSI ? 25 h/l). Lines that scroll off the top
+// become scrollback.
+struct MockTerm {
+  uint64_t sid{};
+  uint16_t cols{}, rows{};
+  std::vector<std::vector<Cell>> screen, history;
+  uint16_t cx{}, cy{};
+  bool visible{true};
+  uint8_t style{1}; // Ghostty: 0 bar, 1 block, 2 underline
+  Cell pen;
+  Cursor sent{};
+  uint64_t generation{1};
+  std::set<uint16_t> touched;
+  bool full{};
+  uint64_t script{};
+
+  void size(uint16_t c, uint16_t r) {
+    cols = c;
+    rows = r;
+    screen.resize(r);
+    for (auto &row : screen)
+      row.resize(c);
+    cx = std::min<uint16_t>(cx, c - 1);
+    cy = std::min<uint16_t>(cy, r - 1);
+    full = true;
+  }
+  void line_feed() {
+    if (cy + 1 < rows) {
+      cy++;
+      return;
+    }
+    history.push_back(std::move(screen.front()));
+    screen.erase(screen.begin());
+    screen.emplace_back(cols);
+    for (uint16_t y = 0; y < rows; y++)
+      touched.insert(y);
+  }
+  void put(uint32_t cp) {
+    bool wide = (cp >= 0x1100 && cp <= 0x115F) || (cp >= 0x2E80 && cp <= 0xA4CF) ||
+                (cp >= 0xAC00 && cp <= 0xD7A3) || (cp >= 0xFF00 && cp <= 0xFF60) ||
+                (cp >= 0x1F300 && cp <= 0x1FAFF);
+    if (cp >= 0x300 && cp <= 0x36F) { // a combining mark joins the cell before
+      if (cx > 0)
+        screen[cy][cx - 1].grapheme.push_back(cp);
+      touched.insert(cy);
+      return;
+    }
+    if (cx + (wide ? 2 : 1) > cols) {
+      cx = 0;
+      line_feed();
+    }
+    Cell cell = pen;
+    cell.grapheme = {cp};
+    cell.wide = wide ? 1 : 0;
+    screen[cy][cx++] = cell;
+    if (wide) {
+      Cell spacer = pen;
+      spacer.wide = 2;
+      screen[cy][cx++] = spacer;
+    }
+    touched.insert(cy);
+  }
+  void sgr(const std::vector<int> &ps) {
+    for (size_t i = 0; i < ps.size(); i++) {
+      int n = ps[i];
+      auto extended = [&](Color &out) {
+        if (i + 2 < ps.size() && ps[i + 1] == 5) {
+          out = {ColorTag::Palette, uint8_t(ps[i + 2])};
+          i += 2;
+        } else if (i + 4 < ps.size() && ps[i + 1] == 2) {
+          out = {ColorTag::RGB, 0, uint8_t(ps[i + 2]), uint8_t(ps[i + 3]),
+                 uint8_t(ps[i + 4])};
+          i += 4;
+        }
+      };
+      if (n == 0)
+        pen = Cell{};
+      else if (n == 1)
+        pen.attrs |= Bold;
+      else if (n == 2)
+        pen.attrs |= Faint;
+      else if (n == 3)
+        pen.attrs |= Italic;
+      else if (n == 4)
+        pen.underline = 1;
+      else if (n == 21)
+        pen.underline = 2;
+      else if (n == 7)
+        pen.attrs |= Inverse;
+      else if (n == 9)
+        pen.attrs |= Strike;
+      else if (n == 22)
+        pen.attrs &= ~(Bold | Faint);
+      else if (n == 23)
+        pen.attrs &= ~Italic;
+      else if (n == 24)
+        pen.underline = 0;
+      else if (n == 27)
+        pen.attrs &= ~Inverse;
+      else if (n == 29)
+        pen.attrs &= ~Strike;
+      else if (n >= 30 && n <= 37)
+        pen.fg = {ColorTag::Palette, uint8_t(n - 30)};
+      else if (n == 38)
+        extended(pen.fg);
+      else if (n == 39)
+        pen.fg = {};
+      else if (n >= 40 && n <= 47)
+        pen.bg = {ColorTag::Palette, uint8_t(n - 40)};
+      else if (n == 48)
+        extended(pen.bg);
+      else if (n == 49)
+        pen.bg = {};
+      else if (n >= 90 && n <= 97)
+        pen.fg = {ColorTag::Palette, uint8_t(n - 90 + 8)};
+      else if (n >= 100 && n <= 107)
+        pen.bg = {ColorTag::Palette, uint8_t(n - 100 + 8)};
+    }
+  }
+  void csi(const std::string &body, char final) {
+    bool priv = !body.empty() && body[0] == '?';
+    bool spaced = !body.empty() && body.back() == ' ';
+    std::vector<int> ps;
+    std::istringstream in(body.substr(priv ? 1 : 0));
+    for (std::string part; std::getline(in, part, ';');)
+      ps.push_back(atoi(part.c_str()));
+    auto arg = [&](size_t i, int fallback) {
+      return i < ps.size() && ps[i] > 0 ? ps[i] : fallback;
+    };
+    switch (final) {
+    case 'm':
+      if (ps.empty())
+        ps.push_back(0);
+      sgr(ps);
+      break;
+    case 'H':
+      cy = uint16_t(std::clamp(arg(0, 1), 1, int(rows)) - 1);
+      cx = uint16_t(std::clamp(arg(1, 1), 1, int(cols)) - 1);
+      break;
+    case 'A':
+      cy = uint16_t(std::max(0, cy - arg(0, 1)));
+      break;
+    case 'B':
+      cy = uint16_t(std::min(rows - 1, cy + arg(0, 1)));
+      break;
+    case 'C':
+      cx = uint16_t(std::min(cols - 1, cx + arg(0, 1)));
+      break;
+    case 'D':
+      cx = uint16_t(std::max(0, cx - arg(0, 1)));
+      break;
+    case 'K':
+      for (uint16_t x = cx; x < cols; x++)
+        screen[cy][x] = Cell{};
+      touched.insert(cy);
+      break;
+    case 'J':
+      for (uint16_t y = 0; y < rows; y++) {
+        screen[y].assign(cols, Cell{});
+        touched.insert(y);
+      }
+      break;
+    case 'q':
+      if (spaced) {
+        int n = arg(0, 1);
+        style = n >= 5 ? 0 : n >= 3 ? 2 : 1;
+      }
+      break;
+    case 'h':
+    case 'l':
+      if (priv && arg(0, 0) == 25)
+        visible = final == 'h';
+      break;
+    default:
+      break;
+    }
+  }
+  void write(const std::string &s) {
+    for (size_t i = 0; i < s.size();) {
+      unsigned char b = static_cast<unsigned char>(s[i]);
+      if (b == 0x1b && i + 1 < s.size() && s[i + 1] == '[') {
+        size_t e = i + 2;
+        while (e < s.size() && (s[e] < 0x40 || s[e] > 0x7e))
+          e++;
+        if (e < s.size())
+          csi(s.substr(i + 2, e - i - 2), s[e]);
+        i = e + 1;
+      } else if (b == '\n') {
+        line_feed();
+        i++;
+      } else if (b == '\r') {
+        cx = 0;
+        i++;
+      } else if (b == '\b') {
+        if (cx > 0)
+          cx--;
+        i++;
+      } else if (b == '\t') {
+        cx = uint16_t(std::min(cols - 1, (cx / 8 + 1) * 8));
+        i++;
+      } else if (b < 0x20 || b == 0x7f) {
+        i++;
+      } else {
+        int extra = b < 0x80 ? 0 : b < 0xE0 ? 1 : b < 0xF0 ? 2 : 3;
+        uint32_t cp = extra == 0 ? b : b & (0x3F >> extra);
+        for (int k = 1; k <= extra && i + k < s.size(); k++)
+          cp = cp << 6 | (static_cast<unsigned char>(s[i + k]) & 0x3F);
+        put(cp);
+        i += size_t(extra) + 1;
+      }
+    }
+  }
+  Cursor cursor() const { return {cx, cy, visible, style}; }
+  TerminalFrame snapshot() const {
+    TerminalFrame f{SessionId{sid}, Generation{generation}, true, cols, rows, 0,
+                    cursor(), {}};
+    for (uint16_t y = 0; y < rows; y++)
+      f.changed.push_back({y, screen[y]});
+    return f;
+  }
+  // What changed since the last frame, the way side2d's capture reports it.
+  std::optional<TerminalFrame> capture() {
+    if (!full && touched.empty() && cursor().fields() == sent.fields())
+      return std::nullopt;
+    generation++;
+    TerminalFrame f = full ? snapshot()
+                           : TerminalFrame{SessionId{sid}, Generation{generation},
+                                           false, cols, rows, 0, cursor(), {}};
+    if (!full)
+      for (auto y : touched)
+        f.changed.push_back({y, screen[y]});
+    f.generation = Generation{generation};
+    touched.clear();
+    full = false;
+    sent = cursor();
+    return f;
+  }
+};
+
 struct Peer {
   int fd{-1};
   bool ready{};
   Bytes incoming;
+  std::set<uint64_t> attached; // terminals whose frames this client gets
 };
 
 struct Mock {
@@ -57,8 +306,9 @@ struct Mock {
   std::map<uint64_t, std::vector<Diagnostic>> diagnostics;
   std::map<uint64_t, std::vector<Annotation>> notes;
   uint64_t next_proposal{};
-  uint64_t counters[32]{};
-  std::string last_client_name, last_answer_key, last_paste;
+  std::map<uint64_t, MockTerm> terms;
+  uint64_t counters[48]{};
+  std::string last_client_name, last_answer_key, last_paste, key_log, input_log;
 };
 enum Counter {
   Hellos = 0,
@@ -84,6 +334,20 @@ enum Counter {
   Pastes = 20,
   LastPasteSession = 21,
   BufferOpens = 22,
+  Attaches = 23,
+  Detaches = 24,
+  LastAttachSession = 25,
+  Resizes = 26,
+  LastResizeCols = 27,
+  LastResizeRows = 28,
+  Keys = 29,
+  LastKey = 30,
+  LastKeyMods = 31,
+  Inputs = 32,
+  HistoryReads = 33,
+  LastHistoryStart = 34,
+  FramesSent = 35,
+  LastResizeCell = 36, // cell width << 16 | cell height, in pixels
 };
 
 SplitNode terminal_leaf(uint64_t sid, const char *harness) {
@@ -152,6 +416,13 @@ void seed(Mock &m) {
   m.agents[2] = {SessionId{2}, AgentState::Idle, "screen", "", "codex",
                  "ext-codex-2", ++m.seq};
   m.agents[3] = {SessionId{3}, AgentState::Unknown, "", "", "", "", ++m.seq};
+  for (auto &summary : m.terminals) {
+    auto &t = m.terms[summary.session_id.value];
+    t.sid = summary.session_id.value;
+    t.size(summary.cols, summary.rows);
+    t.write("\x1b[32mdev@generix\x1b[0m:\x1b[34m~/generix\x1b[0m$ ");
+    summary.generation = t.capture()->generation;
+  }
 }
 
 void send_all(int fd, const Bytes &b) {
@@ -170,6 +441,74 @@ void broadcast(Mock &m, const Message &msg) {
   for (auto &p : m.peers)
     if (p.ready)
       send_all(p.fd, bytes);
+}
+
+MockTerm *find_term(Mock &m, uint64_t sid) {
+  auto it = m.terms.find(sid);
+  return it == m.terms.end() ? nullptr : &it->second;
+}
+bool term_alive(Mock &m, uint64_t sid) {
+  for (auto &t : m.terminals)
+    if (t.session_id.value == sid)
+      return t.alive;
+  return false;
+}
+// Send whatever changed on T's screen to the clients attached to it.
+void emit_frame(Mock &m, MockTerm &t) {
+  auto frame = t.capture();
+  if (!frame)
+    return;
+  for (auto &summary : m.terminals)
+    if (summary.session_id.value == t.sid) {
+      summary.generation = frame->generation;
+      summary.cols = t.cols;
+      summary.rows = t.rows;
+    }
+  auto bytes = encode({{}, *frame});
+  for (auto &p : m.peers)
+    if (p.ready && p.attached.count(t.sid)) {
+      send_all(p.fd, bytes);
+      m.counters[FramesSent]++;
+    }
+}
+// The echo of a shell sitting at its prompt.
+void echo_bytes(MockTerm &t, const std::string &bytes) {
+  for (char ch : bytes)
+    if (ch == '\r')
+      t.write("\r\n$ ");
+    else if (ch == 0x7f)
+      t.write("\b \b");
+    else
+      t.write(std::string(1, ch));
+}
+void echo_key(MockTerm &t, const TerminalKeyEvent &k) {
+  if (k.action == 0)
+    return;
+  if (k.mods & 2) { // ctrl: caret notation, as a tty echoes it
+    if (!k.utf8.empty())
+      t.write(std::string("^") + char(toupper(k.utf8[0])));
+    return;
+  }
+  switch (k.key) {
+  case 58: // GHOSTTY_KEY_ENTER
+    t.write("\r\n$ ");
+    break;
+  case 53: // GHOSTTY_KEY_BACKSPACE
+    t.write("\b \b");
+    break;
+  case 64: // GHOSTTY_KEY_TAB
+    t.write("\t");
+    break;
+  default:
+    t.write(k.utf8); // empty for the navigation keys
+  }
+}
+void script_step(MockTerm &t) {
+  uint64_t k = t.script++;
+  t.write("\r\x1b[K\x1b[38;5;" + std::to_string(1 + k % 6) + "mtick " +
+          std::to_string(k) + "\x1b[0m " + "|/-\\"[k % 4]);
+  if (k % 16 == 15)
+    t.write("\r\n");
 }
 
 BufferSummary *find_buffer(Mock &m, uint64_t id) {
@@ -402,9 +741,87 @@ Message respond(Mock &m, Peer &peer, const Message &msg) {
       if (term.session_id == t->session_id) {
         m.counters[LastPasteSession] = t->session_id.value;
         m.last_paste = t->utf8;
+        if (auto *screen = find_term(m, t->session_id.value)) {
+          screen->write(t->utf8);
+          emit_frame(m, *screen);
+        }
         return Ack{};
       }
     return ErrorResponse{ErrorCode::Missing, "unknown terminal"};
+  }
+  if (auto *a = std::get_if<TerminalAttach>(&msg)) {
+    m.counters[Attaches]++;
+    m.counters[LastAttachSession] = a->session_id.value;
+    auto *t = find_term(m, a->session_id.value);
+    if (!t)
+      return ErrorResponse{ErrorCode::Missing, "unknown terminal"};
+    peer.attached.insert(t->sid);
+    return t->snapshot();
+  }
+  if (auto *d = std::get_if<TerminalDetach>(&msg)) {
+    m.counters[Detaches]++;
+    peer.attached.erase(d->session_id.value);
+    return Ack{};
+  }
+  if (auto *k = std::get_if<TerminalKeyEvent>(&msg)) {
+    m.counters[Keys]++;
+    m.counters[LastKey] = k->key;
+    m.counters[LastKeyMods] = k->mods;
+    auto *t = find_term(m, k->session_id.value);
+    if (!t)
+      return ErrorResponse{ErrorCode::Missing, "unknown terminal"};
+    if (k->key > 175 || k->action > 2 || k->utf8.size() > 4096)
+      return ErrorResponse{ErrorCode::Invalid, "invalid key event"};
+    if (!term_alive(m, t->sid))
+      return ErrorResponse{ErrorCode::Invalid, "terminal closed"};
+    m.key_log += std::to_string(k->key) + ":" + std::to_string(k->mods) + ":" +
+                 k->utf8 + ";";
+    echo_key(*t, *k);
+    emit_frame(m, *t);
+    return Ack{};
+  }
+  if (auto *in = std::get_if<TerminalInputBytes>(&msg)) {
+    m.counters[Inputs]++;
+    auto *t = find_term(m, in->session_id.value);
+    if (!t)
+      return ErrorResponse{ErrorCode::Missing, "unknown terminal"};
+    if (!term_alive(m, t->sid))
+      return ErrorResponse{ErrorCode::Invalid, "terminal closed"};
+    m.input_log += in->bytes;
+    echo_bytes(*t, in->bytes);
+    emit_frame(m, *t);
+    return Ack{};
+  }
+  if (auto *r = std::get_if<TerminalResize>(&msg)) {
+    m.counters[Resizes]++;
+    m.counters[LastResizeCols] = r->cols;
+    m.counters[LastResizeRows] = r->rows;
+    m.counters[LastResizeCell] = uint64_t(r->cell_w_px) << 16 | r->cell_h_px;
+    auto *t = find_term(m, r->session_id.value);
+    if (!t)
+      return ErrorResponse{ErrorCode::Missing, "unknown terminal"};
+    if (!r->cols || !r->rows || !term_alive(m, t->sid))
+      return ErrorResponse{ErrorCode::Invalid, "terminal closed"};
+    if (r->cols != t->cols || r->rows != t->rows) {
+      t->size(r->cols, r->rows);
+      emit_frame(m, *t); // every attached client follows the new size
+    }
+    return Ack{};
+  }
+  if (auto *r = std::get_if<TerminalScrollbackRead>(&msg)) {
+    m.counters[HistoryReads]++;
+    m.counters[LastHistoryStart] = r->start_row;
+    auto *t = find_term(m, r->session_id.value);
+    if (!t)
+      return ErrorResponse{ErrorCode::Missing, "unknown terminal"};
+    // side2d's own bounds: at most 32768 cells a reply.
+    size_t n = t->history.size();
+    size_t end = std::min(n, size_t(r->start_row) +
+                                 std::min(r->max_rows, 32768u / t->cols));
+    ScrollbackRows out{r->session_id, n, {}};
+    for (size_t y = r->start_row; y < end; ++y)
+      out.rows.push_back({uint32_t(y), t->history[y]});
+    return out;
   }
   m.counters[Unexpected]++;
   m.counters[LastUnexpectedOpcode] = msg.index();
@@ -459,7 +876,7 @@ void *thread_main(void *arg) {
     if (fds[1].revents & POLLIN) {
       int fd = accept4(m.listener, nullptr, nullptr, SOCK_CLOEXEC);
       if (fd >= 0) {
-        m.peers.push_back({fd, false, {}});
+        m.peers.push_back({fd, false, {}, {}});
         m.counters[Clients]++;
       }
     }
@@ -566,7 +983,7 @@ GX_API int gx_mock_drop_clients(void *handle) {
 GX_API uint64_t gx_mock_counter(void *handle, int which) {
   auto *m = static_cast<Mock *>(handle);
   std::lock_guard lock(m->mu);
-  return which >= 0 && which < 32 ? m->counters[which] : 0;
+  return which >= 0 && which < 48 ? m->counters[which] : 0;
 }
 
 GX_API int gx_mock_live_clients(void *handle) {
@@ -820,4 +1237,91 @@ GX_API int gx_mock_last_paste(void *handle, char *out, uint32_t cap) {
   auto *m = static_cast<Mock *>(handle);
   std::lock_guard lock(m->mu);
   return copy_out(m->last_paste, out, cap);
+}
+
+// --- Terminals ---------------------------------------------------------------
+
+// A program in the terminal prints UTF8 (text and the escapes listed above).
+// Attached clients get one frame with the rows that changed. Returns the
+// terminal's generation.
+GX_API int gx_mock_term_write(void *handle, uint64_t sid, const char *utf8) {
+  return guarded([&] {
+    auto *m = static_cast<Mock *>(handle);
+    std::lock_guard lock(m->mu);
+    auto *t = find_term(*m, sid);
+    if (!t || !utf8)
+      return -1;
+    t->write(utf8);
+    emit_frame(*m, *t);
+    return int(t->generation);
+  });
+}
+
+// COUNT steps of a deterministic program: each rewrites the cursor line in a
+// new colour and sends one frame; every sixteenth also starts a new line.
+GX_API int gx_mock_term_script(void *handle, uint64_t sid, int count) {
+  return guarded([&] {
+    auto *m = static_cast<Mock *>(handle);
+    std::lock_guard lock(m->mu);
+    auto *t = find_term(*m, sid);
+    if (!t)
+      return -1;
+    for (int i = 0; i < count; i++) {
+      script_step(*t);
+      emit_frame(*m, *t);
+    }
+    return int(t->generation);
+  });
+}
+
+// Another side2 client resizes the terminal: attached clients get a full frame.
+GX_API int gx_mock_term_reset(void *handle, uint64_t sid, uint32_t cols,
+                              uint32_t rows) {
+  return guarded([&] {
+    auto *m = static_cast<Mock *>(handle);
+    std::lock_guard lock(m->mu);
+    auto *t = find_term(*m, sid);
+    if (!t || cols < 2 || rows < 1 || cols > 1024 || rows > 512)
+      return -1;
+    t->size(uint16_t(cols), uint16_t(rows));
+    emit_frame(*m, *t);
+    return int(t->generation);
+  });
+}
+
+// Lines of scrollback the terminal holds.
+GX_API int gx_mock_term_history(void *handle, uint64_t sid) {
+  auto *m = static_cast<Mock *>(handle);
+  std::lock_guard lock(m->mu);
+  auto *t = find_term(*m, sid);
+  return t ? int(t->history.size()) : -1;
+}
+
+// How many clients are attached to the terminal.
+GX_API int gx_mock_term_attached(void *handle, uint64_t sid) {
+  auto *m = static_cast<Mock *>(handle);
+  std::lock_guard lock(m->mu);
+  int n = 0;
+  for (auto &p : m->peers)
+    n += int(p.attached.count(sid));
+  return n;
+}
+
+// Every key event so far as "key:mods:utf8;" and every TerminalInputBytes
+// payload, concatenated.
+GX_API int gx_mock_key_log(void *handle, char *out, uint32_t cap) {
+  auto *m = static_cast<Mock *>(handle);
+  std::lock_guard lock(m->mu);
+  return copy_out(m->key_log, out, cap);
+}
+GX_API int gx_mock_input_log(void *handle, char *out, uint32_t cap) {
+  auto *m = static_cast<Mock *>(handle);
+  std::lock_guard lock(m->mu);
+  return copy_out(m->input_log, out, cap);
+}
+
+// A wake callback for tests: USER points at a counter, which it increments.
+GX_API void gx_mock_wake_probe(void *user) {
+  if (user)
+    static_cast<std::atomic<uint64_t> *>(user)->fetch_add(1);
 }

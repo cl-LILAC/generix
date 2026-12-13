@@ -1,20 +1,23 @@
 (in-package #:generix.side2)
 
-;;; Passive side2d companion client.
+;;; side2d companion client.
 ;;;
 ;;; build/libgenerix_side2.so owns the socket on a plain pthread and publishes
 ;;; decoded control-plane events into an off-heap ring. Nothing here runs off
 ;;; the compositor thread: SIDE2-POLL reads one process-wide pending counter
 ;;; (no foreign call, no allocation while it is zero) and drains events into
-;;; interned CLOS objects.
+;;; interned CLOS objects. The screens of attached terminals never reach the
+;;; Lisp heap: the shim keeps their cells and paints them (section 5b).
 ;;;
-;;; The companion never attaches or resizes a terminal and never publishes
-;;; EditorContext. Four requests change daemon state, each sent once for one
-;;; user action: PromptAnswer, BufferResolveHunk, TerminalPaste and BufferOpen.
+;;; The companion attaches to a terminal only as an observer, which never
+;;; resizes it, and never publishes EditorContext. The requests that change
+;;; daemon state are each sent once for one user action: PromptAnswer,
+;;; BufferResolveHunk, TerminalPaste, BufferOpen, a key or text typed into an
+;;; attached terminal, and TerminalResize from SIDE2-CLAIM-TERMINAL-SIZE.
 ;;; Everything else it sends is a read.
 
-;; The reviewer's additions are exported here so lisp/package.lisp, which other
-;; work owns, stays as it is.
+;; The reviewer's and the terminal's additions are exported here so
+;; lisp/package.lisp, which other work owns, stays as it is.
 (export '(side2-reviewer-available-p
           ;; UTF-8 geometry
           utf8-boundary-p utf8-floor utf8-char-count utf8-column-byte utf8-line-starts
@@ -40,15 +43,25 @@
           side2-annotation side2-annotation-buffer side2-annotation-line side2-annotation-text
           ;; Talking to an agent
           side2-send-to-agent
+          ;; Terminals
+          side2-terminals-available-p side2-terminal-serial side2-set-wake-callback
+          side2-terminal-attached-p side2-attach-terminal side2-detach-terminal
+          side2-send-terminal-key side2-send-terminal-text side2-paste-to-terminal
+          side2-claim-terminal-size side2-scroll-terminal
+          side2-terminal-info side2-terminal-row-text side2-terminal-cell side2-terminal-error
+          side2-terminal-geometry side2-terminal-frames side2-paint-terminal
+          ghostty-key ghostty-mods keysym-text
           ;; Commands
-          accept-hunk reject-hunk send-to-side2-agent open-side2-buffer))
+          accept-hunk reject-hunk send-to-side2-agent open-side2-buffer
+          attach-side2-terminal detach-side2-terminal))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 1. Foreign interface
 ;;; ---------------------------------------------------------------------------
 
-(defparameter *shim-abi* 2
-  "The shim ABI this file speaks. ABI 2 added buffers, proposals and paste.")
+(defparameter *shim-abi* 3
+  "The shim ABI this file speaks. ABI 2 added buffers, proposals and paste;
+ABI 3 added terminal grids, their painter and the wake callback.")
 (defconstant +open-minimal+ 1
   "Hydrate with WorkspaceGet + AgentStatusList only (wire probes).")
 
@@ -88,6 +101,47 @@
   (path (sb-alien:c-string :external-format :utf-8)))
 (sb-alien:define-alien-routine ("gx_side2_watch_buffer" %watch-buffer) sb-alien:int
   (handle sb-sys:system-area-pointer) (buffer-id (sb-alien:unsigned 64)) (on sb-alien:int))
+(sb-alien:define-alien-routine ("gx_side2_term_serial_ptr" %term-serial-ptr)
+    sb-sys:system-area-pointer)
+(sb-alien:define-alien-routine ("generix_side2_set_wake_callback" %set-wake-callback)
+    sb-alien:void
+  (handle sb-sys:system-area-pointer) (callback sb-sys:system-area-pointer)
+  (user sb-sys:system-area-pointer))
+(sb-alien:define-alien-routine ("gx_side2_terminal_attach" %terminal-attach) sb-alien:int
+  (handle sb-sys:system-area-pointer) (session-id (sb-alien:unsigned 64)) (on sb-alien:int))
+(sb-alien:define-alien-routine ("gx_side2_terminal_key" %terminal-key) sb-alien:int
+  (handle sb-sys:system-area-pointer) (session-id (sb-alien:unsigned 64))
+  (key sb-alien:unsigned-int) (action sb-alien:unsigned-int) (mods sb-alien:unsigned-int)
+  (utf8 (sb-alien:c-string :external-format :utf-8)))
+(sb-alien:define-alien-routine ("gx_side2_terminal_input" %terminal-input) sb-alien:int
+  (handle sb-sys:system-area-pointer) (session-id (sb-alien:unsigned 64))
+  (bytes sb-sys:system-area-pointer) (len sb-alien:unsigned-int))
+(sb-alien:define-alien-routine ("gx_side2_terminal_resize" %terminal-resize) sb-alien:int
+  (handle sb-sys:system-area-pointer) (session-id (sb-alien:unsigned 64))
+  (cols sb-alien:unsigned-int) (rows sb-alien:unsigned-int)
+  (cell-w sb-alien:unsigned-int) (cell-h sb-alien:unsigned-int))
+(sb-alien:define-alien-routine ("gx_side2_term_scroll" %term-scroll) (sb-alien:signed 64)
+  (handle sb-sys:system-area-pointer) (session-id (sb-alien:unsigned 64))
+  (mode sb-alien:int) (amount (sb-alien:signed 64)))
+(sb-alien:define-alien-routine ("gx_side2_term_info" %term-info) sb-alien:int
+  (handle sb-sys:system-area-pointer) (session-id (sb-alien:unsigned 64))
+  (out sb-sys:system-area-pointer))
+(sb-alien:define-alien-routine ("gx_side2_term_error" %term-error) sb-alien:int
+  (handle sb-sys:system-area-pointer) (session-id (sb-alien:unsigned 64))
+  (out sb-sys:system-area-pointer) (cap sb-alien:unsigned-int))
+(sb-alien:define-alien-routine ("gx_side2_term_row_text" %term-row-text) sb-alien:int
+  (handle sb-sys:system-area-pointer) (session-id (sb-alien:unsigned 64))
+  (row sb-alien:unsigned-int) (out sb-sys:system-area-pointer) (cap sb-alien:unsigned-int))
+(sb-alien:define-alien-routine ("gx_side2_term_cell" %term-cell) sb-alien:int
+  (handle sb-sys:system-area-pointer) (session-id (sb-alien:unsigned 64))
+  (row sb-alien:unsigned-int) (column sb-alien:unsigned-int)
+  (out sb-sys:system-area-pointer))
+;; The canvas, view and rectangle are passed as addresses: a fixnum argument
+;; allocates nothing, where a fresh pointer object would on every frame.
+(sb-alien:define-alien-routine ("generix_side2_paint_terminal" %paint-terminal) sb-alien:int
+  (handle sb-sys:system-area-pointer) (session-id (sb-alien:unsigned 64))
+  (bgra (sb-alien:unsigned 64)) (canvas-w sb-alien:int) (canvas-h sb-alien:int)
+  (view (sb-alien:unsigned 64)) (full sb-alien:int) (out-rect (sb-alien:unsigned 64)))
 (sb-alien:define-alien-routine ("gx_side2_counter" %counter) (sb-alien:unsigned 64)
   (handle sb-sys:system-area-pointer) (which sb-alien:int))
 (sb-alien:define-alien-routine ("gx_side2_fixture" %fixture) sb-alien:int
@@ -96,9 +150,11 @@
   (frame sb-sys:system-area-pointer) (len sb-alien:unsigned-int)
   (out sb-sys:system-area-pointer) (cap sb-alien:unsigned-int))
 
-(declaim (type (or null sb-sys:system-area-pointer) *pending-sap*))
+(declaim (type (or null sb-sys:system-area-pointer) *pending-sap* *term-serial-sap*))
 (defvar *pending-sap* nil
   "Address of the shim's atomic count of unread events, or NIL without the shim.")
+(defvar *term-serial-sap* nil
+  "Address of the shim's terminal change counter, or NIL without a terminal-capable shim.")
 (defvar *library-loaded* nil)
 (defvar *library-problem* "side2 client library not loaded"
   "Why the shim is unavailable, for display.")
@@ -244,7 +300,9 @@ belongs to the editor the user is actually typing in."
    (alive :initform t :accessor side2-terminal-alive-p)
    (exit-status :initform -1 :accessor side2-terminal-exit-status)
    (attention :initform nil :accessor side2-terminal-attention-p)
-   (unread :initform nil :accessor side2-terminal-unread-p)))
+   (unread :initform nil :accessor side2-terminal-unread-p)
+   ;; True while the shim keeps this terminal's screen (section 5b).
+   (attached :initform nil :accessor side2-terminal-attached-p)))
 
 (defclass side2-buffer (side2-object)
   ((path :initform "" :accessor side2-buffer-path)
@@ -1250,9 +1308,12 @@ PROBE limits hydration to WorkspaceGet + AgentStatusList."
   "Close ENDPOINT's connection and forget it. Its objects stay inspectable."
   (let ((handle (shiftf (endpoint-handle endpoint) nil)))
     (when handle (%close handle)))
-  ;; The watches went with the connection.
+  ;; The watches and the terminal grids went with the connection.
   (let ((daemon (endpoint-daemon endpoint)))
-    (when daemon (mapc #'side2-unwatch-buffer (side2-daemon-buffers daemon))))
+    (when daemon
+      (mapc #'side2-unwatch-buffer (side2-daemon-buffers daemon))
+      (dolist (terminal (side2-daemon-terminals daemon))
+        (setf (side2-terminal-attached-p terminal) nil))))
   (%fail-continuations endpoint "closed")
   (setf (endpoint-state endpoint) :closed (endpoint-synced-p endpoint) nil
         *endpoints* (remove endpoint *endpoints*))
@@ -1267,8 +1328,10 @@ and connection attempts."
   (let ((handle (endpoint-handle endpoint)))
     (if handle
         (list :dropped-events (%counter handle 0) :ignored-frames (%counter handle 1)
-              :unknown-frames (%counter handle 2) :connect-attempts (%counter handle 3))
-        (list :dropped-events 0 :ignored-frames 0 :unknown-frames 0 :connect-attempts 0))))
+              :unknown-frames (%counter handle 2) :connect-attempts (%counter handle 3)
+              :wakes (%counter handle 4))
+        (list :dropped-events 0 :ignored-frames 0 :unknown-frames 0 :connect-attempts 0
+              :wakes 0))))
 
 (defvar *idempotency-counter* 0)
 
@@ -1432,6 +1495,289 @@ given, receives the SIDE2-BUFFER, or NIL and the reason."
                             (funcall continuation nil
                                      (or (getf event :message) "side2d did not answer")))))
                     (lambda (handle request) (%open-buffer handle request path)))))))
+
+;;; ---------------------------------------------------------------------------
+;;; 5b. Terminals
+;;; ---------------------------------------------------------------------------
+;;;
+;;; An attached terminal's cells stay in the shim. Lisp holds the SIDE2-TERMINAL
+;;; object, asks the shim to paint, and sends the user's keys. Attaching is
+;;; read-only and never resizes: side2's own windows decide a terminal's size
+;;; unless the user claims it with SIDE2-CLAIM-TERMINAL-SIZE.
+
+(defun side2-terminals-available-p ()
+  "True when the loaded shim has the terminal grid. An image that loaded an
+older shim keeps it until Generix restarts."
+  (and *library-loaded*
+       (or *term-serial-sap*
+           (and (sb-sys:find-foreign-symbol-address "generix_side2_paint_terminal")
+                (setf *term-serial-sap* (%term-serial-ptr))))
+       t))
+
+(declaim (inline side2-terminal-serial))
+(defun side2-terminal-serial ()
+  "A counter that moves whenever any attached terminal has something new to
+paint or report. One memory read: no foreign call and no allocation."
+  (let ((sap *term-serial-sap*))
+    (if sap (sb-sys:sap-ref-32 sap 0) 0)))
+
+(defun side2-set-wake-callback (function-address user-address &optional endpoint)
+  "Have the shim call the C function at FUNCTION-ADDRESS with USER-ADDRESS
+each time an I/O thread has queued events or terminal frames, for ENDPOINT or
+by default for every endpoint. It runs on that thread, so it must be
+async-safe C such as the HAL's wake function, never a Lisp callback. A zero
+FUNCTION-ADDRESS clears it. Returns true when the shim took it."
+  (when (side2-terminals-available-p)
+    (let ((handle (and endpoint (endpoint-handle endpoint))))
+      (unless (and endpoint (null handle))
+        (%set-wake-callback (or handle (sb-sys:int-sap 0)) (sb-sys:int-sap function-address)
+                            (sb-sys:int-sap user-address))
+        t))))
+
+(defun %terminal-handle (terminal)
+  "The shim handle for an attached TERMINAL, connected or not."
+  (and (side2-terminal-attached-p terminal)
+       (let ((endpoint (side2-daemon-endpoint (side2-object-daemon terminal))))
+         (and endpoint (endpoint-handle endpoint)))))
+
+(defun side2-attach-terminal (terminal)
+  "Start receiving TERMINAL's screen as an observer. Read-only: the terminal
+keeps its size and nothing is typed. The shim attaches again after every
+reconnect. Returns true when attached, else NIL and the reason."
+  (let* ((endpoint (side2-daemon-endpoint (side2-object-daemon terminal)))
+         (handle (and endpoint (endpoint-handle endpoint))))
+    (cond ((not (side2-terminals-available-p))
+           (values nil "restart Generix to load the rebuilt side2 client library"))
+          ((null handle) (values nil "side2d is not connected"))
+          ((side2-terminal-attached-p terminal) t)
+          ((zerop (%terminal-attach handle (side2-object-id terminal) 1))
+           (setf (side2-terminal-attached-p terminal) t)
+           (%touch)
+           t)
+          (t (values nil "the terminal could not be attached")))))
+
+(defun side2-detach-terminal (terminal)
+  "Stop receiving TERMINAL's screen and free its grid."
+  (let ((handle (%terminal-handle terminal)))
+    (when (side2-terminal-attached-p terminal)
+      (setf (side2-terminal-attached-p terminal) nil)
+      (when handle (%terminal-attach handle (side2-object-id terminal) 0))
+      (%touch)
+      t)))
+
+(defun %terminal-result (rc)
+  (case rc
+    (0 t)
+    (-2 (values nil "side2d is not connected"))
+    (-3 (values nil "side2d would refuse that input"))
+    (t (values nil "the terminal is not attached"))))
+
+;;; Keys go to side2d as key events, not bytes: its encoder knows whether the
+;;; program in the terminal asked for application cursor keys or the kitty
+;;; keyboard protocol. The codes are Ghostty's, pinned by the side2 tree.
+(defun ghostty-key (keysym)
+  "The Ghostty key code for an XKB KEYSYM, or 0 when it has none."
+  (cond ((<= #x61 keysym #x7a) (+ 20 (- keysym #x61)))
+        ((<= #x41 keysym #x5a) (+ 20 (- keysym #x41)))
+        ((<= #x30 keysym #x39) (+ 6 (- keysym #x30)))
+        ((<= #xffbe keysym #xffc9) (+ 121 (- keysym #xffbe)))  ; F1 .. F12
+        ((<= #xffb0 keysym #xffb9) (+ 80 (- keysym #xffb0)))   ; keypad digits
+        (t (case keysym
+             (#x20 63) (#xff0d 58) (#xff8d 97) (#xff08 53) ((#xff09 #xfe20) 64) (#xff1b 120)
+             (#xffff 68) (#xff63 72) (#xff50 71) (#xff57 69) (#xff55 74) (#xff56 73)
+             (#xff51 76) (#xff52 78) (#xff53 77) (#xff54 75)
+             (#x60 1) (#x5c 2) (#x5b 3) (#x5d 4) (#x2c 5) (#x3d 16)
+             (#x2d 46) (#x2e 47) (#x27 48) (#x3b 49) (#x2f 50)
+             (t 0)))))
+
+(defun keysym-text (keysym)
+  "The character KEYSYM types, as a string; empty for a key that types none."
+  (cond ((or (<= #x20 keysym #x7e) (<= #xa0 keysym #xff)) (string (code-char keysym)))
+        ((and (<= #x01000100 keysym #x0110ffff)
+              (not (<= #xd800 (- keysym #x01000000) #xdfff)))
+         (string (code-char (- keysym #x01000000))))
+        (t "")))
+
+(defun ghostty-mods (mods)
+  "Generix modifier bits (1 shift, 4 ctrl, 8 alt, #x40 super) as Ghostty's."
+  (logior (if (logbitp 0 mods) 1 0) (if (logbitp 2 mods) 2 0)
+          (if (logbitp 3 mods) 4 0) (if (logbitp 6 mods) 8 0)))
+
+(defun side2-send-terminal-key (terminal keysym mods &key repeat)
+  "Type one key into TERMINAL: printable text, Enter, Backspace, Tab, Escape,
+the arrow and paging keys, function keys, and any of them with Ctrl, Alt or
+Shift. KEYSYM and MODS are what a key event carries. A key held down sends
+REPEAT. Returns true when the key was queued; NIL for a key that sends
+nothing (a bare modifier, say) or with the reason it could not be sent."
+  (let* ((handle (%terminal-handle terminal))
+         (key (ghostty-key keysym))
+         (text (keysym-text keysym)))
+    (cond ((null handle) (values nil "the terminal is not attached"))
+          ((not (side2-terminal-alive-p terminal)) (values nil "that terminal has exited"))
+          ((and (zerop key) (zerop (length text))) nil)
+          (t (%terminal-result
+              (%terminal-key handle (side2-object-id terminal) key (if repeat 2 1)
+                             (ghostty-mods mods) text))))))
+
+(defun side2-send-terminal-text (terminal text)
+  "Send TEXT to TERMINAL's input as raw bytes, exactly as given: nothing is
+added and no key encoding applies. Returns true when it was queued."
+  (let ((handle (%terminal-handle terminal))
+        (octets (sb-ext:string-to-octets text :external-format :utf-8)))
+    (cond ((null handle) (values nil "the terminal is not attached"))
+          ((not (side2-terminal-alive-p terminal)) (values nil "that terminal has exited"))
+          ((zerop (length octets)) (values nil "there is nothing to send"))
+          (t (sb-sys:with-pinned-objects (octets)
+               (%terminal-result
+                (%terminal-input handle (side2-object-id terminal) (sb-sys:vector-sap octets)
+                                 (length octets))))))))
+
+(defun side2-paste-to-terminal (terminal text &optional continuation)
+  "Paste TEXT into TERMINAL the way the side2 window pastes: bracketed when the
+program asked for it, and without pressing Enter."
+  (let ((text (remove (code-char 0) text)))
+    (cond ((zerop (length text)) (values nil "there is nothing to paste"))
+          ((not (side2-terminal-alive-p terminal)) (values nil "that terminal has exited"))
+          (t (%send (side2-object-daemon terminal) continuation
+                    (lambda (handle request)
+                      (%terminal-paste handle request (side2-object-id terminal) text)))))))
+
+(defun side2-claim-terminal-size (terminal columns rows &key (cell-width 0) (cell-height 0))
+  "Resize TERMINAL to COLUMNS by ROWS. Every side2 window showing it follows,
+so this is only for the user's explicit request; attaching never does it.
+Returns true when the request was queued, else NIL and the reason."
+  (let ((handle (%terminal-handle terminal)))
+    (cond ((null handle) (values nil "the terminal is not attached"))
+          ((not (side2-terminal-alive-p terminal)) (values nil "that terminal has exited"))
+          ((not (eq (endpoint-resize-policy (side2-daemon-endpoint (side2-object-daemon terminal)))
+                    :observer))
+           (values nil "this endpoint does not allow resizing"))
+          (t (%terminal-result
+              (%terminal-resize handle (side2-object-id terminal) columns rows
+                                (min 255 cell-width) (min 255 cell-height)))))))
+
+(defun side2-scroll-terminal (terminal how &optional (amount 1))
+  "Move TERMINAL's view through its scrollback. HOW is :LINES or :PAGES
+(positive AMOUNT goes back in time), :TAIL to follow live output again, or
+:TOP for the oldest line. Returns the view's distance from the tail in lines
+as far as the history known so far allows; history the view needs, and a newer
+line count, are read from side2d in the background and the view follows."
+  (let ((handle (%terminal-handle terminal)))
+    (when handle
+      (let ((offset (%term-scroll handle (side2-object-id terminal)
+                                  (ecase how (:lines 0) (:tail 1) (:pages 2) (:top 3))
+                                  amount)))
+        (and (>= offset 0) offset)))))
+
+(defvar *terminal-scratch* nil "Foreign scratch for terminal queries. Compositor thread only.")
+(defconstant +terminal-scratch-size+ 4096)
+(defun %terminal-scratch ()
+  (or *terminal-scratch*
+      (setf *terminal-scratch*
+            (sb-alien:alien-sap (sb-alien:make-alien (sb-alien:unsigned 8)
+                                                     +terminal-scratch-size+)))))
+
+(defparameter *terminal-states* #(nil :attaching :live :missing :stale))
+
+(defun side2-terminal-info (terminal)
+  "The attached TERMINAL's grid as a plist: :STATE (:ATTACHING, :LIVE, :MISSING
+or :STALE after the link dropped), :COLUMNS, :ROWS, the :CURSOR as (column row
+visible style), :GENERATION, :HISTORY lines side2d reported, :OFFSET of the
+view above the tail, whether the history count is :HISTORY-KNOWN and a read
+is :HISTORY-WAITING, and the shim's :FRAMES, :FULL-FRAMES, :ROWS-UPDATED,
+:DIRTY-ROWS, :HISTORY-READS and :INPUT-ERRORS counters. NIL when not attached."
+  (let ((handle (%terminal-handle terminal)) (sap (%terminal-scratch)))
+    (when (and handle (zerop (%term-info handle (side2-object-id terminal) sap)))
+      (flet ((u32 (offset) (sb-sys:sap-ref-32 sap offset))
+             (u64 (offset) (sb-sys:sap-ref-64 sap offset)))
+        (list :state (svref *terminal-states* (min 4 (u32 0)))
+              :columns (u32 4) :rows (u32 8)
+              :cursor (list (u32 12) (u32 16) (plusp (u32 20)) (u32 24))
+              :dirty-rows (u32 32) :history-known (plusp (u32 36))
+              :history-waiting (plusp (u32 40))
+              :generation (u64 48) :history (u64 56) :offset (u64 64)
+              :frames (u64 72) :full-frames (u64 80) :rows-updated (u64 88)
+              :input-errors (u64 96) :history-reads (u64 104))))))
+
+(defun side2-terminal-geometry (terminal)
+  "The attached TERMINAL's grid as five fixnums: columns, rows, a state code
+(0 not attached, 1 attaching, 2 live, 3 missing, 4 stale), the view's offset
+above the tail and the history total. Allocates nothing, so a view may call
+it for every frame."
+  (let ((handle (%terminal-handle terminal)) (sap (%terminal-scratch)))
+    (if (and handle (zerop (%term-info handle (side2-object-id terminal) sap)))
+        (values (sb-sys:sap-ref-32 sap 4) (sb-sys:sap-ref-32 sap 8) (sb-sys:sap-ref-32 sap 0)
+                (ldb (byte 48 0) (sb-sys:sap-ref-64 sap 64))
+                (ldb (byte 48 0) (sb-sys:sap-ref-64 sap 56)))
+        (values 0 0 0 0 0))))
+
+(defun side2-terminal-frames (terminal)
+  "How many frames the shim has applied to the attached TERMINAL's grid, as a
+fixnum and without allocating."
+  (let ((handle (%terminal-handle terminal)) (sap (%terminal-scratch)))
+    (if (and handle (zerop (%term-info handle (side2-object-id terminal) sap)))
+        (ldb (byte 48 0) (sb-sys:sap-ref-64 sap 72))
+        0)))
+
+(defun side2-paint-terminal (terminal pixels width height view full rectangle)
+  "Have the shim paint the attached TERMINAL into a premultiplied BGRA canvas.
+PIXELS, VIEW and RECTANGLE are addresses as integers: the canvas of WIDTH by
+HEIGHT pixels, a filled gx_term_view (see c/side2_shim.cpp) and four int32 that
+receive the painted x, y, width and height. With FULL every row is painted,
+otherwise only the rows that changed since they were last painted. Returns the
+number of rows painted, or -1. Allocates nothing."
+  (let ((handle (%terminal-handle terminal)))
+    (if handle
+        (%paint-terminal handle (side2-object-id terminal) pixels width height view
+                         (if full 1 0) rectangle)
+        -1)))
+
+(defun %scratch-string (length)
+  (let ((octets (make-array length :element-type '(unsigned-byte 8))) (sap (%terminal-scratch)))
+    (dotimes (i length) (setf (aref octets i) (sb-sys:sap-ref-8 sap i)))
+    (utf8-string octets)))
+
+(defun side2-terminal-row-text (terminal row)
+  "The text of view row ROW of the attached TERMINAL, without trailing blanks,
+or NIL when there is no such row."
+  (let ((handle (%terminal-handle terminal)))
+    (when handle
+      (let ((length (%term-row-text handle (side2-object-id terminal) row (%terminal-scratch)
+                                    +terminal-scratch-size+)))
+        (and (>= length 0) (%scratch-string length))))))
+
+(defun side2-terminal-cell (terminal row column)
+  "One view cell of the attached TERMINAL: its code point, foreground and
+background (each (tag . value): :DEFAULT, :PALETTE with an index or :RGB with
+#xRRGGBB) and a list of attributes. NIL when there is no such cell."
+  (let ((handle (%terminal-handle terminal)) (sap (%terminal-scratch)))
+    (when (and handle (zerop (%term-cell handle (side2-object-id terminal) row column sap)))
+      (flet ((color (word)
+               (cons (svref #(:default :palette :rgb) (min 2 (ash word -24)))
+                     (logand word #xffffff))))
+        (let ((flags (sb-sys:sap-ref-32 sap 12)))
+          (values (sb-sys:sap-ref-32 sap 0)
+                  (color (sb-sys:sap-ref-32 sap 4))
+                  (color (sb-sys:sap-ref-32 sap 8))
+                  (append (loop for (bit name) in '((0 :bold) (1 :italic) (2 :inverse)
+                                                    (3 :strike) (4 :faint))
+                                when (logbitp bit flags) collect name)
+                          (let ((underline (ldb (byte 3 5) flags)))
+                            (and (plusp underline)
+                                 (list (svref #(:underline :underline :double-underline
+                                                :curly-underline :dotted-underline
+                                                :dashed-underline :underline :underline)
+                                              underline))))
+                          (and (= 1 (ldb (byte 2 8) flags)) '(:wide)))))))))
+
+(defun side2-terminal-error (terminal)
+  "Why side2d last refused TERMINAL's attach or input; empty when it has not."
+  (let ((handle (%terminal-handle terminal)))
+    (if handle
+        (let ((length (%term-error handle (side2-object-id terminal) (%terminal-scratch)
+                                   +terminal-scratch-size+)))
+          (if (plusp length) (%scratch-string length) ""))
+        "")))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 6. Presentations, inspection and commands
@@ -1639,7 +1985,11 @@ characters become ?; the canvas fonts draw the rest of Unicode."
          (side2-terminal-exit-status object))
   (%line pane "FLAGS:  ~:[~;attention ~]~:[~;unread~]" (side2-terminal-attention-p object)
          (side2-terminal-unread-p object))
-  (%line pane "ATTACH: not attached (companion observes; it never resizes a PTY)")
+  (let ((info (side2-terminal-info object)))
+    (if info
+        (%line pane "ATTACH: observing, ~(~A~)   view ~D line~:P above the tail of ~D"
+               (getf info :state) (getf info :offset) (getf info :history))
+        (%line pane "ATTACH: not attached (attaching observes; it never resizes the terminal)")))
   (pane-divider pane)
   (%link pane (side2-terminal-agent object))
   (%link pane (side2-terminal-pane object)))
@@ -1780,3 +2130,11 @@ characters become ?; the canvas fonts draw the rest of Unicode."
 (define-command open-side2-buffer ((endpoint side2-endpoint) (path presentation-object)) ()
   "Ask side2d to open the file at PATH as a buffer."
   (side2-open-buffer endpoint path))
+
+(define-command attach-side2-terminal ((terminal side2-terminal)) ()
+  "Watch a side2d terminal's screen as an observer. It keeps its size."
+  (side2-attach-terminal terminal))
+
+(define-command detach-side2-terminal ((terminal side2-terminal)) ()
+  "Stop watching a side2d terminal's screen."
+  (side2-detach-terminal terminal))
