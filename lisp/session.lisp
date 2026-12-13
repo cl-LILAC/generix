@@ -642,6 +642,8 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
       (engine-set-activity eng activity)
       (when (fboundp 'generix.workbench:sync-super-workbench-activity)
         (generix.workbench:sync-super-workbench-activity activity))
+      (when (fboundp 'generix.side2:side2-on-activity-switched)
+        (generix.side2:side2-on-activity-switched activity))
       (%sync-focus-to-backend *active-session*)
       (%mark-all-native-dirty *active-session*)
       activity)))
