@@ -1060,8 +1060,13 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
   (let ((*suppress-config-autosave* t))
     (handler-case
         (progn
-          (asdf:load-system :generix)
+          ;; Later files add exports at load time; muffle SBCL package-at-variance
+          ;; warnings during live recompile so ASDF does not abort on package.lisp.
+          (handler-bind ((sb-int:package-at-variance #'muffle-warning))
+            (let ((uiop:*compile-file-warnings-behaviour* :warn))
+              (asdf:load-system :generix)))
           (generix.workbench-eval:expire-evaluations)
+          (generix.workbench:refresh-workbench-extensions)
           (load-user-config)
           (when *active-session*
             (let ((eng (session-engine *active-session*)))
