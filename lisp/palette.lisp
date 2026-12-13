@@ -8,7 +8,7 @@
   (export '(meta-run meta-run-app meta-run-query meta-run-results meta-run-selected-index
             meta-run-category meta-run-set-category meta-run-cycle-category
             meta-run-parse-query meta-run-refresh-candidates meta-run-execute-selected
-            meta-run-window open-meta-run meta-run-open-with-prefix
+            meta-run-window meta-run-window-p meta-run-close-if-open open-meta-run meta-run-open-with-prefix
             open-command-palette open-run-launcher
             *meta-run-categories* *meta-run-result-limit*
             candidate-badge readline-edit list-home-files refresh-home-files)))
@@ -22,6 +22,8 @@
    (label     :initarg :label     :initform ""   :accessor palette-item-label)
    (detail    :initarg :detail    :initform ""   :accessor palette-item-detail)
    (object    :initarg :object    :initform nil  :accessor palette-item-object)
+   ;; Snapshot IDs because the engine reuses inactive SURFACE-ENTRY objects.
+   (window-sid :initarg :window-sid :initform nil :reader candidate-window-sid)
    (action-fn :initarg :action-fn :initform nil  :accessor palette-item-action-fn))
   (:documentation "CLOS palette/launcher candidate item (live-migratable across reloads)."))
 
@@ -285,6 +287,7 @@ Launcher have always listed equal scores."
 
 (defclass candidate-chooser (ui-window-app)
   ((field :initform (make-instance 'ui-text-input :weight 1) :reader chooser-field)
+   (hint-label :initform nil :accessor chooser-hint-label)
    (count-label :initform (make-instance 'ui-label) :reader chooser-count-label)
    (rows :initform (make-instance 'ui-vstack :padding 0 :gap 0) :reader chooser-rows)
    (view :initform nil :accessor chooser-view)
@@ -403,7 +406,7 @@ Launcher have always listed equal scores."
         unless (member (surface-entry-app-id surf) excluded-app-ids :test #'string=)
           collect (let ((s surf))
                     (make-palette-item
-                     :kind :win
+                     :kind :win :window-sid (surface-entry-id s)
                      :label (surface-entry-title s)
                      :detail (format nil "[~S] ~A~A"
                                      (surface-entry-activity s)
@@ -415,14 +418,14 @@ Launcher have always listed equal scores."
                                     (invoke-command 'switch-activity (surface-entry-activity s)))
                                   (invoke-command 'focus-window s))))))
 
-(defun %buffer-items (editor-app &optional plain)
+(defun %buffer-items (editor-app &optional plain window)
   "Open editor buffers. With PLAIN the label is the bare name and the detail says
 what it names, so that the word \"buffer\" does not match every buffer equally."
   (when editor-app
     (loop for buf in (editor-buffers editor-app)
           collect (let ((b buf))
                     (make-palette-item
-                     :kind :buf
+                     :kind :buf :window-sid (and window (surface-entry-id window))
                      :label (format nil "~:[buffer ~;~]~A" plain (buffer-name b))
                      :detail (format nil "~:[~;buffer ~]~A (~S)" plain
                                      (buffer-package-name b) (buffer-sandbox-mode b))
@@ -808,7 +811,7 @@ fresh. Returns NIL when generix/nyxt-bridge is not loaded or not connected."
                         (list (make-instance 'ui-label :text (chooser-prompt app))
                               field (chooser-count-label app)))
                       view
-                      (make-instance 'ui-label :text (chooser-hint app))))))
+                      (setf (chooser-hint-label app) (make-instance 'ui-label :text (chooser-hint app)))))))
     (sync-query-field app (chooser-query app))
     (refresh-candidate-rows app)
     (reveal-selection app (chooser-index app))
@@ -1075,8 +1078,31 @@ chips above the query show it and change it."))
   "Meta-Run")
 
 (defmethod chooser-prompt ((app meta-run-app)) "Run")
+(defun window-candidate-p (item)
+  (and item (or (eq :win (palette-item-kind item))
+                (and (eq :buf (palette-item-kind item))
+                     (or (candidate-window-sid item) (typep (palette-item-object item) 'surface-entry))))))
+
+(defun candidate-window-entry (engine item)
+  (when (window-candidate-p item)
+    (let ((id (candidate-window-sid item)) (obj (palette-item-object item)))
+      (cond (id (generix.tier1::%find-surface-entry engine id))
+            ((and (typep obj 'surface-entry) (surface-entry-active-p obj)) obj)))))
+
 (defmethod chooser-hint ((app meta-run-app))
-  "! Apps   > Cmds   # Wins   @ Files   % Nyxt   ? Docs      Tab  Filter    Enter  Run    Shift+Enter  Run as typed    Esc  Close")
+  (if (window-candidate-p (nth (meta-run-selected-index app) (meta-run-results app)))
+      "Enter  Jump to Window   Shift+Enter  Bring Here   Esc  Close"
+      "! Apps   > Cmds   # Wins   @ Files   % Nyxt   ? Docs      Tab  Filter    Enter  Run    Shift+Enter  Run as typed    Esc  Close"))
+
+(defun sync-meta-run-hint (app)
+  (let ((label (or (chooser-hint-label app)
+                   ;; An already-open chooser can predate the hint slot on reload.
+                   (let ((panel (first (ui-children (ui-app-root app)))))
+                     (when panel (setf (chooser-hint-label app) (car (last (ui-children panel))))))))
+        (text (chooser-hint app)))
+    (when (and label (not (equal (ui-label-text label) text)))
+      (setf (ui-label-text label) text))))
+
 (defmethod chooser-empty-text ((app meta-run-app))
   (if (member (meta-run-category app) '(:all :apps))
       "Enter runs the typed command"
@@ -1096,9 +1122,13 @@ chips above the query show it and change it."))
 (defmethod select-candidate ((app meta-run-app) index)
   (setf (meta-run-selected-index app) index))
 (defmethod (setf meta-run-results) :after (items (app meta-run-app))
-  (refresh-candidate-rows app))
+  "Refresh the retained rows and their contextual keyboard hint."
+  (refresh-candidate-rows app)
+  (sync-meta-run-hint app))
 (defmethod (setf meta-run-selected-index) :after (index (app meta-run-app))
-  (reveal-selection app index))
+  "Reveal the selected row and update its keyboard hint."
+  (reveal-selection app index)
+  (sync-meta-run-hint app))
 (defmethod (setf meta-run-query) :after (text (app meta-run-app))
   (sync-query-field app text))
 (defmethod edit-query ((app meta-run-app) text)
@@ -1205,7 +1235,12 @@ Nyxt candidates come from the bridge's cache alone; see %NYXT-ITEMS."
                             collect (native-launch-item ad engine))
                     (%menu-command-items)
                     (%window-items engine *chooser-app-ids*)
-                    (%buffer-items editor-app t)
+                    (%buffer-items editor-app t
+                      (and editor-app
+                           (find-if (lambda (entry)
+                                      (let ((peer (surface-entry-peer entry)))
+                                        (and (native-window-live-p peer) (eq editor-app (native-window-app peer)))))
+                                    (engine-list-all-active-surfaces engine))))
                     (%command-items)
                     desktop
                     (%nyxt-items)
@@ -1217,10 +1252,33 @@ Nyxt candidates come from the bridge's cache alone; see %NYXT-ITEMS."
   (edit-query app query)
   (length (meta-run-results app)))
 
+(defvar *meta-run-window* nil)
+
+(defun meta-run-window-p (win)
+  "Return true when WIN is a live native Meta-Run dialog, even before its first paint."
+  (and (native-window-live-p win) (typep (native-window-app win) 'meta-run-app)))
+
+(defun dismiss-meta-run (win eng)
+  (when (and (meta-run-window-p win) generix.session:*active-session*
+             (eq eng (generix.session:session-engine generix.session:*active-session*)))
+    (backend-set-input-grab (engine-backend eng) +hal-grab-none+)
+    (invoke-command 'close-window (window-entry win))
+    (unless (native-window-live-p win)
+      (when (eq win *meta-run-window*) (setf *meta-run-window* nil))
+      t)))
+
+(defun meta-run-close-if-open (app)
+  "Dismiss APP's live Meta-Run dialog and release its input grab. Return T only when closed."
+  (when (and (typep app 'meta-run-app) generix.session:*active-session*)
+    (let ((win (find app (generix.session:session-native-windows generix.session:*active-session*)
+                     :key #'native-window-app)))
+      (dismiss-meta-run win (generix.session:session-engine generix.session:*active-session*)))))
+
 (defun meta-run-execute-selected (app win eng &key force-raw-p)
   "Run the highlighted candidate and close the dialog. In All and Apps, a query
 with arguments that matched only a program name, a query nothing matches, or
-FORCE-RAW-P runs the typed text as a shell command. Returns the candidate, the
+FORCE-RAW-P runs the typed text as a shell command. For a window-backed row,
+FORCE-RAW-P brings the window to the current Activity instead. Returns the candidate, the
 command line, or NIL when there was nothing to run and the dialog stays open."
   (multiple-value-bind (category term) (meta-run-parse-query (meta-run-query app))
     (let* ((runnable (member category '(:all :apps)))
@@ -1228,8 +1286,10 @@ command line, or NIL when there was nothing to run and the dialog stays open."
            (index (meta-run-selected-index app))
            (item (and results (< index (length results)) (nth index results)))
            (kind (and item (palette-item-kind item)))
+           (window-p (window-candidate-p item))
+           (target (candidate-window-entry eng item))
            (chosen (and item
-                        (not (and force-raw-p runnable))
+                        (or window-p (not (and force-raw-p runnable)))
                         (or (null (position #\Space term))
                             (not (member kind '(:app :cmd :desk :bin)))
                             (and (not (eq kind :bin))
@@ -1237,9 +1297,25 @@ command line, or NIL when there was nothing to run and the dialog stays open."
                         item))
            (raw (and (not chosen) runnable (plusp (length term)) term)))
       (when (or chosen raw)
-        (backend-set-input-grab (engine-backend eng) +hal-grab-none+)
-        ;; Close first so that focus and layout changes apply cleanly to the target.
-        (invoke-command 'close-window (window-entry win))
+        ;; Capture the receiving Activity before dismissal restores focus.
+        (let ((here (engine-active-activity eng)))
+          (dismiss-meta-run win eng)
+          (when window-p
+            ;; A window may have disappeared while the user was typing.
+            (when target
+              (unless (eq here (surface-entry-activity target))
+                (if force-raw-p
+                    (engine-move-surface-to-activity eng (surface-entry-id target) here)
+                    (invoke-command 'switch-activity (surface-entry-activity target))))
+              ;; Preserve the row action (including selecting the specific
+              ;; editor buffer). Stock window and buffer actions focus and
+              ;; raise their window; plain presentation rows need that here.
+              (let ((action (palette-item-action-fn item)))
+                (when action (funcall action))
+                (when (and (surface-entry-active-p target)
+                           (or (not action) (/= (engine-focused-surface-id eng) (surface-entry-id target))))
+                  (invoke-command 'focus-window target))))
+            (return-from meta-run-execute-selected (and target item))))
         (cond (chosen
                (when (functionp (palette-item-action-fn chosen))
                  (funcall (palette-item-action-fn chosen)))
@@ -1261,10 +1337,7 @@ command line, or NIL when there was nothing to run and the dialog stays open."
                (when (plusp count)
                  (select-candidate app (if wrap (mod to count) (max 0 (min (1- count) to)))))
                t))
-        (cond ((= ks #xff1b)
-               (backend-set-input-grab (engine-backend eng) +hal-grab-none+)
-               (invoke-command 'close-window (window-entry win))
-               t)
+        (cond ((= ks #xff1b) (dismiss-meta-run win eng) t)
               ((or (and plain (member ks '(#xff0d #xff8d))) (and ctrl (member ks '(#x6a #x6d))))
                (execute-candidate app win eng shift)
                t)
@@ -1292,11 +1365,9 @@ command line, or NIL when there was nothing to run and the dialog stays open."
 
 ;;; Opening Meta-Run
 
-(defvar *meta-run-window* nil)
-
 (defun meta-run-window ()
   "The open Meta-Run window, or NIL."
-  (and (native-window-live-p *meta-run-window*) *meta-run-window*))
+  (and (meta-run-window-p *meta-run-window*) *meta-run-window*))
 
 (defun %prefix-query (prefix)
   (typecase prefix
@@ -1355,12 +1426,7 @@ session."
     (cond ((and win (or (zerop (length query))
                         (eq (meta-run-parse-query query)
                             (meta-run-category (native-window-app win)))))
-           ;; Asked again without a prefix, or for the category already showing: dismiss.
-           (when generix.session:*active-session*
-             (backend-set-input-grab
-              (engine-backend (generix.session:session-engine generix.session:*active-session*))
-              +hal-grab-none+))
-           (invoke-command 'close-window (window-entry win))
+           (meta-run-close-if-open (native-window-app win))
            nil)
           (t (meta-run-open-with-prefix query)))))
 

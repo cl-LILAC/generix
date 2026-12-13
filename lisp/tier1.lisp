@@ -674,20 +674,102 @@ Checks floating windows in descending Z-order first, then tiled windows."
       (incf (engine-surface-count engine))
       n)))
 
-(defun partition-bsp (entries count x y w h horizontal ratio gap place)
-  (if (= count 1)
-      (funcall place (first entries) x y w h)
-      (let* ((n (ceiling count 2))
-             (span (if horizontal w h))
-             (space (min gap (max 0 (- span 2))))
+;;; The surface table owns windows. A split tree owns placement, referring to
+;;; residents by ID (table slots can be recycled). No tree walk occurs in the
+;;; frame emitter. Geometry changes alone reconcile and configure the tree.
+(defstruct bsp-node (axis :horizontal :type (member :horizontal :vertical))
+  (ratio 0.5f0 :type single-float) left right leaf-sid)
+(defstruct bsp-workspace activity output-id root edited-p (startup-p t))
+
+(defun bsp-workspace-for (engine oid)
+  (let ((activity (engine-find-activity engine (engine-active-activity engine))))
+    (find-if (lambda (ws) (and (eq activity (bsp-workspace-activity ws))
+                               (= oid (bsp-workspace-output-id ws))))
+             (getf (engine-ext engine) :bsp-workspaces))))
+
+(defun prune-bsp (engine ws node)
+  (when node
+    (if (bsp-node-leaf-sid node)
+        (let ((entry (%find-surface-entry engine (bsp-node-leaf-sid node))))
+          (and entry (not (surface-entry-floating-p entry))
+               (= (surface-entry-output-id entry) (bsp-workspace-output-id ws))
+               (eq (surface-entry-activity entry) (activity-name (bsp-workspace-activity ws))) node))
+        (let ((left (prune-bsp engine ws (bsp-node-left node)))
+              (right (prune-bsp engine ws (bsp-node-right node))))
+          (cond ((null left) right) ((null right) left)
+                (t (setf (bsp-node-left node) left (bsp-node-right node) right) node))))))
+
+(defun bsp-leaf (node sid &optional parent)
+  (when node
+    (if (bsp-node-leaf-sid node)
+        (when (eql sid (bsp-node-leaf-sid node)) (values node parent))
+        (multiple-value-bind (leaf split) (bsp-leaf (bsp-node-left node) sid node)
+          (if leaf (values leaf split) (bsp-leaf (bsp-node-right node) sid node))))))
+
+(defun opposite-axis (axis) (if (eq axis :horizontal) :vertical :horizontal))
+
+(defun partition-bsp (node x y w h gap place &optional (depth 0))
+  (if (bsp-node-leaf-sid node)
+      (funcall place node x y w h depth)
+      (let* ((across (eq (bsp-node-axis node) :horizontal))
+             (span (if across w h)) (space (min gap (max 0 (- span 2))))
              (available (- span space))
-             (first (max 1 (min (1- available) (round (* available ratio)))))
-             (second (max 1 (- available first))))
-        (partition-bsp entries n x y (if horizontal first w) (if horizontal h first)
-                       (not horizontal) ratio gap place)
-        (partition-bsp (nthcdr n entries) (- count n)
-                       (if horizontal (+ x first space) x) (if horizontal y (+ y first space))
-                       (if horizontal second w) (if horizontal h second) (not horizontal) ratio gap place))))
+             (first (max 1 (min (1- available) (round (* available (bsp-node-ratio node))))))
+             (second (max 1 (- available first)))
+             ;; A one-pixel span cannot be split into two disjoint pixels.
+             (offset (min (1- span) (+ first space))))
+        (partition-bsp (bsp-node-left node) x y (if across first w) (if across h first) gap place (1+ depth))
+        (partition-bsp (bsp-node-right node)
+                       (if across (+ x offset) x) (if across y (+ y offset))
+                       (if across second w) (if across h second) gap place (1+ depth)))))
+
+(defun insert-bsp (root sid focus w h gap ratio)
+  (unless root (return-from insert-bsp (make-bsp-node :leaf-sid sid)))
+  (let ((target nil) (best -1) (axis :horizontal))
+    (block choose
+      (partition-bsp root 0 0 w h gap
+        (lambda (node x y width height depth)
+          (declare (ignore x y))
+          (let ((focused (eql focus (bsp-node-leaf-sid node))))
+            (when (or focused (>= depth best))
+              (setf target node best depth axis (if (>= width height) :horizontal :vertical))
+              (when focused (return-from choose)))))))
+    (setf (bsp-node-left target) (make-bsp-node :leaf-sid (bsp-node-leaf-sid target))
+          (bsp-node-right target) (make-bsp-node :leaf-sid sid)
+          (bsp-node-axis target) axis (bsp-node-ratio target) ratio (bsp-node-leaf-sid target) nil)
+    root))
+
+(defun seed-bsp (entries count axis ratio)
+  ;; Import a batch of already-open windows in legacy partition order.
+  (if (= count 1) (make-bsp-node :leaf-sid (surface-entry-id (first entries)))
+      (let ((middle (ceiling count 2)) (next (opposite-axis axis)))
+        (make-bsp-node :axis axis :ratio ratio
+                       :left (seed-bsp entries middle next ratio)
+                       :right (seed-bsp (nthcdr middle entries) (- count middle) next ratio)))))
+
+(defvar *repack-automatic-bsp* nil)
+(defun reconcile-bsp (engine output entries w h gap)
+  (let* ((oid (if output (output-entry-id output) (engine-output-id engine)))
+         (ws (or (bsp-workspace-for engine oid)
+                 (let ((new (make-bsp-workspace :activity (engine-find-activity engine (engine-active-activity engine))
+                                                :output-id oid)))
+                   (push new (getf (engine-ext engine) :bsp-workspaces)) new)))
+         (root (bsp-workspace-root ws))
+         (focus (engine-focused-surface-id engine))
+         (ratio (float (getf (engine-ext engine) :bsp-ratio 0.5f0) 1f0))
+         (new (remove-if (lambda (e) (bsp-leaf root (surface-entry-id e))) entries)))
+    ;; Before the seat has ever focused a window, the startup batch retains
+    ;; its familiar rail/column order. Once focus exists, including on another
+    ;; monitor, mapping a window splits one leaf and preserves the other tiles.
+    (unless (= focus +hal-handle-null+) (setf (bsp-workspace-startup-p ws) nil))
+    (cond ((and (not (bsp-workspace-edited-p ws))
+                (or *repack-automatic-bsp*
+                    (and new (bsp-workspace-startup-p ws))
+                    (and (null root) (rest entries))))
+           (setf root (seed-bsp entries (length entries) (if (>= w h) :horizontal :vertical) ratio)))
+          (t (dolist (entry new)
+               (setf root (insert-bsp root (surface-entry-id entry) focus w h gap ratio)))))
+    (setf (bsp-workspace-root ws) root)))
 
 (defun reconfigure-output (engine output active)
   (multiple-value-bind (origin-x work-y out-w work-h) (output-work-area engine output)
@@ -718,8 +800,12 @@ Checks floating windows in descending Z-order first, then tiled windows."
                          (apply-geom entry (+ gap (* idx (+ tile-w gap))) (+ work-y gap)
                                      tile-w tile-h 1))))
               (:bsp
-               (partition-bsp tiled n gap (+ work-y gap) (max 1 inner-w) (max 1 inner-h) t
-                              (getf (engine-ext engine) :bsp-ratio 1/2) gap #'apply-geom))
+               (let* ((w (max 1 inner-w)) (h (max 1 inner-h))
+                      (root (sb-vm:without-arena (reconcile-bsp engine output tiled w h gap))))
+                 (partition-bsp root gap (+ work-y gap) w h gap
+                   (lambda (node x y width height depth)
+                     (declare (ignore depth))
+                     (apply-geom (%find-surface-entry engine (bsp-node-leaf-sid node)) x y width height)))))
               (:tabbed
                (let ((tab-y (+ work-y gap +tab-bar-height+))
                      (tab-h (max 1 (- inner-h +tab-bar-height+))))
@@ -739,12 +825,19 @@ Checks floating windows in descending Z-order first, then tiled windows."
               (configure-entry engine fs out-w (surface-entry-height fs) 3))))))))
 
 (defun engine-reconfigure-surfaces (engine)
+  "Reconcile output-local tiling trees and configure every visible surface in its work area."
   (incf (engine-geometry-generation engine))
   (setf (engine-scene-dirty-p engine) t)
   (let ((active (engine-list-active-surfaces engine)) (outputs (engine-list-outputs engine)))
     (dolist (entry active)
       (unless (engine-find-output engine (surface-entry-output-id entry))
         (setf (surface-entry-output-id entry) (engine-output-id engine))))
+    (let ((forest (getf (engine-ext engine) :bsp-workspaces)))
+      (when forest
+        (setf (getf (engine-ext engine) :bsp-workspaces)
+              (delete-if (lambda (ws)
+                           (null (setf (bsp-workspace-root ws) (prune-bsp engine ws (bsp-workspace-root ws)))))
+                         forest))))
     (if outputs
         (dolist (o outputs)
           (reconfigure-output engine o (remove-if-not (lambda (e) (= (output-entry-id o) (surface-entry-output-id e))) active)))
@@ -989,10 +1082,95 @@ Checks floating windows in descending Z-order first, then tiled windows."
            (fy (max (+ wy 8) (min (- (+ wy wh) fh 8) (+ wy (truncate (- wh fh) 2) step)))))
       (engine-set-floating engine sid t :x (+ left fx) :y fy :width fw :height fh))))
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(engine-bsp-flip-split engine-bsp-toggle-split-axis engine-bsp-rotate-tree
+            engine-bsp-resize-split engine-bsp-equalize)))
+
+(defun existing-bsp-workspace (engine oid)
+  ;; A live pre-tree engine already has geometry, but no roots until its first
+  ;; reconfiguration. A structural command may be the first thing after reload.
+  (or (bsp-workspace-for engine oid)
+      (when (find-if (lambda (e) (and (= oid (surface-entry-output-id e))
+                                      (not (surface-entry-floating-p e))))
+                     (engine-list-active-surfaces engine))
+        (engine-reconfigure-surfaces engine)
+        (bsp-workspace-for engine oid))))
+
+(defun bsp-edit-target (engine)
+  (when (eq :bsp (engine-layout-mode engine))
+    (let* ((focus (%find-surface-entry engine (engine-focused-surface-id engine)))
+           (oid (cond ((and focus (%entry-visible-p engine focus)) (surface-entry-output-id focus))
+                      ((engine-find-output engine (engine-focused-output-id engine)) (engine-focused-output-id engine))
+                      (t (engine-output-id engine))))
+           (ws (existing-bsp-workspace engine oid))
+           (root (and ws (bsp-workspace-root ws))))
+      (when (and root (not (bsp-node-leaf-sid root)))
+        (values ws root (nth-value 1 (bsp-leaf root (engine-focused-surface-id engine))))))))
+
+(defun finish-bsp-edit (engine ws result)
+  (setf (bsp-workspace-edited-p ws) t)
+  (engine-reconfigure-surfaces engine)
+  result)
+
+(defun engine-bsp-flip-split (engine &key (scope :root))
+  "Exchange the children of the current output's root or focused leaf's parent. Return T on a flip."
+  (multiple-value-bind (ws root parent) (bsp-edit-target engine)
+    (let ((node (ecase scope (:root root) (:parent parent))))
+      (when node
+        (rotatef (bsp-node-left node) (bsp-node-right node))
+        (finish-bsp-edit engine ws t)))))
+
+(defun engine-bsp-toggle-split-axis (engine)
+  "Toggle the focused tile's parent between side-by-side and stacked. Return its new axis or NIL."
+  (multiple-value-bind (ws root parent) (bsp-edit-target engine)
+    (declare (ignore root))
+    (when parent
+      (finish-bsp-edit engine ws (setf (bsp-node-axis parent) (opposite-axis (bsp-node-axis parent)))))))
+
+(defun map-bsp-splits (function node)
+  (when (and node (not (bsp-node-leaf-sid node)))
+    (funcall function node)
+    (map-bsp-splits function (bsp-node-left node))
+    (map-bsp-splits function (bsp-node-right node))))
+
+(defun engine-bsp-rotate-tree (engine &optional (direction :cw))
+  "Rotate every split on the focused output a quarter turn clockwise or counterclockwise. Return T on rotation."
+  (check-type direction (member :cw :ccw))
+  (multiple-value-bind (ws root) (bsp-edit-target engine)
+    (when root
+      (map-bsp-splits
+       (lambda (node)
+         (when (eq (bsp-node-axis node) (if (eq direction :cw) :vertical :horizontal))
+           (rotatef (bsp-node-left node) (bsp-node-right node))
+           (setf (bsp-node-ratio node) (- 1f0 (bsp-node-ratio node))))
+         (setf (bsp-node-axis node) (opposite-axis (bsp-node-axis node))))
+       root)
+      (finish-bsp-edit engine ws t))))
+
+(defun engine-bsp-resize-split (engine delta)
+  "Add DELTA to the first child's share at the focused tile's parent. Return the clamped ratio or NIL."
+  (check-type delta real)
+  (multiple-value-bind (ws root parent) (bsp-edit-target engine)
+    (declare (ignore root))
+    (when parent
+      (finish-bsp-edit engine ws
+        (setf (bsp-node-ratio parent) (coerce (max .15f0 (min .85f0 (+ (bsp-node-ratio parent) delta)))
+                                              'single-float))))))
+
+(defun engine-bsp-equalize (engine)
+  "Give both children equal space at every split on the focused output. Return T if it has splits."
+  (multiple-value-bind (ws root) (bsp-edit-target engine)
+    (when root
+      (map-bsp-splits (lambda (node) (setf (bsp-node-ratio node) .5f0)) root)
+      (finish-bsp-edit engine ws t))))
+
 (defun engine-set-bsp-ratio (engine ratio)
-  "Set the first child's share of each split, between 10% and 90%."
+  "Set all existing BSP splits and the default for future splits to RATIO (10% through 90%)."
   (check-type ratio (real 1/10 9/10))
   (setf (getf (engine-ext engine) :bsp-ratio) ratio)
+  (dolist (ws (getf (engine-ext engine) :bsp-workspaces))
+    (map-bsp-splits (lambda (node) (setf (bsp-node-ratio node) (coerce ratio 'single-float)))
+                    (bsp-workspace-root ws)))
   (engine-reconfigure-surfaces engine)
   ratio)
 
@@ -1006,9 +1184,11 @@ Checks floating windows in descending Z-order first, then tiled windows."
 
 (defun engine-set-layout-mode (engine mode)
   "Hot-swap ENGINE's active layout hook among :BSP, :TABBED and :FLOATING.
-Uses symbol-backed hooks so live (DEFUN ...) redefinitions take effect immediately."
+Explicitly reselecting BSP packs automatic tiles in surface order. Trees edited
+with the BSP manipulation commands retain their splits across layout changes."
   (setf mode (normalize-layout-mode mode))
-  (let ((prev (engine-layout-mode engine)))
+  (let* ((prev (engine-layout-mode engine))
+         (*repack-automatic-bsp* (and (eq prev :bsp) (eq mode :bsp))))
     (%install-layout-hook engine mode)
     (setf (slot-value (%ensure-activity engine (engine-active-activity engine)) 'layout) mode)
     (cond
@@ -1116,22 +1296,34 @@ Uses symbol-backed hooks so live (DEFUN ...) redefinitions take effect immediate
     (let ((output (surface-entry-output-id source))
           (fs (%find-surface-entry engine (engine-fullscreen-surface-id engine))))
       (unless (and fs (%entry-visible-p engine fs) (= output (surface-entry-output-id fs)))
-        (loop for entry in (engine-list-active-surfaces engine)
-              when (and (not (surface-entry-floating-p entry)) (= output (surface-entry-output-id entry)))
-                collect entry)))))
+        (let ((ws (existing-bsp-workspace engine output)) (result nil))
+          (labels ((visit (node)
+                     (if (bsp-node-leaf-sid node)
+                         (push (%find-surface-entry engine (bsp-node-leaf-sid node)) result)
+                         (progn (visit (bsp-node-left node)) (visit (bsp-node-right node))))))
+            (when ws (visit (bsp-workspace-root ws))))
+          (nreverse result))))))
 
 (defun swap-leaves (engine source other)
-  (when (and other (not (eq source other)))
-    (let ((entries (engine-surfaces engine)))
-      (rotatef (svref entries (position source entries)) (svref entries (position other entries))))
-    (engine-reconfigure-surfaces engine)
-    source))
+  (when (and source other (not (eq source other)))
+    (let* ((ws (bsp-workspace-for engine (surface-entry-output-id source)))
+           (root (bsp-workspace-root ws))
+           (a (bsp-leaf root (surface-entry-id source)))
+           (b (bsp-leaf root (surface-entry-id other)))
+           (entries (engine-surfaces engine)))
+      (when (and a b)
+        (rotatef (bsp-node-leaf-sid a) (bsp-node-leaf-sid b))
+        ;; Other layout modes historically inherit the swapped surface order.
+        (rotatef (svref entries (position source entries)) (svref entries (position other entries)))
+        (finish-bsp-edit engine ws source)))))
 
 (defun engine-bsp-swap-windows (engine sid-a sid-b)
+  "Exchange two visible tiles on one output. Return the first entry on success."
   (let ((source (%find-surface-entry engine sid-a)))
     (swap-leaves engine source (find sid-b (bsp-leaves engine source) :key #'surface-entry-id))))
 
 (defun engine-bsp-rotate-position (engine &optional (delta 1))
+  "Swap the focused tile with the leaf DELTA places away in tree order, wrapping at either end."
   (check-type delta integer)
   (let* ((source (%find-surface-entry engine (engine-focused-surface-id engine)))
          (leaves (bsp-leaves engine source)))
@@ -1139,6 +1331,7 @@ Uses symbol-backed hooks so live (DEFUN ...) redefinitions take effect immediate
       (swap-leaves engine source (nth (mod (+ (position source leaves) delta) (length leaves)) leaves)))))
 
 (defun engine-bsp-move-to-corner (engine corner)
+  "Swap the focused tile into the leaf nearest CORNER of its output."
   (check-type corner (member :top-left :top-right :bottom-left :bottom-right))
   (let* ((source (%find-surface-entry engine (engine-focused-surface-id engine)))
          (leaves (bsp-leaves engine source))
@@ -1182,13 +1375,18 @@ Uses symbol-backed hooks so live (DEFUN ...) redefinitions take effect immediate
     (swap-leaves engine source neighbor)))
 
 (defun engine-promote-to-master (engine &optional sid)
-  "Swap SID (or currently focused window) into slot 0 of the active Activity."
+  "Promote SID or the focused window to its output's first BSP leaf.
+Other layouts promote the surface into the active Activity's first table slot."
   (let* ((target-id (or sid (engine-focused-surface-id engine)))
          (act (engine-active-activity engine))
          (surfaces (engine-surfaces engine))
          (n (engine-surface-count engine))
          (first-idx nil)
          (target-idx nil))
+    (when (eq (engine-layout-mode engine) :bsp)
+      (let* ((source (%find-surface-entry engine target-id))
+             (first (first (bsp-leaves engine source))))
+        (when first (return-from engine-promote-to-master (swap-leaves engine source first)))))
     (dotimes (i n)
       (let ((e (svref surfaces i)))
         (when (and (surface-entry-active-p e) (eq (surface-entry-activity e) act))
