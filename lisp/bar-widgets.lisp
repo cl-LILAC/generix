@@ -235,7 +235,7 @@
           (save-order bar (append ids (list widget-id)))))))
 (defun rim (canvas x y w h theme &optional raised)
   (let ((r (theme-chrome-ramp theme)))
-    (canvas-fill-bevel-rect canvas x y w h (if raised (bevel-ramp-base r) (theme-well-base theme))
+    (generix.ui::paint-bevel canvas x y w h (if raised (bevel-ramp-base r) (theme-well-base theme))
                             (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 1 :sunken-p (not raised))))
 
 (defvar *desktop-menu-trigger-fn* nil
@@ -254,7 +254,19 @@
   (rim canvas x y w h theme t)
   (canvas-draw-text canvas (bar-widget-label widget) (+ x 5) (+ y (max 1 (floor (- h 14) 2)))
                     (theme-syn-kw theme) :font :mono-bold))
-(define-bar-widget :menu-button :label "[λ]" :zones :front-panel :width 36 :render #'tile :click #'menu-click)
+(defun paint-menu-medallion (widget canvas x y w h theme context)
+  (rim canvas x y w h theme t)
+  (let ((cx (+ x (floor w 2))) (cy (+ y (floor h 2))))
+    (unless (generix.ui::draw-icon canvas :lambda (- cx 12) (- cy 16) 24)
+      (canvas-draw-text canvas (bar-widget-label widget) (+ x 4) (- cy 12)
+                        (theme-syn-kw theme) :font :mono-bold))
+    (canvas-fill-rect canvas (- cx 5) (+ cy 10) 10 6 #x161B20FF)
+    (canvas-fill-rect canvas (- cx 4) (+ cy 11) 8 4
+                      (ecase (fp::update-lambda-led context)
+                        (:blocked #xF25567FF) (:working #xF5B942FF)
+                        (:eval #xFFD180FF) (:idle #x52D17AFF)))))
+
+(define-bar-widget :menu-button :label "[λ]" :zones :front-panel :width 36 :render #'paint-menu-medallion :click #'menu-click)
 (define-bar-widget :apps-drawer :label "Apps" :zones :front-panel :width 46 :render #'tile
   :click (lambda (w x y button ctx)
            (declare (ignore x y))
@@ -263,7 +275,7 @@
                (fp:front-panel-toggle-drawer ctx :tools (if box (presentation-box-x box) 0))) t)))
 
 (defclass compound-bay (bar-widget) ())
-(define-bar-widget :workbench :class 'compound-bay :zones :front-panel :width 76 :min-width 58
+(define-bar-widget :workbench :class 'compound-bay :zones :front-panel :width 98 :min-width 58
   :render (lambda (widget c x y w h theme ctx)
             (declare (ignore widget)) (fp::paint-workbench-bay c ctx x w (+ h 10) theme y)))
 (define-bar-widget :activities :class 'compound-bay :zones :front-panel :width 176 :min-width 116
@@ -312,10 +324,10 @@
     (when (and sym (fboundp sym)) (apply sym args))))
 (defclass brightness-widget (bar-widget)
   ((deadline :initform -1 :accessor brightness-deadline)
-   (percent :initform nil :accessor brightness-percent) (text :initform "☀ --" :accessor brightness-text)))
+   (percent :initform nil :accessor brightness-percent) (text :initform "--" :accessor brightness-text)))
 (defun update-brightness (widget n)
   (unless (eql n (brightness-percent widget))
-    (setf (brightness-percent widget) n (brightness-text widget) (if n (format nil "☀ ~D%" n) "☀ --")) t))
+    (setf (brightness-percent widget) n (brightness-text widget) (if n (format nil "~D%" n) "--")) t))
 (defmethod bar-widget-poll ((w brightness-widget) now ctx)
   (declare (ignore ctx))
   (when (and (>= now (brightness-deadline w))
@@ -328,7 +340,9 @@
 (defmethod bar-widget-render ((widget brightness-widget) c x y w h theme ctx)
   (declare (ignore ctx))
   (rim c x y w h theme)
-  (canvas-draw-text c (brightness-text widget) (+ x 4) (+ y 3) (theme-syn-num theme) :font :mono-small)
+  (unless (generix.ui::draw-icon c :sun (+ x 4) (+ y 3) 16)
+    (canvas-draw-text c "☀" (+ x 4) (+ y 3) (theme-syn-num theme) :font :mono-small))
+  (canvas-draw-text c (brightness-text widget) (+ x 22) (+ y 3) (theme-syn-num theme) :font :mono-small)
   (when (brightness-percent widget)
     (canvas-fill-rect c (+ x 3) (+ y h -5) (floor (* (max 0 (- w 6)) (brightness-percent widget)) 100)
                       2 (theme-syn-num theme))))
