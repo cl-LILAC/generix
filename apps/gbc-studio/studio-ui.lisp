@@ -1,0 +1,1872 @@
+;;;; Native Generix GBC Studio UI, Custom Motif Widgets & Genera Presentations.
+;;;;
+;;;; Loads cleanly on top of generix/core + apps/gbc-studio/package.lisp +
+;;;; apps/gbc-studio/protocol.lisp. Optional Track 2 (symbols/disasm) and
+;;;; Track 4 (agentic) integrations are resolved dynamically via FBOUNDP/FUNCALL
+;;;; with clean standalone fallbacks.
+
+(in-package #:generix.gbc-studio)
+
+;;; ---------------------------------------------------------------------------
+;;; 1. Global State & Constants
+;;; ---------------------------------------------------------------------------
+
+(defvar *active-gbc-studio* nil
+  "The most recently created or focused GBC-STUDIO-APP instance.")
+
+(defvar *gbc-studios* nil
+  "List of all currently open GBC-STUDIO-APP instances.")
+
+(defparameter *studio-tabs* #(:cpu :vram :oam :memory :breaks)
+  "Ordered inspector tab keywords matching the 5-tab UI-TAB-VIEW.")
+
+(defparameter *studio-tab-titles* '("CPU" "VRAM" "OAM" "Memory" "Breaks")
+  "Display titles for the 5 inspector tabs.")
+
+(defparameter *studio-palette-modes* #(:auto :grayscale :bg :obj)
+  "Tileset preview palette modes cycled by the VRAM header button.")
+
+(defconstant +gbc-frame-interval-ticks+
+  (max 1 (floor internal-time-units-per-second 60))
+  "Target real-time interval (~60 Hz) between emulated frames in GBC-STUDIO-TICK.")
+
+;;; ---------------------------------------------------------------------------
+;;; 2. Formatting, Color & Optional Cross-Track Helpers
+;;; ---------------------------------------------------------------------------
+
+(declaim (inline %bgra32->rgba32))
+(defun %bgra32->rgba32 (bgra)
+  "Convert protocol 0xAARRGGBB (little-endian BGRA32) to Generix canvas 0xRRGGBBAA."
+  (declare (type (unsigned-byte 32) bgra))
+  (let ((a (ldb (byte 8 24) bgra))
+        (r (ldb (byte 8 16) bgra))
+        (g (ldb (byte 8 8) bgra))
+        (b (ldb (byte 8 0) bgra)))
+    (logior (ash r 24) (ash g 16) (ash b 8) a)))
+
+(defun %bgra32->hex-rgb (bgra)
+  (format nil "#~2,'0X~2,'0X~2,'0X"
+          (ldb (byte 8 16) bgra)
+          (ldb (byte 8 8) bgra)
+          (ldb (byte 8 0) bgra)))
+
+(defun %format-cpu-flags (cpu)
+  (format nil "~C~C~C~C"
+          (if (cpu-flag-z-p cpu) #\Z #\-)
+          (if (cpu-flag-n-p cpu) #\N #\-)
+          (if (cpu-flag-h-p cpu) #\H #\-)
+          (if (cpu-flag-c-p cpu) #\C #\-)))
+
+(defun %format-sprite-flags (sp)
+  (format nil "~C~C~C"
+          (if (sprite-bg-priority-p sp) #\P #\-)
+          (if (sprite-x-flip-p sp) #\X #\-)
+          (if (sprite-y-flip-p sp) #\Y #\-)))
+
+(defun %parse-hex-address (text)
+  "Parse \"$C000\", \"0xC000\", or \"C000\" into a 16-bit integer, or NIL."
+  (let* ((trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) (or text "")))
+         (hex (cond ((and (plusp (length trimmed)) (char= (char trimmed 0) #\$))
+                     (subseq trimmed 1))
+                    ((and (>= (length trimmed) 2)
+                          (string-equal (subseq trimmed 0 2) "0x"))
+                     (subseq trimmed 2))
+                    (t trimmed))))
+    (when (<= 1 (length hex) 4)
+      (multiple-value-bind (val end)
+          (parse-integer hex :radix 16 :junk-allowed t)
+        (when (and val (= end (length hex)) (<= 0 val #xFFFF))
+          val)))))
+
+(defun %safe-fcall (sym &rest args)
+  "Call SYM if FBOUNDP, else return NIL."
+  (when (fboundp sym)
+    (apply (fdefinition sym) args)))
+
+(defun %fallback-disassemble-one (machine addr bank)
+  "Minimal standalone SM83 instruction decoder used when Track 2 disasm.lisp is not loaded."
+  (let* ((a (logand addr #xFFFF))
+         (op (gbc-read-u8 machine a)))
+    (flet ((u8 (off) (gbc-read-u8 machine (logand (+ a off) #xFFFF)))
+           (u16 (off) (gbc-read-u16 machine (logand (+ a off) #xFFFF)))
+           (make-insn (len mnem &optional (cycles 4) target)
+             (let ((bytes (make-array len :element-type '(unsigned-byte 8))))
+               (dotimes (i len)
+                 (setf (aref bytes i) (gbc-read-u8 machine (logand (+ a i) #xFFFF))))
+               (make-instance 'gbc-instruction
+                              :address a :bank bank :bytes bytes :length len
+                              :mnemonic mnem :cycles cycles :target-address target))))
+      (case op
+        (#x00 (make-insn 1 "NOP" 4))
+        (#x01 (make-insn 3 (format nil "LD BC, $~4,'0X" (u16 1)) 12))
+        (#x06 (make-insn 2 (format nil "LD B, $~2,'0X" (u8 1)) 8))
+        (#x0E (make-insn 2 (format nil "LD C, $~2,'0X" (u8 1)) 8))
+        (#x11 (make-insn 3 (format nil "LD DE, $~4,'0X" (u16 1)) 12))
+        (#x18 (let* ((e (u8 1))
+                     (signed (if (>= e 128) (- e 256) e))
+                     (target (logand (+ a 2 signed) #xFFFF)))
+                (make-insn 2 (format nil "JR $~4,'0X" target) 12 target)))
+        (#x21 (make-insn 3 (format nil "LD HL, $~4,'0X" (u16 1)) 12))
+        (#x31 (make-insn 3 (format nil "LD SP, $~4,'0X" (u16 1)) 12))
+        (#x3C (make-insn 1 "INC A" 4))
+        (#x3D (make-insn 1 "DEC A" 4))
+        (#x3E (make-insn 2 (format nil "LD A, $~2,'0X" (u8 1)) 8))
+        (#x76 (make-insn 1 "HALT" 4))
+        (#xAF (make-insn 1 "XOR A" 4))
+        (#xC3 (let ((target (u16 1)))
+                (make-insn 3 (format nil "JP $~4,'0X" target) 16 target)))
+        (#xC9 (make-insn 1 "RET" 16))
+        (#xCD (let ((target (u16 1)))
+                (make-insn 3 (format nil "CALL $~4,'0X" target) 24 target)))
+        (#xE0 (let ((imm (u8 1)))
+                (make-insn 2 (format nil "LDH ($FF~2,'0X), A" imm) 12 (+ #xFF00 imm))))
+        (#xEA (let ((target (u16 1)))
+                (make-insn 3 (format nil "LD ($~4,'0X), A" target) 16 target)))
+        (#xF0 (let ((imm (u8 1)))
+                (make-insn 2 (format nil "LDH A, ($FF~2,'0X)" imm) 12 (+ #xFF00 imm))))
+        (#xF3 (make-insn 1 "DI" 4))
+        (#xFA (let ((target (u16 1)))
+                (make-insn 3 (format nil "LD A, ($~4,'0X)" target) 16 target)))
+        (#xFB (make-insn 1 "EI" 4))
+        (otherwise (make-insn 1 (format nil "DB $~2,'0X" op) 4))))))
+
+(defun %studio-disassemble-range (machine start-pc count)
+  "Disassemble COUNT instructions from START-PC using Track 2 if loaded, else fallback."
+  (if (fboundp 'disassemble-range)
+      (funcall 'disassemble-range machine start-pc count
+               :symbol-table (gbc-symbol-table machine))
+      (let ((bank (cpu-rom-bank (gbc-snapshot-cpu machine)))
+            (pc (logand start-pc #xFFFF))
+            (out nil))
+        (loop repeat count do
+          (let ((insn (%fallback-disassemble-one machine pc bank)))
+            (push insn out)
+            (setf pc (logand (+ pc (max 1 (insn-length insn))) #xFFFF))))
+        (nreverse out))))
+
+(defun %studio-format-instruction (insn)
+  (if (fboundp 'format-instruction)
+      (funcall 'format-instruction insn)
+      (let* ((bytes (insn-bytes insn))
+             (hex (with-output-to-string (s)
+                    (dotimes (i (length bytes))
+                      (when (plusp i) (write-char #\Space s))
+                      (format s "~2,'0X" (aref bytes i))))))
+        (format nil "$~4,'0X: ~9A ~A~@[ ; ~A~]"
+                (insn-address insn) hex (insn-mnemonic insn) (insn-symbol-note insn)))))
+
+(defun %studio-format-addr-with-symbol (machine addr &optional bank)
+  (let ((symtab (gbc-symbol-table machine)))
+    (if (and symtab (fboundp 'format-address-with-symbol))
+        (funcall 'format-address-with-symbol symtab addr :bank bank)
+        (format nil "$~4,'0X" (logand addr #xFFFF)))))
+
+(defun %tile-2bpp-ascii-rows (pixels)
+  "Render 16 bytes of 2bpp Game Boy tile data into 8 readable 8-char ASCII lines."
+  (when (and (vectorp pixels) (>= (length pixels) 16))
+    (let ((shades " .+#"))
+      (loop for row from 0 below 8
+            for lo = (aref pixels (* row 2))
+            for hi = (aref pixels (1+ (* row 2)))
+            collect (with-output-to-string (out)
+                      (format out "Row ~D: " row)
+                      (loop for bit from 7 downto 0
+                            for color = (logior (if (logbitp bit lo) 1 0)
+                                                (if (logbitp bit hi) 2 0))
+                            do (write-char (char shades color) out)
+                               (write-char (char shades color) out)))))))
+
+;;; ---------------------------------------------------------------------------
+;;; 3. Genera Presentations & Object Inspector Methods
+;;; ---------------------------------------------------------------------------
+
+(define-presentation-type gbc-machine (presentation-object)
+  "A live Game Boy Color emulator machine instance.")
+(define-presentation-type gbc-cpu-state (presentation-object)
+  "A snapshot of the SM83 CPU registers, flags, banks, and PPU/interrupt state.")
+(define-presentation-type gbc-oam-sprite (presentation-object)
+  "One of the 40 hardware OAM sprite entries on the Game Boy Color.")
+(define-presentation-type gbc-vram-tile (presentation-object)
+  "An 8x8 2bpp Game Boy Color VRAM tile in bank 0 or bank 1.")
+(define-presentation-type gbc-palette (presentation-object)
+  "A 4-color Game Boy Color BG or OBJ RGB555 hardware palette.")
+(define-presentation-type gbc-breakpoint (presentation-object)
+  "A GBC execution breakpoint or memory watchpoint.")
+(define-presentation-type gbc-symbol (presentation-object)
+  "A named ROM/RAM symbol loaded from a .sym, .noi, or .map file.")
+(define-presentation-type gbc-stop-event (presentation-object)
+  "The most recent execution stop event returned by the GBC backend.")
+(define-presentation-type gbc-save-slot (presentation-object)
+  "An in-memory emulator save-state snapshot slot.")
+
+(defmethod present-object ((m gbc-machine))
+  (let ((title (if (plusp (length (gbc-rom-title m))) (gbc-rom-title m) "NO-ROM"))
+        (state (if (gbc-running-p m) "RUN" "PAUSED")))
+    (values 'gbc-machine
+            (format nil "#<GBC-MACHINE ~A (~A) [~A]>" title (gbc-model m) state))))
+
+(defmethod present-object ((cpu gbc-cpu-state))
+  (values 'gbc-cpu-state
+          (format nil "#<GBC-CPU PC=$~4,'0X AF=$~4,'0X [~A] LY=~D>"
+                  (cpu-pc cpu) (cpu-af cpu) (%format-cpu-flags cpu) (cpu-ly cpu))))
+
+(defmethod present-object ((sp gbc-oam-sprite))
+  (values 'gbc-oam-sprite
+          (format nil "#<OAM #~D (~D,~D) tile=$~2,'0X B~D P~D>"
+                  (sprite-index sp) (- (sprite-x sp) 8) (- (sprite-y sp) 16)
+                  (sprite-tile sp) (sprite-vram-bank sp) (sprite-palette-index sp))))
+
+(defmethod present-object ((tile gbc-vram-tile))
+  (values 'gbc-vram-tile
+          (format nil "#<VRAM-TILE B~D:$~3,'0X @$~4,'0X>"
+                  (tile-bank tile) (tile-index tile) (tile-address tile))))
+
+(defmethod present-object ((pal gbc-palette))
+  (values 'gbc-palette
+          (format nil "#<GBC-PALETTE ~A #~D>" (palette-kind pal) (palette-index pal))))
+
+(defmethod present-object ((bp gbc-breakpoint))
+  (values 'gbc-breakpoint
+          (format nil "#<~A #~D $~4,'0X~@[ (~A)~]>"
+                  (if (eq (bp-kind bp) :watch) "WATCHPOINT" "BREAKPOINT")
+                  (bp-id bp) (bp-address bp) (bp-symbol-name bp))))
+
+(defmethod present-object ((sym gbc-symbol))
+  (values 'gbc-symbol
+          (format nil "#<SYM ~A ~:[~;~2,'0X:~]$~4,'0X>"
+                  (sym-name sym) (>= (sym-bank sym) 0) (sym-bank sym) (sym-address sym))))
+
+(defmethod present-object ((ev gbc-stop-event))
+  (values 'gbc-stop-event
+          (format nil "#<GBC-STOP ~A PC=$~4,'0X CYC=~D>"
+                  (stop-reason ev) (stop-pc ev) (stop-cycles-run ev))))
+
+(defmethod present-object ((slot gbc-save-slot))
+  (values 'gbc-save-slot
+          (format nil "#<SAVE-SLOT ~A F~D>" (slot-name slot) (slot-frame-count slot))))
+
+(defmethod describe-pointer-actions ((m gbc-machine))
+  (values (nth-value 1 (present-object m))
+          "Inspect GBC Machine" "Splice Machine into Listener" "Context Actions"))
+
+(defmethod describe-pointer-actions ((cpu gbc-cpu-state))
+  (values (nth-value 1 (present-object cpu))
+          "Inspect CPU Registers" "Splice CPU Snapshot" "Context Actions"))
+
+(defmethod describe-pointer-actions ((sp gbc-oam-sprite))
+  (values (nth-value 1 (present-object sp))
+          "Select / Inspect Sprite" "Splice Sprite into Listener" "Context Actions"))
+
+(defmethod describe-pointer-actions ((tile gbc-vram-tile))
+  (values (nth-value 1 (present-object tile))
+          "Inspect VRAM Tile" "Splice Tile into Listener" "Context Actions"))
+
+(defmethod describe-pointer-actions ((pal gbc-palette))
+  (values (nth-value 1 (present-object pal))
+          "Inspect CGB Palette" "Splice Palette into Listener" "Context Actions"))
+
+(defmethod describe-pointer-actions ((bp gbc-breakpoint))
+  (values (nth-value 1 (present-object bp))
+          "Inspect Breakpoint" "Splice Breakpoint into Listener" "Context Actions"))
+
+(defmethod describe-pointer-actions ((sym gbc-symbol))
+  (values (nth-value 1 (present-object sym))
+          "Inspect Symbol" "Splice Symbol into Listener" "Context Actions"))
+
+(defmethod describe-pointer-actions ((ev gbc-stop-event))
+  (values (nth-value 1 (present-object ev))
+          "Inspect Stop Event" "Splice Event into Listener" "Context Actions"))
+
+(defmethod inspect-object ((m gbc-machine) (body generix.apps::item-list))
+  (let* ((cpu (gbc-snapshot-cpu m))
+         (stop (gbc-last-stop m))
+         (bps (gbc-list-breakpoints m))
+         (wps (gbc-list-watchpoints m))
+         (slots (gbc-list-save-slots m))
+         (visible-sprites (remove-if-not #'sprite-visible-p (gbc-oam-entries m))))
+    (generix.apps::show-rows body
+      (append
+       (list (format nil "ROM   ~A   CRC32 $~8,'0X"
+                     (if (plusp (length (gbc-rom-title m))) (gbc-rom-title m) "(none)")
+                     (gbc-rom-crc32 m))
+             (format nil "Path  ~A" (or (gbc-rom-path m) "(in-memory / mock)"))
+             (format nil "Model ~(~A~)   State ~A   Open ~:[NO~;YES~]"
+                     (gbc-model m) (if (gbc-running-p m) "RUNNING" "PAUSED") (gbc-open-p m))
+             (format nil "Frame ~D   Cycles ~D   Keys $~2,'0X"
+                     (cpu-frame-count cpu) (cpu-total-cycles cpu) (gbc-key-mask m))
+             (format nil "Breakpoints ~D   Watchpoints ~D   Save slots ~D"
+                     (length bps) (length wps) (length slots))
+             (generix.apps::item (nth-value 1 (present-object cpu)) cpu 'gbc-cpu-state 'inspect-anything)
+             (generix.apps::item (nth-value 1 (present-object stop)) stop 'gbc-stop-event 'inspect-anything))
+       (loop for sp in visible-sprites repeat 8
+             collect (generix.apps::item (nth-value 1 (present-object sp))
+                                         sp 'gbc-oam-sprite 'inspect-anything))))))
+
+(defmethod inspect-object ((cpu gbc-cpu-state) (body generix.apps::item-list))
+  (generix.apps::show-rows body
+    (list (format nil "PC=$~4,'0X  SP=$~4,'0X  AF=$~4,'0X  BC=$~4,'0X  DE=$~4,'0X  HL=$~4,'0X"
+                  (cpu-pc cpu) (cpu-sp cpu) (cpu-af cpu) (cpu-bc cpu) (cpu-de cpu) (cpu-hl cpu))
+          (format nil "A=$~2,'0X F=$~2,'0X  B=$~2,'0X C=$~2,'0X  D=$~2,'0X E=$~2,'0X  H=$~2,'0X L=$~2,'0X"
+                  (cpu-a cpu) (cpu-f cpu) (cpu-b cpu) (cpu-c cpu)
+                  (cpu-d cpu) (cpu-e cpu) (cpu-h cpu) (cpu-l cpu))
+          (format nil "Flags [~A]   IME=~:[0~;1~]   HALT=~:[0~;1~]   Mode=~A~:[~; 2x~]"
+                  (%format-cpu-flags cpu) (cpu-ime-p cpu) (cpu-halted-p cpu)
+                  (if (cpu-cgb-mode-p cpu) "CGB" "DMG") (cpu-double-speed-p cpu))
+          (format nil "Banks  ROM0=~D  ROMX=~D  VRAM=~D  WRAM=~D  SRAM=~D"
+                  (cpu-rom0-bank cpu) (cpu-rom-bank cpu) (cpu-vram-bank cpu)
+                  (cpu-wram-bank cpu) (cpu-sram-bank cpu))
+          (format nil "PPU  LY=~D  LCDC=$~2,'0X  STAT=$~2,'0X  SCX=$~2,'0X  SCY=$~2,'0X  WX=$~2,'0X  WY=$~2,'0X"
+                  (cpu-ly cpu) (cpu-lcdc cpu) (cpu-stat cpu)
+                  (cpu-scx cpu) (cpu-scy cpu) (cpu-wx cpu) (cpu-wy cpu))
+          (format nil "IRQ  IF=$~2,'0X  IE=$~2,'0X" (cpu-if cpu) (cpu-ie cpu))
+          (format nil "Timing  Frame=~D  Cycles=~D  CPU=~,1F% (1s ~,1F%)"
+                  (cpu-frame-count cpu) (cpu-total-cycles cpu)
+                  (cpu-frame-usage cpu) (cpu-second-usage cpu)))))
+
+(defmethod inspect-object ((sp gbc-oam-sprite) (body generix.apps::item-list))
+  (generix.apps::show-rows body
+    (list (format nil "OAM Sprite #~D   OAM Addr $~4,'0X" (sprite-index sp) (sprite-oam-addr sp))
+          (format nil "Screen Pos (~D, ~D)   Raw OAM (X=~D, Y=~D)   Size 8x~D"
+                  (- (sprite-x sp) 8) (- (sprite-y sp) 16)
+                  (sprite-x sp) (sprite-y sp) (sprite-height sp))
+          (format nil "Tile $~2,'0X   VRAM Bank ~D   Palette OBJ~D"
+                  (sprite-tile sp) (sprite-vram-bank sp) (sprite-palette-index sp))
+          (format nil "Flags $~2,'0X   BG-Pri=~:[NO~;YES~]  X-Flip=~:[NO~;YES~]  Y-Flip=~:[NO~;YES~]"
+                  (sprite-flags sp) (sprite-bg-priority-p sp)
+                  (sprite-x-flip-p sp) (sprite-y-flip-p sp))
+          (format nil "Visible=~:[NO~;YES~]   Obscured=~:[NO~;YES~]"
+                  (sprite-visible-p sp) (sprite-obscured-p sp)))))
+
+(defmethod inspect-object ((tile gbc-vram-tile) (body generix.apps::item-list))
+  (generix.apps::show-rows body
+    (append
+     (list (format nil "VRAM Tile #$~3,'0X (~D)   Bank ~D   Addr $~4,'0X"
+                   (tile-index tile) (tile-index tile) (tile-bank tile) (tile-address tile))
+           (format nil "Pixel data: ~:[not loaded~;16 bytes (8x8 2bpp)~]"
+                   (and (vectorp (tile-pixels tile)) (>= (length (tile-pixels tile)) 16))))
+     (%tile-2bpp-ascii-rows (tile-pixels tile)))))
+
+(defmethod inspect-object ((pal gbc-palette) (body generix.apps::item-list))
+  (let ((bgra (palette-colors-bgra pal))
+        (rgb5 (palette-colors-rgb555 pal)))
+    (generix.apps::show-rows body
+      (cons (format nil "CGB ~A Palette #~D" (palette-kind pal) (palette-index pal))
+            (loop for c from 0 below 4
+                  for b = (if (< c (length bgra)) (aref bgra c) #xFF000000)
+                  for r5 = (if (< c (length rgb5)) (aref rgb5 c) 0)
+                  collect (format nil "Color ~D: ~A   RGB555 $~4,'0X  (R5=~2D G5=~2D B5=~2D)"
+                                  c (%bgra32->hex-rgb b) r5
+                                  (ldb (byte 5 0) r5) (ldb (byte 5 5) r5) (ldb (byte 5 10) r5)))))))
+
+(defmethod inspect-object ((bp gbc-breakpoint) (body generix.apps::item-list))
+  (generix.apps::show-rows body
+    (list (format nil "~A #~D   State ~:[DISABLED~;ENABLED~]"
+                  (if (eq (bp-kind bp) :watch) "Watchpoint" "Breakpoint")
+                  (bp-id bp) (bp-enabled-p bp))
+          (format nil "Address $~4,'0X   Bank ~:[ANY~;~2,'0X~]   Length ~D"
+                  (bp-address bp) (>= (bp-bank bp) 0) (bp-bank bp) (bp-length bp))
+          (format nil "Flags ~S   Symbol ~A"
+                  (bp-flags bp) (or (bp-symbol-name bp) "(none)")))))
+
+(defmethod inspect-object ((sym gbc-symbol) (body generix.apps::item-list))
+  (generix.apps::show-rows body
+    (list (format nil "Symbol  ~A" (sym-name sym))
+          (format nil "Address ~:[~;~2,'0X:~]$~4,'0X   Kind ~(~A~)"
+                  (>= (sym-bank sym) 0) (sym-bank sym) (sym-address sym) (sym-kind sym))
+          (format nil "Source  ~A~@[:~D~]"
+                  (or (sym-source-file sym) "(unknown)") (sym-source-line sym)))))
+
+(defmethod inspect-object ((ev gbc-stop-event) (body generix.apps::item-list))
+  (generix.apps::show-rows body
+    (list (format nil "Stop Reason  ~A" (stop-reason ev))
+          (format nil "PC $~4,'0X   Addr $~4,'0X   Bank $~2,'0X   Value $~2,'0X"
+                  (stop-pc ev) (stop-addr ev) (stop-bank ev) (stop-value ev))
+          (format nil "Breakpoint ID ~D   Cycles Run ~D"
+                  (stop-bp-id ev) (stop-cycles-run ev)))))
+
+;;; ---------------------------------------------------------------------------
+;;; 4. Studio App Class & Forward Declarations
+;;; ---------------------------------------------------------------------------
+
+(defclass gbc-studio-app (ui-window-app)
+  ((machine             :initarg :machine :initform nil :accessor studio-machine)
+   (owns-machine-p      :initform nil :accessor %studio-owns-machine-p)
+   (active-tab          :initarg :active-tab :initform :cpu :accessor studio-active-tab)
+   (selected-object     :initform nil :accessor studio-selected-object)
+   (selected-tile-rect  :initform nil :accessor %studio-selected-tile-rect)
+   (scale               :initarg :scale :initform 3 :accessor studio-scale)
+   (rom-path            :initarg :rom-path :initform nil :accessor studio-rom-path)
+   (status-message      :initarg :status-message :initform "Ready" :accessor studio-status-message)
+   ;; Internal cached state for zero-allocation idle frames
+   (state-revision      :initform 0 :accessor %studio-state-revision)
+   (memory-base         :initform #x0100 :accessor %studio-memory-base)
+   (symbol-filter       :initform "" :accessor %studio-symbol-filter)
+   (cached-cpu          :initform nil :accessor %studio-cached-cpu)
+   (cached-cpu-rev      :initform -1 :accessor %studio-cached-cpu-rev)
+   (cached-oam          :initform nil :accessor %studio-cached-oam)
+   (cached-oam-rev      :initform -1 :accessor %studio-cached-oam-rev)
+   (synced-oam-rev      :initform -1 :accessor %studio-synced-oam-rev)
+   (synced-breaks-rev   :initform -1 :accessor %studio-synced-breaks-rev)
+   (synced-syms-key     :initform nil :accessor %studio-synced-syms-key)
+   (last-tick-time      :initform nil :accessor %studio-last-tick-time)
+   (widget-table        :initform (make-hash-table :test #'equal) :reader %studio-widgets))
+  (:default-initargs :title "GBC Studio"))
+
+(declaim (ftype function %studio-sync %studio-select-object %studio-toggle-bp-at-pc
+                         %studio-toggle-bp-at-addr %studio-jump-memory
+                         %studio-apply-symbol-filter %studio-handle-shortcut))
+
+(defun %studio-widget (app id)
+  "Look up a named widget in APP by ID (O(1) hash table, fallback tree scan)."
+  (or (gethash id (%studio-widgets app))
+      (labels ((visit (node)
+                 (if (equal (ui-id node) id)
+                     node
+                     (and (typep node 'ui-container) (some #'visit (ui-children node))))))
+        (let ((found (visit (ui-app-root app))))
+          (when found (setf (gethash id (%studio-widgets app)) found))
+          found))))
+
+(defun %studio-register-widget (app node)
+  (when (ui-id node)
+    (setf (gethash (ui-id node) (%studio-widgets app)) node))
+  node)
+
+(defun %studio-bump-revision (app)
+  (incf (%studio-state-revision app)))
+
+(defun %studio-cpu (app)
+  "Return the cached GBC-CPU-STATE for APP's current revision (0 B when unchanged)."
+  (let ((rev (%studio-state-revision app)))
+    (if (and (%studio-cached-cpu app) (eql rev (%studio-cached-cpu-rev app)))
+        (%studio-cached-cpu app)
+        (let ((cpu (gbc-snapshot-cpu (studio-machine app))))
+          (setf (%studio-cached-cpu app) cpu
+                (%studio-cached-cpu-rev app) rev)
+          cpu))))
+
+(defun %studio-oam (app)
+  "Return the cached 40-entry OAM list for APP's current revision (0 B when unchanged)."
+  (let ((rev (%studio-state-revision app)))
+    (if (and (%studio-cached-oam app) (eql rev (%studio-cached-oam-rev app)))
+        (%studio-cached-oam app)
+        (let ((oam (gbc-oam-entries (studio-machine app))))
+          (setf (%studio-cached-oam app) oam
+                (%studio-cached-oam-rev app) rev)
+          oam))))
+
+(defmethod win:app-title ((app gbc-studio-app))
+  (let* ((m (studio-machine app))
+         (rom (and m (gbc-rom-title m))))
+    (if (and rom (plusp (length rom)))
+        (format nil "GBC Studio — ~A" rom)
+        "GBC Studio")))
+
+;;; ---------------------------------------------------------------------------
+;;; 5. Layout Helper Widgets (Zero-Overflow Labels, Scroll Panes, Tab Sync)
+;;; ---------------------------------------------------------------------------
+
+(defclass gbc-flex-label (ui-label) ())
+(defmethod ui-measure ((node gbc-flex-label) w h)
+  (declare (ignore w h))
+  (values 48 24))
+
+(defclass gbc-mono-strip (ui-node)
+  ((role :initarg :role :initform :normal :accessor strip-role))
+  (:default-initargs :min-w 120 :min-h 22))
+
+(defmethod ui-measure ((node gbc-mono-strip) w h)
+  (declare (ignore w h))
+  (values 120 22))
+
+(defmethod ui-render ((node gbc-mono-strip) canvas theme root)
+  (let ((x (ui-draw-x node root))
+        (y (ui-draw-y node root))
+        (w (ui-w node))
+        (h (ui-h node))
+        (cr (theme-chrome-ramp theme)))
+    (canvas-fill-bevel-rect canvas x y w h (theme-well-base theme)
+                            (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                            :bevel 1 :sunken-p t)
+    (canvas-draw-text canvas (ui-label-text node) (+ x 6) (+ y (max 2 (floor (- h 14) 2)))
+                      (case (strip-role node)
+                        (:ok (theme-ok-fg theme))
+                        (:warn (theme-warn-fg theme))
+                        (:err (theme-err-fg theme))
+                        (otherwise (theme-well-fg theme)))
+                      :font :mono-small)))
+
+(defclass gbc-scroll-pane (ui-scroll-view) ()
+  (:default-initargs :weight 1 :min-w 80 :min-h 60))
+
+(defmethod ui-measure ((view gbc-scroll-pane) w h)
+  (declare (ignore w h))
+  (values 80 60))
+
+(defclass gbc-fixed-scroll-pane (ui-scroll-view) ()
+  (:default-initargs :weight 0 :min-w 80 :min-h 96))
+
+(defmethod ui-measure ((view gbc-fixed-scroll-pane) w h)
+  (declare (ignore w h))
+  (values 80 (ui-min-h view)))
+
+(defclass gbc-inspector-tabs (ui-tab-view)
+  ((app :initarg :app :reader tabs-app)
+   (syncing-p :initform nil :accessor %tabs-syncing-p)))
+
+(defmethod (setf ui-selected-index) :after (value (n gbc-inspector-tabs))
+  (let ((app (tabs-app n)))
+    (when (and app (not (%tabs-syncing-p n)) (<= 0 value (1- (length *studio-tabs*))))
+      (let ((tab (aref *studio-tabs* value)))
+        (unless (eq tab (studio-active-tab app))
+          (setf (studio-active-tab app) tab)
+          (%studio-sync app))))))
+
+;;; ---------------------------------------------------------------------------
+;;; 6. Custom Widget 1: UI-GBC-SCREEN (160x144 LCD + Reticle + Joypad + Click)
+;;; ---------------------------------------------------------------------------
+
+(defclass ui-gbc-screen (ui-node)
+  ((app        :initarg :app :reader screen-app)
+   (blit-x     :initform 4 :accessor %screen-blit-x)
+   (blit-y     :initform 4 :accessor %screen-blit-y)
+   (blit-w     :initform +gbc-screen-width+ :accessor %screen-blit-w)
+   (blit-h     :initform +gbc-screen-height+ :accessor %screen-blit-h)
+   (blit-scale :initform 1 :accessor %screen-blit-scale))
+  (:default-initargs :focusable-p t :min-w 168 :min-h 152 :weight 1)
+  (:documentation "Motif-framed 160x144 GBC LCD widget with integer scaling, sprite/tile click hit-testing, and keyboard joypad input."))
+
+(defun %screen-blit-rect (node)
+  "Compute node-local (VALUES BX BY BW BH SCALE) for the centered integer-scaled GBC LCD."
+  (let* ((app (screen-app node))
+         (inner-w (max +gbc-screen-width+ (- (ui-w node) 12)))
+         (inner-h (max +gbc-screen-height+ (- (ui-h node) 12)))
+         (max-fit (max 1 (min 4
+                              (floor inner-w +gbc-screen-width+)
+                              (floor inner-h +gbc-screen-height+))))
+         (req (and app (studio-scale app)))
+         (sc (if (integerp req)
+                 (max 1 (min 4 req max-fit))
+                 max-fit))
+         (bw (* +gbc-screen-width+ sc))
+         (bh (* +gbc-screen-height+ sc))
+         (bx (max 4 (floor (- (ui-w node) bw) 2)))
+         (by (max 4 (floor (- (ui-h node) bh) 2))))
+    (setf (%screen-blit-x node) bx
+          (%screen-blit-y node) by
+          (%screen-blit-w node) bw
+          (%screen-blit-h node) bh
+          (%screen-blit-scale node) sc)
+    (values bx by bw bh sc)))
+
+(defmethod ui-layout :after ((node ui-gbc-screen) x y w h)
+  (declare (ignore x y w h))
+  (%screen-blit-rect node))
+
+(defmethod ui-render ((node ui-gbc-screen) canvas theme root)
+  (let* ((app (screen-app node))
+         (m (studio-machine app))
+         (dx (ui-draw-x node root))
+         (dy (ui-draw-y node root))
+         (w (ui-w node))
+         (h (ui-h node))
+         (cr (theme-chrome-ramp theme))
+         (ar (theme-active-ramp theme)))
+    ;; Outer sunken Motif bezel well
+    (canvas-fill-bevel-rect canvas dx dy w h #x101418FF
+                            (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                            :bevel 2 :sunken-p t)
+    (multiple-value-bind (bx by bw bh sc) (%screen-blit-rect node)
+      (let ((sx (+ dx bx))
+            (sy (+ dy by)))
+        ;; Inner LCD surround border (highlights with active accent when running)
+        (canvas-stroke-rect canvas (1- sx) (1- sy) (+ bw 2) (+ bh 2) 1
+                            (if (and m (gbc-running-p m))
+                                (bevel-ramp-base ar)
+                                (bevel-ramp-hi cr)))
+        (when (and m (gbc-open-p m))
+          ;; Zero-consing integer-scaled LCD blit
+          (gbc-blit-screen m canvas sx sy sc)
+          ;; Crisp selection reticle over selected OAM sprite or clicked BG tile
+          (let ((sel (studio-selected-object app)))
+            (with-canvas-clip (canvas sx sy bw bh)
+              (cond
+                ((typep sel 'gbc-oam-sprite)
+                 (let* ((ox (- (sprite-x sel) 8))
+                        (oy (- (sprite-y sel) 16))
+                        (rx (+ sx (* ox sc)))
+                        (ry (+ sy (* oy sc)))
+                        (rw (* 8 sc))
+                        (rh (* (sprite-height sel) sc)))
+                   (canvas-stroke-rect canvas (1- rx) (1- ry) (+ rw 2) (+ rh 2) 1 #x101418FF)
+                   (canvas-stroke-rect canvas rx ry rw rh (max 1 (min 2 sc)) (theme-warn-fg theme))
+                   (canvas-draw-corner-reticle canvas (- rx 2) (- ry 2) (+ rw 4) (+ rh 4)
+                                               (theme-ok-fg theme)
+                                               :arm (max 4 (* 2 sc)) :thickness 2)))
+                ((and (typep sel 'gbc-vram-tile) (%studio-selected-tile-rect app))
+                 (destructuring-bind (tx ty tw th) (%studio-selected-tile-rect app)
+                   (let ((rx (+ sx (* tx sc)))
+                         (ry (+ sy (* ty sc)))
+                         (rw (* tw sc))
+                         (rh (* th sc)))
+                     (canvas-stroke-rect canvas (1- rx) (1- ry) (+ rw 2) (+ rh 2) 1 #x101418FF)
+                     (canvas-stroke-rect canvas rx ry rw rh 1 (theme-syn-kw theme))
+                     (canvas-draw-corner-reticle canvas (- rx 1) (- ry 1) (+ rw 2) (+ rh 2)
+                                                 (theme-syn-kw theme)
+                                                 :arm (max 3 sc) :thickness 2))))))))))))
+
+(defmethod ui-pointer-action ((node ui-gbc-screen) (button (eql 272)))
+  (values :select "Click sprite or BG tile to inspect"))
+
+(defun %screen-local->gbc-pixel (node local-x local-y)
+  (multiple-value-bind (bx by bw bh sc) (%screen-blit-rect node)
+    (declare (ignore bw bh))
+    (let ((gx (floor (- local-x bx) sc))
+          (gy (floor (- local-y by) sc)))
+      (when (and (<= 0 gx (1- +gbc-screen-width+))
+                 (<= 0 gy (1- +gbc-screen-height+)))
+        (values gx gy)))))
+
+(defmethod ui-handle-pointer ((node ui-gbc-screen) phase x y button mods)
+  (declare (ignore mods))
+  (let* ((app (screen-app node))
+         (lx (- x (ui-x node)))
+         (ly (- y (ui-y node))))
+    (case phase
+      (:press
+       (multiple-value-bind (gx gy) (%screen-local->gbc-pixel node lx ly)
+         (cond
+           ((and (= button 272) gx gy)
+            (let ((hit (gbc-studio-hit-test-screen app gx gy :select t)))
+              (when hit (setf (ui-object node) hit)))
+            t)
+           ((and gx gy)
+            (let ((hit (gbc-studio-hit-test-screen app gx gy :select nil)))
+              (setf (ui-object node) (or hit (studio-machine app))))
+            nil)
+           (t (setf (ui-object node) (studio-machine app))
+              (= button 272)))))
+      (otherwise nil))))
+
+(defun %keysym->gbc-button (ks)
+  "Map XKB keysym to a GBC joypad button keyword, or NIL."
+  (case ks
+    ((#xFF52 #x77 #x57) :up)        ; Up, w, W
+    ((#xFF54 #x73 #x53) :down)      ; Down, s, S
+    ((#xFF51 #x61 #x41) :left)      ; Left, a, A
+    ((#xFF53 #x64 #x44) :right)     ; Right, d, D
+    ((#x7A #x5A #x6A #x4A) :a)      ; z, Z, j, J
+    ((#x78 #x58 #x6B #x4B) :b)      ; x, X, k, K
+    (#xFF0D :start)                 ; Return
+    ((#xFF08 #xFFE2) :select)       ; BackSpace, Shift_R
+    (otherwise nil)))
+
+(defun %studio-handle-shortcut (app ks mods)
+  "Handle global GBC Studio debugger/transport shortcuts (key press only). Return T if consumed."
+  (cond
+    ((and (zerop (logand mods #x4C)) (= ks #xFFC2)) ; F5
+     (gbc-studio-toggle-run app) t)
+    ((and (zerop (logand mods #x4C)) (= ks #xFFC3)) ; F6
+     (gbc-studio-step-frame app) t)
+    ((and (zerop (logand mods #x4C)) (= ks #xFFC4)) ; F7
+     (gbc-studio-step-instruction app) t)
+    ((and (zerop (logand mods #x4C)) (= ks #xFFC6)) ; F9
+     (%studio-toggle-bp-at-pc app) t)
+    ((and (logbitp 2 mods) (member ks '(#x72 #x52))) ; Ctrl+R
+     (gbc-studio-reload-rom app) t)
+    (t nil)))
+
+(defmethod ui-repeatable-key-p ((node ui-gbc-screen) ks mods)
+  (declare (ignore ks mods))
+  nil)
+
+(defmethod ui-handle-key ((node ui-gbc-screen) kc ks mods state)
+  (declare (ignore kc))
+  (let* ((app (screen-app node))
+         (m (studio-machine app)))
+    (when (and (= state 1) (%studio-handle-shortcut app ks mods))
+      (return-from ui-handle-key t))
+    (let ((btn (%keysym->gbc-button ks)))
+      (when (and btn m (gbc-open-p m)
+                 (or (= ks #xFFE2) (zerop (logand mods #x4C))))
+        (gbc-set-button m btn (/= state 0))
+        (ui-invalidate node)
+        t))))
+
+;;; ---------------------------------------------------------------------------
+;;; 7. Custom Widget 2: UI-GBC-TILESET (256x192 CGB 2-Bank VRAM Tileset)
+;;; ---------------------------------------------------------------------------
+
+(defclass ui-gbc-tileset (ui-node)
+  ((app           :initarg :app :reader tileset-app)
+   (palette-mode  :initarg :palette-mode :initform :auto :accessor tileset-palette-mode)
+   (palette-index :initarg :palette-index :initform 0 :accessor tileset-palette-index)
+   (cached-octets :initform nil :accessor %tileset-cached-octets)
+   (cached-rev    :initform -1 :accessor %tileset-cached-rev)
+   (cached-pmode  :initform nil :accessor %tileset-cached-pmode)
+   (blit-x        :initform 4 :accessor %tileset-blit-x)
+   (blit-y        :initform 4 :accessor %tileset-blit-y)
+   (blit-scale    :initform 1 :accessor %tileset-blit-scale))
+  (:default-initargs :focusable-p t :min-w 264 :min-h 200 :weight 1)
+  (:documentation "256x192 CGB 2-bank VRAM tileset viewer with cached BGRA octets and click-to-inspect tiles."))
+
+(defun %tileset-ensure-cache (node)
+  (let* ((app (tileset-app node))
+         (rev (%studio-state-revision app))
+         (pmode (tileset-palette-mode node))
+         (m (studio-machine app)))
+    (when (and m (gbc-open-p m)
+               (or (null (%tileset-cached-octets node))
+                   (/= rev (%tileset-cached-rev node))
+                   (not (eq pmode (%tileset-cached-pmode node)))))
+      (setf (%tileset-cached-octets node)
+            (gbc-render-tileset m :palette-mode pmode
+                                  :palette-index (tileset-palette-index node))
+            (%tileset-cached-rev node) rev
+            (%tileset-cached-pmode node) pmode))
+    (%tileset-cached-octets node)))
+
+(defun %tileset-blit-rect (node)
+  (let* ((inner-w (max +gbc-tileset-width+ (- (ui-w node) 8)))
+         (inner-h (max +gbc-tileset-height+ (- (ui-h node) 8)))
+         (sc (max 1 (min 2
+                         (floor inner-w +gbc-tileset-width+)
+                         (floor inner-h +gbc-tileset-height+))))
+         (bw (* +gbc-tileset-width+ sc))
+         (bh (* +gbc-tileset-height+ sc))
+         (bx (max 4 (floor (- (ui-w node) bw) 2)))
+         (by (max 4 (floor (- (ui-h node) bh) 2))))
+    (setf (%tileset-blit-x node) bx
+          (%tileset-blit-y node) by
+          (%tileset-blit-scale node) sc)
+    (values bx by bw bh sc)))
+
+(defmethod ui-render ((node ui-gbc-tileset) canvas theme root)
+  (let* ((app (tileset-app node))
+         (dx (ui-draw-x node root))
+         (dy (ui-draw-y node root))
+         (w (ui-w node))
+         (h (ui-h node))
+         (cr (theme-chrome-ramp theme))
+         (octets (%tileset-ensure-cache node)))
+    (canvas-fill-bevel-rect canvas dx dy w h (theme-well-base theme)
+                            (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                            :bevel 2 :sunken-p t)
+    (multiple-value-bind (bx by bw bh sc) (%tileset-blit-rect node)
+      (let ((sx (+ dx bx))
+            (sy (+ dy by)))
+        (when octets
+          (%pure-lisp-blit-bgra octets +gbc-tileset-width+ +gbc-tileset-height+
+                                canvas sx sy sc))
+        ;; Bank 0 | Bank 1 center divider
+        (canvas-fill-rect canvas (+ sx (* 128 sc)) sy 1 bh (theme-warn-fg theme))
+        (canvas-stroke-rect canvas (1- sx) (1- sy) (+ bw 2) (+ bh 2) 1 (bevel-ramp-hi cr))
+        ;; Highlight selected VRAM tile
+        (let ((sel (studio-selected-object app)))
+          (when (and (typep sel 'gbc-vram-tile)
+                     (<= 0 (tile-index sel) 383))
+            (let* ((col (+ (if (plusp (tile-bank sel)) 16 0)
+                           (mod (tile-index sel) 16)))
+                   (row (floor (tile-index sel) 16))
+                   (rx (+ sx (* col 8 sc)))
+                   (ry (+ sy (* row 8 sc)))
+                   (sz (* 8 sc)))
+              (canvas-stroke-rect canvas rx ry sz sz (max 1 sc) (theme-ok-fg theme)))))))))
+
+(defmethod ui-pointer-action ((node ui-gbc-tileset) (button (eql 272)))
+  (values :select "Click 8x8 tile to inspect VRAM tile"))
+
+(defun %tileset-hit-tile (node local-x local-y)
+  (multiple-value-bind (bx by bw bh sc) (%tileset-blit-rect node)
+    (declare (ignore bw bh))
+    (let ((px (floor (- local-x bx) sc))
+          (py (floor (- local-y by) sc)))
+      (when (and (<= 0 px (1- +gbc-tileset-width+))
+                 (<= 0 py (1- +gbc-tileset-height+)))
+        (let* ((col (ash px -3))
+               (row (ash py -3))
+               (bank (if (>= col 16) 1 0))
+               (tile-idx (+ (* row 16) (mod col 16)))
+               (addr (+ #x8000 (* tile-idx 16)))
+               (vram-off (+ (* bank #x2000) (* tile-idx 16)))
+               (m (studio-machine (tileset-app node)))
+               (pixels (and m (gbc-read-region m :vram vram-off 16))))
+          (make-instance 'gbc-vram-tile
+                         :bank bank :index tile-idx :address addr :pixels pixels))))))
+
+(defmethod ui-handle-pointer ((node ui-gbc-tileset) phase x y button mods)
+  (declare (ignore mods))
+  (when (eq phase :press)
+    (let ((tile (%tileset-hit-tile node (- x (ui-x node)) (- y (ui-y node)))))
+      (when tile
+        (setf (ui-object node) tile)
+        (when (= button 272)
+          (setf (%studio-selected-tile-rect (tileset-app node)) nil)
+          (%studio-select-object (tileset-app node) tile)
+          t)))))
+
+;;; ---------------------------------------------------------------------------
+;;; 8. Custom Widget 3: UI-GBC-PALETTES (8 BG + 8 OBJ CGB 4-Swatch Strips)
+;;; ---------------------------------------------------------------------------
+
+(defclass ui-gbc-palettes (ui-node)
+  ((app        :initarg :app :reader palettes-app)
+   (cached-bg  :initform nil :accessor %palettes-cached-bg)
+   (cached-obj :initform nil :accessor %palettes-cached-obj)
+   (cached-rev :initform -1 :accessor %palettes-cached-rev))
+  (:default-initargs :focusable-p t :min-w 264 :min-h 188)
+  (:documentation "Interactive 8 BG + 8 OBJ Game Boy Color palette swatch table."))
+
+(defun %palettes-ensure-cache (node)
+  (let* ((app (palettes-app node))
+         (rev (%studio-state-revision app))
+         (m (studio-machine app)))
+    (when (and m (gbc-open-p m)
+               (or (null (%palettes-cached-bg node))
+                   (/= rev (%palettes-cached-rev node))))
+      (multiple-value-bind (bg obj) (gbc-palettes m)
+        (setf (%palettes-cached-bg node) bg
+              (%palettes-cached-obj node) obj
+              (%palettes-cached-rev node) rev)))
+    (values (%palettes-cached-bg node) (%palettes-cached-obj node))))
+
+(defun %palette-row-rect (node kind index)
+  "Node-local (VALUES X Y W H) for palette KIND (:BG or :OBJ) row INDEX (0..7)."
+  (let* ((w (ui-w node))
+         (two-col (>= w 260))
+         (pad 6)
+         (hdr 18)
+         (row-h 20))
+    (if two-col
+        (let* ((gap 10)
+               (col-w (max 96 (floor (- w (* 2 pad) gap) 2)))
+               (rx (if (eq kind :bg) pad (+ pad col-w gap)))
+               (ry (+ pad hdr (* index row-h))))
+          (values rx ry col-w (1- row-h)))
+        (let* ((col-w (max 96 (- w (* 2 pad))))
+               (ry (+ pad hdr (* (+ index (if (eq kind :obj) 9 0)) row-h))))
+          (values pad ry col-w (1- row-h))))))
+
+(defun %palette-at (node local-x local-y)
+  (multiple-value-bind (bg obj) (%palettes-ensure-cache node)
+    (loop for (kind . pals) in (list (cons :bg bg) (cons :obj obj)) do
+      (loop for pal in pals for idx from 0 do
+        (multiple-value-bind (rx ry rw rh) (%palette-row-rect node kind idx)
+          (when (and (<= rx local-x) (< local-x (+ rx rw))
+                     (<= ry local-y) (< local-y (+ ry rh)))
+            (return-from %palette-at pal)))))
+    nil))
+
+(defparameter *bg-palette-labels* #("BG0" "BG1" "BG2" "BG3" "BG4" "BG5" "BG6" "BG7"))
+(defparameter *obj-palette-labels* #("OB0" "OB1" "OB2" "OB3" "OB4" "OB5" "OB6" "OB7"))
+
+(defmethod ui-render ((node ui-gbc-palettes) canvas theme root)
+  (let* ((app (palettes-app node))
+         (sel (studio-selected-object app))
+         (dx (ui-draw-x node root))
+         (dy (ui-draw-y node root))
+         (w (ui-w node))
+         (h (ui-h node))
+         (cr (theme-chrome-ramp theme))
+         (ar (theme-active-ramp theme))
+         (two-col (>= w 260))
+         (pad 6)
+         (gap 10)
+         (col-w (if two-col (max 96 (floor (- w (* 2 pad) gap) 2)) (max 96 (- w (* 2 pad))))))
+    (canvas-fill-bevel-rect canvas dx dy w h (theme-well-base theme)
+                            (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                            :bevel 2 :sunken-p t)
+    ;; Column headers
+    (canvas-draw-text canvas "BG Palettes (0-7)" (+ dx pad) (+ dy pad)
+                      (theme-syn-kw theme) :font :ui-small)
+    (when two-col
+      (canvas-draw-text canvas "OBJ Palettes (0-7)" (+ dx pad col-w gap) (+ dy pad)
+                        (theme-syn-def theme) :font :ui-small))
+    (multiple-value-bind (bg obj) (%palettes-ensure-cache node)
+      (dolist (group (list (list :bg *bg-palette-labels* bg)
+                           (list :obj *obj-palette-labels* obj)))
+        (destructuring-bind (kind labels pals) group
+          (loop for pal in pals for idx from 0 do
+            (multiple-value-bind (rx ry rw rh) (%palette-row-rect node kind idx)
+              (let* ((px (+ dx rx))
+                     (py (+ dy ry))
+                     (selected-p (and (typep sel 'gbc-palette)
+                                      (eq (palette-kind sel) kind)
+                                      (= (palette-index sel) idx)))
+                     (label-w 34)
+                     (sw-area (max 40 (- rw label-w 6)))
+                     (sw-w (max 8 (floor (- sw-area 12) 4)))
+                     (sw-h (max 10 (- rh 4)))
+                     (bgra-vec (palette-colors-bgra pal)))
+                (when selected-p
+                  (canvas-fill-rect canvas px py rw rh (bevel-ramp-sel ar))
+                  (canvas-stroke-rect canvas px py rw rh 1 (theme-warn-fg theme)))
+                (canvas-draw-text canvas (svref labels idx)
+                                  (+ px 4) (+ py 3)
+                                  (if selected-p (bevel-ramp-fg ar) (theme-well-fg theme))
+                                  :font :mono-small)
+                (dotimes (c 4)
+                  (let* ((sx (+ px label-w (* c (+ sw-w 3))))
+                         (sy (+ py 2))
+                         (col (if (< c (length bgra-vec))
+                                  (%bgra32->rgba32 (aref bgra-vec c))
+                                  #x000000FF)))
+                    (canvas-fill-bevel-rect canvas sx sy sw-w sw-h col
+                                            (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                            :bevel 1)))))))))))
+
+(defmethod ui-pointer-action ((node ui-gbc-palettes) (button (eql 272)))
+  (values :select "Click palette row to inspect CGB palette"))
+
+(defmethod ui-handle-pointer ((node ui-gbc-palettes) phase x y button mods)
+  (declare (ignore mods))
+  (when (eq phase :press)
+    (let ((pal (%palette-at node (- x (ui-x node)) (- y (ui-y node)))))
+      (when pal
+        (setf (ui-object node) pal)
+        (when (= button 272)
+          (%studio-select-object (palettes-app node) pal)
+          t)))))
+
+;;; ---------------------------------------------------------------------------
+;;; 9. CPU / Disassembly & Hex Memory Inspector Custom Views
+;;; ---------------------------------------------------------------------------
+
+(defclass ui-gbc-cpu-view (ui-node)
+  ((app          :initarg :app :reader cpu-view-app)
+   (cached-rev   :initform -1 :accessor %cpu-view-cached-rev)
+   (cached-lines :initform nil :accessor %cpu-view-cached-lines)
+   (disasm-y     :initform 138 :accessor %cpu-view-disasm-y))
+  (:default-initargs :focusable-p t :min-w 320 :min-h 240 :weight 1))
+
+(defun %cpu-view-ensure-disasm (node)
+  (let* ((app (cpu-view-app node))
+         (rev (%studio-state-revision app)))
+    (unless (eql rev (%cpu-view-cached-rev node))
+      (let* ((m (studio-machine app))
+             (cpu (%studio-cpu app))
+             (pc (cpu-pc cpu))
+             (bps (gbc-list-breakpoints m))
+             (insns (%studio-disassemble-range m pc 26)))
+        (setf (%cpu-view-cached-lines node)
+              (loop for insn in insns
+                    for addr = (insn-address insn)
+                    collect (list addr
+                                  (%studio-format-instruction insn)
+                                  (and (find addr bps :key #'bp-address) t)
+                                  (= addr pc)))
+              (%cpu-view-cached-rev node) rev)))
+    (%cpu-view-cached-lines node)))
+
+(defmethod ui-render ((node ui-gbc-cpu-view) canvas theme root)
+  (let* ((app (cpu-view-app node))
+         (m (studio-machine app))
+         (cpu (%studio-cpu app))
+         (dx (ui-draw-x node root))
+         (dy (ui-draw-y node root))
+         (w (ui-w node))
+         (h (ui-h node))
+         (cr (theme-chrome-ramp theme))
+         (hdr-h 124)
+         (dis-y (+ hdr-h 6)))
+    (setf (%cpu-view-disasm-y node) dis-y)
+    ;; Top register & PPU well
+    (canvas-fill-bevel-rect canvas dx dy w hdr-h (theme-well-base theme)
+                            (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                            :bevel 2 :sunken-p t)
+    (let ((lx (+ dx 8))
+          (y (+ dy 7))
+          (fg (theme-well-fg theme))
+          (kw (theme-syn-kw theme))
+          (num (theme-syn-num theme)))
+      (canvas-draw-text canvas
+                        (format nil "PC:$~4,'0X  SP:$~4,'0X  AF:$~4,'0X (A:$~2,'0X F:$~2,'0X)"
+                                (cpu-pc cpu) (cpu-sp cpu) (cpu-af cpu) (cpu-a cpu) (cpu-f cpu))
+                        lx y (theme-syn-def theme) :font :mono)
+      (incf y 18)
+      (canvas-draw-text canvas
+                        (format nil "BC:$~4,'0X  DE:$~4,'0X  HL:$~4,'0X   IME:~:[0~;1~] HALT:~:[0~;1~] ~A~:[~; 2x~]"
+                                (cpu-bc cpu) (cpu-de cpu) (cpu-hl cpu)
+                                (cpu-ime-p cpu) (cpu-halted-p cpu)
+                                (if (cpu-cgb-mode-p cpu) "CGB" "DMG")
+                                (cpu-double-speed-p cpu))
+                        lx y fg :font :mono)
+      (incf y 18)
+      ;; Flags badges
+      (canvas-draw-text canvas "FLAGS:" lx y kw :font :mono)
+      (loop for (name active) in (list (list "Z" (cpu-flag-z-p cpu))
+                                       (list "N" (cpu-flag-n-p cpu))
+                                       (list "H" (cpu-flag-h-p cpu))
+                                       (list "C" (cpu-flag-c-p cpu)))
+            for fx from (+ lx 56) by 28 do
+              (canvas-fill-rect canvas fx (1- y) 22 15
+                                (if active (theme-cur-line-bg theme) (theme-gutter-bg theme)))
+              (canvas-draw-text canvas name (+ fx 7) y
+                                (if active (theme-ok-fg theme) (theme-muted-fg theme))
+                                :font :mono-bold))
+      (canvas-draw-text canvas
+                        (format nil "LY:~3D  ROM0:~2,'0X ROMX:~2,'0X WRAM:~D VRAM:~D"
+                                (cpu-ly cpu) (cpu-rom0-bank cpu) (cpu-rom-bank cpu)
+                                (cpu-wram-bank cpu) (cpu-vram-bank cpu))
+                        (+ lx 176) y num :font :mono-small)
+      (incf y 20)
+      (canvas-draw-text canvas
+                        (format nil "LCDC:$~2,'0X STAT:$~2,'0X SCX:$~2,'0X SCY:$~2,'0X WX:$~2,'0X WY:$~2,'0X IF:$~2,'0X IE:$~2,'0X"
+                                (cpu-lcdc cpu) (cpu-stat cpu) (cpu-scx cpu) (cpu-scy cpu)
+                                (cpu-wx cpu) (cpu-wy cpu) (cpu-if cpu) (cpu-ie cpu))
+                        lx y kw :font :mono-small)
+      (incf y 18)
+      (canvas-draw-text canvas
+                        (format nil "Frame:~D  Cycles:~D  CPU:~,1F% (1s:~,1F%)  PC=~A"
+                                (cpu-frame-count cpu) (cpu-total-cycles cpu)
+                                (cpu-frame-usage cpu) (cpu-second-usage cpu)
+                                (%studio-format-addr-with-symbol m (cpu-pc cpu) (cpu-rom-bank cpu)))
+                        lx y (theme-muted-fg theme) :font :mono-small))
+    ;; Bottom disassembly well
+    (let ((dis-h (max 40 (- h dis-y))))
+      (canvas-fill-bevel-rect canvas dx (+ dy dis-y) w dis-h (theme-well-base theme)
+                              (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                              :bevel 2 :sunken-p t)
+      (canvas-draw-text canvas "SM83 Disassembly (click row to toggle BP)"
+                        (+ dx 8) (+ dy dis-y 4) (theme-muted-fg theme) :font :ui-small)
+      (let ((lines (%cpu-view-ensure-disasm node))
+            (row-h 18)
+            (start-y (+ dy dis-y 22))
+            (max-y (+ dy dis-y dis-h -16)))
+        (loop for (nil text bp-p pc-p) in lines
+              for ry from start-y by row-h
+              while (<= ry max-y) do
+                (when pc-p
+                  (canvas-fill-rect canvas (+ dx 3) (- ry 2) (- w 6) row-h (theme-cur-line-bg theme)))
+                (when bp-p
+                  (canvas-draw-text canvas "*" (+ dx 6) ry (theme-err-fg theme) :font :mono-bold))
+                (when pc-p
+                  (canvas-draw-text canvas ">" (+ dx 16) ry (theme-ok-fg theme) :font :mono-bold))
+                (canvas-draw-text canvas text (+ dx 28) ry
+                                  (cond (pc-p (theme-ok-fg theme))
+                                        (bp-p (theme-err-fg theme))
+                                        (t (theme-well-fg theme)))
+                                  :font :mono-small))))))
+
+(defmethod ui-pointer-action ((node ui-gbc-cpu-view) (button (eql 272)))
+  (values :toggle "Click disassembly row to toggle breakpoint"))
+
+(defmethod ui-handle-pointer ((node ui-gbc-cpu-view) phase x y button mods)
+  (declare (ignore mods))
+  (when (and (eq phase :press) (= button 272))
+    (let* ((ly (- y (ui-y node)))
+           (rel (- ly (+ (%cpu-view-disasm-y node) 22))))
+      (when (>= rel 0)
+        (let* ((idx (floor rel 18))
+               (entry (nth idx (%cpu-view-ensure-disasm node))))
+          (when entry
+            (%studio-toggle-bp-at-addr (cpu-view-app node) (first entry))
+            t))))))
+
+(defclass ui-gbc-hex-view (ui-node)
+  ((app          :initarg :app :reader hex-view-app)
+   (cached-rev   :initform -1 :accessor %hex-cached-rev)
+   (cached-base  :initform -1 :accessor %hex-cached-base)
+   (cached-lines :initform nil :accessor %hex-cached-lines))
+  (:default-initargs :focusable-p t :min-w 320 :min-h 140 :weight 1))
+
+(defun %hex-ensure-lines (node)
+  (let* ((app (hex-view-app node))
+         (rev (%studio-state-revision app))
+         (base (%studio-memory-base app)))
+    (unless (and (eql rev (%hex-cached-rev node))
+                 (eql base (%hex-cached-base node)))
+      (let ((m (studio-machine app))
+            (rows nil))
+        (dotimes (r 24)
+          (let ((row-addr (logand (+ base (* r 16)) #xFFFF)))
+            (push
+             (with-output-to-string (out)
+               (format out "$~4,'0X: " row-addr)
+               (let ((ascii (make-string 16 :initial-element #\.)))
+                 (dotimes (c 16)
+                   (let ((b (gbc-read-u8 m (logand (+ row-addr c) #xFFFF))))
+                     (format out "~2,'0X " b)
+                     (when (= (mod c 4) 3) (write-char #\Space out))
+                     (setf (char ascii c) (if (<= 32 b 126) (code-char b) #\.))))
+                 (format out "|~A|" ascii)))
+             rows)))
+        (setf (%hex-cached-lines node) (nreverse rows)
+              (%hex-cached-rev node) rev
+              (%hex-cached-base node) base)))
+    (%hex-cached-lines node)))
+
+(defmethod ui-render ((node ui-gbc-hex-view) canvas theme root)
+  (let* ((dx (ui-draw-x node root))
+         (dy (ui-draw-y node root))
+         (w (ui-w node))
+         (h (ui-h node))
+         (cr (theme-chrome-ramp theme))
+         (lines (%hex-ensure-lines node)))
+    (canvas-fill-bevel-rect canvas dx dy w h (theme-well-base theme)
+                            (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                            :bevel 2 :sunken-p t)
+    (loop for line in lines
+          for ry from (+ dy 6) by 17
+          while (<= (+ ry 15) (+ dy h -4)) do
+            (canvas-draw-text canvas line (+ dx 8) ry (theme-well-fg theme) :font :mono-small))))
+
+(defmethod ui-handle-scroll ((node ui-gbc-hex-view) dx dy discrete)
+  (declare (ignore dx))
+  (let ((steps (win:normalize-scroll-steps dy discrete)))
+    (when (/= steps 0)
+      (%studio-jump-memory (hex-view-app node)
+                           (max 0 (min #xFF00 (+ (%studio-memory-base (hex-view-app node))
+                                                 (* steps 16)))))
+      t)))
+
+(defmethod ui-handle-key ((node ui-gbc-hex-view) kc ks mods state)
+  (declare (ignore kc mods))
+  (when (= state 1)
+    (let* ((app (hex-view-app node))
+           (base (%studio-memory-base app))
+           (next (case ks
+                   (#xFF52 (max 0 (- base 16)))
+                   (#xFF54 (min #xFF00 (+ base 16)))
+                   (#xFF55 (max 0 (- base #x100)))
+                   (#xFF56 (min #xFF00 (+ base #x100)))
+                   (#xFF50 0)
+                   (#xFF57 #xFF00))))
+      (when next
+        (%studio-jump-memory app next)
+        t))))
+
+;;; ---------------------------------------------------------------------------
+;;; 10. Core Studio Actions & Public Control API
+;;; ---------------------------------------------------------------------------
+
+(defun %studio-select-object (app obj)
+  "Select live GBC domain presentation OBJ on APP and refresh selection banner/screen."
+  (setf (studio-selected-object app) obj)
+  (let ((chip (%studio-widget app :selection-chip))
+        (screen (%studio-widget app :screen)))
+    (when chip
+      (multiple-value-bind (pt lbl) (present-object obj)
+        (setf (ui-object chip) obj
+              (ui-ptype chip) (or pt 'presentation-object)
+              (ui-label-text chip) (or lbl "Nothing selected"))))
+    (when screen
+      (setf (ui-object screen) (or obj (studio-machine app)))
+      (ui-invalidate screen)))
+  (let ((vram-detail (%studio-widget app :vram-detail))
+        (tileset (%studio-widget app :tileset))
+        (palettes (%studio-widget app :palettes)))
+    (when vram-detail
+      (setf (ui-label-text vram-detail)
+            (if obj (or (nth-value 1 (present-object obj)) "") "Click a tile or palette to inspect")))
+    (when tileset (ui-invalidate tileset))
+    (when palettes (ui-invalidate palettes)))
+  (let ((oam-table (%studio-widget app :oam-table)))
+    (when (and oam-table (typep obj 'gbc-oam-sprite))
+      (setf (ui-value oam-table) obj)
+      (ui-invalidate oam-table)))
+  obj)
+
+(defun gbc-studio-hit-test-screen (app px py &key (select t))
+  "Hit-test GBC LCD pixel (PX, PY) in 0..159 x 0..143.
+Checks visible OAM sprites first (screen-x = sprite-x - 8, screen-y = sprite-y - 16),
+else resolves the BG tile under ((PX + SCX) mod 256, (PY + SCY) mod 256).
+When SELECT is true (default), selects the hit live object on APP."
+  (unless (and (integerp px) (integerp py)
+               (<= 0 px (1- +gbc-screen-width+))
+               (<= 0 py (1- +gbc-screen-height+)))
+    (return-from gbc-studio-hit-test-screen nil))
+  (let ((m (studio-machine app)))
+    (unless (and m (gbc-open-p m))
+      (return-from gbc-studio-hit-test-screen nil))
+    ;; 1. Visible OAM sprites first (lowest OAM index has priority in CGB)
+    (dolist (sp (%studio-oam app))
+      (when (sprite-visible-p sp)
+        (let ((sx (- (sprite-x sp) 8))
+              (sy (- (sprite-y sp) 16))
+              (h (sprite-height sp)))
+          (when (and (<= sx px) (< px (+ sx 8))
+                     (<= sy py) (< py (+ sy h)))
+            (when select
+              (setf (%studio-selected-tile-rect app) nil)
+              (%studio-select-object app sp))
+            (return-from gbc-studio-hit-test-screen sp)))))
+    ;; 2. Background tile under (px + SCX, py + SCY)
+    (let* ((cpu (%studio-cpu app))
+           (lcdc (cpu-lcdc cpu))
+           (scx (cpu-scx cpu))
+           (scy (cpu-scy cpu))
+           (map-x (logand (+ px scx) #xFF))
+           (map-y (logand (+ py scy) #xFF))
+           (tile-col (ash map-x -3))
+           (tile-row (ash map-y -3))
+           (map-vram-base (if (logbitp 3 lcdc) #x1C00 #x1800))
+           (map-bus-base (if (logbitp 3 lcdc) #x9C00 #x9800))
+           (map-idx (+ (* tile-row 32) tile-col))
+           (map-off (+ map-vram-base map-idx))
+           (tile-vec (gbc-read-region m :vram map-off 1))
+           (raw-idx (if (plusp (length tile-vec))
+                        (aref tile-vec 0)
+                        (gbc-read-u8 m (+ map-bus-base map-idx))))
+           (vram-size (gbc-region-size m :vram))
+           (attr-vec (when (and (cpu-cgb-mode-p cpu) (>= vram-size #x4000))
+                       (gbc-read-region m :vram (+ #x2000 map-off) 1)))
+           (vram-bank (if (and attr-vec (plusp (length attr-vec)))
+                          (ldb (byte 1 3) (aref attr-vec 0))
+                          0))
+           (unsigned-mode (logbitp 4 lcdc))
+           (tile-addr (if unsigned-mode
+                          (+ #x8000 (* raw-idx 16))
+                          (if (< raw-idx 128)
+                              (+ #x9000 (* raw-idx 16))
+                              (+ #x8800 (* (- raw-idx 128) 16)))))
+           (norm-idx (floor (- tile-addr #x8000) 16))
+           (pixels (gbc-read-region m :vram (+ (* vram-bank #x2000) (- tile-addr #x8000)) 16))
+           (tile (make-instance 'gbc-vram-tile
+                                :bank vram-bank :index norm-idx
+                                :address tile-addr :pixels pixels)))
+      (when select
+        ;; Align 8x8 BG tile reticle to screen space taking SCX/SCY offset into account
+        (let ((rx (- px (logand map-x 7)))
+              (ry (- py (logand map-y 7))))
+          (setf (%studio-selected-tile-rect app) (list rx ry 8 8)))
+        (%studio-select-object app tile))
+      tile)))
+
+(defun %studio-set-label (app id text)
+  (let ((node (%studio-widget app id)))
+    (when (and node (not (equal text (ui-label-text node))))
+      (setf (ui-label-text node) text))))
+
+(defun %studio-sync-oam-table (app)
+  (let ((rev (%studio-state-revision app)))
+    (unless (eql rev (%studio-synced-oam-rev app))
+      (let* ((oam (%studio-oam app))
+             (table (%studio-widget app :oam-table))
+             (vis-count (count-if #'sprite-visible-p oam))
+             (height (if (logbitp 2 (cpu-lcdc (%studio-cpu app))) 16 8)))
+        (%studio-set-label app :oam-summary
+                           (format nil "OAM Sprites: 40 total, ~D visible (8x~D mode)" vis-count height))
+        (when table
+          (setf (ui-rows table)
+                (loop for sp in oam
+                      for vis = (sprite-visible-p sp)
+                      collect (list sp
+                                    (format nil "~2D" (sprite-index sp))
+                                    (format nil "~3D" (- (sprite-x sp) 8))
+                                    (format nil "~3D" (- (sprite-y sp) 16))
+                                    (format nil "$~2,'0X" (sprite-tile sp))
+                                    (format nil "B~D" (sprite-vram-bank sp))
+                                    (format nil "P~D" (sprite-palette-index sp))
+                                    (%format-sprite-flags sp)
+                                    (if vis "VIS" "OFF")))))
+        (setf (%studio-synced-oam-rev app) rev)))))
+
+(defun %studio-sync-breaks-tab (app)
+  (let ((rev (%studio-state-revision app)))
+    (unless (eql rev (%studio-synced-breaks-rev app))
+      (let* ((m (studio-machine app))
+             (bps (append (gbc-list-breakpoints m) (gbc-list-watchpoints m)))
+             (table (%studio-widget app :breaks-table))
+             (stop (gbc-last-stop m))
+             (stop-chip (%studio-widget app :stop-event-chip)))
+        (when table
+          (setf (ui-rows table)
+                (if bps
+                    (loop for bp in bps
+                          collect (list bp
+                                        (format nil "#~D" (bp-id bp))
+                                        (if (eq (bp-kind bp) :watch) "WP" "BP")
+                                        (format nil "$~4,'0X" (bp-address bp))
+                                        (if (>= (bp-bank bp) 0) (format nil "$~2,'0X" (bp-bank bp)) "ANY")
+                                        (or (bp-symbol-name bp) "-")
+                                        (if (bp-enabled-p bp) "ON" "OFF")))
+                    (list (list m "-" "-" "-" "-" "No breakpoints" "-")))))
+        (%studio-set-label app :stop-event-1
+                           (format nil "Last Stop: ~A  PC=$~4,'0X  Addr=$~4,'0X  Bank=$~2,'0X"
+                                   (stop-reason stop) (stop-pc stop)
+                                   (stop-addr stop) (stop-bank stop)))
+        (%studio-set-label app :stop-event-2
+                           (format nil "BP ID: ~D   Val: $~2,'0X   Cycles Run: ~D   Slots: ~D"
+                                   (stop-bp-id stop) (stop-value stop)
+                                   (stop-cycles-run stop) (length (gbc-list-save-slots m))))
+        (when stop-chip
+          (setf (ui-object stop-chip) stop
+                (ui-ptype stop-chip) 'gbc-stop-event
+                (ui-label-text stop-chip) (nth-value 1 (present-object stop))))
+        (setf (%studio-synced-breaks-rev app) rev)))))
+
+(defun %studio-sync-symbols-table (app)
+  (let* ((m (studio-machine app))
+         (symtab (gbc-symbol-table m))
+         (query (%studio-symbol-filter app))
+         (key (list symtab query)))
+    (unless (equal key (%studio-synced-syms-key app))
+      (let ((table (%studio-widget app :symbol-table)))
+        (when table
+          (let ((syms (cond
+                        ((and symtab (fboundp 'search-symbols))
+                         (funcall 'search-symbols symtab query :limit 24))
+                        ((and symtab (fboundp 'symbol-table-entries))
+                         (let ((all (funcall 'symbol-table-entries symtab)))
+                           (subseq all 0 (min 24 (length all)))))
+                        (t nil))))
+            (setf (ui-rows table)
+                  (if syms
+                      (loop for sym in syms
+                            collect (list sym
+                                          (sym-name sym)
+                                          (if (>= (sym-bank sym) 0)
+                                              (format nil "$~2,'0X" (sym-bank sym))
+                                              "--")
+                                          (format nil "$~4,'0X" (sym-address sym))))
+                      (list (list m "(no symbols loaded — enter $ADDR to jump)" "--"
+                                  (format nil "$~4,'0X" (%studio-memory-base app))))))))
+        (setf (%studio-synced-syms-key app) key)))))
+
+(defun %studio-sync (app &key force)
+  "Synchronize toolbar, CPU strips, and active inspector tab widgets with APP's machine."
+  (let* ((m (studio-machine app))
+         (cpu (%studio-cpu app))
+         (running (and m (gbc-running-p m)))
+         (rom (if (and m (plusp (length (gbc-rom-title m)))) (gbc-rom-title m) "NO-ROM"))
+         (sc (studio-scale app)))
+    (%studio-set-label app :btn-run (if running "PAUSE" "RUN"))
+    (let ((run-btn (%studio-widget app :btn-run)))
+      (when run-btn
+        (unless (eq (and running t) (slot-value run-btn 'generix.ui::latched))
+          (setf (slot-value run-btn 'generix.ui::latched) (and running t)
+                (slot-value run-btn 'generix.ui::primary) (and running t))
+          (ui-invalidate run-btn))))
+    (%studio-set-label app :btn-scale (if (integerp sc) (format nil "SCALE ~Dx" sc) "SCALE AUTO"))
+    (%studio-set-label app :toolbar-status
+                       (format nil "~A  [~A]  ~A"
+                               rom (if running "RUN" "PAUSED") (studio-status-message app)))
+    (%studio-set-label app :cpu-strip-1
+                       (format nil "PC:$~4,'0X AF:$~4,'0X BC:$~4,'0X DE:$~4,'0X HL:$~4,'0X SP:$~4,'0X"
+                               (cpu-pc cpu) (cpu-af cpu) (cpu-bc cpu)
+                               (cpu-de cpu) (cpu-hl cpu) (cpu-sp cpu)))
+    (%studio-set-label app :cpu-strip-2
+                       (format nil "LY:~3,'0D ROM:~2,'0X WRAM:~D VRAM:~D [~A] FR:~D"
+                               (cpu-ly cpu) (cpu-rom-bank cpu) (cpu-wram-bank cpu)
+                               (cpu-vram-bank cpu) (%format-cpu-flags cpu)
+                               (cpu-frame-count cpu)))
+    (let ((screen (%studio-widget app :screen)))
+      (when screen (ui-invalidate screen)))
+    ;; Sync active tab (or all tabs on :force t at startup)
+    (when (or force (eq (studio-active-tab app) :cpu))
+      (let ((cv (%studio-widget app :cpu-view)))
+        (when cv (ui-invalidate cv))))
+    (when (or force (eq (studio-active-tab app) :vram))
+      (let ((ts (%studio-widget app :tileset))
+            (pl (%studio-widget app :palettes)))
+        (when ts (ui-invalidate ts))
+        (when pl (ui-invalidate pl))))
+    (when (or force (eq (studio-active-tab app) :oam))
+      (%studio-sync-oam-table app))
+    (when (or force (eq (studio-active-tab app) :memory))
+      (%studio-sync-symbols-table app)
+      (let ((hv (%studio-widget app :hex-view)))
+        (when hv (ui-invalidate hv))))
+    (when (or force (eq (studio-active-tab app) :breaks))
+      (%studio-sync-breaks-tab app)))
+  app)
+
+(defun gbc-studio-load-rom (app path &key sym-path)
+  "Load a .gb/.gbc ROM from PATH into APP's machine, auto-loading adjacent symbols when available."
+  (let* ((m (studio-machine app))
+         (p (namestring (pathname path))))
+    (setf (gbc-running-p m) nil)
+    (gbc-load-rom m p)
+    (setf (studio-rom-path app) p)
+    (let ((resolved-sym (or sym-path (%safe-fcall 'auto-discover-symbol-file p))))
+      (when (and resolved-sym (probe-file resolved-sym) (fboundp 'load-symbol-file))
+        (setf (gbc-sym-path m) (namestring (pathname resolved-sym))
+              (gbc-symbol-table m) (funcall 'load-symbol-file resolved-sym))))
+    (setf (studio-status-message app)
+          (format nil "Loaded ~A~@[ (+syms)~]"
+                  (if (plusp (length (gbc-rom-title m))) (gbc-rom-title m) (pathname-name (pathname p)))
+                  (and (gbc-symbol-table m) t))
+          (%studio-selected-tile-rect app) nil)
+    (%studio-bump-revision app)
+    (%studio-sync app :force t)
+    app))
+
+(defun gbc-studio-reload-rom (app &key restore-slot)
+  "Reload the active ROM on APP's machine (or reset cleanly if no file path is attached)."
+  (let ((m (studio-machine app)))
+    (cond
+      ((gbc-rom-path m)
+       (gbc-reload-rom m :restore-slot restore-slot)
+       (setf (studio-status-message app)
+             (format nil "Reloaded ~A~@[ (slot ~A)~]" (gbc-rom-title m) restore-slot)))
+      (t
+       (gbc-reset m)
+       (setf (studio-status-message app) "No ROM path — reset machine")))
+    (%studio-bump-revision app)
+    (%studio-sync app :force t)
+    app))
+
+(defun gbc-studio-toggle-run (app)
+  "Toggle running/paused execution state on APP's machine. Returns the new RUNNING-P."
+  (let* ((m (studio-machine app))
+         (next (not (gbc-running-p m))))
+    (setf (gbc-running-p m) next
+          (%studio-last-tick-time app) nil
+          (studio-status-message app) (if next "Running" "Paused"))
+    (%studio-sync app)
+    next))
+
+(defun gbc-studio-step-frame (app)
+  "Advance APP's machine by one video frame and refresh the Studio UI. Returns GBC-STOP-EVENT."
+  (let ((m (studio-machine app)))
+    (setf (gbc-running-p m) nil)
+    (let ((ev (gbc-step-frame m)))
+      (%studio-bump-revision app)
+      (setf (studio-status-message app)
+            (if (member (stop-reason ev) '(:breakpoint :watchpoint-read :watchpoint-write :error))
+                (format nil "Stopped (~A) at $~4,'0X" (stop-reason ev) (stop-pc ev))
+                (format nil "Frame ~D (PC=$~4,'0X)" (cpu-frame-count (%studio-cpu app)) (stop-pc ev))))
+      (%studio-sync app)
+      ev)))
+
+(defun gbc-studio-step-instruction (app)
+  "Advance APP's machine by one SM83 instruction and refresh the Studio UI. Returns GBC-STOP-EVENT."
+  (let ((m (studio-machine app)))
+    (setf (gbc-running-p m) nil)
+    (let ((ev (gbc-step-instruction m)))
+      (%studio-bump-revision app)
+      (setf (studio-status-message app)
+            (format nil "Step (~A) PC=$~4,'0X" (stop-reason ev) (stop-pc ev)))
+      (%studio-sync app)
+      ev)))
+
+(defun gbc-studio-reset (app &key quick)
+  "Reset APP's GBC machine and refresh all Studio views."
+  (let ((m (studio-machine app)))
+    (setf (gbc-running-p m) nil)
+    (gbc-reset m :quick quick)
+    (setf (%studio-selected-tile-rect app) nil
+          (studio-status-message app) (if quick "Quick reset" "Reset"))
+    (%studio-bump-revision app)
+    (%studio-sync app :force t)
+    app))
+
+(defun gbc-studio-select-tab (app tab)
+  "Select inspector TAB (:CPU :VRAM :OAM :MEMORY :BREAKS or index 0..4) on APP."
+  (let* ((idx (etypecase tab
+                (keyword (or (position tab *studio-tabs*)
+                             (error "Unknown GBC Studio tab: ~S" tab)))
+                (integer (if (<= 0 tab (1- (length *studio-tabs*)))
+                             tab
+                             (error "GBC Studio tab index out of range: ~D" tab)))))
+         (kw (aref *studio-tabs* idx))
+         (tabs (%studio-widget app :inspector-tabs)))
+    (setf (studio-active-tab app) kw)
+    (when (and tabs (/= idx (ui-selected-index tabs)))
+      (let ((prev (%tabs-syncing-p tabs)))
+        (unwind-protect
+             (progn
+               (setf (%tabs-syncing-p tabs) t)
+               (setf (ui-selected-index tabs) idx))
+          (setf (%tabs-syncing-p tabs) prev))))
+    (%studio-sync app)
+    kw))
+
+(defmethod (setf studio-scale) :after (value (app gbc-studio-app))
+  (declare (ignore value))
+  (let ((screen (%studio-widget app :screen)))
+    (when screen (ui-invalidate screen))))
+
+(defun %studio-cycle-scale (app)
+  (let* ((cur (studio-scale app))
+         (next (case cur (1 2) (2 3) (3 4) (4 nil) (otherwise 1))))
+    (setf (studio-scale app) next
+          (studio-status-message app)
+          (if next (format nil "Scale ~Dx" next) "Scale Auto"))
+    (%studio-sync app)))
+
+(defun %studio-save-slot (app slot-index)
+  (let* ((name (format nil "slot-~D" slot-index))
+         (slot (gbc-save-state (studio-machine app) name)))
+    (setf (studio-status-message app)
+          (format nil "Saved ~A (frame ~D)" (slot-name slot) (slot-frame-count slot)))
+    (%studio-bump-revision app)
+    (%studio-sync app)
+    slot))
+
+(defun %studio-load-slot (app slot-index)
+  (let ((name (format nil "slot-~D" slot-index)))
+    (handler-case
+        (let ((slot (gbc-load-state (studio-machine app) name)))
+          (setf (studio-status-message app)
+                (format nil "Loaded ~A (frame ~D)" (slot-name slot) (slot-frame-count slot)))
+          (%studio-bump-revision app)
+          (%studio-sync app :force t)
+          slot)
+      (error (c)
+        (setf (studio-status-message app) (format nil "Load ~A failed: ~A" name c))
+        (%studio-sync app)
+        nil))))
+
+(defun %studio-toggle-bp-at-addr (app addr)
+  (let* ((m (studio-machine app))
+         (a (logand addr #xFFFF))
+         (existing (find a (gbc-list-breakpoints m) :key #'bp-address)))
+    (cond
+      (existing
+       (gbc-remove-breakpoint m (bp-id existing))
+       (setf (studio-status-message app) (format nil "Removed BP #~D at $~4,'0X" (bp-id existing) a)))
+      (t
+       (let ((bp (gbc-add-breakpoint m a)))
+         (setf (studio-status-message app) (format nil "Added BP #~D at $~4,'0X" (bp-id bp) a))
+         (%studio-select-object app bp))))
+    (%studio-bump-revision app)
+    (%studio-sync app)))
+
+(defun %studio-toggle-bp-at-pc (app)
+  (%studio-toggle-bp-at-addr app (cpu-pc (%studio-cpu app))))
+
+(defun %studio-add-watch-at-mem (app)
+  (let* ((m (studio-machine app))
+         (addr (%studio-memory-base app))
+         (wp (gbc-add-watchpoint m addr :length 1 :flags '(:write))))
+    (setf (studio-status-message app) (format nil "Added WP #~D at $~4,'0X" (bp-id wp) addr))
+    (%studio-select-object app wp)
+    (%studio-bump-revision app)
+    (%studio-sync app)
+    wp))
+
+(defun %studio-clear-all-breaks (app)
+  (let ((m (studio-machine app)))
+    (gbc-clear-breakpoints m)
+    (gbc-clear-watchpoints m)
+    (setf (studio-status-message app) "Cleared all breakpoints & watchpoints")
+    (%studio-bump-revision app)
+    (%studio-sync app)))
+
+(defun %studio-jump-memory (app addr)
+  (let ((a (logand (max 0 (min #xFF00 addr)) #xFFF0)))
+    (setf (%studio-memory-base app) a
+          (studio-status-message app) (format nil "Memory view @ $~4,'0X" a))
+    (let ((hv (%studio-widget app :hex-view)))
+      (when hv (ui-invalidate hv)))
+    (%studio-sync app)))
+
+(defun %studio-apply-symbol-filter (app query)
+  (let ((q (or query "")))
+    (setf (%studio-symbol-filter app) q)
+    (let ((parsed (%parse-hex-address q)))
+      (when parsed
+        (%studio-jump-memory app parsed)))
+    (%studio-sync-symbols-table app)))
+
+(defun %studio-send-to-agent (app)
+  (cond
+    ((fboundp 'present-gbc-state-to-agent)
+     (handler-case
+         (progn
+           (funcall 'present-gbc-state-to-agent app)
+           (setf (studio-status-message app) "Presented GBC state to Agent"))
+       (error (c)
+         (setf (studio-status-message app) (format nil "Agent error: ~A" c)))))
+    (t
+     (setf (studio-status-message app) "Agentic GBC bridge not loaded")))
+  (%studio-sync app))
+
+(defun %studio-cycle-tileset-palette (app)
+  (let ((ts (%studio-widget app :tileset)))
+    (when ts
+      (let* ((cur (position (tileset-palette-mode ts) *studio-palette-modes*))
+             (next (aref *studio-palette-modes*
+                         (mod (1+ (or cur 0)) (length *studio-palette-modes*)))))
+        (setf (tileset-palette-mode ts) next)
+        (%studio-set-label app :btn-vram-pal (format nil "PAL: ~A" (string-upcase (symbol-name next))))
+        (ui-invalidate ts)))))
+
+;;; ---------------------------------------------------------------------------
+;;; 11. Zero-Allocation Frame Tick & Session Poller
+;;; ---------------------------------------------------------------------------
+
+(defun %studio-tick-running (app m ticks)
+  "Advance one frame on a running studio when due (only called when GBC-RUNNING-P is true)."
+  (let* ((now (or ticks (get-internal-real-time)))
+         (last (%studio-last-tick-time app))
+         (due-p (or (null last)
+                    (if ticks
+                        (/= now last)
+                        (>= (- now last) +gbc-frame-interval-ticks+)))))
+    (when due-p
+      (setf (%studio-last-tick-time app) now)
+      (let ((ev (gbc-step-frame m)))
+        (%studio-bump-revision app)
+        (when (member (stop-reason ev) '(:breakpoint :watchpoint-read :watchpoint-write :error))
+          (setf (gbc-running-p m) nil
+                (studio-status-message app)
+                (format nil "Hit ~A at $~4,'0X" (stop-reason ev) (stop-pc ev))))
+        (%studio-sync app)))))
+
+(defun gbc-studio-tick (&optional ticks)
+  "Advance any running GBC Studio instances. Allocates 0 bytes when all studios are paused/idle."
+  (declare (optimize (speed 3) (safety 1)))
+  (let ((studios *gbc-studios*))
+    (when studios
+      (dolist (app studios)
+        (let ((m (studio-machine app)))
+          (when (and m (gbc-running-p m) (gbc-open-p m))
+            (%studio-tick-running app m ticks))))))
+  nil)
+
+(defun %poll-gbc-studios (session)
+  (declare (ignore session) (optimize (speed 3) (safety 1)))
+  (when *gbc-studios*
+    (gbc-studio-tick nil))
+  nil)
+
+(let ((register (find-symbol "REGISTER-SESSION-POLLER" :generix.session)))
+  (when (and register (fboundp register))
+    (funcall register :gbc-studio '%poll-gbc-studios)))
+
+;;; ---------------------------------------------------------------------------
+;;; 12. GBC-STUDIO-APP Construction, Key Dispatch & Lifecycle
+;;; ---------------------------------------------------------------------------
+
+(defmethod initialize-instance :after ((app gbc-studio-app) &key sym-path)
+  (unless (studio-machine app)
+    (setf (studio-machine app) (make-gbc-machine :backend :auto)
+          (%studio-owns-machine-p app) t))
+  (let ((m (studio-machine app)))
+    (setf (studio-selected-object app) m)
+    (labels ((reg (node) (%studio-register-widget app node))
+             (btn (id label thunk &rest initargs)
+               (reg (apply #'make-instance 'ui-button :id id :label label
+                           :action (lambda (node) (declare (ignore node)) (funcall thunk))
+                           initargs)))
+             (lbl (id text &rest initargs)
+               (reg (apply #'make-instance 'gbc-flex-label :id id :text text initargs)))
+             (row (children &key (gap 4) (padding 0) (weight 0))
+               (make-instance 'ui-hstack :gap gap :padding padding :weight weight :children children)))
+      (let* (;; Top Toolbar
+             (toolbar
+               (row (list (btn :btn-run "RUN" (lambda () (gbc-studio-toggle-run app)))
+                          (btn :btn-frame "FRAME" (lambda () (gbc-studio-step-frame app)))
+                          (btn :btn-step "STEP" (lambda () (gbc-studio-step-instruction app)))
+                          (btn :btn-reset "RESET" (lambda () (gbc-studio-reset app)))
+                          (btn :btn-reload "RELOAD" (lambda () (gbc-studio-reload-rom app)))
+                          (btn :btn-scale "SCALE 3x" (lambda () (%studio-cycle-scale app)))
+                          (btn :btn-save0 "SAVE 0" (lambda () (%studio-save-slot app 0)))
+                          (btn :btn-load0 "LOAD 0" (lambda () (%studio-load-slot app 0)))
+                          (btn :btn-agent "AGENT" (lambda () (%studio-send-to-agent app)))
+                          (lbl :toolbar-status "Ready" :weight 1))
+                    :gap 4 :padding 2))
+             ;; Left Pane: LCD + Selection Chip + Quick CPU Strip
+             (screen (reg (make-instance 'ui-gbc-screen :id :screen :app app :object m :ptype 'gbc-machine)))
+             (sel-chip
+               (reg (make-instance 'ui-presentation-chip
+                                   :id :selection-chip
+                                   :object m :ptype 'gbc-machine
+                                   :label (nth-value 1 (present-object m))
+                                   :action (lambda (node)
+                                             (let ((obj (ui-object node)))
+                                               (when (and obj (find-command 'inspect-anything))
+                                                 (ignore-errors (invoke-command 'inspect-anything obj))))))))
+             (cpu-strip-1 (reg (make-instance 'gbc-mono-strip :id :cpu-strip-1 :text "")))
+             (cpu-strip-2 (reg (make-instance 'gbc-mono-strip :id :cpu-strip-2 :text "")))
+             (left-pane
+               (reg (make-instance 'ui-vstack :id :left-pane :min-w 200 :padding 6 :gap 5
+                                   :children (list screen sel-chip cpu-strip-1 cpu-strip-2))))
+             ;; Tab 1: :cpu
+             (tab-cpu
+               (reg (make-instance 'ui-vstack :id :tab-cpu :padding 6 :gap 5
+                                   :children
+                                   (list (row (list (make-instance 'ui-label :text "SM83 CPU & Disassembly")
+                                                    (btn :btn-cpu-bp "+/- BP @PC"
+                                                         (lambda () (%studio-toggle-bp-at-pc app))))
+                                              :gap 6)
+                                         (reg (make-instance 'ui-gbc-cpu-view :id :cpu-view :app app))))))
+             ;; Tab 2: :vram
+             (tab-vram
+               (reg (make-instance 'ui-vstack :id :tab-vram :padding 6 :gap 5
+                                   :children
+                                   (list (row (list (lbl :vram-hdr "VRAM Bank 0 | Bank 1 (256x192)" :weight 1)
+                                                    (btn :btn-vram-pal "PAL: AUTO"
+                                                         (lambda () (%studio-cycle-tileset-palette app))))
+                                              :gap 6)
+                                         (reg (make-instance 'ui-gbc-tileset :id :tileset :app app))
+                                         (make-instance 'ui-divider)
+                                         (reg (make-instance 'ui-gbc-palettes :id :palettes :app app))
+                                         (lbl :vram-detail "Click a tile or palette to inspect")))))
+             ;; Tab 3: :oam
+             (oam-table
+               (reg (make-instance 'ui-table
+                                   :id :oam-table
+                                   :headers '("#" "X" "Y" "Tile" "Bank" "Pal" "Flags" "Status")
+                                   :action (lambda (tbl)
+                                             (let ((sp (ui-value tbl)))
+                                               (when (typep sp 'gbc-oam-sprite)
+                                                 (setf (%studio-selected-tile-rect app) nil)
+                                                 (%studio-select-object app sp)))))))
+             (tab-oam
+               (reg (make-instance 'ui-vstack :id :tab-oam :padding 6 :gap 5
+                                   :children
+                                   (list (lbl :oam-summary "OAM Sprites (40)")
+                                         (reg (make-instance 'gbc-scroll-pane :id :oam-scroll
+                                                             :children (list oam-table)))))))
+             ;; Tab 4: :memory
+             (sym-input
+               (reg (make-instance 'ui-text-input
+                                   :id :symbol-filter :value "" :weight 1
+                                   :action (lambda (fld)
+                                             (%studio-apply-symbol-filter app (ui-value fld))))))
+             (sym-table
+               (reg (make-instance 'ui-table
+                                   :id :symbol-table
+                                   :headers '("Symbol" "Bank" "Addr")
+                                   :action (lambda (tbl)
+                                             (let ((obj (ui-value tbl)))
+                                               (when (typep obj 'gbc-symbol)
+                                                 (%studio-select-object app obj)
+                                                 (%studio-jump-memory app (sym-address obj))))))))
+             (sym-scroll
+               (reg (make-instance 'gbc-fixed-scroll-pane :id :sym-scroll :min-h 104
+                                   :children (list sym-table))))
+             (hex-view (reg (make-instance 'ui-gbc-hex-view :id :hex-view :app app)))
+             (tab-memory
+               (reg (make-instance 'ui-vstack :id :tab-memory :padding 6 :gap 5
+                                   :children
+                                   (list (row (list (btn :btn-mem-rom0 "ROM0" (lambda () (%studio-jump-memory app #x0000)))
+                                                    (btn :btn-mem-romx "ROMX" (lambda () (%studio-jump-memory app #x4000)))
+                                                    (btn :btn-mem-vram "VRAM" (lambda () (%studio-jump-memory app #x8000)))
+                                                    (btn :btn-mem-wram "WRAM" (lambda () (%studio-jump-memory app #xC000)))
+                                                    (btn :btn-mem-oam  "OAM"  (lambda () (%studio-jump-memory app #xFE00)))
+                                                    (btn :btn-mem-io   "IO/HRAM" (lambda () (%studio-jump-memory app #xFF00)))
+                                                    (btn :btn-mem-prev "-100" (lambda () (%studio-jump-memory app (- (%studio-memory-base app) #x100))))
+                                                    (btn :btn-mem-next "+100" (lambda () (%studio-jump-memory app (+ (%studio-memory-base app) #x100)))))
+                                              :gap 4)
+                                         (row (list (make-instance 'ui-label :text "Filter/$Addr:")
+                                                    sym-input
+                                                    (btn :btn-sym-find "FIND"
+                                                         (lambda () (%studio-apply-symbol-filter app (ui-value sym-input)))))
+                                              :gap 4)
+                                         sym-scroll
+                                         hex-view))))
+             ;; Tab 5: :breaks
+             (breaks-table
+               (reg (make-instance 'ui-table
+                                   :id :breaks-table
+                                   :headers '("ID" "Kind" "Addr" "Bank" "Symbol" "State")
+                                   :action (lambda (tbl)
+                                             (let ((bp (ui-value tbl)))
+                                               (when (typep bp 'gbc-breakpoint)
+                                                 (%studio-select-object app bp)))))))
+             (slot-buttons
+               (loop for i from 0 below 4
+                     append (let ((idx i))
+                              (list (btn (list :save-slot idx) (format nil "S~D" idx)
+                                         (lambda () (%studio-save-slot app idx)))
+                                    (btn (list :load-slot idx) (format nil "L~D" idx)
+                                         (lambda () (%studio-load-slot app idx)))))))
+             (stop-chip
+               (reg (make-instance 'ui-presentation-chip
+                                   :id :stop-event-chip
+                                   :object (gbc-last-stop m) :ptype 'gbc-stop-event
+                                   :label (nth-value 1 (present-object (gbc-last-stop m)))
+                                   :action (lambda (node)
+                                             (let ((obj (ui-object node)))
+                                               (when (and obj (find-command 'inspect-anything))
+                                                 (ignore-errors (invoke-command 'inspect-anything obj))))))))
+             (tab-breaks
+               (reg (make-instance 'ui-vstack :id :tab-breaks :padding 6 :gap 5
+                                   :children
+                                   (list (row (cons (make-instance 'ui-label :text "Slots:") slot-buttons) :gap 4)
+                                         (row (list (btn :btn-add-bp "+BP @PC" (lambda () (%studio-toggle-bp-at-pc app)))
+                                                    (btn :btn-add-wp "+WP @MEM" (lambda () (%studio-add-watch-at-mem app)))
+                                                    (btn :btn-clr-bp "CLEAR ALL" (lambda () (%studio-clear-all-breaks app))))
+                                              :gap 4)
+                                         (reg (make-instance 'gbc-scroll-pane :id :breaks-scroll
+                                                             :children (list breaks-table)))
+                                         (make-instance 'ui-divider)
+                                         (reg (make-instance 'gbc-mono-strip :id :stop-event-1 :text ""))
+                                         (reg (make-instance 'gbc-mono-strip :id :stop-event-2 :text ""))
+                                         stop-chip))))
+             ;; Right Pane: 5-Tab Inspector
+             (tabs
+               (reg (make-instance 'gbc-inspector-tabs
+                                   :id :inspector-tabs :app app :min-w 360
+                                   :titles *studio-tab-titles*
+                                   :selected-index (or (position (studio-active-tab app) *studio-tabs*) 0)
+                                   :children (list tab-cpu tab-vram tab-oam tab-memory tab-breaks))))
+             ;; Main Split Pane
+             (split
+               (reg (make-instance 'ui-split-pane
+                                   :id :main-split
+                                   :orientation :horizontal
+                                   :sash-position 510
+                                   :weight 1
+                                   :children (list left-pane tabs)))))
+        (ui-attach (ui-app-root app)
+                   (make-instance 'ui-vstack :padding 6 :gap 5
+                                  :children (list toolbar (make-instance 'ui-divider) split)))
+        (ui-focus (ui-app-root app) screen))))
+  (pushnew app *gbc-studios*)
+  (setf *active-gbc-studio* app)
+  (when (and (studio-rom-path app) (probe-file (studio-rom-path app)))
+    (gbc-studio-load-rom app (studio-rom-path app) :sym-path sym-path))
+  (%studio-sync app :force t))
+
+(defmethod win:app-handle-key ((app gbc-studio-app) win eng kc ks mods state)
+  (when (and (= state 1) (%studio-handle-shortcut app ks mods))
+    (return-from win:app-handle-key t))
+  (or (call-next-method)
+      (let* ((root (ui-app-root app))
+             (focused (ui-focused-node root))
+             (screen (%studio-widget app :screen)))
+        (when (and screen (not (typep focused 'ui-text-input)))
+          (ui-handle-key screen kc ks mods state)))))
+
+(defmethod win:app-window-closing :after ((app gbc-studio-app) window)
+  (declare (ignore window))
+  (setf *gbc-studios* (delete app *gbc-studios*))
+  (when (eq *active-gbc-studio* app)
+    (setf *active-gbc-studio* (first *gbc-studios*)))
+  (let ((m (studio-machine app)))
+    (when (and m (gbc-running-p m))
+      (setf (gbc-running-p m) nil))))
+
+;;; ---------------------------------------------------------------------------
+;;; 13. Application Registration, Command & Launch Helper
+;;; ---------------------------------------------------------------------------
+
+(define-application gbc-studio (:title "GBC Studio" :default-activity :dev)
+  "Native Game Boy Color emulator, debugger, VRAM/OAM inspector, and live presentation IDE."
+  (make-instance 'gbc-studio-app))
+
+(define-command open-gbc-studio ((object presentation-object)) ()
+  "Open Generix GBC Studio in the current Activity."
+  (declare (ignore object))
+  (let ((session generix.session:*active-session*))
+    (if session
+        (let ((window (win:launch-application
+                       'gbc-studio (generix.session:session-engine session))))
+          (push window (generix.session:session-native-windows session))
+          (invoke-command 'focus-window (win:window-entry window))
+          window)
+        (make-instance 'gbc-studio-app))))
+
+(defun launch-gbc-studio-with-rom (rom-path &key sym-path (backend :auto) (model :cgb-e))
+  "Open a GBC Studio window (or standalone app if headless) with ROM-PATH loaded.
+Returns (VALUES WINDOW APP)."
+  (let* ((machine (make-gbc-machine :model model :backend backend))
+         (app (make-instance 'gbc-studio-app :machine machine))
+         (session generix.session:*active-session*))
+    (when rom-path
+      (gbc-studio-load-rom app rom-path :sym-path sym-path))
+    (if session
+        (let* ((eng (generix.session:session-engine session))
+               (window (win:make-native-lisp-window eng app
+                                                    :title (win:app-title app)
+                                                    :app-id "gbc-studio")))
+          (push window (generix.session:session-native-windows session))
+          (invoke-command 'focus-window (win:window-entry window))
+          (values window app))
+        (values nil app))))

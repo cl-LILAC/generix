@@ -1,0 +1,107 @@
+;;;; Package definition for Generix GBC Studio (Game Boy Color Emulator & Dev IDE).
+;;;; Owned by the shared contract commit so all parallel tracks share stable exports.
+
+(defpackage #:generix.gbc-studio
+  (:use #:cl #:generix.protocol #:generix.ui #:generix.canvas #:generix.theme)
+  (:local-nicknames (#:json #:generix.json)
+                    (#:win #:generix.windows))
+  (:export
+   ;; Constants
+   #:+gbc-screen-width+ #:+gbc-screen-height+
+   #:+gbc-tileset-width+ #:+gbc-tileset-height+
+   #:+gbc-tilemap-width+ #:+gbc-tilemap-height+
+   #:+gbc-oam-count+
+   #:+gbc-key-right+ #:+gbc-key-left+ #:+gbc-key-up+ #:+gbc-key-down+
+   #:+gbc-key-a+ #:+gbc-key-b+ #:+gbc-key-select+ #:+gbc-key-start+
+   #:*gbc-key-names*
+
+   ;; Formal protocol & machine classes
+   #:gbc-machine-protocol
+   #:gbc-machine #:mock-gbc-machine #:sameboy-machine
+   #:make-gbc-machine #:make-mock-gbc-machine #:make-sameboy-machine
+   #:sameboy-available-p #:*default-boot-rom-dir* #:*gbc-shim-library-path*
+
+   ;; Machine lifecycle & state accessors
+   #:gbc-close #:gbc-open-p #:gbc-model #:gbc-rom-path #:gbc-rom-title #:gbc-rom-crc32
+   #:gbc-sym-path #:gbc-symbol-table #:gbc-running-p #:gbc-last-stop
+   #:gbc-load-rom #:gbc-load-rom-octets #:gbc-reload-rom #:gbc-reset
+   #:gbc-load-boot-rom #:gbc-switch-model
+
+   ;; Execution & input
+   #:gbc-step-instruction #:gbc-step-frame #:gbc-step-frames
+   #:gbc-step-scanline #:gbc-run-until-break
+   #:gbc-key-mask #:gbc-set-button
+
+   ;; CPU, Memory, Graphics inspection
+   #:gbc-cpu-state #:make-gbc-cpu-state
+   #:cpu-af #:cpu-bc #:cpu-de #:cpu-hl #:cpu-sp #:cpu-pc
+   #:cpu-a #:cpu-f #:cpu-b #:cpu-c #:cpu-d #:cpu-e #:cpu-h #:cpu-l
+   #:cpu-flag-z-p #:cpu-flag-n-p #:cpu-flag-h-p #:cpu-flag-c-p
+   #:cpu-ime-p #:cpu-halted-p #:cpu-cgb-mode-p #:cpu-double-speed-p
+   #:cpu-rom-bank #:cpu-rom0-bank #:cpu-vram-bank #:cpu-wram-bank #:cpu-sram-bank
+   #:cpu-ly #:cpu-lcdc #:cpu-stat #:cpu-scx #:cpu-scy #:cpu-wx #:cpu-wy
+   #:cpu-if #:cpu-ie #:cpu-total-cycles #:cpu-frame-count
+   #:cpu-frame-usage #:cpu-second-usage
+   #:gbc-snapshot-cpu
+
+   #:gbc-read-u8 #:gbc-write-u8 #:gbc-read-u16 #:gbc-read-region #:gbc-write-region
+   #:gbc-region-size
+
+   #:gbc-framebuffer-octets #:gbc-blit-screen
+   #:gbc-render-tileset #:gbc-render-tilemap
+   #:gbc-oam-entries #:gbc-palettes
+
+   ;; Inspection domain objects (Genera presentations)
+   #:gbc-oam-sprite #:sprite-index #:sprite-x #:sprite-y #:sprite-tile
+   #:sprite-flags #:sprite-height #:sprite-obscured-p #:sprite-oam-addr
+   #:sprite-vram-bank #:sprite-palette-index #:sprite-x-flip-p #:sprite-y-flip-p
+   #:sprite-bg-priority-p #:sprite-visible-p
+
+   #:gbc-vram-tile #:tile-bank #:tile-index #:tile-address #:tile-pixels
+
+   #:gbc-palette #:palette-kind #:palette-index #:palette-colors-bgra #:palette-colors-rgb555
+
+   #:gbc-breakpoint #:bp-id #:bp-kind #:bp-address #:bp-bank #:bp-length
+   #:bp-flags #:bp-symbol-name #:bp-enabled-p
+   #:gbc-add-breakpoint #:gbc-remove-breakpoint #:gbc-clear-breakpoints #:gbc-list-breakpoints
+   #:gbc-add-watchpoint #:gbc-remove-watchpoint #:gbc-clear-watchpoints #:gbc-list-watchpoints
+
+   #:gbc-stop-event #:stop-reason #:stop-bp-id #:stop-pc #:stop-addr
+   #:stop-bank #:stop-value #:stop-cycles-run
+
+   #:gbc-save-slot #:slot-name #:slot-bytes #:slot-frame-count #:slot-timestamp
+   #:gbc-save-state #:gbc-load-state #:gbc-list-save-slots #:gbc-delete-save-slot
+   #:gbc-save-state-file #:gbc-load-state-file
+
+   #:gbc-exec-debugger-cmd #:gbc-drain-log
+
+   ;; Symbols & Disassembler (Track 2)
+   #:gbc-symbol #:sym-name #:sym-bank #:sym-address #:sym-kind #:sym-source-file #:sym-source-line
+   #:gbc-symbol-table #:make-symbol-table #:symbol-table-count #:symbol-table-entries
+   #:load-symbol-file #:parse-sym-stream #:parse-noi-stream #:parse-map-stream
+   #:auto-discover-symbol-file
+   #:resolve-symbol-by-name #:resolve-address #:format-address-with-symbol
+   #:search-symbols #:read-symbol-value
+   #:gbc-instruction #:insn-address #:insn-bank #:insn-bytes #:insn-length
+   #:insn-mnemonic #:insn-cycles #:insn-target-address #:insn-symbol-note
+   #:disassemble-instruction #:disassemble-range #:format-instruction
+
+   ;; Studio UI & Desktop Integration (Track 3)
+   #:*active-gbc-studio* #:*gbc-studios*
+   #:gbc-studio-app #:studio-machine #:studio-active-tab #:studio-selected-object
+   #:studio-scale #:studio-rom-path #:studio-status-message
+   #:ui-gbc-screen #:ui-gbc-tileset #:ui-gbc-palettes
+   #:gbc-studio-load-rom #:gbc-studio-reload-rom #:gbc-studio-toggle-run
+   #:gbc-studio-step-frame #:gbc-studio-step-instruction #:gbc-studio-reset
+   #:gbc-studio-select-tab #:gbc-studio-hit-test-screen #:gbc-studio-tick
+   #:gbc-studio #:open-gbc-studio #:launch-gbc-studio-with-rom
+
+   ;; Agentic Integration & MCP Server (Track 4)
+   #:*gbc-mcp-socket-path* #:*gbc-mcp-server*
+   #:default-gbc-mcp-socket-path
+   #:gbc-mcp-server #:mcp-server-running-p #:mcp-server-socket-path #:mcp-server-machine
+   #:start-gbc-mcp-server #:stop-gbc-mcp-server
+   #:handle-mcp-json-line #:dispatch-mcp-request
+   #:gbc-mcp-tool-definitions #:gbc-mcp-resource-definitions
+   #:gbc-write-png-file #:gbc-capture-screen-png
+   #:present-gbc-state-to-agent))

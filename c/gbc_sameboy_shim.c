@@ -1,0 +1,1439 @@
+/*
+ * Generix Game Boy / Game Boy Color SameBoy C11 Shim (ABI v1)
+ *
+ * Implements c/gbc_sameboy_shim.h against SameBoy's Core headers.
+ * Compiles cleanly under:
+ *   gcc -std=c11 -O2 -g -fPIC -Wall -Wextra -Werror -I<SameBoy>/Core -c c/gbc_sameboy_shim.c
+ */
+
+#include "gbc_sameboy_shim.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "gb.h"
+
+#define GX_GBC_LOG_BUF_SIZE   65536u
+#define GX_GBC_MAX_FRAME_CYC  4000000ull
+#define GX_GBC_MAX_LINE_CYC   280896ull
+#define GX_GBC_DEFAULT_RUN_CYC 1404480ull
+
+typedef struct {
+    int32_t  id;
+    uint16_t addr;
+    int32_t  bank; /* < 0 matches any bank */
+    bool     active;
+} gx_gbc_bp_t;
+
+typedef struct {
+    int32_t  id;
+    uint16_t addr;
+    uint16_t len;
+    uint32_t flags; /* GX_GBC_WATCH_READ | GX_GBC_WATCH_WRITE */
+    bool     active;
+} gx_gbc_wp_t;
+
+struct gx_gbc_instance {
+    GB_gameboy_t *gb;
+
+    /* Native 160x144 premultiplied BGRA8888 framebuffer */
+    uint32_t framebuffer[GX_GBC_SCREEN_W * GX_GBC_SCREEN_H];
+
+    /* Cached input & execution counters */
+    uint8_t  key_mask;
+    uint64_t total_cycles;
+    uint64_t frame_count;
+
+    /* Non-blocking stop latch & stepping guard */
+    bool               stepping_active;
+    bool               vblank_seen;
+    bool               stop_latched;
+    gx_gbc_stop_info_t stop_info;
+
+    /* Breakpoint & watchpoint tables */
+    gx_gbc_bp_t breakpoints[GX_GBC_MAX_BREAKPOINTS];
+    uint32_t    bp_count;
+    int32_t     next_bp_id;
+
+    gx_gbc_wp_t watchpoints[GX_GBC_MAX_WATCHPOINTS];
+    uint32_t    wp_read_count;
+    uint32_t    wp_write_count;
+    int32_t     next_wp_id;
+
+    /* Internal log ring/buffer + active debugger command capture */
+    char   log_buf[GX_GBC_LOG_BUF_SIZE];
+    size_t log_len;
+
+    char  *cmd_capture_buf;
+    size_t cmd_capture_cap;
+    size_t cmd_capture_len;
+};
+
+/* -------------------------------------------------------------------------
+ * Helpers & Model/Enum Mapping
+ * ------------------------------------------------------------------------- */
+
+static GB_model_t gx_model_to_gb(int32_t model)
+{
+    switch (model) {
+        case GX_GBC_MODEL_CGB_E: return GB_MODEL_CGB_E;
+        case GX_GBC_MODEL_CGB_C: return GB_MODEL_CGB_C;
+        case GX_GBC_MODEL_DMG_B: return GB_MODEL_DMG_B;
+        case GX_GBC_MODEL_MGB:   return GB_MODEL_MGB;
+        case GX_GBC_MODEL_AGB_A: return GB_MODEL_AGB_A;
+        default:                 return GB_MODEL_CGB_E;
+    }
+}
+
+static int32_t gx_gb_to_model(GB_model_t model)
+{
+    switch (model) {
+        case GB_MODEL_CGB_E: return GX_GBC_MODEL_CGB_E;
+        case GB_MODEL_CGB_C: return GX_GBC_MODEL_CGB_C;
+        case GB_MODEL_DMG_B: return GX_GBC_MODEL_DMG_B;
+        case GB_MODEL_MGB:   return GX_GBC_MODEL_MGB;
+        case GB_MODEL_AGB_A: return GX_GBC_MODEL_AGB_A;
+        default:
+            if ((model & GB_MODEL_FAMILY_MASK) == GB_MODEL_DMG_FAMILY) {
+                return GX_GBC_MODEL_DMG_B;
+            }
+            if ((model & GB_MODEL_FAMILY_MASK) == GB_MODEL_MGB_FAMILY) {
+                return GX_GBC_MODEL_MGB;
+            }
+            return GX_GBC_MODEL_CGB_E;
+    }
+}
+
+static GB_palette_type_t gx_map_palette_mode(int32_t mode)
+{
+    switch (mode) {
+        case GX_GBC_PAL_NONE: return GB_PALETTE_NONE;
+        case GX_GBC_PAL_BG:   return GB_PALETTE_BACKGROUND;
+        case GX_GBC_PAL_OBJ:  return GB_PALETTE_OAM;
+        case GX_GBC_PAL_AUTO: return GB_PALETTE_AUTO;
+        default:              return GB_PALETTE_NONE;
+    }
+}
+
+static GB_map_type_t gx_map_tilemap_select(int32_t sel)
+{
+    switch (sel) {
+        case 1:
+        case 0x9800: return GB_MAP_9800;
+        case 2:
+        case 0x9C00: return GB_MAP_9C00;
+        default:     return GB_MAP_AUTO;
+    }
+}
+
+static GB_tileset_type_t gx_map_tileset_select(int32_t sel)
+{
+    switch (sel) {
+        case 1:
+        case 0x8800: return GB_TILESET_8800;
+        case 2:
+        case 0x8000: return GB_TILESET_8000;
+        default:     return GB_TILESET_AUTO;
+    }
+}
+
+static int32_t gx_normalize_err(int ret)
+{
+    if (ret == 0) {
+        return 0;
+    }
+    return (ret > 0) ? -ret : ret;
+}
+
+static void gx_clear_framebuffer(gx_gbc_t *ctx)
+{
+    const size_t n = (size_t)GX_GBC_SCREEN_W * (size_t)GX_GBC_SCREEN_H;
+    for (size_t i = 0; i < n; i++) {
+        ctx->framebuffer[i] = 0xFF000000u;
+    }
+}
+
+static uint16_t gx_active_bank_for_addr(gx_gbc_t *ctx, uint16_t addr)
+{
+    size_t sz = 0;
+    uint16_t bank = 0;
+    if (addr < 0x4000u) {
+        if (GB_get_direct_access(ctx->gb, GB_DIRECT_ACCESS_ROM0, &sz, &bank) && sz > 0) {
+            return bank;
+        }
+        return 0;
+    }
+    if (addr < 0x8000u) {
+        if (GB_get_direct_access(ctx->gb, GB_DIRECT_ACCESS_ROM, &sz, &bank) && sz > 0) {
+            return bank;
+        }
+        return 1;
+    }
+    if (addr < 0xA000u) {
+        GB_get_direct_access(ctx->gb, GB_DIRECT_ACCESS_VRAM, &sz, &bank);
+        return bank;
+    }
+    if (addr < 0xC000u) {
+        if (GB_get_direct_access(ctx->gb, GB_DIRECT_ACCESS_CART_RAM, &sz, &bank) && sz > 0) {
+            return bank;
+        }
+        return 0;
+    }
+    if (addr >= 0xD000u && addr < 0xE000u) {
+        GB_get_direct_access(ctx->gb, GB_DIRECT_ACCESS_RAM, &sz, &bank);
+        return bank;
+    }
+    return 0;
+}
+
+/* -------------------------------------------------------------------------
+ * SameBoy Callbacks
+ * ------------------------------------------------------------------------- */
+
+static uint32_t gx_rgb_encode_bgra(GB_gameboy_t *gb, uint8_t r, uint8_t g, uint8_t b)
+{
+    (void)gb;
+    return 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+}
+
+static char *gx_null_input_cb(GB_gameboy_t *gb)
+{
+    (void)gb;
+    return NULL;
+}
+
+static void gx_vblank_cb(GB_gameboy_t *gb, GB_vblank_type_t type)
+{
+    (void)type;
+    gx_gbc_t *ctx = (gx_gbc_t *)GB_get_user_data(gb);
+    if (!ctx) {
+        return;
+    }
+    ctx->vblank_seen = true;
+    ctx->frame_count++;
+}
+
+static void gx_append_log(char *buf, size_t cap, size_t *len, const char *str)
+{
+    if (!buf || cap <= 1 || !str) {
+        return;
+    }
+    size_t slen = strlen(str);
+    if (slen == 0) {
+        return;
+    }
+    size_t max_data = cap - 1;
+    if (slen >= max_data) {
+        memcpy(buf, str + (slen - max_data), max_data);
+        *len = max_data;
+        buf[max_data] = '\0';
+        return;
+    }
+    if (*len + slen > max_data) {
+        size_t drop = (*len + slen) - max_data;
+        memmove(buf, buf + drop, *len - drop);
+        *len -= drop;
+    }
+    memcpy(buf + *len, str, slen);
+    *len += slen;
+    buf[*len] = '\0';
+}
+
+static void gx_log_cb(GB_gameboy_t *gb, const char *string, GB_log_attributes_t attributes)
+{
+    (void)attributes;
+    gx_gbc_t *ctx = (gx_gbc_t *)GB_get_user_data(gb);
+    if (!ctx || !string) {
+        return;
+    }
+    if (ctx->cmd_capture_buf && ctx->cmd_capture_cap > 0) {
+        gx_append_log(ctx->cmd_capture_buf, ctx->cmd_capture_cap,
+                      &ctx->cmd_capture_len, string);
+    } else {
+        gx_append_log(ctx->log_buf, sizeof(ctx->log_buf),
+                      &ctx->log_len, string);
+    }
+}
+
+static void gx_exec_cb(GB_gameboy_t *gb, uint16_t address, uint8_t opcode)
+{
+    gx_gbc_t *ctx = (gx_gbc_t *)GB_get_user_data(gb);
+    if (!ctx || !ctx->stepping_active || ctx->stop_latched || ctx->bp_count == 0) {
+        return;
+    }
+    for (uint32_t i = 0; i < GX_GBC_MAX_BREAKPOINTS; i++) {
+        const gx_gbc_bp_t *bp = &ctx->breakpoints[i];
+        if (!bp->active || bp->addr != address) {
+            continue;
+        }
+        uint16_t bank = gx_active_bank_for_addr(ctx, address);
+        if (bp->bank >= 0 && (uint16_t)bp->bank != bank) {
+            continue;
+        }
+        ctx->stop_latched = true;
+        ctx->stop_info.reason = GX_GBC_STOP_BREAKPOINT;
+        ctx->stop_info.bp_id = bp->id;
+        ctx->stop_info.pc = address;
+        ctx->stop_info.addr = address;
+        ctx->stop_info.bank = bank;
+        ctx->stop_info.value = opcode;
+        ctx->stop_info.reserved = 0;
+        return;
+    }
+}
+
+static uint8_t gx_read_mem_cb(GB_gameboy_t *gb, uint16_t addr, uint8_t data)
+{
+    gx_gbc_t *ctx = (gx_gbc_t *)GB_get_user_data(gb);
+    if (!ctx || !ctx->stepping_active || ctx->stop_latched || ctx->wp_read_count == 0) {
+        return data;
+    }
+    uint32_t a32 = (uint32_t)addr;
+    for (uint32_t i = 0; i < GX_GBC_MAX_WATCHPOINTS; i++) {
+        const gx_gbc_wp_t *wp = &ctx->watchpoints[i];
+        if (!wp->active || !(wp->flags & GX_GBC_WATCH_READ)) {
+            continue;
+        }
+        uint32_t start = (uint32_t)wp->addr;
+        uint32_t end = start + (uint32_t)wp->len;
+        if (a32 >= start && a32 < end) {
+            const GB_registers_t *regs = GB_get_registers(gb);
+            ctx->stop_latched = true;
+            ctx->stop_info.reason = GX_GBC_STOP_WATCHPOINT_READ;
+            ctx->stop_info.bp_id = wp->id;
+            ctx->stop_info.pc = regs ? regs->pc : 0;
+            ctx->stop_info.addr = addr;
+            ctx->stop_info.bank = gx_active_bank_for_addr(ctx, addr);
+            ctx->stop_info.value = data;
+            ctx->stop_info.reserved = 0;
+            break;
+        }
+    }
+    return data;
+}
+
+static bool gx_write_mem_cb(GB_gameboy_t *gb, uint16_t addr, uint8_t data)
+{
+    gx_gbc_t *ctx = (gx_gbc_t *)GB_get_user_data(gb);
+    if (!ctx || !ctx->stepping_active || ctx->stop_latched || ctx->wp_write_count == 0) {
+        return true;
+    }
+    uint32_t a32 = (uint32_t)addr;
+    for (uint32_t i = 0; i < GX_GBC_MAX_WATCHPOINTS; i++) {
+        const gx_gbc_wp_t *wp = &ctx->watchpoints[i];
+        if (!wp->active || !(wp->flags & GX_GBC_WATCH_WRITE)) {
+            continue;
+        }
+        uint32_t start = (uint32_t)wp->addr;
+        uint32_t end = start + (uint32_t)wp->len;
+        if (a32 >= start && a32 < end) {
+            const GB_registers_t *regs = GB_get_registers(gb);
+            ctx->stop_latched = true;
+            ctx->stop_info.reason = GX_GBC_STOP_WATCHPOINT_WRITE;
+            ctx->stop_info.bp_id = wp->id;
+            ctx->stop_info.pc = regs ? regs->pc : 0;
+            ctx->stop_info.addr = addr;
+            ctx->stop_info.bank = gx_active_bank_for_addr(ctx, addr);
+            ctx->stop_info.value = data;
+            ctx->stop_info.reserved = 0;
+            break;
+        }
+    }
+    return true;
+}
+
+static void gx_sync_callbacks(gx_gbc_t *ctx)
+{
+    if (!ctx || !ctx->gb) {
+        return;
+    }
+    GB_set_execution_callback(ctx->gb, ctx->bp_count > 0 ? gx_exec_cb : NULL);
+    GB_set_read_memory_callback(ctx->gb, ctx->wp_read_count > 0 ? gx_read_mem_cb : NULL);
+    GB_set_write_memory_callback(ctx->gb, ctx->wp_write_count > 0 ? gx_write_mem_cb : NULL);
+}
+
+static uint32_t gx_finalize_stop(gx_gbc_t *ctx, uint32_t default_reason,
+                                 uint64_t cycles_run, gx_gbc_stop_info_t *out_stop)
+{
+    if (ctx->stop_latched) {
+        ctx->stop_info.cycles_run = cycles_run;
+        if (out_stop) {
+            *out_stop = ctx->stop_info;
+        }
+        return ctx->stop_info.reason;
+    }
+
+    gx_gbc_stop_info_t info;
+    memset(&info, 0, sizeof(info));
+    const GB_registers_t *regs = GB_get_registers(ctx->gb);
+    uint16_t pc = regs ? regs->pc : 0;
+    info.reason = default_reason;
+    info.bp_id = -1;
+    info.pc = pc;
+    info.addr = pc;
+    info.bank = gx_active_bank_for_addr(ctx, pc);
+    info.value = GB_safe_read_memory(ctx->gb, pc);
+    info.cycles_run = cycles_run;
+    if (out_stop) {
+        *out_stop = info;
+    }
+    return default_reason;
+}
+
+/* -------------------------------------------------------------------------
+ * ABI & Lifecycle
+ * ------------------------------------------------------------------------- */
+
+uint32_t gx_gbc_abi_version(void)
+{
+    return GX_GBC_SHIM_ABI_VERSION;
+}
+
+gx_gbc_t *gx_gbc_create(int32_t model)
+{
+    gx_gbc_t *ctx = (gx_gbc_t *)calloc(1, sizeof(*ctx));
+    if (!ctx) {
+        return NULL;
+    }
+    ctx->gb = GB_alloc();
+    if (!ctx->gb) {
+        free(ctx);
+        return NULL;
+    }
+
+    GB_init(ctx->gb, gx_model_to_gb(model));
+    GB_set_user_data(ctx->gb, ctx);
+
+    /* Never block on stdin; keep SameBoy's interactive REPL disabled */
+    GB_set_input_callback(ctx->gb, gx_null_input_cb);
+    GB_set_async_input_callback(ctx->gb, NULL);
+    GB_set_log_callback(ctx->gb, gx_log_cb);
+    GB_debugger_set_disabled(ctx->gb, true);
+
+    /* Configure Generix BGRA8888 pixel pipeline & deterministic stepping */
+    GB_set_rgb_encode_callback(ctx->gb, gx_rgb_encode_bgra);
+    GB_set_border_mode(ctx->gb, GB_BORDER_NEVER);
+    GB_set_color_correction_mode(ctx->gb, GB_COLOR_CORRECTION_MODERN_BALANCED);
+    GB_set_pixels_output(ctx->gb, ctx->framebuffer);
+    GB_set_vblank_callback(ctx->gb, gx_vblank_cb);
+    GB_set_turbo_mode(ctx->gb, true, true);
+    GB_set_turbo_cap(ctx->gb, 0.0);
+    GB_set_emulate_joypad_bouncing(ctx->gb, false);
+
+    ctx->next_bp_id = 1;
+    ctx->next_wp_id = 1;
+    gx_clear_framebuffer(ctx);
+    return ctx;
+}
+
+void gx_gbc_destroy(gx_gbc_t *ctx)
+{
+    if (!ctx) {
+        return;
+    }
+    if (ctx->gb) {
+        GB_dealloc(ctx->gb);
+        ctx->gb = NULL;
+    }
+    free(ctx);
+}
+
+/* -------------------------------------------------------------------------
+ * Boot ROM & Cartridge ROM Loading
+ * ------------------------------------------------------------------------- */
+
+int32_t gx_gbc_load_boot_rom(gx_gbc_t *ctx, const char *path)
+{
+    if (!ctx || !ctx->gb || !path) {
+        return -EINVAL;
+    }
+    return gx_normalize_err(GB_load_boot_rom(ctx->gb, path));
+}
+
+int32_t gx_gbc_load_boot_rom_buffer(gx_gbc_t *ctx, const uint8_t *buf, size_t len)
+{
+    if (!ctx || !ctx->gb || (!buf && len > 0)) {
+        return -EINVAL;
+    }
+    GB_load_boot_rom_from_buffer(ctx->gb, buf, len);
+    return 0;
+}
+
+int32_t gx_gbc_load_rom(gx_gbc_t *ctx, const char *path)
+{
+    if (!ctx || !ctx->gb || !path) {
+        return -EINVAL;
+    }
+    int ret = GB_load_rom(ctx->gb, path);
+    if (ret != 0) {
+        return gx_normalize_err(ret);
+    }
+    GB_reset(ctx->gb);
+    ctx->total_cycles = 0;
+    ctx->frame_count = 0;
+    ctx->stop_latched = false;
+    ctx->vblank_seen = false;
+    gx_clear_framebuffer(ctx);
+    return 0;
+}
+
+int32_t gx_gbc_load_rom_buffer(gx_gbc_t *ctx, const uint8_t *buf, size_t len)
+{
+    if (!ctx || !ctx->gb || !buf || len == 0) {
+        return -EINVAL;
+    }
+    GB_load_rom_from_buffer(ctx->gb, buf, len);
+    GB_reset(ctx->gb);
+    ctx->total_cycles = 0;
+    ctx->frame_count = 0;
+    ctx->stop_latched = false;
+    ctx->vblank_seen = false;
+    gx_clear_framebuffer(ctx);
+    return 0;
+}
+
+int32_t gx_gbc_load_symbols(gx_gbc_t *ctx, const char *path)
+{
+    if (!ctx || !ctx->gb || !path) {
+        return -EINVAL;
+    }
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        int e = errno;
+        return e > 0 ? -e : -ENOENT;
+    }
+    fclose(f);
+    GB_debugger_load_symbol_file(ctx->gb, path);
+    return 0;
+}
+
+void gx_gbc_reset(gx_gbc_t *ctx, int32_t quick)
+{
+    if (!ctx || !ctx->gb) {
+        return;
+    }
+    if (quick) {
+        GB_quick_reset(ctx->gb);
+    } else {
+        GB_reset(ctx->gb);
+    }
+    ctx->total_cycles = 0;
+    ctx->frame_count = 0;
+    ctx->stop_latched = false;
+    ctx->vblank_seen = false;
+    gx_clear_framebuffer(ctx);
+}
+
+void gx_gbc_switch_model(gx_gbc_t *ctx, int32_t model)
+{
+    if (!ctx || !ctx->gb) {
+        return;
+    }
+    GB_switch_model_and_reset(ctx->gb, gx_model_to_gb(model));
+    GB_set_border_mode(ctx->gb, GB_BORDER_NEVER);
+    GB_set_color_correction_mode(ctx->gb, GB_COLOR_CORRECTION_MODERN_BALANCED);
+    GB_set_pixels_output(ctx->gb, ctx->framebuffer);
+    GB_set_rgb_encode_callback(ctx->gb, gx_rgb_encode_bgra);
+    ctx->total_cycles = 0;
+    ctx->frame_count = 0;
+    ctx->stop_latched = false;
+    ctx->vblank_seen = false;
+    gx_clear_framebuffer(ctx);
+}
+
+/* -------------------------------------------------------------------------
+ * ROM Metadata
+ * ------------------------------------------------------------------------- */
+
+int32_t gx_gbc_get_rom_title(gx_gbc_t *ctx, char *out_buf, size_t cap)
+{
+    if (!ctx || !ctx->gb || !out_buf || cap == 0) {
+        return -EINVAL;
+    }
+    size_t rom_size = 0;
+    void *rom = GB_get_direct_access(ctx->gb, GB_DIRECT_ACCESS_ROM, &rom_size, NULL);
+    if (!rom || rom_size < 0x150u) {
+        out_buf[0] = '\0';
+        return 0;
+    }
+    char title[24];
+    memset(title, 0, sizeof(title));
+    GB_get_rom_title(ctx->gb, title);
+    size_t len = strlen(title);
+    if (len >= cap) {
+        len = cap - 1;
+    }
+    memcpy(out_buf, title, len);
+    out_buf[len] = '\0';
+    return (int32_t)len;
+}
+
+uint32_t gx_gbc_get_rom_crc32(gx_gbc_t *ctx)
+{
+    if (!ctx || !ctx->gb) {
+        return 0u;
+    }
+    size_t rom_size = 0;
+    void *rom = GB_get_direct_access(ctx->gb, GB_DIRECT_ACCESS_ROM, &rom_size, NULL);
+    if (!rom || rom_size == 0) {
+        return 0u;
+    }
+    return GB_get_rom_crc32(ctx->gb);
+}
+
+int32_t gx_gbc_get_model(gx_gbc_t *ctx)
+{
+    if (!ctx || !ctx->gb) {
+        return GX_GBC_MODEL_CGB_E;
+    }
+    return gx_gb_to_model(GB_get_model(ctx->gb));
+}
+
+int32_t gx_gbc_is_cgb_mode(gx_gbc_t *ctx)
+{
+    if (!ctx || !ctx->gb) {
+        return 0;
+    }
+    return GB_is_cgb_in_cgb_mode(ctx->gb) ? 1 : 0;
+}
+
+/* -------------------------------------------------------------------------
+ * Execution
+ * ------------------------------------------------------------------------- */
+
+uint32_t gx_gbc_step_instruction(gx_gbc_t *ctx, gx_gbc_stop_info_t *out_stop)
+{
+    if (!ctx || !ctx->gb) {
+        if (out_stop) {
+            memset(out_stop, 0, sizeof(*out_stop));
+            out_stop->reason = GX_GBC_STOP_ERROR;
+            out_stop->bp_id = -1;
+        }
+        return GX_GBC_STOP_ERROR;
+    }
+    ctx->stop_latched = false;
+    memset(&ctx->stop_info, 0, sizeof(ctx->stop_info));
+
+    ctx->stepping_active = true;
+    unsigned cyc = GB_run(ctx->gb);
+    ctx->stepping_active = false;
+    ctx->total_cycles += cyc;
+
+    return gx_finalize_stop(ctx, GX_GBC_STOP_STEP, (uint64_t)cyc, out_stop);
+}
+
+uint32_t gx_gbc_step_frame(gx_gbc_t *ctx, gx_gbc_stop_info_t *out_stop)
+{
+    if (!ctx || !ctx->gb) {
+        if (out_stop) {
+            memset(out_stop, 0, sizeof(*out_stop));
+            out_stop->reason = GX_GBC_STOP_ERROR;
+            out_stop->bp_id = -1;
+        }
+        return GX_GBC_STOP_ERROR;
+    }
+    ctx->stop_latched = false;
+    ctx->vblank_seen = false;
+    memset(&ctx->stop_info, 0, sizeof(ctx->stop_info));
+
+    uint64_t ran = 0;
+    ctx->stepping_active = true;
+    while (!ctx->vblank_seen && !ctx->stop_latched && ran < GX_GBC_MAX_FRAME_CYC) {
+        unsigned cyc = GB_run(ctx->gb);
+        ran += cyc;
+        ctx->total_cycles += cyc;
+    }
+    ctx->stepping_active = false;
+
+    uint32_t default_reason = ctx->vblank_seen ? GX_GBC_STOP_FRAME : GX_GBC_STOP_CYCLE_LIMIT;
+    return gx_finalize_stop(ctx, default_reason, ran, out_stop);
+}
+
+uint32_t gx_gbc_step_frames(gx_gbc_t *ctx, uint32_t count, gx_gbc_stop_info_t *out_stop)
+{
+    if (!ctx || !ctx->gb) {
+        if (out_stop) {
+            memset(out_stop, 0, sizeof(*out_stop));
+            out_stop->reason = GX_GBC_STOP_ERROR;
+            out_stop->bp_id = -1;
+        }
+        return GX_GBC_STOP_ERROR;
+    }
+    if (count == 0) {
+        ctx->stop_latched = false;
+        return gx_finalize_stop(ctx, GX_GBC_STOP_FRAME, 0, out_stop);
+    }
+
+    uint64_t total_ran = 0;
+    gx_gbc_stop_info_t last;
+    memset(&last, 0, sizeof(last));
+    uint32_t reason = GX_GBC_STOP_FRAME;
+
+    for (uint32_t i = 0; i < count; i++) {
+        reason = gx_gbc_step_frame(ctx, &last);
+        total_ran += last.cycles_run;
+        if (reason != GX_GBC_STOP_FRAME) {
+            break;
+        }
+    }
+    last.cycles_run = total_ran;
+    if (out_stop) {
+        *out_stop = last;
+    }
+    return reason;
+}
+
+uint32_t gx_gbc_step_scanline(gx_gbc_t *ctx, gx_gbc_stop_info_t *out_stop)
+{
+    if (!ctx || !ctx->gb) {
+        if (out_stop) {
+            memset(out_stop, 0, sizeof(*out_stop));
+            out_stop->reason = GX_GBC_STOP_ERROR;
+            out_stop->bp_id = -1;
+        }
+        return GX_GBC_STOP_ERROR;
+    }
+
+    uint8_t start_ly = GB_safe_read_memory(ctx->gb, 0xFF00u + GB_IO_LY);
+    ctx->stop_latched = false;
+    ctx->vblank_seen = false;
+    memset(&ctx->stop_info, 0, sizeof(ctx->stop_info));
+
+    uint64_t ran = 0;
+    while (!ctx->stop_latched && ran < GX_GBC_MAX_LINE_CYC) {
+        ctx->stepping_active = true;
+        unsigned cyc = GB_run(ctx->gb);
+        ctx->stepping_active = false;
+        ran += cyc;
+        ctx->total_cycles += cyc;
+        if (ctx->stop_latched || ctx->vblank_seen) {
+            break;
+        }
+        uint8_t cur_ly = GB_safe_read_memory(ctx->gb, 0xFF00u + GB_IO_LY);
+        if (cur_ly != start_ly) {
+            break;
+        }
+    }
+
+    return gx_finalize_stop(ctx, GX_GBC_STOP_SCANLINE, ran, out_stop);
+}
+
+uint32_t gx_gbc_run_until_break(gx_gbc_t *ctx, uint64_t max_cycles, gx_gbc_stop_info_t *out_stop)
+{
+    if (!ctx || !ctx->gb) {
+        if (out_stop) {
+            memset(out_stop, 0, sizeof(*out_stop));
+            out_stop->reason = GX_GBC_STOP_ERROR;
+            out_stop->bp_id = -1;
+        }
+        return GX_GBC_STOP_ERROR;
+    }
+
+    if (max_cycles == 0) {
+        max_cycles = GX_GBC_DEFAULT_RUN_CYC;
+    }
+    ctx->stop_latched = false;
+    memset(&ctx->stop_info, 0, sizeof(ctx->stop_info));
+
+    uint64_t ran = 0;
+    ctx->stepping_active = true;
+    while (!ctx->stop_latched && ran < max_cycles) {
+        unsigned cyc = GB_run(ctx->gb);
+        ran += cyc;
+        ctx->total_cycles += cyc;
+    }
+    ctx->stepping_active = false;
+
+    return gx_finalize_stop(ctx, GX_GBC_STOP_CYCLE_LIMIT, ran, out_stop);
+}
+
+/* -------------------------------------------------------------------------
+ * Input
+ * ------------------------------------------------------------------------- */
+
+void gx_gbc_set_key_mask(gx_gbc_t *ctx, uint8_t mask)
+{
+    if (!ctx || !ctx->gb) {
+        return;
+    }
+    ctx->key_mask = mask;
+    GB_set_key_mask(ctx->gb, (GB_key_mask_t)mask);
+}
+
+uint8_t gx_gbc_get_key_mask(gx_gbc_t *ctx)
+{
+    if (!ctx) {
+        return 0u;
+    }
+    return ctx->key_mask;
+}
+
+/* -------------------------------------------------------------------------
+ * CPU & Hardware State
+ * ------------------------------------------------------------------------- */
+
+int32_t gx_gbc_get_cpu_state(gx_gbc_t *ctx, gx_gbc_cpu_state_t *out_state)
+{
+    if (!ctx || !ctx->gb || !out_state) {
+        return -EINVAL;
+    }
+    memset(out_state, 0, sizeof(*out_state));
+
+    const GB_registers_t *regs = GB_get_registers(ctx->gb);
+    if (regs) {
+        out_state->af = regs->af;
+        out_state->bc = regs->bc;
+        out_state->de = regs->de;
+        out_state->hl = regs->hl;
+        out_state->sp = regs->sp;
+        out_state->pc = regs->pc;
+    }
+
+    /* core_state (ime, halted) sits at the fixed head of GB_gameboy_internal_s */
+    const struct GB_gameboy_internal_s *igb =
+        (const struct GB_gameboy_internal_s *)(const void *)ctx->gb;
+    out_state->ime = igb->ime ? 1u : 0u;
+    out_state->halted = igb->halted ? 1u : 0u;
+
+    bool cgb_mode = GB_is_cgb_in_cgb_mode(ctx->gb);
+    out_state->cgb_mode = cgb_mode ? 1u : 0u;
+
+    /* Side-effect-free I/O register snapshot */
+    out_state->lcdc   = GB_safe_read_memory(ctx->gb, 0xFF00u + GB_IO_LCDC);
+    out_state->stat   = GB_safe_read_memory(ctx->gb, 0xFF00u + GB_IO_STAT);
+    out_state->scy    = GB_safe_read_memory(ctx->gb, 0xFF00u + GB_IO_SCY);
+    out_state->scx    = GB_safe_read_memory(ctx->gb, 0xFF00u + GB_IO_SCX);
+    out_state->ly     = GB_safe_read_memory(ctx->gb, 0xFF00u + GB_IO_LY);
+    out_state->wy     = GB_safe_read_memory(ctx->gb, 0xFF00u + GB_IO_WY);
+    out_state->wx     = GB_safe_read_memory(ctx->gb, 0xFF00u + GB_IO_WX);
+    out_state->if_reg = GB_safe_read_memory(ctx->gb, 0xFF00u + GB_IO_IF);
+    out_state->ie_reg = GB_safe_read_memory(ctx->gb, 0xFFFFu);
+    uint8_t key1      = GB_safe_read_memory(ctx->gb, 0xFF00u + GB_IO_KEY1);
+    out_state->double_speed = (cgb_mode && (key1 & 0x80u)) ? 1u : 0u;
+
+    /* Active memory banks */
+    size_t sz = 0;
+    uint16_t bank = 0;
+    if (GB_get_direct_access(ctx->gb, GB_DIRECT_ACCESS_ROM, &sz, &bank) && sz > 0) {
+        out_state->rom_bank = bank;
+    } else {
+        out_state->rom_bank = 1;
+    }
+    if (GB_get_direct_access(ctx->gb, GB_DIRECT_ACCESS_ROM0, &sz, &bank) && sz > 0) {
+        out_state->rom0_bank = bank;
+    } else {
+        out_state->rom0_bank = 0;
+    }
+    bank = 0;
+    GB_get_direct_access(ctx->gb, GB_DIRECT_ACCESS_VRAM, &sz, &bank);
+    out_state->vram_bank = (uint8_t)(bank & 0xFFu);
+
+    bank = 0;
+    GB_get_direct_access(ctx->gb, GB_DIRECT_ACCESS_RAM, &sz, &bank);
+    out_state->wram_bank = (uint8_t)(bank & 0xFFu);
+
+    bank = 0;
+    if (GB_get_direct_access(ctx->gb, GB_DIRECT_ACCESS_CART_RAM, &sz, &bank) && sz > 0) {
+        out_state->sram_bank = (uint8_t)(bank & 0xFFu);
+    } else {
+        out_state->sram_bank = 0;
+    }
+
+    out_state->total_cycles     = ctx->total_cycles;
+    out_state->frame_count      = ctx->frame_count;
+    out_state->frame_cpu_usage  = GB_debugger_get_frame_cpu_usage(ctx->gb);
+    out_state->second_cpu_usage = GB_debugger_get_second_cpu_usage(ctx->gb);
+    return 0;
+}
+
+/* -------------------------------------------------------------------------
+ * Memory Access
+ * ------------------------------------------------------------------------- */
+
+uint8_t gx_gbc_read_u8(gx_gbc_t *ctx, uint16_t addr)
+{
+    if (!ctx || !ctx->gb) {
+        return 0xFFu;
+    }
+    return GB_safe_read_memory(ctx->gb, addr);
+}
+
+void gx_gbc_write_u8(gx_gbc_t *ctx, uint16_t addr, uint8_t val)
+{
+    if (!ctx || !ctx->gb) {
+        return;
+    }
+    GB_write_memory(ctx->gb, addr, val);
+}
+
+static bool gx_region_to_direct_access(int32_t region, GB_direct_access_t *out_da)
+{
+    switch (region) {
+        case GX_GBC_REGION_ROM:      *out_da = GB_DIRECT_ACCESS_ROM;      return true;
+        case GX_GBC_REGION_WRAM:     *out_da = GB_DIRECT_ACCESS_RAM;      return true;
+        case GX_GBC_REGION_VRAM:     *out_da = GB_DIRECT_ACCESS_VRAM;     return true;
+        case GX_GBC_REGION_OAM:      *out_da = GB_DIRECT_ACCESS_OAM;      return true;
+        case GX_GBC_REGION_HRAM:     *out_da = GB_DIRECT_ACCESS_HRAM;     return true;
+        case GX_GBC_REGION_IO:       *out_da = GB_DIRECT_ACCESS_IO;       return true;
+        case GX_GBC_REGION_CART_RAM: *out_da = GB_DIRECT_ACCESS_CART_RAM; return true;
+        case GX_GBC_REGION_BGP:      *out_da = GB_DIRECT_ACCESS_BGP;      return true;
+        case GX_GBC_REGION_OBP:      *out_da = GB_DIRECT_ACCESS_OBP;      return true;
+        default: return false;
+    }
+}
+
+uint32_t gx_gbc_region_size(gx_gbc_t *ctx, int32_t region)
+{
+    if (!ctx || !ctx->gb) {
+        return 0u;
+    }
+    if (region == GX_GBC_REGION_BUS) {
+        return 0x10000u;
+    }
+    GB_direct_access_t da;
+    if (!gx_region_to_direct_access(region, &da)) {
+        return 0u;
+    }
+    size_t sz = 0;
+    void *ptr = GB_get_direct_access(ctx->gb, da, &sz, NULL);
+    if (!ptr) {
+        return 0u;
+    }
+    return (uint32_t)sz;
+}
+
+int32_t gx_gbc_read_region(gx_gbc_t *ctx, int32_t region, uint32_t offset,
+                           uint8_t *out_buf, uint32_t len)
+{
+    if (!ctx || !ctx->gb || (!out_buf && len > 0)) {
+        return -EINVAL;
+    }
+    if (len == 0) {
+        return 0;
+    }
+    if (region == GX_GBC_REGION_BUS) {
+        if (offset >= 0x10000u) {
+            return 0;
+        }
+        uint32_t avail = 0x10000u - offset;
+        uint32_t n = (len < avail) ? len : avail;
+        for (uint32_t i = 0; i < n; i++) {
+            out_buf[i] = GB_safe_read_memory(ctx->gb, (uint16_t)(offset + i));
+        }
+        return (int32_t)n;
+    }
+    GB_direct_access_t da;
+    if (!gx_region_to_direct_access(region, &da)) {
+        return -EINVAL;
+    }
+    size_t sz = 0;
+    void *ptr = GB_get_direct_access(ctx->gb, da, &sz, NULL);
+    if (!ptr || offset >= sz) {
+        return 0;
+    }
+    size_t avail = sz - (size_t)offset;
+    uint32_t n = ((size_t)len < avail) ? len : (uint32_t)avail;
+    memcpy(out_buf, (const uint8_t *)ptr + offset, n);
+    return (int32_t)n;
+}
+
+int32_t gx_gbc_write_region(gx_gbc_t *ctx, int32_t region, uint32_t offset,
+                            const uint8_t *in_buf, uint32_t len)
+{
+    if (!ctx || !ctx->gb || (!in_buf && len > 0)) {
+        return -EINVAL;
+    }
+    if (len == 0) {
+        return 0;
+    }
+    if (region == GX_GBC_REGION_BUS) {
+        if (offset >= 0x10000u) {
+            return 0;
+        }
+        uint32_t avail = 0x10000u - offset;
+        uint32_t n = (len < avail) ? len : avail;
+        for (uint32_t i = 0; i < n; i++) {
+            GB_write_memory(ctx->gb, (uint16_t)(offset + i), in_buf[i]);
+        }
+        return (int32_t)n;
+    }
+    GB_direct_access_t da;
+    if (!gx_region_to_direct_access(region, &da)) {
+        return -EINVAL;
+    }
+    size_t sz = 0;
+    void *ptr = GB_get_direct_access(ctx->gb, da, &sz, NULL);
+    if (!ptr || offset >= sz) {
+        return 0;
+    }
+    size_t avail = sz - (size_t)offset;
+    uint32_t n = ((size_t)len < avail) ? len : (uint32_t)avail;
+    memcpy((uint8_t *)ptr + offset, in_buf, n);
+    if (region == GX_GBC_REGION_BGP || region == GX_GBC_REGION_OBP) {
+        /* Refresh SameBoy's internal RGB32 palette caches */
+        GB_set_rgb_encode_callback(ctx->gb, gx_rgb_encode_bgra);
+    }
+    return (int32_t)n;
+}
+
+/* -------------------------------------------------------------------------
+ * Graphics & Debug Surfaces
+ * ------------------------------------------------------------------------- */
+
+const uint32_t *gx_gbc_framebuffer_ptr(gx_gbc_t *ctx)
+{
+    return ctx ? ctx->framebuffer : NULL;
+}
+
+int32_t gx_gbc_draw_tileset(gx_gbc_t *ctx, uint32_t *out_bgra,
+                            int32_t palette_mode, uint8_t palette_index)
+{
+    if (!ctx || !ctx->gb || !out_bgra) {
+        return -EINVAL;
+    }
+    GB_draw_tileset(ctx->gb, out_bgra, gx_map_palette_mode(palette_mode), palette_index);
+    return 0;
+}
+
+int32_t gx_gbc_draw_tilemap(gx_gbc_t *ctx, uint32_t *out_bgra,
+                            int32_t palette_mode, uint8_t palette_index,
+                            int32_t map_select, int32_t tileset_select)
+{
+    if (!ctx || !ctx->gb || !out_bgra) {
+        return -EINVAL;
+    }
+    GB_draw_tilemap(ctx->gb, out_bgra,
+                    gx_map_palette_mode(palette_mode), palette_index,
+                    gx_map_tilemap_select(map_select),
+                    gx_map_tileset_select(tileset_select));
+    return 0;
+}
+
+int32_t gx_gbc_get_oam(gx_gbc_t *ctx, gx_gbc_oam_entry_t *out_entries,
+                       uint32_t max_entries, uint8_t *out_obj_height)
+{
+    if (!ctx || !ctx->gb || (!out_entries && max_entries > 0)) {
+        return -EINVAL;
+    }
+    GB_oam_info_t info[GX_GBC_OAM_COUNT];
+    uint8_t obj_height = 8;
+    uint8_t count = GB_get_oam_info(ctx->gb, info, &obj_height);
+    if (out_obj_height) {
+        *out_obj_height = obj_height;
+    }
+    uint32_t n = (uint32_t)count;
+    if (n > max_entries) {
+        n = max_entries;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        gx_gbc_oam_entry_t *e = &out_entries[i];
+        uint16_t addr = info[i].oam_addr;
+        uint8_t idx = (addr >= 0xFE00u && addr < 0xFEA0u)
+                          ? (uint8_t)((addr - 0xFE00u) / 4u)
+                          : (uint8_t)i;
+        e->index     = idx;
+        e->x         = info[i].x;
+        e->y         = info[i].y;
+        e->tile      = info[i].tile;
+        e->flags     = info[i].flags;
+        e->height    = obj_height;
+        e->obscured  = info[i].obscured_by_line_limit ? 1u : 0u;
+        e->reserved  = 0;
+        e->oam_addr  = addr;
+        e->reserved2 = 0;
+    }
+    return (int32_t)n;
+}
+
+int32_t gx_gbc_get_palettes_bgra(gx_gbc_t *ctx, uint32_t *out_bg32, uint32_t *out_obj32)
+{
+    if (!ctx || !ctx->gb) {
+        return -EINVAL;
+    }
+    if (GB_is_cgb(ctx->gb)) {
+        size_t sz = 0;
+        if (out_bg32) {
+            const uint8_t *bgp = (const uint8_t *)GB_get_direct_access(
+                ctx->gb, GB_DIRECT_ACCESS_BGP, &sz, NULL);
+            for (uint32_t i = 0; i < 32u; i++) {
+                uint16_t rgb15 = (bgp && (i * 2u + 1u) < sz)
+                                     ? (uint16_t)((uint16_t)bgp[i * 2u] |
+                                                  ((uint16_t)bgp[i * 2u + 1u] << 8))
+                                     : 0u;
+                out_bg32[i] = GB_convert_rgb15(ctx->gb, rgb15, false);
+            }
+        }
+        if (out_obj32) {
+            const uint8_t *obp = (const uint8_t *)GB_get_direct_access(
+                ctx->gb, GB_DIRECT_ACCESS_OBP, &sz, NULL);
+            for (uint32_t i = 0; i < 32u; i++) {
+                uint16_t rgb15 = (obp && (i * 2u + 1u) < sz)
+                                     ? (uint16_t)((uint16_t)obp[i * 2u] |
+                                                  ((uint16_t)obp[i * 2u + 1u] << 8))
+                                     : 0u;
+                out_obj32[i] = GB_convert_rgb15(ctx->gb, rgb15, false);
+            }
+        }
+    } else {
+        /* DMG/MGB: derive from DMG palette registers + active shade palette */
+        const GB_palette_t *pal = GB_get_palette(ctx->gb);
+        if (!pal) {
+            pal = &GB_PALETTE_GREY;
+        }
+        uint32_t shades[4];
+        for (uint32_t s = 0; s < 4u; s++) {
+            const struct GB_color_s *c = &pal->colors[3u - s];
+            shades[s] = gx_rgb_encode_bgra(ctx->gb, c->r, c->g, c->b);
+        }
+        if (out_bg32) {
+            uint8_t bgp = GB_safe_read_memory(ctx->gb, 0xFF00u + GB_IO_BGP);
+            for (uint32_t i = 0; i < 32u; i++) {
+                uint32_t c = i & 3u;
+                out_bg32[i] = (i < 4u) ? shades[(bgp >> (c * 2u)) & 3u] : shades[c];
+            }
+        }
+        if (out_obj32) {
+            uint8_t obp0 = GB_safe_read_memory(ctx->gb, 0xFF00u + GB_IO_OBP0);
+            uint8_t obp1 = GB_safe_read_memory(ctx->gb, 0xFF00u + GB_IO_OBP1);
+            for (uint32_t i = 0; i < 32u; i++) {
+                uint32_t c = i & 3u;
+                if (i < 4u) {
+                    out_obj32[i] = shades[(obp0 >> (c * 2u)) & 3u];
+                } else if (i < 8u) {
+                    out_obj32[i] = shades[(obp1 >> (c * 2u)) & 3u];
+                } else {
+                    out_obj32[i] = shades[c];
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+void gx_gbc_blit_scaled(const uint32_t *src_bgra, int32_t src_w, int32_t src_h,
+                        uint32_t *dst_bgra, int32_t dst_w, int32_t dst_h,
+                        int32_t dst_x, int32_t dst_y, int32_t scale,
+                        int32_t clip_x0, int32_t clip_y0, int32_t clip_x1, int32_t clip_y1)
+{
+    if (!src_bgra || !dst_bgra || src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0) {
+        return;
+    }
+    if (scale < 1) {
+        scale = 1;
+    }
+
+    int32_t x0 = dst_x;
+    int32_t y0 = dst_y;
+    int32_t x1 = dst_x + src_w * scale;
+    int32_t y1 = dst_y + src_h * scale;
+
+    if (x0 < 0)       x0 = 0;
+    if (y0 < 0)       y0 = 0;
+    if (x0 < clip_x0) x0 = clip_x0;
+    if (y0 < clip_y0) y0 = clip_y0;
+    if (x1 > dst_w)   x1 = dst_w;
+    if (y1 > dst_h)   y1 = dst_h;
+    if (x1 > clip_x1) x1 = clip_x1;
+    if (y1 > clip_y1) y1 = clip_y1;
+
+    if (x0 >= x1 || y0 >= y1) {
+        return;
+    }
+
+    const int32_t span = x1 - x0;
+
+    if (scale == 1) {
+        const int32_t sx0 = x0 - dst_x;
+        for (int32_t py = y0; py < y1; py++) {
+            const int32_t sy = py - dst_y;
+            memcpy(dst_bgra + (size_t)py * (size_t)dst_w + (size_t)x0,
+                   src_bgra + (size_t)sy * (size_t)src_w + (size_t)sx0,
+                   (size_t)span * sizeof(uint32_t));
+        }
+        return;
+    }
+
+    int32_t prev_sy = -1;
+    uint32_t *prev_row = NULL;
+    for (int32_t py = y0; py < y1; py++) {
+        int32_t sy = (py - dst_y) / scale;
+        uint32_t *dst_row = dst_bgra + (size_t)py * (size_t)dst_w + (size_t)x0;
+        if (sy == prev_sy && prev_row) {
+            memcpy(dst_row, prev_row, (size_t)span * sizeof(uint32_t));
+            continue;
+        }
+        const uint32_t *src_row = src_bgra + (size_t)sy * (size_t)src_w;
+        int32_t px = x0;
+        int32_t sx = (px - dst_x) / scale;
+        int32_t rem = scale - ((px - dst_x) % scale);
+        uint32_t *out = dst_row;
+        while (px < x1) {
+            uint32_t color = src_row[sx];
+            int32_t run = rem;
+            if (px + run > x1) {
+                run = x1 - px;
+            }
+            for (int32_t k = 0; k < run; k++) {
+                out[k] = color;
+            }
+            out += run;
+            px += run;
+            sx++;
+            rem = scale;
+        }
+        prev_sy = sy;
+        prev_row = dst_row;
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * Non-Blocking Breakpoints & Watchpoints
+ * ------------------------------------------------------------------------- */
+
+int32_t gx_gbc_bp_add(gx_gbc_t *ctx, uint16_t addr, int32_t bank)
+{
+    if (!ctx || !ctx->gb) {
+        return -EINVAL;
+    }
+    for (uint32_t i = 0; i < GX_GBC_MAX_BREAKPOINTS; i++) {
+        if (!ctx->breakpoints[i].active) {
+            int32_t id = ctx->next_bp_id++;
+            if (ctx->next_bp_id <= 0) {
+                ctx->next_bp_id = 1;
+            }
+            ctx->breakpoints[i].id = id;
+            ctx->breakpoints[i].addr = addr;
+            ctx->breakpoints[i].bank = bank;
+            ctx->breakpoints[i].active = true;
+            ctx->bp_count++;
+            gx_sync_callbacks(ctx);
+            return id;
+        }
+    }
+    return -ENOSPC;
+}
+
+int32_t gx_gbc_bp_remove(gx_gbc_t *ctx, int32_t bp_id)
+{
+    if (!ctx || !ctx->gb) {
+        return -EINVAL;
+    }
+    for (uint32_t i = 0; i < GX_GBC_MAX_BREAKPOINTS; i++) {
+        if (ctx->breakpoints[i].active && ctx->breakpoints[i].id == bp_id) {
+            ctx->breakpoints[i].active = false;
+            if (ctx->bp_count > 0) {
+                ctx->bp_count--;
+            }
+            gx_sync_callbacks(ctx);
+            return 0;
+        }
+    }
+    return -ENOENT;
+}
+
+void gx_gbc_bp_clear(gx_gbc_t *ctx)
+{
+    if (!ctx) {
+        return;
+    }
+    for (uint32_t i = 0; i < GX_GBC_MAX_BREAKPOINTS; i++) {
+        ctx->breakpoints[i].active = false;
+    }
+    ctx->bp_count = 0;
+    gx_sync_callbacks(ctx);
+}
+
+int32_t gx_gbc_wp_add(gx_gbc_t *ctx, uint16_t addr, uint16_t len, uint32_t flags)
+{
+    if (!ctx || !ctx->gb) {
+        return -EINVAL;
+    }
+    uint32_t masked = flags & (GX_GBC_WATCH_READ | GX_GBC_WATCH_WRITE);
+    if (masked == 0) {
+        return -EINVAL;
+    }
+    if (len == 0) {
+        len = 1;
+    }
+    for (uint32_t i = 0; i < GX_GBC_MAX_WATCHPOINTS; i++) {
+        if (!ctx->watchpoints[i].active) {
+            int32_t id = ctx->next_wp_id++;
+            if (ctx->next_wp_id <= 0) {
+                ctx->next_wp_id = 1;
+            }
+            ctx->watchpoints[i].id = id;
+            ctx->watchpoints[i].addr = addr;
+            ctx->watchpoints[i].len = len;
+            ctx->watchpoints[i].flags = masked;
+            ctx->watchpoints[i].active = true;
+            if (masked & GX_GBC_WATCH_READ) {
+                ctx->wp_read_count++;
+            }
+            if (masked & GX_GBC_WATCH_WRITE) {
+                ctx->wp_write_count++;
+            }
+            gx_sync_callbacks(ctx);
+            return id;
+        }
+    }
+    return -ENOSPC;
+}
+
+int32_t gx_gbc_wp_remove(gx_gbc_t *ctx, int32_t wp_id)
+{
+    if (!ctx || !ctx->gb) {
+        return -EINVAL;
+    }
+    for (uint32_t i = 0; i < GX_GBC_MAX_WATCHPOINTS; i++) {
+        if (ctx->watchpoints[i].active && ctx->watchpoints[i].id == wp_id) {
+            uint32_t flags = ctx->watchpoints[i].flags;
+            ctx->watchpoints[i].active = false;
+            if ((flags & GX_GBC_WATCH_READ) && ctx->wp_read_count > 0) {
+                ctx->wp_read_count--;
+            }
+            if ((flags & GX_GBC_WATCH_WRITE) && ctx->wp_write_count > 0) {
+                ctx->wp_write_count--;
+            }
+            gx_sync_callbacks(ctx);
+            return 0;
+        }
+    }
+    return -ENOENT;
+}
+
+void gx_gbc_wp_clear(gx_gbc_t *ctx)
+{
+    if (!ctx) {
+        return;
+    }
+    for (uint32_t i = 0; i < GX_GBC_MAX_WATCHPOINTS; i++) {
+        ctx->watchpoints[i].active = false;
+    }
+    ctx->wp_read_count = 0;
+    ctx->wp_write_count = 0;
+    gx_sync_callbacks(ctx);
+}
+
+/* -------------------------------------------------------------------------
+ * Save States
+ * ------------------------------------------------------------------------- */
+
+size_t gx_gbc_save_state_size(gx_gbc_t *ctx)
+{
+    if (!ctx || !ctx->gb) {
+        return 0;
+    }
+    return GB_get_save_state_size(ctx->gb);
+}
+
+int32_t gx_gbc_save_state_to_buffer(gx_gbc_t *ctx, uint8_t *out_buf, size_t cap)
+{
+    if (!ctx || !ctx->gb || !out_buf) {
+        return -EINVAL;
+    }
+    size_t needed = GB_get_save_state_size(ctx->gb);
+    if (cap < needed) {
+        return -ENOSPC;
+    }
+    GB_save_state_to_buffer(ctx->gb, out_buf);
+    return (int32_t)needed;
+}
+
+int32_t gx_gbc_load_state_from_buffer(gx_gbc_t *ctx, const uint8_t *buf, size_t len)
+{
+    if (!ctx || !ctx->gb || !buf || len == 0) {
+        return -EINVAL;
+    }
+    int ret = GB_load_state_from_buffer(ctx->gb, buf, len);
+    if (ret == 0) {
+        ctx->stop_latched = false;
+        ctx->vblank_seen = false;
+    }
+    return gx_normalize_err(ret);
+}
+
+int32_t gx_gbc_save_state_file(gx_gbc_t *ctx, const char *path)
+{
+    if (!ctx || !ctx->gb || !path) {
+        return -EINVAL;
+    }
+    return gx_normalize_err(GB_save_state(ctx->gb, path));
+}
+
+int32_t gx_gbc_load_state_file(gx_gbc_t *ctx, const char *path)
+{
+    if (!ctx || !ctx->gb || !path) {
+        return -EINVAL;
+    }
+    int ret = GB_load_state(ctx->gb, path);
+    if (ret == 0) {
+        ctx->stop_latched = false;
+        ctx->vblank_seen = false;
+    }
+    return gx_normalize_err(ret);
+}
+
+/* -------------------------------------------------------------------------
+ * SameBoy Built-in Debugger Command & Log Drain
+ * ------------------------------------------------------------------------- */
+
+int32_t gx_gbc_exec_debugger_cmd(gx_gbc_t *ctx, const char *cmd, char *out_buf, size_t cap)
+{
+    if (!ctx || !ctx->gb || !cmd) {
+        return -EINVAL;
+    }
+    size_t cmd_len = strlen(cmd);
+    char *copy = (char *)malloc(cmd_len + 1u);
+    if (!copy) {
+        return -ENOMEM;
+    }
+    memcpy(copy, cmd, cmd_len + 1u);
+
+    if (out_buf && cap > 0) {
+        out_buf[0] = '\0';
+        ctx->cmd_capture_buf = out_buf;
+        ctx->cmd_capture_cap = cap;
+        ctx->cmd_capture_len = 0;
+    }
+
+    GB_debugger_set_disabled(ctx->gb, false);
+    GB_debugger_break(ctx->gb);
+    GB_debugger_execute_command(ctx->gb, copy);
+    GB_debugger_set_disabled(ctx->gb, true);
+
+    size_t captured = ctx->cmd_capture_len;
+    ctx->cmd_capture_buf = NULL;
+    ctx->cmd_capture_cap = 0;
+    ctx->cmd_capture_len = 0;
+
+    free(copy);
+    return (int32_t)captured;
+}
+
+int32_t gx_gbc_drain_log(gx_gbc_t *ctx, char *out_buf, size_t cap)
+{
+    if (!ctx || !out_buf || cap == 0) {
+        return -EINVAL;
+    }
+    size_t n = ctx->log_len;
+    if (n >= cap) {
+        n = cap - 1;
+    }
+    if (n > 0) {
+        memcpy(out_buf, ctx->log_buf, n);
+    }
+    out_buf[n] = '\0';
+
+    if (n < ctx->log_len) {
+        size_t rem = ctx->log_len - n;
+        memmove(ctx->log_buf, ctx->log_buf + n, rem);
+        ctx->log_len = rem;
+        ctx->log_buf[rem] = '\0';
+    } else {
+        ctx->log_len = 0;
+        ctx->log_buf[0] = '\0';
+    }
+    return (int32_t)n;
+}
