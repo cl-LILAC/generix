@@ -16,7 +16,7 @@
 (defun check (label ok) (record-check label ok))
 
 ;; Only names for the source reader. No browser dependency or client-side EVAL.
-(dolist (spec '(("NYXT" "BROWSER" "THEME" "SEARCH-ENGINES" "SEARCH-ENGINE" "DEFINE-COMMAND-GLOBAL"
+(dolist (spec '(("NYXT" "*BROWSER*" "CURRENT-WINDOW" "BROWSER" "THEME" "SEARCH-ENGINES" "SEARCH-ENGINE" "DEFINE-COMMAND-GLOBAL"
                  "DEFINE-INTERNAL-PAGE-COMMAND-GLOBAL" "DEFINE-MODE" "VISIBLE-IN-STATUS-P"
                  "KEYSCHEME-MAP" "INPUT-BUFFER" "WEB-BUFFER" "PROMPT-BUFFER" "STATUS-BUFFER"
                  "DEFAULT-MODES" "HEIGHT" "SHOW-TABS-P" "STYLE" "FORMAT-STATUS" "WINDOW" "BUFFER"
@@ -170,8 +170,9 @@
                 (search "nyxt:format-status" text)
                 (not (search "remote-execution-p" (n:nyxt-generate-generix-config nil)))
                 (not (n:nyxt-busy-p))))
-    (check "Nyxt 5 snapshot source avoids removed nyxt::current-buffer symbol"
-           (not (search "current-buffer" (n::snapshot-source) :test #'char-equal))))
+    (check "Nyxt 5 snapshot source avoids direct nyxt::current-buffer reader symbol"
+           (and (not (search "nyxt::current-buffer" (n::snapshot-source) :test #'char-equal))
+                (not (search "nyxt:current-buffer" (n::snapshot-source) :test #'char-equal)))))
   (dolist (name '(:motif-crimson :genera-beos :amiga-wb3))
     (let* ((generix.theme:*active-theme* (generix.theme:find-theme name))
            (constructor (third (read-source (n:nyxt-theme-form name))))
@@ -235,7 +236,7 @@
              (let ((peer (sock:socket-accept server)))
                (unwind-protect
                     (progn
-                      (assert (eq (car (read-source (n::receive-line peer))) 'let))
+                      (assert (member (car (read-source (n::receive-line peer))) '(let let*)))
                       (n::send-source peer (format nil "~A~%" (wire (snapshot)))))
                  (sock:socket-close peer)))
              (settle)

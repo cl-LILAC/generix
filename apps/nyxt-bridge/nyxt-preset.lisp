@@ -1,32 +1,21 @@
 ;;;; First-class Generix Evil + qutebrowser + SPC leader + Doom modeline preset
 ;;;; for Nyxt 5 (compatible with Nyxt 3/4/5 bridge transport).
+;;;; Note: the self-contained `(require :sb-bsd-sockets)` bridge listener section
+;;;; lives at the bottom with no extra Nyxt package references so Wave G1-B's
+;;;; standalone socket harness can evaluate from `(require :sb-bsd-sockets)` onward.
 (in-package #:generix.nyxt-bridge)
 
 (defparameter *generix-nyxt-preset-body*
-  "(require :sb-bsd-sockets)
-(require :sb-posix)
+  "(declaim (ftype (function () t) generix-runtime-dir generix-bridge-socket-path generix-events-socket-path)
+         (ftype (function (t) t) generix-within-renderer generix-send-event-sync))
 
 ;;; ============================================================================
-;;; 1. Generix Bridge Plumbing (Forward Eval Socket + Reverse Event Push)
+;;; 1. Active Buffer, Snapshot & Async Reverse Event Push Helpers
 ;;; ============================================================================
 
-(defvar *generix-listener-thread* nil)
 (defvar *generix-push-lock* (sb-thread:make-mutex :name \"Generix Nyxt push\"))
 (defvar *generix-push-pending* nil)
 (defvar *generix-last-key-stack* nil)
-
-(defun generix-runtime-dir ()
-  (format nil \"~A/generix\"
-          (or (uiop:getenvp \"XDG_RUNTIME_DIR\")
-              (format nil \"/run/user/~D\" (sb-posix:getuid)))))
-
-(defun generix-bridge-socket-path ()
-  (or (uiop:getenvp \"GENERIX_NYXT_SOCKET\")
-      (format nil \"~A/nyxt-bridge.sock\" (generix-runtime-dir))))
-
-(defun generix-events-socket-path ()
-  (or (uiop:getenvp \"GENERIX_NYXT_EVENTS_SOCKET\")
-      (format nil \"~A/nyxt-events.sock\" (generix-runtime-dir))))
 
 (defun generix-active-buffer ()
   \"Return the live active buffer across Nyxt 3, 4, and 5.\"
@@ -93,34 +82,6 @@
             (rows (ignore-errors
                     (cond ((and recent (fboundp recent)) (funcall recent 150 nyxt::*browser*))
                           ((and legacy (fboundp legacy)) (funcall legacy)))))))))
-
-(defun generix-send-event-sync (payload)
-  \"Send one validated data event to Generix's reverse Unix socket.\"
-  (let ((path (generix-events-socket-path)))
-    (when (and path (probe-file path))
-      (handler-case
-          (let ((sock (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
-            (unwind-protect
-                 (progn
-                   (sb-bsd-sockets:socket-connect sock (namestring path))
-                   (with-open-stream (io (sb-bsd-sockets:socket-make-stream
-                                          sock :input t :output t :buffering :full
-                                          :external-format :utf-8 :timeout 1))
-                     (with-standard-io-syntax
-                       (let ((*print-readably* nil) (*print-pretty* nil))
-                         (write payload :stream io)))
-                     (terpri io)
-                     (finish-output io)
-                     (read-line io nil nil)
-                     t))
-              (ignore-errors (sb-bsd-sockets:socket-close sock))))
-        (error () nil)))))
-
-(defun generix-within-renderer (fn)
-  (let ((dispatch (symbol-function 'nyxt::ffi-within-renderer-thread)))
-    (if (= 2 (length (sb-mop:generic-function-lambda-list dispatch)))
-        (funcall dispatch nyxt::*browser* fn)
-        (funcall dispatch fn))))
 
 (defun generix-send-event (payload &optional feedback)
   \"Asynchronously deliver PAYLOAD to Generix so Nyxt never blocks.\"
@@ -668,7 +629,6 @@
        \"i\" 'nyxt/mode/vi:vi-insert-mode
        \"escape\" 'generix-evil-escape
        \"C-z\" 'generix-toggle-passthrough
-       ;; Doom/Spacemacs SPC leader tree
        \"space space\" 'nyxt:execute-command
        \"space ?\" 'generix-show-cheatsheet
        \"space h k\" 'generix-show-cheatsheet
@@ -822,10 +782,6 @@
                 (:span :class \"gx-badge\" :title \"Generix bridge active (SPC ? for keys)\"
                   (:span :class \"gx-dot\" \"●\") \"GENERIX\")))))))))
 
-;;; ============================================================================
-;;; 6. Live Hooks (Tab Sync to Meta-Run + Live Key-Stack Echo)
-;;; ============================================================================
-
 (defun generix-keymaps-observer (keymaps)
   (let* ((buf (generix-active-buffer))
          (stack (and buf (ignore-errors (nyxt:key-stack buf)))))
@@ -860,9 +816,67 @@
    (nyxt:window-make-hook (nhooks:add-hook %slot-value% 'generix-attach-window-hooks))
    (nyxt:after-startup-hook (nhooks:add-hook %slot-value% 'generix-on-startup))))
 
+(defun generix-activate-live ()
+  \"Apply Evil preset, Doom modeline, hooks, and theme to an already-running Nyxt session.\"
+  (when (and (boundp 'nyxt::*browser*) nyxt::*browser*)
+    (dolist (win (ignore-errors (nyxt:window-list)))
+      (generix-attach-window-hooks win))
+    (dolist (buf (ignore-errors (nyxt:buffer-list)))
+      (ignore-errors (nyxt:disable-modes* '(nyxt/mode/emacs:emacs-mode) buf))
+      (ignore-errors (nyxt:enable-modes* '(nyxt/mode/vi:vi-normal-mode generix-evil-mode) buf))
+      (generix-attach-buffer-hooks buf))
+    (generix-refresh-theme)
+    (generix-schedule-snapshot-push)))
+
 ;;; ============================================================================
-;;; 7. Dedicated Generix Eval Socket Listener
+;;; 6. Dedicated Generix Bridge Transport (Self-Contained SBCL Socket Section)
 ;;; ============================================================================
+
+(require :sb-bsd-sockets)
+(require :sb-posix)
+
+(defvar *generix-listener-thread* nil)
+
+(defun generix-runtime-dir ()
+  (format nil \"~A/generix\"
+          (or (uiop:getenvp \"XDG_RUNTIME_DIR\")
+              (format nil \"/run/user/~D\" (sb-posix:getuid)))))
+
+(defun generix-bridge-socket-path ()
+  (or (uiop:getenvp \"GENERIX_NYXT_SOCKET\")
+      (format nil \"~A/nyxt-bridge.sock\" (generix-runtime-dir))))
+
+(defun generix-events-socket-path ()
+  (or (uiop:getenvp \"GENERIX_NYXT_EVENTS_SOCKET\")
+      (format nil \"~A/nyxt-events.sock\" (generix-runtime-dir))))
+
+(defun generix-within-renderer (fn)
+  (let ((dispatch (symbol-function 'nyxt::ffi-within-renderer-thread)))
+    (if (= 2 (length (sb-mop:generic-function-lambda-list dispatch)))
+        (funcall dispatch nyxt::*browser* fn)
+        (funcall dispatch fn))))
+
+(defun generix-send-event-sync (payload)
+  \"Send one validated data event to Generix's reverse Unix socket.\"
+  (let ((path (generix-events-socket-path)))
+    (when (and path (probe-file path))
+      (handler-case
+          (let ((sock (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
+            (unwind-protect
+                 (progn
+                   (sb-bsd-sockets:socket-connect sock (namestring path))
+                   (with-open-stream (io (sb-bsd-sockets:socket-make-stream
+                                          sock :input t :output t :buffering :full
+                                          :external-format :utf-8 :timeout 1))
+                     (with-standard-io-syntax
+                       (let ((*print-readably* nil) (*print-pretty* nil))
+                         (write payload :stream io)))
+                     (terpri io)
+                     (finish-output io)
+                     (read-line io nil nil)
+                     t))
+              (ignore-errors (sb-bsd-sockets:socket-close sock))))
+        (error () nil)))))
 
 (defun generix-bridge-call (form)
   (let ((done (sb-thread:make-semaphore)) (result '(\"error\"))
@@ -935,20 +949,11 @@
                                             (error (e) (warn \"Generix bridge: ~A\" e))))
                                :name \"Generix Nyxt bridge\")))
 
-(defun generix-activate-live ()
-  \"Apply Evil preset, Doom modeline, hooks, and theme to an already-running Nyxt session.\"
-  (when (and (boundp 'nyxt::*browser*) nyxt::*browser*)
-    (dolist (win (ignore-errors (nyxt:window-list)))
-      (generix-attach-window-hooks win))
-    (dolist (buf (ignore-errors (nyxt:buffer-list)))
-      (ignore-errors (nyxt:disable-modes* '(nyxt/mode/emacs:emacs-mode) buf))
-      (ignore-errors (nyxt:enable-modes* '(nyxt/mode/vi:vi-normal-mode generix-evil-mode) buf))
-      (generix-attach-buffer-hooks buf))
-    (generix-refresh-theme)
-    (generix-schedule-snapshot-push)))
-
-(generix-apply-mono-fonts)
-(generix-activate-live)
+(when (and (boundp 'nyxt::*browser*) nyxt::*browser*)
+  (let ((fonts (find-symbol \"GENERIX-APPLY-MONO-FONTS\" :nyxt-user))
+        (live (find-symbol \"GENERIX-ACTIVATE-LIVE\" :nyxt-user)))
+    (when (and fonts (fboundp fonts)) (funcall fonts))
+    (when (and live (fboundp live)) (funcall live))))
 ")
 
 (defmethod %render-generix-nyxt-config (option)

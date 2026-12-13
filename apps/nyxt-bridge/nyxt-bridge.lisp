@@ -608,20 +608,20 @@ Zero allocation when idle; never blocks."
          (active (theme-active-base theme))
          (active-ramp (theme-active-ramp theme)))
     (list :background-color well
-          :background-color- (bevel-ramp-shadow chrome-ramp)
+          :background-color- (bevel-ramp-lo chrome-ramp)
           :background-color+ chrome
           :on-background-color well-fg
           :surface-color chrome
           :primary-color active
-          :primary-color- (bevel-ramp-shadow active-ramp)
-          :primary-color+ (bevel-ramp-highlight active-ramp)
+          :primary-color- (bevel-ramp-lo active-ramp)
+          :primary-color+ (bevel-ramp-hi active-ramp)
           :on-primary-color (bevel-ramp-fg active-ramp)
           :secondary-color chrome
-          :secondary-color- (bevel-ramp-shadow chrome-ramp)
-          :secondary-color+ (bevel-ramp-highlight chrome-ramp)
+          :secondary-color- (bevel-ramp-lo chrome-ramp)
+          :secondary-color+ (bevel-ramp-hi chrome-ramp)
           :on-secondary-color (bevel-ramp-fg chrome-ramp)
           :button-color chrome
-          :button-color- (bevel-ramp-shadow chrome-ramp)
+          :button-color- (bevel-ramp-lo chrome-ramp)
           :heading-color active
           :action-color (theme-syn-kw theme)
           :on-action-color well
@@ -837,10 +837,11 @@ NIL includes the active Generix colors. Pass :NO-THEME to keep Nyxt's theme."
 (defun copy-config (app)
   (let* ((session session:*active-session*)
          (text (nyxt-generate-generix-config nil))
+         (utf8-len (length (sb-ext:string-to-octets text :external-format :utf-8)))
          (result (when session
                    (generix.hal:backend-clipboard-set (session:session-backend session) text))))
     (setf (ui-label-text (desk-message app))
-          (if (or (equal result text) (eql result (length text)))
+          (if (or (equal result text) (eql result (length text)) (eql result utf8-len))
               "Config copied (Generix Evil preset + bridge)."
               "Could not copy Nyxt config."))))
 
