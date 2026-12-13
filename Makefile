@@ -188,7 +188,7 @@ test-workbench: mock wlroots font pty
 	$(TEST_SBCL) --load tests/test-workbench.lisp
 	$(TEST_PREP) && GENERIX_WORKBENCH_CAPTURE=1 $(TEST_ENV) sbcl --noinform --non-interactive --load tests/test-workbench.lisp
 
-.PHONY: test-fb-backend test-activities-rules test-desktop-tools test-wave-a-wm test-wave-b-apps test-extensible-bar test-wave-c1 test-wave-f1 test-wave-f2 test-nyxt-bridge test-displays test-multimon test-agentic
+.PHONY: test-fb-backend test-activities-rules test-desktop-tools test-wave-a-wm test-wave-b-apps test-extensible-bar test-wave-c1 test-wave-f1 test-wave-f2 test-nyxt-bridge test-displays test-multimon test-agentic test-switchyard-cli-stub
 test-fb-backend:
 	$(TEST_SBCL) --load tests/test-fb-backend.lisp
 
@@ -228,7 +228,10 @@ test-multimon: mock wlroots font
 test-agentic: mock wlroots font
 	$(TEST_SBCL) --load tests/test-agentic.lisp
 
-test-all: test-fb-backend test-activities-rules test-desktop-tools test-wave-a-wm test-wave-b-apps test-extensible-bar test-wave-c1 test-wave-f1 test-wave-f2 test-nyxt-bridge test-displays test-multimon test-agentic test-workbench-core test-workbench test-ui-toolkit test-side2 test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-dogfood-a test-dogfood-b-protocols test-dogfood-b-desktop test-dogfood-c-qol test-dogfood-fixes
+test-switchyard-cli-stub: mock font
+	$(TEST_SBCL) --load tests/test-switchyard-cli-stub.lisp
+
+test-all: test-fb-backend test-activities-rules test-desktop-tools test-wave-a-wm test-wave-b-apps test-extensible-bar test-wave-c1 test-wave-f1 test-wave-f2 test-nyxt-bridge test-displays test-multimon test-agentic test-switchyard-cli-stub test-workbench-core test-workbench test-ui-toolkit test-side2 test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-dogfood-a test-dogfood-b-protocols test-dogfood-b-desktop test-dogfood-c-qol test-dogfood-fixes
 
 run-nested: wlroots font pty
 	sbcl --noinform --disable-debugger --load scripts/run-nested.lisp
