@@ -7,7 +7,8 @@
 ;;;; the Switchyard CLI. Providers only exchange data with the UI thread.
 (in-package #:generix.workbench)
 
-(defvar *notes-dir* (merge-pathnames "Documents/SilverBulletAiMemory/" (user-homedir-pathname)))
+(defvar *notes-dir* (merge-pathnames "Documents/SilverBulletAiMemory/" (user-homedir-pathname))
+  "Root directory for local SilverBullet Markdown pages.")
 (defvar *notes-outbox-dir* (merge-pathnames ".local/state/generix/notes-outbox/" (user-homedir-pathname))
   "Private journal of remote edits. Only the UI thread writes or removes entries.")
 (defvar *notes-idle-sync-ms* 10000
@@ -63,7 +64,9 @@
           (close out)
           (uiop:rename-file-overwriting-target tmp path))))))
 
-(defstruct page kind id title path revision description)
+(defstruct page
+  "A notebook presentation identifying a local document, remote note or artifact."
+  kind id title path revision description)
 (defmethod present-object ((page page)) (values 'presentation-object (page-title page)))
 
 (defun sy-json (args &optional content)
@@ -296,6 +299,7 @@ pairs. OPEN-FN takes APP and the selected string ID. Call on the UI thread."
     (refresh-note-sources)
     source))
 (defun unregister-note-source (id)
+  "Remove the named notebook provider and refresh open notebook views."
   (when (remhash id *note-sources*) (refresh-note-sources) t))
 
 (defun external-note-pages (app)
@@ -339,7 +343,24 @@ pairs. OPEN-FN takes APP and the selected string ID. Call on the UI thread."
    (branches :initform (make-hash-table :test #'equal) :reader branch-rows)
    ;; The row of every page in UI-ROWS, shown or folded away.
    (page-rows :initform nil :accessor page-rows)))
-(defclass note-row (generix.ui::data-row) ())
+(defclass note-code-view (ui-code-view) ())
+(defmethod viewport-unsaved-p ((view note-code-view))
+  (or (call-next-method)
+      (let* ((state (notes-model (code-app view)))
+             (entry (and state (find (code-buffer view) (open-entries state) :key #'entry-buffer))))
+        (and entry (entry-dirty-p entry)))))
+
+(defclass note-row (generix.ui::data-row)
+  ((marked :initform nil :accessor marked-row-p)))
+
+(defun update-row-marker (row entry)
+  (let* ((title (page-title (ui-object row)))
+         (dirty (and entry (or (entry-dirty-p entry)
+                               (and (entry-buffer entry) (ed:buffer-modified-p (entry-buffer entry)))))))
+    (when (or (not (eql (marked-row-p row) dirty))
+              (and dirty (string= title (ui-label-text row))))
+      (setf (marked-row-p row) dirty
+            (ui-label-text row) (if dirty (concatenate 'string "● " title) title)))))
 (defclass note-branch-row (generix.ui::data-row)
   ((key :initarg :key :reader branch-key)
    (title :initarg :title :reader branch-title)
@@ -416,7 +437,9 @@ the folder tree, or the flat list of matches while a filter is typed."
 (defmethod (setf ui-rows) :after (rows (table note-table))
   ;; The toolkit has just made one row per page. Keep them all, then show the tree.
   (dolist (row (ui-children table))
-    (unless (typep row 'note-row) (change-class row 'note-row)))
+    (unless (typep row 'note-row) (change-class row 'note-row))
+    (let ((state (notes-model (note-host table))))
+      (update-row-marker row (and state (find (ui-object row) (open-entries state) :key #'entry-page)))))
   (setf (page-rows table) (copy-list (ui-children table)))
   (arrange-note-rows table))
 
@@ -454,6 +477,9 @@ the folder tree, or the flat list of matches while a filter is typed."
     (canvas-fill-rect canvas x y (min w indent) (ui-h row) (bevel-ramp-base (theme-chrome-ramp theme)))
     (generix.ui::paint-control canvas theme (+ x indent) y (max 0 (- w indent)) (ui-h row)
                                (ui-label-text row) selected)
+    (when (marked-row-p row)
+      (canvas-draw-text canvas "●" (+ x indent 6) (+ y (max 1 (floor (- (ui-h row) 15) 2)))
+                        #xF5B942FF :font :ui))
     ;; In the tree a local page already sits under its folder; its tag would repeat it.
     (when (and state (not (and (plusp depth) (eq :local (page-kind page)))))
       (paint-row-tag canvas theme row root (note-tag state page) selected))))
@@ -509,11 +535,22 @@ the folder tree, or the flat list of matches while a filter is typed."
           ((notes-offline-p state) (values :offline 0))
           (t (values :synced 0)))))
 
+(defun sync-badge-face (kind)
+  (case kind
+    ((:queued :edited) (values "● UNSYNCED" #xF5B942FF))
+    (:syncing (values "● SYNCING…" #x66D9EFFF))
+    (:conflict (values "! CONFLICT" #xF25567FF))
+    (:synced (values "✓ SYNCED" #x52D17AFF))
+    (:reading (values nil #x66D9EFFF))
+    (:offline (values nil #xF5B942FF))))
+
 (defun update-note-status (app &optional now)
   "Rewrite the header's sync label only when what it says has changed."
   (let ((state (notes-model app)))
     (multiple-value-bind (kind detail) (note-status-kind state now)
       (unless (and (eq kind (shown-kind state)) (= detail (shown-detail state)))
+        (let ((badge (widget app :note-status)))
+          (setf (values (badge-face badge) (badge-ink badge)) (sync-badge-face kind)))
         (setf (shown-kind state) kind (shown-detail state) detail
               (ui-label-text (widget app :note-status))
               (ecase kind
@@ -587,6 +624,11 @@ the folder tree, or the flat list of matches while a filter is typed."
            (unless (entry-pending-first-ms entry) (setf (entry-pending-first-ms entry) now)))
           ((null (entry-first-dirty-ms entry)) (setf (entry-first-dirty-ms entry) now)))
     (journal-entry app entry)
+    (let ((row (find (entry-page entry) (page-rows (widget app :note-pages)) :key #'ui-object)))
+      (when row (update-row-marker row entry)))
+    (refresh-note-buffer-label app (entry-buffer entry))
+    (when (eq (entry-buffer entry) (code-buffer (widget app :note-view)))
+      (ui-invalidate (widget app :note-view)))
     (update-note-status app now)))
 
 (defmethod record-note-edit ((app workbench-app) buffer)
@@ -890,6 +932,8 @@ the folder tree, or the flat list of matches while a filter is typed."
           (ui-value (widget app :note-pages)) nil)
     ;; A closed notebook shows no sections either.
     (ui-rebuild-children (widget app :note-pages) nil)
+    (setf (values (badge-face (widget app :note-status)) (badge-ink (widget app :note-status)))
+          (sync-badge-face :synced))
     (setf (ui-label-text (widget app :note-title)) "Notebook"
           (ui-label-text (widget app :note-status)) "Synced")
     (dolist (id '(:note-view :follow-link :publish-note))
@@ -948,6 +992,8 @@ the folder tree, or the flat list of matches while a filter is typed."
              (atomic-note-save path text (gethash buffer (file-versions app)) :force force)
              (setf (gethash buffer (file-versions app)) (file-version (sb-posix:stat path) text)
                    (ed:buffer-modified-p buffer) nil)
+             (refresh-note-buffer-label app buffer)
+             (ui-invalidate (widget app :note-view))
              path))
           (t
            ;; Ctrl+S on a Switchyard note sends it now instead of waiting for the timer.
@@ -973,7 +1019,7 @@ the folder tree, or the flat list of matches while a filter is typed."
   (let* ((act (lambda (function) (lambda (node) (declare (ignore node)) (funcall function app))))
          (table (control app 'note-table :note-pages :app app
                          :action (lambda (n) (visit-note app (ui-value n)))))
-         (view (control app 'ui-code-view :note-view :app app :visible-p nil
+         (view (control app 'note-code-view :note-view :app app :visible-p nil
                         :buffer (ed:make-editor-buffer :name "Notes" :syntax :markdown)))
          (pages (make-instance 'ui-vstack :padding 0 :min-w 160 :children
                   (list (strip (label "Find")
@@ -987,7 +1033,7 @@ the folder tree, or the flat list of matches while a filter is typed."
                                 (control app 'help-button :publish-note :label "COPY TO SWITCHYARD" :visible-p nil
                                          :hint "Publish this local page as a new Switchyard note"
                                          :action (funcall act #'publish-note)))
-                         (control app 'paragraph :note-hint :text "Choose a page on the left, or press NEW NOTE. SilverBullet pages are listed under their folders and Switchyard notes in their own section: click a section or a folder to fold it. Notes are edited with the same editor as Code. Switchyard notes are sent in the background: ten seconds after you stop typing, and at least every ten minutes while you keep typing. Ctrl+S saves a local page, or sends a Switchyard note at once.")
+                         (control app 'paragraph :note-hint :text "Choose a page on the left, or press NEW NOTE. SilverBullet pages are listed under their folders and Switchyard notes in their own section: click a section or a folder to fold it. The Notes viewport uses the same editing keys as Editor. Switchyard notes are sent in the background: ten seconds after you stop typing, and at least every ten minutes while you keep typing. Ctrl+S saves a local page, or sends a Switchyard note at once.")
                          view))))
     (control app 'proportional-split :notes :fraction 3/10 :children (list pages editor))))
 
@@ -1032,3 +1078,17 @@ the folder tree, or the flat list of matches while a filter is typed."
     (refresh-notes app))
   (ui-focus (ui-app-root app)
             (if (ui-visible-p (widget app :note-view)) (widget app :note-view) (widget app :note-filter))))
+
+;; Public readers generated by DEFCLASS or DEFSTRUCT.
+(setf (documentation 'make-page 'function)
+      "Create a notebook listing from its source kind, ID, title and optional revision metadata."
+      (documentation 'page-kind 'function)
+      "Return the notebook source keyword for this page."
+      (documentation 'page-id 'function)
+      "Return the source-specific page identifier, or NIL for an unpublished draft."
+      (documentation 'page-title 'function)
+      "Return the title displayed in the notebook sidebar."
+      (documentation 'page-revision 'function)
+      "Return the provider's last known revision token for this page."
+      (documentation 'page-description 'function)
+      "Return the summary supplied by the note provider, if present.")
