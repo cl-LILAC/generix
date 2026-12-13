@@ -3,12 +3,15 @@
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (export '(open-workbench-docs open-workbench-inspector open-workbench-shell open-workbench-notes
             toggle-super-workbench pop-out-super-workbench dock-super-workbench sync-super-workbench-activity
-            workbench-mode select-mode drawer-open-p toggle-drawer)))
+            workbench-mode select-mode drawer-open-p toggle-drawer
+            define-workbench-mode remove-workbench-mode find-workbench-mode list-workbench-modes
+            define-workbench-drawer remove-workbench-drawer find-workbench-drawer list-workbench-drawers
+            extension-id extension-label extension-description extension-order refresh-workbench-extensions)))
 
 ;;; The Generix Super-Workbench (see docs/UI_GLOSSARY.md).
 ;;; The studio has two zones under one slim header: a mode rail with a single
-;;; primary workspace (Code, REPL, Notes or Docs), and a collapsible context
-;;; drawer (Inspector, Debugger, Buffers, System, Output).
+;;; primary workspace and a collapsible context drawer. Each extension has
+;;; its own retained view per Workbench.
 
 ;;; The notebook lives in workbench-notes.lisp and fills this protocol.
 (defgeneric note-buffer-p (app buffer))
@@ -24,6 +27,12 @@
 
 (defclass workbench-app (ui-window-app)
   ((widgets :initform (make-hash-table) :reader widgets)
+   (published-modes :initform nil :accessor published-modes)
+   (published-drawers :initform nil :accessor published-drawers)
+   (extension-views :initform (make-hash-table) :reader extension-views)
+   (core-panes :initform (make-hash-table :test #'equal) :reader core-panes)
+   (badge-values :initform (make-hash-table) :reader badge-values)
+   (badge-specs :initform nil :accessor badge-specs)
    (shell-model :initform nil :accessor shell-model)
    (repl-busy :initform nil :accessor repl-busy-p)
    (notes-model :initform nil :accessor notes-model)
@@ -131,15 +140,88 @@
 (defmethod ui-handle-key ((node deck) kc ks mods state) nil)
 (defmethod ui-pointer-action ((node deck) (button (eql 272))) (values :focus "Focus"))
 
-(defparameter *modes* '(:code :repl :notes :docs))
+;;; Extensions are installed on the UI thread. Builders receive the Workbench
+;;; and return a fresh, unattached retained node. Other callbacks take the app.
+(defstruct extension id label order key-chord badge-fn header-builder body-builder
+           on-enter on-leave poll-fn description error-handler)
+(defvar *mode-registry* (make-hash-table))
+(defvar *drawer-registry* (make-hash-table))
+(defvar *builtin-modes* (make-hash-table))
+(defvar *builtin-drawers* (make-hash-table))
+(defvar *registering-builtins* nil)
+(defvar *live-workbenches* (make-hash-table :weakness :key))
+(defvar *extension-error-handler* nil "Bound by a plugin loader while installing definitions.")
+
+(defun sorted-extensions (registry)
+  (sort (loop for item being the hash-values of registry collect item)
+        (lambda (a b)
+          (if (= (extension-order a) (extension-order b))
+              (string< (extension-id a) (extension-id b))
+              (< (extension-order a) (extension-order b))))))
+(defun list-workbench-modes () (sorted-extensions *mode-registry*))
+(defun list-workbench-drawers () (sorted-extensions *drawer-registry*))
+(defun find-workbench-mode (id) (gethash id *mode-registry*))
+(defun find-workbench-drawer (id) (gethash id *drawer-registry*))
+
+(defun install-extension (registry id label order options)
+  (check-type id keyword)
+  (check-type order real)
+  (check-type label (or null string))
+  (check-type (getf options :key-chord) (or null string))
+  (let ((entry (apply #'make-extension :id id :label (or label (string-capitalize id))
+                      :order order :error-handler *extension-error-handler* options)))
+    (let ((defaults (if (eq registry *mode-registry*) *builtin-modes* *builtin-drawers*)))
+      (when *registering-builtins*
+        ;; A core reload updates the fallback beneath an active override.
+        (let ((old (gethash id defaults)))
+          (setf (gethash id defaults) entry)
+          (when (and old (gethash id registry) (not (eq old (gethash id registry))))
+            (return-from install-extension entry))))
+      (setf (gethash id registry) entry))
+    (refresh-workbench-extensions)
+    entry))
+(defun define-workbench-mode (id &key label (order 50) key-chord badge-fn header-builder body-builder
+                                   on-enter on-leave poll-fn description)
+  "Install or replace a workspace. KEY-CHORD is a display string such as Ctrl+5.
+BADGE-FN returns a string or NIL. All callbacks receive the Workbench instance."
+  (install-extension *mode-registry* id label order
+                     (list :key-chord key-chord :badge-fn badge-fn :header-builder header-builder
+                           :body-builder body-builder :on-enter on-enter :on-leave on-leave
+                           :poll-fn poll-fn :description description)))
+(defun define-workbench-drawer (id &key label (order 50) badge-fn body-builder on-enter description)
+  "Install or replace a context drawer. Builder and callbacks take the Workbench."
+  (install-extension *drawer-registry* id label order
+                     (list :badge-fn badge-fn :body-builder body-builder
+                           :on-enter on-enter :description description)))
+(defun remove-extension (registry defaults id)
+  (let ((current (gethash id registry)) (builtin (gethash id defaults)))
+    (when current
+      (cond ((and builtin (not (eq builtin current))) (setf (gethash id registry) builtin))
+            ((and (eq registry *mode-registry*) (eq id :code)) (return-from remove-extension nil))
+            (t (remhash id registry)))
+      (refresh-workbench-extensions)
+      t)))
+(defun remove-workbench-mode (id) (remove-extension *mode-registry* *builtin-modes* id))
+(defun remove-workbench-drawer (id) (remove-extension *drawer-registry* *builtin-drawers* id))
+
+(defun extension-problem (spec app condition)
+  (when (extension-error-handler spec) (funcall (extension-error-handler spec) condition))
+  (status app (princ-to-string condition)))
+(defun call-extension (spec function app)
+  (when function
+    (handler-case (funcall function app)
+      (error (c) (extension-problem spec app c) nil))))
+
 (defclass mode-deck (deck) ((app :initarg :app :reader deck-app)))
 (defun workbench-mode (app)
-  "The primary workspace on display: :CODE, :REPL, :NOTES or :DOCS."
-  (nth (ui-selected-index (widget app :center)) *modes*))
+  (let ((index (ui-selected-index (widget app :center))))
+    (if (published-modes app)
+        (extension-id (nth index (published-modes app)))
+        (nth index '(:code :repl :notes :docs)))))
 (defun select-mode (app mode)
-  "Show one primary workspace and give it the keyboard."
   (setf (ui-selected-index (widget app :center))
-        (or (position mode *modes*) (error "Unknown Workbench mode ~S" mode)))
+        (or (position mode (published-modes app) :key #'extension-id)
+            (error "Unknown Workbench mode ~S" mode)))
   mode)
 
 (defclass mode-rail (ui-vstack) () (:default-initargs :min-w 112 :gap 4 :padding 6))
@@ -226,10 +308,12 @@
             (max 0 (min (1- (length (ui-children node)))
                         (1- (or (position-if (lambda (edge) (> edge point)) edges) (length edges))))))
       t)))
-(defun show-drawer (app index)
-  (setf (drawer-open-p app) t)
-  (unless (= index (ui-selected-index (widget app :right)))
-    (setf (ui-selected-index (widget app :right)) index)))
+(defun show-drawer (app id)
+  (let ((index (if (integerp id) id (position id (published-drawers app) :key #'extension-id))))
+    (when index
+      (setf (drawer-open-p app) t)
+      (unless (= index (ui-selected-index (widget app :right)))
+        (setf (ui-selected-index (widget app :right)) index)))))
 
 ;;; The editor view of both Code and Notes. It mixes in the editing core of
 ;;; lisp/editor.lisp, so Evil modes, the / and : prompt, readline keys, mouse
@@ -544,7 +628,7 @@ One column stays free for the cursor after the last character of a row."
                 collect (list row (tour:row-label row) (tour:row-preview row))))))
 (defun show-inspector (app)
   (fill-inspector app)
-  (show-drawer app 0))
+  (show-drawer app :inspect))
 (defun inspect-value (app value)
   "Present VALUE in the Inspector. A collapsed drawer opens for it."
   (setf (inspector app) (tour:make-inspector value))
@@ -695,17 +779,15 @@ One column stays free for the cursor after the last character of a row."
     (setf (ui-scroll-y (widget (doc-app field) :docs-scroll)) 0)
     (refresh-docs (doc-app field))))
 
+(defmethod (setf ui-selected-index) :before (index (deck mode-deck))
+  (let* ((app (deck-app deck)) (spec (nth (ui-selected-index deck) (published-modes app))))
+    (when (and spec (/= index (ui-selected-index deck)))
+      (call-extension spec (extension-on-leave spec) app))))
 (defmethod (setf ui-selected-index) :after (index (deck mode-deck))
-  (let* ((app (deck-app deck)) (mode (nth index *modes*)) (root (ui-app-root app)))
+  (let* ((app (deck-app deck)) (spec (nth index (published-modes app))))
     (setf (ui-selected-index (widget app :actions)) index)
-    (if (and (eq mode :docs) (zerop (ui-selected-index (widget app :docs-deck))))
-        (refresh-docs app)
-        (setf (docs-change-test app) nil))
-    (ecase mode
-      (:code (ui-focus root (workbench-code app)))
-      (:repl (enter-shell app))
-      (:notes (open-notes app))
-      (:docs (ui-focus root (widget app :docs-filter))))
+    (unless (eq :docs (extension-id spec)) (setf (docs-change-test app) nil))
+    (call-extension spec (extension-on-enter spec) app)
     (update-header app)))
 
 (defun display-docs (app section &key clear-filter)
@@ -784,7 +866,8 @@ One column stays free for the cursor after the last character of a row."
                                     collect (list (tour:row-value row) (tour:row-label row))))))))
 
 (defmethod (setf ui-selected-index) :after (index (tabs drawer-tabs))
-  (when (= index 3) (refresh-explorer (tabs-app tabs))))
+  (let* ((app (tabs-app tabs)) (spec (nth index (published-drawers app))))
+    (when spec (call-extension spec (extension-on-enter spec) app))))
 
 (defun update-header (app)
   (let ((view (workbench-code app)))
@@ -951,7 +1034,7 @@ One column stays free for the cursor after the last character of a row."
       (list (label "Backtrace"))
       (loop for frame in (getf (getf stop :incident) :frames) collect (label (frame-label frame)))))
     ;; A stop always brings the Debugger forward, opening a collapsed drawer.
-    (show-drawer app 1)
+    (show-drawer app :debug)
     (status app (format nil "~A stopped" (ev:job-target job)))))
 
 (defun show-incidents (app snapshots)
@@ -971,7 +1054,7 @@ One column stays free for the cursor after the last character of a row."
                                                              (getf snapshot :message)))
                      (loop for frame in (getf snapshot :frames) collect (label (frame-label frame))))))))
   (when snapshots
-    (show-drawer app 1)
+    (show-drawer app :debug)
     (status app "Compositor incident")))
 
 
@@ -1194,11 +1277,14 @@ One column stays free for the cursor after the last character of a row."
     win))
 
 (defmethod app-handle-key :around ((app workbench-app) win eng kc ks mods state)
-  ;; Studio chords work from any focused control. Shift, Alt and Super pass through.
-  (cond ((or (/= state 1) (/= 4 (logand mods #x4d)) (null (widget app :rail))) (call-next-method))
-        ((= ks #x5c) (toggle-drawer app) t)
-        ((<= #x31 ks #x34) (select-mode app (nth (- ks #x31) *modes*)) t)
-        (t (call-next-method))))
+  (when (and (= state 1) (widget app :rail))
+    (when (and (= 4 (logand mods #x4d)) (= ks #x5c))
+      (toggle-drawer app)
+      (return-from app-handle-key t))
+    (let ((spec (find (format-key-chord mods ks) (published-modes app)
+                      :test #'string-equal :key #'extension-key-chord)))
+      (when spec (select-mode app (extension-id spec)) (return-from app-handle-key t))))
+  (call-next-method))
 
 (defun buffers-pane (app)
   (let ((path (control app 'ui-text-input :path)))
@@ -1213,14 +1299,139 @@ One column stays free for the cursor after the last character of a row."
                              (error (c) (status app (princ-to-string c))))))
      (control app 'ui-table :buffers :action (lambda (n) (select-buffer app (ui-value n)))))))
 
+(defclass rail-divider (ui-node) ())
+(defmethod ui-render ((node rail-divider) canvas theme root)
+  (canvas-fill-rect canvas (ui-draw-x node root) (ui-draw-y node root) (ui-w node) 1
+                    (bevel-ramp-lo (theme-chrome-ramp theme))))
+
+;;; Guard toolkit dispatch as well as construction. A custom node may fail only
+;;; after it receives a real paint or width. Retire that subtree on first error.
+(defclass extension-frame (ui-container)
+  ((app :initarg :app :reader frame-app)
+   (spec :initarg :spec :reader frame-extension)))
+(defun quarantine-pane (frame condition)
+  (extension-problem (frame-extension frame) (frame-app frame) condition)
+  (ui-rebuild-children frame (list (label (princ-to-string condition)))))
+(defmethod ui-measure :around ((frame extension-frame) w h)
+  (handler-case (call-next-method)
+    (error (c) (quarantine-pane frame c) (call-next-method))))
+(defmethod ui-layout :around ((frame extension-frame) x y w h)
+  (handler-case (call-next-method)
+    (error (c) (quarantine-pane frame c) (call-next-method))))
+(defmethod ui-render :around ((frame extension-frame) canvas theme root)
+  (handler-case (call-next-method)
+    (error (c) (quarantine-pane frame c) (call-next-method))))
+
+(defun extension-pane (app spec builder builtin)
+  (cond ((null builder) (or builtin (column)))
+        (t (handler-case
+               (let ((node (funcall builder app)))
+                 (unless (and (typep node 'ui-node) (not (typep node 'ui-root)) (null (ui-parent node)))
+                   (error "~A builder must return an unattached UI node" (extension-id spec)))
+                 (make-instance 'extension-frame :app app :spec spec :children (list node)))
+             (error (c) (extension-problem spec app c) (label (princ-to-string c)))))))
+
+(defun extension-view (app spec mode-p)
+  ;; Each descriptor owns its per-window view until replaced or unloaded.
+  (or (gethash spec (extension-views app))
+      (let* ((id (extension-id spec))
+             (body (extension-pane app spec (extension-body-builder spec)
+                                   (gethash (cons (if mode-p :mode :drawer) id) (core-panes app)))))
+        (setf (gethash spec (extension-views app))
+              (if mode-p
+                  (list body (extension-pane app spec (extension-header-builder spec)
+                                             (gethash (cons :header id) (core-panes app)))
+                        (control app 'state-button (intern (format nil "RAIL-~A" id) :keyword)
+                                 :min-h 34 :label (extension-label spec)
+                                 :hint (or (extension-description spec) (extension-label spec))
+                                 :active (lambda () (eq (workbench-mode app) id))
+                                 :action (lambda (button) (declare (ignore button)) (select-mode app id))))
+                  (list body))))))
+
+(defun refresh-extension-badges (app)
+  (dolist (spec (badge-specs app))
+    (let* ((view (gethash spec (extension-views app))) (button (third view))
+           (badge (call-extension spec (extension-badge-fn spec) app)))
+      (unless (equal badge (gethash spec (badge-values app)))
+        (setf (gethash spec (badge-values app)) badge)
+        (let ((text (if badge (format nil "~A  ~A" (extension-label spec) badge) (extension-label spec))))
+          (if button (setf (ui-label-text button) text)
+              (setf (nth (position spec (published-drawers app))
+                         (generix.ui::tab-titles (widget app :right))) text))
+          (ui-invalidate (ui-app-root app) :layout t))))))
+
+(defun refresh-one-workbench (app)
+  (let* ((modes (list-workbench-modes)) (drawers (list-workbench-drawers))
+         (center (widget app :center)) (right (widget app :right))
+         (focus (ui-focused-node (ui-app-root app)))
+         (old (nth (ui-selected-index center) (published-modes app)))
+         (drawer (nth (ui-selected-index right) (published-drawers app)))
+         (index (or (and old (position (extension-id old) modes :key #'extension-id))
+                    (position :code modes :key #'extension-id) 0))
+         (draw-index (or (and drawer (position (extension-id drawer) drawers :key #'extension-id)) 0))
+         (views (mapcar (lambda (spec) (extension-view app spec t)) modes))
+         (drawer-views (mapcar (lambda (spec) (extension-view app spec nil)) drawers)))
+    (dolist (spec (append (published-modes app) (published-drawers app)))
+      (unless (or (member spec modes) (member spec drawers))
+        (let ((button (third (gethash spec (extension-views app)))))
+          (when (and button (eq button (widget app (ui-id button)))) (remhash (ui-id button) (widgets app))))
+        (remhash spec (extension-views app))))
+    (setf (published-modes app) modes (published-drawers app) drawers
+          (badge-specs app) (remove-if-not #'extension-badge-fn (append modes drawers))
+          (slot-value right 'generix.ui::titles) (mapcar #'extension-label drawers))
+    (clrhash (badge-values app))
+    (ui-rebuild-children (widget app :actions) (mapcar #'second views))
+    (ui-rebuild-children center (mapcar #'first views))
+    (ui-rebuild-children right (mapcar #'first drawer-views))
+    (ui-rebuild-children
+     (widget app :rail)
+     (loop with separated = nil for spec in modes for view in views
+           when (and (not separated) (>= (extension-order spec) 50))
+             collect (progn (setf separated t) (make-instance 'rail-divider :min-h 2))
+           collect (third view)))
+    (setf (slot-value right 'generix.ui::index) draw-index
+          (slot-value center 'generix.ui::index) index
+          (slot-value (widget app :actions) 'generix.ui::index) index)
+    (when (and old (not (eq old (nth index modes))))
+      (call-extension old (extension-on-leave old) app)
+      (setf (ui-selected-index center) index))
+    (when (and drawer (nth draw-index drawers) (not (eq drawer (nth draw-index drawers))))
+      (setf (ui-selected-index right) draw-index))
+    (refresh-extension-badges app)
+    (generix.ui::repair-root (ui-app-root app))
+    (when (and focus (eq old (nth index modes))) (ui-focus (ui-app-root app) focus))
+    (ui-invalidate (ui-app-root app) :layout t)))
+
+(defun refresh-workbench-extensions ()
+  "Reconcile the retained trees of open and stowed Workbenches on the UI thread."
+  (maphash (lambda (app ignored) (declare (ignore ignored)) (refresh-one-workbench app))
+           *live-workbenches*))
+
+(let ((*registering-builtins* t))
+  (define-workbench-mode :code :label "Code" :order 10 :key-chord "Ctrl+1"
+    :description "Ctrl+1 · Lisp editor and source buffers" :on-enter #'focus-workspace)
+  (define-workbench-mode :repl :label "REPL" :order 20 :key-chord "Ctrl+2"
+    :description "Ctrl+2 · live Lisp forms and shell commands" :on-enter #'enter-shell)
+  (define-workbench-mode :notes :label "Notes" :order 30 :key-chord "Ctrl+3"
+    :description "Ctrl+3 · Markdown pages and Switchyard notes" :on-enter #'open-notes)
+  (define-workbench-mode :docs :label "Docs" :order 40 :key-chord "Ctrl+4"
+    :description "Ctrl+4 · live system Examiner and Guided Tour"
+    :on-enter (lambda (app) (if (zerop (ui-selected-index (widget app :docs-deck)))
+                                (refresh-docs app) (setf (docs-change-test app) nil))
+                            (focus-workspace app)))
+  (define-workbench-drawer :inspect :label "Inspector" :order 10)
+  (define-workbench-drawer :debug :label "Debugger" :order 20)
+  (define-workbench-drawer :buffers :label "Buffers" :order 30)
+  (define-workbench-drawer :system :label "System" :order 40 :on-enter #'refresh-explorer)
+  (define-workbench-drawer :output :label "Output" :order 50))
+
 (defun build-studio (app)
   "Build the retained tree: header, mode rail, one workspace deck and the context drawer."
   (labels ((act (function) (lambda (node) (declare (ignore node)) (funcall function)))
-           (bar (&rest children) (make-instance 'ui-hstack :padding 0 :children children))
-           (rail-button (mode id text hint)
-             (control app 'state-button id :label text :hint hint :min-h 34
-                      :active (lambda () (eq mode (workbench-mode app)))
-                      :action (act (lambda () (select-mode app mode))))))
+           (pane (kind id node) (setf (gethash (cons kind id) (core-panes app)) node))
+           (drawer (id node) (pane :drawer id (scroller node)))
+           (bar (id &rest children)
+             (pane :header id (make-instance 'ui-hstack :padding 0 :children children))))
     (let* ((code (if (slot-boundp app 'code) (workbench-code app)
                      (setf (slot-value app 'code) (make-instance 'ui-code-view :id :code :app app))))
            (code-page
@@ -1238,10 +1449,11 @@ One column stays free for the cursor after the last character of a row."
                      code
                      (label "Ctrl+Enter  Eval form    /    Ctrl+Shift+Enter  Eval buffer    /    Ctrl+Z  Undo    /    Alt+.  Definition    /    Esc  Normal mode"))))
            (center (control app 'mode-deck :center :app app :min-w 240 :children
-                     (list code-page
-                           (control app 'ui-vstack :shell :padding 0 :weight 1)
-                           (notes-page app)
-                           (control app 'deck :docs-deck :children (list (docs-pane app) (tour-pane app))))))
+                     (list (pane :mode :code code-page)
+                           (pane :mode :repl (control app 'ui-vstack :shell :padding 0 :weight 1))
+                           (pane :mode :notes (notes-page app))
+                           (pane :mode :docs
+                                 (control app 'deck :docs-deck :children (list (docs-pane app) (tour-pane app)))))))
            (inspection
              (column (button "Back" (lambda () (when (and (inspector app) (tour:inspector-back (inspector app)))
                                                  (show-inspector app))))
@@ -1257,20 +1469,14 @@ One column stays free for the cursor after the last character of a row."
                               (lambda (n) (if (keywordp (ui-value n)) (refresh-explorer app)
                                               (inspect-value app (ui-value n)))))))
            (right (control app 'drawer-tabs :right :app app :min-w 100
-                           :titles '("Inspector" "Debugger" "Buffers" "System" "Output")
-                           :children (mapcar #'scroller
-                                             (list inspection debugger (buffers-pane app) explorer
-                                                   (control app 'ui-table :output :headers '("Evaluations"))))))
+                           :children (list (drawer :inspect inspection) (drawer :debug debugger)
+                                           (drawer :buffers (buffers-pane app)) (drawer :system explorer)
+                                           (drawer :output (control app 'ui-table :output :headers '("Evaluations"))))))
            (inner (control app 'drawer-split :inner :app app :weight 1 :children (list center right)))
-           (rail (control app 'mode-rail :rail :children
-                   (list (rail-button :code :rail-code "Code" "Ctrl+1 · Lisp editor and source buffers")
-                         (rail-button :repl :rail-repl "REPL" "Ctrl+2 · live Lisp forms and shell commands")
-                         (rail-button :notes :rail-notes "Notes" "Ctrl+3 · Markdown pages and Switchyard notes")
-                         (rail-button :docs :rail-docs "Docs" "Ctrl+4 · live system Examiner and Guided Tour"))))
-           ;; One page of actions per mode, in the order of *MODES*.
+           (rail (control app 'mode-rail :rail))
            (actions
              (control app 'deck :actions :children
-               (list (bar (button "EVAL FORM" (lambda () (workbench-evaluate app :form)) :id :eval-form
+               (list (bar :code (button "EVAL FORM" (lambda () (workbench-evaluate app :form)) :id :eval-form
                                   :hint "Ctrl+Enter · evaluate the form at point" :primary t)
                           (button "EVAL BUFFER" (lambda () (workbench-evaluate app :buffer)) :id :eval-buffer
                                   :hint "Ctrl+Shift+Enter · evaluate the active buffer")
@@ -1279,18 +1485,18 @@ One column stays free for the cursor after the last character of a row."
                                    :action (act (lambda ()
                                                   (setf (run-target app) (if (eq (run-target app) :sandbox) :live :sandbox))
                                                   (update-header app)))))
-                     (bar (button "CLEAR" (lambda () (clear-repl app)) :id :repl-clear
+                     (bar :repl (button "CLEAR" (lambda () (clear-repl app)) :id :repl-clear
                                   :hint "Ctrl+L · clear the transcript")
                           (control app 'help-button :repl-run :label "RUN" :primary t
                                    :hint "Enter · run the command line, or interrupt the running job"
                                    :action (act (lambda () (run-repl app))))
                           (label "Live image  ·  GENERIX.SESSION"))
-                     (bar (control app 'toolbar-badge :note-status :text "Synced" :min-w 190)
+                     (bar :notes (control app 'toolbar-badge :note-status :text "Synced" :min-w 190)
                           (button "NEW NOTE" (lambda () (new-note app)) :id :new-note
                                   :hint "Start a Switchyard note. It is created there after your first edit")
                           (button "SYNC NOW" (lambda () (sync-notes-now app)) :id :sync-now
                                   :hint "Send unsynced notes now and read the Switchyard list again"))
-                     (bar (control app 'state-button :tour :label "TOUR" :hint "Guided Tour lessons"
+                     (bar :docs (control app 'state-button :tour :label "TOUR" :hint "Guided Tour lessons"
                                    :active (lambda () (= 1 (ui-selected-index (widget app :docs-deck))))
                                    :action (act (lambda () (toggle-tour app))))
                           (button "REFRESH" (lambda () (refresh-docs app) (refresh-explorer app)) :id :refresh-docs
@@ -1315,6 +1521,8 @@ One column stays free for the cursor after the last character of a row."
        (ui-app-root app)
        (list (make-instance 'ui-vstack :padding 0 :gap 0 :children
                (list header (make-instance 'ui-hstack :padding 4 :gap 4 :weight 1 :children (list rail inner))))))
+      (refresh-one-workbench app)
+      (setf (gethash app *live-workbenches*) t)
       (refresh-explorer app))))
 
 (defun upgrade-studio (app)
@@ -1333,6 +1541,9 @@ A live reload calls this for a window that was laid out by an earlier version."
     ;; The notebook's widgets go with the old tree. Unsynced notes are sent first.
     (when (notes-model app) (close-notes app))
     (clrhash (widgets app))
+    (clrhash (extension-views app))
+    (clrhash (core-panes app))
+    (setf (published-modes app) nil (published-drawers app) nil)
     (build-studio app)
     (when shell
       (ui-attach (widget app :shell) shell)
@@ -1353,11 +1564,14 @@ A live reload calls this for a window that was laid out by an earlier version."
     app))
 
 (defun ensure-studio (app)
-  (unless (widget app :rail) (upgrade-studio app)))
+  (unless (published-modes app) (upgrade-studio app)))
 
 (defun workbench-sync (app snapshots)
   "UI thread only. Unchanged and parked jobs leave the retained tree untouched."
   (ensure-studio app)
+  (let ((spec (nth (ui-selected-index (widget app :center)) (published-modes app))))
+    (when (extension-poll-fn spec) (call-extension spec (extension-poll-fn spec) app)))
+  (refresh-extension-badges app)
   (sync-super-state app)
   (let ((model (shell-model app)))
     (when model
@@ -1397,6 +1611,7 @@ A live reload calls this for a window that was laid out by an earlier version."
 
 (defmethod app-window-closing :after ((app workbench-app) win)
   (unless *stowing*
+    (remhash app *live-workbenches*)
     (close-shell app)
     (when (notes-model app) (close-notes app))
     (dolist (id (doc-splices app)) (remhash id *live-results*))
