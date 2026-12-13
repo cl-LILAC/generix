@@ -271,6 +271,9 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
     ;; 1) Outer 1px crisp dark border + 5px chiseled Motif frame
     (canvas-fill-rect canvas 0 0 w h dark-line)
     (canvas-fill-bevel-rect canvas 1 1 (- w 2) (- h 2) f-base f-hi f-lo :bevel 2)
+    ;; 1b) Jewel Hybrid crisp 2px luminous top bevel accent on focused windows
+    (when (and focused-p (eq (theme-chrome-finish) :jewel-hybrid) (> w 4))
+      (canvas-fill-rect canvas 1 1 (- w 2) 2 f-hi))
 
     ;; 2) Authentic CDE corner resize grip notches (16px from each corner on outer frame)
     (let ((notch 16))

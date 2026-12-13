@@ -223,21 +223,62 @@ widget placements use the unified zone ordering, including multi-zone items."
     (engine-reconfigure-surfaces eng)
     (%mark-all-native-dirty session)))
 
+(defun %active-activity-empty-p (eng)
+  "True when the active Activity has zero visible windows (0 B GC)."
+  (let ((act (engine-active-activity eng)))
+    (dotimes (i (engine-surface-count eng) t)
+      (let ((e (engine-surface-at eng i)))
+        (when (and (surface-entry-active-p e)
+                   (eq (surface-entry-activity e) act))
+          (return nil))))))
+
+(defun %etch-empty-desktop-crest (canvas theme)
+  "Render a subtle etched LILAC crest + 3 shortcut hints onto the cached empty-desktop backdrop."
+  (let* ((w (canvas-width canvas))
+         (h (canvas-height canvas)))
+    (when (and (>= w 420) (>= h 260))
+      (let* ((base (theme-backdrop-base theme))
+             ;; Gentle lifted etched ink relative to backdrop base (high-craft subtle watermark)
+             (r (min 255 (+ (ldb (byte 8 24) base) 58)))
+             (g (min 255 (+ (ldb (byte 8 16) base) 56)))
+             (b (min 255 (+ (ldb (byte 8 8) base) 66)))
+             (title-ink (logior (ash r 24) (ash g 16) (ash b 8) #xFF))
+             (hint-ink (logior (ash (max 0 (- r 14)) 24)
+                               (ash (max 0 (- g 14)) 16)
+                               (ash (max 0 (- b 12)) 8) #xFF))
+             (cx (floor w 2))
+             (cy (max 96 (floor (- h 104) 2)))
+             (icon-size 48)
+             (title "L I L A C  ·  G E N E R I X")
+             (hints "Super+Space Meta-Run  ·  Super+` Workbench  ·  Right-Click Menu")
+             (tw (measure-text title :font :ui-bold))
+             (hw (measure-text hints :font :mono-small)))
+        (let ((icon (generix.icons:find-icon :lambda)))
+          (when icon
+            (generix.icons:canvas-draw-icon canvas icon
+                                            (- cx (floor icon-size 2))
+                                            (- cy 44)
+                                            :size icon-size :alpha 145)))
+        (canvas-draw-text canvas title (- cx (floor tw 2)) (+ cy 14) title-ink :font :ui-bold)
+        (canvas-draw-text canvas hints (- cx (floor hw 2)) (+ cy 36) hint-ink :font :mono-small)))))
+
 (defun %sync-backdrop (session &key force)
-  "Render & cache the procedural BGRA backdrop tile once per resize or theme change (0 B GC steady state)."
+  "Render & cache the procedural BGRA backdrop tile once per resize, theme change, or empty-desktop transition (0 B GC steady state)."
   (let* ((eng (session-engine session))
          (backend (session-backend session))
          (out-w (max 64 (engine-output-width eng)))
          (out-h (max 64 (engine-output-height eng)))
          (th (active-theme))
          (tgen (theme-generation))
+         (empty-p (%active-activity-empty-p eng))
          (cur-c (%session-backdrop-canvas session)))
     (setf (engine-clear-rgba eng) (theme-backdrop-base th))
     (when (or force
               (null cur-c)
               (/= (canvas-width cur-c) out-w)
               (/= (canvas-height cur-c) out-h)
-              (/= (%session-backdrop-gen session) tgen))
+              (/= (%session-backdrop-gen session) tgen)
+              (not (eq empty-p (%session-backdrop-empty-p session))))
       (when (or (null cur-c) (/= (canvas-width cur-c) out-w) (/= (canvas-height cur-c) out-h))
         (when (/= (%session-backdrop-tex session) +hal-handle-null+)
           (backend-destroy-texture backend (%session-backdrop-tex session)))
@@ -246,10 +287,13 @@ widget placements use the unified zone ordering, including multi-zone items."
               (%session-backdrop-canvas session) cur-c
               (%session-backdrop-tex session) (backend-create-texture backend out-w out-h)))
       (render-backdrop-canvas th cur-c)
+      (when empty-p
+        (%etch-empty-desktop-crest cur-c th))
       (backend-upload-texture backend (%session-backdrop-tex session)
                               0 0 out-w out-h (canvas-sap cur-c) (* out-w 4))
       (setf (engine-backdrop-texture eng) (%session-backdrop-tex session)
-            (%session-backdrop-gen session) tgen)
+            (%session-backdrop-gen session) tgen
+            (%session-backdrop-empty-p session) empty-p)
       (engine-mark-dirty eng)
       t)))
 
@@ -333,7 +377,30 @@ widget placements use the unified zone ordering, including multi-zone items."
          (show (or (not overlay) (and auto latched) hover (generix.front-panel::super-held-p fp)
                    (generix.front-panel::rename-target fp) (generix.front-panel::captured-mount fp)))
          (old (generix.front-panel::dock-height fp))
-         (visible (cond ((not overlay) height) (show (min height (+ old 16))) (t (max 0 (- old 16))))))
+         (target (if show height 0))
+         (visible
+           (cond
+             ((not overlay)
+              (when (%session-panel-glide-target session)
+                (setf (%session-panel-glide-target session) nil)
+                (generix.motion:motion-cancel :front-panel-glide))
+              height)
+             (t
+              (unless (eql target (%session-panel-glide-target session))
+                (setf (%session-panel-glide-target session) target)
+                (generix.motion:motion-start :front-panel-glide (float old 1.0f0) (float target 1.0f0)
+                                             :profile :smooth :duration-ms 160))
+              (if (generix.motion:motion-active-p :front-panel-glide)
+                  (let ((mv (max 0 (min height (round (generix.motion:motion-value :front-panel-glide))))))
+                    (if (or generix.settings:*auto-save-config-p*
+                            (not (eq generix.motion:*motion-now-fn* 'generix.motion::motion-clock-ms)))
+                        mv
+                        (let ((step-v (if show (min height (max mv (+ old 16)))
+                                          (max 0 (min mv (- old 16))))))
+                          (when (= step-v target)
+                            (generix.motion:motion-cancel :front-panel-glide :finish t))
+                          step-v)))
+                  target)))))
     (setf (generix.front-panel::edge-revealed-p fp) hover)
     (unless (eq overlay (getf (engine-ext eng) :front-panel-auto-hide))
       (setf (getf (engine-ext eng) :front-panel-auto-hide) overlay))
@@ -673,7 +740,9 @@ unified foreign Wayland SSD frames, and native Lisp windows."
             (session-last-surface-count session) active-n
             (%session-last-theme-gen session) tgen
             (%session-last-focused-id session) (engine-focused-surface-id eng)
-            (%session-last-hl-id session) (engine-highlighted-surface-id eng))
+            (%session-last-hl-id session) (engine-highlighted-surface-id eng)
+            (engine-chrome-jewel-p eng) (eq (theme-chrome-finish) :jewel-hybrid)
+            (engine-jewel-accent-rgba eng) (theme-jewel-color (engine-active-activity eng)))
       (%mark-all-native-dirty session))
     (when (%sync-backdrop session :force force)
       (setf changed t))

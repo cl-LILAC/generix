@@ -17,7 +17,8 @@
 (defun list-ui-sounds () (mapcar #'car *cues*))
 (defun ui-sound-enabled-p ()
   (and (boundp 'generix.settings:*auto-save-config-p*)
-       generix.settings:*auto-save-config-p* (setting-value :ui-sounds)))
+       (symbol-value 'generix.settings:*auto-save-config-p*)
+       (setting-value :ui-sounds)))
 
 (defun wav-integer (bytes offset length value)
   (dotimes (i length) (setf (aref bytes (+ offset i)) (ldb (byte 8 (* i 8)) value))))

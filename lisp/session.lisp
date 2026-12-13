@@ -29,6 +29,11 @@
    (backdrop-canvas    :initarg :backdrop-canvas    :initform nil :accessor %session-backdrop-canvas)
    (backdrop-tex       :initarg :backdrop-tex       :initform +hal-handle-null+ :accessor %session-backdrop-tex)
    (backdrop-gen       :initarg :backdrop-gen       :initform 0 :accessor %session-backdrop-gen)
+   (backdrop-empty-p   :initform :uninitialized     :accessor %session-backdrop-empty-p)
+   ;; Springy motion runtime coordination (0 B GC when idle)
+   (motion-was-active-p :initform nil :accessor %session-motion-was-active-p)
+   (shade-anim-entry   :initform nil :accessor %session-shade-anim-entry)
+   (panel-glide-target :initform nil :accessor %session-panel-glide-target)
    (front-panel        :initarg :front-panel        :initform nil :accessor session-front-panel)
    (front-panel-canvas :initarg :front-panel-canvas :initform nil :accessor %session-front-panel-canvas)
    (front-panel-tex    :initarg :front-panel-tex    :initform +hal-handle-null+ :accessor %session-front-panel-tex)
@@ -370,19 +375,45 @@
   "Cycle BSP, tabbed and floating layouts in the current Activity."
   (declare (ignore object)) (switch-layout-mode :cycle))
 
+(defun %trigger-bsp-swap-flash (session &optional entry)
+  "Trigger a brief 180ms wireframe flash over the swapped BSP slot + tactile :swap cue."
+  (when session
+    (let* ((eng (session-engine session))
+           (target (or entry (focused-entry eng))))
+      (when (and target (surface-entry-active-p target))
+        (let ((r (engine-swap-flash-rect eng)))
+          (setf (aref r 0) (float (surface-entry-x target) 1.0f0)
+                (aref r 1) (float (surface-entry-y target) 1.0f0)
+                (aref r 2) (float (surface-entry-width target) 1.0f0)
+                (aref r 3) (float (surface-entry-height target) 1.0f0)))
+        (generix.motion:motion-start :bsp-swap-flash 1.0f0 0.0f0 :profile :snappy :duration-ms 180)
+        (setf (engine-swap-flash-rgba eng)
+              (if (generix.motion:motion-active-p :bsp-swap-flash) #xF5B942D8 0))
+        (generix.sound:play-ui-sound :swap)
+        (engine-mark-dirty eng)
+        t))))
+
 (define-command bsp-rotate-window ((delta presentation-object)) (:keybinding "Super+Shift+Tab")
   "Rotate the focused tile through the output's BSP leaves by DELTA (default one)."
-  (when *active-session* (engine-bsp-rotate-position (session-engine *active-session*) (or delta 1))))
+  (when *active-session*
+    (let ((res (engine-bsp-rotate-position (session-engine *active-session*) (or delta 1))))
+      (when res (%trigger-bsp-swap-flash *active-session*))
+      res)))
 
 (define-command bsp-move-to-corner ((corner presentation-object)) ()
   "Exchange the focused tile with :TOP-LEFT, :TOP-RIGHT, :BOTTOM-LEFT or :BOTTOM-RIGHT."
-  (when (and *active-session* corner) (engine-bsp-move-to-corner (session-engine *active-session*) corner)))
+  (when (and *active-session* corner)
+    (let ((res (engine-bsp-move-to-corner (session-engine *active-session*) corner)))
+      (when res (%trigger-bsp-swap-flash *active-session*))
+      res)))
 
 (define-command bsp-swap-windows ((first desktop-window) (second desktop-window)) ()
   "Exchange two tiles on one output. Accept window presentations or surface IDs."
   (when (and *active-session* first second)
     (flet ((id (w) (if (typep w 'surface-entry) (surface-entry-id w) w)))
-      (engine-bsp-swap-windows (session-engine *active-session*) (id first) (id second)))))
+      (let ((res (engine-bsp-swap-windows (session-engine *active-session*) (id first) (id second))))
+        (when res (%trigger-bsp-swap-flash *active-session* (when (typep first 'surface-entry) first)))
+        res))))
 
 (defun report-brightness (level)
   (notify-user (if level (format nil "Brightness ~D%" level) "Backlight unavailable"))
@@ -612,7 +643,9 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
   (when *active-session*
     (let ((eng (session-engine *active-session*)))
       (if (eq (engine-layout-mode eng) :bsp)
-          (engine-bsp-move-window eng direction)
+          (let ((res (engine-bsp-move-window eng direction)))
+            (when res (%trigger-bsp-swap-flash *active-session*))
+            res)
           (snap-window snap-region)))))
 
 (define-command move-window-left ((object presentation-object)) (:keybinding "Super+Shift+Left")
@@ -1257,11 +1290,34 @@ presentation pills into scrollback."
           (engine-set-fullscreen eng (surface-entry-id entry) nil))
         (cancel-ui-capture *active-session*)
         (%disarm-key-repeat *active-session*)
-        (setf (getf (surface-entry-ext entry) :shade-height)
-              (unless (surface-shaded-p entry)
-                (nth-value 1 (frame-content-geometry (active-theme) (surface-entry-width entry)
-                                                      (surface-entry-height entry))))
-              (surface-entry-chrome-dirty-p entry) t)
+        (let* ((was-shaded (surface-shaded-p entry))
+               (title-h (nth-value 1 (frame-content-geometry (active-theme) (surface-entry-width entry)
+                                                             (surface-entry-height entry))))
+               (full-h (max title-h (surface-entry-height entry)))
+               (from-h (if was-shaded title-h full-h))
+               (to-h (if was-shaded full-h title-h)))
+          (setf (getf (surface-entry-ext entry) :shade-height) (unless was-shaded title-h)
+                (surface-entry-chrome-dirty-p entry) t)
+          (let ((prev (%session-shade-anim-entry *active-session*))
+                (animate-p (or generix.settings:*auto-save-config-p*
+                               (not (eq generix.motion:*motion-now-fn* 'generix.motion::motion-clock-ms)))))
+            (when (and prev (not (eq prev entry)))
+              (remf (surface-entry-ext prev) :shade-render-height))
+            (if animate-p
+                (progn
+                  (generix.motion:motion-start :window-shade (float from-h 1.0f0) (float to-h 1.0f0))
+                  (if (generix.motion:motion-active-p :window-shade)
+                      (setf (%session-shade-anim-entry *active-session*) entry
+                            (getf (surface-entry-ext entry) :shade-render-height)
+                            (max title-h (round (generix.motion:motion-value :window-shade))))
+                      (progn
+                        (setf (%session-shade-anim-entry *active-session*) nil)
+                        (remf (surface-entry-ext entry) :shade-render-height))))
+                (progn
+                  (generix.motion:motion-cancel :window-shade)
+                  (setf (%session-shade-anim-entry *active-session*) nil)
+                  (remf (surface-entry-ext entry) :shade-render-height))))
+          (generix.sound:play-ui-sound (if was-shaded :unshade :shade)))
         (%sync-focus-to-backend *active-session*)
         (%mark-all-native-dirty *active-session*)
         entry))))
@@ -1360,6 +1416,10 @@ presentation pills into scrollback."
 (define-session-setting-handler :chrome-mode (session new-val)
   (declare (ignore new-val))
   (%sync-chrome-mode session))
+
+(define-session-setting-handler :ui-chrome-finish (session new-val)
+  (declare (ignore new-val))
+  (%mark-all-native-dirty session))
 
 (define-session-setting-handler :ui-font-mode (session new-val)
   (setf *ui-font-use-mono-p* (eq new-val :mono))
@@ -1535,6 +1595,7 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
 
 (defun destroy-desktop-session (session)
   (when session
+    (ignore-errors (generix.motion:motion-clear-all))
     (ignore-errors (generix.side2:side2-set-wake-callback 0 0))
     (ignore-errors (generix.side2:side2-disconnect-all))
     (when (eq session *active-session*) (setf *inspection-mode-p* nil))
@@ -1616,15 +1677,70 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
     (when (eq *active-session* session)
       (setf *active-session* nil))))
 
+(defun %step-session-motions (session)
+  "Advance active spring/eased chrome motions cleanly (strictly 0 B GC when idle)."
+  (let ((any-now (generix.motion:motion-any-active-p)))
+    (when (or any-now (%session-motion-was-active-p session))
+      (let* ((still-active (generix.motion:motion-step-all))
+             (eng (session-engine session)))
+        ;; 1) Springy Super-Workbench drop-down slide
+        (let ((wb-win (session-workbench-win session)))
+          (when (native-window-live-p wb-win)
+            (let ((entry (window-entry wb-win)))
+              (cond
+                ((generix.motion:motion-active-p :workbench-slide)
+                 (setf (getf (surface-entry-ext entry) :render-y-offset)
+                       (round (generix.motion:motion-value :workbench-slide)))
+                 (engine-mark-dirty eng))
+                ((getf (surface-entry-ext entry) :render-y-offset)
+                 (remf (surface-entry-ext entry) :render-y-offset)
+                 (engine-mark-dirty eng))))))
+        ;; 2) Venetian-blind window shade roll-up / unroll
+        (let ((shade-entry (%session-shade-anim-entry session)))
+          (when shade-entry
+            (cond
+              ((not (surface-entry-active-p shade-entry))
+               (remf (surface-entry-ext shade-entry) :shade-render-height)
+               (setf (%session-shade-anim-entry session) nil))
+              ((generix.motion:motion-active-p :window-shade)
+               (setf (getf (surface-entry-ext shade-entry) :shade-render-height)
+                     (max 24 (round (generix.motion:motion-value :window-shade))))
+               (engine-mark-dirty eng))
+              (t
+               (remf (surface-entry-ext shade-entry) :shade-render-height)
+               (setf (%session-shade-anim-entry session) nil)
+               (engine-mark-dirty eng)))))
+        ;; 3) Transient 180ms BSP tile-swap wireframe flash
+        (cond
+          ((generix.motion:motion-active-p :bsp-swap-flash)
+           (let* ((frac (max 0.0f0 (min 1.0f0 (generix.motion:motion-value :bsp-swap-flash))))
+                  (alpha (logand #xFF (round (* 220.0f0 frac)))))
+             (setf (engine-swap-flash-rgba eng)
+                   (if (plusp alpha) (logior #xF5B94200 alpha) 0))
+             (engine-mark-dirty eng)))
+          ((/= (engine-swap-flash-rgba eng) 0)
+           (setf (engine-swap-flash-rgba eng) 0)
+           (engine-mark-dirty eng)))
+        ;; 4) Front Panel auto-hide glide
+        (when (and (session-front-panel session)
+                   (generix.motion:motion-active-p :front-panel-glide))
+          (engine-mark-dirty eng))
+        (setf (%session-motion-was-active-p session) still-active)
+        t))))
+
 (defun session-step (session &key (timeout-ms 16))
   "Pump one idle-aware desktop cycle: drain REPL mailbox, tick native key repeat,
 wait for HAL events, and commit to Tier 0 ONLY when scene or native pane state actually changed."
   (poll-session session)
   (%session-drain-eval-queue session)
   (backend-wait-events (session-backend session)
-                       (if (%session-repeat-active-p session) (min timeout-ms 16) timeout-ms))
+                       (if (or (%session-repeat-active-p session)
+                               (generix.motion:motion-any-active-p))
+                           (min timeout-ms 16)
+                           timeout-ms))
   (%session-drain-eval-queue session)
   (%tick-key-repeat session)
+  (%step-session-motions session)
   (let* ((eng (session-engine session))
          (gc-b (engine-tick eng :force-commit nil)))
     (when (session-sync-hud session)
@@ -1731,6 +1847,7 @@ error inside rendering/input NEVER kills the compositor, Wayland clients, or :40
            (%load-user-config-safe)
            (%load-user-plugins-safe)
            (setf *auto-save-config-p* t)
+           (generix.sound:play-ui-sound :boot)
            (let ((repl-kind (session-start-repl-server session :port repl-port)))
              (format t "~%=== generix nested workspace running ===~%")
              (format t "  WAYLAND_DISPLAY=~A~%" (session-display-name session))
@@ -1773,6 +1890,7 @@ Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for saf
            (%load-user-config-safe)
            (%load-user-plugins-safe)
            (setf *auto-save-config-p* t)
+           (generix.sound:play-ui-sound :boot)
            (%export-dbus-wayland-env (session-display-name session)
                                      (backend-xwayland-display (session-backend session)))
            (start-dbus-notification-bridge)

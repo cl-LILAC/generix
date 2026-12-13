@@ -107,6 +107,11 @@
   (window-gap 12.0f0 :type single-float)
   (pointer-x 0.0f0 :type single-float)
   (pointer-y 0.0f0 :type single-float)
+  (chrome-jewel-p t :type boolean)
+  (jewel-accent-rgba 0 :type (unsigned-byte 32))
+  (swap-flash-rect (make-array 4 :element-type 'single-float :initial-element 0.0f0)
+                   :type (simple-array single-float (4)))
+  (swap-flash-rgba 0 :type (unsigned-byte 32))
   (input-callback nil)
   (ext nil))
 
@@ -139,12 +144,19 @@
        (surface-entry-floating-p entry)))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (export '(surface-client-decorated-p surface-shaded-p surface-visible-height
+  (export '(surface-client-decorated-p surface-shaded-p surface-visible-height surface-render-height surface-render-y
+            engine-chrome-jewel-p engine-jewel-accent-rgba engine-swap-flash-rect engine-swap-flash-rgba
             bsp-layout engine-set-bsp-ratio)))
 
 (defun surface-client-decorated-p (entry) (getf (surface-entry-ext entry) :csd))
 (defun surface-shaded-p (entry) (not (null (getf (surface-entry-ext entry) :shade-height))))
 (defun surface-visible-height (entry) (or (getf (surface-entry-ext entry) :shade-height) (surface-entry-height entry)))
+(defun surface-render-height (entry)
+  (or (getf (surface-entry-ext entry) :shade-render-height)
+      (surface-visible-height entry)))
+(defun surface-render-y (entry)
+  (+ (surface-entry-y entry)
+     (or (getf (surface-entry-ext entry) :render-y-offset) 0)))
 
 (defun configure-entry (engine entry w h flags)
   (let ((insets (and (not (surface-client-decorated-p entry)) (not (logtest flags 2)))))
@@ -230,34 +242,36 @@
         (kind (surface-entry-kind entry))
         (motif-p (> (engine-foreign-inset-top engine) 0)))
     (when (surface-shaded-p entry)
-      (let ((tex (surface-entry-chrome-texture-id entry)))
+      (let ((tex (surface-entry-chrome-texture-id entry))
+            (rh (float (surface-render-height entry) 1.0f0)))
         (unless (= tex +hal-handle-null+)
-          (frame-buffer-emit-textured-quad fbuf-sap off-ops tex x y w (float (surface-visible-height entry) 1f0))))
+          (frame-buffer-emit-textured-quad fbuf-sap off-ops tex x y w rh)))
       (return-from %emit-one-window))
     (when (and (eq kind :foreign) (surface-client-decorated-p entry))
       (frame-buffer-emit-foreign-surface fbuf-sap off-ops sid x y w h)
       (return-from %emit-one-window))
-    (if (eq kind :foreign)
-        (let ((ctex (surface-entry-chrome-texture-id entry)))
-          (if (and motif-p (/= ctex +hal-handle-null+))
-              (let* ((ix (float (engine-foreign-inset-x engine) 1.0f0))
-                     (itop (float (engine-foreign-inset-top engine) 1.0f0))
-                     (ibot (float (engine-foreign-inset-bottom engine) 1.0f0)))
-                (frame-buffer-emit-textured-quad fbuf-sap off-ops ctex x y w h)
-                (frame-buffer-emit-foreign-surface fbuf-sap off-ops sid
-                                                   (+ x ix) (+ y itop)
-                                                   (max 32.0f0 (- w (* 2.0f0 ix)))
-                                                   (max 32.0f0 (- h itop ibot))))
-              (progn
-                (%emit-window-chrome engine fbuf-sap off-ops sid kind x y w h)
-                (frame-buffer-emit-foreign-surface fbuf-sap off-ops sid x y w h))))
-        (progn
-          (unless motif-p
-            (%emit-window-chrome engine fbuf-sap off-ops sid kind x y w h))
-          (when (/= (surface-entry-texture-id entry) +hal-handle-null+)
-            (frame-buffer-emit-textured-quad fbuf-sap off-ops
-                                             (surface-entry-texture-id entry)
-                                             x y w h))))))
+    (let ((rh (float (surface-render-height entry) 1.0f0)))
+      (if (eq kind :foreign)
+          (let ((ctex (surface-entry-chrome-texture-id entry)))
+            (if (and motif-p (/= ctex +hal-handle-null+))
+                (let* ((ix (float (engine-foreign-inset-x engine) 1.0f0))
+                       (itop (float (engine-foreign-inset-top engine) 1.0f0))
+                       (ibot (float (engine-foreign-inset-bottom engine) 1.0f0)))
+                  (frame-buffer-emit-textured-quad fbuf-sap off-ops ctex x y w rh)
+                  (frame-buffer-emit-foreign-surface fbuf-sap off-ops sid
+                                                     (+ x ix) (+ y itop)
+                                                     (max 32.0f0 (- w (* 2.0f0 ix)))
+                                                     (max 32.0f0 (- rh itop ibot))))
+                (progn
+                  (%emit-window-chrome engine fbuf-sap off-ops sid kind x y w rh)
+                  (frame-buffer-emit-foreign-surface fbuf-sap off-ops sid x y w rh))))
+          (progn
+            (unless motif-p
+              (%emit-window-chrome engine fbuf-sap off-ops sid kind x y w rh))
+            (when (/= (surface-entry-texture-id entry) +hal-handle-null+)
+              (frame-buffer-emit-textured-quad fbuf-sap off-ops
+                                               (surface-entry-texture-id entry)
+                                               x y w rh)))))))
 
 (defun %emit-overlay (engine fbuf-sap off-ops)
   (declare (type tier1-engine engine) (type (unsigned-byte 32) off-ops)
@@ -278,6 +292,34 @@
       (let ((r (engine-top-bar-rect engine)))
         (frame-buffer-emit-textured-quad fbuf-sap off-ops top-tex
                                          (aref r 0) (aref r 1) (aref r 2) (aref r 3)))))
+  ;; 2px per-Activity Jewel Hybrid accent strip across the top of each non-fullscreen output (0 B GC).
+  (when (and (engine-chrome-jewel-p engine) (/= (engine-jewel-accent-rgba engine) 0))
+    (let ((fs-id (engine-fullscreen-surface-id engine))
+          (accent (engine-jewel-accent-rgba engine))
+          (outputs (engine-outputs engine)))
+      (dotimes (i (engine-output-count engine))
+        (let ((o (the output-entry (svref outputs i))))
+          (when (and (output-entry-active-p o)
+                     (or (= fs-id +hal-handle-null+)
+                         (let ((fs-e (%find-surface-entry engine fs-id)))
+                           (or (null fs-e) (/= (surface-entry-output-id fs-e) (output-entry-id o))))))
+            (frame-buffer-emit-rect fbuf-sap off-ops
+                                    (float (output-entry-x o) 1.0f0)
+                                    (float (output-entry-y o) 1.0f0)
+                                    (float (output-entry-width o) 1.0f0)
+                                    2.0f0
+                                    :fill-rgba accent
+                                    :border-rgba 0 :border-w 0.0f0))))))
+  ;; Crisp transient BSP tile-swap wireframe flash (0 ops & 0 B GC when idle).
+  (let ((flash-col (engine-swap-flash-rgba engine)))
+    (when (/= flash-col 0)
+      (let ((r (engine-swap-flash-rect engine)))
+        (when (and (> (aref r 2) 1.0f0) (> (aref r 3) 1.0f0))
+          (frame-buffer-emit-rect fbuf-sap off-ops
+                                  (aref r 0) (aref r 1) (aref r 2) (aref r 3)
+                                  :fill-rgba 0
+                                  :border-rgba flash-col
+                                  :border-w 3.0f0)))))
   (let ((fp-tex (engine-front-panel-texture engine)))
     (when (/= fp-tex +hal-handle-null+)
       (let ((r (engine-front-panel-rect engine)))
@@ -337,9 +379,9 @@ cleanly in true painter's order."
         (dotimes (m float-n)
           (let* ((entry (the surface-entry (svref surfaces (aref indices m))))
                  (x (float (surface-entry-x entry) 1.0f0))
-                 (y (float (surface-entry-y entry) 1.0f0))
+                 (y (float (surface-render-y entry) 1.0f0))
                  (w (float (surface-entry-width entry) 1.0f0))
-                 (h (float (surface-visible-height entry) 1.0f0)))
+                 (h (float (surface-render-height entry) 1.0f0)))
             ;; Subtle drop shadow right beneath this floating window
             (frame-buffer-emit-rect fbuf-sap off-ops
                                     (+ x 8.0f0) (+ y 8.0f0) w h

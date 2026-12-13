@@ -2,8 +2,10 @@
 (load (merge-pathnames "test-helpers.lisp" *load-truename*))
 (asdf:load-asd (truename "generix.asd"))
 (asdf:load-system :generix)
-(load (asdf:system-relative-pathname :generix "lisp/icons.lisp"))
-(load (asdf:system-relative-pathname :generix "lisp/sound.lisp"))
+(unless (find-package '#:generix.icons)
+  (load (asdf:system-relative-pathname :generix "lisp/icons.lisp")))
+(unless (find-package '#:generix.sound)
+  (load (asdf:system-relative-pathname :generix "lisp/sound.lisp")))
 
 (defpackage #:generix.wave-j1-tests
   (:use #:cl #:generix.test-helpers #:generix.canvas #:generix.icons #:generix.sound))
@@ -111,7 +113,7 @@
   (flet ((bevel () (canvas-fill-machined-bevel c 2 2 20 22 #x808080ff #xffeeeeff #x333344ff
                                                 :accent-top-rgba #xd94a64ff))
          (reticle () (canvas-draw-corner-reticle c 2 2 20 22 #xff0000ff))
-         (shadow () (canvas-fill-drop-shadow c 2 2 20 22)))
+         (drop-shadow () (canvas-fill-drop-shadow c 2 2 20 22)))
     (canvas-clear c 0) (bevel)
     (run-check "Machined hairline, miter, two-pixel accent and raised sheen"
       (and (= (pixel c 2 3) #xff080a0e) (= (pixel c 3 5) #xffffeeee)
@@ -125,7 +127,7 @@
       (and (every (lambda (xy) (= (pixel c (first xy) (second xy)) #xffff0000))
                   '((2 7) (7 2) (21 2) (21 7) (2 23) (7 23) (21 23)))
            (zerop (pixel c 12 2)) (zerop (pixel c 12 12))))
-    (canvas-clear c #xffffffff) (shadow)
+    (canvas-clear c #xffffffff) (drop-shadow)
     (run-check "Contact and skirt composite over opaque white"
       (and (= (pixel c 12 12) #xffffffff) (= (pixel c 22 24) #xff919191)
            (= (pixel c 27 28) #xffdadada) (= (pixel c 30 31) #xffffffff)))
@@ -133,7 +135,7 @@
                      (lambda () (canvas-fill-bevel-rect c 2 2 20 22 #x808080ff #xffeeeeff #x333344ff)))
     (allocation-gate "Machined bevel" #'bevel)
     (allocation-gate "Corner reticle" #'reticle)
-    (allocation-gate "Drop shadow" #'shadow)))
+    (allocation-gate "Drop shadow" #'drop-shadow)))
 
 (defun le (bytes pos count)
   (loop for i below count sum (ash (aref bytes (+ pos i)) (* i 8))))

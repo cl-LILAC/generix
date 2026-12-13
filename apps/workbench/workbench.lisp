@@ -243,15 +243,17 @@ defined with, or else the bundled icon that shares its name, or NIL."
 
 ;;; One mode of the rail: its icon and its label. The current mode is a lit
 ;;; machined tab under an accent line; the others are plain keys.
-(defclass rail-button (state-button)
-  ((icon :initarg :icon :initform nil :reader rail-button-icon)))
+(defclass rail-button (state-button) ())
 (defconstant +rail-icon-size+ 16)
+(defun rail-button-icon (node) (generix.ui:ui-button-icon node))
 (defmethod ui-measure ((node rail-button) w h)
-  (multiple-value-bind (width height) (call-next-method)
-    (values (+ width (if (and (rail-button-icon node) (generix.jewel:jewel-icons-available-p))
-                         (+ +rail-icon-size+ 4)
-                         0))
-            height)))
+  (declare (ignore w h))
+  (values (+ 16
+             (if (and (rail-button-icon node) (generix.jewel:jewel-icons-available-p))
+                 (+ +rail-icon-size+ 4)
+                 0)
+             (measure-text (ui-label-text node) :font :ui))
+          24))
 (defmethod ui-render ((node rail-button) canvas theme root)
   (let* ((x (ui-draw-x node root)) (y (ui-draw-y node root)) (w (ui-w node)) (h (ui-h node))
          (current (funcall (button-active-test node)))
@@ -1328,6 +1330,8 @@ One column stays free for the cursor after the last character of a row."
                (eq (generix.tier1:surface-entry-activity (window-entry old)) (generix.tier1:engine-active-activity engine))
                (= (generix.tier1:surface-entry-id (window-entry old)) (generix.tier1:engine-focused-surface-id engine)))
           (let ((*stowing* t))
+            (generix.motion:motion-cancel :workbench-slide)
+            (generix.sound:play-ui-sound :close)
             (generix.session::cancel-ui-capture s)
             (destroy-native-lisp-window old engine)
             ;; The engine may immediately recycle the old surface slot. Keep a
@@ -1339,7 +1343,16 @@ One column stays free for the cursor after the last character of a row."
             nil)
           (let ((win (surface-workbench)))
             ;; Every drop-down starts as a console: the drawer waits for a result to show.
-            (when (and win (or (null old) (overlay-p (native-window-app win)))) (set-docking win t :drawer nil))
+            (when (and win (or (null old) (overlay-p (native-window-app win))))
+              (set-docking win t :drawer nil)
+              (let ((entry (window-entry win)))
+                (generix.motion:motion-start :workbench-slide -110.0f0 0.0f0)
+                (if (generix.motion:motion-active-p :workbench-slide)
+                    (setf (getf (generix.tier1:surface-entry-ext entry) :render-y-offset)
+                          (round (generix.motion:motion-value :workbench-slide)))
+                    (remf (generix.tier1:surface-entry-ext entry) :render-y-offset))
+                (generix.tier1:engine-mark-dirty engine)))
+            (generix.sound:play-ui-sound :open)
             win)))))
 
 (defun open-mode (target mode)
