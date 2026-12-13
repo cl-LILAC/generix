@@ -1,0 +1,102 @@
+;;;; Package definition for CHROMA (Color Hardware-Oriented Macro-Assembler).
+;;;; Layer 1 of the Generix GBC GOAL tower: pure Common Lisp SM83 macro-assembler,
+;;;; MBC5 bank packer/linker, declarative asset/blob compiler, and live SameBoy
+;;;; hot-reload/MCP bridge.
+
+(defpackage #:generix.chroma
+  (:nicknames #:chroma)
+  (:use #:cl)
+  (:local-nicknames (#:gbc #:generix.gbc-studio)
+                    (#:proto #:generix.protocol)
+                    (#:json #:generix.json))
+  (:export
+   ;; Hardware Register & Memory Map Constants
+   #:+rJOYP+ #:+rSB+ #:+rSC+ #:+rDIV+ #:+rTIMA+ #:+rTMA+ #:+rTAC+ #:+rIF+
+   #:+rNR10+ #:+rNR11+ #:+rNR12+ #:+rNR13+ #:+rNR14+
+   #:+rNR21+ #:+rNR22+ #:+rNR23+ #:+rNR24+
+   #:+rNR30+ #:+rNR31+ #:+rNR32+ #:+rNR33+ #:+rNR34+
+   #:+rNR41+ #:+rNR42+ #:+rNR43+ #:+rNR44+
+   #:+rNR50+ #:+rNR51+ #:+rNR52+
+   #:+rLCDC+ #:+rSTAT+ #:+rSCY+ #:+rSCX+ #:+rLY+ #:+rLYC+ #:+rDMA+
+   #:+rBGP+ #:+rOBP0+ #:+rOBP1+ #:+rWY+ #:+rWX+
+   #:+rKEY1+ #:+rVBK+
+   #:+rHDMA1+ #:+rHDMA2+ #:+rHDMA3+ #:+rHDMA4+ #:+rHDMA5+
+   #:+rRP+ #:+rBCPS+ #:+rBCPD+ #:+rOCPS+ #:+rOCPD+ #:+rOPRI+ #:+rSVBK+
+   #:+rIE+
+   #:+rom0-base+ #:+romx-base+ #:+vram-tiles+ #:+vram-map0+ #:+vram-map1+
+   #:+sram-base+ #:+wram0-base+ #:+wramx-base+ #:+oam-base+ #:+hram-base+
+   #:+mbc5-ram-enable+ #:+mbc5-rom-bank-lo+ #:+mbc5-rom-bank-hi+ #:+mbc5-ram-bank+
+   #:+vec-vblank+ #:+vec-stat+ #:+vec-timer+ #:+vec-serial+ #:+vec-joypad+
+   #:+nintendo-logo-bytes+
+
+   ;; IR & Program Model (ir.lisp)
+   #:chroma-error #:chroma-assembly-error #:chroma-link-error
+   #:chroma-program #:make-chroma-program #:with-chroma-program
+   #:*current-program* #:*current-section* #:*chroma-programs*
+   #:program-name #:program-title #:program-cgb-mode #:program-mbc
+   #:program-ram-size #:program-sections #:program-symbols #:program-placements
+   #:program-rom-octets #:program-sym-text #:program-symbol-table
+   #:program-palettes #:program-tiles #:program-metasprites #:program-blobs
+   #:program-bank-usage #:program-compile-time-ms
+   #:register-chroma-program #:find-chroma-program #:list-chroma-programs
+   #:chroma-section #:make-chroma-section #:section-name #:section-kind
+   #:section-bank #:section-fixed-address #:section-align #:section-items
+   #:section-resolved-bank #:section-resolved-address #:section-byte-length
+   #:section-slot-capacity #:section-source-form #:section-metadata
+   #:in-section #:with-section #:find-section #:emit-item
+   #:chroma-label #:make-chroma-label #:label-name #:label-local-p #:label-parent
+   #:chroma-insn #:make-chroma-insn #:insn-op #:insn-operands #:insn-bytes
+   #:insn-size #:insn-cycles #:insn-fixup #:insn-asm-text
+   #:chroma-bytes #:make-chroma-bytes #:bytes-data
+   #:chroma-word #:make-chroma-word #:word-expr
+   #:chroma-space #:make-chroma-space #:space-count #:space-fill
+   #:chroma-align #:make-chroma-align #:align-boundary #:align-fill
+   #:chroma-fixup #:make-chroma-fixup #:fixup-kind #:fixup-offset #:fixup-expr #:fixup-origin-delta
+   #:chroma-palette-asset #:palette-asset-name #:palette-asset-kind
+   #:palette-asset-index #:palette-asset-colors-rgb555 #:palette-asset-label
+   #:chroma-tile-asset #:tile-asset-name #:tile-asset-bytes #:tile-asset-count #:tile-asset-label
+   #:chroma-metasprite-asset #:metasprite-asset-name #:metasprite-asset-entries #:metasprite-asset-label
+   #:chroma-blob-asset #:blob-asset-name #:blob-asset-bytes #:blob-asset-label #:blob-asset-bank
+   #:chroma-symbol-entry #:csym-name #:csym-bank #:csym-address #:csym-section #:csym-kind
+   #:eval-chroma-expr #:normalize-symbol-name
+
+   ;; SM83 Encoder & Structured Macros (Track 1: sm83-asm.lisp, macros.lisp)
+   #:encode-sm83 #:asm #:emit-asm #:emit-bytes #:emit-word #:emit-words
+   #:emit-space #:emit-align #:emit-label #:emit-local-label
+   #:db #:dw #:ds #:label #:local-label #:align-to #:org-pad
+   ;; Mnemonics / convenience forms
+   #:ld #:ldh #:ld-hl-sp+ #:push-r #:pop-r
+   #:add #:adc #:sub #:sbc #:and-a #:xor-a #:or-a #:cp-a
+   #:inc #:dec #:daa #:cpl #:scf #:ccf #:nop #:halt #:stop #:di #:ei
+   #:rlca #:rrca #:rla #:rra #:jp #:jr #:call-sub #:ret #:reti #:rst
+   #:rlc #:rrc #:rl #:rr #:sla #:sra #:swap #:srl #:bit-op #:res-op #:set-op
+   ;; Structured GOAL-style macros
+   #:defchroma-program #:defproc #:definterrupt #:defdata
+   #:defwram-var #:defhram-var
+   #:when-flag #:unless-flag #:if-flag #:loop-while-flag
+   #:repeat-b #:repeat-bc #:with-saved-regs
+   #:wait-vblank #:lcd-off-safe #:lcd-on
+   #:with-vram-bank #:with-wram-bank #:with-rom-bank
+   #:copy-bytes #:fill-bytes
+   #:load-cgb-bg-palettes #:load-cgb-obj-palettes
+   #:install-oam-dma-hram #:trigger-oam-dma #:read-joypad-mask
+
+   ;; Linker, Bank Packer & RGBDS Export (Track 2: linker.lisp, rgbds-export.lisp)
+   #:assemble-program #:link-program #:write-rom-files
+   #:compute-header-checksum #:compute-global-checksum #:valid-rom-size-bytes
+   #:try-patch-section #:program-bank-report
+   #:export-program-to-rgbds #:write-rgbds-file
+
+   ;; Declarative Assets, Importers & Demo ROM (Track 3: assets.lisp, demo-rom.lisp)
+   #:rgb888->rgb555 #:hex->rgb555 #:parse-color-rgb555
+   #:encode-tile-2bpp #:encode-tileset-2bpp #:decode-tile-2bpp
+   #:defpalette #:deftile #:deftileset #:defmap #:defmetasprite #:defblob
+   #:import-binary-blob #:import-png-tiles #:import-aseprite-palettes #:import-aseprite-tiles
+   #:build-chroma-demo-rom #:chroma-demo
+
+   ;; Live Studio Bridge & MCP Tools (Track 4: studio-bridge.lisp)
+   #:*active-chroma-program*
+   #:chroma-compile-and-load #:chroma-hot-patch-palette #:chroma-hot-patch-section
+   #:chroma-eval-form #:chroma-disassemble-section #:chroma-program-summary
+   #:register-chroma-mcp-tools #:unregister-chroma-mcp-tools
+   #:chroma-build-and-run #:chroma-reload-demo))

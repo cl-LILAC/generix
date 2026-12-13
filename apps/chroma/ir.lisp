@@ -1,0 +1,391 @@
+;;;; CHROMA Shared IR, Hardware Register Constants, and Expression Evaluator.
+;;;; Locked contract file shared by all 4 Phase 2A parallel tracks.
+
+(in-package #:generix.chroma)
+
+;;; ---------------------------------------------------------------------------
+;;; 1. Game Boy Color Hardware Register & Memory Map Constants
+;;; ---------------------------------------------------------------------------
+
+;; Joypad & Serial
+(defconstant +rJOYP+  #xFF00)
+(defconstant +rSB+    #xFF01)
+(defconstant +rSC+    #xFF02)
+
+;; Timer
+(defconstant +rDIV+   #xFF04)
+(defconstant +rTIMA+  #xFF05)
+(defconstant +rTMA+   #xFF06)
+(defconstant +rTAC+   #xFF07)
+(defconstant +rIF+    #xFF0F)
+
+;; APU
+(defconstant +rNR10+  #xFF10)
+(defconstant +rNR11+  #xFF11)
+(defconstant +rNR12+  #xFF12)
+(defconstant +rNR13+  #xFF13)
+(defconstant +rNR14+  #xFF14)
+(defconstant +rNR21+  #xFF16)
+(defconstant +rNR22+  #xFF17)
+(defconstant +rNR23+  #xFF18)
+(defconstant +rNR24+  #xFF19)
+(defconstant +rNR30+  #xFF1A)
+(defconstant +rNR31+  #xFF1B)
+(defconstant +rNR32+  #xFF1C)
+(defconstant +rNR33+  #xFF1D)
+(defconstant +rNR34+  #xFF1E)
+(defconstant +rNR41+  #xFF20)
+(defconstant +rNR42+  #xFF21)
+(defconstant +rNR43+  #xFF22)
+(defconstant +rNR44+  #xFF23)
+(defconstant +rNR50+  #xFF24)
+(defconstant +rNR51+  #xFF25)
+(defconstant +rNR52+  #xFF26)
+
+;; PPU & DMA
+(defconstant +rLCDC+  #xFF40)
+(defconstant +rSTAT+  #xFF41)
+(defconstant +rSCY+   #xFF42)
+(defconstant +rSCX+   #xFF43)
+(defconstant +rLY+    #xFF44)
+(defconstant +rLYC+   #xFF45)
+(defconstant +rDMA+   #xFF46)
+(defconstant +rBGP+   #xFF47)
+(defconstant +rOBP0+  #xFF48)
+(defconstant +rOBP1+  #xFF49)
+(defconstant +rWY+    #xFF4A)
+(defconstant +rWX+    #xFF4B)
+
+;; CGB Registers
+(defconstant +rKEY1+  #xFF4D)
+(defconstant +rVBK+   #xFF4F)
+(defconstant +rHDMA1+ #xFF51)
+(defconstant +rHDMA2+ #xFF52)
+(defconstant +rHDMA3+ #xFF53)
+(defconstant +rHDMA4+ #xFF54)
+(defconstant +rHDMA5+ #xFF55)
+(defconstant +rRP+    #xFF56)
+(defconstant +rBCPS+  #xFF68)
+(defconstant +rBCPD+  #xFF69)
+(defconstant +rOCPS+  #xFF6A)
+(defconstant +rOCPD+  #xFF6B)
+(defconstant +rOPRI+  #xFF6C)
+(defconstant +rSVBK+  #xFF70)
+(defconstant +rIE+    #xFFFF)
+
+;; Memory Map Bases
+(defconstant +rom0-base+  #x0000)
+(defconstant +romx-base+  #x4000)
+(defconstant +vram-tiles+ #x8000)
+(defconstant +vram-map0+  #x9800)
+(defconstant +vram-map1+  #x9C00)
+(defconstant +sram-base+  #xA000)
+(defconstant +wram0-base+ #xC000)
+(defconstant +wramx-base+ #xD000)
+(defconstant +oam-base+   #xFE00)
+(defconstant +hram-base+  #xFF80)
+
+;; MBC5 Control Registers
+(defconstant +mbc5-ram-enable+  #x0000)
+(defconstant +mbc5-rom-bank-lo+ #x2000)
+(defconstant +mbc5-rom-bank-hi+ #x3000)
+(defconstant +mbc5-ram-bank+    #x4000)
+
+;; Interrupt Vectors
+(defconstant +vec-vblank+ #x0040)
+(defconstant +vec-stat+   #x0048)
+(defconstant +vec-timer+  #x0050)
+(defconstant +vec-serial+ #x0058)
+(defconstant +vec-joypad+ #x0060)
+
+;; Official 48-byte Nintendo logo required at $0104..$0133 for boot ROM verification
+(defparameter +nintendo-logo-bytes+
+  #(#xCE #xED #x66 #x66 #xCC #x0D #x00 #x0B #x03 #x73 #x00 #x83 #x00 #x0C #x00 #x0D
+    #x00 #x08 #x11 #x1F #x88 #x89 #x00 #x0E #xDC #xCC #x6E #xE6 #xDD #xDD #xD9 #x99
+    #xBB #xBB #x67 #x63 #x6E #x0E #xEC #xCC #xDD #xDC #x99 #x9F #xBB #xB9 #x33 #x3E))
+
+;;; ---------------------------------------------------------------------------
+;;; 2. Conditions
+;;; ---------------------------------------------------------------------------
+
+(define-condition chroma-error (simple-error) ())
+(define-condition chroma-assembly-error (chroma-error) ())
+(define-condition chroma-link-error (chroma-error) ())
+
+;;; ---------------------------------------------------------------------------
+;;; 3. IR Structs & Classes
+;;; ---------------------------------------------------------------------------
+
+(defun normalize-symbol-name (name)
+  "Normalize a CHROMA label/section/symbol designator into a canonical string."
+  (etypecase name
+    (string name)
+    (symbol (symbol-name name))))
+
+(defstruct (chroma-fixup (:conc-name fixup-))
+  ;; :u8, :u16, :s8-rel (JR relative to PC after instruction), :ff00+n (LDH), :bank
+  (kind :u16 :type keyword)
+  (offset 1 :type fixnum)       ; byte offset inside this instruction/word
+  (expr nil)                    ; expression tree or symbol name
+  (origin-delta 0 :type fixnum)) ; for :s8-rel, bytes from item start to PC-after-insn (typically 2)
+
+(defstruct (chroma-label (:conc-name label-))
+  (name "" :type string)
+  (local-p nil :type boolean)
+  (parent nil))
+
+(defstruct (chroma-insn (:conc-name insn-))
+  (op nil)
+  (operands nil :type list)
+  (bytes #() :type simple-vector)
+  (size 1 :type fixnum)
+  (cycles 4 :type fixnum)
+  (fixup nil)                   ; NIL or CHROMA-FIXUP
+  (asm-text "" :type string))
+
+(defstruct (chroma-bytes (:conc-name bytes-))
+  (data #() :type (simple-array (unsigned-byte 8) (*))))
+
+(defstruct (chroma-word (:conc-name word-))
+  (expr nil))
+
+(defstruct (chroma-space (:conc-name space-))
+  (count 0 :type fixnum)
+  (fill 0 :type (unsigned-byte 8)))
+
+(defstruct (chroma-align (:conc-name align-))
+  (boundary 1 :type fixnum)
+  (fill 0 :type (unsigned-byte 8)))
+
+(defstruct (chroma-symbol-entry (:conc-name csym-))
+  (name "" :type string)
+  (bank 0 :type fixnum)
+  (address 0 :type fixnum)
+  (section nil)
+  (kind :label :type keyword))
+
+(defclass chroma-palette-asset ()
+  ((name          :initarg :name          :initform ""   :reader palette-asset-name)
+   (kind          :initarg :kind          :initform :bg  :reader palette-asset-kind)
+   (index         :initarg :index         :initform 0    :reader palette-asset-index)
+   (colors-rgb555 :initarg :colors-rgb555 :initform #()  :reader palette-asset-colors-rgb555)
+   (label         :initarg :label         :initform nil  :reader palette-asset-label)))
+
+(defclass chroma-tile-asset ()
+  ((name  :initarg :name  :initform ""  :reader tile-asset-name)
+   (bytes :initarg :bytes :initform #() :reader tile-asset-bytes)
+   (count :initarg :count :initform 0   :reader tile-asset-count)
+   (label :initarg :label :initform nil :reader tile-asset-label)))
+
+(defclass chroma-metasprite-asset ()
+  ((name    :initarg :name    :initform ""  :reader metasprite-asset-name)
+   (entries :initarg :entries :initform nil :reader metasprite-asset-entries)
+   (label   :initarg :label   :initform nil :reader metasprite-asset-label)))
+
+(defclass chroma-blob-asset ()
+  ((name  :initarg :name  :initform ""  :reader blob-asset-name)
+   (bytes :initarg :bytes :initform #() :reader blob-asset-bytes)
+   (label :initarg :label :initform nil :reader blob-asset-label)
+   (bank  :initarg :bank  :initform nil :accessor blob-asset-bank)))
+
+(defclass chroma-section ()
+  ((name             :initarg :name          :initform "UNNAMED" :reader section-name)
+   ;; :rom0, :romx, :wram0, :wramx, :hram, :vram0, :vram1, :sram
+   (kind             :initarg :kind          :initform :rom0     :reader section-kind)
+   (bank             :initarg :bank          :initform nil       :accessor section-bank)
+   (fixed-address    :initarg :fixed-address :initform nil       :accessor section-fixed-address)
+   (align            :initarg :align         :initform 1         :accessor section-align)
+   (items            :initarg :items         :initform (make-array 16 :adjustable t :fill-pointer 0)
+                                                                 :accessor section-items)
+   (resolved-bank    :initform 0             :accessor section-resolved-bank)
+   (resolved-address :initform 0             :accessor section-resolved-address)
+   (byte-length      :initform 0             :accessor section-byte-length)
+   (slot-capacity    :initform 0             :accessor section-slot-capacity)
+   (source-form      :initarg :source-form   :initform nil       :accessor section-source-form)
+   (metadata         :initarg :metadata      :initform nil       :accessor section-metadata)))
+
+(defun make-chroma-section (name &key (kind :rom0) bank fixed-address (align 1) source-form metadata)
+  (make-instance 'chroma-section
+                 :name (normalize-symbol-name name)
+                 :kind kind
+                 :bank bank
+                 :fixed-address fixed-address
+                 :align (max 1 align)
+                 :source-form source-form
+                 :metadata metadata))
+
+(defclass chroma-program ()
+  ((name            :initarg :name     :initform "CHROMA"   :accessor program-name)
+   (title           :initarg :title    :initform "CHROMA"   :accessor program-title)
+   ;; :cgb-only ($C0), :cgb-compat ($80), :dmg ($00)
+   (cgb-mode        :initarg :cgb-mode :initform :cgb-only  :accessor program-cgb-mode)
+   ;; :rom-only, :mbc1, :mbc3, :mbc5, :mbc5+ram, :mbc5+ram+battery
+   (mbc             :initarg :mbc      :initform :mbc5      :accessor program-mbc)
+   ;; 0, 8192, 32768, 131072
+   (ram-size        :initarg :ram-size :initform 0          :accessor program-ram-size)
+   (sections        :initform nil      :accessor program-sections)
+   (symbols         :initform (make-hash-table :test #'equal) :accessor program-symbols)
+   (placements      :initform nil      :accessor program-placements)
+   (rom-octets      :initform nil      :accessor program-rom-octets)
+   (sym-text        :initform ""       :accessor program-sym-text)
+   (symbol-table    :initform nil      :accessor program-symbol-table)
+   (palettes        :initform nil      :accessor program-palettes)
+   (tiles           :initform nil      :accessor program-tiles)
+   (metasprites     :initform nil      :accessor program-metasprites)
+   (blobs           :initform nil      :accessor program-blobs)
+   (bank-usage      :initform nil      :accessor program-bank-usage)
+   (compile-time-ms :initform 0.0d0    :accessor program-compile-time-ms)
+   (last-parent-lbl :initform nil      :accessor %program-last-parent-label)))
+
+(defvar *current-program* nil
+  "Dynamically bound CHROMA-PROGRAM being constructed.")
+
+(defvar *current-section* nil
+  "Dynamically bound CHROMA-SECTION receiving emitted items.")
+
+(defvar *chroma-programs* (make-hash-table :test #'equal)
+  "Registry of named CHROMA program builders (name -> builder thunk or chroma-program).")
+
+(defvar *active-chroma-program* nil
+  "Most recently compiled/loaded CHROMA-PROGRAM in Generix GBC Studio.")
+
+(defun make-chroma-program (name &key title (cgb-mode :cgb-only) (mbc :mbc5) (ram-size 0))
+  (let ((n (normalize-symbol-name name)))
+    (make-instance 'chroma-program
+                   :name n
+                   :title (or title (subseq n 0 (min 15 (length n))))
+                   :cgb-mode cgb-mode
+                   :mbc mbc
+                   :ram-size ram-size)))
+
+(defun register-chroma-program (name builder-fn)
+  (setf (gethash (string-upcase (normalize-symbol-name name)) *chroma-programs*) builder-fn)
+  name)
+
+(defun find-chroma-program (name)
+  (gethash (string-upcase (normalize-symbol-name name)) *chroma-programs*))
+
+(defun list-chroma-programs ()
+  (sort (loop for k being the hash-keys of *chroma-programs* collect k) #'string-lessp))
+
+(defun find-section (name &optional (program *current-program*))
+  (unless program (error 'chroma-error :format-control "No active CHROMA program."))
+  (let ((target (normalize-symbol-name name)))
+    (find target (program-sections program) :key #'section-name :test #'string=)))
+
+(defun in-section (name &key (kind :rom0) bank fixed-address (align 1) source-form metadata
+                             (program *current-program*))
+  "Select or create section NAME in PROGRAM and bind it as *CURRENT-SECTION*."
+  (unless program (error 'chroma-error :format-control "No active CHROMA program."))
+  (let ((existing (find-section name program)))
+    (cond
+      (existing
+       (setf *current-section* existing))
+      (t
+       (let ((sec (make-chroma-section name :kind kind :bank bank
+                                            :fixed-address fixed-address
+                                            :align align
+                                            :source-form source-form
+                                            :metadata metadata)))
+         (setf (program-sections program)
+               (append (program-sections program) (list sec))
+               *current-section* sec))))))
+
+(defmacro with-section ((name &rest keys) &body body)
+  "Create or select section NAME for the dynamic extent of BODY."
+  `(let ((*current-section* (in-section ,name ,@keys)))
+     ,@body
+     *current-section*))
+
+(defmacro with-chroma-program ((var name &rest keys) &body body)
+  "Construct a CHROMA-PROGRAM bound to VAR and *CURRENT-PROGRAM* across BODY."
+  `(let* ((,var (make-chroma-program ,name ,@keys))
+          (*current-program* ,var)
+          (*current-section* nil))
+     ,@body
+     ,var))
+
+(defun emit-item (item &optional (section *current-section*))
+  "Append an IR item to SECTION."
+  (unless section
+    (error 'chroma-assembly-error :format-control "No active CHROMA section for emitting ~S."
+                                  :format-arguments (list item)))
+  (vector-push-extend item (section-items section))
+  item)
+
+;;; ---------------------------------------------------------------------------
+;;; 4. Symbolic Expression Evaluator (shared by Encoder & Linker)
+;;; ---------------------------------------------------------------------------
+
+(defun %lookup-symbol (name sym-table current-parent)
+  (let* ((raw (normalize-symbol-name name))
+         (qualified (if (and (> (length raw) 0)
+                             (char= (char raw 0) #\.)
+                             current-parent)
+                        (concatenate 'string current-parent raw)
+                        raw)))
+    (or (gethash qualified sym-table)
+        (gethash raw sym-table)
+        ;; Case-insensitive fallback for Lisp-symbol ergonomics
+        (loop for k being the hash-keys of sym-table using (hash-value v)
+              when (or (string-equal k qualified) (string-equal k raw))
+                return v))))
+
+(defun eval-chroma-expr (expr sym-table &key current-address current-parent (allow-unresolved nil))
+  "Evaluate a CHROMA constant/symbol expression against SYM-TABLE (hash-table of name -> CHROMA-SYMBOL-ENTRY).
+Supports integers, label names (strings/symbols), local labels (\".loop\"), `:@` (current PC),
+and compound forms: (+ a b ...), (- a b ...), (* a b), (/ a b), (mod a b),
+(logand a b), (logior a b), (logxor a b), (ash a n),
+(low x), (high x), (bank sym), (size-of section-name)."
+  (labels ((ev (e)
+             (cond
+               ((integerp e) e)
+               ((eq e :@)
+                (or current-address
+                    (if allow-unresolved (return-from eval-chroma-expr nil)
+                        (error 'chroma-link-error :format-control "Current address :@ unavailable."))))
+               ((or (stringp e) (and (symbolp e) (not (keywordp e))))
+                (let ((entry (%lookup-symbol e sym-table current-parent)))
+                  (if entry
+                      (csym-address entry)
+                      (if allow-unresolved
+                          (return-from eval-chroma-expr nil)
+                          (error 'chroma-link-error
+                                 :format-control "Unresolved CHROMA symbol: ~A"
+                                 :format-arguments (list e))))))
+               ((consp e)
+                (let ((op (car e))
+                      (args (cdr e)))
+                  (case op
+                    ((+ cl:+) (reduce #'+ (mapcar #'ev args) :initial-value 0))
+                    ((- cl:-) (if (= (length args) 1)
+                                  (- (ev (first args)))
+                                  (reduce #'- (mapcar #'ev args))))
+                    ((* cl:*) (reduce #'* (mapcar #'ev args) :initial-value 1))
+                    ((/ cl:/ truncate) (truncate (ev (first args)) (ev (second args))))
+                    ((mod cl:mod) (mod (ev (first args)) (ev (second args))))
+                    ((logand cl:logand &) (reduce #'logand (mapcar #'ev args)))
+                    ((logior cl:logior \|) (reduce #'logior (mapcar #'ev args)))
+                    ((logxor cl:logxor ^) (reduce #'logxor (mapcar #'ev args)))
+                    ((ash cl:ash <<) (ash (ev (first args)) (ev (second args))))
+                    ((>>) (ash (ev (first args)) (- (ev (second args)))))
+                    ((low :low) (logand (ev (first args)) #xFF))
+                    ((high :high) (logand (ash (ev (first args)) -8) #xFF))
+                    ((bank :bank)
+                     (let ((entry (%lookup-symbol (first args) sym-table current-parent)))
+                       (if entry
+                           (csym-bank entry)
+                           (if allow-unresolved
+                               (return-from eval-chroma-expr nil)
+                               (error 'chroma-link-error
+                                      :format-control "Unresolved symbol in (bank ~A)"
+                                      :format-arguments (list (first args)))))))
+                    (otherwise
+                     (error 'chroma-link-error
+                            :format-control "Unsupported CHROMA expression operator: ~S in ~S"
+                            :format-arguments (list op e))))))
+               (t
+                (error 'chroma-link-error
+                       :format-control "Invalid CHROMA expression: ~S"
+                       :format-arguments (list e))))))
+    (ev expr)))

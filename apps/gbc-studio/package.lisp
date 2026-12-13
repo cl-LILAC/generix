@@ -103,5 +103,6 @@
    #:start-gbc-mcp-server #:stop-gbc-mcp-server
    #:handle-mcp-json-line #:dispatch-mcp-request
    #:gbc-mcp-tool-definitions #:gbc-mcp-resource-definitions
+   #:register-gbc-mcp-tool #:unregister-gbc-mcp-tool
    #:gbc-write-png-file #:gbc-capture-screen-png
    #:present-gbc-state-to-agent))

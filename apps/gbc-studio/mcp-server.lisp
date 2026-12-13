@@ -491,10 +491,31 @@ Returns (VALUES ADDRESS RESOLVED-SYMBOL-NAME-OR-NIL)."
       (setf (gethash "required" ht) (coerce required 'vector)))
     ht))
 
+(defvar *%extra-mcp-tools* nil
+  "Extension tools registered via REGISTER-GBC-MCP-TOOL: list of (name descriptor . handler-fn).")
+
+(defun register-gbc-mcp-tool (name description input-schema handler-fn)
+  "Register or replace an extension MCP tool (e.g. from generix/chroma).
+HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/value."
+  (check-type name string)
+  (check-type description string)
+  (let ((desc (%jobj "name" name
+                     "description" description
+                     "inputSchema" (or input-schema (%schema-obj (%jobj))))))
+    (setf *%extra-mcp-tools* (remove name *%extra-mcp-tools* :key #'car :test #'string=))
+    (setf *%extra-mcp-tools* (append *%extra-mcp-tools* (list (list* name desc handler-fn))))
+    name))
+
+(defun unregister-gbc-mcp-tool (name)
+  "Remove a previously registered extension MCP tool by NAME."
+  (setf *%extra-mcp-tools* (remove name *%extra-mcp-tools* :key #'car :test #'string=))
+  t)
+
 (defun gbc-mcp-tool-definitions ()
-  "Return the vector of all 16 MCP tool descriptors with JSON Schema inputSchema."
-  (%jarr
-   (%jobj "name" "gbc_status"
+  "Return the vector of all built-in (16) plus registered extension MCP tool descriptors."
+  (let ((base
+          (list
+           (%jobj "name" "gbc_status"
           "description" "Get GBC machine status: ROM metadata, hardware model, CPU registers/flags, banks, PPU/interrupt registers, stop event, and CPU usage."
           "inputSchema" (%schema-obj (%jobj)))
    (%jobj "name" "gbc_load_rom"
@@ -612,7 +633,8 @@ Returns (VALUES ADDRESS RESOLVED-SYMBOL-NAME-OR-NIL)."
           "description" "Run a backend debugger command string and return its captured output."
           "inputSchema" (%schema-obj
                          (%jobj "command" (%jobj "type" "string" "description" "Debugger command to execute."))
-                         :required '("command")))))
+                         :required '("command"))))))
+    (coerce (append base (mapcar #'cadr *%extra-mcp-tools*)) 'vector)))
 
 (defun %tool-gbc-status (m args)
   (declare (ignore args))
@@ -1179,12 +1201,15 @@ Returns (VALUES ADDRESS RESOLVED-SYMBOL-NAME-OR-NIL)."
                          (%invalid-params "tools/call requires string 'name'"))
                        (unless (hash-table-p args)
                          (%invalid-params "tools/call 'arguments' must be an object"))
-                       (let ((entry (assoc name *%mcp-tool-dispatch* :test #'string=)))
-                         (unless entry
+                       (let* ((entry (assoc name *%mcp-tool-dispatch* :test #'string=))
+                              (handler (if entry
+                                           (cdr entry)
+                                           (cddr (assoc name *%extra-mcp-tools* :test #'string=)))))
+                         (unless handler
                            (%invalid-params "Unknown tool: ~A" name))
                          (let ((m (%resolve-server-machine server)))
                            (handler-case
-                               (let* ((payload (funcall (cdr entry) m args))
+                               (let* ((payload (funcall handler m args))
                                       (json-text (%json-encode payload)))
                                  (%jobj "content" (%jarr (%jobj "type" "text" "text" json-text))
                                         "structuredContent" payload
