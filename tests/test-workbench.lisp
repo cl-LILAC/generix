@@ -1,10 +1,11 @@
 (require :asdf)
 (asdf:load-asd (truename "generix.asd"))
 (asdf:load-system :generix)
+(load (merge-pathnames "test-helpers.lisp" *load-truename*))
 
 (defpackage #:generix.workbench-tests
   (:use #:cl #:generix.ui #:generix.windows #:generix.protocol #:generix.session
-        #:generix.hal #:generix.tier1)
+        #:generix.hal #:generix.tier1 #:generix.test-helpers)
   (:local-nicknames (#:wb #:generix.workbench) (#:ed #:generix.editor)
                     (#:tour #:generix.workbench-tour) (#:ev #:generix.workbench-eval)))
 (in-package #:generix.workbench-tests)
@@ -13,10 +14,8 @@
 (defvar *real-output* nil)
 (defvar *app*)
 (defvar *win*)
-(defvar *passed* 0)
 (defmacro check (description &body expressions)
-  (list 'progn (list 'assert (cons 'progn expressions) nil "Failed: ~A" description)
-        '(incf *passed*) (list 'format t "~&[PASS] ~A~%" description)))
+  `(run-check ,description ,@expressions))
 
 (defun pump (&optional (n 1)) (dotimes (i n) (session-step *session* :timeout-ms (if *real-output* 16 0))))
 (defun key (ks &optional (mods 0))
@@ -949,26 +948,7 @@
 
 (defun save-capture (path)
   (loop repeat 6 do (pump) (sleep .02))
-  (multiple-value-bind (rgba w h)
-      (backend-capture-rgba (session-backend *session*) (engine-output-id (session-engine *session*)))
-    (assert (and rgba (= (* 4 w h) (length rgba))))
-    (let ((raw "build/workbench-demo.rgba"))
-      (unwind-protect
-           (progn
-             (with-open-file (out raw :direction :output :if-exists :supersede :element-type '(unsigned-byte 8))
-               (write-sequence rgba out))
-             (uiop:run-program
-              (list "python3" "-c"
-                    "import pathlib, struct, sys, zlib
-w, h = map(int, sys.argv[1:3])
-raw = pathlib.Path(sys.argv[3]).read_bytes()
-def chunk(tag, data):
-    return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data))
-rows = b''.join(bytes(1) + raw[i:i+w*4] for i in range(0, len(raw), w*4))
-png = bytes.fromhex('89504e470d0a1a0a') + chunk(b'IHDR', struct.pack('>IIBBBBB', w,h,8,6,0,0,0)) + chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b'')
-pathlib.Path(sys.argv[4]).write_bytes(png)"
-                    (princ-to-string w) (princ-to-string h) raw path)))
-        (delete-file raw))))
+  (capture-session-png *session* path)
   (check (format nil "Captured headless wlroots output ~A" path) (probe-file path)))
 
 (defun capture-demo ()
@@ -1059,22 +1039,18 @@ Edited here, in the Workbench. Nothing was sent while I typed.
                       (or (null job) (eq :closed (getf (ev:job-snapshot job) :state))))))))
       (destroy-desktop-session *session*))))
 
-(let* ((dir (uiop:ensure-directory-pathname
-             (sb-posix:mkdtemp (namestring (merge-pathnames "workbench-f3-XXXXXX" (uiop:temporary-directory))))))
-       (wb:*notes-dir* dir)
-       (wb:*notes-outbox-dir* (merge-pathnames "outbox/" dir))
-       (wb::*notes-cache-dir* (merge-pathnames "cache/" dir))
-       (wb:*notes-clock-fn* (lambda () *now*))
-       (generix.switchyard-app::*next-poll* most-positive-fixnum)
-       (wb:*switchyard-notes-provider* 'fake-switchyard))
-  (assert (not (uiop:subpathp dir (merge-pathnames "Documents/" (user-homedir-pathname)))))
-  (assert (and (= 10000 wb:*notes-idle-sync-ms*) (= 600000 wb:*notes-max-sync-ms*)))
-  (setf *sw-notes* (list (list "remote" "Remote page" "# Remote page" 1) (list "plan" "Plan" "# Plan" 1)))
-  (unwind-protect
-       (progn
-         (write-fixture "Memory/Start.md" (format nil "# First steps~%Read [[Skills/Guide|the guide]]."))
-         (write-fixture "Skills/Guide.md" "# Guide")
-         (write-fixture "Projects/nested/Road.md" "# Road map")
-         (run-workbench-suite))
-    (uiop:delete-directory-tree dir :validate t)))
-(format t "~&Workbench UI: ~D passed, 0 failed~%" *passed*)
+(with-checks ("Workbench UI")
+  (with-temp-dir (dir "workbench-f3-")
+    (let* ((wb:*notes-dir* dir)
+           (wb:*notes-outbox-dir* (merge-pathnames "outbox/" dir))
+           (wb::*notes-cache-dir* (merge-pathnames "cache/" dir))
+           (wb:*notes-clock-fn* (lambda () *now*))
+           (generix.switchyard-app::*next-poll* most-positive-fixnum)
+           (wb:*switchyard-notes-provider* 'fake-switchyard))
+      (assert (not (uiop:subpathp dir (merge-pathnames "Documents/" (user-homedir-pathname)))))
+      (assert (and (= 10000 wb:*notes-idle-sync-ms*) (= 600000 wb:*notes-max-sync-ms*)))
+      (setf *sw-notes* (list (list "remote" "Remote page" "# Remote page" 1) (list "plan" "Plan" "# Plan" 1)))
+      (write-fixture "Memory/Start.md" (format nil "# First steps~%Read [[Skills/Guide|the guide]]."))
+      (write-fixture "Skills/Guide.md" "# Guide")
+      (write-fixture "Projects/nested/Road.md" "# Road map")
+      (run-workbench-suite))))

@@ -4,14 +4,14 @@
 (asdf:load-system :generix)
 (unless (find-package :generix.fb-backend)
   (load "lisp/backend-fb.lisp"))
+(load (merge-pathnames "test-helpers.lisp" *load-truename*))
 
 (defpackage #:generix.fb-tests
   (:use #:cl #:generix.hal #:generix.fb-backend #:generix.tier1 #:generix.protocol
-        #:generix.session #:generix.windows #:generix.ui))
+        #:generix.session #:generix.windows #:generix.ui #:generix.test-helpers))
 (in-package #:generix.fb-tests)
 
-(defun passed (description)
-  (format t "~&[PASS] ~A~%" description))
+(defun passed (description) (record-check description t))
 
 (defun allocation-gate (label fn)
   (dotimes (i 64) (funcall fn))
@@ -192,50 +192,11 @@
     (backend-stop b)
     (backend-stop b)))
 
-;;; PNG color type 6, filter 0, zlib stored blocks. Keep the capture runnable
-;;; in the same Lisp process without loading an image library or piping pixels.
-(defun put-u32 (buf off n)
-  (dotimes (i 4) (setf (aref buf (+ off i)) (ldb (byte 8 (* 8 (- 3 i))) n))))
-
-(defun write-u32 (out n)
-  (dotimes (i 4) (write-byte (ldb (byte 8 (* 8 (- 3 i))) n) out)))
-
-(defun png-chunk (out name data)
-  (let ((crc #xffffffff))
-    (labels ((update-crc (v)
-               (setf crc (logxor crc v))
-               (dotimes (i 8)
-                 (setf crc (logxor (ash crc -1) (if (oddp crc) #xedb88320 0))))))
-      (write-u32 out (length data))
-      (loop for ch across name for v = (char-code ch) do (write-byte v out) (update-crc v))
-      (write-sequence data out)
-      (loop for v across data do (update-crc v))
-      (write-u32 out (logxor crc #xffffffff)))))
-
+;;; The shared encoder is Lisp, so the capture stays in this process without an
+;;; image library or a pipe.
 (defun write-demo (b)
   (multiple-value-bind (rgba w h) (backend-capture-rgba b 1)
-    (let* ((stride (1+ (* w 4))) (raw-size (* h stride))
-           (raw (make-array raw-size :element-type '(unsigned-byte 8) :initial-element 0))
-           (header (make-array 13 :element-type '(unsigned-byte 8) :initial-element 0))
-           (z (make-array (+ 6 raw-size (* 5 (ceiling raw-size 65535))) :element-type '(unsigned-byte 8)))
-           (pos 2) (a 1) (sum 0)
-           (path (ensure-directories-exist "build/fb-backend-demo.png")))
-      (put-u32 header 0 w) (put-u32 header 4 h) (setf (aref header 8) 8 (aref header 9) 6)
-      (dotimes (y h)
-        (replace raw rgba :start1 (1+ (* y stride)) :start2 (* y w 4) :end2 (* (1+ y) w 4)))
-      (setf (aref z 0) #x78 (aref z 1) #x01)
-      (loop for start from 0 below raw-size by 65535
-            for n = (min 65535 (- raw-size start)) do
-              (setf (aref z pos) (if (= (+ start n) raw-size) 1 0))
-              (loop for i below 2 for v = (ldb (byte 8 (* i 8)) n) do
-                (setf (aref z (+ pos 1 i)) v (aref z (+ pos 3 i)) (logxor 255 v)))
-              (replace z raw :start1 (+ pos 5) :start2 start :end2 (+ start n))
-              (incf pos (+ 5 n)))
-      (loop for v across raw do (setf a (mod (+ a v) 65521) sum (mod (+ sum a) 65521)))
-      (put-u32 z pos (logior (ash sum 16) a))
-      (with-open-file (out path :direction :output :if-exists :supersede :element-type '(unsigned-byte 8))
-        (write-sequence #(137 80 78 71 13 10 26 10) out)
-        (png-chunk out "IHDR" header) (png-chunk out "IDAT" z) (png-chunk out "IEND" #()))
+    (let ((path (write-rgba-png "build/fb-backend-demo.png" rgba w h)))
       (format t "~&Saved ~Dx~D framebuffer to ~A~%" w h path))))
 
 (defun check-no-native-renderer ()
@@ -309,9 +270,11 @@
       (allocation-gate "Whole idle workspace session-step" (lambda () (session-step s :timeout-ms 0)))
       (assert (= before (backend-commit-count b))))))
 
-(check-no-native-renderer)
-(unit-tests)
-(call-with-software-session #'desktop-test)
-(check-no-native-renderer)
-(passed "Desktop startup, rendering and teardown with zero native HAL, wlroots or font DSOs")
+;; An ASSERT that fails ends the run, and the summary counts it as one failure.
+(with-checks ("Framebuffer backend")
+  (check-no-native-renderer)
+  (unit-tests)
+  (call-with-software-session #'desktop-test)
+  (check-no-native-renderer)
+  (passed "Desktop startup, rendering and teardown with zero native HAL, wlroots or font DSOs"))
 (format t "~&Framebuffer backend checks passed.~%")

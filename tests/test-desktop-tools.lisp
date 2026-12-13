@@ -2,19 +2,18 @@
 (require :asdf)
 (asdf:load-asd (truename "generix.asd"))
 (asdf:load-system :generix)
+(load (merge-pathnames "test-helpers.lisp" *load-truename*))
 (unless (find-package :generix.file-browser)
   (load "apps/file-browser/file-browser.lisp"))
 (unless (find-package :generix.process-inspector)
   (load "apps/process-inspector/process-inspector.lisp"))
 
 (defpackage #:generix.desktop-tools-tests
-  (:use #:cl #:generix.ui #:generix.windows #:generix.protocol #:generix.session #:generix.tier1 #:generix.hal)
+  (:use #:cl #:generix.ui #:generix.windows #:generix.protocol #:generix.session #:generix.tier1 #:generix.hal #:generix.test-helpers)
   (:local-nicknames (#:fb #:generix.file-browser) (#:pi-app #:generix.process-inspector)))
 (in-package #:generix.desktop-tools-tests)
 
-(defmacro check (label &body body)
-  `(progn (assert (progn ,@body) () "Failed: ~A" ,label)
-          (format t "~&[PASS] ~A~%" ,label)))
+(defmacro check (label &body body) `(run-check ,label ,@body))
 
 (defun write-text (path text)
   (with-open-file (out path :direction :output :if-exists :supersede)
@@ -181,21 +180,7 @@
   (multiple-value-bind (rgba w h)
       (backend-capture-rgba (session-backend s) (engine-output-id (session-engine s)))
     (assert (and (= w 1400) (= h 800) (= (length rgba) (* 4 w h))))
-    ;; Python only encodes the real RGBA readback from wlroots.
-    (uiop:with-temporary-file (:pathname raw :stream out :directory (truename "build/")
-                               :element-type '(unsigned-byte 8))
-      (write-sequence rgba out) (finish-output out)
-      (uiop:run-program
-       (list "python3" "-c"
-             "import sys,struct,zlib
-from pathlib import Path
-w,h=map(int,sys.argv[1:3])
-raw=Path(sys.argv[3]).read_bytes()
-def chunk(tag,data):
- return struct.pack('>I',len(data))+tag+data+struct.pack('>I',zlib.crc32(tag+data))
-rows=b''.join(bytes(1)+raw[i:i+4*w] for i in range(0,len(raw),4*w))
-Path(sys.argv[4]).write_bytes(bytes.fromhex('89504e470d0a1a0a')+chunk(b'IHDR',struct.pack('>IIBBBBB',w,h,8,6,0,0,0))+chunk(b'IDAT',zlib.compress(rows))+chunk(b'IEND',b''))"
-             (write-to-string w) (write-to-string h) (namestring raw) path))))
+    (write-rgba-png path rgba w h))
   (format t "~&Captured ~A~%" path))
 
 (defun idle-test (s a b)
@@ -298,15 +283,12 @@ Path(sys.argv[4]).write_bytes(bytes.fromhex('89504e470d0a1a0a')+chunk(b'IHDR',st
       (capture s "build/process-inspector-demo.png"))))
 
 (ensure-directories-exist "build/")
-(let ((dir (uiop:ensure-directory-pathname
-            (sb-posix:mkdtemp (namestring (merge-pathnames "build/desktop-tools-XXXXXX" (uiop:getcwd)))))))
-  (unwind-protect
-       (progn
-         (file-tests dir) (process-tests) (service-tests dir)
-         (unless (and (probe-file "build/libhal_wlroots.so") (probe-file "build/libgenerix_font.so"))
-           (uiop:run-program '("make" "-j1" "wlroots" "font") :output t :error-output t))
-         (let ((s (make-workspace-session :library "build/libhal_wlroots.so" :nested-p nil :headless-p t
-                                          :width 1400 :height 800 :launch-listener-p nil :launch-inspector-p nil)))
-           (unwind-protect (desktop-tests s dir) (destroy-desktop-session s))))
-    (uiop:delete-directory-tree dir :validate t)))
+(with-checks ("Desktop tools")
+  (with-temp-dir (dir "desktop-tools-" :in "build/")
+    (file-tests dir) (process-tests) (service-tests dir)
+    (unless (and (probe-file "build/libhal_wlroots.so") (probe-file "build/libgenerix_font.so"))
+      (uiop:run-program '("make" "-j1" "wlroots" "font") :output t :error-output t))
+    (let ((s (make-workspace-session :library "build/libhal_wlroots.so" :nested-p nil :headless-p t
+                                     :width 1400 :height 800 :launch-listener-p nil :launch-inspector-p nil)))
+      (unwind-protect (desktop-tests s dir) (destroy-desktop-session s)))))
 (format t "~&Desktop tools checks passed.~%")

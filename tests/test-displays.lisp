@@ -15,17 +15,16 @@
 (require :asdf)
 (asdf:load-asd (truename "generix.asd"))
 (asdf:load-system :generix)
+(load (merge-pathnames "test-helpers.lisp" *load-truename*))
 (unless (find-package :generix.displays) (load "apps/displays/displays.lisp"))
 
 (defpackage #:generix.displays-tests
   (:use #:cl #:generix.ui #:generix.windows #:generix.protocol #:generix.session
-        #:generix.tier1 #:generix.hal)
+        #:generix.tier1 #:generix.hal #:generix.test-helpers)
   (:local-nicknames (#:d #:generix.displays)))
 (in-package #:generix.displays-tests)
 
-(defun check (label ok)
-  (assert ok () "Failed: ~A" label)
-  (format t "~&[PASS] ~A~%" label))
+(defun check (label ok) (record-check label ok))
 
 (defmacro signals-p (condition &body body)
   `(handler-case (progn ,@body nil) (,condition () t)))
@@ -471,29 +470,15 @@ GRAB is how far across the monitor the pointer takes hold of it."
   (multiple-value-bind (rgba w h)
       (backend-capture-rgba (session-backend s) (engine-output-id (session-engine s)))
     (assert (and (= w 1400) (= h 800) (= (length rgba) (* 4 w h))))
-    ;; Python only encodes the RGBA readback from wlroots as a PNG.
-    (uiop:with-temporary-file (:pathname raw :stream out :directory (truename "build/")
-                               :element-type '(unsigned-byte 8))
-      (write-sequence rgba out) (finish-output out)
-      (uiop:run-program
-       (list "python3" "-c"
-             "import sys,struct,zlib
-from pathlib import Path
-w,h=map(int,sys.argv[1:3])
-raw=Path(sys.argv[3]).read_bytes()
-def chunk(tag,data):
- return struct.pack('>I',len(data))+tag+data+struct.pack('>I',zlib.crc32(tag+data))
-rows=b''.join(bytes(1)+raw[i:i+4*w] for i in range(0,len(raw),4*w))
-Path(sys.argv[4]).write_bytes(bytes.fromhex('89504e470d0a1a0a')+chunk(b'IHDR',struct.pack('>IIBBBBB',w,h,8,6,0,0,0))+chunk(b'IDAT',zlib.compress(rows))+chunk(b'IEND',b''))"
-             (write-to-string w) (write-to-string h) (namestring raw) path))
-      (let ((colours (make-hash-table)))
-        (loop for i from 0 below (* w h) by 53
-              do (setf (gethash (logior (ash (aref rgba (* 4 i)) 16) (ash (aref rgba (+ 1 (* 4 i))) 8)
-                                        (aref rgba (+ 2 (* 4 i))))
-                                colours)
-                       t))
-        (check (format nil "Captured ~A (~D sampled colours)" path (hash-table-count colours))
-               (and (probe-file path) (> (hash-table-count colours) 12)))))))
+    (write-rgba-png path rgba w h)
+    (let ((colours (make-hash-table)))
+      (loop for i from 0 below (* w h) by 53
+            do (setf (gethash (logior (ash (aref rgba (* 4 i)) 16) (ash (aref rgba (+ 1 (* 4 i))) 8)
+                                      (aref rgba (+ 2 (* 4 i))))
+                              colours)
+                     t))
+      (check (format nil "Captured ~A (~D sampled colours)" path (hash-table-count colours))
+             (and (probe-file path) (> (hash-table-count colours) 12))))))
 
 (defun arrange-tests (s win app m)
   (let* ((canvas (d:arranger-widget app :canvas))
@@ -810,23 +795,20 @@ Path(sys.argv[4]).write_bytes(bytes.fromhex('89504e470d0a1a0a')+chunk(b'IHDR',st
            (and (eq :idle (d:manager-state m)) (eq :expired (d:manager-last-event m))))))
 
 (ensure-directories-exist "build/")
-(let* ((dir (uiop:ensure-directory-pathname
-             (sb-posix:mkdtemp (namestring (merge-pathnames "run-XXXXXX" (user-homedir-pathname))))))
-       (path (merge-pathnames "displays.sexp" dir))
-       (d:*displays-config-path* path))
-  (unwind-protect
-       (progn
-         (fingerprint-tests)
-         (label-tests)
-         (geometry-tests)
-         (persistence-tests path)
-         (matching-tests path)
-         (timer-tests path)
-         (unless (and (probe-file "build/libhal_wlroots.so") (probe-file "build/libgenerix_font.so"))
-           (uiop:run-program '("make" "-j1" "wlroots" "font") :output t :error-output t))
-         (let ((s (make-workspace-session :library "build/libhal_wlroots.so" :nested-p nil
-                                          :headless-p t :width 1400 :height 800
-                                          :launch-listener-p nil :launch-inspector-p nil)))
-           (unwind-protect (desktop-tests s path) (destroy-desktop-session s))))
-    (uiop:delete-directory-tree dir :validate t)))
+(with-checks ("Display Arranger")
+  (with-temp-dir (dir "run-" :in (user-homedir-pathname))
+    (let* ((path (merge-pathnames "displays.sexp" dir))
+           (d:*displays-config-path* path))
+      (fingerprint-tests)
+      (label-tests)
+      (geometry-tests)
+      (persistence-tests path)
+      (matching-tests path)
+      (timer-tests path)
+      (unless (and (probe-file "build/libhal_wlroots.so") (probe-file "build/libgenerix_font.so"))
+        (uiop:run-program '("make" "-j1" "wlroots" "font") :output t :error-output t))
+      (let ((s (make-workspace-session :library "build/libhal_wlroots.so" :nested-p nil
+                                       :headless-p t :width 1400 :height 800
+                                       :launch-listener-p nil :launch-inspector-p nil)))
+        (unwind-protect (desktop-tests s path) (destroy-desktop-session s))))))
 (format t "~&Display Arranger checks passed.~%")

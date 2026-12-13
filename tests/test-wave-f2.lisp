@@ -3,14 +3,14 @@
 (require :sb-posix)
 (asdf:load-asd (truename (merge-pathnames "../generix.asd" *load-truename*)))
 (asdf:load-system :generix)
+(load (merge-pathnames "test-helpers.lisp" *load-truename*))
 
 (defpackage #:generix.f2-test
   (:use #:cl #:generix.hal #:generix.tier1 #:generix.protocol #:generix.session
-        #:generix.front-panel #:generix.canvas #:generix.windows))
+        #:generix.front-panel #:generix.canvas #:generix.windows #:generix.test-helpers))
 (in-package #:generix.f2-test)
 
-(defmacro check (message form)
-  `(progn (assert ,form () "~A" ,message) (format t "~&[PASS] ~A~%" ,message)))
+(defmacro check (message form) `(run-check ,message ,form))
 
 (defun pump (s &optional (n 8))
   (dotimes (i n) (session-step s :timeout-ms 0)))
@@ -234,19 +234,20 @@
                     (eq cancel (eq home (engine-active-activity eng))))))
       (destroy-desktop-session s))))
 
-#+h1b-wlroots-test (check-hardware-swipe)
+;; The wlroots part runs in a second image, which reports and exits by itself.
+#+h1b-wlroots-test (with-checks ("Wave F2, wlroots swipe") (check-hardware-swipe))
 #-h1b-wlroots-test
-(uiop:run-program (list (namestring sb-ext:*runtime-pathname*) "--noinform" "--non-interactive"
-                        "--eval" "(push :h1b-wlroots-test *features*)" "--load" (namestring *load-truename*))
-                  :output t :error-output t)
-#-h1b-wlroots-test
-(let ((old (uiop:getenv "GENERIX_HEADLESS_OUTPUTS")))
-  (unwind-protect
-       (progn
-         (sb-posix:setenv "GENERIX_HEADLESS_OUTPUTS" "2" 1)
-         (let ((s (make-workspace-session :library "build/libhal_mock.so" :width 1280 :height 720
-                                          :headless-p t :nested-p nil :launch-listener-p nil :launch-inspector-p nil)))
-           (unwind-protect
-                (progn (check-moves s) (check-activities s) (check-panel s) (check-gestures s) (check-frame-recovery s))
-             (destroy-desktop-session s))))
-    (if old (sb-posix:setenv "GENERIX_HEADLESS_OUTPUTS" old 1) (sb-posix:unsetenv "GENERIX_HEADLESS_OUTPUTS"))))
+(with-checks ("Wave F2")
+  (uiop:run-program (list (namestring sb-ext:*runtime-pathname*) "--noinform" "--non-interactive"
+                          "--eval" "(push :h1b-wlroots-test *features*)" "--load" (namestring *load-truename*))
+                    :output t :error-output t)
+  (let ((old (uiop:getenv "GENERIX_HEADLESS_OUTPUTS")))
+    (unwind-protect
+         (progn
+           (sb-posix:setenv "GENERIX_HEADLESS_OUTPUTS" "2" 1)
+           (let ((s (make-workspace-session :library "build/libhal_mock.so" :width 1280 :height 720
+                                            :headless-p t :nested-p nil :launch-listener-p nil :launch-inspector-p nil)))
+             (unwind-protect
+                  (progn (check-moves s) (check-activities s) (check-panel s) (check-gestures s) (check-frame-recovery s))
+               (destroy-desktop-session s))))
+      (if old (sb-posix:setenv "GENERIX_HEADLESS_OUTPUTS" old 1) (sb-posix:unsetenv "GENERIX_HEADLESS_OUTPUTS")))))

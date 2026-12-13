@@ -2,19 +2,18 @@
 (require :asdf)
 (asdf:load-asd (truename "generix.asd"))
 (asdf:load-system :generix)
+(load (merge-pathnames "test-helpers.lisp" *load-truename*))
 (unless (find-package :generix.nyxt-bridge)
   (load "apps/nyxt-bridge/nyxt-bridge.lisp"))
 
 (defpackage #:generix.nyxt-tests
   (:use #:cl #:generix.protocol #:generix.session #:generix.ui #:generix.windows
-        #:generix.tier1 #:generix.hal)
+        #:generix.tier1 #:generix.hal #:generix.test-helpers)
   (:local-nicknames (#:n #:generix.nyxt-bridge) (#:p #:generix.palette)
                     (#:sock #:sb-bsd-sockets) (#:wb #:generix.workbench)))
 (in-package #:generix.nyxt-tests)
 
-(defun check (label ok)
-  (assert ok () "Failed: ~A" label)
-  (format t "~&[PASS] ~A~%" label))
+(defun check (label ok) (record-check label ok))
 
 ;; Only names for the source reader. No browser dependency or client-side EVAL.
 (dolist (spec '(("NYXT") ("NYXT/MODE/BOOKMARK") ("NYXT/MODE/EMACS" "EMACS-MODE")
@@ -216,21 +215,7 @@
   (multiple-value-bind (pixels w h)
       (backend-capture-rgba (session-backend session) (engine-output-id (session-engine session)))
     (assert (and pixels (= (length pixels) (* w h 4))))
-    ;; Encode the actual headless compositor readback without a screenshot dependency.
-    (uiop:run-program
-       (list "python3" "-c"
-             "import sys,struct,zlib,pathlib
-w,h=map(int,sys.argv[1:])
-data=sys.stdin.buffer.read()
-assert len(data)==w*h*4
-def chunk(tag,data):
-    return struct.pack('>I',len(data))+tag+data+struct.pack('>I',zlib.crc32(tag+data))
-rows=b''.join(bytes(1)+data[i:i+w*4] for i in range(0,len(data),w*4))
-png=bytes.fromhex('89504e470d0a1a0a')+chunk(b'IHDR',struct.pack('>IIBBBBB',w,h,8,6,0,0,0))+chunk(b'IDAT',zlib.compress(rows))+chunk(b'IEND',b'')
-pathlib.Path('build/nyxt-bridge-demo.png').write_bytes(png)"
-             (write-to-string w) (write-to-string h))
-       :input (lambda (stream) (write-sequence pixels stream))
-       :element-type '(unsigned-byte 8) :error-output t)))
+    (write-rgba-png "build/nyxt-bridge-demo.png" pixels w h)))
 
 (defun idle-test (s root)
   (generix.notifications:dismiss-notification :all)
@@ -324,14 +309,15 @@ pathlib.Path('build/nyxt-bridge-demo.png').write_bytes(png)"
     (mapped-window-test s)))
 
 (ensure-directories-exist "build/")
-(wire-tests)
-(config-tests)
-(socket-test)
-(let ((n:*nyxt-endpoint* "fixture") (n:*nyxt-transport* #'mock-transport))
-  (model-tests)
-  (unless (and (probe-file "build/libhal_wlroots.so") (probe-file "build/libgenerix_font.so"))
-    (uiop:run-program '("make" "-j1" "wlroots" "font") :output t :error-output t))
-  (let ((s (make-workspace-session :nested-p nil :headless-p t :width 1280 :height 800
-                                   :launch-listener-p nil :launch-inspector-p nil)))
-    (unwind-protect (desk-tests s) (destroy-desktop-session s))))
+(with-checks ("Nyxt bridge")
+  (wire-tests)
+  (config-tests)
+  (socket-test)
+  (let ((n:*nyxt-endpoint* "fixture") (n:*nyxt-transport* #'mock-transport))
+    (model-tests)
+    (unless (and (probe-file "build/libhal_wlroots.so") (probe-file "build/libgenerix_font.so"))
+      (uiop:run-program '("make" "-j1" "wlroots" "font") :output t :error-output t))
+    (let ((s (make-workspace-session :nested-p nil :headless-p t :width 1280 :height 800
+                                     :launch-listener-p nil :launch-inspector-p nil)))
+      (unwind-protect (desk-tests s) (destroy-desktop-session s)))))
 (format t "~&Nyxt bridge tests passed.~%")
