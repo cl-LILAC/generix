@@ -2,15 +2,15 @@
 (require :asdf)
 (asdf:load-asd (truename (merge-pathnames "../generix.asd" *load-truename*)))
 (asdf:load-system :generix)
+(load (merge-pathnames "test-helpers.lisp" *load-truename*))
 
 (defpackage #:generix.c1-test
   (:use #:cl #:generix.ui #:generix.protocol #:generix.hal #:generix.windows
-        #:generix.tier1 #:generix.front-panel #:generix.session))
+        #:generix.tier1 #:generix.front-panel #:generix.session #:generix.test-helpers))
 (in-package #:generix.c1-test)
 
 (defvar *library* (or (probe-file "build/libgenerix_hal.so") (truename "build/libhal_wlroots.so")))
-(defmacro check (name form)
-  `(progn (assert ,form () "C1: ~A" ,name) (format t "~&[PASS] ~A~%" ,name)))
+(defmacro check (name form) `(run-check ,name ,form))
 
 (defun pump (s)
   (dotimes (i 4) (session-step s :timeout-ms 10)))
@@ -216,17 +216,18 @@ int main(void) {
     (let ((bytes (- (sb-ext:get-bytes-consed) before)))
       (check (format nil "4,096 idle session steps allocated ~D B" bytes) (zerop bytes)))))
 
-(check-wake)
-(dolist (width '(1920 2560))
-  (let ((s (make-workspace-session :library *library* :headless-p t :nested-p nil :width width :height 600
-                                   :launch-inspector-p nil :launch-listener-p nil)))
-    (unwind-protect
-         (progn
-           (pump s)
-           (let ((rect (engine-front-panel-rect (session-engine s))))
-             (check (format nil "Panel spans the entire ~Dpx output" width)
-                    (and (zerop (aref rect 0)) (= width (aref rect 2))
-                         (= 600 (+ (aref rect 1) (aref rect 3))))))
-           (when (= width 1920)
-             (check-launcher s) (check-inspection s) (check-panel-inspection s) (check-popup s) (check-idle s)))
-      (destroy-desktop-session s))))
+(with-checks ("Wave C1")
+  (check-wake)
+  (dolist (width '(1920 2560))
+    (let ((s (make-workspace-session :library *library* :headless-p t :nested-p nil :width width :height 600
+                                     :launch-inspector-p nil :launch-listener-p nil)))
+      (unwind-protect
+           (progn
+             (pump s)
+             (let ((rect (engine-front-panel-rect (session-engine s))))
+               (check (format nil "Panel spans the entire ~Dpx output" width)
+                      (and (zerop (aref rect 0)) (= width (aref rect 2))
+                           (= 600 (+ (aref rect 1) (aref rect 3))))))
+             (when (= width 1920)
+               (check-launcher s) (check-inspection s) (check-panel-inspection s) (check-popup s) (check-idle s)))
+        (destroy-desktop-session s)))))

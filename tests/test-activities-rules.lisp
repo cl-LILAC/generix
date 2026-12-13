@@ -1,14 +1,14 @@
 (require :asdf)
 (asdf:load-asd (truename (merge-pathnames "../generix.asd" *load-truename*)))
 (asdf:load-system :generix)
+(load (merge-pathnames "test-helpers.lisp" *load-truename*))
 
 (defpackage #:generix.activities-test
   (:use #:cl #:generix.session #:generix.tier1 #:generix.protocol #:generix.hal
-        #:generix.canvas #:generix.windows #:generix.apps #:generix.front-panel #:generix.editor))
+        #:generix.canvas #:generix.windows #:generix.apps #:generix.front-panel #:generix.editor #:generix.test-helpers))
 (in-package #:generix.activities-test)
 
-(defmacro check (label condition)
-  `(progn (assert ,condition () "~A" ,label) (format t "~&[PASS] ~A~%" ,label)))
+(defmacro check (label condition) `(run-check ,label ,condition))
 
 (defvar *reader-ran* nil)
 
@@ -244,11 +244,9 @@
           (unwind-protect (verify-restore s snapshot source) (destroy-desktop-session s)))))))
 
 ;; RELOAD-GENERIX reads the default config. Exercise it in an isolated home.
-(require :sb-posix)
-(let* ((home (uiop:getenv "HOME"))
-       (temporary (uiop:ensure-directory-pathname
-                   (sb-posix:mkdtemp (namestring (merge-pathnames "activities-XXXXXX" (uiop:temporary-directory)))))))
-  (unwind-protect
-       (progn (setf (uiop:getenv "HOME") (namestring temporary)) (run-tests))
-    (setf (uiop:getenv "HOME") home)
-    (uiop:delete-directory-tree temporary :validate t)))
+(with-checks ("Activities and rules")
+  (with-temp-dir (temporary "activities-")
+    (let ((home (uiop:getenv "HOME")))
+      (unwind-protect
+           (progn (setf (uiop:getenv "HOME") (namestring temporary)) (run-tests))
+        (setf (uiop:getenv "HOME") home)))))

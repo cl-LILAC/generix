@@ -2,14 +2,14 @@
 (require :asdf)
 (asdf:load-asd (truename (merge-pathnames "../generix.asd" *load-truename*)))
 (asdf:load-system :generix)
+(load (merge-pathnames "test-helpers.lisp" *load-truename*))
 
 (defpackage #:generix.bar-test
   (:use #:cl #:generix.ui #:generix.protocol #:generix.hal #:generix.windows
-        #:generix.tier1 #:generix.front-panel #:generix.session))
+        #:generix.tier1 #:generix.front-panel #:generix.session #:generix.test-helpers))
 (in-package #:generix.bar-test)
 
-(defmacro check (name form)
-  `(progn (assert ,form () "~A" ,name) (format t "~&[PASS] ~A~%" ,name)))
+(defmacro check (name form) `(run-check ,name ,form))
 
 (defvar *samples* 0)
 (defvar *builds* 0)
@@ -80,19 +80,8 @@
   (multiple-value-bind (bytes w h)
       (backend-capture-rgba (session-backend s) (engine-output-id (session-engine s)))
     (check "Read the composited 1360 x 800 wlroots output" (and bytes (= w 1360) (= h 800)))
-    (uiop:with-temporary-file (:pathname raw :type "rgba" :stream out :element-type '(unsigned-byte 8))
-      (write-sequence bytes out) (close out)
-      (uiop:run-program
-       (list "python3" "-c"
-             "import pathlib,struct,sys,zlib
-w,h = map(int,sys.argv[1:3])
-rgba = pathlib.Path(sys.argv[3]).read_bytes()
-assert len(rgba)==w*h*4 and len(set(rgba))>64
-def chunk(tag,payload):
-    return struct.pack('>I',len(payload))+tag+payload+struct.pack('>I',zlib.crc32(tag+payload))
-scan = b''.join(bytes(1)+rgba[y*w*4:(y+1)*w*4] for y in range(h))
-pathlib.Path(sys.argv[4]).write_bytes(bytes.fromhex('89504e470d0a1a0a')+chunk(b'IHDR',struct.pack('>IIBBBBB',w,h,8,6,0,0,0))+chunk(b'IDAT',zlib.compress(scan))+chunk(b'IEND',b''))"
-             (princ-to-string w) (princ-to-string h) (namestring raw) "build/extensible-bar-demo.png")))))
+    (assert (> (distinct-octet-count bytes) 64))
+    (write-rgba-png "build/extensible-bar-demo.png" bytes w h)))
 
 (defun legacy-plugin-test (s)
   (let* ((clicks 0)
@@ -250,5 +239,6 @@ pathlib.Path(sys.argv[4]).write_bytes(bytes.fromhex('89504e470d0a1a0a')+chunk(b'
         (check "Unregister removes the live tree and keeps the legacy registry"
                (and (not (mount fp :frame-sampler :front-panel)) (find-panel-instrument :gc-scope)))))))
 
-(let ((session (make-workspace-session :headless-p t :nested-p nil :width 1360 :height 800)))
-  (unwind-protect (progn (exercise session) (legacy-plugin-test session)) (destroy-desktop-session session)))
+(with-checks ("Extensible bar")
+  (let ((session (make-workspace-session :headless-p t :nested-p nil :width 1360 :height 800)))
+    (unwind-protect (progn (exercise session) (legacy-plugin-test session)) (destroy-desktop-session session))))

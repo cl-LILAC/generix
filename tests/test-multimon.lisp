@@ -3,15 +3,15 @@
 (require :sb-posix)
 (asdf:load-asd (truename (merge-pathnames "../generix.asd" *load-truename*)))
 (asdf:load-system :generix)
+(load (merge-pathnames "test-helpers.lisp" *load-truename*))
 (defpackage #:generix.multimon-test
-  (:use #:cl #:generix.hal #:generix.protocol #:generix.tier1 #:generix.session #:generix.windows)
+  (:use #:cl #:generix.hal #:generix.protocol #:generix.tier1 #:generix.session #:generix.windows #:generix.test-helpers)
   (:local-nicknames (#:d #:generix.displays)))
 (in-package #:generix.multimon-test)
 
 (defparameter *mock* (uiop:getenvp "GENERIX_MULTIMON_MOCK"))
 
-(defmacro check (description form)
-  `(progn (assert ,form () "~A" ,description) (format t "~&[PASS] ~A~%" ,description)))
+(defmacro check (description form) `(run-check ,description ,form))
 
 (defun pump (s) (dotimes (i 4) (session-step s :timeout-ms 8)))
 (defun panel-at (engine output)
@@ -149,12 +149,14 @@
       (let ((delta (- (sb-ext:get-bytes-consed) before)))
         (check (format nil "4,096 idle multi-output steps allocated ~D B" delta) (zerop delta))))))
 
-(let ((old (uiop:getenv "GENERIX_HEADLESS_OUTPUTS"))
-      (d:*displays-config-path* (merge-pathnames "multimon-empty-profiles.sexp" (uiop:temporary-directory)))
-      (d:*display-manager* (make-instance 'd:display-manager)))
-  (unwind-protect
-       (progn (sb-posix:setenv "GENERIX_HEADLESS_OUTPUTS" "2" 1)
-              (let ((s (make-workspace-session :library (if *mock* "build/libhal_mock.so" "build/libhal_wlroots.so")
-                                               :nested-p nil :headless-p t :width 800 :height 600)))
-                (unwind-protect (run-test s) (destroy-desktop-session s))))
-    (if old (sb-posix:setenv "GENERIX_HEADLESS_OUTPUTS" old 1) (sb-posix:unsetenv "GENERIX_HEADLESS_OUTPUTS"))))
+(with-checks ("Multi-monitor")
+  (with-temp-dir (dir "multimon-")
+    (let ((old (uiop:getenv "GENERIX_HEADLESS_OUTPUTS"))
+          (d:*displays-config-path* (merge-pathnames "multimon-empty-profiles.sexp" dir))
+          (d:*display-manager* (make-instance 'd:display-manager)))
+      (unwind-protect
+           (progn (sb-posix:setenv "GENERIX_HEADLESS_OUTPUTS" "2" 1)
+                  (let ((s (make-workspace-session :library (if *mock* "build/libhal_mock.so" "build/libhal_wlroots.so")
+                                                   :nested-p nil :headless-p t :width 800 :height 600)))
+                    (unwind-protect (run-test s) (destroy-desktop-session s))))
+        (if old (sb-posix:setenv "GENERIX_HEADLESS_OUTPUTS" old 1) (sb-posix:unsetenv "GENERIX_HEADLESS_OUTPUTS"))))))

@@ -18,26 +18,20 @@
 (setf *default-pathname-defaults* cl-user::*agentic-root*)
 (asdf:load-asd (merge-pathnames "generix.asd" cl-user::*agentic-root*))
 (asdf:load-system :generix)
+(load (merge-pathnames "test-helpers.lisp" *load-truename*))
 (unless (find-package :generix.agentic)
   (load (merge-pathnames "apps/agentic/agentic.lisp" cl-user::*agentic-root*)))
 
 (defpackage #:generix.agentic-tests
   (:use #:cl #:generix.agentic #:generix.ui #:generix.protocol #:generix.windows
-        #:generix.session #:generix.tier1 #:generix.hal)
+        #:generix.session #:generix.tier1 #:generix.hal #:generix.test-helpers)
   (:local-nicknames (#:fp #:generix.front-panel) (#:note #:generix.notifications)
                     (#:side2 #:generix.side2) (#:ag #:generix.agentic)))
 (in-package #:generix.agentic-tests)
 
-(defvar *checks* 0)
-(defvar *failures* nil)
-(defun report-check (label thunk)
-  "Run one check. A failed or signalling check is reported and the suite goes on, so one run shows every failure."
-  (multiple-value-bind (ok problem) (handler-case (funcall thunk) (error (e) (values nil e)))
-    (cond (ok (incf *checks*) (format t "~&[PASS] ~A~%" label))
-          (t (push label *failures*)
-             (format t "~&[FAIL] ~A~@[~%       ~A~]~%" label problem)))
-    ok))
-(defmacro check (label form) `(report-check ,label (lambda () ,form)))
+;; A failed or signalling check is reported and the suite goes on, so one run shows every failure.
+(setf *failure-limit* nil)
+(defmacro check (label form) `(run-check ,label ,form))
 
 (defun has (text fragment) (and (stringp text) (search fragment text) t))
 (defun markdown (object &optional (level :standard))
@@ -585,22 +579,8 @@
   (multiple-value-bind (rgba w h)
       (backend-capture-rgba (session-backend s) (engine-output-id (session-engine s)))
     (assert (and (= w 1400) (= h 800) (= (length rgba) (* 4 w h))))
-    ;; Python only encodes the RGBA readback from wlroots.
-    (uiop:with-temporary-file (:pathname raw :stream out :directory (truename "build/")
-                               :element-type '(unsigned-byte 8))
-      (write-sequence rgba out) (finish-output out)
-      (uiop:run-program
-       (list "python3" "-c"
-             "import sys,struct,zlib
-from pathlib import Path
-w,h=map(int,sys.argv[1:3])
-raw=Path(sys.argv[3]).read_bytes()
-assert len(raw)==w*h*4 and len(set(raw))>64
-def chunk(tag,data):
- return struct.pack('>I',len(data))+tag+data+struct.pack('>I',zlib.crc32(tag+data))
-rows=b''.join(bytes(1)+raw[i:i+4*w] for i in range(0,len(raw),4*w))
-Path(sys.argv[4]).write_bytes(bytes.fromhex('89504e470d0a1a0a')+chunk(b'IHDR',struct.pack('>IIBBBBB',w,h,8,6,0,0,0))+chunk(b'IDAT',zlib.compress(rows))+chunk(b'IEND',b''))"
-             (write-to-string w) (write-to-string h) (namestring raw) path)))
+    (assert (> (distinct-octet-count rgba) 64))
+    (write-rgba-png path rgba w h)
     (format t "~&Captured ~A~%" path)
     rgba))
 
@@ -852,21 +832,16 @@ Path(sys.argv[4]).write_bytes(bytes.fromhex('89504e470d0a1a0a')+chunk(b'IHDR',st
             (check "The badge can be removed like any other bar widget" (null (badge-mount fp)))))))))
 
 (ensure-directories-exist "build/")
-(let ((dir (uiop:ensure-directory-pathname (sb-posix:mkdtemp (namestring (merge-pathnames "work-XXXXXX" (user-homedir-pathname)))))))
-  (unwind-protect
-       (progn
-         (check "The suite runs in its own home" (uiop:string-prefix-p "/tmp/generix-test-" (namestring (user-homedir-pathname))))
-         (serialization-tests dir)
-         (dispatch-tests dir)
-         (attention-tests)
-         (side2-bridge-tests)
-         (unless (and (probe-file "build/libhal_wlroots.so") (probe-file "build/libgenerix_font.so"))
-           (uiop:run-program '("make" "-j1" "wlroots" "font") :output t :error-output t))
-         (let ((s (make-workspace-session :library "build/libhal_wlroots.so" :nested-p nil :headless-p t
-                                          :width 1400 :height 800)))
-           (unwind-protect (desktop-tests s dir) (destroy-desktop-session s))))
-    (uiop:delete-directory-tree dir :validate t)))
-(when *failures*
-  (format t "~&~D check~:P failed:~%~{  ~A~%~}" (length *failures*) (reverse *failures*))
-  (uiop:quit 1))
-(format t "~&Agentic integration checks passed: ~D.~%" *checks*)
+(with-checks ("Agentic integration")
+  (with-temp-dir (dir "work-" :in (user-homedir-pathname))
+    (check "The suite runs in its own home" (uiop:string-prefix-p "/tmp/generix-test-" (namestring (user-homedir-pathname))))
+    (serialization-tests dir)
+    (dispatch-tests dir)
+    (attention-tests)
+    (side2-bridge-tests)
+    (unless (and (probe-file "build/libhal_wlroots.so") (probe-file "build/libgenerix_font.so"))
+      (uiop:run-program '("make" "-j1" "wlroots" "font") :output t :error-output t))
+    (let ((s (make-workspace-session :library "build/libhal_wlroots.so" :nested-p nil :headless-p t
+                                     :width 1400 :height 800)))
+      (unwind-protect (desktop-tests s dir) (destroy-desktop-session s)))))
+(format t "~&Agentic integration checks passed: ~D.~%" (check-count))

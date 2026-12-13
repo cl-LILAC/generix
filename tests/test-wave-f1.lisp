@@ -2,7 +2,8 @@
 (require :asdf)
 (asdf:load-asd (truename "generix.asd"))
 (asdf:load-system :generix)
-(defpackage #:generix.wave-f1-test (:use #:cl #:generix.hal))
+(load (merge-pathnames "test-helpers.lisp" *load-truename*))
+(defpackage #:generix.wave-f1-test (:use #:cl #:generix.hal #:generix.test-helpers))
 (in-package #:generix.wave-f1-test)
 
 (defvar *phase* 0)
@@ -37,7 +38,7 @@
                 (backend-drain-events be #'check-swipe)
                 (unless (zerop batch) (incf allocated (- (sb-ext:get-bytes-consed) before))))))
     (assert (zerop allocated) () "Gesture ring drain allocated ~D bytes" allocated)
-    (format t "~&[PASS] ~D swipe events checked after warmup, 0 B on ring drain~%" (* 64 72))))
+    (record-check (format nil "~D swipe events checked after warmup, 0 B on ring drain" (* 64 72)) t)))
 
 (defparameter *fixture-source*
 "#include \"c/hal_wlroots.c\"
@@ -337,14 +338,14 @@ int main(int argc, char **argv) {
                (until :passive (lambda () (null popup)))
                (assert (owner-focused)))
              (assert (= maps 8)) (assert (= unmaps 7))
-             (format t "[PASS] Seven non-override-redirect EWMH roles are passive; configuring a background X11 window preserves focus~%")
+             (record-check "Seven non-override-redirect EWMH roles are passive; configuring a background X11 window preserves focus" t)
              (send "global")
              (send "_NET_WM_WINDOW_TYPE_NORMAL")
              (until :managed-popup (lambda () popup))
              (backend-focus-surface be 0 popup)
              (until :accept (lambda () (send "accept") (equal "accepted" (read-line (uiop:process-info-output proc)))))
              (until :focus (lambda () (send "focus") (equal "popup" (read-line (uiop:process-info-output proc)))))
-             (format t "[PASS] Globally active X11 client accepted WM_TAKE_FOCUS~%")
+             (record-check "Globally active X11 client accepted WM_TAKE_FOCUS" t)
              (send "unmap")
              (until :unmap (lambda () (not (or owner popup)))))
         ;; The lazy XWayland process may have inherited a pipe descriptor.
@@ -360,16 +361,19 @@ int main(int argc, char **argv) {
          (progn (backend-start be) (check-gestures be) (when exe (check-xwayland be exe)))
       (destroy-c-hal-backend be))))
 
-(if (uiop:getenvp "GENERIX_F1_TEST_MOCK")
-    (run "build/libhal_mock.so")
-    (progn
-      (uiop:run-program '("bash" "-n" "scripts/build-container.sh"))
-      (uiop:run-program (list "env" "GENERIX_F1_TEST_MOCK=1" "sbcl" "--noinform" "--non-interactive"
-                              "--load" (namestring *load-truename*))
-                        :output *standard-output* :error-output *error-output*)
-      (uiop:with-temporary-file (:stream file :pathname exe)
-        (close file)
-        (compile-fixture exe)
-        (uiop:run-program (list (namestring exe)) :error-output *error-output*)
-        (format t "[PASS] capture cancellation, saturated queue shutdown, wlroots seat enter and release routing, ctrl:nocaps Ctrl+L and Return, and pinch signal payloads~%")
-        (run "build/libhal_wlroots.so" exe))))
+;; The mock HAL runs in a second image, which reports and exits by itself. An
+;; ASSERT that fails ends the run, and the summary counts it as one failure.
+(with-checks ((if (uiop:getenvp "GENERIX_F1_TEST_MOCK") "Wave F1, mock HAL" "Wave F1"))
+  (if (uiop:getenvp "GENERIX_F1_TEST_MOCK")
+      (run "build/libhal_mock.so")
+      (progn
+        (uiop:run-program '("bash" "-n" "scripts/build-container.sh"))
+        (uiop:run-program (list "env" "GENERIX_F1_TEST_MOCK=1" "sbcl" "--noinform" "--non-interactive"
+                                "--load" (namestring *load-truename*))
+                          :output *standard-output* :error-output *error-output*)
+        (uiop:with-temporary-file (:stream file :pathname exe)
+          (close file)
+          (compile-fixture exe)
+          (uiop:run-program (list (namestring exe)) :error-output *error-output*)
+          (record-check "capture cancellation, saturated queue shutdown, wlroots seat enter and release routing, ctrl:nocaps Ctrl+L and Return, and pinch signal payloads" t)
+          (run "build/libhal_wlroots.so" exe)))))

@@ -2,15 +2,14 @@
 (require :asdf)
 (asdf:load-asd (truename "generix.asd"))
 (asdf:load-system :generix)
+(load (merge-pathnames "test-helpers.lisp" *load-truename*))
 
 (defpackage #:generix.ui-tests
   (:use #:cl #:generix.ui #:generix.theme #:generix.canvas #:generix.windows
-        #:generix.protocol #:generix.tier1 #:generix.hal #:generix.session))
+        #:generix.protocol #:generix.tier1 #:generix.hal #:generix.session #:generix.test-helpers))
 (in-package #:generix.ui-tests)
 
-(defmacro check (description &body body)
-  `(progn (assert (progn ,@body) () "Failed: ~A" ,description)
-          (format t "~&  [PASS] ~A~%" ,description)))
+(defmacro check (description &body body) `(run-check ,description ,@body))
 
 (defun pixels (canvas)
   (loop for i below (* (canvas-width canvas) (canvas-height canvas))
@@ -467,32 +466,14 @@ ENDFONT" out)
     (damage-tests session win root field slider :readback t)
     (generix.notifications:dismiss-notification :all)
     (dotimes (i 5) (session-step session :timeout-ms 16) (sleep 0.02))
-  (multiple-value-bind (rgba w h)
-      (backend-capture-rgba (session-backend session) (engine-output-id (session-engine session)))
-    (assert (and rgba (= (* w h 4) (length rgba))))
-    (let ((path "build/ui-toolkit-demo.rgba"))
-      (unwind-protect
-           (progn
-             (with-open-file (out path :direction :output :if-exists :supersede :element-type '(unsigned-byte 8))
-               (write-sequence rgba out))
-             (uiop:run-program
-              (list "python3" "-c"
-                    "import pathlib,struct,sys,zlib
-w,h = map(int,sys.argv[1:3])
-raw = pathlib.Path(sys.argv[3]).read_bytes()
-def chunk(tag,data):
-    return struct.pack('>I',len(data))+tag+data+struct.pack('>I',zlib.crc32(tag+data))
-rows = b''.join(bytes(1)+raw[i:i+w*4] for i in range(0,len(raw),w*4))
-png = bytes.fromhex('89504e470d0a1a0a') + chunk(b'IHDR',struct.pack('>IIBBBBB',w,h,8,6,0,0,0)) + chunk(b'IDAT',zlib.compress(rows)) + chunk(b'IEND',b'')
-pathlib.Path(sys.argv[4]).write_bytes(png)"
-                    (princ-to-string w) (princ-to-string h) path "build/ui-toolkit-demo.png")))
-        (delete-file path))))
+    (capture-session-png session "build/ui-toolkit-demo.png")
     (cross-foreign-window session win root slider)))
 
-(let* ((capture (uiop:getenvp "GENERIX_UI_CAPTURE"))
-       (s (make-workspace-session :library (if capture "build/libhal_wlroots.so" "build/libhal_mock.so")
-                                  :headless-p t :nested-p nil :width 760 :height 540
-                                  :launch-listener-p nil :launch-inspector-p nil)))
-  (unwind-protect
-       (if capture (capture-demo s) (progn (clip-tests) (unicode-tests) (fallback-test) (session-tests s)))
-    (destroy-desktop-session s)))
+(with-checks ("UI toolkit")
+  (let* ((capture (uiop:getenvp "GENERIX_UI_CAPTURE"))
+         (s (make-workspace-session :library (if capture "build/libhal_wlroots.so" "build/libhal_mock.so")
+                                    :headless-p t :nested-p nil :width 760 :height 540
+                                    :launch-listener-p nil :launch-inspector-p nil)))
+    (unwind-protect
+         (if capture (capture-demo s) (progn (clip-tests) (unicode-tests) (fallback-test) (session-tests s)))
+      (destroy-desktop-session s))))

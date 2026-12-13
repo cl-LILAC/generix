@@ -9,20 +9,18 @@
 (require :asdf)
 (asdf:load-asd (truename "generix.asd"))
 (asdf:load-system :generix)
+(load (merge-pathnames "test-helpers.lisp" *load-truename*))
 
 (defpackage #:generix.side2-tests
   (:use #:cl #:generix.ui #:generix.windows #:generix.protocol #:generix.session
         #:generix.hal #:generix.tier1 #:generix.canvas #:generix.side2
-        #:generix.notifications)
+        #:generix.notifications #:generix.test-helpers)
   (:local-nicknames (#:mc #:generix.side2-ui) (#:fp #:generix.front-panel)
                     (#:apps #:generix.apps)))
 (in-package #:generix.side2-tests)
 
-(defvar *passed* 0)
 (defmacro check (description &body expressions)
-  `(progn (assert (progn ,@expressions) () "Failed: ~A" ,description)
-          (incf *passed*)
-          (format t "~&[PASS] ~A~%" ,description)))
+  `(run-check ,description ,@expressions))
 
 ;;; The default socket must never resolve to a live daemon from this process.
 (defvar *directory*
@@ -3479,27 +3477,7 @@ gets both the next time it refreshes, as one left open across reload-generix doe
 
 (defun save-capture (png)
   "Write what the headless output shows to PNG."
-  (multiple-value-bind (rgba w h)
-      (backend-capture-rgba (session-backend *session*) (engine-output-id (session-engine *session*)))
-    (assert (and rgba (= (* 4 w h) (length rgba))))
-    (let ((raw (format nil "~A.rgba" png)))
-      (unwind-protect
-           (progn
-             (with-open-file (out raw :direction :output :if-exists :supersede
-                                      :element-type '(unsigned-byte 8))
-               (write-sequence rgba out))
-             (uiop:run-program
-              (list "python3" "-c"
-                    "import pathlib, struct, sys, zlib
-w, h = map(int, sys.argv[1:3])
-raw = pathlib.Path(sys.argv[3]).read_bytes()
-def chunk(tag, data):
-    return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data))
-rows = b''.join(bytes(1) + raw[i:i+w*4] for i in range(0, len(raw), w*4))
-png = bytes.fromhex('89504e470d0a1a0a') + chunk(b'IHDR', struct.pack('>IIBBBBB', w,h,8,6,0,0,0)) + chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b'')
-pathlib.Path(sys.argv[4]).write_bytes(png)"
-                    (princ-to-string w) (princ-to-string h) raw png)))
-        (delete-file raw)))))
+  (capture-session-png *session* png))
 
 (defun capture-demo ()
   (setf *mock* (mock-start (socket-path "side2d") (getf (side2-protocol-info) :revision) 9001)
@@ -3667,60 +3645,60 @@ hunks, one that a second Generix image accepts and one it refuses."
   (dolist (file (directory (format nil "~A/*.*" *directory*))) (ignore-errors (delete-file file)))
   (ignore-errors (sb-posix:rmdir *directory*)))
 
-(cond
-  ((not (and (probe-file "build/libgenerix_side2.so") (probe-file "build/libgenerix_side2_mock.so")))
-   ;; Hosts without a side2 checkout build no shim. Generix must still run.
-   (unwind-protect
-        (let ((endpoint (side2-connect :socket-path (socket-path "absent"))))
-          (check "Without the shim, connecting reports :unavailable and polling stays inert"
-            (and (eq :unavailable (endpoint-state endpoint))
-                 (plusp (length (endpoint-message endpoint)))
-                 (null (side2-poll))))
-          (side2-disconnect endpoint))
-     (cleanup))
-   (format t "~&[SKIP] side2 shim not built on this host; mock-daemon tests skipped~%"))
-  (t
-   (unwind-protect
-        (let ((capture (uiop:getenvp "GENERIX_SIDE2_CAPTURE")))
-          (unless capture (absence-tests))
-          (sb-alien:load-shared-object (namestring (truename "build/libgenerix_side2_mock.so"))
-                                       :dont-save t)
-          (unless capture
-            (mock-socket-ownership-test) (lazy-wake-tests) (wire-tests) (workspace-wire-tests) (layout-function-tests) (key-table-tests))
-          (let* ((*real-output* capture)
-                 (*session* (make-workspace-session
-                             :library (if capture "build/libhal_wlroots.so" "build/libhal_mock.so")
-                             :headless-p t :nested-p nil :width 1280 :height 800
-                             :launch-listener-p nil :launch-inspector-p nil)))
-            (unwind-protect
-                 (progn
-                   (pump 4)
-                   (if capture
-                       (capture-demo)
-                       (progn
-                         (connect-tests) (front-panel-tests) (mission-control-tests)
-                         (agent-update-tests) (prompt-tests) (presentation-tests)
-                         (noise-tests)
-                         (idle-allocation-test "Quiet connected side2d with Mission Control open")
-                         (overflow-tests) (reconnect-tests) (version-tests)
-                         (reviewer-open-tests) (utf8-tests) (annotation-tests)
-                         (resolve-tests) (paste-tests) (sandbox-tests)
-                         (accept-reload-tests) (open-buffer-tests)
-                         (idle-allocation-test
-                          "Reviewer open on a hunk with diagnostics and a sandbox verdict")
-                         (reload-tests)
-                         (idle-allocation-test
-                          "After reload-generix, still connected, Reviewer still open")
-                         (terminal-attach-tests) (terminal-paint-tests)
-                         (terminal-wake-tests) (terminal-input-tests)
-                         (terminal-claim-tests) (terminal-scrollback-tests)
-                         (wide-terminal-scrollback-tests)
-                         (terminal-session-tests)
-                         (idle-allocation-test
-                          "Terminal tab attached to a live session, focused")
-                         (terminal-stream-test)
-                         (phase4-tests)
-                         (close-tests))))
-              (destroy-desktop-session *session*))))
-     (cleanup))))
-(format t "~&Side2 client: ~D passed, 0 failed~%" *passed*)
+(with-checks ("Side2 client")
+  (cond
+    ((not (and (probe-file "build/libgenerix_side2.so") (probe-file "build/libgenerix_side2_mock.so")))
+     ;; Hosts without a side2 checkout build no shim. Generix must still run.
+     (unwind-protect
+          (let ((endpoint (side2-connect :socket-path (socket-path "absent"))))
+            (check "Without the shim, connecting reports :unavailable and polling stays inert"
+              (and (eq :unavailable (endpoint-state endpoint))
+                   (plusp (length (endpoint-message endpoint)))
+                   (null (side2-poll))))
+            (side2-disconnect endpoint))
+       (cleanup))
+     (format t "~&[SKIP] side2 shim not built on this host; mock-daemon tests skipped~%"))
+    (t
+     (unwind-protect
+          (let ((capture (uiop:getenvp "GENERIX_SIDE2_CAPTURE")))
+            (unless capture (absence-tests))
+            (sb-alien:load-shared-object (namestring (truename "build/libgenerix_side2_mock.so"))
+                                         :dont-save t)
+            (unless capture
+              (mock-socket-ownership-test) (lazy-wake-tests) (wire-tests) (workspace-wire-tests) (layout-function-tests) (key-table-tests))
+            (let* ((*real-output* capture)
+                   (*session* (make-workspace-session
+                               :library (if capture "build/libhal_wlroots.so" "build/libhal_mock.so")
+                               :headless-p t :nested-p nil :width 1280 :height 800
+                               :launch-listener-p nil :launch-inspector-p nil)))
+              (unwind-protect
+                   (progn
+                     (pump 4)
+                     (if capture
+                         (capture-demo)
+                         (progn
+                           (connect-tests) (front-panel-tests) (mission-control-tests)
+                           (agent-update-tests) (prompt-tests) (presentation-tests)
+                           (noise-tests)
+                           (idle-allocation-test "Quiet connected side2d with Mission Control open")
+                           (overflow-tests) (reconnect-tests) (version-tests)
+                           (reviewer-open-tests) (utf8-tests) (annotation-tests)
+                           (resolve-tests) (paste-tests) (sandbox-tests)
+                           (accept-reload-tests) (open-buffer-tests)
+                           (idle-allocation-test
+                            "Reviewer open on a hunk with diagnostics and a sandbox verdict")
+                           (reload-tests)
+                           (idle-allocation-test
+                            "After reload-generix, still connected, Reviewer still open")
+                           (terminal-attach-tests) (terminal-paint-tests)
+                           (terminal-wake-tests) (terminal-input-tests)
+                           (terminal-claim-tests) (terminal-scrollback-tests)
+                           (wide-terminal-scrollback-tests)
+                           (terminal-session-tests)
+                           (idle-allocation-test
+                            "Terminal tab attached to a live session, focused")
+                           (terminal-stream-test)
+                           (phase4-tests)
+                           (close-tests))))
+                (destroy-desktop-session *session*))))
+       (cleanup)))))
