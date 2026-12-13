@@ -100,6 +100,15 @@
     :serial t
     :components ((:file "nyxt-bridge")))))
 
+(asdf:defsystem "generix/displays"
+  :description "EDID-fingerprinted display profiles, KEEP/REVERT timer, and Display Arranger"
+  :version "0.1.0"
+  :depends-on ("generix/core" "generix/ai-quota")
+  :components
+  ((:module "apps/displays"
+    :serial t
+    :components ((:file "displays")))))
+
 (asdf:defsystem "generix"
   :description "Symbolics-inspired dynamic Common Lisp desktop environment"
   :version "0.1.0"
@@ -108,4 +117,5 @@
                "generix/process-inspector"
                "generix/ai-quota"
                "generix/switchyard"
-               "generix/nyxt-bridge"))
+               "generix/nyxt-bridge"
+               "generix/displays"))

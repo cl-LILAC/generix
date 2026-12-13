@@ -114,12 +114,12 @@
 (defun tab-width (n) (max 1 (floor (ui-w n) (max 1 (length (ui-children n))))))
 
 (defun paint-control (c theme x y w h text active &key down disabled)
-  (let ((r (if active (theme-active-ramp theme) (theme-chrome-ramp theme))))
+  (let ((r (if (and active (not disabled)) (theme-active-ramp theme) (theme-chrome-ramp theme))))
     (with-canvas-clip (c x y w h)
       (canvas-fill-bevel-rect c x y w h (bevel-ramp-base r) (bevel-ramp-hi r)
                               (bevel-ramp-lo r) :sunken-p down)
       (canvas-draw-text c text (+ x 6) (+ y (max 1 (floor (- h 15) 2)))
-                        (if disabled (theme-muted-fg theme) (bevel-ramp-fg r)) :font :ui))))
+                        (if disabled (bevel-ramp-lo r) (bevel-ramp-fg r)) :font :ui))))
 (defmethod ui-render ((n ui-tab-view) c theme root)
   (call-next-method)
   (loop with width = (tab-width n) for child in (ui-children n) for i from 0 do
