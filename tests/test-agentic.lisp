@@ -3,10 +3,10 @@
 ;;;;
 ;;;;   HOME=/tmp/generix-test-agentic sbcl --noinform --non-interactive --load tests/test-agentic.lisp
 ;;;;
-;;;; The script moves HOME and the XDG directories to /tmp/generix-test-agentic
-;;;; before ASDF loads, so it never reads or writes the real home.
+;;;; Use a supplied /tmp/generix-test-* home or a private test default.
 (require :sb-posix)
-(let ((home "/tmp/generix-test-agentic"))
+(let* ((caller (or (sb-posix:getenv "HOME") ""))
+       (home (if (eql 0 (search "/tmp/generix-test-" caller)) caller "/tmp/generix-test-agentic")))
   (ensure-directories-exist (concatenate 'string home "/"))
   (sb-posix:setenv "HOME" home 1)
   (loop for (name . suffix) in '(("XDG_CONFIG_HOME" . "/.config") ("XDG_CACHE_HOME" . "/.cache")
@@ -147,6 +147,18 @@
     (check "A file that looks like a credential store keeps its contents out of the packet"
            (let ((text (markdown secret :full)))
              (and (has text "withheld") (not (has text "hunter2")))))
+    (let ((alias (merge-pathnames "guide.txt" dir))
+          (parent (merge-pathnames "public" dir)))
+      (sb-posix:symlink secret alias)
+      (check "An innocuous symlink to .env is always metadata-only"
+             (let ((packet (serialize-for-agent alias :detail-level :full)))
+               (and (null (packet-body packet)) (has (packet-markdown packet) "symbolic link")
+                    (not (has (packet-markdown packet) "hunter2")))))
+      (write-text (merge-pathnames ".ssh/notes.txt" dir) "private-key-material")
+      (sb-posix:symlink ".ssh" parent)
+      (check "A symlinked parent cannot hide a protected directory"
+             (let ((text (markdown (merge-pathnames "public/notes.txt" dir) :full)))
+               (and (has text "withheld") (not (has text "private-key-material"))))))
     (check "A binary file is not shown"
            (let ((packet (serialize-for-agent binary)))
              (and (null (packet-body packet)) (has (packet-markdown packet) "binary, not shown"))))
@@ -183,6 +195,11 @@
   (check "A Process Inspector row is described as the same process"
          (let ((packet (serialize-for-agent (generix.process-inspector:read-process (sb-posix:getpid)))))
            (and (eq :process (packet-kind packet)) (has (packet-title packet) "sbcl"))))
+  (check "Process Inspector rejects stale start ticks even when the PID exists"
+         (let ((row (generix.process-inspector:read-process (sb-posix:getpid))))
+           (incf (slot-value row 'generix.process-inspector::start))
+           (let ((text (markdown row)))
+             (and (has text "changed identity") (not (has text "Command line"))))))
   (check "A command line hides the values of secret-looking arguments"
          (equal '("curl" "--token" "[redacted]" "api_key=[redacted]" "https://example.org")
                 (ag::redact-arguments '("curl" "--token" "hunter2" "api_key=hunter2" "https://example.org"))))
@@ -505,6 +522,18 @@
                (and (eq :resolved (attention-item-status item))
                     (eq :answered-elsewhere (attention-item-resolution item))
                     (zerop (pending-attention-count)) (eq :working (agent-target-state target)))))
+      (dolist (kind '(:ack :error :disconnected))
+        (let ((callback nil))
+          (setf (agent-target-transport-fn target)
+                (ag::make-side2-transport agent (lambda (a text reply)
+                                                  (declare (ignore a text))
+                                                  (setf callback reply) t)))
+          (let ((record (present-to-agent 'car :target target :notify nil)))
+            (check "Side2 enqueue alone does not claim delivery" (eq :pending (dispatch-status record)))
+            (funcall callback (list :kind kind :message "paste refused"))
+            (ag::drain-mailbox)
+            (check "Only the Side2 acknowledgement confirms a paste"
+                   (eq (if (eq kind :ack) :delivered :failed) (dispatch-status record))))))
       (setf (side2:side2-agent-state agent) :exited)
       (sync-side2-agents (list agent) nil)
       (check "An exited Side2 session loses its target" (null (find-agent-target "side2:7:3"))))))
@@ -823,10 +852,10 @@ Path(sys.argv[4]).write_bytes(bytes.fromhex('89504e470d0a1a0a')+chunk(b'IHDR',st
             (check "The badge can be removed like any other bar widget" (null (badge-mount fp)))))))))
 
 (ensure-directories-exist "build/")
-(let ((dir (uiop:ensure-directory-pathname (sb-posix:mkdtemp "/tmp/generix-test-agentic/work-XXXXXX"))))
+(let ((dir (uiop:ensure-directory-pathname (sb-posix:mkdtemp (namestring (merge-pathnames "work-XXXXXX" (user-homedir-pathname)))))))
   (unwind-protect
        (progn
-         (check "The suite runs in its own home" (equal "/tmp/generix-test-agentic/" (namestring (user-homedir-pathname))))
+         (check "The suite runs in its own home" (uiop:string-prefix-p "/tmp/generix-test-" (namestring (user-homedir-pathname))))
          (serialization-tests dir)
          (dispatch-tests dir)
          (attention-tests)

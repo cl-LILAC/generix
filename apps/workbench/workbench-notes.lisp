@@ -1,15 +1,17 @@
 ;;;; Workbench notebook. Local Markdown pages are files under *NOTES-DIR*.
-;;;; Switchyard notes are cached in memory and edited locally. One background
+;;;; Switchyard edits are journaled locally until acknowledged. One background
 ;;;; worker lists, reads and publishes them, so no click or keystroke waits for
 ;;;; the Switchyard CLI. Providers only exchange data with the UI thread.
 (in-package #:generix.workbench)
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (export '(*notes-dir* *switchyard-notes-provider* *notes-idle-sync-ms* *notes-max-sync-ms*
+  (export '(*notes-dir* *notes-outbox-dir* *switchyard-notes-provider* *notes-idle-sync-ms* *notes-max-sync-ms*
             *notes-clock-fn* make-page page page-kind page-id
             page-title page-revision page-description)))
 
 (defvar *notes-dir* (merge-pathnames "Documents/SilverBulletAiMemory/" (user-homedir-pathname)))
+(defvar *notes-outbox-dir* (merge-pathnames ".local/state/generix/notes-outbox/" (user-homedir-pathname))
+  "Private journal of remote edits. Only the UI thread writes or removes entries.")
 (defvar *notes-idle-sync-ms* 10000
   "An edited Switchyard note is sent after this many milliseconds without another edit.")
 (defvar *notes-max-sync-ms* 600000
@@ -51,7 +53,7 @@
     (:publish
      (let* ((args (if id (append (list "notes" "set" id "-")
                                  (when revision (list "--expected-revision" revision)))
-                      (list "notes" "new" "--title" title "--content" "-")))
+                      (list "notes" "new" (concatenate 'string "--title=" title) "--content" "-")))
             (reply (sy-json args content)))
        (sy-page (or (gethash "note" reply) reply) :switchyard)))))
 
@@ -97,6 +99,7 @@
    (content :initarg :content :initform nil :accessor entry-content)
    (revision :initarg :revision :initform nil :accessor entry-revision)
    (buffer :initform nil :accessor entry-buffer)
+   (journal :initarg :journal :initform nil :accessor entry-journal)
    (seen :initform 0 :accessor entry-seen)
    (synced :initform 0 :accessor entry-synced)
    (first-dirty-ms :initform nil :accessor entry-first-dirty-ms)
@@ -114,7 +117,6 @@
   ((operation :initarg :operation :reader note-job-operation)
    (args :initarg :args :initform nil :reader note-job-args)
    (entry :initarg :entry :initform nil :reader note-job-entry)
-   (force :initarg :force :initform nil :reader note-job-force-p)
    (urgent :initarg :urgent :initform nil :reader note-job-urgent-p)
    ;; Tests bind these per thread; a job carries the values of its request.
    (provider :initform *switchyard-notes-provider* :reader note-job-provider)
@@ -142,8 +144,11 @@
         (ecase operation
           (:list (unless (and (listp value) (every #'page-p value))
                    (error "Expected a list of Switchyard pages")))
-          (:read (check-type value string))
-          (:publish (check-type value page)))
+          (:read (check-type value string)
+                 (check-type revision (and string (not (string 0)))))
+          (:publish (check-type value page)
+                    (check-type (page-id value) (and string (not (string 0))))
+                    (check-type (page-revision value) (and string (not (string 0))))))
         (list :ok value revision))
     (error (e) (list :error (princ-to-string e)))))
 
@@ -151,21 +156,23 @@
 ;;; inbox. The UI thread reads the inbox from SYNC-NOTES. The worker exits when
 ;;; the queue is empty, so an idle notebook has no thread.
 (defun run-note-job (job)
-  (let ((entry (note-job-entry job)) (provider (note-job-provider job)))
-    (if (and entry (eq :publish (note-job-operation job)))
-        ;; Read the ID and revision now: an earlier job in this queue may have
-        ;; created the note or advanced it.
-        (let* ((page (entry-page entry))
-               (reply (request-note-data
-                       provider :publish
-                       (list* :id (page-id page)
-                              :revision (unless (note-job-force-p job) (entry-revision entry))
-                              (note-job-args job)))))
-          (when (eq :ok (first reply))
-            (setf (page-id page) (page-id (second reply))
-                  (entry-revision entry) (page-revision (second reply))))
-          reply)
-        (request-note-data provider (note-job-operation job) (note-job-args job)))))
+  ;; The UI captured the ID, base revision and text together. Even after
+  ;; shutdown a worker only touches the immutable request and its reply.
+  (let* ((provider (note-job-provider job)) (op (note-job-operation job))
+         (args (note-job-args job)) (id (getf args :id))
+         (reply (request-note-data provider op args)))
+    (when (and (eq op :publish) id (eq (first reply) :error))
+      (destructuring-bind (status text &optional revision)
+          (request-note-data provider :read (list :id id))
+        (when (eq status :ok)
+          (cond ((equal text (getf args :content))
+                 ;; The write may have committed before the CLI lost its reply.
+                 (return-from run-note-job
+                   (list :ok (make-page :kind :switchyard :id id :title (getf args :title)
+                                        :revision revision))))
+                ((not (equal revision (getf args :revision)))
+                 (return-from run-note-job (list :conflict (second reply))))))))
+    reply))
 
 (defun note-worker-loop (state)
   (flet ((post (job kind data)
@@ -188,9 +195,9 @@
       (setf (note-worker state)
             (sb-thread:make-thread #'note-worker-loop :arguments (list state) :name "Workbench notes")))))
 
-(defun enqueue-note-job (app operation args &key entry force urgent)
+(defun enqueue-note-job (app operation args &key entry urgent)
   (let ((state (notes-model app))
-        (job (make-instance 'note-job :operation operation :args args :entry entry :force force :urgent urgent)))
+        (job (make-instance 'note-job :operation operation :args args :entry entry :urgent urgent)))
     (sb-thread:with-mutex ((note-lock state))
       (if urgent
           (push job (note-queue state))
@@ -314,6 +321,53 @@
           when (uiop:string-prefix-p "# " line) return (string-trim " " (subseq line 2))
           finally (return fallback))))
 
+(defun sync-note-directory (path)
+  ;; Persist the rename/unlink as well as the bytes of the file itself.
+  (let ((fd (sb-posix:open (uiop:pathname-directory-pathname path) sb-posix:o-rdonly)))
+    (unwind-protect (sb-posix:fsync fd) (sb-posix:close fd))))
+
+(defun write-note-atomically (path content &key mode before-rename)
+  (ensure-directories-exist path)
+  (multiple-value-bind (fd tmp) (sb-posix:mkstemp (concatenate 'string (sb-ext:native-namestring path) ".XXXXXX"))
+    (unwind-protect
+         (with-open-stream (out (sb-sys:make-fd-stream fd :output t :external-format :utf-8 :auto-close t))
+           (write-string content out)
+           (finish-output out)
+           (when mode (sb-posix:fchmod fd mode))
+           (sb-posix:fsync fd)
+           (when before-rename (funcall before-rename))
+           (sb-posix:rename tmp path)
+           (sync-note-directory path))
+      (ignore-errors (sb-posix:unlink tmp))))
+  path)
+
+(defun journal-entry (app entry)
+  ;; The four single-line fields are followed by the exact Markdown, including
+  ;; any final newlines. Neither the filename nor the reader trusts remote IDs.
+  (handler-case
+      (let* ((page (entry-page entry)) (text (ed:buffer-text (entry-buffer entry)))
+             (id (page-id page)) (revision (entry-revision entry))
+             (title (if id (page-title page) (note-heading text (page-title page))))
+             (state (cond ((entry-conflict-p entry) "conflict")
+                          ((and (null id) (entry-sending entry)) "creating")
+                          (t "pending")))
+             (path (or (entry-journal entry)
+                       (merge-pathnames (format nil "~36R-~36R.note" (sb-posix:getpid) (random (ash 1 96)))
+                                        (uiop:ensure-directory-pathname *notes-outbox-dir*)))))
+        (dolist (field (list id revision title))
+          (when (and field (find #\Newline field)) (error "Invalid multiline note metadata")))
+        (setf (entry-journal entry) path)
+        (write-note-atomically path (format nil "~A~%~A~%~A~%~A~%~A"
+                                            state (or id "") (or revision "") title text)))
+    (error (e) (note-problem app (format nil "Cannot journal note locally. ~A" e)) nil)))
+
+(defun retire-journal (app entry)
+  (when (entry-journal entry)
+    (handler-case (progn (delete-file (entry-journal entry))
+                         (sync-note-directory (entry-journal entry))
+                         (setf (entry-journal entry) nil))
+      (error (e) (note-problem app (format nil "Cannot remove synced journal. ~A" e))))))
+
 (defun note-edited (app entry)
   (let ((now (funcall *notes-clock-fn*)))
     (setf (entry-seen entry) (ed:buffer-revision (entry-buffer entry))
@@ -321,15 +375,24 @@
     (cond ((entry-sending entry)
            (unless (entry-pending-first-ms entry) (setf (entry-pending-first-ms entry) now)))
           ((null (entry-first-dirty-ms entry)) (setf (entry-first-dirty-ms entry) now)))
+    (journal-entry app entry)
     (update-note-status app now)))
+
+(defmethod record-note-edit ((app workbench-app) buffer)
+  (let ((entry (find buffer (open-entries (notes-model app)) :key #'entry-buffer)))
+    (when (and entry (/= (entry-seen entry) (ed:buffer-revision buffer)))
+      (note-edited app entry))))
 
 (defun publish-entry (app entry &key force)
   (let* ((buffer (entry-buffer entry)) (text (ed:buffer-text buffer)))
     (setf (entry-sending entry) (ed:buffer-revision buffer) (entry-sent-text entry) text
           (entry-pending-first-ms entry) nil (entry-retry-ms entry) nil)
+    (unless (page-id (entry-page entry)) (journal-entry app entry))
     (enqueue-note-job app :publish
-                      (list :title (note-heading text (page-title (entry-page entry))) :content text)
-                      :entry entry :force force :urgent t)))
+                      (list :id (page-id (entry-page entry))
+                            :revision (unless force (entry-revision entry))
+                            :title (note-heading text (page-title (entry-page entry))) :content text)
+                      :entry entry :urgent t)))
 
 (defun sync-entry-now (app entry)
   "Send ENTRY at once if it has unsent edits. A conflict is settled in favour of this copy."
@@ -410,10 +473,7 @@
                         (or (existing-note-buffer app page)
                             (let ((path (page-path page)))
                               (unless (note-path-under-root-p path) (error "Page moved outside this notebook"))
-                              (let ((file (truename path)))
-                                (or (find file (documents app) :key #'ed:buffer-pathname :test #'equal)
-                                    (ed:make-editor-buffer :name (file-namestring file) :pathname file
-                                                           :text (uiop:read-file-string file))))))
+                              (read-document app (truename path))))
                         page)
            (error (e) (note-problem app (princ-to-string e)))))
         (:artifact (inspect-value app page))
@@ -484,9 +544,11 @@
 
 (defun accept-note-content (app entry text revision)
   (let ((buffer (entry-buffer entry)))
+    (when (or (entry-dirty-p entry) (entry-sending entry))
+      (setf (entry-wanted-p entry) nil)
+      (return-from accept-note-content nil))
     (setf (entry-content entry) text (entry-revision entry) revision)
-    (cond ((and buffer (not (entry-dirty-p entry)) (not (entry-sending entry))
-                (string/= text (ed:buffer-text buffer)))
+    (cond ((and buffer (string/= text (ed:buffer-text buffer)))
            ;; Switchyard has a newer copy of a note that is open and unedited.
            (ed:buffer-replace-text buffer text)
            (setf (ed:buffer-modified-p buffer) nil
@@ -498,14 +560,17 @@
     (setf (entry-wanted-p entry) nil)))
 
 (defun conflict-message-p (text)
-  (some (lambda (word) (search word text :test #'char-equal)) '("conflict" "revision" "stale")))
+  (some (lambda (word) (search word text :test #'char-equal)) '("modified elsewhere" "conflict" "revision" "stale")))
 
-(defun finish-publish (app state entry ok value)
+(defun finish-publish (app state entry outcome value)
   (let ((sent (shiftf (entry-sending entry) nil)) (text (shiftf (entry-sent-text entry) nil))
         (first-pending (shiftf (entry-pending-first-ms entry) nil))
         (buffer (entry-buffer entry)) (page (entry-page entry)) (now (funcall *notes-clock-fn*)))
-    (cond (ok
-           (setf (entry-synced entry) sent (entry-content entry) text
+    (cond ((eq outcome :ok)
+           (setf (page-id page) (page-id value)
+                 (page-revision page) (page-revision value)
+                 (entry-revision entry) (page-revision value)
+                 (entry-synced entry) sent (entry-content entry) text
                  (entry-failures entry) 0 (entry-retry-ms entry) nil (entry-conflict-p entry) nil
                  (notes-offline-p state) nil
                  (page-title page) (page-title value) (ed:buffer-name buffer) (page-title value))
@@ -515,11 +580,13 @@
                ;; Typing went on during the request. Those edits start a new wait.
                (setf (entry-first-dirty-ms entry) (or first-pending now)
                      (entry-last-edit-ms entry) (or (entry-last-edit-ms entry) now)))
+           (if (entry-dirty-p entry) (journal-entry app entry) (retire-journal app entry))
            (register-buffer app buffer)
            (update-note-rows app)
            (when (eq buffer (code-buffer (widget app :note-view))) (note-shown app buffer)))
           (t
-           (let ((conflict (and (conflict-message-p value) t)))
+           (let ((conflict (or (eq outcome :conflict) (entry-conflict-p entry)
+                               (and (conflict-message-p value) t))))
              (incf (entry-failures entry))
              (setf (entry-conflict-p entry) conflict
                    (entry-retry-ms entry)
@@ -527,6 +594,7 @@
                      (+ now (min *notes-max-sync-ms*
                                  (* *notes-idle-sync-ms* (ash 1 (min 10 (1- (entry-failures entry))))))))
                    (notes-offline-p state) (not conflict))
+             (journal-entry app entry)
              (note-problem app value))))))
 
 (defun finish-note-job (app state job reply)
@@ -555,7 +623,7 @@
                 (setf (entry-wanted-p entry) nil (notes-offline-p state) t)
                 (note-problem app value))))
         (:publish
-         (cond (entry (finish-publish app state entry ok value))
+         (cond (entry (finish-publish app state entry outcome value))
                (ok
                 ;; A copy of a local page. Cache what was sent; nothing is open yet.
                 (push (make-instance 'note-entry :page value :revision (page-revision value)
@@ -598,42 +666,59 @@
       (when (ui-visible-p (widget app id)) (setf (ui-visible-p (widget app id)) nil)))
     (unless (ui-visible-p (widget app :note-hint)) (setf (ui-visible-p (widget app :note-hint)) t))))
 
+(defun drain-closing-publishes (app state)
+  ;; No more read-ahead or list reconciliation while shutting down.
+  (dolist (item (sb-thread:with-mutex ((note-lock state)) (shiftf (note-inbox state) nil)))
+    (destructuring-bind (job kind reply) item
+      (when (and (eq kind :reply) (eq :publish (note-job-operation job)))
+        (finish-note-job app state job reply)))))
+
 (defmethod close-notes ((app workbench-app))
   (let ((state (notes-model app)))
     (when state
-      ;; The worker owns no widgets, and its replies now go unread. It sends
-      ;; every unsent note once more, behind any publish already under way.
-      (let ((flush (loop for entry in (open-entries state)
-                         for buffer = (entry-buffer entry)
-                         when (and (entry-dirty-p entry) (not (entry-conflict-p entry))
-                                   (not (eql (entry-sending entry) (ed:buffer-revision buffer))))
-                           collect (let ((text (ed:buffer-text buffer)))
-                                     (make-instance 'note-job :operation :publish :entry entry
-                                       :args (list :title (note-heading text (page-title (entry-page entry)))
-                                                   :content text))))))
-        (sb-thread:with-mutex ((note-lock state)) (setf (note-queue state) flush))
-        (ignore-errors (start-note-worker state)))
+      (sb-thread:with-mutex ((note-lock state))
+        (setf (note-queue state)
+              (remove-if-not (lambda (job) (eq :publish (note-job-operation job))) (note-queue state))))
+      (let ((deadline (+ (get-internal-real-time) (* 2 internal-time-units-per-second))))
+        ;; A second pass may send edits made during an earlier publish, but
+        ;; only after its acknowledgement supplied the new ID and revision.
+        (dotimes (pass 2)
+          (dolist (entry (open-entries state))
+            (when (entry-dirty-p entry)
+              (record-note-edit app (entry-buffer entry))
+              (when (zerop pass) (journal-entry app entry))
+              (unless (or (entry-sending entry) (entry-conflict-p entry)
+                          (and (plusp pass) (entry-retry-ms entry)))
+                (publish-entry app entry))))
+          (let ((worker (sb-thread:with-mutex ((note-lock state)) (note-worker state)))
+                (left (- deadline (get-internal-real-time))))
+            (when (and worker (plusp left))
+              (sb-thread:join-thread worker :timeout (/ left internal-time-units-per-second) :default nil)))
+          (drain-closing-publishes app state)
+          (when (>= (get-internal-real-time) deadline) (return))))
       (reset-notes-page app)
       (setf (notes-model app) nil))))
 
-(defun atomic-note-save (path content)
+(defun atomic-note-save (path content base &key force)
   (unless (note-path-under-root-p path) (error "Page moved outside this notebook"))
-  (let ((template (concatenate 'string (namestring path) ".XXXXXX")))
-    (multiple-value-bind (fd tmp) (sb-posix:mkstemp template)
-      (unwind-protect
-           (with-open-stream (out (sb-sys:make-fd-stream fd :output t :external-format :utf-8 :auto-close t))
-             (write-string content out) (finish-output out)
-             (sb-posix:fchmod fd (logand #o777 (sb-posix:stat-mode (sb-posix:stat path))))
-             (sb-posix:fsync fd)
-             (uiop:rename-file-overwriting-target tmp path))
-        (when (probe-file tmp) (delete-file tmp)))))
-  path)
-(defmethod save-document :around ((app workbench-app) (buffer ed:editor-buffer))
+  (write-note-atomically
+   path content :mode (logand #o777 (sb-posix:stat-mode (sb-posix:stat path)))
+   :before-rename
+   (lambda ()
+     (unless (and (note-path-under-root-p path)
+                  (or force (equal base (file-version (sb-posix:stat path)
+                                                      (uiop:read-file-string path :external-format :utf-8)))))
+       (error "Page changed on disk. Review it first. Ctrl+Shift+S forces replacement.")))))
+
+(defmethod save-document :around ((app workbench-app) (buffer ed:editor-buffer) &key force)
   (let* ((state (notes-model app)) (page (and state (gethash buffer (note-buffers state)))))
     (cond ((null page) (call-next-method))
           ((eq :local (page-kind page))
-           (atomic-note-save (page-path page) (ed:buffer-text buffer))
-           (setf (ed:buffer-modified-p buffer) nil) (page-path page))
+           (let ((path (page-path page)) (text (ed:buffer-text buffer)))
+             (atomic-note-save path text (gethash buffer (file-versions app)) :force force)
+             (setf (gethash buffer (file-versions app)) (file-version (sb-posix:stat path) text)
+                   (ed:buffer-modified-p buffer) nil)
+             path))
           (t
            ;; Ctrl+S on a Switchyard note sends it now instead of waiting for the timer.
            (let ((entry (find buffer (open-entries state) :key #'entry-buffer)))
@@ -676,6 +761,40 @@
                          view))))
     (control app 'proportional-split :notes :fraction 3/10 :children (list pages editor))))
 
+(defun replay-note (app path)
+  (with-open-file (in path :external-format :utf-8)
+    (let* ((status (read-line in)) (id (read-line in)) (revision (read-line in))
+           (title (read-line in)) (text (uiop:slurp-stream-string in))
+           (state (notes-model app)) (now (funcall *notes-clock-fn*)))
+      (unless (and (member status '("pending" "conflict" "creating") :test #'equal)
+                   (eq (zerop (length id)) (zerop (length revision))))
+        (error "Invalid journal header in ~A" path))
+      (let* ((base (unless (zerop (length revision)) revision))
+             (page (make-page :kind :switchyard :title title :revision base :id (and base id)))
+             (buffer (ed:make-editor-buffer :name title :text text))
+             (entry (make-instance 'note-entry :page page :revision base :journal path)))
+        ;; An interrupted create has no server ID. Require explicit sync to
+        ;; avoid automatically creating a second copy on an uncertain result.
+        (setf (entry-buffer entry) buffer (ed:buffer-modified-p buffer) t
+              (entry-seen entry) (ed:buffer-revision buffer) (entry-synced entry) -1
+              (entry-conflict-p entry) (not (equal status "pending"))
+              (entry-first-dirty-ms entry) now (entry-last-edit-ms entry) now
+              (entry-retry-ms entry) (when (equal status "pending") now)
+              (gethash buffer (note-buffers state)) page)
+        (push entry (note-entries state))
+        (push entry (open-entries state))))))
+
+(defun replay-outbox (app)
+  (let ((dir (uiop:ensure-directory-pathname *notes-outbox-dir*)))
+    (handler-case
+        (dolist (path (directory (merge-pathnames "*.note" dir) :resolve-symlinks nil))
+          (handler-case
+              (when (sb-posix:s-isreg (sb-posix:stat-mode (sb-posix:lstat path)))
+                (replay-note app path))
+            (error (e) (note-problem app (format nil "Cannot restore ~A. ~A" path e)))))
+      (error (e) (note-problem app (princ-to-string e))))
+    (when (open-entries (notes-model app)) (update-note-rows app))))
+
 (defmethod open-notes ((app workbench-app))
   (unless (notes-model app)
     ;; The full desktop already loads this JSON reader; a core-only session
@@ -684,6 +803,7 @@
                (not (find-package :generix.ai-quota)))
       (asdf:load-system "generix/ai-quota"))
     (setf (notes-model app) (make-instance 'notes-state))
+    (replay-outbox app)
     (refresh-notes app))
   (ui-focus (ui-app-root app)
             (if (ui-visible-p (widget app :note-view)) (widget app :note-view) (widget app :note-filter))))

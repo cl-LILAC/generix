@@ -649,6 +649,26 @@ character names do not count."
               '(".pem" ".key" ".p12" ".pfx" ".kdbx" ".gpg" ".keystore"))
         (search "/.ssh/" native) (search "/.gnupg/" native))))
 
+(defun read-context-file (native expected limit)
+  "Read only the regular file we inspected. Fail closed on a path change."
+  (let ((fd (sb-posix:open native (logior sb-posix:o-rdonly sb-posix:o-nofollow sb-posix:o-nonblock))))
+    (unwind-protect
+         (let* ((stat (sb-posix:fstat fd))
+                ;; Check the kernel's resolved path for this very descriptor,
+                ;; including any symlinked parent (e.g. an alias for ~/.ssh).
+                (actual (sb-posix:readlink (format nil "/proc/self/fd/~D" fd))))
+           (unless (and (sb-posix:s-isreg (sb-posix:stat-mode stat))
+                        (= (sb-posix:stat-dev expected) (sb-posix:stat-dev stat))
+                        (= (sb-posix:stat-ino expected) (sb-posix:stat-ino stat))
+                        (not (sensitive-file-p actual)))
+             (return-from read-context-file (values nil nil 0 t)))
+           (let* ((bytes (make-array limit :element-type '(unsigned-byte 8)))
+                  (n (sb-sys:with-pinned-objects (bytes)
+                       (sb-posix:read fd (sb-sys:vector-sap bytes) limit))))
+             (values (sb-ext:octets-to-string bytes :end n :external-format '(:utf-8 :replacement #\?))
+                     (find 0 bytes :end n) n)))
+      (sb-posix:close fd))))
+
 (defun directory-names (native limit)
   "Values: up to LIMIT sorted entry names (directories end in /), and the entry count, capped at 10000."
   (let ((dir (sb-posix:opendir native)) (names nil) (count 0))
@@ -683,18 +703,19 @@ character names do not count."
     (return-from serialize-for-agent
       (make-context-packet :file (safe-print object 200) :fields (context-fields "Kind" "wild pathname"))))
   (let* ((native (sb-ext:native-namestring (merge-pathnames object) :as-file t))
-         (link (ignore-errors (sb-posix:lstat native)))
-         (stat (ignore-errors (sb-posix:stat native)))
+         (stat (ignore-errors (sb-posix:lstat native)))
          (mode (and stat (sb-posix:stat-mode stat)))
-         (target (and link (sb-posix:s-islnk (sb-posix:stat-mode link))
+         (target (and stat (sb-posix:s-islnk mode)
                       (ignore-errors (sb-posix:readlink native))))
          (common (and stat (context-fields "Mode" (format nil "~4,'0O" (logand #o7777 mode))
                                            "Modified" (iso-time (sb-posix:stat-mtime stat))
                                            "Link to" target))))
     (cond ((null stat)
+           (make-context-packet :file native :fields (context-fields "State" "missing")))
+          ((sb-posix:s-islnk mode)
            (make-context-packet :file native
-                                :fields (context-fields "State" (if link "dangling symbolic link" "missing")
-                                                        "Link to" target)))
+                                :fields (append (context-fields "Kind" "symbolic link"
+                                                                "Contents" "withheld") common)))
           ((sb-posix:s-isdir mode)
            (multiple-value-bind (names count) (directory-names native (by-detail 8 40 200))
              (make-context-packet
@@ -706,16 +727,15 @@ character names do not count."
            (make-context-packet :file native :fields (append (context-fields "Kind" "special file") common)))
           (t
            (let ((size (sb-posix:stat-size stat)) (limit (by-detail 0 2400 9600)))
-             (multiple-value-bind (text binary shown)
-                 (if (or (zerop limit) (sensitive-file-p native))
-                     (values nil nil 0)
-                     (read-octets-as-text native limit))
+             (multiple-value-bind (text binary shown withheld)
+                 (cond ((sensitive-file-p native) (values nil nil 0 t))
+                       ((zerop limit) (values nil nil 0))
+                       (t (read-context-file native stat limit)))
                (make-context-packet
                 :file native
                 :fields (append
                          (context-fields "Size" (format nil "~:D byte~:P" size)
-                                         "Contents" (cond ((sensitive-file-p native)
-                                                           "withheld: the name suggests credentials")
+                                         "Contents" (cond (withheld "withheld by file policy")
                                                           (binary "binary, not shown")
                                                           ((and text (< shown size))
                                                            (format nil "first ~:D bytes" shown))))
@@ -724,11 +744,12 @@ character names do not count."
                 :truncated-p (and text (not binary) (< shown size)))))))))
 
 (defclass process-ref ()
-  ((pid :initarg :pid :reader process-ref-pid))
+  ((pid :initarg :pid :reader process-ref-pid)
+   (start :initarg :start :initform nil :reader process-ref-start))
   (:documentation "A Linux process named by PID, read from /proc when it is described."))
-(defun make-process-ref (pid)
+(defun make-process-ref (pid &optional start)
   (check-type pid (integer 1))
-  (make-instance 'process-ref :pid pid))
+  (make-instance 'process-ref :pid pid :start start))
 (defmethod present-object ((process process-ref))
   (values 'presentation-object (format nil "Process ~D" (process-ref-pid process))))
 
@@ -745,10 +766,8 @@ character names do not count."
                        (setf hide t) argument)
                       (t argument))))
 
-(defmethod serialize-for-agent ((object process-ref) &key detail-level)
-  (declare (ignore detail-level))
-  (let* ((pid (process-ref-pid object))
-         (status (ignore-errors (read-octets-as-text (format nil "/proc/~D/status" pid) 8192)))
+(defun process-packet (pid)
+  (let* ((status (ignore-errors (read-octets-as-text (format nil "/proc/~D/status" pid) 8192)))
          (table (and status
                      (loop for line in (split-string status #\Newline)
                            for colon = (position #\: line)
@@ -775,6 +794,20 @@ character names do not count."
                                            (redact-arguments
                                             (remove "" (split-string command (code-char 0)) :test #'string=)))
                                    (by-detail 120 400 1600)))))))))
+
+(defmethod serialize-for-agent ((object process-ref) &key detail-level)
+  (declare (ignore detail-level))
+  ;; Only Process Inspector rows supply start ticks. Check both sides of
+  ;; the multi-file /proc read so PID reuse cannot mix two identities.
+  (let ((start (process-ref-start object)) (pid (process-ref-pid object)))
+    (flet ((current-p ()
+             (let ((live (ignore-errors (uiop:symbol-call :generix.process-inspector :read-process pid))))
+               (and live (eql start (uiop:symbol-call :generix.process-inspector :process-start live))))))
+      (if (null start) (process-packet pid)
+          (let ((packet (and (current-p) (process-packet pid))))
+            (if (and packet (current-p)) packet
+                (make-context-packet :process (format nil "PID ~D" pid)
+                                     :fields (context-fields "State" "exited or changed identity"))))))))
 
 (defun desktop-engine ()
   (let ((s session:*active-session*)) (and s (ignore-errors (session:session-engine s)))))
@@ -856,11 +889,12 @@ again after loading the Process Inspector or File Browser later."
            (let ((package (find-package package))) (and package (find-symbol name package)))))
     (let ((process (name-in "GENERIX.PROCESS-INSPECTOR" "OS-PROCESS"))
           (pid (name-in "GENERIX.PROCESS-INSPECTOR" "PROCESS-PID"))
+          (start (name-in "GENERIX.PROCESS-INSPECTOR" "PROCESS-START"))
           (entry (name-in "GENERIX.FILE-BROWSER" "FS-ENTRY"))
           (path (name-in "GENERIX.FILE-BROWSER" "ENTRY-PATH")))
-      (when (and process pid (find-class process nil) (fboundp pid))
+      (when (and process pid start (find-class process nil) (fboundp pid) (fboundp start))
         (eval `(defmethod serialize-for-agent ((object ,process) &key detail-level)
-                 (serialize-for-agent (make-process-ref (,pid object)) :detail-level detail-level))))
+                 (serialize-for-agent (make-process-ref (,pid object) (,start object)) :detail-level detail-level))))
       (when (and entry path (find-class entry nil) (fboundp path))
         (eval `(defmethod serialize-for-agent ((object ,entry) &key detail-level)
                  (let ((path (,path object)))
@@ -1341,7 +1375,9 @@ record and announced in the attention queue."
     (agentic-changed))
   (when notify
     (let ((failed (eq :failed (dispatch-status record))))
-      (toast (format nil "~:[Sent to~;Could not send to~] ~A" failed (dispatch-target-name record))
+      (toast (format nil "~A ~A" (ecase (dispatch-status record)
+                                  (:pending "Queued for") (:delivered "Sent to") (:failed "Could not send to"))
+                     (dispatch-target-name record))
              (if failed (dispatch-detail record)
                  (format nil "~A (~:D characters)" (packet-title (dispatch-packet record))
                          (length (dispatch-message record))))
@@ -1467,12 +1503,17 @@ non-interactive agent run that spends that provider's quota."
     (when (and (eq harness :local) (null model)) (error "A :LOCAL transport needs a :MODEL."))
     (make-command-transport (if model (append argv (list model)) argv) :timeout timeout)))
 
-(defun make-side2-transport (agent)
+(defun make-side2-transport (agent &optional (send #'side2:side2-send-to-agent))
   "A transport that pastes the message into the terminal of the Side2 AGENT.
 It does not press Enter: the user submits it in side2."
   (lambda (target record)
     (declare (ignore target))
-    (side2:side2-send-to-agent agent (dispatch-message record))))
+    (flet ((acknowledge (event)
+             (if (eq (getf event :kind) :ack)
+                 (complete-dispatch record :delivered :detail "Pasted into Side2. Submit in the terminal.")
+                 (complete-dispatch record :failed :detail (or (getf event :message) "Side2 paste failed")))))
+      (multiple-value-bind (queued problem) (funcall send agent (dispatch-message record) #'acknowledge)
+        (if queued :pending (values nil problem))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 10. Side2 bridge

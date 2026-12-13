@@ -13,7 +13,7 @@
 
 (defstruct (job (:constructor %make-job))
   owner id target revision (state :running) (generation 0) stop value
-  timer thread (wake (sb-thread:make-semaphore)) decision)
+  timer deadline remaining thread (wake (sb-thread:make-semaphore)) decision)
 (defstruct (desktop-command (:constructor %make-command))
   job function (state :queued) value)
 
@@ -59,6 +59,10 @@ SINK records the snapshot. Ordinary error propagation continues immediately."
            (destructuring-bind (op id generation text incident restarts) message
              (declare (ignore op id))
              (when (> generation (job-generation job))
+               ;; Revoke the running timer before exposing this restart ticket.
+               (when (job-timer job)
+                 (setf timer (shiftf (job-timer job) nil)
+                       (job-remaining job) (max 1 (- (job-deadline job) (get-internal-real-time)))))
                (setf (job-state job) :stopped (job-generation job) generation
                      (job-stop job) (list :message text :incident incident :restarts restarts)))))
           (otherwise
@@ -121,18 +125,30 @@ SINK records the snapshot. Ordinary error propagation continues immediately."
            (lambda () (when (eq *live-job* job) (throw job nil))))))
      :name "Workbench cancel")))
 
-(defun %expire (job reason)
+(defun %expire (job reason &optional expected-timer)
   (multiple-value-bind (changed worker thread timer)
-      (sb-thread:with-mutex ((evaluator-lock (job-owner job))) (%invalidate job reason))
+      (sb-thread:with-mutex ((evaluator-lock (job-owner job)))
+        ;; A timer already dispatched before a stop can run after resume.
+        (when (or (null expected-timer) (eq expected-timer (job-timer job)))
+          (%invalidate job reason)))
     (when changed (%release job worker thread (unless (eq reason :timed-out) timer)))
     changed))
+
+(defun %arm-job-timer (job)
+  ;; Caller holds the evaluator lock. Budget is in monotonic clock ticks.
+  (when (job-remaining job)
+    (let ((timer nil))
+      (setf timer (sb-ext:make-timer (lambda () (%expire job :timed-out timer)) :thread t)
+            (job-timer job) timer
+            (job-deadline job) (+ (get-internal-real-time) (job-remaining job)))
+      (sb-ext:schedule-timer timer (/ (job-remaining job) internal-time-units-per-second)))))
 
 (defun cancel-job (job) (%expire job :cancelled))
 
 (defun submit-evaluation (owner source &key (target :sandbox) (package "CL-USER")
                                          revision (timeout 60))
   "Submit one evaluation per owner. A sandbox persists until reset, cancelled,
-disconnected or closed. TIMEOUT is wall-clock seconds including debugger stops."
+disconnected or closed. TIMEOUT counts running seconds, excluding debugger stops. NIL disables it."
   (check-type source string)
   (setf package (etypecase package (package (package-name package))
                                   (symbol (symbol-name package)) (string package)))
@@ -148,9 +164,8 @@ disconnected or closed. TIMEOUT is wall-clock seconds including debugger stops."
       (handler-case
           (progn
             (when timeout
-              (setf (job-timer job)
-                    (sb-ext:make-timer (lambda () (%expire job :timed-out)) :thread t))
-              (sb-ext:schedule-timer (job-timer job) timeout))
+              (setf (job-remaining job) (ceiling (* timeout internal-time-units-per-second)))
+              (%arm-job-timer job))
             (ecase target
               (:sandbox
                (let ((worker (evaluator-sandbox owner)))
@@ -192,6 +207,7 @@ parsed in the evaluator package with reader evaluation disabled."
                (setf (job-decision job) msg)
                (sb-thread:signal-semaphore (job-wake job))))
             (setf (job-state job) :running (job-stop job) nil)
+            (%arm-job-timer job)
             t))))))
 
 (defun %detach (owner reason)

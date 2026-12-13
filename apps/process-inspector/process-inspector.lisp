@@ -20,7 +20,7 @@
   (generix.apps::show-rows body
     (list (nth-value 1 (present-object p)) (format nil "State ~A   UID ~D" (process-state p) (process-uid p))
           (format nil "Resident memory   ~:D bytes" (process-rss p))
-          (format nil "Lifetime CPU   ~,2F%" (process-cpu p))
+          (format nil "Lifetime CPU   ~:[unavailable~;~:*~,2F%~]" (process-cpu p))
           (format nil "Started at tick ~D after boot" (process-start p)))))
 
 (defun clock-ticks-per-second ()
@@ -33,7 +33,11 @@
               for sap = (sb-sys:vector-sap pair)
               when (= 17 (sb-sys:sap-ref-word sap 0)) return (sb-sys:sap-ref-word sap stride)
               finally (error "Linux AT_CLKTCK unavailable"))))))
-(defvar *clock-hz* (clock-ticks-per-second))
+(defvar *clock-hz* nil)
+(defun clock-hz ()
+  ;; Some containers hide auxv. Keep process identity and RSS available there.
+  (or *clock-hz*
+      (setf *clock-hz* (or (ignore-errors (clock-ticks-per-second)) :unavailable))))
 (defvar *page-bytes* (sb-posix:getpagesize))
 
 (defun uptime-seconds ()
@@ -58,11 +62,12 @@
                               (coerce (uiop:split-string (subseq s (+ right 2)) :separator " ") 'vector))))
             (unless (>= (length fields) 22) (return-from read-process nil))
             (flet ((field (i) (parse-integer (aref fields (- i 3)))))
-              (let* ((start (field 22)) (age (- (* uptime *clock-hz*) start)))
+              (let* ((start (field 22)) (hz (clock-hz))
+                     (age (and (numberp hz) (- (* uptime hz) start))))
                 (make-instance 'os-process :pid pid :name (subseq s (1+ left) right)
                   :state (aref fields 0) :uid (sb-posix:stat-uid (sb-posix:fstat (sb-sys:fd-stream-fd in)))
                   :rss (* *page-bytes* (max 0 (field 24))) :start start
-                  :cpu (if (plusp age) (/ (* 100d0 (+ (field 14) (field 15))) age) 0d0))))))
+                  :cpu (when age (if (plusp age) (/ (* 100d0 (+ (field 14) (field 15))) age) 0d0)))))))
       (file-error () nil) (stream-error () nil) (sb-posix:syscall-error () nil))))
 
 (defun list-processes ()
@@ -206,14 +211,14 @@
   (let* ((query (ui-value (process-filter-input app)))
          (selected (ui-value (process-table app)))
          (key (ecase (sort-key app) (:name #'process-name) (:pid #'process-pid)
-                (:cpu #'process-cpu) (:rss #'process-rss)))
+                (:cpu (lambda (p) (or (process-cpu p) -1))) (:rss #'process-rss)))
          (less (if (eq :name (sort-key app)) #'string-lessp #'<))
          (filtered (loop for p in (processes app)
                          when (or (search query (process-name p) :test #'char-equal)
                                   (search query (write-to-string (process-pid p)))) collect p))
          (ordered (stable-sort filtered (if (ascending-p app) less (lambda (a b) (funcall less b a))) :key key)))
     (setf (ui-rows (process-table app))
-          (loop for p in ordered collect (list p (process-pid p) (format nil "~,2F" (process-cpu p))
+          (loop for p in ordered collect (list p (process-pid p) (format nil "~:[—~;~:*~,2F~]" (process-cpu p))
                                                (format nil "~,1F" (/ (process-rss p) 1048576d0)) (process-name p)))
           (ui-value (process-table app)) (find selected ordered :test #'same-process-p)
           (ui-label-text (status-label app))

@@ -94,6 +94,19 @@ open(sys.argv[2], 'wb').write(png)"
 (defun run-editor-tests ()
   (format t "~%=== Milestone 2 Slice 3: Evil+Chord Native Lisp Code Editor Suite ===~%")
 
+  (uiop:with-temporary-file (:pathname path :type "lisp")
+    (dolist (text (list "" "λ日本語" (format nil "café~%") (format nil "λ~%~%")))
+      (with-open-file (out path :direction :output :if-exists :supersede :external-format :utf-8)
+        (write-string text out))
+      (dotimes (i 2)
+        (let ((app (make-instance 'lisp-editor-app)))
+          (editor-open-file app path)
+          (let ((buffer (editor-current-buffer app)))
+            (check "UTF-8 input is exact without NUL padding" (string= text (buffer-text buffer)))
+            (buffer-save buffer)
+            (check "Repeated save/reload preserves exact final newlines"
+                   (string= text (uiop:read-file-string path :external-format :utf-8))))))))
+
   ;; 1) Protocol compliance & live keymap registration
   (check "lisp-editor-app is 100% APPLICATION-PROTOCOL compliant"
          (protocol-compliance-report 'application-protocol 'lisp-editor-app))
@@ -203,6 +216,18 @@ open(sys.argv[2], 'wb').write(png)"
              (editor-jump-to-line eapp 5)
              (setf (editor-last-eval-result eapp) nil)
              (editor-sandbox-eval-form eapp)
+             (let* ((id (generix.editor::%editor-pending-job-id eapp))
+                    (source (editor-pending-form eapp))
+                    (stale (make-worker-eval-result :job-id (1- id) :expr source :ok-p t)))
+               (check "A running job cannot be promoted"
+                      (null (editor-promote-pending eapp)))
+               (check "Busy submission preserves the original ticket and source"
+                      (and (null (editor-sandbox-eval-buffer eapp))
+                           (eql id (generix.editor::%editor-pending-job-id eapp))
+                           (equal source (editor-pending-form eapp))))
+               (check "A stale success for identical source cannot authorize promotion"
+                      (and (null (generix.editor::%apply-sandbox-result eapp stale))
+                           (null (editor-promote-pending eapp)))))
              (let ((ok-res (wait-sandbox session eapp 10.0))
                    (cmd-sym (intern "EDITOR-HOTPATCH-DEMO" :generix.session)))
                (check "Layer 2 :GENERIX worker validated hot-patch DEFINE-COMMAND cleanly"
