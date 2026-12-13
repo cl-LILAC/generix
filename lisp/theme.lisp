@@ -731,3 +731,28 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
   (member :sans :mono)
   :sans
   "Dual Sans UI + Mono Code pairing (:sans) or uniform monospace everywhere (:mono).")
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(theme-chrome-finish theme-jewel-color)))
+
+(define-setting :ui-chrome-finish (member :jewel-hybrid :sgi-machined :flat-motif) :jewel-hybrid
+  "Chrome surface finish for controls, bars and window furniture.")
+
+(defun chrome-finish-changed (name value)
+  (declare (ignore name value))
+  (%bump-theme-generation))
+(register-setting-observer :ui-chrome-finish 'chrome-finish-changed)
+
+(defun theme-chrome-finish () (setting-value :ui-chrome-finish))
+
+(defun theme-jewel-color (activity-name &optional (theme (active-theme)))
+  "Stable activity identity color, shared across chrome themes."
+  (declare (ignore theme))
+  (case activity-name
+    (:dev #xd94a64ff) (:web #x4b9cf5ff) (:kernel #xf5b942ff) (:docs #x52d17aff)
+    (t (let ((name (string activity-name)) (hash 0)
+             (palette #(#x59ccbcff #xe781adff #xa895f4ff #xf19a66ff #x6fc6e6ff #xc8d574ff #xd181e0ff)))
+         ;; Hash the spelling rather than an interned symbol's image-dependent SXHASH.
+         (loop for char across name do
+           (setf hash (logand #xffffff (+ (* 31 hash) (char-code (char-upcase char))))))
+         (svref palette (mod hash (length palette)))))))

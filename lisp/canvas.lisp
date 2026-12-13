@@ -670,3 +670,80 @@
 (defun make-listener-entry (&key (input "") (output-label "") objects error-p)
   (make-instance 'listener-entry :input input :output-label output-label
                                  :objects objects :error-p error-p))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(canvas-fill-machined-bevel canvas-draw-corner-reticle canvas-fill-drop-shadow)))
+
+(defun sheen-color (rgba percent)
+  (declare (type (unsigned-byte 32) rgba) (type (integer -9 9) percent))
+  (flet ((shade (channel) (min 255 (round (* channel (+ 100 percent)) 100))))
+    (logior (ash (shade (ldb (byte 8 24) rgba)) 24)
+            (ash (shade (ldb (byte 8 16) rgba)) 16)
+            (ash (shade (ldb (byte 8 8) rgba)) 8)
+            (ldb (byte 8 0) rgba))))
+
+(defun canvas-fill-machined-bevel (canvas x y w h base-rgba hi-rgba lo-rgba
+                                   &key (bevel 2) sunken-p (hairline-p t) (sheen-p t) accent-top-rgba)
+  "Draw a machined control within the half-open bounds, including its optional outer rule."
+  (when (and (plusp w) (plusp h))
+    (when hairline-p
+      (canvas-stroke-rect canvas x y w h 1 #x080a0eff)
+      (incf x) (incf y) (decf w 2) (decf h 2))
+    (let ((b (max 0 (min bevel (floor w 2) (floor h 2)))))
+      (canvas-fill-bevel-rect canvas x y w h base-rgba hi-rgba lo-rgba :bevel b :sunken-p sunken-p)
+      (incf x b) (incf y b) (decf w (* 2 b)) (decf h (* 2 b))
+      (when (and (plusp w) (plusp h))
+        (when sheen-p
+          (multiple-value-bind (left top right bottom) (%clip-bounds canvas)
+            (declare (ignore left right))
+            (loop for row from (max 0 (- top y)) below (min h (- bottom y))
+                  for change = (- 7 (round (* 16 row) (max 1 (1- h))))
+                  do (canvas-fill-rect canvas x (+ y row) w 1
+                                       (sheen-color base-rgba (if sunken-p (- change) change))))))
+        (when accent-top-rgba (canvas-fill-rect canvas x y w (min 2 h) accent-top-rgba))))))
+
+(defun canvas-draw-corner-reticle (canvas x y w h rgba &key (arm 6) (thickness 2))
+  (when (and (plusp w) (plusp h) (plusp thickness) (plusp arm))
+    (let ((aw (min arm w)) (ah (min arm h)) (tw (min thickness w)) (th (min thickness h)))
+      (dotimes (iy 2)
+        (dotimes (ix 2)
+          (canvas-fill-rect canvas (if (zerop ix) x (+ x (- w aw)))
+                            (if (zerop iy) y (+ y (- h th))) aw th rgba)
+          (canvas-fill-rect canvas (if (zerop ix) x (+ x (- w tw)))
+                            (if (zerop iy) y (+ y (- h ah))) tw ah rgba))))))
+
+;; Channels in both words are already premultiplied. Scale every source
+;; channel (including its alpha) once before doing Porter-Duff source-over.
+(declaim (inline scale-pixel-channel pixel-over))
+(defun scale-pixel-channel (value opacity)
+  (declare (type (unsigned-byte 8) value opacity))
+  (truncate (+ (* value opacity) 127) 255))
+(defun pixel-over (src dst opacity)
+  (declare (type (unsigned-byte 32) src dst) (type (unsigned-byte 8) opacity))
+  (let* ((alpha (scale-pixel-channel (ldb (byte 8 24) src) opacity))
+         (inv (- 255 alpha)))
+    (cond ((zerop alpha) dst)
+          ((= alpha 255) src)
+          (t (flet ((channel (shift)
+                      (+ (scale-pixel-channel (ldb (byte 8 shift) src) opacity)
+                         (scale-pixel-channel (ldb (byte 8 shift) dst) inv))))
+               (logior (ash (+ alpha (scale-pixel-channel (ldb (byte 8 24) dst) inv)) 24)
+                       (ash (channel 16) 16) (ash (channel 8) 8) (channel 0)))))))
+
+(defun canvas-fill-drop-shadow (canvas x y w h &key (offset-x 3) (offset-y 4) (spread 4) (alpha 110))
+  "Shade the exposed area outside the control. The outer skirt uses one third opacity."
+  (declare (type rgba-canvas canvas) (type fixnum x y w h offset-x offset-y spread)
+           (type (unsigned-byte 8) alpha) (optimize (speed 3) (safety 1)))
+  (when (and (plusp w) (plusp h) (plusp alpha))
+    (let* ((sx (+ x offset-x)) (sy (+ y offset-y)) (spread (max 0 spread))
+           (ex (+ sx w)) (ey (+ sy h)) (sap (canvas-sap canvas))
+           (inner (ash alpha 24)) (outer (ash (round alpha 3) 24)))
+      (multiple-value-bind (left top right bottom) (%clip-bounds canvas)
+        (loop for py fixnum from (max top (- sy spread)) below (min bottom (+ ey spread)) do
+          (loop for px fixnum from (max left (- sx spread)) below (min right (+ ex spread))
+                unless (and (<= x px) (< px (+ x w)) (<= y py) (< py (+ y h)))
+                  do (let ((i (* 4 (+ (* py (canvas-width canvas)) px))))
+                       (setf (sb-sys:sap-ref-32 sap i)
+                             (pixel-over (if (and (<= sx px) (< px ex) (<= sy py) (< py ey))
+                                             inner outer)
+                                         (sb-sys:sap-ref-32 sap i) 255)))))))))
