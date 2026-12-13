@@ -144,8 +144,7 @@ typedef enum ctrl_kind {
     CTRL_INJECT_SWIPE,
     CTRL_CLIPBOARD_SET,
     CTRL_CURSOR_SHAPE,
-    CTRL_SET_XKB_OPTIONS,
-    CTRL_STOP
+    CTRL_SET_XKB_OPTIONS
 } ctrl_kind_t;
 
 typedef struct ctrl_msg {
@@ -301,6 +300,7 @@ struct hal_ctx {
     pthread_mutex_t  cap_lock;
     pthread_cond_t   cap_cond;
     bool             cap_pending;
+    bool             cap_in_progress;
     bool             cap_done;
     int              cap_rc;
     hal_handle_t     cap_output;
@@ -667,22 +667,28 @@ static void render_output_slot(struct hal_output_slot *oslot) {
     struct wlr_output *out = oslot->wlr_output;
     struct wlr_scene_output *sout = oslot->scene_output;
 
-    bool want_capture = false;
+    uint8_t *dst = NULL;
+    uint32_t capacity = 0;
     pthread_mutex_lock(&ctx->cap_lock);
-    want_capture = ctx->cap_pending && (ctx->cap_output == HAL_HANDLE_NULL || ctx->cap_output == oslot->handle);
+    if (ctx->cap_pending && !ctx->cap_in_progress &&
+        (ctx->cap_output == HAL_HANDLE_NULL || ctx->cap_output == oslot->handle)) {
+        ctx->cap_in_progress = true;
+        dst = ctx->cap_dst;
+        capacity = ctx->cap_max_bytes;
+    }
     pthread_mutex_unlock(&ctx->cap_lock);
 
-    if (want_capture) {
+    if (dst) {
+        int rc = -1;
+        uint32_t width = 0, height = 0;
         struct wlr_output_state state;
         wlr_output_state_init(&state);
         if (wlr_scene_output_build_state(sout, &state, NULL) && state.buffer) {
             int bw = state.buffer->width;
             int bh = state.buffer->height;
-            uint32_t needed = (uint32_t)bw * (uint32_t)bh * 4u;
-            int rc = -1;
+            uint64_t needed = (uint64_t)(uint32_t)bw * (uint32_t)bh * 4u;
 
-            pthread_mutex_lock(&ctx->cap_lock);
-            if (ctx->cap_dst && ctx->cap_max_bytes >= needed) {
+            if (bw > 0 && bh > 0 && needed <= capacity) {
                 struct wlr_texture *tex = wlr_texture_from_buffer(ctx->renderer, state.buffer);
                 if (tex) {
                     uint8_t *tmp = malloc(needed);
@@ -697,13 +703,13 @@ static void render_output_slot(struct hal_output_slot *oslot) {
                         if (wlr_texture_read_pixels(tex, &opts)) {
                             /* Convert little-endian ARGB8888 (B,G,R,A bytes) -> R,G,B,A */
                             for (uint32_t p = 0; p < needed; p += 4u) {
-                                ctx->cap_dst[p + 0] = tmp[p + 2];
-                                ctx->cap_dst[p + 1] = tmp[p + 1];
-                                ctx->cap_dst[p + 2] = tmp[p + 0];
-                                ctx->cap_dst[p + 3] = tmp[p + 3];
+                                dst[p + 0] = tmp[p + 2];
+                                dst[p + 1] = tmp[p + 1];
+                                dst[p + 2] = tmp[p + 0];
+                                dst[p + 3] = tmp[p + 3];
                             }
-                            ctx->cap_w = (uint32_t)bw;
-                            ctx->cap_h = (uint32_t)bh;
+                            width = (uint32_t)bw;
+                            height = (uint32_t)bh;
                             rc = 0;
                         }
                         free(tmp);
@@ -711,21 +717,17 @@ static void render_output_slot(struct hal_output_slot *oslot) {
                     wlr_texture_destroy(tex);
                 }
             }
-            ctx->cap_rc = rc;
-            ctx->cap_pending = false;
-            ctx->cap_done = true;
-            pthread_cond_broadcast(&ctx->cap_cond);
-            pthread_mutex_unlock(&ctx->cap_lock);
-
             wlr_output_commit_state(out, &state);
-        } else {
-            pthread_mutex_lock(&ctx->cap_lock);
-            ctx->cap_rc = -1;
-            ctx->cap_pending = false;
-            ctx->cap_done = true;
-            pthread_cond_broadcast(&ctx->cap_cond);
-            pthread_mutex_unlock(&ctx->cap_lock);
         }
+        pthread_mutex_lock(&ctx->cap_lock);
+        ctx->cap_rc = rc;
+        ctx->cap_w = width;
+        ctx->cap_h = height;
+        ctx->cap_pending = false;
+        ctx->cap_done = true;
+        ctx->cap_in_progress = false;
+        pthread_cond_broadcast(&ctx->cap_cond);
+        pthread_mutex_unlock(&ctx->cap_lock);
         wlr_output_state_finish(&state);
     } else {
         wlr_scene_output_commit(sout, NULL);
@@ -2312,6 +2314,10 @@ static int on_ctrl_readable(int fd, uint32_t mask, void *data) {
     uint64_t val = 0;
     ssize_t n = read(fd, &val, sizeof(val));
     (void)n;
+    if (!atomic_load(&ctx->running)) {
+        wl_display_terminate(ctx->wl_display);
+        return 0;
+    }
 
     pthread_mutex_lock(&ctx->init_lock);
     struct output_request *r = ctx->output_request;
@@ -2490,9 +2496,6 @@ static int on_ctrl_readable(int fd, uint32_t mask, void *data) {
             }
             break;
         }
-        case CTRL_STOP:
-            wl_display_terminate(ctx->wl_display);
-            break;
         default:
             break;
         }
@@ -2919,8 +2922,12 @@ static void *wlr_thread_main(void *arg) {
     ctx->ctrl_source = wl_event_loop_add_fd(ctx->wl_event_loop, ctx->ctrl_fd,
                                             WL_EVENT_READABLE, on_ctrl_readable, ctx);
 
+    if (!ctx->ctrl_source) {
+        ctx->init_rc = -1;
+        goto cleanup_partial;
+    }
     pthread_mutex_lock(&ctx->init_lock);
-    ctx->outputs_online = ctx->ctrl_source != NULL;
+    ctx->outputs_online = true;
     pthread_mutex_unlock(&ctx->init_lock);
     signal_init(ctx, 0);
     wl_display_run(ctx->wl_display);
@@ -3121,8 +3128,9 @@ void hal_stop(hal_ctx_t *ctx) {
     if (!ctx) return;
     if (!atomic_exchange(&ctx->running, false)) return;
     if (ctx->thread_started) {
-        ctrl_msg_t msg = { .kind = CTRL_STOP };
-        push_ctrl(ctx, msg);
+        uint64_t one = 1;
+        while (write(ctx->ctrl_fd, &one, sizeof(one)) < 0 && errno == EINTR) {}
+        /* EAGAIN also means the eventfd is already readable. */
         pthread_join(ctx->wlr_thread, NULL);
         ctx->thread_started = false;
     }
@@ -3386,6 +3394,10 @@ int hal_capture_rgba(hal_ctx_t *ctx, hal_handle_t output_id,
     if (!ctx || !out_rgba || !atomic_load(&ctx->running)) return -1;
 
     pthread_mutex_lock(&ctx->cap_lock);
+    if (ctx->cap_dst || ctx->cap_in_progress) {
+        pthread_mutex_unlock(&ctx->cap_lock);
+        return -1;
+    }
     ctx->cap_output = output_id;
     ctx->cap_dst = out_rgba;
     ctx->cap_max_bytes = max_bytes;
@@ -3405,8 +3417,11 @@ int hal_capture_rgba(hal_ctx_t *ctx, hal_handle_t output_id,
 
     pthread_mutex_lock(&ctx->cap_lock);
     while (!ctx->cap_done) {
-        if (pthread_cond_timedwait(&ctx->cap_cond, &ctx->cap_lock, &deadline) == ETIMEDOUT) {
+        if (pthread_cond_timedwait(&ctx->cap_cond, &ctx->cap_lock, &deadline) == ETIMEDOUT && !ctx->cap_done) {
             ctx->cap_pending = false;
+            ctx->cap_dst = NULL;
+            while (ctx->cap_in_progress)
+                pthread_cond_wait(&ctx->cap_cond, &ctx->cap_lock);
             pthread_mutex_unlock(&ctx->cap_lock);
             return -2;
         }

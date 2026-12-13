@@ -198,6 +198,11 @@ workspace edits.")
   (handle sb-sys:system-area-pointer) (session-id (sb-alien:unsigned 64))
   (cols sb-alien:unsigned-int) (rows sb-alien:unsigned-int)
   (cell-w sb-alien:unsigned-int) (cell-h sb-alien:unsigned-int))
+(sb-alien:define-alien-routine ("gx_side2_terminal_resize_request" %terminal-resize-request) sb-alien:int
+  (handle sb-sys:system-area-pointer) (request (sb-alien:unsigned 64))
+  (session-id (sb-alien:unsigned 64))
+  (cols sb-alien:unsigned-int) (rows sb-alien:unsigned-int)
+  (cell-w sb-alien:unsigned-int) (cell-h sb-alien:unsigned-int))
 (sb-alien:define-alien-routine ("gx_side2_term_scroll" %term-scroll) (sb-alien:signed 64)
   (handle sb-sys:system-area-pointer) (session-id (sb-alien:unsigned 64))
   (mode sb-alien:int) (amount (sb-alien:signed 64)))
@@ -237,6 +242,15 @@ workspace edits.")
 (defvar *library-problem* "side2 client library not loaded"
   "Why the shim is unavailable, for display.")
 
+(defvar *library-lock* (sb-thread:make-mutex :name "Side2 library and wake callback"))
+(defvar *wake-function-address* 0)
+(defvar *wake-user-address* 0)
+(defun %install-global-wake ()
+  (when (sb-sys:find-foreign-symbol-address "generix_side2_set_wake_callback")
+    (%set-wake-callback (sb-sys:int-sap 0) (sb-sys:int-sap *wake-function-address*)
+                        (sb-sys:int-sap *wake-user-address*))
+    t))
+
 (defun %library-candidates ()
   (remove nil
           (list (sb-posix:getenv "GENERIX_SIDE2_LIBRARY")
@@ -247,24 +261,26 @@ workspace edits.")
 (defun load-side2-library (&optional path)
   "Load the optional side2 shim once. Returns T when it is usable; a host
 without a side2 checkout simply has no shim and Generix runs without it."
-  (or *library-loaded*
-      (dolist (candidate (if path (list path) (%library-candidates))
-                         (progn (setf *library-problem*
-                                      "libgenerix_side2.so is not built (make side2 needs a side2 checkout)")
-                                nil))
-        (let ((file (probe-file candidate)))
-          (when file
-            (return
-              (handler-case
-                  (progn
-                    (sb-alien:load-shared-object (namestring file) :dont-save t)
-                    (unless (= (%abi-version) *shim-abi*)
-                      (error "shim ABI ~D, expected ~D; rebuild with make side2"
-                             (%abi-version) *shim-abi*))
-                    (setf *pending-sap* (%pending-ptr) *library-loaded* t))
-                (error (c)
-                  (setf *library-problem* (format nil "~A" c))
-                  nil))))))))
+  (sb-thread:with-mutex (*library-lock*)
+    (or *library-loaded*
+        (dolist (candidate (if path (list path) (%library-candidates))
+                           (progn (setf *library-problem*
+                                        "libgenerix_side2.so is not built (make side2 needs a side2 checkout)")
+                                  nil))
+          (let ((file (probe-file candidate)))
+            (when file
+              (return
+                (handler-case
+                    (progn
+                      (sb-alien:load-shared-object (namestring file) :dont-save t)
+                      (unless (= (%abi-version) *shim-abi*)
+                        (error "shim ABI ~D, expected ~D; rebuild with make side2"
+                               (%abi-version) *shim-abi*))
+                      (%install-global-wake)
+                      (setf *library-problem* nil *pending-sap* (%pending-ptr) *library-loaded* t))
+                  (error (c)
+                    (setf *library-problem* (format nil "~A" c))
+                    nil)))))))))
 
 (defun side2-available-p () (and *library-loaded* t))
 
@@ -983,7 +999,7 @@ while a Space is being selected because the Activity changed.")
 (defparameter *event-kinds*
   #(nil :state :terminals :buffers :workspace :agents :prompts :prompt-result
     :terminal-status :buffer :error :ack :synced :reply
-    :buffer-text :buffer-delta :highlights :proposals :diagnostics :annotations :object))
+    :buffer-text :buffer-delta :highlights :proposals :diagnostics :annotations :object :overflow))
 (defparameter *object-kinds* #(nil :space :tab :terminal))
 (defparameter *highlight-kinds*
   #(:keyword :type :function :string :comment :number :operator :property :constant))
@@ -1008,6 +1024,7 @@ while a Space is being selected because the Activity changed.")
                    :options (rd-list r #'rd-string))))
       (list* :kind kind :full (logbitp 0 flags) :request request
              (ecase kind
+               (:overflow nil)
                (:state (list :state (%enum *link-states* (rd-u32 r)) :attempt (rd-u32 r)
                              :retry-ms (rd-u32 r) :version (rd-u32 r)
                              :daemon-id (rd-u64 r) :message (rd-string r)))
@@ -1572,6 +1589,7 @@ aligned with the text until side2d's own listing arrives."
 (defun %apply-event (endpoint event)
   (let ((kind (getf event :kind)) (daemon (endpoint-daemon endpoint)))
     (case kind
+      (:overflow (%fail-continuations endpoint "Side2 event overflow; outcome unknown"))
       (:state (%apply-state endpoint event))
       (:synced (setf (endpoint-synced-p endpoint) t))
       (t
@@ -1900,12 +1918,14 @@ each time an I/O thread has queued events or terminal frames, for ENDPOINT or
 by default for every endpoint. It runs on that thread, so it must be
 async-safe C such as the HAL's wake function, never a Lisp callback. A zero
 FUNCTION-ADDRESS clears it. Returns true when the shim took it."
-  (when (side2-terminals-available-p)
-    (let ((handle (and endpoint (endpoint-handle endpoint))))
-      (unless (and endpoint (null handle))
-        (%set-wake-callback (or handle (sb-sys:int-sap 0)) (sb-sys:int-sap function-address)
+  (if endpoint
+      (when (and (endpoint-handle endpoint) (side2-terminals-available-p))
+        (%set-wake-callback (endpoint-handle endpoint) (sb-sys:int-sap function-address)
                             (sb-sys:int-sap user-address))
-        t))))
+        t)
+      (sb-thread:with-mutex (*library-lock*)
+        (setf *wake-function-address* function-address *wake-user-address* user-address)
+        (and *library-loaded* (%install-global-wake)))))
 
 (defun %terminal-handle (terminal)
   "The shim handle for an attached TERMINAL, connected or not."
@@ -2015,16 +2035,26 @@ program asked for it, and without pressing Enter."
                     (lambda (handle request)
                       (%terminal-paste handle request (side2-object-id terminal) text)))))))
 
-(defun side2-claim-terminal-size (terminal columns rows &key (cell-width 0) (cell-height 0))
+(defun side2-claim-terminal-size (terminal columns rows &key (cell-width 0) (cell-height 0) continuation)
   "Resize TERMINAL to COLUMNS by ROWS. Every side2 window showing it follows,
 so this is only for the user's explicit request; attaching never does it.
 Returns true when the request was queued, else NIL and the reason."
   (let ((handle (%terminal-handle terminal)))
-    (cond ((null handle) (values nil "the terminal is not attached"))
+    (cond ((not (and (typep columns '(integer 2 512)) (typep rows '(integer 1 512))
+                     (<= (* columns rows) 32768)))
+           (values nil "terminal dimensions exceed the Side2 grid limit"))
+          ((null handle) (values nil "the terminal is not attached"))
           ((not (side2-terminal-alive-p terminal)) (values nil "that terminal has exited"))
           ((not (eq (endpoint-resize-policy (side2-daemon-endpoint (side2-object-daemon terminal)))
                     :observer))
            (values nil "this endpoint does not allow resizing"))
+          (continuation
+           (if (sb-sys:find-foreign-symbol-address "gx_side2_terminal_resize_request")
+               (%send (side2-object-daemon terminal) continuation
+                      (lambda (h id)
+                        (%terminal-resize-request h id (side2-object-id terminal) columns rows
+                                                  (min 255 cell-width) (min 255 cell-height))))
+               (values nil "rebuild and restart Generix to confirm terminal size claims")))
           (t (%terminal-result
               (%terminal-resize handle (side2-object-id terminal) columns rows
                                 (min 255 cell-width) (min 255 cell-height)))))))

@@ -282,15 +282,23 @@ struct MockTerm {
   }
 };
 
+bool valid_size(uint32_t cols, uint32_t rows) {
+  return cols >= 2 && cols <= 512 && rows && rows <= 512 && cols * rows <= 32768;
+}
+
 struct Peer {
   int fd{-1};
   bool ready{};
   Bytes incoming;
+  Bytes outgoing;
+  size_t sent{};
+  explicit Peer(int socket) : fd(socket) {}
   std::set<uint64_t> attached; // terminals whose frames this client gets
 };
 
 struct Mock {
   std::string path;
+  struct stat bound_socket{};
   uint16_t welcome_version{};
   DaemonId daemon;
   int listener{-1}, wake_fd{-1};
@@ -447,22 +455,42 @@ void seed(Mock &m) {
   }
 }
 
-void send_all(int fd, const Bytes &b) {
-  size_t pos = 0;
-  while (pos < b.size()) {
-    ssize_t n = send(fd, b.data() + pos, b.size() - pos, MSG_NOSIGNAL);
-    if (n < 0 && errno == EINTR)
-      continue;
-    if (n <= 0)
-      return;
-    pos += size_t(n);
+void wake(Mock &m);
+
+void flush_peer(Peer &p) {
+  while (p.sent < p.outgoing.size()) {
+    ssize_t n = send(p.fd, p.outgoing.data() + p.sent, p.outgoing.size() - p.sent,
+                     MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+    if (n <= 0) {
+      shutdown(p.fd, SHUT_RDWR);
+      break;
+    }
+    p.sent += size_t(n);
   }
+  p.outgoing.clear();
+  p.sent = 0;
+}
+
+void send_all(Mock &m, Peer &p, const Bytes &bytes) {
+  if (p.sent) {
+    p.outgoing.erase(p.outgoing.begin(), p.outgoing.begin() + p.sent);
+    p.sent = 0;
+  }
+  if (p.outgoing.size() + bytes.size() > (24u << 20)) {
+    shutdown(p.fd, SHUT_RDWR);
+    return;
+  }
+  p.outgoing.insert(p.outgoing.end(), bytes.begin(), bytes.end());
+  flush_peer(p);
+  if (!p.outgoing.empty()) wake(m); // poll may not yet be watching POLLOUT
 }
 void broadcast(Mock &m, const Message &msg) {
   auto bytes = encode({{}, msg});
   for (auto &p : m.peers)
     if (p.ready)
-      send_all(p.fd, bytes);
+      send_all(m, p, bytes);
 }
 
 MockTerm *find_term(Mock &m, uint64_t sid) {
@@ -489,7 +517,7 @@ void emit_frame(Mock &m, MockTerm &t) {
   auto bytes = encode({{}, *frame});
   for (auto &p : m.peers)
     if (p.ready && p.attached.count(t.sid)) {
-      send_all(p.fd, bytes);
+      send_all(m, p, bytes);
       m.counters[FramesSent]++;
     }
 }
@@ -890,7 +918,7 @@ std::optional<Message> respond_workspace(Mock &m, Peer &peer,
       m.counters[TerminalCreates]++;
       if (m.terminals.size() >= 128)
         throw Refusal{ErrorCode::Limit, "terminal limit reached"};
-      if (r->cols < 2 || r->rows < 1 || !valid_utf8(r->cwd))
+      if (!valid_size(r->cols, r->rows) || !valid_utf8(r->cwd))
         throw Refusal{ErrorCode::Invalid, "invalid terminal"};
       uint64_t sid = m.next_session++;
       auto &t = m.terms[sid];
@@ -1108,7 +1136,9 @@ Message respond(Mock &m, Peer &peer, const Message &msg) {
     auto *t = find_term(m, r->session_id.value);
     if (!t)
       return ErrorResponse{ErrorCode::Missing, "unknown terminal"};
-    if (!r->cols || !r->rows || !term_alive(m, t->sid))
+    if (!valid_size(r->cols, r->rows))
+      return ErrorResponse{ErrorCode::Invalid, "invalid terminal dimensions"};
+    if (!term_alive(m, t->sid))
       return ErrorResponse{ErrorCode::Invalid, "terminal closed"};
     if (r->cols != t->cols || r->rows != t->rows) {
       t->size(r->cols, r->rows);
@@ -1152,7 +1182,7 @@ bool service(Mock &m, Peer &peer) { // false when the peer is gone
       auto packet =
           decode(std::span<const uint8_t>(peer.incoming).subspan(pos + 4, size));
       pos += 4 + size;
-      send_all(peer.fd,
+      send_all(m, peer,
                encode({packet.request_id, respond(m, peer, packet.message)}));
     }
   } catch (...) {
@@ -1160,6 +1190,14 @@ bool service(Mock &m, Peer &peer) { // false when the peer is gone
   }
   peer.incoming.erase(peer.incoming.begin(), peer.incoming.begin() + pos);
   return true;
+}
+
+void unlink_bound_socket(Mock &m) {
+  struct stat current{};
+  if (S_ISSOCK(m.bound_socket.st_mode) && lstat(m.path.c_str(), &current) == 0 &&
+      S_ISSOCK(current.st_mode) && current.st_dev == m.bound_socket.st_dev &&
+      current.st_ino == m.bound_socket.st_ino)
+    unlink(m.path.c_str());
 }
 
 void *thread_main(void *arg) {
@@ -1171,7 +1209,7 @@ void *thread_main(void *arg) {
       fds.push_back({m.wake_fd, POLLIN, 0});
       fds.push_back({m.listener, POLLIN, 0});
       for (auto &p : m.peers)
-        fds.push_back({p.fd, POLLIN, 0});
+        fds.push_back({p.fd, short(POLLIN | (p.outgoing.empty() ? 0 : POLLOUT)), 0});
     }
     if (poll(fds.data(), fds.size(), -1) < 0)
       continue;
@@ -1182,9 +1220,9 @@ void *thread_main(void *arg) {
       }
     }
     if (fds[1].revents & POLLIN) {
-      int fd = accept4(m.listener, nullptr, nullptr, SOCK_CLOEXEC);
+      int fd = accept4(m.listener, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
       if (fd >= 0) {
-        m.peers.push_back({fd, false, {}, {}});
+        m.peers.emplace_back(fd);
         m.counters[Clients]++;
       }
     }
@@ -1193,7 +1231,8 @@ void *thread_main(void *arg) {
         continue;
       for (auto it = m.peers.begin(); it != m.peers.end(); ++it)
         if (it->fd == fds[i].fd) {
-          if (!service(m, *it)) {
+          if (fds[i].revents & POLLOUT) flush_peer(*it);
+          if ((fds[i].revents & (POLLIN | POLLERR | POLLHUP)) && !service(m, *it)) {
             close(it->fd);
             m.peers.erase(it);
           }
@@ -1233,11 +1272,11 @@ GX_API void *gx_mock_start(const char *path, uint32_t welcome_version,
     if (m->path.empty() || m->path.size() >= sizeof(a.sun_path))
       throw 1;
     memcpy(a.sun_path, m->path.data(), m->path.size());
-    unlink(m->path.c_str());
     m->listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     m->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (m->listener < 0 || m->wake_fd < 0 ||
         bind(m->listener, reinterpret_cast<sockaddr *>(&a), sizeof a) != 0 ||
+        lstat(m->path.c_str(), &m->bound_socket) != 0 ||
         chmod(m->path.c_str(), 0600) != 0 || listen(m->listener, 8) != 0)
       throw 1;
     sigset_t all, old;
@@ -1250,6 +1289,7 @@ GX_API void *gx_mock_start(const char *path, uint32_t welcome_version,
     return m;
   } catch (...) {
     if (m) {
+      unlink_bound_socket(*m);
       if (m->listener >= 0)
         close(m->listener);
       if (m->wake_fd >= 0)
@@ -1272,7 +1312,7 @@ GX_API void gx_mock_stop(void *handle) {
     close(p.fd);
   close(m->listener);
   close(m->wake_fd);
-  unlink(m->path.c_str());
+  unlink_bound_socket(*m);
   delete m;
 }
 
@@ -1468,7 +1508,7 @@ GX_API int gx_mock_push_noise(void *handle, int repeats) {
       Bytes unknown = {0, 0, 0, 10, 0xff, 0xfe, 0, 0, 0, 0, 0, 0, 0, 0};
       for (auto &p : m->peers)
         if (p.ready)
-          send_all(p.fd, unknown);
+          send_all(*m, p, unknown);
     }
     return 0;
   });
@@ -1663,7 +1703,7 @@ GX_API int gx_mock_term_reset(void *handle, uint64_t sid, uint32_t cols,
     auto *m = static_cast<Mock *>(handle);
     std::lock_guard lock(m->mu);
     auto *t = find_term(*m, sid);
-    if (!t || cols < 2 || rows < 1 || cols > 1024 || rows > 512)
+    if (!t || !valid_size(cols, rows))
       return -1;
     t->size(uint16_t(cols), uint16_t(rows));
     emit_frame(*m, *t);
@@ -1703,6 +1743,14 @@ GX_API int gx_mock_input_log(void *handle, char *out, uint32_t cap) {
 }
 
 // A wake callback for tests: USER points at a counter, which it increments.
+// Test rendezvous: signal entry on one pipe and stay in the callback until released.
+GX_API void gx_mock_blocking_wake(void *user) {
+  auto *fds = static_cast<int *>(user);
+  char b = 1;
+  while (write(fds[0], &b, 1) < 0 && errno == EINTR) {}
+  while (read(fds[1], &b, 1) < 0 && errno == EINTR) {}
+}
+
 GX_API void gx_mock_wake_probe(void *user) {
   if (user)
     static_cast<std::atomic<uint64_t> *>(user)->fetch_add(1);
