@@ -139,7 +139,7 @@
     (unwind-protect
          (let ((job (ev:submit-evaluation owner "(loop (sleep 0.05))" :target target :timeout 0.8)))
            (check (format nil "~A running evaluation still times out" target)
-             (eq :timed-out (getf (await-state job :timed-out 8) :state))))
+             (eq :timed-out (getf (await-state job :timed-out) :state))))
       (ev:close-evaluator owner))))
 
 (defun ownership-tests (owner)
