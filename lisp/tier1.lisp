@@ -1422,6 +1422,17 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
          (when (functionp cb)
            (sb-vm:without-arena
              (funcall cb :pointer-axis dx dy disc 0)))))
+      ((= kind +hal-ev-gesture-swipe+)
+       (let ((phase (case (hal-ev-gesture-phase ev-sap)
+                      (0 :begin) (1 :update) (2 :end) (t :cancel)))
+             (fingers (hal-ev-gesture-fingers ev-sap))
+             (dx (hal-ev-gesture-dx ev-sap))
+             (dy (hal-ev-gesture-dy ev-sap))
+             (cancelled (hal-ev-gesture-cancelled ev-sap))
+             (cb (engine-input-callback engine)))
+         (when (functionp cb)
+           (sb-vm:without-arena
+             (funcall cb :gesture-swipe phase fingers dx dy cancelled)))))
       ((= kind +hal-ev-key+)
        (let ((kc (event-key-keycode ev-sap))
              (ks (event-key-keysym ev-sap))

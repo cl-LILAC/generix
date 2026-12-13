@@ -2251,6 +2251,8 @@ and any open pop-up subpanel drawer."
                     (typep (surface-entry-peer surf) 'native-lisp-window))
            (when (window-handle-scroll (surface-entry-peer surf) eng a b c)
              (engine-mark-dirty eng)))))
+      (:gesture-swipe
+       (session-handle-gesture-swipe session a b c d e))
       (:pointer-button
        (let ((super-p (logtest mods #x40)))
          (when (member c (cancelled-buttons session))
