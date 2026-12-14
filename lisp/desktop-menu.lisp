@@ -434,11 +434,14 @@ Returns true when there was something to run."
      (item :terminal "Terminal" :shortcut "Super+Return" :command "SPAWN-TERMINAL")
      (item :applications "Applications"
            :children (list (item :file-browser "File Browser" :command "OPEN-FILE-BROWSER")
+                           (item :calendar "Calendar & Agenda" :command "OPEN-CALENDAR")
                            (item :side2 "Side2 Mission Control" :shortcut "Super+A"
                                  :command "OPEN-SIDE2-MISSION-CONTROL")
                            (item :browser-desk "Browser Desk" :command "OPEN-NYXT-BRIDGE")
                            (item :display-arranger "Display Arranger"
                                  :command "OPEN-DISPLAY-ARRANGER")
+                           (item :lispcalc "LispCalc" :command "OPEN-LISPCALC")
+                           (item :hardware-rack "Hardware Rack" :command "OPEN-HARDWARE-RACK")
                            (item :process-inspector "Process Inspector"
                                  :command "OPEN-PROCESS-INSPECTOR")
                            (item :settings "Settings Studio" :shortcut "Super+,"

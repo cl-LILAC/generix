@@ -220,7 +220,11 @@
               (lambda (v px)
                 (declare (ignore v))
                 (%refresh-term-info host)
-                (status (term-host-app host) (format nil "~A zoom ~Dpx" use-label px))))
+                (status (term-host-app host) (format nil "~A zoom ~Dpx" use-label px)))
+              (term:terminal-on-open-path view)
+              (lambda (v path line)
+                (declare (ignore v))
+                (open-file-at-line (term-host-app host) path line)))
         (when (and (eq kind :lisp-shell) (not found-preferred-p) (null argv))
           (term:terminal-feed
            view
@@ -327,8 +331,12 @@
   "Poll all live tabs in KIND host. Allocates 0 B on idle frames."
   (let ((host (%get-term-host app kind)))
     (when host
-      (dolist (tab (term-host-tabs host))
-        (term:terminal-poll (term-tab-view tab))))))
+      (let ((changed nil))
+        (dolist (tab (term-host-tabs host))
+          (when (term:terminal-poll (term-tab-view tab))
+            (setf changed t)))
+        (when (and changed (not (eq (workbench-mode app) kind)))
+          (set-mode-led app kind #x52D17AFF))))))
 
 (defmethod close-all-terminals ((app workbench-app))
   "Terminate and free every terminal tab owned by APP."
@@ -352,6 +360,33 @@
          (tab (%active-term-tab host)))
     (and tab (term-tab-view tab))))
 
+(defmethod send-to-lisp-shell ((app workbench-app) &optional text)
+  "Send TEXT (or Editor selection / form at point / current line) to the active glish tab."
+  (let* ((view (workbench-code app))
+         (buf (and (slot-boundp view 'buffer) (code-buffer view)))
+         (raw (or text
+                  (and buf
+                       (or (ed:buffer-selection-text buf)
+                           (ed:buffer-form-at-point buf)
+                           (aref (ed:buffer-lines buf) (ed:buffer-cursor-line buf))))))
+         (trimmed (and raw (string-trim '(#\Space #\Tab #\Newline #\Return) raw))))
+    (unless (and trimmed (plusp (length trimmed)))
+      (status app "Nothing to send to Lisp Shell")
+      (return-from send-to-lisp-shell nil))
+    ;; Wrap bare S-expressions with glish's quasiquote prefix ',' unless already prefixed.
+    (let* ((payload (if (and (char= (char trimmed 0) #\()
+                             (not (uiop:string-prefix-p ",(" trimmed)))
+                        (concatenate 'string "," trimmed)
+                        trimmed)))
+      (select-mode app :lisp-shell)
+      (let ((tview (active-terminal-view app :lisp-shell)))
+        (when tview
+          (term:terminal-write-string tview (format nil "~A~C" payload #\Return))
+          (generix.jewel:jewel-pulse-lambda :eval)
+          (generix.jewel:jewel-sound :eval)
+          (status app "Sent to Lisp Shell (glish)")
+          payload)))))
+
 (define-command open-workbench-lisp-shell ((target presentation-object)) ()
   "Open the Workbench Lisp Shell (default shell: glish)."
   (open-mode target :lisp-shell))
@@ -361,13 +396,13 @@
   (open-mode target :terminal))
 
 (let ((*registering-builtins* t))
-  (define-workbench-mode :lisp-shell :label "Lisp Shell" :order 25 :key-chord "Ctrl+5"
+  (define-workbench-mode :lisp-shell :label "Lisp Shell" :order 25 :key-chord "Ctrl+5" :icon :lisp-shell
     :description "Ctrl+5 · Interactive Lisp Shell (default: glish)"
     :header-builder (lambda (app) (build-terminal-header app :lisp-shell))
     :body-builder   (lambda (app) (build-terminal-body app :lisp-shell))
     :on-enter       (lambda (app) (enter-terminal-mode app :lisp-shell))
     :poll-fn        (lambda (app) (poll-terminal-host app :lisp-shell)))
-  (define-workbench-mode :terminal :label "Terminal" :order 28 :key-chord "Ctrl+6"
+  (define-workbench-mode :terminal :label "Terminal" :order 28 :key-chord "Ctrl+6" :icon :terminal
     :description "Ctrl+6 · Interactive VT100/xterm Terminal ($SHELL)"
     :header-builder (lambda (app) (build-terminal-header app :terminal))
     :body-builder   (lambda (app) (build-terminal-body app :terminal))

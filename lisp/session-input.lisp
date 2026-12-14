@@ -27,6 +27,7 @@
          (modal (or locked (generix.desktop-menu:desktop-menu-open-p (session-desktop-menu session))
                     (quit-confirmation-p session) (menu-target session) (switcher-ids session)
                     (generix.overview:overview-active-p (session-overview session))
+                    (generix.screenshot-overlay:screenshot-overlay-active-p (session-screenshot-overlay session))
                     (generix.palette:meta-run-window)))
          (inspect (and (session-hud session) (hud-probe-mode-p (session-hud session))))
          (keyboard (or modal (and (session-front-panel session) (generix.front-panel::rename-target (session-front-panel session))) inspect (and entry (surface-shaded-p entry))
@@ -556,12 +557,128 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
           (lookup-key *global-keymap* clean-mods (+ keysym 32))))
       (and found-p (member cmd '(open-meta-run quit-session))))))
 
+(defun open-screenshot-overlay (session)
+  "Enter compositor-native interactive region screenshot overlay WITHOUT opening Screenshot Studio."
+  (let ((eng (session-engine session)))
+    (when (and eng (not (engine-locked-p eng)) (not (quit-confirmation-p session)))
+      (%disarm-key-repeat session)
+      (cancel-ui-capture session)
+      (%end-window-drag session)
+      (close-desktop-menu session)
+      (when (menu-target session) (close-window-menu session))
+      (when (switcher-ids session) (finish-switcher session nil))
+      (when (session-front-panel session)
+        (front-panel-close-drawers (session-front-panel session)))
+      (generix.screenshot-overlay:screenshot-overlay-open
+       (session-screenshot-overlay session) session (session-backend session) eng)
+      (sync-input-grab session)
+      (%set-cursor-shape-cached session +hal-cursor-probe+)
+      (%sync-screenshot-overlay session :force t)
+      (session-screenshot-overlay session))))
+
+(defun close-screenshot-overlay (session &key cancel-p)
+  "Dismiss or cancel the compositor-native screenshot region overlay cleanly."
+  (let ((ov (session-screenshot-overlay session)))
+    (when (generix.screenshot-overlay:screenshot-overlay-active-p ov)
+      (if cancel-p
+          (generix.screenshot-overlay:screenshot-overlay-cancel ov)
+          (generix.screenshot-overlay:screenshot-overlay-close ov)))
+    (%sync-screenshot-overlay session)
+    (sync-input-grab session)
+    (%set-cursor-shape-cached session +hal-cursor-default+)
+    (%mark-all-native-dirty session)
+    t))
+
+(defun route-screenshot-overlay-input (session kind a b c d)
+  "Give the screenshot region overlay first refusal on pointer & keyboard events while active."
+  (let ((eng (session-engine session))
+        (ov (session-screenshot-overlay session)))
+    (when (and (not (engine-locked-p eng))
+               (generix.screenshot-overlay:screenshot-overlay-active-p ov)
+               (member kind '(:key :pointer-motion :pointer-button :pointer-axis :gesture-swipe)))
+      (flet ((reconcile-dismiss (reason)
+               (declare (ignore reason))
+               (%sync-screenshot-overlay session)
+               (sync-input-grab session)
+               (%set-cursor-shape-cached session +hal-cursor-default+)
+               (%mark-all-native-dirty session)))
+        (case kind
+          (:pointer-motion
+           (generix.screenshot-overlay:screenshot-overlay-handle-pointer-motion ov a b)
+           (let ((phase (generix.screenshot-overlay:screenshot-overlay-phase ov)))
+             (%set-cursor-shape-cached
+              session
+              (cond
+                ((eq phase :pill)
+                 (if (generix.screenshot-overlay:screenshot-overlay-hovered-button ov)
+                     +hal-cursor-pointer+
+                     +hal-cursor-default+))
+                (t +hal-cursor-probe+)))))
+          (:pointer-button
+           (let ((was-active t))
+             (generix.screenshot-overlay:screenshot-overlay-handle-pointer-button
+              ov a b c d
+              :backend (session-backend session)
+              :on-save
+              (lambda (sel)
+                (let ((dest (generix.screenshot-overlay:save-selection-png sel)))
+                  (when dest
+                    (push-notification
+                     :app-name "screenshot"
+                     :summary "Screenshot Saved"
+                     :body (format nil "~A (~Dx~D)"
+                                   (file-namestring dest)
+                                   (generix.screenshot-overlay:selection-width sel)
+                                   (generix.screenshot-overlay:selection-height sel))
+                     :timeout-ms 4500))
+                  dest))
+              :on-annotate
+              (lambda (sel)
+                (generix.screenshot-overlay:open-selection-in-studio sel session))
+              :on-switchyard
+              (lambda (sel)
+                (let ((res (generix.screenshot-overlay:publish-selection-switchyard sel)))
+                  (push-notification
+                   :app-name "switchyard"
+                   :summary "Published Screenshot"
+                   :body (format nil "~A" (or res "Queued artifact publish"))
+                   :timeout-ms 4500)
+                  res))
+              :on-agent
+              (lambda (sel)
+                (generix.screenshot-overlay:present-selection-to-agent sel)
+                (push-notification
+                 :app-name "agentic"
+                 :summary "Sent Screenshot to Agent"
+                 :body (format nil "Region ~Dx~D dispatched"
+                               (generix.screenshot-overlay:selection-width sel)
+                               (generix.screenshot-overlay:selection-height sel))
+                 :timeout-ms 4500))
+              :on-dismiss #'reconcile-dismiss)
+             ;; Prevent a button release from leaking to background windows after a press dismissed the overlay
+             (when (and was-active (= d 1)
+                        (not (generix.screenshot-overlay:screenshot-overlay-active-p ov)))
+               (pushnew c (cancelled-buttons session)))
+             (when (eq (generix.screenshot-overlay:screenshot-overlay-phase ov) :pill)
+               (%set-cursor-shape-cached
+                session
+                (if (generix.screenshot-overlay:screenshot-overlay-hovered-button ov)
+                    +hal-cursor-pointer+
+                    +hal-cursor-default+)))))
+          (:key
+           (generix.screenshot-overlay:screenshot-overlay-handle-key
+            ov b c d :on-dismiss #'reconcile-dismiss))
+          ((:pointer-axis :gesture-swipe) nil)))
+      t)))
+
 (defun %dispatch-workspace-input (session kind a b c d mods)
   (let ((*active-session* session)
         (eng (session-engine session))
         (hud (session-hud session)))
     (when (eq kind :pointer-motion)
       (setf (%session-pointer-moved-p session) t))
+    (when (route-screenshot-overlay-input session kind a b c d)
+      (return-from %dispatch-workspace-input t))
     (when (route-desktop-menu-input session kind a b c d)
       (return-from %dispatch-workspace-input t))
     (when (route-overview-input session kind a b c d)
@@ -599,6 +716,8 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
     (case kind
       (:output-changed
        (close-desktop-menu session)
+       (when (generix.screenshot-overlay:screenshot-overlay-active-p (session-screenshot-overlay session))
+         (close-screenshot-overlay session :cancel-p t))
        (when (quit-confirmation-p session) (draw-quit-confirmation session))
        ;; Initial discovery runs before the session has allocated its chrome.
        (when (session-top-bar-canvas session)

@@ -127,6 +127,9 @@
    #:edit-source
    #:spawn-terminal
    #:quit-session
+   #:screenshot-region-overlay
+   #:screenshot-active-window
+   #:screenshot-full-screen
    ;; Distro-agnostic executable & terminal discovery
    #:find-executable-in-path
    #:resolve-terminal-command
@@ -232,6 +235,8 @@
    #:backend-fbuf-off-ops
    #:backend-clipboard-set
    #:backend-clipboard-get
+   #:backend-clipboard-set-data
+   #:backend-clipboard-get-data
    #:backend-set-cursor-shape
    #:backend-set-xkb-options
    ;; C11 HAL adapter
@@ -608,6 +613,54 @@
    #:hud-splice-presentation
    #:render-genera-hud))
 
+(defpackage #:generix.screenshot-overlay
+  (:use #:cl #:generix.protocol #:generix.hal #:generix.tier1
+        #:generix.canvas #:generix.theme)
+  (:export
+   ;; Presentation domain object
+   #:screenshot-selection
+   #:make-screenshot-selection
+   #:selection-x
+   #:selection-y
+   #:selection-width
+   #:selection-height
+   #:selection-mode
+   #:selection-screenshot
+   #:selection-png-bytes
+   #:selection-copied-p
+   #:selection-saved-path
+   ;; Overlay state & lifecycle
+   #:screenshot-overlay-state
+   #:make-screenshot-overlay-state
+   #:screenshot-overlay-phase
+   #:screenshot-overlay-active-p
+   #:screenshot-overlay-dirty-p
+   #:screenshot-overlay-selection
+   #:screenshot-overlay-selection-rect
+   #:screenshot-overlay-pill-rect
+   #:screenshot-overlay-pill-buttons
+   #:screenshot-overlay-hovered-button
+   #:screenshot-overlay-output-rect
+   #:screenshot-overlay-open
+   #:screenshot-overlay-close
+   #:screenshot-overlay-cancel
+   ;; Rendering & input
+   #:screenshot-overlay-render
+   #:screenshot-overlay-handle-pointer-motion
+   #:screenshot-overlay-handle-pointer-button
+   #:screenshot-overlay-handle-key
+   #:screenshot-overlay-pill-button-rect
+   ;; Capture & action helpers
+   #:capture-compositor-rgba
+   #:build-screenshot-object
+   #:copy-png-to-clipboard
+   #:save-selection-png
+   #:open-selection-in-studio
+   #:publish-selection-switchyard
+   #:present-selection-to-agent
+   #:capture-active-window-direct
+   #:capture-full-screen-direct))
+
 (defpackage #:generix.windows
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
         #:generix.tier1 #:generix.canvas #:generix.theme)
@@ -704,6 +757,15 @@
            #:viewport-clear-crop #:viewport-undo-annotation
            #:ui-breadcrumb-bar #:ui-confirm-banner #:banner-input #:banner-open #:banner-close
            #:ui-icon-grid #:icon-tile #:grid-on-activate #:grid-columns #:grid-move-selection
+           #:calendar-date #:make-calendar-date #:calendar-date-year #:calendar-date-month
+           #:calendar-date-day #:calendar-date-iso #:calendar-date-key #:calendar-date-equal
+           #:calendar-date-today #:calendar-date-shift #:calendar-date-diff
+           #:calendar-leap-year-p #:calendar-days-in-month #:calendar-day-of-week
+           #:ui-calendar-grid #:calendar-day-cell #:calendar-year #:calendar-month
+           #:calendar-today #:calendar-week-start #:calendar-day-markers
+           #:calendar-on-activate #:calendar-select-date #:calendar-step-month
+           #:calendar-step-days #:calendar-go-today #:calendar-set-day-markers
+           #:calendar-refresh
            #:ui-value #:ui-action #:ui-selected-index #:ui-sash-position
            #:ui-scroll-x #:ui-scroll-y #:ui-rows #:ui-samples #:ui-draw-x #:ui-draw-y))
 
@@ -884,6 +946,8 @@
    #:terminal-on-meta
    #:terminal-on-exit
    #:terminal-on-zoom
+   #:terminal-on-open-path
+   #:terminal-path-at-cell
    #:find-glish-executable
    #:default-system-shell
    #:*glish-executable-override*))
@@ -1027,6 +1091,7 @@
    #:front-panel-subpanel-hit-test
    #:render-motif-front-panel
    #:render-front-panel-subpanel
+   #:*clock-click-fn*
    #:*tab-bar-hit-boxes*
    #:render-motif-tab-bar
    #:audio-get-state
@@ -1088,6 +1153,16 @@
    #:open-workbench-logs #:toggle-super-workbench #:pop-out-super-workbench
    #:dock-super-workbench #:sync-super-workbench-activity #:workbench-mode #:select-mode
    #:drawer-open-p #:toggle-drawer #:rail-open-p #:toggle-rail
+   #:rail-mode #:toggle-slim-rail #:cycle-rail-mode
+   #:notes-sidebar-open-p #:toggle-notes-sidebar
+   #:zen-mode-p #:toggle-zen-mode
+   #:set-mode-led #:mode-led-rgba
+   #:list-workbench-pins #:pin-workbench-item #:unpin-workbench-item
+   #:pin-current-context #:activate-workbench-pin #:workbench-pin-p
+   #:*workbench-pins-path* #:*workbench-state-path*
+   #:quick-jump-open-p #:toggle-quick-jump
+   #:save-workbench-state #:restore-workbench-state
+   #:send-to-lisp-shell #:open-file-at-line
    #:*notes-dir* #:*notes-outbox-dir* #:*logd-socket-path*
    #:*switchyard-notes-provider* #:*notes-idle-sync-ms* #:*notes-max-sync-ms*
    #:*notes-clock-fn* #:make-page #:page #:page-kind #:page-id #:page-title #:page-revision
@@ -1116,6 +1191,8 @@
    #:move-window-down #:rename-current-activity #:session-handle-gesture-swipe
    #:toggle-front-panel-reveal #:toggle-shade-window #:register-session-poller
    #:session-desktop-menu #:session-overview #:toggle-mission-control
+   #:session-screenshot-overlay #:screenshot-region-overlay
+   #:screenshot-active-window #:screenshot-full-screen
    #:bsp-rotate-window #:bsp-move-to-corner #:bsp-swap-windows
    #:bsp-flip-split #:bsp-flip-parent-split #:bsp-toggle-split-axis
    #:bsp-rotate-tree #:bsp-resize-split-grow #:bsp-resize-split-shrink #:bsp-equalize
@@ -1196,6 +1273,9 @@
    #:edit-source
    #:spawn-terminal
    #:quit-session
+   #:screenshot-region-overlay
+   #:screenshot-active-window
+   #:screenshot-full-screen
    ;; Distro-agnostic executable & terminal discovery
    #:find-executable-in-path
    #:resolve-terminal-command

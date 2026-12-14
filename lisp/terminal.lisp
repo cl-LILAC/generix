@@ -258,6 +258,7 @@
    (on-meta      :initarg :on-meta :initform nil :accessor terminal-on-meta)
    (on-exit      :initarg :on-exit :initform nil :accessor terminal-on-exit)
    (on-zoom      :initarg :on-zoom :initform nil :accessor terminal-on-zoom)
+   (on-open-path :initarg :on-open-path :initform nil :accessor terminal-on-open-path)
    (label-prefix :initarg :label-prefix :initform "Terminal" :accessor %term-label-prefix))
   (:default-initargs :focusable-p t :weight 1 :min-w 120 :min-h 64)
   (:documentation "Native VT100/xterm/Kitty-keyboard PTY terminal emulator widget."))
@@ -636,15 +637,67 @@ Returns T when the terminal changed."
          (r (max 0 (min (max 0 (1- (terminal-rows view))) (floor (- y (ui-y view) 4) ch)))))
     (values r c)))
 
+(defun %path-token-char-p (ch)
+  (or (alphanumericp ch) (find ch "/._-~:+")))
+
+(defun %parse-path-and-line (token base-dir)
+  "Parse TOKEN like foo/bar.lisp:42:3 against BASE-DIR. Returns (VALUES path line) or NIL."
+  (let* ((trimmed (string-trim '(#\: #\, #\; #\) #\( #\[ #\] #\" #\' #\< #\>) token))
+         (len (length trimmed)))
+    (when (> len 1)
+      ;; Strip optional :line[:col] from right
+      (let* ((colon1 (position #\: trimmed :from-end t))
+             (part1 (when colon1 (subseq trimmed (1+ colon1))))
+             (num1 (when (and part1 (plusp (length part1)) (every #'digit-char-p part1))
+                     (parse-integer part1)))
+             (head1 (if num1 (subseq trimmed 0 colon1) trimmed))
+             (colon2 (when num1 (position #\: head1 :from-end t)))
+             (part2 (when colon2 (subseq head1 (1+ colon2))))
+             (num2 (when (and part2 (plusp (length part2)) (every #'digit-char-p part2))
+                     (parse-integer part2)))
+             (raw-path (if num2 (subseq head1 0 colon2) head1))
+             (line (or num2 num1)))
+        (when (and (plusp (length raw-path))
+                   (or (find #\/ raw-path) (find #\. raw-path)))
+          (let* ((expanded (if (and (>= (length raw-path) 2) (string= "~/" raw-path :end2 2))
+                               (concatenate 'string (string-right-trim "/" (or (sb-ext:posix-getenv "HOME") ""))
+                                            (subseq raw-path 1))
+                               raw-path))
+                 (cand (if (char= (char expanded 0) #\/)
+                           expanded
+                           (let ((dir (if (and base-dir (plusp (length base-dir)))
+                                          base-dir
+                                          (namestring (uiop:getcwd)))))
+                             (format nil "~A/~A" (string-right-trim "/" dir) expanded))))
+                 (found (ignore-errors (probe-file cand))))
+            (when (and found (not (sb-posix:s-isdir (sb-posix:stat-mode (sb-posix:stat (namestring found))))))
+              (values (namestring (truename found)) line))))))))
+
+(defun terminal-path-at-cell (view row col &optional fallback-dir)
+  "Extract an existing file path and optional line number under (ROW, COL) in VIEW."
+  (when (and (terminal-handle view) (< -1 row (terminal-rows view)))
+    (let* ((line-text (terminal-extract-text view row 0 row (max 0 (1- (terminal-cols view)))))
+           (len (length line-text)))
+      (when (and (plusp len) (< -1 col len) (%path-token-char-p (char line-text col)))
+        (let ((start col) (end col))
+          (loop while (and (> start 0) (%path-token-char-p (char line-text (1- start)))) do (decf start))
+          (loop while (and (< (1+ end) len) (%path-token-char-p (char line-text (1+ end)))) do (incf end))
+          (let ((cwd (let ((c (terminal-cwd view))) (if (plusp (length c)) c fallback-dir))))
+            (%parse-path-and-line (subseq line-text start (1+ end)) cwd)))))))
+
 (defmethod ui-pointer-action ((view ui-terminal-view) (button (eql 272)))
-  (values :focus "Focus terminal · drag to select · Ctrl+Shift+C/V copy/paste"))
+  (values :focus "Focus terminal · drag to select · Ctrl+click file:line · Ctrl+Shift+C/V copy/paste"))
 
 (defmethod ui-handle-pointer ((view ui-terminal-view) phase x y button mods)
-  (declare (ignore mods))
   (case phase
     (:press
      (when (= button 272)
        (multiple-value-bind (r c) (%point->cell view x y)
+         (when (and (logbitp 2 mods) (terminal-on-open-path view))
+           (multiple-value-bind (path line) (terminal-path-at-cell view r c)
+             (when path
+               (funcall (terminal-on-open-path view) view path line)
+               (return-from ui-handle-pointer t))))
          (setf (%term-sel-dragging view) t
                (%term-sel-active view) nil
                (%term-sel-r0 view) r (%term-sel-c0 view) c

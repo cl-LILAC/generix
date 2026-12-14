@@ -113,10 +113,31 @@
   (when (> (length (listener-app-history app)) 20)
     (setf (listener-app-history app) (subseq (listener-app-history app) 0 20))))
 
+(defparameter *listener-splice-table-limit* 128
+  "Maximum number of spliced objects retained in LISTENER-APP-SPLICE-TABLE.")
+
+(defun %trim-listener-splice-table (table latest-id &optional (limit *listener-splice-table-limit*))
+  (when (and (integerp limit) (> limit 0) (> (hash-table-count table) limit))
+    (let ((oldest (- latest-id limit)))
+      (when (plusp oldest)
+        (remhash oldest table)))
+    (when (> (hash-table-count table) limit)
+      (let ((keys nil))
+        (maphash (lambda (k v)
+                   (declare (ignore v))
+                   (when (integerp k) (push k keys)))
+                 table)
+        (setf keys (sort keys #'<))
+        (loop for k in keys
+              repeat (- (hash-table-count table) limit)
+              do (remhash k table))))))
+
 (defun listener-app-splice-object (app obj label)
-  (let ((sid (incf (%listener-next-splice-id app))))
-    (setf (gethash sid (listener-app-splice-table app)) obj
-          (listener-app-input-buffer app)
+  (let ((sid (incf (%listener-next-splice-id app)))
+        (table (listener-app-splice-table app)))
+    (setf (gethash sid table) obj)
+    (%trim-listener-splice-table table sid)
+    (setf (listener-app-input-buffer app)
           (concatenate 'string (listener-app-input-buffer app) (format nil "(%obj ~D)" sid))
           (listener-app-last-action app) (format nil "Spliced ~A as (%obj ~D)" label sid))
     sid))

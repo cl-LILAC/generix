@@ -371,6 +371,7 @@ MODS is an integer modifier bitmask (or :ANY). KEYSYM is an XKB keysym integer o
               (#xFF09 "Tab")
               (#xFF0D "Return")
               (#xFF1B "Esc")
+              (#xFF61 "Print")
               (#xFF50 "Home")
               (#xFF51 "Left")
               (#xFF52 "Up")

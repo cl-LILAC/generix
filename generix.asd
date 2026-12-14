@@ -26,6 +26,7 @@
      (:file "overview")
      (:file "desktop-menu")
      (:file "overlay")
+     (:file "screenshot-overlay")
      (:file "windows")
      (:file "ui-core")
      (:file "ui-widgets")
@@ -58,7 +59,9 @@
      (:file "workbench")
      (:file "workbench-notes")
      (:file "workbench-terminal")
-     (:file "workbench-logs")))
+     (:file "workbench-logs")
+     (:file "workbench-pins")
+     (:file "workbench-jump")))
    (:module "side2-ui"
     :pathname "apps/side2"
     :serial t
@@ -141,6 +144,17 @@
     :serial t
     :components ((:file "agentic")))))
 
+(asdf:defsystem "generix/hardware-rack"
+  :description "Hardware Rack for audio, displays, power, networking and Bluetooth"
+  :version "0.1.0"
+  :depends-on ("generix/core" "generix/displays" "generix/agentic")
+  :components
+  ((:module "apps/hardware-rack"
+    :serial t
+    :components ((:file "protocol")
+                 (:file "backends")
+                 (:file "hardware-rack")))))
+
 (asdf:defsystem "generix/gbc-studio"
   :description "Native Game Boy Color emulator, debugger, VRAM/OAM inspector, and agent MCP studio over libsameboy"
   :version "0.1.0"
@@ -170,6 +184,16 @@
                  (:file "image-viewer")
                  (:file "screenshot-studio")))))
 
+(asdf:defsystem "generix/lispcalc"
+  :description "LispCalc exact arithmetic, RPN stack, programmer registers and presentation tape"
+  :version "0.1.0"
+  :depends-on ("generix/core" "generix/agentic")
+  :components
+  ((:module "apps/lispcalc"
+    :serial t
+    :components ((:file "engine")
+                 (:file "lispcalc")))))
+
 (asdf:defsystem "generix/chroma"
   :description "CHROMA: Color Hardware-Oriented Macro-Assembler, GOAL Layer 2 structs/entities, MBC5 linker, asset compiler, and live SameBoy semantic debug/MCP bridge"
   :version "0.1.0"
@@ -196,6 +220,16 @@
                  (:file "scenarios")
                  (:file "semantic-debug")))))
 
+(asdf:defsystem "generix/calendar"
+  :description "Calendar, Clock & Agenda with reusable ui-calendar-grid, local RFC 5545 .ics storage, world clocks, and SilverBullet Daily Notes"
+  :version "0.1.0"
+  :depends-on ("generix/core" "generix/agentic")
+  :components
+  ((:module "apps/calendar"
+    :serial t
+    :components ((:file "ics")
+                 (:file "calendar")))))
+
 (asdf:defsystem "generix"
   :description "Symbolics-inspired dynamic Common Lisp desktop environment"
   :version "0.1.0"
@@ -207,6 +241,9 @@
                "generix/nyxt-bridge"
                "generix/displays"
                "generix/agentic"
+               "generix/hardware-rack"
                "generix/gbc-studio"
                "generix/image-studio"
-               "generix/chroma"))
+               "generix/lispcalc"
+               "generix/chroma"
+               "generix/calendar"))

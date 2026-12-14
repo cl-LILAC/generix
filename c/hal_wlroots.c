@@ -152,6 +152,7 @@ static int on_ctrl_readable(int fd, uint32_t mask, void *data) {
         case CTRL_INJECT_SWIPE:
         case CTRL_INJECT_KEY:
         case CTRL_CLIPBOARD_SET:
+        case CTRL_CLIPBOARD_SET_DATA:
         case CTRL_CURSOR_SHAPE:
         case CTRL_SET_XKB_OPTIONS:
             hal_priv_input_command(ctx, msg);
@@ -519,6 +520,12 @@ void hal_destroy(hal_ctx_t *ctx) {
     }
     pthread_mutex_unlock(&ctx->tex_lock);
 
+    pthread_mutex_lock(&ctx->clip_lock);
+    free(ctx->clip_data);
+    ctx->clip_data = NULL;
+    ctx->clip_data_len = 0;
+    pthread_mutex_unlock(&ctx->clip_lock);
+
     pthread_cond_destroy(&ctx->cap_cond);
     pthread_mutex_destroy(&ctx->cap_lock);
     pthread_mutex_destroy(&ctx->clip_lock);
@@ -662,6 +669,8 @@ int hal_clipboard_set_text(hal_ctx_t *ctx, const char *utf8, uint32_t len) {
     if (n > 0) memcpy(ctx->clip_text, utf8, n);
     ctx->clip_text[n] = '\0';
     ctx->clip_len = n;
+    ctx->clip_mime[0] = '\0';
+    ctx->clip_data_len = 0;
     pthread_mutex_unlock(&ctx->clip_lock);
 
     ctrl_msg_t msg = { .kind = CTRL_CLIPBOARD_SET };
@@ -675,6 +684,49 @@ int hal_clipboard_get_text(hal_ctx_t *ctx, char *out_buf, uint32_t cap) {
     uint32_t n = ctx->clip_len < (cap - 1u) ? ctx->clip_len : (cap - 1u);
     if (n > 0) memcpy(out_buf, ctx->clip_text, n);
     out_buf[n] = '\0';
+    pthread_mutex_unlock(&ctx->clip_lock);
+    return (int)n;
+}
+
+int hal_clipboard_set_data(hal_ctx_t *ctx, const char *mime_type,
+                           const uint8_t *data, uint32_t len) {
+    if (!ctx || !mime_type || !mime_type[0] || (!data && len > 0)) return -1;
+    const uint32_t max_bytes = 32u * 1024u * 1024u;
+    if (len > max_bytes) return -1;
+    uint8_t *copy = NULL;
+    if (len > 0) {
+        copy = malloc(len);
+        if (!copy) return -1;
+        memcpy(copy, data, len);
+    }
+    pthread_mutex_lock(&ctx->clip_lock);
+    free(ctx->clip_data);
+    ctx->clip_data = copy;
+    ctx->clip_data_len = len;
+    snprintf(ctx->clip_mime, sizeof(ctx->clip_mime), "%s", mime_type);
+    pthread_mutex_unlock(&ctx->clip_lock);
+
+    ctrl_msg_t msg = { .kind = CTRL_CLIPBOARD_SET_DATA };
+    hal_priv_push_ctrl(ctx, msg);
+    return (int)len;
+}
+
+int hal_clipboard_get_data(hal_ctx_t *ctx, const char *mime_type,
+                           uint8_t *out_buf, uint32_t cap) {
+    if (!ctx) return -1;
+    pthread_mutex_lock(&ctx->clip_lock);
+    if (!ctx->clip_data || ctx->clip_data_len == 0 ||
+        (mime_type && mime_type[0] && strcmp(ctx->clip_mime, mime_type) != 0)) {
+        pthread_mutex_unlock(&ctx->clip_lock);
+        return 0;
+    }
+    if (!out_buf || cap == 0) {
+        uint32_t total = ctx->clip_data_len;
+        pthread_mutex_unlock(&ctx->clip_lock);
+        return (int)total;
+    }
+    uint32_t n = ctx->clip_data_len < cap ? ctx->clip_data_len : cap;
+    memcpy(out_buf, ctx->clip_data, n);
     pthread_mutex_unlock(&ctx->clip_lock);
     return (int)n;
 }

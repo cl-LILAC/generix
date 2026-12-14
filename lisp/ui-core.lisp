@@ -26,13 +26,20 @@
    ;; An unbound slot is the presentation sentinel; every Lisp value is legal.
    (object :initarg :object :writer (setf ui-object))
    (ptype :initarg :ptype :initform nil :accessor ui-ptype)
-   (label :initarg :label :initarg :text :initform "" :accessor ui-label-text)))
+   (label :initarg :label :initarg :text :initform "" :accessor ui-label-text)
+   ;; Per-layout-pass ui-measure memoization slots (0 B allocation, O(1) lookup).
+   (measure-pass :initform 0)
+   (measure-avail-w :initform 0)
+   (measure-avail-h :initform 0)
+   (measure-w :initform 0)
+   (measure-h :initform 0)))
 
 (defun ui-object-bound-p (node) (slot-boundp node 'object))
 (defun ui-object (node) (if (ui-object-bound-p node) (slot-value node 'object) node))
 
 (defclass ui-container (ui-node)
-  ((children :initform nil :reader ui-children)))
+  ((children :initform nil :reader ui-children)
+   (children-tail :initform nil)))
 (defclass ui-root (ui-container)
   ((window :initform nil :accessor root-window)
    (host :initform nil :accessor root-host)
@@ -66,7 +73,22 @@
              (and parent (member node (ui-active-children parent))
                   (eligible-p parent root))))))
 
+(defvar *layout-pass-id* nil)
+(defvar *next-layout-pass-id* 0)
+
+(defun next-layout-pass-id ()
+  (let ((id (if (< *next-layout-pass-id* most-positive-fixnum)
+                (1+ *next-layout-pass-id*)
+                1)))
+    (setf *next-layout-pass-id* id)))
+
+(defun invalidate-measure-cache (node)
+  (when *layout-pass-id*
+    (loop for n = node then (ui-parent n) while n
+          do (setf (slot-value n 'measure-pass) 0))))
+
 (defun ui-invalidate (node &key layout)
+  (when layout (invalidate-measure-cache node))
   (let ((root (ui-root-of node)))
     (when root
       (when layout (setf (root-layout-dirty-p root) t))
@@ -89,11 +111,23 @@
     (when (root-host root) (host-repair-input (root-host root) root))
     (ui-invalidate root :layout t)))
 
+(defun copy-children-list (children)
+  (if (null children)
+      (values nil nil)
+      (let* ((head (cons (car children) nil))
+             (tail head))
+        (dolist (child (cdr children) (values head tail))
+          (let ((cell (cons child nil)))
+            (setf (cdr tail) cell
+                  tail cell))))))
+
 (defun ui-detach (node)
   (let ((parent (ui-parent node)) (root (ui-root-of node)))
     (when parent
-      (setf (slot-value parent 'children) (remove node (ui-children parent))
+      (setf (slot-value parent 'children) (remove node (ui-children parent) :test #'eq :count 1)
+            (slot-value parent 'children-tail) nil
             (slot-value node 'parent) nil)
+      (invalidate-measure-cache parent)
       (repair-root root)))
   node)
 
@@ -108,19 +142,72 @@
   (check-child parent child)
   (unless (eq parent (ui-parent child))
     (ui-detach child)
-    (setf (slot-value parent 'children) (append (ui-children parent) (list child))
-          (slot-value child 'parent) parent)
+    (let ((cell (list child))
+          (kids (ui-children parent)))
+      (if (null kids)
+          (setf (slot-value parent 'children) cell
+                (slot-value parent 'children-tail) cell)
+          (let ((tail (slot-value parent 'children-tail)))
+            (unless (and (consp tail) (null (cdr tail)))
+              (setf tail (last kids)))
+            (setf (cdr tail) cell
+                  (slot-value parent 'children-tail) cell)))
+      (setf (slot-value child 'parent) parent))
+    (invalidate-measure-cache parent)
     (ui-invalidate parent :layout t))
   child)
 
 (defun ui-rebuild-children (parent children)
-  (mapc (lambda (child) (check-child parent child)) children)
-  (unless (= (length children) (length (remove-duplicates children)))
-    (error "Duplicate widget in ~S" parent))
-  (dolist (child (ui-children parent))
-    (unless (member child children) (ui-detach child)))
-  (dolist (child children) (ui-attach parent child))
-  (setf (slot-value parent 'children) (copy-list children))
+  (check-type parent ui-container)
+  (cond
+    ((null children)
+     (dolist (old (ui-children parent))
+       (setf (slot-value old 'parent) nil))
+     (setf (slot-value parent 'children) nil
+           (slot-value parent 'children-tail) nil))
+    ((null (nthcdr 16 children))
+     ;; Small child lists avoid hash-table allocation while preserving atomicity.
+     (loop for tail on children
+           for child = (car tail) do
+             (check-child parent child)
+             (when (member child (cdr tail) :test #'eq)
+               (error "Duplicate widget in ~S" parent)))
+     (dolist (old (ui-children parent))
+       (unless (member old children :test #'eq)
+         (setf (slot-value old 'parent) nil)))
+     (dolist (child children)
+       (let ((old-parent (ui-parent child)))
+         (unless (eq old-parent parent)
+           (when old-parent (ui-detach child))
+           (setf (slot-value child 'parent) parent))))
+     (multiple-value-bind (head tail) (copy-children-list children)
+       (setf (slot-value parent 'children) head
+             (slot-value parent 'children-tail) tail)))
+    (t
+     ;; Large child lists run in O(N + M + D) using an eq hash table.
+     (let ((seen (make-hash-table :test #'eq :size (length children))))
+       (loop for n = parent then (ui-parent n) while n
+             do (setf (gethash n seen) :ancestor))
+       (dolist (child children)
+         (check-type child ui-node)
+         (let ((tag (gethash child seen)))
+           (when (or (typep child 'ui-root) (eq tag :ancestor))
+             (error "Invalid widget parentage for ~S" child))
+           (when (eq tag :child)
+             (error "Duplicate widget in ~S" parent))
+           (setf (gethash child seen) :child)))
+       (dolist (old (ui-children parent))
+         (unless (eq (gethash old seen) :child)
+           (setf (slot-value old 'parent) nil)))
+       (dolist (child children)
+         (let ((old-parent (ui-parent child)))
+           (unless (eq old-parent parent)
+             (when old-parent (ui-detach child))
+             (setf (slot-value child 'parent) parent))))
+       (multiple-value-bind (head tail) (copy-children-list children)
+         (setf (slot-value parent 'children) head
+               (slot-value parent 'children-tail) tail)))))
+  (invalidate-measure-cache parent)
   (repair-root (ui-root-of parent))
   parent)
 
@@ -142,8 +229,13 @@
                  (declare (ignore value)) (ui-invalidate node :layout ,layout)))))
 (invalidate-setters ui-node t ui-min-w ui-min-h ui-weight ui-label-text)
 (invalidate-setters ui-node nil ui-object ui-ptype)
-(defmethod (setf ui-visible-p) :after (value (node ui-node)) (repair-root (ui-root-of node)))
-(defmethod (setf ui-enabled-p) :after (value (node ui-node)) (repair-root (ui-root-of node)))
+(defmethod (setf ui-visible-p) :after (value (node ui-node))
+  (declare (ignore value))
+  (invalidate-measure-cache node)
+  (repair-root (ui-root-of node)))
+(defmethod (setf ui-enabled-p) :after (value (node ui-node))
+  (declare (ignore value))
+  (repair-root (ui-root-of node)))
 (defmethod (setf ui-focusable-p) :after (value (node ui-node))
   (let ((root (ui-root-of node)))
     (when (and root (not value) (eq node (ui-focused-node root))) (ui-focus root nil))))
@@ -157,8 +249,22 @@
           (setf mw (max mw cw) mh (max mh ch)))))
     (values mw mh)))
 (defmethod ui-measure :around ((node ui-node) width height)
-  (multiple-value-bind (w h) (call-next-method)
-    (values (max w (ui-min-w node)) (max h (ui-min-h node)))))
+  (let ((pass *layout-pass-id*))
+    (if (and pass
+             (eql pass (slot-value node 'measure-pass))
+             (eql width (slot-value node 'measure-avail-w))
+             (eql height (slot-value node 'measure-avail-h)))
+        (values (slot-value node 'measure-w) (slot-value node 'measure-h))
+        (multiple-value-bind (w h) (call-next-method)
+          (let ((mw (max w (ui-min-w node)))
+                (mh (max h (ui-min-h node))))
+            (when pass
+              (setf (slot-value node 'measure-pass) pass
+                    (slot-value node 'measure-avail-w) width
+                    (slot-value node 'measure-avail-h) height
+                    (slot-value node 'measure-w) mw
+                    (slot-value node 'measure-h) mh))
+            (values mw mh))))))
 (defmethod ui-layout :before ((node ui-node) x y w h)
   (setf (slot-value node 'x) x (slot-value node 'y) y
         (slot-value node 'w) (max 0 w) (slot-value node 'h) (max 0 h)))
@@ -166,36 +272,71 @@
 (defmethod ui-layout ((node ui-container) x y w h)
   (dolist (child (ui-active-children node)) (ui-layout child x y w h)))
 
+(defun translate-ui-subtree (node dx dy)
+  "Shift NODE and all of its descendants' layout coordinates by (DX, DY) with 0 B allocation."
+  (unless (and (zerop dx) (zerop dy))
+    (incf (slot-value node 'x) dx)
+    (incf (slot-value node 'y) dy)
+    (when (typep node 'ui-container)
+      (dolist (child (ui-children node))
+        (translate-ui-subtree child dx dy)))))
+
 (defun ui-draw-x (node root) (+ (root-origin-x root) (ui-x node)))
 (defun ui-draw-y (node root) (+ (root-origin-y root) (ui-y node)))
 (defun contains-point-p (node x y)
   (and (<= (ui-x node) x) (< x (+ (ui-x node) (ui-w node)))
        (<= (ui-y node) y) (< y (+ (ui-y node) (ui-h node)))))
+
+(defvar *chrome-symbol-cache* nil
+  "Small lock-free alist of (package name . symbol) entries for zero-alloc chrome lookup.")
+
 (defun chrome-function (package name)
   "Resolve optional chrome services at use time so they can be loaded or redefined live."
-  (let* ((pkg (find-package package)) (sym (and pkg (find-symbol name pkg))))
+  (let ((sym (dolist (entry *chrome-symbol-cache*)
+               (when (and (or (eq (car entry) package)
+                              (and (stringp package) (stringp (car entry))
+                                   (string= (car entry) package)))
+                          (string= (cadr entry) name))
+                 (return (cddr entry))))))
+    (unless sym
+      (let ((pkg (find-package package)))
+        (when pkg
+          (setf sym (find-symbol name pkg))
+          (when sym
+            (push (list* package name sym) *chrome-symbol-cache*)))))
     (when (and sym (fboundp sym)) (symbol-function sym))))
 
+(defmacro resolve-chrome-fn (package name)
+  "Cache the resolved symbol per call site while still fetching its live SYMBOL-FUNCTION."
+  `(let* ((cell (load-time-value (cons nil nil)))
+          (sym (car cell)))
+     (unless sym
+       (let ((pkg (find-package ,package)))
+         (when pkg
+           (setf sym (find-symbol ,name pkg))
+           (when sym (setf (car cell) sym)))))
+     (when (and sym (fboundp sym)) (symbol-function sym))))
+
 (defun chrome-finish ()
-  (let ((fn (chrome-function :generix.theme "THEME-CHROME-FINISH")))
+  (let ((fn (resolve-chrome-fn :generix.theme "THEME-CHROME-FINISH")))
     (if fn (funcall fn) :jewel-hybrid)))
 
 (defun paint-bevel (canvas x y w h base hi lo &key (bevel 2) sunken-p)
   (let ((fn (and (not (eq :flat-motif (chrome-finish)))
-                 (chrome-function :generix.canvas "CANVAS-FILL-MACHINED-BEVEL"))))
+                 (resolve-chrome-fn :generix.canvas "CANVAS-FILL-MACHINED-BEVEL"))))
     (funcall (or fn #'canvas-fill-bevel-rect) canvas x y w h base hi lo
              :bevel bevel :sunken-p sunken-p)))
 
 (defun draw-icon (canvas id x y size)
-  (let ((fn (and id (chrome-function :generix.icons "CANVAS-DRAW-ICON"))))
+  (let ((fn (and id (resolve-chrome-fn :generix.icons "CANVAS-DRAW-ICON"))))
     (when fn (funcall fn canvas id x y :size size) t)))
 
 (defun play-sound (kind)
-  (let ((fn (chrome-function :generix.sound "PLAY-UI-SOUND")))
+  (let ((fn (resolve-chrome-fn :generix.sound "PLAY-UI-SOUND")))
     (when fn (funcall fn kind))))
 
 (defun draw-reticle (canvas x y w h color)
-  (let ((fn (chrome-function :generix.canvas "CANVAS-DRAW-CORNER-RETICLE"))
+  (let ((fn (resolve-chrome-fn :generix.canvas "CANVAS-DRAW-CORNER-RETICLE"))
         (arm (min 6 (floor w 2) (floor h 2))))
     (when (plusp arm)
       (if fn (funcall fn canvas x y w h color :arm arm :thickness (min 2 arm))
@@ -245,7 +386,14 @@
 (defmethod ui-hit-test ((node ui-node) x y) node)
 (defmethod ui-hit-test ((node ui-container) x y)
   ;; Reverse paint order gives overlapping siblings a single unambiguous owner.
-  (or (loop for child in (reverse (ui-active-children node)) thereis (ui-hit-test child x y)) node))
+  ;; Scanning forward and keeping the last hit returns the exact topmost match
+  ;; with 0 B allocation and O(1) stack depth regardless of child count.
+  (let ((hit nil))
+    (dolist (child (ui-active-children node))
+      (when (and (ui-visible-p child) (ui-enabled-p child) (contains-point-p child x y))
+        (let ((candidate (ui-hit-test child x y)))
+          (when candidate (setf hit candidate)))))
+    (or hit node)))
 (defmethod ui-handle-pointer ((node ui-node) phase x y button mods) nil)
 (defmethod ui-handle-key ((node ui-node) kc ks mods state) nil)
 (defmethod ui-handle-scroll ((node ui-node) dx dy discrete) nil)
@@ -273,8 +421,9 @@
   (when (or (root-layout-dirty-p root) (not (eql (root-layout-theme root) (theme-generation)))
             (/= w (ui-w root)) (/= h (ui-h root)))
     (setf (root-layout-dirty-p root) nil)
-    (handler-case (progn (ui-measure root w h) (ui-layout root 0 0 w h))
-      (error (c) (setf (root-layout-dirty-p root) t) (error c)))
+    (let ((*layout-pass-id* (next-layout-pass-id)))
+      (handler-case (progn (ui-measure root w h) (ui-layout root 0 0 w h))
+        (error (c) (setf (root-layout-dirty-p root) t) (error c))))
     (setf (root-layout-theme root) (theme-generation))
     (incf (ui-layout-count root))))
 

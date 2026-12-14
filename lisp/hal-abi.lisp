@@ -356,6 +356,20 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
   (out-buf sb-sys:system-area-pointer)
   (cap (sb-alien:unsigned 32)))
 
+(sb-alien:define-alien-routine ("hal_clipboard_set_data" %hal-clipboard-set-data)
+    sb-alien:int
+  (ctx sb-sys:system-area-pointer)
+  (mime-type sb-alien:c-string)
+  (data sb-sys:system-area-pointer)
+  (len (sb-alien:unsigned 32)))
+
+(sb-alien:define-alien-routine ("hal_clipboard_get_data" %hal-clipboard-get-data)
+    sb-alien:int
+  (ctx sb-sys:system-area-pointer)
+  (mime-type sb-alien:c-string)
+  (out-buf sb-sys:system-area-pointer)
+  (cap (sb-alien:unsigned 32)))
+
 (sb-alien:define-alien-routine ("hal_set_xkb_options" %hal-set-xkb-options)
     sb-alien:int
   (ctx sb-sys:system-area-pointer)
@@ -780,6 +794,61 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
                  (setf (aref octets i) (sb-sys:sap-ref-8 sap i)))
                (sb-ext:octets-to-string octets :external-format :utf-8))))
       (sb-alien:free-alien buf))))
+
+(defvar *clipboard-data-fallback* (make-hash-table :test #'eq)
+  "Fallback binary MIME clipboard map for backends/DSOs without hal_clipboard_set_data.")
+
+(defgeneric backend-clipboard-set-data (backend mime-type octets)
+  (:documentation "Publish binary OCTETS with MIME-TYPE (e.g. \"image/png\") onto the Wayland clipboard."))
+
+(defgeneric backend-clipboard-get-data (backend mime-type)
+  (:documentation "Return binary octets for MIME-TYPE from the Wayland clipboard, or NIL if absent."))
+
+(defmethod backend-clipboard-set-data (backend mime-type octets)
+  (let ((bytes (if (typep octets '(simple-array (unsigned-byte 8) (*)))
+                   (copy-seq octets)
+                   (coerce octets '(simple-array (unsigned-byte 8) (*))))))
+    (setf (gethash backend *clipboard-data-fallback*) (cons (or mime-type "application/octet-stream") bytes))
+    (length bytes)))
+
+(defmethod backend-clipboard-get-data (backend mime-type)
+  (let ((entry (gethash backend *clipboard-data-fallback*)))
+    (when (and entry (or (null mime-type) (zerop (length mime-type))
+                         (string= (car entry) mime-type)))
+      (copy-seq (cdr entry)))))
+
+(defmethod backend-clipboard-set-data ((backend c-hal-backend) mime-type octets)
+  (let* ((bytes (if (typep octets '(simple-array (unsigned-byte 8) (*)))
+                    octets
+                    (coerce octets '(simple-array (unsigned-byte 8) (*)))))
+         (len (length bytes))
+         (mime (or mime-type "application/octet-stream")))
+    (if (sb-sys:find-foreign-symbol-address "hal_clipboard_set_data")
+        (let ((buf (sb-alien:make-alien (sb-alien:unsigned 8) (max 1 len))))
+          (unwind-protect
+               (let ((sap (sb-alien:alien-sap buf)))
+                 (dotimes (i len)
+                   (setf (sb-sys:sap-ref-8 sap i) (aref bytes i)))
+                 (%hal-clipboard-set-data (c-hal-backend-ctx backend) mime sap len))
+            (sb-alien:free-alien buf)))
+        (call-next-method))))
+
+(defmethod backend-clipboard-get-data ((backend c-hal-backend) mime-type)
+  (let ((mime (or mime-type "")))
+    (if (sb-sys:find-foreign-symbol-address "hal_clipboard_get_data")
+        (let ((total (%hal-clipboard-get-data (c-hal-backend-ctx backend) mime (sb-sys:int-sap 0) 0)))
+          (when (> total 0)
+            (let ((buf (sb-alien:make-alien (sb-alien:unsigned 8) total)))
+              (unwind-protect
+                   (let* ((sap (sb-alien:alien-sap buf))
+                          (n (%hal-clipboard-get-data (c-hal-backend-ctx backend) mime sap total)))
+                     (when (> n 0)
+                       (let ((out (make-array n :element-type '(unsigned-byte 8))))
+                         (dotimes (i n)
+                           (setf (aref out i) (sb-sys:sap-ref-8 sap i)))
+                         out)))
+                (sb-alien:free-alien buf)))))
+        (call-next-method))))
 
 (defmethod backend-set-cursor-shape ((backend c-hal-backend) seat-id shape)
   (%hal-cursor-set-shape (c-hal-backend-ctx backend) seat-id shape))
