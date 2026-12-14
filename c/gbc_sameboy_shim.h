@@ -262,6 +262,22 @@ int32_t  gx_gbc_battery_size(gx_gbc_t *ctx);
 int32_t  gx_gbc_load_battery(gx_gbc_t *ctx, const char *path);
 int32_t  gx_gbc_save_battery(gx_gbc_t *ctx, const char *path);
 
+/* Code/Data Logger (CDL) per-ROM-byte flags & API (additive ABI v1) */
+enum gx_gbc_cdl_flags {
+    GX_GBC_CDL_CODE        = 0x01u,
+    GX_GBC_CDL_DATA        = 0x02u,
+    GX_GBC_CDL_TARGET      = 0x04u,
+    GX_GBC_CDL_ENTRY       = 0x08u,
+    GX_GBC_CDL_BANK_SWITCH = 0x10u
+};
+
+int32_t  gx_gbc_cdl_start(gx_gbc_t *ctx);
+void     gx_gbc_cdl_stop(gx_gbc_t *ctx);
+void     gx_gbc_cdl_reset(gx_gbc_t *ctx);
+int32_t  gx_gbc_cdl_active(gx_gbc_t *ctx);
+uint32_t gx_gbc_cdl_size(gx_gbc_t *ctx);
+int32_t  gx_gbc_cdl_copy(gx_gbc_t *ctx, uint8_t *out_flags, uint32_t cap);
+
 #ifdef __cplusplus
 }
 #endif
