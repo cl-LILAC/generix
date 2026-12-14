@@ -103,6 +103,9 @@ struct gx_gbc_instance {
     uint32_t cdl_last_exec_off;
     bool     cdl_active;
     bool     cdl_has_last_exec;
+
+    /* PPU layer visibility mask (GX_GBC_LAYER_BG | OBJ | WINDOW) */
+    uint32_t layer_mask;
 };
 
 /* -------------------------------------------------------------------------
@@ -586,6 +589,15 @@ static void gx_sync_callbacks(gx_gbc_t *ctx)
     GB_set_write_memory_callback(ctx->gb, (ctx->wp_write_count > 0 || ctx->cdl_active) ? gx_write_mem_cb : NULL);
 }
 
+static void gx_apply_layer_mask(gx_gbc_t *ctx)
+{
+    if (!ctx || !ctx->gb) {
+        return;
+    }
+    GB_set_background_rendering_disabled(ctx->gb, (ctx->layer_mask & GX_GBC_LAYER_BG) == 0u);
+    GB_set_object_rendering_disabled(ctx->gb, (ctx->layer_mask & GX_GBC_LAYER_OBJ) == 0u);
+}
+
 static uint32_t gx_finalize_stop(gx_gbc_t *ctx, uint32_t default_reason,
                                  uint64_t cycles_run, gx_gbc_stop_info_t *out_stop)
 {
@@ -691,6 +703,8 @@ gx_gbc_t *gx_gbc_create(int32_t model)
 
     ctx->next_bp_id = 1;
     ctx->next_wp_id = 1;
+    ctx->layer_mask = GX_GBC_LAYER_ALL;
+    gx_apply_layer_mask(ctx);
     gx_clear_framebuffer(ctx);
     return ctx;
 }
@@ -747,6 +761,7 @@ int32_t gx_gbc_load_rom(gx_gbc_t *ctx, const char *path)
     GB_reset(ctx->gb);
     gx_cdl_free(ctx);
     gx_sync_callbacks(ctx);
+    gx_apply_layer_mask(ctx);
     ctx->total_cycles = 0;
     ctx->frame_count = 0;
     ctx->stop_latched = false;
@@ -764,6 +779,7 @@ int32_t gx_gbc_load_rom_buffer(gx_gbc_t *ctx, const uint8_t *buf, size_t len)
     GB_reset(ctx->gb);
     gx_cdl_free(ctx);
     gx_sync_callbacks(ctx);
+    gx_apply_layer_mask(ctx);
     ctx->total_cycles = 0;
     ctx->frame_count = 0;
     ctx->stop_latched = false;
@@ -797,6 +813,7 @@ void gx_gbc_reset(gx_gbc_t *ctx, int32_t quick)
     } else {
         GB_reset(ctx->gb);
     }
+    gx_apply_layer_mask(ctx);
     ctx->total_cycles = 0;
     ctx->frame_count = 0;
     ctx->stop_latched = false;
@@ -819,6 +836,7 @@ void gx_gbc_switch_model(gx_gbc_t *ctx, int32_t model)
     GB_apu_set_sample_callback(ctx->gb, gx_sample_cb);
     gx_gbc_clear_audio(ctx);
     gx_sync_callbacks(ctx);
+    gx_apply_layer_mask(ctx);
     ctx->total_cycles = 0;
     ctx->frame_count = 0;
     ctx->stop_latched = false;
@@ -2126,4 +2144,25 @@ void gx_gbc_seed_random(uint64_t seed)
 {
     GB_random_set_enabled(true);
     GB_random_seed(seed);
+}
+
+/* -------------------------------------------------------------------------
+ * PPU Layer Visibility Toggles (Additive ABI v1)
+ * ------------------------------------------------------------------------- */
+
+void gx_gbc_set_layer_mask(gx_gbc_t *ctx, uint32_t mask)
+{
+    if (!ctx) {
+        return;
+    }
+    ctx->layer_mask = mask & GX_GBC_LAYER_ALL;
+    gx_apply_layer_mask(ctx);
+}
+
+uint32_t gx_gbc_get_layer_mask(gx_gbc_t *ctx)
+{
+    if (!ctx) {
+        return GX_GBC_LAYER_ALL;
+    }
+    return ctx->layer_mask;
 }
