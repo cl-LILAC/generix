@@ -154,6 +154,18 @@
 (defparameter *%mcp-protocol-version* "2025-06-18")
 (defparameter *%mcp-server-name* "generix-gbc-studio")
 (defparameter *%mcp-server-version* "0.1.0")
+(defparameter *gbc-mcp-max-line-bytes* (* 2 1024 1024)
+  "Maximum allowed UTF-8 byte length of a single JSON-RPC request line on the MCP socket.")
+(defparameter *gbc-mcp-line-timeout* 5.0d0
+  "Maximum seconds to wait for the remainder of a partial JSON-RPC request line.")
+(defparameter *gbc-mcp-max-frame-steps* 600
+  "Maximum frames executed in a single gbc_step frame call to prevent compositor stalls.")
+(defparameter *gbc-mcp-max-scanline-steps* 4096
+  "Maximum scanlines executed in a single gbc_step scanline call.")
+(defparameter *gbc-mcp-max-insn-steps* 100000
+  "Maximum instructions executed in a single gbc_step instruction call.")
+(defparameter *gbc-mcp-max-cycles* 25165824
+  "Maximum SM83 cycles executed in a single gbc_step until_break call (~6s emulated).")
 
 (defvar *gbc-mcp-socket-path* nil
   "Optional override Unix socket path for Generix GBC Studio MCP server.")
@@ -286,8 +298,8 @@ through the compositor main-loop eval mailbox."
        (loop for item across val do
          (unless (stringp item)
            (%invalid-params "Each button name must be a string, got ~S" item))
-         (let* ((kw (intern (string-upcase (string-trim '(#\Space #\Tab) item)) :keyword))
-                (pair (assoc kw *gbc-key-names*)))
+         (let* ((kw (find-symbol (string-upcase (string-trim '(#\Space #\Tab) item)) :keyword))
+                (pair (and kw (assoc kw *gbc-key-names*))))
            (unless pair
              (%invalid-params "Unknown button name: ~S" item))
            (setf mask (logior mask (cdr pair)))))
@@ -705,6 +717,16 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
     (unless (and (integerp max-cycles) (>= max-cycles 1))
       (%invalid-params "max_cycles must be a positive integer"))
     (let* ((mode (string-downcase mode-raw))
+           (effective-count
+             (cond
+               ((string= mode "frame") (min count *gbc-mcp-max-frame-steps*))
+               ((string= mode "scanline") (min count *gbc-mcp-max-scanline-steps*))
+               ((string= mode "instruction") (min count *gbc-mcp-max-insn-steps*))
+               (t count)))
+           (effective-max-cycles (min max-cycles *gbc-mcp-max-cycles*))
+           (clamped-p (or (/= effective-count count)
+                          (and (string= mode "until_break")
+                               (/= effective-max-cycles max-cycles))))
            (prev-mask (gbc-key-mask m))
            (ev nil))
       (unless (member mode '("frame" "instruction" "scanline" "until_break") :test #'string=)
@@ -716,30 +738,31 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
              (setf ev
                    (cond
                      ((string= mode "frame")
-                      (if (= count 1)
+                      (if (= effective-count 1)
                           (gbc-step-frame m)
-                          (gbc-step-frames m count)))
+                          (gbc-step-frames m effective-count)))
                      ((string= mode "instruction")
                       (let ((last (make-gbc-stop-event :reason :step)))
-                        (dotimes (i count last)
+                        (dotimes (i effective-count last)
                           (setf last (gbc-step-instruction m))
                           (when (member (stop-reason last)
                                         '(:breakpoint :watchpoint-read :watchpoint-write :error))
                             (return last)))))
                      ((string= mode "scanline")
                       (let ((last (make-gbc-stop-event :reason :scanline)))
-                        (dotimes (i count last)
+                        (dotimes (i effective-count last)
                           (setf last (gbc-step-scanline m))
                           (when (member (stop-reason last)
                                         '(:breakpoint :watchpoint-read :watchpoint-write :error))
                             (return last)))))
                      ((string= mode "until_break")
-                      (gbc-run-until-break m :max-cycles max-cycles)))))
+                      (gbc-run-until-break m :max-cycles effective-max-cycles)))))
         (when has-buttons
           (setf (gbc-key-mask m) prev-mask)))
       (let ((cpu (gbc-snapshot-cpu m)))
         (%jobj "mode" mode
-               "count" count
+               "count" effective-count
+               "clamped" (%jbool clamped-p)
                "stop_event" (%stop-event->json ev)
                "frame_count" (cpu-frame-count cpu)
                "total_cycles" (cpu-total-cycles cpu)
@@ -1274,30 +1297,97 @@ Returns the encoded JSON response line, or NIL for notifications/blank lines."
 ;;; 7. Unix Domain Socket Listener Lifecycle
 ;;; ---------------------------------------------------------------------------
 
+(defun %mcp-monotonic-seconds ()
+  (/ (get-internal-real-time)
+     (float internal-time-units-per-second 1.0d0)))
+
+(defun %mcp-send-octets (sock octets)
+  (let ((total (length octets))
+        (sent 0)
+        (fd (sb-bsd-sockets:socket-file-descriptor sock))
+        (deadline (+ (%mcp-monotonic-seconds) *gbc-mcp-line-timeout*)))
+    (loop while (< sent total) do
+      (let ((rem (- deadline (%mcp-monotonic-seconds))))
+        (when (<= rem 0.0d0) (error "Timed out writing MCP response"))
+        (sb-sys:wait-until-fd-usable fd :output (min 0.25d0 rem)))
+      (let* ((slice (if (zerop sent) octets (subseq octets sent)))
+             (n (handler-case (sb-bsd-sockets:socket-send sock slice (length slice) :nosignal t)
+                  (sb-bsd-sockets:interrupted-error () nil)
+                  (sb-bsd-sockets:try-again-error () nil))))
+        (cond ((null n))
+              ((> n 0) (incf sent n))
+              (t (error "Short write to MCP client")))))))
+
 (defun %serve-mcp-client (server client-sock)
-  (let ((stream nil))
-    (unwind-protect
-         (handler-case
-             (progn
-               (setf (sb-bsd-sockets:non-blocking-mode client-sock) nil
-                     stream (sb-bsd-sockets:socket-make-stream
-                             client-sock
-                             :input t :output t
-                             :element-type 'character
-                             :external-format :utf-8
-                             :buffering :line))
-               (loop while (mcp-server-running-p server)
-                     for line = (read-line stream nil :eof)
-                     until (eq line :eof)
-                     do (let ((resp (%handle-mcp-json-line-internal
-                                     server line :from-worker-thread t)))
-                          (when resp
-                            (write-string resp stream)
-                            (write-char #\Newline stream)
-                            (finish-output stream)))))
-           (error () nil))
-      (when stream (ignore-errors (close stream)))
-      (ignore-errors (sb-bsd-sockets:socket-close client-sock)))))
+  (let ((fd (sb-bsd-sockets:socket-file-descriptor client-sock))
+        (line-buf (make-array 512 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+        (chunk (make-array 4096 :element-type '(unsigned-byte 8)))
+        (chunk-pos 0)
+        (chunk-end 0)
+        (max-bytes (max 1024 *gbc-mcp-max-line-bytes*)))
+    (labels ((send-line (text)
+               (let ((octets (sb-ext:string-to-octets
+                              (concatenate 'string text (string #\Newline))
+                              :external-format :utf-8)))
+                 (%mcp-send-octets client-sock octets)))
+             (read-bounded-line ()
+               (setf (fill-pointer line-buf) 0)
+               (let ((partial-deadline nil))
+                 (loop
+                   ;; Drain any buffered bytes from previous recv() first.
+                   (loop while (< chunk-pos chunk-end) do
+                     (let ((b (aref chunk chunk-pos)))
+                       (incf chunk-pos)
+                       (when (= b 10)
+                         (return-from read-bounded-line
+                           (sb-ext:octets-to-string line-buf :external-format :utf-8)))
+                       (when (>= (fill-pointer line-buf) max-bytes)
+                         (return-from read-bounded-line :oversized))
+                       (vector-push-extend b line-buf)
+                       (unless partial-deadline
+                         (setf partial-deadline (+ (%mcp-monotonic-seconds) *gbc-mcp-line-timeout*)))))
+                   (unless (mcp-server-running-p server)
+                     (return-from read-bounded-line :eof))
+                   (when (and partial-deadline (>= (%mcp-monotonic-seconds) partial-deadline))
+                     (return-from read-bounded-line :timeout))
+                   (let ((wait-sec (if partial-deadline
+                                       (min 0.1d0 (max 0.005d0 (- partial-deadline (%mcp-monotonic-seconds))))
+                                       0.1d0)))
+                     (when (sb-sys:wait-until-fd-usable fd :input wait-sec)
+                       (multiple-value-bind (_data n)
+                           (handler-case (sb-bsd-sockets:socket-receive client-sock chunk (length chunk))
+                             (sb-bsd-sockets:interrupted-error () (values nil :retry))
+                             (sb-bsd-sockets:try-again-error () (values nil :retry))
+                             (sb-bsd-sockets:socket-error () (values nil 0)))
+                         (declare (ignore _data))
+                         (cond
+                           ((or (null n) (eq n :retry)))
+                           ((zerop n)
+                            (return-from read-bounded-line
+                              (if (plusp (fill-pointer line-buf))
+                                  (sb-ext:octets-to-string line-buf :external-format :utf-8)
+                                  :eof)))
+                           (t
+                            (setf chunk-pos 0 chunk-end n))))))))))
+      (unwind-protect
+           (handler-case
+               (progn
+                 (setf (sb-bsd-sockets:non-blocking-mode client-sock) t)
+                 (loop while (mcp-server-running-p server)
+                       for line = (read-bounded-line)
+                       until (member line '(:eof :timeout))
+                       do (cond
+                            ((eq line :oversized)
+                             (send-line (%json-encode
+                                         (%jsonrpc-error nil -32600
+                                                         "Invalid Request: line exceeds maximum byte limit")))
+                             (return))
+                            (t
+                             (let ((resp (%handle-mcp-json-line-internal
+                                          server line :from-worker-thread t)))
+                               (when resp (send-line resp)))))))
+             (error () nil))
+        (ignore-errors (sb-bsd-sockets:socket-close client-sock))))))
 
 (defun %mcp-accept-loop (server)
   (let ((sock (%mcp-server-socket server)))
@@ -1327,7 +1417,10 @@ Returns the encoded JSON response line, or NIL for notifications/blank lines."
 
 (defun start-gbc-mcp-server (&key machine socket-path)
   "Start the Generix GBC Studio JSON-RPC 2.0 MCP server on a Unix domain socket.
+Stops any existing running *GBC-MCP-SERVER* first to prevent leaked listener threads/sockets.
 Returns the GBC-MCP-SERVER instance and stores it in *GBC-MCP-SERVER*."
+  (when *gbc-mcp-server*
+    (stop-gbc-mcp-server *gbc-mcp-server*))
   (let* ((path (let ((p (or socket-path (default-gbc-mcp-socket-path))))
                  (if (pathnamep p) (namestring p) p)))
          (sock (make-instance 'sb-bsd-sockets:local-socket :type :stream))

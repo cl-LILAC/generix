@@ -436,6 +436,8 @@
    (picker-mode         :initform :files :accessor %studio-picker-mode)
    (picker-show-all-p   :initform nil :accessor %studio-picker-show-all-p)
    (picker-entries      :initform nil :accessor gbc-studio-picker-entries)
+   (picker-scan-cache-key :initform nil :accessor %studio-picker-scan-cache-key)
+   (picker-scan-cache   :initform nil :accessor %studio-picker-scan-cache)
    (picker-selected     :initform nil :accessor %studio-picker-selected)
    (picker-last-clicked :initform nil :accessor %studio-picker-last-clicked)
    ;; Rewind ring buffer & Linux evdev gamepad state (0 B when paused/idle)
@@ -2375,6 +2377,29 @@ Returns a plist (:TITLE :CGB-MODE :MBC :ROM-KIB :RAM-KIB :HEADER-OK-P :FILE-BYTE
                                 :size "LIVE"
                                 :sym-note "LISP")))))))
 
+(defun %picker-file-size (path)
+  "Return file size in bytes using stat(2) without opening the file."
+  (handler-case (sb-posix:stat-size (sb-posix:stat (sb-ext:native-namestring path)))
+    (error ()
+      (handler-case
+          (with-open-file (in path :element-type '(unsigned-byte 8))
+            (file-length in))
+        (error () nil)))))
+
+(defun %picker-filter-entries (entries filter &key match-path-p)
+  "Filter cached picker entry plists in memory without re-scanning the filesystem."
+  (let ((q (string-trim '(#\Space #\Tab) (or filter ""))))
+    (if (zerop (length q))
+        entries
+        (loop for e in entries
+              for kind = (getf e :kind)
+              for name = (or (getf e :name) "")
+              when (or (and (eq kind :dir) (string= name "../"))
+                       (search q (if (eq kind :dir) (string-right-trim "/" name) name) :test #'char-equal)
+                       (and match-path-p (getf e :path)
+                            (search q (namestring (getf e :path)) :test #'char-equal)))
+                collect e))))
+
 (defun %picker-scan-directory (dir &key filter show-all-p)
   "Scan DIR safely and return picker entry plists sorted (parent, dirs, matching files)."
   (let* ((resolved (or (%resolve-existing-dir dir) (user-homedir-pathname)))
@@ -2407,10 +2432,7 @@ Returns a plist (:TITLE :CGB-MODE :MBC :ROM-KIB :RAM-KIB :HEADER-OK-P :FILE-BYTE
             (when (and fname (not (and (plusp (length fname)) (char= (char fname 0) #\.)))
                        (or show-all-p (%rom-extension-p f))
                        (match-p fname))
-              (let* ((fsize (handler-case
-                                (with-open-file (in f :element-type '(unsigned-byte 8))
-                                  (file-length in))
-                              (error () nil)))
+              (let* ((fsize (%picker-file-size f))
                      (ext (string-upcase (or (pathname-type f) "FILE")))
                      (sym (and (%rom-extension-p f)
                                (%safe-fcall 'auto-discover-symbol-file (namestring f)))))
@@ -2436,10 +2458,7 @@ Returns a plist (:TITLE :CGB-MODE :MBC :ROM-KIB :RAM-KIB :HEADER-OK-P :FILE-BYTE
                     (or (zerop (length q))
                         (search q fname :test #'char-equal)
                         (search q p :test #'char-equal)))
-            collect (let ((fsize (handler-case
-                                     (with-open-file (in pn :element-type '(unsigned-byte 8))
-                                       (file-length in))
-                                   (error () nil)))
+            collect (let ((fsize (%picker-file-size pn))
                           (sym (%safe-fcall 'auto-discover-symbol-file p)))
                       (list :kind :file
                             :path pn
@@ -2483,16 +2502,28 @@ Returns a plist (:TITLE :CGB-MODE :MBC :ROM-KIB :RAM-KIB :HEADER-OK-P :FILE-BYTE
             (t (format nil "File: ~A" p)))))
        (t (format nil "Directory: ~A" (namestring (getf sel :path))))))))
 
-(defun %studio-picker-refresh (app)
-  "Rebuild picker table rows and path bar for APP."
+(defun %studio-picker-refresh (app &key (rescan-p t))
+  "Rebuild picker table rows and path bar for APP. When RESCAN-P is NIL and the
+directory/mode cache key matches, filters the cached scan in memory without I/O."
   (let* ((mode (%studio-picker-mode app))
          (dir (or (%studio-picker-directory app) (%default-picker-directory app)))
          (filter (%studio-picker-filter app))
+         (show-all (%studio-picker-show-all-p app))
+         (cache-key (list mode (and dir (namestring dir)) show-all))
+         (raw-entries
+           (if (and (not rescan-p) (equal cache-key (%studio-picker-scan-cache-key app)))
+               (%studio-picker-scan-cache app)
+               (let ((scanned (case mode
+                                (:recent (%picker-recent-entries :filter ""))
+                                (:chroma (%chroma-builtin-program-entries))
+                                (otherwise (%picker-scan-directory dir :filter "" :show-all-p show-all)))))
+                 (setf (%studio-picker-scan-cache-key app) cache-key
+                       (%studio-picker-scan-cache app) scanned)
+                 scanned)))
          (entries (case mode
-                    (:recent (%picker-recent-entries :filter filter))
-                    (:chroma (%chroma-builtin-program-entries))
-                    (otherwise (%picker-scan-directory dir :filter filter
-                                                       :show-all-p (%studio-picker-show-all-p app)))))
+                    (:chroma raw-entries)
+                    (:recent (%picker-filter-entries raw-entries filter :match-path-p t))
+                    (otherwise (%picker-filter-entries raw-entries filter))))
          (table (%studio-widget app :picker-table))
          (dir-input (%studio-widget app :picker-dir-input))
          (all-btn (%studio-widget app :btn-picker-all)))
@@ -2766,7 +2797,7 @@ already-selected ROM row, or clicking any directory), loads or enters it."
       (let ((next (or text "")))
         (unless (string= next (%studio-picker-filter app))
           (setf (%studio-picker-filter app) next)
-          (%studio-picker-refresh app))))))
+          (%studio-picker-refresh app :rescan-p nil))))))
 
 (defmethod initialize-instance :after ((app gbc-studio-app) &key sym-path)
   (unless (studio-machine app)

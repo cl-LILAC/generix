@@ -35,6 +35,10 @@
 (defgeneric record-note-edit (app buffer))
 (defgeneric save-document (app buffer &key force)
   (:documentation "Save BUFFER. FORCE explicitly permits replacing an externally changed local page."))
+(defgeneric buffer-evictable-p (app buffer)
+  (:documentation "True when BUFFER may be evicted from APP's bounded LRU document list."))
+(defgeneric note-buffer-evicted (app buffer)
+  (:method ((app t) buffer) (declare (ignore buffer)) nil))
 
 ;;; Terminal/Lisp-Shell and lilac-logd hooks filled by workbench-terminal.lisp and workbench-logs.lisp.
 (defgeneric active-terminal-view (app &optional kind)
@@ -1181,6 +1185,8 @@ One column stays free for the cursor after the last character of a row."
   (values 240 (* 24 (+ (length (ui-children table)) (if (generix.ui::table-headers table) 1 0)))))
 
 (defvar *last-doc-reference* 0)
+(defparameter *doc-splices-limit* 64
+  "Maximum number of documentation presentation references retained per Workbench.")
 (defun splice-doc-object (app object)
   ;; Evaluation IDs are positive. Documentation references retain the exact
   ;; object even if a registry subsequently replaces the descriptor.
@@ -1190,6 +1196,10 @@ One column stays free for the cursor after the last character of a row."
                    (let ((id (decf *last-doc-reference*)))
                      (push id (doc-splices app))
                      (setf (gethash id *live-results*) object)
+                     (let ((tail (nthcdr (max 0 (1- *doc-splices-limit*)) (doc-splices app))))
+                       (when tail
+                         (dolist (old (cdr tail)) (remhash old *live-results*))
+                         (setf (cdr tail) nil)))
                      (format nil "(generix.workbench:result-object ~D)" id)))))
     (unless (eq :code (workbench-mode app)) (select-mode app :code))
     (ed:buffer-insert-text (code-buffer view) text)
@@ -1413,8 +1423,43 @@ One column stays free for the cursor after the last character of a row."
               (ui-label-text (widget app :document-name)) (buffer-display-name b))
         (refresh-file-indicator app)))))
 
+(defparameter *documents-lru-limit* 32
+  "Maximum number of unmodified, non-active, unpinned buffers retained in (DOCUMENTS APP).")
+
+(defmethod buffer-evictable-p ((app workbench-app) buffer)
+  (let ((view (workbench-code app)))
+    (and (not (ed:buffer-modified-p buffer))
+         (not (and view (slot-boundp view 'buffer) (eq buffer (code-buffer view))))
+         (not (buffer-lesson app buffer))
+         (not (and (active-job app) (slot-boundp app 'submission-buffer)
+                   (eq buffer (submission-buffer app))))
+         (not (let ((path (ed:buffer-pathname buffer)))
+                (and path (fboundp 'workbench-pin-p)
+                     (funcall 'workbench-pin-p :file (namestring path))))))))
+
+(defun %trim-documents-lru (app &optional keep-buffer)
+  "Evict oldest unmodified, non-active, unpinned buffers beyond *DOCUMENTS-LRU-LIMIT*."
+  (let ((evictable-kept 0)
+        (kept nil)
+        (evicted nil))
+    (dolist (b (documents app))
+      (cond ((or (eq b keep-buffer) (not (buffer-evictable-p app b)))
+             (push b kept))
+            ((< evictable-kept *documents-lru-limit*)
+             (incf evictable-kept)
+             (push b kept))
+            (t
+             (push b evicted))))
+    (when evicted
+      (setf (documents app) (nreverse kept))
+      (dolist (old evicted)
+        (remhash old (file-versions app))
+        (note-buffer-evicted app old)))))
+
 (defun register-buffer (app buffer)
-  (pushnew buffer (documents app))
+  ;; Keep (documents app) ordered most-recently-used first, bounded by *documents-lru-limit*.
+  (setf (documents app) (cons buffer (remove buffer (documents app) :test #'eq)))
+  (%trim-documents-lru app buffer)
   (refresh-buffer-list app))
 
 (defun buffer-lesson (app buffer)
@@ -2312,6 +2357,10 @@ A live reload calls this for a window that was laid out by an earlier version."
     (ev:close-evaluator (evaluator app))
     (dolist (entry (lessons app)) (tour:close-lesson (cdr entry)))
     (dolist (chip (results app)) (remhash (chip-job-id chip) *live-results*))
+    (let* ((pkg (find-package :generix.switchyard))
+           (fn (and pkg (find-symbol "PRUNE-EMBEDDED-DESKS-FOR-ROOT" pkg))))
+      (when (and fn (fboundp fn))
+        (funcall fn (ui-app-root app))))
     (setf (active-job app) nil (active-owner app) nil (results app) nil)
     (when (on-close app) (funcall (shiftf (on-close app) nil) win))
     (setf (window-source app) (constantly nil) (repaint-workspace app) nil)))

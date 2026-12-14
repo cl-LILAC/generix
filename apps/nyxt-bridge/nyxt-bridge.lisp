@@ -30,7 +30,11 @@
   "Override the local Nyxt socket path, or use (:tcp PORT) for a loopback
 raw Lisp evaluator returning one printed result line (not a Swank port).")
 (defvar *nyxt-timeout* 2)
+(defvar *nyxt-event-read-timeout* 2.0d0
+  "Maximum seconds to wait for a complete event line from a peer on the reverse event socket.")
 (defconstant +reply-limit+ 524288)
+(defvar *nyxt-event-max-bytes* +reply-limit+
+  "Maximum bytes accepted for a single reverse event line.")
 (define-condition oversized-reply (error) ()
   (:report "Nyxt reply exceeds the 512 KiB limit."))
 
@@ -59,17 +63,44 @@ raw Lisp evaluator returning one printed result line (not a Swank port).")
              (incf offset count))
     (sock:socket-shutdown socket :direction :output)))
 
-(defun receive-line (socket)
-  (let ((bytes (make-array 256 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
-        (chunk (make-array 4096 :element-type '(unsigned-byte 8))))
-    (loop
-      (multiple-value-bind (data size) (sock:socket-receive socket chunk nil)
-        (unless (and size (plusp size)) (error "Truncated Nyxt reply"))
-        (dotimes (i size)
-          (when (= (aref data i) 10)
-            (return-from receive-line (sb-ext:octets-to-string bytes :external-format :utf-8)))
-          (when (>= (length bytes) +reply-limit+) (error 'oversized-reply))
-          (vector-push-extend (aref data i) bytes))))))
+(defun %nyxt-monotonic-seconds ()
+  (/ (get-internal-real-time)
+     (float internal-time-units-per-second 1.0d0)))
+
+(defun receive-line (socket &key (timeout *nyxt-timeout*) (max-bytes +reply-limit+))
+  "Read a single UTF-8 newline-terminated line from SOCKET with bounded timeout and byte limit."
+  (let* ((bytes (make-array 256 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+         (chunk (make-array 4096 :element-type '(unsigned-byte 8)))
+         (fd (sock:socket-file-descriptor socket))
+         (deadline (when timeout (+ (%nyxt-monotonic-seconds) (float timeout 1.0d0))))
+         (limit (max 1 (or max-bytes +reply-limit+)))
+         (prev-nb (ignore-errors (sock:non-blocking-mode socket))))
+    (unwind-protect
+         (progn
+           (ignore-errors (setf (sock:non-blocking-mode socket) t))
+           (loop
+             (when deadline
+               (let ((remaining (- deadline (%nyxt-monotonic-seconds))))
+                 (when (<= remaining 0.0d0)
+                   (error "Timed out reading Nyxt line"))
+                 (unless (sb-sys:wait-until-fd-usable fd :input remaining)
+                   (error "Timed out reading Nyxt line"))))
+             (multiple-value-bind (data size)
+                 (handler-case (sock:socket-receive socket chunk nil)
+                   (sock:interrupted-error () (values nil :retry))
+                   (sock:try-again-error () (values nil :retry)))
+               (cond
+                 ((or (eq size :retry) (null size))
+                  ;; Spurious wakeup / EAGAIN on non-blocking socket: wait again until deadline.
+                  (unless deadline (sb-sys:wait-until-fd-usable fd :input 0.05)))
+                 ((zerop size) (error "Truncated Nyxt reply"))
+                 (t
+                  (dotimes (i size)
+                    (when (= (aref data i) 10)
+                      (return-from receive-line (sb-ext:octets-to-string bytes :external-format :utf-8)))
+                    (when (>= (length bytes) limit) (error 'oversized-reply))
+                    (vector-push-extend (aref data i) bytes)))))))
+      (ignore-errors (setf (sock:non-blocking-mode socket) prev-nb)))))
 
 (defun exchange (socket source)
   (send-source socket (format nil "~A~%" (substitute #\Space #\Newline source)))
@@ -454,10 +485,27 @@ Never evaluates code or interns symbols from the wire."
   t)
 
 (defun serve-event-peer (peer)
-  (let ((line (receive-line peer)))
+  (let ((line (receive-line peer :timeout *nyxt-event-read-timeout* :max-bytes *nyxt-event-max-bytes*)))
     (let ((event (decode-event line)))
       (enqueue-incoming-event event)
       (send-source peer (format nil "(\"ok\")~%")))))
+
+(defun %nyxt-event-listener-step (socket)
+  "Accept and handle one incoming Nyxt event connection. Reload-safe symbol dispatch target."
+  (handler-case
+      (let ((peer (sock:socket-accept socket)))
+        (unwind-protect
+             (ignore-errors (serve-event-peer peer))
+          (ignore-errors (sock:socket-close peer))))
+    (error ()
+      (when *event-listener-running-p*
+        (sleep 0.05)))))
+
+(defun %nyxt-event-listener-loop (socket)
+  (unwind-protect
+       (loop while (and *event-listener-running-p* (eq socket *event-listener-socket*))
+             do (funcall '%nyxt-event-listener-step socket))
+    (ignore-errors (sock:socket-close socket))))
 
 (defun nyxt-stop-event-listener ()
   "Stop the passive Nyxt->Generix reverse event listener and unlink its socket."
@@ -476,48 +524,41 @@ Never evaluates code or interns symbols from the wire."
       (ignore-errors (sb-posix:unlink path))))
   t)
 
-(defun nyxt-start-event-listener (&key path sync-if-present-p)
+(defun nyxt-start-event-listener (&key path sync-if-present-p restart-p)
   "Start the passive Unix domain listener for Nyxt->Generix events and live tab pushes.
-Returns the bound socket path or NIL if startup fails."
-  (when (nyxt-event-listener-running-p)
-    (return-from nyxt-start-event-listener *event-listener-path*))
-  (let* ((target (namestring (or path (events-socket-path))))
-         (parent (uiop:pathname-directory-pathname target))
-         (socket (make-instance 'sock:local-socket :type :stream)))
-    (handler-case
-        (progn
-          (ensure-directories-exist target)
-          (ignore-errors (sb-posix:chmod (string-right-trim "/" (namestring parent)) #o700))
-          (when (probe-file target)
-            (when (sb-posix:s-issock (sb-posix:stat-mode (sb-posix:lstat target)))
-              (sb-posix:unlink target)))
-          (sock:socket-bind socket target)
-          (ignore-errors (sb-posix:chmod target #o600))
-          (sock:socket-listen socket 8)
-          (setf *event-listener-socket* socket
-                *event-listener-path* target
-                *event-listener-running-p* t
-                *event-listener-thread*
-                (sb-thread:make-thread
-                 (lambda ()
-                   (unwind-protect
-                        (loop while *event-listener-running-p*
-                              do (handler-case
-                                     (let ((peer (sock:socket-accept socket)))
-                                       (unwind-protect
-                                            (ignore-errors (serve-event-peer peer))
-                                         (ignore-errors (sock:socket-close peer))))
-                                   (error ()
-                                     (unless *event-listener-running-p* (return))
-                                     (sleep 0.05))))
-                     (ignore-errors (sock:socket-close socket))))
-                 :name "Generix Nyxt event listener"))
-          (when (and sync-if-present-p (bridge-socket-p (endpoint)))
-            (refresh-nyxt))
-          target)
-      (error ()
-        (ignore-errors (sock:socket-close socket))
-        nil))))
+Returns the bound socket path or NIL if startup fails. Safe to call repeatedly or after live reloads."
+  (let ((target (namestring (or path (events-socket-path)))))
+    (when (nyxt-event-listener-running-p)
+      (if (and (not restart-p) (equal target *event-listener-path*))
+          (return-from nyxt-start-event-listener *event-listener-path*)
+          (nyxt-stop-event-listener)))
+    (when (or *event-listener-socket* *event-listener-thread*)
+      (nyxt-stop-event-listener))
+    (let* ((parent (uiop:pathname-directory-pathname target))
+           (socket (make-instance 'sock:local-socket :type :stream)))
+      (handler-case
+          (progn
+            (ensure-directories-exist target)
+            (ignore-errors (sb-posix:chmod (string-right-trim "/" (namestring parent)) #o700))
+            (when (probe-file target)
+              (when (sb-posix:s-issock (sb-posix:stat-mode (sb-posix:lstat target)))
+                (sb-posix:unlink target)))
+            (sock:socket-bind socket target)
+            (ignore-errors (sb-posix:chmod target #o600))
+            (sock:socket-listen socket 8)
+            (setf *event-listener-socket* socket
+                  *event-listener-path* target
+                  *event-listener-running-p* t
+                  *event-listener-thread*
+                  (sb-thread:make-thread
+                   (lambda () (funcall '%nyxt-event-listener-loop socket))
+                   :name "Generix Nyxt event listener"))
+            (when (and sync-if-present-p (bridge-socket-p (endpoint)))
+              (refresh-nyxt))
+            target)
+        (error ()
+          (ignore-errors (sock:socket-close socket))
+          nil)))))
 
 ;;; One bounded FIFO. UI polling does no work while idle, and never waits for
 ;;; the transport. Capture dynamic overrides before leaving the caller thread.

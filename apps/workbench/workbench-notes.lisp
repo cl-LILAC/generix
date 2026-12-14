@@ -157,7 +157,8 @@ SilverBullet space lays them out. Symbolic links and hidden folders are skipped.
    (retry-ms :initform nil :accessor entry-retry-ms)
    (conflict :initform nil :accessor entry-conflict-p)
    (fetching :initform nil :accessor entry-fetching-p)
-   (wanted :initform nil :accessor entry-wanted-p)))
+   (wanted :initform nil :accessor entry-wanted-p)
+   (last-touch :initform 0 :accessor entry-last-touch)))
 
 (defclass note-job ()
   ((operation :initarg :operation :reader note-job-operation)
@@ -182,7 +183,49 @@ SilverBullet space lays them out. Symbolic links and hidden folders are skipped.
    (offline :initform nil :accessor notes-offline-p)
    (drafts :initform 0 :accessor draft-count)
    (shown-kind :initform nil :accessor shown-kind)
-   (shown-detail :initform 0 :accessor shown-detail)))
+   (shown-detail :initform 0 :accessor shown-detail)
+   (content-clock :initform 0 :accessor notes-content-clock)))
+
+(defparameter *notes-content-cache-limit* 64
+  "Maximum number of clean, unopened remote note entries that retain ENTRY-CONTENT in RAM.")
+
+(defun touch-note-entry (state entry)
+  (when (and state entry)
+    (setf (entry-last-touch entry) (incf (notes-content-clock state)))))
+
+(defun trim-note-content-cache (state &optional keep-entry)
+  "Drop in-memory ENTRY-CONTENT from oldest clean, unopened remote entries beyond *NOTES-CONTENT-CACHE-LIMIT*."
+  (when state
+    (let ((clean-cached
+            (loop for e in (note-entries state)
+                  when (and (not (eq e keep-entry))
+                            (entry-content e)
+                            (page-id (entry-page e))
+                            (null (entry-buffer e))
+                            (not (entry-dirty-p e))
+                            (not (entry-sending e))
+                            (not (entry-wanted-p e)))
+                    collect e)))
+      (when (> (length clean-cached) *notes-content-cache-limit*)
+        (let* ((sorted (sort clean-cached #'< :key #'entry-last-touch))
+               (excess (- (length sorted) *notes-content-cache-limit*)))
+          (loop for e in sorted repeat excess
+                do (setf (entry-content e) nil)))))))
+
+(defmethod buffer-evictable-p :around ((app workbench-app) buffer)
+  (let* ((nv (widget app :note-view))
+         (state (notes-model app))
+         (page (and state (gethash buffer (note-buffers state)))))
+    (and (not (and nv (slot-boundp nv 'buffer) (eq buffer (code-buffer nv))))
+         (not (and state (find buffer (open-entries state) :key #'entry-buffer)))
+         (not (and page (fboundp 'workbench-pin-p)
+                   (or (and (page-id page) (funcall 'workbench-pin-p :note (page-id page)))
+                       (and (page-title page) (funcall 'workbench-pin-p :note (page-title page))))))
+         (call-next-method))))
+
+(defmethod note-buffer-evicted ((app workbench-app) buffer)
+  (let ((state (notes-model app)))
+    (when state (remhash buffer (note-buffers state)))))
 
 (defun request-note-data (provider operation args)
   (handler-case
@@ -579,7 +622,7 @@ the folder tree, or the flat list of matches while a filter is typed."
   (let ((fd (sb-posix:open (uiop:pathname-directory-pathname path) sb-posix:o-rdonly)))
     (unwind-protect (sb-posix:fsync fd) (sb-posix:close fd))))
 
-(defun write-note-atomically (path content &key mode before-rename)
+(defun write-note-atomically (path content &key mode before-rename (sync-dir t))
   (ensure-directories-exist path)
   (multiple-value-bind (fd tmp) (sb-posix:mkstemp (concatenate 'string (sb-ext:native-namestring path) ".XXXXXX"))
     (unwind-protect
@@ -590,7 +633,7 @@ the folder tree, or the flat list of matches while a filter is typed."
            (sb-posix:fsync fd)
            (when before-rename (funcall before-rename))
            (sb-posix:rename tmp path)
-           (sync-note-directory path))
+           (when sync-dir (sync-note-directory path)))
       (ignore-errors (sb-posix:unlink tmp))))
   path)
 
@@ -604,14 +647,18 @@ the folder tree, or the flat list of matches while a filter is typed."
              (state (cond ((entry-conflict-p entry) "conflict")
                           ((and (null id) (entry-sending entry)) "creating")
                           (t "pending")))
+             (existing-journal-p (not (null (entry-journal entry))))
              (path (or (entry-journal entry)
                        (merge-pathnames (format nil "~36R-~36R.note" (sb-posix:getpid) (random (ash 1 96)))
                                         (uiop:ensure-directory-pathname *notes-outbox-dir*)))))
         (dolist (field (list id revision title))
           (when (and field (find #\Newline field)) (error "Invalid multiline note metadata")))
         (setf (entry-journal entry) path)
+        ;; Sync parent dir on first creation; subsequent atomic overwrites of the same
+        ;; journal file still fsync(fd) + rename without repeating parent-dir fsync.
         (write-note-atomically path (format nil "~A~%~A~%~A~%~A~%~A"
-                                            state (or id "") (or revision "") title text)))
+                                            state (or id "") (or revision "") title text)
+                               :sync-dir (not existing-journal-p)))
     (error (e) (note-problem app (format nil "Cannot journal note locally. ~A" e)) nil)))
 
 (defun retire-journal (app entry)
@@ -744,6 +791,14 @@ the folder tree, or the flat list of matches while a filter is typed."
         (:artifact (inspect-value app page))
         (t
          (let ((entry (find page (note-entries state) :key #'entry-page)))
+           (when (and entry (null (entry-buffer entry)) (null (entry-content entry))
+                      (page-id page) (page-revision page))
+             (multiple-value-bind (cached-text cached-rev)
+                 (read-cached-note (page-id page) (page-revision page))
+               (when cached-text
+                 (setf (entry-content entry) cached-text
+                       (entry-revision entry) cached-rev))))
+           (when entry (touch-note-entry state entry))
            (cond ((null entry))
                  ((or (entry-buffer entry) (entry-content entry)) (open-entry app entry))
                  ;; Not read yet: its reply opens it if Notes is still on screen.
@@ -813,14 +868,17 @@ the folder tree, or the flat list of matches while a filter is typed."
           (when (and (entry-buffer entry)
                      (or (null (entry-content entry))
                          (and latest (not (equal latest (entry-revision entry))))))
-            (fetch-entry app entry)))))))
+            (fetch-entry app entry)))))
+    (trim-note-content-cache state)))
 
 (defun accept-note-content (app entry text revision)
-  (let ((buffer (entry-buffer entry)))
+  (let ((buffer (entry-buffer entry))
+        (state (notes-model app)))
     (when (or (entry-dirty-p entry) (entry-sending entry))
       (setf (entry-wanted-p entry) nil)
       (return-from accept-note-content nil))
     (setf (entry-content entry) text (entry-revision entry) revision)
+    (touch-note-entry state entry)
     (write-cached-note (page-id (entry-page entry)) revision text)
     (cond ((and buffer (string/= text (ed:buffer-text buffer)))
            ;; Switchyard has a newer copy of a note that is open and unedited.
@@ -831,7 +889,8 @@ the folder tree, or the flat list of matches while a filter is typed."
            (ui-invalidate (widget app :note-view) :layout t))
           ((and (null buffer) (entry-wanted-p entry) (eq :notes (workbench-mode app)))
            (open-entry app entry)))
-    (setf (entry-wanted-p entry) nil)))
+    (setf (entry-wanted-p entry) nil)
+    (trim-note-content-cache state entry)))
 
 (defun conflict-message-p (text)
   (some (lambda (word) (search word text :test #'char-equal)) '("modified elsewhere" "conflict" "revision" "stale")))

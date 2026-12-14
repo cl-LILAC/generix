@@ -543,7 +543,7 @@ character names do not count."
                  "Lambda list" (arglist object package)
                  "Documentation" (doc-text (ignore-errors (documentation object t)))
                  "Methods" (and generic (not (eq *detail-level* :brief))
-                                (format nil "~{~A~^; ~}" (method-lines object (by-detail 0 8 32)))))
+                                (format nil "~{~A~^; ~}" (method-lines object (by-detail 0 8 64)))))
                 (source-fields file line))
        :body source :language "lisp"))))
 
@@ -918,6 +918,11 @@ again after loading the Process Inspector or File Browser later."
 (defvar *attention-items* nil "Every retained attention item, newest first.")
 (defvar *dispatch-history* nil "Dispatch records, newest first.")
 (defvar *dispatch-history-limit* 64 "Dispatch records kept. Each holds its payload object.")
+(defvar *dispatch-heavy-payload-limit* 4
+  "Maximum recent dispatch records allowed to retain large raw RGBA image buffers.")
+(defvar *heavy-rgba-threshold-bytes* (* 256 1024)
+  "Byte size threshold above which an image RGBA buffer is scrubbed from aged/resolved records.")
+(defvar *pending-limit* 128 "Maximum unacknowledged pending attention items retained.")
 (defvar *resolved-limit* 32 "Resolved attention items kept.")
 (defvar *staged* nil "NIL, or a one-element list holding the object the desk sends.")
 (defvar *badges* nil "Weak pointers to mounted Front Panel badges.")
@@ -1183,9 +1188,54 @@ RESOLUTION is the action that resolved it."))
                                 (let ((target (attention-item-agent item)))
                                   (if target (jump-to-agent target) (show-agentic-desk :agents)))))))))
 
+(defun %heavy-image-object-p (obj)
+  (and (typep obj 'generix.image:generix-image)
+       (let ((rgba (generix.image:image-rgba obj)))
+         (and rgba (>= (length rgba) *heavy-rgba-threshold-bytes*)))))
+
+(defun %scrub-item-heavy-payload (item)
+  (let ((payload (attention-item-payload-object item)))
+    (when (%heavy-image-object-p payload)
+      (setf (slot-value item 'payload-object)
+            (ignore-errors (serialize-for-agent payload :detail-level :brief))))))
+
+(defun %attention-eviction-rank (kind)
+  ;; Lower rank is evicted first when pending attention exceeds *pending-limit*.
+  (case kind
+    (:completed 0)
+    (:question 1)
+    (:approval 2)
+    (:error 3)
+    (:blocked 4)
+    (otherwise 1)))
+
+(defun trim-pending ()
+  "Enforce *PENDING-LIMIT* on unacknowledged pending items and scrub aged heavy RGBA payloads."
+  (let ((pending-oldest-first (list-pending-attention))
+        (kept-heavy 0))
+    ;; Scrub heavy RGBA buffers from older pending items beyond *dispatch-heavy-payload-limit*.
+    (dolist (item *attention-items*)
+      (when (and (eq :pending (attention-item-status item))
+                 (%heavy-image-object-p (attention-item-payload-object item)))
+        (if (< kept-heavy *dispatch-heavy-payload-limit*)
+            (incf kept-heavy)
+            (%scrub-item-heavy-payload item))))
+    (let ((limit (max 1 (or *pending-limit* 128))))
+      (when (> (length pending-oldest-first) limit)
+        (let* ((excess (- (length pending-oldest-first) limit))
+               ;; Stable sort keeps oldest items first within each priority tier.
+               (ordered (stable-sort (copy-list pending-oldest-first) #'<
+                                     :key (lambda (i) (%attention-eviction-rank (attention-item-kind i)))))
+               (victims (subseq ordered 0 excess))
+               (victim-set (make-hash-table :test #'eq)))
+          (dolist (v victims) (setf (gethash v victim-set) t))
+          (setf *attention-items*
+                (delete-if (lambda (i) (gethash i victim-set)) *attention-items*)))))))
+
 (defun publish-attention-item (item notify)
   (with-batched-changes
     (push item *attention-items*)
+    (trim-pending)
     (let ((target (attention-item-agent item)))
       (when target
         (if (eq (attention-item-kind item) :completed)
@@ -1246,6 +1296,7 @@ Called off the compositor thread, the item joins the queue at the next poll."
   (with-batched-changes
     (setf (attention-item-status item) :resolved (attention-item-resolution item) resolution
           (attention-item-resolved-ms item) (now-ms))
+    (%scrub-item-heavy-payload item)
     (trim-resolved)
     (settle-agent-state (attention-item-agent item) item)
     (agentic-changed)))
@@ -1370,11 +1421,22 @@ record and announced in the attention queue."
                      (t (finish-dispatch record :failed (or (and (stringp detail) detail)
                                                             "The transport refused the message.")))))))))
 
+(defun %scrub-aged-heavy-dispatches ()
+  "Release raw multi-megabyte RGBA pixel buffers from older dispatch history entries."
+  (let ((kept-heavy 0)
+        (cap (max 1 (or *dispatch-heavy-payload-limit* 4))))
+    (dolist (rec *dispatch-history*)
+      (when (%heavy-image-object-p (dispatch-object rec))
+        (if (< kept-heavy cap)
+            (incf kept-heavy)
+            (setf (slot-value rec 'object) (dispatch-packet rec)))))))
+
 (defun publish-dispatch (record notify)
   (with-batched-changes
     (push record *dispatch-history*)
     (let ((tail (nthcdr (max 0 (1- *dispatch-history-limit*)) *dispatch-history*)))
       (when tail (setf (cdr tail) nil)))
+    (%scrub-aged-heavy-dispatches)
     (deliver record)
     (agentic-changed))
   (when notify
@@ -1557,10 +1619,23 @@ It does not press Enter: the user submits it in side2."
   "Make the registry match AGENTS and the queue match PROMPTS. Sessions that
 exited lose their target; a question answered elsewhere leaves the queue."
   (with-batched-changes
-    (let ((live (remove :exited agents :key #'side2:side2-agent-state)))
+    (let* ((live (remove :exited agents :key #'side2:side2-agent-state))
+           (live-set (make-hash-table :test #'eq))
+           (prompt-set (make-hash-table :test #'equal))
+           (pending (list-pending-attention))
+           (pending-by-agent (make-hash-table :test #'equal))
+           (pending-prompts (make-hash-table :test #'equal)))
+      (dolist (a live) (setf (gethash a live-set) t))
+      (dolist (p prompts) (setf (gethash p prompt-set) t))
+      (dolist (item pending)
+        (let ((aid (attention-item-agent-id item))
+              (payload (attention-item-payload-object item)))
+          (when aid (setf (gethash aid pending-by-agent) t))
+          (when (typep payload 'side2:side2-prompt)
+            (setf (gethash payload pending-prompts) item))))
       (dolist (target (copy-list *agent-targets*))
         (when (and (typep (agent-target-source target) 'side2:side2-agent)
-                   (not (member (agent-target-source target) live)))
+                   (not (gethash (agent-target-source target) live-set)))
           (unregister-agent-target target)))
       (dolist (agent live)
         (let* ((id (side2-target-id agent)) (known (find-agent-target id))
@@ -1570,15 +1645,15 @@ exited lose their target; a question answered elsewhere leaves the queue."
            id :name (side2:side2-agent-name agent) :harness :side2 :source agent
            :detail (side2:side2-agent-detail agent) :jump-fn 'open-mission-control
            :transport-fn (if known (agent-target-transport-fn known) (make-side2-transport agent)))
-          (unless (list-pending-attention :agent id)
-            (setf (agent-target-state (find-agent-target id)) state)))))
-    (dolist (item (list-pending-attention))
-      (let ((prompt (attention-item-payload-object item)))
-        (when (and (typep prompt 'side2:side2-prompt) (not (member prompt prompts)))
-          (mark-resolved item :answered-elsewhere))))
-    (dolist (prompt prompts)
-      (unless (find prompt (list-pending-attention) :key #'attention-item-payload-object)
-        (mirror-side2-prompt prompt)))))
+          (unless (gethash id pending-by-agent)
+            (setf (agent-target-state (find-agent-target id)) state))))
+      (dolist (item pending)
+        (let ((prompt (attention-item-payload-object item)))
+          (when (and (typep prompt 'side2:side2-prompt) (not (gethash prompt prompt-set)))
+            (mark-resolved item :answered-elsewhere))))
+      (dolist (prompt prompts)
+        (unless (gethash prompt pending-prompts)
+          (mirror-side2-prompt prompt))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 11. Poll

@@ -105,6 +105,8 @@
    (hw-gpu-note :initform (make-instance 'ui-label :font :mono-small :text "")
                 :reader hw-gpu-note)
    (hw-thermals-box :reader hw-thermals-box)
+   (hw-thermal-names :initform :uninitialized :accessor hw-thermal-names)
+   (hw-thermal-meters :initform nil :accessor hw-thermal-meters)
    ;; Device Tree tab (index 3)
    (device-groups :initform nil :accessor app-device-groups)
    (device-tree :reader device-tree-widget)
@@ -359,7 +361,9 @@
 ;;; Process List Filtering, Sorting & Telemetry Sync
 ;;; ---------------------------------------------------------------------------
 
-(defun update-telemetry-widgets (app)
+(defun update-telemetry-widgets (app &key (tab :all))
+  "Update Activity Monitor telemetry widgets. When TAB is 0, 2, or 4, only refresh
+that tab's widgets (plus the Processes mini-strip on tab 0) instead of hidden tabs."
   (let* ((tel (app-telemetry app))
          (cpu (telemetry-cpu-pct tel))
          (sys (telemetry-cpu-sys-pct tel))
@@ -369,152 +373,165 @@
          (sbcl-used (telemetry-sbcl-used-bytes tel))
          (sbcl-lim (telemetry-sbcl-limit-bytes tel))
          (sbcl-pct (max 0 (min 100 (round (* 100 sbcl-used) sbcl-lim)))))
-    ;; Compact header strip on Processes tab
-    (setf (ui-samples (mini-cpu-spark app)) (telemetry-cpu-history tel)
-          (ui-secondary-samples (mini-cpu-spark app)) (telemetry-cpu-sys-history tel)
-          (spark-readout (mini-cpu-spark app)) (format nil "~D% (sys ~D%)" cpu sys)
-          (ui-value (mini-mem-meter app)) mem-pct
-          (meter-readout (mini-mem-meter app)) (format nil "~,1F/~DG" used-gib (round tot-gib))
-          (ui-value (mini-sbcl-meter app)) sbcl-pct
-          (meter-readout (mini-sbcl-meter app)) (format-bytes-short sbcl-used))
-    (if (telemetry-gpu-pct tel)
-        (setf (ui-label-text (mini-gpu-meter app)) "GPU"
-              (ui-value (mini-gpu-meter app)) (telemetry-gpu-pct tel)
-              (meter-readout (mini-gpu-meter app)) (format nil "~D%" (telemetry-gpu-pct tel)))
-        (let ((psi-val (round (* 10 (or (car (telemetry-psi-mem tel)) 0)))))
-          (setf (ui-label-text (mini-gpu-meter app)) "PSI"
-                (ui-value (mini-gpu-meter app)) (min 100 psi-val)
-                (meter-readout (mini-gpu-meter app)) (format nil "~,1F%" (or (car (telemetry-psi-mem tel)) 0f0)))))
-    ;; Hardware tab scopes & gauges
-    (setf (ui-label-text (hw-load-label app))
-          (format nil "Load: ~A   ·   Cores: ~D" (telemetry-loadavg tel) (length (telemetry-core-pcts tel)))
-          (ui-samples (hw-cpu-spark app)) (telemetry-cpu-history tel)
-          (ui-secondary-samples (hw-cpu-spark app)) (telemetry-cpu-sys-history tel)
-          (spark-readout (hw-cpu-spark app)) (format nil "~D%  sys ~D%" cpu sys)
-          (ui-samples (hw-mem-spark app)) (telemetry-mem-history tel)
-          (spark-readout (hw-mem-spark app)) (format nil "~D%" mem-pct)
-          (ui-samples (hw-disk-spark app)) (telemetry-disk-history tel)
-          (spark-maximum (hw-disk-spark app))
-          (max 10 (round (loop for v across (telemetry-disk-history tel) maximize v)))
-          (spark-readout (hw-disk-spark app))
-          (format nil "R ~A  W ~A" (format-rate-short (telemetry-disk-read-bps tel))
-                  (format-rate-short (telemetry-disk-write-bps tel)))
-          (ui-samples (hw-net-spark app)) (telemetry-net-history tel)
-          (spark-maximum (hw-net-spark app))
-          (max 64 (round (loop for v across (telemetry-net-history tel) maximize v)))
-          (spark-readout (hw-net-spark app))
-          (format nil "RX ~A  TX ~A" (format-rate-short (telemetry-net-rx-bps tel))
-                  (format-rate-short (telemetry-net-tx-bps tel)))
-          (ui-value (hw-ram-meter app)) mem-pct
-          (meter-readout (hw-ram-meter app)) (format nil "~,1F / ~,1F GiB (~D%)" used-gib tot-gib mem-pct)
-          (ui-value (hw-swap-meter app)) (telemetry-swap-pct tel)
-          (meter-readout (hw-swap-meter app))
-          (if (plusp (telemetry-swap-total-kib tel))
-              (format nil "~,1F / ~,1F GiB"
-                      (/ (telemetry-swap-used-kib tel) 1048576d0)
-                      (/ (telemetry-swap-total-kib tel) 1048576d0))
-              "No swap")
-          (ui-label-text (hw-mem-detail app))
-          (format nil "Available ~,1F GiB   ·   Cache+Buffers ~,1F GiB"
-                  (/ (telemetry-mem-avail-kib tel) 1048576d0)
-                  (/ (telemetry-mem-cached-kib tel) 1048576d0)))
-    ;; PSI bars
-    (flet ((set-psi (meter pair)
-             (let ((s (or (car pair) 0f0)) (f (or (cdr pair) 0f0)))
-               (setf (ui-value meter) (min 100 (round (* 10 s)))
-                     (meter-readout meter) (format nil "s:~,1F% f:~,1F%" s f)))))
-      (set-psi (hw-psi-cpu-meter app) (telemetry-psi-cpu tel))
-      (set-psi (hw-psi-mem-meter app) (telemetry-psi-mem tel))
-      (set-psi (hw-psi-io-meter app) (telemetry-psi-io tel)))
-    ;; Per-core CPU LED matrix (build once, update in place)
-    (let* ((cores (telemetry-core-pcts tel))
-           (ncores (length cores)))
-      (when (and (plusp ncores) (/= ncores (length (hw-core-meters app))))
-        (let ((meters (loop for i below ncores
-                            collect (make-instance 'ui-bar-meter
-                                      :text (format nil "C~2,'0D" i) :value 0 :max 100
-                                      :label-width 36 :readout-width 42 :segments 12 :weight 1)))
-              (rows nil))
-          (loop for i from 0 below ncores by 2 do
-            (let ((pair (if (< (1+ i) ncores) (list (nth i meters) (nth (1+ i) meters)) (list (nth i meters)))))
-              (push (make-instance 'ui-hstack :gap 8 :padding 1 :children pair) rows)))
-          (setf (hw-core-meters app) meters)
-          (ui-rebuild-children (hw-cores-box app)
-                               (cons (make-instance 'ui-label :font :ui-bold :text "Per-Core CPU Load")
-                                     (nreverse rows)))))
-      (loop for m in (hw-core-meters app) for i from 0 below ncores
-            for p = (aref cores i) do
-              (setf (ui-value m) p (meter-readout m) (format nil "~3D%" p))))
-    ;; GPU & Thermals
-    (if (telemetry-gpu-name tel)
-        (let* ((busy (or (telemetry-gpu-pct tel) 0))
-               (vu (or (telemetry-gpu-vram-used tel) 0))
-               (vt (max 1 (or (telemetry-gpu-vram-total tel) 1)))
-               (vpct (if (telemetry-gpu-vram-total tel) (round (* 100 vu) vt) 0)))
-          (setf (ui-value (hw-gpu-meter app)) busy
-                (meter-readout (hw-gpu-meter app)) (format nil "~D%" busy)
-                (ui-value (hw-vram-meter app)) vpct
-                (meter-readout (hw-vram-meter app))
-                (if (telemetry-gpu-vram-total tel)
-                    (format nil "~A / ~A" (format-bytes-short vu) (format-bytes-short vt))
-                    "—")
+    ;; Compact header strip on Processes tab (tab 0)
+    (when (or (eq tab :all) (eql tab 0))
+      (setf (ui-samples (mini-cpu-spark app)) (telemetry-cpu-history tel)
+            (ui-secondary-samples (mini-cpu-spark app)) (telemetry-cpu-sys-history tel)
+            (spark-readout (mini-cpu-spark app)) (format nil "~D% (sys ~D%)" cpu sys)
+            (ui-value (mini-mem-meter app)) mem-pct
+            (meter-readout (mini-mem-meter app)) (format nil "~,1F/~DG" used-gib (round tot-gib))
+            (ui-value (mini-sbcl-meter app)) sbcl-pct
+            (meter-readout (mini-sbcl-meter app)) (format-bytes-short sbcl-used))
+      (if (telemetry-gpu-pct tel)
+          (setf (ui-label-text (mini-gpu-meter app)) "GPU"
+                (ui-value (mini-gpu-meter app)) (telemetry-gpu-pct tel)
+                (meter-readout (mini-gpu-meter app)) (format nil "~D%" (telemetry-gpu-pct tel)))
+          (let ((psi-val (round (* 10 (or (car (telemetry-psi-mem tel)) 0)))))
+            (setf (ui-label-text (mini-gpu-meter app)) "PSI"
+                  (ui-value (mini-gpu-meter app)) (min 100 psi-val)
+                  (meter-readout (mini-gpu-meter app)) (format nil "~,1F%" (or (car (telemetry-psi-mem tel)) 0f0))))))
+    ;; Hardware tab scopes & gauges (tab 2)
+    (when (or (eq tab :all) (eql tab 2))
+      (setf (ui-label-text (hw-load-label app))
+            (format nil "Load: ~A   ·   Cores: ~D" (telemetry-loadavg tel) (length (telemetry-core-pcts tel)))
+            (ui-samples (hw-cpu-spark app)) (telemetry-cpu-history tel)
+            (ui-secondary-samples (hw-cpu-spark app)) (telemetry-cpu-sys-history tel)
+            (spark-readout (hw-cpu-spark app)) (format nil "~D%  sys ~D%" cpu sys)
+            (ui-samples (hw-mem-spark app)) (telemetry-mem-history tel)
+            (spark-readout (hw-mem-spark app)) (format nil "~D%" mem-pct)
+            (ui-samples (hw-disk-spark app)) (telemetry-disk-history tel)
+            (spark-maximum (hw-disk-spark app))
+            (max 10 (round (loop for v across (telemetry-disk-history tel) maximize v)))
+            (spark-readout (hw-disk-spark app))
+            (format nil "R ~A  W ~A" (format-rate-short (telemetry-disk-read-bps tel))
+                    (format-rate-short (telemetry-disk-write-bps tel)))
+            (ui-samples (hw-net-spark app)) (telemetry-net-history tel)
+            (spark-maximum (hw-net-spark app))
+            (max 64 (round (loop for v across (telemetry-net-history tel) maximize v)))
+            (spark-readout (hw-net-spark app))
+            (format nil "RX ~A  TX ~A" (format-rate-short (telemetry-net-rx-bps tel))
+                    (format-rate-short (telemetry-net-tx-bps tel)))
+            (ui-value (hw-ram-meter app)) mem-pct
+            (meter-readout (hw-ram-meter app)) (format nil "~,1F / ~,1F GiB (~D%)" used-gib tot-gib mem-pct)
+            (ui-value (hw-swap-meter app)) (telemetry-swap-pct tel)
+            (meter-readout (hw-swap-meter app))
+            (if (plusp (telemetry-swap-total-kib tel))
+                (format nil "~,1F / ~,1F GiB"
+                        (/ (telemetry-swap-used-kib tel) 1048576d0)
+                        (/ (telemetry-swap-total-kib tel) 1048576d0))
+                "No swap")
+            (ui-label-text (hw-mem-detail app))
+            (format nil "Available ~,1F GiB   ·   Cache+Buffers ~,1F GiB"
+                    (/ (telemetry-mem-avail-kib tel) 1048576d0)
+                    (/ (telemetry-mem-cached-kib tel) 1048576d0)))
+      ;; PSI bars
+      (flet ((set-psi (meter pair)
+               (let ((s (or (car pair) 0f0)) (f (or (cdr pair) 0f0)))
+                 (setf (ui-value meter) (min 100 (round (* 10 s)))
+                       (meter-readout meter) (format nil "s:~,1F% f:~,1F%" s f)))))
+        (set-psi (hw-psi-cpu-meter app) (telemetry-psi-cpu tel))
+        (set-psi (hw-psi-mem-meter app) (telemetry-psi-mem tel))
+        (set-psi (hw-psi-io-meter app) (telemetry-psi-io tel)))
+      ;; Per-core CPU LED matrix (build once, update in place)
+      (let* ((cores (telemetry-core-pcts tel))
+             (ncores (length cores)))
+        (when (and (plusp ncores) (/= ncores (length (hw-core-meters app))))
+          (let ((meters (loop for i below ncores
+                              collect (make-instance 'ui-bar-meter
+                                        :text (format nil "C~2,'0D" i) :value 0 :max 100
+                                        :label-width 36 :readout-width 42 :segments 12 :weight 1)))
+                (rows nil))
+            (loop for i from 0 below ncores by 2 do
+              (let ((pair (if (< (1+ i) ncores) (list (nth i meters) (nth (1+ i) meters)) (list (nth i meters)))))
+                (push (make-instance 'ui-hstack :gap 8 :padding 1 :children pair) rows)))
+            (setf (hw-core-meters app) meters)
+            (ui-rebuild-children (hw-cores-box app)
+                                 (cons (make-instance 'ui-label :font :ui-bold :text "Per-Core CPU Load")
+                                       (nreverse rows)))))
+        (loop for m in (hw-core-meters app) for i from 0 below ncores
+              for p = (aref cores i) do
+                (setf (ui-value m) p (meter-readout m) (format nil "~3D%" p))))
+      ;; GPU & Thermals
+      (if (telemetry-gpu-name tel)
+          (let* ((busy (or (telemetry-gpu-pct tel) 0))
+                 (vu (or (telemetry-gpu-vram-used tel) 0))
+                 (vt (max 1 (or (telemetry-gpu-vram-total tel) 1)))
+                 (vpct (if (telemetry-gpu-vram-total tel) (round (* 100 vu) vt) 0)))
+            (setf (ui-value (hw-gpu-meter app)) busy
+                  (meter-readout (hw-gpu-meter app)) (format nil "~D%" busy)
+                  (ui-value (hw-vram-meter app)) vpct
+                  (meter-readout (hw-vram-meter app))
+                  (if (telemetry-gpu-vram-total tel)
+                      (format nil "~A / ~A" (format-bytes-short vu) (format-bytes-short vt))
+                      "—")
+                  (ui-samples (hw-gpu-spark app)) (telemetry-gpu-history tel)
+                  (spark-readout (hw-gpu-spark app)) (format nil "~D%" busy)
+                  (ui-label-text (hw-gpu-note app))
+                  (format nil "DRM ~A~@[  ·  Temp ~D C~]" (telemetry-gpu-name tel) (telemetry-gpu-temp-c tel))))
+          (setf (ui-value (hw-gpu-meter app)) 0 (meter-readout (hw-gpu-meter app)) "n/a"
+                (ui-value (hw-vram-meter app)) 0 (meter-readout (hw-vram-meter app)) "n/a"
                 (ui-samples (hw-gpu-spark app)) (telemetry-gpu-history tel)
-                (spark-readout (hw-gpu-spark app)) (format nil "~D%" busy)
-                (ui-label-text (hw-gpu-note app))
-                (format nil "DRM ~A~@[  ·  Temp ~D C~]" (telemetry-gpu-name tel) (telemetry-gpu-temp-c tel))))
-        (setf (ui-value (hw-gpu-meter app)) 0 (meter-readout (hw-gpu-meter app)) "n/a"
-              (ui-value (hw-vram-meter app)) 0 (meter-readout (hw-vram-meter app)) "n/a"
-              (ui-samples (hw-gpu-spark app)) (telemetry-gpu-history tel)
-              (spark-readout (hw-gpu-spark app)) "n/a"
-              (ui-label-text (hw-gpu-note app)) "No DRM GPU telemetry sysfs on this host"))
-    (let ((thermals (telemetry-thermals tel)))
-      (ui-rebuild-children
-       (hw-thermals-box app)
-       (cons (make-instance 'ui-label :font :ui-bold :text "Thermal Sensors (hwmon)")
-             (if thermals
-                 (loop for (lbl . deg) in thermals
-                       collect (make-instance 'ui-bar-meter
-                                 :text (if (> (length lbl) 16) (subseq lbl 0 16) lbl)
-                                 :value (max 0 (min 110 deg)) :max 110
-                                 :warn-at 68 :crit-at 82
-                                 :label-width 116 :readout-width 48 :segments 14
-                                 :readout (format nil "~D C" deg)))
-                 (list (make-instance 'ui-label :font :mono-small
-                                      :text "No thermal sensors exposed"))))))
-    ;; Lisp VM Tab
-    (let* ((used-mib (/ sbcl-used 1048576d0))
-           (max-hist (max 64 (ceiling (loop for v across (telemetry-sbcl-history tel) maximize v))))
-           (s generix.session:*active-session*)
-           (eng (and s (generix.session:session-engine s)))
-           (hook (and eng (generix.tier1:engine-layout-hook eng)))
-           (tripped (and hook (generix.isolation:guarded-hook-tripped-p hook)))
-           (faults (if hook (generix.isolation:guarded-hook-fault-count hook) 0)))
-      (setf (ui-samples (vm-heap-spark app)) (telemetry-sbcl-history tel)
-            (spark-maximum (vm-heap-spark app)) max-hist
-            (spark-readout (vm-heap-spark app)) (format nil "~,1F MiB" used-mib)
-            (ui-value (vm-heap-meter app)) sbcl-pct
-            (meter-readout (vm-heap-meter app)) (format nil "~A / ~A" (format-bytes-short sbcl-used) (format-bytes-short sbcl-lim))
-            (ui-label-text (vm-stats-label app))
-            (format nil "Cons rate ~A   ·   Total GC ~:D ms   ·   Threads ~D"
-                    (format-rate-short (telemetry-sbcl-cons-bps tel))
-                    (telemetry-sbcl-gc-ms tel)
-                    (length (telemetry-sbcl-threads tel)))
-            (ui-label-text (vm-hooks-label app))
-            (if hook
-                (format nil "Layout Guard: ~A (faults: ~D)   ·   Active Pollers: ~D"
-                        (if tripped "TRIPPED" "ARMED OK") faults
-                        (length generix.session:*session-step-pollers*))
-                (format nil "Standalone image   ·   Active Pollers: ~D"
-                        (length generix.session:*session-step-pollers*)))
-            (label-color-role (vm-hooks-label app)) (if tripped :err :ok)
-            (ui-label-text (vm-runtime-label app))
-            (format nil "SBCL ~A (~A)   ·   Apps: ~D   ·   Commands: ~D"
-                    (lisp-implementation-version) (machine-type)
-                    (length (list-applications)) (length (list-commands)))
-            (ui-rows (vm-threads-table app))
-            (loop for th in (telemetry-sbcl-threads tel)
-                  collect (list th (lisp-thread-name th)
-                                (if (lisp-thread-alive-p th) "ALIVE" "DEAD")))))))
+                (spark-readout (hw-gpu-spark app)) "n/a"
+                (ui-label-text (hw-gpu-note app)) "No DRM GPU telemetry sysfs on this host"))
+      ;; Thermal sensors: build widgets once per sensor-name list, update in place on subsequent ticks.
+      (let* ((thermals (telemetry-thermals tel))
+             (names (mapcar #'car thermals)))
+        (if (equal names (hw-thermal-names app))
+            (loop for m in (hw-thermal-meters app)
+                  for (nil . deg) in thermals
+                  do (setf (ui-value m) (max 0 (min 110 deg))
+                           (meter-readout m) (format nil "~D C" deg)))
+            (let ((meters (when thermals
+                            (loop for (lbl . deg) in thermals
+                                  collect (make-instance 'ui-bar-meter
+                                            :text (if (> (length lbl) 16) (subseq lbl 0 16) lbl)
+                                            :value (max 0 (min 110 deg)) :max 110
+                                            :warn-at 68 :crit-at 82
+                                            :label-width 116 :readout-width 48 :segments 14
+                                            :readout (format nil "~D C" deg))))))
+              (setf (hw-thermal-names app) names
+                    (hw-thermal-meters app) meters)
+              (ui-rebuild-children
+               (hw-thermals-box app)
+               (cons (make-instance 'ui-label :font :ui-bold :text "Thermal Sensors (hwmon)")
+                     (or meters
+                         (list (make-instance 'ui-label :font :mono-small
+                                              :text "No thermal sensors exposed")))))))))
+    ;; Lisp VM Tab (tab 4)
+    (when (or (eq tab :all) (eql tab 4))
+      (let* ((used-mib (/ sbcl-used 1048576d0))
+             (max-hist (max 64 (ceiling (loop for v across (telemetry-sbcl-history tel) maximize v))))
+             (s generix.session:*active-session*)
+             (eng (and s (generix.session:session-engine s)))
+             (hook (and eng (generix.tier1:engine-layout-hook eng)))
+             (tripped (and hook (generix.isolation:guarded-hook-tripped-p hook)))
+             (faults (if hook (generix.isolation:guarded-hook-fault-count hook) 0)))
+        (setf (ui-samples (vm-heap-spark app)) (telemetry-sbcl-history tel)
+              (spark-maximum (vm-heap-spark app)) max-hist
+              (spark-readout (vm-heap-spark app)) (format nil "~,1F MiB" used-mib)
+              (ui-value (vm-heap-meter app)) sbcl-pct
+              (meter-readout (vm-heap-meter app)) (format nil "~A / ~A" (format-bytes-short sbcl-used) (format-bytes-short sbcl-lim))
+              (ui-label-text (vm-stats-label app))
+              (format nil "Cons rate ~A   ·   Total GC ~:D ms   ·   Threads ~D"
+                      (format-rate-short (telemetry-sbcl-cons-bps tel))
+                      (telemetry-sbcl-gc-ms tel)
+                      (length (telemetry-sbcl-threads tel)))
+              (ui-label-text (vm-hooks-label app))
+              (if hook
+                  (format nil "Layout Guard: ~A (faults: ~D)   ·   Active Pollers: ~D"
+                          (if tripped "TRIPPED" "ARMED OK") faults
+                          (length generix.session:*session-step-pollers*))
+                  (format nil "Standalone image   ·   Active Pollers: ~D"
+                          (length generix.session:*session-step-pollers*)))
+              (label-color-role (vm-hooks-label app)) (if tripped :err :ok)
+              (ui-label-text (vm-runtime-label app))
+              (format nil "SBCL ~A (~A)   ·   Apps: ~D   ·   Commands: ~D"
+                      (lisp-implementation-version) (machine-type)
+                      (length (list-applications)) (length (list-commands)))
+              (ui-rows (vm-threads-table app))
+              (loop for th in (telemetry-sbcl-threads tel)
+                    collect (list th (lisp-thread-name th)
+                                  (if (lisp-thread-alive-p th) "ALIVE" "DEAD"))))))))
 
 (defun display-processes (app)
   (let* ((query (ui-value (process-filter-input app)))
@@ -539,21 +556,22 @@
                                   (format nil "~,1F" (/ (process-rss p) 1048576d0))
                                   (process-name p)))
               (ui-value tbl) new-sel
-              (ui-rows (process-tree-widget app)) (build-process-tree-rows ordered)
-              (ui-value (process-tree-widget app)) new-sel
               (ui-label-text (status-label app))
               (format nil "~D processes   ·   ~A ~A~@[   ·   ~A~]   ·   [/ filter  j/k nav  t tree  r refresh  1-5 tabs]"
                       (length ordered) (sort-key app)
                       (if (ascending-p app) "ascending" "descending")
                       filter-note))
+        (when (tree-mode-p app)
+          (setf (ui-rows (process-tree-widget app)) (build-process-tree-rows ordered)
+                (ui-value (process-tree-widget app)) new-sel))
         (disarm app)
         (update-process-detail app)))))
 
-(defun refresh-processes (app)
+(defun refresh-processes (app &key (tab 0))
   (let ((procs (list-processes)))
     (setf (processes app) procs)
     (sample-host-telemetry (app-telemetry app) procs)
-    (update-telemetry-widgets app)
+    (update-telemetry-widgets app :tab tab)
     (display-processes app)))
 
 (defun sort-processes (app key)
@@ -567,6 +585,7 @@
           (ui-visible-p (process-table-scroller app)) (not on)
           (ui-visible-p (process-tree-scroller app)) on
           (ui-label-text (tree-toggle-button app)) (if on "Flat View" "Tree View"))
+    (when on (display-processes app))
     (play-cue :rocker)
     (ui-invalidate (ui-app-root app) :layout t)))
 
@@ -648,11 +667,11 @@
   (let ((app (tabs-app tabs)))
     (disarm app)
     (case value
-      (0 (refresh-processes app))
+      (0 (refresh-processes app :tab 0))
       (1 (refresh-services app))
-      (2 (sample-host-telemetry (app-telemetry app)) (update-telemetry-widgets app))
+      (2 (sample-host-telemetry (app-telemetry app)) (update-telemetry-widgets app :tab 2))
       (3 (if (app-device-groups app) (update-device-detail app) (refresh-devices app :expand-defaults t)))
-      (4 (sample-host-telemetry (app-telemetry app)) (update-telemetry-widgets app)))))
+      (4 (sample-host-telemetry (app-telemetry app)) (update-telemetry-widgets app :tab 4)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Zero-Cons Live Session Poller
@@ -682,9 +701,9 @@ Allocates 0 B on non-tick frames and stays completely idle in headless tests."
                     (setf (next-poll-tick app) (+ now step-ticks))
                     (let ((tab (ui-selected-index (first (ui-children (ui-app-root app))))))
                       (case tab
-                        (0 (refresh-processes app))
-                        (2 (sample-host-telemetry (app-telemetry app)) (update-telemetry-widgets app))
-                        (4 (sample-host-telemetry (app-telemetry app)) (update-telemetry-widgets app))))
+                        (0 (refresh-processes app :tab 0))
+                        (2 (sample-host-telemetry (app-telemetry app)) (update-telemetry-widgets app :tab 2))
+                        (4 (sample-host-telemetry (app-telemetry app)) (update-telemetry-widgets app :tab 4))))
                     (setf (generix.windows:native-window-dirty-p live-win) t))))))
             ((or (and live-win (not (generix.windows:native-window-live-p live-win)))
                  (plusp (next-poll-tick app)))
@@ -983,11 +1002,11 @@ Allocates 0 B on non-tick frames and stays completely idle in headless tests."
 (defun refresh-active-tab (app)
   (let ((tab (ui-selected-index (first (ui-children (ui-app-root app))))))
     (case tab
-      (0 (refresh-processes app))
+      (0 (refresh-processes app :tab 0))
       (1 (refresh-services app))
-      (2 (sample-host-telemetry (app-telemetry app)) (update-telemetry-widgets app))
+      (2 (sample-host-telemetry (app-telemetry app)) (update-telemetry-widgets app :tab 2))
       (3 (refresh-devices app))
-      (4 (sample-host-telemetry (app-telemetry app)) (update-telemetry-widgets app)))))
+      (4 (sample-host-telemetry (app-telemetry app)) (update-telemetry-widgets app :tab 4)))))
 
 (defmethod generix.windows:app-handle-key ((app process-inspector-app) win eng kc ks mods state)
   (let* ((root (ui-app-root app))

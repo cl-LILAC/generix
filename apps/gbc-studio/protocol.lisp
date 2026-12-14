@@ -259,7 +259,14 @@
    (breakpoints  :initform nil          :accessor %machine-breakpoints)
    (watchpoints  :initform nil          :accessor %machine-watchpoints)
    (audio-muted  :initform nil          :accessor %machine-audio-muted)
-   (save-slots   :initform (make-hash-table :test #'equal) :reader %machine-save-slots)))
+   (save-slots   :initform (make-hash-table :test #'equal) :reader %machine-save-slots)
+   (save-slot-lru :initform (make-hash-table :test #'equal) :reader %machine-save-slot-lru)
+   (save-slot-clock :initform 0 :accessor %machine-save-slot-clock)))
+
+(defparameter *gbc-max-save-slots* 32
+  "Maximum number of in-memory save slots retained on a GBC-MACHINE.")
+(defparameter *gbc-protected-save-slots* '("S0" "S1" "S2" "S3")
+  "Quick-slot names preserved during LRU save-slot eviction.")
 
 ;;; Default fallback methods for bulk bus slice, audio, APU meters, and battery saves
 (defgeneric gbc-read-bus-slice-into (machine start-addr dst-vec count)
@@ -329,7 +336,39 @@
         #'string-lessp :key #'slot-name))
 
 (defmethod gbc-delete-save-slot ((m gbc-machine) slot-name)
-  (remhash (string slot-name) (%machine-save-slots m)))
+  (let ((key (string slot-name)))
+    (remhash key (%machine-save-slot-lru m))
+    (remhash key (%machine-save-slots m))))
+
+(defun %trim-machine-save-slots (m &optional keep-key)
+  "Evict oldest non-protected save slots when (%MACHINE-SAVE-SLOTS M) exceeds *GBC-MAX-SAVE-SLOTS*."
+  (let ((slots (%machine-save-slots m))
+        (lru (%machine-save-slot-lru m))
+        (cap (max 4 (or *gbc-max-save-slots* 32))))
+    (loop while (> (hash-table-count slots) cap)
+          do (let ((victim nil)
+                   (min-tick most-positive-fixnum))
+               (maphash (lambda (k slot)
+                          (declare (ignore slot))
+                          (unless (or (equal k keep-key)
+                                      (member k *gbc-protected-save-slots* :test #'string=))
+                            (let ((tick (or (gethash k lru) 0)))
+                              (when (< tick min-tick)
+                                (setf min-tick tick victim k)))))
+                        slots)
+               (unless victim (return))
+               (remhash victim slots)
+               (remhash victim lru)))))
+
+(defmethod gbc-save-state :after ((m gbc-machine) slot-name)
+  (let ((key (string slot-name)))
+    (setf (gethash key (%machine-save-slot-lru m)) (incf (%machine-save-slot-clock m)))
+    (%trim-machine-save-slots m key)))
+
+(defmethod gbc-load-state :after ((m gbc-machine) slot-name)
+  (let ((key (string slot-name)))
+    (when (gethash key (%machine-save-slots m))
+      (setf (gethash key (%machine-save-slot-lru m)) (incf (%machine-save-slot-clock m))))))
 
 (defun gbc-set-button (machine button pressed-p)
   "Set or clear a single joypad BUTTON keyword (:a :b :start :select :up :down :left :right)."
