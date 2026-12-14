@@ -1738,13 +1738,31 @@ reviewer wrote, and the sandbox verdict if there is a current one."
               :reader term-last-rect)
    ;; True once this widget consumed the input event being dispatched.
    (took-input :initform nil :accessor term-took-input)
+   ;; Cell selection for mouse drag / double-click / Ctrl+Shift+C copy.
+   (sel-active :initform nil :accessor term-sel-active)
+   (sel-dragging :initform nil :accessor term-sel-dragging)
+   (sel-r0 :initform 0 :accessor term-sel-r0)
+   (sel-c0 :initform 0 :accessor term-sel-c0)
+   (sel-r1 :initform 0 :accessor term-sel-r1)
+   (sel-c1 :initform 0 :accessor term-sel-c1)
+   (last-click-ms :initform 0 :accessor term-last-click-ms)
+   (last-click-r :initform -1 :accessor term-last-click-r)
+   (last-click-c :initform -1 :accessor term-last-click-c)
+   (click-streak :initform 0 :accessor term-click-streak)
    (on-input :initarg :on-input :initform nil :accessor term-on-input)
    (on-focus-toggle :initarg :on-focus-toggle :initform nil :accessor term-on-focus-toggle)
    (on-zoom :initarg :on-zoom :initform nil :accessor term-on-zoom))
   (:default-initargs :focusable-p t :weight 1 :min-w 80 :min-h 40)
   (:documentation "The screen of one attached side2 terminal. Keys typed while
-it has the focus go to the terminal; the wheel and Shift+PageUp/PageDown move
-through its scrollback, and typing returns to the live tail."))
+it has the focus go to the terminal; drag/2x/3x-click selects cells for
+Ctrl+Shift+C copy, Ctrl+Shift+V/Shift+Insert/middle-click pastes, the wheel and
+Shift+PageUp/PageDown move through scrollback, and typing returns to the live tail."))
+
+(defmethod (setf term-terminal) :before (value (node ui-side2-terminal))
+  (unless (eq value (term-terminal node))
+    (setf (term-sel-active node) nil
+          (term-sel-dragging node) nil
+          (term-click-streak node) 0)))
 
 (defmethod ui-measure ((node ui-side2-terminal) width height) (values 160 80))
 (defmethod ui-layout :after ((node ui-side2-terminal) x y w h)
@@ -1886,6 +1904,156 @@ terminal has a grid to paint."
                  (format nil "Attaching to terminal #~D as an observer ..."
                          (side2-object-id terminal)))))))
 
+(defun %side2-term-normalize-selection (node)
+  (let ((r0 (term-sel-r0 node)) (c0 (term-sel-c0 node))
+        (r1 (term-sel-r1 node)) (c1 (term-sel-c1 node)))
+    (if (or (< r0 r1) (and (= r0 r1) (<= c0 c1)))
+        (values r0 c0 r1 c1)
+        (values r1 c1 r0 c0))))
+
+(defun %side2-term-clear-selection (node)
+  (when (or (term-sel-active node) (term-sel-dragging node))
+    (setf (term-sel-active node) nil
+          (term-sel-dragging node) nil)
+    (ui-invalidate node)))
+
+(defun %side2-term-point->cell (node x y)
+  (let* ((key (term-key node))
+         (cols (aref key +tk-cols+))
+         (rows (aref key +tk-rows+))
+         (cell-w (aref key +tk-cell-w+))
+         (cell-h (aref key +tk-cell-h+))
+         (root (ui-root-of node))
+         (ox (if root (generix.ui::root-origin-x root) 0))
+         (oy (if root (generix.ui::root-origin-y root) 0)))
+    (when (and (plusp cols) (plusp rows) (plusp cell-w) (plusp cell-h))
+      (values (max 0 (min (1- rows) (floor (- (+ y oy) (aref key +tk-grid-y+)) cell-h)))
+              (max 0 (min (1- cols) (floor (- (+ x ox) (aref key +tk-grid-x+)) cell-w)))))))
+
+(defun %side2-word-char-p (ch)
+  (and ch (or (alphanumericp ch) (find ch "_-./:~+"))))
+
+(defun side2-terminal-extract-text (terminal r0 c0 r1 c1)
+  "Extract UTF-8 text from cell range [R0,C0]..[R1,C1] inclusive via SIDE2-TERMINAL-CELL."
+  (when (and terminal (side2-terminal-attached-p terminal))
+    (multiple-value-bind (cols rows) (side2-terminal-geometry terminal)
+      (when (and (plusp cols) (plusp rows))
+        (multiple-value-bind (sr sc er ec)
+            (if (or (< r0 r1) (and (= r0 r1) (<= c0 c1)))
+                (values r0 c0 r1 c1)
+                (values r1 c1 r0 c0))
+          (setf sr (max 0 (min (1- rows) sr))
+                er (max 0 (min (1- rows) er))
+                sc (max 0 (min (1- cols) sc))
+                ec (max 0 (min (1- cols) ec)))
+          (with-output-to-string (out)
+            (loop for r from sr to er
+                  for start-c = (if (= r sr) sc 0)
+                  for end-c = (if (= r er) ec (1- cols))
+                  do (let ((line (make-string (max 0 (1+ (- end-c start-c))) :initial-element #\Space)))
+                       (loop for c from start-c to end-c
+                             for i from 0
+                             for cp = (side2-terminal-cell terminal r c)
+                             when (and (integerp cp) (>= cp 32))
+                               do (let ((ch (ignore-errors (code-char cp))))
+                                    (when ch (setf (char line i) ch))))
+                       (write-string (string-right-trim '(#\Space) line) out)
+                       (when (< r er) (write-char #\Newline out))))))))))
+
+(defun %side2-resolve-engine (&optional engine)
+  (or engine
+      generix.ui::*input-engine*
+      (let ((s (and (boundp 'generix.session:*active-session*)
+                    (symbol-value 'generix.session:*active-session*))))
+        (and s (fboundp 'generix.session:session-engine)
+             (funcall 'generix.session:session-engine s)))))
+
+(defun side2-terminal-copy-selection (node &optional engine)
+  "Copy NODE's active cell selection to the Wayland clipboard and return it (or NIL)."
+  (let ((terminal (term-terminal node)))
+    (when (and terminal (term-sel-active node))
+      (multiple-value-bind (sr sc er ec) (%side2-term-normalize-selection node)
+        (let ((text (side2-terminal-extract-text terminal sr sc er ec)))
+          (when (and (stringp text) (plusp (length text)))
+            (let ((eng (%side2-resolve-engine engine)))
+              (when (and eng (generix.tier1:engine-backend eng))
+                (generix.hal:backend-clipboard-set (generix.tier1:engine-backend eng) text)))
+            text))))))
+
+(defun side2-terminal-paste-clipboard (node &optional engine)
+  "Paste Wayland clipboard text into NODE's attached terminal."
+  (let ((terminal (term-terminal node)))
+    (when (and terminal (side2-terminal-attached-p terminal))
+      (let* ((eng (%side2-resolve-engine engine))
+             (text (and eng (generix.tier1:engine-backend eng)
+                        (generix.hal:backend-clipboard-get (generix.tier1:engine-backend eng)))))
+        (side2-scroll-terminal terminal :tail)
+        (%side2-term-clear-selection node)
+        (when (and (stringp text) (plusp (length text)))
+          (multiple-value-bind (sent problem) (side2-paste-to-terminal terminal text)
+            (unless sent
+              (multiple-value-setq (sent problem) (side2-send-terminal-bytes terminal text)))
+            (when (and (term-on-input node) (or sent problem))
+              (funcall (term-on-input node) sent problem))
+            sent))))))
+
+(defun %side2-blend-selection-rect (canvas x y w h rgba)
+  "Alpha-blend selection tint RGBA (38% opacity) over CANVAS pixels in [X,Y,W,H]."
+  (declare (type fixnum x y w h)
+           (type (unsigned-byte 32) rgba))
+  (when (and (plusp w) (plusp h))
+    (multiple-value-bind (cl ct cr cb) (generix.canvas::%clip-bounds canvas)
+      (let* ((x0 (max 0 cl x))
+             (y0 (max 0 ct y))
+             (x1 (min (canvas-width canvas) cr (+ x w)))
+             (y1 (min (canvas-height canvas) cb (+ y h)))
+             (cw (canvas-width canvas))
+             (sap (canvas-sap canvas))
+             (sr (ldb (byte 8 24) rgba))
+             (sg (ldb (byte 8 16) rgba))
+             (sb (ldb (byte 8 8) rgba)))
+        (when (and (< x0 x1) (< y0 y1))
+          (loop for py fixnum from y0 below y1
+                for row-off fixnum = (* py cw 4)
+                do (loop for px fixnum from x0 below x1
+                         for off fixnum = (+ row-off (* px 4))
+                         for dst of-type (unsigned-byte 32) = (sb-sys:sap-ref-32 sap off)
+                         for db = (ldb (byte 8 0) dst)
+                         for dg = (ldb (byte 8 8) dst)
+                         for dr = (ldb (byte 8 16) dst)
+                         for nb = (ash (+ (* db 158) (* sb 98)) -8)
+                         for ng = (ash (+ (* dg 158) (* sg 98)) -8)
+                         for nr = (ash (+ (* dr 158) (* sr 98)) -8)
+                         do (setf (sb-sys:sap-ref-32 sap off)
+                                  (logior #xFF000000 (ash nr 16) (ash ng 8) nb)))))))))
+
+(defun %side2-paint-selection (node canvas theme)
+  (let* ((key (term-key node))
+         (cols (aref key +tk-cols+))
+         (rows (aref key +tk-rows+))
+         (cell-w (aref key +tk-cell-w+))
+         (cell-h (aref key +tk-cell-h+))
+         (gx (aref key +tk-grid-x+))
+         (gy (aref key +tk-grid-y+))
+         (tint (bevel-ramp-base (theme-active-ramp theme))))
+    (when (and (plusp cols) (plusp rows) (plusp cell-w) (plusp cell-h))
+      (multiple-value-bind (sr sc er ec) (%side2-term-normalize-selection node)
+        (setf sr (max 0 (min (1- rows) sr))
+              er (max 0 (min (1- rows) er))
+              sc (max 0 (min (1- cols) sc))
+              ec (max 0 (min (1- cols) ec)))
+        (loop for r from sr to er
+              for start-c = (if (= r sr) sc 0)
+              for end-c = (if (= r er) ec (1- cols))
+              when (<= start-c end-c)
+                do (%side2-blend-selection-rect
+                    canvas
+                    (+ gx (* start-c cell-w))
+                    (+ gy (* r cell-h))
+                    (* (1+ (- end-c start-c)) cell-w)
+                    cell-h
+                    tint))))))
+
 (defmethod ui-render ((node ui-side2-terminal) canvas theme root)
   (let* ((x (ui-draw-x node root)) (y (ui-draw-y node root))
          (w (ui-w node)) (h (ui-h node)) (terminal (term-terminal node))
@@ -1908,6 +2076,8 @@ terminal has a grid to paint."
           (side2-paint-terminal terminal (sb-sys:sap-int (canvas-sap canvas))
                                 (canvas-width canvas) (canvas-height canvas)
                                 (sb-sys:sap-int sap) t (+ (sb-sys:sap-int sap) +term-view-bytes+))
+          (when (term-sel-active node)
+            (%side2-paint-selection node canvas theme))
           ;; Between renders the damage is the whole grid area.
           (dotimes (i 4)
             (setf (sb-sys:signed-sap-ref-32 sap (+ 48 (* 4 i)))
@@ -1932,7 +2102,8 @@ steady path allocates nothing."
     (cond ((or (null win) (null engine) (null canvas)) nil)
           ;; A render of the whole window is due: it paints every row.
           ((and (native-window-dirty-p win) (null (generix.windows::window-damage win))) nil)
-          ((or (not (eq canvas (term-canvas node)))
+          ((or (term-sel-active node)
+               (not (eq canvas (term-canvas node)))
                (/= cols (aref key +tk-cols+)) (/= rows (aref key +tk-rows+))
                (/= state (aref key +tk-state+))
                (/= (ui-draw-x node root) (aref key +tk-x+))
@@ -2099,29 +2270,32 @@ Returns (VALUES resolved-path line col) or NIL."
         (cond ((logbitp 6 mods) nil)        ; Super chords belong to the desktop
               ((<= #xffe1 ks #xffee) nil)   ; a modifier on its own
               ((and (= (logand mods #x0d) 1) (member ks '(#xff55 #xff56)))
+               (%side2-term-clear-selection node)
                (side2-scroll-terminal terminal :pages (if (= ks #xff55) 1 -1))
                (setf (term-took-input node) t))
+              ;; Ctrl+Shift+C and Ctrl+Insert copy the active selection (never send SIGINT).
+              ((or (and (= (logand mods #x0d) 5) (member ks '(#x43 #x63)))
+                   (and (= (logand mods #x0d) 4) (= ks #xff63)))
+               (side2-terminal-copy-selection node)
+               (setf (term-took-input node) t))
               ;; Ctrl+Shift+V and Shift+Insert paste the clipboard.
-            ((or (and (= (logand mods #x0d) 5) (member ks '(#x56 #x76)))
-                 (and (= (logand mods #x0d) 1) (= ks #xff63)))
-             (let ((text (and generix.ui::*input-engine*
-                              (generix.hal:backend-clipboard-get
-                               (generix.tier1:engine-backend generix.ui::*input-engine*)))))
+              ((or (and (= (logand mods #x0d) 5) (member ks '(#x56 #x76)))
+                   (and (= (logand mods #x0d) 1) (= ks #xff63)))
+               (side2-terminal-paste-clipboard node)
+               (setf (term-took-input node) t))
+              (t
+               ;; Typing is always about the prompt: clear selection and return to the live tail.
+               (%side2-term-clear-selection node)
                (side2-scroll-terminal terminal :tail)
-               (when (and (stringp text) (plusp (length text)))
-                 (side2-paste-to-terminal terminal text))
-               (setf (term-took-input node) t)))
-            (t
-             ;; Typing is always about the prompt: return to the live tail.
-             (side2-scroll-terminal terminal :tail)
-             (multiple-value-bind (sent problem) (side2-send-terminal-key terminal ks mods)
-               (when (and (term-on-input node) (or sent problem))
-                 (funcall (term-on-input node) sent problem)))
-             (setf (term-took-input node) t)))))))
+               (multiple-value-bind (sent problem) (side2-send-terminal-key terminal ks mods)
+                 (when (and (term-on-input node) (or sent problem))
+                   (funcall (term-on-input node) sent problem)))
+               (setf (term-took-input node) t)))))))
 
 (defmethod ui-handle-scroll ((node ui-side2-terminal) dx dy discrete)
   (let ((terminal (term-terminal node)))
     (when (and terminal (side2-terminal-attached-p terminal) (not (zerop dy)))
+      (%side2-term-clear-selection node)
       (let ((lines (if (zerop discrete)
                        (multiple-value-bind (whole rest)
                            (truncate (+ dy (term-wheel node))
@@ -2133,27 +2307,110 @@ Returns (VALUES resolved-path line col) or NIL."
         (unless (zerop lines) (side2-scroll-terminal terminal :lines (- lines))))
       (setf (term-took-input node) t))))
 
+(defmethod ui-pointer-action ((node ui-side2-terminal) (button (eql 272)))
+  (declare (ignore node))
+  (values :focus "Drag/2x/3x select · Ctrl+click file:line · Ctrl+Shift+C/V copy/paste"))
+
+(defmethod ui-pointer-action ((node ui-side2-terminal) (button (eql 274)))
+  (declare (ignore node))
+  (values :paste "Paste clipboard"))
+
+(defmethod ui-pointer-action ((node ui-side2-terminal) (button (eql 273)))
+  (if (term-sel-active node)
+      (values :copy "Copy selection")
+      (values :paste "Paste clipboard")))
+
 (defmethod ui-handle-pointer ((node ui-side2-terminal) phase x y button mods)
   ;; The toolkit has already given a left press the keyboard focus.
-  (when (and (eq phase :press) (= button 272))
-    (when (logbitp 2 mods)
-      (let* ((terminal (term-terminal node))
-             (key (term-key node))
-             (cell-w (aref key +tk-cell-w+))
-             (cell-h (aref key +tk-cell-h+))
-             (root (ui-root-of node))
-             (ox (if root (generix.ui::root-origin-x root) 0))
-             (oy (if root (generix.ui::root-origin-y root) 0)))
-        (when (and terminal (side2-terminal-attached-p terminal)
-                   (plusp cell-w) (plusp cell-h))
-          (let ((col (floor (- (+ x ox) (aref key +tk-grid-x+)) cell-w))
-                (row (floor (- (+ y oy) (aref key +tk-grid-y+)) cell-h)))
-            (multiple-value-bind (path line col-num)
-                (side2-terminal-path-at-cell terminal row col)
-              (when (and path *side2-open-file-fn*)
-                (funcall *side2-open-file-fn* path line col-num)
-                (return-from ui-handle-pointer t)))))))
-    t))
+  (let ((terminal (term-terminal node)))
+    (case phase
+      (:press
+       (cond
+         ;; Middle-click pastes clipboard text straight into the terminal.
+         ((= button 274)
+          (when (and terminal (side2-terminal-attached-p terminal))
+            (side2-terminal-paste-clipboard node)
+            (setf (term-took-input node) t))
+          t)
+         ;; Plain right-click (without Super): copies active selection, else pastes clipboard.
+         ((and (= button 273) (not (logbitp 6 mods)))
+          (when (and terminal (side2-terminal-attached-p terminal))
+            (if (term-sel-active node)
+                (progn
+                  (side2-terminal-copy-selection node)
+                  (%side2-term-clear-selection node))
+                (side2-terminal-paste-clipboard node))
+            (setf (term-took-input node) t))
+          t)
+         ((= button 272)
+          (when (and terminal (side2-terminal-attached-p terminal))
+            (multiple-value-bind (row col) (%side2-term-point->cell node x y)
+              (when row
+                ;; Ctrl+Click jumps to a file:line token under the cursor.
+                (when (logbitp 2 mods)
+                  (multiple-value-bind (path line col-num)
+                      (side2-terminal-path-at-cell terminal row col)
+                    (when (and path *side2-open-file-fn*)
+                      (funcall *side2-open-file-fn* path line col-num)
+                      (return-from ui-handle-pointer t))))
+                (let* ((now (truncate (* 1000 (get-internal-real-time))
+                                      internal-time-units-per-second))
+                       (same-p (and (= row (term-last-click-r node))
+                                    (= col (term-last-click-c node))
+                                    (< (- now (term-last-click-ms node)) 400)))
+                       (streak (if same-p (1+ (mod (term-click-streak node) 3)) 1))
+                       (cols (aref (term-key node) +tk-cols+)))
+                  (setf (term-last-click-ms node) now
+                        (term-last-click-r node) row
+                        (term-last-click-c node) col
+                        (term-click-streak node) streak)
+                  (cond
+                    ((= streak 3)
+                     ;; Triple-click selects the entire row.
+                     (setf (term-sel-dragging node) nil
+                           (term-sel-active node) t
+                           (term-sel-r0 node) row (term-sel-c0 node) 0
+                           (term-sel-r1 node) row (term-sel-c1 node) (max 0 (1- cols)))
+                     (ui-invalidate node)
+                     (return-from ui-handle-pointer t))
+                    ((= streak 2)
+                     ;; Double-click selects the word under the cursor.
+                     (let ((c0 col) (c1 col))
+                       (flet ((cell-word-p (c)
+                                (let ((cp (side2-terminal-cell terminal row c)))
+                                  (and (integerp cp) (>= cp 32)
+                                       (%side2-word-char-p (ignore-errors (code-char cp)))))))
+                         (when (cell-word-p col)
+                           (loop while (and (> c0 0) (cell-word-p (1- c0))) do (decf c0))
+                           (loop while (and (< (1+ c1) cols) (cell-word-p (1+ c1))) do (incf c1))))
+                       (setf (term-sel-dragging node) nil
+                             (term-sel-active node) t
+                             (term-sel-r0 node) row (term-sel-c0 node) c0
+                             (term-sel-r1 node) row (term-sel-c1 node) c1))
+                     (ui-invalidate node)
+                     (return-from ui-handle-pointer t))
+                    (t
+                     (setf (term-sel-dragging node) t
+                           (term-sel-active node) nil
+                           (term-sel-r0 node) row (term-sel-c0 node) col
+                           (term-sel-r1 node) row (term-sel-c1 node) col)
+                     (ui-invalidate node)
+                     (return-from ui-handle-pointer (values t node))))))))
+          t)))
+      (:motion
+       (when (and (eq node generix.ui::*captured-target*) (term-sel-dragging node))
+         (multiple-value-bind (row col) (%side2-term-point->cell node x y)
+           (when row
+             (setf (term-sel-r1 node) row
+                   (term-sel-c1 node) col
+                   (term-sel-active node) (or (/= row (term-sel-r0 node))
+                                              (/= col (term-sel-c0 node))))
+             (ui-invalidate node)))
+         t))
+      ((:release :cancel)
+       (when (term-sel-dragging node)
+         (setf (term-sel-dragging node) nil)
+         t)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Terminal: the tab

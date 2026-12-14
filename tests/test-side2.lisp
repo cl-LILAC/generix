@@ -2092,6 +2092,62 @@ steps ran while the worker was busy."
       (check "Ctrl+Shift+V pastes the clipboard as one TerminalPaste"
         (and (string= text (mock-last-paste))
              (= 1 (mock-counter *mock* +last-paste-session+)))))
+    ;; Mouse drag selection + Ctrl+Shift+C copy (must NOT leak SIGINT) + middle/right-click paste
+    (term-write "^[2J^[Hhello world from side2" :crlf "second line alpha_beta " :crlf)
+    (pump 4)
+    (let* ((key-arr (mc::term-key node))
+           (root (ui-app-root *app*))
+           (ox (generix.ui::root-origin-x root))
+           (oy (generix.ui::root-origin-y root))
+           (gx (- (aref key-arr mc::+tk-grid-x+) ox))
+           (gy (- (aref key-arr mc::+tk-grid-y+) oy))
+           (cw (aref key-arr mc::+tk-cell-w+))
+           (ch (aref key-arr mc::+tk-cell-h+))
+           (keys-before (mock-counter *mock* +keys+)))
+      (flet ((cell-xy (r c) (values (+ gx (* c cw) (floor cw 2))
+                                    (+ gy (* r ch) (floor ch 2)))))
+        ;; 1. Drag-select "world" on row 0 (cols 6..10) and copy with Ctrl+Shift+C
+        (multiple-value-bind (x0 y0) (cell-xy 0 6)
+          (multiple-value-bind (x1 y1) (cell-xy 0 10)
+            (let ((generix.ui::*captured-target* node))
+              (ui-handle-pointer node :press x0 y0 272 0)
+              (ui-handle-pointer node :motion x1 y1 272 0)
+              (ui-handle-pointer node :release x1 y1 272 0))))
+        (pump 2)
+        (let ((selected-p (mc::term-sel-active node)))
+          (key #x43 5) ; Ctrl+Shift+C
+          (pump 2)
+          (check "Drag selection + Ctrl+Shift+C copies exact text without sending SIGINT"
+            (and selected-p
+                 (string= "world" (backend-clipboard-get (session-backend *session*)))
+                 (= keys-before (mock-counter *mock* +keys+)))))
+        ;; 2. Middle-click pastes the copied text back as TerminalPaste
+        (let ((pastes (mock-counter *mock* +pastes+)))
+          (multiple-value-bind (mx my) (cell-xy 0 2)
+            (ui-handle-pointer node :press mx my 274 0))
+          (wait-until "middle-click paste" (lambda () (= (1+ pastes) (mock-counter *mock* +pastes+))))
+          (check "Middle-click on Side2 terminal pastes clipboard text"
+            (string= "world" (mock-last-paste))))
+        ;; 3. Double-click selects word "alpha_beta" on row 1 and right-click copies it
+        (multiple-value-bind (wx wy) (cell-xy 1 14)
+          (setf (mc::term-last-click-ms node) 0 (mc::term-click-streak node) 0)
+          (ui-handle-pointer node :press wx wy 272 0)
+          (ui-handle-pointer node :release wx wy 272 0)
+          (ui-handle-pointer node :press wx wy 272 0)
+          (ui-handle-pointer node :release wx wy 272 0)
+          (let ((word-sel (mc::term-sel-active node)))
+            (ui-handle-pointer node :press wx wy 273 0)
+            (check "Double-click selects word and right-click copies & clears selection"
+              (and word-sel
+                   (not (mc::term-sel-active node))
+                   (string= "alpha_beta" (backend-clipboard-get (session-backend *session*)))))))
+        ;; 4. Right-click with no active selection pastes the clipboard
+        (let ((pastes (mock-counter *mock* +pastes+)))
+          (multiple-value-bind (rx ry) (cell-xy 0 2)
+            (ui-handle-pointer node :press rx ry 273 0))
+          (wait-until "right-click paste" (lambda () (= (1+ pastes) (mock-counter *mock* +pastes+))))
+          (check "Right-click with no selection pastes clipboard text"
+            (string= "alpha_beta" (mock-last-paste))))))
     (check "Input to an exited or detached terminal is refused before anything is sent"
       (let ((keys (mock-counter *mock* +keys+)) (other (side2-find-terminal (daemon) 2)))
         (and (null (side2-send-terminal-key other #x61 0))
@@ -4176,13 +4232,13 @@ gets both the next time it refreshes, as one left open across reload-generix doe
          (zerop (+ (mock-term-attached *mock* 1) (mock-term-attached *mock* 2)
                    (mock-term-attached *mock* 3)))
          (= (mock-counter *mock* +attaches+) (1+ (mock-counter *mock* +detaches+)))))
-  (check "Across every scenario side2d saw only reads, prompt answers, hunk resolves, three pastes, one open, transcript watches, the keys typed into the attached terminal and the thirteen explicit resizes"
+  (check "Across every scenario side2d saw only reads, prompt answers, hunk resolves, five pastes, one open, transcript watches, the keys typed into the attached terminal and the thirteen explicit resizes"
     (and (zerop (mock-counter *mock* +unexpected+))
          ;; The workspace edits all went to the lab daemon.
          (every #'zerop (edit-counters))
          (zerop (mock-counter *mock* +workspace-refusals+))
          (= 1 (mock-counter *mock* +buffer-opens+))
-         (= 3 (mock-counter *mock* +pastes+)) ; includes Chat composer message
+         (= 5 (mock-counter *mock* +pastes+)) ; includes Chat composer + middle/right-click pastes
          (= 13 (mock-counter *mock* +resizes+)) ; includes 200x80 scrollback + focused + zoomed claim/release
          (= 1 (mock-counter *mock* +inputs+))
          (plusp (mock-counter *mock* +transcript-finds+))
