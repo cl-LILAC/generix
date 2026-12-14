@@ -2961,7 +2961,37 @@ steps ran while the worker was busy."
                                        (eq :live (term-info :state))
                                        (eq :working (side2-agent-state (agent 1))))))
            (pump 3)
-           (idle-allocation-test "Side2 nav-tree with colored status dots"))
+           ;; Verify Unicode font-stack status glyphs & Braille spinner advancement
+           (check "Unicode status glyphs return ◆ blocked, Braille working frames, λ done-unread, ○ idle"
+             (and (string= "◆" (mc:side2-status-glyph :blocked))
+                  (string= "⠋" (mc:side2-status-glyph :working 0))
+                  (string= "⠙" (mc:side2-status-glyph :working 1))
+                  (string= "⠋" (mc:side2-status-glyph :working 10))
+                  (string= "λ" (mc:side2-status-glyph :done-unread))
+                  (string= "○" (mc:side2-status-glyph :idle))
+                  (null (mc:side2-status-glyph nil))))
+           (let ((mc:*status-spinner-animate-p* t)
+                 (saved-frame mc::*status-spinner-frame*)
+                 (saved-next mc::*status-spinner-next-tick*))
+             (unwind-protect
+                  (progn
+                    (setf mc::*status-spinner-frame* 0
+                          mc::*status-spinner-next-tick* 0)
+                    (let* ((t0 1000000)
+                           (ticked1 (mc:side2-tick-status-spinner *app* t0))
+                           (g1 (mc:side2-status-glyph :working))
+                           (ticked-early (mc:side2-tick-status-spinner *app* (1+ t0)))
+                           (ticked2 (mc:side2-tick-status-spinner
+                                     *app* (+ t0 internal-time-units-per-second)))
+                           (g2 (mc:side2-status-glyph :working)))
+                      (check "Braille spinner advances on interval elapse and stays steady between ticks"
+                        (and ticked1 (string= "⠙" g1)
+                             (not ticked-early)
+                             ticked2 (string= "⠹" g2)))))
+               (setf mc::*status-spinner-frame* saved-frame
+                     mc::*status-spinner-next-tick* saved-next)))
+           (pump 3)
+           (idle-allocation-test "Side2 nav-tree with Unicode status glyphs and Braille spinner"))
       (mock-terminal-status *mock* 3 0 0 1 -1)
       (mock-set-agent *mock* 1 +working+ "claude" "Editing lisp/session.lisp" "hook")
       (mock-set-agent *mock* 2 +idle+ "codex" "" "screen")
