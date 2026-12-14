@@ -1708,6 +1708,11 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
 
              (session-sync-workspace session :force t)
              (engine-tick engine)
+             (unless headless-p
+               (let* ((pkg (find-package :generix.nyxt-bridge))
+                      (fn (and pkg (find-symbol "NYXT-START-EVENT-LISTENER" pkg))))
+                 (when (and fn (fboundp fn))
+                   (ignore-errors (funcall fn :sync-if-present-p t)))))
              (setf completed-p t)
              session)
         (unless completed-p
@@ -1716,6 +1721,10 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
 (defun destroy-desktop-session (session)
   (when session
     (ignore-errors (generix.motion:motion-clear-all))
+    (ignore-errors
+      (let* ((pkg (find-package :generix.nyxt-bridge))
+             (fn (and pkg (find-symbol "NYXT-STOP-EVENT-LISTENER" pkg))))
+        (when (and fn (fboundp fn)) (funcall fn))))
     (ignore-errors (generix.side2:side2-set-wake-callback 0 0))
     (ignore-errors (generix.side2:side2-disconnect-all))
     (when (eq session *active-session*) (setf *inspection-mode-p* nil))

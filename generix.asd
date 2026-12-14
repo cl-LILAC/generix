@@ -110,13 +110,14 @@
     :components ((:file "switchyard-app")))))
 
 (asdf:defsystem "generix/nyxt-bridge"
-  :description "Asynchronous Common Lisp bridge and Browser Desk for Nyxt"
+  :description "Asynchronous Common Lisp bridge, Evil/Motif Nyxt 5 preset, and Browser Desk for Nyxt"
   :version "0.1.0"
   :depends-on ("generix/core")
   :components
   ((:module "apps/nyxt-bridge"
     :serial t
-    :components ((:file "nyxt-bridge")))))
+    :components ((:file "nyxt-bridge")
+                 (:file "nyxt-preset")))))
 
 (asdf:defsystem "generix/displays"
   :description "EDID-fingerprinted display profiles, KEEP/REVERT timer, and Display Arranger"

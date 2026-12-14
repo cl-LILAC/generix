@@ -16,12 +16,59 @@
 (defun check (label ok) (record-check label ok))
 
 ;; Only names for the source reader. No browser dependency or client-side EVAL.
-(dolist (spec '(("NYXT") ("NYXT/MODE/BOOKMARK") ("NYXT/MODE/EMACS" "EMACS-MODE")
-                ("NFILES" "CONTENT") ("PS" "CHAIN")
-                ("THEME" "THEME") ("IOLIB" "WITH-OPEN-SOCKET")))
-  (unless (find-package (first spec))
-    (let ((package (make-package (first spec) :use nil)))
-      (dolist (name (rest spec)) (export (intern name package) package)))))
+(dolist (spec '(("NYXT" "*BROWSER*" "CURRENT-WINDOW" "BROWSER" "THEME" "SEARCH-ENGINES" "SEARCH-ENGINE" "DEFINE-COMMAND-GLOBAL"
+                 "DEFINE-INTERNAL-PAGE-COMMAND-GLOBAL" "DEFINE-MODE" "VISIBLE-IN-STATUS-P"
+                 "KEYSCHEME-MAP" "INPUT-BUFFER" "WEB-BUFFER" "PROMPT-BUFFER" "STATUS-BUFFER"
+                 "DEFAULT-MODES" "HEIGHT" "SHOW-TABS-P" "STYLE" "FORMAT-STATUS" "WINDOW" "BUFFER"
+                 "BUFFER-LIST" "WINDOW-LIST" "KEY-STACK" "MODES" "FORMAT-STATUS-TABS"
+                 "FORMAT-STATUS-NEW-BUFFER" "FORMAT-STATUS-URL" "BUFFER-LOADED-HOOK"
+                 "BUFFER-DELETE-HOOK" "CURRENT-KEYMAPS-HOOK" "WINDOW-SET-BUFFER-HOOK"
+                 "BUFFER-AFTER-MAKE-HOOK" "WINDOW-MAKE-HOOK" "AFTER-STARTUP-HOOK"
+                 "PROMPT-BUFFER-MAKE-HOOK" "PROMPT-BUFFER-READY-HOOK" "CURRENT-PROMPT-BUFFER"
+                 "PS-EVAL" "ECHO" "ECHO-WARNING" "SET-URL" "SET-URL-NEW-BUFFER" "CLIPBOARD-TEXT"
+                 "FFI-BUFFER-LOAD" "MAKE-BUFFER-FOCUS" "RELOAD-CURRENT-BUFFER"
+                 "SWITCH-BUFFER" "SWITCH-BUFFER-NEXT" "SWITCH-BUFFER-PREVIOUS"
+                 "DELETE-CURRENT-BUFFER" "REOPEN-BUFFER" "COPY-URL" "COPY-TITLE"
+                 "EXECUTE-COMMAND" "BASE-MODE" "ENABLE-MODES*" "DISABLE-MODES*" "ENABLED-MODES")
+                ("NYXT/MODE/BOOKMARK" "SET-URL-FROM-BOOKMARK" "ADD-BOOKMARK" "BOOKMARK-MODE")
+                ("NYXT/MODE/EMACS" "EMACS-MODE")
+                ("NYXT/MODE/VI" "VI-NORMAL-MODE" "VI-INSERT-MODE" "VI-INSERT-MODE-P"
+                 "UNFOCUS-CURRENT-ELEMENT")
+                ("NYXT/MODE/PASSTHROUGH" "PASSTHROUGH-MODE" "PASSTHROUGH-MODE-P")
+                ("NYXT/MODE/DOCUMENT" "SCROLL-DOWN" "SCROLL-UP" "SCROLL-LEFT" "SCROLL-RIGHT"
+                 "SCROLL-PAGE-DOWN" "SCROLL-PAGE-UP" "SCROLL-TO-TOP" "SCROLL-TO-BOTTOM"
+                 "DOCUMENT-MODE")
+                ("NYXT/MODE/HISTORY" "HISTORY-BACKWARDS" "HISTORY-FORWARDS" "LIST-HISTORY"
+                 "HISTORY-MODE")
+                ("NYXT/MODE/HINT" "FOLLOW-HINT" "FOLLOW-HINT-NEW-BUFFER"
+                 "FOLLOW-HINT-NEW-BUFFER-FOCUS" "HINT-MODE")
+                ("NYXT/MODE/SEARCH-BUFFER" "SEARCH-BUFFER" "REMOVE-SEARCH-MARKS"
+                 "SEARCH-BUFFER-MODE")
+                ("NYXT/MODE/PROMPT-BUFFER" "QUIT-PROMPT-BUFFER" "NEXT-SUGGESTION"
+                 "PREVIOUS-SUGGESTION" "NEXT-PAGE" "PREVIOUS-PAGE" "NEXT-SOURCE" "PREVIOUS-SOURCE"
+                 "INSERT-CURRENT-SUGGESTION" "RUN-ACTION-ON-RETURN" "SET-ACTION-ON-RETURN"
+                 "MOVE-START-OF-INPUT" "MOVE-END-OF-INPUT")
+                ("NYXT/MODE/AUTOFILL" "AUTOFILL-MODE")
+                ("NYXT/MODE/SPELL-CHECK" "SPELL-CHECK-MODE")
+                ("NYXT/MODE/PASSWORD" "PASSWORD-MODE")
+                ("NYXT/MODE/ANNOTATE" "ANNOTATE-MODE")
+                ("NYXT/MODE/AUTHENTICATOR" "AUTHENTICATOR-MODE")
+                ("NYXT/KEYSCHEME" "VI-NORMAL" "VI-INSERT" "DEFAULT")
+                ("NKEYMAPS" "DEFINE-KEYSCHEME-MAP" "KEYS->KEYSPECS")
+                ("NHOOKS" "ADD-HOOK")
+                ("SPINNERET" "WITH-HTML-STRING")
+                ("QURI" "URI")
+                ("NFILES" "CONTENT")
+                ("PS" "CHAIN" "@" "CREATE")
+                ("THEME" "THEME" "THEMED-CSS" "BACKGROUND-COLOR" "BACKGROUND-COLOR-"
+                 "ON-BACKGROUND-COLOR" "PRIMARY-COLOR" "ON-PRIMARY-COLOR" "SECONDARY-COLOR"
+                 "ON-SECONDARY-COLOR" "ACTION-COLOR" "HIGHLIGHT-COLOR" "SUCCESS-COLOR"
+                 "WARNING-COLOR" "MONOSPACE-FONT-FAMILY")
+                ("IOLIB" "WITH-OPEN-SOCKET")))
+  (let ((package (or (find-package (first spec))
+                     (make-package (first spec) :use nil))))
+    (dolist (name (rest spec))
+      (export (intern name package) package))))
 
 (defun read-source (text)
   (with-standard-io-syntax
@@ -108,19 +155,79 @@
           (loop for form = (read stream nil :eof) until (eq form :eof) collect form))))))
 
 (defun config-tests ()
-  (let* ((forms (read-config :no-theme)) (package (first forms)) (modes (second forms)))
-    (check "Offline config starts a dedicated server and preserves existing modes"
+  (let* ((text (n:nyxt-generate-generix-config :no-theme))
+         (forms (read-config :no-theme))
+         (package (first forms)))
+    (check "Offline Evil preset starts dedicated server, uses Vi/Evil + SPC leader + Doom status"
            (and (eq (first package) 'in-package) (string= (second package) "NYXT-USER")
-                (equal modes '(define-configuration (buffer web-buffer prompt-buffer)
-                               ((default-modes (adjoin 'nyxt/mode/emacs:emacs-mode %slot-value%)))))
-                (assoc 'require (cddr forms))
+                (assoc 'require (rest forms))
+                (search "generix-evil-mode" text)
+                (search "generix-prompt-mode" text)
+                (search "nyxt/mode/vi:vi-normal-mode" text)
+                (search "nyxt/mode/vi:vi-insert-mode" text)
+                (search "\"space g w\"" text)
+                (search "\"space space\"" text)
+                (search "generix-show-cheatsheet" text)
+                (search "DuckDuckGo" text)
+                (search "nyxt:format-status" text)
                 (not (search "remote-execution-p" (n:nyxt-generate-generix-config nil)))
-                (not (n:nyxt-busy-p)))))
+                (not (n:nyxt-busy-p))))
+    (check "Nyxt 5 snapshot source avoids direct nyxt::current-buffer reader symbol"
+           (and (not (search "nyxt::current-buffer" (n::snapshot-source) :test #'char-equal))
+                (not (search "nyxt:current-buffer" (n::snapshot-source) :test #'char-equal))))
+    (check "Light preset uses Generix :motif-parchment light palette"
+           (let* ((light-forms (read-config :light))
+                  (theme-ctor (second (first (third (second light-forms))))))
+             (equal "#F5F1E6" (getf (cddr theme-ctor) :background-color)))))
   (dolist (name '(:motif-crimson :genera-beos :amiga-wb3))
     (let* ((generix.theme:*active-theme* (generix.theme:find-theme name))
-           (constructor (third (read-source (n:nyxt-theme-form name)))))
-      (check (format nil "Startup config matches every live ~A color" name)
-             (equal (third (read-config nil)) `(define-configuration browser ((theme ,constructor))))))))
+           (constructor (third (read-source (n:nyxt-theme-form name))))
+           (theme-form (second (read-config nil))))
+      (check (format nil "Startup config matches every live ~A color incl. Nyxt 5 surface slots" name)
+             (and (equal theme-form `(define-configuration nyxt:browser ((nyxt:theme ,constructor))))
+                  (getf (cddr constructor) :surface-color)
+                  (getf (cddr constructor) :button-color)
+                  (getf (cddr constructor) :background-color-))))))
+
+(defun reverse-event-tests ()
+  (check "Decode-event rejects un-allowlisted or malformed payloads"
+         (and (handler-case (progn (n::decode-event "(\"eval\" \"(+ 1 2)\")") nil) (error () t))
+              (handler-case (progn (n::decode-event "(\"open-desk\" \"extra\")") nil) (error () t))
+              (handler-case (progn (n::decode-event "#.(+ 1 2)") nil) (error () t))))
+  (with-temp-dir (dir "nyxt-events")
+    (let ((ep (namestring (merge-pathnames "events.sock" dir)))
+          (old-status n::*status*)
+          (old-buffers n::*buffers*)
+          (old-active n::*active*)
+          (old-endpoint n:*nyxt-endpoint*))
+      (unwind-protect
+           (progn
+             (setf n::*status* :initial n::*buffers* nil n::*active* nil
+                   n:*nyxt-endpoint* "push-fixture")
+             (let ((bound (n:nyxt-start-event-listener :path ep)))
+               (check "Reverse event listener binds private Unix socket"
+                      (and (equal bound ep) (n:nyxt-event-listener-running-p)))
+               (let ((client (make-instance 'sock:local-socket :type :stream)))
+                 (unwind-protect
+                      (progn
+                        (sock:socket-connect client ep)
+                        (n::send-source client (format nil "~A~%" (wire (snapshot))))
+                        (let ((ack (n::receive-line client)))
+                          (check "Reverse event socket acknowledges valid snapshot push"
+                                 (equal ack "(\"ok\")"))))
+                   (sock:socket-close client)))
+               (loop repeat 200 until n::*incoming-event-pending-p* do (sleep 0.005))
+               (n:poll-nyxt)
+               (check "Pushed snapshot populates live Meta-Run tabs passively"
+                      (and (n:nyxt-connected-p)
+                           (= 8 (length (n:nyxt-buffers)))
+                           (equal "12" (n:nyxt-id (n:active-nyxt-buffer)))
+                           (not (n:nyxt-busy-p))))))
+        (n:nyxt-stop-event-listener)
+        (setf n::*status* old-status n::*buffers* old-buffers n::*active* old-active
+              n:*nyxt-endpoint* old-endpoint))
+      (check "Stopping reverse event listener unlinks socket cleanly"
+             (and (not (n:nyxt-event-listener-running-p)) (not (probe-file ep)))))))
 
 (defun socket-test ()
   (with-temp-dir (dir "nyxt-peer")
@@ -135,7 +242,7 @@
              (let ((peer (sock:socket-accept server)))
                (unwind-protect
                     (progn
-                      (assert (eq (car (read-source (n::receive-line peer))) 'let))
+                      (assert (member (car (read-source (n::receive-line peer))) '(let let*)))
                       (n::send-source peer (format nil "~A~%" (wire (snapshot)))))
                  (sock:socket-close peer)))
              (settle)
@@ -235,17 +342,28 @@
         (loop for child in (ui-children node) thereis (find-widget child id)))))
 
 (defun mapped-window-test (s)
-  ;; Insert a fixture into the desktop surface registry. No external browser.
+  ;; Insert a fixture into the desktop surface registry on :WEB activity. No external browser.
   (let* ((engine (session-engine s)) (id #x70000042)
          (entry (generix.tier1::%register-surface engine id 640 480 "Nyxt" "Browser")))
     (unwind-protect
-         (let ((z (surface-entry-z-order entry)))
-           (n:nyxt-focus-buffer (first (n:nyxt-buffers)))
+         (progn
+           (setf (surface-entry-activity entry) :web)
+           (invoke-command 'switch-activity :dev)
+           (let ((z (surface-entry-z-order entry)))
+             (n:nyxt-focus-buffer (first (n:nyxt-buffers)))
+             (settle)
+             (check "Acknowledged buffer focus jumps Activity and raises mapped Nyxt surface"
+                    (and (eq :web (engine-active-activity engine))
+                         (= id (engine-focused-surface-id engine))
+                         (> (surface-entry-z-order entry) z))))
+           (invoke-command 'switch-activity :dev)
+           (n:nyxt-open-url (first (n:nyxt-bookmarks)))
            (settle)
-           (check "Acknowledged buffer focus raises the mapped Nyxt surface"
-                  (and (= id (engine-focused-surface-id engine))
-                       (> (surface-entry-z-order entry) z))))
-      (engine-unregister-window engine id))))
+           (check "Opening a Nyxt bookmark from Meta-Run also jumps to Nyxt"
+                  (and (eq :web (engine-active-activity engine))
+                       (= id (engine-focused-surface-id engine)))))
+      (engine-unregister-window engine id)
+      (invoke-command 'switch-activity :dev))))
 
 (defun desk-tests (s)
   (let* ((window (invoke-command 'n:open-nyxt-bridge nil))
@@ -302,6 +420,7 @@
 (with-checks ("Nyxt bridge")
   (wire-tests)
   (config-tests)
+  (reverse-event-tests)
   (socket-test)
   (let ((n:*nyxt-endpoint* "fixture") (n:*nyxt-transport* #'mock-transport))
     (model-tests)
