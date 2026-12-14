@@ -985,7 +985,7 @@ that expects full child materialization (e.g., Workbench's NOTE-TABLE / DOCS-TAB
              (bottom (+ top rh))
              (vh (viewport-height scroll))
              (sy (ui-scroll-y scroll)))
-        (cond ((< top sy) (scroll-to scroll :y top))
+        (cond ((< top sy) (scroll-to scroll :y (if (zerop row-idx) base-y top)))
               ((> bottom (+ sy vh)) (scroll-to scroll :y (max 0 (- bottom vh)))))))))
 (defun scroll-row-into-view (table row)
   "Keep ROW visible inside any enclosing UI-SCROLL-VIEW."
