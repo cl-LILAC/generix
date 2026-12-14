@@ -14,7 +14,11 @@
             *notes-prose-max-width* *workbench-sparks-enabled-p*
             *lisp-shell-default-font-size* *terminal-default-font-size*
             workbench-set-font-size workbench-apply-font-scale workbench-reset-settings
-            quick-jump-open-p toggle-quick-jump
+            quick-jump-open-p toggle-quick-jump open-quick-jump open-command-palette
+            *workbench-workspace-root* workbench-workspace-root
+            set-workbench-workspace-root refresh-workspace-file-index
+            *workbench-recent-files* record-recent-file
+            build-attention-strip refresh-attention-strip attention-strip-visible-p
             save-workbench-state restore-workbench-state
             send-to-lisp-shell open-file-at-line
             define-workbench-mode remove-workbench-mode find-workbench-mode list-workbench-modes
@@ -75,6 +79,18 @@
 (defgeneric quick-jump-open-p (app)
   (:method ((app t)) nil))
 (defgeneric toggle-quick-jump (app)
+  (:method ((app t)) nil))
+(defgeneric open-quick-jump (app &optional initial-query)
+  (:method ((app t) &optional initial-query) (declare (ignore initial-query)) nil))
+(defgeneric open-command-palette (app)
+  (:method ((app t)) nil))
+(defgeneric record-recent-file (app path)
+  (:method ((app t) path) (declare (ignore path)) nil))
+(defgeneric build-attention-strip (app)
+  (:method ((app t)) nil))
+(defgeneric refresh-attention-strip (app)
+  (:method ((app t)) nil))
+(defgeneric attention-strip-visible-p (app)
   (:method ((app t)) nil))
 (defgeneric save-workbench-state (app)
   (:method ((app t)) nil))
@@ -1111,7 +1127,9 @@ One column stays free for the cursor after the last character of a row."
           buffer))))
 
 (defun open-document (app path)
-  (select-buffer app (read-document app (truename path))))
+  (let ((true (truename path)))
+    (record-recent-file app true)
+    (select-buffer app (read-document app true))))
 
 (defun fill-inspector (app)
   (let ((model (inspector app)))
@@ -1154,7 +1172,8 @@ One column stays free for the cursor after the last character of a row."
   '((select-mode "Ctrl+1 / 2 / 3 / 4" "Show Editor / REPL / Notes / Docs")
     (select-mode "Ctrl+5 / 6 / 7 / 8" "Show Lisp Shell (glish) / Terminal / Logs / Settings")
     (open-workbench-settings "Ctrl+," "Open Super-Workbench Settings tab (fonts, layout, shells, theme)")
-    (toggle-quick-jump "Ctrl+P" "Quick-Jump across pins, buffers, notes, modes, and tabs")
+    (toggle-quick-jump "Ctrl+P" "Quick-Jump across files, recent files, Side2, pins, buffers, notes & modes")
+    (open-command-palette "Ctrl+Shift+P" "Workbench Command Palette (> commands, @ buffer symbols, : go to line)")
     (toggle-rail "Ctrl+Shift+\\" "Show or hide the mode rail (right-click RAIL or Ctrl+Alt+B for slim icon rail)")
     (toggle-notes-sidebar "Alt+P / Ctrl+Shift+N" "Show or hide the Notes page sidebar (centers prose)")
     (toggle-zen-mode "F11 / Ctrl+Shift+Z" "Zen mode: hide/restore Rail, Drawer, and Notes sidebar together")
@@ -1930,6 +1949,10 @@ One column stays free for the cursor after the last character of a row."
           ;; Keep Ctrl+Shift+Z as Redo when focused in Editor; F11 always toggles Zen.
           (toggle-zen-mode app)
           (return-from app-handle-key t)))
+      ;; Ctrl+Shift+P opens Command Palette (Quick-Jump pre-populated with "> ")
+      (when (and (= 5 clean) (member ks '(#x70 #x50)))
+        (open-command-palette app)
+        (return-from app-handle-key t))
       ;; Ctrl+P opens/closes Quick-Jump palette
       (when (and (= 4 clean) (member ks '(#x70 #x50)))
         (toggle-quick-jump app)
@@ -2245,13 +2268,15 @@ One column stays free for the cursor after the last character of a row."
                     (control app 'help-button :keys :label "?"
                              :hint "Show Workbench shortcuts and live desktop keymaps"
                              :action (act (lambda () (display-docs app :keymaps :clear-filter t))))))))
-      (let ((qjump (build-quick-jump-bar app)))
+      (let ((qjump (build-quick-jump-bar app))
+            (attn (build-attention-strip app)))
         (ui-rebuild-children
          (ui-app-root app)
          (list (make-instance 'ui-vstack :padding 0 :gap 0 :children
                  (remove nil
                          (list header
                                qjump
+                               attn
                                (make-instance 'ui-hstack :padding 4 :gap 4 :weight 1 :children (list rail inner))))))))
       (refresh-one-workbench app)
       (setf (gethash app *live-workbenches*) t)
@@ -2330,6 +2355,7 @@ A live reload calls this for a window that was laid out by an earlier version."
     (when (and nview (slot-boundp nview 'buffer) (ed:editor-spark-tick (code-buffer nview)))
       (ui-invalidate nview)))
   (refresh-notes-footer app)
+  (refresh-attention-strip app)
   (when (fboundp 'ide-poll-lsp) (ide-poll-lsp app))
   (let ((job (active-job app)) (owner (active-owner app)))
     (when job
