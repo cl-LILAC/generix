@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+"""Resilient stdio MCP launcher & harness installer for Generix Super-Workbench.
+
+Modes:
+  --mode auto (default):
+      Responds immediately to MCP initialize / ping / tools/list over stdio
+      (forwarding tools/list to the live Super-Workbench Unix socket when open,
+      or serving the built-in 18-tool catalog when Generix is not yet running).
+      Every tools/call connects to the live Super-Workbench Unix socket
+      ($GENERIX_WORKBENCH_MCP_SOCKET -> $XDG_RUNTIME_DIR/generix/workbench-mcp.sock
+      -> /tmp/generix-workbench-mcp.sock) on demand, so harnesses stay healthy
+      before Generix starts and reconnect automatically across restarts.
+  --mode attach:
+      Requires a live Super-Workbench MCP Unix socket immediately (strict bridge).
+  --install:
+      Plumbs 'generix-workbench' into all present local AI harness configs
+      (Antigravity, Claude Code, Codex, OpenCode) idempotently.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import signal
+import socket
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+
+PROTOCOL_VERSION = "2025-06-18"
+SERVER_INFO = {"name": "generix-workbench", "version": "0.1.0"}
+
+
+def _obj(props: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
+    schema: dict[str, Any] = {
+        "type": "object",
+        "properties": props,
+        "additionalProperties": False,
+    }
+    if required:
+        schema["required"] = required
+    return schema
+
+
+BUILTIN_TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "wb_status",
+        "description": "Inspect active Generix Super-Workbench status: mode, rail_mode, drawer_open, notes_sidebar_open, zen_mode, font sizes, open buffer count, pins count, active buffer, and MCP socket path.",
+        "inputSchema": _obj({}),
+    },
+    {
+        "name": "wb_select_mode",
+        "description": "Switch the active Super-Workbench workspace mode (code, repl, notes, docs, lisp-shell, terminal, logs, settings, or any registered extension mode).",
+        "inputSchema": _obj({"mode": {"type": "string", "description": "Target mode name."}}, ["mode"]),
+    },
+    {
+        "name": "wb_list_buffers",
+        "description": "List open Super-Workbench Editor buffers with name, path, modified flag, line count, 1-based cursor_line, 0-based cursor_col, and active flag.",
+        "inputSchema": _obj({}),
+    },
+    {
+        "name": "wb_open_file",
+        "description": "Open a file in Super-Workbench Editor mode, optionally jumping to a 1-based line number.",
+        "inputSchema": _obj(
+            {
+                "path": {"type": "string", "description": "Filesystem path to open."},
+                "line": {"type": "integer", "minimum": 1, "description": "Optional 1-based line number."},
+            },
+            ["path"],
+        ),
+    },
+    {
+        "name": "wb_read_buffer",
+        "description": "Read text and 1-based inclusive line range from the active or named Editor buffer.",
+        "inputSchema": _obj(
+            {
+                "name": {"type": "string", "description": "Optional buffer name or file path."},
+                "start_line": {"type": "integer", "minimum": 1},
+                "end_line": {"type": "integer", "minimum": 1},
+            }
+        ),
+    },
+    {
+        "name": "wb_edit_buffer",
+        "description": "Replace full buffer text ('text') or a 1-based inclusive line range ('start_line', 'end_line', 'replacement') in the active or named Editor buffer, optionally saving.",
+        "inputSchema": _obj(
+            {
+                "name": {"type": "string"},
+                "text": {"type": "string"},
+                "start_line": {"type": "integer", "minimum": 1},
+                "end_line": {"type": "integer", "minimum": 0},
+                "replacement": {"type": "string"},
+                "save": {"type": "boolean", "default": False},
+            }
+        ),
+    },
+    {
+        "name": "wb_save_buffer",
+        "description": "Save the active or named Editor buffer to disk.",
+        "inputSchema": _obj({"name": {"type": "string"}, "force": {"type": "boolean", "default": False}}),
+    },
+    {
+        "name": "wb_eval_lisp",
+        "description": "Evaluate Common Lisp code cleanly in an isolated sandbox worker (default) or safely in the live image with bounded timeout.",
+        "inputSchema": _obj(
+            {
+                "code": {"type": "string", "description": "Common Lisp source expression(s) to evaluate."},
+                "target": {"type": "string", "enum": ["sandbox", "live"], "default": "sandbox"},
+                "timeout_ms": {"type": "integer", "minimum": 100, "maximum": 60000, "default": 5000},
+            },
+            ["code"],
+        ),
+    },
+    {
+        "name": "wb_list_notes",
+        "description": "List local SilverBullet Markdown pages under *notes-dir* and any cached remote Switchyard notes, optionally filtered by query.",
+        "inputSchema": _obj({"query": {"type": "string"}}),
+    },
+    {
+        "name": "wb_read_note",
+        "description": "Read a local Markdown note page under *notes-dir* by relative id or title (rejects path traversal).",
+        "inputSchema": _obj({"id": {"type": "string"}}, ["id"]),
+    },
+    {
+        "name": "wb_write_note",
+        "description": "Atomically write or create a local Markdown note page under *notes-dir* (strictly rejects path traversal).",
+        "inputSchema": _obj({"id": {"type": "string"}, "content": {"type": "string"}}, ["id", "content"]),
+    },
+    {
+        "name": "wb_list_pins",
+        "description": "List all persisted left-rail pins (kind, target, label).",
+        "inputSchema": _obj({}),
+    },
+    {
+        "name": "wb_pin_item",
+        "description": "Pin or unpin a file, note, program, command, or reference in the persisted Workbench left rail.",
+        "inputSchema": _obj(
+            {
+                "action": {"type": "string", "enum": ["pin", "unpin"]},
+                "kind": {"type": "string", "enum": ["file", "note", "program", "command", "reference"]},
+                "target": {"description": "Target string or argv array for 'program'."},
+                "label": {"type": "string"},
+            },
+            ["action", "kind", "target"],
+        ),
+    },
+    {
+        "name": "wb_send_to_shell",
+        "description": "Send text or a command to the active Super-Workbench Lisp Shell (glish) or Terminal ($SHELL) PTY.",
+        "inputSchema": _obj(
+            {
+                "text": {"type": "string"},
+                "kind": {"type": "string", "enum": ["lisp-shell", "terminal"], "default": "lisp-shell"},
+                "newline": {"type": "boolean", "default": True},
+            },
+            ["text"],
+        ),
+    },
+    {
+        "name": "wb_read_terminal",
+        "description": "Read visible screen text and metadata (cols, rows, cwd, pid, title, font_size) from the active Lisp Shell or Terminal tab.",
+        "inputSchema": _obj({"kind": {"type": "string", "enum": ["lisp-shell", "terminal"], "default": "lisp-shell"}}),
+    },
+    {
+        "name": "wb_query_logs",
+        "description": "Query lilac-logd structured logs with optional filters; returns a clean offline fallback if lilac-logd is not running.",
+        "inputSchema": _obj(
+            {
+                "source": {"type": "string", "enum": ["cl-init", "kernel", "app", "service-event", "uevent", "generation"]},
+                "min_level": {"type": "string", "enum": ["debug", "info", "warn", "error"]},
+                "subsystem": {"type": "string"},
+                "contains": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "default": 200},
+            }
+        ),
+    },
+    {
+        "name": "wb_set_fonts",
+        "description": "Read or live-update Super-Workbench font pixel sizes across all elements (scale_all) or individually (ui, code, notes, repl, lisp_shell, terminal).",
+        "inputSchema": _obj(
+            {
+                "scale_all": {"type": "integer", "minimum": 9, "maximum": 28},
+                "ui": {"type": "integer", "minimum": 9, "maximum": 22},
+                "code": {"type": "integer", "minimum": 9, "maximum": 28},
+                "notes": {"type": "integer", "minimum": 9, "maximum": 28},
+                "repl": {"type": "integer", "minimum": 9, "maximum": 28},
+                "lisp_shell": {"type": "integer", "minimum": 9, "maximum": 28},
+                "terminal": {"type": "integer", "minimum": 9, "maximum": 28},
+            }
+        ),
+    },
+    {
+        "name": "wb_layout",
+        "description": "Read or update Super-Workbench layout chrome: rail_mode, drawer_open, notes_sidebar_open, zen_mode, and optional side2_terminal_focus.",
+        "inputSchema": _obj(
+            {
+                "rail_mode": {"type": "string", "enum": ["full", "slim", "hidden"]},
+                "drawer_open": {"type": "boolean"},
+                "notes_sidebar_open": {"type": "boolean"},
+                "zen_mode": {"type": "boolean"},
+                "side2_terminal_focus": {"type": "boolean"},
+            }
+        ),
+    },
+]
+
+
+def default_socket_path() -> str:
+    env_override = os.environ.get("GENERIX_WORKBENCH_MCP_SOCKET", "").strip()
+    if env_override:
+        return env_override
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg:
+        return os.path.join(xdg.rstrip("/"), "generix", "workbench-mcp.sock")
+    return "/tmp/generix-workbench-mcp.sock"
+
+
+def query_live_socket(sock_path: str, line_bytes: bytes, timeout: float = 30.0) -> bytes | None:
+    if not sock_path or not os.path.exists(sock_path):
+        return None
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect(sock_path)
+        payload = line_bytes if line_bytes.endswith(b"\n") else (line_bytes + b"\n")
+        sock.sendall(payload)
+        with sock.makefile("rb") as reader:
+            reply = reader.readline()
+            return reply if reply else None
+    except OSError:
+        return None
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def write_json(obj: dict[str, Any]) -> None:
+    out = (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
+    sys.stdout.buffer.write(out)
+    sys.stdout.buffer.flush()
+
+
+def handle_auto_request(sock_path: str, raw_line: bytes) -> None:
+    try:
+        msg = json.loads(raw_line.decode("utf-8"))
+    except Exception:
+        write_json({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
+        return
+
+    if not isinstance(msg, dict):
+        write_json({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
+        return
+
+    method = msg.get("method")
+    req_id = msg.get("id")
+    is_notification = "id" not in msg
+
+    if is_notification:
+        if method and method.startswith("notifications/"):
+            return
+        return
+
+    if method == "initialize":
+        write_json(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": SERVER_INFO,
+                },
+            }
+        )
+        return
+
+    if method == "ping":
+        write_json({"jsonrpc": "2.0", "id": req_id, "result": {}})
+        return
+
+    if method == "tools/list":
+        live = query_live_socket(sock_path, raw_line, timeout=3.0)
+        if live:
+            sys.stdout.buffer.write(live if live.endswith(b"\n") else live + b"\n")
+            sys.stdout.buffer.flush()
+            return
+        write_json({"jsonrpc": "2.0", "id": req_id, "result": {"tools": BUILTIN_TOOLS}})
+        return
+
+    if method == "tools/call":
+        live = query_live_socket(sock_path, raw_line, timeout=65.0)
+        if live:
+            sys.stdout.buffer.write(live if live.endswith(b"\n") else live + b"\n")
+            sys.stdout.buffer.flush()
+            return
+        write_json(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "isError": True,
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                f"Generix Super-Workbench MCP server is not running at {sock_path!r}. "
+                                "Launch Generix interactively (it auto-starts the Workbench MCP socket) "
+                                "or click Settings -> Shells & Logs -> Workbench MCP Server -> START."
+                            ),
+                        }
+                    ],
+                },
+            }
+        )
+        return
+
+    # Forward any other JSON-RPC method to live socket if available, else -32601.
+    live = query_live_socket(sock_path, raw_line, timeout=10.0)
+    if live:
+        sys.stdout.buffer.write(live if live.endswith(b"\n") else live + b"\n")
+        sys.stdout.buffer.flush()
+        return
+    write_json(
+        {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": f"Method not found: {method}"},
+        }
+    )
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def install_into_harnesses() -> int:
+    launcher = os.path.abspath(__file__)
+    home = Path.home()
+    updated: list[str] = []
+
+    # 1. Antigravity (~/.gemini/config/mcp_config.json)
+    agy_path = home / ".gemini" / "config" / "mcp_config.json"
+    if agy_path.exists():
+        data = json.loads(agy_path.read_text(encoding="utf-8"))
+        data.setdefault("mcpServers", {})["generix-workbench"] = {
+            "command": launcher,
+            "args": ["--mode", "auto"],
+        }
+        _atomic_write(agy_path, json.dumps(data, indent=2) + "\n")
+        updated.append(f"Antigravity ({agy_path})")
+
+    # 2. Claude Code (~/.claude.json)
+    claude_path = home / ".claude.json"
+    if claude_path.exists():
+        data = json.loads(claude_path.read_text(encoding="utf-8"))
+        data.setdefault("mcpServers", {})["generix-workbench"] = {
+            "type": "stdio",
+            "command": launcher,
+            "args": ["--mode", "auto"],
+        }
+        _atomic_write(claude_path, json.dumps(data, indent=2) + "\n")
+        updated.append(f"Claude Code ({claude_path})")
+
+    # 3. Codex (~/.codex/config.toml)
+    codex_path = home / ".codex" / "config.toml"
+    if codex_path.exists():
+        raw = codex_path.read_text(encoding="utf-8")
+        section = (
+            "[mcp_servers.generix-workbench]\n"
+            f'command = "{launcher}"\n'
+            'args = ["--mode", "auto"]\n'
+            'env_vars = ["XDG_RUNTIME_DIR", "GENERIX_WORKBENCH_MCP_SOCKET", "GENERIX_WORKBENCH_MCP_MODE"]\n'
+        )
+        pattern = re.compile(r"(?ms)^\[mcp_servers\.generix-workbench\]\n.*?(?=^\[|\Z)")
+        if pattern.search(raw):
+            new_raw = pattern.sub(section + "\n", raw, count=1)
+        else:
+            sep = "" if raw.endswith("\n\n") else ("\n" if raw.endswith("\n") else "\n\n")
+            new_raw = raw + sep + section
+        _atomic_write(codex_path, new_raw)
+        updated.append(f"Codex ({codex_path})")
+
+    # 4. OpenCode (~/.config/opencode/opencode.json)
+    oc_path = home / ".config" / "opencode" / "opencode.json"
+    if oc_path.exists():
+        data = json.loads(oc_path.read_text(encoding="utf-8"))
+        data.setdefault("mcp", {})["generix-workbench"] = {
+            "type": "local",
+            "command": [launcher, "--mode", "auto"],
+            "enabled": True,
+        }
+        _atomic_write(oc_path, json.dumps(data, indent=2) + "\n")
+        updated.append(f"OpenCode ({oc_path})")
+
+    if updated:
+        print("Installed generix-workbench MCP into:")
+        for item in updated:
+            print(f"  - {item}")
+    else:
+        print("No local harness configs found.")
+    return 0
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Generix Super-Workbench MCP stdio launcher & harness installer."
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("auto", "attach"),
+        default=os.environ.get("GENERIX_WORKBENCH_MCP_MODE", "auto"),
+        help="auto (lazy-attach resilient stdio, default) or attach (strict live socket).",
+    )
+    parser.add_argument(
+        "--socket",
+        "-s",
+        default=default_socket_path(),
+        help="Unix domain socket path (overrides GENERIX_WORKBENCH_MCP_SOCKET and XDG_RUNTIME_DIR).",
+    )
+    parser.add_argument(
+        "--install",
+        action="store_true",
+        help="Register generix-workbench in Antigravity, Claude Code, Codex, and OpenCode configs.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    if hasattr(signal, "SIGPIPE"):
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    if args.install:
+        return install_into_harnesses()
+
+    if args.mode == "attach":
+        bridge = os.path.join(os.path.dirname(os.path.abspath(__file__)), "workbench-mcp-bridge.py")
+        os.execv(sys.executable, [sys.executable, bridge, "--socket", args.socket])
+
+    for raw_line in sys.stdin.buffer:
+        if not raw_line.strip():
+            continue
+        handle_auto_request(args.socket, raw_line)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

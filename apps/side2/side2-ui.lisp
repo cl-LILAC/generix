@@ -6,6 +6,9 @@
           *side2-terminal-font-size*
           side2-terminal-font-size set-side2-terminal-font-size zoom-side2-terminal
           side2-compact-chrome-p set-side2-compact-chrome toggle-side2-compact-chrome
+          side2-active-view set-side2-active-view
+          side2-scope-target set-side2-scope-target clear-side2-scope
+          side2-nav-open-p set-side2-nav-open toggle-side2-nav
           *side2-open-file-fn* side2-terminal-path-at-cell
           side2-terminal-view-mode set-side2-terminal-view-mode
           parse-transcript-jsonl
@@ -153,9 +156,14 @@ opened a prompt gets the prompt toast only."
    (term-pending-size :initform nil :accessor term-pending-size)
    (term-claimed-size :initform nil :accessor term-claimed-size)
    (term-focused-p :initform nil :accessor term-focused-p)
-   ;; Chrome tightening
+   ;; Chrome tightening & Master-Detail navigation
    (compact-chrome-p :initform nil :accessor compact-chrome-p)
    (layout-bar-open-p :initform nil :accessor layout-bar-open-p)
+   (active-view :initform :agents :accessor active-view)
+   (view-menu-open-p :initform nil :accessor view-menu-open-p)
+   (scope-target :initform nil :accessor scope-target)
+   (nav-open-p :initform t :accessor nav-open-p)
+   (hosts-drawer-open-p :initform nil :accessor hosts-drawer-open-p)
    ;; Terminal Chat mode
    (term-view-mode :initform :pty :accessor term-view-mode)
    (chat-watch-daemon :initform nil :accessor chat-watch-daemon)
@@ -259,9 +267,20 @@ opened a prompt gets the prompt toast only."
 
 ;;; A split that can focus solely on its :first or :second child without
 ;;; reparenting widgets or losing its user-dragged sash position.
+;;; When REOPEN-STRIP-P is true alongside :SECOND, keeps an 8px clickable edge
+;;; strip on the left so a collapsed navigation sidebar can be popped back open.
+(defclass flex-scroll-view (ui-scroll-view) ()
+  (:documentation "Scroll view that reports only its minimum size during measurement so
+siblings placed after it in a UI-VSTACK are never starved when content grows tall."))
+(defmethod ui-measure ((node flex-scroll-view) width height)
+  (declare (ignore width height))
+  (values (max 80 (ui-min-w node)) (max 48 (ui-min-h node))))
+
 (defclass collapsible-split (fraction-split)
   ((only-child :initform nil :accessor split-only-child)
-   (only-cache :initform nil :accessor split-only-cache)))
+   (only-cache :initform nil :accessor split-only-cache)
+   (reopen-strip-p :initform nil :accessor split-reopen-strip-p)
+   (on-reopen :initarg :on-reopen :initform nil :accessor split-on-reopen)))
 
 (defun %split-focused-child (node)
   (case (split-only-child node)
@@ -280,20 +299,48 @@ opened a prompt gets the prompt toast only."
 
 (defmethod ui-measure ((node collapsible-split) w h)
   (let ((only (%split-focused-child node)))
-    (if only (ui-measure only w h) (call-next-method))))
+    (if only
+        (multiple-value-bind (cw ch) (ui-measure only w h)
+          (values (+ cw (if (and (eq (split-only-child node) :second)
+                                 (split-reopen-strip-p node))
+                            8 0))
+                  ch))
+        (call-next-method))))
 
 (defmethod ui-layout ((node collapsible-split) x y w h)
   (let ((only (%split-focused-child node)))
-    (if only (ui-layout only x y w h) (call-next-method))))
+    (if only
+        (if (and (eq (split-only-child node) :second)
+                 (split-reopen-strip-p node)
+                 (> w 16))
+            (ui-layout only (+ x 8) y (- w 8) h)
+            (ui-layout only x y w h))
+        (call-next-method))))
 
 (defmethod ui-render ((node collapsible-split) canvas theme root)
   (let ((only (%split-focused-child node)))
     (if only
-        (when (ui-visible-p only) (ui-render only canvas theme root))
+        (progn
+          (when (and (eq (split-only-child node) :second)
+                     (split-reopen-strip-p node)
+                     (> (ui-w node) 8))
+            (let ((r (theme-chrome-ramp theme)))
+              (generix.ui::paint-bevel canvas (ui-draw-x node root) (ui-draw-y node root)
+                                       8 (ui-h node)
+                                       (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r))))
+          (when (ui-visible-p only) (ui-render only canvas theme root)))
         (call-next-method))))
 
 (defmethod ui-handle-pointer ((node collapsible-split) phase x y button mods)
-  (if (split-only-child node) nil (call-next-method)))
+  (if (split-only-child node)
+      (when (and (eq phase :press) (= button 272)
+                 (eq (split-only-child node) :second)
+                 (split-reopen-strip-p node)
+                 (<= 0 (- x (ui-x node)) 8)
+                 (split-on-reopen node))
+        (funcall (split-on-reopen node))
+        t)
+      (call-next-method)))
 
 ;;; A tab view whose 24px tab strip can hide while Terminal Focus mode is active.
 (defclass focusable-tab-view (ui-tab-view)
@@ -340,44 +387,151 @@ opened a prompt gets the prompt toast only."
       (:unavailable "UNAVAILABLE")
       (:closed "CLOSED"))))
 
-(defun layout-rows (tab)
-  "TAB's panes as tree rows. A split is a row that holds its two halves."
-  (labels ((row (index)
-             (let ((node (side2-tab-node tab index)))
-               (typecase node
-                 (side2-split
-                  (list* node (format nil "split  ~A" (side2-split-label node))
-                         (remove nil (list (row (side2-split-first node))
-                                           (row (side2-split-second node))))))
-                 (side2-pane (list node (side2-pane-label node)))))))
-    (if (side2-tab-editable-p tab)
-        (remove nil (list (row 0)))
-        (loop for pane in (side2-tab-panes tab) collect (list pane (side2-pane-label pane))))))
+(defun %compact-pane-label (pane)
+  (let ((agent (let ((term (side2-pane-terminal pane)))
+                 (and term (side2-terminal-agent term)))))
+    (if agent
+        (format nil "• ~A  ~A"
+                (side2-agent-name agent)
+                (case (side2-agent-state agent)
+                  (:working "RUN")
+                  (:blocked "ASK")
+                  (:idle "IDLE")
+                  (:exited "EXIT")
+                  (otherwise "")))
+        (format nil "• ~A" (side2-pane-label pane)))))
 
-(defun tree-rows ()
-  (loop for endpoint in (side2-endpoints)
-        for daemon = (endpoint-daemon endpoint)
-        for text = (display-text (format nil "~A  ~A" (endpoint-label endpoint) (link-text endpoint)) 60)
-        collect
-        (if daemon
-            (list* daemon text
-                   (loop for space in (side2-daemon-spaces daemon)
-                         collect
-                         (list* space
-                                (display-text
-                                 (format nil "~A~:[~;  (active)~]" (side2-space-name space)
-                                         (= (side2-object-id space)
-                                            (side2-daemon-active-space-id daemon)))
-                                 48)
-                                (loop for tab in (side2-space-tabs space)
-                                      collect
-                                      (list* tab
-                                             (display-text
-                                              (format nil "~A~:[~;  [pinned]~]"
-                                                      (side2-tab-title tab) (side2-tab-pinned-p tab))
-                                              48)
-                                             (layout-rows tab))))))
-            (list endpoint text))))
+(defun layout-rows (tab &optional flatten-p)
+  "TAB's panes as tree rows. When FLATTEN-P is true, omits internal split rows."
+  (if flatten-p
+      (loop for pane in (side2-tab-panes tab)
+            collect (list pane (display-text (%compact-pane-label pane) 42)))
+      (labels ((row (index)
+                 (let ((node (side2-tab-node tab index)))
+                   (typecase node
+                     (side2-split
+                      (list* node (format nil "split  ~A" (side2-split-label node))
+                             (remove nil (list (row (side2-split-first node))
+                                               (row (side2-split-second node))))))
+                     (side2-pane (list node (side2-pane-label node)))))))
+        (if (side2-tab-editable-p tab)
+            (remove nil (list (row 0)))
+            (loop for pane in (side2-tab-panes tab) collect (list pane (side2-pane-label pane)))))))
+
+(defun tree-rows (&optional compact-p show-splits-p)
+  (let ((flatten (and compact-p (not show-splits-p))))
+    (loop for endpoint in (side2-endpoints)
+          for daemon = (endpoint-daemon endpoint)
+          for text = (if compact-p
+                         (multiple-value-bind (word _led) (host-state endpoint)
+                           (declare (ignore _led))
+                           (display-text (format nil "~A  ~A" (endpoint-label endpoint) word) 48))
+                         (display-text (format nil "~A  ~A" (endpoint-label endpoint) (link-text endpoint)) 60))
+          collect
+          (if daemon
+              (list* daemon text
+                     (loop for space in (side2-daemon-spaces daemon)
+                           collect
+                           (list* space
+                                  (display-text
+                                   (if compact-p
+                                       (format nil "~A~:[~;  ★~]" (side2-space-name space)
+                                               (= (side2-object-id space)
+                                                  (side2-daemon-active-space-id daemon)))
+                                       (format nil "~A~:[~;  (active)~]" (side2-space-name space)
+                                               (= (side2-object-id space)
+                                                  (side2-daemon-active-space-id daemon))))
+                                   48)
+                                  (loop for tab in (side2-space-tabs space)
+                                        collect
+                                        (list* tab
+                                               (display-text
+                                                (format nil "~A~:[~;  [pinned]~]"
+                                                        (side2-tab-title tab) (side2-tab-pinned-p tab))
+                                                48)
+                                               (layout-rows tab flatten))))))
+              (list endpoint text)))))
+
+;;; Scope helpers: filter main-pane views by the Space, Tab, or Daemon picked on the left.
+
+(defun tab-terminals (tab)
+  (remove nil (mapcar #'side2-pane-terminal (side2-tab-panes tab))))
+
+(defun space-terminals (space)
+  (loop for tab in (side2-space-tabs space) append (tab-terminals tab)))
+
+(defun tab-buffers (tab)
+  (remove nil (mapcar #'side2-pane-buffer (side2-tab-panes tab))))
+
+(defun space-buffers (space)
+  (loop for tab in (side2-space-tabs space) append (tab-buffers tab)))
+
+(defun scope-daemon (scope)
+  (typecase scope
+    (side2-daemon scope)
+    (side2-endpoint (endpoint-daemon scope))
+    (side2-object (side2-object-daemon scope))
+    (t nil)))
+
+(defun object-in-scope-p (scope object)
+  "True when OBJECT belongs to SCOPE (NIL = all, daemon, endpoint, space, or tab)."
+  (cond ((null scope) t)
+        ((null object) nil)
+        ((typep scope '(or side2-daemon side2-endpoint))
+         (let ((d (scope-daemon scope)))
+           (and d (typep object 'side2-object) (eq d (side2-object-daemon object)))))
+        ((typep scope 'side2-space)
+         (typecase object
+           (side2-terminal (and (member object (space-terminals scope) :test #'eq) t))
+           (side2-agent (let ((term (side2-agent-terminal object)))
+                          (and term (member term (space-terminals scope) :test #'eq) t)))
+           (side2-buffer (let ((bufs (space-buffers scope)))
+                           (if bufs
+                               (and (member object bufs :test #'eq) t)
+                               (eq (side2-object-daemon object) (side2-object-daemon scope)))))
+           (side2-prompt (let ((agent (side2-prompt-agent object)))
+                           (if agent
+                               (object-in-scope-p scope agent)
+                               (eq (side2-object-daemon object) (side2-object-daemon scope)))))
+           (t (eq (side2-object-daemon object) (side2-object-daemon scope)))))
+        ((typep scope 'side2-tab)
+         (typecase object
+           (side2-terminal (and (member object (tab-terminals scope) :test #'eq) t))
+           (side2-agent (let ((term (side2-agent-terminal object)))
+                          (and term (member term (tab-terminals scope) :test #'eq) t)))
+           (side2-buffer (let ((bufs (tab-buffers scope)))
+                           (if bufs
+                               (and (member object bufs :test #'eq) t)
+                               (eq (side2-object-daemon object) (side2-object-daemon scope)))))
+           (side2-prompt (let ((agent (side2-prompt-agent object)))
+                           (if agent
+                               (object-in-scope-p scope agent)
+                               (eq (side2-object-daemon object) (side2-object-daemon scope)))))
+           (t (eq (side2-object-daemon object) (side2-object-daemon scope)))))
+        (t t)))
+
+(defun scope-display-label (scope)
+  (typecase scope
+    (null "Scope: All")
+    (side2-space (format nil "Space: ~A" (display-text (side2-space-name scope) 22)))
+    (side2-tab (format nil "Tab: ~A" (display-text (side2-tab-title scope) 22)))
+    (side2-daemon (let ((ep (side2-daemon-endpoint scope)))
+                    (format nil "Host: ~A" (display-text (if ep (endpoint-label ep) "daemon") 22))))
+    (side2-endpoint (format nil "Host: ~A" (display-text (endpoint-label scope) 22)))
+    (t "Scope: All")))
+
+(defun effective-scope (app)
+  "Active scope object in compact Master-Detail mode, or NIL when unfiltered or stale."
+  (when (compact-chrome-p app)
+    (let ((scope (scope-target app)))
+      (when (typecase scope
+              (null nil)
+              (side2-endpoint (member scope (side2-endpoints)))
+              (side2-daemon (member (side2-daemon-endpoint scope) (side2-endpoints)))
+              (side2-object (and (side2-object-current-p scope)
+                                 (member (side2-daemon-endpoint (side2-object-daemon scope))
+                                         (side2-endpoints)))))
+        scope))))
 
 (defun agent-rank (agent)
   (or (position (side2-agent-state agent) '(:blocked :working :idle :exited :unknown)) 5))
@@ -389,45 +543,49 @@ opened a prompt gets the prompt toast only."
         (format nil "  @~A" (display-text (endpoint-name endpoint) 16))
         "")))
 
-(defun agent-rows ()
+(defun agent-rows (&optional scope)
   (loop for agent in (stable-sort (side2-all-agents) #'< :key #'agent-rank)
-        collect (list agent (concatenate 'string (side2-agent-name agent)
-                                         (host-suffix (side2-object-daemon agent)))
-                      (agent-state-label (side2-agent-state agent))
-                      (display-text (side2-agent-detail agent) 44))))
+        when (object-in-scope-p scope agent)
+          collect (list agent (concatenate 'string (side2-agent-name agent)
+                                           (host-suffix (side2-object-daemon agent)))
+                        (agent-state-label (side2-agent-state agent))
+                        (display-text (side2-agent-detail agent) 44))))
 
-(defun terminal-rows ()
+(defun terminal-rows (&optional scope)
   (loop for daemon in (side2-daemons)
         when (side2-daemon-live-p daemon)
           append (loop for terminal in (side2-daemon-terminals daemon)
-                       collect
-                       (list terminal
-                             (format nil "terminal #~D~A" (side2-object-id terminal)
-                                     (host-suffix daemon))
-                             (format nil "~Dx~D" (side2-terminal-cols terminal)
-                                     (side2-terminal-rows terminal))
-                             (format nil "~:[exited ~D~;alive~*~]~:[~; attention~]~:[~; unread~]"
-                                     (side2-terminal-alive-p terminal)
-                                     (side2-terminal-exit-status terminal)
-                                     (side2-terminal-attention-p terminal)
-                                     (side2-terminal-unread-p terminal))))))
+                       when (object-in-scope-p scope terminal)
+                         collect
+                         (list terminal
+                               (format nil "terminal #~D~A" (side2-object-id terminal)
+                                       (host-suffix daemon))
+                               (format nil "~Dx~D" (side2-terminal-cols terminal)
+                                       (side2-terminal-rows terminal))
+                               (format nil "~:[exited ~D~;alive~*~]~:[~; attention~]~:[~; unread~]"
+                                       (side2-terminal-alive-p terminal)
+                                       (side2-terminal-exit-status terminal)
+                                       (side2-terminal-attention-p terminal)
+                                       (side2-terminal-unread-p terminal))))))
 
-(defun buffer-rows ()
+(defun buffer-rows (&optional scope)
   (loop for daemon in (side2-daemons)
         when (side2-daemon-live-p daemon)
           append (loop for buffer in (side2-daemon-buffers daemon)
-                       collect
-                       (list buffer
-                             (display-text (file-namestring (side2-buffer-path buffer)) 36)
-                             (format nil "rev ~D" (side2-buffer-revision buffer))
-                             (if (side2-buffer-dirty-p buffer) "modified" "clean")))))
+                       when (object-in-scope-p scope buffer)
+                         collect
+                         (list buffer
+                               (display-text (file-namestring (side2-buffer-path buffer)) 36)
+                               (format nil "rev ~D" (side2-buffer-revision buffer))
+                               (if (side2-buffer-dirty-p buffer) "modified" "clean")))))
 
-(defun prompt-rows ()
+(defun prompt-rows (&optional scope)
   (loop for prompt in (side2-open-prompts)
         for agent = (side2-prompt-agent prompt)
-        collect (list prompt (format nil "prompt #~D" (side2-object-id prompt))
-                      (if agent (side2-agent-name agent) "--")
-                      (display-text (side2-prompt-question prompt) 44))))
+        when (object-in-scope-p scope prompt)
+          collect (list prompt (format nil "prompt #~D" (side2-object-id prompt))
+                        (if agent (side2-agent-name agent) "--")
+                        (display-text (side2-prompt-question prompt) 44))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Reviewer: sandbox checks
@@ -689,7 +847,7 @@ Returns at once; MISSION-CONTROL-SYNC collects the verdict."
       (cond ((active-job app) (review-say app "A sandbox job is already running"))
             ((not (side2-hunk-open-p hunk)) (review-say app "That hunk is no longer pending"))
             ((null patched) (review-say app "The buffer text is not loaded yet"))
-            ((> (length patched) 200000)
+            ((> (length patched) 250000)
              (review-say app "This file is too large for the sandbox worker"))
             (t
              (let* ((mode (if (generix-relative-path (side2-buffer-path buffer)) :generix :bare))
@@ -1210,13 +1368,14 @@ the first buffer with something to review."
 
 ;;; The selectors are narrow, so each row is one cell with what matters most
 ;;; first; the right end may be clipped.
-(defun review-buffer-rows ()
+(defun review-buffer-rows (&optional scope)
   (loop for buffer in (review-buffers)
-        collect (list buffer
-                      (format nil "~A~:[~; *~]~[~:;   ~:*~D hunk~:P~]"
-                              (display-text (side2-buffer-label buffer) 24)
-                              (side2-buffer-dirty-p buffer)
-                              (length (side2-buffer-hunks buffer))))))
+        when (object-in-scope-p scope buffer)
+          collect (list buffer
+                        (format nil "~A~:[~; *~]~[~:;   ~:*~D hunk~:P~]"
+                                (display-text (side2-buffer-label buffer) 24)
+                                (side2-buffer-dirty-p buffer)
+                                (length (side2-buffer-hunks buffer))))))
 
 (defun review-hunk-rows (app buffer)
   (loop for hunk in (and buffer (side2-buffer-hunks buffer))
@@ -1322,13 +1481,19 @@ the first buffer with something to review."
     (sync-review-watch app buffer)
     ;; The question card gives its room to the review, or to a terminal,
     ;; unless an agent is asking (Terminal Focus mode always keeps it hidden).
+    ;; In compact Master-Detail mode, also collapse the idle card on Agents/Status
+    ;; so tables get full vertical height unless a prompt is actually waiting.
     (let* ((right (widget app :right))
+           (tab-idx (ui-selected-index (widget app :tabs)))
            (collapse (or (term-focused-p app)
-                         (and (or shown (terminal-shown-p app)) (null (side2-open-prompts))))))
+                         (and (or shown
+                                  (terminal-shown-p app)
+                                  (and (compact-chrome-p app) (not (eql tab-idx 2))))
+                              (null (side2-open-prompts))))))
       (unless (eq collapse (and (generix.ui::split-collapsed-p right) t))
         (setf (generix.ui::split-collapsed-p right) collapse)
         (generix.ui::repair-root (ui-root-of right))))
-    (set-rows (widget app :review-buffers) (review-buffer-rows))
+    (set-rows (widget app :review-buffers) (review-buffer-rows (effective-scope app)))
     (set-rows (widget app :review-hunks) (review-hunk-rows app buffer))
     (set-rows (widget app :review-notes) (review-note-rows buffer))
     (dolist (entry (list (cons :review-buffers buffer) (cons :review-hunks hunk)))
@@ -2573,10 +2738,13 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
             (chat-pane (widget app :chat-pane))
             (toggle (widget app :term-chat-toggle)))
         (setf (term-view-mode app) normalized)
+        (when (or (terminal-shown-p app) (member (active-view app) '(:terminal :chat)))
+          (setf (active-view app) (if (eq normalized :chat) :chat :terminal)))
         (when toggle (set-toggle toggle (eq normalized :chat)))
         (when term-view (setf (ui-visible-p term-view) (eq normalized :pty)))
         (when chat-pane (setf (ui-visible-p chat-pane) (eq normalized :chat)))
         (sync-chat-watch app)
+        (refresh-view-selector app)
         (let* ((body (widget app :body))
                (root (or (and body (ui-root-of body)) (ui-app-root app))))
           (when root
@@ -2670,22 +2838,212 @@ and no new layout this compares two counters."
                 (ui-invalidate node))))))))
 
 ;;; ---------------------------------------------------------------------------
-;;; Compact Chrome & Terminal Focus
+;;; Compact Chrome, Master-Detail View Selector & Terminal Focus
 ;;; ---------------------------------------------------------------------------
 
+(defparameter *view-choices*
+  '((:terminal "Terminal (PTY)" 4)
+    (:chat     "Chat (Transcript)" 4)
+    (:agents   "Agents" 0)
+    (:reviewer "Reviewer" 3)
+    (:status   "Status" 1)
+    (:prompts  "Prompts" 2))
+  "Views exposed in the Master-Detail View Selector dropdown: (key label tab-index).")
+
+(defun %view-short-name (view)
+  (case view
+    (:terminal "Terminal")
+    (:chat "Chat")
+    (:agents "Agents")
+    (:reviewer "Reviewer")
+    (:status "Status")
+    (:prompts "Prompts")
+    (t "Terminal")))
+
+(defun %view-option-id (view)
+  (case view
+    (:terminal :view-opt-terminal)
+    (:chat :view-opt-chat)
+    (:agents :view-opt-agents)
+    (:reviewer :view-opt-reviewer)
+    (:status :view-opt-status)
+    (:prompts :view-opt-prompts)))
+
+(defun %sync-active-view-from-tab (app tab-index)
+  (setf (active-view app)
+        (case tab-index
+          (0 :agents)
+          (1 :status)
+          (2 :prompts)
+          (3 :reviewer)
+          (4 (if (eq (term-view-mode app) :chat) :chat :terminal))
+          (t :agents))))
+
+(defun build-view-selector (app)
+  "Master-Detail header at the top of the left sidebar: View dropdown + Scope breadcrumb.
+Visible only in compact chrome / Workbench mode."
+  (let* ((selector (control app 'ui-button :view-selector :label "VIEW: Terminal ▾" :weight 1
+                            :action (lambda (node)
+                                      (declare (ignore node))
+                                      (setf (view-menu-open-p app) (not (view-menu-open-p app)))
+                                      (apply-chrome-visibility app))))
+         (menu (control app 'ui-vstack :view-menu :padding 2 :visible-p nil
+                        :children
+                        (loop for (key label nil) in *view-choices*
+                              collect (let ((k key))
+                                        (control app 'ui-button (%view-option-id k) :label label
+                                                 :action (lambda (node)
+                                                           (declare (ignore node))
+                                                           (set-side2-active-view app k)))))))
+         (scope-bar (control app 'ui-hstack :scope-bar :padding 0
+                             :children
+                             (list (control app 'status-badge :scope-label :text "Scope: All" :weight 1)
+                                   (control app 'ui-button :scope-clear :label "×" :min-w 22 :visible-p nil
+                                            :action (lambda (node)
+                                                      (declare (ignore node))
+                                                      (clear-side2-scope app)))))))
+    (control app 'ui-vstack :view-bar :padding 2 :visible-p nil
+             :children (list (make-instance 'ui-hstack :padding 0 :children (list selector))
+                             menu
+                             scope-bar))))
+
+(defun refresh-view-selector (app)
+  "Update the View dropdown button, prompt count badge, and Scope breadcrumb."
+  (let ((selector (widget app :view-selector))
+        (prompts-opt (widget app :view-opt-prompts))
+        (scope-lbl (widget app :scope-label))
+        (scope-clr (widget app :scope-clear))
+        (open-prompts (length (side2-open-prompts)))
+        (view (active-view app)))
+    (when selector
+      (set-text selector
+                (format nil "VIEW: ~A ~A~A"
+                        (%view-short-name view)
+                        (if (view-menu-open-p app) "▴" "▾")
+                        (if (and (plusp open-prompts) (not (eq view :prompts)))
+                            (format nil "  [~D!]" open-prompts)
+                            ""))))
+    (when prompts-opt
+      (set-text prompts-opt
+                (if (plusp open-prompts)
+                    (format nil "Prompts (~D)" open-prompts)
+                    "Prompts")))
+    (when scope-lbl
+      (set-text scope-lbl (scope-display-label (scope-target app))))
+    (when scope-clr
+      (setf (ui-visible-p scope-clr) (not (null (scope-target app)))))))
+
+(defun side2-active-view (target)
+  "Active Master-Detail view keyword on TARGET (:TERMINAL, :CHAT, :AGENTS, :REVIEWER, :STATUS, :PROMPTS)."
+  (let ((app (%resolve-mc-app target)))
+    (if app (active-view app) :agents)))
+
+(defun set-side2-active-view (target view)
+  "Switch TARGET's active Master-Detail view and synchronize the underlying tab and terminal/chat mode."
+  (let ((app (%resolve-mc-app target))
+        (spec (assoc view *view-choices*)))
+    (when (and app spec)
+      (let ((tab-index (third spec))
+            (tabs (widget app :tabs)))
+        (setf (active-view app) view
+              (view-menu-open-p app) nil)
+        (when (and (term-focused-p app) (not (member view '(:terminal :chat))))
+          (set-side2-terminal-focus app nil))
+        (when (and tabs (not (eql (ui-selected-index tabs) tab-index)))
+          (setf (ui-selected-index tabs) tab-index
+                (last-tab app) tab-index))
+        (cond
+          ((eq view :chat)
+           (unless (eq (term-view-mode app) :chat)
+             (set-side2-terminal-view-mode app :chat)))
+          ((eq view :terminal)
+           (unless (eq (term-view-mode app) :pty)
+             (set-side2-terminal-view-mode app :pty))))
+        (refresh app)
+        (apply-chrome-visibility app)
+        (cond
+          ((eq view :terminal) (focus-terminal app))
+          ((eq view :chat) (focus-chat-input app)))
+        view))))
+
+(defun side2-scope-target (target)
+  "Current Master-Detail scope object on TARGET (Space, Tab, Daemon, Endpoint, or NIL for All)."
+  (let ((app (%resolve-mc-app target)))
+    (and app (scope-target app))))
+
+(defun set-side2-scope-target (target object)
+  "Scope TARGET's detail views (Agents, Status, Reviewer, Prompts) to OBJECT (or NIL for All)."
+  (let ((app (%resolve-mc-app target)))
+    (when app
+      (setf (scope-target app) object)
+      (refresh app)
+      (apply-chrome-visibility app)
+      object)))
+
+(defun clear-side2-scope (target)
+  "Reset TARGET's Master-Detail scope back to All."
+  (set-side2-scope-target target nil))
+
+(defun side2-nav-open-p (target)
+  "True when TARGET's left navigation sidebar is expanded."
+  (let ((app (%resolve-mc-app target)))
+    (and app (not (null (nav-open-p app))))))
+
+(defun set-side2-nav-open (target open-p)
+  "Expand or collapse TARGET's left navigation sidebar (leaving an 8px reopen sash in compact mode)."
+  (let ((app (%resolve-mc-app target)))
+    (when app
+      (setf (nav-open-p app) (not (null open-p)))
+      (apply-chrome-visibility app)
+      (nav-open-p app))))
+
+(defun toggle-side2-nav (target)
+  "Toggle TARGET's left navigation sidebar."
+  (set-side2-nav-open target (not (side2-nav-open-p target))))
+
 (defun apply-chrome-visibility (app)
-  "Synchronize chrome visibility with COMPACT-CHROME-P, LAYOUT-BAR-OPEN-P and TERM-FOCUSED-P."
+  "Synchronize chrome visibility with COMPACT-CHROME-P, Master-Detail state, and TERM-FOCUSED-P."
   (let ((focused (term-focused-p app))
         (compact (compact-chrome-p app))
-        (layout-open (layout-bar-open-p app)))
+        (layout-open (layout-bar-open-p app))
+        (nav-open (nav-open-p app))
+        (hosts-open (hosts-drawer-open-p app))
+        (tabs (widget app :tabs))
+        (outer (widget app :outer)))
     (when (widget app :toolbar)
       (setf (ui-visible-p (widget app :toolbar)) (not focused)))
+    (when (widget app :nav-toggle)
+      (setf (ui-visible-p (widget app :nav-toggle)) compact)
+      (set-text (widget app :nav-toggle) (if nav-open "« NAV" "» NAV")))
+    (when (widget app :hosts-toggle)
+      (setf (ui-visible-p (widget app :hosts-toggle)) compact)
+      (set-toggle (widget app :hosts-toggle) hosts-open))
+    (let* ((tb (widget app :toolbar))
+           (resnap (or (widget app :resnapshot)
+                       (and tb (find :resnapshot (ui-children tb) :key #'ui-id))))
+           (reconn (or (widget app :reconnect)
+                       (and tb (find :reconnect (ui-children tb) :key #'ui-id)))))
+      (when resnap
+        (setf (ui-visible-p resnap) (not compact)))
+      (when reconn
+        (set-text reconn (if compact "↻" "RECONNECT ALL"))))
+    (when (widget app :sync-activities)
+      (set-text (widget app :sync-activities) (if compact "SYNC" "SYNC ACTIVITIES")))
     (when (widget app :hosts-bar)
-      (setf (ui-visible-p (widget app :hosts-bar)) (not focused)))
+      (setf (ui-visible-p (widget app :hosts-bar))
+            (and (not focused) (or (not compact) hosts-open))))
     (when (widget app :chips)
       (setf (ui-visible-p (widget app :chips)) (and (not focused) (not compact))))
     (when (widget app :term-chips)
       (setf (ui-visible-p (widget app :term-chips)) (not compact)))
+    (when (widget app :claim-size)
+      (set-text (widget app :claim-size) (if compact "CLAIM" "CLAIM SIZE")))
+    (when (widget app :follow-tail)
+      (set-text (widget app :follow-tail) (if compact "TAIL" "FOLLOW TAIL")))
+    (when (widget app :view-bar)
+      (setf (ui-visible-p (widget app :view-bar)) compact))
+    (when (widget app :view-menu)
+      (setf (ui-visible-p (widget app :view-menu)) (and compact (view-menu-open-p app))))
     (when (widget app :layout-toggle)
       (setf (ui-visible-p (widget app :layout-toggle)) compact)
       (set-text (widget app :layout-toggle) (if layout-open "LAYOUT ▴" "LAYOUT ▾")))
@@ -2693,6 +3051,25 @@ and no new layout this compares two counters."
       (setf (ui-visible-p (widget app :layout-buttons)) (or (not compact) layout-open)))
     (when (widget app :compact-toggle)
       (set-toggle (widget app :compact-toggle) compact))
+    (when (widget app :tree)
+      (let ((want-hdr (if compact '("Spaces & Agents") '("Daemons / Spaces / Tabs / Panes"))))
+        (unless (equal want-hdr (generix.ui::table-headers (widget app :tree)))
+          (setf (generix.ui::table-headers (widget app :tree)) want-hdr)
+          (ui-invalidate (widget app :tree)))))
+    (when (and tabs (typep tabs 'focusable-tab-view))
+      (setf (tab-strip-hidden-p tabs) (or focused compact)))
+    (when (and outer (typep outer 'collapsible-split))
+      (cond
+        (focused
+         (setf (split-only-child outer) :second
+               (split-reopen-strip-p outer) nil))
+        ((and compact (not nav-open))
+         (setf (split-only-child outer) :second
+               (split-reopen-strip-p outer) t))
+        (t
+         (setf (split-only-child outer) nil
+               (split-reopen-strip-p outer) nil))))
+    (refresh-view-selector app)
     (let* ((body (widget app :body))
            (root (or (and body (ui-root-of body)) (ui-app-root app))))
       (when root
@@ -2700,18 +3077,23 @@ and no new layout this compares two counters."
         (ui-invalidate root :layout t)))))
 
 (defun side2-compact-chrome-p (target)
-  "True when TARGET hides redundant chip strips and collapses layout buttons."
+  "True when TARGET uses Master-Detail compact chrome."
   (let ((app (%resolve-mc-app target)))
     (and app (not (null (compact-chrome-p app))))))
 
 (defun set-side2-compact-chrome (target compact-p)
-  "Enable or disable compact chrome on TARGET."
+  "Enable or disable compact Master-Detail chrome on TARGET."
   (let ((app (%resolve-mc-app target)))
     (when app
       (let ((on (not (null compact-p))))
         (setf (compact-chrome-p app) on)
-        (unless on (setf (layout-bar-open-p app) nil))
+        (unless on
+          (setf (layout-bar-open-p app) nil
+                (view-menu-open-p app) nil
+                (hosts-drawer-open-p app) nil
+                (nav-open-p app) t))
         (apply-chrome-visibility app)
+        (refresh app)
         on))))
 
 (defun toggle-side2-compact-chrome (target)
@@ -2735,24 +3117,23 @@ and no new layout this compares two counters."
              (root (or (and body (ui-root-of body)) (ui-app-root app))))
         (when (and on tabs (not (eql (ui-selected-index tabs) *terminal-tab*)))
           (setf (ui-selected-index tabs) *terminal-tab*
-                (last-tab app) *terminal-tab*))
+                (last-tab app) *terminal-tab*)
+          (%sync-active-view-from-tab app *terminal-tab*))
         (setf (term-focused-p app) on)
         (when (and outer (eq (type-of outer) 'fraction-split))
           (change-class outer 'collapsible-split))
-        (when (typep outer 'collapsible-split)
-          (setf (split-only-child outer) (if on :second nil)))
         (when (and right (eq (type-of right) 'fraction-split))
           (change-class right 'collapsible-split))
         (when (typep right 'collapsible-split)
           (setf (split-only-child right) (if on :first nil))
           (setf (generix.ui::split-collapsed-p right)
                 (or on (and (or (eql (ui-selected-index tabs) *reviewer-tab*)
-                                (terminal-shown-p app))
+                                (terminal-shown-p app)
+                                (and (compact-chrome-p app)
+                                     (not (eql (ui-selected-index tabs) 2))))
                             (null (side2-open-prompts))))))
         (when (and tabs (eq (type-of tabs) 'ui-tab-view))
           (change-class tabs 'focusable-tab-view))
-        (when (typep tabs 'focusable-tab-view)
-          (setf (tab-strip-hidden-p tabs) on))
         (when (widget app :term-focus)
           (set-toggle (widget app :term-focus) on))
         (apply-chrome-visibility app)
@@ -2773,7 +3154,7 @@ and no new layout this compares two counters."
   (set-side2-terminal-focus target (not (side2-terminal-focused-p target))))
 
 (defun build-terminal (app)
-  "The Terminal tab: header rows, the live terminal grid, and the Chat transcript view."
+  "The Terminal tab: single-row header, optional chips strip (classic mode), live grid, and Chat view."
   (let ((view (control app 'ui-side2-terminal :terminal-view
                        :on-focus-toggle (lambda () (toggle-side2-terminal-focus app))
                        :on-zoom (lambda (delta)
@@ -2787,13 +3168,25 @@ and no new layout this compares two counters."
     (control
      app 'ui-vstack :terminal
      :children
-     ;; The controls come first in their row: a narrow window clips from the right.
+     ;; Controls come first in the header row so a narrow window clips status from the right.
      (list (strip (control app 'ui-button :term-session :label "NO TERMINAL"
                            :action (lambda (node) (declare (ignore node)) (cycle-terminal app)))
                   (control app 'ui-toggle :term-chat-toggle :label "CHAT"
                            :action (lambda (node)
                                      (set-side2-terminal-view-mode
                                       app (if (ui-value node) :chat :pty))))
+                  (control app 'ui-toggle :claim-size :label "CLAIM SIZE"
+                           :action (lambda (node) (toggle-terminal-claim app (ui-value node))))
+                  (control app 'ui-toggle :follow-tail :label "FOLLOW TAIL"
+                           :action (lambda (node)
+                                     (declare (ignore node))
+                                     (let ((terminal (term-terminal view)))
+                                       (when terminal (side2-scroll-terminal terminal :tail)))
+                                     (refresh-terminal-status app)
+                                     (focus-terminal app)))
+                  (control app 'ui-toggle :term-focus :label "FOCUS"
+                           :action (lambda (node)
+                                     (set-side2-terminal-focus app (ui-value node))))
                   (control app 'ui-button :term-zoom-out :label "-" :min-w 22
                            :action (lambda (node) (declare (ignore node))
                                      (zoom-side2-terminal -1 app)
@@ -2806,20 +3199,8 @@ and no new layout this compares two counters."
                            :action (lambda (node) (declare (ignore node))
                                      (zoom-side2-terminal 1 app)
                                      (focus-terminal app)))
-                  (control app 'ui-hstack :term-chips))
-           (strip (control app 'ui-toggle :claim-size :label "CLAIM SIZE"
-                           :action (lambda (node) (toggle-terminal-claim app (ui-value node))))
-                  (control app 'ui-toggle :follow-tail :label "FOLLOW TAIL"
-                           :action (lambda (node)
-                                     (declare (ignore node))
-                                     (let ((terminal (term-terminal view)))
-                                       (when terminal (side2-scroll-terminal terminal :tail)))
-                                     (refresh-terminal-status app)
-                                     (focus-terminal app)))
-                  (control app 'ui-toggle :term-focus :label "FOCUS"
-                           :action (lambda (node)
-                                     (set-side2-terminal-focus app (ui-value node))))
                   (control app 'status-badge :term-status :weight 1))
+           (control app 'ui-hstack :term-chips)
            view
            (build-chat-pane app)))))
 
@@ -3005,8 +3386,21 @@ user turned pairing on."
                      (setf *side2-sync-activities-p* (and (ui-value node) t)
                            (sync-shown app) (and (ui-value node) t)))))
 
+(defun build-nav-toggle (app)
+  "Compact-mode button to collapse or expand the left navigation sidebar."
+  (control app 'ui-button :nav-toggle :label "« NAV" :visible-p nil
+           :action (lambda (node) (declare (ignore node)) (toggle-side2-nav app))))
+
+(defun build-hosts-toggle (app)
+  "Compact-mode toggle to open or close the Hosts bar drawer."
+  (control app 'ui-toggle :hosts-toggle :label "+ HOST" :visible-p nil
+           :value (and (hosts-drawer-open-p app) t)
+           :action (lambda (node)
+                     (setf (hosts-drawer-open-p app) (not (null (ui-value node))))
+                     (apply-chrome-visibility app))))
+
 (defun build-compact-toggle (app)
-  "Compact Chrome toggle on the toolbar: hides redundant chip strips and collapses layout buttons."
+  "Compact Chrome toggle on the toolbar: switches between classic and Master-Detail layout."
   (control app 'ui-toggle :compact-toggle :label "COMPACT"
            :value (and (compact-chrome-p app) t)
            :action (lambda (node)
@@ -3145,7 +3539,8 @@ In compact chrome mode the rows collapse behind :LAYOUT-TOGGLE."
                             :action (lambda (node)
                                       (declare (ignore node))
                                       (setf (layout-bar-open-p app) (not (layout-bar-open-p app)))
-                                      (apply-chrome-visibility app))))
+                                      (apply-chrome-visibility app)
+                                      (refresh app))))
            (buttons (control app 'ui-vstack :layout-buttons :padding 0
                              :children
                              (list (make-instance 'ui-hstack :padding 0
@@ -3162,8 +3557,8 @@ In compact chrome mode the rows collapse behind :LAYOUT-TOGGLE."
                :children (list toggle buttons)))))
 
 (defun ensure-workspace-controls (app)
-  "Give a Mission Control built before the Hosts bar and the layout buttons
-existed both of them."
+  "Give a Mission Control built before the Hosts bar, layout buttons, or Master-Detail
+controls existed all of them."
   (let* ((main (or (widget app :body) (first (ui-children (ui-app-root app)))))
          (rows (and main (ui-children main)))
          (toolbar (first rows)))
@@ -3174,6 +3569,17 @@ existed both of them."
           (ui-rebuild-children toolbar (append (subseq kids 0 (min 2 (length kids)))
                                                (list (build-sync-toggle app))
                                                (nthcdr 2 kids)))))
+      (unless (widget app :nav-toggle)
+        (ui-rebuild-children toolbar (cons (build-nav-toggle app) (ui-children toolbar))))
+      (unless (widget app :hosts-toggle)
+        (let* ((kids (ui-children toolbar))
+               (pos (position :sync-activities kids :key #'ui-id)))
+          (ui-rebuild-children toolbar
+                               (if pos
+                                   (append (subseq kids 0 (1+ pos))
+                                           (list (build-hosts-toggle app))
+                                           (nthcdr (1+ pos) kids))
+                                   (append kids (list (build-hosts-toggle app)))))))
       (unless (widget app :compact-toggle)
         (let* ((kids (ui-children toolbar))
                (pop-out (find :pop-out kids :key #'ui-id))
@@ -3189,10 +3595,11 @@ existed both of them."
            (left (and outer (first (ui-children outer))))
            (right (and outer (second (ui-children outer)))))
       (when (and left right)
-        (let ((bar (build-layout-bar app)))
+        (let ((vbar (or (widget app :view-bar) (build-view-selector app)))
+              (bar (build-layout-bar app)))
           (setf (ui-weight left) 1)
           (ui-rebuild-children outer (list (make-instance 'ui-vstack :padding 0 :min-w 80
-                                                                     :children (list bar left))
+                                                                     :children (list vbar left bar))
                                            right)))))))
 
 ;;; ---------------------------------------------------------------------------
@@ -3283,25 +3690,46 @@ collapses are theirs to keep."
   (ensure-reviewer app)
   (ensure-terminal app)
   (ensure-workspace-controls app)
-  (let ((tree (widget app :tree)) (rows (tree-rows)))
+  ;; Clear a stale Master-Detail scope if its daemon/object disappeared.
+  (let ((st (scope-target app)))
+    (unless (typecase st
+              (null t)
+              (side2-endpoint (member st (side2-endpoints)))
+              (side2-daemon (member (side2-daemon-endpoint st) (side2-endpoints)))
+              (side2-object (and (side2-object-current-p st)
+                                 (member (side2-daemon-endpoint (side2-object-daemon st))
+                                         (side2-endpoints)))))
+      (setf (scope-target app) nil)))
+  (let* ((compact (compact-chrome-p app))
+         (scope (effective-scope app))
+         (tree (widget app :tree))
+         (rows (tree-rows compact (layout-bar-open-p app))))
     (expand-new-branches app tree rows)
-    (unless (equal rows (ui-rows tree)) (setf (ui-rows tree) rows)))
-  (set-rows (widget app :agents) (agent-rows))
-  (set-rows (widget app :terminals) (terminal-rows))
-  (set-rows (widget app :buffers) (buffer-rows))
-  (set-rows (widget app :prompts) (prompt-rows))
+    (unless (equal rows (ui-rows tree)) (setf (ui-rows tree) rows))
+    (set-rows (widget app :agents) (agent-rows scope))
+    (set-rows (widget app :terminals) (terminal-rows scope))
+    (set-rows (widget app :buffers) (buffer-rows scope))
+    (set-rows (widget app :prompts) (prompt-rows scope)))
   (refresh-chips app)
   (refresh-card app)
   (refresh-reviewer app)
   (refresh-terminal app)
   (refresh-hosts app)
   (refresh-layout app)
-  (let* ((endpoints (side2-endpoints))
+  (refresh-view-selector app)
+  (let* ((compact (compact-chrome-p app))
+         (endpoints (side2-endpoints))
          (endpoint (or (find "local" endpoints :key #'endpoint-name :test #'string=)
                        (first endpoints))))
     (set-text (widget app :link)
               (if endpoint
-                  (display-text (format nil "~A  ~A" (endpoint-label endpoint) (link-text endpoint)) 48)
+                  (if compact
+                      (multiple-value-bind (word led) (host-state endpoint)
+                        (display-text (format nil "~A ~A ~A"
+                                              (if (eql led *led-on*) "●" "○")
+                                              (endpoint-name endpoint) word)
+                                      32))
+                      (display-text (format nil "~A  ~A" (endpoint-label endpoint) (link-text endpoint)) 48))
                   "No side2d endpoint"))
     (set-text (widget app :detail)
               (cond ((null endpoint) "Connect to a side2d to see its spaces and agents.")
@@ -3309,6 +3737,11 @@ collapses are theirs to keep."
                      (format nil "~A  ~A" (endpoint-socket-path endpoint)
                              (endpoint-message endpoint)))
                     ((plusp (length (endpoint-message endpoint))) (endpoint-message endpoint))
+                    (compact
+                     (multiple-value-bind (blocked working idle prompts) (side2-agent-summary)
+                       (declare (ignore idle))
+                       (format nil "~D BLK · ~D RUN~[~:; · ~:*~D WAIT~]"
+                               blocked working prompts)))
                     (t (multiple-value-bind (blocked working idle prompts) (side2-agent-summary)
                          (format nil "~D blocked   ~D working   ~D idle   ~D open prompt~:P"
                                  blocked working idle prompts)))))))
@@ -3327,6 +3760,7 @@ Activity pairing switch, and with the Terminal tab shown two counters more."
       (unless (eql tab (last-tab app))
         (setf (last-tab app) tab
               (seen-generation app) -1)
+        (%sync-active-view-from-tab app tab)
         (when (and (term-focused-p app) (not (eql tab *terminal-tab*)))
           (set-side2-terminal-focus app nil))))
     (unless (= generation (the fixnum (seen-generation app)))
@@ -3367,7 +3801,11 @@ Activity pairing switch, and with the Terminal tab shown two counters more."
 
 (defun pick-tree-row (app object)
   "A row of the tree was picked: the layout buttons and the Hosts bar follow.
-In compact chrome mode, picking a terminal, agent or terminal pane opens the Terminal tab."
+In compact Master-Detail mode:
+- Picking a Daemon, Endpoint, Space or Tab scopes the active view (Agents, Status,
+  Reviewer, Prompts) to that container, and if Terminal/Chat is active switches to
+  a terminal inside that Space/Tab when available.
+- Picking an Agent, Terminal or Pane displays that terminal/chat directly."
   (setf (layout-target app) object (layout-note app) "")
   (let ((endpoint (typecase object
                     (side2-endpoint object)
@@ -3378,19 +3816,36 @@ In compact chrome mode, picking a terminal, agent or terminal pane opens the Ter
   (refresh-layout app)
   (describe-selection app object)
   (when (compact-chrome-p app)
-    (let ((terminal (typecase object
-                      (side2-terminal object)
-                      (side2-agent (side2-agent-terminal object))
-                      (side2-pane (side2-pane-terminal object)))))
-      (when terminal
-        (let ((tabs (widget app :tabs)))
-          (when (and tabs (not (eql (ui-selected-index tabs) *terminal-tab*)))
-            (setf (ui-selected-index tabs) *terminal-tab*
-                  (last-tab app) *terminal-tab*)))
-        (refresh-terminal app)
-        (if (eq (term-view-mode app) :chat)
-            (focus-chat-input app)
-            (focus-terminal app))))))
+    (typecase object
+      ((or side2-endpoint side2-daemon side2-space side2-tab)
+       (setf (scope-target app) object)
+       (when (member (active-view app) '(:terminal :chat))
+         (let ((terms (typecase object
+                        (side2-space (space-terminals object))
+                        (side2-tab (tab-terminals object))
+                        (t (let ((d (scope-daemon object)))
+                             (and d (side2-daemon-terminals d)))))))
+           (when (and terms (not (member (term-choice app) terms)))
+             (setf (term-choice app)
+                   (or (find-if #'side2-terminal-alive-p terms) (first terms))))))
+       (refresh app))
+      (t
+       (let ((terminal (typecase object
+                         (side2-terminal object)
+                         (side2-agent (side2-agent-terminal object))
+                         (side2-pane (side2-pane-terminal object)))))
+         (when terminal
+           (let ((tabs (widget app :tabs))
+                 (want-view (if (eq (term-view-mode app) :chat) :chat :terminal)))
+             (setf (active-view app) want-view)
+             (when (and tabs (not (eql (ui-selected-index tabs) *terminal-tab*)))
+               (setf (ui-selected-index tabs) *terminal-tab*
+                     (last-tab app) *terminal-tab*)))
+           (refresh-view-selector app)
+           (refresh-terminal app)
+           (if (eq (term-view-mode app) :chat)
+               (focus-chat-input app)
+               (focus-terminal app))))))))
 
 (defun describe-selection (app object)
   ;; A session picked anywhere is the one the Terminal tab shows.
@@ -3432,26 +3887,28 @@ In compact chrome mode, picking a terminal, agent or terminal pane opens the Ter
          (right (control app 'collapsible-split :right :orientation :vertical :fraction 1/2
                          :children (list tabs card)))
          (outer (control app 'collapsible-split :outer :fraction 3/10 :weight 1
+                         :on-reopen (lambda () (set-side2-nav-open app t))
                          :children (list (make-instance
                                           'ui-vstack :padding 0 :min-w 80
-                                          :children (list (build-layout-bar app)
-                                                          (make-instance 'ui-scroll-view
+                                          :children (list (build-view-selector app)
+                                                          (make-instance 'flex-scroll-view
                                                                          :min-w 80 :weight 1
-                                                                         :children (list tree))))
+                                                                         :children (list tree))
+                                                          (build-layout-bar app)))
                                          right)))
          (toolbar (control app 'ui-hstack :toolbar
                            :children
-                           (list (button "RECONNECT ALL"
-                                         (lambda ()
-                                           (dolist (endpoint (or (side2-endpoints) (ensure-side2-connection)))
-                                             (invoke-command 'side2-reconnect endpoint)))
-                                         :id :reconnect)
-                                 (button "RESNAPSHOT"
-                                         (lambda ()
-                                           (dolist (endpoint (side2-endpoints))
-                                             (invoke-command 'side2-refresh endpoint)))
-                                         :id :resnapshot)
+                           (list (build-nav-toggle app)
+                                 (control app 'ui-button :reconnect :label "RECONNECT ALL"
+                                          :action (lambda (node) (declare (ignore node))
+                                                    (dolist (endpoint (or (side2-endpoints) (ensure-side2-connection)))
+                                                      (invoke-command 'side2-reconnect endpoint))))
+                                 (control app 'ui-button :resnapshot :label "RESNAPSHOT"
+                                          :action (lambda (node) (declare (ignore node))
+                                                    (dolist (endpoint (side2-endpoints))
+                                                      (invoke-command 'side2-refresh endpoint))))
                                  (build-sync-toggle app)
+                                 (build-hosts-toggle app)
                                  (control app 'status-badge :link)
                                  (control app 'status-badge :detail :weight 1)
                                  (build-compact-toggle app)))))
@@ -3460,6 +3917,10 @@ In compact chrome mode, picking a terminal, agent or terminal pane opens the Ter
                          (list toolbar (build-hosts-bar app) (control app 'ui-hstack :chips) outer))))
       (unless embedded (ui-attach (ui-app-root app) body)))
     (setf (compact-chrome-p app) (not (null embedded)))
+    (when embedded
+      (setf (active-view app) :terminal
+            (ui-selected-index tabs) *terminal-tab*
+            (last-tab app) *terminal-tab*))
     (apply-chrome-visibility app)
     (mission-control-sync app)
     (unless embedded (ui-focus (ui-app-root app) tabs))))
