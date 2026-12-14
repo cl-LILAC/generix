@@ -156,7 +156,7 @@
       ;; Bottom mode / minibuffer badge
       (if (editor-minibuffer-active-p view)
           (let ((top (- (+ y h) 20)))
-            (canvas-fill-rect c (+ x 1) top (max 0 (- w 2)) 19 (bevel-ramp-sel r))
+            (canvas-fill-rect c (+ x 1) top (max 0 (- w 2)) 19 (theme-well-base theme))
             (canvas-draw-text c (format nil "~A~A_" (editor-minibuffer-prompt view)
                                         (editor-minibuffer-text view))
                               (+ x 6) (+ top 3) (theme-well-fg theme) :font :mono-small))

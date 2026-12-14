@@ -218,7 +218,7 @@ GLib.MainLoop().run()
           (canvas-fill-rect canvas 4 (+ y 4) 5 (- card-h 8) bar-col)
           ;; Header row: App name + close [x] gadget
           (canvas-draw-text canvas (truncate-text (string-upcase (notification-app-name n)) 18)
-                            14 (+ y 5) (bevel-ramp-base ar) :font :mono-bold)
+                            14 (+ y 5) (theme-chrome-accent-fg th) :font :mono-bold)
           (let ((cx (- w 24))
                 (cy (+ y 4)))
             (canvas-fill-bevel-rect canvas cx cy 18 16
@@ -292,6 +292,6 @@ GLib.MainLoop().run()
                         (if (> input-len 0) (theme-syn-kw th) (theme-muted-fg th))
                         :font :mono-bold))
     (when (and status-msg (> (length status-msg) 0))
-      (canvas-draw-text canvas status-msg (+ bx 20) (+ by 126) (theme-warn-fg th) :font :mono-small))
+      (canvas-draw-text canvas status-msg (+ bx 20) (+ by 126) (theme-chrome-warn-fg th) :font :mono-small))
     (canvas-draw-text canvas "Ctrl+Alt+F1..F12 emergency VT switch active in Tier 0"
                       (+ bx 20) (+ by 154) (bevel-ramp-fg cr) :font :ui-small)))

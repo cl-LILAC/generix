@@ -331,21 +331,49 @@
   (let ((fn (resolve-chrome-fn :generix.theme "THEME-CHROME-FINISH")))
     (if fn (funcall fn) :jewel-hybrid)))
 
-(defun paint-bevel (canvas x y w h base hi lo &key (bevel 2) sunken-p)
+(defvar *ui-well-context-p* nil
+  "Bound to T while painting descendants inside a sunken well container (:well-p t) so labels default to theme-well-fg.")
+
+(defun paint-bevel (canvas x y w h base hi lo &key (bevel 2) sunken-p accent-top-rgba)
+  "Draw a bevelled panel honoring THEME-CHROME-FINISH (:jewel-hybrid, :sgi-machined, or :flat-motif).
+When ACCENT-TOP-RGBA is non-NIL and height permits, paints a 2px luminous top jewel strip."
   (let ((fn (and (not (eq :flat-motif (chrome-finish)))
                  (resolve-chrome-fn :generix.canvas "CANVAS-FILL-MACHINED-BEVEL"))))
     (funcall (or fn #'canvas-fill-bevel-rect) canvas x y w h base hi lo
-             :bevel bevel :sunken-p sunken-p)))
+             :bevel bevel :sunken-p sunken-p)
+    (when (and accent-top-rgba (not sunken-p) (> w 2) (> h 3))
+      (canvas-fill-rect canvas (1+ x) (1+ y) (- w 2) 2 accent-top-rgba))))
 
 (defun draw-icon (canvas id x y size)
+  "Draw registered 16x16/24x24 icon ID at (X, Y) if loaded; returns T when painted."
   (let ((fn (and id (resolve-chrome-fn :generix.icons "CANVAS-DRAW-ICON"))))
     (when fn (funcall fn canvas id x y :size size) t)))
 
 (defun play-sound (kind)
+  "Play optional tactile UI sound cue KIND (e.g. :click, :swap, :boot) without failing if audio is absent."
   (let ((fn (resolve-chrome-fn :generix.sound "PLAY-UI-SOUND")))
     (when fn (funcall fn kind))))
 
+(defun ui-play-sound (kind)
+  "Play optional tactile UI sound cue KIND (public alias for PLAY-SOUND)."
+  (play-sound kind))
+
+(defun ui-repair-root (root)
+  "Repair focus and hover pointers on ROOT after visibility or child-tree changes."
+  (repair-root root))
+
+(defun ui-find-node (node id &key active-only)
+  "Depth-first search from NODE returning the first descendant whose UI-ID is EQL/EQUAL to ID."
+  (when node
+    (if (equal (ui-id node) id)
+        node
+        (when (typep node 'ui-container)
+          (dolist (child (if active-only (ui-active-children node) (ui-children node)))
+            (let ((hit (ui-find-node child id :active-only active-only)))
+              (when hit (return hit))))))))
+
 (defun draw-reticle (canvas x y w h color)
+  "Draw crisp Genera-style corner focus brackets around (X, Y, W, H) in COLOR."
   (let ((fn (resolve-chrome-fn :generix.canvas "CANVAS-DRAW-CORNER-RETICLE"))
         (arm (min 6 (floor w 2) (floor h 2))))
     (when (plusp arm)
@@ -360,6 +388,7 @@
 
 ;; Use the canvas clip stack with stack-allocated bounds for widget tree paints.
 (defmacro with-widget-clip ((canvas x y w h) &body body)
+  "Execute BODY with CANVAS clipped to the intersection of its current clip and (X, Y, W, H) with 0 B heap allocation."
   (let ((c (gensym "CANVAS")) (cx (gensym "X")) (cy (gensym "Y"))
         (left (gensym)) (top (gensym)) (right (gensym)) (bottom (gensym))
         (bounds (gensym)) (entry (gensym)) (stack (gensym)))
@@ -520,6 +549,21 @@
              (traverse-focus root (or (= ks #xfe20) (logbitp 0 mods)))))))
 
 (defmethod app-handle-click ((app ui-window-app) win eng box) nil)
+(defvar *ui-app-widgets* (make-hash-table :test #'eq :weakness :key)
+  "Weak-keyed per-ui-window-app widget registry supporting UI-REGISTER-WIDGET and UI-WIDGET.")
+
+(defun ui-register-widget (app id node)
+  "Register NODE under ID on ui-window-app APP and return NODE."
+  (let ((tbl (or (gethash app *ui-app-widgets*)
+                 (setf (gethash app *ui-app-widgets*) (make-hash-table :test #'equal)))))
+    (setf (gethash id tbl) node)))
+
+(defun ui-widget (app id)
+  "Look up a widget registered under ID on APP, falling back to UI-FIND-NODE on APP's root."
+  (let ((tbl (gethash app *ui-app-widgets*)))
+    (or (and tbl (gethash id tbl))
+        (ui-find-node (ui-app-root app) id))))
+
 (defmethod app-handle-scroll ((app ui-window-app) win eng dx dy discrete)
   (loop for n = (window-node-at win (engine-pointer-x eng) (engine-pointer-y eng))
           then (ui-parent n)

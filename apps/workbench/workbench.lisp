@@ -1251,7 +1251,7 @@ One column stays free for the cursor after the last character of a row."
           (when (> w (+ width gutter 24))
             (canvas-fill-rect c (- (+ x w) width 3) (- (+ y h) 19) width 16 (bevel-ramp-base badge))
             (canvas-draw-text c label (- (+ x w) width -2) (- (+ y h) 17)
-                              (if insert (theme-muted-fg theme) (bevel-ramp-fg badge)) :font :mono-small))))
+                              (bevel-ramp-fg badge) :font :mono-small))))
     (when (fboundp 'ide-render-code-footer)
       (ide-render-code-footer view c theme x y))))
 

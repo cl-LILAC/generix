@@ -1021,13 +1021,6 @@ side2d's buffer is left modified, as with any accepted hunk."
 (defparameter *review-row-height* 20)
 (defparameter *review-gutter* 68)
 
-(defun mix-rgba (base tint amount)
-  "BASE with AMOUNT (0 to 1) of TINT blended in, opaque."
-  (flet ((channel (shift)
-           (let ((a (ldb (byte 8 shift) base)) (b (ldb (byte 8 shift) tint)))
-             (round (+ a (* amount (- b a)))))))
-    (logior (ash (channel 24) 24) (ash (channel 16) 16) (ash (channel 8) 8) #xFF)))
-
 (defun display-columns (text)
   "TEXT as it is drawn: tabs run to the next multiple of 8 and control
 characters show as ?. Second value: a vector from character index to display

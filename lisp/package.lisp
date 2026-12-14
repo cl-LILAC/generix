@@ -486,6 +486,8 @@
    #:canvas-fill-bevel-rect
    #:canvas-draw-groove
    #:canvas-draw-triangle
+   #:canvas-draw-line
+   #:canvas-fill-disc
    #:canvas-draw-scrollbar
    #:canvas-draw-sparkline
    #:canvas-draw-text
@@ -535,9 +537,12 @@
    #:bevel-ramp-sel
    #:bevel-ramp-fg
    #:adjust-rgba-luma
+   #:mix-rgba
    #:rgba-relative-luminance
    #:auto-contrast-fg
    #:compute-bevel-ramp
+   #:theme-semantic-fg
+   #:theme-ansi-palette
    ;; Motif theme CLOS class & accessors
    #:motif-theme
    #:theme-documentation
@@ -546,7 +551,9 @@
    #:theme-frame-border-w
    #:theme-titlebar-h
    #:theme-well-light-p
+   #:theme-chrome-light-p
    #:theme-well-fg
+   #:theme-well-dim-bg
    #:theme-gutter-bg
    #:theme-cur-line-bg
    #:theme-muted-fg
@@ -560,6 +567,15 @@
    #:theme-ok-fg
    #:theme-warn-fg
    #:theme-err-fg
+   #:theme-chrome-muted-fg
+   #:theme-chrome-ok-fg
+   #:theme-chrome-warn-fg
+   #:theme-chrome-err-fg
+   #:theme-chrome-accent-fg
+   #:theme-ok-bg
+   #:theme-warn-bg
+   #:theme-err-bg
+   #:theme-hairline
    ;; Registry & live active theme
    #:*themes*
    #:*active-theme*
@@ -789,7 +805,22 @@
            #:calendar-step-days #:calendar-go-today #:calendar-set-day-markers
            #:calendar-refresh
            #:ui-value #:ui-action #:ui-selected-index #:ui-sash-position
-           #:ui-scroll-x #:ui-scroll-y #:ui-rows #:ui-samples #:ui-draw-x #:ui-draw-y))
+           #:ui-scroll-x #:ui-scroll-y #:ui-rows #:ui-samples #:ui-draw-x #:ui-draw-y
+           ;; Wave U1+U2 toolkit exports & promoted primitives
+           #:paint-bevel #:draw-icon #:draw-reticle #:play-sound #:ui-play-sound
+           #:with-widget-clip #:ui-control-height #:ui-repair-root #:ui-find-node
+           #:ui-widget #:ui-register-widget
+           #:ui-pressed-p #:ui-button-latched-p #:ui-button-primary-p
+           #:ui-button-hint #:ui-button-active-fn #:ui-button-font #:ui-button-align
+           #:ui-split-orientation #:ui-scroll-to
+           #:ui-text-insert #:ui-text-set-caret
+           #:*ui-well-context-p*
+           #:ui-badge #:ui-badge-caption #:ui-badge-surface #:ui-badge-color-role #:ui-badge-led-role #:ui-badge-hint
+           #:ui-status-led #:led-state #:led-shape
+           #:ui-wrapped-label #:ui-segmented-bar #:segmented-options
+           #:ui-deck #:ui-section-card #:ui-readout-strip #:ui-cycle-button
+           #:ui-row #:ui-col #:ui-scroll #:ui-well #:ui-toolbar #:ui-status-bar
+           #:ui-btn #:ui-lbl))
 
 (defpackage #:generix.apps
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal

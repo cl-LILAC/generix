@@ -453,7 +453,7 @@ has NOT been closed or recycled by another window (foreign or native)."
               (incf y 25))
             (when (and (< (+ x bw) limit) (< y limit-y))
               (canvas-fill-bevel-rect (pane-ctx-canvas pane) x y bw 22
-                                      (if active-tab-p (bevel-ramp-base ramp) (bevel-ramp-base cr))
+                                      (if (or active-tab-p hl) (bevel-ramp-base ramp) (bevel-ramp-base cr))
                                       (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
                                       :bevel 2 :sunken-p hl)
               (canvas-draw-text (pane-ctx-canvas pane) label (+ x 8) (+ y 4)

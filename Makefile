@@ -284,7 +284,10 @@ test-dogfood-c-qol: wlroots font pty
 test-dogfood-fixes: wlroots font pty
 	$(TEST_SBCL) --load tests/test-dogfood-fixes.lisp
 
-.PHONY: test-ui-toolkit
+.PHONY: test-ui-toolkit test-ui-primitives
+test-ui-primitives: font
+	$(TEST_SBCL) --load tests/test-ui-primitives.lisp
+
 test-ui-toolkit: mock wlroots font
 	$(TEST_SBCL) --load tests/test-ui-toolkit.lisp
 	$(TEST_PREP) && GENERIX_UI_CAPTURE=1 $(TEST_ENV) sbcl --noinform --non-interactive --load tests/test-ui-toolkit.lisp

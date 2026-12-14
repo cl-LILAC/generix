@@ -718,6 +718,33 @@ CANDIDATES, then Fontconfig FC-PATTERNS."
        (let ((span (1+ (* (- size 1 c) 2))))
          (canvas-fill-rect canvas (+ (- cx (truncate size 2)) c) (- cy (- size 1 c)) 1 span rgba))))))
 
+(defun canvas-draw-line (canvas x0 y0 x1 y1 rgba &key (thickness 1))
+  "Draw a clipped Bresenham line from (X0, Y0) to (X1, Y1) in RGBA with optional pixel THICKNESS."
+  (let* ((ax (round x0)) (ay (round y0))
+         (bx (round x1)) (by (round y1))
+         (dx (abs (- bx ax))) (dy (- (abs (- by ay))))
+         (sx (if (< ax bx) 1 -1)) (sy (if (< ay by) 1 -1))
+         (err (+ dx dy))
+         (th (max 1 (round thickness)))
+         (half (floor th 2)))
+    (loop
+      (canvas-fill-rect canvas (- ax half) (- ay half) th th rgba)
+      (when (and (= ax bx) (= ay by)) (return))
+      (let ((e2 (* 2 err)))
+        (when (>= e2 dy) (incf err dy) (incf ax sx))
+        (when (<= e2 dx) (incf err dx) (incf ay sy))))))
+
+(defun canvas-fill-disc (canvas cx cy radius rgba)
+  "Draw a crisp filled pixel-aligned disc (LED / dot) centered at (CX, CY) with RADIUS."
+  (let* ((r (max 0 (round radius)))
+         (icx (round cx)) (icy (round cy))
+         (r2 (* r r)))
+    (if (zerop r)
+        (canvas-fill-rect canvas icx icy 1 1 rgba)
+        (loop for dy from (- r) to r
+              for dx = (isqrt (max 0 (- r2 (* dy dy))))
+              do (canvas-fill-rect canvas (- icx dx) (+ icy dy) (1+ (* 2 dx)) 1 rgba)))))
+
 (defun canvas-draw-scrollbar (canvas x y w h total visible offset base-rgba hi-rgba lo-rgba sel-rgba fg-rgba)
   "Draw an authentic Motif recessed scrollbar with raised up/down arrow buttons and proportional thumb."
   (when (and (>= w 10) (>= h 36))

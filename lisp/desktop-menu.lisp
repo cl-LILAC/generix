@@ -877,7 +877,7 @@ or NIL when the menu is closed or the key is a Control, Alt or Super chord."
              (when (desktop-menu-item-shortcut item)
                (canvas-draw-text canvas (desktop-menu-item-shortcut item)
                                  (+ x (panel-shortcut-x panel)) (+ row-y 5)
-                                 (cond (armed fg) (enabled (theme-muted-fg theme)) (t fg))
+                                 (cond (armed fg) (enabled (theme-chrome-muted-fg theme)) (t fg))
                                  :font :ui-small))
              (when (logtest flag +flag-submenu+)
                (canvas-draw-triangle canvas (- (+ x w) +padding+ 9) (+ row-y 12) 5 :right fg)))))))))

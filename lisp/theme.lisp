@@ -127,7 +127,9 @@ Native frames supply :BADGE (possibly NIL). Foreign SSDs supply :FLOATING-P with
    (active-ramp       :initform nil :accessor theme-active-ramp)
    ;; Derived code/data well palette (auto-adapts to dark vs light well!)
    (well-light-p      :initform nil        :accessor theme-well-light-p)
+   (chrome-light-p    :initform t          :accessor theme-chrome-light-p)
    (well-fg           :initform #xE3E8F2FF :accessor theme-well-fg)
+   (well-dim-bg       :initform #x28323CFF :accessor theme-well-dim-bg)
    (gutter-bg         :initform #x141A20FF :accessor theme-gutter-bg)
    (cur-line-bg       :initform #x25303BFF :accessor theme-cur-line-bg)
    (muted-fg          :initform #x7C899EFF :accessor theme-muted-fg)
@@ -140,8 +142,32 @@ Native frames supply :BADGE (possibly NIL). Foreign SSDs supply :FLOATING-P with
    (search-border     :initform #xF2BE74FF :accessor theme-search-border)
    (ok-fg             :initform #x9BD996FF :accessor theme-ok-fg)
    (warn-fg           :initform #xF2BE74FF :accessor theme-warn-fg)
-   (err-fg            :initform #xF27988FF :accessor theme-err-fg))
+   (err-fg            :initform #xF27988FF :accessor theme-err-fg)
+   ;; Surface-aware chrome semantic tokens (auto-adapt to chrome-base luminance!)
+   (chrome-muted-fg   :initform #x2B343EFF :accessor theme-chrome-muted-fg)
+   (chrome-ok-fg      :initform #x0E5A28FF :accessor theme-chrome-ok-fg)
+   (chrome-warn-fg    :initform #x7D4A00FF :accessor theme-chrome-warn-fg)
+   (chrome-err-fg     :initform #x8F182BFF :accessor theme-chrome-err-fg)
+   (chrome-accent-fg  :initform #x0B4B6EFF :accessor theme-chrome-accent-fg)
+   ;; Subtle status pill fills matched to well-light-p
+   (ok-bg             :initform #x163122FF :accessor theme-ok-bg)
+   (warn-bg           :initform #x352B14FF :accessor theme-warn-bg)
+   (err-bg            :initform #x461A22FF :accessor theme-err-bg)
+   (hairline          :initform #x12161CFF :accessor theme-hairline))
   (:documentation "Parametric Motif/CDE theme computing 5-tone bevel ramps and syntax tones from 4 base colors."))
+
+(dolist (pair '((theme-chrome-light-p  . "True when THEME's chrome base surface uses dark ink.")
+                (theme-well-dim-bg     . "Dimmed inactive fill color inside THEME's sunken well.")
+                (theme-chrome-muted-fg . "Contrast-checked muted ink for THEME's chrome surfaces.")
+                (theme-chrome-ok-fg    . "Contrast-checked positive/OK semantic ink on THEME's chrome.")
+                (theme-chrome-warn-fg  . "Contrast-checked warning semantic ink on THEME's chrome.")
+                (theme-chrome-err-fg   . "Contrast-checked error/critical semantic ink on THEME's chrome.")
+                (theme-chrome-accent-fg . "Contrast-checked accent semantic ink on THEME's chrome.")
+                (theme-ok-bg           . "Subtle positive/OK status pill background matching THEME.")
+                (theme-warn-bg         . "Subtle warning status pill background matching THEME.")
+                (theme-err-bg          . "Subtle error status pill background matching THEME.")
+                (theme-hairline        . "Crisp 1px structural hairline border color for THEME.")))
+  (setf (documentation (car pair) 'function) (cdr pair)))
 
 (defclass genera-beos-theme (motif-theme) ()
   (:documentation "Left-anchored document tabs on a charcoal presentation desktop."))
@@ -164,30 +190,138 @@ Native frames supply :BADGE (possibly NIL). Foreign SSDs supply :FLOATING-P with
                    :sel (adjust-rgba-luma base -0.20)
                    :fg (if (> (rgba-relative-luminance base) 0.52) #x101418ff #xffffffff)))
 
+(defun mix-rgba (a b ratio)
+  "Linearly blend packed RGBA32 colors A and B by RATIO in [0.0, 1.0]."
+  (let* ((f (max 0.0f0 (min 1.0f0 (float ratio 1.0f0))))
+         (inv (- 1.0f0 f))
+         (r (round (+ (* inv (ldb (byte 8 24) a)) (* f (ldb (byte 8 24) b)))))
+         (g (round (+ (* inv (ldb (byte 8 16) a)) (* f (ldb (byte 8 16) b)))))
+         (bl (round (+ (* inv (ldb (byte 8 8) a)) (* f (ldb (byte 8 8) b)))))
+         (al (round (+ (* inv (ldb (byte 8 0) a)) (* f (ldb (byte 8 0) b))))))
+    (logior (ash (max 0 (min 255 r)) 24)
+            (ash (max 0 (min 255 g)) 16)
+            (ash (max 0 (min 255 bl)) 8)
+            (max 0 (min 255 al)))))
+
+(defparameter *ansi-16-dark-palette*
+  #(#x1A1B26FF #xF7768EFF #x9ECE6AFF #xE0AF68FF
+    #x7AA2F7FF #xBB9AF7FF #x7DCFFFFF #xC0CAF5FF
+    #x565F89FF #xFF899DFF #xB9F27CFF #xFFCB6BFF
+    #x89B4FAFF #xCBA6F7FF #x89DCEBFF #xEEF2FFFF)
+  "16-color ANSI palette tuned for dark well themes.")
+
+(defparameter *ansi-16-light-palette*
+  #(#x2A2F3AFF #xA62134FF #x166830FF #x945D00FF
+    #x1B4B9CFF #x6E2C8AFF #x0B5C78FF #x4A5260FF
+    #x687080FF #xC4283EFF #x1F7D3EFF #xAD6C00FF
+    #x225CC2FF #x8237A3FF #x0E7091FF #x181B22FF)
+  "16-color ANSI palette tuned for light well themes (e.g. Symbolics Parchment).")
+
+(defun theme-ansi-palette (theme)
+  "Return a 16-color RGBA vector matching THEME's well luminance (dark or light)."
+  (if (theme-well-light-p theme) *ansi-16-light-palette* *ansi-16-dark-palette*))
+
+(defun theme-semantic-fg (theme role &key (surface :well))
+  "Resolve semantic color ROLE (:fg :ok :warn :err :muted :kw :num :str :def :accent :well)
+with guaranteed contrast on SURFACE (:well, :chrome, or :active)."
+  (let ((on-light (ecase surface
+                    (:well (theme-well-light-p theme))
+                    (:chrome (theme-chrome-light-p theme))
+                    (:active (> (rgba-relative-luminance (theme-active-base theme)) 0.42f0)))))
+    (case surface
+      (:chrome
+       (case role
+         (:ok (theme-chrome-ok-fg theme))
+         (:warn (theme-chrome-warn-fg theme))
+         (:err (theme-chrome-err-fg theme))
+         (:muted (theme-chrome-muted-fg theme))
+         ((:kw :accent) (theme-chrome-accent-fg theme))
+         (:num (theme-chrome-warn-fg theme))
+         (:str (theme-chrome-ok-fg theme))
+         (:def (theme-chrome-err-fg theme))
+         (:well (theme-well-fg theme))
+         (otherwise (bevel-ramp-fg (theme-chrome-ramp theme)))))
+      (:active
+       (case role
+         (:muted (if on-light #x2B343EFF #xD6DCE6FF))
+         (:ok (if on-light #x0E5A28FF #xB8F5CBFF))
+         (:warn (if on-light #x7D4A00FF #xFFE09EFF))
+         (:err (if on-light #x8F182BFF #xFFC2CBFF))
+         (otherwise (bevel-ramp-fg (theme-active-ramp theme)))))
+      (otherwise
+       (case role
+         (:ok (theme-ok-fg theme))
+         (:warn (theme-warn-fg theme))
+         (:err (theme-err-fg theme))
+         (:kw (theme-syn-kw theme))
+         (:num (theme-syn-num theme))
+         (:str (theme-syn-str theme))
+         (:def (theme-syn-def theme))
+         (:muted (theme-muted-fg theme))
+         (:accent (if on-light (theme-syn-def theme) (theme-syn-kw theme)))
+         ((:well :fg) (theme-well-fg theme))
+         (otherwise (theme-well-fg theme)))))))
+
+(defun %luma-contrast-ratio (fg bg)
+  (let* ((l1 (rgba-relative-luminance fg))
+         (l2 (rgba-relative-luminance bg))
+         (hi (max l1 l2))
+         (lo (min l1 l2)))
+    (/ (+ hi 0.05f0) (+ lo 0.05f0))))
+
+(defun %ensure-contrast-on (fg bg &optional (min-ratio 3.6f0))
+  "Nudge FG toward dark ink or bright ivory (preserving hue) until contrast vs BG >= MIN-RATIO."
+  (if (>= (%luma-contrast-ratio fg bg) min-ratio)
+      fg
+      (let* ((bg-luma (rgba-relative-luminance bg))
+             (pole (if (> bg-luma 0.48f0) #x080B10FF #xF7FAFFFF)))
+        (loop for step from 1 to 12
+              for cand = (mix-rgba fg pole (/ (float step 1.0f0) 12.0f0))
+              when (>= (%luma-contrast-ratio cand bg) min-ratio)
+                return cand
+              finally (return pole)))))
+
 (defun %recompute-theme-derived (theme)
   (let* ((well (theme-well-base theme))
-         (light-p (> (rgba-relative-luminance well) 0.52f0)))
-    (setf (theme-chrome-ramp theme) (theme-bevel-ramp theme (theme-chrome-base theme))
-          (theme-active-ramp theme) (theme-bevel-ramp theme (theme-active-base theme))
+         (chrome (theme-chrome-base theme))
+         (light-p (> (rgba-relative-luminance well) 0.52f0))
+         (chrome-ramp (theme-bevel-ramp theme chrome))
+         (active-ramp (theme-bevel-ramp theme (theme-active-base theme)))
+         (chrome-light-p (< (rgba-relative-luminance (bevel-ramp-fg chrome-ramp)) 0.5f0)))
+    (setf (theme-chrome-ramp theme) chrome-ramp
+          (theme-active-ramp theme) active-ramp
           (theme-well-light-p theme) light-p
-          (theme-well-fg theme) (if light-p #x181B22FF #xE3E8F2FF)
+          (theme-chrome-light-p theme) chrome-light-p
+          (theme-well-fg theme) (%ensure-contrast-on (if light-p #x181B22FF #xE3E8F2FF) well 5.0f0)
+          (theme-well-dim-bg theme) (if light-p
+                                        (adjust-rgba-luma well -0.14f0)
+                                        (adjust-rgba-luma well  0.14f0))
           (theme-gutter-bg theme) (if light-p
                                       (adjust-rgba-luma well -0.08f0)
                                       (adjust-rgba-luma well -0.22f0))
           (theme-cur-line-bg theme) (if light-p
                                         (adjust-rgba-luma well -0.07f0)
                                         (adjust-rgba-luma well  0.09f0))
-          (theme-muted-fg theme) (if light-p #x626A7AFF #x7C899EFF)
-          (theme-syn-def theme)  (if light-p #x7A2356FF #xE9A0B4FF)
-          (theme-syn-kw theme)   (if light-p #x0D5C85FF #x7ED0E6FF)
-          (theme-syn-str theme)  (if light-p #x1E6E35FF #x9BD996FF)
-          (theme-syn-com theme)  (if light-p #x727885FF #x778599FF)
-          (theme-syn-num theme)  (if light-p #xA8510CFF #xF2BE74FF)
+          (theme-muted-fg theme) (%ensure-contrast-on (if light-p #x5A6270FF #x8B98AEFF) well 3.3f0)
+          (theme-syn-def theme)  (%ensure-contrast-on (if light-p #x7A2356FF #xE9A0B4FF) well 3.6f0)
+          (theme-syn-kw theme)   (%ensure-contrast-on (if light-p #x0D5C85FF #x7ED0E6FF) well 3.6f0)
+          (theme-syn-str theme)  (%ensure-contrast-on (if light-p #x1E6E35FF #x9BD996FF) well 3.6f0)
+          (theme-syn-com theme)  (%ensure-contrast-on (if light-p #x727885FF #x778599FF) well 3.1f0)
+          (theme-syn-num theme)  (%ensure-contrast-on (if light-p #xA8510CFF #xF2BE74FF) well 3.6f0)
           (theme-search-bg theme)     (if light-p #xFFE688FF #x59411BFF)
           (theme-search-border theme) (if light-p #x9C6600FF #xF2BE74FF)
-          (theme-ok-fg theme)   (if light-p #x166830FF #x7EE29FFF)
-          (theme-warn-fg theme) (if light-p #x9C6600FF #xF2BE74FF)
-          (theme-err-fg theme)  (if light-p #xA62134FF #xF7768EFF))
+          (theme-ok-fg theme)   (%ensure-contrast-on (if light-p #x166830FF #x7EE29FFF) well 3.6f0)
+          (theme-warn-fg theme) (%ensure-contrast-on (if light-p #x9C6600FF #xF2BE74FF) well 3.6f0)
+          (theme-err-fg theme)  (%ensure-contrast-on (if light-p #xA62134FF #xF7768EFF) well 3.6f0)
+          (theme-chrome-muted-fg theme)  (%ensure-contrast-on (if chrome-light-p #x2C3540FF #xA8B5C8FF) chrome 3.4f0)
+          (theme-chrome-ok-fg theme)     (%ensure-contrast-on (if chrome-light-p #x0D5225FF #x82E6A2FF) chrome 3.6f0)
+          (theme-chrome-warn-fg theme)   (%ensure-contrast-on (if chrome-light-p #x6B3F00FF #xF5C276FF) chrome 3.6f0)
+          (theme-chrome-err-fg theme)    (%ensure-contrast-on (if chrome-light-p #x821426FF #xFF8A9BFF) chrome 3.6f0)
+          (theme-chrome-accent-fg theme) (%ensure-contrast-on (if chrome-light-p #x0A4263FF #x82D8EEFF) chrome 3.6f0)
+          (theme-ok-bg theme)   (if light-p #xD4F0DCFF #x163122FF)
+          (theme-warn-bg theme) (if light-p #xF8E8C2FF #x352B14FF)
+          (theme-err-bg theme)  (if light-p #xF7D4DAFF #x461A22FF)
+          (theme-hairline theme) (if chrome-light-p #x242A32FF #x0A0D12FF))
     (%bump-theme-generation)
     theme))
 
