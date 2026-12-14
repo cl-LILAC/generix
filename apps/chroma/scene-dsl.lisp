@@ -336,13 +336,16 @@ actors, exit triggers, and dialog triggers), registering a CHROMA-SCENE-ASSET in
   (field-label (find-field-schema (find-struct-schema struct-sym) field-sym)))
 
 (defun emit-scene-runtime (&key (bank :rom0) (hero-init-x 40) (hero-init-y 64)
-                                (hero-tile 1) (hero-palette 0))
+                                (hero-tile 1) (hero-palette 0)
+                                dialog-sfx exit-sfx)
   "Emit the Layer 3 Scene Runtime into *CURRENT-PROGRAM*:
   - Typed WRAM structs SCENE-STATE and HERO (inspectable via CHROMA-READ-STRUCT)
   - WRAM0 active collision/actor/exit/trigger caches (bank-safe at runtime)
   - ROM0 SceneTable + per-scene actor/exit/trigger descriptors
   - ChromaLoadScene (A = scene ID), ChromaCheckPixelSolid (B=px, C=py -> A=0/1),
-    ChromaSceneSyncOam, and ChromaSceneTick (movement, collision, exits, dialog)."
+    ChromaSceneSyncOam, and ChromaSceneTick (movement, collision, exits, dialog).
+  Optional DIALOG-SFX and EXIT-SFX name CHROMA SFX assets to trigger on dialog
+  open and room exit transitions."
   (unless *current-program*
     (error 'chroma-error :format-control "EMIT-SCENE-RUNTIME requires an active *CURRENT-PROGRAM*."))
   (let* ((prog *current-program*)
@@ -856,6 +859,8 @@ actors, exit triggers, and dialog triggers), registering a CHROMA-SCENE-ASSET in
         (emit-asm :ld (list :@ lbl-dlg-act) :a)
         (emit-asm :ld :a :c)
         (emit-asm :ld (list :@ lbl-dlg-id) :a)
+        (when dialog-sfx
+          (emit-play-sfx dialog-sfx))
         (emit-asm :jp "ChromaSceneSyncOam")
         (emit-local-label ".nextNpcDlg")
         (emit-asm :dec :b)
@@ -900,6 +905,8 @@ actors, exit triggers, and dialog triggers), registering a CHROMA-SCENE-ASSET in
         (emit-asm :ld (list :@ lbl-dlg-act) :a)
         (emit-asm :ld :a :c)
         (emit-asm :ld (list :@ lbl-dlg-id) :a)
+        (when dialog-sfx
+          (emit-play-sfx dialog-sfx))
         (emit-asm :jp "ChromaSceneSyncOam")
         (emit-local-label ".nextTrig")
         (emit-asm :dec :b)
@@ -1061,6 +1068,9 @@ actors, exit triggers, and dialog triggers), registering a CHROMA-SCENE-ASSET in
         (emit-asm :ld (list :@ lbl-hx) :a)
         (emit-asm :ld :a '(:hl+))        ; spawn-y
         (emit-asm :ld (list :@ lbl-hy) :a)
+        (when exit-sfx
+          ;; emit-play-sfx preserves BC (so C still holds target room ID)
+          (emit-play-sfx exit-sfx))
         (emit-asm :ld :a :c)
         (emit-asm :jp "ChromaLoadScene")
         (emit-local-label ".skipExit3")
@@ -1204,9 +1214,30 @@ actors, exit triggers, and dialog triggers), registering a CHROMA-SCENE-ASSET in
     (:trigger :x 0 :y 9 :exit town-square :spawn-x 136 :spawn-y 72))
 
   ;; -------------------------------------------------------------------------
+  ;; 2B. Audio Assets (Gentle Town/Meadow BGM + Dialog Chime & Room-Exit SFX)
+  ;; -------------------------------------------------------------------------
+  (def-sfx SfxQuestDialog (:channel :ch1 :bank :rom0)
+    (:frames 4 :duty 2 :env #xE1 :note :e5)
+    (:frames 6 :duty 2 :env #xD3 :note :b5))
+
+  (def-sfx SfxQuestExit (:channel :ch4 :bank :rom0)
+    (:frames 4 :env #xE2 :poly #x34)
+    (:frames 5 :env #xA3 :poly #x55))
+
+  (def-song QuestTheme (:ticks-per-row 7 :title "CHROMA QUEST" :artist "CHROMA" :bank :auto)
+    (:ch1 :g4 :b4 :d5 :g5 :f#5 :d5 :e5 :b4 :c5 :e5 :g5 :e5 :d5 :b4 :a4 :b4)
+    (:ch2 :b4 :d5 :g5 :d5 :a4 :d5 :f#5 :d5 :g4 :c5 :e5 :c5 :b4 :d5 :g4 :d5)
+    (:ch3 :g3 :g3 :d4 :g3 :d3 :d3 :a3 :d3 :c3 :c3 :g3 :c3 :g3 :g3 :d3 :g3)
+    (:ch4 :c4 :rest :g6 :rest :e5 :rest :g6 :rest :c4 :rest :g6 :rest :e5 :rest :g6 :c6))
+
+  ;; -------------------------------------------------------------------------
   ;; 3. Layer 3 Scene Runtime (emits WRAM structs + ROM0 scene engine)
   ;; -------------------------------------------------------------------------
-  (emit-scene-runtime :bank :rom0 :hero-init-x 40 :hero-init-y 64 :hero-tile 1 :hero-palette 0)
+  (emit-scene-runtime :bank :rom0 :hero-init-x 40 :hero-init-y 64 :hero-tile 1 :hero-palette 0
+                      :dialog-sfx 'SfxQuestDialog :exit-sfx 'SfxQuestExit)
+
+  ;; 3B. 4-Channel GBC APU Driver (after scene runtime so scene-state/hero stay at WRAM0 base)
+  (emit-audio-driver :bank :rom0 :wram-bank 0)
 
   ;; -------------------------------------------------------------------------
   ;; 4. Interrupt Vector ($0040) & Entry ($0100 / $0150)
@@ -1256,6 +1287,10 @@ actors, exit triggers, and dialog triggers), registering a CHROMA-SCENE-ASSET in
     ;; Load starting scene: Room 0 (town-square)
     (emit-load-scene 'town-square)
 
+    ;; Initialize 4-channel GBC APU & start gentle town/meadow BGM (after WRAM0 clear!)
+    (call-sub ChromaAudioInit)
+    (emit-play-song 'QuestTheme)
+
     ;; Turn LCD on ($93) & enable VBlank IRQ
     (lcd-on #x93)
     (xor-a :a)
@@ -1274,7 +1309,8 @@ actors, exit triggers, and dialog triggers), registering a CHROMA-SCENE-ASSET in
         (asm (jr .waitFrame)))
       (set! (field scene-state vblank-flag) 0)
       (gcall ReadJoypad)
-      (asm (emit-scene-tick)))
+      (asm (emit-scene-tick))
+      (asm (emit-audio-tick)))
     (jp MainLoop))
 
   (defproc VBlankHandler (:bank :rom0)

@@ -7,6 +7,7 @@
 ;;;;   - GOAL SoA entity state machines (DEFENTITY: :patrol <-> :hop) & OAM sync
 ;;;;   - Cross-bank MBC5 far-call trampoline (EMIT-FAR-CALL-TRAMPOLINE / ScoreBonusFar)
 ;;;;   - Declarative CGB palettes & ASCII-grid 2bpp tilesets
+;;;;   - 4-channel GBC APU chiptune BGM & dash/score SFX (EMIT-AUDIO-DRIVER)
 
 (in-package #:generix.chroma)
 
@@ -88,6 +89,21 @@
           (go-state :patrol)))))
 
   (emit-entity-oam-sync 'slime :oam-slot-base 1 :tile 2 :palette 1)
+
+  ;; -------------------------------------------------------------------------
+  ;; 3B. 4-Channel GBC APU Driver, Dash SFX & Upbeat Dungeon Arena BGM
+  ;; -------------------------------------------------------------------------
+  (emit-audio-driver :bank :rom0 :wram-bank 0)
+
+  (def-sfx SfxArenaDash (:channel :ch1 :bank :rom0)
+    (:frames 4 :sweep #x16 :duty 2 :env #xF0 :note :e5)
+    (:frames 6 :sweep #x00 :duty 2 :env #xF2 :note :b5))
+
+  (def-song ArenaTheme (:ticks-per-row 6 :title "SLIME ARENA" :artist "CHROMA" :bank :auto)
+    (:ch1 :d5 :f5 :a5 :g5 :f5 :e5 :d5 :a4 :c5 :e5 :g5 :f5 :e5 :d5 :c5 :a4)
+    (:ch2 :a4 :d5 :f5 :d5 :a4 :c5 :e5 :c5 :g4 :c5 :e5 :c5 :a4 :c#5 :e5 :a4)
+    (:ch3 :d3 :d3 :d4 :d3 :c3 :c3 :c4 :c3 :g3 :g3 :g4 :g3 :a3 :a3 :a4 :a3)
+    (:ch4 :c4 :g6 :e5 :g6 :c4 :g6 :e5 :c6 :c4 :g6 :e5 :g6 :c4 :e5 :g6 :e5))
 
   ;; -------------------------------------------------------------------------
   ;; 4. Interrupt Vector ($0040) & Cartridge Entry ($0100)
@@ -218,6 +234,10 @@
     (call-sub SyncPlayerOam)
     (call-sub SLIME_SYNC_OAM)
 
+    ;; Initialize 4-channel GBC APU & start dungeon arena BGM (after WRAM0 clear!)
+    (call-sub ChromaAudioInit)
+    (emit-play-song 'ArenaTheme)
+
     ;; Enable LCD ($93: LCD on | BG tiles $8000 | OBJ on | BG on) & VBlank IRQ
     (lcd-on #x93)
     (xor-a :a)
@@ -243,7 +263,8 @@
       (gcall UpdatePlayer)
       (asm (emit-entity-tick-all 'slime))
       (gcall SyncPlayerOam)
-      (gcall SLIME_SYNC_OAM))
+      (gcall SLIME_SYNC_OAM)
+      (asm (emit-audio-tick)))
     (jp MainLoop))
 
   ;; -------------------------------------------------------------------------
@@ -303,10 +324,11 @@
              (set! (field player state) :move)
              (set! (field player state) :idle)))
 
-      ;; Pressing :a triggers cross-bank ROMX ScoreBonusFar dash + score bonus!
+      ;; Pressing :a triggers cross-bank ROMX ScoreBonusFar dash + score bonus + dash SFX!
       (gwhen (and (button-held? :a (field game joypad))
                   (zero? (field player dash-timer)))
-        (asm (emit-far-call 'ScoreBonusFar))))
+        (asm (emit-far-call 'ScoreBonusFar))
+        (asm (emit-play-sfx 'SfxArenaDash))))
     (ret))
 
   (defproc SyncPlayerOam (:bank :rom0)
