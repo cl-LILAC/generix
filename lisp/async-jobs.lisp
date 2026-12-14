@@ -63,11 +63,12 @@
   (sb-ext:octets-to-string (capture-bytes capture)
                            :external-format '(:utf-8 :replacement #\Replacement_Character)))
 
-(defun run-bounded-command (argv &key (timeout 30) (kill-after 1) input directory
+(defun run-bounded-command (argv &key (timeout 30) (kill-after 1) input directory binary-output
                                       (output-limit (* 32 1024 1024)) (error-limit 65536)
                                       (ignore-error-status t))
   "Run literal ARGV with optional UTF-8 stdin text. Return stdout, stderr, exit
-code and two truncation flags. Limits count bytes per pipe. GNU timeout sends
+code and two truncation flags. BINARY-OUTPUT returns stdout as octets, leaving
+stderr as text. Limits count bytes per pipe. GNU timeout sends
 TERM after TIMEOUT seconds and KILL after KILL-AFTER more seconds."
   (check-type argv (cons string))
   (check-type timeout (integer 1))
@@ -98,7 +99,7 @@ TERM after TIMEOUT seconds and KILL after KILL-AFTER more seconds."
                              (t 124))))
                  (unless (or (zerop code) ignore-error-status)
                    (error 'uiop:subprocess-error :command command :code code :process process))
-                 (values (captured-text out) (captured-text err) code
+                 (values (if binary-output (capture-bytes out) (captured-text out)) (captured-text err) code
                          (capture-truncated out) (capture-truncated err))))
           (when (sb-ext:process-alive-p process)
             (sb-ext:process-kill process 9 :process-group)

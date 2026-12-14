@@ -18,6 +18,9 @@
   (hold (make-array 20 :element-type '(unsigned-byte 8) :initial-element 0)
         :type (simple-array (unsigned-byte 8) (*)))
   (wave (zeros 128) :type floats)
+  (trail (zeros 128) :type floats) (afterglow (zeros 128) :type floats)
+  (needles (zeros 2) :type floats) (lamps (zeros 2) :type floats)
+  (bass 0f0 :type single-float) (beat 0f0 :type single-float)
   ;; L peak, R peak, L RMS, R RMS, bass, treble.
   (levels (zeros 6) :type floats))
 
@@ -80,6 +83,8 @@
 (defun analyze-frame (a stereo)
   "Update A in place from 512 interleaved single-float pairs. Return A."
   (declare (type analyzer a) (type floats stereo) (optimize (speed 3) (safety 1)))
+  (replace (analyzer-afterglow a) (analyzer-trail a))
+  (replace (analyzer-trail a) (analyzer-wave a))
   (let ((levels (analyzer-levels a)) (lp 0f0) (rp 0f0) (ls 0f0) (rs 0f0))
     (declare (single-float lp rp ls rs))
     (dotimes (i 512)
@@ -95,9 +100,22 @@
           (aref levels 3) (sqrt (/ rs 512f0))))
   (fft-butterflies a)
   (update-bands a)
+  (let* ((levels (analyzer-levels a)) (needles (analyzer-needles a)) (lamps (analyzer-lamps a))
+         (low (aref levels 4)) (delta (- low (analyzer-bass a))))
+    (incf (analyzer-bass a) (* 0.18f0 delta))
+    (setf (analyzer-beat a) (max (* 0.76f0 (analyzer-beat a))
+                                 (if (> delta 0.065f0) (min 1f0 (* 7f0 delta)) 0f0)))
+    (dotimes (i 2)
+      ;; 0 VU at half-scale RMS, +3 at full-scale sine. Faster attack than release.
+      (let ((step (- (min 1f0 (* 1.414214f0 (aref levels (+ i 2)))) (aref needles i))))
+        (incf (aref needles i) (* (if (plusp step) 0.38f0 0.15f0) step)))
+      (setf (aref lamps i) (if (>= (aref levels i) 0.98f0) 1f0 (* 0.78f0 (aref lamps i))))))
   a)
 
 (defun reset-analyzer (a)
+  (setf (analyzer-beat a) 0f0 (analyzer-bass a) 0f0)
+  (fill (analyzer-trail a) 0f0) (fill (analyzer-afterglow a) 0f0)
+  (fill (analyzer-needles a) 0f0) (fill (analyzer-lamps a) 0f0)
   (fill (analyzer-bands a) 0f0) (fill (analyzer-caps a) 0f0)
   (fill (analyzer-levels a) 0f0) (fill (analyzer-wave a) 0f0)
   (fill (analyzer-velocity a) 0f0) (fill (analyzer-hold a) 0))
@@ -118,16 +136,62 @@
       (let* ((phase (+ (* i 337) (* beat (+ 9 i))))
              (freq (+ (* 2 (+ (aref edges i) (aref edges (1+ i)))) (mod i 3) -2))
              (amp (* volume (+ 0.56f0 (* 0.43f0 (aref sine (logand 2047 (+ (* beat (+ 43 i)) (* i i 61))))))
-                     (/ 0.92f0 (+ 2.2f0 (* i 0.25f0))))))
+                     (/ 0.92f0 (+ 2.2f0 (* i 0.25f0)))))
+             ;; Slow stereo pan across the partials, independent of the beat.
+             (right (* amp (+ 0.76f0 (* 0.24f0 (aref sine (logand 2047 (+ (* beat 19) (* i 87)))))))))
         (declare (fixnum phase freq))
         (dotimes (n 512)
           (let ((p (+ phase (* n freq))))
             (incf (aref stereo (* 2 n)) (* amp (aref sine (logand p 2047))))
-            (incf (aref stereo (1+ (* 2 n))) (* amp (aref sine (logand (+ p 73) 2047))))))))))
+            (incf (aref stereo (1+ (* 2 n))) (* right (aref sine (logand (+ p 73) 2047))))))))))
 
 ;;; PipeWire monitor. The reader only holds the mutex for a bounded memory
 ;;; copy. No stream operation or process wait is performed inside the lock.
-(defvar *pw-target* nil "Optional PipeWire node name or serial. NIL monitors the default sink.")
+(defvar *pw-target* :auto "PipeWire node name or serial, :AUTO to discover a browser, NIL for the sink.")
+(defvar *pw-cache-lock* (sb-thread:make-mutex :name "LispAmp PipeWire discovery"))
+(defvar *pw-cache-until* 0)
+(defvar *pw-cached-target* nil)
+
+(defun browser-score (text)
+  (cond ((search "youtube music" text) 5)
+        ((search "nyxt" text) 4)
+        ((search "webkitwebprocess" text) 3)
+        ((some (lambda (name) (search name text)) '("firefox" "chromium" "chrome" "brave" "webkit")) 1)
+        (t 0)))
+
+(defun browser-node-target (dump)
+  ;; pw-cat targets object.serial or node.name, not the transient graph id.
+  (let ((best 0) (target nil))
+    (loop for obj across (json:parse-json dump)
+          for info = (json:json-field obj "info") for props = (json:json-field info "props")
+          when (and (equal "Stream/Output/Audio" (json:json-field props "media.class"))
+                    (equal "running" (json:json-field info "state"))
+                    (not (equal "Notification" (json:json-field props "media.role"))))
+            do (let* ((name (json:json-field props "node.name"))
+                      (serial (json:json-field props "object.serial"))
+                      (candidate (or serial name))
+                      (score (browser-score
+                              (string-downcase
+                               (format nil "~A ~A ~A ~A" name (json:json-field props "application.name")
+                                       (json:json-field props "application.process.binary")
+                                       (json:json-field props "media.name"))))))
+                 (when (and (> score best) (or (typep candidate '(integer 1))
+                                               (and (stringp candidate) (plusp (length candidate)))))
+                   (setf best score target (princ-to-string candidate)))))
+    target))
+
+(defun discover-browser-target (&optional (runner #'async:run-bounded-command))
+  ;; Worker only. Cache misses too, so toggling the scope cannot flood pw-dump.
+  (sb-thread:with-mutex (*pw-cache-lock*)
+    (when (>= (get-internal-real-time) *pw-cache-until*)
+      (setf *pw-cached-target*
+            (ignore-errors
+              (multiple-value-bind (out err code truncated)
+                  (funcall runner '("pw-dump") :timeout 1 :output-limit (* 8 1024 1024))
+                (declare (ignore err))
+                (when (and (eql code 0) (not truncated)) (browser-node-target out))))
+            *pw-cache-until* (+ (get-internal-real-time) (* 5 internal-time-units-per-second))))
+    *pw-cached-target*))
 
 (defun unpack-f32le (bytes samples)
   "Decode little-endian IEEE-754 PCM, silencing NaNs and infinities."
@@ -152,35 +216,45 @@
    (cancel :initform nil :accessor tap-cancel-p)
    (problem :initform nil :accessor tap-problem)))
 
-(defun tap-argv (tap)
-  (append '("--record" "--raw" "--format" "f32" "--rate" "48000" "--channels" "2"
-            "--properties" "{ stream.capture.sink=true stream.monitor=true }")
-          (when (tap-target tap) (list "--target" (princ-to-string (tap-target tap))))
+(defun tap-argv (tap &optional (target (unless (eq (tap-target tap) :auto) (tap-target tap))))
+  (append '("--record" "--raw" "--format" "f32" "--rate" "48000" "--channels" "2" "--properties")
+          (if target
+              (list "{ stream.monitor=true node.dont-fallback=true }" "--target" (princ-to-string target))
+              '("{ stream.capture.sink=true stream.monitor=true }"))
           '("-")))
+
+(defun monitor-stream (tap target)
+  (unless (sb-thread:with-mutex ((tap-lock tap)) (tap-cancel-p tap))
+    (let* ((bytes (make-array 4096 :element-type '(unsigned-byte 8)))
+           (frame (zeros +stereo-size+))
+           (process (sb-ext:run-program (tap-program tap) (tap-argv tap target) :search t :wait nil
+                                        :input nil :output :stream :error nil)))
+      (unwind-protect
+           (when (sb-thread:with-mutex ((tap-lock tap))
+                   (setf (tap-process tap) process)
+                   (not (tap-cancel-p tap)))
+             (let ((stream (sb-ext:process-output process)))
+               (when (and target (not (sb-sys:wait-until-fd-usable (sb-sys:fd-stream-fd stream) :input 1)))
+                 (return-from monitor-stream nil))
+               (loop while (= 4096 (read-sequence bytes stream)) do
+                 (unpack-f32le bytes frame)
+                 (sb-thread:with-mutex ((tap-lock tap))
+                   (when (tap-cancel-p tap) (return))
+                   (replace (tap-samples tap) frame)
+                   (setf (tap-ready-p tap) t)))))
+        (when (sb-ext:process-alive-p process) (sb-ext:process-kill process 9))
+        (sb-ext:process-wait process)
+        (sb-ext:process-close process)
+        (sb-thread:with-mutex ((tap-lock tap))
+          (setf (tap-process tap) nil (tap-ready-p tap) nil))))))
 
 (defun read-monitor (tap)
   (handler-case
-      (let* ((bytes (make-array 4096 :element-type '(unsigned-byte 8)))
-             (frame (zeros +stereo-size+))
-             (process (sb-ext:run-program (tap-program tap) (tap-argv tap) :search t :wait nil
-                                          :input nil :output :stream :error nil)))
-        (unwind-protect
-             (when (sb-thread:with-mutex ((tap-lock tap))
-                     (setf (tap-process tap) process)
-                     (not (tap-cancel-p tap)))
-               (let ((stream (sb-ext:process-output process)))
-                 (loop while (= 4096 (read-sequence bytes stream)) do
-                   (unpack-f32le bytes frame)
-                   (sb-thread:with-mutex ((tap-lock tap))
-                     (when (tap-cancel-p tap) (return))
-                     (replace (tap-samples tap) frame)
-                     (setf (tap-ready-p tap) t)))))
-          (when (sb-ext:process-alive-p process) (sb-ext:process-kill process 9))
-          (sb-ext:process-wait process)
-          (sb-ext:process-close process)
-          (sb-thread:with-mutex ((tap-lock tap))
-            (setf (tap-process tap) nil (tap-ready-p tap) nil)
-            (unless (tap-cancel-p tap) (setf (tap-problem tap) "PipeWire monitor ended")))))
+      (let* ((auto (eq :auto (tap-target tap)))
+             (target (if auto (discover-browser-target) (tap-target tap))))
+        (monitor-stream tap target)
+        (when (and auto target) (monitor-stream tap nil))
+        (unless (tap-cancel-p tap) (setf (tap-problem tap) "PipeWire monitor ended")))
     (error () (setf (tap-problem tap) "PipeWire monitor unavailable"))))
 
 (defmethod tap-start ((tap pw-tap))

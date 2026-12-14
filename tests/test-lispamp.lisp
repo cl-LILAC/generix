@@ -48,6 +48,16 @@
     (run-check "Mock harmonics excite all twenty bounded bands"
       (and (= 20 (length caps)) (every (lambda (f) (< 0 f 1.001)) (amp:analyzer-bands a))
            (every (lambda (f) (<= -1 f 1)) (amp:analyzer-wave a))))
+    (let ((pulse (amp::analyzer-beat a)) (previous (copy-seq (amp:analyzer-wave a))))
+      (fill pcm 0f0)
+      (amp:analyze-frame a pcm)
+      (run-check "Low-band transients pulse and decay while the previous trace persists"
+        (and (> pulse (amp::analyzer-beat a) 0) (equalp previous (amp::analyzer-trail a))))
+      (amp:analyze-frame a pcm)
+      (run-check "Two-frame phosphor afterglow fades to silence"
+        (and (equalp previous (amp::analyzer-afterglow a))
+             (every #'zerop (amp::analyzer-trail a))
+             (progn (amp:analyze-frame a pcm) (every #'zerop (amp::analyzer-afterglow a))))))
     (let ((bytes (make-array 16 :element-type '(unsigned-byte 8)
                               :initial-contents '(0 0 128 63 0 0 0 191 0 0 128 127 0 0 192 127))))
       (run-check "f32le decodes signed PCM and silences nonfinite values"
@@ -146,6 +156,105 @@
     (run-check "Disconnect reaps the blocked monitor thread and child"
       (and (not (amp::tap-thread tap)) (not (amp::tap-process tap)) (not (amp::tap-problem tap))))))
 
+(defun artwork-tests (directory)
+  (let* ((amp:*art-cache-dir* directory) (amp::*covers* nil)
+         (file (merge-pathnames "local art.png" directory))
+         (local (format nil "file://~Alocal%20art.png" (namestring directory)))
+         (url "https://art.example.invalid/front.webp")
+         (calls 0)
+         (amp::*art-runner*
+           (lambda (argv &key timeout output-limit)
+             (declare (ignore output-limit))
+             (incf calls)
+             (assert (and (equal "curl" (first argv)) (equal url (car (last argv)))
+                          (equal "=https" (second (member "--proto-redir" argv :test #'equal)))
+                          (equal "2097152" (second (member "--max-filesize" argv :test #'equal)))
+                          (equal "5" (second (member "--max-time" argv :test #'equal))) (<= timeout 6)))
+             (uiop:copy-file file (second (member "--output" argv :test #'equal)))
+             (values "" "" 0 nil))))
+    (generix.image:write-rgba-png file
+      (make-array 16 :element-type '(unsigned-byte 8)
+                     :initial-contents '(255 255 255 255 255 0 0 0 22 180 240 255 12 12 12 255)) 2 2)
+    (let ((first (amp::load-cover local)))
+      (run-check "Percent-encoded file URI uses the native decoder and the decoded LRU"
+        (and (typep (amp::cover-image first) 'generix.image:generix-image)
+             (eq first (amp::load-cover local)) (zerop calls)))
+      (run-check "Dominant color ignores white, grey and transparent saturated pixels"
+        (= #x16b4f0ff (amp::cover-accent first))))
+    (run-check "No nonlocal file or unsupported scheme reaches the runner"
+      (and (notany #'amp::load-cover '("file://server/home/foo" "file:///bad%00file" "ftp://host/"
+                                      "http://host/x" "data:image/png,..." "https:///x" "https://a@b/x"))
+           (zerop calls)))
+    (run-check "Bounded HTTPS download publishes a valid .img atomically"
+      (and (amp::load-cover url) (probe-file (amp::art-path url)) (= 1 calls)))
+    (setf amp::*covers* nil)
+    (run-check "A cold memory cache decodes from disk without another transfer"
+      (and (= #x16b4f0ff (amp::cover-accent (amp::load-cover url))) (= 1 calls)))
+    (let ((image (amp::cover-image (amp::load-cover url))))
+      (dotimes (i 16) (amp::cache-cover i (amp::make-cover :key i :image image)))
+      (run-check "The LRU evicts its oldest decoded image"
+        (and (= 16 (length amp::*covers*)) (not (amp::cache-cover url)))))
+    (when (some #'find-executable-in-path '("magick" "convert" "ffmpeg"))
+      (let ((webp (merge-pathnames "one.img" directory)))
+        ;; One lossless WebP pixel, including RIFF and VP8L headers.
+        (with-open-file (out webp :direction :output :element-type '(unsigned-byte 8))
+          (write-sequence #(82 73 70 70 26 0 0 0 87 69 66 80 86 80 56 76 13 0 0 0
+                            47 0 0 0 16 7 16 17 17 136 136 254 7 0) out))
+        (run-check "An extensionless WebP cover decodes through the external helper"
+          (= 1 (generix.image:image-width (amp::decode-art webp))))))))
+
+(defun cockpit-tests ()
+  (let* ((response "{\"paused\":false,\"liked\":\"true\",\"artwork\":[
+                     {\"src\":\"small\",\"sizes\":\"96x96\"},
+                     {\"src\":\"full\",\"sizes\":\"128x128 512x512\"},
+                     {\"src\":\"mid\",\"sizes\":\"320x320\"}],
+                     \"queue\":[{\"index\":5,\"title\":\"Sunrise\",\"artist\":\"Ko\"}]}")
+         (form nil)
+         (b (make-instance 'amp:nyxt-ytm-backend :transport
+              (lambda (endpoint op source)
+                (declare (ignore endpoint op))
+                (setf form source)
+                (if (search "stringify" source) (prin1-to-string (list "media" response)) "(\"ok\")")))))
+    (run-check "Highest resolution wins even when artwork is unsorted"
+      (and (equal "full" (amp:track-art-url (amp:deck-poll-state b)))
+           (search "artwork" form) (search "aria-pressed" form) (search "get-client-rects" form)))
+    (run-check "Missing sizes fall back to the last artwork entry"
+      (equal "last" (amp:track-art-url (amp:parse-nyxt-media-json
+                "{\"paused\":true,\"artwork\":[{\"src\":\"first\"},{\"src\":\"last\"}]}"))))
+    (run-check "Like reports DOM state and clicks the player control"
+      (and (amp:deck-liked-p b) (amp:deck-toggle-like b)
+           (search "like-button" form) (search "(click)" form)))
+    (run-check "Jump uses the rendered DOM index and checks the queued title"
+      (let ((track (first (amp:deck-queue b))))
+        (and (equal "Ko" (amp:track-artist track)) (amp:deck-jump b track)
+             (search "Sunrise" form) (search " 5)" form)
+             (not (amp:deck-jump b (amp:make-audio-track :title "missing")))))))
+  (let* ((location "https://music.youtube.com/watch?v=test&list=LM")
+         (search (amp:ytm-search-url "  Café + 100% & #1 ")))
+    (run-check "Quick Search escapes UTF-8 and reserved characters and reuses the pinned buffer"
+      (and (equal search "https://music.youtube.com/search?q=Caf%C3%A9%20%2B%20100%25%20%26%20%231")
+           (equal location (amp:ytm-search-url location))
+           (search "ffi-buffer-load" (amp::ytm-source-form :open search))
+           (not (amp:ytm-search-url "   ")))))
+  (let ((dump "[{\"id\":1,\"info\":{\"state\":\"running\",\"props\":{\"media.class\":\"Audio/Sink\",
+                \"node.name\":\"Nyxt\"}}},{\"info\":{\"state\":\"running\",\"props\":{\"node.name\":\"Firefox\",
+                \"media.class\":\"Stream/Output/Audio\"}}},{\"info\":{\"state\":\"running\",\"props\":{
+                \"media.class\":\"Stream/Output/Audio\",\"application.process.binary\":\"WebKitWebProcess\",
+                \"object.serial\":799}}}]")
+        (calls 0) (amp::*pw-cache-until* 0) (amp::*pw-cached-target* nil))
+    (flet ((runner (argv &key timeout output-limit)
+             (incf calls)
+             (assert (and (equal argv '("pw-dump")) (<= timeout 1) (plusp output-limit)))
+             (values dump "" 0 nil)))
+      (run-check "Cached PipeWire discovery prefers a running WebKit stream and ignores sinks"
+        (and (equal "799" (amp::discover-browser-target #'runner))
+             (equal "799" (amp::discover-browser-target #'runner)) (= 1 calls))))
+    (setf amp::*pw-cache-until* 0)
+    (run-check "Missing PipeWire graph falls back to the sink monitor"
+      (and (not (amp::discover-browser-target (lambda (&rest args) (declare (ignore args)) (error "missing"))))
+           (find "{ stream.capture.sink=true stream.monitor=true }"
+                 (amp::tap-argv (make-instance 'amp:pw-tap :target nil)) :test #'equal)))))
+
 (defun note-tests (directory)
   (let* ((cal:*daily-notes-directory* directory)
          (amp:*daily-notes-directory* nil)
@@ -164,6 +273,8 @@
 (with-checks ("LispAmp signal and transports")
   (analyzer-tests)
   (transport-tests)
+  (cockpit-tests)
+  (with-temp-dir (directory "lispamp-art-" :in "build/") (artwork-tests directory))
   (with-temp-dir (dir "lispamp-monitor-" :in "build/") (monitor-test dir))
   (with-temp-dir (dir "lispamp-note-" :in "build/") (note-tests dir)))
 
@@ -254,6 +365,13 @@
 
 (defun desktop-tests (s directory)
   (let* ((amp:*daily-notes-directory* directory) (cal:*daily-notes-directory* directory)
+         (navigation nil)
+         (generix.nyxt-bridge:*nyxt-transport*
+           (lambda (endpoint op source)
+             (declare (ignore endpoint op))
+             ;; Record the request without posting a real browser-focus event.
+             (when (search "ffi-buffer-load" source) (setf navigation source))
+             "(\"missing\")"))
          (backend (make-instance 'amp:mock-audio-deck-backend :clock (constantly 0)))
          (win (amp:open-lispamp :backend backend)) (app (native-window-app win))
          (eng (session-engine s)) (root (ui-app-root app)))
@@ -278,6 +396,11 @@
                (equal "Glass Meridian" (getf snap :artist))
                (getf snap :playing-p) (typep (getf snap :track) 'amp:audio-track)
                (= 6 (length (getf snap :levels))) (some #'plusp (getf snap :levels)))))
+      (loop repeat 100 until (amp:album-art app) do (pump s 1))
+      (run-check "The mock deck uses a decoded image and sampled accent in the real bay"
+        (and (typep (amp:album-art app) 'generix.image:generix-image)
+             (eq (ui-object (node :art)) (amp:album-art app))
+             (= (amp:dominant-accent (amp:album-art app)) (amp::deck-tint app))))
       (click :clock)
       (run-check "Clock switches to remaining time" (equal "-01:13" (ui-label-text (node :clock))))
       (click :clock)
@@ -318,6 +441,12 @@
                (equal '(:audio-track :audio-bookmark :audio-source)
                       (loop for n in (list chip pin (node backend))
                             collect (agent:packet-kind (agent:serialize-for-agent (ui-object n))))))))
+      (let* ((queue (ui-children (node :queue))) (row (second queue))
+             (next (amp:track-title (ui-object row))))
+        (click row)
+        (run-check "Up Next opens a typed queue item and advances playback"
+          (and (eq 'amp:audio-track (ui-ptype row)) (equal next (amp:track-title (amp:deck-track backend)))))
+        (click (second (ui-children (node :queue)))))
       (let ((url "https://music.youtube.com/search?q=jazz"))
         (click :url)
         (setf (ui-value (node :url)) url)
@@ -331,6 +460,21 @@
       (dotimes (i 18) (amp::animate-deck app (get-internal-real-time)))
       (pump s)
       (capture s "build/lispamp-deck.png")
+      (key #\c)
+      (run-check "C selects phosphor" (eq :phosphor (amp:visualizer-palette app)))
+      (click :col)
+      (run-check "Col selects crimson" (eq :crimson (amp:visualizer-palette app)))
+      (key #\c) (click :like) (key #\v) (key #\v)
+      (dotimes (i 12) (amp::animate-deck app (get-internal-real-time)))
+      (pump s)
+      (run-check "Album tint, analog needles and Like latch are live"
+        (and (eq :vu (amp:visualizer-mode app)) (eq :album (amp:visualizer-palette app))
+             (every #'plusp (amp::analyzer-needles (amp::analyzer-of app)))
+             (amp:deck-liked-p backend) (ui-value (node :like))))
+      (capture s "build/lispamp-vu-art.png")
+      (click :like) (key #\c)
+      (run-check "Like toggles off and palette cycles back to classic"
+        (and (not (amp:deck-liked-p backend)) (eq :winamp (amp:visualizer-palette app))))
       (dotimes (i 55) (amp::animate-deck app (get-internal-real-time)))
       (run-check "Long titles scroll after a short hold" (plusp (amp::ticker-offset (node :ticker))))
       (key #\s)
@@ -359,6 +503,19 @@
         (run-check "History opens the exact track in Object Inspector"
           (eq (ui-object chip)
               (generix.apps:inspector-app-target (native-window-app (session-inspector-win s))))))
+      (click :art)
+      (run-check "The album bay opens the full-size image in Image Viewer"
+        (let ((viewer (native-window-app (first (session-native-windows s)))))
+          (and (typep viewer 'generix.image-studio:image-viewer-app)
+               (eq (amp:album-art app) (viewport-image (generix.image-studio::viewer-viewport viewer))))))
+      (click :url)
+      (setf (ui-value (node :url)) "chip tunes + jazz")
+      (click :search)
+      (loop repeat 100 while (amp::busy-p app) do (pump s 1))
+      (run-check "Search YTM switches to Nyxt and dispatches the encoded query to the pinned player"
+        (and (typep (amp:lispamp-backend app) 'amp:nyxt-ytm-backend)
+             (search "set-current-buffer" navigation)
+             (search "https://music.youtube.com/search?q=chip%20tunes%20%2B%20jazz" navigation)))
       (amp:toggle-lispamp) (pump s)
       (run-check "Closing the deck removes its public snapshot" (null (amp:lispamp-now-playing-snapshot))))))
 
