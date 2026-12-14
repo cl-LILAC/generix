@@ -5,7 +5,15 @@
             open-workbench-lisp-shell open-workbench-terminal open-workbench-logs
             toggle-super-workbench pop-out-super-workbench dock-super-workbench sync-super-workbench-activity
             workbench-mode select-mode drawer-open-p toggle-drawer
-            rail-open-p toggle-rail
+            rail-open-p toggle-rail rail-mode toggle-slim-rail cycle-rail-mode
+            notes-sidebar-open-p toggle-notes-sidebar zen-mode-p toggle-zen-mode
+            set-mode-led mode-led-rgba
+            list-workbench-pins pin-workbench-item unpin-workbench-item
+            pin-current-context activate-workbench-pin workbench-pin-p
+            *workbench-pins-path* *workbench-state-path*
+            quick-jump-open-p toggle-quick-jump
+            save-workbench-state restore-workbench-state
+            send-to-lisp-shell open-file-at-line
             define-workbench-mode remove-workbench-mode find-workbench-mode list-workbench-modes
             define-workbench-drawer remove-workbench-drawer find-workbench-drawer list-workbench-drawers
             extension-id extension-label extension-description extension-order refresh-workbench-extensions
@@ -39,6 +47,34 @@
   (:method ((app t)) nil))
 (defgeneric close-logs-worker (app)
   (:method ((app t)) nil))
+
+;;; Notes sidebar, Pinned rail dock, Quick-Jump, Session persistence & Editor<->glish hooks.
+(defgeneric notes-sidebar-open-p (app)
+  (:method ((app t)) t))
+(defgeneric (setf notes-sidebar-open-p) (open app)
+  (:method (open (app t)) open))
+(defgeneric toggle-notes-sidebar (app)
+  (:method ((app t)) nil))
+(defgeneric refresh-notes-footer (app)
+  (:method ((app t)) nil))
+(defgeneric rail-pin-nodes (app)
+  (:method ((app t)) nil))
+(defgeneric pin-current-context (app)
+  (:method ((app t)) nil))
+(defgeneric refresh-pin-buttons (app)
+  (:method ((app t)) nil))
+(defgeneric build-quick-jump-bar (app)
+  (:method ((app t)) nil))
+(defgeneric quick-jump-open-p (app)
+  (:method ((app t)) nil))
+(defgeneric toggle-quick-jump (app)
+  (:method ((app t)) nil))
+(defgeneric save-workbench-state (app)
+  (:method ((app t)) nil))
+(defgeneric restore-workbench-state (app)
+  (:method ((app t)) nil))
+(defgeneric send-to-lisp-shell (app &optional text)
+  (:method ((app t) &optional text) (declare (ignore text)) nil))
 
 (defclass workbench-app (ui-window-app)
   ((widgets :initform (make-hash-table) :reader widgets)
@@ -287,6 +323,93 @@ defined with, or else the bundled icon that shares its name, or NIL."
     (handler-case (funcall function app)
       (error (c) (extension-problem spec app c) nil))))
 
+;;; Private 32x32 pixel-art icons bundled for Super-Workbench modes & pins
+;;; (kept separate from generix.icons::*icons* so the core 10-icon registry stays exact).
+(defvar *workbench-icon-files*
+  '((:repl       . "assets/icons/workbench/repl.png")
+    (:lisp-shell . "assets/icons/workbench/lisp-shell.png")
+    (:terminal   . "assets/icons/workbench/terminal.png")
+    (:docs       . "assets/icons/workbench/docs.png")
+    (:logs       . "assets/icons/workbench/logs.png")
+    (:pin        . "assets/icons/workbench/pin.png")))
+(defvar *workbench-icons* (make-hash-table :test #'eq :synchronized t))
+
+(defun find-workbench-icon (id)
+  (when id
+    (let ((entry (gethash id *workbench-icons* :missing)))
+      (if (not (eq entry :missing))
+          entry
+          (let* ((rel (cdr (assoc id *workbench-icon-files*)))
+                 (path (and rel (ignore-errors (asdf:system-relative-pathname :generix rel))))
+                 (found (and path (ignore-errors (probe-file path))))
+                 (icon (when found
+                         (ignore-errors
+                           (generix.icons::%make-icon id found)))))
+            (when icon (ignore-errors (generix.icons::realize-icon icon)))
+            (setf (gethash id *workbench-icons*) icon))))))
+
+(defun draw-workbench-icon (canvas id x y &key (size 16) (alpha 255))
+  "Draw ID via generix.jewel if bundled globally, else via Super-Workbench's own icon cache."
+  (cond ((null id) nil)
+        ((and (generix.jewel:jewel-icon-known-p id) (generix.jewel:jewel-icons-available-p))
+         (generix.jewel:jewel-icon canvas id x y :size size :alpha alpha))
+        (t
+         (let ((icon (find-workbench-icon id)))
+           (when icon
+             (generix.icons:canvas-draw-icon canvas icon x y :size size :alpha alpha)
+             t)))))
+
+(defun workbench-icon-known-p (id)
+  (or (generix.jewel:jewel-icon-known-p id)
+      (not (null (assoc id *workbench-icon-files*)))))
+
+;;; Per-mode accent colors for the 2px machined header hairline and rail LEDs.
+(defparameter *mode-accent-colors*
+  '((:code       . #xD94E5EFF)
+    (:repl       . #xE0AF68FF)
+    (:lisp-shell . #x52D17AFF)
+    (:terminal   . #x7DCFFFFF)
+    (:notes      . #xE5B567FF)
+    (:docs       . #x7AA2F7FF)
+    (:logs       . #xF59E0BFF)))
+
+(defun mode-accent-rgba (mode theme)
+  (or (cdr (assoc mode *mode-accent-colors*))
+      (bevel-ramp-hi (theme-active-ramp theme))))
+
+;;; Per-Workbench auxiliary UI state (weak-keyed so live reloads keep slot layout stable).
+(defvar *rail-modes* (make-hash-table :test #'eq :weakness :key)
+  "Map WORKBENCH-APP -> :full | :slim | :hidden.")
+(defvar *rail-last-visible* (make-hash-table :test #'eq :weakness :key)
+  "Map WORKBENCH-APP -> :full | :slim (restored when unhiding rail).")
+(defvar *mode-leds* (make-hash-table :test #'eq :weakness :key)
+  "Map WORKBENCH-APP -> hash-table of mode-id -> rgba (or NIL).")
+(defvar *zen-snapshots* (make-hash-table :test #'eq :weakness :key)
+  "Map WORKBENCH-APP -> plist (:rail-mode ... :drawer ... :notes-sidebar ...) while in Zen mode.")
+
+(defun mode-led-rgba (app mode)
+  "Return the active LED RGBA color for MODE in APP, or NIL."
+  (let ((tbl (gethash app *mode-leds*)))
+    (and tbl (gethash mode tbl))))
+
+(defun set-mode-led (app mode rgba)
+  "Set or clear (RGBA=NIL) the 5x5 hardware activity LED on MODE's rail button."
+  (let ((tbl (or (gethash app *mode-leds*)
+                 (setf (gethash app *mode-leds*) (make-hash-table :test #'eq)))))
+    (let ((old (gethash mode tbl)))
+      (unless (eql old rgba)
+        (if rgba (setf (gethash mode tbl) rgba) (remhash mode tbl))
+        (let ((rail (widget app :rail)))
+          (when rail (ui-invalidate rail))))))
+  rgba)
+
+(defun rail-mode (app)
+  "Return APP's current mode rail presentation: :FULL, :SLIM (icon-only), or :HIDDEN."
+  (or (gethash app *rail-modes*) :full))
+
+(defun rail-slim-p (app)
+  (eq :slim (rail-mode app)))
+
 (defclass mode-deck (deck) ((app :initarg :app :reader deck-app)))
 (defun workbench-mode (app)
   "Return the stable keyword of the selected workspace in APP."
@@ -296,54 +419,92 @@ defined with, or else the bundled icon that shares its name, or NIL."
         (nth index '(:code :repl :notes :docs)))))
 (defun select-mode (app mode)
   "Select MODE in APP, invoking the workspace transition hooks."
-  (setf (ui-selected-index (widget app :center))
-        (or (position mode (published-modes app) :key #'extension-id)
-            (error "Unknown Workbench mode ~S" mode)))
-  mode)
+  (let ((prev (ignore-errors (workbench-mode app))))
+    (setf (ui-selected-index (widget app :center))
+          (or (position mode (published-modes app) :key #'extension-id)
+              (error "Unknown Workbench mode ~S" mode)))
+    ;; Entering a mode acknowledges its background activity LED.
+    (set-mode-led app mode nil)
+    (refresh-pin-buttons app)
+    (unless (eq prev mode)
+      (generix.jewel:jewel-sound :click))
+    mode))
 
-;;; One mode of the rail: its icon and its label. The current mode is a lit
-;;; machined tab under an accent line; the others are plain keys.
-(defclass rail-button (state-button) ())
+;;; One mode of the rail: its icon, label, and optional hardware activity LED.
+(defclass rail-button (state-button)
+  ((app :initarg :app :initform nil :reader rail-button-app)
+   (mode-id :initarg :mode-id :initform nil :reader rail-button-mode-id)))
 (defconstant +rail-icon-size+ 16)
 (defun rail-button-icon (node) (generix.ui:ui-button-icon node))
 (defmethod ui-measure ((node rail-button) w h)
   (declare (ignore w h))
-  (values (+ 16
-             (if (and (rail-button-icon node) (generix.jewel:jewel-icons-available-p))
-                 (+ +rail-icon-size+ 4)
-                 0)
-             (measure-text (ui-label-text node) :font :ui))
-          24))
+  (let ((slim (and (rail-button-app node) (rail-slim-p (rail-button-app node)))))
+    (if slim
+        (values 28 28)
+        (values (+ 16
+                   (if (and (rail-button-icon node) (workbench-icon-known-p (rail-button-icon node)))
+                       (+ +rail-icon-size+ 4)
+                       0)
+                   (measure-text (ui-label-text node) :font :ui))
+                24))))
 (defmethod ui-render ((node rail-button) canvas theme root)
   (let* ((x (ui-draw-x node root)) (y (ui-draw-y node root)) (w (ui-w node)) (h (ui-h node))
+         (app (rail-button-app node))
+         (slim (and app (rail-slim-p app)))
          (current (funcall (button-active-test node)))
          (pressed (generix.ui::pressed-p node))
          (ramp (if (or current (eq node (ui-hovered-node root)))
                    (theme-active-ramp theme)
-                   (theme-chrome-ramp theme))))
+                   (theme-chrome-ramp theme)))
+         (accent (if (and current (rail-button-mode-id node))
+                     (mode-accent-rgba (rail-button-mode-id node) theme)
+                     (theme-warn-fg theme))))
     (if current
         (generix.jewel:jewel-bevel canvas x y w h (bevel-ramp-base ramp) (bevel-ramp-hi ramp)
                                    (bevel-ramp-lo ramp) :bevel 2 :sunken-p pressed
-                                   :accent-top-rgba (theme-warn-fg theme))
+                                   :accent-top-rgba accent)
         (canvas-fill-bevel-rect canvas x y w h (bevel-ramp-base ramp) (bevel-ramp-hi ramp)
                                 (bevel-ramp-lo ramp) :sunken-p pressed))
-    (let ((room (if (generix.jewel:jewel-icon canvas (rail-button-icon node) (+ x 6)
-                                              (+ y (floor (- h +rail-icon-size+) 2))
-                                              :size +rail-icon-size+)
-                    (+ +rail-icon-size+ 4)
-                    0)))
-      (canvas-draw-text canvas (ui-label-text node) (+ x 6 room) (+ y (max 1 (floor (- h 15) 2)))
-                        (if (ui-enabled-p node) (bevel-ramp-fg ramp) (bevel-ramp-lo ramp))
-                        :font :ui))))
+    (if slim
+        (unless (draw-workbench-icon canvas (rail-button-icon node)
+                                     (+ x (max 2 (floor (- w +rail-icon-size+) 2)))
+                                     (+ y (max 2 (floor (- h +rail-icon-size+) 2)))
+                                     :size +rail-icon-size+)
+          (let ((lbl (ui-label-text node)))
+            (when (plusp (length lbl))
+              (canvas-draw-text canvas (subseq lbl 0 1) (+ x (max 4 (floor (- w 8) 2)))
+                                (+ y (max 1 (floor (- h 15) 2)))
+                                (bevel-ramp-fg ramp) :font :ui-bold))))
+        (let ((room (if (draw-workbench-icon canvas (rail-button-icon node) (+ x 6)
+                                             (+ y (floor (- h +rail-icon-size+) 2))
+                                             :size +rail-icon-size+)
+                        (+ +rail-icon-size+ 4)
+                        0)))
+          (canvas-draw-text canvas (ui-label-text node) (+ x 6 room) (+ y (max 1 (floor (- h 15) 2)))
+                            (if (ui-enabled-p node) (bevel-ramp-fg ramp) (bevel-ramp-lo ramp))
+                            :font :ui)))
+    ;; Hardware 5x5 activity LED in upper-right corner when signaled.
+    (let ((led (and app (rail-button-mode-id node) (mode-led-rgba app (rail-button-mode-id node)))))
+      (when (and led (> w 14) (> h 10))
+        (let ((lx (+ x w -8)) (ly (+ y 4)))
+          (canvas-fill-rect canvas (1- lx) (1- ly) 7 7 #x181C24FF)
+          (canvas-fill-rect canvas lx ly 5 5 led))))))
 
 ;;; The header across the top of the studio: one machined bar that holds the
-;;; current mode's actions, the status badge and the window controls.
-(defclass workbench-header (ui-hstack) ())
+;;; current mode's actions, the status badge and the window controls, finished
+;;; with a crisp 2px per-mode accent hairline along its lower bevel.
+(defclass workbench-header (ui-hstack)
+  ((app :initarg :app :initform nil :accessor header-app)))
 (defmethod ui-render ((node workbench-header) canvas theme root)
-  (let ((ramp (theme-chrome-ramp theme)))
-    (generix.jewel:jewel-bevel canvas (ui-draw-x node root) (ui-draw-y node root) (ui-w node) (ui-h node)
+  (let* ((ramp (theme-chrome-ramp theme))
+         (x (ui-draw-x node root)) (y (ui-draw-y node root))
+         (w (ui-w node)) (h (ui-h node)))
+    (generix.jewel:jewel-bevel canvas x y w h
                                (bevel-ramp-base ramp) (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
-                               :bevel 1))
+                               :bevel 1)
+    (let ((app (header-app node)))
+      (when (and app (> h 4))
+        (canvas-fill-rect canvas x (+ y h -2) w 2 (mode-accent-rgba (workbench-mode app) theme)))))
   (call-next-method))
 
 (defclass mode-rail (ui-vstack) () (:default-initargs :min-w 112 :gap 4 :padding 6))
@@ -352,6 +513,16 @@ defined with, or else the bundled icon that shares its name, or NIL."
     (canvas-fill-bevel-rect canvas (ui-draw-x node root) (ui-draw-y node root) (ui-w node) (ui-h node)
                             (bevel-ramp-base ramp) (bevel-ramp-hi ramp) (bevel-ramp-lo ramp) :sunken-p t))
   (call-next-method))
+
+;;; Rail toggle button: left-click toggles Hide/Show; right-click cycles Full -> Slim -> Hidden.
+(defclass rail-toggle-button (state-button)
+  ((app :initarg :app :reader rail-toggle-app)))
+(defmethod ui-pointer-action ((node rail-toggle-button) (button (eql 273)))
+  (values :cycle "Cycle Full / Slim (icons) / Hidden rail"))
+(defmethod ui-handle-pointer ((node rail-toggle-button) phase x y button mods)
+  (if (and (eq phase :press) (= button 273))
+      (progn (cycle-rail-mode (rail-toggle-app node)) t)
+      (call-next-method)))
 
 ;;; The drawer keeps its share of the window when the window is resized, and
 ;;; a collapsed drawer gives all of its width to the workspace.
@@ -375,21 +546,69 @@ defined with, or else the bundled icon that shares its name, or NIL."
 (defun drawer-open-p (app)
   "Return true if the context drawer occupies part of the workspace."
   (not (generix.ui::split-collapsed-p (widget app :inner))))
-(defun rail-open-p (app)
-  "Return true if the mode rail (Editor/REPL/Notes/etc bar) is visible."
-  (let ((rail (widget app :rail)))
-    (and rail (ui-visible-p rail) t)))
-(defun (setf rail-open-p) (open app)
-  (let ((rail (widget app :rail)) (root (ui-app-root app)))
-    (when (and rail (not (eq (not (null open)) (not (null (ui-visible-p rail))))))
-      (setf (ui-visible-p rail) (not (null open)))
+(defun (setf rail-mode) (mode app)
+  (check-type mode (member :full :slim :hidden))
+  (let ((rail (widget app :rail)) (root (ui-app-root app))
+        (old (rail-mode app)))
+    (setf (gethash app *rail-modes*) mode)
+    (unless (eq mode :hidden)
+      (setf (gethash app *rail-last-visible*) mode))
+    (when rail
+      (setf (ui-min-w rail) (if (eq mode :slim) 40 112)
+            (ui-visible-p rail) (not (eq mode :hidden)))
       (generix.ui::repair-root root)
       (unless (ui-focused-node root) (focus-workspace app))
       (ui-invalidate root :layout t))
-    (not (null open))))
+    (unless (eq old mode)
+      (generix.jewel:jewel-sound :click))
+    mode))
+
+(defun rail-open-p (app)
+  "Return true if the mode rail (Editor/REPL/Notes/etc bar) is visible (:FULL or :SLIM)."
+  (let ((rail (widget app :rail)))
+    (and rail (ui-visible-p rail) (not (eq :hidden (rail-mode app))) t)))
+(defun (setf rail-open-p) (open app)
+  (setf (rail-mode app) (if open (or (gethash app *rail-last-visible*) :full) :hidden))
+  (not (null open)))
 (defun toggle-rail (app)
   "Show or hide the mode rail (Editor/REPL/Notes/etc bar)."
   (setf (rail-open-p app) (not (rail-open-p app))))
+(defun toggle-slim-rail (app)
+  "Toggle between full (112px) and icon-only slim (40px) mode rail."
+  (setf (rail-mode app) (if (eq :slim (rail-mode app)) :full :slim)))
+(defun cycle-rail-mode (app)
+  "Cycle mode rail between :FULL -> :SLIM -> :HIDDEN -> :FULL."
+  (setf (rail-mode app)
+        (ecase (rail-mode app)
+          (:full :slim)
+          (:slim :hidden)
+          (:hidden :full))))
+
+(defun zen-mode-p (app)
+  "Return true while Super-Workbench is in distraction-free Zen mode."
+  (not (null (gethash app *zen-snapshots*))))
+(defun toggle-zen-mode (app)
+  "Toggle Zen mode: collapse Rail, Context Drawer, and Notes sidebar together, or restore them."
+  (let ((snap (gethash app *zen-snapshots*)))
+    (if snap
+        (progn
+          (remhash app *zen-snapshots*)
+          (setf (rail-mode app) (getf snap :rail-mode :full)
+                (drawer-open-p app) (getf snap :drawer t)
+                (notes-sidebar-open-p app) (getf snap :notes-sidebar t))
+          (status app "Zen mode off"))
+        (progn
+          (setf (gethash app *zen-snapshots*)
+                (list :rail-mode (rail-mode app)
+                      :drawer (drawer-open-p app)
+                      :notes-sidebar (notes-sidebar-open-p app)))
+          (setf (rail-mode app) :hidden
+                (drawer-open-p app) nil
+                (notes-sidebar-open-p app) nil)
+          (status app "Zen mode · F11 or Ctrl+Shift+Z to restore")))
+    (generix.jewel:jewel-sound :click)
+    (focus-workspace app)
+    (zen-mode-p app)))
 (defun focus-workspace (app)
   (ui-focus (ui-app-root app)
             (case (workbench-mode app)
@@ -413,7 +632,8 @@ defined with, or else the bundled icon that shares its name, or NIL."
     open))
 (defun toggle-drawer (app)
   "Show or hide the context drawer."
-  (setf (drawer-open-p app) (not (drawer-open-p app))))
+  (prog1 (setf (drawer-open-p app) (not (drawer-open-p app)))
+    (generix.jewel:jewel-sound :click)))
 (defmethod ui-handle-pointer :around ((node drawer-split) phase x y button mods)
   (if (and (generix.ui::split-collapsed-p node) (eq phase :press) (= button 272)
            (>= (- x (ui-x node)) (generix.ui::split-geometry node)))
@@ -512,6 +732,7 @@ defined with, or else the bundled icon that shares its name, or NIL."
 
 (defconstant +row-height+ 21)
 (defconstant +gutter+ 43)
+(defconstant +prose-max-width+ 760)
 (defun code-font (view) (ed:editor-font-spec view))
 (defun code-gutter-font (view) (ed:editor-gutter-font-spec view))
 (defun code-row-height (view)
@@ -521,14 +742,25 @@ defined with, or else the bundled icon that shares its name, or NIL."
 (defun code-gutter (view)
   (let ((px (ed:editor-effective-font-size view)))
     (if (= px 13) +gutter+ (max 36 (+ 19 (* 3 (max 6 (measure-text "0" :font (code-gutter-font view)))))))))
+(defun code-prose-margin (view)
+  "Horizontal centering inset when writing Notes full-width (Notes sidebar hidden on wide screens)."
+  (let ((app (and (slot-boundp view 'app) (code-app view))))
+    (if (and app (not (eq view (workbench-code app)))
+             (not (notes-sidebar-open-p app))
+             (> (ui-w view) (+ +prose-max-width+ 80)))
+        (floor (- (ui-w view) +prose-max-width+) 2)
+        0)))
+(defun code-content-width (view)
+  (let ((m (code-prose-margin view)))
+    (max 1 (- (ui-w view) (* 2 m)))))
 (defun advance () (max 1 (measure-text "M" :font :mono)))
 (defun visible-rows (view) (max 1 (floor (- (ui-h view) 6) (code-row-height view))))
-(defun visible-cols (view) (max 1 (floor (- (ui-w view) (code-gutter view) 6) (code-advance view))))
+(defun visible-cols (view) (max 1 (floor (- (code-content-width view) (code-gutter view) 6) (code-advance view))))
 (defun wrap-cols (view)
   "The width at which this view wraps its lines, or NIL when it scrolls sideways.
 One column stays free for the cursor after the last character of a row."
   (setf (ed:editor-wrap-cols view)
-        (and (ed:editor-line-wrap-p) (> (ui-w view) (+ (code-gutter view) 6))
+        (and (ed:editor-line-wrap-p) (> (code-content-width view) (+ (code-gutter view) 6))
              (max 8 (1- (visible-cols view))))))
 (defun display-rows (view &optional (extra 0))
   "The display rows on screen, top to bottom: (LINE START END), or (LINE NIL NIL) for the chip."
@@ -586,20 +818,23 @@ One column stays free for the cursor after the last character of a row."
 (defmethod ui-render ((view ui-code-view) c theme root)
   (let* ((b (code-buffer view)) (lines (ed:buffer-lines b))
          (x (ui-draw-x view root)) (y (ui-draw-y view root))
+         (margin (code-prose-margin view))
+         (content-x (+ x margin)) (content-w (code-content-width view))
          (font (code-font view)) (gfont (code-gutter-font view))
          (row-h (code-row-height view)) (gutter (code-gutter view))
          (cursor-h (max 12 (- row-h 5)))
          (step (code-advance view)) (cols (wrap-cols view)) (cw (visible-cols view))
          (scroll (if cols 0 (ed:buffer-scroll-col b)))
-         (text-x (+ x gutter))
+         (text-x (+ content-x gutter))
          (focused (eq view (ui-focused-node root)))
          (mode (ed:editor-mode view))
          (cursor-line (ed:buffer-cursor-line b)) (cursor-col (ed:buffer-cursor-col b))
          (pattern (ed:editor-search-pattern view))
          (selected (bevel-ramp-base (theme-active-ramp theme)))
-         (spark (ed:editor-spark-alpha b)))
+         (spark (ed:editor-spark-alpha b))
+         (spark-rgba (ed:editor-spark-rgba b)))
     (canvas-fill-rect c x y (ui-w view) (ui-h view) (theme-well-base theme))
-    (canvas-fill-rect c x y (- gutter 5) (ui-h view) (theme-gutter-bg theme))
+    (canvas-fill-rect c content-x y (- gutter 5) (ui-h view) (theme-gutter-bg theme))
     (multiple-value-bind (sl sc el ec linewise) (ed:editor-selection-range view)
       (loop for (line start end) in (display-rows view 1)
             for sy from (+ y 3) by row-h
@@ -610,18 +845,18 @@ One column stays free for the cursor after the last character of a row."
                      (hi (if cols end (min len (+ scroll cw 1)))))
                 (flet ((px (col) (+ text-x (* step (- col lo)))))
                   (when (= line cursor-line)
-                    (canvas-fill-rect c (- text-x 3) sy (max 0 (- (ui-w view) gutter)) row-h
+                    (canvas-fill-rect c (- text-x 3) sy (max 0 (- content-w gutter)) row-h
                                       (theme-cur-line-bg theme)))
-                  ;; The eval spark: a fading gold tint and a brighter mark beside the gutter.
+                  ;; The eval spark (gold) or save flash (emerald) + brighter gutter edge.
                   (when (and (plusp spark) (ed:editor-spark-line-p b line))
-                    (canvas-fill-rect c (- text-x 3) sy (max 0 (- (ui-w view) gutter)) row-h
+                    (canvas-fill-rect c (- text-x 3) sy (max 0 (- content-w gutter)) row-h
                                       (ed:editor-spark-tint (if (= line cursor-line)
                                                                 (theme-cur-line-bg theme)
                                                                 (theme-well-base theme))
-                                                            spark))
+                                                            spark spark-rgba))
                     (canvas-fill-rect c (- text-x 5) sy 2 row-h
                                       (ed:editor-spark-tint (theme-well-base theme)
-                                                            (min 255 (* 2 spark)))))
+                                                            (min 255 (* 2 spark)) spark-rgba)))
                   (when (plusp (length pattern))
                     (loop with at = lo
                           for hit = (and (< at hi) (search pattern text :start2 at :end2 hi :test #'char-equal))
@@ -633,7 +868,7 @@ One column stays free for the cursor after the last character of a row."
                              (setf at (+ hit (length pattern)))))
                   (when (and sl (<= sl line el))
                     (if linewise
-                        (canvas-fill-rect c (- text-x 3) sy (max 0 (- (ui-w view) gutter)) row-h selected)
+                        (canvas-fill-rect c (- text-x 3) sy (max 0 (- content-w gutter)) row-h selected)
                         (let ((from (max lo (if (= line sl) sc 0)))
                               (to (min hi (if (= line el) ec end)))
                               ;; A selection that runs on past this line includes its line break.
@@ -643,9 +878,9 @@ One column stays free for the cursor after the last character of a row."
                                               row-h selected)))))
                   ;; The real line number on a line's first row, a marker on its wrapped rows.
                   (if (zerop start)
-                      (canvas-draw-text c (format nil "~3D" (1+ line)) (+ x 1) (+ sy 2)
+                      (canvas-draw-text c (format nil "~3D" (1+ line)) (+ content-x 1) (+ sy 2)
                                         (theme-muted-fg theme) :font gfont)
-                      (canvas-draw-text c ed:*wrap-marker* (+ x (max 12 (- gutter 23))) (+ sy 2)
+                      (canvas-draw-text c ed:*wrap-marker* (+ content-x (max 12 (- gutter 23))) (+ sy 2)
                                         (theme-muted-fg theme) :font gfont))
                   (dolist (span (ed:buffer-syntax-spans b line theme))
                     (destructuring-bind (a z color) span
@@ -674,23 +909,28 @@ One column stays free for the cursor after the last character of a row."
 
 (defun pointer-position (view x y)
   "The buffer line and insertion column under a point in root coordinates."
-  (let ((rows (display-rows view)) (b (code-buffer view)) (cols (wrap-cols view)))
+  (let ((rows (display-rows view)) (b (code-buffer view)) (cols (wrap-cols view))
+        (margin (code-prose-margin view)))
     (ed:buffer-row-position b rows (floor (- y (ui-y view) 3) (code-row-height view))
                             (+ (if cols 0 (ed:buffer-scroll-col b))
-                               (max 0 (round (- x (ui-x view) (code-gutter view)) (code-advance view))))
+                               (max 0 (round (- x (ui-x view) margin (code-gutter view)) (code-advance view))))
                             cols t)))
 
 (defmethod ui-pointer-action ((view ui-code-view) (button (eql 272)))
-  (values :focus "Place cursor · drag to select · double-click a word · triple-click a line"))
+  (values :focus "Place cursor · drag to select · double/triple-click · Ctrl+click [[link]]"))
 
 (defmethod ui-handle-pointer ((view ui-code-view) phase x y button mods)
-  (declare (ignore mods))
   (case phase
     (:press
      (when (= button 272)
        (multiple-value-bind (line col) (pointer-position view x y)
          (ed:editor-pointer-press view line col))
        (ui-invalidate view)
+       ;; Ctrl+click in Notes follows a [[wiki-link]] directly.
+       (let ((app (code-app view)) (b (code-buffer view)))
+         (when (and (logbitp 2 mods) (notes-model app) (note-buffer-p app b))
+           (follow-note-link app)
+           (return-from ui-handle-pointer t)))
        ;; Capture the pointer: the drag goes on outside the view.
        (values t view)))
     (:motion
@@ -797,10 +1037,17 @@ One column stays free for the cursor after the last character of a row."
              (if (and (notes-model app) (note-buffer-p app b)) (follow-note-link app) (visit-definition view))
              t)
             ((and ctrl (= ks #xff0d))
-             ;; The Notes editor shares this view class and holds Markdown.
-             (if (eq view (workbench-code app))
-                 (workbench-evaluate app (if (logbitp 0 mods) :buffer :form))
-                 (status app "Notes are not evaluated"))
+             ;; In Editor, evaluate form/buffer. In Notes, toggle Markdown task checkboxes.
+             (cond ((eq view (workbench-code app))
+                    (workbench-evaluate app (if (logbitp 0 mods) :buffer :form)))
+                   ((ed:buffer-toggle-markdown-checkbox b)
+                    (edited view)
+                    (status app "Toggled checkbox"))
+                   (t (status app "Notes are not evaluated (put cursor on - [ ] to toggle)")))
+             t)
+            ((and ctrl (logbitp 0 mods) (member ks '(#x47 #x67)))
+             (when (eq view (workbench-code app))
+               (send-to-lisp-shell app))
              t)
             ((and ctrl (member ks '(#x7a #x5a)))
              (if (logbitp 0 mods) (ed:buffer-redo b) (ed:buffer-undo b))
@@ -881,10 +1128,14 @@ One column stays free for the cursor after the last character of a row."
 (defparameter *shortcut-rows*
   '((select-mode "Ctrl+1 / 2 / 3 / 4" "Show Editor / REPL / Notes / Docs")
     (select-mode "Ctrl+5 / 6 / 7" "Show Lisp Shell (glish) / Terminal / Logs")
-    (toggle-rail "Ctrl+Shift+\\" "Show or hide the mode rail (Editor/REPL/Notes/etc bar)")
+    (toggle-quick-jump "Ctrl+P" "Quick-Jump across pins, buffers, notes, modes, and tabs")
+    (toggle-rail "Ctrl+Shift+\\" "Show or hide the mode rail (right-click RAIL or Ctrl+Alt+B for slim icon rail)")
+    (toggle-notes-sidebar "Alt+P / Ctrl+Shift+N" "Show or hide the Notes page sidebar (centers prose)")
+    (toggle-zen-mode "F11 / Ctrl+Shift+Z" "Zen mode: hide/restore Rail, Drawer, and Notes sidebar together")
     (toggle-drawer "Ctrl+\\" "Show or hide the context drawer")
+    (send-to-lisp-shell "Ctrl+Shift+G" "Send Editor selection/form/line to Lisp Shell (glish)")
     (ed:editor-zoom-in "Ctrl+= / - / 0" "Zoom editor, notes, or terminal font in / out / reset")
-    (workbench-evaluate "Ctrl+Enter" "Evaluate form at point")
+    (workbench-evaluate "Ctrl+Enter" "Evaluate form at point (or toggle Markdown [ ] checkbox in Notes)")
     (workbench-evaluate "Ctrl+Shift+Enter" "Evaluate buffer")
     (ed:buffer-save "Ctrl+S" "Save the file, or sync a Switchyard note now")
     (ed:buffer-undo "Ctrl+Z" "Undo edit")
@@ -1172,19 +1423,21 @@ One column stays free for the cursor after the last character of a row."
   "Show BUFFER in the editor of its kind and return that workspace. Leaves the mode alone."
   (register-buffer app buffer)
   (setf (ui-value (widget app :buffers)) buffer)
-  (if (and (notes-model app) (note-buffer-p app buffer))
-      (let ((view (widget app :note-view)))
-        (setf (code-buffer view) buffer)
-        (note-shown app buffer)
-        (ui-invalidate view :layout t)
-        :notes)
-      (let ((view (workbench-code app)))
-        (setf (code-buffer view) buffer)
-        (show-lesson app (buffer-lesson app buffer))
-        (show-result view)
-        (update-header app)
-        (ui-invalidate view :layout t)
-        :code)))
+  (prog1
+      (if (and (notes-model app) (note-buffer-p app buffer))
+          (let ((view (widget app :note-view)))
+            (setf (code-buffer view) buffer)
+            (note-shown app buffer)
+            (ui-invalidate view :layout t)
+            :notes)
+          (let ((view (workbench-code app)))
+            (setf (code-buffer view) buffer)
+            (show-lesson app (buffer-lesson app buffer))
+            (show-result view)
+            (update-header app)
+            (ui-invalidate view :layout t)
+            :code))
+    (refresh-pin-buttons app)))
 
 (defun select-buffer (app buffer)
   "Show BUFFER and the workspace that edits it: Notes for notebook pages, Editor otherwise."
@@ -1468,7 +1721,8 @@ One column stays free for the cursor after the last character of a row."
     (setf (gethash buffer (file-versions app)) (file-version (sb-posix:stat path) (ed:buffer-text buffer)))
     path))
 (defmethod save-document :after ((app workbench-app) buffer &key force)
-  (declare (ignore buffer force))
+  (declare (ignore force))
+  (when buffer (ed:editor-trigger-save-flash buffer))
   (refresh-file-indicator app))
 (defgeneric sync-notes (app))
 (defgeneric close-notes (app))
@@ -1575,14 +1829,51 @@ One column stays free for the cursor after the last character of a row."
       (inspect-value (native-window-app win) object))
     win))
 
+(defun open-file-at-line (app path &optional line)
+  "Open PATH in APP's Editor mode and optionally jump to 1-based LINE."
+  (open-document app path)
+  (let* ((view (workbench-code app)) (b (code-buffer view)))
+    (when (and (integerp line) (plusp line))
+      (setf (ed:buffer-cursor-line b) (max 0 (min (1- (length (ed:buffer-lines b))) (1- line)))
+            (ed:buffer-cursor-col b) 0))
+    (reveal-cursor view)
+    (ui-focus (ui-app-root app) view)
+    (status app (if line (format nil "Opened ~A:~D" (file-namestring path) line)
+                    (format nil "Opened ~A" (file-namestring path)))))
+  t)
+
 (defmethod app-handle-key :around ((app workbench-app) win eng kc ks mods state)
   (when (and (= state 1) (widget app :rail))
     (let ((clean (logand mods #x4d)))
+      ;; F11 or Ctrl+Shift+Z toggles Zen mode
+      (when (or (and (zerop clean) (= ks #xffc8))
+                (and (= 5 clean) (member ks '(#x5a #x7a))))
+        (unless (and (= 5 clean) (eq (workbench-mode app) :code)
+                     (eq (ui-focused-node (ui-app-root app)) (workbench-code app)))
+          ;; Keep Ctrl+Shift+Z as Redo when focused in Editor; F11 always toggles Zen.
+          (toggle-zen-mode app)
+          (return-from app-handle-key t)))
+      ;; Ctrl+P opens/closes Quick-Jump palette
+      (when (and (= 4 clean) (member ks '(#x70 #x50)))
+        (toggle-quick-jump app)
+        (return-from app-handle-key t))
+      ;; Ctrl+\ toggles drawer
       (when (and (= 4 clean) (= ks #x5c))
         (toggle-drawer app)
         (return-from app-handle-key t))
+      ;; Ctrl+Shift+\ or Ctrl+Shift+B toggles rail hide/show
       (when (and (= 5 clean) (member ks '(#x5c #x7c #x62 #x42)))
         (toggle-rail app)
+        (return-from app-handle-key t))
+      ;; Ctrl+Alt+B toggles slim icon rail
+      (when (and (= 12 clean) (member ks '(#x62 #x42)))
+        (toggle-slim-rail app)
+        (return-from app-handle-key t))
+      ;; Alt+P or Ctrl+Shift+N toggles Notes page sidebar
+      (when (and (eq :notes (workbench-mode app))
+                 (or (and (= 8 clean) (member ks '(#x70 #x50)))
+                     (and (= 5 clean) (member ks '(#x6e #x4e)))))
+        (toggle-notes-sidebar app)
         (return-from app-handle-key t)))
     (let ((spec (find (format-key-chord mods ks) (published-modes app)
                       :test #'string-equal :key #'extension-key-chord)))
@@ -1645,8 +1936,10 @@ One column stays free for the cursor after the last character of a row."
                   (list body (extension-pane app spec (extension-header-builder spec)
                                              (gethash (cons :header id) (core-panes app)))
                         (control app 'rail-button (intern (format nil "RAIL-~A" id) :keyword)
+                                 :app app :mode-id id
                                  :min-h 34 :label (extension-label spec)
-                                 :icon (workbench-mode-icon spec)
+                                 :icon (or (workbench-mode-icon spec)
+                                           (and (workbench-icon-known-p id) id))
                                  :hint (or (extension-description spec) (extension-label spec))
                                  :active (lambda () (eq (workbench-mode app) id))
                                  :action (lambda (button) (declare (ignore button)) (select-mode app id))))
@@ -1692,10 +1985,12 @@ One column stays free for the cursor after the last character of a row."
     (ui-rebuild-children right (mapcar #'first drawer-views))
     (ui-rebuild-children
      (widget app :rail)
-     (loop with separated = nil for spec in modes for view in views
-           when (and (not separated) (>= (extension-order spec) 50))
-             collect (progn (setf separated t) (make-instance 'rail-divider :min-h 2))
-           collect (third view)))
+     (append
+      (loop with separated = nil for spec in modes for view in views
+            when (and (not separated) (>= (extension-order spec) 50))
+              collect (progn (setf separated t) (make-instance 'rail-divider :min-h 2))
+            collect (third view))
+      (rail-pin-nodes app)))
     (setf (slot-value right 'generix.ui::index) draw-index
           (slot-value center 'generix.ui::index) index
           (slot-value (widget app :actions) 'generix.ui::index) index)
@@ -1707,7 +2002,8 @@ One column stays free for the cursor after the last character of a row."
     (refresh-extension-badges app)
     ;; A studio laid out before a live reload gets the machined header now.
     (let ((header (ui-parent (widget app :actions))))
-      (when (and header (eq (type-of header) 'ui-hstack)) (change-class header 'workbench-header)))
+      (when (and header (eq (type-of header) 'ui-hstack)) (change-class header 'workbench-header))
+      (when (typep header 'workbench-header) (setf (header-app header) app)))
     (generix.ui::repair-root (ui-app-root app))
     (when (and focus (eq old (nth index modes))) (ui-focus (ui-app-root app) focus))
     (ui-invalidate (ui-app-root app) :layout t)))
@@ -1720,11 +2016,11 @@ One column stays free for the cursor after the last character of a row."
 (let ((*registering-builtins* t))
   (define-workbench-mode :code :label "Editor" :order 10 :key-chord "Ctrl+1" :icon :workbench
     :description "Ctrl+1 · Text, Lisp & source file editor" :on-enter #'focus-workspace)
-  (define-workbench-mode :repl :label "REPL" :order 20 :key-chord "Ctrl+2"
+  (define-workbench-mode :repl :label "REPL" :order 20 :key-chord "Ctrl+2" :icon :repl
     :description "Ctrl+2 · live Lisp forms and shell commands" :on-enter #'enter-shell)
   (define-workbench-mode :notes :label "Notes" :order 30 :key-chord "Ctrl+3" :icon :notes
     :description "Ctrl+3 · Markdown pages and Switchyard notes" :on-enter #'open-notes)
-  (define-workbench-mode :docs :label "Docs" :order 40 :key-chord "Ctrl+4"
+  (define-workbench-mode :docs :label "Docs" :order 40 :key-chord "Ctrl+4" :icon :docs
     :description "Ctrl+4 · live system Examiner and Guided Tour"
     :on-enter (lambda (app) (if (zerop (ui-selected-index (widget app :docs-deck)))
                                 (refresh-docs app) (setf (docs-change-test app) nil))
@@ -1747,6 +2043,12 @@ One column stays free for the cursor after the last character of a row."
            (code-page
              (make-instance 'ui-vstack :padding 0 :children
                (list (strip (control app 'ui-label :document-name :weight 1)
+                            (control app 'help-button :code-pin :label "PIN"
+                                     :hint "Pin or unpin this file in the left rail"
+                                     :action (act (lambda () (pin-current-context app))))
+                            (control app 'help-button :code-send-glish :label "→ GLISH"
+                                     :hint "Ctrl+Shift+G · send selection/form/line to Lisp Shell (glish)"
+                                     :action (act (lambda () (send-to-lisp-shell app))))
                             (control app 'help-button :code-zoom-out :label "-" :min-w 24
                                      :hint "Ctrl+- · decrease editor font size"
                                      :action (act (lambda () (apply-code-zoom code :out))))
@@ -1784,8 +2086,11 @@ One column stays free for the cursor after the last character of a row."
                                            :children (list (docs-pane app) (tour-pane app)
                                                            (control app 'ui-vstack :handbook :weight 1))))))))
            (inspection
-             (column (button "Back" (lambda () (when (and (inspector app) (tour:inspector-back (inspector app)))
-                                                 (show-inspector app))))
+             (column (strip (button "Back" (lambda () (when (and (inspector app) (tour:inspector-back (inspector app)))
+                                                        (show-inspector app))))
+                            (control app 'help-button :inspect-pin :label "PIN REF"
+                                     :hint "Pin the inspected symbol/object into the left rail"
+                                     :action (act (lambda () (pin-current-context app)))))
                      (control app 'paragraph :crumbs :text "Select a result, a Docs entry or a System row.")
                      (control app 'viewport-table :slots :headers '("Slot" "Value")
                               :action (lambda (n) (when (tour:inspect-row (inspector app) (ui-value n))
@@ -1820,7 +2125,11 @@ One column stays free for the cursor after the last character of a row."
                                    :hint "Enter · run the command line, or interrupt the running job"
                                    :action (act (lambda () (run-repl app))))
                           (label "Live image  ·  GENERIX.SESSION"))
-                     (bar :notes (control app 'toolbar-badge :note-status :text "Synced" :min-w 190)
+                     (bar :notes (control app 'state-button :pages-toggle :label "PAGES"
+                                   :hint "Alt+P · show or hide the Notes page sidebar"
+                                   :active (lambda () (notes-sidebar-open-p app))
+                                   :action (act (lambda () (toggle-notes-sidebar app))))
+                          (control app 'toolbar-badge :note-status :text "Synced" :min-w 190)
                           (button "NEW NOTE" (lambda () (new-note app)) :id :new-note
                                   :hint "Start a Switchyard note. It is created there after your first edit")
                           (button "SYNC NOW" (lambda () (sync-notes-now app)) :id :sync-now
@@ -1831,11 +2140,15 @@ One column stays free for the cursor after the last character of a row."
                           (button "REFRESH" (lambda () (refresh-docs app) (refresh-explorer app)) :id :refresh-docs
                                   :hint "Read the live registries again")))))
            (header
-             (make-instance 'workbench-header :children
-               (list (control app 'state-button :rail-toggle :label "RAIL"
-                              :hint "Ctrl+Shift+\\ · show or hide the mode rail"
+             (make-instance 'workbench-header :app app :children
+               (list (control app 'rail-toggle-button :rail-toggle :app app :label "RAIL"
+                              :hint "Ctrl+Shift+\\ · hide/show rail · right-click for Slim icon rail"
                               :active (lambda () (rail-open-p app))
                               :action (act (lambda () (toggle-rail app))))
+                     (control app 'state-button :zen-toggle :label "ZEN"
+                              :hint "F11 · toggle distraction-free Zen mode"
+                              :active (lambda () (zen-mode-p app))
+                              :action (act (lambda () (toggle-zen-mode app))))
                      actions
                     (control app 'toolbar-badge :status :text "Ready" :weight 1)
                     (control app 'ui-button :cancel :label "CANCEL" :visible-p nil
@@ -1851,10 +2164,14 @@ One column stays free for the cursor after the last character of a row."
                     (control app 'help-button :keys :label "?"
                              :hint "Show Workbench shortcuts and live desktop keymaps"
                              :action (act (lambda () (display-docs app :keymaps :clear-filter t))))))))
-      (ui-rebuild-children
-       (ui-app-root app)
-       (list (make-instance 'ui-vstack :padding 0 :gap 0 :children
-               (list header (make-instance 'ui-hstack :padding 4 :gap 4 :weight 1 :children (list rail inner))))))
+      (let ((qjump (build-quick-jump-bar app)))
+        (ui-rebuild-children
+         (ui-app-root app)
+         (list (make-instance 'ui-vstack :padding 0 :gap 0 :children
+                 (remove nil
+                         (list header
+                               qjump
+                               (make-instance 'ui-hstack :padding 4 :gap 4 :weight 1 :children (list rail inner))))))))
       (refresh-one-workbench app)
       (setf (gethash app *live-workbenches*) t)
       (refresh-explorer app))))
@@ -1868,7 +2185,7 @@ A live reload calls this for a window that was laid out by an earlier version."
                      (old (or (nth (ui-selected-index old) '(:code :docs :repl :notes)) :code))
                      (t :code)))
          (open (if studio (drawer-open-p app) (not (overlay-p app))))
-         (rail-open (if studio (rail-open-p app) t))
+         (rmode (if studio (rail-mode app) :full))
          (text (let ((badge (widget app :status))) (if badge (ui-label-text badge) "Ready")))
          (view (workbench-code app))
          (buffer (and (slot-boundp view 'buffer) (code-buffer view)))
@@ -1894,7 +2211,7 @@ A live reload calls this for a window that was laid out by an earlier version."
     (when (inspector app) (fill-inspector app))
     (status app text)
     (setf (drawer-open-p app) open
-          (rail-open-p app) rail-open)
+          (rail-mode app) rmode)
     (select-mode app mode)
     (ui-invalidate root :layout t)
     app))
@@ -1924,10 +2241,14 @@ A live reload calls this for a window that was laid out by an earlier version."
                 (ui-label-text (widget app :repl-run)) (if busy "INTERRUPT" "RUN"))))))
   (when (notes-model app) (sync-notes app))
   (when (and (docs-change-test app) (funcall (docs-change-test app))) (refresh-docs app))
-  ;; An eval spark is painted again on every step until it has faded.
+  ;; An eval spark or save flash is painted again on every step until it has faded.
   (let ((view (workbench-code app)))
     (when (and (slot-boundp view 'buffer) (ed:editor-spark-tick (code-buffer view)))
       (ui-invalidate view)))
+  (let ((nview (widget app :note-view)))
+    (when (and nview (slot-boundp nview 'buffer) (ed:editor-spark-tick (code-buffer nview)))
+      (ui-invalidate nview)))
+  (refresh-notes-footer app)
   (let ((job (active-job app)) (owner (active-owner app)))
     (when job
       (when (ev:desktop-commands-pending-p owner) (ev:drain-desktop-commands owner))
@@ -1952,11 +2273,17 @@ A live reload calls this for a window that was laid out by an earlier version."
 (defmethod initialize-instance :after ((app workbench-app) &key)
   (build-studio app)
   (select-card app (first (first (ui-rows (widget app :cards)))))
+  (restore-workbench-state app)
   (ui-focus (ui-app-root app) (workbench-code app)))
 
 (defmethod app-window-closing :after ((app workbench-app) win)
   (unless *stowing*
+    (save-workbench-state app)
     (remhash app *live-workbenches*)
+    (remhash app *rail-modes*)
+    (remhash app *rail-last-visible*)
+    (remhash app *mode-leds*)
+    (remhash app *zen-snapshots*)
     (close-shell app)
     (close-all-terminals app)
     (close-logs-worker app)

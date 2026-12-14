@@ -58,7 +58,9 @@
      (:file "workbench")
      (:file "workbench-notes")
      (:file "workbench-terminal")
-     (:file "workbench-logs")))
+     (:file "workbench-logs")
+     (:file "workbench-pins")
+     (:file "workbench-jump")))
    (:module "side2-ui"
     :pathname "apps/side2"
     :serial t

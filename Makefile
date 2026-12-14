@@ -259,6 +259,10 @@ test-workbench: mock wlroots font pty term
 test-workbench-dogfood: mock wlroots font pty term
 	$(TEST_SBCL) --load tests/test-workbench-dogfood.lisp
 	$(TEST_PREP) && GENERIX_DOGFOOD_CAPTURE=1 $(TEST_ENV) sbcl --noinform --non-interactive --load tests/test-workbench-dogfood.lisp
+
+test-workbench-juice: mock wlroots font pty term
+	$(TEST_SBCL) --load tests/test-workbench-juice.lisp
+	$(TEST_PREP) && GENERIX_JUICE_CAPTURE=1 $(TEST_ENV) sbcl --noinform --non-interactive --load tests/test-workbench-juice.lisp
 	$(TEST_PREP) && GENERIX_WORKBENCH_CAPTURE=1 $(TEST_ENV) sbcl --noinform --non-interactive --load tests/test-workbench.lisp
 
 .PHONY: test-fb-backend test-activities-rules test-desktop-tools test-activity-monitor test-image-studio test-file-browser-v2 test-wave-a-wm test-wave-b-apps test-extensible-bar test-wave-c1 test-wave-f1 test-wave-f2 test-nyxt-bridge test-displays test-multimon test-agentic test-switchyard-cli-stub

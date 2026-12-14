@@ -23,9 +23,10 @@
             editor-font-size editor-effective-font-size editor-set-font-size
             editor-zoom-in editor-zoom-out editor-zoom-reset editor-zoom-percent
             editor-font-spec editor-gutter-font-spec
-            editor-trigger-eval-spark editor-spark-active-p editor-spark-alpha
-            editor-spark-line-p editor-spark-tint editor-spark-tick editor-eval-feedback
-            *editor-spark-now-fn* *editor-spark-rgba* *editor-spark-peak*)))
+            editor-trigger-eval-spark editor-trigger-save-flash editor-spark-active-p editor-spark-alpha
+            editor-spark-line-p editor-spark-rgba editor-spark-tint editor-spark-tick editor-eval-feedback
+            buffer-toggle-markdown-checkbox buffer-word-count
+            *editor-spark-now-fn* *editor-spark-rgba* *editor-save-flash-rgba* *editor-spark-peak*)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 1. Editor Buffer (CLOS class: Adjustable Line Vector + Undo + Sandbox Mode)
@@ -61,7 +62,8 @@
    (spark-start-line   :initform 0 :accessor %buffer-spark-start-line)
    (spark-end-line     :initform 0 :accessor %buffer-spark-end-line)
    (spark-until-ms     :initform 0 :accessor %buffer-spark-until-ms)
-   (spark-duration-ms  :initform 1 :accessor %buffer-spark-duration-ms))
+   (spark-duration-ms  :initform 1 :accessor %buffer-spark-duration-ms)
+   (spark-rgba         :initform nil :accessor %buffer-spark-rgba))
   (:documentation "Editable text buffer backed by an adjustable line vector with per-buffer sandbox mode."))
 
 ;;; ---------------------------------------------------------------------------
@@ -83,12 +85,14 @@
   "A function of no arguments that returns the time in whole milliseconds.")
 
 (defparameter *editor-spark-rgba* #xFFC24AFF "The warm gold of the eval spark.")
+(defparameter *editor-save-flash-rgba* #x52D17AFF "The crisp emerald of the save/sync flash.")
 (defparameter *editor-spark-peak* 120
   "How strongly a new spark tints its lines: 0 leaves them alone, 255 paints them gold.")
 
-(defun editor-trigger-eval-spark (buf start-line &optional (end-line start-line) (duration-ms 220))
+(defun editor-trigger-eval-spark (buf start-line &optional (end-line start-line) (duration-ms 220)
+                                      (rgba *editor-spark-rgba*) (sound :eval))
   "Light the lines START-LINE to END-LINE of BUF, zero-based and inclusive, with
-a glow that fades over DURATION-MS, and play the eval sound. Returns BUF."
+a glow that fades over DURATION-MS, and play SOUND. Returns BUF."
   (let* ((last (max 0 (1- (length (buffer-lines buf)))))
          (start (max 0 (min start-line end-line last)))
          (end (max start (min (max start-line end-line) last)))
@@ -96,9 +100,19 @@ a glow that fades over DURATION-MS, and play the eval sound. Returns BUF."
     (setf (%buffer-spark-start-line buf) start
           (%buffer-spark-end-line buf) end
           (%buffer-spark-duration-ms buf) duration
+          (%buffer-spark-rgba buf) rgba
           (%buffer-spark-until-ms buf) (+ (funcall *editor-spark-now-fn*) duration))
-    (generix.jewel:jewel-sound :eval)
+    (when sound (generix.jewel:jewel-sound sound))
     buf))
+
+(defun editor-trigger-save-flash (buf &optional (duration-ms 200))
+  "Briefly flash the visible lines of BUF with an emerald save edge glow."
+  (let ((n (length (buffer-lines buf))))
+    (editor-trigger-eval-spark buf 0 (max 0 (1- n)) duration-ms *editor-save-flash-rgba* :click)))
+
+(defun editor-spark-rgba (buf)
+  "Active glow color for BUF (defaults to *EDITOR-SPARK-RGBA*)."
+  (or (%buffer-spark-rgba buf) *editor-spark-rgba*))
 
 (defun editor-spark-active-p (buf)
   "True while BUF's eval spark is still glowing."
@@ -122,9 +136,9 @@ falls with the square of the time left, so the glow ends without a visible step.
   "True when the zero-based LINE is one that BUF's eval spark lights."
   (<= (%buffer-spark-start-line buf) line (%buffer-spark-end-line buf)))
 
-(defun editor-spark-tint (base-rgba alpha)
-  "BASE-RGBA with the spark's gold laid over it at the strength ALPHA of 255."
-  (let ((gold *editor-spark-rgba*))
+(defun editor-spark-tint (base-rgba alpha &optional (glow-rgba *editor-spark-rgba*))
+  "BASE-RGBA with GLOW-RGBA laid over it at the strength ALPHA of 255."
+  (let ((gold (or glow-rgba *editor-spark-rgba*)))
     (flet ((mix (shift)
              (let ((base (ldb (byte 8 shift) base-rgba)))
                (+ base (round (* (- (ldb (byte 8 shift) gold) base) alpha) 255)))))
@@ -202,6 +216,37 @@ its sound, and a pulse of the Front Panel's lambda light."
                                    :markdown
                                    :lisp))
                    :sandbox-mode smode)))
+
+(defun buffer-toggle-markdown-checkbox (buf &optional (line (buffer-cursor-line buf)))
+  "Toggle a Markdown task checkbox (- [ ] <-> - [x]) on LINE of BUF. Returns T if toggled."
+  (let* ((lines (buffer-lines buf))
+         (idx (max 0 (min (1- (length lines)) line)))
+         (text (aref lines idx))
+         (len (length text))
+         (indent (or (position-if-not (lambda (c) (member c '(#\Space #\Tab))) text) len)))
+    (when (and (<= (+ indent 5) len)
+               (find (char text indent) "-*+")
+               (char= (char text (1+ indent)) #\Space)
+               (char= (char text (+ indent 2)) #\[)
+               (char= (char text (+ indent 4)) #\])
+               (find (char text (+ indent 3)) " xX"))
+      (%buffer-push-undo buf)
+      (let ((copy (copy-seq text)))
+        (setf (char copy (+ indent 3))
+              (if (char= (char text (+ indent 3)) #\Space) #\x #\Space)
+              (aref lines idx) copy
+              (buffer-modified-p buf) t))
+      t)))
+
+(defun buffer-word-count (buf)
+  "Count whitespace-separated words across BUF."
+  (let ((count 0) (lines (buffer-lines buf)))
+    (dotimes (i (length lines) count)
+      (let ((s (aref lines i)) (in-word nil))
+        (dotimes (j (length s))
+          (let ((ws (member (char s j) '(#\Space #\Tab #\Return #\Newline))))
+            (cond ((and (not ws) (not in-word)) (incf count) (setf in-word t))
+                  (ws (setf in-word nil)))))))))
 
 (defun buffer-text (buf)
   "Join the lines of BUF into a string, preserving intervening newlines."
@@ -534,17 +579,26 @@ its sound, and a pulse of the Front Panel's lambda light."
       ((= indent len) nil)
       ((char= (char line indent) #\#) (list (list indent len (theme-syn-def theme))))
       ((char= (char line indent) #\>) (list (list indent len (theme-syn-com theme))))
+      ((and (<= (+ indent 3) len) (string= "```" line :start2 indent :end2 (+ indent 3)))
+       (list (list indent len (theme-muted-fg theme))))
       (t
        (let ((spans nil) (plain indent) (i indent))
          (flet ((emit (start end colour)
                   (when (< plain start) (push (list plain start fg) spans))
                   (push (list start end colour) spans)
                   (setf plain end i end)))
-           ;; A list marker: -, * or + followed by a space, or digits and a dot.
+           ;; A list marker: -, * or + followed by a space (and optional [ ]/[x] checkbox), or digits and a dot.
            (let ((digits (or (position-if-not #'digit-char-p line :start indent) len)))
              (cond ((and (find (char line indent) "-*+") (< (1+ indent) len)
                          (char= (char line (1+ indent)) #\Space))
-                    (emit indent (1+ indent) (theme-syn-kw theme)))
+                    (emit indent (1+ indent) (theme-syn-kw theme))
+                    (when (and (<= (+ indent 5) len)
+                               (char= (char line (+ indent 2)) #\[)
+                               (char= (char line (+ indent 4)) #\])
+                               (find (char line (+ indent 3)) " xX"))
+                      (let ((checked (not (char= (char line (+ indent 3)) #\Space))))
+                        (emit (+ indent 2) (+ indent 5)
+                              (if checked (theme-ok-fg theme) (theme-warn-fg theme))))))
                    ((and (> digits indent) (< digits len) (char= (char line digits) #\.))
                     (emit indent (1+ digits) (theme-syn-kw theme)))))
            (loop while (< i len) do
