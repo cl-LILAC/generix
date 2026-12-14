@@ -1,93 +1,104 @@
+(asdf:defsystem "generix/base"
+  :description "Generix core foundation: compositor, HAL, Motif/BeOS/Amiga themes, retained UI toolkit, editor/shell/terminal, Side2 client/UI, front panel, Workbench core, and desktop session"
+  :version "0.1.0"
+  :components
+  ((:module "lisp-core"
+    :pathname ""
+    :components
+    (;; Foundation: packages, JSON, async jobs, structural/syntax engines, brightness
+     (:file "package"            :pathname "lisp/package")
+     (:file "json"               :pathname "lisp/json"               :depends-on ("package"))
+     (:file "async-jobs"         :pathname "lisp/async-jobs"         :depends-on ("package"))
+     (:file "lisp-structural"    :pathname "lisp/lisp-structural")
+     (:file "syntax-engine"      :pathname "lisp/syntax-engine")
+     (:file "brightness"         :pathname "lisp/brightness"         :depends-on ("async-jobs"))
+     ;; Protocols, audio/motion feedback, fault isolation, HAL ABI, framebuffer & Tier-1 engine
+     (:file "protocol"           :pathname "lisp/protocol"           :depends-on ("package"))
+     (:file "sound"              :pathname "lisp/sound"              :depends-on ("protocol"))
+     (:file "motion"             :pathname "lisp/motion"             :depends-on ("protocol"))
+     (:file "isolation"          :pathname "lisp/isolation"          :depends-on ("package"))
+     (:file "hal-abi"            :pathname "lisp/hal-abi"            :depends-on ("protocol"))
+     (:file "backend-fb"         :pathname "lisp/backend-fb"         :depends-on ("hal-abi"))
+     (:file "tier1"              :pathname "lisp/tier1"              :depends-on ("isolation" "hal-abi"))
+     (:file "worker"             :pathname "lisp/worker"             :depends-on ("protocol"))
+     ;; Rendering: canvas, icons, image codecs, themes, overlays & desktop menus
+     (:file "canvas"             :pathname "lisp/canvas"             :depends-on ("package"))
+     (:file "icons"              :pathname "lisp/icons"              :depends-on ("canvas"))
+     (:file "image-codec"        :pathname "lisp/image-codec"        :depends-on ("protocol" "icons"))
+     (:file "theme"              :pathname "lisp/theme"              :depends-on ("protocol" "canvas"))
+     (:file "overview"           :pathname "lisp/overview"           :depends-on ("sound" "motion" "tier1" "theme"))
+     (:file "desktop-menu"       :pathname "lisp/desktop-menu"       :depends-on ("tier1" "theme"))
+     (:file "overlay"            :pathname "lisp/overlay"            :depends-on ("tier1" "worker" "canvas"))
+     (:file "screenshot-overlay" :pathname "lisp/screenshot-overlay" :depends-on ("async-jobs" "sound" "tier1" "image-codec" "theme"))
+     ;; Windows, retained UI toolkit, core apps, editor, shell, terminal, palette, settings
+     (:file "windows"            :pathname "lisp/windows"            :depends-on ("tier1" "theme"))
+     (:file "ui-core"            :pathname "lisp/ui-core"            :depends-on ("windows"))
+     (:file "ui-widgets"         :pathname "lisp/ui-widgets"         :depends-on ("image-codec" "ui-core"))
+     (:file "apps"               :pathname "lisp/apps"               :depends-on ("worker" "ui-widgets"))
+     (:file "editor"             :pathname "lisp/editor"             :depends-on ("lisp-structural" "syntax-engine" "worker" "desktop-menu" "windows"))
+     (:file "editor-view"        :pathname "lisp/editor-view"        :depends-on ("ui-core" "editor"))
+     (:file "shell"              :pathname "lisp/shell"              :depends-on ("ui-widgets"))
+     (:file "terminal"           :pathname "lisp/terminal"           :depends-on ("ui-core"))
+     (:file "palette"            :pathname "lisp/palette"            :depends-on ("ui-widgets" "editor"))
+     (:file "settings"           :pathname "lisp/settings"           :depends-on ("ui-widgets"))
+     ;; Side2 passive client, front panel, extensible bar widgets, notifications
+     (:file "side2-client"       :pathname "apps/side2/side2-client" :depends-on ("windows"))
+     (:file "front-panel"        :pathname "lisp/front-panel"        :depends-on ("json" "async-jobs" "overlay" "apps" "editor" "settings" "side2-client"))
+     (:file "bar-widgets"        :pathname "lisp/bar-widgets"        :depends-on ("front-panel"))
+     (:file "notifications"      :pathname "lisp/notifications"      :depends-on ("theme"))
+     ;; Workbench core (evaluator, tour/inspector, handbook, studio shell) & Side2 Mission Control UI
+     (:file "workbench-eval"     :pathname "apps/workbench/workbench-eval"     :depends-on ("worker"))
+     (:file "workbench-tour"     :pathname "apps/workbench/workbench-tour"     :depends-on ("apps" "editor" "settings" "workbench-eval"))
+     (:file "workbench-handbook" :pathname "apps/workbench/workbench-handbook" :depends-on ("ui-widgets"))
+     (:file "workbench"          :pathname "apps/workbench/workbench"          :depends-on ("sound" "motion" "shell" "workbench-tour" "workbench-handbook"))
+     (:file "side2-ui"           :pathname "apps/side2/side2-ui"               :depends-on ("json" "ui-widgets" "side2-client" "notifications" "workbench-eval"))
+     ;; Plugins & desktop session
+     (:file "plugins"            :pathname "lisp/plugins"            :depends-on ("workbench"))
+     (:file "session"            :pathname "lisp/session"            :depends-on ("brightness" "overview" "screenshot-overlay" "palette" "front-panel" "side2-ui" "plugins"))
+     (:file "session-chrome"     :pathname "lisp/session-chrome"     :depends-on ("bar-widgets" "session"))
+     (:file "session-input"      :pathname "lisp/session-input"      :depends-on ("session-chrome"))
+     (:file "session-workspace"  :pathname "lisp/session-workspace"  :depends-on ("bar-widgets" "session"))))))
+
+(asdf:defsystem "generix/workbench"
+  :description "Super-Workbench feature modules (Notes, Terminal, Logs, Pins, Quick-Jump, Settings, MCP)"
+  :version "0.1.0"
+  :depends-on ("generix/base")
+  :components
+  ((:module "workbench"
+    :pathname "apps/workbench"
+    :components
+    ((:file "workbench-notes")
+     (:file "workbench-terminal")
+     (:file "workbench-logs")
+     (:file "workbench-pins"     :depends-on ("workbench-notes" "workbench-terminal"))
+     (:file "workbench-jump"     :depends-on ("workbench-logs" "workbench-pins"))
+     (:file "workbench-settings" :depends-on ("workbench-notes" "workbench-terminal" "workbench-logs"))
+     (:file "workbench-mcp"      :depends-on ("workbench-pins" "workbench-settings"))))))
+
+(asdf:defsystem "generix/workbench-ide"
+  :description "Super-Workbench Lisp/LSP IDE layer (lisp-intel, lsp-client, workbench-ide)"
+  :version "0.1.0"
+  :depends-on ("generix/base")
+  :components
+  ((:module "workbench-ide"
+    :pathname ""
+    :components
+    ((:file "lisp-intel"    :pathname "lisp/lisp-intel")
+     (:file "lsp-client"    :pathname "lisp/lsp-client")
+     (:file "workbench-ide" :pathname "apps/workbench/workbench-ide"
+                            :depends-on ("lisp-intel" "lsp-client"))))))
+
 (asdf:defsystem "generix/core"
   :description "Generix core compositor, HAL, Motif/BeOS/Amiga themes, retained UI toolkit, and core shell/workbench/side2 session"
   :version "0.1.0"
-  :serial t
-  :components
-  ((:module "lisp-core"
-    :pathname "lisp"
-    :serial t
-    :components
-    ((:file "package")
-     (:file "json")
-     (:file "async-jobs")
-     (:file "lisp-intel")
-     (:file "lisp-structural")
-     (:file "syntax-engine")
-     (:file "lsp-client")
-     (:file "brightness")
-     (:file "protocol")
-     (:file "sound")
-     (:file "motion")
-     (:file "isolation")
-     (:file "hal-abi")
-     (:file "backend-fb")
-     (:file "tier1")
-     (:file "worker")
-     (:file "canvas")
-     (:file "icons")
-     (:file "image-codec")
-     (:file "theme")
-     (:file "overview")
-     (:file "desktop-menu")
-     (:file "overlay")
-     (:file "screenshot-overlay")
-     (:file "windows")
-     (:file "ui-core")
-     (:file "ui-widgets")
-     (:file "apps")
-     (:file "editor")
-     (:file "editor-view")
-     (:file "shell")
-     (:file "terminal")
-     (:file "palette")
-     (:file "settings")))
-   (:module "side2-client"
-    :pathname "apps/side2"
-    :serial t
-    :components
-    ((:file "side2-client")))
-   (:module "lisp-bars"
-    :pathname "lisp"
-    :serial t
-    :components
-    ((:file "front-panel")
-     (:file "bar-widgets")
-     (:file "notifications")))
-   (:module "workbench"
-    :pathname "apps/workbench"
-    :serial t
-    :components
-    ((:file "workbench-eval")
-     (:file "workbench-tour")
-     (:file "workbench-handbook")
-     (:file "workbench")
-     (:file "workbench-notes")
-     (:file "workbench-terminal")
-     (:file "workbench-logs")
-     (:file "workbench-pins")
-     (:file "workbench-jump")
-     (:file "workbench-ide")
-     (:file "workbench-settings")
-     (:file "workbench-mcp")))
-   (:module "side2-ui"
-    :pathname "apps/side2"
-    :serial t
-    :components
-    ((:file "side2-ui")))
-   (:module "lisp-session"
-    :pathname "lisp"
-    :serial t
-    :components
-    ((:file "plugins")
-     (:file "session")
-     (:file "session-chrome")
-     (:file "session-input")
-     (:file "session-workspace")))))
+  :depends-on ("generix/base"
+               "generix/workbench"
+               "generix/workbench-ide"))
 
 (asdf:defsystem "generix/file-browser"
   :description "File Browser v2: Places/bookmarks, breadcrumbs, Dired marks, Lisp predicates, file ops, and inline image/text previews"
   :version "0.2.0"
-  :depends-on ("generix/core")
+  :depends-on ("generix/base")
   :components
   ((:module "apps/file-browser"
     :serial t
@@ -97,7 +108,7 @@
 (asdf:defsystem "generix/process-inspector"
   :description "Activity Monitor v2: pure-Lisp /proc process drill-down, hardware telemetry, /sys device tree, lilac-init services, and SBCL VM monitor"
   :version "0.2.0"
-  :depends-on ("generix/core")
+  :depends-on ("generix/base")
   :components
   ((:module "apps/process-inspector"
     :serial t
@@ -108,7 +119,7 @@
 (asdf:defsystem "generix/ai-quota"
   :description "Passive AI model quota bar instrument and detail view (kde-ai-quota port)"
   :version "0.1.0"
-  :depends-on ("generix/core")
+  :depends-on ("generix/base")
   :components
   ((:module "apps/ai-quota"
     :serial t
@@ -117,7 +128,7 @@
 (asdf:defsystem "generix/switchyard"
   :description "Native Switchyard fleet, lease, compute pool, and artifact desk"
   :version "0.1.0"
-  :depends-on ("generix/core")
+  :depends-on ("generix/base")
   :components
   ((:module "apps/switchyard"
     :serial t
@@ -126,7 +137,7 @@
 (asdf:defsystem "generix/nyxt-bridge"
   :description "Asynchronous Common Lisp bridge, Evil/Motif Nyxt 5 preset, and Browser Desk for Nyxt"
   :version "0.1.0"
-  :depends-on ("generix/core")
+  :depends-on ("generix/base")
   :components
   ((:module "apps/nyxt-bridge"
     :serial t
@@ -136,7 +147,7 @@
 (asdf:defsystem "generix/displays"
   :description "EDID-fingerprinted display profiles, KEEP/REVERT timer, and Display Arranger"
   :version "0.1.0"
-  :depends-on ("generix/core")
+  :depends-on ("generix/base")
   :components
   ((:module "apps/displays"
     :serial t
@@ -145,7 +156,7 @@
 (asdf:defsystem "generix/agentic"
   :description "Desktop-wide agentic integration primitives, context packets, and unified Agent Desk"
   :version "0.1.0"
-  :depends-on ("generix/core")
+  :depends-on ("generix/base")
   :components
   ((:module "apps/agentic"
     :serial t
@@ -154,7 +165,7 @@
 (asdf:defsystem "generix/hardware-rack"
   :description "Hardware Rack for audio, displays, power, networking and Bluetooth"
   :version "0.1.0"
-  :depends-on ("generix/core" "generix/displays" "generix/agentic")
+  :depends-on ("generix/base" "generix/displays" "generix/agentic")
   :components
   ((:module "apps/hardware-rack"
     :serial t
@@ -165,7 +176,7 @@
 (asdf:defsystem "generix/gbc-studio"
   :description "Native Game Boy Color emulator, debugger, VRAM/OAM inspector, and agent MCP studio over libsameboy"
   :version "0.1.0"
-  :depends-on ("generix/core" "generix/agentic")
+  :depends-on ("generix/base" "generix/agentic")
   :components
   ((:module "apps/gbc-studio"
     :serial t
@@ -184,7 +195,7 @@
 (asdf:defsystem "generix/image-studio"
   :description "Native Image Viewer & Pixel Loupe and Compositor Screenshot & Capture Studio"
   :version "0.1.0"
-  :depends-on ("generix/core" "generix/file-browser" "generix/agentic")
+  :depends-on ("generix/base" "generix/file-browser" "generix/agentic")
   :components
   ((:module "apps/image-studio"
     :serial t
@@ -195,7 +206,7 @@
 (asdf:defsystem "generix/lispcalc"
   :description "LispCalc exact arithmetic, RPN stack, programmer registers and presentation tape"
   :version "0.1.0"
-  :depends-on ("generix/core" "generix/agentic")
+  :depends-on ("generix/base" "generix/workbench" "generix/agentic")
   :components
   ((:module "apps/lispcalc"
     :serial t
@@ -217,7 +228,7 @@
 (asdf:defsystem "generix/chroma"
   :description "CHROMA: Color Hardware-Oriented Macro-Assembler, GOAL Layer 2 structs/entities, MBC5 linker, asset compiler, and live SameBoy semantic debug/MCP bridge"
   :version "0.1.0"
-  :depends-on ("generix/core" "generix/gbc-studio")
+  :depends-on ("generix/base" "generix/gbc-studio")
   :components
   ((:module "apps/chroma"
     :serial t
@@ -243,7 +254,7 @@
 (asdf:defsystem "generix/calendar"
   :description "Calendar, Clock & Agenda with reusable ui-calendar-grid, local RFC 5545 .ics storage, world clocks, and SilverBullet Daily Notes"
   :version "0.1.0"
-  :depends-on ("generix/core" "generix/agentic")
+  :depends-on ("generix/base" "generix/agentic")
   :components
   ((:module "apps/calendar"
     :serial t

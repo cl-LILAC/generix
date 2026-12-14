@@ -74,18 +74,38 @@
 (defun current-chip () (first (ui-children (view))))
 
 (defun allocation-test (&optional (where "Open idle Workbench"))
-  (pump 80)
-  (let* ((root (ui-app-root *app*)) (paints (ui-paint-count root)) (uploads (ui-upload-count root)))
-    (sb-ext:gc :full t)
-    ;; Garbage from compiling in this image has finalizers. Run them here, so
-    ;; that SBCL's finalizer thread does not allocate during the count.
-    (when (fboundp 'sb-impl::run-pending-finalizers) (funcall 'sb-impl::run-pending-finalizers))
-    (sb-ext:gc :full t)
-    (let ((before (sb-ext:get-bytes-consed)))
-      (pump 4096)
-      (let ((bytes (- (sb-ext:get-bytes-consed) before)))
-        (check (format nil "~A, 4096 session steps: ~D B" where bytes)
-          (and (zerop bytes) (= paints (ui-paint-count root)) (= uploads (ui-upload-count root))))))))
+  (let* ((prev-widget-poll (generix.session::next-widget-poll *session*))
+         (quota-pkg (find-package :generix.ai-quota))
+         (quota-sym (and quota-pkg (find-symbol "*NEXT-CHECK*" quota-pkg)))
+         (quota-bound-p (and quota-sym (boundp quota-sym)))
+         (prev-quota-check (and quota-bound-p (symbol-value quota-sym))))
+    (unwind-protect
+         (progn
+           ;; Freeze periodic bar-widget and quota pollers and settle any active
+           ;; 450 ms Front Panel Lambda-LED pulse from prior evaluations so a
+           ;; timer cannot repaint the Front Panel mid-measurement.
+           (setf (generix.session::next-widget-poll *session*) most-positive-fixnum)
+           (when quota-bound-p
+             (setf (symbol-value quota-sym) most-positive-fixnum))
+           (let ((fp (session-front-panel *session*)))
+             (when fp
+               (setf (generix.front-panel::lambda-pulse-until fp) 0)
+               (generix.front-panel::update-lambda-led fp)))
+           (pump 80)
+           (let* ((root (ui-app-root *app*)) (paints (ui-paint-count root)) (uploads (ui-upload-count root)))
+             (sb-ext:gc :full t)
+             ;; Garbage from compiling in this image has finalizers. Run them here, so
+             ;; that SBCL's finalizer thread does not allocate during the count.
+             (when (fboundp 'sb-impl::run-pending-finalizers) (funcall 'sb-impl::run-pending-finalizers))
+             (sb-ext:gc :full t)
+             (let ((before (sb-ext:get-bytes-consed)))
+               (pump 4096)
+               (let ((bytes (- (sb-ext:get-bytes-consed) before)))
+                 (check (format nil "~A, 4096 session steps: ~D B" where bytes)
+                   (and (zerop bytes) (= paints (ui-paint-count root)) (= uploads (ui-upload-count root))))))))
+      (setf (generix.session::next-widget-poll *session*) prev-widget-poll)
+      (when quota-bound-p
+        (setf (symbol-value quota-sym) prev-quota-check)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Two zones under one header
