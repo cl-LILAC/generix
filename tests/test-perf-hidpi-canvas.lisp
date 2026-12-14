@@ -368,7 +368,7 @@
            (let* ((fp-c (generix.session::%session-front-panel-canvas s))
                   (fp-t (generix.session::%session-front-panel-tex s))
                   (tb-c (session-top-bar-canvas s))
-                  (tb-t (session-top-bar-tex s)))
+                  (tb-t (generix.session::session-top-bar-tex s)))
              (check "Front Panel on 2x output creates 2560x188 physical texture with logical 1280x94 canvas"
                (and fp-c
                     (= 1280 (canvas-width fp-c))
