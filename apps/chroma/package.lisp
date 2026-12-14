@@ -143,4 +143,24 @@
    #:chroma-scenario-result #:scenario-passed-p #:scenario-checks #:scenario-frames-run
    #:scenario-screenshots #:scenario-failures
    #:*chroma-scenarios* #:defgbc-scenario #:run-gbc-scenario #:run-scenario-steps
-   #:register-chroma-2b-mcp-tools #:unregister-chroma-2b-mcp-tools))
+   #:register-chroma-2b-mcp-tools #:unregister-chroma-2b-mcp-tools
+
+   ;; Wave 3 Track 1: Chiptune Audio DSL & Thor Tracker / hUGE .uge Importer (audio.lisp)
+   #:chroma-sfx-asset #:sfx-asset-name #:sfx-asset-channel #:sfx-asset-regs #:sfx-asset-label
+   #:chroma-song-asset #:song-asset-name #:song-asset-title #:song-asset-artist
+   #:song-asset-ticks-per-row #:song-asset-patterns #:song-asset-orders
+   #:song-asset-instruments #:song-asset-waves #:song-asset-label
+   #:program-sfx #:program-songs
+   #:note->gb-period #:def-sfx #:def-song #:parse-uge-octets #:import-uge-song
+   #:emit-audio-driver #:emit-play-sfx #:emit-play-song #:emit-audio-tick
+
+   ;; Wave 3 Track 4: Phase 3 Layer 3 Scene DSL & Motif Visual Editors (scene-dsl.lisp, visual-editors.lisp)
+   #:chroma-scene-asset #:scene-name #:scene-width #:scene-height #:scene-tiles
+   #:scene-collision #:scene-actors #:scene-triggers #:scene-dialogs #:scene-exits
+   #:scene-label #:scene-collision-label
+   #:program-scenes #:find-scene-asset
+   #:defscene #:defdialog #:emit-scene-runtime #:emit-load-scene #:emit-scene-tick
+   #:chroma-quest #:build-chroma-quest
+   #:ui-chroma-palette-editor #:ui-chroma-tile-editor #:ui-chroma-room-editor
+   #:chroma-visual-studio-app #:open-chroma-visual-studio
+   #:export-palette-lisp #:export-tile-lisp #:export-scene-lisp))

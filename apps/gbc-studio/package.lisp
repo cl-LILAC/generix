@@ -115,4 +115,20 @@
    #:gbc-mcp-tool-definitions #:gbc-mcp-resource-definitions
    #:register-gbc-mcp-tool #:unregister-gbc-mcp-tool
    #:gbc-write-png-file #:gbc-capture-screen-png
-   #:present-gbc-state-to-agent))
+   #:present-gbc-state-to-agent
+
+   ;; Wave 3 Track 2: Linux evdev Gamepad & 60 Hz Rewind Ring Buffer (gamepad-rewind.lisp)
+   #:*gbc-gamepad-mapping* #:*gbc-gamepad-enabled-p*
+   #:gbc-gamepad-available-p #:gbc-gamepad-poll-mask #:gbc-gamepad-device-count
+   #:gbc-gamepad-device-name #:gbc-gamepad-rescan #:gbc-gamepad-close
+   #:gbc-rewind-buffer #:make-gbc-rewind-buffer
+   #:rewind-capacity #:rewind-count #:rewind-interval-frames
+   #:gbc-rewind-push #:gbc-rewind-step-back #:gbc-rewind-clear #:gbc-rewind-can-step-back-p
+
+   ;; Wave 3 Track 3: Stage-1 Deterministic CDL Disassembler & Lockstep Diff (cdl-lifter.lisp)
+   #:+cdl-flag-code+ #:+cdl-flag-data+ #:+cdl-flag-target+
+   #:+cdl-flag-entry+ #:+cdl-flag-bank-switch+
+   #:gbc-cdl-start #:gbc-cdl-stop #:gbc-cdl-reset #:gbc-cdl-active-p
+   #:gbc-cdl-snapshot #:gbc-cdl-stats
+   #:lift-rom-to-chroma #:write-lifted-chroma-file #:gbc-lockstep-diff
+   #:register-gbc-cdl-mcp-tools #:unregister-gbc-cdl-mcp-tools))
