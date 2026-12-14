@@ -1,7 +1,8 @@
 (in-package #:generix.side2-ui)
 
 (export 'open-side2-mission-control :generix.side2)
-(export '(make-side2-workbench-view side2-workbench-badge side2-workbench-poll))
+(export '(make-side2-workbench-view side2-workbench-badge side2-workbench-poll
+          side2-terminal-focused-p set-side2-terminal-focus toggle-side2-terminal-focus))
 
 (defvar *badge-generation* -1)
 (defvar *workbench-badge* "OFF")
@@ -143,6 +144,7 @@ opened a prompt gets the prompt toast only."
    (term-claim-restore :initform nil :accessor term-claim-restore)
    (term-pending-size :initform nil :accessor term-pending-size)
    (term-claimed-size :initform nil :accessor term-claimed-size)
+   (term-focused-p :initform nil :accessor term-focused-p)
    ;; The engine of the last render, for uploads made between renders.
    (render-engine :initform nil :accessor render-engine)
    ;; Hosts bar and layout buttons
@@ -221,6 +223,68 @@ opened a prompt gets the prompt toast only."
   (let ((extent (if (eq (generix.ui::split-orientation node) :horizontal) w h)))
     (when (and (null (ui-sash-position node)) (plusp extent))
       (setf (ui-sash-position node) (floor (* (split-fraction node) (max 0 (- extent 8))))))))
+
+;;; A split that can focus solely on its :first or :second child without
+;;; reparenting widgets or losing its user-dragged sash position.
+(defclass collapsible-split (fraction-split)
+  ((only-child :initform nil :accessor split-only-child)
+   (only-cache :initform nil :accessor split-only-cache)))
+
+(defun %split-focused-child (node)
+  (case (split-only-child node)
+    (:first  (first (ui-children node)))
+    (:second (second (ui-children node)))
+    (otherwise nil)))
+
+(defmethod ui-active-children ((node collapsible-split))
+  (let ((only (%split-focused-child node)))
+    (if only
+        (let ((cached (split-only-cache node)))
+          (unless (and (consp cached) (eq (car cached) only) (null (cdr cached)))
+            (setf (split-only-cache node) (list only)))
+          (split-only-cache node))
+        (call-next-method))))
+
+(defmethod ui-measure ((node collapsible-split) w h)
+  (let ((only (%split-focused-child node)))
+    (if only (ui-measure only w h) (call-next-method))))
+
+(defmethod ui-layout ((node collapsible-split) x y w h)
+  (let ((only (%split-focused-child node)))
+    (if only (ui-layout only x y w h) (call-next-method))))
+
+(defmethod ui-render ((node collapsible-split) canvas theme root)
+  (let ((only (%split-focused-child node)))
+    (if only
+        (when (ui-visible-p only) (ui-render only canvas theme root))
+        (call-next-method))))
+
+(defmethod ui-handle-pointer ((node collapsible-split) phase x y button mods)
+  (if (split-only-child node) nil (call-next-method)))
+
+;;; A tab view whose 24px tab strip can hide while Terminal Focus mode is active.
+(defclass focusable-tab-view (ui-tab-view)
+  ((hide-strip-p :initform nil :accessor tab-strip-hidden-p)))
+
+(defmethod ui-measure ((node focusable-tab-view) w h)
+  (if (tab-strip-hidden-p node)
+      (let ((child (first (ui-active-children node))))
+        (if child (ui-measure child w h) (values 0 0)))
+      (call-next-method)))
+
+(defmethod ui-layout ((node focusable-tab-view) x y w h)
+  (if (tab-strip-hidden-p node)
+      (dolist (child (ui-active-children node)) (ui-layout child x y w h))
+      (call-next-method)))
+
+(defmethod ui-render ((node focusable-tab-view) canvas theme root)
+  (if (tab-strip-hidden-p node)
+      (dolist (child (ui-active-children node))
+        (when (ui-visible-p child) (ui-render child canvas theme root)))
+      (call-next-method)))
+
+(defmethod ui-handle-pointer ((node focusable-tab-view) phase x y button mods)
+  (if (tab-strip-hidden-p node) nil (call-next-method)))
 
 (defun set-text (node text)
   (unless (string= text (ui-label-text node)) (setf (ui-label-text node) text)))
@@ -1224,9 +1288,10 @@ the first buffer with something to review."
                     (side2-daemon-live-p (side2-object-daemon hunk)))))
     (sync-review-watch app buffer)
     ;; The question card gives its room to the review, or to a terminal,
-    ;; unless an agent is asking.
+    ;; unless an agent is asking (Terminal Focus mode always keeps it hidden).
     (let* ((right (widget app :right))
-           (collapse (and (or shown (terminal-shown-p app)) (null (side2-open-prompts)))))
+           (collapse (or (term-focused-p app)
+                         (and (or shown (terminal-shown-p app)) (null (side2-open-prompts))))))
       (unless (eq collapse (and (generix.ui::split-collapsed-p right) t))
         (setf (generix.ui::split-collapsed-p right) collapse)
         (generix.ui::repair-root (ui-root-of right))))
@@ -1447,7 +1512,8 @@ reviewer wrote, and the sandbox verdict if there is a current one."
               :reader term-last-rect)
    ;; True once this widget consumed the input event being dispatched.
    (took-input :initform nil :accessor term-took-input)
-   (on-input :initarg :on-input :initform nil :accessor term-on-input))
+   (on-input :initarg :on-input :initform nil :accessor term-on-input)
+   (on-focus-toggle :initarg :on-focus-toggle :initform nil :accessor term-on-focus-toggle))
   (:default-initargs :focusable-p t :weight 1 :min-w 80 :min-h 40)
   (:documentation "The screen of one attached side2 terminal. Keys typed while
 it has the focus go to the terminal; the wheel and Shift+PageUp/PageDown move
@@ -1655,14 +1721,19 @@ steady path allocates nothing."
   (not (or (logbitp 6 mods) (<= #xffe1 ks #xffee))))
 
 (defmethod ui-handle-key ((node ui-side2-terminal) kc ks mods state)
-  (let ((terminal (term-terminal node)))
-    (when (and terminal (= state 1) (side2-terminal-attached-p terminal))
-      (cond ((logbitp 6 mods) nil)        ; Super chords belong to the desktop
-            ((<= #xffe1 ks #xffee) nil)   ; a modifier on its own
-            ((and (= (logand mods #x0d) 1) (member ks '(#xff55 #xff56)))
-             (side2-scroll-terminal terminal :pages (if (= ks #xff55) 1 -1))
-             (setf (term-took-input node) t))
-            ;; Ctrl+Shift+V and Shift+Insert paste the clipboard.
+  (when (= state 1)
+    ;; Ctrl+Shift+F toggles Terminal Focus mode even if the terminal disconnected.
+    (when (and (= (logand mods #x0d) 5) (member ks '(#x46 #x66)) (term-on-focus-toggle node))
+      (funcall (term-on-focus-toggle node))
+      (return-from ui-handle-key t))
+    (let ((terminal (term-terminal node)))
+      (when (and terminal (side2-terminal-attached-p terminal))
+        (cond ((logbitp 6 mods) nil)        ; Super chords belong to the desktop
+              ((<= #xffe1 ks #xffee) nil)   ; a modifier on its own
+              ((and (= (logand mods #x0d) 1) (member ks '(#xff55 #xff56)))
+               (side2-scroll-terminal terminal :pages (if (= ks #xff55) 1 -1))
+               (setf (term-took-input node) t))
+              ;; Ctrl+Shift+V and Shift+Insert paste the clipboard.
             ((or (and (= (logand mods #x0d) 5) (member ks '(#x56 #x76)))
                  (and (= (logand mods #x0d) 1) (= ks #xff63)))
              (let ((text (and generix.ui::*input-engine*
@@ -1678,7 +1749,7 @@ steady path allocates nothing."
              (multiple-value-bind (sent problem) (side2-send-terminal-key terminal ks mods)
                (when (and (term-on-input node) (or sent problem))
                  (funcall (term-on-input node) sent problem)))
-             (setf (term-took-input node) t))))))
+             (setf (term-took-input node) t)))))))
 
 (defmethod ui-handle-scroll ((node ui-side2-terminal) dx dy discrete)
   (let ((terminal (term-terminal node)))
@@ -1730,10 +1801,12 @@ steady path allocates nothing."
              (case state
                (1 "attaching ...")
                (3 "unavailable")
-               (t (format nil "~Dx~D ~:[observer~;claimed~]   ~:[~D of ~D line~:P back~;~
-                               live tail~2*~]~:[~;   link lost~]"
-                          cols rows (and (eq terminal (term-claim app)) (term-claimed-size app))
-                          (zerop offset) offset total (= state 4))))))))
+               (t (let ((prompts (if (term-focused-p app) (length (side2-open-prompts)) 0)))
+                    (format nil "~Dx~D ~:[observer~;claimed~]   ~:[~D of ~D line~:P back~;~
+                               live tail~2*~]~:[~;   link lost~]~:[~;   [~D prompt~:P waiting]~]"
+                            cols rows (and (eq terminal (term-claim app)) (term-claimed-size app))
+                            (zerop offset) offset total (= state 4)
+                            (plusp prompts) prompts))))))))
 
 (defun set-toggle (node value)
   (unless (eq (and value t) (and (ui-value node) t))
@@ -1753,6 +1826,8 @@ steady path allocates nothing."
       (set-text (widget app :term-status) (terminal-status-text app terminal))
       (set-toggle (widget app :claim-size) (and terminal (eq terminal (term-claim app))))
       (set-toggle (widget app :follow-tail) (and (plusp state) (zerop offset)))
+      (when (widget app :term-focus)
+        (set-toggle (widget app :term-focus) (term-focused-p app)))
       (set-enabled (widget app :claim-size)
                    (and terminal (= state 2) (side2-terminal-alive-p terminal)))
       (set-enabled (widget app :follow-tail) (plusp state)))))
@@ -1881,9 +1956,71 @@ and no new layout this compares two counters."
                 (terminal-paint-dirty app node terminal cols rows state)
                 (ui-invalidate node))))))))
 
+(defun %resolve-mc-app (target)
+  (typecase target
+    (mission-control-app target)
+    (workbench-mission-control (embedded-control target))
+    (t nil)))
+
+(defun side2-terminal-focused-p (target)
+  "True when TARGET's Terminal view is expanded to fill the full Side2 workspace."
+  (let ((app (%resolve-mc-app target)))
+    (and app (not (null (term-focused-p app))))))
+
+(defun set-side2-terminal-focus (target focused-p)
+  "Expand or restore TARGET's Terminal view to fill all of Side2's center UI space."
+  (let ((app (%resolve-mc-app target)))
+    (when app
+      (let* ((on (not (null focused-p)))
+             (tabs (widget app :tabs))
+             (outer (widget app :outer))
+             (right (widget app :right))
+             (body (widget app :body))
+             (root (or (and body (ui-root-of body)) (ui-app-root app))))
+        (when (and on tabs (not (eql (ui-selected-index tabs) *terminal-tab*)))
+          (setf (ui-selected-index tabs) *terminal-tab*
+                (last-tab app) *terminal-tab*))
+        (setf (term-focused-p app) on)
+        (dolist (id '(:toolbar :hosts-bar :chips))
+          (let ((w (widget app id)))
+            (when w (setf (ui-visible-p w) (not on)))))
+        (when (and outer (eq (type-of outer) 'fraction-split))
+          (change-class outer 'collapsible-split))
+        (when (typep outer 'collapsible-split)
+          (setf (split-only-child outer) (if on :second nil)))
+        (when (and right (eq (type-of right) 'fraction-split))
+          (change-class right 'collapsible-split))
+        (when (typep right 'collapsible-split)
+          (setf (split-only-child right) (if on :first nil))
+          (setf (generix.ui::split-collapsed-p right)
+                (or on (and (or (eql (ui-selected-index tabs) *reviewer-tab*)
+                                (terminal-shown-p app))
+                            (null (side2-open-prompts))))))
+        (when (and tabs (eq (type-of tabs) 'ui-tab-view))
+          (change-class tabs 'focusable-tab-view))
+        (when (typep tabs 'focusable-tab-view)
+          (setf (tab-strip-hidden-p tabs) on))
+        (when (widget app :term-focus)
+          (set-toggle (widget app :term-focus) on))
+        (when root
+          (generix.ui::repair-root root)
+          (ui-invalidate root :layout t))
+        (when on
+          (refresh-terminal app)
+          (focus-terminal app))
+        (unless on
+          (refresh-terminal-status app)
+          (when (terminal-shown-p app) (focus-terminal app)))
+        on))))
+
+(defun toggle-side2-terminal-focus (target)
+  "Toggle Side2 Terminal Focus mode on TARGET."
+  (set-side2-terminal-focus target (not (side2-terminal-focused-p target))))
+
 (defun build-terminal (app)
   "The Terminal tab: two header rows for the session and the terminal's screen."
   (let ((view (control app 'ui-side2-terminal :terminal-view
+                       :on-focus-toggle (lambda () (toggle-side2-terminal-focus app))
                        :on-input (lambda (sent problem)
                                    (let ((note (if sent "" (or problem ""))))
                                      (unless (string= note (term-note app))
@@ -1905,6 +2042,9 @@ and no new layout this compares two counters."
                                        (when terminal (side2-scroll-terminal terminal :tail)))
                                      (refresh-terminal-status app)
                                      (focus-terminal app)))
+                  (control app 'ui-toggle :term-focus :label "FOCUS"
+                           :action (lambda (node)
+                                     (set-side2-terminal-focus app (ui-value node))))
                   (control app 'status-badge :term-status :weight 1))
            view))))
 
@@ -2387,7 +2527,9 @@ Activity pairing switch, and with the Terminal tab shown two counters more."
     (let ((tab (ui-selected-index (widget app :tabs))))
       (unless (eql tab (last-tab app))
         (setf (last-tab app) tab
-              (seen-generation app) -1)))
+              (seen-generation app) -1)
+        (when (and (term-focused-p app) (not (eql tab *terminal-tab*)))
+          (set-side2-terminal-focus app nil))))
     (unless (= generation (the fixnum (seen-generation app)))
       (setf (seen-generation app) generation)
       (refresh app)
@@ -2466,15 +2608,15 @@ Activity pairing switch, and with the Terminal tab shown two counters more."
                                      (setf (selected-prompt app) (ui-value n)
                                            (card-key app) :unset)
                                      (refresh-card app))))
-         (tabs (control app 'ui-tab-view :tabs :min-w 120 :min-h 72
+         (tabs (control app 'focusable-tab-view :tabs :min-w 120 :min-h 72
                         :titles (copy-list *tab-titles*)
                         :children (append (mapcar #'scroller (list agents status prompts))
                                           (list (build-reviewer app) (build-terminal app)))))
          (card (make-instance 'ui-scroll-view :weight 1
                               :children (list (control app 'ui-vstack :card))))
-         (right (control app 'fraction-split :right :orientation :vertical :fraction 1/2
+         (right (control app 'collapsible-split :right :orientation :vertical :fraction 1/2
                          :children (list tabs card)))
-         (outer (control app 'fraction-split :outer :fraction 3/10 :weight 1
+         (outer (control app 'collapsible-split :outer :fraction 3/10 :weight 1
                          :children (list (make-instance
                                           'ui-vstack :padding 0 :min-w 80
                                           :children (list (build-layout-bar app)
@@ -2482,19 +2624,21 @@ Activity pairing switch, and with the Terminal tab shown two counters more."
                                                                          :min-w 80 :weight 1
                                                                          :children (list tree))))
                                          right)))
-         (toolbar (strip (button "RECONNECT ALL"
-                                 (lambda ()
-                                   (dolist (endpoint (or (side2-endpoints) (ensure-side2-connection)))
-                                     (invoke-command 'side2-reconnect endpoint)))
-                                 :id :reconnect)
-                         (button "RESNAPSHOT"
-                                 (lambda ()
-                                   (dolist (endpoint (side2-endpoints))
-                                     (invoke-command 'side2-refresh endpoint)))
-                                 :id :resnapshot)
-                         (build-sync-toggle app)
-                         (control app 'status-badge :link)
-                         (control app 'status-badge :detail :weight 1))))
+         (toolbar (control app 'ui-hstack :toolbar
+                           :children
+                           (list (button "RECONNECT ALL"
+                                         (lambda ()
+                                           (dolist (endpoint (or (side2-endpoints) (ensure-side2-connection)))
+                                             (invoke-command 'side2-reconnect endpoint)))
+                                         :id :reconnect)
+                                 (button "RESNAPSHOT"
+                                         (lambda ()
+                                           (dolist (endpoint (side2-endpoints))
+                                             (invoke-command 'side2-refresh endpoint)))
+                                         :id :resnapshot)
+                                 (build-sync-toggle app)
+                                 (control app 'status-badge :link)
+                                 (control app 'status-badge :detail :weight 1)))))
     (when on-pop-out (ui-attach toolbar (button "POP OUT" on-pop-out :id :pop-out)))
     (let ((body (control app 'ui-vstack :body :weight 1 :children
                          (list toolbar (build-hosts-bar app) (control app 'ui-hstack :chips) outer))))
