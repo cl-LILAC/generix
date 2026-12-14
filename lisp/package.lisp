@@ -685,7 +685,7 @@
            #:ui-paint-count #:ui-upload-count #:ui-measure #:ui-layout #:ui-render
            #:ui-hit-test #:ui-handle-key #:ui-handle-pointer #:ui-handle-scroll
            #:ui-mouse-doc #:ui-pointer-action #:ui-repeatable-key-p #:ui-active-children
-           #:ui-vstack #:ui-hstack #:ui-split-pane #:ui-tab-view #:ui-scroll-view
+           #:ui-vstack #:ui-hstack #:ui-split-pane #:split-collapsed-p #:ui-tab-view #:ui-scroll-view
            #:ui-label #:ui-divider #:ui-button #:ui-toggle #:ui-radio-group #:ui-slider
            #:ui-text-input #:ui-presentation-chip #:ui-tree #:ui-table #:ui-sparkline
            #:ui-bar-meter #:meter-maximum #:meter-readout #:meter-color-role
@@ -1119,6 +1119,8 @@
    #:bsp-rotate-tree #:bsp-resize-split-grow #:bsp-resize-split-shrink #:bsp-equalize
    #:brightness-up #:brightness-down #:cycle-layout-mode
    #:unregister-session-poller #:*session-step-pollers* #:*panel-pollers* #:open-session-tool
+   #:register-session-high-rate-hook #:unregister-session-high-rate-hook
+   #:*session-high-rate-hooks* #:session-high-rate-active-p
    #:draw-panel-text
    #:*active-session*
    #:*global-keymap*

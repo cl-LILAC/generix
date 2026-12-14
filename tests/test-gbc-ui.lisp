@@ -426,6 +426,75 @@
                             (progn (funcall open-fn entry) t)
                             (search "subgame.gb" (or (gbc:studio-rom-path app) "")))))))))
 
+      ;; Play Mode (:play), Blinkenlights Mode (:blinkenlights), 60 Hz hook & 0-byte ROM badge
+      (let* ((split (gbc::%studio-widget app :main-split))
+             (screen (gbc::%studio-widget app :screen))
+             (debug-w (ui-w screen)))
+        ;; Cycle :debug -> :play via toolbar MODE button
+        (click-id s win app :btn-mode)
+        (pump s 2)
+        (check "MODE button switches to :play, collapses split, hides debug chrome, and expands LCD"
+               (and (eq :play (gbc:studio-view-mode app))
+                    (split-collapsed-p split)
+                    (not (ui-visible-p (gbc::%studio-widget app :inspector-tabs)))
+                    (not (ui-visible-p (gbc::%studio-widget app :cpu-strip-1)))
+                    (> (ui-w screen) (+ debug-w 200))))
+        ;; Cycle :play -> :blinkenlights via toolbar MODE button
+        (click-id s win app :btn-mode)
+        (pump s 2)
+        (let ((bv (gbc::%studio-widget app :blinken-view)))
+          (gbc:gbc-step-frame m)
+          (gbc:gbc-write-u8 m #xC005 #x42)
+          (gbc::%studio-bump-revision app)
+          (gbc::%studio-sync app)
+          (pump s 2)
+          (check "Blinkenlights mode reveals live front panel and tracks mutating WRAM/register heat"
+                 (and (eq :blinkenlights (gbc:studio-view-mode app))
+                      (not (split-collapsed-p split))
+                      (ui-visible-p (gbc::%studio-widget app :blinken-panel))
+                      (not (ui-visible-p (gbc::%studio-widget app :inspector-tabs)))
+                      (> (ui-w bv) 300)
+                      (> (ui-h bv) 200)
+                      (plusp (gbc::%blinken-wram-writes bv))
+                      (plusp (aref (gbc::%blinken-heat-wram bv) 5)))))
+        ;; F11 toggles into :play and back to :blinkenlights; Ctrl+1 returns to :debug
+        (inject-key s 87 #xFFC8 0 1) (pump s 2)
+        (inject-key s 87 #xFFC8 0 0) (pump s 2)
+        (check "F11 toggles into :play mode from :blinkenlights"
+               (eq :play (gbc:studio-view-mode app)))
+        (inject-key s 87 #xFFC8 0 1) (pump s 2)
+        (inject-key s 87 #xFFC8 0 0) (pump s 2)
+        (check "F11 returns to previous non-play mode (:blinkenlights)"
+               (eq :blinkenlights (gbc:studio-view-mode app)))
+        (inject-key s 10 #x31 4 1) (pump s 2)
+        (inject-key s 10 #x31 4 0) (pump s 2)
+        (check "Ctrl+1 returns cleanly to :debug mode"
+               (and (eq :debug (gbc:studio-view-mode app))
+                    (ui-visible-p (gbc::%studio-widget app :inspector-tabs))
+                    (ui-visible-p (gbc::%studio-widget app :cpu-strip-1))))
+        ;; High-rate 60 Hz session hook is active ONLY while a studio is running
+        (setf (gbc:gbc-running-p m) nil)
+        (let ((paused-hr (session-high-rate-active-p s)))
+          (setf (gbc:gbc-running-p m) t)
+          (let ((running-hr (session-high-rate-active-p s)))
+            (setf (gbc:gbc-running-p m) nil)
+            (check "High-rate 60 Hz session hook is NIL when paused and T while running"
+                   (and (not paused-hr) running-hr)))))
+
+      ;; 0-byte placeholder ROM badge in picker
+      (with-temp-dir (stub-dir "gbc-stub-" :in "build/")
+        (let ((stub-rom (merge-pathnames "shedded.gbc" stub-dir)))
+          (with-open-file (out stub-rom :direction :output :if-exists :supersede
+                                        :element-type '(unsigned-byte 8)))
+          (gbc:gbc-studio-open-rom-picker app :directory stub-dir)
+          (let ((entry (find "shedded.gbc" (gbc:gbc-studio-picker-entries app)
+                             :key (lambda (e) (getf e :name)) :test #'string=)))
+            (check "ROM picker flags 0-byte placeholder ROMs as EMPTY / STUB"
+                   (and entry
+                        (search "EMPTY" (getf entry :size))
+                        (string= "STUB" (getf entry :sym-note)))))
+          (gbc:gbc-studio-close-rom-picker app)))
+
       ;; Restore seeded mock state before optional capture & idle gate
       (gbc:gbc-studio-reset app)
       (loop repeat 5 do (gbc:gbc-studio-step-frame app))

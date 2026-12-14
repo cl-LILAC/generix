@@ -202,6 +202,7 @@ of managed native applications. Foreign clients stay connected. Return SESSION."
 
 (defvar *panel-pollers* nil "Compatibility callbacks taking a Front Panel and monotonic ticks.")
 (defvar *session-step-pollers* nil "Named callbacks invoked with the session before rendering.")
+(defvar *session-high-rate-hooks* nil "Named zero-alloc predicates returning T when 60 Hz event-loop polling is needed.")
 
 (defun unregister-session-poller (name)
   (setf *session-step-pollers* (remove name *session-step-pollers* :key #'car)))
@@ -212,6 +213,24 @@ of managed native applications. Foreign clients stay connected. Return SESSION."
   (unregister-session-poller name)
   (push (cons name fn) *session-step-pollers*)
   name)
+
+(defun unregister-session-high-rate-hook (name)
+  (setf *session-high-rate-hooks* (remove name *session-high-rate-hooks* :key #'car)))
+
+(defun register-session-high-rate-hook (name fn)
+  "Install or replace NAME. Zero-alloc predicate FN returns T while active 60 Hz polling is needed."
+  (check-type fn (or function symbol))
+  (unregister-session-high-rate-hook name)
+  (push (cons name fn) *session-high-rate-hooks*)
+  name)
+
+(defun session-high-rate-active-p (session)
+  (declare (optimize (speed 3) (safety 1)))
+  (let ((hooks *session-high-rate-hooks*))
+    (when hooks
+      (dolist (entry hooks nil)
+        (when (funcall (cdr entry) session)
+          (return t))))))
 
 (defun poll-session-widgets (session)
   (let ((panel (session-front-panel session)))

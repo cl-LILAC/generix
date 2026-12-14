@@ -659,6 +659,17 @@
 (defmethod gbc-load-rom ((m sameboy-machine) path)
   (let* ((h (%require-sameboy-handle m))
          (namestr (sb-ext:native-namestring (merge-pathnames (pathname path)))))
+    (let ((fsize (handler-case
+                     (with-open-file (in namestr :direction :input :element-type '(unsigned-byte 8))
+                       (file-length in))
+                   (error () nil))))
+      (cond
+        ((null fsize)
+         (error "ROM file not found or unreadable: ~A" namestr))
+        ((zerop fsize)
+         (error "ROM file is empty (0 B placeholder — e.g. shedded by rom-autoshed): ~A" namestr))
+        ((< fsize 336)
+         (error "ROM file too small (~D bytes) to contain a Game Boy header: ~A" fsize namestr))))
     (unless (%sameboy-boot-rom-path m)
       (%sameboy-auto-load-boot-rom m))
     (let ((rc (%gx-gbc-load-rom h namestr)))

@@ -21,11 +21,15 @@
   "MRU list of recently loaded .gb/.gbc ROM paths (most recent first, max 16).")
 
 (defparameter *gbc-studio-rom-directories*
-  '(("GBC"   . "~/syncthing/roms/gbc/")
-    ("GB"    . "~/syncthing/roms/gb/")
-    ("BUILD" . "build/")
-    ("HOME"  . "~/"))
+  '(("HOMEBREW" . "~/Repos/homebrew-dev/")
+    ("GBC"      . "~/syncthing/roms/gbc/")
+    ("GB"       . "~/syncthing/roms/gb/")
+    ("BUILD"    . "build/")
+    ("HOME"     . "~/"))
   "Quick-place (LABEL . DIRECTORY) pairs offered in the GBC Studio ROM picker.")
+
+(defparameter *studio-view-modes* #(:debug :play :blinkenlights)
+  "Ordered GBC Studio display modes: full debugger, expanded play view, and Blinkenlights live front panel.")
 
 (defparameter *studio-tabs* #(:cpu :vram :oam :memory :breaks)
   "Ordered inspector tab keywords matching the 5-tab UI-TAB-VIEW.")
@@ -405,6 +409,9 @@
    (selected-object     :initform nil :accessor studio-selected-object)
    (selected-tile-rect  :initform nil :accessor %studio-selected-tile-rect)
    (scale               :initarg :scale :initform 3 :accessor studio-scale)
+   (saved-debug-scale   :initform 3 :accessor %studio-saved-debug-scale)
+   (view-mode           :initarg :view-mode :initform :debug :accessor studio-view-mode)
+   (prev-non-play-mode  :initform :debug :accessor %studio-prev-non-play-mode)
    (rom-path            :initarg :rom-path :initform nil :accessor studio-rom-path)
    (status-message      :initarg :status-message :initform "Ready" :accessor studio-status-message)
    ;; Internal cached state for zero-allocation idle frames
@@ -435,7 +442,8 @@
                          %studio-toggle-bp-at-addr %studio-jump-memory
                          %studio-apply-symbol-filter %studio-handle-shortcut
                          gbc-studio-open-rom-picker gbc-studio-close-rom-picker
-                         gbc-studio-picker-navigate gbc-studio-picker-select))
+                         gbc-studio-picker-navigate gbc-studio-picker-select
+                         gbc-studio-set-view-mode gbc-studio-cycle-view-mode))
 
 (defun %studio-widget (app id)
   "Look up a named widget in APP by ID (O(1) hash table, fallback tree scan)."
@@ -562,12 +570,13 @@
   (let* ((app (screen-app node))
          (inner-w (max +gbc-screen-width+ (- (ui-w node) 12)))
          (inner-h (max +gbc-screen-height+ (- (ui-h node) 12)))
-         (max-fit (max 1 (min 4
+         (max-cap (if (and app (eq (studio-view-mode app) :play)) 8 6))
+         (max-fit (max 1 (min max-cap
                               (floor inner-w +gbc-screen-width+)
                               (floor inner-h +gbc-screen-height+))))
          (req (and app (studio-scale app)))
          (sc (if (integerp req)
-                 (max 1 (min 4 req max-fit))
+                 (max 1 (min max-cap req max-fit))
                  max-fit))
          (bw (* +gbc-screen-width+ sc))
          (bh (* +gbc-screen-height+ sc))
@@ -703,6 +712,18 @@
      (%studio-toggle-bp-at-pc app) t)
     ((and (logbitp 2 mods) (member ks '(#x72 #x52))) ; Ctrl+R
      (gbc-studio-reload-rom app) t)
+    ((and (zerop (logand mods #x4C)) (= ks #xFFC8)) ; F11 toggles Play Mode
+     (gbc-studio-set-view-mode
+      app (if (eq (studio-view-mode app) :play)
+              (%studio-prev-non-play-mode app)
+              :play))
+     t)
+    ((and (logbitp 2 mods) (= ks #x31)) ; Ctrl+1 -> Debug
+     (gbc-studio-set-view-mode app :debug) t)
+    ((and (logbitp 2 mods) (= ks #x32)) ; Ctrl+2 -> Play
+     (gbc-studio-set-view-mode app :play) t)
+    ((and (logbitp 2 mods) (= ks #x33)) ; Ctrl+3 -> Blinkenlights
+     (gbc-studio-set-view-mode app :blinkenlights) t)
     (t nil)))
 
 (defmethod ui-repeatable-key-p ((node ui-gbc-screen) ks mods)
@@ -1166,6 +1187,388 @@
         t))))
 
 ;;; ---------------------------------------------------------------------------
+;;; 9B. Custom Widget 5: UI-GBC-BLINKENLIGHTS (Live Mainframe CPU + Memory Panel)
+;;; ---------------------------------------------------------------------------
+
+(defparameter *blinken-heat-fg*
+  #(#x485566FF #x88A0B8FF #xB87333FF #xCC7E2EFF
+    #xDC8A2BFF #xE8982AFF #xF5A82EFF #xFF9428FF
+    #xFF7C2CFF #xFF6438FF #xFF4C4CFF #xFF5C60FF
+    #xFF7A68FF #xFFB068FF #xFFE08AFF #xFFF8D8FF)
+  "16-level RGBA heat ramp for Blinkenlights mutated bytes (cold slate -> amber -> crimson -> white-gold).")
+
+(defparameter *blinken-heat-bg*
+  #(#x0B0F14FF #x10161EFF #x191815FF #x221B14FF
+    #x2B1E14FF #x362115FF #x422416FF #x4D2418FF
+    #x5A221BFF #x661F20FF #x731C24FF #x821E2AFF
+    #x912630FF #xA03634FF #xAD562EFF #xB87A2AFF)
+  "16-level RGBA cell background heat ramp for Blinkenlights memory grids.")
+
+(defparameter *blinken-reg-names* #("AF" "BC" "DE" "HL" "SP" "PC"))
+(defparameter *blinken-reg-base-colors*
+  #(#xE6A23CFF #x5CB8D8FF #x6CC4A1FF #xB48EE6FF #xE05A6CFF #x4CE07AFF)
+  "Steady-on LED colors for AF, BC, DE, HL, SP, PC.")
+
+(defparameter *blinken-flag-labels* #("Z" "N" "H" "C" "IME" "HLT" "CGB" "2X"))
+(defparameter *blinken-pad-labels*  #("R" "L" "U" "D" "A" "B" "SL" "ST"))
+(defparameter *blinken-hex-chars*   "0123456789ABCDEF")
+
+(defclass ui-gbc-blinkenlights (ui-node)
+  ((app           :initarg :app :reader blinken-app)
+   (mem-base      :initarg :mem-base :initform #xC000 :accessor blinken-mem-base)
+   (cached-rev    :initform -1 :accessor %blinken-cached-rev)
+   (initialized-p :initform nil :accessor %blinken-initialized-p)
+   (prev-regs     :initform (make-array 6 :element-type '(unsigned-byte 16) :initial-element 0)
+                  :reader %blinken-prev-regs)
+   (curr-regs     :initform (make-array 6 :element-type '(unsigned-byte 16) :initial-element 0)
+                  :reader %blinken-curr-regs)
+   (reg-bit-heat  :initform (make-array 96 :element-type '(unsigned-byte 8) :initial-element 0)
+                  :reader %blinken-reg-bit-heat)
+   (prev-wram     :initform (make-array 256 :element-type '(unsigned-byte 8) :initial-element 0)
+                  :reader %blinken-prev-wram)
+   (curr-wram     :initform (make-array 256 :element-type '(unsigned-byte 8) :initial-element 0)
+                  :reader %blinken-curr-wram)
+   (heat-wram     :initform (make-array 256 :element-type '(unsigned-byte 8) :initial-element 0)
+                  :reader %blinken-heat-wram)
+   (prev-oam      :initform (make-array 160 :element-type '(unsigned-byte 8) :initial-element 0)
+                  :reader %blinken-prev-oam)
+   (curr-oam      :initform (make-array 160 :element-type '(unsigned-byte 8) :initial-element 0)
+                  :reader %blinken-curr-oam)
+   (heat-oam      :initform (make-array 160 :element-type '(unsigned-byte 8) :initial-element 0)
+                  :reader %blinken-heat-oam)
+   (prev-io       :initform (make-array 256 :element-type '(unsigned-byte 8) :initial-element 0)
+                  :reader %blinken-prev-io)
+   (curr-io       :initform (make-array 256 :element-type '(unsigned-byte 8) :initial-element 0)
+                  :reader %blinken-curr-io)
+   (heat-io       :initform (make-array 256 :element-type '(unsigned-byte 8) :initial-element 0)
+                  :reader %blinken-heat-io)
+   (hex-byte-strs :initform (let ((v (make-array 256)))
+                              (dotimes (i 256 v)
+                                (setf (aref v i) (format nil "~2,'0X" i))))
+                  :reader %blinken-hex-byte-strs)
+   (row-addr-strs :initform (make-array 16 :initial-element "")
+                  :reader %blinken-row-addr-strs)
+   (row-addr-base :initform -1 :accessor %blinken-row-addr-base)
+   (cached-disasm :initform nil :accessor %blinken-cached-disasm)
+   (active-wram-writes :initform 0 :accessor %blinken-wram-writes)
+   (active-oam-writes  :initform 0 :accessor %blinken-oam-writes)
+   (active-io-writes   :initform 0 :accessor %blinken-io-writes))
+  (:default-initargs :focusable-p nil :min-w 340 :min-h 260 :weight 1)
+  (:documentation "Live jart.dev/blinkenlights-inspired SM83 CPU register LED front panel and mutating memory heat visualizer."))
+
+(defun %blinken-sample-range (machine base prev curr heat count init-p)
+  "Read COUNT bus bytes from BASE into CURR, diff against PREV, and update HEAT decay (0..15).
+Returns number of bytes that changed on this sample."
+  (declare (type (simple-array (unsigned-byte 8) (*)) prev curr heat)
+           (type fixnum base count))
+  (let ((writes 0))
+    (declare (type fixnum writes))
+    (dotimes (i count writes)
+      (let* ((addr (logand (+ base i) #xFFFF))
+             (b (gbc-read-u8 machine addr))
+             (old (aref prev i))
+             (h (aref heat i)))
+        (setf (aref curr i) b)
+        (cond
+          ((not init-p)
+           (setf (aref prev i) b
+                 (aref heat i) 0))
+          ((/= b old)
+           (incf writes)
+           (setf (aref prev i) b
+                 (aref heat i) 15))
+          ((plusp h)
+           (setf (aref heat i) (1- h))))))))
+
+(defun %blinken-ensure-sample (node)
+  "Refresh Blinkenlights snapshots & heat decay once per studio revision (0 B when unchanged)."
+  (let* ((app (blinken-app node))
+         (rev (%studio-state-revision app)))
+    (unless (eql rev (%blinken-cached-rev node))
+      (let* ((m (studio-machine app))
+             (cpu (%studio-cpu app))
+             (init-p (%blinken-initialized-p node))
+             (pregs (%blinken-prev-regs node))
+             (cregs (%blinken-curr-regs node))
+             (rheat (%blinken-reg-bit-heat node)))
+        (when (and m (gbc-open-p m) cpu)
+          (setf (aref cregs 0) (cpu-af cpu)
+                (aref cregs 1) (cpu-bc cpu)
+                (aref cregs 2) (cpu-de cpu)
+                (aref cregs 3) (cpu-hl cpu)
+                (aref cregs 4) (cpu-sp cpu)
+                (aref cregs 5) (cpu-pc cpu))
+          ;; Update 6x16 register bit flip lamps
+          (dotimes (r 6)
+            (let ((cur (aref cregs r))
+                  (old (aref pregs r))
+                  (base-idx (* r 16)))
+              (dotimes (bit 16)
+                (let* ((idx (+ base-idx bit))
+                       (h (aref rheat idx))
+                       (changed-p (and init-p
+                                       (/= (logand (ash cur (- bit)) 1)
+                                           (logand (ash old (- bit)) 1)))))
+                  (cond
+                    (changed-p (setf (aref rheat idx) 15))
+                    ((plusp h) (setf (aref rheat idx) (1- h))))))
+              (setf (aref pregs r) cur)))
+          ;; Update live WRAM page, OAM ($FE00), and IO+HRAM ($FF00) heatmaps
+          (setf (%blinken-wram-writes node)
+                (%blinken-sample-range m (blinken-mem-base node)
+                                       (%blinken-prev-wram node)
+                                       (%blinken-curr-wram node)
+                                       (%blinken-heat-wram node)
+                                       256 init-p)
+                (%blinken-oam-writes node)
+                (%blinken-sample-range m #xFE00
+                                       (%blinken-prev-oam node)
+                                       (%blinken-curr-oam node)
+                                       (%blinken-heat-oam node)
+                                       160 init-p)
+                (%blinken-io-writes node)
+                (%blinken-sample-range m #xFF00
+                                       (%blinken-prev-io node)
+                                       (%blinken-curr-io node)
+                                       (%blinken-heat-io node)
+                                       256 init-p))
+          ;; Refresh row address labels only when mem-base changes
+          (unless (eql (blinken-mem-base node) (%blinken-row-addr-base node))
+            (let ((strs (%blinken-row-addr-strs node))
+                  (base (blinken-mem-base node)))
+              (dotimes (row 16)
+                (setf (aref strs row) (format nil "$~4,'0X" (logand (+ base (* row 16)) #xFFFF))))
+              (setf (%blinken-row-addr-base node) base)))
+          ;; Short 4-instruction live PC trail
+          (let ((insns (%studio-disassemble-range m (cpu-pc cpu) 4)))
+            (setf (%blinken-cached-disasm node)
+                  (loop for insn in insns
+                        collect (%studio-format-instruction insn))))
+          (setf (%blinken-initialized-p node) t
+                (%blinken-cached-rev node) rev))))))
+
+(defun %blinken-set-mem-base (node addr)
+  (let ((a (logand (max 0 (min #xFF00 addr)) #xFF00)))
+    (setf (blinken-mem-base node) a
+          (%blinken-initialized-p node) nil
+          (%blinken-cached-rev node) -1)
+    (ui-invalidate node)))
+
+(defmethod ui-render ((node ui-gbc-blinkenlights) canvas theme root)
+  (%blinken-ensure-sample node)
+  (let* ((app (blinken-app node))
+         (m (studio-machine app))
+         (cpu (%studio-cpu app))
+         (dx (ui-draw-x node root))
+         (dy (ui-draw-y node root))
+         (w (ui-w node))
+         (h (ui-h node))
+         (cr (theme-chrome-ramp theme))
+         (cregs (%blinken-curr-regs node))
+         (rheat (%blinken-reg-bit-heat node))
+         (hex-strs (%blinken-hex-byte-strs node))
+         (y (+ dy 6))
+         (lx (+ dx 8)))
+    ;; Deep obsidian operator console well
+    (canvas-fill-bevel-rect canvas dx dy w h #x090C11FF
+                            (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                            :bevel 2 :sunken-p t)
+    ;; Header strip
+    (canvas-draw-text canvas
+                      (format nil "SM83 FRONT PANEL  FR:~D  ROMX:$~2,'0X  WRAM:~D  VRAM:~D  ~A~:[~; 2x~]"
+                              (cpu-frame-count cpu) (cpu-rom-bank cpu)
+                              (cpu-wram-bank cpu) (cpu-vram-bank cpu)
+                              (if (cpu-cgb-mode-p cpu) "CGB" "DMG")
+                              (cpu-double-speed-p cpu))
+                      lx y #xE6A23CFF :font :mono-small)
+    (incf y 17)
+    ;; 1. 6x16 Register Binary LED Bank
+    (let* ((lamp-area (max 160 (- w 96)))
+           (lamp-w (max 7 (min 15 (floor (- lamp-area 22) 16))))
+           (lamp-h 11)
+           (row-step 15)
+           (lamps-x (+ lx 76)))
+      (dotimes (r 6)
+        (let ((val (aref cregs r))
+              (base-col (aref *blinken-reg-base-colors* r))
+              (base-idx (* r 16)))
+          (canvas-draw-text canvas (aref *blinken-reg-names* r) lx y base-col :font :mono-bold)
+          (canvas-draw-text canvas (format nil "$~4,'0X" val) (+ lx 22) y #xD6DFE8FF :font :mono-small)
+          (dotimes (i 16)
+            (let* ((bit (- 15 i))
+                   (on-p (logbitp bit val))
+                   (heat (aref rheat (+ base-idx bit)))
+                   (nibble-gap (* (floor i 4) 5))
+                   (byte-gap (if (>= i 8) 4 0))
+                   (bx (+ lamps-x (* i (+ lamp-w 1)) nibble-gap byte-gap))
+                   (fill (cond
+                           ((and on-p (>= heat 10)) #xFFF6CCFF)
+                           ((and on-p (>= heat 4))  #xFFB84DFF)
+                           (on-p                    base-col)
+                           ((>= heat 8)             #x4A2630FF)
+                           ((>= heat 3)             #x272028FF)
+                           (t                       #x161C24FF))))
+              (canvas-fill-rect canvas bx y lamp-w lamp-h fill)
+              (when on-p
+                (canvas-fill-rect canvas (+ bx 1) (+ y 1) (max 1 (- lamp-w 2)) 2 #xFFFFFF55)))))
+        (incf y row-step)))
+    (incf y 4)
+    ;; 2. CPU Flags + Joypad Live Lamps + LY Scanline Bar
+    (let ((flag-bits (vector (cpu-flag-z-p cpu) (cpu-flag-n-p cpu) (cpu-flag-h-p cpu) (cpu-flag-c-p cpu)
+                             (cpu-ime-p cpu) (cpu-halted-p cpu) (cpu-cgb-mode-p cpu) (cpu-double-speed-p cpu)))
+          (pad-mask (if (and m (gbc-open-p m)) (gbc-key-mask m) 0))
+          (fx lx))
+      (dotimes (i 8)
+        (let* ((lbl (aref *blinken-flag-labels* i))
+               (on (aref flag-bits i))
+               (bw (+ 10 (* (length lbl) 6))))
+          (canvas-fill-rect canvas fx y bw 14 (if on #x2C4A34FF #x141A22FF))
+          (canvas-stroke-rect canvas fx y bw 14 1 (if on #x5EE08AFF #x26303CFF))
+          (canvas-draw-text canvas lbl (+ fx 5) (+ y 1)
+                            (if on #xE8FFF0FF #x526072FF) :font :mono-small)
+          (incf fx (+ bw 3))))
+      (incf fx 6)
+      (when (< (+ fx 160) (+ dx w -6))
+        (dotimes (i 8)
+          (let* ((lbl (aref *blinken-pad-labels* i))
+                 (on (logbitp i pad-mask))
+                 (bw (+ 6 (* (length lbl) 6))))
+            (when (< (+ fx bw) (+ dx w -6))
+              (canvas-fill-rect canvas fx y bw 14 (if on #x7A2432FF #x141A22FF))
+              (canvas-stroke-rect canvas fx y bw 14 1 (if on #xFF6B7AFF #x26303CFF))
+              (canvas-draw-text canvas lbl (+ fx 3) (+ y 1)
+                                (if on #xFFF0F2FF #x526072FF) :font :mono-small)
+              (incf fx (+ bw 2)))))))
+    (incf y 18)
+    ;; LY scanline gauge
+    (let* ((ly (cpu-ly cpu))
+           (bar-w (max 80 (- w 96)))
+           (fill-w (min bar-w (floor (* bar-w ly) 153)))
+           (vblank-p (>= ly 144)))
+      (canvas-draw-text canvas (format nil "LY:~3D" ly) lx (- y 1)
+                        (if vblank-p #xFF6070FF #x88A0B8FF) :font :mono-small)
+      (canvas-fill-rect canvas (+ lx 56) (+ y 2) bar-w 8 #x141A22FF)
+      (canvas-fill-rect canvas (+ lx 56) (+ y 2) fill-w 8 (if vblank-p #xE0485AFF #x46B8D8FF)))
+    (incf y 15)
+    ;; 3. Live OAM (40x4) + IO/HRAM (16x16) Activity Heat Matrices
+    (let* ((mat-h 74)
+           (oam-w (min 248 (floor (- w 24) 2)))
+           (io-x (+ lx oam-w 12))
+           (io-w (max 80 (- (+ dx w -8) io-x)))
+           (oam-curr (%blinken-curr-oam node))
+           (oam-heat (%blinken-heat-oam node))
+           (io-curr (%blinken-curr-io node))
+           (io-heat (%blinken-heat-io node)))
+      (canvas-draw-text canvas (format nil "OAM $FE00 (~DΔ)" (%blinken-oam-writes node))
+                        lx y #x6CC4A1FF :font :mono-small)
+      (canvas-draw-text canvas (format nil "IO/HRAM $FF00 (~DΔ)" (%blinken-io-writes node))
+                        io-x y #xB48EE6FF :font :mono-small)
+      (incf y 14)
+      ;; OAM: 20 sprites x 2 rows (each sprite = 4 bytes Y,X,T,F)
+      (let ((cw (max 3 (floor (- oam-w 4) 20)))
+            (ch 7))
+        (dotimes (sp 40)
+          (let* ((col (mod sp 20))
+                 (row-grp (floor sp 20))
+                 (sx (+ lx (* col cw)))
+                 (sy (+ y (* row-grp (+ (* 4 ch) 4)))))
+            (dotimes (b 4)
+              (let* ((idx (+ (* sp 4) b))
+                     (val (aref oam-curr idx))
+                     (ht (aref oam-heat idx))
+                     (col-c (cond
+                              ((plusp ht) (aref *blinken-heat-fg* ht))
+                              ((plusp val) #x2A5248FF)
+                              (t #x141A22FF))))
+                (canvas-fill-rect canvas sx (+ sy (* b ch)) (max 2 (1- cw)) (max 2 (1- ch)) col-c))))))
+      ;; IO + HRAM: 32 cols x 8 rows = 256 bytes
+      (let ((cw (max 4 (floor (- io-w 4) 32)))
+            (ch 7))
+        (dotimes (i 256)
+          (let* ((col (mod i 32))
+                 (row (floor i 32))
+                 (val (aref io-curr i))
+                 (ht (aref io-heat i))
+                 (col-c (cond
+                          ((plusp ht) (aref *blinken-heat-fg* ht))
+                          ((plusp val) (if (>= i #x80) #x3D3566FF #x26445CFF))
+                          (t #x141A22FF))))
+            (canvas-fill-rect canvas (+ io-x (* col cw)) (+ y (* row ch))
+                              (max 2 (1- cw)) (max 2 (1- ch)) col-c))))
+      (incf y (- mat-h 12)))
+    ;; 4. Live Mutating Memory Hex + ASCII Dump (16x16 bytes = 256 bytes)
+    (let* ((mem-curr (%blinken-curr-wram node))
+           (mem-heat (%blinken-heat-wram node))
+           (addr-strs (%blinken-row-addr-strs node))
+           (disasm-reserve 74)
+           (max-hex-y (- (+ dy h) disasm-reserve))
+           (row-h 15)
+           (hex-x (+ lx 46))
+           (cell-w (max 16 (min 21 (floor (- w 168) 16))))
+           (ascii-x (+ hex-x (* 16 cell-w) 8)))
+      (canvas-draw-text canvas
+                        (format nil "LIVE MEMORY $~4,'0X..$~4,'0X  (~DΔ/frame · scroll to pan)"
+                                (blinken-mem-base node)
+                                (logand (+ (blinken-mem-base node) #xFF) #xFFFF)
+                                (%blinken-wram-writes node))
+                        lx y #xE6A23CFF :font :mono-small)
+      (incf y 15)
+      (dotimes (row 16)
+        (when (> (+ y row-h) max-hex-y)
+          (return))
+        (canvas-draw-text canvas (aref addr-strs row) lx y #x5C6E82FF :font :mono-small)
+        (dotimes (col 16)
+          (let* ((idx (+ (* row 16) col))
+                 (b (aref mem-curr idx))
+                 (ht (aref mem-heat idx))
+                 (cx (+ hex-x (* col cell-w) (if (>= col 8) 4 0)))
+                 (fg (cond
+                       ((plusp ht) (aref *blinken-heat-fg* ht))
+                       ((plusp b)  #x98B0C8FF)
+                       (t          #x34404EFF))))
+            (when (>= ht 2)
+              (canvas-fill-rect canvas (- cx 1) (- y 1) (- cell-w 1) (- row-h 1)
+                                (aref *blinken-heat-bg* ht)))
+            (canvas-draw-text canvas (aref hex-strs b) cx y fg :font :mono-small)))
+        ;; Compact ASCII column if width permits
+        (when (< (+ ascii-x 96) (+ dx w -6))
+          (let ((asc (make-string 16 :initial-element #\.)))
+            (dotimes (col 16)
+              (let ((b (aref mem-curr (+ (* row 16) col))))
+                (setf (char asc col) (if (<= 32 b 126) (code-char b) #\.))))
+            (canvas-draw-text canvas asc ascii-x y #x687C94FF :font :mono-small)))
+        (incf y row-h))
+      ;; 5. Live PC Instruction Ticker (bottom strip)
+      (let ((py (max (+ y 4) (- (+ dy h) 68))))
+        (canvas-fill-rect canvas (+ dx 4) py (- w 8) 1 #x242E3AFF)
+        (incf py 4)
+        (loop for line in (%blinken-cached-disasm node)
+              for idx from 0 below 4
+              while (<= (+ py 13) (+ dy h -4)) do
+                (when (zerop idx)
+                  (canvas-fill-rect canvas (+ dx 4) (- py 1) (- w 8) 14 #x182C22FF))
+                (canvas-draw-text canvas (if (zerop idx) ">" " ") lx py #x4CE07AFF :font :mono-bold)
+                (canvas-draw-text canvas line (+ lx 10) py
+                                  (if (zerop idx) #xA8FFB8FF #x7C90A6FF) :font :mono-small)
+                (incf py 14))))))
+
+(defmethod ui-handle-scroll ((node ui-gbc-blinkenlights) dx dy discrete)
+  (declare (ignore dx))
+  (let ((steps (win:normalize-scroll-steps dy discrete)))
+    (when (/= steps 0)
+      (%blinken-set-mem-base node (+ (blinken-mem-base node) (* steps #x100)))
+      t)))
+
+(defmethod ui-handle-pointer ((node ui-gbc-blinkenlights) phase x y button mods)
+  (declare (ignore x y button mods))
+  ;; Keep keyboard focus on :screen so the user can keep playing seamlessly!
+  (when (eq phase :press)
+    (let ((screen (%studio-widget (blinken-app node) :screen)))
+      (when screen
+        (ui-focus (ui-app-root (blinken-app node)) screen)))
+    t))
+
+;;; ---------------------------------------------------------------------------
 ;;; 10. Core Studio Actions & Public Control API
 ;;; ---------------------------------------------------------------------------
 
@@ -1368,38 +1771,116 @@ When SELECT is true (default), selects the hit live object on APP."
                 (slot-value run-btn 'generix.ui::primary) (and running t))
           (ui-invalidate run-btn))))
     (%studio-set-label app :btn-scale (if (integerp sc) (format nil "SCALE ~Dx" sc) "SCALE AUTO"))
+    (%studio-set-label app :btn-mode
+                       (case (studio-view-mode app)
+                         (:play "MODE: PLAY")
+                         (:blinkenlights "MODE: BLINK")
+                         (otherwise "MODE: DEBUG")))
     (%studio-set-label app :toolbar-status
                        (format nil "~A  [~A]  ~A"
                                rom (if running "RUN" "PAUSED") (studio-status-message app)))
-    (%studio-set-label app :cpu-strip-1
-                       (format nil "PC:$~4,'0X AF:$~4,'0X BC:$~4,'0X DE:$~4,'0X HL:$~4,'0X SP:$~4,'0X"
-                               (cpu-pc cpu) (cpu-af cpu) (cpu-bc cpu)
-                               (cpu-de cpu) (cpu-hl cpu) (cpu-sp cpu)))
-    (%studio-set-label app :cpu-strip-2
-                       (format nil "LY:~3,'0D ROM:~2,'0X WRAM:~D VRAM:~D [~A] FR:~D"
-                               (cpu-ly cpu) (cpu-rom-bank cpu) (cpu-wram-bank cpu)
-                               (cpu-vram-bank cpu) (%format-cpu-flags cpu)
-                               (cpu-frame-count cpu)))
+    (when (eq (studio-view-mode app) :debug)
+      (%studio-set-label app :cpu-strip-1
+                         (format nil "PC:$~4,'0X AF:$~4,'0X BC:$~4,'0X DE:$~4,'0X HL:$~4,'0X SP:$~4,'0X"
+                                 (cpu-pc cpu) (cpu-af cpu) (cpu-bc cpu)
+                                 (cpu-de cpu) (cpu-hl cpu) (cpu-sp cpu)))
+      (%studio-set-label app :cpu-strip-2
+                         (format nil "LY:~3,'0D ROM:~2,'0X WRAM:~D VRAM:~D [~A] FR:~D"
+                                 (cpu-ly cpu) (cpu-rom-bank cpu) (cpu-wram-bank cpu)
+                                 (cpu-vram-bank cpu) (%format-cpu-flags cpu)
+                                 (cpu-frame-count cpu))))
     (let ((screen (%studio-widget app :screen)))
       (when screen (ui-invalidate screen)))
+    (when (eq (studio-view-mode app) :blinkenlights)
+      (let ((bl (%studio-widget app :blinken-view)))
+        (when bl (ui-invalidate bl))))
     ;; Sync active tab (or all tabs on :force t at startup)
-    (when (or force (eq (studio-active-tab app) :cpu))
+    (when (or force (and (eq (studio-view-mode app) :debug) (eq (studio-active-tab app) :cpu)))
       (let ((cv (%studio-widget app :cpu-view)))
         (when cv (ui-invalidate cv))))
-    (when (or force (eq (studio-active-tab app) :vram))
+    (when (or force (and (eq (studio-view-mode app) :debug) (eq (studio-active-tab app) :vram)))
       (let ((ts (%studio-widget app :tileset))
             (pl (%studio-widget app :palettes)))
         (when ts (ui-invalidate ts))
         (when pl (ui-invalidate pl))))
-    (when (or force (eq (studio-active-tab app) :oam))
+    (when (or force (and (eq (studio-view-mode app) :debug) (eq (studio-active-tab app) :oam)))
       (%studio-sync-oam-table app))
-    (when (or force (eq (studio-active-tab app) :memory))
+    (when (or force (and (eq (studio-view-mode app) :debug) (eq (studio-active-tab app) :memory)))
       (%studio-sync-symbols-table app)
       (let ((hv (%studio-widget app :hex-view)))
         (when hv (ui-invalidate hv))))
-    (when (or force (eq (studio-active-tab app) :breaks))
+    (when (or force (and (eq (studio-view-mode app) :debug) (eq (studio-active-tab app) :breaks)))
       (%studio-sync-breaks-tab app)))
   app)
+
+(defun gbc-studio-set-view-mode (app mode)
+  "Switch GBC Studio view mode between :DEBUG (5-tab inspector), :PLAY (expanded full-window LCD),
+and :BLINKENLIGHTS (live play + mainframe CPU/memory front panel)."
+  (unless (find mode *studio-view-modes*)
+    (error "Unknown GBC Studio view mode: ~S (expected :DEBUG, :PLAY, or :BLINKENLIGHTS)" mode))
+  (let* ((old (studio-view-mode app))
+         (split (%studio-widget app :main-split))
+         (tabs (%studio-widget app :inspector-tabs))
+         (blink-panel (%studio-widget app :blinken-panel))
+         (chip (%studio-widget app :selection-chip))
+         (strip1 (%studio-widget app :cpu-strip-1))
+         (strip2 (%studio-widget app :cpu-strip-2))
+         (screen (%studio-widget app :screen)))
+    (unless (eq old :play)
+      (setf (%studio-prev-non-play-mode app) old))
+    (when (and (eq old :debug) (not (eq mode :debug)))
+      (setf (%studio-saved-debug-scale app) (studio-scale app)))
+    (setf (studio-view-mode app) mode)
+    (case mode
+      (:debug
+       (setf (studio-scale app) (%studio-saved-debug-scale app))
+       (when chip (setf (ui-visible-p chip) t))
+       (when strip1 (setf (ui-visible-p strip1) t))
+       (when strip2 (setf (ui-visible-p strip2) t))
+       (when tabs (setf (ui-visible-p tabs) t))
+       (when blink-panel (setf (ui-visible-p blink-panel) nil))
+       (when split
+         (setf (split-collapsed-p split) nil)
+         (ui-invalidate split :layout t))
+       (setf (studio-status-message app) "Debug mode"))
+      (:play
+       ;; Maximize LCD cleanly to fit the whole window
+       (setf (studio-scale app) nil)
+       (when chip (setf (ui-visible-p chip) nil))
+       (when strip1 (setf (ui-visible-p strip1) nil))
+       (when strip2 (setf (ui-visible-p strip2) nil))
+       (when tabs (setf (ui-visible-p tabs) nil))
+       (when blink-panel (setf (ui-visible-p blink-panel) nil))
+       (when split
+         (setf (split-collapsed-p split) t)
+         (ui-invalidate split :layout t))
+       (setf (studio-status-message app) "Play mode (F11 to exit)"))
+      (:blinkenlights
+       ;; Live play on the left + mainframe Blinkenlights panel on the right
+       (setf (studio-scale app) nil)
+       (when chip (setf (ui-visible-p chip) nil))
+       (when strip1 (setf (ui-visible-p strip1) nil))
+       (when strip2 (setf (ui-visible-p strip2) nil))
+       (when tabs (setf (ui-visible-p tabs) nil))
+       (when blink-panel (setf (ui-visible-p blink-panel) t))
+       (when split
+         (setf (split-collapsed-p split) nil)
+         (ui-invalidate split :layout t))
+       (let ((bv (%studio-widget app :blinken-view)))
+         (when bv
+           (setf (%blinken-cached-rev bv) -1)
+           (ui-invalidate bv)))
+       (setf (studio-status-message app) "Blinkenlights mode")))
+    (when (and screen (not (gbc-studio-picker-open-p app)))
+      (ui-focus (ui-app-root app) screen))
+    (%studio-sync app :force (eq mode :debug))
+    mode))
+
+(defun gbc-studio-cycle-view-mode (app)
+  "Cycle GBC Studio view mode: :DEBUG -> :PLAY -> :BLINKENLIGHTS -> :DEBUG."
+  (let* ((idx (or (position (studio-view-mode app) *studio-view-modes*) 0))
+         (next (aref *studio-view-modes* (mod (1+ idx) (length *studio-view-modes*)))))
+    (gbc-studio-set-view-mode app next)))
 
 (defun gbc-studio-load-rom (app path &key sym-path)
   "Load a .gb/.gbc ROM from PATH into APP's machine, auto-loading adjacent symbols when available."
@@ -1776,8 +2257,12 @@ Returns a plist (:TITLE :CGB-MODE :MBC :ROM-KIB :RAM-KIB :HEADER-OK-P :FILE-BYTE
                             :path f
                             :name fname
                             :type ext
-                            :size (%format-human-bytes fsize)
-                            :sym-note (if (and sym (probe-file sym)) "+sym" "-"))
+                            :file-bytes (or fsize 0)
+                            :size (if (eql fsize 0) "0 B (EMPTY)" (%format-human-bytes fsize))
+                            :sym-note (cond
+                                        ((eql fsize 0) "STUB")
+                                        ((and sym (probe-file sym)) "+sym")
+                                        (t "-")))
                       entries)))))))
     (nreverse entries)))
 
@@ -1820,17 +2305,21 @@ Returns a plist (:TITLE :CGB-MODE :MBC :ROM-KIB :RAM-KIB :HEADER-OK-P :FILE-BYTE
                 (getf sel :name)))
        ((eq (getf sel :kind) :file)
         (let* ((p (namestring (getf sel :path)))
+               (fbytes (getf sel :file-bytes))
                (hdr (gbc-read-rom-header-summary p)))
-          (if hdr
-              (format nil "~A  [~A | ~A | ~D KiB~@[ | RAM ~D KiB~]~:[ | BAD HDR~;~]]  — ~A"
-                      (getf hdr :title)
-                      (string-upcase (symbol-name (getf hdr :cgb-mode)))
-                      (getf hdr :mbc)
-                      (getf hdr :rom-kib)
-                      (when (plusp (getf hdr :ram-kib)) (getf hdr :ram-kib))
-                      (getf hdr :header-ok-p)
-                      p)
-              (format nil "File: ~A" p))))
+          (cond
+            ((eql fbytes 0)
+             (format nil "EMPTY 0 B PLACEHOLDER (shedded by rom-autoshed) — ~A  [try HOMEBREW or CHROMA]" p))
+            (hdr
+             (format nil "~A  [~A | ~A | ~D KiB~@[ | RAM ~D KiB~]~:[ | BAD HDR~;~]]  — ~A"
+                     (getf hdr :title)
+                     (string-upcase (symbol-name (getf hdr :cgb-mode)))
+                     (getf hdr :mbc)
+                     (getf hdr :rom-kib)
+                     (when (plusp (getf hdr :ram-kib)) (getf hdr :ram-kib))
+                     (getf hdr :header-ok-p)
+                     p))
+            (t (format nil "File: ~A" p)))))
        (t (format nil "Directory: ~A" (namestring (getf sel :path))))))))
 
 (defun %studio-picker-refresh (app)
@@ -2050,9 +2539,22 @@ already-selected ROM row, or clicking any directory), loads or enters it."
     (gbc-studio-tick nil))
   nil)
 
+(defun %gbc-studio-running-any-p (session)
+  (declare (ignore session) (optimize (speed 3) (safety 1)))
+  (let ((studios *gbc-studios*))
+    (when studios
+      (dolist (app studios nil)
+        (let ((m (studio-machine app)))
+          (when (and m (gbc-running-p m) (gbc-open-p m))
+            (return t)))))))
+
 (let ((register (find-symbol "REGISTER-SESSION-POLLER" :generix.session)))
   (when (and register (fboundp register))
     (funcall register :gbc-studio '%poll-gbc-studios)))
+
+(let ((register-hr (find-symbol "REGISTER-SESSION-HIGH-RATE-HOOK" :generix.session)))
+  (when (and register-hr (fboundp register-hr))
+    (funcall register-hr :gbc-studio '%gbc-studio-running-any-p)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 12. GBC-STUDIO-APP Construction, Key Dispatch & Lifecycle
@@ -2096,6 +2598,7 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                           (btn :btn-step "STEP" (lambda () (gbc-studio-step-instruction app)))
                           (btn :btn-reset "RESET" (lambda () (gbc-studio-reset app)))
                           (btn :btn-reload "RELOAD" (lambda () (gbc-studio-reload-rom app)))
+                          (btn :btn-mode "MODE: DEBUG" (lambda () (gbc-studio-cycle-view-mode app)))
                           (btn :btn-scale "SCALE 3x" (lambda () (%studio-cycle-scale app)))
                           (btn :btn-save0 "SAVE 0" (lambda () (%studio-save-slot app 0)))
                           (btn :btn-load0 "LOAD 0" (lambda () (%studio-load-slot app 0)))
@@ -2232,13 +2735,41 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                          (reg (make-instance 'gbc-mono-strip :id :stop-event-1 :text ""))
                                          (reg (make-instance 'gbc-mono-strip :id :stop-event-2 :text ""))
                                          stop-chip))))
-             ;; Right Pane: 5-Tab Inspector
+             ;; Right Pane A: 5-Tab Inspector (visible in :debug mode)
              (tabs
                (reg (make-instance 'gbc-inspector-tabs
                                    :id :inspector-tabs :app app :min-w 360
                                    :titles *studio-tab-titles*
                                    :selected-index (or (position (studio-active-tab app) *studio-tabs*) 0)
                                    :children (list tab-cpu tab-vram tab-oam tab-memory tab-breaks))))
+             ;; Right Pane B: Blinkenlights Mainframe Front Panel (visible in :blinkenlights mode)
+             (blinken-view
+               (reg (make-instance 'ui-gbc-blinkenlights :id :blinken-view :app app)))
+             (blinken-panel
+               (reg (make-instance 'ui-vstack
+                                   :id :blinken-panel
+                                   :visible-p nil
+                                   :weight 1
+                                   :min-w 360
+                                   :padding 4
+                                   :gap 4
+                                   :children
+                                   (list (row (list (lbl :blinken-hdr "BLINKENLIGHTS" :weight 1)
+                                                    (btn :btn-bl-c000 "$C000" (lambda () (%blinken-set-mem-base blinken-view #xC000)))
+                                                    (btn :btn-bl-c100 "$C100" (lambda () (%blinken-set-mem-base blinken-view #xC100)))
+                                                    (btn :btn-bl-d000 "$D000" (lambda () (%blinken-set-mem-base blinken-view #xD000)))
+                                                    (btn :btn-bl-fe00 "OAM"   (lambda () (%blinken-set-mem-base blinken-view #xFE00)))
+                                                    (btn :btn-bl-ff00 "IO/HR" (lambda () (%blinken-set-mem-base blinken-view #xFF00))))
+                                              :gap 3)
+                                         blinken-view))))
+             (right-pane
+               (reg (make-instance 'ui-vstack
+                                   :id :right-pane
+                                   :min-w 360
+                                   :weight 1
+                                   :padding 0
+                                   :gap 0
+                                   :children (list tabs blinken-panel))))
              ;; Inline ROM File Picker Panel (hidden by default; swaps with :main-split on OPEN / Ctrl+O)
              (picker-dir-input
                (reg (make-instance 'ui-text-input
@@ -2330,7 +2861,7 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                    :orientation :horizontal
                                    :sash-position 510
                                    :weight 1
-                                   :children (list left-pane tabs)))))
+                                   :children (list left-pane right-pane)))))
         (ui-attach (ui-app-root app)
                    (make-instance 'ui-vstack :padding 6 :gap 5
                                   :children (list toolbar (make-instance 'ui-divider) picker-panel split)))
