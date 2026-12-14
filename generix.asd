@@ -162,6 +162,16 @@
     :serial t
     :components ((:file "agentic")))))
 
+(asdf:defsystem "generix/agent-bus"
+  :description "System MCP endpoint, local agent discovery and Merge Master worktree trains"
+  :version "0.1.0"
+  :depends-on ("generix/core" "generix/agentic")
+  :components
+  ((:module "apps/agent-bus"
+    :serial t
+    :components ((:file "bus")
+                 (:file "merge-master")))))
+
 (asdf:defsystem "generix/hardware-rack"
   :description "Hardware Rack for audio, displays, power, networking and Bluetooth"
   :version "0.1.0"
@@ -272,6 +282,7 @@
                "generix/nyxt-bridge"
                "generix/displays"
                "generix/agentic"
+               "generix/agent-bus"
                "generix/hardware-rack"
                "generix/gbc-studio"
                "generix/image-studio"
