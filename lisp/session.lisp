@@ -2027,7 +2027,11 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
                (let* ((pkg (find-package :generix.nyxt-bridge))
                       (fn (and pkg (find-symbol "NYXT-START-EVENT-LISTENER" pkg))))
                  (when (and fn (fboundp fn))
-                   (ignore-errors (funcall fn :sync-if-present-p t)))))
+                   (ignore-errors (funcall fn :sync-if-present-p t))))
+               (let* ((wb-pkg (find-package :generix.workbench))
+                      (wb-fn (and wb-pkg (find-symbol "START-WORKBENCH-MCP-SERVER" wb-pkg))))
+                 (when (and wb-fn (fboundp wb-fn))
+                   (ignore-errors (funcall wb-fn)))))
              (setf completed-p t)
              session)
         (unless completed-p
@@ -2040,6 +2044,10 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
       (let* ((pkg (find-package :generix.nyxt-bridge))
              (fn (and pkg (find-symbol "NYXT-STOP-EVENT-LISTENER" pkg))))
         (when (and fn (fboundp fn)) (funcall fn))))
+    (ignore-errors
+      (let* ((wb-pkg (find-package :generix.workbench))
+             (wb-fn (and wb-pkg (find-symbol "STOP-WORKBENCH-MCP-SERVER" wb-pkg))))
+        (when (and wb-fn (fboundp wb-fn)) (funcall wb-fn))))
     (ignore-errors (generix.side2:side2-set-wake-callback 0 0))
     (ignore-errors (generix.side2:side2-disconnect-all))
     (when (eq session *active-session*) (setf *inspection-mode-p* nil))
