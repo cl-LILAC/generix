@@ -10,7 +10,8 @@
             meta-run-parse-query meta-run-refresh-candidates meta-run-execute-selected
             meta-run-window meta-run-window-p meta-run-close-if-open open-meta-run meta-run-open-with-prefix
             open-command-palette open-run-launcher
-            *meta-run-categories* *meta-run-result-limit*
+            *meta-run-categories* *meta-run-result-limit* *palette-result-limit*
+            *project-files-cache-ttl-sec* invalidate-project-files-cache
             candidate-badge readline-edit list-home-files refresh-home-files)))
 
 ;;; ---------------------------------------------------------------------------
@@ -251,23 +252,45 @@ Launcher have always listed equal scores."
     (setf scored (stable-sort scored #'> :key #'car))
     (mapcar #'cdr (if (and limit (> (length scored) limit)) (subseq scored 0 limit) scored))))
 
-(defun %collect-project-files ()
-  "Collect source files under the :generix repository root for instant fuzzy file opening."
-  (let ((root (ignore-errors (asdf:system-source-directory :generix)))
-        (files '()))
-    (when root
-      (dolist (pat '("lisp/*.lisp" "apps/*/*.lisp" "c/*.c" "c/*.cpp" "c/*.h" "tests/*.lisp" "docs/*.md" "scripts/*"
-                     "Makefile" "README.md" "generix.asd"))
-        (dolist (p (ignore-errors (directory (merge-pathnames pat root))))
-          (unless (uiop:directory-pathname-p p)
-            (let* ((full (namestring p))
-                   (rstr (namestring root))
-                   (rel (if (and (>= (length full) (length rstr))
-                                 (string= rstr (subseq full 0 (length rstr))))
-                            (subseq full (length rstr))
-                            (file-namestring p))))
-              (push (cons rel p) files))))))
-    (sort files #'string< :key #'car)))
+(defvar *project-files-cache* nil
+  "Cached list of (REL-PATH . PATHNAME) pairs for :generix repository files.")
+(defvar *project-files-cache-ts* 0
+  "Internal real time when *PROJECT-FILES-CACHE* was last populated.")
+(defparameter *project-files-cache-ttl-sec* 30
+  "Seconds to reuse *PROJECT-FILES-CACHE* before re-globbing repository directories.")
+
+(defun invalidate-project-files-cache ()
+  "Invalidate cached project file entries so the next palette refresh re-scans the repo."
+  (setf *project-files-cache* nil
+        *project-files-cache-ts* 0))
+
+(defun %collect-project-files (&key force)
+  "Collect source files under the :generix repository root for instant fuzzy file opening.
+Results are cached for *PROJECT-FILES-CACHE-TTL-SEC* seconds unless FORCE is true."
+  (let* ((now (get-internal-real-time))
+         (ttl (* *project-files-cache-ttl-sec* internal-time-units-per-second)))
+    (when (and (not force)
+               *project-files-cache*
+               (plusp *project-files-cache-ts*)
+               (< (- now *project-files-cache-ts*) ttl))
+      (return-from %collect-project-files *project-files-cache*))
+    (let ((root (ignore-errors (asdf:system-source-directory :generix)))
+          (files '()))
+      (when root
+        (dolist (pat '("lisp/*.lisp" "apps/*/*.lisp" "c/*.c" "c/*.cpp" "c/*.h" "tests/*.lisp" "docs/*.md" "scripts/*"
+                       "Makefile" "README.md" "generix.asd"))
+          (dolist (p (ignore-errors (directory (merge-pathnames pat root))))
+            (unless (uiop:directory-pathname-p p)
+              (let* ((full (namestring p))
+                     (rstr (namestring root))
+                     (rel (if (and (>= (length full) (length rstr))
+                                   (string= rstr (subseq full 0 (length rstr))))
+                              (subseq full (length rstr))
+                              (file-namestring p))))
+                (push (cons rel p) files))))))
+      (setf *project-files-cache* (sort files #'string< :key #'car)
+            *project-files-cache-ts* now)
+      *project-files-cache*)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 2. Floating Command / File / Symbol / Buffer Palette Application
@@ -310,12 +333,17 @@ Launcher have always listed equal scores."
     (#\% :nyxt-tab :nyxt-bookmark) (#\? :proto :setting :keymap))
   "The Command Palette's prefix characters and the candidate kinds each admits.")
 
+(defparameter *palette-result-limit* 120
+  "Maximum number of ranked candidates materialized in the Command Palette.")
+
 (defun %refilter-palette (app)
   (let* ((raw (string-trim '(#\Space) (palette-query app)))
          (kinds (and (plusp (length raw)) (cdr (assoc (char raw 0) *palette-prefix-kinds*))))
          (term (if kinds (subseq raw 1) raw)))
     (setf (palette-results app) (%rank-candidates (%palette-all-items app) term
-                                                  :kinds kinds :reverse-ties t)
+                                                  :kinds kinds
+                                                  :limit *palette-result-limit*
+                                                  :reverse-ties t)
           (palette-selected-index app) 0)))
 
 (defun native-launch-item (descriptor engine &key command-palette-p)

@@ -18,7 +18,8 @@
 
 (defstruct raster
   (width 0 :type fixnum) (height 0 :type fixnum) (stride 0 :type fixnum)
-  (pixels (sb-sys:int-sap 0) :type sb-sys:system-area-pointer))
+  (pixels (sb-sys:int-sap 0) :type sb-sys:system-area-pointer)
+  (opaque-p nil :type boolean))
 
 (defun make-bgra-raster (width height)
   (check-type width (integer 1 32768))
@@ -253,59 +254,92 @@ BACKEND-STOP. Other readers can obtain a synchronized copy with BACKEND-CAPTURE-
   (let ((r (gethash id (textures b))))
     (when r (remhash id (textures b)) (free-raster r) t)))
 
+(defun %upload-raster-patch (r x y w h src stride)
+  (declare (type raster r) (type fixnum x y w h stride)
+           (type sb-sys:system-area-pointer src)
+           (optimize (speed 3) (safety 0)))
+  (let* ((dst (raster-pixels r))
+         (dstride (raster-stride r))
+         (row-bytes (the fixnum (ash w 2)))
+         (full-p (and (zerop x) (zerop y)
+                      (= w (raster-width r))
+                      (= h (raster-height r))))
+         (alpha-mask (if (or full-p (raster-opaque-p r)) #xFF000000 0))
+         (s 0)
+         (d (the fixnum (+ (the fixnum (* y dstride)) (the fixnum (ash x 2))))))
+    (declare (type sb-sys:system-area-pointer dst)
+             (type fixnum dstride row-bytes s d)
+             (type (unsigned-byte 32) alpha-mask))
+    (dotimes (row h)
+      (declare (ignorable row))
+      (loop for i fixnum from 0 below row-bytes by 4
+            for px of-type (unsigned-byte 32) = (sb-sys:sap-ref-32 src (the fixnum (+ s i))) do
+              (setf alpha-mask (logand alpha-mask px)
+                    (sb-sys:sap-ref-32 dst (the fixnum (+ d i))) px))
+      (incf s stride)
+      (incf d dstride))
+    (setf (raster-opaque-p r) (= (logand alpha-mask #xFF000000) #xFF000000))
+    t))
+
 (defmethod backend-upload-texture ((b lisp-framebuffer-backend) id x y w h src stride)
   (let ((r (gethash id (textures b))))
     (when (and r (typep src 'sb-sys:system-area-pointer) (not (zerop (sb-sys:sap-int src)))
-               (typep x 'unsigned-byte) (typep y 'unsigned-byte)
-               (typep w 'unsigned-byte) (typep h 'unsigned-byte)
+               (typep x 'fixnum) (>= x 0) (typep y 'fixnum) (>= y 0)
+               (typep w 'fixnum) (>= w 0) (typep h 'fixnum) (>= h 0)
+               (typep stride 'fixnum)
                (<= (+ x w) (raster-width r)) (<= (+ y h) (raster-height r))
                (>= stride (* w 4)))
       ;; SRC already addresses the patch origin in the caller's allocation.
-      (dotimes (row h)
-        (let ((s (* row stride)) (d (+ (* (+ y row) (raster-stride r)) (* x 4))))
-          (dotimes (col w)
-            (setf (sb-sys:sap-ref-32 (raster-pixels r) (+ d (* col 4)))
-                  (sb-sys:sap-ref-32 src (+ s (* col 4)))))))
-      t)))
+      (%upload-raster-patch r x y w h src stride))))
 
 ;;; The hot loops below operate on little-endian BGRA words. All four channels
 ;;; are premultiplied. Quantize only at channel multiplication (nearest byte).
 (declaim (inline byte-product pack-bgra premultiply over tint-pixel store-over pixel-edge sample-index))
 
 (defun byte-product (x y)
-  (declare (type (unsigned-byte 8) x y))
-  (floor (+ (* x y) 127) 255))
+  (declare (type (unsigned-byte 8) x y)
+           (optimize (speed 3) (safety 0)))
+  (let ((t1 (the fixnum (+ (the fixnum (* x y)) 128))))
+    (the (unsigned-byte 8) (ash (the fixnum (+ t1 (ash t1 -8))) -8))))
 
 (defun pack-bgra (b g r a)
-  (logior b (ash g 8) (ash r 16) (ash a 24)))
+  (declare (type (unsigned-byte 8) b g r a)
+           (optimize (speed 3) (safety 0)))
+  (the (unsigned-byte 32) (logior b (ash g 8) (ash r 16) (ash a 24))))
 
 (defun premultiply (rgba)
+  (declare (type (unsigned-byte 32) rgba)
+           (optimize (speed 3) (safety 0)))
   (let ((a (ldb (byte 8 0) rgba)))
     (pack-bgra (byte-product (ldb (byte 8 8) rgba) a)
                (byte-product (ldb (byte 8 16) rgba) a)
                (byte-product (ldb (byte 8 24) rgba) a) a)))
 
 (defun over (src dst)
-  (declare (type (unsigned-byte 32) src dst))
-  (let ((inv (- 255 (ldb (byte 8 24) src))))
-    (+ src (pack-bgra (byte-product inv (ldb (byte 8 0) dst))
-                      (byte-product inv (ldb (byte 8 8) dst))
-                      (byte-product inv (ldb (byte 8 16) dst))
-                      (byte-product inv (ldb (byte 8 24) dst))))))
+  (declare (type (unsigned-byte 32) src dst)
+           (optimize (speed 3) (safety 0)))
+  (let ((inv (the (unsigned-byte 8) (- 255 (ldb (byte 8 24) src)))))
+    (the (unsigned-byte 32)
+         (+ src (pack-bgra (byte-product inv (ldb (byte 8 0) dst))
+                           (byte-product inv (ldb (byte 8 8) dst))
+                           (byte-product inv (ldb (byte 8 16) dst))
+                           (byte-product inv (ldb (byte 8 24) dst)))))))
 
 (defun tint-pixel (src tint)
   ;; TINT is also a premultiplied BGRA word.
+  (declare (type (unsigned-byte 32) src tint)
+           (optimize (speed 3) (safety 0)))
   (pack-bgra (byte-product (ldb (byte 8 0) src) (ldb (byte 8 0) tint))
              (byte-product (ldb (byte 8 8) src) (ldb (byte 8 8) tint))
              (byte-product (ldb (byte 8 16) src) (ldb (byte 8 16) tint))
              (byte-product (ldb (byte 8 24) src) (ldb (byte 8 24) tint))))
 
 (defun store-over (dst off src)
-  (declare (type sb-sys:system-area-pointer dst) (type fixnum off) (type (unsigned-byte 32) src))
-  (case (ldb (byte 8 24) src)
-    (0)
-    (255 (setf (sb-sys:sap-ref-32 dst off) src))
-    (t (setf (sb-sys:sap-ref-32 dst off) (over src (sb-sys:sap-ref-32 dst off))))))
+  (declare (type sb-sys:system-area-pointer dst) (type fixnum off) (type (unsigned-byte 32) src)
+           (optimize (speed 3) (safety 0)))
+  (let ((a (ldb (byte 8 24) src)))
+    (cond ((= a 255) (setf (sb-sys:sap-ref-32 dst off) src))
+          ((/= a 0) (setf (sb-sys:sap-ref-32 dst off) (over src (sb-sys:sap-ref-32 dst off)))))))
 
 (defun fill-box (r l top right bottom color replace-p)
   (declare (type raster r) (type fixnum l top right bottom)
@@ -325,12 +359,12 @@ BACKEND-STOP. Other readers can obtain a synchronized copy with BACKEND-CAPTURE-
 (defun pixel-edge (n)
   ;; A pixel belongs to [x,x+w) when its center belongs to that interval.
   ;; Saturate well beyond any scanout before converting foreign floats to integers.
-  (declare (double-float n))
+  (declare (type double-float n) (optimize (speed 3)))
   (the fixnum (ceiling (min 1d10 (max -1d10 (- n .5d0))))))
 
 (defun sample-index (coord size)
-  (declare (double-float coord) (fixnum size))
-  (min (1- size) (the fixnum (floor (* size (max 0d0 (min 1d0 coord)))))))
+  (declare (type double-float coord) (type fixnum size) (optimize (speed 3)))
+  (min (the fixnum (1- size)) (the fixnum (floor (* (float size 1d0) (max 0d0 (min 1d0 coord)))))))
 
 (defun draw-quad (dst tex l top right bottom packet offset)
   (declare (type raster dst tex) (type fixnum l top right bottom offset)
@@ -339,32 +373,71 @@ BACKEND-STOP. Other readers can obtain a synchronized copy with BACKEND-CAPTURE-
          (y (sb-sys:sap-ref-single packet (+ offset 20)))
          (w (sb-sys:sap-ref-single packet (+ offset 24)))
          (h (sb-sys:sap-ref-single packet (+ offset 28)))
+         (dx (float x 1d0))
+         (dy (float y 1d0))
+         (dw (float w 1d0))
+         (dh (float h 1d0))
          (u0 (float (sb-sys:sap-ref-single packet (+ offset 32)) 1d0))
          (v0 (float (sb-sys:sap-ref-single packet (+ offset 36)) 1d0))
          (u1 (float (sb-sys:sap-ref-single packet (+ offset 40)) 1d0))
          (v1 (float (sb-sys:sap-ref-single packet (+ offset 44)) 1d0))
          (tint (premultiply (sb-sys:sap-ref-32 packet (+ offset 48))))
          (tw (raster-width tex)) (th (raster-height tex))
+         (dstride (raster-stride dst)) (sstride (raster-stride tex))
          (src (raster-pixels tex)) (out (raster-pixels dst)))
+    (declare (type single-float x y w h)
+             (type double-float dx dy dw dh u0 v0 u1 v1)
+             (type (unsigned-byte 32) tint)
+             (type fixnum tw th dstride sstride)
+             (type sb-sys:system-area-pointer src out))
     (when (and (plusp tint) (< l right) (< top bottom))
-      (if (and (= tint #xffffffff) (= u0 v0 0) (= u1 v1 1) (= w tw) (= h th)
+      (if (and (= tint #xffffffff) (= u0 0d0) (= v0 0d0) (= u1 1d0) (= v1 1d0)
+               (= w (float tw 1f0)) (= h (float th 1f0))
                (= (ftruncate x) x) (= (ftruncate y) y))
-          (let ((ox (the fixnum (truncate x))) (oy (the fixnum (truncate y))))
-            (loop for row fixnum from top below bottom
-                  for d fixnum = (+ (* row (raster-stride dst)) (* l 4))
-                  for s fixnum = (+ (* (- row oy) (raster-stride tex)) (* (- l ox) 4)) do
-                    (loop for i fixnum below (* 4 (- right l)) by 4 do
-                      (store-over out (+ d i) (sb-sys:sap-ref-32 src (+ s i))))))
-          (let ((du (/ (- u1 u0) w)) (dv (/ (- v1 v0) h)))
-            (loop for row fixnum from top below bottom
-                  for sy fixnum = (sample-index (+ v0 (* dv (- (+ row .5d0) y))) th)
-                  for s fixnum = (* sy (raster-stride tex))
-                  for d fixnum = (* row (raster-stride dst)) do
-                    (loop for col fixnum from l below right
-                          for sx fixnum = (sample-index (+ u0 (* du (- (+ col .5d0) x))) tw)
-                          for word = (sb-sys:sap-ref-32 src (+ s (* sx 4))) do
-                            (store-over out (+ d (* col 4))
-                                        (if (= tint #xffffffff) word (tint-pixel word tint))))))))))
+          (let* ((ox (the fixnum (truncate x)))
+                 (oy (the fixnum (truncate y)))
+                 (row-bytes (the fixnum (ash (the fixnum (- right l)) 2)))
+                 (d (the fixnum (+ (the fixnum (* top dstride)) (the fixnum (ash l 2)))))
+                 (s (the fixnum (+ (the fixnum (* (the fixnum (- top oy)) sstride))
+                                   (the fixnum (ash (the fixnum (- l ox)) 2))))))
+            (declare (type fixnum ox oy row-bytes d s))
+            (if (raster-opaque-p tex)
+                (dotimes (row (the fixnum (- bottom top)))
+                  (declare (ignore row))
+                  (loop for i fixnum from 0 below row-bytes by 4 do
+                    (setf (sb-sys:sap-ref-32 out (the fixnum (+ d i)))
+                          (sb-sys:sap-ref-32 src (the fixnum (+ s i)))))
+                  (incf d dstride)
+                  (incf s sstride))
+                (dotimes (row (the fixnum (- bottom top)))
+                  (declare (ignore row))
+                  (loop for i fixnum from 0 below row-bytes by 4 do
+                    (store-over out (the fixnum (+ d i))
+                                (sb-sys:sap-ref-32 src (the fixnum (+ s i)))))
+                  (incf d dstride)
+                  (incf s sstride))))
+          (let ((du (/ (- u1 u0) dw))
+                (dv (/ (- v1 v0) dh))
+                (tinted-p (/= tint #xffffffff)))
+            (declare (type double-float du dv))
+            (if tinted-p
+                (loop for row fixnum from top below bottom
+                      for sy fixnum = (sample-index (+ v0 (* dv (- (+ (float row 1d0) .5d0) dy))) th)
+                      for s fixnum = (the fixnum (* sy sstride))
+                      for d fixnum = (the fixnum (* row dstride)) do
+                        (loop for col fixnum from l below right
+                              for sx fixnum = (sample-index (+ u0 (* du (- (+ (float col 1d0) .5d0) dx))) tw)
+                              for word of-type (unsigned-byte 32) = (sb-sys:sap-ref-32 src (the fixnum (+ s (the fixnum (ash sx 2))))) do
+                                (store-over out (the fixnum (+ d (the fixnum (ash col 2))))
+                                            (tint-pixel word tint))))
+                (loop for row fixnum from top below bottom
+                      for sy fixnum = (sample-index (+ v0 (* dv (- (+ (float row 1d0) .5d0) dy))) th)
+                      for s fixnum = (the fixnum (* sy sstride))
+                      for d fixnum = (the fixnum (* row dstride)) do
+                        (loop for col fixnum from l below right
+                              for sx fixnum = (sample-index (+ u0 (* du (- (+ (float col 1d0) .5d0) dx))) tw)
+                              for word of-type (unsigned-byte 32) = (sb-sys:sap-ref-32 src (the fixnum (+ s (the fixnum (ash sx 2))))) do
+                                (store-over out (the fixnum (+ d (the fixnum (ash col 2)))) word)))))))))
 
 (defun rasterize-packet (b p)
   (declare (type sb-sys:system-area-pointer p) (optimize (speed 3)))

@@ -458,13 +458,21 @@ values X Y W H."
 
 (defun fit-label (text max-w font)
   "TEXT, or a copy ending in two dots that is no wider than MAX-W pixels."
-  (let ((text (if (> (length text) 96) (subseq text 0 96) text)))
-    (if (<= (measure-text text :font font) max-w)
-        text
-        (loop for end from (1- (length text)) downto 1
-              for cut = (concatenate 'string (subseq text 0 end) "..")
-              when (<= (measure-text cut :font font) max-w) return cut
-              finally (return "")))))
+  (let* ((text (if (> (length text) 96) (subseq text 0 96) text))
+         (len (length text)))
+    (cond
+      ((<= (measure-text text :font font) max-w) text)
+      ((<= len 1) "")
+      (t
+       (let ((lo 1) (hi (1- len)) (best nil))
+         (loop while (<= lo hi) do
+           (let* ((mid (ash (+ lo hi) -1))
+                  (cut (concatenate 'string (subseq text 0 mid) "..")))
+             (if (<= (measure-text cut :font font) max-w)
+                 (setf best cut
+                       lo (1+ mid))
+                 (setf hi (1- mid)))))
+         (or best ""))))))
 
 (defun fill-activity-card (ov engine card activity x y w h)
   "Make CARD the strip card of ACTIVITY at X Y W H: count its windows and place a

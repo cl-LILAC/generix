@@ -16,7 +16,8 @@
    "Handle a left-click on hardware instrument INST."))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (export '(*hardware-rack-open-fn* define-bar-widget list-bar-items set-bar-item-enabled move-bar-item
+  (export '(*hardware-rack-open-fn* *front-panel-async-probes-p*
+            define-bar-widget list-bar-items set-bar-item-enabled move-bar-item
             remove-bar-widget export-bar-layout apply-bar-layout bar-customizer-app
             open-bar-customizer bar-item bar-widget bar-item-bar bar-item-slot bar-item-order bar-item-enabled-p)))
 
@@ -185,9 +186,19 @@ Return cached strings to keep idle sampling allocation-free."
     (transfer-bar-image image canvas canvas-x canvas-y t)
     image))
 
+(defvar *front-panel-async-probes-p* t
+  "When T, hardware instrument :RENDER-FN reads cached state without blocking and
+schedules TTL refreshes on a single-flight background thread. Bind to NIL for
+strictly synchronous probes in deterministic tests.")
+
+(defvar *probe-lock* (sb-thread:make-mutex :name "front-panel-probes"))
+(defvar *hardware-probe-generation* 0
+  "Monotonic counter incremented only when a background hardware probe observes a value change.")
+
 (defclass front-panel-state ()
   ((widget-engine :initform nil :accessor widget-engine)
    (finish :initform nil :accessor panel-finish)
+   (hardware-probe-gen :initform *hardware-probe-generation* :accessor panel-hardware-probe-gen)
    (lambda-state :initform :idle :accessor lambda-led-state)
    (lambda-model-state :initform :idle :accessor lambda-model-state)
    (lambda-generation :initform -1 :accessor lambda-generation)
@@ -281,6 +292,10 @@ Return cached strings to keep idle sampling allocation-free."
           (when (front-panel-open-drawer fp)
             (setf (engine-subpanel-texture (generix.session:session-engine session))
                   +hal-handle-null+))))))
+  (let ((pgen *hardware-probe-generation*))
+    (unless (eql pgen (panel-hardware-probe-gen fp))
+      (setf (panel-hardware-probe-gen fp) pgen
+            (front-panel-dirty-p fp) t)))
   (update-lambda-led fp))
 
 (defun front-panel-set-mouse-doc (fp obj-label left mid right &optional hovered-obj)
@@ -1120,14 +1135,29 @@ When NIL, invokes TOGGLE-CALENDAR / OPEN-CALENDAR if registered, or cycles layou
 (defvar *audio-cached-pct* 50)
 (defvar *audio-cached-muted* nil)
 (defvar *audio-last-poll-ts* 0)
+(defvar *audio-probe-inflight-p* nil)
+(defvar *wpctl-available-p* :unchecked)
 
-(defvar *wpctl-runner*
-  (lambda (&rest args)
+(defun %headless-backend-p ()
+  (equal (sb-ext:posix-getenv "WLR_BACKENDS") "headless"))
+
+(defun %wpctl-available-p ()
+  (when (eq *wpctl-available-p* :unchecked)
+    (setf *wpctl-available-p*
+          (not (null (or (probe-file "/usr/bin/wpctl")
+                         (probe-file "/bin/wpctl")
+                         (probe-file "/usr/local/bin/wpctl"))))))
+  *wpctl-available-p*)
+
+(defun %default-wpctl-runner (&rest args)
+  (when (%wpctl-available-p)
     (multiple-value-bind (out err code)
         (generix.async:run-bounded-command (cons "wpctl" args) :timeout 1
                                           :output-limit 1024 :error-limit 1024)
       (declare (ignore err))
       (when (zerop code) out))))
+
+(defvar *wpctl-runner* #'%default-wpctl-runner)
 
 (defun %parse-wpctl-volume (line)
   "Parse output like 'Volume: 0.65 [MUTED]' into (VALUES PCT MUTED-P)."
@@ -1142,18 +1172,60 @@ When NIL, invokes TOGGLE-CALENDAR / OPEN-CALENDAR if registered, or cycles layou
                 *audio-cached-pct*)
             muted)))
 
-(defun audio-get-state (&key force)
-  "Return (VALUES VOLUME-PCT MUTED-P) from PipeWire via wpctl (cached 2s to preserve 0 B GC)."
+(defun %probe-audio-with (runner)
+  (ignore-errors
+    (let ((out (funcall runner "get-volume" "@DEFAULT_AUDIO_SINK@")))
+      (when (and (stringp out) (> (length out) 0))
+        (%parse-wpctl-volume out)))))
+
+(defun %apply-audio-probe (pct muted &optional (notify-p t))
+  (sb-thread:with-mutex (*probe-lock*)
+    (let ((changed (or (not (eql pct *audio-cached-pct*))
+                       (not (eq muted *audio-cached-muted*)))))
+      (setf *audio-cached-pct* pct
+            *audio-cached-muted* muted
+            *audio-last-poll-ts* (get-internal-real-time))
+      (when (and notify-p changed)
+        (incf *hardware-probe-generation*))
+      changed)))
+
+(defun %schedule-audio-probe (now)
+  (let ((runner *wpctl-runner*)
+        (start-p nil))
+    (when (or (not (eq runner #'%default-wpctl-runner))
+              (and generix.settings:*auto-save-config-p*
+                   (not (%headless-backend-p))
+                   (%wpctl-available-p)))
+      (sb-thread:with-mutex (*probe-lock*)
+        (unless *audio-probe-inflight-p*
+          (setf *audio-probe-inflight-p* t
+                *audio-last-poll-ts* now
+                start-p t)))
+      (when start-p
+        (sb-thread:make-thread
+         (lambda ()
+           (unwind-protect
+                (multiple-value-bind (pct muted) (%probe-audio-with runner)
+                  (when pct
+                    (%apply-audio-probe pct muted t)))
+             (sb-thread:with-mutex (*probe-lock*)
+               (setf *audio-probe-inflight-p* nil))))
+         :name "generix-audio-probe")))))
+
+(defun audio-get-state (&key force async)
+  "Return (VALUES VOLUME-PCT MUTED-P) from PipeWire via wpctl (cached 2s to preserve 0 B GC).
+When ASYNC is true (and *FRONT-PANEL-ASYNC-PROBES-P* is true), never blocks on the caller's
+thread: returns cached values immediately and refreshes on a single-flight background thread."
   (let ((now (get-internal-real-time))
         (ttl (* 2 internal-time-units-per-second)))
     (when (or force (zerop *audio-last-poll-ts*) (>= (- now *audio-last-poll-ts*) ttl))
-      (setf *audio-last-poll-ts* now)
-      (ignore-errors
-        (let ((out (funcall *wpctl-runner* "get-volume" "@DEFAULT_AUDIO_SINK@")))
-          (when (> (length out) 0)
-            (multiple-value-bind (pct muted) (%parse-wpctl-volume out)
-              (setf *audio-cached-pct* pct
-                    *audio-cached-muted* muted)))))))
+      (if (and async *front-panel-async-probes-p* (not force))
+          (%schedule-audio-probe now)
+          (progn
+            (setf *audio-last-poll-ts* now)
+            (multiple-value-bind (pct muted) (%probe-audio-with *wpctl-runner*)
+              (when pct
+                (%apply-audio-probe pct muted nil)))))))
   (values *audio-cached-pct* *audio-cached-muted*))
 
 (defun audio-adjust-volume (delta-pct)
@@ -1177,7 +1249,7 @@ When NIL, invokes TOGGLE-CALENDAR / OPEN-CALENDAR if registered, or cycles layou
   :render-fn
   (lambda (inst c x y w h engine fp th)
     (declare (ignore inst engine fp))
-    (multiple-value-bind (pct muted) (audio-get-state)
+    (multiple-value-bind (pct muted) (audio-get-state :async t)
       (let* ((cr (theme-chrome-ramp th))
              (ar (theme-active-ramp th))
              (bar-x (+ x 6))
@@ -1211,38 +1283,85 @@ When NIL, invokes TOGGLE-CALENDAR / OPEN-CALENDAR if registered, or cycles layou
 (defvar *net-cached-label* "OFF")
 (defvar *net-cached-up* nil)
 (defvar *net-last-poll-ts* 0)
+(defvar *net-probe-inflight-p* nil)
 
 (defun %read-sysfs-line (path)
   (ignore-errors
     (with-open-file (in path :direction :input)
       (string-trim '(#\Space #\Tab #\Return #\Newline) (or (read-line in nil "") "")))))
 
-(defun network-get-state (&key force)
-  "Read primary non-loopback link status directly from /sys/class/net (cached 5s)."
+(defun %probe-network-sysfs ()
+  (let ((up nil) (lbl "OFF"))
+    (dolist (p (ignore-errors (directory #P"/sys/class/net/*/operstate")))
+      (let* ((dirs (pathname-directory p))
+             (iface (car (last dirs))))
+        (when (and (stringp iface)
+                   (not (string= iface "lo"))
+                   (not (eql 0 (search "docker" iface)))
+                   (not (eql 0 (search "veth" iface)))
+                   (not (eql 0 (search "br-" iface)))
+                   (not (eql 0 (search "tailscale" iface))))
+          (let ((st (%read-sysfs-line p)))
+            (when (string-equal st "up")
+              (setf up t
+                    lbl (if (or (eql 0 (search "wl" iface))
+                                (probe-file (format nil "/sys/class/net/~A/wireless" iface)))
+                            "WIFI"
+                            "ETH"))
+              (return))))))
+    (values lbl up)))
+
+(defvar *network-probe-fn* #'%probe-network-sysfs)
+
+(defun %apply-network-probe (lbl up &optional (notify-p t))
+  (sb-thread:with-mutex (*probe-lock*)
+    (let ((changed (or (not (equal lbl *net-cached-label*))
+                       (not (eq up *net-cached-up*)))))
+      (setf *net-cached-up* up
+            *net-cached-label* lbl
+            *net-last-poll-ts* (get-internal-real-time))
+      (when (and notify-p changed)
+        (incf *hardware-probe-generation*))
+      changed)))
+
+(defun %schedule-network-probe (now)
+  (let ((probe-fn *network-probe-fn*)
+        (start-p nil))
+    (when (or (not (eq probe-fn #'%probe-network-sysfs))
+              (and generix.settings:*auto-save-config-p*
+                   (not (%headless-backend-p))))
+      (sb-thread:with-mutex (*probe-lock*)
+        (unless *net-probe-inflight-p*
+          (setf *net-probe-inflight-p* t
+                *net-last-poll-ts* now
+                start-p t)))
+      (when start-p
+        (sb-thread:make-thread
+         (lambda ()
+           (unwind-protect
+                (ignore-errors
+                  (multiple-value-bind (lbl up) (funcall probe-fn)
+                    (when (stringp lbl)
+                      (%apply-network-probe lbl up t))))
+             (sb-thread:with-mutex (*probe-lock*)
+               (setf *net-probe-inflight-p* nil))))
+         :name "generix-net-probe")))))
+
+(defun network-get-state (&key force async)
+  "Read primary non-loopback link status directly from /sys/class/net (cached 5s).
+When ASYNC is true (and *FRONT-PANEL-ASYNC-PROBES-P* is true), returns cached state
+immediately and refreshes on a single-flight background thread."
   (let ((now (get-internal-real-time))
         (ttl (* 5 internal-time-units-per-second)))
     (when (or force (zerop *net-last-poll-ts*) (>= (- now *net-last-poll-ts*) ttl))
-      (setf *net-last-poll-ts* now)
-      (let ((up nil) (lbl "OFF"))
-        (dolist (p (ignore-errors (directory #P"/sys/class/net/*/operstate")))
-          (let* ((dirs (pathname-directory p))
-                 (iface (car (last dirs))))
-            (when (and (stringp iface)
-                       (not (string= iface "lo"))
-                       (not (eql 0 (search "docker" iface)))
-                       (not (eql 0 (search "veth" iface)))
-                       (not (eql 0 (search "br-" iface)))
-                       (not (eql 0 (search "tailscale" iface))))
-              (let ((st (%read-sysfs-line p)))
-                (when (string-equal st "up")
-                  (setf up t
-                        lbl (if (or (eql 0 (search "wl" iface))
-                                    (probe-file (format nil "/sys/class/net/~A/wireless" iface)))
-                                "WIFI"
-                                "ETH"))
-                  (return))))))
-        (setf *net-cached-up* up
-              *net-cached-label* lbl))))
+      (if (and async *front-panel-async-probes-p* (not force))
+          (%schedule-network-probe now)
+          (progn
+            (setf *net-last-poll-ts* now)
+            (ignore-errors
+              (multiple-value-bind (lbl up) (funcall *network-probe-fn*)
+                (when (stringp lbl)
+                  (%apply-network-probe lbl up nil))))))))
   (values *net-cached-label* *net-cached-up*))
 
 (define-panel-instrument :network-badge
@@ -1251,7 +1370,7 @@ When NIL, invokes TOGGLE-CALENDAR / OPEN-CALENDAR if registered, or cycles layou
   :render-fn
   (lambda (inst c x y w h engine fp th)
     (declare (ignore inst engine fp))
-    (multiple-value-bind (lbl up-p) (network-get-state)
+    (multiple-value-bind (lbl up-p) (network-get-state :async t)
       (let ((cr (theme-chrome-ramp th)))
         (canvas-fill-bevel-rect c x y w h (bevel-ramp-sel cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
                                 :bevel 2 :sunken-p t)
@@ -1270,28 +1389,75 @@ When NIL, invokes TOGGLE-CALENDAR / OPEN-CALENDAR if registered, or cycles layou
 (defvar *bat-cached-pct* nil)
 (defvar *bat-cached-status* "AC")
 (defvar *bat-last-poll-ts* 0)
+(defvar *bat-probe-inflight-p* nil)
 
-(defun battery-get-state (&key force)
-  "Read laptop battery capacity & status from /sys/class/power_supply/BAT* (cached 10s)."
+(defun %probe-battery-sysfs ()
+  (let ((found-pct nil) (found-st "AC"))
+    (dolist (p (ignore-errors (directory #P"/sys/class/power_supply/BAT*/capacity")))
+      (let* ((pct-str (%read-sysfs-line p))
+             (pct (and pct-str (ignore-errors (parse-integer pct-str :junk-allowed t))))
+             (st-path (make-pathname :name "status" :type nil :defaults p))
+             (st (or (%read-sysfs-line st-path) "Unknown")))
+        (when pct
+          (setf found-pct (max 0 (min 100 pct))
+                found-st (cond ((string-equal st "Charging") "CHG")
+                               ((string-equal st "Discharging") "BAT")
+                               ((string-equal st "Full") "FULL")
+                               (t "PWR")))
+          (return))))
+    (values found-pct found-st)))
+
+(defvar *battery-probe-fn* #'%probe-battery-sysfs)
+
+(defun %apply-battery-probe (pct status &optional (notify-p t))
+  (sb-thread:with-mutex (*probe-lock*)
+    (let ((changed (or (not (eql pct *bat-cached-pct*))
+                       (not (equal status *bat-cached-status*)))))
+      (setf *bat-cached-pct* pct
+            *bat-cached-status* status
+            *bat-last-poll-ts* (get-internal-real-time))
+      (when (and notify-p changed)
+        (incf *hardware-probe-generation*))
+      changed)))
+
+(defun %schedule-battery-probe (now)
+  (let ((probe-fn *battery-probe-fn*)
+        (start-p nil))
+    (when (or (not (eq probe-fn #'%probe-battery-sysfs))
+              (and generix.settings:*auto-save-config-p*
+                   (not (%headless-backend-p))))
+      (sb-thread:with-mutex (*probe-lock*)
+        (unless *bat-probe-inflight-p*
+          (setf *bat-probe-inflight-p* t
+                *bat-last-poll-ts* now
+                start-p t)))
+      (when start-p
+        (sb-thread:make-thread
+         (lambda ()
+           (unwind-protect
+                (ignore-errors
+                  (multiple-value-bind (pct status) (funcall probe-fn)
+                    (when (stringp status)
+                      (%apply-battery-probe pct status t))))
+             (sb-thread:with-mutex (*probe-lock*)
+               (setf *bat-probe-inflight-p* nil))))
+         :name "generix-bat-probe")))))
+
+(defun battery-get-state (&key force async)
+  "Read laptop battery capacity & status from /sys/class/power_supply/BAT* (cached 10s).
+When ASYNC is true (and *FRONT-PANEL-ASYNC-PROBES-P* is true), returns cached state
+immediately and refreshes on a single-flight background thread."
   (let ((now (get-internal-real-time))
         (ttl (* 10 internal-time-units-per-second)))
     (when (or force (zerop *bat-last-poll-ts*) (>= (- now *bat-last-poll-ts*) ttl))
-      (setf *bat-last-poll-ts* now)
-      (let ((found-pct nil) (found-st "AC"))
-        (dolist (p (ignore-errors (directory #P"/sys/class/power_supply/BAT*/capacity")))
-          (let* ((pct-str (%read-sysfs-line p))
-                 (pct (and pct-str (ignore-errors (parse-integer pct-str :junk-allowed t))))
-                 (st-path (make-pathname :name "status" :type nil :defaults p))
-                 (st (or (%read-sysfs-line st-path) "Unknown")))
-            (when pct
-              (setf found-pct (max 0 (min 100 pct))
-                    found-st (cond ((string-equal st "Charging") "CHG")
-                                   ((string-equal st "Discharging") "BAT")
-                                   ((string-equal st "Full") "FULL")
-                                   (t "PWR")))
-              (return))))
-        (setf *bat-cached-pct* found-pct
-              *bat-cached-status* found-st))))
+      (if (and async *front-panel-async-probes-p* (not force))
+          (%schedule-battery-probe now)
+          (progn
+            (setf *bat-last-poll-ts* now)
+            (ignore-errors
+              (multiple-value-bind (pct status) (funcall *battery-probe-fn*)
+                (when (stringp status)
+                  (%apply-battery-probe pct status nil))))))))
   (values *bat-cached-pct* *bat-cached-status*))
 
 (define-panel-instrument :battery-gauge
@@ -1300,7 +1466,7 @@ When NIL, invokes TOGGLE-CALENDAR / OPEN-CALENDAR if registered, or cycles layou
   :render-fn
   (lambda (inst c x y w h engine fp th)
     (declare (ignore inst engine fp))
-    (multiple-value-bind (pct st) (battery-get-state)
+    (multiple-value-bind (pct st) (battery-get-state :async t)
       (let ((cr (theme-chrome-ramp th)))
         (canvas-fill-bevel-rect c x y w h (bevel-ramp-sel cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
                                 :bevel 2 :sunken-p t)
