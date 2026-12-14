@@ -42,9 +42,17 @@ GBC_TEST_ROM := $(BUILD_DIR)/test_rom.gbc
 GBC_TEST_SYM := $(BUILD_DIR)/test_rom.sym
 GBC_AVAILABLE := $(shell test -f $(SAMEBOY_DIR)/Core/gb.h && test -f $(SAMEBOY_DIR)/build/lib/libsameboy.so && echo yes)
 
-.PHONY: all mock wlroots font install-fonts pty term side2 side2-mock gbc gamepad gbc-test-rom test-side2 test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-gamepad-rewind test-gbc-cdl test-gbc-studio test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-audio test-chroma-studio test-chroma-exprs test-chroma-entities test-chroma-game test-chroma-semantic test-chroma-layer3 test-chroma check-wlroots-deps check-font-deps build-container bazzite-build bazzite-rebuild-image bazzite-run-nested bazzite-run-standalone lem-container lem-rebuild-image lem-install test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
+# Optional tree-sitter syntax highlighting shim (libtree-sitter).
+# Hosts without tree-sitter-devel skip it cleanly; generix.syntax falls back
+# to its built-in pure Common Lisp scanners.
+TS_SO        := $(BUILD_DIR)/libgenerix_ts.so
+TS_CFLAGS    := $(shell pkg-config --cflags tree-sitter 2>/dev/null)
+TS_LIBS      := $(shell pkg-config --libs tree-sitter 2>/dev/null)
+TS_AVAILABLE := $(shell pkg-config --exists tree-sitter 2>/dev/null && echo yes)
 
-all: mock wlroots font pty term side2 gbc gamepad
+.PHONY: all mock wlroots font install-fonts pty term side2 side2-mock gbc gamepad gbc-test-rom ts test-ide test-side2 test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-gamepad-rewind test-gbc-cdl test-gbc-studio test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-audio test-chroma-studio test-chroma-exprs test-chroma-entities test-chroma-game test-chroma-semantic test-chroma-layer3 test-chroma check-wlroots-deps check-font-deps build-container bazzite-build bazzite-rebuild-image bazzite-run-nested bazzite-run-standalone lem-container lem-rebuild-image lem-install test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
+
+all: mock wlroots font pty term side2 gbc gamepad ts
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -177,6 +185,23 @@ $(GAMEPAD_SO): c/gbc_gamepad.h c/gbc_gamepad.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@.tmp c/gbc_gamepad.c && mv -f $@.tmp $@
 
 gbc-test-rom: $(GBC_TEST_ROM)
+
+ifeq ($(TS_AVAILABLE),yes)
+ts: $(TS_SO)
+
+$(TS_SO): c/ts_shim.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(TS_CFLAGS) $(LDFLAGS) -o $@.tmp c/ts_shim.c $(TS_LIBS) -ldl && mv -f $@.tmp $@
+else
+ts:
+	@echo "ts shim skipped: pkgconfig(tree-sitter) not found. generix.syntax uses pure-Lisp scanners."
+endif
+
+test-ide: mock font ts
+	$(TEST_SBCL) --load tests/test-lisp-intel.lisp
+	$(TEST_SBCL) --load tests/test-lisp-structural.lisp
+	$(TEST_SBCL) --load tests/test-syntax-engine.lisp
+	$(TEST_SBCL) --load tests/test-lsp-client.lisp
+	$(TEST_SBCL) --load tests/test-workbench-ide.lisp
 
 $(GBC_TEST_ROM): tests/gbc-fixtures/test_rom.asm | $(BUILD_DIR)
 	@if command -v rgbasm >/dev/null 2>&1 && command -v rgblink >/dev/null 2>&1 && command -v rgbfix >/dev/null 2>&1; then \
