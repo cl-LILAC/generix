@@ -71,13 +71,14 @@
      (:file "session-workspace")))))
 
 (asdf:defsystem "generix/file-browser"
-  :description "Genera-style typed filesystem and object browser"
-  :version "0.1.0"
+  :description "File Browser v2: Places/bookmarks, breadcrumbs, Dired marks, Lisp predicates, file ops, and inline image/text previews"
+  :version "0.2.0"
   :depends-on ("generix/core")
   :components
   ((:module "apps/file-browser"
     :serial t
-    :components ((:file "file-browser")))))
+    :components ((:file "fs-ops")
+                 (:file "file-browser")))))
 
 (asdf:defsystem "generix/process-inspector"
   :description "Activity Monitor v2: pure-Lisp /proc process drill-down, hardware telemetry, /sys device tree, lilac-init services, and SBCL VM monitor"

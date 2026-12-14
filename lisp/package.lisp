@@ -698,6 +698,7 @@
            #:viewport-on-change #:viewport-hover-pixel #:viewport-effective-zoom
            #:viewport-zoom-step #:viewport-fit #:viewport-actual-size
            #:viewport-clear-crop #:viewport-undo-annotation
+           #:ui-breadcrumb-bar #:ui-confirm-banner #:banner-input #:banner-open #:banner-close
            #:ui-value #:ui-action #:ui-selected-index #:ui-sash-position
            #:ui-scroll-x #:ui-scroll-y #:ui-rows #:ui-samples #:ui-draw-x #:ui-draw-y))
 

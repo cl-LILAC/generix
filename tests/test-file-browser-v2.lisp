@@ -1,0 +1,161 @@
+;;;; File Browser v2 + promoted ui-breadcrumb-bar / ui-confirm-banner test suite.
+;;;; Run from repo root:
+;;;;   sbcl --noinform --non-interactive --load tests/test-file-browser-v2.lisp
+(require :asdf)
+(asdf:load-asd (truename "generix.asd"))
+(asdf:load-system :generix)
+(load (merge-pathnames "test-helpers.lisp" *load-truename*))
+
+(defpackage #:generix.file-browser-v2-tests
+  (:use #:cl #:generix.ui #:generix.windows #:generix.protocol #:generix.session
+        #:generix.tier1 #:generix.hal #:generix.test-helpers)
+  (:local-nicknames (#:fb #:generix.file-browser)))
+(in-package #:generix.file-browser-v2-tests)
+
+(defmacro check (label &body body) `(run-check ,label ,@body))
+
+(defun write-sample-png (path &optional (w 32) (h 32))
+  (let ((rgba (make-array (* 4 w h) :element-type '(unsigned-byte 8) :initial-element 0)))
+    (dotimes (y h)
+      (dotimes (x w)
+        (let ((o (* 4 (+ x (* y w)))))
+          (setf (aref rgba o) (min 255 (+ 80 (* x 5)))
+                (aref rgba (+ o 1)) (min 255 (+ 60 (* y 6)))
+                (aref rgba (+ o 2)) (if (evenp (+ (floor x 4) (floor y 4))) 220 90)
+                (aref rgba (+ o 3)) 255))))
+    (generix.image:write-rgba-png path rgba w h)))
+
+(defun write-text (path text)
+  (with-open-file (out path :direction :output :if-exists :supersede)
+    (write-string text out)))
+
+(defun unit-tests (dir)
+  ;; 1. Promoted ui-confirm-banner tests
+  (let* ((got nil)
+         (banner (make-instance 'ui-confirm-banner)))
+    (banner-open banner "Create:" :input-p t :initial-text "demo" :confirm-label "Go"
+                 :on-confirm (lambda (txt) (setf got txt)))
+    (check "ui-confirm-banner opens with prefilled input text"
+      (and (ui-visible-p banner) (string= "demo" (ui-value (banner-input banner)))))
+    (generix.ui::banner-trigger-confirm banner)
+    (check "ui-confirm-banner confirm delivers text and hides"
+      (and (string= "demo" got) (not (ui-visible-p banner)))))
+  ;; 2. Local file operations
+  (let* ((sub (fb:fs-mkdir dir "workspace"))
+         (src-path (merge-pathnames "hello.lisp" (fb:entry-path sub))))
+    (write-text src-path "(defun greet () :generix)")
+    (let* ((e (fb:intern-fs-entry src-path))
+           (renamed (fb:fs-rename e "greet.lisp"))
+           (copied (fb:fs-copy-entry renamed (fb:entry-path sub))))
+      (check "fs-mkdir, fs-rename, and fs-copy-entry (with unique suffix) work cleanly"
+        (and (typep sub 'fb:fs-directory)
+             (string= "greet.lisp" (fb:entry-name renamed))
+             (string= "greet-copy1.lisp" (fb:entry-name copied))
+             (probe-file (fb:entry-path copied))))
+      (fb:fs-delete-entry copied)
+      (check "fs-delete-entry removes target file" (not (probe-file (fb:entry-path copied))))
+      (check "Invalid filenames and root deletion are rejected"
+        (and (handler-case (progn (fb:fs-mkdir dir "bad/name") nil) (error () t))
+             (handler-case (progn (fb:fs-delete-entry (fb:intern-fs-entry "/")) nil) (error () t))))
+      ;; 3. Safe Lisp predicate filtering
+      (check "Safe Lisp predicate filter matches typed fields and size"
+        (and (fb:entry-matches-filter-p renamed "(and lisp-p (> size 10))")
+             (not (fb:entry-matches-filter-p sub "(and lisp-p)"))
+             (fb:entry-matches-filter-p sub "(and dir-p)")
+             (fb:entry-matches-filter-p renamed "(and marked-p)" t)
+             (not (fb:entry-matches-filter-p renamed "(and marked-p)" nil))))
+      (check "Lisp file filter blocks reader dispatch macros safely"
+        (multiple-value-bind (pred note) (fb:compile-file-filter "(#.(error \"boom\"))")
+          (and (functionp pred) (stringp note) (funcall pred renamed nil)))))))
+
+(defun pump (s &optional (count 4))
+  (dotimes (i count) (session-step s :timeout-ms 8)))
+
+(defun capture (s path)
+  (session-sync-workspace s :force t)
+  (dotimes (i 5) (engine-tick (session-engine s)) (sleep 0.02))
+  (multiple-value-bind (rgba w h)
+      (backend-capture-rgba (session-backend s) (engine-output-id (session-engine s)))
+    (assert (and (= w 1400) (= h 800) (= (length rgba) (* 4 w h))))
+    (write-rgba-png path rgba w h))
+  (format t "~&Captured ~A~%" path))
+
+(defun compositor-tests (s dir)
+  (write-text (merge-pathnames "engine.lisp" dir)
+              "(in-package #:generix)~%(defun pulse ()~%  (format nil \"Generix File Browser v2\"))~%")
+  (write-text (merge-pathnames "README.md" dir) "# Demo Folder~%Notes for preview.~%")
+  (write-text (merge-pathnames ".env-sample" dir) "DEMO=1~%")
+  (write-sample-png (merge-pathnames "sprite-sheet.png" dir) 32 32)
+  (let* ((win (invoke-command 'fb:open-file-browser nil))
+         (app (native-window-app win))
+         (eng (session-engine s)))
+    (fb:navigate-directory app dir)
+    (pump s 4)
+    ;; Select PNG -> inline ui-image-viewport preview!
+    (let ((img-entry (fb:intern-fs-entry (merge-pathnames "sprite-sheet.png" dir)))
+          (lisp-entry (fb:intern-fs-entry (merge-pathnames "engine.lisp" dir))))
+      (fb::select-entry app img-entry)
+      (fb:toggle-entry-mark app lisp-entry)
+      (fb:toggle-entry-mark app img-entry)
+      (pump s 6)
+      (check "Selecting a PNG embeds a live ui-image-viewport in the preview pane"
+        (find-if (lambda (n) (typep n 'ui-image-viewport)) (ui-children (fb::preview app))))
+      (check "Dired marks track multiple selected entries and update table labels"
+        (and (= 2 (length (fb:browser-marks app)))
+             (find-if (lambda (r) (search "[*]" (second r))) (ui-rows (fb::browser-table app)))))
+      (capture s "build/file-browser-v2-image.png")
+      ;; Batch splice marked entries into Listener!
+      (fb:splice-selected-or-marked app)
+      (let ((listener (session-listener-win s)))
+        (check "Batch Splice sends list of marked pathnames to the Listener"
+          (and listener
+               (loop for val being the hash-values of
+                     (generix.apps:listener-app-splice-table (native-window-app listener))
+                     thereis (and (listp val) (= 2 (length val))))))
+        (when listener (invoke-command 'close-window (window-entry listener))))
+      ;; Copy marked entries into workspace/ subfolder
+      (fb::copy-targets-to-file-clipboard app :copy)
+      (fb:navigate-directory app (merge-pathnames "workspace/" dir))
+      (fb::paste-from-file-clipboard app)
+      (check "Dired batch Copy/Paste copies marked files into target directory"
+        (and (probe-file (merge-pathnames "workspace/engine.lisp" dir))
+             (probe-file (merge-pathnames "workspace/sprite-sheet.png" dir))))
+      ;; Keyboard shortcuts: Backspace up, '.' hide dots, '/' focus filter, 'n' mkdir banner
+      (app-handle-key app win eng 0 #xff08 0 1) ; Backspace -> parent dir
+      (check "Backspace navigates up to parent directory"
+        (equal (truename dir) (fb:browser-directory app)))
+      (let ((count-all (length (ui-rows (fb::browser-table app)))))
+        (app-handle-key app win eng 0 #x2e 0 1) ; '.' toggle hidden
+        (check "Key '.' toggles dotfile visibility"
+          (< (length (ui-rows (fb::browser-table app))) count-all))
+        (app-handle-key app win eng 0 #x2e 0 1)) ; restore dotfiles
+      ;; Navigate to repo lisp/ to capture code preview + git branch badge!
+      (fb:navigate-directory app (truename "lisp/"))
+      (fb::select-entry app (fb:intern-fs-entry (truename "lisp/image-codec.lisp")))
+      (fb:pin-current-directory app)
+      (pump s 6)
+      (capture s "build/file-browser-v2-code.png")
+      ;; Strict 0 B idle allocation gate
+      (generix.notifications:dismiss-notification :all)
+      (sb-ext:gc :full t)
+      (pump s 12)
+      (dotimes (i 60) (session-step s :timeout-ms 0))
+      (let* ((root (ui-app-root app))
+             (paints-before (ui-paint-count root))
+             (bytes-before (sb-ext:get-bytes-consed)))
+        (dotimes (i 4096) (session-step s :timeout-ms 0))
+        (let ((bytes (- (sb-ext:get-bytes-consed) bytes-before)))
+          (format t "~&4096 idle session-step calls allocated ~D B~%" bytes)
+          (check "4096 idle session steps allocate 0 B with 0 repaints"
+            (and (zerop bytes) (= paints-before (ui-paint-count root)))))))))
+
+(ensure-directories-exist "build/")
+(with-checks ("File Browser v2")
+  (with-temp-dir (dir "file-browser-v2-" :in "build/")
+    (unit-tests dir)
+    (unless (and (probe-file "build/libhal_wlroots.so") (probe-file "build/libgenerix_font.so"))
+      (uiop:run-program '("make" "-j1" "wlroots" "font") :output t :error-output t))
+    (let ((s (make-workspace-session :library "build/libhal_wlroots.so" :nested-p nil :headless-p t
+                                     :width 1400 :height 800 :launch-listener-p nil :launch-inspector-p nil)))
+      (unwind-protect (compositor-tests s dir) (destroy-desktop-session s)))))
+(format t "~&File Browser v2 checks passed.~%")
