@@ -168,6 +168,16 @@
                  (:file "image-viewer")
                  (:file "screenshot-studio")))))
 
+(asdf:defsystem "generix/lispcalc"
+  :description "LispCalc exact arithmetic, RPN stack, programmer registers and presentation tape"
+  :version "0.1.0"
+  :depends-on ("generix/core" "generix/agentic")
+  :components
+  ((:module "apps/lispcalc"
+    :serial t
+    :components ((:file "engine")
+                 (:file "lispcalc")))))
+
 (asdf:defsystem "generix/chroma"
   :description "CHROMA: Color Hardware-Oriented Macro-Assembler, GOAL Layer 2 structs/entities, MBC5 linker, asset compiler, and live SameBoy semantic debug/MCP bridge"
   :version "0.1.0"
@@ -204,4 +214,5 @@
                "generix/agentic"
                "generix/gbc-studio"
                "generix/image-studio"
+               "generix/lispcalc"
                "generix/chroma"))
