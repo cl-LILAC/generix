@@ -334,15 +334,13 @@
 (defvar *ui-well-context-p* nil
   "Bound to T while painting descendants inside a sunken well container (:well-p t) so labels default to theme-well-fg.")
 
-(defun paint-bevel (canvas x y w h base hi lo &key (bevel 2) sunken-p accent-top-rgba)
+(defun paint-bevel (canvas x y w h base hi lo &key (bevel 2) sunken-p (hairline-p t) (sheen-p t) accent-top-rgba)
   "Draw a bevelled panel honoring THEME-CHROME-FINISH (:jewel-hybrid, :sgi-machined, or :flat-motif).
 When ACCENT-TOP-RGBA is non-NIL and height permits, paints a 2px luminous top jewel strip."
-  (let ((fn (and (not (eq :flat-motif (chrome-finish)))
-                 (resolve-chrome-fn :generix.canvas "CANVAS-FILL-MACHINED-BEVEL"))))
-    (funcall (or fn #'canvas-fill-bevel-rect) canvas x y w h base hi lo
-             :bevel bevel :sunken-p sunken-p)
-    (when (and accent-top-rgba (not sunken-p) (> w 2) (> h 3))
-      (canvas-fill-rect canvas (1+ x) (1+ y) (- w 2) 2 accent-top-rgba))))
+  (theme-paint-bevel canvas x y w h base hi lo
+                     :bevel bevel :sunken-p sunken-p
+                     :hairline-p hairline-p :sheen-p sheen-p
+                     :accent-top-rgba accent-top-rgba))
 
 (defun draw-icon (canvas id x y size)
   "Draw registered 16x16/24x24 icon ID at (X, Y) if loaded; returns T when painted."

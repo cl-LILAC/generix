@@ -28,7 +28,7 @@
      (:file "theme"              :pathname "lisp/theme"              :depends-on ("protocol" "canvas"))
      (:file "overview"           :pathname "lisp/overview"           :depends-on ("sound" "motion" "tier1" "theme"))
      (:file "desktop-menu"       :pathname "lisp/desktop-menu"       :depends-on ("tier1" "theme"))
-     (:file "overlay"            :pathname "lisp/overlay"            :depends-on ("tier1" "worker" "canvas"))
+     (:file "overlay"            :pathname "lisp/overlay"            :depends-on ("tier1" "worker" "canvas" "theme"))
      (:file "screenshot-overlay" :pathname "lisp/screenshot-overlay" :depends-on ("async-jobs" "sound" "tier1" "image-codec" "theme"))
      ;; Windows, retained UI toolkit, core apps, editor, shell, terminal, palette, settings
      (:file "windows"            :pathname "lisp/windows"            :depends-on ("tier1" "theme"))

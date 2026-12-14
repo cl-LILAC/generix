@@ -543,6 +543,7 @@
    #:compute-bevel-ramp
    #:theme-semantic-fg
    #:theme-ansi-palette
+   #:theme-paint-bevel
    ;; Motif theme CLOS class & accessors
    #:motif-theme
    #:theme-documentation

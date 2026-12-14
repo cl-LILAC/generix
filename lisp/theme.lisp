@@ -930,6 +930,19 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
 
 (defun theme-chrome-finish () (setting-value :ui-chrome-finish))
 
+(defun theme-paint-bevel (canvas x y w h base hi lo
+                          &key (bevel 2) sunken-p (hairline-p t) (sheen-p t) accent-top-rgba)
+  "Draw a beveled control honoring THEME-CHROME-FINISH (:jewel-hybrid, :sgi-machined, or :flat-motif) with 0 B allocation."
+  (if (eq (theme-chrome-finish) :flat-motif)
+      (progn
+        (canvas-fill-bevel-rect canvas x y w h base hi lo :bevel bevel :sunken-p sunken-p)
+        (when (and accent-top-rgba (not sunken-p) (> w 2) (> h 3))
+          (canvas-fill-rect canvas (1+ x) (1+ y) (- w 2) 2 accent-top-rgba)))
+      (canvas-fill-machined-bevel canvas x y w h base hi lo
+                                  :bevel bevel :sunken-p sunken-p
+                                  :hairline-p hairline-p :sheen-p sheen-p
+                                  :accent-top-rgba accent-top-rgba)))
+
 (defun theme-jewel-color (activity-name &optional (theme (active-theme)))
   "Stable activity identity color, shared across chrome themes."
   (declare (ignore theme))
