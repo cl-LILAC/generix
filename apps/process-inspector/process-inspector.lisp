@@ -664,26 +664,40 @@ Allocates 0 B on non-tick frames and stays completely idle in headless tests."
   (when (and *active-monitors* generix.settings:*auto-save-config-p*)
     (let ((now (get-internal-real-time))
           (step-ticks (truncate (* *poll-interval-ms* internal-time-units-per-second) 1000))
-          (wins (generix.session:session-native-windows session)))
+          (wins (generix.session:session-native-windows session))
+          (stale-p nil))
       (dolist (app *active-monitors*)
-        (when (live-p app)
-          (let ((live-win nil))
-            (dolist (w wins)
-              (when (eq app (generix.windows:native-window-app w))
-                (setf live-win w)
-                (return)))
-            (when (and live-win (generix.windows:native-window-live-p live-win))
-              (let ((due (next-poll-tick app)))
-                (cond
-                  ((zerop due) (setf (next-poll-tick app) (+ now step-ticks)))
-                  ((>= now due)
-                   (setf (next-poll-tick app) (+ now step-ticks))
-                   (let ((tab (ui-selected-index (first (ui-children (ui-app-root app))))))
-                     (case tab
-                       (0 (refresh-processes app))
-                       (2 (sample-host-telemetry (app-telemetry app)) (update-telemetry-widgets app))
-                       (4 (sample-host-telemetry (app-telemetry app)) (update-telemetry-widgets app))))
-                   (setf (generix.windows:native-window-dirty-p live-win) t)))))))))))
+        (let ((live-win nil))
+          (dolist (w wins)
+            (when (eq app (generix.windows:native-window-app w))
+              (setf live-win w)
+              (return)))
+          (cond
+            ((and live-win (generix.windows:native-window-live-p live-win))
+             (when (live-p app)
+               (let ((due (next-poll-tick app)))
+                 (cond
+                   ((zerop due) (setf (next-poll-tick app) (+ now step-ticks)))
+                   ((>= now due)
+                    (setf (next-poll-tick app) (+ now step-ticks))
+                    (let ((tab (ui-selected-index (first (ui-children (ui-app-root app))))))
+                      (case tab
+                        (0 (refresh-processes app))
+                        (2 (sample-host-telemetry (app-telemetry app)) (update-telemetry-widgets app))
+                        (4 (sample-host-telemetry (app-telemetry app)) (update-telemetry-widgets app))))
+                    (setf (generix.windows:native-window-dirty-p live-win) t))))))
+            ((or (and live-win (not (generix.windows:native-window-live-p live-win)))
+                 (plusp (next-poll-tick app)))
+             (setf stale-p t)))))
+      (when stale-p
+        (setf *active-monitors*
+              (delete-if (lambda (app)
+                           (let ((win (find app wins :key #'generix.windows:native-window-app)))
+                             (or (and win (not (generix.windows:native-window-live-p win)))
+                                 (and (null win) (plusp (next-poll-tick app))))))
+                         *active-monitors*))
+        (unless *active-monitors*
+          (generix.session:unregister-session-poller :activity-monitor))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; UI Construction
@@ -946,6 +960,12 @@ Allocates 0 B on non-tick frames and stays completely idle in headless tests."
     (pushnew app *active-monitors*)
     (generix.session:register-session-poller :activity-monitor 'poll-activity-monitors)
     (refresh-processes app)))
+
+(defmethod generix.windows:app-window-closing :after ((app process-inspector-app) window)
+  (declare (ignore window))
+  (setf *active-monitors* (delete app *active-monitors*))
+  (unless *active-monitors*
+    (generix.session:unregister-session-poller :activity-monitor)))
 
 (defun active-primary-table (app)
   (let ((tab (ui-selected-index (first (ui-children (ui-app-root app))))))

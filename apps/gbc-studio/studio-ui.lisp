@@ -404,7 +404,7 @@
 
 (defclass gbc-studio-app (ui-window-app)
   ((machine             :initarg :machine :initform nil :accessor studio-machine)
-   (owns-machine-p      :initform nil :accessor %studio-owns-machine-p)
+   (owns-machine-p      :initarg :owns-machine-p :initform nil :accessor %studio-owns-machine-p)
    (active-tab          :initarg :active-tab :initform :cpu :accessor studio-active-tab)
    (selected-object     :initform nil :accessor studio-selected-object)
    (selected-tile-rect  :initform nil :accessor %studio-selected-tile-rect)
@@ -3027,6 +3027,16 @@ already-selected ROM row, or clicking any directory), loads or enters it."
           (when (and screen (not (typep focused 'ui-text-input)))
             (ui-handle-key screen kc ks mods state))))))
 
+(defun %machine-retained-externally-p (m)
+  "True when M is still referenced by another open GBC Studio or a running MCP server."
+  (or (some (lambda (other) (eq m (studio-machine other))) *gbc-studios*)
+      (let ((srv (and (boundp '*gbc-mcp-server*) (symbol-value '*gbc-mcp-server*))))
+        (and srv
+             (fboundp 'mcp-server-running-p)
+             (funcall 'mcp-server-running-p srv)
+             (fboundp 'mcp-server-machine)
+             (eq m (funcall 'mcp-server-machine srv))))))
+
 (defmethod win:app-window-closing :after ((app gbc-studio-app) window)
   (declare (ignore window))
   (setf *gbc-studios* (delete app *gbc-studios*))
@@ -3037,7 +3047,10 @@ already-selected ROM row, or clicking any directory), loads or enters it."
       (ignore-errors (gbc-save-battery m))
       (ignore-errors (gbc-audio-stop m))
       (when (gbc-running-p m)
-        (setf (gbc-running-p m) nil)))))
+        (setf (gbc-running-p m) nil))
+      (when (and (gbc-open-p m)
+                 (not (%machine-retained-externally-p m)))
+        (ignore-errors (gbc-close m))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 13. Application Registration, Command & Launch Helper
@@ -3063,7 +3076,7 @@ already-selected ROM row, or clicking any directory), loads or enters it."
   "Open a GBC Studio window (or standalone app if headless) with ROM-PATH loaded.
 Returns (VALUES WINDOW APP)."
   (let* ((machine (make-gbc-machine :model model :backend backend))
-         (app (make-instance 'gbc-studio-app :machine machine))
+         (app (make-instance 'gbc-studio-app :machine machine :owns-machine-p t))
          (session generix.session:*active-session*))
     (when rom-path
       (gbc-studio-load-rom app rom-path :sym-path sym-path))

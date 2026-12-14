@@ -189,6 +189,9 @@ has NOT been closed or recycled by another window (foreign or native)."
               (eq (surface-entry-kind entry) :native)
               (eq (surface-entry-peer entry) win)))))
 
+(defvar *on-native-window-destroyed* nil
+  "Optional callback (FUNCTION (WIN ENGINE)) invoked by DESTROY-NATIVE-LISP-WINDOW.")
+
 (defun destroy-native-lisp-window (win engine)
   (app-window-closing (native-window-app win) win)
   (let ((entry (window-entry win)))
@@ -200,7 +203,11 @@ has NOT been closed or recycled by another window (foreign or native)."
       (engine-unregister-window engine (surface-entry-id entry)))
     (when (native-window-canvas win)
       (destroy-rgba-canvas (native-window-canvas win))
-      (setf (native-window-canvas win) nil))))
+      (setf (native-window-canvas win) nil))
+    (setf (native-window-hit-boxes win) nil
+          (%native-window-hovered-box win) nil)
+    (when *on-native-window-destroyed*
+      (funcall *on-native-window-destroyed* win engine))))
 
 (defun %ensure-native-backing (win engine)
   (let* ((entry (window-entry win))
