@@ -152,7 +152,12 @@
       (when (typep app 'generix.ui:ui-window-app)
         (generix.ui::repair-root (generix.ui:ui-app-root app))))))
 
+(defvar *defer-native-dirty* nil
+  "When T, suppress intermediate %MARK-ALL-NATIVE-DIRTY sweeps until flushed once.")
+
 (defun %mark-all-native-dirty (session)
+  (when *defer-native-dirty*
+    (return-from %mark-all-native-dirty nil))
   (setf (session-top-bar-dirty-p session) t
         (%session-tab-bar-dirty-p session) t)
   (when (session-front-panel session)
@@ -329,6 +334,21 @@
   (when (eq (session-launcher-win session) nw)  (setf (session-launcher-win session) nil))
   (when (eq (session-settings-win session) nw)  (setf (session-settings-win session) nil)))
 
+(defun %on-native-window-destroyed (win engine)
+  "Remove a destroyed NATIVE-LISP-WINDOW from the active session's registries,
+unless the Super-Workbench is being stowed while keeping its model alive."
+  (let ((session *active-session*))
+    (when (and session (eq engine (session-engine session)))
+      (unless (and (typep (native-window-app win) 'generix.workbench:workbench-app)
+                   generix.workbench::*stowing*)
+        (%clear-session-native-win-ref session win)
+        (setf (session-native-windows session)
+              (remove win (session-native-windows session)))
+        (when (eq (hover-window session) win)
+          (setf (hover-window session) nil))))))
+
+(setf generix.windows::*on-native-window-destroyed* '%on-native-window-destroyed)
+
 (define-command close-window ((win desktop-window))
     (:keybinding "Super-q")
   "Request WIN (or the currently focused window if NIL) to close cleanly."
@@ -347,7 +367,7 @@
                 (window-close-request nw eng)
                 (%clear-session-native-win-ref *active-session* nw)
                 (setf (session-native-windows *active-session*)
-                      (delete nw (session-native-windows *active-session*))))))
+                      (remove nw (session-native-windows *active-session*))))))
         (when (session-hud *active-session*)
           (setf (hud-dirty-p (session-hud *active-session*)) t))
         (%sync-focus-to-backend *active-session*)
@@ -1175,19 +1195,28 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
               (asdf:load-system :generix)))
           (generix.workbench-eval:expire-evaluations)
           (generix.workbench:refresh-workbench-extensions)
-          (load-user-config)
+          (let ((*defer-native-dirty* t))
+            (load-user-config))
           (when *active-session*
-            (let ((eng (session-engine *active-session*)))
-              (set-active-theme (setting-value :active-theme))
-              (cancel-ui-capture *active-session*)
-              (%disarm-key-repeat *active-session*)
-              (invalidate-ui-layouts *active-session*)
-              (when eng (engine-reconfigure-surfaces eng))
-              (%mark-all-native-dirty *active-session*)
+            (let* ((session *active-session*)
+                   (eng (session-engine session))
+                   (desired-theme (setting-value :active-theme)))
+              (unless (eq (find-theme desired-theme) (active-theme))
+                (set-active-theme desired-theme))
+              (cancel-ui-capture session)
+              (%disarm-key-repeat session)
+              (invalidate-ui-layouts session)
+              (when eng
+                (setf (engine-chrome-jewel-p eng) (eq (theme-chrome-finish) :jewel-hybrid)
+                      (engine-jewel-accent-rgba eng) (theme-jewel-color (engine-active-activity eng)))
+                (engine-reconfigure-surfaces eng))
+              (setf (%session-last-theme-gen session) (theme-generation))
+              (%mark-all-native-dirty session)
               (push-notification :app-name "generix"
                                  :summary "Generix Hot-Reloaded"
                                  :body "Lisp system reloaded & user config re-applied live."
                                  :timeout-ms 3500)))
+          (sb-ext:gc :full t)
           t)
       (error (c)
         (let ((msg (format nil "Hot-reload failed (desktop kept alive): ~A" c)))
@@ -1741,7 +1770,7 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
       (sb-thread:condition-broadcast (%session-eval-cond session)))
     (dolist (wk (list-workers))
       (ignore-errors (destroy-worker wk)))
-    (dolist (nw (session-native-windows session))
+    (dolist (nw (copy-list (session-native-windows session)))
       (ignore-errors (destroy-native-lisp-window nw (session-engine session))))
     (setf (session-native-windows session) nil)
     (when (session-repl-socket session)

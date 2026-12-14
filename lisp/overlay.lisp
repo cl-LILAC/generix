@@ -36,10 +36,31 @@
     (setf (hud-history hud) (subseq (hud-history hud) 0 12)))
   (setf (hud-dirty-p hud) t))
 
+(defparameter *hud-splice-table-limit* 128
+  "Maximum number of spliced objects retained in HUD-SPLICE-TABLE.")
+
+(defun %trim-hud-splice-table (table latest-id &optional (limit *hud-splice-table-limit*))
+  (when (and (integerp limit) (> limit 0) (> (hash-table-count table) limit))
+    (let ((oldest (- latest-id limit)))
+      (when (plusp oldest)
+        (remhash oldest table)))
+    (when (> (hash-table-count table) limit)
+      (let ((keys nil))
+        (maphash (lambda (k v)
+                   (declare (ignore v))
+                   (when (integerp k) (push k keys)))
+                 table)
+        (setf keys (sort keys #'<))
+        (loop for k in keys
+              repeat (- (hash-table-count table) limit)
+              do (remhash k table))))))
+
 (defun hud-splice-presentation (hud obj label)
   "Splice live Lisp object OBJ into the active Listener input buffer via (%OBJ N)."
-  (let ((sid (incf (hud-next-splice-id hud))))
-    (setf (gethash sid (hud-splice-table hud)) obj)
+  (let ((sid (incf (hud-next-splice-id hud)))
+        (table (hud-splice-table hud)))
+    (setf (gethash sid table) obj)
+    (%trim-hud-splice-table table sid)
     (setf (hud-input-buffer hud)
           (concatenate 'string (hud-input-buffer hud)
                        (format nil "(%obj ~D)" sid))
