@@ -1027,6 +1027,16 @@ the folder tree, or the flat list of matches while a filter is typed."
                         (scroller table))))
          (editor (make-instance 'ui-vstack :padding 0 :min-w 200 :children
                    (list (strip (control app 'ui-label :note-title :weight 1 :text "Notebook")
+                                (control app 'help-button :note-zoom-out :label "-" :min-w 24
+                                         :hint "Ctrl+- · decrease notes font size"
+                                         :action (lambda (node) (declare (ignore node)) (apply-code-zoom view :out)))
+                                (control app 'help-button :note-zoom-reset :min-w 44
+                                         :label (format nil "~Dpx" (ed:editor-effective-font-size view))
+                                         :hint "Ctrl+0 · reset notes font size"
+                                         :action (lambda (node) (declare (ignore node)) (apply-code-zoom view :reset)))
+                                (control app 'help-button :note-zoom-in :label "+" :min-w 24
+                                         :hint "Ctrl+= · increase notes font size"
+                                         :action (lambda (node) (declare (ignore node)) (apply-code-zoom view :in)))
                                 (control app 'help-button :follow-link :label "FOLLOW LINK" :visible-p nil
                                          :hint "Alt+. · open the [[page]] under the cursor"
                                          :action (funcall act #'follow-note-link))

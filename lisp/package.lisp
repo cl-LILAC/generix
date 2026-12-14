@@ -451,6 +451,8 @@
   (:export
    #:load-font-library
    #:ensure-fonts-loaded
+   #:mono-font-handle
+   #:font-metrics
    #:*ui-font-use-mono-p*
    #:rgba-canvas
    #:make-rgba-canvas
@@ -827,6 +829,55 @@
    #:shell-tab-complete
    #:*visual-commands*))
 
+(defpackage #:generix.terminal
+  (:use #:cl #:generix.protocol #:generix.hal #:generix.tier1
+        #:generix.canvas #:generix.theme #:generix.windows #:generix.ui)
+  (:export
+   #:load-terminal-library
+   #:terminal-library-available-p
+   #:ui-terminal-view
+   #:terminal-handle
+   #:terminal-spawn
+   #:terminal-feed
+   #:terminal-write-string
+   #:terminal-poll
+   #:terminal-resize
+   #:terminal-clear
+   #:terminal-signal
+   #:terminal-close-pty
+   #:terminal-destroy
+   #:terminal-cols
+   #:terminal-rows
+   #:terminal-cursor-col
+   #:terminal-cursor-row
+   #:terminal-scroll-offset
+   #:terminal-scrollback-count
+   #:terminal-child-pid
+   #:terminal-alive-p
+   #:terminal-exit-code
+   #:terminal-modes
+   #:terminal-kitty-flags
+   #:terminal-title
+   #:terminal-cwd
+   #:terminal-osc7502
+   #:terminal-osc133-exit-code
+   #:terminal-extract-text
+   #:terminal-screen-text
+   #:terminal-font-size
+   #:terminal-set-font-size
+   #:terminal-zoom-in
+   #:terminal-zoom-out
+   #:terminal-zoom-reset
+   #:terminal-encode-key
+   #:terminal-copy-selection
+   #:terminal-paste-text
+   #:terminal-on-meta
+   #:terminal-on-exit
+   #:terminal-on-zoom
+   #:find-glish-executable
+   #:default-system-shell
+   #:*glish-executable-override*))
+
 (defpackage #:generix.palette
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
         #:generix.tier1 #:generix.canvas #:generix.theme #:generix.windows #:generix.ui
@@ -1020,12 +1071,14 @@
 (defpackage #:generix.workbench
   (:use #:cl #:generix.ui #:generix.protocol #:generix.windows #:generix.canvas #:generix.theme)
   (:local-nicknames (#:ed #:generix.editor) (#:ev #:generix.workbench-eval)
-                    (#:tour #:generix.workbench-tour))
+                    (#:tour #:generix.workbench-tour) (#:term #:generix.terminal))
   (:export
    #:open-workbench-docs #:open-workbench-inspector #:open-workbench-shell
-   #:open-workbench-notes #:toggle-super-workbench #:pop-out-super-workbench
+   #:open-workbench-notes #:open-workbench-lisp-shell #:open-workbench-terminal
+   #:open-workbench-logs #:toggle-super-workbench #:pop-out-super-workbench
    #:dock-super-workbench #:sync-super-workbench-activity #:workbench-mode #:select-mode
-   #:drawer-open-p #:toggle-drawer #:*notes-dir* #:*notes-outbox-dir*
+   #:drawer-open-p #:toggle-drawer #:rail-open-p #:toggle-rail
+   #:*notes-dir* #:*notes-outbox-dir* #:*logd-socket-path*
    #:*switchyard-notes-provider* #:*notes-idle-sync-ms* #:*notes-max-sync-ms*
    #:*notes-clock-fn* #:make-page #:page #:page-kind #:page-id #:page-title #:page-revision
    #:page-description #:lisp-workbench #:workbench-app #:ui-code-view #:code-buffer #:workbench-code

@@ -22,6 +22,12 @@
 (sb-alien:define-alien-routine ("generix_font_has_glyph" %ft-has-glyph) sb-alien:int
   (font sb-sys:system-area-pointer) (codepoint (sb-alien:unsigned 32)))
 
+(sb-alien:define-alien-routine ("generix_font_metrics" %ft-metrics) sb-alien:void
+  (font sb-sys:system-area-pointer)
+  (out-cell-w (* sb-alien:int))
+  (out-cell-h (* sb-alien:int))
+  (out-ascender (* sb-alien:int)))
+
 (sb-alien:define-alien-routine ("generix_font_measure_ascii" %ft-measure)
     sb-alien:int
   (font sb-sys:system-area-pointer)
@@ -76,6 +82,18 @@
 (defvar *font-ui-bold* nil)
 (defvar *font-ui-small* nil)
 (defvar *ui-font-use-mono-p* nil)
+(defvar *mono-font-path* nil)
+(defvar *mono-bold-font-path* nil)
+(defvar *font-fallbacks* nil)
+(defvar *mono-fonts-by-size* (make-hash-table :test #'eql))
+(defvar *mono-bold-fonts-by-size* (make-hash-table :test #'eql))
+(defvar *font-metrics-available* :unknown)
+
+(defun %font-metrics-available-p ()
+  (when (eq *font-metrics-available* :unknown)
+    (setf *font-metrics-available*
+          (not (null (sb-sys:find-foreign-symbol-address "generix_font_metrics")))))
+  *font-metrics-available*)
 
 (defparameter *candidate-mono-fonts*
   '(;; Arch / CachyOS
@@ -239,15 +257,36 @@
           (ui-bold   (%find-font-path *candidate-ui-bold-fonts*
                                       '("DejaVu Sans:style=Bold" "Liberation Sans:style=Bold"
                                         "Noto Sans:style=Bold" "sans-serif:style=Bold"))))
+      (setf *mono-font-path* mono
+            *mono-bold-font-path* mono-bold
+            *font-fallbacks* fallbacks)
       (when mono
         (setf *font-regular*    (%open-ft-checked mono 13 fallbacks)
               *font-large*      (%open-ft-checked mono 15 fallbacks)
-              *font-mono-small* (%open-ft-checked mono 11 fallbacks)))
+              *font-mono-small* (%open-ft-checked mono 11 fallbacks))
+        (when *font-regular*    (setf (gethash 13 *mono-fonts-by-size*) *font-regular*))
+        (when *font-large*      (setf (gethash 15 *mono-fonts-by-size*) *font-large*))
+        (when *font-mono-small* (setf (gethash 11 *mono-fonts-by-size*) *font-mono-small*)))
       (setf *font-mono-bold*  (or (%open-ft-checked mono-bold 13 fallbacks) *font-regular*)
             *font-ui-regular* (or (%open-ft-checked ui 13 fallbacks) *font-regular*)
             *font-ui-bold*    (or (%open-ft-checked ui-bold 13 fallbacks) *font-mono-bold* *font-regular*)
-            *font-ui-small*   (or (%open-ft-checked ui 11 fallbacks) *font-mono-small* *font-regular*))))
+            *font-ui-small*   (or (%open-ft-checked ui 11 fallbacks) *font-mono-small* *font-regular*))
+      (when *font-mono-bold*
+        (setf (gethash 13 *mono-bold-fonts-by-size*) *font-mono-bold*))))
   (not (null *font-regular*)))
+
+(defun mono-font-handle (px-size &key bold-p)
+  "Return a cached FreeType monospace font handle at PX-SIZE (clamped 8..36), or NIL if unavailable."
+  (let* ((px (max 8 (min 36 (round px-size))))
+         (table (if bold-p *mono-bold-fonts-by-size* *mono-fonts-by-size*)))
+    (or (gethash px table)
+        (when *font-lib-loaded*
+          (let* ((path (if bold-p (or *mono-bold-font-path* *mono-font-path*) *mono-font-path*))
+                 (handle (and path (%open-ft-checked path px *font-fallbacks*))))
+            (when handle
+              (setf (gethash px table) handle)
+              handle)))
+        (if bold-p (or *font-mono-bold* *font-regular*) *font-regular*))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Off-Heap Premultiplied BGRA8888 Canvas (Zero GC heap, Zero C swizzle!)
@@ -565,20 +604,55 @@
                               (+ y (* row scale))
                               scale scale rgba)))))))
 
+(defun %font-spec-px (font scale)
+  (cond ((and (consp font) (integerp (cdr font))) (max 8 (min 36 (cdr font))))
+        ((member font '(:mono-small :ui-small)) 11)
+        ((>= scale 2) 15)
+        (t 13)))
+
 (defun %resolve-font (scale font)
-  (case font
-    (:ui-bold    (if *ui-font-use-mono-p* *font-mono-bold* *font-ui-bold*))
-    (:ui         (if *ui-font-use-mono-p* *font-regular*   *font-ui-regular*))
-    (:ui-small   (if *ui-font-use-mono-p* *font-mono-small* *font-ui-small*))
-    (:mono-bold  *font-mono-bold*)
-    (:mono-small *font-mono-small*)
-    (otherwise   (if (>= scale 2) *font-large* *font-regular*))))
+  (if (consp font)
+      (let ((kind (car font))
+            (px (cdr font)))
+        (when (integerp px)
+          (case kind
+            (:mono-bold (mono-font-handle px :bold-p t))
+            (otherwise  (mono-font-handle px :bold-p nil)))))
+      (case font
+        (:ui-bold    (if *ui-font-use-mono-p* *font-mono-bold* *font-ui-bold*))
+        (:ui         (if *ui-font-use-mono-p* *font-regular*   *font-ui-regular*))
+        (:ui-small   (if *ui-font-use-mono-p* *font-mono-small* *font-ui-small*))
+        (:mono-bold  *font-mono-bold*)
+        (:mono-small *font-mono-small*)
+        (otherwise   (if (>= scale 2) *font-large* *font-regular*)))))
+
+(defun font-metrics (&key (scale 1) font)
+  "Return (VALUES cell-w cell-h ascender) in pixels for FONT/SCALE."
+  (let ((f (%resolve-font scale font)))
+    (cond ((and f (%font-metrics-available-p))
+           (sb-alien:with-alien ((cw sb-alien:int 0)
+                                 (ch sb-alien:int 0)
+                                 (asc sb-alien:int 0))
+             (%ft-metrics f (sb-alien:addr cw) (sb-alien:addr ch) (sb-alien:addr asc))
+             (values (max 1 cw) (max 1 ch) asc)))
+          (f
+           (let* ((px (%font-spec-px font scale))
+                  (cw (max 1 (%ft-measure f "M")))
+                  (ch (max (+ px 3) (round (* px 1.25)))))
+             (values cw ch (max 1 (round (* px 0.85))))))
+          (t
+           (let* ((px (%font-spec-px font scale))
+                  (cw (max 6 (round (* px 8) 13)))
+                  (ch (max 10 (+ px 4))))
+             (values cw ch (max 8 (round (* px 11) 13))))))))
 
 (defun measure-text (text &key (scale 1) font)
   (let ((f (%resolve-font scale font)))
     (if f
         (%ft-measure f (%font-text text))
-        (* (length text) 8 scale))))
+        (if (and (consp font) (integerp (cdr font)))
+            (* (length text) (max 6 (round (* (cdr font) 8) 13)))
+            (* (length text) 8 scale)))))
 
 (defun truncate-text (s max-chars)
   (if (> (length s) max-chars)
