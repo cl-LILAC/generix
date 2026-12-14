@@ -2,7 +2,15 @@
 
 (export 'open-side2-mission-control :generix.side2)
 (export '(make-side2-workbench-view side2-workbench-badge side2-workbench-poll
-          side2-terminal-focused-p set-side2-terminal-focus toggle-side2-terminal-focus))
+          side2-terminal-focused-p set-side2-terminal-focus toggle-side2-terminal-focus
+          *side2-terminal-font-size*
+          side2-terminal-font-size set-side2-terminal-font-size zoom-side2-terminal
+          side2-compact-chrome-p set-side2-compact-chrome toggle-side2-compact-chrome
+          *side2-open-file-fn* side2-terminal-path-at-cell
+          side2-terminal-view-mode set-side2-terminal-view-mode
+          parse-transcript-jsonl
+          chat-message chat-message-role chat-message-text
+          chat-message-tool-name chat-message-tool-detail chat-message-file-refs))
 
 (defvar *badge-generation* -1)
 (defvar *workbench-badge* "OFF")
@@ -145,6 +153,20 @@ opened a prompt gets the prompt toast only."
    (term-pending-size :initform nil :accessor term-pending-size)
    (term-claimed-size :initform nil :accessor term-claimed-size)
    (term-focused-p :initform nil :accessor term-focused-p)
+   ;; Chrome tightening
+   (compact-chrome-p :initform nil :accessor compact-chrome-p)
+   (layout-bar-open-p :initform nil :accessor layout-bar-open-p)
+   ;; Terminal Chat mode
+   (term-view-mode :initform :pty :accessor term-view-mode)
+   (chat-watch-daemon :initform nil :accessor chat-watch-daemon)
+   (chat-watch-terminal :initform nil :accessor chat-watch-terminal)
+   (chat-watch-path :initform nil :accessor chat-watch-path)
+   (chat-watch-offset :initform 0 :accessor chat-watch-offset)
+   (chat-watch-token :initform 0 :accessor chat-watch-token)
+   (chat-pending-line :initform "" :accessor chat-pending-line)
+   (chat-messages-data :initform nil :accessor chat-messages-data)
+   (chat-status-text :initform "" :accessor chat-status-text)
+   (chat-prompt-key :initform :unset :accessor chat-prompt-key)
    ;; The engine of the last render, for uploads made between renders.
    (render-engine :initform nil :accessor render-engine)
    ;; Hosts bar and layout buttons
@@ -215,6 +237,17 @@ opened a prompt gets the prompt toast only."
         for y from (+ (ui-draw-y node root) 3) by 18
         do (canvas-draw-text canvas line (+ (ui-draw-x node root) 5) y
                              (bevel-ramp-fg (theme-chrome-ramp theme)) :font :ui)))
+
+(defclass chat-code-label (wrapped-label) ())
+(defmethod ui-measure ((node chat-code-label) w h)
+  (declare (ignore h))
+  (values 56 (+ 6 (* 16 (length (wrapped-label-lines node w :mono-small))))))
+(defmethod ui-render ((node chat-code-label) canvas theme root)
+  (let ((x (ui-draw-x node root)) (y (ui-draw-y node root)))
+    (canvas-fill-rect canvas x y (ui-w node) (ui-h node) (theme-well-base theme))
+    (loop for line in (wrapped-label-lines node (ui-w node) :mono-small)
+          for ly from (+ y 3) by 16
+          do (canvas-draw-text canvas line (+ x 8) ly (theme-well-fg theme) :font :mono-small))))
 
 ;;; The sash starts at a fraction of the pane until the user drags it.
 (defclass fraction-split (ui-split-pane)
@@ -1513,7 +1546,8 @@ reviewer wrote, and the sandbox verdict if there is a current one."
    ;; True once this widget consumed the input event being dispatched.
    (took-input :initform nil :accessor term-took-input)
    (on-input :initarg :on-input :initform nil :accessor term-on-input)
-   (on-focus-toggle :initarg :on-focus-toggle :initform nil :accessor term-on-focus-toggle))
+   (on-focus-toggle :initarg :on-focus-toggle :initform nil :accessor term-on-focus-toggle)
+   (on-zoom :initarg :on-zoom :initform nil :accessor term-on-zoom))
   (:default-initargs :focusable-p t :weight 1 :min-w 80 :min-h 40)
   (:documentation "The screen of one attached side2 terminal. Keys typed while
 it has the focus go to the terminal; the wheel and Shift+PageUp/PageDown move
@@ -1535,18 +1569,42 @@ through its scrollback, and typing returns to the live tail."))
   (setf (term-canvas node) nil (term-row-saps node) #())
   (fill (term-key node) -1))
 
+(defvar *side2-terminal-font-size* :auto
+  "Side2 terminal font size: :AUTO (13px/11px auto-fit) or an integer pixel size 9..28.")
+
+(defun side2-terminal-font-size ()
+  "Current Side2 terminal font size (:AUTO or an integer pixel size 9..28)."
+  *side2-terminal-font-size*)
+
 (defun terminal-fonts ()
   "The faces a grid may use, largest first, each as (font bold-font cell-width
-cell-height ascent). Empty without the font library: the grid then shows
-backgrounds, the cursor and the box-drawing the shim draws itself."
-  (when (sb-sys:find-foreign-symbol-address "generix_font_draw_clipped")
-    (loop for (font bold) in (list (list generix.canvas::*font-regular*
-                                         generix.canvas::*font-mono-bold*)
-                                   (list generix.canvas::*font-mono-small* nil))
-          when font
-            collect (multiple-value-bind (nothing cell-w cell-h ascent) (%font-metrics font)
-                      (declare (ignore nothing)) ; a void routine's first value
-                      (list font bold (max 1 cell-w) (max 1 cell-h) ascent)))))
+cell-height ascent). When *SIDE2-TERMINAL-FONT-SIZE* is an integer 9..28, locks
+to that explicit monospace font size; when :AUTO, uses the default 13px/11px
+auto-fit pair."
+  (let ((size *side2-terminal-font-size*))
+    (cond
+      ((integerp size)
+       (let ((px (max 9 (min 28 size))))
+         (if (sb-sys:find-foreign-symbol-address "generix_font_draw_clipped")
+             (let* ((font (generix.canvas:mono-font-handle px :bold-p nil))
+                    (bold (generix.canvas:mono-font-handle px :bold-p t)))
+               (if font
+                   (multiple-value-bind (nothing cell-w cell-h ascent) (%font-metrics font)
+                     (declare (ignore nothing))
+                     (list (list font bold (max 1 cell-w) (max 1 cell-h) ascent)))
+                   (list (list nil nil (max 5 (round (* px 6/10))) (max 10 (round (* px 12/10)))
+                               (max 8 (round (* px 9/10)))))))
+             (list (list nil nil (max 5 (round (* px 6/10))) (max 10 (round (* px 12/10)))
+                         (max 8 (round (* px 9/10))))))))
+      (t
+       (when (sb-sys:find-foreign-symbol-address "generix_font_draw_clipped")
+         (loop for (font bold) in (list (list generix.canvas::*font-regular*
+                                              generix.canvas::*font-mono-bold*)
+                                        (list generix.canvas::*font-mono-small* nil))
+               when font
+                 collect (multiple-value-bind (nothing cell-w cell-h ascent) (%font-metrics font)
+                           (declare (ignore nothing)) ; a void routine's first value
+                           (list font bold (max 1 cell-w) (max 1 cell-h) ascent))))))))
 
 (defun visible-rect (node root)
   "NODE's rectangle clipped by every ancestor, in canvas pixels."
@@ -1720,12 +1778,129 @@ steady path allocates nothing."
 (defmethod ui-repeatable-key-p ((node ui-side2-terminal) ks mods)
   (not (or (logbitp 6 mods) (<= #xffe1 ks #xffee))))
 
+(defun default-side2-open-file (path &optional line col)
+  "Open PATH (at optional 1-based LINE) in the live Workbench Editor if present, else EDIT-SOURCE."
+  (declare (ignore col))
+  (let* ((session (and (boundp 'generix.session:*active-session*)
+                       (symbol-value 'generix.session:*active-session*)))
+         (wb-win (and session (fboundp 'generix.session:session-workbench-win)
+                      (ignore-errors (funcall 'generix.session:session-workbench-win session))))
+         (wb-app (and wb-win (native-window-live-p wb-win) (native-window-app wb-win)))
+         (open-fn (let ((pkg (find-package "GENERIX.WORKBENCH")))
+                    (and pkg (let ((sym (find-symbol "OPEN-FILE-AT-LINE" pkg)))
+                               (and sym (fboundp sym) sym))))))
+    (cond ((and wb-app open-fn)
+           (funcall open-fn wb-app path line)
+           t)
+          ((find-command 'edit-source)
+           (invoke-command 'edit-source path)
+           t)
+          (t nil))))
+
+(defvar *side2-open-file-fn* 'default-side2-open-file
+  "Function of (PATH &optional LINE COL) called on Ctrl+click file:line in Side2 Terminal or Chat.")
+
+(defun %side2-path-token-char-p (ch)
+  (or (alphanumericp ch) (find ch "/._-~:+")))
+
+(defun %existing-file-path (candidate)
+  (let ((found (ignore-errors (probe-file candidate))))
+    (when found
+      (let* ((ns (namestring found))
+             (is-dir (ignore-errors
+                       (sb-posix:s-isdir (sb-posix:stat-mode (sb-posix:stat ns))))))
+        (unless is-dir
+          (or (ignore-errors (namestring (truename found))) ns))))))
+
+(defun parse-file-line-token (token &optional base-dir)
+  "Parse TOKEN like apps/side2/side2-ui.lisp:123:4 against BASE-DIR, current
+directory, and the :GENERIX system root. Returns (VALUES resolved-path line col) or NIL."
+  (let* ((trimmed (string-trim '(#\: #\, #\; #\) #\( #\[ #\] #\" #\' #\< #\> #\`) token))
+         (len (length trimmed)))
+    (when (and (> len 1)
+               (not (search "://" trimmed)))
+      (let* ((colon1 (position #\: trimmed :from-end t))
+             (part1 (when colon1 (subseq trimmed (1+ colon1))))
+             (num1 (when (and part1 (plusp (length part1)) (every #'digit-char-p part1))
+                     (parse-integer part1)))
+             (head1 (if num1 (subseq trimmed 0 colon1) trimmed))
+             (colon2 (when num1 (position #\: head1 :from-end t)))
+             (part2 (when colon2 (subseq head1 (1+ colon2))))
+             (num2 (when (and part2 (plusp (length part2)) (every #'digit-char-p part2))
+                     (parse-integer part2)))
+             (raw-path (if num2 (subseq head1 0 colon2) head1))
+             (line (or num2 num1))
+             (col (when num2 num1)))
+        (when (and (plusp (length raw-path))
+                   (or (find #\/ raw-path) (find #\. raw-path)))
+          (let ((expanded
+                  (if (and (>= (length raw-path) 2) (string= "~/" raw-path :end2 2))
+                      (concatenate 'string
+                                   (string-right-trim "/" (or (sb-posix:getenv "HOME")
+                                                              (namestring (user-homedir-pathname))))
+                                   (subseq raw-path 1))
+                      raw-path)))
+            (if (char= (char expanded 0) #\/)
+                (let ((found (%existing-file-path expanded)))
+                  (when found (values found line col)))
+                (let ((dirs (remove-duplicates
+                             (remove nil
+                                     (list (and (stringp base-dir) (plusp (length base-dir)) base-dir)
+                                           (ignore-errors (namestring (uiop:getcwd)))
+                                           (ignore-errors (namestring (asdf:system-source-directory :generix)))))
+                             :test #'string=)))
+                  (loop for dir in dirs
+                        for cand = (format nil "~A/~A" (string-right-trim "/" dir) expanded)
+                        for found = (%existing-file-path cand)
+                        when found return (values found line col))))))))))
+
+(defun %terminal-base-dir (terminal)
+  (let ((pane (and terminal (side2-terminal-pane terminal))))
+    (when pane
+      (cond ((plusp (length (side2-pane-cwd pane))) (side2-pane-cwd pane))
+            ((and (side2-pane-tab pane) (side2-tab-space (side2-pane-tab pane)))
+             (side2-space-cwd (side2-tab-space (side2-pane-tab pane))))))))
+
+(defun side2-terminal-path-at-cell (terminal row col &optional fallback-dir)
+  "Read characters along ROW of attached TERMINAL via SIDE2-TERMINAL-CELL and
+extract a resolvable path[:line[:col]] token under COL.
+Returns (VALUES resolved-path line col) or NIL."
+  (when (and terminal (side2-terminal-attached-p terminal))
+    (multiple-value-bind (cols rows) (side2-terminal-geometry terminal)
+      (when (and (< -1 row rows) (< -1 col cols))
+        (let ((line (make-string cols :initial-element #\Space)))
+          (dotimes (c cols)
+            (let ((cp (side2-terminal-cell terminal row c)))
+              (when (and (integerp cp) (>= cp 32))
+                (let ((ch (ignore-errors (code-char cp))))
+                  (when ch (setf (char line c) ch))))))
+          (when (%side2-path-token-char-p (char line col))
+            (let ((start col) (end col))
+              (loop while (and (> start 0) (%side2-path-token-char-p (char line (1- start))))
+                    do (decf start))
+              (loop while (and (< (1+ end) cols) (%side2-path-token-char-p (char line (1+ end))))
+                    do (incf end))
+              (parse-file-line-token (subseq line start (1+ end))
+                                     (or fallback-dir (%terminal-base-dir terminal))))))))))
+
 (defmethod ui-handle-key ((node ui-side2-terminal) kc ks mods state)
   (when (= state 1)
     ;; Ctrl+Shift+F toggles Terminal Focus mode even if the terminal disconnected.
     (when (and (= (logand mods #x0d) 5) (member ks '(#x46 #x66)) (term-on-focus-toggle node))
       (funcall (term-on-focus-toggle node))
       (return-from ui-handle-key t))
+    ;; Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 zoom the terminal font (before forwarding to side2d).
+    (let ((clean (logand mods #x4d)))
+      (when (and (logbitp 2 clean) (not (logbitp 3 clean)) (not (logbitp 6 clean)))
+        (cond ((member ks '(#x3d #x2b #xffab))
+               (if (term-on-zoom node) (funcall (term-on-zoom node) 1) (funcall 'zoom-side2-terminal 1))
+               (return-from ui-handle-key t))
+              ((member ks '(#x2d #x5f #xffad))
+               (if (term-on-zoom node) (funcall (term-on-zoom node) -1) (funcall 'zoom-side2-terminal -1))
+               (return-from ui-handle-key t))
+              ((member ks '(#x30 #xffb0))
+               (if (term-on-zoom node) (funcall (term-on-zoom node) :auto) (funcall 'zoom-side2-terminal :auto))
+               (return-from ui-handle-key t)))))
     (let ((terminal (term-terminal node)))
       (when (and terminal (side2-terminal-attached-p terminal))
         (cond ((logbitp 6 mods) nil)        ; Super chords belong to the desktop
@@ -1767,7 +1942,25 @@ steady path allocates nothing."
 
 (defmethod ui-handle-pointer ((node ui-side2-terminal) phase x y button mods)
   ;; The toolkit has already given a left press the keyboard focus.
-  (and (eq phase :press) (= button 272)))
+  (when (and (eq phase :press) (= button 272))
+    (when (logbitp 2 mods)
+      (let* ((terminal (term-terminal node))
+             (key (term-key node))
+             (cell-w (aref key +tk-cell-w+))
+             (cell-h (aref key +tk-cell-h+))
+             (root (ui-root-of node))
+             (ox (if root (generix.ui::root-origin-x root) 0))
+             (oy (if root (generix.ui::root-origin-y root) 0)))
+        (when (and terminal (side2-terminal-attached-p terminal)
+                   (plusp cell-w) (plusp cell-h))
+          (let ((col (floor (- (+ x ox) (aref key +tk-grid-x+)) cell-w))
+                (row (floor (- (+ y oy) (aref key +tk-grid-y+)) cell-h)))
+            (multiple-value-bind (path line col-num)
+                (side2-terminal-path-at-cell terminal row col)
+              (when (and path *side2-open-file-fn*)
+                (funcall *side2-open-file-fn* path line col-num)
+                (return-from ui-handle-pointer t)))))))
+    t))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Terminal: the tab
@@ -1881,25 +2074,532 @@ steady path allocates nothing."
 (defun release-observed-terminal (app)
   (release-reader (shiftf (observed-terminal app) nil) *terminal-readers* #'side2-detach-terminal))
 
+(defvar *mounted-controls* nil)
+
+(defun %resolve-mc-app (target)
+  (typecase target
+    (mission-control-app target)
+    (t (when (and target (fboundp 'embedded-control)
+                  (ignore-errors (typep target 'workbench-mission-control)))
+         (embedded-control target)))))
+
+(defun %live-mission-control-apps ()
+  (let ((apps nil))
+    (dolist (view *mounted-controls*)
+      (pushnew (embedded-control view) apps :test #'eq))
+    (let* ((session (and (boundp 'generix.session:*active-session*)
+                         (symbol-value 'generix.session:*active-session*)))
+           (win (and session (fboundp 'generix.session:session-side2-win)
+                     (ignore-errors (funcall 'generix.session:session-side2-win session))))
+           (app (and win (native-window-live-p win) (native-window-app win))))
+      (when (typep app 'mission-control-app)
+        (pushnew app apps :test #'eq)))
+    apps))
+
+(defun %zoom-reset-label ()
+  (if (integerp *side2-terminal-font-size*)
+      (format nil "~Dpx" *side2-terminal-font-size*)
+      "AUTO"))
+
+(defun %apply-terminal-font-size (app)
+  (when app
+    (let ((node (widget app :terminal-view))
+          (reset-btn (widget app :term-zoom-reset)))
+      (when reset-btn
+        (set-text reset-btn (%zoom-reset-label)))
+      (when node
+        (fill (term-key node) -1 :end +tk-offset+)
+        (ui-invalidate node)
+        (let ((terminal (term-terminal node)))
+          (when (and terminal (eq terminal (term-claim app)))
+            (claim-terminal-size app)
+            (refresh-terminal-status app)))))))
+
+(defun set-side2-terminal-font-size (size &optional target)
+  "Set the Side2 terminal font size to :AUTO or an integer pixel size 9..28.
+Re-renders and, when CLAIM SIZE is active, re-claims the terminal grid size."
+  (let ((normalized (cond ((or (null size) (eq size :auto)) :auto)
+                          ((numberp size) (max 9 (min 28 (round size))))
+                          (t :auto))))
+    (setf *side2-terminal-font-size* normalized)
+    (let ((explicit (and target (%resolve-mc-app target))))
+      (if explicit
+          (%apply-terminal-font-size explicit)
+          (dolist (app (%live-mission-control-apps))
+            (%apply-terminal-font-size app))))
+    normalized))
+
+(defun zoom-side2-terminal (delta &optional target)
+  "Adjust Side2 terminal font size by DELTA pixels, or reset to :AUTO when DELTA
+is :AUTO or NIL. When currently :AUTO, starts from 13px."
+  (if (or (null delta) (eq delta :auto))
+      (set-side2-terminal-font-size :auto target)
+      (let ((base (if (integerp *side2-terminal-font-size*) *side2-terminal-font-size* 13)))
+        (set-side2-terminal-font-size (+ base delta) target))))
+
+;;; ---------------------------------------------------------------------------
+;;; Terminal: Chat mode (TranscriptFind / TranscriptWatch / TranscriptUpdate)
+;;; ---------------------------------------------------------------------------
+
+(defstruct (chat-message (:conc-name chat-message-))
+  (role :assistant)
+  (text "")
+  (tool-name nil)
+  (tool-detail nil)
+  (file-refs nil))
+
+(defun extract-file-refs (text &optional base-dir)
+  "Extract resolvable file[:line[:col]] references from TEXT.
+Returns a list of (DISPLAY-LABEL RESOLVED-PATH LINE COL) entries."
+  (when (and (stringp text) (plusp (length text)))
+    (let ((refs nil) (seen nil) (len (length text)) (i 0))
+      (loop while (< i len) do
+        (if (%side2-path-token-char-p (char text i))
+            (let ((start i))
+              (loop while (and (< i len) (%side2-path-token-char-p (char text i)))
+                    do (incf i))
+              (let ((token (subseq text start i)))
+                (when (and (> (length token) 2) (or (find #\/ token) (find #\. token)))
+                  (multiple-value-bind (resolved line col) (parse-file-line-token token base-dir)
+                    (when resolved
+                      (let ((key (cons resolved line)))
+                        (unless (member key seen :test #'equal)
+                          (push key seen)
+                          (let ((label (string-trim '(#\: #\, #\; #\) #\( #\[ #\] #\" #\' #\< #\> #\`)
+                                                    token)))
+                            (push (list (display-text label 48) resolved line col) refs)))))))))
+            (incf i)))
+      (nreverse refs))))
+
+(defun %tool-input-detail (input)
+  (cond ((hash-table-p input)
+         (or (generix.json:json-field input "file_path")
+             (generix.json:json-field input "path")
+             (generix.json:json-field input "command")
+             (generix.json:json-field input "pattern")
+             (generix.json:json-field input "query")
+             ""))
+        ((stringp input) input)
+        (t "")))
+
+(defun %parse-content-messages (role content base-dir)
+  "Turn a Claude/Codex message CONTENT (string or block vector) into CHAT-MESSAGE structs."
+  (let ((messages nil))
+    (cond
+      ((stringp content)
+       (let ((trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) content)))
+         (when (plusp (length trimmed))
+           (push (make-chat-message :role role :text trimmed
+                                    :file-refs (extract-file-refs trimmed base-dir))
+                 messages))))
+      ((vectorp content)
+       (let ((text-buf (make-string-output-stream))
+             (has-text nil))
+         (flet ((flush-text ()
+                  (when has-text
+                    (let ((txt (string-trim '(#\Space #\Tab #\Newline #\Return)
+                                            (get-output-stream-string text-buf))))
+                      (when (plusp (length txt))
+                        (push (make-chat-message :role role :text txt
+                                                 :file-refs (extract-file-refs txt base-dir))
+                              messages)))
+                    (setf text-buf (make-string-output-stream) has-text nil))))
+           (loop for block across content
+                 when (hash-table-p block) do
+                   (let ((btype (generix.json:json-field block "type")))
+                     (cond
+                       ((equal btype "tool_use")
+                        (flush-text)
+                        (let* ((name (or (generix.json:json-field block "name") "tool"))
+                               (detail (display-text (%tool-input-detail
+                                                      (generix.json:json-field block "input"))
+                                                     80))
+                               (refs (extract-file-refs detail base-dir)))
+                          (push (make-chat-message :role :tool :text ""
+                                                   :tool-name name :tool-detail detail
+                                                   :file-refs refs)
+                                messages)))
+                       ((equal btype "tool_result")
+                        nil)
+                       (t
+                        (let ((txt (or (generix.json:json-field block "text")
+                                       (generix.json:json-field block "output_text"))))
+                          (when (and (stringp txt) (plusp (length txt)))
+                            (when has-text (terpri text-buf))
+                            (write-string txt text-buf)
+                            (setf has-text t)))))))
+           (flush-text)))))
+    (nreverse messages)))
+
+(defun %role-keyword (role-str)
+  (cond ((string-equal role-str "user") :user)
+        ((string-equal role-str "assistant") :assistant)
+        ((string-equal role-str "tool") :tool)
+        ((string-equal role-str "system") :system)
+        (t :assistant)))
+
+(defun %parse-jsonl-entry (obj base-dir)
+  "Convert one parsed JSON object from a Claude/Codex/generic transcript into 0+ CHAT-MESSAGEs."
+  (when (hash-table-p obj)
+    (let ((type (generix.json:json-field obj "type"))
+          (msg (generix.json:json-field obj "message"))
+          (payload (generix.json:json-field obj "payload"))
+          (role (generix.json:json-field obj "role")))
+      (cond
+        ;; Claude Code: {"type":"user"|"assistant","message":{"role":...,"content":...}}
+        ((and (member type '("user" "assistant") :test #'equal) (hash-table-p msg))
+         (let ((mrole (%role-keyword (or (generix.json:json-field msg "role") type))))
+           (%parse-content-messages mrole (generix.json:json-field msg "content") base-dir)))
+        ;; Claude Code summary / system
+        ((and (equal type "summary") (stringp (generix.json:json-field obj "summary")))
+         (let ((txt (generix.json:json-field obj "summary")))
+           (list (make-chat-message :role :system :text txt
+                                    :file-refs (extract-file-refs txt base-dir)))))
+        ;; Codex: {"type":"event_msg","payload":{"type":"user_message"|"agent_message","message":"..."}}
+        ((and (equal type "event_msg") (hash-table-p payload))
+         (let ((ptype (generix.json:json-field payload "type"))
+               (text (or (generix.json:json-field payload "message")
+                         (generix.json:json-field payload "text"))))
+           (when (and (stringp text) (plusp (length text)))
+             (cond ((equal ptype "user_message")
+                    (list (make-chat-message :role :user :text text
+                                             :file-refs (extract-file-refs text base-dir))))
+                   ((equal ptype "agent_message")
+                    (list (make-chat-message :role :assistant :text text
+                                             :file-refs (extract-file-refs text base-dir))))))))
+        ;; Codex: {"type":"response_item","payload":{...}}
+        ((and (equal type "response_item") (hash-table-p payload))
+         (let ((ptype (generix.json:json-field payload "type")))
+           (cond ((equal ptype "message")
+                  (let ((mrole (%role-keyword (or (generix.json:json-field payload "role") "assistant"))))
+                    (%parse-content-messages mrole (generix.json:json-field payload "content") base-dir)))
+                 ((equal ptype "function_call")
+                  (let* ((name (or (generix.json:json-field payload "name") "call"))
+                         (args (display-text (or (generix.json:json-field payload "arguments") "") 80)))
+                    (list (make-chat-message :role :tool :tool-name name :tool-detail args
+                                             :file-refs (extract-file-refs args base-dir))))))))
+        ;; Generic tool entry: {"type":"tool","name":...,"detail":...}
+        ((equal type "tool")
+         (let* ((name (or (generix.json:json-field obj "name") "tool"))
+                (detail (display-text (or (generix.json:json-field obj "detail")
+                                          (%tool-input-detail (generix.json:json-field obj "input")))
+                                      80)))
+           (list (make-chat-message :role :tool :tool-name name :tool-detail detail
+                                    :file-refs (extract-file-refs detail base-dir)))))
+        ;; Generic: {"role":"user"|"assistant"|"system","content":...|"text":...}
+        ((stringp role)
+         (let ((content (or (generix.json:json-field obj "content")
+                            (generix.json:json-field obj "text"))))
+           (%parse-content-messages (%role-keyword role) content base-dir)))
+        ;; Generic system with content/text
+        ((equal type "system")
+         (let ((txt (or (generix.json:json-field obj "content")
+                        (generix.json:json-field obj "text"))))
+           (when (and (stringp txt) (plusp (length txt)))
+             (list (make-chat-message :role :system :text txt
+                                      :file-refs (extract-file-refs txt base-dir))))))))))
+
+(defun parse-transcript-jsonl (text &optional base-dir)
+  "Parse newline-delimited JSONL transcript TEXT (Claude Code, Codex, or generic
+format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skipped."
+  (when (and (stringp text) (plusp (length text)))
+    (let ((messages nil))
+      (dolist (raw (uiop:split-string text :separator '(#\Newline)))
+        (let ((line (string-trim '(#\Space #\Tab #\Return) raw)))
+          (when (and (plusp (length line)) (char= #\{ (char line 0)))
+            (let ((parsed (ignore-errors (generix.json:parse-json line))))
+              (when parsed
+                (dolist (m (%parse-jsonl-entry parsed base-dir))
+                  (push m messages)))))))
+      (nreverse messages))))
+
+(defun %build-chat-text-widgets (text)
+  "Split TEXT into prose WRAPPED-LABELs and fenced code CHAT-CODE-LABELs."
+  (let ((widgets nil) (in-code nil) (lines (uiop:split-string text :separator '(#\Newline))))
+    (dolist (raw lines)
+      (let ((trimmed (string-trim '(#\Space #\Tab #\Return) raw)))
+        (cond
+          ((eql 0 (search "```" trimmed))
+           (setf in-code (not in-code)))
+          (in-code
+           (push (make-instance 'chat-code-label :text (display-text raw 160)) widgets))
+          ((plusp (length trimmed))
+           (push (make-instance 'wrapped-label :text (display-text raw 400)) widgets)))))
+    (nreverse widgets)))
+
+(defun build-chat-message-widget (msg)
+  "Build one retained widget representing CHAT-MESSAGE MSG."
+  (let ((role (chat-message-role msg))
+        (refs (chat-message-file-refs msg)))
+    (if (eq role :tool)
+        (let* ((name (or (chat-message-tool-name msg) "Tool"))
+               (detail (or (chat-message-tool-detail msg) ""))
+               (caption (display-text (if (plusp (length detail))
+                                          (format nil "[Tool: ~A ~A]" name detail)
+                                          (format nil "[Tool: ~A]" name))
+                                      88))
+               (first-ref (first refs)))
+          (if first-ref
+              (destructuring-bind (lbl path line col) first-ref
+                (declare (ignore lbl))
+                (button caption
+                        (lambda ()
+                          (when *side2-open-file-fn*
+                            (funcall *side2-open-file-fn* path line col)))))
+              (make-instance 'status-badge :text caption)))
+        (let* ((header (ecase role
+                         (:user "YOU")
+                         (:assistant "ASSISTANT")
+                         (:system "SYSTEM")
+                         (:tool "TOOL")))
+               (body-widgets (%build-chat-text-widgets (chat-message-text msg)))
+               (ref-strip
+                 (when refs
+                   (apply #'strip
+                          (loop for (lbl path line col) in refs
+                                collect
+                                (let ((p path) (ln line) (cl col))
+                                  (button lbl
+                                          (lambda ()
+                                            (when *side2-open-file-fn*
+                                              (funcall *side2-open-file-fn* p ln cl))))))))))
+          (make-instance 'ui-vstack :padding 2
+                         :children (append (list (make-instance 'status-badge :text header))
+                                           body-widgets
+                                           (when ref-strip (list ref-strip))))))))
+
+(defun focus-chat-input (app)
+  (let* ((input (widget app :chat-input))
+         (root (and input (ui-root-of input))))
+    (when root (ui-focus root input))))
+
+(defun refresh-chat-prompt-bar (app)
+  "Show inline quick-answer buttons inside Chat mode when the active terminal has an open prompt."
+  (let* ((bar (widget app :chat-prompt-bar))
+         (node (widget app :terminal-view))
+         (terminal (and node (term-terminal node)))
+         (prompt (and terminal
+                      (find (side2-object-id terminal) (side2-open-prompts)
+                            :key #'side2-prompt-session-id)))
+         (key (if prompt (list prompt (side2-prompt-status prompt)) :none)))
+    (when bar
+      (unless (equal key (chat-prompt-key app))
+        (setf (chat-prompt-key app) key)
+        (cond
+          (prompt
+           (let ((open (eq (side2-prompt-status prompt) :open)))
+             (ui-rebuild-children
+              bar
+              (append
+               (list (label (display-text (format nil "WAITING: ~A" (side2-prompt-question prompt)) 60)))
+               (loop for opt in (side2-prompt-options prompt) for idx from 0
+                     collect (let ((choice idx))
+                               (button (format nil "~D ~A" (1+ idx) (display-text opt 28))
+                                       (lambda () (funcall 'answer app prompt choice))
+                                       :enabled-p open :primary (zerop idx))))
+               (list (button "Dismiss" (lambda () (funcall 'answer app prompt -1))
+                             :enabled-p open))))
+             (setf (ui-visible-p bar) t)))
+          (t
+           (ui-rebuild-children bar nil)
+           (setf (ui-visible-p bar) nil)))
+        (ui-invalidate bar :layout t)))))
+
+(defun refresh-chat-ui (app &key scroll-to-end)
+  (let ((status (widget app :chat-status))
+        (box (widget app :chat-messages))
+        (scroll (widget app :chat-scroll)))
+    (when status
+      (set-text status (if (plusp (length (chat-status-text app)))
+                           (display-text (chat-status-text app) 120)
+                           "Chat view")))
+    (when (and box scroll-to-end scroll)
+      (setf (ui-scroll-y scroll) 1000000)
+      (ui-invalidate scroll :layout t))
+    (refresh-chat-prompt-bar app)))
+
+(defun append-chat-messages (app new-messages)
+  (when new-messages
+    (setf (chat-messages-data app) (append (chat-messages-data app) new-messages))
+    (let ((box (widget app :chat-messages)))
+      (when box
+        (dolist (m new-messages)
+          (ui-attach box (build-chat-message-widget m)))
+        (ui-invalidate box :layout t)))
+    (refresh-chat-ui app :scroll-to-end t)))
+
+(defun ingest-chat-transcript-chunk (app event)
+  (let* ((data (or (getf event :data) ""))
+         (next-offset (getf event :next-offset))
+         (terminal (chat-watch-terminal app))
+         (base-dir (%terminal-base-dir terminal)))
+    (when (integerp next-offset)
+      (setf (chat-watch-offset app) next-offset))
+    (when (plusp (length data))
+      (let* ((combined (concatenate 'string (chat-pending-line app) data))
+             (last-nl (position #\Newline combined :from-end t)))
+        (if last-nl
+            (let ((complete (subseq combined 0 (1+ last-nl)))
+                  (tail (subseq combined (1+ last-nl))))
+              (setf (chat-pending-line app) tail)
+              (append-chat-messages app (parse-transcript-jsonl complete base-dir)))
+            (setf (chat-pending-line app) combined))))))
+
+(defun on-chat-transcript-update (app endpoint event)
+  (when (and (not (closed-p app))
+             (eq (term-view-mode app) :chat)
+             (chat-watch-daemon app)
+             (eq endpoint (side2-daemon-endpoint (chat-watch-daemon app)))
+             (stringp (chat-watch-path app))
+             (equal (getf event :path) (chat-watch-path app)))
+    (ingest-chat-transcript-chunk app event)))
+
+(defun chat-stop-watch (app)
+  "Stop any active transcript watch cleanly, sending TranscriptUnwatch if needed."
+  (incf (chat-watch-token app))
+  (side2-unregister-transcript-listener app)
+  (let ((daemon (shiftf (chat-watch-daemon app) nil))
+        (path (shiftf (chat-watch-path app) nil)))
+    (setf (chat-watch-terminal app) nil
+          (chat-watch-offset app) 0
+          (chat-pending-line app) "")
+    (when (and daemon path (side2-daemon-live-p daemon) (side2-transcript-available-p))
+      (side2-transcript-unwatch daemon path))))
+
+(defun sync-chat-watch (app)
+  "Ensure the active terminal's transcript watch matches (TERM-VIEW-MODE APP) and tab visibility."
+  (let* ((node (widget app :terminal-view))
+         (terminal (and node (term-terminal node)))
+         (want (and (not (closed-p app))
+                    (terminal-shown-p app)
+                    (eq (term-view-mode app) :chat)
+                    terminal
+                    (side2-daemon-live-p (side2-object-daemon terminal)))))
+    (cond
+      ((not want)
+       (when (or (chat-watch-path app) (chat-watch-terminal app))
+         (chat-stop-watch app)))
+      ((not (eq terminal (chat-watch-terminal app)))
+       (chat-stop-watch app)
+       (let ((daemon (side2-object-daemon terminal))
+             (tok (incf (chat-watch-token app))))
+         (setf (chat-watch-terminal app) terminal
+               (chat-watch-daemon app) daemon
+               (chat-messages-data app) nil
+               (chat-pending-line app) "")
+         (when (widget app :chat-messages)
+           (ui-rebuild-children (widget app :chat-messages) nil))
+         (cond
+           ((not (side2-transcript-available-p))
+            (setf (chat-status-text app)
+                  "Transcript streaming requires ABI 5 side2 shim — switch to PTY or rebuild libgenerix_side2.so")
+            (refresh-chat-ui app))
+           (t
+            (setf (chat-status-text app) "Finding agent transcript...")
+            (refresh-chat-ui app)
+            (side2-transcript-find
+             terminal
+             :continuation
+             (lambda (event)
+               (when (and (not (closed-p app)) (= tok (chat-watch-token app)))
+                 (let ((path (and (eq (getf event :kind) :transcript-path)
+                                  (getf event :path))))
+                   (cond
+                     ((and (stringp path) (plusp (length path)))
+                      (setf (chat-watch-path app) path
+                            (chat-watch-offset app) 0
+                            (chat-status-text app)
+                            (format nil "Transcript: ~A" (file-namestring path)))
+                      (side2-register-transcript-listener
+                       app (lambda (ep ev) (on-chat-transcript-update app ep ev)))
+                      (side2-transcript-watch
+                       daemon path :offset 0
+                       :continuation
+                       (lambda (ev)
+                         (when (and (not (closed-p app)) (= tok (chat-watch-token app)))
+                           (when (eq (getf ev :kind) :transcript-update)
+                             (ingest-chat-transcript-chunk app ev)))))
+                      (refresh-chat-ui app))
+                     (t
+                      (setf (chat-watch-path app) nil
+                            (chat-status-text app)
+                            "No agent transcript for this shell — switch to PTY or type below to send input")
+                      (refresh-chat-ui app)))))))))))
+      (t
+       (refresh-chat-prompt-bar app)))))
+
+(defun send-chat-input (app)
+  "Send the Chat composer input to the active terminal via paste + Return."
+  (let* ((input (widget app :chat-input))
+         (text (and input (string-trim '(#\Space #\Tab #\Newline #\Return) (ui-value input))))
+         (node (widget app :terminal-view))
+         (terminal (and node (term-terminal node))))
+    (when (and input (plusp (length text)) terminal)
+      (multiple-value-bind (sent problem) (side2-paste-to-terminal terminal text)
+        (cond
+          (sent
+           (side2-send-terminal-key terminal #xff0d 0)
+           (setf (ui-value input) "")
+           (ui-invalidate input))
+          (t
+           (setf (chat-status-text app) (or problem "Could not send message"))
+           (refresh-chat-ui app))))
+      (focus-chat-input app))))
+
+(defun build-chat-pane (app)
+  "The retained Chat view toggled beside :TERMINAL-VIEW inside :TERMINAL."
+  (let* ((status (control app 'status-badge :chat-status :text "Chat view"))
+         (messages (control app 'ui-vstack :chat-messages :padding 4))
+         (scroll (control app 'ui-scroll-view :chat-scroll :weight 1 :children (list messages)))
+         (prompt-bar (control app 'ui-hstack :chat-prompt-bar :visible-p nil :padding 2))
+         (input (control app 'ui-text-input :chat-input :weight 1
+                         :action (lambda (node) (declare (ignore node)) (send-chat-input app))))
+         (send-btn (control app 'ui-button :chat-send :label "SEND"
+                            :action (lambda (node) (declare (ignore node)) (send-chat-input app)))))
+    (control app 'ui-vstack :chat-pane :weight 1 :padding 0 :visible-p nil
+             :children (list status scroll prompt-bar (strip input send-btn)))))
+
+(defun side2-terminal-view-mode (target)
+  "Current view mode of TARGET's Terminal tab: :PTY or :CHAT."
+  (let ((app (%resolve-mc-app target)))
+    (if app (term-view-mode app) :pty)))
+
+(defun set-side2-terminal-view-mode (target mode)
+  "Switch TARGET's Terminal tab between :PTY and :CHAT."
+  (let ((app (%resolve-mc-app target)))
+    (when app
+      (let ((normalized (if (eq mode :chat) :chat :pty))
+            (term-view (widget app :terminal-view))
+            (chat-pane (widget app :chat-pane))
+            (toggle (widget app :term-chat-toggle)))
+        (setf (term-view-mode app) normalized)
+        (when toggle (set-toggle toggle (eq normalized :chat)))
+        (when term-view (setf (ui-visible-p term-view) (eq normalized :pty)))
+        (when chat-pane (setf (ui-visible-p chat-pane) (eq normalized :chat)))
+        (sync-chat-watch app)
+        (let* ((body (widget app :body))
+               (root (or (and body (ui-root-of body)) (ui-app-root app))))
+          (when root
+            (generix.ui::repair-root root)
+            (ui-invalidate root :layout t)))
+        (when (terminal-shown-p app)
+          (if (eq normalized :chat)
+              (focus-chat-input app)
+              (focus-terminal app)))
+        normalized))))
+
 (defun show-terminal (app terminal)
   "Make TERMINAL the one the view shows. The one it showed is detached, and
 gets back any size claimed for it."
   (let* ((node (widget app :terminal-view)) (old (term-terminal node)))
     (unless (eq old terminal)
       (when old
+        (chat-stop-watch app)
         (when (eq old (term-claim app)) (release-terminal-claim app))
         (release-observed-terminal app))
       (setf (term-terminal node) terminal (term-note app) "" (term-wheel node) 0)
       (fill (term-key node) -1)
       (ui-invalidate node))))
-
-(defun cycle-terminal (app)
-  (let* ((terminals (all-terminals))
-         (rest (cdr (member (term-terminal (widget app :terminal-view)) terminals))))
-    (when terminals
-      (setf (term-choice app) (or (first rest) (first terminals)))
-      (refresh-terminal app)
-      (focus-terminal app))))
 
 (defun refresh-terminal (app)
   (let* ((node (widget app :terminal-view)) (terminal (choose-terminal app))
@@ -1923,6 +2623,8 @@ gets back any size claimed for it."
                           (1+ (or (position terminal terminals) 0)) (length terminals))
                   "NO TERMINAL"))
     (set-enabled (widget app :term-session) (cdr terminals))
+    (when (widget app :term-zoom-reset)
+      (set-text (widget app :term-zoom-reset) (%zoom-reset-label)))
     (let ((strip (widget app :term-chips))
           (objects (and terminal
                         (remove nil (list (side2-terminal-agent terminal) terminal)))))
@@ -1932,7 +2634,18 @@ gets back any size claimed for it."
                      collect (make-instance 'ui-presentation-chip
                                             :object object :ptype (present-object object))))
         (ui-invalidate strip :layout t)))
+    (sync-chat-watch app)
     (refresh-terminal-status app)))
+
+(defun cycle-terminal (app)
+  (let* ((terminals (all-terminals))
+         (rest (cdr (member (term-terminal (widget app :terminal-view)) terminals))))
+    (when terminals
+      (setf (term-choice app) (or (first rest) (first terminals)))
+      (refresh-terminal app)
+      (if (eq (term-view-mode app) :chat)
+          (focus-chat-input app)
+          (focus-terminal app)))))
 
 (defun terminal-step (app node)
   "Once per compositor step while the Terminal tab is shown. With no new frame
@@ -1956,11 +2669,54 @@ and no new layout this compares two counters."
                 (terminal-paint-dirty app node terminal cols rows state)
                 (ui-invalidate node))))))))
 
-(defun %resolve-mc-app (target)
-  (typecase target
-    (mission-control-app target)
-    (workbench-mission-control (embedded-control target))
-    (t nil)))
+;;; ---------------------------------------------------------------------------
+;;; Compact Chrome & Terminal Focus
+;;; ---------------------------------------------------------------------------
+
+(defun apply-chrome-visibility (app)
+  "Synchronize chrome visibility with COMPACT-CHROME-P, LAYOUT-BAR-OPEN-P and TERM-FOCUSED-P."
+  (let ((focused (term-focused-p app))
+        (compact (compact-chrome-p app))
+        (layout-open (layout-bar-open-p app)))
+    (when (widget app :toolbar)
+      (setf (ui-visible-p (widget app :toolbar)) (not focused)))
+    (when (widget app :hosts-bar)
+      (setf (ui-visible-p (widget app :hosts-bar)) (not focused)))
+    (when (widget app :chips)
+      (setf (ui-visible-p (widget app :chips)) (and (not focused) (not compact))))
+    (when (widget app :term-chips)
+      (setf (ui-visible-p (widget app :term-chips)) (not compact)))
+    (when (widget app :layout-toggle)
+      (setf (ui-visible-p (widget app :layout-toggle)) compact)
+      (set-text (widget app :layout-toggle) (if layout-open "LAYOUT ▴" "LAYOUT ▾")))
+    (when (widget app :layout-buttons)
+      (setf (ui-visible-p (widget app :layout-buttons)) (or (not compact) layout-open)))
+    (when (widget app :compact-toggle)
+      (set-toggle (widget app :compact-toggle) compact))
+    (let* ((body (widget app :body))
+           (root (or (and body (ui-root-of body)) (ui-app-root app))))
+      (when root
+        (generix.ui::repair-root root)
+        (ui-invalidate root :layout t)))))
+
+(defun side2-compact-chrome-p (target)
+  "True when TARGET hides redundant chip strips and collapses layout buttons."
+  (let ((app (%resolve-mc-app target)))
+    (and app (not (null (compact-chrome-p app))))))
+
+(defun set-side2-compact-chrome (target compact-p)
+  "Enable or disable compact chrome on TARGET."
+  (let ((app (%resolve-mc-app target)))
+    (when app
+      (let ((on (not (null compact-p))))
+        (setf (compact-chrome-p app) on)
+        (unless on (setf (layout-bar-open-p app) nil))
+        (apply-chrome-visibility app)
+        on))))
+
+(defun toggle-side2-compact-chrome (target)
+  "Toggle compact chrome on TARGET."
+  (set-side2-compact-chrome target (not (side2-compact-chrome-p target))))
 
 (defun side2-terminal-focused-p (target)
   "True when TARGET's Terminal view is expanded to fill the full Side2 workspace."
@@ -1981,9 +2737,6 @@ and no new layout this compares two counters."
           (setf (ui-selected-index tabs) *terminal-tab*
                 (last-tab app) *terminal-tab*))
         (setf (term-focused-p app) on)
-        (dolist (id '(:toolbar :hosts-bar :chips))
-          (let ((w (widget app id)))
-            (when w (setf (ui-visible-p w) (not on)))))
         (when (and outer (eq (type-of outer) 'fraction-split))
           (change-class outer 'collapsible-split))
         (when (typep outer 'collapsible-split)
@@ -2002,15 +2755,17 @@ and no new layout this compares two counters."
           (setf (tab-strip-hidden-p tabs) on))
         (when (widget app :term-focus)
           (set-toggle (widget app :term-focus) on))
+        (apply-chrome-visibility app)
         (when root
           (generix.ui::repair-root root)
           (ui-invalidate root :layout t))
         (when on
           (refresh-terminal app)
-          (focus-terminal app))
+          (if (eq (term-view-mode app) :chat) (focus-chat-input app) (focus-terminal app)))
         (unless on
           (refresh-terminal-status app)
-          (when (terminal-shown-p app) (focus-terminal app)))
+          (when (terminal-shown-p app)
+            (if (eq (term-view-mode app) :chat) (focus-chat-input app) (focus-terminal app))))
         on))))
 
 (defun toggle-side2-terminal-focus (target)
@@ -2018,9 +2773,12 @@ and no new layout this compares two counters."
   (set-side2-terminal-focus target (not (side2-terminal-focused-p target))))
 
 (defun build-terminal (app)
-  "The Terminal tab: two header rows for the session and the terminal's screen."
+  "The Terminal tab: header rows, the live terminal grid, and the Chat transcript view."
   (let ((view (control app 'ui-side2-terminal :terminal-view
                        :on-focus-toggle (lambda () (toggle-side2-terminal-focus app))
+                       :on-zoom (lambda (delta)
+                                  (zoom-side2-terminal delta app)
+                                  (focus-terminal app))
                        :on-input (lambda (sent problem)
                                    (let ((note (if sent "" (or problem ""))))
                                      (unless (string= note (term-note app))
@@ -2032,6 +2790,22 @@ and no new layout this compares two counters."
      ;; The controls come first in their row: a narrow window clips from the right.
      (list (strip (control app 'ui-button :term-session :label "NO TERMINAL"
                            :action (lambda (node) (declare (ignore node)) (cycle-terminal app)))
+                  (control app 'ui-toggle :term-chat-toggle :label "CHAT"
+                           :action (lambda (node)
+                                     (set-side2-terminal-view-mode
+                                      app (if (ui-value node) :chat :pty))))
+                  (control app 'ui-button :term-zoom-out :label "-" :min-w 22
+                           :action (lambda (node) (declare (ignore node))
+                                     (zoom-side2-terminal -1 app)
+                                     (focus-terminal app)))
+                  (control app 'ui-button :term-zoom-reset :label (%zoom-reset-label) :min-w 44
+                           :action (lambda (node) (declare (ignore node))
+                                     (set-side2-terminal-font-size :auto app)
+                                     (focus-terminal app)))
+                  (control app 'ui-button :term-zoom-in :label "+" :min-w 22
+                           :action (lambda (node) (declare (ignore node))
+                                     (zoom-side2-terminal 1 app)
+                                     (focus-terminal app)))
                   (control app 'ui-hstack :term-chips))
            (strip (control app 'ui-toggle :claim-size :label "CLAIM SIZE"
                            :action (lambda (node) (toggle-terminal-claim app (ui-value node))))
@@ -2046,7 +2820,8 @@ and no new layout this compares two counters."
                            :action (lambda (node)
                                      (set-side2-terminal-focus app (ui-value node))))
                   (control app 'status-badge :term-status :weight 1))
-           view))))
+           view
+           (build-chat-pane app)))))
 
 (defun ensure-terminal (app)
   "Give a Mission Control built before the Terminal tab existed its fifth tab."
@@ -2056,6 +2831,7 @@ and no new layout this compares two counters."
       (setf (slot-value tabs 'generix.ui::titles) (copy-list *tab-titles*)))))
 
 (defun close-terminal (app)
+  (chat-stop-watch app)
   (let ((node (widget app :terminal-view)))
     (when node
       (let ((terminal (term-terminal node)))
@@ -2229,6 +3005,13 @@ user turned pairing on."
                      (setf *side2-sync-activities-p* (and (ui-value node) t)
                            (sync-shown app) (and (ui-value node) t)))))
 
+(defun build-compact-toggle (app)
+  "Compact Chrome toggle on the toolbar: hides redundant chip strips and collapses layout buttons."
+  (control app 'ui-toggle :compact-toggle :label "COMPACT"
+           :value (and (compact-chrome-p app) t)
+           :action (lambda (node)
+                     (set-side2-compact-chrome app (ui-value node)))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Layout buttons
 ;;; ---------------------------------------------------------------------------
@@ -2352,23 +3135,31 @@ user turned pairing on."
       (refresh-layout app))))
 
 (defun build-layout-bar (app)
-  "The buttons above the tree, in two rows, and the line that says what they act on."
+  "The buttons above the tree, in two rows, and the line that says what they act on.
+In compact chrome mode the rows collapse behind :LAYOUT-TOGGLE."
   (flet ((action (id text key)
            (control app 'ui-button id :label text
                     :action (lambda (node) (declare (ignore node)) (layout-act app key)))))
-    (control
-     app 'ui-vstack :layout-bar :padding 0
-     :children
-     (list (make-instance 'ui-hstack :padding 0
-                          :children (list (action :layout-add-tab "+ TAB" :add-tab)
-                                          (action :layout-close-tab "CLOSE TAB" :close-tab)
-                                          (action :layout-select "SELECT" :select)))
-           (make-instance 'ui-hstack :padding 0
-                          :children (list (action :layout-split-v "SPLIT V" :split-v)
-                                          (action :layout-split-h "SPLIT H" :split-h)
-                                          (action :layout-close-pane "CLOSE PANE" :close-pane)
-                                          (action :layout-flip "FLIP" :flip)))
-           (control app 'status-badge :layout-status)))))
+    (let* ((toggle (control app 'ui-button :layout-toggle :label "LAYOUT ▾"
+                            :visible-p nil
+                            :action (lambda (node)
+                                      (declare (ignore node))
+                                      (setf (layout-bar-open-p app) (not (layout-bar-open-p app)))
+                                      (apply-chrome-visibility app))))
+           (buttons (control app 'ui-vstack :layout-buttons :padding 0
+                             :children
+                             (list (make-instance 'ui-hstack :padding 0
+                                                  :children (list (action :layout-add-tab "+ TAB" :add-tab)
+                                                                  (action :layout-close-tab "CLOSE TAB" :close-tab)
+                                                                  (action :layout-select "SELECT" :select)))
+                                   (make-instance 'ui-hstack :padding 0
+                                                  :children (list (action :layout-split-v "SPLIT V" :split-v)
+                                                                  (action :layout-split-h "SPLIT H" :split-h)
+                                                                  (action :layout-close-pane "CLOSE PANE" :close-pane)
+                                                                  (action :layout-flip "FLIP" :flip)))
+                                   (control app 'status-badge :layout-status)))))
+      (control app 'ui-vstack :layout-bar :padding 0
+               :children (list toggle buttons)))))
 
 (defun ensure-workspace-controls (app)
   "Give a Mission Control built before the Hosts bar and the layout buttons
@@ -2383,6 +3174,14 @@ existed both of them."
           (ui-rebuild-children toolbar (append (subseq kids 0 (min 2 (length kids)))
                                                (list (build-sync-toggle app))
                                                (nthcdr 2 kids)))))
+      (unless (widget app :compact-toggle)
+        (let* ((kids (ui-children toolbar))
+               (pop-out (find :pop-out kids :key #'ui-id))
+               (toggle (build-compact-toggle app)))
+          (ui-rebuild-children toolbar
+                               (if pop-out
+                                   (append (remove pop-out kids) (list toggle pop-out))
+                                   (append kids (list toggle))))))
       (unless (widget app :hosts-bar)
         (ui-rebuild-children main (list* toolbar (build-hosts-bar app) (rest rows))))))
   (unless (widget app :layout-bar)
@@ -2534,7 +3333,8 @@ Activity pairing switch, and with the Terminal tab shown two counters more."
       (setf (seen-generation app) generation)
       (refresh app)
       (setf changed t))
-    (when (eql (last-tab app) *terminal-tab*)
+    (when (and (eql (last-tab app) *terminal-tab*)
+               (eq (term-view-mode app) :pty))
       (let ((node (widget app :terminal-view)))
         (when node (terminal-step app node))))
     changed))
@@ -2566,7 +3366,8 @@ Activity pairing switch, and with the Terminal tab shown two counters more."
   (call-with-terminal-input app win #'call-next-method))
 
 (defun pick-tree-row (app object)
-  "A row of the tree was picked: the layout buttons and the Hosts bar follow."
+  "A row of the tree was picked: the layout buttons and the Hosts bar follow.
+In compact chrome mode, picking a terminal, agent or terminal pane opens the Terminal tab."
   (setf (layout-target app) object (layout-note app) "")
   (let ((endpoint (typecase object
                     (side2-endpoint object)
@@ -2575,7 +3376,21 @@ Activity pairing switch, and with the Terminal tab shown two counters more."
       (setf (selected-host app) endpoint (host-note app) "")
       (refresh-hosts app)))
   (refresh-layout app)
-  (describe-selection app object))
+  (describe-selection app object)
+  (when (compact-chrome-p app)
+    (let ((terminal (typecase object
+                      (side2-terminal object)
+                      (side2-agent (side2-agent-terminal object))
+                      (side2-pane (side2-pane-terminal object)))))
+      (when terminal
+        (let ((tabs (widget app :tabs)))
+          (when (and tabs (not (eql (ui-selected-index tabs) *terminal-tab*)))
+            (setf (ui-selected-index tabs) *terminal-tab*
+                  (last-tab app) *terminal-tab*)))
+        (refresh-terminal app)
+        (if (eq (term-view-mode app) :chat)
+            (focus-chat-input app)
+            (focus-terminal app))))))
 
 (defun describe-selection (app object)
   ;; A session picked anywhere is the one the Terminal tab shows.
@@ -2638,11 +3453,14 @@ Activity pairing switch, and with the Terminal tab shown two counters more."
                                          :id :resnapshot)
                                  (build-sync-toggle app)
                                  (control app 'status-badge :link)
-                                 (control app 'status-badge :detail :weight 1)))))
+                                 (control app 'status-badge :detail :weight 1)
+                                 (build-compact-toggle app)))))
     (when on-pop-out (ui-attach toolbar (button "POP OUT" on-pop-out :id :pop-out)))
     (let ((body (control app 'ui-vstack :body :weight 1 :children
                          (list toolbar (build-hosts-bar app) (control app 'ui-hstack :chips) outer))))
       (unless embedded (ui-attach (ui-app-root app) body)))
+    (setf (compact-chrome-p app) (not (null embedded)))
+    (apply-chrome-visibility app)
     (mission-control-sync app)
     (unless embedded (ui-focus (ui-app-root app) tabs))))
 
