@@ -1,30 +1,17 @@
 ;;;; Drawing primitives for the three LCD instruments, in logical pixels.
 (in-package #:generix.lispamp)
 
-(defun mix-ink (a b amount)
-  (declare (type single-float amount) (type (unsigned-byte 32) a b)
-           (optimize (speed 3)))
-  (flet ((channel (shift)
-           (let ((x (ldb (byte 8 shift) a)) (y (ldb (byte 8 shift) b)))
-             (+ x (round (* amount (- y x)))))))
-    (rgba (channel 24) (channel 16) (channel 8))))
-
 (defun meter-ink (palette tint index)
   (ecase palette
     (:winamp (cond ((>= index 14) #xff4860ff) ((>= index 10) #xffbd47ff) (t #x56e28aff)))
-    (:phosphor (mix-ink #x0dac43ff #xafffc4ff (/ index 18f0)))
+    (:phosphor (mix-rgba #x0dac43ff #xafffc4ff (/ index 18f0)))
     (:crimson (cond ((>= index 13) #xffcc62ff) ((>= index 8) #xff746eff) (t #xe24161ff)))
-    (:album (mix-ink tint #xffffffff (* 0.002f0 index index)))))
-
-(defun disc (c x y radius color)
-  (loop for dy from (- radius) to radius
-        for dx = (isqrt (- (* radius radius) (* dy dy)))
-        do (canvas-fill-rect c (- x dx) (+ y dy) (1+ (* 2 dx)) 1 color)))
+    (:album (mix-rgba tint #xffffffff (* 0.002f0 index index)))))
 
 (defun lamp (c x y base ink intensity)
-  (disc c x y 6 (mix-ink base ink (* 0.24f0 intensity)))
-  (disc c x y 4 (mix-ink #x241921ff ink (* 0.6f0 intensity)))
-  (disc c x y 3 (mix-ink #x453334ff ink intensity))
+  (canvas-fill-disc c x y 6 (mix-rgba base ink (* 0.24f0 intensity)))
+  (canvas-fill-disc c x y 4 (mix-rgba #x241921ff ink (* 0.6f0 intensity)))
+  (canvas-fill-disc c x y 3 (mix-rgba #x453334ff ink intensity))
   (when (> intensity 0.5f0) (canvas-fill-rect c (1- x) (1- y) 2 2 #xfff9dfff)))
 
 (defun paint-spectrum (a c theme x y w h palette tint)
@@ -53,19 +40,14 @@
 
 (defun paint-scope (a c theme x y w h color)
   (let* ((mid (+ y (floor h 2))) (cx (+ x (floor w 2)))
-         (base (theme-well-base theme)) (grid (mix-ink base color 0.19f0)))
+         (base (theme-well-base theme)) (grid (mix-rgba base color 0.19f0)))
     (canvas-fill-rect c x mid w 1 grid)
     (canvas-fill-rect c cx y 1 h grid)
     (loop for i from x below (+ x w) by 10 do (canvas-fill-rect c i (- mid 3) 1 7 grid))
     (loop for j from y below (+ y h) by 10 do (canvas-fill-rect c (- cx 3) j 7 1 grid))
-    (paint-trace (analyzer-afterglow a) c x y w h (mix-ink base color 0.17f0))
-    (paint-trace (analyzer-trail a) c x y w h (mix-ink base color 0.39f0))
+    (paint-trace (analyzer-afterglow a) c x y w h (mix-rgba base color 0.17f0))
+    (paint-trace (analyzer-trail a) c x y w h (mix-rgba base color 0.39f0))
     (paint-trace (analyzer-wave a) c x y w h color)))
-
-(defun meter-line (c x0 y0 x1 y1 color)
-  (let* ((dx (- x1 x0)) (dy (- y1 y0)) (n (max 1 (abs dx) (abs dy))))
-    (dotimes (i (1+ n))
-      (canvas-fill-rect c (+ x0 (round (* i dx) n)) (+ y0 (round (* i dy) n)) 1 1 color))))
 
 ;; Scale positions are linear in amplitude, with +3 dB at full deflection.
 (defparameter *vu-ticks*
@@ -76,14 +58,14 @@
 (defun paint-dial (c x y w h channel level overload accent)
   (let* ((cx (+ x (floor w 2))) (cy (+ y h -11))
          (rx (max 14 (- (floor w 2) 19))) (ry (max 16 (- h 39)))
-         (paper (mix-ink #xffebb0ff accent 0.08f0))
+         (paper (mix-rgba #xffebb0ff accent 0.08f0))
          (dark #x42291fff) (red #xbd2426ff))
-    (canvas-fill-bevel-rect c x y w h paper #xffefc3ff #x614330ff :bevel 2 :sunken-p t)
+    (paint-bevel c x y w h paper #xffefc3ff #x614330ff :bevel 2 :sunken-p t)
     (loop for i from 2 below (- h 2) do
       (canvas-fill-rect c (+ x 2) (+ y i) (- w 4) 1
-                        (mix-ink paper #xb05724ff (* 0.35f0 (expt (/ i (float h 1f0)) 3)))))
+                        (mix-rgba paper #xb05724ff (* 0.35f0 (expt (/ i (float h 1f0)) 3)))))
     (dotimes (i 5)
-      (let ((shade (mix-ink paper #x854126ff (/ (- 5 i) 11f0))))
+      (let ((shade (mix-rgba paper #x854126ff (/ (- 5 i) 11f0))))
         (canvas-fill-rect c (+ x i 2) (+ y 2) 1 (- h 4) shade)
         (canvas-fill-rect c (- (+ x w) i 3) (+ y 2) 1 (- h 4) shade)))
     (flet ((point (value radius)
@@ -94,13 +76,13 @@
         (dotimes (i 81)
           (multiple-value-bind (nx ny) (point (/ i 80f0) 1f0)
             (when (plusp i)
-              (meter-line c px py nx ny (if (> i 57) red dark))
-              (when (> i 57) (meter-line c px (1- py) nx (1- ny) red)))
+              (canvas-draw-line c px py nx ny (if (> i 57) red dark))
+              (when (> i 57) (canvas-draw-line c px (1- py) nx (1- ny) red)))
             (setf px nx py ny))))
       (loop for (value text) across *vu-ticks* for color = (if (> value 0.7f0) red dark) do
         (multiple-value-bind (ax ay) (point value 1f0)
           (multiple-value-bind (bx by) (point value (if text 0.87f0 0.93f0))
-            (meter-line c ax ay bx by color))
+            (canvas-draw-line c ax ay bx by color))
           (when (and text (or (and (> w 135) (> h 86)) (not (equal text "-10"))))
             (multiple-value-bind (tx ty) (point value 1.22f0)
               (canvas-draw-text c text (- tx (* 3 (length text))) (- ty 6) color :font :mono-small)))))
@@ -109,12 +91,12 @@
       (canvas-draw-text c "dB" (+ x w -23) (- cy 7) dark :font :mono-small)
       (lamp c (+ x w -13) (+ y 11) paper #xff202aff overload)
       (multiple-value-bind (nx ny) (point level 1.04f0)
-        (meter-line c (+ cx 2) cy (+ nx 2) (+ ny 1) #xc08d57ff)
-        (meter-line c cx cy nx ny #x32151dff)
-        (meter-line c (1+ cx) cy (1+ nx) ny red))
-      (disc c cx cy 6 dark)
-      (disc c cx cy 4 #x16151dff)
-      (disc c cx cy 2 accent))))
+        (canvas-draw-line c (+ cx 2) cy (+ nx 2) (+ ny 1) #xc08d57ff)
+        (canvas-draw-line c cx cy nx ny #x32151dff)
+        (canvas-draw-line c (1+ cx) cy (1+ nx) ny red))
+      (canvas-fill-disc c cx cy 6 dark)
+      (canvas-fill-disc c cx cy 4 #x16151dff)
+      (canvas-fill-disc c cx cy 2 accent))))
 
 (defun paint-vu (a c x y w h accent)
   (let ((width (floor (- w 6) 2)))

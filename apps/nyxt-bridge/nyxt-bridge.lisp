@@ -582,11 +582,13 @@ Returns the bound socket path or NIL if startup fails. Safe to call repeatedly o
 
 (defun start-request (job)
   (setf *job* job)
+  (dolist (app *desks*) (sync-connection-badge app))
   (handler-case
       (sb-thread:make-thread (lambda () (run-request job)) :name "Nyxt remote evaluation")
     (error () (setf (request-result job) :failed))))
 
 (defgeneric update-desk (app))
+(defgeneric sync-connection-badge (app))
 
 (defun submit (operation source)
   (let ((endpoint (endpoint)))
@@ -649,44 +651,41 @@ Zero allocation when idle; never blocks."
 (defun css-color (rgba)
   (format nil "#~6,'0X" (ash rgba -8)))
 
-(defun rgba-luma (rgba)
-  (let ((r (ldb (byte 8 24) rgba))
-        (g (ldb (byte 8 16) rgba))
-        (b (ldb (byte 8 8) rgba)))
-    (floor (+ (* 299 r) (* 587 g) (* 114 b)) 1000)))
-
 (defun theme-colors (theme)
   "Full Nyxt 3/4/5 palette derived from Generix's active Motif/CDE theme.
 Adapts contrast accents cleanly for light themes such as :motif-parchment."
   (let* ((well (theme-well-base theme))
          (well-fg (theme-well-fg theme))
-         (light-p (> (rgba-luma well) 160))
+         (light-p (theme-well-light-p theme))
          (chrome (theme-chrome-base theme))
          (chrome-ramp (theme-chrome-ramp theme))
          (active (theme-active-base theme))
-         (active-ramp (theme-active-ramp theme)))
+         (active-ramp (theme-active-ramp theme))
+         (secondary (if light-p (theme-well-dim-bg theme) chrome))
+         (action (theme-semantic-fg theme :kw :surface :well))
+         (highlight (theme-search-border theme)))
     (list :background-color well
-          :background-color- (if light-p #xE6E0D2FF (bevel-ramp-lo chrome-ramp))
-          :background-color+ (if light-p #xFFFDF8FF chrome)
+          :background-color- (if light-p (theme-gutter-bg theme) (bevel-ramp-lo chrome-ramp))
+          :background-color+ (if light-p (adjust-rgba-luma well 0.04f0) chrome)
           :on-background-color well-fg
-          :surface-color (if light-p #xECE7DAFF chrome)
+          :surface-color (if light-p (theme-cur-line-bg theme) chrome)
           :primary-color active
           :primary-color- (bevel-ramp-lo active-ramp)
           :primary-color+ (bevel-ramp-hi active-ramp)
           :on-primary-color (bevel-ramp-fg active-ramp)
-          :secondary-color (if light-p #xDDD6C7FF chrome)
-          :secondary-color- (if light-p #xC4BBA8FF (bevel-ramp-lo chrome-ramp))
-          :secondary-color+ (if light-p #xECE6D9FF (bevel-ramp-hi chrome-ramp))
-          :on-secondary-color (if light-p well-fg (bevel-ramp-fg chrome-ramp))
-          :button-color (if light-p #xE8E2D4FF chrome)
-          :button-color- (if light-p #xD4CCBCFF (bevel-ramp-lo chrome-ramp))
+          :secondary-color secondary
+          :secondary-color- (if light-p (adjust-rgba-luma secondary -0.10f0) (bevel-ramp-lo chrome-ramp))
+          :secondary-color+ (if light-p (adjust-rgba-luma secondary 0.08f0) (bevel-ramp-hi chrome-ramp))
+          :on-secondary-color (auto-contrast-fg secondary)
+          :button-color (if light-p (theme-gutter-bg theme) chrome)
+          :button-color- (if light-p (theme-well-dim-bg theme) (bevel-ramp-lo chrome-ramp))
           :heading-color active
-          :action-color (if light-p #x1C6E8CFF (theme-syn-kw theme))
-          :on-action-color (if light-p #xFFFDF8FF well)
-          :highlight-color (if light-p #x8A5200FF (theme-search-border theme))
-          :on-highlight-color (if light-p #xFFFDF8FF well)
-          :success-color (if light-p #x1E7A46FF (theme-ok-fg theme))
-          :warning-color (if light-p #xB86B14FF (theme-warn-fg theme)))))
+          :action-color action
+          :on-action-color (auto-contrast-fg action)
+          :highlight-color highlight
+          :on-highlight-color (auto-contrast-fg highlight)
+          :success-color (theme-semantic-fg theme :ok :surface :well)
+          :warning-color (theme-semantic-fg theme :warn :surface :well))))
 
 (defun theme-constructor (theme indent)
   ;; The config initializes a browser slot before there is a live *browser*.
@@ -781,30 +780,21 @@ NIL includes the active Generix colors. Pass :NO-THEME to keep Nyxt's theme."
 (defclass nyxt-bridge-app (ui-window-app)
   ((filter :accessor desk-filter) (tabs :accessor desk-tabs)
    (tables :accessor desk-tables) (preview :accessor desk-preview)
-   (message :initform (make-instance 'ui-label) :reader desk-message)
+   (badge :accessor desk-badge)
+   (message :initform (make-instance 'ui-label :color-role :well :font :mono-small :weight 1) :reader desk-message)
    (focus :accessor desk-focus) (splice :accessor desk-splice) (open :accessor desk-open))
   (:default-initargs :title "Nyxt  /  Browser Desk"))
 
-(defclass desk-field (ui-text-input) ((app :initarg :app :reader field-app)))
-(defclass desk-tabs (ui-tab-view) ((app :initarg :app :reader tabs-app)))
-(defclass desk-table (ui-table) ())
-(defclass desk-split (ui-split-pane) ())
-(defclass connection-badge (ui-node) () (:default-initargs :min-w 128 :min-h 24))
 (defclass preview (ui-node) ((item :accessor preview-item :initform nil)))
 
-;; The scroll viewport, not the entire history, determines the desk height.
-(defmethod ui-measure ((node desk-split) w h) (values 300 80))
-(defmethod ui-measure ((node desk-table) w h)
-  (values 200 (* 24 (1+ (length (ui-children node))))))
-
-(defmethod ui-render ((badge connection-badge) canvas theme root)
-  (let ((x (ui-draw-x badge root)) (y (ui-draw-y badge root)))
-    (canvas-fill-rect canvas x y (ui-w badge) (ui-h badge) (theme-well-base theme))
-    (canvas-fill-rect canvas (+ x 9) (+ y 8) 8 8
-                      (cond (*job* (theme-warn-fg theme)) ((nyxt-connected-p) (theme-ok-fg theme))
-                            (t (theme-err-fg theme))))
-    (canvas-draw-text canvas (cond (*job* "WORKING") ((nyxt-connected-p) "CONNECTED") (t "OFFLINE"))
-                      (+ x 25) (+ y 4) (theme-well-fg theme) :font :mono)))
+(defmethod sync-connection-badge ((app nyxt-bridge-app))
+  (when (slot-boundp app 'badge)
+    (let* ((badge (desk-badge app))
+           (cap (cond (*job* "WORKING") ((nyxt-connected-p) "CONNECTED") (t "OFFLINE")))
+           (role (cond (*job* :warn) ((nyxt-connected-p) :ok) (t :err))))
+      (setf (ui-badge-caption badge) cap
+            (ui-badge-led-role badge) role
+            (ui-badge-color-role badge) :well))))
 
 (defun wrap-lines (text width limit)
   (loop with start = 0 repeat limit while (< start (length text))
@@ -818,39 +808,42 @@ NIL includes the active Generix colors. Pass :NO-THEME to keep Nyxt's theme."
 (defmethod ui-render ((node preview) c theme root)
   (let* ((x (ui-draw-x node root)) (y (ui-draw-y node root))
          (width (ui-w node)) (height (ui-h node))
+         (r (theme-chrome-ramp theme))
          (col (+ x 16)) (line (+ y 13)) (room (max 4 (floor (- width 32) 9)))
          (item (preview-item node)) (fg (theme-well-fg theme)) (accent (theme-syn-kw theme)))
-    (canvas-fill-rect c x y width height (theme-well-base theme))
-    (labels ((line (text color &optional (step 21))
-               (canvas-draw-text c (truncate-text text room) col line color :font :mono)
-               (incf line step))
-             (rule ()
-               (canvas-fill-rect c col line (max 0 (- width 32)) 1 (theme-muted-fg theme))
-               (incf line 14)))
-      (if item
-          (progn
-            (line (typecase item
-                    (nyxt-buffer (format nil "BUFFER ~A~A" (nyxt-id item)
-                                         (if (eq item *active*) "   /   ACTIVE" "")))
-                    (nyxt-bookmark "BOOKMARK") (t "HISTORY")) accent 26)
-            (line (display-title item) fg)
-            (dolist (s (wrap-lines (nyxt-url item) room 2)) (line s (theme-syn-str theme)))
-            (when (typep item 'nyxt-buffer)
-              (incf line 8)
-              (line (format nil "Mode   ~A" (nyxt-mode item)) fg)
-              (incf line 8)
-              (dolist (s (wrap-lines (nyxt-excerpt item) room 4)) (line s fg 18))))
-          (line "Select a location to preview it" fg))
-      (incf line 14)
-      (rule)
-      (line (format nil "NYXT THEME   /   ~A" (theme-name theme)) accent 28)
-      (line "(make-instance 'theme:theme" fg)
-      (loop for (key color) on (theme-colors theme) by #'cddr
-            while (< line (- (+ y height) 24))
-            do (canvas-fill-rect c col (+ line 2) 29 14 color)
-               (canvas-stroke-rect c col (+ line 2) 29 14 1 (theme-muted-fg theme))
-               (line (format nil "     :~(~A~)  ~S" key (css-color color)) fg 23))
-      (line ")" fg))))
+    (paint-bevel c x y width height (theme-well-base theme)
+                 (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 1 :sunken-p t)
+    (with-widget-clip (c (+ x 2) (+ y 2) (max 0 (- width 4)) (max 0 (- height 4)))
+      (labels ((line (text color &optional (step 21))
+                 (canvas-draw-text c (truncate-text text room) col line color :font :mono)
+                 (incf line step))
+               (rule ()
+                 (canvas-fill-rect c col line (max 0 (- width 32)) 1 (theme-hairline theme))
+                 (incf line 14)))
+        (if item
+            (progn
+              (line (typecase item
+                      (nyxt-buffer (format nil "BUFFER ~A~A" (nyxt-id item)
+                                           (if (eq item *active*) "   /   ACTIVE" "")))
+                      (nyxt-bookmark "BOOKMARK") (t "HISTORY")) accent 26)
+              (line (display-title item) fg)
+              (dolist (s (wrap-lines (nyxt-url item) room 2)) (line s (theme-syn-str theme)))
+              (when (typep item 'nyxt-buffer)
+                (incf line 8)
+                (line (format nil "Mode   ~A" (nyxt-mode item)) fg)
+                (incf line 8)
+                (dolist (s (wrap-lines (nyxt-excerpt item) room 4)) (line s fg 18))))
+            (line "Select a location to preview it" fg))
+        (incf line 14)
+        (rule)
+        (line (format nil "NYXT THEME   /   ~A" (theme-name theme)) accent 28)
+        (line "(make-instance 'theme:theme" fg)
+        (loop for (key color) on (theme-colors theme) by #'cddr
+              while (< line (- (+ y height) 24))
+              do (canvas-fill-rect c col (+ line 2) 29 14 color)
+                 (canvas-stroke-rect c col (+ line 2) 29 14 1 (theme-hairline theme))
+                 (line (format nil "     :~(~A~)  ~S" key (css-color color)) fg 23))
+        (line ")" fg)))))
 
 (defun selected-item (app)
   (ui-value (nth (ui-selected-index (desk-tabs app)) (desk-tables app))))
@@ -869,11 +862,6 @@ NIL includes the active Generix colors. Pass :NO-THEME to keep Nyxt's theme."
           (ui-enabled-p (desk-open app)) (not (null (address app))))
     (ui-invalidate preview)))
 
-(defmethod (setf ui-selected-index) :after (value (tabs desk-tabs))
-  (when (slot-boundp (tabs-app tabs) 'tables) (update-selection (tabs-app tabs))))
-(defmethod (setf ui-value) :after (value (field desk-field))
-  (when (slot-boundp (field-app field) 'tables) (update-desk (field-app field))))
-
 (defun site (url)
   (let* ((marker (search "://" url)) (start (if marker (+ marker 3) 0)))
     (subseq url start (position #\/ url :start start))))
@@ -888,6 +876,7 @@ NIL includes the active Generix colors. Pass :NO-THEME to keep Nyxt's theme."
           do (unless (equal rows (ui-rows table)) (setf (ui-rows table) rows))
              (unless (assoc (ui-value table) rows)
                (setf (ui-value table) (if (assoc *active* rows) *active* (caar rows)))))
+    (sync-connection-badge app)
     (setf (ui-label-text (desk-message app)) *message*)
     (update-selection app)
     (ui-invalidate (ui-app-root app))))
@@ -929,42 +918,60 @@ NIL includes the active Generix colors. Pass :NO-THEME to keep Nyxt's theme."
       (call-next-method)))
 
 (defmethod initialize-instance :after ((app nyxt-bridge-app) &key)
-  (labels ((button (id label action &optional primary)
-             (make-instance 'ui-button :id id :label label :primary primary
-               :action (lambda (node) (declare (ignore node)) (funcall action)
-                         (ui-invalidate (ui-app-root app)))))
+  (labels ((button (id label action &key primary hint)
+             (make-instance 'ui-button :id id :label label :primary primary :hint hint
+               :on-click (lambda ()
+                           (funcall action)
+                           (ui-invalidate (ui-app-root app)))))
            (open-address () (nyxt-open-url (address app)))
            (select (table) (declare (ignore table)) (update-selection app)))
     (let* ((tables (loop for name in '(:buffers :bookmarks :history)
-                         collect (make-instance 'desk-table :id name :headers '("Title" "Site")
+                         collect (make-instance 'ui-table :id name :fit-viewport-p t :min-w 200
+                                                :headers '("Title" "Site")
                                                 :action #'select)))
-           (tabs (make-instance 'desk-tabs :app app :id :tabs :min-w 190
+           (tabs (make-instance 'ui-tab-view :id :tabs :min-w 190
                    :titles '("Buffers" "Bookmarks" "History")
+                   :on-change (lambda (n old new)
+                                (declare (ignore n old new))
+                                (when (slot-boundp app 'tables) (update-selection app)))
                    :children (loop for table in tables
-                                   collect (make-instance 'ui-scroll-view :children (list table)))))
-           (filter (make-instance 'desk-field :app app :id :filter :value "" :weight 1
+                                   collect (make-instance 'ui-scroll-view :shrink-p t :min-w 190 :min-h 80
+                                                          :children (list table)))))
+           (filter (make-instance 'ui-text-input :id :filter :value "" :weight 1
+                                   :on-change (lambda (n val)
+                                                (declare (ignore n val))
+                                                (when (slot-boundp app 'tables) (update-desk app)))
                                    :action (lambda (node) (declare (ignore node)) (open-address))))
-           (preview (make-instance 'preview :id :preview :min-w 180))
-           (focus (button :focus "Focus" (lambda () (nyxt-focus-buffer (selected-item app))) t))
-           (install (button :install "[G] Install" (lambda () (install-config app))))
-           (open (button :open "Open URL" #'open-address))
-           (sync (button :sync "Sync theme" (lambda () (nyxt-sync-theme nil))))
+           (badge (make-instance 'ui-badge :id :connection-badge :surface :sunken-well
+                                 :caption "OFFLINE" :led-role :err :color-role :well
+                                 :font :mono :min-w 128 :min-h 24
+                                 :hint "Nyxt bridge connection status"))
+           (preview (make-instance 'preview :id :preview :min-w 180 :min-h 80))
+           (focus (button :focus "Focus" (lambda () (nyxt-focus-buffer (selected-item app)))
+                          :primary t :hint "Focus selected Nyxt buffer"))
+           (install (button :install "[G] Install" (lambda () (install-config app))
+                            :hint "Install Generix Evil/Motif Nyxt config [G]"))
+           (open (button :open "Open URL" #'open-address :hint "Open URL or selected bookmark in Nyxt"))
+           (sync (button :sync "Sync theme" (lambda () (nyxt-sync-theme nil))
+                         :hint "Push active Generix theme to Nyxt"))
            (splice (button :splice "Splice to Workbench"
-                           (lambda () (nyxt-splice-buffer-to-workbench (selected-item app))))))
+                           (lambda () (nyxt-splice-buffer-to-workbench (selected-item app)))
+                           :hint "Splice buffer excerpt into Workbench")))
       (setf (desk-filter app) filter (desk-tabs app) tabs (desk-tables app) tables
-            (desk-preview app) preview (desk-focus app) focus (desk-splice app) splice
-            (desk-open app) open)
+            (desk-preview app) preview (desk-badge app) badge
+            (desk-focus app) focus (desk-splice app) splice (desk-open app) open)
       (ui-attach (ui-app-root app)
         (make-instance 'ui-vstack :padding 10 :gap 8 :children
           (list (make-instance 'ui-hstack :padding 0 :gap 8 :children
-                  (list (make-instance 'connection-badge) (make-instance 'ui-label :text "Filter or URL")
-                        filter (button :refresh "Refresh" #'refresh-nyxt)))
-                (make-instance 'desk-split :weight 1 :children (list tabs preview))
+                  (list badge (make-instance 'ui-label :text "Filter or URL")
+                        filter (button :refresh "Refresh" #'refresh-nyxt :hint "Refresh Nyxt snapshot")))
+                (make-instance 'ui-split-pane :min-w 300 :min-h 80 :weight 1 :children (list tabs preview))
                 (make-instance 'ui-hstack :padding 0 :gap 6 :children
                   (list focus open sync splice
                         install
-                        (button :copy-config "Copy config" (lambda () (copy-config app)))))
-                (desk-message app))))
+                        (button :copy-config "Copy config" (lambda () (copy-config app))
+                                :hint "Copy Generix Nyxt config to clipboard")))
+                (make-instance 'ui-readout-strip :padding 3 :gap 4 :children (list (desk-message app))))))
       (push app *desks*)
       (refresh-nyxt)
       (update-desk app)

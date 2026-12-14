@@ -111,14 +111,8 @@
                 "Synthesized swatch")))))
 
 ;;; ---------------------------------------------------------------------------
-;;; Shared Helpers (Sound, Clipboard, Listener Splice, Agentic, Dark LCD Panel)
+;;; Shared Helpers (Clipboard, Listener Splice, Agentic, Dark LCD Panel)
 ;;; ---------------------------------------------------------------------------
-
-(defun play-cue (cue)
-  (let* ((pkg (find-package :generix.sound))
-         (fn (and pkg (find-symbol "PLAY-UI-SOUND" pkg))))
-    (when (and fn (fboundp fn))
-      (ignore-errors (funcall fn cue)))))
 
 (defun copy-text-to-clipboard (text)
   (let ((s generix.session:*active-session*))
@@ -142,12 +136,12 @@
               (declare (ignore pt))
               (generix.apps:listener-app-splice-object
                (generix.windows:native-window-app win) obj (or label lbl (princ-to-string obj)))
-              (play-cue :eval))))))))
+              (ui-play-sound :eval))))))))
 
 (define-command copy-swatch-hex ((swatch color-swatch)) ()
   "Copy this swatch's #RRGGBB hex string to the Wayland clipboard."
   (copy-text-to-clipboard (swatch-hex swatch))
-  (play-cue :click)
+  (ui-play-sound :click)
   (swatch-hex swatch))
 
 (define-command splice-swatch-color ((swatch color-swatch)) ()
@@ -158,7 +152,7 @@
   "Compute a 5-tone Motif/CDE bevel ramp from this swatch and open it in the Object Inspector."
   (let ((ramp (compute-bevel-ramp (swatch-rgba32 swatch))))
     (inspect-target ramp)
-    (play-cue :eval)
+    (ui-play-sound :eval)
     ramp))
 
 ;;; ---------------------------------------------------------------------------
@@ -180,20 +174,13 @@
 (defmethod ui-render ((n lcd-card) c theme root)
   (let ((x (ui-draw-x n root)) (y (ui-draw-y n root)) (w (ui-w n)) (h (ui-h n))
         (r (theme-chrome-ramp theme)))
-    (canvas-fill-bevel-rect c x y w h (theme-well-base theme) (bevel-ramp-hi r) (bevel-ramp-lo r)
-                            :bevel 1 :sunken-p t)
-    (with-canvas-clip (c (+ x 5) (+ y 4) (max 0 (- w 10)) (max 0 (- h 8)))
+    (paint-bevel c x y w h (theme-well-base theme) (bevel-ramp-hi r) (bevel-ramp-lo r)
+                 :bevel 1 :sunken-p t)
+    (with-widget-clip (c (+ x 5) (+ y 4) (max 0 (- w 10)) (max 0 (- h 8)))
       (loop for entry in (lcd-lines n) for row from 0
             for text = (if (consp entry) (car entry) entry)
             for role = (if (consp entry) (cdr entry) :well)
-            for col = (case role
-                        (:ok (theme-ok-fg theme))
-                        (:warn (theme-warn-fg theme))
-                        (:err (theme-err-fg theme))
-                        (:kw (theme-syn-kw theme))
-                        (:num (theme-syn-num theme))
-                        (:muted (theme-muted-fg theme))
-                        (t (theme-well-fg theme)))
+            for col = (theme-semantic-fg theme role :surface :well)
             do (canvas-draw-text c text (+ x 6) (+ y 5 (* row 15)) col :font :mono-small)))))
 
 (defclass swatch-display (ui-node)
@@ -215,15 +202,15 @@
          (rgba (swatch-rgba32 s))
          (lum (rgba-relative-luminance rgba))
          (chip-w 56) (chip-h (- h 12)))
-    (canvas-fill-bevel-rect c x y w h (theme-well-base theme) (bevel-ramp-hi r) (bevel-ramp-lo r)
-                            :bevel 1 :sunken-p t)
+    (paint-bevel c x y w h (theme-well-base theme) (bevel-ramp-hi r) (bevel-ramp-lo r)
+                 :bevel 1 :sunken-p t)
     ;; Big color chip
     (canvas-fill-rect c (+ x 6) (+ y 6) chip-w chip-h (logior (logand rgba #xFFFFFF00) #xFF))
-    (canvas-fill-bevel-rect c (+ x 6) (+ y 6) chip-w 1 (bevel-ramp-hi r) (bevel-ramp-hi r) (bevel-ramp-hi r) :bevel 0)
+    (canvas-fill-rect c (+ x 6) (+ y 6) chip-w 1 (bevel-ramp-hi r))
     ;; RGBA channel bars + hex readouts (cached format only on paint of small fixed widget)
     (let ((tx (+ x chip-w 14))
           (tw (max 40 (- w chip-w 20))))
-      (with-canvas-clip (c tx (+ y 4) tw (- h 8))
+      (with-widget-clip (c tx (+ y 4) tw (- h 8))
         (canvas-draw-text c (swatch-hex s) tx (+ y 6) (theme-syn-kw theme) :font :mono)
         (canvas-draw-text c (format nil "#x~8,'0X" (swatch-argb32 s)) tx (+ y 24) (theme-well-fg theme) :font :mono-small)
         (canvas-draw-text c (format nil "R:~3D G:~3D B:~3D" (swatch-r s) (swatch-g s) (swatch-b s))
@@ -234,9 +221,9 @@
           (canvas-draw-text c (format nil "Pixel (~D, ~D)" (swatch-x s) (swatch-y s))
                             tx (+ y 70) (theme-ok-fg theme) :font :mono-small))))))
 
-(defun action-btn (label fn &key primary)
-  (make-instance 'ui-button :text label :primary primary
-                 :action (lambda (n) (declare (ignore n)) (funcall fn))))
+(defun action-btn (label fn &key primary hint active-fn)
+  (make-instance 'ui-button :text label :primary primary :hint hint
+                 :active-fn active-fn :on-click fn))
 
 (defun scroller (child &key (weight 1) (min-h 80))
   (make-instance 'ui-scroll-view :weight weight :min-h min-h :children (list child)))

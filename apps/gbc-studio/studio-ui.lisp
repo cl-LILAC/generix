@@ -445,7 +445,7 @@
    (fast-forward-rate   :initform 1   :accessor %studio-fast-forward-rate)
    (kbd-key-mask        :initform 0   :accessor %studio-kbd-key-mask)
    (pad-key-mask        :initform 0   :accessor %studio-pad-key-mask)
-   (widget-table        :initform (make-hash-table :test #'equal) :reader %studio-widgets))
+   (tabs-syncing-p      :initform nil :accessor %studio-tabs-syncing-p))
   (:default-initargs :title "GBC Studio"))
 
 (declaim (ftype function %studio-sync %studio-select-object %studio-toggle-bp-at-pc
@@ -457,19 +457,12 @@
                          gbc-studio-set-view-mode gbc-studio-cycle-view-mode))
 
 (defun %studio-widget (app id)
-  "Look up a named widget in APP by ID (O(1) hash table, fallback tree scan)."
-  (or (gethash id (%studio-widgets app))
-      (labels ((visit (node)
-                 (if (equal (ui-id node) id)
-                     node
-                     (and (typep node 'ui-container) (some #'visit (ui-children node))))))
-        (let ((found (visit (ui-app-root app))))
-          (when found (setf (gethash id (%studio-widgets app)) found))
-          found))))
+  "Look up a named widget in APP by ID (O(1) hash table, fallback UI-FIND-NODE)."
+  (ui-widget app id))
 
 (defun %studio-register-widget (app node)
   (when (ui-id node)
-    (setf (gethash (ui-id node) (%studio-widgets app)) node))
+    (ui-register-widget app (ui-id node) node))
   node)
 
 (defun %studio-bump-revision (app)
@@ -501,66 +494,6 @@
     (if (and rom (plusp (length rom)))
         (format nil "GBC Studio — ~A" rom)
         "GBC Studio")))
-
-;;; ---------------------------------------------------------------------------
-;;; 5. Layout Helper Widgets (Zero-Overflow Labels, Scroll Panes, Tab Sync)
-;;; ---------------------------------------------------------------------------
-
-(defclass gbc-flex-label (ui-label) ())
-(defmethod ui-measure ((node gbc-flex-label) w h)
-  (declare (ignore w h))
-  (values 48 24))
-
-(defclass gbc-mono-strip (ui-node)
-  ((role :initarg :role :initform :normal :accessor strip-role))
-  (:default-initargs :min-w 120 :min-h 22))
-
-(defmethod ui-measure ((node gbc-mono-strip) w h)
-  (declare (ignore w h))
-  (values 120 22))
-
-(defmethod ui-render ((node gbc-mono-strip) canvas theme root)
-  (let ((x (ui-draw-x node root))
-        (y (ui-draw-y node root))
-        (w (ui-w node))
-        (h (ui-h node))
-        (cr (theme-chrome-ramp theme)))
-    (canvas-fill-bevel-rect canvas x y w h (theme-well-base theme)
-                            (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                            :bevel 1 :sunken-p t)
-    (canvas-draw-text canvas (ui-label-text node) (+ x 6) (+ y (max 2 (floor (- h 14) 2)))
-                      (case (strip-role node)
-                        (:ok (theme-ok-fg theme))
-                        (:warn (theme-warn-fg theme))
-                        (:err (theme-err-fg theme))
-                        (otherwise (theme-well-fg theme)))
-                      :font :mono-small)))
-
-(defclass gbc-scroll-pane (ui-scroll-view) ()
-  (:default-initargs :weight 1 :min-w 80 :min-h 60))
-
-(defmethod ui-measure ((view gbc-scroll-pane) w h)
-  (declare (ignore w h))
-  (values 80 60))
-
-(defclass gbc-fixed-scroll-pane (ui-scroll-view) ()
-  (:default-initargs :weight 0 :min-w 80 :min-h 96))
-
-(defmethod ui-measure ((view gbc-fixed-scroll-pane) w h)
-  (declare (ignore w h))
-  (values 80 (ui-min-h view)))
-
-(defclass gbc-inspector-tabs (ui-tab-view)
-  ((app :initarg :app :reader tabs-app)
-   (syncing-p :initform nil :accessor %tabs-syncing-p)))
-
-(defmethod (setf ui-selected-index) :after (value (n gbc-inspector-tabs))
-  (let ((app (tabs-app n)))
-    (when (and app (not (%tabs-syncing-p n)) (<= 0 value (1- (length *studio-tabs*))))
-      (let ((tab (aref *studio-tabs* value)))
-        (unless (eq tab (studio-active-tab app))
-          (setf (studio-active-tab app) tab)
-          (%studio-sync app))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 6. Custom Widget 1: UI-GBC-SCREEN (160x144 LCD + Reticle + Joypad + Click)
@@ -686,9 +619,9 @@
          (cr (theme-chrome-ramp theme))
          (ar (theme-active-ramp theme)))
     ;; Outer sunken Motif bezel well
-    (canvas-fill-bevel-rect canvas dx dy w h #x101418FF
-                            (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                            :bevel 2 :sunken-p t)
+    (paint-bevel canvas dx dy w h #x101418FF
+                 (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                 :bevel 2 :sunken-p t)
     (multiple-value-bind (bx by bw bh sc) (%screen-blit-rect node)
       (let ((sx (+ dx bx))
             (sy (+ dy by)))
@@ -722,7 +655,7 @@
                                         canvas sx sy bw bh))))
           ;; Crisp selection reticle over selected OAM sprite or clicked BG tile
           (let ((sel (studio-selected-object app)))
-            (with-canvas-clip (canvas sx sy bw bh)
+            (with-widget-clip (canvas sx sy bw bh)
               (cond
                 ((typep sel 'gbc-oam-sprite)
                  (let* ((ox (- (sprite-x sel) 8))
@@ -733,9 +666,7 @@
                         (rh (* (sprite-height sel) sc)))
                    (canvas-stroke-rect canvas (1- rx) (1- ry) (+ rw 2) (+ rh 2) 1 #x101418FF)
                    (canvas-stroke-rect canvas rx ry rw rh (max 1 (min 2 sc)) (theme-warn-fg theme))
-                   (canvas-draw-corner-reticle canvas (- rx 2) (- ry 2) (+ rw 4) (+ rh 4)
-                                               (theme-ok-fg theme)
-                                               :arm (max 4 (* 2 sc)) :thickness 2)))
+                   (draw-reticle canvas (- rx 2) (- ry 2) (+ rw 4) (+ rh 4) (theme-ok-fg theme))))
                 ((and (typep sel 'gbc-vram-tile) (%studio-selected-tile-rect app))
                  (destructuring-bind (tx ty tw th) (%studio-selected-tile-rect app)
                    (let ((rx (+ sx (* tx sc)))
@@ -744,9 +675,7 @@
                          (rh (* th sc)))
                      (canvas-stroke-rect canvas (1- rx) (1- ry) (+ rw 2) (+ rh 2) 1 #x101418FF)
                      (canvas-stroke-rect canvas rx ry rw rh 1 (theme-syn-kw theme))
-                     (canvas-draw-corner-reticle canvas (- rx 1) (- ry 1) (+ rw 2) (+ rh 2)
-                                                 (theme-syn-kw theme)
-                                                 :arm (max 3 sc) :thickness 2))))))))))))
+                     (draw-reticle canvas (- rx 1) (- ry 1) (+ rw 2) (+ rh 2) (theme-syn-kw theme)))))))))))))
 
 (defmethod ui-pointer-action ((node ui-gbc-screen) (button (eql 272)))
   (values :select "Click sprite or BG tile to inspect"))
@@ -918,9 +847,9 @@
          (h (ui-h node))
          (cr (theme-chrome-ramp theme))
          (octets (%tileset-ensure-cache node)))
-    (canvas-fill-bevel-rect canvas dx dy w h (theme-well-base theme)
-                            (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                            :bevel 2 :sunken-p t)
+    (paint-bevel canvas dx dy w h (theme-well-base theme)
+                 (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                 :bevel 2 :sunken-p t)
     (multiple-value-bind (bx by bw bh sc) (%tileset-blit-rect node)
       (let ((sx (+ dx bx))
             (sy (+ dy by)))
@@ -1045,9 +974,9 @@
          (pad 6)
          (gap 10)
          (col-w (if two-col (max 96 (floor (- w (* 2 pad) gap) 2)) (max 96 (- w (* 2 pad))))))
-    (canvas-fill-bevel-rect canvas dx dy w h (theme-well-base theme)
-                            (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                            :bevel 2 :sunken-p t)
+    (paint-bevel canvas dx dy w h (theme-well-base theme)
+                 (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                 :bevel 2 :sunken-p t)
     ;; Column headers
     (canvas-draw-text canvas "BG Palettes (0-7)" (+ dx pad) (+ dy pad)
                       (theme-syn-kw theme) :font :ui-small)
@@ -1075,7 +1004,7 @@
                   (canvas-stroke-rect canvas px py rw rh 1 (theme-warn-fg theme)))
                 (canvas-draw-text canvas (svref labels idx)
                                   (+ px 4) (+ py 3)
-                                  (if selected-p (bevel-ramp-fg ar) (theme-well-fg theme))
+                                  (if selected-p (auto-contrast-fg (bevel-ramp-sel ar)) (theme-well-fg theme))
                                   :font :mono-small)
                 (dotimes (c 4)
                   (let* ((sx (+ px label-w (* c (+ sw-w 3))))
@@ -1083,9 +1012,9 @@
                          (col (if (< c (length bgra-vec))
                                   (%bgra32->rgba32 (aref bgra-vec c))
                                   #x000000FF)))
-                    (canvas-fill-bevel-rect canvas sx sy sw-w sw-h col
-                                            (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                                            :bevel 1)))))))))))
+                    (paint-bevel canvas sx sy sw-w sw-h col
+                                 (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                 :bevel 1)))))))))))
 
 (defmethod ui-pointer-action ((node ui-gbc-palettes) (button (eql 272)))
   (values :select "Click palette row to inspect CGB palette"))
@@ -1143,9 +1072,9 @@
          (dis-y (+ hdr-h 6)))
     (setf (%cpu-view-disasm-y node) dis-y)
     ;; Top register & PPU well
-    (canvas-fill-bevel-rect canvas dx dy w hdr-h (theme-well-base theme)
-                            (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                            :bevel 2 :sunken-p t)
+    (paint-bevel canvas dx dy w hdr-h (theme-well-base theme)
+                 (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                 :bevel 2 :sunken-p t)
     (let ((lx (+ dx 8))
           (y (+ dy 7))
           (fg (theme-well-fg theme))
@@ -1196,9 +1125,9 @@
                         lx y (theme-muted-fg theme) :font :mono-small))
     ;; Bottom disassembly well
     (let ((dis-h (max 40 (- h dis-y))))
-      (canvas-fill-bevel-rect canvas dx (+ dy dis-y) w dis-h (theme-well-base theme)
-                              (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                              :bevel 2 :sunken-p t)
+      (paint-bevel canvas dx (+ dy dis-y) w dis-h (theme-well-base theme)
+                   (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                   :bevel 2 :sunken-p t)
       (canvas-draw-text canvas "SM83 Disassembly (click row to toggle BP)"
                         (+ dx 8) (+ dy dis-y 4) (theme-muted-fg theme) :font :ui-small)
       (let ((lines (%cpu-view-ensure-disasm node))
@@ -1275,9 +1204,9 @@
          (h (ui-h node))
          (cr (theme-chrome-ramp theme))
          (lines (%hex-ensure-lines node)))
-    (canvas-fill-bevel-rect canvas dx dy w h (theme-well-base theme)
-                            (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                            :bevel 2 :sunken-p t)
+    (paint-bevel canvas dx dy w h (theme-well-base theme)
+                 (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                 :bevel 2 :sunken-p t)
     (loop for line in lines
           for ry from (+ dy 6) by 17
           while (<= (+ ry 15) (+ dy h -4)) do
@@ -1597,9 +1526,9 @@ Returns number of bytes that changed on this sample."
          (y (+ dy 6))
          (lx (+ dx 8)))
     ;; Deep obsidian operator console well
-    (canvas-fill-bevel-rect canvas dx dy w h #x090C11FF
-                            (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                            :bevel 2 :sunken-p t)
+    (paint-bevel canvas dx dy w h #x090C11FF
+                 (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                 :bevel 2 :sunken-p t)
     ;; Header strip
     (canvas-draw-text canvas
                       (format nil "SM83 FRONT PANEL  FR:~D  ROMX:$~2,'0X  WRAM:~D  VRAM:~D  ~A~:[~; 2x~]"
@@ -2025,26 +1954,23 @@ When SELECT is true (default), selects the hit live object on APP."
     (%studio-set-label app :btn-run (if running "PAUSE" "RUN"))
     (let ((run-btn (%studio-widget app :btn-run)))
       (when run-btn
-        (unless (eq (and running t) (slot-value run-btn 'generix.ui::latched))
-          (setf (slot-value run-btn 'generix.ui::latched) (and running t)
-                (slot-value run-btn 'generix.ui::primary) (and running t))
-          (ui-invalidate run-btn))))
+        (unless (eq (and running t) (ui-button-latched-p run-btn))
+          (setf (ui-button-latched-p run-btn) (and running t)
+                (ui-button-primary-p run-btn) (and running t)))))
     (%studio-set-label app :btn-scale (if (integerp sc) (format nil "SCALE ~Dx" sc) "SCALE AUTO"))
     (%studio-set-label app :btn-mute (if (and m (gbc-audio-muted-p m)) "MUTE" "SFX"))
     (let* ((ff (or (%studio-fast-forward-rate app) 1))
            (ff-btn (%studio-widget app :btn-ff)))
       (%studio-set-label app :btn-ff (case ff (2 "FF 2x") (4 "FF 4x") (otherwise "FF 1x")))
-      (when (and ff-btn (not (eq (> ff 1) (slot-value ff-btn 'generix.ui::latched))))
-        (setf (slot-value ff-btn 'generix.ui::latched) (> ff 1))
-        (ui-invalidate ff-btn)))
+      (when (and ff-btn (not (eq (> ff 1) (ui-button-latched-p ff-btn))))
+        (setf (ui-button-latched-p ff-btn) (> ff 1))))
     (let* ((mcp-srv (and (boundp '*gbc-mcp-server*) (symbol-value '*gbc-mcp-server*)))
            (mcp-live (and mcp-srv (fboundp 'mcp-server-running-p)
                           (funcall 'mcp-server-running-p mcp-srv)))
            (mcp-btn (%studio-widget app :btn-mcp)))
       (%studio-set-label app :btn-mcp (if mcp-live "MCP: ON" "MCP"))
-      (when (and mcp-btn (not (eq (and mcp-live t) (slot-value mcp-btn 'generix.ui::latched))))
-        (setf (slot-value mcp-btn 'generix.ui::latched) (and mcp-live t))
-        (ui-invalidate mcp-btn)))
+      (when (and mcp-btn (not (eq (and mcp-live t) (ui-button-latched-p mcp-btn))))
+        (setf (ui-button-latched-p mcp-btn) (and mcp-live t))))
     (%studio-set-label app :btn-mode
                        (case (studio-view-mode app)
                          (:play "MODE: PLAY")
@@ -2308,12 +2234,12 @@ and :BLINKENLIGHTS (live play + mainframe CPU/memory front panel)."
          (tabs (%studio-widget app :inspector-tabs)))
     (setf (studio-active-tab app) kw)
     (when (and tabs (/= idx (ui-selected-index tabs)))
-      (let ((prev (%tabs-syncing-p tabs)))
+      (let ((prev (%studio-tabs-syncing-p app)))
         (unwind-protect
              (progn
-               (setf (%tabs-syncing-p tabs) t)
+               (setf (%studio-tabs-syncing-p app) t)
                (setf (ui-selected-index tabs) idx))
-          (setf (%tabs-syncing-p tabs) prev))))
+          (setf (%studio-tabs-syncing-p app) prev))))
     (%studio-sync app)
     kw))
 
@@ -2837,7 +2763,7 @@ already-selected ROM row, or clicking any directory), loads or enters it."
     (when panel (setf (ui-visible-p panel) t))
     (when open-btn
       (%studio-set-label app :btn-open "CLOSE")
-      (setf (slot-value open-btn 'generix.ui::latched) t))
+      (setf (ui-button-latched-p open-btn) t))
     (%studio-picker-refresh app)
     (when filter-in
       (ui-focus (ui-app-root app) filter-in))
@@ -2856,7 +2782,7 @@ already-selected ROM row, or clicking any directory), loads or enters it."
     (when split (setf (ui-visible-p split) t))
     (when open-btn
       (%studio-set-label app :btn-open "OPEN")
-      (setf (slot-value open-btn 'generix.ui::latched) nil))
+      (setf (ui-button-latched-p open-btn) nil))
     (when screen
       (ui-focus (ui-app-root app) screen))
     (%studio-sync app)
@@ -2962,17 +2888,6 @@ already-selected ROM row, or clicking any directory), loads or enters it."
 ;;; 12. GBC-STUDIO-APP Construction, Key Dispatch & Lifecycle
 ;;; ---------------------------------------------------------------------------
 
-(defclass gbc-picker-filter-input (ui-text-input)
-  ((app :initarg :app :reader picker-filter-app)))
-
-(defmethod (setf ui-value) :after (text (fld gbc-picker-filter-input))
-  (let ((app (picker-filter-app fld)))
-    (when (and app (gbc-studio-picker-open-p app))
-      (let ((next (or text "")))
-        (unless (string= next (%studio-picker-filter app))
-          (setf (%studio-picker-filter app) next)
-          (%studio-picker-refresh app :rescan-p nil))))))
-
 (defmethod initialize-instance :after ((app gbc-studio-app) &key sym-path)
   (unless (studio-machine app)
     (setf (studio-machine app) (make-gbc-machine :backend :auto)
@@ -2984,10 +2899,13 @@ already-selected ROM row, or clicking any directory), loads or enters it."
     (labels ((reg (node) (%studio-register-widget app node))
              (btn (id label thunk &rest initargs)
                (reg (apply #'make-instance 'ui-button :id id :label label
-                           :action (lambda (node) (declare (ignore node)) (funcall thunk))
-                           initargs)))
+                           :on-click thunk initargs)))
              (lbl (id text &rest initargs)
-               (reg (apply #'make-instance 'gbc-flex-label :id id :text text initargs)))
+               (reg (apply #'make-instance 'ui-label :id id :text text
+                           :shrink-p t :min-w 48 :min-h 24 initargs)))
+             (strip (id text)
+               (reg (make-instance 'ui-badge :id id :text text :surface :sunken-well
+                                   :font :mono-small :color-role :well :min-w 120 :min-h 22)))
              (row (children &key (gap 4) (padding 0) (weight 0))
                (make-instance 'ui-hstack :gap gap :padding padding :weight weight :children children)))
       (let* (;; Top Toolbar
@@ -3051,8 +2969,8 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                              (let ((obj (ui-object node)))
                                                (when (and obj (find-command 'inspect-anything))
                                                  (ignore-errors (invoke-command 'inspect-anything obj))))))))
-             (cpu-strip-1 (reg (make-instance 'gbc-mono-strip :id :cpu-strip-1 :text "")))
-             (cpu-strip-2 (reg (make-instance 'gbc-mono-strip :id :cpu-strip-2 :text "")))
+             (cpu-strip-1 (strip :cpu-strip-1 ""))
+             (cpu-strip-2 (strip :cpu-strip-2 ""))
              (left-pane
                (reg (make-instance 'ui-vstack :id :left-pane :min-w 200 :padding 6 :gap 5
                                    :children (list screen sel-chip cpu-strip-1 cpu-strip-2))))
@@ -3091,7 +3009,8 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                (reg (make-instance 'ui-vstack :id :tab-oam :padding 6 :gap 5
                                    :children
                                    (list (lbl :oam-summary "OAM Sprites (40)")
-                                         (reg (make-instance 'gbc-scroll-pane :id :oam-scroll
+                                         (reg (make-instance 'ui-scroll-view :id :oam-scroll
+                                                             :shrink-p t :weight 1 :min-w 80 :min-h 60
                                                              :children (list oam-table)))))))
              ;; Tab 4: :memory
              (sym-input
@@ -3109,7 +3028,8 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                                  (%studio-select-object app obj)
                                                  (%studio-jump-memory app (sym-address obj))))))))
              (sym-scroll
-               (reg (make-instance 'gbc-fixed-scroll-pane :id :sym-scroll :min-h 104
+               (reg (make-instance 'ui-scroll-view :id :sym-scroll
+                                   :shrink-p t :weight 0 :min-w 80 :min-h 104
                                    :children (list sym-table))))
              (hex-view (reg (make-instance 'ui-gbc-hex-view :id :hex-view :app app)))
              (tab-memory
@@ -3164,11 +3084,12 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                                     (btn :btn-add-wp "+WP @MEM" (lambda () (%studio-add-watch-at-mem app)))
                                                     (btn :btn-clr-bp "CLEAR ALL" (lambda () (%studio-clear-all-breaks app))))
                                               :gap 4)
-                                         (reg (make-instance 'gbc-scroll-pane :id :breaks-scroll
+                                         (reg (make-instance 'ui-scroll-view :id :breaks-scroll
+                                                             :shrink-p t :weight 1 :min-w 80 :min-h 60
                                                              :children (list breaks-table)))
                                          (make-instance 'ui-divider)
-                                         (reg (make-instance 'gbc-mono-strip :id :stop-event-1 :text ""))
-                                         (reg (make-instance 'gbc-mono-strip :id :stop-event-2 :text ""))
+                                         (strip :stop-event-1 "")
+                                         (strip :stop-event-2 "")
                                          stop-chip))))
              ;; Tab 6: :search (RAM Search/Watch & PPU Layer Toggles)
              (tab-search
@@ -3188,10 +3109,18 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                              (make-instance 'ui-label :text "CDL Lifter not loaded"))))))
              ;; Right Pane A: 7-Tab Inspector (visible in :debug mode)
              (tabs
-               (reg (make-instance 'gbc-inspector-tabs
-                                   :id :inspector-tabs :app app :min-w 360
+               (reg (make-instance 'ui-tab-view
+                                   :id :inspector-tabs :min-w 360
                                    :titles *studio-tab-titles*
                                    :selected-index (or (position (studio-active-tab app) *studio-tabs*) 0)
+                                   :on-change (lambda (n old value)
+                                                (declare (ignore n old))
+                                                (when (and (not (%studio-tabs-syncing-p app))
+                                                           (<= 0 value (1- (length *studio-tabs*))))
+                                                  (let ((tab (aref *studio-tabs* value)))
+                                                    (unless (eq tab (studio-active-tab app))
+                                                      (setf (studio-active-tab app) tab)
+                                                      (%studio-sync app)))))
                                    :children (list tab-cpu tab-vram tab-oam tab-memory tab-breaks tab-search tab-cdl))))
              ;; Right Pane B: Blinkenlights Mainframe Front Panel (visible in :blinkenlights mode)
              (blinken-view
@@ -3228,8 +3157,15 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                    :action (lambda (fld)
                                              (gbc-studio-picker-navigate app (ui-value fld))))))
              (picker-filter-input
-               (reg (make-instance 'gbc-picker-filter-input
-                                   :id :picker-filter-input :app app :value "" :weight 0 :min-w 160
+               (reg (make-instance 'ui-text-input
+                                   :id :picker-filter-input :value "" :weight 0 :min-w 160
+                                   :on-change (lambda (fld text)
+                                                (declare (ignore fld))
+                                                (when (gbc-studio-picker-open-p app)
+                                                  (let ((next (or text "")))
+                                                    (unless (string= next (%studio-picker-filter app))
+                                                      (setf (%studio-picker-filter app) next)
+                                                      (%studio-picker-refresh app :rescan-p nil)))))
                                    :action (lambda (fld)
                                              (setf (%studio-picker-filter app) (or (ui-value fld) ""))
                                              (%studio-picker-refresh app)))))
@@ -3301,10 +3237,10 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                                           (gbc-studio-picker-navigate app (ui-value picker-dir-input))))
                                                     :primary t))
                                          :gap 4)
-                                    (reg (make-instance 'gbc-scroll-pane :id :picker-scroll
+                                    (reg (make-instance 'ui-scroll-view :id :picker-scroll
+                                                        :shrink-p t :weight 1 :min-w 80 :min-h 60
                                                         :children (list picker-table)))
-                                    (reg (make-instance 'gbc-mono-strip :id :picker-status
-                                                        :text "Select a ROM file or directory"))))))
+                                    (strip :picker-status "Select a ROM file or directory")))))
              ;; Main Split Pane
              (split
                (reg (make-instance 'ui-split-pane

@@ -149,9 +149,9 @@
          (r (theme-chrome-ramp theme))
          (rows (%wc-zone-rows w))
          (count (length rows)))
-    (canvas-fill-bevel-rect c x y ww wh (theme-well-base theme) (bevel-ramp-hi r) (bevel-ramp-lo r)
-                            :bevel 2 :sunken-p t)
-    (with-canvas-clip (c (+ x 4) (+ y 4) (max 0 (- ww 8)) (max 0 (- wh 8)))
+    (paint-bevel c x y ww wh (theme-well-base theme) (bevel-ramp-hi r) (bevel-ramp-lo r)
+                 :bevel 2 :sunken-p t)
+    (with-widget-clip (c (+ x 4) (+ y 4) (max 0 (- ww 8)) (max 0 (- wh 8)))
       ;; Top local clock header strip
       (canvas-draw-text c "LOCAL CLOCK" (+ x 8) (+ y 6) (theme-muted-fg theme) :font :mono-small)
       (canvas-draw-text c (%wc-local-time w) (+ x 8) (+ y 20) (theme-ok-fg theme) :font :mono-bold)
@@ -159,7 +159,7 @@
         (when (< mx (+ x ww -12))
           (canvas-draw-text c (%wc-local-meta w) mx (+ y 22) (theme-well-fg theme) :font :mono-small)))
       ;; Subtle etched divider
-      (canvas-fill-rect c (+ x 8) (+ y 42) (max 0 (- ww 16)) 1 (bevel-ramp-lo r))
+      (canvas-fill-rect c (+ x 8) (+ y 42) (max 0 (- ww 16)) 1 (theme-hairline theme))
       ;; 2-column world clock cells inside the dark well
       (when (plusp count)
         (let* ((cols 2)
@@ -385,16 +385,6 @@ Returns (VALUES PATHNAME CREATED-P EDITOR-RESULT)."
 (defvar *calendar-window* nil
   "Singleton primary Calendar window reference for Front Panel toggle.")
 
-(defparameter +repeat-cycle+ '(nil :daily :weekly :monthly :yearly))
-
-(defun %repeat-button-label (freq)
-  (case freq
-    (:daily "Repeat: Daily")
-    (:weekly "Repeat: Weekly")
-    (:monthly "Repeat: Monthly")
-    (:yearly "Repeat: Yearly")
-    (t "Repeat: None")))
-
 (defun %parse-hhmm (text)
   "Parse \"HH:MM\" or \"H:MM\" into (VALUES HOUR MINUTE) or NIL if blank/invalid."
   (let ((s (string-trim '(#\Space #\Tab) (or text ""))))
@@ -405,12 +395,6 @@ Returns (VALUES PATHNAME CREATED-P EDITOR-RESULT)."
                 (m (parse-integer (subseq s (1+ colon)) :junk-allowed t)))
             (when (and h m (<= 0 h 23) (<= 0 m 59))
               (values h m))))))))
-
-(defun %play-cue (cue)
-  (let* ((pkg (find-package :generix.sound))
-         (fn (and pkg (find-symbol "PLAY-UI-SOUND" pkg))))
-    (when (and fn (fboundp fn))
-      (ignore-errors (funcall fn cue)))))
 
 (defclass calendar-app (ui-window-app)
   ((backend :initarg :backend :initform (make-local-ics-backend) :accessor calendar-app-backend)
@@ -543,7 +527,7 @@ Returns (VALUES PATHNAME CREATED-P EDITOR-RESULT)."
             (ui-value (%cal-location-input app)) ""
             (ui-value (%cal-notes-input app)) ""
             (%cal-repeat-freq app) nil
-            (ui-label-text (%cal-repeat-btn app)) (%repeat-button-label nil)
+            (ui-value (%cal-repeat-btn app)) nil
             (ui-label-text (%cal-composer-status app)) "Enter title & optional HH:MM times (blank start = all-day)")
       (let ((root (ui-app-root app)))
         (when root (ui-focus root (%cal-title-input app)))))
@@ -599,7 +583,7 @@ Returns (VALUES PATHNAME CREATED-P EDITOR-RESULT)."
         (%update-event-detail app)
         (setf (ui-label-text (%cal-status-label app))
               (format nil "Saved \"~A\" to personal.ics" title))
-        (%play-cue :click)
+        (ui-play-sound :click)
         ev))))
 
 (defun calendar-app-delete-selected-event (app &key confirm)
@@ -616,7 +600,7 @@ opens UI-CONFIRM-BANNER first; when CONFIRM is NIL, deletes immediately."
                (calendar-app-refresh app :reload nil)
                (setf (ui-label-text (%cal-status-label app))
                      (format nil "Deleted \"~A\"" sum))
-               (%play-cue :click)
+               (ui-play-sound :click)
                t)))
       (if confirm
           (progn
@@ -625,9 +609,11 @@ opens UI-CONFIRM-BANNER first; when CONFIRM is NIL, deletes immediately."
                          :input-p nil
                          :confirm-label "Delete"
                          :on-confirm (lambda (txt) (declare (ignore txt)) (do-delete)))
-            (let ((root (ui-app-root app)))
-              (when root
-                (ui-focus root (generix.ui::banner-confirm-btn (%cal-confirm-banner app)))))
+            (let ((root (ui-app-root app))
+                  (confirm-btn (find-if (lambda (c) (typep c 'ui-button))
+                                        (ui-children (%cal-confirm-banner app)))))
+              (when (and root confirm-btn)
+                (ui-focus root confirm-btn)))
             t)
           (do-delete)))))
 
@@ -641,7 +627,7 @@ opens UI-CONFIRM-BANNER first; when CONFIRM is NIL, deletes immediately."
             (format nil "~A Daily/~A.md"
                     (if created-p "Created & opened" "Opened")
                     (calendar-date-iso date)))
-      (%play-cue :click)
+      (ui-play-sound :click)
       (values path created-p win))))
 
 (defun %inspect-calendar-selection (app)
@@ -701,13 +687,15 @@ Allocates 0 B in headless tests and on non-tick frames."
                                   :action (lambda (n) (declare (ignore n)) (calendar-app-save-composer-event app))))
          (start-in (make-instance 'ui-text-input :id :composer-start :min-w 68 :value "09:00"))
          (end-in (make-instance 'ui-text-input :id :composer-end :min-w 68 :value "10:00"))
-         (rep-btn (make-instance 'ui-button :id :composer-repeat :text "Repeat: None"
-                                 :action (lambda (btn)
-                                           (let* ((cur (%cal-repeat-freq app))
-                                                  (pos (or (position cur +repeat-cycle+) 0))
-                                                  (next (nth (mod (1+ pos) (length +repeat-cycle+)) +repeat-cycle+)))
-                                             (setf (%cal-repeat-freq app) next
-                                                   (ui-label-text btn) (%repeat-button-label next))))))
+         (rep-btn (make-instance 'ui-cycle-button :id :composer-repeat
+                                 :prefix "Repeat: "
+                                 :value nil
+                                 :options '((nil . "None") (:daily . "Daily") (:weekly . "Weekly")
+                                            (:monthly . "Monthly") (:yearly . "Yearly"))
+                                 :hint "Cycle event recurrence"
+                                 :on-change (lambda (btn next)
+                                              (declare (ignore btn))
+                                              (setf (%cal-repeat-freq app) next))))
          (loc-in (make-instance 'ui-text-input :id :composer-location :weight 1))
          (notes-in (make-instance 'ui-text-input :id :composer-notes :weight 1
                                   :action (lambda (n) (declare (ignore n)) (calendar-app-save-composer-event app))))
@@ -732,11 +720,13 @@ Allocates 0 B in headless tests and on non-tick frames."
                                         notes-in))
                       (make-instance 'ui-hstack :gap 6 :padding 0
                         :children (list (make-instance 'ui-button :id :composer-save :text "Save Event" :primary t
-                                                       :action (lambda (n) (declare (ignore n))
-                                                                 (calendar-app-save-composer-event app)))
+                                                       :hint "Save event to personal.ics"
+                                                       :on-click (lambda ()
+                                                                   (calendar-app-save-composer-event app)))
                                         (make-instance 'ui-button :id :composer-cancel :text "Cancel"
-                                                       :action (lambda (n) (declare (ignore n))
-                                                                 (calendar-app-open-composer app :open nil)))
+                                                       :hint "Close event composer"
+                                                       :on-click (lambda ()
+                                                                   (calendar-app-open-composer app :open nil)))
                                         comp-status)))))
          ;; Agenda table
          (agenda (make-instance 'ui-table :id :agenda-table
@@ -752,19 +742,23 @@ Allocates 0 B in headless tests and on non-tick frames."
          (toolbar (make-instance 'ui-hstack :raised-p t :gap 6 :padding 4
                     :children
                     (list (make-instance 'ui-button :id :btn-new :text "+ New Event" :primary t
-                                         :action (lambda (n) (declare (ignore n))
-                                                   (calendar-app-open-composer app
-                                                                               :open (not (ui-visible-p composer)))))
+                                         :hint "Toggle new event composer [c]"
+                                         :on-click (lambda ()
+                                                     (calendar-app-open-composer app
+                                                                                 :open (not (ui-visible-p composer)))))
                           (make-instance 'ui-button :id :btn-daily :text "Open Daily Note"
-                                         :action (lambda (n) (declare (ignore n))
-                                                   (calendar-app-open-daily-note app)))
+                                         :hint "Open SilverBullet Daily Note [n]"
+                                         :on-click (lambda ()
+                                                     (calendar-app-open-daily-note app)))
                           (make-instance 'ui-button :id :btn-today :text "Today"
-                                         :action (lambda (n) (declare (ignore n))
-                                                   (calendar-go-today grid)))
+                                         :hint "Jump to today [t]"
+                                         :on-click (lambda ()
+                                                     (calendar-go-today grid)))
                           (make-instance 'ui-button :id :btn-reload :text "Reload .ics"
-                                         :action (lambda (n) (declare (ignore n))
-                                                   (calendar-app-refresh app :reload t)))
-                          (make-instance 'ui-hstack :well-p t :padding 2 :gap 4 :weight 1
+                                         :hint "Reload local .ics files [r]"
+                                         :on-click (lambda ()
+                                                     (calendar-app-refresh app :reload t)))
+                          (make-instance 'ui-readout-strip :padding 2 :gap 4 :weight 1
                             :children (list status-lbl)))))
          (left-pane (make-instance 'ui-vstack :gap 6 :padding 6 :min-w 304
                       :children (list grid wc)))
@@ -776,14 +770,17 @@ Allocates 0 B in headless tests and on non-tick frames."
                         (make-instance 'ui-hstack :gap 6 :padding 0
                           :children
                           (list (make-instance 'ui-button :id :btn-open-note-pane :text "Open Daily Note [n]" :primary t
-                                               :action (lambda (n) (declare (ignore n))
-                                                         (calendar-app-open-daily-note app)))
+                                               :hint "Open Daily Note for selected date"
+                                               :on-click (lambda ()
+                                                           (calendar-app-open-daily-note app)))
                                 (make-instance 'ui-button :id :btn-delete-event :text "Delete Event"
-                                               :action (lambda (n) (declare (ignore n))
-                                                         (calendar-app-delete-selected-event app :confirm t)))
+                                               :hint "Delete selected event [d]"
+                                               :on-click (lambda ()
+                                                           (calendar-app-delete-selected-event app :confirm t)))
                                 (make-instance 'ui-button :id :btn-inspect :text "Inspect"
-                                               :action (lambda (n) (declare (ignore n))
-                                                         (%inspect-calendar-selection app)))))
+                                               :hint "Inspect selected event or date [i]"
+                                               :on-click (lambda ()
+                                                           (%inspect-calendar-selection app)))))
                         composer
                         (make-instance 'ui-scroll-view :weight 1 :min-h 120 :children (list agenda))
                         (make-instance 'ui-vstack :well-p t :gap 2 :padding 6 :min-h 84
@@ -849,7 +846,7 @@ Allocates 0 B in headless tests and on non-tick frames."
          (return-from generix.windows:app-handle-key t))
         ((= ks #x72) ;; 'r' -> Reload .ics store
          (calendar-app-refresh app :reload t)
-         (%play-cue :click)
+         (ui-play-sound :click)
          (return-from generix.windows:app-handle-key t))
         ((= ks #x69) ;; 'i' -> Inspect selected event or date
          (%inspect-calendar-selection app)

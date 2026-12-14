@@ -170,7 +170,7 @@ Returns the encoded PNG octet vector."
             (:highlight #xF5B942A0)
             (:arrow #x52D17AFF)
             (t #xE84464FF)))
-    (play-cue :click)
+    (ui-play-sound :click)
     (studio-update-info app)))
 
 (defparameter *studio-captures-max* 8
@@ -218,7 +218,7 @@ Returns the encoded PNG octet vector."
     (if s
         (handler-case
             (let ((shot (capture-output-image s :mode (if (eq tool-mode :crop) :region :output))))
-              (play-cue :eval)
+              (ui-play-sound :eval)
               (studio-install-capture app shot :mode tool-mode))
           (error (e)
             (setf (ui-label-text (studio-status-label app)) (format nil "Capture failed: ~A" e))
@@ -237,7 +237,7 @@ Returns the encoded PNG octet vector."
     (if (and s sel)
         (handler-case
             (let ((shot (capture-window-image s sel)))
-              (play-cue :eval)
+              (ui-play-sound :eval)
               (studio-install-capture app shot :mode :pan))
           (error (e)
             (setf (ui-label-text (studio-status-label app)) (format nil "Window capture failed: ~A" e))
@@ -259,7 +259,7 @@ Returns the encoded PNG octet vector."
                      :mode :region
                      :source-title (format nil "~A [crop]" (screenshot-source-title shot))
                      :name (format nil "Region (~Dx~D)" (image-width cropped) (image-height cropped)))))
-        (play-cue :rocker)
+        (ui-play-sound :rocker)
         (studio-install-capture app next :mode :pan)))))
 
 (defun studio-save-png (app &optional explicit-path)
@@ -268,7 +268,7 @@ Returns the encoded PNG octet vector."
         (handler-case
             (let ((dest (save-screenshot-png shot :path explicit-path
                                              :annotations (viewport-annotations (studio-viewport app)))))
-              (play-cue :eval)
+              (ui-play-sound :eval)
               (studio-update-info app)
               (setf (ui-label-text (studio-status-label app))
                     (format nil "Saved PNG -> ~A" (sb-ext:native-namestring dest)))
@@ -291,7 +291,7 @@ Returns the encoded PNG octet vector."
             (handler-case
                 (progn
                   (funcall fn shot)
-                  (play-cue :eval)
+                  (ui-play-sound :eval)
                   (setf (ui-label-text (studio-status-label app))
                         (format nil "Dispatched ~A to Agent Desk" (nth-value 1 (present-object shot)))))
               (error (e)
@@ -305,7 +305,7 @@ Returns the encoded PNG octet vector."
         (when path
           (if *switchyard-publish-fn*
               (let ((res (funcall *switchyard-publish-fn* path (screenshot-source-title shot))))
-                (play-cue :eval)
+                (ui-play-sound :eval)
                 (setf (ui-label-text (studio-status-label app)) (format nil "Published: ~A" res)))
               (let ((native (sb-ext:native-namestring path))
                     (slug (format nil "generix-shot-~D" (mod (get-universal-time) 1000000))))
@@ -333,21 +333,33 @@ Returns the encoded PNG octet vector."
          (win-tbl (make-instance 'ui-table :id :studio-windows :headers '("Window" "Size")))
          (cap-tbl (make-instance 'ui-table :id :studio-captures :headers '("Session Captures")))
          (bar1 (make-instance 'ui-hstack :gap 4 :padding 4 :raised-p t
-                 :children (list (action-btn "Full" (lambda () (studio-capture-full app :tool-mode :pan)))
-                                 (action-btn "Window" (lambda () (studio-capture-selected-window app)))
-                                 (action-btn "Region" (lambda () (studio-capture-full app :tool-mode :crop)))
-                                 (action-btn "Pan" (lambda () (studio-set-mode app :pan)))
-                                 (action-btn "Crop" (lambda () (studio-set-mode app :crop)))
-                                 (action-btn "Box" (lambda () (studio-set-mode app :box)))
-                                 (action-btn "Mark" (lambda () (studio-set-mode app :highlight)))
-                                 (action-btn "Arrow" (lambda () (studio-set-mode app :arrow)))
-                                 (action-btn "Pick" (lambda () (studio-set-mode app :eyedropper)))
-                                 (action-btn "Apply" (lambda () (studio-apply-crop app)))
-                                 (action-btn "Undo" (lambda () (viewport-undo-annotation vp) (play-cue :click)))
+                 :children (list (action-btn "Full" (lambda () (studio-capture-full app :tool-mode :pan))
+                                             :hint "Capture full output [f]")
+                                 (action-btn "Window" (lambda () (studio-capture-selected-window app))
+                                             :hint "Capture selected window [w]")
+                                 (action-btn "Region" (lambda () (studio-capture-full app :tool-mode :crop))
+                                             :hint "Capture and crop region")
+                                 (action-btn "Pan" (lambda () (studio-set-mode app :pan))
+                                             :active-fn (lambda () (eq (viewport-mode vp) :pan)))
+                                 (action-btn "Crop" (lambda () (studio-set-mode app :crop))
+                                             :active-fn (lambda () (eq (viewport-mode vp) :crop)))
+                                 (action-btn "Box" (lambda () (studio-set-mode app :box))
+                                             :active-fn (lambda () (eq (viewport-mode vp) :box)))
+                                 (action-btn "Mark" (lambda () (studio-set-mode app :highlight))
+                                             :active-fn (lambda () (eq (viewport-mode vp) :highlight)))
+                                 (action-btn "Arrow" (lambda () (studio-set-mode app :arrow))
+                                             :active-fn (lambda () (eq (viewport-mode vp) :arrow)))
+                                 (action-btn "Pick" (lambda () (studio-set-mode app :eyedropper))
+                                             :active-fn (lambda () (eq (viewport-mode vp) :eyedropper)))
+                                 (action-btn "Apply" (lambda () (studio-apply-crop app))
+                                             :hint "Apply crop rectangle [Enter]")
+                                 (action-btn "Undo" (lambda () (viewport-undo-annotation vp) (ui-play-sound :click))
+                                             :hint "Undo last markup [u]")
                                  (action-btn "Clear" (lambda ()
                                                        (setf (viewport-annotations vp) nil)
                                                        (viewport-clear-crop vp)
-                                                       (play-cue :click))))))
+                                                       (ui-play-sound :click))
+                                             :hint "Clear markups and crop"))))
          (bar2 (make-instance 'ui-hstack :gap 4 :padding 4 :raised-p t
                  :children (list (action-btn "Save PNG" (lambda () (studio-save-png app)) :primary t)
                                  (action-btn "Copy Path"
@@ -356,7 +368,7 @@ Returns the encoded PNG octet vector."
                                             (p (and shot (or (screenshot-saved-path shot) (studio-save-png app)))))
                                        (when p
                                          (copy-text-to-clipboard (sb-ext:native-namestring p))
-                                         (play-cue :click)
+                                         (ui-play-sound :click)
                                          (setf (ui-label-text (studio-status-label app))
                                                (format nil "Copied path: ~A" (sb-ext:native-namestring p)))))))
                                  (action-btn "Viewer"
@@ -412,7 +424,7 @@ Returns the encoded PNG octet vector."
          (#x68 (studio-set-mode app :highlight) (return-from generix.windows:app-handle-key t))
          (#x61 (studio-set-mode app :arrow) (return-from generix.windows:app-handle-key t))
          (#x65 (studio-set-mode app :eyedropper) (return-from generix.windows:app-handle-key t))
-         (#x75 (viewport-undo-annotation (studio-viewport app)) (play-cue :click)
+         (#x75 (viewport-undo-annotation (studio-viewport app)) (ui-play-sound :click)
           (return-from generix.windows:app-handle-key t))
          (#xff0d (when (viewport-crop-rect (studio-viewport app))
                    (studio-apply-crop app)

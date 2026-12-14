@@ -8,7 +8,6 @@
    (track :initform nil :accessor current-track)
    (history :initform nil :accessor lispamp-history)
    (bookmarks :initform (default-bookmarks) :accessor lispamp-bookmarks)
-   (widgets :initform (make-hash-table) :reader widgets)
    (closed :initform nil :accessor closed-p)
    (remaining :initform nil :accessor remaining-p)
    (elapsed :initform -1 :accessor last-second)
@@ -36,32 +35,19 @@
    (full-height :initform nil :accessor full-height))
   (:default-initargs :title "LispAmp"))
 
-(defun widget (app id) (gethash id (widgets app)))
-(defun register-widget (app id node)
-  (setf (gethash id (widgets app)) node))
+(defun widget (app id) (ui-widget app id))
+(defun register-widget (app id node) (ui-register-widget app id node))
 (defun shaded-p (app) (ui-visible-p (widget app :mini)))
 (defun drawer-p (app) (ui-visible-p (widget app :drawer)))
 (defun demo-p (app) (typep (lispamp-backend app) 'mock-audio-deck-backend))
 
-(defclass deck-button (ui-button) ())
-(defmethod ui-measure ((n deck-button) w h)
-  (declare (ignore w h))
-  (values (+ 14 (measure-text (ui-label-text n) :font :mono-bold)) 24))
-(defmethod ui-render ((n deck-button) c theme root)
-  (let* ((down (generix.ui::pressed-p n))
-         (r (if (or (ui-value n) (eq n (ui-hovered-node root)))
-                (theme-active-ramp theme) (theme-chrome-ramp theme)))
-         (x (ui-draw-x n root)) (y (ui-draw-y n root)) (w (ui-w n)) (h (ui-h n))
-         (text (ui-label-text n)) (dx (if down 1 0)))
-    (canvas-fill-bevel-rect c x y w h (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r)
-                            :bevel 2 :sunken-p (or down (ui-value n)))
-    (canvas-draw-text c text (+ x dx (max 2 (floor (- w (measure-text text :font :mono-bold)) 2)))
-                      (+ y dx (max 1 (floor (- h 15) 2))) (bevel-ramp-fg r) :font :mono-bold)))
-
-(defun button (app id title fn &key (weight 0) (width 0))
-  (register-widget app id
-    (make-instance 'deck-button :id id :text title :min-w width :weight weight
-                   :action (lambda (n) (declare (ignore n)) (funcall fn)))))
+(defun button (app id title fn &key (weight 0) (width 0) hint)
+  (let (btn)
+    (setf btn (make-instance 'ui-button :id id :text title :min-w width :min-h 24
+                             :weight weight :font :mono-bold :align :center :hint hint
+                             :active-fn (lambda () (ui-value btn))
+                             :on-click fn))
+    (register-widget app id btn)))
 
 (defun row (&rest children)
   (make-instance 'ui-hstack :gap 4 :padding 0 :children children))
@@ -202,35 +188,48 @@
   (values :open "Open cover in Image Viewer"))
 
 (defun blit-cover (c image x y side)
-  ;; Use the viewport's HiDPI RGBA blitter. Scale by the shorter dimension,
-  ;; then center-crop without distorting portrait or landscape artwork.
-  (let* ((w (img:image-width image)) (h (img:image-height image)) (small (min w h))
-         (rw (ceiling (* side w) small)) (rh (ceiling (* side h) small)))
-    (with-canvas-clip (c x y side side)
-      (multiple-value-bind (x0 y0 x1 y1) (generix.canvas::%clip-bounds c)
-        (generix.ui::vp-blit-image c image (- x (floor (- rw side) 2)) (- y (floor (- rh side) 2))
-                                  rw rh x0 y0 x1 y1)))))
+  ;; Scale by the shorter dimension and center-crop into a SIDE x SIDE square
+  ;; using clipped canvas rects so HiDPI scaling and clip bounds are honored.
+  (let* ((iw (img:image-width image)) (ih (img:image-height image))
+         (rgba (img:image-rgba image))
+         (small (max 1 (min iw ih)))
+         (rw (max 1 (ceiling (* side iw) small)))
+         (rh (max 1 (ceiling (* side ih) small)))
+         (ox (floor (- rw side) 2))
+         (oy (floor (- rh side) 2)))
+    (with-widget-clip (c x y side side)
+      (dotimes (dy side)
+        (let* ((iy (min (1- ih) (floor (* (+ dy oy) ih) rh)))
+               (row (* iy iw)))
+          (dotimes (dx side)
+            (let* ((ix (min (1- iw) (floor (* (+ dx ox) iw) rw)))
+                   (off (* 4 (+ row ix))))
+              (canvas-fill-rect c (+ x dx) (+ y dy) 1 1
+                                (logior (ash (aref rgba off) 24)
+                                        (ash (aref rgba (+ off 1)) 16)
+                                        (ash (aref rgba (+ off 2)) 8)
+                                        (aref rgba (+ off 3)))))))))))
 
 (defmethod ui-render ((n vinyl-bay) c theme root)
   (let* ((app (bay-app n)) (image (album-art app))
          (x (+ (ui-draw-x n root) (floor (- (ui-w n) 60) 2)))
          (y (+ (ui-draw-y n root) (floor (- (ui-h n) 60) 2)))
          (r (if (eq n (ui-hovered-node root)) (theme-active-ramp theme) (theme-chrome-ramp theme))))
-    (canvas-fill-bevel-rect c x y 60 60 (theme-gutter-bg theme)
-                            (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 2 :sunken-p t)
+    (paint-bevel c x y 60 60 (theme-gutter-bg theme)
+                 (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 2 :sunken-p t)
     (if image
         (blit-cover c image (+ x 2) (+ y 2) 56)
         (let ((cx (+ x 30)) (cy (+ y 30)) (angle (disc-angle app)))
-          (disc c cx cy 24 (theme-muted-fg theme))
-          (disc c cx cy 23 (theme-well-base theme))
-          (disc c cx cy 19 (theme-gutter-bg theme))
-          (disc c cx cy 17 (theme-well-base theme))
+          (canvas-fill-disc c cx cy 24 (theme-muted-fg theme))
+          (canvas-fill-disc c cx cy 23 (theme-well-base theme))
+          (canvas-fill-disc c cx cy 19 (theme-gutter-bg theme))
+          (canvas-fill-disc c cx cy 17 (theme-well-base theme))
           (dotimes (i 7)
             (let ((p (logand 2047 (+ angle (* i 13)))))
-              (disc c (+ cx (round (* 20 (aref *sine-table* p))))
-                    (+ cy (round (* 20 (aref *sine-table* (logand 2047 (+ p 512))))))
-                    1 (mix-ink (theme-well-base theme) (theme-well-fg theme) (/ (1+ i) 9f0)))))
-          (disc c cx cy 11 (bevel-ramp-base (theme-active-ramp theme)))
+              (canvas-fill-disc c (+ cx (round (* 20 (aref *sine-table* p))))
+                                (+ cy (round (* 20 (aref *sine-table* (logand 2047 (+ p 512))))))
+                                1 (mix-rgba (theme-well-base theme) (theme-well-fg theme) (/ (1+ i) 9f0)))))
+          (canvas-fill-disc c cx cy 11 (bevel-ramp-base (theme-active-ramp theme)))
           (canvas-draw-text c "λ" (- cx 5) (- cy 10) (bevel-ramp-fg (theme-active-ramp theme))
                             :font '(:mono-bold . 16))))))
 
@@ -258,9 +257,6 @@
       (canvas-draw-text c "V" (+ x w -11) (+ y h 3) (theme-syn-kw theme) :font :mono-small))))
 
 ;;; Session history and pinned player locations.
-(defclass deck-list (ui-scroll-view) ())
-(defmethod ui-measure ((n deck-list) w h) (declare (ignore w h)) (values 100 84))
-
 (defclass history-chip (ui-presentation-chip) ())
 (defmethod ui-measure ((n history-chip) w h) (declare (ignore w h)) (values 176 27))
 (defmethod ui-pointer-action ((n history-chip) (button (eql 272))) (values :inspect "Inspect track"))
@@ -276,7 +272,7 @@
                      (format nil "'(:artist ~S :title ~S :album ~S :seconds ~S)"
                              (track-artist track) (track-title track)
                              (track-album track) (track-duration-sec track)))))
-        (generix.ui::text-replace field text)
+        (ui-text-insert field text)
         (setf (generix.shell:shell-app-input-buffer model) (ui-value field))
         (ui-focus (ui-app-root wb) field)))))
 
@@ -304,8 +300,9 @@
                       :action (lambda (n)
                                 (invoke-command 'open-inspector nil)
                                 (invoke-command 'inspect-anything (ui-object n))))
-       (make-instance 'deck-button :text "Log" :id :history-log
-                      :action (lambda (n) (declare (ignore n)) (log-selection app track)))))
+       (make-instance 'ui-button :text "Log" :id :history-log :font :mono-bold :align :center
+                      :hint "Log track to daily note"
+                      :on-click (lambda () (log-selection app track)))))
 
 (defun same-track-p (a b)
   (and a b (equal (track-title a) (track-title b)) (equal (track-artist a) (track-artist b))
@@ -387,7 +384,8 @@
   (let ((items (register-widget app id (make-instance 'ui-vstack :id id :gap 2 :padding 2))))
     (make-instance 'ui-vstack :padding 4 :raised-p t :weight 1
       :children (list (label title)
-                      (make-instance 'deck-list :weight 1 :children (list items))))))
+                      (make-instance 'ui-scroll-view :shrink-p t :min-w 100 :min-h 84
+                                     :weight 1 :children (list items))))))
 
 (defun build-drawer (app)
   (let* ((history (list-pane app :history "Session history"))
@@ -722,7 +720,7 @@
               (row (register-widget app :elapsed (label "00:00")) seek
                    (register-widget app :duration (label "00:00")))
               transport
-              (row (make-instance 'ui-hstack :well-p t :weight 1 :padding 2
+              (row (make-instance 'ui-readout-strip :weight 1 :padding 2
                      :children (list (lcd app :notice "" :role :well :font :mono-small)))
                    (button app :open-ytm "Open YTM in Nyxt" (lambda () (open-ytm app))))
               (build-drawer app))))))
