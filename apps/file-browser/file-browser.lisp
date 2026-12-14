@@ -16,12 +16,6 @@
 ;;; Commands on Filesystem Presentations
 ;;; ---------------------------------------------------------------------------
 
-(defun play-cue (cue)
-  (let* ((pkg (find-package :generix.sound))
-         (fn (and pkg (find-symbol "PLAY-UI-SOUND" pkg))))
-    (when (and fn (fboundp fn))
-      (ignore-errors (funcall fn cue)))))
-
 (define-command edit-lisp-file ((entry fs-lisp-file)) ()
   "Open this source file in the native Lisp Editor."
   (check-type entry fs-lisp-file)
@@ -109,23 +103,33 @@
   (open-rom-entry entry))
 
 (defun rom-preview-lines (entry)
-  "Build preview labels for a .gb/.gbc ROM file using GBC Studio's header parser when loaded."
+  "Build a surface-aware cartridge summary card for a .gb/.gbc ROM entry."
   (let* ((pkg (find-package :generix.gbc-studio))
          (fn (and pkg (find-symbol "GBC-READ-ROM-HEADER-SUMMARY" pkg)))
          (hdr (and fn (fboundp fn) (funcall fn (entry-path entry)))))
     (if hdr
-        (list (make-instance 'ui-divider)
-              (label (format nil "Cartridge: ~A" (getf hdr :title)) :font :ui-bold :color-role :kw)
-              (label (format nil "Hardware:  ~A  ·  Mapper: ~A"
-                             (string-upcase (symbol-name (getf hdr :cgb-mode)))
-                             (getf hdr :mbc))
-                     :font :mono-small)
-              (label (format nil "ROM: ~D KiB  ·  RAM: ~D KiB  ·  Header: ~:[INVALID~;OK~]"
-                             (getf hdr :rom-kib) (getf hdr :ram-kib) (getf hdr :header-ok-p))
-                     :font :mono-small))
-        (list (make-instance 'ui-divider)
-              (label "Game Boy / Game Boy Color ROM (press Enter to open in GBC Studio)"
-                     :font :mono-small)))))
+        (list (make-instance 'ui-section-card
+                :title (format nil "Cartridge: ~A" (getf hdr :title))
+                :subtitle (string-upcase (symbol-name (getf hdr :cgb-mode)))
+                :well-body-p t
+                :children
+                (list (ui-lbl (format nil "Mapper: ~A  ·  ROM: ~D KiB  ·  RAM: ~D KiB"
+                                      (getf hdr :mbc) (getf hdr :rom-kib) (getf hdr :ram-kib))
+                              :font :mono-small :shrink-p t)
+                      (ui-row :padding 0 :gap 6
+                              (make-instance 'ui-badge
+                                :caption (if (getf hdr :header-ok-p) "HEADER OK" "HEADER INVALID")
+                                :surface :pill
+                                :color-role (if (getf hdr :header-ok-p) :ok :err)
+                                :hint "Game Boy cartridge header checksum")
+                              (ui-lbl "Press Enter to open in GBC Studio"
+                                      :font :mono-small :color-role :muted :shrink-p t :weight 1)))))
+        (list (make-instance 'ui-section-card
+                :title "Game Boy / GBC ROM"
+                :well-body-p t
+                :children
+                (list (ui-lbl "Press Enter to open in GBC Studio"
+                              :font :mono-small :color-role :muted :shrink-p t)))))))
 
 (defun copy-path-to-clipboard (path)
   (let ((s generix.session:*active-session*))
@@ -143,7 +147,7 @@
           (handler-case
               (progn
                 (funcall fn entry)
-                (play-cue :eval)
+                (ui-play-sound :eval)
                 (when status-lbl
                   (setf (ui-label-text status-lbl)
                         (format nil "Sent ~A to Agent Desk" (entry-name entry)))))
@@ -161,10 +165,6 @@
 (defclass directory-tree (file-presentation-view ui-tree) ())
 (defclass file-table (file-presentation-view ui-table) ())
 (defclass file-icon-grid (file-presentation-view ui-icon-grid) ())
-
-(defmethod ui-measure ((table file-table) w h)
-  (declare (ignore h))
-  (values (max 300 w) (* 24 (1+ (length (ui-children table))))))
 
 (defmethod ui-handle-pointer :around ((view file-presentation-view) phase x y button mods)
   (when (and (eq phase :press) (= button 274))
@@ -208,7 +208,8 @@
    (history-back :initform nil :accessor history-back)
    (history-fwd :initform nil :accessor history-fwd)
    (crumbs :initform (make-instance 'ui-breadcrumb-bar :weight 1) :reader crumbs)
-   (places-table :initform (make-instance 'file-table :id :places :headers '("Places & Bookmarks"))
+   (places-table :initform (make-instance 'file-table :id :places :headers '("Places & Bookmarks")
+                                          :fit-viewport-p t :min-w 160)
                  :reader places-table)
    (tree :initform (make-instance 'directory-tree :id :directories) :reader browser-tree)
    (grid :reader browser-grid)
@@ -228,7 +229,14 @@
    (thumb-cache-clock :initform 0 :accessor thumb-cache-clock)
    (git-badge-cache :initform (make-hash-table :test 'equal) :reader git-badge-cache)
    (cached-git-branch :initform :unloaded :accessor cached-git-branch)
-   (status :initform (make-instance 'ui-label :id :status :font :mono-small) :reader status-label))
+   (git-badge :initform (make-instance 'ui-badge :id :git-badge :surface :pill :color-role :accent
+                                       :visible-p nil :hint "Active Git branch")
+              :reader git-badge)
+   (marks-badge :initform (make-instance 'ui-badge :id :marks-badge :surface :pill :color-role :warn
+                                         :visible-p nil :hint "Dired marked entries")
+                :reader marks-badge)
+   (status :initform (make-instance 'ui-label :id :status :font :mono-small :weight 1 :shrink-p t)
+           :reader status-label))
   (:default-initargs :title "File & Object Browser"))
 
 (defun browser-table (app)
@@ -237,16 +245,9 @@
       (browser-grid app)
       (browser-details-table app)))
 
-(defun label (s &key (font :ui) color-role)
-  (make-instance 'ui-label :text s :font font :color-role color-role))
-
-(defun button (text fn &optional object &key primary)
-  (if (typep object 'fs-entry)
-      (make-instance 'entry-button :text text :object object :action fn :primary primary)
-      (make-instance 'ui-button :text text :action fn :primary primary)))
-
-(defun viewport (child &key (weight 1) (min-h 80))
-  (make-instance 'ui-scroll-view :weight weight :min-h min-h :children (list child)))
+(defun entry-btn (text fn entry &key primary hint)
+  "Construct a presentation-aware ENTRY-BUTTON bound to filesystem ENTRY."
+  (make-instance 'entry-button :text text :object entry :action fn :primary primary :hint hint))
 
 (declaim (ftype function navigate-directory filter-entries refresh-directory select-entry open-selected-entry))
 
@@ -266,7 +267,7 @@
           (setf (browser-bookmarks app)
                 (append (browser-bookmarks app) (list (cons (format nil "* ~A" (entry-name dir-entry)) dir-entry)))
                 (ui-label-text (status-label app)) (format nil "Pinned ~A to Places" (entry-name dir-entry)))))
-    (play-cue :rocker)
+    (ui-play-sound :rocker)
     (refresh-places app)))
 
 ;;; ---------------------------------------------------------------------------
@@ -404,12 +405,12 @@ Returns IMG unchanged when it already fits within MAX-DIM."
     (if (entry-marked-p app entry)
         (setf (browser-marks app) (remove entry (browser-marks app)))
         (push entry (browser-marks app)))
-    (play-cue :click)
+    (ui-play-sound :click)
     (filter-entries app)))
 
 (defun clear-marks (app)
   (setf (browser-marks app) nil)
-  (play-cue :click)
+  (ui-play-sound :click)
   (filter-entries app))
 
 (defun action-targets (app)
@@ -429,18 +430,18 @@ Returns IMG unchanged when it already fits within MAX-DIM."
                 (generix.windows:native-window-app win)
                 paths (format nil "~D marked pathnames" (length paths)))
                (setf (generix.windows:native-window-dirty-p win) t)
-               (play-cue :eval)
+               (ui-play-sound :eval)
                (setf (ui-label-text (status-label app))
                      (format nil "Spliced ~D marked pathnames into Listener" (length paths))))))))
       ((browser-selection app)
        (invoke-command 'splice-pathname (browser-selection app))
-       (play-cue :eval)))))
+       (ui-play-sound :eval)))))
 
 (defun copy-targets-to-file-clipboard (app &optional (mode :copy))
   (let ((targets (action-targets app)))
     (when targets
       (setf (browser-clipboard app) (cons mode targets))
-      (play-cue :click)
+      (ui-play-sound :click)
       (setf (ui-label-text (status-label app))
             (format nil "~A ~D item~:P (navigate & press p / Paste)"
                     (if (eq mode :cut) "Cut" "Copied") (length targets))))))
@@ -463,7 +464,7 @@ Returns IMG unchanged when it already fits within MAX-DIM."
               (incf done))
             (when (eq mode :cut) (setf (browser-clipboard app) nil))
             (setf (browser-marks app) nil)
-            (play-cue :eval)
+            (ui-play-sound :eval)
             (refresh-directory app)
             (setf (ui-label-text (status-label app))
                   (format nil "~A ~D item~:P into ~A"
@@ -477,7 +478,7 @@ Returns IMG unchanged when it already fits within MAX-DIM."
                :on-confirm (lambda (name)
                              (handler-case
                                  (let ((created (fs-mkdir (browser-directory app) name)))
-                                   (play-cue :eval)
+                                   (ui-play-sound :eval)
                                    (refresh-directory app)
                                    (select-entry app created)
                                    (setf (ui-label-text (status-label app))
@@ -492,7 +493,7 @@ Returns IMG unchanged when it already fits within MAX-DIM."
                    :on-confirm (lambda (new-name)
                                  (handler-case
                                      (let ((renamed (fs-rename e new-name)))
-                                       (play-cue :eval)
+                                       (ui-play-sound :eval)
                                        (refresh-directory app)
                                        (select-entry app renamed)
                                        (setf (ui-label-text (status-label app))
@@ -513,7 +514,7 @@ Returns IMG unchanged when it already fits within MAX-DIM."
                                        (progn
                                          (dolist (e targets) (fs-delete-entry e))
                                          (setf (browser-marks app) nil (browser-selection app) nil)
-                                         (play-cue :rocker)
+                                         (ui-play-sound :rocker)
                                          (refresh-directory app)
                                          (setf (ui-label-text (status-label app))
                                                (format nil "Deleted ~D item~:P" (length targets))))
@@ -526,21 +527,22 @@ Returns IMG unchanged when it already fits within MAX-DIM."
 ;;; ---------------------------------------------------------------------------
 
 (defun preview-action (app entry text command)
-  (button text
-          (lambda (node)
-            (let ((e (ui-object node)))
-              (handler-case
-                  (if (eq command 'browse-directory)
-                      (navigate-directory app (entry-path e))
-                      (invoke-command command e))
-                (file-error () (setf (ui-label-text (status-label app)) "File or directory unavailable"))
-                (sb-posix:syscall-error (c) (setf (ui-label-text (status-label app)) (princ-to-string c))))))
-          entry))
+  (entry-btn text
+             (lambda (node)
+               (let ((e (ui-object node)))
+                 (handler-case
+                     (if (eq command 'browse-directory)
+                         (navigate-directory app (entry-path e))
+                         (invoke-command command e))
+                   (file-error () (setf (ui-label-text (status-label app)) "File or directory unavailable"))
+                   (sb-posix:syscall-error (c) (setf (ui-label-text (status-label app)) (princ-to-string c))))))
+             entry
+             :hint (format nil "~A ~A" text (entry-name entry))))
 
 (defun build-embedded-image-preview (app entry)
   (let ((img (load-full-preview-image app entry :allow-external t)))
     (if (null img)
-        (list (label "Image preview unavailable for this format" :font :mono-small))
+        (list (ui-lbl "Image preview unavailable for this format" :font :mono-small :color-role :muted))
         (let* ((pkg (find-package :generix.image-studio))
                (maker (and pkg (find-symbol "MAKE-IMAGE-VIEWER-PANEL" pkg))))
           (if (and maker (fboundp maker))
@@ -554,7 +556,7 @@ Returns IMG unchanged when it already fits within MAX-DIM."
   (let* ((text (handler-case (or (preview-file-text entry 65536) "")
                  (error () nil))))
     (if (null text)
-        (list (label "Preview unavailable" :font :mono-small))
+        (list (ui-lbl "Preview unavailable" :font :mono-small :color-role :muted))
         (let* ((syntax (if (typep entry 'fs-lisp-file) :lisp :plain))
                (buf (generix.editor:make-editor-buffer
                      :name (entry-name entry)
@@ -569,7 +571,7 @@ Returns IMG unchanged when it already fits within MAX-DIM."
                           :min-h 180
                           :on-save (lambda (b)
                                      (declare (ignore b))
-                                     (play-cue :eval)
+                                     (ui-play-sound :eval)
                                      (setf (ui-label-text (status-label app))
                                            (format nil "Saved ~A" (entry-name entry))))
                           :on-status (lambda (msg)
@@ -577,47 +579,51 @@ Returns IMG unchanged when it already fits within MAX-DIM."
                (edit-btn nil)
                (save-btn nil))
           (setf (preview-editor-widget app) ed-view
-                save-btn (button "Save"
-                                 (lambda (n)
-                                   (declare (ignore n))
-                                   (generix.editor:editor-ex-command ed-view "w" nil nil nil))
-                                 entry :primary t)
+                save-btn (entry-btn "Save"
+                                    (lambda (n)
+                                      (declare (ignore n))
+                                      (generix.editor:editor-ex-command ed-view "w" nil nil nil))
+                                    entry :primary t :hint "Save inline edits to disk")
                 (ui-visible-p save-btn) nil
-                edit-btn (button "Edit Inline"
-                                 (lambda (n)
-                                   (declare (ignore n))
+                edit-btn (ui-btn "Edit Inline"
+                                 (lambda ()
                                    (let ((ro (not (generix.editor:editor-view-read-only-p ed-view))))
                                      (setf (generix.editor:editor-view-read-only-p ed-view) ro
                                            (ui-label-text edit-btn) (if ro "Edit Inline" "Read-Only")
                                            (ui-visible-p save-btn) (not ro))
                                      (when (not ro)
                                        (ui-focus (ui-root-of ed-view) ed-view))
-                                     (play-cue :rocker)
-                                     (ui-invalidate (ui-app-root app) :layout t)))))
-          (list (make-instance 'ui-hstack :gap 4 :padding 2 :raised-p t
-                  :children (list (label (if (eq syntax :lisp) "Editor Preview (Lisp)" "Editor Preview (Text)")
-                                         :font :mono-small)
-                                  edit-btn save-btn))
+                                     (ui-play-sound :rocker)
+                                     (ui-invalidate (ui-app-root app) :layout t)))
+                                 :hint "Toggle inline editing"
+                                 :active-fn (lambda () (not (generix.editor:editor-view-read-only-p ed-view)))))
+          (list (ui-row :gap 4 :padding 2 :raised-p t
+                  (ui-lbl (if (eq syntax :lisp) "Editor Preview (Lisp)" "Editor Preview (Text)")
+                          :font :mono-small :color-role :muted :weight 1 :shrink-p t)
+                  edit-btn save-btn)
                 ed-view)))))
 
 (defun directory-preview-nodes (entry)
   (let* ((kids (ignore-errors (directory-entries (entry-path entry))))
          (git (fs-git-branch (entry-path entry)))
          (lines (append
-                 (when git (list (label (format nil "Git branch: ~A" git) :font :mono-small)))
-                 (list (label (format nil "Contains ~D entries (~D dirs, ~D files)"
-                                      (length kids)
-                                      (count-if (lambda (x) (typep x 'fs-directory)) kids)
-                                      (count-if-not (lambda (x) (typep x 'fs-directory)) kids))
-                              :font :mono-small))
+                 (when git
+                   (list (make-instance 'ui-badge :caption (format nil "git:~A" git)
+                                        :surface :pill :color-role :accent :hint "Git branch")))
+                 (list (ui-lbl (format nil "Contains ~D entries (~D dirs, ~D files)"
+                                       (length kids)
+                                       (count-if (lambda (x) (typep x 'fs-directory)) kids)
+                                       (count-if-not (lambda (x) (typep x 'fs-directory)) kids))
+                               :font :mono-small :color-role :muted))
                  (when kids
                    (cons (make-instance 'ui-divider)
                          (loop for k in kids repeat 24
-                               collect (label (format nil "~A  ~A"
-                                                      (if (typep k 'fs-directory) "[DIR]" "     ")
-                                                      (entry-name k))
-                                              :font :mono-small)))))))
-    (list (viewport (make-instance 'ui-vstack :gap 2 :padding 4 :children lines) :weight 1))))
+                               collect (ui-lbl (format nil "~A  ~A"
+                                                       (if (typep k 'fs-directory) "[DIR]" "     ")
+                                                       (entry-name k))
+                                               :font :mono-small
+                                               :color-role (when (typep k 'fs-directory) :accent))))))))
+    (list (ui-scroll (apply #'ui-well :gap 2 :padding 4 lines) :weight 1 :min-h 80))))
 
 (defun select-entry (app entry)
   (setf (browser-selection app) entry
@@ -627,39 +633,40 @@ Returns IMG unchanged when it already fits within MAX-DIM."
   (let ((content
           (when entry
             (let* ((header-box
-                     (make-instance 'ui-vstack :well-p t :gap 0 :padding 6
-                       :children (list (label (entry-name entry) :font :ui-bold :color-role :kw)
-                                       (label (format nil "~A  ·  ~A (~:D bytes)"
-                                                      (entry-kind entry) (entry-human-size entry) (entry-size entry))
-                                              :font :mono-small :color-role :well)
-                                       (label (format nil "~A (~A)  ·  UID ~D"
-                                                      (entry-rwx-mode entry) (entry-permissions entry)
-                                                      (sb-posix:stat-uid (entry-stat entry)))
-                                              :font :mono-small :color-role :num))))
+                     (ui-well :gap 0 :padding 6
+                       (ui-lbl (entry-name entry) :font :ui-bold :color-role :accent :shrink-p t)
+                       (ui-lbl (format nil "~A  ·  ~A (~:D bytes)"
+                                       (entry-kind entry) (entry-human-size entry) (entry-size entry))
+                               :font :mono-small :shrink-p t)
+                       (ui-lbl (format nil "~A (~A)  ·  UID ~D"
+                                       (entry-rwx-mode entry) (entry-permissions entry)
+                                       (sb-posix:stat-uid (entry-stat entry)))
+                               :font :mono-small :color-role :num :shrink-p t)))
                    (cmd-buttons
                      (append
                       (loop for (lbl command) in (entry-commands entry)
                             collect (preview-action app entry lbl command))
                       (when (rom-file-entry-p entry)
-                        (list (button "GBC Studio" (lambda (n) (declare (ignore n)) (open-rom-entry entry)) entry :primary t)))
-                      (list (button "Inspect"
-                                    (lambda (n)
-                                      (invoke-command 'open-inspector nil)
-                                      (invoke-command 'inspect-anything (ui-object n)))
-                                    entry)
-                            (button "Copy Path"
-                                    (lambda (n)
-                                      (declare (ignore n))
-                                      (copy-path-to-clipboard (entry-path entry))
-                                      (play-cue :click)
-                                      (setf (ui-label-text (status-label app))
-                                            (format nil "Copied ~A" (sb-ext:native-namestring (entry-path entry)))))
-                                    entry)
-                            (button "Agent"
-                                    (lambda (n)
-                                      (declare (ignore n))
-                                      (send-entry-to-agent entry (status-label app)))
-                                    entry))))
+                        (list (entry-btn "GBC Studio" (lambda (n) (declare (ignore n)) (open-rom-entry entry))
+                                         entry :primary t :hint "Load ROM in GBC Studio")))
+                      (list (entry-btn "Inspect"
+                                       (lambda (n)
+                                         (invoke-command 'open-inspector nil)
+                                         (invoke-command 'inspect-anything (ui-object n)))
+                                       entry :hint "Open in Object Inspector (i)")
+                            (entry-btn "Copy Path"
+                                       (lambda (n)
+                                         (declare (ignore n))
+                                         (copy-path-to-clipboard (entry-path entry))
+                                         (ui-play-sound :click)
+                                         (setf (ui-label-text (status-label app))
+                                               (format nil "Copied ~A" (sb-ext:native-namestring (entry-path entry)))))
+                                       entry :hint "Copy full path to clipboard (y)")
+                            (entry-btn "Agent"
+                                       (lambda (n)
+                                         (declare (ignore n))
+                                         (send-entry-to-agent entry (status-label app)))
+                                       entry :hint "Present entry to Agent Desk"))))
                    (action-bar (make-instance 'ui-hstack :gap 4 :padding 2 :children cmd-buttons))
                    (body
                      (cond
@@ -672,11 +679,11 @@ Returns IMG unchanged when it already fits within MAX-DIM."
                        ((typep entry 'fs-directory)
                         (directory-preview-nodes entry))
                        ((string= "Symlink" (entry-kind entry))
-                        (list (label (format nil "Target -> ~A" (or (entry-symlink-target entry) "unknown"))
-                                     :font :mono-small))))))
+                        (list (ui-lbl (format nil "Target -> ~A" (or (entry-symlink-target entry) "unknown"))
+                                      :font :mono-small :color-role :muted))))))
               (append (list header-box action-bar) body)))))
     (ui-rebuild-children (preview app)
-                         (or content (list (label "Select an entry to preview." :font :mono-small))))))
+                         (or content (list (ui-lbl "Select an entry to preview." :font :mono-small :color-role :muted))))))
 
 (defun open-selected-entry (app)
   (let ((e (browser-selection app)))
@@ -721,15 +728,21 @@ Returns IMG unchanged when it already fits within MAX-DIM."
         (browser-sort-key app) key)
   (filter-entries app))
 
+(defun set-view-mode (app mode)
+  "Switch the center listing between :GRID (Dolphin Icon Grid) and :LIST (Details Table)."
+  (unless (eq mode (browser-view-mode app))
+    (setf (browser-view-mode app) mode
+          (ui-visible-p (grid-scroller app)) (eq mode :grid)
+          (ui-visible-p (table-scroller app)) (eq mode :list))
+    (unless (eq mode (ui-value (view-toggle-button app)))
+      (setf (ui-value (view-toggle-button app)) mode))
+    (ui-play-sound :rocker)
+    (ui-invalidate (ui-app-root app) :layout t))
+  mode)
+
 (defun toggle-view-mode (app)
-  (let ((next (if (eq (browser-view-mode app) :grid) :list :grid)))
-    (setf (browser-view-mode app) next
-          (ui-visible-p (grid-scroller app)) (eq next :grid)
-          (ui-visible-p (table-scroller app)) (eq next :list)
-          (ui-label-text (view-toggle-button app)) (if (eq next :grid) "List View" "Grid View"))
-    (play-cue :rocker)
-    (ui-invalidate (ui-app-root app) :layout t)
-    next))
+  "Toggle the center listing between :GRID and :LIST view modes."
+  (set-view-mode app (if (eq (browser-view-mode app) :grid) :list :grid)))
 
 (defun filter-entries (app)
   (let* ((query (ui-value (browser-filter app)))
@@ -757,14 +770,21 @@ Returns IMG unchanged when it already fits within MAX-DIM."
                               collect (list e (entry-name e) (entry-tile-kind e)
                                             (entry-tile-badge e app) thumb marked)))
              (n-marks (length (browser-marks app))))
+        (let ((gbadge (git-badge app))
+              (mbadge (marks-badge app)))
+          (setf (ui-visible-p gbadge) (not (null git)))
+          (when git
+            (setf (ui-badge-caption gbadge) (format nil "git:~A" git)))
+          (setf (ui-visible-p mbadge) (plusp n-marks))
+          (when (plusp n-marks)
+            (setf (ui-badge-caption mbadge) (format nil "~D marked" n-marks))))
         (setf (table-sort-key tbl) (browser-sort-key app)
               (table-sort-ascending tbl) (browser-ascending-p app)
               (ui-rows tbl) tbl-rows
               (ui-rows grid) grid-rows
               (ui-label-text (status-label app))
-              (format nil "~D of ~D entries~@[  ·  git:~A~]~@[  ·  ~D marked~]~@[  ·  ~A~]  ·  [v grid/list  / filter  Enter open  m mark  n mkdir]"
-                      (length ordered) (length (browser-entries app))
-                      git (when (plusp n-marks) n-marks) mode-note))
+              (format nil "~D of ~D entries~@[  ·  ~A~]  ·  [v grid/list  / filter  Enter open  m mark  n mkdir]"
+                      (length ordered) (length (browser-entries app)) mode-note))
         (select-entry app (and (assoc (browser-selection app) tbl-rows) (browser-selection app)))))))
 
 (defmethod (setf ui-value) :after (text (input file-filter))
@@ -800,7 +820,9 @@ Returns IMG unchanged when it already fits within MAX-DIM."
               (browser-entries app) entries)
         (ui-rebuild-children
          (crumbs app) (loop for e in chain collect
-                        (button (entry-name e) (lambda (n) (navigate-directory app (entry-path (ui-object n)))) e)))
+                        (entry-btn (entry-name e)
+                                   (lambda (n) (navigate-directory app (entry-path (ui-object n))))
+                                   e :hint (format nil "Jump to ~A" (entry-name e)))))
         (dolist (ancestor (reverse chain))
           (setf children (list (list* ancestor (entry-name ancestor) children))))
         (setf (tree-expanded (browser-tree app)) chain
@@ -815,21 +837,21 @@ Returns IMG unchanged when it already fits within MAX-DIM."
   (when (history-back app)
     (let ((target (pop (history-back app))))
       (push (browser-directory app) (history-fwd app))
-      (play-cue :click)
+      (ui-play-sound :click)
       (navigate-directory app target :from-history t))))
 
 (defun navigate-forward (app)
   (when (history-fwd app)
     (let ((target (pop (history-fwd app))))
       (push (browser-directory app) (history-back app))
-      (play-cue :click)
+      (ui-play-sound :click)
       (navigate-directory app target :from-history t))))
 
 (defun navigate-up (app)
   (let* ((cur (browser-directory app))
          (parent (uiop:pathname-parent-directory-pathname cur)))
     (unless (equal cur parent)
-      (play-cue :click)
+      (ui-play-sound :click)
       (navigate-directory app parent))))
 
 (defun refresh-directory (app)
@@ -839,7 +861,7 @@ Returns IMG unchanged when it already fits within MAX-DIM."
   (let ((on (not (browser-show-hidden-p app))))
     (setf (browser-show-hidden-p app) on
           (ui-label-text (dots-button app)) (if on "Dots ON" "Dots"))
-    (play-cue :rocker)
+    (ui-play-sound :rocker)
     (filter-entries app)))
 
 ;;; ---------------------------------------------------------------------------
@@ -853,43 +875,53 @@ Returns IMG unchanged when it already fits within MAX-DIM."
                                              (select-entry app obj)
                                              (open-selected-entry app))))
          (tbl (make-instance 'file-table :id :files
+                             :fit-viewport-p t :min-w 300
                              :headers '("Name" "Kind" "Size" "Mode")
                              :column-weights '(4 1 1 1)
                              :sort-keys '(:name :kind :size :mode)
                              :sort-key :name :sort-ascending t
                              :on-sort (lambda (k) (sort-entries app k))))
-         (g-scroll (viewport grid :weight 1))
-         (t-scroll (viewport tbl :weight 1))
+         (g-scroll (ui-scroll grid :weight 1 :min-h 80))
+         (t-scroll (ui-scroll tbl :weight 1 :min-h 80))
          (filter (make-instance 'file-filter :id :filter :app app :weight 1))
-         (dots-b (button "Dots ON" (lambda (n) (declare (ignore n)) (toggle-hidden-files app))))
-         (view-b (button (if (eq (browser-view-mode app) :grid) "List View" "Grid View")
-                         (lambda (n) (declare (ignore n)) (toggle-view-mode app))))
-         (nav-bar (make-instance 'ui-hstack :gap 4 :padding 2
-                    :children (list (button "<" (lambda (n) (declare (ignore n)) (navigate-back app)))
-                                    (button ">" (lambda (n) (declare (ignore n)) (navigate-forward app)))
-                                    (button "Up" (lambda (n) (declare (ignore n)) (navigate-up app)))
-                                    (crumbs app)
-                                    (button "Pin" (lambda (n) (declare (ignore n)) (pin-current-directory app))))))
-         (toolbar (make-instance 'ui-hstack :gap 4 :padding 2
-                    :children (list (label "Filter") filter view-b dots-b
-                                    (button "Mark" (lambda (n) (declare (ignore n)) (toggle-entry-mark app)))
-                                    (button "New Dir" (lambda (n) (declare (ignore n)) (prompt-new-folder app)))
-                                    (button "Rename" (lambda (n) (declare (ignore n)) (prompt-rename-selection app)))
-                                    (button "Copy" (lambda (n) (declare (ignore n)) (copy-targets-to-file-clipboard app :copy)))
-                                    (button "Paste" (lambda (n) (declare (ignore n)) (paste-from-file-clipboard app)))
-                                    (button "Delete" (lambda (n) (declare (ignore n)) (prompt-delete-targets app)))
-                                    (button "Shell" (lambda (n) (declare (ignore n))
-                                                      (let ((dir-e (if (typep (browser-selection app) 'fs-directory)
-                                                                       (browser-selection app)
-                                                                       (intern-fs-entry (browser-directory app)))))
-                                                        (invoke-command 'shell-at-directory dir-e))))
-                                    (button "Splice" (lambda (n) (declare (ignore n)) (splice-selected-or-marked app)))
-                                    (button "Refresh" (lambda (n) (declare (ignore n)) (refresh-directory app))))))
-         (left-pane (make-instance 'ui-vstack :gap 4 :padding 2 :min-w 185
-                      :children (list (viewport (places-table app) :weight 1 :min-h 120)
-                                      (viewport (browser-tree app) :weight 2 :min-h 140))))
-         (center-pane (make-instance 'ui-vstack :gap 0 :padding 0 :min-w 320
-                        :children (list g-scroll t-scroll)))
+         (dots-b (ui-btn "Dots ON" (lambda () (toggle-hidden-files app))
+                         :hint "Toggle hidden dotfiles (.)"
+                         :active-fn (lambda () (browser-show-hidden-p app))))
+         (view-bar (make-instance 'ui-segmented-bar :id :view-mode
+                                  :options '((:grid . "Grid") (:list . "List"))
+                                  :value (browser-view-mode app)
+                                  :hint "Switch Icon Grid / Details List (v)"
+                                  :on-change (lambda (bar val)
+                                               (declare (ignore bar))
+                                               (set-view-mode app val))))
+         (nav-bar (ui-toolbar :gap 4 :padding 2
+                    (ui-btn "<" (lambda () (navigate-back app)) :hint "Previous directory")
+                    (ui-btn ">" (lambda () (navigate-forward app)) :hint "Next directory")
+                    (ui-btn "Up" (lambda () (navigate-up app)) :hint "Parent directory (Backspace)")
+                    (crumbs app)
+                    (ui-btn "Pin" (lambda () (pin-current-directory app)) :hint "Pin or unpin folder in Places")))
+         (toolbar (ui-toolbar :gap 4 :padding 2
+                    (ui-lbl "Filter") filter view-bar dots-b
+                    (ui-btn "Mark" (lambda () (toggle-entry-mark app)) :hint "Toggle Dired mark (m)")
+                    (ui-btn "New Dir" (lambda () (prompt-new-folder app)) :hint "Create folder (n)")
+                    (ui-btn "Rename" (lambda () (prompt-rename-selection app)) :hint "Rename selection (R)")
+                    (ui-btn "Copy" (lambda () (copy-targets-to-file-clipboard app :copy)) :hint "Copy targets (c)")
+                    (ui-btn "Paste" (lambda () (paste-from-file-clipboard app)) :hint "Paste file clipboard (p)")
+                    (ui-btn "Delete" (lambda () (prompt-delete-targets app)) :hint "Delete targets (d)")
+                    (ui-btn "Shell" (lambda ()
+                                      (let ((dir-e (if (typep (browser-selection app) 'fs-directory)
+                                                       (browser-selection app)
+                                                       (intern-fs-entry (browser-directory app)))))
+                                        (invoke-command 'shell-at-directory dir-e)))
+                            :hint "Open Shell at folder")
+                    (ui-btn "Splice" (lambda () (splice-selected-or-marked app)) :hint "Splice path(s) into Listener (s)")
+                    (ui-btn "Refresh" (lambda () (refresh-directory app)) :hint "Refresh directory (r)")))
+         (status-bar (ui-status-bar :id :status-strip
+                       (status-label app) (git-badge app) (marks-badge app)))
+         (left-pane (ui-col :gap 4 :padding 2 :min-w 185
+                      (ui-scroll (places-table app) :weight 1 :min-h 120)
+                      (ui-scroll (browser-tree app) :weight 2 :min-h 140)))
+         (center-pane (ui-col :gap 0 :padding 0 :min-w 320 g-scroll t-scroll))
          (inner (make-instance 'ui-split-pane :sash-position 560 :weight 1
                                :children (list center-pane (preview app))))
          (outer (make-instance 'ui-split-pane :sash-position 205 :weight 1
@@ -898,7 +930,7 @@ Returns IMG unchanged when it already fits within MAX-DIM."
           (slot-value app 'table) tbl
           (slot-value app 'grid-scroller) g-scroll
           (slot-value app 'table-scroller) t-scroll
-          (slot-value app 'view-toggle-btn) view-b
+          (slot-value app 'view-toggle-btn) view-bar
           (slot-value app 'filter) filter
           (slot-value app 'dots-btn) dots-b
           (ui-visible-p g-scroll) (eq (browser-view-mode app) :grid)
@@ -910,7 +942,7 @@ Returns IMG unchanged when it already fits within MAX-DIM."
           (lambda (n)
             (let ((e (ui-value n)))
               (when (typep e 'fs-directory)
-                (play-cue :click)
+                (ui-play-sound :click)
                 (navigate-directory app (entry-path e)))))
           (ui-action (browser-tree app))
           (lambda (n)
@@ -918,8 +950,7 @@ Returns IMG unchanged when it already fits within MAX-DIM."
               (unless (equal path (browser-directory app)) (navigate-directory app path)))))
     (refresh-places app)
     (ui-attach (ui-app-root app)
-               (make-instance 'ui-vstack :gap 3 :padding 3
-                 :children (list nav-bar toolbar (confirm-banner app) (status-label app) outer)))
+               (ui-col :gap 3 :padding 3 nav-bar toolbar (confirm-banner app) status-bar outer))
     (refresh-directory app)))
 
 (defmethod generix.windows:app-handle-key ((app file-browser-app) win eng kc ks mods state)
@@ -941,7 +972,7 @@ Returns IMG unchanged when it already fits within MAX-DIM."
                     (row (or (find (ui-value view) (ui-children view) :key #'ui-object :test #'eq)
                              (first (ui-children view)))))
                (ui-focus root row)))
-         (play-cue :click)
+         (ui-play-sound :click)
          (return-from generix.windows:app-handle-key t))
         ((= ks #xff0d)
          (let* ((view (browser-table app))
@@ -950,14 +981,14 @@ Returns IMG unchanged when it already fits within MAX-DIM."
            (when row
              (select-entry app (ui-object row))
              (ui-focus root row)))
-         (play-cue :click)
+         (ui-play-sound :click)
          (return-from generix.windows:app-handle-key t))))
     (when (typep focused 'ui-text-input)
       (return-from generix.windows:app-handle-key (call-next-method)))
     (when (and (= state 1) (zerop (logand mods #x4c)))
       (let ((grid-p (eq (browser-view-mode app) :grid)))
         (case ks
-          (#x2f (ui-focus root (browser-filter app)) (play-cue :click)
+          (#x2f (ui-focus root (browser-filter app)) (ui-play-sound :click)
            (return-from generix.windows:app-handle-key t))
           (#x76 (toggle-view-mode app) (return-from generix.windows:app-handle-key t)) ; 'v' -> Grid/List
           ((#x6a #xff54)
@@ -990,11 +1021,11 @@ Returns IMG unchanged when it already fits within MAX-DIM."
           (#x63 (copy-targets-to-file-clipboard app :copy) (return-from generix.windows:app-handle-key t))
           (#x70 (paste-from-file-clipboard app) (return-from generix.windows:app-handle-key t))
           (#x64 (prompt-delete-targets app) (return-from generix.windows:app-handle-key t))
-          (#x72 (refresh-directory app) (play-cue :click) (return-from generix.windows:app-handle-key t))
+          (#x72 (refresh-directory app) (ui-play-sound :click) (return-from generix.windows:app-handle-key t))
           (#x73 (splice-selected-or-marked app) (return-from generix.windows:app-handle-key t))
           (#x79 (when (browser-selection app)
                   (copy-path-to-clipboard (entry-path (browser-selection app)))
-                  (play-cue :click))
+                  (ui-play-sound :click))
            (return-from generix.windows:app-handle-key t))
           (#x69 (when (browser-selection app)
                   (invoke-command 'open-inspector nil)

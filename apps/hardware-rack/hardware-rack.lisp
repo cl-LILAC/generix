@@ -5,19 +5,11 @@
 (defvar *hardware-backend* nil "Bind to a backend to override the default for new rack windows.")
 (defvar *initial-tab* :audio)
 
-(defclass rack-tabs (ui-tab-view)
-  ((app :initarg :app :reader tabs-app)))
-
-;; Let the scroller take the available space after the status and key strips.
-(defmethod ui-measure ((tabs rack-tabs) w h)
-  (declare (ignore w h))
-  (values 320 96))
-
 (defclass hardware-rack-app (ui-window-app)
   ((backend :initarg :backend :initform (or *hardware-backend* (make-instance 'linux-hardware-backend))
             :reader rack-backend)
    (tabs :reader rack-tabs)
-   (status :initform (make-instance 'ui-label :font :mono-small :color-role :well :weight 1)
+   (status :initform (make-instance 'ui-label :font :mono-small :weight 1 :shrink-p t)
            :reader rack-status)
    (history :initform (make-hash-table :test 'equal) :reader power-history)
    (channel :initform (async:make-async-channel) :reader rack-channel)
@@ -46,62 +38,43 @@
   tab)
 
 (defun caption (text &key role (font :ui) (weight 0) (width 0))
-  (make-instance 'ui-label :text text :color-role role :font font :weight weight :min-w width))
+  (ui-lbl text :color-role role :font font :weight weight :min-w width))
 
 (defun row (&rest children)
-  (make-instance 'ui-hstack :padding 0 :gap 6 :children children))
+  (apply #'ui-row :padding 0 :gap 6 children))
 
 (defun panel (&rest children)
-  (make-instance 'ui-vstack :padding 8 :gap 5 :raised-p t :children children))
+  (apply #'ui-col :padding 8 :gap 5 :raised-p t children))
 
 (defun lcd (&rest children)
-  (make-instance 'ui-hstack :padding 4 :gap 4 :well-p t :children children))
+  (apply #'ui-status-bar :padding 4 :gap 4 children))
 
 (defun heading (text &optional detail)
   (if detail
-      (lcd (caption text :role :kw :font :mono-bold :weight 1)
-           (caption detail :role :well :font :mono-small))
-      (lcd (caption text :role :kw :font :mono-bold))))
+      (lcd (caption text :role :accent :font :mono-bold :weight 1)
+           (caption detail :role :muted :font :mono-small))
+      (lcd (caption text :role :accent :font :mono-bold))))
 
-(defun button (id label thunk &key selected (enabled t) (weight 0))
-  (make-instance 'ui-button :id id :text label :weight weight :min-h 27
-                 :primary selected :latched selected :enabled-p enabled
-                 :action (lambda (control) (declare (ignore control)) (funcall thunk))))
+(defun button (id label thunk &key selected (enabled t) (weight 0) hint)
+  (ui-btn label thunk :id id :weight weight :min-h 27
+          :primary selected :latched selected :enabled-p enabled :hint hint))
 
-(defun object-label (object text &key (role :well) (weight 1) (width 0))
-  (make-instance 'ui-label :object object :ptype (present-object object) :text (generix.canvas:truncate-text text 42)
+(defun object-label (object text &key role (weight 1) (width 0))
+  (make-instance 'ui-label :object object :ptype (present-object object)
+                 :text (generix.canvas:truncate-text text 42)
                  :font :mono-bold :color-role role :weight weight :min-w width))
 
 (defun meter (id value &key role (height 26))
   (make-instance 'ui-bar-meter :id id :value (or value 0) :readout (percent-text value)
                  :color-role role :label-width 0 :segments 36 :min-h height :weight 1))
 
-;;; Widgets report slider motion continuously. Preview the drag on its meter
-;;; and commit once, on release. A snapshot must not detach a captured thumb.
-(defclass rack-slider (ui-slider)
-  ((commit :initarg :commit :reader commit-level)
-   (start :initform nil :accessor drag-start)))
-
-(defmethod ui-handle-pointer :around ((slider rack-slider) phase x y button mods)
-  (when (and (eq phase :press) (= button 272))
-    (setf (drag-start slider) (ui-value slider)))
-  (multiple-value-prog1 (call-next-method)
-    (when (and (drag-start slider) (member phase '(:release :cancel)))
-      (let ((old (drag-start slider)))
-        (setf (drag-start slider) nil)
-        (cond ((eq phase :cancel)
-               (setf (ui-value slider) old)
-               (funcall (ui-action slider) slider))
-              ((/= old (ui-value slider)) (funcall (commit-level slider) (ui-value slider))))))))
-
-(defmethod ui-handle-key :around ((slider rack-slider) kc ks mods state)
-  (let ((old (ui-value slider)))
-    (multiple-value-prog1 (call-next-method)
-      (unless (= old (ui-value slider)) (funcall (commit-level slider) (ui-value slider))))))
-
 (defun fader (id meter value commit &optional (minimum 0))
-  (make-instance 'rack-slider :id id :min minimum :value (max minimum (level value))
-                 :min-w 108 :weight 1 :commit commit
+  "Build a UI-SLIDER that previews drags on METER and commits once via :ON-COMMIT."
+  (make-instance 'ui-slider :id id :min minimum :value (max minimum (level value))
+                 :min-w 108 :weight 1
+                 :on-commit (lambda (slider val)
+                              (declare (ignore slider))
+                              (funcall commit val))
                  :action (lambda (slider)
                            (setf (ui-value meter) (ui-value slider)
                                  (meter-readout meter) (percent-text (ui-value slider))))))
@@ -132,15 +105,18 @@
 
 (defun audio-actions (app node id)
   (let ((muted (audio-muted-p node)) (known (not (null (audio-volume node)))))
-    (list (button (list id :down) "-5%" (lambda () (audio-change app -5 node)) :enabled known)
-          (button (list id :up) "+5%" (lambda () (audio-change app 5 node)) :enabled known)
+    (list (button (list id :down) "-5%" (lambda () (audio-change app -5 node))
+                  :enabled known :hint "Decrease volume 5%")
+          (button (list id :up) "+5%" (lambda () (audio-change app 5 node))
+                  :enabled known :hint "Increase volume 5%")
           (button (list id :mute) (if muted "Unmute" "Mute")
-                  (lambda () (audio-change app nil node)) :selected muted))))
+                  (lambda () (audio-change app nil node))
+                  :selected muted :hint "Toggle mute"))))
 
 (defun mute-lamp (node)
   (if (audio-muted-p node)
-      (caption "● MUTE" :font :mono-bold :role :warn :width 68)
-      (caption "● LIVE" :font :mono-bold :role :ok :width 68)))
+      (make-instance 'ui-status-led :state :warn :text "MUTE" :font :mono-bold :min-w 68)
+      (make-instance 'ui-status-led :state :ok :text "LIVE" :font :mono-bold :min-w 68)))
 
 (defun selector (app device)
   (let ((selected (audio-default-p device)))
@@ -186,9 +162,9 @@
 
 (defun audio-bay (app s)
   (list (master-panel app s :sink) (master-panel app s :source)
-        (apply #'panel (heading "STREAM MIXER" "PipeWire")
-               (or (mapcar (lambda (n) (stream-row app n)) (rack-state-streams s))
-                   (list (caption "No application streams"))))))
+        (make-instance 'ui-section-card :title "STREAM MIXER" :subtitle "PipeWire"
+          :children (or (mapcar (lambda (n) (stream-row app n)) (rack-state-streams s))
+                        (list (caption "No application streams" :role :muted))))))
 
 (defun brightness-change (app delta)
   (request-update app
@@ -199,34 +175,40 @@
 (defun brightness-controls (app value)
   (let ((bar (meter :backlight value :role :num :height 34)))
     (flet ((set-level (v) (change-control app #'set-brightness (max 5 v))))
-      (panel (heading "BACKLIGHT" "Panel brightness")
-             bar
-             (row (button :dimmer "-5%" (lambda () (brightness-change app -5)))
-                  (fader :brightness-slider bar value #'set-level 5)
-                  (button :brighter "+5%" (lambda () (brightness-change app 5))))
-             (apply #'row
-                    (mapcar (lambda (n)
-                              (button (list :preset n) (percent-text n) (lambda () (set-level n))
-                                      :selected (= value n) :weight 1))
-                            '(25 50 75 100)))))))
+      (make-instance 'ui-section-card :title "BACKLIGHT" :subtitle "Panel brightness"
+        :children
+        (list bar
+              (row (button :dimmer "-5%" (lambda () (brightness-change app -5)) :hint "Dim 5% ([)")
+                   (fader :brightness-slider bar value #'set-level 5)
+                   (button :brighter "+5%" (lambda () (brightness-change app 5)) :hint "Brighten 5% (])"))
+              (apply #'row
+                     (mapcar (lambda (n)
+                               (button (list :preset n) (percent-text n) (lambda () (set-level n))
+                                       :selected (= value n) :weight 1
+                                       :hint (format nil "Set backlight to ~D%" n)))
+                             '(25 50 75 100))))))))
 
 (defun display-card (d)
-  (panel
-   (lcd (object-label d (output-name d) :role :kw)
-        (caption (cond ((not (displays:output-enabled-p d)) "OFF")
-                       ((displays:output-primary-p d) "PRIMARY") (t "ACTIVE"))
-                 :font :mono-bold :role :ok))
-   (row (caption (format nil "~D x ~D" (output-width d) (output-height d)) :font :ui-bold :weight 1)
-        (caption (format nil "~,2F Hz" (/ (output-refresh-mhz d) 1000)) :weight 1)
-        (caption (format nil "Scale  ~,2Fx" (output-scale d)) :weight 1))))
+  (let* ((enabled (displays:output-enabled-p d))
+         (primary (displays:output-primary-p d))
+         (state-text (cond ((not enabled) "OFF") (primary "PRIMARY") (t "ACTIVE")))
+         (state-role (cond ((not enabled) :err) (primary :accent) (t :ok))))
+    (panel
+     (lcd (object-label d (output-name d) :role :accent)
+          (make-instance 'ui-badge :caption state-text :surface :pill :color-role state-role
+                         :hint "Display output state"))
+     (row (caption (format nil "~D x ~D" (output-width d) (output-height d)) :font :ui-bold :weight 1)
+          (caption (format nil "~,2F Hz" (/ (output-refresh-mhz d) 1000)) :weight 1)
+          (caption (format nil "Scale  ~,2Fx" (output-scale d)) :weight 1)))))
 
 (defun display-bay (app s)
   (let ((value (rack-state-brightness s)))
     (list* (if value (brightness-controls app value)
-               (panel (heading "BACKLIGHT") (caption "No adjustable backlight detected")))
-           (caption "Connected displays" :font :ui-bold)
+               (make-instance 'ui-section-card :title "BACKLIGHT"
+                 :children (list (caption "No adjustable backlight detected" :role :muted))))
+           (caption "Connected displays" :font :ui-bold :role :accent)
            (or (mapcar #'display-card (display-outputs (rack-backend app)))
-               (list (caption "No output information available"))))))
+               (list (caption "No output information available" :role :muted))))))
 
 (defun watt-history (app supply)
   (let* ((key (supply-name supply))
@@ -244,8 +226,10 @@
          (charge (supply-charge supply))
          (samples (and watts (watt-history app supply))))
     (apply #'panel
-           (lcd (object-label supply (supply-name supply) :role :kw)
-                (caption (supply-status supply) :font :mono-bold :role :ok))
+           (lcd (object-label supply (supply-name supply) :role :accent)
+                (make-instance 'ui-badge :caption (supply-status supply) :surface :pill
+                               :color-role (if (and charge (< charge 20)) :warn :ok)
+                               :hint "Power supply state"))
            (append
             (when charge
               (list (row (caption "Charge" :font :ui-bold)
@@ -254,7 +238,7 @@
               (list (lcd (caption (if watts (format nil "~,2F W" watts) "-- W")
                                   :role :num :font :mono-bold :weight 1)
                          (caption (if volts (format nil "~,2F V" volts) "-- V")
-                                  :role :well :font :mono-bold :weight 1))))
+                                  :font :mono-bold :weight 1))))
             (when samples
               (list (make-instance 'ui-sparkline :id :wattage :min-h 116 :samples samples
                                    :max (max 5 (* 1.3 (reduce #'max samples)))
@@ -264,21 +248,25 @@
 (defun power-bay (app s)
   (append
    (or (mapcar (lambda (supply) (supply-panel app supply)) (rack-state-supplies s))
-       (list (panel (heading "POWER SUPPLY") (caption "No battery telemetry available"))))
-   (list (panel
-          (heading "POWER PROFILE" (unless (rack-state-profile s) "Unavailable"))
-          (apply #'row
-                 (mapcar (lambda (profile label)
-                           (button profile label (lambda () (change-control app #'set-power-profile profile))
-                                   :selected (eq profile (rack-state-profile s))
-                                   :enabled (not (null (rack-state-profile s))) :weight 1))
-                         '(:low-power :balanced :performance) '("Low Power" "Balanced" "Performance")))))))
+       (list (make-instance 'ui-section-card :title "POWER SUPPLY"
+               :children (list (caption "No battery telemetry available" :role :muted)))))
+   (list (make-instance 'ui-section-card :title "POWER PROFILE"
+           :subtitle (unless (rack-state-profile s) "Unavailable")
+           :children
+           (list (apply #'row
+                        (mapcar (lambda (profile label)
+                                  (button profile label (lambda () (change-control app #'set-power-profile profile))
+                                          :selected (eq profile (rack-state-profile s))
+                                          :enabled (not (null (rack-state-profile s))) :weight 1
+                                          :hint (format nil "Select ~A power profile" label)))
+                                '(:low-power :balanced :performance) '("Low Power" "Balanced" "Performance"))))))))
 
 (defun link-card (n)
   (lcd (object-label n (interface-name n))
-       (caption (if (interface-wireless-p n) "Wi-Fi" "Wired") :font :mono-small :role :muted)
-       (caption (if (connected-p n) "● UP" "● DOWN") :font :mono-bold :width 68
-                :role (if (connected-p n) :ok :warn))))
+       (make-instance 'ui-badge :caption (if (interface-wireless-p n) "Wi-Fi" "Wired")
+                      :surface :chrome :color-role :muted)
+       (make-instance 'ui-status-led :state (if (connected-p n) :ok :warn)
+                      :text (if (connected-p n) "UP" "DOWN") :font :mono-bold :min-w 68)))
 
 ;;; The wizard is inline. It owns exactly one scan from open to close. Draw
 ;;; from the last network snapshot so an RSSI change never starts a probe.
@@ -329,26 +317,25 @@
     (unless entry (setf (pin-input app) nil))
     (when (and d (not (eq kind :none)))
       (let ((confirm (lambda () (respond-to-pairing app :confirm))))
-        (make-instance 'ui-vstack :well-p t :padding 8 :gap 4 :id :pairing-prompt
-          :children
-          (list
-           (row (object-label d (bt-name d) :role :kw)
-                (caption (bt-address d) :role :well :font :mono))
-           (if entry
-               (row (caption "ENTER PIN" :role :num :font :mono-bold)
-                    (or (pin-input app)
-                        (setf (pin-input app)
-                              (make-instance 'ui-text-input :id :pair-pin :weight 1
-                                :action (lambda (n) (declare (ignore n)) (funcall confirm))))))
-               (row (caption (if display "TYPE PASSKEY:" "CONFIRM PASSKEY:") :role :well :font :mono-bold)
-                    (make-instance 'ui-label :id :passkey :text (bt-scan-prompt-code scan)
-                                   :font '(:mono-bold . 26) :min-h 54 :color-role :num)))
-           (apply #'row (caption (bt-scan-prompt-text scan) :role :well :weight 1)
-                  (append (unless display
-                            (list (button :pair-confirm (if entry "Submit PIN" "Confirm & Pair")
-                                          confirm :selected t)))
-                          (list (button :pair-reject "Reject"
-                                        (lambda () (respond-to-pairing app :reject))))))))))))
+        (ui-well :padding 8 :gap 4 :id :pairing-prompt
+          (row (object-label d (bt-name d) :role :accent)
+               (caption (bt-address d) :font :mono))
+          (if entry
+              (row (caption "ENTER PIN" :role :num :font :mono-bold)
+                   (or (pin-input app)
+                       (setf (pin-input app)
+                             (make-instance 'ui-text-input :id :pair-pin :weight 1
+                               :action (lambda (n) (declare (ignore n)) (funcall confirm))))))
+              (row (caption (if display "TYPE PASSKEY:" "CONFIRM PASSKEY:") :font :mono-bold)
+                   (make-instance 'ui-label :id :passkey :text (bt-scan-prompt-code scan)
+                                  :font '(:mono-bold . 26) :min-h 54 :color-role :num)))
+          (apply #'row (caption (bt-scan-prompt-text scan) :weight 1)
+                 (append (unless display
+                           (list (button :pair-confirm (if entry "Submit PIN" "Confirm & Pair")
+                                         confirm :selected t :hint "Confirm Bluetooth pairing")))
+                         (list (button :pair-reject "Reject"
+                                       (lambda () (respond-to-pairing app :reject))
+                                       :hint "Reject Bluetooth pairing")))))))))
 
 (defparameter *signal-readouts*
   (coerce (loop for dbm from -127 to 20 collect (format nil "~D dBm" dbm)) 'vector))
@@ -365,12 +352,13 @@
                                           :segments 14 :readout-width 74 :label-width 0)))
     (update-signal bar (bt-rssi d))
     (setf (gethash mac (signal-controls app)) (cons name bar))
-    (row (make-instance 'ui-hstack :weight 2 :well-p t :padding 4
-           :children (list name (caption mac :role :muted :font :mono-small)))
+    (row (ui-status-bar :weight 2 :padding 4 :gap 4
+           name (caption mac :role :muted :font :mono-small))
          bar
          (button (list :pair mac)
                  (if (and target (equal mac (bt-address target))) "Pairing..." "Pair")
-                 (lambda () (pair-nearby app d)) :enabled (not target)))))
+                 (lambda () (pair-nearby app d)) :enabled (not target)
+                 :hint "Pair this Bluetooth device"))))
 
 (defun update-scan (app scan)
   ;; RSSI is the frequent case. Reuse the existing rows, readouts and input
@@ -403,26 +391,30 @@
           (object-label scan (if active "SCANNING  ·  agent DisplayYesNo" "SCAN STOPPED")
                         :role (if active :ok :warn)))
     (apply #'panel
-           (row (make-instance 'ui-hstack :well-p t :padding 4 :weight 1
-                  :children (list (scan-heading app)))
-                (button :stop-scan "Stop & Close" (lambda () (toggle-wizard app))))
+           (row (ui-status-bar :padding 4 :gap 4 :weight 1
+                  (make-instance 'ui-status-led :state (if active :ok :warn) :size 8)
+                  (scan-heading app))
+                (button :stop-scan "Stop & Close" (lambda () (toggle-wizard app))
+                        :hint "Stop Bluetooth scan and close wizard"))
            (append (when banner (list banner))
                    (list (row (caption "Bluetooth Pairing Wizard" :font :ui-bold :weight 1)
-                              (caption (generix.canvas:truncate-text (bt-scan-status scan) 48))))
+                              (caption (generix.canvas:truncate-text (bt-scan-status scan) 48) :role :muted)))
                    (mapcar (lambda (d) (nearby-row app d target)) (bt-scan-devices scan))))))
 
 (defun forget-row (app d)
-  (row (make-instance 'ui-hstack :well-p t :padding 4 :weight 1
-         :children (list (object-label d (format nil "Forget ~A?" (bt-name d)) :role :warn)
-                         (caption (bt-address d) :font :mono-small :role :well)))
+  (row (ui-status-bar :padding 4 :gap 4 :weight 1
+         (object-label d (format nil "Forget ~A?" (bt-name d)) :role :warn)
+         (caption (bt-address d) :font :mono-small))
        (button :confirm-forget "Forget Device"
                (lambda ()
                  (setf (forgetting app) nil)
                  (stop-wizard app)
                  (redraw-network app)
-                 (change-control app #'bt-unpair-device d)) :selected t)
+                 (change-control app #'bt-unpair-device d))
+               :selected t :hint "Remove saved Bluetooth pairing")
        (button :cancel-forget "Cancel"
-               (lambda () (setf (forgetting app) nil) (redraw-network app)))))
+               (lambda () (setf (forgetting app) nil) (redraw-network app))
+               :hint "Keep paired Bluetooth device")))
 
 (defun connection-row (app n)
   (let* ((wifi (typep n 'net-interface)) (connected (connected-p n))
@@ -430,18 +422,20 @@
     (when (and (not wifi) (equal (forgetting app) key))
       (return-from connection-row (forget-row app n)))
     (apply #'row
-           (make-instance 'ui-hstack :well-p t :padding 4 :weight 1
-             :children (list (object-label n (if wifi key (bt-name n)))
-                             (caption (if wifi (percent-text (interface-signal n)) key)
-                                      :font :mono-small :role :num)
-                             (caption (if connected "● LINK" "  IDLE") :font :mono-bold :width 64
-                                      :role (if connected :ok :muted))))
+           (ui-status-bar :padding 4 :gap 4 :weight 1
+             (object-label n (if wifi key (bt-name n)))
+             (caption (if wifi (percent-text (interface-signal n)) key)
+                      :font :mono-small :role :num)
+             (make-instance 'ui-status-led :state (if connected :ok :muted)
+                            :text (if connected "LINK" "IDLE") :font :mono-bold :min-w 64))
            (button (list :connection key) (if connected "Disconnect" "Connect")
                    (lambda () (change-control app #'set-device-connected n (not connected)))
-                   :enabled (or wifi (not (and (shown-scan app) (bt-scan-target (shown-scan app))))))
+                   :enabled (or wifi (not (and (shown-scan app) (bt-scan-target (shown-scan app)))))
+                   :hint (if connected "Disconnect link" "Connect link"))
            (unless wifi
              (list (button (list :forget key) "Forget"
-                           (lambda () (setf (forgetting app) key) (redraw-network app))))))))
+                           (lambda () (setf (forgetting app) key) (redraw-network app))
+                           :hint "Prompt to unpair Bluetooth device"))))))
 
 (defun radio-panel (app radio state devices)
   (let* ((wifi (eq radio :wifi))
@@ -452,24 +446,25 @@
                              (setf (forgetting app) nil)
                              (redraw-network app))
                            (change-control app #'set-radio-power radio (not state)))
-                         :selected (eq state t) :enabled (not (eq state :unavailable)))))
-    (apply #'panel
-           (apply #'row
-                  (caption (if wifi "Wi-Fi   /   Visible networks" "Bluetooth   /   Paired devices")
-                           :font :ui-bold :weight 1)
-                  (append (unless wifi
-                            (list (button :pair-device (if (wizard-open-p app) "Close pairing" "+ Pair Device...")
-                                          (lambda () (toggle-wizard app)) :enabled (eq state t))))
-                          (list toggle)))
-           (when (eq state t)
-             (or (mapcar (lambda (n) (connection-row app n)) devices)
-                 (list (caption (if wifi "No visible networks" "No paired devices"))))))))
+                         :selected (eq state t) :enabled (not (eq state :unavailable))
+                         :hint (if wifi "Toggle Wi-Fi radio" "Toggle Bluetooth radio"))))
+    (make-instance 'ui-section-card
+      :title (if wifi "Wi-Fi   /   Visible networks" "Bluetooth   /   Paired devices")
+      :header-actions (append (unless wifi
+                                (list (button :pair-device (if (wizard-open-p app) "Close pairing" "+ Pair Device...")
+                                              (lambda () (toggle-wizard app)) :enabled (eq state t)
+                                              :hint "Open inline Bluetooth pairing wizard")))
+                              (list toggle))
+      :children (when (eq state t)
+                  (or (mapcar (lambda (n) (connection-row app n)) devices)
+                      (list (caption (if wifi "No visible networks" "No paired devices") :role :muted)))))))
 
 (defun network-bay (app s)
   (let* ((scan (when (wizard-open-p app) (bt-read-scan-state (rack-backend app))))
          (paired (if (and scan (bt-scan-scanning-p scan)) (bt-scan-paired scan) (rack-state-paired s)))
-         (links (apply #'panel (heading "LINK STATUS")
-                       (or (mapcar #'link-card (rack-state-links s)) (list (caption "No interfaces detected")))))
+         (links (make-instance 'ui-section-card :title "LINK STATUS"
+                  :children (or (mapcar #'link-card (rack-state-links s))
+                                (list (caption "No interfaces detected" :role :muted)))))
          (wifi (radio-panel app :wifi (rack-state-wifi s) (rack-state-networks s))))
     (setf (last-network app) s (shown-scan app) scan)
     (let ((bluetooth (radio-panel app :bluetooth (rack-state-bluetooth s) paired)))
@@ -477,8 +472,8 @@
 
 ;;; Session integration. No background job or timer for the in-memory rack.
 (defun find-control (node id)
-  (if (equal id (ui-id node)) node
-      (loop for child in (ui-active-children node) thereis (find-control child id))))
+  "Find the active descendant control of NODE whose UI-ID equals ID."
+  (ui-find-node node id :active-only t))
 
 (defun show-bay (app state ok)
   (let* ((tabs (rack-tabs app))
@@ -566,35 +561,37 @@
   (declare (ignore win))
   (stop-wizard app))
 
-(defmethod (setf ui-selected-index) :before (value (tabs rack-tabs))
-  ;; Clear the retained network page before hiding it. Returning to this bay
-  ;; must never expose an old PIN or a live button for a closed agent.
-  (let ((app (tabs-app tabs)))
-    (when (and (not (eq (nth value *bays*) :network))
-               (or (wizard-open-p app) (forgetting app)))
-      (setf (forgetting app) nil)
-      (stop-wizard app)
-      (redraw-network app))))
-
-(defmethod (setf ui-selected-index) :after (value (tabs rack-tabs))
-  (declare (ignore value))
-  (refresh-hardware-rack (tabs-app tabs)))
-
 (defmethod initialize-instance :after ((app hardware-rack-app) &key (tab *initial-tab*))
-  (let ((tabs (make-instance 'rack-tabs :app app :id :bays :weight 1
+  (let ((tabs (make-instance 'ui-tab-view :id :bays :weight 1
                 :selected-index (bay-index tab)
                 :titles '("1   Audio" "2   Display" "3   Power" "4   Network + BT")
+                :before-change (lambda (tv old value)
+                                 (declare (ignore tv old))
+                                 ;; Clear the retained network page before hiding it. Returning to this bay
+                                 ;; must never expose an old PIN or a live button for a closed agent.
+                                 (when (and (not (eq (nth value *bays*) :network))
+                                            (or (wizard-open-p app) (forgetting app)))
+                                   (setf (forgetting app) nil)
+                                   (stop-wizard app)
+                                   (redraw-network app))
+                                 t)
+                :on-change (lambda (tv old value)
+                             (declare (ignore tv old value))
+                             (refresh-hardware-rack app))
                 :children (loop for bay in *bays*
-                                collect (make-instance 'ui-scroll-view :id bay
-                                          :children (list (caption "Reading hardware...")))))))
+                                collect (ui-scroll (caption "Reading hardware...")
+                                                   :id bay :shrink-p t :min-w 320 :min-h 72)))))
     (setf (slot-value app 'tabs) tabs (ui-label-text (rack-status app)) "Reading hardware...")
     (ui-attach (ui-app-root app)
-      (make-instance 'ui-vstack :padding 6 :gap 6
-        :children (list (lcd (caption "HARDWARE RACK" :role :kw :font :mono-bold)
-                             (rack-status app))
-                        tabs
-                        (row (caption "1-4  Bay     M  Mute     [ ]  Level" :font :mono-small :weight 1)
-                             (button :refresh "Refresh  R" (lambda () (refresh-hardware-rack app)))))))
+      (ui-col :padding 6 :gap 6
+        (ui-status-bar :padding 4 :gap 6
+          (make-instance 'ui-status-led :state :ok :size 8)
+          (caption "HARDWARE RACK" :role :accent :font :mono-bold)
+          (rack-status app))
+        tabs
+        (row (ui-lbl "1-4  Bay     M  Mute     [ ]  Level" :font :mono-small :color-role :muted :weight 1 :shrink-p t)
+             (button :refresh "Refresh  R" (lambda () (refresh-hardware-rack app))
+                     :hint "Refresh selected hardware bay (r)"))))
     (refresh-hardware-rack app)))
 
 (defun step-level (app delta)

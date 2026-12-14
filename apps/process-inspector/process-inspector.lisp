@@ -11,22 +11,11 @@
 (in-package #:generix.process-inspector)
 
 ;;; ---------------------------------------------------------------------------
-;;; Custom Table / Input / Tab Subclasses
+;;; Custom Input Subclass
 ;;; ---------------------------------------------------------------------------
-
-(defclass process-grid (ui-table)
-  ((app :initarg :app :reader grid-app)))
-
-(defmethod ui-measure ((table process-grid) w h)
-  (declare (ignore h))
-  ;; Keep all four columns visible, even when one /proc comm is very long.
-  (values (max 320 w) (* 24 (1+ (length (ui-children table))))))
 
 (defclass process-filter (ui-text-input)
   ((app :initarg :app :reader filter-app)))
-
-(defclass inspector-tabs (ui-tab-view)
-  ((app :initarg :app :reader tabs-app)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Activity Monitor Application Class
@@ -51,8 +40,11 @@
    (tree-scroller :reader process-tree-scroller)
    (tree-toggle-btn :reader tree-toggle-button)
    (live-toggle-btn :reader live-toggle-button)
+   (live-led :initform (make-instance 'ui-status-led :id :live-led :state :ok :size 8)
+             :reader live-led)
    (filter :reader process-filter-input)
-   (status :initform (make-instance 'ui-label :id :status :font :mono-small) :reader status-label)
+   (status :initform (make-instance 'ui-label :id :status :font :mono-small :weight 1 :shrink-p t)
+           :reader status-label)
    (terminate :reader terminate-button)
    (kill-btn :reader kill-button)
    (freeze-btn :reader freeze-button)
@@ -61,9 +53,14 @@
    (armed-signal :initform nil :accessor armed-signal)
    ;; Process drill-down widgets
    (detail-cache :initform nil :accessor detail-cache)
-   (detail-header :initform (make-instance 'ui-label :id :detail-header :font :ui-bold :color-role :well :text "Select a process to inspect")
+   (detail-state-badge :initform (make-instance 'ui-badge :id :detail-state-badge :surface :pill
+                                                :caption "IDLE" :color-role :muted
+                                                :hint "Linux process state")
+                       :reader detail-state-badge)
+   (detail-header :initform (make-instance 'ui-label :id :detail-header :font :ui-bold :weight 1 :shrink-p t
+                                           :text "Select a process to inspect")
                   :reader detail-header-label)
-   (detail-sub :initform (make-instance 'ui-label :id :detail-sub :font :mono-small :color-role :well :text "")
+   (detail-sub :initform (make-instance 'ui-label :id :detail-sub :font :mono-small :shrink-p t :text "")
                :reader detail-sub-label)
    (detail-overview :reader detail-overview-table)
    (detail-children :reader detail-children-table)
@@ -71,11 +68,11 @@
    (detail-maps :reader detail-maps-table)
    (detail-threads :reader detail-threads-table)
    ;; Services tab (index 1 — lilac-init v0)
-   (services :initform (make-instance 'ui-table :id :services
+   (services :initform (make-instance 'ui-table :id :services :fit-viewport-p t :min-w 260
                                       :headers '("Service" "State" "PID" "Restarts")
                                       :column-weights '(2 1 1 1))
              :reader service-table)
-   (service-status :initform (make-instance 'ui-label :id :service-status :font :mono-small)
+   (service-status :initform (make-instance 'ui-label :id :service-status :font :mono-small :weight 1 :shrink-p t)
                    :reader service-status)
    (service-reader :initarg :service-reader :initform #'read-init-services :reader service-reader)
    ;; Telemetry & Hardware tab (index 2)
@@ -84,7 +81,7 @@
    (mini-mem-meter :reader mini-mem-meter)
    (mini-gpu-meter :reader mini-gpu-meter)
    (mini-sbcl-meter :reader mini-sbcl-meter)
-   (hw-load-label :initform (make-instance 'ui-label :font :mono-small :text "")
+   (hw-load-label :initform (make-instance 'ui-label :font :mono-small :color-role :muted :text "")
                   :reader hw-load-label)
    (hw-cpu-spark :reader hw-cpu-spark)
    (hw-mem-spark :reader hw-mem-spark)
@@ -92,7 +89,7 @@
    (hw-net-spark :reader hw-net-spark)
    (hw-ram-meter :reader hw-ram-meter)
    (hw-swap-meter :reader hw-swap-meter)
-   (hw-mem-detail :initform (make-instance 'ui-label :font :mono-small :text "")
+   (hw-mem-detail :initform (make-instance 'ui-label :font :mono-small :color-role :muted :text "")
                   :reader hw-mem-detail)
    (hw-psi-cpu-meter :reader hw-psi-cpu-meter)
    (hw-psi-mem-meter :reader hw-psi-mem-meter)
@@ -102,7 +99,7 @@
    (hw-gpu-meter :reader hw-gpu-meter)
    (hw-vram-meter :reader hw-vram-meter)
    (hw-gpu-spark :reader hw-gpu-spark)
-   (hw-gpu-note :initform (make-instance 'ui-label :font :mono-small :text "")
+   (hw-gpu-note :initform (make-instance 'ui-label :font :mono-small :color-role :muted :text "")
                 :reader hw-gpu-note)
    (hw-thermals-box :reader hw-thermals-box)
    (hw-thermal-names :initform :uninitialized :accessor hw-thermal-names)
@@ -110,20 +107,28 @@
    ;; Device Tree tab (index 3)
    (device-groups :initform nil :accessor app-device-groups)
    (device-tree :reader device-tree-widget)
-   (device-status :initform (make-instance 'ui-label :font :mono-small :text "") :reader device-status-label)
-   (device-detail-title :initform (make-instance 'ui-label :font :ui-bold :text "Select a device")
+   (device-status :initform (make-instance 'ui-label :font :mono-small :weight 1 :shrink-p t :text "")
+                  :reader device-status-label)
+   (device-detail-title :initform (make-instance 'ui-label :font :ui-bold :color-role :accent
+                                                 :shrink-p t :text "Select a device")
                         :reader device-detail-title)
    (device-detail-table :reader device-detail-table)
    ;; Lisp VM tab (index 4)
    (vm-heap-spark :reader vm-heap-spark)
    (vm-heap-meter :reader vm-heap-meter)
-   (vm-stats-label :initform (make-instance 'ui-label :font :mono-small :color-role :num :text "")
+   (vm-guard-led :initform (make-instance 'ui-status-led :id :vm-guard-led :state :ok :size 8)
+                 :reader vm-guard-led)
+   (vm-guard-badge :initform (make-instance 'ui-badge :id :vm-guard-badge :surface :pill
+                                            :caption "ARMED" :color-role :ok
+                                            :hint "Compositor layout isolation guard")
+                   :reader vm-guard-badge)
+   (vm-stats-label :initform (make-instance 'ui-label :font :mono-small :color-role :num :shrink-p t :text "")
                    :reader vm-stats-label)
-   (vm-hooks-label :initform (make-instance 'ui-label :font :mono-small :color-role :ok :text "")
+   (vm-hooks-label :initform (make-instance 'ui-label :font :mono-small :color-role :ok :shrink-p t :text "")
                    :reader vm-hooks-label)
-   (vm-runtime-label :initform (make-instance 'ui-label :font :mono-small :color-role :well :text "")
+   (vm-runtime-label :initform (make-instance 'ui-label :font :mono-small :shrink-p t :text "")
                      :reader vm-runtime-label)
-   (vm-status-label :initform (make-instance 'ui-label :font :mono-small :text "")
+   (vm-status-label :initform (make-instance 'ui-label :font :mono-small :weight 1 :shrink-p t :text "")
                     :reader vm-status-label)
    (vm-threads-table :reader vm-threads-table))
   (:default-initargs :title "Activity Monitor"))
@@ -131,19 +136,6 @@
 ;;; ---------------------------------------------------------------------------
 ;;; Helpers & Cross-App Integration (Inspector, Splice, Agentic, Sound)
 ;;; ---------------------------------------------------------------------------
-
-(defun play-cue (cue)
-  (let* ((pkg (find-package :generix.sound))
-         (fn (and pkg (find-symbol "PLAY-UI-SOUND" pkg))))
-    (when (and fn (fboundp fn))
-      (ignore-errors (funcall fn cue)))))
-
-(defun action-button (name fn &key primary)
-  (make-instance 'ui-button :text name :primary primary
-                 :action (lambda (n) (declare (ignore n)) (funcall fn))))
-
-(defun scroller (child &key (weight 1) (min-h 80))
-  (make-instance 'ui-scroll-view :weight weight :min-h min-h :children (list child)))
 
 (defun selected-process (app)
   (if (tree-mode-p app)
@@ -167,7 +159,7 @@
               (declare (ignore ptype))
               (generix.apps:listener-app-splice-object
                (generix.windows:native-window-app win) obj (or label (princ-to-string obj)))
-              (play-cue :eval))))))))
+              (ui-play-sound :eval))))))))
 
 (defun present-to-agent-now (obj status-lbl)
   (when obj
@@ -176,7 +168,7 @@
       (if (and fn (fboundp fn))
           (handler-case
               (progn (funcall fn obj)
-                     (play-cue :eval)
+                     (ui-play-sound :eval)
                      (when status-lbl
                        (setf (ui-label-text status-lbl)
                              (format nil "Sent ~A to Agent Desk" (nth-value 1 (present-object obj))))))
@@ -211,7 +203,7 @@
        (handler-case
            (progn
              (send-signal-to-process p sig sig-name)
-             (play-cue :rocker)
+             (ui-play-sound :rocker)
              (setf (ui-label-text (status-label app))
                    (format nil "Sent ~A to ~A [~D]" sig-name (process-name p) (process-pid p))))
          (error (e)
@@ -221,7 +213,7 @@
        (setf (armed app) p
              (armed-signal app) sig
              (ui-label-text button) (format nil "Confirm ~A ~D" sig-name (process-pid p)))
-       (play-cue :click)))))
+       (ui-play-sound :click)))))
 
 (defun request-sigterm (app)
   (request-signal app sb-posix:sigterm "SIGTERM" (terminate-button app)))
@@ -238,7 +230,7 @@
         (handler-case
             (progn
               (send-signal-to-process p sig label)
-              (play-cue :rocker)
+              (ui-play-sound :rocker)
               (setf (ui-label-text (status-label app))
                     (format nil "Sent ~A to ~A [~D]" label (process-name p) (process-pid p)))
               (refresh-processes app))
@@ -273,12 +265,15 @@
         ((string= state "D") :warn)
         ((string= state "T") :kw)
         ((string= state "Z") :err)
-        (t :well)))
+        (t nil)))
 
 (defun update-process-detail (app &optional force-p)
-  (let ((p (selected-process app)))
+  (let ((p (selected-process app))
+        (badge (detail-state-badge app)))
     (unless p
       (setf (detail-cache app) nil
+            (ui-badge-caption badge) "NONE"
+            (ui-badge-color-role badge) :muted
             (ui-label-text (detail-header-label app)) "Select a process to drill down"
             (label-color-role (detail-header-label app)) nil
             (ui-label-text (detail-sub-label app)) "Click any row · Super+Right-Click for Object Inspector · Middle-Click to Splice"
@@ -295,11 +290,14 @@
                        (setf (detail-cache app) (read-process-detail p))))
            (parent (find (process-ppid p) (processes app) :key #'process-pid))
            (kids (sort (remove-if-not (lambda (x) (= (process-ppid x) (process-pid p))) (processes app))
-                       #'< :key #'process-pid)))
-      (setf (ui-label-text (detail-header-label app))
-            (format nil "~A [PID ~D]  ·  State ~A  ·  ~D thr  ·  Nice ~D"
-                    (process-name p) (process-pid p) (process-state p) (process-threads p) (process-nice p))
-            (label-color-role (detail-header-label app)) (state-color-role (process-state p))
+                       #'< :key #'process-pid))
+           (role (state-color-role (process-state p))))
+      (setf (ui-badge-caption badge) (process-state p)
+            (ui-badge-color-role badge) (or role :muted)
+            (ui-label-text (detail-header-label app))
+            (format nil "~A [PID ~D]  ·  ~D thr  ·  Nice ~D"
+                    (process-name p) (process-pid p) (process-threads p) (process-nice p))
+            (label-color-role (detail-header-label app)) role
             (ui-label-text (detail-sub-label app))
             (format nil "RSS ~A   Live CPU ~:[—~;~:*~,1F%~]   Lifetime ~:[—~;~:*~,2F%~]   FDs ~D   Maps ~D"
                     (format-bytes-short (process-rss p))
@@ -355,7 +353,7 @@
           (ui-value (process-tree-widget app)) target)
     (disarm app)
     (update-process-detail app t)
-    (play-cue :click)))
+    (ui-play-sound :click)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Process List Filtering, Sorting & Telemetry Sync
@@ -445,9 +443,7 @@ that tab's widgets (plus the Processes mini-strip on tab 0) instead of hidden ta
               (let ((pair (if (< (1+ i) ncores) (list (nth i meters) (nth (1+ i) meters)) (list (nth i meters)))))
                 (push (make-instance 'ui-hstack :gap 8 :padding 1 :children pair) rows)))
             (setf (hw-core-meters app) meters)
-            (ui-rebuild-children (hw-cores-box app)
-                                 (cons (make-instance 'ui-label :font :ui-bold :text "Per-Core CPU Load")
-                                       (nreverse rows)))))
+            (ui-rebuild-children (hw-cores-box app) (nreverse rows))))
         (loop for m in (hw-core-meters app) for i from 0 below ncores
               for p = (aref cores i) do
                 (setf (ui-value m) p (meter-readout m) (format nil "~3D%" p))))
@@ -493,10 +489,8 @@ that tab's widgets (plus the Processes mini-strip on tab 0) instead of hidden ta
                     (hw-thermal-meters app) meters)
               (ui-rebuild-children
                (hw-thermals-box app)
-               (cons (make-instance 'ui-label :font :ui-bold :text "Thermal Sensors (hwmon)")
-                     (or meters
-                         (list (make-instance 'ui-label :font :mono-small
-                                              :text "No thermal sensors exposed")))))))))
+               (or meters
+                   (list (ui-lbl "No thermal sensors exposed" :font :mono-small :color-role :muted))))))))
     ;; Lisp VM Tab (tab 4)
     (when (or (eq tab :all) (eql tab 4))
       (let* ((used-mib (/ sbcl-used 1048576d0))
@@ -505,8 +499,12 @@ that tab's widgets (plus the Processes mini-strip on tab 0) instead of hidden ta
              (eng (and s (generix.session:session-engine s)))
              (hook (and eng (generix.tier1:engine-layout-hook eng)))
              (tripped (and hook (generix.isolation:guarded-hook-tripped-p hook)))
-             (faults (if hook (generix.isolation:guarded-hook-fault-count hook) 0)))
-        (setf (ui-samples (vm-heap-spark app)) (telemetry-sbcl-history tel)
+             (faults (if hook (generix.isolation:guarded-hook-fault-count hook) 0))
+             (guard-role (cond (tripped :err) (hook :ok) (t :muted))))
+        (setf (led-state (vm-guard-led app)) guard-role
+              (ui-badge-caption (vm-guard-badge app)) (cond (tripped "TRIPPED") (hook "ARMED OK") (t "STANDALONE"))
+              (ui-badge-color-role (vm-guard-badge app)) guard-role
+              (ui-samples (vm-heap-spark app)) (telemetry-sbcl-history tel)
               (spark-maximum (vm-heap-spark app)) max-hist
               (spark-readout (vm-heap-spark app)) (format nil "~,1F MiB" used-mib)
               (ui-value (vm-heap-meter app)) sbcl-pct
@@ -579,21 +577,31 @@ that tab's widgets (plus the Processes mini-strip on tab 0) instead of hidden ta
         (sort-key app) key)
   (display-processes app))
 
+(defun set-tree-mode (app on)
+  "Switch the Processes tab between flat table (ON = NIL) and ancestry tree (ON = T)."
+  (let ((flag (and on t)))
+    (unless (eq flag (tree-mode-p app))
+      (setf (tree-mode-p app) flag
+            (ui-visible-p (process-table-scroller app)) (not flag)
+            (ui-visible-p (process-tree-scroller app)) flag)
+      (let ((want (if flag :tree :flat)))
+        (unless (eq want (ui-value (tree-toggle-button app)))
+          (setf (ui-value (tree-toggle-button app)) want)))
+      (when flag (display-processes app))
+      (ui-play-sound :rocker)
+      (ui-invalidate (ui-app-root app) :layout t))
+    flag))
+
 (defun toggle-tree-mode (app)
-  (let ((on (not (tree-mode-p app))))
-    (setf (tree-mode-p app) on
-          (ui-visible-p (process-table-scroller app)) (not on)
-          (ui-visible-p (process-tree-scroller app)) on
-          (ui-label-text (tree-toggle-button app)) (if on "Flat View" "Tree View"))
-    (when on (display-processes app))
-    (play-cue :rocker)
-    (ui-invalidate (ui-app-root app) :layout t)))
+  "Toggle between flat process table and ancestry tree view."
+  (set-tree-mode app (not (tree-mode-p app))))
 
 (defun toggle-live-mode (app)
   (let ((on (not (live-p app))))
     (setf (live-p app) on
-          (ui-label-text (live-toggle-button app)) (if on "Live" "Paused"))
-    (play-cue :rocker)
+          (ui-label-text (live-toggle-button app)) (if on "Live" "Paused")
+          (led-state (live-led app)) (if on :ok :warn))
+    (ui-play-sound :rocker)
     (when on (refresh-processes app))))
 
 (defmethod (setf ui-value) :after (text (input process-filter))
@@ -644,7 +652,7 @@ that tab's widgets (plus the Processes mini-strip on tab 0) instead of hidden ta
            (freed (max 0 (- before after))))
       (sample-host-telemetry (app-telemetry app))
       (update-telemetry-widgets app)
-      (play-cue :eval)
+      (ui-play-sound :eval)
       (setf (ui-label-text (vm-status-label app))
             (format nil "Full GC complete · reclaimed ~A (~A -> ~A)"
                     (format-bytes-short freed)
@@ -658,20 +666,20 @@ that tab's widgets (plus the Processes mini-strip on tab 0) instead of hidden ta
     (if hook
         (progn
           (generix.isolation:reset-guarded-hook hook)
-          (play-cue :rocker)
+          (ui-play-sound :rocker)
           (update-telemetry-widgets app)
           (setf (ui-label-text (vm-status-label app)) "Layout guarded hook reset to armed state"))
         (setf (ui-label-text (vm-status-label app)) "No active compositor engine in this context"))))
 
-(defmethod (setf ui-selected-index) :after (value (tabs inspector-tabs))
-  (let ((app (tabs-app tabs)))
-    (disarm app)
-    (case value
-      (0 (refresh-processes app :tab 0))
-      (1 (refresh-services app))
-      (2 (sample-host-telemetry (app-telemetry app)) (update-telemetry-widgets app :tab 2))
-      (3 (if (app-device-groups app) (update-device-detail app) (refresh-devices app :expand-defaults t)))
-      (4 (sample-host-telemetry (app-telemetry app)) (update-telemetry-widgets app :tab 4)))))
+(defun on-monitor-tab-changed (app value)
+  "Refresh the newly selected Activity Monitor tab and disarm any pending signal."
+  (disarm app)
+  (case value
+    (0 (refresh-processes app :tab 0))
+    (1 (refresh-services app))
+    (2 (sample-host-telemetry (app-telemetry app)) (update-telemetry-widgets app :tab 2))
+    (3 (if (app-device-groups app) (update-device-detail app) (refresh-devices app :expand-defaults t)))
+    (4 (sample-host-telemetry (app-telemetry app)) (update-telemetry-widgets app :tab 4))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Zero-Cons Live Session Poller
@@ -732,79 +740,92 @@ Allocates 0 B on non-tick frames and stays completely idle in headless tests."
                                   :label-width 36 :readout-width 48 :segments 12 :weight 1))
          (mini-sbcl (make-instance 'ui-bar-meter :text "LISP" :value 0 :max 100 :color-role :kw
                                    :label-width 40 :readout-width 64 :segments 12 :weight 1))
-         (mini-strip (make-instance 'ui-hstack :raised-p t :gap 10 :padding 4
-                                    :children (list mini-cpu mini-mem mini-gpu mini-sbcl)))
-         (table (make-instance 'process-grid :app app :id :processes
+         (mini-strip (ui-row :raised-p t :gap 10 :padding 4
+                       mini-cpu mini-mem mini-gpu mini-sbcl))
+         (table (make-instance 'ui-table :id :processes :fit-viewport-p t :min-w 320
                                :headers '("PID" "CPU %" "RSS (MiB)" "Name")
                                :column-weights '(1 1 1 2)
                                :sort-keys '(:pid :cpu :rss :name)
                                :sort-key :pid :sort-ascending t
                                :on-sort (lambda (k) (sort-processes app k))))
          (ptree (make-instance 'ui-tree :id :process-tree))
-         (tbl-scroll (scroller table :weight 1))
-         (tree-scroll (scroller ptree :weight 1))
+         (tbl-scroll (ui-scroll table :weight 1 :min-h 80))
+         (tree-scroll (ui-scroll ptree :weight 1 :min-h 80))
          (field (make-instance 'process-filter :app app :id :filter :weight 1))
-         (tree-btn (action-button "Tree View" (lambda () (toggle-tree-mode app))))
-         (live-btn (action-button "Live" (lambda () (toggle-live-mode app))))
-         (kill-term (action-button "SIGTERM" (lambda () (request-sigterm app))))
-         (kill-hard (action-button "SIGKILL" (lambda () (request-sigkill app))))
-         (freeze-btn (action-button "Freeze" (lambda () (toggle-freeze-process app))))
-         (parent-btn (action-button "Parent"
+         (tree-bar (make-instance 'ui-segmented-bar :id :view-mode
+                                  :options '((:flat . "Flat") (:tree . "Tree"))
+                                  :value :flat
+                                  :hint "Switch Flat Table / Process Tree (t)"
+                                  :on-change (lambda (bar val)
+                                               (declare (ignore bar))
+                                               (set-tree-mode app (eq val :tree)))))
+         (live-btn (ui-btn "Live" (lambda () (toggle-live-mode app))
+                           :hint "Toggle live polling (Space)"
+                           :active-fn (lambda () (live-p app))))
+         (kill-term (ui-btn "SIGTERM" (lambda () (request-sigterm app)) :hint "Arm/confirm SIGTERM"))
+         (kill-hard (ui-btn "SIGKILL" (lambda () (request-sigkill app)) :hint "Arm/confirm SIGKILL"))
+         (freeze-btn (ui-btn "Freeze" (lambda () (toggle-freeze-process app)) :hint "Send SIGSTOP/SIGCONT"))
+         (parent-btn (ui-btn "Parent"
                        (lambda ()
                          (let* ((p (selected-process app))
                                 (par (and p (find (process-ppid p) (processes app) :key #'process-pid))))
-                           (when par (jump-to-process app par))))))
-         (tools (make-instance 'ui-hstack :gap 4 :padding 2 :children
-                  (list (make-instance 'ui-label :text "Filter") field
-                        tree-btn live-btn
-                        (action-button "Refresh" (lambda () (refresh-processes app)))
-                        (action-button "Inspect" (lambda () (inspect-object-now (selected-process app))))
-                        (action-button "Splice" (lambda () (splice-object-now (selected-process app))))
-                        (action-button "Agent" (lambda () (present-to-agent-now (selected-process app) (status-label app))))
-                        kill-term)))
-         (left-pane (make-instance 'ui-vstack :gap 0 :padding 0 :min-w 340
-                                   :children (list tbl-scroll tree-scroll)))
+                           (when par (jump-to-process app par))))
+                       :hint "Jump to parent process"))
+         (tools (ui-toolbar :gap 4 :padding 2
+                  (ui-lbl "Filter") field tree-bar live-btn
+                  (ui-btn "Refresh" (lambda () (refresh-processes app)) :hint "Refresh process list (r)")
+                  (ui-btn "Inspect" (lambda () (inspect-object-now (selected-process app))) :hint "Inspect process (i)")
+                  (ui-btn "Splice" (lambda () (splice-object-now (selected-process app))) :hint "Splice into Listener (s)")
+                  (ui-btn "Agent" (lambda () (present-to-agent-now (selected-process app) (status-label app)))
+                          :hint "Present process to Agent Desk")
+                  kill-term))
+         (proc-status-bar (ui-status-bar :id :proc-status-strip (live-led app) (status-label app)))
+         (left-pane (ui-col :gap 0 :padding 0 :min-w 340 tbl-scroll tree-scroll))
          ;; Drill-down right pane
-         (ov-table (make-instance 'ui-table :id :detail-overview
+         (ov-table (make-instance 'ui-table :id :detail-overview :fit-viewport-p t :min-w 200
                                   :headers '("Property" "Value") :column-weights '(1 3)))
-         (ch-table (make-instance 'ui-table :id :detail-children
+         (ch-table (make-instance 'ui-table :id :detail-children :fit-viewport-p t :min-w 200
                                   :headers '("PID" "St" "RSS" "Child Process") :column-weights '(1 1 1 3)))
-         (fd-table (make-instance 'ui-table :id :detail-fds
+         (fd-table (make-instance 'ui-table :id :detail-fds :fit-viewport-p t :min-w 200
                                   :headers '("FD" "Kind" "Target") :column-weights '(1 1 5)))
-         (mp-table (make-instance 'ui-table :id :detail-maps
+         (mp-table (make-instance 'ui-table :id :detail-maps :fit-viewport-p t :min-w 200
                                   :headers '("Perms" "Size" "Mapping") :column-weights '(1 1 4)))
-         (th-table (make-instance 'ui-table :id :detail-threads
+         (th-table (make-instance 'ui-table :id :detail-threads :fit-viewport-p t :min-w 200
                                   :headers '("TID" "St" "Ticks" "Thread") :column-weights '(1 1 1 3)))
-         (detail-actions (make-instance 'ui-hstack :gap 4 :padding 2
-                                        :children (list parent-btn freeze-btn kill-hard
-                                                        (action-button "Detail Refresh"
-                                                                       (lambda () (update-process-detail app t))))))
-         (ov-pane (make-instance 'ui-vstack :gap 4 :padding 2
-                                 :children (list (scroller ov-table :weight 2 :min-h 120)
-                                                 (make-instance 'ui-label :font :ui-bold :text "Child Processes (click to jump)")
-                                                 (scroller ch-table :weight 1 :min-h 60))))
+         (detail-actions (ui-toolbar :gap 4 :padding 2
+                           parent-btn freeze-btn kill-hard
+                           (ui-btn "Detail Refresh" (lambda () (update-process-detail app t))
+                                   :hint "Re-read /proc detail for selected PID")))
+         (ov-pane (ui-col :gap 4 :padding 2
+                    (ui-scroll ov-table :weight 2 :min-h 120)
+                    (ui-lbl "Child Processes (click to jump)" :font :ui-bold :color-role :accent)
+                    (ui-scroll ch-table :weight 1 :min-h 60)))
          (detail-tabs (make-instance 'ui-tab-view :id :detail-tabs :weight 1
                                      :titles '("Overview" "FDs" "Maps" "Threads")
-                                     :children (list ov-pane (scroller fd-table) (scroller mp-table) (scroller th-table))))
-         (right-pane (make-instance 'ui-vstack :gap 4 :padding 4 :min-w 280
-                                    :children (list (make-instance 'ui-vstack :raised-p t :gap 4 :padding 4
-                                                      :children (list (make-instance 'ui-vstack :well-p t :gap 0 :padding 4
-                                                                        :children (list (detail-header-label app)
-                                                                                        (detail-sub-label app)))
-                                                                      detail-actions))
-                                                    detail-tabs)))
+                                     :children (list ov-pane (ui-scroll fd-table :min-h 80)
+                                                     (ui-scroll mp-table :min-h 80)
+                                                     (ui-scroll th-table :min-h 80))))
+         (right-pane (ui-col :gap 4 :padding 4 :min-w 280
+                       (ui-col :raised-p t :gap 4 :padding 4
+                         (ui-well :gap 2 :padding 4
+                           (ui-row :padding 0 :gap 6 (detail-state-badge app) (detail-header-label app))
+                           (detail-sub-label app))
+                         detail-actions)
+                       detail-tabs))
          (proc-split (make-instance 'ui-split-pane :orientation :horizontal :weight 1
                                     :children (list left-pane right-pane)))
-         (process-view (make-instance 'ui-vstack :gap 4 :padding 4
-                                      :children (list mini-strip tools (status-label app) proc-split)))
+         (process-view (ui-col :gap 4 :padding 4 mini-strip tools proc-status-bar proc-split))
          ;; --- Tab 1: Services (lilac-init v0) ---
-         (service-tools (make-instance 'ui-hstack :gap 4 :padding 2 :children
-                          (list (action-button "Refresh" (lambda () (refresh-services app)))
-                                (action-button "Inspect" (lambda () (inspect-object-now (ui-value (service-table app)))))
-                                (action-button "Splice" (lambda () (splice-object-now (ui-value (service-table app))))))))
-         (service-view (make-instance 'ui-vstack :gap 4 :padding 4
-                                      :children (list service-tools (service-status app)
-                                                      (scroller (service-table app)))))
+         (service-tools (ui-toolbar :gap 4 :padding 2
+                          (ui-btn "Refresh" (lambda () (refresh-services app)) :hint "Refresh lilac-init services")
+                          (ui-btn "Inspect" (lambda () (inspect-object-now (ui-value (service-table app))))
+                                  :hint "Inspect selected service")
+                          (ui-btn "Splice" (lambda () (splice-object-now (ui-value (service-table app))))
+                                  :hint "Splice selected service into Listener")))
+         (service-view (ui-col :gap 4 :padding 4
+                         service-tools
+                         (ui-status-bar (service-status app))
+                         (ui-scroll (service-table app) :min-h 80)))
          ;; --- Tab 2: Hardware Telemetry (btop x SGI) ---
          (hw-cpu (make-instance 'ui-sparkline :title "CPU TOTAL / SYS" :readout "0%" :max 100
                                 :color-role :ok :secondary-role :warn :min-h 84 :weight 2))
@@ -824,111 +845,120 @@ Allocates 0 B on non-tick frames and stays completely idle in headless tests."
                                :label-width 64 :readout-width 120 :segments 14))
          (psi-i (make-instance 'ui-bar-meter :text "I/O PSI" :value 0 :max 100
                                :label-width 64 :readout-width 120 :segments 14))
-         (cores-box (make-instance 'ui-vstack :raised-p t :gap 2 :padding 6))
+         (cores-box (ui-col :gap 2 :padding 0))
+         (cores-card (make-instance 'ui-section-card :title "Per-Core CPU Load"
+                                    :children (list cores-box)))
          (gpu-m (make-instance 'ui-bar-meter :text "GPU" :value 0 :max 100 :color-role :kw
                                :label-width 48 :readout-width 64 :segments 16))
          (vram-m (make-instance 'ui-bar-meter :text "VRAM" :value 0 :max 100 :color-role :num
                                 :label-width 48 :readout-width 156 :segments 16))
          (gpu-sp (make-instance 'ui-sparkline :title "GPU BUSY %" :readout "n/a" :max 100
                                 :color-role :kw :min-h 46))
-         (therm-box (make-instance 'ui-vstack :raised-p t :gap 2 :padding 6 :weight 1))
-         (hw-deck (make-instance 'ui-vstack :gap 8 :padding 6
-                    :children (list
-                               (make-instance 'ui-hstack :gap 8 :padding 0
-                                 :children (list hw-cpu hw-mem hw-dsk hw-net))
-                               (make-instance 'ui-hstack :gap 8 :padding 0
-                                 :children (list
-                                            (make-instance 'ui-vstack :raised-p t :gap 4 :padding 6 :weight 1
-                                              :children (list (make-instance 'ui-label :font :ui-bold :text "Memory & Swap")
-                                                              hw-ram hw-swp (hw-mem-detail app)))
-                                            (make-instance 'ui-vstack :raised-p t :gap 4 :padding 6 :weight 1
-                                              :children (list (make-instance 'ui-label :font :ui-bold :text "Linux Pressure Stall (PSI avg10)")
-                                                              psi-c psi-m psi-i))))
-                               cores-box
-                               (make-instance 'ui-hstack :gap 8 :padding 0
-                                 :children (list
-                                            (make-instance 'ui-vstack :raised-p t :gap 4 :padding 6 :weight 1
-                                              :children (list (make-instance 'ui-label :font :ui-bold :text "GPU / DRM Telemetry")
-                                                              gpu-m vram-m gpu-sp (hw-gpu-note app)))
-                                            therm-box)))))
-         (hw-tools (make-instance 'ui-hstack :gap 6 :padding 2
-                                  :children (list (action-button "Sample Now"
-                                                    (lambda ()
-                                                      (sample-host-telemetry (app-telemetry app))
-                                                      (update-telemetry-widgets app)))
-                                                  (hw-load-label app))))
-         (hw-view (make-instance 'ui-vstack :gap 4 :padding 4
-                                 :children (list hw-tools (scroller hw-deck))))
+         (therm-box (ui-col :gap 2 :padding 0))
+         (therm-card (make-instance 'ui-section-card :title "Thermal Sensors (hwmon)" :weight 1
+                                    :children (list therm-box)))
+         (hw-deck (ui-col :gap 8 :padding 6
+                    (ui-row :gap 8 :padding 0 hw-cpu hw-mem hw-dsk hw-net)
+                    (ui-row :gap 8 :padding 0
+                      (make-instance 'ui-section-card :title "Memory & Swap" :weight 1
+                        :children (list hw-ram hw-swp (hw-mem-detail app)))
+                      (make-instance 'ui-section-card :title "Linux Pressure Stall (PSI avg10)" :weight 1
+                        :children (list psi-c psi-m psi-i)))
+                    cores-card
+                    (ui-row :gap 8 :padding 0
+                      (make-instance 'ui-section-card :title "GPU / DRM Telemetry" :weight 1
+                        :children (list gpu-m vram-m gpu-sp (hw-gpu-note app)))
+                      therm-card)))
+         (hw-tools (ui-toolbar :gap 6 :padding 2
+                     (ui-btn "Sample Now"
+                             (lambda ()
+                               (sample-host-telemetry (app-telemetry app))
+                               (update-telemetry-widgets app))
+                             :hint "Sample host hardware counters now")
+                     (hw-load-label app)))
+         (hw-view (ui-col :gap 4 :padding 4 hw-tools (ui-scroll hw-deck :min-h 80)))
          ;; --- Tab 3: Device Tree (/sys) ---
          (dev-tree (make-instance 'ui-tree :id :device-tree))
-         (dev-detail (make-instance 'ui-table :id :device-detail
+         (dev-detail (make-instance 'ui-table :id :device-detail :fit-viewport-p t :min-w 200
                                     :headers '("Attribute" "Value") :column-weights '(1 2)))
-         (dev-tools (make-instance 'ui-hstack :gap 4 :padding 2
-                                   :children (list (action-button "Rescan /sys" (lambda () (refresh-devices app)))
-                                                   (action-button "Expand All"
-                                                     (lambda ()
-                                                       (setf (tree-expanded dev-tree) '(:drm :block :net :pci :usb)
-                                                             (ui-rows dev-tree) (device-tree-groups (app-device-groups app)))))
-                                                   (action-button "Collapse All"
-                                                     (lambda ()
-                                                       (setf (tree-expanded dev-tree) nil
-                                                             (ui-rows dev-tree) (device-tree-groups (app-device-groups app)))))
-                                                   (action-button "Inspect"
-                                                     (lambda () (when (typep (ui-value dev-tree) 'hw-device)
-                                                                  (inspect-object-now (ui-value dev-tree)))))
-                                                   (action-button "Splice"
-                                                     (lambda () (when (typep (ui-value dev-tree) 'hw-device)
-                                                                  (splice-object-now (ui-value dev-tree)))))
-                                                   (action-button "Agent"
-                                                     (lambda () (when (typep (ui-value dev-tree) 'hw-device)
-                                                                  (present-to-agent-now (ui-value dev-tree)
-                                                                                        (device-status-label app)))))
-                                                   (device-status-label app))))
+         (dev-tools (ui-toolbar :gap 4 :padding 2
+                      (ui-btn "Rescan /sys" (lambda () (refresh-devices app)) :hint "Rescan Linux /sys buses")
+                      (ui-btn "Expand All"
+                              (lambda ()
+                                (setf (tree-expanded dev-tree) '(:drm :block :net :pci :usb)
+                                      (ui-rows dev-tree) (device-tree-groups (app-device-groups app))))
+                              :hint "Expand all device buses")
+                      (ui-btn "Collapse All"
+                              (lambda ()
+                                (setf (tree-expanded dev-tree) nil
+                                      (ui-rows dev-tree) (device-tree-groups (app-device-groups app))))
+                              :hint "Collapse all device buses")
+                      (ui-btn "Inspect"
+                              (lambda () (when (typep (ui-value dev-tree) 'hw-device)
+                                           (inspect-object-now (ui-value dev-tree))))
+                              :hint "Inspect selected hardware device")
+                      (ui-btn "Splice"
+                              (lambda () (when (typep (ui-value dev-tree) 'hw-device)
+                                           (splice-object-now (ui-value dev-tree))))
+                              :hint "Splice selected device into Listener")
+                      (ui-btn "Agent"
+                              (lambda () (when (typep (ui-value dev-tree) 'hw-device)
+                                           (present-to-agent-now (ui-value dev-tree)
+                                                                 (device-status-label app))))
+                              :hint "Present selected device to Agent Desk")))
          (dev-split (make-instance 'ui-split-pane :orientation :horizontal :weight 1
-                                   :children (list (scroller dev-tree)
-                                                   (make-instance 'ui-vstack :gap 4 :padding 4
-                                                     :children (list (device-detail-title app)
-                                                                     (scroller dev-detail))))))
-         (dev-view (make-instance 'ui-vstack :gap 4 :padding 4
-                                  :children (list dev-tools dev-split)))
+                                   :children (list (ui-scroll dev-tree :min-h 80)
+                                                   (ui-col :gap 4 :padding 4
+                                                     (device-detail-title app)
+                                                     (ui-scroll dev-detail :min-h 80)))))
+         (dev-view (ui-col :gap 4 :padding 4
+                     dev-tools
+                     (ui-status-bar (device-status-label app))
+                     dev-split))
          ;; --- Tab 4: Lisp VM (SBCL + Generix Runtime) ---
          (vm-sp (make-instance 'ui-sparkline :title "SBCL DYNAMIC SPACE (MiB)" :readout "0 MiB" :max 128
                                :color-role :kw :min-h 84 :weight 2))
          (vm-m (make-instance 'ui-bar-meter :text "HEAP" :value 0 :max 100 :color-role :kw
                               :label-width 48 :readout-width 144 :segments 18))
-         (vm-tbl (make-instance 'ui-table :id :vm-threads
+         (vm-tbl (make-instance 'ui-table :id :vm-threads :fit-viewport-p t :min-w 260
                                 :headers '("SBCL Thread" "Status") :column-weights '(3 1)))
-         (vm-tools (make-instance 'ui-hstack :gap 4 :padding 2
-                                  :children (list (action-button "Sample VM"
-                                                    (lambda ()
-                                                      (sample-host-telemetry (app-telemetry app))
-                                                      (update-telemetry-widgets app)))
-                                                  (action-button "Run Full GC" (lambda () (run-vm-gc app)) :primary t)
-                                                  (action-button "Inspect Thread"
-                                                    (lambda () (inspect-object-now (ui-value vm-tbl))))
-                                                  (action-button "Splice Thread"
-                                                    (lambda () (splice-object-now (ui-value vm-tbl))))
-                                                  (action-button "Reset Layout Guard"
-                                                    (lambda () (reset-layout-hook-action app))))))
-         (vm-top (make-instance 'ui-hstack :gap 8 :padding 0
-                                :children (list vm-sp
-                                                (make-instance 'ui-vstack :raised-p t :gap 4 :padding 6 :weight 1
-                                                  :children (list (make-instance 'ui-label :font :ui-bold :text "SBCL & Generix Runtime")
-                                                                  vm-m
-                                                                  (make-instance 'ui-vstack :well-p t :gap 0 :padding 4
-                                                                    :children (list (vm-stats-label app)
-                                                                                    (vm-hooks-label app)
-                                                                                    (vm-runtime-label app))))))))
-         (vm-view (make-instance 'ui-vstack :gap 4 :padding 4
-                                 :children (list vm-tools (vm-status-label app) vm-top
-                                                 (make-instance 'ui-label :font :ui-bold :text "Live SBCL Threads (click to inspect / splice)")
-                                                 (scroller vm-tbl)))))
+         (vm-tools (ui-toolbar :gap 4 :padding 2
+                     (ui-btn "Sample VM"
+                             (lambda ()
+                               (sample-host-telemetry (app-telemetry app))
+                               (update-telemetry-widgets app))
+                             :hint "Sample SBCL dynamic space & threads")
+                     (ui-btn "Run Full GC" (lambda () (run-vm-gc app)) :primary t :hint "Trigger full SBCL GC (g)")
+                     (ui-btn "Inspect Thread"
+                             (lambda () (inspect-object-now (ui-value vm-tbl)))
+                             :hint "Inspect selected SBCL thread")
+                     (ui-btn "Splice Thread"
+                             (lambda () (splice-object-now (ui-value vm-tbl)))
+                             :hint "Splice selected thread into Listener")
+                     (ui-btn "Reset Layout Guard"
+                             (lambda () (reset-layout-hook-action app))
+                             :hint "Reset compositor guarded layout hook")))
+         (vm-top (ui-row :gap 8 :padding 0
+                   vm-sp
+                   (make-instance 'ui-section-card :title "SBCL & Generix Runtime" :weight 1
+                     :header-actions (list (vm-guard-led app) (vm-guard-badge app))
+                     :children (list vm-m
+                                     (ui-well :gap 0 :padding 4
+                                       (vm-stats-label app)
+                                       (vm-hooks-label app)
+                                       (vm-runtime-label app))))))
+         (vm-view (ui-col :gap 4 :padding 4
+                    vm-tools
+                    (ui-status-bar (vm-status-label app))
+                    vm-top
+                    (ui-lbl "Live SBCL Threads (click to inspect / splice)" :font :ui-bold :color-role :accent)
+                    (ui-scroll vm-tbl :min-h 80))))
     ;; Wire slots
     (setf (slot-value app 'table) table
           (slot-value app 'proc-tree) ptree
           (slot-value app 'table-scroller) tbl-scroll
           (slot-value app 'tree-scroller) tree-scroll
-          (slot-value app 'tree-toggle-btn) tree-btn
+          (slot-value app 'tree-toggle-btn) tree-bar
           (slot-value app 'live-toggle-btn) live-btn
           (slot-value app 'filter) field
           (slot-value app 'terminate) kill-term
@@ -973,8 +1003,11 @@ Allocates 0 B on non-tick frames and stays completely idle in headless tests."
                                    (when (typep c 'os-process) (jump-to-process app c))))
           (ui-action dev-tree) (lambda (n) (declare (ignore n)) (update-device-detail app)))
     (ui-attach (ui-app-root app)
-               (make-instance 'inspector-tabs :app app :id :tabs
+               (make-instance 'ui-tab-view :id :tabs
                               :titles '("Processes" "Services" "Hardware" "Devices" "Lisp VM")
+                              :on-change (lambda (tabs old value)
+                                           (declare (ignore tabs old))
+                                           (on-monitor-tab-changed app value))
                               :children (list process-view service-view hw-view dev-view vm-view)))
     (pushnew app *active-monitors*)
     (generix.session:register-session-poller :activity-monitor 'poll-activity-monitors)
@@ -1023,7 +1056,7 @@ Allocates 0 B on non-tick frames and stays completely idle in headless tests."
                     (row (and tbl (or (find (ui-value tbl) (ui-children tbl) :key #'ui-object :test #'eql)
                                       (first (ui-children tbl))))))
                (ui-focus root row)))
-         (play-cue :click)
+         (ui-play-sound :click)
          (return-from generix.windows:app-handle-key t))
         ((= ks #xff0d) ;; Return: keep filter, move focus to first/selected row
          (let* ((tbl (active-primary-table app))
@@ -1033,7 +1066,7 @@ Allocates 0 B on non-tick frames and stays completely idle in headless tests."
              (setf (ui-value tbl) (ui-object row))
              (ui-focus root row)
              (update-process-detail app)))
-         (play-cue :click)
+         (ui-play-sound :click)
          (return-from generix.windows:app-handle-key t))))
     ;; When typing in a text input, let the text input consume keys normally.
     (when (typep focused 'ui-text-input)
@@ -1044,11 +1077,11 @@ Allocates 0 B on non-tick frames and stays completely idle in headless tests."
         ((= ks #x2f) ;; '/' -> focus filter on Processes tab
          (unless (= 0 (ui-selected-index tabs)) (setf (ui-selected-index tabs) 0))
          (ui-focus root (process-filter-input app))
-         (play-cue :click)
+         (ui-play-sound :click)
          (return-from generix.windows:app-handle-key t))
         ((= ks #x72) ;; 'r' -> refresh active tab
          (refresh-active-tab app)
-         (play-cue :click)
+         (ui-play-sound :click)
          (return-from generix.windows:app-handle-key t))
         ((and (= ks #x74) (= 0 (ui-selected-index tabs))) ;; 't' -> toggle flat/tree
          (toggle-tree-mode app)
@@ -1059,7 +1092,7 @@ Allocates 0 B on non-tick frames and stays completely idle in headless tests."
            (return-from generix.windows:app-handle-key t)))
         ((and (<= #x31 ks #x35)) ;; '1'..'5' -> switch tabs
          (setf (ui-selected-index tabs) (- ks #x31))
-         (play-cue :click)
+         (ui-play-sound :click)
          (return-from generix.windows:app-handle-key t))
         ((or (= ks #x6a) (= ks #xff54)) ;; 'j' / Down -> next row in active table
          (let ((tbl (active-primary-table app)))
