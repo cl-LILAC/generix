@@ -12,8 +12,9 @@
                             :defaults *load-truename*)))
   (asdf:load-asd (merge-pathnames "generix.asd" root))
   (asdf:load-system "generix/gbc-studio")
-  (unless (fboundp 'generix.gbc-studio:make-gbc-rewind-buffer)
-    (load (merge-pathnames "apps/gbc-studio/gamepad-rewind.lisp" root))))
+  (let ((sym (find-symbol "MAKE-GBC-REWIND-BUFFER" :generix.gbc-studio)))
+    (unless (and sym (fboundp sym))
+      (load (merge-pathnames "apps/gbc-studio/gamepad-rewind.lisp" root)))))
 
 (defpackage #:generix.gbc-gamepad-rewind-tests
   (:use #:cl #:generix.test-helpers #:generix.gbc-studio))

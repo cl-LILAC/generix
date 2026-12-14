@@ -20,6 +20,7 @@
 #include <time.h>
 
 #include "gb.h"
+#include "random.h"
 
 #define GX_GBC_LOG_BUF_SIZE     65536u
 #define GX_GBC_MAX_FRAME_CYC    4000000ull
@@ -2039,4 +2040,10 @@ int32_t gx_gbc_cdl_copy(gx_gbc_t *ctx, uint8_t *out_flags, uint32_t cap)
     }
     memcpy(out_flags, ctx->cdl_flags, n);
     return (int32_t)n;
+}
+
+void gx_gbc_seed_random(uint64_t seed)
+{
+    GB_random_set_enabled(true);
+    GB_random_seed(seed);
 }

@@ -153,9 +153,11 @@
                  (:file "symbols")
                  (:file "disasm")
                  (:file "sameboy-backend")
+                 (:file "gamepad-rewind")
                  (:file "studio-ui")
                  (:file "agentic")
-                 (:file "mcp-server")))))
+                 (:file "mcp-server")
+                 (:file "cdl-lifter")))))
 
 (asdf:defsystem "generix/image-studio"
   :description "Native Image Viewer & Pixel Loupe and Compositor Screenshot & Capture Studio"
@@ -183,11 +185,14 @@
                  (:file "rgbds-export")
                  (:file "assets")
                  (:file "runtime")
+                 (:file "audio")
                  (:file "types-exprs")
                  (:file "entities")
                  (:file "demo-rom")
                  (:file "goal-game")
+                 (:file "scene-dsl")
                  (:file "studio-bridge")
+                 (:file "visual-editors")
                  (:file "scenarios")
                  (:file "semantic-debug")))))
 

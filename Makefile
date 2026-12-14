@@ -37,13 +37,14 @@ SIDE2_AVAILABLE := $(shell test -f $(SIDE2_DIR)/shared/protocol.cpp && command -
 # still loads with its headless mock backend.
 SAMEBOY_DIR ?= $(HOME)/Repos/SameBoy
 GBC_SO      := $(BUILD_DIR)/libgenerix_gbc.so
+GAMEPAD_SO  := $(BUILD_DIR)/libgenerix_gamepad.so
 GBC_TEST_ROM := $(BUILD_DIR)/test_rom.gbc
 GBC_TEST_SYM := $(BUILD_DIR)/test_rom.sym
 GBC_AVAILABLE := $(shell test -f $(SAMEBOY_DIR)/Core/gb.h && test -f $(SAMEBOY_DIR)/build/lib/libsameboy.so && echo yes)
 
-.PHONY: all mock wlroots font install-fonts pty term side2 side2-mock gbc gbc-test-rom test-side2 test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-studio test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-studio test-chroma-exprs test-chroma-entities test-chroma-game test-chroma-semantic test-chroma check-wlroots-deps check-font-deps build-container bazzite-build bazzite-rebuild-image bazzite-run-nested bazzite-run-standalone lem-container lem-rebuild-image lem-install test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
+.PHONY: all mock wlroots font install-fonts pty term side2 side2-mock gbc gamepad gbc-test-rom test-side2 test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-gamepad-rewind test-gbc-cdl test-gbc-studio test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-audio test-chroma-studio test-chroma-exprs test-chroma-entities test-chroma-game test-chroma-semantic test-chroma-layer3 test-chroma check-wlroots-deps check-font-deps build-container bazzite-build bazzite-rebuild-image bazzite-run-nested bazzite-run-standalone lem-container lem-rebuild-image lem-install test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
 
-all: mock wlroots font pty term side2 gbc
+all: mock wlroots font pty term side2 gbc gamepad
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -169,6 +170,11 @@ else
 gbc:
 	@echo "gbc shim skipped: no built SameBoy at SAMEBOY_DIR=$(SAMEBOY_DIR) (need Core/gb.h + build/lib/libsameboy.so)."
 endif
+
+gamepad: $(GAMEPAD_SO)
+
+$(GAMEPAD_SO): c/gbc_gamepad.h c/gbc_gamepad.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@.tmp c/gbc_gamepad.c && mv -f $@.tmp $@
 
 gbc-test-rom: $(GBC_TEST_ROM)
 
@@ -373,7 +379,13 @@ test-gbc-ui: mock font
 test-gbc-agent:
 	$(TEST_SBCL) --load tests/test-gbc-agent.lisp
 
-test-gbc-studio: test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent
+test-gbc-gamepad-rewind: gamepad gbc
+	$(TEST_SBCL) --load tests/test-gbc-gamepad-rewind.lisp
+
+test-gbc-cdl: gbc
+	$(TEST_SBCL) --load tests/test-gbc-cdl.lisp
+
+test-gbc-studio: test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-gamepad-rewind test-gbc-cdl
 
 test-chroma-asm:
 	$(TEST_SBCL) --load tests/test-chroma-asm.lisp
@@ -383,6 +395,9 @@ test-chroma-linker:
 
 test-chroma-assets:
 	$(TEST_SBCL) --load tests/test-chroma-assets.lisp
+
+test-chroma-audio: gbc
+	$(TEST_SBCL) --load tests/test-chroma-audio.lisp
 
 test-chroma-studio: gbc
 	$(TEST_SBCL) --load tests/test-chroma-studio.lisp
@@ -399,7 +414,10 @@ test-chroma-game: gbc
 test-chroma-semantic: gbc
 	$(TEST_SBCL) --load tests/test-chroma-semantic.lisp
 
-test-chroma: test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-studio test-chroma-exprs test-chroma-entities test-chroma-game test-chroma-semantic
+test-chroma-layer3: mock font gbc
+	$(TEST_SBCL) --load tests/test-chroma-layer3.lisp
+
+test-chroma: test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-audio test-chroma-studio test-chroma-exprs test-chroma-entities test-chroma-game test-chroma-semantic test-chroma-layer3
 
 test-all: test-wave-k1 test-wave-k2 test-wave-k3 test-wave-k4 test-wave-j1 test-wave-j2 test-wave-j3 test-wave-j4 test-gbc-studio test-chroma test-plugins test-wave-g1a test-wave-g1b test-wave-g2 test-wave-g3 test-wave-g4a test-wave-g4b test-fb-backend test-activities-rules test-desktop-tools test-activity-monitor test-image-studio test-file-browser-v2 test-wave-a-wm test-wave-b-apps test-extensible-bar test-wave-c1 test-wave-f1 test-wave-f2 test-nyxt-bridge test-displays test-multimon test-agentic test-switchyard-cli-stub test-workbench-core test-workbench test-ui-toolkit test-side2 test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-dogfood-a test-dogfood-b-protocols test-dogfood-b-desktop test-dogfood-c-qol test-dogfood-fixes
 

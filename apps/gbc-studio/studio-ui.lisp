@@ -438,12 +438,17 @@
    (picker-entries      :initform nil :accessor gbc-studio-picker-entries)
    (picker-selected     :initform nil :accessor %studio-picker-selected)
    (picker-last-clicked :initform nil :accessor %studio-picker-last-clicked)
+   ;; Rewind ring buffer & Linux evdev gamepad state (0 B when paused/idle)
+   (rewind-buffer       :initform nil :accessor studio-rewind-buffer)
+   (kbd-key-mask        :initform 0   :accessor %studio-kbd-key-mask)
+   (pad-key-mask        :initform 0   :accessor %studio-pad-key-mask)
    (widget-table        :initform (make-hash-table :test #'equal) :reader %studio-widgets))
   (:default-initargs :title "GBC Studio"))
 
 (declaim (ftype function %studio-sync %studio-select-object %studio-toggle-bp-at-pc
                          %studio-toggle-bp-at-addr %studio-jump-memory
                          %studio-apply-symbol-filter %studio-handle-shortcut
+                         %studio-rewind-step
                          gbc-studio-open-rom-picker gbc-studio-close-rom-picker
                          gbc-studio-picker-navigate gbc-studio-picker-select
                          gbc-studio-set-view-mode gbc-studio-cycle-view-mode))
@@ -734,6 +739,8 @@
              (studio-status-message app) (if next "Audio muted" "Audio unmuted"))
        (%studio-sync app))
      t)
+    ((and (zerop (logand mods #x4C)) (= ks #xFF08)) ; Backspace -> Rewind one snapshot
+     (%studio-rewind-step app) t)
     (t nil)))
 
 (defmethod ui-repeatable-key-p ((node ui-gbc-screen) ks mods)
@@ -749,7 +756,12 @@
     (let ((btn (%keysym->gbc-button ks)))
       (when (and btn m (gbc-open-p m)
                  (or (= ks #xFFE2) (zerop (logand mods #x4C))))
-        (gbc-set-button m btn (/= state 0))
+        (let* ((pressed (/= state 0))
+               (bit (or (cdr (assoc btn *gbc-key-names*)) 0))
+               (km (%studio-kbd-key-mask app)))
+          (setf (%studio-kbd-key-mask app)
+                (if pressed (logior km bit) (logand km (lognot bit))))
+          (gbc-set-button m btn pressed))
         (ui-invalidate node)
         t))))
 
@@ -2014,9 +2026,37 @@ and :BLINKENLIGHTS (live play + mainframe CPU/memory front panel)."
                   (if (plusp (length (gbc-rom-title m))) (gbc-rom-title m) (pathname-name (pathname p)))
                   (and (gbc-symbol-table m) t))
           (%studio-selected-tile-rect app) nil)
+    (when (and (studio-rewind-buffer app) (fboundp 'gbc-rewind-clear))
+      (funcall 'gbc-rewind-clear (studio-rewind-buffer app)))
     (%studio-bump-revision app)
     (%studio-sync app :force t)
     app))
+
+(defun %studio-rewind-step (app)
+  "Step APP's machine back one snapshot in its rewind ring buffer."
+  (let ((m (studio-machine app))
+        (rb (studio-rewind-buffer app)))
+    (cond
+      ((and rb m (fboundp 'gbc-rewind-step-back)
+            (funcall 'gbc-rewind-step-back rb m))
+       (%studio-bump-revision app)
+       (setf (studio-status-message app)
+             (format nil "Rewound to frame ~D (~D left)"
+                     (cpu-frame-count (%studio-cpu app))
+                     (if (fboundp 'rewind-count) (funcall 'rewind-count rb) 0)))
+       (%studio-sync app :force t)
+       t)
+      (t
+       (setf (studio-status-message app) "Rewind buffer empty")
+       (%studio-sync app)
+       nil))))
+
+(defun %studio-open-visual-editors ()
+  "Open CHROMA Visual Studio if GENERIX.CHROMA is loaded."
+  (let* ((pkg (find-package :generix.chroma))
+         (fn (and pkg (find-symbol "OPEN-CHROMA-VISUAL-STUDIO" pkg))))
+    (when (and fn (fboundp fn))
+      (funcall fn))))
 
 (defun gbc-studio-reload-rom (app &key restore-slot)
   "Reload the active ROM on APP's machine (or reset cleanly if no file path is attached)."
@@ -2029,6 +2069,8 @@ and :BLINKENLIGHTS (live play + mainframe CPU/memory front panel)."
       (t
        (gbc-reset m)
        (setf (studio-status-message app) "No ROM path — reset machine")))
+    (when (and (studio-rewind-buffer app) (fboundp 'gbc-rewind-clear))
+      (funcall 'gbc-rewind-clear (studio-rewind-buffer app)))
     (%studio-bump-revision app)
     (%studio-sync app :force t)
     app))
@@ -2077,6 +2119,8 @@ and :BLINKENLIGHTS (live play + mainframe CPU/memory front panel)."
     (gbc-reset m :quick quick)
     (setf (%studio-selected-tile-rect app) nil
           (studio-status-message app) (if quick "Quick reset" "Reset"))
+    (when (and (studio-rewind-buffer app) (fboundp 'gbc-rewind-clear))
+      (funcall 'gbc-rewind-clear (studio-rewind-buffer app)))
     (%studio-bump-revision app)
     (%studio-sync app :force t)
     app))
@@ -2317,7 +2361,8 @@ Returns a plist (:TITLE :CGB-MODE :MBC :ROM-KIB :RAM-KIB :HEADER-OK-P :FILE-BYTE
   (let ((pkg (find-package :generix.chroma)))
     (when pkg
       (let ((compile-fn (find-symbol "CHROMA-COMPILE-AND-LOAD" pkg))
-            (candidates '(("CHROMA-SLIME-ARENA" "Slime Arena (CHROMA Layer 2 GOAL Mini-Game)")
+            (candidates '(("CHROMA-QUEST"       "CHROMA Quest (Layer 3 Pure-Lisp 2-Room Adventure)")
+                          ("CHROMA-SLIME-ARENA" "Slime Arena (CHROMA Layer 2 GOAL Mini-Game)")
                           ("CHROMA-DEMO"        "CHROMA Demo (Layer 1 Pure-Lisp CGB Demo)"))))
         (when (and compile-fn (fboundp compile-fn))
           (loop for (sym-name desc) in candidates
@@ -2646,16 +2691,31 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                (incf steps)
                finally (setf (%studio-last-tick-time app) next-due))))))
     (when (plusp steps)
-      (let ((stopped nil))
-        (dotimes (i steps)
-          (let ((ev (gbc-step-frame m)))
-            (when (member (stop-reason ev) '(:breakpoint :watchpoint-read :watchpoint-write :error))
-              (setf (gbc-running-p m) nil
-                    (studio-status-message app)
-                    (format nil "Hit ~A at $~4,'0X" (stop-reason ev) (stop-pc ev))
-                    stopped t)
-              (ignore-errors (gbc-audio-stop m))
-              (return))))
+      (let ((stopped nil)
+            (rewinding nil)
+            (rb (studio-rewind-buffer app)))
+        ;; Poll optional Linux evdev gamepad (0 B allocation when absent/disabled)
+        (when (and (fboundp 'gbc-gamepad-poll-mask) *gbc-gamepad-enabled-p*)
+          (multiple-value-bind (pad-mask extra-mask) (gbc-gamepad-poll-mask)
+            (let ((prev-pad (%studio-pad-key-mask app)))
+              (when (/= pad-mask prev-pad)
+                (setf (%studio-pad-key-mask app) pad-mask)
+                (setf (gbc-key-mask m) (logior (%studio-kbd-key-mask app) pad-mask))))
+            (when (logbitp 0 extra-mask)
+              (setf rewinding t))))
+        (if (and rewinding rb (fboundp 'gbc-rewind-step-back))
+            (funcall 'gbc-rewind-step-back rb m)
+            (dotimes (i steps)
+              (let ((ev (gbc-step-frame m)))
+                (when (member (stop-reason ev) '(:breakpoint :watchpoint-read :watchpoint-write :error))
+                  (setf (gbc-running-p m) nil
+                        (studio-status-message app)
+                        (format nil "Hit ~A at $~4,'0X" (stop-reason ev) (stop-pc ev))
+                        stopped t)
+                  (ignore-errors (gbc-audio-stop m))
+                  (return))
+                (when (and rb (fboundp 'gbc-rewind-push))
+                  (funcall 'gbc-rewind-push rb m)))))
         (%studio-bump-revision app)
         (%studio-sync app :force stopped)))))
 
@@ -2712,6 +2772,8 @@ already-selected ROM row, or clicking any directory), loads or enters it."
   (unless (studio-machine app)
     (setf (studio-machine app) (make-gbc-machine :backend :auto)
           (%studio-owns-machine-p app) t))
+  (when (and (null (studio-rewind-buffer app)) (fboundp 'make-gbc-rewind-buffer))
+    (setf (studio-rewind-buffer app) (funcall 'make-gbc-rewind-buffer :capacity 180 :interval-frames 4)))
   (let ((m (studio-machine app)))
     (setf (studio-selected-object app) m)
     (labels ((reg (node) (%studio-register-widget app node))
@@ -2735,6 +2797,7 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                           (btn :btn-step "STEP" (lambda () (gbc-studio-step-instruction app)))
                           (btn :btn-reset "RESET" (lambda () (gbc-studio-reset app)))
                           (btn :btn-reload "RELOAD" (lambda () (gbc-studio-reload-rom app)))
+                          (btn :btn-rewind "REWIND" (lambda () (%studio-rewind-step app)))
                           (btn :btn-mode "MODE: DEBUG" (lambda () (gbc-studio-cycle-view-mode app)))
                           (btn :btn-scale "SCALE 3x" (lambda () (%studio-cycle-scale app)))
                           (btn :btn-mute "SFX"
@@ -2746,6 +2809,12 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                    (%studio-sync app))))
                           (btn :btn-save0 "SAVE 0" (lambda () (%studio-save-slot app 0)))
                           (btn :btn-load0 "LOAD 0" (lambda () (%studio-load-slot app 0)))
+                          (btn :btn-editors "EDITORS"
+                               (lambda ()
+                                 (if (%studio-open-visual-editors)
+                                     (setf (studio-status-message app) "Opened CHROMA Visual Studio")
+                                     (setf (studio-status-message app) "CHROMA Visual Studio not loaded"))
+                                 (%studio-sync app)))
                           (btn :btn-agent "AGENT" (lambda () (%studio-send-to-agent app)))
                           (lbl :toolbar-status "Ready" :weight 1))
                     :gap 4 :padding 2))

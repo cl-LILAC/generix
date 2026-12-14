@@ -50,6 +50,10 @@
   (out-flags sb-sys:system-area-pointer)
   (cap (sb-alien:unsigned 32)))
 
+(sb-alien:define-alien-routine ("gx_gbc_seed_random" %gx-gbc-seed-random)
+    sb-alien:void
+  (seed (sb-alien:unsigned 64)))
+
 (defun %cdl-foreign-available-p ()
   "True when libgenerix_gbc.so exports the additive Wave 3 CDL symbols."
   (and (fboundp '%ensure-sameboy-library)
@@ -965,10 +969,19 @@ Returns a plist:
          (mb nil))
     (unwind-protect
          (progn
-           (setf ma (make-gbc-machine :model model :backend backend)
-                 mb (make-gbc-machine :model model :backend backend))
-           (gbc-load-rom-octets ma rom-a)
-           (gbc-load-rom-octets mb rom-b)
+           (let ((det-seed #x5A17C0DE12345678))
+             (when (sameboy-available-p)
+               (ignore-errors (%gx-gbc-seed-random det-seed)))
+             (setf ma (make-gbc-machine :model model :backend backend))
+             (when (typep ma 'sameboy-machine)
+               (ignore-errors (%gx-gbc-seed-random det-seed)))
+             (gbc-load-rom-octets ma rom-a)
+             (when (sameboy-available-p)
+               (ignore-errors (%gx-gbc-seed-random det-seed)))
+             (setf mb (make-gbc-machine :model model :backend backend))
+             (when (typep mb 'sameboy-machine)
+               (ignore-errors (%gx-gbc-seed-random det-seed)))
+             (gbc-load-rom-octets mb rom-b))
            (let ((first-diff-frame nil)
                  (fb-hash-a 0)
                  (fb-hash-b 0)

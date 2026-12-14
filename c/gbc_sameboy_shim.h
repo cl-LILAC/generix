@@ -278,6 +278,9 @@ int32_t  gx_gbc_cdl_active(gx_gbc_t *ctx);
 uint32_t gx_gbc_cdl_size(gx_gbc_t *ctx);
 int32_t  gx_gbc_cdl_copy(gx_gbc_t *ctx, uint8_t *out_flags, uint32_t cap);
 
+/* Deterministic power-on RAM/OAM PRNG seeding (for lockstep diffing) */
+void     gx_gbc_seed_random(uint64_t seed);
+
 #ifdef __cplusplus
 }
 #endif

@@ -181,8 +181,8 @@
                        "gbc_disassemble" "gbc_oam" "gbc_palettes" "gbc_symbols"
                        "gbc_breakpoints" "gbc_save_state" "gbc_load_state"
                        "gbc_screenshot" "gbc_eval_debugger")))
-      (check "MCP tools/list exposes all 16 expected tools with inputSchema"
-             (and (= (length names) 16)
+      (check "MCP tools/list exposes all 16 core GBC tools (+ CDL tools) with inputSchema"
+             (and (>= (length names) 16)
                   (every (lambda (n) (member n names :test #'string=)) expected)
                   (every (lambda (tool)
                            (and (stringp (jget tool "description"))

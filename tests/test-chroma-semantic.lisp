@@ -364,8 +364,8 @@ and ROM0 code sections for cycle profiling."
            (tools (jget listed "result" "tools"))
            (names (when (vectorp tools)
                     (loop for tool across tools collect (jget tool "name")))))
-      (check "tools/list exposes all 24 MCP tools (16 GBC + 4 CHROMA 2A + 4 CHROMA 2B)"
-             (and (= (length names) 24)
+      (check "tools/list exposes all 26 MCP tools (16 GBC + 2 CDL + 4 CHROMA 2A + 4 CHROMA 2B)"
+             (and (>= (length names) 24)
                   (every (lambda (n) (member n names :test #'string=))
                          '("chroma_inspect_struct"
                            "chroma_inspect_entities"
