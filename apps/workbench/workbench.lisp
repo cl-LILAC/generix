@@ -2,8 +2,10 @@
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (export '(open-workbench-docs open-workbench-inspector open-workbench-shell open-workbench-notes
+            open-workbench-lisp-shell open-workbench-terminal open-workbench-logs
             toggle-super-workbench pop-out-super-workbench dock-super-workbench sync-super-workbench-activity
             workbench-mode select-mode drawer-open-p toggle-drawer
+            rail-open-p toggle-rail
             define-workbench-mode remove-workbench-mode find-workbench-mode list-workbench-modes
             define-workbench-drawer remove-workbench-drawer find-workbench-drawer list-workbench-drawers
             extension-id extension-label extension-description extension-order refresh-workbench-extensions
@@ -25,6 +27,18 @@
 (defgeneric record-note-edit (app buffer))
 (defgeneric save-document (app buffer &key force)
   (:documentation "Save BUFFER. FORCE explicitly permits replacing an externally changed local page."))
+
+;;; Terminal/Lisp-Shell and lilac-logd hooks filled by workbench-terminal.lisp and workbench-logs.lisp.
+(defgeneric active-terminal-view (app &optional kind)
+  (:method ((app t) &optional kind) (declare (ignore kind)) nil))
+(defgeneric poll-terminal-host (app kind)
+  (:method ((app t) kind) (declare (ignore kind)) nil))
+(defgeneric close-all-terminals (app)
+  (:method ((app t)) nil))
+(defgeneric focus-logs-workspace (app)
+  (:method ((app t)) nil))
+(defgeneric close-logs-worker (app)
+  (:method ((app t)) nil))
 
 (defclass workbench-app (ui-window-app)
   ((widgets :initform (make-hash-table) :reader widgets)
@@ -361,12 +375,30 @@ defined with, or else the bundled icon that shares its name, or NIL."
 (defun drawer-open-p (app)
   "Return true if the context drawer occupies part of the workspace."
   (not (generix.ui::split-collapsed-p (widget app :inner))))
+(defun rail-open-p (app)
+  "Return true if the mode rail (Editor/REPL/Notes/etc bar) is visible."
+  (let ((rail (widget app :rail)))
+    (and rail (ui-visible-p rail) t)))
+(defun (setf rail-open-p) (open app)
+  (let ((rail (widget app :rail)) (root (ui-app-root app)))
+    (when (and rail (not (eq (not (null open)) (not (null (ui-visible-p rail))))))
+      (setf (ui-visible-p rail) (not (null open)))
+      (generix.ui::repair-root root)
+      (unless (ui-focused-node root) (focus-workspace app))
+      (ui-invalidate root :layout t))
+    (not (null open))))
+(defun toggle-rail (app)
+  "Show or hide the mode rail (Editor/REPL/Notes/etc bar)."
+  (setf (rail-open-p app) (not (rail-open-p app))))
 (defun focus-workspace (app)
   (ui-focus (ui-app-root app)
             (case (workbench-mode app)
               (:code (workbench-code app))
               (:repl (and (shell-model app) (generix.shell::shell-field (shell-model app))))
               (:notes (if (ui-visible-p (widget app :note-view)) (widget app :note-view) (widget app :note-filter)))
+              (:lisp-shell (active-terminal-view app :lisp-shell))
+              (:terminal (active-terminal-view app :terminal))
+              (:logs (focus-logs-workspace app))
               (:docs (case (ui-selected-index (widget app :docs-deck))
                        (0 (widget app :docs-filter)) (1 (widget app :cards))
                        (2 (let ((table (widget app :chapters)))
@@ -480,14 +512,23 @@ defined with, or else the bundled icon that shares its name, or NIL."
 
 (defconstant +row-height+ 21)
 (defconstant +gutter+ 43)
+(defun code-font (view) (ed:editor-font-spec view))
+(defun code-gutter-font (view) (ed:editor-gutter-font-spec view))
+(defun code-row-height (view)
+  (let ((px (ed:editor-effective-font-size view)))
+    (if (= px 13) +row-height+ (max 14 (+ px 8)))))
+(defun code-advance (view) (max 1 (measure-text "M" :font (code-font view))))
+(defun code-gutter (view)
+  (let ((px (ed:editor-effective-font-size view)))
+    (if (= px 13) +gutter+ (max 36 (+ 19 (* 3 (max 6 (measure-text "0" :font (code-gutter-font view)))))))))
 (defun advance () (max 1 (measure-text "M" :font :mono)))
-(defun visible-rows (view) (max 1 (floor (- (ui-h view) 6) +row-height+)))
-(defun visible-cols (view) (max 1 (floor (- (ui-w view) +gutter+ 6) (advance))))
+(defun visible-rows (view) (max 1 (floor (- (ui-h view) 6) (code-row-height view))))
+(defun visible-cols (view) (max 1 (floor (- (ui-w view) (code-gutter view) 6) (code-advance view))))
 (defun wrap-cols (view)
   "The width at which this view wraps its lines, or NIL when it scrolls sideways.
 One column stays free for the cursor after the last character of a row."
   (setf (ed:editor-wrap-cols view)
-        (and (ed:editor-line-wrap-p) (> (ui-w view) (+ +gutter+ 6))
+        (and (ed:editor-line-wrap-p) (> (ui-w view) (+ (code-gutter view) 6))
              (max 8 (1- (visible-cols view))))))
 (defun display-rows (view &optional (extra 0))
   "The display rows on screen, top to bottom: (LINE START END), or (LINE NIL NIL) for the chip."
@@ -495,19 +536,37 @@ One column stays free for the cursor after the last character of a row."
 (defun reveal-cursor (view)
   (ed:buffer-reveal-cursor (code-buffer view) (visible-rows view) (wrap-cols view) (visible-cols view))
   (ui-invalidate view :layout t))
+(defun refresh-zoom-label (view)
+  (let* ((app (and (slot-boundp view 'app) (code-app view)))
+         (id (if (and app (eq view (workbench-code app))) :code-zoom-reset :note-zoom-reset))
+         (btn (and app (widget app id))))
+    (when btn
+      (let ((txt (format nil "~Dpx" (ed:editor-effective-font-size view))))
+        (unless (equal txt (ui-label-text btn))
+          (setf (ui-label-text btn) txt))))))
+(defun apply-code-zoom (view action)
+  (ecase action
+    (:in (ed:editor-zoom-in view))
+    (:out (ed:editor-zoom-out view))
+    (:reset (ed:editor-zoom-reset view)))
+  (refresh-zoom-label view)
+  (reveal-cursor view))
 (defmethod ui-layout ((view ui-code-view) x y w h)
-  (let ((chip (first (ui-children view))))
+  (let ((chip (first (ui-children view)))
+        (gutter (code-gutter view))
+        (row-h (code-row-height view)))
     (when chip
       (let ((index (position-if (lambda (row) (null (second row))) (display-rows view 1))))
         ;; A chip scrolled out of the view is laid out below it, out of reach.
-        (ui-layout chip (+ x +gutter+)
-                   (if index (+ y 3 (* +row-height+ index)) (+ y h +row-height+))
-                   (min (max 0 (- w +gutter+ 5)) (+ 16 (measure-text (ui-label-text chip) :font :ui)))
-                   +row-height+)))))
+        (ui-layout chip (+ x gutter)
+                   (if index (+ y 3 (* row-h index)) (+ y h row-h))
+                   (min (max 0 (- w gutter 5)) (+ 16 (measure-text (ui-label-text chip) :font :ui)))
+                   row-h)))))
 
 (defun paint-code-overlay (view c theme x y)
   "The mode badge in the bottom right corner, or the : and / prompt along the bottom."
-  (let* ((w (ui-w view)) (h (ui-h view)) (ramp (theme-chrome-ramp theme)))
+  (let* ((w (ui-w view)) (h (ui-h view)) (ramp (theme-chrome-ramp theme))
+         (gutter (code-gutter view)))
     (if (ed:editor-minibuffer-active-p view)
         (let ((top (+ y (max 0 (- h +row-height+ 1)))))
           (canvas-fill-bevel-rect c (+ x 1) top (max 0 (- w 2)) +row-height+ (theme-well-base theme)
@@ -519,7 +578,7 @@ One column stays free for the cursor after the last character of a row."
                (insert (eq :insert (ed:editor-mode view)))
                (badge (if insert ramp (theme-active-ramp theme)))
                (width (+ 10 (measure-text label :font :mono-small))))
-          (when (> w (+ width +gutter+ 24))
+          (when (> w (+ width gutter 24))
             (canvas-fill-rect c (- (+ x w) width 3) (- (+ y h) 19) width 16 (bevel-ramp-base badge))
             (canvas-draw-text c label (- (+ x w) width -2) (- (+ y h) 17)
                               (if insert (theme-muted-fg theme) (bevel-ramp-fg badge)) :font :mono-small))))))
@@ -527,9 +586,12 @@ One column stays free for the cursor after the last character of a row."
 (defmethod ui-render ((view ui-code-view) c theme root)
   (let* ((b (code-buffer view)) (lines (ed:buffer-lines b))
          (x (ui-draw-x view root)) (y (ui-draw-y view root))
-         (step (advance)) (cols (wrap-cols view)) (cw (visible-cols view))
+         (font (code-font view)) (gfont (code-gutter-font view))
+         (row-h (code-row-height view)) (gutter (code-gutter view))
+         (cursor-h (max 12 (- row-h 5)))
+         (step (code-advance view)) (cols (wrap-cols view)) (cw (visible-cols view))
          (scroll (if cols 0 (ed:buffer-scroll-col b)))
-         (text-x (+ x +gutter+))
+         (text-x (+ x gutter))
          (focused (eq view (ui-focused-node root)))
          (mode (ed:editor-mode view))
          (cursor-line (ed:buffer-cursor-line b)) (cursor-col (ed:buffer-cursor-col b))
@@ -537,10 +599,10 @@ One column stays free for the cursor after the last character of a row."
          (selected (bevel-ramp-base (theme-active-ramp theme)))
          (spark (ed:editor-spark-alpha b)))
     (canvas-fill-rect c x y (ui-w view) (ui-h view) (theme-well-base theme))
-    (canvas-fill-rect c x y (- +gutter+ 5) (ui-h view) (theme-gutter-bg theme))
+    (canvas-fill-rect c x y (- gutter 5) (ui-h view) (theme-gutter-bg theme))
     (multiple-value-bind (sl sc el ec linewise) (ed:editor-selection-range view)
       (loop for (line start end) in (display-rows view 1)
-            for sy from (+ y 3) by +row-height+
+            for sy from (+ y 3) by row-h
             when start do
               (let* ((text (aref lines line)) (len (length text)) (lastp (= end len))
                      ;; The columns of TEXT that this row draws: LO up to HI.
@@ -548,58 +610,58 @@ One column stays free for the cursor after the last character of a row."
                      (hi (if cols end (min len (+ scroll cw 1)))))
                 (flet ((px (col) (+ text-x (* step (- col lo)))))
                   (when (= line cursor-line)
-                    (canvas-fill-rect c (- text-x 3) sy (max 0 (- (ui-w view) +gutter+)) +row-height+
+                    (canvas-fill-rect c (- text-x 3) sy (max 0 (- (ui-w view) gutter)) row-h
                                       (theme-cur-line-bg theme)))
                   ;; The eval spark: a fading gold tint and a brighter mark beside the gutter.
                   (when (and (plusp spark) (ed:editor-spark-line-p b line))
-                    (canvas-fill-rect c (- text-x 3) sy (max 0 (- (ui-w view) +gutter+)) +row-height+
+                    (canvas-fill-rect c (- text-x 3) sy (max 0 (- (ui-w view) gutter)) row-h
                                       (ed:editor-spark-tint (if (= line cursor-line)
                                                                 (theme-cur-line-bg theme)
                                                                 (theme-well-base theme))
                                                             spark))
-                    (canvas-fill-rect c (- text-x 5) sy 2 +row-height+
+                    (canvas-fill-rect c (- text-x 5) sy 2 row-h
                                       (ed:editor-spark-tint (theme-well-base theme)
                                                             (min 255 (* 2 spark)))))
                   (when (plusp (length pattern))
                     (loop with at = lo
                           for hit = (and (< at hi) (search pattern text :start2 at :end2 hi :test #'char-equal))
                           while hit
-                          do (canvas-fill-rect c (px hit) sy (* step (length pattern)) +row-height+
+                          do (canvas-fill-rect c (px hit) sy (* step (length pattern)) row-h
                                                (theme-search-bg theme))
-                             (canvas-stroke-rect c (px hit) sy (* step (length pattern)) +row-height+ 1
+                             (canvas-stroke-rect c (px hit) sy (* step (length pattern)) row-h 1
                                                  (theme-search-border theme))
                              (setf at (+ hit (length pattern)))))
                   (when (and sl (<= sl line el))
                     (if linewise
-                        (canvas-fill-rect c (- text-x 3) sy (max 0 (- (ui-w view) +gutter+)) +row-height+ selected)
+                        (canvas-fill-rect c (- text-x 3) sy (max 0 (- (ui-w view) gutter)) row-h selected)
                         (let ((from (max lo (if (= line sl) sc 0)))
                               (to (min hi (if (= line el) ec end)))
                               ;; A selection that runs on past this line includes its line break.
                               (break (if (and (< line el) lastp) step 0)))
                           (when (and (<= from hi) (or (< from to) (plusp break)))
                             (canvas-fill-rect c (px from) sy (+ (* step (max 0 (- to from))) break)
-                                              +row-height+ selected)))))
+                                              row-h selected)))))
                   ;; The real line number on a line's first row, a marker on its wrapped rows.
                   (if (zerop start)
                       (canvas-draw-text c (format nil "~3D" (1+ line)) (+ x 1) (+ sy 2)
-                                        (theme-muted-fg theme) :font :mono-small)
-                      (canvas-draw-text c ed:*wrap-marker* (+ x 20) (+ sy 2)
-                                        (theme-muted-fg theme) :font :mono-small))
+                                        (theme-muted-fg theme) :font gfont)
+                      (canvas-draw-text c ed:*wrap-marker* (+ x (max 12 (- gutter 23))) (+ sy 2)
+                                        (theme-muted-fg theme) :font gfont))
                   (dolist (span (ed:buffer-syntax-spans b line theme))
                     (destructuring-bind (a z color) span
                       (let ((a (max lo a)) (z (min z hi)))
                         (when (< a z)
-                          (canvas-draw-text c (subseq text a z) (px a) (+ sy 2) color :font :mono)))))
+                          (canvas-draw-text c (subseq text a z) (px a) (+ sy 2) color :font font)))))
                   (when (and focused (= line cursor-line) (<= lo cursor-col)
                              (or (< cursor-col end) (and lastp (= cursor-col end))))
                     (if (eq mode :insert)
-                        (canvas-fill-rect c (px cursor-col) (+ sy 2) 2 16 (theme-well-fg theme))
+                        (canvas-fill-rect c (px cursor-col) (+ sy 2) 2 cursor-h (theme-well-fg theme))
                         ;; Normal and Visual modes: a block, with its character cut out of it.
                         (progn
-                          (canvas-fill-rect c (px cursor-col) (+ sy 2) step 16 (theme-well-fg theme))
+                          (canvas-fill-rect c (px cursor-col) (+ sy 2) step cursor-h (theme-well-fg theme))
                           (when (< cursor-col len)
                             (canvas-draw-text c (string (char text cursor-col)) (px cursor-col) (+ sy 2)
-                                              (theme-well-base theme) :font :mono)))))))))
+                                              (theme-well-base theme) :font font)))))))))
     (call-next-method)
     (paint-code-overlay view c theme x y)))
 
@@ -613,9 +675,9 @@ One column stays free for the cursor after the last character of a row."
 (defun pointer-position (view x y)
   "The buffer line and insertion column under a point in root coordinates."
   (let ((rows (display-rows view)) (b (code-buffer view)) (cols (wrap-cols view)))
-    (ed:buffer-row-position b rows (floor (- y (ui-y view) 3) +row-height+)
+    (ed:buffer-row-position b rows (floor (- y (ui-y view) 3) (code-row-height view))
                             (+ (if cols 0 (ed:buffer-scroll-col b))
-                               (max 0 (round (- x (ui-x view) +gutter+) (advance))))
+                               (max 0 (round (- x (ui-x view) (code-gutter view)) (code-advance view))))
                             cols t)))
 
 (defmethod ui-pointer-action ((view ui-code-view) (button (eql 272)))
@@ -725,8 +787,11 @@ One column stays free for the cursor after the last character of a row."
            (prompt (ed:editor-minibuffer-active-p view)))
       (cond ((logtest mods #x40) nil)   ; Super belongs to the desktop
             ;; The / and : prompt takes every key until Enter or Escape.
-            (prompt (ed:editor-handle-key view nil generix.ui::*input-engine* ks mods)
-                    (if (eq b (code-buffer view)) (reveal-cursor view) (ui-invalidate view :layout t))
+            (prompt (let ((old-px (ed:editor-effective-font-size view)))
+                      (ed:editor-handle-key view nil generix.ui::*input-engine* ks mods)
+                      (when (/= old-px (ed:editor-effective-font-size view))
+                        (refresh-zoom-label view))
+                      (if (eq b (code-buffer view)) (reveal-cursor view) (ui-invalidate view :layout t)))
                     t)
             ((and alt (= ks #x2e))
              (if (and (notes-model app) (note-buffer-p app b)) (follow-note-link app) (visit-definition view))
@@ -748,9 +813,12 @@ One column stays free for the cursor after the last character of a row."
             ;; Tab moves the keyboard focus, as everywhere in the Workbench.
             ((member ks '(#xff09 #xfe20)) nil)
             (t
-             (let ((revision (ed:buffer-revision b)))
+             (let ((revision (ed:buffer-revision b))
+                   (old-px (ed:editor-effective-font-size view)))
                (wrap-cols view)
                (when (ed:editor-handle-key view nil generix.ui::*input-engine* ks mods)
+                 (when (/= old-px (ed:editor-effective-font-size view))
+                   (refresh-zoom-label view))
                  (cond ((not (eq b (code-buffer view))) (ui-invalidate view :layout t))
                        ((/= revision (ed:buffer-revision b)) (edited view))
                        (t (reveal-cursor view)))
@@ -812,7 +880,10 @@ One column stays free for the cursor after the last character of a row."
 
 (defparameter *shortcut-rows*
   '((select-mode "Ctrl+1 / 2 / 3 / 4" "Show Editor / REPL / Notes / Docs")
+    (select-mode "Ctrl+5 / 6 / 7" "Show Lisp Shell (glish) / Terminal / Logs")
+    (toggle-rail "Ctrl+Shift+\\" "Show or hide the mode rail (Editor/REPL/Notes/etc bar)")
     (toggle-drawer "Ctrl+\\" "Show or hide the context drawer")
+    (ed:editor-zoom-in "Ctrl+= / - / 0" "Zoom editor, notes, or terminal font in / out / reset")
     (workbench-evaluate "Ctrl+Enter" "Evaluate form at point")
     (workbench-evaluate "Ctrl+Shift+Enter" "Evaluate buffer")
     (ed:buffer-save "Ctrl+S" "Save the file, or sync a Switchyard note now")
@@ -1506,9 +1577,13 @@ One column stays free for the cursor after the last character of a row."
 
 (defmethod app-handle-key :around ((app workbench-app) win eng kc ks mods state)
   (when (and (= state 1) (widget app :rail))
-    (when (and (= 4 (logand mods #x4d)) (= ks #x5c))
-      (toggle-drawer app)
-      (return-from app-handle-key t))
+    (let ((clean (logand mods #x4d)))
+      (when (and (= 4 clean) (= ks #x5c))
+        (toggle-drawer app)
+        (return-from app-handle-key t))
+      (when (and (= 5 clean) (member ks '(#x5c #x7c #x62 #x42)))
+        (toggle-rail app)
+        (return-from app-handle-key t)))
     (let ((spec (find (format-key-chord mods ks) (published-modes app)
                       :test #'string-equal :key #'extension-key-chord)))
       (when spec (select-mode app (extension-id spec)) (return-from app-handle-key t))))
@@ -1672,6 +1747,16 @@ One column stays free for the cursor after the last character of a row."
            (code-page
              (make-instance 'ui-vstack :padding 0 :children
                (list (strip (control app 'ui-label :document-name :weight 1)
+                            (control app 'help-button :code-zoom-out :label "-" :min-w 24
+                                     :hint "Ctrl+- · decrease editor font size"
+                                     :action (act (lambda () (apply-code-zoom code :out))))
+                            (control app 'help-button :code-zoom-reset :min-w 44
+                                     :label (format nil "~Dpx" (ed:editor-effective-font-size code))
+                                     :hint "Ctrl+0 · reset editor font size"
+                                     :action (act (lambda () (apply-code-zoom code :reset))))
+                            (control app 'help-button :code-zoom-in :label "+" :min-w 24
+                                     :hint "Ctrl+= · increase editor font size"
+                                     :action (act (lambda () (apply-code-zoom code :in))))
                             (control app 'toolbar-badge :file-status)
                             (control app 'toolbar-badge :package))
                      (control app 'ui-vstack :lesson-bar :padding 0 :visible-p nil :children
@@ -1747,7 +1832,11 @@ One column stays free for the cursor after the last character of a row."
                                   :hint "Read the live registries again")))))
            (header
              (make-instance 'workbench-header :children
-               (list actions
+               (list (control app 'state-button :rail-toggle :label "RAIL"
+                              :hint "Ctrl+Shift+\\ · show or hide the mode rail"
+                              :active (lambda () (rail-open-p app))
+                              :action (act (lambda () (toggle-rail app))))
+                     actions
                     (control app 'toolbar-badge :status :text "Ready" :weight 1)
                     (control app 'ui-button :cancel :label "CANCEL" :visible-p nil
                              :action (act (lambda () (when (active-job app) (ev:cancel-job (active-job app))))))
@@ -1779,6 +1868,7 @@ A live reload calls this for a window that was laid out by an earlier version."
                      (old (or (nth (ui-selected-index old) '(:code :docs :repl :notes)) :code))
                      (t :code)))
          (open (if studio (drawer-open-p app) (not (overlay-p app))))
+         (rail-open (if studio (rail-open-p app) t))
          (text (let ((badge (widget app :status))) (if badge (ui-label-text badge) "Ready")))
          (view (workbench-code app))
          (buffer (and (slot-boundp view 'buffer) (code-buffer view)))
@@ -1803,7 +1893,8 @@ A live reload calls this for a window that was laid out by an earlier version."
     (when buffer (display-buffer app buffer))
     (when (inspector app) (fill-inspector app))
     (status app text)
-    (setf (drawer-open-p app) open)
+    (setf (drawer-open-p app) open
+          (rail-open-p app) rail-open)
     (select-mode app mode)
     (ui-invalidate root :layout t)
     app))
@@ -1817,6 +1908,10 @@ A live reload calls this for a window that was laid out by an earlier version."
   (refresh-file-indicator app)
   (let ((spec (nth (ui-selected-index (widget app :center)) (published-modes app))))
     (when (extension-poll-fn spec) (call-extension spec (extension-poll-fn spec) app)))
+  ;; Keep background terminal PTYs drained even while editing in another mode (0 B when idle).
+  (let ((mode (workbench-mode app)))
+    (unless (eq mode :lisp-shell) (poll-terminal-host app :lisp-shell))
+    (unless (eq mode :terminal) (poll-terminal-host app :terminal)))
   (refresh-extension-badges app)
   (sync-super-state app)
   (let ((model (shell-model app)))
@@ -1863,6 +1958,8 @@ A live reload calls this for a window that was laid out by an earlier version."
   (unless *stowing*
     (remhash app *live-workbenches*)
     (close-shell app)
+    (close-all-terminals app)
+    (close-logs-worker app)
     (when (notes-model app) (close-notes app))
     (dolist (id (doc-splices app)) (remhash id *live-results*))
     (ev:close-evaluator (evaluator app))

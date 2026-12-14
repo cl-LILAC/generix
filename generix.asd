@@ -32,6 +32,7 @@
      (:file "apps")
      (:file "editor")
      (:file "shell")
+     (:file "terminal")
      (:file "palette")
      (:file "settings")))
    (:module "side2-client"
@@ -54,7 +55,9 @@
      (:file "workbench-tour")
      (:file "workbench-handbook")
      (:file "workbench")
-     (:file "workbench-notes")))
+     (:file "workbench-notes")
+     (:file "workbench-terminal")
+     (:file "workbench-logs")))
    (:module "side2-ui"
     :pathname "apps/side2"
     :serial t

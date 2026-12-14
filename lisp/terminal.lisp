@@ -1,0 +1,730 @@
+(in-package #:generix.terminal)
+
+;;; ---------------------------------------------------------------------------
+;;; Native VT100/xterm-256color/truecolor + Kitty Keyboard PTY Terminal Widget
+;;; Backed by C11 build/libgenerix_term.so for 0 B GC idle polling & painting.
+;;; ---------------------------------------------------------------------------
+
+(sb-alien:define-alien-type gx-term-paint-cfg
+  (sb-alien:struct gx-term-paint-cfg-s
+    (font       (sb-alien:unsigned 64))
+    (font-bold  (sb-alien:unsigned 64))
+    (draw-fn    (sb-alien:unsigned 64))
+    (x          (sb-alien:signed 32))
+    (y          (sb-alien:signed 32))
+    (w          (sb-alien:signed 32))
+    (h          (sb-alien:signed 32))
+    (clip-x0    (sb-alien:signed 32))
+    (clip-y0    (sb-alien:signed 32))
+    (clip-x1    (sb-alien:signed 32))
+    (clip-y1    (sb-alien:signed 32))
+    (cell-w     (sb-alien:signed 32))
+    (cell-h     (sb-alien:signed 32))
+    (sel-active (sb-alien:signed 32))
+    (sel-r0     (sb-alien:signed 32))
+    (sel-c0     (sb-alien:signed 32))
+    (sel-r1     (sb-alien:signed 32))
+    (sel-c1     (sb-alien:signed 32))
+    (flags      (sb-alien:unsigned 32))
+    (fg         (sb-alien:unsigned 32))
+    (bg         (sb-alien:unsigned 32))
+    (cursor-bg  (sb-alien:unsigned 32))
+    (sel-bg     (sb-alien:unsigned 32))
+    (ansi       (sb-alien:array (sb-alien:unsigned 32) 16))))
+
+(sb-alien:define-alien-routine ("generix_term_create" %term-create)
+    sb-sys:system-area-pointer
+  (cols sb-alien:int) (rows sb-alien:int))
+
+(sb-alien:define-alien-routine ("generix_term_destroy" %term-destroy)
+    sb-alien:void
+  (term sb-sys:system-area-pointer))
+
+(sb-alien:define-alien-routine ("generix_term_spawn" %term-spawn)
+    sb-alien:int
+  (term sb-sys:system-area-pointer)
+  (argv sb-sys:system-area-pointer)
+  (cwd sb-alien:c-string)
+  (extra-env sb-sys:system-area-pointer))
+
+(sb-alien:define-alien-routine ("generix_term_feed" %term-feed)
+    sb-alien:void
+  (term sb-sys:system-area-pointer)
+  (data sb-sys:system-area-pointer)
+  (len sb-alien:int))
+
+(sb-alien:define-alien-routine ("generix_term_poll" %term-poll)
+    sb-alien:int
+  (term sb-sys:system-area-pointer))
+
+(sb-alien:define-alien-routine ("generix_term_write" %term-write)
+    sb-alien:int
+  (term sb-sys:system-area-pointer)
+  (data sb-sys:system-area-pointer)
+  (len sb-alien:int))
+
+(sb-alien:define-alien-routine ("generix_term_resize" %term-resize)
+    sb-alien:void
+  (term sb-sys:system-area-pointer)
+  (cols sb-alien:int) (rows sb-alien:int))
+
+(sb-alien:define-alien-routine ("generix_term_scroll" %term-scroll)
+    sb-alien:int
+  (term sb-sys:system-area-pointer) (delta sb-alien:int))
+
+(sb-alien:define-alien-routine ("generix_term_scroll_to_bottom" %term-scroll-bottom)
+    sb-alien:void
+  (term sb-sys:system-area-pointer))
+
+(sb-alien:define-alien-routine ("generix_term_clear" %term-clear)
+    sb-alien:void
+  (term sb-sys:system-area-pointer) (clear-sb sb-alien:int))
+
+(sb-alien:define-alien-routine ("generix_term_signal" %term-signal)
+    sb-alien:void
+  (term sb-sys:system-area-pointer) (sig sb-alien:int))
+
+(sb-alien:define-alien-routine ("generix_term_close_pty" %term-close-pty)
+    sb-alien:void
+  (term sb-sys:system-area-pointer))
+
+(sb-alien:define-alien-routine ("generix_term_cols" %term-cols) sb-alien:int
+  (term sb-sys:system-area-pointer))
+(sb-alien:define-alien-routine ("generix_term_rows" %term-rows) sb-alien:int
+  (term sb-sys:system-area-pointer))
+(sb-alien:define-alien-routine ("generix_term_cursor_col" %term-cursor-col) sb-alien:int
+  (term sb-sys:system-area-pointer))
+(sb-alien:define-alien-routine ("generix_term_cursor_row" %term-cursor-row) sb-alien:int
+  (term sb-sys:system-area-pointer))
+(sb-alien:define-alien-routine ("generix_term_scroll_offset" %term-scroll-offset) sb-alien:int
+  (term sb-sys:system-area-pointer))
+(sb-alien:define-alien-routine ("generix_term_scrollback_count" %term-sb-count) sb-alien:int
+  (term sb-sys:system-area-pointer))
+(sb-alien:define-alien-routine ("generix_term_child_pid" %term-child-pid) sb-alien:int
+  (term sb-sys:system-area-pointer))
+(sb-alien:define-alien-routine ("generix_term_child_alive" %term-child-alive) sb-alien:int
+  (term sb-sys:system-area-pointer))
+(sb-alien:define-alien-routine ("generix_term_exit_code" %term-exit-code) sb-alien:int
+  (term sb-sys:system-area-pointer))
+(sb-alien:define-alien-routine ("generix_term_modes" %term-modes) (sb-alien:unsigned 32)
+  (term sb-sys:system-area-pointer))
+(sb-alien:define-alien-routine ("generix_term_kitty_flags" %term-kitty-flags) (sb-alien:unsigned 32)
+  (term sb-sys:system-area-pointer))
+(sb-alien:define-alien-routine ("generix_term_osc133_exit_code" %term-osc133-exit) sb-alien:int
+  (term sb-sys:system-area-pointer))
+(sb-alien:define-alien-routine ("generix_term_title" %term-title) sb-alien:c-string
+  (term sb-sys:system-area-pointer))
+(sb-alien:define-alien-routine ("generix_term_cwd" %term-cwd) sb-alien:c-string
+  (term sb-sys:system-area-pointer))
+(sb-alien:define-alien-routine ("generix_term_osc7502" %term-osc7502) sb-alien:c-string
+  (term sb-sys:system-area-pointer))
+
+(sb-alien:define-alien-routine ("generix_term_extract_text" %term-extract-text) sb-alien:int
+  (term sb-sys:system-area-pointer)
+  (r0 sb-alien:int) (c0 sb-alien:int) (r1 sb-alien:int) (c1 sb-alien:int)
+  (out-buf sb-sys:system-area-pointer) (out-cap sb-alien:int))
+
+(sb-alien:define-alien-routine ("generix_term_paint" %term-paint) sb-alien:void
+  (term sb-sys:system-area-pointer)
+  (bgra sb-sys:system-area-pointer)
+  (canvas-w sb-alien:int) (canvas-h sb-alien:int)
+  (cfg (* gx-term-paint-cfg)))
+
+(defconstant +term-poll-dirty+  1)
+(defconstant +term-poll-meta+   2)
+(defconstant +term-poll-exited+ 4)
+
+(defconstant +term-mode-decckm+         1)
+(defconstant +term-mode-cursor-visible+ 2)
+(defconstant +term-mode-alt-screen+     4)
+(defconstant +term-mode-bracket-paste+  8)
+
+(defvar *term-lib-loaded* nil)
+(defvar *glish-executable-override* nil
+  "When non-NIL, overrides automatic discovery of the glish binary.")
+
+(defun %candidate-term-lib-paths (path)
+  (let* ((asd-dir (ignore-errors (asdf:system-source-directory :generix)))
+         (rel (when asd-dir (merge-pathnames "build/libgenerix_term.so" asd-dir))))
+    (remove nil (list path rel))))
+
+(defun load-terminal-library (&optional (path "build/libgenerix_term.so"))
+  "Load build/libgenerix_term.so if present. Returns T when available."
+  (when *term-lib-loaded*
+    (return-from load-terminal-library t))
+  (dolist (cand (%candidate-term-lib-paths path))
+    (let ((found (ignore-errors (probe-file cand))))
+      (when found
+        (handler-case
+            (progn
+              (sb-alien:load-shared-object (namestring (truename found)) :dont-save t)
+              (setf *term-lib-loaded* t)
+              (return-from load-terminal-library t))
+          (error () nil)))))
+  nil)
+
+(defun terminal-library-available-p ()
+  (or *term-lib-loaded* (load-terminal-library)))
+
+;;; ---------------------------------------------------------------------------
+;;; Shell discovery: glish (Lisp Shell default) & system $SHELL
+;;; ---------------------------------------------------------------------------
+
+(defun %executable-file-p (path)
+  (when (and path (plusp (length (namestring path))))
+    (let ((found (ignore-errors (probe-file path))))
+      (when found
+        (handler-case
+            (let ((st (sb-posix:stat (namestring found))))
+              (and (not (sb-posix:s-isdir (sb-posix:stat-mode st)))
+                   (not (zerop (logand #o111 (sb-posix:stat-mode st))))
+                   (namestring (truename found))))
+          (error () nil))))))
+
+(defun %find-in-path (name)
+  (let ((path-env (sb-ext:posix-getenv "PATH")))
+    (when (and path-env (plusp (length path-env)))
+      (loop with start = 0
+            with len = (length path-env)
+            while (<= start len)
+            for colon = (position #\: path-env :start start)
+            for dir = (subseq path-env start (or colon len))
+            for cand = (when (plusp (length dir))
+                         (format nil "~A/~A" (string-right-trim "/" dir) name))
+            for hit = (and cand (%executable-file-p cand))
+            when hit return hit
+            do (if colon (setf start (1+ colon)) (return nil))))))
+
+(defun find-glish-executable ()
+  "Locate the glish (Generix Lisp Shell) executable, or return NIL if absent."
+  (let* ((env-bin (sb-ext:posix-getenv "GENERIX_GLISH_BIN"))
+         (asd-dir (ignore-errors (asdf:system-source-directory :generix)))
+         (sibling (when asd-dir
+                    (merge-pathnames "../glish/build/glish" asd-dir)))
+         (home (or (sb-ext:posix-getenv "HOME") (namestring (user-homedir-pathname))))
+         (home-repo (format nil "~A/Repos/lilac/glish/build/glish" (string-right-trim "/" home))))
+    (or (and *glish-executable-override* (%executable-file-p *glish-executable-override*))
+        (and env-bin (plusp (length env-bin)) (%executable-file-p env-bin))
+        (%find-in-path "glish")
+        (and sibling (%executable-file-p sibling))
+        (%executable-file-p home-repo)
+        (%executable-file-p "/usr/local/bin/glish")
+        (%executable-file-p "/usr/bin/glish"))))
+
+(defun default-system-shell ()
+  "Return the user's preferred POSIX shell executable ($SHELL, /bin/bash, or /bin/sh)."
+  (let ((env-sh (sb-ext:posix-getenv "SHELL")))
+    (or (and env-sh (plusp (length env-sh)) (%executable-file-p env-sh))
+        (%executable-file-p "/bin/bash")
+        (%executable-file-p "/bin/sh")
+        "/bin/sh")))
+
+;;; ---------------------------------------------------------------------------
+;;; Retained UI Terminal Widget (UI-TERMINAL-VIEW)
+;;; ---------------------------------------------------------------------------
+
+(defparameter *ansi-16-dark*
+  #(#x1A1B26 #xF7768E #x9ECE6A #xE0AF68 #x7AA2F7 #xBB9AF7 #x7DCFFF #xC0CAF5
+    #x565F89 #xFF899D #xB9F27C #xFFCC66 #x8DB8FF #xD4B8FF #xA4E8FF #xFFFFFF))
+
+(defparameter *ansi-16-light*
+  #(#x2B2823 #xB4362C #x2E6F40 #x946200 #x2557A7 #x7E3BA3 #x1A6B78 #x5C574F
+    #x6F695F #xD14338 #x3B8A50 #xB87900 #x356EC9 #x9A4BC4 #x23899A #x1A1815))
+
+(defun %theme-light-p (theme)
+  (let* ((bg (theme-well-base theme))
+         (r (ldb (byte 8 24) bg))
+         (g (ldb (byte 8 16) bg))
+         (b (ldb (byte 8 8) bg)))
+    (> (+ (* 299 r) (* 587 g) (* 114 b)) 145000)))
+
+(defun %rgba->rgb (rgba)
+  (logand (ash rgba -8) #xFFFFFF))
+
+(defclass ui-terminal-view (ui-node)
+  ((handle       :initform nil :accessor terminal-handle)
+   (paint-cfg    :initform nil :accessor %term-paint-cfg)
+   (font-size    :initarg :font-size :initform 13 :accessor terminal-font-size)
+   (font-spec    :initform :mono :accessor %term-font-spec)
+   (bold-spec    :initform :mono-bold :accessor %term-bold-spec)
+   (cell-w       :initform 8 :accessor %term-cell-w)
+   (cell-h       :initform 17 :accessor %term-cell-h)
+   (sel-active   :initform nil :accessor %term-sel-active)
+   (sel-dragging :initform nil :accessor %term-sel-dragging)
+   (sel-r0       :initform 0 :accessor %term-sel-r0)
+   (sel-c0       :initform 0 :accessor %term-sel-c0)
+   (sel-r1       :initform 0 :accessor %term-sel-r1)
+   (sel-c1       :initform 0 :accessor %term-sel-c1)
+   (on-meta      :initarg :on-meta :initform nil :accessor terminal-on-meta)
+   (on-exit      :initarg :on-exit :initform nil :accessor terminal-on-exit)
+   (on-zoom      :initarg :on-zoom :initform nil :accessor terminal-on-zoom)
+   (label-prefix :initarg :label-prefix :initform "Terminal" :accessor %term-label-prefix))
+  (:default-initargs :focusable-p t :weight 1 :min-w 120 :min-h 64)
+  (:documentation "Native VT100/xterm/Kitty-keyboard PTY terminal emulator widget."))
+
+(defun %sync-term-metrics (view)
+  (let* ((px (max 9 (min 28 (round (terminal-font-size view)))))
+         (spec (if (= px 13) :mono (cons :mono px)))
+         (bspec (if (= px 13) :mono-bold (cons :mono-bold px))))
+    (setf (terminal-font-size view) px
+          (%term-font-spec view) spec
+          (%term-bold-spec view) bspec)
+    (multiple-value-bind (cw ch) (font-metrics :font spec)
+      (setf (%term-cell-w view) (max 5 cw)
+            (%term-cell-h view) (max (+ px 3) ch)))))
+
+(defmethod initialize-instance :after ((view ui-terminal-view) &key (cols 80) (rows 24))
+  (%sync-term-metrics view)
+  (when (terminal-library-available-p)
+    (let ((h (%term-create cols rows)))
+      (unless (sb-sys:sap= h (sb-sys:int-sap 0))
+        (setf (terminal-handle view) h
+              (%term-paint-cfg view) (sb-alien:make-alien gx-term-paint-cfg))))))
+
+(defun terminal-destroy (view)
+  "Release C emulator resources and terminate any running child PTY."
+  (let ((h (terminal-handle view)))
+    (when h
+      (setf (terminal-handle view) nil)
+      (%term-destroy h)))
+  (let ((cfg (%term-paint-cfg view)))
+    (when cfg
+      (setf (%term-paint-cfg view) nil)
+      (sb-alien:free-alien cfg)))
+  t)
+
+(defun %make-c-string-array (strings)
+  "Allocate a NULL-terminated array of C strings. Caller frees with %free-c-string-array."
+  (let* ((n (length strings))
+         (arr (sb-alien:make-alien (* sb-alien:char) (1+ n)))
+         (bufs nil))
+    (loop for s in strings for i from 0 do
+      (let* ((octets (sb-ext:string-to-octets s :external-format :utf-8 :null-terminate t))
+             (buf (sb-alien:make-alien sb-alien:char (length octets))))
+        (dotimes (k (length octets))
+          (setf (sb-alien:deref buf k)
+                (let ((v (aref octets k))) (if (>= v 128) (- v 256) v))))
+        (push buf bufs)
+        (setf (sb-alien:deref arr i) buf)))
+    (setf (sb-alien:deref arr n) (sb-alien:sap-alien (sb-sys:int-sap 0) (* sb-alien:char)))
+    (values arr bufs)))
+
+(defun %free-c-string-array (arr bufs)
+  (dolist (b bufs) (sb-alien:free-alien b))
+  (when arr (sb-alien:free-alien arr)))
+
+(defun terminal-spawn (view argv &key cwd extra-env)
+  "Spawn ARGV (list of strings, first is executable) inside VIEW's PTY.
+Returns child PID (> 0) or NIL on failure."
+  (let ((h (terminal-handle view)))
+    (unless (and h (consp argv) (stringp (first argv)))
+      (return-from terminal-spawn nil))
+    (multiple-value-bind (c-argv argv-bufs) (%make-c-string-array argv)
+      (multiple-value-bind (c-env env-bufs)
+          (if extra-env (%make-c-string-array extra-env) (values nil nil))
+        (unwind-protect
+             (let ((pid (%term-spawn h
+                                     (sb-alien:alien-sap c-argv)
+                                     (or cwd "")
+                                     (if c-env (sb-alien:alien-sap c-env) (sb-sys:int-sap 0)))))
+               (when (> pid 0)
+                 (ui-invalidate view)
+                 pid))
+          (%free-c-string-array c-env env-bufs)
+          (%free-c-string-array c-argv argv-bufs))))))
+
+(defun terminal-feed (view text-or-octets)
+  "Feed raw VT/UTF-8 string or octet vector directly into VIEW's emulator."
+  (let ((h (terminal-handle view)))
+    (when h
+      (let ((octets (if (stringp text-or-octets)
+                        (sb-ext:string-to-octets text-or-octets :external-format :utf-8)
+                        text-or-octets)))
+        (when (plusp (length octets))
+          (sb-sys:with-pinned-objects (octets)
+            (%term-feed h (sb-sys:vector-sap octets) (length octets)))
+          (ui-invalidate view))))))
+
+(defun terminal-write-string (view text)
+  "Write UTF-8 TEXT to VIEW's PTY master fd."
+  (let ((h (terminal-handle view)))
+    (when (and h (stringp text) (plusp (length text)))
+      (let ((octets (sb-ext:string-to-octets text :external-format :utf-8)))
+        (sb-sys:with-pinned-objects (octets)
+          (%term-write h (sb-sys:vector-sap octets) (length octets)))))))
+
+(defun %terminal-write-octets (view octets)
+  (let ((h (terminal-handle view)))
+    (when (and h (plusp (length octets)))
+      (sb-sys:with-pinned-objects (octets)
+        (%term-write h (sb-sys:vector-sap octets) (length octets))))))
+
+(defun terminal-poll (view)
+  "Drain PTY output and child status. Allocates 0 bytes when idle.
+Returns T when the terminal changed."
+  (let ((h (terminal-handle view)))
+    (unless h (return-from terminal-poll nil))
+    (let ((flags (%term-poll h)))
+      (unless (zerop flags)
+        (when (logtest flags +term-poll-dirty+)
+          (ui-invalidate view))
+        (when (and (logtest flags +term-poll-meta+) (terminal-on-meta view))
+          (funcall (terminal-on-meta view) view))
+        (when (and (logtest flags +term-poll-exited+) (terminal-on-exit view))
+          (funcall (terminal-on-exit view) view (%term-exit-code h)))
+        t))))
+
+(defun terminal-resize (view cols rows)
+  (let ((h (terminal-handle view)))
+    (when h
+      (%term-resize h cols rows)
+      (ui-invalidate view))))
+
+(defun terminal-clear (view &key (scrollback t))
+  (let ((h (terminal-handle view)))
+    (when h
+      (%term-clear h (if scrollback 1 0))
+      (setf (%term-sel-active view) nil)
+      (ui-invalidate view))))
+
+(defun terminal-signal (view sig)
+  (let ((h (terminal-handle view)))
+    (when h (%term-signal h sig))))
+
+(defun terminal-close-pty (view)
+  (let ((h (terminal-handle view)))
+    (when h (%term-close-pty h))))
+
+(defun terminal-cols (view) (let ((h (terminal-handle view))) (if h (%term-cols h) 0)))
+(defun terminal-rows (view) (let ((h (terminal-handle view))) (if h (%term-rows h) 0)))
+(defun terminal-cursor-col (view) (let ((h (terminal-handle view))) (if h (%term-cursor-col h) 0)))
+(defun terminal-cursor-row (view) (let ((h (terminal-handle view))) (if h (%term-cursor-row h) 0)))
+(defun terminal-scroll-offset (view) (let ((h (terminal-handle view))) (if h (%term-scroll-offset h) 0)))
+(defun terminal-scrollback-count (view) (let ((h (terminal-handle view))) (if h (%term-sb-count h) 0)))
+(defun terminal-child-pid (view) (let ((h (terminal-handle view))) (if h (%term-child-pid h) -1)))
+(defun terminal-alive-p (view) (let ((h (terminal-handle view))) (and h (not (zerop (%term-child-alive h))))))
+(defun terminal-exit-code (view) (let ((h (terminal-handle view))) (if h (%term-exit-code h) 0)))
+(defun terminal-modes (view) (let ((h (terminal-handle view))) (if h (%term-modes h) 0)))
+(defun terminal-kitty-flags (view) (let ((h (terminal-handle view))) (if h (%term-kitty-flags h) 0)))
+(defun terminal-osc133-exit-code (view) (let ((h (terminal-handle view))) (if h (%term-osc133-exit h) 0)))
+(defun terminal-title (view) (let ((h (terminal-handle view))) (if h (or (%term-title h) "") "")))
+(defun terminal-cwd (view) (let ((h (terminal-handle view))) (if h (or (%term-cwd h) "") "")))
+(defun terminal-osc7502 (view) (let ((h (terminal-handle view))) (if h (or (%term-osc7502 h) "") "")))
+
+(defun terminal-extract-text (view r0 c0 r1 c1)
+  "Extract UTF-8 text from cell range [R0,C0]..[R1,C1] inclusive."
+  (let ((h (terminal-handle view)))
+    (unless h (return-from terminal-extract-text ""))
+    (let* ((cap 65536)
+           (buf (make-array cap :element-type '(unsigned-byte 8))))
+      (sb-sys:with-pinned-objects (buf)
+        (let ((n (%term-extract-text h r0 c0 r1 c1 (sb-sys:vector-sap buf) cap)))
+          (if (plusp n)
+              (sb-ext:octets-to-string buf :external-format :utf-8 :end n)
+              ""))))))
+
+(defun terminal-screen-text (view)
+  "Return the full visible screen text as a UTF-8 string."
+  (let ((r (terminal-rows view)) (c (terminal-cols view)))
+    (if (and (plusp r) (plusp c))
+        (terminal-extract-text view 0 0 (1- r) (1- c))
+        "")))
+
+(defun %resize-to-geometry (view)
+  (let ((h (terminal-handle view))
+        (w (ui-w view)) (vh (ui-h view)))
+    (when (and h (> w 16) (> vh 16))
+      (let ((cols (max 10 (floor (- w 8) (max 1 (%term-cell-w view)))))
+            (rows (max 4 (floor (- vh 8) (max 1 (%term-cell-h view))))))
+        (when (or (/= cols (%term-cols h)) (/= rows (%term-rows h)))
+          (%term-resize h cols rows))))))
+
+(defun terminal-set-font-size (view px)
+  "Set VIEW's monospace pixel size (9..28), recomputing grid size and notifying PTY."
+  (let ((clamped (max 9 (min 28 (round px)))))
+    (setf (terminal-font-size view) clamped)
+    (%sync-term-metrics view)
+    (%resize-to-geometry view)
+    (ui-invalidate view :layout t)
+    (when (terminal-on-zoom view) (funcall (terminal-on-zoom view) view clamped))
+    clamped))
+
+(defun terminal-zoom-in (view &optional (delta 1))
+  (terminal-set-font-size view (+ (terminal-font-size view) delta)))
+
+(defun terminal-zoom-out (view &optional (delta 1))
+  (terminal-set-font-size view (- (terminal-font-size view) delta)))
+
+(defun terminal-zoom-reset (view)
+  (terminal-set-font-size view 13))
+
+;;; ---------------------------------------------------------------------------
+;;; Key & Clipboard Encoding (VT100 + xterm + DECCKM + Kitty Keyboard Protocol)
+;;; ---------------------------------------------------------------------------
+
+(defun %kitty-mod-param (shift alt ctrl)
+  (+ 1 (if shift 1 0) (if alt 2 0) (if ctrl 4 0)))
+
+(defun %keysym-unicode (ks)
+  (cond ((or (<= #x20 ks #x7E) (<= #xA0 ks #xFF)) ks)
+        ((<= #x1000100 ks #x110FFFF) (- ks #x1000000))
+        (t nil)))
+
+(defun terminal-encode-key (ks mods &key decckm-p (kitty-flags 0))
+  "Encode XKB keysym KS + modifier mask MODS to a VT/xterm/Kitty byte string, or NIL."
+  (let* ((shift (logbitp 0 mods))
+         (ctrl  (logbitp 2 mods))
+         (alt   (logbitp 3 mods))
+         (mod-param (%kitty-mod-param shift alt ctrl))
+         (kitty-p (plusp (logand kitty-flags 1))))
+    (cond
+      ;; Return / Enter
+      ((or (= ks #xFF0D) (= ks #xFF8D))
+       (if (and kitty-p (> mod-param 1))
+           (format nil "~C[13;~Du" #\Escape mod-param)
+           (if alt (format nil "~C~C" #\Escape #\Return) (string #\Return))))
+      ;; Tab / Shift+Tab
+      ((= ks #xFF09)
+       (cond ((and kitty-p (> mod-param 1)) (format nil "~C[9;~Du" #\Escape mod-param))
+             (shift (format nil "~C[Z" #\Escape))
+             (t (string #\Tab))))
+      ((= ks #xFE20) (format nil "~C[Z" #\Escape))
+      ;; Backspace
+      ((= ks #xFF08)
+       (cond ((and kitty-p (> mod-param 1)) (format nil "~C[127;~Du" #\Escape mod-param))
+             (alt (format nil "~C~C" #\Escape (code-char 127)))
+             (ctrl (string (code-char 8)))
+             (t (string (code-char 127)))))
+      ;; Escape
+      ((= ks #xFF1B)
+       (if (and kitty-p (> mod-param 1))
+           (format nil "~C[27;~Du" #\Escape mod-param)
+           (string #\Escape)))
+      ;; Arrows
+      ((member ks '(#xFF51 #xFF52 #xFF53 #xFF54))
+       (let ((ch (ecase ks (#xFF52 #\A) (#xFF54 #\B) (#xFF53 #\C) (#xFF51 #\D))))
+         (cond ((> mod-param 1) (format nil "~C[1;~D~C" #\Escape mod-param ch))
+               (decckm-p (format nil "~CO~C" #\Escape ch))
+               (t (format nil "~C[~C" #\Escape ch)))))
+      ;; Home / End
+      ((= ks #xFF50)
+       (if (> mod-param 1) (format nil "~C[1;~DH" #\Escape mod-param)
+           (if decckm-p (format nil "~COH" #\Escape) (format nil "~C[H" #\Escape))))
+      ((= ks #xFF57)
+       (if (> mod-param 1) (format nil "~C[1;~DF" #\Escape mod-param)
+           (if decckm-p (format nil "~COF" #\Escape) (format nil "~C[F" #\Escape))))
+      ;; Insert / Delete / PgUp / PgDn
+      ((= ks #xFF63) (if (> mod-param 1) (format nil "~C[2;~D~~" #\Escape mod-param) (format nil "~C[2~~" #\Escape)))
+      ((= ks #xFFFF) (if (> mod-param 1) (format nil "~C[3;~D~~" #\Escape mod-param) (format nil "~C[3~~" #\Escape)))
+      ((= ks #xFF55) (if (> mod-param 1) (format nil "~C[5;~D~~" #\Escape mod-param) (format nil "~C[5~~" #\Escape)))
+      ((= ks #xFF56) (if (> mod-param 1) (format nil "~C[6;~D~~" #\Escape mod-param) (format nil "~C[6~~" #\Escape)))
+      ;; F1..F4
+      ((<= #xFFBE ks #xFFC1)
+       (let ((ch (aref "PQRS" (- ks #xFFBE))))
+         (if (> mod-param 1) (format nil "~C[1;~D~C" #\Escape mod-param ch)
+             (format nil "~CO~C" #\Escape ch))))
+      ;; F5..F12
+      ((<= #xFFC2 ks #xFFC9)
+       (let ((code (aref #(15 17 18 19 20 21 23 24) (- ks #xFFC2))))
+         (if (> mod-param 1) (format nil "~C[~D;~D~~" #\Escape code mod-param)
+             (format nil "~C[~D~~" #\Escape code))))
+      ;; Printable / Ctrl / Alt keys
+      (t
+       (let ((cp (%keysym-unicode ks)))
+         (when cp
+           (cond
+             ;; Kitty disambiguated mode for Alt+key or Ctrl+key (e.g., glish Alt+L / Alt+M)
+             ((and kitty-p (or alt (and ctrl (or shift (not (<= #x61 cp #x7A))))))
+              (let ((base (if (<= #x41 cp #x5A) (+ cp 32) cp)))
+                (format nil "~C[~D;~Du" #\Escape base mod-param)))
+             ;; Ctrl + ASCII letter / control symbol
+             ((and ctrl (<= #x40 cp #x7F))
+              (let* ((upper (if (<= #x61 cp #x7A) (- cp 32) cp))
+                     (ctl-byte (logand upper #x1F)))
+                (if alt
+                    (format nil "~C~C" #\Escape (code-char ctl-byte))
+                    (string (code-char ctl-byte)))))
+             ((and ctrl (= cp #x20))
+              (string (code-char 0)))
+             ;; Alt + printable (standard ESC prefix)
+             (alt
+              (format nil "~C~C" #\Escape (code-char cp)))
+             ;; Plain UTF-8 character
+             (t (string (code-char cp))))))))))
+
+(defun terminal-copy-selection (view &optional engine)
+  "Copy selected terminal text to Wayland clipboard and return it (or NIL)."
+  (when (and (terminal-handle view) (%term-sel-active view))
+    (let ((text (terminal-extract-text view (%term-sel-r0 view) (%term-sel-c0 view)
+                                       (%term-sel-r1 view) (%term-sel-c1 view))))
+      (when (plusp (length text))
+        (let ((eng (or engine generix.ui::*input-engine*)))
+          (when (and eng (engine-backend eng))
+            (backend-clipboard-set (engine-backend eng) text)))
+        text))))
+
+(defun terminal-paste-text (view text)
+  "Send TEXT into VIEW's PTY, honoring bracketed paste mode (?2004)."
+  (when (and (terminal-handle view) (stringp text) (plusp (length text)))
+    (if (logtest (terminal-modes view) +term-mode-bracket-paste+)
+        (terminal-write-string view (format nil "~C[200~~~A~C[201~~" #\Escape text #\Escape))
+        (terminal-write-string view text))
+    t))
+
+;;; ---------------------------------------------------------------------------
+;;; Retained UI Protocol Methods
+;;; ---------------------------------------------------------------------------
+
+(defmethod ui-measure ((view ui-terminal-view) w h)
+  (declare (ignore w h))
+  (values (ui-min-w view) (ui-min-h view)))
+
+(defmethod ui-layout :after ((view ui-terminal-view) x y w h)
+  (declare (ignore x y w h))
+  (%resize-to-geometry view))
+
+(defmethod ui-render ((view ui-terminal-view) canvas theme root)
+  (let* ((x (ui-draw-x view root))
+         (y (ui-draw-y view root))
+         (w (ui-w view))
+         (h (ui-h view))
+         (handle (terminal-handle view))
+         (cfg (%term-paint-cfg view)))
+    (canvas-fill-rect canvas x y w h (theme-well-base theme))
+    (when (and handle cfg (> w 8) (> h 8))
+      (let* ((px (terminal-font-size view))
+             (f-reg (mono-font-handle px :bold-p nil))
+             (f-bld (or (mono-font-handle px :bold-p t) f-reg))
+             (draw-addr (sb-sys:find-foreign-symbol-address "generix_font_draw_clipped"))
+             (pal (if (%theme-light-p theme) *ansi-16-light* *ansi-16-dark*))
+             (focused (eq view (ui-focused-node root))))
+        (multiple-value-bind (cx0 cy0 cx1 cy1) (generix.canvas::%clip-bounds canvas)
+          (setf (sb-alien:slot cfg 'font) (if f-reg (sb-sys:sap-int f-reg) 0)
+                (sb-alien:slot cfg 'font-bold) (if f-bld (sb-sys:sap-int f-bld) 0)
+                (sb-alien:slot cfg 'draw-fn) (or draw-addr 0)
+                (sb-alien:slot cfg 'x) (+ x 4)
+                (sb-alien:slot cfg 'y) (+ y 4)
+                (sb-alien:slot cfg 'w) (max 0 (- w 8))
+                (sb-alien:slot cfg 'h) (max 0 (- h 8))
+                (sb-alien:slot cfg 'clip-x0) cx0
+                (sb-alien:slot cfg 'clip-y0) cy0
+                (sb-alien:slot cfg 'clip-x1) cx1
+                (sb-alien:slot cfg 'clip-y1) cy1
+                (sb-alien:slot cfg 'cell-w) (%term-cell-w view)
+                (sb-alien:slot cfg 'cell-h) (%term-cell-h view)
+                (sb-alien:slot cfg 'sel-active) (if (%term-sel-active view) 1 0)
+                (sb-alien:slot cfg 'sel-r0) (%term-sel-r0 view)
+                (sb-alien:slot cfg 'sel-c0) (%term-sel-c0 view)
+                (sb-alien:slot cfg 'sel-r1) (%term-sel-r1 view)
+                (sb-alien:slot cfg 'sel-c1) (%term-sel-c1 view)
+                (sb-alien:slot cfg 'flags) (if focused 1 0)
+                (sb-alien:slot cfg 'fg) (%rgba->rgb (theme-well-fg theme))
+                (sb-alien:slot cfg 'bg) (%rgba->rgb (theme-well-base theme))
+                (sb-alien:slot cfg 'cursor-bg) (%rgba->rgb (bevel-ramp-hi (theme-active-ramp theme)))
+                (sb-alien:slot cfg 'sel-bg) (%rgba->rgb (bevel-ramp-base (theme-active-ramp theme))))
+          (dotimes (i 16)
+            (setf (sb-alien:deref (sb-alien:slot cfg 'ansi) i) (aref pal i)))
+          (%term-paint handle (canvas-sap canvas) (canvas-width canvas) (canvas-height canvas) cfg))))
+    (unless handle
+      (canvas-draw-text canvas "Terminal library (build/libgenerix_term.so) not loaded."
+                        (+ x 10) (+ y 10) (theme-warn-fg theme) :font :mono))))
+
+(defun %point->cell (view x y)
+  (let* ((cw (max 1 (%term-cell-w view)))
+         (ch (max 1 (%term-cell-h view)))
+         (c (max 0 (min (max 0 (1- (terminal-cols view))) (floor (- x (ui-x view) 4) cw))))
+         (r (max 0 (min (max 0 (1- (terminal-rows view))) (floor (- y (ui-y view) 4) ch)))))
+    (values r c)))
+
+(defmethod ui-pointer-action ((view ui-terminal-view) (button (eql 272)))
+  (values :focus "Focus terminal · drag to select · Ctrl+Shift+C/V copy/paste"))
+
+(defmethod ui-handle-pointer ((view ui-terminal-view) phase x y button mods)
+  (declare (ignore mods))
+  (case phase
+    (:press
+     (when (= button 272)
+       (multiple-value-bind (r c) (%point->cell view x y)
+         (setf (%term-sel-dragging view) t
+               (%term-sel-active view) nil
+               (%term-sel-r0 view) r (%term-sel-c0 view) c
+               (%term-sel-r1 view) r (%term-sel-c1 view) c))
+       (ui-invalidate view)
+       (values t view)))
+    (:motion
+     (when (and (eq view generix.ui::*captured-target*) (%term-sel-dragging view))
+       (multiple-value-bind (r c) (%point->cell view x y)
+         (setf (%term-sel-r1 view) r (%term-sel-c1 view) c
+               (%term-sel-active view) (or (/= r (%term-sel-r0 view)) (/= c (%term-sel-c0 view))))
+         (ui-invalidate view))
+       t))
+    ((:release :cancel)
+     (when (%term-sel-dragging view)
+       (setf (%term-sel-dragging view) nil)
+       t))))
+
+(defmethod ui-handle-scroll ((view ui-terminal-view) dx dy discrete)
+  (declare (ignore dx))
+  (let ((h (terminal-handle view)))
+    (when h
+      (let* ((steps (if (zerop discrete) (round dy) (* 3 (normalize-scroll-steps dy discrete))))
+             ;; Scrolling up (negative dy) increases scroll_offset into history.
+             (delta (- steps)))
+        (when (and (/= delta 0) (not (zerop (%term-scroll h delta))))
+          (ui-invalidate view)
+          t)))))
+
+(defmethod ui-repeatable-key-p ((view ui-terminal-view) ks mods)
+  (declare (ignore view ks))
+  (not (logtest mods #x40)))
+
+(defmethod ui-handle-key ((view ui-terminal-view) kc ks mods state)
+  (declare (ignore kc))
+  (when (= state 1)
+    (let* ((clean (logand mods #x4D))
+           (shift (logbitp 0 clean))
+           (ctrl  (logbitp 2 clean))
+           (alt   (logbitp 3 clean))
+           (super (logbitp 6 clean)))
+      (cond
+        ;; Super and Alt+X belong to the desktop compositor
+        (super nil)
+        ((and alt (not ctrl) (= ks #x78)) nil)
+        ;; Font zoom: Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0
+        ((and ctrl (not alt) (member ks '(#x3D #x2B #xFFAB)))
+         (terminal-zoom-in view) t)
+        ((and ctrl (not alt) (member ks '(#x2D #x5F #xFFAD)))
+         (terminal-zoom-out view) t)
+        ((and ctrl (not alt) (member ks '(#x30 #xFFB0)))
+         (terminal-zoom-reset view) t)
+        ;; Clipboard: Ctrl+Shift+C / Ctrl+Shift+V
+        ((and ctrl shift (not alt) (member ks '(#x43 #x63)))
+         (terminal-copy-selection view) t)
+        ((and ctrl shift (not alt) (member ks '(#x56 #x76)))
+         (let* ((eng generix.ui::*input-engine*)
+                (clip (and eng (engine-backend eng) (backend-clipboard-get (engine-backend eng)))))
+           (when clip (terminal-paste-text view clip)))
+         t)
+        ;; Scrollback: Shift+PgUp / Shift+PgDn
+        ((and shift (not ctrl) (not alt) (= ks #xFF55))
+         (when (terminal-handle view)
+           (%term-scroll (terminal-handle view) (max 1 (floor (terminal-rows view) 2)))
+           (ui-invalidate view))
+         t)
+        ((and shift (not ctrl) (not alt) (= ks #xFF56))
+         (when (terminal-handle view)
+           (%term-scroll (terminal-handle view) (- (max 1 (floor (terminal-rows view) 2))))
+           (ui-invalidate view))
+         t)
+        ;; Forward all other keys to the PTY
+        (t
+         (let ((h (terminal-handle view)))
+           (when h
+             (let ((seq (terminal-encode-key ks clean
+                                             :decckm-p (logtest (%term-modes h) +term-mode-decckm+)
+                                             :kitty-flags (%term-kitty-flags h))))
+               (when seq
+                 (setf (%term-sel-active view) nil)
+                 (terminal-write-string view seq)
+                 (ui-invalidate view)
+                 t)))))))))

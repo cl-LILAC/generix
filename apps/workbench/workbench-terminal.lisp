@@ -1,0 +1,375 @@
+(in-package #:generix.workbench)
+
+;;; ---------------------------------------------------------------------------
+;;; Super-Workbench Terminal & Lisp Shell (glish) Workspaces
+;;;
+;;; Both :lisp-shell (defaults to glish) and :terminal (defaults to $SHELL)
+;;; share the same native VT100/xterm/Kitty-keyboard PTY widget with multi-tab
+;;; management, font zoom, OSC 0/2/7/133 metadata, and 0 B idle polling.
+;;; ---------------------------------------------------------------------------
+
+(defstruct term-tab
+  id
+  index
+  kind          ; :lisp-shell or :terminal
+  label
+  view          ; generix.terminal:ui-terminal-view
+  argv
+  cwd
+  extra-env
+  exited-p
+  exit-code)
+
+(defstruct term-host
+  app
+  kind          ; :lisp-shell or :terminal
+  tabs          ; list of term-tab
+  active-index  ; integer 0..n-1
+  next-seq      ; monotonically increasing tab number
+  tab-strip     ; ui-hstack
+  deck          ; deck
+  zoom-btn      ; help-button showing "13px"
+  info-label)   ; ui-label showing pid/cwd/grid
+
+(defvar *terminal-hosts* (make-hash-table :test #'eq :weakness :key)
+  "Map WORKBENCH-APP -> alist of ((:lisp-shell . host) (:terminal . host)).")
+
+(defun %get-term-host (app kind)
+  (cdr (assoc kind (gethash app *terminal-hosts*))))
+
+(defun %set-term-host (app kind host)
+  (let* ((alist (gethash app *terminal-hosts*))
+         (cell (assoc kind alist)))
+    (if cell
+        (setf (cdr cell) host)
+        (setf (gethash app *terminal-hosts*) (acons kind host alist)))
+    host))
+
+(defun %active-term-tab (host)
+  (when (and host (term-host-tabs host))
+    (nth (max 0 (min (1- (length (term-host-tabs host))) (term-host-active-index host)))
+         (term-host-tabs host))))
+
+(defun %short-cwd (path)
+  (if (or (null path) (zerop (length path)))
+      ""
+      (let* ((home (or (sb-ext:posix-getenv "HOME") ""))
+             (clean (if (and (plusp (length home))
+                             (uiop:string-prefix-p home path))
+                        (concatenate 'string "~" (subseq path (length home)))
+                        path)))
+        (if (> (length clean) 36)
+            (concatenate 'string "..." (subseq clean (- (length clean) 33)))
+            clean))))
+
+(defun %tab-display-title (tab)
+  (let* ((view (term-tab-view tab))
+         (osc-title (term:terminal-title view))
+         (base (cond ((and osc-title (plusp (length osc-title)))
+                      (if (> (length osc-title) 24)
+                          (concatenate 'string (subseq osc-title 0 21) "...")
+                          osc-title))
+                     (t (term-tab-label tab)))))
+    (if (term-tab-exited-p tab)
+        (format nil "~A [exit ~D]" base (term-tab-exit-code tab))
+        base)))
+
+(defun %refresh-term-info (host)
+  (let* ((tab (%active-term-tab host))
+         (lbl (term-host-info-label host))
+         (zbtn (term-host-zoom-btn host)))
+    (when (and tab zbtn)
+      (let ((ztxt (format nil "~Dpx" (term:terminal-font-size (term-tab-view tab)))))
+        (unless (equal ztxt (ui-label-text zbtn))
+          (setf (ui-label-text zbtn) ztxt))))
+    (when lbl
+      (let ((text
+              (if tab
+                  (let* ((view (term-tab-view tab))
+                         (cwd (let ((c (term:terminal-cwd view)))
+                                (if (plusp (length c)) c (or (term-tab-cwd tab) ""))))
+                         (state (if (term-tab-exited-p tab)
+                                    (format nil "exited (~D)" (term-tab-exit-code tab))
+                                    (let ((pid (term:terminal-child-pid view)))
+                                      (if (> pid 0) (format nil "pid ~D" pid) "ready")))))
+                    (format nil "~A · ~A · ~Dx~D~@[ · ~A~]~A"
+                            (term-tab-label tab)
+                            state
+                            (term:terminal-cols view)
+                            (term:terminal-rows view)
+                            (let ((sc (%short-cwd cwd))) (when (plusp (length sc)) sc))
+                            (if (eq (term-host-kind host) :lisp-shell)
+                                "   |   Alt+L λ( · Alt+M λ> · Ctrl+=/-/0 Zoom"
+                                "   |   Ctrl+=/-/0 Zoom · Ctrl+Shift+C/V Copy/Paste")))
+                  "No active shell tab. Click + to open one.")))
+        (unless (equal text (ui-label-text lbl))
+          (setf (ui-label-text lbl) text))))))
+
+(defun %rebuild-term-strip (host)
+  (let ((strip (term-host-tab-strip host))
+        (deck (term-host-deck host))
+        (tabs (term-host-tabs host)))
+    (when (and strip deck)
+      (let ((buttons
+              (loop for tab in tabs for idx from 0
+                    collect (let ((i idx) (this-tab tab))
+                              (make-instance 'state-button
+                                :id (list :term-tab (term-host-kind host) (term-tab-id this-tab))
+                                :label (%tab-display-title this-tab)
+                                :hint "Switch to this shell tab"
+                                :active (lambda () (= i (term-host-active-index host)))
+                                :action (lambda (node)
+                                          (declare (ignore node))
+                                          (select-terminal-tab host i)))))))
+        (ui-rebuild-children
+         strip
+         (append buttons
+                 (list (button "+" (lambda () (add-terminal-tab host))
+                               :id (list :term-add (term-host-kind host))
+                               :hint "Open a new tab")
+                       (button "×" (lambda () (close-active-terminal-tab host))
+                               :id (list :term-close (term-host-kind host))
+                               :hint "Close the active tab"))))
+        (dolist (tab tabs)
+          (let ((v (term-tab-view tab)))
+            (when (and (ui-parent v) (not (eq (ui-parent v) deck)))
+              (ui-detach v))))
+        (ui-rebuild-children deck (mapcar #'term-tab-view tabs))
+        (when tabs
+          (let ((clamped (max 0 (min (1- (length tabs)) (term-host-active-index host)))))
+            (setf (term-host-active-index host) clamped
+                  (ui-selected-index deck) clamped)))
+        (%refresh-term-info host)
+        (ui-invalidate (ui-app-root (term-host-app host)) :layout t)))))
+
+(defun select-terminal-tab (host index)
+  (let ((tabs (term-host-tabs host)))
+    (when (and tabs (<= 0 index (1- (length tabs))))
+      (setf (term-host-active-index host) index
+            (ui-selected-index (term-host-deck host)) index)
+      (%refresh-term-info host)
+      (ui-focus (ui-app-root (term-host-app host))
+                (term-tab-view (nth index tabs)))
+      (ui-invalidate (ui-app-root (term-host-app host)) :layout t))))
+
+(defun %default-argv-for-kind (kind)
+  (ecase kind
+    (:lisp-shell
+     (let ((glish (term:find-glish-executable)))
+       (if glish
+           (values (list glish) "glish" t)
+           (values (list (term:default-system-shell)) "sh (no glish)" nil))))
+    (:terminal
+     (let* ((sh (term:default-system-shell))
+            (base (or (file-namestring (pathname sh)) "sh")))
+       (values (list sh) base t)))))
+
+(defun %spawn-tab-process (host tab)
+  (let* ((view (term-tab-view tab))
+         (argv (term-tab-argv tab))
+         (cwd (or (term-tab-cwd tab) (namestring (uiop:getcwd))))
+         (extra-env (term-tab-extra-env tab)))
+    (setf (term-tab-exited-p tab) nil
+          (term-tab-exit-code tab) 0)
+    (cond
+      ((not (term:terminal-handle view))
+       (setf (term-tab-exited-p tab) t (term-tab-exit-code tab) -1))
+      (t
+       (unless (term:terminal-spawn view argv :cwd cwd :extra-env extra-env)
+         (term:terminal-feed view (format nil "Failed to spawn ~A~C~%" (first argv) #\Return))
+         (setf (term-tab-exited-p tab) t (term-tab-exit-code tab) 127))))
+    (%refresh-term-info host)))
+
+(defun add-terminal-tab (host &key argv label cwd extra-env (spawn-p t))
+  "Create and activate a new tab in HOST."
+  (let* ((kind (term-host-kind host))
+         (seq (incf (term-host-next-seq host)))
+         (cur-tab (%active-term-tab host))
+         (inherit-cwd (or cwd
+                          (and cur-tab
+                               (let ((c (term:terminal-cwd (term-tab-view cur-tab))))
+                                 (when (plusp (length c)) c)))
+                          (namestring (uiop:getcwd))))
+         (env (or extra-env
+                  (when (eq kind :lisp-shell)
+                    '("GLISH_WORKBENCH=1")))))
+    (multiple-value-bind (def-argv def-base found-preferred-p) (%default-argv-for-kind kind)
+      (let* ((use-argv (or argv def-argv))
+             (use-label (or label (format nil "~A ~D" def-base seq)))
+             (font-px (if cur-tab (term:terminal-font-size (term-tab-view cur-tab)) 13))
+             (view (make-instance 'term:ui-terminal-view
+                     :id (list :term-view kind seq)
+                     :font-size font-px
+                     :label-prefix use-label))
+             (tab (make-term-tab :id seq :index (length (term-host-tabs host))
+                                 :kind kind :label use-label :view view
+                                 :argv use-argv :cwd inherit-cwd :extra-env env)))
+        (setf (term:terminal-on-meta view)
+              (lambda (v)
+                (declare (ignore v))
+                (%rebuild-term-strip host))
+              (term:terminal-on-exit view)
+              (lambda (v code)
+                (declare (ignore v))
+                (setf (term-tab-exited-p tab) t
+                      (term-tab-exit-code tab) code)
+                (term:terminal-feed view (format nil "~C~%[process exited with status ~D]~C~%"
+                                                 #\Return code #\Return))
+                (%rebuild-term-strip host))
+              (term:terminal-on-zoom view)
+              (lambda (v px)
+                (declare (ignore v))
+                (%refresh-term-info host)
+                (status (term-host-app host) (format nil "~A zoom ~Dpx" use-label px))))
+        (when (and (eq kind :lisp-shell) (not found-preferred-p) (null argv))
+          (term:terminal-feed
+           view
+           (format nil ";;; glish not found on PATH or ~~/Repos/lilac/glish/build/glish; falling back to ~A~C~%"
+                   (first use-argv) #\Return)))
+        (setf (term-host-tabs host) (append (term-host-tabs host) (list tab))
+              (term-host-active-index host) (1- (length (term-host-tabs host))))
+        (when spawn-p
+          (%spawn-tab-process host tab))
+        (%rebuild-term-strip host)
+        (ui-focus (ui-app-root (term-host-app host)) view)
+        tab))))
+
+(defun close-active-terminal-tab (host)
+  (let* ((tabs (term-host-tabs host))
+         (tab (%active-term-tab host)))
+    (when tab
+      (term:terminal-destroy (term-tab-view tab))
+      (setf (term-host-tabs host) (remove tab tabs :test #'eq)
+            (term-host-active-index host)
+            (max 0 (min (1- (length (term-host-tabs host))) (term-host-active-index host))))
+      (%rebuild-term-strip host)
+      (let ((next (%active-term-tab host)))
+        (when next
+          (ui-focus (ui-app-root (term-host-app host)) (term-tab-view next)))))))
+
+(defun restart-active-terminal-tab (host)
+  (let ((tab (%active-term-tab host)))
+    (if tab
+        (progn
+          (term:terminal-clear (term-tab-view tab) :scrollback nil)
+          (%spawn-tab-process host tab)
+          (%rebuild-term-strip host)
+          (ui-focus (ui-app-root (term-host-app host)) (term-tab-view tab)))
+        (add-terminal-tab host))))
+
+(defun clear-active-terminal-tab (host)
+  (let ((tab (%active-term-tab host)))
+    (when tab
+      (term:terminal-clear (term-tab-view tab) :scrollback t)
+      (ui-focus (ui-app-root (term-host-app host)) (term-tab-view tab)))))
+
+(defun zoom-active-terminal-tab (host action)
+  (let ((tab (%active-term-tab host)))
+    (when tab
+      (ecase action
+        (:in    (term:terminal-zoom-in (term-tab-view tab)))
+        (:out   (term:terminal-zoom-out (term-tab-view tab)))
+        (:reset (term:terminal-zoom-reset (term-tab-view tab))))
+      (%refresh-term-info host)
+      (ui-focus (ui-app-root (term-host-app host)) (term-tab-view tab)))))
+
+(defun build-terminal-body (app kind)
+  (let* ((strip (make-instance 'ui-hstack :padding 2 :gap 4))
+         (deck (make-instance 'deck :weight 1))
+         (info (make-instance 'ui-label :text ""))
+         (host (or (%get-term-host app kind)
+                   (%set-term-host app kind
+                                   (make-term-host :app app :kind kind :active-index 0 :next-seq 0)))))
+    (setf (term-host-tab-strip host) strip
+          (term-host-deck host) deck
+          (term-host-info-label host) info)
+    (%rebuild-term-strip host)
+    (make-instance 'ui-vstack :padding 0 :gap 2 :weight 1
+                   :children (list strip deck info))))
+
+(defun build-terminal-header (app kind)
+  (let* ((host (or (%get-term-host app kind)
+                   (%set-term-host app kind
+                                   (make-term-host :app app :kind kind :active-index 0 :next-seq 0))))
+         (add-lbl (if (eq kind :lisp-shell) "+ GLISH" "+ TAB"))
+         (add-hint (if (eq kind :lisp-shell)
+                       "Open a new glish Lisp Shell tab"
+                       "Open a new system shell terminal tab"))
+         (zbtn (make-instance 'help-button
+                 :id (list :term-zoom-reset kind)
+                 :label "13px"
+                 :hint "Ctrl+0 · reset terminal font size"
+                 :action (lambda (n) (declare (ignore n)) (zoom-active-terminal-tab host :reset)))))
+    (setf (term-host-zoom-btn host) zbtn)
+    (make-instance 'ui-hstack :padding 0 :gap 4 :children
+      (list (button add-lbl (lambda () (add-terminal-tab host))
+                    :id (list :term-new kind) :primary t :hint add-hint)
+            (button "CLEAR" (lambda () (clear-active-terminal-tab host))
+                    :id (list :term-clear kind) :hint "Clear terminal screen and scrollback")
+            (button "RESTART" (lambda () (restart-active-terminal-tab host))
+                    :id (list :term-restart kind) :hint "Restart the shell process in this tab")
+            (button "-" (lambda () (zoom-active-terminal-tab host :out))
+                    :id (list :term-zoom-out kind) :hint "Ctrl+- · decrease terminal font size")
+            zbtn
+            (button "+" (lambda () (zoom-active-terminal-tab host :in))
+                    :id (list :term-zoom-in kind) :hint "Ctrl+= · increase terminal font size")))))
+
+(defun enter-terminal-mode (app kind)
+  (let ((host (%get-term-host app kind)))
+    (when host
+      (unless (term-host-tabs host)
+        (add-terminal-tab host))
+      (let ((tab (%active-term-tab host)))
+        (when tab
+          (ui-focus (ui-app-root app) (term-tab-view tab)))))))
+
+(defmethod poll-terminal-host ((app workbench-app) kind)
+  "Poll all live tabs in KIND host. Allocates 0 B on idle frames."
+  (let ((host (%get-term-host app kind)))
+    (when host
+      (dolist (tab (term-host-tabs host))
+        (term:terminal-poll (term-tab-view tab))))))
+
+(defmethod close-all-terminals ((app workbench-app))
+  "Terminate and free every terminal tab owned by APP."
+  (let ((alist (gethash app *terminal-hosts*)))
+    (dolist (pair alist)
+      (let ((host (cdr pair)))
+        (dolist (tab (term-host-tabs host))
+          (term:terminal-destroy (term-tab-view tab)))
+        (setf (term-host-tabs host) nil)))
+    (remhash app *terminal-hosts*)))
+
+(defun focus-terminal-workspace (app kind)
+  (let* ((host (%get-term-host app kind))
+         (tab (%active-term-tab host)))
+    (when tab
+      (ui-focus (ui-app-root app) (term-tab-view tab)))))
+
+(defmethod active-terminal-view ((app workbench-app) &optional (kind (workbench-mode app)))
+  "Return the active UI-TERMINAL-VIEW for KIND (:LISP-SHELL or :TERMINAL) in APP, or NIL."
+  (let* ((host (%get-term-host app kind))
+         (tab (%active-term-tab host)))
+    (and tab (term-tab-view tab))))
+
+(define-command open-workbench-lisp-shell ((target presentation-object)) ()
+  "Open the Workbench Lisp Shell (default shell: glish)."
+  (open-mode target :lisp-shell))
+
+(define-command open-workbench-terminal ((target presentation-object)) ()
+  "Open the Workbench VT100/xterm Terminal emulator ($SHELL)."
+  (open-mode target :terminal))
+
+(let ((*registering-builtins* t))
+  (define-workbench-mode :lisp-shell :label "Lisp Shell" :order 25 :key-chord "Ctrl+5"
+    :description "Ctrl+5 · Interactive Lisp Shell (default: glish)"
+    :header-builder (lambda (app) (build-terminal-header app :lisp-shell))
+    :body-builder   (lambda (app) (build-terminal-body app :lisp-shell))
+    :on-enter       (lambda (app) (enter-terminal-mode app :lisp-shell))
+    :poll-fn        (lambda (app) (poll-terminal-host app :lisp-shell)))
+  (define-workbench-mode :terminal :label "Terminal" :order 28 :key-chord "Ctrl+6"
+    :description "Ctrl+6 · Interactive VT100/xterm Terminal ($SHELL)"
+    :header-builder (lambda (app) (build-terminal-header app :terminal))
+    :body-builder   (lambda (app) (build-terminal-body app :terminal))
+    :on-enter       (lambda (app) (enter-terminal-mode app :terminal))
+    :poll-fn        (lambda (app) (poll-terminal-host app :terminal))))

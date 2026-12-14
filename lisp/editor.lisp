@@ -19,6 +19,10 @@
             editor-selection-range editor-copy editor-cut editor-paste
             editor-pointer-press editor-pointer-drag editor-pointer-release editor-dragging-p
             editor-mode-label editor-minibuffer-prompt editor-wrap-cols
+            *editor-min-font-size* *editor-max-font-size* *editor-default-font-size*
+            editor-font-size editor-effective-font-size editor-set-font-size
+            editor-zoom-in editor-zoom-out editor-zoom-reset editor-zoom-percent
+            editor-font-spec editor-gutter-font-spec
             editor-trigger-eval-spark editor-spark-active-p editor-spark-alpha
             editor-spark-line-p editor-spark-tint editor-spark-tick editor-eval-feedback
             *editor-spark-now-fn* *editor-spark-rgba* *editor-spark-peak*)))
@@ -567,6 +571,23 @@ its sound, and a pulse of the Front Panel's lambda light."
 (define-setting :editor-line-wrap boolean t
   "Wrap long lines at the edge of the editor instead of scrolling sideways. Applies to the Lisp Editor and to the Workbench's Code and Notes.")
 
+(defparameter *editor-min-font-size* 9
+  "Minimum editor font pixel size.")
+(defparameter *editor-max-font-size* 28
+  "Maximum editor font pixel size.")
+(defparameter *editor-default-font-size* 13
+  "Default editor font pixel size (100% zoom).")
+
+(define-setting :editor-font-size integer 13
+  "Base font size in pixels for the Lisp Editor and the Workbench's Code and Notes views (9..28).")
+
+(defun %clamp-editor-font-size (px)
+  (max *editor-min-font-size* (min *editor-max-font-size* (round px))))
+
+(defun %default-editor-font-size ()
+  (let ((val (and (find-setting :editor-font-size) (setting-value :editor-font-size))))
+    (if (integerp val) (%clamp-editor-font-size val) *editor-default-font-size*)))
+
 (defvar *editor-line-wrap* :setting
   "T or NIL overrides the :EDITOR-LINE-WRAP setting; :SETTING follows it.")
 
@@ -1066,6 +1087,12 @@ At the start of a line it joins the line above. Returns the text."
    (status-message       :initarg :status-message :initform "" :accessor editor-status-message)
    ;; The host records the wrap width of its last layout here: NIL for no wrap.
    (wrap-cols            :initform nil :accessor editor-wrap-cols)
+   ;; Per-view font pixel size override (NIL follows :editor-font-size setting).
+   (font-size            :initarg :font-size :initform nil :accessor editor-font-size)
+   ;; Cached font specs so steady-state painting never conses.
+   (cached-font-px       :initform 0   :accessor %editor-cached-font-px)
+   (cached-font-spec     :initform nil :accessor %editor-cached-font-spec)
+   (cached-gutter-spec   :initform nil :accessor %editor-cached-gutter-spec)
    ;; Where button 1 went down, while a drag may still follow.
    (drag-origin          :initform nil :accessor %editor-drag-origin)
    (click-count          :initform 0   :accessor %editor-click-count)
@@ -1073,6 +1100,64 @@ At the start of a line it joins the line above. Returns the text."
    (click-line           :initform -1  :accessor %editor-click-line)
    (click-col            :initform -1  :accessor %editor-click-col))
   (:documentation "Modal editing, selection and input state shared by standalone and embedded document views."))
+
+(defun editor-effective-font-size (core)
+  "Return CORE's active monospace pixel size (9..28)."
+  (let ((explicit (and (slot-boundp core 'font-size) (editor-font-size core))))
+    (if (integerp explicit)
+        (%clamp-editor-font-size explicit)
+        (%default-editor-font-size))))
+
+(defun %sync-editor-font-cache (core)
+  (let ((px (editor-effective-font-size core)))
+    (unless (and (slot-boundp core 'cached-font-px)
+                 (= px (%editor-cached-font-px core))
+                 (%editor-cached-font-spec core))
+      (let ((gpx (max 8 (- px 2))))
+        (setf (%editor-cached-font-px core) px
+              (%editor-cached-font-spec core) (if (= px 13) :mono (cons :mono px))
+              (%editor-cached-gutter-spec core) (if (= gpx 11) :mono-small (cons :mono gpx)))))
+    px))
+
+(defun editor-font-spec (core)
+  "Return the zero-cons font spec (:MONO or (:MONO . PX)) for CORE."
+  (%sync-editor-font-cache core)
+  (%editor-cached-font-spec core))
+
+(defun editor-gutter-font-spec (core)
+  "Return the zero-cons gutter font spec (:MONO-SMALL or (:MONO . PX)) for CORE."
+  (%sync-editor-font-cache core)
+  (%editor-cached-gutter-spec core))
+
+(defun editor-zoom-percent (core)
+  "Return CORE's zoom level as an integer percentage of the default 13px font."
+  (round (* 100 (editor-effective-font-size core)) *editor-default-font-size*))
+
+(defun editor-set-font-size (core px)
+  "Set CORE's font pixel size (clamped to *EDITOR-MIN-FONT-SIZE*..*EDITOR-MAX-FONT-SIZE*)."
+  (let ((clamped (%clamp-editor-font-size px)))
+    (setf (editor-font-size core) clamped)
+    (%sync-editor-font-cache core)
+    (setf (editor-status-message core)
+          (format nil "Zoom ~Dpx (~D%)" clamped (editor-zoom-percent core)))
+    clamped))
+
+(defun editor-zoom-in (core &optional (delta 1))
+  "Increase CORE's font size by DELTA pixels."
+  (editor-set-font-size core (+ (editor-effective-font-size core) delta)))
+
+(defun editor-zoom-out (core &optional (delta 1))
+  "Decrease CORE's font size by DELTA pixels."
+  (editor-set-font-size core (- (editor-effective-font-size core) delta)))
+
+(defun editor-zoom-reset (core)
+  "Reset CORE's font size to the default (13px / 100%)."
+  (setf (editor-font-size core) nil)
+  (%sync-editor-font-cache core)
+  (let ((px (editor-effective-font-size core)))
+    (setf (editor-status-message core)
+          (format nil "Zoom reset: ~Dpx (~D%)" px (editor-zoom-percent core)))
+    px))
 
 (defgeneric editor-chords-p (core)
   (:documentation "True when Ctrl+C and Ctrl+X without a selection start the SLIME-style
@@ -1873,6 +1958,15 @@ mode a trailing newline uses linewise paste semantics."
         (cond
           ((and (> (length cmd) 0) (every #'digit-char-p cmd))
            (editor-jump-to-line core (parse-integer cmd)))
+          ((string= cmd "zoom")
+           (cond ((or (null arg) (zerop (length arg)))
+                  (setf (editor-status-message core)
+                        (format nil "Zoom ~Dpx (~D%)" (editor-effective-font-size core) (editor-zoom-percent core))))
+                 ((member arg '("+" "in") :test #'string-equal) (editor-zoom-in core))
+                 ((member arg '("-" "out") :test #'string-equal) (editor-zoom-out core))
+                 ((member arg '("0" "reset") :test #'string-equal) (editor-zoom-reset core))
+                 ((every #'digit-char-p arg) (editor-set-font-size core (parse-integer arg)))
+                 (t (setf (editor-status-message core) "Usage: :zoom [+|-|reset|<px>]"))))
           ((editor-ex-command core cmd arg win eng))
           (t
            (setf (editor-status-message core) (format nil "Unknown ex command: :~A" trimmed))))
@@ -2337,6 +2431,20 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
        (editor-paste core eng)
        t)
 
+      ;; 3b) Font zoom shortcuts: Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 (works in Normal, Insert, Visual)
+      ((and (logbitp 2 clean-mods) (not (logbitp 3 clean-mods))
+            (member ks '(#x3D #x2B #xFFAB)))
+       (editor-zoom-in core)
+       t)
+      ((and (logbitp 2 clean-mods) (not (logbitp 3 clean-mods))
+            (member ks '(#x2D #x5F #xFFAD)))
+       (editor-zoom-out core)
+       t)
+      ((and (logbitp 2 clean-mods) (not (logbitp 3 clean-mods))
+            (member ks '(#x30 #xFFB0)))
+       (editor-zoom-reset core)
+       t)
+
       ;; 4) Active Visual / Visual-Line selection mode
       ((member (editor-mode core) '(:visual :visual-line))
        (cond
@@ -2477,14 +2585,14 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
       (setf (native-window-dirty-p win) t)
       t)))
 
-(defun %col-for-pixel-x (line code-x click-x insert-p)
+(defun %col-for-pixel-x (line code-x click-x insert-p &optional (font :mono))
   (let ((len (length line)))
     (when (or (zerop len) (<= click-x code-x))
       (return-from %col-for-pixel-x 0))
     (let ((rel (- click-x code-x))
           (prev-w 0))
       (dotimes (i len)
-        (let* ((next-w (measure-text (subseq line 0 (1+ i)) :scale 1))
+        (let* ((next-w (measure-text (subseq line 0 (1+ i)) :font font))
                (mid (truncate (+ prev-w next-w) 2)))
           (when (< rel mid)
             (return-from %col-for-pixel-x i))
@@ -2498,6 +2606,8 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
          (entry (window-entry win))
          (lx (- (truncate (engine-pointer-x eng)) (surface-entry-x entry)))
          (ly (- (truncate (engine-pointer-y eng)) (surface-entry-y entry)))
+         (font (editor-font-spec app))
+         (adv (max 1 (measure-text "M" :font font)))
          (row-h (max 1 (%editor-viewport-row-h app)))
          (cols (%viewport-wrap-cols app))
          (rows (buffer-display-rows buf (%editor-viewport-rows app) cols))
@@ -2509,11 +2619,11 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
           (let* ((full (aref lines line))
                  (scroll (if cols 0 (min (buffer-scroll-col buf) end)))
                  (from (+ start scroll))
-                 (col (+ from (%col-for-pixel-x (subseq full from end) (%editor-viewport-code-x app) lx t))))
+                 (col (+ from (%col-for-pixel-x (subseq full from end) (%editor-viewport-code-x app) lx t font))))
             ;; The end of a wrapped row is the start of the next one.
             (values line (if (= end (length full)) col (min col (max from (1- end)))))))
         (buffer-row-position buf rows (if (minusp index) -1 (max index (length rows)))
-                             (max 0 (round (- lx (%editor-viewport-code-x app)) 8)) cols t))))
+                             (max 0 (round (- lx (%editor-viewport-code-x app)) adv)) cols t))))
 
 (defmethod app-handle-click ((app lisp-editor-app) win eng box)
   (let ((obj (presentation-box-object box)))
@@ -2558,9 +2668,9 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
     (setf (%editor-pointer-down-p app) nil)
     (editor-handle-key app win eng ks mods)))
 
-(defun %row-x (text start col)
+(defun %row-x (text start col &optional (font :mono))
   "Pixels from the start of a display row to column COL of its line."
-  (measure-text (subseq text start (max start (min col (length text)))) :scale 1))
+  (measure-text (subseq text start (max start (min col (length text)))) :font font))
 
 (defun paint-unsaved-edge (canvas x y width &optional (height 2))
   (canvas-fill-rect canvas x y width (min height 2) #xF5B942FF))
@@ -2618,13 +2728,15 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
            (well-h (max 44 (- cy-end well-y footer-h 4)))
            (code-y (+ well-y 2))
            (code-h (max 36 (- well-h 4)))
-           (row-h 17)
+           (font-px (editor-effective-font-size app))
+           (font (editor-font-spec app))
+           (row-h (max 13 (+ font-px 4)))
            (vis-rows (max 1 (truncate code-h row-h)))
-           (gutter-w 34)
+           (advance (max 1 (measure-text "M" :font font)))
+           (gutter-w (max 34 (+ 10 (* 3 advance))))
            (code-x (+ well-x 2 gutter-w 4))
            (code-right (+ well-x well-w -3))
            (text-left (+ well-x 3 gutter-w))
-           (advance (max 1 (measure-text "M" :scale 1)))
            (hcols (max 16 (truncate (- code-right code-x) advance)))
            ;; One column is kept free for the cursor after the last character.
            (wrap-cols (and (editor-line-wrap-p) (max 8 (1- hcols))))
@@ -2689,8 +2801,8 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
                          (let ((pos from) (plen (length spat)))
                            (loop for hit = (search spat full :start2 pos :end2 end :test #'char-equal)
                                  while hit do
-                                   (let* ((sx (+ code-x (%row-x full from hit)))
-                                          (sw (max 8 (- (%row-x full from (+ hit plen)) (%row-x full from hit)))))
+                                   (let* ((sx (+ code-x (%row-x full from hit font)))
+                                          (sw (max 8 (- (%row-x full from (+ hit plen) font) (%row-x full from hit font)))))
                                      (when (< sx (- code-right 4))
                                        (canvas-fill-rect c sx ry (min sw (max 0 (- code-right sx))) row-h
                                                          (theme-search-bg th))
@@ -2704,8 +2816,8 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
                              (let ((lo (max from (if (= li sel-sl) sel-sc 0)))
                                    (hi (min end (if (= li sel-el) sel-ec end))))
                                (when (or (< lo hi) (and (< li sel-el) lastp (<= lo end)))
-                                 (let* ((hx1 (+ code-x (%row-x full from lo)))
-                                        (hx2 (+ code-x (%row-x full from (max lo hi))
+                                 (let* ((hx1 (+ code-x (%row-x full from lo font)))
+                                        (hx2 (+ code-x (%row-x full from (max lo hi) font)
                                                 ;; The line break itself is selected.
                                                 (if (and (< li sel-el) lastp) advance 0)))
                                         (hw (max 2 (- hx2 hx1))))
@@ -2714,13 +2826,13 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
                        ;; Gutter: the line number on a line's first row, a marker on the rest
                        (if (zerop start)
                            (canvas-draw-text c (format nil "~3D" (1+ li)) (+ well-x 4) (+ ry 1)
-                                             (if is-cur (theme-syn-kw th) (theme-muted-fg th)) :font :mono)
+                                             (if is-cur (theme-syn-kw th) (theme-muted-fg th)) :font font)
                            (canvas-draw-text c *wrap-marker* (+ well-x 4 (* 2 advance)) (+ ry 1)
-                                             (theme-muted-fg th) :font :mono))
+                                             (theme-muted-fg th) :font font))
                        ;; Matching paren highlight box
                        (when (and match-l (= li match-l) (<= from match-c) (< match-c end))
-                         (let ((px (+ code-x (%row-x full from match-c)))
-                               (pw (max 8 (measure-text "(" :scale 1))))
+                         (let ((px (+ code-x (%row-x full from match-c font)))
+                               (pw (max 8 (measure-text "(" :font font))))
                            (canvas-fill-rect c px ry pw row-h (theme-search-bg th))
                            (canvas-stroke-rect c px ry pw row-h 1 (theme-search-border th))))
                        ;; Syntax-colored spans, cut to this row
@@ -2728,18 +2840,18 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
                          (destructuring-bind (a b col) sp
                            (let ((va (max a from)) (vb (min b end)))
                              (when (< va vb)
-                               (let ((tx (+ code-x (%row-x full from va))))
+                               (let ((tx (+ code-x (%row-x full from va font))))
                                  (when (< tx (- code-right 4))
                                    (canvas-draw-text
                                     c (truncate-text (subseq full va vb)
-                                                     (max 1 (truncate (- code-right tx) 7)))
-                                    tx (+ ry 1) col :font :mono)))))))
+                                                     (max 1 (truncate (- code-right tx) (max 1 advance))))
+                                    tx (+ ry 1) col :font font)))))))
                        ;; Cursor indicator (block in Normal/Visual, thin bar in Insert)
                        (when (and cur-here (>= cur-c from))
-                         (let ((cx-pos (+ code-x (%row-x full from cur-c))))
+                         (let ((cx-pos (+ code-x (%row-x full from cur-c font))))
                            (if (eq mode :insert)
                                (canvas-fill-rect c cx-pos ry 2 (- row-h 1) (theme-ok-fg th))
-                               (canvas-stroke-rect c cx-pos ry 9 (- row-h 1) 2
+                               (canvas-stroke-rect c cx-pos ry (max 9 advance) (- row-h 1) 2
                                                    (if (member mode '(:visual :visual-line))
                                                        (bevel-ramp-hi ar)
                                                        (theme-syn-kw th)))))))))))
