@@ -12,6 +12,13 @@
    (closed :initform nil :accessor closed-p)
    (remaining :initform nil :accessor remaining-p)
    (elapsed :initform -1 :accessor last-second)
+   (palette :initform :winamp :accessor visualizer-palette)
+   (cover :initform nil :accessor current-cover)
+   (art-key :initform nil :accessor art-key)
+   (loading :initform nil :accessor loading-key)
+   (art-channel :initform (async:make-async-channel) :reader art-channel)
+   (rotation :initform 0 :accessor disc-angle)
+   (queue :initform :initial :accessor displayed-queue)
    (mode :initform :spectrum :accessor visualizer-mode)
    (analyzer :initform (make-analyzer) :reader analyzer-of)
    (stereo :initform (zeros +stereo-size+) :reader stereo-buffer)
@@ -77,16 +84,17 @@
 (defmethod ui-layout ((n lcd-text) x y w h)
   (declare (ignore x y h))
   (let ((size (measure-text (ui-label-text n) :font (lcd-font n))))
-    (setf (ticker-span n) (if (> size (- w 10)) (+ 52 size) 0))
+    (setf (ticker-span n) (if (> size (- w 14)) (+ 44 size) 0))
     (when (zerop (ticker-span n)) (setf (ticker-offset n) 0))))
 
 (defmethod ui-render ((n lcd-text) c theme root)
-  (let* ((font (lcd-font n)) (x (+ 5 (ui-draw-x n root) (- (ticker-offset n))))
+  (let* ((font (lcd-font n)) (left (+ 7 (ui-draw-x n root))) (x (- left (ticker-offset n)))
          (y (+ (ui-draw-y n root) (max 1 (floor (- (ui-h n) (if (consp font) (+ (cdr font) 3) 15)) 2))))
          (color (theme-role-color theme (lcd-role n))))
-    (canvas-draw-text c (ui-label-text n) x y color :font font)
-    (when (plusp (ticker-offset n))
-      (canvas-draw-text c (ui-label-text n) (+ x (ticker-span n)) y color :font font))))
+    (with-canvas-clip (c left (ui-draw-y n root) (max 0 (- (ui-w n) 14)) (ui-h n))
+      (canvas-draw-text c (ui-label-text n) x y color :font font)
+      (when (and (plusp (ticker-offset n)) (< (+ x (ticker-span n)) (+ left (ui-w n))))
+        (canvas-draw-text c (ui-label-text n) (+ x (ticker-span n)) y color :font font)))))
 
 (defun set-text (app id text)
   (let ((n (widget app id)))
@@ -128,86 +136,125 @@
 (defmethod ui-pointer-action ((n deck-clock) (button (eql 272)))
   (values :toggle "Elapsed / remaining"))
 
-;;; A self-contained 48 px vinyl label. Album art URLs stay data, so opening
-;;; the deck never fetches third-party images or reads a player-supplied path.
-(defclass vinyl-bay (ui-node) () (:default-initargs :min-w 52 :min-h 52))
-(defmethod ui-render ((n vinyl-bay) c theme root)
-  (let ((x (+ (ui-draw-x n root) (floor (- (ui-w n) 48) 2)))
-        (y (+ (ui-draw-y n root) (floor (- (ui-h n) 48) 2)))
-        (r (theme-chrome-ramp theme)))
-    (canvas-fill-bevel-rect c x y 48 48 (theme-gutter-bg theme)
-                            (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 2 :sunken-p t)
-    (flet ((disc (radius color)
-             (loop for dy from (- radius) to radius
-                   for dx = (isqrt (- (* radius radius) (* dy dy)))
-                   do (canvas-fill-rect c (+ x 24 (- dx)) (+ y 24 dy) (1+ (* 2 dx)) 1 color))))
-      (disc 20 (theme-muted-fg theme)) (disc 19 (theme-well-base theme))
-      (disc 16 (theme-gutter-bg theme)) (disc 14 (theme-well-base theme))
-      (disc 10 (bevel-ramp-base (theme-active-ramp theme))))
-    (canvas-draw-text c "λ" (+ x 19) (+ y 14) (bevel-ramp-fg (theme-active-ramp theme))
-                      :font '(:mono-bold . 16))))
+;;; Album-art publication is independent of transport polling. At most one
+;;; worker per deck, and only a result for the most recent key may be shown.
+(defun album-art (app)
+  (when (current-cover app) (cover-image (current-cover app))))
 
-;;; Spectrum, time trace and meters share the same audio frame.
+(defun set-cover (app cover)
+  (let ((bay (widget app :art)))
+    (setf (current-cover app) cover
+          (ui-object bay) (album-art app)
+          (ui-ptype bay) (when cover 'img:generix-image))
+    (ui-invalidate bay)
+    (ui-invalidate (widget app :scope))))
+
+(defun start-cover-load (app)
+  (let ((key (art-key app)) (dir *art-cache-dir*) (runner *art-runner*))
+    (when (and key (not (loading-key app)))
+      (setf (loading-key app) key)
+      (async:submit-async-job
+       (lambda ()
+         (let ((*art-cache-dir* dir) (*art-runner* runner))
+           (load-cover key)))
+       :name "LispAmp artwork" :channel (art-channel app) :timeout 14))))
+
+(defun sync-cover (app track)
+  (let ((key (when track (if (demo-p app) (track-queue-index track) (track-art-url track)))))
+    (unless (equal key (art-key app))
+      (setf (art-key app) key)
+      (set-cover app nil)
+      (start-cover-load app))))
+
+(defun publish-cover (app)
+  (let ((reply (first (async:channel-drain (art-channel app)))))
+    (when reply
+      (let ((key (loading-key app)))
+        (setf (loading-key app) nil)
+        (if (equal key (art-key app))
+            (when (eq :ok (car reply)) (set-cover app (second reply)))
+            (start-cover-load app))))))
+
+(defun deck-tint (app)
+  (if (current-cover app) (cover-accent (current-cover app)) #x59e5caff))
+
+(defun cycle-palette (app)
+  (let ((new (ecase (visualizer-palette app)
+               (:winamp :phosphor) (:phosphor :crimson) (:crimson :album) (:album :winamp))))
+    (setf (visualizer-palette app) new)
+    (set-text app :palette (symbol-name new))
+    (ui-invalidate (widget app :scope))
+    (ui-invalidate (widget app :beat))))
+
+(defclass beat-light (ui-node)
+  ((app :initarg :app :reader light-app))
+  (:default-initargs :min-w 16 :min-h 16))
+
+(defmethod ui-render ((n beat-light) c theme root)
+  (let* ((app (light-app n)) (on (playing-p (current-track app))))
+    (lamp c (+ (ui-draw-x n root) (floor (ui-w n) 2)) (+ (ui-draw-y n root) (floor (ui-h n) 2))
+          (theme-well-base theme) (meter-ink (visualizer-palette app) (deck-tint app) 6)
+          (if on (+ 0.20f0 (* 0.8f0 (analyzer-beat (analyzer-of app)))) 0f0))))
+
+(defclass vinyl-bay (ui-button) ((app :initarg :app :reader bay-app)))
+(defmethod ui-measure ((n vinyl-bay) w h) (declare (ignore w h)) (values 60 60))
+(defmethod ui-pointer-action ((n vinyl-bay) (button (eql 272)))
+  (values :open "Open cover in Image Viewer"))
+
+(defun blit-cover (c image x y side)
+  ;; Use the viewport's HiDPI RGBA blitter. Scale by the shorter dimension,
+  ;; then center-crop without distorting portrait or landscape artwork.
+  (let* ((w (img:image-width image)) (h (img:image-height image)) (small (min w h))
+         (rw (ceiling (* side w) small)) (rh (ceiling (* side h) small)))
+    (with-canvas-clip (c x y side side)
+      (multiple-value-bind (x0 y0 x1 y1) (generix.canvas::%clip-bounds c)
+        (generix.ui::vp-blit-image c image (- x (floor (- rw side) 2)) (- y (floor (- rh side) 2))
+                                  rw rh x0 y0 x1 y1)))))
+
+(defmethod ui-render ((n vinyl-bay) c theme root)
+  (let* ((app (bay-app n)) (image (album-art app))
+         (x (+ (ui-draw-x n root) (floor (- (ui-w n) 60) 2)))
+         (y (+ (ui-draw-y n root) (floor (- (ui-h n) 60) 2)))
+         (r (if (eq n (ui-hovered-node root)) (theme-active-ramp theme) (theme-chrome-ramp theme))))
+    (canvas-fill-bevel-rect c x y 60 60 (theme-gutter-bg theme)
+                            (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 2 :sunken-p t)
+    (if image
+        (blit-cover c image (+ x 2) (+ y 2) 56)
+        (let ((cx (+ x 30)) (cy (+ y 30)) (angle (disc-angle app)))
+          (disc c cx cy 24 (theme-muted-fg theme))
+          (disc c cx cy 23 (theme-well-base theme))
+          (disc c cx cy 19 (theme-gutter-bg theme))
+          (disc c cx cy 17 (theme-well-base theme))
+          (dotimes (i 7)
+            (let ((p (logand 2047 (+ angle (* i 13)))))
+              (disc c (+ cx (round (* 20 (aref *sine-table* p))))
+                    (+ cy (round (* 20 (aref *sine-table* (logand 2047 (+ p 512))))))
+                    1 (mix-ink (theme-well-base theme) (theme-well-fg theme) (/ (1+ i) 9f0)))))
+          (disc c cx cy 11 (bevel-ramp-base (theme-active-ramp theme)))
+          (canvas-draw-text c "λ" (- cx 5) (- cy 10) (bevel-ramp-fg (theme-active-ramp theme))
+                            :font '(:mono-bold . 16))))))
+
 (defclass ui-spectrum-scope (ui-button)
   ((app :initarg :app :reader scope-app))
-  (:default-initargs :min-h 88 :weight 1))
-(defmethod ui-measure ((n ui-spectrum-scope) w h) (declare (ignore w h)) (values 210 88))
+  (:default-initargs :min-h 94 :weight 1))
+(defmethod ui-measure ((n ui-spectrum-scope) w h) (declare (ignore w h)) (values 210 94))
 (defmethod ui-pointer-action ((n ui-spectrum-scope) (button (eql 272)))
   (values :cycle "Spectrum / scope / VU / off"))
 
-(defun meter-ink (theme index)
-  (cond ((>= index 14) (theme-err-fg theme)) ((>= index 10) (theme-warn-fg theme))
-        (t (theme-ok-fg theme))))
-
-(defun paint-spectrum (a c theme x y w h)
-  (let ((step (max 2 (floor w 20))) (bands (analyzer-bands a)) (caps (analyzer-caps a)))
-    (incf x (floor (- w (* 20 step)) 2))
-    (dotimes (i 20)
-      (let ((px (+ x (* i step))) (level (round (* 18 (aref bands i))))
-            (cap (aref caps i)))
-        (dotimes (j 18)
-          (let ((top (floor (* h (- 17 j)) 18)) (bottom (floor (* h (- 18 j)) 18)))
-            (canvas-fill-rect c px (+ y top) (- step 2) (max 1 (- bottom top 1))
-                              (if (< j level) (meter-ink theme j) (theme-gutter-bg theme)))))
-        (when (plusp cap)
-          (canvas-fill-rect c px (+ y h -2 (- (round (* (- h 2) cap))))
-                            (- step 2) 2 (theme-well-fg theme)))))))
-
-(defun paint-scope (a c theme x y w h)
-  (let* ((wave (analyzer-wave a)) (mid (+ y (floor h 2))) (previous mid))
-    (canvas-fill-rect c x mid w 1 (theme-muted-fg theme))
-    (dotimes (i w)
-      (let* ((p (* 127 i)) (j (floor p w)) (alpha (/ (float (mod p w) 1f0) w))
-             (sample (+ (* (- 1f0 alpha) (aref wave j)) (* alpha (aref wave (1+ j)))))
-             (next (- mid (round (* 0.47f0 h sample)))))
-        (canvas-fill-rect c (+ x i) (min previous next) 1 (+ 2 (abs (- next previous)))
-                          (theme-ok-fg theme))
-        (setf previous next)))))
-
-(defun paint-vu (a c theme x y w h)
-  (let ((levels (analyzer-levels a)) (step (max 3 (floor (- w 18) 36))))
-    (dotimes (channel 2)
-      (let ((top (+ y (* channel (floor h 2)))) (height (- (floor h 2) 4)))
-        (canvas-draw-text c (if (zerop channel) "L" "R") x (+ top 4) (theme-well-fg theme) :font :mono)
-        (dotimes (j 36)
-          (canvas-fill-rect c (+ x 16 (* step j)) top (- step 2) height
-                            (if (< j (* 36 (aref levels (+ 2 channel))))
-                                (meter-ink theme (floor j 2)) (theme-gutter-bg theme))))
-        (canvas-fill-rect c (+ x 16 (round (* 35 step (aref levels channel)))) top
-                          3 height (theme-warn-fg theme))))))
-
 (defmethod ui-render ((n ui-spectrum-scope) c theme root)
   (let* ((app (scope-app n)) (a (analyzer-of app)) (mode (visualizer-mode app))
+         (palette (visualizer-palette app)) (tint (deck-tint app)) (ink (meter-ink palette tint 6))
          (x (+ 4 (ui-draw-x n root))) (y (ui-draw-y n root)) (w (- (ui-w n) 8)) (h (- (ui-h n) 20)))
-    (when (and (> w 40) (> h 15))
+    (when (and (> w 80) (> h 45))
       (ecase mode
-        (:spectrum (paint-spectrum a c theme x y w h))
-        (:scope (paint-scope a c theme x y w h))
-        (:vu (paint-vu a c theme x y w h))
+        (:spectrum (paint-spectrum a c theme x y w h palette tint))
+        (:scope (paint-scope a c theme x y w h ink))
+        (:vu (paint-vu a c x y w h ink))
         (:off (canvas-draw-text c "VISUALIZER OFF" (+ x 5) (+ y 10) (theme-muted-fg theme) :font :mono)))
       (canvas-draw-text c (ecase mode (:spectrum "SPECTRUM   20 BAND") (:scope "SCOPE   128 SAMPLES")
-                              (:vu "VU   PEAK / RMS") (:off "Click to enable"))
+                              (:vu "VU   STEREO") (:off "Click to enable"))
                         x (+ y h 3) (theme-muted-fg theme) :font :mono-small)
+      (canvas-fill-rect c (+ x w -38) (+ y h 7) 15 4 ink)
       (canvas-draw-text c "V" (+ x w -11) (+ y h 3) (theme-syn-kw theme) :font :mono-small))))
 
 ;;; Session history and pinned player locations.
@@ -215,7 +262,7 @@
 (defmethod ui-measure ((n deck-list) w h) (declare (ignore w h)) (values 100 84))
 
 (defclass history-chip (ui-presentation-chip) ())
-(defmethod ui-measure ((n history-chip) w h) (declare (ignore w h)) (values 240 27))
+(defmethod ui-measure ((n history-chip) w h) (declare (ignore w h)) (values 176 27))
 (defmethod ui-pointer-action ((n history-chip) (button (eql 272))) (values :inspect "Inspect track"))
 (defmethod ui-pointer-action ((n history-chip) (button (eql 274))) (values :splice "Insert in Workbench REPL"))
 
@@ -304,6 +351,27 @@
            (message-line app "Pinned in this session")
            (ui-focus (ui-app-root app) nil)))))
 
+(defun search-ytm (app)
+  (let* ((field (widget app :url)) (url (ytm-search-url (ui-value field))))
+    (if (and url (ytm-url-p url))
+        (progn
+          (ui-focus (ui-app-root app) nil)
+          (open-ytm app (make-audio-bookmark :url url :kind :search :label (ui-value field))))
+        (message-line app "Enter a search term or a YouTube Music URL"))))
+
+(defun sync-queue (app queue)
+  (unless (equalp queue (displayed-queue app))
+    (let ((items (widget app :queue)))
+      (setf (displayed-queue app) queue)
+      (ui-rebuild-children items
+        (if queue
+            (loop for track in queue collect
+              (make-instance 'ui-presentation-chip :object track :ptype 'audio-track
+                             :text (track-title track) :min-h 27
+                             :action (lambda (n) (request-deck app :jump (ui-object n)))))
+            (list (label "No visible tracks"))))
+      (setf (ui-scroll-y (ui-parent items)) 0))))
+
 (defun source-key (app source)
   (let ((key (button app source
                      (etypecase source
@@ -323,17 +391,19 @@
 
 (defun build-drawer (app)
   (let* ((history (list-pane app :history "Session history"))
-         (pins (list-pane app :pins "Pinned YT Music mixes & playlists"))
-         (lists (row history pins))
+         (queue (list-pane app :queue "Up Next"))
+         (pins (list-pane app :pins "Pinned YTM mixes"))
+         (lists (row history queue pins))
          (url (register-widget app :url
                 (make-instance 'ui-text-input :id :url :weight 1
-                               :action (lambda (n) (declare (ignore n)) (pin-url app))))))
-    (setf (ui-weight lists) 1 (ui-weight history) 2)
+                               :action (lambda (n) (declare (ignore n)) (search-ytm app))))))
+    (setf (ui-weight lists) 1 (ui-weight history) 3 (ui-weight queue) 2)
     (register-widget app :drawer
       (make-instance 'ui-vstack :id :drawer :visible-p nil :weight 1 :gap 6 :padding 4 :raised-p t
         :children (list (apply #'row (label "Source")
                                (mapcar (lambda (s) (source-key app s)) (sources app)))
-                        lists (row (label "YouTube Music URL") url
+                        lists (row (label "Quick Search") url
+                                   (button app :search "Search YTM" (lambda () (search-ytm app)))
                                    (button app :pin "+ Pin URL" (lambda () (pin-url app)))))))))
 
 ;;; Publication. The worker never changes UI nodes. The poller has no timer,
@@ -367,10 +437,16 @@
 (defun sync-monitor (app)
   (if (and (visualizing-p app) (not (demo-p app)))
       (unless (current-tap app)
-        (setf (current-tap app) (funcall (tap-factory app)))
+        ;; Avoid matching a browser while following an unrelated MPRIS player.
+        (let* ((backend (lispamp-backend app))
+               (*pw-target* (if (and (eq :auto *pw-target*) (typep backend 'mpris-cockpit-backend)
+                                     (zerop (browser-score (string-downcase (or (player-instance backend) "")))))
+                                nil *pw-target*)))
+          (setf (current-tap app) (funcall (tap-factory app))))
         (tap-start (current-tap app)))
       (detach-tap app))
   (unless (visualizing-p app) (reset-analyzer (analyzer-of app)))
+  (ui-invalidate (widget app :beat))
   (ui-invalidate (widget app :scope)))
 
 (defun cycle-visualizer (app)
@@ -380,13 +456,23 @@
 
 (defun publish-state (app track)
   (let* ((b (lispamp-backend app)) (playing (playing-p track))
-         (name (if track (track-text track) "Select a player or open YouTube Music"))
+         ;; Give the first title a clean leading pause before the album scrolls in.
+         (name (if track
+                   (if (plusp (length (track-album track)))
+                       (format nil "~A            (~A)" (short-caption track) (track-album track))
+                       (short-caption track))
+                   "Select a player or open YouTube Music"))
          (volume (round (* 100 (deck-volume b)))))
     (setf (current-track app) track)
     (when track
       (setf (await-player app) nil)
       (remember-track app track))
     (dolist (source (sources app)) (setf (ui-value (widget app source)) (eq b source)))
+    (sync-cover app track)
+    (sync-queue app (deck-queue b))
+    (setf (ui-enabled-p (widget app :like)) (and track (not (typep b 'mpris-cockpit-backend)))
+          (ui-value (widget app :like)) (deck-liked-p b))
+    (set-text app :like (if (deck-liked-p b) "Liked" "Like"))
     (set-text app :ticker name)
     (set-text app :mini-track (if track (short-caption track) (source-name b)))
     (set-text app :source (source-name b))
@@ -414,6 +500,7 @@
     (:pause (deck-pause b)) (:stop (deck-stop b)) (:next (deck-next b)) (:prev (deck-prev b))
     (:seek (deck-seek b arg)) (:volume (deck-set-volume b arg))
     (:shuffle (deck-toggle-shuffle b)) (:repeat (deck-toggle-repeat b))
+    (:like (deck-toggle-like b)) (:jump (deck-jump b arg))
     (:focus (deck-focus-surface b)) (:open (deck-open-bookmark b arg)))
   (values (deck-poll-state b)))
 
@@ -473,8 +560,10 @@
       (cond ((plusp (ticker-hold ticker)) (decf (ticker-hold ticker)))
             (t
              (setf (ticker-offset ticker) (mod (1+ (ticker-offset ticker)) (ticker-span ticker)))
-             (when (zerop (ticker-offset ticker)) (setf (ticker-hold ticker) 54))
              (ui-invalidate ticker))))
+    (unless (or (album-art app) (shaded-p app))
+      (setf (disc-angle app) (logand 2047 (+ 15 (disc-angle app))))
+      (ui-invalidate (widget app :art)))
     (when (visualizing-p app)
       (let ((tap (current-tap app)) (stereo (stereo-buffer app)))
         (when (and (typep tap 'pw-tap) (tap-problem tap)) (message-line app (tap-problem tap)))
@@ -482,12 +571,14 @@
                   (mock-excitation stereo (incf (demo-frame app)) (deck-volume b))
                   (and tap (tap-snapshot tap stereo)))
           (analyze-frame (analyzer-of app) stereo)
+          (ui-invalidate (widget app :beat))
           (ui-invalidate (widget app :scope)))))))
 
 (defun poll-decks (session)
   (dolist (w (session:session-native-windows session))
     (let ((app (win:native-window-app w)))
       (when (and (typep app 'lispamp-app) (not (closed-p app)))
+        (when (loading-key app) (publish-cover app))
         ;; A user can resume playback in the browser. Refresh once on
         ;; returning to the deck, without polling a paused player on a timer.
         (unless (demo-p app)
@@ -512,7 +603,7 @@
   (dolist (w (session:session-native-windows session))
     (let ((app (win:native-window-app w)))
       (when (and (typep app 'lispamp-app) (not (closed-p app))
-                 (or (busy-p app) (playing-p (current-track app))))
+                 (or (busy-p app) (loading-key app) (playing-p (current-track app))))
         (return t)))))
 
 (defmethod win:app-window-closing :before ((app lispamp-app) w)
@@ -585,13 +676,23 @@
   (make-instance 'ui-vstack :padding 9 :gap 7 :well-p t :weight 4
     :children
     (list (row (lcd app :source "NYXT · YTM" :font :mono-bold :role :kw :width 105)
-               (lcd app :playing "STANDBY" :role :ok :width 92 :weight 0))
+               (lcd app :palette "WINAMP" :role :muted :width 94 :weight 0)
+               (register-widget app :beat (make-instance 'beat-light :app app))
+               (lcd app :playing "STANDBY" :role :ok :width 85 :weight 0))
           (lcd app :ticker "LispAmp" :role :ok :font '(:mono-bold . 18) :height 34)
-          (row (make-instance 'vinyl-bay)
+          (row (register-widget app :art
+                 (make-instance 'vinyl-bay :app app :id :art
+                   :action (lambda (n)
+                             (declare (ignore n))
+                             (when (album-art app)
+                               (invoke-command 'generix.image-studio:open-image-viewer (album-art app))))))
                (make-instance 'ui-vstack :weight 1 :gap 1 :padding 2
                  :children (list (lcd app :format "48 kHz · STEREO · CL-FFT" :role :num :font :mono-bold)
-                                 (lcd app :vol-text "VOL  75" :role :well))))
-          (lcd app :hint "SPACE play    N / P skip    V visualizer    S shade" :font :mono-small :role :muted))))
+                                 (lcd app :vol-text "VOL  75" :role :well)))
+               (make-instance 'ui-vstack :gap 4 :padding 2
+                 :children (list (button app :like "Like" (lambda () (request-deck app :like)) :width 64)
+                                 (button app :col "Col" (lambda () (cycle-palette app))))))
+          (lcd app :hint "SPACE play   N / P skip   V view   C color   S shade" :font :mono-small :role :muted))))
 
 (defun build-main (app)
   (let* ((face (row (make-meter-bank app) (make-track-bank app)))
@@ -662,6 +763,7 @@
            (#x20 (request-deck app :play-pause))
            (#x6e (request-deck app :next)) (#x70 (request-deck app :prev))
            (#x73 (toggle-shade app)) (#x76 (cycle-visualizer app))
+           (#x63 (cycle-palette app))
            (#x6c (toggle-drawer app)) (#x79 (open-ytm app))
            ((#x2b #xffab) (volume-step app 0.05f0)) ((#x2d #xffad) (volume-step app -0.05f0))
            (otherwise (return-from win:app-handle-key (call-next-method))))
@@ -686,7 +788,7 @@
   (let* ((*initial-backend* backend) (win (session:open-session-tool 'lispamp)))
     (when win
       (let* ((engine (session:session-engine session:*active-session*))
-             (height 350) (width (max 640 (min 860 (- (wm:engine-output-width engine) 32)))))
+             (height 350) (width (max 640 (min 924 (- (wm:engine-output-width engine) 32)))))
         (wm:engine-set-floating engine (wm:surface-entry-id (win:window-entry win)) t
                                 :width width :height height :y 62))
       win)))

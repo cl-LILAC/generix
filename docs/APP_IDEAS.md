@@ -66,6 +66,14 @@ All desktop apps live under `apps/<name>/` as standalone ASDF subsystems (`gener
 
 ## System, Media & Everyday Utilities
 
+### System Agent Bus, Global Generix MCP & Merge Master (`generix/agent-bus`)
+- **Goal:** Always-on desktop-level MCP bus, SIDE2-independent agent session discovery, and serialized **Merge Master** worktree train for multi-agent repos, paired with a distinct **`Agent Bus`** mode inside Super-Workbench (separate from Side2 so it works for users who don't use Side2).
+- **Lisp Machine Twist:**
+  - Any loaded Generix subsystem or app dynamically registers tools via `register-bus-tool` on ONE system-wide Unix-socket MCP daemon (`scripts/generix-mcp`), federating compositor (`sys_*`), agent registry (`bus_*`), Merge Master (`merge_*`), and Workbench (`wb_*`) tools.
+  - Passive `/proc` agent discovery + explicit MCP registration tracks live `claude`/`codex`/`agy`/`opencode` sessions, worktrees, branches, and dirty files.
+  - **Merge Master** scans all repo worktrees, renders a live File-Overlap Conflict Radar (clicking a file jumps straight to Workbench Editor), and coordinates a persistent per-repo serialized merge queue (`[Claim Next]`, `[Promote]`, `[Hold]`, `[Rebase main]`, `[Merge -> main]`).
+- **Explicit Exceptions:** Invokes `git` CLI via `generix.async:run-bounded-command` for worktree inspection, rebase, and fast-forward merge; thin Python stdio<->Unix-socket bridge (`scripts/generix-mcp`).
+
 ### Generix Epoch (Snapshot Manager & World Timeline — Btrfs GUI)
 - **Goal:** Native GUI for Btrfs (the planned default filesystem for `lilac-os`) covering subvolumes, scheduled/manual snapshots, read-only diff inspection, `btrfs send/receive` backups, scrub/balance status, and bootable rollback.
 - **Lisp Machine Twist:** Directly realizes `lilac-os` Pillar 2 (*Persistent, Rollbackable World*) by pairing **Btrfs filesystem snapshots** with **Generix config states and SBCL world generations** into one unified **World Timeline**. Users can inspect snapshot diffs as live `fs-entry` presentations, open historical files side-by-side in Workbench, and annotate/tag generations before risky changes.

@@ -449,8 +449,8 @@
         (when (and (< pos len) (ws-p (aref data pos))) (incf pos))
         (let* ((ch (if (string= magic "P6") 3 1))
                (need (* w h ch))
-               (rgba (make-array (* 4 w h) :element-type '(unsigned-byte 8))))
-          (when (> (+ pos need) len) (img-error "truncated PNM body"))
+               (rgba (if (> (+ pos need) len) (img-error "truncated PNM body")
+                         (make-array (* 4 w h) :element-type '(unsigned-byte 8)))))
           (dotimes (i (* w h))
             (let ((di (* 4 i)))
               (if (= ch 3)
@@ -490,16 +490,21 @@
                     ((generix.protocol:find-executable-in-path "convert")
                      (list "convert" native "png32:-"))
                     ((generix.protocol:find-executable-in-path "ffmpeg")
-                     (list "ffmpeg" "-v" "error" "-i" native "-frames:v" "1" "-f" "image2pipe" "-vcodec" "png" "-"))
+                     (list "ffmpeg" "-v" "error" "-threads" "1" "-i" native "-frames:v" "1"
+                           "-threads" "1" "-f" "image2pipe" "-vcodec" "png" "-"))
                     (t nil))))
     (unless cmd
       (img-error "unsupported format for ~A (install magick or ffmpeg for JPEG/WebP)" path))
-    (multiple-value-bind (out err code)
-        (uiop:run-program cmd :output :bytes :error-output :string :ignore-error-status t)
-      (unless (and (zerop code) (plusp (length out)))
+    (multiple-value-bind (out err code truncated)
+        (generix.async:run-bounded-command cmd :binary-output t :timeout 5 :output-limit (* 64 1024 1024))
+      (unless (and (zerop code) (not truncated) (plusp (length out)))
         (img-error "external decode failed (~D): ~A" code err))
       (let ((img (decode-png-octets out :path path :name (file-namestring path))))
-        (setf (image-format img) (intern (string-upcase (or (pathname-type path) "IMG")) :keyword))
+        ;; Extensionless cache files and unique download suffixes must not
+        ;; intern arbitrary names into the keyword package.
+        (setf (image-format img) (or (find (pathname-type path) '(:jpg :jpeg :webp :gif)
+                                          :test #'string-equal)
+                                    :img))
         img))))
 
 (defun load-image-file (path)

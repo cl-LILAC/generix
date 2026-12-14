@@ -3,12 +3,15 @@
   (:use #:cl #:generix.protocol #:generix.ui #:generix.canvas #:generix.theme)
   (:local-nicknames (#:agent #:generix.agentic) (#:async #:generix.async)
                     (#:nyxt #:generix.nyxt-bridge) (#:session #:generix.session)
-                    (#:win #:generix.windows) (#:wm #:generix.tier1))
+                    (#:win #:generix.windows) (#:wm #:generix.tier1)
+                    (#:img #:generix.image) (#:json #:generix.json))
   (:export
    #:audio-track #:make-audio-track #:track-title #:track-artist #:track-album
    #:track-duration-sec #:track-position-sec #:track-art-url #:track-source-name #:track-playing-p
    #:audio-bookmark #:make-audio-bookmark #:bookmark-label #:bookmark-url #:bookmark-kind
    #:audio-source #:source-name #:audio-deck-protocol #:deck-poll-state #:deck-track
+   #:*art-cache-dir* #:dominant-accent #:visualizer-palette #:album-art #:ytm-search-url
+   #:deck-liked-p #:deck-toggle-like #:deck-queue #:deck-jump
    #:deck-volume #:deck-status #:deck-shuffle-p #:deck-repeat-p
    #:deck-play-pause #:deck-play #:deck-pause #:deck-stop #:deck-next #:deck-prev
    #:deck-seek #:deck-set-volume #:deck-toggle-shuffle #:deck-toggle-repeat
@@ -37,18 +40,22 @@ POLL-STATE returns the current track or NIL. Seek is absolute in seconds and vol
   (:generic deck-set-volume (backend fraction))
   (:generic deck-toggle-shuffle (backend))
   (:generic deck-toggle-repeat (backend))
+  (:generic deck-toggle-like (backend))
+  (:generic deck-jump (backend track))
   (:generic deck-focus-surface (backend))
   (:generic deck-open-bookmark (backend bookmark)))
 
 (defstruct (audio-track (:conc-name track-))
   (title "") (artist "") (album "") (duration-sec 0) (position-sec 0)
-  art-url (source-name "") playing-p)
+  art-url (source-name "") playing-p queue-index)
 (defstruct (audio-bookmark (:conc-name bookmark-)) label url (kind :playlist))
 
 (defclass audio-source ()
   ((name :initarg :name :reader source-name)
    (track :initform nil :accessor deck-track)
    (volume :initarg :volume :initform 0.75f0 :accessor deck-volume)
+   (liked :initform nil :accessor deck-liked-p)
+   (queue :initform nil :accessor deck-queue)
    (shuffle :initform nil :accessor deck-shuffle-p)
    (repeat :initform nil :accessor deck-repeat-p)
    (status :initform "" :accessor deck-status)))

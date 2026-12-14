@@ -117,6 +117,7 @@
    (eval-queue         :initform nil :accessor %session-eval-queue)
    ;; Common session state
    (display-name       :initarg :display-name       :initform "" :accessor session-display-name)
+   (bus-stop           :initform nil :accessor session-bus-stop)
    (running-p          :initarg :running-p          :initform nil :accessor session-running-p)
    (repl-thread        :initarg :repl-thread        :initform nil :accessor session-repl-thread)
    (repl-socket        :initarg :repl-socket        :initform nil :accessor session-repl-socket)
@@ -2064,6 +2065,14 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
                       (fn (and pkg (find-symbol "NYXT-START-EVENT-LISTENER" pkg))))
                  (when (and fn (fboundp fn))
                    (ignore-errors (funcall fn :sync-if-present-p t))))
+               ;; Optional subsystem. Leave a manually started bus to its owner.
+               (let ((pkg (find-package :generix.agent-bus)))
+                 (when (and pkg (fboundp (find-symbol "START-AGENT-BUS-SERVER" pkg))
+                            (not (funcall (find-symbol "AGENT-BUS-RUNNING-P" pkg))))
+                   (handler-case
+                       (progn (funcall (find-symbol "START-AGENT-BUS-SERVER" pkg))
+                              (setf (session-bus-stop session) (find-symbol "STOP-AGENT-BUS-SERVER" pkg)))
+                     (error (e) (format *error-output* "~&Agent bus unavailable. ~A~%" e)))))
                (let* ((wb-pkg (find-package :generix.workbench))
                       (wb-fn (and wb-pkg (find-symbol "START-WORKBENCH-MCP-SERVER" wb-pkg))))
                  (when (and wb-fn (fboundp wb-fn))
@@ -2098,6 +2107,9 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
               (%eval-request-error-string req) "Session shutting down"))
       (setf (%session-eval-queue session) nil)
       (sb-thread:condition-broadcast (%session-eval-cond session)))
+    (when (session-bus-stop session)
+      (ignore-errors (funcall (session-bus-stop session)))
+      (setf (session-bus-stop session) nil))
     (dolist (wk (list-workers))
       (ignore-errors (destroy-worker wk)))
     (dolist (nw (copy-list (session-native-windows session)))

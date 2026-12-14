@@ -1,0 +1,296 @@
+;;;; make test-agent-bus. No display, external agent or user's queue required.
+(require :asdf)
+(asdf:load-asd (truename (merge-pathnames "../generix.asd" *load-truename*)))
+(asdf:load-system "generix/agent-bus")
+(load (merge-pathnames "test-helpers.lisp" *load-truename*))
+
+(defpackage #:generix.agent-bus-tests
+  (:use #:cl #:generix.agent-bus #:generix.test-helpers)
+  (:local-nicknames (#:bus #:generix.agent-bus) (#:agent #:generix.agentic)
+                    (#:proto #:generix.protocol) (#:net #:sb-bsd-sockets)
+                    (#:session #:generix.session))
+  (:import-from #:generix.json #:parse-json)
+  (:import-from #:generix.lsp #:encode-json))
+(in-package #:generix.agent-bus-tests)
+
+(defun field (obj &rest path)
+  (reduce (lambda (v k) (gethash k v)) path :initial-value obj))
+
+(defun rpc (method &optional params)
+  (let* ((request (bus::object "jsonrpc" "2.0" "method" method "id" "client-1"
+                               "params" (or params (bus::object))))
+         (reply (parse-json (handle-bus-mcp-json-line (encode-json request)))))
+    (assert (equal "client-1" (gethash "id" reply)))
+    reply))
+
+(defun call-result (name &rest fields)
+  (rpc "tools/call" (bus::object "name" name "arguments" (apply #'bus::object fields))))
+
+(defun tool (name &rest fields)
+  (let* ((reply (apply #'call-result name fields)) (result (field reply "result")))
+    (when (gethash "error" reply) (error "~A" (field reply "error" "message")))
+    (when (eq t (field result "isError")) (error "~A" (field (aref (field result "content") 0) "text")))
+    (field result "structuredContent")))
+
+(defun check-record (row)
+  (run-check (format nil "Presentation, inspector and agent packet for ~S" (type-of row))
+    (let ((pane (make-instance 'generix.apps::item-list))
+          (packet (agent:serialize-for-agent row :detail-level :standard)))
+      (proto:inspect-object row pane)
+      (multiple-value-bind (kind label) (proto:present-object row)
+        (and (eq kind (type-of row)) (proto:find-presentation-type kind) (plusp (length label))
+             (generix.apps::list-model pane) (typep packet 'agent:agent-context-packet)
+             (string= (symbol-name (agent:packet-kind packet)) (symbol-name kind))
+             (agent:packet-fields packet))))))
+
+(defun mcp-tests ()
+  (run-check "MCP handshake, notifications and ping"
+    (and (equal "2025-06-18" (field (rpc "initialize") "result" "protocolVersion"))
+         (null (handle-bus-mcp-json-line "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"))
+         (hash-table-p (field (rpc "ping") "result"))))
+  (run-check "Parse errors, unknown methods, unknown tools and invalid parameters"
+    (and (= -32700 (field (parse-json (handle-bus-mcp-json-line "{")) "error" "code"))
+         (= -32601 (field (rpc "missing") "error" "code"))
+         (= -32602 (field (call-result "unknown") "error" "code"))
+         (= -32602 (field (call-result "bus_register_agent" "id" 123) "error" "code"))))
+  (let* ((catalog (field (rpc "tools/list") "result" "tools"))
+         (names (map 'list (lambda (d) (field d "name")) catalog)))
+    (run-check "All system and merge tools plus federated Workbench names appear once"
+      (and (= (length names) (length (remove-duplicates names :test #'equal)))
+           (every (lambda (name) (member name names :test #'equal))
+                  '("sys_status" "sys_list_windows" "sys_focus_window" "sys_notify" "sys_list_apps"
+                    "sys_launch_app" "bus_register_agent" "bus_unregister_agent" "bus_list_agents"
+                    "bus_post_event" "bus_list_events" "merge_scan_worktrees" "merge_overlaps"
+                    "merge_queue_status" "merge_queue_enqueue" "merge_queue_claim"
+                    "merge_queue_release" "merge_queue_reorder" "wb_status")))))
+  (let ((custom (register-bus-tool "wb_status" "Local override" (bus::schema)
+                                 (lambda (args) (declare (ignore args)) (bus::object "local" t))
+                                 :namespace "extension")))
+    (unwind-protect
+         (progn
+           (run-check "Local registration wins a collision and records calls"
+             (and (equal (list custom) (list-bus-tools :namespace "extension"))
+                  (eq t (field (tool "wb_status") "local")) (= 1 (bus-tool-call-count custom))))
+           (check-record custom))
+      (unregister-bus-tool "wb_status"))
+    (run-check "Unregister restores the federated tool"
+      (find "wb_status" (list-bus-tools :namespace "wb") :key #'bus-tool-name :test #'equal)))
+  (run-check "Status and application discovery work without a display"
+    (let ((status (tool "sys_status")))
+      (and (zerop (field status "window_count")) (equalp #() (field status "outputs"))
+           (zerop (field status "merge_train" "total"))
+           (plusp (length (field (tool "sys_list_apps") "apps")))
+           (equalp #() (field (tool "sys_list_windows") "windows"))
+           (eq t (field (call-result "sys_focus_window" "title" "absent") "result" "isError"))
+           (eq t (field (call-result "sys_launch_app" "name" "absent") "result" "isError")))))
+  (run-check "Notification tool creates a Generix toast"
+    (let ((id (field (tool "sys_notify" "summary" "Train ready") "id")))
+      (prog1 (find id (generix.notifications:list-notifications) :key #'generix.notifications:notification-id)
+        (generix.notifications:dismiss-notification id))))
+  (bus-clear-events)
+  (tool "bus_register_agent" "id" "explicit" "harness" "codex" "state" "waiting" "pid" 123)
+  (run-check "MCP registration merges a passive record by PID and retains declared state"
+    (let ((found (make-instance 'bus-agent :id "proc:123" :source :proc :pid 123
+                                :worktree "/fixture" :branch "topic")))
+      (bus::refresh-processes (list found))
+      (let ((rows (field (tool "bus_list_agents") "agents")))
+        (and (= 1 (length rows)) (equal "topic" (field (aref rows 0) "branch"))
+             (equal "waiting" (field (aref rows 0) "state"))))))
+  (check-record (first (bus-list-agents)))
+  (tool "bus_post_event" "source" "explicit" "summary" "Review λ" "kind" "merge")
+  (check-record (first (bus-list-events)))
+  (run-check "Events are newest first, bounded, and agents can be removed"
+    (and (equal "Review λ" (bus-event-summary (first (bus-list-events))))
+         (= 2 (length (field (tool "bus_list_events" "limit" 2) "events")))
+         (eq t (field (tool "bus_unregister_agent" "id" "explicit") "removed"))
+         (null (bus-list-agents))))
+  (run-check "Executable detection ignores arbitrary arguments"
+    (and (eq :claude (bus::command-harness "/usr/bin/claude"))
+         (eq :agy (bus::command-harness "/usr/local/bin/agy"))
+         (eq :codex (bus::command-harness (format nil "/bin/node~C/opt/bin/codex.js~C--help"
+                                                   (code-char 0) (code-char 0))))
+         (eq :opencode (bus::command-harness "opencode"))
+         (null (bus::command-harness (format nil "grep~Ccodex" (code-char 0)))))))
+
+(defun socket-tests (dir)
+  (let ((path (namestring (merge-pathnames "bus.sock" dir))))
+    (unwind-protect
+         (progn
+           (start-agent-bus-server :socket-path path)
+           (run-check "Socket is private, running and idempotent"
+             (and (agent-bus-running-p) (equal path (agent-bus-socket-path))
+                  (start-agent-bus-server :socket-path path)
+                  (= #o600 (logand #o777 (sb-posix:stat-mode (sb-posix:stat path))))))
+           (run-check "Multiple newline requests, notification and UTF-8 over one socket"
+             (let ((client (make-instance 'net:local-socket :type :stream)))
+               (unwind-protect
+                    (progn
+                      (net:socket-connect client path)
+                      (with-open-stream (io (net:socket-make-stream client :input t :output t :timeout 4
+                                                                           :element-type 'character
+                                                                           :external-format :utf-8))
+                        (write-line "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}" io)
+                        (write-line "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}" io)
+                        (write-line "{\"jsonrpc\":\"2.0\",\"id\":\"λ\",\"method\":\"tools/call\",\"params\":{\"name\":\"sys_status\"}}" io)
+                        (finish-output io)
+                        (let ((first (parse-json (read-line io))) (second (parse-json (read-line io))))
+                          (and (= 1 (field first "id")) (equal "λ" (field second "id"))
+                               (eq :false (field second "result" "isError"))))))
+                 (ignore-errors (net:socket-close client))))))
+      (stop-agent-bus-server))
+    (run-check "Stop joins listener and removes the socket"
+      (and (not (agent-bus-running-p)) (not (probe-file path)) (null (stop-agent-bus-server))))
+    (with-open-file (out path :direction :output) (write-line "keep" out))
+    (run-check "An existing regular file is never replaced"
+      (and (not (ignore-errors (start-agent-bus-server :socket-path path)))
+           (equal '("keep") (uiop:read-file-lines path))))))
+
+(defun put-file (tree file text)
+  (with-open-file (out (format nil "~A/~A" tree file) :direction :output :if-exists :supersede)
+    (write-line text out)))
+
+(defun commit-file (tree file text)
+  (put-file tree file text)
+  (bus::git! tree "add" "--" file)
+  (bus::git! tree "commit" "-qm" text))
+
+(defun concurrent-claims (repo)
+  (let* ((store *merge-train-store-path*)
+         (workers (loop repeat 6 collect
+                    (sb-thread:make-thread
+                     (lambda ()
+                       (let ((*merge-train-store-path* store))
+                         (merge-queue-claim-next repo :agent-id "integrator")))))))
+    (remove nil (mapcar #'sb-thread:join-thread workers))))
+
+(defun train-tests (dir)
+  (let* ((repo (namestring (merge-pathnames "main" dir)))
+         (one (namestring (merge-pathnames "tree one" dir)))
+         (two (namestring (merge-pathnames "tree two" dir)))
+         (three (namestring (merge-pathnames "tree three" dir))))
+    (ensure-directories-exist (uiop:ensure-directory-pathname repo))
+    (bus::git! repo "init" "-q" "-b" "main")
+    (bus::git! repo "config" "user.email" "bus@example.test")
+    (bus::git! repo "config" "user.name" "Merge Master Tests")
+    (bus::git! repo "config" "commit.gpgSign" "false")
+    (commit-file repo "Makefile" "MODE = base")
+    (loop for tree in (list one two three) for name in '("one" "two" "three")
+          do (bus::git! repo "worktree" "add" "-q" "-b" name tree "main"))
+    (commit-file one "Makefile" "MODE = one")
+    (commit-file two "second file.txt" "Independent change")
+    (commit-file three "Makefile" "MODE = three")
+    (run-check "Passive Git resolution follows a linked checkout's commondir"
+      (equal (list repo two "two") (multiple-value-list (bus::git-location two))))
+    (put-file two "draft notes" "dirty")
+    (let* ((trees (scan-repo-worktrees repo)) (overlaps (compute-worktree-overlaps trees))
+           (second (find "two" trees :test #'equal :key #'wt-branch)))
+      (run-check "Four checkouts, divergence, committed paths, dirty and untracked paths"
+        (and (= 4 (length trees)) (= 1 (count-if #'wt-main-p trees))
+             (= 1 (wt-dirty-count second)) (= 1 (wt-ahead second)) (zerop (wt-behind second))
+             (equal '("draft notes" "second file.txt") (wt-touched-files second))))
+      (run-check "Both Lisp and MCP report Makefile overlap"
+        (and (equal '("Makefile") (mapcar #'overlap-file overlaps))
+             (equal '("one" "three") (overlap-worktrees (first overlaps)))
+             (= 4 (length (field (tool "merge_scan_worktrees" "repo" repo) "worktrees")))
+             (equal "Makefile" (field (aref (field (tool "merge_overlaps" "repo" repo) "overlaps") 0) "file"))))
+      (check-record second)
+      (check-record (first overlaps)))
+    (delete-file (format nil "~A/draft notes" two))
+    (let* ((a (merge-queue-enqueue repo one "one" :gate-command "make test"))
+           (b (merge-queue-enqueue repo two "two"))
+           (c (tool "merge_queue_enqueue" "repo" repo "worktree" three "branch" "three"))
+           (id1 (train-entry-id a)) (id2 (train-entry-id b)) (id3 (field c "id")))
+      (check-record a)
+      (run-check "MCP reorder and hold are reversible"
+        (and (eq t (field (tool "merge_queue_reorder" "entry_id" id2 "action" "promote") "changed"))
+             (equal id2 (train-entry-id (first (merge-queue-list repo))))
+             (merge-queue-demote id2)
+             (eq :held (train-entry-status (merge-queue-toggle-hold id1)))
+             (equal id2 (field (tool "merge_queue_claim" "repo" repo) "entry" "id"))
+             (equal "queued" (field (tool "merge_queue_release" "entry_id" id2) "entry" "status"))
+             (eq :queued (train-entry-status (merge-queue-toggle-hold id1)))))
+      (multiple-value-bind (trees overlaps queue) (merge-queue-refresh-repo repo)
+        (run-check "Refresh joins per-branch overlap evidence into the queue"
+          (and (= 4 (length trees)) (= 1 (length overlaps))
+               (equal '("Makefile") (train-entry-overlaps (first queue))))))
+      (let ((winners (concurrent-claims repo)))
+        (run-check "Six simultaneous claims yield one active entry across checkout aliases"
+          (and (= 1 (length winners)) (equal id1 (train-entry-id (first winners)))
+               (not (merge-queue-claim-next two)) (not (merge-queue-release id2 :status :active))
+               (not (merge-queue-remove id1)))))
+      (dolist (status '(:testing :rebasing :active))
+        (merge-queue-release id1 :status status)
+        (run-check (format nil "A ~A owner excludes further claims" status) (not (merge-queue-claim-next repo))))
+      (run-check "First entry rebases and fast-forwards main"
+        (and (merge-queue-rebase-entry id1) (merge-queue-merge-entry id1)
+             (equal (bus::git! repo "rev-parse" "HEAD") (bus::git! one "rev-parse" "HEAD"))))
+      (let ((old (bus::git! two "rev-parse" "HEAD")))
+        (run-check "Second branch needs rebase before a clean fast-forward"
+          (and (equal id2 (train-entry-id (merge-queue-claim-next repo)))
+               (not (merge-queue-merge-entry id2))
+               (merge-queue-rebase-entry id2)
+               (not (equal old (bus::git! two "rev-parse" "HEAD")))
+               (merge-queue-merge-entry id2)
+               (probe-file (format nil "~A/second file.txt" repo)))))
+      (let ((old (bus::git! three "rev-parse" "HEAD")))
+        (merge-queue-claim-next repo)
+        (multiple-value-bind (ok msg) (merge-queue-rebase-entry id3)
+          (run-check "Conflicting Makefile blocks the train and restores a clean checkout"
+            (and (not ok) (search "Makefile" msg)
+                 (eq :blocked (train-entry-status (third (merge-queue-list repo))))
+                 (equal old (bus::git! three "rev-parse" "HEAD")) (not (bus::dirty-files three))
+                 (not (bus::operation-in-progress-p three))
+                 (eq :merge (bus-event-kind (first (bus-list-events))))
+                 (search "Makefile" (bus-event-summary (first (bus-list-events))))))))
+      (let ((before (sb-posix:stat-ino (sb-posix:stat *merge-train-store-path*))))
+        (merge-queue-release id3 :status :blocked :note "Resolve Makefile")
+        (setf bus::*cached-store* nil bus::*queue* nil)
+        (run-check "Atomic inode replacement and a fresh disk read preserve queue state and order"
+          (and (/= before (sb-posix:stat-ino (sb-posix:stat *merge-train-store-path*)))
+               (equal '(:merged :merged :blocked) (mapcar #'train-entry-status (merge-queue-list repo)))
+               (equal "Resolve Makefile" (train-entry-note (third (merge-queue-list repo))))
+               (equal "make test" (train-entry-gate-command (first (merge-queue-list repo))))
+               (= 3 (length (field (tool "merge_queue_status" "repo" repo) "queue")))
+               (merge-queue-remove id3) (not (merge-queue-remove id3))))))))
+
+(defun desktop-tests (dir)
+  (let ((s (session:make-workspace-session :library "build/libhal_mock.so" :nested-p nil :headless-p t
+                                           :launch-inspector-p nil :launch-listener-p nil)))
+    (unwind-protect
+         (progn
+           (start-agent-bus-server :socket-path (merge-pathnames "idle.sock" dir))
+           (let* ((launched (tool "sys_launch_app" "name" "object-inspector"))
+                  (id (field launched "id")) (title (field launched "title")))
+             (run-check "Live window and output discovery, launch and focus by title and id"
+               (and (plusp (length (field (tool "sys_status") "outputs")))
+                    (find id (field (tool "sys_list_windows") "windows") :key (lambda (w) (field w "id")))
+                    (= id (field (tool "sys_focus_window" "title" title) "id"))
+                    (= id (field (tool "sys_focus_window" "id" id) "id")))))
+           (dotimes (i 16) (session:session-step s :timeout-ms 8))
+           (sb-ext:gc :full t)
+           (sleep 0.05)
+           (dotimes (i 64) (session:session-step s :timeout-ms 0))
+           (let ((before (sb-ext:get-bytes-consed)))
+             (dotimes (i 4096) (session:session-step s :timeout-ms 0))
+             (let ((bytes (- (sb-ext:get-bytes-consed) before)))
+               (run-check (format nil "Idle desktop with system bus, 4096 steps allocated ~D B" bytes)
+                 (zerop bytes)))))
+      (stop-agent-bus-server)
+      (session:destroy-desktop-session s))))
+
+(with-checks ("Agent Bus and Merge Master")
+  (with-temp-dir (dir "bus-" :in "build/")
+    (let ((*merge-train-store-path* (namestring (merge-pathnames "queues/train.sexp" dir)))
+          (*watched-repos* nil))
+      (mcp-tests)
+      (socket-tests dir)
+      (train-tests dir)
+      (unless (equal "1" (uiop:getenv "GENERIX_BUS_UNIT_ONLY")) (desktop-tests dir))
+      (let ((saved (uiop:read-file-string *merge-train-store-path*)))
+        (make-demo-agent-bus-state)
+        (multiple-value-bind (trees conflicts queue) (merge-queue-refresh-repo (first *watched-repos*))
+          (run-check "Demo preview is rich and leaves the real store untouched"
+            (and (= 5 (length trees)) (= 2 (length conflicts)) (= 4 (length queue))
+                 (>= (length (bus-list-agents)) 4)
+                 (merge-queue-promote (train-entry-id (third queue)))
+                 (equal saved (uiop:read-file-string *merge-train-store-path*)))))))))

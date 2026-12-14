@@ -24,7 +24,7 @@
      ;; Rendering: canvas, icons, image codecs, themes, overlays & desktop menus
      (:file "canvas"             :pathname "lisp/canvas"             :depends-on ("package"))
      (:file "icons"              :pathname "lisp/icons"              :depends-on ("canvas"))
-     (:file "image-codec"        :pathname "lisp/image-codec"        :depends-on ("protocol" "icons"))
+     (:file "image-codec"        :pathname "lisp/image-codec"        :depends-on ("protocol" "icons" "async-jobs"))
      (:file "theme"              :pathname "lisp/theme"              :depends-on ("protocol" "canvas"))
      (:file "overview"           :pathname "lisp/overview"           :depends-on ("sound" "motion" "tier1" "theme"))
      (:file "desktop-menu"       :pathname "lisp/desktop-menu"       :depends-on ("tier1" "theme"))
@@ -162,6 +162,17 @@
     :serial t
     :components ((:file "agentic")))))
 
+(asdf:defsystem "generix/agent-bus"
+  :description "System MCP endpoint, local agent discovery and Merge Master worktree trains"
+  :version "0.1.0"
+  :depends-on ("generix/core" "generix/agentic")
+  :components
+  ((:module "apps/agent-bus"
+    :serial t
+    :components ((:file "bus")
+                 (:file "merge-master")
+                 (:file "bus-ui")))))
+
 (asdf:defsystem "generix/hardware-rack"
   :description "Hardware Rack for audio, displays, power, networking and Bluetooth"
   :version "0.1.0"
@@ -217,13 +228,15 @@
 (asdf:defsystem "generix/lispamp"
   :description "LispAmp audio deck, Nyxt YouTube Music and MPRIS controls, and pure Lisp spectrum analyzer"
   :version "0.1.0"
-  :depends-on ("generix/core" "generix/agentic" "generix/nyxt-bridge")
+  :depends-on ("generix/core" "generix/agentic" "generix/nyxt-bridge" "generix/image-studio")
   :components
   ((:module "apps/lispamp"
     :serial t
     :components ((:file "protocol")
+                 (:file "artwork")
                  (:file "fft")
                  (:file "backends")
+                 (:file "meters")
                  (:file "lispamp")))))
 
 (asdf:defsystem "generix/chroma"
@@ -274,6 +287,7 @@
                "generix/nyxt-bridge"
                "generix/displays"
                "generix/agentic"
+               "generix/agent-bus"
                "generix/hardware-rack"
                "generix/gbc-studio"
                "generix/image-studio"
