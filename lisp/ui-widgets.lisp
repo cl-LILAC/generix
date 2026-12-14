@@ -1222,3 +1222,88 @@
                   (viewport-notify-change n :annotation)))))))
        (ui-invalidate n)
        t))))
+
+;;; ---------------------------------------------------------------------------
+;;; Reusable Breadcrumb Bar & Inline Prompt / Confirmation Banner
+;;; ---------------------------------------------------------------------------
+
+(defclass ui-breadcrumb-bar (ui-hstack) ()
+  (:default-initargs :raised-p t :gap 10 :padding 3))
+
+(defmethod ui-render :after ((n ui-breadcrumb-bar) c theme root)
+  (let ((children (ui-active-children n))
+        (ink (bevel-ramp-lo (theme-chrome-ramp theme))))
+    (loop for (a b) on children while b do
+      (let* ((ax (+ (ui-draw-x a root) (ui-w a)))
+             (bx (ui-draw-x b root))
+             (mx (floor (+ ax bx) 2))
+             (my (+ (ui-draw-y a root) (floor (ui-h a) 2))))
+        (when (> (- bx ax) 4)
+          (canvas-draw-triangle c mx my 3 :right ink))))))
+
+(defclass ui-confirm-banner (ui-hstack)
+  ((prompt-label :reader banner-prompt-label)
+   (input :reader banner-input)
+   (confirm-btn :reader banner-confirm-btn)
+   (cancel-btn :reader banner-cancel-btn)
+   (on-confirm :initform nil :accessor banner-on-confirm)
+   (on-cancel :initform nil :accessor banner-on-cancel))
+  (:default-initargs :raised-p t :gap 6 :padding 4 :visible-p nil))
+
+(defun banner-close (banner)
+  (setf (ui-visible-p banner) nil
+        (banner-on-confirm banner) nil
+        (banner-on-cancel banner) nil)
+  (let ((root (ui-root-of banner)))
+    (when root (repair-root root)))
+  banner)
+
+(defun banner-trigger-confirm (banner)
+  (let ((cb (banner-on-confirm banner))
+        (text (ui-value (banner-input banner))))
+    (banner-close banner)
+    (when cb (funcall cb text))))
+
+(defun banner-open (banner prompt &key input-p (initial-text "") (confirm-label "Confirm")
+                                       on-confirm on-cancel)
+  (setf (ui-label-text (banner-prompt-label banner)) prompt
+        (ui-visible-p (banner-input banner)) (not (null input-p))
+        (ui-value (banner-input banner)) (or initial-text "")
+        (ui-label-text (banner-confirm-btn banner)) confirm-label
+        (banner-on-confirm banner) on-confirm
+        (banner-on-cancel banner) on-cancel
+        (ui-visible-p banner) t)
+  (let ((root (ui-root-of banner)))
+    (when root
+      (ui-invalidate root :layout t)
+      (when input-p
+        (setf (text-cursor (banner-input banner)) (length (ui-value (banner-input banner)))
+              (text-anchor (banner-input banner)) 0)
+        (ui-focus root (banner-input banner)))))
+  banner)
+
+(defmethod initialize-instance :after ((b ui-confirm-banner) &key)
+  (let* ((lbl (make-instance 'ui-label :font :ui-bold :text ""))
+         (inp (make-instance 'ui-text-input :weight 1 :visible-p nil
+                             :action (lambda (n) (declare (ignore n)) (banner-trigger-confirm b))))
+         (ok (make-instance 'ui-button :text "Confirm" :primary t
+                            :action (lambda (n) (declare (ignore n)) (banner-trigger-confirm b))))
+         (cancel (make-instance 'ui-button :text "Cancel"
+                                :action (lambda (n)
+                                          (declare (ignore n))
+                                          (let ((cb (banner-on-cancel b)))
+                                            (banner-close b)
+                                            (when cb (funcall cb)))))))
+    (setf (slot-value b 'prompt-label) lbl
+          (slot-value b 'input) inp
+          (slot-value b 'confirm-btn) ok
+          (slot-value b 'cancel-btn) cancel)
+    (ui-rebuild-children b (list lbl inp ok cancel))))
+
+(defmethod ui-handle-key ((b ui-confirm-banner) kc ks mods state)
+  (declare (ignore kc))
+  (when (and (= state 1) (= ks #xff1b) (zerop (logand mods #x4c)))
+    (let ((cb (banner-on-cancel b)))
+      (banner-close b)
+      (when cb (funcall cb)))
+    t))
