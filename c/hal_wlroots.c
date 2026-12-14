@@ -563,6 +563,15 @@ void hal_destroy(hal_ctx_t *ctx) {
     }
     pthread_mutex_unlock(&ctx->tex_lock);
 
+    free(ctx->retained_rects);
+    ctx->retained_rects = NULL;
+    ctx->retained_rect_count = 0;
+    ctx->retained_rect_cap = 0;
+    free(ctx->retained_quads);
+    ctx->retained_quads = NULL;
+    ctx->retained_quad_count = 0;
+    ctx->retained_quad_cap = 0;
+
     pthread_mutex_lock(&ctx->clip_lock);
     free(ctx->clip_data);
     ctx->clip_data = NULL;

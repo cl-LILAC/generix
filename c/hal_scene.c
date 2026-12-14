@@ -80,6 +80,49 @@ static void rgba_u32_to_float4(uint32_t rgba, float out[4]) {
     out[3] = (float)((rgba >>  0) & 0xFFu) / 255.0f;
 }
 
+static bool rgba_eq(const float a[4], const float b[4]) {
+    return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
+}
+
+static void union_dirty_rect(bool *valid,
+                             uint32_t *rx0, uint32_t *ry0,
+                             uint32_t *rx1, uint32_t *ry1,
+                             uint32_t x0, uint32_t y0,
+                             uint32_t x1, uint32_t y1) {
+    if (!*valid) {
+        *rx0 = x0;
+        *ry0 = y0;
+        *rx1 = x1;
+        *ry1 = y1;
+        *valid = true;
+    } else {
+        if (x0 < *rx0) *rx0 = x0;
+        if (y0 < *ry0) *ry0 = y0;
+        if (x1 > *rx1) *rx1 = x1;
+        if (y1 > *ry1) *ry1 = y1;
+    }
+}
+
+static void copy_argb_subrect(uint8_t *dst, size_t dst_stride,
+                              const uint8_t *src, size_t src_stride,
+                              uint32_t x0, uint32_t y0,
+                              uint32_t x1, uint32_t y1) {
+    if (x1 <= x0 || y1 <= y0) return;
+    size_t row_bytes = (size_t)(x1 - x0) * 4u;
+    if (x0 == 0 && row_bytes == dst_stride && dst_stride == src_stride) {
+        memcpy(dst + (size_t)y0 * dst_stride,
+               src + (size_t)y0 * src_stride,
+               dst_stride * (size_t)(y1 - y0));
+        return;
+    }
+    size_t x_off = (size_t)x0 * 4u;
+    for (uint32_t row = y0; row < y1; row++) {
+        memcpy(dst + (size_t)row * dst_stride + x_off,
+               src + (size_t)row * src_stride + x_off,
+               row_bytes);
+    }
+}
+
 static struct hal_texture_slot *find_texture(hal_ctx_t *ctx, hal_handle_t h) {
     uint32_t idx = handle_index(h);
     if (idx >= MAX_TEXTURES) return NULL;
@@ -88,21 +131,141 @@ static struct hal_texture_slot *find_texture(hal_ctx_t *ctx, hal_handle_t h) {
     return slot;
 }
 
+static struct hal_wlr_buffer *find_texture_buf_locked(hal_ctx_t *ctx, hal_handle_t h) {
+    struct hal_wlr_buffer *buf = NULL;
+    pthread_mutex_lock(&ctx->tex_lock);
+    struct hal_texture_slot *ts = find_texture(ctx, h);
+    if (ts && !ts->pending_destroy) {
+        buf = ts->wlr_buf;
+    }
+    pthread_mutex_unlock(&ctx->tex_lock);
+    return buf;
+}
+
 /* --------------------------------------------------------------------------
- * Scene Application: Translate Lisp's hal_frame_buffer_t -> wlr_scene
+ * Persistent Retained Scene Node Pools & Painter's-Order Reconciliation
  * -------------------------------------------------------------------------- */
-static void clear_transient_scene_children(struct wlr_scene_tree *tree) {
-    /* Persistent foreign surface subtrees have node->data != NULL; transient
-     * rects and native Lisp textured quads have node->data == NULL. */
-    struct wlr_scene_node *node, *tmp;
-    wl_list_for_each_safe(node, tmp, &tree->children, link) {
-        if (node->data == NULL) {
-            wlr_scene_node_destroy(node);
+static void place_scene_node_in_order(struct wlr_scene_tree *parent,
+                                      struct wlr_scene_node *node,
+                                      struct wlr_scene_node *prev_node) {
+    if (!parent || !node || node->parent != parent) return;
+    if (prev_node == NULL) {
+        if (parent->children.next != &node->link) {
+            wlr_scene_node_lower_to_bottom(node);
         }
+    } else if (prev_node->parent == parent &&
+               node != prev_node &&
+               node->link.prev != &prev_node->link) {
+        wlr_scene_node_place_above(node, prev_node);
     }
 }
 
-static bool refresh_dirty_textures_on_wlr_thread(hal_ctx_t *ctx, bool update_scene_in_place) {
+static struct wlr_scene_node *acquire_retained_rect(hal_ctx_t *ctx,
+                                                    uint32_t *rect_cursor,
+                                                    int x, int y, int w, int h,
+                                                    const float rgba[4],
+                                                    struct wlr_scene_node *prev_node) {
+    struct hal_retained_rect *r = NULL;
+    if (*rect_cursor < ctx->retained_rect_count) {
+        r = &ctx->retained_rects[*rect_cursor];
+        (*rect_cursor)++;
+        r->used = true;
+        if (r->w != w || r->h != h) {
+            wlr_scene_rect_set_size(r->rect, w, h);
+            r->w = w;
+            r->h = h;
+        }
+        if (!rgba_eq(r->rgba, rgba)) {
+            wlr_scene_rect_set_color(r->rect, rgba);
+            memcpy(r->rgba, rgba, sizeof(r->rgba));
+        }
+        if (r->x != x || r->y != y) {
+            wlr_scene_node_set_position(&r->rect->node, x, y);
+            r->x = x;
+            r->y = y;
+        }
+        place_scene_node_in_order(ctx->layer_windows, &r->rect->node, prev_node);
+        if (!r->rect->node.enabled) {
+            wlr_scene_node_set_enabled(&r->rect->node, true);
+        }
+        return &r->rect->node;
+    }
+
+    if (ctx->retained_rect_count == ctx->retained_rect_cap) {
+        uint32_t new_cap = ctx->retained_rect_cap ? (ctx->retained_rect_cap * 2u) : 32u;
+        struct hal_retained_rect *arr = realloc(ctx->retained_rects,
+                                                (size_t)new_cap * sizeof(*arr));
+        if (!arr) return NULL;
+        ctx->retained_rects = arr;
+        ctx->retained_rect_cap = new_cap;
+    }
+
+    struct wlr_scene_rect *rect = wlr_scene_rect_create(ctx->layer_windows, w, h, rgba);
+    if (!rect) return NULL;
+    r = &ctx->retained_rects[ctx->retained_rect_count++];
+    (*rect_cursor)++;
+    r->rect = rect;
+    r->x = 0;
+    r->y = 0;
+    r->w = w;
+    r->h = h;
+    memcpy(r->rgba, rgba, sizeof(r->rgba));
+    r->used = true;
+    if (x != 0 || y != 0) {
+        wlr_scene_node_set_position(&rect->node, x, y);
+        r->x = x;
+        r->y = y;
+    }
+    place_scene_node_in_order(ctx->layer_windows, &rect->node, prev_node);
+    return &rect->node;
+}
+
+static struct hal_retained_quad *find_or_create_retained_quad(hal_ctx_t *ctx,
+                                                              hal_handle_t tex_handle,
+                                                              struct wlr_buffer *buf) {
+    /* Pass 1: match existing retained node by texture handle to preserve wlroots'
+     * cached GPU texture and per-node damage history across frames. */
+    for (uint32_t i = 0; i < ctx->retained_quad_count; i++) {
+        struct hal_retained_quad *q = &ctx->retained_quads[i];
+        if (!q->used && q->sbuf && q->tex_handle == tex_handle) {
+            q->used = true;
+            return q;
+        }
+    }
+    /* Pass 2: reuse a detached idle slot without stealing a warm slot belonging
+     * to another texture that may appear later in the same frame's draw ops. */
+    for (uint32_t i = 0; i < ctx->retained_quad_count; i++) {
+        struct hal_retained_quad *q = &ctx->retained_quads[i];
+        if (!q->used && q->sbuf && q->tex_handle == HAL_HANDLE_NULL) {
+            q->used = true;
+            return q;
+        }
+    }
+    /* Pass 3: grow pool and allocate a new persistent wlr_scene_buffer node. */
+    if (ctx->retained_quad_count == ctx->retained_quad_cap) {
+        uint32_t new_cap = ctx->retained_quad_cap ? (ctx->retained_quad_cap * 2u) : 16u;
+        struct hal_retained_quad *arr = realloc(ctx->retained_quads,
+                                                (size_t)new_cap * sizeof(*arr));
+        if (!arr) return NULL;
+        ctx->retained_quads = arr;
+        ctx->retained_quad_cap = new_cap;
+    }
+    struct wlr_scene_buffer *sb = wlr_scene_buffer_create(ctx->layer_windows, buf);
+    if (!sb) return NULL;
+    struct hal_retained_quad *q = &ctx->retained_quads[ctx->retained_quad_count++];
+    memset(q, 0, sizeof(*q));
+    q->sbuf = sb;
+    q->tex_handle = tex_handle;
+    q->attached_buf = buf;
+    q->opacity = 1.0f;
+    q->used = true;
+    return q;
+}
+
+/* --------------------------------------------------------------------------
+ * Texture Ping-Pong Sub-Rect Refresh & Scene Application
+ * -------------------------------------------------------------------------- */
+static bool refresh_dirty_textures_on_wlr_thread(hal_ctx_t *ctx) {
     uint32_t n_updates = 0;
     struct hal_tex_update *updates = ctx->tex_updates;
 
@@ -111,16 +274,22 @@ static bool refresh_dirty_textures_on_wlr_thread(hal_ctx_t *ctx, bool update_sce
         struct hal_texture_slot *slot = &ctx->textures[i];
         if (slot->pending_destroy) {
             struct hal_tex_update *u = &updates[n_updates++];
-            u->old_buf = slot->wlr_buf;
-            u->new_buf = NULL;
+            memset(u, 0, sizeof(*u));
+            u->tex_handle = slot->handle;
+            u->prev_buf = slot->wlr_buf;
+            u->drop_bufs[0] = slot->wlr_bufs[0];
+            u->drop_bufs[1] = slot->wlr_bufs[1];
             u->old_pixels = slot->argb_pixels;
-            u->dx0 = u->dy0 = u->dx1 = u->dy1 = 0;
             u->width = slot->width;
             u->height = slot->height;
-            u->dirty_box_valid = false;
             u->destroyed = true;
 
             slot->wlr_buf = NULL;
+            slot->wlr_bufs[0] = NULL;
+            slot->wlr_bufs[1] = NULL;
+            slot->active_buf = 0;
+            slot->buf_dirty[0] = false;
+            slot->buf_dirty[1] = false;
             slot->argb_pixels = NULL;
             slot->dirty = false;
             slot->dirty_box_valid = false;
@@ -129,22 +298,83 @@ static bool refresh_dirty_textures_on_wlr_thread(hal_ctx_t *ctx, bool update_sce
             continue;
         }
         if (slot->in_use && slot->dirty && slot->argb_pixels) {
-            struct hal_wlr_buffer *nb =
-                hal_wlr_buffer_create_copy(slot->argb_pixels, slot->width, slot->height);
+            uint32_t dx0 = 0, dy0 = 0, dx1 = slot->width, dy1 = slot->height;
+            bool partial_dmg = false;
+            if (slot->dirty_box_valid &&
+                slot->dirty_x1 > slot->dirty_x0 &&
+                slot->dirty_y1 > slot->dirty_y0) {
+                dx0 = slot->dirty_x0;
+                dy0 = slot->dirty_y0;
+                dx1 = slot->dirty_x1 <= slot->width  ? slot->dirty_x1 : slot->width;
+                dy1 = slot->dirty_y1 <= slot->height ? slot->dirty_y1 : slot->height;
+                if (dx1 > dx0 && dy1 > dy0) {
+                    partial_dmg = !(dx0 == 0 && dy0 == 0 &&
+                                    dx1 == slot->width && dy1 == slot->height);
+                } else {
+                    dx0 = 0; dy0 = 0; dx1 = slot->width; dy1 = slot->height;
+                }
+            }
+
+            /* Union this update's dirty rect into BOTH ping-pong buffers so the
+             * inactive buffer catches up on every edit since it was last synced. */
+            union_dirty_rect(&slot->buf_dirty[0],
+                             &slot->buf_dirty_x0[0], &slot->buf_dirty_y0[0],
+                             &slot->buf_dirty_x1[0], &slot->buf_dirty_y1[0],
+                             dx0, dy0, dx1, dy1);
+            union_dirty_rect(&slot->buf_dirty[1],
+                             &slot->buf_dirty_x0[1], &slot->buf_dirty_y0[1],
+                             &slot->buf_dirty_x1[1], &slot->buf_dirty_y1[1],
+                             dx0, dy0, dx1, dy1);
+
+            struct hal_wlr_buffer *prev_buf = slot->wlr_buf;
+            int cand = prev_buf ? (1 - slot->active_buf) : 0;
+            struct hal_wlr_buffer *cb = slot->wlr_bufs[cand];
+            struct hal_wlr_buffer *nb = NULL;
+            struct hal_wlr_buffer *drop_buf = NULL;
+
+            if (cb &&
+                cb->base.width == (int)slot->width &&
+                cb->base.height == (int)slot->height &&
+                cb->base.n_locks == 0 &&
+                !cb->base.accessing_data_ptr) {
+                /* Zero-allocation ping-pong fast path: copy only the accumulated
+                 * sub-rect changed since this buffer was last updated. */
+                size_t src_stride = (size_t)slot->width * 4u;
+                copy_argb_subrect(cb->data, cb->stride,
+                                  slot->argb_pixels, src_stride,
+                                  slot->buf_dirty_x0[cand], slot->buf_dirty_y0[cand],
+                                  slot->buf_dirty_x1[cand], slot->buf_dirty_y1[cand]);
+                slot->buf_dirty[cand] = false;
+                nb = cb;
+            } else {
+                /* Cold path (initial buffer creation) or rare 3-deep lock burst:
+                 * never mutate a locked wlr_buffer; allocate a fresh copy and drop
+                 * any displaced buffer outside tex_lock. */
+                nb = hal_wlr_buffer_create_copy(slot->argb_pixels, slot->width, slot->height);
+                if (nb) {
+                    drop_buf = cb;
+                    slot->wlr_bufs[cand] = nb;
+                    slot->buf_dirty[cand] = false;
+                }
+            }
+
             if (nb) {
                 struct hal_tex_update *u = &updates[n_updates++];
-                u->old_buf = slot->wlr_buf;
+                memset(u, 0, sizeof(*u));
+                u->tex_handle = slot->handle;
+                u->prev_buf = prev_buf;
                 u->new_buf = nb;
-                u->old_pixels = NULL;
-                u->dx0 = slot->dirty_x0;
-                u->dy0 = slot->dirty_y0;
-                u->dx1 = slot->dirty_x1;
-                u->dy1 = slot->dirty_y1;
+                u->drop_bufs[0] = drop_buf;
+                u->dx0 = dx0;
+                u->dy0 = dy0;
+                u->dx1 = dx1;
+                u->dy1 = dy1;
                 u->width = slot->width;
                 u->height = slot->height;
-                u->dirty_box_valid = slot->dirty_box_valid;
+                u->dirty_box_valid = partial_dmg;
                 u->destroyed = false;
 
+                slot->active_buf = cand;
                 slot->wlr_buf = nb;
                 slot->dirty = false;
                 slot->dirty_box_valid = false;
@@ -156,42 +386,59 @@ static bool refresh_dirty_textures_on_wlr_thread(hal_ctx_t *ctx, bool update_sce
     if (n_updates == 0) return false;
 
     bool scene_touched = false;
-    if (update_scene_in_place && ctx->layer_windows) {
-        struct wlr_scene_node *node, *tmp;
-        wl_list_for_each_safe(node, tmp, &ctx->layer_windows->children, link) {
-            if (node->data != NULL || node->type != WLR_SCENE_NODE_BUFFER) continue;
-            struct wlr_scene_buffer *sb = wlr_scene_buffer_from_node(node);
-            if (!sb->buffer) continue;
-            for (uint32_t j = 0; j < n_updates; j++) {
-                struct hal_tex_update *u = &updates[j];
-                if (!u->old_buf || sb->buffer != &u->old_buf->base) continue;
+    if (ctx->layer_windows) {
+        for (uint32_t j = 0; j < n_updates; j++) {
+            struct hal_tex_update *u = &updates[j];
+            for (uint32_t q_idx = 0; q_idx < ctx->retained_quad_count; q_idx++) {
+                struct hal_retained_quad *q = &ctx->retained_quads[q_idx];
+                if (!q->sbuf) continue;
+                bool match = (q->tex_handle == u->tex_handle);
+                if (!match && u->destroyed && q->attached_buf != NULL) {
+                    if ((u->drop_bufs[0] && q->attached_buf == &u->drop_bufs[0]->base) ||
+                        (u->drop_bufs[1] && q->attached_buf == &u->drop_bufs[1]->base)) {
+                        match = true;
+                    }
+                }
+                if (!match) continue;
+
                 if (u->destroyed) {
-                    wlr_scene_node_destroy(node);
+                    if (q->sbuf->node.enabled) {
+                        wlr_scene_node_set_enabled(&q->sbuf->node, false);
+                    }
+                    if (q->attached_buf != NULL) {
+                        wlr_scene_buffer_set_buffer(q->sbuf, NULL);
+                        q->attached_buf = NULL;
+                    }
+                    q->tex_handle = HAL_HANDLE_NULL;
                     scene_touched = true;
-                } else if (u->new_buf) {
-                    if (u->dirty_box_valid && u->dx1 > u->dx0 && u->dy1 > u->dy0 &&
-                        !(u->dx0 == 0 && u->dy0 == 0 && u->dx1 == u->width && u->dy1 == u->height)) {
+                } else if (u->new_buf && q->attached_buf != NULL &&
+                           q->attached_buf != &u->new_buf->base) {
+                    if (u->prev_buf && q->attached_buf == &u->prev_buf->base &&
+                        u->dirty_box_valid && u->dx1 > u->dx0 && u->dy1 > u->dy0) {
                         pixman_region32_t dmg;
                         pixman_region32_init_rect(&dmg,
                                                   (int)u->dx0, (int)u->dy0,
                                                   (unsigned int)(u->dx1 - u->dx0),
                                                   (unsigned int)(u->dy1 - u->dy0));
-                        wlr_scene_buffer_set_buffer_with_damage(sb, &u->new_buf->base, &dmg);
+                        wlr_scene_buffer_set_buffer_with_damage(q->sbuf, &u->new_buf->base, &dmg);
                         pixman_region32_fini(&dmg);
                     } else {
-                        wlr_scene_buffer_set_buffer(sb, &u->new_buf->base);
+                        wlr_scene_buffer_set_buffer(q->sbuf, &u->new_buf->base);
                     }
+                    q->attached_buf = &u->new_buf->base;
                     scene_touched = true;
                 }
-                break;
             }
         }
     }
 
-    /* Drop old wlroots buffers and free destroyed pixel arrays outside tex_lock. */
+    /* Drop displaced/destroyed wlroots buffers and free destroyed pixel arrays outside tex_lock. */
     for (uint32_t j = 0; j < n_updates; j++) {
-        if (updates[j].old_buf) {
-            wlr_buffer_drop(&updates[j].old_buf->base);
+        if (updates[j].drop_bufs[0]) {
+            wlr_buffer_drop(&updates[j].drop_bufs[0]->base);
+        }
+        if (updates[j].drop_bufs[1]) {
+            wlr_buffer_drop(&updates[j].drop_bufs[1]->base);
         }
         if (updates[j].old_pixels) {
             free(updates[j].old_pixels);
@@ -201,9 +448,12 @@ static bool refresh_dirty_textures_on_wlr_thread(hal_ctx_t *ctx, bool update_sce
 }
 
 static void apply_frame_packet(hal_ctx_t *ctx, bool force) {
-    if (ctx->layer_xw_popups)
-        wlr_scene_node_set_enabled(&ctx->layer_xw_popups->node,
-            !(atomic_load_explicit(&ctx->input_grab_flags, memory_order_relaxed) & HAL_HIDE_POPUPS));
+    if (ctx->layer_xw_popups) {
+        bool popups_en = !(atomic_load_explicit(&ctx->input_grab_flags, memory_order_relaxed) & HAL_HIDE_POPUPS);
+        if (ctx->layer_xw_popups->node.enabled != popups_en) {
+            wlr_scene_node_set_enabled(&ctx->layer_xw_popups->node, popups_en);
+        }
+    }
 
     uint32_t count = 0;
     bool rebuild = false;
@@ -222,17 +472,27 @@ static void apply_frame_packet(hal_ctx_t *ctx, bool force) {
     }
     pthread_mutex_unlock(&ctx->swap_lock);
 
-    refresh_dirty_textures_on_wlr_thread(ctx, !rebuild);
+    /* Always refresh dirty textures in-place on retained scene buffers so even a
+     * simultaneous frame commit preserves sub-rect damage on unchanged quads. */
+    refresh_dirty_textures_on_wlr_thread(ctx);
 
-    if (!rebuild) {
+    if (!rebuild || !ctx->layer_windows) {
         return;
     }
 
-    clear_transient_scene_children(ctx->layer_windows);
+    for (uint32_t i = 0; i < ctx->retained_rect_count; i++) {
+        ctx->retained_rects[i].used = false;
+    }
+    for (uint32_t i = 0; i < ctx->retained_quad_count; i++) {
+        ctx->retained_quads[i].used = false;
+    }
 
     /* Track which foreign surfaces were explicitly placed this frame */
     bool surface_placed[MAX_SURFACES];
     memset(surface_placed, 0, sizeof(surface_placed));
+
+    uint32_t rect_cursor = 0;
+    struct wlr_scene_node *prev_node = NULL;
 
     for (uint32_t i = 0; i < count; i++) {
         const hal_draw_op_t *op = &ctx->frame_ops_snap[i];
@@ -242,7 +502,11 @@ static void apply_frame_packet(hal_ctx_t *ctx, bool force) {
         case HAL_OP_CLEAR: {
             float c[4];
             rgba_u32_to_float4(op->color_rgba, c);
-            wlr_scene_rect_set_color(ctx->bg_rect, c);
+            if (ctx->bg_rect && (!ctx->bg_color_valid || !rgba_eq(ctx->bg_color, c))) {
+                wlr_scene_rect_set_color(ctx->bg_rect, c);
+                memcpy(ctx->bg_color, c, sizeof(ctx->bg_color));
+                ctx->bg_color_valid = true;
+            }
             break;
         }
         case HAL_OP_RECT: {
@@ -253,21 +517,23 @@ static void apply_frame_packet(hal_ctx_t *ctx, bool force) {
             if ((op->color_rgba & 0xFFu) > 0u) {
                 float fill[4];
                 rgba_u32_to_float4(op->color_rgba, fill);
-                struct wlr_scene_rect *r = wlr_scene_rect_create(target_layer, w, h, fill);
-                if (r) wlr_scene_node_set_position(&r->node, x, y);
+                struct wlr_scene_node *n =
+                    acquire_retained_rect(ctx, &rect_cursor, x, y, w, h, fill, prev_node);
+                if (n) prev_node = n;
             }
             int bw = (int)op->u0;
             if (bw > 0 && (op->border_rgba & 0xFFu) > 0u) {
                 float bc[4];
                 rgba_u32_to_float4(op->border_rgba, bc);
-                struct wlr_scene_rect *top = wlr_scene_rect_create(target_layer, w, bw, bc);
-                if (top) wlr_scene_node_set_position(&top->node, x, y);
-                struct wlr_scene_rect *bot = wlr_scene_rect_create(target_layer, w, bw, bc);
-                if (bot) wlr_scene_node_set_position(&bot->node, x, y + h - bw);
-                struct wlr_scene_rect *lft = wlr_scene_rect_create(target_layer, bw, h, bc);
-                if (lft) wlr_scene_node_set_position(&lft->node, x, y);
-                struct wlr_scene_rect *rgt = wlr_scene_rect_create(target_layer, bw, h, bc);
-                if (rgt) wlr_scene_node_set_position(&rgt->node, x + w - bw, y);
+                struct wlr_scene_node *n;
+                n = acquire_retained_rect(ctx, &rect_cursor, x, y, w, bw, bc, prev_node);
+                if (n) prev_node = n;
+                n = acquire_retained_rect(ctx, &rect_cursor, x, y + h - bw, w, bw, bc, prev_node);
+                if (n) prev_node = n;
+                n = acquire_retained_rect(ctx, &rect_cursor, x, y, bw, h, bc, prev_node);
+                if (n) prev_node = n;
+                n = acquire_retained_rect(ctx, &rect_cursor, x + w - bw, y, bw, h, bc, prev_node);
+                if (n) prev_node = n;
             }
             break;
         }
@@ -276,7 +542,6 @@ static void apply_frame_packet(hal_ctx_t *ctx, bool force) {
             if (slot && slot->mapped && slot->scene_tree && !(slot->is_xwayland && slot->xw_popup)) {
                 uint32_t idx = handle_index(op->handle);
                 surface_placed[idx] = true;
-                wlr_scene_node_set_enabled(&slot->scene_tree->node, true);
                 int px = (int)op->x;
                 int py = (int)op->y;
                 /* scene_xdg_surface_create already positions the surface relative
@@ -294,22 +559,59 @@ static void apply_frame_packet(hal_ctx_t *ctx, bool force) {
                         wlr_xwayland_surface_configure(slot->xsurface, nx, ny, nw, nh);
                     }
                 }
-                wlr_scene_node_set_position(&slot->scene_tree->node, px, py);
-                wlr_scene_node_raise_to_top(&slot->scene_tree->node);
+                if (slot->scene_tree->node.x != px || slot->scene_tree->node.y != py) {
+                    wlr_scene_node_set_position(&slot->scene_tree->node, px, py);
+                }
+                place_scene_node_in_order(target_layer, &slot->scene_tree->node, prev_node);
+                if (!slot->scene_tree->node.enabled) {
+                    wlr_scene_node_set_enabled(&slot->scene_tree->node, true);
+                }
+                prev_node = &slot->scene_tree->node;
             }
             break;
         }
         case HAL_OP_TEXTURED_QUAD: {
-            struct hal_texture_slot *ts = find_texture(ctx, op->handle);
-            if (ts && ts->wlr_buf) {
-                struct wlr_scene_buffer *sb =
-                    wlr_scene_buffer_create(target_layer, &ts->wlr_buf->base);
-                if (sb) {
-                    wlr_scene_node_set_position(&sb->node, (int)op->x, (int)op->y);
-                    int dw = (int)op->w, dh = (int)op->h;
-                    if (dw > 0 && dh > 0) {
-                        wlr_scene_buffer_set_dest_size(sb, dw, dh);
+            struct hal_wlr_buffer *wlr_buf = find_texture_buf_locked(ctx, op->handle);
+            if (wlr_buf) {
+                struct hal_retained_quad *q =
+                    find_or_create_retained_quad(ctx, op->handle, &wlr_buf->base);
+                if (q) {
+                    int qx = (int)op->x;
+                    int qy = (int)op->y;
+                    int dw = (int)op->w;
+                    int dh = (int)op->h;
+                    if (dw <= 0 || dh <= 0) {
+                        dw = 0;
+                        dh = 0;
                     }
+                    float opacity = (op->color_rgba != 0u)
+                                    ? ((float)(op->color_rgba & 0xFFu) / 255.0f)
+                                    : 1.0f;
+
+                    q->tex_handle = op->handle;
+                    if (q->attached_buf != &wlr_buf->base) {
+                        wlr_scene_buffer_set_buffer(q->sbuf, &wlr_buf->base);
+                        q->attached_buf = &wlr_buf->base;
+                    }
+                    if (q->x != qx || q->y != qy) {
+                        wlr_scene_node_set_position(&q->sbuf->node, qx, qy);
+                        q->x = qx;
+                        q->y = qy;
+                    }
+                    if (q->w != dw || q->h != dh) {
+                        wlr_scene_buffer_set_dest_size(q->sbuf, dw, dh);
+                        q->w = dw;
+                        q->h = dh;
+                    }
+                    if (q->opacity != opacity) {
+                        wlr_scene_buffer_set_opacity(q->sbuf, opacity);
+                        q->opacity = opacity;
+                    }
+                    place_scene_node_in_order(target_layer, &q->sbuf->node, prev_node);
+                    if (!q->sbuf->node.enabled) {
+                        wlr_scene_node_set_enabled(&q->sbuf->node, true);
+                    }
+                    prev_node = &q->sbuf->node;
                 }
             }
             break;
@@ -319,11 +621,70 @@ static void apply_frame_packet(hal_ctx_t *ctx, bool force) {
         }
     }
 
+    /* Disable unused retained rects; trim excess above soft cap */
+    uint32_t rect_write = 0;
+    for (uint32_t i = 0; i < ctx->retained_rect_count; i++) {
+        struct hal_retained_rect *r = &ctx->retained_rects[i];
+        if (r->used) {
+            if (rect_write != i) {
+                ctx->retained_rects[rect_write] = *r;
+            }
+            rect_write++;
+        } else if (rect_write < HAL_RETAINED_RECT_SOFT_CAP) {
+            if (r->rect && r->rect->node.enabled) {
+                wlr_scene_node_set_enabled(&r->rect->node, false);
+            }
+            if (rect_write != i) {
+                ctx->retained_rects[rect_write] = *r;
+            }
+            rect_write++;
+        } else {
+            if (r->rect) {
+                wlr_scene_node_destroy(&r->rect->node);
+            }
+        }
+    }
+    ctx->retained_rect_count = rect_write;
+
+    /* Disable & detach unused retained quads; trim excess above soft cap */
+    uint32_t quad_write = 0;
+    for (uint32_t i = 0; i < ctx->retained_quad_count; i++) {
+        struct hal_retained_quad *q = &ctx->retained_quads[i];
+        if (q->used) {
+            if (quad_write != i) {
+                ctx->retained_quads[quad_write] = *q;
+            }
+            quad_write++;
+        } else if (quad_write < HAL_RETAINED_QUAD_SOFT_CAP) {
+            if (q->sbuf) {
+                if (q->sbuf->node.enabled) {
+                    wlr_scene_node_set_enabled(&q->sbuf->node, false);
+                }
+                if (q->attached_buf != NULL) {
+                    wlr_scene_buffer_set_buffer(q->sbuf, NULL);
+                    q->attached_buf = NULL;
+                }
+            }
+            q->tex_handle = HAL_HANDLE_NULL;
+            if (quad_write != i) {
+                ctx->retained_quads[quad_write] = *q;
+            }
+            quad_write++;
+        } else {
+            if (q->sbuf) {
+                wlr_scene_node_destroy(&q->sbuf->node);
+            }
+        }
+    }
+    ctx->retained_quad_count = quad_write;
+
     /* Hide mapped surfaces not included in the current Lisp frame packet */
     for (uint32_t i = 0; i < MAX_SURFACES; i++) {
         struct hal_surface_slot *slot = &ctx->surfaces[i];
         if (slot->in_use && slot->scene_tree && !(slot->is_xwayland && slot->xw_popup) && !surface_placed[i]) {
-            wlr_scene_node_set_enabled(&slot->scene_tree->node, false);
+            if (slot->scene_tree->node.enabled) {
+                wlr_scene_node_set_enabled(&slot->scene_tree->node, false);
+            }
         }
     }
 }
@@ -428,16 +789,40 @@ int hal_priv_on_headless_timer(void *data) {
 }
 
 void hal_priv_drop_scene_buffers(hal_ctx_t *ctx) {
-    for (uint32_t i = 0; i < MAX_TEXTURES; i++) {
-        if (ctx->textures[i].wlr_buf) {
-            wlr_buffer_drop(&ctx->textures[i].wlr_buf->base);
-            ctx->textures[i].wlr_buf = NULL;
+    if (ctx->retained_quads) {
+        for (uint32_t i = 0; i < ctx->retained_quad_count; i++) {
+            struct hal_retained_quad *q = &ctx->retained_quads[i];
+            if (q->sbuf && q->attached_buf != NULL) {
+                wlr_scene_buffer_set_buffer(q->sbuf, NULL);
+                q->attached_buf = NULL;
+            }
         }
+        free(ctx->retained_quads);
+        ctx->retained_quads = NULL;
+        ctx->retained_quad_count = 0;
+        ctx->retained_quad_cap = 0;
+    }
+    free(ctx->retained_rects);
+    ctx->retained_rects = NULL;
+    ctx->retained_rect_count = 0;
+    ctx->retained_rect_cap = 0;
+    ctx->bg_color_valid = false;
+
+    for (uint32_t i = 0; i < MAX_TEXTURES; i++) {
+        for (int k = 0; k < 2; k++) {
+            if (ctx->textures[i].wlr_bufs[k]) {
+                wlr_buffer_drop(&ctx->textures[i].wlr_bufs[k]->base);
+                ctx->textures[i].wlr_bufs[k] = NULL;
+            }
+            ctx->textures[i].buf_dirty[k] = false;
+        }
+        ctx->textures[i].wlr_buf = NULL;
+        ctx->textures[i].active_buf = 0;
     }
 }
 
 void hal_priv_refresh_textures(hal_ctx_t *ctx) {
-    bool touched = refresh_dirty_textures_on_wlr_thread(ctx, true);
+    bool touched = refresh_dirty_textures_on_wlr_thread(ctx);
     if (touched && !ctx->cfg.headless_p) {
         for (uint32_t i = 0; i < MAX_OUTPUTS; i++) {
             if (ctx->outputs[i].in_use && ctx->outputs[i].wlr_output &&
@@ -528,6 +913,13 @@ hal_handle_t hal_texture_create(hal_ctx_t *ctx, uint32_t width, uint32_t height,
             s->height = height;
             s->format = format;
             s->wlr_buf = NULL;
+            s->wlr_bufs[0] = NULL;
+            s->wlr_bufs[1] = NULL;
+            s->active_buf = 0;
+            s->buf_dirty[0] = false;
+            s->buf_dirty[1] = false;
+            s->buf_dirty_x0[0] = s->buf_dirty_y0[0] = s->buf_dirty_x1[0] = s->buf_dirty_y1[0] = 0;
+            s->buf_dirty_x0[1] = s->buf_dirty_y0[1] = s->buf_dirty_x1[1] = s->buf_dirty_y1[1] = 0;
             s->dirty = true;
             s->dirty_box_valid = true;
             s->dirty_x0 = 0;
@@ -606,10 +998,13 @@ void hal_texture_destroy(hal_ctx_t *ctx, hal_handle_t texture_id) {
     pthread_mutex_lock(&ctx->tex_lock);
     struct hal_texture_slot *s = find_texture(ctx, texture_id);
     if (s) {
-        if (s->wlr_buf == NULL) {
+        if (s->wlr_buf == NULL && s->wlr_bufs[0] == NULL && s->wlr_bufs[1] == NULL) {
             /* Never materialized as a wlroots buffer yet: reclaim slot immediately. */
             free(s->argb_pixels);
             s->argb_pixels = NULL;
+            s->active_buf = 0;
+            s->buf_dirty[0] = false;
+            s->buf_dirty[1] = false;
             s->dirty = false;
             s->dirty_box_valid = false;
             s->pending_destroy = false;
