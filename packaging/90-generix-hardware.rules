@@ -1,0 +1,10 @@
+# Backlight discovery. The uaccess builtin handles /dev nodes only.
+SUBSYSTEM=="backlight", ACTION=="add", TAG+="uaccess"
+
+# Optional single-user host. Replace GENERIX_UID with the local numeric UID
+# and uncomment to grant that user direct writes on each backlight add.
+# SUBSYSTEM=="backlight", ACTION=="add", RUN+="/usr/bin/chown GENERIX_UID /sys%p/brightness"
+
+# Optional DDC/CI. Copy just this rule into 70-generix-ddc.rules and
+# substitute the verified monitor bus number for N. Never match every bus.
+# SUBSYSTEM=="i2c-dev", KERNEL=="i2c-N", TAG+="uaccess"

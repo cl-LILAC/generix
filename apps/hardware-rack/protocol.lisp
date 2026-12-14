@@ -21,7 +21,11 @@
    #:display-output #:output-name #:output-width #:output-height #:output-refresh-mhz #:output-scale
    #:power-supply-state #:supply-name #:supply-charge #:supply-status #:supply-watts #:supply-volts
    #:net-interface #:interface-name #:interface-ssid #:interface-signal #:interface-wireless-p
-   #:bt-device #:bt-name #:bt-address #:connected-p
+   #:bt-device #:bt-name #:bt-address #:connected-p #:bt-paired-p #:bt-trusted-p #:bt-rssi #:bt-icon-kind
+   #:bt-scan-state #:bt-scan-scanning-p #:bt-scan-devices #:bt-scan-paired #:bt-scan-target
+   #:bt-scan-prompt-kind #:bt-scan-prompt-code #:bt-scan-prompt-text #:bt-scan-status
+   #:bt-start-scan #:bt-stop-scan #:bt-read-scan-state #:bt-pair-device
+   #:bt-respond-pairing #:bt-unpair-device #:bt-trust-device #:wizard-open-p
    #:hardware-rack #:hardware-rack-app #:rack-tab #:rack-backend #:refresh-hardware-rack
    #:open-hardware-rack #:*hardware-backend*))
 
@@ -29,8 +33,9 @@
 
 (define-protocol hardware-control-protocol
   "Read a bay snapshot or request a change. Writes return true on success.
-   Linux I/O runs on a worker, except DISPLAY-OUTPUTS which owns no subprocess
-   and must query the session's HAL on the compositor thread."
+   Linux probes run on workers. DISPLAY-OUTPUTS queries the session's HAL on
+   the compositor thread. Interactive Bluetooth writes acknowledge queuing,
+   with progress reported through BT-READ-SCAN-STATE."
   (:generic read-hardware (backend tab &key force)
    "Return a RACK-STATE for :audio, :display, :power or :network.")
   (:generic display-outputs (backend))
@@ -40,7 +45,15 @@
   (:generic set-brightness (backend percent))
   (:generic set-power-profile (backend profile) "Select :low-power, :balanced or :performance.")
   (:generic set-radio-power (backend radio on-p) "RADIO is :wifi or :bluetooth.")
-  (:generic set-device-connected (backend device connected-p) "Connect an SSID or paired device."))
+  (:generic set-device-connected (backend device connected-p) "Connect an SSID or paired device.")
+  (:generic bt-start-scan (backend) "Open one discovery session, idempotently.")
+  (:generic bt-stop-scan (backend) "Cancel pending pairing, stop discovery and release the agent.")
+  (:generic bt-read-scan-state (backend) "Current published snapshot. Treat as read-only.")
+  (:generic bt-pair-device (backend device) "Begin pairing one discovered BT-DEVICE.")
+  (:generic bt-respond-pairing (backend decision &optional pin)
+   "Use :confirm or :reject. A PIN is only accepted for an entry prompt.")
+  (:generic bt-unpair-device (backend device) "Remove the saved pairing.")
+  (:generic bt-trust-device (backend device) "Trust a paired Bluetooth device."))
 
 (defclass audio-node ()
   ((id :initarg :id :reader audio-id)
@@ -72,7 +85,15 @@
 (defclass bt-device ()
   ((name :initarg :name :reader bt-name)
    (address :initarg :address :reader bt-address)
+   (paired :initarg :paired-p :initform t :reader bt-paired-p)
+   (trusted :initarg :trusted-p :initform nil :reader bt-trusted-p)
+   (rssi :initarg :rssi :initform nil :reader bt-rssi)
+   (icon-kind :initarg :icon-kind :initform :unknown :reader bt-icon-kind)
    (connected :initarg :connected-p :initform nil :accessor connected-p)))
+
+(defstruct (bt-scan-state (:conc-name bt-scan-))
+  scanning-p devices paired target (prompt-kind :none) prompt-code prompt-text
+  (status "Discovery stopped"))
 
 (defstruct rack-state
   devices streams brightness supplies profile links networks paired
@@ -92,7 +113,8 @@
 (define-presentation-type audio-stream (presentation-object) "An application's PipeWire stream.")
 (define-presentation-type power-supply-state (presentation-object) "Battery or external power reading.")
 (define-presentation-type net-interface (presentation-object) "A link or visible network on an adapter.")
-(define-presentation-type bt-device (presentation-object) "Paired Bluetooth device.")
+(define-presentation-type bt-device (presentation-object) "Discovered or paired Bluetooth device.")
+(define-presentation-type bt-scan-state (presentation-object) "Bluetooth discovery and agent status.")
 
 (defmethod present-object ((n audio-node))
   (values (type-of n)
@@ -105,7 +127,10 @@
   (values 'net-interface
           (format nil "~A  ~A" (or (interface-ssid n) (interface-name n)) (connection-label n))))
 (defmethod present-object ((d bt-device))
-  (values 'bt-device (format nil "~A  ~A" (bt-name d) (connection-label d))))
+  (values 'bt-device (format nil "~A  ~A  ~A" (bt-name d) (bt-address d)
+                             (if (bt-paired-p d) (connection-label d) "Discovered"))))
+(defmethod present-object ((s bt-scan-state))
+  (values 'bt-scan-state (bt-scan-status s)))
 
 (defmethod agent:serialize-for-agent ((n audio-node) &key (detail-level :standard))
   (declare (ignore detail-level))
@@ -139,4 +164,16 @@
 (defmethod agent:serialize-for-agent ((d bt-device) &key (detail-level :standard))
   (declare (ignore detail-level))
   (agent:make-context-packet :bt-device (bt-name d)
-    :fields (agent:context-fields "Address" (bt-address d) "Link" (connection-label d))))
+    :fields (agent:context-fields "Address" (bt-address d) "Link" (connection-label d)
+                                  "Paired" (if (bt-paired-p d) "yes" "no")
+                                  "Trusted" (when (bt-trusted-p d) "yes")
+                                  "Signal (dBm)" (bt-rssi d) "Kind" (bt-icon-kind d))))
+
+(defmethod agent:serialize-for-agent ((s bt-scan-state) &key (detail-level :standard))
+  (declare (ignore detail-level))
+  ;; Keep passkeys and PINs local to the interactive display.
+  (agent:make-context-packet :bt-scan-state (bt-scan-status s)
+    :fields (agent:context-fields "Scanning" (if (bt-scan-scanning-p s) "yes" "no")
+                                  "Devices" (length (bt-scan-devices s))
+                                  "Pairing" (when (bt-scan-target s) (bt-name (bt-scan-target s)))
+                                  "Prompt" (bt-scan-prompt-kind s))))
