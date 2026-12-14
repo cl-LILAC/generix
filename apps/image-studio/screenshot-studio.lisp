@@ -69,6 +69,43 @@
           (image-path shot) dest)
     dest))
 
+(defun copy-screenshot-png-to-clipboard (shot &optional (session generix.session:*active-session*))
+  "Encode SHOT to PNG octets and copy to SESSION's Wayland clipboard as image/png.
+Returns the encoded PNG octet vector."
+  (let ((png (encode-rgba-png (image-rgba shot) (image-width shot) (image-height shot))))
+    (when (and session (generix.session:session-backend session))
+      (generix.hal:backend-clipboard-set-data
+       (generix.session:session-backend session) "image/png" png))
+    png))
+
+(defun publish-screenshot-switchyard (shot &key path annotations)
+  "Save SHOT if needed and publish it via *SWITCHYARD-PUBLISH-FN* or switchyard CLI."
+  (when shot
+    (let ((dest (or path (screenshot-saved-path shot)
+                    (save-screenshot-png shot :annotations annotations))))
+      (when dest
+        (if *switchyard-publish-fn*
+            (funcall *switchyard-publish-fn* dest (screenshot-source-title shot))
+            (let ((native (sb-ext:native-namestring dest))
+                  (slug (format nil "generix-shot-~D" (mod (get-universal-time) 1000000))))
+              (generix.async:submit-async-job
+               (lambda ()
+                 (generix.async:run-bounded-command
+                  (list "switchyard" "artifact" "publish" slug native "--title" (screenshot-source-title shot))
+                  :timeout 15 :ignore-error-status t))
+               :name "Publish screenshot artifact")
+              slug))))))
+
+(defun present-screenshot-to-agent (shot &key annotations)
+  "Save SHOT if unsaved and dispatch it to the active agent via PRESENT-TO-AGENT."
+  (when shot
+    (unless (screenshot-saved-path shot)
+      (save-screenshot-png shot :annotations annotations))
+    (let* ((pkg (find-package :generix.agentic))
+           (fn (and pkg (find-symbol "PRESENT-TO-AGENT" pkg))))
+      (when (and fn (fboundp fn))
+        (funcall fn shot)))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Screenshot Studio Application
 ;;; ---------------------------------------------------------------------------
@@ -367,6 +404,29 @@
   "Capture compositor outputs, windows, or regions as typed generix-screenshot presentations."
   (make-instance 'screenshot-studio-app))
 
+(defun open-screenshot-studio-with-capture (shot &key (mode :pan) (session generix.session:*active-session*))
+  "Open Screenshot Studio preloaded with exact GENERIX-SCREENSHOT presentation SHOT."
+  (when session
+    (let* ((eng (generix.session:session-engine session))
+           (win (generix.windows:launch-application 'screenshot-studio eng))
+           (app (generix.windows:native-window-app win)))
+      (push win (generix.session:session-native-windows session))
+      (when shot
+        (let ((s-obj (if (typep shot 'generix-screenshot)
+                         shot
+                         (make-instance 'generix-screenshot
+                           :width (image-width shot) :height (image-height shot)
+                           :rgba (image-rgba shot) :format :png
+                           :mode :region :source-title (image-name shot)
+                           :name (image-name shot)
+                           :path (image-path shot)
+                           :saved-path (image-path shot)))))
+          (studio-install-capture app s-obj :mode mode)))
+      (let ((entry (generix.windows:window-entry win)))
+        (when entry
+          (generix.protocol:invoke-command 'generix.protocol:focus-window entry)))
+      win)))
+
 (defun launch-studio-with-capture (capture-mode)
   (let ((s generix.session:*active-session*))
     (when s
@@ -432,3 +492,28 @@
             "ARGB" (format nil "#x~8,'0X" (swatch-argb32 sw))
             "RGBA" (format nil "rgb(~D, ~D, ~D, ~D)" (swatch-r sw) (swatch-g sw) (swatch-b sw) (swatch-a sw))
             "Pixel" (and (swatch-x sw) (swatch-y sw) (format nil "(~D, ~D)" (swatch-x sw) (swatch-y sw))))))
+
+(defmethod generix.agentic:serialize-for-agent ((sel generix.screenshot-overlay:screenshot-selection)
+                                                &key (detail-level :standard))
+  (declare (ignore detail-level))
+  (let ((shot (generix.screenshot-overlay:selection-screenshot sel))
+        (path (generix.screenshot-overlay:selection-saved-path sel)))
+    (generix.agentic:make-context-packet
+     :screenshot-selection
+     (format nil "Region (~D,~D ~Dx~D)"
+             (generix.screenshot-overlay:selection-x sel)
+             (generix.screenshot-overlay:selection-y sel)
+             (generix.screenshot-overlay:selection-width sel)
+             (generix.screenshot-overlay:selection-height sel))
+     :fields (generix.agentic:context-fields
+              "Origin" (format nil "(~D, ~D)"
+                               (generix.screenshot-overlay:selection-x sel)
+                               (generix.screenshot-overlay:selection-y sel))
+              "Dimensions" (format nil "~Dx~D"
+                                   (generix.screenshot-overlay:selection-width sel)
+                                   (generix.screenshot-overlay:selection-height sel))
+              "Copied" (if (generix.screenshot-overlay:selection-copied-p sel) "image/png" "no")
+              "PNG Bytes" (when (generix.screenshot-overlay:selection-png-bytes sel)
+                            (format nil "~:D B" (length (generix.screenshot-overlay:selection-png-bytes sel))))
+              "Path" (and path (sb-ext:native-namestring path))
+              "Screenshot" (and shot (nth-value 1 (present-object shot)))))))

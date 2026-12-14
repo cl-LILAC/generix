@@ -13,11 +13,14 @@
    #:image-viewer #:image-viewer-app #:open-image-viewer #:view-image
    #:make-image-viewer-panel
    #:screenshot-studio #:screenshot-studio-app #:open-screenshot-studio
+   #:open-screenshot-studio-with-capture
    #:capture-full-screen #:capture-active-window #:capture-region
    #:copy-swatch-hex #:splice-swatch-color #:inspect-motif-ramp
    ;; Configuration & testable hooks
    #:*screenshots-dir* #:*screenshot-capture-fn* #:*switchyard-publish-fn*
-   #:save-screenshot-png #:capture-output-image #:capture-window-image))
+   #:save-screenshot-png #:capture-output-image #:capture-window-image
+   #:publish-screenshot-switchyard #:present-screenshot-to-agent
+   #:copy-screenshot-png-to-clipboard))
 
 (in-package #:generix.image-studio)
 

@@ -37,6 +37,9 @@ struct hal_ctx {
     uint64_t         frame_seq;
     char             clip_text[65536];
     uint32_t         clip_len;
+    char             clip_mime[128];
+    uint8_t         *clip_data;
+    uint32_t         clip_data_len;
 };
 
 static uint64_t monotonic_ns(void) {
@@ -195,6 +198,9 @@ hal_ctx_t *hal_create(const hal_config_t *cfg) {
 void hal_destroy(hal_ctx_t *ctx) {
     if (!ctx) return;
     hal_stop(ctx);
+    free(ctx->clip_data);
+    ctx->clip_data = NULL;
+    ctx->clip_data_len = 0;
     pthread_mutex_destroy(&ctx->producer_lock);
     if (ctx->wake_fd >= 0) {
         close(ctx->wake_fd);
@@ -545,6 +551,8 @@ int hal_clipboard_set_text(hal_ctx_t *ctx, const char *utf8, uint32_t len) {
     if (n > 0) memcpy(ctx->clip_text, utf8, n);
     ctx->clip_text[n] = '\0';
     ctx->clip_len = n;
+    ctx->clip_mime[0] = '\0';
+    ctx->clip_data_len = 0;
     pthread_mutex_unlock(&ctx->producer_lock);
     return (int)n;
 }
@@ -555,6 +563,46 @@ int hal_clipboard_get_text(hal_ctx_t *ctx, char *out_buf, uint32_t cap) {
     uint32_t n = ctx->clip_len < (cap - 1u) ? ctx->clip_len : (cap - 1u);
     if (n > 0) memcpy(out_buf, ctx->clip_text, n);
     out_buf[n] = '\0';
+    pthread_mutex_unlock(&ctx->producer_lock);
+    return (int)n;
+}
+
+int hal_clipboard_set_data(hal_ctx_t *ctx, const char *mime_type,
+                           const uint8_t *data, uint32_t len) {
+    if (!ctx || !mime_type || !mime_type[0] || (!data && len > 0)) return -1;
+    const uint32_t max_bytes = 32u * 1024u * 1024u;
+    if (len > max_bytes) return -1;
+    uint8_t *copy = NULL;
+    if (len > 0) {
+        copy = malloc(len);
+        if (!copy) return -1;
+        memcpy(copy, data, len);
+    }
+    pthread_mutex_lock(&ctx->producer_lock);
+    free(ctx->clip_data);
+    ctx->clip_data = copy;
+    ctx->clip_data_len = len;
+    snprintf(ctx->clip_mime, sizeof(ctx->clip_mime), "%s", mime_type);
+    pthread_mutex_unlock(&ctx->producer_lock);
+    return (int)len;
+}
+
+int hal_clipboard_get_data(hal_ctx_t *ctx, const char *mime_type,
+                           uint8_t *out_buf, uint32_t cap) {
+    if (!ctx) return -1;
+    pthread_mutex_lock(&ctx->producer_lock);
+    if (!ctx->clip_data || ctx->clip_data_len == 0 ||
+        (mime_type && mime_type[0] && strcmp(ctx->clip_mime, mime_type) != 0)) {
+        pthread_mutex_unlock(&ctx->producer_lock);
+        return 0;
+    }
+    if (!out_buf || cap == 0) {
+        uint32_t total = ctx->clip_data_len;
+        pthread_mutex_unlock(&ctx->producer_lock);
+        return (int)total;
+    }
+    uint32_t n = ctx->clip_data_len < cap ? ctx->clip_data_len : cap;
+    memcpy(out_buf, ctx->clip_data, n);
     pthread_mutex_unlock(&ctx->producer_lock);
     return (int)n;
 }

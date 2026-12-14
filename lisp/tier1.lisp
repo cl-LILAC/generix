@@ -146,11 +146,15 @@
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (export '(surface-client-decorated-p surface-shaded-p surface-visible-height surface-render-height surface-render-y
             engine-chrome-jewel-p engine-jewel-accent-rgba engine-swap-flash-rect engine-swap-flash-rgba
-            bsp-layout engine-set-bsp-ratio *overview-emit-fn*)))
+            bsp-layout engine-set-bsp-ratio *overview-emit-fn* *screenshot-overlay-emit-fn*)))
 
 (defvar *overview-emit-fn* nil
   "Optional zero-cons callback (FN ENGINE FBUF-SAP OFF-OPS) invoked after backdrop emission
 to render Mission Control / Exposé chrome and live scaled thumbnails in place of desktop windows.")
+
+(defvar *screenshot-overlay-emit-fn* nil
+  "Optional zero-cons callback (FN ENGINE FBUF-SAP OFF-OPS) invoked after desktop emission
+to render the compositor-native screenshot region capture overlay above all windows and chrome.")
 
 (defun surface-client-decorated-p (entry) (getf (surface-entry-ext entry) :csd))
 (defun surface-shaded-p (entry) (not (null (getf (surface-entry-ext entry) :shade-height))))
@@ -474,6 +478,8 @@ cleanly in true painter's order."
             (frame-buffer-emit-foreign-surface sap off (surface-entry-id fs) x y w h)
             (frame-buffer-emit-textured-quad sap off (surface-entry-texture-id fs) x y w h))
         (when (getf (engine-ext engine) :switcher) (%emit-overlay engine sap off))))
+    (let ((ss-fn *screenshot-overlay-emit-fn*))
+      (when ss-fn (funcall ss-fn engine sap off)))
     t))
 
 (defun default-tiled-layout (engine sap) (emit-desktop-layout engine sap))
