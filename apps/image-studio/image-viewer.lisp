@@ -245,6 +245,65 @@
   "Fast pan/zoom image viewer with pixel grid, 9x9 loupe, and #xAARRGGBB color-swatch presentations."
   (make-instance 'image-viewer-app))
 
+(defun make-image-viewer-panel (image &key on-pop-out on-status (min-h 240))
+  "Build a reusable embedded Image Viewer & Pixel Loupe widget (shared by File Browser
+and any other app needing inline image preview with zoom/grid/loupe/eyedropper)."
+  (let* ((status-lbl (make-instance 'ui-label :font :mono-small :color-role :well
+                                    :text (if image
+                                              (format nil "~D x ~D (~A)  ·  FIT"
+                                                      (image-width image) (image-height image)
+                                                      (string-upcase (symbol-name (image-format image))))
+                                              "No image")))
+         (vp nil)
+         (grid-b nil) (loupe-b nil) (pick-b nil))
+    (labels ((refresh-status (&optional pixel-note)
+               (when image
+                 (setf (ui-label-text status-lbl)
+                       (format nil "~Dx~D (~A)  ·  ~D%~@[  ·  ~A~]"
+                               (image-width image) (image-height image)
+                               (string-upcase (symbol-name (image-format image)))
+                               (round (* 100 (viewport-effective-zoom vp)))
+                               pixel-note)))))
+      (setf vp (make-instance 'ui-image-viewport :id :embedded-image-viewport
+                              :image image :fit-p t :grid-p t :loupe-p t
+                              :min-w 200 :min-h min-h :weight 1
+                              :on-hover (lambda (v ix iy r g b a)
+                                          (declare (ignore v a))
+                                          (refresh-status (format nil "#~2,'0X~2,'0X~2,'0X (~D,~D)" r g b ix iy)))
+                              :on-pick (lambda (v ix iy r g b a)
+                                         (declare (ignore v))
+                                         (let ((sw (make-color-swatch r g b a ix iy)))
+                                           (copy-swatch-hex sw)
+                                           (refresh-status (format nil "Copied ~A" (swatch-hex sw)))
+                                           (when on-status
+                                             (funcall on-status (format nil "Copied ~A (#x~8,'0X)"
+                                                                        (swatch-hex sw) (swatch-argb32 sw))))))
+                              :on-change (lambda (v reason)
+                                           (declare (ignore v reason))
+                                           (refresh-status)))
+            grid-b (action-btn "Grid" (lambda ()
+                                        (setf (viewport-grid-p vp) (not (viewport-grid-p vp)))
+                                        (play-cue :rocker)))
+            loupe-b (action-btn "Loupe" (lambda ()
+                                          (setf (viewport-loupe-p vp) (not (viewport-loupe-p vp)))
+                                          (play-cue :rocker)))
+            pick-b (action-btn "Pick" (lambda ()
+                                        (let ((pick (not (eq (viewport-mode vp) :eyedropper))))
+                                          (setf (viewport-mode vp) (if pick :eyedropper :pan)
+                                                (ui-label-text pick-b) (if pick "Pick ON" "Pick"))
+                                          (play-cue :rocker)))))
+      (let* ((controls (remove nil
+                               (list (action-btn "Fit" (lambda () (viewport-fit vp) (play-cue :click)))
+                                     (action-btn "1:1" (lambda () (viewport-actual-size vp) (play-cue :click)))
+                                     (action-btn "+" (lambda () (viewport-zoom-step vp 1.5f0) (play-cue :click)))
+                                     (action-btn "-" (lambda () (viewport-zoom-step vp 0.667f0) (play-cue :click)))
+                                     grid-b loupe-b pick-b
+                                     (when on-pop-out (action-btn "Pop Out" on-pop-out :primary t)))))
+             (bar (make-instance 'ui-hstack :gap 3 :padding 3 :raised-p t :children controls))
+             (lcd (make-instance 'ui-hstack :well-p t :gap 4 :padding 3 :children (list status-lbl))))
+        (values (make-instance 'ui-vstack :gap 3 :padding 0 :weight 1 :children (list bar vp lcd))
+                vp)))))
+
 (defun view-image (image-or-path)
   "Open IMAGE-OR-PATH (a GENERIX-IMAGE or pathname) in a native Image Viewer window."
   (let ((s generix.session:*active-session*))

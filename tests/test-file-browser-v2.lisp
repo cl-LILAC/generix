@@ -91,19 +91,38 @@
          (eng (session-engine s)))
     (fb:navigate-directory app dir)
     (pump s 4)
-    ;; Select PNG -> inline ui-image-viewport preview!
+    ;; Select PNG -> embedded shared Image Viewer panel + live Dolphin thumbnails!
     (let ((img-entry (fb:intern-fs-entry (merge-pathnames "sprite-sheet.png" dir)))
           (lisp-entry (fb:intern-fs-entry (merge-pathnames "engine.lisp" dir))))
       (fb::select-entry app img-entry)
       (fb:toggle-entry-mark app lisp-entry)
       (fb:toggle-entry-mark app img-entry)
       (pump s 6)
-      (check "Selecting a PNG embeds a live ui-image-viewport in the preview pane"
-        (find-if (lambda (n) (typep n 'ui-image-viewport)) (ui-children (fb::preview app))))
-      (check "Dired marks track multiple selected entries and update table labels"
+      (check "Dolphin Icon Grid is default and caches live PNG thumbnails on image tiles"
+        (and (eq :grid (fb:browser-view-mode app))
+             (find-if (lambda (tile) (and (eq (ui-object tile) img-entry)
+                                          (generix.ui::tile-thumbnail tile)))
+                      (ui-children (fb:browser-grid app)))))
+      (check "Selecting a PNG embeds the shared Image Viewer panel (ui-image-viewport + controls)"
+        (labels ((has-vp (node)
+                   (or (typep node 'ui-image-viewport)
+                       (and (typep node 'ui-container)
+                            (some #'has-vp (ui-children node))))))
+          (has-vp (fb::preview app))))
+      (check "Dired marks track multiple selected entries across both grid tiles and details rows"
         (and (= 2 (length (fb:browser-marks app)))
-             (find-if (lambda (r) (search "[*]" (second r))) (ui-rows (fb::browser-table app)))))
-      (capture s "build/file-browser-v2-image.png")
+             (find-if (lambda (r) (search "[*]" (second r))) (ui-rows (fb::browser-details-table app)))
+             (find-if #'generix.ui::tile-marked-p (ui-children (fb:browser-grid app)))))
+      (capture s "build/file-browser-v3-dolphin-image.png")
+      ;; Toggle Grid -> List -> Grid via 'v'
+      (app-handle-key app win eng 0 #x76 0 1)
+      (check "Key 'v' toggles from Dolphin Icon Grid to Details List view"
+        (and (eq :list (fb:browser-view-mode app))
+             (ui-visible-p (fb::table-scroller app))
+             (not (ui-visible-p (fb::grid-scroller app)))))
+      (app-handle-key app win eng 0 #x76 0 1)
+      (check "Key 'v' toggles back to Dolphin Icon Grid"
+        (eq :grid (fb:browser-view-mode app)))
       ;; Batch splice marked entries into Listener!
       (fb:splice-selected-or-marked app)
       (let ((listener (session-listener-win s)))
@@ -120,7 +139,7 @@
       (check "Dired batch Copy/Paste copies marked files into target directory"
         (and (probe-file (merge-pathnames "workspace/engine.lisp" dir))
              (probe-file (merge-pathnames "workspace/sprite-sheet.png" dir))))
-      ;; Keyboard shortcuts: Backspace up, '.' hide dots, '/' focus filter, 'n' mkdir banner
+      ;; Keyboard shortcuts: Backspace up, '.' hide dots
       (app-handle-key app win eng 0 #xff08 0 1) ; Backspace -> parent dir
       (check "Backspace navigates up to parent directory"
         (equal (truename dir) (fb:browser-directory app)))
@@ -129,12 +148,17 @@
         (check "Key '.' toggles dotfile visibility"
           (< (length (ui-rows (fb::browser-table app))) count-all))
         (app-handle-key app win eng 0 #x2e 0 1)) ; restore dotfiles
-      ;; Navigate to repo lisp/ to capture code preview + git branch badge!
+      ;; Navigate to repo lisp/ -> verify embedded ui-editor-view preview + read-only guard!
       (fb:navigate-directory app (truename "lisp/"))
       (fb::select-entry app (fb:intern-fs-entry (truename "lisp/image-codec.lisp")))
       (fb:pin-current-directory app)
       (pump s 6)
-      (capture s "build/file-browser-v2-code.png")
+      (check "Selecting a Lisp file embeds a real read-only ui-editor-view with syntax buffer"
+        (let ((ed (fb::preview-editor-widget app)))
+          (and (typep ed 'generix.editor:ui-editor-view)
+               (generix.editor:editor-view-read-only-p ed)
+               (eq :lisp (generix.editor:buffer-syntax (generix.editor:editor-view-buffer ed))))))
+      (capture s "build/file-browser-v3-dolphin-editor.png")
       ;; Strict 0 B idle allocation gate
       (generix.notifications:dismiss-notification :all)
       (sb-ext:gc :full t)

@@ -1307,3 +1307,278 @@
       (banner-close b)
       (when cb (funcall cb)))
     t))
+
+;;; ---------------------------------------------------------------------------
+;;; Reusable Dolphin-Style Wrapping Icon Grid (2D Nav, Procedural Icons & Thumbs)
+;;; ---------------------------------------------------------------------------
+
+(defclass ui-icon-grid (ui-container)
+  ((rows :initarg :rows :initform nil :accessor ui-rows)
+   (selection :initarg :value :initform nil :accessor ui-value)
+   (action :initarg :action :initform nil :accessor ui-action)
+   (on-activate :initarg :on-activate :initform nil :accessor grid-on-activate)
+   (tile-w :initarg :tile-w :initform 112 :reader grid-tile-w)
+   (tile-h :initarg :tile-h :initform 96 :reader grid-tile-h)
+   (gap :initarg :gap :initform 8 :reader grid-gap)
+   (padding :initarg :padding :initform 8 :reader grid-padding)
+   (columns :initform 1 :accessor grid-columns)
+   (last-click-obj :initform nil :accessor grid-last-click-obj)
+   (last-click-ms :initform 0 :accessor grid-last-click-ms))
+  (:default-initargs :focusable-p t :min-w 140 :min-h 120))
+
+(defclass icon-tile (ui-presentation-chip)
+  ((owner :initarg :owner :reader tile-owner)
+   (tile-index :initarg :index :initform 0 :accessor tile-index)
+   (kind :initarg :kind :initform :file :accessor tile-kind)
+   (badge :initarg :badge :initform "" :accessor tile-badge)
+   (thumbnail :initarg :thumbnail :initform nil :accessor tile-thumbnail)
+   (marked-p :initarg :marked-p :initform nil :accessor tile-marked-p)
+   (line1 :initform "" :accessor tile-line1)
+   (line2 :initform nil :accessor tile-line2)))
+
+(defun tile-split-caption (text &optional (max-chars 14))
+  (let ((n (length text)))
+    (if (<= n max-chars)
+        (values text nil)
+        (let* ((min-break (max 4 (floor max-chars 2)))
+               (dot (position #\. text :from-end t :start min-break :end max-chars))
+               (sep (unless dot
+                      (loop for i from (1- max-chars) downto min-break
+                            when (member (char text i) '(#\- #\_ #\Space))
+                              return (1+ i))))
+               (cut (or dot sep max-chars))
+               (rest (subseq text cut)))
+          (values (subseq text 0 cut)
+                  (if (> (length rest) max-chars)
+                      (concatenate 'string (subseq rest 0 (- max-chars 2)) "..")
+                      rest))))))
+
+(defun build-icon-tiles (grid)
+  ;; Rows are (object label kind badge thumbnail marked-p)
+  (let ((nodes nil) (existing (make-hash-table :test #'eql)) (idx 0))
+    (dolist (node (reverse (ui-children grid)))
+      (when (typep node 'icon-tile) (push node (gethash (ui-object node) existing))))
+    (dolist (row (ui-rows grid))
+      (destructuring-bind (object label &optional (kind :file) (badge "") thumbnail marked-p) row
+        (let* ((lbl (if (stringp label) label (princ-to-string label)))
+               (node (or (pop (gethash object existing))
+                         (make-instance 'icon-tile :owner grid :object object))))
+          (multiple-value-bind (l1 l2) (tile-split-caption lbl 14)
+            (setf (ui-label-text node) lbl
+                  (tile-index node) idx
+                  (tile-kind node) kind
+                  (tile-badge node) (or badge "")
+                  (tile-thumbnail node) thumbnail
+                  (tile-marked-p node) (not (null marked-p))
+                  (tile-line1 node) l1
+                  (tile-line2 node) l2))
+          (incf idx)
+          (push node nodes))))
+    (ui-rebuild-children grid (nreverse nodes))))
+
+(defmethod initialize-instance :after ((g ui-icon-grid) &key) (build-icon-tiles g))
+(defmethod (setf ui-rows) :after (value (g ui-icon-grid))
+  (declare (ignore value))
+  (build-icon-tiles g))
+
+(defun grid-cols-for-width (g width)
+  (let* ((pad (grid-padding g)) (gap (grid-gap g)) (tw (grid-tile-w g))
+         (avail (max tw (- width (* 2 pad)))))
+    (max 1 (floor (+ avail gap) (+ tw gap)))))
+
+(defmethod ui-measure ((g ui-icon-grid) w h)
+  (declare (ignore h))
+  (let* ((cols (grid-cols-for-width g (max (ui-min-w g) w)))
+         (n (length (ui-children g)))
+         (rows (max 1 (ceiling (max 1 n) cols)))
+         (total-h (+ (* 2 (grid-padding g)) (* rows (grid-tile-h g)) (* (max 0 (1- rows)) (grid-gap g)))))
+    (values (max (ui-min-w g) w) (max (ui-min-h g) total-h))))
+
+(defmethod ui-layout ((g ui-icon-grid) x y w h)
+  (declare (ignore h))
+  (let* ((pad (grid-padding g)) (gap (grid-gap g))
+         (tw (grid-tile-w g)) (th (grid-tile-h g))
+         (cols (grid-cols-for-width g w)))
+    (setf (grid-columns g) cols)
+    (loop for tile in (ui-children g) for i from 0
+          for col = (mod i cols)
+          for row = (floor i cols)
+          for tx = (+ x pad (* col (+ tw gap)))
+          for ty = (+ y pad (* row (+ th gap)))
+          do (ui-layout tile tx ty tw th))))
+
+(defun scroll-tile-into-view (grid tile)
+  (let ((parent (ui-parent grid)))
+    (when (typep parent 'ui-scroll-view)
+      (let* ((top (- (ui-y tile) (ui-y grid)))
+             (bottom (+ top (ui-h tile) (grid-padding grid)))
+             (vh (viewport-height parent))
+             (sy (ui-scroll-y parent)))
+        (cond ((< top sy) (scroll-to parent :y (max 0 (- top (grid-padding grid)))))
+              ((> bottom (+ sy vh)) (scroll-to parent :y (max 0 (- bottom vh)))))))))
+
+(defun grid-move-selection (grid delta)
+  "Move GRID's selection by DELTA (+1/-1/+cols/-cols or :FIRST/:LAST), auto-scrolling."
+  (let ((tiles (ui-children grid)))
+    (when tiles
+      (let* ((cur (position (ui-value grid) tiles :key #'ui-object :test #'eql))
+             (next-idx (cond ((eq delta :first) 0)
+                             ((eq delta :last) (1- (length tiles)))
+                             ((null cur) (if (minusp delta) (1- (length tiles)) 0))
+                             (t (max 0 (min (1- (length tiles)) (+ cur delta))))))
+             (tile (nth next-idx tiles))
+             (root (ui-root-of grid)))
+        (setf (ui-value grid) (ui-object tile))
+        (scroll-tile-into-view grid tile)
+        (when (and root (typep (ui-focused-node root) 'icon-tile) (eq (tile-owner (ui-focused-node root)) grid))
+          (ui-focus root tile))
+        (play-sound :click)
+        (ui-invalidate grid)
+        (notify-control grid)
+        tile))))
+
+(defmethod ui-pointer-action ((tile icon-tile) (button (eql 272)))
+  (values :select "Select (double-click to open)"))
+
+(defmethod activate ((tile icon-tile))
+  (let* ((grid (tile-owner tile))
+         (obj (ui-object tile))
+         (now (truncate (* 1000 (get-internal-real-time)) internal-time-units-per-second))
+         (dbl (and (eql obj (grid-last-click-obj grid))
+                   (< (- now (grid-last-click-ms grid)) 400))))
+    (setf (ui-value grid) obj
+          (grid-last-click-obj grid) obj
+          (grid-last-click-ms grid) now)
+    (scroll-tile-into-view grid tile)
+    (play-sound :click)
+    (ui-invalidate grid)
+    (notify-control grid)
+    (when (and dbl (grid-on-activate grid))
+      (setf (grid-last-click-obj grid) nil)
+      (funcall (grid-on-activate grid) grid obj))))
+
+(defmethod ui-repeatable-key-p ((tile icon-tile) ks mods)
+  (and (zerop mods) (member ks '(#xff51 #xff52 #xff53 #xff54 #x68 #x6a #x6b #x6c))))
+
+(defmethod ui-handle-key ((grid ui-icon-grid) kc ks mods state)
+  (declare (ignore kc))
+  (when (and (= state 1) (zerop (logand mods #x4c)))
+    (let ((cols (max 1 (grid-columns grid))))
+      (cond
+        ((or (= ks #xff53) (= ks #x6c)) (grid-move-selection grid 1) t)
+        ((or (= ks #xff51) (= ks #x68)) (grid-move-selection grid -1) t)
+        ((or (= ks #xff54) (= ks #x6a)) (grid-move-selection grid cols) t)
+        ((or (= ks #xff52) (= ks #x6b)) (grid-move-selection grid (- cols)) t)
+        ((= ks #xff50) (grid-move-selection grid :first) t)
+        ((= ks #xff57) (grid-move-selection grid :last) t)
+        ((= ks #xff0d)
+         (when (and (ui-value grid) (grid-on-activate grid))
+           (funcall (grid-on-activate grid) grid (ui-value grid)) t))))))
+
+(defun paint-folder-glyph (c x y w h theme badge)
+  (let* ((tab-w (floor w 2)) (tab-h 9)
+         (body-y (+ y tab-h -1)) (body-h (- h tab-h)))
+    ;; Back tab (warm gold/amber Motif manila accent)
+    (paint-bevel c x y tab-w (+ tab-h 2) #xC99848FF #xEBC57AFF #x7D5B24FF :bevel 1)
+    ;; Raised folder front face
+    (paint-bevel c x body-y w body-h #xD8A756FF #xF5D28EFF #x6E4E1DFF :bevel 2)
+    ;; Inner etched groove
+    (canvas-draw-groove c (+ x 5) (+ body-y 7) (- w 10) :hi-rgba #xF5D28EFF :lo-rgba #x7D5B24FF)
+    (when (plusp (length badge))
+      (let ((bw (min (- w 6) (+ 8 (measure-text badge :font :mono-small)))))
+        (canvas-fill-rect c (+ x (- w bw 3)) (+ body-y (- body-h 14)) bw 12 (theme-well-base theme))
+        (canvas-draw-text c badge (+ x (- w bw) 1) (+ body-y (- body-h 14)) (theme-ok-fg theme) :font :mono-small)))))
+
+(defun paint-doc-glyph (c x y w h theme kind badge)
+  (let* ((r (theme-chrome-ramp theme))
+         (fold 10)
+         (accent (case kind
+                   (:lisp (theme-syn-kw theme))
+                   (:image (theme-ok-fg theme))
+                   (:symlink (theme-warn-fg theme))
+                   (:text (theme-syn-num theme))
+                   (t (theme-muted-fg theme)))))
+    ;; Paper sheet bevel
+    (paint-bevel c x y w h (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 2)
+    ;; Dog-ear corner
+    (canvas-fill-rect c (- (+ x w) fold) y fold fold (theme-well-base theme))
+    (paint-bevel c (- (+ x w) fold) y fold fold (bevel-ramp-hi r) (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 1)
+    ;; Subtle ruled lines or lambda icon
+    (cond
+      ((eq kind :lisp)
+       (if (draw-icon c :lambda (+ x (floor (- w 20) 2)) (+ y 9) 20)
+           nil
+           (canvas-draw-text c "()" (+ x (floor (- w 14) 2)) (+ y 12) accent :font :mono)))
+      ((eq kind :image)
+       (canvas-fill-rect c (+ x 6) (+ y 10) (- w 12) (- h 26) (theme-well-base theme))
+       (canvas-draw-triangle c (+ x (floor w 2) -4) (+ y (- h 20)) 7 :up (theme-ok-fg theme))
+       (canvas-draw-triangle c (+ x (floor w 2) 5) (+ y (- h 19)) 5 :up (theme-syn-kw theme)))
+      (t
+       (canvas-fill-rect c (+ x 6) (+ y 12) (- w 18) 2 (bevel-ramp-lo r))
+       (canvas-fill-rect c (+ x 6) (+ y 18) (- w 14) 2 (bevel-ramp-lo r))
+       (canvas-fill-rect c (+ x 6) (+ y 24) (- w 20) 2 (bevel-ramp-lo r))))
+    ;; Bottom extension ribbon
+    (canvas-fill-rect c (+ x 3) (+ y (- h 15)) (- w 6) 12 (theme-well-base theme))
+    (let* ((lbl (if (plusp (length badge)) badge (string-upcase (symbol-name kind))))
+           (tw (measure-text lbl :font :mono-small)))
+      (with-widget-clip (c (+ x 4) (+ y (- h 15)) (- w 8) 12)
+        (canvas-draw-text c lbl (+ x (max 4 (floor (- w tw) 2))) (+ y (- h 15)) accent :font :mono-small)))))
+
+(defmethod ui-render ((tile icon-tile) c theme root)
+  (let* ((grid (tile-owner tile))
+         (x (ui-draw-x tile root)) (y (ui-draw-y tile root))
+         (w (ui-w tile)) (h (ui-h tile))
+         (selected (eql (ui-value grid) (ui-object tile)))
+         (hovered (eq tile (ui-hovered-node root)))
+         (marked (tile-marked-p tile))
+         (r (theme-chrome-ramp theme))
+         (ar (theme-active-ramp theme)))
+    ;; Tile card backdrop
+    (cond
+      (selected
+       (paint-bevel c x y w h (bevel-ramp-base ar) (bevel-ramp-hi ar) (bevel-ramp-lo ar) :bevel 2)
+       (canvas-draw-corner-reticle c (+ x 2) (+ y 2) (- w 4) (- h 4) (bevel-ramp-fg ar) :arm 6 :thickness 1))
+      (hovered
+       (canvas-fill-rect c x y w h (theme-cur-line-bg theme))
+       (vp-draw-rect-outline c x y w h (bevel-ramp-hi r) 1))
+      (t
+       (canvas-fill-rect c x y w h (theme-gutter-bg theme))
+       (vp-draw-rect-outline c x y w h (bevel-ramp-lo r) 1)))
+    (when marked
+      (vp-draw-rect-outline c (+ x 1) (+ y 1) (- w 2) (- h 2) (theme-warn-fg theme) 2))
+    ;; Icon / live thumbnail centered in upper 56px
+    (let ((thumb (tile-thumbnail tile)))
+      (cond
+        (thumb
+         (let* ((max-w (- w 16)) (max-h 50)
+                (iw (max 1 (generix.image:image-width thumb)))
+                (ih (max 1 (generix.image:image-height thumb)))
+                (scale (min (/ max-w iw) (/ max-h ih)))
+                (dw (max 4 (round (* iw scale))))
+                (dh (max 4 (round (* ih scale))))
+                (dx (+ x (floor (- w dw) 2)))
+                (dy (+ y 6 (floor (- max-h dh) 2))))
+           (vp-draw-rect-outline c (- dx 1) (- dy 1) (+ dw 2) (+ dh 2) (bevel-ramp-hi r) 1)
+           (vp-blit-image c thumb dx dy dw dh (+ x 4) (+ y 4) (+ x w -4) (+ y 58))))
+        ((eq (tile-kind tile) :directory)
+         (paint-folder-glyph c (+ x (floor (- w 52) 2)) (+ y 10) 52 42 theme (tile-badge tile)))
+        (t
+         (paint-doc-glyph c (+ x (floor (- w 42) 2)) (+ y 8) 42 46 theme (tile-kind tile) (tile-badge tile)))))
+    ;; Dired [*] mark badge in top-right corner
+    (when marked
+      (canvas-fill-rect c (- (+ x w) 24) (+ y 4) 20 13 (theme-well-base theme))
+      (canvas-draw-text c "[*]" (- (+ x w) 23) (+ y 4) (theme-warn-fg theme) :font :mono-small))
+    ;; Centered 1-2 line caption
+    (let ((fg (if selected (bevel-ramp-fg ar) (theme-well-fg theme)))
+          (l1 (tile-line1 tile))
+          (l2 (tile-line2 tile)))
+      (with-widget-clip (c (+ x 4) (+ y 60) (- w 8) (- h 62))
+        (let ((w1 (measure-text l1 :font :mono-small)))
+          (canvas-draw-text c l1 (+ x (max 4 (floor (- w w1) 2))) (+ y 62) fg :font :mono-small))
+        (when l2
+          (let ((w2 (measure-text l2 :font :mono-small)))
+            (canvas-draw-text c l2 (+ x (max 4 (floor (- w w2) 2))) (+ y 76) fg :font :mono-small)))))))
+
+(defmethod ui-render ((g ui-icon-grid) c theme root)
+  (canvas-fill-rect c (ui-draw-x g root) (ui-draw-y g root) (ui-w g) (ui-h g) (theme-well-base theme))
+  (call-next-method))

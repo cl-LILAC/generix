@@ -11,6 +11,7 @@
    #:swatch-rgba32 #:swatch-argb32 #:swatch-hex #:swatch-x #:swatch-y
    ;; Commands & Applications
    #:image-viewer #:image-viewer-app #:open-image-viewer #:view-image
+   #:make-image-viewer-panel
    #:screenshot-studio #:screenshot-studio-app #:open-screenshot-studio
    #:capture-full-screen #:capture-active-window #:capture-region
    #:copy-swatch-hex #:splice-swatch-color #:inspect-motif-ramp

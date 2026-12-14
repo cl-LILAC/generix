@@ -31,6 +31,7 @@
      (:file "ui-widgets")
      (:file "apps")
      (:file "editor")
+     (:file "editor-view")
      (:file "shell")
      (:file "terminal")
      (:file "palette")

@@ -701,6 +701,7 @@
            #:viewport-zoom-step #:viewport-fit #:viewport-actual-size
            #:viewport-clear-crop #:viewport-undo-annotation
            #:ui-breadcrumb-bar #:ui-confirm-banner #:banner-input #:banner-open #:banner-close
+           #:ui-icon-grid #:icon-tile #:grid-on-activate #:grid-columns #:grid-move-selection
            #:ui-value #:ui-action #:ui-selected-index #:ui-sash-position
            #:ui-scroll-x #:ui-scroll-y #:ui-rows #:ui-samples #:ui-draw-x #:ui-draw-y))
 
@@ -785,6 +786,11 @@
    #:editor-last-eval-result
    #:editor-last-promoted-object
    #:editor-pending-form
+   #:ui-editor-view
+   #:editor-view-buffer
+   #:editor-view-read-only-p
+   #:editor-view-on-save
+   #:editor-view-on-status
    #:editor-sandbox-worker
    #:editor-open-file
    #:editor-open-scratch

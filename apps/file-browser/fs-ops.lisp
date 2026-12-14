@@ -17,7 +17,8 @@
    #:fs-mkdir #:fs-rename #:fs-copy-entry #:fs-move-entry #:fs-delete-entry
    #:browser-marks #:browser-bookmarks #:browser-clipboard #:browser-show-hidden-p
    #:toggle-entry-mark #:clear-marks #:sort-entries #:pin-current-directory
-   #:open-selected-entry #:splice-selected-or-marked))
+   #:open-selected-entry #:splice-selected-or-marked
+   #:browser-view-mode #:browser-grid #:toggle-view-mode #:preview-file-text))
 
 (in-package #:generix.file-browser)
 
@@ -381,18 +382,24 @@ dir-p, lisp-p, image-p, text-p, hidden-p, marked-p."
                                (string-lessp (entry-name a) (entry-name b))
                                (typep a 'fs-directory))))))
 
-(defun preview-text (entry)
-  ;; Open without following a replaced link or blocking on a FIFO. Only read
-  ;; from a descriptor confirmed to refer to a regular file.
+(defun preview-file-text (entry &optional (max-bytes 65536))
+  "Safely read up to MAX-BYTES of a regular file (O_NOFOLLOW | O_NONBLOCK) as UTF-8 text."
   (let* ((fd (sb-posix:open (sb-ext:native-namestring (entry-path entry))
                             (logior sb-posix:o-rdonly sb-posix:o-nonblock sb-posix:o-nofollow)))
-         (bytes (make-array 4096 :element-type '(unsigned-byte 8))))
+         (bytes (make-array max-bytes :element-type '(unsigned-byte 8))))
     (unwind-protect
          (when (sb-posix:s-isreg (sb-posix:stat-mode (sb-posix:fstat fd)))
            (let ((n (sb-sys:with-pinned-objects (bytes)
                       (sb-posix:read fd (sb-sys:vector-sap bytes) (length bytes)))))
-             (with-input-from-string
-                 (stream (sb-ext:octets-to-string bytes :end n :external-format '(:utf-8 :replacement #\?)))
-               (loop repeat 26 for line = (read-line stream nil) while line
-                     collect (subseq line 0 (min 120 (length line)))))))
+             (when (and n (>= n 0))
+               (sb-ext:octets-to-string bytes :end n :external-format '(:utf-8 :replacement #\?)))))
       (sb-posix:close fd))))
+
+(defun preview-text (entry)
+  ;; Open without following a replaced link or blocking on a FIFO. Only read
+  ;; from a descriptor confirmed to refer to a regular file.
+  (let ((text (preview-file-text entry 4096)))
+    (when text
+      (with-input-from-string (stream text)
+        (loop repeat 26 for line = (read-line stream nil) while line
+              collect (subseq line 0 (min 120 (length line))))))))

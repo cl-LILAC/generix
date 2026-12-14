@@ -1,8 +1,9 @@
-;;;; Generix File Browser v2 ("Finder / Dolphin x Dired")
-;;;; Places/Bookmarks, breadcrumb navigation, sortable weighted table, Dired
-;;;; mark-and-act batch operations, safe Lisp predicate filtering, inline image
-;;;; preview via ui-image-viewport, inline mkdir/rename/delete banners, and
-;;;; first-class Genera presentations.
+;;;; Generix File Browser v3 ("Dolphin x Dired x Genera")
+;;;; Left: Places/Bookmarks + Directory Tree
+;;;; Center: Dolphin-style wrapping Icon Grid (live image thumbnails, procedural
+;;;;         Motif folders, lambda Lisp tiles, Dired marks) + List/Details toggle
+;;;; Right: Embedded Image Viewer & Pixel Loupe + Embedded Editor preview
+;;;;        (syntax highlighting, line numbers, /search, yank, optional inline edit)
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (unless (find-package :generix.file-browser)
@@ -159,6 +160,7 @@
 (defclass entry-button (file-presentation-view ui-button) ())
 (defclass directory-tree (file-presentation-view ui-tree) ())
 (defclass file-table (file-presentation-view ui-table) ())
+(defclass file-icon-grid (file-presentation-view ui-icon-grid) ())
 
 (defmethod ui-measure ((table file-table) w h)
   (declare (ignore h))
@@ -177,7 +179,7 @@
   ((app :initarg :app :reader filter-app)))
 
 ;;; ---------------------------------------------------------------------------
-;;; File Browser v2 Application
+;;; File Browser v3 Application
 ;;; ---------------------------------------------------------------------------
 
 (defun default-places ()
@@ -196,11 +198,12 @@
   ((directory :initarg :directory :initform (uiop:getcwd) :accessor browser-directory)
    (entries :initform nil :accessor browser-entries)
    (selection :initform nil :accessor browser-selection)
+   (view-mode :initarg :view-mode :initform :grid :accessor browser-view-mode) ; :grid (Dolphin) | :list (Details)
    (sort-key :initform :name :accessor browser-sort-key)
    (ascending :initform t :accessor browser-ascending-p)
    (show-hidden :initform t :accessor browser-show-hidden-p)
    (marks :initform nil :accessor browser-marks)
-   (clipboard :initform nil :accessor browser-clipboard) ; (mode . entries) where mode is :copy or :cut
+   (clipboard :initform nil :accessor browser-clipboard)
    (bookmarks :initform nil :accessor browser-bookmarks)
    (history-back :initform nil :accessor history-back)
    (history-fwd :initform nil :accessor history-fwd)
@@ -208,14 +211,25 @@
    (places-table :initform (make-instance 'file-table :id :places :headers '("Places & Bookmarks"))
                  :reader places-table)
    (tree :initform (make-instance 'directory-tree :id :directories) :reader browser-tree)
-   (table :reader browser-table)
+   (grid :reader browser-grid)
+   (table :reader browser-details-table)
+   (grid-scroller :reader grid-scroller)
+   (table-scroller :reader table-scroller)
+   (view-toggle-btn :reader view-toggle-button)
    (filter :reader browser-filter)
    (dots-btn :reader dots-button)
    (banner :initform (make-instance 'ui-confirm-banner :id :confirm-banner) :reader confirm-banner)
-   (preview :initform (make-instance 'ui-vstack :id :preview :gap 4 :padding 4) :reader preview)
-   (image-preview-cache :initform nil :accessor image-preview-cache) ; (path . generix-image)
+   (preview :initform (make-instance 'ui-vstack :id :preview :gap 4 :padding 4 :min-w 260) :reader preview)
+   (preview-editor :initform nil :accessor preview-editor-widget)
+   (thumb-cache :initform (make-hash-table :test 'equal) :reader thumb-cache)
    (status :initform (make-instance 'ui-label :id :status :font :mono-small) :reader status-label))
   (:default-initargs :title "File & Object Browser"))
+
+(defun browser-table (app)
+  "Return the active center listing widget (Dolphin Icon Grid or Details Table)."
+  (if (eq (browser-view-mode app) :grid)
+      (browser-grid app)
+      (browser-details-table app)))
 
 (defun label (s &key (font :ui) color-role)
   (make-instance 'ui-label :text s :font font :color-role color-role))
@@ -228,7 +242,7 @@
 (defun viewport (child &key (weight 1) (min-h 80))
   (make-instance 'ui-scroll-view :weight weight :min-h min-h :children (list child)))
 
-(declaim (ftype function navigate-directory filter-entries refresh-directory))
+(declaim (ftype function navigate-directory filter-entries refresh-directory select-entry open-selected-entry))
 
 (defun refresh-places (app)
   (let ((rows (loop for (lbl . entry) in (browser-bookmarks app)
@@ -248,6 +262,47 @@
                 (ui-label-text (status-label app)) (format nil "Pinned ~A to Places" (entry-name dir-entry)))))
     (play-cue :rocker)
     (refresh-places app)))
+
+;;; ---------------------------------------------------------------------------
+;;; Cached Pure-Lisp Thumbnails for Dolphin Icon Grid & Preview
+;;; ---------------------------------------------------------------------------
+
+(defun fast-native-image-p (entry)
+  (and (typep entry 'fs-image-file)
+       (<= (entry-size entry) (* 4 1024 1024))
+       (member (pathname-type (entry-path entry)) '("png" "bmp" "ppm" "pgm") :test #'string-equal)))
+
+(defun load-image-cached (app entry &key allow-external)
+  (let* ((key (sb-ext:native-namestring (entry-path entry)))
+         (tbl (thumb-cache app)))
+    (multiple-value-bind (hit found) (gethash key tbl)
+      (if found
+          hit
+          (let* ((generix.image:*external-image-decoder-p* allow-external)
+                 (img (ignore-errors (generix.image:load-image-file (entry-path entry)))))
+            (when (> (hash-table-count tbl) 64) (clrhash tbl))
+            (setf (gethash key tbl) img)
+            img)))))
+
+(defun entry-tile-kind (e)
+  (typecase e
+    (fs-directory :directory)
+    (fs-lisp-file :lisp)
+    (fs-image-file :image)
+    (fs-text-file :text)
+    (t (if (string= "Symlink" (entry-kind e)) :symlink :file))))
+
+(defun entry-tile-badge (e)
+  (typecase e
+    (fs-directory
+     (if (probe-file (merge-pathnames ".git" (entry-path e))) "GIT" ""))
+    (fs-lisp-file "LISP")
+    (fs-image-file (string-upcase (or (pathname-type (entry-path e)) "IMG")))
+    (t (let ((ext (pathname-type (entry-path e))))
+         (cond ((string= "Symlink" (entry-kind e)) "LNK")
+               ((and ext (plusp (length ext)))
+                (string-upcase (subseq ext 0 (min 4 (length ext)))))
+               (t "FILE"))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Dired Marks, Batch Splice, Copy/Move/Mkdir/Rename/Delete
@@ -324,7 +379,8 @@
             (refresh-directory app)
             (setf (ui-label-text (status-label app))
                   (format nil "~A ~D item~:P into ~A"
-                          (if (eq mode :cut) "Moved" "Copied") done (file-namestring (string-right-trim "/" (sb-ext:native-namestring dest))))))
+                          (if (eq mode :cut) "Moved" "Copied") done
+                          (file-namestring (string-right-trim "/" (sb-ext:native-namestring dest))))))
         (error (err)
           (setf (ui-label-text (status-label app)) (format nil "Paste failed: ~A" err)))))))
 
@@ -378,7 +434,7 @@
                                              (format nil "Delete failed: ~A" err))))))))))
 
 ;;; ---------------------------------------------------------------------------
-;;; Rich Inline Preview Pane (Images via ui-image-viewport, Text, Directories)
+;;; Rich Embedded Previews: Shared Image Viewer Panel + Live Editor Preview
 ;;; ---------------------------------------------------------------------------
 
 (defun preview-action (app entry text command)
@@ -393,34 +449,93 @@
                 (sb-posix:syscall-error (c) (setf (ui-label-text (status-label app)) (princ-to-string c))))))
           entry))
 
-(defun load-preview-image-cached (app entry)
-  (let* ((key (sb-ext:native-namestring (entry-path entry)))
-         (cached (image-preview-cache app)))
-    (if (and cached (equal key (car cached)))
-        (cdr cached)
-        (let ((img (ignore-errors (generix.image:load-image-file (entry-path entry)))))
-          (setf (image-preview-cache app) (cons key img))
-          img))))
+(defun build-embedded-image-preview (app entry)
+  (let ((img (load-image-cached app entry :allow-external t)))
+    (if (null img)
+        (list (label "Image preview unavailable for this format" :font :mono-small))
+        (let* ((pkg (find-package :generix.image-studio))
+               (maker (and pkg (find-symbol "MAKE-IMAGE-VIEWER-PANEL" pkg))))
+          (if (and maker (fboundp maker))
+              (list (funcall maker img
+                             :on-pop-out (lambda () (open-image-entry entry))
+                             :on-status (lambda (msg) (setf (ui-label-text (status-label app)) msg))))
+              (list (make-instance 'ui-image-viewport :image img :fit-p t :loupe-p t
+                                   :min-w 200 :min-h 240 :weight 1)))))))
 
-(defun directory-preview-lines (entry)
-  (let ((kids (ignore-errors (directory-entries (entry-path entry))))
-        (git (fs-git-branch (entry-path entry))))
-    (append
-     (when git (list (label (format nil "Git branch: ~A" git) :font :mono-small)))
-     (list (label (format nil "Contains ~D entries (~D dirs, ~D files)"
-                          (length kids)
-                          (count-if (lambda (x) (typep x 'fs-directory)) kids)
-                          (count-if-not (lambda (x) (typep x 'fs-directory)) kids))
-                  :font :mono-small))
-     (when kids
-       (cons (make-instance 'ui-divider)
-             (loop for k in kids repeat 14
-                   collect (label (format nil "~A  ~A" (if (typep k 'fs-directory) "[DIR]" "     ") (entry-name k))
-                                  :font :mono-small)))))))
+(defun build-embedded-editor-preview (app entry)
+  (let* ((text (handler-case (or (preview-file-text entry 65536) "")
+                 (error () nil))))
+    (if (null text)
+        (list (label "Preview unavailable" :font :mono-small))
+        (let* ((syntax (if (typep entry 'fs-lisp-file) :lisp :plain))
+               (buf (generix.editor:make-editor-buffer
+                     :name (entry-name entry)
+                     :pathname (entry-path entry)
+                     :text text
+                     :syntax syntax))
+               (ed-view (make-instance 'generix.editor:ui-editor-view
+                          :id :preview-editor
+                          :buffer buf
+                          :read-only-p t
+                          :weight 1
+                          :min-h 180
+                          :on-save (lambda (b)
+                                     (declare (ignore b))
+                                     (play-cue :eval)
+                                     (setf (ui-label-text (status-label app))
+                                           (format nil "Saved ~A" (entry-name entry))))
+                          :on-status (lambda (msg)
+                                       (setf (ui-label-text (status-label app)) msg))))
+               (edit-btn nil)
+               (save-btn nil))
+          (setf (preview-editor-widget app) ed-view
+                save-btn (button "Save"
+                                 (lambda (n)
+                                   (declare (ignore n))
+                                   (generix.editor:editor-ex-command ed-view "w" nil nil nil))
+                                 entry :primary t)
+                (ui-visible-p save-btn) nil
+                edit-btn (button "Edit Inline"
+                                 (lambda (n)
+                                   (declare (ignore n))
+                                   (let ((ro (not (generix.editor:editor-view-read-only-p ed-view))))
+                                     (setf (generix.editor:editor-view-read-only-p ed-view) ro
+                                           (ui-label-text edit-btn) (if ro "Edit Inline" "Read-Only")
+                                           (ui-visible-p save-btn) (not ro))
+                                     (when (not ro)
+                                       (ui-focus (ui-root-of ed-view) ed-view))
+                                     (play-cue :rocker)
+                                     (ui-invalidate (ui-app-root app) :layout t)))))
+          (list (make-instance 'ui-hstack :gap 4 :padding 2 :raised-p t
+                  :children (list (label (if (eq syntax :lisp) "Editor Preview (Lisp)" "Editor Preview (Text)")
+                                         :font :mono-small)
+                                  edit-btn save-btn))
+                ed-view)))))
+
+(defun directory-preview-nodes (entry)
+  (let* ((kids (ignore-errors (directory-entries (entry-path entry))))
+         (git (fs-git-branch (entry-path entry)))
+         (lines (append
+                 (when git (list (label (format nil "Git branch: ~A" git) :font :mono-small)))
+                 (list (label (format nil "Contains ~D entries (~D dirs, ~D files)"
+                                      (length kids)
+                                      (count-if (lambda (x) (typep x 'fs-directory)) kids)
+                                      (count-if-not (lambda (x) (typep x 'fs-directory)) kids))
+                              :font :mono-small))
+                 (when kids
+                   (cons (make-instance 'ui-divider)
+                         (loop for k in kids repeat 24
+                               collect (label (format nil "~A  ~A"
+                                                      (if (typep k 'fs-directory) "[DIR]" "     ")
+                                                      (entry-name k))
+                                              :font :mono-small)))))))
+    (list (viewport (make-instance 'ui-vstack :gap 2 :padding 4 :children lines) :weight 1))))
 
 (defun select-entry (app entry)
   (setf (browser-selection app) entry
-        (ui-value (browser-table app)) entry)
+        (ui-value (browser-grid app)) entry
+        (ui-value (browser-details-table app)) entry
+        (preview-editor-widget app) nil)
   (let ((content
           (when entry
             (let* ((header-box
@@ -437,8 +552,6 @@
                      (append
                       (loop for (lbl command) in (entry-commands entry)
                             collect (preview-action app entry lbl command))
-                      (when (typep entry 'fs-image-file)
-                        (list (button "Image Viewer" (lambda (n) (declare (ignore n)) (open-image-entry entry)) entry :primary t)))
                       (when (rom-file-entry-p entry)
                         (list (button "GBC Studio" (lambda (n) (declare (ignore n)) (open-rom-entry entry)) entry :primary t)))
                       (list (button "Inspect"
@@ -463,25 +576,13 @@
                    (body
                      (cond
                        ((typep entry 'fs-image-file)
-                        (let ((img (load-preview-image-cached app entry)))
-                          (if img
-                              (list (label (format nil "Image: ~D x ~D (~A)"
-                                                   (generix.image:image-width img)
-                                                   (generix.image:image-height img)
-                                                   (string-upcase (symbol-name (generix.image:image-format img))))
-                                           :font :mono-small)
-                                    (make-instance 'ui-image-viewport :image img :fit-p t :loupe-p t
-                                                   :min-w 200 :min-h 240 :weight 1))
-                              (list (label "Image preview unavailable for this format" :font :mono-small)))))
+                        (build-embedded-image-preview app entry))
                        ((rom-file-entry-p entry)
                         (rom-preview-lines entry))
                        ((typep entry 'fs-text-file)
-                        (cons (make-instance 'ui-divider)
-                              (loop for line in (handler-case (preview-text entry)
-                                                  (error () '("Preview unavailable")))
-                                    collect (label line :font :mono-small))))
+                        (build-embedded-editor-preview app entry))
                        ((typep entry 'fs-directory)
-                        (directory-preview-lines entry))
+                        (directory-preview-nodes entry))
                        ((string= "Symlink" (entry-kind entry))
                         (list (label (format nil "Target -> ~A" (or (entry-symlink-target entry) "unknown"))
                                      :font :mono-small))))))
@@ -502,7 +603,7 @@
              (t (invoke-command 'open-inspector nil) (invoke-command 'inspect-anything e))))))))
 
 ;;; ---------------------------------------------------------------------------
-;;; Sorting, Filtering & Navigation
+;;; Sorting, Filtering, View Mode Toggle & Navigation
 ;;; ---------------------------------------------------------------------------
 
 (defun sort-entry-list (entries sort-key ascending)
@@ -518,7 +619,6 @@
                    (t #'entry-name))))
     (stable-sort (copy-list entries)
                  (lambda (a b)
-                   ;; Directories always stay grouped first on :name sort
                    (if (and (eq sort-key :name)
                             (not (eq (typep a 'fs-directory) (typep b 'fs-directory))))
                        (typep a 'fs-directory)
@@ -533,9 +633,20 @@
         (browser-sort-key app) key)
   (filter-entries app))
 
+(defun toggle-view-mode (app)
+  (let ((next (if (eq (browser-view-mode app) :grid) :list :grid)))
+    (setf (browser-view-mode app) next
+          (ui-visible-p (grid-scroller app)) (eq next :grid)
+          (ui-visible-p (table-scroller app)) (eq next :list)
+          (ui-label-text (view-toggle-button app)) (if (eq next :grid) "List View" "Grid View"))
+    (play-cue :rocker)
+    (ui-invalidate (ui-app-root app) :layout t)
+    next))
+
 (defun filter-entries (app)
   (let* ((query (ui-value (browser-filter app)))
-         (tbl (browser-table app))
+         (tbl (browser-details-table app))
+         (grid (browser-grid app))
          (git (fs-git-branch (browser-directory app))))
     (multiple-value-bind (pred mode-note) (compile-file-filter query)
       (let* ((visible (loop for e in (browser-entries app)
@@ -543,22 +654,28 @@
                                       (funcall pred e (entry-marked-p app e)))
                               collect e))
              (ordered (sort-entry-list visible (browser-sort-key app) (browser-ascending-p app)))
-             (rows (loop for e in ordered
-                         for marked = (entry-marked-p app e)
-                         collect (list e
-                                       (if marked (format nil "[*] ~A" (entry-name e)) (entry-name e))
-                                       (entry-kind e)
-                                       (entry-human-size e)
-                                       (entry-permissions e))))
+             (tbl-rows (loop for e in ordered
+                             for marked = (entry-marked-p app e)
+                             collect (list e
+                                           (if marked (format nil "[*] ~A" (entry-name e)) (entry-name e))
+                                           (entry-kind e)
+                                           (entry-human-size e)
+                                           (entry-permissions e))))
+             (grid-rows (loop for e in ordered
+                              for marked = (entry-marked-p app e)
+                              for thumb = (when (fast-native-image-p e) (load-image-cached app e :allow-external nil))
+                              collect (list e (entry-name e) (entry-tile-kind e)
+                                            (entry-tile-badge e) thumb marked)))
              (n-marks (length (browser-marks app))))
         (setf (table-sort-key tbl) (browser-sort-key app)
               (table-sort-ascending tbl) (browser-ascending-p app)
-              (ui-rows tbl) rows
+              (ui-rows tbl) tbl-rows
+              (ui-rows grid) grid-rows
               (ui-label-text (status-label app))
-              (format nil "~D of ~D entries~@[  ·  git:~A~]~@[  ·  ~D marked~]~@[  ·  ~A~]  ·  [/ filter  Enter open  m mark  n mkdir  R rename]"
-                      (length rows) (length (browser-entries app))
+              (format nil "~D of ~D entries~@[  ·  git:~A~]~@[  ·  ~D marked~]~@[  ·  ~A~]  ·  [v grid/list  / filter  Enter open  m mark  n mkdir]"
+                      (length ordered) (length (browser-entries app))
                       git (when (plusp n-marks) n-marks) mode-note))
-        (select-entry app (and (assoc (browser-selection app) rows) (browser-selection app)))))))
+        (select-entry app (and (assoc (browser-selection app) tbl-rows) (browser-selection app)))))))
 
 (defmethod (setf ui-value) :after (text (input file-filter))
   (declare (ignore text))
@@ -636,14 +753,23 @@
 ;;; ---------------------------------------------------------------------------
 
 (defmethod initialize-instance :after ((app file-browser-app) &key)
-  (let* ((tbl (make-instance 'file-table :id :files
+  (let* ((grid (make-instance 'file-icon-grid :id :files-grid
+                              :on-activate (lambda (g obj)
+                                             (declare (ignore g))
+                                             (select-entry app obj)
+                                             (open-selected-entry app))))
+         (tbl (make-instance 'file-table :id :files
                              :headers '("Name" "Kind" "Size" "Mode")
                              :column-weights '(4 1 1 1)
                              :sort-keys '(:name :kind :size :mode)
                              :sort-key :name :sort-ascending t
                              :on-sort (lambda (k) (sort-entries app k))))
+         (g-scroll (viewport grid :weight 1))
+         (t-scroll (viewport tbl :weight 1))
          (filter (make-instance 'file-filter :id :filter :app app :weight 1))
          (dots-b (button "Dots ON" (lambda (n) (declare (ignore n)) (toggle-hidden-files app))))
+         (view-b (button (if (eq (browser-view-mode app) :grid) "List View" "Grid View")
+                         (lambda (n) (declare (ignore n)) (toggle-view-mode app))))
          (nav-bar (make-instance 'ui-hstack :gap 4 :padding 2
                     :children (list (button "<" (lambda (n) (declare (ignore n)) (navigate-back app)))
                                     (button ">" (lambda (n) (declare (ignore n)) (navigate-forward app)))
@@ -651,7 +777,7 @@
                                     (crumbs app)
                                     (button "Pin" (lambda (n) (declare (ignore n)) (pin-current-directory app))))))
          (toolbar (make-instance 'ui-hstack :gap 4 :padding 2
-                    :children (list (label "Filter") filter dots-b
+                    :children (list (label "Filter") filter view-b dots-b
                                     (button "Mark" (lambda (n) (declare (ignore n)) (toggle-entry-mark app)))
                                     (button "New Dir" (lambda (n) (declare (ignore n)) (prompt-new-folder app)))
                                     (button "Rename" (lambda (n) (declare (ignore n)) (prompt-rename-selection app)))
@@ -665,18 +791,26 @@
                                                         (invoke-command 'shell-at-directory dir-e))))
                                     (button "Splice" (lambda (n) (declare (ignore n)) (splice-selected-or-marked app)))
                                     (button "Refresh" (lambda (n) (declare (ignore n)) (refresh-directory app))))))
-         (left-pane (make-instance 'ui-vstack :gap 4 :padding 2 :min-w 190
+         (left-pane (make-instance 'ui-vstack :gap 4 :padding 2 :min-w 185
                       :children (list (viewport (places-table app) :weight 1 :min-h 120)
                                       (viewport (browser-tree app) :weight 2 :min-h 140))))
+         (center-pane (make-instance 'ui-vstack :gap 0 :padding 0 :min-w 320
+                        :children (list g-scroll t-scroll)))
          (inner (make-instance 'ui-split-pane :sash-position 560 :weight 1
-                               :children (list (viewport tbl :weight 1)
-                                               (viewport (preview app) :weight 1))))
-         (outer (make-instance 'ui-split-pane :sash-position 215 :weight 1
+                               :children (list center-pane (preview app))))
+         (outer (make-instance 'ui-split-pane :sash-position 205 :weight 1
                                :children (list left-pane inner))))
-    (setf (slot-value app 'table) tbl
+    (setf (slot-value app 'grid) grid
+          (slot-value app 'table) tbl
+          (slot-value app 'grid-scroller) g-scroll
+          (slot-value app 'table-scroller) t-scroll
+          (slot-value app 'view-toggle-btn) view-b
           (slot-value app 'filter) filter
           (slot-value app 'dots-btn) dots-b
+          (ui-visible-p g-scroll) (eq (browser-view-mode app) :grid)
+          (ui-visible-p t-scroll) (eq (browser-view-mode app) :list)
           (browser-bookmarks app) (default-places)
+          (ui-action grid) (lambda (n) (select-entry app (ui-value n)))
           (ui-action tbl) (lambda (n) (select-entry app (ui-value n)))
           (ui-action (places-table app))
           (lambda (n)
@@ -698,7 +832,9 @@
   (let* ((root (ui-app-root app))
          (focused (ui-focused-node root))
          (in-filter-p (eq focused (browser-filter app))))
-    ;; Inline prompt banner handles its own Escape / Enter
+    ;; Inline editor preview & confirm banner handle their own keys when focused!
+    (when (and (preview-editor-widget app) (eq focused (preview-editor-widget app)))
+      (return-from generix.windows:app-handle-key (call-next-method)))
     (when (and (ui-visible-p (confirm-banner app)) (eq focused (banner-input (confirm-banner app))))
       (return-from generix.windows:app-handle-key (call-next-method)))
     ;; Filter box Escape / Return handoff
@@ -707,16 +843,16 @@
         ((= ks #xff1b)
          (if (plusp (length (ui-value focused)))
              (setf (ui-value focused) "")
-             (let* ((tbl (browser-table app))
-                    (row (or (find (ui-value tbl) (ui-children tbl) :key #'ui-object :test #'eq)
-                             (first (ui-children tbl)))))
+             (let* ((view (browser-table app))
+                    (row (or (find (ui-value view) (ui-children view) :key #'ui-object :test #'eq)
+                             (first (ui-children view)))))
                (ui-focus root row)))
          (play-cue :click)
          (return-from generix.windows:app-handle-key t))
         ((= ks #xff0d)
-         (let* ((tbl (browser-table app))
-                (row (or (find (ui-value tbl) (ui-children tbl) :key #'ui-object :test #'eq)
-                         (first (ui-children tbl)))))
+         (let* ((view (browser-table app))
+                (row (or (find (ui-value view) (ui-children view) :key #'ui-object :test #'eq)
+                         (first (ui-children view)))))
            (when row
              (select-entry app (ui-object row))
              (ui-focus root row)))
@@ -725,39 +861,55 @@
     (when (typep focused 'ui-text-input)
       (return-from generix.windows:app-handle-key (call-next-method)))
     (when (and (= state 1) (zerop (logand mods #x4c)))
-      (case ks
-        (#x2f (ui-focus root (browser-filter app)) (play-cue :click)
-         (return-from generix.windows:app-handle-key t))
-        ((#x6a #xff54) (table-move-selection (browser-table app) 1)
-         (return-from generix.windows:app-handle-key t))
-        ((#x6b #xff52) (table-move-selection (browser-table app) -1)
-         (return-from generix.windows:app-handle-key t))
-        ((#xff0d #x6c #xff53) (open-selected-entry app)
-         (return-from generix.windows:app-handle-key t))
-        ((#xff08 #x68 #xff51) (navigate-up app)
-         (return-from generix.windows:app-handle-key t))
-        (#x2e (toggle-hidden-files app) (return-from generix.windows:app-handle-key t))
-        (#x6d (toggle-entry-mark app) (return-from generix.windows:app-handle-key t))
-        (#x55 (clear-marks app) (return-from generix.windows:app-handle-key t))
-        (#x6e (prompt-new-folder app) (return-from generix.windows:app-handle-key t))
-        (#x52 (prompt-rename-selection app) (return-from generix.windows:app-handle-key t))
-        (#x63 (copy-targets-to-file-clipboard app :copy) (return-from generix.windows:app-handle-key t))
-        (#x70 (paste-from-file-clipboard app) (return-from generix.windows:app-handle-key t))
-        (#x64 (prompt-delete-targets app) (return-from generix.windows:app-handle-key t))
-        (#x72 (refresh-directory app) (play-cue :click) (return-from generix.windows:app-handle-key t))
-        (#x73 (splice-selected-or-marked app) (return-from generix.windows:app-handle-key t))
-        (#x79 (when (browser-selection app)
-                (copy-path-to-clipboard (entry-path (browser-selection app)))
-                (play-cue :click))
-         (return-from generix.windows:app-handle-key t))
-        (#x69 (when (browser-selection app)
-                (invoke-command 'open-inspector nil)
-                (invoke-command 'inspect-anything (browser-selection app)))
-         (return-from generix.windows:app-handle-key t)))))
+      (let ((grid-p (eq (browser-view-mode app) :grid)))
+        (case ks
+          (#x2f (ui-focus root (browser-filter app)) (play-cue :click)
+           (return-from generix.windows:app-handle-key t))
+          (#x76 (toggle-view-mode app) (return-from generix.windows:app-handle-key t)) ; 'v' -> Grid/List
+          ((#x6a #xff54)
+           (if grid-p
+               (grid-move-selection (browser-grid app) (max 1 (grid-columns (browser-grid app))))
+               (table-move-selection (browser-details-table app) 1))
+           (return-from generix.windows:app-handle-key t))
+          ((#x6b #xff52)
+           (if grid-p
+               (grid-move-selection (browser-grid app) (- (max 1 (grid-columns (browser-grid app)))))
+               (table-move-selection (browser-details-table app) -1))
+           (return-from generix.windows:app-handle-key t))
+          ((#x6c #xff53)
+           (if grid-p
+               (grid-move-selection (browser-grid app) 1)
+               (open-selected-entry app))
+           (return-from generix.windows:app-handle-key t))
+          ((#x68 #xff51)
+           (if grid-p
+               (grid-move-selection (browser-grid app) -1)
+               (navigate-up app))
+           (return-from generix.windows:app-handle-key t))
+          (#xff0d (open-selected-entry app) (return-from generix.windows:app-handle-key t))
+          (#xff08 (navigate-up app) (return-from generix.windows:app-handle-key t))
+          (#x2e (toggle-hidden-files app) (return-from generix.windows:app-handle-key t))
+          (#x6d (toggle-entry-mark app) (return-from generix.windows:app-handle-key t))
+          (#x55 (clear-marks app) (return-from generix.windows:app-handle-key t))
+          (#x6e (prompt-new-folder app) (return-from generix.windows:app-handle-key t))
+          (#x52 (prompt-rename-selection app) (return-from generix.windows:app-handle-key t))
+          (#x63 (copy-targets-to-file-clipboard app :copy) (return-from generix.windows:app-handle-key t))
+          (#x70 (paste-from-file-clipboard app) (return-from generix.windows:app-handle-key t))
+          (#x64 (prompt-delete-targets app) (return-from generix.windows:app-handle-key t))
+          (#x72 (refresh-directory app) (play-cue :click) (return-from generix.windows:app-handle-key t))
+          (#x73 (splice-selected-or-marked app) (return-from generix.windows:app-handle-key t))
+          (#x79 (when (browser-selection app)
+                  (copy-path-to-clipboard (entry-path (browser-selection app)))
+                  (play-cue :click))
+           (return-from generix.windows:app-handle-key t))
+          (#x69 (when (browser-selection app)
+                  (invoke-command 'open-inspector nil)
+                  (invoke-command 'inspect-anything (browser-selection app)))
+           (return-from generix.windows:app-handle-key t))))))
   (call-next-method))
 
 (define-application file-browser (:title "File & Object Browser" :default-activity :dev)
-  "Browse directories, preview images/code inline, mark/operate Dired-style, and splice filesystem objects."
+  "Dolphin-style Icon Grid + Dired file manager with embedded Image Viewer and Editor previews."
   (make-instance 'file-browser-app))
 
 (define-command open-file-browser ((object presentation-object)) ()
