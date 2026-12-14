@@ -1,0 +1,340 @@
+(in-package #:generix.lispamp)
+
+(defparameter *ytm-home* "https://music.youtube.com/")
+(defparameter *nyxt-offline* "Nyxt not connected — click [Open YTM in Nyxt]")
+
+(defun ytm-url-p (url)
+  (and (stringp url) (<= (length url) 4096)
+       (or (equal url "https://music.youtube.com") (uiop:string-prefix-p *ytm-home* url))
+       (every (lambda (c) (and (> (char-code c) 32) (char/= c #\\))) url)))
+
+(defun default-bookmarks ()
+  (list (make-audio-bookmark :label "Synthwave mixes" :kind :mix
+                             :url "https://music.youtube.com/search?q=synthwave+mix")
+        (make-audio-bookmark :label "Liked Music" :url "https://music.youtube.com/playlist?list=LM")
+        (make-audio-bookmark :label "Library · Playlists" :kind :library
+                             :url "https://music.youtube.com/library/playlists")
+        (make-audio-bookmark :label "Explore" :kind :browse :url "https://music.youtube.com/explore")))
+
+(defun clean-text (value &optional (limit 512))
+  (if (stringp value)
+      (substitute-if #\Space (lambda (ch) (< (char-code ch) 32))
+                     (subseq value 0 (min (length value) limit)))
+      ""))
+
+(defun seconds-value (n)
+  (if (realp n) (min 1e9 (max 0 n)) 0))
+
+(defun fraction (n) (float (max 0 (min 1 n)) 1f0))
+
+(defgeneric send-control (backend op argument))
+
+(defmethod deck-play-pause ((b audio-source)) (send-control b :play-pause nil))
+(defmethod deck-play ((b audio-source)) (send-control b :play nil))
+(defmethod deck-pause ((b audio-source)) (send-control b :pause nil))
+(defmethod deck-stop ((b audio-source)) (send-control b :stop nil))
+(defmethod deck-prev ((b audio-source)) (send-control b :prev nil))
+(defmethod deck-next ((b audio-source)) (send-control b :next nil))
+(defmethod deck-seek ((b audio-source) seconds) (send-control b :seek (seconds-value seconds)))
+(defmethod deck-set-volume ((b audio-source) fraction) (send-control b :volume (fraction fraction)))
+(defmethod deck-toggle-shuffle ((b audio-source)) (send-control b :shuffle nil))
+(defmethod deck-toggle-repeat ((b audio-source)) (send-control b :repeat nil))
+(defmethod deck-focus-surface ((b audio-source)) (send-control b :focus nil))
+(defmethod deck-open-bookmark ((b audio-source) (mark audio-bookmark))
+  (when (ytm-url-p (bookmark-url mark)) (send-control b :open (bookmark-url mark))))
+
+;;; Nyxt. The socket returns a printed list of strings. Avoid DECODE-REPLY's
+;;; fixed Browser Desk vocabulary, retaining its bounded, data-only reader.
+(defclass nyxt-ytm-backend (audio-source)
+  ((transport :initarg :transport :initform nyxt:*nyxt-transport* :reader ytm-transport)
+   (endpoint :initarg :endpoint :initform (nyxt::endpoint) :reader ytm-endpoint)
+   (timeout :initarg :timeout :initform nyxt:*nyxt-timeout* :reader ytm-timeout))
+  (:default-initargs :name "NYXT · YTM"))
+
+(defun parse-nyxt-media-json (json)
+  "Return a track and volume. No media element means the player isn't ready."
+  (let ((object (generix.json:parse-json json)))
+    (flet ((field (name) (generix.json:json-field object name)))
+      (when (member (field "paused") '(t :false))
+        (let ((art (field "artUrl")) (volume (field "volume")))
+          (values (make-audio-track :title (clean-text (field "title"))
+                                    :artist (clean-text (field "artist"))
+                                    :album (clean-text (field "album"))
+                                    :duration-sec (seconds-value (field "duration"))
+                                    :position-sec (seconds-value (field "currentTime"))
+                                    :playing-p (eq :false (field "paused"))
+                                    :source-name "NYXT · YTM"
+                                    :art-url (when (stringp art) (clean-text art 4096)))
+                  (when (realp volume) (fraction volume))))))))
+
+;; Static Parenscript is compiled by Nyxt in the selected buffer. Do not
+;; evaluate strings obtained from a player. No HTTP requests or media URLs.
+(defparameter *media-read-form*
+  "(nyxt:ps-eval :buffer b
+     (let* ((m (ps:chain document (query-selector \"video, audio\")))
+            (s (ps:@ navigator media-session)) (d (and s (ps:@ s metadata)))
+            (art (and d (ps:@ d artwork) (aref (ps:@ d artwork) 0))))
+       (ps:chain (aref window \"JSON\")
+         (stringify (ps:create \"title\" (or (and d (ps:@ d title)) (ps:@ document title))
+                               \"artist\" (and d (ps:@ d artist)) \"album\" (and d (ps:@ d album))
+                               \"artUrl\" (and art (ps:@ art src))
+                               \"currentTime\" (and m (ps:@ m current-time))
+                               \"duration\" (and m (ps:@ m duration))
+                               \"paused\" (and m (ps:@ m paused))
+                               \"volume\" (and m (ps:@ m volume)))))))")
+
+(defun media-control-form (op arg)
+  (let ((form
+          (case op
+            (:play "(ps:chain m (play))")
+            (:pause "(ps:chain m (pause))")
+            (:play-pause "(if (ps:@ m paused) (ps:chain m (play)) (ps:chain m (pause)))")
+            (:stop "(progn (ps:chain m (pause)) (setf (ps:@ m current-time) 0))")
+            (:seek (format nil "(setf (ps:@ m current-time) ~,3F)" arg))
+            (:volume (format nil "(setf (ps:@ m volume) ~,3F)" arg))
+            (otherwise
+             (let ((selector (ecase op
+                               (:prev "ytmusic-player-bar .previous-button")
+                               (:next "ytmusic-player-bar .next-button")
+                               (:shuffle "ytmusic-player-bar .shuffle, ytmusic-player-bar .shuffle-button")
+                               (:repeat "ytmusic-player-bar .repeat, ytmusic-player-bar .repeat-button"))))
+               (format nil "(let ((el (ps:chain document (query-selector ~S))))
+                              (when el (ps:chain el (click))))" selector))))))
+    (format nil "(nyxt:ps-eval :buffer b
+                   (let ((m (ps:chain document (query-selector \"video, audio\"))))
+                     (when m ~A) 1))" form)))
+
+(defun ytm-source-form (op arg)
+  ;; Pin by object identity in NYXT-USER. Ignore closed buffers and buffers
+  ;; that navigated off the exact music.youtube.com origin.
+  (let* ((focus (member op '(:open :focus)))
+         (url (nyxt::literal (if (eq op :open) arg *ytm-home*))))
+    (nyxt::browser-source
+     (format nil
+       "(let* ((pin (intern \"*GENERIX-LISPAMP-BUFFER*\" :nyxt-user))
+               (eligible (remove-if-not
+                 (lambda (item)
+                   (let ((u (ignore-errors (nyxt::render-url (nyxt::url item)))))
+                     (and (stringp u) (uiop:string-prefix-p \"https://music.youtube.com/\" u))))
+                 (nyxt::buffer-list)))
+               (b (or (and (boundp pin) (find (symbol-value pin) eligible))
+                      (find current eligible) (first eligible))))
+           ~A
+           (when b (setf (symbol-value pin) b))
+           ~A)"
+       (if focus
+           (format nil "(if b (progn (nyxt::set-current-buffer b) ~A)
+                          (setf b (nyxt::make-buffer-focus :url ~A)))"
+                   (if (eq op :open) (format nil "(nyxt:ffi-buffer-load b (quri:uri ~A))" url) "nil")
+                   url)
+           "")
+       (cond (focus "(list \"ok\")")
+             ((eq op :poll)
+              (format nil "(if b (list \"media\" ~A) (list \"missing\"))" *media-read-form*))
+             (t (format nil "(if b (progn ~A (list \"ok\")) (list \"missing\"))"
+                        (media-control-form op arg))))))))
+
+(defun ytm-exchange (b op &optional arg)
+  (let ((nyxt:*nyxt-timeout* (ytm-timeout b)))
+    (handler-case
+        (sb-ext:with-timeout nyxt:*nyxt-timeout*
+          (nyxt::parse-reply
+           (funcall (ytm-transport b) (ytm-endpoint b) :lispamp (ytm-source-form op arg))))
+      (sb-ext:timeout () nil)
+      (error () nil))))
+
+(defmethod deck-poll-state ((b nyxt-ytm-backend))
+  (let ((reply (ytm-exchange b :poll)))
+    (multiple-value-bind (track volume)
+        (when (and (listp reply) (equal (first reply) "media") (stringp (second reply)))
+          (ignore-errors (parse-nyxt-media-json (second reply))))
+      (when volume (setf (deck-volume b) volume))
+      (setf (deck-status b) (cond ((null reply) *nyxt-offline*)
+                                  ((equal reply '("missing")) "Open YTM in Nyxt to start listening")
+                                  ((null track) "Waiting for the YouTube Music player")
+                                  (t "YouTube Music"))
+            (deck-track b) track))))
+
+(defun raise-ytm ()
+  (nyxt::focus-nyxt-window)
+  (nyxt:refresh-nyxt))
+
+(defmethod send-control ((b nyxt-ytm-backend) op arg)
+  (let ((reply (ytm-exchange b op arg)))
+    (cond ((equal reply '("ok"))
+           (case op
+             ((:focus :open) (agent:post-to-desktop 'raise-ytm))
+             (:shuffle (setf (deck-shuffle-p b) (not (deck-shuffle-p b))))
+             (:repeat (setf (deck-repeat-p b) (not (deck-repeat-p b)))))
+           t)
+          ((and (member op '(:open :focus)) (eq (ytm-transport b) 'nyxt::socket-transport)
+                (not (consp (ytm-endpoint b))) (not (nyxt::bridge-socket-p (ytm-endpoint b)))
+                (find-executable-in-path "nyxt"))
+           ;; Only an explicit open/focus gesture may start the browser.
+           (ignore-errors (uiop:launch-program (list "nyxt" (or arg *ytm-home*))
+                                               :input nil :output nil :error-output nil)))
+          (t (setf (deck-status b) *nyxt-offline*) nil))))
+
+;;; MPRIS. Query all players once and route subsequent commands by player
+;;; instance. Delimit fields with US so punctuation in metadata is harmless.
+(defclass mpris-cockpit-backend (audio-source)
+  ((player :initform nil :accessor player-instance)
+   (runner :initarg :runner :initform #'async:run-bounded-command :reader player-runner))
+  (:default-initargs :name "MPRIS"))
+
+(defparameter *player-format*
+      (with-output-to-string (out)
+        (loop for key in '("playerInstance" "status" "artist" "title" "album" "position"
+                           "mpris:length" "volume" "mpris:artUrl" "shuffle" "loop")
+              for i from 0 do (unless (zerop i) (write-char (code-char 31) out))
+                              (format out "{{~A}}" key))))
+
+(defun playerctl (b &rest args)
+  (ignore-errors
+    (multiple-value-bind (stdout stderr code truncated)
+        (funcall (player-runner b) (cons "playerctl" args) :timeout 1 :output-limit 65536)
+      (declare (ignore stderr))
+      (when (and (eql 0 code) (not truncated)) stdout))))
+
+(defun player-number (s)
+  (ignore-errors (let ((n (generix.json:parse-json s))) (when (realp n) n))))
+
+(defmethod deck-poll-state ((b mpris-cockpit-backend))
+  (let* ((text (playerctl b "--all-players" "metadata" "--format" *player-format*))
+         (rows (when text
+                 (loop for line in (uiop:split-string text :separator '(#\Newline))
+                       for row = (uiop:split-string line :separator (list (code-char 31)))
+                       when (and (= 11 (length row)) (plusp (length (first row)))) collect row)))
+         (row (or (find "Playing" rows :key #'second :test #'equal)
+                  (find (player-instance b) rows :key #'first :test #'equal) (first rows))))
+    (if (not row)
+        (setf (deck-status b) "No MPRIS player available" (deck-track b) nil)
+        (destructuring-bind (name status artist title album position length volume art shuffle repeat) row
+          (setf (player-instance b) name (deck-status b) (format nil "MPRIS · ~A" (clean-text name))
+                (deck-volume b) (fraction (or (player-number volume) (deck-volume b)))
+                (deck-shuffle-p b) (not (null (member shuffle '("true" "On") :test #'string-equal)))
+                (deck-repeat-p b) (not (null (member repeat '("Playlist" "Track") :test #'string-equal)))
+                (deck-track b)
+                (make-audio-track :source-name "MPRIS" :artist (clean-text artist)
+                                  :title (clean-text title) :album (clean-text album)
+                                  :art-url art :playing-p (equal status "Playing")
+                                  :position-sec (/ (seconds-value (/ (or (player-number position) 0) 1000000)) 1f0)
+                                  :duration-sec (/ (seconds-value (/ (or (player-number length) 0) 1000000)) 1f0)))))))
+
+(defmethod send-control ((b mpris-cockpit-backend) op arg)
+  (let ((args (ecase op
+                (:play-pause '("play-pause")) (:play '("play")) (:pause '("pause")) (:stop '("stop"))
+                (:next '("next")) (:prev '("previous")) (:focus '("raise"))
+                (:open (list "open" arg))
+                (:seek (list "position" (format nil "~,3F" arg)))
+                (:volume (list "volume" (format nil "~,3F" arg)))
+                (:shuffle (list "shuffle" (if (deck-shuffle-p b) "Off" "On")))
+                (:repeat (list "loop" (if (deck-repeat-p b) "None" "Playlist"))))))
+    (apply #'playerctl b (if (player-instance b) (list* "--player" (player-instance b) args) args))))
+
+;;; Demo clock is injectable for deterministic tests. No timer thread.
+(defclass mock-audio-deck-backend (audio-source)
+  ((index :initform 0 :accessor demo-index)
+   (now :initarg :clock :initform #'get-internal-real-time :reader demo-clock)
+   (stamp :initform 0 :accessor demo-stamp)
+   (history :initform nil :accessor demo-history)
+   (url :initform nil :accessor demo-url))
+  (:default-initargs :name "MOCK"))
+
+(defparameter *demo-tracks*
+  #(("Glass Meridian" "Midnight on the Ring Road" "Neon Cartography" 240)
+    ("Pocket Operator" "Sprite DMA" "Four Channels" 187)
+    ("Elsie Park Trio" "Blue Hour, Side B" "At the Lantern" 327)
+    ("Circuit Bloom" "After the Last Train" "Night Bus" 218)))
+
+(defun demo-select (b index playing)
+  (setf (demo-index b) (mod index (length *demo-tracks*))
+        (demo-stamp b) (funcall (demo-clock b)))
+  (destructuring-bind (artist title album seconds) (aref *demo-tracks* (demo-index b))
+    (setf (deck-track b) (make-audio-track :title title :artist artist :album album
+                                            :duration-sec seconds :source-name (source-name b)
+                                            :playing-p playing))
+    (push (copy-audio-track (deck-track b)) (demo-history b))
+    (deck-track b)))
+
+(defmethod initialize-instance :after ((b mock-audio-deck-backend) &key (playing-p t))
+  (setf (deck-status b) "Demo · synthesized stereo"
+        (track-position-sec (demo-select b 0 playing-p)) 167f0))
+
+(defmethod deck-poll-state ((b mock-audio-deck-backend))
+  (let ((track (deck-track b)) (now (funcall (demo-clock b))))
+    (when (playing-p track)
+      (incf (track-position-sec track)
+            (/ (float (max 0 (- now (demo-stamp b))) 1f0) internal-time-units-per-second))
+      (when (>= (track-position-sec track) (track-duration-sec track))
+        (if (deck-repeat-p b)
+            (setf (track-position-sec track) 0f0)
+            (demo-select b (+ (demo-index b) (if (deck-shuffle-p b) 3 1)) t))))
+    (setf (demo-stamp b) now)
+    (deck-track b)))
+
+(defmethod send-control ((b mock-audio-deck-backend) op arg)
+  (let ((track (deck-poll-state b)))
+    (ecase op
+      (:play (setf (track-playing-p track) t))
+      (:pause (setf (track-playing-p track) nil))
+      (:play-pause (setf (track-playing-p track) (not (playing-p track))))
+      (:stop (setf (track-playing-p track) nil (track-position-sec track) 0f0))
+      (:next (demo-select b (+ (demo-index b) (if (deck-shuffle-p b) 3 1)) (playing-p track)))
+      (:prev (demo-select b (1- (demo-index b)) (playing-p track)))
+      (:seek (setf (track-position-sec track) (min (track-duration-sec track) arg)))
+      (:volume (setf (deck-volume b) arg))
+      (:shuffle (setf (deck-shuffle-p b) (not (deck-shuffle-p b))))
+      (:repeat (setf (deck-repeat-p b) (not (deck-repeat-p b))))
+      (:focus (setf (demo-url b) *ytm-home*))
+      (:open (setf (demo-url b) arg))))
+  t)
+
+;;; User-initiated logging. Use Calendar's template when available, preserving
+;;; its directory override. Serialize additions and replace beside the note.
+(defvar *daily-notes-directory* nil)
+(defvar *log-lock* (sb-thread:make-mutex :name "LispAmp Daily Note"))
+
+(defun ensure-track-note (date)
+  (let* ((pkg (find-package :generix.calendar))
+         (fn (and pkg (find-symbol "ENSURE-DAILY-NOTE" pkg))))
+    (if (and fn (fboundp fn))
+        (if *daily-notes-directory* (funcall fn date :directory *daily-notes-directory*)
+            (funcall fn date))
+        (merge-pathnames
+         (format nil "~A.md" (calendar-date-iso date))
+         (uiop:ensure-directory-pathname
+          (or *daily-notes-directory*
+              (merge-pathnames "Documents/SilverBulletAiMemory/Daily/" (user-homedir-pathname))))))))
+
+(defun note-field (text)
+  ;; Metadata is untrusted text. Prevent SilverBullet inline Lua or wiki links.
+  (with-output-to-string (out)
+    (loop for c across (clean-text text)
+          do (case c (#\$ (write-string "&#36;" out)) (#\[ (write-string "&#91;" out))
+                   (#\< (write-string "&lt;" out)) (otherwise (write-char c out))))))
+
+(defun log-track-to-daily-note (track &optional (now (get-universal-time)))
+  "Append one timestamped listening entry without evaluating metadata as markup."
+  (check-type track audio-track)
+  (sb-thread:with-mutex (*log-lock*)
+    (multiple-value-bind (second minute hour day month year) (decode-universal-time now)
+      (declare (ignore second))
+      (let* ((date (make-calendar-date year month day)) (path (ensure-track-note date))
+             (tmp (make-pathname :name (format nil ".lispamp-~D-~D" (sb-posix:getpid)
+                                               (get-internal-real-time))
+                                 :type "tmp" :defaults path)))
+        (ensure-directories-exist path)
+        (unwind-protect
+             (progn
+               (with-open-file (out tmp :direction :output :if-exists :error :external-format :utf-8)
+                 (if (probe-file path)
+                     (write-string (uiop:read-file-string path :external-format :utf-8) out)
+                     (format out "---~%tags: daily~%date: ~A~%---~%# ~A~%~%"
+                             (calendar-date-iso date) (calendar-date-iso date)))
+                 (format out "~&- ♫ ~2,'0D:~2,'0D — ~A — ~A (~A)~%" hour minute
+                         (note-field (track-artist track)) (note-field (track-title track))
+                         (note-field (track-album track))))
+               (uiop:rename-file-overwriting-target tmp path)
+               path)
+          (when (probe-file tmp) (delete-file tmp)))))))

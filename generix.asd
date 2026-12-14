@@ -201,6 +201,18 @@
     :components ((:file "engine")
                  (:file "lispcalc")))))
 
+(asdf:defsystem "generix/lispamp"
+  :description "LispAmp audio deck, Nyxt YouTube Music and MPRIS controls, and pure Lisp spectrum analyzer"
+  :version "0.1.0"
+  :depends-on ("generix/core" "generix/agentic" "generix/nyxt-bridge")
+  :components
+  ((:module "apps/lispamp"
+    :serial t
+    :components ((:file "protocol")
+                 (:file "fft")
+                 (:file "backends")
+                 (:file "lispamp")))))
+
 (asdf:defsystem "generix/chroma"
   :description "CHROMA: Color Hardware-Oriented Macro-Assembler, GOAL Layer 2 structs/entities, MBC5 linker, asset compiler, and live SameBoy semantic debug/MCP bridge"
   :version "0.1.0"
@@ -252,5 +264,6 @@
                "generix/gbc-studio"
                "generix/image-studio"
                "generix/lispcalc"
+               "generix/lispamp"
                "generix/chroma"
                "generix/calendar"))
