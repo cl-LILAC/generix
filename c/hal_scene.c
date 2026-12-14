@@ -3,6 +3,7 @@
 
 #include <drm_fourcc.h>
 #include <errno.h>
+#include <pixman.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -101,18 +102,28 @@ static void clear_transient_scene_children(struct wlr_scene_tree *tree) {
     }
 }
 
-static void refresh_dirty_textures_on_wlr_thread(hal_ctx_t *ctx) {
+static bool refresh_dirty_textures_on_wlr_thread(hal_ctx_t *ctx, bool update_scene_in_place) {
+    uint32_t n_updates = 0;
+    struct hal_tex_update *updates = ctx->tex_updates;
+
     pthread_mutex_lock(&ctx->tex_lock);
     for (uint32_t i = 0; i < MAX_TEXTURES; i++) {
         struct hal_texture_slot *slot = &ctx->textures[i];
         if (slot->pending_destroy) {
-            if (slot->wlr_buf) {
-                wlr_buffer_drop(&slot->wlr_buf->base);
-                slot->wlr_buf = NULL;
-            }
-            free(slot->argb_pixels);
+            struct hal_tex_update *u = &updates[n_updates++];
+            u->old_buf = slot->wlr_buf;
+            u->new_buf = NULL;
+            u->old_pixels = slot->argb_pixels;
+            u->dx0 = u->dy0 = u->dx1 = u->dy1 = 0;
+            u->width = slot->width;
+            u->height = slot->height;
+            u->dirty_box_valid = false;
+            u->destroyed = true;
+
+            slot->wlr_buf = NULL;
             slot->argb_pixels = NULL;
             slot->dirty = false;
+            slot->dirty_box_valid = false;
             slot->pending_destroy = false;
             slot->in_use = false;
             continue;
@@ -121,31 +132,101 @@ static void refresh_dirty_textures_on_wlr_thread(hal_ctx_t *ctx) {
             struct hal_wlr_buffer *nb =
                 hal_wlr_buffer_create_copy(slot->argb_pixels, slot->width, slot->height);
             if (nb) {
-                if (slot->wlr_buf) {
-                    wlr_buffer_drop(&slot->wlr_buf->base);
-                }
+                struct hal_tex_update *u = &updates[n_updates++];
+                u->old_buf = slot->wlr_buf;
+                u->new_buf = nb;
+                u->old_pixels = NULL;
+                u->dx0 = slot->dirty_x0;
+                u->dy0 = slot->dirty_y0;
+                u->dx1 = slot->dirty_x1;
+                u->dy1 = slot->dirty_y1;
+                u->width = slot->width;
+                u->height = slot->height;
+                u->dirty_box_valid = slot->dirty_box_valid;
+                u->destroyed = false;
+
                 slot->wlr_buf = nb;
                 slot->dirty = false;
+                slot->dirty_box_valid = false;
             }
         }
     }
     pthread_mutex_unlock(&ctx->tex_lock);
+
+    if (n_updates == 0) return false;
+
+    bool scene_touched = false;
+    if (update_scene_in_place && ctx->layer_windows) {
+        struct wlr_scene_node *node, *tmp;
+        wl_list_for_each_safe(node, tmp, &ctx->layer_windows->children, link) {
+            if (node->data != NULL || node->type != WLR_SCENE_NODE_BUFFER) continue;
+            struct wlr_scene_buffer *sb = wlr_scene_buffer_from_node(node);
+            if (!sb->buffer) continue;
+            for (uint32_t j = 0; j < n_updates; j++) {
+                struct hal_tex_update *u = &updates[j];
+                if (!u->old_buf || sb->buffer != &u->old_buf->base) continue;
+                if (u->destroyed) {
+                    wlr_scene_node_destroy(node);
+                    scene_touched = true;
+                } else if (u->new_buf) {
+                    if (u->dirty_box_valid && u->dx1 > u->dx0 && u->dy1 > u->dy0 &&
+                        !(u->dx0 == 0 && u->dy0 == 0 && u->dx1 == u->width && u->dy1 == u->height)) {
+                        pixman_region32_t dmg;
+                        pixman_region32_init_rect(&dmg,
+                                                  (int)u->dx0, (int)u->dy0,
+                                                  (unsigned int)(u->dx1 - u->dx0),
+                                                  (unsigned int)(u->dy1 - u->dy0));
+                        wlr_scene_buffer_set_buffer_with_damage(sb, &u->new_buf->base, &dmg);
+                        pixman_region32_fini(&dmg);
+                    } else {
+                        wlr_scene_buffer_set_buffer(sb, &u->new_buf->base);
+                    }
+                    scene_touched = true;
+                }
+                break;
+            }
+        }
+    }
+
+    /* Drop old wlroots buffers and free destroyed pixel arrays outside tex_lock. */
+    for (uint32_t j = 0; j < n_updates; j++) {
+        if (updates[j].old_buf) {
+            wlr_buffer_drop(&updates[j].old_buf->base);
+        }
+        if (updates[j].old_pixels) {
+            free(updates[j].old_pixels);
+        }
+    }
+    return scene_touched;
 }
 
 static void apply_frame_packet(hal_ctx_t *ctx, bool force) {
-    refresh_dirty_textures_on_wlr_thread(ctx);
     if (ctx->layer_xw_popups)
         wlr_scene_node_set_enabled(&ctx->layer_xw_popups->node,
             !(atomic_load_explicit(&ctx->input_grab_flags, memory_order_relaxed) & HAL_HIDE_POPUPS));
 
+    uint32_t count = 0;
+    bool rebuild = false;
+    pthread_mutex_lock(&ctx->swap_lock);
     uint64_t commits = atomic_load_explicit(&ctx->swap.commit_count, memory_order_acquire);
-    if (!force && commits == ctx->last_applied_commit) {
+    if (force || commits != ctx->last_applied_commit) {
+        ctx->last_applied_commit = commits;
+        uint32_t active = atomic_load_explicit(&ctx->swap.active_idx, memory_order_acquire) & 1u;
+        const hal_frame_buffer_t *fb = &ctx->swap.buffers[active];
+        count = fb->op_count;
+        if (count > HAL_MAX_DRAW_OPS) count = HAL_MAX_DRAW_OPS;
+        if (count > 0) {
+            memcpy(ctx->frame_ops_snap, fb->ops, (size_t)count * sizeof(hal_draw_op_t));
+        }
+        rebuild = true;
+    }
+    pthread_mutex_unlock(&ctx->swap_lock);
+
+    refresh_dirty_textures_on_wlr_thread(ctx, !rebuild);
+
+    if (!rebuild) {
         return;
     }
-    ctx->last_applied_commit = commits;
-
-    uint32_t active = atomic_load_explicit(&ctx->swap.active_idx, memory_order_acquire);
-    const hal_frame_buffer_t *fb = &ctx->swap.buffers[active & 1u];
 
     clear_transient_scene_children(ctx->layer_windows);
 
@@ -153,11 +234,8 @@ static void apply_frame_packet(hal_ctx_t *ctx, bool force) {
     bool surface_placed[MAX_SURFACES];
     memset(surface_placed, 0, sizeof(surface_placed));
 
-    uint32_t count = fb->op_count;
-    if (count > HAL_MAX_DRAW_OPS) count = HAL_MAX_DRAW_OPS;
-
     for (uint32_t i = 0; i < count; i++) {
-        const hal_draw_op_t *op = &fb->ops[i];
+        const hal_draw_op_t *op = &ctx->frame_ops_snap[i];
         struct wlr_scene_tree *target_layer = ctx->layer_windows;
 
         switch (op->kind) {
@@ -332,20 +410,7 @@ void hal_priv_render_output_slot(struct hal_output_slot *oslot) {
     wlr_scene_output_send_frame_done(sout, &now_ts);
 
     atomic_fetch_add_explicit(&ctx->swap.scanout_count, 1, memory_order_release);
-
-    uint64_t now = monotonic_ns();
-    uint32_t hz = ctx->cfg.refresh_hz ? ctx->cfg.refresh_hz : 60u;
     oslot->frame_seq++;
-
-    hal_event_t ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.kind = HAL_EV_FRAME_TICK;
-    ev.time_ns = now;
-    ev.target = oslot->handle;
-    ev.u.frame.frame_seq = oslot->frame_seq;
-    ev.u.frame.present_time_ns = now;
-    ev.u.frame.next_deadline_ns = now + (1000000000ULL / (uint64_t)hz);
-    hal_priv_ring_push_event(ctx, &ev);
 }
 
 int hal_priv_on_headless_timer(void *data) {
@@ -371,32 +436,76 @@ void hal_priv_drop_scene_buffers(hal_ctx_t *ctx) {
     }
 }
 
+void hal_priv_refresh_textures(hal_ctx_t *ctx) {
+    bool touched = refresh_dirty_textures_on_wlr_thread(ctx, true);
+    if (touched && !ctx->cfg.headless_p) {
+        for (uint32_t i = 0; i < MAX_OUTPUTS; i++) {
+            if (ctx->outputs[i].in_use && ctx->outputs[i].wlr_output &&
+                ctx->outputs[i].wlr_output->enabled) {
+                wlr_output_schedule_frame(ctx->outputs[i].wlr_output);
+            }
+        }
+    }
+}
+
+void hal_priv_handle_frame_commit(hal_ctx_t *ctx) {
+    apply_frame_packet(ctx, false);
+    for (uint32_t i = 0; i < MAX_OUTPUTS; i++) {
+        if (ctx->outputs[i].in_use) {
+            if (ctx->cfg.headless_p) {
+                hal_priv_render_output_slot(&ctx->outputs[i]);
+            } else {
+                wlr_output_schedule_frame(ctx->outputs[i].wlr_output);
+            }
+        }
+    }
+}
+
 void hal_priv_scene_command(hal_ctx_t *ctx, ctrl_msg_t msg) {
     switch (msg.kind) {
     case CTRL_TEXTURE_REFRESH:
     case CTRL_TEXTURE_DESTROY:
-        apply_frame_packet(ctx, true);
+        hal_priv_refresh_textures(ctx);
         break;
     case CTRL_FRAME_COMMIT:
-        apply_frame_packet(ctx, false);
-        for (uint32_t i = 0; i < MAX_OUTPUTS; i++) {
-            if (ctx->outputs[i].in_use) {
-                if (ctx->cfg.headless_p) {
-                    hal_priv_render_output_slot(&ctx->outputs[i]);
-                } else {
-                    wlr_output_schedule_frame(ctx->outputs[i].wlr_output);
-                }
-            }
-        }
+        hal_priv_handle_frame_commit(ctx);
         break;
-    case CTRL_CAPTURE_REQUEST:
+    case CTRL_CAPTURE_REQUEST: {
+        pthread_mutex_lock(&ctx->cap_lock);
+        hal_handle_t target = ctx->cap_output;
+        pthread_mutex_unlock(&ctx->cap_lock);
+        struct hal_output_slot *chosen = NULL;
         for (uint32_t i = 0; i < MAX_OUTPUTS; i++) {
-            if (ctx->outputs[i].in_use) {
-                hal_priv_render_output_slot(&ctx->outputs[i]);
+            if (!ctx->outputs[i].in_use || !ctx->outputs[i].wlr_output ||
+                !ctx->outputs[i].wlr_output->enabled) {
+                continue;
+            }
+            if (target != HAL_HANDLE_NULL) {
+                if (ctx->outputs[i].handle == target) {
+                    chosen = &ctx->outputs[i];
+                    break;
+                }
+            } else {
+                chosen = &ctx->outputs[i];
                 break;
             }
         }
+        if (chosen) {
+            hal_priv_render_output_slot(chosen);
+        } else {
+            pthread_mutex_lock(&ctx->cap_lock);
+            if (ctx->cap_pending && !ctx->cap_in_progress) {
+                ctx->cap_rc = -1;
+                ctx->cap_w = 0;
+                ctx->cap_h = 0;
+                ctx->cap_pending = false;
+                ctx->cap_done = true;
+                pthread_cond_broadcast(&ctx->cap_cond);
+            }
+            pthread_mutex_unlock(&ctx->cap_lock);
+        }
         break;
+    }
     default:
         break;
     }
@@ -420,6 +529,11 @@ hal_handle_t hal_texture_create(hal_ctx_t *ctx, uint32_t width, uint32_t height,
             s->format = format;
             s->wlr_buf = NULL;
             s->dirty = true;
+            s->dirty_box_valid = true;
+            s->dirty_x0 = 0;
+            s->dirty_y0 = 0;
+            s->dirty_x1 = width;
+            s->dirty_y1 = height;
             h = s->handle;
             break;
         }
@@ -433,9 +547,12 @@ void hal_texture_upload_region(hal_ctx_t *ctx, hal_handle_t texture_id,
                                const void *pixels, uint32_t stride) {
     if (!ctx || !pixels || w == 0 || h == 0) return;
     const uint8_t *src = pixels;
+    bool updated = false;
     pthread_mutex_lock(&ctx->tex_lock);
     struct hal_texture_slot *s = find_texture(ctx, texture_id);
-    if (s && !s->pending_destroy && s->argb_pixels && x + w <= s->width && y + h <= s->height) {
+    if (s && !s->pending_destroy && s->argb_pixels &&
+        x <= s->width && w <= s->width - x &&
+        y <= s->height && h <= s->height - y) {
         if (s->format == HAL_TEX_FMT_BGRA8888_PREMUL) {
             /* Zero-swizzle fast path: already premultiplied little-endian ARGB8888 (B,G,R,A) */
             size_t row_bytes = (size_t)w * 4u;
@@ -461,11 +578,26 @@ void hal_texture_upload_region(hal_ctx_t *ctx, hal_handle_t texture_id,
                 }
             }
         }
+        if (!s->dirty || !s->dirty_box_valid) {
+            s->dirty_x0 = x;
+            s->dirty_y0 = y;
+            s->dirty_x1 = x + w;
+            s->dirty_y1 = y + h;
+            s->dirty_box_valid = true;
+        } else {
+            if (x < s->dirty_x0) s->dirty_x0 = x;
+            if (y < s->dirty_y0) s->dirty_y0 = y;
+            if (x + w > s->dirty_x1) s->dirty_x1 = x + w;
+            if (y + h > s->dirty_y1) s->dirty_y1 = y + h;
+        }
         s->dirty = true;
+        updated = true;
     }
     pthread_mutex_unlock(&ctx->tex_lock);
-    ctrl_msg_t msg = { .kind = CTRL_TEXTURE_REFRESH, .handle = texture_id };
-    hal_priv_push_ctrl(ctx, msg);
+    if (updated) {
+        atomic_store_explicit(&ctx->tex_refresh_pending, true, memory_order_release);
+        hal_priv_signal_ctrl(ctx);
+    }
 }
 
 void hal_texture_destroy(hal_ctx_t *ctx, hal_handle_t texture_id) {
@@ -479,18 +611,20 @@ void hal_texture_destroy(hal_ctx_t *ctx, hal_handle_t texture_id) {
             free(s->argb_pixels);
             s->argb_pixels = NULL;
             s->dirty = false;
+            s->dirty_box_valid = false;
             s->pending_destroy = false;
             s->in_use = false;
         } else {
             s->pending_destroy = true;
             s->dirty = false;
+            s->dirty_box_valid = false;
             queued = true;
         }
     }
     pthread_mutex_unlock(&ctx->tex_lock);
     if (queued) {
-        ctrl_msg_t msg = { .kind = CTRL_TEXTURE_DESTROY, .handle = texture_id };
-        hal_priv_push_ctrl(ctx, msg);
+        atomic_store_explicit(&ctx->tex_refresh_pending, true, memory_order_release);
+        hal_priv_signal_ctrl(ctx);
     }
 }
 

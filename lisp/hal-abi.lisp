@@ -531,8 +531,7 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
   (if (or (zerop len) (> (+ offset len) +hal-string-arena-size+))
       ""
       (let ((octets (make-array len :element-type '(unsigned-byte 8))))
-        (dotimes (i len)
-          (setf (aref octets i) (sb-sys:sap-ref-8 strings-sap (+ offset i))))
+        (sb-kernel:copy-ub8-from-system-area strings-sap offset octets 0 len)
         (sb-ext:octets-to-string octets :external-format :utf-8))))
 
 ;;; ---------------------------------------------------------------------------
@@ -721,29 +720,65 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
 (defmethod backend-xwayland-display ((backend c-hal-backend))
   (%hal-get-xwayland-display (c-hal-backend-ctx backend)))
 
+(defgeneric backend-probe-outputs (backend))
+
+(defun %probe-capture-bytes (backend output-id)
+  "Query physical pixel byte size for OUTPUT-ID (or first enabled output) via hal_probe_output, or NIL."
+  (when (sb-sys:find-foreign-symbol-address "hal_probe_output")
+    (let* ((heads (ignore-errors (backend-probe-outputs backend)))
+           (head (if (and output-id (/= output-id +hal-handle-null+))
+                     (find output-id heads :key (lambda (h) (getf h :id)))
+                     (find-if (lambda (h) (getf h :enabled)) heads))))
+      (when head
+        (let ((w (getf head :width))
+              (h (getf head :height)))
+          (when (and (integerp w) (integerp h) (> w 0) (> h 0))
+            (* w h 4)))))))
+
 (defmethod backend-capture-rgba ((backend c-hal-backend) output-id)
-  (let* ((max-w 4096)
-         (max-h 2160)
-         (max-bytes (* max-w max-h 4))
-         (buf (sb-alien:make-alien (sb-alien:unsigned 8) max-bytes)))
-    (unwind-protect
-         (sb-alien:with-alien ((w (sb-alien:unsigned 32))
-                               (h (sb-alien:unsigned 32)))
-           (let ((rc (%hal-capture-rgba (c-hal-backend-ctx backend)
-                                        output-id
-                                        (sb-alien:alien-sap buf)
-                                        max-bytes
-                                        (sb-alien:addr w)
-                                        (sb-alien:addr h))))
-             (if (zerop rc)
-                 (let* ((nbytes (* w h 4))
-                        (out (make-array nbytes :element-type '(unsigned-byte 8)))
-                        (sap (sb-alien:alien-sap buf)))
-                   (dotimes (i nbytes)
-                     (setf (aref out i) (sb-sys:sap-ref-8 sap i)))
-                   (values out w h))
-                 (values nil 0 0))))
-      (sb-alien:free-alien buf))))
+  (let ((probed-bytes (%probe-capture-bytes backend output-id)))
+    (when (and probed-bytes (> probed-bytes 0))
+      (let ((out (make-array probed-bytes :element-type '(unsigned-byte 8))))
+        (sb-alien:with-alien ((w (sb-alien:unsigned 32))
+                              (h (sb-alien:unsigned 32)))
+          (let ((rc (sb-sys:with-pinned-objects (out)
+                      (%hal-capture-rgba (c-hal-backend-ctx backend)
+                                         output-id
+                                         (sb-sys:vector-sap out)
+                                         probed-bytes
+                                         (sb-alien:addr w)
+                                         (sb-alien:addr h)))))
+            (when (zerop rc)
+              (let ((nbytes (* w h 4)))
+                (return-from backend-capture-rgba
+                  (values (if (= nbytes probed-bytes)
+                              out
+                              (subseq out 0 nbytes))
+                          w h))))
+            (when (or (= rc -2)
+                      (>= probed-bytes (* 4096 2160 4))
+                      (string= (backend-display-name backend) "mock"))
+              (return-from backend-capture-rgba (values nil 0 0)))))))
+    (let* ((max-w 4096)
+           (max-h 2160)
+           (max-bytes (* max-w max-h 4))
+           (buf (sb-alien:make-alien (sb-alien:unsigned 8) max-bytes)))
+      (unwind-protect
+           (sb-alien:with-alien ((w (sb-alien:unsigned 32))
+                                 (h (sb-alien:unsigned 32)))
+             (let ((rc (%hal-capture-rgba (c-hal-backend-ctx backend)
+                                          output-id
+                                          (sb-alien:alien-sap buf)
+                                          max-bytes
+                                          (sb-alien:addr w)
+                                          (sb-alien:addr h))))
+               (if (zerop rc)
+                   (let* ((nbytes (* w h 4))
+                          (out (make-array nbytes :element-type '(unsigned-byte 8))))
+                     (sb-kernel:copy-ub8-from-system-area (sb-alien:alien-sap buf) 0 out 0 nbytes)
+                     (values out w h))
+                   (values nil 0 0))))
+        (sb-alien:free-alien buf)))))
 
 (defmethod backend-set-emergency-chord ((backend c-hal-backend) modifiers keycode)
   (%hal-set-emergency-chord (c-hal-backend-ctx backend) modifiers keycode))
@@ -773,27 +808,21 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
 
 (defmethod backend-clipboard-set ((backend c-hal-backend) text)
   (let* ((octets (sb-ext:string-to-octets (or text "") :external-format :utf-8))
-         (len (length octets))
-         (buf (sb-alien:make-alien (sb-alien:unsigned 8) (max 1 len))))
-    (unwind-protect
-         (let ((sap (sb-alien:alien-sap buf)))
-           (dotimes (i len)
-             (setf (sb-sys:sap-ref-8 sap i) (aref octets i)))
-           (%hal-clipboard-set-text (c-hal-backend-ctx backend) sap len))
-      (sb-alien:free-alien buf))))
+         (len (length octets)))
+    (sb-sys:with-pinned-objects (octets)
+      (%hal-clipboard-set-text (c-hal-backend-ctx backend)
+                               (sb-sys:vector-sap octets)
+                               len))))
 
 (defmethod backend-clipboard-get ((backend c-hal-backend))
   (let* ((cap 65536)
-         (buf (sb-alien:make-alien (sb-alien:unsigned 8) cap)))
-    (unwind-protect
-         (let* ((sap (sb-alien:alien-sap buf))
-                (n (%hal-clipboard-get-text (c-hal-backend-ctx backend) sap cap)))
-           (when (> n 0)
-             (let ((octets (make-array n :element-type '(unsigned-byte 8))))
-               (dotimes (i n)
-                 (setf (aref octets i) (sb-sys:sap-ref-8 sap i)))
-               (sb-ext:octets-to-string octets :external-format :utf-8))))
-      (sb-alien:free-alien buf))))
+         (octets (make-array cap :element-type '(unsigned-byte 8)))
+         (n (sb-sys:with-pinned-objects (octets)
+              (%hal-clipboard-get-text (c-hal-backend-ctx backend)
+                                       (sb-sys:vector-sap octets)
+                                       cap))))
+    (when (> n 0)
+      (sb-ext:octets-to-string octets :external-format :utf-8 :end n))))
 
 (defvar *clipboard-data-fallback* (make-hash-table :test #'eq)
   "Fallback binary MIME clipboard map for backends/DSOs without hal_clipboard_set_data.")
@@ -824,13 +853,11 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
          (len (length bytes))
          (mime (or mime-type "application/octet-stream")))
     (if (sb-sys:find-foreign-symbol-address "hal_clipboard_set_data")
-        (let ((buf (sb-alien:make-alien (sb-alien:unsigned 8) (max 1 len))))
-          (unwind-protect
-               (let ((sap (sb-alien:alien-sap buf)))
-                 (dotimes (i len)
-                   (setf (sb-sys:sap-ref-8 sap i) (aref bytes i)))
-                 (%hal-clipboard-set-data (c-hal-backend-ctx backend) mime sap len))
-            (sb-alien:free-alien buf)))
+        (sb-sys:with-pinned-objects (bytes)
+          (%hal-clipboard-set-data (c-hal-backend-ctx backend)
+                                   mime
+                                   (sb-sys:vector-sap bytes)
+                                   len))
         (call-next-method))))
 
 (defmethod backend-clipboard-get-data ((backend c-hal-backend) mime-type)
@@ -838,16 +865,14 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
     (if (sb-sys:find-foreign-symbol-address "hal_clipboard_get_data")
         (let ((total (%hal-clipboard-get-data (c-hal-backend-ctx backend) mime (sb-sys:int-sap 0) 0)))
           (when (> total 0)
-            (let ((buf (sb-alien:make-alien (sb-alien:unsigned 8) total)))
-              (unwind-protect
-                   (let* ((sap (sb-alien:alien-sap buf))
-                          (n (%hal-clipboard-get-data (c-hal-backend-ctx backend) mime sap total)))
-                     (when (> n 0)
-                       (let ((out (make-array n :element-type '(unsigned-byte 8))))
-                         (dotimes (i n)
-                           (setf (aref out i) (sb-sys:sap-ref-8 sap i)))
-                         out)))
-                (sb-alien:free-alien buf)))))
+            (let* ((out (make-array total :element-type '(unsigned-byte 8)))
+                   (n (sb-sys:with-pinned-objects (out)
+                        (%hal-clipboard-get-data (c-hal-backend-ctx backend)
+                                                 mime
+                                                 (sb-sys:vector-sap out)
+                                                 total))))
+              (when (> n 0)
+                (if (= n total) out (subseq out 0 n))))))
         (call-next-method))))
 
 (defmethod backend-set-cursor-shape ((backend c-hal-backend) seat-id shape)
@@ -909,7 +934,6 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
 (sb-alien:define-alien-routine ("hal_apply_output_config" %apply-output-config) sb-alien:int
   (ctx sb-sys:system-area-pointer) (configs (* output-config)) (count (sb-alien:unsigned 32)))
 
-(defgeneric backend-probe-outputs (backend))
 (defgeneric backend-apply-output-config (backend configs))
 
 (defun probe-head (backend index)

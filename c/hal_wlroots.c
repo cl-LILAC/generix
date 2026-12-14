@@ -45,28 +45,43 @@ static void notify_lisp(hal_ctx_t *ctx) {
     do { r = write(ctx->wake_fd, &one, sizeof(one)); } while (r < 0 && errno == EINTR);
 }
 
+static void drain_wake_fd(hal_ctx_t *ctx) {
+    uint64_t val = 0;
+    ssize_t n;
+    do { n = read(ctx->wake_fd, &val, sizeof(val)); } while (n < 0 && errno == EINTR);
+    (void)n;
+}
+
 void hal_wake(hal_ctx_t *ctx) {
     if (ctx) notify_lisp(ctx);
 }
 
 void hal_priv_ring_push_string(hal_event_ring_t *ring, const char *s,
                               uint32_t *out_off, uint32_t *out_len) {
+    if (!ring || !out_off || !out_len) return;
     if (!s || s[0] == '\0') {
         *out_off = 0;
         *out_len = 0;
         return;
     }
-    size_t len = strlen(s);
-    if (len > HAL_STRING_ARENA_SIZE - 1u) {
-        len = HAL_STRING_ARENA_SIZE - 1u;
+    /* Bound scan and reserve space for NUL; wrap cleanly without uint32 overflow. */
+    size_t max_len = HAL_STRING_ARENA_SIZE - 1u;
+    size_t len = strnlen(s, max_len);
+    if (len == max_len && (((unsigned char)s[len]) & 0xC0u) == 0x80u) {
+        /* Avoid splitting a multi-byte UTF-8 sequence on truncation. */
+        while (len > 0 && (((unsigned char)s[len - 1u]) & 0xC0u) == 0x80u) len--;
+        if (len > 0) len--;
     }
     uint32_t pos = atomic_load_explicit(&ring->str_write_pos, memory_order_relaxed);
-    if (pos + (uint32_t)len + 1u > HAL_STRING_ARENA_SIZE) {
+    uint32_t need = (uint32_t)len + 1u;
+    if (pos >= HAL_STRING_ARENA_SIZE || need > HAL_STRING_ARENA_SIZE - pos) {
         pos = 0;
     }
     memcpy(&ring->strings[pos], s, len);
     ring->strings[pos + len] = '\0';
-    atomic_store_explicit(&ring->str_write_pos, pos + (uint32_t)len + 1u, memory_order_release);
+    uint32_t next_pos = pos + need;
+    if (next_pos >= HAL_STRING_ARENA_SIZE) next_pos = 0;
+    atomic_store_explicit(&ring->str_write_pos, next_pos, memory_order_release);
     *out_off = pos;
     *out_len = (uint32_t)len;
 }
@@ -85,7 +100,26 @@ bool hal_priv_ring_push_event(hal_ctx_t *ctx, const hal_event_t *ev) {
     return true;
 }
 
+void hal_priv_signal_ctrl(hal_ctx_t *ctx) {
+    uint64_t one = 1;
+    ssize_t r;
+    do { r = write(ctx->ctrl_fd, &one, sizeof(one)); } while (r < 0 && errno == EINTR);
+    (void)r;
+}
+
 void hal_priv_push_ctrl(hal_ctx_t *ctx, ctrl_msg_t msg) {
+    /* Coalesce high-frequency texture refresh and frame commit notifications onto
+     * atomic flags so they can never exhaust ctrl_q and drop critical commands. */
+    if (msg.kind == CTRL_TEXTURE_REFRESH || msg.kind == CTRL_TEXTURE_DESTROY) {
+        atomic_store_explicit(&ctx->tex_refresh_pending, true, memory_order_release);
+        hal_priv_signal_ctrl(ctx);
+        return;
+    }
+    if (msg.kind == CTRL_FRAME_COMMIT) {
+        atomic_store_explicit(&ctx->frame_commit_pending, true, memory_order_release);
+        hal_priv_signal_ctrl(ctx);
+        return;
+    }
     pthread_mutex_lock(&ctx->ctrl_lock);
     uint32_t next = (ctx->ctrl_head + 1u) % MAX_CTRL_Q;
     if (next != ctx->ctrl_tail) {
@@ -93,9 +127,7 @@ void hal_priv_push_ctrl(hal_ctx_t *ctx, ctrl_msg_t msg) {
         ctx->ctrl_head = next;
     }
     pthread_mutex_unlock(&ctx->ctrl_lock);
-    uint64_t one = 1;
-    ssize_t r = write(ctx->ctrl_fd, &one, sizeof(one));
-    (void)r;
+    hal_priv_signal_ctrl(ctx);
 }
 
 struct hal_surface_slot *hal_priv_find_surface(hal_ctx_t *ctx, hal_handle_t h) {
@@ -160,6 +192,14 @@ static int on_ctrl_readable(int fd, uint32_t mask, void *data) {
         default:
             break;
         }
+    }
+
+    bool do_commit = atomic_exchange_explicit(&ctx->frame_commit_pending, false, memory_order_acq_rel);
+    bool do_tex = atomic_exchange_explicit(&ctx->tex_refresh_pending, false, memory_order_acq_rel);
+    if (do_commit) {
+        hal_priv_handle_frame_commit(ctx);
+    } else if (do_tex) {
+        hal_priv_refresh_textures(ctx);
     }
     return 0;
 }
@@ -461,6 +501,8 @@ hal_ctx_t *hal_create(const hal_config_t *cfg) {
     memset(ctx, 0, sizeof(hal_ctx_t));
     atomic_init(&ctx->tap_enabled, true);
     atomic_init(&ctx->tap_update_pending, false);
+    atomic_init(&ctx->tex_refresh_pending, false);
+    atomic_init(&ctx->frame_commit_pending, false);
     wl_list_init(&ctx->touchpads);
 
     if (cfg) {
@@ -495,6 +537,7 @@ hal_ctx_t *hal_create(const hal_config_t *cfg) {
     pthread_mutex_init(&ctx->init_lock, NULL);
     pthread_cond_init(&ctx->init_cond, NULL);
     pthread_mutex_init(&ctx->ctrl_lock, NULL);
+    pthread_mutex_init(&ctx->swap_lock, NULL);
     pthread_mutex_init(&ctx->tex_lock, NULL);
     pthread_mutex_init(&ctx->cap_lock, NULL);
     pthread_cond_init(&ctx->cap_cond, NULL);
@@ -531,6 +574,7 @@ void hal_destroy(hal_ctx_t *ctx) {
     pthread_mutex_destroy(&ctx->clip_lock);
     pthread_mutex_destroy(&ctx->xkb_lock);
     pthread_mutex_destroy(&ctx->tex_lock);
+    pthread_mutex_destroy(&ctx->swap_lock);
     pthread_mutex_destroy(&ctx->ctrl_lock);
     pthread_cond_destroy(&ctx->init_cond);
     pthread_mutex_destroy(&ctx->init_lock);
@@ -582,14 +626,15 @@ int hal_wait_events(hal_ctx_t *ctx, int timeout_ms) {
     if (!ctx) return -1;
     uint32_t w = atomic_load_explicit(&ctx->ring.write_idx, memory_order_acquire);
     uint32_t r = atomic_load_explicit(&ctx->ring.read_idx, memory_order_relaxed);
-    if (w != r) return 1;
+    if (w != r) {
+        drain_wake_fd(ctx);
+        return 1;
+    }
 
     struct pollfd pfd = { .fd = ctx->wake_fd, .events = POLLIN, .revents = 0 };
     int rc = poll(&pfd, 1, timeout_ms);
     if (rc > 0) {
-        uint64_t val = 0;
-        ssize_t n = read(ctx->wake_fd, &val, sizeof(val));
-        (void)n;
+        drain_wake_fd(ctx);
         return 1;
     }
     return rc;
@@ -605,8 +650,10 @@ hal_frame_swap_t *hal_get_frame_swap(hal_ctx_t *ctx) {
 
 hal_frame_buffer_t *hal_begin_frame(hal_ctx_t *ctx, hal_handle_t output_id) {
     if (!ctx) return NULL;
+    pthread_mutex_lock(&ctx->swap_lock);
     uint32_t active = atomic_load_explicit(&ctx->swap.active_idx, memory_order_acquire);
     uint32_t back = (active ^ 1u) & 1u;
+    pthread_mutex_unlock(&ctx->swap_lock);
     hal_frame_buffer_t *buf = &ctx->swap.buffers[back];
     buf->output_id = output_id;
     buf->op_count = 0;
@@ -617,10 +664,12 @@ hal_frame_buffer_t *hal_begin_frame(hal_ctx_t *ctx, hal_handle_t output_id) {
 void hal_commit_frame(hal_ctx_t *ctx, hal_frame_buffer_t *buf) {
     if (!ctx || !buf) return;
     uint32_t idx = (buf == &ctx->swap.buffers[1]) ? 1u : 0u;
+    pthread_mutex_lock(&ctx->swap_lock);
     atomic_store_explicit(&ctx->swap.active_idx, idx, memory_order_release);
     atomic_fetch_add_explicit(&ctx->swap.commit_count, 1, memory_order_release);
-    ctrl_msg_t msg = { .kind = CTRL_FRAME_COMMIT };
-    hal_priv_push_ctrl(ctx, msg);
+    pthread_mutex_unlock(&ctx->swap_lock);
+    atomic_store_explicit(&ctx->frame_commit_pending, true, memory_order_release);
+    hal_priv_signal_ctrl(ctx);
 }
 
 void hal_surface_configure(hal_ctx_t *ctx, hal_handle_t surface_id,

@@ -80,6 +80,8 @@ static void on_surface_map(struct wl_listener *listener, void *data) {
     ev.u.surface_map.kind = HAL_SURFACE_TOPLEVEL;
     ev.u.surface_map.init_w = geo.width > 0 ? (uint32_t)geo.width : (uint32_t)slot->toplevel->base->surface->current.width;
     ev.u.surface_map.init_h = geo.height > 0 ? (uint32_t)geo.height : (uint32_t)slot->toplevel->base->surface->current.height;
+    slot->last_buf_w = (uint32_t)slot->toplevel->base->surface->current.width;
+    slot->last_buf_h = (uint32_t)slot->toplevel->base->surface->current.height;
     ev.u.surface_map.app_id_off = app_off;
     ev.u.surface_map.app_id_len = app_len;
     ev.u.surface_map.title_off = title_off;
@@ -114,14 +116,21 @@ static void on_surface_commit(struct wl_listener *listener, void *data) {
     }
     if (slot->mapped) {
         if (client_decorated(slot) != slot->client_decorated) emit_surface_meta(slot);
-        hal_event_t ev;
-        memset(&ev, 0, sizeof(ev));
-        ev.kind = HAL_EV_SURFACE_COMMIT;
-        ev.time_ns = monotonic_ns();
-        ev.target = slot->handle;
-        ev.u.surface_commit.buf_w = (uint32_t)slot->toplevel->base->surface->current.width;
-        ev.u.surface_commit.buf_h = (uint32_t)slot->toplevel->base->surface->current.height;
-        hal_priv_ring_push_event(slot->ctx, &ev);
+        uint32_t bw = (uint32_t)slot->toplevel->base->surface->current.width;
+        uint32_t bh = (uint32_t)slot->toplevel->base->surface->current.height;
+        /* Only notify Lisp on actual geometry changes; avoid 60-240 Hz wakeups on animation commits. */
+        if (bw != slot->last_buf_w || bh != slot->last_buf_h) {
+            slot->last_buf_w = bw;
+            slot->last_buf_h = bh;
+            hal_event_t ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.kind = HAL_EV_SURFACE_COMMIT;
+            ev.time_ns = monotonic_ns();
+            ev.target = slot->handle;
+            ev.u.surface_commit.buf_w = bw;
+            ev.u.surface_commit.buf_h = bh;
+            hal_priv_ring_push_event(slot->ctx, &ev);
+        }
     }
 }
 
@@ -216,6 +225,18 @@ static void on_surface_req_resize(struct wl_listener *listener, void *data) {
 static void on_surface_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct hal_surface_slot *slot = wl_container_of(listener, slot, destroy);
+    if (slot->mapped) {
+        slot->mapped = false;
+        if (slot->scene_tree) {
+            wlr_scene_node_set_enabled(&slot->scene_tree->node, false);
+        }
+        hal_event_t ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.kind = HAL_EV_SURFACE_UNMAP;
+        ev.time_ns = monotonic_ns();
+        ev.target = slot->handle;
+        hal_priv_ring_push_event(slot->ctx, &ev);
+    }
     wl_list_remove(&slot->map.link);
     wl_list_remove(&slot->unmap.link);
     wl_list_remove(&slot->commit.link);
@@ -251,6 +272,8 @@ static void on_new_xdg_toplevel(struct wl_listener *listener, void *data) {
     slot->in_use = true;
     slot->mapped = false;
     slot->is_xwayland = false;
+    slot->last_buf_w = 0;
+    slot->last_buf_h = 0;
     slot->xw_associated = false;
     slot->xw_has_pos = false;
     slot->xw_has_size = false;
@@ -378,7 +401,11 @@ static void on_new_xdg_popup(struct wl_listener *listener, void *data) {
     struct wlr_xdg_surface *parent = wlr_xdg_surface_try_from_wlr_surface(popup->parent);
     struct wlr_scene_tree *parent_tree =
         (parent && parent->data) ? (struct wlr_scene_tree *)parent->data : ctx->layer_windows;
-    popup->base->data = wlr_scene_xdg_surface_create(parent_tree, popup->base);
+    struct wlr_scene_tree *popup_tree = wlr_scene_xdg_surface_create(parent_tree, popup->base);
+    if (popup_tree) {
+        popup_tree->node.data = popup; /* non-NULL marks persistent XDG popup subtree */
+    }
+    popup->base->data = popup_tree;
 
     struct hal_xdg_popup *p = calloc(1, sizeof(*p));
     if (!p) return;
@@ -487,9 +514,8 @@ static void on_xw_surface_map(struct wl_listener *listener, void *data) {
     if (xs->maximized_horz && xs->maximized_vert) emit_surface_request(slot, HAL_REQ_MAXIMIZE, 1u, 0u);
 }
 
-static void on_xw_surface_unmap(struct wl_listener *listener, void *data) {
-    (void)data;
-    struct hal_surface_slot *slot = wl_container_of(listener, slot, unmap);
+static void xw_unmap_slot(struct hal_surface_slot *slot) {
+    bool was_mapped = slot->mapped;
     if (slot->ctx->offered_xw_focus == slot->handle) slot->ctx->offered_xw_focus = HAL_HANDLE_NULL;
     slot->mapped = false;
     slot->xw_has_pos = false;
@@ -498,13 +524,19 @@ static void on_xw_surface_unmap(struct wl_listener *listener, void *data) {
         wlr_scene_node_destroy(&slot->scene_tree->node);
         slot->scene_tree = NULL;
     }
-    if (slot->xw_popup) return;
+    if (!was_mapped || slot->xw_popup) return;
     hal_event_t ev;
     memset(&ev, 0, sizeof(ev));
     ev.kind = HAL_EV_SURFACE_UNMAP;
     ev.time_ns = monotonic_ns();
     ev.target = slot->handle;
     hal_priv_ring_push_event(slot->ctx, &ev);
+}
+
+static void on_xw_surface_unmap(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct hal_surface_slot *slot = wl_container_of(listener, slot, unmap);
+    xw_unmap_slot(slot);
 }
 
 static void on_xw_associate(struct wl_listener *listener, void *data) {
@@ -521,6 +553,9 @@ static void on_xw_associate(struct wl_listener *listener, void *data) {
 static void on_xw_dissociate(struct wl_listener *listener, void *data) {
     (void)data;
     struct hal_surface_slot *slot = wl_container_of(listener, slot, xw_dissociate);
+    if (slot->mapped) {
+        xw_unmap_slot(slot);
+    }
     if (slot->xw_associated) {
         wl_list_remove(&slot->map.link);
         wl_list_remove(&slot->unmap.link);
@@ -645,6 +680,9 @@ static void on_xw_set_decorations(struct wl_listener *listener, void *data) {
 static void on_xw_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct hal_surface_slot *slot = wl_container_of(listener, slot, destroy);
+    if (slot->mapped) {
+        xw_unmap_slot(slot);
+    }
     if (slot->xw_associated) {
         wl_list_remove(&slot->map.link);
         wl_list_remove(&slot->unmap.link);
