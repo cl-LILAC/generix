@@ -26,6 +26,7 @@
             editor-trigger-eval-spark editor-trigger-save-flash editor-spark-active-p editor-spark-alpha
             editor-spark-line-p editor-spark-rgba editor-spark-tint editor-spark-tick editor-eval-feedback
             buffer-toggle-markdown-checkbox buffer-word-count
+            buffer-language buffer-syntax-engine
             *editor-spark-now-fn* *editor-spark-rgba* *editor-save-flash-rgba* *editor-spark-peak*)))
 
 ;;; ---------------------------------------------------------------------------
@@ -53,6 +54,7 @@
    ;; A view may show one extra display row (a result chip) below this line.
    (extra-row-line     :initform nil                                :accessor buffer-extra-row-line)
    (syntax             :initarg :syntax :initform :lisp             :accessor buffer-syntax)
+   (syntax-engine      :initform nil                                :accessor %buffer-syntax-engine)
    (visual-anchor-line :initform 0                                  :accessor %buffer-visual-anchor-line)
    (visual-anchor-col  :initform 0                                  :accessor %buffer-visual-anchor-col)
    (package-name       :initarg :package-name :initform "CL-USER"   :accessor buffer-package-name)
@@ -196,8 +198,21 @@ its sound, and a pulse of the Front Panel's lambda light."
            (asd (ignore-errors (asdf:system-source-directory :generix))))
       (and asd (search (namestring asd) pstr)))))
 
+(defun %detect-buffer-syntax (name pathname lines)
+  "Determine buffer language keyword from PATHNAME, NAME, and first line."
+  (let ((first-line (when (and lines (plusp (length lines))) (aref lines 0))))
+    (cond
+      ((and pathname (member (pathname-type pathname) '("md" "markdown" "txt") :test #'equalp))
+       :markdown)
+      (pathname
+       (let ((lang (generix.syntax:detect-language pathname first-line)))
+         (if (eq lang :plain) :plain lang)))
+      (t
+       (let ((lang (generix.syntax:detect-language name first-line)))
+         (if (eq lang :plain) :lisp lang))))))
+
 (defun make-editor-buffer (&key (name "*scratch*") pathname (text "") sandbox-mode syntax)
-  "SYNTAX is :LISP or :MARKDOWN. It defaults from the type of PATHNAME."
+  "Create an editor buffer. SYNTAX defaults from PATHNAME/NAME via generix.syntax (:LISP for *scratch*)."
   (let* ((lines (%string->lines-vector text))
          (pkg (%detect-buffer-package lines))
          (smode (or sandbox-mode
@@ -210,11 +225,7 @@ its sound, and a pulse of the Front Panel's lambda light."
                    :pathname pathname
                    :lines lines
                    :package-name pkg
-                   :syntax (or syntax
-                               (if (and pathname (member (pathname-type pathname) '("md" "markdown" "txt")
-                                                         :test #'equalp))
-                                   :markdown
-                                   :lisp))
+                   :syntax (or syntax (%detect-buffer-syntax name pathname lines))
                    :sandbox-mode smode)))
 
 (defun buffer-toggle-markdown-checkbox (buf &optional (line (buffer-cursor-line buf)))
@@ -1371,15 +1382,42 @@ switching). Return true when handled.")
           (buffer-scroll-row buf) 0)
     idx))
 
+(defun buffer-language (buf)
+  "Return the normalized generix.syntax language keyword for BUF."
+  (let ((syn (buffer-syntax buf)))
+    (if (member syn generix.syntax:*languages* :test #'eq) syn :lisp)))
+
+(defun buffer-syntax-engine (buf)
+  "Return the cached generix.syntax engine for BUF, creating or refreshing it on language change."
+  (let* ((lang (buffer-language buf))
+         (eng (and (slot-boundp buf 'syntax-engine) (%buffer-syntax-engine buf))))
+    (if (and eng (eq (generix.syntax:syntax-engine-language eng) lang))
+        eng
+        (setf (%buffer-syntax-engine buf)
+              (generix.syntax:make-syntax-engine lang)))))
+
+(defun %syntax-kind-color (kind theme)
+  (case kind
+    ((:keyword :directive)      (theme-syn-def theme))
+    ((:function :heading :link :bold) (theme-syn-kw theme))
+    ((:type :constant :number :checkbox-open) (theme-syn-num theme))
+    ((:string :checkbox-done)   (theme-syn-str theme))
+    (:comment                   (theme-syn-com theme))
+    ((:operator :punctuation)   (theme-muted-fg theme))
+    (otherwise                  (theme-well-fg theme))))
+
 (defun buffer-syntax-spans (buf line &optional (theme (active-theme)))
   "Return start, end and theme color triples for a zero-based buffer line."
-  (if (eq (buffer-syntax buf) :markdown)
-      (%scan-markdown-line (aref (buffer-lines buf) line) theme)
-      (%scan-lisp-line (aref (buffer-lines buf) line) theme)))
+  (let* ((lines (buffer-lines buf))
+         (eng (buffer-syntax-engine buf))
+         (spans (generix.syntax:syntax-highlight-line eng lines line :fill t)))
+    (loop for (start end kind) in spans
+          collect (list start end (%syntax-kind-color kind theme)))))
 
 (defun buffer-matching-paren (buf)
   "Find the line and column of the delimiter matching the one at point."
-  (%find-matching-paren (buffer-lines buf) (buffer-cursor-line buf) (buffer-cursor-col buf)))
+  (generix.lisp-structural:find-matching-paren
+   (buffer-lines buf) (buffer-cursor-line buf) (buffer-cursor-col buf)))
 
 (defun next-form-start (source pos)
   "Skip inter-form whitespace and comments, including nested block comments."

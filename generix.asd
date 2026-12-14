@@ -10,6 +10,10 @@
     ((:file "package")
      (:file "json")
      (:file "async-jobs")
+     (:file "lisp-intel")
+     (:file "lisp-structural")
+     (:file "syntax-engine")
+     (:file "lsp-client")
      (:file "brightness")
      (:file "protocol")
      (:file "sound")
@@ -61,7 +65,8 @@
      (:file "workbench-terminal")
      (:file "workbench-logs")
      (:file "workbench-pins")
-     (:file "workbench-jump")))
+     (:file "workbench-jump")
+     (:file "workbench-ide")))
    (:module "side2-ui"
     :pathname "apps/side2"
     :serial t
