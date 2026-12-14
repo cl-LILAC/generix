@@ -366,6 +366,25 @@ Returns the live mission-control-app if available."
           (status app "Side2 Mission Control is not active")
           nil))))
 
+(defun %rename-side2-terminal-cmd (app)
+  "Open the inline rename bar for the active Side2 terminal (switching to Side2 if needed)."
+  (let ((mc (or (%find-side2-mc-app app) (%open-side2-workspace app))))
+    (if mc
+        (let ((sym (%s2-sym :generix.side2-ui "SIDE2-BEGIN-RENAME-TERMINAL")))
+          (if (and sym (fboundp sym))
+              (progn
+                (unless (or (eq :side2 (workbench-mode app))
+                            (eq :side2 (workbench-split-mode app)))
+                  (%open-side2-workspace app))
+                (funcall sym mc)
+                t)
+              (progn
+                (status app "Side2 terminal rename is unavailable in this build")
+                nil)))
+        (progn
+          (status app "Side2 Mission Control is not active")
+          nil))))
+
 (defun %collect-side2-candidates (app add-fn)
   "Discover live Side2 terminals, agents, spaces, and tabs without load-order dependencies."
   (let ((daemons (ignore-errors (%s2-call :generix.side2 "SIDE2-DAEMONS"))))
@@ -383,11 +402,17 @@ Returns the live mission-control-app if available."
                    (st-lbl (or (%s2-call :generix.side2 "AGENT-STATE-LABEL" astate)
                                (string-downcase (princ-to-string astate))))
                    (adetail (%s2-call :generix.side2 "SIDE2-AGENT-DETAIL" ag))
-                   (aterm (%s2-call :generix.side2 "SIDE2-AGENT-TERMINAL" ag)))
-              (funcall add-fn "S2-AGENT" aname
-                       (if (and (stringp adetail) (plusp (length adetail)))
-                           (format nil "~A · ~A · @~A" st-lbl (%short-text adetail 36) host)
-                           (format nil "~A · @~A" st-lbl host))
+                   (aterm (%s2-call :generix.side2 "SIDE2-AGENT-TERMINAL" ag))
+                   (custom (and aterm (%s2-call :generix.side2-ui "SIDE2-TERMINAL-CUSTOM-NAME" aterm)))
+                   (has-custom (and (stringp custom) (plusp (length custom))))
+                   (label (if has-custom custom aname))
+                   (base-detail (if (and (stringp adetail) (plusp (length adetail)))
+                                    (format nil "~A · ~A · @~A" st-lbl (%short-text adetail 36) host)
+                                    (format nil "~A · @~A" st-lbl host)))
+                   (detail (if has-custom
+                               (format nil "~A · ~A" aname base-detail)
+                               base-detail)))
+              (funcall add-fn "S2-AGENT" label detail
                        (lambda () (%activate-side2-terminal app aterm :agent ag)))))
           ;; Live Side2 Terminals
           (dolist (term (%s2-call :generix.side2 "SIDE2-DAEMON-TERMINALS" daemon))
@@ -400,20 +425,37 @@ Returns the live mission-control-app if available."
                    (pname (and pane (%s2-call :generix.side2 "SIDE2-PANE-NAME" pane)))
                    (pcwd (and pane (%s2-call :generix.side2 "SIDE2-PANE-CWD" pane)))
                    (alive (%s2-call :generix.side2 "SIDE2-TERMINAL-ALIVE-P" tm))
+                   (custom (%s2-call :generix.side2-ui "SIDE2-TERMINAL-CUSTOM-NAME" tm))
+                   (display (%s2-call :generix.side2-ui "SIDE2-TERMINAL-DISPLAY-NAME" tm))
+                   (has-custom (and (stringp custom) (plusp (length custom))))
+                   (default-label (cond
+                                    ((and (stringp aname) (plusp (length aname)))
+                                     (format nil "~A (term #~A)" aname tid))
+                                    ((and (stringp pname) (plusp (length pname)))
+                                     (format nil "~A (term #~A)" pname tid))
+                                    (t (format nil "Terminal #~A" tid))))
+                   (orig-ref (cond
+                               ((and (stringp aname) (plusp (length aname))) aname)
+                               ((and (stringp pname) (plusp (length pname)))
+                                (format nil "~A #~A" pname tid))
+                               (t (format nil "term #~A" tid))))
                    (label (cond
-                            ((and (stringp aname) (plusp (length aname)))
-                             (format nil "~A (term #~A)" aname tid))
-                            ((and (stringp pname) (plusp (length pname)))
-                             (format nil "~A (term #~A)" pname tid))
-                            (t (format nil "Terminal #~A" tid))))
+                            (has-custom custom)
+                            ((and (stringp display) (plusp (length display))) display)
+                            (t default-label)))
                    (state-str (if astate
                                   (or (%s2-call :generix.side2 "AGENT-STATE-LABEL" astate)
                                       (string-downcase (princ-to-string astate)))
-                                  (if alive "alive" "exited"))))
-              (funcall add-fn "S2-TERM" label
-                       (if (and (stringp pcwd) (plusp (length pcwd)))
-                           (format nil "~A · ~A · @~A" state-str (%short-text pcwd 32) host)
-                           (format nil "~A · @~A" state-str host))
+                                  (if alive "alive" "exited")))
+                   (base-detail (if (and (stringp pcwd) (plusp (length pcwd)))
+                                    (format nil "~A · ~A · @~A" state-str (%short-text pcwd 32) host)
+                                    (format nil "~A · @~A" state-str host)))
+                   (detail (if (or has-custom
+                                   (and (stringp display) (plusp (length display))
+                                        (not (search orig-ref display :test #'char-equal))))
+                               (format nil "~A · ~A" orig-ref base-detail)
+                               base-detail)))
+              (funcall add-fn "S2-TERM" label detail
                        (lambda () (%activate-side2-terminal app tm :agent ag)))))
           ;; Live Side2 Spaces & Tabs
           (dolist (space (%s2-call :generix.side2 "SIDE2-DAEMON-SPACES" daemon))
@@ -439,8 +481,12 @@ Returns the live mission-control-app if available."
 ;;; ---------------------------------------------------------------------------
 
 (defun %active-editor-view (app)
-  (let ((nview (widget app :note-view)))
-    (if (and (eq :notes (workbench-mode app)) nview (ui-visible-p nview) (slot-boundp nview 'buffer))
+  (let* ((active-mode (if (and (workbench-split-open-p app)
+                               (eq (workbench-focused-split app) :secondary))
+                          (workbench-split-mode app)
+                          (workbench-mode app)))
+         (nview (widget app :note-view)))
+    (if (and (eq :notes active-mode) nview (ui-visible-p nview) (slot-boundp nview 'buffer))
         nview
         (let ((code (workbench-code app)))
           (when (and code (slot-boundp code 'buffer))
@@ -673,6 +719,31 @@ Returns the live mission-control-app if available."
                  (dock-super-workbench nil)
                  (pop-out-super-workbench nil))))
 
+      ;; Workspace Split commands
+      (let ((primary (workbench-mode app)))
+        (dolist (spec (published-modes app))
+          (let ((id (extension-id spec))
+                (lbl (extension-label spec)))
+            (unless (eq id primary)
+              (cmd (format nil "Split Right: ~A" lbl)
+                   "Side-by-side workspace split"
+                   (lambda () (workbench-split-open app id :direction :right)))
+              (cmd (format nil "Split Below: ~A" lbl)
+                   "Stacked top/bottom workspace split"
+                   (lambda () (workbench-split-open app id :direction :below)))))))
+      (cmd "Focus Other Split" "Ctrl+Alt+O"
+           (lambda ()
+             (unless (workbench-split-focus-other app)
+               (status app "No active workspace split"))))
+      (cmd "Swap Split Panes" "Ctrl+Alt+X"
+           (lambda ()
+             (unless (workbench-split-swap app)
+               (status app "No active workspace split"))))
+      (cmd "Close Split" "Ctrl+Alt+W"
+           (lambda ()
+             (unless (workbench-split-close app)
+               (status app "No active workspace split"))))
+
       ;; Modes & Notes & Side2
       (cmd "Open Settings" "Ctrl+8 / Ctrl+,"
            (lambda () (select-mode app :settings)))
@@ -684,6 +755,8 @@ Returns the live mission-control-app if available."
            (lambda () (select-mode app :notes) (sync-notes-now app)))
       (cmd "Toggle Side2 Terminal Focus" "Side2 · Ctrl+Shift+F"
            (lambda () (%toggle-side2-terminal-focus-cmd app)))
+      (cmd "Rename Side2 Terminal…" "Side2"
+           (lambda () (%rename-side2-terminal-cmd app)))
       (cmd "Open Side2 Mission Control" "Side2"
            (lambda () (%open-side2-workspace app)))
 
@@ -844,7 +917,20 @@ Notes, Side2 objects, local Shell/Terminal tabs, Workspace Files, Actions)."
       (add "ACT" "Toggle Zen Focus Mode" "F11" (lambda () (toggle-zen-mode app)))
       (add "ACT" "Pin / Unpin Current Item" "Rail Dock" (lambda () (pin-current-context app)))
       (add "ACT" "Send Selection to glish" "Ctrl+Shift+G" (lambda () (send-to-lisp-shell app)))
-      (add "ACT" "Open Workbench Settings" "Ctrl+7 / Ctrl+," (lambda () (select-mode app :settings))))
+      (add "ACT" "Open Workbench Settings" "Ctrl+7 / Ctrl+," (lambda () (select-mode app :settings)))
+      (let ((primary (workbench-mode app)))
+        (dolist (spec (published-modes app))
+          (let ((id (extension-id spec))
+                (lbl (extension-label spec)))
+            (unless (eq id primary)
+              (add "ACT" (format nil "Split Right: ~A" lbl) "Workspace split"
+                   (lambda () (workbench-split-open app id :direction :right)))
+              (add "ACT" (format nil "Split Below: ~A" lbl) "Workspace split"
+                   (lambda () (workbench-split-open app id :direction :below)))))))
+      (when (workbench-split-open-p app)
+        (add "ACT" "Focus Other Split" "Ctrl+Alt+O" (lambda () (workbench-split-focus-other app)))
+        (add "ACT" "Swap Split Panes" "Ctrl+Alt+X" (lambda () (workbench-split-swap app)))
+        (add "ACT" "Close Split" "Ctrl+Alt+W" (lambda () (workbench-split-close app)))))
     (nreverse out)))
 
 ;;; ---------------------------------------------------------------------------
@@ -1166,8 +1252,9 @@ Notes, Side2 objects, local Shell/Terminal tabs, Workspace Files, Actions)."
   *s2-gen-sym*)
 
 (defun %viewing-side2-prompts-tab-p (app)
-  "0 B allocation check: true iff APP is in :side2 mode on the Prompts tab (index 2)."
-  (when (eq :side2 (workbench-mode app))
+  "0 B allocation check: true iff APP is showing :side2 mode on the Prompts tab (index 2)."
+  (when (or (eq :side2 (workbench-mode app))
+            (eq :side2 (workbench-split-mode app)))
     (let ((mc-sym *s2-mounted-controls-sym*)
           (emb-sym *s2-embedded-control-sym*)
           (w-sym *s2-ui-widget-sym*))
