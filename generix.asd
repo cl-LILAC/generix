@@ -170,7 +170,8 @@
   ((:module "apps/agent-bus"
     :serial t
     :components ((:file "bus")
-                 (:file "merge-master")))))
+                 (:file "merge-master")
+                 (:file "bus-ui")))))
 
 (asdf:defsystem "generix/hardware-rack"
   :description "Hardware Rack for audio, displays, power, networking and Bluetooth"
