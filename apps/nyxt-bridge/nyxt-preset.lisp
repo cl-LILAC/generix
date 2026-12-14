@@ -393,9 +393,10 @@
             (ps:chain document active-element (blur)))))
       (ignore-errors (nyxt/mode/vi:unfocus-current-element buf))
       (ignore-errors (nyxt/mode/search-buffer:remove-search-marks buf))
-      (when (ignore-errors (nyxt/mode/passthrough:passthrough-mode-p buf))
-        (ignore-errors (nyxt:disable-modes* '(nyxt/mode/passthrough:passthrough-mode) buf)))
-      (ignore-errors (nyxt:enable-modes* '(nyxt/mode/vi:vi-normal-mode) buf))
+      (ignore-errors (nyxt:disable-modes* '(nyxt/mode/passthrough:passthrough-mode
+                                            nyxt/mode/emacs:emacs-mode)
+                                          buf))
+      (ignore-errors (nyxt:enable-modes* '(nyxt/mode/vi:vi-normal-mode generix-evil-mode) buf))
       (generix-print-status))))
 
 (nyxt:define-command-global generix-scroll-half-page-down ()
@@ -663,7 +664,10 @@
       (list
        \"escape\" 'generix-evil-escape
        \"C-g\" 'generix-evil-escape
-       \"C-z\" 'generix-toggle-passthrough)))))
+       \"C-z\" 'generix-toggle-passthrough)
+      nyxt/keyscheme:default
+      (list
+       \"escape\" 'generix-evil-escape)))))
 
 (nyxt:define-mode generix-prompt-mode ()
   \"Prompt buffer ergonomics: always Insert mode, arrow/C-n/C-p move, Esc/C-g cancel cleanly.\"
@@ -765,7 +769,9 @@
        (values \"PASS\" \"gx-pass\"))
       ((and buf (ignore-errors (nyxt/mode/vi:vi-insert-mode-p buf)))
        (values \"INSERT\" \"gx-insert\"))
-      (t (values \"NORMAL\" \"gx-normal\")))))
+      ((and buf (ignore-errors (nyxt/mode/vi:vi-normal-mode-p buf)))
+       (values \"NORMAL\" \"gx-normal\"))
+      (t (values \"OTHER\" \"gx-pass\")))))
 
 (defun generix-extra-modes-summary (buf)
   (when buf
@@ -824,16 +830,33 @@
       (generix-print-status)))
   keymaps)
 
+(defun generix-ensure-evil-buffer (buf)
+  \"Ensure every web-buffer stays in Vi Normal + Generix Evil mode even if another config added emacs-mode.\"
+  (when (and buf (typep buf 'nyxt:web-buffer))
+    (ignore-errors (nyxt:disable-modes* '(nyxt/mode/emacs:emacs-mode) buf))
+    (unless (or (ignore-errors (nyxt/mode/vi:vi-normal-mode-p buf))
+                (ignore-errors (nyxt/mode/vi:vi-insert-mode-p buf))
+                (ignore-errors (nyxt/mode/passthrough:passthrough-mode-p buf)))
+      (ignore-errors (nyxt:enable-modes* '(nyxt/mode/vi:vi-normal-mode generix-evil-mode) buf)))
+    (ignore-errors (nyxt:enable-modes* '(generix-evil-mode) buf)))
+  buf)
+
 (defun generix-attach-buffer-hooks (buf)
   (when buf
+    (generix-ensure-evil-buffer buf)
     (ignore-errors (nhooks:add-hook (nyxt:buffer-loaded-hook buf) 'generix-schedule-snapshot-push))
     (ignore-errors (nhooks:add-hook (nyxt:buffer-delete-hook buf) 'generix-schedule-snapshot-push))
     (ignore-errors (nhooks:add-hook (nyxt:current-keymaps-hook buf) 'generix-keymaps-observer)))
   buf)
 
+(defun generix-on-window-set-buffer (&optional win buf)
+  (declare (ignore win))
+  (when buf (generix-ensure-evil-buffer buf))
+  (generix-schedule-snapshot-push))
+
 (defun generix-attach-window-hooks (win)
   (when win
-    (ignore-errors (nhooks:add-hook (nyxt:window-set-buffer-hook win) 'generix-schedule-snapshot-push)))
+    (ignore-errors (nhooks:add-hook (nyxt:window-set-buffer-hook win) 'generix-on-window-set-buffer)))
   win)
 
 (defun generix-on-prompt-ready (prompt-buffer)
