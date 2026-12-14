@@ -286,8 +286,9 @@
                                  sys))
            (file-compiles
              (count-if (lambda (act)
-                         (and (typep (asdf:action-operation act) 'asdf:compile-op)
-                              (typep (asdf:action-component act) 'asdf:cl-source-file)))
+                         (and (consp act)
+                              (typep (car act) 'asdf:compile-op)
+                              (typep (cdr act) 'asdf:cl-source-file)))
                        (asdf:plan-actions plan))))
       (check (format nil "asdf:make-plan compile-op succeeds for ~A (pending file compiles: ~D)"
                      sys-name file-compiles)
