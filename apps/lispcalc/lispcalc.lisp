@@ -58,7 +58,7 @@
       (let* ((app (win:native-window-app win))
              (model (generix.workbench::shell-model app))
              (field (generix.shell::shell-field model)))
-        (generix.ui::text-replace field (calc-entry-exact entry))
+        (ui-text-insert field (calc-entry-exact entry))
         (setf (generix.shell:shell-app-input-buffer model) (ui-value field))
         (ui-focus (ui-app-root app) field)
         win))))
@@ -72,30 +72,16 @@
 
 (defun field (id &optional (initial "") (weight 1))
   (let ((input (make-instance 'ui-text-input :id id :min-h 26 :weight weight :value initial)))
-    (generix.ui::text-move input (length initial) nil)
+    (ui-text-set-caret input (length initial))
     input))
 
-(defclass key-cap (ui-button) ())
-(defmethod ui-measure ((key key-cap) w h)
-  (declare (ignore w h))
-  (values 0 26))
-
-(defmethod ui-render ((key key-cap) canvas theme root)
-  (let* ((down (generix.ui::pressed-p key))
-         (active (or (ui-value key) (eq key (ui-hovered-node root))))
-         (ramp (if active (theme-active-ramp theme) (theme-chrome-ramp theme)))
-         (x (ui-draw-x key root)) (y (ui-draw-y key root)) (w (ui-w key)) (h (ui-h key))
-         (label (ui-label-text key)) (width (measure-text label :font :mono-bold))
-         (offset (if down 1 0)))
-    (generix.ui::paint-bevel canvas x y w h (bevel-ramp-base ramp)
-                             (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
-                             :sunken-p (or down (ui-value key)))
-    (canvas-draw-text canvas label (+ x offset (max 2 (floor (- w width) 2)))
-                      (+ y offset (floor (- h 15) 2)) (bevel-ramp-fg ramp) :font :mono-bold)))
-
-(defun key-cap (text action &key id (weight 1) active (min-w 0))
-  (make-instance 'key-cap :id id :text text :value active :min-w min-w :weight weight
-                 :action (lambda (key) (declare (ignore key)) (funcall action))))
+(defun key-cap (text action &key id (weight 1) active (min-w 0) hint)
+  (let (btn)
+    (setf btn (make-instance 'ui-button :id id :text text :value active
+                             :min-w min-w :min-h 26 :weight weight
+                             :font :mono-bold :align :center :hint hint
+                             :active-fn (lambda () (ui-value btn))
+                             :on-click action))))
 
 ;;; LCD lines are prepared only when a value changes. Long exact results
 ;;; remain available in full via the tape's horizontal scrollbar.
@@ -138,7 +124,7 @@
 
 (defmethod ui-render ((n tape-row) c theme root)
   (let ((x (ui-draw-x n root)) (y (ui-draw-y n root)))
-    (when (or (eq n (ui-hovered-node root)) (generix.ui::pressed-p n))
+    (when (or (eq n (ui-hovered-node root)) (ui-pressed-p n))
       (canvas-fill-rect c x y (ui-w n) (ui-h n) (theme-cur-line-bg theme)))
     (canvas-draw-text c (tape-stamp n) (+ x 7) (+ y 4) (theme-syn-kw theme) :font :mono-small)
     (canvas-draw-text c (ui-label-text n) (+ x 14) (+ y 21) (theme-well-fg theme) :font :mono-bold)
@@ -154,11 +140,6 @@
   (cond ((and (eq phase :press) (= button 274)) (splice-calc-entry (ui-object n)) t)
         ((and (eq phase :press) (= button 273)) (inspect-calc-entry (ui-object n)) t)
         (t (call-next-method))))
-
-(defclass tape-view (ui-scroll-view) ())
-(defmethod ui-measure ((n tape-view) w h)
-  (declare (ignore w h))
-  (values 0 90))
 
 (defclass lispcalc-app (ui-window-app)
   ((stack :initform nil :accessor calc-stack)
@@ -199,7 +180,7 @@
 (defun set-input (app text)
   (let ((field (calc-input app)))
     (setf (ui-value field) text)
-    (generix.ui::text-move field (length text) nil)
+    (ui-text-set-caret field (length text))
     (focus-input app)))
 
 (defun append-entry (app expression value)
@@ -356,7 +337,7 @@
 ;;; Keyboard and pointer input share the same text editing operations.
 (defun insert-token (app token)
   (focus-input app)
-  (generix.ui::text-replace (calc-input app) token))
+  (ui-text-insert (calc-input app) token))
 
 (defun binary-key (app op)
   (if (calc-rpn-p app)
@@ -438,7 +419,7 @@
 
 (defun build-bits (app)
   (let ((width (calc-width app)))
-    (setf (ui-label-text (word-key app)) (format nil "~D bit" width))
+    (setf (ui-value (word-key app)) width)
     (ui-rebuild-children
      (bit-grid app)
      (loop for high downfrom (1- width) downto 0 by 16
@@ -451,12 +432,16 @@
   (flet ((op (op)
            (key-cap (symbol-name op) (lambda () (edit-word app op)) :id op)))
     (setf (slot-value app 'word-key)
-          (key-cap "32 bit" (lambda ()
-                              (setf (calc-width app) (if (= 32 (calc-width app)) 64 32))
-                              (build-bits app)
-                              (refresh-display app)
-                              (focus-input app))
-                   :id :width :min-w 72))
+          (make-instance 'ui-cycle-button :id :width :value 32 :min-w 72 :min-h 26 :weight 1
+                         :font :mono-bold :align :center
+                         :options '((32 . "32 bit") (64 . "64 bit"))
+                         :hint "Cycle register word width (32 / 64 bit)"
+                         :on-change (lambda (btn width)
+                                      (declare (ignore btn))
+                                      (setf (calc-width app) width)
+                                      (build-bits app)
+                                      (refresh-display app)
+                                      (focus-input app))))
     (build-bits app)
     (make-instance 'ui-vstack :id :register :min-w 356 :padding 8 :gap 6 :weight 2
                    :visible-p nil :raised-p t
@@ -584,7 +569,8 @@
 
 (defun make-paper (app)
   (setf (slot-value app 'scroll)
-        (make-instance 'tape-view :id :tape :weight 1 :children (list (paper app))))
+        (make-instance 'ui-scroll-view :id :tape :shrink-p t :min-w 0 :min-h 90
+                       :weight 1 :children (list (paper app))))
   (make-instance 'ui-vstack :raised-p t :min-w 285 :weight 4 :gap 5 :padding 7
                  :children
                  (list (row (caption "Paper tape") (count-label app)
