@@ -30,7 +30,8 @@
     dir))
 (defun socket-path (name) (format nil "~A/~A.sock" *directory* name))
 (sb-posix:setenv "SIDE2_SOCKET" (socket-path "nothing-listens-here") 1)
-(setf mc:*side2-auto-connect* nil)
+(setf mc:*side2-auto-connect* nil
+      mc:*side2-names-persist-p* nil)
 
 ;;; No ssh may run from this process either. A remote host's tunnel is a struct,
 ;;; and the local end of it is a socket in the private directory, where a mock
@@ -2783,6 +2784,193 @@ steps ran while the worker was busy."
     (mc:set-side2-terminal-view-mode *app* :pty)
     (pump 2)))
 
+(defun chat-agy-and-catchup-tests ()
+  "Antigravity (agy) JSONL parser, truncation clearing, error surfacing, and Chat layout."
+  ;; 1. Antigravity JSONL entries
+  (let* ((jsonl
+           (format nil "~{~A~%~}"
+                   (list
+                    "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>\\nFix apps/side2/side2-ui.lisp:12 please\\n</USER_REQUEST>\"}"
+                    "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Reading apps/side2/side2-ui.lisp:12 now.\",\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"\\\"apps/side2/side2-ui.lisp\\\"\"}},{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"make test-side2\"}}]}"
+                    "{\"type\":\"GENERIC\",\"source\":\"MODEL\",\"status\":\"DONE\",\"content\":\"noisy tool result\"}"
+                    "{\"type\":\"VIEW_FILE\",\"source\":\"MODEL\",\"status\":\"ERROR\",\"error\":\"permission denied on apps/side2/side2-ui.lisp\"}"
+                    "{\"type\":\"SYSTEM_MESSAGE\",\"content\":\"<SYSTEM_MESSAGE>Session resumed</SYSTEM_MESSAGE>\"}"
+                    "{\"type\":\"ERROR_MESSAGE\",\"error\":\"rate limit exceeded\"}"
+                    "{\"type\":\"CHECKPOINT\",\"summary\":\"compacted\"}")))
+         (msgs (mc:parse-transcript-jsonl jsonl)))
+    (check "parse-transcript-jsonl parses Antigravity USER_INPUT, PLANNER_RESPONSE (content + tool_calls), SYSTEM/ERROR/CHECKPOINT, and skips noisy GENERIC rows"
+      (and (= 8 (length msgs))
+           (equal '(:user :assistant :tool :tool :system :system :system :system)
+                  (mapcar #'mc:chat-message-role msgs))
+           (string= "Fix apps/side2/side2-ui.lisp:12 please" (mc:chat-message-text (nth 0 msgs)))
+           (plusp (length (mc:chat-message-file-refs (nth 0 msgs))))
+           (string= "Reading apps/side2/side2-ui.lisp:12 now." (mc:chat-message-text (nth 1 msgs)))
+           (string= "read_file" (mc:chat-message-tool-name (nth 2 msgs)))
+           (string= "apps/side2/side2-ui.lisp" (mc:chat-message-tool-detail (nth 2 msgs)))
+           (plusp (length (mc:chat-message-file-refs (nth 2 msgs))))
+           (string= "run_command" (mc:chat-message-tool-name (nth 3 msgs)))
+           (string= "make test-side2" (mc:chat-message-tool-detail (nth 3 msgs)))
+           (search "permission denied" (mc:chat-message-text (nth 4 msgs)))
+           (string= "Session resumed" (mc:chat-message-text (nth 5 msgs)))
+           (string= "Error: rate limit exceeded" (mc:chat-message-text (nth 6 msgs)))
+           (string= "Context compacted" (mc:chat-message-text (nth 7 msgs))))))
+  ;; Verify CHECKPOINT alone produces "Context compacted"
+  (let ((cp (mc:parse-transcript-jsonl (format nil "{\"type\":\"CHECKPOINT\"}~%"))))
+    (check "Antigravity CHECKPOINT emits :system \"Context compacted\""
+      (and (= 1 (length cp))
+           (eq :system (mc:chat-message-role (first cp)))
+           (string= "Context compacted" (mc:chat-message-text (first cp))))))
+  ;; 2. Truncation clearing & drop-first-line & error surfacing & Chat flex-scroll-view layout
+  (let ((scratch (make-instance 'mc::mission-control-app)))
+    (unwind-protect
+         (progn
+           (check "Chat scroll container is a flex-scroll-view so tall transcripts never starve the composer"
+             (typep (mc::widget scratch :chat-scroll) 'mc::flex-scroll-view))
+           (setf (mc::chat-pending-line scratch) "{\"partial")
+           (mc::ingest-chat-transcript-chunk
+            scratch
+            (list :data (format nil "{\"type\":\"USER_INPUT\",\"content\":\"First turn\"}~%")
+                  :next-offset 45 :file-size 45 :truncated t))
+           (check "ingest-chat-transcript-chunk with :truncated T clears pending line and prior messages before ingesting"
+             (and (= 1 (length (mc::chat-messages-data scratch)))
+                  (string= "First turn" (mc:chat-message-text (first (mc::chat-messages-data scratch))))
+                  (string= "" (mc::chat-pending-line scratch))))
+           ;; Ingesting a second truncated chunk replaces the first completely
+           (mc::ingest-chat-transcript-chunk
+            scratch
+            (list :data (format nil "{\"type\":\"USER_INPUT\",\"content\":\"After truncate\"}~%")
+                  :next-offset 50 :file-size 50 :truncated t))
+           (check "A subsequent :truncated chunk clears prior chat messages and widget children"
+             (and (= 1 (length (mc::chat-messages-data scratch)))
+                  (= 1 (length (ui-children (mc::widget scratch :chat-messages))))
+                  (string= "After truncate" (mc:chat-message-text (first (mc::chat-messages-data scratch))))))
+           ;; :drop-first-line skips a partial leading line when jumping to tail
+           (mc::ingest-chat-transcript-chunk
+            scratch
+            (list :data (format nil "broken-partial-json\"}~%{\"type\":\"CHECKPOINT\"}~%")
+                  :next-offset 100 :file-size 100 :truncated nil)
+            :drop-first-line t)
+           (check ":drop-first-line drops the partial first line cleanly and parses following lines"
+             (and (= 2 (length (mc::chat-messages-data scratch)))
+                  (string= "Context compacted"
+                           (mc:chat-message-text (second (mc::chat-messages-data scratch))))))
+           ;; Error surfacing sets :chat-status cleanly
+           (mc::%chat-surface-error scratch "transcript file unreadable" "fallback")
+           (check "%chat-surface-error surfaces transcript errors in :chat-status"
+             (string= "transcript file unreadable"
+                      (ui-label-text (mc::widget scratch :chat-status)))))
+      (mc::close-reviewer scratch)
+      (mc::close-terminal scratch))))
+
+(defun status-dot-tests ()
+  "Colored status dots on side2-nav-tree, priority roll-up to Tab/Space, done-unread transitions, and 0 B idle."
+  (let* ((d (daemon))
+         (t1 (side2-find-terminal d 1))
+         (t2 (side2-find-terminal d 2))
+         (t3 (side2-find-terminal d 3))
+         (tab1 (side2-find-tab d 1))
+         (sp-gen (find "generix" (side2-daemon-spaces d) :key #'side2-space-name :test #'string=))
+         (sp-side2 (find "side2" (side2-daemon-spaces d) :key #'side2-space-name :test #'string=)))
+    (unwind-protect
+         (progn
+           ;; Start from clean state (earlier tests leave t2 :working / unread).
+           (mock-set-agent *mock* 1 +working+ "claude" "Editing lisp/session.lisp" "hook")
+           (mock-set-agent *mock* 2 +idle+ "codex" "" "screen")
+           (mock-terminal-status *mock* 2 0 0 1 -1)
+           (mock-terminal-status *mock* 3 0 0 1 -1)
+           (wait-until "clean initial dot states"
+                       (lambda ()
+                         (and (eq :working (side2-agent-state (agent 1)))
+                              (eq :idle (side2-agent-state (agent 2)))
+                              (not (side2-terminal-unread-p t2))
+                              (not (side2-terminal-unread-p t3)))))
+           (clrhash mc::*terminal-done-unread*)
+           (clrhash mc::*terminal-unread-cleared*)
+           (pump 2)
+           (check "Left tree is a side2-nav-tree subclass of ui-tree"
+             (and (typep (find-id :tree) 'mc:side2-nav-tree)
+                  (typep (find-id :tree) 'ui-tree)))
+           (check "Initial status dots: t1 :working, t2 :idle, roll-up to tab1 and generix space, NIL on daemon/endpoint"
+             (and (eq :working (mc:side2-node-status-dot t1))
+                  (eq :idle (mc:side2-node-status-dot t2))
+                  (eq :working (mc:side2-node-status-dot tab1))
+                  (eq :working (mc:side2-node-status-dot sp-gen))
+                  (null (mc:side2-node-status-dot d))
+                  (null (mc:side2-node-status-dot *endpoint*))))
+           ;; Transition non-visible t2: :idle -> :working -> :idle => :done-unread!
+           (mock-set-agent *mock* 2 +working+ "codex" "Running tests" "hook")
+           (wait-until "t2 working" (lambda () (eq :working (side2-agent-state (agent 2)))))
+           (pump 2)
+           (mock-set-agent *mock* 2 +idle+ "codex" "Tests finished" "hook")
+           (wait-until "t2 idle" (lambda () (eq :idle (side2-agent-state (agent 2)))))
+           (pump 2)
+           (check "Non-visible terminal transitioning :working -> :idle becomes :done-unread"
+             (eq :done-unread (mc:side2-node-status-dot t2)))
+           ;; Transition currently-visible t1: :working -> :idle => stays :idle (NOT :done-unread)!
+           ;; Tab1 & Space generix now roll up t2's :done-unread.
+           (mock-set-agent *mock* 1 +idle+ "claude" "Done" "hook")
+           (wait-until "t1 idle" (lambda () (eq :idle (side2-agent-state (agent 1)))))
+           (pump 2)
+           (check "Visible terminal going :working -> :idle stays :idle while non-visible t2 rolls :done-unread up to Tab and Space"
+             (and (eq :idle (mc:side2-node-status-dot t1))
+                  (eq :done-unread (mc:side2-node-status-dot t2))
+                  (eq :done-unread (mc:side2-node-status-dot tab1))
+                  (eq :done-unread (mc:side2-node-status-dot sp-gen))))
+           ;; :blocked has highest priority over :working / :done-unread / :idle
+           (mock-set-agent *mock* 2 +blocked+ "codex" "Needs approval" "hook")
+           (wait-until "t2 blocked" (lambda () (eq :blocked (side2-agent-state (agent 2)))))
+           (pump 2)
+           (check ":blocked outranks all other states on terminal, tab, and space"
+             (and (eq :blocked (mc:side2-node-status-dot t2))
+                  (eq :blocked (mc:side2-node-status-dot tab1))
+                  (eq :blocked (mc:side2-node-status-dot sp-gen))))
+           ;; Return t2 :working -> :idle => :done-unread again, then view t2 to clear it!
+           (mock-set-agent *mock* 2 +working+ "codex" "Working again" "hook")
+           (wait-until "t2 working again" (lambda () (eq :working (side2-agent-state (agent 2)))))
+           (pump 2)
+           (mock-set-agent *mock* 2 +idle+ "codex" "Done again" "hook")
+           (wait-until "t2 idle again" (lambda () (eq :idle (side2-agent-state (agent 2)))))
+           (pump 2)
+           (check "t2 is :done-unread before viewing"
+             (eq :done-unread (mc:side2-node-status-dot t2)))
+           (setf (mc::term-choice *app*) t2)
+           (mc::refresh-terminal *app*)
+           (wait-until "t2 viewed and attached"
+                       (lambda () (and (eq t2 (shown-term)) (eq :live (term-info :state)))))
+           (pump 3)
+           (check "Viewing t2 clears its :done-unread dot back to :idle on terminal, tab, and space"
+             (and (eq :idle (mc:side2-node-status-dot t2))
+                  (eq :idle (mc:side2-node-status-dot tab1))
+                  (eq :idle (mc:side2-node-status-dot sp-gen))))
+           ;; side2d unread flag on t3 also shows :done-unread and rolls up to side2 space
+           (mock-terminal-status *mock* 3 0 1 1 -1)
+           (wait-until "t3 unread set" (lambda () (side2-terminal-unread-p t3)))
+           (pump 2)
+           (check "side2-terminal-unread-p on idle terminal yields :done-unread and rolls up to its Space"
+             (and (eq :done-unread (mc:side2-node-status-dot t3))
+                  (eq :done-unread (mc:side2-node-status-dot sp-side2))))
+           (mock-terminal-status *mock* 3 0 0 1 -1)
+           (wait-until "t3 unread cleared" (lambda () (not (side2-terminal-unread-p t3))))
+           (pump 2)
+           ;; Restore t1 as active working terminal and verify 0 B idle allocation with status dots!
+           (setf (mc::term-choice *app*) t1)
+           (mock-set-agent *mock* 1 +working+ "claude" "Editing lisp/session.lisp" "hook")
+           (mc::refresh-terminal *app*)
+           (wait-until "t1 restored and live"
+                       (lambda () (and (eq t1 (shown-term))
+                                       (eq :live (term-info :state))
+                                       (eq :working (side2-agent-state (agent 1))))))
+           (pump 3)
+           (idle-allocation-test "Side2 nav-tree with colored status dots"))
+      (mock-terminal-status *mock* 3 0 0 1 -1)
+      (mock-set-agent *mock* 1 +working+ "claude" "Editing lisp/session.lisp" "hook")
+      (mock-set-agent *mock* 2 +idle+ "codex" "" "screen")
+      (setf (mc::term-choice *app*) t1)
+      (mc::refresh-terminal *app*)
+      (wait-until "t1 back after status-dot-tests"
+                  (lambda () (and (eq t1 (shown-term)) (eq :live (term-info :state)))))
+      (pump 2))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Phase 4: workspace edits, remote hosts, hooks and Activity pairing
 ;;; ---------------------------------------------------------------------------
@@ -4178,9 +4366,267 @@ hunks, one that a second Generix image accepts and one it refuses."
           (with-open-file (in "build/side2-workbench-agents.png" :element-type '(unsigned-byte 8))
             (> (file-length in) 4096))))
       (mc:clear-side2-scope *app*)
+      ;; Capture Chat view with Antigravity JSONL messages + colored status dots in the left tree.
+      (let* ((d (daemon))
+             (t1 (side2-find-terminal d 1)))
+        (mock-set-agent *mock* 1 +working+ "claude" "Polishing Side2" "hook")
+        (mock-set-agent *mock* 2 +blocked+ "codex" "Needs approval to deploy" "hook")
+        (mock-terminal-status *mock* 3 0 1 1 -1)
+        (wait-until "capture status dots ready"
+                    (lambda () (and (eq :blocked (side2-agent-state (agent 2)))
+                                    (side2-terminal-unread-p (side2-find-terminal d 3)))))
+        (mc:side2-rename-terminal t1 "AgY Polish" :sync-tab nil)
+        (mc:set-side2-active-view *app* :chat)
+        (wait-until "capture chat watch ready"
+                    (lambda () (and (stringp (mc::chat-watch-path *app*))
+                                    (>= (length (mc::chat-messages-data *app*)) 3))))
+        (mock-push-transcript
+         *mock* "/tmp/mock-claude-1.jsonl"
+         "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>Add status dots and rename terminals in apps/side2/side2-ui.lisp:392</USER_REQUEST>\"}")
+        (mock-push-transcript
+         *mock* "/tmp/mock-claude-1.jsonl"
+         "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Implemented crisp 7x7 status dots and persisted terminal naming in apps/side2/side2-ui-ext.lisp.\",\"tool_calls\":[{\"name\":\"write_file\",\"args\":{\"Path\":\"\\\"apps/side2/side2-ui-ext.lisp\\\"\"}}]}")
+        (mock-push-transcript
+         *mock* "/tmp/mock-claude-1.jsonl"
+         "{\"type\":\"CHECKPOINT\"}")
+        (wait-until "capture agy messages ingested"
+                    (lambda () (>= (length (mc::chat-messages-data *app*)) 7)))
+        (loop repeat 10 do (pump) (sleep .02))
+        (save-capture "build/side2-chat-dots.png")
+        (check "Captured Chat view with Antigravity transcript and colored status-dot tree to build/side2-chat-dots.png"
+          (and (eq :chat (mc:side2-active-view *app*))
+               (eq :blocked (mc:side2-node-status-dot (side2-find-tab d 1)))
+               (eq :done-unread (mc:side2-node-status-dot (side2-find-tab d 3)))
+               (with-open-file (in "build/side2-chat-dots.png" :element-type '(unsigned-byte 8))
+                 (> (file-length in) 4096))))
+        (mc:side2-rename-terminal t1 "" :sync-tab nil)
+        (mock-terminal-status *mock* 3 0 0 1 -1)
+        (mock-set-agent *mock* 2 +idle+ "codex" "" "screen"))
       (mc:set-side2-active-view *app* :terminal)
       (mc:set-side2-compact-chrome *app* nil)
       (pump 4))))
+
+(defun side2-polish-live-tests ()
+  "End-to-end tests on a fresh mock for:
+  1) Large transcript catch-up (>256 KiB) & huge transcript tail-skip (>768 KiB) over ABI 5,
+  2) Auto-claim ON by default in compact/Workbench mode vs observer-only standalone,
+  3) Terminal rename persistence, ext-session-id lookup, sole-pane tab sync without touching pane_name, and inline rename bar."
+  (let* ((names-file (merge-pathnames "side2-names-test.sexp" (uiop:ensure-directory-pathname *directory*)))
+         (pmock (mock-start (socket-path "polish") *revision* 8008))
+         (*mock* pmock)
+         (*endpoint* (side2-connect :socket-path (socket-path "polish")
+                                    :name "polish" :backoff-min-ms 20 :backoff-max-ms 200)))
+    (unwind-protect
+         (progn
+           (wait-until "polish mock connected" #'connected-and-synced-p)
+           (pump 4)
+           (let* ((d (daemon))
+                  (t1 (side2-find-terminal d 1))
+                  (t2 (side2-find-terminal d 2))
+                  (t3 (side2-find-terminal d 3))
+                  (tab1 (side2-find-tab d 1))
+                  (tab3 (side2-find-tab d 3)))
+             ;; --- Deliverable 3: Auto-claim defaults & live switching ---
+             (let ((wb-view (mc:make-side2-workbench-view))
+                   (compact-app (make-instance 'mc::mission-control-app :compact-chrome-p t)))
+               (unwind-protect
+                    (check "Auto-claim defaults ON in Workbench/compact mode and OFF in standalone classic mode"
+                      (and (not (mc:side2-auto-claim-p *app*))
+                           (mc:side2-auto-claim-p wb-view)
+                           (mc:side2-auto-claim-p compact-app)))
+                 (mc::retire-control wb-view)
+                 (mc::close-reviewer compact-app)
+                 (mc::close-terminal compact-app)))
+             (setf (ui-selected-index (find-id :tabs)) mc::*terminal-tab*)
+             (setf (mc::term-choice *app*) t1)
+             (mc::refresh-terminal *app*)
+             (wait-until "polish t1 live observer"
+                         (lambda () (and (eq t1 (shown-term)) (eq :live (term-info :state)))))
+             (pump 3)
+             (check "Standalone mode attaches t1 as observer with 0 resizes"
+               (and (not (mc:side2-auto-claim-p *app*))
+                    (zerop (mock-counter *mock* +resizes+))
+                    (null (mc::term-claim *app*))))
+             ;; Enable auto-claim -> immediately claims t1!
+             (mc:set-side2-auto-claim *app* t)
+             (wait-until "auto-claim resizes t1"
+                         (lambda () (and (eq t1 (mc::term-claim *app*))
+                                         (plusp (mock-counter *mock* +resizes+)))))
+             (pump 2)
+             (let ((resizes-after-t1 (mock-counter *mock* +resizes+)))
+               ;; Switch to t2 -> releases t1 and auto-claims t2!
+               (setf (mc::term-choice *app*) t2)
+               (mc::refresh-terminal *app*)
+               (wait-until "auto-claim switches to t2"
+                           (lambda () (and (eq t2 (shown-term))
+                                           (eq t2 (mc::term-claim *app*))
+                                           (> (mock-counter *mock* +resizes+) resizes-after-t1))))
+               (pump 2)
+               (check "With auto-claim ON, browsing to another terminal automatically claims & resizes it"
+                 (and (mc:side2-auto-claim-p *app*)
+                      (eq t2 (mc::term-claim *app*))
+                      (ui-value (find-id :claim-size))))
+               ;; Unchecking CLAIM SIZE disables auto-claim and releases claim!
+               (click (find-id :claim-size))
+               (wait-until "uncheck releases claim"
+                           (lambda () (null (mc::term-claim *app*))))
+               (pump 2)
+               (let ((resizes-paused (mock-counter *mock* +resizes+)))
+                 (setf (mc::term-choice *app*) t1)
+                 (mc::refresh-terminal *app*)
+                 (wait-until "t1 attached observer while paused"
+                             (lambda () (and (eq t1 (shown-term)) (eq :live (term-info :state)))))
+                 (pump 3)
+                 (check "Unchecking CLAIM SIZE pauses auto-claim and switches back to observer-only"
+                   (and (not (mc:side2-auto-claim-p *app*))
+                        (null (mc::term-claim *app*))
+                        (= resizes-paused (mock-counter *mock* +resizes+))))
+                 ;; Re-checking CLAIM SIZE resumes auto-claim!
+                 (click (find-id :claim-size))
+                 (wait-until "recheck resumes auto-claim"
+                             (lambda () (and (mc:side2-auto-claim-p *app*)
+                                             (eq t1 (mc::term-claim *app*))
+                                             (> (mock-counter *mock* +resizes+) resizes-paused))))
+                 (pump 2)
+                 (mc:set-side2-auto-claim *app* nil)
+                 (pump 2)))
+
+             ;; --- Deliverable 1 (live ABI 5): Large transcript catch-up & huge tail-skip ---
+             ;; Push ~320 KiB into /tmp/mock-claude-1.jsonl (medium-large: chains TranscriptTail to EOF)
+             (let ((pad (make-string 16000 :initial-element #\x)))
+               (dotimes (i 20)
+                 (mock-push-transcript
+                  *mock* "/tmp/mock-claude-1.jsonl"
+                  (format nil "{\"type\":\"GENERIC\",\"source\":\"MODEL\",\"status\":\"DONE\",\"content\":\"~A\"}" pad)))
+               (mock-push-transcript
+                *mock* "/tmp/mock-claude-1.jsonl"
+                "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"REACHED_320KB_TAIL_MARKER\"}"))
+             ;; Push ~880 KiB into /tmp/mock-codex-2.jsonl (huge > 768 KiB: skips straight to last 256 KiB)
+             (let ((pad (make-string 16000 :initial-element #\y)))
+               (dotimes (i 55)
+                 (mock-push-transcript
+                  *mock* "/tmp/mock-codex-2.jsonl"
+                  (format nil "{\"type\":\"GENERIC\",\"source\":\"MODEL\",\"status\":\"DONE\",\"content\":\"~A\"}" pad)))
+               (mock-push-transcript
+                *mock* "/tmp/mock-codex-2.jsonl"
+                "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"REACHED_880KB_SKIP_MARKER\"}"))
+             (let ((tails-before (mock-counter *mock* +transcript-tails+)))
+               (setf (mc::term-choice *app*) t1)
+               (mc::refresh-terminal *app*)
+               (mc:set-side2-terminal-view-mode *app* :chat)
+               (wait-until "320 KiB transcript catch-up"
+                           (lambda ()
+                             (some (lambda (m)
+                                     (search "REACHED_320KB_TAIL_MARKER" (mc:chat-message-text m)))
+                                   (mc::chat-messages-data *app*))))
+               (pump 3)
+               (check "Large transcript (>256 KiB) chains TranscriptTail to EOF and renders final agy message"
+                 (and (> (mock-counter *mock* +transcript-tails+) tails-before)
+                      (plusp (ui-h (find-id :chat-input)))
+                      (plusp (ui-h (find-id :chat-messages)))))
+               ;; Now switch to t2 (880 KiB huge transcript -> skips straight to last 256 KiB!)
+               (let ((tails-before-huge (mock-counter *mock* +transcript-tails+)))
+                 (setf (mc::term-choice *app*) t2)
+                 (mc::refresh-terminal *app*)
+                 (wait-until "880 KiB transcript tail-skip"
+                             (lambda ()
+                               (some (lambda (m)
+                                       (search "REACHED_880KB_SKIP_MARKER" (mc:chat-message-text m)))
+                                     (mc::chat-messages-data *app*))))
+                 (pump 3)
+                 (check "Huge transcript (>768 KiB) skips straight to tail 256 KiB and renders latest agy message"
+                   (> (mock-counter *mock* +transcript-tails+) tails-before-huge)))
+               (mc:set-side2-terminal-view-mode *app* :pty)
+               (setf (mc::term-choice *app*) t1)
+               (mc::refresh-terminal *app*)
+               (wait-until "back to t1 pty"
+                           (lambda () (and (eq t1 (shown-term)) (eq :live (term-info :state)))))
+               (pump 2))
+
+             ;; --- Deliverable 4: Terminal Rename, Persistence, Sole-Pane Tab Sync & Inline Bar ---
+             (let ((mc:*side2-names-path* names-file)
+                   (mc:*side2-names-persist-p* t))
+               (clrhash mc::*side2-names-table*)
+               (setf mc::*side2-names-loaded-path* :unloaded)
+               ;; 1) Rename t1 (in 2-pane split tab1): persists, updates header/tree/Agents/Status, does NOT update tab1 title!
+               (let ((tab-updates-before (mock-counter *mock* +tab-updates+)))
+                 (mc:side2-rename-terminal t1 "Build Runner")
+                 (pump 3)
+                 (check "Renaming split-pane terminal persists name, updates header/tree/Agents/Status, and leaves split tab title alone"
+                   (and (probe-file names-file)
+                        (string= "Build Runner" (mc:side2-terminal-custom-name t1))
+                        (string= "Build Runner" (mc:side2-terminal-display-name t1))
+                        (= tab-updates-before (mock-counter *mock* +tab-updates+))
+                        (string= "agents" (side2-tab-title tab1))
+                        (search "Build Runner" (ui-label-text (find-id :term-session)))
+                        (some (lambda (lbl) (search "Build Runner" lbl)) (row-labels :tree))
+                        (string= "Build Runner (claude #1)" (first (row-cells :agents (agent 1))))
+                        (string= "Build Runner" (first (row-cells :terminals t1))))))
+               ;; 2) Rename t3 (sole pane of tab3): ALSO syncs tab3 title without touching pane_name!
+               (let ((tab-updates-before (mock-counter *mock* +tab-updates+)))
+                 (mc:side2-rename-terminal t3 "Ops Shell")
+                 (wait-until "sole-pane tab title synced"
+                             (lambda () (string= "Ops Shell" (side2-tab-title tab3))))
+                 (pump 3)
+                 (let ((t3-lines (tab-text 3)))
+                   (check "Renaming sole-pane terminal updates tab title via side2-update-tab-layout without touching pane_name"
+                     (and (= (1+ tab-updates-before) (mock-counter *mock* +tab-updates+))
+                          (string= "Ops Shell" (side2-tab-title tab3))
+                          (search "name=\"\"" (second t3-lines))))))
+               ;; 3) Persistence across simulated restart (including lookup by external-session-id!)
+               (clrhash mc::*side2-names-table*)
+               (setf mc::*side2-names-loaded-path* :unloaded)
+               (check "Custom terminal names reload from *side2-names-path* after clearing in-memory table"
+                 (and (string= "Build Runner" (mc:side2-terminal-custom-name t1))
+                      (string= "Ops Shell" (mc:side2-terminal-custom-name t3))
+                      ;; Remove direct session-id entry and verify external-session-id fallback!
+                      (progn
+                        (remhash (cons (mc::%terminal-host-key t1) (side2-object-id t1))
+                                 mc::*side2-names-table*)
+                        (string= "Build Runner" (mc:side2-terminal-custom-name t1)))))
+               ;; 4) Inline rename bar UI: REN button -> Escape cancels -> REN -> Enter saves!
+               (click (find-id :term-rename-btn))
+               (pump 3)
+               (let ((bar (find-id :term-rename-bar))
+                     (input (find-id :term-rename-input)))
+                 (check "Clicking REN opens inline rename bar pre-populated with current name and focused"
+                   (and bar input
+                        (ui-visible-p bar)
+                        (string= "Build Runner" (ui-value input))
+                        (eq input (ui-focused-node (ui-app-root *app*)))))
+                 (setf (ui-value input) "Should Cancel")
+                 (key #xff1b 0)        ; Escape cancels
+                 (pump 3)
+                 (check "Pressing Escape in inline rename bar cancels without saving and refocuses terminal"
+                   (and (not (ui-visible-p bar))
+                        (string= "Build Runner" (mc:side2-terminal-custom-name t1))
+                        (eq (term-node) (ui-focused-node (ui-app-root *app*)))))
+                 (mc:side2-begin-rename-terminal *app* t1)
+                 (pump 2)
+                 (setf (ui-value input) "Release Bot")
+                 (key #xff0d 0)        ; Enter saves
+                 (pump 3)
+                 (check "Pressing Enter in inline rename bar saves new name, hides bar, updates UI, and refocuses terminal"
+                   (and (not (ui-visible-p bar))
+                        (string= "Release Bot" (mc:side2-terminal-custom-name t1))
+                        (search "Release Bot" (ui-label-text (find-id :term-session)))
+                        (string= "Release Bot (claude #1)" (first (row-cells :agents (agent 1))))
+                        (eq (term-node) (ui-focused-node (ui-app-root *app*))))))
+               ;; 5) Clearing custom name with blank string restores default display names
+               (mc:side2-rename-terminal t1 "   ")
+               (pump 2)
+               (check "Renaming to blank clears custom name and restores default display name"
+                 (and (null (mc:side2-terminal-custom-name t1))
+                      (string= "claude #1" (mc:side2-terminal-display-name t1))
+                      (string= "claude #1" (first (row-cells :agents (agent 1)))))))))
+      (ignore-errors (mc:set-side2-auto-claim *app* nil))
+      (ignore-errors (mc:set-side2-terminal-view-mode *app* :pty))
+      (ignore-errors (side2-disconnect-all))
+      (ignore-errors (mock-stop pmock))
+      (clrhash mc::*side2-names-table*)
+      (setf mc::*side2-names-loaded-path* :unloaded)
+      (ignore-errors (delete-file names-file))
+      (pump 3))))
 
 ;;; ---------------------------------------------------------------------------
 
@@ -4249,7 +4695,10 @@ hunks, one that a second Generix image accepts and one it refuses."
                            (master-detail-tests)
                            (terminal-file-jump-tests)
                            (terminal-chat-mode-tests)
+                           (chat-agy-and-catchup-tests)
+                           (status-dot-tests)
                            (phase4-tests)
-                           (close-tests))))
+                           (close-tests)
+                           (side2-polish-live-tests))))
                 (destroy-desktop-session *session*))))
        (cleanup)))))

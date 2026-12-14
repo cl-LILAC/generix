@@ -158,8 +158,9 @@ opened a prompt gets the prompt toast only."
    (term-pending-size :initform nil :accessor term-pending-size)
    (term-claimed-size :initform nil :accessor term-claimed-size)
    (term-focused-p :initform nil :accessor term-focused-p)
+   (auto-claim-p :initarg :auto-claim-p :initform nil :accessor auto-claim-p)
    ;; Chrome tightening & Master-Detail navigation
-   (compact-chrome-p :initform nil :accessor compact-chrome-p)
+   (compact-chrome-p :initarg :compact-chrome-p :initform nil :accessor compact-chrome-p)
    (layout-bar-open-p :initform nil :accessor layout-bar-open-p)
    (active-view :initform :agents :accessor active-view)
    (view-menu-open-p :initform nil :accessor view-menu-open-p)
@@ -198,6 +199,9 @@ opened a prompt gets the prompt toast only."
 (defun strip (&rest children) (make-instance 'ui-hstack :children children))
 (defun scroller (content) (make-instance 'ui-scroll-view :children (list content) :weight 1))
 (defun label (text) (make-instance 'ui-label :text text))
+
+(defclass side2-nav-tree (ui-tree) ()
+  (:documentation "Side2 navigation tree with crisp colored status dots."))
 
 (defclass status-badge (ui-label) ())
 (defmethod ui-render ((node status-badge) canvas theme root)
@@ -389,19 +393,32 @@ siblings placed after it in a UI-VSTACK are never starved when content grows tal
       (:unavailable "UNAVAILABLE")
       (:closed "CLOSED"))))
 
+(defun %pane-display-label (pane)
+  (let* ((term (side2-pane-terminal pane))
+         (custom (and term (fboundp 'side2-terminal-custom-name)
+                      (funcall 'side2-terminal-custom-name term)))
+         (agent (and term (side2-terminal-agent term))))
+    (if custom
+        (if agent
+            (format nil "~A  ~A" custom (agent-state-label (side2-agent-state agent)))
+            custom)
+        (side2-pane-label pane))))
+
 (defun %compact-pane-label (pane)
-  (let ((agent (let ((term (side2-pane-terminal pane)))
-                 (and term (side2-terminal-agent term)))))
+  (let* ((term (side2-pane-terminal pane))
+         (custom (and term (fboundp 'side2-terminal-custom-name)
+                      (funcall 'side2-terminal-custom-name term)))
+         (agent (and term (side2-terminal-agent term))))
     (if agent
-        (format nil "• ~A  ~A"
-                (side2-agent-name agent)
+        (format nil "~A  ~A"
+                (or custom (side2-agent-name agent))
                 (case (side2-agent-state agent)
                   (:working "RUN")
                   (:blocked "ASK")
                   (:idle "IDLE")
                   (:exited "EXIT")
                   (otherwise "")))
-        (format nil "• ~A" (side2-pane-label pane)))))
+        (or custom (side2-pane-label pane)))))
 
 (defun layout-rows (tab &optional flatten-p)
   "TAB's panes as tree rows. When FLATTEN-P is true, omits internal split rows."
@@ -415,10 +432,10 @@ siblings placed after it in a UI-VSTACK are never starved when content grows tal
                       (list* node (format nil "split  ~A" (side2-split-label node))
                              (remove nil (list (row (side2-split-first node))
                                                (row (side2-split-second node))))))
-                     (side2-pane (list node (side2-pane-label node)))))))
+                     (side2-pane (list node (%pane-display-label node)))))))
         (if (side2-tab-editable-p tab)
             (remove nil (list (row 0)))
-            (loop for pane in (side2-tab-panes tab) collect (list pane (side2-pane-label pane)))))))
+            (loop for pane in (side2-tab-panes tab) collect (list pane (%pane-display-label pane)))))))
 
 (defun tree-rows (&optional compact-p show-splits-p)
   (let ((flatten (and compact-p (not show-splits-p))))
@@ -548,10 +565,15 @@ siblings placed after it in a UI-VSTACK are never starved when content grows tal
 (defun agent-rows (&optional scope)
   (loop for agent in (stable-sort (side2-all-agents) #'< :key #'agent-rank)
         when (object-in-scope-p scope agent)
-          collect (list agent (concatenate 'string (side2-agent-name agent)
-                                           (host-suffix (side2-object-daemon agent)))
-                        (agent-state-label (side2-agent-state agent))
-                        (display-text (side2-agent-detail agent) 44))))
+          collect (let* ((term (side2-agent-terminal agent))
+                         (custom (and term (fboundp 'side2-terminal-custom-name)
+                                      (funcall 'side2-terminal-custom-name term)))
+                         (base (if custom
+                                   (format nil "~A (~A)" custom (side2-agent-name agent))
+                                   (side2-agent-name agent))))
+                    (list agent (concatenate 'string base (host-suffix (side2-object-daemon agent)))
+                          (agent-state-label (side2-agent-state agent))
+                          (display-text (side2-agent-detail agent) 44)))))
 
 (defun terminal-rows (&optional scope)
   (loop for daemon in (side2-daemons)
@@ -559,16 +581,20 @@ siblings placed after it in a UI-VSTACK are never starved when content grows tal
           append (loop for terminal in (side2-daemon-terminals daemon)
                        when (object-in-scope-p scope terminal)
                          collect
-                         (list terminal
-                               (format nil "terminal #~D~A" (side2-object-id terminal)
-                                       (host-suffix daemon))
-                               (format nil "~Dx~D" (side2-terminal-cols terminal)
-                                       (side2-terminal-rows terminal))
-                               (format nil "~:[exited ~D~;alive~*~]~:[~; attention~]~:[~; unread~]"
-                                       (side2-terminal-alive-p terminal)
-                                       (side2-terminal-exit-status terminal)
-                                       (side2-terminal-attention-p terminal)
-                                       (side2-terminal-unread-p terminal))))))
+                         (let ((custom (and (fboundp 'side2-terminal-custom-name)
+                                            (funcall 'side2-terminal-custom-name terminal))))
+                           (list terminal
+                                 (if custom
+                                     (format nil "~A~A" custom (host-suffix daemon))
+                                     (format nil "terminal #~D~A" (side2-object-id terminal)
+                                             (host-suffix daemon)))
+                                 (format nil "~Dx~D" (side2-terminal-cols terminal)
+                                         (side2-terminal-rows terminal))
+                                 (format nil "~:[exited ~D~;alive~*~]~:[~; attention~]~:[~; unread~]"
+                                         (side2-terminal-alive-p terminal)
+                                         (side2-terminal-exit-status terminal)
+                                         (side2-terminal-attention-p terminal)
+                                         (side2-terminal-unread-p terminal)))))))
 
 (defun buffer-rows (&optional scope)
   (loop for daemon in (side2-daemons)
@@ -2148,10 +2174,12 @@ Returns (VALUES resolved-path line col) or NIL."
               (first terminals)))))
 
 (defun terminal-name (terminal)
-  (let ((agent (side2-terminal-agent terminal)))
-    (if agent
-        (side2-agent-name agent)
-        (format nil "terminal #~D" (side2-object-id terminal)))))
+  (or (and (fboundp 'side2-terminal-custom-name)
+           (funcall 'side2-terminal-custom-name terminal))
+      (let ((agent (side2-terminal-agent terminal)))
+        (if agent
+            (side2-agent-name agent)
+            (format nil "terminal #~D" (side2-object-id terminal))))))
 
 (defun terminal-status-text (app terminal)
   (cond ((null terminal) "No terminal")
@@ -2234,7 +2262,13 @@ Returns (VALUES resolved-path line col) or NIL."
 
 (defun toggle-terminal-claim (app on)
   (setf (term-note app) "")
-  (if on (claim-terminal-size app) (release-terminal-claim app))
+  (if on
+      (progn
+        (setf (auto-claim-p app) t)
+        (claim-terminal-size app))
+      (progn
+        (setf (auto-claim-p app) nil)
+        (release-terminal-claim app)))
   (refresh-terminal-status app)
   (focus-terminal app))
 
@@ -2406,8 +2440,12 @@ Returns a list of (DISPLAY-LABEL RESOLVED-PATH LINE COL) entries."
         (t :assistant)))
 
 (defun %parse-jsonl-entry (obj base-dir)
-  "Convert one parsed JSON object from a Claude/Codex/generic transcript into 0+ CHAT-MESSAGEs."
+  "Convert one parsed JSON object from an Antigravity/Claude/Codex/generic transcript into 0+ CHAT-MESSAGEs."
   (when (hash-table-p obj)
+    (when (fboundp '%parse-agy-jsonl-entry)
+      (multiple-value-bind (agy-msgs handled-p) (funcall '%parse-agy-jsonl-entry obj base-dir)
+        (when handled-p
+          (return-from %parse-jsonl-entry agy-msgs))))
     (let ((type (generix.json:json-field obj "type"))
           (msg (generix.json:json-field obj "message"))
           (payload (generix.json:json-field obj "payload"))
@@ -2595,13 +2633,32 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
         (ui-invalidate box :layout t)))
     (refresh-chat-ui app :scroll-to-end t)))
 
-(defun ingest-chat-transcript-chunk (app event)
-  (let* ((data (or (getf event :data) ""))
+(defun clear-chat-messages (app)
+  (setf (chat-messages-data app) nil
+        (chat-pending-line app) "")
+  (let ((box (widget app :chat-messages)))
+    (when box
+      (ui-rebuild-children box nil)
+      (ui-invalidate box :layout t))))
+
+(defun ingest-chat-transcript-chunk (app event &key drop-first-line (allow-truncate t))
+  (let* ((prev-offset (chat-watch-offset app))
+         (data (or (getf event :data) ""))
          (next-offset (getf event :next-offset))
+         (file-size (getf event :file-size))
+         (truncated (getf event :truncated))
          (terminal (chat-watch-terminal app))
          (base-dir (%terminal-base-dir terminal)))
+    (when (and truncated
+               (or allow-truncate
+                   (and (integerp file-size) (< file-size prev-offset))
+                   (and (integerp next-offset) (< next-offset prev-offset))))
+      (clear-chat-messages app))
     (when (integerp next-offset)
       (setf (chat-watch-offset app) next-offset))
+    (when (and drop-first-line (plusp (length data)))
+      (let ((first-nl (position #\Newline data)))
+        (setf data (if first-nl (subseq data (1+ first-nl)) ""))))
     (when (plusp (length data))
       (let* ((combined (concatenate 'string (chat-pending-line app) data))
              (last-nl (position #\Newline combined :from-end t)))
@@ -2635,6 +2692,8 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
 
 (defun sync-chat-watch (app)
   "Ensure the active terminal's transcript watch matches (TERM-VIEW-MODE APP) and tab visibility."
+  (when (fboundp '%sync-chat-watch-ext)
+    (return-from sync-chat-watch (funcall '%sync-chat-watch-ext app)))
   (let* ((node (widget app :terminal-view))
          (terminal (and node (term-terminal node)))
          (want (and (not (closed-p app))
@@ -2717,7 +2776,7 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
   "The retained Chat view toggled beside :TERMINAL-VIEW inside :TERMINAL."
   (let* ((status (control app 'status-badge :chat-status :text "Chat view"))
          (messages (control app 'ui-vstack :chat-messages :padding 4))
-         (scroll (control app 'ui-scroll-view :chat-scroll :weight 1 :children (list messages)))
+         (scroll (control app 'flex-scroll-view :chat-scroll :weight 1 :children (list messages)))
          (prompt-bar (control app 'ui-hstack :chat-prompt-bar :visible-p nil :padding 2))
          (input (control app 'ui-text-input :chat-input :weight 1
                          :action (lambda (node) (declare (ignore node)) (send-chat-input app))))
@@ -2763,13 +2822,18 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
 gets back any size claimed for it."
   (let* ((node (widget app :terminal-view)) (old (term-terminal node)))
     (unless (eq old terminal)
+      (when (fboundp 'cancel-rename-terminal)
+        (funcall 'cancel-rename-terminal app :focus nil))
       (when old
         (chat-stop-watch app)
         (when (eq old (term-claim app)) (release-terminal-claim app))
         (release-observed-terminal app))
       (setf (term-terminal node) terminal (term-note app) "" (term-wheel node) 0)
       (fill (term-key node) -1)
-      (ui-invalidate node))))
+      (ui-invalidate node))
+    (when (and terminal (terminal-shown-p app) (fboundp 'side2-mark-terminal-viewed))
+      (when (funcall 'side2-mark-terminal-viewed terminal)
+        (when (widget app :tree) (ui-invalidate (widget app :tree)))))))
 
 (defun refresh-terminal (app)
   (let* ((node (widget app :terminal-view)) (terminal (choose-terminal app))
@@ -2778,6 +2842,9 @@ gets back any size claimed for it."
     ;; Only a terminal the user is looking at is attached.
     (when terminal
       (cond (shown
+             (when (fboundp 'side2-mark-terminal-viewed)
+               (when (funcall 'side2-mark-terminal-viewed terminal)
+                 (when (widget app :tree) (ui-invalidate (widget app :tree)))))
              (unless (eq terminal (observed-terminal app))
                (incf (gethash terminal *terminal-readers* 0))
                (setf (observed-terminal app) terminal))
@@ -2785,7 +2852,9 @@ gets back any size claimed for it."
                (multiple-value-bind (attached problem) (side2-attach-terminal terminal)
                  (setf (term-note app) (if attached "" (or problem "")))
                  (fill (term-key node) -1)
-                 (ui-invalidate node))))
+                 (ui-invalidate node)))
+             (when (and (auto-claim-p app) (fboundp 'maybe-auto-claim-terminal))
+               (funcall 'maybe-auto-claim-terminal app)))
             (t (release-observed-terminal app))))
     (set-text (widget app :term-session)
               (if terminal
@@ -2825,6 +2894,11 @@ and no new layout this compares two counters."
       (let ((resized (/= layouts (term-seen-layouts node))) (terminal (term-terminal node)))
         (setf (term-serial node) serial (term-seen-layouts node) layouts)
         (when (and terminal (side2-terminal-attached-p terminal))
+          ;; Auto-claim when enabled and terminal becomes ready/laid out.
+          (when (and (auto-claim-p app)
+                     (not (eq terminal (term-claim app)))
+                     (fboundp 'maybe-auto-claim-terminal))
+            (funcall 'maybe-auto-claim-terminal app))
           ;; A claimed terminal follows the view's size.
           (when (and resized (eq terminal (term-claim app)) (claim-terminal-size app))
             (refresh-terminal-status app))
@@ -3166,45 +3240,53 @@ Visible only in compact chrome / Workbench mode."
                                    (let ((note (if sent "" (or problem ""))))
                                      (unless (string= note (term-note app))
                                        (setf (term-note app) note)
-                                       (refresh-terminal-status app)))))))
+                                       (refresh-terminal-status app))))))
+        (rename-bar (when (fboundp 'build-terminal-rename-bar)
+                      (funcall 'build-terminal-rename-bar app))))
     (control
      app 'ui-vstack :terminal
      :children
      ;; Controls come first in the header row so a narrow window clips status from the right.
-     (list (strip (control app 'ui-button :term-session :label "NO TERMINAL"
-                           :action (lambda (node) (declare (ignore node)) (cycle-terminal app)))
-                  (control app 'ui-toggle :term-chat-toggle :label "CHAT"
-                           :action (lambda (node)
-                                     (set-side2-terminal-view-mode
-                                      app (if (ui-value node) :chat :pty))))
-                  (control app 'ui-toggle :claim-size :label "CLAIM SIZE"
-                           :action (lambda (node) (toggle-terminal-claim app (ui-value node))))
-                  (control app 'ui-toggle :follow-tail :label "FOLLOW TAIL"
-                           :action (lambda (node)
-                                     (declare (ignore node))
-                                     (let ((terminal (term-terminal view)))
-                                       (when terminal (side2-scroll-terminal terminal :tail)))
-                                     (refresh-terminal-status app)
-                                     (focus-terminal app)))
-                  (control app 'ui-toggle :term-focus :label "FOCUS"
-                           :action (lambda (node)
-                                     (set-side2-terminal-focus app (ui-value node))))
-                  (control app 'ui-button :term-zoom-out :label "-" :min-w 22
-                           :action (lambda (node) (declare (ignore node))
-                                     (zoom-side2-terminal -1 app)
-                                     (focus-terminal app)))
-                  (control app 'ui-button :term-zoom-reset :label (%zoom-reset-label) :min-w 44
-                           :action (lambda (node) (declare (ignore node))
-                                     (set-side2-terminal-font-size :auto app)
-                                     (focus-terminal app)))
-                  (control app 'ui-button :term-zoom-in :label "+" :min-w 22
-                           :action (lambda (node) (declare (ignore node))
-                                     (zoom-side2-terminal 1 app)
-                                     (focus-terminal app)))
-                  (control app 'status-badge :term-status :weight 1))
-           (control app 'ui-hstack :term-chips)
-           view
-           (build-chat-pane app)))))
+     (append
+      (list (strip (control app 'ui-button :term-session :label "NO TERMINAL"
+                            :action (lambda (node) (declare (ignore node)) (cycle-terminal app)))
+                   (control app 'ui-button :term-rename-btn :label "REN" :min-w 34
+                            :action (lambda (node) (declare (ignore node))
+                                      (when (fboundp 'side2-begin-rename-terminal)
+                                        (funcall 'side2-begin-rename-terminal app))))
+                   (control app 'ui-toggle :term-chat-toggle :label "CHAT"
+                            :action (lambda (node)
+                                      (set-side2-terminal-view-mode
+                                       app (if (ui-value node) :chat :pty))))
+                   (control app 'ui-toggle :claim-size :label "CLAIM SIZE"
+                            :action (lambda (node) (toggle-terminal-claim app (ui-value node))))
+                   (control app 'ui-toggle :follow-tail :label "FOLLOW TAIL"
+                            :action (lambda (node)
+                                      (declare (ignore node))
+                                      (let ((terminal (term-terminal view)))
+                                        (when terminal (side2-scroll-terminal terminal :tail)))
+                                      (refresh-terminal-status app)
+                                      (focus-terminal app)))
+                   (control app 'ui-toggle :term-focus :label "FOCUS"
+                            :action (lambda (node)
+                                      (set-side2-terminal-focus app (ui-value node))))
+                   (control app 'ui-button :term-zoom-out :label "-" :min-w 22
+                            :action (lambda (node) (declare (ignore node))
+                                      (zoom-side2-terminal -1 app)
+                                      (focus-terminal app)))
+                   (control app 'ui-button :term-zoom-reset :label (%zoom-reset-label) :min-w 44
+                            :action (lambda (node) (declare (ignore node))
+                                      (set-side2-terminal-font-size :auto app)
+                                      (focus-terminal app)))
+                   (control app 'ui-button :term-zoom-in :label "+" :min-w 22
+                            :action (lambda (node) (declare (ignore node))
+                                      (zoom-side2-terminal 1 app)
+                                      (focus-terminal app)))
+                   (control app 'status-badge :term-status :weight 1)))
+      (when rename-bar (list rename-bar))
+      (list (control app 'ui-hstack :term-chips)
+            view
+            (build-chat-pane app))))))
 
 (defun ensure-terminal (app)
   "Give a Mission Control built before the Terminal tab existed its fifth tab."
@@ -3689,6 +3771,8 @@ collapses are theirs to keep."
                  (make-instance 'wrapped-label :text (note app))))))))
 
 (defun refresh (app)
+  (when (fboundp 'side2-update-agent-unread-state)
+    (funcall 'side2-update-agent-unread-state))
   (ensure-reviewer app)
   (ensure-terminal app)
   (ensure-workspace-controls app)
@@ -3708,6 +3792,7 @@ collapses are theirs to keep."
          (rows (tree-rows compact (layout-bar-open-p app))))
     (expand-new-branches app tree rows)
     (unless (equal rows (ui-rows tree)) (setf (ui-rows tree) rows))
+    (ui-invalidate tree)
     (set-rows (widget app :agents) (agent-rows scope))
     (set-rows (widget app :terminals) (terminal-rows scope))
     (set-rows (widget app :buffers) (buffer-rows scope))
@@ -3860,8 +3945,9 @@ In compact Master-Detail mode:
   (setf (card-key app) :unset)
   (refresh-card app))
 
-(defmethod initialize-instance :after ((app mission-control-app) &key embedded on-pop-out)
-  (let* ((tree (control app 'ui-tree :tree :headers '("Daemons / Spaces / Tabs / Panes")
+(defmethod initialize-instance :after ((app mission-control-app)
+                                       &key embedded on-pop-out (auto-claim-p nil auto-claim-supplied-p))
+  (let* ((tree (control app 'side2-nav-tree :tree :headers '("Daemons / Spaces / Tabs / Panes")
                         :action (lambda (n) (pick-tree-row app (ui-value n)))))
          (agents (control app 'ui-table :agents :headers '("Agent" "State" "Detail")
                           :action (lambda (n)
@@ -3918,7 +4004,10 @@ In compact Master-Detail mode:
     (let ((body (control app 'ui-vstack :body :weight 1 :children
                          (list toolbar (build-hosts-bar app) (control app 'ui-hstack :chips) outer))))
       (unless embedded (ui-attach (ui-app-root app) body)))
-    (setf (compact-chrome-p app) (not (null embedded)))
+    (unless (compact-chrome-p app)
+      (setf (compact-chrome-p app) (not (null embedded))))
+    (unless auto-claim-supplied-p
+      (setf (auto-claim-p app) (not (null (compact-chrome-p app)))))
     (when embedded
       (setf (active-view app) :terminal
             (ui-selected-index tabs) *terminal-tab*
@@ -3975,11 +4064,14 @@ In compact Master-Detail mode:
 
 (defun side2-workbench-poll ()
   "After the session drains Side2 events, synchronize the mounted Mission Control bodies."
+  (when (fboundp 'side2-update-agent-unread-state)
+    (funcall 'side2-update-agent-unread-state))
   (prune-controls nil)
   (dolist (view *mounted-controls*) (mission-control-sync (embedded-control view))))
 
-(defun make-side2-workbench-view (&key on-pop-out)
+(defun make-side2-workbench-view (&key on-pop-out (auto-claim-p t))
   "Return a mountable Mission Control body. ON-POP-OUT is a nullary callback."
   (ensure-side2-connection)
-  (let ((app (make-instance 'mission-control-app :embedded t :on-pop-out on-pop-out)))
+  (let ((app (make-instance 'mission-control-app :embedded t :on-pop-out on-pop-out
+                                                 :auto-claim-p auto-claim-p)))
     (make-instance 'workbench-mission-control :app app :children (list (widget app :body)))))

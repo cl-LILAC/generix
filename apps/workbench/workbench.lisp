@@ -24,7 +24,10 @@
             define-workbench-mode remove-workbench-mode find-workbench-mode list-workbench-modes
             define-workbench-drawer remove-workbench-drawer find-workbench-drawer list-workbench-drawers
             extension-id extension-label extension-description extension-order refresh-workbench-extensions
-            workbench-mode-icon open-workbench-handbook)))
+            workbench-mode-icon open-workbench-handbook
+            workbench-split-open-p workbench-split-mode workbench-split-direction
+            workbench-focused-split workbench-split-open workbench-split-close
+            workbench-split-swap workbench-split-focus-other workbench-split-set-secondary)))
 
 ;;; The Generix Super-Workbench (see docs/UI_GLOSSARY.md).
 ;;; The studio has two zones under one slim header: a mode rail with a single
@@ -137,7 +140,13 @@
    (incidents :initform nil :accessor incidents)
    (window-source :initform (constantly nil) :accessor window-source)
    (repaint-workspace :initform nil :accessor repaint-workspace)
-   (on-close :initform nil :accessor on-close))
+   (on-close :initform nil :accessor on-close)
+   (split-mode :initform nil :accessor workbench-split-mode)
+   (split-direction :initform :right :accessor workbench-split-direction)
+   (focused-split :initform :primary :accessor workbench-focused-split)
+   (split-stashed-index :initform nil :accessor split-stashed-index)
+   (split-stashed-pane :initform nil :accessor split-stashed-pane)
+   (previous-mode :initform nil :accessor previous-workbench-mode))
   (:documentation "Retained desktop studio hosting editing, evaluation, notebook and documentation workspaces.")
   (:default-initargs :title "Generix Super-Workbench"))
 
@@ -441,11 +450,28 @@ defined with, or else the bundled icon that shares its name, or NIL."
     (if (published-modes app)
         (extension-id (nth index (published-modes app)))
         (nth index '(:code :repl :notes :docs)))))
+(declaim (ftype function workbench-split-open-p workbench-split-swap focus-workspace))
 (defun select-mode (app mode)
   "Select MODE in APP, invoking the workspace transition hooks.
-:TERMINAL aliases cleanly to :LISP-SHELL (glish)."
+:TERMINAL aliases cleanly to :LISP-SHELL (glish).
+When a split is open and MODE is currently the secondary split pane, swaps
+primary and secondary so MODE becomes primary while keeping the split open."
   (let* ((mode (if (eq mode :terminal) :lisp-shell mode))
          (prev (ignore-errors (workbench-mode app))))
+    (when (and (workbench-split-open-p app)
+               (eq mode (workbench-split-mode app)))
+      (workbench-split-swap app)
+      (setf (workbench-focused-split app) :primary)
+      (focus-workspace app)
+      (let ((p (widget app :split-primary))
+            (s (widget app :split-secondary)))
+        (when p (ui-invalidate p))
+        (when s (ui-invalidate s)))
+      (return-from select-mode mode))
+    (when (and prev (not (eq prev mode)))
+      (setf (previous-workbench-mode app) prev))
+    (when (workbench-split-open-p app)
+      (setf (workbench-focused-split app) :primary))
     (setf (ui-selected-index (widget app :center))
           (or (position mode (published-modes app) :key #'extension-id)
               (error "Unknown Workbench mode ~S" mode)))
@@ -454,6 +480,11 @@ defined with, or else the bundled icon that shares its name, or NIL."
     (refresh-pin-buttons app)
     (unless (eq prev mode)
       (generix.jewel:jewel-sound :click))
+    (when (workbench-split-open-p app)
+      (let ((p (widget app :split-primary))
+            (s (widget app :split-secondary)))
+        (when p (ui-invalidate p))
+        (when s (ui-invalidate s))))
     mode))
 
 ;;; One mode of the rail: its icon, label, and optional hardware activity LED.
@@ -550,6 +581,128 @@ defined with, or else the bundled icon that shares its name, or NIL."
       (progn (cycle-rail-mode (rail-toggle-app node)) t)
       (call-next-method)))
 
+;;; Zero-clutter workspace splits: invisible in single-pane mode (0 extra px,
+;;; 0 extra chrome, 0 B idle allocation). While open, a split-placeholder holds
+;;; the moved mode's slot in :center so mode indices never shift.
+(defclass split-placeholder (ui-node)
+  ((mode-id :initarg :mode-id :initform nil :reader placeholder-mode-id))
+  (:default-initargs :visible-p nil :focusable-p nil))
+
+(defclass split-pane-frame (ui-container)
+  ((app :initarg :app :reader frame-app)
+   (slot :initarg :slot :reader frame-slot))
+  (:default-initargs :weight 1 :focusable-p nil))
+
+(defun workbench-split-open-p (app)
+  "Return true when APP currently displays a secondary split pane alongside primary."
+  (not (null (workbench-split-mode app))))
+
+(defun %split-slot-of-node (app node)
+  "Return :PRIMARY, :SECONDARY, or NIL if NODE lies inside one of APP's split frames."
+  (let ((primary (widget app :split-primary))
+        (secondary (widget app :split-secondary)))
+    (loop for n = node then (ui-parent n) while n
+          do (cond ((eq n primary) (return :primary))
+                   ((eq n secondary) (return :secondary))))))
+
+(defun %set-focused-split (app slot)
+  (when (and slot (not (eq slot (workbench-focused-split app))))
+    (setf (workbench-focused-split app) slot)
+    (let ((p (widget app :split-primary))
+          (s (widget app :split-secondary)))
+      (when p (ui-invalidate p))
+      (when s (ui-invalidate s)))))
+
+(defmethod ui-render :after ((node split-pane-frame) canvas theme root)
+  (let ((app (frame-app node)))
+    (when (and app (workbench-split-open-p app))
+      (let ((x (ui-draw-x node root))
+            (y (ui-draw-y node root))
+            (w (ui-w node))
+            (h (ui-h node)))
+        (when (and (plusp w) (plusp h))
+          (if (eq (frame-slot node) (workbench-focused-split app))
+              (let* ((mode (if (eq (frame-slot node) :primary)
+                               (workbench-mode app)
+                               (workbench-split-mode app)))
+                     (accent (mode-accent-rgba mode theme))
+                     (border (bevel-ramp-base (theme-active-ramp theme))))
+                (canvas-stroke-rect canvas x y w h 1 border)
+                (canvas-fill-rect canvas x y w (min 2 h) accent))
+              (canvas-stroke-rect canvas x y w h 1
+                                  (bevel-ramp-lo (theme-chrome-ramp theme)))))))))
+
+(defmethod ui-handle-pointer :before ((node split-pane-frame) phase x y button mods)
+  (declare (ignore x y mods))
+  (let ((app (frame-app node)))
+    (when (and app (eq phase :press) (member button '(272 273 274)) (workbench-split-open-p app))
+      (%set-focused-split app (frame-slot node)))))
+
+(defmethod app-pointer-button :after ((app workbench-app) win eng sx sy button state mods)
+  (declare (ignore eng mods))
+  (when (and (= state 1) (member button '(272 273 274)) (workbench-split-open-p app))
+    (let* ((target (generix.ui::window-node-at win sx sy))
+           (slot (and target (%split-slot-of-node app target))))
+      (when slot
+        (%set-focused-split app slot)))))
+
+(defclass workspace-split (ui-split-pane)
+  ((app :initarg :app :reader split-app)
+   (ratio :initarg :ratio :initform 0.5 :accessor split-ratio)
+   (laid-extent :initform 0 :accessor split-laid-extent)
+   (laid-orientation :initform :horizontal :accessor split-laid-orientation))
+  (:default-initargs :orientation :horizontal :collapsed-p t :weight 1 :focusable-p nil))
+
+(defmethod ui-measure ((node workspace-split) w h)
+  (if (generix.ui::split-collapsed-p node)
+      (let ((child (first (ui-active-children node))))
+        (if child (ui-measure child w h) (values 0 0)))
+      (call-next-method)))
+
+(defmethod ui-layout :before ((node workspace-split) x y w h)
+  (declare (ignore x y))
+  (unless (generix.ui::split-collapsed-p node)
+    (let* ((orient (generix.ui::split-orientation node))
+           (horiz (eq orient :horizontal))
+           (extent (if horiz w h)))
+      (when (and (plusp extent)
+                 (or (null (ui-sash-position node))
+                     (/= extent (split-laid-extent node))
+                     (not (eq orient (split-laid-orientation node)))))
+        (let ((space (max 0 (- extent (min 8 extent)))))
+          (setf (slot-value node 'position) (round (* (split-ratio node) space))
+                (split-laid-extent node) extent
+                (split-laid-orientation node) orient))))))
+
+(defmethod (setf ui-sash-position) :after (value (node workspace-split))
+  (unless (generix.ui::split-collapsed-p node)
+    (let* ((horiz (eq (generix.ui::split-orientation node) :horizontal))
+           (extent (if horiz (ui-w node) (ui-h node)))
+           (space (max 1 (- extent (min 8 extent)))))
+      (when (plusp extent)
+        (setf (split-ratio node) (max 0.15 (min 0.85 (/ (float value 1.0f0) space))))))))
+
+(defmethod ui-layout ((node workspace-split) x y w h)
+  (if (generix.ui::split-collapsed-p node)
+      (let ((child (first (ui-active-children node))))
+        (when child (ui-layout child x y w h)))
+      (call-next-method)))
+
+(defmethod ui-render ((node workspace-split) canvas theme root)
+  (if (generix.ui::split-collapsed-p node)
+      (dolist (child (ui-active-children node))
+        (ui-render child canvas theme root))
+      (call-next-method)))
+
+(defmethod ui-handle-pointer ((node workspace-split) phase x y button mods)
+  (if (generix.ui::split-collapsed-p node)
+      nil
+      (call-next-method)))
+
+(defmethod ui-handle-key ((node workspace-split) kc ks mods state)
+  (declare (ignore kc ks mods state))
+  nil)
+
 ;;; The drawer keeps its share of the window when the window is resized, and
 ;;; a collapsed drawer gives all of its width to the workspace.
 (defclass drawer-split (ui-split-pane)
@@ -635,18 +788,269 @@ defined with, or else the bundled icon that shares its name, or NIL."
     (generix.jewel:jewel-sound :click)
     (focus-workspace app)
     (zen-mode-p app)))
+(defun %first-focusable-in (node)
+  "Return the first visible, enabled, focusable descendant of NODE (or NODE itself)."
+  (when (and node (ui-visible-p node) (ui-enabled-p node))
+    (if (ui-focusable-p node)
+        node
+        (when (typep node 'ui-container)
+          (loop for child in (ui-active-children node)
+                thereis (%first-focusable-in child))))))
+
+(defun %mode-pane-node (app mode)
+  "Return the mounted pane widget for MODE in APP (in :CENTER or secondary split)."
+  (if (and (workbench-split-open-p app) (eq mode (workbench-split-mode app)))
+      (split-stashed-pane app)
+      (let ((idx (position mode (published-modes app) :key #'extension-id))
+            (center (widget app :center)))
+        (when (and idx center)
+          (nth idx (ui-children center))))))
+
+(defun focus-mode-workspace (app mode)
+  "Focus the primary interactive widget inside MODE's workspace pane."
+  (let* ((root (ui-app-root app))
+         (target
+           (case mode
+             (:code (workbench-code app))
+             (:repl (and (shell-model app) (generix.shell::shell-field (shell-model app))))
+             (:notes (if (and (widget app :note-view) (ui-visible-p (widget app :note-view)))
+                         (widget app :note-view)
+                         (widget app :note-filter)))
+             ((:lisp-shell :terminal) (active-terminal-view app :lisp-shell))
+             (:logs (focus-logs-workspace app))
+             (:docs (case (ui-selected-index (widget app :docs-deck))
+                      (0 (widget app :docs-filter)) (1 (widget app :cards))
+                      (2 (let ((table (widget app :chapters)))
+                           (when table (find (handbook-chapter app) (ui-children table) :key #'ui-object))))))
+             (otherwise
+              (%first-focusable-in (%mode-pane-node app mode))))))
+    (when target
+      (ui-focus root target))))
+
 (defun focus-workspace (app)
-  (ui-focus (ui-app-root app)
-            (case (workbench-mode app)
-              (:code (workbench-code app))
-              (:repl (and (shell-model app) (generix.shell::shell-field (shell-model app))))
-              (:notes (if (ui-visible-p (widget app :note-view)) (widget app :note-view) (widget app :note-filter)))
-              ((:lisp-shell :terminal) (active-terminal-view app :lisp-shell))
-              (:logs (focus-logs-workspace app))
-              (:docs (case (ui-selected-index (widget app :docs-deck))
-                       (0 (widget app :docs-filter)) (1 (widget app :cards))
-                       (2 (let ((table (widget app :chapters)))
-                            (when table (find (handbook-chapter app) (ui-children table) :key #'ui-object)))))))))
+  (let ((mode (if (and (workbench-split-open-p app)
+                       (eq (workbench-focused-split app) :secondary))
+                  (workbench-split-mode app)
+                  (workbench-mode app))))
+    (focus-mode-workspace app mode)))
+
+(defun %apply-split-direction (app direction &key uncollapse)
+  (let* ((ws (widget app :workspace-split))
+         (want-orient (if (eq direction :below) :vertical :horizontal)))
+    (when ws
+      (setf (workbench-split-direction app) direction)
+      (unless (eq want-orient (generix.ui::split-orientation ws))
+        (setf (slot-value ws 'generix.ui::orientation) want-orient
+              (slot-value ws 'position) nil
+              (split-laid-extent ws) 0))
+      (when uncollapse
+        (when (generix.ui::split-collapsed-p ws)
+          (setf (slot-value ws 'position) nil
+                (split-laid-extent ws) 0))
+        (setf (generix.ui::split-collapsed-p ws) nil))
+      (ui-invalidate ws :layout t))))
+
+(defun %restore-stashed-split-pane (app)
+  "Move any stashed secondary split pane back into :CENTER without changing selection."
+  (let ((pane (split-stashed-pane app))
+        (idx (split-stashed-index app))
+        (center (widget app :center))
+        (secondary (widget app :split-secondary)))
+    (when secondary
+      (ui-rebuild-children secondary nil))
+    (when (and pane center)
+      (let* ((kids (copy-list (ui-children center)))
+             (pos (cond
+                    ((and (integerp idx) (< -1 idx (length kids))
+                          (typep (nth idx kids) 'split-placeholder))
+                     idx)
+                    (t (position-if (lambda (n) (typep n 'split-placeholder)) kids)))))
+        (when pos
+          (setf (nth pos kids) pane)
+          (ui-rebuild-children center kids))))
+    (setf (workbench-split-mode app) nil
+          (split-stashed-index app) nil
+          (split-stashed-pane app) nil)))
+
+(defun %mount-secondary-split-pane (app mode idx direction focused-slot)
+  "Detach MODE's pane at IDX from :CENTER, leave a SPLIT-PLACEHOLDER, and mount it in :SPLIT-SECONDARY."
+  (let* ((center (widget app :center))
+         (secondary (widget app :split-secondary))
+         (kids (copy-list (ui-children center)))
+         (pane (nth idx kids))
+         (placeholder (make-instance 'split-placeholder :mode-id mode)))
+    (setf (nth idx kids) placeholder)
+    (ui-rebuild-children center kids)
+    (setf (ui-visible-p pane) t)
+    (ui-rebuild-children secondary (list pane))
+    (setf (workbench-split-mode app) mode
+          (split-stashed-index app) idx
+          (split-stashed-pane app) pane
+          (workbench-split-direction app) direction
+          (workbench-focused-split app) focused-slot)
+    (%apply-split-direction app direction :uncollapse t)
+    pane))
+
+(defun workbench-split-open (app mode &key (direction :right))
+  "Open MODE in APP's secondary workspace split (:DIRECTION :RIGHT or :BELOW)."
+  (check-type direction (member :right :below))
+  (let* ((mode (if (eq mode :terminal) :lisp-shell mode))
+         (modes (published-modes app))
+         (idx (position mode modes :key #'extension-id)))
+    (unless idx
+      (return-from workbench-split-open nil))
+    (let ((primary (workbench-mode app))
+          (old-split (workbench-split-mode app))
+          (spec (nth idx modes)))
+      (cond
+        ((eq mode primary)
+         (if (workbench-split-open-p app)
+             (progn
+               (%apply-split-direction app direction :uncollapse t)
+               (%set-focused-split app :primary)
+               (focus-mode-workspace app primary)
+               (ui-invalidate (ui-app-root app) :layout t)
+               t)
+             (progn
+               (status app (format nil "Choose a different mode to split alongside ~A"
+                                   (extension-label spec)))
+               nil)))
+        ((and (workbench-split-open-p app) (eq mode old-split))
+         (%apply-split-direction app direction :uncollapse t)
+         (%set-focused-split app :secondary)
+         (focus-mode-workspace app mode)
+         (ui-invalidate (ui-app-root app) :layout t)
+         (status app (format nil "Split ~A: ~A"
+                             (if (eq direction :right) "right" "below")
+                             (extension-label spec)))
+         t)
+        (t
+         (when (workbench-split-open-p app)
+           (let ((old-spec (find old-split modes :key #'extension-id)))
+             (when old-spec
+               (call-extension old-spec (extension-on-leave old-spec) app)))
+           (%restore-stashed-split-pane app))
+         (%mount-secondary-split-pane app mode idx direction :secondary)
+         (set-mode-led app mode nil)
+         (when spec
+           (call-extension spec (extension-on-enter spec) app))
+         (generix.ui::repair-root (ui-app-root app))
+         (focus-mode-workspace app mode)
+         (ui-invalidate (ui-app-root app) :layout t)
+         (status app (format nil "Split ~A: ~A"
+                             (if (eq direction :right) "right" "below")
+                             (extension-label spec)))
+         (generix.jewel:jewel-sound :click)
+         t)))))
+
+(defun workbench-split-set-secondary (app mode)
+  "Switch the secondary split pane to MODE (opening a split if closed)."
+  (workbench-split-open app mode :direction (workbench-split-direction app)))
+
+(defun workbench-split-close (app &key (keep :focused))
+  "Close the active workspace split, restoring its pane to :CENTER.
+KEEP may be :FOCUSED (default), :PRIMARY, or :SECONDARY."
+  (check-type keep (member :focused :primary :secondary))
+  (unless (workbench-split-open-p app)
+    (return-from workbench-split-close nil))
+  (let* ((primary-mode (workbench-mode app))
+         (secondary-mode (workbench-split-mode app))
+         (target-mode (if (or (eq keep :secondary)
+                              (and (eq keep :focused)
+                                   (eq (workbench-focused-split app) :secondary)))
+                          secondary-mode
+                          primary-mode))
+         (ws (widget app :workspace-split))
+         (root (ui-app-root app)))
+    (unless (eq target-mode secondary-mode)
+      (let ((spec (find secondary-mode (published-modes app) :key #'extension-id)))
+        (when spec
+          (call-extension spec (extension-on-leave spec) app))))
+    (%restore-stashed-split-pane app)
+    (setf (workbench-focused-split app) :primary)
+    (when ws
+      (setf (generix.ui::split-collapsed-p ws) t
+            (slot-value ws 'position) nil
+            (split-laid-extent ws) 0))
+    (if (and target-mode (not (eq target-mode primary-mode)))
+        (select-mode app target-mode)
+        (progn
+          (generix.ui::repair-root root)
+          (focus-workspace app)))
+    (ui-invalidate root :layout t)
+    (status app "Split closed")
+    (generix.jewel:jewel-sound :click)
+    t))
+
+(defun workbench-split-swap (app)
+  "Swap APP's primary and secondary split panes while preserving split direction."
+  (unless (workbench-split-open-p app)
+    (return-from workbench-split-swap nil))
+  (let* ((m1 (workbench-mode app))
+         (m2 (workbench-split-mode app))
+         (dir (workbench-split-direction app))
+         (focused (workbench-focused-split app))
+         (modes (published-modes app))
+         (idx1 (position m1 modes :key #'extension-id))
+         (idx2 (position m2 modes :key #'extension-id))
+         (root (ui-app-root app)))
+    (when (and idx1 idx2)
+      (%restore-stashed-split-pane app)
+      (setf (workbench-focused-split app) :primary)
+      (setf (ui-selected-index (widget app :center)) idx2)
+      (%mount-secondary-split-pane app m1 idx1 dir focused)
+      (generix.ui::repair-root root)
+      (focus-workspace app)
+      (ui-invalidate root :layout t)
+      (let ((s1 (nth idx2 modes))
+            (s2 (nth idx1 modes)))
+        (status app (format nil "Swapped split: ~A | ~A"
+                            (if s1 (extension-label s1) m2)
+                            (if s2 (extension-label s2) m1))))
+      (generix.jewel:jewel-sound :click)
+      t)))
+
+(defun workbench-split-focus-other (app)
+  "Toggle keyboard focus between primary and secondary split panes."
+  (unless (workbench-split-open-p app)
+    (return-from workbench-split-focus-other nil))
+  (let* ((next (if (eq (workbench-focused-split app) :primary) :secondary :primary))
+         (target-mode (if (eq next :primary) (workbench-mode app) (workbench-split-mode app)))
+         (p (widget app :split-primary))
+         (s (widget app :split-secondary)))
+    (setf (workbench-focused-split app) next)
+    (focus-mode-workspace app target-mode)
+    (when p (ui-invalidate p))
+    (when s (ui-invalidate s))
+    next))
+
+(defun workbench-quick-split-right (app)
+  "Open a vertical side-by-side split with the most recently used other mode (or Notes / Side2 / Editor),
+or toggle split direction between :RIGHT and :BELOW when already open."
+  (if (workbench-split-open-p app)
+      (let* ((next-dir (if (eq (workbench-split-direction app) :right) :below :right))
+             (smode (workbench-split-mode app))
+             (spec (find smode (published-modes app) :key #'extension-id)))
+        (%apply-split-direction app next-dir :uncollapse t)
+        (ui-invalidate (ui-app-root app) :layout t)
+        (status app (format nil "Split ~A: ~A"
+                            (if (eq next-dir :right) "right" "below")
+                            (if spec (extension-label spec) smode)))
+        (generix.jewel:jewel-sound :click)
+        t)
+      (let* ((primary (workbench-mode app))
+             (prev (previous-workbench-mode app))
+             (candidate
+               (cond
+                 ((and prev (not (eq prev primary)) (find-workbench-mode prev)) prev)
+                 ((and (not (eq primary :notes)) (find-workbench-mode :notes)) :notes)
+                 ((and (not (eq primary :side2)) (find-workbench-mode :side2)) :side2)
+                 ((and (not (eq primary :code)) (find-workbench-mode :code)) :code)
+                 (t (let ((other (find-if (lambda (spec) (not (eq (extension-id spec) primary)))
+                                          (published-modes app))))
+                      (and other (extension-id other)))))))
+        (when candidate
+          (workbench-split-open app candidate :direction :right)))))
 (defun (setf drawer-open-p) (open app)
   (let ((split (widget app :inner)) (root (ui-app-root app)))
     (unless (eq (not open) (generix.ui::split-collapsed-p split))
@@ -1224,6 +1628,10 @@ One column stays free for the cursor after the last character of a row."
     (toggle-notes-sidebar "Alt+P / Ctrl+Shift+N" "Show or hide the Notes page sidebar (centers prose)")
     (toggle-zen-mode "F11 / Ctrl+Shift+Z" "Zen mode: hide/restore Rail, Drawer, and Notes sidebar together")
     (toggle-drawer "Ctrl+\\" "Show or hide the context drawer")
+    (workbench-split-open "Ctrl+Alt+V" "Quick Split Right with recent/Notes mode (or toggle Right / Below)")
+    (workbench-split-focus-other "Ctrl+Alt+O" "Focus the other workspace split pane")
+    (workbench-split-swap "Ctrl+Alt+X" "Swap primary and secondary split panes")
+    (workbench-split-close "Ctrl+Alt+W" "Close the active workspace split pane")
     (send-to-lisp-shell "Ctrl+Shift+G" "Send Editor selection/form/line to Lisp Shell (glish)")
     (ed:editor-zoom-in "Ctrl+= / - / 0" "Zoom editor, notes, or terminal font in / out / reset")
     (workbench-evaluate "Ctrl+Enter" "Evaluate form at point (or toggle Markdown [ ] checkbox in Notes)")
@@ -2019,8 +2427,25 @@ One column stays free for the cursor after the last character of a row."
       (when (and (= 12 clean) (member ks '(#x62 #x42)))
         (toggle-slim-rail app)
         (return-from app-handle-key t))
+      ;; Ctrl+Alt+O focuses the other split pane
+      (when (and (= 12 clean) (member ks '(#x6f #x4f)))
+        (workbench-split-focus-other app)
+        (return-from app-handle-key t))
+      ;; Ctrl+Alt+W closes the active split pane
+      (when (and (= 12 clean) (member ks '(#x77 #x57)))
+        (workbench-split-close app)
+        (return-from app-handle-key t))
+      ;; Ctrl+Alt+X swaps primary and secondary split panes
+      (when (and (= 12 clean) (member ks '(#x78 #x58)))
+        (workbench-split-swap app)
+        (return-from app-handle-key t))
+      ;; Ctrl+Alt+V opens a quick side-by-side split (or toggles right/below)
+      (when (and (= 12 clean) (member ks '(#x76 #x56)))
+        (workbench-quick-split-right app)
+        (return-from app-handle-key t))
       ;; Alt+P or Ctrl+Shift+N toggles Notes page sidebar
-      (when (and (eq :notes (workbench-mode app))
+      (when (and (or (eq :notes (workbench-mode app))
+                     (eq :notes (workbench-split-mode app)))
                  (or (and (= 8 clean) (member ks '(#x70 #x50)))
                      (and (= 5 clean) (member ks '(#x6e #x4e)))))
         (toggle-notes-sidebar app)
@@ -2028,7 +2453,10 @@ One column stays free for the cursor after the last character of a row."
     (let ((spec (find (format-key-chord mods ks) (published-modes app)
                       :test #'string-equal :key #'extension-key-chord)))
       (when spec (select-mode app (extension-id spec)) (return-from app-handle-key t))))
-  (call-next-method))
+  (multiple-value-prog1 (call-next-method)
+    (when (workbench-split-open-p app)
+      (let ((slot (%split-slot-of-node app (ui-focused-node (ui-app-root app)))))
+        (when slot (%set-focused-split app slot))))))
 
 (defun buffers-pane (app)
   (let ((path (control app 'ui-text-input :path)))
@@ -2111,52 +2539,68 @@ One column stays free for the cursor after the last character of a row."
   (when (extension-error-p app)
     (setf (extension-error-p app) nil)
     (status app "Ready"))
-  (let* ((modes (list-workbench-modes)) (drawers (list-workbench-drawers))
-         (center (widget app :center)) (right (widget app :right))
-         (focus (ui-focused-node (ui-app-root app)))
-         (old (nth (ui-selected-index center) (published-modes app)))
-         (drawer (nth (ui-selected-index right) (published-drawers app)))
-         (index (or (and old (position (extension-id old) modes :key #'extension-id))
-                    (position :code modes :key #'extension-id) 0))
-         (draw-index (or (and drawer (position (extension-id drawer) drawers :key #'extension-id)) 0))
-         (views (mapcar (lambda (spec) (extension-view app spec t)) modes))
-         (drawer-views (mapcar (lambda (spec) (extension-view app spec nil)) drawers)))
-    (dolist (spec (append (published-modes app) (published-drawers app)))
-      (unless (or (member spec modes) (member spec drawers))
-        (let ((button (third (gethash spec (extension-views app)))))
-          (when (and button (eq button (widget app (ui-id button)))) (remhash (ui-id button) (widgets app))))
-        (remhash spec (extension-views app))))
-    (setf (published-modes app) modes (published-drawers app) drawers
-          (badge-specs app) (remove-if-not #'extension-badge-fn (append modes drawers))
-          (slot-value right 'generix.ui::titles) (mapcar #'extension-label drawers))
-    (clrhash (badge-values app))
-    (ui-rebuild-children (widget app :actions) (mapcar #'second views))
-    (ui-rebuild-children center (mapcar #'first views))
-    (ui-rebuild-children right (mapcar #'first drawer-views))
-    (ui-rebuild-children
-     (widget app :rail)
-     (append
-      (loop with separated = nil for spec in modes for view in views
-            when (and (not separated) (>= (extension-order spec) 50))
-              collect (progn (setf separated t) (make-instance 'rail-divider :min-h 2))
-            collect (third view))
-      (rail-pin-nodes app)))
-    (setf (slot-value right 'generix.ui::index) draw-index
-          (slot-value center 'generix.ui::index) index
-          (slot-value (widget app :actions) 'generix.ui::index) index)
-    (when (and old (not (eq old (nth index modes))))
-      (call-extension old (extension-on-leave old) app)
-      (setf (ui-selected-index center) index))
-    (when (and drawer (nth draw-index drawers) (not (eq drawer (nth draw-index drawers))))
-      (setf (ui-selected-index right) draw-index))
-    (refresh-extension-badges app)
-    ;; A studio laid out before a live reload gets the machined header now.
-    (let ((header (ui-parent (widget app :actions))))
-      (when (and header (eq (type-of header) 'ui-hstack)) (change-class header 'workbench-header))
-      (when (typep header 'workbench-header) (setf (header-app header) app)))
-    (generix.ui::repair-root (ui-app-root app))
-    (when (and focus (eq old (nth index modes))) (ui-focus (ui-app-root app) focus))
-    (ui-invalidate (ui-app-root app) :layout t)))
+  (let* ((saved-split-mode (workbench-split-mode app))
+         (saved-split-dir (workbench-split-direction app))
+         (saved-split-focus (workbench-focused-split app)))
+    (when saved-split-mode
+      (%restore-stashed-split-pane app))
+    (let* ((modes (list-workbench-modes)) (drawers (list-workbench-drawers))
+           (center (widget app :center)) (right (widget app :right))
+           (focus (ui-focused-node (ui-app-root app)))
+           (old (nth (ui-selected-index center) (published-modes app)))
+           (drawer (nth (ui-selected-index right) (published-drawers app)))
+           (index (or (and old (position (extension-id old) modes :key #'extension-id))
+                      (position :code modes :key #'extension-id) 0))
+           (draw-index (or (and drawer (position (extension-id drawer) drawers :key #'extension-id)) 0))
+           (views (mapcar (lambda (spec) (extension-view app spec t)) modes))
+           (drawer-views (mapcar (lambda (spec) (extension-view app spec nil)) drawers)))
+      (dolist (spec (append (published-modes app) (published-drawers app)))
+        (unless (or (member spec modes) (member spec drawers))
+          (let ((button (third (gethash spec (extension-views app)))))
+            (when (and button (eq button (widget app (ui-id button)))) (remhash (ui-id button) (widgets app))))
+          (remhash spec (extension-views app))))
+      (setf (published-modes app) modes (published-drawers app) drawers
+            (badge-specs app) (remove-if-not #'extension-badge-fn (append modes drawers))
+            (slot-value right 'generix.ui::titles) (mapcar #'extension-label drawers))
+      (clrhash (badge-values app))
+      (ui-rebuild-children (widget app :actions) (mapcar #'second views))
+      (ui-rebuild-children center (mapcar #'first views))
+      (ui-rebuild-children right (mapcar #'first drawer-views))
+      (ui-rebuild-children
+       (widget app :rail)
+       (append
+        (loop with separated = nil for spec in modes for view in views
+              when (and (not separated) (>= (extension-order spec) 50))
+                collect (progn (setf separated t) (make-instance 'rail-divider :min-h 2))
+              collect (third view))
+        (rail-pin-nodes app)))
+      (setf (slot-value right 'generix.ui::index) draw-index
+            (slot-value center 'generix.ui::index) index
+            (slot-value (widget app :actions) 'generix.ui::index) index)
+      (when (and old (not (eq old (nth index modes))))
+        (call-extension old (extension-on-leave old) app)
+        (setf (ui-selected-index center) index))
+      (when (and drawer (nth draw-index drawers) (not (eq drawer (nth draw-index drawers))))
+        (setf (ui-selected-index right) draw-index))
+      ;; Preserve an open workspace split across mode/extension rebuilds.
+      (when saved-split-mode
+        (let ((sidx (position saved-split-mode modes :key #'extension-id)))
+          (if (and sidx (/= sidx index))
+              (%mount-secondary-split-pane app saved-split-mode sidx saved-split-dir saved-split-focus)
+              (let ((ws (widget app :workspace-split)))
+                (setf (workbench-focused-split app) :primary)
+                (when ws
+                  (setf (generix.ui::split-collapsed-p ws) t
+                        (slot-value ws 'position) nil
+                        (split-laid-extent ws) 0))))))
+      (refresh-extension-badges app)
+      ;; A studio laid out before a live reload gets the machined header now.
+      (let ((header (ui-parent (widget app :actions))))
+        (when (and header (eq (type-of header) 'ui-hstack)) (change-class header 'workbench-header))
+        (when (typep header 'workbench-header) (setf (header-app header) app)))
+      (generix.ui::repair-root (ui-app-root app))
+      (when (and focus (eq old (nth index modes))) (ui-focus (ui-app-root app) focus))
+      (ui-invalidate (ui-app-root app) :layout t))))
 
 (defun refresh-workbench-extensions ()
   "Reconcile the retained trees of open and stowed Workbenches on the UI thread."
@@ -2256,7 +2700,14 @@ One column stays free for the cursor after the last character of a row."
                            :children (list (drawer :inspect inspection) (drawer :debug debugger)
                                            (drawer :buffers (buffers-pane app)) (drawer :system explorer)
                                            (drawer :output (control app 'ui-table :output :headers '("Evaluations"))))))
-           (inner (control app 'drawer-split :inner :app app :weight 1 :children (list center right)))
+           (primary-frame (control app 'split-pane-frame :split-primary :app app :slot :primary
+                                   :min-w 80 :min-h 60 :children (list center)))
+           (secondary-frame (control app 'split-pane-frame :split-secondary :app app :slot :secondary
+                                     :min-w 80 :min-h 60))
+           (workspace-split (control app 'workspace-split :workspace-split :app app
+                                     :orientation :horizontal :collapsed-p t :min-w 240 :weight 1
+                                     :children (list primary-frame secondary-frame)))
+           (inner (control app 'drawer-split :inner :app app :weight 1 :children (list workspace-split right)))
            (rail (control app 'mode-rail :rail))
            (actions
              (control app 'deck :actions :children
@@ -2338,12 +2789,18 @@ A live reload calls this for a window that was laid out by an earlier version."
                      (t :code)))
          (open (if studio (drawer-open-p app) (not (overlay-p app))))
          (rmode (if studio (rail-mode app) :full))
+         (smode (and studio (workbench-split-mode app)))
+         (sdir (if studio (workbench-split-direction app) :right))
          (text (let ((badge (widget app :status))) (if badge (ui-label-text badge) "Ready")))
          (view (workbench-code app))
          (buffer (and (slot-boundp view 'buffer) (code-buffer view)))
          (shell (and (shell-model app) (ui-parent (generix.shell::shell-view (shell-model app))))))
     ;; The notebook's widgets go with the old tree. Unsynced notes are sent first.
     (when (notes-model app) (close-notes app))
+    (setf (workbench-split-mode app) nil
+          (split-stashed-index app) nil
+          (split-stashed-pane app) nil
+          (workbench-focused-split app) :primary)
     (clrhash (widgets app))
     (clrhash (extension-views app))
     (clrhash (core-panes app))
@@ -2365,6 +2822,8 @@ A live reload calls this for a window that was laid out by an earlier version."
     (setf (drawer-open-p app) open
           (rail-mode app) rmode)
     (select-mode app mode)
+    (when (and smode (not (eq smode mode)) (find-workbench-mode smode))
+      (workbench-split-open app smode :direction sdir))
     (ui-invalidate root :layout t)
     app))
 
@@ -2376,11 +2835,20 @@ A live reload calls this for a window that was laid out by an earlier version."
   (ensure-studio app)
   (refresh-file-indicator app)
   (let ((spec (nth (ui-selected-index (widget app :center)) (published-modes app))))
-    (when (extension-poll-fn spec) (call-extension spec (extension-poll-fn spec) app)))
+    (when (and spec (extension-poll-fn spec))
+      (call-extension spec (extension-poll-fn spec) app)))
+  (let ((smode (workbench-split-mode app)))
+    (when smode
+      (dolist (sspec (published-modes app))
+        (when (eq smode (extension-id sspec))
+          (when (extension-poll-fn sspec)
+            (call-extension sspec (extension-poll-fn sspec) app))
+          (return)))))
   ;; Keep background terminal PTYs drained even while editing in another mode (0 B when idle).
-  (let ((mode (workbench-mode app)))
-    (unless (eq mode :lisp-shell) (poll-terminal-host app :lisp-shell))
-    (unless (eq mode :terminal) (poll-terminal-host app :terminal)))
+  (let ((mode (workbench-mode app))
+        (smode (workbench-split-mode app)))
+    (unless (or (eq mode :lisp-shell) (eq smode :lisp-shell)) (poll-terminal-host app :lisp-shell))
+    (unless (or (eq mode :terminal) (eq smode :terminal)) (poll-terminal-host app :terminal)))
   (refresh-extension-badges app)
   (sync-super-state app)
   (let ((model (shell-model app)))
