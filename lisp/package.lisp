@@ -451,6 +451,8 @@
   (:export
    #:load-font-library
    #:ensure-fonts-loaded
+   #:reload-fonts
+   #:active-font-paths
    #:mono-font-handle
    #:font-metrics
    #:*ui-font-use-mono-p*

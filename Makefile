@@ -41,7 +41,7 @@ GBC_TEST_ROM := $(BUILD_DIR)/test_rom.gbc
 GBC_TEST_SYM := $(BUILD_DIR)/test_rom.sym
 GBC_AVAILABLE := $(shell test -f $(SAMEBOY_DIR)/Core/gb.h && test -f $(SAMEBOY_DIR)/build/lib/libsameboy.so && echo yes)
 
-.PHONY: all mock wlroots font pty term side2 side2-mock gbc gbc-test-rom test-side2 test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-studio test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-studio test-chroma-exprs test-chroma-entities test-chroma-game test-chroma-semantic test-chroma check-wlroots-deps check-font-deps build-container bazzite-build bazzite-rebuild-image bazzite-run-nested bazzite-run-standalone lem-container lem-rebuild-image lem-install test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
+.PHONY: all mock wlroots font install-fonts pty term side2 side2-mock gbc gbc-test-rom test-side2 test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-studio test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-studio test-chroma-exprs test-chroma-entities test-chroma-game test-chroma-semantic test-chroma check-wlroots-deps check-font-deps build-container bazzite-build bazzite-rebuild-image bazzite-run-nested bazzite-run-standalone lem-container lem-rebuild-image lem-install test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
 
 all: mock wlroots font pty term side2 gbc
 
@@ -107,6 +107,17 @@ $(WLROOTS_SO): $(WLROOTS_OBJ)
 	$(CC) $(LDFLAGS) -o $@.tmp $^ $(WLR_LIBS) && mv -f $@.tmp $@
 
 font: $(FONT_SO)
+
+GENERIX_FONT_REPO ?= $(firstword $(wildcard $(CURDIR)/../generix-font $(HOME)/Repos/lilac/generix-font $(HOME)/Repos/cl-lilac/generix-font))
+
+install-fonts:
+	@if [ -n "$(GENERIX_FONT_REPO)" ] && [ -f "$(GENERIX_FONT_REPO)/Makefile" ]; then \
+		$(MAKE) -C "$(GENERIX_FONT_REPO)" install; \
+	else \
+		echo "generix-font repo not found locally. Clone and install with:" >&2; \
+		echo "  git clone https://github.com/cl-LILAC/generix-font.git ../generix-font && make install-fonts" >&2; \
+		exit 1; \
+	fi
 
 $(FONT_SO): c/font_ft.c | $(BUILD_DIR)
 	@$(MAKE) --no-print-directory check-font-deps

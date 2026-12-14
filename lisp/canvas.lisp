@@ -84,6 +84,8 @@
 (defvar *ui-font-use-mono-p* nil)
 (defvar *mono-font-path* nil)
 (defvar *mono-bold-font-path* nil)
+(defvar *ui-font-path* nil)
+(defvar *ui-bold-font-path* nil)
 (defvar *font-fallbacks* nil)
 (defvar *mono-fonts-by-size* (make-hash-table :test #'eql))
 (defvar *mono-bold-fonts-by-size* (make-hash-table :test #'eql))
@@ -167,9 +169,33 @@
         (let ((path (uiop:parse-native-namestring (subseq out (1+ separator)))))
           (when (probe-file path) (uiop:native-namestring path)))))))
 
-(defun %find-font-path (candidates fc-patterns)
-  "Find the first existing font path in CANDIDATES, falling back to Fontconfig FC-PATTERNS."
-  (or (find-if #'probe-file candidates)
+(defun %generix-font-candidates (filename)
+  "Return ordered candidate paths for a bespoke Generix CADR font FILENAME."
+  (let* ((env-dir (uiop:getenv "GENERIX_FONT_DIR"))
+         (home (user-homedir-pathname))
+         (paths nil))
+    (flet ((add (p) (when p (push (uiop:native-namestring p) paths))))
+      (when (and env-dir (plusp (length env-dir)))
+        (let ((dir (uiop:ensure-directory-pathname env-dir)))
+          (add (merge-pathnames filename dir))
+          (add (merge-pathnames (format nil "TTF/~A" filename) dir))
+          (add (merge-pathnames (format nil "dist/TTF/~A" filename) dir))))
+      (add (merge-pathnames (format nil ".local/share/fonts/generix-font/~A" filename) home))
+      (add (format nil "/usr/local/share/fonts/generix-font/~A" filename))
+      (add (format nil "/usr/share/fonts/generix-font/~A" filename))
+      (add (format nil "../generix-font/dist/TTF/~A" filename))
+      (add (merge-pathnames (format nil "Repos/lilac/generix-font/dist/TTF/~A" filename) home))
+      (add (merge-pathnames (format nil "Repos/cl-lilac/generix-font/dist/TTF/~A" filename) home)))
+    (nreverse paths)))
+
+(defun %find-font-path (candidates fc-patterns &optional preferred-files preferred-fc-pairs)
+  "Find the first existing font path: PREFERRED-FILES, exact PREFERRED-FC-PAIRS,
+CANDIDATES, then Fontconfig FC-PATTERNS."
+  (or (find-if #'probe-file preferred-files)
+      (loop for (pat . exact) in preferred-fc-pairs
+            for hit = (%fc-match-font pat exact)
+            when hit return hit)
+      (find-if #'probe-file candidates)
       (loop for pat in fc-patterns
             for hit = (%fc-match-font pat)
             when hit return hit)))
@@ -240,25 +266,36 @@
     (error () nil)))
 
 (defun ensure-fonts-loaded (&optional (lib-path "build/libgenerix_font.so"))
+  "Ensure the FreeType2 font library and Generix font faces are loaded, preferring Generix CADR."
   (when (and (not *font-regular*) (load-font-library lib-path))
     (let ((fallbacks
             ;; A running image may still have the original ASCII-only DSO.
             (when (%unicode-font-available-p) (%installed-fallbacks)))
           (mono      (%find-font-path *candidate-mono-fonts*
                                       '("Hack:style=Regular" "DejaVu Sans Mono:style=Regular"
-                                        "monospace:style=Regular" "monospace")))
+                                        "monospace:style=Regular" "monospace")
+                                      (%generix-font-candidates "GenerixCADRMono-Regular.ttf")
+                                      '(("Generix CADR Mono:style=Regular" . "Generix CADR Mono"))))
           (mono-bold (%find-font-path *candidate-mono-bold-fonts*
                                       '("Hack:style=Bold" "DejaVu Sans Mono:style=Bold"
-                                        "monospace:style=Bold")))
+                                        "monospace:style=Bold")
+                                      (%generix-font-candidates "GenerixCADRMono-Bold.ttf")
+                                      '(("Generix CADR Mono:style=Bold" . "Generix CADR Mono"))))
           (ui        (%find-font-path *candidate-ui-fonts*
                                       '("DejaVu Sans:style=Regular" "Liberation Sans:style=Regular"
                                         "Noto Sans:style=Regular" "sans-serif:style=Regular"
-                                        "sans-serif")))
+                                        "sans-serif")
+                                      (%generix-font-candidates "GenerixCADRUI-Regular.ttf")
+                                      '(("Generix CADR UI:style=Regular" . "Generix CADR UI"))))
           (ui-bold   (%find-font-path *candidate-ui-bold-fonts*
                                       '("DejaVu Sans:style=Bold" "Liberation Sans:style=Bold"
-                                        "Noto Sans:style=Bold" "sans-serif:style=Bold"))))
+                                        "Noto Sans:style=Bold" "sans-serif:style=Bold")
+                                      (%generix-font-candidates "GenerixCADRUI-Bold.ttf")
+                                      '(("Generix CADR UI:style=Bold" . "Generix CADR UI")))))
       (setf *mono-font-path* mono
             *mono-bold-font-path* mono-bold
+            *ui-font-path* ui
+            *ui-bold-font-path* ui-bold
             *font-fallbacks* fallbacks)
       (when mono
         (setf *font-regular*    (%open-ft-checked mono 13 fallbacks)
@@ -274,6 +311,44 @@
       (when *font-mono-bold*
         (setf (gethash 13 *mono-bold-fonts-by-size*) *font-mono-bold*))))
   (not (null *font-regular*)))
+
+(defun active-font-paths ()
+  "Return a plist of the resolved font file paths currently active in Generix."
+  (list :mono *mono-font-path*
+        :mono-bold *mono-bold-font-path*
+        :ui *ui-font-path*
+        :ui-bold *ui-bold-font-path*))
+
+(defun reload-fonts (&optional (lib-path "build/libgenerix_font.so"))
+  "Close all cached FreeType handles and re-resolve Generix fonts live without restarting."
+  (let ((seen (make-hash-table :test #'eql)))
+    (flet ((close-once (sap)
+             (when (and sap (sb-sys:system-area-pointer-p sap)
+                        (not (sb-sys:sap= sap (sb-sys:int-sap 0))))
+               (let ((addr (sb-sys:sap-int sap)))
+                 (unless (gethash addr seen)
+                   (setf (gethash addr seen) t)
+                   (%ft-close sap))))))
+      (maphash (lambda (k v) (declare (ignore k)) (close-once v)) *mono-fonts-by-size*)
+      (maphash (lambda (k v) (declare (ignore k)) (close-once v)) *mono-bold-fonts-by-size*)
+      (dolist (f (list *font-regular* *font-large* *font-mono-bold* *font-mono-small*
+                       *font-ui-regular* *font-ui-bold* *font-ui-small*))
+        (close-once f))))
+  (clrhash *mono-fonts-by-size*)
+  (clrhash *mono-bold-fonts-by-size*)
+  (setf *font-regular* nil
+        *font-large* nil
+        *font-mono-bold* nil
+        *font-mono-small* nil
+        *font-ui-regular* nil
+        *font-ui-bold* nil
+        *font-ui-small* nil
+        *mono-font-path* nil
+        *mono-bold-font-path* nil
+        *ui-font-path* nil
+        *ui-bold-font-path* nil
+        *font-fallbacks* nil)
+  (ensure-fonts-loaded lib-path))
 
 (defun mono-font-handle (px-size &key bold-p)
   "Return a cached FreeType monospace font handle at PX-SIZE (clamped 8..36), or NIL if unavailable."

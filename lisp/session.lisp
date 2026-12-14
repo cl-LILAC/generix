@@ -2013,6 +2013,25 @@ error inside rendering/input NEVER kills the compositor, Wayland clients, or :40
                          :timeout-ms 3000))
     loaded))
 
+(define-command reload-desktop-fonts ((ignored presentation-object))
+    (:keybinding nil)
+  "Re-resolve FreeType font faces (preferring Generix CADR) and repaint the desktop live."
+  (declare (ignore ignored))
+  (let* ((ok (generix.canvas:reload-fonts))
+         (paths (generix.canvas:active-font-paths))
+         (mono (getf paths :mono))
+         (ui (getf paths :ui)))
+    (when *active-session*
+      (%mark-all-native-dirty *active-session*)
+      (push-notification
+       :app-name "generix-font"
+       :summary (if ok "Desktop Fonts Reloaded" "Font Reload Fallback")
+       :body (format nil "Mono: ~A | UI: ~A"
+                     (if mono (file-namestring mono) "bitmap")
+                     (if ui (file-namestring ui) "bitmap"))
+       :timeout-ms 3500))
+    paths))
+
 (defun run-nested-session (&key (width 1280) (height 720) (repl-port 4005))
   "Launch generix nested inside an existing Wayland desktop (clean daily-driver workspace)."
   (let ((session (make-workspace-session :nested-p t :headless-p nil

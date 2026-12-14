@@ -469,11 +469,37 @@ ENDFONT" out)
     (capture-session-png session "build/ui-toolkit-demo.png")
     (cross-foreign-window session win root slider)))
 
+(defun font-discovery-test ()
+  (let* ((tmp (uiop:ensure-directory-pathname
+               (format nil "/tmp/generix-font-test-~D/" (get-universal-time))))
+         (ref-mono (generix.canvas::%find-font-path generix.canvas::*candidate-mono-fonts* '("monospace")))
+         (ref-ui   (generix.canvas::%find-font-path generix.canvas::*candidate-ui-fonts* '("sans-serif")))
+         (saved-env (uiop:getenv "GENERIX_FONT_DIR")))
+    (unwind-protect
+         (progn
+           (ensure-directories-exist (merge-pathnames "GenerixCADRMono-Regular.ttf" tmp))
+           (dolist (pair (list (cons "GenerixCADRMono-Regular.ttf" ref-mono)
+                               (cons "GenerixCADRMono-Bold.ttf" ref-mono)
+                               (cons "GenerixCADRUI-Regular.ttf" ref-ui)
+                               (cons "GenerixCADRUI-Bold.ttf" ref-ui)))
+             (uiop:copy-file (cdr pair) (merge-pathnames (car pair) tmp)))
+           (setf (uiop:getenv "GENERIX_FONT_DIR") (uiop:native-namestring tmp))
+           (check "reload-fonts resolves Generix CADR files from GENERIX_FONT_DIR"
+             (and (reload-fonts)
+                  (let ((paths (active-font-paths)))
+                    (and (search "GenerixCADRMono-Regular.ttf" (or (getf paths :mono) ""))
+                         (search "GenerixCADRMono-Bold.ttf" (or (getf paths :mono-bold) ""))
+                         (search "GenerixCADRUI-Regular.ttf" (or (getf paths :ui) ""))
+                         (search "GenerixCADRUI-Bold.ttf" (or (getf paths :ui-bold) "")))))))
+      (setf (uiop:getenv "GENERIX_FONT_DIR") (or saved-env ""))
+      (reload-fonts)
+      (uiop:delete-directory-tree tmp :validate t :if-does-not-exist :ignore))))
+
 (with-checks ("UI toolkit")
   (let* ((capture (uiop:getenvp "GENERIX_UI_CAPTURE"))
          (s (make-workspace-session :library (if capture "build/libhal_wlroots.so" "build/libhal_mock.so")
                                     :headless-p t :nested-p nil :width 760 :height 540
                                     :launch-listener-p nil :launch-inspector-p nil)))
     (unwind-protect
-         (if capture (capture-demo s) (progn (clip-tests) (unicode-tests) (fallback-test) (session-tests s)))
+         (if capture (capture-demo s) (progn (clip-tests) (unicode-tests) (fallback-test) (font-discovery-test) (session-tests s)))
       (destroy-desktop-session s))))
