@@ -597,7 +597,7 @@ Accepts a GBC-MACHINE, GBC-STUDIO-APP, integer rate, or keyword (:1x/:2x/:4x/:no
               (when (and (<= px lx) (< lx (+ px 48)))
                 (gbc-toggle-layer m (svref *pd-layer-pill-bits* i))
                 (setf (%pd-view-dirty-p node) t)
-                (ui-mark-dirty node)
+                (ui-invalidate node)
                 (return-from ui-handle-pointer t)))))
         ;; Row 2: RAM Search Action Buttons (y in [32..52))
         (let ((row2 (+ pad 26)))
@@ -610,7 +610,7 @@ Accepts a GBC-MACHINE, GBC-STUDIO-APP, integer rate, or keyword (:1x/:2x/:4x/:no
                         (ram-search-reset srch m)
                         (ram-search-filter srch m op)))
                   (setf (%pd-view-dirty-p node) t)
-                  (ui-mark-dirty node)
+                  (ui-invalidate node)
                   (return-from ui-handle-pointer t))))))
         ;; Candidate rows (click to add to watch)
         (let ((cand-y (+ pad 68))
@@ -622,7 +622,7 @@ Accepts a GBC-MACHINE, GBC-STUDIO-APP, integer rate, or keyword (:1x/:2x/:4x/:no
                    (addr (aref (%pd-view-cand-addrs node) idx)))
               (ram-watch-add watch addr :width (ram-search-width srch))
               (setf (%pd-view-dirty-p node) t)
-              (ui-mark-dirty node)
+              (ui-invalidate node)
               (return-from ui-handle-pointer t))))))))
 
 ;;; ---------------------------------------------------------------------------

@@ -31,11 +31,11 @@
 (defparameter *studio-view-modes* #(:debug :play :blinkenlights)
   "Ordered GBC Studio display modes: full debugger, expanded play view, and Blinkenlights live front panel.")
 
-(defparameter *studio-tabs* #(:cpu :vram :oam :memory :breaks)
-  "Ordered inspector tab keywords matching the 5-tab UI-TAB-VIEW.")
+(defparameter *studio-tabs* #(:cpu :vram :oam :memory :breaks :search :cdl)
+  "Ordered inspector tab keywords matching the 7-tab UI-TAB-VIEW.")
 
-(defparameter *studio-tab-titles* '("CPU" "VRAM" "OAM" "Memory" "Breaks")
-  "Display titles for the 5 inspector tabs.")
+(defparameter *studio-tab-titles* '("CPU" "VRAM" "OAM" "Memory" "Breaks" "RAM" "CDL")
+  "Display titles for the 7 inspector tabs.")
 
 (defparameter *studio-palette-modes* #(:auto :grayscale :bg :obj)
   "Tileset preview palette modes cycled by the VRAM header button.")
@@ -440,8 +440,9 @@
    (picker-scan-cache   :initform nil :accessor %studio-picker-scan-cache)
    (picker-selected     :initform nil :accessor %studio-picker-selected)
    (picker-last-clicked :initform nil :accessor %studio-picker-last-clicked)
-   ;; Rewind ring buffer & Linux evdev gamepad state (0 B when paused/idle)
+   ;; Rewind ring buffer, fast-forward & Linux evdev gamepad state (0 B when paused/idle)
    (rewind-buffer       :initform nil :accessor studio-rewind-buffer)
+   (fast-forward-rate   :initform 1   :accessor %studio-fast-forward-rate)
    (kbd-key-mask        :initform 0   :accessor %studio-kbd-key-mask)
    (pad-key-mask        :initform 0   :accessor %studio-pad-key-mask)
    (widget-table        :initform (make-hash-table :test #'equal) :reader %studio-widgets))
@@ -450,7 +451,7 @@
 (declaim (ftype function %studio-sync %studio-select-object %studio-toggle-bp-at-pc
                          %studio-toggle-bp-at-addr %studio-jump-memory
                          %studio-apply-symbol-filter %studio-handle-shortcut
-                         %studio-rewind-step
+                         %studio-rewind-step %studio-cycle-fast-forward
                          gbc-studio-open-rom-picker gbc-studio-close-rom-picker
                          gbc-studio-picker-navigate gbc-studio-picker-select
                          gbc-studio-set-view-mode gbc-studio-cycle-view-mode))
@@ -835,6 +836,8 @@
      t)
     ((and (zerop (logand mods #x4C)) (= ks #xFF08)) ; Backspace -> Rewind one snapshot
      (%studio-rewind-step app) t)
+    ((and (zerop (logand mods #x4C)) (= ks #xFF09)) ; Tab -> Cycle Fast-Forward (1x/2x/4x)
+     (%studio-cycle-fast-forward app) t)
     (t nil)))
 
 (defmethod ui-repeatable-key-p ((node ui-gbc-screen) ks mods)
@@ -2028,6 +2031,12 @@ When SELECT is true (default), selects the hit live object on APP."
           (ui-invalidate run-btn))))
     (%studio-set-label app :btn-scale (if (integerp sc) (format nil "SCALE ~Dx" sc) "SCALE AUTO"))
     (%studio-set-label app :btn-mute (if (and m (gbc-audio-muted-p m)) "MUTE" "SFX"))
+    (let* ((ff (or (%studio-fast-forward-rate app) 1))
+           (ff-btn (%studio-widget app :btn-ff)))
+      (%studio-set-label app :btn-ff (case ff (2 "FF 2x") (4 "FF 4x") (otherwise "FF 1x")))
+      (when (and ff-btn (not (eq (> ff 1) (slot-value ff-btn 'generix.ui::latched))))
+        (setf (slot-value ff-btn 'generix.ui::latched) (> ff 1))
+        (ui-invalidate ff-btn)))
     (let* ((mcp-srv (and (boundp '*gbc-mcp-server*) (symbol-value '*gbc-mcp-server*)))
            (mcp-live (and mcp-srv (fboundp 'mcp-server-running-p)
                           (funcall 'mcp-server-running-p mcp-srv)))
@@ -2082,7 +2091,13 @@ When SELECT is true (default), selects the hit live object on APP."
       (let ((hv (%studio-widget app :hex-view)))
         (when hv (ui-invalidate hv))))
     (when (or force (and (eq (studio-view-mode app) :debug) (eq (studio-active-tab app) :breaks)))
-      (%studio-sync-breaks-tab app)))
+      (%studio-sync-breaks-tab app))
+    (when (or force (and (eq (studio-view-mode app) :debug) (eq (studio-active-tab app) :search)))
+      (let ((rv (%studio-widget app :ram-search-view)))
+        (when rv (ui-invalidate rv))))
+    (when (or force (and (eq (studio-view-mode app) :debug) (eq (studio-active-tab app) :cdl)))
+      (let ((cv (%studio-widget app :cdl-view)))
+        (when cv (ui-invalidate cv)))))
   app)
 
 (defun gbc-studio-set-view-mode (app mode)
@@ -2197,6 +2212,15 @@ and :BLINKENLIGHTS (live play + mainframe CPU/memory front panel)."
        (setf (studio-status-message app) "Rewind buffer empty")
        (%studio-sync app)
        nil))))
+
+(defun %studio-cycle-fast-forward (app)
+  "Cycle fast-forward emulation rate across 1x -> 2x -> 4x."
+  (let* ((cur (or (%studio-fast-forward-rate app) 1))
+         (next (case cur (1 2) (2 4) (otherwise 1))))
+    (setf (%studio-fast-forward-rate app) next
+          (studio-status-message app) (if (> next 1) (format nil "Fast-Forward ~Dx" next) "Speed 1x"))
+    (%studio-sync app)
+    next))
 
 (defun %studio-open-visual-editors ()
   "Open CHROMA Visual Studio if GENERIX.CHROMA is loaded."
@@ -2869,6 +2893,7 @@ already-selected ROM row, or clicking any directory), loads or enters it."
     (when (plusp steps)
       (let ((stopped nil)
             (rewinding nil)
+            (pad-ff nil)
             (rb (studio-rewind-buffer app)))
         ;; Poll optional Linux evdev gamepad (0 B allocation when absent/disabled)
         (when (and (fboundp 'gbc-gamepad-poll-mask) *gbc-gamepad-enabled-p*)
@@ -2878,20 +2903,24 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                 (setf (%studio-pad-key-mask app) pad-mask)
                 (setf (gbc-key-mask m) (logior (%studio-kbd-key-mask app) pad-mask))))
             (when (logbitp 0 extra-mask)
-              (setf rewinding t))))
-        (if (and rewinding rb (fboundp 'gbc-rewind-step-back))
-            (funcall 'gbc-rewind-step-back rb m)
-            (dotimes (i steps)
-              (let ((ev (gbc-step-frame m)))
-                (when (member (stop-reason ev) '(:breakpoint :watchpoint-read :watchpoint-write :error))
-                  (setf (gbc-running-p m) nil
-                        (studio-status-message app)
-                        (format nil "Hit ~A at $~4,'0X" (stop-reason ev) (stop-pc ev))
-                        stopped t)
-                  (ignore-errors (gbc-audio-stop m))
-                  (return))
-                (when (and rb (fboundp 'gbc-rewind-push))
-                  (funcall 'gbc-rewind-push rb m)))))
+              (setf rewinding t))
+            (when (logbitp 1 extra-mask)
+              (setf pad-ff t))))
+        (let* ((ff (max (or (%studio-fast-forward-rate app) 1) (if pad-ff 2 1)))
+               (run-steps (min 4 (* steps ff))))
+          (if (and rewinding rb (fboundp 'gbc-rewind-step-back))
+              (funcall 'gbc-rewind-step-back rb m)
+              (dotimes (i run-steps)
+                (let ((ev (gbc-step-frame m)))
+                  (when (member (stop-reason ev) '(:breakpoint :watchpoint-read :watchpoint-write :error))
+                    (setf (gbc-running-p m) nil
+                          (studio-status-message app)
+                          (format nil "Hit ~A at $~4,'0X" (stop-reason ev) (stop-pc ev))
+                          stopped t)
+                    (ignore-errors (gbc-audio-stop m))
+                    (return))
+                  (when (and rb (fboundp 'gbc-rewind-push))
+                    (funcall 'gbc-rewind-push rb m))))))
         (%studio-bump-revision app)
         (%studio-sync app :force stopped)))))
 
@@ -2974,6 +3003,7 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                           (btn :btn-reset "RESET" (lambda () (gbc-studio-reset app)))
                           (btn :btn-reload "RELOAD" (lambda () (gbc-studio-reload-rom app)))
                           (btn :btn-rewind "REWIND" (lambda () (%studio-rewind-step app)))
+                          (btn :btn-ff "FF 1x" (lambda () (%studio-cycle-fast-forward app)))
                           (btn :btn-mode "MODE: DEBUG" (lambda () (gbc-studio-cycle-view-mode app)))
                           (btn :btn-scale "SCALE 3x" (lambda () (%studio-cycle-scale app)))
                           (btn :btn-mute "SFX"
@@ -3140,13 +3170,29 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                          (reg (make-instance 'gbc-mono-strip :id :stop-event-1 :text ""))
                                          (reg (make-instance 'gbc-mono-strip :id :stop-event-2 :text ""))
                                          stop-chip))))
-             ;; Right Pane A: 5-Tab Inspector (visible in :debug mode)
+             ;; Tab 6: :search (RAM Search/Watch & PPU Layer Toggles)
+             (tab-search
+               (reg (make-instance 'ui-vstack :id :tab-search :padding 6 :gap 5
+                                   :children
+                                   (list (if (find-class 'ui-gbc-ram-search-view nil)
+                                             (reg (make-instance 'ui-gbc-ram-search-view
+                                                                 :id :ram-search-view :app app))
+                                             (make-instance 'ui-label :text "Power Debugger not loaded"))))))
+             ;; Tab 7: :cdl (Stage-1/2 Code/Data Logger & Lifter Workbench)
+             (tab-cdl
+               (reg (make-instance 'ui-vstack :id :tab-cdl :padding 6 :gap 5
+                                   :children
+                                   (list (if (find-class 'ui-gbc-cdl-view nil)
+                                             (reg (make-instance 'ui-gbc-cdl-view
+                                                                 :id :cdl-view :app app))
+                                             (make-instance 'ui-label :text "CDL Lifter not loaded"))))))
+             ;; Right Pane A: 7-Tab Inspector (visible in :debug mode)
              (tabs
                (reg (make-instance 'gbc-inspector-tabs
                                    :id :inspector-tabs :app app :min-w 360
                                    :titles *studio-tab-titles*
                                    :selected-index (or (position (studio-active-tab app) *studio-tabs*) 0)
-                                   :children (list tab-cpu tab-vram tab-oam tab-memory tab-breaks))))
+                                   :children (list tab-cpu tab-vram tab-oam tab-memory tab-breaks tab-search tab-cdl))))
              ;; Right Pane B: Blinkenlights Mainframe Front Panel (visible in :blinkenlights mode)
              (blinken-view
                (reg (make-instance 'ui-gbc-blinkenlights :id :blinken-view :app app)))

@@ -13,8 +13,9 @@
                             :defaults *load-truename*)))
   (asdf:load-asd (merge-pathnames "generix.asd" root))
   (asdf:load-system "generix/gbc-studio")
-  (unless (fboundp 'generix.gbc-studio:make-gbc-ram-search)
-    (load (merge-pathnames "apps/gbc-studio/power-debug.lisp" root))))
+  (let ((sym (find-symbol "MAKE-GBC-RAM-SEARCH" :generix.gbc-studio)))
+    (unless (and sym (fboundp sym))
+      (load (merge-pathnames "apps/gbc-studio/power-debug.lisp" root)))))
 
 (defpackage #:generix.gbc-power-debug-tests
   (:use #:cl #:generix.test-helpers #:generix.gbc-studio
@@ -291,7 +292,7 @@
   (register-gbc-power-debug-mcp-tools)
   (let* ((m (make-mock-gbc-machine))
          (srv (make-instance 'gbc-mcp-server :machine m))
-         (tool-names (mapcar (lambda (d) (gethash "name" d)) (gbc-mcp-tool-definitions))))
+         (tool-names (map 'list (lambda (d) (gethash "name" d)) (gbc-mcp-tool-definitions))))
     (run-check "gbc_ram_search and gbc_ppu_layers are registered in gbc-mcp-tool-definitions"
       (and (member "gbc_ram_search" tool-names :test #'string=)
            (member "gbc_ppu_layers" tool-names :test #'string=)))

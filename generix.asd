@@ -190,6 +190,7 @@
                  (:file "agentic")
                  (:file "mcp-server")
                  (:file "cdl-lifter")
+                 (:file "power-debug")
                  (:file "mcp-stdio")))))
 
 (asdf:defsystem "generix/image-studio"
@@ -247,6 +248,7 @@
                  (:file "goal-game")
                  (:file "scene-dsl")
                  (:file "studio-bridge")
+                 (:file "uge-audition")
                  (:file "visual-editors")
                  (:file "scenarios")
                  (:file "semantic-debug")))))
