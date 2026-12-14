@@ -1055,6 +1055,10 @@ Redefinition replaces live trees and preserves the user's layout preferences."
           (invoke-command 'reset-layout-hook hook)
           (invoke-command 'inspect-anything hook)))))
 
+(defvar *clock-click-fn* nil
+  "Optional hook function (ENGINE FP) called on left-click of :CLOCK-DISPLAY.
+When NIL, invokes TOGGLE-CALENDAR / OPEN-CALENDAR if registered, or cycles layout.")
+
 (define-panel-instrument :clock-display
   :width 108
   :documentation "Workstation clock, Wayland socket indicator, and active tiling layout."
@@ -1080,8 +1084,22 @@ Redefinition replaces live trees and preserves the user's layout preferences."
           (canvas-draw-text c lstr (+ x 16) (+ y 39) (bevel-ramp-fg cr) :font :mono-small)))))
   :click-fn
   (lambda (inst engine fp)
-    (declare (ignore inst engine fp))
-    (invoke-command 'switch-layout-mode :cycle)))
+    (declare (ignore inst))
+    (cond
+      ((functionp *clock-click-fn*)
+       (funcall *clock-click-fn* engine fp))
+      ((and (symbolp *clock-click-fn*) (fboundp *clock-click-fn*))
+       (funcall *clock-click-fn* engine fp))
+      (t
+       (let ((cal-cmd (or (loop for cmd in (list-commands)
+                                when (string-equal (symbol-name (command-name cmd)) "TOGGLE-CALENDAR")
+                                  return (command-name cmd))
+                          (loop for cmd in (list-commands)
+                                when (string-equal (symbol-name (command-name cmd)) "OPEN-CALENDAR")
+                                  return (command-name cmd)))))
+         (if cal-cmd
+             (invoke-command cal-cmd nil)
+             (invoke-command 'switch-layout-mode :cycle)))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 3b. PipeWire Audio Controller & Front Panel Volume Instrument

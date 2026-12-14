@@ -1,0 +1,484 @@
+;;;; Calendar, Clock & Agenda, reusable ui-calendar-grid, RFC 5545 .ics engine,
+;;;; and SilverBullet Daily Notes test suite.
+;;;; Run from repo root:
+;;;;   sbcl --noinform --non-interactive --load tests/test-calendar.lisp
+(require :asdf)
+(asdf:load-asd (truename "generix.asd"))
+(asdf:load-system :generix)
+(load (merge-pathnames "test-helpers.lisp" *load-truename*))
+
+(defpackage #:generix.calendar-tests
+  (:use #:cl #:generix.ui #:generix.windows #:generix.protocol #:generix.session
+        #:generix.tier1 #:generix.hal #:generix.front-panel #:generix.test-helpers)
+  (:local-nicknames (#:cal #:generix.calendar)
+                    (#:ag #:generix.agentic)
+                    (#:ed #:generix.editor)
+                    (#:dm #:generix.desktop-menu)))
+(in-package #:generix.calendar-tests)
+
+(defmacro check (label &body body) `(run-check ,label ,@body))
+
+(defun list-dir-names (dir)
+  (when (probe-file dir)
+    (mapcar #'file-namestring (uiop:directory-files dir))))
+
+;;; ---------------------------------------------------------------------------
+;;; 1. Unit Tests: Date Math, ui-calendar-grid, RFC 5545 .ics, RRULE, Daily Notes
+;;; ---------------------------------------------------------------------------
+
+(defun calendar-unit-tests (dir)
+  ;; Date math & leap years
+  (check "Gregorian leap year and month-length math handles century rules"
+    (and (calendar-leap-year-p 2024)
+         (not (calendar-leap-year-p 2026))
+         (not (calendar-leap-year-p 1900))
+         (calendar-leap-year-p 2000)
+         (= 29 (calendar-days-in-month 2024 2))
+         (= 28 (calendar-days-in-month 2026 2))
+         (= 0 (calendar-day-of-week 2026 12 13))  ; Sunday
+         (= 4 (calendar-day-of-week 2024 2 29)))) ; Thursday
+
+  (let* ((d1 (make-calendar-date 2026 12 31))
+         (d2 (calendar-date-shift d1 1))
+         (d0 (calendar-date-shift d1 -31)))
+    (check "calendar-date-shift crosses year/month boundaries cleanly"
+      (and (string= "2027-01-01" (calendar-date-iso d2))
+           (string= "2026-11-30" (calendar-date-iso d0))
+           (= 1 (calendar-date-diff d2 d1)))))
+
+  ;; Standalone ui-calendar-grid interactions (Sun..Sat & Mon..Sun, keyboard, double-click)
+  (let* ((activated nil)
+         (selected-count 0)
+         (today (make-calendar-date 2026 12 13))
+         (grid (make-instance 'ui-calendar-grid
+                 :today today :value today :week-start :sunday
+                 :action (lambda (g) (declare (ignore g)) (incf selected-count))
+                 :on-activate (lambda (g d) (declare (ignore g)) (setf activated d)))))
+    (ui-layout grid 0 0 320 260)
+    (check "ui-calendar-grid initializes with 42 day cells and header controls"
+      (and (= 45 (length (ui-children grid)))
+           (= 2026 (calendar-year grid))
+           (= 12 (calendar-month grid))
+           (calendar-date-equal today (ui-value grid))))
+    ;; Keyboard nav: right ('l'), down ('j'), left ('h'), up ('k'), PageDown, PageUp, 't', Enter
+    (ui-handle-key grid 0 #x6c 0 1) ; +1 -> Dec 14
+    (ui-handle-key grid 0 #x6a 0 1) ; +7 -> Dec 21
+    (check "ui-calendar-grid h/j/k/l navigation moves across days and weeks"
+      (string= "2026-12-21" (calendar-date-iso (ui-value grid))))
+    (ui-handle-key grid 0 #xff56 0 1) ; PageDown -> Jan 2027
+    (check "PageDown steps ui-calendar-grid to next month/year"
+      (and (= 2027 (calendar-year grid)) (= 1 (calendar-month grid))
+           (string= "2027-01-21" (calendar-date-iso (ui-value grid)))))
+    (ui-handle-key grid 0 #xff55 0 1) ; PageUp -> Dec 2026
+    (ui-handle-key grid 0 #x74 0 1)   ; 't' -> today (Dec 13)
+    (check "PageUp and 't' return ui-calendar-grid to today"
+      (calendar-date-equal today (ui-value grid)))
+    (ui-handle-key grid 0 #xff0d 0 1) ; Enter -> activate
+    (check "Enter activates selected date via calendar-on-activate"
+      (and (typep activated 'calendar-date)
+           (calendar-date-equal today activated)))
+    ;; Monday week start recalculates grid lead cleanly
+    (setf (calendar-week-start grid) :monday)
+    (let ((first-cell (svref (generix.ui::%cal-cells grid) 0)))
+      ;; Dec 1, 2026 is Tuesday -> Monday-start grid starts on Nov 30, 2026
+      (check "Monday week-start aligns Dec 2026 leading cell to Mon 2026-11-30"
+        (string= "2026-11-30" (calendar-date-iso (ui-object first-cell)))))
+    ;; Double-click activation on a day cell
+    (setf activated nil)
+    (let ((cell (svref (generix.ui::%cal-cells grid) 15)))
+      (generix.ui::activate cell)
+      (generix.ui::activate cell)
+      (check "Double-clicking a calendar-day-cell triggers calendar-on-activate"
+        (and (typep activated 'calendar-date)
+             (calendar-date-equal (ui-object cell) activated)))))
+
+  ;; RFC 5545 unfolding, escaping, parsing & round-trip writing
+  (let* ((sample-ics
+           (concatenate 'string
+             "BEGIN:VCALENDAR" #(#\Return #\Newline)
+             "VERSION:2.0" #(#\Return #\Newline)
+             "PRODID:-//Test//Generix//EN" #(#\Return #\Newline)
+             "BEGIN:VEVENT" #(#\Return #\Newline)
+             "UID:evt-folded-001@test" #(#\Return #\Newline)
+             "DTSTART:20261213T093000" #(#\Return #\Newline)
+             "DTEND:20261213T104500" #(#\Return #\Newline)
+             "SUMMARY:Architecture\\, Review\\; & Sync" #(#\Return #\Newline)
+             "  with Folded Continuation" #(#\Return #\Newline)
+             "LOCATION:Lab 4B\\, Main" #(#\Return #\Newline)
+             "DESCRIPTION:Line one\\nLine two\\\\backslash" #(#\Return #\Newline)
+             "CATEGORIES:Work,Architecture" #(#\Return #\Newline)
+             "RRULE:FREQ=WEEKLY;INTERVAL=1;COUNT=4;BYDAY=SU,TU" #(#\Return #\Newline)
+             "BEGIN:VALARM" #(#\Return #\Newline)
+             "ACTION:DISPLAY" #(#\Return #\Newline)
+             "DESCRIPTION:Ignored alarm text" #(#\Return #\Newline)
+             "END:VALARM" #(#\Return #\Newline)
+             "END:VEVENT" #(#\Return #\Newline)
+             "BEGIN:VEVENT" #(#\Return #\Newline)
+             "UID:evt-allday-002@test" #(#\Return #\Newline)
+             "DTSTART;VALUE=DATE:20261214" #(#\Return #\Newline)
+             "DTEND;VALUE=DATE:20261215" #(#\Return #\Newline)
+             "SUMMARY:Generix Release Day" #(#\Return #\Newline)
+             "END:VEVENT" #(#\Return #\Newline)
+             "END:VCALENDAR" #(#\Return #\Newline)))
+         (parsed (cal:parse-ics-string sample-ics :calendar-name "test"))
+         (e1 (first parsed))
+         (e2 (second parsed)))
+    (check "RFC 5545 parser unfolds continuations, unescapes text, ignores VALARM, and parses DATE/DATE-TIME"
+      (and (= 2 (length parsed))
+           (string= "evt-folded-001@test" (cal:event-uid e1))
+           (string= "Architecture, Review; & Sync with Folded Continuation" (cal:event-summary e1))
+           (string= "Lab 4B, Main" (cal:event-location e1))
+           (string= (format nil "Line one~%Line two\\backslash") (cal:event-description e1))
+           (equal '("Work" "Architecture") (cal:event-categories e1))
+           (not (cal:event-all-day-p e1))
+           (cal:event-all-day-p e2)
+           (string= "Generix Release Day" (cal:event-summary e2))))
+    ;; Round-trip serialize -> re-parse
+    (let* ((emitted (cal:format-ics-calendar parsed :calname "test"))
+           (reparsed (cal:parse-ics-string emitted :calendar-name "test"))
+           (r1 (first reparsed))
+           (r2 (second reparsed)))
+      (check "RFC 5545 format/parse round-trip preserves UID, SUMMARY, times, notes, categories, and RRULE"
+        (and (= 2 (length reparsed))
+             (string= (cal:event-uid e1) (cal:event-uid r1))
+             (string= (cal:event-summary e1) (cal:event-summary r1))
+             (string= (cal:event-location e1) (cal:event-location r1))
+             (string= (cal:event-description e1) (cal:event-description r1))
+             (equal (cal:event-categories e1) (cal:event-categories r1))
+             (string= (cal:format-ics-rrule (cal:event-rrule e1))
+                      (cal:format-ics-rrule (cal:event-rrule r1)))
+             (cal:event-all-day-p r2)
+             (string= (cal:event-summary e2) (cal:event-summary r2)))))
+    ;; RRULE expansion checks: DAILY, WEEKLY+BYDAY, MONTHLY, YEARLY
+    (let* ((weekly-occs (cal:expand-event-occurrences e1
+                                                      (make-calendar-date 2026 12 1)
+                                                      (make-calendar-date 2026 12 31)))
+           (weekly-isos (mapcar (lambda (o) (calendar-date-iso (cal:event-occurrence-date o))) weekly-occs)))
+      (check "WEEKLY BYDAY=SU,TU COUNT=4 expands to exact 4 occurrences"
+        (equal '("2026-12-13" "2026-12-15" "2026-12-20" "2026-12-22") weekly-isos)))
+    (let* ((daily-ev (cal:make-calendar-event
+                      :summary "Daily Standup"
+                      :dtstart (cal:make-ics-datetime 2026 12 10 :hour 9 :minute 0)
+                      :rrule "FREQ=DAILY;INTERVAL=2;UNTIL=20261216T235959"))
+           (daily-occs (cal:expand-event-occurrences daily-ev
+                                                     (make-calendar-date 2026 12 1)
+                                                     (make-calendar-date 2026 12 31)))
+           (daily-isos (mapcar (lambda (o) (calendar-date-iso (cal:event-occurrence-date o))) daily-occs)))
+      (check "DAILY INTERVAL=2 UNTIL expands cleanly"
+        (equal '("2026-12-10" "2026-12-12" "2026-12-14" "2026-12-16") daily-isos)))
+    (let* ((monthly-ev (cal:make-calendar-event
+                        :summary "Month-End Review"
+                        :dtstart (cal:make-ics-datetime 2026 1 31 :all-day-p t)
+                        :rrule "FREQ=MONTHLY;COUNT=3"))
+           (monthly-occs (cal:expand-event-occurrences monthly-ev
+                                                       (make-calendar-date 2026 1 1)
+                                                       (make-calendar-date 2026 4 30)))
+           (monthly-isos (mapcar (lambda (o) (calendar-date-iso (cal:event-occurrence-date o))) monthly-occs)))
+      (check "MONTHLY clamps Jan 31 -> Feb 28 -> Mar 31 without overflow"
+        (equal '("2026-01-31" "2026-02-28" "2026-03-31") monthly-isos)))
+    (let* ((yearly-ev (cal:make-calendar-event
+                       :summary "Annual Lisp Day"
+                       :dtstart (cal:make-ics-datetime 2024 2 29 :all-day-p t)
+                       :rrule "FREQ=YEARLY;COUNT=3"))
+           (yearly-occs (cal:expand-event-occurrences yearly-ev
+                                                      (make-calendar-date 2024 1 1)
+                                                      (make-calendar-date 2027 12 31)))
+           (yearly-isos (mapcar (lambda (o) (calendar-date-iso (cal:event-occurrence-date o))) yearly-occs)))
+      (check "YEARLY handles leap-day Feb 29 -> Feb 28 cleanly"
+        (equal '("2024-02-29" "2025-02-28" "2026-02-28") yearly-isos))))
+
+  ;; Atomic local-ics-backend save, load, delete & zero temp leftovers
+  (let* ((cal-dir (merge-pathnames "ics-store/" dir))
+         (backend (cal:make-local-ics-backend :directory cal-dir))
+         (ev (cal:make-calendar-event
+              :uid "atomic-test-1@local"
+              :summary "Atomic Save Check"
+              :dtstart (cal:make-ics-datetime 2026 12 13 :hour 14 :minute 0)
+              :dtend (cal:make-ics-datetime 2026 12 13 :hour 15 :minute 0)
+              :location "Desk")))
+    (cal:backend-save-event backend ev)
+    (let* ((files (list-dir-names cal-dir))
+           (reloaded (cal:backend-load-events (cal:make-local-ics-backend :directory cal-dir))))
+      (check "Atomic save writes personal.ics with zero temp leftovers and reloads identically"
+        (and (equal '("personal.ics") files)
+             (= 1 (length reloaded))
+             (string= "atomic-test-1@local" (cal:event-uid (first reloaded)))
+             (string= "Atomic Save Check" (cal:event-summary (first reloaded))))))
+    (check "Atomic delete removes event by UID cleanly"
+      (and (cal:backend-delete-event backend "atomic-test-1@local")
+           (null (cal:backend-load-events backend))
+           (equal '("personal.ics") (list-dir-names cal-dir))))
+
+    ;; SilverBullet Daily Note creation in temp dir (NEVER touches real SilverBullet!)
+    (let* ((daily-dir (merge-pathnames "daily-notes/" dir))
+           (d (make-calendar-date 2026 12 13)))
+      (multiple-value-bind (path created-p)
+          (cal:ensure-daily-note d :directory daily-dir :events (list ev))
+        (let ((text (uiop:read-file-string path :external-format :utf-8)))
+          (check "ensure-daily-note creates valid SilverBullet YAML frontmatter atomically with no temp leftovers"
+            (and created-p
+                 (probe-file path)
+                 (equal '("2026-12-13.md") (list-dir-names daily-dir))
+                 (search "tags: daily" text)
+                 (search "date: 2026-12-13" text)
+                 (search "Atomic Save Check" text)
+                 (not (search (concatenate 'string "$" "{") text))))))
+      ;; Second call must NOT overwrite existing user notes
+      (let ((path (cal:daily-note-path d :directory daily-dir)))
+        (with-open-file (out path :direction :output :if-exists :append :external-format :utf-8)
+          (write-line "Custom user journal entry." out))
+        (multiple-value-bind (path2 created2)
+            (cal:ensure-daily-note d :directory daily-dir)
+          (check "ensure-daily-note preserves existing daily notes without overwriting"
+            (and (not created2)
+                 (equal path path2)
+                 (search "Custom user journal entry."
+                         (uiop:read-file-string path2 :external-format :utf-8)))))))
+
+    ;; Presentations & Agentic serialization
+    (let* ((d (make-calendar-date 2026 12 13))
+           (z (cal:make-world-clock-zone "Tokyo" 540))
+           (p-date (ag:serialize-for-agent d :detail-level :standard))
+           (p-ev (ag:serialize-for-agent ev :detail-level :standard))
+           (p-store (ag:serialize-for-agent backend :detail-level :standard))
+           (p-zone (ag:serialize-for-agent z :detail-level :standard)))
+      (check "Domain presentations register types and serialize to agentic context packets"
+        (and (find-presentation-type 'calendar-date)
+             (find-presentation-type 'cal:calendar-event)
+             (find-presentation-type 'cal:calendar-store)
+             (find-presentation-type 'cal:world-clock-zone)
+             (eq 'calendar-date (present-object d))
+             (eq 'cal:calendar-event (present-object ev))
+             (typep p-date 'ag:agent-context-packet)
+             (typep p-ev 'ag:agent-context-packet)
+             (typep p-store 'ag:agent-context-packet)
+             (typep p-zone 'ag:agent-context-packet)
+             (search "Atomic Save Check" (ag:packet-markdown p-ev)))))
+
+    ;; Desktop Menu Applications drawer entry
+    (check "Desktop Menu Applications drawer registers Calendar & Agenda -> OPEN-CALENDAR"
+      (let ((item (dm:find-desktop-menu-item :calendar)))
+        (and item (string-equal "OPEN-CALENDAR" (dm:desktop-menu-item-command item)))))))
+
+;;; ---------------------------------------------------------------------------
+;;; 2. Headless wlroots Compositor UI, Front Panel Clock, Preview PNG & 0 B Gate
+;;; ---------------------------------------------------------------------------
+
+(defun pump (s &optional (count 4))
+  (dotimes (i count) (session-step s :timeout-ms 8)))
+
+(defun click-at (s x y &optional (button 272) (mods 0))
+  (hal-inject-pointer-motion (session-backend s) (float x 1.0f0) (float y 1.0f0))
+  (pump s 3)
+  (hal-inject-pointer-button (session-backend s) button 1 mods)
+  (pump s 3)
+  (hal-inject-pointer-button (session-backend s) button 0 mods)
+  (pump s 4))
+
+(defun capture (s path)
+  (session-sync-workspace s :force t)
+  (dotimes (i 5) (engine-tick (session-engine s)) (sleep 0.02))
+  (multiple-value-bind (rgba w h)
+      (backend-capture-rgba (session-backend s) (engine-output-id (session-engine s)))
+    (assert (and (= w 1400) (= h 800) (= (length rgba) (* 4 w h))))
+    (generix.test-helpers:write-rgba-png path rgba w h))
+  (format t "~&Captured ~A~%" path))
+
+(defun find-clock-box (s)
+  (let ((fp (session-front-panel s))
+        (inst (find-panel-instrument :clock-display)))
+    (and fp inst
+         (find inst (front-panel-hit-boxes fp) :key #'generix.canvas:presentation-box-object))))
+
+(defun compositor-tests (s dir)
+  (let* ((cal:*calendar-directory* (merge-pathnames "live-ics/" dir))
+         (cal:*daily-notes-directory* (merge-pathnames "live-daily/" dir))
+         (eng (session-engine s))
+         (today (calendar-date-today))
+         (y (calendar-date-year today))
+         (m (calendar-date-month today))
+         (d (calendar-date-day today))
+         (plus2 (calendar-date-shift today 2))
+         (minus1 (calendar-date-shift today -1)))
+    ;; Seed a few realistic .ics events before opening Calendar so dots & agenda populate
+    (let ((seed-backend (cal:make-local-ics-backend :directory cal:*calendar-directory*)))
+      (cal:backend-save-event
+       seed-backend
+       (cal:make-calendar-event
+        :uid "seed-standup@local"
+        :summary "Morning Systems Standup"
+        :dtstart (cal:make-ics-datetime y m d :hour 9 :minute 0)
+        :dtend (cal:make-ics-datetime y m d :hour 9 :minute 30)
+        :location "Matrix #generix"
+        :categories '("Work" "Meeting")
+        :rrule "FREQ=DAILY;COUNT=10"
+        :description "Review compositor frame budgets and motif widget milestones."))
+      (cal:backend-save-event
+       seed-backend
+       (cal:make-calendar-event
+        :uid "seed-lisp-study@local"
+        :summary "Common Lisp Systems Guild"
+        :dtstart (cal:make-ics-datetime y m 1 :hour 11 :minute 0)
+        :dtend (cal:make-ics-datetime y m 1 :hour 12 :minute 0)
+        :location "Library"
+        :categories '("Personal")
+        :rrule "FREQ=WEEKLY;BYDAY=MO,WE,FR"
+        :description "Weekly CLOS & protocol reading group."))
+      (cal:backend-save-event
+       seed-backend
+       (cal:make-calendar-event
+        :uid "seed-review@local"
+        :summary "Lisp Compositor Design Review"
+        :dtstart (cal:make-ics-datetime y m d :hour 14 :minute 0)
+        :dtend (cal:make-ics-datetime y m d :hour 15 :minute 30)
+        :location "Studio A"
+        :categories '("Work")
+        :description "Inspect ui-calendar-grid dot indicators and SilverBullet daily notes flow."))
+      (cal:backend-save-event
+       seed-backend
+       (cal:make-calendar-event
+        :uid "seed-milestone@local"
+        :summary "Release Freeze Deadline"
+        :dtstart (cal:make-ics-datetime (calendar-date-year plus2)
+                                        (calendar-date-month plus2)
+                                        (calendar-date-day plus2) :all-day-p t)
+        :categories '("Urgent" "Deadline")
+        :description "Final check before tagging release."))
+      (cal:backend-save-event
+       seed-backend
+       (cal:make-calendar-event
+        :uid "seed-dinner@local"
+        :summary "Dinner with Family"
+        :dtstart (cal:make-ics-datetime (calendar-date-year minus1)
+                                        (calendar-date-month minus1)
+                                        (calendar-date-day minus1) :hour 18 :minute 30)
+        :dtend (cal:make-ics-datetime (calendar-date-year minus1)
+                                      (calendar-date-month minus1)
+                                      (calendar-date-day minus1) :hour 20 :minute 0)
+        :location "Downtown"
+        :categories '("Personal")
+        :description "Celebratory dinner.")))
+
+    ;; 1. Front Panel :clock-display left-click opens Calendar (and toggles cleanly)
+    (pump s 6)
+    (let ((clock-box (find-clock-box s)))
+      (check "Front Panel renders :clock-display hit-box" (not (null clock-box)))
+      (when clock-box
+        (let ((cx (+ (generix.canvas:presentation-box-x clock-box)
+                     (floor (generix.canvas:presentation-box-w clock-box) 2)))
+              (cy (+ (generix.canvas:presentation-box-y clock-box)
+                     (floor (generix.canvas:presentation-box-h clock-box) 2))))
+          ;; Super+Right click on :clock-display still inspects the instrument cleanly
+          (click-at s cx cy 273 #x40)
+          (let* ((iw (session-inspector-win s))
+                 (iapp (and iw (native-window-live-p iw) (native-window-app iw))))
+            (check "Super+Right on Front Panel :clock-display keeps instrument inspection intact"
+              (and iapp (eq (find-panel-instrument :clock-display)
+                            (generix.apps:inspector-app-target iapp))))
+            (when (and iw (native-window-live-p iw))
+              (invoke-command 'close-window (window-entry iw))
+              (pump s 4)))
+          ;; Left-click clock -> opens Calendar
+          (click-at s cx cy 272 0)
+          (check "Left-clicking Front Panel :clock-display opens Calendar & Agenda"
+            (and cal::*calendar-window*
+                 (native-window-live-p cal::*calendar-window*)
+                 (typep (native-window-app cal::*calendar-window*) 'cal:calendar-app)))
+          ;; Left-click clock again -> toggles Calendar closed
+          (click-at s cx cy 272 0)
+          (check "Left-clicking :clock-display a second time toggles Calendar closed"
+            (or (null cal::*calendar-window*)
+                (not (native-window-live-p cal::*calendar-window*))))
+          ;; Left-click clock again -> reopens Calendar for interactive tests
+          (click-at s cx cy 272 0))))
+
+    (let* ((win cal::*calendar-window*)
+           (app (and win (native-window-app win)))
+           (grid (and app (cal:calendar-app-grid app))))
+      (check "Calendar window is live and loaded seeded events for today"
+        (and win app grid (>= (length (cal:calendar-app-events app)) 2)))
+
+      ;; 2. Keyboard navigation on ui-calendar-grid inside the live window
+      (app-handle-key app win eng 0 #x6c 0 1) ; 'l' -> tomorrow
+      (pump s 4)
+      (check "Keyboard 'l' steps calendar selection forward one day"
+        (calendar-date-equal (calendar-date-shift today 1) (cal:calendar-app-selected-date app)))
+      (app-handle-key app win eng 0 #x74 0 1) ; 't' -> back to today
+      (pump s 4)
+      (check "Keyboard 't' returns calendar selection to today"
+        (calendar-date-equal today (cal:calendar-app-selected-date app)))
+
+      ;; 3. Inline + New Event composer -> persists to personal.ics
+      (cal:calendar-app-open-composer app :open t)
+      (setf (ui-value (cal::%cal-title-input app)) "Evening Synth Jam"
+            (ui-value (cal::%cal-start-input app)) "19:30"
+            (ui-value (cal::%cal-end-input app)) "21:00"
+            (ui-value (cal::%cal-location-input app)) "Music Room"
+            (ui-value (cal::%cal-notes-input app)) "Test new patch on Shruthi")
+      (let ((created (cal:calendar-app-save-composer-event app)))
+        (pump s 6)
+        (check "Inline + New Event composer saves to personal.ics and updates agenda"
+          (and created
+               (find "Evening Synth Jam" (cal:calendar-app-events app)
+                     :key #'cal:event-summary :test #'string=)
+               (find "Evening Synth Jam"
+                     (cal:parse-ics-file (merge-pathnames "personal.ics" cal:*calendar-directory*))
+                     :key #'cal:event-summary :test #'string=))))
+
+      ;; Capture full-frame visual preview PNG of Calendar & Agenda!
+      (capture s "build/calendar-preview.png")
+
+      ;; 4. Delete event with ui-confirm-banner
+      (cal:calendar-app-delete-selected-event app :confirm t)
+      (pump s 4)
+      (check "Delete Event opens ui-confirm-banner before removing event"
+        (ui-visible-p (cal::%cal-confirm-banner app)))
+      (generix.ui::banner-trigger-confirm (cal::%cal-confirm-banner app))
+      (pump s 4)
+      (check "Confirming ui-confirm-banner deletes event from agenda and personal.ics"
+        (and (not (ui-visible-p (cal::%cal-confirm-banner app)))
+             (not (find "Evening Synth Jam" (cal:calendar-app-events app)
+                        :key #'cal:event-summary :test #'string=))
+             (not (find "Evening Synth Jam"
+                        (cal:parse-ics-file (merge-pathnames "personal.ics" cal:*calendar-directory*))
+                        :key #'cal:event-summary :test #'string=))))
+
+      ;; 5. SilverBullet Daily Note creation & opening via keyboard 'n' (in temp dir!)
+      (app-handle-key app win eng 0 #x6e 0 1) ; 'n' -> Open Daily Note
+      (pump s 6)
+      (let* ((expected-note (cal:daily-note-path today :directory cal:*daily-notes-directory*))
+             (ew (session-editor-win s))
+             (eapp (and ew (native-window-live-p ew) (native-window-app ew)))
+             (buf (and eapp (ed:editor-current-buffer eapp))))
+        (check "Pressing 'n' creates Daily/YYYY-MM-DD.md with SilverBullet frontmatter and opens it in Editor"
+          (and (probe-file expected-note)
+               (search "tags: daily" (uiop:read-file-string expected-note :external-format :utf-8))
+               buf
+               (ed:buffer-pathname buf)
+               (string= (file-namestring expected-note)
+                        (file-namestring (ed:buffer-pathname buf))))))
+
+      ;; 6. Strict 0 B idle allocation gate (4,096 idle session-step calls)
+      (generix.notifications:dismiss-notification :all)
+      (sb-ext:gc :full t)
+      (pump s 12)
+      (dotimes (i 60) (session-step s :timeout-ms 0))
+      (let* ((root (ui-app-root app))
+             (paints-before (ui-paint-count root))
+             (bytes-before (sb-ext:get-bytes-consed)))
+        (dotimes (i 4096) (session-step s :timeout-ms 0))
+        (let ((bytes (- (sb-ext:get-bytes-consed) bytes-before)))
+          (format t "~&4096 idle session-step calls allocated ~D B~%" bytes)
+          (check "4096 idle session-step calls allocate 0 B with 0 repaints"
+            (and (zerop bytes) (= paints-before (ui-paint-count root)))))))))
+
+(ensure-directories-exist "build/")
+(with-checks ("Calendar, Clock & Agenda + ui-calendar-grid")
+  (with-temp-dir (dir "calendar-" :in "build/")
+    (calendar-unit-tests dir)
+    (unless (and (probe-file "build/libhal_wlroots.so") (probe-file "build/libgenerix_font.so"))
+      (uiop:run-program '("make" "-j1" "wlroots" "font") :output t :error-output t))
+    (let ((s (make-workspace-session :library "build/libhal_wlroots.so" :nested-p nil :headless-p t
+                                     :width 1400 :height 800 :launch-listener-p nil :launch-inspector-p nil)))
+      (unwind-protect (compositor-tests s dir) (destroy-desktop-session s)))))
+(format t "~&Calendar checks passed.~%")

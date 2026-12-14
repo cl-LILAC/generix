@@ -702,6 +702,15 @@
            #:viewport-clear-crop #:viewport-undo-annotation
            #:ui-breadcrumb-bar #:ui-confirm-banner #:banner-input #:banner-open #:banner-close
            #:ui-icon-grid #:icon-tile #:grid-on-activate #:grid-columns #:grid-move-selection
+           #:calendar-date #:make-calendar-date #:calendar-date-year #:calendar-date-month
+           #:calendar-date-day #:calendar-date-iso #:calendar-date-key #:calendar-date-equal
+           #:calendar-date-today #:calendar-date-shift #:calendar-date-diff
+           #:calendar-leap-year-p #:calendar-days-in-month #:calendar-day-of-week
+           #:ui-calendar-grid #:calendar-day-cell #:calendar-year #:calendar-month
+           #:calendar-today #:calendar-week-start #:calendar-day-markers
+           #:calendar-on-activate #:calendar-select-date #:calendar-step-month
+           #:calendar-step-days #:calendar-go-today #:calendar-set-day-markers
+           #:calendar-refresh
            #:ui-value #:ui-action #:ui-selected-index #:ui-sash-position
            #:ui-scroll-x #:ui-scroll-y #:ui-rows #:ui-samples #:ui-draw-x #:ui-draw-y))
 
@@ -1025,6 +1034,7 @@
    #:front-panel-subpanel-hit-test
    #:render-motif-front-panel
    #:render-front-panel-subpanel
+   #:*clock-click-fn*
    #:*tab-bar-hit-boxes*
    #:render-motif-tab-bar
    #:audio-get-state

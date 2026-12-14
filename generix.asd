@@ -191,6 +191,16 @@
                  (:file "scenarios")
                  (:file "semantic-debug")))))
 
+(asdf:defsystem "generix/calendar"
+  :description "Calendar, Clock & Agenda with reusable ui-calendar-grid, local RFC 5545 .ics storage, world clocks, and SilverBullet Daily Notes"
+  :version "0.1.0"
+  :depends-on ("generix/core" "generix/agentic")
+  :components
+  ((:module "apps/calendar"
+    :serial t
+    :components ((:file "ics")
+                 (:file "calendar")))))
+
 (asdf:defsystem "generix"
   :description "Symbolics-inspired dynamic Common Lisp desktop environment"
   :version "0.1.0"
@@ -204,4 +214,5 @@
                "generix/agentic"
                "generix/gbc-studio"
                "generix/image-studio"
-               "generix/chroma"))
+               "generix/chroma"
+               "generix/calendar"))

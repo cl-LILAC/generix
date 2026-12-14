@@ -1582,3 +1582,483 @@
 (defmethod ui-render ((g ui-icon-grid) c theme root)
   (canvas-fill-rect c (ui-draw-x g root) (ui-draw-y g root) (ui-w g) (ui-h g) (theme-well-base theme))
   (call-next-method))
+
+;;; ---------------------------------------------------------------------------
+;;; Reusable Calendar Date Presentation & Motif 7-Column Month Grid
+;;; ---------------------------------------------------------------------------
+
+(defparameter +calendar-month-names+
+  #("" "January" "February" "March" "April" "May" "June"
+    "July" "August" "September" "October" "November" "December"))
+
+(defparameter +calendar-weekday-short-sun+
+  #("Sun" "Mon" "Tue" "Wed" "Thu" "Fri" "Sat"))
+
+(defparameter +calendar-weekday-short-mon+
+  #("Mon" "Tue" "Wed" "Thu" "Fri" "Sat" "Sun"))
+
+(defparameter +calendar-day-strings+
+  #("" "1" "2" "3" "4" "5" "6" "7" "8" "9" "10"
+    "11" "12" "13" "14" "15" "16" "17" "18" "19" "20"
+    "21" "22" "23" "24" "25" "26" "27" "28" "29" "30" "31"))
+
+(defun calendar-leap-year-p (year)
+  "Return T if YEAR is a Gregorian leap year."
+  (and (zerop (mod year 4))
+       (or (not (zerop (mod year 100)))
+           (zerop (mod year 400)))))
+
+(defun calendar-days-in-month (year month)
+  "Return the number of days in Gregorian YEAR and MONTH (1..12)."
+  (let ((days #(0 31 28 31 30 31 30 31 31 30 31 30 31)))
+    (if (and (= month 2) (calendar-leap-year-p year))
+        29
+        (svref days (max 1 (min 12 month))))))
+
+(defun calendar-day-of-week (year month day)
+  "Return day of week for Gregorian YEAR-MONTH-DAY: 0=Sunday .. 6=Saturday."
+  (let* ((tbl #(0 3 2 5 0 3 5 1 4 6 2 4))
+         (y (if (< month 3) (1- year) year)))
+    (mod (+ y (floor y 4) (- (floor y 100)) (floor y 400)
+            (svref tbl (1- month)) day)
+         7)))
+
+(defun %ymd-to-jdn (year month day)
+  (let* ((a (floor (- 14 month) 12))
+         (y (+ year 4800 (- a)))
+         (m (+ month (* 12 a) -3)))
+    (+ day (floor (+ (* 153 m) 2) 5) (* 365 y) (floor y 4)
+       (- (floor y 100)) (floor y 400) -32045)))
+
+(defun %jdn-to-ymd (jdn)
+  (let* ((a (+ jdn 32044))
+         (b (floor (+ (* 4 a) 3) 146097))
+         (c (- a (floor (* 146097 b) 4)))
+         (d (floor (+ (* 4 c) 3) 1461))
+         (e (- c (floor (* 1461 d) 4)))
+         (m (floor (+ (* 5 e) 2) 153))
+         (day (+ e (- (floor (+ (* 153 m) 2) 5)) 1))
+         (month (+ m 3 (* -12 (floor m 10))))
+         (year (+ (* 100 b) d -4800 (floor m 10))))
+    (values year month day)))
+
+(defclass calendar-date ()
+  ((year :initarg :year :reader calendar-date-year)
+   (month :initarg :month :reader calendar-date-month)
+   (day :initarg :day :reader calendar-date-day)
+   (iso :initform nil :accessor %calendar-date-iso)))
+
+(defun make-calendar-date (year month day)
+  "Construct a validated CALENDAR-DATE presentation for YEAR-MONTH-DAY."
+  (let* ((m (max 1 (min 12 month)))
+         (d (max 1 (min (calendar-days-in-month year m) day)))
+         (obj (make-instance 'calendar-date :year year :month m :day d)))
+    (setf (%calendar-date-iso obj) (format nil "~4,'0D-~2,'0D-~2,'0D" year m d))
+    obj))
+
+(defun calendar-date-iso (d)
+  (or (%calendar-date-iso d)
+      (setf (%calendar-date-iso d)
+            (format nil "~4,'0D-~2,'0D-~2,'0D"
+                    (calendar-date-year d) (calendar-date-month d) (calendar-date-day d)))))
+
+(defun calendar-date-key (d)
+  "Return a fixnum YYYYMMDD key for D (0 B allocation)."
+  (+ (* (calendar-date-year d) 10000)
+     (* (calendar-date-month d) 100)
+     (calendar-date-day d)))
+
+(defun calendar-date-equal (a b)
+  (and (typep a 'calendar-date) (typep b 'calendar-date)
+       (= (calendar-date-year a) (calendar-date-year b))
+       (= (calendar-date-month a) (calendar-date-month b))
+       (= (calendar-date-day a) (calendar-date-day b))))
+
+(defun calendar-date-today ()
+  "Return a CALENDAR-DATE for the current local date."
+  (multiple-value-bind (sec min hr day month year) (get-decoded-time)
+    (declare (ignore sec min hr))
+    (make-calendar-date year month day)))
+
+(defun calendar-date-shift (d delta-days)
+  "Return a new CALENDAR-DATE shifted by DELTA-DAYS."
+  (multiple-value-bind (y m day)
+      (%jdn-to-ymd (+ (%ymd-to-jdn (calendar-date-year d)
+                                   (calendar-date-month d)
+                                   (calendar-date-day d))
+                      delta-days))
+    (make-calendar-date y m day)))
+
+(defun calendar-date-diff (a b)
+  "Return signed number of days (- A B)."
+  (- (%ymd-to-jdn (calendar-date-year a) (calendar-date-month a) (calendar-date-day a))
+     (%ymd-to-jdn (calendar-date-year b) (calendar-date-month b) (calendar-date-day b))))
+
+(define-presentation-type calendar-date (presentation-object)
+  "A Gregorian calendar date (YYYY-MM-DD) usable across calendar widgets and apps.")
+
+(defmethod present-object ((d calendar-date))
+  (values 'calendar-date (calendar-date-iso d)))
+
+(defclass ui-calendar-grid (ui-container)
+  ((year :initarg :year :initform nil :accessor calendar-year)
+   (month :initarg :month :initform nil :accessor calendar-month)
+   (today :initarg :today :initform nil :accessor calendar-today)
+   (value :initarg :value :initform nil :accessor ui-value)
+   (week-start :initarg :week-start :initform :sunday :accessor calendar-week-start)
+   (day-markers :initarg :day-markers :initform (make-hash-table :test #'eql)
+                :accessor calendar-day-markers)
+   (action :initarg :action :initform nil :accessor ui-action)
+   (on-activate :initarg :on-activate :initform nil :accessor calendar-on-activate)
+   (header-title :initform "" :accessor %cal-header-title)
+   (prev-btn :reader %cal-prev-btn)
+   (today-btn :reader %cal-today-btn)
+   (next-btn :reader %cal-next-btn)
+   (cells :initform nil :accessor %cal-cells)
+   (last-click-key :initform 0 :accessor %cal-last-click-key)
+   (last-click-ms :initform 0 :accessor %cal-last-click-ms))
+  (:default-initargs :focusable-p t :min-w 268 :min-h 236))
+
+(defclass calendar-day-cell (ui-presentation-chip)
+  ((owner :initarg :owner :reader %cell-owner)
+   (cell-index :initarg :index :initform 0 :accessor %cell-index)
+   (in-month-p :initform t :accessor %cell-in-month-p)
+   (today-p :initform nil :accessor %cell-today-p)
+   (day-text :initform "" :accessor %cell-day-text)
+   (date-key :initform 0 :accessor %cell-date-key)
+   (dots :initform nil :accessor %cell-dots)))
+
+(defun %calendar-week-start-offset (week-start)
+  (if (eq week-start :monday) 1 0))
+
+(defun calendar-refresh (grid)
+  "Recompute the 42 day cells and cached header title for GRID's active month."
+  (let* ((y (calendar-year grid))
+         (m (calendar-month grid))
+         (today (calendar-today grid))
+         (today-key (if today (calendar-date-key today) 0))
+         (markers (calendar-day-markers grid))
+         (first-dow (calendar-day-of-week y m 1))
+         (lead (mod (- first-dow (%calendar-week-start-offset (calendar-week-start grid))) 7))
+         (start-jdn (- (%ymd-to-jdn y m 1) lead))
+         (cells (%cal-cells grid)))
+    (setf (%cal-header-title grid)
+          (format nil "~A ~D" (svref +calendar-month-names+ (max 1 (min 12 m))) y))
+    (when cells
+      (dotimes (i 42)
+        (multiple-value-bind (cy cm cd) (%jdn-to-ymd (+ start-jdn i))
+          (let* ((cell (svref cells i))
+                 (date (make-calendar-date cy cm cd))
+                 (dkey (calendar-date-key date)))
+            (setf (ui-object cell) date
+                  (ui-ptype cell) 'calendar-date
+                  (ui-label-text cell) (calendar-date-iso date)
+                  (%cell-in-month-p cell) (and (= cy y) (= cm m))
+                  (%cell-today-p cell) (= dkey today-key)
+                  (%cell-day-text cell) (svref +calendar-day-strings+ cd)
+                  (%cell-date-key cell) dkey
+                  (%cell-dots cell) (and (hash-table-p markers) (gethash dkey markers)))))))
+    (ui-invalidate grid)
+    grid))
+
+(defun calendar-set-day-markers (grid markers-table)
+  "Install MARKERS-TABLE (an EQL hash-table mapping YYYYMMDD fixnum -> list of RGBA u32 colors)
+and update cell dot caches."
+  (setf (calendar-day-markers grid) markers-table)
+  (let ((cells (%cal-cells grid)))
+    (when cells
+      (dotimes (i 42)
+        (let ((cell (svref cells i)))
+          (setf (%cell-dots cell)
+                (and (hash-table-p markers-table)
+                     (gethash (%cell-date-key cell) markers-table)))))))
+  (ui-invalidate grid)
+  grid)
+
+(defun %calendar-focus-selected-cell (grid)
+  (let ((root (ui-root-of grid))
+        (sel (ui-value grid))
+        (cells (%cal-cells grid)))
+    (when (and root sel cells
+               (let ((foc (ui-focused-node root)))
+                 (or (eq foc grid)
+                     (and (typep foc 'calendar-day-cell) (eq (%cell-owner foc) grid)))))
+      (let ((skey (calendar-date-key sel)))
+        (dotimes (i 42)
+          (let ((cell (svref cells i)))
+            (when (= skey (%cell-date-key cell))
+              (ui-focus root cell)
+              (return))))))))
+
+(defun calendar-select-date (grid date &key (notify t))
+  "Select DATE in GRID, switching displayed month if needed, and optionally notify UI-ACTION."
+  (let* ((d (if (typep date 'calendar-date) date (calendar-date-today)))
+         (month-changed (or (/= (calendar-year grid) (calendar-date-year d))
+                            (/= (calendar-month grid) (calendar-date-month d)))))
+    (setf (ui-value grid) d)
+    (when month-changed
+      (setf (calendar-year grid) (calendar-date-year d)
+            (calendar-month grid) (calendar-date-month d))
+      (calendar-refresh grid))
+    (%calendar-focus-selected-cell grid)
+    (ui-invalidate grid)
+    (when notify (notify-control grid))
+    d))
+
+(defun calendar-step-month (grid delta-months &key (notify t))
+  "Step GRID forward or backward by DELTA-MONTHS, clamping selected day into the new month."
+  (let* ((sel (or (ui-value grid) (calendar-today grid) (calendar-date-today)))
+         (total (+ (* (calendar-year grid) 12) (1- (calendar-month grid)) delta-months))
+         (ny (floor total 12))
+         (nm (1+ (mod total 12)))
+         (nd (min (calendar-date-day sel) (calendar-days-in-month ny nm))))
+    (setf (calendar-year grid) ny
+          (calendar-month grid) nm
+          (ui-value grid) (make-calendar-date ny nm nd))
+    (calendar-refresh grid)
+    (%calendar-focus-selected-cell grid)
+    (play-sound :click)
+    (when notify (notify-control grid))
+    (ui-value grid)))
+
+(defun calendar-step-days (grid delta-days &key (notify t))
+  "Move GRID's selection by DELTA-DAYS, crossing month/year boundaries automatically."
+  (let* ((cur (or (ui-value grid) (calendar-today grid) (calendar-date-today)))
+         (next (calendar-date-shift cur delta-days)))
+    (play-sound :click)
+    (calendar-select-date grid next :notify notify)))
+
+(defun calendar-go-today (grid &key (notify t))
+  "Jump GRID's view and selection to CALENDAR-TODAY."
+  (play-sound :click)
+  (calendar-select-date grid (or (calendar-today grid) (calendar-date-today)) :notify notify))
+
+(defmethod initialize-instance :after ((g ui-calendar-grid) &key)
+  (let* ((today (or (calendar-today g) (calendar-date-today)))
+         (sel (or (ui-value g) today)))
+    (setf (calendar-today g) today
+          (ui-value g) sel
+          (calendar-year g) (or (calendar-year g) (calendar-date-year sel))
+          (calendar-month g) (or (calendar-month g) (calendar-date-month sel)))
+    (let* ((prev (make-instance 'ui-button :id :cal-prev :text "<" :min-w 26 :min-h 22
+                                :action (lambda (n) (declare (ignore n)) (calendar-step-month g -1))))
+           (tbtn (make-instance 'ui-button :id :cal-today :text "Today" :min-w 50 :min-h 22
+                                :action (lambda (n) (declare (ignore n)) (calendar-go-today g))))
+           (next (make-instance 'ui-button :id :cal-next :text ">" :min-w 26 :min-h 22
+                                :action (lambda (n) (declare (ignore n)) (calendar-step-month g 1))))
+           (vec (make-array 42))
+           (cell-list nil))
+      (dotimes (i 42)
+        (let ((cell (make-instance 'calendar-day-cell :owner g :index i :object today
+                                   :ptype 'calendar-date :focusable-p t)))
+          (setf (svref vec i) cell)
+          (push cell cell-list)))
+      (setf (slot-value g 'prev-btn) prev
+            (slot-value g 'today-btn) tbtn
+            (slot-value g 'next-btn) next
+            (%cal-cells g) vec)
+      (ui-rebuild-children g (append (list prev tbtn next) (nreverse cell-list)))
+      (calendar-refresh g))))
+
+(defmethod (setf calendar-week-start) :after (val (g ui-calendar-grid))
+  (declare (ignore val))
+  (calendar-refresh g))
+
+(defmethod ui-measure ((g ui-calendar-grid) w h)
+  (values (max (ui-min-w g) w) (max (ui-min-h g) h)))
+
+(defmethod ui-layout ((g ui-calendar-grid) x y w h)
+  (let* ((hdr-h 28)
+         (dow-h 20)
+         (pad 4)
+         (btn-y (+ y 3))
+         (btn-h (- hdr-h 6))
+         (prev-w 28)
+         (next-w 28)
+         (today-w 54))
+    (ui-layout (%cal-prev-btn g) (+ x pad) btn-y prev-w btn-h)
+    (ui-layout (%cal-next-btn g) (- (+ x w) pad next-w) btn-y next-w btn-h)
+    (ui-layout (%cal-today-btn g) (- (+ x w) pad next-w 4 today-w) btn-y today-w btn-h)
+    (let* ((gx (+ x 2))
+           (gy (+ y hdr-h dow-h 2))
+           (gw (max 70 (- w 4)))
+           (gh (max 60 (- h hdr-h dow-h 4)))
+           (cells (%cal-cells g)))
+      (when cells
+        (dotimes (row 6)
+          (let* ((ry (+ gy (floor (* row gh) 6)))
+                 (ry2 (+ gy (floor (* (1+ row) gh) 6)))
+                 (ch (max 1 (- ry2 ry))))
+            (dotimes (col 7)
+              (let* ((cx (+ gx (floor (* col gw) 7)))
+                     (cx2 (+ gx (floor (* (1+ col) gw) 7)))
+                     (cw (max 1 (- cx2 cx)))
+                     (cell (svref cells (+ (* row 7) col))))
+                (ui-layout cell cx ry cw ch)))))))))
+
+(defmethod ui-render ((g ui-calendar-grid) c theme root)
+  (let* ((x (ui-draw-x g root)) (y (ui-draw-y g root))
+         (w (ui-w g)) (h (ui-h g))
+         (r (theme-chrome-ramp theme))
+         (hdr-h 28)
+         (dow-h 20)
+         (dows (if (eq (calendar-week-start g) :monday)
+                   +calendar-weekday-short-mon+
+                   +calendar-weekday-short-sun+)))
+    ;; Outer raised Motif frame around header
+    (paint-bevel c x y w hdr-h (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 2)
+    ;; Centered Month + Year title (dark ink on raised chrome)
+    (let* ((title (%cal-header-title g))
+           (tw (measure-text title :font :ui-bold))
+           (left-lim (+ x 36))
+           (right-lim (- (+ x w) 94))
+           (avail (max 20 (- right-lim left-lim)))
+           (tx (+ left-lim (max 2 (floor (- avail tw) 2)))))
+      (with-widget-clip (c left-lim y avail hdr-h)
+        (canvas-draw-text c title tx (+ y 6) (bevel-ramp-fg r) :font :ui-bold)))
+    ;; Weekday header well (dark sunken strip for crisp :kw labels)
+    (let ((wy (+ y hdr-h)))
+      (paint-bevel c x wy w dow-h (theme-gutter-bg theme) (bevel-ramp-hi r) (bevel-ramp-lo r)
+                   :bevel 1 :sunken-p t)
+      (let ((gx (+ x 2)) (gw (max 70 (- w 4))))
+        (dotimes (col 7)
+          (let* ((cx (+ gx (floor (* col gw) 7)))
+                 (cx2 (+ gx (floor (* (1+ col) gw) 7)))
+                 (cw (max 1 (- cx2 cx)))
+                 (lbl (svref dows col))
+                 (lw (measure-text lbl :font :mono-small)))
+            (canvas-draw-text c lbl (+ cx (max 1 (floor (- cw lw) 2))) (+ wy 3)
+                              (theme-syn-kw theme) :font :mono-small)))))
+    ;; Sunken dark well housing the 6x7 day grid
+    (let ((gy (+ y hdr-h dow-h)))
+      (paint-bevel c x gy w (max 0 (- h hdr-h dow-h))
+                   (theme-well-base theme) (bevel-ramp-hi r) (bevel-ramp-lo r)
+                   :bevel 2 :sunken-p t))
+    ;; Render header buttons + 42 day cells
+    (call-next-method)))
+
+(defmethod ui-render ((cell calendar-day-cell) c theme root)
+  (let* ((g (%cell-owner cell))
+         (x (ui-draw-x cell root)) (y (ui-draw-y cell root))
+         (w (ui-w cell)) (h (ui-h cell))
+         (sel (ui-value g))
+         (selected (and sel (= (%cell-date-key cell) (calendar-date-key sel))))
+         (hovered (eq cell (ui-hovered-node root)))
+         (today-p (%cell-today-p cell))
+         (in-month (%cell-in-month-p cell))
+         (r (theme-chrome-ramp theme))
+         (ar (theme-active-ramp theme)))
+    ;; Cell face inside dark well
+    (cond
+      (selected
+       (paint-bevel c x y w h (bevel-ramp-base ar) (bevel-ramp-hi ar) (bevel-ramp-lo ar) :bevel 2)
+       (draw-reticle c (+ x 2) (+ y 2) (max 0 (- w 4)) (max 0 (- h 4)) (bevel-ramp-fg ar)))
+      (hovered
+       (canvas-fill-rect c x y w h (theme-cur-line-bg theme))
+       (vp-draw-rect-outline c x y w h (bevel-ramp-hi r) 1))
+      (in-month
+       (canvas-fill-rect c x y w h (theme-well-base theme))
+       (vp-draw-rect-outline c x y w h (bevel-ramp-lo r) 1))
+      (t
+       (canvas-fill-rect c x y w h (theme-gutter-bg theme))
+       (vp-draw-rect-outline c x y w h (theme-gutter-bg theme) 1)))
+    ;; Today highlight ring (distinct both when selected and unselected)
+    (when today-p
+      (vp-draw-rect-outline c (+ x 1) (+ y 1) (max 0 (- w 2)) (max 0 (- h 2))
+                            (if selected (theme-warn-fg theme) (theme-ok-fg theme)) 2))
+    ;; Day number (pre-cached string, 0 B allocation)
+    (let* ((txt (%cell-day-text cell))
+           (font (cond ((or selected today-p) :mono-bold)
+                       (in-month :mono)
+                       (t :mono-small)))
+           (fg (cond (selected (bevel-ramp-fg ar))
+                     (today-p (theme-ok-fg theme))
+                     (in-month (theme-well-fg theme))
+                     (t (theme-muted-fg theme))))
+           (tw (measure-text txt :font font))
+           (tx (+ x (max 2 (floor (- w tw) 2))))
+           (ty (+ y (max 2 (floor (- h (if (%cell-dots cell) 20 14)) 2)))))
+      (canvas-draw-text c txt tx ty fg :font font))
+    ;; Colored event indicator dots (up to 4)
+    (let ((dots (%cell-dots cell)))
+      (when (and dots (>= h 22))
+        (let* ((count (min 4 (length dots)))
+               (dot-sz 4)
+               (dot-gap 3)
+               (total-w (+ (* count dot-sz) (* (max 0 (1- count)) dot-gap)))
+               (dx (+ x (max 2 (floor (- w total-w) 2))))
+               (dy (- (+ y h) 7)))
+          (loop for col in dots for i below 4 do
+            (let ((px (+ dx (* i (+ dot-sz dot-gap)))))
+              (when selected
+                (canvas-fill-rect c (- px 1) (- dy 1) (+ dot-sz 2) (+ dot-sz 2) (theme-well-base theme)))
+              (canvas-fill-rect c px dy dot-sz dot-sz col))))))))
+
+(defmethod ui-pointer-action ((cell calendar-day-cell) (button (eql 272)))
+  (values :select "Select date (double-click: activate)"))
+
+(defmethod activate ((cell calendar-day-cell))
+  (let* ((g (%cell-owner cell))
+         (date (ui-object cell))
+         (dkey (%cell-date-key cell))
+         (now (truncate (* 1000 (get-internal-real-time)) internal-time-units-per-second))
+         (dbl (and (= dkey (%cal-last-click-key g))
+                   (< (- now (%cal-last-click-ms g)) 400))))
+    (setf (%cal-last-click-key g) dkey
+          (%cal-last-click-ms g) now)
+    (play-sound :click)
+    (calendar-select-date g date :notify t)
+    (when (and dbl (calendar-on-activate g))
+      (setf (%cal-last-click-key g) 0)
+      (funcall (calendar-on-activate g) g date))))
+
+(defmethod ui-repeatable-key-p ((cell calendar-day-cell) ks mods)
+  (and (zerop mods) (member ks '(#xff51 #xff52 #xff53 #xff54 #x68 #x6a #x6b #x6c))))
+
+(defmethod ui-repeatable-key-p ((g ui-calendar-grid) ks mods)
+  (and (zerop mods) (member ks '(#xff51 #xff52 #xff53 #xff54 #x68 #x6a #x6b #x6c))))
+
+(defmethod ui-handle-scroll ((g ui-calendar-grid) dx dy discrete)
+  (declare (ignore dx))
+  (when (and (not (zerop dy)) (not (zerop discrete)))
+    (calendar-step-month g (if (plusp dy) 1 -1))
+    t))
+
+(defmethod ui-handle-key ((cell calendar-day-cell) kc ks mods state)
+  (declare (ignore kc))
+  ;; Handle Enter (activate date) and Space (select cell); other keys bubble to ui-calendar-grid.
+  (when (and (= state 1) (zerop (logand mods #x4c)))
+    (cond
+      ((= ks #xff0d)
+       (let ((g (%cell-owner cell)))
+         (when (calendar-on-activate g)
+           (play-sound :click)
+           (funcall (calendar-on-activate g) g (ui-object cell))
+           t)))
+      ((= ks #x20)
+       (activate cell)
+       t))))
+
+(defmethod ui-handle-key ((g ui-calendar-grid) kc ks mods state)
+  (declare (ignore kc))
+  (when (and (= state 1) (zerop (logand mods #x4c)))
+    (cond
+      ((or (= ks #xff51) (= ks #x68)) (calendar-step-days g -1) t)
+      ((or (= ks #xff53) (= ks #x6c)) (calendar-step-days g 1) t)
+      ((or (= ks #xff52) (= ks #x6b)) (calendar-step-days g -7) t)
+      ((or (= ks #xff54) (= ks #x6a)) (calendar-step-days g 7) t)
+      ((= ks #xff55) (calendar-step-month g -1) t)
+      ((= ks #xff56) (calendar-step-month g 1) t)
+      ((= ks #x74) (calendar-go-today g) t)
+      ((= ks #xff50)
+       (calendar-select-date g (make-calendar-date (calendar-year g) (calendar-month g) 1)) t)
+      ((= ks #xff57)
+       (calendar-select-date g (make-calendar-date (calendar-year g) (calendar-month g)
+                                                   (calendar-days-in-month (calendar-year g)
+                                                                           (calendar-month g))))
+       t)
+      ((= ks #xff0d)
+       (when (and (ui-value g) (calendar-on-activate g))
+         (play-sound :click)
+         (funcall (calendar-on-activate g) g (ui-value g))
+         t)))))
