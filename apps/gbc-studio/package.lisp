@@ -88,12 +88,16 @@
 
    ;; Studio UI & Desktop Integration (Track 3)
    #:*active-gbc-studio* #:*gbc-studios*
+   #:*gbc-studio-recent-roms* #:*gbc-studio-rom-directories*
    #:gbc-studio-app #:studio-machine #:studio-active-tab #:studio-selected-object
    #:studio-scale #:studio-rom-path #:studio-status-message
    #:ui-gbc-screen #:ui-gbc-tileset #:ui-gbc-palettes
    #:gbc-studio-load-rom #:gbc-studio-reload-rom #:gbc-studio-toggle-run
    #:gbc-studio-step-frame #:gbc-studio-step-instruction #:gbc-studio-reset
    #:gbc-studio-select-tab #:gbc-studio-hit-test-screen #:gbc-studio-tick
+   #:gbc-studio-picker-open-p #:gbc-studio-open-rom-picker #:gbc-studio-close-rom-picker
+   #:gbc-studio-picker-navigate #:gbc-studio-picker-select #:gbc-studio-picker-entries
+   #:gbc-read-rom-header-summary
    #:gbc-studio #:open-gbc-studio #:launch-gbc-studio-with-rom
 
    ;; Agentic Integration & MCP Server (Track 4)

@@ -308,6 +308,128 @@
       (check "LOAD 0 button restores saved frame count from slot-0"
              (= 5 (gbc:cpu-frame-count (gbc:gbc-snapshot-cpu m))))
 
+      ;; ROM File Picker UI, Header Summary, Recent MRU, Ctrl+O/Escape & File Browser handoff
+      (with-temp-dir (rom-dir "gbc-picker-" :in "build/")
+        (let* ((sub-dir (merge-pathnames "homebrew/" rom-dir))
+               (rom-a (merge-pathnames "glitter.gbc" rom-dir))
+               (sym-a (merge-pathnames "glitter.sym" rom-dir))
+               (rom-b (merge-pathnames "subgame.gb" sub-dir))
+               (txt-c (merge-pathnames "readme.txt" rom-dir)))
+          (ensure-directories-exist sub-dir)
+          ;; Create valid 32 KiB test ROMs with CGB/DMG headers + valid checksums
+          (flet ((write-fake-rom (path title cgb-byte mbc-byte)
+                   (let ((buf (make-array 32768 :element-type '(unsigned-byte 8) :initial-element 0)))
+                     (loop for ch across title for i from #x134 do (setf (aref buf i) (char-code ch)))
+                     (setf (aref buf #x143) cgb-byte
+                           (aref buf #x147) mbc-byte
+                           (aref buf #x148) 0 ; 32 KiB
+                           (aref buf #x149) 0)
+                     (let ((csum 0))
+                       (loop for i from #x134 to #x14C
+                             do (setf csum (logand (- csum (aref buf i) 1) #xFF)))
+                       (setf (aref buf #x14D) csum))
+                     (with-open-file (out path :direction :output :if-exists :supersede
+                                               :element-type '(unsigned-byte 8))
+                       (write-sequence buf out)))))
+            (write-fake-rom rom-a "GLITTERSMASH" #xC0 #x19)
+            (write-fake-rom rom-b "SUBGAME" #x00 #x01)
+            (with-open-file (out sym-a :direction :output :if-exists :supersede)
+              (format out "00:0150 MainLoop~%"))
+            (with-open-file (out txt-c :direction :output :if-exists :supersede)
+              (format out "not a rom~%")))
+
+          ;; Header parser check
+          (let ((hdr (gbc:gbc-read-rom-header-summary rom-a)))
+            (check "gbc-read-rom-header-summary decodes CGB title, MBC5, size, and checksum"
+                   (and hdr
+                        (string= "GLITTERSMASH" (getf hdr :title))
+                        (eq :cgb-only (getf hdr :cgb-mode))
+                        (string= "MBC5" (getf hdr :mbc))
+                        (= 32 (getf hdr :rom-kib))
+                        (getf hdr :header-ok-p))))
+
+          ;; Click OPEN toolbar button -> opens picker and hides main split
+          (click-id s win app :btn-open)
+          (check "OPEN button toggles ROM picker open and swaps out :main-split"
+                 (and (gbc:gbc-studio-picker-open-p app)
+                      (ui-visible-p (gbc::%studio-widget app :rom-picker-panel))
+                      (not (ui-visible-p (gbc::%studio-widget app :main-split)))))
+
+          ;; Navigate into temp dir: sees subdirectory + glitter.gbc (not readme.txt) + +sym badge
+          (gbc:gbc-studio-picker-navigate app rom-dir)
+          (pump s 2)
+          (let ((entries (gbc:gbc-studio-picker-entries app)))
+            (check "ROM picker lists folders and .gbc files, filters out .txt, and detects +sym"
+                   (and (find "homebrew/" entries :key (lambda (e) (getf e :name)) :test #'string=)
+                        (let ((ge (find "glitter.gbc" entries :key (lambda (e) (getf e :name)) :test #'string=)))
+                          (and ge (string= "+sym" (getf ge :sym-note))))
+                        (not (find "readme.txt" entries :key (lambda (e) (getf e :name)) :test #'string=)))))
+
+          ;; Live filter narrows entries cleanly
+          (let ((flt (gbc::%studio-widget app :picker-filter-input)))
+            (setf (ui-value flt) "glit")
+            (check "Live picker filter narrows entries to matching ROMs"
+                   (and (= 1 (count-if (lambda (e) (eq (getf e :kind) :file))
+                                       (gbc:gbc-studio-picker-entries app)))
+                        (find "glitter.gbc" (gbc:gbc-studio-picker-entries app)
+                              :key (lambda (e) (getf e :name)) :test #'string=)))
+            (setf (ui-value flt) ""))
+
+          ;; Clicking folder navigates into homebrew/ and finds subgame.gb
+          (let ((dir-entry (find "homebrew/" (gbc:gbc-studio-picker-entries app)
+                                 :key (lambda (e) (getf e :name)) :test #'string=)))
+            (gbc:gbc-studio-picker-select app dir-entry)
+            (check "Selecting a folder entry enters it and lists subgame.gb"
+                   (not (null (find "subgame.gb" (gbc:gbc-studio-picker-entries app)
+                                    :key (lambda (e) (getf e :name)) :test #'string=)))))
+
+          ;; Navigate back up and select glitter.gbc once (preview), then activate to load + close
+          (gbc:gbc-studio-picker-navigate app rom-dir)
+          (let ((rom-entry (find "glitter.gbc" (gbc:gbc-studio-picker-entries app)
+                                 :key (lambda (e) (getf e :name)) :test #'string=)))
+            (gbc:gbc-studio-picker-select app rom-entry)
+            (check "Single-selecting a ROM keeps picker open and previews cartridge header in status"
+                   (and (gbc:gbc-studio-picker-open-p app)
+                        (search "GLITTERSMASH" (ui-label-text (gbc::%studio-widget app :picker-status)))))
+            ;; Second click on same ROM activates & loads it + auto-discovers glitter.sym!
+            (gbc:gbc-studio-picker-select app rom-entry)
+            (pump s 2)
+            (check "Second click loads ROM, auto-loads .sym, records recent ROM, and closes picker"
+                   (and (not (gbc:gbc-studio-picker-open-p app))
+                        (ui-visible-p (gbc::%studio-widget app :main-split))
+                        (not (ui-visible-p (gbc::%studio-widget app :rom-picker-panel)))
+                        (search "glitter.gbc" (or (gbc:studio-rom-path app) ""))
+                        (gbc:gbc-symbol-table m)
+                        (member (namestring (pathname rom-a)) gbc:*gbc-studio-recent-roms*
+                                :test #'string=))))
+
+          ;; Ctrl+O opens picker and Escape closes it cleanly
+          (inject-key s 24 #x6F 4 1) (pump s 2) ; Ctrl+O press
+          (inject-key s 24 #x6F 4 0) (pump s 2)
+          (check "Ctrl+O opens ROM picker"
+                 (gbc:gbc-studio-picker-open-p app))
+          (inject-key s 1 #xFF1B 0 1) (pump s 2) ; Escape press
+          (inject-key s 1 #xFF1B 0 0) (pump s 2)
+          (check "Escape closes ROM picker cleanly"
+                 (not (gbc:gbc-studio-picker-open-p app)))
+
+          ;; File Browser v2 open-in-gbc-studio handoff loads subgame.gb into active GBC Studio
+          (let ((fb-pkg (find-package :generix.file-browser)))
+            (when fb-pkg
+              (let* ((intern-fn (find-symbol "INTERN-FS-ENTRY" fb-pkg))
+                     (rom-p-fn (find-symbol "ROM-FILE-ENTRY-P" fb-pkg))
+                     (open-fn (find-symbol "OPEN-ROM-ENTRY" fb-pkg))
+                     (entry (and intern-fn (funcall intern-fn rom-b))))
+                (check "File Browser v2 recognizes .gb ROM and loads it into active GBC Studio"
+                       (and entry
+                            (funcall rom-p-fn entry)
+                            (progn (funcall open-fn entry) t)
+                            (search "subgame.gb" (or (gbc:studio-rom-path app) "")))))))))
+
+      ;; Restore seeded mock state before optional capture & idle gate
+      (gbc:gbc-studio-reset app)
+      (loop repeat 5 do (gbc:gbc-studio-step-frame app))
+
       ;; Optional 1280x800 Demo PNG Capture
       (when capture
         (gbc:gbc-add-breakpoint m #x0102 :symbol-name "loop_body")

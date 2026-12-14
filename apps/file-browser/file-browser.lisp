@@ -69,6 +69,63 @@
     (when (and fn (fboundp fn))
       (funcall fn (entry-path entry)))))
 
+(defun rom-file-entry-p (entry)
+  "True when ENTRY is a Game Boy / Game Boy Color ROM file (.gb, .gbc, .sgb, .cgb)."
+  (and (typep entry 'fs-entry)
+       (not (typep entry 'fs-directory))
+       (let ((ext (pathname-type (entry-path entry))))
+         (and (stringp ext)
+              (member ext '("gbc" "gb" "sgb" "cgb") :test #'string-equal)
+              t))))
+
+(defun open-rom-entry (entry)
+  "Open or load a .gb/.gbc ROM entry in GBC Studio (reusing an open Studio when live)."
+  (let* ((pkg (find-package :generix.gbc-studio))
+         (launch-fn (and pkg (find-symbol "LAUNCH-GBC-STUDIO-WITH-ROM" pkg)))
+         (load-fn (and pkg (find-symbol "GBC-STUDIO-LOAD-ROM" pkg)))
+         (active-sym (and pkg (find-symbol "*ACTIVE-GBC-STUDIO*" pkg)))
+         (active (and active-sym (boundp active-sym) (symbol-value active-sym)))
+         (path (entry-path entry)))
+    (cond
+      ((and active load-fn (fboundp load-fn))
+       (funcall load-fn active path)
+       (let ((s generix.session:*active-session*))
+         (when s
+           (let ((win (find active (generix.session:session-native-windows s)
+                            :key #'generix.windows:native-window-app)))
+             (when (and win (generix.windows:native-window-live-p win))
+               (setf (generix.windows:native-window-dirty-p win) t)
+               (invoke-command 'focus-window (generix.windows:window-entry win))
+               (return-from open-rom-entry win)))))
+       active)
+      ((and launch-fn (fboundp launch-fn))
+       (funcall launch-fn path))
+      (t nil))))
+
+(define-command open-in-gbc-studio ((entry fs-entry)) ()
+  "Open this Game Boy / Game Boy Color ROM in GBC Studio."
+  (check-type entry fs-entry)
+  (open-rom-entry entry))
+
+(defun rom-preview-lines (entry)
+  "Build preview labels for a .gb/.gbc ROM file using GBC Studio's header parser when loaded."
+  (let* ((pkg (find-package :generix.gbc-studio))
+         (fn (and pkg (find-symbol "GBC-READ-ROM-HEADER-SUMMARY" pkg)))
+         (hdr (and fn (fboundp fn) (funcall fn (entry-path entry)))))
+    (if hdr
+        (list (make-instance 'ui-divider)
+              (label (format nil "Cartridge: ~A" (getf hdr :title)) :font :ui-bold :color-role :kw)
+              (label (format nil "Hardware:  ~A  ·  Mapper: ~A"
+                             (string-upcase (symbol-name (getf hdr :cgb-mode)))
+                             (getf hdr :mbc))
+                     :font :mono-small)
+              (label (format nil "ROM: ~D KiB  ·  RAM: ~D KiB  ·  Header: ~:[INVALID~;OK~]"
+                             (getf hdr :rom-kib) (getf hdr :ram-kib) (getf hdr :header-ok-p))
+                     :font :mono-small))
+        (list (make-instance 'ui-divider)
+              (label "Game Boy / Game Boy Color ROM (press Enter to open in GBC Studio)"
+                     :font :mono-small)))))
+
 (defun copy-path-to-clipboard (path)
   (let ((s generix.session:*active-session*))
     (when (and s path)
@@ -382,6 +439,8 @@
                             collect (preview-action app entry lbl command))
                       (when (typep entry 'fs-image-file)
                         (list (button "Image Viewer" (lambda (n) (declare (ignore n)) (open-image-entry entry)) entry :primary t)))
+                      (when (rom-file-entry-p entry)
+                        (list (button "GBC Studio" (lambda (n) (declare (ignore n)) (open-rom-entry entry)) entry :primary t)))
                       (list (button "Inspect"
                                     (lambda (n)
                                       (invoke-command 'open-inspector nil)
@@ -414,6 +473,8 @@
                                     (make-instance 'ui-image-viewport :image img :fit-p t :loupe-p t
                                                    :min-w 200 :min-h 240 :weight 1))
                               (list (label "Image preview unavailable for this format" :font :mono-small)))))
+                       ((rom-file-entry-p entry)
+                        (rom-preview-lines entry))
                        ((typep entry 'fs-text-file)
                         (cons (make-instance 'ui-divider)
                               (loop for line in (handler-case (preview-text entry)
@@ -435,8 +496,10 @@
         (fs-directory (navigate-directory app (entry-path e)))
         (fs-lisp-file (invoke-command 'edit-lisp-file e))
         (fs-image-file (open-image-entry e))
-        (fs-text-file (invoke-command 'edit-source (entry-path e)))
-        (t (invoke-command 'open-inspector nil) (invoke-command 'inspect-anything e))))))
+        (t (cond
+             ((rom-file-entry-p e) (open-rom-entry e))
+             ((typep e 'fs-text-file) (invoke-command 'edit-source (entry-path e)))
+             (t (invoke-command 'open-inspector nil) (invoke-command 'inspect-anything e))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Sorting, Filtering & Navigation

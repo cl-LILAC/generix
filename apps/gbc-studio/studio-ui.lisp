@@ -17,6 +17,16 @@
 (defvar *gbc-studios* nil
   "List of all currently open GBC-STUDIO-APP instances.")
 
+(defvar *gbc-studio-recent-roms* nil
+  "MRU list of recently loaded .gb/.gbc ROM paths (most recent first, max 16).")
+
+(defparameter *gbc-studio-rom-directories*
+  '(("GBC"   . "~/syncthing/roms/gbc/")
+    ("GB"    . "~/syncthing/roms/gb/")
+    ("BUILD" . "build/")
+    ("HOME"  . "~/"))
+  "Quick-place (LABEL . DIRECTORY) pairs offered in the GBC Studio ROM picker.")
+
 (defparameter *studio-tabs* #(:cpu :vram :oam :memory :breaks)
   "Ordered inspector tab keywords matching the 5-tab UI-TAB-VIEW.")
 
@@ -409,12 +419,23 @@
    (synced-breaks-rev   :initform -1 :accessor %studio-synced-breaks-rev)
    (synced-syms-key     :initform nil :accessor %studio-synced-syms-key)
    (last-tick-time      :initform nil :accessor %studio-last-tick-time)
+   ;; Inline ROM File Picker state (hidden by default; 0 B on idle frames)
+   (picker-open-p       :initform nil :accessor gbc-studio-picker-open-p)
+   (picker-directory    :initform nil :accessor %studio-picker-directory)
+   (picker-filter       :initform ""  :accessor %studio-picker-filter)
+   (picker-mode         :initform :files :accessor %studio-picker-mode)
+   (picker-show-all-p   :initform nil :accessor %studio-picker-show-all-p)
+   (picker-entries      :initform nil :accessor gbc-studio-picker-entries)
+   (picker-selected     :initform nil :accessor %studio-picker-selected)
+   (picker-last-clicked :initform nil :accessor %studio-picker-last-clicked)
    (widget-table        :initform (make-hash-table :test #'equal) :reader %studio-widgets))
   (:default-initargs :title "GBC Studio"))
 
 (declaim (ftype function %studio-sync %studio-select-object %studio-toggle-bp-at-pc
                          %studio-toggle-bp-at-addr %studio-jump-memory
-                         %studio-apply-symbol-filter %studio-handle-shortcut))
+                         %studio-apply-symbol-filter %studio-handle-shortcut
+                         gbc-studio-open-rom-picker gbc-studio-close-rom-picker
+                         gbc-studio-picker-navigate gbc-studio-picker-select))
 
 (defun %studio-widget (app id)
   "Look up a named widget in APP by ID (O(1) hash table, fallback tree scan)."
@@ -664,6 +685,14 @@
 (defun %studio-handle-shortcut (app ks mods)
   "Handle global GBC Studio debugger/transport shortcuts (key press only). Return T if consumed."
   (cond
+    ((and (gbc-studio-picker-open-p app) (= ks #xFF1B)) ; Escape closes ROM picker
+     (gbc-studio-close-rom-picker app) t)
+    ((and (logbitp 2 mods) (member ks '(#x6F #x4F))) ; Ctrl+O toggles ROM picker
+     (if (gbc-studio-picker-open-p app)
+         (gbc-studio-close-rom-picker app)
+         (gbc-studio-open-rom-picker app))
+     t)
+    ((gbc-studio-picker-open-p app) nil)
     ((and (zerop (logand mods #x4C)) (= ks #xFFC2)) ; F5
      (gbc-studio-toggle-run app) t)
     ((and (zerop (logand mods #x4C)) (= ks #xFFC3)) ; F6
@@ -1379,6 +1408,9 @@ When SELECT is true (default), selects the hit live object on APP."
     (setf (gbc-running-p m) nil)
     (gbc-load-rom m p)
     (setf (studio-rom-path app) p)
+    (setf *gbc-studio-recent-roms*
+          (let ((dedup (cons p (remove p *gbc-studio-recent-roms* :test #'string=))))
+            (subseq dedup 0 (min 16 (length dedup)))))
     (let ((resolved-sym (or sym-path (%safe-fcall 'auto-discover-symbol-file p))))
       (when (and resolved-sym (probe-file resolved-sym) (fboundp 'load-symbol-file))
         (setf (gbc-sym-path m) (namestring (pathname resolved-sym))
@@ -1585,6 +1617,401 @@ When SELECT is true (default), selects the hit live object on APP."
         (ui-invalidate ts)))))
 
 ;;; ---------------------------------------------------------------------------
+;;; 10B. Inline ROM File Picker & Cartridge Header Inspector
+;;; ---------------------------------------------------------------------------
+
+(defparameter *rom-file-extensions* '("gbc" "gb" "sgb" "cgb")
+  "Case-insensitive file extensions treated as Game Boy / Game Boy Color ROMs.")
+
+(defun %rom-extension-p (path)
+  (let ((ext (pathname-type (pathname path))))
+    (and (stringp ext)
+         (member ext *rom-file-extensions* :test #'string-equal)
+         t)))
+
+(defun %expand-picker-path (raw)
+  "Expand leading ~/ against USER-HOMEDIR-PATHNAME."
+  (let ((s (string-trim '(#\Space #\Tab #\Newline #\Return) (or raw ""))))
+    (cond
+      ((zerop (length s)) (user-homedir-pathname))
+      ((and (>= (length s) 2) (string= (subseq s 0 2) "~/"))
+       (merge-pathnames (subseq s 2) (user-homedir-pathname)))
+      ((string= s "~") (user-homedir-pathname))
+      (t (pathname s)))))
+
+(defun %resolve-existing-dir (path)
+  (handler-case
+      (let ((p (%expand-picker-path (if (pathnamep path) (namestring path) path))))
+        (or (uiop:directory-exists-p p)
+            (let ((parent (make-pathname :name nil :type nil :defaults p)))
+              (uiop:directory-exists-p parent))))
+    (error () nil)))
+
+(defun %default-picker-directory (app)
+  "Choose the initial directory for APP's ROM picker."
+  (or (and (studio-rom-path app) (%resolve-existing-dir (studio-rom-path app)))
+      (and (%studio-picker-directory app) (%resolve-existing-dir (%studio-picker-directory app)))
+      (loop for (nil . dir) in *gbc-studio-rom-directories*
+            for resolved = (%resolve-existing-dir dir)
+            when resolved return resolved)
+      (uiop:getcwd)
+      (user-homedir-pathname)))
+
+(defun %format-human-bytes (n)
+  (cond
+    ((not (integerp n)) "-")
+    ((>= n (* 1024 1024)) (format nil "~,1F MiB" (/ n 1048576.0)))
+    ((>= n 1024) (format nil "~D KiB" (round n 1024)))
+    (t (format nil "~D B" n))))
+
+(defun %mbc-cart-type-name (code)
+  (case code
+    (#x00 "ROM ONLY")
+    ((#x01 #x02 #x03) "MBC1")
+    ((#x05 #x06) "MBC2")
+    ((#x0F #x10 #x11 #x12 #x13) "MBC3")
+    ((#x19 #x1A #x1B #x1C #x1D #x1E) "MBC5")
+    (#x20 "MBC6")
+    (#x22 "MBC7")
+    (#xFC "CAMERA")
+    (#xFD "TAMA5")
+    (#xFE "HuC3")
+    (#xFF "HuC1")
+    (otherwise (format nil "TYPE $~2,'0X" code))))
+
+(defun gbc-read-rom-header-summary (path)
+  "Read the standard Game Boy cartridge header ($0104..$014F) from PATH.
+Returns a plist (:TITLE :CGB-MODE :MBC :ROM-KIB :RAM-KIB :HEADER-OK-P :FILE-BYTES) or NIL."
+  (handler-case
+      (with-open-file (in path :direction :input :element-type '(unsigned-byte 8))
+        (let* ((fsize (file-length in))
+               (buf (make-array #x150 :element-type '(unsigned-byte 8) :initial-element 0))
+               (n (read-sequence buf in)))
+          (when (>= n #x14F)
+            (let* ((cgb-byte (aref buf #x143))
+                   (title-end (if (logbitp 7 cgb-byte) #x143 #x144))
+                   (title (with-output-to-string (out)
+                            (loop for i from #x134 below title-end
+                                  for b = (aref buf i)
+                                  until (zerop b)
+                                  when (<= 32 b 126)
+                                    do (write-char (code-char b) out))))
+                   (cart-type (aref buf #x147))
+                   (rom-code (aref buf #x148))
+                   (ram-code (aref buf #x149))
+                   (rom-kib (if (<= 0 rom-code 8) (ash 32 rom-code) (round fsize 1024)))
+                   (ram-kib (case ram-code (0 0) (1 2) (2 8) (3 32) (4 128) (5 64) (otherwise 0)))
+                   (csum 0))
+              (loop for i from #x134 to #x14C
+                    do (setf csum (logand (- csum (aref buf i) 1) #xFF)))
+              (list :title (if (plusp (length title)) title (pathname-name (pathname path)))
+                    :cgb-mode (cond ((= cgb-byte #xC0) :cgb-only)
+                                    ((= cgb-byte #x80) :cgb-compat)
+                                    (t :dmg))
+                    :mbc (%mbc-cart-type-name cart-type)
+                    :rom-kib rom-kib
+                    :ram-kib ram-kib
+                    :header-ok-p (= csum (aref buf #x14D))
+                    :file-bytes fsize)))))
+    (error () nil)))
+
+(defun %chroma-builtin-program-entries ()
+  "Return picker entries for built-in CHROMA programs when GENERIX.CHROMA is loaded."
+  (let ((pkg (find-package :generix.chroma)))
+    (when pkg
+      (let ((compile-fn (find-symbol "CHROMA-COMPILE-AND-LOAD" pkg))
+            (candidates '(("CHROMA-SLIME-ARENA" "Slime Arena (CHROMA Layer 2 GOAL Mini-Game)")
+                          ("CHROMA-DEMO"        "CHROMA Demo (Layer 1 Pure-Lisp CGB Demo)"))))
+        (when (and compile-fn (fboundp compile-fn))
+          (loop for (sym-name desc) in candidates
+                for sym = (find-symbol sym-name pkg)
+                when sym
+                  collect (list :kind :chroma
+                                :symbol sym
+                                :name desc
+                                :type "CHROMA"
+                                :size "LIVE"
+                                :sym-note "LISP")))))))
+
+(defun %picker-scan-directory (dir &key filter show-all-p)
+  "Scan DIR safely and return picker entry plists sorted (parent, dirs, matching files)."
+  (let* ((resolved (or (%resolve-existing-dir dir) (user-homedir-pathname)))
+         (q (string-trim '(#\Space #\Tab) (or filter "")))
+         (parent (uiop:pathname-parent-directory-pathname resolved))
+         (entries nil))
+    (flet ((match-p (name)
+             (or (zerop (length q))
+                 (not (null (search q name :test #'char-equal))))))
+      ;; Parent directory entry
+      (unless (equal resolved parent)
+        (push (list :kind :dir :path parent :name "../" :type "DIR" :size "" :sym-note "") entries))
+      ;; Subdirectories
+      (let ((subdirs (handler-case (uiop:subdirectories resolved) (error () nil))))
+        (setf subdirs
+              (sort (copy-list subdirs) #'string-lessp
+                    :key (lambda (d) (or (car (last (pathname-directory d))) ""))))
+        (dolist (d subdirs)
+          (let ((name (car (last (pathname-directory d)))))
+            (when (and name (not (and (plusp (length name)) (char= (char name 0) #\.)))
+                       (match-p name))
+              (push (list :kind :dir :path d :name (concatenate 'string name "/")
+                          :type "DIR" :size "" :sym-note "")
+                    entries)))))
+      ;; Files
+      (let ((files (handler-case (uiop:directory-files resolved) (error () nil))))
+        (setf files (sort (copy-list files) #'string-lessp :key #'file-namestring))
+        (dolist (f files)
+          (let ((fname (file-namestring f)))
+            (when (and fname (not (and (plusp (length fname)) (char= (char fname 0) #\.)))
+                       (or show-all-p (%rom-extension-p f))
+                       (match-p fname))
+              (let* ((fsize (handler-case
+                                (with-open-file (in f :element-type '(unsigned-byte 8))
+                                  (file-length in))
+                              (error () nil)))
+                     (ext (string-upcase (or (pathname-type f) "FILE")))
+                     (sym (and (%rom-extension-p f)
+                               (%safe-fcall 'auto-discover-symbol-file (namestring f)))))
+                (push (list :kind :file
+                            :path f
+                            :name fname
+                            :type ext
+                            :size (%format-human-bytes fsize)
+                            :sym-note (if (and sym (probe-file sym)) "+sym" "-"))
+                      entries)))))))
+    (nreverse entries)))
+
+(defun %picker-recent-entries (&key filter)
+  (let ((q (string-trim '(#\Space #\Tab) (or filter ""))))
+    (loop for p in *gbc-studio-recent-roms*
+          for pn = (pathname p)
+          for fname = (file-namestring pn)
+          when (and (probe-file pn)
+                    (or (zerop (length q))
+                        (search q fname :test #'char-equal)
+                        (search q p :test #'char-equal)))
+            collect (let ((fsize (handler-case
+                                     (with-open-file (in pn :element-type '(unsigned-byte 8))
+                                       (file-length in))
+                                   (error () nil)))
+                          (sym (%safe-fcall 'auto-discover-symbol-file p)))
+                      (list :kind :file
+                            :path pn
+                            :name fname
+                            :type (string-upcase (or (pathname-type pn) "ROM"))
+                            :size (%format-human-bytes fsize)
+                            :sym-note (if (and sym (probe-file sym)) "+sym" "-"))))))
+
+(defun %studio-picker-update-status (app &optional custom-message)
+  (let ((sel (%studio-picker-selected app)))
+    (%studio-set-label
+     app :picker-status
+     (cond
+       (custom-message custom-message)
+       ((null sel)
+        (format nil "~D item~:P in ~A  (click folder to enter; double-click ROM or press LOAD)"
+                (length (gbc-studio-picker-entries app))
+                (case (%studio-picker-mode app)
+                  (:recent "Recent ROMs")
+                  (:chroma "Built-in CHROMA Programs")
+                  (otherwise (namestring (or (%studio-picker-directory app) (user-homedir-pathname)))))))
+       ((eq (getf sel :kind) :chroma)
+        (format nil "CHROMA Program: ~A  — click LOAD (or click row again) to compile & run live"
+                (getf sel :name)))
+       ((eq (getf sel :kind) :file)
+        (let* ((p (namestring (getf sel :path)))
+               (hdr (gbc-read-rom-header-summary p)))
+          (if hdr
+              (format nil "~A  [~A | ~A | ~D KiB~@[ | RAM ~D KiB~]~:[ | BAD HDR~;~]]  — ~A"
+                      (getf hdr :title)
+                      (string-upcase (symbol-name (getf hdr :cgb-mode)))
+                      (getf hdr :mbc)
+                      (getf hdr :rom-kib)
+                      (when (plusp (getf hdr :ram-kib)) (getf hdr :ram-kib))
+                      (getf hdr :header-ok-p)
+                      p)
+              (format nil "File: ~A" p))))
+       (t (format nil "Directory: ~A" (namestring (getf sel :path))))))))
+
+(defun %studio-picker-refresh (app)
+  "Rebuild picker table rows and path bar for APP."
+  (let* ((mode (%studio-picker-mode app))
+         (dir (or (%studio-picker-directory app) (%default-picker-directory app)))
+         (filter (%studio-picker-filter app))
+         (entries (case mode
+                    (:recent (%picker-recent-entries :filter filter))
+                    (:chroma (%chroma-builtin-program-entries))
+                    (otherwise (%picker-scan-directory dir :filter filter
+                                                       :show-all-p (%studio-picker-show-all-p app)))))
+         (table (%studio-widget app :picker-table))
+         (dir-input (%studio-widget app :picker-dir-input))
+         (all-btn (%studio-widget app :btn-picker-all)))
+    (setf (%studio-picker-directory app) dir
+          (gbc-studio-picker-entries app) entries
+          (%studio-picker-last-clicked app) nil)
+    (when (and dir-input (eq mode :files))
+      (setf (ui-value dir-input) (namestring dir)))
+    (when all-btn
+      (%studio-set-label app :btn-picker-all
+                         (if (%studio-picker-show-all-p app) "FILTER: ALL" "FILTER: ROMS")))
+    (when table
+      (setf (ui-rows table)
+            (if entries
+                (loop for e in entries
+                      collect (list e
+                                    (getf e :name)
+                                    (getf e :type)
+                                    (getf e :size)
+                                    (getf e :sym-note)))
+                (list (list nil
+                            (case mode
+                              (:recent "(no recent ROMs yet)")
+                              (:chroma "(load :generix/chroma to compile built-in programs)")
+                              (otherwise "(no .gb/.gbc ROMs in this folder)"))
+                            "-" "-" "-")))))
+    (%studio-picker-update-status app)
+    entries))
+
+(defun gbc-studio-picker-navigate (app dir)
+  "Navigate APP's ROM picker to directory DIR (or load directly if DIR is an existing ROM file)."
+  (let ((expanded (%expand-picker-path (if (pathnamep dir) (namestring dir) dir))))
+    (cond
+      ((and (probe-file expanded) (not (uiop:directory-exists-p expanded)))
+       ;; User typed a direct file path in the path input
+       (handler-case
+           (progn
+             (gbc-studio-load-rom app expanded)
+             (gbc-studio-close-rom-picker app)
+             t)
+         (error (c)
+           (%studio-picker-update-status app (format nil "Load failed: ~A" c))
+           nil)))
+      ((uiop:directory-exists-p expanded)
+       (setf (%studio-picker-mode app) :files
+             (%studio-picker-directory app) (truename (uiop:ensure-directory-pathname expanded))
+             (%studio-picker-selected app) nil)
+       (%studio-picker-refresh app)
+       t)
+      (t
+       (%studio-picker-update-status app (format nil "Path not found: ~A" expanded))
+       nil))))
+
+(defun %studio-picker-activate-entry (app entry)
+  "Execute ENTRY: enter directory, load ROM file, or compile & load CHROMA program."
+  (when entry
+    (case (getf entry :kind)
+      (:dir
+       (gbc-studio-picker-navigate app (getf entry :path)))
+      (:file
+       (handler-case
+           (progn
+             (gbc-studio-load-rom app (getf entry :path))
+             (gbc-studio-close-rom-picker app)
+             t)
+         (error (c)
+           (%studio-picker-update-status app (format nil "Load failed: ~A" c))
+           nil)))
+      (:chroma
+       (let* ((pkg (find-package :generix.chroma))
+              (fn (and pkg (find-symbol "CHROMA-COMPILE-AND-LOAD" pkg)))
+              (sym (getf entry :symbol)))
+         (if (and fn (fboundp fn) sym)
+             (handler-case
+                 (progn
+                   (funcall fn sym :machine (studio-machine app))
+                   (setf (studio-rom-path app) nil
+                         (studio-status-message app) (format nil "Compiled ~A" (symbol-name sym)))
+                   (%studio-bump-revision app)
+                   (%studio-sync app :force t)
+                   (gbc-studio-close-rom-picker app)
+                   t)
+               (error (c)
+                 (%studio-picker-update-status app (format nil "CHROMA compile failed: ~A" c))
+                 nil))
+             (progn
+               (%studio-picker-update-status app "CHROMA compiler is not loaded")
+               nil)))))))
+
+(defun gbc-studio-picker-select (app entry-or-path &key activate)
+  "Select ENTRY-OR-PATH in APP's ROM picker. When ACTIVATE is true (or clicking an
+already-selected ROM row, or clicking any directory), loads or enters it."
+  (let ((entry (cond
+                 ((and (consp entry-or-path) (keywordp (car entry-or-path))) entry-or-path)
+                 ((or (pathnamep entry-or-path) (stringp entry-or-path))
+                  (let ((target (namestring (pathname entry-or-path))))
+                    (or (find target (gbc-studio-picker-entries app)
+                              :key (lambda (e) (and (getf e :path) (namestring (getf e :path))))
+                              :test #'string=)
+                        (list :kind (if (uiop:directory-exists-p target) :dir :file)
+                              :path (pathname target)
+                              :name (file-namestring (pathname target))))))
+                 (t nil))))
+    (when entry
+      (let* ((is-dir (eq (getf entry :kind) :dir))
+             (same-as-last (and (not is-dir) (equal entry (%studio-picker-last-clicked app)))))
+        (setf (%studio-picker-selected app) entry
+              (%studio-picker-last-clicked app) entry)
+        (let ((tbl (%studio-widget app :picker-table)))
+          (when tbl (setf (ui-value tbl) entry)))
+        (when (and (eq (getf entry :kind) :file) (%studio-widget app :picker-dir-input))
+          (setf (ui-value (%studio-widget app :picker-dir-input))
+                (namestring (getf entry :path))))
+        (cond
+          ((or is-dir activate same-as-last)
+           (%studio-picker-activate-entry app entry))
+          (t
+           (%studio-picker-update-status app)
+           entry))))))
+
+(defun gbc-studio-open-rom-picker (app &key directory (mode :files))
+  "Open APP's inline Motif ROM File Picker (pausing emulation cleanly while browsing)."
+  (let ((m (studio-machine app))
+        (split (%studio-widget app :main-split))
+        (panel (%studio-widget app :rom-picker-panel))
+        (open-btn (%studio-widget app :btn-open))
+        (filter-in (%studio-widget app :picker-filter-input)))
+    (when (and m (gbc-running-p m))
+      (setf (gbc-running-p m) nil))
+    (setf (gbc-studio-picker-open-p app) t
+          (%studio-picker-mode app) mode
+          (%studio-picker-selected app) nil
+          (%studio-picker-last-clicked app) nil)
+    (when directory
+      (let ((resolved (%resolve-existing-dir directory)))
+        (when resolved
+          (setf (%studio-picker-directory app) resolved))))
+    (unless (%studio-picker-directory app)
+      (setf (%studio-picker-directory app) (%default-picker-directory app)))
+    (when split (setf (ui-visible-p split) nil))
+    (when panel (setf (ui-visible-p panel) t))
+    (when open-btn
+      (%studio-set-label app :btn-open "CLOSE")
+      (setf (slot-value open-btn 'generix.ui::latched) t))
+    (%studio-picker-refresh app)
+    (when filter-in
+      (ui-focus (ui-app-root app) filter-in))
+    (%studio-sync app)
+    app))
+
+(defun gbc-studio-close-rom-picker (app)
+  "Close APP's inline ROM File Picker and return to the LCD + Inspector split view."
+  (let ((split (%studio-widget app :main-split))
+        (panel (%studio-widget app :rom-picker-panel))
+        (open-btn (%studio-widget app :btn-open))
+        (screen (%studio-widget app :screen)))
+    (setf (gbc-studio-picker-open-p app) nil
+          (%studio-picker-last-clicked app) nil)
+    (when panel (setf (ui-visible-p panel) nil))
+    (when split (setf (ui-visible-p split) t))
+    (when open-btn
+      (%studio-set-label app :btn-open "OPEN")
+      (setf (slot-value open-btn 'generix.ui::latched) nil))
+    (when screen
+      (ui-focus (ui-app-root app) screen))
+    (%studio-sync app)
+    app))
+
+;;; ---------------------------------------------------------------------------
 ;;; 11. Zero-Allocation Frame Tick & Session Poller
 ;;; ---------------------------------------------------------------------------
 
@@ -1631,6 +2058,17 @@ When SELECT is true (default), selects the hit live object on APP."
 ;;; 12. GBC-STUDIO-APP Construction, Key Dispatch & Lifecycle
 ;;; ---------------------------------------------------------------------------
 
+(defclass gbc-picker-filter-input (ui-text-input)
+  ((app :initarg :app :reader picker-filter-app)))
+
+(defmethod (setf ui-value) :after (text (fld gbc-picker-filter-input))
+  (let ((app (picker-filter-app fld)))
+    (when (and app (gbc-studio-picker-open-p app))
+      (let ((next (or text "")))
+        (unless (string= next (%studio-picker-filter app))
+          (setf (%studio-picker-filter app) next)
+          (%studio-picker-refresh app))))))
+
 (defmethod initialize-instance :after ((app gbc-studio-app) &key sym-path)
   (unless (studio-machine app)
     (setf (studio-machine app) (make-gbc-machine :backend :auto)
@@ -1648,7 +2086,12 @@ When SELECT is true (default), selects the hit live object on APP."
                (make-instance 'ui-hstack :gap gap :padding padding :weight weight :children children)))
       (let* (;; Top Toolbar
              (toolbar
-               (row (list (btn :btn-run "RUN" (lambda () (gbc-studio-toggle-run app)))
+               (row (list (btn :btn-open "OPEN"
+                               (lambda ()
+                                 (if (gbc-studio-picker-open-p app)
+                                     (gbc-studio-close-rom-picker app)
+                                     (gbc-studio-open-rom-picker app))))
+                          (btn :btn-run "RUN" (lambda () (gbc-studio-toggle-run app)))
                           (btn :btn-frame "FRAME" (lambda () (gbc-studio-step-frame app)))
                           (btn :btn-step "STEP" (lambda () (gbc-studio-step-instruction app)))
                           (btn :btn-reset "RESET" (lambda () (gbc-studio-reset app)))
@@ -1796,6 +2239,90 @@ When SELECT is true (default), selects the hit live object on APP."
                                    :titles *studio-tab-titles*
                                    :selected-index (or (position (studio-active-tab app) *studio-tabs*) 0)
                                    :children (list tab-cpu tab-vram tab-oam tab-memory tab-breaks))))
+             ;; Inline ROM File Picker Panel (hidden by default; swaps with :main-split on OPEN / Ctrl+O)
+             (picker-dir-input
+               (reg (make-instance 'ui-text-input
+                                   :id :picker-dir-input :value "" :weight 1
+                                   :action (lambda (fld)
+                                             (gbc-studio-picker-navigate app (ui-value fld))))))
+             (picker-filter-input
+               (reg (make-instance 'gbc-picker-filter-input
+                                   :id :picker-filter-input :app app :value "" :weight 0 :min-w 160
+                                   :action (lambda (fld)
+                                             (setf (%studio-picker-filter app) (or (ui-value fld) ""))
+                                             (%studio-picker-refresh app)))))
+             (picker-table
+               (reg (make-instance 'ui-table
+                                   :id :picker-table
+                                   :headers '("Name" "Type" "Size" "Symbols")
+                                   :column-weights '(5 1 1 1)
+                                   :action (lambda (tbl)
+                                             (let ((entry (ui-value tbl)))
+                                               (when entry
+                                                 (gbc-studio-picker-select app entry)))))))
+             (picker-place-buttons
+               (append
+                (loop for (plabel . pdir) in *gbc-studio-rom-directories*
+                      collect (let ((target pdir)
+                                    (id (intern (format nil "BTN-PLACE-~A" plabel) :keyword)))
+                                (btn id plabel
+                                     (lambda ()
+                                       (setf (%studio-picker-mode app) :files)
+                                       (gbc-studio-picker-navigate app target)))))
+                (list (btn :btn-picker-recent "RECENT"
+                           (lambda ()
+                             (setf (%studio-picker-mode app) :recent
+                                   (%studio-picker-selected app) nil)
+                             (%studio-picker-refresh app)))
+                      (btn :btn-picker-chroma "CHROMA"
+                           (lambda ()
+                             (setf (%studio-picker-mode app) :chroma
+                                   (%studio-picker-selected app) nil)
+                             (%studio-picker-refresh app))))))
+             (picker-panel
+               (reg (make-instance 'ui-vstack
+                                   :id :rom-picker-panel
+                                   :visible-p nil
+                                   :weight 1
+                                   :padding 6
+                                   :gap 5
+                                   :children
+                                   (list
+                                    (row (append (list (lbl :picker-title "Open ROM (.gb / .gbc)" :weight 1))
+                                                 picker-place-buttons
+                                                 (list (btn :btn-picker-up "UP"
+                                                            (lambda ()
+                                                              (let* ((cur (or (%studio-picker-directory app)
+                                                                              (%default-picker-directory app)))
+                                                                     (par (uiop:pathname-parent-directory-pathname cur)))
+                                                                (gbc-studio-picker-navigate app par))))
+                                                       (btn :btn-picker-all "FILTER: ROMS"
+                                                            (lambda ()
+                                                              (setf (%studio-picker-show-all-p app)
+                                                                    (not (%studio-picker-show-all-p app))
+                                                                    (%studio-picker-mode app) :files)
+                                                              (%studio-picker-refresh app)))
+                                                       (btn :btn-picker-cancel "CANCEL"
+                                                            (lambda () (gbc-studio-close-rom-picker app)))))
+                                         :gap 4)
+                                    (row (list (make-instance 'ui-label :text "Path:")
+                                               picker-dir-input
+                                               (btn :btn-picker-go "GO"
+                                                    (lambda ()
+                                                      (gbc-studio-picker-navigate app (ui-value picker-dir-input))))
+                                               (make-instance 'ui-label :text "Filter:")
+                                               picker-filter-input
+                                               (btn :btn-picker-load "LOAD"
+                                                    (lambda ()
+                                                      (if (%studio-picker-selected app)
+                                                          (%studio-picker-activate-entry app (%studio-picker-selected app))
+                                                          (gbc-studio-picker-navigate app (ui-value picker-dir-input))))
+                                                    :primary t))
+                                         :gap 4)
+                                    (reg (make-instance 'gbc-scroll-pane :id :picker-scroll
+                                                        :children (list picker-table)))
+                                    (reg (make-instance 'gbc-mono-strip :id :picker-status
+                                                        :text "Select a ROM file or directory"))))))
              ;; Main Split Pane
              (split
                (reg (make-instance 'ui-split-pane
@@ -1806,7 +2333,7 @@ When SELECT is true (default), selects the hit live object on APP."
                                    :children (list left-pane tabs)))))
         (ui-attach (ui-app-root app)
                    (make-instance 'ui-vstack :padding 6 :gap 5
-                                  :children (list toolbar (make-instance 'ui-divider) split)))
+                                  :children (list toolbar (make-instance 'ui-divider) picker-panel split)))
         (ui-focus (ui-app-root app) screen))))
   (pushnew app *gbc-studios*)
   (setf *active-gbc-studio* app)
@@ -1818,11 +2345,12 @@ When SELECT is true (default), selects the hit live object on APP."
   (when (and (= state 1) (%studio-handle-shortcut app ks mods))
     (return-from win:app-handle-key t))
   (or (call-next-method)
-      (let* ((root (ui-app-root app))
-             (focused (ui-focused-node root))
-             (screen (%studio-widget app :screen)))
-        (when (and screen (not (typep focused 'ui-text-input)))
-          (ui-handle-key screen kc ks mods state)))))
+      (unless (gbc-studio-picker-open-p app)
+        (let* ((root (ui-app-root app))
+               (focused (ui-focused-node root))
+               (screen (%studio-widget app :screen)))
+          (when (and screen (not (typep focused 'ui-text-input)))
+            (ui-handle-key screen kc ks mods state))))))
 
 (defmethod win:app-window-closing :after ((app gbc-studio-app) window)
   (declare (ignore window))
