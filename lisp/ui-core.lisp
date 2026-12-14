@@ -281,6 +281,16 @@
       (dolist (child (ui-children node))
         (translate-ui-subtree child dx dy)))))
 
+(defgeneric ui-sync-viewport (node vx vy vw vh)
+  (:documentation "Notify NODE that its visible clip viewport in content-local coordinates is (VX, VY, VW, VH)."))
+(defmethod ui-sync-viewport ((node ui-node) vx vy vw vh)
+  (declare (ignore vx vy vw vh))
+  nil)
+(defmethod ui-sync-viewport ((node ui-container) vx vy vw vh)
+  (dolist (child (ui-active-children node))
+    (when (ui-visible-p child)
+      (ui-sync-viewport child vx vy vw vh))))
+
 (defun ui-draw-x (node root) (+ (root-origin-x root) (ui-x node)))
 (defun ui-draw-y (node root) (+ (root-origin-y root) (ui-y node)))
 (defun contains-point-p (node x y)

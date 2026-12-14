@@ -236,6 +236,10 @@
          (unless (and (zerop dx) (zerop dy))
            (dolist (child (ui-children n))
              (translate-ui-subtree child dx dy))
+           (let ((vx (ui-x n)) (vy (ui-y n)))
+             (dolist (child (ui-active-children n))
+               (when (ui-visible-p child)
+                 (ui-sync-viewport child vx vy vw vh))))
            (ui-invalidate n)))))))
 (defmethod (setf ui-scroll-x) :after (value (node ui-scroll-view))
   (declare (ignore value))
@@ -559,6 +563,80 @@
             ((and (zerop (logand mods #x4c)) (<= #x20 ks #x7e)) (text-replace n (string (code-char ks))))
             (t (return-from ui-handle-key nil))) t)))
 
+(defvar *virtualize-threshold* 128
+  "Item count above which :AUTO mode activates viewport virtualization on ui-table, ui-tree, and ui-icon-grid.")
+(defparameter *virtualize-initial-window* 24
+  "Maximum number of pooled widgets materialized before a virtualized widget's first layout pass.")
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(*virtualize-threshold* ui-virtualize-p ui-sync-viewport)))
+
+(defun enclosing-viewport-rect (node)
+  "Return content-local visible viewport (values vx vy vw vh) for NODE with 0 B allocation."
+  (let ((x0 (ui-x node))
+        (y0 (ui-y node))
+        (x1 (+ (ui-x node) (ui-w node)))
+        (y1 (+ (ui-y node) (ui-h node))))
+    (loop for p = (ui-parent node) then (ui-parent p) while p do
+      (cond
+        ((typep p 'ui-scroll-view)
+         (when (and (plusp (ui-w p)) (plusp (ui-h p)))
+           (let ((px0 (ui-x p)) (py0 (ui-y p))
+                 (px1 (+ (ui-x p) (viewport-width p)))
+                 (py1 (+ (ui-y p) (viewport-height p))))
+             (setf x0 (max x0 px0) y0 (max y0 py0)
+                   x1 (min x1 px1) y1 (min y1 py1)))))
+        ((typep p 'ui-root)
+         (when (and (plusp (ui-w p)) (plusp (ui-h p)))
+           (let ((px0 (ui-x p)) (py0 (ui-y p))
+                 (px1 (+ (ui-x p) (ui-w p)))
+                 (py1 (+ (ui-y p) (ui-h p))))
+             (setf x0 (max x0 px0) y0 (max y0 py0)
+                   x1 (min x1 px1) y1 (min y1 py1)))))))
+    (values x0 y0 (max 0 (- x1 x0)) (max 0 (- y1 y0)))))
+
+(defun find-enclosing-scroll-view (node)
+  (loop for p = (ui-parent node) then (ui-parent p) while p
+        when (typep p 'ui-scroll-view) return p))
+
+(defun ensure-widget-pool (pool conses needed item-class owner)
+  "Ensure adjustable POOL and CONSES vectors hold at least NEEDED instances of ITEM-CLASS (0 B when sized)."
+  (if (and pool conses (>= (length pool) needed) (>= (length conses) needed))
+      (values pool conses)
+      (let ((p (or pool (make-array (max 16 needed) :adjustable t :fill-pointer 0)))
+            (c (or conses (make-array (max 16 needed) :adjustable t :fill-pointer 0))))
+        (loop while (< (length p) needed)
+              for node = (make-instance item-class :owner owner :object nil) do
+                (vector-push-extend node p)
+                (vector-push-extend (cons node nil) c))
+        (values p c))))
+
+(defun link-pool-children (parent pool conses count old-count)
+  "Splice the first COUNT pooled widgets into PARENT's CHILDREN list with 0 B allocation."
+  (when pool
+    (let ((limit (min old-count (length pool))))
+      (loop for i from count below limit do
+        (setf (slot-value (aref pool i) 'parent) nil))))
+  (if (zerop count)
+      (setf (slot-value parent 'children) nil
+            (slot-value parent 'children-tail) nil)
+      (progn
+        (dotimes (i count)
+          (let ((node (aref pool i))
+                (cell (aref conses i)))
+            (setf (slot-value node 'parent) parent
+                  (car cell) node
+                  (cdr cell) (if (< (1+ i) count) (aref conses (1+ i)) nil))))
+        (setf (slot-value parent 'children) (aref conses 0)
+              (slot-value parent 'children-tail) (aref conses (1- count))))))
+
+(defun ensure-vec-size (vec needed &optional fill-val)
+  "Ensure adjustable vector VEC has fill-pointer NEEDED."
+  (let ((v (or vec (make-array (max 16 needed) :adjustable t :fill-pointer 0 :initial-element fill-val))))
+    (when (< (array-dimension v 0) needed)
+      (setf v (adjust-array v needed :initial-element fill-val)))
+    (setf (fill-pointer v) needed)
+    v))
+
 (defclass ui-table (ui-container)
   ((rows :initarg :rows :initform nil :accessor ui-rows)
    (headers :initarg :headers :initform nil :accessor table-headers)
@@ -568,8 +646,28 @@
    (sort-ascending :initarg :sort-ascending :initform t :accessor table-sort-ascending)
    (on-sort :initarg :on-sort :initform nil :accessor table-on-sort)
    (selection :initarg :value :initform nil :accessor ui-value)
-   (action :initarg :action :initform nil :accessor ui-action)))
+   (action :initarg :action :initform nil :accessor ui-action)
+   ;; Viewport virtualization state (all slots carry safe initforms for live reload).
+   (virtualize-p :initarg :virtualize-p :initform :auto :accessor ui-virtualize-p)
+   (virtualized-p :initform nil :accessor table-virtualized-p)
+   (row-vec :initform nil :accessor table-row-vec)
+   (pool :initform nil :accessor table-row-pool)
+   (pool-conses :initform nil :accessor table-pool-conses)
+   (vis-start :initform 0 :accessor table-vis-start)
+   (vis-end :initform 0 :accessor table-vis-end)
+   (vis-x :initform 0 :accessor table-vis-x)
+   (vis-y :initform 0 :accessor table-vis-y)
+   (vis-w :initform 0 :accessor table-vis-w)
+   (vis-rh :initform 24 :accessor table-vis-rh)
+   (vis-dirty :initform t :accessor table-vis-dirty-p)
+   (cached-pref-w :initform nil :accessor table-cached-pref-w)
+   (pref-w-gen :initform nil :accessor table-pref-w-gen)
+   (last-sel-index :initform 0 :accessor table-last-sel-index)))
 (invalidate-setters ui-table nil table-headers table-column-weights table-sort-key table-sort-ascending)
+(defmethod (setf table-headers) :after (value (n ui-table))
+  (declare (ignore value))
+  (setf (table-cached-pref-w n) nil
+        (table-vis-dirty-p n) t))
 ;; Rows are (object cell ...); tree entries are (object label child ...).
 ;; Retained row buttons preserve the actual object for inspect/splice.
 (defclass data-row (ui-presentation-chip)
@@ -577,11 +675,13 @@
    (cells :initarg :cells :reader row-cells)
    (row-index :initarg :row-index :initform 0 :accessor row-index)
    (depth :initarg :depth :initform 0 :reader row-depth)
-   (branch :initarg :branch :initform nil :reader row-branch)))
+   (branch :initarg :branch :initform nil :reader row-branch)
+   (tree-cell :initform nil :accessor row-tree-cell)))
 (defclass ui-tree (ui-table)
   ((expanded :initform nil :accessor tree-expanded)
    (expanded-set :initform nil :accessor tree-expanded-set)
-   (expanded-source :initform nil :accessor tree-expanded-source)))
+   (expanded-source :initform nil :accessor tree-expanded-source)
+   (depth-vec :initform nil :accessor tree-depth-vec)))
 (defmethod (setf tree-expanded) :after (value (n ui-tree))
   (declare (ignore value))
   (setf (tree-expanded-source n) :stale))
@@ -598,28 +698,265 @@
           (dolist (item list) (setf (gethash item table) t))
           (setf (tree-expanded-source tree) list))
         (gethash object table)))))
-(defun build-data-rows (table)
-  (let ((nodes nil) (existing (make-hash-table :test #'eql)) (idx 0))
-    (dolist (node (reverse (ui-children table)))
-      (when (typep node 'data-row) (push node (gethash (ui-object node) existing))))
+
+(defun table-custom-rows-hook-p (table)
+  "Return T when TABLE's class defines a subclass (SETF UI-ROWS) :AFTER method
+that expects full child materialization (e.g., Workbench's NOTE-TABLE / DOCS-TABLE)."
+  (let ((base (find-class 'ui-table)))
+    (some (lambda (m)
+            (and (equal '(:after) (method-qualifiers m))
+                 (not (eq base (second (sb-mop:method-specializers m))))))
+          (compute-applicable-methods #'(setf ui-rows) (list nil table)))))
+
+(defun table-row-count (table)
+  "Return the total logical visible row count for TABLE in O(1)."
+  (if (table-virtualized-p table)
+      (let ((vec (table-row-vec table)))
+        (if vec (length vec) 0))
+      (length (ui-children table))))
+
+(defun table-row-object-at (table idx)
+  "Return the presentation object at logical row IDX."
+  (if (table-virtualized-p table)
+      (first (aref (table-row-vec table) idx))
+      (ui-object (nth idx (ui-children table)))))
+
+(defun table-find-row-index (table object)
+  "Return the logical row index of OBJECT in TABLE, or NIL (O(1) hit on cached selection, 0 B)."
+  (if (table-virtualized-p table)
+      (let* ((vec (table-row-vec table))
+             (count (if vec (length vec) 0)))
+        (when (plusp count)
+          (let ((hint (table-last-sel-index table)))
+            (if (and (<= 0 hint) (< hint count) (eql object (first (aref vec hint))))
+                hint
+                (dotimes (i count nil)
+                  (when (eql object (first (aref vec i)))
+                    (return i)))))))
+      (position object (ui-children table) :key #'ui-object :test #'eql)))
+
+(defun table-find-materialized-row (table row-idx)
+  "Return the currently materialized DATA-ROW widget for ROW-IDX, or NIL."
+  (if (table-virtualized-p table)
+      (let ((start (table-vis-start table))
+            (end (table-vis-end table))
+            (pool (table-row-pool table)))
+        (when (and pool (<= start row-idx) (< row-idx end))
+          (aref pool (- row-idx start))))
+      (nth row-idx (ui-children table))))
+
+(defun %flatten-tree-into-vecs (tree)
+  "Flatten expanded visible nodes of TREE into reusable TABLE-ROW-VEC and TREE-DEPTH-VEC."
+  (let ((rvec (or (table-row-vec tree)
+                  (setf (table-row-vec tree) (make-array 64 :adjustable t :fill-pointer 0))))
+        (dvec (or (tree-depth-vec tree)
+                  (setf (tree-depth-vec tree) (make-array 64 :adjustable t :fill-pointer 0)))))
+    (setf (fill-pointer rvec) 0
+          (fill-pointer dvec) 0)
     (labels ((visit (row depth)
-               (let* ((tree (typep table 'ui-tree)) (object (first row))
-                      (cells (if tree (list (second row)) (rest row)))
-                      (children (and tree (cddr row)))
-                      (node (or (pop (gethash object existing))
-                                (make-instance 'data-row :owner table :object object))))
-                 ;; Identity keeps focus/capture valid when adjacent rows change.
-                 (setf (slot-value node 'cells) cells (slot-value node 'depth) depth
-                       (slot-value node 'branch) children (row-index node) idx
-                       (ui-label-text node) (princ-to-string (first cells)))
-                 (incf idx)
-                 (push node nodes)
-                 (when (and children (tree-expanded-p table object))
-                   (dolist (child children) (visit child (1+ depth)))))))
-      (dolist (row (ui-rows table)) (visit row 0)))
-    (ui-rebuild-children table (nreverse nodes))))
+               (vector-push-extend row rvec)
+               (vector-push-extend depth dvec)
+               (let ((children (cddr row)))
+                 (when (and children (tree-expanded-p tree (first row)))
+                   (dolist (child children)
+                     (visit child (1+ depth)))))))
+      (dolist (row (ui-rows tree))
+        (visit row 0)))
+    (length rvec)))
+
+(defun %bind-pooled-data-row (row idx x y w rh tree-p rvec dvec)
+  "Rebind a pooled DATA-ROW widget to logical row IDX without dirtying layout (0 B when cells are strings)."
+  (let* ((entry (aref rvec idx))
+         (object (first entry))
+         (cells (if tree-p
+                    (let ((cell-cons (or (row-tree-cell row)
+                                         (setf (row-tree-cell row) (cons nil nil)))))
+                      (setf (car cell-cons) (second entry))
+                      cell-cons)
+                    (rest entry)))
+         (depth (if tree-p (aref dvec idx) 0))
+         (branch (and tree-p (cddr entry)))
+         (first-cell (first cells))
+         (lbl (if (stringp first-cell) first-cell (princ-to-string first-cell))))
+    (setf (slot-value row 'object) object
+          (slot-value row 'cells) cells
+          (slot-value row 'depth) depth
+          (slot-value row 'branch) branch
+          (row-index row) idx
+          (pressed-p row) nil
+          (slot-value row 'label) lbl)
+    (ui-layout row x y w rh)
+    row))
+
+(defun %sync-table-window (table start end tx ty tw rh)
+  "Materialize logical rows [START, END) into TABLE's recycled pool with 0 B steady-state allocation."
+  (let* ((k (max 0 (- end start)))
+         (old-start (table-vis-start table))
+         (old-end (table-vis-end table))
+         (old-k (max 0 (- old-end old-start)))
+         (hh (if (table-headers table) rh 0))
+         (pool (table-row-pool table))
+         (same-range (and (not (table-vis-dirty-p table))
+                          (= start old-start)
+                          (= end old-end))))
+    ;; Fast path: window unchanged and first row already at exact target geometry (e.g. small scroll within overscan).
+    (when (and same-range
+               (= tw (table-vis-w table))
+               (= rh (table-vis-rh table))
+               (or (zerop k)
+                   (and pool (> (length pool) 0)
+                        (let ((r0 (aref pool 0)))
+                          (and (= (ui-x r0) tx)
+                               (= (ui-y r0) (+ ty hh (* start rh)))
+                               (= (ui-w r0) tw)
+                               (= (ui-h r0) rh))))))
+      (setf (table-vis-x table) tx
+            (table-vis-y table) ty)
+      (return-from %sync-table-window nil))
+    (multiple-value-bind (p c)
+        (ensure-widget-pool pool (table-pool-conses table) k 'data-row table)
+      (setf (table-row-pool table) p
+            (table-pool-conses table) c)
+      (let* ((root (ui-root-of table))
+             (hovered (and root (ui-hovered-node root)))
+             (focused (and root (ui-focused-node root)))
+             (focus-in-table (and (typep focused 'data-row) (eq (row-owner focused) table)))
+             (focused-obj (and focus-in-table (ui-object focused)))
+             (new-focused nil)
+             (tree-p (typep table 'ui-tree))
+             (rvec (table-row-vec table))
+             (dvec (and tree-p (tree-depth-vec table)))
+             (content-top (+ ty hh)))
+        (link-pool-children table p c k old-k)
+        (if same-range
+            ;; Content unchanged, only geometry changed (e.g. resize or direct ui-layout).
+            (dotimes (slot k)
+              (let ((row (aref p slot)))
+                (ui-layout row tx (+ content-top (* (+ start slot) rh)) tw rh)))
+            (progn
+              (dotimes (slot k)
+                (let* ((idx (+ start slot))
+                       (row (aref p slot))
+                       (ry (+ content-top (* idx rh))))
+                  (%bind-pooled-data-row row idx tx ry tw rh tree-p rvec dvec)
+                  (when (and focus-in-table (null new-focused) (eql (ui-object row) focused-obj))
+                    (setf new-focused row))))
+              (when (and hovered (typep hovered 'data-row) (eq (row-owner hovered) table))
+                (setf (ui-hovered-node root) nil))
+              (when focus-in-table
+                (cond
+                  (new-focused (setf (ui-focused-node root) new-focused))
+                  (t
+                   (let ((fallback (ui-parent table)))
+                     (setf (ui-focused-node root)
+                           (if (and fallback (ui-focusable-p fallback) (eligible-p fallback root))
+                               fallback nil))))))))
+        (setf (table-vis-start table) start
+              (table-vis-end table) end
+              (table-vis-x table) tx
+              (table-vis-y table) ty
+              (table-vis-w table) tw
+              (table-vis-rh table) rh
+              (table-vis-dirty-p table) nil)))))
+
+(defun %sync-table-viewport (table vx vy vw vh)
+  "Compute the visible row slice of virtualized TABLE against clip rect (VX, VY, VW, VH) and sync its pool."
+  (declare (ignore vx vw))
+  (when (table-virtualized-p table)
+    (let* ((count (table-row-count table))
+           (rh (ui-control-height))
+           (hh (if (table-headers table) rh 0))
+           (tx (ui-x table))
+           (ty (ui-y table))
+           (tw (ui-w table))
+           (overscan 2)
+           (content-top (+ ty hh))
+           (vis-y0 (- vy content-top))
+           (vis-y1 (+ vis-y0 vh))
+           (raw-first (- (floor vis-y0 rh) overscan))
+           (raw-last (+ (ceiling vis-y1 rh) overscan))
+           (start (max 0 (min count raw-first)))
+           (end (max start (min count raw-last))))
+      (%sync-table-window table start end tx ty tw rh))))
+
+(defun build-data-rows (table)
+  (setf (table-cached-pref-w table) nil)
+  (let* ((tree-p (typep table 'ui-tree))
+         (count (if tree-p
+                    (%flatten-tree-into-vecs table)
+                    (length (ui-rows table))))
+         (mode (ui-virtualize-p table))
+         (virt-p (cond ((eq mode t) t)
+                       ((null mode) nil)
+                       ((eq mode :auto)
+                        (and (> count *virtualize-threshold*)
+                             (not (table-custom-rows-hook-p table))))
+                       (t nil))))
+    (cond
+      (virt-p
+       ;; Transitioning from non-virtualized -> virtualized: detach legacy children first.
+       (unless (table-virtualized-p table)
+         (dolist (old (ui-children table))
+           (setf (slot-value old 'parent) nil))
+         (setf (slot-value table 'children) nil
+               (slot-value table 'children-tail) nil
+               (table-vis-start table) 0
+               (table-vis-end table) 0))
+       ;; Populate flat vector for O(1) random access (ui-tree already flattened above).
+       (unless tree-p
+         (let ((vec (ensure-vec-size (table-row-vec table) count nil))
+               (i 0))
+           (dolist (row (ui-rows table))
+             (setf (aref vec i) row)
+             (incf i))
+           (setf (table-row-vec table) vec)))
+       (setf (table-virtualized-p table) t
+             (table-vis-dirty-p table) t)
+       (if (plusp (ui-w table))
+           (multiple-value-bind (vx vy vw vh) (enclosing-viewport-rect table)
+             (%sync-table-viewport table vx vy vw vh))
+           (%sync-table-window table 0 (min count *virtualize-initial-window*)
+                               (ui-x table) (ui-y table) (ui-w table) (ui-control-height)))
+       (invalidate-measure-cache table)
+       (repair-root (ui-root-of table))
+       table)
+      (t
+       ;; Transitioning from virtualized -> non-virtualized: detach pooled children cleanly.
+       (when (table-virtualized-p table)
+         (link-pool-children table (table-row-pool table) (table-pool-conses table)
+                             0 (max 0 (- (table-vis-end table) (table-vis-start table))))
+         (setf (table-virtualized-p table) nil
+               (table-vis-start table) 0
+               (table-vis-end table) 0
+               (table-vis-dirty-p table) t))
+       ;; Legacy full materialization for <= *virtualize-threshold* and custom subclasses.
+       (let ((nodes nil) (existing (make-hash-table :test #'eql)) (idx 0))
+         (dolist (node (reverse (ui-children table)))
+           (when (typep node 'data-row) (push node (gethash (ui-object node) existing))))
+         (labels ((visit (row depth)
+                    (let* ((object (first row))
+                           (cells (if tree-p (list (second row)) (rest row)))
+                           (children (and tree-p (cddr row)))
+                           (node (or (pop (gethash object existing))
+                                     (make-instance 'data-row :owner table :object object))))
+                      ;; Identity keeps focus/capture valid when adjacent rows change.
+                      (setf (slot-value node 'cells) cells (slot-value node 'depth) depth
+                            (slot-value node 'branch) children (row-index node) idx
+                            (ui-label-text node) (princ-to-string (first cells)))
+                      (incf idx)
+                      (push node nodes)
+                      (when (and children (tree-expanded-p table object))
+                        (dolist (child children) (visit child (1+ depth)))))))
+           (dolist (row (ui-rows table)) (visit row 0)))
+         (ui-rebuild-children table (nreverse nodes)))))))
+
 (defmethod initialize-instance :after ((n ui-table) &key) (build-data-rows n))
-(defmethod (setf ui-rows) :after (value (n ui-table)) (build-data-rows n))
+(defmethod (setf ui-rows) :after (value (n ui-table))
+  (declare (ignore value))
+  (build-data-rows n))
+(defmethod (setf ui-virtualize-p) :after (value (n ui-table))
+  (declare (ignore value))
+  (build-data-rows n))
 (defmethod ui-pointer-action ((n ui-table) (button (eql 272)))
   (when (and (table-sort-keys n) (table-on-sort n))
     (values :sort "Sort column")))
@@ -627,43 +964,55 @@
   (values :select (if (row-branch row) "Expand or collapse" "Select row")))
 (defmethod activate ((row data-row))
   (let ((table (row-owner row)) (obj (ui-object row)))
-    (setf (ui-value table) obj)
+    (setf (ui-value table) obj
+          (table-last-sel-index table) (row-index row))
     (when (row-branch row)
       (if (tree-expanded-p table obj) (setf (tree-expanded table) (remove obj (tree-expanded table)))
           (push obj (tree-expanded table)))
       (build-data-rows table))
     (play-sound :click)
     (ui-invalidate table) (notify-control table)))
+(defun scroll-row-index-into-view (table row-idx)
+  "Keep logical ROW-IDX visible inside any enclosing UI-SCROLL-VIEW."
+  (let ((scroll (find-enclosing-scroll-view table)))
+    (when scroll
+      (let* ((rh (ui-control-height))
+             (header-h (if (table-headers table) rh 0))
+             (base-y (if (eq scroll (ui-parent table))
+                         0
+                         (+ (- (ui-y table) (ui-y scroll)) (ui-scroll-y scroll))))
+             (top (+ base-y header-h (* rh row-idx)))
+             (bottom (+ top rh))
+             (vh (viewport-height scroll))
+             (sy (ui-scroll-y scroll)))
+        (cond ((< top sy) (scroll-to scroll :y top))
+              ((> bottom (+ sy vh)) (scroll-to scroll :y (max 0 (- bottom vh)))))))))
 (defun scroll-row-into-view (table row)
   "Keep ROW visible inside any enclosing UI-SCROLL-VIEW."
-  (let ((parent (ui-parent table)))
-    (when (typep parent 'ui-scroll-view)
-      (let* ((header-h (if (table-headers table) 24 0))
-             (top (+ header-h (* 24 (row-index row))))
-             (bottom (+ top 24))
-             (vh (viewport-height parent))
-             (sy (ui-scroll-y parent)))
-        (cond ((< top sy) (scroll-to parent :y top))
-              ((> bottom (+ sy vh)) (scroll-to parent :y (max 0 (- bottom vh)))))))))
+  (scroll-row-index-into-view table (row-index row)))
 (defun table-move-selection (table delta)
   "Move TABLE's selection by DELTA (+1/-1 or :FIRST/:LAST), auto-scrolling and notifying."
-  (let ((rows (ui-children table)))
-    (when rows
-      (let* ((cur (position (ui-value table) rows :key #'ui-object :test #'eql))
+  (let ((count (table-row-count table)))
+    (when (plusp count)
+      (let* ((cur (table-find-row-index table (ui-value table)))
              (next-idx (cond ((eq delta :first) 0)
-                             ((eq delta :last) (1- (length rows)))
-                             ((null cur) (if (minusp delta) (1- (length rows)) 0))
-                             (t (max 0 (min (1- (length rows)) (+ cur delta))))))
-             (row (nth next-idx rows))
-             (root (ui-root-of table)))
-        (setf (ui-value table) (ui-object row))
-        (scroll-row-into-view table row)
-        (when (and root (typep (ui-focused-node root) 'data-row) (eq (row-owner (ui-focused-node root)) table))
-          (ui-focus root row))
-        (play-sound :click)
-        (ui-invalidate table)
-        (notify-control table)
-        row))))
+                             ((eq delta :last) (1- count))
+                             ((null cur) (if (minusp delta) (1- count) 0))
+                             (t (max 0 (min (1- count) (+ cur delta))))))
+             (next-obj (table-row-object-at table next-idx))
+             (root (ui-root-of table))
+             (had-focus (and root (typep (ui-focused-node root) 'data-row)
+                             (eq (row-owner (ui-focused-node root)) table))))
+        (setf (ui-value table) next-obj
+              (table-last-sel-index table) next-idx)
+        (scroll-row-index-into-view table next-idx)
+        (let ((row (table-find-materialized-row table next-idx)))
+          (when (and had-focus row)
+            (ui-focus root row))
+          (play-sound :click)
+          (ui-invalidate table)
+          (notify-control table)
+          row)))))
 (defmethod ui-repeatable-key-p ((row data-row) ks mods)
   (and (zerop mods) (member ks '(#xff52 #xff54 #x6a #x6b))))
 (defmethod ui-handle-key ((table ui-table) kc ks mods state)
@@ -675,14 +1024,24 @@
       ((= ks #xff50) (table-move-selection table :first) t)
       ((= ks #xff57) (table-move-selection table :last) t)
       ((and (typep table 'ui-tree) (or (= ks #xff53) (= ks #x6c)))
-       (let ((row (find (ui-value table) (ui-children table) :key #'ui-object :test #'eql)))
-         (when (and row (row-branch row) (not (tree-expanded-p table (ui-object row))))
-           (push (ui-object row) (tree-expanded table))
+       (let* ((idx (table-find-row-index table (ui-value table)))
+              (branch (when idx
+                        (if (table-virtualized-p table)
+                            (cddr (aref (table-row-vec table) idx))
+                            (row-branch (nth idx (ui-children table))))))
+              (obj (and idx (table-row-object-at table idx))))
+         (when (and idx branch (not (tree-expanded-p table obj)))
+           (push obj (tree-expanded table))
            (build-data-rows table) (play-sound :click) (ui-invalidate table) t)))
       ((and (typep table 'ui-tree) (or (= ks #xff51) (= ks #x68)))
-       (let ((row (find (ui-value table) (ui-children table) :key #'ui-object :test #'eql)))
-         (when (and row (row-branch row) (tree-expanded-p table (ui-object row)))
-           (setf (tree-expanded table) (remove (ui-object row) (tree-expanded table)))
+       (let* ((idx (table-find-row-index table (ui-value table)))
+              (branch (when idx
+                        (if (table-virtualized-p table)
+                            (cddr (aref (table-row-vec table) idx))
+                            (row-branch (nth idx (ui-children table))))))
+              (obj (and idx (table-row-object-at table idx))))
+         (when (and idx branch (tree-expanded-p table obj))
+           (setf (tree-expanded table) (remove obj (tree-expanded table)))
            (build-data-rows table) (play-sound :click) (ui-invalidate table) t))))))
 (defun table-weights-total (weights count)
   "Return the positive sum of WEIGHTS when it has COUNT entries, else NIL (0 B alloc)."
@@ -812,18 +1171,95 @@
                      :weights (table-column-weights table)
                      :even-p (evenp (row-index row))
                      :hovered-p hovered))))
+(defun %table-sample-pref-w (table)
+  "Compute preferred width for a virtualized TABLE by sampling headers and up to 32 rows."
+  (let ((best 80)
+        (tree-p (typep table 'ui-tree))
+        (headers (table-headers table))
+        (vec (table-row-vec table))
+        (dvec (and (typep table 'ui-tree) (tree-depth-vec table))))
+    (when headers
+      (let ((hmax 0) (hlen 0))
+        (dolist (h headers)
+          (incf hlen)
+          (setf hmax (max hmax (+ 16 (measure-text (if (stringp h) h (princ-to-string h)) :font :ui)))))
+        (setf best (max best (* hlen hmax)))))
+    (when vec
+      (let ((limit (min 32 (length vec))))
+        (dotimes (i limit)
+          (let* ((entry (aref vec i))
+                 (depth (if (and tree-p dvec (< i (length dvec))) (aref dvec i) 0)))
+            (if tree-p
+                (let ((cell (second entry)))
+                  (setf best (max best (+ (* 12 depth) 16
+                                          (measure-text (if (stringp cell) cell (princ-to-string cell)) :font :ui)))))
+                (let ((cmax 0) (clen 0))
+                  (dolist (cell (rest entry))
+                    (incf clen)
+                    (setf cmax (max cmax (+ 16 (measure-text (if (stringp cell) cell (princ-to-string cell)) :font :ui)))))
+                  (setf best (max best (+ (* 12 depth) (* clen cmax))))))))))
+    best))
+
+(defmethod ui-measure :around ((n ui-table) w h)
+  (declare (ignore w h))
+  (multiple-value-bind (mw mh) (call-next-method)
+    (if (table-virtualized-p n)
+        (let* ((rh (ui-control-height))
+               (total-h (* rh (+ (if (table-headers n) 1 0) (table-row-count n)))))
+          (values mw (max mh total-h (ui-min-h n))))
+        (values mw mh))))
+
 (defmethod ui-measure ((n ui-table) w h)
+  (declare (ignore w h))
   (let ((rh (ui-control-height)))
-    (values (max 80 (loop for row in (ui-children n) maximize
-                      (+ (* 12 (row-depth row))
-                         (* (length (row-cells row))
-                            (loop for cell in (row-cells row) maximize
-                                  (+ 16 (measure-text (if (stringp cell) cell (princ-to-string cell)) :font :ui)))))))
-            (* rh (+ (if (table-headers n) 1 0) (length (ui-children n)))))))
+    (if (table-virtualized-p n)
+        (let ((gen (theme-generation)))
+          (unless (and (table-cached-pref-w n) (eql gen (table-pref-w-gen n)))
+            (setf (table-cached-pref-w n) (%table-sample-pref-w n)
+                  (table-pref-w-gen n) gen))
+          (values (table-cached-pref-w n)
+                  (* rh (+ (if (table-headers n) 1 0) (table-row-count n)))))
+        (values (max 80 (loop for row in (ui-children n) maximize
+                          (+ (* 12 (row-depth row))
+                             (* (length (row-cells row))
+                                (loop for cell in (row-cells row) maximize
+                                      (+ 16 (measure-text (if (stringp cell) cell (princ-to-string cell)) :font :ui)))))))
+                (* rh (+ (if (table-headers n) 1 0) (length (ui-children n))))))))
+
 (defmethod ui-layout ((n ui-table) x y w h)
-  (let ((rh (ui-control-height)))
-    (loop for row in (ui-children n) for ry from (+ y (if (table-headers n) rh 0)) by rh
-          do (ui-layout row x ry w rh))))
+  (declare (ignore h))
+  (if (table-virtualized-p n)
+      (multiple-value-bind (vx vy vw vh) (enclosing-viewport-rect n)
+        (%sync-table-viewport n vx vy vw vh))
+      (let ((rh (ui-control-height)))
+        (loop for row in (ui-children n) for ry from (+ y (if (table-headers n) rh 0)) by rh
+              do (ui-layout row x ry w rh)))))
+
+(defmethod ui-sync-viewport ((n ui-table) vx vy vw vh)
+  (when (table-virtualized-p n)
+    (let* ((x0 (max vx (ui-x n)))
+           (y0 (max vy (ui-y n)))
+           (x1 (min (+ vx vw) (+ (ui-x n) (ui-w n))))
+           (y1 (min (+ vy vh) (+ (ui-y n) (ui-h n)))))
+      (%sync-table-viewport n x0 y0 (max 0 (- x1 x0)) (max 0 (- y1 y0))))))
+
+(defmethod ui-hit-test ((n ui-table) x y)
+  (if (table-virtualized-p n)
+      (let* ((rh (ui-control-height))
+             (hh (if (table-headers n) rh 0))
+             (rel-y (- y (ui-y n))))
+        (if (< rel-y hh)
+            n
+            (let* ((idx (floor (- rel-y hh) rh))
+                   (start (table-vis-start n))
+                   (end (table-vis-end n))
+                   (pool (table-row-pool n)))
+              (or (when (and pool (<= start idx) (< idx end))
+                    (let ((row (aref pool (- idx start))))
+                      (when (and (ui-visible-p row) (ui-enabled-p row) (contains-point-p row x y))
+                        (ui-hit-test row x y))))
+                  n))))
+      (call-next-method)))
 (defmethod ui-render ((n ui-table) c theme root)
   (canvas-fill-rect c (ui-draw-x n root) (ui-draw-y n root) (ui-w n) (ui-h n) (theme-well-base theme))
   (call-next-method)
@@ -1480,7 +1916,23 @@
    (padding :initarg :padding :initform 8 :reader grid-padding)
    (columns :initform 1 :accessor grid-columns)
    (last-click-obj :initform nil :accessor grid-last-click-obj)
-   (last-click-ms :initform 0 :accessor grid-last-click-ms))
+   (last-click-ms :initform 0 :accessor grid-last-click-ms)
+   ;; Viewport virtualization state (all slots carry safe initforms for live reload).
+   (virtualize-p :initarg :virtualize-p :initform :auto :accessor ui-virtualize-p)
+   (virtualized-p :initform nil :accessor grid-virtualized-p)
+   (row-vec :initform nil :accessor grid-row-vec)
+   (label-vec :initform nil :accessor grid-label-vec)
+   (line1-vec :initform nil :accessor grid-line1-vec)
+   (line2-vec :initform nil :accessor grid-line2-vec)
+   (pool :initform nil :accessor grid-tile-pool)
+   (pool-conses :initform nil :accessor grid-pool-conses)
+   (vis-start :initform 0 :accessor grid-vis-start)
+   (vis-end :initform 0 :accessor grid-vis-end)
+   (vis-x :initform 0 :accessor grid-vis-x)
+   (vis-y :initform 0 :accessor grid-vis-y)
+   (vis-cols :initform 0 :accessor grid-vis-cols)
+   (vis-dirty :initform t :accessor grid-vis-dirty-p)
+   (last-sel-index :initform 0 :accessor grid-last-sel-index))
   (:default-initargs :focusable-p t :min-w 140 :min-h 120))
 
 (defclass icon-tile (ui-presentation-chip)
@@ -1510,31 +1962,269 @@
                       (concatenate 'string (subseq rest 0 (- max-chars 2)) "..")
                       rest))))))
 
+(defun grid-custom-rows-hook-p (grid)
+  "Return T when GRID's class defines a subclass (SETF UI-ROWS) :AFTER method."
+  (let ((base (find-class 'ui-icon-grid)))
+    (some (lambda (m)
+            (and (equal '(:after) (method-qualifiers m))
+                 (not (eq base (second (sb-mop:method-specializers m))))))
+          (compute-applicable-methods #'(setf ui-rows) (list nil grid)))))
+
+(defun grid-item-count (grid)
+  "Return the total logical item count for GRID in O(1)."
+  (if (grid-virtualized-p grid)
+      (let ((vec (grid-row-vec grid)))
+        (if vec (length vec) 0))
+      (length (ui-children grid))))
+
+(defun grid-item-object-at (grid idx)
+  "Return the presentation object at logical tile IDX."
+  (if (grid-virtualized-p grid)
+      (first (aref (grid-row-vec grid) idx))
+      (ui-object (nth idx (ui-children grid)))))
+
+(defun grid-find-item-index (grid object)
+  "Return the logical index of OBJECT in GRID, or NIL (O(1) hit on cached selection, 0 B)."
+  (if (grid-virtualized-p grid)
+      (let* ((vec (grid-row-vec grid))
+             (count (if vec (length vec) 0)))
+        (when (plusp count)
+          (let ((hint (grid-last-sel-index grid)))
+            (if (and (<= 0 hint) (< hint count) (eql object (first (aref vec hint))))
+                hint
+                (dotimes (i count nil)
+                  (when (eql object (first (aref vec i)))
+                    (return i)))))))
+      (position object (ui-children grid) :key #'ui-object :test #'eql)))
+
+(defun grid-find-materialized-tile (grid idx)
+  "Return the currently materialized ICON-TILE widget for IDX, or NIL."
+  (if (grid-virtualized-p grid)
+      (let ((start (grid-vis-start grid))
+            (end (grid-vis-end grid))
+            (pool (grid-tile-pool grid)))
+        (when (and pool (<= start idx) (< idx end))
+          (aref pool (- idx start))))
+      (nth idx (ui-children grid))))
+
+(defun %bind-pooled-icon-tile (tile idx tx ty tw th rvec lvec l1vec l2vec)
+  "Rebind a pooled ICON-TILE widget to logical item IDX without dirtying layout (0 B once captions cached)."
+  (let* ((row (aref rvec idx))
+         (object (first row))
+         (raw-label (second row))
+         (t2 (cddr row))
+         (kind (if t2 (car t2) :file))
+         (t3 (cdr t2))
+         (badge (if t3 (or (car t3) "") ""))
+         (t4 (cdr t3))
+         (thumbnail (car t4))
+         (marked-p (not (null (cadr t4))))
+         (lbl (aref lvec idx))
+         (l1 nil)
+         (l2 nil))
+    (if lbl
+        (setf l1 (aref l1vec idx)
+              l2 (aref l2vec idx))
+        (progn
+          (setf lbl (if (stringp raw-label) raw-label (princ-to-string raw-label)))
+          (multiple-value-bind (s1 s2) (tile-split-caption lbl 14)
+            (setf l1 s1 l2 s2
+                  (aref lvec idx) lbl
+                  (aref l1vec idx) s1
+                  (aref l2vec idx) s2))))
+    (setf (slot-value tile 'object) object
+          (slot-value tile 'label) lbl
+          (tile-index tile) idx
+          (tile-kind tile) kind
+          (tile-badge tile) badge
+          (tile-thumbnail tile) thumbnail
+          (tile-marked-p tile) marked-p
+          (tile-line1 tile) l1
+          (tile-line2 tile) l2
+          (pressed-p tile) nil)
+    (ui-layout tile tx ty tw th)
+    tile))
+
+(defun %sync-grid-window (grid start end gx gy cols)
+  "Materialize logical tiles [START, END) into GRID's recycled pool with 0 B steady-state allocation."
+  (let* ((k (max 0 (- end start)))
+         (old-start (grid-vis-start grid))
+         (old-end (grid-vis-end grid))
+         (old-k (max 0 (- old-end old-start)))
+         (pad (grid-padding grid))
+         (gap (grid-gap grid))
+         (tw (grid-tile-w grid))
+         (th (grid-tile-h grid))
+         (stride-x (+ tw gap))
+         (stride-y (+ th gap))
+         (pool (grid-tile-pool grid))
+         (same-range (and (not (grid-vis-dirty-p grid))
+                          (= start old-start)
+                          (= end old-end)
+                          (= cols (grid-vis-cols grid)))))
+    ;; Fast path: same window & cols, and first tile already at exact target geometry.
+    (when (and same-range
+               (or (zerop k)
+                   (and pool (> (length pool) 0)
+                        (let ((t0 (aref pool 0))
+                              (c0 (mod start cols))
+                              (r0 (floor start cols)))
+                          (and (= (ui-x t0) (+ gx pad (* c0 stride-x)))
+                               (= (ui-y t0) (+ gy pad (* r0 stride-y)))
+                               (= (ui-w t0) tw)
+                               (= (ui-h t0) th))))))
+      (setf (grid-vis-x grid) gx
+            (grid-vis-y grid) gy)
+      (return-from %sync-grid-window nil))
+    (multiple-value-bind (p c)
+        (ensure-widget-pool pool (grid-pool-conses grid) k 'icon-tile grid)
+      (setf (grid-tile-pool grid) p
+            (grid-pool-conses grid) c)
+      (let* ((root (ui-root-of grid))
+             (hovered (and root (ui-hovered-node root)))
+             (focused (and root (ui-focused-node root)))
+             (focus-in-grid (and (typep focused 'icon-tile) (eq (tile-owner focused) grid)))
+             (focused-obj (and focus-in-grid (ui-object focused)))
+             (new-focused nil)
+             (rvec (grid-row-vec grid))
+             (lvec (grid-label-vec grid))
+             (l1vec (grid-line1-vec grid))
+             (l2vec (grid-line2-vec grid)))
+        (link-pool-children grid p c k old-k)
+        (if same-range
+            (dotimes (slot k)
+              (let* ((idx (+ start slot))
+                     (col (mod idx cols))
+                     (row (floor idx cols))
+                     (tx (+ gx pad (* col stride-x)))
+                     (ty (+ gy pad (* row stride-y))))
+                (ui-layout (aref p slot) tx ty tw th)))
+            (progn
+              (dotimes (slot k)
+                (let* ((idx (+ start slot))
+                       (col (mod idx cols))
+                       (row (floor idx cols))
+                       (tx (+ gx pad (* col stride-x)))
+                       (ty (+ gy pad (* row stride-y)))
+                       (tile (aref p slot)))
+                  (%bind-pooled-icon-tile tile idx tx ty tw th rvec lvec l1vec l2vec)
+                  (when (and focus-in-grid (null new-focused) (eql (ui-object tile) focused-obj))
+                    (setf new-focused tile))))
+              (when (and hovered (typep hovered 'icon-tile) (eq (tile-owner hovered) grid))
+                (setf (ui-hovered-node root) nil))
+              (when focus-in-grid
+                (setf (ui-focused-node root)
+                      (or new-focused
+                          (when (eligible-p grid root) grid))))))
+        (setf (grid-vis-start grid) start
+              (grid-vis-end grid) end
+              (grid-vis-x grid) gx
+              (grid-vis-y grid) gy
+              (grid-vis-cols grid) cols
+              (grid-vis-dirty-p grid) nil)))))
+
+(defun %sync-grid-viewport (grid vx vy vw vh)
+  "Compute the visible tile slice of virtualized GRID against clip rect (VX, VY, VW, VH) and sync its pool."
+  (declare (ignore vx vw))
+  (when (grid-virtualized-p grid)
+    (let* ((count (grid-item-count grid))
+           (cols (max 1 (grid-columns grid)))
+           (total-rows (if (zerop count) 0 (ceiling count cols)))
+           (pad (grid-padding grid))
+           (stride-y (+ (grid-tile-h grid) (grid-gap grid)))
+           (gx (ui-x grid))
+           (gy (ui-y grid))
+           (content-top (+ gy pad))
+           (vis-y0 (- vy content-top))
+           (vis-y1 (+ vis-y0 vh))
+           (overscan 1)
+           (raw-first (- (floor vis-y0 stride-y) overscan))
+           (raw-last (+ (ceiling vis-y1 stride-y) overscan))
+           (first-row (max 0 (min total-rows raw-first)))
+           (last-row (max first-row (min total-rows raw-last)))
+           (start (min count (* first-row cols)))
+           (end (min count (* last-row cols))))
+      (%sync-grid-window grid start end gx gy cols))))
+
 (defun build-icon-tiles (grid)
   ;; Rows are (object label kind badge thumbnail marked-p)
-  (let ((nodes nil) (existing (make-hash-table :test #'eql)) (idx 0))
-    (dolist (node (reverse (ui-children grid)))
-      (when (typep node 'icon-tile) (push node (gethash (ui-object node) existing))))
-    (dolist (row (ui-rows grid))
-      (destructuring-bind (object label &optional (kind :file) (badge "") thumbnail marked-p) row
-        (let* ((lbl (if (stringp label) label (princ-to-string label)))
-               (node (or (pop (gethash object existing))
-                         (make-instance 'icon-tile :owner grid :object object))))
-          (multiple-value-bind (l1 l2) (tile-split-caption lbl 14)
-            (setf (ui-label-text node) lbl
-                  (tile-index node) idx
-                  (tile-kind node) kind
-                  (tile-badge node) (or badge "")
-                  (tile-thumbnail node) thumbnail
-                  (tile-marked-p node) (not (null marked-p))
-                  (tile-line1 node) l1
-                  (tile-line2 node) l2))
-          (incf idx)
-          (push node nodes))))
-    (ui-rebuild-children grid (nreverse nodes))))
+  (let* ((rows (ui-rows grid))
+         (count (length rows))
+         (mode (ui-virtualize-p grid))
+         (virt-p (cond ((eq mode t) t)
+                       ((null mode) nil)
+                       ((eq mode :auto)
+                        (and (> count *virtualize-threshold*)
+                             (not (grid-custom-rows-hook-p grid))))
+                       (t nil))))
+    (cond
+      (virt-p
+       (unless (grid-virtualized-p grid)
+         (dolist (old (ui-children grid))
+           (setf (slot-value old 'parent) nil))
+         (setf (slot-value grid 'children) nil
+               (slot-value grid 'children-tail) nil
+               (grid-vis-start grid) 0
+               (grid-vis-end grid) 0))
+       (let ((rvec (ensure-vec-size (grid-row-vec grid) count nil))
+             (lvec (ensure-vec-size (grid-label-vec grid) count nil))
+             (l1vec (ensure-vec-size (grid-line1-vec grid) count nil))
+             (l2vec (ensure-vec-size (grid-line2-vec grid) count nil))
+             (i 0))
+         (dolist (row rows)
+           (setf (aref rvec i) row)
+           (incf i))
+         (fill lvec nil)
+         (fill l1vec nil)
+         (fill l2vec nil)
+         (setf (grid-row-vec grid) rvec
+               (grid-label-vec grid) lvec
+               (grid-line1-vec grid) l1vec
+               (grid-line2-vec grid) l2vec))
+       (setf (grid-virtualized-p grid) t
+             (grid-vis-dirty-p grid) t)
+       (if (plusp (ui-w grid))
+           (multiple-value-bind (vx vy vw vh) (enclosing-viewport-rect grid)
+             (%sync-grid-viewport grid vx vy vw vh))
+           (%sync-grid-window grid 0 (min count *virtualize-initial-window*)
+                              (ui-x grid) (ui-y grid) (max 1 (grid-columns grid))))
+       (invalidate-measure-cache grid)
+       (repair-root (ui-root-of grid))
+       grid)
+      (t
+       (when (grid-virtualized-p grid)
+         (link-pool-children grid (grid-tile-pool grid) (grid-pool-conses grid)
+                             0 (max 0 (- (grid-vis-end grid) (grid-vis-start grid))))
+         (setf (grid-virtualized-p grid) nil
+               (grid-vis-start grid) 0
+               (grid-vis-end grid) 0
+               (grid-vis-dirty-p grid) t))
+       (let ((nodes nil) (existing (make-hash-table :test #'eql)) (idx 0))
+         (dolist (node (reverse (ui-children grid)))
+           (when (typep node 'icon-tile) (push node (gethash (ui-object node) existing))))
+         (dolist (row rows)
+           (destructuring-bind (object label &optional (kind :file) (badge "") thumbnail marked-p) row
+             (let* ((lbl (if (stringp label) label (princ-to-string label)))
+                    (node (or (pop (gethash object existing))
+                              (make-instance 'icon-tile :owner grid :object object))))
+               (multiple-value-bind (l1 l2) (tile-split-caption lbl 14)
+                 (setf (ui-label-text node) lbl
+                       (tile-index node) idx
+                       (tile-kind node) kind
+                       (tile-badge node) (or badge "")
+                       (tile-thumbnail node) thumbnail
+                       (tile-marked-p node) (not (null marked-p))
+                       (tile-line1 node) l1
+                       (tile-line2 node) l2))
+               (incf idx)
+               (push node nodes))))
+         (ui-rebuild-children grid (nreverse nodes)))))))
 
 (defmethod initialize-instance :after ((g ui-icon-grid) &key) (build-icon-tiles g))
 (defmethod (setf ui-rows) :after (value (g ui-icon-grid))
+  (declare (ignore value))
+  (build-icon-tiles g))
+(defmethod (setf ui-virtualize-p) :after (value (g ui-icon-grid))
   (declare (ignore value))
   (build-icon-tiles g))
 
@@ -1546,53 +2236,107 @@
 (defmethod ui-measure ((g ui-icon-grid) w h)
   (declare (ignore h))
   (let* ((cols (grid-cols-for-width g (max (ui-min-w g) w)))
-         (n (length (ui-children g)))
+         (n (grid-item-count g))
          (rows (max 1 (ceiling (max 1 n) cols)))
          (total-h (+ (* 2 (grid-padding g)) (* rows (grid-tile-h g)) (* (max 0 (1- rows)) (grid-gap g)))))
     (values (max (ui-min-w g) w) (max (ui-min-h g) total-h))))
 
 (defmethod ui-layout ((g ui-icon-grid) x y w h)
   (declare (ignore h))
-  (let* ((pad (grid-padding g)) (gap (grid-gap g))
-         (tw (grid-tile-w g)) (th (grid-tile-h g))
-         (cols (grid-cols-for-width g w)))
+  (let ((cols (grid-cols-for-width g w)))
     (setf (grid-columns g) cols)
-    (loop for tile in (ui-children g) for i from 0
-          for col = (mod i cols)
-          for row = (floor i cols)
-          for tx = (+ x pad (* col (+ tw gap)))
-          for ty = (+ y pad (* row (+ th gap)))
-          do (ui-layout tile tx ty tw th))))
+    (if (grid-virtualized-p g)
+        (multiple-value-bind (vx vy vw vh) (enclosing-viewport-rect g)
+          (%sync-grid-viewport g vx vy vw vh))
+        (let* ((pad (grid-padding g)) (gap (grid-gap g))
+               (tw (grid-tile-w g)) (th (grid-tile-h g)))
+          (loop for tile in (ui-children g) for i from 0
+                for col = (mod i cols)
+                for row = (floor i cols)
+                for tx = (+ x pad (* col (+ tw gap)))
+                for ty = (+ y pad (* row (+ th gap)))
+                do (ui-layout tile tx ty tw th))))))
+
+(defmethod ui-sync-viewport ((g ui-icon-grid) vx vy vw vh)
+  (when (grid-virtualized-p g)
+    (let* ((x0 (max vx (ui-x g)))
+           (y0 (max vy (ui-y g)))
+           (x1 (min (+ vx vw) (+ (ui-x g) (ui-w g))))
+           (y1 (min (+ vy vh) (+ (ui-y g) (ui-h g)))))
+      (%sync-grid-viewport g x0 y0 (max 0 (- x1 x0)) (max 0 (- y1 y0))))))
+
+(defmethod ui-hit-test ((g ui-icon-grid) x y)
+  (if (grid-virtualized-p g)
+      (let* ((pad (grid-padding g))
+             (gap (grid-gap g))
+             (tw (grid-tile-w g))
+             (th (grid-tile-h g))
+             (stride-x (+ tw gap))
+             (stride-y (+ th gap))
+             (cols (max 1 (grid-columns g)))
+             (lx (- x (ui-x g) pad))
+             (ly (- y (ui-y g) pad)))
+        (or (when (and (>= lx 0) (>= ly 0))
+              (let ((col (floor lx stride-x))
+                    (row (floor ly stride-y)))
+                (when (and (< col cols) (< (mod lx stride-x) tw) (< (mod ly stride-y) th))
+                  (let ((idx (+ (* row cols) col))
+                        (start (grid-vis-start g))
+                        (end (grid-vis-end g))
+                        (pool (grid-tile-pool g)))
+                    (when (and pool (<= start idx) (< idx end))
+                      (let ((tile (aref pool (- idx start))))
+                        (when (and (ui-visible-p tile) (ui-enabled-p tile) (contains-point-p tile x y))
+                          (ui-hit-test tile x y))))))))
+            g))
+      (call-next-method)))
+
+(defun scroll-tile-index-into-view (grid idx)
+  "Keep logical tile IDX visible inside any enclosing UI-SCROLL-VIEW."
+  (let ((scroll (find-enclosing-scroll-view grid)))
+    (when scroll
+      (let* ((cols (max 1 (grid-columns grid)))
+             (row (floor idx cols))
+             (pad (grid-padding grid))
+             (th (grid-tile-h grid))
+             (gap (grid-gap grid))
+             (base-y (if (eq scroll (ui-parent grid))
+                         0
+                         (+ (- (ui-y grid) (ui-y scroll)) (ui-scroll-y scroll))))
+             (top (+ base-y pad (* row (+ th gap))))
+             (bottom (+ top th pad))
+             (vh (viewport-height scroll))
+             (sy (ui-scroll-y scroll)))
+        (cond ((< top sy) (scroll-to scroll :y (max 0 (- top pad))))
+              ((> bottom (+ sy vh)) (scroll-to scroll :y (max 0 (- bottom vh)))))))))
 
 (defun scroll-tile-into-view (grid tile)
-  (let ((parent (ui-parent grid)))
-    (when (typep parent 'ui-scroll-view)
-      (let* ((top (- (ui-y tile) (ui-y grid)))
-             (bottom (+ top (ui-h tile) (grid-padding grid)))
-             (vh (viewport-height parent))
-             (sy (ui-scroll-y parent)))
-        (cond ((< top sy) (scroll-to parent :y (max 0 (- top (grid-padding grid)))))
-              ((> bottom (+ sy vh)) (scroll-to parent :y (max 0 (- bottom vh)))))))))
+  (scroll-tile-index-into-view grid (tile-index tile)))
 
 (defun grid-move-selection (grid delta)
   "Move GRID's selection by DELTA (+1/-1/+cols/-cols or :FIRST/:LAST), auto-scrolling."
-  (let ((tiles (ui-children grid)))
-    (when tiles
-      (let* ((cur (position (ui-value grid) tiles :key #'ui-object :test #'eql))
+  (let ((count (grid-item-count grid)))
+    (when (plusp count)
+      (let* ((cur (grid-find-item-index grid (ui-value grid)))
              (next-idx (cond ((eq delta :first) 0)
-                             ((eq delta :last) (1- (length tiles)))
-                             ((null cur) (if (minusp delta) (1- (length tiles)) 0))
-                             (t (max 0 (min (1- (length tiles)) (+ cur delta))))))
-             (tile (nth next-idx tiles))
-             (root (ui-root-of grid)))
-        (setf (ui-value grid) (ui-object tile))
-        (scroll-tile-into-view grid tile)
-        (when (and root (typep (ui-focused-node root) 'icon-tile) (eq (tile-owner (ui-focused-node root)) grid))
-          (ui-focus root tile))
-        (play-sound :click)
-        (ui-invalidate grid)
-        (notify-control grid)
-        tile))))
+                             ((eq delta :last) (1- count))
+                             ((null cur) (if (minusp delta) (1- count) 0))
+                             (t (max 0 (min (1- count) (+ cur delta))))))
+             (next-obj (grid-item-object-at grid next-idx))
+             (root (ui-root-of grid))
+             (had-focus (and root (or (eq (ui-focused-node root) grid)
+                                      (and (typep (ui-focused-node root) 'icon-tile)
+                                           (eq (tile-owner (ui-focused-node root)) grid))))))
+        (setf (ui-value grid) next-obj
+              (grid-last-sel-index grid) next-idx)
+        (scroll-tile-index-into-view grid next-idx)
+        (let ((tile (grid-find-materialized-tile grid next-idx)))
+          (when (and had-focus tile)
+            (ui-focus root tile))
+          (play-sound :click)
+          (ui-invalidate grid)
+          (notify-control grid)
+          tile)))))
 
 (defmethod ui-pointer-action ((tile icon-tile) (button (eql 272)))
   (values :select "Select (double-click to open)"))
@@ -1604,6 +2348,7 @@
          (dbl (and (eql obj (grid-last-click-obj grid))
                    (< (- now (grid-last-click-ms grid)) 400))))
     (setf (ui-value grid) obj
+          (grid-last-sel-index grid) (tile-index tile)
           (grid-last-click-obj grid) obj
           (grid-last-click-ms grid) now)
     (scroll-tile-into-view grid tile)
@@ -1676,7 +2421,10 @@
        (canvas-fill-rect c (+ x 6) (+ y 24) (- w 20) 2 (bevel-ramp-lo r))))
     ;; Bottom extension ribbon
     (canvas-fill-rect c (+ x 3) (+ y (- h 15)) (- w 6) 12 (theme-well-base theme))
-    (let* ((lbl (if (plusp (length badge)) badge (string-upcase (symbol-name kind))))
+    (let* ((lbl (if (plusp (length badge))
+                    badge
+                    (let ((s (symbol-name kind)))
+                      (if (some #'lower-case-p s) (string-upcase s) s))))
            (tw (measure-text lbl :font :mono-small)))
       (with-widget-clip (c (+ x 4) (+ y (- h 15)) (- w 8) 12)
         (canvas-draw-text c lbl (+ x (max 4 (floor (- w tw) 2))) (+ y (- h 15)) accent :font :mono-small)))))
