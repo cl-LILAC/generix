@@ -281,6 +281,17 @@ int32_t  gx_gbc_cdl_copy(gx_gbc_t *ctx, uint8_t *out_flags, uint32_t cap);
 /* Deterministic power-on RAM/OAM PRNG seeding (for lockstep diffing) */
 void     gx_gbc_seed_random(uint64_t seed);
 
+/* PPU layer visibility mask (additive ABI v1) */
+enum gx_gbc_layer_flags {
+    GX_GBC_LAYER_BG     = 1u,
+    GX_GBC_LAYER_OBJ    = 2u,
+    GX_GBC_LAYER_WINDOW = 4u,
+    GX_GBC_LAYER_ALL    = 7u
+};
+
+void     gx_gbc_set_layer_mask(gx_gbc_t *ctx, uint32_t mask);
+uint32_t gx_gbc_get_layer_mask(gx_gbc_t *ctx);
+
 #ifdef __cplusplus
 }
 #endif
