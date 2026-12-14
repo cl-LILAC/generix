@@ -81,11 +81,16 @@
          (prev-quota-check (and quota-bound-p (symbol-value quota-sym))))
     (unwind-protect
          (progn
-           ;; Freeze periodic bar-widget and quota pollers so a :00 wall-clock
-           ;; minute rollover or 5 s timer cannot allocate mid-measurement.
+           ;; Freeze periodic bar-widget and quota pollers and settle any active
+           ;; 450 ms Front Panel Lambda-LED pulse from prior evaluations so a
+           ;; timer cannot repaint the Front Panel mid-measurement.
            (setf (generix.session::next-widget-poll *session*) most-positive-fixnum)
            (when quota-bound-p
              (setf (symbol-value quota-sym) most-positive-fixnum))
+           (let ((fp (session-front-panel *session*)))
+             (when fp
+               (setf (generix.front-panel::lambda-pulse-until fp) 0)
+               (generix.front-panel::update-lambda-led fp)))
            (pump 80)
            (let* ((root (ui-app-root *app*)) (paints (ui-paint-count root)) (uploads (ui-upload-count root)))
              (sb-ext:gc :full t)

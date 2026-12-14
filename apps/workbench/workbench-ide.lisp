@@ -360,15 +360,19 @@
 
 (defun %ide-replace-buffer-lines (view new-lines new-line new-col)
   (let* ((b (code-buffer view))
+         (old-lines-vec (ed:buffer-lines b))
+         (old (ed::%copy-lines-slice old-lines-vec 0 (length old-lines-vec)))
+         (pre-l (ed:buffer-cursor-line b))
+         (pre-c (ed:buffer-cursor-col b))
          (adjustable (make-array (length new-lines)
                                  :adjustable t :fill-pointer (length new-lines)
                                  :initial-contents new-lines)))
-    (ed::%buffer-push-undo b)
+    (ed::%begin-buffer-edit b)
     (setf (ed:buffer-lines b) adjustable
           (ed:buffer-cursor-line b) (max 0 (min (1- (length adjustable)) new-line))
           (ed:buffer-cursor-col b) (max 0 (min (length (aref adjustable (ed:buffer-cursor-line b))) new-col))
           (ed:buffer-modified-p b) t)
-    (incf (ed:buffer-revision b))
+    (ed::%finish-buffer-edit b 0 old (length adjustable) pre-l pre-c)
     (edited view)))
 
 (defun ide-indent-line-or-region (app)
