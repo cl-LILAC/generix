@@ -753,14 +753,482 @@ populate LABEL-COORDS ((bank . cpu-addr) -> unique CHROMA label string)."
     (when tags
       (format nil " [~{~A~^,~}]" (nreverse tags)))))
 
-(defun lift-rom-to-chroma (rom-octets cdl-flags &key program-name symbol-table)
+;;; ---------------------------------------------------------------------------
+;;; 3B. Stage-2 Symbolic CDL Lifter (Hardware Registers, Semantic Labels,
+;;;     Palette/Tile Annotations — Bit-for-Bit Identical Re-Assembly)
+;;; ---------------------------------------------------------------------------
+
+(defparameter *%gbc-hw-io-registers*
+  '((#xFF00 "+rJOYP+"  "rP1")
+    (#xFF01 "+rSB+"    "rSB")
+    (#xFF02 "+rSC+"    "rSC")
+    (#xFF04 "+rDIV+"   "rDIV")
+    (#xFF05 "+rTIMA+"  "rTIMA")
+    (#xFF06 "+rTMA+"   "rTMA")
+    (#xFF07 "+rTAC+"   "rTAC")
+    (#xFF0F "+rIF+"    "rIF")
+    (#xFF10 "+rNR10+"  "rNR10")
+    (#xFF11 "+rNR11+"  "rNR11")
+    (#xFF12 "+rNR12+"  "rNR12")
+    (#xFF13 "+rNR13+"  "rNR13")
+    (#xFF14 "+rNR14+"  "rNR14")
+    (#xFF16 "+rNR21+"  "rNR21")
+    (#xFF17 "+rNR22+"  "rNR22")
+    (#xFF18 "+rNR23+"  "rNR23")
+    (#xFF19 "+rNR24+"  "rNR24")
+    (#xFF1A "+rNR30+"  "rNR30")
+    (#xFF1B "+rNR31+"  "rNR31")
+    (#xFF1C "+rNR32+"  "rNR32")
+    (#xFF1D "+rNR33+"  "rNR33")
+    (#xFF1E "+rNR34+"  "rNR34")
+    (#xFF20 "+rNR41+"  "rNR41")
+    (#xFF21 "+rNR42+"  "rNR42")
+    (#xFF22 "+rNR43+"  "rNR43")
+    (#xFF23 "+rNR44+"  "rNR44")
+    (#xFF24 "+rNR50+"  "rNR50")
+    (#xFF25 "+rNR51+"  "rNR51")
+    (#xFF26 "+rNR52+"  "rNR52")
+    (#xFF40 "+rLCDC+"  "rLCDC")
+    (#xFF41 "+rSTAT+"  "rSTAT")
+    (#xFF42 "+rSCY+"   "rSCY")
+    (#xFF43 "+rSCX+"   "rSCX")
+    (#xFF44 "+rLY+"    "rLY")
+    (#xFF45 "+rLYC+"   "rLYC")
+    (#xFF46 "+rDMA+"   "rDMA")
+    (#xFF47 "+rBGP+"   "rBGP")
+    (#xFF48 "+rOBP0+"  "rOBP0")
+    (#xFF49 "+rOBP1+"  "rOBP1")
+    (#xFF4A "+rWY+"    "rWY")
+    (#xFF4B "+rWX+"    "rWX")
+    (#xFF4D "+rKEY1+"  "rKEY1")
+    (#xFF4F "+rVBK+"   "rVBK")
+    (#xFF51 "+rHDMA1+" "rHDMA1")
+    (#xFF52 "+rHDMA2+" "rHDMA2")
+    (#xFF53 "+rHDMA3+" "rHDMA3")
+    (#xFF54 "+rHDMA4+" "rHDMA4")
+    (#xFF55 "+rHDMA5+" "rHDMA5")
+    (#xFF56 "+rRP+"    "rRP")
+    (#xFF68 "+rBCPS+"  "rBCPS")
+    (#xFF69 "+rBCPD+"  "rBCPD")
+    (#xFF6A "+rOCPS+"  "rOCPS")
+    (#xFF6B "+rOCPD+"  "rOCPD")
+    (#xFF6C "+rOPRI+"  "rOPRI")
+    (#xFF70 "+rSVBK+"  "rSVBK")
+    (#xFFFF "+rIE+"    "rIE"))
+  "Verified Game Boy Color hardware I/O register map: (address chroma-const-name doc-name).
+Every chroma-const-name is exported by #:generix.chroma (apps/chroma/ir.lisp).")
+
+(defparameter *%gbc-hw-io-table*
+  (let ((ht (make-hash-table :test #'eql)))
+    (dolist (entry *%gbc-hw-io-registers* ht)
+      (setf (gethash (first entry) ht) (cons (second entry) (third entry))))))
+
+(defun %lookup-hw-io-register (addr16)
+  "Return (VALUES chroma-const-name doc-name) for 16-bit hardware I/O ADDR16, or (VALUES NIL NIL)."
+  (let ((hit (gethash (logand addr16 #xFFFF) *%gbc-hw-io-table*)))
+    (if hit
+        (values (car hit) (cdr hit))
+        (values nil nil))))
+
+(defun %stage2-vector-label (bank cpu-addr)
+  "Return semantic interrupt/RST/entry label for Bank 0 hardware vectors, or NIL."
+  (when (zerop bank)
+    (case cpu-addr
+      (#x0000 "rst_00")
+      (#x0008 "rst_08")
+      (#x0010 "rst_10")
+      (#x0018 "rst_18")
+      (#x0020 "rst_20")
+      (#x0028 "rst_28")
+      (#x0030 "rst_30")
+      (#x0038 "rst_38")
+      (#x0040 "vblank_isr")
+      (#x0048 "stat_isr")
+      (#x0050 "timer_isr")
+      (#x0058 "serial_isr")
+      (#x0060 "joypad_isr")
+      (#x0100 "entry_0100")
+      (otherwise nil))))
+
+(defun %rgb555-word->hex-rgb (word)
+  (let* ((r5 (ldb (byte 5 0) word))
+         (g5 (ldb (byte 5 5) word))
+         (b5 (ldb (byte 5 10) word))
+         (r (logior (ash r5 3) (ash r5 -2)))
+         (g (logior (ash g5 3) (ash g5 -2)))
+         (b (logior (ash b5 3) (ash b5 -2))))
+    (format nil "#~2,'0X~2,'0X~2,'0X" r g b)))
+
+(defun %data-looks-like-ascii-p (rom fstart len)
+  "True when a data slice looks predominantly like printable ASCII text."
+  (when (>= len 4)
+    (let ((printable 0)
+          (alpha 0))
+      (loop for i from 0 below len
+            for b = (aref rom (+ fstart i))
+            do (when (or (<= 32 b 126) (= b 0) (= b 10) (= b 13))
+                 (incf printable))
+               (when (or (<= 65 b 90) (<= 97 b 122))
+                 (incf alpha)))
+      (and (>= (* printable 10) (* len 9))
+           (>= alpha 3)))))
+
+(defun %slice-is-rgb555-palette-p (rom fstart len)
+  "True when ROM[FSTART..FSTART+LEN) is an 8-byte-aligned CGB RGB555 palette candidate."
+  (when (and (>= len 8) (<= len 128) (zerop (mod len 8))
+             (not (%data-looks-like-ascii-p rom fstart len)))
+    (let ((first-w nil)
+          (distinct-p nil))
+      (loop for off from 0 below len by 2
+            for w = (logior (aref rom (+ fstart off))
+                            (ash (aref rom (+ fstart off 1)) 8))
+            do (when (logbitp 15 w)
+                 (return-from %slice-is-rgb555-palette-p nil))
+               (if (null first-w)
+                   (setf first-w w)
+                   (when (/= w first-w)
+                     (setf distinct-p t))))
+      distinct-p)))
+
+(defun %slice-is-2bpp-tiles-p (rom fstart len)
+  "True when ROM[FSTART..FSTART+LEN) is a 16-byte-aligned 2bpp Game Boy tile candidate."
+  (when (and (>= len 16) (zerop (mod len 16))
+             (not (%data-looks-like-ascii-p rom fstart len)))
+    (let ((first-b (aref rom fstart))
+          (distinct-p nil))
+      (loop for off from 1 below len
+            when (/= (aref rom (+ fstart off)) first-b)
+              do (setf distinct-p t) (return))
+      distinct-p)))
+
+(defun %classify-stage2-data-chunk (rom fstart len &optional sec-name)
+  "Classify a Stage-2 data chunk as :PALETTE, :TILES, or :DATA."
+  (let ((up (string-upcase (or sec-name ""))))
+    (cond
+      ((and (search "PAL" up) (>= len 8) (zerop (mod len 8))) :palette)
+      ((and (or (search "TILE" up) (search "GFX" up) (search "CHR" up))
+            (>= len 16) (zerop (mod len 16)))
+       :tiles)
+      ((%slice-is-rgb555-palette-p rom fstart len) :palette)
+      ((%slice-is-2bpp-tiles-p rom fstart len) :tiles)
+      (t :data))))
+
+(defun %format-rgb555-palette-comment (rom fstart pal-idx)
+  "Format 8 bytes at ROM[FSTART..FSTART+8) as a `#RRGGBB` 4-color palette comment."
+  (with-output-to-string (s)
+    (format s "CGB pal[~D]:" pal-idx)
+    (dotimes (c 4)
+      (let ((w (logior (aref rom (+ fstart (* c 2)))
+                       (ash (aref rom (+ fstart (* c 2) 1)) 8))))
+        (format s " ~A" (%rgb555-word->hex-rgb w))))))
+
+(defun %format-sm83-chroma-form-stage2 (rom file-off cpu-addr bank label-coords)
+  "Stage-2 SM83 formatter: identical byte encoding to Stage-1, but replaces verified
+hardware I/O register addresses ($FF00..$FFFF) on LDH/LD instructions with CHROMA
+constants (+rLCDC+, +rLY+, +rJOYP+, +rIE+, ...) and returns (VALUES form len io-note)."
+  (let ((op (aref rom file-off)))
+    (cond
+      ;; LDH ($FF00+n), A -> (ldh (:ff00+ +rLCDC+) :a)
+      ((= op #xE0)
+       (let* ((imm (aref rom (1+ file-off)))
+              (addr16 (+ #xFF00 imm)))
+         (multiple-value-bind (cname dname) (%lookup-hw-io-register addr16)
+           (if cname
+               (values (format nil "(ldh (:ff00+ ~A) :a)" cname)
+                       2
+                       (format nil "~A ($~4,'0X)" dname addr16))
+               (values (format nil "(ldh (:ff00+ #x~2,'0X) :a)" imm) 2 nil)))))
+      ;; LDH A, ($FF00+n) -> (ldh :a (:ff00+ +rLY+))
+      ((= op #xF0)
+       (let* ((imm (aref rom (1+ file-off)))
+              (addr16 (+ #xFF00 imm)))
+         (multiple-value-bind (cname dname) (%lookup-hw-io-register addr16)
+           (if cname
+               (values (format nil "(ldh :a (:ff00+ ~A))" cname)
+                       2
+                       (format nil "~A ($~4,'0X)" dname addr16))
+               (values (format nil "(ldh :a (:ff00+ #x~2,'0X))" imm) 2 nil)))))
+      ;; LD (nn), A when nn is a known hardware I/O register ($FF00..$FFFF)
+      ((= op #xEA)
+       (let ((nn (logior (aref rom (1+ file-off))
+                         (ash (aref rom (+ file-off 2)) 8))))
+         (multiple-value-bind (cname dname) (%lookup-hw-io-register nn)
+           (if cname
+               (values (format nil "(ld (:@ ~A) :a)" cname)
+                       3
+                       (format nil "~A ($~4,'0X)" dname nn))
+               (values (format nil "(ld (:@ #x~4,'0X) :a)" nn) 3 nil)))))
+      ;; LD A, (nn) when nn is a known hardware I/O register ($FF00..$FFFF)
+      ((= op #xFA)
+       (let ((nn (logior (aref rom (1+ file-off))
+                         (ash (aref rom (+ file-off 2)) 8))))
+         (multiple-value-bind (cname dname) (%lookup-hw-io-register nn)
+           (if cname
+               (values (format nil "(ld :a (:@ ~A))" cname)
+                       3
+                       (format nil "~A ($~4,'0X)" dname nn))
+               (values (format nil "(ld :a (:@ #x~4,'0X))" nn) 3 nil)))))
+      ;; All other instructions delegate cleanly to Stage-1 exact encoder
+      (t
+       (multiple-value-bind (form len)
+           (%format-sm83-chroma-form rom file-off cpu-addr bank label-coords)
+         (values form len nil))))))
+
+(defun %plan-lifted-chunks-stage2 (rom flags symbol-table)
+  "Stage-2 Pass 1 planner: reuses Stage-1's exact byte-preserving chunk partition,
+then applies semantic vector/entry/routine/local labels (`vblank_isr`, `entry_0100`,
+`rst_00..38`, `sub_B<bank>_<addr>`, `loc_B<bank>_<addr>`) and enriches labels for
+static CALL/JP/JR targets that land on lifted instruction starts."
+  (multiple-value-bind (chunks _stage1-labels)
+      (%plan-lifted-chunks rom flags symbol-table)
+    (declare (ignore _stage1-labels))
+    (let ((user-syms (%collect-user-symbol-map symbol-table))
+          (used-names (make-hash-table :test #'equalp))
+          (label-coords (make-hash-table :test #'equal))
+          (code-insn-coords (make-hash-table :test #'equal))
+          (call-targets (make-hash-table :test #'equal))
+          (branch-targets (make-hash-table :test #'equal)))
+      ;; Index all lifted instruction starts across all :code chunks
+      (dolist (ch chunks)
+        (when (eq (%lc-kind ch) :code)
+          (let ((bank (%lc-bank ch)))
+            (dolist (ins (%lc-insns ch))
+              (destructuring-bind (foff caddr ilen) ins
+                (declare (ignore ilen))
+                (setf (gethash (cons bank caddr) code-insn-coords) foff))))))
+      ;; Collect static CALL / JP / JR / RST targets that land on lifted instruction starts
+      (dolist (ch chunks)
+        (when (eq (%lc-kind ch) :code)
+          (let ((bank (%lc-bank ch)))
+            (dolist (ins (%lc-insns ch))
+              (destructuring-bind (foff caddr ilen) ins
+                (declare (ignore ilen))
+                (let ((op (aref rom foff)))
+                  (cond
+                    ;; CALL / CALL cc
+                    ((member op '(#xC4 #xCC #xCD #xD4 #xDC))
+                     (let* ((nn (logior (aref rom (1+ foff)) (ash (aref rom (+ foff 2)) 8)))
+                            (tb (if (< nn #x4000) 0 bank))
+                            (key (cons tb nn)))
+                       (when (and (< nn #x8000) (gethash key code-insn-coords))
+                         (setf (gethash key call-targets) t))))
+                    ;; JP / JP cc
+                    ((member op '(#xC2 #xC3 #xCA #xD2 #xDA))
+                     (let* ((nn (logior (aref rom (1+ foff)) (ash (aref rom (+ foff 2)) 8)))
+                            (tb (if (< nn #x4000) 0 bank))
+                            (key (cons tb nn)))
+                       (when (and (< nn #x8000) (gethash key code-insn-coords))
+                         (setf (gethash key branch-targets) t))))
+                    ;; JR / JR cc
+                    ((member op '(#x18 #x20 #x28 #x30 #x38))
+                     (let* ((rel (%u8->s8 (aref rom (1+ foff))))
+                            (target (logand (+ caddr 2 rel) #xFFFF))
+                            (same-win (if (< caddr #x4000)
+                                          (< target #x4000)
+                                          (<= #x4000 target #x7FFF)))
+                            (key (cons bank target)))
+                       (when (and same-win (gethash key code-insn-coords))
+                         (setf (gethash key branch-targets) t))))
+                    ;; RST
+                    ((= (logand op #xC7) #xC7)
+                     (let ((key (cons 0 (logand op #x38))))
+                       (when (gethash key code-insn-coords)
+                         (setf (gethash key call-targets) t)))))))))))
+      ;; Assign semantic labels cleanly to chunk starts and interior targets
+      (flet ((assign-s2-label (bank cpu-addr default-raw)
+               (let ((key (cons bank cpu-addr)))
+                 (or (gethash key label-coords)
+                     (let* ((raw (or (gethash key user-syms)
+                                     (%stage2-vector-label bank cpu-addr)
+                                     default-raw))
+                            (clean (%sanitize-chroma-ident raw :default "loc_sym" :for-label t))
+                            (uniq (%alloc-unique-ident clean used-names)))
+                       (setf (gethash key label-coords) uniq)
+                       uniq)))))
+        (dolist (ch chunks)
+          (let* ((bank (%lc-bank ch))
+                 (start (%lc-cpu-addr ch))
+                 (fstart (%lc-file-off ch))
+                 (len (%lc-length ch)))
+            (ecase (%lc-kind ch)
+              (:code
+               ;; Section start label
+               (let ((sec-lbl (assign-s2-label
+                               bank start
+                               (format nil "sub_B~2,'0X_~4,'0X" bank start))))
+                 (setf (%lc-sec-name ch) sec-lbl))
+               ;; Interior labels for CALL/ENTRY/TARGET/user symbols
+               (dolist (ins (%lc-insns ch))
+                 (destructuring-bind (foff caddr ilen) ins
+                   (declare (ignore ilen))
+                   (when (/= caddr start)
+                     (let* ((key (cons bank caddr))
+                            (f (aref flags foff))
+                            (entry-p (or (gethash key call-targets)
+                                         (logtest f +cdl-flag-entry+)))
+                            (target-p (or (gethash key branch-targets)
+                                          (logtest f +cdl-flag-target+))))
+                       (when (or (gethash key user-syms)
+                                 (%stage2-vector-label bank caddr)
+                                 entry-p target-p)
+                         (assign-s2-label
+                          bank caddr
+                          (if entry-p
+                              (format nil "sub_B~2,'0X_~4,'0X" bank caddr)
+                              (format nil "loc_B~2,'0X_~4,'0X" bank caddr)))))))))
+              (:data
+               (let* ((user-name (gethash (cons bank start) user-syms))
+                      (kind (%classify-stage2-data-chunk rom fstart len user-name))
+                      (prefix (case kind
+                                (:palette "pal")
+                                (:tiles   "tiles")
+                                (otherwise "data")))
+                      (sec-lbl (assign-s2-label
+                                bank start
+                                (format nil "~A_B~2,'0X_~4,'0X" prefix bank start))))
+                 (setf (%lc-sec-name ch) sec-lbl)))))))
+      (values chunks label-coords))))
+
+(defun lift-rom-to-chroma-stage2 (rom-octets cdl-flags &key program-name symbol-table)
+  "Stage-2 Symbolic CDL Lifter: lifts ROM-OCTETS using CDL-FLAGS into a valid,
+self-contained CHROMA Layer 1 Lisp `defchroma-program` with:
+  - Hardware I/O register constants (+rLCDC+, +rLY+, +rJOYP+/rP1, +rIF+, +rIE+,
+    +rNR10+..+rNR52+, +rBCPS+/+rBCPD+, +rOCPS+/+rOCPD+, +rVBK+, +rSVBK+, ...)
+  - Semantic interrupt/vector/entry/routine/local labels (`rst_00..38`,
+    `vblank_isr`, `stat_isr`, `timer_isr`, `serial_isr`, `joypad_isr`,
+    `entry_0100`, `sub_B<bank>_<addr>`, `loc_B<bank>_<addr>`)
+  - Detected 8-byte CGB RGB555 palette and 16-byte 2bpp tile annotations
+CRITICAL INVARIANT: Re-assembling the returned CHROMA program reproduces
+ROM-OCTETS bit-for-bit identically (`equalp`)."
+  (let* ((rom (%read-rom-octets-arg rom-octets))
+         (rom-len (length rom))
+         (flags (let ((vec (make-array rom-len :element-type '(unsigned-byte 8) :initial-element 0)))
+                  (when cdl-flags
+                    (let* ((src (%ensure-simple-u8-vector cdl-flags))
+                           (n (min rom-len (length src))))
+                      (replace vec src :end1 n :end2 n)))
+                  vec)))
+    (multiple-value-bind (title cgb-mode mbc ram-size)
+        (%parse-rom-header-meta rom)
+      (let* ((prog-ident (%sanitize-chroma-ident
+                          (or program-name
+                              (if (plusp (length title))
+                                  (format nil "lifted-s2-~A" (string-downcase title))
+                                  "lifted-s2-rom"))
+                          :default "lifted-s2-rom"
+                          :for-label nil))
+             (stats (gbc-cdl-stats flags)))
+        (multiple-value-bind (chunks label-coords)
+            (%plan-lifted-chunks-stage2 rom flags symbol-table)
+          (with-output-to-string (out)
+            (format out ";;;; Lifted by Generix GBC Studio Stage-2 Symbolic CDL Lifter~%")
+            (format out ";;;; ROM: ~S (~D bytes, ~D banks) | CDL: ~D code, ~D data, ~D unknown (~,1F% covered)~%~%"
+                    title rom-len (max 1 (ceiling rom-len #x4000))
+                    (getf stats :code-bytes)
+                    (getf stats :data-bytes)
+                    (getf stats :unknown-bytes)
+                    (getf stats :coverage-pct))
+            (format out "(in-package #:generix.chroma)~%~%")
+            (format out "(defchroma-program ~A~%" prog-ident)
+            (format out "    (:title ~S :cgb-mode ~S :mbc ~S :ram-size ~D)~%"
+                    title cgb-mode mbc ram-size)
+            (dolist (ch chunks)
+              (let* ((bank (%lc-bank ch))
+                     (addr (%lc-cpu-addr ch))
+                     (sec-name (%lc-sec-name ch))
+                     (bank-spec (if (zerop bank) ":rom0" (format nil "~D" bank))))
+                (ecase (%lc-kind ch)
+                  (:code
+                   (format out "~%  (defproc ~A (:bank ~A :fixed-address #x~4,'0X)~%"
+                           sec-name bank-spec addr)
+                   (dolist (ins (%lc-insns ch))
+                     (destructuring-bind (foff caddr ilen) ins
+                       (declare (ignore ilen))
+                       (when (/= caddr addr)
+                         (let ((lbl (gethash (cons bank caddr) label-coords)))
+                           (when lbl
+                             (format out "    (label ~A)~%" lbl))))
+                       (multiple-value-bind (form _len io-note)
+                           (%format-sm83-chroma-form-stage2 rom foff caddr bank label-coords)
+                         (declare (ignore _len))
+                         (let ((fnote (%format-flag-note (aref flags foff))))
+                           (cond
+                             ((and io-note fnote)
+                              (format out "    ~A ; ~A $~4,'0X~A~%" form io-note caddr fnote))
+                             (io-note
+                              (format out "    ~A ; ~A~%" form io-note))
+                             (fnote
+                              (format out "    ~A ; $~4,'0X~A~%" form caddr fnote))
+                             (t
+                              (format out "    ~A~%" form)))))))
+                   (format out "  )~%"))
+                  (:data
+                   (let* ((fstart (%lc-file-off ch))
+                          (len (%lc-length ch))
+                          (dkind (%classify-stage2-data-chunk rom fstart len sec-name)))
+                     (ecase dkind
+                       (:palette
+                        (format out "~%  ;; [Stage-2] CGB RGB555 palette candidate (~D palette~:P, ~D bytes)~%"
+                                (truncate len 8) len)
+                        (format out "  (defdata ~A (:bank ~A :fixed-address #x~4,'0X)~%"
+                                sec-name bank-spec addr)
+                        (loop for off from 0 below len by 8
+                              for pidx from 0
+                              do (format out "    (db")
+                                 (loop for k from off below (min len (+ off 8))
+                                       do (format out " #x~2,'0X" (aref rom (+ fstart k))))
+                                 (format out ") ; ~A~%"
+                                         (%format-rgb555-palette-comment rom (+ fstart off) pidx)))
+                        (format out "  )~%"))
+                       (:tiles
+                        (format out "~%  ;; [Stage-2] 2bpp tile candidate (~D tile~:P, 16 B/tile)~%"
+                                (truncate len 16) len)
+                        (format out "  (defdata ~A (:bank ~A :fixed-address #x~4,'0X)~%"
+                                sec-name bank-spec addr)
+                        (loop for off from 0 below len by 16
+                              for tidx from 0
+                              do (format out "    (db")
+                                 (loop for k from off below (min len (+ off 16))
+                                       do (format out " #x~2,'0X" (aref rom (+ fstart k))))
+                                 (format out ") ; 2bpp tile[~D]~%" tidx))
+                        (format out "  )~%"))
+                       (:data
+                        (format out "~%  (defdata ~A (:bank ~A :fixed-address #x~4,'0X)~%"
+                                sec-name bank-spec addr)
+                        (loop for off from 0 below len by 16
+                              for row-end = (min len (+ off 16))
+                              for row-len = (- row-end off)
+                              do (format out "    (db")
+                                 (loop for k from off below row-end
+                                       do (format out " #x~2,'0X" (aref rom (+ fstart k))))
+                                 (cond
+                                   ((and (= row-len 16)
+                                         (%slice-is-rgb555-palette-p rom (+ fstart off) 16))
+                                    (format out ") ; CGB RGB555 palette (~A)~%"
+                                            (%format-rgb555-palette-comment rom (+ fstart off) 0)))
+                                   ((and (= row-len 16)
+                                         (%slice-is-2bpp-tiles-p rom (+ fstart off) 16))
+                                    (format out ") ; 2bpp tile candidate~%"))
+                                   (t
+                                    (format out ")~%"))))
+                        (format out "  )~%"))))))))
+            (format out ")~%")))))))
+
+(defun lift-rom-to-chroma (rom-octets cdl-flags &key program-name symbol-table (stage 1))
   "Deterministically lift ROM-OCTETS using CDL-FLAGS into a valid, self-contained
 CHROMA Layer 1 Lisp `defchroma-program` source string.
+Pass `:stage 2` (or call LIFT-ROM-TO-CHROMA-STAGE2) for Stage-2 symbolic lifting
+with hardware I/O register constants, semantic labels, and palette/tile annotations.
 
 CODE runs are lifted to exact CHROMA SM83 S-expressions; DATA/unknown runs are
 emitted as compact `(db ...)` blocks at exact fixed bank/address placements around
 the cartridge header `$0104..$014F`, so re-assembling with CHROMA reproduces the
 original ROM bytes bit-for-bit identically."
+  (when (eql stage 2)
+    (return-from lift-rom-to-chroma
+      (lift-rom-to-chroma-stage2 rom-octets cdl-flags
+                                 :program-name program-name
+                                 :symbol-table symbol-table)))
   (let* ((rom (%read-rom-octets-arg rom-octets))
          (rom-len (length rom))
          (flags (let ((vec (make-array rom-len :element-type '(unsigned-byte 8) :initial-element 0)))
@@ -830,19 +1298,322 @@ original ROM bytes bit-for-bit identically."
                      (format out "  )~%"))))))
             (format out ")~%")))))))
 
-(defun write-lifted-chroma-file (path rom-octets cdl-flags &key program-name symbol-table)
-  "Lift ROM-OCTETS with CDL-FLAGS via LIFT-ROM-TO-CHROMA and write the UTF-8 Lisp
-source file to PATH. Returns (VALUES pathname source-string)."
+(defun write-lifted-chroma-file (path rom-octets cdl-flags &key program-name symbol-table (stage 1))
+  "Lift ROM-OCTETS with CDL-FLAGS via LIFT-ROM-TO-CHROMA (Stage 1 or 2) and write
+the UTF-8 Lisp source file to PATH. Returns (VALUES pathname source-string)."
   (let* ((p (pathname path))
          (src (lift-rom-to-chroma rom-octets cdl-flags
                                   :program-name program-name
-                                  :symbol-table symbol-table)))
+                                  :symbol-table symbol-table
+                                  :stage stage)))
     (ensure-directories-exist p)
     (with-open-file (out p :direction :output
                            :if-exists :supersede
                            :external-format :utf-8)
       (write-string src out))
     (values p src)))
+
+;;; ---------------------------------------------------------------------------
+;;; 3C. Per-Bank Coverage Summary & Motif CDL Workbench Widget
+;;; ---------------------------------------------------------------------------
+
+(defun cdl-bank-coverage-summary (machine-or-flags)
+  "Return clean per-bank CDL coverage plists from a GBC-MACHINE or CDL flags vector:
+  Primary value: list of `(:bank B :size S :code C :data D :unknown U :coverage-pct PCT)`
+  Secondary value: total summary plist `(:rom-bytes N :code C :data D :unknown U :coverage-pct PCT :bank-count K)`."
+  (let* ((stats (gbc-cdl-stats machine-or-flags))
+         (banks (getf stats :banks))
+         (total (list :rom-bytes    (getf stats :rom-bytes)
+                      :code         (getf stats :code-bytes)
+                      :data         (getf stats :data-bytes)
+                      :unknown      (getf stats :unknown-bytes)
+                      :coverage-pct (getf stats :coverage-pct)
+                      :bank-count   (length banks))))
+    (values banks total)))
+
+(defclass ui-gbc-cdl-view (ui-node)
+  ((app                :initarg :app        :initform nil :reader cdl-view-app)
+   (machine            :initarg :machine    :initform nil :accessor cdl-view-machine)
+   (export-dir         :initarg :export-dir :initform "build/" :accessor cdl-view-export-dir)
+   (on-export          :initarg :on-export  :initform nil :accessor cdl-view-on-export)
+   ;; Cached snapshot data (updated only on revision change or explicit dirty flag -> 0-B idle!)
+   (dirty-p            :initform t          :accessor %cdl-view-dirty-p)
+   (cached-rev         :initform -1         :accessor %cdl-view-cached-rev)
+   (cached-active-p    :initform nil        :accessor %cdl-view-cached-active-p)
+   (cached-banks       :initform nil        :accessor %cdl-view-cached-banks)
+   (cached-total       :initform nil        :accessor %cdl-view-cached-total)
+   (cached-summary-str :initform "NO CDL"   :accessor %cdl-view-cached-summary-str)
+   ;; Vector of pre-formatted per-bank display rows: #( (bank-label pct-label code data size) ... )
+   (cached-rows        :initform #()        :accessor %cdl-view-cached-rows)
+   (status-text        :initform "CDL idle" :accessor cdl-view-status-text)
+   (last-export-stage  :initform nil        :accessor cdl-view-last-export-stage)
+   (last-export-path   :initform nil        :accessor cdl-view-last-export-path)
+   (last-export-source :initform nil        :accessor cdl-view-last-export-source))
+  (:default-initargs :focusable-p t :min-w 320 :min-h 220 :weight 1)
+  (:documentation "Motif CDL workbench widget: active badge, per-bank Code/Data/Unknown coverage bars,
+clickable START/STOP, RESET, EXPORT S1, EXPORT S2 buttons, and 0-B idle allocation."))
+
+(defun %cdl-view-resolve-machine (node)
+  (or (cdl-view-machine node)
+      (let ((app (cdl-view-app node)))
+        (when (and app (fboundp 'studio-machine))
+          (funcall 'studio-machine app)))))
+
+(defun %cdl-view-current-rev (node)
+  (let ((app (cdl-view-app node)))
+    (if (and app (fboundp '%studio-state-revision))
+        (funcall '%studio-state-revision app)
+        (%cdl-view-cached-rev node))))
+
+(defun %cdl-format-kb (bytes)
+  (if (>= bytes 1024)
+      (format nil "~,1FK" (/ (float bytes 0.0d0) 1024.0d0))
+      (format nil "~DB" bytes)))
+
+(defun %cdl-view-ensure-cache (node)
+  "Refresh cached CDL summary & pre-formatted row strings ONLY when dirty or studio revision changed.
+Returns NIL; allocates 0 bytes when cached and unchanged."
+  (let ((rev (%cdl-view-current-rev node)))
+    (when (or (%cdl-view-dirty-p node)
+              (not (eql rev (%cdl-view-cached-rev node))))
+      (let ((m (%cdl-view-resolve-machine node)))
+        (if (and m (gbc-open-p m))
+            (multiple-value-bind (banks total) (cdl-bank-coverage-summary m)
+              (let* ((active (gbc-cdl-active-p m))
+                     (code (or (getf total :code) 0))
+                     (data (or (getf total :data) 0))
+                     (pct  (or (getf total :coverage-pct) 0.0d0))
+                     (rows (make-array (length banks))))
+                (loop for b in banks
+                      for idx from 0
+                      do (setf (aref rows idx)
+                               (vector (format nil "B~2,'0X" (getf b :bank))
+                                       (format nil "~5,1F%" (getf b :coverage-pct))
+                                       (getf b :code)
+                                       (getf b :data)
+                                       (max 1 (getf b :size)))))
+                (setf (%cdl-view-cached-active-p node) active
+                      (%cdl-view-cached-banks node) banks
+                      (%cdl-view-cached-total node) total
+                      (%cdl-view-cached-summary-str node)
+                      (format nil "CODE ~A  DATA ~A  ~,1F%"
+                              (%cdl-format-kb code) (%cdl-format-kb data) pct)
+                      (%cdl-view-cached-rows node) rows)))
+            (setf (%cdl-view-cached-active-p node) nil
+                  (%cdl-view-cached-banks node) nil
+                  (%cdl-view-cached-total node) nil
+                  (%cdl-view-cached-summary-str node) "NO MACHINE"
+                  (%cdl-view-cached-rows node) #())))
+      (setf (%cdl-view-cached-rev node) rev
+            (%cdl-view-dirty-p node) nil)))
+  nil)
+
+(defun %cdl-view-button-rect (node index)
+  "Return node-local (VALUES x y w h) for action button INDEX (0..3):
+0 = START/STOP, 1 = RESET, 2 = EXPORT S1, 3 = EXPORT S2."
+  (let* ((pad 8)
+         (gap 6)
+         (w (max 200 (ui-w node)))
+         (btn-w (max 44 (floor (- w (* 2 pad) (* 3 gap)) 4)))
+         (bx (+ pad (* index (+ btn-w gap))))
+         (by 30))
+    (values bx by btn-w 22)))
+
+(defun %cdl-view-hit-button (node local-x local-y)
+  "Return button keyword (:toggle :reset :export-s1 :export-s2) at (LOCAL-X, LOCAL-Y), or NIL."
+  (loop for kw in '(:toggle :reset :export-s1 :export-s2)
+        for idx from 0
+        do (multiple-value-bind (bx by bw bh) (%cdl-view-button-rect node idx)
+             (when (and (<= bx local-x) (< local-x (+ bx bw))
+                        (<= by local-y) (< local-y (+ by bh)))
+               (return kw)))))
+
+(defun %cdl-view-set-status (node text)
+  (setf (cdl-view-status-text node) text)
+  (let ((app (cdl-view-app node)))
+    (when (and app (fboundp '(setf studio-status-message)))
+      (funcall #'(setf studio-status-message) text app)))
+  text)
+
+(defun %cdl-view-run-export (node stage)
+  (let ((m (%cdl-view-resolve-machine node)))
+    (unless (and m (gbc-open-p m))
+      (%cdl-view-set-status node "No open GBC machine to export")
+      (return-from %cdl-view-run-export nil))
+    (let* ((rom-sz (gbc-region-size m :rom))
+           (rom (if (plusp rom-sz) (gbc-read-region m :rom 0 rom-sz) nil)))
+      (unless (and rom (plusp (length rom)))
+        (%cdl-view-set-status node "No ROM loaded to export")
+        (return-from %cdl-view-run-export nil))
+      (let* ((raw-flags (gbc-cdl-snapshot m))
+             (flags (if (plusp (length raw-flags))
+                        raw-flags
+                        (make-array (length rom) :element-type '(unsigned-byte 8) :initial-element 0)))
+             (slug (%sanitize-chroma-ident
+                    (if (plusp (length (or (gbc-rom-title m) "")))
+                        (format nil "lifted-s~D-~A" stage (string-downcase (gbc-rom-title m)))
+                        (format nil "lifted-s~D-rom" stage))
+                    :default (format nil "lifted-s~D-rom" stage)
+                    :for-label nil))
+             (out-path (when (cdl-view-export-dir node)
+                         (merge-pathnames (format nil "~A.lisp" slug)
+                                          (uiop:ensure-directory-pathname (cdl-view-export-dir node))))))
+        (multiple-value-bind (written-path src)
+            (if out-path
+                (write-lifted-chroma-file out-path rom flags
+                                          :program-name slug
+                                          :symbol-table (gbc-symbol-table m)
+                                          :stage stage)
+                (values nil (lift-rom-to-chroma rom flags
+                                                :program-name slug
+                                                :symbol-table (gbc-symbol-table m)
+                                                :stage stage)))
+          (setf (cdl-view-last-export-stage node) stage
+                (cdl-view-last-export-path node) (and written-path (namestring written-path))
+                (cdl-view-last-export-source node) src)
+          (%cdl-view-set-status node
+                                (if written-path
+                                    (format nil "Exported S~D (~D B) -> ~A"
+                                            stage (length src) (file-namestring written-path))
+                                    (format nil "Exported Stage-~D (~D B)" stage (length src))))
+          (when (cdl-view-on-export node)
+            (funcall (cdl-view-on-export node) stage (cdl-view-last-export-path node) src))
+          src)))))
+
+(defconstant +cdl-color-code+    #x2E9E5BFF)
+(defconstant +cdl-color-data+    #xD89A2BFF)
+(defconstant +cdl-color-unknown+ #x3D4754FF)
+(defconstant +cdl-color-rec+     #x22A848FF)
+(defconstant +cdl-color-idle+    #x4E5968FF)
+
+(defparameter *%cdl-btn-labels-idle* #("START" "RESET" "EXPORT S1" "EXPORT S2"))
+(defparameter *%cdl-btn-labels-rec*  #("STOP"  "RESET" "EXPORT S1" "EXPORT S2"))
+
+(defmethod ui-render ((node ui-gbc-cdl-view) canvas theme root)
+  (%cdl-view-ensure-cache node)
+  (let* ((dx (ui-draw-x node root))
+         (dy (ui-draw-y node root))
+         (w (ui-w node))
+         (h (ui-h node))
+         (cr (theme-chrome-ramp theme))
+         (ar (theme-active-ramp theme))
+         (fg (theme-well-fg theme))
+         (active (%cdl-view-cached-active-p node))
+         (rows (%cdl-view-cached-rows node))
+         (labels (if active *%cdl-btn-labels-rec* *%cdl-btn-labels-idle*)))
+    ;; Outer sunken Motif well
+    (canvas-fill-bevel-rect canvas dx dy w h (theme-well-base theme)
+                            (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                            :bevel 2 :sunken-p t)
+    ;; Header row: title + REC/IDLE badge + cached coverage summary
+    (canvas-draw-text canvas "CDL WORKBENCH" (+ dx 8) (+ dy 8)
+                      (theme-syn-kw theme) :font :ui-small)
+    (canvas-fill-bevel-rect canvas (+ dx 114) (+ dy 6) 38 16
+                            (if active +cdl-color-rec+ +cdl-color-idle+)
+                            (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                            :bevel 1)
+    (canvas-draw-text canvas (if active "REC" "IDLE") (+ dx 121) (+ dy 8)
+                      #xFFFFFFFF :font :mono-small)
+    (when (> w 220)
+      (canvas-draw-text canvas (%cdl-view-cached-summary-str node)
+                        (+ dx 160) (+ dy 8) fg :font :mono-small))
+    ;; Action buttons row (4 Motif raised bevel buttons)
+    (dotimes (i 4)
+      (multiple-value-bind (bx by bw bh) (%cdl-view-button-rect node i)
+        (let* ((px (+ dx bx))
+               (py (+ dy by))
+               (bg (if (and (= i 0) active)
+                       (bevel-ramp-base ar)
+                       (bevel-ramp-base cr)))
+               (bfg (if (and (= i 0) active)
+                        (bevel-ramp-fg ar)
+                        (bevel-ramp-fg cr))))
+          (canvas-fill-bevel-rect canvas px py bw bh bg
+                                  (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                  :bevel 1)
+          (canvas-draw-text canvas (svref labels i) (+ px 6) (+ py 4) bfg :font :ui-small))))
+    ;; Legend row
+    (let ((ly (+ dy 58)))
+      (canvas-fill-rect canvas (+ dx 8) (+ ly 2) 10 10 +cdl-color-code+)
+      (canvas-draw-text canvas "CODE" (+ dx 22) ly fg :font :mono-small)
+      (canvas-fill-rect canvas (+ dx 70) (+ ly 2) 10 10 +cdl-color-data+)
+      (canvas-draw-text canvas "DATA" (+ dx 84) ly fg :font :mono-small)
+      (canvas-fill-rect canvas (+ dx 132) (+ ly 2) 10 10 +cdl-color-unknown+)
+      (canvas-draw-text canvas "UNKNOWN" (+ dx 146) ly fg :font :mono-small))
+    ;; Per-bank stacked horizontal bar chart
+    (let* ((chart-y (+ dy 76))
+           (footer-h 20)
+           (avail-h (max 0 (- h 76 footer-h 4)))
+           (row-h 18)
+           (max-rows (max 0 (floor avail-h row-h)))
+           (nrows (min (length rows) max-rows))
+           (bar-x (+ dx 40))
+           (pct-w 54)
+           (bar-w (max 24 (- w 40 pct-w 12))))
+      (if (zerop (length rows))
+          (canvas-draw-text canvas "Click START and run frames to record CDL coverage"
+                            (+ dx 10) (+ chart-y 6) (theme-warn-fg theme) :font :ui-small)
+          (dotimes (i nrows)
+            (let* ((row (aref rows i))
+                   (blbl (svref row 0))
+                   (plbl (svref row 1))
+                   (code (svref row 2))
+                   (data (svref row 3))
+                   (sz   (svref row 4))
+                   (ry (+ chart-y (* i row-h)))
+                   (cw (min bar-w (floor (* code bar-w) sz)))
+                   (dw (min (- bar-w cw) (floor (* data bar-w) sz))))
+              (when (and (plusp code) (zerop cw)) (setf cw 1))
+              (when (and (plusp data) (zerop dw) (< cw bar-w)) (setf dw 1))
+              (canvas-draw-text canvas blbl (+ dx 8) (+ ry 2) fg :font :mono-small)
+              (canvas-fill-bevel-rect canvas bar-x (+ ry 1) bar-w 13 +cdl-color-unknown+
+                                      (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                      :bevel 1 :sunken-p t)
+              (when (plusp cw)
+                (let ((cw-px (min (max 1 (- cw 1)) (max 1 (- bar-w 2)))))
+                  (canvas-fill-rect canvas (+ bar-x 1) (+ ry 2) cw-px 11 +cdl-color-code+)))
+              (when (plusp dw)
+                (let* ((dx-start (+ bar-x 1 cw))
+                       (avail (max 0 (- (+ bar-x bar-w -1) dx-start)))
+                       (dw-px (min (max 1 (- dw 1)) avail)))
+                  (when (plusp dw-px)
+                    (canvas-fill-rect canvas dx-start (+ ry 2) dw-px 11 +cdl-color-data+))))
+              (canvas-draw-text canvas plbl (+ bar-x bar-w 6) (+ ry 2) fg :font :mono-small)))))
+    ;; Footer status line
+    (canvas-fill-rect canvas (+ dx 4) (+ dy h -20) (max 1 (- w 8)) 1 (bevel-ramp-lo cr))
+    (canvas-draw-text canvas (cdl-view-status-text node) (+ dx 8) (+ dy h -16)
+                      fg :font :mono-small)))
+
+(defmethod ui-pointer-action ((node ui-gbc-cdl-view) (button (eql 272)))
+  (values :select "Click START/STOP, RESET, EXPORT S1, or EXPORT S2"))
+
+(defmethod ui-handle-pointer ((node ui-gbc-cdl-view) phase x y button mods)
+  (declare (ignore mods))
+  (when (and (eq phase :press) (= button 272))
+    (let ((hit (%cdl-view-hit-button node (- x (ui-x node)) (- y (ui-y node))))
+          (m (%cdl-view-resolve-machine node)))
+      (when hit
+        (case hit
+          (:toggle
+           (when (and m (gbc-open-p m))
+             (if (gbc-cdl-active-p m)
+                 (progn
+                   (gbc-cdl-stop m)
+                   (%cdl-view-set-status node "CDL paused"))
+                 (progn
+                   (gbc-cdl-start m)
+                   (%cdl-view-set-status node "CDL recording")))))
+          (:reset
+           (when (and m (gbc-open-p m))
+             (gbc-cdl-reset m)
+             (%cdl-view-set-status node "CDL reset")))
+          (:export-s1
+           (%cdl-view-run-export node 1))
+          (:export-s2
+           (%cdl-view-run-export node 2)))
+        (setf (%cdl-view-dirty-p node) t)
+        (ui-invalidate node)
+        t))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 4. Lockstep Differential Verifier (GBC-LOCKSTEP-DIFF)
@@ -1082,6 +1853,8 @@ Returns a plist:
 (defun %tool-gbc-cdl-export-chroma (m args)
   (let* ((output-path (%cdl-get-arg args "output_path" nil))
          (program-name (%cdl-get-arg args "program_name" nil))
+         (stage-raw (%cdl-get-arg args "stage" 1))
+         (stage (if (eql stage-raw 2) 2 1))
          (include-raw (%cdl-get-arg args "include_source" t))
          (include-source (not (or (null include-raw) (eq include-raw :false))))
          (rom-sz (gbc-region-size m :rom))
@@ -1097,13 +1870,16 @@ Returns a plist:
                   (multiple-value-bind (p text)
                       (write-lifted-chroma-file output-path rom flags
                                                 :program-name program-name
-                                                :symbol-table (gbc-symbol-table m))
+                                                :symbol-table (gbc-symbol-table m)
+                                                :stage stage)
                     (setf output-path (namestring p))
                     text)
                   (lift-rom-to-chroma rom flags
                                       :program-name program-name
-                                      :symbol-table (gbc-symbol-table m))))
+                                      :symbol-table (gbc-symbol-table m)
+                                      :stage stage)))
          (res (%cdl-jobj "program_name" (or program-name (gbc-rom-title m) "lifted-rom")
+                         "stage" stage
                          "output_path" output-path
                          "cdl_active" (%cdl-jbool (gbc-cdl-active-p m))
                          "rom_bytes" (getf stats :rom-bytes)
@@ -1170,6 +1946,8 @@ Returns a plist:
                                                   "description" "Optional output path to write the lifted CHROMA .lisp file.")
                          "program_name" (%cdl-jobj "type" "string"
                                                    "description" "Optional CHROMA defchroma-program Lisp symbol name.")
+                         "stage" (%cdl-jobj "type" "integer" "enum" (%cdl-jarr 1 2) "default" 1
+                                            "description" "Lifter stage: 1 (deterministic raw) or 2 (symbolic hardware I/O & routines).")
                          "include_source" (%cdl-jobj "type" "boolean" "default" t
                                                      "description" "Whether to include the lifted Lisp source text in the response.")))
              #'%tool-gbc-cdl-export-chroma)
