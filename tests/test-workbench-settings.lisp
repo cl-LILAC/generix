@@ -87,11 +87,11 @@
   (key #x2c #x04)
   (check "Ctrl+, switches directly to :settings mode"
     (eq :settings (wb:workbench-mode *app*)))
-  ;; Ctrl+1 back to Code, then Ctrl+8 back to Settings
+  ;; Ctrl+1 back to Code, then Ctrl+7 back to Settings
   (key #x31 #x04)
   (check "Ctrl+1 returns to :code mode" (eq :code (wb:workbench-mode *app*)))
-  (key #x38 #x04)
-  (check "Ctrl+8 opens :settings mode" (eq :settings (wb:workbench-mode *app*)))
+  (key #x37 #x04)
+  (check "Ctrl+7 opens :settings mode" (eq :settings (wb:workbench-mode *app*)))
   ;; Category filtering hides/shows cards cleanly
   (click (find-id :set-cat-fonts)) (pump 2)
   (check "Clicking Fonts category shows only Fonts card"
@@ -107,31 +107,28 @@
 (defun font-sizing-tests ()
   ;; Quick Scale Preset: Large 18px
   (click (find-id :set-scale-18)) (pump 2)
-  (check "Large 18 preset resizes UI, Code, Notes, REPL, Lisp Shell, and Terminal to 18px"
+  (check "Large 18 preset resizes UI, Code, Notes, REPL, and glish to 18px"
     (and (= 18 *ui-font-size*)
          (= 18 (setting-value :ui-font-size))
          (= 18 (ed:editor-effective-font-size (wb:workbench-code *app*)))
          (= 18 (ed:editor-effective-font-size (find-id :note-view)))
          (= 18 generix.shell:*shell-font-size*)
          (= 18 wb:*lisp-shell-default-font-size*)
-         (= 18 wb:*terminal-default-font-size*)
          (= 29 (generix.ui::ui-control-height))))
   ;; Master Scale A- decrements all by 1px -> 17px
   (click (find-id :set-scale-dec)) (pump 2)
-  (check "Master Scale A- decrements all 6 font sizes to 17px"
+  (check "Master Scale A- decrements all Workbench font sizes to 17px"
     (and (= 17 *ui-font-size*)
          (= 17 (ed:editor-effective-font-size (wb:workbench-code *app*)))
          (= 17 (ed:editor-effective-font-size (find-id :note-view)))
          (= 17 generix.shell:*shell-font-size*)
-         (= 17 wb:*lisp-shell-default-font-size*)
-         (= 17 wb:*terminal-default-font-size*)))
+         (= 17 wb:*lisp-shell-default-font-size*)))
   ;; Individual per-element font steppers work independently
   (wb:workbench-set-font-size *app* :ui 14)
   (wb:workbench-set-font-size *app* :code 16)
   (wb:workbench-set-font-size *app* :notes 19)
   (wb:workbench-set-font-size *app* :repl 15)
   (wb:workbench-set-font-size *app* :lisp-shell 17)
-  (wb:workbench-set-font-size *app* :terminal 12)
   (pump 2)
   (check "Per-element font sizing sets independent sizes and updates readouts"
     (and (= 14 *ui-font-size*)
@@ -139,15 +136,26 @@
          (= 19 (ed:editor-effective-font-size (find-id :note-view)))
          (= 15 generix.shell:*shell-font-size*)
          (= 17 wb:*lisp-shell-default-font-size*)
-         (= 12 wb:*terminal-default-font-size*)
          (equal "14px" (ui-label-text (find-id :set-font-ui-val)))
          (equal "16px" (ui-label-text (find-id :set-font-code-val)))
          (equal "19px" (ui-label-text (find-id :set-font-notes-val)))
          (equal "15px" (ui-label-text (find-id :set-font-repl-val)))
          (equal "17px" (ui-label-text (find-id :set-font-glish-val)))
-         (equal "12px" (ui-label-text (find-id :set-font-term-val)))
          (equal "16px" (ui-label-text (find-id :code-zoom-reset)))
          (equal "19px" (ui-label-text (find-id :note-zoom-reset)))))
+  ;; Non-default font cursor hit-test & HiDPI scale alignment
+  (let* ((cv (wb:workbench-code *app*))
+         (sample "The quick brown fox (defun foo-bar 42)")
+         (sfp (round (* 1.5d0 generix.canvas:+canvas-scale-fp-one+))))
+    (setf (wb::code-last-scale-fp cv) sfp)
+    (let* ((px15 (generix.canvas:measure-text-at-scale (subseq sample 0 15) sfp :font (wb::code-font cv)))
+           (col15 (wb::%code-col-for-x cv sample 0 (length sample) px15))
+           (inp (make-instance 'ui-text-input :value sample)))
+      (setf (generix.ui::input-last-scale-fp inp) sfp)
+      (check "Non-default 16px editor & scaled ui-text-input cursor positions round-trip exactly at 1.5x HiDPI"
+        (and (= 15 col15)
+             (= (generix.ui::text-index-at-x inp (generix.ui::text-position-x inp 15)) 15))))
+    (setf (wb::code-last-scale-fp cv) generix.canvas:+canvas-scale-fp-one+))
   ;; UI font family toggle
   (click (find-id :set-uifont-mono)) (pump 2)
   (check "UI Font Family toggles to :mono"
@@ -202,16 +210,15 @@
   (check "SAVE writes workbench-state.sexp v2 with all font & element preferences"
     (probe-file wb:*workbench-state-path*))
   (click (find-id :settings-reset)) (pump 2)
-  (check "RESET DEFAULTS restores 13px across all 6 fonts and default layout/sync values"
+  (check "RESET DEFAULTS restores 13px across all Workbench fonts and full-width Notes"
     (and (= 13 *ui-font-size*)
          (= 13 (ed:editor-effective-font-size (wb:workbench-code *app*)))
          (= 13 (ed:editor-effective-font-size (find-id :note-view)))
          (= 13 generix.shell:*shell-font-size*)
          (= 13 wb:*lisp-shell-default-font-size*)
-         (= 13 wb:*terminal-default-font-size*)
          (= 24 (generix.ui::ui-control-height))
          (eq :full (wb:rail-mode *app*))
-         (eql 760 wb:*notes-prose-max-width*)
+         (null wb:*notes-prose-max-width*)
          (ed:editor-line-wrap-p)
          (eq :sandbox (wb::run-target *app*))
          wb:*workbench-sparks-enabled-p*
@@ -220,13 +227,12 @@
          (= 400 wb::*logs-max-rows*)))
   (wb:restore-workbench-state *app*)
   (pump 2)
-  (check "restore-workbench-state restores all 6 custom font sizes and element preferences"
+  (check "restore-workbench-state restores all custom font sizes and element preferences"
     (and (= 14 *ui-font-size*)
          (= 16 (ed:editor-effective-font-size (wb:workbench-code *app*)))
          (= 19 (ed:editor-effective-font-size (find-id :note-view)))
          (= 15 generix.shell:*shell-font-size*)
          (= 17 wb:*lisp-shell-default-font-size*)
-         (= 12 wb:*terminal-default-font-size*)
          (eq :slim (wb:rail-mode *app*))
          (eql 920 wb:*notes-prose-max-width*)
          (not wb:*workbench-sparks-enabled-p*)

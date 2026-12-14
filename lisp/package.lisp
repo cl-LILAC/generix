@@ -490,6 +490,9 @@
    #:canvas-draw-sparkline
    #:canvas-draw-text
    #:measure-text
+   #:canvas-scale-fp
+   #:measure-text-at-scale
+   #:canvas-measure-text
    #:truncate-text
    #:presentation-box
    #:make-presentation-box
@@ -754,7 +757,14 @@
            #:ui-mouse-doc #:ui-pointer-action #:ui-repeatable-key-p #:ui-active-children
            #:ui-vstack #:ui-hstack #:ui-split-pane #:split-collapsed-p #:ui-tab-view #:ui-scroll-view
            #:ui-label #:ui-divider #:ui-button #:ui-toggle #:ui-radio-group #:ui-slider
-           #:ui-text-input #:ui-presentation-chip #:ui-tree #:ui-table #:ui-sparkline
+           #:ui-text-input #:ui-readline-input #:readline-edit-text
+           #:ui-chooser-chip #:ui-chooser-header #:ui-chooser-viewport
+           #:ui-chooser-row #:ui-chooser-panel
+           #:chooser-row-badge #:chooser-row-badge-color #:chooser-row-detail
+           #:chooser-row-selected-p #:chooser-panel-input #:chooser-panel-rows
+           #:chooser-panel-viewport #:chooser-panel-count-label #:chooser-panel-hint-label
+           #:chooser-panel-chips #:chooser-panel-badge
+           #:ui-presentation-chip #:ui-tree #:ui-table #:ui-sparkline
            #:ui-bar-meter #:meter-maximum #:meter-readout #:meter-color-role
            #:ui-secondary-samples #:spark-maximum #:spark-title #:spark-readout #:spark-color-role #:spark-secondary-role
            #:table-headers #:table-column-weights #:table-sort-keys #:table-sort-key

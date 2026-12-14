@@ -181,12 +181,16 @@
       (pump 3)
       (key #xFFC8 0)
       (pump 3)
-      (check "F11 Zen mode hides Rail, Drawer, and Notes sidebar in one chord"
+      (check "F11 Zen mode hides Rail, Drawer, and Notes sidebar and expands Notes to full width"
         (and (wb:zen-mode-p *app*)
              (not (wb:rail-open-p *app*))
              (not (wb:drawer-open-p *app*))
              (not (wb:notes-sidebar-open-p *app*))
-             (plusp (wb::code-prose-margin nview))))
+             (zerop (wb::code-prose-margin nview))
+             (= (ui-w nview) (wb::code-content-width nview))))
+      (let ((wb:*notes-prose-max-width* 760))
+        (check "Setting *notes-prose-max-width* still centers Notes prose when requested"
+          (plusp (wb::code-prose-margin nview))))
       (key #xFFC8 0)
       (pump 3)
       (check "F11 again exits Zen mode and restores exact previous layout (including :SLIM rail)"

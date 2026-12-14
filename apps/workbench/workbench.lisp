@@ -442,8 +442,10 @@ defined with, or else the bundled icon that shares its name, or NIL."
         (extension-id (nth index (published-modes app)))
         (nth index '(:code :repl :notes :docs)))))
 (defun select-mode (app mode)
-  "Select MODE in APP, invoking the workspace transition hooks."
-  (let ((prev (ignore-errors (workbench-mode app))))
+  "Select MODE in APP, invoking the workspace transition hooks.
+:TERMINAL aliases cleanly to :LISP-SHELL (glish)."
+  (let* ((mode (if (eq mode :terminal) :lisp-shell mode))
+         (prev (ignore-errors (workbench-mode app))))
     (setf (ui-selected-index (widget app :center))
           (or (position mode (published-modes app) :key #'extension-id)
               (error "Unknown Workbench mode ~S" mode)))
@@ -639,8 +641,7 @@ defined with, or else the bundled icon that shares its name, or NIL."
               (:code (workbench-code app))
               (:repl (and (shell-model app) (generix.shell::shell-field (shell-model app))))
               (:notes (if (ui-visible-p (widget app :note-view)) (widget app :note-view) (widget app :note-filter)))
-              (:lisp-shell (active-terminal-view app :lisp-shell))
-              (:terminal (active-terminal-view app :terminal))
+              ((:lisp-shell :terminal) (active-terminal-view app :lisp-shell))
               (:logs (focus-logs-workspace app))
               (:docs (case (ui-selected-index (widget app :docs-deck))
                        (0 (widget app :docs-filter)) (1 (widget app :cards))
@@ -713,7 +714,8 @@ defined with, or else the bundled icon that shares its name, or NIL."
 (defclass ui-code-view (ui-container ed:editor-core)
   ((buffer :initarg :buffer :accessor code-buffer)
    (app :initarg :app :reader code-app)
-   (unsaved-fn :initarg :unsaved-fn :initform nil :reader code-unsaved-fn))
+   (unsaved-fn :initarg :unsaved-fn :initform nil :reader code-unsaved-fn)
+   (last-scale-fp :initform generix.canvas:+canvas-scale-fp-one+ :accessor code-last-scale-fp))
   (:documentation "Focusable viewport presenting one editor buffer and its inline evaluation results.")
   ;; A view opens ready to type. Escape reaches Normal mode.
   (:default-initargs :focusable-p t :weight 1 :min-h 48 :mode :insert))
@@ -762,11 +764,12 @@ defined with, or else the bundled icon that shares its name, or NIL."
 (defun code-row-height (view)
   (let ((px (ed:editor-effective-font-size view)))
     (if (= px 13) +row-height+ (max 14 (+ px 8)))))
-(defun code-advance (view) (max 1 (measure-text "M" :font (code-font view))))
+(defun code-advance (view)
+  (max 1 (measure-text-at-scale "M" (code-last-scale-fp view) :font (code-font view))))
 (defun code-gutter (view)
   (let ((px (ed:editor-effective-font-size view)))
     (if (= px 13) +gutter+ (max 36 (+ 19 (* 3 (max 6 (measure-text "0" :font (code-gutter-font view)))))))))
-(defvar *notes-prose-max-width* 760
+(defvar *notes-prose-max-width* nil
   "Maximum centered prose column width in Notes when sidebar is hidden, or NIL for full width.")
 (defvar *workbench-sparks-enabled-p* t
   "When T, saving a document or evaluating a form shows subtle emerald/accent flash feedback.")
@@ -849,13 +852,17 @@ One column stays free for the cursor after the last character of a row."
       (ide-render-code-footer view c theme x y))))
 
 (defmethod ui-render ((view ui-code-view) c theme root)
+  (setf (code-last-scale-fp view) (canvas-scale-fp c))
   (let* ((b (code-buffer view)) (lines (ed:buffer-lines b))
          (x (ui-draw-x view root)) (y (ui-draw-y view root))
          (margin (code-prose-margin view))
          (content-x (+ x margin)) (content-w (code-content-width view))
          (font (code-font view)) (gfont (code-gutter-font view))
          (row-h (code-row-height view)) (gutter (code-gutter view))
-         (cursor-h (max 12 (- row-h 5)))
+         (ch (nth-value 1 (generix.canvas:font-metrics :font font)))
+         (text-dy (max 1 (floor (- row-h ch) 2)))
+         (cursor-h (min (max 12 ch) (max 10 (- row-h 2))))
+         (cursor-dy (max 1 (floor (- row-h cursor-h) 2)))
          (step (code-advance view)) (cols (wrap-cols view)) (cw (visible-cols view))
          (scroll (if cols 0 (ed:buffer-scroll-col b)))
          (text-x (+ content-x gutter))
@@ -876,7 +883,11 @@ One column stays free for the cursor after the last character of a row."
                      ;; The columns of TEXT that this row draws: LO up to HI.
                      (lo (if cols start (min len scroll)))
                      (hi (if cols end (min len (+ scroll cw 1)))))
-                (flet ((px (col) (+ text-x (* step (- col lo)))))
+                (flet ((px (col)
+                         (let ((c-end (max lo (min col len))))
+                           (if (<= c-end lo)
+                               text-x
+                               (+ text-x (canvas-measure-text c (subseq text lo c-end) :font font))))))
                   (when (= line cursor-line)
                     (canvas-fill-rect c (- text-x 3) sy (max 0 (- content-w gutter)) row-h
                                       (theme-cur-line-bg theme)))
@@ -894,11 +905,12 @@ One column stays free for the cursor after the last character of a row."
                     (loop with at = lo
                           for hit = (and (< at hi) (search pattern text :start2 at :end2 hi :test #'char-equal))
                           while hit
-                          do (canvas-fill-rect c (px hit) sy (* step (length pattern)) row-h
-                                               (theme-search-bg theme))
-                             (canvas-stroke-rect c (px hit) sy (* step (length pattern)) row-h 1
-                                                 (theme-search-border theme))
-                             (setf at (+ hit (length pattern)))))
+                          do (let* ((hit-end (min hi (+ hit (length pattern))))
+                                    (hx (px hit))
+                                    (hw (max step (- (px hit-end) hx))))
+                               (canvas-fill-rect c hx sy hw row-h (theme-search-bg theme))
+                               (canvas-stroke-rect c hx sy hw row-h 1 (theme-search-border theme))
+                               (setf at hit-end))))
                   (when (and sl (<= sl line el))
                     (if linewise
                         (canvas-fill-rect c (- text-x 3) sy (max 0 (- content-w gutter)) row-h selected)
@@ -907,31 +919,36 @@ One column stays free for the cursor after the last character of a row."
                               ;; A selection that runs on past this line includes its line break.
                               (break (if (and (< line el) lastp) step 0)))
                           (when (and (<= from hi) (or (< from to) (plusp break)))
-                            (canvas-fill-rect c (px from) sy (+ (* step (max 0 (- to from))) break)
-                                              row-h selected)))))
+                            (let* ((fx (px from))
+                                   (tx (px to)))
+                              (canvas-fill-rect c fx sy (+ (max 0 (- tx fx)) break)
+                                                row-h selected))))))
                   ;; The real line number on a line's first row, a marker on its wrapped rows.
                   (if (zerop start)
-                      (canvas-draw-text c (format nil "~3D" (1+ line)) (+ content-x 1) (+ sy 2)
+                      (canvas-draw-text c (format nil "~3D" (1+ line)) (+ content-x 1) (+ sy text-dy)
                                         (theme-muted-fg theme) :font gfont)
-                      (canvas-draw-text c ed:*wrap-marker* (+ content-x (max 12 (- gutter 23))) (+ sy 2)
+                      (canvas-draw-text c ed:*wrap-marker* (+ content-x (max 12 (- gutter 23))) (+ sy text-dy)
                                         (theme-muted-fg theme) :font gfont))
                   (dolist (span (ed:buffer-syntax-spans b line theme))
                     (destructuring-bind (a z color) span
                       (let ((a (max lo a)) (z (min z hi)))
                         (when (< a z)
-                          (canvas-draw-text c (subseq text a z) (px a) (+ sy 2) color :font font)))))
+                          (canvas-draw-text c (subseq text a z) (px a) (+ sy text-dy) color :font font)))))
                   (when (fboundp 'ide-render-line-decorations)
                     (ide-render-line-decorations view c theme line text lo hi sy text-x content-x step row-h font))
                   (when (and focused (= line cursor-line) (<= lo cursor-col)
                              (or (< cursor-col end) (and lastp (= cursor-col end))))
-                    (if (eq mode :insert)
-                        (canvas-fill-rect c (px cursor-col) (+ sy 2) 2 cursor-h (theme-well-fg theme))
-                        ;; Normal and Visual modes: a block, with its character cut out of it.
-                        (progn
-                          (canvas-fill-rect c (px cursor-col) (+ sy 2) step cursor-h (theme-well-fg theme))
-                          (when (< cursor-col len)
-                            (canvas-draw-text c (string (char text cursor-col)) (px cursor-col) (+ sy 2)
-                                              (theme-well-base theme) :font font)))))))))
+                    (let ((cx-pos (px cursor-col)))
+                      (if (eq mode :insert)
+                          (canvas-fill-rect c cx-pos (+ sy cursor-dy) 2 cursor-h (theme-well-fg theme))
+                          ;; Normal and Visual modes: a block, with its character cut out of it.
+                          (let ((cw-cur (if (< cursor-col len)
+                                            (max 6 (canvas-measure-text c (string (char text cursor-col)) :font font))
+                                            step)))
+                            (canvas-fill-rect c cx-pos (+ sy cursor-dy) cw-cur cursor-h (theme-well-fg theme))
+                            (when (< cursor-col len)
+                              (canvas-draw-text c (string (char text cursor-col)) cx-pos (+ sy text-dy)
+                                                (theme-well-base theme) :font font))))))))))
     (call-next-method)
     (paint-code-overlay view c theme x y)))
 
@@ -942,14 +959,43 @@ One column stays free for the cursor after the last character of a row."
     (ed::paint-unsaved-edge canvas (ui-draw-x view root) (ui-draw-y view root)
                             (ui-w view) (ui-h view))))
 
+(defun %code-col-for-x (view text lo hi rel-x)
+  "Binary-search exact column in [LO, HI] matching REL-X pixels at VIEW's font and HiDPI scale."
+  (if (or (<= rel-x 0) (<= hi lo))
+      lo
+      (let* ((font (code-font view))
+             (sfp (code-last-scale-fp view))
+             (low lo)
+             (high hi)
+             (two-x (* 2 rel-x)))
+        (loop while (< low high)
+              for mid = (ash (+ low high) -1)
+              for w0 = (if (= mid lo) 0 (measure-text-at-scale (subseq text lo mid) sfp :font font))
+              for w1 = (measure-text-at-scale (subseq text lo (1+ mid)) sfp :font font)
+              do (if (< two-x (+ w0 w1))
+                     (setf high mid)
+                     (setf low (1+ mid))))
+        low)))
+
 (defun pointer-position (view x y)
   "The buffer line and insertion column under a point in root coordinates."
-  (let ((rows (display-rows view)) (b (code-buffer view)) (cols (wrap-cols view))
-        (margin (code-prose-margin view)))
-    (ed:buffer-row-position b rows (floor (- y (ui-y view) 3) (code-row-height view))
-                            (+ (if cols 0 (ed:buffer-scroll-col b))
-                               (max 0 (round (- x (ui-x view) margin (code-gutter view)) (code-advance view))))
-                            cols t)))
+  (let* ((rows (display-rows view)) (b (code-buffer view)) (cols (wrap-cols view))
+         (margin (code-prose-margin view))
+         (row-idx (floor (- y (ui-y view) 3) (code-row-height view)))
+         (rel-x (- x (ui-x view) margin (code-gutter view)))
+         (row (and (<= 0 row-idx) (nth row-idx rows))))
+    (if (and row (second row))
+        (destructuring-bind (line start end) row
+          (let* ((text (aref (ed:buffer-lines b) line))
+                 (len (length text))
+                 (lo (if cols start (min len (ed:buffer-scroll-col b))))
+                 (hi (if cols end len))
+                 (col (%code-col-for-x view text lo hi rel-x)))
+            (values line (min len (if (and cols (< end len)) (min col (max start (1- end))) col)))))
+        (ed:buffer-row-position b rows row-idx
+                                (+ (if cols 0 (ed:buffer-scroll-col b))
+                                   (max 0 (round rel-x (code-advance view))))
+                                cols t))))
 
 (defmethod ui-pointer-action ((view ui-code-view) (button (eql 272)))
   (values :focus "Place cursor · drag to select · double/triple-click · Ctrl+click [[link]]"))
@@ -2151,7 +2197,7 @@ One column stays free for the cursor after the last character of a row."
                                      :hint "Pin or unpin this file in the left rail"
                                      :action (act (lambda () (pin-current-context app))))
                             (control app 'help-button :code-send-glish :label "→ GLISH"
-                                     :hint "Ctrl+Shift+G · send selection/form/line to Lisp Shell (glish)"
+                                     :hint "Ctrl+Shift+G · send selection/form/line to glish"
                                      :action (act (lambda () (send-to-lisp-shell app))))
                             (control app 'help-button :code-zoom-out :label "-" :min-w 24
                                      :hint "Ctrl+- · decrease editor font size"

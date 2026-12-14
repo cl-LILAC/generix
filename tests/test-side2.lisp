@@ -3846,6 +3846,58 @@ gets both the next time it refreshes, as one left open across reload-generix doe
       (invoke-command 'open-side2-mission-control nil)
       (pump 4))))
 
+(defun remote-host-persistence-tests ()
+  "Connected and disconnected Side2 remote hosts persist atomically and restore on startup; FORGET drops them."
+  (let* ((hosts-file (merge-pathnames "side2-hosts-test.sexp" (uiop:ensure-directory-pathname *directory*)))
+         (*side2-hosts-path* hosts-file)
+         (*side2-hosts-persist-p* t)
+         (generix.side2::*side2-saved-hosts-loaded-p* nil)
+         (*ssh-tunnel-starter* #'fake-tunnel-starter)
+         (*ssh-tunnel-stopper* #'fake-tunnel-stopper)
+         (*ssh-tunnel-alive-p* #'fake-tunnel-alive-p)
+         (*side2-forward-directory* *directory*))
+    (unwind-protect
+         (progn
+           ;; Connect two remote hosts ("persist-a" stays live, "persist-b" is disconnected).
+           (let ((ep-a (side2-connect-remote-host "persist-a"))
+                 (ep-b (side2-connect-remote-host "persist-b")))
+             (check "Connecting remote hosts with persistence enabled writes side2-hosts.sexp"
+               (and ep-a ep-b (probe-file hosts-file)))
+             (side2-disconnect-remote-host ep-b)
+             ;; Simulate process restart: clear in-memory remote hosts and reload from disk.
+             (let ((saved-rem (copy-list (side2-remote-hosts))))
+               (dolist (ep saved-rem)
+                 (when (member ep (side2-endpoints)) (side2-disconnect ep))
+                 (generix.side2::%stop-tunnel ep)))
+             (setf generix.side2::*remote-hosts* nil
+                   generix.side2::*forwarded-endpoints* nil
+                   generix.side2::*side2-saved-hosts-loaded-p* nil)
+             (let ((restored (side2-load-saved-hosts hosts-file :force t)))
+               (let ((ra (side2-find-endpoint "persist-a"))
+                     (rb (side2-find-endpoint "persist-b")))
+                 (check "side2-load-saved-hosts reconnects active hosts and remembers disconnected hosts as :closed"
+                   (and (= 2 (length restored))
+                        (typep ra 'side2-forwarded-endpoint)
+                        (not (eq :closed (endpoint-state ra)))
+                        (typep rb 'side2-forwarded-endpoint)
+                        (eq :closed (endpoint-state rb))))
+                 ;; FORGET permanently drops the host from side2-hosts.sexp.
+                 (side2-forget-remote-host rb)
+                 (side2-forget-remote-host ra)
+                 (let ((reloaded (with-open-file (in hosts-file)
+                                   (let ((*read-eval* nil)) (read in nil nil)))))
+                   (check "side2-forget-remote-host removes forgotten hosts from side2-hosts.sexp"
+                     (and (listp reloaded)
+                          (eq :generix-side2-hosts (getf reloaded :schema))
+                          (null (getf reloaded :hosts)))))))))
+      (dolist (name '("persist-a" "persist-b"))
+        (let ((ep (side2-find-endpoint name)))
+          (when ep (side2-forget-remote-host ep))))
+      (dolist (entry *remote-mocks*) (mock-stop (cdr entry)))
+      (setf *remote-mocks* nil)
+      (ignore-errors (delete-file hosts-file))
+      (pump 3))))
+
 (defun phase4-tests ()
   (lab-connect)
   (workspace-edit-tests)
@@ -3855,7 +3907,8 @@ gets both the next time it refreshes, as one left open across reload-generix doe
   (phase4-inspector-test)
   (retrofit-test)
   (phase4-idle-test)
-  (phase4-cleanup))
+  (phase4-cleanup)
+  (remote-host-persistence-tests))
 
 (defun terminal-close-checks (node terminal)
   "After Mission Control closed with NODE showing TERMINAL."

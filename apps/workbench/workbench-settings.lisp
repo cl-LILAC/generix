@@ -62,8 +62,8 @@
     (:repl generix.shell:*shell-font-size*)
     (:lisp-shell (let ((v (active-terminal-view app :lisp-shell)))
                    (if v (term:terminal-font-size v) *lisp-shell-default-font-size*)))
-    (:terminal (let ((v (active-terminal-view app :terminal)))
-                 (if v (term:terminal-font-size v) *terminal-default-font-size*)))
+    (:terminal (let ((v (active-terminal-view app :lisp-shell)))
+                 (if v (term:terminal-font-size v) *lisp-shell-default-font-size*)))
     (:side2 (let ((sz (%side2-ui-call "SIDE2-TERMINAL-FONT-SIZE")))
               (if (integerp sz) sz 13)))))
 
@@ -101,10 +101,8 @@
                (when (shell-model app)
                  (ui-invalidate (generix.shell::shell-rows (shell-model app)) :layout t))
                clamped))
-            (:lisp-shell
+            ((:lisp-shell :terminal)
              (set-terminal-host-font-size app :lisp-shell px))
-            (:terminal
-             (set-terminal-host-font-size app :terminal px))
             (:side2
              (let ((clamped (if (eq px :auto) :auto (max 9 (min 28 (round px))))))
                (%side2-ui-call "SET-SIDE2-TERMINAL-FONT-SIZE" clamped)
@@ -115,7 +113,7 @@
 
 (defun workbench-apply-font-scale (app px-or-delta &key relative-p)
   "Apply a uniform pixel size (or +/- relative step when RELATIVE-P) across all Workbench font elements."
-  (dolist (el '(:ui :code :notes :repl :lisp-shell :terminal :side2))
+  (dolist (el '(:ui :code :notes :repl :lisp-shell :side2))
     (let ((target (if relative-p
                       (+ (%current-element-font-size app el) px-or-delta)
                       px-or-delta)))
@@ -134,7 +132,7 @@
         (drawer-open-p app) t
         (notes-sidebar-open-p app) t
         (run-target app) :sandbox
-        *notes-prose-max-width* 760
+        *notes-prose-max-width* nil
         *workbench-sparks-enabled-p* t
         *notes-idle-sync-ms* 10000
         *notes-max-sync-ms* 600000
@@ -187,8 +185,7 @@
          (ed-px (%current-element-font-size app :code))
          (nt-px (%current-element-font-size app :notes))
          (rp-px (%current-element-font-size app :repl))
-         (ls-px (%current-element-font-size app :lisp-shell))
-         (tm-px (%current-element-font-size app :terminal)))
+         (ls-px (%current-element-font-size app :lisp-shell)))
     (canvas-fill-bevel-rect canvas x y w h (theme-well-base theme)
                             (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 2 :sunken-p t)
     (generix.ui::with-widget-clip (canvas (+ x 6) (+ y 4) (max 0 (- w 12)) (max 0 (- h 8)))
@@ -196,8 +193,8 @@
              (ui-line (format nil "UI Chrome (~Dpx, ~A) · Buttons, Rail, Headers & Tables"
                               ui-px (if generix.canvas:*ui-font-use-mono-p* "Mono" "Sans")))
              (ed-line (format nil "(defun lilac-workbench () :crisp)  ; Code ~Dpx" ed-px))
-             (nt-line (format nil "# Notes ~Dpx  |  REPL ~Dpx  |  glish ~Dpx  |  Term ~Dpx"
-                              nt-px rp-px ls-px tm-px)))
+             (nt-line (format nil "# Notes ~Dpx  |  REPL ~Dpx  |  glish ~Dpx"
+                              nt-px rp-px ls-px)))
         (canvas-draw-text canvas ui-line (+ x 8) cy (theme-well-fg theme) :font :ui-bold)
         (incf cy (+ 8 ui-px))
         (canvas-draw-text canvas ed-line (+ x 8) cy (theme-syn-def theme)
@@ -217,14 +214,12 @@
             (ed-px (%current-element-font-size app :code))
             (nt-px (%current-element-font-size app :notes))
             (rp-px (%current-element-font-size app :repl))
-            (ls-px (%current-element-font-size app :lisp-shell))
-            (tm-px (%current-element-font-size app :terminal)))
+            (ls-px (%current-element-font-size app :lisp-shell)))
         (setf (ui-label-text (settings-state-ui-size-lbl st)) (format nil "~Dpx" ui-px)
               (ui-label-text (settings-state-code-size-lbl st)) (format nil "~Dpx" ed-px)
               (ui-label-text (settings-state-notes-size-lbl st)) (format nil "~Dpx" nt-px)
               (ui-label-text (settings-state-repl-size-lbl st)) (format nil "~Dpx" rp-px)
               (ui-label-text (settings-state-lisp-shell-size-lbl st)) (format nil "~Dpx" ls-px)
-              (ui-label-text (settings-state-terminal-size-lbl st)) (format nil "~Dpx" tm-px)
               (ui-label-text (settings-state-prose-lbl st))
               (if *notes-prose-max-width* (format nil "~Dpx" *notes-prose-max-width*) "Full")
               (ui-label-text (settings-state-idle-sync-lbl st))
@@ -245,8 +240,8 @@
                   (if running "RUNNING" "STOPPED"))))
         (when (settings-state-summary-badge st)
           (setf (ui-label-text (settings-state-summary-badge st))
-                (format nil "UI ~D · Ed ~D · Note ~D · REPL ~D · Term ~D"
-                        ui-px ed-px nt-px rp-px tm-px)))
+                (format nil "UI ~D · Ed ~D · Note ~D · REPL ~D · glish ~D"
+                        ui-px ed-px nt-px rp-px ls-px)))
         (when (settings-state-notes-dir-input st)
           (let ((nd (namestring *notes-dir*)))
             (unless (equal nd (ui-value (settings-state-notes-dir-input st)))
@@ -344,9 +339,8 @@
       (multiple-value-bind (ed-row ed-lbl) (%font-stepper-row app :code "Code Editor" "SET-FONT-CODE" 9 28)
         (multiple-value-bind (nt-row nt-lbl) (%font-stepper-row app :notes "Notes Editor" "SET-FONT-NOTES" 9 28)
           (multiple-value-bind (rp-row rp-lbl) (%font-stepper-row app :repl "REPL Transcript" "SET-FONT-REPL" 9 28)
-            (multiple-value-bind (ls-row ls-lbl) (%font-stepper-row app :lisp-shell "Lisp Shell (glish)" "SET-FONT-GLISH" 9 28)
-              (multiple-value-bind (tm-row tm-lbl) (%font-stepper-row app :terminal "Terminal ($SHELL)" "SET-FONT-TERM" 9 28)
-                (multiple-value-bind (s2-row s2-lbl) (%font-stepper-row app :side2 "Side2 Terminal" "SET-FONT-SIDE2" 9 28)
+            (multiple-value-bind (ls-row ls-lbl) (%font-stepper-row app :lisp-shell "glish" "SET-FONT-GLISH" 9 28)
+              (multiple-value-bind (s2-row s2-lbl) (%font-stepper-row app :side2 "Side2 Terminal" "SET-FONT-SIDE2" 9 28)
                 (let* ((preview (control app 'font-preview-card :settings-font-preview :app app))
                        ;; 1. Typography & Font Sizes section
                        (fonts-card
@@ -372,7 +366,7 @@
                                            :id :set-scale-reset :hint "Reset all Workbench fonts to 13px")
                                    (button "A+  Larger" (lambda () (workbench-apply-font-scale app 1 :relative-p t))
                                            :id :set-scale-inc :hint "Increase all Workbench fonts by 1px"))
-                                 ui-row ed-row nt-row rp-row ls-row tm-row s2-row
+                                 ui-row ed-row nt-row rp-row ls-row s2-row
                                  (%setting-row "UI Font Family"
                                    (%choice-btn app :set-uifont-sans "Sans UI"
                                                 (lambda () (eq (setting-value :ui-font-mode) :sans))
@@ -504,11 +498,11 @@
                        (mcp-lbl (control app 'toolbar-badge :set-mcp-status :text "STOPPED" :min-w 76))
                        (shells-card
                          (make-instance 'settings-section-card :id :settings-sec-shells
-                           :title "Shells, Terminal & Logs" :accent #x52D17AFF
+                           :title "glish & Logs" :accent #x52D17AFF
                            :children
-                           (list (%section-heading "SHELLS, TERMINAL & LOGS"
-                                                   "glish Lisp Shell binary & lilac-logd structured log viewer")
-                                 (%setting-row "Lisp Shell (glish)"
+                           (list (%section-heading "GLISH & LOGS"
+                                                   "glish binary & lilac-logd structured log viewer")
+                                 (%setting-row "glish Executable"
                                    glish-in
                                    (button "APPLY"
                                            (lambda ()
@@ -516,14 +510,14 @@
                                                (setf term:*glish-executable-override*
                                                      (if (plusp (length txt)) txt nil))
                                                (%refresh-settings-ui app)
-                                               (status app (format nil "Lisp Shell: ~A"
+                                               (status app (format nil "glish: ~A"
                                                                    (or term:*glish-executable-override* "auto")))))
                                            :id :set-glish-apply)
                                    (button "AUTO"
                                            (lambda ()
                                              (setf term:*glish-executable-override* nil)
                                              (%refresh-settings-ui app)
-                                             (status app "Lisp Shell reset to auto-detect"))
+                                             (status app "glish reset to auto-detect"))
                                            :id :set-glish-auto))
                                  (%setting-row "lilac-logd Socket"
                                    logd-in
@@ -649,8 +643,8 @@
                                           :hint "Show Editor & Notes section"
                                           :active (lambda () (eq (settings-state-category st) :editor))
                                           :action (lambda (n) (declare (ignore n)) (%set-settings-category app :editor)))
-                                 (control app 'state-button :set-cat-shells :label "Shells & Logs"
-                                          :hint "Show Shells, Terminal & Logs section"
+                                 (control app 'state-button :set-cat-shells :label "glish & Logs"
+                                          :hint "Show glish & Logs section"
                                           :active (lambda () (eq (settings-state-category st) :shells))
                                           :action (lambda (n) (declare (ignore n)) (%set-settings-category app :shells)))
                                  (control app 'state-button :set-cat-theme :label "Theme"
@@ -675,7 +669,6 @@
                         (settings-state-notes-size-lbl st) nt-lbl
                         (settings-state-repl-size-lbl st) rp-lbl
                         (settings-state-lisp-shell-size-lbl st) ls-lbl
-                        (settings-state-terminal-size-lbl st) tm-lbl
                         (settings-state-side2-size-lbl st) s2-lbl
                         (settings-state-mcp-status-lbl st) mcp-lbl
                         (settings-state-prose-lbl st) prose-lbl
@@ -688,11 +681,11 @@
                         (settings-state-logd-socket-input st) logd-in)
                   (%refresh-settings-ui app)
                   (make-instance 'ui-vstack :padding 0 :gap 4 :weight 1
-                    :children (list cat-bar scroll))))))))))))
+                    :children (list cat-bar scroll)))))))))))
 
 (defun build-settings-header (app)
   (let* ((summary (control app 'toolbar-badge :settings-font-summary
-                           :text "UI 13 · Ed 13 · Note 13 · REPL 13 · Term 13" :min-w 230))
+                           :text "UI 13 · Ed 13 · Note 13 · REPL 13 · glish 13" :min-w 230))
          (st (%get-settings-state app)))
     (when st (setf (settings-state-summary-badge st) summary))
     (make-instance 'ui-hstack :padding 0 :gap 4
@@ -718,9 +711,9 @@
   (define-workbench-mode :settings
     :label "Settings"
     :order 80
-    :key-chord "Ctrl+8"
+    :key-chord "Ctrl+7"
     :icon :settings
-    :description "Ctrl+8 / Ctrl+, · Fonts, layout, editor, notes, shells, logs & theme"
+    :description "Ctrl+7 / Ctrl+, · Fonts, layout, editor, notes, glish, logs & theme"
     :body-builder #'build-settings-workspace
     :header-builder #'build-settings-header
     :on-enter #'enter-settings-workspace))
