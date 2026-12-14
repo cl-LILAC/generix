@@ -330,6 +330,9 @@
              (setf (ui-label-text (logs-state-detail-label state))
                    (format nil "Socket: ~A · Click any row to inspect its structured record and :data plist."
                            (effective-logd-socket-path))))
+           (when (and (not (eq (workbench-mode app) :logs))
+                      (some (lambda (r) (eq :error (logd-record-level r))) new-records))
+             (set-mode-led app :logs #xF7768EFF))
            (ui-invalidate (ui-app-root app) :layout t))))
       (:err
        (let ((msg (second res)))
@@ -508,7 +511,7 @@
   (open-mode target :logs))
 
 (let ((*registering-builtins* t))
-  (define-workbench-mode :logs :label "Logs" :order 45 :key-chord "Ctrl+7"
+  (define-workbench-mode :logs :label "Logs" :order 45 :key-chord "Ctrl+7" :icon :logs
     :description "Ctrl+7 · lilac-logd structured log viewer & live tail"
     :header-builder #'build-logs-header
     :body-builder   #'build-logs-body

@@ -946,6 +946,8 @@
    #:terminal-on-meta
    #:terminal-on-exit
    #:terminal-on-zoom
+   #:terminal-on-open-path
+   #:terminal-path-at-cell
    #:find-glish-executable
    #:default-system-shell
    #:*glish-executable-override*))
@@ -1151,6 +1153,16 @@
    #:open-workbench-logs #:toggle-super-workbench #:pop-out-super-workbench
    #:dock-super-workbench #:sync-super-workbench-activity #:workbench-mode #:select-mode
    #:drawer-open-p #:toggle-drawer #:rail-open-p #:toggle-rail
+   #:rail-mode #:toggle-slim-rail #:cycle-rail-mode
+   #:notes-sidebar-open-p #:toggle-notes-sidebar
+   #:zen-mode-p #:toggle-zen-mode
+   #:set-mode-led #:mode-led-rgba
+   #:list-workbench-pins #:pin-workbench-item #:unpin-workbench-item
+   #:pin-current-context #:activate-workbench-pin #:workbench-pin-p
+   #:*workbench-pins-path* #:*workbench-state-path*
+   #:quick-jump-open-p #:toggle-quick-jump
+   #:save-workbench-state #:restore-workbench-state
+   #:send-to-lisp-shell #:open-file-at-line
    #:*notes-dir* #:*notes-outbox-dir* #:*logd-socket-path*
    #:*switchyard-notes-provider* #:*notes-idle-sync-ms* #:*notes-max-sync-ms*
    #:*notes-clock-fn* #:make-page #:page #:page-kind #:page-id #:page-title #:page-revision
