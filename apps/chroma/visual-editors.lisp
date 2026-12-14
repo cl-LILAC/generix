@@ -1,13 +1,17 @@
-;;;; Native Generix Motif Visual Editors for CHROMA Phase 3:
-;;;;   - UI-CHROMA-PALETTE-EDITOR (4 RGB555 swatches + R5/G5/B5 live hot-patch + export)
-;;;;   - UI-CHROMA-TILE-EDITOR    (8x8 2bpp pixel painter + 0..3 selector + export)
-;;;;   - UI-CHROMA-ROOM-EDITOR    (20x18 tilemap & '#' collision painter + export)
+;;;; Native Generix Motif Visual Editors, Live VRAM Tile/Tilemap Hot-Patching,
+;;;; and Workbench Eval-and-Patch Bridge for CHROMA Phase 3 / Wave 4:
+;;;;   - CHROMA-HOT-PATCH-TILE            (16-byte 2bpp VRAM bank 0/1 zero-reset patch)
+;;;;   - CHROMA-HOT-PATCH-TILEMAP         (20x18 $9800/$9C00 + bank-1 attrs zero-reset patch)
+;;;;   - CHROMA-WORKBENCH-EVAL-AND-PATCH  (targeted zero-reset eval bridge for Workbench)
+;;;;   - UI-CHROMA-PALETTE-EDITOR         (4 RGB555 swatches + R5/G5/B5 live hot-patch)
+;;;;   - UI-CHROMA-TILE-EDITOR            (8x8 2bpp painter + tile-index/vram-bank live hot-patch)
+;;;;   - UI-CHROMA-ROOM-EDITOR            (20x18 tilemap & '#' collision live hot-patch)
 ;;;;   - CHROMA-VISUAL-STUDIO-APP + OPEN-CHROMA-VISUAL-STUDIO (3-tab Motif app, 0 B idle)
 
 (in-package #:generix.chroma)
 
 ;;; ---------------------------------------------------------------------------
-;;; 1. Color & Formatting Helpers (Zero-Alloc Render Helpers)
+;;; 1. Color, Formatting & Live VRAM Hot-Patch Primitives
 ;;; ---------------------------------------------------------------------------
 
 (defun %rgb555->rgba32 (rgb555)
@@ -54,8 +58,320 @@
 
 (defparameter *%digit-labels-0-3* #("0" "1" "2" "3"))
 
+(defun %editor-resolve-machine (explicit-machine)
+  "Resolve EXPLICIT-MACHINE or the live machine attached to GBC:*ACTIVE-GBC-STUDIO*."
+  (or explicit-machine
+      (and (boundp 'gbc:*active-gbc-studio*)
+           gbc:*active-gbc-studio*
+           (fboundp 'gbc:studio-machine)
+           (gbc:studio-machine gbc:*active-gbc-studio*))))
+
+(defun %notify-studio-after-hot-patch (machine status-msg)
+  "Bump revision and sync active GBC Studio UI if it owns MACHINE."
+  (let ((st (and (boundp 'gbc:*active-gbc-studio*) gbc:*active-gbc-studio*)))
+    (when (and st (fboundp 'gbc:studio-machine) (eq machine (gbc:studio-machine st)))
+      (%refresh-studio-ui st status-msg))))
+
+(defun %coerce-tile-bytes16 (bytes16)
+  "Normalize BYTES16 (16-byte sequence or 8 ASCII row strings) to a 16-byte u8 vector."
+  (cond
+    ((and (listp bytes16) (= (length bytes16) 8) (every #'stringp bytes16))
+     (encode-tile-2bpp bytes16))
+    ((and (typep bytes16 '(simple-array (unsigned-byte 8) (*)))
+          (= (length bytes16) 16))
+     bytes16)
+    ((and (or (listp bytes16) (vectorp bytes16))
+          (not (stringp bytes16))
+          (= (length bytes16) 16))
+     (let ((out (make-array 16 :element-type '(unsigned-byte 8))))
+       (if (listp bytes16)
+           (loop for b in bytes16 for i from 0
+                 do (setf (aref out i) (logand b #xFF)))
+           (dotimes (i 16)
+             (setf (aref out i) (logand (aref bytes16 i) #xFF))))
+       out))
+    (t
+     (error 'chroma-error
+            :format-control "CHROMA-HOT-PATCH-TILE expects 16 bytes (or 8 ASCII row strings), got ~S."
+            :format-arguments (list bytes16)))))
+
+(defun chroma-hot-patch-tile (machine tile-index bytes16 &key (vram-bank 0))
+  "Write 16 bytes of 2bpp tile data directly into MACHINE's VRAM BANK (0 or 1)
+at TILE-INDEX (0..383; offset = bank * #x2000 + tile-index * 16) via
+GBC:GBC-WRITE-REGION with ZERO emulator reset. Returns the 16 written bytes."
+  (unless (and (integerp tile-index) (<= 0 tile-index 383))
+    (error 'chroma-error
+           :format-control "tile-index must be an integer in 0..383, got ~S."
+           :format-arguments (list tile-index)))
+  (unless (and (integerp vram-bank) (<= 0 vram-bank 1))
+    (error 'chroma-error
+           :format-control "vram-bank must be 0 or 1, got ~S."
+           :format-arguments (list vram-bank)))
+  (let* ((octets (%coerce-tile-bytes16 bytes16))
+         (offset (+ (* vram-bank #x2000) (* tile-index 16))))
+    (gbc:gbc-write-region machine :vram offset octets)
+    (%notify-studio-after-hot-patch
+     machine
+     (format nil "Hot-patched VRAM tile #$~2,'0X (bank ~D)" tile-index vram-bank))
+    octets))
+
+(defun %coerce-tilemap-360 (data label)
+  "Normalize a 20x18 tilemap/attribute sequence (360 ints or 18 row strings) to 360 u8 bytes."
+  (cond
+    ((and (typep data '(simple-array (unsigned-byte 8) (*)))
+          (= (length data) 360))
+     data)
+    ((and (listp data) (= (length data) 18) (every #'stringp data))
+     (%parse-scene-tiles data 20 18 nil))
+    ((and (or (listp data) (vectorp data))
+          (not (stringp data))
+          (= (length data) 360))
+     (let ((out (make-array 360 :element-type '(unsigned-byte 8))))
+       (if (listp data)
+           (loop for v in data for i from 0
+                 do (setf (aref out i) (logand v #xFF)))
+           (dotimes (i 360)
+             (setf (aref out i) (logand (aref data i) #xFF))))
+       out))
+    (t
+     (error 'chroma-error
+            :format-control "~A expects 360 bytes (20x18) or 18 row strings, got ~S."
+            :format-arguments (list label data)))))
+
+(defun chroma-hot-patch-tilemap (machine tiles-20x18 &key (map-base #x9800) (vram-bank 0) attrs-20x18)
+  "Write a 20x18 BG tilemap (strided by 32 bytes/row) directly into MACHINE's VRAM
+at MAP-BASE (#x9800 or #x9C00) in VRAM-BANK (0 or 1), plus optional ATTRS-20X18
+CGB BG attributes into VRAM bank 1 at MAP-BASE, with ZERO emulator reset.
+Returns the total number of bytes written (360 or 720)."
+  (unless (member map-base '(#x9800 #x9C00))
+    (error 'chroma-error
+           :format-control "map-base must be #x9800 or #x9C00, got ~S."
+           :format-arguments (list map-base)))
+  (unless (and (integerp vram-bank) (<= 0 vram-bank 1))
+    (error 'chroma-error
+           :format-control "vram-bank must be 0 or 1, got ~S."
+           :format-arguments (list vram-bank)))
+  (let* ((tiles (%coerce-tilemap-360 tiles-20x18 "tiles-20x18"))
+         (attrs (when attrs-20x18 (%coerce-tilemap-360 attrs-20x18 "attrs-20x18")))
+         (base-off (- map-base #x8000))
+         (row-buf (make-array 20 :element-type '(unsigned-byte 8)))
+         (written 0))
+    ;; Write 18 rows of 20 tile bytes (stride 32 bytes/row in VRAM)
+    (dotimes (y 18)
+      (replace row-buf tiles :start2 (* y 20) :end2 (+ (* y 20) 20))
+      (incf written
+            (gbc:gbc-write-region machine :vram
+                                  (+ (* vram-bank #x2000) base-off (* y 32))
+                                  row-buf)))
+    ;; Write optional 18 rows of 20 CGB attribute bytes into VRAM bank 1
+    (when attrs
+      (dotimes (y 18)
+        (replace row-buf attrs :start2 (* y 20) :end2 (+ (* y 20) 20))
+        (incf written
+              (gbc:gbc-write-region machine :vram
+                                    (+ #x2000 base-off (* y 32))
+                                    row-buf))))
+    (%notify-studio-after-hot-patch
+     machine
+     (format nil "Hot-patched 20x18 tilemap @$~4,'0X (~D B)" map-base written))
+    written))
+
 ;;; ---------------------------------------------------------------------------
-;;; 2. Widget 1: UI-CHROMA-PALETTE-EDITOR
+;;; 2. Workbench Eval-and-Patch Bridge (Zero-Reset Targeted Patching)
+;;; ---------------------------------------------------------------------------
+
+(defun %unwrap-quoted (form)
+  (if (and (consp form) (eq (car form) 'quote) (consp (cdr form)) (null (cddr form)))
+      (second form)
+      form))
+
+(defun %resolve-tile-index-by-name (tile-name &optional (program *active-chroma-program*))
+  "Resolve TILE-NAME to a 0-based tile index in PROGRAM-TILES if present, else 0."
+  (if (and program tile-name)
+      (let ((target (normalize-symbol-name tile-name))
+            (offset 0))
+        (dolist (asset (program-tiles program) 0)
+          (when (string-equal (tile-asset-name asset) target)
+            (return-from %resolve-tile-index-by-name (logand offset #xFF)))
+          (incf offset (max 1 (tile-asset-count asset)))))
+      0))
+
+(defun %scene-default-attrs (tiles bg-palette)
+  "Build 360-byte CGB BG attribute array matching ChromaLoadScene (walls -> pal 2)."
+  (let ((attrs (make-array 360 :element-type '(unsigned-byte 8)
+                               :initial-element (logand bg-palette 7))))
+    (dotimes (i 360 attrs)
+      (let ((tid (aref tiles i)))
+        (when (or (= tid 3) (= tid 6))
+          (setf (aref attrs i) 2))))))
+
+(defun %workbench-eval-single-form (form machine)
+  (cond
+    ;; 1. (defpalette name kind index colors ...) -> zero-reset CGB palette hot-patch
+    ((%head-named-p form "DEFPALETTE")
+     (destructuring-bind (name kind index colors &rest rest) (cdr form)
+       (declare (ignore rest))
+       (let* ((m (%resolve-target-machine :machine machine :error-p t))
+              (clean-name (normalize-symbol-name (%unwrap-quoted name)))
+              (resolved-kind (if (or (keywordp kind) (stringp kind)) kind (eval kind)))
+              (resolved-index (if (integerp index) index (eval index)))
+              (resolved-colors (%eval-color-list-arg colors))
+              (bytes (chroma-hot-patch-palette m resolved-kind resolved-index resolved-colors)))
+         (list :mode :palette
+               :ok t
+               :name clean-name
+               :kind (%normalize-palette-kind resolved-kind)
+               :index resolved-index
+               :bytes bytes))))
+
+    ;; 2. (deftile name rows &key bank tile-index vram-bank) -> zero-reset VRAM tile hot-patch
+    ((%head-named-p form "DEFTILE")
+     (destructuring-bind (name rows &rest keys) (cdr form)
+       (let* ((m (%resolve-target-machine :machine machine :error-p t))
+              (clean-name (normalize-symbol-name (%unwrap-quoted name)))
+              (resolved-rows (%unwrap-quoted rows))
+              (bytes16 (%coerce-tile-bytes16
+                        (if (and (consp resolved-rows)
+                                 (member (car resolved-rows) '(list vector)))
+                            (eval resolved-rows)
+                            resolved-rows)))
+              (explicit-idx (getf keys :tile-index))
+              (tile-index (if (integerp explicit-idx)
+                              explicit-idx
+                              (%resolve-tile-index-by-name clean-name)))
+              (vram-bank (or (getf keys :vram-bank) 0)))
+         (chroma-hot-patch-tile m tile-index bytes16 :vram-bank vram-bank)
+         ;; Keep matching tile asset in *active-chroma-program* in sync if single-tile
+         (when *active-chroma-program*
+           (dolist (ta (program-tiles *active-chroma-program*))
+             (when (and (string-equal (tile-asset-name ta) clean-name)
+                        (= (length (tile-asset-bytes ta)) 16))
+               (replace (tile-asset-bytes ta) bytes16))))
+         (list :mode :tile
+               :ok t
+               :name clean-name
+               :tile-index tile-index
+               :vram-bank vram-bank
+               :bytes bytes16))))
+
+    ;; 3. (defscene name (...) ...) -> zero-reset 20x18 tilemap + attrs (+ WRAM collision) hot-patch
+    ((%head-named-p form "DEFSCENE")
+     (let* ((m (%resolve-target-machine :machine machine :error-p t))
+            (opts (third form))
+            (bg-pal (or (and (listp opts) (getf opts :bg-palette)) 0))
+            (map-base (or (and (listp opts) (getf opts :map-base)) #x9800))
+            (clean-opts (if (and (listp opts) (getf opts :map-base))
+                            (loop for (k v) on opts by #'cddr
+                                  unless (eq k :map-base) collect k and collect v)
+                            opts))
+            (eval-form (if (eq clean-opts opts)
+                           form
+                           (list* (first form) (second form) clean-opts (cdddr form))))
+            (tmp (with-chroma-program (p "WORKBENCH-SCENE-PATCH")
+                   (eval eval-form)))
+            (scene (first (program-scenes tmp))))
+       (unless scene
+         (error 'chroma-error
+                :format-control "DEFSCENE form produced no CHROMA-SCENE-ASSET: ~S"
+                :format-arguments (list form)))
+       (let* ((attrs (%scene-default-attrs (scene-tiles scene) bg-pal))
+              (written (chroma-hot-patch-tilemap m (scene-tiles scene)
+                                                 :map-base map-base
+                                                 :vram-bank 0
+                                                 :attrs-20x18 attrs)))
+         ;; Live-patch active collision cache in WRAM0 if running a Layer 3 scene program
+         (when *active-chroma-program*
+           (let ((coll-sym (%lookup-symbol "wSceneCollBuf"
+                                           (program-symbols *active-chroma-program*) nil)))
+             (when coll-sym
+               (let ((base (csym-address coll-sym))
+                     (coll (scene-collision scene)))
+                 (dotimes (i (min 360 (length coll)))
+                   (gbc:gbc-write-u8 m (+ base i) (aref coll i))))))
+           (let ((existing (find-scene-asset (scene-name scene) *active-chroma-program*)))
+             (when existing
+               (setf (scene-tiles existing) (copy-seq (scene-tiles scene))
+                     (scene-collision existing) (copy-seq (scene-collision scene))))))
+         (list :mode :tilemap
+               :ok t
+               :name (scene-name scene)
+               :map-base map-base
+               :bytes-written written))))
+
+    ;; 4. (defproc / defdata ...) -> try zero-reset ROM hot-patch, else fallback to full reload
+    ((or (%head-named-p form "DEFPROC") (%head-named-p form "DEFDATA"))
+     (let* ((m (%resolve-target-machine :machine machine :error-p t))
+            (prog *active-chroma-program*)
+            (res (chroma-eval-form form :machine m :program prog)))
+       (cond
+         ((eq (getf res :action) :section-patched)
+          (list :mode :section
+                :ok t
+                :section (getf res :section)
+                :rom-offset (getf res :rom-offset)
+                :bank (getf res :bank)
+                :address (getf res :address)
+                :byte-length (getf res :byte-length)))
+         ((and prog (find-chroma-program (program-name prog)))
+          (let ((reloaded (chroma-compile-and-load (program-name prog) :machine m)))
+            (list :mode :full
+                  :ok t
+                  :reloaded t
+                  :section (getf res :section)
+                  :name (program-name reloaded)
+                  :rom-bytes (length (program-rom-octets reloaded)))))
+         (t
+          (list :mode :full
+                :ok nil
+                :reload-required t
+                :section (getf res :section)
+                :message (or (getf res :message)
+                             "Replacement section exceeds slot capacity; full reload required."))))))
+
+    ;; 5. (defchroma-program ...) -> compile and load full ROM
+    ((%head-named-p form "DEFCHROMA-PROGRAM")
+     (let* ((m (%resolve-target-machine :machine machine :error-p t))
+            (res (chroma-eval-form form :machine m)))
+       (list :mode :full
+             :ok t
+             :name (getf res :name)
+             :title (getf res :title)
+             :rom-bytes (getf res :rom-bytes)
+             :compile-time-ms (getf res :compile-time-ms))))
+
+    ;; 6. General CHROMA expression
+    (t
+     (let ((res (chroma-eval-form form :machine machine :program *active-chroma-program*)))
+       (list :mode :eval
+             :ok t
+             :value (getf res :value))))))
+
+(defun chroma-workbench-eval-and-patch (source-string &key machine)
+  "Read and evaluate a CHROMA Lisp form (or multi-form source string) in package
+#:GENERIX.CHROMA and apply the most targeted zero-reset live patch possible onto
+MACHINE (or GBC:*ACTIVE-GBC-STUDIO*'s machine):
+  - DEFPALETTE        -> CHROMA-HOT-PATCH-PALETTE   (:mode :palette)
+  - DEFTILE           -> CHROMA-HOT-PATCH-TILE      (:mode :tile)
+  - DEFSCENE          -> CHROMA-HOT-PATCH-TILEMAP   (:mode :tilemap)
+  - DEFPROC / DEFDATA -> CHROMA-HOT-PATCH-SECTION   (:mode :section, fallback :full)
+  - DEFCHROMA-PROGRAM -> CHROMA-COMPILE-AND-LOAD    (:mode :full)
+Returns a plist (:MODE ... :OK T ...)."
+  (let* ((m (%editor-resolve-machine machine))
+         (*package* (find-package :generix.chroma))
+         (*%chroma-eval-machine* m))
+    (cond
+      ((stringp source-string)
+       (let ((forms (%read-chroma-forms-safe source-string)))
+         (unless forms
+           (error 'chroma-error :format-control "No CHROMA forms found in SOURCE-STRING."))
+         (let ((last-res nil))
+           (dolist (f forms last-res)
+             (setf last-res (%workbench-eval-single-form f m))))))
+      (t
+       (%workbench-eval-single-form source-string m)))))
+
+;;; ---------------------------------------------------------------------------
+;;; 3. Widget 1: UI-CHROMA-PALETTE-EDITOR
 ;;; ---------------------------------------------------------------------------
 
 (defclass ui-chroma-palette-editor (generix.ui:ui-node)
@@ -71,6 +387,8 @@
                     :accessor palette-editor-colors)
    (selected-swatch :initarg :selected-swatch :initform 0
                     :accessor palette-editor-selected-swatch)
+   (live-patch-p    :initarg :live-patch-p    :initform t
+                    :accessor palette-editor-live-patch-p)
    (live-machine    :initarg :machine         :initform nil
                     :accessor palette-editor-machine)
    (on-change       :initarg :on-change       :initform nil
@@ -79,21 +397,18 @@
   (:documentation "Interactive Motif CGB 4-color RGB555 palette editor with live hot-patch."))
 
 (defun %palette-editor-target-machine (ed)
-  (or (palette-editor-machine ed)
-      (and (boundp 'gbc:*active-gbc-studio*)
-           gbc:*active-gbc-studio*
-           (fboundp 'gbc:studio-machine)
-           (gbc:studio-machine gbc:*active-gbc-studio*))))
+  (%editor-resolve-machine (palette-editor-machine ed)))
 
 (defun %palette-editor-apply-live (ed)
   "Push current 4 RGB555 colors live into the attached or active GBC Studio machine."
-  (let ((m (%palette-editor-target-machine ed)))
-    (when (and m (gbc:gbc-open-p m))
-      (ignore-errors
-        (chroma-hot-patch-palette m
-                                  (palette-editor-kind ed)
-                                  (palette-editor-index ed)
-                                  (palette-editor-colors ed)))))
+  (when (palette-editor-live-patch-p ed)
+    (let ((m (%palette-editor-target-machine ed)))
+      (when (and m (gbc:gbc-open-p m))
+        (ignore-errors
+          (chroma-hot-patch-palette m
+                                    (palette-editor-kind ed)
+                                    (palette-editor-index ed)
+                                    (palette-editor-colors ed))))))
   (when (palette-editor-on-change ed)
     (funcall (palette-editor-on-change ed) ed))
   (generix.ui:ui-invalidate ed)
@@ -248,7 +563,7 @@ CHROMA (DEFPALETTE ...) Lisp source."
               (normalize-symbol-name name) kind index hexes))))
 
 ;;; ---------------------------------------------------------------------------
-;;; 3. Widget 2: UI-CHROMA-TILE-EDITOR
+;;; 4. Widget 2: UI-CHROMA-TILE-EDITOR (With Live VRAM Hot-Patch)
 ;;; ---------------------------------------------------------------------------
 
 (defclass ui-chroma-tile-editor (generix.ui:ui-node)
@@ -263,21 +578,18 @@ CHROMA (DEFPALETTE ...) Lisp source."
                     :initform (make-array 4 :element-type '(unsigned-byte 16)
                                             :initial-contents '(#x7FFF #x5AD6 #x294A #x0842))
                     :accessor tile-editor-palette)
+   (live-patch-p    :initarg :live-patch-p :initform t
+                    :accessor tile-editor-live-patch-p)
+   (tile-index      :initarg :tile-index   :initform 0
+                    :accessor tile-editor-tile-index)
+   (vram-bank       :initarg :vram-bank    :initform 0
+                    :accessor tile-editor-vram-bank)
+   (live-machine    :initarg :machine      :initform nil
+                    :accessor tile-editor-machine)
    (on-change       :initarg :on-change    :initform nil
                     :accessor tile-editor-on-change))
   (:default-initargs :focusable-p t :min-w 320 :min-h 220 :weight 1)
-  (:documentation "Interactive Motif 8x8 2bpp Game Boy tile painter with color 0..3 selector."))
-
-(defun %tile-editor-set-pixel (ed px py color-idx)
-  (when (and (<= 0 px 7) (<= 0 py 7))
-    (setf (aref (tile-editor-pixels ed) (+ (* py 8) px)) (logand color-idx 3))
-    (when (tile-editor-on-change ed)
-      (funcall (tile-editor-on-change ed) ed))
-    (generix.ui:ui-invalidate ed))
-  ed)
-
-(defun %tile-editor-get-pixel (ed px py)
-  (aref (tile-editor-pixels ed) (+ (* py 8) px)))
+  (:documentation "Interactive Motif 8x8 2bpp Game Boy tile painter with live VRAM hot-patch."))
 
 (defun %tile-editor-rows (ed)
   (let ((pxs (tile-editor-pixels ed)))
@@ -285,6 +597,44 @@ CHROMA (DEFPALETTE ...) Lisp source."
           collect (let ((row (make-string 8)))
                     (dotimes (x 8 row)
                       (setf (char row x) (char ".123" (logand (aref pxs (+ (* y 8) x)) 3))))))))
+
+(defun %tile-editor-encode-2bpp (ed)
+  "Encode ED's 8x8 pixel buffer into 16 bytes of Game Boy 2bpp planar tile data."
+  (let ((pxs (tile-editor-pixels ed))
+        (out (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0)))
+    (dotimes (y 8 out)
+      (let ((lo 0) (hi 0))
+        (dotimes (x 8)
+          (let ((c (logand (aref pxs (+ (* y 8) x)) 3))
+                (bit-pos (- 7 x)))
+            (when (logbitp 0 c) (setf lo (logior lo (ash 1 bit-pos))))
+            (when (logbitp 1 c) (setf hi (logior hi (ash 1 bit-pos))))))
+        (setf (aref out (* y 2)) lo
+              (aref out (1+ (* y 2))) hi)))))
+
+(defun %tile-editor-apply-live (ed)
+  "Push ED's 8x8 2bpp tile directly into live VRAM bank 0/1 when LIVE-PATCH-P is true."
+  (when (tile-editor-live-patch-p ed)
+    (let ((m (%editor-resolve-machine (tile-editor-machine ed))))
+      (when (and m (gbc:gbc-open-p m))
+        (ignore-errors
+          (chroma-hot-patch-tile m
+                                 (max 0 (min 255 (tile-editor-tile-index ed)))
+                                 (%tile-editor-encode-2bpp ed)
+                                 :vram-bank (max 0 (min 1 (tile-editor-vram-bank ed))))))))
+  ed)
+
+(defun %tile-editor-set-pixel (ed px py color-idx)
+  (when (and (<= 0 px 7) (<= 0 py 7))
+    (setf (aref (tile-editor-pixels ed) (+ (* py 8) px)) (logand color-idx 3))
+    (%tile-editor-apply-live ed)
+    (when (tile-editor-on-change ed)
+      (funcall (tile-editor-on-change ed) ed))
+    (generix.ui:ui-invalidate ed))
+  ed)
+
+(defun %tile-editor-get-pixel (ed px py)
+  (aref (tile-editor-pixels ed) (+ (* py 8) px)))
 
 (defun %tile-grid-metrics (node)
   (let* ((cell (max 14 (min 24 (floor (- (min (generix.ui:ui-w node) (generix.ui:ui-h node)) 44) 8)))))
@@ -311,8 +661,12 @@ CHROMA (DEFPALETTE ...) Lisp source."
      :bevel 2 :sunken-p t)
     (generix.canvas:canvas-draw-text
      canvas
-     (format nil "Tile: ~A (8x8 2bpp)  Brush: ~D (~C)"
-             (tile-editor-name node) acol (char ".123" acol))
+     (format nil "Tile: ~A [#$~2,'0X B~D ~:[OFF~;LIVE~]]  Brush: ~D (~C)"
+             (tile-editor-name node)
+             (tile-editor-tile-index node)
+             (tile-editor-vram-bank node)
+             (tile-editor-live-patch-p node)
+             acol (char ".123" acol))
      (+ dx 12) (+ dy 8) (generix.theme:theme-syn-def theme) :font :mono-small)
     (multiple-value-bind (gx gy cell) (%tile-grid-metrics node)
       ;; 8x8 pixel canvas
@@ -354,7 +708,7 @@ CHROMA (DEFPALETTE ...) Lisp source."
                canvas (+ pvx (* px 4)) (+ pvy (* py 4)) 4 4 rgba))))))))
 
 (defmethod generix.ui:ui-pointer-action ((node ui-chroma-tile-editor) (button (eql 272)))
-  (values :edit "Click 8x8 pixel to paint or select color index 0..3"))
+  (values :edit "Click 8x8 pixel to paint (live-patching VRAM) or select color index 0..3"))
 
 (defmethod generix.ui:ui-handle-pointer ((node ui-chroma-tile-editor) phase x y button mods)
   (declare (ignore mods))
@@ -395,30 +749,54 @@ ASCII (DEFTILE ...) Lisp source."
       (format out ")~%  :bank :rom0)"))))
 
 ;;; ---------------------------------------------------------------------------
-;;; 4. Widget 3: UI-CHROMA-ROOM-EDITOR
+;;; 5. Widget 3: UI-CHROMA-ROOM-EDITOR (With Live Tilemap Hot-Patch)
 ;;; ---------------------------------------------------------------------------
 
 (defclass ui-chroma-room-editor (generix.ui:ui-node)
-  ((room-name   :initarg :room-name   :initform "custom-room"
-                :accessor room-editor-name)
-   (width       :initarg :width       :initform 20
-                :reader room-editor-width)
-   (height      :initarg :height      :initform 18
-                :reader room-editor-height)
-   (tiles       :initarg :tiles
-                :initform (make-array 360 :element-type '(unsigned-byte 8) :initial-element 0)
-                :accessor room-editor-tiles)
-   (collision   :initarg :collision
-                :initform (make-array 360 :element-type '(unsigned-byte 8) :initial-element 0)
-                :accessor room-editor-collision)
-   (actors      :initarg :actors      :initform nil :accessor room-editor-actors)
-   (triggers    :initarg :triggers    :initform nil :accessor room-editor-triggers)
-   (mode        :initarg :mode        :initform :tile :accessor room-editor-mode)
-   (active-tile :initarg :active-tile :initform 3 :accessor room-editor-active-tile)
-   (bg-palette  :initarg :bg-palette  :initform 0 :accessor room-editor-bg-palette)
-   (on-change   :initarg :on-change   :initform nil :accessor room-editor-on-change))
+  ((room-name    :initarg :room-name    :initform "custom-room"
+                 :accessor room-editor-name)
+   (width        :initarg :width        :initform 20
+                 :reader room-editor-width)
+   (height       :initarg :height       :initform 18
+                 :reader room-editor-height)
+   (tiles        :initarg :tiles
+                 :initform (make-array 360 :element-type '(unsigned-byte 8) :initial-element 0)
+                 :accessor room-editor-tiles)
+   (collision    :initarg :collision
+                 :initform (make-array 360 :element-type '(unsigned-byte 8) :initial-element 0)
+                 :accessor room-editor-collision)
+   (actors       :initarg :actors       :initform nil :accessor room-editor-actors)
+   (triggers     :initarg :triggers     :initform nil :accessor room-editor-triggers)
+   (mode         :initarg :mode         :initform :tile :accessor room-editor-mode)
+   (active-tile  :initarg :active-tile  :initform 3 :accessor room-editor-active-tile)
+   (bg-palette   :initarg :bg-palette   :initform 0 :accessor room-editor-bg-palette)
+   (live-patch-p :initarg :live-patch-p :initform t :accessor room-editor-live-patch-p)
+   (map-base     :initarg :map-base     :initform #x9800 :accessor room-editor-map-base)
+   (live-machine :initarg :machine      :initform nil :accessor room-editor-machine)
+   (on-change    :initarg :on-change    :initform nil :accessor room-editor-on-change))
   (:default-initargs :focusable-p t :min-w 320 :min-h 290 :weight 1)
-  (:documentation "Interactive Motif 20x18 tilemap & '#' collision painter."))
+  (:documentation "Interactive Motif 20x18 tilemap & '#' collision painter with live VRAM hot-patch."))
+
+(defun %room-editor-apply-live (ed &optional tx ty)
+  "Push painted room tilemap (or single cell / WRAM collision byte) live to VRAM."
+  (when (room-editor-live-patch-p ed)
+    (let ((m (%editor-resolve-machine (room-editor-machine ed))))
+      (when (and m (gbc:gbc-open-p m))
+        (ignore-errors
+          (case (room-editor-mode ed)
+            (:tile
+             (chroma-hot-patch-tilemap m (room-editor-tiles ed)
+                                       :map-base (room-editor-map-base ed)
+                                       :vram-bank 0))
+            (:collision
+             (when (and tx ty *active-chroma-program*)
+               (let ((coll-sym (%lookup-symbol "wSceneCollBuf"
+                                               (program-symbols *active-chroma-program*) nil)))
+                 (when coll-sym
+                   (let ((idx (+ (* ty (room-editor-width ed)) tx)))
+                     (gbc:gbc-write-u8 m (+ (csym-address coll-sym) idx)
+                                       (aref (room-editor-collision ed) idx))))))))))))
+  ed)
 
 (defun %room-editor-paint-cell (ed tx ty)
   (let ((w (room-editor-width ed))
@@ -432,6 +810,7 @@ ASCII (DEFTILE ...) Lisp source."
           (:collision
            (setf (aref (room-editor-collision ed) idx)
                  (if (zerop (aref (room-editor-collision ed) idx)) 1 0)))))
+      (%room-editor-apply-live ed tx ty)
       (when (room-editor-on-change ed)
         (funcall (room-editor-on-change ed) ed))
       (generix.ui:ui-invalidate ed)))
@@ -469,8 +848,10 @@ ASCII (DEFTILE ...) Lisp source."
      :bevel 2 :sunken-p t)
     (generix.canvas:canvas-draw-text
      canvas
-     (format nil "Room: ~A (~Dx~D)  Mode: ~A  Tile: ~D (~C)"
-             (room-editor-name node) rw rh
+     (format nil "Room: ~A [$~4,'0X ~:[OFF~;LIVE~]] Mode:~A Tile:~D (~C)"
+             (room-editor-name node)
+             (room-editor-map-base node)
+             (room-editor-live-patch-p node)
              (string-upcase (symbol-name (room-editor-mode node)))
              (room-editor-active-tile node)
              (%tile-id->scene-char (room-editor-active-tile node)))
@@ -510,7 +891,7 @@ ASCII (DEFTILE ...) Lisp source."
              (if (eq (getf tr :kind) :exit) #x40D8F8FF #xF8D840FF))))))))
 
 (defmethod generix.ui:ui-pointer-action ((node ui-chroma-room-editor) (button (eql 272)))
-  (values :edit "Click 20x18 tile to paint tile or toggle solid '#' collision"))
+  (values :edit "Click 20x18 tile to paint (live-patching VRAM) or toggle solid '#' collision"))
 
 (defmethod generix.ui:ui-handle-pointer ((node ui-chroma-room-editor) phase x y button mods)
   (declare (ignore mods))
@@ -586,7 +967,7 @@ CHROMA (DEFSCENE ...) Lisp source."
       (format out ")"))))
 
 ;;; ---------------------------------------------------------------------------
-;;; 5. CHROMA-VISUAL-STUDIO-APP (3-Tab Motif App, 0-B Idle Allocation)
+;;; 6. CHROMA-VISUAL-STUDIO-APP (3-Tab Motif App, 0-B Idle Allocation)
 ;;; ---------------------------------------------------------------------------
 
 (defclass chroma-visual-studio-app (generix.ui:ui-window-app)
@@ -621,19 +1002,27 @@ CHROMA (DEFSCENE ...) Lisp source."
                                                       (palette-editor-index ed))))))
          (tile-ed (make-instance 'ui-chroma-tile-editor
                                  :id :chroma-tile-editor
+                                 :machine machine
                                  :palette (palette-editor-colors pal-ed)
                                  :on-change (lambda (ed)
                                               (%vstudio-set-status
                                                app
-                                               (format nil "Edited tile ~A" (tile-editor-name ed))))))
+                                               (format nil "Tile ~A #$~2,'0X B~D (~:[OFF~;LIVE~])"
+                                                       (tile-editor-name ed)
+                                                       (tile-editor-tile-index ed)
+                                                       (tile-editor-vram-bank ed)
+                                                       (tile-editor-live-patch-p ed))))))
          (room-ed (make-instance 'ui-chroma-room-editor
                                  :id :chroma-room-editor
+                                 :machine machine
                                  :on-change (lambda (ed)
                                               (%vstudio-set-status
                                                app
-                                               (format nil "Edited room ~A (~A)"
+                                               (format nil "Room ~A ($~4,'0X ~A ~:[OFF~;LIVE~])"
                                                        (room-editor-name ed)
-                                                       (room-editor-mode ed)))))))
+                                                       (room-editor-map-base ed)
+                                                       (room-editor-mode ed)
+                                                       (room-editor-live-patch-p ed)))))))
     (setf (visual-studio-status-label app) status-lbl
           (visual-studio-palette-editor app) pal-ed
           (visual-studio-tile-editor app) tile-ed
@@ -675,8 +1064,25 @@ CHROMA (DEFSCENE ...) Lisp source."
                       (btn "C1" (lambda () (setf (tile-editor-active-color tile-ed) 1) (generix.ui:ui-invalidate tile-ed)))
                       (btn "C2" (lambda () (setf (tile-editor-active-color tile-ed) 2) (generix.ui:ui-invalidate tile-ed)))
                       (btn "C3" (lambda () (setf (tile-editor-active-color tile-ed) 3) (generix.ui:ui-invalidate tile-ed)))
+                      (btn "T-" (lambda ()
+                                  (setf (tile-editor-tile-index tile-ed)
+                                        (mod (1- (tile-editor-tile-index tile-ed)) 256))
+                                  (generix.ui:ui-invalidate tile-ed)))
+                      (btn "T+" (lambda ()
+                                  (setf (tile-editor-tile-index tile-ed)
+                                        (mod (1+ (tile-editor-tile-index tile-ed)) 256))
+                                  (generix.ui:ui-invalidate tile-ed)))
+                      (btn "B0/1" (lambda ()
+                                    (setf (tile-editor-vram-bank tile-ed)
+                                          (logxor (tile-editor-vram-bank tile-ed) 1))
+                                    (generix.ui:ui-invalidate tile-ed)))
+                      (btn "LIVE" (lambda ()
+                                    (setf (tile-editor-live-patch-p tile-ed)
+                                          (not (tile-editor-live-patch-p tile-ed)))
+                                    (generix.ui:ui-invalidate tile-ed)))
                       (btn "CLEAR" (lambda ()
                                      (fill (tile-editor-pixels tile-ed) 0)
+                                     (%tile-editor-apply-live tile-ed)
                                      (generix.ui:ui-invalidate tile-ed)))
                       (btn "EXPORT" (lambda ()
                                       (setf (visual-studio-last-export app) (export-tile-lisp tile-ed))
@@ -701,6 +1107,14 @@ CHROMA (DEFSCENE ...) Lisp source."
                       (btn "PATH"  (lambda () (setf (room-editor-active-tile room-ed) 4
                                                     (room-editor-mode room-ed) :tile)
                                      (generix.ui:ui-invalidate room-ed)))
+                      (btn "$98/$9C" (lambda ()
+                                       (setf (room-editor-map-base room-ed)
+                                             (if (= (room-editor-map-base room-ed) #x9800) #x9C00 #x9800))
+                                       (generix.ui:ui-invalidate room-ed)))
+                      (btn "LIVE" (lambda ()
+                                    (setf (room-editor-live-patch-p room-ed)
+                                          (not (room-editor-live-patch-p room-ed)))
+                                    (generix.ui:ui-invalidate room-ed)))
                       (btn "EXPORT" (lambda ()
                                       (setf (visual-studio-last-export app) (export-scene-lisp room-ed))
                                       (%vstudio-set-status app "Exported (defscene ...) Lisp"))))))
