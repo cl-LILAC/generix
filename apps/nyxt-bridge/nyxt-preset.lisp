@@ -429,6 +429,46 @@
           raw
           (format nil \"https://duckduckgo.com/?q=~A\" raw)))))
 
+(defun generix-copy-to-system-clipboard (text)
+  \"Copy TEXT into Nyxt clipboard, Generix Wayland clipboard, and wl-copy when available.\"
+  (when (and (stringp text) (plusp (length text)))
+    (ignore-errors (nyxt:copy-to-clipboard text))
+    (generix-send-event (list \"set-clipboard\" text))
+    (when (uiop:getenvp \"WAYLAND_DISPLAY\")
+      (sb-thread:make-thread
+       (lambda ()
+         (ignore-errors
+           (let ((proc (uiop:launch-program '(\"wl-copy\" \"--type\" \"text/plain;charset=utf-8\")
+                                            :input :stream :output nil :error-output nil)))
+             (when proc
+               (let ((in (uiop:process-info-input proc)))
+                 (when in
+                   (unwind-protect
+                        (progn (write-string text in) (finish-output in))
+                     (ignore-errors (close in)))))))))
+       :name \"Generix wl-copy\"))
+    text))
+
+(nyxt:define-command-global generix-copy-url ()
+  \"Copy the current buffer URL into the system clipboard (yy).\"
+  (let* ((buf (generix-active-buffer))
+         (url (and buf (ignore-errors (nyxt:render-url (nyxt:url buf))))))
+    (if (and (stringp url) (plusp (length url)))
+        (progn
+          (generix-copy-to-system-clipboard url)
+          (nyxt:echo \"Copied URL: ~A\" url))
+        (nyxt:echo-warning \"No URL to copy.\"))))
+
+(nyxt:define-command-global generix-copy-title ()
+  \"Copy the current buffer title into the system clipboard (yt).\"
+  (let* ((buf (generix-active-buffer))
+         (title (and buf (ignore-errors (nyxt:title buf)))))
+    (if (and (stringp title) (plusp (length title)))
+        (progn
+          (generix-copy-to-system-clipboard title)
+          (nyxt:echo \"Copied title: ~A\" title))
+        (nyxt:echo-warning \"No title to copy.\"))))
+
 (nyxt:define-command-global generix-open-clipboard-url ()
   \"Open the URL (or search query) from the clipboard in the current buffer.\"
   (let ((target (generix-clipboard-url-or-search))
@@ -631,8 +671,8 @@
        \"g t\" 'nyxt:switch-buffer-next
        \"x\" 'nyxt:delete-current-buffer
        \"X\" 'nyxt:reopen-buffer
-       \"y y\" 'nyxt:copy-url
-       \"y t\" 'nyxt:copy-title
+       \"y y\" 'generix-copy-url
+       \"y t\" 'generix-copy-title
        \"p\" 'generix-open-clipboard-url
        \"P\" 'generix-open-clipboard-url-new-buffer
        \"i\" 'nyxt/mode/vi:vi-insert-mode
@@ -822,13 +862,23 @@
                 (:span :class \"gx-badge\" :title \"Generix bridge active (SPC ? for keys)\"
                   (:span :class \"gx-dot\" \"●\") \"GENERIX\")))))))))
 
-(defun generix-keymaps-observer (keymaps)
-  (let* ((buf (generix-active-buffer))
+(defun generix-keymaps-observer (keymaps buffer)
+  (let* ((buf (or buffer (generix-active-buffer)))
          (stack (and buf (ignore-errors (nyxt:key-stack buf)))))
     (unless (equal stack *generix-last-key-stack*)
       (setf *generix-last-key-stack* stack)
-      (generix-print-status)))
-  keymaps)
+      (generix-print-status))
+    ;; Keep generix-evil-mode at the head of web-buffer keymaps so yy/o/SPC
+    ;; always take precedence over document-mode / hint-mode / base-mode.
+    (when (and buf (typep buf 'nyxt:web-buffer))
+      (let* ((evil (find 'generix-evil-mode (ignore-errors (nyxt:enabled-modes buf))
+                         :key (lambda (m) (class-name (class-of m)))))
+             (km (and evil (ignore-errors
+                             (nkeymaps:get-keymap (nyxt:keyscheme buf)
+                                                  (nyxt:keyscheme-map evil))))))
+        (when km
+          (setf keymaps (cons km (remove km keymaps)))))))
+  (values keymaps buffer))
 
 (defun generix-ensure-evil-buffer (buf)
   \"Ensure every web-buffer stays in Vi Normal + Generix Evil mode even if another config added emacs-mode.\"
@@ -904,6 +954,12 @@
     (dolist (buf (ignore-errors (nyxt:buffer-list)))
       (ignore-errors (nyxt:disable-modes* '(nyxt/mode/emacs:emacs-mode) buf))
       (ignore-errors (nyxt:enable-modes* '(nyxt/mode/vi:vi-normal-mode generix-evil-mode) buf))
+      (let ((evil (find 'generix-evil-mode (ignore-errors (nyxt:modes buf))
+                        :key (lambda (m) (class-name (class-of m))))))
+        (when evil
+          (ignore-errors
+            (setf (nyxt:keyscheme-map evil)
+                  (nyxt:keyscheme-map (make-instance 'generix-evil-mode))))))
       (generix-attach-buffer-hooks buf))
     (generix-refresh-theme)
     (generix-schedule-snapshot-push)))

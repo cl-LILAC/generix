@@ -20,7 +20,8 @@
                  "DEFINE-INTERNAL-PAGE-COMMAND-GLOBAL" "DEFINE-MODE" "VISIBLE-IN-STATUS-P"
                  "KEYSCHEME-MAP" "INPUT-BUFFER" "WEB-BUFFER" "PROMPT-BUFFER" "STATUS-BUFFER"
                  "DEFAULT-MODES" "HEIGHT" "SHOW-TABS-P" "STYLE" "FORMAT-STATUS" "WINDOW" "BUFFER"
-                 "BUFFER-LIST" "WINDOW-LIST" "KEY-STACK" "MODES" "FORMAT-STATUS-TABS"
+                 "BUFFER-LIST" "WINDOW-LIST" "KEY-STACK" "MODES" "URL" "TITLE" "RENDER-URL"
+                 "KEYSCHEME" "COPY-TO-CLIPBOARD" "FORMAT-STATUS-TABS"
                  "FORMAT-STATUS-NEW-BUFFER" "FORMAT-STATUS-URL" "BUFFER-LOADED-HOOK"
                  "BUFFER-DELETE-HOOK" "CURRENT-KEYMAPS-HOOK" "WINDOW-SET-BUFFER-HOOK"
                  "BUFFER-AFTER-MAKE-HOOK" "WINDOW-MAKE-HOOK" "AFTER-STARTUP-HOOK"
@@ -54,7 +55,7 @@
                 ("NYXT/MODE/ANNOTATE" "ANNOTATE-MODE")
                 ("NYXT/MODE/AUTHENTICATOR" "AUTHENTICATOR-MODE")
                 ("NYXT/KEYSCHEME" "VI-NORMAL" "VI-INSERT" "DEFAULT")
-                ("NKEYMAPS" "DEFINE-KEYSCHEME-MAP" "KEYS->KEYSPECS")
+                ("NKEYMAPS" "DEFINE-KEYSCHEME-MAP" "KEYS->KEYSPECS" "GET-KEYMAP")
                 ("NHOOKS" "ADD-HOOK")
                 ("SPINNERET" "WITH-HTML-STRING")
                 ("QURI" "URI")
@@ -193,7 +194,9 @@
   (check "Decode-event rejects un-allowlisted or malformed payloads"
          (and (handler-case (progn (n::decode-event "(\"eval\" \"(+ 1 2)\")") nil) (error () t))
               (handler-case (progn (n::decode-event "(\"open-desk\" \"extra\")") nil) (error () t))
-              (handler-case (progn (n::decode-event "#.(+ 1 2)") nil) (error () t))))
+              (handler-case (progn (n::decode-event "#.(+ 1 2)") nil) (error () t))
+              (equal '("set-clipboard" "https://example.org/")
+                     (n::decode-event "(\"set-clipboard\" \"https://example.org/\")"))))
   (with-temp-dir (dir "nyxt-events")
     (let ((ep (namestring (merge-pathnames "events.sock" dir)))
           (old-status n::*status*)

@@ -185,6 +185,10 @@ Never evaluates code or interns symbols from the wire."
          (unless (and (= 2 (length data)) (valid-row-p (second data)))
            (error "Invalid Nyxt row event"))
          data)
+        ((equal tag "set-clipboard")
+         (unless (and (= 2 (length data)) (stringp (second data)) (<= (length (second data)) 65536))
+           (error "Invalid Nyxt clipboard event"))
+         data)
         ((member tag '("open-desk" "cycle-theme") :test #'equal)
          (unless (= 1 (length data)) (error "Invalid Nyxt action event"))
          data)
@@ -434,6 +438,11 @@ Never evaluates code or interns symbols from the wire."
        (present-row-to-agent (second event)))
       ((equal tag "inspect-buffer")
        (inspect-row-in-desktop (second event)))
+      ((equal tag "set-clipboard")
+       (when session:*active-session*
+         (ignore-errors
+           (generix.hal:backend-clipboard-set (session:session-backend session:*active-session*)
+                                              (second event)))))
       ((equal tag "open-desk")
        (invoke-command 'open-nyxt-bridge nil))
       ((equal tag "cycle-theme")
