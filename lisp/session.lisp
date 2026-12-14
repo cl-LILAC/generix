@@ -141,6 +141,12 @@
    (screenshot-overlay-emit-closure :initform nil :accessor %session-screenshot-overlay-emit-closure)
    (screenshot-overlay-was-active-p :initform nil :accessor %session-screenshot-overlay-was-active-p)
    (pointer-moved-p    :initform nil :accessor %session-pointer-moved-p)
+   ;; Cached mouse-doc target key to avoid per-pixel string formatting (0 B on hit)
+   (mouse-doc-kind     :initform nil :accessor %session-mouse-doc-kind)
+   (mouse-doc-target   :initform nil :accessor %session-mouse-doc-target)
+   (mouse-doc-subtarget :initform nil :accessor %session-mouse-doc-subtarget)
+   (mouse-doc-probe-p  :initform nil :accessor %session-mouse-doc-probe-p)
+   (mouse-doc-title    :initform nil :accessor %session-mouse-doc-title)
    (fault-count        :initform 0   :accessor session-fault-count)
    (last-fault         :initform nil :accessor session-last-fault))
   (:documentation "Live desktop session state (CLOS class for live slot evolution)."))
@@ -164,9 +170,79 @@
 (defvar *defer-native-dirty* nil
   "When T, suppress intermediate %MARK-ALL-NATIVE-DIRTY sweeps until flushed once.")
 
+(defun %invalidate-mouse-doc-cache (session)
+  "Clear cached pointer-motion mouse-doc target key on SESSION."
+  (when session
+    (setf (%session-mouse-doc-kind session) nil
+          (%session-mouse-doc-target session) nil
+          (%session-mouse-doc-subtarget session) nil
+          (%session-mouse-doc-probe-p session) nil
+          (%session-mouse-doc-title session) nil)))
+
+(defun %mark-bar-dirty (session)
+  "Mark only the desktop bars (top bar, tab bar, Front Panel) and engine scene dirty,
+without invalidating any native or foreign window canvases."
+  (when (or *defer-native-dirty* (null session))
+    (return-from %mark-bar-dirty nil))
+  (%invalidate-mouse-doc-cache session)
+  (setf (session-top-bar-dirty-p session) t
+        (%session-tab-bar-dirty-p session) t)
+  (when (session-front-panel session)
+    (setf (front-panel-dirty-p (session-front-panel session)) t))
+  (when (session-engine session)
+    (engine-mark-dirty (session-engine session)))
+  t)
+
+(defun %mark-single-window-dirty (session win &key preserve-damage-p)
+  "Mark only WIN (a NATIVE-LISP-WINDOW or SURFACE-ENTRY) and the engine scene dirty,
+leaving all other windows' canvases and chrome untouched.
+When PRESERVE-DAMAGE-P is true and WIN is already dirty, preserves partial WINDOW-DAMAGE."
+  (when (or *defer-native-dirty* (null session) (null win))
+    (return-from %mark-single-window-dirty nil))
+  (let ((eng (session-engine session))
+        (entry (cond ((typep win 'surface-entry) win)
+                     ((typep win 'desktop-window-base) (window-entry win))
+                     (t nil)))
+        (nw (cond ((typep win 'native-lisp-window) win)
+                  ((and (typep win 'surface-entry)
+                        (eq (surface-entry-kind win) :native)
+                        (typep (surface-entry-peer win) 'native-lisp-window))
+                   (surface-entry-peer win))
+                  (t nil))))
+    (when nw
+      (unless (and preserve-damage-p (native-window-dirty-p nw))
+        (setf (native-window-dirty-p nw) t)))
+    (when (and entry (surface-entry-active-p entry)
+               (or (eq (surface-entry-kind entry) :foreign)
+                   (surface-shaded-p entry)))
+      (setf (surface-entry-chrome-dirty-p entry) t))
+    (when eng
+      (engine-mark-dirty eng))
+    t))
+
+(defun %mark-focus-transition-dirty (session old-id new-id)
+  "Mark only the previously focused and newly focused windows/chrome plus desktop bars dirty,
+leaving unrelated windows across all Activities untouched."
+  (when (or *defer-native-dirty* (null session))
+    (return-from %mark-focus-transition-dirty nil))
+  (%mark-bar-dirty session)
+  (let ((eng (session-engine session)))
+    (when eng
+      (when (and (integerp old-id) (/= old-id +hal-handle-null+))
+        (let ((old-entry (generix.tier1::%find-surface-entry eng old-id)))
+          (when old-entry
+            (%mark-single-window-dirty session old-entry))))
+      (when (and (integerp new-id) (/= new-id +hal-handle-null+)
+                 (not (eql old-id new-id)))
+        (let ((new-entry (generix.tier1::%find-surface-entry eng new-id)))
+          (when new-entry
+            (%mark-single-window-dirty session new-entry))))))
+  t)
+
 (defun %mark-all-native-dirty (session)
   (when *defer-native-dirty*
     (return-from %mark-all-native-dirty nil))
+  (%invalidate-mouse-doc-cache session)
   (setf (session-top-bar-dirty-p session) t
         (%session-tab-bar-dirty-p session) t)
   (when (session-front-panel session)
@@ -213,9 +289,11 @@
         (setf (engine-focused-output-id eng) (output-entry-id dest))
         (let ((entry (find (output-entry-id dest) (engine-list-active-surfaces eng) :key #'surface-entry-output-id)))
           (if entry (invoke-command 'focus-window entry)
-              (progn (setf (engine-focused-surface-id eng) +hal-handle-null+)
-                     (backend-focus-surface (session-backend *active-session*) 0 +hal-handle-null+)
-                     (sync-input-grab *active-session*) (%mark-all-native-dirty *active-session*))))
+              (let ((old-foc (engine-focused-surface-id eng)))
+                (setf (engine-focused-surface-id eng) +hal-handle-null+)
+                (backend-focus-surface (session-backend *active-session*) 0 +hal-handle-null+)
+                (sync-input-grab *active-session*)
+                (%mark-focus-transition-dirty *active-session* old-foc +hal-handle-null+))))
         dest))))
 
 (define-command move-window-to-next-output ((win desktop-window)) ()
@@ -231,12 +309,14 @@
     (:keybinding nil)
   "Focus and raise the given desktop window."
   (when (and *active-session* (typep win 'surface-entry))
-    (let ((eng (session-engine *active-session*)))
-      (setf (engine-focused-surface-id eng) (surface-entry-id win))
+    (let* ((eng (session-engine *active-session*))
+           (old-foc (engine-focused-surface-id eng))
+           (new-foc (surface-entry-id win)))
+      (setf (engine-focused-surface-id eng) new-foc)
       (when (surface-entry-floating-p win)
-        (engine-raise-window eng (surface-entry-id win)))
+        (engine-raise-window eng new-foc))
       (%sync-focus-to-backend *active-session*)
-      (%mark-all-native-dirty *active-session*)))
+      (%mark-focus-transition-dirty *active-session* old-foc new-foc)))
   win)
 
 (define-command toggle-fullscreen ((win desktop-window))
@@ -572,13 +652,13 @@ unless the Super-Workbench is being stowed while keeping its model alive."
 (defun create-activity (name &key (session *active-session*) (layout (engine-layout-mode (session-engine session))))
   "Append a keyword-named workspace and return its live descriptor."
   (prog1 (engine-create-activity (session-engine session) name :layout layout)
-    (%mark-all-native-dirty session)
+    (%mark-bar-dirty session)
     (auto-save-user-config)))
 
 (defun rename-activity (activity new-name &key (session *active-session*))
   "Rename a workspace in place. Listener splices continue to denote the same object."
   (prog1 (engine-rename-activity (session-engine session) activity new-name)
-    (%mark-all-native-dirty session)
+    (%mark-bar-dirty session)
     (auto-save-user-config)))
 
 (define-command rename-current-activity ((object presentation-object)) ()
@@ -720,9 +800,11 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
   "Move focus to the next window in the active Activity."
   (declare (ignore obj))
   (when *active-session*
-    (let ((w (engine-focus-next (session-engine *active-session*))))
+    (let* ((eng (session-engine *active-session*))
+           (old-foc (engine-focused-surface-id eng))
+           (w (engine-focus-next eng)))
       (%sync-focus-to-backend *active-session*)
-      (%mark-all-native-dirty *active-session*)
+      (%mark-focus-transition-dirty *active-session* old-foc (engine-focused-surface-id eng))
       w)))
 
 (define-command focus-prev-window ((obj presentation-object))
@@ -730,9 +812,11 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
   "Move focus to the previous window in the active Activity."
   (declare (ignore obj))
   (when *active-session*
-    (let ((w (engine-focus-prev (session-engine *active-session*))))
+    (let* ((eng (session-engine *active-session*))
+           (old-foc (engine-focused-surface-id eng))
+           (w (engine-focus-prev eng)))
       (%sync-focus-to-backend *active-session*)
-      (%mark-all-native-dirty *active-session*)
+      (%mark-focus-transition-dirty *active-session* old-foc (engine-focused-surface-id eng))
       w)))
 
 (define-command promote-master ((obj presentation-object))
@@ -806,7 +890,7 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
   "Raise floating window WIN to the top of the Z-order stack."
   (when (and *active-session* (typep win 'surface-entry))
     (let ((w (engine-raise-window (session-engine *active-session*) (surface-entry-id win))))
-      (%mark-all-native-dirty *active-session*)
+      (%mark-single-window-dirty *active-session* win :preserve-damage-p t)
       w)))
 
 (define-command reset-layout-hook ((hook presentation-object))
@@ -866,8 +950,11 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
   (declare (ignore obj))
   (let ((session *active-session*))
     (when (and session (eq :workspace (session-workspace-mode session)))
-      (let* ((eng (session-engine session)) (win (session-workbench-win session)))
-        (unless (native-window-live-p win)
+      (let* ((eng (session-engine session)) (win (session-workbench-win session))
+             (was-live (native-window-live-p win))
+             (old-act (engine-active-activity eng))
+             (old-foc (engine-focused-surface-id eng)))
+        (unless was-live
           (setf win (launch-application 'generix.workbench:lisp-workbench eng)
                 (session-workbench-win session) win)
           (push win (session-native-windows session))
@@ -887,8 +974,10 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
             (engine-set-activity eng (surface-entry-activity entry)))
           (setf (engine-focused-surface-id eng) (surface-entry-id entry))
           (when (surface-entry-floating-p entry) (engine-raise-window eng (surface-entry-id entry)))
-          (%sync-focus-to-backend session))
-        (%mark-all-native-dirty session)
+          (%sync-focus-to-backend session)
+          (if (and was-live (eq old-act (engine-active-activity eng)))
+              (%mark-focus-transition-dirty session old-foc (surface-entry-id entry))
+              (%mark-all-native-dirty session)))
         win))))
 
 (define-command open-side2-mission-control ((obj presentation-object))
@@ -897,8 +986,11 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
   (declare (ignore obj))
   (let ((session *active-session*))
     (when (and session (eq :workspace (session-workspace-mode session)))
-      (let* ((eng (session-engine session)) (win (session-side2-win session)))
-        (unless (native-window-live-p win)
+      (let* ((eng (session-engine session)) (win (session-side2-win session))
+             (was-live (native-window-live-p win))
+             (old-act (engine-active-activity eng))
+             (old-foc (engine-focused-surface-id eng)))
+        (unless was-live
           (generix.side2-ui:ensure-side2-connection)
           (setf win (launch-application 'generix.side2-ui:side2-mission-control eng)
                 (session-side2-win session) win)
@@ -913,8 +1005,10 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
             (engine-set-activity eng (surface-entry-activity entry)))
           (setf (engine-focused-surface-id eng) (surface-entry-id entry))
           (when (surface-entry-floating-p entry) (engine-raise-window eng (surface-entry-id entry)))
-          (%sync-focus-to-backend session))
-        (%mark-all-native-dirty session)
+          (%sync-focus-to-backend session)
+          (if (and was-live (eq old-act (engine-active-activity eng)))
+              (%mark-focus-transition-dirty session old-foc (surface-entry-id entry))
+              (%mark-all-native-dirty session)))
         win))))
 
 (define-command open-editor ((obj presentation-object))
@@ -924,8 +1018,11 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
   (when (and *active-session* (eq (session-workspace-mode *active-session*) :workspace))
     (let* ((session *active-session*)
            (eng (session-engine session))
-           (ew (session-editor-win session)))
-      (unless (native-window-live-p ew)
+           (ew (session-editor-win session))
+           (was-live (native-window-live-p ew))
+           (old-act (engine-active-activity eng))
+           (old-foc (engine-focused-surface-id eng)))
+      (unless was-live
         (setf ew (launch-application 'lisp-editor eng)
               (session-editor-win session) ew)
         (push ew (session-native-windows session)))
@@ -935,8 +1032,10 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
         (setf (engine-focused-surface-id eng) (surface-entry-id entry))
         (when (surface-entry-floating-p entry)
           (engine-raise-window eng (surface-entry-id entry)))
-        (%sync-focus-to-backend session))
-      (%mark-all-native-dirty session)
+        (%sync-focus-to-backend session)
+        (if (and was-live (eq old-act (engine-active-activity eng)))
+            (%mark-focus-transition-dirty session old-foc (surface-entry-id entry))
+            (%mark-all-native-dirty session)))
       ew)))
 
 (define-command edit-source ((target presentation-object))
@@ -980,7 +1079,7 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
              (editor-jump-to-symbol eapp target))
             ((or (pathnamep target) (stringp target))
              (editor-open-file eapp target)))
-          (%mark-all-native-dirty *active-session*)
+          (%mark-single-window-dirty *active-session* ew)
           ew)))))
 
 (defun open-session-tool (application)
@@ -997,8 +1096,11 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
   (when (and *active-session* (eq (session-workspace-mode *active-session*) :workspace))
     (let* ((session *active-session*)
            (eng (session-engine session))
-           (sw (session-shell-win session)))
-      (unless (native-window-live-p sw)
+           (sw (session-shell-win session))
+           (was-live (native-window-live-p sw))
+           (old-act (engine-active-activity eng))
+           (old-foc (engine-focused-surface-id eng)))
+      (unless was-live
         (setf sw (launch-application 'lisp-shell eng)
               (session-shell-win session) sw)
         (push sw (session-native-windows session)))
@@ -1008,8 +1110,10 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
         (setf (engine-focused-surface-id eng) (surface-entry-id entry))
         (when (surface-entry-floating-p entry)
           (engine-raise-window eng (surface-entry-id entry)))
-        (%sync-focus-to-backend session))
-      (%mark-all-native-dirty session)
+        (%sync-focus-to-backend session)
+        (if (and was-live (eq old-act (engine-active-activity eng)))
+            (%mark-focus-transition-dirty session old-foc (surface-entry-id entry))
+            (%mark-all-native-dirty session)))
       sw)))
 
 (define-command open-palette ((obj presentation-object))
@@ -1105,8 +1209,11 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
   (when (and *active-session* (eq (session-workspace-mode *active-session*) :workspace))
     (let* ((session *active-session*)
            (eng (session-engine session))
-           (lw (session-listener-win session)))
-      (unless (native-window-live-p lw)
+           (lw (session-listener-win session))
+           (was-live (native-window-live-p lw))
+           (old-act (engine-active-activity eng))
+           (old-foc (engine-focused-surface-id eng)))
+      (unless was-live
         (setf lw (launch-application 'presentation-listener eng)
               (session-listener-win session) lw)
         (push lw (session-native-windows session)))
@@ -1116,8 +1223,10 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
         (setf (engine-focused-surface-id eng) (surface-entry-id entry))
         (when (surface-entry-floating-p entry)
           (engine-raise-window eng (surface-entry-id entry)))
-        (%sync-focus-to-backend session))
-      (%mark-all-native-dirty session)
+        (%sync-focus-to-backend session)
+        (if (and was-live (eq old-act (engine-active-activity eng)))
+            (%mark-focus-transition-dirty session old-foc (surface-entry-id entry))
+            (%mark-all-native-dirty session)))
       lw)))
 
 (define-command open-inspector ((obj presentation-object))
@@ -1127,8 +1236,11 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
   (when (and *active-session* (eq (session-workspace-mode *active-session*) :workspace))
     (let* ((session *active-session*)
            (eng (session-engine session))
-           (iw (session-inspector-win session)))
-      (unless (native-window-live-p iw)
+           (iw (session-inspector-win session))
+           (was-live (native-window-live-p iw))
+           (old-act (engine-active-activity eng))
+           (old-foc (engine-focused-surface-id eng)))
+      (unless was-live
         (setf iw (launch-application 'object-inspector eng)
               (session-inspector-win session) iw)
         (push iw (session-native-windows session)))
@@ -1138,8 +1250,10 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
         (setf (engine-focused-surface-id eng) (surface-entry-id entry))
         (when (surface-entry-floating-p entry)
           (engine-raise-window eng (surface-entry-id entry)))
-        (%sync-focus-to-backend session))
-      (%mark-all-native-dirty session)
+        (%sync-focus-to-backend session)
+        (if (and was-live (eq old-act (engine-active-activity eng)))
+            (%mark-focus-transition-dirty session old-foc (surface-entry-id entry))
+            (%mark-all-native-dirty session)))
       iw)))
 
 (define-command open-settings ((obj presentation-object))
@@ -1149,8 +1263,11 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
   (when (and *active-session* (eq (session-workspace-mode *active-session*) :workspace))
     (let* ((session *active-session*)
            (eng (session-engine session))
-           (sw (session-settings-win session)))
-      (unless (native-window-live-p sw)
+           (sw (session-settings-win session))
+           (was-live (native-window-live-p sw))
+           (old-act (engine-active-activity eng))
+           (old-foc (engine-focused-surface-id eng)))
+      (unless was-live
         (setf sw (launch-application 'wm-settings eng)
               (session-settings-win session) sw)
         (push sw (session-native-windows session)))
@@ -1160,8 +1277,10 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
         (setf (engine-focused-surface-id eng) (surface-entry-id entry))
         (when (surface-entry-floating-p entry)
           (engine-raise-window eng (surface-entry-id entry)))
-        (%sync-focus-to-backend session))
-      (%mark-all-native-dirty session)
+        (%sync-focus-to-backend session)
+        (if (and was-live (eq old-act (engine-active-activity eng)))
+            (%mark-focus-transition-dirty session old-foc (surface-entry-id entry))
+            (%mark-all-native-dirty session)))
       sw)))
 
 (define-command spawn-terminal ((obj presentation-object))
@@ -1208,6 +1327,7 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
               (asdf:load-system :generix)))
           (generix.workbench-eval:expire-evaluations)
           (generix.workbench:refresh-workbench-extensions)
+          (generix.palette:invalidate-project-files-cache)
           (let ((*defer-native-dirty* t))
             (load-user-config))
           (when *active-session*
@@ -1470,7 +1590,7 @@ presentation pills into scrollback."
          :action-fn (lambda ()
                       (let ((*active-session* s))
                         (generix.screenshot-overlay:open-selection-in-studio sel s))))
-        (%mark-all-native-dirty s)
+        (engine-mark-dirty eng)
         sel))))
 
 (define-command screenshot-full-screen ((ignored presentation-object))
@@ -1494,7 +1614,7 @@ presentation pills into scrollback."
          :action-fn (lambda ()
                       (let ((*active-session* s))
                         (generix.screenshot-overlay:open-selection-in-studio sel s))))
-        (%mark-all-native-dirty s)
+        (engine-mark-dirty eng)
         sel))))
 
 (define-command toggle-front-panel-reveal ((object presentation-object)) ()
@@ -1558,12 +1678,10 @@ presentation pills into scrollback."
       (cond
         ((typep app 'lisp-editor-app)
          (when (editor-poll-sandbox app)
-           (setf (native-window-dirty-p nw) t)
-           (%mark-all-native-dirty session)))
+           (%mark-single-window-dirty session nw :preserve-damage-p t)))
         ((typep app 'lisp-shell-app)
          (when (shell-poll-output app)
-           (setf (native-window-dirty-p nw) t)
-           (%mark-all-native-dirty session)))))))
+           (%mark-single-window-dirty session nw :preserve-damage-p t)))))))
 
 (defun %poll-workers (session)
   (%poll-editor-sandboxes session)
@@ -1585,13 +1703,13 @@ presentation pills into scrollback."
                                            (worker-eval-result-value-str res)
                                            :objects specs
                                            :error-p (not (worker-eval-result-ok-p res)))
-                (setf (native-window-dirty-p lwin) t))
+                (%mark-single-window-dirty session lwin :preserve-damage-p t))
               (when hud
                 (hud-push-history hud in-str (worker-eval-result-value-str res)
                                   :objects specs
                                   :error-p (not (worker-eval-result-ok-p res)))
                 (setf (hud-dirty-p hud) t))
-              (%mark-all-native-dirty session))))))))
+              (%mark-bar-dirty session))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Declarative Live-Reloadable Setting Handlers (Zero Stale Startup Closures!)
@@ -2017,8 +2135,9 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
           (%mark-all-native-dirty session))))))
 
 (defun session-step (session &key (timeout-ms 16))
-  "Pump one idle-aware desktop cycle: drain REPL mailbox, tick native key repeat,
-wait for HAL events, and commit to Tier 0 ONLY when scene or native pane state actually changed."
+  "Pump one idle-aware desktop cycle: drain REPL mailbox, wait for HAL events,
+drain HAL events once, advance repeat/motions/overview, sync dirty HUD/chrome/windows,
+and commit to Tier 0 at most ONCE when scene or native pane state actually changed."
   (poll-session session)
   (%session-drain-eval-queue session)
   (let ((high-rate (session-high-rate-active-p session)))
@@ -2033,16 +2152,15 @@ wait for HAL events, and commit to Tier 0 ONLY when scene or native pane state a
                            (t timeout-ms)))
     (when high-rate
       (poll-session session)))
-  (%session-drain-eval-queue session)
-  (%tick-key-repeat session)
-  (%step-session-motions session)
-  (%step-overview session)
-  (let* ((eng (session-engine session))
-         (gc-b (engine-tick eng :force-commit nil)))
+  (let ((eng (session-engine session)))
+    (engine-drain-events eng)
+    (%session-drain-eval-queue session)
+    (%tick-key-repeat session)
+    (%step-session-motions session)
+    (%step-overview session)
     (when (session-sync-hud session)
-      (engine-mark-dirty eng)
-      (engine-tick eng :force-commit nil))
-    gc-b))
+      (engine-mark-dirty eng))
+    (engine-tick eng :force-commit nil :drain-events nil)))
 
 (defun record-compositor-incident (session condition)
   (unless (typep condition 'sb-sys:interactive-interrupt)

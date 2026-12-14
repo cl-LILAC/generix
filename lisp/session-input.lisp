@@ -114,6 +114,8 @@
 
 (defun finish-switcher (session commit)
   (let* ((eng (session-engine session)) (ids (switcher-ids session))
+         (old-act (engine-active-activity eng))
+         (old-foc (engine-focused-surface-id eng))
          (target (and commit (generix.tier1::%find-surface-entry eng (nth (switcher-index session) ids)))))
     (setf (switcher-ids session) nil (engine-overlay-texture eng) +hal-handle-null+
           (getf (engine-ext eng) :switcher) nil)
@@ -123,7 +125,13 @@
       (setf (engine-focused-surface-id eng) (surface-entry-id target))
       (when (surface-entry-floating-p target) (engine-raise-window eng (surface-entry-id target))))
     (%sync-focus-to-backend session)
-    (%mark-all-native-dirty session)))
+    (cond
+      ((not (eq old-act (engine-active-activity eng)))
+       (%mark-all-native-dirty session))
+      (target
+       (%mark-focus-transition-dirty session old-foc (surface-entry-id target)))
+      (t
+       (%mark-bar-dirty session)))))
 
 (defun %sync-focus-to-backend (session)
   (let* ((eng (session-engine session))
@@ -215,7 +223,8 @@
              (format nil "[WM] ~A -> ~A"
                      (format-key-chord clean-mods keysym)
                      (string-downcase (symbol-name cmd)))
-             "Focus / Interact" "Splice into Listener" "Inspect / Actions" nil)))
+             "Focus / Interact" "Splice into Listener" "Inspect / Actions" nil)
+            (%invalidate-mouse-doc-cache session)))
         t))))
 
 (defun session-handle-gesture-swipe (session phase fingers dx dy cancelled)
@@ -300,10 +309,12 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
 (defun %begin-window-drag (session surf mode px py &optional (button 272))
   "Begin interactive move or resize on SURF (auto-floating it if currently tiled)."
   (let* ((eng (session-engine session))
-         (sid (surface-entry-id surf)))
+         (sid (surface-entry-id surf))
+         (was-floating (surface-entry-floating-p surf))
+         (old-foc (engine-focused-surface-id eng)))
     (cancel-ui-capture session)
     (setf (drag-button session) button)
-    (unless (surface-entry-floating-p surf)
+    (unless was-floating
       (engine-set-floating eng sid t
                            :x (surface-entry-x surf)
                            :y (surface-entry-y surf)
@@ -321,16 +332,30 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
           (%session-drag-orig-h session) (surface-entry-height surf))
     (sync-input-grab session)
     (%set-cursor-shape-cached session +hal-cursor-resize+)
-    (%mark-all-native-dirty session)))
+    (if was-floating
+        (progn
+          (%mark-focus-transition-dirty session old-foc sid)
+          (%mark-single-window-dirty session surf :preserve-damage-p t))
+        (%mark-all-native-dirty session))))
 
 (defun %end-window-drag (session)
   (setf (%session-pending-drag-surf session) nil)
   (when (%session-drag-mode session)
-    (setf (%session-drag-mode session) nil
-          (%session-drag-surface-id session) +hal-handle-null+)
-    (sync-input-grab session)
-    (%set-cursor-shape-cached session +hal-cursor-default+)
-    (%mark-all-native-dirty session)))
+    (let ((mode (%session-drag-mode session))
+          (drag-sid (%session-drag-surface-id session))
+          (eng (session-engine session)))
+      (setf (%session-drag-mode session) nil
+            (%session-drag-surface-id session) +hal-handle-null+)
+      (sync-input-grab session)
+      (%set-cursor-shape-cached session +hal-cursor-default+)
+      (if (eq mode :bsp-swap)
+          (%mark-all-native-dirty session)
+          (progn
+            (%mark-bar-dirty session)
+            (let ((entry (and eng (/= drag-sid +hal-handle-null+)
+                              (generix.tier1::%find-surface-entry eng drag-sid))))
+              (when entry
+                (%mark-single-window-dirty session entry))))))))
 
 (defun %send-window-button (session win x y button state mods)
   (multiple-value-bind (handled owner)
@@ -804,15 +829,18 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
                        (not (hud-probe-mode-p hud))
                        (not (generix.palette:meta-run-window))
                        (/= (surface-entry-id surf) (engine-focused-surface-id eng)))
-              (setf (engine-focused-surface-id eng) (surface-entry-id surf))
-              (%sync-focus-to-backend session)
-              (%mark-all-native-dirty session))
+              (let ((old-foc (engine-focused-surface-id eng))
+                    (new-foc (surface-entry-id surf)))
+                (setf (engine-focused-surface-id eng) new-foc)
+                (%sync-focus-to-backend session)
+                (%mark-focus-transition-dirty session old-foc new-foc)))
             (cond
               ((hud-probe-mode-p hud)
-               (let ((hl (if surf (surface-entry-id surf) +hal-handle-null+)))
-                 (when (/= hl (engine-highlighted-surface-id eng))
+               (let ((old-hl (engine-highlighted-surface-id eng))
+                     (hl (if surf (surface-entry-id surf) +hal-handle-null+)))
+                 (when (/= hl old-hl)
                    (setf (engine-highlighted-surface-id eng) hl)
-                   (%mark-all-native-dirty session))))
+                   (%mark-focus-transition-dirty session old-hl hl))))
               ((and surf (not (surface-shaded-p surf)) (eq (surface-entry-kind surf) :native)
                     (typep (surface-entry-peer surf) 'native-lisp-window))
                (window-handle-pointer-motion (surface-entry-peer surf) eng a b))
@@ -874,16 +902,19 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
                    (mw (surface-entry-width me))
                    (mh (surface-entry-height me)))
               (if (and (<= mx a) (< a (+ mx mw)) (<= my b) (< b (+ my mh)))
-                  (progn
-                    (setf (engine-focused-surface-id eng) (surface-entry-id me))
+                  (let ((old-foc (engine-focused-surface-id eng))
+                        (new-foc (surface-entry-id me)))
+                    (setf (engine-focused-surface-id eng) new-foc)
                     (%sync-focus-to-backend session)
                     (%send-window-button session mr a b c d mods)
-                    (%mark-all-native-dirty session))
+                    (if (/= old-foc new-foc)
+                        (%mark-focus-transition-dirty session old-foc new-foc)
+                        (%mark-single-window-dirty session mr :preserve-damage-p t)))
                   (progn
                     (pushnew c (cancelled-buttons session))
                     (generix.palette:meta-run-close-if-open (native-window-app mr))
                     (sync-input-grab session)
-                    (%mark-all-native-dirty session)))))
+                    (%mark-bar-dirty session)))))
            ((and (= d 1) (member c '(272 273)) (hud-probe-mode-p hud))
             (pushnew c (cancelled-buttons session))
             (inspect-at-point session a b))
@@ -940,7 +971,7 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
                                  fp (- a (aref r 0)) (- b (aref r 1)) c)))
                    (when (functionp (presentation-box-action-fn box))
                      (funcall (presentation-box-action-fn box) nil eng)))
-                 (%mark-all-native-dirty session))
+                 (%mark-bar-dirty session))
                 (t
                  (when fp (front-panel-close-drawers fp))
                  (let ((surf (engine-surface-at-point eng a b)))
@@ -948,67 +979,83 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
                      ;; Click-to-raise any floating window
                      (when (surface-entry-floating-p surf)
                        (engine-raise-window eng (surface-entry-id surf)))
-                     (cond
-                       ((and (not (surface-shaded-p surf)) (eq (surface-entry-kind surf) :native)
-                             (typep (surface-entry-peer surf) 'native-lisp-window))
-                        (let* ((nw (surface-entry-peer surf))
-                               (box (native-window-hit-test nw a b))
-                               (on-titlebar-p (and (null box)
-                                                   (/= (engine-fullscreen-surface-id eng) (surface-entry-id surf))
-                                                   (< (- (floor b) (surface-entry-y surf))
-                                                      (nth-value 1 (frame-content-geometry
-                                                                    (active-theme) (surface-entry-width surf)
-                                                                    (surface-entry-height surf)))))))
-                          (setf (engine-focused-surface-id eng) (surface-entry-id surf))
-                          (%sync-focus-to-backend session)
-                          (cond
-                            ((and on-titlebar-p (double-title-click-p session surf a b))
-                             (invoke-command 'toggle-shade-window surf))
-                            ((and on-titlebar-p (surface-entry-floating-p surf))
-                             (%begin-window-drag session surf :move a b))
-                            (on-titlebar-p
-                             (setf (drag-button session) c
-                                   (%session-pending-drag-surf session) surf
-                                   (%session-pending-drag-px session) (float a 1.0f0)
-                                   (%session-pending-drag-py session) (float b 1.0f0))
-                             (%mark-all-native-dirty session))
-                            (t
-                             (%send-window-button session nw a b c d mods)
-                             (%mark-all-native-dirty session)))))
-                       (t
-                        ;; Foreign Wayland client with unified 5px Motif SSD frame!
-                        (let* ((lx (- (truncate a) (surface-entry-x surf)))
-                               (ly (- (truncate b) (surface-entry-y surf)))
-                               (title-p (and (/= (engine-fullscreen-surface-id eng) (surface-entry-id surf))
-                                             (or (surface-shaded-p surf) (not (surface-client-decorated-p surf)))
-                                             (< ly (engine-foreign-inset-top eng))))
-                               (gadget (and title-p (frame-gadget-at surf lx ly))))
-                          ;; Unfocus native Listener prompt when clicking a Wayland client
-                          (%disarm-key-repeat session)
-                          (when (session-listener-win session)
-                            (setf (listener-app-focused-p
-                                   (native-window-app (session-listener-win session)))
-                                  nil))
-                          (setf (engine-focused-surface-id eng) (surface-entry-id surf))
-                          (%sync-focus-to-backend session)
-                          (cond
-                            ((eq gadget :close)
-                             (invoke-command 'close-window surf))
-                            ((eq gadget :zoom)
-                             (invoke-command (if (surface-shaded-p surf) 'toggle-shade-window 'toggle-floating) surf))
-                            ((eq gadget :menu) (open-window-menu surf))
-                            ((and title-p (double-title-click-p session surf a b))
-                             (invoke-command 'toggle-shade-window surf))
-                            ((and title-p (surface-entry-floating-p surf))
-                             (%begin-window-drag session surf :move a b))
-                            (title-p
-                             (setf (drag-button session) c
-                                   (%session-pending-drag-surf session) surf
-                                   (%session-pending-drag-px session) (float a 1.0f0)
-                                   (%session-pending-drag-py session) (float b 1.0f0))
-                             (%mark-all-native-dirty session))
-                            (t
-                             (%mark-all-native-dirty session)))))))))))))))
+                     (let ((old-foc (engine-focused-surface-id eng))
+                           (new-foc (surface-entry-id surf)))
+                       (cond
+                         ((and (not (surface-shaded-p surf)) (eq (surface-entry-kind surf) :native)
+                               (typep (surface-entry-peer surf) 'native-lisp-window))
+                          (let* ((nw (surface-entry-peer surf))
+                                 (box (native-window-hit-test nw a b))
+                                 (on-titlebar-p (and (null box)
+                                                     (/= (engine-fullscreen-surface-id eng) new-foc)
+                                                     (< (- (floor b) (surface-entry-y surf))
+                                                        (nth-value 1 (frame-content-geometry
+                                                                      (active-theme) (surface-entry-width surf)
+                                                                      (surface-entry-height surf)))))))
+                            (setf (engine-focused-surface-id eng) new-foc)
+                            (%sync-focus-to-backend session)
+                            (cond
+                              ((and on-titlebar-p (double-title-click-p session surf a b))
+                               (invoke-command 'toggle-shade-window surf))
+                              ((and on-titlebar-p (surface-entry-floating-p surf))
+                               (%begin-window-drag session surf :move a b))
+                              (on-titlebar-p
+                               (setf (drag-button session) c
+                                     (%session-pending-drag-surf session) surf
+                                     (%session-pending-drag-px session) (float a 1.0f0)
+                                     (%session-pending-drag-py session) (float b 1.0f0))
+                               (if (/= old-foc new-foc)
+                                   (%mark-focus-transition-dirty session old-foc new-foc)
+                                   (%mark-bar-dirty session)))
+                              (t
+                               (%send-window-button session nw a b c d mods)
+                               (cond
+                                 ((/= old-foc new-foc)
+                                  (%mark-focus-transition-dirty session old-foc new-foc))
+                                 ((not (typep (native-window-app nw) 'generix.ui:ui-window-app))
+                                  (%mark-single-window-dirty session nw :preserve-damage-p t))
+                                 (t
+                                  (engine-mark-dirty eng)))))))
+                         (t
+                          ;; Foreign Wayland client with unified 5px Motif SSD frame!
+                          (let* ((lx (- (truncate a) (surface-entry-x surf)))
+                                 (ly (- (truncate b) (surface-entry-y surf)))
+                                 (title-p (and (/= (engine-fullscreen-surface-id eng) new-foc)
+                                               (or (surface-shaded-p surf) (not (surface-client-decorated-p surf)))
+                                               (< ly (engine-foreign-inset-top eng))))
+                                 (gadget (and title-p (frame-gadget-at surf lx ly))))
+                            ;; Unfocus native Listener prompt when clicking a Wayland client
+                            (%disarm-key-repeat session)
+                            (let ((lwin (session-listener-win session)))
+                              (when (and lwin (listener-app-focused-p (native-window-app lwin)))
+                                (setf (listener-app-focused-p (native-window-app lwin)) nil)
+                                (%mark-single-window-dirty session lwin)))
+                            (setf (engine-focused-surface-id eng) new-foc)
+                            (%sync-focus-to-backend session)
+                            (cond
+                              ((eq gadget :close)
+                               (invoke-command 'close-window surf))
+                              ((eq gadget :zoom)
+                               (invoke-command (if (surface-shaded-p surf) 'toggle-shade-window 'toggle-floating) surf))
+                              ((eq gadget :menu) (open-window-menu surf))
+                              ((and title-p (double-title-click-p session surf a b))
+                               (invoke-command 'toggle-shade-window surf))
+                              ((and title-p (surface-entry-floating-p surf))
+                               (%begin-window-drag session surf :move a b))
+                              (title-p
+                               (setf (drag-button session) c
+                                     (%session-pending-drag-surf session) surf
+                                     (%session-pending-drag-px session) (float a 1.0f0)
+                                     (%session-pending-drag-py session) (float b 1.0f0))
+                               (if (/= old-foc new-foc)
+                                   (%mark-focus-transition-dirty session old-foc new-foc)
+                                   (%mark-single-window-dirty session surf)))
+                              (t
+                               (cond
+                                 ((/= old-foc new-foc)
+                                  (%mark-focus-transition-dirty session old-foc new-foc))
+                                 ((surface-entry-floating-p surf)
+                                  (engine-mark-dirty eng))))))))))))))))))
       (:key
        (cond
          ;; While locked, consume ALL keys directly in the lock screen dialog
@@ -1063,7 +1110,7 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
                  ((= b #xFF1B)
                   (generix.palette:meta-run-close-if-open (native-window-app mr))
                   (sync-input-grab session)
-                  (%mark-all-native-dirty session))
+                  (%mark-bar-dirty session))
                  (t
                   (setf (engine-focused-surface-id eng) (surface-entry-id (window-entry mr)))
                   (%dispatch-native-key-press session mr a b c)))))))
@@ -1084,14 +1131,15 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
             (if capturing-p
                 ;; Press-to-rebind capture intercepts ALL chords (including Super+...) before *global-keymap*!
                 (when (window-handle-key foc-nw eng a b c d)
-                  (%mark-all-native-dirty session))
+                  (%mark-single-window-dirty session foc-nw :preserve-damage-p t)
+                  (%mark-bar-dirty session))
                 (or (progn
                       (let ((handled (%handle-global-chord session b c)))
                         (when handled (%disarm-key-repeat session))
                         handled))
                     (when (and foc-nw (%dispatch-native-key-press session foc-nw a b c))
                       (unless (typep (native-window-app foc-nw) 'generix.ui:ui-window-app)
-                        (%mark-all-native-dirty session))
+                        (%mark-single-window-dirty session foc-nw :preserve-damage-p t))
                       t))))))))))
 
 (defun %handle-session-input (session kind a b c d &optional (e 0))

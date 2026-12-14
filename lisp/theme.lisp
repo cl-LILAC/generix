@@ -240,6 +240,9 @@ Native frames supply :BADGE (possibly NIL). Foreign SSDs supply :FLOATING-P with
     (values inset (+ inset title) (max 20 (- width (* 2 inset)))
             (max 16 (- (max 20 (- height (* 2 inset))) title)))))
 
+(defparameter *hovered-window-bevel-ramp* (compute-bevel-ramp #xC8943EFF)
+  "Cached amber bevel ramp used for hovered/probe-highlighted window frames.")
+
 (defmethod draw-window-frame ((theme motif-theme) canvas w h title
                               &key focused-p hovered-p badge floating-p)
   "Render the full 5px chiseled Motif outer frame with 4 corner resize grip notches
@@ -249,7 +252,7 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
          (th (theme-titlebar-h theme))      ;; 24px titlebar
          (cr (theme-chrome-ramp theme))
          (ar (theme-active-ramp theme))
-         (fr (cond (hovered-p (compute-bevel-ramp #xC8943EFF))
+         (fr (cond (hovered-p *hovered-window-bevel-ramp*)
                    (focused-p ar)
                    (t cr)))
          (f-base (bevel-ramp-base fr))
@@ -556,8 +559,47 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
         (values tile 4))
       (call-next-method)))
 
+(defun %tile-backdrop-sap (sap w h tile sz)
+  (declare (type sb-sys:system-area-pointer sap)
+           (type (simple-array (unsigned-byte 32) (*)) tile)
+           (type (integer 1 32768) w h)
+           (type (integer 1 256) sz)
+           (optimize (speed 3) (safety 0)))
+  (let ((row-bytes (the fixnum (ash w 2)))
+        (ty 0)
+        (trow 0)
+        (crow 0))
+    (declare (type fixnum row-bytes ty trow crow))
+    (dotimes (py h)
+      (declare (ignore py))
+      (let ((dst crow)
+            (px 0))
+        (declare (type fixnum dst px))
+        (loop while (<= (the fixnum (+ px sz)) w) do
+          (let ((ti trow))
+            (declare (type fixnum ti))
+            (dotimes (k sz)
+              (declare (ignore k))
+              (setf (sb-sys:sap-ref-32 sap dst) (aref tile ti))
+              (incf dst 4)
+              (incf ti)))
+          (incf px sz))
+        (let ((rem (the fixnum (- w px)))
+              (ti trow))
+          (declare (type fixnum rem ti))
+          (dotimes (k rem)
+            (declare (ignore k))
+            (setf (sb-sys:sap-ref-32 sap dst) (aref tile ti))
+            (incf dst 4)
+            (incf ti))))
+      (incf crow row-bytes)
+      (incf ty)
+      (incf trow sz)
+      (when (= ty sz)
+        (setf ty 0 trow 0)))))
+
 (defmethod render-backdrop-canvas ((theme motif-theme) canvas)
-  "Tile the procedural backdrop pattern into CANVAS once (fast sap-ref-32 loop)."
+  "Tile the procedural backdrop pattern into CANVAS once (fast division-free sap-ref-32 loop)."
   (let* ((w (the fixnum (canvas-width canvas)))
          (h (the fixnum (canvas-height canvas)))
          (sap (canvas-sap canvas))
@@ -567,17 +609,12 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
         (canvas-clear canvas base)
         (multiple-value-bind (tile sz)
             (theme-backdrop-tile theme)
-          (declare (type (simple-array (unsigned-byte 32) (*)) tile)
-                   (type fixnum w h sz)
-                   (optimize (speed 3) (safety 1)))
-          (loop for py fixnum from 0 below h do
-            (let* ((ty (mod py sz))
-                   (trow (the fixnum (* ty sz)))
-                   (crow (the fixnum (* (the fixnum (* py w)) 4))))
-              (declare (type fixnum ty trow crow))
-              (loop for px fixnum from 0 below w do
-                (setf (sb-sys:sap-ref-32 sap (the fixnum (+ crow (the fixnum (* px 4)))))
-                      (aref tile (the fixnum (+ trow (mod px sz)))))))))))
+          (when (and (typep w '(integer 1 32768))
+                     (typep h '(integer 1 32768))
+                     (typep sz '(integer 1 256))
+                     (typep tile '(simple-array (unsigned-byte 32) (*)))
+                     (>= (length tile) (* sz sz)))
+            (%tile-backdrop-sap sap w h tile sz)))))
   canvas)
 
 ;;; ---------------------------------------------------------------------------

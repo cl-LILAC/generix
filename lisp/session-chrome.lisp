@@ -703,40 +703,69 @@ and any open pop-up subpanel drawer."
     (when changed (engine-mark-dirty eng))
     changed))
 
+(defun %mouse-doc-cache-hit-p (session kind target subtarget probe-p title)
+  (and (eq (%session-mouse-doc-kind session) kind)
+       (eq (%session-mouse-doc-target session) target)
+       (eq (%session-mouse-doc-subtarget session) subtarget)
+       (eq (%session-mouse-doc-probe-p session) probe-p)
+       (eq (%session-mouse-doc-title session) title)))
+
+(defun %mouse-doc-cache-store (session kind target subtarget probe-p title)
+  (setf (%session-mouse-doc-kind session) kind
+        (%session-mouse-doc-target session) target
+        (%session-mouse-doc-subtarget session) subtarget
+        (%session-mouse-doc-probe-p session) probe-p
+        (%session-mouse-doc-title session) title))
+
 (defun %update-mouse-doc-for-point (session sx sy)
-  "Update the Front Panel's live Genera Mouse-Documentation Strip and pointer cursor shape."
+  "Update the Front Panel's live Genera Mouse-Documentation Strip and pointer cursor shape.
+Caches the resolved target tuple on SESSION so repeated motion over the same target allocates 0 B."
   (let ((fp (session-front-panel session))
         (eng (session-engine session))
         (hud (session-hud session)))
     (when fp
-      (let* ((covered (fullscreen-at-point eng sx sy))
+      (let* ((probe-p (not (null (and hud (hud-probe-mode-p hud)))))
+             (covered (fullscreen-at-point eng sx sy))
              (sp-box (unless covered (front-panel-subpanel-hit-test fp sx sy)))
              (fp-box (unless (or covered sp-box) (front-panel-hit-test fp sx sy)))
              (tb-box (unless (or covered sp-box fp-box) (%hit-test-boxes *top-bar-hit-boxes* sx sy)))
              (tab-box (unless (or covered sp-box fp-box tb-box) (%hit-test-boxes *tab-bar-hit-boxes* sx sy))))
         (cond
-          ((and hud (hud-probe-mode-p hud))
+          (probe-p
            (%set-cursor-shape-cached session +hal-cursor-probe+))
           ((or sp-box fp-box tb-box tab-box)
            (%set-cursor-shape-cached session +hal-cursor-pointer+)))
         (cond
           (tab-box
-           (let ((obj (presentation-box-object tab-box)))
+           (let* ((obj (presentation-box-object tab-box))
+                  (title (cond
+                           ((and (consp obj) (eq (car obj) :tab-close)) (surface-entry-title (cdr obj)))
+                           ((typep obj 'surface-entry) (surface-entry-title obj))
+                           (t nil))))
+             (when (%mouse-doc-cache-hit-p session :tab-box tab-box obj probe-p title)
+               (return-from %update-mouse-doc-for-point nil))
+             (%mouse-doc-cache-store session :tab-box tab-box obj probe-p title)
              (cond
                ((and (consp obj) (eq (car obj) :tab-close))
-                (front-panel-set-mouse-doc fp (format nil "#<CLOSE-TAB ~S>" (surface-entry-title (cdr obj)))
+                (front-panel-set-mouse-doc fp (format nil "#<CLOSE-TAB ~S>" title)
                                            "Close Window" "Pop Out (Float)" "Super+Right: inspect" (cdr obj)))
                ((typep obj 'surface-entry)
-                (front-panel-set-mouse-doc fp (format nil "#<TAB ~S>" (surface-entry-title obj))
+                (front-panel-set-mouse-doc fp (format nil "#<TAB ~S>" title)
                                            "Switch to Tab" "Pop Out (Float)" "Super+Right: inspect" obj))
                (t
                 (front-panel-set-mouse-doc fp (presentation-box-label tab-box)
                                            "Cycle Layout Mode" "Toggle Tabbed" "Super+Right: inspect" obj)))))
           (sp-box
+           (when (%mouse-doc-cache-hit-p session :sp-box sp-box nil probe-p nil)
+             (return-from %update-mouse-doc-for-point nil))
+           (%mouse-doc-cache-store session :sp-box sp-box nil probe-p nil)
            (front-panel-set-mouse-doc fp (format nil "#<SUBPANEL ~A>" (presentation-box-label sp-box))
                                       "Execute Drawer Item" "Close Drawer" "Super+Right: inspect" sp-box))
           (fp-box
            (let ((obj (presentation-box-object fp-box)))
+             (when (%mouse-doc-cache-hit-p session :fp-box fp-box obj probe-p nil)
+               (return-from %update-mouse-doc-for-point nil))
+             (%mouse-doc-cache-store session :fp-box fp-box obj probe-p nil)
              (cond
                ((and (consp obj) (eq (first obj) :drawer))
                 (front-panel-set-mouse-doc fp (format nil "#<SUBPANEL ~S>" (second obj))
@@ -748,69 +777,92 @@ and any open pop-up subpanel drawer."
                 (multiple-value-bind (ol l m r) (describe-pointer-actions obj)
                   (front-panel-set-mouse-doc fp ol l m r obj))))))
           (tb-box
+           (when (%mouse-doc-cache-hit-p session :tb-box tb-box nil probe-p nil)
+             (return-from %update-mouse-doc-for-point nil))
+           (%mouse-doc-cache-store session :tb-box tb-box nil probe-p nil)
            (front-panel-set-mouse-doc fp (presentation-box-label tb-box)
                                       "Activate Top Strip Control" "—" "Super+Right: inspect" tb-box))
           (t
            (let ((surf (engine-surface-at-point eng sx sy)))
              (if (null surf)
-                 (progn
-                   (unless (and hud (hud-probe-mode-p hud))
+                 (let ((pat (theme-backdrop-pattern (active-theme))))
+                   (unless probe-p
                      (%set-cursor-shape-cached session +hal-cursor-default+))
-                   (front-panel-set-mouse-doc fp (format nil "#<BACKDROP ~S>" (theme-backdrop-pattern (active-theme)))
+                   (when (%mouse-doc-cache-hit-p session :backdrop pat nil probe-p nil)
+                     (return-from %update-mouse-doc-for-point nil))
+                   (%mouse-doc-cache-store session :backdrop pat nil probe-p nil)
+                   (front-panel-set-mouse-doc fp (format nil "#<BACKDROP ~S>" pat)
                                               "Desktop Backdrop" "—" "Super+Right: inspect theme" nil))
                  (let* ((nw (and (eq (surface-entry-kind surf) :native)
                                  (typep (surface-entry-peer surf) 'native-lisp-window)
                                  (surface-entry-peer surf)))
-                        (box (when nw (native-window-hit-test nw sx sy)))
-                        (lx (- (truncate sx) (surface-entry-x surf)))
-                        (ly (- (truncate sy) (surface-entry-y surf))))
+                        (lx (- (the fixnum (truncate sx)) (surface-entry-x surf)))
+                        (ly (- (the fixnum (truncate sy)) (surface-entry-y surf))))
                    (when (and nw (typep (native-window-app nw) 'generix.ui:ui-window-app)
-                              (not (hud-probe-mode-p hud)))
+                              (not probe-p))
                      (let ((node (generix.ui::window-node-at nw sx sy)))
                        (when node
-                         (multiple-value-bind (label left mid right) (generix.ui:ui-mouse-doc node)
-                           (front-panel-set-mouse-doc fp label left mid right (generix.ui:ui-object node)))
                          (%set-cursor-shape-cached session
                            (if (typep node 'generix.ui:ui-text-input) +hal-cursor-text+ +hal-cursor-pointer+))
+                         (when (%mouse-doc-cache-hit-p session :ui-node surf node probe-p nil)
+                           (return-from %update-mouse-doc-for-point node))
+                         (%mouse-doc-cache-store session :ui-node surf node probe-p nil)
+                         (multiple-value-bind (label left mid right) (generix.ui:ui-mouse-doc node)
+                           (front-panel-set-mouse-doc fp label left mid right (generix.ui:ui-object node)))
                          (return-from %update-mouse-doc-for-point node))))
-                   (unless (and hud (hud-probe-mode-p hud))
-                     (%set-cursor-shape-cached
-                      session
-                      (cond
-                        ((and box (eq (presentation-box-object box) :code-viewport)) +hal-cursor-text+)
-                        (box +hal-cursor-pointer+)
-                        ((and nw (< ly 31)) +hal-cursor-pointer+)
-                        ((and (eq (surface-entry-kind surf) :foreign) (not (surface-client-decorated-p surf)) (< ly 31)) +hal-cursor-pointer+)
-                        (t +hal-cursor-default+))))
-                   (cond
-                     ((and box (eq (presentation-box-object box) :code-viewport))
-                      (front-panel-set-mouse-doc fp (format nil "#<EDITOR ~S>" (surface-entry-title surf))
-                                                 "Click to Position Cursor" "Paste Clipboard" "Visual / Search" box))
-                     ((and box (presentation-box-object box))
-                      (multiple-value-bind (ol l m r) (describe-pointer-actions (presentation-box-object box))
-                        (front-panel-set-mouse-doc fp ol l m r (presentation-box-object box))))
-                     ((and (eq (surface-entry-kind surf) :foreign) (not (surface-client-decorated-p surf)) (< ly 31)
-                           (>= lx (- (surface-entry-width surf) 30)))
-                      (front-panel-set-mouse-doc fp (format nil "#<CLOSE-BTN ~S>" (surface-entry-title surf))
-                                                 "Close Window" "Toggle Float" "Super+Right: inspect" surf))
-                     ((and (eq (surface-entry-kind surf) :foreign) (not (surface-client-decorated-p surf)) (< ly 31)
-                           (>= lx (- (surface-entry-width surf) 54)))
-                      (front-panel-set-mouse-doc fp (format nil "#<FLOAT-BTN ~S>" (surface-entry-title surf))
-                                                 "Toggle Float / Tile" "Snap Maximize (Super+Up)" "Super+Right: inspect" surf))
-                     ((and (eq (surface-entry-kind surf) :foreign) (not (surface-client-decorated-p surf)) (< ly 31) (< lx 30))
-                      (front-panel-set-mouse-doc fp (format nil "#<MENU-BTN ~S>" (surface-entry-title surf))
-                                                 "Open Window Menu" "—" "Super+Right: inspect" surf))
-                     ((and (< ly 30) (not (surface-client-decorated-p surf)))
-                      (front-panel-set-mouse-doc fp (format nil "#<TITLEBAR ~S>" (surface-entry-title surf))
-                                                 "Focus / Drag to Float & Move" "Toggle Float" "Super+Right: inspect" surf))
-                     ((or (< lx 6) (< ly 6)
-                          (> lx (- (surface-entry-width surf) 7))
-                          (> ly (- (surface-entry-height surf) 7)))
-                      (front-panel-set-mouse-doc fp (format nil "#<MOTIF-FRAME ~S>" (surface-entry-title surf))
-                                                 "Super+Left Drag Move" "Super+Right Drag Resize" "Toggle Float" surf))
-                     (t
-                      (multiple-value-bind (ol l m r) (describe-pointer-actions surf)
-                        (front-panel-set-mouse-doc fp ol l m r surf)))))))))))))
+                   (let* ((box (when nw (native-window-hit-test nw sx sy)))
+                          (foreign-ssd-p (and (eq (surface-entry-kind surf) :foreign)
+                                              (not (surface-client-decorated-p surf))))
+                          (w (surface-entry-width surf))
+                          (h (surface-entry-height surf))
+                          (title (surface-entry-title surf)))
+                     (unless probe-p
+                       (%set-cursor-shape-cached
+                        session
+                        (cond
+                          ((and box (eq (presentation-box-object box) :code-viewport)) +hal-cursor-text+)
+                          (box +hal-cursor-pointer+)
+                          ((and nw (< ly 31)) +hal-cursor-pointer+)
+                          ((and foreign-ssd-p (< ly 31)) +hal-cursor-pointer+)
+                          (t +hal-cursor-default+))))
+                     (multiple-value-bind (kind subtarget)
+                         (cond
+                           ((and box (eq (presentation-box-object box) :code-viewport)) (values :code-viewport box))
+                           ((and box (presentation-box-object box)) (values :box box))
+                           ((and foreign-ssd-p (< ly 31) (>= lx (- w 30))) (values :foreign-close nil))
+                           ((and foreign-ssd-p (< ly 31) (>= lx (- w 54))) (values :foreign-float nil))
+                           ((and foreign-ssd-p (< ly 31) (< lx 30)) (values :foreign-menu nil))
+                           ((and (< ly 30) (not (surface-client-decorated-p surf))) (values :titlebar nil))
+                           ((or (< lx 6) (< ly 6) (> lx (- w 7)) (> ly (- h 7))) (values :motif-frame nil))
+                           (t (values :surface-body nil)))
+                       (when (%mouse-doc-cache-hit-p session kind surf subtarget probe-p title)
+                         (return-from %update-mouse-doc-for-point nil))
+                       (%mouse-doc-cache-store session kind surf subtarget probe-p title)
+                       (case kind
+                         (:code-viewport
+                          (front-panel-set-mouse-doc fp (format nil "#<EDITOR ~S>" title)
+                                                     "Click to Position Cursor" "Paste Clipboard" "Visual / Search" box))
+                         (:box
+                          (multiple-value-bind (ol l m r) (describe-pointer-actions (presentation-box-object box))
+                            (front-panel-set-mouse-doc fp ol l m r (presentation-box-object box))))
+                         (:foreign-close
+                          (front-panel-set-mouse-doc fp (format nil "#<CLOSE-BTN ~S>" title)
+                                                     "Close Window" "Toggle Float" "Super+Right: inspect" surf))
+                         (:foreign-float
+                          (front-panel-set-mouse-doc fp (format nil "#<FLOAT-BTN ~S>" title)
+                                                     "Toggle Float / Tile" "Snap Maximize (Super+Up)" "Super+Right: inspect" surf))
+                         (:foreign-menu
+                          (front-panel-set-mouse-doc fp (format nil "#<MENU-BTN ~S>" title)
+                                                     "Open Window Menu" "—" "Super+Right: inspect" surf))
+                         (:titlebar
+                          (front-panel-set-mouse-doc fp (format nil "#<TITLEBAR ~S>" title)
+                                                     "Focus / Drag to Float & Move" "Toggle Float" "Super+Right: inspect" surf))
+                         (:motif-frame
+                          (front-panel-set-mouse-doc fp (format nil "#<MOTIF-FRAME ~S>" title)
+                                                     "Super+Left Drag Move" "Super+Right Drag Resize" "Toggle Float" surf))
+                         (t
+                          (multiple-value-bind (ol l m r) (describe-pointer-actions surf)
+                            (front-panel-set-mouse-doc fp ol l m r surf)))))))))))))))
 
 (defun workspace-focus-changed-p (eng old-focus old-highlight)
   ;; Native IDs have bit 63 set. Compare machine words; materializing either
@@ -847,31 +899,46 @@ unified foreign Wayland SSD frames, and native Lisp windows."
          (changed nil)
          (active-n (loop for i below (engine-surface-count eng) count (surface-entry-active-p (engine-surface-at eng i))))
          (tgen (theme-generation)))
-    (when (or (not (eq (engine-activities eng) (session-last-activities session)))
-              (not (eq (engine-active-activity eng) (session-last-activity session)))
-              (/= active-n (session-last-surface-count session))
-              (/= tgen (%session-last-theme-gen session))
-              (workspace-focus-changed-p eng (%session-last-focused-id session) (%session-last-hl-id session)))
-      (let ((ids (switcher-ids session)))
-        (when ids
-          (let* ((old (nth (switcher-index session) ids))
-                 (live (remove-if-not (lambda (id) (generix.tier1::%find-surface-entry eng id)) ids)))
-            (if live
-                (progn (setf (switcher-ids session) live
-                             (switcher-index session) (or (position old live) 0))
-                       (draw-switcher session))
-                (finish-switcher session nil)))))
-      (let ((focus (focused-entry eng))) (when focus (remember-focus session focus)))
-      (unless (= tgen (%session-last-theme-gen session)) (invalidate-ui-layouts session))
-      (setf (session-last-activities session) (engine-activities eng)
-            (session-last-activity session) (engine-active-activity eng)
-            (session-last-surface-count session) active-n
-            (%session-last-theme-gen session) tgen
-            (%session-last-focused-id session) (engine-focused-surface-id eng)
-            (%session-last-hl-id session) (engine-highlighted-surface-id eng)
-            (engine-chrome-jewel-p eng) (eq (theme-chrome-finish) :jewel-hybrid)
-            (engine-jewel-accent-rgba eng) (theme-jewel-color (engine-active-activity eng)))
-      (%mark-all-native-dirty session))
+    (let* ((activities-changed (not (eq (engine-activities eng) (session-last-activities session))))
+           (activity-changed (not (eq (engine-active-activity eng) (session-last-activity session))))
+           (count-changed (/= active-n (session-last-surface-count session)))
+           (theme-changed (/= tgen (%session-last-theme-gen session)))
+           (focus-changed (workspace-focus-changed-p eng (%session-last-focused-id session) (%session-last-hl-id session))))
+      (when (or activities-changed activity-changed count-changed theme-changed focus-changed)
+        (let ((old-foc (%session-last-focused-id session))
+              (old-hl (%session-last-hl-id session)))
+          (let ((ids (switcher-ids session)))
+            (when ids
+              (let* ((old (nth (switcher-index session) ids))
+                     (live (remove-if-not (lambda (id) (generix.tier1::%find-surface-entry eng id)) ids)))
+                (if live
+                    (progn (setf (switcher-ids session) live
+                                 (switcher-index session) (or (position old live) 0))
+                           (draw-switcher session))
+                    (finish-switcher session nil)))))
+          (let ((focus (focused-entry eng))) (when focus (remember-focus session focus)))
+          (when theme-changed (invalidate-ui-layouts session))
+          (let ((new-foc (engine-focused-surface-id eng))
+                (new-hl (engine-highlighted-surface-id eng)))
+            (setf (session-last-activities session) (engine-activities eng)
+                  (session-last-activity session) (engine-active-activity eng)
+                  (session-last-surface-count session) active-n
+                  (%session-last-theme-gen session) tgen
+                  (%session-last-focused-id session) new-foc
+                  (%session-last-hl-id session) new-hl
+                  (engine-chrome-jewel-p eng) (eq (theme-chrome-finish) :jewel-hybrid)
+                  (engine-jewel-accent-rgba eng) (theme-jewel-color (engine-active-activity eng)))
+            (%invalidate-mouse-doc-cache session)
+            (cond
+              ((or activity-changed count-changed theme-changed)
+               (%mark-all-native-dirty session))
+              (t
+               (when activities-changed
+                 (%mark-bar-dirty session))
+               (when (/= old-foc new-foc)
+                 (%mark-focus-transition-dirty session old-foc new-foc))
+               (when (/= old-hl new-hl)
+                 (%mark-focus-transition-dirty session old-hl new-hl))))))))
     (when (%sync-backdrop session :force force)
       (setf changed t))
     (when (/= (engine-top-bar-texture eng) +hal-handle-null+)

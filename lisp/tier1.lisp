@@ -146,7 +146,8 @@
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (export '(surface-client-decorated-p surface-shaded-p surface-visible-height surface-render-height surface-render-y
             engine-chrome-jewel-p engine-jewel-accent-rgba engine-swap-flash-rect engine-swap-flash-rgba
-            bsp-layout engine-set-bsp-ratio *overview-emit-fn* *screenshot-overlay-emit-fn*)))
+            bsp-layout engine-set-bsp-ratio *overview-emit-fn* *screenshot-overlay-emit-fn*
+            engine-drain-events)))
 
 (defvar *overview-emit-fn* nil
   "Optional zero-cons callback (FN ENGINE FBUF-SAP OFF-OPS) invoked after backdrop emission
@@ -614,8 +615,10 @@ cleanly in true painter's order."
             collect entry)))
 
 (defun fullscreen-at-point (engine x y)
+  (declare (type tier1-engine engine) (optimize (speed 3) (safety 1)))
   (let* ((id (engine-fullscreen-surface-id engine))
          (entry (unless (= id +hal-handle-null+) (%find-surface-entry engine id))))
+    (declare (type (unsigned-byte 64) id))
     (when (and entry (eq (surface-entry-activity entry) (engine-active-activity engine))
                (<= (surface-entry-x entry) x) (< x (+ (surface-entry-x entry) (surface-entry-width entry)))
                (<= (surface-entry-y entry) y) (< y (+ (surface-entry-y entry) (surface-entry-height entry))))
@@ -624,26 +627,32 @@ cleanly in true painter's order."
 (defun engine-surface-at-point (engine sx sy)
   "Return the topmost visible SURFACE-ENTRY covering screen coordinates (SX, SY), or NIL.
 Checks floating windows in descending Z-order first, then tiled windows."
-  (let ((ix (truncate sx))
-        (iy (truncate sy))
+  (declare (type tier1-engine engine) (optimize (speed 3) (safety 1)))
+  (let ((ix (the fixnum (truncate sx)))
+        (iy (the fixnum (truncate sy)))
         (act (engine-active-activity engine))
         (stacked-p (or (eq (engine-layout-mode engine) :monocle)
                        (eq (engine-layout-mode engine) :tabbed)))
         (foc-id (engine-focused-surface-id engine))
+        (surfaces (engine-surfaces engine))
+        (count (engine-surface-count engine))
         (best-float nil)
         (best-z most-negative-fixnum))
+    (declare (type fixnum ix iy count best-z)
+             (type (unsigned-byte 64) foc-id)
+             (type simple-vector surfaces))
     (let ((entry (fullscreen-at-point engine ix iy)))
       (when entry (return-from engine-surface-at-point entry)))
     ;; 1) Topmost floating window covering (ix, iy)
-    (loop for i below (engine-surface-count engine)
-          for entry = (svref (engine-surfaces engine) i)
+    (loop for i fixnum below count
+          for entry = (the surface-entry (svref surfaces i))
           when (and (surface-entry-active-p entry)
                     (surface-entry-floating-p entry)
                     (eq (surface-entry-activity entry) act)
                     (>= ix (surface-entry-x entry))
                     (< ix (+ (surface-entry-x entry) (surface-entry-width entry)))
                     (>= iy (surface-entry-y entry))
-                    (< iy (+ (surface-entry-y entry) (surface-visible-height entry)))
+                    (< iy (+ (surface-entry-y entry) (the fixnum (surface-visible-height entry))))
                     (> (surface-entry-z-order entry) best-z))
             do (setf best-float entry
                      best-z (surface-entry-z-order entry)))
@@ -651,15 +660,15 @@ Checks floating windows in descending Z-order first, then tiled windows."
       (return-from engine-surface-at-point best-float))
     ;; 2) Fall through to tiled windows
     (let ((fallback-tiled nil))
-      (loop for i below (engine-surface-count engine)
-            for entry = (svref (engine-surfaces engine) i)
+      (loop for i fixnum below count
+            for entry = (the surface-entry (svref surfaces i))
             when (and (surface-entry-active-p entry)
                       (not (surface-entry-floating-p entry))
                       (eq (surface-entry-activity entry) act)
                       (>= ix (surface-entry-x entry))
                       (< ix (+ (surface-entry-x entry) (surface-entry-width entry)))
                       (>= iy (surface-entry-y entry))
-                      (< iy (+ (surface-entry-y entry) (surface-visible-height entry))))
+                      (< iy (+ (surface-entry-y entry) (the fixnum (surface-visible-height entry)))))
               do (if (or (not stacked-p) (= (surface-entry-id entry) foc-id))
                      (return-from engine-surface-at-point entry)
                      (when (or (null fallback-tiled)
@@ -1040,6 +1049,14 @@ Checks floating windows in descending Z-order first, then tiled windows."
             (surface-entry-chrome-h entry) 0
             (surface-entry-chrome-dirty-p entry) t
             (surface-entry-peer entry) nil)
+      ;; Shrink the surface high-water mark over any trailing inactive slots
+      ;; so per-frame loops don't scan empty tail slots forever after bursts.
+      (let ((surfaces (engine-surfaces engine))
+            (n (engine-surface-count engine)))
+        (loop while (and (> n 0)
+                         (not (surface-entry-active-p (the surface-entry (svref surfaces (1- n))))))
+              do (decf n))
+        (setf (engine-surface-count engine) n))
       (when (= (engine-focused-surface-id engine) sid)
         (let ((rem (engine-list-active-surfaces engine)))
           (setf (engine-focused-surface-id engine)
@@ -1760,10 +1777,25 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
   ;; hal_frame_buffer_t op_count and glyph_count. Keep the output and sequence.
   (setf (sb-sys:sap-ref-32 sap 16) 0 (sb-sys:sap-ref-32 sap 20) 0))
 
-(defun engine-tick (engine &key (force-commit t))
+(defun engine-drain-events (engine)
+  "Drain pending Tier 0 HAL events inside ENGINE's per-frame arena without committing a frame (0 B GC)."
+  (declare (type tier1-engine engine)
+           (optimize (speed 3) (safety 1)))
+  (let ((backend (engine-backend engine))
+        (arena (engine-arena engine)))
+    (unwind-protect
+         (sb-vm:with-arena (arena)
+           (flet ((on-event (ev-sap strings-sap)
+                    (%handle-hal-event engine ev-sap strings-sap)))
+             (declare (dynamic-extent #'on-event))
+             (backend-drain-events backend #'on-event)))
+      (sb-vm:rewind-arena arena))))
+
+(defun engine-tick (engine &key (force-commit t) (drain-events t))
   "Execute one Tier 1 frame cycle inside the SBCL per-frame arena (0 GC bytes steady-state).
 When FORCE-COMMIT is NIL and ENGINE's scene is clean, drains events without rebuilding
-or committing a redundant frame to Tier 0 (true idle-sleep behavior)."
+or committing a redundant frame to Tier 0 (true idle-sleep behavior).
+When DRAIN-EVENTS is NIL, assumes the caller already drained HAL events via ENGINE-DRAIN-EVENTS."
   (declare (type tier1-engine engine)
            (optimize (speed 3) (safety 1)))
   (let* ((backend (engine-backend engine))
@@ -1773,10 +1805,11 @@ or committing a redundant frame to Tier 0 (true idle-sleep behavior)."
     (declare (type fixnum gc-before))
     (unwind-protect
          (sb-vm:with-arena (arena)
-           (flet ((on-event (ev-sap strings-sap)
-                    (%handle-hal-event engine ev-sap strings-sap)))
-             (declare (dynamic-extent #'on-event))
-             (backend-drain-events backend #'on-event))
+           (when drain-events
+             (flet ((on-event (ev-sap strings-sap)
+                      (%handle-hal-event engine ev-sap strings-sap)))
+               (declare (dynamic-extent #'on-event))
+               (backend-drain-events backend #'on-event)))
            (when (and (or force-commit (engine-scene-dirty-p engine)) (engine-output-ready-p engine))
              (let ((fbuf-sap (backend-begin-frame backend (engine-output-id engine))))
                (invoke-guarded-hook-2 (engine-layout-hook engine) engine fbuf-sap #'reset-frame-packet)
