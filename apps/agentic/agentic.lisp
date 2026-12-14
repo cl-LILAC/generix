@@ -1790,19 +1790,26 @@ reads two variables and allocates nothing."
   (if (zerop *pending-count*) "Agents" (format nil "Agents ~D" *pending-count*)))
 
 (defmethod ui-measure ((node attention-badge) w h)
-  (values (+ 30 (measure-text (ui-label-text node) :font :ui)) 24))
+  (declare (ignore w h))
+  (values (+ 30 (measure-text (ui-label-text node) :font :ui)) (ui-control-height)))
 
 (defmethod ui-render ((node attention-badge) canvas theme root)
-  (let* ((x (ui-draw-x node root)) (y (ui-draw-y node root)) (ramp (theme-chrome-ramp theme))
-         (middle (+ y (floor (ui-h node) 2))))
-    (canvas-fill-bevel-rect canvas x y (ui-w node) (ui-h node) (bevel-ramp-base ramp) (bevel-ramp-hi ramp)
-                            (bevel-ramp-lo ramp) :sunken-p (generix.ui::pressed-p node))
+  (let* ((x (ui-draw-x node root)) (y (ui-draw-y node root))
+         (w (ui-w node)) (h (ui-h node))
+         (ramp (theme-chrome-ramp theme))
+         (middle (+ y (floor h 2))))
+    (paint-bevel canvas x y w h (bevel-ramp-base ramp) (bevel-ramp-hi ramp)
+                 (bevel-ramp-lo ramp) :sunken-p (ui-pressed-p node))
     (canvas-fill-rect canvas (+ x 7) (- middle 5) 10 10
                       (ecase *badge-level*
-                        (:quiet (theme-muted-fg theme)) (:done (theme-ok-fg theme))
-                        (:waiting (theme-warn-fg theme)) (:alert (theme-err-fg theme))))
+                        (:quiet (theme-chrome-muted-fg theme))
+                        (:done (theme-chrome-ok-fg theme))
+                        (:waiting (theme-chrome-warn-fg theme))
+                        (:alert (theme-chrome-err-fg theme))))
     (canvas-stroke-rect canvas (+ x 7) (- middle 5) 10 10 1 (bevel-ramp-lo ramp))
-    (canvas-draw-text canvas (ui-label-text node) (+ x 23) (- middle 8) (bevel-ramp-fg ramp) :font :ui)))
+    (with-widget-clip (canvas (+ x 21) y (max 0 (- w 23)) h)
+      (canvas-draw-text canvas (ui-label-text node) (+ x 23) (- middle 8)
+                        (bevel-ramp-fg ramp) :font :ui))))
 
 (defmethod ui-mouse-doc ((node attention-badge))
   (values (format nil "~D agent item~:P waiting" *pending-count*) "Open Side2 Mission Control"

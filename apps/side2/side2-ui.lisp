@@ -192,97 +192,28 @@ opened a prompt gets the prompt toast only."
 (defun widget (app id) (gethash id (widgets app)))
 (defun control (app type id &rest args)
   (setf (gethash id (widgets app)) (apply #'make-instance type :id id args)))
-(defun button (text action &rest args)
-  (apply #'make-instance 'ui-button :label text
-         :action (lambda (node) (declare (ignore node)) (funcall action)) args))
-(defun column (&rest children) (make-instance 'ui-vstack :children children))
-(defun strip (&rest children) (make-instance 'ui-hstack :children children))
-(defun scroller (content) (make-instance 'ui-scroll-view :children (list content) :weight 1))
-(defun label (text) (make-instance 'ui-label :text text))
 
 (defclass side2-nav-tree (ui-tree) ()
   (:documentation "Side2 navigation tree with crisp colored status dots."))
 
-(defclass status-badge (ui-label) ())
-(defmethod ui-render ((node status-badge) canvas theme root)
-  (let ((ramp (theme-chrome-ramp theme)))
-    (canvas-fill-bevel-rect canvas (ui-draw-x node root) (ui-draw-y node root)
-                            (ui-w node) (ui-h node) (bevel-ramp-base ramp)
-                            (bevel-ramp-hi ramp) (bevel-ramp-lo ramp) :sunken-p t)
-    (call-next-method)))
+(defclass chat-code-label (ui-wrapped-label) ()
+  (:default-initargs :font :mono-small :color-role :well)
+  (:documentation "Sunken-well monospace wrapped code block used in Side2 Chat mode."))
 
-;;; A question wraps against the card's width instead of widening the window.
-;;; Memoize wrapped lines by (text, avail-w, font, theme-generation) so measure
-;;; and render do not re-split and re-measure every word on every paint.
-(defclass wrapped-label (ui-label)
-  ((cached-text :initform nil :accessor wrapped-cached-text)
-   (cached-width :initform nil :accessor wrapped-cached-width)
-   (cached-font :initform nil :accessor wrapped-cached-font)
-   (cached-theme-gen :initform nil :accessor wrapped-cached-theme-gen)
-   (cached-lines :initform nil :accessor wrapped-cached-lines)))
-(defun wrapped-lines (text width &optional (font :ui))
-  (let ((limit (max 24 (- width 12))) (lines nil) (line ""))
-    (dolist (word (uiop:split-string text :separator " "))
-      (let ((candidate (if (plusp (length line)) (concatenate 'string line " " word) word)))
-        (if (or (zerop (length line)) (<= (measure-text candidate :font font) limit))
-            (setf line candidate)
-            (progn (push line lines) (setf line word)))))
-    (nreverse (cons line lines))))
-(defun wrapped-label-lines (node width &optional (font :ui))
-  (let ((text (ui-label-text node))
-        (tgen (theme-generation)))
-    (unless (and (eql width (wrapped-cached-width node))
-                 (eq font (wrapped-cached-font node))
-                 (eql tgen (wrapped-cached-theme-gen node))
-                 (or (eq text (wrapped-cached-text node))
-                     (and (stringp text) (stringp (wrapped-cached-text node))
-                          (string= text (wrapped-cached-text node)))))
-      (setf (wrapped-cached-text node) text
-            (wrapped-cached-width node) width
-            (wrapped-cached-font node) font
-            (wrapped-cached-theme-gen node) tgen
-            (wrapped-cached-lines node) (wrapped-lines text width font)))
-    (wrapped-cached-lines node)))
-(defmethod ui-measure ((node wrapped-label) w h)
-  (declare (ignore h))
-  (values 56 (+ 6 (* 18 (length (wrapped-label-lines node w :ui))))))
-(defmethod ui-render ((node wrapped-label) canvas theme root)
-  (loop for line in (wrapped-label-lines node (ui-w node) :ui)
-        for y from (+ (ui-draw-y node root) 3) by 18
-        do (canvas-draw-text canvas line (+ (ui-draw-x node root) 5) y
-                             (bevel-ramp-fg (theme-chrome-ramp theme)) :font :ui)))
-
-(defclass chat-code-label (wrapped-label) ())
-(defmethod ui-measure ((node chat-code-label) w h)
-  (declare (ignore h))
-  (values 56 (+ 6 (* 16 (length (wrapped-label-lines node w :mono-small))))))
-(defmethod ui-render ((node chat-code-label) canvas theme root)
-  (let ((x (ui-draw-x node root)) (y (ui-draw-y node root)))
-    (canvas-fill-rect canvas x y (ui-w node) (ui-h node) (theme-well-base theme))
-    (loop for line in (wrapped-label-lines node (ui-w node) :mono-small)
-          for ly from (+ y 3) by 16
-          do (canvas-draw-text canvas line (+ x 8) ly (theme-well-fg theme) :font :mono-small))))
-
-;;; The sash starts at a fraction of the pane until the user drags it.
-(defclass fraction-split (ui-split-pane)
-  ((fraction :initarg :fraction :reader split-fraction)))
-(defmethod ui-layout :before ((node fraction-split) x y w h)
-  (let ((extent (if (eq (generix.ui::split-orientation node) :horizontal) w h)))
-    (when (and (null (ui-sash-position node)) (plusp extent))
-      (setf (ui-sash-position node) (floor (* (split-fraction node) (max 0 (- extent 8))))))))
+(defmethod ui-render :before ((node chat-code-label) canvas theme root)
+  (canvas-fill-rect canvas (ui-draw-x node root) (ui-draw-y node root)
+                    (ui-w node) (ui-h node) (theme-well-base theme)))
 
 ;;; A split that can focus solely on its :first or :second child without
 ;;; reparenting widgets or losing its user-dragged sash position.
 ;;; When REOPEN-STRIP-P is true alongside :SECOND, keeps an 8px clickable edge
 ;;; strip on the left so a collapsed navigation sidebar can be popped back open.
 (defclass flex-scroll-view (ui-scroll-view) ()
+  (:default-initargs :shrink-p t :min-w 80 :min-h 48)
   (:documentation "Scroll view that reports only its minimum size during measurement so
 siblings placed after it in a UI-VSTACK are never starved when content grows tall."))
-(defmethod ui-measure ((node flex-scroll-view) width height)
-  (declare (ignore width height))
-  (values (max 80 (ui-min-w node)) (max 48 (ui-min-h node))))
 
-(defclass collapsible-split (fraction-split)
+(defclass collapsible-split (ui-split-pane)
   ((only-child :initform nil :accessor split-only-child)
    (only-cache :initform nil :accessor split-only-cache)
    (reopen-strip-p :initform nil :accessor split-reopen-strip-p)
@@ -331,9 +262,9 @@ siblings placed after it in a UI-VSTACK are never starved when content grows tal
                      (split-reopen-strip-p node)
                      (> (ui-w node) 8))
             (let ((r (theme-chrome-ramp theme)))
-              (generix.ui::paint-bevel canvas (ui-draw-x node root) (ui-draw-y node root)
-                                       8 (ui-h node)
-                                       (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r))))
+              (paint-bevel canvas (ui-draw-x node root) (ui-draw-y node root)
+                           8 (ui-h node)
+                           (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r))))
           (when (ui-visible-p only) (ui-render only canvas theme root)))
         (call-next-method))))
 
@@ -1245,8 +1176,8 @@ measured with the font so wide and fallback glyphs stay aligned."
          (x (ui-draw-x view root)) (y (ui-draw-y view root))
          (top (if scrolled (ui-scroll-y scroll) 0))
          (left (if scrolled (ui-scroll-x scroll) 0))
-         (visible-w (if scrolled (generix.ui::viewport-width scroll) (ui-w view)))
-         (visible-h (if scrolled (generix.ui::viewport-height scroll) (ui-h view)))
+         (visible-w (if scrolled (max 0 (- (ui-w scroll) 14)) (ui-w view)))
+         (visible-h (if scrolled (max 0 (- (ui-h scroll) 14)) (ui-h view)))
          (row-h *review-row-height*) (gutter *review-gutter*)
          (rows (view-rows view))
          (first (max 0 (floor top row-h)))
@@ -1511,9 +1442,9 @@ the first buffer with something to review."
                                   (terminal-shown-p app)
                                   (and (compact-chrome-p app) (not (eql tab-idx 2))))
                               (null (side2-open-prompts))))))
-      (unless (eq collapse (and (generix.ui::split-collapsed-p right) t))
-        (setf (generix.ui::split-collapsed-p right) collapse)
-        (generix.ui::repair-root (ui-root-of right))))
+      (unless (eq collapse (and (split-collapsed-p right) t))
+        (setf (split-collapsed-p right) collapse)
+        (ui-repair-root (ui-root-of right))))
     (set-rows (widget app :review-buffers) (review-buffer-rows (effective-scope app)))
     (set-rows (widget app :review-hunks) (review-hunk-rows app buffer))
     (set-rows (widget app :review-notes) (review-note-rows buffer))
@@ -1624,21 +1555,21 @@ reviewer wrote, and the sandbox verdict if there is a current one."
                           :on-select (lambda (hunk) (select-review-hunk app hunk nil))))
            (scroll (control app 'review-scroll :review-scroll :weight 1 :children (list view))))
       (control
-       app 'fraction-split :reviewer :fraction 3/10
+       app 'ui-split-pane :reviewer :ratio 3/10
        :children
-       (list (make-instance 'ui-scroll-view :min-w 80 :children (list (column buffers hunks notes)))
-             (column (control app 'ui-hstack :review-chips)
+       (list (make-instance 'ui-scroll-view :min-w 80 :children (list (ui-col buffers hunks notes)))
+             (ui-col (control app 'ui-hstack :review-chips)
                      scroll
-                     (strip (action :accept-hunk "ACCEPT HUNK" :accept)
-                            (action :reject-hunk "REJECT HUNK" :reject)
-                            (action :test-hunk "TEST IN SANDBOX" :test)
-                            (action :accept-reload "ACCEPT & RELOAD" :reload))
-                     (strip (control app 'ui-button :send-target :label "TO: no agent"
-                                     :action (lambda (node) (declare (ignore node))
-                                               (cycle-review-target app)))
-                            (control app 'ui-text-input :review-comment :weight 1)
-                            (action :send-hunk "SEND TO AGENT" :send))
-                     (control app 'status-badge :review-status)))))))
+                     (ui-row (action :accept-hunk "ACCEPT HUNK" :accept)
+                             (action :reject-hunk "REJECT HUNK" :reject)
+                             (action :test-hunk "TEST IN SANDBOX" :test)
+                             (action :accept-reload "ACCEPT & RELOAD" :reload))
+                     (ui-row (control app 'ui-button :send-target :label "TO: no agent"
+                                      :action (lambda (node) (declare (ignore node))
+                                                (cycle-review-target app)))
+                             (control app 'ui-text-input :review-comment :weight 1)
+                             (action :send-hunk "SEND TO AGENT" :send))
+                     (control app 'ui-badge :review-status)))))))
 
 (defun ensure-reviewer (app)
   "Give a Mission Control built before the Reviewer existed its fourth tab."
@@ -1678,13 +1609,20 @@ reviewer wrote, and the sandbox verdict if there is a current one."
   (font sb-sys:system-area-pointer)
   (cell-w sb-alien:int :out) (cell-h sb-alien:int :out) (ascender sb-alien:int :out))
 
-;;; The sixteen ANSI colours as #xRRGGBB, for a dark and for a light well.
+;;; The sixteen ANSI colours as #xRRGGBB, derived from THEME-ANSI-PALETTE.
+(defun %ansi-rgb24-palette (theme)
+  "Convert THEME's 16-color RGBA ANSI palette to 24-bit #xRRGGBB values for the terminal painter."
+  (let* ((src (theme-ansi-palette theme))
+         (dst (make-array 16)))
+    (dotimes (i 16 dst)
+      (setf (svref dst i) (ash (svref src i) -8)))))
+
 (defparameter *terminal-ansi-dark*
-  #(#x1d1f21 #xcc6666 #xb5bd68 #xf0c674 #x81a2be #xb294bb #x8abeb7 #xc5c8c6
-    #x969896 #xd54e53 #xb9ca4a #xe7c547 #x7aa6da #xc397d8 #x70c0b1 #xeaeaea))
+  (%ansi-rgb24-palette (or (find-if-not #'theme-well-light-p (list-themes))
+                           (make-instance 'motif-theme :well-base #x181E24FF))))
 (defparameter *terminal-ansi-light*
-  #(#x1d1f21 #xc82829 #x718c00 #xb58900 #x4271ae #x8959a8 #x3e999f #xd6d6d6
-    #x8e908c #xe5484d #x4f9a06 #xc99700 #x2f6fd6 #xa04fc4 #x1f9fa6 #xf4f4f4))
+  (%ansi-rgb24-palette (or (find-if #'theme-well-light-p (list-themes))
+                           (make-instance 'motif-theme :well-base #xF4F0E6FF))))
 
 ;;; Indices into a terminal view's KEY: what its view was laid out for. A
 ;;; change in any of them makes the next paint a full render.
@@ -1818,7 +1756,8 @@ auto-fit pair."
           do (setf left (max left (ui-x parent)) top (max top (ui-y parent))
                    right (min right (+ (ui-x parent) (ui-w parent)))
                    bottom (min bottom (+ (ui-y parent) (ui-h parent)))))
-    (let ((ox (generix.ui::root-origin-x root)) (oy (generix.ui::root-origin-y root)))
+    (let ((ox (- (ui-draw-x node root) (ui-x node)))
+          (oy (- (ui-draw-y node root) (ui-y node))))
       (values (+ left ox) (+ top oy) (+ right ox) (+ bottom oy)))))
 
 (defun terminal-grid-size (node)
@@ -1851,7 +1790,7 @@ terminal has a grid to paint."
              (cell-w (third face)) (cell-h (fourth face))
              ;; A grid taller than the view keeps its last rows, where the prompt is.
              (grid-y (if (> (* rows cell-h) (- y1 y0)) (- y1 (* rows cell-h)) y0))
-             (light (theme-well-light-p theme))
+             (ansi (theme-ansi-palette theme))
              (draw (and (first face)
                         (sb-sys:find-foreign-symbol-address "generix_font_draw_clipped")))
              (layout (list cols rows state (ui-draw-x node root) (ui-draw-y node root)
@@ -1868,8 +1807,7 @@ terminal has a grid to paint."
               (sb-sys:sap-ref-32 sap 84) (ash (theme-well-base theme) -8)
               (sb-sys:sap-ref-32 sap 88) (ash (theme-well-fg theme) -8))
         (dotimes (i 16)
-          (setf (sb-sys:sap-ref-32 sap (+ 92 (* 4 i)))
-                (svref (if light *terminal-ansi-light* *terminal-ansi-dark*) i)))
+          (setf (sb-sys:sap-ref-32 sap (+ 92 (* 4 i))) (ash (svref ansi i) -8)))
         (unless (and (eq canvas (term-canvas node))
                      (loop for value in layout for i from 0 always (= value (aref key i))))
           (loop for value in layout for i from 0 do (setf (aref key i) value))
@@ -1917,8 +1855,8 @@ terminal has a grid to paint."
          (cell-w (aref key +tk-cell-w+))
          (cell-h (aref key +tk-cell-h+))
          (root (ui-root-of node))
-         (ox (if root (generix.ui::root-origin-x root) 0))
-         (oy (if root (generix.ui::root-origin-y root) 0)))
+         (ox (if root (- (ui-draw-x node root) (ui-x node)) 0))
+         (oy (if root (- (ui-draw-y node root) (ui-y node)) 0)))
     (when (and (plusp cols) (plusp rows) (plusp cell-w) (plusp cell-h))
       (values (max 0 (min (1- rows) (floor (- (+ y oy) (aref key +tk-grid-y+)) cell-h)))
               (max 0 (min (1- cols) (floor (- (+ x ox) (aref key +tk-grid-x+)) cell-w)))))))
@@ -1985,7 +1923,7 @@ terminal has a grid to paint."
         (when (and (stringp text) (plusp (length text)))
           (multiple-value-bind (sent problem) (side2-paste-to-terminal terminal text)
             (unless sent
-              (multiple-value-setq (sent problem) (side2-send-terminal-bytes terminal text)))
+              (multiple-value-setq (sent problem) (side2-send-terminal-text terminal text)))
             (when (and (term-on-input node) (or sent problem))
               (funcall (term-on-input node) sent problem))
             sent))))))
@@ -2861,7 +2799,7 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
       (nreverse messages))))
 
 (defun %build-chat-text-widgets (text)
-  "Split TEXT into prose WRAPPED-LABELs and fenced code CHAT-CODE-LABELs."
+  "Split TEXT into prose UI-WRAPPED-LABELs and fenced code CHAT-CODE-LABELs."
   (let ((widgets nil) (in-code nil) (lines (uiop:split-string text :separator '(#\Newline))))
     (dolist (raw lines)
       (let ((trimmed (string-trim '(#\Space #\Tab #\Return) raw)))
@@ -2871,7 +2809,7 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
           (in-code
            (push (make-instance 'chat-code-label :text (display-text raw 160)) widgets))
           ((plusp (length trimmed))
-           (push (make-instance 'wrapped-label :text (display-text raw 400)) widgets)))))
+           (push (make-instance 'ui-wrapped-label :text (display-text raw 400)) widgets)))))
     (nreverse widgets)))
 
 (defun build-chat-message-widget (msg)
@@ -2889,11 +2827,11 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
           (if first-ref
               (destructuring-bind (lbl path line col) first-ref
                 (declare (ignore lbl))
-                (button caption
+                (ui-btn caption
                         (lambda ()
                           (when *side2-open-file-fn*
                             (funcall *side2-open-file-fn* path line col)))))
-              (make-instance 'status-badge :text caption)))
+              (make-instance 'ui-badge :text caption)))
         (let* ((header (ecase role
                          (:user "YOU")
                          (:assistant "ASSISTANT")
@@ -2902,16 +2840,16 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
                (body-widgets (%build-chat-text-widgets (chat-message-text msg)))
                (ref-strip
                  (when refs
-                   (apply #'strip
+                   (apply #'ui-row
                           (loop for (lbl path line col) in refs
                                 collect
                                 (let ((p path) (ln line) (cl col))
-                                  (button lbl
+                                  (ui-btn lbl
                                           (lambda ()
                                             (when *side2-open-file-fn*
                                               (funcall *side2-open-file-fn* p ln cl))))))))))
           (make-instance 'ui-vstack :padding 2
-                         :children (append (list (make-instance 'status-badge :text header))
+                         :children (append (list (make-instance 'ui-badge :text header))
                                            body-widgets
                                            (when ref-strip (list ref-strip))))))))
 
@@ -2938,13 +2876,13 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
              (ui-rebuild-children
               bar
               (append
-               (list (label (display-text (format nil "WAITING: ~A" (side2-prompt-question prompt)) 60)))
+               (list (ui-lbl (display-text (format nil "WAITING: ~A" (side2-prompt-question prompt)) 60)))
                (loop for opt in (side2-prompt-options prompt) for idx from 0
                      collect (let ((choice idx))
-                               (button (format nil "~D ~A" (1+ idx) (display-text opt 28))
+                               (ui-btn (format nil "~D ~A" (1+ idx) (display-text opt 28))
                                        (lambda () (funcall 'answer app prompt choice))
                                        :enabled-p open :primary (zerop idx))))
-               (list (button "Dismiss" (lambda () (funcall 'answer app prompt -1))
+               (list (ui-btn "Dismiss" (lambda () (funcall 'answer app prompt -1))
                              :enabled-p open))))
              (setf (ui-visible-p bar) t)))
           (t
@@ -3116,7 +3054,7 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
 
 (defun build-chat-pane (app)
   "The retained Chat view toggled beside :TERMINAL-VIEW inside :TERMINAL."
-  (let* ((status (control app 'status-badge :chat-status :text "Chat view"))
+  (let* ((status (control app 'ui-badge :chat-status :text "Chat view"))
          (messages (control app 'ui-vstack :chat-messages :padding 4))
          (scroll (control app 'flex-scroll-view :chat-scroll :weight 1 :children (list messages)))
          (prompt-bar (control app 'ui-hstack :chat-prompt-bar :visible-p nil :padding 2))
@@ -3125,7 +3063,7 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
          (send-btn (control app 'ui-button :chat-send :label "SEND"
                             :action (lambda (node) (declare (ignore node)) (send-chat-input app)))))
     (control app 'ui-vstack :chat-pane :weight 1 :padding 0 :visible-p nil
-             :children (list status scroll prompt-bar (strip input send-btn)))))
+             :children (list status scroll prompt-bar (ui-row input send-btn)))))
 
 (defun side2-terminal-view-mode (target)
   "Current view mode of TARGET's Terminal tab: :PTY or :CHAT."
@@ -3151,7 +3089,7 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
         (let* ((body (widget app :body))
                (root (or (and body (ui-root-of body)) (ui-app-root app))))
           (when root
-            (generix.ui::repair-root root)
+            (ui-repair-root root)
             (ui-invalidate root :layout t)))
         (when (terminal-shown-p app)
           (if (eq normalized :chat)
@@ -3315,7 +3253,7 @@ Visible only in compact chrome / Workbench mode."
                                                            (set-side2-active-view app k)))))))
          (scope-bar (control app 'ui-hstack :scope-bar :padding 0
                              :children
-                             (list (control app 'status-badge :scope-label :text "Scope: All" :weight 1)
+                             (list (control app 'ui-badge :scope-label :text "Scope: All" :weight 1)
                                    (control app 'ui-button :scope-clear :label "×" :min-w 22 :visible-p nil
                                             :action (lambda (node)
                                                       (declare (ignore node))
@@ -3471,8 +3409,8 @@ Visible only in compact chrome / Workbench mode."
       (set-toggle (widget app :compact-toggle) compact))
     (when (widget app :tree)
       (let ((want-hdr (if compact '("Spaces & Agents") '("Daemons / Spaces / Tabs / Panes"))))
-        (unless (equal want-hdr (generix.ui::table-headers (widget app :tree)))
-          (setf (generix.ui::table-headers (widget app :tree)) want-hdr)
+        (unless (equal want-hdr (table-headers (widget app :tree)))
+          (setf (table-headers (widget app :tree)) want-hdr)
           (ui-invalidate (widget app :tree)))))
     (when (and tabs (typep tabs 'focusable-tab-view))
       (setf (tab-strip-hidden-p tabs) (or focused compact)))
@@ -3491,7 +3429,7 @@ Visible only in compact chrome / Workbench mode."
     (let* ((body (widget app :body))
            (root (or (and body (ui-root-of body)) (ui-app-root app))))
       (when root
-        (generix.ui::repair-root root)
+        (ui-repair-root root)
         (ui-invalidate root :layout t)))))
 
 (defun side2-compact-chrome-p (target)
@@ -3538,13 +3476,13 @@ Visible only in compact chrome / Workbench mode."
                 (last-tab app) *terminal-tab*)
           (%sync-active-view-from-tab app *terminal-tab*))
         (setf (term-focused-p app) on)
-        (when (and outer (eq (type-of outer) 'fraction-split))
+        (when (and outer (eq (type-of outer) 'ui-split-pane))
           (change-class outer 'collapsible-split))
-        (when (and right (eq (type-of right) 'fraction-split))
+        (when (and right (eq (type-of right) 'ui-split-pane))
           (change-class right 'collapsible-split))
         (when (typep right 'collapsible-split)
           (setf (split-only-child right) (if on :first nil))
-          (setf (generix.ui::split-collapsed-p right)
+          (setf (split-collapsed-p right)
                 (or on (and (or (eql (ui-selected-index tabs) *reviewer-tab*)
                                 (terminal-shown-p app)
                                 (and (compact-chrome-p app)
@@ -3556,7 +3494,7 @@ Visible only in compact chrome / Workbench mode."
           (set-toggle (widget app :term-focus) on))
         (apply-chrome-visibility app)
         (when root
-          (generix.ui::repair-root root)
+          (ui-repair-root root)
           (ui-invalidate root :layout t))
         (when on
           (refresh-terminal app)
@@ -3590,41 +3528,41 @@ Visible only in compact chrome / Workbench mode."
      :children
      ;; Controls come first in the header row so a narrow window clips status from the right.
      (append
-      (list (strip (control app 'ui-button :term-session :label "NO TERMINAL"
-                            :action (lambda (node) (declare (ignore node)) (cycle-terminal app)))
-                   (control app 'ui-button :term-rename-btn :label "REN" :min-w 34
-                            :action (lambda (node) (declare (ignore node))
-                                      (when (fboundp 'side2-begin-rename-terminal)
-                                        (funcall 'side2-begin-rename-terminal app))))
-                   (control app 'ui-toggle :term-chat-toggle :label "CHAT"
-                            :action (lambda (node)
-                                      (set-side2-terminal-view-mode
-                                       app (if (ui-value node) :chat :pty))))
-                   (control app 'ui-toggle :claim-size :label "CLAIM SIZE"
-                            :action (lambda (node) (toggle-terminal-claim app (ui-value node))))
-                   (control app 'ui-toggle :follow-tail :label "FOLLOW TAIL"
-                            :action (lambda (node)
-                                      (declare (ignore node))
-                                      (let ((terminal (term-terminal view)))
-                                        (when terminal (side2-scroll-terminal terminal :tail)))
-                                      (refresh-terminal-status app)
-                                      (focus-terminal app)))
-                   (control app 'ui-toggle :term-focus :label "FOCUS"
-                            :action (lambda (node)
-                                      (set-side2-terminal-focus app (ui-value node))))
-                   (control app 'ui-button :term-zoom-out :label "-" :min-w 22
-                            :action (lambda (node) (declare (ignore node))
-                                      (zoom-side2-terminal -1 app)
-                                      (focus-terminal app)))
-                   (control app 'ui-button :term-zoom-reset :label (%zoom-reset-label) :min-w 44
-                            :action (lambda (node) (declare (ignore node))
-                                      (set-side2-terminal-font-size :auto app)
-                                      (focus-terminal app)))
-                   (control app 'ui-button :term-zoom-in :label "+" :min-w 22
-                            :action (lambda (node) (declare (ignore node))
-                                      (zoom-side2-terminal 1 app)
-                                      (focus-terminal app)))
-                   (control app 'status-badge :term-status :weight 1)))
+      (list (ui-row (control app 'ui-button :term-session :label "NO TERMINAL"
+                             :action (lambda (node) (declare (ignore node)) (cycle-terminal app)))
+                    (control app 'ui-button :term-rename-btn :label "REN" :min-w 34
+                             :action (lambda (node) (declare (ignore node))
+                                       (when (fboundp 'side2-begin-rename-terminal)
+                                         (funcall 'side2-begin-rename-terminal app))))
+                    (control app 'ui-toggle :term-chat-toggle :label "CHAT"
+                             :action (lambda (node)
+                                       (set-side2-terminal-view-mode
+                                        app (if (ui-value node) :chat :pty))))
+                    (control app 'ui-toggle :claim-size :label "CLAIM SIZE"
+                             :action (lambda (node) (toggle-terminal-claim app (ui-value node))))
+                    (control app 'ui-toggle :follow-tail :label "FOLLOW TAIL"
+                             :action (lambda (node)
+                                       (declare (ignore node))
+                                       (let ((terminal (term-terminal view)))
+                                         (when terminal (side2-scroll-terminal terminal :tail)))
+                                       (refresh-terminal-status app)
+                                       (focus-terminal app)))
+                    (control app 'ui-toggle :term-focus :label "FOCUS"
+                             :action (lambda (node)
+                                       (set-side2-terminal-focus app (ui-value node))))
+                    (control app 'ui-button :term-zoom-out :label "-" :min-w 22
+                             :action (lambda (node) (declare (ignore node))
+                                       (zoom-side2-terminal -1 app)
+                                       (focus-terminal app)))
+                    (control app 'ui-button :term-zoom-reset :label (%zoom-reset-label) :min-w 44
+                             :action (lambda (node) (declare (ignore node))
+                                       (set-side2-terminal-font-size :auto app)
+                                       (focus-terminal app)))
+                    (control app 'ui-button :term-zoom-in :label "+" :min-w 22
+                             :action (lambda (node) (declare (ignore node))
+                                       (zoom-side2-terminal 1 app)
+                                       (focus-terminal app)))
+                    (control app 'ui-badge :term-status :weight 1)))
       (when rename-bar (list rename-bar))
       (list (control app 'ui-hstack :term-chips)
             view
@@ -3687,19 +3625,22 @@ that were disconnected and not forgotten."
   ((led :initform *led-off* :accessor chip-led)
    (selected :initform nil :accessor chip-selected-p)))
 (defmethod ui-measure ((node host-chip) width height)
-  (values (+ 30 (measure-text (ui-label-text node) :font :ui)) 24))
+  (declare (ignore width height))
+  (values (+ 30 (measure-text (ui-label-text node) :font :ui)) (ui-control-height)))
 (defmethod ui-render ((node host-chip) canvas theme root)
   (let* ((x (ui-draw-x node root)) (y (ui-draw-y node root))
+         (w (ui-w node)) (h (ui-h node))
          (ramp (if (or (chip-selected-p node) (eq node (ui-hovered-node root)))
                    (theme-active-ramp theme)
                    (theme-chrome-ramp theme))))
-    (canvas-fill-bevel-rect canvas x y (ui-w node) (ui-h node) (bevel-ramp-base ramp)
-                            (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
-                            :sunken-p (chip-selected-p node))
+    (paint-bevel canvas x y w h (bevel-ramp-base ramp)
+                 (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
+                 :sunken-p (or (chip-selected-p node) (ui-pressed-p node)))
     (canvas-fill-rect canvas (+ x 6) (+ y 6) 12 12 (bevel-ramp-lo ramp))
     (canvas-fill-rect canvas (+ x 7) (+ y 7) 10 10 (chip-led node))
-    (canvas-draw-text canvas (ui-label-text node) (+ x 24) (+ y 4) (bevel-ramp-fg ramp)
-                      :font :ui)))
+    (with-widget-clip (canvas (+ x 22) y (max 0 (- w 24)) h)
+      (canvas-draw-text canvas (ui-label-text node) (+ x 24) (+ y 4) (bevel-ramp-fg ramp)
+                        :font :ui))))
 
 (defun host-detail (endpoint)
   "One line on ENDPOINT for the Hosts bar's status field."
@@ -3793,7 +3734,7 @@ that were disconnected and not forgotten."
     (control
      app 'ui-hstack :hosts-bar
      :children
-     (list (label "HOSTS")
+     (list (ui-lbl "HOSTS")
            (control app 'ui-hstack :hosts :padding 0)
            ;; Enter in the field adds the host, as the button does.
            (control app 'ui-text-input :host-name :min-w 120
@@ -3801,7 +3742,7 @@ that were disconnected and not forgotten."
            (action :host-add "+ ADD HOST" (lambda () (add-host app)))
            (action :host-reconnect "RECONNECT" (lambda () (reconnect-host app)))
            (action :host-disconnect "DISCONNECT" (lambda () (disconnect-host app)))
-           (control app 'status-badge :host-status :weight 1)))))
+           (control app 'ui-badge :host-status :weight 1)))))
 
 (defun build-sync-toggle (app)
   "The checkbox for pairing side2 Spaces with Activities. Unchecked unless the
@@ -3978,7 +3919,7 @@ In compact chrome mode the rows collapse behind :LAYOUT-TOGGLE."
                                                                   (action :layout-split-h "SPLIT H" :split-h)
                                                                   (action :layout-close-pane "CLOSE PANE" :close-pane)
                                                                   (action :layout-flip "FLIP" :flip)))
-                                   (control app 'status-badge :layout-status)))))
+                                   (control app 'ui-badge :layout-status)))))
       (control app 'ui-vstack :layout-bar :padding 0
                :children (list toggle buttons)))))
 
@@ -4039,7 +3980,7 @@ collapses are theirs to keep."
              (when (cddr row)
                (unless (gethash (first row) (auto-expanded app))
                  (setf (gethash (first row) (auto-expanded app)) t)
-                 (pushnew (first row) (generix.ui::tree-expanded tree)))
+                 (pushnew (first row) (tree-expanded tree)))
                (mapc #'visit (cddr row)))))
     (mapc #'visit rows)))
 
@@ -4091,26 +4032,26 @@ collapses are theirs to keep."
            (let ((agent (side2-prompt-agent prompt))
                  (open (eq (side2-prompt-status prompt) :open)))
              (append
-              (list (apply #'strip
+              (list (apply #'ui-row
                            (loop for object in (list prompt agent)
                                  when object
                                    collect (make-instance 'ui-presentation-chip :object object
                                                           :ptype (present-object object))))
-                    (label (format nil "~A asks:" (if agent (side2-agent-name agent) "An agent")))
-                    (make-instance 'wrapped-label
+                    (ui-lbl (format nil "~A asks:" (if agent (side2-agent-name agent) "An agent")))
+                    (make-instance 'ui-wrapped-label
                                    :text (display-text (side2-prompt-question prompt) 400)))
               (loop for option in (side2-prompt-options prompt) for index from 0
                     collect (let ((choice index))
-                              (button (format nil "~D   ~A" (1+ index) (display-text option 60))
+                              (ui-btn (format nil "~D   ~A" (1+ index) (display-text option 60))
                                       (lambda () (answer app prompt choice))
                                       :id (list :option index) :enabled-p open
                                       :primary (zerop index))))
-              (list (button "Dismiss question" (lambda () (answer app prompt -1))
+              (list (ui-btn "Dismiss question" (lambda () (answer app prompt -1))
                             :id :dismiss :enabled-p open)
-                    (label (if open "Your answer goes to the waiting agent."
-                               "Sending answer to side2d...")))))
-           (list (label "No agent is waiting on you.")
-                 (make-instance 'wrapped-label :text (note app))))))))
+                    (ui-lbl (if open "Your answer goes to the waiting agent."
+                                "Sending answer to side2d...")))))
+           (list (ui-lbl "No agent is waiting on you.")
+                 (make-instance 'ui-wrapped-label :text (note app))))))))
 
 (defun refresh (app)
   (when (fboundp 'side2-update-agent-unread-state)
@@ -4292,6 +4233,7 @@ In compact Master-Detail mode:
 
 (defmethod initialize-instance :after ((app mission-control-app)
                                        &key embedded on-pop-out (auto-claim-p nil auto-claim-supplied-p))
+  (declare (ignore auto-claim-p))
   (let* ((tree (control app 'side2-nav-tree :tree :headers '("Daemons / Spaces / Tabs / Panes")
                         :action (lambda (n) (pick-tree-row app (ui-value n)))))
          (agents (control app 'ui-table :agents :headers '("Agent" "State" "Detail")
@@ -4301,7 +4243,7 @@ In compact Master-Detail mode:
                                                          :key #'side2-prompt-session-id)))
                                       (when prompt (setf (selected-prompt app) prompt))
                                       (describe-selection app agent)))))
-         (status (column
+         (status (ui-col
                   (control app 'ui-table :terminals :headers '("Terminal" "Size" "Status")
                            :action (lambda (n) (describe-selection app (ui-value n))))
                   (control app 'ui-table :buffers :headers '("Buffer" "Revision" "State")
@@ -4313,13 +4255,13 @@ In compact Master-Detail mode:
                                      (refresh-card app))))
          (tabs (control app 'focusable-tab-view :tabs :min-w 120 :min-h 72
                         :titles (copy-list *tab-titles*)
-                        :children (append (mapcar #'scroller (list agents status prompts))
+                        :children (append (mapcar #'ui-scroll (list agents status prompts))
                                           (list (build-reviewer app) (build-terminal app)))))
          (card (make-instance 'ui-scroll-view :weight 1
                               :children (list (control app 'ui-vstack :card))))
-         (right (control app 'collapsible-split :right :orientation :vertical :fraction 1/2
+         (right (control app 'collapsible-split :right :orientation :vertical :ratio 1/2
                          :children (list tabs card)))
-         (outer (control app 'collapsible-split :outer :fraction 3/10 :weight 1
+         (outer (control app 'collapsible-split :outer :ratio 3/10 :weight 1
                          :on-reopen (lambda () (set-side2-nav-open app t))
                          :children (list (make-instance
                                           'ui-vstack :padding 0 :min-w 80
@@ -4342,10 +4284,10 @@ In compact Master-Detail mode:
                                                       (invoke-command 'side2-refresh endpoint))))
                                  (build-sync-toggle app)
                                  (build-hosts-toggle app)
-                                 (control app 'status-badge :link)
-                                 (control app 'status-badge :detail :weight 1)
+                                 (control app 'ui-badge :link)
+                                 (control app 'ui-badge :detail :weight 1)
                                  (build-compact-toggle app)))))
-    (when on-pop-out (ui-attach toolbar (button "POP OUT" on-pop-out :id :pop-out)))
+    (when on-pop-out (ui-attach toolbar (ui-btn "POP OUT" on-pop-out :id :pop-out)))
     (let ((body (control app 'ui-vstack :body :weight 1 :children
                          (list toolbar (build-hosts-bar app) (control app 'ui-hstack :chips) outer))))
       (unless embedded (ui-attach (ui-app-root app) body)))

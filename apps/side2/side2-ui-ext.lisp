@@ -453,13 +453,22 @@ Allocates 0 B when the model generation is unchanged."
 (defun %merge-status-dot (a b)
   (if (>= (%status-dot-rank a) (%status-dot-rank b)) a b))
 
-(defun %dot-color (dot)
-  (case dot
-    (:blocked *dot-color-blocked*)
-    (:working *dot-color-working*)
-    (:done-unread *dot-color-done-unread*)
-    (:idle *dot-color-idle*)
-    (otherwise 0)))
+(defun %dot-color (dot &optional theme selected)
+  "Resolve status dot RGBA color for DOT with guaranteed contrast against THEME's well or active selection."
+  (if theme
+      (let ((surface (if selected :active :well)))
+        (case dot
+          (:blocked     (theme-semantic-fg theme :err    :surface surface))
+          (:working     (theme-semantic-fg theme :accent :surface surface))
+          (:done-unread (theme-semantic-fg theme :ok     :surface surface))
+          (:idle        (theme-semantic-fg theme :muted  :surface surface))
+          (otherwise 0)))
+      (case dot
+        (:blocked *dot-color-blocked*)
+        (:working *dot-color-working*)
+        (:done-unread *dot-color-done-unread*)
+        (:idle *dot-color-idle*)
+        (otherwise 0))))
 
 (defun %terminal-has-open-prompt-p (terminal)
   "0 B check for an open prompt targeting TERMINAL's session id on its daemon."
@@ -606,17 +615,17 @@ and invalidate APP's nav tree so it repaints smoothly. Allocates 0 B on steady t
                      (clip-w (max 0 (- (+ (ui-draw-x row root) (ui-w row)) text-x 2))))
                 (canvas-fill-rect c (ui-draw-x row root) y (ui-w row) rh bg)
                 (when selected
-                  (generix.ui::paint-bevel c (ui-draw-x row root) y (ui-w row) rh
-                                           (bevel-ramp-base ar) (bevel-ramp-hi ar)
-                                           (bevel-ramp-lo ar) :bevel 1))
+                  (paint-bevel c (ui-draw-x row root) y (ui-w row) rh
+                               (bevel-ramp-base ar) (bevel-ramp-hi ar)
+                               (bevel-ramp-lo ar) :bevel 1))
                 (when branch
                   (canvas-draw-triangle c (+ x 7) (+ y (floor rh 2)) 4
                                         (if (generix.ui::tree-expanded-p table (ui-object row))
                                             :down :right)
                                         (if selected (bevel-ramp-fg ar) (theme-syn-kw theme))))
                 (when glyph
-                  (%paint-status-glyph c glyph-x text-y glyph (%dot-color dot) selected theme))
-                (generix.ui::with-widget-clip (c text-x y clip-w rh)
+                  (%paint-status-glyph c glyph-x text-y glyph (%dot-color dot theme selected) selected theme))
+                (with-widget-clip (c text-x y clip-w rh)
                   (let ((cell (first cells)))
                     (canvas-draw-text c (if (stringp cell) cell (princ-to-string cell))
                                       text-x text-y fg
@@ -827,7 +836,7 @@ via SIDE2-UPDATE-TAB-LAYOUT without modifying the layout or pane_name."
       (let* ((body (widget app :body))
              (root (or (and body (ui-root-of body)) (ui-app-root app))))
         (when root
-          (generix.ui::repair-root root)
+          (ui-repair-root root)
           (ui-invalidate root :layout t)))
       (when focus (%refocus-after-rename app)))))
 
@@ -848,7 +857,7 @@ via SIDE2-UPDATE-TAB-LAYOUT without modifying the layout or pane_name."
         (let* ((body (widget app :body))
                (root (or (and body (ui-root-of body)) (ui-app-root app))))
           (when root
-            (generix.ui::repair-root root)
+            (ui-repair-root root)
             (ui-invalidate root :layout t)))
         (%refocus-after-rename app)))))
 
@@ -865,7 +874,7 @@ via SIDE2-UPDATE-TAB-LAYOUT without modifying the layout or pane_name."
                               :action (lambda (node) (declare (ignore node))
                                         (cancel-rename-terminal app :focus t)))))
     (control app 'side2-rename-bar :term-rename-bar :visible-p nil :padding 2
-             :children (list (label "NAME:") input save-btn cancel-btn))))
+             :children (list (ui-lbl "NAME:") input save-btn cancel-btn))))
 
 (defun %ensure-rename-bar (app)
   (or (widget app :term-rename-bar)
@@ -894,12 +903,12 @@ with its current custom or display name."
               (setf (rename-bar-target bar) term
                     (ui-value input) initial
                     (ui-visible-p bar) t)
-              (setf (generix.ui::text-anchor input) 0)
-              (generix.ui::text-move input (length initial) t)
+              (ui-text-set-caret input 0 nil)
+              (ui-text-set-caret input (length initial) t)
               (let* ((body (widget app :body))
                      (root (or (and body (ui-root-of body)) (ui-app-root app))))
                 (when root
-                  (generix.ui::repair-root root)
+                  (ui-repair-root root)
                   (ui-invalidate root :layout t)
                   (ui-focus root input)))
               term)))))))

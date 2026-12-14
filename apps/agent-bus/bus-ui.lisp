@@ -29,12 +29,6 @@
 ;;; 1. Pure Formatting & Safe Helpers (No Allocations Inside ui-render)
 ;;; ---------------------------------------------------------------------------
 
-(defun %bus-play-sound (kind)
-  (let* ((pkg (find-package :generix.sound))
-         (fn (and pkg (find-symbol "PLAY-UI-SOUND" pkg))))
-    (when (and fn (fboundp fn))
-      (ignore-errors (funcall fn kind)))))
-
 (defun %bus-format-time (ut)
   (if (and (integerp ut) (plusp ut))
       (handler-case
@@ -72,7 +66,8 @@
       "-"))
 
 (defun %bus-status-palette (status theme)
-  "Return (VALUES BG-RGBA BORDER-RGBA FG-RGBA LABEL) for merge-train status pill."
+  "Return (VALUES BG-RGBA BORDER-RGBA FG-RGBA LABEL) for merge-train status pill.
+Uses theme-adaptive pill backgrounds and AUTO-CONTRAST-FG for dark & light themes."
   (let ((ar (generix.theme:theme-active-ramp theme))
         (well (generix.theme:theme-well-base theme)))
     (case status
@@ -80,34 +75,26 @@
                          (generix.theme:bevel-ramp-hi ar)
                          (generix.theme:bevel-ramp-fg ar)
                          "ACTIVE"))
-      (:queued   (values well
-                         (generix.theme:theme-syn-kw theme)
-                         (generix.theme:theme-syn-kw theme)
-                         "QUEUED"))
-      (:rebasing (values #x352B14FF
-                         (generix.theme:theme-warn-fg theme)
-                         (generix.theme:theme-warn-fg theme)
-                         "REBASING"))
-      (:testing  (values #x352B14FF
-                         (generix.theme:theme-warn-fg theme)
-                         (generix.theme:theme-warn-fg theme)
-                         "TESTING"))
-      (:ready    (values #x163122FF
-                         (generix.theme:theme-ok-fg theme)
-                         (generix.theme:theme-ok-fg theme)
-                         "READY"))
-      (:merged   (values #x163122FF
-                         (generix.theme:theme-ok-fg theme)
-                         (generix.theme:theme-ok-fg theme)
-                         "MERGED"))
-      (:blocked  (values #x461A22FF
-                         (generix.theme:theme-err-fg theme)
-                         (generix.theme:theme-err-fg theme)
-                         "BLOCKED"))
-      (:held     (values (generix.theme:theme-gutter-bg theme)
-                         (generix.theme:theme-muted-fg theme)
-                         (generix.theme:theme-muted-fg theme)
-                         "HELD"))
+      (:queued   (let ((kw (generix.theme:theme-semantic-fg theme :kw :surface :well)))
+                   (values well kw kw "QUEUED")))
+      (:rebasing (let ((bg (generix.theme:theme-warn-bg theme)))
+                   (values bg (generix.theme:theme-warn-fg theme)
+                           (generix.theme:auto-contrast-fg bg) "REBASING")))
+      (:testing  (let ((bg (generix.theme:theme-warn-bg theme)))
+                   (values bg (generix.theme:theme-warn-fg theme)
+                           (generix.theme:auto-contrast-fg bg) "TESTING")))
+      (:ready    (let ((bg (generix.theme:theme-ok-bg theme)))
+                   (values bg (generix.theme:theme-ok-fg theme)
+                           (generix.theme:auto-contrast-fg bg) "READY")))
+      (:merged   (let ((bg (generix.theme:theme-ok-bg theme)))
+                   (values bg (generix.theme:theme-ok-fg theme)
+                           (generix.theme:auto-contrast-fg bg) "MERGED")))
+      (:blocked  (let ((bg (generix.theme:theme-err-bg theme)))
+                   (values bg (generix.theme:theme-err-fg theme)
+                           (generix.theme:auto-contrast-fg bg) "BLOCKED")))
+      (:held     (let ((bg (generix.theme:theme-gutter-bg theme)))
+                   (values bg (generix.theme:theme-muted-fg theme)
+                           (generix.theme:auto-contrast-fg bg) "HELD")))
       (otherwise (values well
                          (generix.theme:theme-muted-fg theme)
                          (generix.theme:theme-well-fg theme)
@@ -148,7 +135,7 @@
        (handler-case
            (progn
              (generix.workbench:open-file-at-line app found 1)
-             (%bus-play-sound :click)
+             (generix.ui:ui-play-sound :click)
              (values t (format nil "Opened ~A in Workbench Editor" file-path)))
          (error ()
            (when generix.session:*active-session*
@@ -180,46 +167,7 @@
 ;;; 2. Custom Tactile Motif Widgets (Strictly 0 B Allocated in ui-render)
 ;;; ---------------------------------------------------------------------------
 
-;;; 2a. Global MCP Status LED Pill (dark sunken well)
-(defclass bus-status-led (generix.ui:ui-node)
-  ((online-p :initarg :online-p :initform nil :accessor led-online-p)
-   (alert-p  :initarg :alert-p  :initform nil :accessor led-alert-p)
-   (caption  :initarg :caption  :initform "MCP: STOPPED" :accessor led-caption))
-  (:default-initargs :min-w 210 :min-h 24))
-
-(defmethod generix.ui:ui-measure ((node bus-status-led) w h)
-  (declare (ignore w h))
-  (values (max (generix.ui:ui-min-w node)
-               (+ 28 (generix.canvas:measure-text (led-caption node) :font :mono-small)))
-          24))
-
-(defmethod generix.ui:ui-render ((node bus-status-led) canvas theme root)
-  (let* ((x (generix.ui:ui-draw-x node root))
-         (y (generix.ui:ui-draw-y node root))
-         (w (generix.ui:ui-w node))
-         (h (generix.ui:ui-h node))
-         (r (generix.theme:theme-chrome-ramp theme))
-         (dot-col (cond ((led-alert-p node) (generix.theme:theme-err-fg theme))
-                        ((led-online-p node) (generix.theme:theme-ok-fg theme))
-                        (t (generix.theme:theme-warn-fg theme))))
-         (txt-col (if (led-online-p node)
-                      (generix.theme:theme-ok-fg theme)
-                      (generix.theme:theme-well-fg theme))))
-    (generix.canvas:canvas-fill-bevel-rect
-     canvas x y w h
-     (generix.theme:theme-well-base theme)
-     (generix.theme:bevel-ramp-hi r)
-     (generix.theme:bevel-ramp-lo r)
-     :bevel 1 :sunken-p t)
-    (generix.canvas:with-canvas-clip (canvas (+ x 3) (+ y 2) (max 0 (- w 6)) (max 0 (- h 4)))
-      (let ((ly (+ y (floor (- h 8) 2))))
-        (generix.canvas:canvas-fill-rect canvas (+ x 6) ly 8 8 #x0D1116FF)
-        (generix.canvas:canvas-fill-rect canvas (+ x 7) (+ ly 1) 6 6 dot-col)
-        (generix.canvas:canvas-draw-text canvas (led-caption node) (+ x 19)
-                                         (+ y (max 2 (floor (- h 14) 2)))
-                                         txt-col :font :mono-small)))))
-
-;;; 2b. Tactile Motif Section Header Bar (chrome title + dark count badge)
+;;; 2a. Tactile Motif Section Header Bar (chrome title + sunken-well count badge)
 (defclass bus-section-bar (generix.ui:ui-node)
   ((title :initarg :title :initform "" :accessor section-bar-title)
    (badge :initarg :badge :initform "" :accessor section-bar-badge)
@@ -228,7 +176,7 @@
 
 (defmethod generix.ui:ui-measure ((node bus-section-bar) w h)
   (declare (ignore h))
-  (values (max (generix.ui:ui-min-w node) w) 24))
+  (values (max (generix.ui:ui-min-w node) w) (generix.ui:ui-control-height)))
 
 (defmethod generix.ui:ui-render ((node bus-section-bar) canvas theme root)
   (let* ((x (generix.ui:ui-draw-x node root))
@@ -237,21 +185,21 @@
          (h (generix.ui:ui-h node))
          (r (generix.theme:theme-chrome-ramp theme))
          (badge (section-bar-badge node)))
-    (generix.canvas:canvas-fill-bevel-rect
+    (generix.ui:paint-bevel
      canvas x y w h
      (generix.theme:bevel-ramp-base r)
      (generix.theme:bevel-ramp-hi r)
      (generix.theme:bevel-ramp-lo r)
      :bevel 1)
-    (generix.canvas:with-canvas-clip (canvas (+ x 4) y (max 0 (- w 8)) h)
-      ;; Dark ink on raised mid-light slate chrome!
+    (generix.ui:with-widget-clip (canvas (+ x 4) y (max 0 (- w 8)) h)
+      ;; Contrast-checked chrome ink on raised chrome bar.
       (generix.canvas:canvas-draw-text canvas (section-bar-title node) (+ x 6) (+ y 4)
                                        (generix.theme:bevel-ramp-fg r) :font :ui-bold)
       (when (and (stringp badge) (plusp (length badge)))
         (let* ((bw (+ 12 (generix.canvas:measure-text badge :font :mono-small)))
                (bx (- (+ x w) bw 4)))
           (when (> bx (+ x 90))
-            (generix.canvas:canvas-fill-bevel-rect
+            (generix.ui:paint-bevel
              canvas bx (+ y 3) bw (- h 6)
              (generix.theme:theme-well-base theme)
              (generix.theme:bevel-ramp-hi r)
@@ -259,7 +207,7 @@
              :bevel 1 :sunken-p t)
             (generix.canvas:canvas-draw-text
              canvas badge (+ bx 6) (+ y 5)
-             (generix.ui:theme-role-color theme (section-bar-badge-role node))
+             (generix.ui:theme-role-color theme (section-bar-badge-role node) :well)
              :font :mono-small)))))))
 
 ;;; 2c. Ordered Merge Train Queue List with Colored Status Pills
@@ -349,15 +297,15 @@
          (h (generix.ui:ui-h mq))
          (r (generix.theme:theme-chrome-ramp theme)))
     (generix.canvas:canvas-fill-rect canvas x y w h (generix.theme:theme-well-base theme))
-    ;; Column header strip (raised chrome with dark ink)
+    ;; Column header strip (raised chrome with contrast-checked ink)
     (multiple-value-bind (x0 w0 x1 w1 x2 w2 x3 w3 x4 w4 x5 w5) (%mq-col-bounds x w)
       (flet ((hdr (hx hw lbl)
-               (generix.canvas:canvas-fill-bevel-rect
+               (generix.ui:paint-bevel
                 canvas hx y hw 24
                 (generix.theme:bevel-ramp-base r)
                 (generix.theme:bevel-ramp-hi r)
                 (generix.theme:bevel-ramp-lo r) :bevel 1)
-               (generix.canvas:with-canvas-clip (canvas (+ hx 3) y (max 0 (- hw 6)) 24)
+               (generix.ui:with-widget-clip (canvas (+ hx 3) y (max 0 (- hw 6)) 24)
                  (generix.canvas:canvas-draw-text canvas lbl (+ hx 5) (+ y 4)
                                                   (generix.theme:bevel-ramp-fg r) :font :ui-bold))))
         (hdr x0 w0 "#")
@@ -380,7 +328,6 @@
          (h (generix.ui:ui-h row))
          (sel-p (eql (generix.ui:ui-value mq) (generix.ui:ui-object row)))
          (hov-p (eq row (generix.ui:ui-hovered-node root)))
-         (r (generix.theme:theme-chrome-ramp theme))
          (ar (generix.theme:theme-active-ramp theme))
          (bg (cond (sel-p (generix.theme:theme-cur-line-bg theme))
                    (hov-p (generix.theme:theme-cur-line-bg theme))
@@ -389,22 +336,22 @@
          (fg (generix.theme:theme-well-fg theme)))
     (generix.canvas:canvas-fill-rect canvas x y w h bg)
     (when sel-p
-      ;; Left crimson indicator stripe + bright highlight outline (keeps dark well readable!)
+      ;; Left accent indicator stripe + highlight outline (keeps well readable)
       (generix.canvas:canvas-fill-rect canvas x y 4 h (generix.theme:bevel-ramp-base ar))
       (generix.canvas:canvas-stroke-rect canvas x y w h 1 (generix.theme:bevel-ramp-hi ar)))
-    (generix.canvas:canvas-fill-rect canvas x (+ y h -1) w 1 (generix.theme:bevel-ramp-lo r))
+    (generix.canvas:canvas-fill-rect canvas x (+ y h -1) w 1 (generix.theme:theme-hairline theme))
     (multiple-value-bind (x0 w0 x1 w1 x2 w2 x3 w3 x4 w4 x5 w5) (%mq-col-bounds x w)
       (let ((ty (+ y (max 2 (floor (- h 14) 2)))))
         ;; # rank
-        (generix.canvas:with-canvas-clip (canvas (+ x0 4) y (max 0 (- w0 6)) h)
+        (generix.ui:with-widget-clip (canvas (+ x0 4) y (max 0 (- w0 6)) h)
           (generix.canvas:canvas-draw-text canvas (%mq-col-rank row) (+ x0 7) ty
                                            (generix.theme:theme-syn-num theme) :font :mono-small))
         ;; Branch
-        (generix.canvas:with-canvas-clip (canvas (+ x1 4) y (max 0 (- w1 8)) h)
+        (generix.ui:with-widget-clip (canvas (+ x1 4) y (max 0 (- w1 8)) h)
           (generix.canvas:canvas-draw-text canvas (%mq-col-branch row) (+ x1 6) ty
                                            fg :font (if sel-p :mono-bold :mono-small)))
         ;; Agent
-        (generix.canvas:with-canvas-clip (canvas (+ x2 4) y (max 0 (- w2 8)) h)
+        (generix.ui:with-widget-clip (canvas (+ x2 4) y (max 0 (- w2 8)) h)
           (generix.canvas:canvas-draw-text canvas (%mq-col-agent row) (+ x2 6) ty
                                            (generix.theme:theme-syn-kw theme) :font :mono-small))
         ;; Colored Status Pill!
@@ -416,13 +363,13 @@
                  (tw (generix.canvas:measure-text plbl :font :mono-small)))
             (generix.canvas:canvas-fill-rect canvas px py pw ph pbg)
             (generix.canvas:canvas-stroke-rect canvas px py pw ph 1 pbd)
-            (generix.canvas:with-canvas-clip (canvas (+ px 2) py (max 0 (- pw 4)) ph)
+            (generix.ui:with-widget-clip (canvas (+ px 2) py (max 0 (- pw 4)) ph)
               (generix.canvas:canvas-draw-text canvas plbl
                                                (+ px (max 3 (floor (- pw tw) 2)))
                                                (+ py (max 1 (floor (- ph 13) 2)))
                                                pfg :font :mono-small))))
         ;; Ahead/Behind
-        (generix.canvas:with-canvas-clip (canvas (+ x4 4) y (max 0 (- w4 8)) h)
+        (generix.ui:with-widget-clip (canvas (+ x4 4) y (max 0 (- w4 8)) h)
           (generix.canvas:canvas-draw-text
            canvas (%mq-col-ab row) (+ x4 6) ty
            (if (%mq-col-ab-behind-p row)
@@ -430,7 +377,7 @@
                (generix.theme:theme-ok-fg theme))
            :font :mono-small))
         ;; Overlaps
-        (generix.canvas:with-canvas-clip (canvas (+ x5 4) y (max 0 (- w5 8)) h)
+        (generix.ui:with-widget-clip (canvas (+ x5 4) y (max 0 (- w5 8)) h)
           (generix.canvas:canvas-draw-text
            canvas (%mq-col-overlaps row) (+ x5 6) ty
            (if (plusp (%mq-col-overlap-count row))
@@ -447,7 +394,7 @@
     ((and (eq phase :press) (= button 272))
      (let ((mq (%mq-row-owner row)))
        (setf (generix.ui:ui-value mq) (generix.ui:ui-object row))
-       (%bus-play-sound :click)
+       (generix.ui:ui-play-sound :click)
        (generix.ui:ui-invalidate mq)
        (when (generix.ui:ui-action mq) (funcall (generix.ui:ui-action mq) mq))
        t))
@@ -470,7 +417,7 @@
             (let* ((next (max 0 (min (1- (length rows)) (+ (or cur 0) delta))))
                    (row (nth next rows)))
               (setf (generix.ui:ui-value mq) (generix.ui:ui-object row))
-              (%bus-play-sound :click)
+              (generix.ui:ui-play-sound :click)
               (generix.ui:ui-invalidate mq)
               (when (generix.ui:ui-action mq) (funcall (generix.ui:ui-action mq) mq))
               t)))))))
@@ -552,11 +499,11 @@
     (when sel-p
       (generix.canvas:canvas-fill-rect canvas x y 3 h (generix.theme:bevel-ramp-base ar)))
     (multiple-value-bind (tag tag-col) (%bus-event-kind-badge (%tap-kind row) theme)
-      (generix.canvas:with-canvas-clip (canvas (+ x 4) y (max 0 (- w 8)) h)
+      (generix.ui:with-widget-clip (canvas (+ x 4) y (max 0 (- w 8)) h)
         (generix.canvas:canvas-draw-text canvas (%tap-time-str row) (+ x 6) ty
                                          (generix.theme:theme-muted-fg theme) :font :mono-small)
         (generix.canvas:canvas-draw-text canvas tag (+ x 68) ty tag-col :font :mono-small)
-        (generix.canvas:with-canvas-clip (canvas (+ x 124) y 96 h)
+        (generix.ui:with-widget-clip (canvas (+ x 124) y 96 h)
           (generix.canvas:canvas-draw-text canvas (%tap-source-str row) (+ x 124) ty
                                            (generix.theme:theme-syn-num theme) :font :mono-small))
         (let ((sx (+ x 226)))
@@ -572,7 +519,7 @@
   (when (and (eq phase :press) (= button 272))
     (let ((tap (%tap-row-owner row)))
       (setf (generix.ui:ui-value tap) (generix.ui:ui-object row))
-      (%bus-play-sound :click)
+      (generix.ui:ui-play-sound :click)
       (generix.ui:ui-invalidate tap)
       (when (generix.ui:ui-action tap) (funcall (generix.ui:ui-action tap) tap))
       t)))
@@ -718,55 +665,34 @@
                 "CLEAR")
             (section-bar-badge-role bar) (if (plusp count) :err :ok)))
     (when box
-      (cond
-        (overlaps
-         (dolist (ov overlaps)
-           (let* ((file (overlap-file ov))
-                  (wts (overlap-worktrees ov))
-                  (wt-str (format nil "<-  ~{~A~^, ~}" wts))
-                  (f-copy file)
-                  (r-copy repo)
-                  (ov-obj ov))
-             (push (make-instance 'generix.ui:ui-hstack :padding 2 :gap 6
-                     :children
-                     (list (make-instance 'generix.ui:ui-label :text "[!]" :font :mono-small
-                                          :color-role :err :min-w 28)
-                           (make-instance 'generix.ui:ui-button
-                             :text f-copy :object ov-obj :ptype 'worktree-overlap :min-w 140
-                             :action (lambda (n)
-                                       (declare (ignore n))
-                                       (multiple-value-bind (ok msg)
-                                           (%bus-open-file-in-editor app r-copy f-copy)
-                                         (%bus-set-feedback state msg (if ok :ok :warn)))))
-                           (make-instance 'generix.ui:ui-label :text wt-str :font :mono-small
-                                          :color-role :warn :weight 1)))
-                   rows))))
-        (fallback
-         (dolist (pair fallback)
-           (let* ((file (car pair))
-                  (wts (cdr pair))
-                  (wt-str (format nil "<-  ~{~A~^, ~}" wts))
-                  (f-copy file)
-                  (r-copy repo))
-             (push (make-instance 'generix.ui:ui-hstack :padding 2 :gap 6
-                     :children
-                     (list (make-instance 'generix.ui:ui-label :text "[!]" :font :mono-small
-                                          :color-role :err :min-w 28)
-                           (make-instance 'generix.ui:ui-button
-                             :text f-copy :min-w 140
-                             :action (lambda (n)
-                                       (declare (ignore n))
-                                       (multiple-value-bind (ok msg)
-                                           (%bus-open-file-in-editor app r-copy f-copy)
-                                         (%bus-set-feedback state msg (if ok :ok :warn)))))
-                           (make-instance 'generix.ui:ui-label :text wt-str :font :mono-small
-                                          :color-role :warn :weight 1)))
-                   rows))))
-        (t
-         (push (make-instance 'generix.ui:ui-label
-                 :text "Zero file overlaps across active worktrees -- safe to merge in order."
-                 :font :mono-small :color-role :ok)
-               rows)))
+      (flet ((make-overlap-row (file wts ov-obj)
+               (let ((f-copy file)
+                     (r-copy repo)
+                     (wt-str (format nil "<-  ~{~A~^, ~}" wts)))
+                 (generix.ui:ui-row :padding 2 :gap 6
+                   (make-instance 'generix.ui:ui-status-led :state :err :shape :circle :size 8)
+                   (apply #'generix.ui:ui-btn f-copy
+                          (lambda ()
+                            (multiple-value-bind (ok msg)
+                                (%bus-open-file-in-editor app r-copy f-copy)
+                              (%bus-set-feedback state msg (if ok :ok :warn))))
+                          :min-w 140 :hint "Open overlapping file in Workbench Editor"
+                          (when ov-obj (list :object ov-obj :ptype 'worktree-overlap)))
+                   (generix.ui:ui-lbl wt-str :font :mono-small :color-role :warn :weight 1)))))
+        (cond
+          (overlaps
+           (dolist (ov overlaps)
+             (push (make-overlap-row (overlap-file ov) (overlap-worktrees ov) ov) rows)))
+          (fallback
+           (dolist (pair fallback)
+             (push (make-overlap-row (car pair) (cdr pair) nil) rows)))
+          (t
+           (push (generix.ui:ui-row :padding 2 :gap 6
+                   (make-instance 'generix.ui:ui-status-led :state :ok :shape :circle :size 8)
+                   (generix.ui:ui-lbl
+                    "Zero file overlaps across active worktrees -- safe to merge in order."
+                    :font :mono-small :color-role :ok :weight 1))
+                 rows))))
       (generix.ui:ui-rebuild-children box (nreverse rows)))))
 
 (defun %bus-update-agent-inspector (state)
@@ -860,9 +786,8 @@
                           (null cur)
                           (and cur (string-equal (car pair) cur)))))
         (when btn
-          (setf (slot-value btn 'generix.ui::latched) active-p
-                (slot-value btn 'generix.ui::primary) active-p)
-          (generix.ui:ui-invalidate btn))))))
+          (setf (generix.ui:ui-button-latched-p btn) active-p
+                (generix.ui:ui-button-primary-p btn) active-p))))))
 
 (defun %bus-sync-subview-buttons (state)
   (let ((cur (bus-ui-subview state)))
@@ -872,9 +797,8 @@
       (let ((btn (cdr pair))
             (active-p (eq cur (car pair))))
         (when btn
-          (setf (slot-value btn 'generix.ui::latched) active-p
-                (slot-value btn 'generix.ui::primary) active-p)
-          (generix.ui:ui-invalidate btn))))
+          (setf (generix.ui:ui-button-latched-p btn) active-p
+                (generix.ui:ui-button-primary-p btn) active-p))))
     (when (bus-ui-view-merge-train state)
       (setf (generix.ui:ui-visible-p (bus-ui-view-merge-train state)) (eq cur :merge-train)))
     (when (bus-ui-view-agents state)
@@ -929,17 +853,20 @@
               (cond ((plusp blocked-n) (format nil "!~D" blocked-n))
                     ((plusp (length queue)) (format nil "~D" (length queue)))
                     (t nil)))
-        ;; Update header MCP LED pill
+        ;; Update header MCP LED badge
         (let ((led (bus-ui-led-widget state)))
           (when led
-            (setf (led-online-p led) online-p
-                  (led-alert-p led) (plusp blocked-n)
-                  (led-caption led)
+            (setf (generix.ui:ui-badge-led-role led)
+                  (cond ((plusp blocked-n) :err)
+                        (online-p :ok)
+                        (t :warn))
+                  (generix.ui:ui-badge-color-role led)
+                  (if online-p :ok :well)
+                  (generix.ui:ui-badge-caption led)
                   (format nil "MCP: ~A · ~D tool~:P · ~D agent~:P"
                           (if online-p "ONLINE" "STOPPED")
                           (length all-tools)
-                          (length agents)))
-            (generix.ui:ui-invalidate led)))
+                          (length agents)))))
         ;; Update View 1: Merge Train queue
         (let ((mq (bus-ui-mq-list state))
               (prev-id (let ((v (and (bus-ui-mq-list state) (generix.ui:ui-value (bus-ui-mq-list state)))))
@@ -1069,7 +996,7 @@
     (when state
       (setf (bus-ui-subview state) subview)
       (%bus-sync-subview-buttons state)
-      (%bus-play-sound :click)
+      (generix.ui:ui-play-sound :click)
       (generix.ui:ui-invalidate (generix.ui:ui-app-root app) :layout t)
       subview)))
 
@@ -1092,7 +1019,7 @@
                                  (format nil "Claimed ~A (~A) as ACTIVE on Merge Train."
                                          (train-entry-branch claimed) (train-entry-id claimed))
                                  :ok)
-              (%bus-play-sound :click))
+              (generix.ui:ui-play-sound :click))
             (%bus-set-feedback state "No eligible queued entry available to claim." :warn))
         (agent-bus-refresh-ui app :scan-git-p nil)))))
 
@@ -1108,7 +1035,7 @@
                                    (format nil "Promoted ~A up in Merge Train." (train-entry-branch entry))
                                    (format nil "~A is already at the head of the queue." (train-entry-branch entry)))
                                (if ok :ok :muted))
-            (%bus-play-sound :click)
+            (generix.ui:ui-play-sound :click)
             (agent-bus-refresh-ui app :scan-git-p nil))
           (%bus-set-feedback state "Select a Merge Train entry to promote." :warn)))))
 
@@ -1124,7 +1051,7 @@
                                    (format nil "Demoted ~A down in Merge Train." (train-entry-branch entry))
                                    (format nil "~A is already at the tail of the queue." (train-entry-branch entry)))
                                (if ok :ok :muted))
-            (%bus-play-sound :click)
+            (generix.ui:ui-play-sound :click)
             (agent-bus-refresh-ui app :scan-git-p nil))
           (%bus-set-feedback state "Select a Merge Train entry to demote." :warn)))))
 
@@ -1141,7 +1068,7 @@
                                          (train-entry-branch updated)
                                          (%bus-kw-label (train-entry-status updated)))
                                  (if (eq :held (train-entry-status updated)) :warn :ok)))
-            (%bus-play-sound :click)
+            (generix.ui:ui-play-sound :click)
             (agent-bus-refresh-ui app :scan-git-p nil))
           (%bus-set-feedback state "Select a Merge Train entry to hold or resume." :warn)))))
 
@@ -1158,7 +1085,7 @@
                                            (format nil "Rebased ~A onto main." (train-entry-branch entry))
                                            (format nil "Rebase blocked for ~A." (train-entry-branch entry))))
                                (if ok :ok :err))
-            (%bus-play-sound :click)
+            (generix.ui:ui-play-sound :click)
             (agent-bus-refresh-ui app :scan-git-p nil))
           (%bus-set-feedback state "Select a Merge Train entry to rebase onto main." :warn)))))
 
@@ -1186,7 +1113,7 @@
                                                 (format nil "Merged ~A into main." branch)
                                                 (format nil "Merge failed for ~A." branch)))
                                     (if ok :ok :err))
-                 (%bus-play-sound :click)
+                 (generix.ui:ui-play-sound :click)
                  (agent-bus-refresh-ui app :scan-git-p nil)))))
           (%bus-set-feedback state "Select a Merge Train entry to merge into main." :warn)))))
 
@@ -1203,7 +1130,7 @@
                                    (format nil "Removed ~A from Merge Train." branch)
                                    (format nil "Could not remove ~A." branch))
                                (if ok :warn :err))
-            (%bus-play-sound :click)
+            (generix.ui:ui-play-sound :click)
             (agent-bus-refresh-ui app :scan-git-p nil))
           (%bus-set-feedback state "Select a Merge Train entry to remove." :warn)))))
 
@@ -1227,7 +1154,7 @@
                                 (format nil "Enqueued ~A onto Merge Train (~A)."
                                         (wt-branch wt) (train-entry-id entry))
                                 :ok)
-             (%bus-play-sound :click)
+             (generix.ui:ui-play-sound :click)
              (agent-bus-refresh-ui app :scan-git-p nil))))))))
 
 (defun %bus-action-toggle-mcp (app)
@@ -1244,14 +1171,14 @@
                                    (format nil "Listening on ~A" (agent-bus-socket-path))
                                    :ok)))
         (error (c) (%bus-set-feedback state (princ-to-string c) :err)))
-      (%bus-play-sound :click)
+      (generix.ui:ui-play-sound :click)
       (agent-bus-refresh-ui app :scan-git-p nil))))
 
 (defun %bus-action-set-ns (app ns)
   (let ((state (agent-bus-ui-state app)))
     (when state
       (setf (bus-ui-ns-filter state) ns)
-      (%bus-play-sound :click)
+      (generix.ui:ui-play-sound :click)
       (agent-bus-refresh-ui app :scan-git-p nil))))
 
 (defun %bus-action-jump-agent-to-train (app)
@@ -1277,32 +1204,35 @@
 ;;; 5. Super-Workbench Mode Builders, Polling (0 B Idle) & Registration
 ;;; ---------------------------------------------------------------------------
 
-(defun %bus-btn (id label fn &key primary (enabled-p t))
-  (make-instance 'generix.ui:ui-button
-    :id id :text label :primary primary :enabled-p enabled-p
-    :action (lambda (n) (declare (ignore n)) (funcall fn))))
-
-(defun %bus-scroller (child &key (weight 1) (min-h 90))
-  (make-instance 'generix.ui:ui-scroll-view :weight weight :min-h min-h :children (list child)))
-
 (defun build-agent-bus-header (app)
   (let* ((state (%ensure-bus-ui-state app))
-         (b-merge  (%bus-btn :bus-tab-merge  "Merge Train"       (lambda () (agent-bus-select-subview app :merge-train))))
-         (b-agents (%bus-btn :bus-tab-agents "Agents & Sessions" (lambda () (agent-bus-select-subview app :agents))))
-         (b-mcp    (%bus-btn :bus-tab-mcp    "MCP Bus & Tap"     (lambda () (agent-bus-select-subview app :mcp-tap))))
-         (led      (make-instance 'bus-status-led :id :bus-mcp-led :caption "MCP: STOPPED"))
-         (b-ref    (%bus-btn :bus-refresh    "Refresh"
-                             (lambda ()
-                               (%bus-play-sound :click)
-                               (agent-bus-refresh-ui app :refresh-proc-p t :scan-git-p t)
-                               (%bus-set-feedback state "Refreshed worktrees, agents, tools, and events." :ok)))))
+         (b-merge  (generix.ui:ui-btn "Merge Train"
+                     (lambda () (agent-bus-select-subview app :merge-train))
+                     :id :bus-tab-merge :hint "Ordered worktree merge train & conflict radar"
+                     :active-fn (lambda () (eq (bus-ui-subview state) :merge-train))))
+         (b-agents (generix.ui:ui-btn "Agents & Sessions"
+                     (lambda () (agent-bus-select-subview app :agents))
+                     :id :bus-tab-agents :hint "Live harness and MCP agent switchboard"
+                     :active-fn (lambda () (eq (bus-ui-subview state) :agents))))
+         (b-mcp    (generix.ui:ui-btn "MCP Bus & Tap"
+                     (lambda () (agent-bus-select-subview app :mcp-tap))
+                     :id :bus-tab-mcp :hint "Global MCP tool catalog and live event tap"
+                     :active-fn (lambda () (eq (bus-ui-subview state) :mcp-tap))))
+         (led      (make-instance 'generix.ui:ui-badge
+                     :id :bus-mcp-led :surface :sunken-well :led-role :warn :color-role :well
+                     :caption "MCP: STOPPED" :min-w 210 :min-h 24
+                     :hint "Global Generix MCP Switchboard status"))
+         (b-ref    (generix.ui:ui-btn "Refresh"
+                     (lambda ()
+                       (agent-bus-refresh-ui app :refresh-proc-p t :scan-git-p t)
+                       (%bus-set-feedback state "Refreshed worktrees, agents, tools, and events." :ok))
+                     :id :bus-refresh :hint "Rescan worktrees, /proc harnesses, tools, and events")))
     (setf (bus-ui-tab-merge-btn state) b-merge
           (bus-ui-tab-agents-btn state) b-agents
           (bus-ui-tab-mcp-btn state) b-mcp
           (bus-ui-led-widget state) led)
     (%bus-sync-subview-buttons state)
-    (make-instance 'generix.ui:ui-hstack :padding 0 :gap 4
-      :children (list b-merge b-agents b-mcp led b-ref))))
+    (generix.ui:ui-row :padding 0 :gap 4 b-merge b-agents b-mcp led b-ref)))
 
 (defun %build-merge-train-view (app state)
   (let* ((mq-bar (make-instance 'bus-section-bar :id :bus-mq-bar
@@ -1310,44 +1240,42 @@
          (mq-list (make-instance 'bus-merge-queue :id :bus-merge-queue
                     :action (lambda (n) (declare (ignore n)) (%bus-update-mq-detail state))
                     :on-inspect (lambda (obj) (%bus-inspect-in-workbench app obj))))
-         (mq-detail (make-instance 'generix.ui:ui-label :id :bus-mq-detail
-                      :font :mono-small :color-role :well :text "" :weight 1))
-         (mq-toolbar (make-instance 'generix.ui:ui-hstack :raised-p t :gap 4 :padding 4
-                       :children
-                       (list (%bus-btn :bus-btn-claim   "Claim Next"    (lambda () (%bus-action-claim-next app)) :primary t)
-                             (%bus-btn :bus-btn-promote "Promote ^"     (lambda () (%bus-action-promote app)))
-                             (%bus-btn :bus-btn-demote  "Demote v"      (lambda () (%bus-action-demote app)))
-                             (%bus-btn :bus-btn-hold    "Hold / Resume" (lambda () (%bus-action-toggle-hold app)))
-                             (%bus-btn :bus-btn-rebase  "Rebase main"   (lambda () (%bus-action-rebase app)))
-                             (%bus-btn :bus-btn-merge   "Merge -> main" (lambda () (%bus-action-merge-confirm app)))
-                             (%bus-btn :bus-btn-remove  "Remove"        (lambda () (%bus-action-remove app))))))
-         (top-pane (make-instance 'generix.ui:ui-vstack :gap 4 :padding 2 :min-h 170
-                     :children
-                     (list mq-bar
-                           mq-toolbar
-                           (%bus-scroller mq-list :weight 1 :min-h 100)
-                           (make-instance 'generix.ui:ui-hstack :well-p t :padding 4 :gap 4
-                             :children (list mq-detail)))))
+         (mq-detail (generix.ui:ui-lbl "" :id :bus-mq-detail
+                      :font :mono-small :color-role :well :weight 1))
+         (mq-toolbar (generix.ui:ui-toolbar :raised-p t
+                       (generix.ui:ui-btn "Claim Next"    (lambda () (%bus-action-claim-next app)) :id :bus-btn-claim :primary t :hint "Claim next queued entry as ACTIVE")
+                       (generix.ui:ui-btn "Promote ^"     (lambda () (%bus-action-promote app))    :id :bus-btn-promote :hint "Move selected entry up in merge order")
+                       (generix.ui:ui-btn "Demote v"      (lambda () (%bus-action-demote app))     :id :bus-btn-demote :hint "Move selected entry down in merge order")
+                       (generix.ui:ui-btn "Hold / Resume" (lambda () (%bus-action-toggle-hold app)) :id :bus-btn-hold :hint "Pause or resume selected entry")
+                       (generix.ui:ui-btn "Rebase main"   (lambda () (%bus-action-rebase app))     :id :bus-btn-rebase :hint "Rebase selected worktree onto main")
+                       (generix.ui:ui-btn "Merge -> main" (lambda () (%bus-action-merge-confirm app)) :id :bus-btn-merge :hint "Confirm and merge selected branch into main")
+                       (generix.ui:ui-btn "Remove"        (lambda () (%bus-action-remove app))     :id :bus-btn-remove :hint "Remove selected entry from merge train")))
+         (top-pane (generix.ui:ui-col :gap 4 :padding 2 :min-h 170
+                     mq-bar
+                     mq-toolbar
+                     (generix.ui:ui-scroll mq-list :weight 1 :min-h 100)
+                     (generix.ui:ui-status-bar mq-detail)))
          ;; Bottom-left: File-Overlap Conflict Radar (dark sunken well)
          (radar-bar (make-instance 'bus-section-bar :id :bus-radar-bar
                       :title "FILE-OVERLAP CONFLICT RADAR" :badge "CLEAR" :badge-role :ok))
-         (radar-box (make-instance 'generix.ui:ui-vstack :id :bus-radar-box :well-p t :gap 4 :padding 6))
-         (radar-pane (make-instance 'generix.ui:ui-vstack :gap 4 :padding 2 :min-w 260
-                       :children (list radar-bar (%bus-scroller radar-box :weight 1 :min-h 110))))
+         (radar-box (generix.ui:ui-well :id :bus-radar-box :gap 4 :padding 6))
+         (radar-pane (generix.ui:ui-col :gap 4 :padding 2 :min-w 260
+                       radar-bar (generix.ui:ui-scroll radar-box :weight 1 :min-h 110)))
          ;; Bottom-right: Active Repo Worktrees + 1-click Enqueue
          (wt-bar (make-instance 'bus-section-bar :id :bus-wt-bar
                    :title "ACTIVE REPO WORKTREES" :badge "0 WT" :badge-role :num))
          (wt-tbl (make-instance 'generix.ui:ui-table :id :bus-worktrees-table
                    :headers '("Worktree" "Branch" "SHA" "Dirty" "Touched")
                    :column-weights '(3 3 2 1 4)))
-         (wt-toolbar (make-instance 'generix.ui:ui-hstack :raised-p t :gap 4 :padding 4
-                       :children
-                       (list (%bus-btn :bus-btn-enqueue "+ Enqueue Selected"
-                                       (lambda () (%bus-action-enqueue-worktree app)) :primary t)
-                             (%bus-btn :bus-btn-inspect-wt "Inspect Worktree"
-                                       (lambda () (%bus-inspect-in-workbench app (generix.ui:ui-value wt-tbl)))))))
-         (wt-pane (make-instance 'generix.ui:ui-vstack :gap 4 :padding 2 :min-w 300
-                    :children (list wt-bar wt-toolbar (%bus-scroller wt-tbl :weight 1 :min-h 110))))
+         (wt-toolbar (generix.ui:ui-toolbar :raised-p t
+                       (generix.ui:ui-btn "+ Enqueue Selected"
+                         (lambda () (%bus-action-enqueue-worktree app))
+                         :id :bus-btn-enqueue :primary t :hint "Add selected worktree to merge train")
+                       (generix.ui:ui-btn "Inspect Worktree"
+                         (lambda () (%bus-inspect-in-workbench app (generix.ui:ui-value wt-tbl)))
+                         :id :bus-btn-inspect-wt :hint "Inspect selected worktree in Workbench")))
+         (wt-pane (generix.ui:ui-col :gap 4 :padding 2 :min-w 300
+                    wt-bar wt-toolbar (generix.ui:ui-scroll wt-tbl :weight 1 :min-h 110)))
          (bottom-split (make-instance 'generix.ui:ui-split-pane :orientation :horizontal
                          :sash-position 440 :min-h 150
                          :children (list radar-pane wt-pane)))
@@ -1361,55 +1289,51 @@
           (bus-ui-radar-list-box state) radar-box
           (bus-ui-wt-section-bar state) wt-bar
           (bus-ui-wt-table state) wt-tbl)
-    (make-instance 'generix.ui:ui-vstack :id :bus-view-merge-train :padding 0 :gap 4 :weight 1
-      :children (list main-split))))
+    (generix.ui:ui-col :id :bus-view-merge-train :padding 0 :gap 4 :weight 1 main-split)))
 
 (defun %build-agents-view (app state)
-  (let* ((sum-lbl (make-instance 'generix.ui:ui-label :id :bus-agents-summary
-                    :font :mono-small :color-role :kw :text "Total: 0" :weight 1))
-         (top-bar (make-instance 'generix.ui:ui-hstack :raised-p t :gap 6 :padding 4
-                    :children
-                    (list (make-instance 'generix.ui:ui-hstack :well-p t :padding 3 :weight 1
-                            :children (list sum-lbl))
-                          (%bus-btn :bus-btn-scan-proc "Scan /proc Harnesses"
-                                    (lambda ()
-                                      (%bus-play-sound :click)
-                                      (agent-bus-refresh-ui app :refresh-proc-p t :scan-git-p nil)
-                                      (%bus-set-feedback state "Scanned local /proc agent harnesses." :ok))))))
+  (let* ((sum-lbl (generix.ui:ui-lbl "Total: 0" :id :bus-agents-summary
+                    :font :mono-small :color-role :kw :weight 1))
+         (top-bar (generix.ui:ui-toolbar :raised-p t :gap 6
+                    (generix.ui:ui-status-bar :padding 3 :weight 1 sum-lbl)
+                    (generix.ui:ui-btn "Scan /proc Harnesses"
+                      (lambda ()
+                        (agent-bus-refresh-ui app :refresh-proc-p t :scan-git-p nil)
+                        (%bus-set-feedback state "Scanned local /proc agent harnesses." :ok))
+                      :id :bus-btn-scan-proc :hint "Discover running agent harnesses from /proc")))
          (ag-tbl (make-instance 'generix.ui:ui-table :id :bus-agents-table
                    :headers '("Harness" "Name / ID" "State" "Branch" "Worktree" "Source")
                    :column-weights '(2 3 2 3 2 1)
                    :action (lambda (n) (declare (ignore n)) (%bus-update-agent-inspector state))))
-         (ins-title  (make-instance 'generix.ui:ui-label :font :ui-bold :color-role :kw :text ""))
-         (ins-meta   (make-instance 'generix.ui:ui-label :font :mono-small :color-role :well :text ""))
-         (ins-repo   (make-instance 'generix.ui:ui-label :font :mono-small :color-role :num :text ""))
-         (ins-branch (make-instance 'generix.ui:ui-label :font :mono-small :color-role :ok :text ""))
-         (ins-cwd    (make-instance 'generix.ui:ui-label :font :mono-small :color-role :muted :text ""))
-         (ins-detail (make-instance 'generix.ui:ui-label :font :mono-small :color-role :well :text ""))
-         (s2-btn (%bus-btn :bus-btn-focus-side2 "Focus in SIDE2"
-                           (lambda ()
-                             (let ((cmd (generix.protocol:find-command 'generix.protocol:open-side2-mission-control)))
-                               (when cmd (generix.protocol:invoke-command 'generix.protocol:open-side2-mission-control nil))))
-                           :enabled-p nil))
-         (ins-actions (make-instance 'generix.ui:ui-hstack :raised-p t :gap 4 :padding 4
-                        :children
-                        (list (%bus-btn :bus-btn-inspect-agent "Inspect Object"
-                                        (lambda ()
-                                          (let ((ag (generix.ui:ui-value ag-tbl)))
-                                            (when ag (%bus-inspect-in-workbench app ag))))
-                                        :primary t)
-                              (%bus-btn :bus-btn-jump-train "Jump to Merge Train"
-                                        (lambda () (%bus-action-jump-agent-to-train app)))
-                              s2-btn)))
-         (ins-pane (make-instance 'generix.ui:ui-vstack :gap 6 :padding 2 :min-w 280
-                     :children
-                     (list (make-instance 'bus-section-bar :title "AGENT INSPECTOR" :badge "LIVE" :badge-role :ok)
-                           (make-instance 'generix.ui:ui-vstack :well-p t :gap 4 :padding 8 :weight 1
-                             :children (list ins-title ins-meta ins-repo ins-branch ins-cwd ins-detail))
-                           ins-actions)))
+         (ins-title  (generix.ui:ui-lbl "" :font :ui-bold :color-role :kw))
+         (ins-meta   (generix.ui:ui-lbl "" :font :mono-small :color-role :well))
+         (ins-repo   (generix.ui:ui-lbl "" :font :mono-small :color-role :num))
+         (ins-branch (generix.ui:ui-lbl "" :font :mono-small :color-role :ok))
+         (ins-cwd    (generix.ui:ui-lbl "" :font :mono-small :color-role :muted))
+         (ins-detail (generix.ui:ui-lbl "" :font :mono-small :color-role :well))
+         (s2-btn (generix.ui:ui-btn "Focus in SIDE2"
+                   (lambda ()
+                     (let ((cmd (generix.protocol:find-command 'generix.protocol:open-side2-mission-control)))
+                       (when cmd (generix.protocol:invoke-command 'generix.protocol:open-side2-mission-control nil))))
+                   :id :bus-btn-focus-side2 :enabled-p nil :hint "Open matching agent in Side2 Mission Control"))
+         (ins-actions (generix.ui:ui-toolbar :raised-p t
+                        (generix.ui:ui-btn "Inspect Object"
+                          (lambda ()
+                            (let ((ag (generix.ui:ui-value ag-tbl)))
+                              (when ag (%bus-inspect-in-workbench app ag))))
+                          :id :bus-btn-inspect-agent :primary t :hint "Inspect selected agent object")
+                        (generix.ui:ui-btn "Jump to Merge Train"
+                          (lambda () (%bus-action-jump-agent-to-train app))
+                          :id :bus-btn-jump-train :hint "Locate this agent's branch in Merge Train")
+                        s2-btn))
+         (ins-pane (generix.ui:ui-col :gap 6 :padding 2 :min-w 280
+                     (make-instance 'bus-section-bar :title "AGENT INSPECTOR" :badge "LIVE" :badge-role :ok)
+                     (generix.ui:ui-well :gap 4 :padding 8 :weight 1
+                       ins-title ins-meta ins-repo ins-branch ins-cwd ins-detail)
+                     ins-actions))
          (split (make-instance 'generix.ui:ui-split-pane :orientation :horizontal
                   :sash-position 560 :weight 1
-                  :children (list (%bus-scroller ag-tbl :weight 1) ins-pane))))
+                  :children (list (generix.ui:ui-scroll ag-tbl :weight 1 :min-h 90) ins-pane))))
     (setf (bus-ui-agents-summary-label state) sum-lbl
           (bus-ui-agents-table state) ag-tbl
           (bus-ui-agent-ins-title state) ins-title
@@ -1419,26 +1343,30 @@
           (bus-ui-agent-ins-cwd state) ins-cwd
           (bus-ui-agent-ins-detail state) ins-detail
           (bus-ui-agent-side2-btn state) s2-btn)
-    (make-instance 'generix.ui:ui-vstack :id :bus-view-agents :padding 0 :gap 4 :weight 1 :visible-p nil
-      :children (list top-bar split))))
+    (generix.ui:ui-col :id :bus-view-agents :padding 0 :gap 4 :weight 1 :visible-p nil
+      top-bar split)))
 
 (defun %build-mcp-tap-view (app state)
-  (let* ((sock-lbl (make-instance 'generix.ui:ui-label :id :bus-mcp-socket
-                     :font :mono-small :color-role :kw :text "SOCK: -" :weight 1))
-         (toggle-btn (%bus-btn :bus-btn-mcp-toggle "Start MCP"
-                               (lambda () (%bus-action-toggle-mcp app)) :primary t))
-         (ns-all   (%bus-btn :bus-ns-all   "All"   (lambda () (%bus-action-set-ns app nil))))
-         (ns-sys   (%bus-btn :bus-ns-sys   "sys"   (lambda () (%bus-action-set-ns app "sys"))))
-         (ns-bus   (%bus-btn :bus-ns-bus   "bus"   (lambda () (%bus-action-set-ns app "bus"))))
-         (ns-merge (%bus-btn :bus-ns-merge "merge" (lambda () (%bus-action-set-ns app "merge"))))
-         (ns-wb    (%bus-btn :bus-ns-wb    "wb"    (lambda () (%bus-action-set-ns app "wb"))))
-         (top-bar (make-instance 'generix.ui:ui-hstack :raised-p t :gap 6 :padding 4
-                    :children
-                    (list toggle-btn
-                          (make-instance 'generix.ui:ui-hstack :well-p t :padding 3 :weight 1
-                            :children (list sock-lbl))
-                          (make-instance 'generix.ui:ui-label :text "NS:" :font :ui-bold)
-                          ns-all ns-sys ns-bus ns-merge ns-wb)))
+  (let* ((sock-lbl (generix.ui:ui-lbl "SOCK: -" :id :bus-mcp-socket
+                     :font :mono-small :color-role :kw :weight 1))
+         (toggle-btn (generix.ui:ui-btn "Start MCP"
+                       (lambda () (%bus-action-toggle-mcp app))
+                       :id :bus-btn-mcp-toggle :primary t :hint "Start or stop global MCP socket server"))
+         (ns-all   (generix.ui:ui-btn "All"   (lambda () (%bus-action-set-ns app nil))     :id :bus-ns-all   :hint "Show all MCP namespaces"
+                     :active-fn (lambda () (null (bus-ui-ns-filter state)))))
+         (ns-sys   (generix.ui:ui-btn "sys"   (lambda () (%bus-action-set-ns app "sys"))   :id :bus-ns-sys   :hint "Filter sys.* tools"
+                     :active-fn (lambda () (and (bus-ui-ns-filter state) (string-equal "sys" (bus-ui-ns-filter state))))))
+         (ns-bus   (generix.ui:ui-btn "bus"   (lambda () (%bus-action-set-ns app "bus"))   :id :bus-ns-bus   :hint "Filter bus.* tools"
+                     :active-fn (lambda () (and (bus-ui-ns-filter state) (string-equal "bus" (bus-ui-ns-filter state))))))
+         (ns-merge (generix.ui:ui-btn "merge" (lambda () (%bus-action-set-ns app "merge")) :id :bus-ns-merge :hint "Filter merge.* tools"
+                     :active-fn (lambda () (and (bus-ui-ns-filter state) (string-equal "merge" (bus-ui-ns-filter state))))))
+         (ns-wb    (generix.ui:ui-btn "wb"    (lambda () (%bus-action-set-ns app "wb"))    :id :bus-ns-wb    :hint "Filter wb.* tools"
+                     :active-fn (lambda () (and (bus-ui-ns-filter state) (string-equal "wb" (bus-ui-ns-filter state))))))
+         (top-bar (generix.ui:ui-toolbar :raised-p t :gap 6
+                    toggle-btn
+                    (generix.ui:ui-status-bar :padding 3 :weight 1 sock-lbl)
+                    (generix.ui:ui-lbl "NS:" :font :ui-bold)
+                    ns-all ns-sys ns-bus ns-merge ns-wb))
          ;; Left: Registered MCP Tools Table
          (tools-bar (make-instance 'bus-section-bar :id :bus-tools-bar
                       :title "REGISTERED MCP TOOLS" :badge "0 / 0" :badge-role :kw))
@@ -1446,14 +1374,12 @@
                       :headers '("Tool" "NS" "Calls")
                       :column-weights '(5 1 1)
                       :action (lambda (n) (declare (ignore n)) (%bus-update-tool-detail state))))
-         (tool-det (make-instance 'generix.ui:ui-label :id :bus-tool-detail
-                     :font :mono-small :color-role :well :text "" :weight 1))
-         (tools-pane (make-instance 'generix.ui:ui-vstack :gap 4 :padding 2 :min-w 300
-                       :children
-                       (list tools-bar
-                             (%bus-scroller tools-tbl :weight 1)
-                             (make-instance 'generix.ui:ui-hstack :well-p t :padding 4
-                               :children (list tool-det)))))
+         (tool-det (generix.ui:ui-lbl "" :id :bus-tool-detail
+                     :font :mono-small :color-role :well :weight 1))
+         (tools-pane (generix.ui:ui-col :gap 4 :padding 2 :min-w 300
+                       tools-bar
+                       (generix.ui:ui-scroll tools-tbl :weight 1 :min-h 90)
+                       (generix.ui:ui-status-bar tool-det)))
          ;; Right: Live Bus Event Tap Oscilloscope
          (tap-bar (make-instance 'bus-section-bar :id :bus-tap-bar
                     :title "LIVE BUS EVENT TAP" :badge "0 EVENTS" :badge-role :num))
@@ -1461,31 +1387,30 @@
                      :action (lambda (n)
                                (declare (ignore n))
                                (%bus-update-tap-detail state))))
-         (tap-det (make-instance 'generix.ui:ui-label :id :bus-tap-detail
-                    :font :mono-small :color-role :well :text "" :weight 1))
-         (tap-toolbar (make-instance 'generix.ui:ui-hstack :raised-p t :gap 4 :padding 4
-                        :children
-                        (list (%bus-btn :bus-btn-clear-tap "Clear Tap"
-                                        (lambda ()
-                                          (ignore-errors (bus-clear-events))
-                                          (%bus-play-sound :click)
-                                          (agent-bus-refresh-ui app :scan-git-p nil)
-                                          (%bus-set-feedback state "Cleared Bus Event Tap." :muted)))
-                              (%bus-btn :bus-btn-inspect-event "Inspect Event"
-                                        (lambda ()
-                                          (let ((ev (generix.ui:ui-value tap-list)))
-                                            (when ev (%bus-inspect-in-workbench app ev)))))
-                              (%bus-btn :bus-btn-inspect-tool "Inspect Tool"
-                                        (lambda ()
-                                          (let ((tool (generix.ui:ui-value tools-tbl)))
-                                            (when tool (%bus-inspect-in-workbench app tool))))))))
-         (tap-pane (make-instance 'generix.ui:ui-vstack :gap 4 :padding 2 :min-w 300
-                     :children
-                     (list tap-bar
-                           tap-toolbar
-                           (%bus-scroller tap-list :weight 1)
-                           (make-instance 'generix.ui:ui-hstack :well-p t :padding 4
-                             :children (list tap-det)))))
+         (tap-det (generix.ui:ui-lbl "" :id :bus-tap-detail
+                    :font :mono-small :color-role :well :weight 1))
+         (tap-toolbar (generix.ui:ui-toolbar :raised-p t
+                        (generix.ui:ui-btn "Clear Tap"
+                          (lambda ()
+                            (ignore-errors (bus-clear-events))
+                            (agent-bus-refresh-ui app :scan-git-p nil)
+                            (%bus-set-feedback state "Cleared Bus Event Tap." :muted))
+                          :id :bus-btn-clear-tap :hint "Clear recorded bus events")
+                        (generix.ui:ui-btn "Inspect Event"
+                          (lambda ()
+                            (let ((ev (generix.ui:ui-value tap-list)))
+                              (when ev (%bus-inspect-in-workbench app ev))))
+                          :id :bus-btn-inspect-event :hint "Inspect selected bus event")
+                        (generix.ui:ui-btn "Inspect Tool"
+                          (lambda ()
+                            (let ((tool (generix.ui:ui-value tools-tbl)))
+                              (when tool (%bus-inspect-in-workbench app tool))))
+                          :id :bus-btn-inspect-tool :hint "Inspect selected MCP tool")))
+         (tap-pane (generix.ui:ui-col :gap 4 :padding 2 :min-w 300
+                     tap-bar
+                     tap-toolbar
+                     (generix.ui:ui-scroll tap-list :weight 1 :min-h 90)
+                     (generix.ui:ui-status-bar tap-det)))
          (split (make-instance 'generix.ui:ui-split-pane :orientation :horizontal
                   :sash-position 500 :weight 1
                   :children (list tools-pane tap-pane))))
@@ -1502,15 +1427,14 @@
           (bus-ui-tap-section-bar state) tap-bar
           (bus-ui-tap-list state) tap-list
           (bus-ui-tap-detail-label state) tap-det)
-    (make-instance 'generix.ui:ui-vstack :id :bus-view-mcp-tap :padding 0 :gap 4 :weight 1 :visible-p nil
-      :children (list top-bar split))))
+    (generix.ui:ui-col :id :bus-view-mcp-tap :padding 0 :gap 4 :weight 1 :visible-p nil
+      top-bar split)))
 
 (defun build-agent-bus-body (app)
   (let* ((state (%ensure-bus-ui-state app))
          (confirm (make-instance 'generix.ui:ui-confirm-banner :id :bus-confirm-banner))
-         (fb-lbl  (make-instance 'generix.ui:ui-label :id :bus-feedback
-                    :font :mono-small :color-role :well
-                    :text "Agent Bus & Merge Master ready. Select a worktree or queue entry." :weight 1))
+         (fb-lbl  (generix.ui:ui-lbl "Agent Bus & Merge Master ready. Select a worktree or queue entry."
+                    :id :bus-feedback :font :mono-small :color-role :well :weight 1))
          (v-merge  (%build-merge-train-view app state))
          (v-agents (%build-agents-view app state))
          (v-mcp    (%build-mcp-tap-view app state)))
@@ -1520,13 +1444,9 @@
           (bus-ui-view-agents state) v-agents
           (bus-ui-view-mcp-tap state) v-mcp)
     (%bus-sync-subview-buttons state)
-    (make-instance 'generix.ui:ui-vstack :id :bus-mode-root :padding 2 :gap 4 :weight 1
-      :children (list confirm
-                      v-merge
-                      v-agents
-                      v-mcp
-                      (make-instance 'generix.ui:ui-hstack :well-p t :padding 4 :gap 4
-                        :children (list fb-lbl))))))
+    (generix.ui:ui-col :id :bus-mode-root :padding 2 :gap 4 :weight 1
+      confirm v-merge v-agents v-mcp
+      (generix.ui:ui-status-bar fb-lbl))))
 
 (defun enter-agent-bus-mode (app)
   (let ((state (%ensure-bus-ui-state app)))
