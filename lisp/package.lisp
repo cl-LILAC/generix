@@ -459,6 +459,9 @@
    #:reload-fonts
    #:active-font-paths
    #:mono-font-handle
+   #:ui-font-handle
+   #:*ui-font-size*
+   #:set-ui-font-size
    #:font-metrics
    #:*ui-font-use-mono-p*
    #:rgba-canvas
@@ -899,6 +902,8 @@
    #:shell-tab-complete
    #:*shell-program*
    #:resolve-shell-program
+   #:*shell-font-size*
+   #:shell-set-font-size
    #:*visual-commands*))
 
 (defpackage #:generix.terminal
@@ -1150,7 +1155,7 @@
   (:export
    #:open-workbench-docs #:open-workbench-inspector #:open-workbench-shell
    #:open-workbench-notes #:open-workbench-lisp-shell #:open-workbench-terminal
-   #:open-workbench-logs #:toggle-super-workbench #:pop-out-super-workbench
+   #:open-workbench-logs #:open-workbench-settings #:toggle-super-workbench #:pop-out-super-workbench
    #:dock-super-workbench #:sync-super-workbench-activity #:workbench-mode #:select-mode
    #:drawer-open-p #:toggle-drawer #:rail-open-p #:toggle-rail
    #:rail-mode #:toggle-slim-rail #:cycle-rail-mode
@@ -1160,6 +1165,9 @@
    #:list-workbench-pins #:pin-workbench-item #:unpin-workbench-item
    #:pin-current-context #:activate-workbench-pin #:workbench-pin-p
    #:*workbench-pins-path* #:*workbench-state-path*
+   #:*notes-prose-max-width* #:*workbench-sparks-enabled-p*
+   #:*lisp-shell-default-font-size* #:*terminal-default-font-size*
+   #:workbench-set-font-size #:workbench-apply-font-scale #:workbench-reset-settings
    #:quick-jump-open-p #:toggle-quick-jump
    #:save-workbench-state #:restore-workbench-state
    #:send-to-lisp-shell #:open-file-at-line

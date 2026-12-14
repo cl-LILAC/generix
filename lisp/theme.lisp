@@ -735,6 +735,17 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
   :sans
   "Dual Sans UI + Mono Code pairing (:sans) or uniform monospace everywhere (:mono).")
 
+(define-setting :ui-font-size
+  (integer 9 22)
+  13
+  "Base pixel size for UI labels, buttons, menus and tables (9..22 px).")
+
+(defun ui-font-size-changed (name value)
+  (declare (ignore name))
+  (generix.canvas:set-ui-font-size value)
+  (%bump-theme-generation))
+(register-setting-observer :ui-font-size 'ui-font-size-changed)
+
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (export '(theme-chrome-finish theme-jewel-color)))
 

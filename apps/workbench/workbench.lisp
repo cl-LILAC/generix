@@ -2,7 +2,7 @@
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (export '(open-workbench-docs open-workbench-inspector open-workbench-shell open-workbench-notes
-            open-workbench-lisp-shell open-workbench-terminal open-workbench-logs
+            open-workbench-lisp-shell open-workbench-terminal open-workbench-logs open-workbench-settings
             toggle-super-workbench pop-out-super-workbench dock-super-workbench sync-super-workbench-activity
             workbench-mode select-mode drawer-open-p toggle-drawer
             rail-open-p toggle-rail rail-mode toggle-slim-rail cycle-rail-mode
@@ -11,6 +11,9 @@
             list-workbench-pins pin-workbench-item unpin-workbench-item
             pin-current-context activate-workbench-pin workbench-pin-p
             *workbench-pins-path* *workbench-state-path*
+            *notes-prose-max-width* *workbench-sparks-enabled-p*
+            *lisp-shell-default-font-size* *terminal-default-font-size*
+            workbench-set-font-size workbench-apply-font-scale workbench-reset-settings
             quick-jump-open-p toggle-quick-jump
             save-workbench-state restore-workbench-state
             send-to-lisp-shell open-file-at-line
@@ -144,7 +147,7 @@
                (if (plusp (ui-weight node))
                    80
                    (+ 12 (measure-text (badge-caption node) :font :ui))))
-          24))
+          (generix.ui::ui-control-height)))
 (defmethod ui-render ((node toolbar-badge) canvas theme root)
   (let ((ramp (theme-chrome-ramp theme))
         (x (ui-draw-x node root)) (y (ui-draw-y node root))
@@ -371,7 +374,8 @@ defined with, or else the bundled icon that shares its name, or NIL."
     (:terminal   . #x7DCFFFFF)
     (:notes      . #xE5B567FF)
     (:docs       . #x7AA2F7FF)
-    (:logs       . #xF59E0BFF)))
+    (:logs       . #xF59E0BFF)
+    (:settings   . #xBB9AF7FF)))
 
 (defun mode-accent-rgba (mode theme)
   (or (cdr (assoc mode *mode-accent-colors*))
@@ -742,13 +746,20 @@ defined with, or else the bundled icon that shares its name, or NIL."
 (defun code-gutter (view)
   (let ((px (ed:editor-effective-font-size view)))
     (if (= px 13) +gutter+ (max 36 (+ 19 (* 3 (max 6 (measure-text "0" :font (code-gutter-font view)))))))))
+(defvar *notes-prose-max-width* 760
+  "Maximum centered prose column width in Notes when sidebar is hidden, or NIL for full width.")
+(defvar *workbench-sparks-enabled-p* t
+  "When T, saving a document or evaluating a form shows subtle emerald/accent flash feedback.")
+
 (defun code-prose-margin (view)
   "Horizontal centering inset when writing Notes full-width (Notes sidebar hidden on wide screens)."
-  (let ((app (and (slot-boundp view 'app) (code-app view))))
-    (if (and app (not (eq view (workbench-code app)))
+  (let ((app (and (slot-boundp view 'app) (code-app view)))
+        (max-w *notes-prose-max-width*))
+    (if (and app (integerp max-w) (plusp max-w)
+             (not (eq view (workbench-code app)))
              (not (notes-sidebar-open-p app))
-             (> (ui-w view) (+ +prose-max-width+ 80)))
-        (floor (- (ui-w view) +prose-max-width+) 2)
+             (> (ui-w view) (+ max-w 80)))
+        (floor (- (ui-w view) max-w) 2)
         0)))
 (defun code-content-width (view)
   (let ((m (code-prose-margin view)))
@@ -1127,7 +1138,8 @@ One column stays free for the cursor after the last character of a row."
 
 (defparameter *shortcut-rows*
   '((select-mode "Ctrl+1 / 2 / 3 / 4" "Show Editor / REPL / Notes / Docs")
-    (select-mode "Ctrl+5 / 6 / 7" "Show Lisp Shell (glish) / Terminal / Logs")
+    (select-mode "Ctrl+5 / 6 / 7 / 8" "Show Lisp Shell (glish) / Terminal / Logs / Settings")
+    (open-workbench-settings "Ctrl+," "Open Super-Workbench Settings tab (fonts, layout, shells, theme)")
     (toggle-quick-jump "Ctrl+P" "Quick-Jump across pins, buffers, notes, modes, and tabs")
     (toggle-rail "Ctrl+Shift+\\" "Show or hide the mode rail (right-click RAIL or Ctrl+Alt+B for slim icon rail)")
     (toggle-notes-sidebar "Alt+P / Ctrl+Shift+N" "Show or hide the Notes page sidebar (centers prose)")
@@ -1162,7 +1174,8 @@ One column stays free for the cursor after the last character of a row."
 (defclass viewport-table (ui-table) ())
 (defclass docs-table (viewport-table) ((app :initarg :app :reader doc-app)))
 (defmethod ui-measure ((table viewport-table) w h)
-  (values 240 (* 24 (+ (length (ui-children table)) (if (generix.ui::table-headers table) 1 0)))))
+  (values 240 (* (generix.ui::ui-control-height)
+                 (+ (length (ui-children table)) (if (generix.ui::table-headers table) 1 0)))))
 
 (defvar *last-doc-reference* 0)
 (defun splice-doc-object (app object)
@@ -1722,7 +1735,8 @@ One column stays free for the cursor after the last character of a row."
     path))
 (defmethod save-document :after ((app workbench-app) buffer &key force)
   (declare (ignore force))
-  (when buffer (ed:editor-trigger-save-flash buffer))
+  (when (and buffer *workbench-sparks-enabled-p*)
+    (ed:editor-trigger-save-flash buffer))
   (refresh-file-indicator app))
 (defgeneric sync-notes (app))
 (defgeneric close-notes (app))
@@ -1856,6 +1870,10 @@ One column stays free for the cursor after the last character of a row."
       ;; Ctrl+P opens/closes Quick-Jump palette
       (when (and (= 4 clean) (member ks '(#x70 #x50)))
         (toggle-quick-jump app)
+        (return-from app-handle-key t))
+      ;; Ctrl+, opens Workbench Settings
+      (when (and (= 4 clean) (= ks #x2c))
+        (select-mode app :settings)
         (return-from app-handle-key t))
       ;; Ctrl+\ toggles drawer
       (when (and (= 4 clean) (= ks #x5c))

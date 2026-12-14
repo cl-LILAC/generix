@@ -82,6 +82,8 @@
 (defvar *font-ui-bold* nil)
 (defvar *font-ui-small* nil)
 (defvar *ui-font-use-mono-p* nil)
+(defvar *ui-font-size* 13
+  "Base pixel size for :UI / :UI-BOLD / :UI-SMALL fonts (clamped 9..22).")
 (defvar *mono-font-path* nil)
 (defvar *mono-bold-font-path* nil)
 (defvar *ui-font-path* nil)
@@ -89,6 +91,8 @@
 (defvar *font-fallbacks* nil)
 (defvar *mono-fonts-by-size* (make-hash-table :test #'eql))
 (defvar *mono-bold-fonts-by-size* (make-hash-table :test #'eql))
+(defvar *ui-fonts-by-size* (make-hash-table :test #'eql))
+(defvar *ui-bold-fonts-by-size* (make-hash-table :test #'eql))
 (defvar *font-metrics-available* :unknown)
 
 (defun %font-metrics-available-p ()
@@ -309,7 +313,13 @@ CANDIDATES, then Fontconfig FC-PATTERNS."
             *font-ui-bold*    (or (%open-ft-checked ui-bold 13 fallbacks) *font-mono-bold* *font-regular*)
             *font-ui-small*   (or (%open-ft-checked ui 11 fallbacks) *font-mono-small* *font-regular*))
       (when *font-mono-bold*
-        (setf (gethash 13 *mono-bold-fonts-by-size*) *font-mono-bold*))))
+        (setf (gethash 13 *mono-bold-fonts-by-size*) *font-mono-bold*))
+      (when *font-ui-regular*
+        (setf (gethash 13 *ui-fonts-by-size*) *font-ui-regular*))
+      (when *font-ui-small*
+        (setf (gethash 11 *ui-fonts-by-size*) *font-ui-small*))
+      (when *font-ui-bold*
+        (setf (gethash 13 *ui-bold-fonts-by-size*) *font-ui-bold*))))
   (not (null *font-regular*)))
 
 (defun active-font-paths ()
@@ -331,11 +341,15 @@ CANDIDATES, then Fontconfig FC-PATTERNS."
                    (%ft-close sap))))))
       (maphash (lambda (k v) (declare (ignore k)) (close-once v)) *mono-fonts-by-size*)
       (maphash (lambda (k v) (declare (ignore k)) (close-once v)) *mono-bold-fonts-by-size*)
+      (maphash (lambda (k v) (declare (ignore k)) (close-once v)) *ui-fonts-by-size*)
+      (maphash (lambda (k v) (declare (ignore k)) (close-once v)) *ui-bold-fonts-by-size*)
       (dolist (f (list *font-regular* *font-large* *font-mono-bold* *font-mono-small*
                        *font-ui-regular* *font-ui-bold* *font-ui-small*))
         (close-once f))))
   (clrhash *mono-fonts-by-size*)
   (clrhash *mono-bold-fonts-by-size*)
+  (clrhash *ui-fonts-by-size*)
+  (clrhash *ui-bold-fonts-by-size*)
   (setf *font-regular* nil
         *font-large* nil
         *font-mono-bold* nil
@@ -362,6 +376,28 @@ CANDIDATES, then Fontconfig FC-PATTERNS."
               (setf (gethash px table) handle)
               handle)))
         (if bold-p (or *font-mono-bold* *font-regular*) *font-regular*))))
+
+(defun ui-font-handle (px-size &key bold-p)
+  "Return a cached FreeType UI font handle at PX-SIZE (clamped 8..36), or NIL if unavailable."
+  (if *ui-font-use-mono-p*
+      (mono-font-handle px-size :bold-p bold-p)
+      (let* ((px (max 8 (min 36 (round px-size))))
+             (table (if bold-p *ui-bold-fonts-by-size* *ui-fonts-by-size*)))
+        (or (gethash px table)
+            (when *font-lib-loaded*
+              (let* ((path (if bold-p
+                               (or *ui-bold-font-path* *ui-font-path* *mono-bold-font-path* *mono-font-path*)
+                               (or *ui-font-path* *mono-font-path*)))
+                     (handle (and path (%open-ft-checked path px *font-fallbacks*))))
+                (when handle
+                  (setf (gethash px table) handle)
+                  handle)))
+            (if bold-p (or *font-ui-bold* *font-mono-bold* *font-regular*)
+                (or *font-ui-regular* *font-regular*))))))
+
+(defun set-ui-font-size (px-size)
+  "Set the global UI chrome font pixel size (clamped 9..22) and return the clamped value."
+  (setf *ui-font-size* (max 9 (min 22 (round px-size)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Off-Heap Premultiplied BGRA8888 Canvas (Zero GC heap, Zero C swizzle!)
@@ -681,7 +717,9 @@ CANDIDATES, then Fontconfig FC-PATTERNS."
 
 (defun %font-spec-px (font scale)
   (cond ((and (consp font) (integerp (cdr font))) (max 8 (min 36 (cdr font))))
-        ((member font '(:mono-small :ui-small)) 11)
+        ((eq font :ui-small) (max 9 (- *ui-font-size* 2)))
+        ((member font '(:ui :ui-bold)) *ui-font-size*)
+        ((eq font :mono-small) (if (= *ui-font-size* 13) 11 (max 9 (- *ui-font-size* 2))))
         ((>= scale 2) 15)
         (t 13)))
 
@@ -692,14 +730,24 @@ CANDIDATES, then Fontconfig FC-PATTERNS."
         (when (integerp px)
           (case kind
             (:mono-bold (mono-font-handle px :bold-p t))
+            (:ui-bold   (ui-font-handle px :bold-p t))
+            (:ui        (ui-font-handle px :bold-p nil))
             (otherwise  (mono-font-handle px :bold-p nil)))))
-      (case font
-        (:ui-bold    (if *ui-font-use-mono-p* *font-mono-bold* *font-ui-bold*))
-        (:ui         (if *ui-font-use-mono-p* *font-regular*   *font-ui-regular*))
-        (:ui-small   (if *ui-font-use-mono-p* *font-mono-small* *font-ui-small*))
-        (:mono-bold  *font-mono-bold*)
-        (:mono-small *font-mono-small*)
-        (otherwise   (if (>= scale 2) *font-large* *font-regular*)))))
+      (if (= *ui-font-size* 13)
+          (case font
+            (:ui-bold    (if *ui-font-use-mono-p* *font-mono-bold* *font-ui-bold*))
+            (:ui         (if *ui-font-use-mono-p* *font-regular*   *font-ui-regular*))
+            (:ui-small   (if *ui-font-use-mono-p* *font-mono-small* *font-ui-small*))
+            (:mono-bold  *font-mono-bold*)
+            (:mono-small *font-mono-small*)
+            (otherwise   (if (>= scale 2) *font-large* *font-regular*)))
+          (case font
+            (:ui-bold    (ui-font-handle *ui-font-size* :bold-p t))
+            (:ui         (ui-font-handle *ui-font-size* :bold-p nil))
+            (:ui-small   (ui-font-handle (max 9 (- *ui-font-size* 2)) :bold-p nil))
+            (:mono-bold  *font-mono-bold*)
+            (:mono-small (mono-font-handle (max 9 (- *ui-font-size* 2)) :bold-p nil))
+            (otherwise   (if (>= scale 2) *font-large* *font-regular*))))))
 
 (defun font-metrics (&key (scale 1) font)
   "Return (VALUES cell-w cell-h ascender) in pixels for FONT/SCALE."

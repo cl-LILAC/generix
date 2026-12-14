@@ -375,20 +375,34 @@ falling back cleanly to /bin/sh."
       (#xff55 (scroll-transcript-lines view -8))
       (#xff56 (scroll-transcript-lines view 8)))))
 
+(defvar *shell-font-size* 13
+  "Pixel size for Genera Presentation Shell / Workbench REPL transcript lines (9..28 px).")
+
+(defun shell-set-font-size (px)
+  "Set the REPL / Presentation Shell transcript font pixel size (clamped 9..28)."
+  (setf *shell-font-size* (max 9 (min 28 (round px)))))
+
+(defun %shell-font-spec ()
+  (if (= *shell-font-size* 13) :mono (cons :mono *shell-font-size*)))
+
 (defclass shell-output-label (ui-label)
   ((spans :initarg :spans :reader output-spans)))
 
 (defmethod ui-measure ((label shell-output-label) width height)
-  (values (+ 8 (measure-text (ui-label-text label) :font :mono)) 19))
+  (let* ((font (%shell-font-spec))
+         (row-h (max 19 (+ 6 *shell-font-size*))))
+    (values (+ 8 (measure-text (ui-label-text label) :font font)) row-h)))
 
 (defmethod ui-render ((label shell-output-label) canvas theme root)
-  (let ((x (+ 4 (ui-draw-x label root))) (y (+ 2 (ui-draw-y label root))))
+  (let ((x (+ 4 (ui-draw-x label root)))
+        (y (+ 2 (ui-draw-y label root)))
+        (font (%shell-font-spec)))
     (dolist (span (output-spans label))
       (let ((color (cdr span)))
         (canvas-draw-text canvas (car span) x y
           (if (and (theme-well-light-p theme) (= color #xE0E8FFFF)) (theme-well-fg theme) color)
-          :font :mono)
-        (incf x (measure-text (car span) :font :mono))))))
+          :font font)
+        (incf x (measure-text (car span) :font font))))))
 
 (eval-when (:load-toplevel :execute)
   ;; Drop the old primary renderer once when upgrading an open desktop.
