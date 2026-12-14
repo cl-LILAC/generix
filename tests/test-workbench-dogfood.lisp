@@ -392,9 +392,9 @@
 
 (defun workbench-shell-terminal-tests ()
   ;; Check mode registration
-  (check "Rail includes :lisp-shell (Ctrl+5), :terminal (Ctrl+6), and :logs (Ctrl+7)"
+  (check "Rail includes :lisp-shell (glish, Ctrl+5) and :logs (Ctrl+6), without separate :terminal"
     (and (wb:find-workbench-mode :lisp-shell)
-         (wb:find-workbench-mode :terminal)
+         (null (wb:find-workbench-mode :terminal))
          (wb:find-workbench-mode :logs)))
   ;; Switch to Lisp Shell via Ctrl+5
   (key #x35 #x04)
@@ -435,18 +435,16 @@
       (pump 4)
       (check "Closing active tab returns cleanly to first tab"
         (= 1 (length (wb::term-host-tabs host))))))
-  ;; Switch to Terminal via Ctrl+6
-  (key #x36 #x04)
-  (pump 5)
-  (let ((tview (wb::active-terminal-view *app* :terminal)))
-    (check "Ctrl+6 opens Terminal mode ($SHELL) with active terminal view"
-      (and (eq :terminal (wb:workbench-mode *app*))
-           (typep tview 'term:ui-terminal-view)
-           (eq tview (ui-focused-node (ui-app-root *app*)))))
-    (term:terminal-write-string tview (format nil "echo WORKBENCH_TERM_77~C" #\Return))
-    (check "Live $SHELL in Terminal executes command and displays output"
-      (await-pred (lambda () (search "WORKBENCH_TERM_77" (term:terminal-screen-text tview)))
-                  :timeout-sec 4.0))))
+  ;; Verify :lisp-shell is relabeled "glish", :terminal is removed from rail, and :terminal aliases to :lisp-shell
+  (check "glish replaces Lisp Shell in the rail and separate :terminal mode is removed"
+    (and (find-id :rail-lisp-shell)
+         (string= "glish" (ui-label-text (find-id :rail-lisp-shell)))
+         (null (find-id :rail-terminal))))
+  (wb:select-mode *app* :terminal)
+  (pump 3)
+  (check "Legacy :terminal mode call aliases cleanly to :lisp-shell (glish)"
+    (and (eq :lisp-shell (wb:workbench-mode *app*))
+         (typep (wb::active-terminal-view *app* :terminal) 'term:ui-terminal-view))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 5. lilac-logd Structured Log Viewer Mode Tests
@@ -459,9 +457,9 @@
            (wb:*logd-socket-path* sock-path))
       (unwind-protect
            (progn
-             ;; Switch to Logs via Ctrl+7
-             (key #x37 #x04)
-             (check "Ctrl+7 opens Logs mode and loads entries from lilac-logd"
+             ;; Switch to Logs via Ctrl+6
+             (key #x36 #x04)
+             (check "Ctrl+6 opens Logs mode and loads entries from lilac-logd"
                (and (eq :logs (wb:workbench-mode *app*))
                     (await-pred (lambda ()
                                   (let ((st (wb::%get-logs-state *app*)))

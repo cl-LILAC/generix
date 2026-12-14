@@ -524,8 +524,8 @@ for client-side matching (or NIL when blank)."
   (open-mode target :logs))
 
 (let ((*registering-builtins* t))
-  (define-workbench-mode :logs :label "Logs" :order 45 :key-chord "Ctrl+7" :icon :logs
-    :description "Ctrl+7 · lilac-logd structured log viewer & live tail"
+  (define-workbench-mode :logs :label "Logs" :order 45 :key-chord "Ctrl+6" :icon :logs
+    :description "Ctrl+6 · lilac-logd structured log viewer & live tail"
     :header-builder #'build-logs-header
     :body-builder   #'build-logs-body
     :on-enter       #'enter-logs-mode

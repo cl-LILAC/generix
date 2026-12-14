@@ -3292,9 +3292,14 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
     (setf (%editor-pointer-down-p app) nil)
     (editor-handle-key app win eng ks mods)))
 
-(defun %row-x (text start col &optional (font :mono))
+(defun %row-x (text start col &optional (font :mono) canvas)
   "Pixels from the start of a display row to column COL of its line."
-  (measure-text (subseq text start (max start (min col (length text)))) :font font))
+  (let ((end (max start (min col (length text)))))
+    (if (= start end)
+        0
+        (if canvas
+            (canvas-measure-text canvas (subseq text start end) :font font)
+            (measure-text (subseq text start end) :font font)))))
 
 (defun %measure-gap (text start end space-w font)
   "Exact pixel width of TEXT[START..END), fast-pathed for all-space gaps."
@@ -3498,13 +3503,16 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
                                    (setf pen-col vb)))))))
                        ;; Cursor indicator (block in Normal/Visual, thin bar in Insert)
                        (when (and cur-here (>= cur-c from))
-                         (let ((cx-pos (+ code-x (%row-x full from cur-c font))))
+                         (let ((cx-pos (+ code-x (%row-x full from cur-c font c))))
                            (if (eq mode :insert)
                                (canvas-fill-rect c cx-pos ry 2 (- row-h 1) (theme-ok-fg th))
-                               (canvas-stroke-rect c cx-pos ry (max 9 advance) (- row-h 1) 2
-                                                   (if (member mode '(:visual :visual-line))
-                                                       (bevel-ramp-hi ar)
-                                                       (theme-syn-kw th)))))))))))
+                               (let ((cur-w (if (< cur-c full-len)
+                                                (max 6 (canvas-measure-text c (string (char full cur-c)) :font font))
+                                                (max 9 advance))))
+                                 (canvas-stroke-rect c cx-pos ry cur-w (- row-h 1) 2
+                                                     (if (member mode '(:visual :visual-line))
+                                                         (bevel-ramp-hi ar)
+                                                         (theme-syn-kw th))))))))))))
 
       (when (buffer-modified-p buf) (paint-unsaved-edge c (+ well-x 2) code-y (- well-w 4)))
 

@@ -88,6 +88,8 @@
           side2-connect-remote-host side2-disconnect-remote-host side2-reconnect-remote-host
           side2-find-endpoint reconnect-side2-host disconnect-side2-host
           side2-remote-hosts side2-forget-remote-host side2-object-current-p
+          *side2-hosts-path* *side2-hosts-persist-p*
+          side2-save-remote-hosts side2-load-saved-hosts
           ;; Hooks
           define-side2-hook register-side2-hook remove-side2-hook list-side2-hooks
           find-side2-hook reset-side2-hook side2-hook-events
@@ -2883,6 +2885,95 @@ was disconnected and not forgotten."
   "The remote hosts added in this session, connected or not, oldest first."
   (copy-list *remote-hosts*))
 
+(defvar *side2-hosts-path* nil
+  "Optional override path for remembered Side2 remote hosts; NIL uses ~/.config/generix/side2-hosts.sexp.")
+(defvar *side2-hosts-persist-p* nil
+  "When T (or when interactive *AUTO-SAVE-CONFIG-P* is T), remote Side2 hosts persist across restarts.")
+(defvar *side2-saved-hosts-loaded-p* nil
+  "True once SIDE2-LOAD-SAVED-HOSTS has restored saved hosts in this process.")
+(defvar *suppress-side2-host-save* nil)
+
+(defun %side2-hosts-file (&optional path)
+  (or path *side2-hosts-path*
+      (merge-pathnames ".config/generix/side2-hosts.sexp" (user-homedir-pathname))))
+
+(defun side2-hosts-persistence-active-p ()
+  "True when remote host changes should be saved/restored on disk."
+  (or *side2-hosts-persist-p*
+      (let* ((pkg (find-package :generix.settings))
+             (sym (and pkg (find-symbol "*AUTO-SAVE-CONFIG-P*" pkg))))
+        (and sym (boundp sym) (not (null (symbol-value sym)))))))
+
+(defun side2-save-remote-hosts (&optional path)
+  "Persist remembered managed remote Side2 hosts atomically as S-expressions."
+  (let* ((target (%side2-hosts-file path))
+         (tmp (make-pathname :name (format nil ".~A.tmp" (pathname-name target)) :defaults target))
+         (entries (loop for ep in *remote-hosts*
+                        when (and (typep ep 'side2-forwarded-endpoint) (endpoint-managed-p ep))
+                          collect (list :host (endpoint-ssh-host ep)
+                                        :name (endpoint-name ep)
+                                        :remote-socket (endpoint-remote-socket ep)
+                                        :auto-connect (not (eq (endpoint-state ep) :closed))))))
+    (ensure-directories-exist target)
+    (with-open-file (out tmp :direction :output :if-exists :supersede :if-does-not-exist :create
+                             :external-format :utf-8)
+      (with-standard-io-syntax
+        (let ((*print-readably* nil) (*print-pretty* t) (*print-case* :downcase))
+          (prin1 (list :schema :generix-side2-hosts :version 1 :hosts entries) out)
+          (terpri out))))
+    (rename-file tmp target)
+    entries))
+
+(defun %maybe-save-remote-hosts ()
+  (when (and (not *suppress-side2-host-save*) (side2-hosts-persistence-active-p))
+    (ignore-errors (side2-save-remote-hosts))))
+
+(defun side2-load-saved-hosts (&optional path &key force)
+  "Restore remembered remote Side2 hosts from disk (idempotent unless FORCE is true).
+Hosts saved with :AUTO-CONNECT T reconnect immediately; disconnected hosts stay
+listed in SIDE2-REMOTE-HOSTS ready for one-click RECONNECT."
+  (when (and (not force) *side2-saved-hosts-loaded-p*)
+    (return-from side2-load-saved-hosts nil))
+  (setf *side2-saved-hosts-loaded-p* t)
+  (let ((file (%side2-hosts-file path)))
+    (when (probe-file file)
+      (let ((data (ignore-errors
+                    (with-open-file (in file :direction :input :external-format :utf-8)
+                      (let ((*read-eval* nil))
+                        (read in nil nil))))))
+        (when (and (listp data) (eq (getf data :schema) :generix-side2-hosts))
+          (let ((*suppress-side2-host-save* t)
+                (restored nil))
+            (dolist (entry (getf data :hosts))
+              (let ((host (getf entry :host))
+                    (name (or (getf entry :name) (getf entry :host)))
+                    (remote-sock (getf entry :remote-socket))
+                    (auto-connect (if (member :auto-connect entry) (getf entry :auto-connect) t)))
+                (when (and (stringp host) (plusp (length host))
+                           (stringp name) (plusp (length name))
+                           (not (side2-find-endpoint name)))
+                  (if auto-connect
+                      (let ((ep (side2-connect-remote-host host :name name
+                                                           :remote-socket remote-sock)))
+                        (when ep (push ep restored)))
+                      (let ((local (default-forward-socket name))
+                            (remote (or remote-sock (default-remote-socket))))
+                        (when (and (valid-ssh-host-p host)
+                                   (null (%name-problem name "the endpoint name"))
+                                   (null (%socket-path-problem remote "remote"))
+                                   (null (%socket-path-problem local "local")))
+                          (let ((ep (make-instance 'side2-forwarded-endpoint
+                                                   :name name :ssh-host host
+                                                   :remote-socket remote
+                                                   :socket-path local
+                                                   :managed t
+                                                   :auto-reconnect-p t)))
+                            (setf (endpoint-state ep) :closed)
+                            (setf *remote-hosts* (append *remote-hosts* (list ep)))
+                            (push ep restored))))))))
+            (when restored (%touch))
+            (nreverse restored)))))))
+
 (defun side2-forget-remote-host (endpoint)
   "Disconnect a remote host and drop it from SIDE2-REMOTE-HOSTS."
   (let ((endpoint (if (stringp endpoint) (side2-find-endpoint endpoint) endpoint)))
@@ -2890,6 +2981,7 @@ was disconnected and not forgotten."
       (when (member endpoint *endpoints*) (side2-disconnect endpoint))
       (%stop-tunnel endpoint)
       (setf *remote-hosts* (remove endpoint *remote-hosts*))
+      (%maybe-save-remote-hosts)
       (%touch)
       endpoint)))
 
@@ -2926,6 +3018,7 @@ unusable. Calling it again for a host that is configured reconnects it."
                (setf *remote-hosts* (append *remote-hosts* (list endpoint)))
                (side2-connect :endpoint endpoint :backoff-min-ms backoff-min-ms
                                                  :backoff-max-ms backoff-max-ms)
+               (%maybe-save-remote-hosts)
                endpoint)))))
 
 (defun side2-reconnect-remote-host (endpoint)
@@ -2940,6 +3033,7 @@ an endpoint that was disconnected. Returns the endpoint."
     (if handle
         (%reconnect-now handle)
         (side2-connect :endpoint endpoint)))
+  (%maybe-save-remote-hosts)
   (%touch)
   endpoint)
 
@@ -2948,7 +3042,8 @@ an endpoint that was disconnected. Returns the endpoint."
 endpoint or its name. Returns the endpoint, or NIL when there is none."
   (let ((endpoint (if (stringp endpoint) (side2-find-endpoint endpoint) endpoint)))
     (when (typep endpoint 'side2-forwarded-endpoint)
-      (side2-disconnect endpoint))))
+      (prog1 (side2-disconnect endpoint)
+        (%maybe-save-remote-hosts)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 5e. Spaces and Activities

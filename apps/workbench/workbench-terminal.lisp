@@ -47,9 +47,13 @@
         (setf *lisp-shell-default-font-size* clamped)
         (setf *terminal-default-font-size* clamped))))
 
+(defun %normalize-term-kind (kind)
+  (if (eq kind :terminal) :lisp-shell kind))
+
 (defun set-terminal-host-font-size (app kind px)
-  "Set the font pixel size for KIND (:lisp-shell or :terminal) across all open tabs and future tabs."
-  (let* ((clamped (setf (%default-term-font-size kind) px))
+  "Set the font pixel size for KIND (:lisp-shell / glish; :terminal aliases to :lisp-shell)."
+  (let* ((kind (%normalize-term-kind kind))
+         (clamped (setf (%default-term-font-size kind) px))
          (host (%get-term-host app kind)))
     (when host
       (dolist (tab (term-host-tabs host))
@@ -382,8 +386,8 @@
       (ui-focus (ui-app-root app) (term-tab-view tab)))))
 
 (defmethod active-terminal-view ((app workbench-app) &optional (kind (workbench-mode app)))
-  "Return the active UI-TERMINAL-VIEW for KIND (:LISP-SHELL or :TERMINAL) in APP, or NIL."
-  (let* ((host (%get-term-host app kind))
+  "Return the active UI-TERMINAL-VIEW for KIND (:LISP-SHELL / glish; :TERMINAL aliases) in APP, or NIL."
+  (let* ((host (%get-term-host app (%normalize-term-kind kind)))
          (tab (%active-term-tab host)))
     (and tab (term-tab-view tab))))
 
@@ -415,23 +419,17 @@
           payload)))))
 
 (define-command open-workbench-lisp-shell ((target presentation-object)) ()
-  "Open the Workbench Lisp Shell (default shell: glish)."
+  "Open the Workbench glish shell."
   (open-mode target :lisp-shell))
 
 (define-command open-workbench-terminal ((target presentation-object)) ()
-  "Open the Workbench VT100/xterm Terminal emulator ($SHELL)."
-  (open-mode target :terminal))
+  "Alias for OPEN-WORKBENCH-LISP-SHELL (glish)."
+  (open-mode target :lisp-shell))
 
 (let ((*registering-builtins* t))
-  (define-workbench-mode :lisp-shell :label "Lisp Shell" :order 25 :key-chord "Ctrl+5" :icon :lisp-shell
-    :description "Ctrl+5 · Interactive Lisp Shell (default: glish)"
+  (define-workbench-mode :lisp-shell :label "glish" :order 25 :key-chord "Ctrl+5" :icon :lisp-shell
+    :description "Ctrl+5 · Interactive glish Lisp Shell"
     :header-builder (lambda (app) (build-terminal-header app :lisp-shell))
     :body-builder   (lambda (app) (build-terminal-body app :lisp-shell))
     :on-enter       (lambda (app) (enter-terminal-mode app :lisp-shell))
-    :poll-fn        (lambda (app) (poll-terminal-host app :lisp-shell)))
-  (define-workbench-mode :terminal :label "Terminal" :order 28 :key-chord "Ctrl+6" :icon :terminal
-    :description "Ctrl+6 · Interactive VT100/xterm Terminal ($SHELL)"
-    :header-builder (lambda (app) (build-terminal-header app :terminal))
-    :body-builder   (lambda (app) (build-terminal-body app :terminal))
-    :on-enter       (lambda (app) (enter-terminal-mode app :terminal))
-    :poll-fn        (lambda (app) (poll-terminal-host app :terminal))))
+    :poll-fn        (lambda (app) (poll-terminal-host app :lisp-shell))))

@@ -417,7 +417,7 @@
     (assert (eq node (generix.ui::window-node-at win x y)))
     (dolist (state '(1 0))
       (hal-inject-pointer-button (session-backend s) 272 state 0)
-      (pump s 2))))
+      (pump s 4))))
 
 (defun result-kinds (app)
   (remove-duplicates (mapcar #'palette-item-kind (meta-run-results app))))

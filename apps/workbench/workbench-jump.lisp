@@ -645,7 +645,7 @@ Returns the live mission-control-app if available."
                (when (workbench-code app) (ui-invalidate (workbench-code app) :layout t))
                (when (widget app :note-view) (ui-invalidate (widget app :note-view) :layout t))
                (status app (if next "Line wrap enabled" "Line wrap disabled")))))
-      (cmd "Send to Lisp Shell (glish)" "Ctrl+Shift+G"
+      (cmd "Send to glish" "Ctrl+Shift+G"
            (lambda () (send-to-lisp-shell app)))
       (cmd "Jump to Buffer Symbol (@)" "Ctrl+P @"
            (lambda () (open-quick-jump app "@ ")))
@@ -810,19 +810,18 @@ Notes, Side2 objects, local Shell/Terminal tabs, Workspace Files, Actions)."
                      (focus-workspace app)))))))
       ;; 6. Live Side2 Terminals, Agents, Spaces & Tabs
       (%collect-side2-candidates app #'add)
-      ;; 7. Live local Lisp Shell & Terminal tabs
-      (dolist (kind '(:lisp-shell :terminal))
-        (let ((host (%get-term-host app kind)))
-          (when host
-            (loop for tab in (term-host-tabs host) for idx from 0 do
-              (let ((h host) (i idx) (k kind))
-                (add (if (eq k :lisp-shell) "SHELL" "TERM")
-                     (%tab-display-title tab)
-                     (or (term-tab-cwd tab) "")
-                     (lambda ()
-                       (select-mode app k)
-                       (select-terminal-tab h i)
-                       (focus-workspace app))))))))
+      ;; 7. Live local glish tabs
+      (let ((host (%get-term-host app :lisp-shell)))
+        (when host
+          (loop for tab in (term-host-tabs host) for idx from 0 do
+            (let ((h host) (i idx))
+              (add "GLISH"
+                   (%tab-display-title tab)
+                   (or (term-tab-cwd tab) "")
+                   (lambda ()
+                     (select-mode app :lisp-shell)
+                     (select-terminal-tab h i)
+                     (focus-workspace app)))))))
       ;; 8. Project Files on disk under workspace root (lazy cached scan)
       (dolist (entry (%ensure-workspace-file-index))
         (let ((rel (car entry))
@@ -844,8 +843,8 @@ Notes, Side2 objects, local Shell/Terminal tabs, Workspace Files, Actions)."
       (add "ACT" "Toggle Notes Pages Sidebar" "Alt+P" (lambda () (select-mode app :notes) (toggle-notes-sidebar app)))
       (add "ACT" "Toggle Zen Focus Mode" "F11" (lambda () (toggle-zen-mode app)))
       (add "ACT" "Pin / Unpin Current Item" "Rail Dock" (lambda () (pin-current-context app)))
-      (add "ACT" "Send Selection to Lisp Shell (glish)" "Ctrl+Shift+G" (lambda () (send-to-lisp-shell app)))
-      (add "ACT" "Open Workbench Settings" "Ctrl+8 / Ctrl+," (lambda () (select-mode app :settings))))
+      (add "ACT" "Send Selection to glish" "Ctrl+Shift+G" (lambda () (send-to-lisp-shell app)))
+      (add "ACT" "Open Workbench Settings" "Ctrl+7 / Ctrl+," (lambda () (select-mode app :settings))))
     (nreverse out)))
 
 ;;; ---------------------------------------------------------------------------
@@ -858,14 +857,25 @@ Notes, Side2 objects, local Shell/Terminal tabs, Workspace Files, Actions)."
   selected         ; integer 0..n-1
   bar              ; quick-jump-frame (ui-vstack, visible-p nil when closed)
   badge            ; toolbar-badge
-  input            ; quick-jump-input
-  table            ; viewport-table
+  input            ; quick-jump-input (ui-readline-input)
+  table            ; ui-vstack of ui-chooser-row widgets (:quick-jump-results)
+  viewport         ; ui-chooser-viewport
+  count-label      ; ui-label
+  chips            ; list of ui-chooser-chip widgets
+  mode             ; :all :commands :symbols :line
   suppress-refresh)
 
 (defvar *jump-states* (make-hash-table :test #'eq :weakness :key))
 (defun %get-jump-state (app) (gethash app *jump-states*))
 
 (defparameter *quick-jump-max-results* 12)
+
+(defparameter *workbench-palette-modes*
+  '((:all      "All"     nil)
+    (:commands "> Cmds"  "> ")
+    (:symbols  "@ Syms"  "@ ")
+    (:line     ": Line"  ":"))
+  "Filter chip modes for the Super-Workbench Command & File Palette.")
 
 (defun %parse-palette-query (raw)
   "Return (VALUES MODE QUERY) where MODE is :ALL, :COMMANDS, :SYMBOLS, or :LINE."
@@ -887,25 +897,91 @@ Notes, Side2 objects, local Shell/Terminal tabs, Workspace Files, Actions)."
     (:symbols  "SYMBOLS @")
     (:line     "GO TO LINE :")))
 
+(defun %palette-kind-color (kind theme)
+  (let ((k (string-upcase (or kind ""))))
+    (cond
+      ((member k '("FILE" "RECENT") :test #'string=) (theme-syn-num theme))
+      ((member k '("CMD" "ACT") :test #'string=) (theme-syn-kw theme))
+      ((member k '("SIDE2" "SPACE" "TAB") :test #'string=) (theme-ok-fg theme))
+      ((member k '("BUF" "SYM" "LINE") :test #'string=) (theme-syn-def theme))
+      ((member k '("NOTE" "PIN") :test #'string=) (theme-warn-fg theme))
+      ((member k '("GLISH" "SHELL" "MODE") :test #'string=) (theme-syn-str theme))
+      (t (theme-muted-fg theme)))))
+
+(defun %palette-mode-accent (mode theme)
+  (case mode
+    (:commands (theme-syn-kw theme))
+    (:symbols (theme-syn-def theme))
+    (:line (theme-syn-num theme))
+    (t nil)))
+
+(defun %set-palette-mode (state mode)
+  (let* ((input (jump-state-input state))
+         (entry (assoc mode *workbench-palette-modes*))
+         (prefix (or (third entry) "")))
+    (multiple-value-bind (_old-mode term) (%parse-palette-query (ui-value input))
+      (declare (ignore _old-mode))
+      (let ((next (concatenate 'string prefix term)))
+        (setf (ui-value input) next)
+        (generix.ui::text-move input (length next) nil)
+        (ui-focus (ui-app-root (jump-state-app state)) input)))))
+
+(defun %cycle-palette-mode (state &optional backwards)
+  (let* ((keys (mapcar #'first *workbench-palette-modes*))
+         (idx (or (position (or (jump-state-mode state) :all) keys) 0))
+         (next (nth (mod (+ idx (if backwards -1 1)) (length keys)) keys)))
+    (%set-palette-mode state next)))
+
+(defun %reveal-jump-selection (state)
+  (let ((vp (jump-state-viewport state)))
+    (when vp
+      (let* ((rh (generix.ui::chooser-row-height))
+             (y (* (jump-state-selected state) rh))
+             (offset (ui-scroll-y vp))
+             (h (max rh (generix.ui::viewport-height vp))))
+        (setf (ui-scroll-y vp) (max 0 (min y (max offset (- (+ y rh) h)))))))))
+
 (defun %render-jump-table (state)
   (let* ((app (jump-state-app state))
          (items (jump-state-items state))
-         (sel (if items (max 0 (min (1- (length items)) (jump-state-selected state))) 0)))
-    (setf (jump-state-selected state) sel
-          (ui-rows (jump-state-table state))
-          (loop for item in items for idx from 0
-                collect (list item
-                              (if (= idx sel) (format nil "▶ ~A" (jump-item-kind item))
-                                  (format nil "  ~A" (jump-item-kind item)))
-                              (jump-item-label item)
-                              (jump-item-detail item))))
-    (when items
-      (setf (ui-value (jump-state-table state)) (nth sel items)))
+         (sel (if items (max 0 (min (1- (length items)) (jump-state-selected state))) 0))
+         (rows-box (jump-state-table state))
+         (cnt (jump-state-count-label state)))
+    (setf (jump-state-selected state) sel)
+    (when cnt
+      (setf (ui-label-text cnt) (format nil "~D match~:[es~;~]" (length items) (= 1 (length items)))))
+    (ui-rebuild-children
+     rows-box
+     (if items
+         (loop for item in items for idx from 0
+               collect
+               (let ((it item) (i idx))
+                 (make-instance 'ui-chooser-row
+                                :object it
+                                :ptype 'presentation-object
+                                :label (jump-item-label it)
+                                :badge (format nil "[~A]" (jump-item-kind it))
+                                :badge-color (lambda (theme) (%palette-kind-color (jump-item-kind it) theme))
+                                :detail (jump-item-detail it)
+                                :selected-p (lambda () (= i (jump-state-selected state)))
+                                :action (lambda (node)
+                                          (declare (ignore node))
+                                          (%activate-jump-item state it)))))
+         (list (make-instance 'ui-label :text "No matching candidates"))))
+    (let ((vp (jump-state-viewport state)))
+      (when vp
+        (let* ((rh (generix.ui::chooser-row-height))
+               (want-h (max 36 (min 220 (* (max 1 (min 8 (length items))) rh)))))
+          (setf (ui-min-h vp) want-h))))
+    (%reveal-jump-selection state)
     (ui-invalidate (ui-app-root app) :layout t)))
 
 (defun %refresh-jump-matches (state)
   (let ((app (jump-state-app state)))
     (multiple-value-bind (mode query) (%parse-palette-query (ui-value (jump-state-input state)))
+      (unless (eq mode (jump-state-mode state))
+        (setf (jump-state-mode state) mode)
+        (mapc #'ui-invalidate (jump-state-chips state)))
       (let ((badge (jump-state-badge state))
             (blabel (%palette-badge-label mode)))
         (when (and badge (not (equal blabel (ui-label-text badge))))
@@ -938,8 +1014,9 @@ Notes, Side2 objects, local Shell/Terminal tabs, Workspace Files, Actions)."
     (generix.jewel:jewel-sound :click)
     t))
 
-(defclass quick-jump-input (ui-text-input)
-  ((state :initarg :state :reader jump-input-state)))
+(defclass quick-jump-input (ui-readline-input)
+  ((state :initarg :state :reader jump-input-state))
+  (:default-initargs :always-caret-p t :reticle-p t))
 
 (defmethod (setf ui-value) :after (val (field quick-jump-input))
   (declare (ignore val))
@@ -958,46 +1035,63 @@ Notes, Side2 objects, local Shell/Terminal tabs, Workspace Files, Actions)."
        (let ((item (nth (jump-state-selected st) (jump-state-items st))))
          (if item (%activate-jump-item st item) (%close-quick-jump st)))
        t)
-      ((and (= state 1) (= ks #xFF52)) ; Up
+      ((and (= state 1) (member ks '(#xFF09 #xFE20))) ; Tab / Shift+Tab cycles palette mode
+       (%cycle-palette-mode st (or (= ks #xFE20) (logbitp 0 mods)))
+       t)
+      ((and (= state 1) (or (= ks #xFF52) (and (logbitp 2 mods) (= ks #x70)))) ; Up / Ctrl+P
        (when (jump-state-items st)
          (setf (jump-state-selected st)
                (mod (1- (jump-state-selected st)) (length (jump-state-items st))))
-         (%render-jump-table st))
+         (%reveal-jump-selection st)
+         (ui-invalidate (jump-state-table st)))
        t)
-      ((and (= state 1) (= ks #xFF54)) ; Down
+      ((and (= state 1) (or (= ks #xFF54) (and (logbitp 2 mods) (= ks #x6E)))) ; Down / Ctrl+N
        (when (jump-state-items st)
          (setf (jump-state-selected st)
                (mod (1+ (jump-state-selected st)) (length (jump-state-items st))))
-         (%render-jump-table st))
+         (%reveal-jump-selection st)
+         (ui-invalidate (jump-state-table st)))
        t)
       (t (call-next-method)))))
 
-(defclass quick-jump-frame (ui-vstack) ())
-(defmethod ui-render ((node quick-jump-frame) canvas theme root)
-  (let ((ramp (theme-chrome-ramp theme)))
-    (generix.jewel:jewel-bevel canvas (ui-draw-x node root) (ui-draw-y node root)
-                               (ui-w node) (ui-h node)
-                               (bevel-ramp-base ramp) (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
-                               :bevel 2 :accent-top-rgba (theme-warn-fg theme)))
-  (call-next-method))
-
 (defmethod build-quick-jump-bar ((app workbench-app))
-  (let* ((st (make-jump-state :app app :selected 0))
+  (let* ((st (make-jump-state :app app :selected 0 :mode :all))
+         (chips (loop for (m lbl nil) in *workbench-palette-modes*
+                      collect (let ((mode m))
+                                (make-instance 'ui-chooser-chip
+                                               :label lbl
+                                               :selected-fn (lambda () (eq mode (jump-state-mode st)))
+                                               :accent-color-fn (lambda (theme) (%palette-mode-accent mode theme))
+                                               :action (lambda (node)
+                                                         (declare (ignore node))
+                                                         (%set-palette-mode
+                                                          st (if (eq mode (jump-state-mode st)) :all mode)))))))
+         (header (make-instance 'ui-chooser-header :children chips))
          (badge (control app 'toolbar-badge :quick-jump-badge :text "QUICK JUMP"))
          (input (control app 'quick-jump-input :quick-jump-input :state st :value "" :weight 1))
-         (table (control app 'viewport-table :quick-jump-results
-                         :headers '("Type" "Target" "Details")
-                         :action (lambda (n) (%activate-jump-item st (ui-value n)))))
-         (bar (control app 'quick-jump-frame :quick-jump-bar :visible-p nil :padding 6 :gap 4
-                       :children (list (strip badge
-                                              input
-                                              (button "×" (lambda () (%close-quick-jump st))
-                                                      :id :quick-jump-close :hint "Esc · close Quick-Jump"))
-                                       table))))
+         (count-lbl (make-instance 'ui-label :text "0 matches"))
+         (rows-box (control app 'ui-vstack :quick-jump-results :padding 0 :gap 0))
+         (viewport (make-instance 'ui-chooser-viewport :min-h 120 :children (list rows-box)))
+         (hint (make-instance 'ui-label
+                              :text "> Cmds   @ Syms   : Line   Tab Mode   Up/Down Select   Enter Run   Esc Close"))
+         (bar (control app 'ui-chooser-panel :quick-jump-bar :visible-p nil :padding 6 :gap 4
+                       :chips chips :badge badge :input input :count-label count-lbl
+                       :viewport viewport :rows rows-box :hint-label hint
+                       :children (list header
+                                       (make-instance 'ui-hstack :padding 0 :gap 4
+                                                      :children (list badge input count-lbl
+                                                                      (button "×" (lambda () (%close-quick-jump st))
+                                                                              :id :quick-jump-close
+                                                                              :hint "Esc · close Quick-Jump")))
+                                       viewport
+                                       hint))))
     (setf (jump-state-bar st) bar
           (jump-state-badge st) badge
           (jump-state-input st) input
-          (jump-state-table st) table
+          (jump-state-table st) rows-box
+          (jump-state-viewport st) viewport
+          (jump-state-count-label st) count-lbl
+          (jump-state-chips st) chips
           (gethash app *jump-states*) st)
     bar))
 
@@ -1287,8 +1381,8 @@ Notes, Side2 objects, local Shell/Terminal tabs, Workspace Files, Actions)."
                      :note-font-size (and nview (ed:editor-effective-font-size nview))
                      :repl-font-size generix.shell:*shell-font-size*
                      :lisp-shell-font-size (if ls-view (term:terminal-font-size ls-view) *lisp-shell-default-font-size*)
-                     :terminal-font-size (if tm-view (term:terminal-font-size tm-view) *terminal-default-font-size*)
-                     :term-font-size (if tm-view (term:terminal-font-size tm-view) *terminal-default-font-size*)
+                     :terminal-font-size (if ls-view (term:terminal-font-size ls-view) *lisp-shell-default-font-size*)
+                     :term-font-size (if ls-view (term:terminal-font-size ls-view) *lisp-shell-default-font-size*)
                      :notes-prose-max-width *notes-prose-max-width*
                      :sparks-enabled (not (null *workbench-sparks-enabled-p*))
                      :notes-idle-sync-ms *notes-idle-sync-ms*
@@ -1347,10 +1441,11 @@ Notes, Side2 objects, local Shell/Terminal tabs, Workspace Files, Actions)."
                     (refresh-zoom-label (widget app :note-view)))
                   (when (integerp rpx)
                     (generix.shell:shell-set-font-size rpx))
-                  (when (integerp lpx)
-                    (set-terminal-host-font-size app :lisp-shell lpx))
-                  (when (integerp tpx)
-                    (set-terminal-host-font-size app :terminal tpx))
+                  (cond
+                    ((integerp lpx)
+                     (set-terminal-host-font-size app :lisp-shell lpx))
+                    ((integerp tpx)
+                     (set-terminal-host-font-size app :lisp-shell tpx)))
                   (when (member :notes-prose-max-width form)
                     (let ((pw (getf form :notes-prose-max-width)))
                       (when (or (null pw) (and (integerp pw) (<= 480 pw 1600)))

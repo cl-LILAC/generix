@@ -1014,6 +1014,20 @@ At SCALE-FP <= 65536 (1.0x), returns the exact base handle with zero extra overh
             (* (length text) (max 6 (round (* (cdr font) 8) 13)))
             (* (length text) 8 scale)))))
 
+(defun measure-text-at-scale (text scale-fp &key (scale 1) font)
+  "Measure TEXT in logical pixels matching CANVAS-DRAW-TEXT at 16.16 SCALE-FP."
+  (if (or (null scale-fp) (<= scale-fp +canvas-scale-fp-one+))
+      (measure-text text :scale scale :font font)
+      (let ((f (scaled-font-handle font scale-fp :scale scale)))
+        (if f
+            (values (round (* (%ft-measure f (%font-text text)) +canvas-scale-fp-one+) scale-fp))
+            (measure-text text :scale scale :font font)))))
+
+(defun canvas-measure-text (canvas text &key (scale 1) font)
+  "Measure TEXT in logical pixels matching CANVAS-DRAW-TEXT on CANVAS (HiDPI-aware)."
+  (measure-text-at-scale text (if canvas (canvas-scale-fp canvas) +canvas-scale-fp-one+)
+                         :scale scale :font font))
+
 (defun truncate-text (s max-chars)
   (if (> (length s) max-chars)
       (concatenate 'string (subseq s 0 (max 0 (- max-chars 2))) "..")

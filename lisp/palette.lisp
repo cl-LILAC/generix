@@ -684,15 +684,7 @@ fresh. Returns NIL when generix/nyxt-bridge is not loaded or not connected."
        raw)
       (t nil))))
 
-(defclass candidate-viewport (ui-scroll-view) ())
-
-(defmethod ui-measure ((view candidate-viewport) width height)
-  ;; The list takes the space remaining below the search field and above the hints.
-  (values 42 42))
-
-(defmethod ui-render :before ((view candidate-viewport) canvas theme root)
-  (canvas-fill-rect canvas (ui-draw-x view root) (ui-draw-y view root) (ui-w view) (ui-h view)
-                    (theme-well-base theme)))
+(defclass candidate-viewport (ui-chooser-viewport) ())
 
 (defclass empty-results-label (ui-label) ())
 (defmethod ui-render ((label empty-results-label) canvas theme root)
@@ -999,90 +991,15 @@ starting with ~/."
     i))
 
 (defun readline-edit (text cursor keysym mods &optional (kill ""))
-  "Apply one libreadline chord to the line TEXT with its CURSOR.
-Returns the new text, the new cursor and the kill buffer, or NIL when the key is
-not such a chord. TEXT itself is returned when the line does not change.
+  "Delegate to GENERIX.UI:READLINE-EDIT-TEXT."
+  (generix.ui:readline-edit-text text cursor keysym mods kill))
 
-  Ctrl+A, Ctrl+E                       start and end of line
-  Ctrl+B, Ctrl+F                       back and forward one character
-  Ctrl+Left, Ctrl+Right, Alt+B, Alt+F  back and forward one word
-  Ctrl+W                               kill back to the previous blank
-  Alt+Backspace, Ctrl+Backspace        kill the word before the cursor
-  Alt+D, Ctrl+Delete                   kill the word after the cursor
-  Ctrl+U, Ctrl+K                       kill to the start, to the end of line
-  Ctrl+D, Ctrl+H                       delete the character at, before the cursor
-  Ctrl+Y                               yank the last kill"
-  (let* ((len (length text))
-         (cursor (max 0 (min len cursor)))
-         (chord (logand mods #x4c)))
-    (flet ((move (to) (values text (max 0 (min len to)) kill))
-           (cut (from to &optional (save t))
-             (if (>= from to)
-                 (values text cursor kill)
-                 (values (concatenate 'string (subseq text 0 from) (subseq text to))
-                         from
-                         (if save (subseq text from to) kill)))))
-      (cond
-        ((= chord #x04)
-         (case keysym
-           (#x61 (move 0))
-           (#x65 (move len))
-           (#x62 (move (1- cursor)))
-           (#x66 (move (1+ cursor)))
-           (#xff51 (move (%word-start text cursor)))
-           (#xff53 (move (%word-end text cursor)))
-           (#x77 (cut (%blank-word-start text cursor) cursor))
-           (#xff08 (cut (%word-start text cursor) cursor))
-           (#xffff (cut cursor (%word-end text cursor)))
-           (#x75 (cut 0 cursor))
-           (#x6b (cut cursor len))
-           (#x64 (cut cursor (min len (1+ cursor)) nil))
-           (#x68 (cut (max 0 (1- cursor)) cursor nil))
-           (#x79 (if (zerop (length kill))
-                     (values text cursor kill)
-                     (values (concatenate 'string (subseq text 0 cursor) kill (subseq text cursor))
-                             (+ cursor (length kill))
-                             kill)))
-           (t nil)))
-        ((= chord #x08)
-         (case keysym
-           (#x62 (move (%word-start text cursor)))
-           (#x66 (move (%word-end text cursor)))
-           (#xff08 (cut (%word-start text cursor) cursor))
-           (#x64 (cut cursor (%word-end text cursor)))
-           (t nil)))
-        (t nil)))))
+(defclass meta-run-field (ui-readline-input) ()
+  (:default-initargs :always-caret-p t :reticle-p t)
+  (:documentation "The Meta-Run query: a toolkit UI-READLINE-INPUT with solid cursor and reticle."))
 
-(defclass meta-run-field (ui-text-input)
-  ((kill :initform "" :accessor field-kill))
-  (:documentation "The Meta-Run query: a text input with libreadline chords and a solid cursor."))
-
-(defmethod ui-handle-key ((field meta-run-field) kc ks mods state)
-  (multiple-value-bind (text cursor kill)
-      (and (= state 1)
-           (readline-edit (ui-value field) (generix.ui::text-cursor field) ks mods (field-kill field)))
-    (cond ((null text) (call-next-method))
-          (t (setf (field-kill field) kill)
-             (unless (eq text (ui-value field)) (setf (ui-value field) text))
-             (generix.ui::text-move field cursor nil)
-             t))))
-
-(defmethod ui-repeatable-key-p ((field meta-run-field) ks mods)
-  (or (call-next-method)
-      (let ((chord (logand mods #x4c)))
-        (or (and (= chord #x04) (member ks '(#xff51 #xff53 #xff08 #xffff #x62 #x66 #x64 #x68 #x77)))
-            (and (= chord #x08) (member ks '(#x62 #x66 #x64 #xff08)))))))
-
-(defmethod ui-render :after ((field meta-run-field) canvas theme root)
-  ;; The dialog sends its keys to this field whichever widget has the focus, so
-  ;; the cursor is always drawn, two pixels wide, and the field always carries
-  ;; the corner brackets of the focus reticle.
-  (let ((x (ui-draw-x field root)) (y (ui-draw-y field root))
-        (px (generix.ui::text-position-x field (generix.ui::text-cursor field))))
-    (with-canvas-clip (canvas (+ x 4) y (max 0 (- (ui-w field) 6)) (ui-h field))
-      (canvas-fill-rect canvas (+ x 4 (- px (generix.ui::text-pan field))) (+ y 3) 2 17
-                        (theme-well-fg theme)))
-    (generix.jewel:jewel-reticle canvas x y (ui-w field) (ui-h field) (theme-warn-fg theme))))
+(defun field-kill (field) (generix.ui::readline-input-kill field))
+(defun (setf field-kill) (val field) (setf (generix.ui::readline-input-kill field) val))
 
 ;;; The dialog
 
@@ -1178,30 +1095,22 @@ The category lives in the query's prefix character, so this rewrites the query."
          (index (or (position (meta-run-category app) keys) 0)))
     (meta-run-set-category app (nth (mod (+ index (if backwards -1 1)) (length keys)) keys))))
 
-(defclass meta-run-chip (ui-button)
+(defclass meta-run-chip (ui-chooser-chip)
   ((app :initarg :app :reader chip-app)
    (category :initarg :category :reader chip-category))
   (:default-initargs :focusable-p nil)
   (:documentation "One category filter chip in the Meta-Run header."))
 
-(defmethod ui-render ((chip meta-run-chip) canvas theme root)
-  (let* ((x (ui-draw-x chip root)) (y (ui-draw-y chip root))
-         (category (chip-category chip))
-         (selected (eq category (meta-run-category (chip-app chip))))
-         (ramp (if (or selected (eq chip (ui-hovered-node root)))
-                   (theme-active-ramp theme)
-                   (theme-chrome-ramp theme))))
-    ;; A machined key: lit while the pointer is on it, held down while it filters.
-    (generix.jewel:jewel-bevel canvas x y (ui-w chip) (ui-h chip) (bevel-ramp-base ramp)
-                               (bevel-ramp-hi ramp) (bevel-ramp-lo ramp) :bevel 1
-                               :sunken-p (or selected (generix.ui::pressed-p chip)))
-    (canvas-draw-text canvas (ui-label-text chip) (+ x 6) (+ y (max 1 (floor (- (ui-h chip) 15) 2)))
-                      (bevel-ramp-fg ramp) :font :ui)
-    ;; The stripe repeats the colour of the category's candidate badge.
-    (unless (eq category :all)
-      (canvas-fill-rect canvas (+ x 4) (+ y (ui-h chip) -5) (max 0 (- (ui-w chip) 8)) 2
-                        (candidate-badge-color
-                         (first (fourth (assoc category *meta-run-categories*))) theme)))))
+(defmethod initialize-instance :after ((chip meta-run-chip) &key)
+  (let ((app (chip-app chip))
+        (cat (chip-category chip)))
+    (setf (generix.ui::chooser-chip-selected-fn chip)
+          (lambda () (eq cat (meta-run-category app)))
+          (generix.ui::chooser-chip-accent-color-fn chip)
+          (unless (eq cat :all)
+            (lambda (theme)
+              (candidate-badge-color
+               (first (fourth (assoc cat *meta-run-categories*))) theme))))))
 
 (defun %chip-activated (chip)
   ;; Clicking the chip of the current category returns to All.
@@ -1211,34 +1120,12 @@ The category lives in the query's prefix character, so this rewrites the query."
                                    (chip-category chip)))
     (ui-focus (ui-app-root app) (chooser-field app))))
 
-(defclass meta-run-header (ui-hstack) ()
-  (:default-initargs :padding 3 :gap 3)
+(defclass meta-run-header (ui-chooser-header) ()
   (:documentation "The bar of category chips: a raised machined strip under an accent line."))
 
-(defmethod ui-render ((header meta-run-header) canvas theme root)
-  (let ((ramp (theme-chrome-ramp theme)))
-    (generix.jewel:jewel-bevel canvas (ui-draw-x header root) (ui-draw-y header root)
-                               (ui-w header) (ui-h header) (bevel-ramp-base ramp)
-                               (bevel-ramp-hi ramp) (bevel-ramp-lo ramp) :bevel 1
-                               :accent-top-rgba (bevel-ramp-base (theme-active-ramp theme))))
-  (call-next-method))
-
-(defclass meta-run-panel (ui-vstack) ()
+(defclass meta-run-panel (ui-chooser-panel) ()
   (:documentation "The body of the Meta-Run dialog: a machined slab on which the
 header bar casts its shadow."))
-
-(defmethod ui-render ((panel meta-run-panel) canvas theme root)
-  (let ((ramp (theme-chrome-ramp theme))
-        (header (find-if (lambda (node) (typep node 'meta-run-header)) (ui-children panel))))
-    (generix.jewel:jewel-bevel canvas (ui-draw-x panel root) (ui-draw-y panel root)
-                               (ui-w panel) (ui-h panel) (bevel-ramp-base ramp)
-                               (bevel-ramp-hi ramp) (bevel-ramp-lo ramp) :bevel 2)
-    ;; The slab is painted afresh above, so the shadow never darkens twice.
-    (when header
-      (generix.jewel:jewel-shadow canvas (ui-draw-x header root) (ui-draw-y header root)
-                                  (ui-w header) (ui-h header)
-                                  :offset-x 2 :offset-y 3 :spread 2 :alpha 96)))
-  (call-next-method))
 
 (defmethod chooser-panel-class ((app meta-run-app)) 'meta-run-panel)
 

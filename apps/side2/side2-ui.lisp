@@ -61,6 +61,8 @@ the default side2d socket.")
 (defun ensure-side2-connection ()
   (when (and *side2-auto-connect* (null (side2-endpoints)))
     (side2-connect))
+  (when (and *side2-auto-connect* (generix.side2::side2-hosts-persistence-active-p))
+    (ignore-errors (side2-load-saved-hosts)))
   (side2-endpoints))
 
 ;;; ---------------------------------------------------------------------------

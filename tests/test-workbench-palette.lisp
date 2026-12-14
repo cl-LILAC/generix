@@ -260,12 +260,27 @@
   ;; Verify registered Generix list-commands entries appear under >
   (wb:open-command-palette *app*)
   (pump 2)
+  (check "Command palette reuses the shared Generix UI chooser toolkit (ui-chooser-panel + ui-readline-input)"
+    (and (typep (find-id :quick-jump-bar) 'ui-chooser-panel)
+         (typep (find-id :quick-jump-input) 'ui-readline-input)
+         (= 4 (length (chooser-panel-chips (find-id :quick-jump-bar))))))
+  ;; Readline chords (Ctrl+U kills to start of line) and Tab mode cycling
   (setf (ui-value (find-id :quick-jump-input)) "> open-workbench")
+  (generix.ui::text-move (find-id :quick-jump-input) 16 nil)
   (pump 2)
   (let* ((st (wb::%get-jump-state *app*))
          (items (wb::jump-state-items st)))
-    (check "Command palette includes registered Generix list-commands entries"
-      (some (lambda (it) (string= "GX-CMD" (wb::jump-item-kind it))) items)))
+    (check "Command palette includes registered Generix list-commands entries and renders ui-chooser-row items"
+      (and (some (lambda (it) (string= "GX-CMD" (wb::jump-item-kind it))) items)
+           (typep (first (ui-children (find-id :quick-jump-results))) 'ui-chooser-row))))
+  (key #x75 #x04) ; Ctrl+U clears line via ui-readline-input
+  (pump 2)
+  (check "Ctrl+U kills query text via shared ui-readline-input"
+    (string= "" (ui-value (find-id :quick-jump-input))))
+  (key #xFF09 0) ; Tab cycles All -> > Cmds
+  (pump 2)
+  (check "Tab cycles palette mode chips to > Cmds"
+    (string= "COMMANDS >" (ui-label-text (find-id :quick-jump-badge))))
   (key #xFF1B 0)
   (pump 2))
 
