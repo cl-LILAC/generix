@@ -441,6 +441,7 @@ Returns true when there was something to run."
                            (item :display-arranger "Display Arranger"
                                  :command "OPEN-DISPLAY-ARRANGER")
                            (item :lispcalc "LispCalc" :command "OPEN-LISPCALC")
+                           (item :lispamp "LispAmp" :command "OPEN-LISPAMP")
                            (item :hardware-rack "Hardware Rack" :command "OPEN-HARDWARE-RACK")
                            (item :process-inspector "Process Inspector"
                                  :command "OPEN-PROCESS-INSPECTOR")

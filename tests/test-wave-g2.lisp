@@ -147,7 +147,7 @@
                 (mapcar #'desktop-menu-item-id *desktop-menu*)))
   (check "Applications lists the native desks (retired Agent Desk absent)"
          (equal '("File Browser" "Calendar & Agenda" "Side2 Mission Control" "Browser Desk"
-                  "Display Arranger" "LispCalc" "Hardware Rack" "Process Inspector" "Settings Studio")
+                  "Display Arranger" "LispCalc" "LispAmp" "Hardware Rack" "Process Inspector" "Settings Studio")
                 (mapcar #'desktop-menu-item-label
                         (desktop-menu-item-children (find-desktop-menu-item :applications)))))
   (check "Layout offers BSP, Tabbed and Floating"

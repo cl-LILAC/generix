@@ -1007,7 +1007,11 @@ Checks floating windows in descending Z-order first, then tiled windows."
         ;; Floating windows preserve explicit float geometry (flags: 9 = active+floating, 13 = active+maximized+floating)
         (dolist (entry floating)
           (apply-geom entry (- (surface-entry-float-x entry) origin-x) (surface-entry-float-y entry)
-                      (max 220 (surface-entry-float-width entry)) (max 140 (surface-entry-float-height entry))
+                      (max 220 (surface-entry-float-width entry))
+                      ;; A native mini-player may opt into a single row under its title bar.
+                      (max (if (and (eq :native (surface-entry-kind entry))
+                                    (getf (surface-entry-ext entry) :compact-strip)) 64 140)
+                           (surface-entry-float-height entry))
                       (if (getf (surface-entry-ext entry) :maximized) 13 9)))
         (let ((fs (find (engine-fullscreen-surface-id engine) active :key #'surface-entry-id)))
           (when fs
