@@ -164,4 +164,11 @@
    #:ui-chroma-palette-editor #:ui-chroma-tile-editor #:ui-chroma-room-editor
    #:chroma-visual-studio-app #:open-chroma-visual-studio
    #:export-palette-lisp #:export-tile-lisp #:export-scene-lisp
-   #:register-chroma-wave3-mcp-tools #:unregister-chroma-wave3-mcp-tools))
+   #:register-chroma-wave3-mcp-tools #:unregister-chroma-wave3-mcp-tools
+
+   ;; Wave 4 Track 1: CHROMA Audio in Built-in Games & .uge Audition Builder (uge-audition.lisp)
+   #:build-uge-audition-rom #:audition-uge-in-studio
+
+   ;; Wave 4 Track 2: Full Live Hot-Patch (Tile, Tilemap, Workbench) (visual-editors.lisp)
+   #:chroma-hot-patch-tile #:chroma-hot-patch-tilemap
+   #:chroma-workbench-eval-and-patch))

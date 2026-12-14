@@ -136,4 +136,18 @@
    #:gbc-cdl-start #:gbc-cdl-stop #:gbc-cdl-reset #:gbc-cdl-active-p
    #:gbc-cdl-snapshot #:gbc-cdl-stats
    #:lift-rom-to-chroma #:write-lifted-chroma-file #:gbc-lockstep-diff
-   #:register-gbc-cdl-mcp-tools #:unregister-gbc-cdl-mcp-tools))
+   #:register-gbc-cdl-mcp-tools #:unregister-gbc-cdl-mcp-tools
+
+   ;; Wave 4 Track 3: Stage-2 Symbolic CDL Lifter & CDL Workbench Widget (cdl-lifter.lisp)
+   #:lift-rom-to-chroma-stage2 #:cdl-bank-coverage-summary #:ui-gbc-cdl-view
+
+   ;; Wave 4 Track 4: Power Debugger (RAM Search/Watch, PPU Layers, Fast-Forward) (power-debug.lisp)
+   #:+gbc-layer-bg+ #:+gbc-layer-obj+ #:+gbc-layer-window+ #:+gbc-layer-all+
+   #:gbc-layer-mask #:gbc-toggle-layer
+   #:gbc-ram-search #:make-gbc-ram-search #:ram-search-reset #:ram-search-filter
+   #:ram-search-results #:ram-search-count #:ram-search-width
+   #:gbc-ram-watch #:make-gbc-ram-watch #:ram-watch-add #:ram-watch-remove
+   #:ram-watch-entries #:ram-watch-read-all
+   #:*gbc-fast-forward-rates* #:gbc-fast-forward-multiplier
+   #:ui-gbc-ram-search-view
+   #:register-gbc-power-debug-mcp-tools #:unregister-gbc-power-debug-mcp-tools))
