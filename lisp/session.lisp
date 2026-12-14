@@ -447,6 +447,36 @@ leaving unrelated windows across all Activities untouched."
       (setf (front-panel-dirty-p (session-front-panel *active-session*)) t))
     (values pct muted)))
 
+(define-command media-play-pause ((ignored presentation-object))
+    (:keybinding "XF86AudioPlay")
+  "Toggle playback on the active media deck via *MEDIA-COMMAND-FN*."
+  (declare (ignore ignored))
+  (dispatch-media-command :play-pause))
+
+(define-command media-pause ((ignored presentation-object))
+    (:keybinding "XF86AudioPause")
+  "Pause playback on the active media deck via *MEDIA-COMMAND-FN*."
+  (declare (ignore ignored))
+  (dispatch-media-command :pause))
+
+(define-command media-stop ((ignored presentation-object))
+    (:keybinding "XF86AudioStop")
+  "Stop playback on the active media deck via *MEDIA-COMMAND-FN*."
+  (declare (ignore ignored))
+  (dispatch-media-command :stop))
+
+(define-command media-next ((ignored presentation-object))
+    (:keybinding "XF86AudioNext")
+  "Skip to the next track on the active media deck via *MEDIA-COMMAND-FN*."
+  (declare (ignore ignored))
+  (dispatch-media-command :next))
+
+(define-command media-prev ((ignored presentation-object))
+    (:keybinding "XF86AudioPrev")
+  "Return to the previous track on the active media deck via *MEDIA-COMMAND-FN*."
+  (declare (ignore ignored))
+  (dispatch-media-command :prev))
+
 (define-command lock-session ((ignored presentation-object))
     (:keybinding "Super-Ctrl-l")
   "Engage the Motif workstation session lock screen (hides all windows & grabs input)."
@@ -1619,6 +1649,12 @@ presentation pills into scrollback."
     (#x00 #x1008FF13 volume-up nil)
     (#x00 #x1008FF11 volume-down nil)
     (#x00 #x1008FF12 volume-mute nil)
+    ;; Global hardware media keys (XF86Audio*, 0 mods — work regardless of focused window)
+    (#x00 #x1008FF14 media-play-pause nil)
+    (#x00 #x1008FF31 media-pause nil)
+    (#x00 #x1008FF15 media-stop nil)
+    (#x00 #x1008FF17 media-next nil)
+    (#x00 #x1008FF16 media-prev nil)
     (#x40 #x31   switch-activity 1)
     (#x40 #x32   switch-activity 2)
     (#x40 #x33   switch-activity 3)
