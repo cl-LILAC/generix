@@ -53,6 +53,7 @@
    #:overview-toggle
    #:overview-compute-layout
    #:overview-step
+   #:overview-release-caches
    ;; Painting
    #:overview-render-chrome
    #:overview-render-secondary-cover
@@ -222,6 +223,53 @@ corner. Make one with MAKE-OVERVIEW-STATE and keep it for the session."
   (order (make-array +max-window-cards+ :element-type 'fixnum :initial-element 0)
          :type (simple-array fixnum (*)))
   (signature 0 :type (unsigned-byte 48))
+  (layout-gen 0 :type fixnum)
+  ;; Cached offscreen Activity strip canvas and signature.
+  (strip-canvas nil)
+  (strip-cache-valid-p nil :type boolean)
+  (strip-cache-theme nil)
+  (strip-cache-theme-gen -1 :type fixnum)
+  (strip-cache-w 0 :type fixnum)
+  (strip-cache-h 0 :type fixnum)
+  (strip-cache-ox 0 :type fixnum)
+  (strip-cache-oy 0 :type fixnum)
+  (strip-cache-selected nil :type symbol)
+  (strip-cache-hovered-activity nil :type symbol)
+  (strip-cache-hovered-new-p nil :type boolean)
+  (strip-cache-drop-target nil :type symbol)
+  (strip-cache-activity-count 0 :type fixnum)
+  (strip-cache-sig 0 :type (unsigned-byte 48))
+  (strip-tray-x 0 :type fixnum)
+  (strip-tray-y 0 :type fixnum)
+  (strip-tray-w 0 :type fixnum)
+  (strip-tray-h 0 :type fixnum)
+  (strip-render-count 0 :type fixnum)
+  ;; Previous rendered frame state for settled partial dirty-rect updates.
+  (last-render-valid-p nil :type boolean)
+  (last-render-canvas nil)
+  (last-render-zoom -1f0 :type single-float)
+  (last-render-motion-shadow-p nil :type boolean)
+  (last-render-theme nil)
+  (last-render-theme-gen -1 :type fixnum)
+  (last-render-w 0 :type fixnum)
+  (last-render-h 0 :type fixnum)
+  (last-render-ox 0 :type fixnum)
+  (last-render-oy 0 :type fixnum)
+  (last-render-activity nil :type symbol)
+  (last-render-layout-gen -1 :type fixnum)
+  (last-render-strip-sig 0 :type (unsigned-byte 48))
+  (last-render-hovered-id 0 :type (unsigned-byte 64))
+  (last-render-hovered-close-p nil :type boolean)
+  (last-render-focused-id 0 :type (unsigned-byte 64))
+  (last-render-dragged-id 0 :type (unsigned-byte 64))
+  (last-render-emittable-lo 0 :type fixnum)
+  (last-render-emittable-hi 0 :type fixnum)
+  (last-drag-has-p nil :type boolean)
+  (last-drag-target nil :type symbol)
+  (last-drag-x 0 :type fixnum)
+  (last-drag-y 0 :type fixnum)
+  (last-drag-w 0 :type fixnum)
+  (last-drag-h 0 :type fixnum)
   ;; The hot corner.
   (corner-armed-p t :type boolean)
   (corner-since -1 :type fixnum))
@@ -658,6 +706,7 @@ centred."
                      (wc-title card) "" (wc-label card) "")))
     (setf (ov-window-count ov) n)))
 
+(declaim (inline window-index-of))
 (defun window-index-of (ov id)
   "The index of the card of surface ID, or -1."
   (declare (type overview-state ov) (type (unsigned-byte 64) id))
@@ -738,6 +787,7 @@ Call it when the output changes size while the overview is open."
   (layout-stage ov engine)
   (reconcile-pointer-state ov)
   (setf (ov-signature ov) (scene-signature ov engine)
+        (ov-layout-gen ov) (logand (1+ (ov-layout-gen ov)) #x3FFFFFFF)
         (ov-dirty-p ov) t)
   (ov-window-count ov))
 
@@ -818,6 +868,63 @@ Returns true when it is now opening."
          nil)
         (t (overview-open ov engine))))
 
+(defun reset-render-tracking (ov)
+  "Forget the previous rendered frame state so the next render paints in full."
+  (declare (type overview-state ov))
+  (setf (ov-last-render-valid-p ov) nil
+        (ov-last-render-canvas ov) nil
+        (ov-last-render-zoom ov) -1f0
+        (ov-last-render-motion-shadow-p ov) nil
+        (ov-last-render-theme ov) nil
+        (ov-last-render-theme-gen ov) -1
+        (ov-last-render-w ov) 0
+        (ov-last-render-h ov) 0
+        (ov-last-render-ox ov) 0
+        (ov-last-render-oy ov) 0
+        (ov-last-render-activity ov) nil
+        (ov-last-render-layout-gen ov) -1
+        (ov-last-render-strip-sig ov) 0
+        (ov-last-render-hovered-id ov) 0
+        (ov-last-render-hovered-close-p ov) nil
+        (ov-last-render-focused-id ov) 0
+        (ov-last-render-dragged-id ov) 0
+        (ov-last-render-emittable-lo ov) 0
+        (ov-last-render-emittable-hi ov) 0
+        (ov-last-drag-has-p ov) nil
+        (ov-last-drag-target ov) nil
+        (ov-last-drag-x ov) 0
+        (ov-last-drag-y ov) 0
+        (ov-last-drag-w ov) 0
+        (ov-last-drag-h ov) 0)
+  nil)
+
+(defun overview-release-caches (ov)
+  "Release any cached offscreen canvases held by OV (such as the cached Activity
+strip canvas) and reset incremental render tracking. Safe to call repeatedly."
+  (declare (type overview-state ov))
+  (when (ov-strip-canvas ov)
+    (destroy-rgba-canvas (ov-strip-canvas ov))
+    (setf (ov-strip-canvas ov) nil))
+  (setf (ov-strip-cache-valid-p ov) nil
+        (ov-strip-cache-theme ov) nil
+        (ov-strip-cache-theme-gen ov) -1
+        (ov-strip-cache-w ov) 0
+        (ov-strip-cache-h ov) 0
+        (ov-strip-cache-ox ov) 0
+        (ov-strip-cache-oy ov) 0
+        (ov-strip-cache-selected ov) nil
+        (ov-strip-cache-hovered-activity ov) nil
+        (ov-strip-cache-hovered-new-p ov) nil
+        (ov-strip-cache-drop-target ov) nil
+        (ov-strip-cache-activity-count ov) 0
+        (ov-strip-cache-sig ov) 0
+        (ov-strip-tray-x ov) 0
+        (ov-strip-tray-y ov) 0
+        (ov-strip-tray-w ov) 0
+        (ov-strip-tray-h ov) 0)
+  (reset-render-tracking ov)
+  ov)
+
 (defun finish-close (ov)
   (declare (type overview-state ov))
   (reset-pointer-state ov)
@@ -831,6 +938,7 @@ Returns true when it is now opening."
         (ov-closing-p ov) nil
         (ov-animating-p ov) nil
         (ov-dirty-p ov) t)
+  (overview-release-caches ov)
   (motion-cancel :mission-control))
 
 (defun overview-step (ov &optional engine now-ms)
@@ -975,46 +1083,97 @@ other than the one on the stage, the symbol NEW-CARD for the New card, or NIL."
                                 :bevel 1 :sunken-p t)
     (canvas-draw-text canvas text (+ x 18) (+ y 10) (theme-muted-fg theme) :font :ui)))
 
-(defun render-stage (ov engine canvas theme chrome active zoom dx dy)
-  "The frames of the window cards, each with a hole where its miniature goes."
-  (declare (type overview-state ov) (type single-float zoom) (type fixnum dx dy))
+(declaim (inline card-padded-bounds rects-intersect-p compute-emittable-masks record-render-state))
+
+(defun card-padded-bounds (card zoom off-x off-y)
+  "Padded canvas bounding box of CARD at ZOOM including frame, reticle (-4..+4)
+and full drop shadow (+7 right, +8 bottom), as (VALUES X0 Y0 X1 Y1)."
+  (declare (type overview-window-card card) (type single-float zoom)
+           (type fixnum off-x off-y))
+  (multiple-value-bind (x y w h) (card-pixels-at card zoom)
+    (multiple-value-bind (fx fy fw fh) (frame-of (+ x off-x) (+ y off-y) w h)
+      (values (- fx 4) (- fy 4) (+ fx fw 7) (+ fy fh 8)))))
+
+(defun rects-intersect-p (ax0 ay0 ax1 ay1 bx0 by0 bx1 by1)
+  "True when two half-open rectangles [AX0,AX1)x[AY0,AY1) and [BX0,BX1)x[BY0,BY1) overlap."
+  (declare (type fixnum ax0 ay0 ax1 ay1 bx0 by0 bx1 by1))
+  (and (< ax0 bx1) (< bx0 ax1) (< ay0 by1) (< by0 ay1)))
+
+(defun render-card-motion-shadow (canvas fx fy fw fh shown)
+  "Fast two-strip L-shaped drop shadow used while cards are actively zooming (< 0.99)."
+  (declare (type rgba-canvas canvas) (type fixnum fx fy fw fh)
+           (type single-float shown))
+  (when (and (plusp fw) (plusp fh) (> shown 0f0))
+    (let* ((alpha (min #xE8 (+ (px (* +scrim-alpha+ shown)) (px (* 48f0 shown)))))
+           (rgba (logior #x02040800 (logand alpha #xFF)))
+           (right-h (- fh 4)))
+      (declare (type fixnum alpha right-h) (type (unsigned-byte 32) rgba))
+      (when (plusp right-h)
+        (canvas-fill-rect canvas (+ fx fw) (+ fy 4) 4 right-h rgba))
+      (canvas-fill-rect canvas (+ fx 4) (+ fy fh) fw 4 rgba))))
+
+(defun render-stage (ov engine canvas theme chrome active zoom off-x off-y
+                     &optional clip-x0 clip-y0 clip-x1 clip-y1)
+  "The frames of the window cards, each with a hole where its miniature goes.
+When CLIP-X0..CLIP-Y1 are supplied, cards whose padded bounds do not intersect
+that half-open rectangle are skipped."
+  (declare (type overview-state ov) (type single-float zoom) (type fixnum off-x off-y))
   (let ((cards (ov-window-cards ov))
         (furnished (> zoom +furnish-zoom+))
+        (motion-shadow-p (< zoom 0.99f0))
+        (shown (max 0f0 (min 1f0 zoom)))
         (jewel (theme-jewel-color (ov-selected-activity ov) theme))
-        (dragged (dragged-card ov)))
+        (dragged (dragged-card ov))
+        (focused-id (if engine (engine-focused-surface-id engine) 0))
+        (hovered-id (ov-hovered-window-id ov)))
+    (declare (type single-float shown)
+             (type (unsigned-byte 64) focused-id hovered-id))
     (when (and furnished (zerop (ov-window-count ov)))
-      (render-empty-hint ov canvas theme dx dy))
+      (when (or (null clip-x0)
+                (rects-intersect-p (+ off-x (ov-stage-x ov)) (+ off-y (ov-stage-y ov))
+                                   (+ off-x (ov-stage-x ov) (ov-stage-w ov))
+                                   (+ off-y (ov-stage-y ov) (ov-stage-h ov))
+                                   clip-x0 clip-y0 clip-x1 clip-y1))
+        (render-empty-hint ov canvas theme off-x off-y)))
     (dotimes (i (ov-window-count ov))
-      (let* ((card (svref cards i))
-             (hovered (and (/= 0 (wc-id card)) (= (wc-id card) (ov-hovered-window-id ov))))
-             (focused (and engine (= (wc-id card) (engine-focused-surface-id engine))))
-             (ramp (if hovered active chrome)))
-        (declare (type overview-window-card card))
+      (let* ((card (the overview-window-card (svref cards i)))
+             (cid (wc-id card)))
+        (declare (type (unsigned-byte 64) cid))
         (multiple-value-bind (x y w h) (card-pixels-at card zoom)
-          (let ((x (+ x dx)) (y (+ y dy)))
+          (let ((x (+ x off-x)) (y (+ y off-y)))
+            (declare (type fixnum x y w h))
             (multiple-value-bind (fx fy fw fh) (frame-of x y w h)
-              (canvas-fill-drop-shadow canvas fx fy fw fh)
-              (canvas-fill-machined-bevel canvas fx fy fw fh (bevel-ramp-base ramp)
-                                          (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
-                                          :bevel 2 :accent-top-rgba (and focused jewel))
-              ;; The miniature shows through a hole. A card with nothing to show,
-              ;; or one whose miniature is travelling with the pointer, keeps a
-              ;; dark well instead.
-              (canvas-fill-rect canvas x y w h
-                                (if (and (card-emittable-p card) (not (eq card dragged)))
-                                    0
-                                    +well-rgba+))
-              (when furnished
-                (let ((close (wc-cw card)))
-                  (when (>= w (+ (wc-label-w card) close 12))
-                    (canvas-draw-text canvas (wc-label card) (+ x 4) (+ fy 6)
-                                      (bevel-ramp-fg ramp) :font :ui-small))
-                  (when (>= close 12)
-                    (render-close-button canvas (- (+ x w) close) (+ fy 3) close (wc-ch card)
-                                         chrome (and hovered (ov-hovered-close-p ov)) theme))))
-              (when hovered
-                (canvas-draw-corner-reticle canvas (- fx 4) (- fy 4) (+ fw 8) (+ fh 8)
-                                            (theme-warn-fg theme) :arm 10 :thickness 2)))))))))
+              (declare (type fixnum fx fy fw fh))
+              (when (or (null clip-x0)
+                        (rects-intersect-p (- fx 4) (- fy 4) (+ fx fw 7) (+ fy fh 8)
+                                           clip-x0 clip-y0 clip-x1 clip-y1))
+                (let* ((hovered (and (/= 0 cid) (= cid hovered-id)))
+                       (focused (and engine (= cid focused-id)))
+                       (ramp (if hovered active chrome)))
+                  (if motion-shadow-p
+                      (render-card-motion-shadow canvas fx fy fw fh shown)
+                      (canvas-fill-drop-shadow canvas fx fy fw fh))
+                  (canvas-fill-machined-bevel canvas fx fy fw fh (bevel-ramp-base ramp)
+                                              (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
+                                              :bevel 2 :accent-top-rgba (and focused jewel))
+                  ;; The miniature shows through a hole. A card with nothing to show,
+                  ;; or one whose miniature is travelling with the pointer, keeps a
+                  ;; dark well instead.
+                  (canvas-fill-rect canvas x y w h
+                                    (if (and (card-emittable-p card) (not (eq card dragged)))
+                                        0
+                                        +well-rgba+))
+                  (when furnished
+                    (let ((close (wc-cw card)))
+                      (when (>= w (+ (wc-label-w card) close 12))
+                        (canvas-draw-text canvas (wc-label card) (+ x 4) (+ fy 6)
+                                          (bevel-ramp-fg ramp) :font :ui-small))
+                      (when (>= close 12)
+                        (render-close-button canvas (- (+ x w) close) (+ fy 3) close (wc-ch card)
+                                             chrome (and hovered (ov-hovered-close-p ov)) theme))))
+                  (when hovered
+                    (canvas-draw-corner-reticle canvas (- fx 4) (- fy 4) (+ fw 8) (+ fh 8)
+                                                (theme-warn-fg theme) :arm 10 :thickness 2)))))))))))
 
 (defun render-strip (ov canvas theme chrome active dx dy)
   "The tray along the top with a card per Activity and the New card."
@@ -1084,6 +1243,192 @@ other than the one on the stage, the symbol NEW-CARD for the New card, or NIL."
                                     :arm (if (eq target 'new-card) 12 5)
                                     :thickness (if (eq target 'new-card) 3 1))))))
 
+(defun strip-tray-rect (ov off-x off-y)
+  "Bounding box of the opaque strip tray in canvas coordinates as (VALUES X Y W H)."
+  (declare (type overview-state ov) (type fixnum off-x off-y))
+  (let* ((cards (ov-activity-cards ov))
+         (n (ov-activity-count ov))
+         (first (the overview-activity-card (svref cards 0)))
+         (new (the overview-activity-card (svref cards n))))
+    (values (+ off-x (ac-x first) -10)
+            (+ off-y (ac-y first) -7)
+            (+ (- (+ (ac-x new) (ac-w new)) (ac-x first)) 20)
+            (+ (ac-h first) 14))))
+
+(defun strip-signature (ov strip-w strip-h theme-gen target)
+  "Lightweight 0-B cache signature of everything the Activity strip renders."
+  (declare (type overview-state ov) (type fixnum strip-w strip-h theme-gen)
+           (type symbol target))
+  (let ((sig (logand #xFFFF (sxhash (ov-selected-activity ov))))
+        (cards (ov-activity-cards ov))
+        (n (ov-activity-count ov))
+        (ox (ov-output-x ov))
+        (oy (ov-output-y ov)))
+    (declare (type (unsigned-byte 48) sig)
+             (type simple-vector cards)
+             (type fixnum n ox oy))
+    (macrolet ((mix (term)
+                 `(setf sig (logand #xFFFFFFFFFFFF
+                                    (+ (* (logand sig #xFFFFFFFFFF) 33)
+                                       (logand (the fixnum ,term) #xFFFFFFFF))))))
+      (mix strip-w)
+      (mix strip-h)
+      (mix theme-gen)
+      (mix (sxhash (ov-hovered-activity ov)))
+      (mix (if (ov-hovered-new-p ov) 1 0))
+      (mix (sxhash target))
+      (mix n)
+      (dotimes (i (1+ n))
+        (let* ((card (the overview-activity-card (svref cards i)))
+               (pcount (ac-preview-count card))
+               (previews (ac-previews card)))
+          (declare (type fixnum pcount) (type (simple-array fixnum (*)) previews))
+          (mix (sxhash (ac-activity card)))
+          (mix (if (ac-new-p card) 1 0))
+          (mix (ac-window-count card))
+          (mix (- (ac-x card) ox))
+          (mix (- (ac-y card) oy))
+          (mix (ac-w card))
+          (mix (ac-h card))
+          (mix (ac-label-w card))
+          (mix pcount)
+          (dotimes (k pcount)
+            (let ((at (* 4 k)))
+              (declare (type fixnum at))
+              (mix (- (aref previews at) ox))
+              (mix (- (aref previews (+ at 1)) oy))
+              (mix (aref previews (+ at 2)))
+              (mix (aref previews (+ at 3))))))))
+    sig))
+
+(defun ensure-strip-cache (ov canvas theme chrome active theme-gen)
+  "Ensure OV's offscreen strip canvas is up to date.
+Returns (VALUES STRIP-CANVAS SIGNATURE REBUILT-P)."
+  (declare (type overview-state ov) (type rgba-canvas canvas) (type fixnum theme-gen))
+  (let* ((sw (the fixnum (canvas-width canvas)))
+         (sh +strip-h+)
+         (ox (ov-output-x ov))
+         (oy (ov-output-y ov))
+         (target (and (dragged-card ov) (drop-target ov)))
+         (sig (strip-signature ov sw sh theme-gen target))
+         (cached (ov-strip-canvas ov))
+         (hit (and (ov-strip-cache-valid-p ov)
+                   cached
+                   (= sw (ov-strip-cache-w ov))
+                   (= sh (ov-strip-cache-h ov))
+                   (= ox (ov-strip-cache-ox ov))
+                   (= oy (ov-strip-cache-oy ov))
+                   (eq theme (ov-strip-cache-theme ov))
+                   (= theme-gen (ov-strip-cache-theme-gen ov))
+                   (eq (ov-selected-activity ov) (ov-strip-cache-selected ov))
+                   (eq (ov-hovered-activity ov) (ov-strip-cache-hovered-activity ov))
+                   (eq (ov-hovered-new-p ov) (ov-strip-cache-hovered-new-p ov))
+                   (eq target (ov-strip-cache-drop-target ov))
+                   (= (ov-activity-count ov) (ov-strip-cache-activity-count ov))
+                   (= sig (ov-strip-cache-sig ov)))))
+    (when hit
+      (return-from ensure-strip-cache (values cached sig nil)))
+    (unless (and cached (= (canvas-width cached) sw) (= (canvas-height cached) sh))
+      (when cached (destroy-rgba-canvas cached))
+      (setf cached (make-rgba-canvas sw sh)
+            (ov-strip-canvas ov) cached))
+    (canvas-clear cached 0)
+    (let ((off-x (- ox))
+          (off-y (- oy)))
+      (declare (type fixnum off-x off-y))
+      (render-strip ov cached theme chrome active off-x off-y)
+      (multiple-value-bind (tx ty tw th) (strip-tray-rect ov off-x off-y)
+        (setf (ov-strip-tray-x ov) tx
+              (ov-strip-tray-y ov) ty
+              (ov-strip-tray-w ov) tw
+              (ov-strip-tray-h ov) th)))
+    (setf (ov-strip-cache-valid-p ov) t
+          (ov-strip-cache-theme ov) theme
+          (ov-strip-cache-theme-gen ov) theme-gen
+          (ov-strip-cache-w ov) sw
+          (ov-strip-cache-h ov) sh
+          (ov-strip-cache-ox ov) ox
+          (ov-strip-cache-oy ov) oy
+          (ov-strip-cache-selected ov) (ov-selected-activity ov)
+          (ov-strip-cache-hovered-activity ov) (ov-hovered-activity ov)
+          (ov-strip-cache-hovered-new-p ov) (ov-hovered-new-p ov)
+          (ov-strip-cache-drop-target ov) target
+          (ov-strip-cache-activity-count ov) (ov-activity-count ov)
+          (ov-strip-cache-sig ov) sig)
+    (incf (ov-strip-render-count ov))
+    (values cached sig t)))
+
+(defun blit-strip-canvas (ov strip-canvas dst-canvas strip-y)
+  "Blit the opaque cached Activity strip tray from STRIP-CANVAS onto DST-CANVAS
+at vertical offset STRIP-Y using fast row copies, honoring DST-CANVAS's active
+clip and clipping cleanly when STRIP-Y < 0."
+  (declare (type overview-state ov)
+           (type rgba-canvas strip-canvas dst-canvas)
+           (type fixnum strip-y)
+           (optimize (speed 3) (safety 0)))
+  (multiple-value-bind (clip-l clip-t clip-r clip-b)
+      (generix.canvas::%clip-bounds dst-canvas)
+    (declare (type fixnum clip-l clip-t clip-r clip-b))
+    (let* ((sw (the fixnum (canvas-width strip-canvas)))
+           (sh (the fixnum (canvas-height strip-canvas)))
+           (dw (the fixnum (canvas-width dst-canvas)))
+           (dh (the fixnum (canvas-height dst-canvas)))
+           (cl (max 0 clip-l))
+           (ct (max 0 clip-t))
+           (cr (min dw clip-r))
+           (cb (min dh clip-b))
+           (sx0 (max 0 (ov-strip-tray-x ov)))
+           (sy0 (max 0 (ov-strip-tray-y ov)))
+           (sx1 (min sw (the fixnum (+ (ov-strip-tray-x ov) (ov-strip-tray-w ov)))))
+           (sy1 (min sh (the fixnum (+ (ov-strip-tray-y ov) (ov-strip-tray-h ov)))))
+           (x0 (max sx0 cl))
+           (x1 (min sx1 cr))
+           (y0 (max sy0 (the fixnum (- ct strip-y))))
+           (y1 (min sy1 (the fixnum (- cb strip-y)))))
+      (declare (type fixnum sw sh dw dh cl ct cr cb sx0 sy0 sx1 sy1 x0 x1 y0 y1))
+      (when (and (< x0 x1) (< y0 y1))
+        (let* ((src-sap (canvas-sap strip-canvas))
+               (dst-sap (canvas-sap dst-canvas))
+               (row-bytes (the fixnum (ash (the fixnum (- x1 x0)) 2)))
+               (src-stride (the fixnum (ash sw 2)))
+               (dst-stride (the fixnum (ash dw 2)))
+               (src-off (the fixnum (ash (the fixnum (+ (the fixnum (* y0 sw)) x0)) 2)))
+               (dst-off (the fixnum (ash (the fixnum (+ (the fixnum (* (the fixnum (+ y0 strip-y)) dw)) x0)) 2)))
+               (rows (the fixnum (- y1 y0))))
+          (declare (type sb-sys:system-area-pointer src-sap dst-sap)
+                   (type fixnum row-bytes src-stride dst-stride src-off dst-off rows))
+          (dotimes (r rows)
+            (declare (ignore r))
+            (sb-kernel:system-area-ub8-copy src-sap src-off dst-sap dst-off row-bytes)
+            (incf src-off src-stride)
+            (incf dst-off dst-stride)))))))
+
+(defun drag-badge-text (ov card)
+  "The text shown in the badge under the dragged CARD."
+  (declare (type overview-state ov) (type overview-window-card card))
+  (let ((target (drop-target ov)))
+    (cond ((eq target 'new-card) "Move to a new Activity")
+          (target (format nil "Move to ~:(~A~)" target))
+          (t (wc-label card)))))
+
+(defun drag-overlay-bounds (ov card off-x off-y)
+  "Padded canvas bounding box of the drag outline, drop shadow and badge for CARD
+as (VALUES X Y W H)."
+  (declare (type overview-state ov) (type overview-window-card card)
+           (type fixnum off-x off-y))
+  (multiple-value-bind (x y w h) (drag-rect ov card)
+    (let* ((x (+ x off-x))
+           (y (+ y off-y))
+           (text (drag-badge-text ov card))
+           (has-text (plusp (length text)))
+           (text-w (if has-text (measure-text text :font :ui-small) 0))
+           (x0 (- x 4))
+           (y0 (- y 3))
+           (x1 (max (+ x w 10) (if has-text (+ x text-w 14) (+ x w 10))))
+           (y1 (if has-text (+ y h 28) (+ y h 11))))
+      (declare (type fixnum x y w h text-w x0 y0 x1 y1))
+      (values x0 y0 (- x1 x0) (- y1 y0)))))
+
 (defun render-drag (ov canvas theme dx dy)
   "The outline that travels with a dragged miniature, and the badge below it
 that says where a release would put the window."
@@ -1095,9 +1440,7 @@ that says where a release would put the window."
                (target (drop-target ov))
                (jewel (theme-jewel-color (if (keywordp target) target (ov-selected-activity ov))
                                          theme))
-               (text (cond ((eq target 'new-card) "Move to a new Activity")
-                           (target (format nil "Move to ~:(~A~)" target))
-                           (t (wc-label card))))
+               (text (drag-badge-text ov card))
                (text-w (measure-text text :font :ui-small)))
           (canvas-fill-drop-shadow canvas (- x 3) (- y 3) (+ w 6) (+ h 6))
           (canvas-stroke-rect canvas (- x 3) (- y 3) (+ w 6) (+ h 6) 1 +hairline+)
@@ -1111,46 +1454,259 @@ that says where a release would put the window."
             (canvas-draw-text canvas text (+ x 4) (+ y h 9) (auto-contrast-fg jewel)
                               :font :ui-small)))))))
 
+(defun compute-emittable-masks (ov)
+  "Bitmasks (VALUES LO HI) of CARD-EMITTABLE-P for window cards 0..31 and 32..63 (0 B GC)."
+  (declare (type overview-state ov))
+  (let ((cards (ov-window-cards ov))
+        (n (ov-window-count ov))
+        (lo 0)
+        (hi 0))
+    (declare (type simple-vector cards) (type fixnum n lo hi))
+    (dotimes (i n)
+      (when (card-emittable-p (the overview-window-card (svref cards i)))
+        (if (< i 32)
+            (setf lo (logior lo (the fixnum (ash 1 i))))
+            (setf hi (logior hi (the fixnum (ash 1 (- i 32))))))))
+    (values lo hi)))
+
+(defun record-render-state (ov canvas zoom motion-shadow-p theme tgen ow oh
+                            strip-sig hovered-id hovered-close-p focused-id
+                            dragged-id emit-lo emit-hi
+                            drag-has-p drag-target drag-x drag-y drag-w drag-h)
+  (declare (type overview-state ov) (type single-float zoom)
+           (type fixnum tgen ow oh emit-lo emit-hi drag-x drag-y drag-w drag-h)
+           (type (unsigned-byte 48) strip-sig)
+           (type (unsigned-byte 64) hovered-id focused-id dragged-id))
+  (setf (ov-last-render-valid-p ov) t
+        (ov-last-render-canvas ov) canvas
+        (ov-last-render-zoom ov) zoom
+        (ov-last-render-motion-shadow-p ov) motion-shadow-p
+        (ov-last-render-theme ov) theme
+        (ov-last-render-theme-gen ov) tgen
+        (ov-last-render-w ov) ow
+        (ov-last-render-h ov) oh
+        (ov-last-render-ox ov) (ov-output-x ov)
+        (ov-last-render-oy ov) (ov-output-y ov)
+        (ov-last-render-activity ov) (ov-selected-activity ov)
+        (ov-last-render-layout-gen ov) (ov-layout-gen ov)
+        (ov-last-render-strip-sig ov) strip-sig
+        (ov-last-render-hovered-id ov) hovered-id
+        (ov-last-render-hovered-close-p ov) hovered-close-p
+        (ov-last-render-focused-id ov) focused-id
+        (ov-last-render-dragged-id ov) dragged-id
+        (ov-last-render-emittable-lo ov) emit-lo
+        (ov-last-render-emittable-hi ov) emit-hi
+        (ov-last-drag-has-p ov) drag-has-p
+        (ov-last-drag-target ov) drag-target
+        (ov-last-drag-x ov) drag-x
+        (ov-last-drag-y ov) drag-y
+        (ov-last-drag-w ov) drag-w
+        (ov-last-drag-h ov) drag-h)
+  nil)
+
 (defun overview-render-chrome (ov engine canvas &optional theme)
   "Paint everything of the overview that is not a live window into CANVAS and
-clear OVERVIEW-DIRTY-P. Returns CANVAS.
+clear OVERVIEW-DIRTY-P. Returns (VALUES CANVAS DX DY DW DH):
+
+  - Full-canvas repaint (open/close, zoom/size/theme/activity/layout change, or
+    dirty region >= 60% of canvas area): (VALUES CANVAS NIL NIL NIL NIL).
+  - Settled partial repaint (hover, focus, strip hover or drag update covering
+    < 60% of canvas area): (VALUES CANVAS DX DY DW DH) with the exact clamped
+    dirty rectangle in canvas coordinates.
+  - Settled frame with no visual changes: (VALUES CANVAS 0 0 0 0).
 
 CANVAS covers the output the overview was laid out on, pixel for pixel. THEME
 defaults to the active theme. The picture, back to front:
 
   a dark translucent scrim over the whole output, fading in with the zoom;
   a frame for every window card at its present place between desktop and
-  stage, with a drop shadow, a transparent hole for the miniature and, once the
+  stage, with a lightweight motion shadow while zooming (< 0.99) and a full
+  drop shadow once settled, a transparent hole for the miniature and, once the
   card has shrunk, its title and a close button in the header;
   a corner reticle on the highlighted card, and an accent on the card of the
   window that holds the focus;
-  the strip: a machined tray, a card per Activity with its jewel colour along
-  the top, small boxes for its windows, its name and window count, a reticle
-  on the selected card, and the New card;
+  the strip (cached in an offscreen canvas and blitted at the spring offset):
+  a machined tray, a card per Activity with its jewel colour along the top,
+  small boxes for its windows, its name and window count, a reticle on the
+  selected card, and the New card;
   during a drag, an outline around the travelling miniature, a badge naming the
   Activity a release would move it to, and a reticle on that Activity;
   a quiet hint in the middle of the stage when the Activity has no windows.
 
-On a closed overview CANVAS is cleared to transparent."
-  (declare (type overview-state ov))
-  (cond ((not (ov-active-p ov)) (canvas-clear canvas 0))
-        (t
-         (let* ((theme (or theme (active-theme)))
-                (chrome (theme-chrome-ramp theme))
-                (active (theme-active-ramp theme))
-                (zoom (overview-zoom))
-                (shown (max 0f0 (min 1f0 zoom)))
-                (dx (- (ov-output-x ov)))
-                (dy (- (ov-output-y ov))))
-           (declare (type single-float zoom shown))
-           (canvas-clear canvas (logior +scrim-rgb+ (px (* +scrim-alpha+ shown))))
-           (render-stage ov engine canvas theme chrome active zoom dx dy)
-           ;; The strip drops in from above with the same spring.
-           (render-strip ov canvas theme chrome active dx
-                         (+ dy (px (snap (* (- zoom 1f0) +strip-h+)))))
-           (render-drag ov canvas theme dx dy))))
-  (setf (ov-dirty-p ov) nil)
-  canvas)
+On a closed overview cached offscreen canvases are released and CANVAS is
+cleared to transparent."
+  (declare (type overview-state ov) (type rgba-canvas canvas))
+  (unless (ov-active-p ov)
+    (overview-release-caches ov)
+    (canvas-clear canvas 0)
+    (setf (ov-dirty-p ov) nil)
+    (return-from overview-render-chrome (values canvas nil nil nil nil)))
+  (let* ((theme (or theme (active-theme)))
+         (tgen (the fixnum (theme-generation)))
+         (chrome (theme-chrome-ramp theme))
+         (active (theme-active-ramp theme))
+         (zoom (overview-zoom))
+         (shown (max 0f0 (min 1f0 zoom)))
+         (motion-shadow-p (< zoom 0.99f0))
+         (ow (the fixnum (canvas-width canvas)))
+         (oh (the fixnum (canvas-height canvas)))
+         (off-x (- (ov-output-x ov)))
+         (off-y (- (ov-output-y ov)))
+         (strip-y (px (snap (* (- zoom 1f0) +strip-h+))))
+         (scrim-rgba (logior +scrim-rgb+ (px (* +scrim-alpha+ shown))))
+         (hovered-id (ov-hovered-window-id ov))
+         (hovered-close-p (ov-hovered-close-p ov))
+         (focused-id (if engine (engine-focused-surface-id engine) 0))
+         (dragged (dragged-card ov))
+         (dragged-id (if dragged (wc-id dragged) 0))
+         (drag-target (and dragged (drop-target ov))))
+    (declare (type fixnum tgen ow oh off-x off-y strip-y)
+             (type single-float zoom shown)
+             (type (unsigned-byte 32) scrim-rgba)
+             (type (unsigned-byte 64) hovered-id focused-id dragged-id))
+    (multiple-value-bind (emit-lo emit-hi) (compute-emittable-masks ov)
+      (declare (type fixnum emit-lo emit-hi))
+      (multiple-value-bind (strip-canvas strip-sig strip-rebuilt-p)
+          (ensure-strip-cache ov canvas theme chrome active tgen)
+        (declare (type (unsigned-byte 48) strip-sig))
+        (let ((drag-has-p (not (null dragged)))
+              (cur-dx 0) (cur-dy 0) (cur-dw 0) (cur-dh 0))
+          (declare (type fixnum cur-dx cur-dy cur-dw cur-dh))
+          (when dragged
+            (multiple-value-bind (bx by bw bh) (drag-overlay-bounds ov dragged off-x off-y)
+              (setf cur-dx bx cur-dy by cur-dw bw cur-dh bh)))
+          (let* ((settled-p (and (ov-last-render-valid-p ov)
+                                 (eq canvas (ov-last-render-canvas ov))
+                                 (not motion-shadow-p)
+                                 (not (ov-last-render-motion-shadow-p ov))
+                                 (= zoom (ov-last-render-zoom ov))
+                                 (= ow (ov-last-render-w ov))
+                                 (= oh (ov-last-render-h ov))
+                                 (= (ov-output-x ov) (ov-last-render-ox ov))
+                                 (= (ov-output-y ov) (ov-last-render-oy ov))
+                                 (eq theme (ov-last-render-theme ov))
+                                 (= tgen (ov-last-render-theme-gen ov))
+                                 (eq (ov-selected-activity ov) (ov-last-render-activity ov))
+                                 (= (ov-layout-gen ov) (ov-last-render-layout-gen ov))
+                                 (= emit-lo (ov-last-render-emittable-lo ov))
+                                 (= emit-hi (ov-last-render-emittable-hi ov))))
+                 (strip-changed-p (or strip-rebuilt-p
+                                      (/= strip-sig (ov-last-render-strip-sig ov)))))
+            (when settled-p
+              (let ((has-dirty nil)
+                    (ux0 0) (uy0 0) (ux1 0) (uy1 0))
+                (declare (type fixnum ux0 uy0 ux1 uy1))
+                (flet ((add-rect (x0 y0 x1 y1)
+                         (declare (type fixnum x0 y0 x1 y1))
+                         (when (and (< x0 x1) (< y0 y1))
+                           (if has-dirty
+                               (setf ux0 (min ux0 x0) uy0 (min uy0 y0)
+                                     ux1 (max ux1 x1) uy1 (max uy1 y1))
+                               (setf ux0 x0 uy0 y0 ux1 x1 uy1 y1
+                                     has-dirty t))))
+                       (add-card-id (id)
+                         (declare (type (unsigned-byte 64) id))
+                         (when (/= id 0)
+                           (let ((idx (window-index-of ov id)))
+                             (unless (minusp idx)
+                               (multiple-value-bind (cx0 cy0 cx1 cy1)
+                                   (card-padded-bounds
+                                    (the overview-window-card (svref (ov-window-cards ov) idx))
+                                    zoom off-x off-y)
+                                 (when (and (< cx0 cx1) (< cy0 cy1))
+                                   (if has-dirty
+                                       (setf ux0 (min ux0 cx0) uy0 (min uy0 cy0)
+                                             ux1 (max ux1 cx1) uy1 (max uy1 cy1))
+                                       (setf ux0 cx0 uy0 cy0 ux1 cx1 uy1 cy1
+                                             has-dirty t)))))))))
+                  (declare (inline add-rect add-card-id))
+                  ;; 1. Hover or close-button highlight change.
+                  (when (or (/= hovered-id (ov-last-render-hovered-id ov))
+                            (not (eq hovered-close-p (ov-last-render-hovered-close-p ov))))
+                    (add-card-id (ov-last-render-hovered-id ov))
+                    (add-card-id hovered-id))
+                  ;; 2. Focused window accent change.
+                  (when (/= focused-id (ov-last-render-focused-id ov))
+                    (add-card-id (ov-last-render-focused-id ov))
+                    (add-card-id focused-id))
+                  ;; 3. Dragged card hole <-> dark-well transition on stage.
+                  (when (/= dragged-id (ov-last-render-dragged-id ov))
+                    (add-card-id (ov-last-render-dragged-id ov))
+                    (add-card-id dragged-id))
+                  ;; 4. Drag overlay + badge motion or start/stop.
+                  (let ((prev-drag-has-p (ov-last-drag-has-p ov)))
+                    (when (or (not (eq drag-has-p prev-drag-has-p))
+                              (and drag-has-p
+                                   (or (/= dragged-id (ov-last-render-dragged-id ov))
+                                       (/= cur-dx (ov-last-drag-x ov))
+                                       (/= cur-dy (ov-last-drag-y ov))
+                                       (/= cur-dw (ov-last-drag-w ov))
+                                       (/= cur-dh (ov-last-drag-h ov))
+                                       (not (eq drag-target (ov-last-drag-target ov))))))
+                      (when prev-drag-has-p
+                        (add-rect (ov-last-drag-x ov) (ov-last-drag-y ov)
+                                  (+ (ov-last-drag-x ov) (ov-last-drag-w ov))
+                                  (+ (ov-last-drag-y ov) (ov-last-drag-h ov))))
+                      (when drag-has-p
+                        (add-rect cur-dx cur-dy (+ cur-dx cur-dw) (+ cur-dy cur-dh)))))
+                  ;; 5. Strip cache change (hover / drop target).
+                  (when strip-changed-p
+                    (let ((tx (ov-strip-tray-x ov))
+                          (ty (+ (ov-strip-tray-y ov) strip-y))
+                          (tw (ov-strip-tray-w ov))
+                          (th (ov-strip-tray-h ov)))
+                      (declare (type fixnum tx ty tw th))
+                      (if (and (plusp tw) (plusp th))
+                          (add-rect tx ty (+ tx tw) (+ ty th))
+                          (add-rect 0 0 ow (+ +strip-h+ (max 0 strip-y)))))))
+                ;; Nothing visually changed on this settled frame -> 0-cost skip.
+                (unless has-dirty
+                  (setf (ov-dirty-p ov) nil)
+                  (return-from overview-render-chrome (values canvas 0 0 0 0)))
+                ;; Clamp dirty rect to [0..ow) x [0..oh).
+                (let* ((dx (max 0 (min ow ux0)))
+                       (dy (max 0 (min oh uy0)))
+                       (dx1 (max 0 (min ow ux1)))
+                       (dy1 (max 0 (min oh uy1)))
+                       (dw (- dx1 dx))
+                       (dh (- dy1 dy)))
+                  (declare (type fixnum dx dy dx1 dy1 dw dh))
+                  (when (or (<= dw 0) (<= dh 0))
+                    (record-render-state ov canvas zoom motion-shadow-p theme tgen ow oh
+                                         strip-sig hovered-id hovered-close-p focused-id
+                                         dragged-id emit-lo emit-hi
+                                         drag-has-p drag-target cur-dx cur-dy cur-dw cur-dh)
+                    (setf (ov-dirty-p ov) nil)
+                    (return-from overview-render-chrome (values canvas 0 0 0 0)))
+                  ;; Partial clipped repaint when dirty area < 60% of canvas area.
+                  (when (< (* dw dh 5) (* ow oh 3))
+                    (with-canvas-clip (canvas dx dy dw dh)
+                      (canvas-fill-rect canvas dx dy dw dh scrim-rgba)
+                      (render-stage ov engine canvas theme chrome active zoom off-x off-y
+                                    dx dy dx1 dy1)
+                      (when (< dy (+ +strip-h+ (max 0 strip-y)))
+                        (blit-strip-canvas ov strip-canvas canvas strip-y))
+                      (when (and drag-has-p
+                                 (rects-intersect-p cur-dx cur-dy (+ cur-dx cur-dw) (+ cur-dy cur-dh)
+                                                    dx dy dx1 dy1))
+                        (render-drag ov canvas theme off-x off-y)))
+                    (record-render-state ov canvas zoom motion-shadow-p theme tgen ow oh
+                                         strip-sig hovered-id hovered-close-p focused-id
+                                         dragged-id emit-lo emit-hi
+                                         drag-has-p drag-target cur-dx cur-dy cur-dw cur-dh)
+                    (setf (ov-dirty-p ov) nil)
+                    (return-from overview-render-chrome (values canvas dx dy dw dh))))))
+            ;; Full-canvas repaint.
+            (canvas-clear canvas scrim-rgba)
+            (render-stage ov engine canvas theme chrome active zoom off-x off-y)
+            (blit-strip-canvas ov strip-canvas canvas strip-y)
+            (render-drag ov canvas theme off-x off-y)
+            (record-render-state ov canvas zoom motion-shadow-p theme tgen ow oh
+                                 strip-sig hovered-id hovered-close-p focused-id
+                                 dragged-id emit-lo emit-hi
+                                 drag-has-p drag-target cur-dx cur-dy cur-dw cur-dh)
+            (setf (ov-dirty-p ov) nil)
+            (values canvas nil nil nil nil)))))))
 
 (defun overview-render-secondary-cover (ov canvas &optional theme label)
   "Paint a Mission Control dim scrim cover onto CANVAS for a secondary monitor so
