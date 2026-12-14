@@ -2815,7 +2815,7 @@ steps ran while the worker was busy."
            (string= "Error: rate limit exceeded" (mc:chat-message-text (nth 6 msgs)))
            (string= "Context compacted" (mc:chat-message-text (nth 7 msgs))))))
   ;; Verify CHECKPOINT alone produces "Context compacted"
-  (let ((cp (mc:parse-transcript-jsonl "{\"type\":\"CHECKPOINT\"}\n")))
+  (let ((cp (mc:parse-transcript-jsonl (format nil "{\"type\":\"CHECKPOINT\"}~%"))))
     (check "Antigravity CHECKPOINT emits :system \"Context compacted\""
       (and (= 1 (length cp))
            (eq :system (mc:chat-message-role (first cp)))
@@ -2829,7 +2829,7 @@ steps ran while the worker was busy."
            (setf (mc::chat-pending-line scratch) "{\"partial")
            (mc::ingest-chat-transcript-chunk
             scratch
-            (list :data "{\"type\":\"USER_INPUT\",\"content\":\"First turn\"}\n"
+            (list :data (format nil "{\"type\":\"USER_INPUT\",\"content\":\"First turn\"}~%")
                   :next-offset 45 :file-size 45 :truncated t))
            (check "ingest-chat-transcript-chunk with :truncated T clears pending line and prior messages before ingesting"
              (and (= 1 (length (mc::chat-messages-data scratch)))
@@ -2838,7 +2838,7 @@ steps ran while the worker was busy."
            ;; Ingesting a second truncated chunk replaces the first completely
            (mc::ingest-chat-transcript-chunk
             scratch
-            (list :data "{\"type\":\"USER_INPUT\",\"content\":\"After truncate\"}\n"
+            (list :data (format nil "{\"type\":\"USER_INPUT\",\"content\":\"After truncate\"}~%")
                   :next-offset 50 :file-size 50 :truncated t))
            (check "A subsequent :truncated chunk clears prior chat messages and widget children"
              (and (= 1 (length (mc::chat-messages-data scratch)))
@@ -2847,7 +2847,7 @@ steps ran while the worker was busy."
            ;; :drop-first-line skips a partial leading line when jumping to tail
            (mc::ingest-chat-transcript-chunk
             scratch
-            (list :data "broken-partial-json\"}\n{\"type\":\"CHECKPOINT\"}\n"
+            (list :data (format nil "broken-partial-json\"}~%{\"type\":\"CHECKPOINT\"}~%")
                   :next-offset 100 :file-size 100 :truncated nil)
             :drop-first-line t)
            (check ":drop-first-line drops the partial first line cleanly and parses following lines"
@@ -2873,6 +2873,12 @@ steps ran while the worker was busy."
          (sp-side2 (find "side2" (side2-daemon-spaces d) :key #'side2-space-name :test #'string=)))
     (unwind-protect
          (progn
+           ;; Start from clean unread state (earlier tests may have transitioned t2).
+           (clrhash mc::*terminal-done-unread*)
+           (clrhash mc::*terminal-unread-cleared*)
+           (mock-terminal-status *mock* 2 0 0 1 -1)
+           (mock-terminal-status *mock* 3 0 0 1 -1)
+           (pump 2)
            (check "Left tree is a side2-nav-tree subclass of ui-tree"
              (and (typep (find-id :tree) 'mc:side2-nav-tree)
                   (typep (find-id :tree) 'ui-tree)))

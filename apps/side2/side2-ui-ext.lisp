@@ -444,7 +444,7 @@ Allocates 0 B on steady frames."
          ((or (gethash object *terminal-done-unread*)
               (and (side2-terminal-unread-p object)
                    (not (gethash object *terminal-unread-cleared*))
-                   (or (null agent) (eq astate :idle))))
+                   (or (null agent) (member astate '(:idle :unknown :exited)))))
           :done-unread)
          ((or (side2-terminal-alive-p object) (eq astate :idle) (eq astate :exited)) :idle)
          (t nil))))
