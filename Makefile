@@ -250,7 +250,7 @@ test-workbench-dogfood: mock wlroots font pty term
 	$(TEST_PREP) && GENERIX_DOGFOOD_CAPTURE=1 $(TEST_ENV) sbcl --noinform --non-interactive --load tests/test-workbench-dogfood.lisp
 	$(TEST_PREP) && GENERIX_WORKBENCH_CAPTURE=1 $(TEST_ENV) sbcl --noinform --non-interactive --load tests/test-workbench.lisp
 
-.PHONY: test-fb-backend test-activities-rules test-desktop-tools test-activity-monitor test-image-studio test-file-browser-v2 test-wave-a-wm test-wave-b-apps test-extensible-bar test-wave-c1 test-wave-f1 test-wave-f2 test-nyxt-bridge test-displays test-multimon test-agentic test-switchyard-cli-stub
+.PHONY: test-fb-backend test-activities-rules test-desktop-tools test-activity-monitor test-hardware-rack test-image-studio test-file-browser-v2 test-wave-a-wm test-wave-b-apps test-extensible-bar test-wave-c1 test-wave-f1 test-wave-f2 test-nyxt-bridge test-displays test-multimon test-agentic test-switchyard-cli-stub
 test-fb-backend:
 	$(TEST_SBCL) --load tests/test-fb-backend.lisp
 
@@ -262,6 +262,9 @@ test-desktop-tools: mock wlroots font
 
 test-activity-monitor: mock wlroots font
 	$(TEST_SBCL) --load tests/test-activity-monitor.lisp
+
+test-hardware-rack: wlroots font
+	$(TEST_SBCL) --load tests/test-hardware-rack.lisp
 
 test-image-studio: mock wlroots font
 	$(TEST_SBCL) --load tests/test-image-studio.lisp
@@ -390,7 +393,7 @@ test-chroma-semantic: gbc
 
 test-chroma: test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-studio test-chroma-exprs test-chroma-entities test-chroma-game test-chroma-semantic
 
-test-all: test-wave-k1 test-wave-k2 test-wave-k3 test-wave-k4 test-wave-j1 test-wave-j2 test-wave-j3 test-wave-j4 test-gbc-studio test-chroma test-plugins test-wave-g1a test-wave-g1b test-wave-g2 test-wave-g3 test-wave-g4a test-wave-g4b test-fb-backend test-activities-rules test-desktop-tools test-activity-monitor test-image-studio test-file-browser-v2 test-wave-a-wm test-wave-b-apps test-extensible-bar test-wave-c1 test-wave-f1 test-wave-f2 test-nyxt-bridge test-displays test-multimon test-agentic test-switchyard-cli-stub test-workbench-core test-workbench test-ui-toolkit test-side2 test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-dogfood-a test-dogfood-b-protocols test-dogfood-b-desktop test-dogfood-c-qol test-dogfood-fixes
+test-all: test-wave-k1 test-wave-k2 test-wave-k3 test-wave-k4 test-wave-j1 test-wave-j2 test-wave-j3 test-wave-j4 test-gbc-studio test-chroma test-plugins test-wave-g1a test-wave-g1b test-wave-g2 test-wave-g3 test-wave-g4a test-wave-g4b test-fb-backend test-activities-rules test-desktop-tools test-activity-monitor test-hardware-rack test-image-studio test-file-browser-v2 test-wave-a-wm test-wave-b-apps test-extensible-bar test-wave-c1 test-wave-f1 test-wave-f2 test-nyxt-bridge test-displays test-multimon test-agentic test-switchyard-cli-stub test-workbench-core test-workbench test-ui-toolkit test-side2 test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-dogfood-a test-dogfood-b-protocols test-dogfood-b-desktop test-dogfood-c-qol test-dogfood-fixes
 
 run-nested: wlroots font pty
 	sbcl --noinform --disable-debugger --load scripts/run-nested.lisp

@@ -145,9 +145,9 @@
          (equal '(:meta-run :workbench :terminal :applications :layout :workspaces :theme
                   :separator :reload :quit)
                 (mapcar #'desktop-menu-item-id *desktop-menu*)))
-  (check "Applications lists the six native desks (retired Agent Desk absent)"
+  (check "Applications lists the seven native desks (retired Agent Desk absent)"
          (equal '("File Browser" "Side2 Mission Control" "Browser Desk" "Display Arranger"
-                  "Process Inspector" "Settings Studio")
+                  "Hardware Rack" "Process Inspector" "Settings Studio")
                 (mapcar #'desktop-menu-item-label
                         (desktop-menu-item-children (find-desktop-menu-item :applications)))))
   (check "Layout offers BSP, Tabbed and Floating"

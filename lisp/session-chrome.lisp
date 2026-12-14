@@ -424,6 +424,10 @@ widget placements use the unified zone ordering, including multi-zone items."
         (engine-mark-dirty eng)
         t))))
 
+(defun drawer-height (drawer)
+  ;; Reserve room for all seven 25px rows in the expanded Apps drawer.
+  (if (and (eq drawer :tools) *hardware-rack-open-fn*) 210 140))
+
 (defun panel-reveal-height (session fp left bottom width height)
   (let* ((eng (session-engine session)) (auto (setting-value :front-panel-auto-hide))
          (latched (generix.front-panel::dock-latched-p fp))
@@ -432,7 +436,7 @@ widget placements use the unified zone ordering, including multi-zone items."
          (inside (and (<= left x) (< x (+ left width)) (< y bottom)))
          (edge (and inside (>= y (- bottom 4))))
          (drawer (front-panel-open-drawer fp))
-         (in-bay (and inside (>= y (- bottom height (if drawer 142 0)))))
+         (in-bay (and inside (>= y (- bottom height (if drawer (+ 2 (drawer-height drawer)) 0)))))
          (hover (and in-bay (or edge (generix.front-panel::edge-revealed-p fp)
                                 (and drawer (generix.front-panel::panel-interactive-p fp)))))
          (show (or (not overlay) (and auto latched) hover (generix.front-panel::super-held-p fp)
@@ -522,10 +526,14 @@ and any open pop-up subpanel drawer."
         (let ((drawer (front-panel-open-drawer fp)))
           (if drawer
               (let* ((sw 196)
-                     (sh 140)
+                     (sh (drawer-height drawer))
                      (sx (max (+ fp-x 8) (min (- (+ fp-x fp-w) sw 8) (front-panel-drawer-anchor-x fp))))
                      (sy (max (+ (if output (output-entry-y output) 0) 8) (- fp-y sh 2)))
                      (sc (%session-subpanel-canvas session)))
+                (when (and sc (/= sh (canvas-height sc)))
+                  (backend-destroy-texture backend (%session-subpanel-tex session))
+                  (destroy-rgba-canvas sc)
+                  (setf sc nil (engine-subpanel-texture eng) +hal-handle-null+))
                 (when (null sc)
                   (setf sc (make-rgba-canvas sw sh)
                         (%session-subpanel-canvas session) sc

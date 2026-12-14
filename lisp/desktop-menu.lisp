@@ -439,6 +439,7 @@ Returns true when there was something to run."
                            (item :browser-desk "Browser Desk" :command "OPEN-NYXT-BRIDGE")
                            (item :display-arranger "Display Arranger"
                                  :command "OPEN-DISPLAY-ARRANGER")
+                           (item :hardware-rack "Hardware Rack" :command "OPEN-HARDWARE-RACK")
                            (item :process-inspector "Process Inspector"
                                  :command "OPEN-PROCESS-INSPECTOR")
                            (item :settings "Settings Studio" :shortcut "Super+,"
