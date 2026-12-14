@@ -41,7 +41,7 @@ GBC_TEST_ROM := $(BUILD_DIR)/test_rom.gbc
 GBC_TEST_SYM := $(BUILD_DIR)/test_rom.sym
 GBC_AVAILABLE := $(shell test -f $(SAMEBOY_DIR)/Core/gb.h && test -f $(SAMEBOY_DIR)/build/lib/libsameboy.so && echo yes)
 
-.PHONY: all mock wlroots font pty term side2 side2-mock gbc gbc-test-rom test-side2 test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-studio test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-studio test-chroma-exprs test-chroma-entities test-chroma-game test-chroma-semantic test-chroma check-wlroots-deps check-font-deps build-container bazzite-build bazzite-rebuild-image bazzite-run-nested bazzite-run-standalone test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
+.PHONY: all mock wlroots font pty term side2 side2-mock gbc gbc-test-rom test-side2 test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-studio test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-studio test-chroma-exprs test-chroma-entities test-chroma-game test-chroma-semantic test-chroma check-wlroots-deps check-font-deps build-container bazzite-build bazzite-rebuild-image bazzite-run-nested bazzite-run-standalone lem-container lem-rebuild-image lem-install test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
 
 all: mock wlroots font pty term side2 gbc
 
@@ -82,6 +82,16 @@ bazzite-build: build-container
 
 bazzite-rebuild-image:
 	./scripts/build-container.sh --rebuild-image all
+
+# Native Lem editor (SDL2 Wayland + ncurses) containerized Fedora build
+lem-container:
+	./scripts/build-lem-container.sh
+
+lem-rebuild-image:
+	./scripts/build-lem-container.sh --rebuild-image
+
+lem-install:
+	./scripts/build-lem-container.sh --install
 
 $(XDG_HDR): | $(BUILD_DIR)
 	@$(MAKE) --no-print-directory check-wlroots-deps
