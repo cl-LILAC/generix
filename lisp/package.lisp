@@ -825,6 +825,8 @@
    #:shell-poll-output
    #:shell-interrupt-job
    #:shell-tab-complete
+   #:*shell-program*
+   #:resolve-shell-program
    #:*visual-commands*))
 
 (defpackage #:generix.palette

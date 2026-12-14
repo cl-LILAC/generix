@@ -258,6 +258,30 @@ open(sys.argv[2], 'wb').write(png)"
                          (shell-app-jobs sapp)
                          (eql (shell-job-exit-code (first (shell-app-jobs sapp))) 0)))
 
+             ;; 3b) glish default shell resolution + quasiquote λ( / ,( execution + Alt+L shortcut
+             (let ((resolved (resolve-shell-program)))
+               (check "resolve-shell-program returns an executable shell"
+                      (and (stringp resolved) (> (length resolved) 0)))
+               (let ((*shell-program* "/bin/sh"))
+                 (check "*shell-program* override is respected"
+                        (string= (resolve-shell-program) "/bin/sh")))
+               (when (search "glish" resolved)
+                 (shell-run-command sapp "echo glish=,(lisp-implementation-type); λ(+ 20 22)")
+                 (check "glish PTY ran ,(lisp-implementation-type) and λ(+ 20 22) cleanly"
+                        (and (wait-shell-idle session sapp 4.0)
+                             (eql (shell-job-exit-code (first (shell-app-jobs sapp))) 0)
+                             (some (lambda (l) (search "glish=SBCL" (generix.shell::shell-line-raw l)))
+                                   (coerce (shell-app-lines sapp) 'list))
+                             (some (lambda (l) (string= "42" (string-trim '(#\Space #\Return)
+                                                                          (generix.shell::shell-line-raw l))))
+                                   (coerce (shell-app-lines sapp) 'list)))))
+               ;; Alt+L inserts λ( into the Lisp Shell prompt
+               (setf (shell-app-input-buffer sapp) "")
+               (send-key session #x6C #x08) ;; Alt+L
+               (check "Alt+L inserts λ( into Lisp Shell input field"
+                      (string= (shell-app-input-buffer sapp) (format nil "~C(" (code-char #x03BB))))
+               (setf (shell-app-input-buffer sapp) ""))
+
              ;; 4) Inline Common Lisp S-expression evaluation inside the shell!
              (shell-run-command sapp "(+ 100 23)")
              (pump session 3 0.01)

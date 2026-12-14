@@ -12,6 +12,15 @@
   (rows sb-alien:int)
   (out-pid (* sb-alien:int)))
 
+(sb-alien:define-alien-routine ("generix_pty_spawn_with_shell" %pty-spawn-with-shell)
+    sb-alien:int
+  (shell-path sb-alien:c-string)
+  (cmd sb-alien:c-string)
+  (cwd sb-alien:c-string)
+  (cols sb-alien:int)
+  (rows sb-alien:int)
+  (out-pid (* sb-alien:int)))
+
 (sb-alien:define-alien-routine ("generix_pty_read" %pty-read)
     sb-alien:int
   (master-fd sb-alien:int)
@@ -281,6 +290,56 @@
 ;;; 4. Genera Presentation Shell Application (LISP-SHELL-APP)
 ;;; ---------------------------------------------------------------------------
 
+(defvar *shell-program* nil
+  "Explicit shell executable for Lisp Shell PTY commands, or NIL to auto-detect glish with /bin/sh fallback.")
+
+(defun %executable-file-p (path)
+  (when (and path (stringp path) (> (length path) 0))
+    (handler-case
+        (let ((st (sb-posix:stat path)))
+          (and (sb-posix:s-isreg (sb-posix:stat-mode st))
+               (not (zerop (logand (sb-posix:stat-mode st) #o111)))))
+      (error () nil))))
+
+(defun %find-in-path (name)
+  (let ((path-env (or (sb-ext:posix-getenv "PATH") "/usr/local/bin:/usr/bin:/bin")))
+    (loop with start = 0
+          with len = (length path-env)
+          while (<= start len)
+          do (let* ((colon (position #\: path-env :start start))
+                    (dir (subseq path-env start (or colon len)))
+                    (cand (concatenate 'string (if (zerop (length dir)) "." dir) "/" name)))
+               (when (%executable-file-p cand)
+                 (return cand))
+               (if colon (setf start (1+ colon)) (return nil))))))
+
+(defun resolve-shell-program (&optional (preferred *shell-program*))
+  "Resolve the shell executable for Lisp Shell PTY commands.
+Prefers explicit PREFERRED / *SHELL-PROGRAM*, then $GENERIX_SHELL, then glish
+(on $PATH, ~/.local/bin/glish, /usr/local/bin/glish, or sibling ../glish/build/glish),
+falling back cleanly to /bin/sh."
+  (when (%executable-file-p preferred)
+    (return-from resolve-shell-program preferred))
+  (let ((env-shell (sb-ext:posix-getenv "GENERIX_SHELL")))
+    (when (%executable-file-p env-shell)
+      (return-from resolve-shell-program env-shell)))
+  (let ((on-path (%find-in-path "glish")))
+    (when on-path
+      (return-from resolve-shell-program on-path)))
+  (let* ((home (or (sb-ext:posix-getenv "HOME") ""))
+         (sys-dir (ignore-errors (asdf:system-source-directory :generix)))
+         (sibling (when sys-dir
+                    (namestring (merge-pathnames "../glish/build/glish" sys-dir))))
+         (candidates (remove nil
+                             (list (when (> (length home) 0)
+                                     (concatenate 'string (string-right-trim "/" home) "/.local/bin/glish"))
+                                   "/usr/local/bin/glish"
+                                   sibling))))
+    (dolist (cand candidates)
+      (when (%executable-file-p cand)
+        (return-from resolve-shell-program cand))))
+  "/bin/sh")
+
 (defvar *visual-commands*
   '("htop" "btop" "top" "vim" "nvim" "less" "tmux" "man" "alsamixer" "mc")
   "Full-screen TUI commands automatically handed off to a real Wayland Alacritty window.")
@@ -363,8 +422,12 @@
           (namestring (or (ignore-errors (asdf:system-source-directory :generix))
                           (truename ".")))))
   (setf (%shell-read-buf app) (sb-alien:make-alien (sb-alien:unsigned 8) 4096))
-  (%shell-append-line app "Genera Presentation Shell :: PTY + SGR colors + clickable file:line & Lisp eval"
-                      :color #x7DCFFFFF))
+  (let* ((shell-path (resolve-shell-program))
+         (shell-name (or (file-namestring (pathname shell-path)) "sh")))
+    (%shell-append-line app
+                        (format nil "Genera Presentation Shell [~A] :: PTY + SGR + file:line + Lisp eval (Alt+L inserts λ()"
+                                shell-name)
+                        :color #x7DCFFFFF)))
 
 (defmethod app-title ((app lisp-shell-app))
   (let* ((cwd (shell-app-cwd app))
@@ -563,7 +626,9 @@ or real non-blocking PTY subprocess."
            (%shell-append-line app "A job is already running (press Ctrl-C to interrupt)." :color #xE0AF68FF)
            (return-from shell-run-command nil))
          (sb-alien:with-alien ((pid-box sb-alien:int 0))
-           (let ((fd (%pty-spawn trimmed (shell-app-cwd app) 100 30 (sb-alien:addr pid-box))))
+           (let* ((shell-path (resolve-shell-program))
+                  (fd (%pty-spawn-with-shell shell-path trimmed (shell-app-cwd app) 100 30
+                                             (sb-alien:addr pid-box))))
              (if (< fd 0)
                  (progn
                    (%shell-append-line app "PTY spawn failed." :color #xF7768EFF)
@@ -736,8 +801,15 @@ or real non-blocking PTY subprocess."
 
 (defmethod app-handle-key ((app lisp-shell-app) win eng kc ks mods st)
   (when (= st +hal-key-pressed+)
-    (let ((ctrl-p (logtest mods #x04)))
+    (let ((ctrl-p (logtest mods #x04))
+          (alt-p  (logtest mods #x08)))
       (cond
+        ((and alt-p (member ks '(#x6C #x4C))) ;; Alt+L -> insert λ( for glish quasiquote Lisp
+         (let ((field (shell-field app)))
+           (generix.ui::text-replace field (format nil "~C(" (code-char #x03BB)))
+           (ui-focus (ui-app-root app) field)
+           (setf (shell-app-input-buffer app) (ui-value field)))
+         t)
         ((and ctrl-p (= ks #x63)) ;; Ctrl+C -> interrupt running job or clear prompt
          (if (shell-app-active-job app)
              (shell-interrupt-job app)

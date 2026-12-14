@@ -19,9 +19,11 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-/* Spawn /bin/sh -c CMD inside a new non-blocking PTY process group rooted at CWD.
+/* Spawn SHELL_PATH -c CMD inside a new non-blocking PTY process group rooted at CWD.
+ * Falls back to /bin/sh when SHELL_PATH is NULL/empty or fails to exec.
  * Returns master PTY fd (>= 0) and writes child pid to *out_pid, or returns -1 on error. */
-int generix_pty_spawn(const char *cmd, const char *cwd, int cols, int rows, int *out_pid) {
+int generix_pty_spawn_with_shell(const char *shell_path, const char *cmd, const char *cwd,
+                                 int cols, int rows, int *out_pid) {
     if (!cmd || !out_pid) return -1;
 
     struct winsize ws;
@@ -63,6 +65,9 @@ int generix_pty_spawn(const char *cmd, const char *cwd, int cols, int rows, int 
         setenv("TERM", "xterm-256color", 1);
         setenv("CLICOLOR_FORCE", "1", 1);
 
+        if (shell_path && shell_path[0] != '\0') {
+            execl(shell_path, shell_path, "-c", cmd, (char *)NULL);
+        }
         execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
         _exit(127);
     }
@@ -81,6 +86,11 @@ int generix_pty_spawn(const char *cmd, const char *cwd, int cols, int rows, int 
 
     *out_pid = (int)pid;
     return master_fd;
+}
+
+/* Backwards-compatible wrapper spawning /bin/sh -c CMD. */
+int generix_pty_spawn(const char *cmd, const char *cwd, int cols, int rows, int *out_pid) {
+    return generix_pty_spawn_with_shell("/bin/sh", cmd, cwd, cols, rows, out_pid);
 }
 
 /* Non-blocking read from PTY master fd.
