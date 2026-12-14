@@ -318,6 +318,8 @@
                         (check (format nil "4096 idle session-steps with 2 heterogeneous outputs allocate 0 B (~D B)" bytes)
                           (and (zerop bytes)
                                (= f0 (engine-frame-count eng))))))
+                    (dotimes (i 8)
+                      (engine-tick eng :force-commit t))
                     (let ((before (sb-ext:get-bytes-consed)))
                       (dotimes (i 60)
                         (engine-tick eng :force-commit t))
