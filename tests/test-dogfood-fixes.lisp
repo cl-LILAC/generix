@@ -212,13 +212,13 @@
                  (ignore-errors (sb-ext:process-wait zproc))
                  (pump session 2 0.01))))
 
-           ;; 6b) :TABBED Motif folder-tab container (Super+w) + clickable tabs + 0 B GC + Super+Shift+1..4!
+           ;; 6b) :TABBED Motif folder-tab container (Super+m) + clickable tabs + 0 B GC + Super+Shift+1..4!
            (let* ((l-entry (window-entry (session-listener-win session)))
                   (i-entry (window-entry (session-inspector-win session))))
-             (send-key session #x77 #x40) ;; Super+w -> :TABBED
+             (send-key session #x6D #x40) ;; Super+m -> :TABBED
              (session-sync-workspace session :force t)
              (pump session 2 0.01)
-             (check "Super+w switched layout to :TABBED Motif folder-tab container"
+             (check "Super+m switched layout to :TABBED Motif folder-tab container"
                     (and (eq (engine-layout-mode eng) :tabbed)
                          (>= (length *tab-bar-hit-boxes*) 4)
                          (= (surface-entry-y l-entry)
@@ -258,10 +258,10 @@
              (send-key session #x31 #x40) ;; Super+1 -> :dev
              (check "Super+Shift+1 sent window back to :DEV cleanly"
                     (eq (surface-entry-activity l-entry) :dev))
-             ;; Toggle :TABBED off with Super+w
-             (send-key session #x77 #x40)
+             ;; Toggle :TABBED off with Super+m
+             (send-key session #x6D #x40)
              (session-sync-workspace session :force t)
-             (check "Second Super+w toggled :TABBED off and cleared tab bar cleanly"
+             (check "Second Super+m toggled :TABBED off and cleared tab bar cleanly"
                     (and (eq (engine-layout-mode eng) :bsp)
                          (null *tab-bar-hit-boxes*))))
 
