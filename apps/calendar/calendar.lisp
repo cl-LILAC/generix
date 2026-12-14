@@ -62,19 +62,23 @@
         (make-world-clock-zone "Pacific" -480))
   "Default world clock zones shown alongside local time in the Calendar World Clocks strip.")
 
-(define-setting :calendar-world-clocks list
-  '(("UTC" 0 t) ("London" 0 nil) ("Tokyo" 540 nil) ("Pacific" -480 nil))
-  "List of (LABEL OFFSET-MINUTES UTC-P) world clock specs shown in Calendar.")
+(define-setting :calendar-world-clocks (or list simple-vector)
+  #(#("UTC" 0 t) #("London" 0 nil) #("Tokyo" 540 nil) #("Pacific" -480 nil))
+  "Sequence of (LABEL OFFSET-MINUTES UTC-P) world clock specs shown in Calendar.")
 
 (defun %resolve-world-clock-zones ()
   (let ((cfg (setting-value :calendar-world-clocks)))
-    (if (and (listp cfg) cfg (every #'consp cfg))
-        (mapcar (lambda (spec)
-                  (if (typep spec 'world-clock-zone)
-                      spec
-                      (make-world-clock-zone (first spec) (or (second spec) 0)
-                                             :utc-p (third spec))))
-                cfg)
+    (if (and (or (listp cfg) (vectorp cfg)) (plusp (length cfg)))
+        (loop for spec in (coerce cfg 'list)
+              collect (cond
+                        ((typep spec 'world-clock-zone) spec)
+                        ((consp spec)
+                         (make-world-clock-zone (first spec) (or (second spec) 0)
+                                                :utc-p (third spec)))
+                        ((and (vectorp spec) (>= (length spec) 2))
+                         (make-world-clock-zone (aref spec 0) (or (aref spec 1) 0)
+                                                :utc-p (and (> (length spec) 2) (aref spec 2))))
+                        (t (make-world-clock-zone "UTC" 0 :utc-p t))))
         *world-clock-zones*)))
 
 (defparameter +weekday-long-names+
@@ -145,9 +149,9 @@
          (r (theme-chrome-ramp theme))
          (rows (%wc-zone-rows w))
          (count (length rows)))
-    (paint-bevel c x y ww wh (theme-well-base theme) (bevel-ramp-hi r) (bevel-ramp-lo r)
-                 :bevel 2 :sunken-p t)
-    (with-widget-clip (c (+ x 4) (+ y 4) (max 0 (- ww 8)) (max 0 (- wh 8)))
+    (canvas-fill-bevel-rect c x y ww wh (theme-well-base theme) (bevel-ramp-hi r) (bevel-ramp-lo r)
+                            :bevel 2 :sunken-p t)
+    (with-canvas-clip (c (+ x 4) (+ y 4) (max 0 (- ww 8)) (max 0 (- wh 8)))
       ;; Top local clock header strip
       (canvas-draw-text c "LOCAL CLOCK" (+ x 8) (+ y 6) (theme-muted-fg theme) :font :mono-small)
       (canvas-draw-text c (%wc-local-time w) (+ x 8) (+ y 20) (theme-ok-fg theme) :font :mono-bold)

@@ -1865,7 +1865,8 @@ and update cell dot caches."
   (calendar-refresh g))
 
 (defmethod ui-measure ((g ui-calendar-grid) w h)
-  (values (max (ui-min-w g) w) (max (ui-min-h g) h)))
+  (declare (ignore w h))
+  (values (ui-min-w g) (ui-min-h g)))
 
 (defmethod ui-layout ((g ui-calendar-grid) x y w h)
   (let* ((hdr-h 28)
