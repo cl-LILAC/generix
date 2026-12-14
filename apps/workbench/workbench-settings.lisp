@@ -28,6 +28,8 @@
   repl-size-lbl
   lisp-shell-size-lbl
   terminal-size-lbl
+  side2-size-lbl
+  mcp-status-lbl
   prose-lbl
   idle-sync-lbl
   max-sync-lbl
@@ -44,6 +46,12 @@
 ;;; Public Font & Settings Control API
 ;;; ---------------------------------------------------------------------------
 
+(defun %side2-ui-call (name &rest args)
+  (let* ((pkg (find-package :generix.side2-ui))
+         (sym (and pkg (find-symbol name pkg))))
+    (when (and sym (fboundp sym))
+      (apply sym args))))
+
 (defun %current-element-font-size (app element)
   (ecase element
     (:ui generix.canvas:*ui-font-size*)
@@ -55,7 +63,9 @@
     (:lisp-shell (let ((v (active-terminal-view app :lisp-shell)))
                    (if v (term:terminal-font-size v) *lisp-shell-default-font-size*)))
     (:terminal (let ((v (active-terminal-view app :terminal)))
-                 (if v (term:terminal-font-size v) *terminal-default-font-size*)))))
+                 (if v (term:terminal-font-size v) *terminal-default-font-size*)))
+    (:side2 (let ((sz (%side2-ui-call "SIDE2-TERMINAL-FONT-SIZE")))
+              (if (integerp sz) sz 13)))))
 
 (defun %invalidate-workbench-layout (app)
   (when (and app (ui-app-root app))
@@ -94,14 +104,18 @@
             (:lisp-shell
              (set-terminal-host-font-size app :lisp-shell px))
             (:terminal
-             (set-terminal-host-font-size app :terminal px)))))
+             (set-terminal-host-font-size app :terminal px))
+            (:side2
+             (let ((clamped (if (eq px :auto) :auto (max 9 (min 28 (round px))))))
+               (%side2-ui-call "SET-SIDE2-TERMINAL-FONT-SIZE" clamped)
+               (if (integerp clamped) clamped 13))))))
     (%invalidate-workbench-layout app)
     (%refresh-settings-ui app)
     result))
 
 (defun workbench-apply-font-scale (app px-or-delta &key relative-p)
-  "Apply a uniform pixel size (or +/- relative step when RELATIVE-P) across all 6 Workbench font elements."
-  (dolist (el '(:ui :code :notes :repl :lisp-shell :terminal))
+  "Apply a uniform pixel size (or +/- relative step when RELATIVE-P) across all Workbench font elements."
+  (dolist (el '(:ui :code :notes :repl :lisp-shell :terminal :side2))
     (let ((target (if relative-p
                       (+ (%current-element-font-size app el) px-or-delta)
                       px-or-delta)))
@@ -113,6 +127,7 @@
 (defun workbench-reset-settings (app)
   "Restore all Super-Workbench fonts and element preferences to crisp defaults."
   (workbench-apply-font-scale app 13)
+  (%side2-ui-call "SET-SIDE2-TERMINAL-FONT-SIZE" :auto)
   (setf (setting-value :ui-font-mode :by :workbench) :sans
         (setting-value :editor-line-wrap :by :workbench) t
         (rail-mode app) :full
@@ -220,6 +235,14 @@
               (format nil "~Dms" *logs-tail-interval-ms*)
               (ui-label-text (settings-state-log-rows-lbl st))
               (format nil "~D rows" *logs-max-rows*))
+        (when (settings-state-side2-size-lbl st)
+          (let ((s2 (%side2-ui-call "SIDE2-TERMINAL-FONT-SIZE")))
+            (setf (ui-label-text (settings-state-side2-size-lbl st))
+                  (if (integerp s2) (format nil "~Dpx" s2) "AUTO"))))
+        (when (settings-state-mcp-status-lbl st)
+          (let ((running (and (fboundp 'workbench-mcp-running-p) (workbench-mcp-running-p))))
+            (setf (ui-label-text (settings-state-mcp-status-lbl st))
+                  (if running "RUNNING" "STOPPED"))))
         (when (settings-state-summary-badge st)
           (setf (ui-label-text (settings-state-summary-badge st))
                 (format nil "UI ~D · Ed ~D · Note ~D · REPL ~D · Term ~D"
@@ -323,6 +346,7 @@
           (multiple-value-bind (rp-row rp-lbl) (%font-stepper-row app :repl "REPL Transcript" "SET-FONT-REPL" 9 28)
             (multiple-value-bind (ls-row ls-lbl) (%font-stepper-row app :lisp-shell "Lisp Shell (glish)" "SET-FONT-GLISH" 9 28)
               (multiple-value-bind (tm-row tm-lbl) (%font-stepper-row app :terminal "Terminal ($SHELL)" "SET-FONT-TERM" 9 28)
+                (multiple-value-bind (s2-row s2-lbl) (%font-stepper-row app :side2 "Side2 Terminal" "SET-FONT-SIDE2" 9 28)
                 (let* ((preview (control app 'font-preview-card :settings-font-preview :app app))
                        ;; 1. Typography & Font Sizes section
                        (fonts-card
@@ -348,7 +372,7 @@
                                            :id :set-scale-reset :hint "Reset all Workbench fonts to 13px")
                                    (button "A+  Larger" (lambda () (workbench-apply-font-scale app 1 :relative-p t))
                                            :id :set-scale-inc :hint "Increase all Workbench fonts by 1px"))
-                                 ui-row ed-row nt-row rp-row ls-row tm-row
+                                 ui-row ed-row nt-row rp-row ls-row tm-row s2-row
                                  (%setting-row "UI Font Family"
                                    (%choice-btn app :set-uifont-sans "Sans UI"
                                                 (lambda () (eq (setting-value :ui-font-mode) :sans))
@@ -477,6 +501,7 @@
                                          :value (effective-logd-socket-path) :weight 1))
                        (log-tail-lbl (control app 'toolbar-badge :set-log-tail-val :text "1000ms" :min-w 68))
                        (log-rows-lbl (control app 'toolbar-badge :set-log-rows-val :text "400 rows" :min-w 76))
+                       (mcp-lbl (control app 'toolbar-badge :set-mcp-status :text "STOPPED" :min-w 76))
                        (shells-card
                          (make-instance 'settings-section-card :id :settings-sec-shells
                            :title "Shells, Terminal & Logs" :accent #x52D17AFF
@@ -534,7 +559,24 @@
                                    (button "+" (lambda ()
                                                  (setf *logs-max-rows* (min 2000 (+ *logs-max-rows* 100)))
                                                  (%refresh-settings-ui app))
-                                           :id :set-log-rows-inc :min-w 28)))))
+                                           :id :set-log-rows-inc :min-w 28))
+                                 (%setting-row "Workbench MCP Server"
+                                   mcp-lbl
+                                   (button "START"
+                                           (lambda ()
+                                             (when (fboundp 'start-workbench-mcp-server)
+                                               (ignore-errors (funcall 'start-workbench-mcp-server :app app))
+                                               (%refresh-settings-ui app)
+                                               (status app (format nil "Workbench MCP: ~A"
+                                                                   (funcall 'workbench-mcp-socket-path)))))
+                                           :id :set-mcp-start)
+                                   (button "STOP"
+                                           (lambda ()
+                                             (when (fboundp 'stop-workbench-mcp-server)
+                                               (ignore-errors (funcall 'stop-workbench-mcp-server))
+                                               (%refresh-settings-ui app)
+                                               (status app "Workbench MCP stopped")))
+                                           :id :set-mcp-stop)))))
                        ;; 5. Theme, Motion & Sound section
                        (theme-card
                          (make-instance 'settings-section-card :id :settings-sec-theme
@@ -634,6 +676,8 @@
                         (settings-state-repl-size-lbl st) rp-lbl
                         (settings-state-lisp-shell-size-lbl st) ls-lbl
                         (settings-state-terminal-size-lbl st) tm-lbl
+                        (settings-state-side2-size-lbl st) s2-lbl
+                        (settings-state-mcp-status-lbl st) mcp-lbl
                         (settings-state-prose-lbl st) prose-lbl
                         (settings-state-idle-sync-lbl st) idle-sync-lbl
                         (settings-state-max-sync-lbl st) max-sync-lbl
@@ -644,7 +688,7 @@
                         (settings-state-logd-socket-input st) logd-in)
                   (%refresh-settings-ui app)
                   (make-instance 'ui-vstack :padding 0 :gap 4 :weight 1
-                    :children (list cat-bar scroll)))))))))))
+                    :children (list cat-bar scroll))))))))))))
 
 (defun build-settings-header (app)
   (let* ((summary (control app 'toolbar-badge :settings-font-summary
