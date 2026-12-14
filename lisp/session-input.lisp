@@ -205,6 +205,30 @@
         (return-from %hit-test-boxes b)))
     nil))
 
+(defun dispatch-media-command (action)
+  "Invoke *MEDIA-COMMAND-FN* with ACTION (:play-pause, :pause, :stop, :next, :prev)
+and post a crisp status/HUD cue when active. Clean no-op returning NIL when unbound."
+  (let ((fn *media-command-fn*))
+    (when (or (functionp fn) (and (symbolp fn) fn (fboundp fn)))
+      (let ((result (funcall fn action)))
+        (ignore-errors (generix.sound:play-ui-sound :click))
+        (let ((s *active-session*))
+          (when s
+            (let ((fp (session-front-panel s)))
+              (when fp
+                (front-panel-set-mouse-doc
+                 fp
+                 (format nil "[MEDIA] ~A" (string-upcase (symbol-name action)))
+                 "Transport / Open Deck" "Splice track" "Super+Right: inspect" nil)
+                (%invalidate-mouse-doc-cache s)))
+            (let ((hud (session-hud s)))
+              (when hud
+                (setf (hud-last-action hud)
+                      (format nil "[MEDIA] ~A" (string-upcase (symbol-name action)))
+                      (hud-dirty-p hud) t)))
+            (%mark-bar-dirty s)))
+        (values result t)))))
+
 (defun %handle-global-chord (session keysym mods)
   "Dispatch a key chord through *GLOBAL-KEYMAP*. Returns T if consumed."
   (let* ((*active-session* session)
@@ -573,14 +597,16 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
       t)))
 
 (defun %meta-run-allowed-global-chord-p (keysym mods)
-  "True when (KEYSYM, MODS) is bound in *GLOBAL-KEYMAP* to OPEN-META-RUN or QUIT-SESSION."
+  "True when (KEYSYM, MODS) is bound in *GLOBAL-KEYMAP* to OPEN-META-RUN, QUIT-SESSION, or media keys."
   (let ((clean-mods (logand mods #x4D)))
     (multiple-value-bind (cmd arg found-p) (lookup-key *global-keymap* clean-mods keysym)
       (declare (ignore arg))
       (when (and (not found-p) (<= #x41 keysym #x5A))
         (multiple-value-setq (cmd arg found-p)
           (lookup-key *global-keymap* clean-mods (+ keysym 32))))
-      (and found-p (member cmd '(open-meta-run quit-session))))))
+      (and found-p (member cmd '(open-meta-run quit-session
+                                 media-play-pause media-pause media-stop
+                                 media-next media-prev))))))
 
 (defun open-screenshot-overlay (session)
   "Enter compositor-native interactive region screenshot overlay WITHOUT opening Screenshot Studio."

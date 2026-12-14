@@ -177,7 +177,10 @@ static void on_keyboard_key(struct wl_listener *listener, void *data) {
     bool is_super = (mods & WLR_MODIFIER_LOGO) != 0;
     bool switch_chord = kev->keycode == KEY_TAB && (mods & WLR_MODIFIER_ALT);
     bool is_print = (keysym == XKB_KEY_Print);
-    bool forward = !(is_super || reserved_arrow || switch_chord || is_print || (grab & HAL_GRAB_KEYBOARD));
+    bool is_media = (keysym == 0x1008ff14u || keysym == 0x1008ff31u ||
+                     keysym == 0x1008ff15u || keysym == 0x1008ff16u ||
+                     keysym == 0x1008ff17u);
+    bool forward = !(is_super || reserved_arrow || switch_chord || is_print || is_media || (grab & HAL_GRAB_KEYBOARD));
     if (kev->keycode < KEY_CNT) {
         if (state == HAL_KEY_PRESSED && kb->delivery[kev->keycode] == KEY_UP_IDLE)
             kb->delivery[kev->keycode] = forward ? KEY_CLIENT_DOWN : KEY_WM_DOWN;

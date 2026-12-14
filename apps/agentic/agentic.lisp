@@ -884,6 +884,23 @@ character names do not count."
                                               (t1:surface-entry-app-id entry)))))
      :language "text" :truncated-p (> (length windows) limit))))
 
+(defmethod serialize-for-agent ((widget generix.bar-widgets:now-playing-widget)
+                                &key (detail-level :standard))
+  (declare (ignore detail-level))
+  (let* ((title (generix.bar-widgets:now-playing-title widget))
+         (artist (generix.bar-widgets:now-playing-artist widget))
+         (playing (generix.bar-widgets:now-playing-playing-p widget))
+         (track (generix.bar-widgets:now-playing-track widget))
+         (has-media (plusp (length title))))
+    (make-context-packet
+     :now-playing-widget
+     (if has-media (format nil "~A — ~A" title artist) "Now Playing (Idle)")
+     :fields (context-fields "State" (cond (playing "playing") (has-media "paused") (t "idle"))
+                             "Title" (and has-media title)
+                             "Artist" (and has-media artist)
+                             "Track" (and track (or (nth-value 1 (present-object track))
+                                                    (safe-print track 80)))))))
+
 (defun install-optional-serializers ()
   "Add methods for classes of optional subsystems that are loaded. Call it
 again after loading the Process Inspector or File Browser later."

@@ -106,6 +106,15 @@
    #:volume-up
    #:volume-down
    #:volume-mute
+   #:*media-command-fn*
+   #:dispatch-media-command
+   #:media-play-pause
+   #:media-pause
+   #:media-stop
+   #:media-next
+   #:media-prev
+   #:*now-playing-provider*
+   #:*now-playing-open-fn*
    #:lock-session
    #:unlock-session
    #:notify-user
@@ -1102,6 +1111,8 @@
    #:audio-get-state
    #:audio-adjust-volume
    #:audio-toggle-mute
+   #:*now-playing-provider*
+   #:*now-playing-open-fn*
    #:network-get-state
    #:battery-get-state))
 
@@ -1266,6 +1277,15 @@
    #:volume-up
    #:volume-down
    #:volume-mute
+   #:*media-command-fn*
+   #:dispatch-media-command
+   #:media-play-pause
+   #:media-pause
+   #:media-stop
+   #:media-next
+   #:media-prev
+   #:*now-playing-provider*
+   #:*now-playing-open-fn*
    #:lock-session
    #:unlock-session
    #:notify-user

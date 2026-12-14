@@ -8,7 +8,10 @@
            #:bar-widget-handle-scroll #:bar-widget-mouse-doc #:list-bar-widgets #:find-bar-widget
            #:reorder-bar-widget #:move-bar-widget #:toggle-bar-widget
            #:render-top-bar-widgets #:top-bar-widgets-handle-click #:top-bar-widgets-width
-           #:*desktop-menu-trigger-fn* #:*host-activity-sampler* #:sample-host-activity))
+           #:*desktop-menu-trigger-fn* #:*host-activity-sampler* #:sample-host-activity
+           #:*now-playing-provider* #:*now-playing-open-fn*
+           #:now-playing-widget #:now-playing-title #:now-playing-artist
+           #:now-playing-playing-p #:now-playing-track #:now-playing-button-rect))
 (in-package #:generix.bar-widgets)
 
 (define-protocol bar-widget-protocol
@@ -520,6 +523,359 @@ Process CPU is interval usage, where one saturated core is 100%. The first obser
 (define-bar-widget :host-activity :class 'host-widget :width 244 :min-width 205
   :mouse-doc (lambda (w ctx) (declare (ignore w ctx))
                (values "Host activity" "Process Inspector" "Splice" "Sort by CPU / RAM")))
+
+;;; ---------------------------------------------------------------------------
+;;; Now Playing Mini-Transport Bar Widget (:now-playing)
+;;; Decoupled via *NOW-PLAYING-PROVIDER*, *NOW-PLAYING-OPEN-FN*, and
+;;; DISPATCH-MEDIA-COMMAND so LispAmp or any future deck plugs straight in.
+;;; ---------------------------------------------------------------------------
+
+(defclass now-playing-widget (bar-widget)
+  ((deadline        :initform -1 :type fixnum :accessor np-deadline)
+   (scroll-deadline :initform -1 :type fixnum :accessor np-scroll-deadline)
+   (scroll-offset   :initform 0  :type fixnum :accessor np-scroll-offset)
+   (has-media-p     :initform nil :accessor np-has-media-p)
+   (playing-p       :initform nil :accessor now-playing-playing-p)
+   (raw-title       :initform ""  :accessor now-playing-title)
+   (raw-artist      :initform ""  :accessor now-playing-artist)
+   (track           :initform nil :accessor now-playing-track)
+   (title-display   :initform "No media · Click deck" :accessor np-title-display)
+   (artist-display  :initform "Click deck to open"    :accessor np-artist-display)
+   (compact-display :initform "No media · Click deck" :accessor np-compact-display)
+   (raw-levels      :initform (make-array 6 :element-type 'single-float :initial-element 0.0f0) :reader np-raw-levels)
+   (level-steps     :initform (make-array 6 :element-type 'fixnum :initial-element 0) :reader np-level-steps)
+   (last-w          :initform 196 :type fixnum :accessor np-last-w)
+   (last-h          :initform 60  :type fixnum :accessor np-last-h)
+   (max-title-chars :initform 18  :type fixnum :accessor np-max-title-chars))
+  (:documentation "Front Panel / Top Strip sunken-LCD mini-transport widget with 6-bar micro meter."))
+
+(define-presentation-type now-playing-widget (bar-widget)
+  "Live Front Panel media mini-transport bar widget.")
+
+(defmethod present-object ((w now-playing-widget))
+  (values 'now-playing-widget
+          (if (np-has-media-p w)
+              (format nil "Now Playing: ~A — ~A [~A]"
+                      (now-playing-title w) (now-playing-artist w)
+                      (if (now-playing-playing-p w) "PLAYING" "PAUSED"))
+              "Now Playing: Idle")))
+
+(defun %np-button-bounds (w h action)
+  "Return widget-local (VALUES X Y BW BH) for ACTION (:prev :play-pause :next :deck) with 0 B consing."
+  (declare (type fixnum w h))
+  (if (>= h 34)
+      (let* ((bh 18)
+             (by (- h 23))
+             (prev-w 24) (play-w 28) (next-w 24) (gap 3)
+             (next-x (- w 5 next-w))
+             (play-x (- next-x gap play-w))
+             (prev-x (- play-x gap prev-w)))
+        (ecase action
+          (:prev       (values prev-x by prev-w bh))
+          (:play-pause (values play-x by play-w bh))
+          (:next       (values next-x by next-w bh))
+          (:deck       (values 4 4 (max 24 (- w 8)) (max 16 (- by 6))))))
+      (let* ((bh (max 14 (- h 4)))
+             (by (floor (- h bh) 2))
+             (prev-w 18) (play-w 20) (next-w 18) (gap 2)
+             (next-x (- w 4 next-w))
+             (play-x (- next-x gap play-w))
+             (prev-x (- play-x gap prev-w)))
+        (ecase action
+          (:prev       (values prev-x by prev-w bh))
+          (:play-pause (values play-x by play-w bh))
+          (:next       (values next-x by next-w bh))
+          (:deck       (values 4 2 (max 20 (- prev-x 8)) (max 12 (- h 4))))))))
+
+(defun now-playing-button-rect (widget action)
+  "Return widget-local (VALUES X Y W H) of transport hit zone ACTION on WIDGET."
+  (%np-button-bounds (np-last-w widget) (np-last-h widget) action))
+
+(defun %np-point-in-button-p (w h lx ly action)
+  (multiple-value-bind (bx by bw bh) (%np-button-bounds w h action)
+    (and (<= bx lx) (< lx (+ bx bw))
+         (<= by ly) (< ly (+ by bh)))))
+
+(defun %np-refresh-strings (w)
+  "Pre-compute cached display strings on state or scroll change (never called on steady render/poll)."
+  (let* ((max-t (max 8 (floor (max 40 (- (np-last-w w) 46)) 7)))
+         (max-a (max 10 (floor (max 40 (- (np-last-w w) 44)) 6)))
+         (max-c (max 8 (floor (max 32 (- (np-last-w w) 96)) 7))))
+    (setf (np-max-title-chars w) max-t)
+    (if (not (np-has-media-p w))
+        (setf (np-title-display w) "No media · Click deck"
+              (np-artist-display w) "Click to open deck"
+              (np-compact-display w) "No media · Click deck")
+        (let* ((title (now-playing-title w))
+               (artist (now-playing-artist w))
+               (tlen (length title))
+               (off (np-scroll-offset w))
+               (shown-title
+                 (cond
+                   ((<= tlen max-t) title)
+                   ((zerop off) (truncate-text title max-t))
+                   (t (let* ((sep "   ·   ")
+                             (ring (concatenate 'string title sep title))
+                             (span (+ tlen (length sep)))
+                             (pos (mod off span)))
+                        (subseq ring pos (min (length ring) (+ pos max-t))))))))
+          (setf (np-title-display w) (concatenate 'string "♫ " shown-title)
+                (np-artist-display w) (if (plusp (length artist))
+                                          (truncate-text artist max-a)
+                                          "Unknown Artist")
+                (np-compact-display w) (concatenate 'string "♫ " (truncate-text title max-c)))))))
+
+(defun %np-reset-idle (w)
+  (let ((raw (np-raw-levels w))
+        (steps (np-level-steps w)))
+    (declare (type (simple-array single-float (6)) raw)
+             (type (simple-array fixnum (6)) steps))
+    (dotimes (i 6)
+      (setf (aref raw i) 0.0f0
+            (aref steps i) 0)))
+  (setf (np-has-media-p w) nil
+        (now-playing-playing-p w) nil
+        (now-playing-title w) ""
+        (now-playing-artist w) ""
+        (now-playing-track w) nil
+        (np-scroll-offset w) 0)
+  (%np-refresh-strings w)
+  t)
+
+(defun %update-np-levels (raw steps levels playing-p)
+  "Update 6-bar equalizer steps with 0 B allocation for both simple-vector and single-float array inputs."
+  (declare (type (simple-array single-float (6)) raw)
+           (type (simple-array fixnum (6)) steps)
+           (optimize (speed 3) (safety 1)))
+  (let ((changed nil))
+    (cond
+      ((or (not playing-p) (null levels))
+       (dotimes (i 6)
+         (unless (zerop (aref steps i))
+           (setf (aref raw i) 0.0f0
+                 (aref steps i) 0
+                 changed t))))
+      ((typep levels '(simple-array single-float (*)))
+       (let ((len (length levels)))
+         (declare (type fixnum len))
+         (dotimes (i 6)
+           (let ((v (if (< i len) (aref levels i) 0.0f0)))
+             (declare (type single-float v))
+             (unless (= v (aref raw i))
+               (setf (aref raw i) v)
+               (let ((step (max 0 (min 16 (the fixnum (round (* 16.0f0 (max 0.0f0 (min 1.0f0 v)))))))))
+                 (unless (= step (aref steps i))
+                   (setf (aref steps i) step changed t))))))))
+      ((typep levels 'simple-vector)
+       (let ((len (length levels)))
+         (declare (type fixnum len))
+         (dotimes (i 6)
+           (let* ((elem (if (< i len) (svref levels i) 0.0f0))
+                  (v (cond ((typep elem 'single-float) elem)
+                           ((realp elem) (float elem 1.0f0))
+                           (t 0.0f0))))
+             (declare (type single-float v))
+             (unless (= v (aref raw i))
+               (setf (aref raw i) v)
+               (let ((step (max 0 (min 16 (the fixnum (round (* 16.0f0 (max 0.0f0 (min 1.0f0 v)))))))))
+                 (unless (= step (aref steps i))
+                   (setf (aref steps i) step changed t))))))))
+      ((vectorp levels)
+       (let ((len (length levels)))
+         (declare (type fixnum len))
+         (dotimes (i 6)
+           (let* ((elem (if (< i len) (aref levels i) 0.0f0))
+                  (v (cond ((typep elem 'single-float) elem)
+                           ((realp elem) (float elem 1.0f0))
+                           (t 0.0f0))))
+             (declare (type single-float v))
+             (unless (= v (aref raw i))
+               (setf (aref raw i) v)
+               (let ((step (max 0 (min 16 (the fixnum (round (* 16.0f0 (max 0.0f0 (min 1.0f0 v)))))))))
+                 (unless (= step (aref steps i))
+                   (setf (aref steps i) step changed t)))))))))
+    changed))
+
+(defmethod bar-widget-poll ((w now-playing-widget) now ctx)
+  "Throttled zero-allocation poll when nothing changed or no track is playing."
+  (declare (ignore ctx))
+  (when (< now (np-deadline w))
+    (return-from bar-widget-poll nil))
+  (setf (np-deadline w) (+ now (if (now-playing-playing-p w) 120 500)))
+  (let ((prov *now-playing-provider*))
+    (unless (or (functionp prov) (and (symbolp prov) prov (fboundp prov)))
+      (return-from bar-widget-poll (when (np-has-media-p w) (%np-reset-idle w))))
+    (let ((info (funcall prov)))
+      (when (null info)
+        (return-from bar-widget-poll (when (np-has-media-p w) (%np-reset-idle w))))
+      (let* ((title (let ((v (getf info :title))) (if (stringp v) v "")))
+             (artist (let ((v (getf info :artist))) (if (stringp v) v "")))
+             (playing-p (not (null (getf info :playing-p))))
+             (track (getf info :track))
+             (levels (getf info :levels))
+             (raw (np-raw-levels w))
+             (steps (np-level-steps w))
+             (changed nil)
+             (text-changed nil))
+        (unless (np-has-media-p w)
+          (setf (np-has-media-p w) t changed t text-changed t))
+        (unless (eq playing-p (now-playing-playing-p w))
+          (setf (now-playing-playing-p w) playing-p changed t))
+        (unless (and (stringp (now-playing-title w)) (string= title (now-playing-title w)))
+          (setf (now-playing-title w) (copy-seq title)
+                (np-scroll-offset w) 0
+                (np-scroll-deadline w) (+ now 700)
+                changed t text-changed t))
+        (unless (and (stringp (now-playing-artist w)) (string= artist (now-playing-artist w)))
+          (setf (now-playing-artist w) (copy-seq artist)
+                changed t text-changed t))
+        (unless (eq track (now-playing-track w))
+          (setf (now-playing-track w) track changed t))
+        ;; Update 6-bar equalizer steps with 0 B allocation when levels are unchanged
+        (when (%update-np-levels raw steps levels playing-p)
+          (setf changed t))
+        (cond
+          (text-changed
+           (%np-refresh-strings w))
+          ((and playing-p
+                (> (length (now-playing-title w)) (np-max-title-chars w))
+                (>= now (np-scroll-deadline w)))
+           (setf (np-scroll-offset w) (1+ (np-scroll-offset w))
+                 (np-scroll-deadline w) (+ now 350)
+                 changed t)
+           (%np-refresh-strings w)))
+        changed))))
+
+(defmethod bar-widget-render ((widget now-playing-widget) c x y w h theme ctx)
+  "Render dark sunken Motif LCD deck with 6-bar equalizer meter, title/artist, and transport buttons.
+Allocates 0 B on heap."
+  (declare (ignore ctx))
+  (setf (np-last-w widget) w (np-last-h widget) h)
+  (let* ((cr (theme-chrome-ramp theme))
+         (ar (theme-active-ramp theme))
+         (well (theme-well-base theme))
+         (tall-p (>= h 34))
+         (has-media-p (np-has-media-p widget))
+         (playing-p (now-playing-playing-p widget))
+         (steps (np-level-steps widget)))
+    (declare (type (simple-array fixnum (6)) steps))
+    ;; Dark sunken Motif LCD rim (all colored/muted ink sits inside this dark well)
+    (canvas-fill-bevel-rect c x y w h well (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                            :bevel 1 :sunken-p t)
+    ;; Left micro 6-bar equalizer meter
+    (let* ((mx (+ x (if tall-p 5 4)))
+           (my (+ y (if tall-p 5 3)))
+           (mw (if tall-p 27 23))
+           (mh (max 10 (- h (if tall-p 10 6))))
+           (bar-w (if tall-p 3 2))
+           (bar-gap 1)
+           (inner-h (max 4 (- mh 4)))
+           (base-y (+ my mh -2))
+           (green-cap (floor (* inner-h 60) 100))
+           (amber-cap (floor (* inner-h 85) 100)))
+      (canvas-fill-rect c mx my mw mh #x0D1217FF)
+      (canvas-stroke-rect c mx my mw mh 1 (bevel-ramp-lo cr))
+      (dotimes (i 6)
+        (let ((bx (+ mx 2 (* i (+ bar-w bar-gap)))))
+          (if playing-p
+              (let* ((st (aref steps i))
+                     (fh (max 2 (floor (* inner-h st) 16)))
+                     (g-h (min fh green-cap))
+                     (a-h (max 0 (- (min fh amber-cap) green-cap)))
+                     (p-h (max 0 (- fh amber-cap))))
+                (when (plusp g-h)
+                  (canvas-fill-rect c bx (- base-y g-h) bar-w g-h (theme-ok-fg theme)))
+                (when (plusp a-h)
+                  (canvas-fill-rect c bx (- base-y green-cap a-h) bar-w a-h (theme-warn-fg theme)))
+                (when (plusp p-h)
+                  (canvas-fill-rect c bx (- base-y amber-cap p-h) bar-w p-h (theme-err-fg theme))))
+              ;; Dim flat baseline when paused or idle
+              (canvas-fill-rect c bx (- base-y 2) bar-w 2 #x34424FFF)))))
+    ;; Track text inside dark LCD well
+    (if tall-p
+        (let ((tx (+ x 37)))
+          (canvas-draw-text c (np-title-display widget) tx (+ y 5)
+                            (if has-media-p (theme-syn-kw theme) (theme-muted-fg theme))
+                            :font :mono-bold)
+          (canvas-draw-text c (np-artist-display widget) tx (+ y 20)
+                            (if has-media-p (theme-well-fg theme) (theme-muted-fg theme))
+                            :font :ui-small)
+          (when (>= w 168)
+            (canvas-draw-text c (cond (playing-p "PLAY") (has-media-p "PAUS") (t "IDLE"))
+                              tx (+ y h -19)
+                              (cond (playing-p (theme-ok-fg theme))
+                                    (has-media-p (theme-warn-fg theme))
+                                    (t (theme-muted-fg theme)))
+                              :font :mono-small)))
+        (canvas-draw-text c (np-compact-display widget) (+ x 30) (+ y (max 2 (floor (- h 12) 2)))
+                          (if has-media-p (theme-syn-kw theme) (theme-muted-fg theme))
+                          :font :mono-small))
+    ;; Right-side clickable Motif transport buttons: [|<] [>]/[||] [>|]
+    (flet ((draw-btn (action label active-p bold-p)
+             (multiple-value-bind (lx ly bw bh) (%np-button-bounds w h action)
+               (let ((bx (+ x lx)) (by (+ y ly))
+                     (r (if active-p ar cr)))
+                 (canvas-fill-bevel-rect c bx by bw bh
+                                         (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r)
+                                         :bevel 1)
+                 (canvas-draw-text c label
+                                   (+ bx (max 2 (floor (- bw (* 6 (length label))) 2)))
+                                   (+ by (max 1 (floor (- bh 11) 2)))
+                                   (bevel-ramp-fg r)
+                                   :font (if bold-p :mono-bold :mono-small))))))
+      (draw-btn :prev "|<" nil nil)
+      (draw-btn :play-pause (if playing-p "||" ">") playing-p t)
+      (draw-btn :next ">|" nil nil))))
+
+(defmethod bar-widget-handle-click ((widget now-playing-widget) lx ly button ctx)
+  (let ((w (np-last-w widget))
+        (h (np-last-h widget))
+        (now (floor (* (get-internal-real-time) 1000) internal-time-units-per-second)))
+    (case button
+      (272
+       (cond
+         ((%np-point-in-button-p w h lx ly :prev)
+          (dispatch-media-command :prev)
+          (setf (np-deadline widget) -1)
+          (bar-widget-poll widget now ctx)
+          t)
+         ((%np-point-in-button-p w h lx ly :play-pause)
+          (dispatch-media-command :play-pause)
+          (setf (np-deadline widget) -1)
+          (bar-widget-poll widget now ctx)
+          t)
+         ((%np-point-in-button-p w h lx ly :next)
+          (dispatch-media-command :next)
+          (setf (np-deadline widget) -1)
+          (bar-widget-poll widget now ctx)
+          t)
+         (t
+          (let ((fn *now-playing-open-fn*))
+            (when (or (functionp fn) (and (symbolp fn) fn (fboundp fn)))
+              (let ((generix.session:*active-session*
+                      (or (and ctx (fp::panel-session ctx)) generix.session:*active-session*)))
+                (funcall fn))
+              t)))))
+      (274
+       (let ((trk (now-playing-track widget))
+             (sess (and ctx (fp::panel-session ctx))))
+         (when (and trk sess)
+           (multiple-value-bind (pt lbl) (present-object trk)
+             (generix.session::%presentation-action sess trk (or pt 'presentation-object)
+                                                    (or lbl (now-playing-title widget)) :splice))
+           t)))
+      (otherwise nil))))
+
+(defmethod bar-widget-mouse-doc ((widget now-playing-widget) ctx)
+  (declare (ignore widget ctx))
+  (values "Now Playing" "Transport / Open Deck" "Splice track" "Super+Right: inspect"))
+
+(define-bar-widget :now-playing
+  :class 'now-playing-widget
+  :label "Now Playing"
+  :width 196
+  :min-width 132
+  :zones :both)
 (define-bar-widget :status-brand :zones :top-strip :width 75 :label "GENERIX" :render #'tile)
 (defclass status-activities (compound-bay) ())
 (defmethod bar-widget-preferred-width ((widget status-activities) ctx)

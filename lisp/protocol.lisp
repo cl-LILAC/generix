@@ -425,6 +425,15 @@ MODS is an integer modifier bitmask (or :ANY). KEYSYM is an XKB keysym integer o
           (remhash pk (%keymap-fast-bindings km))))
       (remhash (cons mods ks) (keymap-bindings km)))))
 
+(defvar *media-command-fn* nil
+  "Optional global media dispatch hook (ACTION) receiving :play-pause, :pause, :stop, :next, or :prev.")
+
+(defvar *now-playing-provider* nil
+  "Optional nullary provider returning NIL or (:title str :artist str :playing-p bool :levels #(6 floats) :track obj).")
+
+(defvar *now-playing-open-fn* nil
+  "Optional nullary hook invoked to open or focus the active media deck (e.g. LispAmp).")
+
 (defun format-key-chord (mods keysym)
   "Format (MODS, KEYSYM) into a human-readable key chord string such as \"Super+Shift+Space\"."
   (let ((parts '()))
@@ -450,6 +459,14 @@ MODS is an integer modifier bitmask (or :ANY). KEYSYM is an XKB keysym integer o
               (#xFF56 "PgDn")
               (#xFF57 "End")
               (#xFFFF "Del")
+              (#x1008FF11 "XF86AudioLowerVolume")
+              (#x1008FF12 "XF86AudioMute")
+              (#x1008FF13 "XF86AudioRaiseVolume")
+              (#x1008FF14 "XF86AudioPlay")
+              (#x1008FF15 "XF86AudioStop")
+              (#x1008FF16 "XF86AudioPrev")
+              (#x1008FF17 "XF86AudioNext")
+              (#x1008FF31 "XF86AudioPause")
               (otherwise
                (if (and (integerp keysym) (>= keysym #x21) (<= keysym #x7E))
                    (string (code-char keysym))
