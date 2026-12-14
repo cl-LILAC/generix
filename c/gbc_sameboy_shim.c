@@ -89,6 +89,13 @@ struct gx_gbc_instance {
     pthread_t   audio_thread;
     bool        audio_thread_spawned;
     void       *pa_stream;
+
+    /* Code/Data Logger (CDL) per-ROM-byte flags */
+    uint8_t *cdl_flags;
+    uint32_t cdl_size;
+    uint32_t cdl_last_exec_off;
+    bool     cdl_active;
+    bool     cdl_has_last_exec;
 };
 
 /* -------------------------------------------------------------------------
@@ -300,10 +307,163 @@ static void gx_log_cb(GB_gameboy_t *gb, const char *string, GB_log_attributes_t 
     }
 }
 
+static const uint8_t k_gx_sm83_insn_len[256] = {
+    /* 0x00 */ 1,3,1,1,1,1,2,1, 3,1,1,1,1,1,2,1,
+    /* 0x10 */ 2,3,1,1,1,1,2,1, 2,1,1,1,1,1,2,1,
+    /* 0x20 */ 2,3,1,1,1,1,2,1, 2,1,1,1,1,1,2,1,
+    /* 0x30 */ 2,3,1,1,1,1,2,1, 2,1,1,1,1,1,2,1,
+    /* 0x40 */ 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
+    /* 0x50 */ 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
+    /* 0x60 */ 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
+    /* 0x70 */ 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
+    /* 0x80 */ 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
+    /* 0x90 */ 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
+    /* 0xA0 */ 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
+    /* 0xB0 */ 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
+    /* 0xC0 */ 1,1,3,3,3,1,2,1, 1,1,3,2,3,3,2,1,
+    /* 0xD0 */ 1,1,3,1,3,1,2,1, 1,1,3,1,3,1,2,1,
+    /* 0xE0 */ 2,1,1,1,1,1,2,1, 2,1,3,1,1,1,2,1,
+    /* 0xF0 */ 2,1,1,1,1,1,2,1, 2,1,3,1,1,1,2,1
+};
+
+static bool gx_boot_rom_mapped(GB_gameboy_t *gb)
+{
+    size_t io_sz = 0;
+    const uint8_t *io = (const uint8_t *)GB_get_direct_access(gb, GB_DIRECT_ACCESS_IO, &io_sz, NULL);
+    if (io && io_sz > 0x50u) {
+        return io[0x50] == 0u;
+    }
+    return false;
+}
+
+static void gx_cdl_free(gx_gbc_t *ctx)
+{
+    if (!ctx) {
+        return;
+    }
+    free(ctx->cdl_flags);
+    ctx->cdl_flags = NULL;
+    ctx->cdl_size = 0u;
+    ctx->cdl_last_exec_off = 0u;
+    ctx->cdl_active = false;
+    ctx->cdl_has_last_exec = false;
+}
+
+static bool gx_cdl_rom_offset(gx_gbc_t *ctx, uint16_t addr, uint32_t *out_off)
+{
+    if (!ctx || !ctx->gb || !ctx->cdl_flags || ctx->cdl_size == 0u || addr >= 0x8000u) {
+        return false;
+    }
+    if (gx_boot_rom_mapped(ctx->gb) &&
+        (addr < 0x0100u || (addr >= 0x0200u && addr < 0x0900u))) {
+        return false;
+    }
+    uint16_t bank = gx_active_bank_for_addr(ctx, addr);
+    uint32_t base_off = (addr < 0x4000u)
+        ? (((uint32_t)bank * 0x4000u) + (uint32_t)addr)
+        : (((uint32_t)bank * 0x4000u) + (uint32_t)(addr - 0x4000u));
+    *out_off = base_off % ctx->cdl_size;
+    return true;
+}
+
+static void gx_cdl_record_exec(gx_gbc_t *ctx, GB_gameboy_t *gb, uint16_t address, uint8_t opcode)
+{
+    uint32_t rom_off = 0u;
+    if (!gx_cdl_rom_offset(ctx, address, &rom_off)) {
+        ctx->cdl_has_last_exec = false;
+        return;
+    }
+    ctx->cdl_last_exec_off = rom_off;
+    ctx->cdl_has_last_exec = true;
+
+    uint8_t flags = (uint8_t)GX_GBC_CDL_CODE;
+    if (address == 0x0100u || address == 0x0040u || address == 0x0048u ||
+        address == 0x0050u || address == 0x0058u || address == 0x0060u) {
+        flags |= (uint8_t)GX_GBC_CDL_ENTRY;
+    }
+    ctx->cdl_flags[rom_off] |= flags;
+
+    uint8_t insn_len = k_gx_sm83_insn_len[opcode];
+    uint32_t window_end = (address < 0x4000u) ? 0x4000u : 0x8000u;
+    for (uint8_t k = 1u; k < insn_len; k++) {
+        uint32_t op_addr = (uint32_t)address + (uint32_t)k;
+        if (op_addr < window_end) {
+            uint32_t op_off = (rom_off + (uint32_t)k) % ctx->cdl_size;
+            ctx->cdl_flags[op_off] |= (uint8_t)GX_GBC_CDL_CODE;
+        }
+    }
+
+    /* Record branch / jump / call / RST target markers when target lies in ROM */
+    if (opcode == 0xC2u || opcode == 0xC3u || opcode == 0xCAu ||
+        opcode == 0xD2u || opcode == 0xDAu ||
+        opcode == 0xC4u || opcode == 0xCCu || opcode == 0xCDu ||
+        opcode == 0xD4u || opcode == 0xDCu) {
+        uint8_t lo = GB_safe_read_memory(gb, (uint16_t)(address + 1u));
+        uint8_t hi = GB_safe_read_memory(gb, (uint16_t)(address + 2u));
+        uint16_t target = (uint16_t)((uint16_t)lo | ((uint16_t)hi << 8));
+        uint32_t target_off = 0u;
+        if (target < 0x8000u && gx_cdl_rom_offset(ctx, target, &target_off)) {
+            uint8_t tflags = (uint8_t)GX_GBC_CDL_TARGET;
+            if (opcode == 0xC4u || opcode == 0xCCu || opcode == 0xCDu ||
+                opcode == 0xD4u || opcode == 0xDCu) {
+                tflags |= (uint8_t)GX_GBC_CDL_ENTRY;
+            }
+            ctx->cdl_flags[target_off] |= tflags;
+        }
+    } else if (opcode == 0x18u || opcode == 0x20u || opcode == 0x28u ||
+               opcode == 0x30u || opcode == 0x38u) {
+        int32_t rel = (int32_t)(int8_t)GB_safe_read_memory(gb, (uint16_t)(address + 1u));
+        uint16_t target = (uint16_t)((int32_t)address + 2 + rel);
+        uint32_t target_off = 0u;
+        if (target < 0x8000u && gx_cdl_rom_offset(ctx, target, &target_off)) {
+            ctx->cdl_flags[target_off] |= (uint8_t)GX_GBC_CDL_TARGET;
+        }
+    } else if ((opcode & 0xC7u) == 0xC7u) {
+        uint16_t target = (uint16_t)(opcode & 0x38u);
+        uint32_t target_off = 0u;
+        if (gx_cdl_rom_offset(ctx, target, &target_off)) {
+            ctx->cdl_flags[target_off] |= (uint8_t)(GX_GBC_CDL_TARGET | GX_GBC_CDL_ENTRY);
+        }
+    }
+}
+
+static void gx_cdl_record_read(gx_gbc_t *ctx, GB_gameboy_t *gb, uint16_t addr)
+{
+    if (addr >= 0x8000u) {
+        return;
+    }
+    /* SameBoy increments PC before calling read_memory_callback on opcode/operand fetches */
+    const GB_registers_t *regs = GB_get_registers(gb);
+    if (regs && regs->pc == (uint16_t)(addr + 1u)) {
+        return;
+    }
+    uint32_t rom_off = 0u;
+    if (gx_cdl_rom_offset(ctx, addr, &rom_off)) {
+        if (!(ctx->cdl_flags[rom_off] & GX_GBC_CDL_CODE)) {
+            ctx->cdl_flags[rom_off] |= (uint8_t)GX_GBC_CDL_DATA;
+        }
+    }
+}
+
+static void gx_cdl_record_write(gx_gbc_t *ctx, uint16_t addr)
+{
+    if (addr >= 0x2000u && addr < 0x4000u &&
+        ctx->cdl_has_last_exec && ctx->cdl_flags &&
+        ctx->cdl_last_exec_off < ctx->cdl_size) {
+        ctx->cdl_flags[ctx->cdl_last_exec_off] |= (uint8_t)GX_GBC_CDL_BANK_SWITCH;
+    }
+}
+
 static void gx_exec_cb(GB_gameboy_t *gb, uint16_t address, uint8_t opcode)
 {
     gx_gbc_t *ctx = (gx_gbc_t *)GB_get_user_data(gb);
-    if (!ctx || !ctx->stepping_active || ctx->stop_latched || ctx->bp_count == 0) {
+    if (!ctx) {
+        return;
+    }
+    if (ctx->cdl_active) {
+        gx_cdl_record_exec(ctx, gb, address, opcode);
+    }
+    if (!ctx->stepping_active || ctx->stop_latched || ctx->bp_count == 0) {
         return;
     }
     for (uint32_t i = 0; i < GX_GBC_MAX_BREAKPOINTS; i++) {
@@ -330,7 +490,13 @@ static void gx_exec_cb(GB_gameboy_t *gb, uint16_t address, uint8_t opcode)
 static uint8_t gx_read_mem_cb(GB_gameboy_t *gb, uint16_t addr, uint8_t data)
 {
     gx_gbc_t *ctx = (gx_gbc_t *)GB_get_user_data(gb);
-    if (!ctx || !ctx->stepping_active || ctx->stop_latched || ctx->wp_read_count == 0) {
+    if (!ctx) {
+        return data;
+    }
+    if (ctx->cdl_active) {
+        gx_cdl_record_read(ctx, gb, addr);
+    }
+    if (!ctx->stepping_active || ctx->stop_latched || ctx->wp_read_count == 0) {
         return data;
     }
     uint32_t a32 = (uint32_t)addr;
@@ -360,7 +526,13 @@ static uint8_t gx_read_mem_cb(GB_gameboy_t *gb, uint16_t addr, uint8_t data)
 static bool gx_write_mem_cb(GB_gameboy_t *gb, uint16_t addr, uint8_t data)
 {
     gx_gbc_t *ctx = (gx_gbc_t *)GB_get_user_data(gb);
-    if (!ctx || !ctx->stepping_active || ctx->stop_latched || ctx->wp_write_count == 0) {
+    if (!ctx) {
+        return true;
+    }
+    if (ctx->cdl_active) {
+        gx_cdl_record_write(ctx, addr);
+    }
+    if (!ctx->stepping_active || ctx->stop_latched || ctx->wp_write_count == 0) {
         return true;
     }
     uint32_t a32 = (uint32_t)addr;
@@ -392,9 +564,9 @@ static void gx_sync_callbacks(gx_gbc_t *ctx)
     if (!ctx || !ctx->gb) {
         return;
     }
-    GB_set_execution_callback(ctx->gb, ctx->bp_count > 0 ? gx_exec_cb : NULL);
-    GB_set_read_memory_callback(ctx->gb, ctx->wp_read_count > 0 ? gx_read_mem_cb : NULL);
-    GB_set_write_memory_callback(ctx->gb, ctx->wp_write_count > 0 ? gx_write_mem_cb : NULL);
+    GB_set_execution_callback(ctx->gb, (ctx->bp_count > 0 || ctx->cdl_active) ? gx_exec_cb : NULL);
+    GB_set_read_memory_callback(ctx->gb, (ctx->wp_read_count > 0 || ctx->cdl_active) ? gx_read_mem_cb : NULL);
+    GB_set_write_memory_callback(ctx->gb, (ctx->wp_write_count > 0 || ctx->cdl_active) ? gx_write_mem_cb : NULL);
 }
 
 static uint32_t gx_finalize_stop(gx_gbc_t *ctx, uint32_t default_reason,
@@ -486,6 +658,7 @@ void gx_gbc_destroy(gx_gbc_t *ctx)
         return;
     }
     gx_gbc_audio_stop(ctx);
+    gx_cdl_free(ctx);
     if (ctx->gb) {
         GB_dealloc(ctx->gb);
         ctx->gb = NULL;
@@ -524,6 +697,8 @@ int32_t gx_gbc_load_rom(gx_gbc_t *ctx, const char *path)
         return gx_normalize_err(ret);
     }
     GB_reset(ctx->gb);
+    gx_cdl_free(ctx);
+    gx_sync_callbacks(ctx);
     ctx->total_cycles = 0;
     ctx->frame_count = 0;
     ctx->stop_latched = false;
@@ -539,6 +714,8 @@ int32_t gx_gbc_load_rom_buffer(gx_gbc_t *ctx, const uint8_t *buf, size_t len)
     }
     GB_load_rom_from_buffer(ctx->gb, buf, len);
     GB_reset(ctx->gb);
+    gx_cdl_free(ctx);
+    gx_sync_callbacks(ctx);
     ctx->total_cycles = 0;
     ctx->frame_count = 0;
     ctx->stop_latched = false;
@@ -593,6 +770,7 @@ void gx_gbc_switch_model(gx_gbc_t *ctx, int32_t model)
     GB_set_highpass_filter_mode(ctx->gb, GB_HIGHPASS_ACCURATE);
     GB_apu_set_sample_callback(ctx->gb, gx_sample_cb);
     gx_gbc_clear_audio(ctx);
+    gx_sync_callbacks(ctx);
     ctx->total_cycles = 0;
     ctx->frame_count = 0;
     ctx->stop_latched = false;
@@ -1781,4 +1959,84 @@ int32_t gx_gbc_save_battery(gx_gbc_t *ctx, const char *path)
         return 0;
     }
     return gx_normalize_err(GB_save_battery(ctx->gb, path));
+}
+
+/* -------------------------------------------------------------------------
+ * Code/Data Logger (CDL)
+ * ------------------------------------------------------------------------- */
+
+int32_t gx_gbc_cdl_start(gx_gbc_t *ctx)
+{
+    if (!ctx || !ctx->gb) {
+        return -EINVAL;
+    }
+    size_t rom_size = 0;
+    void *rom = GB_get_direct_access(ctx->gb, GB_DIRECT_ACCESS_ROM, &rom_size, NULL);
+    if (!rom || rom_size == 0u || rom_size > (size_t)UINT32_MAX) {
+        return -ENOENT;
+    }
+    uint32_t want = (uint32_t)rom_size;
+    if (!ctx->cdl_flags || ctx->cdl_size != want) {
+        free(ctx->cdl_flags);
+        ctx->cdl_flags = (uint8_t *)calloc(want, 1u);
+        if (!ctx->cdl_flags) {
+            ctx->cdl_size = 0u;
+            ctx->cdl_active = false;
+            ctx->cdl_has_last_exec = false;
+            gx_sync_callbacks(ctx);
+            return -ENOMEM;
+        }
+        ctx->cdl_size = want;
+    }
+    ctx->cdl_has_last_exec = false;
+    ctx->cdl_active = true;
+    gx_sync_callbacks(ctx);
+    return 0;
+}
+
+void gx_gbc_cdl_stop(gx_gbc_t *ctx)
+{
+    if (!ctx) {
+        return;
+    }
+    ctx->cdl_active = false;
+    ctx->cdl_has_last_exec = false;
+    gx_sync_callbacks(ctx);
+}
+
+void gx_gbc_cdl_reset(gx_gbc_t *ctx)
+{
+    if (!ctx) {
+        return;
+    }
+    if (ctx->cdl_flags && ctx->cdl_size > 0u) {
+        memset(ctx->cdl_flags, 0, ctx->cdl_size);
+    }
+    ctx->cdl_has_last_exec = false;
+}
+
+int32_t gx_gbc_cdl_active(gx_gbc_t *ctx)
+{
+    return (ctx && ctx->cdl_active) ? 1 : 0;
+}
+
+uint32_t gx_gbc_cdl_size(gx_gbc_t *ctx)
+{
+    return ctx ? ctx->cdl_size : 0u;
+}
+
+int32_t gx_gbc_cdl_copy(gx_gbc_t *ctx, uint8_t *out_flags, uint32_t cap)
+{
+    if (!ctx || !out_flags) {
+        return -EINVAL;
+    }
+    if (!ctx->cdl_flags || ctx->cdl_size == 0u || cap == 0u) {
+        return 0;
+    }
+    uint32_t n = (cap < ctx->cdl_size) ? cap : ctx->cdl_size;
+    if (n > (uint32_t)INT32_MAX) {
+        n = (uint32_t)INT32_MAX;
+    }
+    memcpy(out_flags, ctx->cdl_flags, n);
+    return (int32_t)n;
 }
