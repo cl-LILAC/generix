@@ -286,7 +286,7 @@
   "Compute 6 column X/W pairs for (#, Branch, Agent, Status, Ahead/Behind, Overlaps) without consing."
   (let* ((w0 34)
          (w3 86)
-         (w4 82)
+         (w4 106)
          (w5 94)
          (rem (max 80 (- w w0 w3 w4 w5)))
          (w1 (floor (* rem 62) 100))
@@ -556,9 +556,10 @@
         (generix.canvas:canvas-draw-text canvas (%tap-time-str row) (+ x 6) ty
                                          (generix.theme:theme-muted-fg theme) :font :mono-small)
         (generix.canvas:canvas-draw-text canvas tag (+ x 68) ty tag-col :font :mono-small)
-        (generix.canvas:canvas-draw-text canvas (%tap-source-str row) (+ x 124) ty
-                                         (generix.theme:theme-syn-num theme) :font :mono-small)
-        (let ((sx (+ x 208)))
+        (generix.canvas:with-canvas-clip (canvas (+ x 124) y 96 h)
+          (generix.canvas:canvas-draw-text canvas (%tap-source-str row) (+ x 124) ty
+                                           (generix.theme:theme-syn-num theme) :font :mono-small))
+        (let ((sx (+ x 226)))
           (when (< sx (+ x w -10))
             (generix.canvas:canvas-draw-text canvas (%tap-summary-str row) sx ty
                                              (generix.theme:theme-well-fg theme) :font :mono-small)))))))
@@ -1026,8 +1027,7 @@
                             (list tool
                                   (or (bus-tool-name tool) "-")
                                   (or (bus-tool-namespace tool) "sys")
-                                  (format nil "~D" (or (bus-tool-call-count tool) 0))
-                                  (generix.canvas:truncate-text (or (bus-tool-description tool) "") 54)))
+                                  (format nil "~D" (or (bus-tool-call-count tool) 0))))
                           tools))
             (setf (generix.ui:ui-value t-tbl)
                   (or (and prev-tn (find prev-tn tools :key #'bus-tool-name :test #'equal))
@@ -1443,8 +1443,8 @@
          (tools-bar (make-instance 'bus-section-bar :id :bus-tools-bar
                       :title "REGISTERED MCP TOOLS" :badge "0 / 0" :badge-role :kw))
          (tools-tbl (make-instance 'generix.ui:ui-table :id :bus-tools-table
-                      :headers '("Tool" "NS" "Calls" "Description")
-                      :column-weights '(3 1 1 5)
+                      :headers '("Tool" "NS" "Calls")
+                      :column-weights '(5 1 1)
                       :action (lambda (n) (declare (ignore n)) (%bus-update-tool-detail state))))
          (tool-det (make-instance 'generix.ui:ui-label :id :bus-tool-detail
                      :font :mono-small :color-role :well :text "" :weight 1))
