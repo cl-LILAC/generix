@@ -232,58 +232,209 @@
       (flush))
     (values (nreverse spans) (get-output-stream-string plain))))
 
-(defun %resolve-existing-file (token cwd)
-  "If TOKEN refers to an existing file (relative to CWD or absolute), return its truename."
-  (when (and (> (length token) 1)
-             (not (char= (char token 0) #\-)))
-    (let* ((trimmed (string-trim '(#\" #\' #\, #\; #\( #\) #\[ #\] #\{ #\} #\:) token))
-           (cand (if (and (> (length trimmed) 0) (char= (char trimmed 0) #\/))
-                     (pathname trimmed)
-                     (merge-pathnames trimmed (uiop:ensure-directory-pathname cwd)))))
-      (let ((p (ignore-errors (probe-file cand))))
-        (when (and p (not (uiop:directory-pathname-p p)))
-          p)))))
+(defparameter *shell-stat-cache-max* 512
+  "Maximum number of cached path probe results per Lisp Shell instance.")
+(defparameter *shell-stat-cache-ttl-seconds* 5
+  "TTL in seconds for cached filesystem probes during presentation extraction.")
+(defparameter *shell-probes-per-line-limit* 4
+  "Maximum fresh filesystem probes allowed for a single shell output line.")
+(defparameter *shell-probes-per-burst-limit* 32
+  "Maximum fresh filesystem probes allowed in one PTY drain burst.")
+(defparameter *shell-max-lines* 400
+  "Maximum scrollback lines retained before trimming oldest entries.")
+(defparameter *shell-trim-keep-lines* 300
+  "Number of most-recent lines retained when trimming scrollback.")
+(defparameter *shell-max-history* 500
+  "Maximum command history entries retained per Lisp Shell instance.")
+(defparameter *shell-max-jobs* 64
+  "Maximum job records retained in SHELL-APP-JOBS.")
+(defvar *shell-probe-file-fn* #'probe-file
+  "Filesystem probe function used by shell presentation extraction (overridable in tests).")
+(defvar *shell-burst-probes-remaining* nil
+  "Dynamic fresh-probe budget for the current PTY ingest burst, or NIL when unbounded.")
 
-(defun %extract-line-presentations (plain cwd)
+(defun %disallowed-path-char-p (ch)
+  (or (< (char-code ch) 33)
+      (member ch '(#\: #\? #\* #\= #\< #\> #\| #\& #\; #\! #\$ #\% #\^ #\`
+                   #\\ #\" #\' #\( #\) #\[ #\] #\{ #\} #\, #\@)
+              :test #'char=)))
+
+(defun %plausible-file-path-p (str)
+  "Fast lexical pre-filter rejecting timestamps, numbers/floats, URLs, flags, and
+punctuation tokens before touching the filesystem."
+  (let ((len (length str)))
+    (when (or (< len 2) (> len 512))
+      (return-from %plausible-file-path-p nil))
+    (let ((first (char str 0))
+          (last (char str (1- len))))
+      (when (or (char= first #\-) (char= first #\+) (char= first #\#)
+                (char= last #\/) (char= last #\.))
+        (return-from %plausible-file-path-p nil)))
+    (let ((has-alpha nil)
+          (has-slash nil)
+          (has-dot nil)
+          (first-dot -1)
+          (last-dot -1))
+      (dotimes (i len)
+        (let ((ch (char str i)))
+          (when (%disallowed-path-char-p ch)
+            (return-from %plausible-file-path-p nil))
+          (cond
+            ((alpha-char-p ch) (setf has-alpha t))
+            ((char= ch #\/) (setf has-slash t))
+            ((char= ch #\.)
+             (setf has-dot t)
+             (when (< first-dot 0) (setf first-dot i))
+             (setf last-dot i)))))
+      (unless (and has-alpha
+                   (or has-slash has-dot (string= str "Makefile")))
+        (return-from %plausible-file-path-p nil))
+      ;; Reject ".." unless it is a parent directory path component ("../" or "/../").
+      (loop with pos = 0
+            for dd = (search ".." str :start2 pos)
+            while dd do
+              (unless (and (or (zerop dd) (char= (char str (1- dd)) #\/))
+                           (< (+ dd 2) len)
+                           (char= (char str (+ dd 2)) #\/))
+                (return-from %plausible-file-path-p nil))
+              (setf pos (+ dd 2)))
+      ;; Without a slash, reject scientific floats, numeric units, semver, and hex literals.
+      (when (and (not has-slash) has-dot)
+        (let ((after-last (char str (1+ last-dot)))
+              (first-ch (char str 0)))
+          (when (and (>= len 3) (char= first-ch #\0)
+                     (or (char= (char str 1) #\x) (char= (char str 1) #\X)))
+            (return-from %plausible-file-path-p nil))
+          (when (and (digit-char-p after-last)
+                     (or (digit-char-p first-ch)
+                         (and (or (char= first-ch #\v) (char= first-ch #\V))
+                              (> first-dot 1)
+                              (digit-char-p (char str 1)))))
+            (let ((start-check (if (digit-char-p first-ch) 0 1))
+                  (all-digits t))
+              (loop for k from start-check below first-dot
+                    unless (digit-char-p (char str k))
+                      do (setf all-digits nil) (return))
+              (when all-digits
+                (return-from %plausible-file-path-p nil))))))
+      t)))
+
+(defun %stat-cache-store (cache key value now ttl-units)
+  (when (>= (hash-table-count cache) *shell-stat-cache-max*)
+    (let ((expired nil))
+      (maphash (lambda (k entry)
+                 (when (>= (- now (car entry)) ttl-units)
+                   (push k expired)))
+               cache)
+      (dolist (k expired)
+        (remhash k cache))
+      (when (>= (hash-table-count cache) (floor (* 3 *shell-stat-cache-max*) 4))
+        (clrhash cache))))
+  (setf (gethash key cache) (cons now value))
+  value)
+
+(defun %resolve-existing-file (token cwd &key stat-cache can-probe-p on-probe)
+  "If TOKEN refers to an existing file (relative to CWD or absolute), return its truename."
+  (when (> (length token) 1)
+    (let ((trimmed (string-trim '(#\" #\' #\, #\; #\( #\) #\[ #\] #\{ #\} #\:) token)))
+      (when (%plausible-file-path-p trimmed)
+        (let* ((now (when stat-cache (get-internal-real-time)))
+               (ttl-units (when stat-cache
+                            (* *shell-stat-cache-ttl-seconds* internal-time-units-per-second)))
+               (cache-key (when stat-cache (cons cwd trimmed))))
+          (when stat-cache
+            (let ((cached (gethash cache-key stat-cache)))
+              (when (and cached (< (- now (car cached)) ttl-units))
+                (return-from %resolve-existing-file (cdr cached)))))
+          (when (or (null can-probe-p) (funcall can-probe-p))
+            (when on-probe (funcall on-probe))
+            (let* ((cand (if (char= (char trimmed 0) #\/)
+                             (pathname trimmed)
+                             (merge-pathnames trimmed (uiop:ensure-directory-pathname cwd))))
+                   (p (ignore-errors (funcall *shell-probe-file-fn* cand)))
+                   (resolved (when (and p (not (uiop:directory-pathname-p p))) p)))
+              (if stat-cache
+                  (%stat-cache-store stat-cache cache-key resolved now ttl-units)
+                  resolved))))))))
+
+(defun %extract-line-presentations (plain cwd &key stat-cache)
   "Scan PLAIN shell output line for clickable file:line and file path presentations."
   (let ((pres '())
-        (seen (make-hash-table :test #'equal))
+        (seen nil)
         (len (length plain))
-        (i 0))
-    (loop while (< i len) do
-      (loop while (and (< i len) (member (char plain i) '(#\Space #\Tab))) do (incf i))
-      (let ((start i))
-        (loop while (and (< i len) (not (member (char plain i) '(#\Space #\Tab)))) do (incf i))
-        (when (> i start)
-          (let* ((tok (string-trim '(#\" #\' #\, #\; #\( #\) #\[ #\] #\< #\>) (subseq plain start i)))
-                 (colon (position #\: tok)))
-            (cond
-              ;; Pattern 1: path:line[:col] (compiler errors, rg -n, grep -n)
-              ((and colon (> colon 1) (< (1+ colon) (length tok)))
-               (let* ((path-part (subseq tok 0 colon))
-                      (rest (subseq tok (1+ colon)))
-                      (colon2 (position #\: rest))
-                      (line-str (if colon2 (subseq rest 0 colon2) rest))
-                      (line-num (and (> (length line-str) 0)
-                                     (every #'digit-char-p line-str)
-                                     (parse-integer line-str)))
-                      (real-path (and line-num (%resolve-existing-file path-part cwd))))
-                 (when real-path
-                   (let ((lbl (format nil "~A:~D" path-part line-num)))
-                     (unless (gethash lbl seen)
-                       (setf (gethash lbl seen) t)
-                       (push (list (make-source-reference real-path :line line-num :label lbl)
-                                   'presentation-object lbl #xE0AF68FF)
-                             pres))))))
-              ;; Pattern 2: standalone existing source/project file path (git status, ls)
-              ((or (position #\/ tok) (position #\. tok) (string= tok "Makefile"))
-               (let ((real-path (%resolve-existing-file tok cwd)))
-                 (when real-path
-                   (unless (gethash tok seen)
-                     (setf (gethash tok seen) t)
-                     (push (list (make-source-reference real-path :label tok)
-                                 'presentation-object tok #x7DCFFFFF)
-                           pres))))))))))
+        (i 0)
+        (line-probes-left *shell-probes-per-line-limit*))
+    (flet ((can-probe-p ()
+             (and (plusp line-probes-left)
+                  (or (null *shell-burst-probes-remaining*)
+                      (plusp *shell-burst-probes-remaining*))))
+           (note-probe ()
+             (decf line-probes-left)
+             (when *shell-burst-probes-remaining*
+               (decf *shell-burst-probes-remaining*)))
+           (mark-seen (label)
+             (unless seen
+               (setf seen (make-hash-table :test #'equal)))
+             (unless (gethash label seen)
+               (setf (gethash label seen) t))))
+      (loop while (< i len) do
+        (loop while (and (< i len)
+                         (let ((c (char plain i)))
+                           (or (char= c #\Space) (char= c #\Tab))))
+              do (incf i))
+        (let ((start i))
+          (loop while (and (< i len)
+                           (let ((c (char plain i)))
+                             (not (or (char= c #\Space) (char= c #\Tab)))))
+                do (incf i))
+          (when (> (- i start) 1)
+            (let* ((tok (string-trim '(#\" #\' #\, #\; #\( #\) #\[ #\] #\< #\>)
+                                     (subseq plain start i)))
+                   (tlen (length tok)))
+              (when (and (> tlen 1)
+                         (not (char= (char tok 0) #\-))
+                         (not (search "://" tok)))
+                (let ((colon (position #\: tok)))
+                  (cond
+                    ;; Pattern 1: path:line[:col] (compiler errors, rg -n, grep -n)
+                    ((and colon (> colon 1) (< (1+ colon) tlen))
+                     (let* ((path-part (subseq tok 0 colon))
+                            (rest (subseq tok (1+ colon)))
+                            (colon2 (position #\: rest))
+                            (line-str (if colon2 (subseq rest 0 colon2) rest))
+                            (line-num (and (> (length line-str) 0)
+                                           (<= (length line-str) 9)
+                                           (every #'digit-char-p line-str)
+                                           (parse-integer line-str)))
+                            (real-path (and line-num
+                                            (%resolve-existing-file path-part cwd
+                                                                    :stat-cache stat-cache
+                                                                    :can-probe-p #'can-probe-p
+                                                                    :on-probe #'note-probe))))
+                       (when real-path
+                         (let ((lbl (format nil "~A:~D" path-part line-num)))
+                           (when (mark-seen lbl)
+                             (push (list (make-source-reference real-path :line line-num :label lbl)
+                                         'presentation-object lbl #xE0AF68FF)
+                                   pres))))))
+                    ;; Pattern 2: standalone existing source/project file path (git status, ls)
+                    (t
+                     (let ((cand (if (and colon (= colon (1- tlen)))
+                                     (string-right-trim '(#\:) tok)
+                                     tok)))
+                       (when (and (> (length cand) 1)
+                                  (or (position #\/ cand)
+                                      (position #\. cand)
+                                      (string= cand "Makefile")))
+                         (let ((real-path (%resolve-existing-file cand cwd
+                                                                  :stat-cache stat-cache
+                                                                  :can-probe-p #'can-probe-p
+                                                                  :on-probe #'note-probe)))
+                           (when real-path
+                             (when (mark-seen cand)
+                               (push (list (make-source-reference real-path :label cand)
+                                           'presentation-object cand #x7DCFFFFF)
+                                     pres)))))))))))))))
     (nreverse pres)))
 
 ;;; ---------------------------------------------------------------------------
@@ -397,11 +548,14 @@ falling back cleanly to /bin/sh."
       (let ((method (find-method #'app-render nil (list class (find-class t)) nil)))
         (when method (remove-method #'app-render method))))))
 
+(defun %make-partial-line-buf ()
+  (make-array 128 :element-type 'character :adjustable t :fill-pointer 0))
+
 (defclass lisp-shell-app (ui-window-app)
   ((cwd          :initarg :cwd :accessor shell-app-cwd)
    (input-buffer :initform ""  :accessor shell-app-input-buffer)
    (lines        :initform (make-array 32 :adjustable t :fill-pointer 0) :accessor shell-app-lines)
-   (partial-line :initform ""  :accessor %shell-partial-line)
+   (partial-line :initform (%make-partial-line-buf) :accessor %shell-partial-line)
    (jobs         :initform nil :accessor shell-app-jobs)
    (active-job   :initform nil :accessor shell-app-active-job)
    (history      :initform nil :accessor shell-app-history)
@@ -412,8 +566,40 @@ falling back cleanly to /bin/sh."
    (submit :initform (make-instance 'ui-button :text "Run") :reader shell-submit)
    (pending-return :initform nil :accessor shell-pending-return-p)
    (utf8-tail :initform #() :accessor shell-utf8-tail)
-   (read-buf     :initform nil :accessor %shell-read-buf))
+   (read-buf     :initform nil :accessor %shell-read-buf)
+   (octet-buf    :initform (make-array 4100 :element-type '(unsigned-byte 8)) :accessor %shell-octet-buf)
+   (stat-cache   :initform (make-hash-table :test #'equal) :accessor %shell-stat-cache))
   (:documentation "Genera-style Presentation Shell with real PTY streaming, SGR colors, and clickable file:line links."))
+
+(defun %ensure-partial-buf (app)
+  (let ((buf (%shell-partial-line app)))
+    (if (and (arrayp buf) (array-has-fill-pointer-p buf) (adjustable-array-p buf))
+        buf
+        (let ((nb (%make-partial-line-buf)))
+          (when (and (stringp buf) (plusp (length buf)))
+            (let ((n (length buf)))
+              (when (> n (array-total-size nb))
+                (adjust-array nb (max (* 2 (array-total-size nb)) n)))
+              (setf (fill-pointer nb) n)
+              (replace nb buf)))
+          (setf (%shell-partial-line app) nb)))))
+
+(defun %clear-partial-buf (app)
+  (let ((buf (%ensure-partial-buf app)))
+    (setf (fill-pointer buf) 0)
+    buf))
+
+(defun %ensure-octet-buf (app needed)
+  (let ((buf (%shell-octet-buf app)))
+    (if (and (typep buf '(simple-array (unsigned-byte 8) (*)))
+             (>= (length buf) needed))
+        buf
+        (setf (%shell-octet-buf app)
+              (make-array (max 4100 needed) :element-type '(unsigned-byte 8))))))
+
+(defun %ensure-stat-cache (app)
+  (or (%shell-stat-cache app)
+      (setf (%shell-stat-cache app) (make-hash-table :test #'equal))))
 
 (defmethod initialize-instance :after ((app lisp-shell-app) &key)
   (load-pty-library)
@@ -495,23 +681,77 @@ falling back cleanly to /bin/sh."
   (ui-rebuild-children (shell-rows app) nil)
   (setf (ui-scroll-y (shell-view app)) 0))
 
+(defun %shell-trim-oldest-widgets (rows drop)
+  "Evict the oldest DROP line widgets from ROWS in place without rebuilding surviving widgets."
+  (let ((kids (ui-children rows))
+        (removed 0))
+    (loop while (and kids (< removed drop)) do
+      (setf (slot-value (car kids) 'generix.ui::parent) nil)
+      (setf kids (cdr kids))
+      (incf removed))
+    (when (plusp removed)
+      (setf (slot-value rows 'generix.ui::children) kids)
+      (when (null kids)
+        (setf (slot-value rows 'generix.ui::children-tail) nil))
+      (generix.ui::invalidate-measure-cache rows)
+      (generix.ui::repair-root (generix.ui::ui-root-of rows)))))
+
+(defun %shell-trim-history (app)
+  (let* ((hist (shell-app-history app))
+         (tail (nthcdr (1- *shell-max-history*) hist)))
+    (when (and tail (cdr tail))
+      (setf (cdr tail) nil)))
+  (shell-app-history app))
+
+(defun %shell-trim-jobs (app)
+  "Keep at most *SHELL-MAX-JOBS* entries in SHELL-APP-JOBS, preserving any active/running job."
+  (let ((jobs (shell-app-jobs app))
+        (active (shell-app-active-job app)))
+    (when (nthcdr *shell-max-jobs* jobs)
+      (let* ((running-count (count-if (lambda (j)
+                                        (or (eq j active)
+                                            (eq (shell-job-status j) :running)))
+                                      jobs))
+             (max-completed (max 0 (- *shell-max-jobs* running-count)))
+             (completed-kept 0)
+             (kept '()))
+        (dolist (job jobs)
+          (cond
+            ((or (eq job active) (eq (shell-job-status job) :running))
+             (push job kept))
+            ((< completed-kept max-completed)
+             (push job kept)
+             (incf completed-kept))))
+        (setf (shell-app-jobs app) (nreverse kept)))))
+  (shell-app-jobs app))
+
 (defun %shell-append-line (app raw-text &key color presentations)
   (multiple-value-bind (spans plain)
       (if color
           (values (list (cons raw-text color)) raw-text)
           (%parse-sgr-line raw-text))
-    (let* ((auto-pres (or presentations (%extract-line-presentations plain (shell-app-cwd app))))
+    (let* ((auto-pres (or presentations
+                          (%extract-line-presentations plain (shell-app-cwd app)
+                                                       :stat-cache (%ensure-stat-cache app))))
            (entry (make-shell-line :raw plain
                                    :spans spans
                                    :presentations auto-pres))
-           (vec (shell-app-lines app)))
+           (vec (shell-app-lines app))
+           (rows (shell-rows app)))
       (vector-push-extend entry vec)
-      ;; Bound both the model and its widgets to the same scrollback.
-      (if (> (length vec) 400)
-          (setf (shell-app-lines app)
-                (make-array (- (length vec) 100) :initial-contents (subseq vec 100)
-                                                 :adjustable t :fill-pointer t))
-          (ui-attach (shell-rows app) (shell-line-widget entry)))
+      (ui-attach rows (shell-line-widget entry))
+      ;; Bound both the model and its widgets in place without rebuilding surviving rows.
+      (when (> (length vec) *shell-max-lines*)
+        (let* ((len (length vec))
+               (keep (min *shell-trim-keep-lines* len))
+               (drop (- len keep)))
+          (when (plusp drop)
+            (replace vec vec :start1 0 :end1 keep :start2 drop :end2 len)
+            (fill vec nil :start keep :end len)
+            (setf (fill-pointer vec) keep)
+            (let ((excess (- (length (ui-children rows)) keep)))
+              (when (plusp excess)
+                (%shell-trim-oldest-widgets rows excess))))))
       (setf (ui-scroll-y (shell-view app)) most-positive-fixnum)
       entry)))
 
@@ -557,6 +797,7 @@ or real non-blocking PTY subprocess."
     (when (zerop (length trimmed))
       (return-from shell-run-command nil))
     (push trimmed (shell-app-history app))
+    (%shell-trim-history app)
     (setf (%shell-history-idx app) -1
           (shell-app-input-buffer app) "")
     (%shell-append-line app (format nil "$ ~A" trimmed) :color #x7DCFFFFF)
@@ -565,7 +806,7 @@ or real non-blocking PTY subprocess."
         ;; 1) Built-in clear
         ((string= head "clear")
          (clear-shell-lines app)
-         (setf (%shell-partial-line app) "")
+         (%clear-partial-buf app)
          :cleared)
 
         ;; 2) Built-in cd
@@ -581,6 +822,7 @@ or real non-blocking PTY subprocess."
            (if (and real (uiop:directory-pathname-p real))
                (progn
                  (setf (shell-app-cwd app) (namestring real))
+                 (clrhash (%ensure-stat-cache app))
                  (%shell-append-line app (format nil "cwd -> ~A" (shell-app-cwd app)) :color #x9ECE6AFF))
                (%shell-append-line app (format nil "cd: no such directory: ~A" arg) :color #xF7768EFF)))
          :cd)
@@ -640,43 +882,83 @@ or real non-blocking PTY subprocess."
                                            :cwd (shell-app-cwd app)
                                            :status :running)))
                    (push job (shell-app-jobs app))
-                   (setf (shell-app-active-job app) job
-                         (%shell-partial-line app) "")
+                   (setf (shell-app-active-job app) job)
+                   (%shell-trim-jobs app)
+                   (%clear-partial-buf app)
                    job)))))))))
 
+(defun %append-partial-run (buf text start end)
+  (declare (type string text) (type fixnum start end))
+  (let* ((run-len (- end start))
+         (old (fill-pointer buf))
+         (new (+ old run-len)))
+    (when (plusp run-len)
+      (when (> new (array-total-size buf))
+        (adjust-array buf (max (* 2 (array-total-size buf)) new)))
+      (setf (fill-pointer buf) new)
+      (replace buf text :start1 old :start2 start :end2 end))))
+
 (defun %ingest-pty-bytes (app text)
-  "Append decoded PTY text, preserving CR/LF pairs split across reads."
-  (let ((line (%shell-partial-line app))
-        (pending-return (shell-pending-return-p app)))
-    (loop for ch across text do
-      (when (and pending-return (char/= ch #\Newline)) (setf line ""))
-      (setf pending-return (char= ch #\Return))
-      (cond ((char= ch #\Newline)
-             (%shell-append-line app line)
-             (setf line ""))
-            ((not pending-return) (setf line (concatenate 'string line (string ch))))))
-    (setf (%shell-partial-line app) line (shell-pending-return-p app) pending-return)))
+  "Append decoded PTY text in O(L) time, preserving CR/LF pairs split across reads."
+  (let ((buf (%ensure-partial-buf app))
+        (pending-return (shell-pending-return-p app))
+        (len (length text))
+        (i 0)
+        (*shell-burst-probes-remaining*
+          (or *shell-burst-probes-remaining* *shell-probes-per-burst-limit*)))
+    (declare (type fixnum len i))
+    (loop while (< i len) do
+      (let ((ch (char text i)))
+        (when (and pending-return (char/= ch #\Newline))
+          (setf (fill-pointer buf) 0))
+        (cond
+          ((char= ch #\Return)
+           (setf pending-return t)
+           (incf i))
+          ((char= ch #\Newline)
+           (setf pending-return nil)
+           (%shell-append-line app (if (zerop (fill-pointer buf)) "" (subseq buf 0)))
+           (setf (fill-pointer buf) 0)
+           (incf i))
+          (t
+           (setf pending-return nil)
+           (let ((run-start i))
+             (incf i)
+             (loop while (< i len)
+                   for c = (char text i)
+                   until (or (char= c #\Return) (char= c #\Newline))
+                   do (incf i))
+             (if (and (zerop (fill-pointer buf)) (< i len) (char= (char text i) #\Newline))
+                 (progn
+                   (%shell-append-line app (subseq text run-start i))
+                   (incf i))
+                 (%append-partial-run buf text run-start i)))))))
+    (setf (shell-pending-return-p app) pending-return)))
 
 (defun ingest-pty-octets (app sap count &key eof)
   "Decode complete UTF-8 sequences and retain a split final character until the next read."
   (let* ((tail (shell-utf8-tail app))
-         (size (+ (length tail) count))
-         (bytes (make-array size :element-type '(unsigned-byte 8)))
+         (tail-len (length tail))
+         (size (+ tail-len count))
+         (bytes (%ensure-octet-buf app size))
          (end size))
-    (replace bytes tail)
-    (dotimes (i count)
-      (setf (aref bytes (+ i (length tail))) (sb-sys:sap-ref-8 sap i)))
+    (declare (type fixnum tail-len count size end)
+             (type (simple-array (unsigned-byte 8) (*)) bytes))
+    (when (plusp tail-len)
+      (replace bytes tail :start1 0 :end1 tail-len))
+    (when (plusp count)
+      (sb-kernel:copy-ub8-from-system-area sap 0 bytes tail-len count))
     (unless eof
-      (loop for i downfrom (1- size) to (max 0 (- size 3))
+      (loop for i fixnum downfrom (1- size) to (max 0 (- size 3))
             for b = (aref bytes i)
             unless (<= #x80 b #xbf) do
               (let ((width (cond ((<= #xc2 b #xdf) 2) ((<= #xe0 b #xef) 3)
                                  ((<= #xf0 b #xf4) 4) (t 1))))
                 (when (< (- size i) width) (setf end i)))
               (return)))
-    (setf (shell-utf8-tail app) (if (< end size) (subseq bytes end) #()))
+    (setf (shell-utf8-tail app) (if (< end size) (subseq bytes end size) #()))
     (when (plusp end)
-      (%ingest-pty-bytes app (sb-ext:octets-to-string bytes :end end
+      (%ingest-pty-bytes app (sb-ext:octets-to-string bytes :start 0 :end end
                               :external-format '(:utf-8 :replacement #\Replacement_Character))))))
 
 (defun shell-poll-output (app)
@@ -687,7 +969,8 @@ or real non-blocking PTY subprocess."
       (let* ((fd (%shell-job-fd job))
              (rbuf (%shell-read-buf app))
              (rsap (sb-alien:alien-sap rbuf))
-             (eof-p nil) (more-output-p nil))
+             (eof-p nil) (more-output-p nil)
+             (*shell-burst-probes-remaining* *shell-probes-per-burst-limit*))
         ;; Drain up to 8 chunks per tick (never block main loop!)
         (dotimes (iter 8)
           (let ((n (%pty-read fd rsap 4096)))
@@ -709,9 +992,10 @@ or real non-blocking PTY subprocess."
                 (ingest-pty-octets app rsap 0 :eof t))
               (setf (shell-pending-return-p app) nil)
               ;; Flush any remaining partial line
-              (when (> (length (%shell-partial-line app)) 0)
-                (%shell-append-line app (%shell-partial-line app))
-                (setf (%shell-partial-line app) ""))
+              (let ((pbuf (%ensure-partial-buf app)))
+                (when (plusp (fill-pointer pbuf))
+                  (%shell-append-line app (subseq pbuf 0))
+                  (setf (fill-pointer pbuf) 0)))
               (when (>= fd 0)
                 (%pty-close fd)
                 (setf (%shell-job-fd job) -1))
@@ -724,6 +1008,7 @@ or real non-blocking PTY subprocess."
                                                    (t :error))
                       (shell-app-active-job app) nil
                       changed t)
+                (%shell-trim-jobs app)
                 (%shell-append-line
                  app
                  (format nil "[exit ~D in ~Dms]" (shell-job-exit-code job) ms)
