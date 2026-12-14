@@ -308,7 +308,7 @@
          (format nil "~A(~{~A~^, ~})" name
                  (mapcar #'number-text (reverse (subseq stack 0 arity)))))))))
 
-(declaim (ftype function refresh-user-keys clear-input))
+(declaim (ftype function refresh-user-keys clear-calc-input))
 (defun calc-submit (app &optional (text (pending-input app)))
   "Submit an expression, retaining the input and stack on error."
   (with-feedback (app)
@@ -317,7 +317,7 @@
        (let ((value (calc-eval text (calc-value app))))
          (cond ((typep value 'calc-button)
                 (refresh-user-keys app)
-                (clear-input app)
+                (clear-calc-input app)
                 (hint app (format nil "Installed ~A" (calc-button-name value)))
                 value)
                (t (finish-operation app (cons value (if (calc-rpn-p app) (calc-stack app)
@@ -325,7 +325,7 @@
       ((calc-rpn-p app) (operate app :enter))
       (t (focus-input app)))))
 
-(defun clear-input (app)
+(defun clear-calc-input (app)
   (setf (literal-input-p app) nil)
   (set-input app "")
   (hint app))
@@ -387,7 +387,7 @@
          (setf (literal-input-p app) t)
          (focus-input app)
          (hint app "Literal input   /   Enter to evaluate"))
-        ((= ks #xff1b) (clear-input app))
+        ((= ks #xff1b) (clear-calc-input app))
         ((and (typep focus 'ui-text-input) (not (eq focus (calc-input app))))
          (if (member ks '(#xff0d #xff8d)) (focus-input app)
              (return-from win:app-handle-key (call-next-method))))
@@ -572,7 +572,7 @@
      (list (row (caption "LispCalc") (rpn-key app) (float-key app) (bits-key app))
            (display-well app)
            (row (calc-input app) (key-cap "Back" (lambda () (backspace app)) :min-w 34)
-                (key-cap "CE" (lambda () (clear-input app)) :min-w 18))
+                (key-cap "CE" (lambda () (clear-calc-input app)) :min-w 18))
            (stack-keys app)
            (keypad app)
            (unit-bar app)
