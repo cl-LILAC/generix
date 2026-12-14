@@ -543,7 +543,7 @@ character names do not count."
                  "Lambda list" (arglist object package)
                  "Documentation" (doc-text (ignore-errors (documentation object t)))
                  "Methods" (and generic (not (eq *detail-level* :brief))
-                                (format nil "~{~A~^; ~}" (method-lines object (by-detail 0 8 32)))))
+                                (format nil "~{~A~^; ~}" (method-lines object (by-detail 0 8 64)))))
                 (source-fields file line))
        :body source :language "lisp"))))
 

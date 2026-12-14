@@ -469,6 +469,9 @@ unless the Super-Workbench is being stowed while keeping its model alive."
     (:keybinding "Super-?")
   "Inspect any live desktop presentation object in the Object Inspector."
   (when *active-session*
+    (when (and (eq (session-workspace-mode *active-session*) :workspace)
+               (not (native-window-live-p (session-inspector-win *active-session*))))
+      (invoke-command 'open-inspector nil))
     (%session-inspect *active-session* obj))
   obj)
 

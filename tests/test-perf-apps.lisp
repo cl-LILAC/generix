@@ -433,7 +433,7 @@
            (not (null (ch:find-section "SEC_119" prog))))))
 
   ;; 7b. chroma-profile-procs calls gbc-snapshot-cpu once per step (+1 initial), not twice
-  (let* ((m (make-instance 'counting-mock-machine :title "PROF"))
+  (let* ((m (make-instance 'counting-mock-machine))
          (prof (ch:chroma-profile-procs m nil :frames 5 :max-steps 50)))
     (check "chroma-profile-procs performs 1 CPU snapshot per step (+1 initial) instead of 2"
       (and (= (getf prof :total-steps) 50)
