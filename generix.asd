@@ -142,6 +142,17 @@
     :serial t
     :components ((:file "agentic")))))
 
+(asdf:defsystem "generix/hardware-rack"
+  :description "Hardware Rack for audio, displays, power, networking and Bluetooth"
+  :version "0.1.0"
+  :depends-on ("generix/core" "generix/displays" "generix/agentic")
+  :components
+  ((:module "apps/hardware-rack"
+    :serial t
+    :components ((:file "protocol")
+                 (:file "backends")
+                 (:file "hardware-rack")))))
+
 (asdf:defsystem "generix/gbc-studio"
   :description "Native Game Boy Color emulator, debugger, VRAM/OAM inspector, and agent MCP studio over libsameboy"
   :version "0.1.0"
@@ -223,6 +234,7 @@
                "generix/nyxt-bridge"
                "generix/displays"
                "generix/agentic"
+               "generix/hardware-rack"
                "generix/gbc-studio"
                "generix/image-studio"
                "generix/lispcalc"

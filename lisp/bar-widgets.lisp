@@ -80,9 +80,23 @@
 (defmethod bar-widget-poll ((w fp:bar-item) now context) (declare (ignore now context)) nil)
 (defmethod bar-widget-mouse-doc ((w fp:bar-item) context)
   (declare (ignore context)) (describe-pointer-actions w))
+(defun open-rack (ctx tab)
+  (when (and fp:*hardware-rack-open-fn* tab)
+    (let ((generix.session:*active-session* (or (fp::panel-session ctx) generix.session:*active-session*)))
+      (fp:front-panel-close-drawers ctx)
+      (funcall fp:*hardware-rack-open-fn* tab)
+      t)))
+
+(defmethod bar-widget-handle-scroll ((w fp:panel-instrument) dy context)
+  (declare (ignore context))
+  (when (and (eq :volume-meter (fp:instrument-name w)) (not (zerop dy)))
+    (fp:audio-adjust-volume (if (minusp dy) 5 -5)) t))
+
 (defmethod bar-widget-handle-click ((w fp:panel-instrument) x y button context)
   (declare (ignore x y))
-  (when (= button 272) (fp:instrument-handle-click w (fp::widget-engine context) context) t))
+  (case button
+    (272 (fp:instrument-handle-click w (fp::widget-engine context) context) t)
+    (273 (open-rack context (fp::instrument-rack-tab w)))))
 (defmethod bar-widget-handle-click ((w fp:bar-widget) x y button context)
   ;; Retained subtrees dispatch to the exact ui-node through their bar mount.
   (declare (ignore x y button context)) nil)
@@ -309,15 +323,37 @@
                     (bevel-ramp-fg (theme-active-ramp theme)) :font :mono-bold)
   (when (> h 34)
     (canvas-draw-text c (clock-date widget) (+ x 5) (+ y 28) (theme-syn-num theme) :font :ui-small)))
+(defun %invoke-clock-calendar (ctx)
+  "Invoke the registered clock-click hook or Calendar command when a live session is active."
+  (when (and (boundp 'generix.session:*active-session*)
+             generix.session:*active-session*)
+    (cond
+      ((functionp fp:*clock-click-fn*)
+       (funcall fp:*clock-click-fn* (and ctx (fp::widget-engine ctx)) ctx) t)
+      ((and (symbolp fp:*clock-click-fn*) (fboundp fp:*clock-click-fn*))
+       (funcall fp:*clock-click-fn* (and ctx (fp::widget-engine ctx)) ctx) t)
+      (t
+       (let ((cal-cmd (or (loop for cmd in (list-commands)
+                                when (string-equal (symbol-name (command-name cmd)) "TOGGLE-CALENDAR")
+                                  return (command-name cmd))
+                          (loop for cmd in (list-commands)
+                                when (string-equal (symbol-name (command-name cmd)) "OPEN-CALENDAR")
+                                  return (command-name cmd)))))
+         (when cal-cmd
+           (invoke-command cal-cmd)
+           t))))))
 (defmethod bar-widget-handle-click ((widget clock-widget) x y button ctx)
   (declare (ignore x y))
-  (case button (272 (setf (hour24 widget) (not (hour24 widget))))
-               (273 (setf (show-seconds widget) (not (show-seconds widget))))
-               (otherwise (return-from bar-widget-handle-click nil)))
+  (case button
+    (272 (when (%invoke-clock-calendar ctx)
+           (return-from bar-widget-handle-click t))
+         (setf (hour24 widget) (not (hour24 widget))))
+    (273 (setf (show-seconds widget) (not (show-seconds widget))))
+    (otherwise (return-from bar-widget-handle-click nil)))
   (setf (clock-stamp widget) -1)
   (bar-widget-poll widget 0 ctx))
 (define-bar-widget :clock :class 'clock-widget :width 112
-  :mouse-doc (lambda (w ctx) (declare (ignore w ctx)) (values "Clock" "12/24 hours" "Splice" "Show seconds")))
+  :mouse-doc (lambda (w ctx) (declare (ignore w ctx)) (values "Clock" "Open Calendar" "Splice" "Show seconds")))
 
 (defun brightness-call (name &rest args)
   (let* ((pkg (find-package :generix.brightness)) (sym (and pkg (find-symbol name pkg))))
@@ -353,9 +389,14 @@
       (when n (update-brightness widget n) t))))
 (defmethod bar-widget-handle-click ((widget brightness-widget) x y button ctx)
   (declare (ignore x y))
-  (case button (272 (bar-widget-handle-scroll widget -1 ctx)) (273 (bar-widget-handle-scroll widget 1 ctx))))
+  (case button
+    (272 (bar-widget-handle-scroll widget -1 ctx))
+    (273 (bar-widget-handle-scroll widget 1 ctx))
+    (274 (unless (fp::super-held-p ctx) (open-rack ctx :display)))))
 (define-bar-widget :brightness :class 'brightness-widget :width 74
-  :mouse-doc (lambda (w ctx) (declare (ignore w ctx)) (values "Brightness" "+5%" "Splice" "-5%")))
+  :mouse-doc (lambda (w ctx)
+               (declare (ignore w ctx))
+               (values "Brightness" "+5%" (if fp:*hardware-rack-open-fn* "Rack / Super: splice" "Splice") "-5%")))
 
 ;;;; Linux telemetry runs on a single outstanding worker. The compositor consumes
 ;;;; complete snapshots. No subprocesses, filesystem walks or sorting in paint.
@@ -656,6 +697,19 @@ Supply ENGINE when painting before the first Front Panel render. Returns the use
          (box (or top (when (fp::panel-interactive-p ctx)
                         (fp::%box-hit-test (fp:front-panel-hit-boxes ctx) sx sy))))
          (obj (and box (presentation-box-object box))))
+    ;; Legacy instrument boxes on the Front Panel have presentation-object
+    ;; type. Route only the extra gestures here. Super+Right was filtered by
+    ;; route-bar-input before this point.
+    (when (and (not top) (typep obj 'fp:panel-instrument))
+      (case kind
+        (:pointer-axis
+         (when (bar-widget-handle-scroll obj (if (zerop dy) button dy) ctx)
+           (invalidate-widget ctx)
+           (return-from widget-input t)))
+        (:pointer-button
+         (when (and (= state 1) (= button 273) (bar-widget-handle-click obj 0 0 button ctx))
+           (pushnew button (fp::pending-release ctx))
+           (return-from widget-input t)))))
     ;; Leave the special Workbench and activity sub-targets and original
     ;; instruments with session-input's drawer, splice and rename handlers.
     (when (and box (or (and top (typep obj 'fp:bar-item)) (eq (presentation-box-ptype box) 'bar-widget)))

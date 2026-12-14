@@ -286,9 +286,11 @@
 
 (defun find-clock-box (s)
   (let ((fp (session-front-panel s))
+        (clk (generix.bar-widgets:find-bar-widget :clock))
         (inst (find-panel-instrument :clock-display)))
-    (and fp inst
-         (find inst (front-panel-hit-boxes fp) :key #'generix.canvas:presentation-box-object))))
+    (and fp
+         (or (and clk (find clk (front-panel-hit-boxes fp) :key #'generix.canvas:presentation-box-object))
+             (and inst (find inst (front-panel-hit-boxes fp) :key #'generix.canvas:presentation-box-object))))))
 
 (defun compositor-tests (s dir)
   (let* ((cal:*calendar-directory* (merge-pathnames "live-ics/" dir))
@@ -373,8 +375,10 @@
           (let* ((iw (session-inspector-win s))
                  (iapp (and iw (native-window-live-p iw) (native-window-app iw))))
             (check "Super+Right on Front Panel :clock-display keeps instrument inspection intact"
-              (and iapp (eq (find-panel-instrument :clock-display)
-                            (generix.apps:inspector-app-target iapp))))
+              (and iapp
+                   (let ((target (generix.apps:inspector-app-target iapp)))
+                     (or (eq (generix.bar-widgets:find-bar-widget :clock) target)
+                         (eq (find-panel-instrument :clock-display) target)))))
             (when (and iw (native-window-live-p iw))
               (invoke-command 'close-window (window-entry iw))
               (pump s 4)))

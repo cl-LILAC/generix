@@ -16,7 +16,7 @@
    "Handle a left-click on hardware instrument INST."))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (export '(define-bar-widget list-bar-items set-bar-item-enabled move-bar-item
+  (export '(*hardware-rack-open-fn* define-bar-widget list-bar-items set-bar-item-enabled move-bar-item
             remove-bar-widget export-bar-layout apply-bar-layout bar-customizer-app
             open-bar-customizer bar-item bar-widget bar-item-bar bar-item-slot bar-item-order bar-item-enabled-p)))
 
@@ -46,7 +46,19 @@
   (values 'presentation-object
           (format nil "#<INSTRUMENT ~S>" (instrument-name inst))))
 
+(defvar *hardware-rack-open-fn* nil
+  "Optional function of one bay keyword, installed by generix/hardware-rack.")
+
+(defun instrument-rack-tab (inst)
+  (case (instrument-name inst)
+    (:volume-meter :audio) (:network-badge :network) (:battery-gauge :power)))
+
 (defmethod describe-pointer-actions ((inst panel-instrument))
+  (when (and *hardware-rack-open-fn* (instrument-rack-tab inst))
+    (return-from describe-pointer-actions
+      (values (%instrument-doc inst)
+              (if (eq :volume-meter (instrument-name inst)) "Mute / wheel: level" "Refresh")
+              "Splice into Listener" "Hardware Rack")))
   (values (format nil "#<INSTRUMENT ~S>" (instrument-name inst))
           "Interact / Inspect Instrument"
           "Splice into Listener"
@@ -1109,6 +1121,14 @@ When NIL, invokes TOGGLE-CALENDAR / OPEN-CALENDAR if registered, or cycles layou
 (defvar *audio-cached-muted* nil)
 (defvar *audio-last-poll-ts* 0)
 
+(defvar *wpctl-runner*
+  (lambda (&rest args)
+    (multiple-value-bind (out err code)
+        (generix.async:run-bounded-command (cons "wpctl" args) :timeout 1
+                                          :output-limit 1024 :error-limit 1024)
+      (declare (ignore err))
+      (when (zerop code) out))))
+
 (defun %parse-wpctl-volume (line)
   "Parse output like 'Volume: 0.65 [MUTED]' into (VALUES PCT MUTED-P)."
   (let* ((muted (not (null (search "MUTED" line))))
@@ -1116,7 +1136,7 @@ When NIL, invokes TOGGLE-CALENDAR / OPEN-CALENDAR if registered, or cycles layou
          (rest (if colon (string-trim '(#\Space #\Tab) (subseq line (1+ colon))) ""))
          (sp (position #\Space rest))
          (num-str (if sp (subseq rest 0 sp) rest))
-         (val (ignore-errors (read-from-string num-str))))
+         (val (ignore-errors (generix.json:parse-json num-str))))
     (values (if (numberp val)
                 (max 0 (min 150 (round (* val 100))))
                 *audio-cached-pct*)
@@ -1129,10 +1149,7 @@ When NIL, invokes TOGGLE-CALENDAR / OPEN-CALENDAR if registered, or cycles layou
     (when (or force (zerop *audio-last-poll-ts*) (>= (- now *audio-last-poll-ts*) ttl))
       (setf *audio-last-poll-ts* now)
       (ignore-errors
-        (let* ((out (with-output-to-string (s)
-                      (sb-ext:run-program "wpctl"
-                                          '("get-volume" "@DEFAULT_AUDIO_SINK@")
-                                          :search t :wait t :output s :error nil))))
+        (let ((out (funcall *wpctl-runner* "get-volume" "@DEFAULT_AUDIO_SINK@")))
           (when (> (length out) 0)
             (multiple-value-bind (pct muted) (%parse-wpctl-volume out)
               (setf *audio-cached-pct* pct
@@ -1145,17 +1162,13 @@ When NIL, invokes TOGGLE-CALENDAR / OPEN-CALENDAR if registered, or cycles layou
                  (format nil "~D%+" delta-pct)
                  (format nil "~D%-" (- delta-pct)))))
     (ignore-errors
-      (sb-ext:run-program "wpctl"
-                          (list "set-volume" "-l" "1.0" "@DEFAULT_AUDIO_SINK@" arg)
-                          :search t :wait t :output nil :error nil)))
+      (funcall *wpctl-runner* "set-volume" "-l" "1.0" "@DEFAULT_AUDIO_SINK@" arg)))
   (audio-get-state :force t))
 
 (defun audio-toggle-mute ()
   "Toggle mute on the default PipeWire audio sink."
   (ignore-errors
-    (sb-ext:run-program "wpctl"
-                        '("set-mute" "@DEFAULT_AUDIO_SINK@" "toggle")
-                        :search t :wait t :output nil :error nil))
+    (funcall *wpctl-runner* "set-mute" "@DEFAULT_AUDIO_SINK@" "toggle"))
   (audio-get-state :force t))
 
 (define-panel-instrument :volume-meter
@@ -1579,12 +1592,15 @@ integrated Genera Mouse-Documentation Strip into CANVAS."
            (list "External Terminal"      (lambda () (invoke-command 'spawn-terminal nil)))
            (list "Command Palette"        (lambda () (invoke-command 'open-palette nil)))))
     (:tools
-     (list (list "Settings & Keys"        (lambda () (invoke-command 'open-settings nil)))
+     (append
+      (when *hardware-rack-open-fn*
+        (list (list "Hardware Rack" (lambda () (funcall *hardware-rack-open-fn* :audio)))))
+      (list (list "Settings & Keys"        (lambda () (invoke-command 'open-settings nil)))
            (list "Lisp Listener (Sup+l)"  (lambda () (invoke-command 'open-listener nil)))
            (list "Object Inspector (Sup+i)" (lambda () (invoke-command 'open-inspector nil)))
            (list "Document Examiner"      (lambda () (invoke-command 'launch-docs-window nil)))
            (list "Visual Probe (Sup+?)"   (lambda () (invoke-command 'toggle-probe-mode nil)))
-           (list "Quit Session (Sup+Esc)" (lambda () (invoke-command 'generix.session:quit-session nil)))))))
+           (list "Quit Session (Sup+Esc)" (lambda () (invoke-command 'generix.session:quit-session nil))))))))
 
 (defun render-front-panel-subpanel (canvas fp screen-x screen-y &key editor-win)
   "Render the open CDE pop-up subpanel drawer into CANVAS and return its hit-boxes."
