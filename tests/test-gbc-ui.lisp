@@ -479,7 +479,14 @@
           (let ((running-hr (session-high-rate-active-p s)))
             (setf (gbc:gbc-running-p m) nil)
             (check "High-rate 60 Hz session hook is NIL when paused and T while running"
-                   (and (not paused-hr) running-hr)))))
+                   (and (not paused-hr) running-hr))))
+        ;; Audio mute button + Ctrl+M shortcut
+        (click-id s win app :btn-mute)
+        (let ((m1 (gbc:gbc-audio-muted-p m)))
+          (inject-key s 50 #x6D 4 1) (pump s 2) ; Ctrl+M unmutes
+          (inject-key s 50 #x6D 4 0) (pump s 2)
+          (check "SFX/MUTE toolbar button and Ctrl+M toggle machine audio mute state"
+                 (and m1 (not (gbc:gbc-audio-muted-p m))))))
 
       ;; 0-byte placeholder ROM badge in picker
       (with-temp-dir (stub-dir "gbc-stub-" :in "build/")

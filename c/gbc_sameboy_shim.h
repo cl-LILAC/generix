@@ -241,6 +241,27 @@ int32_t gx_gbc_load_state_file(gx_gbc_t *ctx, const char *path);
 int32_t gx_gbc_exec_debugger_cmd(gx_gbc_t *ctx, const char *cmd, char *out_buf, size_t cap);
 int32_t gx_gbc_drain_log(gx_gbc_t *ctx, char *out_buf, size_t cap);
 
+/* Bulk bus read (for high-FPS Blinkenlights / memory heatmaps) */
+int32_t gx_gbc_read_bus_slice(gx_gbc_t *ctx, uint16_t start_addr,
+                              uint8_t *out_buf, uint32_t len);
+
+/* Stereo 48 kHz APU Audio Ring Buffer, Optional Native Sink & Channel Levels */
+uint32_t gx_gbc_audio_sample_rate(gx_gbc_t *ctx);
+uint32_t gx_gbc_audio_available_frames(gx_gbc_t *ctx);
+uint32_t gx_gbc_drain_audio(gx_gbc_t *ctx, int16_t *out_stereo, uint32_t max_frames);
+void     gx_gbc_clear_audio(gx_gbc_t *ctx);
+int32_t  gx_gbc_audio_start(gx_gbc_t *ctx);
+void     gx_gbc_audio_stop(gx_gbc_t *ctx);
+int32_t  gx_gbc_audio_running(gx_gbc_t *ctx);
+void     gx_gbc_set_audio_muted(gx_gbc_t *ctx, int32_t muted);
+int32_t  gx_gbc_get_audio_muted(gx_gbc_t *ctx);
+int32_t  gx_gbc_get_apu_levels(gx_gbc_t *ctx, uint8_t out_levels[4]);
+
+/* Battery-backed Cartridge SRAM (.sav) persistence */
+int32_t  gx_gbc_battery_size(gx_gbc_t *ctx);
+int32_t  gx_gbc_load_battery(gx_gbc_t *ctx, const char *path);
+int32_t  gx_gbc_save_battery(gx_gbc_t *ctx, const char *path);
+
 #ifdef __cplusplus
 }
 #endif

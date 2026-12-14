@@ -161,7 +161,7 @@ gbc: $(GBC_SO)
 
 $(GBC_SO): c/gbc_sameboy_shim.h c/gbc_sameboy_shim.c $(SAMEBOY_DIR)/build/lib/libsameboy.so | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -I$(SAMEBOY_DIR)/Core $(LDFLAGS) -o $@.tmp c/gbc_sameboy_shim.c \
-		-L$(SAMEBOY_DIR)/build/lib -Wl,-rpath,$(SAMEBOY_DIR)/build/lib -lsameboy -lm && mv -f $@.tmp $@
+		-L$(SAMEBOY_DIR)/build/lib -Wl,-rpath,$(SAMEBOY_DIR)/build/lib -lsameboy -lm -ldl && mv -f $@.tmp $@
 	@if [ -d "$(SAMEBOY_DIR)/build/bin/BootROMs" ]; then \
 		mkdir -p $(BUILD_DIR)/bootroms && cp -f "$(SAMEBOY_DIR)"/build/bin/BootROMs/*.bin $(BUILD_DIR)/bootroms/ 2>/dev/null || true; \
 	fi

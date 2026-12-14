@@ -251,7 +251,29 @@ reliably increments across consecutive frames (SameBoy randomizes CGB WRAM at po
                           (and (stringp out)
                                (plusp (length out))
                                (or (search "AF" out :test #'char-equal)
-                                   (search "PC" out :test #'char-equal))))))
+                                   (search "PC" out :test #'char-equal)))))
+
+                      (run-check "bulk gbc-read-bus-slice-into matches gbc-read-u8 across 256 bytes"
+                        (let ((buf (make-array 256 :element-type '(unsigned-byte 8) :initial-element 0)))
+                          (gbc-read-bus-slice-into m #xC000 buf 256)
+                          (loop for i from 0 below 256
+                                always (= (aref buf i) (gbc-read-u8 m (+ #xC000 i))))))
+
+                      (run-check "48 kHz APU audio ring buffer captures stereo PCM frames, mute toggles, and APU levels read"
+                        (let ((lvls (make-array 4 :element-type '(unsigned-byte 8) :initial-element 0)))
+                          (gbc-clear-audio m)
+                          (let ((before (gbc-audio-available-frames m)))
+                            (gbc-step-frames m 2)
+                            (let ((after (gbc-audio-available-frames m)))
+                              (gbc-apu-levels-into m lvls)
+                              (setf (gbc-audio-muted-p m) t)
+                              (let ((muted-p (gbc-audio-muted-p m)))
+                                (setf (gbc-audio-muted-p m) nil)
+                                (and (zerop before)
+                                     (>= after 1200)
+                                     muted-p
+                                     (not (gbc-audio-muted-p m))
+                                     (= (length lvls) 4))))))))
 
                   (gbc-close m))
 

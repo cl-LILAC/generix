@@ -373,6 +373,62 @@
   (out-buf sb-sys:system-area-pointer)
   (cap sb-alien:size-t))
 
+;; Bulk bus read, stereo audio, APU channel levels & battery SRAM
+(sb-alien:define-alien-routine ("gx_gbc_read_bus_slice" %gx-gbc-read-bus-slice)
+    (sb-alien:signed 32)
+  (ctx sb-sys:system-area-pointer)
+  (start-addr (sb-alien:unsigned 16))
+  (out-buf sb-sys:system-area-pointer)
+  (len (sb-alien:unsigned 32)))
+
+(sb-alien:define-alien-routine ("gx_gbc_audio_available_frames" %gx-gbc-audio-available-frames)
+    (sb-alien:unsigned 32)
+  (ctx sb-sys:system-area-pointer))
+
+(sb-alien:define-alien-routine ("gx_gbc_clear_audio" %gx-gbc-clear-audio)
+    sb-alien:void
+  (ctx sb-sys:system-area-pointer))
+
+(sb-alien:define-alien-routine ("gx_gbc_audio_start" %gx-gbc-audio-start)
+    (sb-alien:signed 32)
+  (ctx sb-sys:system-area-pointer))
+
+(sb-alien:define-alien-routine ("gx_gbc_audio_stop" %gx-gbc-audio-stop)
+    sb-alien:void
+  (ctx sb-sys:system-area-pointer))
+
+(sb-alien:define-alien-routine ("gx_gbc_audio_running" %gx-gbc-audio-running)
+    (sb-alien:signed 32)
+  (ctx sb-sys:system-area-pointer))
+
+(sb-alien:define-alien-routine ("gx_gbc_set_audio_muted" %gx-gbc-set-audio-muted)
+    sb-alien:void
+  (ctx sb-sys:system-area-pointer)
+  (muted (sb-alien:signed 32)))
+
+(sb-alien:define-alien-routine ("gx_gbc_get_audio_muted" %gx-gbc-get-audio-muted)
+    (sb-alien:signed 32)
+  (ctx sb-sys:system-area-pointer))
+
+(sb-alien:define-alien-routine ("gx_gbc_get_apu_levels" %gx-gbc-get-apu-levels)
+    (sb-alien:signed 32)
+  (ctx sb-sys:system-area-pointer)
+  (out-levels sb-sys:system-area-pointer))
+
+(sb-alien:define-alien-routine ("gx_gbc_battery_size" %gx-gbc-battery-size)
+    (sb-alien:signed 32)
+  (ctx sb-sys:system-area-pointer))
+
+(sb-alien:define-alien-routine ("gx_gbc_load_battery" %gx-gbc-load-battery)
+    (sb-alien:signed 32)
+  (ctx sb-sys:system-area-pointer)
+  (path (sb-alien:c-string :external-format :utf-8)))
+
+(sb-alien:define-alien-routine ("gx_gbc_save_battery" %gx-gbc-save-battery)
+    (sb-alien:signed 32)
+  (ctx sb-sys:system-area-pointer)
+  (path (sb-alien:c-string :external-format :utf-8)))
+
 ;;; ---------------------------------------------------------------------------
 ;;; 2. Lazy Shared-Library Loading
 ;;; ---------------------------------------------------------------------------
@@ -636,6 +692,8 @@
   (let* ((box (%sameboy-handle-box m))
          (h (car box)))
     (when h
+      (ignore-errors (gbc-save-battery m))
+      (ignore-errors (%gx-gbc-audio-stop h))
       (setf (car box) nil
             (%sameboy-fb-sap m) nil
             (gbc-running-p m) nil)
@@ -672,6 +730,7 @@
          (error "ROM file too small (~D bytes) to contain a Game Boy header: ~A" fsize namestr))))
     (unless (%sameboy-boot-rom-path m)
       (%sameboy-auto-load-boot-rom m))
+    (ignore-errors (gbc-save-battery m))
     (let ((rc (%gx-gbc-load-rom h namestr)))
       (when (< rc 0)
         (error "Failed to load ROM ~A (err ~D)" namestr rc)))
@@ -681,6 +740,7 @@
           (gbc-last-stop m) (make-gbc-stop-event :reason :none))
     (%sameboy-refresh-rom-metadata m)
     (%sameboy-auto-load-symbols m namestr)
+    (ignore-errors (gbc-load-battery m))
     m))
 
 (defmethod gbc-load-rom-octets ((m sameboy-machine) octets &key title)
@@ -1091,3 +1151,82 @@
     (when (< n 0)
       (error "gx_gbc_drain_log failed (err ~D)" n))
     (%decode-c-octets buf n)))
+
+;;; ---------------------------------------------------------------------------
+;;; 11. Bulk Bus Read, Live Audio Sink, APU Levels & Battery SRAM (.sav)
+;;; ---------------------------------------------------------------------------
+
+(defmethod gbc-read-bus-slice-into ((m sameboy-machine) start-addr dst-vec count)
+  (declare (type (simple-array (unsigned-byte 8) (*)) dst-vec)
+           (type fixnum start-addr count))
+  (let ((h (%require-sameboy-handle m)))
+    (sb-sys:with-pinned-objects (dst-vec)
+      (%gx-gbc-read-bus-slice h (logand start-addr #xFFFF)
+                              (sb-sys:vector-sap dst-vec) (max 0 count)))))
+
+(defmethod gbc-audio-start ((m sameboy-machine))
+  (let ((h (%require-sameboy-handle m)))
+    (zerop (%gx-gbc-audio-start h))))
+
+(defmethod gbc-audio-stop ((m sameboy-machine))
+  (let ((h (%sameboy-handle m)))
+    (when h (%gx-gbc-audio-stop h)))
+  nil)
+
+(defmethod gbc-audio-running-p ((m sameboy-machine))
+  (let ((h (%sameboy-handle m)))
+    (and h (not (zerop (%gx-gbc-audio-running h))))))
+
+(defmethod gbc-audio-muted-p ((m sameboy-machine))
+  (let ((h (%sameboy-handle m)))
+    (if h
+        (not (zerop (%gx-gbc-get-audio-muted h)))
+        (%machine-audio-muted m))))
+
+(defmethod (setf gbc-audio-muted-p) (muted (m sameboy-machine))
+  (let ((h (%sameboy-handle m))
+        (flag (and muted t)))
+    (setf (%machine-audio-muted m) flag)
+    (when h (%gx-gbc-set-audio-muted h (if flag 1 0)))
+    flag))
+
+(defmethod gbc-audio-available-frames ((m sameboy-machine))
+  (let ((h (%sameboy-handle m)))
+    (if h (%gx-gbc-audio-available-frames h) 0)))
+
+(defmethod gbc-clear-audio ((m sameboy-machine))
+  (let ((h (%sameboy-handle m)))
+    (when h (%gx-gbc-clear-audio h)))
+  (values))
+
+(defmethod gbc-apu-levels-into ((m sameboy-machine) dst4)
+  (declare (type (simple-array (unsigned-byte 8) (*)) dst4))
+  (let ((h (%sameboy-handle m)))
+    (if h
+        (sb-sys:with-pinned-objects (dst4)
+          (%gx-gbc-get-apu-levels h (sb-sys:vector-sap dst4)))
+        (fill dst4 0)))
+  dst4)
+
+(defun %default-battery-path (m)
+  (let ((rp (gbc-rom-path m)))
+    (when rp
+      (sb-ext:native-namestring (make-pathname :type "sav" :defaults (pathname rp))))))
+
+(defmethod gbc-battery-size ((m sameboy-machine))
+  (let ((h (%sameboy-handle m)))
+    (if h (%gx-gbc-battery-size h) 0)))
+
+(defmethod gbc-load-battery ((m sameboy-machine) &optional path)
+  (let* ((h (%sameboy-handle m))
+         (p (or (and path (sb-ext:native-namestring (merge-pathnames (pathname path))))
+                (%default-battery-path m))))
+    (when (and h p (> (%gx-gbc-battery-size h) 0) (probe-file p))
+      (zerop (%gx-gbc-load-battery h p)))))
+
+(defmethod gbc-save-battery ((m sameboy-machine) &optional path)
+  (let* ((h (%sameboy-handle m))
+         (p (or (and path (sb-ext:native-namestring (merge-pathnames (pathname path))))
+                (%default-battery-path m))))
+    (when (and h p (> (%gx-gbc-battery-size h) 0))
+      (zerop (%gx-gbc-save-battery h p)))))

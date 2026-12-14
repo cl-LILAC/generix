@@ -258,7 +258,65 @@
    (last-stop    :initarg :last-stop    :initform (make-gbc-stop-event) :accessor gbc-last-stop)
    (breakpoints  :initform nil          :accessor %machine-breakpoints)
    (watchpoints  :initform nil          :accessor %machine-watchpoints)
+   (audio-muted  :initform nil          :accessor %machine-audio-muted)
    (save-slots   :initform (make-hash-table :test #'equal) :reader %machine-save-slots)))
+
+;;; Default fallback methods for bulk bus slice, audio, APU meters, and battery saves
+(defgeneric gbc-read-bus-slice-into (machine start-addr dst-vec count)
+  (:documentation "Read COUNT bus bytes from START-ADDR into pre-allocated DST-VEC (0 B alloc)."))
+
+(defmethod gbc-read-bus-slice-into ((m gbc-machine) start-addr dst-vec count)
+  (declare (type (simple-array (unsigned-byte 8) (*)) dst-vec)
+           (type fixnum start-addr count))
+  (dotimes (i count count)
+    (setf (aref dst-vec i) (gbc-read-u8 m (logand (+ start-addr i) #xFFFF)))))
+
+(defgeneric gbc-audio-start (machine))
+(defmethod gbc-audio-start ((m gbc-machine)) nil)
+
+(defgeneric gbc-audio-stop (machine))
+(defmethod gbc-audio-stop ((m gbc-machine)) nil)
+
+(defgeneric gbc-audio-running-p (machine))
+(defmethod gbc-audio-running-p ((m gbc-machine)) nil)
+
+(defgeneric gbc-audio-muted-p (machine))
+(defmethod gbc-audio-muted-p ((m gbc-machine)) (%machine-audio-muted m))
+
+(defgeneric (setf gbc-audio-muted-p) (muted machine))
+(defmethod (setf gbc-audio-muted-p) (muted (m gbc-machine))
+  (setf (%machine-audio-muted m) (and muted t)))
+
+(defgeneric gbc-audio-available-frames (machine))
+(defmethod gbc-audio-available-frames ((m gbc-machine)) 0)
+
+(defgeneric gbc-clear-audio (machine))
+(defmethod gbc-clear-audio ((m gbc-machine)) (values))
+
+(defgeneric gbc-apu-levels-into (machine dst4))
+(defmethod gbc-apu-levels-into ((m gbc-machine) dst4)
+  (declare (type (simple-array (unsigned-byte 8) (*)) dst4))
+  ;; Fallback heuristic from NR52/NRx2 IO registers for mock machines
+  (let* ((nr52 (gbc-read-u8 m #xFF26))
+         (on (logbitp 7 nr52)))
+    (setf (aref dst4 0) (if (and on (logbitp 0 nr52)) (* 17 (ash (gbc-read-u8 m #xFF12) -4)) 0)
+          (aref dst4 1) (if (and on (logbitp 1 nr52)) (* 17 (ash (gbc-read-u8 m #xFF17) -4)) 0)
+          (aref dst4 2) (if (and on (logbitp 2 nr52)) (if (plusp (logand (gbc-read-u8 m #xFF1C) #x60)) 180 0) 0)
+          (aref dst4 3) (if (and on (logbitp 3 nr52)) (* 17 (ash (gbc-read-u8 m #xFF21) -4)) 0)))
+  dst4)
+
+(defgeneric gbc-battery-size (machine))
+(defmethod gbc-battery-size ((m gbc-machine)) 0)
+
+(defgeneric gbc-load-battery (machine &optional path))
+(defmethod gbc-load-battery ((m gbc-machine) &optional path)
+  (declare (ignore path))
+  nil)
+
+(defgeneric gbc-save-battery (machine &optional path))
+(defmethod gbc-save-battery ((m gbc-machine) &optional path)
+  (declare (ignore path))
+  nil)
 
 (defmethod gbc-list-breakpoints ((m gbc-machine))
   (copy-list (%machine-breakpoints m)))

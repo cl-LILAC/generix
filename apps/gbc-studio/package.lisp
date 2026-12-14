@@ -74,6 +74,11 @@
    #:gbc-save-state-file #:gbc-load-state-file
 
    #:gbc-exec-debugger-cmd #:gbc-drain-log
+   #:gbc-read-bus-slice-into
+   #:gbc-audio-start #:gbc-audio-stop #:gbc-audio-running-p
+   #:gbc-audio-muted-p #:gbc-audio-available-frames #:gbc-clear-audio
+   #:gbc-apu-levels-into
+   #:gbc-battery-size #:gbc-load-battery #:gbc-save-battery
 
    ;; Symbols & Disassembler (Track 2)
    #:gbc-symbol #:sym-name #:sym-bank #:sym-address #:sym-kind #:sym-source-file #:sym-source-line

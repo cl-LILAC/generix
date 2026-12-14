@@ -6,19 +6,28 @@
  *   gcc -std=c11 -O2 -g -fPIC -Wall -Wextra -Werror -I<SameBoy>/Core -c c/gbc_sameboy_shim.c
  */
 
+#define _POSIX_C_SOURCE 200809L
+
 #include "gbc_sameboy_shim.h"
 
+#include <dlfcn.h>
 #include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "gb.h"
 
-#define GX_GBC_LOG_BUF_SIZE   65536u
-#define GX_GBC_MAX_FRAME_CYC  4000000ull
-#define GX_GBC_MAX_LINE_CYC   280896ull
-#define GX_GBC_DEFAULT_RUN_CYC 1404480ull
+#define GX_GBC_LOG_BUF_SIZE     65536u
+#define GX_GBC_MAX_FRAME_CYC    4000000ull
+#define GX_GBC_MAX_LINE_CYC     280896ull
+#define GX_GBC_DEFAULT_RUN_CYC  1404480ull
+#define GX_GBC_AUDIO_RATE       48000u
+#define GX_GBC_AUDIO_RING_FRAMES 8192u /* power of 2 (~170 ms @ 48 kHz) */
+#define GX_GBC_AUDIO_RING_MASK   (GX_GBC_AUDIO_RING_FRAMES - 1u)
 
 typedef struct {
     int32_t  id;
@@ -69,6 +78,17 @@ struct gx_gbc_instance {
     char  *cmd_capture_buf;
     size_t cmd_capture_cap;
     size_t cmd_capture_len;
+
+    /* Lock-free SPSC 48 kHz stereo PCM audio ring buffer + optional PulseAudio/PipeWire sink */
+    int16_t     audio_ring[GX_GBC_AUDIO_RING_FRAMES * 2u];
+    atomic_uint audio_read_pos;
+    atomic_uint audio_write_pos;
+    atomic_int  audio_muted;
+    atomic_int  audio_running;
+    atomic_int  audio_stop_req;
+    pthread_t   audio_thread;
+    bool        audio_thread_spawned;
+    void       *pa_stream;
 };
 
 /* -------------------------------------------------------------------------
@@ -213,6 +233,29 @@ static void gx_vblank_cb(GB_gameboy_t *gb, GB_vblank_type_t type)
     }
     ctx->vblank_seen = true;
     ctx->frame_count++;
+}
+
+static void gx_sample_cb(GB_gameboy_t *gb, GB_sample_t *sample)
+{
+    gx_gbc_t *ctx = (gx_gbc_t *)GB_get_user_data(gb);
+    if (!ctx || !sample) {
+        return;
+    }
+    unsigned int w = atomic_load_explicit(&ctx->audio_write_pos, memory_order_relaxed);
+    unsigned int r = atomic_load_explicit(&ctx->audio_read_pos, memory_order_acquire);
+    if ((w - r) >= GX_GBC_AUDIO_RING_FRAMES) {
+        /* Drop oldest sample cleanly if consumer is not draining (e.g. headless mode) */
+        atomic_store_explicit(&ctx->audio_read_pos, r + 1u, memory_order_release);
+    }
+    unsigned int slot = (w & GX_GBC_AUDIO_RING_MASK) * 2u;
+    if (atomic_load_explicit(&ctx->audio_muted, memory_order_relaxed)) {
+        ctx->audio_ring[slot]      = 0;
+        ctx->audio_ring[slot + 1u] = 0;
+    } else {
+        ctx->audio_ring[slot]      = sample->left;
+        ctx->audio_ring[slot + 1u] = sample->right;
+    }
+    atomic_store_explicit(&ctx->audio_write_pos, w + 1u, memory_order_release);
 }
 
 static void gx_append_log(char *buf, size_t cap, size_t *len, const char *str)
@@ -418,9 +461,18 @@ gx_gbc_t *gx_gbc_create(int32_t model)
     GB_set_color_correction_mode(ctx->gb, GB_COLOR_CORRECTION_MODERN_BALANCED);
     GB_set_pixels_output(ctx->gb, ctx->framebuffer);
     GB_set_vblank_callback(ctx->gb, gx_vblank_cb);
+    GB_set_sample_rate(ctx->gb, GX_GBC_AUDIO_RATE);
+    GB_set_highpass_filter_mode(ctx->gb, GB_HIGHPASS_ACCURATE);
+    GB_apu_set_sample_callback(ctx->gb, gx_sample_cb);
     GB_set_turbo_mode(ctx->gb, true, true);
     GB_set_turbo_cap(ctx->gb, 0.0);
     GB_set_emulate_joypad_bouncing(ctx->gb, false);
+
+    atomic_init(&ctx->audio_read_pos, 0u);
+    atomic_init(&ctx->audio_write_pos, 0u);
+    atomic_init(&ctx->audio_muted, 0);
+    atomic_init(&ctx->audio_running, 0);
+    atomic_init(&ctx->audio_stop_req, 0);
 
     ctx->next_bp_id = 1;
     ctx->next_wp_id = 1;
@@ -433,6 +485,7 @@ void gx_gbc_destroy(gx_gbc_t *ctx)
     if (!ctx) {
         return;
     }
+    gx_gbc_audio_stop(ctx);
     if (ctx->gb) {
         GB_dealloc(ctx->gb);
         ctx->gb = NULL;
@@ -536,6 +589,10 @@ void gx_gbc_switch_model(gx_gbc_t *ctx, int32_t model)
     GB_set_color_correction_mode(ctx->gb, GB_COLOR_CORRECTION_MODERN_BALANCED);
     GB_set_pixels_output(ctx->gb, ctx->framebuffer);
     GB_set_rgb_encode_callback(ctx->gb, gx_rgb_encode_bgra);
+    GB_set_sample_rate(ctx->gb, GX_GBC_AUDIO_RATE);
+    GB_set_highpass_filter_mode(ctx->gb, GB_HIGHPASS_ACCURATE);
+    GB_apu_set_sample_callback(ctx->gb, gx_sample_cb);
+    gx_gbc_clear_audio(ctx);
     ctx->total_cycles = 0;
     ctx->frame_count = 0;
     ctx->stop_latched = false;
@@ -1436,4 +1493,292 @@ int32_t gx_gbc_drain_log(gx_gbc_t *ctx, char *out_buf, size_t cap)
         ctx->log_buf[0] = '\0';
     }
     return (int32_t)n;
+}
+
+/* -------------------------------------------------------------------------
+ * Bulk Bus Read, Audio Output (dlopen libpulse-simple), APU Levels & Battery
+ * ------------------------------------------------------------------------- */
+
+int32_t gx_gbc_read_bus_slice(gx_gbc_t *ctx, uint16_t start_addr,
+                              uint8_t *out_buf, uint32_t len)
+{
+    if (!ctx || !ctx->gb || (!out_buf && len > 0u)) {
+        return -EINVAL;
+    }
+    for (uint32_t i = 0; i < len; i++) {
+        out_buf[i] = GB_safe_read_memory(ctx->gb, (uint16_t)(start_addr + i));
+    }
+    return (int32_t)len;
+}
+
+typedef struct {
+    int32_t  format;
+    uint32_t rate;
+    uint8_t  channels;
+} gx_pa_sample_spec_t;
+
+typedef struct {
+    uint32_t maxlength;
+    uint32_t tlength;
+    uint32_t prebuf;
+    uint32_t minreq;
+    uint32_t fragsize;
+} gx_pa_buffer_attr_t;
+
+typedef void *(*gx_pa_simple_new_fn)(const char *server, const char *name, int32_t dir,
+                                     const char *dev, const char *stream_name,
+                                     const gx_pa_sample_spec_t *ss, const void *map,
+                                     const gx_pa_buffer_attr_t *attr, int *error);
+typedef int (*gx_pa_simple_write_fn)(void *s, const void *data, size_t bytes, int *error);
+typedef void (*gx_pa_simple_free_fn)(void *s);
+
+static pthread_mutex_t       g_pa_dl_lock = PTHREAD_MUTEX_INITIALIZER;
+static int                   g_pa_dl_state = 0; /* 0=unprobed, 1=ok, -1=unavailable */
+static void                 *g_pa_dl_handle = NULL;
+static gx_pa_simple_new_fn   g_pa_simple_new = NULL;
+static gx_pa_simple_write_fn g_pa_simple_write = NULL;
+static gx_pa_simple_free_fn  g_pa_simple_free = NULL;
+
+static bool gx_load_pulse_simple(void)
+{
+    pthread_mutex_lock(&g_pa_dl_lock);
+    if (g_pa_dl_state == 0) {
+        void *h = dlopen("libpulse-simple.so.0", RTLD_LAZY);
+        if (!h) {
+            h = dlopen("libpulse-simple.so", RTLD_LAZY);
+        }
+        if (h) {
+            void *s_new   = dlsym(h, "pa_simple_new");
+            void *s_write = dlsym(h, "pa_simple_write");
+            void *s_free  = dlsym(h, "pa_simple_free");
+            if (s_new && s_write && s_free) {
+                g_pa_dl_handle    = h;
+                memcpy(&g_pa_simple_new,   &s_new,   sizeof(g_pa_simple_new));
+                memcpy(&g_pa_simple_write, &s_write, sizeof(g_pa_simple_write));
+                memcpy(&g_pa_simple_free,  &s_free,  sizeof(g_pa_simple_free));
+                g_pa_dl_state = 1;
+            } else {
+                dlclose(h);
+                g_pa_dl_state = -1;
+            }
+        } else {
+            g_pa_dl_state = -1;
+        }
+    }
+    bool ok = (g_pa_dl_state == 1);
+    pthread_mutex_unlock(&g_pa_dl_lock);
+    return ok;
+}
+
+uint32_t gx_gbc_audio_sample_rate(gx_gbc_t *ctx)
+{
+    (void)ctx;
+    return GX_GBC_AUDIO_RATE;
+}
+
+uint32_t gx_gbc_audio_available_frames(gx_gbc_t *ctx)
+{
+    if (!ctx) {
+        return 0u;
+    }
+    unsigned int w = atomic_load_explicit(&ctx->audio_write_pos, memory_order_acquire);
+    unsigned int r = atomic_load_explicit(&ctx->audio_read_pos, memory_order_relaxed);
+    unsigned int avail = w - r;
+    return avail > GX_GBC_AUDIO_RING_FRAMES ? GX_GBC_AUDIO_RING_FRAMES : avail;
+}
+
+uint32_t gx_gbc_drain_audio(gx_gbc_t *ctx, int16_t *out_stereo, uint32_t max_frames)
+{
+    if (!ctx || !out_stereo || max_frames == 0u) {
+        return 0u;
+    }
+    unsigned int w = atomic_load_explicit(&ctx->audio_write_pos, memory_order_acquire);
+    unsigned int r = atomic_load_explicit(&ctx->audio_read_pos, memory_order_relaxed);
+    unsigned int avail = w - r;
+    if (avail > GX_GBC_AUDIO_RING_FRAMES) {
+        r = w - GX_GBC_AUDIO_RING_FRAMES;
+        avail = GX_GBC_AUDIO_RING_FRAMES;
+    }
+    uint32_t take = avail < max_frames ? (uint32_t)avail : max_frames;
+    for (uint32_t i = 0; i < take; i++) {
+        unsigned int slot = ((r + i) & GX_GBC_AUDIO_RING_MASK) * 2u;
+        out_stereo[i * 2u]      = ctx->audio_ring[slot];
+        out_stereo[i * 2u + 1u] = ctx->audio_ring[slot + 1u];
+    }
+    atomic_store_explicit(&ctx->audio_read_pos, r + take, memory_order_release);
+    return take;
+}
+
+void gx_gbc_clear_audio(gx_gbc_t *ctx)
+{
+    if (!ctx) {
+        return;
+    }
+    unsigned int w = atomic_load_explicit(&ctx->audio_write_pos, memory_order_acquire);
+    atomic_store_explicit(&ctx->audio_read_pos, w, memory_order_release);
+}
+
+static void *gx_audio_thread_main(void *arg)
+{
+    gx_gbc_t *ctx = (gx_gbc_t *)arg;
+    int16_t chunk[256u * 2u];
+    struct timespec idle_ts = { 0, 2000000L }; /* 2 ms */
+
+    while (!atomic_load_explicit(&ctx->audio_stop_req, memory_order_acquire)) {
+        uint32_t avail = gx_gbc_audio_available_frames(ctx);
+        if (avail == 0u) {
+            nanosleep(&idle_ts, NULL);
+            continue;
+        }
+        /* Keep playback latency tight: if ring exceeds ~100 ms, trim excess */
+        if (avail > 4800u) {
+            unsigned int w = atomic_load_explicit(&ctx->audio_write_pos, memory_order_acquire);
+            atomic_store_explicit(&ctx->audio_read_pos, w - 1600u, memory_order_release);
+        }
+        uint32_t n = gx_gbc_drain_audio(ctx, chunk, 256u);
+        if (n > 0u && ctx->pa_stream) {
+            int pa_err = 0;
+            if (g_pa_simple_write(ctx->pa_stream, chunk, (size_t)n * 4u, &pa_err) < 0) {
+                break;
+            }
+        }
+    }
+    atomic_store_explicit(&ctx->audio_running, 0, memory_order_release);
+    return NULL;
+}
+
+int32_t gx_gbc_audio_start(gx_gbc_t *ctx)
+{
+    if (!ctx || !ctx->gb) {
+        return -EINVAL;
+    }
+    if (ctx->audio_thread_spawned) {
+        return 0;
+    }
+    if (!gx_load_pulse_simple()) {
+        return -ENOENT;
+    }
+    gx_pa_sample_spec_t ss;
+    ss.format   = 3; /* PA_SAMPLE_S16LE */
+    ss.rate     = GX_GBC_AUDIO_RATE;
+    ss.channels = 2u;
+
+    gx_pa_buffer_attr_t attr;
+    attr.maxlength = (uint32_t)-1;
+    attr.tlength   = (GX_GBC_AUDIO_RATE * 4u * 40u) / 1000u; /* ~40 ms target buffer */
+    attr.prebuf    = (uint32_t)-1;
+    attr.minreq    = 256u * 4u;
+    attr.fragsize  = (uint32_t)-1;
+
+    int pa_err = 0;
+    void *stream = g_pa_simple_new(NULL, "Generix GBC Studio", 1 /* PA_STREAM_PLAYBACK */,
+                                   NULL, "GBC Audio", &ss, NULL, &attr, &pa_err);
+    if (!stream) {
+        return -EIO;
+    }
+    gx_gbc_clear_audio(ctx);
+    ctx->pa_stream = stream;
+    atomic_store_explicit(&ctx->audio_stop_req, 0, memory_order_release);
+    atomic_store_explicit(&ctx->audio_running, 1, memory_order_release);
+    if (pthread_create(&ctx->audio_thread, NULL, gx_audio_thread_main, ctx) != 0) {
+        g_pa_simple_free(stream);
+        ctx->pa_stream = NULL;
+        atomic_store_explicit(&ctx->audio_running, 0, memory_order_release);
+        return -EAGAIN;
+    }
+    ctx->audio_thread_spawned = true;
+    return 0;
+}
+
+void gx_gbc_audio_stop(gx_gbc_t *ctx)
+{
+    if (!ctx) {
+        return;
+    }
+    if (ctx->audio_thread_spawned) {
+        atomic_store_explicit(&ctx->audio_stop_req, 1, memory_order_release);
+        pthread_join(ctx->audio_thread, NULL);
+        ctx->audio_thread_spawned = false;
+    }
+    atomic_store_explicit(&ctx->audio_running, 0, memory_order_release);
+    if (ctx->pa_stream && g_pa_simple_free) {
+        g_pa_simple_free(ctx->pa_stream);
+        ctx->pa_stream = NULL;
+    }
+    gx_gbc_clear_audio(ctx);
+}
+
+int32_t gx_gbc_audio_running(gx_gbc_t *ctx)
+{
+    if (!ctx) {
+        return 0;
+    }
+    return atomic_load_explicit(&ctx->audio_running, memory_order_acquire) ? 1 : 0;
+}
+
+void gx_gbc_set_audio_muted(gx_gbc_t *ctx, int32_t muted)
+{
+    if (!ctx) {
+        return;
+    }
+    atomic_store_explicit(&ctx->audio_muted, muted ? 1 : 0, memory_order_release);
+}
+
+int32_t gx_gbc_get_audio_muted(gx_gbc_t *ctx)
+{
+    if (!ctx) {
+        return 0;
+    }
+    return atomic_load_explicit(&ctx->audio_muted, memory_order_acquire) ? 1 : 0;
+}
+
+int32_t gx_gbc_get_apu_levels(gx_gbc_t *ctx, uint8_t out_levels[4])
+{
+    if (!ctx || !ctx->gb || !out_levels) {
+        return -EINVAL;
+    }
+    uint8_t nr52 = GB_safe_read_memory(ctx->gb, 0xFF26u);
+    bool master_on = (nr52 & 0x80u) != 0u;
+    const GB_channel_t chans[4] = { GB_SQUARE_1, GB_SQUARE_2, GB_WAVE, GB_NOISE };
+    for (int i = 0; i < 4; i++) {
+        if (!master_on || (nr52 & (1u << i)) == 0u) {
+            out_levels[i] = 0u;
+        } else {
+            uint8_t vol = GB_get_channel_volume(ctx->gb, chans[i]);
+            uint8_t amp = GB_get_channel_amplitude(ctx->gb, chans[i]);
+            uint8_t lvl = vol > amp ? vol : amp;
+            if (lvl > 15u) {
+                lvl = 15u;
+            }
+            out_levels[i] = (uint8_t)(lvl * 17u);
+        }
+    }
+    return 0;
+}
+
+int32_t gx_gbc_battery_size(gx_gbc_t *ctx)
+{
+    if (!ctx || !ctx->gb) {
+        return 0;
+    }
+    return (int32_t)GB_save_battery_size(ctx->gb);
+}
+
+int32_t gx_gbc_load_battery(gx_gbc_t *ctx, const char *path)
+{
+    if (!ctx || !ctx->gb || !path) {
+        return -EINVAL;
+    }
+    return gx_normalize_err(GB_load_battery(ctx->gb, path));
+}
+
+int32_t gx_gbc_save_battery(gx_gbc_t *ctx, const char *path)
+{
+    if (!ctx || !ctx->gb || !path) {
+        return -EINVAL;
+    }
+    if (GB_save_battery_size(ctx->gb) <= 0) {
+        return 0;
+    }
+    return gx_normalize_err(GB_save_battery(ctx->gb, path));
 }
