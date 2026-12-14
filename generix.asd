@@ -177,7 +177,8 @@
                  (:file "studio-ui")
                  (:file "agentic")
                  (:file "mcp-server")
-                 (:file "cdl-lifter")))))
+                 (:file "cdl-lifter")
+                 (:file "mcp-stdio")))))
 
 (asdf:defsystem "generix/image-studio"
   :description "Native Image Viewer & Pixel Loupe and Compositor Screenshot & Capture Studio"

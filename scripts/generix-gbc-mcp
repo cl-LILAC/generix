@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""Dedicated Dual-Mode Generix GBC Studio + CHROMA MCP Server Launcher.
+
+Modes:
+  --mode auto (default):
+      Attaches to a live Generix GBC Studio Unix socket ($XDG_RUNTIME_DIR/generix/gbc-mcp.sock)
+      when available and no explicit --rom/--backend/--model override is requested.
+      Otherwise seamlessly launches the standalone headless SBCL MCP server over stdio
+      (using build/generix-gbc-mcp.core for fast startup when built, else sbcl --load).
+  --mode attach:
+      Requires a running live Generix GBC Studio MCP Unix socket.
+  --mode headless:
+      Always launches a standalone headless libsameboy + CHROMA MCP server over stdio
+      (zero Wayland/GUI dependencies; ideal for Claude Code, Codex, Antigravity, CI).
+"""
+
+import argparse
+import os
+import signal
+import socket
+import sys
+import threading
+
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def default_socket_path() -> str:
+    env_override = os.environ.get("GENERIX_GBC_MCP_SOCKET", "").strip()
+    if env_override:
+        return env_override
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg:
+        return os.path.join(xdg.rstrip("/"), "generix", "gbc-mcp.sock")
+    return "/tmp/generix-gbc-mcp.sock"
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Generix GBC Studio + CHROMA Dedicated Dual-Mode MCP Server (stdio)."
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("auto", "attach", "headless"),
+        default=os.environ.get("GENERIX_GBC_MCP_MODE", "auto"),
+        help="Transport mode: auto (live-attach or headless fallback), attach, or headless.",
+    )
+    parser.add_argument(
+        "--socket",
+        "-s",
+        default=default_socket_path(),
+        help="Unix domain socket path for live-attach mode.",
+    )
+    parser.add_argument("--rom", "-r", default=None, help="Initial .gb/.gbc ROM path (headless mode).")
+    parser.add_argument("--sym", default=None, help="Initial .sym/.noi/.map symbol file (headless mode).")
+    parser.add_argument(
+        "--model",
+        "-m",
+        default=None,
+        choices=("cgb-e", "cgb-c", "dmg-b", "mgb", "agb-a"),
+        help="Game Boy hardware model (headless mode).",
+    )
+    parser.add_argument(
+        "--backend",
+        "-b",
+        default=None,
+        choices=("auto", "sameboy", "mock"),
+        help="Emulator backend (headless mode).",
+    )
+    parser.add_argument(
+        "--core",
+        default=os.environ.get("GENERIX_GBC_MCP_CORE", os.path.join(REPO_ROOT, "build", "generix-gbc-mcp.core")),
+        help="Optional pre-built SBCL executable core image for fast headless startup.",
+    )
+    parser.add_argument(
+        "--no-chroma",
+        action="store_true",
+        help="Load only generix/gbc-studio without generix/chroma (when running without core).",
+    )
+    return parser.parse_args(argv)
+
+
+def try_connect_unix_socket(path: str) -> socket.socket | None:
+    if not path or not os.path.exists(path):
+        return None
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.connect(path)
+        return sock
+    except OSError:
+        sock.close()
+        return None
+
+
+def bridge_socket_stdio(sock: socket.socket) -> int:
+    done = threading.Event()
+
+    def pump() -> None:
+        stdout = sys.stdout.buffer
+        try:
+            with sock.makefile("rb") as reader:
+                for line in reader:
+                    if not line:
+                        break
+                    stdout.write(line)
+                    stdout.flush()
+        except (BrokenPipeError, OSError):
+            pass
+        finally:
+            done.set()
+
+    reader_thread = threading.Thread(target=pump, name="gbc-mcp-sock-reader", daemon=True)
+    reader_thread.start()
+
+    stdin = sys.stdin.buffer
+    try:
+        for line in stdin:
+            if done.is_set():
+                break
+            if not line.strip():
+                continue
+            if not line.endswith(b"\n"):
+                line += b"\n"
+            sock.sendall(line)
+    except (BrokenPipeError, KeyboardInterrupt, OSError):
+        pass
+    finally:
+        try:
+            sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        reader_thread.join(timeout=2.0)
+        try:
+            sock.close()
+        except OSError:
+            pass
+    return 0
+
+
+def exec_headless(args: argparse.Namespace) -> None:
+    env = os.environ.copy()
+    env.setdefault("GENERIX_ROOT", REPO_ROOT)
+    # Ensure build/libgenerix_gbc.so and bootroms resolve regardless of caller cwd
+    so_path = os.path.join(REPO_ROOT, "build", "libgenerix_gbc.so")
+    if os.path.exists(so_path):
+        env.setdefault("GENERIX_GBC_LIBRARY", so_path)
+    boot_dir = os.path.join(REPO_ROOT, "build", "bootroms")
+    if os.path.isdir(boot_dir):
+        env.setdefault("GENERIX_GBC_BOOT_ROM_DIR", boot_dir)
+    gp_path = os.path.join(REPO_ROOT, "build", "libgenerix_gamepad.so")
+    if os.path.exists(gp_path):
+        env.setdefault("GENERIX_GBC_GAMEPAD_LIBRARY", gp_path)
+
+    cli_tail: list[str] = []
+    if args.rom:
+        cli_tail.extend(["--rom", args.rom])
+    if args.sym:
+        cli_tail.extend(["--sym", args.sym])
+    if args.model:
+        cli_tail.extend(["--model", args.model])
+    if args.backend:
+        cli_tail.extend(["--backend", args.backend])
+    if args.no_chroma:
+        cli_tail.append("--no-chroma")
+
+    os.chdir(REPO_ROOT)
+
+    use_core = (
+        args.core
+        and (not args.no_chroma)
+        and os.path.isfile(args.core)
+        and os.access(args.core, os.X_OK)
+    )
+    if use_core:
+        cmd = [args.core] + cli_tail
+    else:
+        launcher = os.path.join(REPO_ROOT, "scripts", "run-gbc-mcp-stdio.lisp")
+        cmd = [
+            "sbcl",
+            "--noinform",
+            "--disable-debugger",
+            "--non-interactive",
+            "--load",
+            launcher,
+            "--",
+        ] + cli_tail
+
+    os.execvpe(cmd[0], cmd, env)
+
+
+def main(argv: list[str] | None = None) -> int:
+    if hasattr(signal, "SIGPIPE"):
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+
+    if args.mode == "attach":
+        sock = try_connect_unix_socket(args.socket)
+        if sock is None:
+            sys.stderr.write(
+                f"generix-gbc-mcp: cannot connect to live GBC Studio socket at {args.socket!r}.\n"
+                "Click MCP in GBC Studio's toolbar, run (generix.gbc-studio:start-gbc-mcp-server), "
+                "or omit --mode attach to fall back to headless mode.\n"
+            )
+            sys.stderr.flush()
+            return 1
+        return bridge_socket_stdio(sock)
+
+    if args.mode == "auto" and not (args.rom or args.sym or args.model or args.backend):
+        sock = try_connect_unix_socket(args.socket)
+        if sock is not None:
+            return bridge_socket_stdio(sock)
+
+    exec_headless(args)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -157,7 +157,7 @@
                   (= (jget init "id") 1)
                   (string= (jget init "result" "protocolVersion") "2025-06-18")
                   (string= (jget init "result" "serverInfo" "name") "generix-gbc-studio")
-                  (string= (jget init "result" "serverInfo" "version") "0.1.0")
+                  (plusp (length (or (jget init "result" "serverInfo" "version") "")))
                   (hash-table-p (jget init "result" "capabilities" "tools"))
                   (hash-table-p (jget init "result" "capabilities" "resources")))))
 
@@ -194,8 +194,8 @@
            (resources (jget res-list "result" "resources"))
            (uris (when (vectorp resources)
                    (loop for r across resources collect (jget r "uri")))))
-      (check "MCP resources/list exposes all 4 gbc://state/* resources"
-             (and (= (length uris) 4)
+      (check "MCP resources/list exposes all 4 core gbc://state/* resources (+ APU/tilemap)"
+             (and (>= (length uris) 4)
                   (every (lambda (u) (member u uris :test #'string=))
                          '("gbc://state/summary" "gbc://state/cpu"
                            "gbc://state/oam" "gbc://state/palettes")))))

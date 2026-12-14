@@ -297,6 +297,14 @@
 (defgeneric gbc-audio-available-frames (machine))
 (defmethod gbc-audio-available-frames ((m gbc-machine)) 0)
 
+(defgeneric gbc-audio-sample-rate (machine))
+(defmethod gbc-audio-sample-rate ((m gbc-machine)) 48000)
+
+(defgeneric gbc-drain-audio-into (machine dst-s16 &optional max-frames))
+(defmethod gbc-drain-audio-into ((m gbc-machine) dst-s16 &optional max-frames)
+  (declare (ignore dst-s16 max-frames))
+  0)
+
 (defgeneric gbc-clear-audio (machine))
 (defmethod gbc-clear-audio ((m gbc-machine)) (values))
 

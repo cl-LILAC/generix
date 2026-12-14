@@ -50,7 +50,7 @@ TS_CFLAGS    := $(shell pkg-config --cflags tree-sitter 2>/dev/null)
 TS_LIBS      := $(shell pkg-config --libs tree-sitter 2>/dev/null)
 TS_AVAILABLE := $(shell pkg-config --exists tree-sitter 2>/dev/null && echo yes)
 
-.PHONY: all mock wlroots font install-fonts pty term side2 side2-mock gbc gamepad gbc-test-rom ts test-ide test-side2 test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-gamepad-rewind test-gbc-cdl test-gbc-studio test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-audio test-chroma-studio test-chroma-exprs test-chroma-entities test-chroma-game test-chroma-semantic test-chroma-layer3 test-chroma check-wlroots-deps check-font-deps build-container bazzite-build bazzite-rebuild-image bazzite-run-nested bazzite-run-standalone lem-container lem-rebuild-image lem-install test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
+.PHONY: all mock wlroots font install-fonts pty term side2 side2-mock gbc gamepad gbc-mcp-core gbc-test-rom ts test-ide test-side2 test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-gamepad-rewind test-gbc-cdl test-gbc-mcp-stdio test-gbc-studio test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-audio test-chroma-studio test-chroma-exprs test-chroma-entities test-chroma-game test-chroma-semantic test-chroma-layer3 test-chroma check-wlroots-deps check-font-deps build-container bazzite-build bazzite-rebuild-image bazzite-run-nested bazzite-run-standalone lem-container lem-rebuild-image lem-install test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
 
 all: mock wlroots font pty term side2 gbc gamepad ts
 
@@ -183,6 +183,15 @@ gamepad: $(GAMEPAD_SO)
 
 $(GAMEPAD_SO): c/gbc_gamepad.h c/gbc_gamepad.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@.tmp c/gbc_gamepad.c && mv -f $@.tmp $@
+
+GBC_MCP_CORE := $(BUILD_DIR)/generix-gbc-mcp.core
+
+gbc-mcp-core: gbc gamepad | $(BUILD_DIR)
+	sbcl --noinform --disable-debugger --non-interactive \
+		--eval '(require :asdf)' \
+		--eval '(asdf:load-asd "$(CURDIR)/generix.asd")' \
+		--eval '(asdf:load-system "generix/chroma")' \
+		--eval '(generix.gbc-studio:build-gbc-mcp-core "$(CURDIR)/$(GBC_MCP_CORE)")'
 
 gbc-test-rom: $(GBC_TEST_ROM)
 
@@ -430,7 +439,10 @@ test-gbc-gamepad-rewind: gamepad gbc
 test-gbc-cdl: gbc
 	$(TEST_SBCL) --load tests/test-gbc-cdl.lisp
 
-test-gbc-studio: test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-gamepad-rewind test-gbc-cdl
+test-gbc-mcp-stdio: gbc gamepad
+	$(TEST_SBCL) --load tests/test-gbc-mcp-stdio.lisp
+
+test-gbc-studio: test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-gamepad-rewind test-gbc-cdl test-gbc-mcp-stdio
 
 test-chroma-asm:
 	$(TEST_SBCL) --load tests/test-chroma-asm.lisp

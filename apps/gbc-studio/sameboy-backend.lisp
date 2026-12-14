@@ -381,9 +381,19 @@
   (out-buf sb-sys:system-area-pointer)
   (len (sb-alien:unsigned 32)))
 
+(sb-alien:define-alien-routine ("gx_gbc_audio_sample_rate" %gx-gbc-audio-sample-rate)
+    (sb-alien:unsigned 32)
+  (ctx sb-sys:system-area-pointer))
+
 (sb-alien:define-alien-routine ("gx_gbc_audio_available_frames" %gx-gbc-audio-available-frames)
     (sb-alien:unsigned 32)
   (ctx sb-sys:system-area-pointer))
+
+(sb-alien:define-alien-routine ("gx_gbc_drain_audio" %gx-gbc-drain-audio)
+    (sb-alien:unsigned 32)
+  (ctx sb-sys:system-area-pointer)
+  (out-stereo sb-sys:system-area-pointer)
+  (max-frames (sb-alien:unsigned 32)))
 
 (sb-alien:define-alien-routine ("gx_gbc_clear_audio" %gx-gbc-clear-audio)
     sb-alien:void
@@ -1193,6 +1203,22 @@
 (defmethod gbc-audio-available-frames ((m sameboy-machine))
   (let ((h (%sameboy-handle m)))
     (if h (%gx-gbc-audio-available-frames h) 0)))
+
+(defmethod gbc-audio-sample-rate ((m sameboy-machine))
+  (let ((h (%sameboy-handle m)))
+    (if h (max 1 (%gx-gbc-audio-sample-rate h)) 48000)))
+
+(defmethod gbc-drain-audio-into ((m sameboy-machine) dst-s16 &optional max-frames)
+  (declare (type (simple-array (signed-byte 16) (*)) dst-s16))
+  (let ((h (%sameboy-handle m))
+        (cap (floor (length dst-s16) 2)))
+    (if (and h (plusp cap))
+        (let ((limit (if max-frames (max 0 (min cap max-frames)) cap)))
+          (if (plusp limit)
+              (sb-sys:with-pinned-objects (dst-s16)
+                (%gx-gbc-drain-audio h (sb-sys:vector-sap dst-s16) limit))
+              0))
+        0)))
 
 (defmethod gbc-clear-audio ((m sameboy-machine))
   (let ((h (%sameboy-handle m)))

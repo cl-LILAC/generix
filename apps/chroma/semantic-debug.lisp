@@ -679,3 +679,174 @@ with hotspots sorted descending by :CYCLES."
 
 ;; Automatically register Phase 2B MCP tools when semantic-debug.lisp loads.
 (register-chroma-2b-mcp-tools)
+
+;;; ---------------------------------------------------------------------------
+;;; 6. Wave 3 CHROMA MCP Tools & Program Summary Resource
+;;; ---------------------------------------------------------------------------
+
+(defparameter *%chroma-wave3-mcp-tool-names*
+  '("chroma_hot_patch" "chroma_inspect_scene" "chroma_import_uge"))
+
+(defun %mcp-chroma-hot-patch (machine args)
+  (let* ((kind-raw (or (%arg args "kind") "bg"))
+         (index (%arg args "index"))
+         (colors (%arg args "colors")))
+    (unless (stringp kind-raw)
+      (%signal-invalid-params "kind must be 'bg' or 'obj'"))
+    (unless (and (integerp index) (<= 0 index 7))
+      (%signal-invalid-params "index must be an integer in 0..7"))
+    (unless (and (or (vectorp colors) (listp colors))
+                 (= (length colors) 4))
+      (%signal-invalid-params "colors must be a 4-element array of RGB555 integers or '#RRGGBB' strings"))
+    (let* ((kind-kw (cond
+                      ((string-equal kind-raw "bg") :bg)
+                      ((string-equal kind-raw "obj") :obj)
+                      (t (%signal-invalid-params "Unknown palette kind: ~S (expected 'bg' or 'obj')" kind-raw))))
+           (bytes (chroma-hot-patch-palette machine kind-kw index colors)))
+      (%jobj "patched" t
+             "kind" (string-downcase (symbol-name kind-kw))
+             "index" index
+             "bytes" (coerce bytes 'vector)))))
+
+(defun %scene-asset->json (sc)
+  (%jobj "name" (scene-name sc)
+         "width" (scene-width sc)
+         "height" (scene-height sc)
+         "label" (or (scene-label sc) "")
+         "collision_label" (or (scene-collision-label sc) "")
+         "actor_count" (length (scene-actors sc))
+         "trigger_count" (length (scene-triggers sc))
+         "exit_count" (length (scene-exits sc))
+         "dialog_count" (length (scene-dialogs sc))
+         "actors" (coerce (mapcar (lambda (a) (%semantic-value->json a nil))
+                                  (scene-actors sc))
+                          'vector)
+         "exits" (coerce (mapcar (lambda (e) (%semantic-value->json e nil))
+                                 (scene-exits sc))
+                         'vector)
+         "triggers" (coerce (mapcar (lambda (tr) (%semantic-value->json tr nil))
+                                    (scene-triggers sc))
+                            'vector)))
+
+(defun %mcp-chroma-inspect-scene (machine args)
+  (declare (ignore machine))
+  (let* ((prog-name (%arg args "program"))
+         (scene-name (%arg args "scene"))
+         (prog (%resolve-chroma-program (or prog-name *active-chroma-program*)
+                                        :rebuild-if-builder t)))
+    (when (and scene-name (not (stringp scene-name)))
+      (%signal-invalid-params "scene must be a string"))
+    (if scene-name
+        (let ((sc (find-scene-asset scene-name prog)))
+          (unless sc
+            (%signal-invalid-params "Unknown scene ~S in program ~A" scene-name (program-name prog)))
+          (%scene-asset->json sc))
+        (let ((all (mapcar #'%scene-asset->json (program-scenes prog))))
+          (%jobj "program" (program-name prog)
+                 "count" (length all)
+                 "scenes" (coerce all 'vector))))))
+
+(defun %mcp-chroma-import-uge (machine args)
+  (declare (ignore machine))
+  (let ((path (%arg args "path"))
+        (song-name (or (%arg args "name") "UGE_SONG")))
+    (unless (and (stringp path) (plusp (length path)))
+      (%signal-invalid-params "chroma_import_uge requires a non-empty string 'path'"))
+    (unless (probe-file path)
+      (%signal-invalid-params "UGE file not found: ~A" path))
+    (let* ((octets (with-open-file (in path :direction :input :element-type '(unsigned-byte 8))
+                     (let* ((len (file-length in))
+                            (buf (make-array len :element-type '(unsigned-byte 8))))
+                       (read-sequence buf in)
+                       buf)))
+           (song (parse-uge-octets octets :name song-name))
+           (orders (song-asset-orders song))
+           (order-lens (if (or (listp orders) (vectorp orders))
+                           (coerce (map 'list #'length orders) 'vector)
+                           (%jarr))))
+      (%jobj "path" (namestring (truename path))
+             "file_bytes" (length octets)
+             "name" (song-asset-name song)
+             "title" (or (song-asset-title song) "")
+             "artist" (or (song-asset-artist song) "")
+             "ticks_per_row" (song-asset-ticks-per-row song)
+             "pattern_count" (length (song-asset-patterns song))
+             "instrument_count" (length (song-asset-instruments song))
+             "wave_count" (length (song-asset-waves song))
+             "order_lengths" order-lens))))
+
+(defun %chroma-program-summary-resource (machine)
+  (declare (ignore machine))
+  (let ((prog *active-chroma-program*))
+    (if prog
+        (%jobj "active" t
+               "name" (program-name prog)
+               "title" (program-title prog)
+               "section_count" (length (program-sections prog))
+               "struct_count" (length (program-structs prog))
+               "entity_count" (length (program-entities prog))
+               "scene_count" (length (program-scenes prog))
+               "song_count" (length (program-songs prog))
+               "sfx_count" (length (program-sfx prog))
+               "structs" (coerce (mapcar #'struct-name (program-structs prog)) 'vector)
+               "entities" (coerce (mapcar #'entity-name (program-entities prog)) 'vector)
+               "scenes" (coerce (mapcar #'scene-name (program-scenes prog)) 'vector)
+               "songs" (coerce (mapcar #'song-asset-name (program-songs prog)) 'vector)
+               "sfx" (coerce (mapcar #'sfx-asset-name (program-sfx prog)) 'vector))
+        (%jobj "active" :false
+               "message" "No active CHROMA program compiled yet. Call chroma_compile first."))))
+
+(defun register-chroma-wave3-mcp-tools ()
+  "Register Wave 3 CHROMA MCP tools (chroma_hot_patch, chroma_inspect_scene, chroma_import_uge)
+and the chroma://program/summary MCP resource."
+  (gbc:register-gbc-mcp-tool
+   "chroma_hot_patch"
+   "Live zero-reset hot-patch of a CGB BG or OBJ 4-color palette directly into the running emulator's palette RAM."
+   (%schema-obj
+    (%jobj "kind" (%jobj "type" "string" "enum" (%jarr "bg" "obj") "default" "bg"
+                         "description" "Palette kind: 'bg' or 'obj'.")
+           "index" (%jobj "type" "integer" "minimum" 0 "maximum" 7
+                          "description" "Palette slot index (0..7).")
+           "colors" (%jobj "type" "array" "minItems" 4 "maxItems" 4
+                           "description" "4 color entries as RGB555 integers (0..32767) or '#RRGGBB' hex strings."))
+    :required '("index" "colors"))
+   #'%mcp-chroma-hot-patch)
+
+  (gbc:register-gbc-mcp-tool
+   "chroma_inspect_scene"
+   "Inspect registered CHROMA Layer 3 defscene rooms (dimensions, actors, exits, triggers, dialogs) in the active or named CHROMA program."
+   (%schema-obj
+    (%jobj "scene" (%jobj "type" "string"
+                          "description" "Optional scene name; omit to list all scenes in the program.")
+           "program" (%jobj "type" "string"
+                            "description" "Optional CHROMA program name (e.g. 'chroma-quest'); defaults to *ACTIVE-CHROMA-PROGRAM*.")))
+   #'%mcp-chroma-inspect-scene)
+
+  (gbc:register-gbc-mcp-tool
+   "chroma_import_uge"
+   "Parse a Thor Tracker / hUGETracker .uge v5 or v6 song file and return its title, artist, tempo, pattern/instrument/wave counts, and order lengths."
+   (%schema-obj
+    (%jobj "path" (%jobj "type" "string" "description" "Filesystem path to the .uge song file.")
+           "name" (%jobj "type" "string" "default" "UGE_SONG" "description" "Optional CHROMA song symbol name."))
+    :required '("path"))
+   #'%mcp-chroma-import-uge)
+
+  (when (fboundp 'gbc:register-gbc-mcp-resource)
+    (gbc:register-gbc-mcp-resource
+     "chroma://program/summary"
+     "CHROMA Active Program Summary"
+     "JSON summary of the active CHROMA program's sections, WRAM structs, SoA entity pools, Layer 3 scenes, songs, and SFX."
+     "application/json"
+     #'%chroma-program-summary-resource))
+
+  *%chroma-wave3-mcp-tool-names*)
+
+(defun unregister-chroma-wave3-mcp-tools ()
+  "Unregister Wave 3 CHROMA MCP tools and resource."
+  (dolist (name *%chroma-wave3-mcp-tool-names*)
+    (gbc:unregister-gbc-mcp-tool name))
+  (when (fboundp 'gbc:unregister-gbc-mcp-resource)
+    (gbc:unregister-gbc-mcp-resource "chroma://program/summary"))
+  t)
+
+(register-chroma-wave3-mcp-tools)

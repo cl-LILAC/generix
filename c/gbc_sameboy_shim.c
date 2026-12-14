@@ -348,12 +348,9 @@ static const uint8_t k_gx_sm83_insn_len[256] = {
 
 static bool gx_boot_rom_mapped(GB_gameboy_t *gb)
 {
-    size_t io_sz = 0;
-    const uint8_t *io = (const uint8_t *)GB_get_direct_access(gb, GB_DIRECT_ACCESS_IO, &io_sz, NULL);
-    if (io && io_sz > 0x50u) {
-        return io[0x50] == 0u;
-    }
-    return false;
+    /* SameBoy tracks boot_rom_finished internally (never writing io_registers[0x50]);
+     * GB_safe_read_memory(gb, 0xFF50) returns (0xFE | gb->boot_rom_finished). */
+    return (GB_safe_read_memory(gb, 0xFF50u) & 1u) == 0u;
 }
 
 static void gx_cdl_free(gx_gbc_t *ctx)

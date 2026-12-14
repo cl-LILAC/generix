@@ -153,7 +153,9 @@
 
 (defparameter *%mcp-protocol-version* "2025-06-18")
 (defparameter *%mcp-server-name* "generix-gbc-studio")
-(defparameter *%mcp-server-version* "0.1.0")
+(defparameter *%mcp-server-version* "0.2.0")
+(defvar *current-mcp-server* nil
+  "Dynamically bound to the active GBC-MCP-SERVER while dispatching a tool call.")
 (defparameter *gbc-mcp-max-line-bytes* (* 2 1024 1024)
   "Maximum allowed UTF-8 byte length of a single JSON-RPC request line on the MCP socket.")
 (defparameter *gbc-mcp-line-timeout* 5.0d0
@@ -196,7 +198,30 @@
    (thread         :initform nil         :accessor %mcp-server-thread)
    (lock           :initform (sb-thread:make-mutex :name "generix-gbc-mcp") :reader %mcp-server-lock)
    (client-threads :initform nil         :accessor %mcp-server-client-threads)
+   (rewind-buffer  :initarg :rewind-buffer :initform nil :accessor mcp-server-rewind-buffer)
    (initialized-p  :initform nil         :accessor %mcp-server-initialized-p)))
+
+(defun mcp-server-client-count (server)
+  "Return the number of currently connected Unix-socket MCP clients."
+  (if server
+      (sb-thread:with-recursive-lock ((%mcp-server-lock server))
+        (length (%mcp-server-client-threads server)))
+      0))
+
+(defun %resolve-server-rewind-buffer (&optional (server *current-mcp-server*))
+  "Return an attached studio's rewind buffer or SERVER's own rewind buffer (lazily created)."
+  (or (and (boundp '*active-gbc-studio*)
+           *active-gbc-studio*
+           (fboundp 'studio-rewind-buffer)
+           (or (null server)
+               (null (mcp-server-machine server))
+               (eq (mcp-server-machine server) (studio-machine *active-gbc-studio*)))
+           (studio-rewind-buffer *active-gbc-studio*))
+      (when server
+        (or (mcp-server-rewind-buffer server)
+            (when (fboundp 'make-gbc-rewind-buffer)
+              (setf (mcp-server-rewind-buffer server)
+                    (funcall 'make-gbc-rewind-buffer :capacity 180 :interval-frames 4)))))))
 
 (define-condition %mcp-invalid-params (error)
   ((message :initarg :message :reader %mcp-error-message))
@@ -632,7 +657,7 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
                          (%jobj "slot" (%jobj "type" "string" "description" "Save slot name to restore.")
                                 "file_path" (%jobj "type" "string" "description" "Optional file path to restore state from."))))
    (%jobj "name" "gbc_screenshot"
-          "description" "Capture the GBC screen (160x144), tileset (256x192), or tilemap (256x256) as a PNG and return its path, dimensions, and FNV-1a pixel hash."
+          "description" "Capture the GBC screen (160x144), tileset (256x192), or tilemap (256x256) as a PNG, returning metadata plus an inline MCP image/png content block by default."
           "inputSchema" (%schema-obj
                          (%jobj "surface" (%jobj "type" "string"
                                                  "enum" (%jarr "screen" "tileset" "tilemap")
@@ -640,12 +665,65 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
                                                  "description" "Surface to capture.")
                                 "scale" (%jobj "type" "integer" "minimum" 1 "maximum" 4 "default" 1
                                                "description" "Integer nearest-neighbor scale factor (1..4).")
-                                "path" (%jobj "type" "string" "description" "Optional output PNG path (defaults to a temporary file)."))))
+                                "path" (%jobj "type" "string" "description" "Optional output PNG path (defaults to a temporary file).")
+                                "include_image" (%jobj "type" "boolean" "default" t
+                                                       "description" "When true (default), include an inline base64 image/png MCP content block alongside the JSON metadata."))))
    (%jobj "name" "gbc_eval_debugger"
           "description" "Run a backend debugger command string and return its captured output."
           "inputSchema" (%schema-obj
                          (%jobj "command" (%jobj "type" "string" "description" "Debugger command to execute."))
-                         :required '("command"))))))
+                         :required '("command")))
+   (%jobj "name" "gbc_run_until"
+          "description" "Run emulation until a target condition is met (PC/symbol hit, VBlank, LY scanline, WRAM byte equality, or breakpoint) up to max_frames."
+          "inputSchema" (%schema-obj
+                         (%jobj "until" (%jobj "type" "string"
+                                               "enum" (%jarr "pc" "vblank" "wram_eq" "ly" "break")
+                                               "description" "Stop condition kind.")
+                                "pc" (%jobj "description" "Target PC address (integer/hex string) or symbol name (for until='pc').")
+                                "address" (%jobj "description" "Target bus address or symbol name (for until='wram_eq').")
+                                "value" (%jobj "type" "integer" "minimum" 0 "maximum" 255 "description" "Expected masked byte value (for until='wram_eq').")
+                                "mask" (%jobj "type" "integer" "minimum" 0 "maximum" 255 "default" 255 "description" "Bitmask applied before comparing value (for until='wram_eq').")
+                                "ly" (%jobj "type" "integer" "minimum" 0 "maximum" 153 "default" 144 "description" "Target LY scanline (for until='ly').")
+                                "max_frames" (%jobj "type" "integer" "minimum" 1 "maximum" 3600 "default" 300 "description" "Maximum frames to run before timing out.")
+                                "buttons" (%jobj "description" "Optional button names array or 0..255 mask held while running."))
+                         :required '("until")))
+   (%jobj "name" "gbc_rewind"
+          "description" "Control the in-memory GBC rewind ring buffer: inspect status, push a snapshot, step back N snapshots, or clear."
+          "inputSchema" (%schema-obj
+                         (%jobj "action" (%jobj "type" "string"
+                                                "enum" (%jarr "status" "push" "step_back" "clear")
+                                                "description" "Rewind buffer action.")
+                                "steps" (%jobj "type" "integer" "minimum" 1 "maximum" 180 "default" 1 "description" "Number of snapshots to step back (for step_back).")
+                                "force" (%jobj "type" "boolean" "default" t "description" "Force immediate push regardless of interval (for push)."))
+                         :required '("action")))
+   (%jobj "name" "gbc_apu_status"
+          "description" "Inspect live GBC APU state: NR52/NR51/NR50 master control, CH1-CH4 live amplitude levels, NR10-NR44 registers, sample rate, and queued stereo audio frames."
+          "inputSchema" (%schema-obj (%jobj)))
+   (%jobj "name" "gbc_capture_audio"
+          "description" "Clear audio queue, step N frames while capturing 48 kHz stereo SameBoy PCM, return per-channel RMS/peak amplitude stats, and optionally write a 16-bit stereo WAV file."
+          "inputSchema" (%schema-obj
+                         (%jobj "frames" (%jobj "type" "integer" "minimum" 1 "maximum" 300 "default" 30
+                                                "description" "Number of GBC frames to capture (~60 fps).")
+                                "wav_path" (%jobj "type" "string" "description" "Optional output .wav file path.")
+                                "buttons" (%jobj "description" "Optional buttons held during audio capture."))))
+   (%jobj "name" "gbc_cdl_control"
+          "description" "Control the Code/Data Logger (CDL) on the active GBC machine: start, stop, reset, or inspect coverage statistics."
+          "inputSchema" (%schema-obj
+                         (%jobj "action" (%jobj "type" "string"
+                                                "enum" (%jarr "start" "stop" "reset" "stats")
+                                                "description" "CDL lifecycle action."))
+                         :required '("action")))
+   (%jobj "name" "gbc_tilemap"
+          "description" "Decode the active BG or Window 32x32 tilemap (tile indices and CGB bank/palette/flip/priority attributes) plus LCDC/scroll registers."
+          "inputSchema" (%schema-obj
+                         (%jobj "map" (%jobj "type" "string"
+                                             "enum" (%jarr "bg" "window" "9800" "9c00")
+                                             "default" "bg"
+                                             "description" "Which tilemap to read.")
+                                "x" (%jobj "type" "integer" "minimum" 0 "maximum" 31 "default" 0 "description" "Start tile column.")
+                                "y" (%jobj "type" "integer" "minimum" 0 "maximum" 31 "default" 0 "description" "Start tile row.")
+                                "w" (%jobj "type" "integer" "minimum" 1 "maximum" 32 "default" 20 "description" "Width in tiles.")
+                                "h" (%jobj "type" "integer" "minimum" 1 "maximum" 32 "default" 18 "description" "Height in tiles.")))))))
     (coerce (append base (mapcar #'cadr *%extra-mcp-tools*)) 'vector)))
 
 (defun %tool-gbc-status (m args)
@@ -1052,10 +1130,87 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
              "pc_hex" (format nil "$~4,'0X" (cpu-pc cpu))
              "loaded" t))))
 
+(defparameter *%base64-alphabet*
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+
+(defun %base64-encode-octets (octets)
+  "Encode an octet vector to standard RFC 4648 base64 string."
+  (declare (type (simple-array (unsigned-byte 8) (*)) octets))
+  (let* ((len (length octets))
+         (out-len (* 4 (ceiling len 3)))
+         (out (make-string out-len))
+         (alpha *%base64-alphabet*)
+         (i 0)
+         (j 0))
+    (loop while (< i len) do
+      (let* ((b0 (aref octets i))
+             (has1 (< (1+ i) len))
+             (has2 (< (+ i 2) len))
+             (b1 (if has1 (aref octets (1+ i)) 0))
+             (b2 (if has2 (aref octets (+ i 2)) 0))
+             (triple (logior (ash b0 16) (ash b1 8) b2)))
+        (setf (char out (+ j 0)) (char alpha (ldb (byte 6 18) triple))
+              (char out (+ j 1)) (char alpha (ldb (byte 6 12) triple))
+              (char out (+ j 2)) (if has1 (char alpha (ldb (byte 6 6) triple)) #\=)
+              (char out (+ j 3)) (if has2 (char alpha (ldb (byte 6 0) triple)) #\=))
+        (incf i 3)
+        (incf j 4)))
+    out))
+
+(defun %read-file-octets-simple (path)
+  (with-open-file (in path :direction :input :element-type '(unsigned-byte 8))
+    (let* ((len (file-length in))
+           (buf (make-array len :element-type '(unsigned-byte 8))))
+      (read-sequence buf in)
+      buf)))
+
+(defun gbc-write-wav-file (path pcm-s16 frame-count &key (sample-rate 48000))
+  "Write FRAME-COUNT interleaved 16-bit signed stereo PCM frames to a RIFF/WAVE file at PATH."
+  (declare (type (simple-array (signed-byte 16) (*)) pcm-s16))
+  (let* ((nframes (max 0 (min frame-count (floor (length pcm-s16) 2))))
+         (data-bytes (* nframes 4))
+         (riff-size (+ 36 data-bytes))
+         (rate (max 1 sample-rate))
+         (byte-rate (* rate 4))
+         (p (pathname path)))
+    (ensure-directories-exist p)
+    (with-open-file (out p :direction :output :if-exists :supersede
+                           :element-type '(unsigned-byte 8))
+      (flet ((w-str (s) (loop for ch across s do (write-byte (char-code ch) out)))
+             (w-u16 (v)
+               (write-byte (ldb (byte 8 0) v) out)
+               (write-byte (ldb (byte 8 8) v) out))
+             (w-u32 (v)
+               (write-byte (ldb (byte 8 0) v) out)
+               (write-byte (ldb (byte 8 8) v) out)
+               (write-byte (ldb (byte 8 16) v) out)
+               (write-byte (ldb (byte 8 24) v) out)))
+        (w-str "RIFF")
+        (w-u32 riff-size)
+        (w-str "WAVE")
+        (w-str "fmt ")
+        (w-u32 16)          ; PCM fmt chunk size
+        (w-u16 1)           ; AudioFormat = PCM
+        (w-u16 2)           ; NumChannels = Stereo
+        (w-u32 rate)        ; SampleRate
+        (w-u32 byte-rate)   ; ByteRate = SampleRate * 2 * 2
+        (w-u16 4)           ; BlockAlign = 4
+        (w-u16 16)          ; BitsPerSample = 16
+        (w-str "data")
+        (w-u32 data-bytes)
+        (dotimes (i (* nframes 2))
+          (let ((s (logand (aref pcm-s16 i) #xFFFF)))
+            (write-byte (ldb (byte 8 0) s) out)
+            (write-byte (ldb (byte 8 8) s) out)))))
+    (values (namestring p) nframes data-bytes)))
+
 (defun %tool-gbc-screenshot (m args)
   (let* ((surf-raw (or (%arg args "surface") "screen"))
          (scale (or (%arg args "scale") 1))
-         (path (%arg args "path")))
+         (path (%arg args "path"))
+         (include-image (if (%arg-present-p args "include_image")
+                            (%json-truthy-p (gethash "include_image" args))
+                            t)))
     (unless (stringp surf-raw)
       (%invalid-params "surface must be a string (screen|tileset|tilemap)"))
     (unless (and (integerp scale) (<= 1 scale 4))
@@ -1077,13 +1232,22 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
                            (uiop:temporary-directory))))))
       (multiple-value-bind (written-path w h hash-u32)
           (gbc-capture-screen-png m out-path :surface surf-kw :scale scale)
-        (%jobj "path" (if (pathnamep written-path) (namestring written-path) written-path)
-               "surface" surf-lc
-               "scale" scale
-               "width" w
-               "height" h
-               "pixel_hash" (format nil "~8,'0x" hash-u32)
-               "pixel_hash_u32" hash-u32)))))
+        (let* ((path-str (if (pathnamep written-path) (namestring written-path) written-path))
+               (payload (%jobj "path" path-str
+                               "surface" surf-lc
+                               "scale" scale
+                               "width" w
+                               "height" h
+                               "pixel_hash" (format nil "~8,'0x" hash-u32)
+                               "pixel_hash_u32" hash-u32
+                               "image_included" (%jbool include-image))))
+          (when include-image
+            (let ((b64 (%base64-encode-octets (%read-file-octets-simple path-str))))
+              (setf (gethash "_mcp_extra_content" payload)
+                    (list (%jobj "type" "image"
+                                 "data" b64
+                                 "mimeType" "image/png")))))
+          payload)))))
 
 (defun %tool-gbc-eval-debugger (m args)
   (let ((cmd (%arg args "command")))
@@ -1092,6 +1256,326 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
     (let ((output (gbc-exec-debugger-cmd m cmd)))
       (%jobj "command" cmd
              "output" (or output "")))))
+
+(defun %tool-gbc-run-until (m args)
+  (let* ((until-raw (%arg args "until"))
+         (max-frames (or (%arg args "max_frames") 300))
+         (has-buttons (and (%arg-present-p args "buttons")
+                           (not (null (gethash "buttons" args)))))
+         (btn-mask (when has-buttons (%parse-gbc-buttons (gethash "buttons" args)))))
+    (unless (stringp until-raw)
+      (%invalid-params "gbc_run_until requires string 'until' (pc|vblank|wram_eq|ly|break)"))
+    (unless (and (integerp max-frames) (<= 1 max-frames 3600))
+      (%invalid-params "max_frames must be an integer in 1..3600"))
+    (let* ((kind (string-downcase until-raw))
+           (prev-mask (gbc-key-mask m))
+           (matched nil)
+           (frames-run 0)
+           (last-ev nil))
+      (unwind-protect
+           (progn
+             (when has-buttons (setf (gbc-key-mask m) btn-mask))
+             (cond
+               ((string= kind "pc")
+                (let* ((pc-arg (%arg args "pc"))
+                       (target (and pc-arg (%parse-gbc-address m pc-arg)))
+                       (tmp-bp nil))
+                  (unless target
+                    (%invalid-params "until='pc' requires 'pc' address or symbol"))
+                  (unwind-protect
+                       (progn
+                         (setf tmp-bp (gbc-add-breakpoint m target))
+                         (loop repeat max-frames do
+                           (setf last-ev (gbc-step-frame m))
+                           (incf frames-run)
+                           (when (and (eq (stop-reason last-ev) :breakpoint)
+                                      (= (stop-pc last-ev) target))
+                             (setf matched t)
+                             (return))
+                           (when (member (stop-reason last-ev) '(:breakpoint :watchpoint-read :watchpoint-write :error))
+                             (return))))
+                    (when tmp-bp
+                      (ignore-errors (gbc-remove-breakpoint m (bp-id tmp-bp)))))))
+               ((string= kind "vblank")
+                (loop repeat max-frames do
+                  (setf last-ev (gbc-step-frame m))
+                  (incf frames-run)
+                  (setf matched t)
+                  (return)))
+               ((string= kind "ly")
+                (let ((target-ly (or (%arg args "ly") 144)))
+                  (unless (and (integerp target-ly) (<= 0 target-ly 153))
+                    (%invalid-params "ly must be an integer in 0..153"))
+                  (let ((max-lines (* max-frames 154)))
+                    (loop repeat max-lines do
+                      (setf last-ev (gbc-step-scanline m))
+                      (let ((cpu (gbc-snapshot-cpu m)))
+                        (when (= (cpu-ly cpu) target-ly)
+                          (setf matched t)
+                          (return)))
+                      (when (member (stop-reason last-ev) '(:breakpoint :watchpoint-read :watchpoint-write :error))
+                        (return)))
+                    (setf frames-run (max 1 (floor (cpu-frame-count (gbc-snapshot-cpu m))))))))
+               ((string= kind "wram_eq")
+                (let* ((addr-arg (%arg args "address"))
+                       (addr (and addr-arg (%parse-gbc-address m addr-arg)))
+                       (val (%arg args "value"))
+                       (mask (or (%arg args "mask") #xFF)))
+                  (unless (and addr (integerp val) (<= 0 val 255))
+                    (%invalid-params "until='wram_eq' requires 'address' and byte 'value' (0..255)"))
+                  (unless (and (integerp mask) (<= 0 mask 255))
+                    (%invalid-params "mask must be an integer in 0..255"))
+                  (let ((expected (logand val mask)))
+                    (if (= (logand (gbc-read-u8 m addr) mask) expected)
+                        (setf matched t)
+                        (loop repeat max-frames do
+                          (setf last-ev (gbc-step-frame m))
+                          (incf frames-run)
+                          (when (= (logand (gbc-read-u8 m addr) mask) expected)
+                            (setf matched t)
+                            (return))
+                          (when (member (stop-reason last-ev) '(:breakpoint :watchpoint-read :watchpoint-write :error))
+                            (return)))))))
+               ((string= kind "break")
+                (loop repeat max-frames do
+                  (setf last-ev (gbc-step-frame m))
+                  (incf frames-run)
+                  (when (member (stop-reason last-ev) '(:breakpoint :watchpoint-read :watchpoint-write))
+                    (setf matched t)
+                    (return))
+                  (when (eq (stop-reason last-ev) :error)
+                    (return))))
+               (t
+                (%invalid-params "Unknown until condition: ~S (expected pc|vblank|wram_eq|ly|break)" until-raw))))
+        (when has-buttons (setf (gbc-key-mask m) prev-mask)))
+      (let ((cpu (gbc-snapshot-cpu m)))
+        (%jobj "until" kind
+               "matched" (%jbool matched)
+               "frames_run" frames-run
+               "stop_event" (%stop-event->json (or last-ev (gbc-last-stop m)))
+               "cpu" (%cpu->json cpu))))))
+
+(defun %tool-gbc-rewind (m args)
+  (let* ((action-raw (%arg args "action"))
+         (rb (%resolve-server-rewind-buffer)))
+    (unless (stringp action-raw)
+      (%invalid-params "gbc_rewind requires string 'action' (status|push|step_back|clear)"))
+    (unless rb
+      (error "Rewind ring buffer is not available"))
+    (let ((action (string-downcase action-raw)))
+      (cond
+        ((string= action "status")
+         (%jobj "action" "status"
+                "capacity" (rewind-capacity rb)
+                "count" (rewind-count rb)
+                "interval_frames" (rewind-interval-frames rb)
+                "can_step_back" (%jbool (gbc-rewind-can-step-back-p rb))
+                "frame_count" (cpu-frame-count (gbc-snapshot-cpu m))))
+        ((string= action "push")
+         (let* ((force (if (%arg-present-p args "force")
+                           (%json-truthy-p (gethash "force" args))
+                           t))
+                (pushed (gbc-rewind-push rb m :force force)))
+           (%jobj "action" "push"
+                  "pushed" (%jbool pushed)
+                  "count" (rewind-count rb)
+                  "capacity" (rewind-capacity rb)
+                  "frame_count" (cpu-frame-count (gbc-snapshot-cpu m)))))
+        ((string= action "step_back")
+         (let ((steps (or (%arg args "steps") 1))
+               (rewound 0))
+           (unless (and (integerp steps) (<= 1 steps 180))
+             (%invalid-params "steps must be an integer in 1..180"))
+           (dotimes (i steps)
+             (if (gbc-rewind-step-back rb m)
+                 (incf rewound)
+                 (return)))
+           (let ((cpu (gbc-snapshot-cpu m)))
+             (%jobj "action" "step_back"
+                    "steps_requested" steps
+                    "steps_rewound" rewound
+                    "remaining" (rewind-count rb)
+                    "frame_count" (cpu-frame-count cpu)
+                    "pc" (cpu-pc cpu)
+                    "pc_hex" (format nil "$~4,'0X" (cpu-pc cpu))))))
+        ((string= action "clear")
+         (gbc-rewind-clear rb)
+         (%jobj "action" "clear"
+                "count" 0
+                "capacity" (rewind-capacity rb)))
+        (t
+         (%invalid-params "Unknown gbc_rewind action: ~S" action-raw))))))
+
+(defun %apu-status-json (m)
+  (let ((levels (make-array 4 :element-type '(unsigned-byte 8) :initial-element 0)))
+    (gbc-apu-levels-into m levels)
+    (let ((nr50 (gbc-read-u8 m #xFF24))
+          (nr51 (gbc-read-u8 m #xFF25))
+          (nr52 (gbc-read-u8 m #xFF26))
+          (regs (%jobj)))
+      (loop for addr from #xFF10 to #xFF26 do
+        (setf (gethash (format nil "$~4,'0X" addr) regs) (gbc-read-u8 m addr)))
+      (%jobj "nr52" nr52
+             "nr52_enabled" (%jbool (logbitp 7 nr52))
+             "nr50" nr50
+             "nr51" nr51
+             "channel_active" (%jobj "ch1" (%jbool (logbitp 0 nr52))
+                                     "ch2" (%jbool (logbitp 1 nr52))
+                                     "ch3" (%jbool (logbitp 2 nr52))
+                                     "ch4" (%jbool (logbitp 3 nr52)))
+             "levels" (%jarr (aref levels 0) (aref levels 1) (aref levels 2) (aref levels 3))
+             "sample_rate" (gbc-audio-sample-rate m)
+             "available_frames" (gbc-audio-available-frames m)
+             "muted" (%jbool (gbc-audio-muted-p m))
+             "registers" regs))))
+
+(defun %tool-gbc-apu-status (m args)
+  (declare (ignore args))
+  (%apu-status-json m))
+
+(defun %tool-gbc-capture-audio (m args)
+  (let* ((frames (or (%arg args "frames") 30))
+         (wav-path (%arg args "wav_path"))
+         (has-buttons (and (%arg-present-p args "buttons")
+                           (not (null (gethash "buttons" args)))))
+         (btn-mask (when has-buttons (%parse-gbc-buttons (gethash "buttons" args)))))
+    (unless (and (integerp frames) (<= 1 frames 300))
+      (%invalid-params "frames must be an integer in 1..300"))
+    (when (and wav-path (not (stringp wav-path)))
+      (%invalid-params "wav_path must be a string"))
+    (let* ((rate (gbc-audio-sample-rate m))
+           (max-pcm-frames (* (1+ frames) (ceiling rate 55)))
+           (pcm (make-array (* max-pcm-frames 2) :element-type '(signed-byte 16) :initial-element 0))
+           (chunk (make-array (* 2048 2) :element-type '(signed-byte 16) :initial-element 0))
+           (total-pcm 0)
+           (levels (make-array 4 :element-type '(unsigned-byte 8) :initial-element 0))
+           (peak-levels (make-array 4 :element-type '(unsigned-byte 8) :initial-element 0))
+           (prev-mask (gbc-key-mask m)))
+      (gbc-clear-audio m)
+      (unwind-protect
+           (progn
+             (when has-buttons (setf (gbc-key-mask m) btn-mask))
+             (dotimes (f frames)
+               (gbc-step-frame m)
+               (gbc-apu-levels-into m levels)
+               (dotimes (ch 4)
+                 (when (> (aref levels ch) (aref peak-levels ch))
+                   (setf (aref peak-levels ch) (aref levels ch))))
+               ;; Drain incrementally so the 8192-frame SPSC ring never overflows on long captures
+               (loop
+                 (let* ((room (- max-pcm-frames total-pcm))
+                        (want (min 2048 room)))
+                   (when (<= want 0) (return))
+                   (let ((got (gbc-drain-audio-into m chunk want)))
+                     (when (zerop got) (return))
+                     (replace pcm chunk :start1 (* total-pcm 2) :end2 (* got 2))
+                     (incf total-pcm got))))))
+        (when has-buttons (setf (gbc-key-mask m) prev-mask)))
+      (let ((peak-l 0)
+            (peak-r 0)
+            (sum-sq-l 0.0d0)
+            (sum-sq-r 0.0d0))
+        (dotimes (i total-pcm)
+          (let* ((l (aref pcm (* i 2)))
+                 (r (aref pcm (1+ (* i 2))))
+                 (al (abs l))
+                 (ar (abs r)))
+            (when (> al peak-l) (setf peak-l al))
+            (when (> ar peak-r) (setf peak-r ar))
+            (incf sum-sq-l (* (float l 1.0d0) (float l 1.0d0)))
+            (incf sum-sq-r (* (float r 1.0d0) (float r 1.0d0)))))
+        (let* ((rms-l (if (plusp total-pcm) (/ (sqrt (/ sum-sq-l total-pcm)) 32768.0d0) 0.0d0))
+               (rms-r (if (plusp total-pcm) (/ (sqrt (/ sum-sq-r total-pcm)) 32768.0d0) 0.0d0))
+               (written-wav nil))
+          (when (and wav-path (plusp (length wav-path)))
+            (setf written-wav (gbc-write-wav-file wav-path pcm total-pcm :sample-rate rate)))
+          (%jobj "video_frames_stepped" frames
+                 "sample_rate" rate
+                 "pcm_frames_captured" total-pcm
+                 "duration_ms" (if (plusp rate) (round (* total-pcm 1000.0d0) rate) 0)
+                 "peak_l" peak-l
+                 "peak_r" peak-r
+                 "rms_l" rms-l
+                 "rms_r" rms-r
+                 "silent" (%jbool (and (zerop peak-l) (zerop peak-r)))
+                 "apu_peak_levels" (%jarr (aref peak-levels 0) (aref peak-levels 1)
+                                          (aref peak-levels 2) (aref peak-levels 3))
+                 "wav_path" written-wav))))))
+
+(defun %tool-gbc-cdl-control (m args)
+  (let ((action-raw (%arg args "action")))
+    (unless (stringp action-raw)
+      (%invalid-params "gbc_cdl_control requires string 'action' (start|stop|reset|stats)"))
+    (let ((action (string-downcase action-raw)))
+      (cond
+        ((string= action "start")
+         (funcall 'gbc-cdl-start m))
+        ((string= action "stop")
+         (funcall 'gbc-cdl-stop m))
+        ((string= action "reset")
+         (funcall 'gbc-cdl-reset m))
+        ((string= action "stats") nil)
+        (t (%invalid-params "Unknown gbc_cdl_control action: ~S" action-raw)))
+      (let ((stats (funcall 'gbc-cdl-stats m)))
+        (%jobj "action" action
+               "active" (%jbool (funcall 'gbc-cdl-active-p m))
+               "size" (or (getf stats :rom-bytes) 0)
+               "code_bytes" (or (getf stats :code-bytes) 0)
+               "data_bytes" (or (getf stats :data-bytes) 0)
+               "target_bytes" (or (getf stats :target-bytes) 0)
+               "entry_bytes" (or (getf stats :entry-bytes) 0)
+               "bank_switch_bytes" (or (getf stats :bank-switch-bytes) 0)
+               "unknown_bytes" (or (getf stats :unknown-bytes) 0)
+               "coverage_pct" (float (or (getf stats :coverage-pct) 0.0d0) 1.0d0))))))
+
+(defun %tilemap-json (m &key (map-sel "bg") (x0 0) (y0 0) (w 20) (h 18))
+  (let* ((cpu (gbc-snapshot-cpu m))
+         (lcdc (cpu-lcdc cpu))
+         (sel (string-downcase map-sel))
+         (base (cond
+                 ((string= sel "9800") #x9800)
+                 ((string= sel "9c00") #x9C00)
+                 ((string= sel "window") (if (logbitp 6 lcdc) #x9C00 #x9800))
+                 ((string= sel "bg")     (if (logbitp 3 lcdc) #x9C00 #x9800))
+                 (t (%invalid-params "Unknown map selector: ~S (expected bg|window|9800|9c00)" map-sel))))
+         (vram-off (- base #x8000))
+         (vram (gbc-read-region m :vram 0 (gbc-region-size m :vram)))
+         (has-bank1 (>= (length vram) #x4000))
+         (x-end (min 32 (+ x0 w)))
+         (y-end (min 32 (+ y0 h)))
+         (tiles-rows nil)
+         (attrs-rows nil))
+    (loop for row from y0 below y-end do
+      (let ((trow nil) (arow nil))
+        (loop for col from x0 below x-end
+              for idx = (+ vram-off (* row 32) col)
+              for tid = (if (< idx (length vram)) (aref vram idx) 0)
+              for attr = (if has-bank1 (aref vram (+ #x2000 idx)) 0)
+              do (push tid trow)
+                 (push attr arow))
+        (push (coerce (nreverse trow) 'vector) tiles-rows)
+        (push (coerce (nreverse arow) 'vector) attrs-rows)))
+    (%jobj "map" sel
+           "base_address" base
+           "base_address_hex" (format nil "$~4,'0X" base)
+           "lcdc" lcdc
+           "scx" (cpu-scx cpu) "scy" (cpu-scy cpu)
+           "wx" (cpu-wx cpu) "wy" (cpu-wy cpu)
+           "x" x0 "y" y0 "width" (- x-end x0) "height" (- y-end y0)
+           "cgb_attributes_available" (%jbool has-bank1)
+           "tiles" (coerce (nreverse tiles-rows) 'vector)
+           "attributes" (coerce (nreverse attrs-rows) 'vector))))
+
+(defun %tool-gbc-tilemap (m args)
+  (let ((map-sel (or (%arg args "map") "bg"))
+        (x0 (or (%arg args "x") 0))
+        (y0 (or (%arg args "y") 0))
+        (w  (or (%arg args "w") 20))
+        (h  (or (%arg args "h") 18)))
+    (unless (and (integerp x0) (<= 0 x0 31) (integerp y0) (<= 0 y0 31)
+                 (integerp w) (<= 1 w 32) (integerp h) (<= 1 h 32))
+      (%invalid-params "tilemap crop x,y must be 0..31 and w,h must be 1..32"))
+    (%tilemap-json m :map-sel map-sel :x0 x0 :y0 y0 :w w :h h)))
 
 (defparameter *%mcp-tool-dispatch*
   '(("gbc_status"        . %tool-gbc-status)
@@ -1109,56 +1593,199 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
     ("gbc_save_state"    . %tool-gbc-save-state)
     ("gbc_load_state"    . %tool-gbc-load-state)
     ("gbc_screenshot"    . %tool-gbc-screenshot)
-    ("gbc_eval_debugger" . %tool-gbc-eval-debugger)))
+    ("gbc_eval_debugger" . %tool-gbc-eval-debugger)
+    ("gbc_run_until"     . %tool-gbc-run-until)
+    ("gbc_rewind"        . %tool-gbc-rewind)
+    ("gbc_apu_status"    . %tool-gbc-apu-status)
+    ("gbc_capture_audio" . %tool-gbc-capture-audio)
+    ("gbc_cdl_control"   . %tool-gbc-cdl-control)
+    ("gbc_tilemap"       . %tool-gbc-tilemap)))
 
 ;;; ---------------------------------------------------------------------------
-;;; 5. MCP Resource Definitions & Reader
+;;; 5. MCP Resource & Prompt Definitions / Registries
 ;;; ---------------------------------------------------------------------------
+
+(defvar *%extra-mcp-resources* nil
+  "Extension resources registered via REGISTER-GBC-MCP-RESOURCE: (uri descriptor . reader-fn).")
+
+(defun register-gbc-mcp-resource (uri name description mime-type reader-fn)
+  "Register or replace an extension MCP resource. READER-FN takes (MACHINE) and returns text string."
+  (check-type uri string)
+  (check-type name string)
+  (let ((desc (%jobj "uri" uri
+                     "name" name
+                     "description" (or description "")
+                     "mimeType" (or mime-type "application/json"))))
+    (setf *%extra-mcp-resources* (remove uri *%extra-mcp-resources* :key #'car :test #'string=))
+    (setf *%extra-mcp-resources* (append *%extra-mcp-resources* (list (list* uri desc mime-type reader-fn))))
+    uri))
+
+(defun unregister-gbc-mcp-resource (uri)
+  (setf *%extra-mcp-resources* (remove uri *%extra-mcp-resources* :key #'car :test #'string=))
+  t)
 
 (defun gbc-mcp-resource-definitions ()
   "Return the vector of MCP resource descriptors exposed by Generix GBC Studio."
-  (%jarr
-   (%jobj "uri" "gbc://state/summary"
-          "name" "GBC State Summary"
-          "description" "Rich Markdown summary of ROM, CPU, banks, PPU, breakpoints, visible OAM, and disassembly around PC."
-          "mimeType" "text/markdown")
-   (%jobj "uri" "gbc://state/cpu"
-          "name" "GBC CPU State"
-          "description" "JSON snapshot of SM83 CPU registers, flags, banks, PPU/interrupt registers, and timing."
-          "mimeType" "application/json")
-   (%jobj "uri" "gbc://state/oam"
-          "name" "GBC OAM Sprites"
-          "description" "JSON snapshot of all 40 decoded OAM sprite entries."
-          "mimeType" "application/json")
-   (%jobj "uri" "gbc://state/palettes"
-          "name" "GBC Palettes"
-          "description" "JSON snapshot of all 8 BG and 8 OBJ CGB palettes."
-          "mimeType" "application/json")))
+  (let ((base
+          (list
+           (%jobj "uri" "gbc://state/summary"
+                  "name" "GBC State Summary"
+                  "description" "Rich Markdown summary of ROM, CPU, banks, PPU, breakpoints, visible OAM, and disassembly around PC."
+                  "mimeType" "text/markdown")
+           (%jobj "uri" "gbc://state/cpu"
+                  "name" "GBC CPU State"
+                  "description" "JSON snapshot of SM83 CPU registers, flags, banks, PPU/interrupt registers, and timing."
+                  "mimeType" "application/json")
+           (%jobj "uri" "gbc://state/oam"
+                  "name" "GBC OAM Sprites"
+                  "description" "JSON snapshot of all 40 decoded OAM sprite entries."
+                  "mimeType" "application/json")
+           (%jobj "uri" "gbc://state/palettes"
+                  "name" "GBC Palettes"
+                  "description" "JSON snapshot of all 8 BG and 8 OBJ CGB palettes."
+                  "mimeType" "application/json")
+           (%jobj "uri" "gbc://state/apu"
+                  "name" "GBC APU Audio State"
+                  "description" "JSON snapshot of NR10-NR52 APU registers, CH1-CH4 live levels, and 48 kHz audio buffer status."
+                  "mimeType" "application/json")
+           (%jobj "uri" "gbc://state/tilemap"
+                  "name" "GBC BG Tilemap"
+                  "description" "JSON snapshot of the visible 20x18 BG tilemap, CGB attributes, and scroll registers."
+                  "mimeType" "application/json"))))
+    (coerce (append base (mapcar #'cadr *%extra-mcp-resources*)) 'vector)))
 
 (defun %read-mcp-resource (m uri)
-  (cond
-    ((string= uri "gbc://state/summary")
-     (let ((spec (%build-gbc-machine-packet-spec m :standard)))
+  (let ((extra (assoc uri *%extra-mcp-resources* :test #'string=)))
+    (cond
+      ((string= uri "gbc://state/summary")
+       (let ((spec (%build-gbc-machine-packet-spec m :standard)))
+         (%jobj "contents"
+                (%jarr (%jobj "uri" uri
+                              "mimeType" "text/markdown"
+                              "text" (%packet-spec->markdown spec))))))
+      ((string= uri "gbc://state/cpu")
        (%jobj "contents"
               (%jarr (%jobj "uri" uri
-                            "mimeType" "text/markdown"
-                            "text" (%packet-spec->markdown spec))))))
-    ((string= uri "gbc://state/cpu")
-     (%jobj "contents"
-            (%jarr (%jobj "uri" uri
-                          "mimeType" "application/json"
-                          "text" (%json-encode (%cpu->json (gbc-snapshot-cpu m)))))))
-    ((string= uri "gbc://state/oam")
-     (%jobj "contents"
-            (%jarr (%jobj "uri" uri
-                          "mimeType" "application/json"
-                          "text" (%json-encode (%machine-oam-json m :visible-only nil))))))
-    ((string= uri "gbc://state/palettes")
-     (%jobj "contents"
-            (%jarr (%jobj "uri" uri
-                          "mimeType" "application/json"
-                          "text" (%json-encode (%machine-palettes-json m))))))
-    (t (%invalid-params "Unknown resource URI: ~S" uri))))
+                            "mimeType" "application/json"
+                            "text" (%json-encode (%cpu->json (gbc-snapshot-cpu m)))))))
+      ((string= uri "gbc://state/oam")
+       (%jobj "contents"
+              (%jarr (%jobj "uri" uri
+                            "mimeType" "application/json"
+                            "text" (%json-encode (%machine-oam-json m :visible-only nil))))))
+      ((string= uri "gbc://state/palettes")
+       (%jobj "contents"
+              (%jarr (%jobj "uri" uri
+                            "mimeType" "application/json"
+                            "text" (%json-encode (%machine-palettes-json m))))))
+      ((string= uri "gbc://state/apu")
+       (%jobj "contents"
+              (%jarr (%jobj "uri" uri
+                            "mimeType" "application/json"
+                            "text" (%json-encode (%apu-status-json m))))))
+      ((string= uri "gbc://state/tilemap")
+       (%jobj "contents"
+              (%jarr (%jobj "uri" uri
+                            "mimeType" "application/json"
+                            "text" (%json-encode (%tilemap-json m))))))
+      (extra
+       (let* ((mime (caddr extra))
+              (fn (cdddr extra))
+              (text (funcall fn m)))
+         (%jobj "contents"
+                (%jarr (%jobj "uri" uri
+                              "mimeType" (or mime "application/json")
+                              "text" (if (stringp text) text (%json-encode text)))))))
+      (t (%invalid-params "Unknown resource URI: ~S" uri)))))
+
+(defvar *%extra-mcp-prompts* nil
+  "Extension prompts registered via REGISTER-GBC-MCP-PROMPT: (name descriptor . builder-fn).")
+
+(defun register-gbc-mcp-prompt (name description arguments builder-fn)
+  "Register or replace an MCP prompt. BUILDER-FN takes (ARGS-HASH) and returns a prompt result hash."
+  (check-type name string)
+  (let ((desc (%jobj "name" name
+                     "description" (or description "")
+                     "arguments" (coerce (or arguments nil) 'vector))))
+    (setf *%extra-mcp-prompts* (remove name *%extra-mcp-prompts* :key #'car :test #'string=))
+    (setf *%extra-mcp-prompts* (append *%extra-mcp-prompts* (list (list* name desc builder-fn))))
+    name))
+
+(defun unregister-gbc-mcp-prompt (name)
+  (setf *%extra-mcp-prompts* (remove name *%extra-mcp-prompts* :key #'car :test #'string=))
+  t)
+
+(defun %builtin-mcp-prompts ()
+  (list
+   (list* "triage_gbc_crash"
+          (%jobj "name" "triage_gbc_crash"
+                 "description" "Investigate a GBC ROM freeze, crash, or glitch using live SameBoy registers, stack, disassembly, rewind, and screenshots."
+                 "arguments" (%jarr (%jobj "name" "rom_path" "description" "Optional path to .gb/.gbc ROM." "required" :false)
+                                    (%jobj "name" "symptom" "description" "Observed bug or freeze symptom." "required" :false)))
+          (lambda (args)
+            (let ((rom (%arg args "rom_path"))
+                  (sym (%arg args "symptom")))
+              (%jobj "description" "Triage a Game Boy Color crash or freeze systematically."
+                     "messages"
+                     (%jarr (%jobj "role" "user"
+                                   "content" (%jobj "type" "text"
+                                                    "text"
+                                                    (format nil "Triage the GBC issue~@[ in ~A~]~@[: ~A~].~%1. Call gbc_status and gbc_screenshot (include_image=true) to capture the current frame and PC/SP/banks.~%2. Disassemble around PC with gbc_disassemble and read the stack top via gbc_read_memory around SP.~%3. If the rewind buffer has history (gbc_rewind action='status'), step back with gbc_rewind to isolate the frame where execution diverged.~%4. Use gbc_breakpoints / gbc_run_until to reproduce deterministically and report root cause + fix."
+                                                            rom sym))))))))
+   (list* "verify_uge_audio"
+          (%jobj "name" "verify_uge_audio"
+                 "description" "Verify a Thor Tracker / hUGE .uge song or CHROMA audio driver on live 48 kHz SameBoy APU."
+                 "arguments" (%jarr (%jobj "name" "uge_path" "description" "Path to .uge song file." "required" :false)))
+          (lambda (args)
+            (let ((uge (%arg args "uge_path")))
+              (%jobj "description" "Inspect .uge metadata and verify live 4-channel SameBoy audio output."
+                     "messages"
+                     (%jarr (%jobj "role" "user"
+                                   "content" (%jobj "type" "text"
+                                                    "text"
+                                                    (format nil "Verify GBC audio~@[ for ~A~].~%1. If a .uge path is provided, inspect it with chroma_import_uge.~%2. Advance past the boot ROM (~~60 frames) and call gbc_apu_status to verify NR52 bit 7 and active channels.~%3. Run gbc_capture_audio (frames=60) and confirm non-silent PCM (peak_l/peak_r > 0) and expected CH1..CH4 apu_peak_levels."
+                                                            uge))))))))
+   (list* "lift_rom_to_chroma"
+          (%jobj "name" "lift_rom_to_chroma"
+                 "description" "Record live CDL execution coverage on a ROM, lift it to bit-exact CHROMA Layer 1 Lisp, and verify via lockstep diff."
+                 "arguments" (%jarr (%jobj "name" "rom_path" "description" "Path to .gb/.gbc ROM." "required" :true)
+                                    (%jobj "name" "output_path" "description" "Optional destination .lisp file." "required" :false)))
+          (lambda (args)
+            (let ((rom (%arg args "rom_path"))
+                  (out (%arg args "output_path")))
+              (%jobj "description" "Deterministic Stage-1 CDL ROM lifting and lockstep verification workflow."
+                     "messages"
+                     (%jarr (%jobj "role" "user"
+                                   "content" (%jobj "type" "text"
+                                                    "text"
+                                                    (format nil "Lift ROM ~A to bit-exact CHROMA Layer 1 Lisp~@[ at ~A~].~%1. Load the ROM with gbc_load_rom and enable CDL via gbc_cdl_control (action='start').~%2. Exercise gameplay frames and inputs with gbc_step / gbc_set_input, then inspect coverage with gbc_cdl_control (action='stats').~%3. Export via gbc_cdl_export_chroma, re-assemble the lifted source, and verify 0 diffs with gbc_lockstep_diff."
+                                                            (or rom "<rom_path>") out))))))))
+   (list* "build_chroma_feature"
+          (%jobj "name" "build_chroma_feature"
+                 "description" "Iterate on a CHROMA Common Lisp GBC game with live hot-patching, semantic struct/entity inspection, and visual verification."
+                 "arguments" (%jarr (%jobj "name" "program" "description" "CHROMA program name (e.g. chroma-slime-arena, chroma-quest)." "required" :false)))
+          (lambda (args)
+            (let ((prog (%arg args "program")))
+              (%jobj "description" "Iterative CHROMA compile, hot-patch, and scenario verification loop."
+                     "messages"
+                     (%jarr (%jobj "role" "user"
+                                   "content" (%jobj "type" "text"
+                                                    "text"
+                                                    (format nil "Iterate on CHROMA program ~A.~%1. Compile and load into live SameBoy via chroma_compile.~%2. Inspect WRAM structs (chroma_inspect_struct), entity pools (chroma_inspect_entities), and scenes (chroma_inspect_scene).~%3. Hot-patch palettes or sections live via chroma_hot_patch without resetting state.~%4. Verify behavior and visuals using chroma_run_scenario and gbc_screenshot."
+                                                            (or prog "active program")))))))))))
+
+(defun gbc-mcp-prompt-definitions ()
+  "Return the vector of MCP prompt descriptors exposed by Generix GBC Studio."
+  (coerce (append (mapcar #'cadr (%builtin-mcp-prompts))
+                  (mapcar #'cadr *%extra-mcp-prompts*))
+          'vector))
+
+(defun %get-mcp-prompt (name args)
+  (let ((entry (or (assoc name *%extra-mcp-prompts* :test #'string=)
+                   (assoc name (%builtin-mcp-prompts) :test #'string=))))
+    (unless entry
+      (%invalid-params "Unknown prompt: ~A" name))
+    (funcall (cddr entry) (or args (%jobj)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 6. JSON-RPC 2.0 Request Dispatcher
@@ -1204,7 +1831,8 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
                      (%jobj "protocolVersion" *%mcp-protocol-version*
                             "capabilities" (%jobj "tools" (%jobj "listChanged" :false)
                                                   "resources" (%jobj "subscribe" :false
-                                                                     "listChanged" :false))
+                                                                     "listChanged" :false)
+                                                  "prompts" (%jobj "listChanged" :false))
                             "serverInfo" (%jobj "name" *%mcp-server-name*
                                                 "version" *%mcp-server-version*)))
                     ((or (string= method "notifications/initialized")
@@ -1230,11 +1858,17 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
                                            (cddr (assoc name *%extra-mcp-tools* :test #'string=)))))
                          (unless handler
                            (%invalid-params "Unknown tool: ~A" name))
-                         (let ((m (%resolve-server-machine server)))
+                         (let ((m (%resolve-server-machine server))
+                               (*current-mcp-server* server))
                            (handler-case
                                (let* ((payload (funcall handler m args))
-                                      (json-text (%json-encode payload)))
-                                 (%jobj "content" (%jarr (%jobj "type" "text" "text" json-text))
+                                      (extra-content (and (hash-table-p payload)
+                                                          (prog1 (gethash "_mcp_extra_content" payload)
+                                                            (remhash "_mcp_extra_content" payload))))
+                                      (json-text (%json-encode payload))
+                                      (content-list (cons (%jobj "type" "text" "text" json-text)
+                                                          (or extra-content nil))))
+                                 (%jobj "content" (coerce content-list 'vector)
                                         "structuredContent" payload
                                         "isError" :false))
                              (%mcp-invalid-params (e) (error e))
@@ -1251,6 +1885,18 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
                        (unless (stringp uri)
                          (%invalid-params "resources/read requires string 'uri'"))
                        (%read-mcp-resource (%resolve-server-machine server) uri)))
+                    ((string= method "prompts/list")
+                     (%jobj "prompts" (gbc-mcp-prompt-definitions)))
+                    ((string= method "prompts/get")
+                     (unless (hash-table-p params)
+                       (%invalid-params "prompts/get requires object 'params'"))
+                     (let ((name (gethash "name" params))
+                           (pargs (gethash "arguments" params)))
+                       (unless (stringp name)
+                         (%invalid-params "prompts/get requires string 'name'"))
+                       (when (and pargs (not (hash-table-p pargs)))
+                         (%invalid-params "prompts/get 'arguments' must be an object"))
+                       (%get-mcp-prompt name pargs)))
                     (t
                      (return-from %dispatch-mcp-request-inner
                        (when has-id-p

@@ -77,6 +77,7 @@
    #:gbc-read-bus-slice-into
    #:gbc-audio-start #:gbc-audio-stop #:gbc-audio-running-p
    #:gbc-audio-muted-p #:gbc-audio-available-frames #:gbc-clear-audio
+   #:gbc-audio-sample-rate #:gbc-drain-audio-into
    #:gbc-apu-levels-into
    #:gbc-battery-size #:gbc-load-battery #:gbc-save-battery
 
@@ -106,16 +107,20 @@
    #:gbc-read-rom-header-summary
    #:gbc-studio #:open-gbc-studio #:launch-gbc-studio-with-rom
 
-   ;; Agentic Integration & MCP Server (Track 4)
+   ;; Agentic Integration & MCP Server (Track 4 + Dedicated Dual-Mode MCP)
    #:*gbc-mcp-socket-path* #:*gbc-mcp-server*
    #:default-gbc-mcp-socket-path
    #:gbc-mcp-server #:mcp-server-running-p #:mcp-server-socket-path #:mcp-server-machine
+   #:mcp-server-client-count #:mcp-server-rewind-buffer
    #:start-gbc-mcp-server #:stop-gbc-mcp-server
    #:handle-mcp-json-line #:dispatch-mcp-request
-   #:gbc-mcp-tool-definitions #:gbc-mcp-resource-definitions
+   #:gbc-mcp-tool-definitions #:gbc-mcp-resource-definitions #:gbc-mcp-prompt-definitions
    #:register-gbc-mcp-tool #:unregister-gbc-mcp-tool
-   #:gbc-write-png-file #:gbc-capture-screen-png
+   #:register-gbc-mcp-resource #:unregister-gbc-mcp-resource
+   #:register-gbc-mcp-prompt #:unregister-gbc-mcp-prompt
+   #:gbc-write-png-file #:gbc-capture-screen-png #:gbc-write-wav-file
    #:present-gbc-state-to-agent
+   #:run-gbc-mcp-stdio #:build-gbc-mcp-core
 
    ;; Wave 3 Track 2: Linux evdev Gamepad & 60 Hz Rewind Ring Buffer (gamepad-rewind.lisp)
    #:*gbc-gamepad-mapping* #:*gbc-gamepad-enabled-p*

@@ -163,4 +163,5 @@
    #:chroma-quest #:build-chroma-quest
    #:ui-chroma-palette-editor #:ui-chroma-tile-editor #:ui-chroma-room-editor
    #:chroma-visual-studio-app #:open-chroma-visual-studio
-   #:export-palette-lisp #:export-tile-lisp #:export-scene-lisp))
+   #:export-palette-lisp #:export-tile-lisp #:export-scene-lisp
+   #:register-chroma-wave3-mcp-tools #:unregister-chroma-wave3-mcp-tools))
