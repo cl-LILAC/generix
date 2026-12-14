@@ -280,7 +280,7 @@ test-ui-toolkit: mock wlroots font
 	$(TEST_SBCL) --load tests/test-ui-toolkit.lisp
 	$(TEST_PREP) && GENERIX_UI_CAPTURE=1 $(TEST_ENV) sbcl --noinform --non-interactive --load tests/test-ui-toolkit.lisp
 
-.PHONY: test-workbench-core test-workbench test-workbench-dogfood test-workbench-juice
+.PHONY: test-workbench-core test-workbench test-workbench-dogfood test-workbench-juice test-workbench-settings
 test-workbench-core:
 	$(TEST_SBCL) --load tests/test-workbench-core.lisp
 
@@ -295,6 +295,10 @@ test-workbench-dogfood: mock wlroots font pty term
 test-workbench-juice: mock wlroots font pty term
 	$(TEST_SBCL) --load tests/test-workbench-juice.lisp
 	$(TEST_PREP) && GENERIX_JUICE_CAPTURE=1 $(TEST_ENV) sbcl --noinform --non-interactive --load tests/test-workbench-juice.lisp
+
+test-workbench-settings: mock wlroots font pty term
+	$(TEST_SBCL) --load tests/test-workbench-settings.lisp
+	$(TEST_PREP) && GENERIX_SETTINGS_CAPTURE=1 $(TEST_ENV) sbcl --noinform --non-interactive --load tests/test-workbench-settings.lisp
 
 .PHONY: test-fb-backend test-activities-rules test-desktop-tools test-activity-monitor test-hardware-rack test-image-studio test-screenshot-overlay test-calendar test-lispcalc test-file-browser-v2 test-wave-a-wm test-wave-b-apps test-extensible-bar test-wave-c1 test-wave-f1 test-wave-f2 test-nyxt-bridge test-displays test-multimon test-agentic test-switchyard-cli-stub
 test-fb-backend:

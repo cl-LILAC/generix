@@ -33,6 +33,30 @@
 
 (defvar *terminal-hosts* (make-hash-table :test #'eq :weakness :key)
   "Map WORKBENCH-APP -> alist of ((:lisp-shell . host) (:terminal . host)).")
+(defvar *lisp-shell-default-font-size* 13
+  "Default pixel font size for new Lisp Shell (glish) tabs (9..28 px).")
+(defvar *terminal-default-font-size* 13
+  "Default pixel font size for new Terminal ($SHELL) tabs (9..28 px).")
+
+(defun %default-term-font-size (kind)
+  (if (eq kind :lisp-shell) *lisp-shell-default-font-size* *terminal-default-font-size*))
+
+(defun (setf %default-term-font-size) (px kind)
+  (let ((clamped (max 9 (min 28 (round px)))))
+    (if (eq kind :lisp-shell)
+        (setf *lisp-shell-default-font-size* clamped)
+        (setf *terminal-default-font-size* clamped))))
+
+(defun set-terminal-host-font-size (app kind px)
+  "Set the font pixel size for KIND (:lisp-shell or :terminal) across all open tabs and future tabs."
+  (let* ((clamped (setf (%default-term-font-size kind) px))
+         (host (%get-term-host app kind)))
+    (when host
+      (dolist (tab (term-host-tabs host))
+        (term:terminal-set-font-size (term-tab-view tab) clamped))
+      (%refresh-term-info host)
+      (ui-invalidate (ui-app-root app) :layout t))
+    clamped))
 
 (defun %get-term-host (app kind)
   (cdr (assoc kind (gethash app *terminal-hosts*))))
@@ -196,7 +220,9 @@
     (multiple-value-bind (def-argv def-base found-preferred-p) (%default-argv-for-kind kind)
       (let* ((use-argv (or argv def-argv))
              (use-label (or label (format nil "~A ~D" def-base seq)))
-             (font-px (if cur-tab (term:terminal-font-size (term-tab-view cur-tab)) 13))
+             (font-px (if cur-tab
+                          (term:terminal-font-size (term-tab-view cur-tab))
+                          (%default-term-font-size kind)))
              (view (make-instance 'term:ui-terminal-view
                      :id (list :term-view kind seq)
                      :font-size font-px
@@ -219,6 +245,7 @@
               (term:terminal-on-zoom view)
               (lambda (v px)
                 (declare (ignore v))
+                (setf (%default-term-font-size kind) px)
                 (%refresh-term-info host)
                 (status (term-host-app host) (format nil "~A zoom ~Dpx" use-label px)))
               (term:terminal-on-open-path view)

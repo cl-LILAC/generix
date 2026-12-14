@@ -164,14 +164,19 @@
   (dolist (child (ui-active-children n)) (ui-layout child x (+ y 24) w (max 0 (- h 24)))))
 (defun tab-width (n) (max 1 (floor (ui-w n) (max 1 (length (ui-children n))))))
 
+(defun ui-control-height ()
+  "Standard row/control height: 24px at default 13px UI font, scaling smoothly when enlarged."
+  (max 24 (+ 11 generix.canvas:*ui-font-size*)))
+
 (defun paint-control (c theme x y w h text active &key down disabled icon pressed)
   (let ((r (if (and active (not disabled)) (theme-active-ramp theme) (theme-chrome-ramp theme))))
     (with-widget-clip (c x y w h)
       (paint-bevel c x y w h (bevel-ramp-base r) (bevel-ramp-hi r)
                               (bevel-ramp-lo r) :sunken-p down)
       (let* ((dx (if pressed 1 0)) (left (+ x 6 dx))
-             (icon-p (draw-icon c icon left (+ y dx (floor (- h 16) 2)) 16)))
-        (canvas-draw-text c text (+ left (if icon-p 20 0)) (+ y dx (max 1 (floor (- h 15) 2)))
+             (icon-p (draw-icon c icon left (+ y dx (floor (- h 16) 2)) 16))
+             (ty (+ y dx (max 1 (floor (- h (+ 2 generix.canvas:*ui-font-size*)) 2)))))
+        (canvas-draw-text c text (+ left (if icon-p 20 0)) ty
                           (if disabled (bevel-ramp-lo r) (bevel-ramp-fg r)) :font :ui)))))
 (defmethod ui-render ((n ui-tab-view) c theme root)
   (call-next-method)
@@ -358,11 +363,12 @@
    (color-role :initarg :color-role :initform nil :accessor label-color-role)))
 (invalidate-setters ui-label nil label-font label-color-role)
 (defmethod ui-measure ((n ui-label) w h)
-  (values (+ 12 (measure-text (ui-label-text n) :font (label-font n))) 24))
+  (values (+ 12 (measure-text (ui-label-text n) :font (label-font n))) (ui-control-height)))
 (defmethod ui-render ((n ui-label) c theme root)
-  (let ((x (ui-draw-x n root)) (y (ui-draw-y n root)))
+  (let* ((x (ui-draw-x n root)) (y (ui-draw-y n root))
+         (ty (+ y (max 2 (floor (- (ui-h n) (+ 2 generix.canvas:*ui-font-size*)) 2)))))
     (with-canvas-clip (c x y (ui-w n) (ui-h n))
-      (canvas-draw-text c (ui-label-text n) (+ x 5) (+ y 4)
+      (canvas-draw-text c (ui-label-text n) (+ x 5) ty
                         (theme-role-color theme (label-color-role n))
                         :font (label-font n)))))
 (defclass ui-divider (ui-node) () (:default-initargs :min-h 4))
@@ -432,7 +438,8 @@
   (if (plusp (length (ui-label-text n))) (ui-label-text n)
       (nth-value 1 (present-object (ui-object n)))))
 (defmethod ui-measure ((n ui-button) w h)
-  (values (+ 16 (if (ui-button-icon n) 20 0) (measure-text (control-label n) :font :ui)) 24))
+  (values (+ 16 (if (ui-button-icon n) 20 0) (measure-text (control-label n) :font :ui))
+          (ui-control-height)))
 (defmethod activate ((n ui-presentation-chip))
   (when (ui-action n) (call-next-method)))
 
@@ -806,20 +813,22 @@
                      :even-p (evenp (row-index row))
                      :hovered-p hovered))))
 (defmethod ui-measure ((n ui-table) w h)
-  (values (max 80 (loop for row in (ui-children n) maximize
-                    (+ (* 12 (row-depth row))
-                       (* (length (row-cells row))
-                          (loop for cell in (row-cells row) maximize
-                                (+ 16 (measure-text (if (stringp cell) cell (princ-to-string cell)) :font :ui)))))))
-          (* 24 (+ (if (table-headers n) 1 0) (length (ui-children n))))))
+  (let ((rh (ui-control-height)))
+    (values (max 80 (loop for row in (ui-children n) maximize
+                      (+ (* 12 (row-depth row))
+                         (* (length (row-cells row))
+                            (loop for cell in (row-cells row) maximize
+                                  (+ 16 (measure-text (if (stringp cell) cell (princ-to-string cell)) :font :ui)))))))
+            (* rh (+ (if (table-headers n) 1 0) (length (ui-children n)))))))
 (defmethod ui-layout ((n ui-table) x y w h)
-  (loop for row in (ui-children n) for ry from (+ y (if (table-headers n) 24 0)) by 24
-        do (ui-layout row x ry w 24)))
+  (let ((rh (ui-control-height)))
+    (loop for row in (ui-children n) for ry from (+ y (if (table-headers n) rh 0)) by rh
+          do (ui-layout row x ry w rh))))
 (defmethod ui-render ((n ui-table) c theme root)
   (canvas-fill-rect c (ui-draw-x n root) (ui-draw-y n root) (ui-w n) (ui-h n) (theme-well-base theme))
   (call-next-method)
   (when (table-headers n)
-    (paint-cells c (ui-draw-x n root) (ui-draw-y n root) (ui-w n) 24 (table-headers n) theme t
+    (paint-cells c (ui-draw-x n root) (ui-draw-y n root) (ui-w n) (ui-control-height) (table-headers n) theme t
                  :weights (table-column-weights n) :header-p t
                  :sort-keys (table-sort-keys n) :sort-key (table-sort-key n)
                  :sort-asc (table-sort-ascending n))))

@@ -1772,6 +1772,11 @@ presentation pills into scrollback."
   (invalidate-ui-layouts session)
   (%mark-all-native-dirty session))
 
+(define-session-setting-handler :ui-font-size (session new-val)
+  (generix.canvas:set-ui-font-size new-val)
+  (invalidate-ui-layouts session)
+  (%mark-all-native-dirty session))
+
 (define-setting :touchpad-tap-to-click boolean t "Enable tap-to-click on supported touchpads.")
 
 (define-session-setting-handler :touchpad-tap-to-click (session enabled)
