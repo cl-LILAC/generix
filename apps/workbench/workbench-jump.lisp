@@ -1,45 +1,766 @@
 (in-package #:generix.workbench)
 
 ;;; ---------------------------------------------------------------------------
-;;; Workbench Quick-Jump (Ctrl+P) & Session State Persistence
+;;; Workbench Unified Command & File Palette (Ctrl+P / Ctrl+Shift+P),
+;;; Workspace Root + File Index, Recent Files, Inline Waiting-Agent Attention
+;;; Strip, and Session State Persistence
 ;;; ---------------------------------------------------------------------------
 
 (defvar *workbench-state-path* nil
   "Optional override pathname for persisted Workbench UI state.
 When NIL, uses XDG_CONFIG_HOME/generix/workbench-state.sexp.")
 
+(defvar *workbench-workspace-root* nil
+  "Optional override directory pathname for Workbench project file indexing.
+When NIL, resolves lazily to the current working directory or Generix system root.")
+
+(defvar *workbench-recent-files* nil
+  "Most-recently-opened file namestrings in the Workbench (newest first, up to 24).")
+
+(defparameter *workbench-recent-files-limit* 24
+  "Maximum number of recent file paths retained in *WORKBENCH-RECENT-FILES*.")
+
+(defparameter *workspace-file-index-limit* 1500
+  "Maximum number of project files collected per workspace root scan.")
+
+(defparameter *workspace-skip-dirs*
+  '(".git" "build" ".cache" "node_modules" ".hg" ".svn" "__pycache__" ".tox" ".venv")
+  "Directory basenames skipped during workspace file indexing.")
+
+(defparameter *workspace-skip-exts*
+  '("fasl" "o" "so" "a" "pyc" "pyo" "class" "dylib" "dll" "exe" "elc" "dx64fsl" "lx64fsl")
+  "File extensions skipped during workspace file indexing.")
+
+(defvar *workspace-file-index* nil
+  "Cached list of (REL-PATH . FULL-NAMESTRING) for *WORKSPACE-FILE-INDEX-ROOT*.")
+
+(defvar *workspace-file-index-root* :unindexed
+  "Namestring of the workspace root currently cached in *WORKSPACE-FILE-INDEX*, or :UNINDEXED.")
+
+;;; ---------------------------------------------------------------------------
+;;; Workspace Root, Cached Project File Index & Recent Files
+;;; ---------------------------------------------------------------------------
+
+(defun workbench-workspace-root ()
+  "Return the active Workbench workspace root as a directory pathname."
+  (uiop:ensure-directory-pathname
+   (or *workbench-workspace-root*
+       (ignore-errors (uiop:getcwd))
+       (ignore-errors (asdf:system-source-directory :generix))
+       (user-homedir-pathname))))
+
+(defun set-workbench-workspace-root (path &optional app)
+  "Switch the Workbench workspace root to PATH (or NIL for default) and invalidate the file index."
+  (setf *workbench-workspace-root*
+        (when path
+          (let ((dir (uiop:ensure-directory-pathname path)))
+            (or (ignore-errors (truename dir)) dir)))
+        *workspace-file-index* nil
+        *workspace-file-index-root* :unindexed)
+  (let ((root (workbench-workspace-root)))
+    (when app
+      (status app (format nil "Workspace root: ~A" (namestring root))))
+    root))
+
+(defun %workspace-dir-basename (dir)
+  (let ((parts (pathname-directory dir)))
+    (when (and (consp parts) (stringp (car (last parts))))
+      (car (last parts)))))
+
+(defun %workspace-skip-dir-p (dir)
+  (let ((base (%workspace-dir-basename dir)))
+    (or (null base)
+        (member base *workspace-skip-dirs* :test #'string=))))
+
+(defun %workspace-skip-file-p (path)
+  (let* ((name (or (file-namestring path) ""))
+         (type (pathname-type path))
+         (len (length name)))
+    (or (zerop len)
+        (and (>= len 2) (char= (char name 0) #\.) (char= (char name 1) #\#))
+        (char= (char name (1- len)) #\~)
+        (and (stringp type)
+             (member type *workspace-skip-exts* :test #'string-equal)))))
+
+(defun refresh-workspace-file-index ()
+  "Scan WORKBENCH-WORKSPACE-ROOT breadth-first (up to *WORKSPACE-FILE-INDEX-LIMIT* files)
+skipping VCS/build/binary artifacts, and cache the resulting (REL . FULL) alist."
+  (let* ((raw-root (workbench-workspace-root))
+         (root (or (ignore-errors (truename raw-root)) raw-root))
+         (root-ns (namestring root))
+         (root-len (length root-ns))
+         (seen (make-hash-table :test #'equal))
+         (head (list root))
+         (tail head)
+         (results nil)
+         (count 0))
+    (setf (gethash root-ns seen) t)
+    (loop while (and head (< count *workspace-file-index-limit*))
+          for dir = (pop head)
+          do (when (null head) (setf tail nil))
+             (dolist (file (ignore-errors (uiop:directory-files dir)))
+               (when (>= count *workspace-file-index-limit*) (return))
+               (unless (%workspace-skip-file-p file)
+                 (let* ((full (namestring file))
+                        (rel (if (and (> (length full) root-len)
+                                      (uiop:string-prefix-p root-ns full))
+                                 (subseq full root-len)
+                                 (or (file-namestring file) full))))
+                   (push (cons rel full) results)
+                   (incf count))))
+             (when (< count *workspace-file-index-limit*)
+               (dolist (sub (ignore-errors (uiop:subdirectories dir)))
+                 (unless (%workspace-skip-dir-p sub)
+                   (let* ((true-sub (or (ignore-errors (truename sub)) sub))
+                          (key (namestring true-sub)))
+                     (unless (gethash key seen)
+                       (setf (gethash key seen) t)
+                       (let ((cell (list sub)))
+                         (if tail
+                             (setf (cdr tail) cell
+                                   tail cell)
+                             (setf head cell
+                                   tail cell)))))))))
+    (setf *workspace-file-index* (nreverse results)
+          *workspace-file-index-root* root-ns)
+    *workspace-file-index*))
+
+(defun %ensure-workspace-file-index ()
+  "Lazily return the cached workspace file index; NEVER called during idle sync."
+  (let* ((raw-root (workbench-workspace-root))
+         (root (or (ignore-errors (truename raw-root)) raw-root))
+         (root-ns (namestring root)))
+    (unless (equal root-ns *workspace-file-index-root*)
+      (refresh-workspace-file-index))
+    *workspace-file-index*))
+
+(defun %normalize-recent-path (path)
+  (when path
+    (let ((p (or (ignore-errors (truename path))
+                 (if (pathnamep path) path (pathname path)))))
+      (let ((ns (namestring p)))
+        (when (plusp (length ns)) ns)))))
+
+(defun %record-recent-path (path)
+  (let ((norm (%normalize-recent-path path)))
+    (when norm
+      (let ((updated (cons norm (remove norm *workbench-recent-files* :test #'string=))))
+        (when (> (length updated) *workbench-recent-files-limit*)
+          (setf updated (subseq updated 0 *workbench-recent-files-limit*)))
+        (setf *workbench-recent-files* updated))
+      norm)))
+
+(defmethod record-recent-file ((app workbench-app) path)
+  (declare (ignore app))
+  (%record-recent-path path))
+
+(defmethod record-recent-file ((app null) path)
+  (declare (ignore app))
+  (%record-recent-path path))
+
+;;; ---------------------------------------------------------------------------
+;;; Smart Fuzzy Matching & Ranking
+;;; ---------------------------------------------------------------------------
+
+(defun %word-boundary-char-p (ch)
+  (or (char= ch #\Space) (char= ch #\Tab)
+      (char= ch #\-) (char= ch #\_) (char= ch #\/)
+      (char= ch #\.) (char= ch #\:) (char= ch #\()
+      (char= ch #\[) (char= ch #\\)))
+
+(defun %fuzzy-score (query text)
+  "Score QUERY against TEXT (case-insensitive).
+Ranking: exact (10000) > prefix (~8000) > word-boundary (~6000) > substring (~4000) > subsequence (~1000).
+Returns NIL when QUERY does not match TEXT."
+  (let ((qlen (length query))
+        (tlen (if (stringp text) (length text) 0)))
+    (cond
+      ((zerop qlen) 1)
+      ((> qlen tlen) nil)
+      ((string-equal query text) 10000)
+      ((string-equal query text :end2 qlen)
+       (- 8000 (min 500 (- tlen qlen))))
+      (t
+       (let ((sub-pos (search query text :test #'char-equal)))
+         (if sub-pos
+             (let ((wb-pos (loop with start = sub-pos
+                                 for pos = (search query text :start2 start :test #'char-equal)
+                                 while pos
+                                 when (or (zerop pos) (%word-boundary-char-p (char text (1- pos))))
+                                   return pos
+                                 do (setf start (1+ pos)))))
+               (if wb-pos
+                   (- 6000 (min 500 wb-pos) (min 300 (- tlen qlen)))
+                   (- 4000 (min 500 sub-pos) (min 300 (- tlen qlen)))))
+             ;; Subsequence fallback
+             (loop with qi = 0
+                   with first-pos = nil
+                   with prev-pos = -2
+                   with consec = 0
+                   with boundary-hits = 0
+                   for ti from 0 below tlen
+                   when (char-equal (char query qi) (char text ti))
+                     do (unless first-pos (setf first-pos ti))
+                        (when (= ti (1+ prev-pos)) (incf consec))
+                        (when (or (zerop ti) (%word-boundary-char-p (char text (1- ti))))
+                          (incf boundary-hits))
+                        (setf prev-pos ti)
+                        (incf qi)
+                   when (= qi qlen)
+                     return (max 100
+                                 (- (+ 1000 (* 40 consec) (* 60 boundary-hits))
+                                    (min 400 first-pos)
+                                    (min 400 (- ti first-pos))))
+                   finally (return nil))))))))
+
+(defun %fuzzy-subseq-p (query text)
+  (not (null (%fuzzy-score query text))))
+
+(defun %kind-boost (kind)
+  (cond
+    ((string= kind "MODE")     500)
+    ((string= kind "PIN")      450)
+    ((string= kind "RECENT")   380)
+    ((string= kind "BUF")      350)
+    ((string= kind "S2-AGENT") 320)
+    ((string= kind "S2-TERM")  310)
+    ((string= kind "S2-SPACE") 280)
+    ((string= kind "S2-TAB")   270)
+    ((string= kind "NOTE")     250)
+    ((or (string= kind "SHELL") (string= kind "TERM")) 220)
+    ((string= kind "CMD")      200)
+    ((string= kind "ACT")      180)
+    ((or (string= kind "SYM") (string= kind "HDR") (string= kind "LINE")) 150)
+    ((string= kind "FILE")     100)
+    ((string= kind "GX-CMD")    50)
+    (t 0)))
+
 (defstruct jump-item
-  kind     ; "PIN" | "MODE" | "BUF" | "NOTE" | "SHELL" | "TERM" | "ACT"
+  kind     ; "PIN" | "MODE" | "RECENT" | "BUF" | "FILE" | "S2-TERM" | "S2-AGENT" | "S2-SPACE" | "S2-TAB" | "NOTE" | "SHELL" | "TERM" | "ACT" | "CMD" | "GX-CMD" | "SYM" | "HDR" | "LINE"
   label
   detail
   action)  ; thunk of 0 args
 
-(defstruct jump-state
-  app
-  items       ; currently filtered list of jump-item
-  selected    ; integer 0..n-1
-  bar         ; ui-vstack (visible-p nil when closed)
-  input       ; quick-jump-input
-  table)      ; viewport-table
+(defun %score-jump-item (query item)
+  (if (zerop (length query))
+      (+ 1 (%kind-boost (jump-item-kind item)))
+      (let* ((lscore (%fuzzy-score query (jump-item-label item)))
+             (dscore (let ((s (%fuzzy-score query (jump-item-detail item))))
+                       (and s (floor s 2))))
+             (kscore (let ((s (%fuzzy-score query (jump-item-kind item))))
+                       (and s (floor s 3))))
+             (best (cond
+                     ((and lscore dscore kscore) (max lscore dscore kscore))
+                     ((and lscore dscore) (max lscore dscore))
+                     ((and lscore kscore) (max lscore kscore))
+                     ((and dscore kscore) (max dscore kscore))
+                     (t (or lscore dscore kscore)))))
+        (when best
+          (+ best (%kind-boost (jump-item-kind item)))))))
 
-(defvar *jump-states* (make-hash-table :test #'eq :weakness :key))
-(defun %get-jump-state (app) (gethash app *jump-states*))
+;;; ---------------------------------------------------------------------------
+;;; Safe Runtime Side2 Discovery & Activation (Zero Load-Order Dependency)
+;;; ---------------------------------------------------------------------------
 
-(defun %fuzzy-subseq-p (query text)
-  (let ((qlen (length query)) (tlen (length text)))
-    (cond ((zerop qlen) t)
-          ((> qlen tlen) nil)
-          ((search query text :test #'char-equal) t)
-          (t
-           (loop with qi = 0
-                 for ti from 0 below tlen
-                 when (char-equal (char query qi) (char text ti))
-                   do (incf qi)
-                 when (= qi qlen) return t
-                 finally (return nil))))))
+(defun %s2-sym (pkg-name sym-name)
+  (let ((pkg (find-package pkg-name)))
+    (and pkg (find-symbol sym-name pkg))))
+
+(defun %s2-call (pkg-name sym-name &rest args)
+  (let ((sym (%s2-sym pkg-name sym-name)))
+    (when (and sym (fboundp sym))
+      (apply sym args))))
+
+(defun %s2-val (pkg-name sym-name &optional default)
+  (let ((sym (%s2-sym pkg-name sym-name)))
+    (if (and sym (boundp sym))
+        (symbol-value sym)
+        default)))
+
+(defun %short-text (str max-len)
+  (if (not (stringp str))
+      ""
+      (let* ((clean (substitute-if #\Space (lambda (ch) (or (char= ch #\Newline) (char= ch #\Return) (char= ch #\Tab)))
+                                   str))
+             (trimmed (string-trim '(#\Space) clean)))
+        (if (> (length trimmed) max-len)
+            (concatenate 'string (subseq trimmed 0 (max 1 (1- max-len))) "…")
+            trimmed))))
+
+(defun %find-side2-mc-app (app)
+  "Locate the active Side2 mission-control-app embedded in APP or in the session window."
+  (let ((mounted (%s2-val :generix.side2-ui "*MOUNTED-CONTROLS*" nil))
+        (root (and app (ui-app-root app))))
+    (or (when (and mounted root)
+          (dolist (view mounted)
+            (when (eq (ui-root-of view) root)
+              (return (%s2-call :generix.side2-ui "EMBEDDED-CONTROL" view)))))
+        (let* ((sess (ignore-errors (current-session)))
+               (win (and sess (fboundp 'generix.session:session-side2-win)
+                         (generix.session:session-side2-win sess))))
+          (when (and win (native-window-live-p win))
+            (native-window-app win))))))
+
+(defun %open-side2-workspace (app)
+  "Switch Workbench to :side2 mode if registered, else open Side2 Mission Control.
+Returns the live mission-control-app if available."
+  (if (find-workbench-mode :side2)
+      (progn
+        (select-mode app :side2)
+        (%find-side2-mc-app app))
+      (let ((win (ignore-errors (invoke-command 'open-side2-mission-control nil))))
+        (or (and win (typep win 'native-lisp-window) (native-window-app win))
+            (%find-side2-mc-app app)))))
+
+(defun %activate-side2-terminal (app terminal &key agent)
+  (let ((mc (%open-side2-workspace app)))
+    (when mc
+      (cond
+        (terminal
+         (let ((tc-sym (%s2-sym :generix.side2-ui "TERM-CHOICE"))
+               (lt-sym (%s2-sym :generix.side2-ui "LAST-TAB"))
+               (term-tab (%s2-val :generix.side2-ui "*TERMINAL-TAB*" 4))
+               (tabs (%s2-call :generix.side2-ui "WIDGET" mc :tabs)))
+           (when (and tc-sym (slot-exists-p mc tc-sym))
+             (setf (slot-value mc tc-sym) terminal))
+           (when tabs
+             (setf (ui-selected-index tabs) term-tab))
+           (when (and lt-sym (slot-exists-p mc lt-sym))
+             (setf (slot-value mc lt-sym) term-tab))
+           (ignore-errors (%s2-call :generix.side2-ui "REFRESH-TERMINAL" mc))
+           (ignore-errors (%s2-call :generix.side2-ui "FOCUS-TERMINAL" mc))))
+        (agent
+         (let ((tabs (%s2-call :generix.side2-ui "WIDGET" mc :tabs)))
+           (when tabs (setf (ui-selected-index tabs) 0))
+           (ignore-errors (%s2-call :generix.side2-ui "DESCRIBE-SELECTION" mc agent)))))))
+  t)
+
+(defun %activate-side2-space (app space)
+  (ignore-errors (%s2-call :generix.side2 "SIDE2-SELECT-SPACE" space))
+  (let ((mc (%open-side2-workspace app)))
+    (when mc
+      (ignore-errors (%s2-call :generix.side2-ui "PICK-TREE-ROW" mc space))))
+  t)
+
+(defun %activate-side2-tab (app tab)
+  (ignore-errors (%s2-call :generix.side2 "SIDE2-SELECT-TAB" tab))
+  (let ((mc (%open-side2-workspace app)))
+    (when mc
+      (ignore-errors (%s2-call :generix.side2-ui "PICK-TREE-ROW" mc tab))
+      (let* ((panes (%s2-call :generix.side2 "SIDE2-TAB-PANES" tab))
+             (pane (or (find-if (lambda (p) (%s2-call :generix.side2 "SIDE2-PANE-ACTIVE-P" p)) panes)
+                       (first panes)))
+             (term (and pane (%s2-call :generix.side2 "SIDE2-PANE-TERMINAL" pane)))
+             (tc-sym (%s2-sym :generix.side2-ui "TERM-CHOICE")))
+        (when (and term tc-sym (slot-exists-p mc tc-sym))
+          (setf (slot-value mc tc-sym) term)))))
+  t)
+
+(defun %toggle-side2-terminal-focus-cmd (app)
+  (let ((mc (or (%find-side2-mc-app app) (%open-side2-workspace app))))
+    (if mc
+        (progn
+          (%s2-call :generix.side2-ui "TOGGLE-SIDE2-TERMINAL-FOCUS" mc)
+          t)
+        (progn
+          (status app "Side2 Mission Control is not active")
+          nil))))
+
+(defun %collect-side2-candidates (app add-fn)
+  "Discover live Side2 terminals, agents, spaces, and tabs without load-order dependencies."
+  (let ((daemons (ignore-errors (%s2-call :generix.side2 "SIDE2-DAEMONS"))))
+    (dolist (daemon daemons)
+      (when (ignore-errors (%s2-call :generix.side2 "SIDE2-DAEMON-LIVE-P" daemon))
+        (let* ((ep (%s2-call :generix.side2 "SIDE2-DAEMON-ENDPOINT" daemon))
+               (host (or (and ep (%s2-call :generix.side2 "ENDPOINT-NAME" ep))
+                         (format nil "daemon-~A" (%s2-call :generix.side2 "SIDE2-DAEMON-ID" daemon)))))
+          ;; Live Side2 Agents
+          (dolist (agent (%s2-call :generix.side2 "SIDE2-DAEMON-AGENTS" daemon))
+            (let* ((ag agent)
+                   (aname (or (%s2-call :generix.side2 "SIDE2-AGENT-NAME" ag)
+                              (format nil "Agent #~A" (%s2-call :generix.side2 "SIDE2-OBJECT-ID" ag))))
+                   (astate (%s2-call :generix.side2 "SIDE2-AGENT-STATE" ag))
+                   (st-lbl (or (%s2-call :generix.side2 "AGENT-STATE-LABEL" astate)
+                               (string-downcase (princ-to-string astate))))
+                   (adetail (%s2-call :generix.side2 "SIDE2-AGENT-DETAIL" ag))
+                   (aterm (%s2-call :generix.side2 "SIDE2-AGENT-TERMINAL" ag)))
+              (funcall add-fn "S2-AGENT" aname
+                       (if (and (stringp adetail) (plusp (length adetail)))
+                           (format nil "~A · ~A · @~A" st-lbl (%short-text adetail 36) host)
+                           (format nil "~A · @~A" st-lbl host))
+                       (lambda () (%activate-side2-terminal app aterm :agent ag)))))
+          ;; Live Side2 Terminals
+          (dolist (term (%s2-call :generix.side2 "SIDE2-DAEMON-TERMINALS" daemon))
+            (let* ((tm term)
+                   (tid (%s2-call :generix.side2 "SIDE2-OBJECT-ID" tm))
+                   (ag (%s2-call :generix.side2 "SIDE2-TERMINAL-AGENT" tm))
+                   (pane (%s2-call :generix.side2 "SIDE2-TERMINAL-PANE" tm))
+                   (aname (and ag (%s2-call :generix.side2 "SIDE2-AGENT-NAME" ag)))
+                   (astate (and ag (%s2-call :generix.side2 "SIDE2-AGENT-STATE" ag)))
+                   (pname (and pane (%s2-call :generix.side2 "SIDE2-PANE-NAME" pane)))
+                   (pcwd (and pane (%s2-call :generix.side2 "SIDE2-PANE-CWD" pane)))
+                   (alive (%s2-call :generix.side2 "SIDE2-TERMINAL-ALIVE-P" tm))
+                   (label (cond
+                            ((and (stringp aname) (plusp (length aname)))
+                             (format nil "~A (term #~A)" aname tid))
+                            ((and (stringp pname) (plusp (length pname)))
+                             (format nil "~A (term #~A)" pname tid))
+                            (t (format nil "Terminal #~A" tid))))
+                   (state-str (if astate
+                                  (or (%s2-call :generix.side2 "AGENT-STATE-LABEL" astate)
+                                      (string-downcase (princ-to-string astate)))
+                                  (if alive "alive" "exited"))))
+              (funcall add-fn "S2-TERM" label
+                       (if (and (stringp pcwd) (plusp (length pcwd)))
+                           (format nil "~A · ~A · @~A" state-str (%short-text pcwd 32) host)
+                           (format nil "~A · @~A" state-str host))
+                       (lambda () (%activate-side2-terminal app tm :agent ag)))))
+          ;; Live Side2 Spaces & Tabs
+          (dolist (space (%s2-call :generix.side2 "SIDE2-DAEMON-SPACES" daemon))
+            (let* ((sp space)
+                   (sname (or (%s2-call :generix.side2 "SIDE2-SPACE-NAME" sp)
+                              (format nil "Space #~A" (%s2-call :generix.side2 "SIDE2-OBJECT-ID" sp))))
+                   (scwd (%s2-call :generix.side2 "SIDE2-SPACE-CWD" sp)))
+              (funcall add-fn "S2-SPACE" sname
+                       (if (and (stringp scwd) (plusp (length scwd)))
+                           (format nil "~A · @~A" (%short-text scwd 36) host)
+                           (format nil "@~A" host))
+                       (lambda () (%activate-side2-space app sp)))
+              (dolist (tab (%s2-call :generix.side2 "SIDE2-SPACE-TABS" sp))
+                (let* ((tb tab)
+                       (tname (or (%s2-call :generix.side2 "SIDE2-TAB-TITLE" tb)
+                                  (format nil "Tab #~A" (%s2-call :generix.side2 "SIDE2-OBJECT-ID" tb)))))
+                  (funcall add-fn "S2-TAB" tname
+                           (format nil "~A · @~A" sname host)
+                           (lambda () (%activate-side2-tab app tb))))))))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Buffer Symbols (@) & Go-To-Line (:) Helpers
+;;; ---------------------------------------------------------------------------
+
+(defun %active-editor-view (app)
+  (let ((nview (widget app :note-view)))
+    (if (and (eq :notes (workbench-mode app)) nview (ui-visible-p nview) (slot-boundp nview 'buffer))
+        nview
+        (let ((code (workbench-code app)))
+          (when (and code (slot-boundp code 'buffer))
+            code)))))
+
+(defun %jump-to-buffer-line (app view line-1based)
+  (when (and view (slot-boundp view 'buffer))
+    (let* ((buf (code-buffer view))
+           (lines (ed:buffer-lines buf))
+           (max-idx (max 0 (1- (length lines))))
+           (target-idx (max 0 (min max-idx (1- line-1based)))))
+      (if (eq view (workbench-code app))
+          (unless (eq :code (workbench-mode app)) (select-mode app :code))
+          (unless (eq :notes (workbench-mode app)) (select-mode app :notes)))
+      (setf (ed:buffer-cursor-line buf) target-idx
+            (ed:buffer-cursor-col buf) 0)
+      (reveal-cursor view)
+      (ui-focus (ui-app-root app) view)
+      (status app (format nil "~A · line ~D" (ed:buffer-name buf) (1+ target-idx)))
+      t)))
+
+(defparameter *symbol-def-prefixes*
+  '(("(defun "                 . "defun")
+    ("(defmethod "             . "defmethod")
+    ("(defclass "              . "defclass")
+    ("(defstruct "             . "defstruct")
+    ("(defmacro "              . "defmacro")
+    ("(defvar "                . "defvar")
+    ("(defparameter "          . "defparameter")
+    ("(defconstant "           . "defconstant")
+    ("(defgeneric "            . "defgeneric")
+    ("(define-command "        . "define-command")
+    ("(define-setting "        . "define-setting")
+    ("(define-protocol "       . "define-protocol")
+    ("(define-application "    . "define-application")
+    ("(define-workbench-mode " . "define-workbench-mode")
+    ("(define-workbench-drawer " . "define-workbench-drawer")))
+
+(defun %extract-def-symbol-name (line start)
+  "Extract the symbol name from LINE beginning at START (after '(def... ')."
+  (let* ((len (length line))
+         (i (loop for p from start below len
+                  while (member (char line p) '(#\Space #\Tab))
+                  finally (return p))))
+    (when (< i len)
+      (if (char= (char line i) #\()
+          ;; Handle (setf name) or (struct-name (:options ...))
+          (let* ((inner-start (1+ i))
+                 (end-paren (position #\) line :start inner-start)))
+            (if (and (>= (- len inner-start) 5)
+                     (string-equal "setf " line :start2 inner-start :end2 (+ inner-start 5)))
+                (let ((close (or end-paren len)))
+                  (string-trim '(#\Space #\Tab) (subseq line i (min len (1+ close)))))
+                (let ((tok-end (or (position-if (lambda (ch) (member ch '(#\Space #\Tab #\( #\) #\;)))
+                                                line :start inner-start)
+                                   len)))
+                  (when (> tok-end inner-start)
+                    (subseq line inner-start tok-end)))))
+          (let ((tok-end (or (position-if (lambda (ch) (member ch '(#\Space #\Tab #\( #\) #\;)))
+                                          line :start i)
+                             len)))
+            (when (> tok-end i)
+              (subseq line i tok-end)))))))
+
+(defun %collect-buffer-symbol-candidates (app)
+  (let ((view (%active-editor-view app))
+        (out nil))
+    (when view
+      (let* ((buf (code-buffer view))
+             (lines (ed:buffer-lines buf)))
+        (loop for idx from 0 below (length lines)
+              for raw = (aref lines idx)
+              for trimmed = (string-left-trim '(#\Space #\Tab) raw)
+              for tlen = (length trimmed)
+              when (plusp tlen) do
+                (cond
+                  ;; Top-level Lisp definitions
+                  ((char= (char trimmed 0) #\()
+                   (dolist (entry *symbol-def-prefixes*)
+                     (let* ((pref (car entry))
+                            (plen (length pref)))
+                       (when (and (> tlen plen)
+                                  (string-equal pref trimmed :end2 plen))
+                         (let ((sym-name (%extract-def-symbol-name trimmed plen))
+                               (line-num (1+ idx))
+                               (kind-name (cdr entry))
+                               (target-view view))
+                           (when (and sym-name (plusp (length sym-name)))
+                             (push (make-jump-item
+                                    :kind "SYM"
+                                    :label sym-name
+                                    :detail (format nil "~A · line ~D" kind-name line-num)
+                                    :action (lambda () (%jump-to-buffer-line app target-view line-num)))
+                                   out)))
+                         (return)))))
+                  ;; Markdown headings (# .. ###### followed by space)
+                  ((char= (char trimmed 0) #\#)
+                   (let ((hashes (loop for p from 0 below (min 6 tlen)
+                                       while (char= (char trimmed p) #\#)
+                                       count t)))
+                     (when (and (plusp hashes)
+                                (< hashes tlen)
+                                (char= (char trimmed hashes) #\Space))
+                       (let ((heading (string-trim '(#\Space #\Tab #\#) (subseq trimmed hashes)))
+                             (line-num (1+ idx))
+                             (target-view view))
+                         (when (plusp (length heading))
+                           (push (make-jump-item
+                                  :kind "HDR"
+                                  :label heading
+                                  :detail (format nil "H~D · line ~D" hashes line-num)
+                                  :action (lambda () (%jump-to-buffer-line app target-view line-num)))
+                                 out))))))))))
+    (nreverse out)))
+
+(defun %collect-line-jump-candidates (app query)
+  (let* ((view (%active-editor-view app))
+         (buf (and view (code-buffer view)))
+         (lines (and buf (ed:buffer-lines buf)))
+         (total (if lines (length lines) 0))
+         (parsed (when (plusp (length query))
+                   (ignore-errors (parse-integer query :junk-allowed t)))))
+    (cond
+      ((null buf)
+       (list (make-jump-item :kind "LINE" :label "No active buffer" :detail "" :action (lambda () nil))))
+      ((and (integerp parsed) (plusp parsed))
+       (let* ((target (max 1 (min (max 1 total) parsed)))
+              (preview (if (plusp total) (%short-text (aref lines (1- target)) 44) ""))
+              (target-view view))
+         (list (make-jump-item
+                :kind "LINE"
+                :label (format nil "Go to line ~D" target)
+                :detail (format nil "~A (1..~D) · ~A" (ed:buffer-name buf) total preview)
+                :action (lambda () (%jump-to-buffer-line app target-view target))))))
+      (t
+       (let ((cur (1+ (ed:buffer-cursor-line buf)))
+             (target-view view))
+         (list (make-jump-item
+                :kind "LINE"
+                :label (format nil "Type line number (1..~D)" (max 1 total))
+                :detail (format nil "~A · currently line ~D" (ed:buffer-name buf) cur)
+                :action (lambda () (%jump-to-buffer-line app target-view cur)))))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Command Catalog (> prefix / Ctrl+Shift+P) & Universal Candidates
+;;; ---------------------------------------------------------------------------
+
+(defun %apply-font-scale-safe (app px)
+  (if (fboundp 'workbench-apply-font-scale)
+      (funcall 'workbench-apply-font-scale app px)
+      (progn
+        (setf (setting-value :ui-font-size :by :workbench) (max 9 (min 22 px)))
+        (ed:editor-set-font-size (workbench-code app) px)
+        (refresh-zoom-label (workbench-code app))
+        (ui-invalidate (ui-app-root app) :layout t))))
+
+(defun %switch-theme-safe (app theme-kw label)
+  (handler-case
+      (progn
+        (generix.theme:switch-theme theme-kw)
+        (status app (format nil "Theme: ~A" label))
+        t)
+    (error (c) (status app (princ-to-string c)) nil)))
+
+(defun %collect-command-candidates (app)
+  (let ((out nil))
+    (flet ((cmd (label detail thunk)
+             (push (make-jump-item :kind "CMD" :label label :detail (or detail "") :action thunk) out)))
+      ;; Editor & File commands
+      (cmd "Open File…" "Buffers Drawer"
+           (lambda ()
+             (select-mode app :code)
+             (show-drawer app :buffers)
+             (when (widget app :path)
+               (ui-focus (ui-app-root app) (widget app :path)))))
+      (cmd "Save Buffer" "Ctrl+S"
+           (lambda ()
+             (let ((view (%active-editor-view app)))
+               (when view
+                 (handler-case
+                     (let ((saved (save-document app (code-buffer view))))
+                       (when saved (status app (format nil "Saved ~A" saved))))
+                   (error (c) (status app (princ-to-string c))))))))
+      (cmd "New Scratch Buffer" "Editor"
+           (lambda ()
+             (select-buffer app (ed:make-editor-buffer
+                                 :name (format nil "scratch-~D" (1+ (length (documents app))))))
+             (focus-workspace app)))
+      (cmd "Evaluate Form" "Ctrl+Enter"
+           (lambda () (select-mode app :code) (workbench-evaluate app :form)))
+      (cmd "Evaluate Buffer" "Ctrl+Shift+Enter"
+           (lambda () (select-mode app :code) (workbench-evaluate app :buffer)))
+      (cmd "Toggle Eval Target (Sandbox / Live)" "Editor"
+           (lambda ()
+             (setf (run-target app) (if (eq (run-target app) :sandbox) :live :sandbox))
+             (update-header app)
+             (status app (format nil "Eval target: ~A" (run-target app)))))
+      (cmd "Toggle Line Wrap" ":wrap / :nowrap"
+           (lambda ()
+             (let ((next (not (ed:editor-line-wrap-p))))
+               (setf (setting-value :editor-line-wrap :by :workbench) next)
+               (when (workbench-code app) (ui-invalidate (workbench-code app) :layout t))
+               (when (widget app :note-view) (ui-invalidate (widget app :note-view) :layout t))
+               (status app (if next "Line wrap enabled" "Line wrap disabled")))))
+      (cmd "Send to Lisp Shell (glish)" "Ctrl+Shift+G"
+           (lambda () (send-to-lisp-shell app)))
+      (cmd "Jump to Buffer Symbol (@)" "Ctrl+P @"
+           (lambda () (open-quick-jump app "@ ")))
+      (cmd "Go to Line (:)" "Ctrl+P :"
+           (lambda () (open-quick-jump app ":")))
+
+      ;; Layout & Chrome commands
+      (cmd "Toggle Mode Rail" "Ctrl+Shift+\\"
+           (lambda () (toggle-rail app)))
+      (cmd "Toggle Slim Rail" "Ctrl+Alt+B"
+           (lambda () (toggle-slim-rail app)))
+      (cmd "Cycle Mode Rail (Full / Slim / Hidden)" "Right-click RAIL"
+           (lambda () (cycle-rail-mode app)))
+      (cmd "Toggle Context Drawer" "Ctrl+\\"
+           (lambda () (toggle-drawer app)))
+      (cmd "Toggle Notes Sidebar" "Alt+P"
+           (lambda () (select-mode app :notes) (toggle-notes-sidebar app)))
+      (cmd "Toggle Zen Mode" "F11"
+           (lambda () (toggle-zen-mode app)))
+      (cmd "Pin / Unpin Current" "Rail Dock"
+           (lambda () (pin-current-context app)))
+      (cmd "Pop Out / Dock Super-Workbench" "Float / Tile"
+           (lambda ()
+             (if (overlay-p app)
+                 (dock-super-workbench nil)
+                 (pop-out-super-workbench nil))))
+
+      ;; Modes & Notes & Side2
+      (cmd "Open Settings" "Ctrl+8 / Ctrl+,"
+           (lambda () (select-mode app :settings)))
+      (cmd "Open Docs & Shortcuts" "Ctrl+4"
+           (lambda () (display-docs app :keymaps :clear-filter t)))
+      (cmd "New Note" "Notes"
+           (lambda () (select-mode app :notes) (new-note app)))
+      (cmd "Sync Notes Now" "Notes"
+           (lambda () (select-mode app :notes) (sync-notes-now app)))
+      (cmd "Toggle Side2 Terminal Focus" "Side2 · Ctrl+Shift+F"
+           (lambda () (%toggle-side2-terminal-focus-cmd app)))
+      (cmd "Open Side2 Mission Control" "Side2"
+           (lambda () (%open-side2-workspace app)))
+
+      ;; Themes
+      (cmd "Switch Theme: Crimson" "Motif Crimson"
+           (lambda () (%switch-theme-safe app :motif-crimson "Crimson")))
+      (cmd "Switch Theme: Indigo" "Motif Indigo"
+           (lambda () (%switch-theme-safe app :motif-indigo "Indigo")))
+      (cmd "Switch Theme: Obsidian" "Motif Obsidian"
+           (lambda () (%switch-theme-safe app :motif-obsidian "Obsidian")))
+      (cmd "Switch Theme: Broica" "Motif Broica"
+           (lambda () (%switch-theme-safe app :motif-broica "Broica")))
+      (cmd "Switch Theme: Parchment" "Motif Parchment"
+           (lambda () (%switch-theme-safe app :motif-parchment "Parchment")))
+
+      ;; Font Scale Presets
+      (cmd "Font Scale: Compact 11" "11px all elements"
+           (lambda () (%apply-font-scale-safe app 11)))
+      (cmd "Font Scale: Standard 13" "13px all elements"
+           (lambda () (%apply-font-scale-safe app 13)))
+      (cmd "Font Scale: Comfort 15" "15px all elements"
+           (lambda () (%apply-font-scale-safe app 15)))
+      (cmd "Font Scale: Large 18" "18px all elements"
+           (lambda () (%apply-font-scale-safe app 18)))
+
+      ;; Workspace Root & Index & State
+      (cmd "Set Workspace Root" "Use active buffer directory"
+           (lambda ()
+             (let* ((view (%active-editor-view app))
+                    (path (and view (ed:buffer-pathname (code-buffer view)))))
+               (if path
+                   (set-workbench-workspace-root (uiop:pathname-directory-pathname path) app)
+                   (set-workbench-workspace-root (workbench-workspace-root) app)))))
+      (cmd "Refresh File Index" (namestring (workbench-workspace-root))
+           (lambda ()
+             (let ((files (refresh-workspace-file-index)))
+               (status app (format nil "Indexed ~D files in ~A"
+                                   (length files) (namestring (workbench-workspace-root)))))))
+      (cmd "Save Workbench State" "workbench-state.sexp"
+           (lambda ()
+             (let ((saved (save-workbench-state app)))
+               (status app (if saved (format nil "Saved state: ~A" (file-namestring saved))
+                               "Failed to save Workbench state")))))
+      (cmd "Reset Workbench Settings" "Defaults (13px)"
+           (lambda ()
+             (when (fboundp 'workbench-reset-settings)
+               (funcall 'workbench-reset-settings app)))))
+
+    ;; Registered Generix desktop commands (list-commands)
+    (dolist (cd (list-commands))
+      (let* ((cname (command-name cd))
+             (args (command-arg-specs cd))
+             (argc (length args))
+             (hint (command-keybinding-hint cd))
+             (doc (or (command-documentation cd) "")))
+        (when (<= argc 1)
+          (push (make-jump-item
+                 :kind "GX-CMD"
+                 :label (string-downcase (symbol-name cname))
+                 :detail (if (and (stringp hint) (plusp (length hint)))
+                             (format nil "~A · ~A" hint (%short-text doc 44))
+                             (%short-text doc 52))
+                 :action (let ((sym cname) (n argc))
+                           (lambda ()
+                             (handler-case
+                                 (if (zerop n)
+                                     (invoke-command sym)
+                                     (invoke-command sym nil))
+                               (error (c) (status app (princ-to-string c)))))))
+                out))))
+    (nreverse out)))
 
 (defun %collect-jump-candidates (app)
-  (let ((out nil))
+  "Collect universal Quick-Jump candidates (Pins, Modes, Buffers, Recent Files,
+Notes, Side2 objects, local Shell/Terminal tabs, Workspace Files, Actions)."
+  (let ((out nil)
+        (seen-paths (make-hash-table :test #'equal)))
     (flet ((add (kind label detail thunk)
              (push (make-jump-item :kind kind :label label :detail (or detail "") :action thunk) out)))
       ;; 1. Pinned items
@@ -55,18 +776,41 @@ When NIL, uses XDG_CONFIG_HOME/generix/workbench-state.sexp.")
                (lambda () (select-mode app id)))))
       ;; 3. Open Editor buffers
       (dolist (buf (documents app))
-        (let ((b buf))
+        (let* ((b buf)
+               (p (ed:buffer-pathname b))
+               (ns (and p (namestring p))))
+          (when ns (setf (gethash ns seen-paths) t))
           (add "BUF" (ed:buffer-name b)
-               (if (ed:buffer-pathname b) (namestring (ed:buffer-pathname b)) "buffer")
-               (lambda () (select-buffer app b)))))
-      ;; 4. Notes pages (when notebook loaded)
+               (or ns "buffer")
+               (lambda ()
+                 (select-buffer app b)
+                 (focus-workspace app)))))
+      ;; 4. Recent Files
+      (dolist (rpath *workbench-recent-files*)
+        (let ((rp rpath))
+          (setf (gethash rp seen-paths) t)
+          (add "RECENT"
+               (or (file-namestring (pathname rp)) rp)
+               rp
+               (lambda ()
+                 (handler-case
+                     (progn
+                       (open-document app rp)
+                       (focus-workspace app))
+                   (error (c) (status app (princ-to-string c))))))))
+      ;; 5. Notes pages (when notebook loaded)
       (when (notes-model app)
         (let ((state (notes-model app)))
           (dolist (page (append (local-pages state) (remote-pages state)))
             (let ((pg page))
               (add "NOTE" (page-title pg) (or (page-id pg) "note")
-                   (lambda () (select-mode app :notes) (visit-note app pg)))))))
-      ;; 5. Live Lisp Shell & Terminal tabs
+                   (lambda ()
+                     (select-mode app :notes)
+                     (visit-note app pg)
+                     (focus-workspace app)))))))
+      ;; 6. Live Side2 Terminals, Agents, Spaces & Tabs
+      (%collect-side2-candidates app #'add)
+      ;; 7. Live local Lisp Shell & Terminal tabs
       (dolist (kind '(:lisp-shell :terminal))
         (let ((host (%get-term-host app kind)))
           (when host
@@ -75,8 +819,25 @@ When NIL, uses XDG_CONFIG_HOME/generix/workbench-state.sexp.")
                 (add (if (eq k :lisp-shell) "SHELL" "TERM")
                      (%tab-display-title tab)
                      (or (term-tab-cwd tab) "")
-                     (lambda () (select-mode app k) (select-terminal-tab h i))))))))
-      ;; 6. Workbench actions
+                     (lambda ()
+                       (select-mode app k)
+                       (select-terminal-tab h i)
+                       (focus-workspace app))))))))
+      ;; 8. Project Files on disk under workspace root (lazy cached scan)
+      (dolist (entry (%ensure-workspace-file-index))
+        (let ((rel (car entry))
+              (full (cdr entry)))
+          (unless (gethash full seen-paths)
+            (add "FILE"
+                 (or (file-namestring (pathname full)) rel)
+                 rel
+                 (lambda ()
+                   (handler-case
+                       (progn
+                         (open-document app full)
+                         (focus-workspace app))
+                     (error (c) (status app (princ-to-string c)))))))))
+      ;; 9. Quick Workbench Actions
       (add "ACT" "Toggle Mode Rail" "Ctrl+Shift+\\" (lambda () (toggle-rail app)))
       (add "ACT" "Toggle Slim Icon Rail" "Ctrl+Alt+B" (lambda () (toggle-slim-rail app)))
       (add "ACT" "Toggle Context Drawer" "Ctrl+\\" (lambda () (toggle-drawer app)))
@@ -87,30 +848,82 @@ When NIL, uses XDG_CONFIG_HOME/generix/workbench-state.sexp.")
       (add "ACT" "Open Workbench Settings" "Ctrl+8 / Ctrl+," (lambda () (select-mode app :settings))))
     (nreverse out)))
 
-(defun %refresh-jump-matches (state)
+;;; ---------------------------------------------------------------------------
+;;; Quick-Jump Palette Widget & Prefix Dispatch
+;;; ---------------------------------------------------------------------------
+
+(defstruct jump-state
+  app
+  items            ; currently ranked & capped list of jump-item (max 12)
+  selected         ; integer 0..n-1
+  bar              ; quick-jump-frame (ui-vstack, visible-p nil when closed)
+  badge            ; toolbar-badge
+  input            ; quick-jump-input
+  table            ; viewport-table
+  suppress-refresh)
+
+(defvar *jump-states* (make-hash-table :test #'eq :weakness :key))
+(defun %get-jump-state (app) (gethash app *jump-states*))
+
+(defparameter *quick-jump-max-results* 12)
+
+(defun %parse-palette-query (raw)
+  "Return (VALUES MODE QUERY) where MODE is :ALL, :COMMANDS, :SYMBOLS, or :LINE."
+  (let ((trimmed (string-left-trim '(#\Space #\Tab) (or raw ""))))
+    (cond
+      ((and (plusp (length trimmed)) (char= (char trimmed 0) #\>))
+       (values :commands (string-trim '(#\Space #\Tab) (subseq trimmed 1))))
+      ((and (plusp (length trimmed)) (char= (char trimmed 0) #\@))
+       (values :symbols (string-trim '(#\Space #\Tab) (subseq trimmed 1))))
+      ((and (plusp (length trimmed)) (char= (char trimmed 0) #\:))
+       (values :line (string-trim '(#\Space #\Tab) (subseq trimmed 1))))
+      (t
+       (values :all (string-trim '(#\Space #\Tab) trimmed))))))
+
+(defun %palette-badge-label (mode)
+  (ecase mode
+    (:all      "QUICK JUMP")
+    (:commands "COMMANDS >")
+    (:symbols  "SYMBOLS @")
+    (:line     "GO TO LINE :")))
+
+(defun %render-jump-table (state)
   (let* ((app (jump-state-app state))
-         (query (string-trim '(#\Space #\Tab) (ui-value (jump-state-input state))))
-         (all (%collect-jump-candidates app))
-         (matched (loop for item in all
-                        when (or (zerop (length query))
-                                 (%fuzzy-subseq-p query (jump-item-label item))
-                                 (%fuzzy-subseq-p query (jump-item-kind item))
-                                 (%fuzzy-subseq-p query (jump-item-detail item)))
-                          collect item))
-         (capped (subseq matched 0 (min 8 (length matched))))
-         (sel (if capped (max 0 (min (1- (length capped)) (jump-state-selected state))) 0)))
-    (setf (jump-state-items state) capped
-          (jump-state-selected state) sel
+         (items (jump-state-items state))
+         (sel (if items (max 0 (min (1- (length items)) (jump-state-selected state))) 0)))
+    (setf (jump-state-selected state) sel
           (ui-rows (jump-state-table state))
-          (loop for item in capped for idx from 0
+          (loop for item in items for idx from 0
                 collect (list item
                               (if (= idx sel) (format nil "▶ ~A" (jump-item-kind item))
                                   (format nil "  ~A" (jump-item-kind item)))
                               (jump-item-label item)
                               (jump-item-detail item))))
-    (when capped
-      (setf (ui-value (jump-state-table state)) (nth sel capped)))
+    (when items
+      (setf (ui-value (jump-state-table state)) (nth sel items)))
     (ui-invalidate (ui-app-root app) :layout t)))
+
+(defun %refresh-jump-matches (state)
+  (let ((app (jump-state-app state)))
+    (multiple-value-bind (mode query) (%parse-palette-query (ui-value (jump-state-input state)))
+      (let ((badge (jump-state-badge state))
+            (blabel (%palette-badge-label mode)))
+        (when (and badge (not (equal blabel (ui-label-text badge))))
+          (setf (ui-label-text badge) blabel)))
+      (let* ((candidates (ecase mode
+                           (:all      (%collect-jump-candidates app))
+                           (:commands (%collect-command-candidates app))
+                           (:symbols  (%collect-buffer-symbol-candidates app))
+                           (:line     (%collect-line-jump-candidates app query))))
+             (ranked (if (eq mode :line)
+                         candidates
+                         (let ((scored (loop for item in candidates
+                                             for sc = (%score-jump-item query item)
+                                             when sc collect (cons sc item))))
+                           (mapcar #'cdr (stable-sort scored #'> :key #'car)))))
+             (capped (subseq ranked 0 (min *quick-jump-max-results* (length ranked)))))
+        (setf (jump-state-items state) capped)
+        (%render-jump-table state)))))
 
 (defun %close-quick-jump (state &key (restore-focus t))
   (setf (ui-visible-p (jump-state-bar state)) nil)
@@ -131,7 +944,7 @@ When NIL, uses XDG_CONFIG_HOME/generix/workbench-state.sexp.")
 (defmethod (setf ui-value) :after (val (field quick-jump-input))
   (declare (ignore val))
   (let ((st (jump-input-state field)))
-    (when (and st (ui-visible-p (jump-state-bar st)))
+    (when (and st (not (jump-state-suppress-refresh st)) (ui-visible-p (jump-state-bar st)))
       (setf (jump-state-selected st) 0)
       (%refresh-jump-matches st))))
 
@@ -149,13 +962,13 @@ When NIL, uses XDG_CONFIG_HOME/generix/workbench-state.sexp.")
        (when (jump-state-items st)
          (setf (jump-state-selected st)
                (mod (1- (jump-state-selected st)) (length (jump-state-items st))))
-         (%refresh-jump-matches st))
+         (%render-jump-table st))
        t)
       ((and (= state 1) (= ks #xFF54)) ; Down
        (when (jump-state-items st)
          (setf (jump-state-selected st)
                (mod (1+ (jump-state-selected st)) (length (jump-state-items st))))
-         (%refresh-jump-matches st))
+         (%render-jump-table st))
        t)
       (t (call-next-method)))))
 
@@ -170,17 +983,19 @@ When NIL, uses XDG_CONFIG_HOME/generix/workbench-state.sexp.")
 
 (defmethod build-quick-jump-bar ((app workbench-app))
   (let* ((st (make-jump-state :app app :selected 0))
+         (badge (control app 'toolbar-badge :quick-jump-badge :text "QUICK JUMP"))
          (input (control app 'quick-jump-input :quick-jump-input :state st :value "" :weight 1))
          (table (control app 'viewport-table :quick-jump-results
                          :headers '("Type" "Target" "Details")
                          :action (lambda (n) (%activate-jump-item st (ui-value n)))))
          (bar (control app 'quick-jump-frame :quick-jump-bar :visible-p nil :padding 6 :gap 4
-                       :children (list (strip (control app 'toolbar-badge :quick-jump-badge :text "QUICK JUMP")
+                       :children (list (strip badge
                                               input
                                               (button "×" (lambda () (%close-quick-jump st))
                                                       :id :quick-jump-close :hint "Esc · close Quick-Jump"))
                                        table))))
     (setf (jump-state-bar st) bar
+          (jump-state-badge st) badge
           (jump-state-input st) input
           (jump-state-table st) table
           (gethash app *jump-states*) st)
@@ -190,19 +1005,255 @@ When NIL, uses XDG_CONFIG_HOME/generix/workbench-state.sexp.")
   (let ((st (%get-jump-state app)))
     (and st (ui-visible-p (jump-state-bar st)) t)))
 
+(defmethod open-quick-jump ((app workbench-app) &optional (initial-query ""))
+  (let ((st (%get-jump-state app)))
+    (when st
+      (let ((input (jump-state-input st))
+            (query (or initial-query "")))
+        (setf (jump-state-suppress-refresh st) t)
+        (unwind-protect
+             (progn
+               (setf (ui-visible-p (jump-state-bar st)) t
+                     (jump-state-selected st) 0
+                     (ui-value input) query)
+               (generix.ui::text-move input (length query) nil))
+          (setf (jump-state-suppress-refresh st) nil))
+        (%refresh-jump-matches st)
+        (ui-focus (ui-app-root app) input)
+        (generix.jewel:jewel-sound :click))
+      (quick-jump-open-p app))))
+
+(defmethod open-command-palette ((app workbench-app))
+  (open-quick-jump app "> "))
+
 (defmethod toggle-quick-jump ((app workbench-app))
   (let ((st (%get-jump-state app)))
     (when st
       (if (ui-visible-p (jump-state-bar st))
           (%close-quick-jump st)
-          (progn
-            (setf (ui-visible-p (jump-state-bar st)) t
-                  (jump-state-selected st) 0
-                  (ui-value (jump-state-input st)) "")
-            (%refresh-jump-matches st)
-            (ui-focus (ui-app-root app) (jump-state-input st))
-            (generix.jewel:jewel-sound :click)))
+          (open-quick-jump app ""))
       (quick-jump-open-p app))))
+
+;;; ---------------------------------------------------------------------------
+;;; Inline Waiting-Agent Attention Strip (STRICT 0 B Idle Allocation)
+;;; ---------------------------------------------------------------------------
+
+(defstruct attention-state
+  app
+  bar               ; attention-strip-bar (ui-hstack, visible-p nil by default)
+  badge             ; toolbar-badge
+  opt-buttons       ; simple-vector of 3 help-button widgets
+  prompt            ; active side2-prompt currently displayed, or NIL
+  dismissed-prompts ; list of side2-prompt objects dismissed by user
+  (generation -1 :type fixnum)
+  has-prompts-p     ; T while side2-open-prompts was non-empty on last check
+  on-prompts-p)     ; T while user was viewing Side2's Prompts tab
+
+(defvar *attention-states* (make-hash-table :test #'eq :weakness :key))
+(defun %get-attention-state (app) (gethash app *attention-states*))
+
+;; Cached Side2 symbols so steady-state idle polling does zero find-package /
+;; find-symbol calls and allocates strictly 0 bytes.
+(defvar *s2-gen-sym* :unset)
+(defvar *s2-mounted-controls-sym* :unset)
+(defvar *s2-embedded-control-sym* :unset)
+(defvar *s2-ui-widget-sym* :unset)
+
+(defun %resolve-s2-idle-syms ()
+  (when (eq *s2-gen-sym* :unset)
+    (let* ((pkg (find-package :generix.side2))
+           (sym (and pkg (find-symbol "SIDE2-MODEL-GENERATION" pkg))))
+      (setf *s2-gen-sym* (and sym (fboundp sym) sym))))
+  (when (eq *s2-mounted-controls-sym* :unset)
+    (let ((pkg (find-package :generix.side2-ui)))
+      (setf *s2-mounted-controls-sym* (and pkg (find-symbol "*MOUNTED-CONTROLS*" pkg))
+            *s2-embedded-control-sym* (and pkg (find-symbol "EMBEDDED-CONTROL" pkg))
+            *s2-ui-widget-sym*        (and pkg (find-symbol "WIDGET" pkg)))))
+  *s2-gen-sym*)
+
+(defun %viewing-side2-prompts-tab-p (app)
+  "0 B allocation check: true iff APP is in :side2 mode on the Prompts tab (index 2)."
+  (when (eq :side2 (workbench-mode app))
+    (let ((mc-sym *s2-mounted-controls-sym*)
+          (emb-sym *s2-embedded-control-sym*)
+          (w-sym *s2-ui-widget-sym*))
+      (when (and mc-sym (boundp mc-sym) emb-sym (fboundp emb-sym) w-sym (fboundp w-sym))
+        (let ((root (ui-app-root app)))
+          (dolist (view (symbol-value mc-sym))
+            (when (eq (ui-root-of view) root)
+              (let* ((mc (funcall emb-sym view))
+                     (tabs (and mc (funcall w-sym mc :tabs))))
+                (return-from %viewing-side2-prompts-tab-p
+                  (and tabs (eql 2 (ui-selected-index tabs))))))))))))
+
+(defclass attention-strip-bar (ui-hstack) ())
+(defmethod ui-render ((node attention-strip-bar) canvas theme root)
+  (let ((ramp (theme-chrome-ramp theme)))
+    (generix.jewel:jewel-bevel canvas (ui-draw-x node root) (ui-draw-y node root)
+                               (ui-w node) (ui-h node)
+                               (bevel-ramp-base ramp) (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
+                               :bevel 1 :accent-top-rgba #xF59E0BFF))
+  (call-next-method))
+
+(defun %hide-attention-bar (app st)
+  (let ((bar (attention-state-bar st)))
+    (setf (attention-state-prompt st) nil)
+    (when (ui-visible-p bar)
+      (setf (ui-visible-p bar) nil)
+      (generix.ui::repair-root (ui-app-root app))
+      (ui-invalidate (ui-app-root app) :layout t))))
+
+(defun %answer-attention-prompt (app st option-index)
+  (let ((prompt (attention-state-prompt st)))
+    (when prompt
+      (let ((sym (%s2-sym :generix.side2 "SIDE2-ANSWER-PROMPT")))
+        (when sym
+          (handler-case
+              (multiple-value-bind (sent problem)
+                  (if (find-command sym)
+                      (invoke-command sym prompt option-index)
+                      (when (fboundp sym) (funcall sym prompt option-index)))
+                (status app (if sent
+                                "Answer sent to waiting Side2 agent"
+                                (or problem "Answer was not sent"))))
+            (error (c) (status app (princ-to-string c))))))
+      (generix.jewel:jewel-sound :click)
+      (setf (attention-state-generation st) -1)
+      (refresh-attention-strip app))))
+
+(defun %dismiss-attention-prompt (app st)
+  (let ((prompt (attention-state-prompt st)))
+    (when prompt
+      (pushnew prompt (attention-state-dismissed-prompts st) :test #'eq)))
+  (%hide-attention-bar app st)
+  (setf (attention-state-generation st) -1)
+  (refresh-attention-strip app))
+
+(defun %open-side2-from-attention (app st)
+  (let ((prompt (attention-state-prompt st))
+        (mc (%open-side2-workspace app)))
+    (when mc
+      (let ((tabs (%s2-call :generix.side2-ui "WIDGET" mc :tabs))
+            (sp-sym (%s2-sym :generix.side2-ui "SELECTED-PROMPT")))
+        (when (and prompt sp-sym (slot-exists-p mc sp-sym))
+          (setf (slot-value mc sp-sym) prompt))
+        (when tabs
+          (setf (ui-selected-index tabs) 2))))
+    (refresh-attention-strip app)))
+
+(defmethod build-attention-strip ((app workbench-app))
+  (let* ((st (make-attention-state :app app :generation -1))
+         (badge (control app 'toolbar-badge :attention-badge :text "" :weight 1))
+         (opts (make-array 3))
+         (opt-list
+           (loop for i from 0 below 3
+                 collect (let ((idx i))
+                           (setf (svref opts idx)
+                                 (control app 'help-button
+                                          (ecase idx
+                                            (0 :attention-opt-0)
+                                            (1 :attention-opt-1)
+                                            (2 :attention-opt-2))
+                                          :label ""
+                                          :visible-p nil
+                                          :primary (zerop idx)
+                                          :hint "Send quick answer to waiting Side2 agent"
+                                          :action (lambda (node)
+                                                    (declare (ignore node))
+                                                    (%answer-attention-prompt app st idx)))))))
+         (open-btn (control app 'help-button :attention-open-side2 :label "OPEN SIDE2"
+                            :hint "Open Side2 Prompts tab"
+                            :action (lambda (node)
+                                      (declare (ignore node))
+                                      (%open-side2-from-attention app st))))
+         (dismiss-btn (control app 'help-button :attention-dismiss :label "×"
+                               :hint "Dismiss banner for this prompt"
+                               :action (lambda (node)
+                                         (declare (ignore node))
+                                         (%dismiss-attention-prompt app st))))
+         (bar (control app 'attention-strip-bar :attention-strip
+                       :visible-p nil :padding 4 :gap 4
+                       :children (append (list badge) opt-list (list open-btn dismiss-btn)))))
+    (setf (badge-ink badge) #xF59E0BFF
+          (attention-state-bar st) bar
+          (attention-state-badge st) badge
+          (attention-state-opt-buttons st) opts
+          (gethash app *attention-states*) st)
+    bar))
+
+(defmethod attention-strip-visible-p ((app workbench-app))
+  (let ((st (%get-attention-state app)))
+    (and st (ui-visible-p (attention-state-bar st)) t)))
+
+(defmethod refresh-attention-strip ((app workbench-app))
+  "Poll Side2 waiting prompts with strict 0 B allocation when model generation is unchanged."
+  (let ((st (gethash app *attention-states*)))
+    (when st
+      (let ((gen-sym (if (eq *s2-gen-sym* :unset)
+                         (%resolve-s2-idle-syms)
+                         *s2-gen-sym*)))
+        (unless gen-sym
+          (return-from refresh-attention-strip nil))
+        (let ((gen (the fixnum (funcall gen-sym))))
+          ;; Strict 0 B fast path when generation is unchanged and no prompts are open.
+          (when (and (= gen (attention-state-generation st))
+                     (not (attention-state-has-prompts-p st)))
+            (return-from refresh-attention-strip nil))
+          (let ((on-prompts (%viewing-side2-prompts-tab-p app)))
+            ;; Strict 0 B fast path when prompts exist and neither generation nor tab changed.
+            (when (and (= gen (attention-state-generation st))
+                       (eq on-prompts (attention-state-on-prompts-p st)))
+              (return-from refresh-attention-strip nil))
+            (setf (attention-state-generation st) gen
+                  (attention-state-on-prompts-p st) on-prompts)
+            ;; Model changed or Side2 Prompts tab visibility changed: inspect open prompts.
+            (let ((open-prompts (ignore-errors (%s2-call :generix.side2 "SIDE2-OPEN-PROMPTS"))))
+              (cond
+                ((null open-prompts)
+                 (setf (attention-state-has-prompts-p st) nil
+                       (attention-state-dismissed-prompts st) nil)
+                 (%hide-attention-bar app st))
+                (t
+                 (setf (attention-state-has-prompts-p st) t)
+                 ;; Prune dismissed list to only prompts still open.
+                 (when (attention-state-dismissed-prompts st)
+                   (setf (attention-state-dismissed-prompts st)
+                         (remove-if-not (lambda (p) (member p open-prompts :test #'eq))
+                                        (attention-state-dismissed-prompts st))))
+                 (let ((active (find-if-not (lambda (p) (member p (attention-state-dismissed-prompts st) :test #'eq))
+                                            open-prompts)))
+                   (if (or (null active) on-prompts)
+                       (%hide-attention-bar app st)
+                       (let* ((bar (attention-state-bar st))
+                              (badge (attention-state-badge st))
+                              (opts-vec (attention-state-opt-buttons st))
+                              (agent (%s2-call :generix.side2 "SIDE2-PROMPT-AGENT" active))
+                              (agent-name (or (and agent (%s2-call :generix.side2 "SIDE2-AGENT-NAME" agent))
+                                              "Agent"))
+                              (question (or (%s2-call :generix.side2 "SIDE2-PROMPT-QUESTION" active) ""))
+                              (options (%s2-call :generix.side2 "SIDE2-PROMPT-OPTIONS" active))
+                              (pstatus (%s2-call :generix.side2 "SIDE2-PROMPT-STATUS" active))
+                              (open-p (eq pstatus :open))
+                              (badge-text (format nil "AGENT WAITING: ~A — ~A"
+                                                  (%short-text agent-name 24)
+                                                  (%short-text question 64))))
+                         (setf (attention-state-prompt st) active)
+                         (unless (equal badge-text (ui-label-text badge))
+                           (setf (ui-label-text badge) badge-text))
+                         (dotimes (i 3)
+                           (let ((btn (svref opts-vec i))
+                                 (opt (nth i options)))
+                             (if opt
+                                 (let ((lbl (format nil "~D ~A" (1+ i) (%short-text opt 22))))
+                                   (unless (equal lbl (ui-label-text btn))
+                                     (setf (ui-label-text btn) lbl))
+                                   (setf (ui-enabled-p btn) open-p
+                                         (ui-visible-p btn) t))
+                                 (setf (ui-visible-p btn) nil))))
+                         (unless (ui-visible-p bar)
+                           (setf (ui-visible-p bar) t)
+                           (generix.ui::repair-root (ui-app-root app)))
+                         (ui-invalidate (ui-app-root app) :layout t)))))))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Session State Persistence (~/.config/generix/workbench-state.sexp)
@@ -218,7 +1269,7 @@ When NIL, uses XDG_CONFIG_HOME/generix/workbench-state.sexp.")
                              (user-homedir-pathname))))))
 
 (defmethod save-workbench-state ((app workbench-app))
-  "Persist Workbench layout, font sizes, and element preferences atomically."
+  "Persist Workbench layout, font sizes, workspace root, recent files, and preferences atomically."
   (let* ((path (effective-workbench-state-path))
          (tmp (make-pathname :name (format nil ".~A.tmp" (pathname-name path)) :defaults path))
          (code (workbench-code app))
@@ -244,6 +1295,9 @@ When NIL, uses XDG_CONFIG_HOME/generix/workbench-state.sexp.")
                      :notes-max-sync-ms *notes-max-sync-ms*
                      :logs-tail-interval-ms *logs-tail-interval-ms*
                      :logs-max-rows *logs-max-rows*
+                     :workspace-root (and *workbench-workspace-root*
+                                          (namestring (workbench-workspace-root)))
+                     :recent-files (copy-list *workbench-recent-files*)
                      :last-mode (ignore-errors (workbench-mode app)))))
     (handler-case
         (progn
@@ -259,7 +1313,7 @@ When NIL, uses XDG_CONFIG_HOME/generix/workbench-state.sexp.")
       (error () nil))))
 
 (defmethod restore-workbench-state ((app workbench-app))
-  "Restore persisted Workbench layout, font sizes, and element preferences if the state file exists."
+  "Restore persisted Workbench layout, font sizes, workspace root, recent files, and preferences."
   (let ((path (effective-workbench-state-path)))
     (when (ignore-errors (probe-file path))
       (handler-case
@@ -275,6 +1329,7 @@ When NIL, uses XDG_CONFIG_HOME/generix/workbench-state.sexp.")
                       (rpx (getf form :repl-font-size))
                       (lpx (getf form :lisp-shell-font-size))
                       (tpx (or (getf form :terminal-font-size) (getf form :term-font-size)))
+                      (wroot (getf form :workspace-root))
                       (last (getf form :last-mode)))
                   (when (member rm '(:full :slim :hidden))
                     (setf (rail-mode app) rm))
@@ -314,6 +1369,14 @@ When NIL, uses XDG_CONFIG_HOME/generix/workbench-state.sexp.")
                   (let ((lrows (getf form :logs-max-rows)))
                     (when (and (integerp lrows) (<= 50 lrows 5000))
                       (setf *logs-max-rows* lrows)))
+                  (when (and (stringp wroot) (plusp (length wroot)))
+                    (set-workbench-workspace-root wroot))
+                  (when (member :recent-files form)
+                    (let ((rf (getf form :recent-files)))
+                      (when (listp rf)
+                        (let ((valid (remove-if-not (lambda (x) (and (stringp x) (plusp (length x)))) rf)))
+                          (setf *workbench-recent-files*
+                                (subseq valid 0 (min *workbench-recent-files-limit* (length valid))))))))
                   (when (and (keywordp last) (find-workbench-mode last)
                              ;; Never auto-spawn PTY/network modes silently on restore unless requested.
                              (member last '(:code :docs :settings)))
