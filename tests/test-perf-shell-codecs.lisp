@@ -281,10 +281,10 @@
 
 (defun split-png-idat (png-bytes parts)
   "Take a valid single-IDAT PNG byte vector and split its IDAT payload into PARTS chunks."
-  (let ((pos 8)
-        (len (length png-bytes))
-        (out (make-array (+ len (* 12 parts)) :element-type '(unsigned-byte 8)
-                                             :adjustable t :fill-pointer 0)))
+  (let* ((pos 8)
+         (len (length png-bytes))
+         (out (make-array (+ len (* 12 parts)) :element-type '(unsigned-byte 8)
+                                               :adjustable t :fill-pointer 0)))
     (flet ((emit-u32 (v)
              (vector-push-extend (ldb (byte 8 24) v) out)
              (vector-push-extend (ldb (byte 8 16) v) out)
