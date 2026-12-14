@@ -7,51 +7,154 @@
 (in-package #:generix.icons)
 
 (defun png-error (message) (error "Invalid icon PNG: ~A" message))
+
+(defvar *empty-octets* (make-array 0 :element-type '(unsigned-byte 8)))
+(defvar *empty-u32* (make-array 0 :element-type '(unsigned-byte 32)))
+
+(declaim (inline be32))
 (defun be32 (bytes pos)
+  (declare (type (simple-array (unsigned-byte 8) (*)) bytes) (type fixnum pos))
   (logior (ash (aref bytes pos) 24) (ash (aref bytes (+ pos 1)) 16)
           (ash (aref bytes (+ pos 2)) 8) (aref bytes (+ pos 3))))
 
-(defstruct bit-reader data (pos 2) end (bits 0) (count 0))
-(defun take-bits (r n)
-  ;; Deflate packs integers least-significant bit first. Never read ahead
-  ;; farther than the current byte, so a stored block can align by discarding it.
-  (loop while (< (bit-reader-count r) n) do
-    (when (>= (bit-reader-pos r) (bit-reader-end r)) (png-error "truncated DEFLATE block"))
-    (incf (bit-reader-bits r) (ash (aref (bit-reader-data r) (bit-reader-pos r)) (bit-reader-count r)))
-    (incf (bit-reader-count r) 8)
-    (incf (bit-reader-pos r)))
-  (prog1 (ldb (byte n 0) (bit-reader-bits r))
-    (setf (bit-reader-bits r) (ash (bit-reader-bits r) (- n)))
-    (decf (bit-reader-count r) n)))
+(defconstant +huffman-fast-bits+ 9)
+(defconstant +huffman-fast-size+ 512)
+(defconstant +huffman-fast-mask+ 511)
 
-(defstruct huffman counts symbols)
+(defstruct (deflate-reader (:conc-name dr-))
+  (data *empty-octets* :type (simple-array (unsigned-byte 8) (*)))
+  (pos 2 :type fixnum)
+  (end 0 :type fixnum)
+  (bits 0 :type fixnum)
+  (count 0 :type fixnum))
+
+(declaim (inline take-bits))
+(defun take-bits (r n)
+  ;; Deflate packs integers least-significant bit first. Stored blocks unwind
+  ;; whole unread buffered bytes back to DR-POS before byte-aligning.
+  (declare (type deflate-reader r) (type (integer 0 24) n) (optimize (speed 3) (safety 1)))
+  (let ((bits (dr-bits r))
+        (count (dr-count r))
+        (pos (dr-pos r))
+        (end (dr-end r))
+        (data (dr-data r)))
+    (declare (type fixnum bits count pos end)
+             (type (simple-array (unsigned-byte 8) (*)) data))
+    (loop while (< count n) do
+      (when (>= pos end) (png-error "truncated DEFLATE block"))
+      (setf bits (logior bits (the fixnum (ash (aref data pos) count))))
+      (incf count 8)
+      (incf pos))
+    (let ((val (logand bits (the fixnum (1- (the fixnum (ash 1 n)))))))
+      (declare (type fixnum val))
+      (setf (dr-bits r) (ash bits (- n))
+            (dr-count r) (- count n)
+            (dr-pos r) pos)
+      val)))
+
+(declaim (inline %reverse-bits))
+(defun %reverse-bits (code width)
+  (declare (type fixnum code width))
+  (let ((rev 0))
+    (declare (type fixnum rev))
+    (dotimes (i width rev)
+      (setf rev (logior (ash rev 1) (logand code 1))
+            code (ash code -1)))))
+
+(defstruct (huffman-tree (:conc-name htree-))
+  (counts (make-array 16 :element-type 'fixnum :initial-element 0)
+          :type (simple-array fixnum (16)))
+  (symbols (make-array 0 :element-type 'fixnum)
+           :type (simple-array fixnum (*)))
+  (fast (make-array +huffman-fast-size+ :element-type 'fixnum :initial-element 0)
+        :type (simple-array fixnum (512))))
+
 (defun huffman (lengths)
-  (let ((counts (make-array 16 :initial-element 0)) (remaining 1))
-    (loop for n across lengths when (plusp n) do (incf (aref counts n)))
+  (let ((counts (make-array 16 :element-type 'fixnum :initial-element 0))
+        (remaining 1)
+        (total 0))
+    (loop for n across lengths when (plusp n) do
+      (incf (aref counts n))
+      (incf total))
     (loop for n from 1 to 15 do
       (setf remaining (- (* 2 remaining) (aref counts n)))
       (when (minusp remaining) (png-error "oversubscribed Huffman tree")))
-    (make-huffman :counts counts
-                  :symbols (coerce (loop for n from 1 to 15 append
-                                    (loop for size across lengths for i from 0 when (= n size) collect i))
-                                   'vector))))
+    (let ((symbols (make-array total :element-type 'fixnum))
+          (next-off (make-array 16 :element-type 'fixnum :initial-element 0))
+          (fast (make-array +huffman-fast-size+ :element-type 'fixnum :initial-element 0)))
+      (let ((off 0))
+        (loop for n from 1 to 15 do
+          (setf (aref next-off n) off)
+          (incf off (aref counts n))))
+      (loop for size across lengths for sym from 0 when (plusp size) do
+        (let ((idx (aref next-off size)))
+          (setf (aref symbols idx) sym
+                (aref next-off size) (1+ idx))))
+      ;; Precompute 9-bit reversed-bit lookup table for all codes of length 1..9.
+      (let ((first 0)
+            (index 0))
+        (loop for len from 1 to +huffman-fast-bits+
+              for count = (aref counts len) do
+                (let ((step (ash 1 len)))
+                  (dotimes (k count)
+                    (let* ((code (+ first k))
+                           (sym (aref symbols (+ index k)))
+                           (rev (%reverse-bits code len))
+                           (entry (logior (ash sym 5) len)))
+                      (loop for slot from rev below +huffman-fast-size+ by step do
+                        (setf (aref fast slot) entry)))))
+                (incf index count)
+                (setf first (ash (+ first count) 1))))
+      (make-huffman-tree :counts counts :symbols symbols :fast fast))))
 
 (defun read-symbol-code (r tree)
-  ;; Canonical codes of a given length occupy one contiguous range. Unlike
-  ;; extra bits, Huffman code bits arrive most-significant bit first.
-  (loop with first = 0 with index = 0 with code = 0
-        for length from 1 to 15 for count = (aref (huffman-counts tree) length) do
-          (setf code (+ (* 2 code) (take-bits r 1)))
+  ;; Fast path: single-table lookup for codes of length 1..9 bits.
+  ;; Fallback: exact canonical bit-by-bit decode for 10..15 bit codes, EOF boundary, or errors.
+  (declare (type deflate-reader r) (type huffman-tree tree) (optimize (speed 3) (safety 1)))
+  (let ((bits (dr-bits r))
+        (count (dr-count r))
+        (pos (dr-pos r))
+        (end (dr-end r))
+        (data (dr-data r)))
+    (declare (type fixnum bits count pos end)
+             (type (simple-array (unsigned-byte 8) (*)) data))
+    (loop while (and (< count +huffman-fast-bits+) (< pos end)) do
+      (setf bits (logior bits (the fixnum (ash (aref data pos) count))))
+      (incf count 8)
+      (incf pos))
+    (setf (dr-bits r) bits
+          (dr-count r) count
+          (dr-pos r) pos)
+    (let* ((entry (aref (htree-fast tree) (logand bits +huffman-fast-mask+)))
+           (len (logand entry 31)))
+      (declare (type fixnum entry len))
+      (when (and (plusp len) (<= len count))
+        (setf (dr-bits r) (ash bits (- len))
+              (dr-count r) (- count len))
+        (return-from read-symbol-code (ash entry -5)))))
+  (loop with first fixnum = 0
+        with index fixnum = 0
+        with code fixnum = 0
+        with counts = (htree-counts tree)
+        with symbols = (htree-symbols tree)
+        for length fixnum from 1 to 15
+        for count fixnum = (aref counts length) do
+          (setf code (+ (ash code 1) (take-bits r 1)))
           (when (< code (+ first count))
-            (return-from read-symbol-code (aref (huffman-symbols tree) (+ index (- code first)))))
+            (return-from read-symbol-code (aref symbols (+ index (- code first)))))
           (incf index count)
-          (setf first (* 2 (+ first count))))
+          (setf first (ash (+ first count) 1)))
   (png-error "invalid Huffman code"))
 
 (defparameter *fixed-literals*
   (huffman (concatenate 'vector (make-list 144 :initial-element 8) (make-list 112 :initial-element 9)
                         (make-list 24 :initial-element 7) (make-list 8 :initial-element 8))))
 (defparameter *fixed-distances* (huffman (make-array 32 :initial-element 5)))
+
+(defparameter *length-bases*
+  (coerce '(3 4 5 6 7 8 9 10 11 13 15 17 19 23 27 31 35 43 51 59
+            67 83 99 115 131 163 195 227 258)
+          '(simple-array fixnum (29))))
 
 (defun dynamic-trees (r)
   (let* ((nl (+ 257 (take-bits r 5))) (nd (1+ (take-bits r 5))) (nc (+ 4 (take-bits r 4)))
@@ -75,81 +178,181 @@
     (when (zerop (aref lengths 256)) (png-error "missing end-of-block code"))
     (values (huffman (subseq lengths 0 nl)) (huffman (subseq lengths nl)))))
 
+(declaim (inline match-length match-distance))
 (defun match-length (r code)
+  (declare (type deflate-reader r) (type fixnum code) (optimize (speed 3) (safety 1)))
   (unless (<= 257 code 285) (png-error "reserved length"))
-  (let ((bases #(3 4 5 6 7 8 9 10 11 13 15 17 19 23 27 31 35 43 51 59
-                 67 83 99 115 131 163 195 227 258))
-        (i (- code 257)))
-    (+ (aref bases i) (take-bits r (if (= code 285) 0 (max 0 (1- (floor i 4))))))))
+  (let* ((bases *length-bases*)
+         (i (- code 257)))
+    (declare (type (simple-array fixnum (29)) bases) (type fixnum i))
+    (+ (aref bases i) (take-bits r (if (= code 285) 0 (max 0 (1- (ash i -2))))))))
 
 (defun match-distance (r tree)
+  (declare (type deflate-reader r) (type huffman-tree tree) (optimize (speed 3) (safety 1)))
   (let ((code (read-symbol-code r tree)))
+    (declare (type fixnum code))
     (when (> code 29) (png-error "reserved distance"))
     (if (< code 4) (1+ code)
-        (let* ((extra (1- (floor code 2))) (base (1+ (ash (+ 2 (mod code 2)) extra))))
+        (let* ((extra (1- (ash code -1))) (base (1+ (ash (+ 2 (logand code 1)) extra))))
+          (declare (type fixnum extra base))
           (+ base (take-bits r extra))))))
 
-(defun inflate-zlib (data size)
-  (let* ((n (length data)) (out (make-array size :element-type '(unsigned-byte 8)))
-         (used 0) (r (make-bit-reader :data data :end (- n 4))))
-    (unless (and (>= n 6) (= 8 (logand 15 (aref data 0))) (<= (ash (aref data 0) -4) 7)
-                 (zerop (mod (+ (ash (aref data 0) 8) (aref data 1)) 31))
-                 (not (logbitp 5 (aref data 1))))
-      (png-error "unsupported zlib header"))
-    (labels ((emit (value)
-               (when (>= used size) (png-error "scanline data exceeds IHDR size"))
-               (setf (aref out used) value)
-               (incf used))
-             (compressed (literals distances)
-               (loop for code = (read-symbol-code r literals) do
-                 (cond ((< code 256) (emit code))
-                       ((= code 256) (return))
-                       (t (let* ((count (match-length r code))
-                                 (distance (match-distance r distances)))
-                            (when (> distance (min used (ash 256 (ash (aref data 0) -4))))
-                              (png-error "distance outside history"))
-                            ;; Forward copying intentionally permits overlapping matches.
-                            (dotimes (j count) (emit (aref out (- used distance))))))))))
-      (loop for final = (take-bits r 1) do
-        (case (take-bits r 2)
-          (0 (setf (bit-reader-count r) 0 (bit-reader-bits r) 0)
-             (let ((len (take-bits r 16)))
-               (unless (= (logxor len #xffff) (take-bits r 16)) (png-error "invalid stored length"))
-               (dotimes (j len) (emit (take-bits r 8)))))
-          (1 (compressed *fixed-literals* *fixed-distances*))
-          (2 (multiple-value-call #'compressed (dynamic-trees r)))
-          (3 (png-error "reserved block type")))
-        until (= final 1)))
-    (unless (and (= used size) (= (bit-reader-pos r) (- n 4))) (png-error "wrong stream length"))
-    (loop with a = 1 with b = 0 for octet across out do
-      (setf a (mod (+ a octet) 65521) b (mod (+ a b) 65521))
-      finally (unless (= (be32 data (- n 4)) (+ (ash b 16) a)) (png-error "bad Adler-32")))
-    out))
+(defun inflate-zlib (data size &key (start 0) (end (length data)))
+  (unless (typep data '(simple-array (unsigned-byte 8) (*)))
+    (let ((copy (make-array (- end start) :element-type '(unsigned-byte 8))))
+      (replace copy data :start2 start :end2 end)
+      (setf data copy start 0 end (length copy))))
+  (locally (declare (type (simple-array (unsigned-byte 8) (*)) data)
+                    (type fixnum size start end))
+    (let* ((n (- end start))
+           (out (make-array size :element-type '(unsigned-byte 8)))
+           (used 0)
+           (r (make-deflate-reader :data data :pos (+ start 2) :end (- end 4))))
+      (declare (type (simple-array (unsigned-byte 8) (*)) out) (type fixnum n used))
+      (unless (and (>= n 6) (= 8 (logand 15 (aref data start))) (<= (ash (aref data start) -4) 7)
+                   (zerop (mod (+ (ash (aref data start) 8) (aref data (1+ start))) 31))
+                   (not (logbitp 5 (aref data (1+ start)))))
+        (png-error "unsupported zlib header"))
+      (let ((max-window (ash 256 (ash (aref data start) -4))))
+        (declare (type fixnum max-window))
+        (labels ((emit (value)
+                   (declare (type (unsigned-byte 8) value))
+                   (when (>= used size) (png-error "scanline data exceeds IHDR size"))
+                   (setf (aref out used) value)
+                   (incf used))
+                 (compressed (literals distances)
+                   (declare (type huffman-tree literals distances) (optimize (speed 3) (safety 1)))
+                   (loop for code fixnum = (read-symbol-code r literals) do
+                     (cond ((< code 256) (emit code))
+                           ((= code 256) (return))
+                           (t (let* ((count (match-length r code))
+                                     (distance (match-distance r distances)))
+                                (declare (type fixnum count distance))
+                                (when (> distance (min used max-window))
+                                  (png-error "distance outside history"))
+                                (when (> (+ used count) size)
+                                  (png-error "scanline data exceeds IHDR size"))
+                                ;; Forward copying intentionally permits overlapping matches.
+                                (let ((src (- used distance)))
+                                  (declare (type fixnum src))
+                                  (dotimes (j count)
+                                    (setf (aref out used) (aref out src))
+                                    (incf used)
+                                    (incf src)))))))))
+          (loop for final = (take-bits r 1) do
+            (case (take-bits r 2)
+              (0 (decf (dr-pos r) (ash (dr-count r) -3))
+                 (setf (dr-count r) 0 (dr-bits r) 0)
+                 (let ((len (take-bits r 16)))
+                   (unless (= (logxor len #xffff) (take-bits r 16)) (png-error "invalid stored length"))
+                   (let ((pos (dr-pos r)))
+                     (when (> (+ pos len) (dr-end r)) (png-error "truncated DEFLATE block"))
+                     (when (> (+ used len) size) (png-error "scanline data exceeds IHDR size"))
+                     (replace out data :start1 used :start2 pos :end2 (+ pos len))
+                     (incf used len)
+                     (setf (dr-pos r) (+ pos len)))))
+              (1 (compressed *fixed-literals* *fixed-distances*))
+              (2 (multiple-value-call #'compressed (dynamic-trees r)))
+              (3 (png-error "reserved block type")))
+            until (= final 1))))
+      (let ((effective-pos (- (dr-pos r) (ash (dr-count r) -3))))
+        (unless (and (= used size) (= effective-pos (- end 4)))
+          (png-error "wrong stream length")))
+      (locally (declare (optimize (speed 3) (safety 1)))
+        (let ((a 1) (b 0))
+          (declare (type (unsigned-byte 32) a b))
+          (dotimes (i size)
+            (incf a (aref out i))
+            (when (>= a 65521) (decf a 65521))
+            (incf b a)
+            (when (>= b 65521) (decf b 65521)))
+          (unless (= (be32 data (- end 4)) (logior (ash b 16) a))
+            (png-error "bad Adler-32"))))
+      out)))
 
+(declaim (inline paeth))
 (defun paeth (a b c)
-  (let* ((p (- (+ a b) c)) (da (abs (- p a))) (db (abs (- p b))) (dc (abs (- p c))))
+  (declare (type fixnum a b c))
+  (let* ((p (- (+ a b) c))
+         (da (abs (- p a)))
+         (db (abs (- p b)))
+         (dc (abs (- p c))))
+    (declare (type fixnum p da db dc))
     (cond ((and (<= da db) (<= da dc)) a) ((<= db dc) b) (t c))))
 
 (defun unfilter (rows width height channels)
-  (let ((stride (1+ (* width channels))))
+  (declare (type (simple-array (unsigned-byte 8) (*)) rows)
+           (type fixnum width height channels)
+           (optimize (speed 3) (safety 1)))
+  (let* ((row-bytes (the fixnum (* width channels)))
+         (stride (the fixnum (1+ row-bytes))))
     (dotimes (y height)
-      (let* ((start (1+ (* y stride))) (filter (aref rows (1- start))))
-        (unless (<= 0 filter 4) (png-error "unknown scanline filter"))
-        (loop for i from start below (+ start (1- stride))
-              for left-p = (>= i (+ start channels))
-              for a = (if left-p (aref rows (- i channels)) 0)
-              for b = (if (plusp y) (aref rows (- i stride)) 0)
-              for c = (if (and left-p (plusp y)) (aref rows (- i stride channels)) 0)
-              do (setf (aref rows i)
-                       (logand 255 (+ (aref rows i)
-                                      (case filter (0 0) (1 a) (2 b) (3 (floor (+ a b) 2)) (4 (paeth a b c)))))))))))
+      (let* ((start (the fixnum (1+ (the fixnum (* y stride)))))
+             (end (the fixnum (+ start row-bytes)))
+             (filter (aref rows (1- start))))
+        (declare (type fixnum start end) (type (unsigned-byte 8) filter))
+        (case filter
+          (0 nil)
+          (1 (loop for i fixnum from (+ start channels) below end do
+               (setf (aref rows i)
+                     (logand 255 (+ (aref rows i) (aref rows (- i channels)))))))
+          (2 (when (plusp y)
+               (loop for i fixnum from start below end do
+                 (setf (aref rows i)
+                       (logand 255 (+ (aref rows i) (aref rows (- i stride))))))))
+          (3 (if (zerop y)
+                 (loop for i fixnum from (+ start channels) below end do
+                   (setf (aref rows i)
+                         (logand 255 (+ (aref rows i) (ash (aref rows (- i channels)) -1)))))
+                 (progn
+                   (loop for i fixnum from start below (+ start channels) do
+                     (setf (aref rows i)
+                           (logand 255 (+ (aref rows i) (ash (aref rows (- i stride)) -1)))))
+                   (loop for i fixnum from (+ start channels) below end do
+                     (setf (aref rows i)
+                           (logand 255 (+ (aref rows i)
+                                          (ash (+ (aref rows (- i channels))
+                                                  (aref rows (- i stride)))
+                                               -1))))))))
+          (4 (if (zerop y)
+                 (loop for i fixnum from (+ start channels) below end do
+                   (setf (aref rows i)
+                         (logand 255 (+ (aref rows i) (aref rows (- i channels))))))
+                 (progn
+                   (loop for i fixnum from start below (+ start channels) do
+                     (setf (aref rows i)
+                           (logand 255 (+ (aref rows i) (aref rows (- i stride))))))
+                   (loop for i fixnum from (+ start channels) below end do
+                     (setf (aref rows i)
+                           (logand 255 (+ (aref rows i)
+                                          (paeth (aref rows (- i channels))
+                                                 (aref rows (- i stride))
+                                                 (aref rows (- i stride channels))))))))))
+          (otherwise (png-error "unknown scanline filter")))))))
+
+(defparameter *crc32-table*
+  (let ((table (make-array 256 :element-type '(unsigned-byte 32))))
+    (dotimes (n 256 table)
+      (let ((c n))
+        (dotimes (k 8)
+          (setf c (if (logbitp 0 c) (logxor #xedb88320 (ash c -1)) (ash c -1))))
+        (setf (aref table n) c)))))
 
 (defun crc32 (data start end)
-  (let ((crc #xffffffff))
-    (loop for i from start below end do
-      (setf crc (logxor crc (aref data i)))
-      (dotimes (bit 8)
-        (setf crc (logxor (ash crc -1) (if (oddp crc) #xedb88320 0)))))
+  (declare (type fixnum start end))
+  (let ((table *crc32-table*)
+        (crc #xffffffff))
+    (declare (type (simple-array (unsigned-byte 32) (256)) table)
+             (type (unsigned-byte 32) crc))
+    (if (typep data '(simple-array (unsigned-byte 8) (*)))
+        (locally (declare (type (simple-array (unsigned-byte 8) (*)) data)
+                          (optimize (speed 3) (safety 1)))
+          (loop for i fixnum from start below end do
+            (setf crc (logxor (aref table (logand #xff (logxor crc (aref data i))))
+                              (ash crc -8)))))
+        (loop for i fixnum from start below end do
+          (setf crc (logxor (aref table (logand #xff (logxor crc (the (unsigned-byte 8) (aref data i)))))
+                            (ash crc -8)))))
     (logxor crc #xffffffff)))
 
 (defun decode-icon (path)
@@ -159,7 +362,7 @@
                     (let ((data (make-array size :element-type '(unsigned-byte 8))))
                       (unless (= size (read-sequence data in)) (png-error "short file"))
                       data))))
-         (payload (make-array 256 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+         (idat-chunks nil) (idat-total 0)
          (width nil) (height nil) (channels nil) (transparent nil) (ended nil))
     (unless (and (>= (length bytes) 8) (null (mismatch bytes #(137 80 78 71 13 10 26 10) :end1 8)))
       (png-error "bad signature"))
@@ -181,7 +384,8 @@
                                        (aref bytes (+ start 12)))))
              (png-error "expected noninterlaced 8-bit RGB/RGBA icon")))
           (#x49444154 ; IDAT
-           (loop for i from start below end do (vector-push-extend (aref bytes i) payload)))
+           (push (cons start end) idat-chunks)
+           (incf idat-total size))
           (#x74524e53 ; tRNS, optional RGB transparency key
            (unless (and (= channels 3) (= size 6)
                         (zerop (logior (aref bytes start) (aref bytes (+ start 2)) (aref bytes (+ start 4)))))
@@ -195,7 +399,21 @@
                        (png-error "unknown critical chunk"))))
         (setf pos (+ end 4))))
     (unless ended (png-error "missing IEND"))
-    (let* ((stride (1+ (* width channels))) (rows (inflate-zlib payload (* height stride))))
+    (let* ((stride (1+ (* width channels)))
+           (rows (cond
+                   ((null idat-chunks)
+                    (inflate-zlib *empty-octets* (* height stride)))
+                   ((null (cdr idat-chunks))
+                    (inflate-zlib bytes (* height stride)
+                                  :start (caar idat-chunks) :end (cdar idat-chunks)))
+                   (t
+                    (let ((zdata (make-array idat-total :element-type '(unsigned-byte 8)))
+                          (off 0))
+                      (dolist (slice (nreverse idat-chunks))
+                        (let ((s (car slice)) (e (cdr slice)))
+                          (replace zdata bytes :start1 off :start2 s :end2 e)
+                          (incf off (- e s))))
+                      (inflate-zlib zdata (* height stride)))))))
       (unfilter rows width height channels)
       (let ((canvas (make-rgba-canvas width height)))
         (dotimes (y height)
@@ -209,6 +427,97 @@
 (defstruct (icon (:constructor %make-icon (id path))) id path (canvas nil :type (or null rgba-canvas)))
 (defvar *icons* (make-hash-table :test #'equal :synchronized t))
 (defvar *decode-lock* (sb-thread:make-mutex :name "Generix icon cache"))
+
+(defparameter *scaled-icon-cache-max* 128
+  "Maximum number of pre-scaled icon rasters kept in the global LRU cache.")
+(defvar *scaled-cache-lock* (sb-thread:make-mutex :name "Generix scaled icon cache"))
+(defvar *scaled-icon-table* (make-hash-table :test #'eq :synchronized t))
+(defvar *scaled-icon-entries* nil)
+(defvar *scaled-icon-count* 0)
+(defvar *scaled-icon-clock* 0)
+
+(defstruct scaled-icon-entry
+  (icon nil)
+  (width 0 :type fixnum)
+  (height 0 :type fixnum)
+  (pixels *empty-u32* :type (simple-array (unsigned-byte 32) (*)))
+  (stamp 0 :type fixnum))
+
+(declaim (inline %next-scaled-clock %find-scaled-entry))
+(defun %next-scaled-clock ()
+  (declare (optimize (speed 3) (safety 1)))
+  (let ((clk (the fixnum *scaled-icon-clock*)))
+    (setf *scaled-icon-clock* (if (< clk (1- most-positive-fixnum)) (1+ clk) 1))))
+
+(defun %find-scaled-entry (entries w h)
+  (declare (type fixnum w h) (optimize (speed 3) (safety 1)))
+  (loop for e in entries
+        when (and (= (scaled-icon-entry-width e) w)
+                  (= (scaled-icon-entry-height e) h))
+          return e))
+
+(defun clear-scaled-icon-cache ()
+  (sb-thread:with-mutex (*scaled-cache-lock*)
+    (clrhash *scaled-icon-table*)
+    (setf *scaled-icon-entries* nil
+          *scaled-icon-count* 0))
+  t)
+
+(defun %scale-icon-pixels (source w h)
+  (declare (type rgba-canvas source) (type fixnum w h) (optimize (speed 3) (safety 1)))
+  (let* ((sw (canvas-width source))
+         (sh (canvas-height source))
+         (src (canvas-sap source))
+         (pixels (make-array (the fixnum (* w h)) :element-type '(unsigned-byte 32))))
+    (declare (type fixnum sw sh)
+             (type (simple-array (unsigned-byte 32) (*)) pixels))
+    (loop for dy fixnum from 0 below h
+          for sy fixnum = (floor (the fixnum (* dy sh)) h)
+          for src-row fixnum = (the fixnum (* sy sw))
+          for dst-row fixnum = (the fixnum (* dy w)) do
+            (loop for dx fixnum from 0 below w
+                  for sx fixnum = (floor (the fixnum (* dx sw)) w) do
+                    (setf (aref pixels (+ dst-row dx))
+                          (sb-sys:sap-ref-32 src (the fixnum (ash (+ src-row sx) 2))))))
+    pixels))
+
+(defun %evict-lru-scaled-icon-locked ()
+  (let ((oldest nil)
+        (oldest-stamp most-positive-fixnum))
+    (dolist (e *scaled-icon-entries*)
+      (when (< (scaled-icon-entry-stamp e) oldest-stamp)
+        (setf oldest e oldest-stamp (scaled-icon-entry-stamp e))))
+    (when oldest
+      (setf *scaled-icon-entries* (delete oldest *scaled-icon-entries* :test #'eq :count 1))
+      (decf *scaled-icon-count*)
+      (let* ((owner (scaled-icon-entry-icon oldest))
+             (cur (gethash owner *scaled-icon-table*))
+             (next (remove oldest cur :test #'eq :count 1)))
+        (if next
+            (setf (gethash owner *scaled-icon-table*) next)
+            (remhash owner *scaled-icon-table*))))))
+
+(defun %get-scaled-icon-pixels (icon source w h)
+  (declare (type icon icon) (type rgba-canvas source) (type fixnum w h))
+  (let ((hit (%find-scaled-entry (gethash icon *scaled-icon-table*) w h)))
+    (when hit
+      (setf (scaled-icon-entry-stamp hit) (%next-scaled-clock))
+      (return-from %get-scaled-icon-pixels (scaled-icon-entry-pixels hit))))
+  (sb-thread:with-mutex (*scaled-cache-lock*)
+    (let ((hit (%find-scaled-entry (gethash icon *scaled-icon-table*) w h)))
+      (when hit
+        (setf (scaled-icon-entry-stamp hit) (%next-scaled-clock))
+        (return-from %get-scaled-icon-pixels (scaled-icon-entry-pixels hit))))
+    (let* ((pixels (%scale-icon-pixels source w h))
+           (entry (make-scaled-icon-entry :icon icon :width w :height h
+                                          :pixels pixels :stamp (%next-scaled-clock))))
+      (loop while (and *scaled-icon-entries* (>= *scaled-icon-count* *scaled-icon-cache-max*)) do
+        (%evict-lru-scaled-icon-locked))
+      (push entry *scaled-icon-entries*)
+      (incf *scaled-icon-count*)
+      (setf (gethash icon *scaled-icon-table*)
+            (cons entry (gethash icon *scaled-icon-table*)))
+      pixels)))
 
 (defun register-icon-file (id path)
   "Associate ID with PATH. Existing borrowers can finish painting a replaced icon."
@@ -245,20 +554,65 @@
            (type (unsigned-byte 8) alpha) (optimize (speed 3) (safety 1)))
   (let ((icon (if (icon-p icon-or-id) icon-or-id (gethash icon-or-id *icons*))))
     (when icon
-      (let* ((source (realize-icon icon)) (sw (canvas-width source)) (sh (canvas-height source))
-             (w (or size sw)) (h (or size sh)) (dst (canvas-sap canvas)) (src (canvas-sap source))
+      (let* ((source (realize-icon icon))
+             (sw (canvas-width source))
+             (sh (canvas-height source))
+             (w (or size sw))
+             (h (or size sh))
+             (dst (canvas-sap canvas))
              (stride (canvas-width canvas)))
+        (declare (type fixnum sw sh w h stride))
         (when (and (plusp w) (plusp h) (plusp alpha))
           (multiple-value-bind (left top right bottom) (generix.canvas::%clip-bounds canvas)
-            (loop for py fixnum from (max top y) below (min bottom (+ y h))
-                  for sy fixnum = (floor (* (- py y) sh) h) do
-              (loop for px fixnum from (max left x) below (min right (+ x w))
-                    for sx fixnum = (floor (* (- px x) sw) w)
-                    for color = (sb-sys:sap-ref-32 src (* 4 (+ (* sy sw) sx)))
-                    for dest fixnum = (* 4 (+ (* py stride) px))
-                    unless (zerop (ldb (byte 8 24) color)) do
-                      (setf (sb-sys:sap-ref-32 dst dest)
-                            (generix.canvas::pixel-over color (sb-sys:sap-ref-32 dst dest) alpha)))))))
+            (declare (type fixnum left top right bottom))
+            (let ((y0 (max top y))
+                  (y1 (min bottom (the fixnum (+ y h))))
+                  (x0 (max left x))
+                  (x1 (min right (the fixnum (+ x w)))))
+              (declare (type fixnum y0 y1 x0 x1))
+              (when (and (< y0 y1) (< x0 x1))
+                (cond
+                  ;; Native 1:1 blit directly from source SAP (no divisions, no scaled copy).
+                  ((and (= w sw) (= h sh))
+                   (let ((src (canvas-sap source)))
+                     (loop for py fixnum from y0 below y1
+                           for src-row fixnum = (the fixnum (* (- py y) sw))
+                           for dst-row fixnum = (the fixnum (* py stride)) do
+                             (loop for px fixnum from x0 below x1
+                                   for color of-type (unsigned-byte 32) =
+                                     (sb-sys:sap-ref-32 src (the fixnum (ash (+ src-row (- px x)) 2)))
+                                   unless (zerop (ldb (byte 8 24) color)) do
+                                     (let ((dest (the fixnum (ash (+ dst-row px) 2))))
+                                       (setf (sb-sys:sap-ref-32 dst dest)
+                                             (generix.canvas::pixel-over color (sb-sys:sap-ref-32 dst dest) alpha)))))))
+                  ;; Cached pre-scaled blit for repeated scaled icon sizes.
+                  ((and (<= w 512) (<= h 512))
+                   (let ((pixels (%get-scaled-icon-pixels icon source w h)))
+                     (declare (type (simple-array (unsigned-byte 32) (*)) pixels))
+                     (loop for py fixnum from y0 below y1
+                           for src-row fixnum = (the fixnum (* (- py y) w))
+                           for dst-row fixnum = (the fixnum (* py stride)) do
+                             (loop for px fixnum from x0 below x1
+                                   for color of-type (unsigned-byte 32) = (aref pixels (+ src-row (- px x)))
+                                   unless (zerop (ldb (byte 8 24) color)) do
+                                     (let ((dest (the fixnum (ash (+ dst-row px) 2))))
+                                       (setf (sb-sys:sap-ref-32 dst dest)
+                                             (generix.canvas::pixel-over color (sb-sys:sap-ref-32 dst dest) alpha)))))))
+                  ;; Oversized (> 512px) fallback without polluting the LRU cache.
+                  (t
+                   (let ((src (canvas-sap source)))
+                     (loop for py fixnum from y0 below y1
+                           for sy fixnum = (floor (the fixnum (* (- py y) sh)) h)
+                           for src-row fixnum = (the fixnum (* sy sw))
+                           for dst-row fixnum = (the fixnum (* py stride)) do
+                             (loop for px fixnum from x0 below x1
+                                   for sx fixnum = (floor (the fixnum (* (- px x) sw)) w)
+                                   for color of-type (unsigned-byte 32) =
+                                     (sb-sys:sap-ref-32 src (the fixnum (ash (+ src-row sx) 2)))
+                                   unless (zerop (ldb (byte 8 24) color)) do
+                                     (let ((dest (the fixnum (ash (+ dst-row px) 2))))
+                                       (setf (sb-sys:sap-ref-32 dst dest)
+                                             (generix.canvas::pixel-over color (sb-sys:sap-ref-32 dst dest) alpha)))))))))))))
       ;; Keep ownership through the last SAP access even if another thread
       ;; has just replaced the registry entry.
       icon)))
