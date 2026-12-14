@@ -294,6 +294,7 @@ struct Peer {
   size_t sent{};
   explicit Peer(int socket) : fd(socket) {}
   std::set<uint64_t> attached; // terminals whose frames this client gets
+  std::set<std::string> watched_transcripts;
 };
 
 struct Mock {
@@ -318,8 +319,10 @@ struct Mock {
   std::map<uint64_t, std::vector<Annotation>> notes;
   uint64_t next_proposal{};
   std::map<uint64_t, MockTerm> terms;
+  std::map<uint64_t, std::string> transcript_paths;
+  std::map<std::string, std::string> transcripts;
   uint64_t next_space{3}, next_tab{4}, next_session{4};
-  uint64_t counters[48]{};
+  uint64_t counters[56]{};
   std::string last_client_name, last_answer_key, last_paste, key_log, input_log;
 };
 enum Counter {
@@ -369,6 +372,10 @@ enum Counter {
   TabSelects = 43,
   TerminalCreates = 44,
   WorkspaceRefusals = 45, // workspace edits answered with an error
+  TranscriptFinds = 46,
+  TranscriptTails = 47,
+  TranscriptWatches = 48,
+  TranscriptUnwatches = 49,
 };
 
 SplitNode terminal_leaf(uint64_t sid, const char *harness) {
@@ -453,6 +460,14 @@ void seed(Mock &m) {
     t.write("\x1b[32mdev@generix\x1b[0m:\x1b[34m~/generix\x1b[0m$ ");
     summary.generation = t.capture()->generation;
   }
+  m.transcript_paths[1] = "/tmp/mock-claude-1.jsonl";
+  m.transcripts["/tmp/mock-claude-1.jsonl"] =
+      "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Inspect lisp/session.lisp:12\"}}\n"
+      "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Checking lisp/session.lisp:12 now.\"},{\"type\":\"tool_use\",\"name\":\"Read\",\"input\":{\"file_path\":\"lisp/session.lisp\"}}]}}\n";
+  m.transcript_paths[2] = "/tmp/mock-codex-2.jsonl";
+  m.transcripts["/tmp/mock-codex-2.jsonl"] =
+      "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"Run tests\"}}\n"
+      "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"All checks green in apps/side2/side2-ui.lisp:100.\"}]}}\n";
 }
 
 void wake(Mock &m);
@@ -1161,6 +1176,55 @@ Message respond(Mock &m, Peer &peer, const Message &msg) {
       out.rows.push_back({uint32_t(y), t->history[y]});
     return out;
   }
+  if (auto *r = std::get_if<TranscriptFind>(&msg)) {
+    m.counters[TranscriptFinds]++;
+    auto it = m.transcript_paths.find(r->session_id.value);
+    if (it == m.transcript_paths.end())
+      return TranscriptPath{};
+    std::string harness = r->harness;
+    std::string ext = r->external_session_id;
+    if (auto ag = m.agents.find(r->session_id.value); ag != m.agents.end()) {
+      if (harness.empty())
+        harness = ag->second.harness;
+      if (ext.empty())
+        ext = ag->second.external_session_id;
+    }
+    return TranscriptPath{it->second, std::move(harness), std::move(ext)};
+  }
+  if (auto *r = std::get_if<TranscriptTail>(&msg)) {
+    m.counters[TranscriptTails]++;
+    auto it = m.transcripts.find(r->path);
+    if (it == m.transcripts.end())
+      return TranscriptChunk{"", 0, 0, false};
+    const std::string &all = it->second;
+    const uint64_t size = all.size();
+    const uint64_t off = std::min<uint64_t>(r->offset, size);
+    const uint32_t cap = r->max_bytes ? r->max_bytes : 262144u;
+    const uint64_t take = std::min<uint64_t>(size - off, cap);
+    const bool trunc = off + take < size;
+    return TranscriptChunk{all.substr(size_t(off), size_t(take)), off + take,
+                           size, trunc};
+  }
+  if (auto *r = std::get_if<TranscriptWatch>(&msg)) {
+    m.counters[TranscriptWatches]++;
+    peer.watched_transcripts.insert(r->path);
+    auto it = m.transcripts.find(r->path);
+    if (it == m.transcripts.end())
+      return TranscriptUpdate{r->path, "", 0, 0, false};
+    const std::string &all = it->second;
+    const uint64_t size = all.size();
+    const uint64_t off = std::min<uint64_t>(r->offset, size);
+    const uint32_t cap = r->max_bytes ? r->max_bytes : 262144u;
+    const uint64_t take = std::min<uint64_t>(size - off, cap);
+    const bool trunc = off + take < size;
+    return TranscriptUpdate{r->path, all.substr(size_t(off), size_t(take)),
+                            off + take, size, trunc};
+  }
+  if (auto *r = std::get_if<TranscriptUnwatch>(&msg)) {
+    m.counters[TranscriptUnwatches]++;
+    peer.watched_transcripts.erase(r->path);
+    return Ack{};
+  }
   m.counters[Unexpected]++;
   m.counters[LastUnexpectedOpcode] = msg.index();
   return ErrorResponse{ErrorCode::Invalid, "mock side2d: unsupported request"};
@@ -1331,7 +1395,7 @@ GX_API int gx_mock_drop_clients(void *handle) {
 GX_API uint64_t gx_mock_counter(void *handle, int which) {
   auto *m = static_cast<Mock *>(handle);
   std::lock_guard lock(m->mu);
-  return which >= 0 && which < 48 ? m->counters[which] : 0;
+  return which >= 0 && which < 56 ? m->counters[which] : 0;
 }
 
 GX_API int gx_mock_live_clients(void *handle) {
@@ -1754,4 +1818,28 @@ GX_API void gx_mock_blocking_wake(void *user) {
 GX_API void gx_mock_wake_probe(void *user) {
   if (user)
     static_cast<std::atomic<uint64_t> *>(user)->fetch_add(1);
+}
+
+// Append one JSONL line to PATH's transcript and push a TranscriptUpdate to
+// every connected peer currently watching PATH. Returns the new file size, or -1.
+GX_API int gx_mock_push_transcript(void *handle, const char *path,
+                                   const char *jsonl_line) {
+  return guarded([&] {
+    auto *m = static_cast<Mock *>(handle);
+    if (!m || !path || !*path || !jsonl_line)
+      return -1;
+    std::lock_guard lock(m->mu);
+    std::string key(path);
+    std::string chunk(jsonl_line);
+    if (!chunk.empty() && chunk.back() != '\n')
+      chunk.push_back('\n');
+    auto &all = m->transcripts[key];
+    all += chunk;
+    const uint64_t size = all.size();
+    auto bytes = encode({{}, TranscriptUpdate{key, chunk, size, size, false}});
+    for (auto &p : m->peers)
+      if (p.ready && p.watched_transcripts.count(key))
+        send_all(*m, p, bytes);
+    return int(size);
+  });
 }

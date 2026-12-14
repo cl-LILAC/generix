@@ -97,16 +97,25 @@
           ;; Activity pairing
           *side2-sync-activities-p* *side2-sync-endpoint* *side2-space-activity-function*
           side2-sync-daemon side2-space-activity-name side2-activity-space
-          side2-sync-activity-to-space side2-on-activity-switched))
+          side2-sync-activity-to-space side2-on-activity-switched
+          ;; Transcripts (ABI 5)
+          side2-transcript-available-p
+          side2-transcript-find side2-transcript-tail
+          side2-transcript-watch side2-transcript-unwatch
+          *side2-transcript-listener*
+          side2-register-transcript-listener side2-unregister-transcript-listener))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 1. Foreign interface
 ;;; ---------------------------------------------------------------------------
 
-(defparameter *shim-abi* 4
+(defparameter *shim-abi* 5
   "The shim ABI this file speaks. ABI 2 added buffers, proposals and paste;
 ABI 3 added terminal grids, their painter and the wake callback; ABI 4 added
-workspace edits.")
+workspace edits; ABI 5 added transcript discovery, tailing and live watching.
+An ABI 4 shim still loads cleanly with transcript features gated off.")
+(defvar *loaded-abi-version* 0
+  "ABI version reported by the currently loaded side2 shim.")
 (defconstant +open-minimal+ 1
   "Hydrate with WorkspaceGet + AgentStatusList only (wire probes).")
 
@@ -179,6 +188,23 @@ workspace edits.")
   (cwd (sb-alien:c-string :external-format :utf-8)))
 (sb-alien:define-alien-routine ("gx_side2_watch_buffer" %watch-buffer) sb-alien:int
   (handle sb-sys:system-area-pointer) (buffer-id (sb-alien:unsigned 64)) (on sb-alien:int))
+(sb-alien:define-alien-routine ("gx_side2_transcript_find" %transcript-find) sb-alien:int
+  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
+  (session-id (sb-alien:unsigned 64))
+  (harness (sb-alien:c-string :external-format :utf-8))
+  (cwd (sb-alien:c-string :external-format :utf-8))
+  (external-session-id (sb-alien:c-string :external-format :utf-8)))
+(sb-alien:define-alien-routine ("gx_side2_transcript_tail" %transcript-tail) sb-alien:int
+  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
+  (path (sb-alien:c-string :external-format :utf-8))
+  (offset (sb-alien:unsigned 64)) (max-bytes sb-alien:unsigned-int))
+(sb-alien:define-alien-routine ("gx_side2_transcript_watch" %transcript-watch) sb-alien:int
+  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
+  (path (sb-alien:c-string :external-format :utf-8))
+  (offset (sb-alien:unsigned 64)) (max-bytes sb-alien:unsigned-int))
+(sb-alien:define-alien-routine ("gx_side2_transcript_unwatch" %transcript-unwatch) sb-alien:int
+  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
+  (path (sb-alien:c-string :external-format :utf-8)))
 (sb-alien:define-alien-routine ("gx_side2_term_serial_ptr" %term-serial-ptr)
     sb-sys:system-area-pointer)
 (sb-alien:define-alien-routine ("generix_side2_set_wake_callback" %set-wake-callback)
@@ -273,11 +299,15 @@ without a side2 checkout simply has no shim and Generix runs without it."
                 (handler-case
                     (progn
                       (sb-alien:load-shared-object (namestring file) :dont-save t)
-                      (unless (= (%abi-version) *shim-abi*)
-                        (error "shim ABI ~D, expected ~D; rebuild with make side2"
-                               (%abi-version) *shim-abi*))
-                      (%install-global-wake)
-                      (setf *library-problem* nil *pending-sap* (%pending-ptr) *library-loaded* t))
+                      (let ((abi (%abi-version)))
+                        (unless (<= 4 abi *shim-abi*)
+                          (error "shim ABI ~D, expected 4..~D; rebuild with make side2"
+                                 abi *shim-abi*))
+                        (%install-global-wake)
+                        (setf *loaded-abi-version* abi
+                              *library-problem* nil
+                              *pending-sap* (%pending-ptr)
+                              *library-loaded* t)))
                   (error (c)
                     (setf *library-problem* (format nil "~A" c))
                     nil)))))))))
@@ -295,6 +325,13 @@ loaded the first shim keeps it until Generix restarts."
 loaded an older shim keeps it until Generix restarts."
   (and *library-loaded*
        (not (null (sb-sys:find-foreign-symbol-address "gx_side2_tab_update")))))
+
+(defun side2-transcript-available-p ()
+  "True when the loaded shim speaks ABI 5+ transcript requests (TranscriptFind,
+TranscriptTail, TranscriptWatch, TranscriptUnwatch)."
+  (and *library-loaded*
+       (>= *loaded-abi-version* 5)
+       (not (null (sb-sys:find-foreign-symbol-address "gx_side2_transcript_watch")))))
 
 (defun side2-protocol-info ()
   "Describe the side2 protocol the shim was compiled against."
@@ -999,7 +1036,8 @@ while a Space is being selected because the Activity changed.")
 (defparameter *event-kinds*
   #(nil :state :terminals :buffers :workspace :agents :prompts :prompt-result
     :terminal-status :buffer :error :ack :synced :reply
-    :buffer-text :buffer-delta :highlights :proposals :diagnostics :annotations :object :overflow))
+    :buffer-text :buffer-delta :highlights :proposals :diagnostics :annotations :object :overflow
+    :transcript-path :transcript-chunk :transcript-update))
 (defparameter *object-kinds* #(nil :space :tab :terminal))
 (defparameter *highlight-kinds*
   #(:keyword :type :function :string :comment :number :operator :property :constant))
@@ -1107,7 +1145,16 @@ while a Space is being selected because the Activity changed.")
                                                 :severity (rd-u32 r) :message (rd-string r))))))
                (:annotations
                 (list :id (rd-u64 r)
-                      :items (rd-list r (lambda (r) (list :line (rd-u32 r) :text (rd-string r)))))))))))
+                      :items (rd-list r (lambda (r) (list :line (rd-u32 r) :text (rd-string r))))))
+               (:transcript-path
+                (list :path (rd-string r) :harness (rd-string r)
+                      :external-session-id (rd-string r)))
+               (:transcript-chunk
+                (list :next-offset (rd-u64 r) :file-size (rd-u64 r) :data (rd-string r)
+                      :truncated (logbitp 1 flags)))
+               (:transcript-update
+                (list :next-offset (rd-u64 r) :file-size (rd-u64 r) :path (rd-string r)
+                      :data (rd-string r) :truncated (logbitp 1 flags))))))))
 
 (defun %copy-foreign (sap length)
   (let ((octets (make-array length :element-type '(unsigned-byte 8))))
@@ -1588,6 +1635,31 @@ aligned with the text until side2d's own listing arrives."
       (%signal :prompt-resolved prompt)
       (%fire :on-prompt-close prompt (side2-prompt-status prompt)))))
 
+(defvar *side2-transcript-listener* nil
+  "Optional function of (ENDPOINT EVENT) invoked on the compositor thread for
+pushed TranscriptUpdate events (request id 0).")
+(defvar *transcript-listeners* nil
+  "Registered (KEY . FN) listeners for pushed TranscriptUpdate events.")
+
+(defun side2-register-transcript-listener (key fn)
+  "Register FN of (ENDPOINT EVENT) under KEY for pushed TranscriptUpdate events."
+  (setf *transcript-listeners*
+        (cons (cons key fn) (remove key *transcript-listeners* :key #'car :test #'eq)))
+  key)
+
+(defun side2-unregister-transcript-listener (key)
+  "Remove any TranscriptUpdate listener registered under KEY."
+  (setf *transcript-listeners* (remove key *transcript-listeners* :key #'car :test #'eq))
+  nil)
+
+(defun %dispatch-transcript-update (endpoint event)
+  (when *side2-transcript-listener*
+    (handler-case (funcall *side2-transcript-listener* endpoint event)
+      (error (c) (format *error-output* "~&[generix.side2] transcript listener: ~A~%" c))))
+  (dolist (entry *transcript-listeners*)
+    (handler-case (funcall (cdr entry) endpoint event)
+      (error (c) (format *error-output* "~&[generix.side2] transcript listener: ~A~%" c)))))
+
 (defun %apply-event (endpoint event)
   (let ((kind (getf event :kind)) (daemon (endpoint-daemon endpoint)))
     (case kind
@@ -1621,7 +1693,10 @@ aligned with the text until side2d's own listing arrives."
            (:highlights (%apply-highlights daemon event))
            (:proposals (%apply-proposals daemon event))
            (:diagnostics (%apply-diagnostics daemon event))
-           (:annotations (%apply-annotations daemon event))))))
+           (:annotations (%apply-annotations daemon event))
+           (:transcript-update
+            (when (zerop (getf event :request))
+              (%dispatch-transcript-update endpoint event)))))))
     (let* ((request (getf event :request))
            (continuation (and (plusp request) (gethash request (endpoint-continuations endpoint)))))
       (when continuation
@@ -2947,6 +3022,106 @@ Returns the Space when a selection was sent."
           (setf *last-activity* active)
           ;; The first look after pairing is turned on only takes note.
           (when last (side2-on-activity-switched active)))))))
+
+;;; ---------------------------------------------------------------------------
+;;; 5f. Transcripts (ABI 5)
+;;; ---------------------------------------------------------------------------
+
+(defun %refuse-transcript (continuation reason)
+  (when continuation
+    (funcall continuation (list :kind :error :message reason)))
+  (values nil reason))
+
+(defun %transcript-daemon (target)
+  (typecase target
+    (side2-daemon target)
+    (side2-endpoint (endpoint-daemon target))
+    (side2-object (side2-object-daemon target))
+    (t nil)))
+
+(defun side2-transcript-find (target &key session-id harness cwd external-session-id continuation)
+  "Locate the agent JSONL transcript for TARGET (a SIDE2-TERMINAL, SIDE2-AGENT,
+SIDE2-DAEMON or SIDE2-ENDPOINT). CONTINUATION receives the :TRANSCRIPT-PATH (or
+error) event plist on the compositor thread. Returns true when queued."
+  (let* ((daemon (%transcript-daemon target))
+         (terminal (typecase target
+                     (side2-terminal target)
+                     (side2-agent (side2-agent-terminal target))
+                     (t nil)))
+         (agent (typecase target
+                  (side2-agent target)
+                  (side2-terminal (side2-terminal-agent target))
+                  (t nil)))
+         (pane (and terminal (side2-terminal-pane terminal)))
+         (sid (or session-id
+                  (and terminal (side2-object-id terminal))
+                  (and agent (side2-object-id agent))
+                  0))
+         (h (or harness
+                (and agent (side2-agent-harness agent))
+                (and pane (side2-pane-harness pane))
+                ""))
+         (d (or cwd (and pane (%pane-cwd pane)) ""))
+         (ext (or external-session-id
+                  (and agent (side2-agent-external-session-id agent))
+                  "")))
+    (cond ((not (side2-transcript-available-p))
+           (%refuse-transcript continuation "restart Generix to load the ABI 5 side2 client library"))
+          ((null daemon)
+           (%refuse-transcript continuation "side2d is not connected"))
+          (t (multiple-value-bind (sent problem)
+                 (%send daemon continuation
+                        (lambda (handle request)
+                          (%transcript-find handle request sid h d ext)))
+               (if sent t (%refuse-transcript continuation problem)))))))
+
+(defun side2-transcript-tail (target path &key (offset 0) (max-bytes 262144) continuation)
+  "Read up to MAX-BYTES of the transcript at PATH starting at byte OFFSET.
+CONTINUATION receives the :TRANSCRIPT-CHUNK event plist."
+  (let ((daemon (%transcript-daemon target)))
+    (cond ((not (side2-transcript-available-p))
+           (%refuse-transcript continuation "restart Generix to load the ABI 5 side2 client library"))
+          ((null daemon)
+           (%refuse-transcript continuation "side2d is not connected"))
+          ((not (and (stringp path) (plusp (length path))))
+           (%refuse-transcript continuation "a transcript path is required"))
+          (t (multiple-value-bind (sent problem)
+                 (%send daemon continuation
+                        (lambda (handle request)
+                          (%transcript-tail handle request path (max 0 offset) (max 1 max-bytes))))
+               (if sent t (%refuse-transcript continuation problem)))))))
+
+(defun side2-transcript-watch (target path &key (offset 0) (max-bytes 262144) continuation)
+  "Subscribe to live incremental updates for the transcript at PATH starting at
+OFFSET. CONTINUATION receives the initial :TRANSCRIPT-UPDATE reply; subsequent
+pushes arrive via *SIDE2-TRANSCRIPT-LISTENER* and SIDE2-REGISTER-TRANSCRIPT-LISTENER."
+  (let ((daemon (%transcript-daemon target)))
+    (cond ((not (side2-transcript-available-p))
+           (%refuse-transcript continuation "restart Generix to load the ABI 5 side2 client library"))
+          ((null daemon)
+           (%refuse-transcript continuation "side2d is not connected"))
+          ((not (and (stringp path) (plusp (length path))))
+           (%refuse-transcript continuation "a transcript path is required"))
+          (t (multiple-value-bind (sent problem)
+                 (%send daemon continuation
+                        (lambda (handle request)
+                          (%transcript-watch handle request path (max 0 offset) (max 1 max-bytes))))
+               (if sent t (%refuse-transcript continuation problem)))))))
+
+(defun side2-transcript-unwatch (target path &optional continuation)
+  "Stop receiving live updates for the transcript at PATH."
+  (let ((daemon (%transcript-daemon target)))
+    (cond ((not (side2-transcript-available-p))
+           (%refuse-transcript continuation "restart Generix to load the ABI 5 side2 client library"))
+          ((null daemon)
+           (%refuse-transcript continuation "side2d is not connected"))
+          ((not (and (stringp path) (plusp (length path))))
+           (%refuse-transcript continuation "a transcript path is required"))
+          (t (multiple-value-bind (sent problem)
+                 (%send daemon continuation
+                        (lambda (handle request)
+                          (%transcript-unwatch handle request path)))
+               (if sent t (%refuse-transcript continuation problem)))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 6. Presentations, inspection and commands

@@ -138,6 +138,10 @@
   (mock sb-sys:system-area-pointer) (space (sb-alien:unsigned 64)))
 (sb-alien:define-alien-routine ("gx_mock_workspace_text" %mock-workspace-text) sb-alien:int
   (mock sb-sys:system-area-pointer) (out sb-sys:system-area-pointer) (cap sb-alien:unsigned-int))
+(sb-alien:define-alien-routine ("gx_mock_push_transcript" mock-push-transcript) sb-alien:int
+  (mock sb-sys:system-area-pointer)
+  (path (sb-alien:c-string :external-format :utf-8))
+  (jsonl-line (sb-alien:c-string :external-format :utf-8)))
 
 (defconstant +hellos+ 0)
 (defconstant +workspace-gets+ 2)
@@ -178,6 +182,10 @@
 (defconstant +tab-selects+ 43)
 (defconstant +terminal-creates+ 44)
 (defconstant +workspace-refusals+ 45)
+(defconstant +transcript-finds+ 46)
+(defconstant +transcript-tails+ 47)
+(defconstant +transcript-watches+ 48)
+(defconstant +transcript-unwatches+ 49)
 (defconstant +idle+ 1)
 (defconstant +working+ 2)
 (defconstant +blocked+ 3)
@@ -2407,6 +2415,225 @@ steps ran while the worker was busy."
                   (not (mc:side2-terminal-focused-p wb-view))))
         (mc::retire-control wb-view)))))
 
+(defun terminal-font-zoom-tests ()
+  "Side2 terminal font resizing via API, keyboard shortcuts and CLAIM SIZE."
+  (let ((node (term-node)))
+    (unwind-protect
+         (multiple-value-bind (cols-auto rows-auto cw-auto ch-auto) (mc::terminal-grid-size node)
+           (declare (ignore rows-auto cw-auto))
+           (check "Terminal font starts in :AUTO mode with compact zoom buttons on screen"
+             (and (eq :auto (mc:side2-terminal-font-size))
+                  (string= "AUTO" (ui-label-text (find-id :term-zoom-reset)))
+                  (find-id :term-zoom-out) (find-id :term-zoom-in)))
+           (mc:set-side2-terminal-font-size 16 *app*)
+           (pump 3)
+           (multiple-value-bind (cols-16 rows-16 cw-16 ch-16) (mc::terminal-grid-size node)
+             (declare (ignore rows-16 cw-16))
+             (check "set-side2-terminal-font-size 16 scales cell metrics and updates header label"
+               (and (eql 16 (mc:side2-terminal-font-size))
+                    (string= "16px" (ui-label-text (find-id :term-zoom-reset)))
+                    (> ch-16 ch-auto)
+                    (< cols-16 cols-auto)
+                    (= ch-16 (term-key mc::+tk-cell-h+))))
+             ;; Ctrl+= / Ctrl+- intercept before side2d (no TerminalKeyEvent sent).
+             (click node)
+             (pump 2)
+             (let ((keys-before (mock-counter *mock* +keys+)))
+               (key #x3d 4)             ; Ctrl+=
+               (pump 2)
+               (let ((after-plus (mc:side2-terminal-font-size)))
+                 (key #x2d 4)           ; Ctrl+-
+                 (pump 2)
+                 (check "Ctrl+= and Ctrl+- zoom the terminal font without forwarding keys to side2d"
+                   (and (eql 17 after-plus)
+                        (eql 16 (mc:side2-terminal-font-size))
+                        (= keys-before (mock-counter *mock* +keys+))))))
+             ;; CLAIM SIZE at 16px, then zoom to 20px -> re-claims smaller grid, then release.
+             (let ((resizes (mock-counter *mock* +resizes+)))
+               (click (find-id :claim-size))
+               (wait-until "claim at 16px" (lambda () (= (1+ resizes) (mock-counter *mock* +resizes+))))
+               (wait-until "grid at 16px" (lambda () (= cols-16 (term-info :columns))))
+               (mc:set-side2-terminal-font-size 20 *app*)
+               (pump 3)
+               (multiple-value-bind (cols-20 rows-20) (mc::terminal-grid-size node)
+                 (declare (ignore rows-20))
+                 (wait-until "reclaim at 20px" (lambda () (= (+ 2 resizes) (mock-counter *mock* +resizes+))))
+                 (wait-until "grid at 20px" (lambda () (= cols-20 (term-info :columns))))
+                 (check "Zooming while CLAIM SIZE is active re-claims the zoomed cols x rows"
+                   (and (< cols-20 cols-16)
+                        (= cols-20 (mock-counter *mock* +last-resize-cols+)))))
+               (click (find-id :claim-size))
+               (wait-until "release zoom claim" (lambda () (= (+ 3 resizes) (mock-counter *mock* +resizes+))))
+               (wait-until "64x20 restored" (lambda () (= 64 (term-info :columns))))
+               (pump 2))
+             ;; Ctrl+0 resets to :AUTO.
+             (click node)
+             (key #x30 4)
+             (pump 3)
+             (check "Ctrl+0 restores :AUTO terminal font sizing"
+               (and (eq :auto (mc:side2-terminal-font-size))
+                    (string= "AUTO" (ui-label-text (find-id :term-zoom-reset)))))))
+      (mc:set-side2-terminal-font-size :auto *app*)
+      (pump 2))))
+
+(defun compact-chrome-tests ()
+  "Compact chrome hides redundant chip strips and collapses layout buttons behind LAYOUT toggle."
+  (unwind-protect
+       (progn
+         (check "Standalone Mission Control starts with compact chrome off"
+           (and (not (mc:side2-compact-chrome-p *app*))
+                (find-id :compact-toggle)
+                (ui-visible-p (find-id :chips))
+                (ui-visible-p (find-id :term-chips))
+                (ui-visible-p (find-id :layout-buttons))
+                (not (ui-visible-p (find-id :layout-toggle)))))
+         (mc:set-side2-compact-chrome *app* t)
+         (pump 3)
+         (check "Compact chrome hides :chips and :term-chips and collapses layout buttons behind :layout-toggle"
+           (and (mc:side2-compact-chrome-p *app*)
+                (not (ui-visible-p (find-id :chips)))
+                (not (ui-visible-p (find-id :term-chips)))
+                (not (ui-visible-p (find-id :layout-buttons)))
+                (ui-visible-p (find-id :layout-toggle))))
+         (click (find-id :layout-toggle))
+         (pump 3)
+         (check "Clicking :layout-toggle expands the layout buttons while staying in compact mode"
+           (and (ui-visible-p (find-id :layout-buttons))
+                (not (ui-visible-p (find-id :chips)))))
+         (mc:set-side2-compact-chrome *app* nil)
+         (pump 3)
+         (check "Disabling compact chrome restores :chips, :term-chips and :layout-buttons"
+           (and (not (mc:side2-compact-chrome-p *app*))
+                (ui-visible-p (find-id :chips))
+                (ui-visible-p (find-id :term-chips))
+                (ui-visible-p (find-id :layout-buttons))
+                (not (ui-visible-p (find-id :layout-toggle)))))
+         (let ((wb-view (mc:make-side2-workbench-view)))
+           (unwind-protect
+                (check "Embedded Workbench Side2 view enables compact chrome by default"
+                  (mc:side2-compact-chrome-p wb-view))
+             (mc::retire-control wb-view))))
+    (mc:set-side2-compact-chrome *app* nil)
+    (pump 2)))
+
+(defun terminal-file-jump-tests ()
+  "Ctrl+click on a file:line:col token in Side2 Terminal extracts and opens the target file."
+  (term-write "^[2J^[HCheck apps/side2/side2-ui.lisp:123:4 here")
+  (multiple-value-bind (path line col) (mc:side2-terminal-path-at-cell (shown-term) 0 10)
+    (check "side2-terminal-path-at-cell resolves repo-relative file:line:col from rendered cells"
+      (and (stringp path) (search "apps/side2/side2-ui.lisp" path)
+           (eql 123 line) (eql 4 col))))
+  (let ((opened nil))
+    (let ((mc:*side2-open-file-fn* (lambda (p &optional ln cl) (setf opened (list p ln cl)))))
+      (multiple-value-bind (cx cy) (cell-origin 0 10)
+        (let* ((root (ui-app-root *app*))
+               (lx (- cx (generix.ui::root-origin-x root)))
+               (ly (- cy (generix.ui::root-origin-y root))))
+          (at (+ lx 2) (+ ly 2))
+          (press 272 1 4)               ; Ctrl+left-click
+          (press 272 0 4)
+          (pump 2))))
+    (check "Ctrl+click on a rendered file:line:col cell invokes *side2-open-file-fn*"
+      (and opened (search "apps/side2/side2-ui.lisp" (first opened))
+           (eql 123 (second opened)) (eql 4 (third opened))))))
+
+(defun terminal-chat-mode-tests ()
+  "Side2 Chat mode: ABI 5 TranscriptFind/Watch/Update/Unwatch, JSONL parser, composer, and 0 B idle."
+  (check "ABI 5 shim exposes transcript streaming and decodes transcript wire fixtures"
+    (and (side2-transcript-available-p)
+         (>= (getf (side2-protocol-info) :abi) 5)
+         (equal '(:kind :transcript-path :full nil :request 61 :path "/tmp/claude-7.jsonl"
+                  :harness "claude" :external-session-id "ext-7")
+                (side2-decode-frame (side2-wire-fixture "transcript-path")))
+         (equal :transcript-chunk (getf (side2-decode-frame (side2-wire-fixture "transcript-chunk")) :kind))
+         (equal :transcript-update (getf (side2-decode-frame (side2-wire-fixture "transcript-update")) :kind))))
+  (let ((parsed (mc:parse-transcript-jsonl
+                 (format nil "~A~%~A~%~A~%"
+                         "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Fix lisp/session.lisp:12\"}}"
+                         "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Inspecting now\"},{\"type\":\"tool_use\",\"name\":\"Read\",\"input\":{\"file_path\":\"lisp/session.lisp\"}}]}}"
+                         "{\"type\":\"event_msg\",\"payload\":{\"type\":\"agent_message\",\"message\":\"Done\"}}"))))
+    (check "parse-transcript-jsonl turns Claude Code and Codex JSONL entries into chat-message structs"
+      (and (= 4 (length parsed))
+           (equal '(:user :assistant :tool :assistant) (mapcar #'mc:chat-message-role parsed))
+           (string= "Read" (mc:chat-message-tool-name (third parsed)))
+           (string= "lisp/session.lisp" (mc:chat-message-tool-detail (third parsed)))
+           (plusp (length (mc:chat-message-file-refs (first parsed)))))))
+  (unwind-protect
+       (let ((finds (mock-counter *mock* +transcript-finds+))
+             (watches (mock-counter *mock* +transcript-watches+)))
+         (mc:set-side2-terminal-view-mode *app* :chat)
+         (wait-until "TranscriptFind + TranscriptWatch initial render"
+                     (lambda ()
+                       (and (> (mock-counter *mock* +transcript-finds+) finds)
+                            (> (mock-counter *mock* +transcript-watches+) watches)
+                            (>= (length (mc::chat-messages-data *app*)) 3))))
+         (pump 3)
+         (check "Switching to Chat mode runs TranscriptFind -> TranscriptWatch and renders initial JSONL"
+           (and (eq :chat (mc:side2-terminal-view-mode *app*))
+                (not (ui-visible-p (find-id :terminal-view)))
+                (ui-visible-p (find-id :chat-pane))
+                (string= "/tmp/mock-claude-1.jsonl" (mc::chat-watch-path *app*))
+                (>= (length (ui-children (find-id :chat-messages))) 3)))
+         ;; Live pushed TranscriptUpdate via gx_mock_push_transcript
+         (mock-push-transcript
+          *mock* "/tmp/mock-claude-1.jsonl"
+          "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"Patched lisp/session.lisp:42 cleanly.\"}}")
+         (wait-until "live pushed TranscriptUpdate"
+                     (lambda () (>= (length (mc::chat-messages-data *app*)) 4)))
+         (pump 3)
+         (let ((last-msg (car (last (mc::chat-messages-data *app*)))))
+           (check "Live gx_mock_push_transcript streams TranscriptUpdate into the retained Chat view"
+             (and (eq :assistant (mc:chat-message-role last-msg))
+                  (search "Patched lisp/session.lisp:42" (mc:chat-message-text last-msg))
+                  (plusp (length (mc:chat-message-file-refs last-msg))))))
+         ;; Composer sends input via TerminalPaste + Return and clears input
+         (let ((pastes (mock-counter *mock* +pastes+))
+               (input (find-id :chat-input)))
+           (setf (ui-value input) "continue with tests")
+           (ui-focus (ui-app-root *app*) input)
+           (key #xff0d 0)
+           (wait-until "Chat composer paste" (lambda () (= (1+ pastes) (mock-counter *mock* +pastes+))))
+           (pump 3)
+           (check "Chat composer pastes message + Return to active terminal and clears input"
+             (and (string= "continue with tests" (mock-last-paste))
+                  (string= "" (ui-value input)))))
+         ;; 0 B idle allocation gate in Chat mode!
+         (idle-allocation-test "Terminal tab in Chat mode watching live transcript")
+         ;; Switching to a plain shell (session 3) shows graceful fallback and unwatches session 1.
+         (let ((unwatches (mock-counter *mock* +transcript-unwatches+)))
+           (setf (mc::term-choice *app*) (side2-find-terminal (daemon) 3))
+           (mc::refresh-terminal *app*)
+           (wait-until "plain shell fallback and unwatch"
+                       (lambda ()
+                         (and (> (mock-counter *mock* +transcript-unwatches+) unwatches)
+                              (search "No agent transcript" (ui-label-text (find-id :chat-status))))))
+           (pump 2)
+           (check "Plain shell without a transcript shows fallback status and unwatches prior path"
+             (and (null (mc::chat-watch-path *app*))
+                  (search "No agent transcript" (ui-label-text (find-id :chat-status))))))
+         ;; Switch back to session 1, wait for watch, then switch back to :PTY -> calls TranscriptUnwatch.
+         (let ((w-before (mock-counter *mock* +transcript-watches+)))
+           (setf (mc::term-choice *app*) (side2-find-terminal (daemon) 1))
+           (mc::refresh-terminal *app*)
+           (wait-until "re-watch session 1"
+                       (lambda () (and (> (mock-counter *mock* +transcript-watches+) w-before)
+                                       (string= "/tmp/mock-claude-1.jsonl" (mc::chat-watch-path *app*)))))
+           (mc:set-side2-terminal-view-mode *app* :pty)
+           (wait-until "TranscriptUnwatch on return to PTY"
+                       (lambda () (= (mock-counter *mock* +transcript-watches+)
+                                     (mock-counter *mock* +transcript-unwatches+))))
+           (wait-until "session 1 live again"
+                       (lambda () (and (eql 1 (term-id)) (eq :live (term-info :state)))))
+           (pump 3)
+           (check "Returning to :PTY calls TranscriptUnwatch and restores the live terminal grid"
+             (and (eq :pty (mc:side2-terminal-view-mode *app*))
+                  (ui-visible-p (find-id :terminal-view))
+                  (not (ui-visible-p (find-id :chat-pane)))
+                  (= (mock-counter *mock* +transcript-watches+)
+                     (mock-counter *mock* +transcript-unwatches+))))))
+    (mc:set-side2-terminal-view-mode *app* :pty)
+    (pump 2)))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Phase 4: workspace edits, remote hosts, hooks and Activity pairing
 ;;; ---------------------------------------------------------------------------
@@ -3397,10 +3624,12 @@ gets both the next time it refreshes, as one left open across reload-generix doe
     ;; view directly in the split.
     (ui-rebuild-children main (remove (gethash :hosts-bar widgets) (ui-children main)))
     (ui-rebuild-children outer (list scroll (second (ui-children outer))))
-    (ui-rebuild-children toolbar (remove (gethash :sync-activities widgets)
-                                         (ui-children toolbar)))
+    (ui-rebuild-children toolbar (remove-if (lambda (n)
+                                              (member (ui-id n) '(:sync-activities :compact-toggle)))
+                                            (ui-children toolbar)))
     (dolist (id '(:hosts-bar :hosts :host-name :host-add :host-reconnect :host-disconnect
-                  :sync-activities :host-status :layout-bar :layout-add-tab :layout-close-tab
+                  :sync-activities :compact-toggle :host-status :layout-bar :layout-toggle
+                  :layout-buttons :layout-add-tab :layout-close-tab
                   :layout-select :layout-split-v :layout-split-h :layout-close-pane
                   :layout-flip :layout-status))
       (remhash id widgets))
@@ -3408,6 +3637,7 @@ gets both the next time it refreshes, as one left open across reload-generix doe
       (and (= 3 (length (ui-children main))) (eq scroll (first (ui-children outer)))
            (= 4 (length (ui-children toolbar)))
            (null (find-id :sync-activities (ui-app-root app)))
+           (null (find-id :compact-toggle (ui-app-root app)))
            (null (find-id :hosts-bar (ui-app-root app)))
            (null (find-id :layout-bar (ui-app-root app)))))
     (mc::refresh app)
@@ -3416,7 +3646,7 @@ gets both the next time it refreshes, as one left open across reload-generix doe
         (and (= 4 (length rows)) (eq (second rows) (gethash :hosts-bar widgets))
              (eq toolbar (first rows))
              (eq (gethash :sync-activities widgets) (third (ui-children toolbar)))
-             (equal '(:reconnect :resnapshot :sync-activities :link :detail)
+             (equal '(:reconnect :resnapshot :sync-activities :link :detail :compact-toggle)
                     (mapcar #'ui-id (ui-children toolbar)))
              (eq (gethash :hosts-bar widgets) (find-id :hosts-bar (ui-app-root app)))
              (eq outer (fourth rows))
@@ -3519,15 +3749,18 @@ gets both the next time it refreshes, as one left open across reload-generix doe
          (zerop (+ (mock-term-attached *mock* 1) (mock-term-attached *mock* 2)
                    (mock-term-attached *mock* 3)))
          (= (mock-counter *mock* +attaches+) (1+ (mock-counter *mock* +detaches+)))))
-  (check "Across every scenario side2d saw only reads, prompt answers, hunk resolves, two pastes, one open, the keys typed into the attached terminal and the ten explicit resizes"
+  (check "Across every scenario side2d saw only reads, prompt answers, hunk resolves, three pastes, one open, transcript watches, the keys typed into the attached terminal and the thirteen explicit resizes"
     (and (zerop (mock-counter *mock* +unexpected+))
          ;; The workspace edits all went to the lab daemon.
          (every #'zerop (edit-counters))
          (zerop (mock-counter *mock* +workspace-refusals+))
          (= 1 (mock-counter *mock* +buffer-opens+))
-         (= 2 (mock-counter *mock* +pastes+))
-         (= 10 (mock-counter *mock* +resizes+)) ; includes 200x80 scrollback + focused claim/release
+         (= 3 (mock-counter *mock* +pastes+)) ; includes Chat composer message
+         (= 13 (mock-counter *mock* +resizes+)) ; includes 200x80 scrollback + focused + zoomed claim/release
          (= 1 (mock-counter *mock* +inputs+))
+         (plusp (mock-counter *mock* +transcript-finds+))
+         (plusp (mock-counter *mock* +transcript-watches+))
+         (= (mock-counter *mock* +transcript-watches+) (mock-counter *mock* +transcript-unwatches+))
          (= (mock-counter *mock* +resolves+)
             (+ (mock-counter *mock* +accepts+) (mock-counter *mock* +rejects+)))))
   (side2-disconnect-all)
@@ -3777,6 +4010,10 @@ hunks, one that a second Generix image accepts and one it refuses."
                            (idle-allocation-test
                             "Terminal tab attached to a live session, focused")
                            (terminal-stream-test)
+                           (terminal-font-zoom-tests)
+                           (compact-chrome-tests)
+                           (terminal-file-jump-tests)
+                           (terminal-chat-mode-tests)
                            (phase4-tests)
                            (close-tests))))
                 (destroy-desktop-session *session*))))
