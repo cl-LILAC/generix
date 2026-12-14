@@ -67,7 +67,8 @@
      (:file "workbench-pins")
      (:file "workbench-jump")
      (:file "workbench-ide")
-     (:file "workbench-settings")))
+     (:file "workbench-settings")
+     (:file "workbench-mcp")))
    (:module "side2-ui"
     :pathname "apps/side2"
     :serial t

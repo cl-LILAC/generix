@@ -65,7 +65,7 @@ namespace {
 using namespace side2;
 using namespace generix::terminal;
 
-constexpr uint32_t abi_version = 4;
+constexpr uint32_t abi_version = 5;
 // The protocol revision this shim speaks: Hello announces it. side2d answers
 // with its own revision, which may be newer: revisions only append messages
 // and a daemon keeps serving older clients, so anything at or above ours is
@@ -120,6 +120,9 @@ enum EventKind : uint32_t {
   // 2 Tab, 3 terminal), u64 id.
   EvObject = 20,
   EvOverflow = 21,
+  EvTranscriptPath = 22,
+  EvTranscriptChunk = 23,
+  EvTranscriptUpdate = 24,
 };
 enum ConnState : uint32_t {
   Disconnected = 0,
@@ -473,6 +476,25 @@ std::optional<Ev> translate(const Packet &p, std::map<uint64_t, bool> &dirty,
             e.u32(3);
             e.u64(m.session_id.value);
           }
+          return e;
+        } else if constexpr (std::is_same_v<T, TranscriptPath>) {
+          Ev e(EvTranscriptPath, 0, req);
+          e.str(m.path);
+          e.str(m.harness);
+          e.str(m.external_session_id);
+          return e;
+        } else if constexpr (std::is_same_v<T, TranscriptChunk>) {
+          Ev e(EvTranscriptChunk, m.truncated ? flag_truncated : 0, req);
+          e.u64(m.next_offset);
+          e.u64(m.file_size);
+          e.str(m.data);
+          return e;
+        } else if constexpr (std::is_same_v<T, TranscriptUpdate>) {
+          Ev e(EvTranscriptUpdate, m.truncated ? flag_truncated : 0, req);
+          e.u64(m.next_offset);
+          e.u64(m.file_size);
+          e.str(m.path);
+          e.str(m.data);
           return e;
         } else {
           if (!req)
@@ -1660,6 +1682,22 @@ std::optional<Packet> fixture(const std::string &name) {
                                         TerminalFrame{SessionId{8}, Generation{1},
                                                       true, 80, 24, 0, Cursor{},
                                                       {}}}};
+  if (name == "transcript-find")
+    return Packet{{61}, TranscriptFind{SessionId{7}, "claude", "/src/generix", "ext-7"}};
+  if (name == "transcript-path")
+    return Packet{{61}, TranscriptPath{"/tmp/claude-7.jsonl", "claude", "ext-7"}};
+  if (name == "transcript-tail")
+    return Packet{{62}, TranscriptTail{"/tmp/claude-7.jsonl", 0, 262144}};
+  if (name == "transcript-chunk")
+    return Packet{{62}, TranscriptChunk{"{\"role\":\"user\",\"content\":\"hi\"}\n", 31, 31, false}};
+  if (name == "transcript-watch")
+    return Packet{{63}, TranscriptWatch{"/tmp/claude-7.jsonl", 0, 262144}};
+  if (name == "transcript-unwatch")
+    return Packet{{64}, TranscriptUnwatch{"/tmp/claude-7.jsonl"}};
+  if (name == "transcript-update")
+    return Packet{{}, TranscriptUpdate{"/tmp/claude-7.jsonl",
+                                       "{\"role\":\"assistant\",\"content\":\"hello\"}\n",
+                                       70, 70, false}};
   return std::nullopt;
 }
 } // namespace
@@ -2000,6 +2038,57 @@ GX_API int gx_side2_watch_buffer(void *handle, uint64_t buffer_id, int on) {
     }
     wake(*c);
     return 0;
+  });
+}
+
+// --- Transcripts (ABI 5) -----------------------------------------------------
+
+GX_API int gx_side2_transcript_find(void *handle, uint64_t request_id,
+                                    uint64_t session_id, const char *harness,
+                                    const char *cwd,
+                                    const char *external_session_id) {
+  return guarded([&] {
+    std::string h = harness ? harness : "";
+    std::string d = cwd ? cwd : "";
+    std::string ext = external_session_id ? external_session_id : "";
+    if (!valid_utf8(h) || !valid_utf8(d) || !valid_utf8(ext))
+      return -3;
+    return send_request(handle, request_id,
+                        TranscriptFind{SessionId{session_id}, std::move(h),
+                                       std::move(d), std::move(ext)});
+  });
+}
+
+GX_API int gx_side2_transcript_tail(void *handle, uint64_t request_id,
+                                    const char *path, uint64_t offset,
+                                    uint32_t max_bytes) {
+  return guarded([&] {
+    if (!text_ok(path, 4096, false))
+      return -3;
+    return send_request(handle, request_id,
+                        TranscriptTail{path, offset,
+                                       max_bytes ? max_bytes : 262144u});
+  });
+}
+
+GX_API int gx_side2_transcript_watch(void *handle, uint64_t request_id,
+                                     const char *path, uint64_t offset,
+                                     uint32_t max_bytes) {
+  return guarded([&] {
+    if (!text_ok(path, 4096, false))
+      return -3;
+    return send_request(handle, request_id,
+                        TranscriptWatch{path, offset,
+                                        max_bytes ? max_bytes : 262144u});
+  });
+}
+
+GX_API int gx_side2_transcript_unwatch(void *handle, uint64_t request_id,
+                                       const char *path) {
+  return guarded([&] {
+    if (!text_ok(path, 4096, false))
+      return -3;
+    return send_request(handle, request_id, TranscriptUnwatch{path});
   });
 }
 

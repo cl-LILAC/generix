@@ -1168,7 +1168,13 @@
    #:*notes-prose-max-width* #:*workbench-sparks-enabled-p*
    #:*lisp-shell-default-font-size* #:*terminal-default-font-size*
    #:workbench-set-font-size #:workbench-apply-font-scale #:workbench-reset-settings
-   #:quick-jump-open-p #:toggle-quick-jump
+   #:quick-jump-open-p #:toggle-quick-jump #:open-quick-jump #:open-command-palette
+   #:*workbench-workspace-root* #:workbench-workspace-root #:set-workbench-workspace-root
+   #:refresh-workspace-file-index #:*workbench-recent-files* #:record-recent-file
+   #:build-attention-strip #:refresh-attention-strip #:attention-strip-visible-p
+   #:workbench-mcp-socket-path #:start-workbench-mcp-server #:stop-workbench-mcp-server
+   #:workbench-mcp-running-p #:register-workbench-mcp-tool #:list-workbench-mcp-tools
+   #:dispatch-workbench-mcp-request #:handle-workbench-mcp-json-line
    #:save-workbench-state #:restore-workbench-state
    #:send-to-lisp-shell #:open-file-at-line
    #:*notes-dir* #:*notes-outbox-dir* #:*logd-socket-path*
