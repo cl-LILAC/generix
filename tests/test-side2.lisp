@@ -2873,11 +2873,19 @@ steps ran while the worker was busy."
          (sp-side2 (find "side2" (side2-daemon-spaces d) :key #'side2-space-name :test #'string=)))
     (unwind-protect
          (progn
-           ;; Start from clean unread state (earlier tests may have transitioned t2).
-           (clrhash mc::*terminal-done-unread*)
-           (clrhash mc::*terminal-unread-cleared*)
+           ;; Start from clean state (earlier tests leave t2 :working / unread).
+           (mock-set-agent *mock* 1 +working+ "claude" "Editing lisp/session.lisp" "hook")
+           (mock-set-agent *mock* 2 +idle+ "codex" "" "screen")
            (mock-terminal-status *mock* 2 0 0 1 -1)
            (mock-terminal-status *mock* 3 0 0 1 -1)
+           (wait-until "clean initial dot states"
+                       (lambda ()
+                         (and (eq :working (side2-agent-state (agent 1)))
+                              (eq :idle (side2-agent-state (agent 2)))
+                              (not (side2-terminal-unread-p t2))
+                              (not (side2-terminal-unread-p t3)))))
+           (clrhash mc::*terminal-done-unread*)
+           (clrhash mc::*terminal-unread-cleared*)
            (pump 2)
            (check "Left tree is a side2-nav-tree subclass of ui-tree"
              (and (typep (find-id :tree) 'mc:side2-nav-tree)
