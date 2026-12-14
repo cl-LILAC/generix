@@ -26,6 +26,7 @@
      (:file "overview")
      (:file "desktop-menu")
      (:file "overlay")
+     (:file "screenshot-overlay")
      (:file "windows")
      (:file "ui-core")
      (:file "ui-widgets")

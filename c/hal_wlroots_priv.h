@@ -31,6 +31,7 @@ typedef enum ctrl_kind {
     CTRL_INJECT_KEY,
     CTRL_INJECT_SWIPE,
     CTRL_CLIPBOARD_SET,
+    CTRL_CLIPBOARD_SET_DATA,
     CTRL_CURSOR_SHAPE,
     CTRL_SET_XKB_OPTIONS
 } ctrl_kind_t;
@@ -265,6 +266,9 @@ struct hal_ctx {
     pthread_mutex_t              clip_lock;
     char                         clip_text[65536];
     uint32_t                     clip_len;
+    char                         clip_mime[128];
+    uint8_t                     *clip_data;
+    uint32_t                     clip_data_len;
     struct wl_event_source      *clip_read_source;
     int                          clip_read_fd;
     char                         clip_read_buf[65536];

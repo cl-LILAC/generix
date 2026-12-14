@@ -176,7 +176,8 @@ static void on_keyboard_key(struct wl_listener *listener, void *data) {
     uint32_t grab = atomic_load_explicit(&ctx->input_grab_flags, memory_order_relaxed);
     bool is_super = (mods & WLR_MODIFIER_LOGO) != 0;
     bool switch_chord = kev->keycode == KEY_TAB && (mods & WLR_MODIFIER_ALT);
-    bool forward = !(is_super || reserved_arrow || switch_chord || (grab & HAL_GRAB_KEYBOARD));
+    bool is_print = (keysym == XKB_KEY_Print);
+    bool forward = !(is_super || reserved_arrow || switch_chord || is_print || (grab & HAL_GRAB_KEYBOARD));
     if (kev->keycode < KEY_CNT) {
         if (state == HAL_KEY_PRESSED && kb->delivery[kev->keycode] == KEY_UP_IDLE)
             kb->delivery[kev->keycode] = forward ? KEY_CLIENT_DOWN : KEY_WM_DOWN;
@@ -526,6 +527,7 @@ static void hal_clip_source_send(struct wlr_data_source *wlr_src,
         size_t off = 0;
         while (off < src->len) {
             ssize_t w = write(fd, src->text + off, src->len - off);
+            if (w < 0 && errno == EINTR) continue;
             if (w <= 0) break;
             off += (size_t)w;
         }
@@ -571,6 +573,39 @@ static void set_selection_from_lisp_on_wlr_thread(hal_ctx_t *ctx) {
     if (m2) *m2 = strdup("text/plain");
     char **m3 = wl_array_add(&src->base.mime_types, sizeof(char *));
     if (m3) *m3 = strdup("UTF8_STRING");
+
+    uint32_t serial = wl_display_next_serial(ctx->wl_display);
+    wlr_seat_set_selection(ctx->seat, &src->base, serial);
+}
+
+static void set_data_selection_from_lisp_on_wlr_thread(hal_ctx_t *ctx) {
+    if (!ctx->seat) return;
+    struct hal_clip_source *src = calloc(1, sizeof(*src));
+    if (!src) return;
+
+    char mime[128] = {0};
+    pthread_mutex_lock(&ctx->clip_lock);
+    uint32_t len = ctx->clip_data_len;
+    memcpy(mime, ctx->clip_mime, sizeof(mime));
+    mime[sizeof(mime) - 1u] = '\0';
+    if (len > 0 && ctx->clip_data) {
+        src->text = malloc(len);
+        if (src->text) {
+            memcpy(src->text, ctx->clip_data, len);
+            src->len = len;
+        }
+    }
+    pthread_mutex_unlock(&ctx->clip_lock);
+
+    if (!mime[0] || (len > 0 && !src->text)) {
+        free(src->text);
+        free(src);
+        return;
+    }
+
+    wlr_data_source_init(&src->base, &hal_clip_source_impl);
+    char **m1 = wl_array_add(&src->base.mime_types, sizeof(char *));
+    if (m1) *m1 = strdup(mime);
 
     uint32_t serial = wl_display_next_serial(ctx->wl_display);
     wlr_seat_set_selection(ctx->seat, &src->base, serial);
@@ -732,6 +767,9 @@ void hal_priv_input_command(hal_ctx_t *ctx, ctrl_msg_t msg) {
     }
     case CTRL_CLIPBOARD_SET:
         set_selection_from_lisp_on_wlr_thread(ctx);
+        break;
+    case CTRL_CLIPBOARD_SET_DATA:
+        set_data_selection_from_lisp_on_wlr_thread(ctx);
         break;
     case CTRL_CURSOR_SHAPE:
         if (!ctx->pointer_on_foreign && ctx->cursor && ctx->cursor_mgr) {

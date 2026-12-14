@@ -131,6 +131,15 @@
                        :accessor %session-overview-rect)
    (overview-emit-closure :initform nil :accessor %session-overview-emit-closure)
    (overview-was-visible-p :initform nil :accessor %session-overview-was-visible-p)
+   ;; Compositor-native Screenshot Region Overlay (0 B GC when idle)
+   (screenshot-overlay              :initform (generix.screenshot-overlay:make-screenshot-overlay-state)
+                                    :reader session-screenshot-overlay)
+   (screenshot-overlay-canvas       :initform nil :accessor %session-screenshot-overlay-canvas)
+   (screenshot-overlay-tex          :initform +hal-handle-null+ :accessor %session-screenshot-overlay-tex)
+   (screenshot-overlay-rect         :initform (make-array 4 :element-type 'single-float :initial-element 0.0f0)
+                                    :accessor %session-screenshot-overlay-rect)
+   (screenshot-overlay-emit-closure :initform nil :accessor %session-screenshot-overlay-emit-closure)
+   (screenshot-overlay-was-active-p :initform nil :accessor %session-screenshot-overlay-was-active-p)
    (pointer-moved-p    :initform nil :accessor %session-pointer-moved-p)
    (fault-count        :initform 0   :accessor session-fault-count)
    (last-fault         :initform nil :accessor session-last-fault))
@@ -282,6 +291,8 @@
       (when (menu-target *active-session*) (close-window-menu *active-session*))
       (when (generix.overview:overview-visible-p (session-overview *active-session*))
         (generix.overview:overview-close (session-overview *active-session*) eng))
+      (when (generix.screenshot-overlay:screenshot-overlay-active-p (session-screenshot-overlay *active-session*))
+        (close-screenshot-overlay *active-session* :cancel-p t))
       (when (hud-probe-mode-p (session-hud *active-session*)) (set-inspection-mode *active-session* nil))
       (setf (inspect-press *active-session*) nil)
       (when (switcher-ids *active-session*) (finish-switcher *active-session* nil))
@@ -1154,6 +1165,8 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
              (when (switcher-ids s) (finish-switcher s nil))
              (when (generix.overview:overview-visible-p (session-overview s))
                (generix.overview:overview-close (session-overview s) (session-engine s)))
+             (when (generix.screenshot-overlay:screenshot-overlay-active-p (session-screenshot-overlay s))
+               (close-screenshot-overlay s :cancel-p t))
              (when (eq (session-workspace-mode s) :hud)
                (setf (saved-hud-rect s) (copy-seq (engine-overlay-rect (session-engine s)))))
              (draw-quit-confirmation s)
@@ -1390,7 +1403,70 @@ presentation pills into scrollback."
     (#x40 #x74   open-shell nil)
     (#x40 #x70   open-meta-run nil)
     (#x40 #x2C   open-settings nil)
-    (#x08 #x78   open-meta-run nil)))
+    (#x08 #x78   open-meta-run nil)
+    ;; Compositor-native screenshot region overlay & direct captures
+    (#x00 #xFF61 screenshot-region-overlay nil)
+    (#x41 #x73   screenshot-region-overlay nil)
+    (#x41 #x53   screenshot-region-overlay nil)
+    (#x40 #xFF61 screenshot-active-window nil)
+    (#x01 #xFF61 screenshot-full-screen nil)))
+
+(define-command screenshot-region-overlay ((ignored presentation-object))
+    (:keybinding "Print")
+  "Start the compositor-native interactive region screenshot overlay (Print / Super+Shift+S)."
+  (declare (ignore ignored))
+  (when *active-session*
+    (open-screenshot-overlay *active-session*)))
+
+(define-command screenshot-active-window ((ignored presentation-object))
+    (:keybinding "Super-Print")
+  "Capture the active window directly, copy PNG to Wayland clipboard, and post a clickable toast."
+  (declare (ignore ignored))
+  (when *active-session*
+    (let* ((s *active-session*)
+           (eng (session-engine s))
+           (backend (session-backend s))
+           (entry (focused-entry eng)))
+      (multiple-value-bind (sel shot png)
+          (generix.screenshot-overlay:capture-active-window-direct s backend eng entry)
+        (declare (ignore png))
+        (push-notification
+         :app-name "screenshot"
+         :summary "Window Copied to Clipboard"
+         :body (format nil "~A (~Dx~D) · Click to Annotate"
+                       (generix.image:image-name shot)
+                       (generix.image:image-width shot)
+                       (generix.image:image-height shot))
+         :timeout-ms 5000
+         :action-fn (lambda ()
+                      (let ((*active-session* s))
+                        (generix.screenshot-overlay:open-selection-in-studio sel s))))
+        (%mark-all-native-dirty s)
+        sel))))
+
+(define-command screenshot-full-screen ((ignored presentation-object))
+    (:keybinding "Shift-Print")
+  "Capture the full compositor output directly, copy PNG to Wayland clipboard, and post a clickable toast."
+  (declare (ignore ignored))
+  (when *active-session*
+    (let* ((s *active-session*)
+           (eng (session-engine s))
+           (backend (session-backend s)))
+      (multiple-value-bind (sel shot png)
+          (generix.screenshot-overlay:capture-full-screen-direct s backend eng)
+        (declare (ignore png))
+        (push-notification
+         :app-name "screenshot"
+         :summary "Screenshot Copied to Clipboard"
+         :body (format nil "Full Screen (~Dx~D) · Click to Annotate"
+                       (generix.image:image-width shot)
+                       (generix.image:image-height shot))
+         :timeout-ms 5000
+         :action-fn (lambda ()
+                      (let ((*active-session* s))
+                        (generix.screenshot-overlay:open-selection-in-studio sel s))))
+        (%mark-all-native-dirty s)
+        sel))))
 
 (define-command toggle-front-panel-reveal ((object presentation-object)) ()
   "Toggle the bottom panel's manual reveal or hide override."
@@ -1791,6 +1867,13 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
                                               (%session-overview-tex session))))
     (when (%session-overview-canvas session)
       (destroy-rgba-canvas (%session-overview-canvas session)))
+    (when (eq generix.tier1:*screenshot-overlay-emit-fn* (%session-screenshot-overlay-emit-closure session))
+      (setf generix.tier1:*screenshot-overlay-emit-fn* nil))
+    (when (/= (%session-screenshot-overlay-tex session) +hal-handle-null+)
+      (ignore-errors (backend-destroy-texture (session-backend session)
+                                              (%session-screenshot-overlay-tex session))))
+    (when (%session-screenshot-overlay-canvas session)
+      (destroy-rgba-canvas (%session-screenshot-overlay-canvas session)))
     (when (/= (%session-lock-tex session) +hal-handle-null+)
       (ignore-errors (backend-destroy-texture (session-backend session)
                                               (%session-lock-tex session))))
@@ -1887,7 +1970,9 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
                  (null (switcher-ids session))
                  (not (generix.desktop-menu:desktop-menu-open-p (session-desktop-menu session)))
                  (null (generix.palette:meta-run-window))
-                 (not (generix.overview:overview-active-p ov)))
+                 (not (generix.overview:overview-active-p ov))
+                 (not (generix.screenshot-overlay:screenshot-overlay-active-p
+                       (session-screenshot-overlay session))))
         (let ((px (the fixnum (truncate (engine-pointer-x eng))))
               (py (the fixnum (truncate (engine-pointer-y eng)))))
           (when (eq :trigger (generix.overview:overview-check-hot-corner ov px py))
