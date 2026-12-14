@@ -55,6 +55,7 @@
    #:overview-step
    ;; Painting
    #:overview-render-chrome
+   #:overview-render-secondary-cover
    #:overview-emit-live-thumbnails
    ;; Input
    #:overview-handle-pointer-motion
@@ -1149,6 +1150,40 @@ On a closed overview CANVAS is cleared to transparent."
                          (+ dy (px (snap (* (- zoom 1f0) +strip-h+)))))
            (render-drag ov canvas theme dx dy))))
   (setf (ov-dirty-p ov) nil)
+  canvas)
+
+(defun overview-render-secondary-cover (ov canvas &optional theme label)
+  "Paint a Mission Control dim scrim cover onto CANVAS for a secondary monitor so
+non-primary outputs stay cleanly dimmed while Mission Control is visible.
+On a closed overview CANVAS is cleared to transparent."
+  (declare (type overview-state ov))
+  (cond
+    ((not (ov-active-p ov))
+     (canvas-clear canvas 0))
+    (t
+     (let* ((theme (or theme (active-theme)))
+            (zoom (overview-zoom))
+            (shown (max 0f0 (min 1f0 zoom)))
+            (w (canvas-width canvas))
+            (h (canvas-height canvas)))
+       (declare (type single-float zoom shown) (type fixnum w h))
+       (canvas-clear canvas (logior +scrim-rgb+ (px (* +scrim-alpha+ shown))))
+       (when (and (> shown +furnish-zoom+) (>= w 220) (>= h 96))
+         (let* ((activity (ov-selected-activity ov))
+                (jewel (theme-jewel-color (or activity :dev) theme))
+                (text (or label (format nil "MISSION CONTROL · ~:(~A~)" (or activity :desktop))))
+                (text-w (measure-text text :font :ui-bold))
+                (bw (min (- w 32) (+ text-w 44)))
+                (bh 38)
+                (bx (floor (- w bw) 2))
+                (by (floor (- h bh) 2)))
+           (canvas-fill-machined-bevel canvas bx by bw bh +tray-base+ +tray-hi+ +tray-lo+
+                                       :bevel 2 :accent-top-rgba jewel)
+           (canvas-draw-text canvas text
+                             (+ bx (max 12 (floor (- bw text-w) 2)))
+                             (+ by 11)
+                             (theme-muted-fg theme)
+                             :font :ui-bold))))))
   canvas)
 
 ;;; ---------------------------------------------------------------------------

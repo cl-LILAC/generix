@@ -14,6 +14,19 @@
 
 (defvar *inspection-mode-p* nil)
 
+(defstruct (output-backing (:conc-name ob-))
+  "Per-output cached BGRA canvas + GPU texture backing for backdrop, lock screen, or overview."
+  (output-id 0 :type (unsigned-byte 64))
+  (canvas nil)
+  (texture +hal-handle-null+ :type (unsigned-byte 64))
+  (logical-w 0 :type fixnum)
+  (logical-h 0 :type fixnum)
+  (scale-fp +output-scale-fp-one+ :type (unsigned-byte 32))
+  (theme-gen -1 :type fixnum)
+  (empty-p :uninitialized)
+  (primary-p nil :type boolean)
+  (seen-p nil :type boolean))
+
 (defclass desktop-session ()
   ((backend            :initarg :backend            :initform nil :accessor session-backend)
    (engine             :initarg :engine             :initform nil :accessor session-engine)
@@ -30,6 +43,8 @@
    (backdrop-tex       :initarg :backdrop-tex       :initform +hal-handle-null+ :accessor %session-backdrop-tex)
    (backdrop-gen       :initarg :backdrop-gen       :initform 0 :accessor %session-backdrop-gen)
    (backdrop-empty-p   :initform :uninitialized     :accessor %session-backdrop-empty-p)
+   (backdrop-outputs   :initform nil                :accessor %session-backdrop-outputs)
+   (backdrop-output-gen :initform -1                :accessor %session-backdrop-output-gen)
    ;; Springy motion runtime coordination (0 B GC when idle)
    (motion-was-active-p :initform nil :accessor %session-motion-was-active-p)
    (shade-anim-entry   :initform nil :accessor %session-shade-anim-entry)
@@ -48,6 +63,9 @@
    (toast-tex          :initform +hal-handle-null+ :accessor %session-toast-tex)
    (lock-canvas        :initform nil :accessor %session-lock-canvas)
    (lock-tex           :initform +hal-handle-null+ :accessor %session-lock-tex)
+   (lock-outputs       :initform nil :accessor %session-lock-outputs)
+   (lock-output-gen    :initform -1  :accessor %session-lock-output-gen)
+   (lock-was-active-p  :initform nil :accessor %session-lock-was-active-p)
    (lock-input         :initform ""  :accessor %session-lock-input)
    (lock-status        :initform ""  :accessor %session-lock-status)
    (lock-dirty-p       :initform nil :accessor %session-lock-dirty-p)
@@ -131,6 +149,11 @@
                        :accessor %session-overview-rect)
    (overview-emit-closure :initform nil :accessor %session-overview-emit-closure)
    (overview-was-visible-p :initform nil :accessor %session-overview-was-visible-p)
+   (overview-outputs   :initform nil :accessor %session-overview-outputs)
+   (overview-output-gen :initform -1 :accessor %session-overview-output-gen)
+   (overview-secondary-zoom :initform -1.0f0 :accessor %session-overview-secondary-zoom)
+   (overview-secondary-activity :initform nil :accessor %session-overview-secondary-activity)
+   (overview-secondary-theme-gen :initform -1 :accessor %session-overview-secondary-theme-gen)
    ;; Compositor-native Screenshot Region Overlay (0 B GC when idle)
    (screenshot-overlay              :initform (generix.screenshot-overlay:make-screenshot-overlay-state)
                                     :reader session-screenshot-overlay)
@@ -156,6 +179,66 @@
 
 (defun %make-desktop-session (&rest initargs)
   (apply #'make-instance 'desktop-session initargs))
+
+(defun %free-output-backing (backend ob)
+  "Destroy the GPU texture and off-heap BGRA canvas owned by OB."
+  (when ob
+    (when (and backend (/= (ob-texture ob) +hal-handle-null+))
+      (ignore-errors (backend-destroy-texture backend (ob-texture ob))))
+    (setf (ob-texture ob) +hal-handle-null+)
+    (when (ob-canvas ob)
+      (ignore-errors (destroy-rgba-canvas (ob-canvas ob)))
+      (setf (ob-canvas ob) nil))))
+
+(defun %free-output-backing-list (backend backings)
+  "Destroy every OUTPUT-BACKING in BACKINGS."
+  (dolist (ob backings)
+    (%free-output-backing backend ob))
+  nil)
+
+(defun %release-lock-screen-resources (session)
+  "Destroy all per-output lock-screen textures and canvases and clear Tier 1 lock handles."
+  (let ((backend (session-backend session))
+        (eng (session-engine session)))
+    (if (%session-lock-outputs session)
+        (progn
+          (%free-output-backing-list backend (%session-lock-outputs session))
+          (setf (%session-lock-outputs session) nil
+                (%session-lock-tex session) +hal-handle-null+
+                (%session-lock-canvas session) nil))
+        (progn
+          (when (and backend (/= (%session-lock-tex session) +hal-handle-null+))
+            (ignore-errors (backend-destroy-texture backend (%session-lock-tex session)))
+            (setf (%session-lock-tex session) +hal-handle-null+))
+          (when (%session-lock-canvas session)
+            (ignore-errors (destroy-rgba-canvas (%session-lock-canvas session)))
+            (setf (%session-lock-canvas session) nil))))
+    (when eng
+      (setf (engine-lock-texture eng) +hal-handle-null+)
+      (engine-clear-output-textures eng :lock))
+    (setf (%session-lock-was-active-p session) nil
+          (%session-lock-output-gen session) -1)))
+
+(defun %release-overview-resources (session)
+  "Destroy all primary and per-output secondary Mission Control textures/canvases and clear Tier 1 handles."
+  (let ((backend (session-backend session))
+        (eng (session-engine session)))
+    (when (%session-overview-outputs session)
+      (%free-output-backing-list backend (%session-overview-outputs session))
+      (setf (%session-overview-outputs session) nil))
+    (when (and backend (/= (%session-overview-tex session) +hal-handle-null+))
+      (ignore-errors (backend-destroy-texture backend (%session-overview-tex session)))
+      (setf (%session-overview-tex session) +hal-handle-null+))
+    (when (%session-overview-canvas session)
+      (ignore-errors (destroy-rgba-canvas (%session-overview-canvas session)))
+      (setf (%session-overview-canvas session) nil))
+    (when eng
+      (setf (engine-overview-texture eng) +hal-handle-null+)
+      (engine-clear-output-textures eng :overview))
+    (setf (%session-overview-output-gen session) -1
+          (%session-overview-secondary-zoom session) -1.0f0
+          (%session-overview-secondary-activity session) nil
+          (%session-overview-secondary-theme-gen session) -1)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Core Self-Documenting Desktop & WM Commands
@@ -402,6 +485,7 @@ leaving unrelated windows across all Activities untouched."
             (%session-lock-input *active-session*) ""
             (%session-lock-status *active-session*) ""
             (%session-lock-dirty-p *active-session*) nil)
+      (%release-lock-screen-resources *active-session*)
       (%sync-focus-to-backend *active-session*)
       (%mark-all-native-dirty *active-session*)
       t)))
@@ -1988,11 +2072,18 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
                                               (session-top-bar-tex session))))
     (when (session-top-bar-canvas session)
       (destroy-rgba-canvas (session-top-bar-canvas session)))
-    (when (/= (%session-backdrop-tex session) +hal-handle-null+)
-      (ignore-errors (backend-destroy-texture (session-backend session)
-                                              (%session-backdrop-tex session))))
-    (when (%session-backdrop-canvas session)
-      (destroy-rgba-canvas (%session-backdrop-canvas session)))
+    (if (%session-backdrop-outputs session)
+        (progn
+          (%free-output-backing-list (session-backend session) (%session-backdrop-outputs session))
+          (setf (%session-backdrop-outputs session) nil
+                (%session-backdrop-canvas session) nil
+                (%session-backdrop-tex session) +hal-handle-null+))
+        (progn
+          (when (/= (%session-backdrop-tex session) +hal-handle-null+)
+            (ignore-errors (backend-destroy-texture (session-backend session)
+                                                    (%session-backdrop-tex session))))
+          (when (%session-backdrop-canvas session)
+            (destroy-rgba-canvas (%session-backdrop-canvas session)))))
     (when (/= (%session-front-panel-tex session) +hal-handle-null+)
       (ignore-errors (backend-destroy-texture (session-backend session)
                                               (%session-front-panel-tex session))))
@@ -2017,11 +2108,7 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
       (destroy-rgba-canvas (%session-toast-canvas session)))
     (when (eq generix.tier1:*overview-emit-fn* (%session-overview-emit-closure session))
       (setf generix.tier1:*overview-emit-fn* nil))
-    (when (/= (%session-overview-tex session) +hal-handle-null+)
-      (ignore-errors (backend-destroy-texture (session-backend session)
-                                              (%session-overview-tex session))))
-    (when (%session-overview-canvas session)
-      (destroy-rgba-canvas (%session-overview-canvas session)))
+    (%release-overview-resources session)
     (when (eq generix.tier1:*screenshot-overlay-emit-fn* (%session-screenshot-overlay-emit-closure session))
       (setf generix.tier1:*screenshot-overlay-emit-fn* nil))
     (when (/= (%session-screenshot-overlay-tex session) +hal-handle-null+)
@@ -2029,11 +2116,7 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
                                               (%session-screenshot-overlay-tex session))))
     (when (%session-screenshot-overlay-canvas session)
       (destroy-rgba-canvas (%session-screenshot-overlay-canvas session)))
-    (when (/= (%session-lock-tex session) +hal-handle-null+)
-      (ignore-errors (backend-destroy-texture (session-backend session)
-                                              (%session-lock-tex session))))
-    (when (%session-lock-canvas session)
-      (destroy-rgba-canvas (%session-lock-canvas session)))
+    (%release-lock-screen-resources session)
     (when (session-engine session)
       (dolist (s (engine-list-all-active-surfaces (session-engine session)))
         (when (surface-entry-chrome-canvas s)
@@ -2139,6 +2222,7 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
           (when (eq generix.tier1:*overview-emit-fn* (%session-overview-emit-closure session))
             (setf generix.tier1:*overview-emit-fn* nil))
           (setf (%session-overview-was-visible-p session) nil)
+          (%release-overview-resources session)
           (sync-input-grab session)
           (%mark-all-native-dirty session))))))
 

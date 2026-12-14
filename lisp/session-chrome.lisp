@@ -262,40 +262,204 @@ widget placements use the unified zone ordering, including multi-zone items."
         (canvas-draw-text canvas title (- cx (floor tw 2)) (+ cy 14) title-ink :font :ui-bold)
         (canvas-draw-text canvas hints (- cx (floor hw 2)) (+ cy 36) hint-ink :font :mono-small)))))
 
+(declaim (inline %find-output-backing %first-active-output))
+
+(defun %find-output-backing (backings oid)
+  (declare (type list backings)
+           (type (unsigned-byte 64) oid)
+           (optimize (speed 3) (safety 1)))
+  (dolist (ob backings nil)
+    (when (= (ob-output-id (the output-backing ob)) oid)
+      (return ob))))
+
+(defun %first-active-output (eng)
+  (declare (type tier1-engine eng) (optimize (speed 3) (safety 1)))
+  (let ((outputs (engine-outputs eng))
+        (n (engine-output-count eng)))
+    (declare (type simple-vector outputs) (type fixnum n))
+    (dotimes (i n nil)
+      (let ((o (the output-entry (svref outputs i))))
+        (when (output-entry-active-p o)
+          (return o))))))
+
+(defun %reap-unseen-backings (backend backings)
+  "Destroy and remove every OUTPUT-BACKING in BACKINGS whose SEEN-P is NIL.
+Returns (VALUES KEPT REAPED-P)."
+  (let ((kept nil)
+        (reaped-p nil))
+    (dolist (ob backings)
+      (if (ob-seen-p ob)
+          (push ob kept)
+          (progn
+            (%free-output-backing backend ob)
+            (setf reaped-p t))))
+    (values (nreverse kept) reaped-p)))
+
+(defun %backdrop-cache-current-p (session eng tgen ogen empty-p)
+  "True when every active output already has an up-to-date backdrop backing (0 B GC)."
+  (declare (type tier1-engine eng)
+           (type fixnum tgen ogen)
+           (optimize (speed 3) (safety 1)))
+  (let ((backings (%session-backdrop-outputs session)))
+    (when (and backings
+               (= (%session-backdrop-output-gen session) ogen)
+               (= (%session-backdrop-gen session) tgen)
+               (eq (%session-backdrop-empty-p session) empty-p))
+      (let ((outputs (engine-outputs eng))
+            (btexs (engine-output-backdrop-textures eng))
+            (n (engine-output-count eng))
+            (primary-id (engine-output-id eng))
+            (active-n 0))
+        (declare (type simple-vector outputs)
+                 (type (simple-array (unsigned-byte 64) (*)) btexs)
+                 (type fixnum n active-n)
+                 (type (unsigned-byte 64) primary-id))
+        (dotimes (i n)
+          (let ((o (the output-entry (svref outputs i))))
+            (when (output-entry-active-p o)
+              (incf active-n)
+              (let* ((oid (output-entry-id o))
+                     (ob (%find-output-backing backings oid)))
+                (declare (type (unsigned-byte 64) oid))
+                (unless (and ob
+                             (/= (aref btexs i) +hal-handle-null+)
+                             (= (ob-logical-w (the output-backing ob)) (max 64 (output-entry-width o)))
+                             (= (ob-logical-h (the output-backing ob)) (max 64 (output-entry-height o)))
+                             (= (ob-scale-fp (the output-backing ob)) (output-entry-scale-fp o))
+                             (eq (ob-primary-p (the output-backing ob)) (= oid primary-id)))
+                  (return-from %backdrop-cache-current-p nil))))))
+        (and (> active-n 0)
+             (= active-n (length backings)))))))
+
 (defun %sync-backdrop (session &key force)
-  "Render & cache the procedural BGRA backdrop tile once per resize, theme change, or empty-desktop transition (0 B GC steady state)."
+  "Render & cache per-output procedural BGRA backdrops at each output's native physical resolution
+(logical size * HiDPI scale) once per output/scale/theme/empty-desktop transition (0 B GC steady state)."
   (let* ((eng (session-engine session))
          (backend (session-backend session))
-         (out-w (max 64 (engine-output-width eng)))
-         (out-h (max 64 (engine-output-height eng)))
          (th (active-theme))
          (tgen (theme-generation))
-         (empty-p (%active-activity-empty-p eng))
-         (cur-c (%session-backdrop-canvas session)))
+         (ogen (engine-output-generation eng))
+         (empty-p (%active-activity-empty-p eng)))
     (setf (engine-clear-rgba eng) (theme-backdrop-base th))
-    (when (or force
-              (null cur-c)
-              (/= (canvas-width cur-c) out-w)
-              (/= (canvas-height cur-c) out-h)
-              (/= (%session-backdrop-gen session) tgen)
-              (not (eq empty-p (%session-backdrop-empty-p session))))
-      (when (or (null cur-c) (/= (canvas-width cur-c) out-w) (/= (canvas-height cur-c) out-h))
-        (when (/= (%session-backdrop-tex session) +hal-handle-null+)
-          (backend-destroy-texture backend (%session-backdrop-tex session)))
-        (when cur-c (destroy-rgba-canvas cur-c))
-        (setf cur-c (make-rgba-canvas out-w out-h)
-              (%session-backdrop-canvas session) cur-c
-              (%session-backdrop-tex session) (backend-create-texture backend out-w out-h)))
-      (render-backdrop-canvas th cur-c)
-      (when empty-p
-        (%etch-empty-desktop-crest cur-c th))
-      (backend-upload-texture backend (%session-backdrop-tex session)
-                              0 0 out-w out-h (canvas-sap cur-c) (* out-w 4))
-      (setf (engine-backdrop-texture eng) (%session-backdrop-tex session)
-            (%session-backdrop-gen session) tgen
-            (%session-backdrop-empty-p session) empty-p)
-      (engine-mark-dirty eng)
-      t)))
+    (when (and (not force) (%backdrop-cache-current-p session eng tgen ogen empty-p))
+      (return-from %sync-backdrop nil))
+    ;; Migrate away any pre-reload single-output backdrop backing cleanly.
+    (when (null (%session-backdrop-outputs session))
+      (when (/= (%session-backdrop-tex session) +hal-handle-null+)
+        (ignore-errors (backend-destroy-texture backend (%session-backdrop-tex session)))
+        (setf (%session-backdrop-tex session) +hal-handle-null+))
+      (when (%session-backdrop-canvas session)
+        (ignore-errors (destroy-rgba-canvas (%session-backdrop-canvas session)))
+        (setf (%session-backdrop-canvas session) nil)))
+    (let* ((backings (%session-backdrop-outputs session))
+           (outputs (engine-outputs eng))
+           (btexs (engine-output-backdrop-textures eng))
+           (n (engine-output-count eng))
+           (primary-id (engine-output-id eng))
+           (primary-canvas nil)
+           (primary-tex +hal-handle-null+)
+           (active-n 0)
+           (changed nil))
+      (dolist (ob backings)
+        (setf (ob-seen-p ob) nil))
+      (dotimes (i n)
+        (let ((o (the output-entry (svref outputs i))))
+          (cond
+            ((not (output-entry-active-p o))
+             (setf (aref btexs i) +hal-handle-null+))
+            (t
+             (incf active-n)
+             (let* ((oid (output-entry-id o))
+                    (ow (max 64 (output-entry-width o)))
+                    (oh (max 64 (output-entry-height o)))
+                    (sfp (output-entry-scale-fp o))
+                    (pw (scale-logical-px ow sfp))
+                    (ph (scale-logical-px oh sfp))
+                    (is-primary (= oid primary-id))
+                    (ob (%find-output-backing backings oid)))
+               (unless ob
+                 (setf ob (make-output-backing :output-id oid))
+                 (push ob backings))
+               (setf (ob-seen-p ob) t)
+               (let* ((cur-c (ob-canvas ob))
+                      (need-alloc (or (null cur-c)
+                                      (= (ob-texture ob) +hal-handle-null+)
+                                      (/= (canvas-width cur-c) pw)
+                                      (/= (canvas-height cur-c) ph)))
+                      (need-render (or force need-alloc
+                                       (/= (ob-logical-w ob) ow)
+                                       (/= (ob-logical-h ob) oh)
+                                       (/= (ob-scale-fp ob) sfp)
+                                       (/= (ob-theme-gen ob) tgen)
+                                       (not (eq (ob-empty-p ob) empty-p))
+                                       (not (eq (ob-primary-p ob) is-primary)))))
+                 (when need-alloc
+                   (%free-output-backing backend ob)
+                   (setf cur-c (make-rgba-canvas pw ph)
+                         (ob-canvas ob) cur-c
+                         (ob-texture ob) (backend-create-texture backend pw ph)))
+                 (when need-render
+                   (render-backdrop-canvas th cur-c)
+                   (when (and empty-p is-primary)
+                     (%etch-empty-desktop-crest cur-c th))
+                   (backend-upload-texture backend (ob-texture ob)
+                                           0 0 pw ph (canvas-sap cur-c) (* pw 4))
+                   (setf (ob-logical-w ob) ow
+                         (ob-logical-h ob) oh
+                         (ob-scale-fp ob) sfp
+                         (ob-theme-gen ob) tgen
+                         (ob-empty-p ob) empty-p
+                         (ob-primary-p ob) is-primary
+                         changed t))
+                 (setf (aref btexs i) (ob-texture ob))
+                 (when (or is-primary (= primary-tex +hal-handle-null+))
+                   (setf primary-canvas (ob-canvas ob)
+                         primary-tex (ob-texture ob)))))))))
+      ;; Fallback when no output entries are registered yet.
+      (when (zerop active-n)
+        (let* ((ow (max 64 (engine-output-width eng)))
+               (oh (max 64 (engine-output-height eng)))
+               (ob (or (%find-output-backing backings primary-id)
+                       (let ((fresh (make-output-backing :output-id primary-id)))
+                         (push fresh backings)
+                         fresh))))
+          (setf (ob-seen-p ob) t)
+          (let* ((cur-c (ob-canvas ob))
+                 (need-alloc (or (null cur-c)
+                                 (= (ob-texture ob) +hal-handle-null+)
+                                 (/= (canvas-width cur-c) ow)
+                                 (/= (canvas-height cur-c) oh))))
+            (when need-alloc
+              (%free-output-backing backend ob)
+              (setf cur-c (make-rgba-canvas ow oh)
+                    (ob-canvas ob) cur-c
+                    (ob-texture ob) (backend-create-texture backend ow oh)))
+            (render-backdrop-canvas th cur-c)
+            (when empty-p
+              (%etch-empty-desktop-crest cur-c th))
+            (backend-upload-texture backend (ob-texture ob)
+                                    0 0 ow oh (canvas-sap cur-c) (* ow 4))
+            (setf (ob-logical-w ob) ow
+                  (ob-logical-h ob) oh
+                  (ob-scale-fp ob) +output-scale-fp-one+
+                  (ob-theme-gen ob) tgen
+                  (ob-empty-p ob) empty-p
+                  (ob-primary-p ob) t
+                  primary-canvas cur-c
+                  primary-tex (ob-texture ob)
+                  changed t))))
+      (multiple-value-bind (kept reaped-p) (%reap-unseen-backings backend backings)
+        (when reaped-p (setf changed t))
+        (setf (%session-backdrop-outputs session) kept
+              (%session-backdrop-canvas session) primary-canvas
+              (%session-backdrop-tex session) primary-tex
+              (engine-backdrop-texture eng) primary-tex
+              (%session-backdrop-gen session) tgen
+              (%session-backdrop-output-gen session) ogen
+              (%session-backdrop-empty-p session) empty-p))
+      (when changed
+        (engine-mark-dirty eng)
+        t))))
 
 (defun %sync-notifications (session &key force)
   "Sync clickable Motif notification toast overlay in top-right corner (0 ops/GC when empty)."
@@ -338,21 +502,92 @@ widget placements use the unified zone ordering, including multi-zone items."
          (engine-mark-dirty eng)
          t)))))
 
+(defun %overview-emit-frame (session engine sap off)
+  "Emit per-output Mission Control chrome/covers plus live thumbnails (0 B GC)."
+  (declare (type tier1-engine engine)
+           (type sb-sys:system-area-pointer sap)
+           (type (unsigned-byte 32) off)
+           (optimize (speed 3) (safety 1)))
+  (let ((state (session-overview session)))
+    (when (generix.overview:overview-visible-p state)
+      (let ((emitted (engine-emit-overview-quads engine sap off)))
+        (unless emitted
+          (let ((tex (%session-overview-tex session)))
+            (declare (type (unsigned-byte 64) tex))
+            (when (/= tex +hal-handle-null+)
+              (let ((rect (%session-overview-rect session)))
+                (declare (type (simple-array single-float (4)) rect))
+                (frame-buffer-emit-textured-quad sap off tex
+                                                 (aref rect 0) (aref rect 1)
+                                                 (aref rect 2) (aref rect 3))
+                (setf emitted t)))))
+        (when emitted
+          (generix.overview:overview-emit-live-thumbnails state engine sap off)
+          t)))))
+
+(defun %overview-secondary-current-p (session eng primary-id ogen tgen sel-act shown)
+  "True when all secondary Mission Control cover backings match active non-primary outputs (0 B GC)."
+  (declare (type tier1-engine eng)
+           (type (unsigned-byte 64) primary-id)
+           (type fixnum ogen tgen)
+           (type single-float shown)
+           (optimize (speed 3) (safety 1)))
+  (when (and (= (%session-overview-output-gen session) ogen)
+             (= (%session-overview-secondary-theme-gen session) tgen)
+             (eq (%session-overview-secondary-activity session) sel-act)
+             (= (%session-overview-secondary-zoom session) shown))
+    (let ((backings (%session-overview-outputs session))
+          (outputs (engine-outputs eng))
+          (otexs (engine-output-overview-textures eng))
+          (n (engine-output-count eng))
+          (sec-n 0))
+      (declare (type simple-vector outputs)
+               (type (simple-array (unsigned-byte 64) (*)) otexs)
+               (type fixnum n sec-n))
+      (dotimes (i n)
+        (let ((o (the output-entry (svref outputs i))))
+          (when (and (output-entry-active-p o) (/= (output-entry-id o) primary-id))
+            (incf sec-n)
+            (let* ((oid (output-entry-id o))
+                   (ob (%find-output-backing backings oid)))
+              (declare (type (unsigned-byte 64) oid))
+              (unless (and ob
+                           (/= (aref otexs i) +hal-handle-null+)
+                           (= (ob-logical-w (the output-backing ob)) (max 64 (output-entry-width o)))
+                           (= (ob-logical-h (the output-backing ob)) (max 64 (output-entry-height o)))
+                           (= (ob-scale-fp (the output-backing ob)) (output-entry-scale-fp o)))
+                (return-from %overview-secondary-current-p nil))))))
+      (= sec-n (length backings)))))
+
 (defun %sync-overview (session &key force)
-  "Render & upload the Mission Control chrome overlay when visible; clear Tier 1 hook on close (0 B GC idle)."
+  "Render & upload the Mission Control chrome overlay across primary + secondary outputs when visible;
+clear Tier 1 hook and release per-output textures on close (0 B GC idle)."
   (let ((ov (session-overview session)))
     (cond
       ((generix.overview:overview-visible-p ov)
        (let* ((eng (session-engine session))
               (backend (session-backend session))
               (out (or (engine-find-output eng (engine-output-id eng))
-                       (first (engine-list-outputs eng))))
+                       (%first-active-output eng)))
+              (primary-id (if out (output-entry-id out) (engine-output-id eng)))
+              (primary-idx (when out (engine-output-index eng primary-id)))
               (ox (if out (output-entry-x out) 0))
               (oy (if out (output-entry-y out) 0))
               (ow (max 64 (if out (output-entry-width out) (engine-output-width eng))))
               (oh (max 64 (if out (output-entry-height out) (engine-output-height eng))))
               (cur-c (%session-overview-canvas session))
-              (resized (or (null cur-c) (/= (canvas-width cur-c) ow) (/= (canvas-height cur-c) oh))))
+              (r (%session-overview-rect session))
+              (moved (or (/= (aref r 0) ox) (/= (aref r 1) oy)))
+              (resized (or (null cur-c)
+                           (= (%session-overview-tex session) +hal-handle-null+)
+                           (/= (canvas-width cur-c) ow)
+                           (/= (canvas-height cur-c) oh)))
+              (th (active-theme))
+              (tgen (theme-generation))
+              (ogen (engine-output-generation eng))
+              (shown (max 0.0f0 (min 1.0f0 (generix.overview:overview-zoom))))
+              (sel-act (generix.overview:overview-selected-activity ov))
+              (changed nil))
          (when resized
            (when (/= (%session-overview-tex session) +hal-handle-null+)
              (backend-destroy-texture backend (%session-overview-tex session)))
@@ -361,39 +596,102 @@ widget placements use the unified zone ordering, including multi-zone items."
                  (%session-overview-canvas session) cur-c
                  (%session-overview-tex session) (backend-create-texture backend ow oh))
            (generix.overview:overview-compute-layout ov eng ox oy ow oh))
-         (let ((r (%session-overview-rect session)))
-           (when (or resized
-                     (/= (aref r 0) ox) (/= (aref r 1) oy)
-                     (/= (aref r 2) ow) (/= (aref r 3) oh))
-             (setf (aref r 0) (float ox 1.0f0)
-                   (aref r 1) (float oy 1.0f0)
-                   (aref r 2) (float ow 1.0f0)
-                   (aref r 3) (float oh 1.0f0))))
+         (when (and moved (not resized))
+           (generix.overview:overview-compute-layout ov eng ox oy ow oh))
+         (when (or resized moved
+                   (/= (aref r 2) ow) (/= (aref r 3) oh))
+           (setf (aref r 0) (float ox 1.0f0)
+                 (aref r 1) (float oy 1.0f0)
+                 (aref r 2) (float ow 1.0f0)
+                 (aref r 3) (float oh 1.0f0)))
+         (setf (engine-overview-texture eng) (%session-overview-tex session))
+         (when primary-idx
+           (setf (aref (engine-output-overview-textures eng) primary-idx)
+                 (%session-overview-tex session)))
+         ;; Reconcile per-output secondary Mission Control dim covers (HiDPI physical resolution).
+         (unless (and (not force) (not resized)
+                      (%overview-secondary-current-p session eng primary-id ogen tgen sel-act shown))
+           (let* ((backings (%session-overview-outputs session))
+                  (outputs (engine-outputs eng))
+                  (otexs (engine-output-overview-textures eng))
+                  (n (engine-output-count eng))
+                  (visual-dirty (or force
+                                    (/= (%session-overview-secondary-theme-gen session) tgen)
+                                    (not (eq (%session-overview-secondary-activity session) sel-act))
+                                    (/= (%session-overview-secondary-zoom session) shown))))
+             (dolist (ob backings)
+               (setf (ob-seen-p ob) nil))
+             (dotimes (i n)
+               (let ((o (the output-entry (svref outputs i))))
+                 (cond
+                   ((not (output-entry-active-p o))
+                    (setf (aref otexs i) +hal-handle-null+))
+                   ((= (output-entry-id o) primary-id)
+                    (setf (aref otexs i) (%session-overview-tex session)))
+                   (t
+                    (let* ((oid (output-entry-id o))
+                           (sow (max 64 (output-entry-width o)))
+                           (soh (max 64 (output-entry-height o)))
+                           (sfp (output-entry-scale-fp o))
+                           (spw (scale-logical-px sow sfp))
+                           (sph (scale-logical-px soh sfp))
+                           (ob (%find-output-backing backings oid)))
+                      (unless ob
+                        (setf ob (make-output-backing :output-id oid))
+                        (push ob backings))
+                      (setf (ob-seen-p ob) t)
+                      (let* ((sc (ob-canvas ob))
+                             (need-alloc (or (null sc)
+                                             (= (ob-texture ob) +hal-handle-null+)
+                                             (/= (canvas-width sc) spw)
+                                             (/= (canvas-height sc) sph)))
+                             (need-render (or visual-dirty need-alloc
+                                              (/= (ob-logical-w ob) sow)
+                                              (/= (ob-logical-h ob) soh)
+                                              (/= (ob-scale-fp ob) sfp)
+                                              (/= (ob-theme-gen ob) tgen))))
+                        (when need-alloc
+                          (%free-output-backing backend ob)
+                          (setf sc (make-rgba-canvas spw sph)
+                                (ob-canvas ob) sc
+                                (ob-texture ob) (backend-create-texture backend spw sph)))
+                        (when need-render
+                          (generix.overview:overview-render-secondary-cover ov sc th)
+                          (backend-upload-texture backend (ob-texture ob)
+                                                  0 0 spw sph (canvas-sap sc) (* spw 4))
+                          (setf (ob-logical-w ob) sow
+                                (ob-logical-h ob) soh
+                                (ob-scale-fp ob) sfp
+                                (ob-theme-gen ob) tgen
+                                changed t))
+                        (setf (aref otexs i) (ob-texture ob))))))))
+             (multiple-value-bind (kept reaped-p) (%reap-unseen-backings backend backings)
+               (when reaped-p (setf changed t))
+               (setf (%session-overview-outputs session) kept
+                     (%session-overview-output-gen session) ogen
+                     (%session-overview-secondary-zoom session) shown
+                     (%session-overview-secondary-activity session) sel-act
+                     (%session-overview-secondary-theme-gen session) tgen))))
          (unless (%session-overview-emit-closure session)
            (setf (%session-overview-emit-closure session)
                  (lambda (engine sap off)
-                   (let ((state (session-overview session))
-                         (tex (%session-overview-tex session)))
-                     (when (and (generix.overview:overview-visible-p state)
-                                (/= tex +hal-handle-null+))
-                       (let ((rect (%session-overview-rect session)))
-                         (frame-buffer-emit-textured-quad sap off tex
-                                                          (aref rect 0) (aref rect 1)
-                                                          (aref rect 2) (aref rect 3)))
-                       (generix.overview:overview-emit-live-thumbnails state engine sap off)
-                       t)))))
+                   (%overview-emit-frame session engine sap off))))
          (setf generix.tier1:*overview-emit-fn* (%session-overview-emit-closure session)
                (%session-overview-was-visible-p session) t)
-         (when (or force resized (generix.overview:overview-dirty-p ov))
-           (generix.overview:overview-render-chrome ov eng cur-c (active-theme))
+         (when (or force resized moved (generix.overview:overview-dirty-p ov))
+           (generix.overview:overview-render-chrome ov eng cur-c th)
            (backend-upload-texture backend (%session-overview-tex session)
                                    0 0 ow oh (canvas-sap cur-c) (* ow 4))
+           (setf changed t))
+         (when changed
            (engine-mark-dirty eng)
            t)))
-      ((%session-overview-was-visible-p session)
+      ((or (%session-overview-was-visible-p session)
+           (%session-overview-outputs session))
        (setf (%session-overview-was-visible-p session) nil)
        (when (eq generix.tier1:*overview-emit-fn* (%session-overview-emit-closure session))
          (setf generix.tier1:*overview-emit-fn* nil))
+       (%release-overview-resources session)
        (sync-input-grab session)
        (engine-mark-dirty (session-engine session))
        t)
@@ -458,30 +756,206 @@ widget placements use the unified zone ordering, including multi-zone items."
        t)
       (t nil))))
 
+(defun %render-secondary-lock-cover (canvas theme)
+  "Render a crisp native-resolution lock cover onto CANVAS for a secondary monitor."
+  (let ((w (canvas-width canvas))
+        (h (canvas-height canvas)))
+    (render-backdrop-canvas theme canvas)
+    (when (and (>= w 220) (>= h 96))
+      (let* ((cr (theme-chrome-ramp theme))
+             (ar (theme-active-ramp theme))
+             (text "GENERIX :: SESSION LOCKED")
+             (tw (measure-text text :font :mono-bold))
+             (bw (min (- w 32) (+ tw 44)))
+             (bh 44)
+             (bx (floor (- w bw) 2))
+             (by (floor (- h bh) 2)))
+        (canvas-fill-rect canvas (+ bx 6) (+ by 6) bw bh #x06080CFF)
+        (canvas-fill-bevel-rect canvas bx by bw bh
+                                (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                :bevel 2)
+        (canvas-fill-bevel-rect canvas (+ bx 4) (+ by 4) (- bw 8) (- bh 8)
+                                (bevel-ramp-base ar) (bevel-ramp-hi ar) (bevel-ramp-lo ar)
+                                :bevel 1)
+        (canvas-draw-text canvas text
+                          (+ bx (max 12 (floor (- bw tw) 2)))
+                          (+ by 14)
+                          (bevel-ramp-fg ar)
+                          :font :mono-bold)))))
+
+(defun %lock-cache-current-p (session eng tgen ogen)
+  "True when every active output already has an up-to-date lock backing (0 B GC)."
+  (declare (type tier1-engine eng)
+           (type fixnum tgen ogen)
+           (optimize (speed 3) (safety 1)))
+  (let ((backings (%session-lock-outputs session)))
+    (when (and backings
+               (not (%session-lock-dirty-p session))
+               (= (%session-lock-output-gen session) ogen)
+               (/= (engine-lock-texture eng) +hal-handle-null+))
+      (let ((outputs (engine-outputs eng))
+            (ltexs (engine-output-lock-textures eng))
+            (n (engine-output-count eng))
+            (primary-id (engine-output-id eng))
+            (active-n 0))
+        (declare (type simple-vector outputs)
+                 (type (simple-array (unsigned-byte 64) (*)) ltexs)
+                 (type fixnum n active-n)
+                 (type (unsigned-byte 64) primary-id))
+        (dotimes (i n)
+          (let ((o (the output-entry (svref outputs i))))
+            (when (output-entry-active-p o)
+              (incf active-n)
+              (let* ((oid (output-entry-id o))
+                     (is-primary (= oid primary-id))
+                     (lw (if is-primary (max 320 (output-entry-width o)) (max 64 (output-entry-width o))))
+                     (lh (if is-primary (max 240 (output-entry-height o)) (max 64 (output-entry-height o))))
+                     (ob (%find-output-backing backings oid)))
+                (declare (type (unsigned-byte 64) oid) (type fixnum lw lh))
+                (unless (and ob
+                             (/= (aref ltexs i) +hal-handle-null+)
+                             (= (ob-logical-w (the output-backing ob)) lw)
+                             (= (ob-logical-h (the output-backing ob)) lh)
+                             (= (ob-scale-fp (the output-backing ob)) (output-entry-scale-fp o))
+                             (= (ob-theme-gen (the output-backing ob)) tgen)
+                             (eq (ob-primary-p (the output-backing ob)) is-primary))
+                  (return-from %lock-cache-current-p nil))))))
+        (and (> active-n 0)
+             (= active-n (length backings)))))))
+
 (defun %sync-lock-screen (session &key force)
-  "Render & upload the Motif session lock screen when locked."
+  "Render & upload per-output Motif session lock textures when locked; release on unlock/disconnect (0 B GC idle)."
   (let* ((eng (session-engine session))
          (backend (session-backend session)))
-    (when (and (engine-locked-p eng)
-               (or force (%session-lock-dirty-p session)
-                   (= (engine-lock-texture eng) +hal-handle-null+)))
-      (let* ((w (max 320 (engine-output-width eng)))
-             (h (max 240 (engine-output-height eng)))
-             (cur-c (%session-lock-canvas session)))
-        (when (or (null cur-c) (/= (canvas-width cur-c) w) (/= (canvas-height cur-c) h))
-          (when (/= (%session-lock-tex session) +hal-handle-null+)
-            (backend-destroy-texture backend (%session-lock-tex session)))
-          (when cur-c (destroy-rgba-canvas cur-c))
-          (setf cur-c (make-rgba-canvas w h)
-                (%session-lock-canvas session) cur-c
-                (%session-lock-tex session) (backend-create-texture backend w h)))
-        (render-lock-screen cur-c (length (%session-lock-input session)) (%session-lock-status session))
-        (backend-upload-texture backend (%session-lock-tex session)
-                                0 0 w h (canvas-sap cur-c) (* w 4))
-        (setf (engine-lock-texture eng) (%session-lock-tex session)
-              (%session-lock-dirty-p session) nil)
-        (engine-mark-dirty eng)
-        t))))
+    (cond
+      ((not (engine-locked-p eng))
+       (when (or (%session-lock-was-active-p session)
+                 (%session-lock-outputs session))
+         (%release-lock-screen-resources session)
+         (engine-mark-dirty eng)
+         t))
+      (t
+       (let ((th (active-theme))
+             (tgen (theme-generation))
+             (ogen (engine-output-generation eng)))
+         (when (and (not force) (%lock-cache-current-p session eng tgen ogen))
+           (return-from %sync-lock-screen nil))
+         ;; Migrate away any pre-reload single-output lock backing cleanly.
+         (when (null (%session-lock-outputs session))
+           (when (/= (%session-lock-tex session) +hal-handle-null+)
+             (ignore-errors (backend-destroy-texture backend (%session-lock-tex session)))
+             (setf (%session-lock-tex session) +hal-handle-null+))
+           (when (%session-lock-canvas session)
+             (ignore-errors (destroy-rgba-canvas (%session-lock-canvas session)))
+             (setf (%session-lock-canvas session) nil)))
+         (let* ((backings (%session-lock-outputs session))
+                (outputs (engine-outputs eng))
+                (ltexs (engine-output-lock-textures eng))
+                (n (engine-output-count eng))
+                (primary-id (engine-output-id eng))
+                (lock-dirty (%session-lock-dirty-p session))
+                (primary-canvas nil)
+                (primary-tex +hal-handle-null+)
+                (active-n 0)
+                (changed nil))
+           (dolist (ob backings)
+             (setf (ob-seen-p ob) nil))
+           (dotimes (i n)
+             (let ((o (the output-entry (svref outputs i))))
+               (cond
+                 ((not (output-entry-active-p o))
+                  (setf (aref ltexs i) +hal-handle-null+))
+                 (t
+                  (incf active-n)
+                  (let* ((oid (output-entry-id o))
+                         (is-primary (= oid primary-id))
+                         (lw (if is-primary (max 320 (output-entry-width o)) (max 64 (output-entry-width o))))
+                         (lh (if is-primary (max 240 (output-entry-height o)) (max 64 (output-entry-height o))))
+                         (sfp (output-entry-scale-fp o))
+                         (pw (scale-logical-px lw sfp))
+                         (ph (scale-logical-px lh sfp))
+                         (ob (%find-output-backing backings oid)))
+                    (unless ob
+                      (setf ob (make-output-backing :output-id oid))
+                      (push ob backings))
+                    (setf (ob-seen-p ob) t)
+                    (let* ((cur-c (ob-canvas ob))
+                           (need-alloc (or (null cur-c)
+                                           (= (ob-texture ob) +hal-handle-null+)
+                                           (/= (canvas-width cur-c) pw)
+                                           (/= (canvas-height cur-c) ph)))
+                           (need-render (or force need-alloc
+                                            (and is-primary lock-dirty)
+                                            (/= (ob-logical-w ob) lw)
+                                            (/= (ob-logical-h ob) lh)
+                                            (/= (ob-scale-fp ob) sfp)
+                                            (/= (ob-theme-gen ob) tgen)
+                                            (not (eq (ob-primary-p ob) is-primary)))))
+                      (when need-alloc
+                        (%free-output-backing backend ob)
+                        (setf cur-c (make-rgba-canvas pw ph)
+                              (ob-canvas ob) cur-c
+                              (ob-texture ob) (backend-create-texture backend pw ph)))
+                      (when need-render
+                        (if is-primary
+                            (render-lock-screen cur-c (length (%session-lock-input session))
+                                                (%session-lock-status session))
+                            (%render-secondary-lock-cover cur-c th))
+                        (backend-upload-texture backend (ob-texture ob)
+                                                0 0 pw ph (canvas-sap cur-c) (* pw 4))
+                        (setf (ob-logical-w ob) lw
+                              (ob-logical-h ob) lh
+                              (ob-scale-fp ob) sfp
+                              (ob-theme-gen ob) tgen
+                              (ob-primary-p ob) is-primary
+                              changed t))
+                      (setf (aref ltexs i) (ob-texture ob))
+                      (when (or is-primary (= primary-tex +hal-handle-null+))
+                        (setf primary-canvas (ob-canvas ob)
+                              primary-tex (ob-texture ob)))))))))
+           ;; Fallback when no output entries are registered yet.
+           (when (zerop active-n)
+             (let* ((lw (max 320 (engine-output-width eng)))
+                    (lh (max 240 (engine-output-height eng)))
+                    (ob (or (%find-output-backing backings primary-id)
+                            (let ((fresh (make-output-backing :output-id primary-id)))
+                              (push fresh backings)
+                              fresh))))
+               (setf (ob-seen-p ob) t)
+               (let* ((cur-c (ob-canvas ob))
+                      (need-alloc (or (null cur-c)
+                                      (= (ob-texture ob) +hal-handle-null+)
+                                      (/= (canvas-width cur-c) lw)
+                                      (/= (canvas-height cur-c) lh))))
+                 (when need-alloc
+                   (%free-output-backing backend ob)
+                   (setf cur-c (make-rgba-canvas lw lh)
+                         (ob-canvas ob) cur-c
+                         (ob-texture ob) (backend-create-texture backend lw lh)))
+                 (render-lock-screen cur-c (length (%session-lock-input session))
+                                     (%session-lock-status session))
+                 (backend-upload-texture backend (ob-texture ob)
+                                         0 0 lw lh (canvas-sap cur-c) (* lw 4))
+                 (setf (ob-logical-w ob) lw
+                       (ob-logical-h ob) lh
+                       (ob-scale-fp ob) +output-scale-fp-one+
+                       (ob-theme-gen ob) tgen
+                       (ob-primary-p ob) t
+                       primary-canvas cur-c
+                       primary-tex (ob-texture ob)
+                       changed t))))
+           (multiple-value-bind (kept reaped-p) (%reap-unseen-backings backend backings)
+             (when reaped-p (setf changed t))
+             (setf (%session-lock-outputs session) kept
+                   (%session-lock-canvas session) primary-canvas
+                   (%session-lock-tex session) primary-tex
+                   (engine-lock-texture eng) primary-tex
+                   (%session-lock-dirty-p session) nil
+                   (%session-lock-was-active-p session) t
+                   (%session-lock-output-gen session) ogen))
+           (when changed
+             (engine-mark-dirty eng)
+             t)))))))
 
 (defun drawer-height (drawer)
   ;; Reserve room for all seven 25px rows in the expanded Apps drawer.
