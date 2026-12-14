@@ -2,6 +2,14 @@
 
 (export '(side2-nav-tree
           side2-node-status-dot
+          side2-status-glyph
+          *status-spinner-frames*
+          *status-glyph-blocked*
+          *status-glyph-done-unread*
+          *status-glyph-idle*
+          *status-spinner-interval-ms*
+          *status-spinner-animate-p*
+          side2-tick-status-spinner
           side2-auto-claim-p
           set-side2-auto-claim
           *side2-names-path*
@@ -317,6 +325,35 @@ with error surfacing and large-transcript backfill / tail-skip catch-up."
 (defparameter *dot-color-done-unread* #x22c55eff)
 (defparameter *dot-color-idle*        #x8c95a3ff)
 
+(defparameter *status-spinner-frames*
+  #("⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏")
+  "Braille spinner glyphs cycled for :WORKING agents via the active font stack.")
+(defparameter *status-glyph-blocked* "◆"
+  "Unicode status glyph rendered for :BLOCKED / prompt-waiting agents.")
+(defparameter *status-glyph-done-unread* "λ"
+  "Unicode status glyph rendered for :DONE-UNREAD agents (finished working, unread).")
+(defparameter *status-glyph-idle* "○"
+  "Unicode status glyph rendered for :IDLE agents and shells.")
+(defparameter *status-spinner-interval-ms* 120
+  "Milliseconds between Braille spinner frame advances while any agent is :WORKING.")
+(defparameter *status-spinner-animate-p* :auto
+  "Controls Braille spinner animation: :AUTO animates on real display backends (off on mock HAL), T forces ON, NIL forces OFF.")
+
+(declaim (type fixnum *status-spinner-frame* *status-spinner-next-tick*
+               *status-glyph-advance-px* *status-glyph-advance-font-size*))
+(defvar *status-spinner-frame* 0
+  "Current index into *STATUS-SPINNER-FRAMES*.")
+(defvar *status-spinner-next-tick* 0
+  "Next internal-real-time tick at which the Braille spinner advances.")
+(defvar *any-agent-working-p* nil
+  "Cached boolean updated on SIDE2-MODEL-GENERATION changes: true if any live agent is :WORKING.")
+(defvar *status-hal-mock-p* :unknown
+  "Cached probe for mock HAL (libhal_mock.so) so :AUTO animation never disturbs mock idle gates.")
+(defvar *status-glyph-advance-px* 14
+  "Cached horizontal pixel advance for the status glyph column in side2-nav-tree.")
+(defvar *status-glyph-advance-font-size* -1
+  "UI font size at which *STATUS-GLYPH-ADVANCE-PX* was measured.")
+
 (defvar *terminal-last-agent-state* (make-hash-table :test #'eq)
   "Maps live SIDE2-TERMINAL -> last observed agent state keyword.")
 (defvar *terminal-done-unread* (make-hash-table :test #'eq)
@@ -373,29 +410,34 @@ Returns true if a done-unread indicator was cleared."
 
 (defun side2-update-agent-unread-state ()
   "Scan live agents whenever the Side2 model generation advances, tracking
-:WORKING -> :IDLE transitions on non-visible terminals as :DONE-UNREAD.
+:WORKING -> :IDLE transitions on non-visible terminals as :DONE-UNREAD and caching
+whether any live agent is currently :WORKING.
 Allocates 0 B when the model generation is unchanged."
   (let ((gen (side2-model-generation)))
     (unless (= gen *status-dot-generation*)
       (setf *status-dot-generation* gen)
-      (dolist (daemon (side2-daemons))
-        (when (side2-daemon-live-p daemon)
-          (dolist (terminal (side2-daemon-terminals daemon))
-            (unless (side2-terminal-unread-p terminal)
-              (remhash terminal *terminal-unread-cleared*))
-            (let* ((viewed (%terminal-currently-viewed-p terminal))
-                   (agent (side2-terminal-agent terminal)))
-              (when agent
-                (let ((prev (gethash terminal *terminal-last-agent-state*))
-                      (cur (side2-agent-state agent)))
-                  (cond
-                    ((and (eq prev :working) (eq cur :idle) (not viewed))
-                     (setf (gethash terminal *terminal-done-unread*) t))
-                    ((eq cur :working)
-                     (remhash terminal *terminal-done-unread*)))
-                  (setf (gethash terminal *terminal-last-agent-state*) cur)))
-              (when viewed
-                (side2-mark-terminal-viewed terminal))))))
+      (let ((any-working nil))
+        (dolist (daemon (side2-daemons))
+          (when (side2-daemon-live-p daemon)
+            (dolist (terminal (side2-daemon-terminals daemon))
+              (unless (side2-terminal-unread-p terminal)
+                (remhash terminal *terminal-unread-cleared*))
+              (let* ((viewed (%terminal-currently-viewed-p terminal))
+                     (agent (side2-terminal-agent terminal)))
+                (when agent
+                  (let ((prev (gethash terminal *terminal-last-agent-state*))
+                        (cur (side2-agent-state agent)))
+                    (when (eq cur :working)
+                      (setf any-working t))
+                    (cond
+                      ((and (eq prev :working) (eq cur :idle) (not viewed))
+                       (setf (gethash terminal *terminal-done-unread*) t))
+                      ((eq cur :working)
+                       (remhash terminal *terminal-done-unread*)))
+                    (setf (gethash terminal *terminal-last-agent-state*) cur)))
+                (when viewed
+                  (side2-mark-terminal-viewed terminal))))))
+        (setf *any-agent-working-p* any-working))
       (%prune-status-dot-tables)
       t)))
 
@@ -474,17 +516,68 @@ Allocates 0 B on steady frames."
            (when (eq best :blocked) (return :blocked))))))
     (t nil)))
 
-(defun %paint-status-dot (canvas x y color selected-p theme)
-  "Paint a crisp 7x7 circle dot with 3 rect calls (0 B allocation)."
+(defun %status-spinner-enabled-p ()
+  (cond ((eq *status-spinner-animate-p* t) t)
+        ((null *status-spinner-animate-p*) nil)
+        (t
+         (when (eq *status-hal-mock-p* :unknown)
+           (setf *status-hal-mock-p*
+                 (not (null (sb-sys:find-foreign-symbol-address "hal_mock_inject_key")))))
+         (not *status-hal-mock-p*))))
+
+(defun side2-status-glyph (status &optional (frame *status-spinner-frame*))
+  "Return the Unicode status glyph string for STATUS (:BLOCKED, :WORKING, :DONE-UNREAD, :IDLE, or NIL).
+Allocates 0 B."
+  (case status
+    (:blocked *status-glyph-blocked*)
+    (:working
+     (let ((n (length *status-spinner-frames*)))
+       (if (plusp n)
+           (svref *status-spinner-frames* (mod frame n))
+           "⠋")))
+    (:done-unread *status-glyph-done-unread*)
+    (:idle *status-glyph-idle*)
+    (otherwise nil)))
+
+(defun side2-tick-status-spinner (app &optional now)
+  "Advance the Braille spinner for :WORKING agents when *STATUS-SPINNER-INTERVAL-MS* elapses
+and invalidate APP's nav tree so it repaints smoothly. Allocates 0 B on steady ticks."
+  (side2-update-agent-unread-state)
+  (when (and *any-agent-working-p* (%status-spinner-enabled-p))
+    (let* ((tree (widget app :tree))
+           (tnow (or now (get-internal-real-time))))
+      (when (and tree (ui-visible-p tree)
+                 (>= (the fixnum tnow) *status-spinner-next-tick*))
+        (let ((n (length *status-spinner-frames*))
+              (step (max 1 (truncate (* *status-spinner-interval-ms*
+                                        internal-time-units-per-second)
+                                     1000))))
+          (when (plusp n)
+            (setf *status-spinner-frame* (mod (1+ *status-spinner-frame*) n)))
+          (setf *status-spinner-next-tick* (+ (the fixnum tnow) step))
+          (ui-invalidate tree)
+          t)))))
+
+(defun %status-glyph-column-advance ()
+  "Cached horizontal pixel advance for the Unicode status glyph column (0 B steady-state)."
+  (let ((sz (if (boundp 'generix.canvas:*ui-font-size*)
+                (the fixnum generix.canvas:*ui-font-size*)
+                13)))
+    (unless (= sz *status-glyph-advance-font-size*)
+      (let ((w (max (measure-text *status-glyph-blocked* :font :mono-small)
+                    (measure-text *status-glyph-done-unread* :font :mono-small)
+                    (measure-text *status-glyph-idle* :font :mono-small)
+                    (measure-text (side2-status-glyph :working 0) :font :mono-small))))
+        (setf *status-glyph-advance-px* (max 13 (+ w 5))
+              *status-glyph-advance-font-size* sz)))
+    *status-glyph-advance-px*))
+
+(defun %paint-status-glyph (canvas x y glyph color selected-p theme)
+  "Render Unicode status GLYPH via the active :MONO-SMALL font stack (0 B allocation)."
   (when selected-p
-    ;; Subtle 1px halo so colored dots (especially blue :working) stay legible on selected rows.
-    (let ((halo (theme-well-base theme)))
-      (canvas-fill-rect canvas (+ x 1) (1- y) 5 9 halo)
-      (canvas-fill-rect canvas (1- x) (+ y 1) 9 5 halo)
-      (canvas-fill-rect canvas x y 7 7 halo)))
-  (canvas-fill-rect canvas (+ x 2) y 3 7 color)
-  (canvas-fill-rect canvas (+ x 1) (+ y 1) 5 5 color)
-  (canvas-fill-rect canvas x (+ y 2) 7 3 color))
+    ;; Subtle 1px drop shadow keeps colored glyphs crisp on highlighted selection bevels.
+    (canvas-draw-text canvas glyph (1+ x) (1+ y) (theme-well-base theme) :font :mono-small))
+  (canvas-draw-text canvas glyph x y color :font :mono-small))
 
 (defmethod ui-render :around ((row generix.ui::data-row) c theme root)
   (let ((table (generix.ui::row-owner row)))
@@ -506,9 +599,10 @@ Allocates 0 B on steady frames."
                                ((evenp (generix.ui::row-index row)) (theme-well-base theme))
                                (t (theme-gutter-bg theme))))
                      (fg (if selected (bevel-ramp-fg ar) (theme-well-fg theme)))
-                     (dot-x (+ x (if branch 16 6)))
-                     (dot-y (+ y (floor (- rh 7) 2)))
-                     (text-x (+ dot-x 12))
+                     (glyph (side2-status-glyph dot))
+                     (glyph-x (+ x (if branch 16 6)))
+                     (text-y (+ y (max 1 (floor (- rh 15) 2))))
+                     (text-x (+ glyph-x (%status-glyph-column-advance)))
                      (clip-w (max 0 (- (+ (ui-draw-x row root) (ui-w row)) text-x 2))))
                 (canvas-fill-rect c (ui-draw-x row root) y (ui-w row) rh bg)
                 (when selected
@@ -520,11 +614,12 @@ Allocates 0 B on steady frames."
                                         (if (generix.ui::tree-expanded-p table (ui-object row))
                                             :down :right)
                                         (if selected (bevel-ramp-fg ar) (theme-syn-kw theme))))
-                (%paint-status-dot c dot-x dot-y (%dot-color dot) selected theme)
+                (when glyph
+                  (%paint-status-glyph c glyph-x text-y glyph (%dot-color dot) selected theme))
                 (generix.ui::with-widget-clip (c text-x y clip-w rh)
                   (let ((cell (first cells)))
                     (canvas-draw-text c (if (stringp cell) cell (princ-to-string cell))
-                                      text-x (+ y (max 1 (floor (- rh 15) 2))) fg
+                                      text-x text-y fg
                                       :font :mono-small))))))
         (call-next-method))))
 

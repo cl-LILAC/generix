@@ -3858,6 +3858,9 @@ Activity pairing switch, and with the Terminal tab shown two counters more."
                (eq (term-view-mode app) :pty))
       (let ((node (widget app :terminal-view)))
         (when node (terminal-step app node))))
+    (when (fboundp 'side2-tick-status-spinner)
+      (when (funcall 'side2-tick-status-spinner app)
+        (setf changed t)))
     changed))
 
 (defmethod app-render :before ((app mission-control-app) pane)
