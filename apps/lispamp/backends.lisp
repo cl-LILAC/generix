@@ -8,6 +8,18 @@
        (or (equal url "https://music.youtube.com") (uiop:string-prefix-p *ytm-home* url))
        (every (lambda (c) (and (> (char-code c) 32) (char/= c #\\))) url)))
 
+(defun ytm-search-url (input)
+  "Keep official YTM locations intact. Encode search terms as UTF-8, including literal + and &."
+  (let ((text (string-trim '(#\Space #\Tab) input)))
+    (cond ((zerop (length text)) nil)
+          ((ytm-url-p text) text)
+          (t (with-output-to-string (out)
+               (write-string "https://music.youtube.com/search?q=" out)
+               (loop for b across (sb-ext:string-to-octets text :external-format :utf-8)
+                     do (if (or (<= 48 b 57) (<= 65 b 90) (<= 97 b 122) (find (code-char b) "-._~"))
+                            (write-char (code-char b) out)
+                            (format out "%~2,'0X" b))))))))
+
 (defun default-bookmarks ()
   (list (make-audio-bookmark :label "Synthwave mixes" :kind :mix
                              :url "https://music.youtube.com/search?q=synthwave+mix")
@@ -39,6 +51,14 @@
 (defmethod deck-set-volume ((b audio-source) fraction) (send-control b :volume (fraction fraction)))
 (defmethod deck-toggle-shuffle ((b audio-source)) (send-control b :shuffle nil))
 (defmethod deck-toggle-repeat ((b audio-source)) (send-control b :repeat nil))
+(defmethod deck-toggle-like ((b audio-source)) (send-control b :like nil))
+(defmethod deck-jump ((b audio-source) (track audio-track))
+  ;; A queued click may arrive after playback has already advanced.
+  (when (find-if (lambda (current)
+                   (and (eql (track-queue-index current) (track-queue-index track))
+                        (equal (track-title current) (track-title track))))
+                 (deck-queue b))
+    (send-control b :jump track)))
 (defmethod deck-focus-surface ((b audio-source)) (send-control b :focus nil))
 (defmethod deck-open-bookmark ((b audio-source) (mark audio-bookmark))
   (when (ytm-url-p (bookmark-url mark)) (send-control b :open (bookmark-url mark))))
@@ -51,12 +71,39 @@
    (timeout :initarg :timeout :initform nyxt:*nyxt-timeout* :reader ytm-timeout))
   (:default-initargs :name "NYXT · YTM"))
 
+(defun artwork-area (sizes)
+  (or (when (stringp sizes)
+        (loop for size in (uiop:split-string sizes :separator '(#\Space))
+              for x = (position #\x size :test #'char-equal)
+              maximize (or (and x (< (length size) 16)
+                                (ignore-errors (* (parse-integer size :end x)
+                                                  (parse-integer size :start (1+ x))))) 0)))
+      0))
+
+(defun best-art-url (entries)
+  ;; Prefer the largest known area. Equal or missing sizes favor the last entry.
+  (when (typep entries 'simple-vector)
+    (loop with best = -1 with url
+          for item across entries for src = (json:json-field item "src")
+          for area = (artwork-area (json:json-field item "sizes"))
+          when (and (stringp src) (<= 1 (length src) 4096) (>= area best))
+            do (setf url src best area)
+          finally (return url))))
+
+(defun parse-queue (rows)
+  (when (typep rows 'simple-vector)
+    (loop for row across rows repeat 24
+          for index = (json:json-field row "index") for title = (clean-text (json:json-field row "title"))
+          when (and (typep index '(integer 0 65535)) (plusp (length title)))
+            collect (make-audio-track :title title :artist (clean-text (json:json-field row "artist"))
+                                      :queue-index index :source-name "NYXT · YTM"))))
+
 (defun parse-nyxt-media-json (json)
-  "Return a track and volume. No media element means the player isn't ready."
+  "Return track, volume, Like state and visible queue. No media element means the player isn't ready."
   (let ((object (generix.json:parse-json json)))
     (flet ((field (name) (generix.json:json-field object name)))
       (when (member (field "paused") '(t :false))
-        (let ((art (field "artUrl")) (volume (field "volume")))
+        (let ((art (or (best-art-url (field "artwork")) (field "artUrl"))) (volume (field "volume")))
           (values (make-audio-track :title (clean-text (field "title"))
                                     :artist (clean-text (field "artist"))
                                     :album (clean-text (field "album"))
@@ -65,27 +112,55 @@
                                     :playing-p (eq :false (field "paused"))
                                     :source-name "NYXT · YTM"
                                     :art-url (when (stringp art) (clean-text art 4096)))
-                  (when (realp volume) (fraction volume))))))))
+                  (when (realp volume) (fraction volume))
+                  (or (eq t (field "liked")) (equal "true" (field "liked")))
+                  (parse-queue (field "queue"))))))))
 
 ;; Static Parenscript is compiled by Nyxt in the selected buffer. Do not
 ;; evaluate strings obtained from a player. No HTTP requests or media URLs.
+(defparameter *like-selector*
+  "ytmusic-player-bar ytmusic-like-button-renderer button[aria-pressed], ytmusic-player-bar #like-button[aria-pressed]")
+(defparameter *queue-selector*
+  "ytmusic-player-queue ytmusic-player-queue-item, ytmusic-player-queue ytmusic-responsive-list-item-renderer")
 (defparameter *media-read-form*
-  "(nyxt:ps-eval :buffer b
+  (format nil "(nyxt:ps-eval :buffer b
      (let* ((m (ps:chain document (query-selector \"video, audio\")))
             (s (ps:@ navigator media-session)) (d (and s (ps:@ s metadata)))
-            (art (and d (ps:@ d artwork) (aref (ps:@ d artwork) 0))))
+            (like (ps:chain document (query-selector ~S)))
+            (rows (ps:chain document (query-selector-all ~S))) (queue (array)))
+       (ps:chain rows
+         (for-each (lambda (row index)
+           (cond ((or (ps:chain row (has-attribute \"selected\"))
+                      (equal (ps:chain row (get-attribute \"aria-current\")) \"true\"))
+                  (setf (ps:@ queue length) 0))
+                 ((and (< (ps:@ queue length) 24) (> (ps:chain row (get-client-rects) length) 0))
+                  (let ((name (ps:chain row (query-selector \".song-title, .title\")))
+                        (artist (ps:chain row (query-selector \".byline, .subtitle\"))))
+                    (when name
+                      (ps:chain queue (push (ps:create \"index\" index
+                        \"title\" (ps:chain name text-content (trim) (slice 0 512))
+                        \"artist\" (and artist (ps:chain artist text-content (trim) (slice 0 512)))))))))))))
        (ps:chain (aref window \"JSON\")
          (stringify (ps:create \"title\" (or (and d (ps:@ d title)) (ps:@ document title))
                                \"artist\" (and d (ps:@ d artist)) \"album\" (and d (ps:@ d album))
-                               \"artUrl\" (and art (ps:@ art src))
+                               \"artwork\" (and d (ps:@ d artwork))
+                               \"liked\" (and like (ps:chain like (get-attribute \"aria-pressed\")))
+                               \"queue\" queue
                                \"currentTime\" (and m (ps:@ m current-time))
                                \"duration\" (and m (ps:@ m duration))
                                \"paused\" (and m (ps:@ m paused))
-                               \"volume\" (and m (ps:@ m volume)))))))")
+                               \"volume\" (and m (ps:@ m volume)))))))"
+          *like-selector* *queue-selector*))
 
 (defun media-control-form (op arg)
   (let ((form
           (case op
+            (:jump
+             (format nil "(let* ((row (aref (ps:chain document (query-selector-all ~S)) ~D))
+                                 (name (and row (ps:chain row (query-selector \".song-title, .title\")))))
+                            (when (and name (equal (ps:chain name text-content (trim) (slice 0 512)) ~A))
+                              (ps:chain name (click))))"
+                     *queue-selector* (track-queue-index arg) (nyxt::literal (track-title arg))))
             (:play "(ps:chain m (play))")
             (:pause "(ps:chain m (pause))")
             (:play-pause "(if (ps:@ m paused) (ps:chain m (play)) (ps:chain m (pause)))")
@@ -94,6 +169,7 @@
             (:volume (format nil "(setf (ps:@ m volume) ~,3F)" arg))
             (otherwise
              (let ((selector (ecase op
+                               (:like *like-selector*)
                                (:prev "ytmusic-player-bar .previous-button")
                                (:next "ytmusic-player-bar .next-button")
                                (:shuffle "ytmusic-player-bar .shuffle, ytmusic-player-bar .shuffle-button")
@@ -145,11 +221,12 @@
 
 (defmethod deck-poll-state ((b nyxt-ytm-backend))
   (let ((reply (ytm-exchange b :poll)))
-    (multiple-value-bind (track volume)
+    (multiple-value-bind (track volume liked queue)
         (when (and (listp reply) (equal (first reply) "media") (stringp (second reply)))
           (ignore-errors (parse-nyxt-media-json (second reply))))
       (when volume (setf (deck-volume b) volume))
-      (setf (deck-status b) (cond ((null reply) *nyxt-offline*)
+      (setf (deck-liked-p b) liked (deck-queue b) queue
+            (deck-status b) (cond ((null reply) *nyxt-offline*)
                                   ((equal reply '("missing")) "Open YTM in Nyxt to start listening")
                                   ((null track) "Waiting for the YouTube Music player")
                                   (t "YouTube Music"))
@@ -181,6 +258,8 @@
   ((player :initform nil :accessor player-instance)
    (runner :initarg :runner :initform #'async:run-bounded-command :reader player-runner))
   (:default-initargs :name "MPRIS"))
+
+(defmethod deck-toggle-like ((b mpris-cockpit-backend)) nil)
 
 (defparameter *player-format*
       (with-output-to-string (out)
@@ -235,6 +314,7 @@
 ;;; Demo clock is injectable for deterministic tests. No timer thread.
 (defclass mock-audio-deck-backend (audio-source)
   ((index :initform 0 :accessor demo-index)
+   (likes :initform nil :accessor demo-likes)
    (now :initarg :clock :initform #'get-internal-real-time :reader demo-clock)
    (stamp :initform 0 :accessor demo-stamp)
    (history :initform nil :accessor demo-history)
@@ -247,15 +327,25 @@
     ("Elsie Park Trio" "Blue Hour, Side B" "At the Lantern" 327)
     ("Circuit Bloom" "After the Last Train" "Night Bus" 218)))
 
+(defun demo-track (index)
+  (destructuring-bind (artist title album seconds) (aref *demo-tracks* index)
+    (make-audio-track :title title :artist artist :album album :duration-sec seconds
+                      :source-name "MOCK" :queue-index index)))
+
+(defun demo-queue (b)
+  (let ((n (length *demo-tracks*)) (stride (if (deck-shuffle-p b) 3 1)))
+    (setf (deck-queue b) (loop for i from 1 below n
+                               collect (demo-track (mod (+ (demo-index b) (* stride i)) n))))))
+
 (defun demo-select (b index playing)
   (setf (demo-index b) (mod index (length *demo-tracks*))
-        (demo-stamp b) (funcall (demo-clock b)))
-  (destructuring-bind (artist title album seconds) (aref *demo-tracks* (demo-index b))
-    (setf (deck-track b) (make-audio-track :title title :artist artist :album album
-                                            :duration-sec seconds :source-name (source-name b)
-                                            :playing-p playing))
-    (push (copy-audio-track (deck-track b)) (demo-history b))
-    (deck-track b)))
+        (demo-stamp b) (funcall (demo-clock b))
+        (deck-track b) (demo-track (demo-index b))
+        (track-playing-p (deck-track b)) playing
+        (deck-liked-p b) (not (null (member (demo-index b) (demo-likes b)))))
+  (demo-queue b)
+  (push (copy-audio-track (deck-track b)) (demo-history b))
+  (deck-track b))
 
 (defmethod initialize-instance :after ((b mock-audio-deck-backend) &key (playing-p t))
   (setf (deck-status b) "Demo · synthesized stereo"
@@ -284,7 +374,12 @@
       (:prev (demo-select b (1- (demo-index b)) (playing-p track)))
       (:seek (setf (track-position-sec track) (min (track-duration-sec track) arg)))
       (:volume (setf (deck-volume b) arg))
-      (:shuffle (setf (deck-shuffle-p b) (not (deck-shuffle-p b))))
+      (:jump (demo-select b (track-queue-index arg) t))
+      (:like (if (deck-liked-p b)
+                 (setf (demo-likes b) (delete (demo-index b) (demo-likes b)))
+                 (push (demo-index b) (demo-likes b)))
+             (setf (deck-liked-p b) (not (deck-liked-p b))))
+      (:shuffle (setf (deck-shuffle-p b) (not (deck-shuffle-p b))) (demo-queue b))
       (:repeat (setf (deck-repeat-p b) (not (deck-repeat-p b))))
       (:focus (setf (demo-url b) *ytm-home*))
       (:open (setf (demo-url b) arg))))
