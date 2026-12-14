@@ -223,22 +223,35 @@
   (max 1 (round (* ms internal-time-units-per-second) 1000)))
 
 (defun %parse-subsystem-filter (text)
+  "Parse user subsystem filter without interning arbitrary symbols into :KEYWORD.
+Returns an existing keyword when already interned, otherwise an uppercase string
+for client-side matching (or NIL when blank)."
   (let ((trimmed (string-trim '(#\Space #\Tab #\:) (or text ""))))
     (when (plusp (length trimmed))
-      (intern (string-upcase trimmed) :keyword))))
+      (let ((upper (string-upcase trimmed)))
+        (or (find-symbol upper :keyword) upper)))))
 
 (defun %execute-logs-request (req)
   (destructuring-bind (kind &key socket-path source min-level subsystem contains after-seq limit) req
     (handler-case
         (let* ((stats (ignore-errors (logd-stats :socket-path socket-path)))
+               (kw-subsystem (when (keywordp subsystem) subsystem))
                (rows (logd-query :socket-path socket-path
                                  :limit (or limit 200)
                                  :source source
                                  :min-level min-level
-                                 :subsystem subsystem
+                                 :subsystem kw-subsystem
                                  :contains (when (and contains (plusp (length contains))) contains)
-                                 :after-seq (when (eq kind :tail) after-seq))))
-          (list :ok (mapcar #'plist->logd-record rows) stats (eq kind :tail)))
+                                 :after-seq (when (eq kind :tail) after-seq)))
+               (records (mapcar #'plist->logd-record rows))
+               (filtered (if (stringp subsystem)
+                             (remove-if-not
+                              (lambda (rec)
+                                (let ((s (logd-record-subsystem rec)))
+                                  (and s (string-equal subsystem (if (symbolp s) (symbol-name s) (princ-to-string s))))))
+                              records)
+                             records)))
+          (list :ok filtered stats (eq kind :tail)))
       (error (c)
         (list :err (princ-to-string c))))))
 

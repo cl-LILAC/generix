@@ -174,19 +174,42 @@ opened a prompt gets the prompt toast only."
     (call-next-method)))
 
 ;;; A question wraps against the card's width instead of widening the window.
-(defclass wrapped-label (ui-label) ())
-(defun wrapped-lines (text width)
+;;; Memoize wrapped lines by (text, avail-w, font, theme-generation) so measure
+;;; and render do not re-split and re-measure every word on every paint.
+(defclass wrapped-label (ui-label)
+  ((cached-text :initform nil :accessor wrapped-cached-text)
+   (cached-width :initform nil :accessor wrapped-cached-width)
+   (cached-font :initform nil :accessor wrapped-cached-font)
+   (cached-theme-gen :initform nil :accessor wrapped-cached-theme-gen)
+   (cached-lines :initform nil :accessor wrapped-cached-lines)))
+(defun wrapped-lines (text width &optional (font :ui))
   (let ((limit (max 24 (- width 12))) (lines nil) (line ""))
     (dolist (word (uiop:split-string text :separator " "))
       (let ((candidate (if (plusp (length line)) (concatenate 'string line " " word) word)))
-        (if (or (zerop (length line)) (<= (measure-text candidate :font :ui) limit))
+        (if (or (zerop (length line)) (<= (measure-text candidate :font font) limit))
             (setf line candidate)
             (progn (push line lines) (setf line word)))))
     (nreverse (cons line lines))))
+(defun wrapped-label-lines (node width &optional (font :ui))
+  (let ((text (ui-label-text node))
+        (tgen (theme-generation)))
+    (unless (and (eql width (wrapped-cached-width node))
+                 (eq font (wrapped-cached-font node))
+                 (eql tgen (wrapped-cached-theme-gen node))
+                 (or (eq text (wrapped-cached-text node))
+                     (and (stringp text) (stringp (wrapped-cached-text node))
+                          (string= text (wrapped-cached-text node)))))
+      (setf (wrapped-cached-text node) text
+            (wrapped-cached-width node) width
+            (wrapped-cached-font node) font
+            (wrapped-cached-theme-gen node) tgen
+            (wrapped-cached-lines node) (wrapped-lines text width font)))
+    (wrapped-cached-lines node)))
 (defmethod ui-measure ((node wrapped-label) w h)
-  (values 56 (+ 6 (* 18 (length (wrapped-lines (ui-label-text node) w))))))
+  (declare (ignore h))
+  (values 56 (+ 6 (* 18 (length (wrapped-label-lines node w :ui))))))
 (defmethod ui-render ((node wrapped-label) canvas theme root)
-  (loop for line in (wrapped-lines (ui-label-text node) (ui-w node))
+  (loop for line in (wrapped-label-lines node (ui-w node) :ui)
         for y from (+ (ui-draw-y node root) 3) by 18
         do (canvas-draw-text canvas line (+ (ui-draw-x node root) 5) y
                              (bevel-ramp-fg (theme-chrome-ramp theme)) :font :ui)))
@@ -1174,7 +1197,21 @@ the first buffer with something to review."
                                                                 :ptype (present-object object)))))
     (ui-invalidate strip :layout t)))
 
+(defun prune-stale-checks (app)
+  "Remove entries from (CHECKS APP) whose hunks have disappeared, preserving any active check."
+  (let ((tbl (checks app)))
+    (when (plusp (hash-table-count tbl))
+      (let ((active-check (job-check app))
+            (stale nil))
+        (maphash (lambda (hunk check)
+                   (when (and (not (eq check active-check))
+                              (not (side2-hunk-open-p hunk)))
+                     (push hunk stale)))
+                 tbl)
+        (dolist (h stale) (remhash h tbl))))))
+
 (defun refresh-reviewer (app)
+  (prune-stale-checks app)
   (let* ((buffer (choose-review-buffer app))
          (hunk (choose-review-hunk app buffer))
          (proposal (and hunk (side2-hunk-proposal hunk)))

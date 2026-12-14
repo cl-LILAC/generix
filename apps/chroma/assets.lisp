@@ -132,8 +132,7 @@ CHROMA-PALETTE-ASSET on *CURRENT-PROGRAM*, and emit a ROM data section under lab
                                :metadata (list :asset :palette :palette-kind kind :index index))
               (emit-item (make-chroma-label :name lbl))
               (emit-item (make-chroma-bytes :data octets))))
-          (setf (program-palettes *current-program*)
-                (append (program-palettes *current-program*) (list asset))))
+          (%program-append-slot *current-program* 'palettes asset))
         asset))))
 
 ;;; ---------------------------------------------------------------------------
@@ -225,8 +224,7 @@ concatenated Game Boy 2bpp byte array."
                            :metadata (list :asset :tiles :count count))
           (emit-item (make-chroma-label :name lbl))
           (emit-item (make-chroma-bytes :data vec))))
-      (setf (program-tiles *current-program*)
-            (append (program-tiles *current-program*) (list asset))))
+      (%program-append-slot *current-program* 'tiles asset))
     asset))
 
 (defun deftile (name rows &key (bank :rom0))
@@ -315,8 +313,7 @@ register a CHROMA-METASPRITE-ASSET, and emit count byte + 4-byte OAM tuples unde
                              :metadata (list :asset :metasprite :count count))
             (emit-item (make-chroma-label :name lbl))
             (emit-item (make-chroma-bytes :data octets))))
-        (setf (program-metasprites *current-program*)
-              (append (program-metasprites *current-program*) (list asset))))
+        (%program-append-slot *current-program* 'metasprites asset))
       asset)))
 
 ;;; ---------------------------------------------------------------------------
@@ -344,8 +341,7 @@ register a CHROMA-BLOB-ASSET, and emit global labels <NAME> and <NAME>_END (plus
             (setf (gethash size-lbl (program-symbols *current-program*))
                   (make-chroma-symbol-entry :name size-lbl :bank 0 :address size
                                             :section sec :kind :equ)))
-          (setf (program-blobs *current-program*)
-                (append (program-blobs *current-program*) (list asset))))
+          (%program-append-slot *current-program* 'blobs asset))
         asset))))
 
 (defun %read-file-octets (path)

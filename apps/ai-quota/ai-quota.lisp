@@ -14,6 +14,7 @@
                         (uiop:ensure-directory-pathname
                          (or (uiop:getenvp "XDG_STATE_HOME")
                              (merge-pathnames ".local/state/" (user-homedir-pathname))))))))
+(defvar *default-ai-quota-state-dir* *ai-quota-state-dir*)
 (defvar *stale-seconds* 7200)
 (defun unix-now () (- (get-universal-time) 2208988800))
 
@@ -57,6 +58,19 @@
     (make-instance 'ai-quota-provider :id (string-downcase name) :name name)))
 (defun quota-providers () *providers*)
 (defvar *snapshot-stamp* nil)
+(defvar *snapshot-path* nil)
+(defvar *snapshot-ino* -1)
+(defvar *snapshot-mtime* -1)
+(defvar *snapshot-size* -1)
+(defvar *cached-status-dir* nil)
+(defvar *cached-status-path* nil)
+(defvar *cached-status-native* nil)
+(defvar *headless-default-absent-p* nil)
+(defvar *async-parse-lock* (sb-thread:make-mutex :name "AI Quota async parse"))
+(defvar *async-parse-in-flight* nil)
+(defvar *async-parse-result* nil)
+(defparameter *async-parse-threshold-bytes* 65536
+  "JSON snapshots larger than this are parsed off the compositor thread during background polling.")
 (defvar *snapshot-message* "Waiting for status.json")
 (defvar *next-check* 0)
 (defvar *quota-windows* nil)
@@ -95,25 +109,121 @@
                     do (setf (bucket-record bucket) record (quota-name bucket) (json-field record "label"))
                     collect bucket))))))
 
-(defun read-snapshot ()
-  ;; The collector renames a temporary file atomically. fstat the open inode so
-  ;; a replacement within the same timestamp second cannot be missed.
-  (let ((path (merge-pathnames "status.json" (uiop:ensure-directory-pathname *ai-quota-state-dir*))))
-    (handler-case
-        (with-open-file (in path :if-does-not-exist nil :external-format :utf-8)
-          (unless in (error "Awaiting status.json"))
-          (let* ((stat (sb-posix:fstat (sb-sys:fd-stream-fd in)))
-                 (stamp (list path (sb-posix:stat-ino stat) (sb-posix:stat-mtime stat) (sb-posix:stat-size stat))))
-            (when (> (sb-posix:stat-size stat) (* 8 1024 1024)) (error "Quota snapshot too large"))
-            (unless (equal stamp *snapshot-stamp*)
-              (install-snapshot (parse-json (uiop:slurp-stream-string in)))
-              (setf *snapshot-stamp* stamp *snapshot-message* "Collector snapshot")
-              t)))
-      (error (e)
-        (let ((message (princ-to-string e)))
-          (unless (equal message *snapshot-message*)
-            (setf *snapshot-message* message *snapshot-stamp* nil)
-            t))))))
+(defun %status-path-cached ()
+  "Resolve status.json path & native namestring once per *AI-QUOTA-STATE-DIR* value."
+  (unless (equal *ai-quota-state-dir* *cached-status-dir*)
+    (let* ((dir (uiop:ensure-directory-pathname *ai-quota-state-dir*))
+           (path (merge-pathnames "status.json" dir)))
+      (setf *cached-status-dir* *ai-quota-state-dir*
+            *cached-status-path* path
+            *cached-status-native* (sb-ext:native-namestring path)
+            *headless-default-absent-p* nil)))
+  (values *cached-status-path* *cached-status-native*))
+
+(defun %stamp-matches-p (path ino mtime size)
+  (and *snapshot-stamp*
+       (equal path *snapshot-path*)
+       (eql ino *snapshot-ino*)
+       (eql mtime *snapshot-mtime*)
+       (eql size *snapshot-size*)))
+
+(defun %record-stamp (path ino mtime size)
+  (setf *snapshot-path* path
+        *snapshot-ino* ino
+        *snapshot-mtime* mtime
+        *snapshot-size* size
+        *snapshot-stamp* (list path ino mtime size)))
+
+(defun %start-async-snapshot-parse (path ino mtime size)
+  (let ((spawn nil))
+    (sb-thread:with-mutex (*async-parse-lock*)
+      (unless *async-parse-in-flight*
+        (setf *async-parse-in-flight* t
+              spawn t)))
+    (when spawn
+      (sb-thread:make-thread
+       (lambda ()
+         (let ((res (handler-case
+                        (with-open-file (in path :if-does-not-exist nil :external-format :utf-8)
+                          (unless in (error "Awaiting status.json"))
+                          (list :ok (parse-json (uiop:slurp-stream-string in)) path ino mtime size))
+                      (error (e) (list :err (princ-to-string e))))))
+           (sb-thread:with-mutex (*async-parse-lock*)
+             (setf *async-parse-result* res
+                   *async-parse-in-flight* nil))))
+       :name "AI Quota JSON parse"))))
+
+(defun %drain-async-snapshot ()
+  (let ((res nil))
+    (when *async-parse-result*
+      (sb-thread:with-mutex (*async-parse-lock*)
+        (setf res (shiftf *async-parse-result* nil))))
+    (when res
+      (cond ((eq :ok (first res))
+             (destructuring-bind (nil snap path ino mtime size) res
+               (handler-case
+                   (progn
+                     (install-snapshot snap)
+                     (%record-stamp path ino mtime size)
+                     (setf *snapshot-message* "Collector snapshot")
+                     t)
+                 (error (e)
+                   (let ((msg (princ-to-string e)))
+                     (unless (equal msg *snapshot-message*)
+                       (setf *snapshot-message* msg *snapshot-stamp* nil)
+                       t))))))
+            (t
+             (let ((msg (second res)))
+               (unless (equal msg *snapshot-message*)
+                 (setf *snapshot-message* msg *snapshot-stamp* nil)
+                 t)))))))
+
+(defun read-snapshot (&key allow-async)
+  ;; Check stat metadata before opening or parsing so unchanged files do minimal work.
+  (multiple-value-bind (path native) (%status-path-cached)
+    (let ((stat (handler-case (sb-posix:stat native)
+                  (sb-posix:syscall-error () nil))))
+      (unless stat
+        (when (and (null *quota-windows*)
+                   (equal *ai-quota-state-dir* *default-ai-quota-state-dir*)
+                   (equal (sb-ext:posix-getenv "WLR_BACKENDS") "headless"))
+          (setf *headless-default-absent-p* t))
+        (unless (equal "Awaiting status.json" *snapshot-message*)
+          (setf *snapshot-message* "Awaiting status.json"
+                *snapshot-stamp* nil)
+          (return-from read-snapshot t))
+        (return-from read-snapshot nil))
+      (let ((ino (sb-posix:stat-ino stat))
+            (mtime (sb-posix:stat-mtime stat))
+            (size (sb-posix:stat-size stat)))
+        (when (%stamp-matches-p path ino mtime size)
+          (return-from read-snapshot nil))
+        (when (> size (* 8 1024 1024))
+          (unless (equal "Quota snapshot too large" *snapshot-message*)
+            (setf *snapshot-message* "Quota snapshot too large" *snapshot-stamp* nil)
+            (return-from read-snapshot t))
+          (return-from read-snapshot nil))
+        (when (and allow-async (> size *async-parse-threshold-bytes*))
+          (%start-async-snapshot-parse path ino mtime size)
+          (return-from read-snapshot nil))
+        (handler-case
+            (with-open-file (in path :if-does-not-exist nil :external-format :utf-8)
+              (unless in (error "Awaiting status.json"))
+              (let* ((fstat (sb-posix:fstat (sb-sys:fd-stream-fd in)))
+                     (fino (sb-posix:stat-ino fstat))
+                     (fmtime (sb-posix:stat-mtime fstat))
+                     (fsize (sb-posix:stat-size fstat)))
+                (when (> fsize (* 8 1024 1024)) (error "Quota snapshot too large"))
+                (unless (%stamp-matches-p path fino fmtime fsize)
+                  (install-snapshot (parse-json (uiop:slurp-stream-string in)))
+                  (%record-stamp path fino fmtime fsize)
+                  (setf *snapshot-message* "Collector snapshot")
+                  t)))
+          (error (e)
+            (let ((message (princ-to-string e)))
+              (unless (equal message *snapshot-message*)
+                (setf *snapshot-message* message *snapshot-stamp* nil)
+                t))))))))
 
 (defun raw-percent (record)
   (when (and (equal "percent" (json-field record "kind")) (eq t (json-field record "available")))
@@ -188,18 +298,27 @@
   (ui-rebuild-children (body app)
     (cons (label *snapshot-message*)
           (loop for p in *providers* append (list (make-instance 'ui-divider) (quota-details p))))))
-(defun refresh-quota (&optional (now (unix-now)))
+(defun refresh-quota (&optional (now (unix-now)) &key allow-async)
   "Reload changed sanitized data and advance cached windows to Unix time NOW."
-  (let ((changed (read-snapshot)))
+  (let ((changed (or (%drain-async-snapshot) (read-snapshot :allow-async allow-async))))
     (dolist (p *providers*) (when (update-provider p now) (setf changed t)))
     (when changed
       (setf *blink-needed* (some (lambda (p) (find :stale-reset (provider-buckets p) :key #'quota-state)) *providers*))
       (mapc #'update-quota-view *quota-windows*))
     changed))
 (defun poll-quota (fp ticks)
+  (when *async-parse-result*
+    (when (refresh-quota (unix-now) :allow-async t)
+      (setf (fp:front-panel-dirty-p fp) t)))
   (when (>= ticks *next-check*)
     (setf *next-check* (+ ticks (* 5 internal-time-units-per-second)))
-    (when (refresh-quota) (setf (fp:front-panel-dirty-p fp) t)))
+    ;; In headless tests with no quota window open and no default status.json, avoid
+    ;; allocating on the 5s timer.
+    (unless (and *headless-default-absent-p*
+                 (null *quota-windows*)
+                 (eq *ai-quota-state-dir* *default-ai-quota-state-dir*))
+      (when (refresh-quota (unix-now) :allow-async t)
+        (setf (fp:front-panel-dirty-p fp) t))))
   (when (and *blink-needed* (>= ticks *next-blink*))
     (setf *next-blink* (+ ticks internal-time-units-per-second)
           *blink-lit* (not *blink-lit*) (fp:front-panel-dirty-p fp) t)

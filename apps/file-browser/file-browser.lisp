@@ -221,7 +221,13 @@
    (banner :initform (make-instance 'ui-confirm-banner :id :confirm-banner) :reader confirm-banner)
    (preview :initform (make-instance 'ui-vstack :id :preview :gap 4 :padding 4 :min-w 260) :reader preview)
    (preview-editor :initform nil :accessor preview-editor-widget)
+   (preview-image-path :initform nil :accessor preview-image-path)
+   (preview-image-obj :initform nil :accessor preview-image-obj)
    (thumb-cache :initform (make-hash-table :test 'equal) :reader thumb-cache)
+   (thumb-cache-lru :initform (make-hash-table :test 'equal) :reader thumb-cache-lru)
+   (thumb-cache-clock :initform 0 :accessor thumb-cache-clock)
+   (git-badge-cache :initform (make-hash-table :test 'equal) :reader git-badge-cache)
+   (cached-git-branch :initform :unloaded :accessor cached-git-branch)
    (status :initform (make-instance 'ui-label :id :status :font :mono-small) :reader status-label))
   (:default-initargs :title "File & Object Browser"))
 
@@ -267,22 +273,96 @@
 ;;; Cached Pure-Lisp Thumbnails for Dolphin Icon Grid & Preview
 ;;; ---------------------------------------------------------------------------
 
+(defparameter *thumb-max-dim* 128
+  "Maximum width/height in pixels for cached Dolphin grid thumbnails.")
+(defparameter *thumb-cache-max-entries* 128
+  "Maximum number of downscaled thumbnails retained per File Browser instance.")
+
+(defun downscale-image-thumbnail (img &optional (max-dim *thumb-max-dim*))
+  "Return a GENERIX-IMAGE scaled to fit within MAX-DIM x MAX-DIM (preserving aspect ratio).
+Returns IMG unchanged when it already fits within MAX-DIM."
+  (when img
+    (let ((sw (generix.image:image-width img))
+          (sh (generix.image:image-height img)))
+      (declare (type fixnum sw sh max-dim))
+      (if (and (<= sw max-dim) (<= sh max-dim))
+          img
+          (let* ((scale (min (/ (float max-dim 1.0f0) (float sw 1.0f0))
+                             (/ (float max-dim 1.0f0) (float sh 1.0f0))))
+                 (tw (max 1 (min max-dim (round (* sw scale)))))
+                 (th (max 1 (min max-dim (round (* sh scale)))))
+                 (src (the (simple-array (unsigned-byte 8) (*)) (generix.image:image-rgba img)))
+                 (dst (make-array (* 4 tw th) :element-type '(unsigned-byte 8))))
+            (declare (type fixnum tw th)
+                     (type (simple-array (unsigned-byte 8) (*)) src dst))
+            (dotimes (ty th)
+              (let ((sy (min (1- sh) (floor (* ty sh) th)))
+                    (dy-base (* ty tw)))
+                (declare (type fixnum sy dy-base))
+                (let ((sy-base (* sy sw)))
+                  (declare (type fixnum sy-base))
+                  (dotimes (tx tw)
+                    (let* ((sx (min (1- sw) (floor (* tx sw) tw)))
+                           (so (* 4 (+ sx sy-base)))
+                           (doff (* 4 (+ tx dy-base))))
+                      (declare (type fixnum sx so doff))
+                      (setf (aref dst doff) (aref src so)
+                            (aref dst (+ doff 1)) (aref src (+ so 1))
+                            (aref dst (+ doff 2)) (aref src (+ so 2))
+                            (aref dst (+ doff 3)) (aref src (+ so 3))))))))
+            (generix.image:make-generix-image tw th dst
+              :path (generix.image:image-path img)
+              :format (generix.image:image-format img)
+              :name (generix.image:image-name img)))))))
+
+(defun %evict-oldest-thumbnail (app)
+  (let ((tbl (thumb-cache app))
+        (lru (thumb-cache-lru app))
+        (victim nil)
+        (min-tick most-positive-fixnum))
+    (maphash (lambda (k tick)
+               (when (< tick min-tick)
+                 (setf min-tick tick victim k)))
+             lru)
+    (when victim
+      (remhash victim tbl)
+      (remhash victim lru)
+      t)))
+
 (defun fast-native-image-p (entry)
   (and (typep entry 'fs-image-file)
        (<= (entry-size entry) (* 4 1024 1024))
        (member (pathname-type (entry-path entry)) '("png" "bmp" "ppm" "pgm") :test #'string-equal)))
 
-(defun load-image-cached (app entry &key allow-external)
+(defun load-image-cached (app entry &key allow-external (max-dim *thumb-max-dim*))
+  "Load and cache a downscaled thumbnail (<= MAX-DIM x MAX-DIM) with bounded LRU eviction."
   (let* ((key (sb-ext:native-namestring (entry-path entry)))
-         (tbl (thumb-cache app)))
+         (tbl (thumb-cache app))
+         (lru (thumb-cache-lru app)))
     (multiple-value-bind (hit found) (gethash key tbl)
       (if found
-          hit
+          (progn
+            (setf (gethash key lru) (incf (thumb-cache-clock app)))
+            hit)
           (let* ((generix.image:*external-image-decoder-p* allow-external)
-                 (img (ignore-errors (generix.image:load-image-file (entry-path entry)))))
-            (when (> (hash-table-count tbl) 64) (clrhash tbl))
-            (setf (gethash key tbl) img)
-            img)))))
+                 (raw (ignore-errors (generix.image:load-image-file (entry-path entry))))
+                 (thumb (and raw (downscale-image-thumbnail raw max-dim))))
+            (loop while (>= (hash-table-count tbl) *thumb-cache-max-entries*)
+                  while (%evict-oldest-thumbnail app))
+            (setf (gethash key tbl) thumb
+                  (gethash key lru) (incf (thumb-cache-clock app)))
+            thumb)))))
+
+(defun load-full-preview-image (app entry &key (allow-external t))
+  "Load full-resolution image for the embedded Image Viewer preview without retaining it in thumb-cache."
+  (let ((key (sb-ext:native-namestring (entry-path entry))))
+    (if (and (preview-image-obj app) (equal key (preview-image-path app)))
+        (preview-image-obj app)
+        (let* ((generix.image:*external-image-decoder-p* allow-external)
+               (img (ignore-errors (generix.image:load-image-file (entry-path entry)))))
+          (setf (preview-image-path app) key
+                (preview-image-obj app) img)
+          img))))
 
 (defun entry-tile-kind (e)
   (typecase e
@@ -292,10 +372,18 @@
     (fs-text-file :text)
     (t (if (string= "Symlink" (entry-kind e)) :symlink :file))))
 
-(defun entry-tile-badge (e)
+(defun entry-tile-badge (e &optional app)
   (typecase e
     (fs-directory
-     (if (probe-file (merge-pathnames ".git" (entry-path e))) "GIT" ""))
+     (if app
+         (let* ((cache (git-badge-cache app))
+                (key (sb-ext:native-namestring (entry-path e))))
+           (multiple-value-bind (hit found) (gethash key cache)
+             (if found
+                 hit
+                 (setf (gethash key cache)
+                       (if (probe-file (merge-pathnames ".git" (entry-path e))) "GIT" "")))))
+         (if (probe-file (merge-pathnames ".git" (entry-path e))) "GIT" "")))
     (fs-lisp-file "LISP")
     (fs-image-file (string-upcase (or (pathname-type (entry-path e)) "IMG")))
     (t (let ((ext (pathname-type (entry-path e))))
@@ -450,7 +538,7 @@
           entry))
 
 (defun build-embedded-image-preview (app entry)
-  (let ((img (load-image-cached app entry :allow-external t)))
+  (let ((img (load-full-preview-image app entry :allow-external t)))
     (if (null img)
         (list (label "Image preview unavailable for this format" :font :mono-small))
         (let* ((pkg (find-package :generix.image-studio))
@@ -647,7 +735,9 @@
   (let* ((query (ui-value (browser-filter app)))
          (tbl (browser-details-table app))
          (grid (browser-grid app))
-         (git (fs-git-branch (browser-directory app))))
+         (git (if (eq (cached-git-branch app) :unloaded)
+                  (setf (cached-git-branch app) (fs-git-branch (browser-directory app)))
+                  (cached-git-branch app))))
     (multiple-value-bind (pred mode-note) (compile-file-filter query)
       (let* ((visible (loop for e in (browser-entries app)
                             when (and (or (browser-show-hidden-p app) (not (entry-hidden-p e)))
@@ -665,7 +755,7 @@
                               for marked = (entry-marked-p app e)
                               for thumb = (when (fast-native-image-p e) (load-image-cached app e :allow-external nil))
                               collect (list e (entry-name e) (entry-tile-kind e)
-                                            (entry-tile-badge e) thumb marked)))
+                                            (entry-tile-badge e app) thumb marked)))
              (n-marks (length (browser-marks app))))
         (setf (table-sort-key tbl) (browser-sort-key app)
               (table-sort-ascending tbl) (browser-ascending-p app)
@@ -701,8 +791,12 @@
             (when prev (push prev (history-back app)))
             (setf (history-fwd app) nil))
           (setf (browser-selection app) nil
-                (browser-marks app) nil))
-        (setf (browser-directory app) dir
+                (browser-marks app) nil
+                (preview-image-path app) nil
+                (preview-image-obj app) nil))
+        (clrhash (git-badge-cache app))
+        (setf (cached-git-branch app) :unloaded
+              (browser-directory app) dir
               (browser-entries app) entries)
         (ui-rebuild-children
          (crumbs app) (loop for e in chain collect

@@ -15,6 +15,10 @@
 
 (defvar *generix-push-lock* (sb-thread:make-mutex :name \"Generix Nyxt push\"))
 (defvar *generix-push-pending* nil)
+(defvar *generix-event-lock* (sb-thread:make-mutex :name \"Generix Nyxt event queue\"))
+(defvar *generix-event-queue* nil)
+(defvar *generix-event-worker* nil)
+(defparameter *generix-event-queue-limit* 32)
 (defvar *generix-last-key-stack* nil)
 
 (defun generix-active-buffer ()
@@ -83,19 +87,41 @@
                     (cond ((and recent (fboundp recent)) (funcall recent 150 nyxt::*browser*))
                           ((and legacy (fboundp legacy)) (funcall legacy)))))))))
 
+(defun generix-drain-event-queue ()
+  (loop
+    (let ((item (sb-thread:with-mutex (*generix-event-lock*)
+                  (or (pop *generix-event-queue*)
+                      (progn (setf *generix-event-worker* nil) (return))))))
+      (destructuring-bind (payload . feedback) item
+        (let ((ok (ignore-errors (generix-send-event-sync payload))))
+          (when feedback
+            (ignore-errors
+              (generix-within-renderer
+               (lambda ()
+                 (if ok
+                     (nyxt:echo \"Generix: ~A\" feedback)
+                     (nyxt:echo-warning \"Generix desktop event socket not listening (~A)\"
+                                        (generix-events-socket-path))))))))))))
+
 (defun generix-send-event (payload &optional feedback)
-  \"Asynchronously deliver PAYLOAD to Generix so Nyxt never blocks.\"
-  (sb-thread:make-thread
-   (lambda ()
-     (let ((ok (generix-send-event-sync payload)))
-       (when feedback
-         (generix-within-renderer
-          (lambda ()
-            (if ok
-                (nyxt:echo \"Generix: ~A\" feedback)
-                (nyxt:echo-warning \"Generix desktop event socket not listening (~A)\"
-                                   (generix-events-socket-path))))))))
-   :name \"Generix event send\"))
+  \"Asynchronously deliver PAYLOAD to Generix via a single bounded worker so bursts never spawn unbounded threads.\"
+  (let ((spawn nil))
+    (sb-thread:with-mutex (*generix-event-lock*)
+      (when (and (consp payload) (equal \"snapshot\" (first payload)))
+        (setf *generix-event-queue*
+              (delete-if (lambda (entry) (and (consp (car entry)) (equal \"snapshot\" (caar entry))))
+                         *generix-event-queue*)))
+      (loop while (>= (length *generix-event-queue*) *generix-event-queue-limit*)
+            do (pop *generix-event-queue*))
+      (setf *generix-event-queue* (nconc *generix-event-queue* (list (cons payload feedback))))
+      (unless (and *generix-event-worker* (sb-thread:thread-alive-p *generix-event-worker*))
+        (setf spawn t)))
+    (when spawn
+      (sb-thread:with-mutex (*generix-event-lock*)
+        (unless (and *generix-event-worker* (sb-thread:thread-alive-p *generix-event-worker*))
+          (setf *generix-event-worker*
+                (sb-thread:make-thread #'generix-drain-event-queue
+                                       :name \"Generix event worker\")))))))
 
 (defun generix-schedule-snapshot-push (&rest args)
   \"Debounce rapid buffer lifecycle events and push live tabs to Generix Meta-Run.\"

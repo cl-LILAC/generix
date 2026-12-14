@@ -272,7 +272,49 @@
    (scenes          :initform nil      :accessor program-scenes)
    (bank-usage      :initform nil      :accessor program-bank-usage)
    (compile-time-ms :initform 0.0d0    :accessor program-compile-time-ms)
-   (last-parent-lbl :initform nil      :accessor %program-last-parent-label)))
+   (last-parent-lbl :initform nil      :accessor %program-last-parent-label)
+   (list-tails      :initform (make-hash-table :test #'eq) :reader %program-list-tails)
+   (section-map     :initform (make-hash-table :test #'equal) :reader %program-section-map)))
+
+(defun %program-append-slot (program slot-name item)
+  "Append ITEM to the end of SLOT-NAME on PROGRAM in O(1) time via tail tracking."
+  (let* ((cell (list item))
+         (cur (slot-value program slot-name))
+         (tails (%program-list-tails program))
+         (tail (gethash slot-name tails)))
+    (cond
+      ((null cur)
+       (setf (slot-value program slot-name) cell
+             (gethash slot-name tails) cell))
+      ((and (consp tail) (null (cdr tail)))
+       (setf (cdr tail) cell
+             (gethash slot-name tails) cell))
+      (t
+       (let ((last-cell (last cur)))
+         (setf (cdr last-cell) cell
+               (gethash slot-name tails) cell))))
+    item))
+
+(defmethod (setf program-sections) :after (val (prog chroma-program))
+  (declare (ignore val))
+  (remhash 'sections (%program-list-tails prog))
+  (clrhash (%program-section-map prog)))
+
+(defmethod (setf program-palettes) :after (val (prog chroma-program))
+  (declare (ignore val))
+  (remhash 'palettes (%program-list-tails prog)))
+
+(defmethod (setf program-tiles) :after (val (prog chroma-program))
+  (declare (ignore val))
+  (remhash 'tiles (%program-list-tails prog)))
+
+(defmethod (setf program-metasprites) :after (val (prog chroma-program))
+  (declare (ignore val))
+  (remhash 'metasprites (%program-list-tails prog)))
+
+(defmethod (setf program-blobs) :after (val (prog chroma-program))
+  (declare (ignore val))
+  (remhash 'blobs (%program-list-tails prog)))
 
 (defvar *current-entity-schema* nil
   "Dynamically bound CHROMA-ENTITY-SCHEMA while compiling a DEFENTITY state body.")
@@ -310,8 +352,12 @@
 
 (defun find-section (name &optional (program *current-program*))
   (unless program (error 'chroma-error :format-control "No active CHROMA program."))
-  (let ((target (normalize-symbol-name name)))
-    (find target (program-sections program) :key #'section-name :test #'string=)))
+  (let* ((target (normalize-symbol-name name))
+         (smap (%program-section-map program)))
+    (or (gethash target smap)
+        (let ((found (find target (program-sections program) :key #'section-name :test #'string=)))
+          (when found (setf (gethash target smap) found))
+          found))))
 
 (defun in-section (name &key (kind :rom0) bank fixed-address (align 1) source-form metadata
                              (program *current-program*))
@@ -327,8 +373,8 @@
                                             :align align
                                             :source-form source-form
                                             :metadata metadata)))
-         (setf (program-sections program)
-               (append (program-sections program) (list sec))
+         (%program-append-slot program 'sections sec)
+         (setf (gethash (section-name sec) (%program-section-map program)) sec
                *current-section* sec))))))
 
 (defmacro with-section ((name &rest keys) &body body)

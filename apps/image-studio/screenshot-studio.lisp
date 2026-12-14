@@ -173,6 +173,27 @@ Returns the encoded PNG octet vector."
     (play-cue :click)
     (studio-update-info app)))
 
+(defparameter *studio-captures-max* 8
+  "Maximum number of screenshots retained in Screenshot Studio's capture history.")
+(defparameter *studio-captures-max-bytes* (* 64 1024 1024)
+  "Maximum cumulative RGBA pixel bytes retained across older Screenshot Studio captures.")
+
+(defun %trim-studio-captures (captures)
+  "Keep the newest capture plus older captures within *STUDIO-CAPTURES-MAX* and *STUDIO-CAPTURES-MAX-BYTES*."
+  (let ((kept nil)
+        (count 0)
+        (bytes 0)
+        (max-count (max 1 *studio-captures-max*))
+        (max-bytes (max 0 *studio-captures-max-bytes*)))
+    (dolist (c captures)
+      (let ((sz (if (and c (image-rgba c)) (length (image-rgba c)) 0)))
+        (when (or (zerop count)
+                  (and (< count max-count) (<= (+ bytes sz) max-bytes)))
+          (push c kept)
+          (incf count)
+          (incf bytes sz))))
+    (nreverse kept)))
+
 (defun studio-install-capture (app shot &key (mode :pan))
   (let ((vp (studio-viewport app)))
     (setf (studio-current-shot app) shot
@@ -181,9 +202,7 @@ Returns the encoded PNG octet vector."
           (viewport-crop-rect vp) nil)
     (viewport-fit vp)
     (studio-set-mode app mode)
-    (push shot (studio-captures app))
-    (when (> (length (studio-captures app)) 16)
-      (setf (studio-captures app) (subseq (studio-captures app) 0 16)))
+    (setf (studio-captures app) (%trim-studio-captures (cons shot (studio-captures app))))
     (setf (ui-rows (studio-captures-table app))
           (loop for c in (studio-captures app)
                 collect (list c (format nil "~A (~Dx~D)"

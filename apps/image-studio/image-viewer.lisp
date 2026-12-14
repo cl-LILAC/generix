@@ -30,6 +30,7 @@
    (filmstrip :reader viewer-filmstrip)
    (info-card :initform (make-instance 'lcd-card :min-h 74) :reader viewer-info-card)
    (swatch-box :initform (make-instance 'swatch-display) :reader viewer-swatch-box)
+   (hover-swatch :initform (make-color-swatch 124 38 59 255) :reader viewer-hover-swatch)
    (swatches :initform nil :accessor viewer-swatches)
    (swatch-table :reader viewer-swatch-table)
    (status-label :initform (make-instance 'ui-label :text "") :reader viewer-status-label)
@@ -134,12 +135,30 @@
     (play-cue :rocker)
     (viewer-update-info app)))
 
+(defun viewer-update-hover-swatch (app ix iy r g b a)
+  "Reuse APP's single hover COLOR-SWATCH instance in place instead of consing per hover motion."
+  (let ((sw (viewer-hover-swatch app))
+        (box (viewer-swatch-box app))
+        (nr (logand #xFF r)) (ng (logand #xFF g))
+        (nb (logand #xFF b)) (na (logand #xFF a)))
+    (unless (and (eq (display-swatch box) sw)
+                 (eql (swatch-r sw) nr) (eql (swatch-g sw) ng)
+                 (eql (swatch-b sw) nb) (eql (swatch-a sw) na)
+                 (eql (swatch-x sw) ix) (eql (swatch-y sw) iy))
+      (setf (slot-value sw 'r) nr
+            (slot-value sw 'g) ng
+            (slot-value sw 'b) nb
+            (slot-value sw 'a) na
+            (slot-value sw 'x) ix
+            (slot-value sw 'y) iy
+            (display-swatch box) sw))
+    sw))
+
 (defmethod initialize-instance :after ((app image-viewer-app) &key image path directory)
   (let* ((vp (make-instance 'ui-image-viewport :id :viewer-viewport :weight 1 :loupe-p t
                             :on-hover (lambda (v ix iy r g b a)
                                         (declare (ignore v))
-                                        (setf (display-swatch (viewer-swatch-box app))
-                                              (make-color-swatch r g b a ix iy)))
+                                        (viewer-update-hover-swatch app ix iy r g b a))
                             :on-pick (lambda (v ix iy r g b a)
                                        (declare (ignore v))
                                        (viewer-record-swatch app ix iy r g b a))
