@@ -2199,6 +2199,14 @@ fixnum and without allocating."
         (ldb (byte 48 0) (sb-sys:sap-ref-64 sap 72))
         0)))
 
+(defvar *side2-hidpi-view-scratch* nil
+  "Pre-allocated 160-byte off-heap gx_term_view scratch for HiDPI side2 terminal painting (0 B/frame).")
+
+(defun %side2-hidpi-view-sap ()
+  (or *side2-hidpi-view-scratch*
+      (setf *side2-hidpi-view-scratch*
+            (sb-alien:alien-sap (sb-alien:make-alien (sb-alien:unsigned 8) 160)))))
+
 (defun side2-paint-terminal (terminal pixels width height view full rectangle)
   "Have the shim paint the attached TERMINAL into a premultiplied BGRA canvas.
 PIXELS, VIEW and RECTANGLE are addresses as integers: the canvas of WIDTH by
@@ -2207,10 +2215,53 @@ receive the painted x, y, width and height. With FULL every row is painted,
 otherwise only the rows that changed since they were last painted. Returns the
 number of rows painted, or -1. Allocates nothing."
   (let ((handle (%terminal-handle terminal)))
-    (if handle
-        (%paint-terminal handle (side2-object-id terminal) pixels width height view
-                         (if full 1 0) rectangle)
-        -1)))
+    (unless handle
+      (return-from side2-paint-terminal -1))
+    (let ((meta (generix.canvas::%lookup-hidpi-meta-by-sap pixels)))
+      (if (and meta
+               (= width (generix.canvas::chm-logical-w meta))
+               (= height (generix.canvas::chm-logical-h meta)))
+          (let* ((sfp (generix.canvas::chm-scale-fp meta))
+                 (pw (generix.canvas::chm-pixel-width meta))
+                 (ph (generix.canvas::chm-pixel-height meta))
+                 (src (sb-sys:int-sap view))
+                 (dst (%side2-hidpi-view-sap)))
+            ;; Copy 160-byte gx_term_view (20 x 8-byte words) into scratch without mutating caller's buffer.
+            (dotimes (i 20)
+              (let ((off (* i 8)))
+                (setf (sb-sys:sap-ref-64 dst off) (sb-sys:sap-ref-64 src off))))
+            ;; Scale font and font_bold handles to physical pixel size.
+            (setf (sb-sys:sap-ref-64 dst 0)
+                  (generix.canvas::%scale-font-sap-int (sb-sys:sap-ref-64 src 0) sfp)
+                  (sb-sys:sap-ref-64 dst 8)
+                  (generix.canvas::%scale-font-sap-int (sb-sys:sap-ref-64 src 8) sfp))
+            ;; Scale 13 int32 geometry/metric fields at offsets 24..72:
+            ;; x, y, view_x0, view_y0, view_x1, view_y1, clip_x0, clip_y0, clip_x1, clip_y1, cell_w, cell_h, ascent.
+            (loop for off from 24 to 72 by 4 do
+              (let* ((v (sb-sys:signed-sap-ref-32 src off))
+                     (sv (generix.canvas:canvas-scale-px v sfp)))
+                (setf (sb-sys:signed-sap-ref-32 dst off)
+                      (if (>= off 64) (max 1 sv) sv))))
+            (let ((painted (%paint-terminal handle (side2-object-id terminal) pixels pw ph
+                                            (sb-sys:sap-int dst) (if full 1 0) rectangle)))
+              ;; When painting incrementally for a logical-coordinate caller, map out_rect back to logical coords.
+              (when (and (plusp painted) (not full) (not (zerop rectangle)))
+                (let* ((rsap (sb-sys:int-sap rectangle))
+                       (rx (sb-sys:signed-sap-ref-32 rsap 0))
+                       (ry (sb-sys:signed-sap-ref-32 rsap 4))
+                       (rw (sb-sys:signed-sap-ref-32 rsap 8))
+                       (rh (sb-sys:signed-sap-ref-32 rsap 12))
+                       (lx0 (max 0 (floor (* rx generix.canvas:+canvas-scale-fp-one+) sfp)))
+                       (ly0 (max 0 (floor (* ry generix.canvas:+canvas-scale-fp-one+) sfp)))
+                       (lx1 (min width (ceiling (* (+ rx rw) generix.canvas:+canvas-scale-fp-one+) sfp)))
+                       (ly1 (min height (ceiling (* (+ ry rh) generix.canvas:+canvas-scale-fp-one+) sfp))))
+                  (setf (sb-sys:signed-sap-ref-32 rsap 0) lx0
+                        (sb-sys:signed-sap-ref-32 rsap 4) ly0
+                        (sb-sys:signed-sap-ref-32 rsap 8) (max 0 (- lx1 lx0))
+                        (sb-sys:signed-sap-ref-32 rsap 12) (max 0 (- ly1 ly0)))))
+              painted))
+          (%paint-terminal handle (side2-object-id terminal) pixels width height view
+                           (if full 1 0) rectangle)))))
 
 (defun %scratch-string (length)
   (let ((octets (make-array length :element-type '(unsigned-byte 8))) (sap (%terminal-scratch)))

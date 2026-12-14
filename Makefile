@@ -498,11 +498,17 @@ PERF_TESTS := \
 	tests/test-perf-c-hal.lisp \
 	tests/test-perf-c-shims.lisp \
 	tests/test-perf-virtualize.lisp \
-	tests/test-perf-multimon-hidpi.lisp
+	tests/test-perf-multimon-hidpi.lisp \
+	tests/test-perf-asdf.lisp \
+	tests/test-perf-overview.lisp \
+	tests/test-perf-hidpi-canvas.lisp
 
-.PHONY: test-perf test-perf-multimon-hidpi
+.PHONY: test-perf test-perf-multimon-hidpi test-perf-hidpi-canvas
 test-perf-multimon-hidpi: mock wlroots font
 	$(TEST_SBCL) --load tests/test-perf-multimon-hidpi.lisp
+
+test-perf-hidpi-canvas: mock wlroots font pty term
+	$(TEST_SBCL) --load tests/test-perf-hidpi-canvas.lisp
 
 test-perf: mock wlroots font pty term
 	@set -e; for t in $(PERF_TESTS); do \

@@ -617,25 +617,41 @@ Returns T when the terminal changed."
        (canvas-fill-rect canvas x (+ y 4) 4 (- h 8) ground)
        (canvas-fill-rect canvas (- (+ x w) 4) (+ y 4) 4 (- h 8) ground)
        (let* ((px (terminal-font-size view))
-              (f-reg (mono-font-handle px :bold-p nil))
-              (f-bld (or (mono-font-handle px :bold-p t) f-reg))
+              (sfp (canvas-scale-fp canvas))
+              (hi-p (> sfp +canvas-scale-fp-one+))
+              (f-reg (if hi-p
+                         (scaled-font-handle (cons :mono px) sfp)
+                         (mono-font-handle px :bold-p nil)))
+              (f-bld (or (if hi-p
+                             (scaled-font-handle (cons :mono-bold px) sfp)
+                             (mono-font-handle px :bold-p t))
+                         f-reg))
               (draw-addr (%font-draw-clipped-addr))
               (pal (if (%theme-light-p theme) *ansi-16-light* *ansi-16-dark*))
-              (focused (eq view (ui-focused-node root))))
-         (multiple-value-bind (cx0 cy0 cx1 cy1) (generix.canvas::%clip-bounds canvas)
+              (focused (eq view (ui-focused-node root)))
+              (ix0 (if hi-p (canvas-scale-px (+ x 4) sfp) (+ x 4)))
+              (iy0 (if hi-p (canvas-scale-px (+ y 4) sfp) (+ y 4)))
+              (ix1 (if hi-p (canvas-scale-px (+ x w -4) sfp) (+ x w -4)))
+              (iy1 (if hi-p (canvas-scale-px (+ y h -4) sfp) (+ y h -4)))
+              (cw (if hi-p (max 1 (canvas-scale-px (%term-cell-w view) sfp)) (%term-cell-w view)))
+              (ch (if hi-p (max 1 (canvas-scale-px (%term-cell-h view) sfp)) (%term-cell-h view))))
+         (multiple-value-bind (cx0 cy0 cx1 cy1)
+             (if hi-p
+                 (generix.canvas::%physical-clip-bounds canvas)
+                 (generix.canvas::%clip-bounds canvas))
            (setf (sb-alien:slot cfg 'font) (if f-reg (sb-sys:sap-int f-reg) 0)
                  (sb-alien:slot cfg 'font-bold) (if f-bld (sb-sys:sap-int f-bld) 0)
                  (sb-alien:slot cfg 'draw-fn) (or draw-addr 0)
-                 (sb-alien:slot cfg 'x) (+ x 4)
-                 (sb-alien:slot cfg 'y) (+ y 4)
-                 (sb-alien:slot cfg 'w) (max 0 (- w 8))
-                 (sb-alien:slot cfg 'h) (max 0 (- h 8))
+                 (sb-alien:slot cfg 'x) ix0
+                 (sb-alien:slot cfg 'y) iy0
+                 (sb-alien:slot cfg 'w) (max 0 (- ix1 ix0))
+                 (sb-alien:slot cfg 'h) (max 0 (- iy1 iy0))
                  (sb-alien:slot cfg 'clip-x0) cx0
                  (sb-alien:slot cfg 'clip-y0) cy0
                  (sb-alien:slot cfg 'clip-x1) cx1
                  (sb-alien:slot cfg 'clip-y1) cy1
-                 (sb-alien:slot cfg 'cell-w) (%term-cell-w view)
-                 (sb-alien:slot cfg 'cell-h) (%term-cell-h view)
+                 (sb-alien:slot cfg 'cell-w) cw
+                 (sb-alien:slot cfg 'cell-h) ch
                  (sb-alien:slot cfg 'sel-active) (if (%term-sel-active view) 1 0)
                  (sb-alien:slot cfg 'sel-r0) (%term-sel-r0 view)
                  (sb-alien:slot cfg 'sel-c0) (%term-sel-c0 view)
@@ -648,7 +664,8 @@ Returns T when the terminal changed."
                  (sb-alien:slot cfg 'sel-bg) (%rgba->rgb (bevel-ramp-base (theme-active-ramp theme))))
            (dotimes (i 16)
              (setf (sb-alien:deref (sb-alien:slot cfg 'ansi) i) (aref pal i)))
-           (%term-paint handle (canvas-sap canvas) (canvas-width canvas) (canvas-height canvas) cfg))))
+           (%term-paint handle (canvas-sap canvas)
+                        (canvas-pixel-width canvas) (canvas-pixel-height canvas) cfg))))
       (t
        (canvas-fill-rect canvas x y w h ground)
        (unless handle
