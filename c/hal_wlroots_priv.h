@@ -14,6 +14,14 @@
 #define MAX_TEXTURES 512u
 #define MAX_CTRL_Q   2048u
 
+#define HAL_RETAINED_RECT_SOFT_CAP 256u
+#define HAL_RETAINED_QUAD_SOFT_CAP 128u
+
+struct wlr_buffer;
+struct wlr_scene_rect;
+struct wlr_scene_buffer;
+struct hal_wlr_buffer;
+
 /* --------------------------------------------------------------------------
  * Control Commands (Tier 1 Lisp -> Tier 0 wl_event_loop)
  * -------------------------------------------------------------------------- */
@@ -116,24 +124,49 @@ struct hal_texture_slot {
     uint32_t               width;
     uint32_t               height;
     uint32_t               format;
-    uint8_t               *argb_pixels; /* Protected by tex_lock */
-    struct hal_wlr_buffer *wlr_buf;     /* Owned by Tier 0 thread */
-    bool                   dirty;
-    bool                   dirty_box_valid;
-    uint32_t               dirty_x0;
-    uint32_t               dirty_y0;
-    uint32_t               dirty_x1;
-    uint32_t               dirty_y1;
+    uint8_t               *argb_pixels;     /* Protected by tex_lock */
+    struct hal_wlr_buffer *wlr_buf;         /* Active buffer alias (wlr_bufs[active_buf]), Tier 0 */
+    struct hal_wlr_buffer *wlr_bufs[2];     /* Ping-pong buffer pool, owned by Tier 0 */
+    int                    active_buf;      /* 0 or 1: active slot in wlr_bufs[] */
+    bool                   buf_dirty[2];    /* Per-buffer dirty flag since last sync, Tier 0 */
+    uint32_t               buf_dirty_x0[2]; /* Per-buffer accumulated dirty bounds */
+    uint32_t               buf_dirty_y0[2];
+    uint32_t               buf_dirty_x1[2];
+    uint32_t               buf_dirty_y1[2];
+    bool                   dirty;           /* Protected by tex_lock */
+    bool                   dirty_box_valid; /* Protected by tex_lock */
+    uint32_t               dirty_x0;        /* Protected by tex_lock */
+    uint32_t               dirty_y0;        /* Protected by tex_lock */
+    uint32_t               dirty_x1;        /* Protected by tex_lock */
+    uint32_t               dirty_y1;        /* Protected by tex_lock */
 };
 
 struct hal_tex_update {
-    struct hal_wlr_buffer *old_buf;
-    struct hal_wlr_buffer *new_buf;
-    uint8_t               *old_pixels;
+    hal_handle_t           tex_handle;
+    struct hal_wlr_buffer *prev_buf;     /* Previously active buffer (not dropped unless in drop_bufs) */
+    struct hal_wlr_buffer *new_buf;      /* Newly active buffer */
+    struct hal_wlr_buffer *drop_bufs[2]; /* Displaced/destroyed buffers to drop outside tex_lock */
+    uint8_t               *old_pixels;   /* Destroyed argb_pixels to free outside tex_lock */
     uint32_t               dx0, dy0, dx1, dy1;
     uint32_t               width, height;
     bool                   dirty_box_valid;
     bool                   destroyed;
+};
+
+struct hal_retained_rect {
+    struct wlr_scene_rect *rect;
+    int                    x, y, w, h;
+    float                  rgba[4];
+    bool                   used;
+};
+
+struct hal_retained_quad {
+    struct wlr_scene_buffer *sbuf;
+    hal_handle_t             tex_handle;
+    struct wlr_buffer       *attached_buf;
+    int                      x, y, w, h;
+    float                    opacity;
+    bool                     used;
 };
 
 struct hal_keyboard {
@@ -259,6 +292,16 @@ struct hal_ctx {
     struct wlr_scene_rect       *bg_rect;
     struct wlr_scene_tree       *layer_windows;
     struct wlr_scene_tree       *layer_xw_popups;
+
+    /* Persistent retained transient scene node pools (Tier 0 thread only) */
+    struct hal_retained_rect    *retained_rects;
+    uint32_t                     retained_rect_count;
+    uint32_t                     retained_rect_cap;
+    struct hal_retained_quad    *retained_quads;
+    uint32_t                     retained_quad_count;
+    uint32_t                     retained_quad_cap;
+    bool                         bg_color_valid;
+    float                        bg_color[4];
 
     struct wl_listener           new_output;
     struct wl_listener           output_mgr_apply;
