@@ -10,6 +10,16 @@
 
 (defconstant +max-managed-surfaces+ 256)
 (defconstant +max-managed-outputs+ 16)
+(defconstant +output-scale-fp-one+ 65536)
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(+output-scale-fp-one+ output-scale-factor scale-logical-px
+            engine-outputs engine-output-count engine-output-generation
+            engine-overview-texture
+            engine-output-backdrop-textures engine-output-lock-textures engine-output-overview-textures
+            engine-output-index
+            engine-output-backdrop-texture engine-output-lock-texture engine-output-overview-texture
+            engine-clear-output-textures engine-emit-overview-quads)))
 
 (defstruct output-entry
   (id 0 :type (unsigned-byte 64))
@@ -80,6 +90,13 @@
   (next-z-order 1 :type fixnum)
   (clear-rgba #x11151EFF :type (unsigned-byte 32))
   (backdrop-texture 0 :type (unsigned-byte 64))
+  (overview-texture 0 :type (unsigned-byte 64))
+  (output-backdrop-textures (make-array +max-managed-outputs+ :element-type '(unsigned-byte 64) :initial-element 0)
+                            :type (simple-array (unsigned-byte 64) (*)))
+  (output-lock-textures (make-array +max-managed-outputs+ :element-type '(unsigned-byte 64) :initial-element 0)
+                        :type (simple-array (unsigned-byte 64) (*)))
+  (output-overview-textures (make-array +max-managed-outputs+ :element-type '(unsigned-byte 64) :initial-element 0)
+                            :type (simple-array (unsigned-byte 64) (*)))
   (top-bar-texture 0 :type (unsigned-byte 64))
   (top-bar-rect (make-array 4 :element-type 'single-float :initial-element 0.0f0)
                 :type (simple-array single-float (4)))
@@ -178,6 +195,82 @@ to render the compositor-native screenshot region capture overlay above all wind
   (export '(surface-entry-output-id engine-focused-output-id engine-panel-output-id
             engine-find-output engine-panel-output engine-move-to-output)))
 
+(declaim (inline output-scale-factor scale-logical-px))
+
+(defun output-scale-factor (output)
+  "Return OUTPUT's HiDPI backing scale factor as a single-float >= 1.0f0.
+OUTPUT-ENTRY-SCALE-FP is 16.16 fixed-point (65536 = 1.0x, 98304 = 1.5x, 131072 = 2.0x)."
+  (let ((fp (if output (output-entry-scale-fp output) +output-scale-fp-one+)))
+    (if (<= fp +output-scale-fp-one+)
+        1.0f0
+        (/ (float fp 1.0f0) 65536.0f0))))
+
+(defun scale-logical-px (px scale-fp)
+  "Convert logical pixel dimension PX to physical backing pixels using 16.16 fixed-point SCALE-FP.
+Exact identity when SCALE-FP <= 65536 (1.0x)."
+  (declare (type fixnum px) (type (unsigned-byte 32) scale-fp))
+  (let ((clamped (max 1 px)))
+    (if (<= scale-fp +output-scale-fp-one+)
+        clamped
+        (max 1 (the fixnum (values (round (* clamped scale-fp) +output-scale-fp-one+)))))))
+
+(defun engine-output-index (engine id)
+  "Return the slot index (0..ENGINE-OUTPUT-COUNT-1) of active output ID, or NIL (0 B GC)."
+  (declare (type tier1-engine engine)
+           (type (unsigned-byte 64) id)
+           (optimize (speed 3) (safety 1)))
+  (let ((outputs (engine-outputs engine))
+        (n (engine-output-count engine)))
+    (declare (type simple-vector outputs) (type fixnum n))
+    (dotimes (i n nil)
+      (let ((o (the output-entry (svref outputs i))))
+        (when (and (output-entry-active-p o) (= (output-entry-id o) id))
+          (return i))))))
+
+(defun engine-output-backdrop-texture (engine id)
+  "Return the per-output backdrop texture handle registered for output ID, or +HAL-HANDLE-NULL+."
+  (let ((idx (engine-output-index engine id)))
+    (if idx (aref (engine-output-backdrop-textures engine) idx) +hal-handle-null+)))
+
+(defun (setf engine-output-backdrop-texture) (tex engine id)
+  (let ((idx (engine-output-index engine id)))
+    (when idx
+      (setf (aref (engine-output-backdrop-textures engine) idx) tex)))
+  tex)
+
+(defun engine-output-lock-texture (engine id)
+  "Return the per-output lock-screen texture handle registered for output ID, or +HAL-HANDLE-NULL+."
+  (let ((idx (engine-output-index engine id)))
+    (if idx (aref (engine-output-lock-textures engine) idx) +hal-handle-null+)))
+
+(defun (setf engine-output-lock-texture) (tex engine id)
+  (let ((idx (engine-output-index engine id)))
+    (when idx
+      (setf (aref (engine-output-lock-textures engine) idx) tex)))
+  tex)
+
+(defun engine-output-overview-texture (engine id)
+  "Return the per-output overview texture handle registered for output ID, or +HAL-HANDLE-NULL+."
+  (let ((idx (engine-output-index engine id)))
+    (if idx (aref (engine-output-overview-textures engine) idx) +hal-handle-null+)))
+
+(defun (setf engine-output-overview-texture) (tex engine id)
+  (let ((idx (engine-output-index engine id)))
+    (when idx
+      (setf (aref (engine-output-overview-textures engine) idx) tex)))
+  tex)
+
+(defun engine-clear-output-textures (engine kind)
+  "Reset all per-output texture slots of KIND (:BACKDROP, :LOCK, or :OVERVIEW) to +HAL-HANDLE-NULL+."
+  (let ((arr (ecase kind
+               (:backdrop (engine-output-backdrop-textures engine))
+               (:lock     (engine-output-lock-textures engine))
+               (:overview (engine-output-overview-textures engine)))))
+    (declare (type (simple-array (unsigned-byte 64) (*)) arr))
+    (dotimes (i (length arr))
+      (setf (aref arr i) +hal-handle-null+)))
+  engine)
+
 (defun engine-find-output (engine id)
   (loop for i below (engine-output-count engine)
         for o = (the output-entry (svref (engine-outputs engine) i))
@@ -209,14 +302,62 @@ to render the compositor-native screenshot region capture overlay above all wind
     (values (float y 1f0) (float w 1f0) (float h 1f0))))
 
 (defun %emit-backdrop (engine sap off)
+  (declare (type tier1-engine engine)
+           (type sb-sys:system-area-pointer sap)
+           (type (unsigned-byte 32) off)
+           (optimize (speed 3) (safety 1)))
   (frame-buffer-emit-clear sap off (engine-clear-rgba engine))
-  (unless (zerop (engine-backdrop-texture engine))
-    (dotimes (i (engine-output-count engine))
-      (let ((o (the output-entry (svref (engine-outputs engine) i))))
+  (let ((fallback (engine-backdrop-texture engine))
+        (btexs (engine-output-backdrop-textures engine))
+        (outputs (engine-outputs engine))
+        (n (engine-output-count engine)))
+    (declare (type (unsigned-byte 64) fallback)
+             (type (simple-array (unsigned-byte 64) (*)) btexs)
+             (type simple-vector outputs)
+             (type fixnum n))
+    (dotimes (i n)
+      (let ((o (the output-entry (svref outputs i))))
         (when (output-entry-active-p o)
-          (frame-buffer-emit-textured-quad sap off (engine-backdrop-texture engine)
-            (float (output-entry-x o) 1f0) (float (output-entry-y o) 1f0)
-            (float (output-entry-width o) 1f0) (float (output-entry-height o) 1f0)))))))
+          (let* ((per-out (aref btexs i))
+                 (tex (if (/= per-out +hal-handle-null+) per-out fallback)))
+            (declare (type (unsigned-byte 64) per-out tex))
+            (when (/= tex +hal-handle-null+)
+              (frame-buffer-emit-textured-quad sap off tex
+                (float (output-entry-x o) 1f0) (float (output-entry-y o) 1f0)
+                (float (output-entry-width o) 1f0) (float (output-entry-height o) 1f0)))))))))
+
+(defun engine-emit-overview-quads (engine sap off)
+  "Emit per-output Mission Control chrome/cover textures across every active output (0 B GC).
+Falls back to ENGINE-OVERVIEW-TEXTURE on the primary output when its slot is null.
+Returns T if at least one quad was emitted."
+  (declare (type tier1-engine engine)
+           (type sb-sys:system-area-pointer sap)
+           (type (unsigned-byte 32) off)
+           (optimize (speed 3) (safety 1)))
+  (let ((otexs (engine-output-overview-textures engine))
+        (primary-id (engine-output-id engine))
+        (fallback (engine-overview-texture engine))
+        (outputs (engine-outputs engine))
+        (n (engine-output-count engine))
+        (emitted nil))
+    (declare (type (simple-array (unsigned-byte 64) (*)) otexs)
+             (type (unsigned-byte 64) primary-id fallback)
+             (type simple-vector outputs)
+             (type fixnum n))
+    (dotimes (i n)
+      (let ((o (the output-entry (svref outputs i))))
+        (when (output-entry-active-p o)
+          (let* ((per-out (aref otexs i))
+                 (tex (cond ((/= per-out +hal-handle-null+) per-out)
+                            ((= (output-entry-id o) primary-id) fallback)
+                            (t +hal-handle-null+))))
+            (declare (type (unsigned-byte 64) per-out tex))
+            (when (/= tex +hal-handle-null+)
+              (frame-buffer-emit-textured-quad sap off tex
+                (float (output-entry-x o) 1f0) (float (output-entry-y o) 1f0)
+                (float (output-entry-width o) 1f0) (float (output-entry-height o) 1f0))
+              (setf emitted t))))))
+    emitted))
 
 (defun %emit-window-chrome (engine fbuf-sap off-ops sid kind x y w h)
   (declare (type tier1-engine engine)
@@ -437,12 +578,24 @@ cleanly in true painter's order."
          (fs nil))
     (when (engine-locked-p engine)
       (frame-buffer-emit-clear sap off #x0E1218FF)
-      (dotimes (i (engine-output-count engine))
-        (let ((o (the output-entry (svref (engine-outputs engine) i))))
-          (when (and (output-entry-active-p o) (plusp (engine-lock-texture engine)))
-            (frame-buffer-emit-textured-quad sap off (engine-lock-texture engine)
-              (float (output-entry-x o) 1f0) (float (output-entry-y o) 1f0)
-              (float (output-entry-width o) 1f0) (float (output-entry-height o) 1f0)))))
+      (let ((fallback (engine-lock-texture engine))
+            (ltexs (engine-output-lock-textures engine))
+            (outputs (engine-outputs engine))
+            (out-n (engine-output-count engine)))
+        (declare (type (unsigned-byte 64) fallback)
+                 (type (simple-array (unsigned-byte 64) (*)) ltexs)
+                 (type simple-vector outputs)
+                 (type fixnum out-n))
+        (dotimes (i out-n)
+          (let ((o (the output-entry (svref outputs i))))
+            (when (output-entry-active-p o)
+              (let* ((per-out (aref ltexs i))
+                     (tex (if (/= per-out +hal-handle-null+) per-out fallback)))
+                (declare (type (unsigned-byte 64) per-out tex))
+                (when (/= tex +hal-handle-null+)
+                  (frame-buffer-emit-textured-quad sap off tex
+                    (float (output-entry-x o) 1f0) (float (output-entry-y o) 1f0)
+                    (float (output-entry-width o) 1f0) (float (output-entry-height o) 1f0))))))))
       (return-from emit-desktop-layout t))
     (%emit-backdrop engine sap off)
     (let ((ov-fn *overview-emit-fn*))
@@ -542,23 +695,30 @@ cleanly in true painter's order."
   (incf (engine-output-generation engine))
   (let ((outs (engine-outputs engine))
         (n (engine-output-count engine))
-        (found nil))
+        (found nil)
+        (found-idx -1))
     (dotimes (i n)
       (let ((o (the output-entry (svref outs i))))
         (when (and (output-entry-active-p o) (= (output-entry-id o) oid))
-          (setf found o)
+          (setf found o found-idx i)
           (return))))
     (unless found
       (dotimes (i n)
         (let ((o (the output-entry (svref outs i))))
           (unless (output-entry-active-p o)
-            (setf found o)
+            (setf found o found-idx i)
             (return))))
       (when (and (null found) (< n +max-managed-outputs+))
-        (setf found (the output-entry (svref outs n)))
+        (setf found (the output-entry (svref outs n))
+              found-idx n)
         (incf (engine-output-count engine))))
     (when found
-      (unless (output-entry-active-p found) (setf (output-entry-ext found) nil))
+      (unless (output-entry-active-p found)
+        (setf (output-entry-ext found) nil)
+        (when (>= found-idx 0)
+          (setf (aref (engine-output-backdrop-textures engine) found-idx) +hal-handle-null+
+                (aref (engine-output-lock-textures engine) found-idx) +hal-handle-null+
+                (aref (engine-output-overview-textures engine) found-idx) +hal-handle-null+)))
       (when (output-entry-active-p found)
         (translate-output-windows engine oid oid (- ox (output-entry-x found)) (- oy (output-entry-y found))))
       (setf (output-entry-id found) oid
@@ -566,26 +726,37 @@ cleanly in true painter's order."
             (output-entry-y found) oy
             (output-entry-width found) ow
             (output-entry-height found) oh
-            (output-entry-scale-fp found) (if (> scale-fp 0) scale-fp 65536)
+            (output-entry-scale-fp found) (if (> scale-fp 0) scale-fp +output-scale-fp-one+)
             (output-entry-active-p found) t))
     found))
 
 (defun %remove-output (engine oid)
   (incf (engine-output-generation engine))
-  (let ((old (engine-find-output engine oid)))
-    (when old
-      (setf (output-entry-active-p old) nil)
-      (let* ((fallback (or (engine-find-output engine (engine-output-id engine))
-                           (first (engine-list-outputs engine))))
-             (id (if fallback (output-entry-id fallback) +hal-handle-null+)))
-        (when (= (engine-output-id engine) oid)
-          (setf (engine-output-id engine) id)
-          (when fallback
-            (setf (engine-output-width engine) (output-entry-width fallback)
-                  (engine-output-height engine) (output-entry-height fallback))))
-        (when (= (engine-focused-output-id engine) oid) (setf (engine-focused-output-id engine) id))
-        (translate-output-windows engine oid id (- (if fallback (output-entry-x fallback) 0) (output-entry-x old))
-                                                (- (if fallback (output-entry-y fallback) 0) (output-entry-y old)))))))
+  (let ((old-idx (engine-output-index engine oid)))
+    (when old-idx
+      (let ((old (the output-entry (svref (engine-outputs engine) old-idx))))
+        (setf (output-entry-active-p old) nil
+              (aref (engine-output-backdrop-textures engine) old-idx) +hal-handle-null+
+              (aref (engine-output-lock-textures engine) old-idx) +hal-handle-null+
+              (aref (engine-output-overview-textures engine) old-idx) +hal-handle-null+)
+        (let* ((fallback (or (engine-find-output engine (engine-output-id engine))
+                             (first (engine-list-outputs engine))))
+               (id (if fallback (output-entry-id fallback) +hal-handle-null+))
+               (fb-idx (when fallback (engine-output-index engine id))))
+          (when (= (engine-output-id engine) oid)
+            (setf (engine-output-id engine) id
+                  (engine-backdrop-texture engine)
+                  (if fb-idx (aref (engine-output-backdrop-textures engine) fb-idx) +hal-handle-null+)
+                  (engine-lock-texture engine)
+                  (if fb-idx (aref (engine-output-lock-textures engine) fb-idx) +hal-handle-null+)
+                  (engine-overview-texture engine)
+                  (if fb-idx (aref (engine-output-overview-textures engine) fb-idx) +hal-handle-null+))
+            (when fallback
+              (setf (engine-output-width engine) (output-entry-width fallback)
+                    (engine-output-height engine) (output-entry-height fallback))))
+          (when (= (engine-focused-output-id engine) oid) (setf (engine-focused-output-id engine) id))
+          (translate-output-windows engine oid id (- (if fallback (output-entry-x fallback) 0) (output-entry-x old))
+                                                  (- (if fallback (output-entry-y fallback) 0) (output-entry-y old))))))))
 
 (defun destroy-tier1-engine (engine)
   (when (engine-arena engine)

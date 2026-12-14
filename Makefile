@@ -476,6 +476,32 @@ test-chroma-layer3: mock font gbc
 
 test-chroma: test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-audio test-chroma-studio test-chroma-exprs test-chroma-entities test-chroma-game test-chroma-semantic test-chroma-layer3
 
+PERF_TESTS := \
+	tests/test-perf-lifecycle.lisp \
+	tests/test-perf-ui-core.lisp \
+	tests/test-perf-editor.lisp \
+	tests/test-perf-shell-codecs.lisp \
+	tests/test-perf-compositor.lisp \
+	tests/test-perf-apps.lisp \
+	tests/test-perf-c-hal.lisp \
+	tests/test-perf-c-shims.lisp \
+	tests/test-perf-virtualize.lisp \
+	tests/test-perf-multimon-hidpi.lisp
+
+.PHONY: test-perf test-perf-multimon-hidpi
+test-perf-multimon-hidpi: mock wlroots font
+	$(TEST_SBCL) --load tests/test-perf-multimon-hidpi.lisp
+
+test-perf: mock wlroots font pty term
+	@set -e; for t in $(PERF_TESTS); do \
+		if [ -f "$$t" ]; then \
+			echo "=== Running $$t ==="; \
+			$(TEST_SBCL) --load "$$t" || exit 1; \
+		else \
+			echo "=== Skipping $$t (not present on this branch) ==="; \
+		fi; \
+	done
+
 test-all: test-wave-k1 test-wave-k2 test-wave-k3 test-wave-k4 test-wave-j1 test-wave-j2 test-wave-j3 test-wave-j4 test-gbc-studio test-chroma test-plugins test-wave-g1a test-wave-g1b test-wave-g2 test-wave-g3 test-wave-g4a test-wave-g4b test-fb-backend test-activities-rules test-desktop-tools test-activity-monitor test-hardware-rack test-image-studio test-screenshot-overlay test-calendar test-lispcalc test-file-browser-v2 test-wave-a-wm test-wave-b-apps test-extensible-bar test-wave-c1 test-wave-f1 test-wave-f2 test-nyxt-bridge test-displays test-multimon test-agentic test-switchyard-cli-stub test-workbench-core test-workbench test-ui-toolkit test-side2 test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-dogfood-a test-dogfood-b-protocols test-dogfood-b-desktop test-dogfood-c-qol test-dogfood-fixes
 
 run-nested: wlroots font pty
