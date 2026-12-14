@@ -1072,6 +1072,7 @@ Lines wrap at COLS; with COLS NIL the view scrolls sideways within HCOLS columns
     (nreverse result)))
 
 (defun %clamp-row-col (text start end lastp x-col insert-p)
+  (declare (ignore text))
   (min (+ start (max 0 x-col))
        (if (and lastp insert-p) end (max start (1- end)))))
 
