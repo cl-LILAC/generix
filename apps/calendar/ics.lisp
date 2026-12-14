@@ -163,11 +163,11 @@ When NIL, uses the :CALENDAR-DIRECTORY setting or ~/.local/share/generix/calenda
 
 (defun %parse-uint-slice (str start end)
   (when (and (<= 0 start) (<= end (length str)) (< start end))
-    (loop for i from start below end
-          for ch = (char str i)
-          for d = (digit-char-p ch)
+    (loop with acc = 0
+          for i from start below end
+          for d = (digit-char-p (char str i))
           unless d do (return-from %parse-uint-slice nil)
-          for acc = d then (+ (* acc 10) d)
+          do (setf acc (+ (* acc 10) d))
           finally (return acc))))
 
 (defun parse-ics-datetime (value &optional params)

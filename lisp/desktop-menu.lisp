@@ -440,6 +440,7 @@ Returns true when there was something to run."
                            (item :browser-desk "Browser Desk" :command "OPEN-NYXT-BRIDGE")
                            (item :display-arranger "Display Arranger"
                                  :command "OPEN-DISPLAY-ARRANGER")
+                           (item :lispcalc "LispCalc" :command "OPEN-LISPCALC")
                            (item :process-inspector "Process Inspector"
                                  :command "OPEN-PROCESS-INSPECTOR")
                            (item :settings "Settings Studio" :shortcut "Super+,"
