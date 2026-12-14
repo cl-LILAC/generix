@@ -140,8 +140,16 @@
 (defconstant +term-mode-bracket-paste+  8)
 
 (defvar *term-lib-loaded* nil)
+(defvar *font-draw-clipped-addr* nil
+  "Cached foreign address of generix_font_draw_clipped to avoid per-frame dlsym lookup.")
 (defvar *glish-executable-override* nil
   "When non-NIL, overrides automatic discovery of the glish binary.")
+
+(defun %font-draw-clipped-addr ()
+  (or *font-draw-clipped-addr*
+      (let ((addr (sb-sys:find-foreign-symbol-address "generix_font_draw_clipped")))
+        (when (and addr (not (zerop addr)))
+          (setf *font-draw-clipped-addr* addr)))))
 
 (defun %candidate-term-lib-paths (path)
   (let* ((asd-dir (ignore-errors (asdf:system-source-directory :generix)))
@@ -158,7 +166,8 @@
         (handler-case
             (progn
               (sb-alien:load-shared-object (namestring (truename found)) :dont-save t)
-              (setf *term-lib-loaded* t)
+              (setf *term-lib-loaded* t
+                    *font-draw-clipped-addr* nil)
               (return-from load-terminal-library t))
           (error () nil)))))
   nil)
@@ -416,13 +425,21 @@ Returns T when the terminal changed."
   "Extract UTF-8 text from cell range [R0,C0]..[R1,C1] inclusive."
   (let ((h (terminal-handle view)))
     (unless h (return-from terminal-extract-text ""))
-    (let* ((cap 65536)
-           (buf (make-array cap :element-type '(unsigned-byte 8))))
-      (sb-sys:with-pinned-objects (buf)
-        (let ((n (%term-extract-text h r0 c0 r1 c1 (sb-sys:vector-sap buf) cap)))
-          (if (plusp n)
-              (sb-ext:octets-to-string buf :external-format :utf-8 :end n)
-              ""))))))
+    (let* ((rows (%term-rows h))
+           (cols (%term-cols h)))
+      (unless (and (plusp rows) (plusp cols))
+        (return-from terminal-extract-text ""))
+      ;; Worst case: 4 UTF-8 bytes per cell + 1 newline per row + 4 bytes NUL/slack.
+      (let* ((lo (max 0 (min (1- rows) (min r0 r1))))
+             (hi (max 0 (min (1- rows) (max r0 r1))))
+             (nrows (1+ (- hi lo)))
+             (cap (max 64 (+ 4 (* nrows (+ 1 (* cols 4))))))
+             (buf (make-array cap :element-type '(unsigned-byte 8))))
+        (sb-sys:with-pinned-objects (buf)
+          (let ((n (%term-extract-text h r0 c0 r1 c1 (sb-sys:vector-sap buf) cap)))
+            (if (plusp n)
+                (sb-ext:octets-to-string buf :external-format :utf-8 :end n)
+                "")))))))
 
 (defun terminal-screen-text (view)
   "Return the full visible screen text as a UTF-8 string."
@@ -590,45 +607,53 @@ Returns T when the terminal changed."
          (w (ui-w view))
          (h (ui-h view))
          (handle (terminal-handle view))
-         (cfg (%term-paint-cfg view)))
-    (canvas-fill-rect canvas x y w h (theme-well-base theme))
-    (when (and handle cfg (> w 8) (> h 8))
-      (let* ((px (terminal-font-size view))
-             (f-reg (mono-font-handle px :bold-p nil))
-             (f-bld (or (mono-font-handle px :bold-p t) f-reg))
-             (draw-addr (sb-sys:find-foreign-symbol-address "generix_font_draw_clipped"))
-             (pal (if (%theme-light-p theme) *ansi-16-light* *ansi-16-dark*))
-             (focused (eq view (ui-focused-node root))))
-        (multiple-value-bind (cx0 cy0 cx1 cy1) (generix.canvas::%clip-bounds canvas)
-          (setf (sb-alien:slot cfg 'font) (if f-reg (sb-sys:sap-int f-reg) 0)
-                (sb-alien:slot cfg 'font-bold) (if f-bld (sb-sys:sap-int f-bld) 0)
-                (sb-alien:slot cfg 'draw-fn) (or draw-addr 0)
-                (sb-alien:slot cfg 'x) (+ x 4)
-                (sb-alien:slot cfg 'y) (+ y 4)
-                (sb-alien:slot cfg 'w) (max 0 (- w 8))
-                (sb-alien:slot cfg 'h) (max 0 (- h 8))
-                (sb-alien:slot cfg 'clip-x0) cx0
-                (sb-alien:slot cfg 'clip-y0) cy0
-                (sb-alien:slot cfg 'clip-x1) cx1
-                (sb-alien:slot cfg 'clip-y1) cy1
-                (sb-alien:slot cfg 'cell-w) (%term-cell-w view)
-                (sb-alien:slot cfg 'cell-h) (%term-cell-h view)
-                (sb-alien:slot cfg 'sel-active) (if (%term-sel-active view) 1 0)
-                (sb-alien:slot cfg 'sel-r0) (%term-sel-r0 view)
-                (sb-alien:slot cfg 'sel-c0) (%term-sel-c0 view)
-                (sb-alien:slot cfg 'sel-r1) (%term-sel-r1 view)
-                (sb-alien:slot cfg 'sel-c1) (%term-sel-c1 view)
-                (sb-alien:slot cfg 'flags) (if focused 1 0)
-                (sb-alien:slot cfg 'fg) (%rgba->rgb (theme-well-fg theme))
-                (sb-alien:slot cfg 'bg) (%rgba->rgb (theme-well-base theme))
-                (sb-alien:slot cfg 'cursor-bg) (%rgba->rgb (bevel-ramp-hi (theme-active-ramp theme)))
-                (sb-alien:slot cfg 'sel-bg) (%rgba->rgb (bevel-ramp-base (theme-active-ramp theme))))
-          (dotimes (i 16)
-            (setf (sb-alien:deref (sb-alien:slot cfg 'ansi) i) (aref pal i)))
-          (%term-paint handle (canvas-sap canvas) (canvas-width canvas) (canvas-height canvas) cfg))))
-    (unless handle
-      (canvas-draw-text canvas "Terminal library (build/libgenerix_term.so) not loaded."
-                        (+ x 10) (+ y 10) (theme-warn-fg theme) :font :mono))))
+         (cfg (%term-paint-cfg view))
+         (ground (theme-well-base theme)))
+    (cond
+      ((and handle cfg (> w 8) (> h 8))
+       ;; Paint only the 4px inset ring; %term-paint fills the interior.
+       (canvas-fill-rect canvas x y w 4 ground)
+       (canvas-fill-rect canvas x (- (+ y h) 4) w 4 ground)
+       (canvas-fill-rect canvas x (+ y 4) 4 (- h 8) ground)
+       (canvas-fill-rect canvas (- (+ x w) 4) (+ y 4) 4 (- h 8) ground)
+       (let* ((px (terminal-font-size view))
+              (f-reg (mono-font-handle px :bold-p nil))
+              (f-bld (or (mono-font-handle px :bold-p t) f-reg))
+              (draw-addr (%font-draw-clipped-addr))
+              (pal (if (%theme-light-p theme) *ansi-16-light* *ansi-16-dark*))
+              (focused (eq view (ui-focused-node root))))
+         (multiple-value-bind (cx0 cy0 cx1 cy1) (generix.canvas::%clip-bounds canvas)
+           (setf (sb-alien:slot cfg 'font) (if f-reg (sb-sys:sap-int f-reg) 0)
+                 (sb-alien:slot cfg 'font-bold) (if f-bld (sb-sys:sap-int f-bld) 0)
+                 (sb-alien:slot cfg 'draw-fn) (or draw-addr 0)
+                 (sb-alien:slot cfg 'x) (+ x 4)
+                 (sb-alien:slot cfg 'y) (+ y 4)
+                 (sb-alien:slot cfg 'w) (max 0 (- w 8))
+                 (sb-alien:slot cfg 'h) (max 0 (- h 8))
+                 (sb-alien:slot cfg 'clip-x0) cx0
+                 (sb-alien:slot cfg 'clip-y0) cy0
+                 (sb-alien:slot cfg 'clip-x1) cx1
+                 (sb-alien:slot cfg 'clip-y1) cy1
+                 (sb-alien:slot cfg 'cell-w) (%term-cell-w view)
+                 (sb-alien:slot cfg 'cell-h) (%term-cell-h view)
+                 (sb-alien:slot cfg 'sel-active) (if (%term-sel-active view) 1 0)
+                 (sb-alien:slot cfg 'sel-r0) (%term-sel-r0 view)
+                 (sb-alien:slot cfg 'sel-c0) (%term-sel-c0 view)
+                 (sb-alien:slot cfg 'sel-r1) (%term-sel-r1 view)
+                 (sb-alien:slot cfg 'sel-c1) (%term-sel-c1 view)
+                 (sb-alien:slot cfg 'flags) (if focused 1 0)
+                 (sb-alien:slot cfg 'fg) (%rgba->rgb (theme-well-fg theme))
+                 (sb-alien:slot cfg 'bg) (%rgba->rgb ground)
+                 (sb-alien:slot cfg 'cursor-bg) (%rgba->rgb (bevel-ramp-hi (theme-active-ramp theme)))
+                 (sb-alien:slot cfg 'sel-bg) (%rgba->rgb (bevel-ramp-base (theme-active-ramp theme))))
+           (dotimes (i 16)
+             (setf (sb-alien:deref (sb-alien:slot cfg 'ansi) i) (aref pal i)))
+           (%term-paint handle (canvas-sap canvas) (canvas-width canvas) (canvas-height canvas) cfg))))
+      (t
+       (canvas-fill-rect canvas x y w h ground)
+       (unless handle
+         (canvas-draw-text canvas "Terminal library (build/libgenerix_term.so) not loaded."
+                           (+ x 10) (+ y 10) (theme-warn-fg theme) :font :mono))))))
 
 (defun %point->cell (view x y)
   (let* ((cw (max 1 (%term-cell-w view)))

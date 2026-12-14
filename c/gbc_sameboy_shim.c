@@ -81,15 +81,21 @@ struct gx_gbc_instance {
     size_t cmd_capture_len;
 
     /* Lock-free SPSC 48 kHz stereo PCM audio ring buffer + optional PulseAudio/PipeWire sink */
-    int16_t     audio_ring[GX_GBC_AUDIO_RING_FRAMES * 2u];
-    atomic_uint audio_read_pos;
-    atomic_uint audio_write_pos;
-    atomic_int  audio_muted;
-    atomic_int  audio_running;
-    atomic_int  audio_stop_req;
-    pthread_t   audio_thread;
-    bool        audio_thread_spawned;
-    void       *pa_stream;
+    int16_t         audio_ring[GX_GBC_AUDIO_RING_FRAMES * 2u];
+    atomic_uint     audio_read_pos;
+    atomic_uint     audio_write_pos;
+    atomic_int      audio_muted;
+    atomic_int      audio_running;
+    atomic_int      audio_stop_req;
+    atomic_int      audio_clear_req;
+    atomic_int      audio_sleeping;
+    pthread_mutex_t audio_wake_mu;
+    pthread_cond_t  audio_wake_cv;
+    bool            audio_sync_init;
+    bool            audio_cond_monotonic;
+    pthread_t       audio_thread;
+    bool            audio_thread_spawned;
+    void           *pa_stream;
 
     /* Code/Data Logger (CDL) per-ROM-byte flags */
     uint8_t *cdl_flags;
@@ -243,6 +249,16 @@ static void gx_vblank_cb(GB_gameboy_t *gb, GB_vblank_type_t type)
     ctx->frame_count++;
 }
 
+static void gx_audio_wake(gx_gbc_t *ctx)
+{
+    if (!ctx || !ctx->audio_sync_init) {
+        return;
+    }
+    pthread_mutex_lock(&ctx->audio_wake_mu);
+    pthread_cond_signal(&ctx->audio_wake_cv);
+    pthread_mutex_unlock(&ctx->audio_wake_mu);
+}
+
 static void gx_sample_cb(GB_gameboy_t *gb, GB_sample_t *sample)
 {
     gx_gbc_t *ctx = (gx_gbc_t *)GB_get_user_data(gb);
@@ -252,8 +268,8 @@ static void gx_sample_cb(GB_gameboy_t *gb, GB_sample_t *sample)
     unsigned int w = atomic_load_explicit(&ctx->audio_write_pos, memory_order_relaxed);
     unsigned int r = atomic_load_explicit(&ctx->audio_read_pos, memory_order_acquire);
     if ((w - r) >= GX_GBC_AUDIO_RING_FRAMES) {
-        /* Drop oldest sample cleanly if consumer is not draining (e.g. headless mode) */
-        atomic_store_explicit(&ctx->audio_read_pos, r + 1u, memory_order_release);
+        /* Strict SPSC invariant: producer never mutates audio_read_pos; drop newest when full. */
+        return;
     }
     unsigned int slot = (w & GX_GBC_AUDIO_RING_MASK) * 2u;
     if (atomic_load_explicit(&ctx->audio_muted, memory_order_relaxed)) {
@@ -263,7 +279,10 @@ static void gx_sample_cb(GB_gameboy_t *gb, GB_sample_t *sample)
         ctx->audio_ring[slot]      = sample->left;
         ctx->audio_ring[slot + 1u] = sample->right;
     }
-    atomic_store_explicit(&ctx->audio_write_pos, w + 1u, memory_order_release);
+    atomic_store_explicit(&ctx->audio_write_pos, w + 1u, memory_order_seq_cst);
+    if (atomic_load_explicit(&ctx->audio_sleeping, memory_order_seq_cst)) {
+        gx_audio_wake(ctx);
+    }
 }
 
 static void gx_append_log(char *buf, size_t cap, size_t *len, const char *str)
@@ -646,6 +665,32 @@ gx_gbc_t *gx_gbc_create(int32_t model)
     atomic_init(&ctx->audio_muted, 0);
     atomic_init(&ctx->audio_running, 0);
     atomic_init(&ctx->audio_stop_req, 0);
+    atomic_init(&ctx->audio_clear_req, 0);
+    atomic_init(&ctx->audio_sleeping, 0);
+
+    if (pthread_mutex_init(&ctx->audio_wake_mu, NULL) != 0) {
+        GB_dealloc(ctx->gb);
+        free(ctx);
+        return NULL;
+    }
+    pthread_condattr_t cattr;
+    bool cattr_ok = (pthread_condattr_init(&cattr) == 0);
+    bool mono_ok = false;
+    if (cattr_ok) {
+        mono_ok = (pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC) == 0);
+    }
+    int cv_rc = pthread_cond_init(&ctx->audio_wake_cv, cattr_ok ? &cattr : NULL);
+    if (cattr_ok) {
+        pthread_condattr_destroy(&cattr);
+    }
+    if (cv_rc != 0) {
+        pthread_mutex_destroy(&ctx->audio_wake_mu);
+        GB_dealloc(ctx->gb);
+        free(ctx);
+        return NULL;
+    }
+    ctx->audio_cond_monotonic = mono_ok;
+    ctx->audio_sync_init = true;
 
     ctx->next_bp_id = 1;
     ctx->next_wp_id = 1;
@@ -659,6 +704,11 @@ void gx_gbc_destroy(gx_gbc_t *ctx)
         return;
     }
     gx_gbc_audio_stop(ctx);
+    if (ctx->audio_sync_init) {
+        pthread_cond_destroy(&ctx->audio_wake_cv);
+        pthread_mutex_destroy(&ctx->audio_wake_mu);
+        ctx->audio_sync_init = false;
+    }
     gx_cdl_free(ctx);
     if (ctx->gb) {
         GB_dealloc(ctx->gb);
@@ -1760,8 +1810,8 @@ uint32_t gx_gbc_audio_available_frames(gx_gbc_t *ctx)
     if (!ctx) {
         return 0u;
     }
-    unsigned int w = atomic_load_explicit(&ctx->audio_write_pos, memory_order_acquire);
-    unsigned int r = atomic_load_explicit(&ctx->audio_read_pos, memory_order_relaxed);
+    unsigned int w = atomic_load_explicit(&ctx->audio_write_pos, memory_order_seq_cst);
+    unsigned int r = atomic_load_explicit(&ctx->audio_read_pos, memory_order_acquire);
     unsigned int avail = w - r;
     return avail > GX_GBC_AUDIO_RING_FRAMES ? GX_GBC_AUDIO_RING_FRAMES : avail;
 }
@@ -1793,6 +1843,11 @@ void gx_gbc_clear_audio(gx_gbc_t *ctx)
     if (!ctx) {
         return;
     }
+    if (ctx->audio_thread_spawned) {
+        atomic_store_explicit(&ctx->audio_clear_req, 1, memory_order_release);
+        gx_audio_wake(ctx);
+        return;
+    }
     unsigned int w = atomic_load_explicit(&ctx->audio_write_pos, memory_order_acquire);
     atomic_store_explicit(&ctx->audio_read_pos, w, memory_order_release);
 }
@@ -1801,12 +1856,30 @@ static void *gx_audio_thread_main(void *arg)
 {
     gx_gbc_t *ctx = (gx_gbc_t *)arg;
     int16_t chunk[256u * 2u];
-    struct timespec idle_ts = { 0, 2000000L }; /* 2 ms */
+    clockid_t clk = ctx->audio_cond_monotonic ? CLOCK_MONOTONIC : CLOCK_REALTIME;
 
     while (!atomic_load_explicit(&ctx->audio_stop_req, memory_order_acquire)) {
+        if (atomic_exchange_explicit(&ctx->audio_clear_req, 0, memory_order_acquire)) {
+            unsigned int w = atomic_load_explicit(&ctx->audio_write_pos, memory_order_acquire);
+            atomic_store_explicit(&ctx->audio_read_pos, w, memory_order_release);
+        }
         uint32_t avail = gx_gbc_audio_available_frames(ctx);
         if (avail == 0u) {
-            nanosleep(&idle_ts, NULL);
+            pthread_mutex_lock(&ctx->audio_wake_mu);
+            atomic_store_explicit(&ctx->audio_sleeping, 1, memory_order_seq_cst);
+            while (!atomic_load_explicit(&ctx->audio_stop_req, memory_order_acquire) &&
+                   !atomic_load_explicit(&ctx->audio_clear_req, memory_order_acquire) &&
+                   gx_gbc_audio_available_frames(ctx) == 0u) {
+                struct timespec ts;
+                if (clock_gettime(clk, &ts) == 0) {
+                    ts.tv_sec += 1;
+                    pthread_cond_timedwait(&ctx->audio_wake_cv, &ctx->audio_wake_mu, &ts);
+                } else {
+                    pthread_cond_wait(&ctx->audio_wake_cv, &ctx->audio_wake_mu);
+                }
+            }
+            atomic_store_explicit(&ctx->audio_sleeping, 0, memory_order_relaxed);
+            pthread_mutex_unlock(&ctx->audio_wake_mu);
             continue;
         }
         /* Keep playback latency tight: if ring exceeds ~100 ms, trim excess */
@@ -1822,6 +1895,7 @@ static void *gx_audio_thread_main(void *arg)
             }
         }
     }
+    atomic_store_explicit(&ctx->audio_sleeping, 0, memory_order_relaxed);
     atomic_store_explicit(&ctx->audio_running, 0, memory_order_release);
     return NULL;
 }
@@ -1857,6 +1931,8 @@ int32_t gx_gbc_audio_start(gx_gbc_t *ctx)
     }
     gx_gbc_clear_audio(ctx);
     ctx->pa_stream = stream;
+    atomic_store_explicit(&ctx->audio_clear_req, 0, memory_order_release);
+    atomic_store_explicit(&ctx->audio_sleeping, 0, memory_order_release);
     atomic_store_explicit(&ctx->audio_stop_req, 0, memory_order_release);
     atomic_store_explicit(&ctx->audio_running, 1, memory_order_release);
     if (pthread_create(&ctx->audio_thread, NULL, gx_audio_thread_main, ctx) != 0) {
@@ -1875,7 +1951,14 @@ void gx_gbc_audio_stop(gx_gbc_t *ctx)
         return;
     }
     if (ctx->audio_thread_spawned) {
-        atomic_store_explicit(&ctx->audio_stop_req, 1, memory_order_release);
+        if (ctx->audio_sync_init) {
+            pthread_mutex_lock(&ctx->audio_wake_mu);
+            atomic_store_explicit(&ctx->audio_stop_req, 1, memory_order_release);
+            pthread_cond_signal(&ctx->audio_wake_cv);
+            pthread_mutex_unlock(&ctx->audio_wake_mu);
+        } else {
+            atomic_store_explicit(&ctx->audio_stop_req, 1, memory_order_release);
+        }
         pthread_join(ctx->audio_thread, NULL);
         ctx->audio_thread_spawned = false;
     }

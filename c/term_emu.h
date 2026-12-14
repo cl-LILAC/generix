@@ -44,6 +44,12 @@ enum {
     GX_TERM_MODE_MOUSE_SGR      = 1u << 5
 };
 
+/* Paint cfg->flags bits (additive; bit 0 = focused) */
+enum {
+    GX_TERM_PAINT_FOCUSED     = 1u << 0,
+    GX_TERM_PAINT_INCREMENTAL = 1u << 1
+};
+
 gx_term_t *generix_term_create(int cols, int rows);
 void generix_term_destroy(gx_term_t *t);
 
@@ -106,6 +112,10 @@ int generix_term_extract_text(const gx_term_t *t, int r0, int c0, int r1, int c1
 /* Paint visible terminal grid into premultiplied BGRA8888 canvas. */
 void generix_term_paint(gx_term_t *t, uint8_t *bgra, int canvas_w, int canvas_h,
                         const gx_term_paint_cfg_t *cfg);
+
+/* Dirty-row inspection (additive) */
+int generix_term_dirty_row_count(const gx_term_t *t);
+int generix_term_row_dirty(const gx_term_t *t, int row);
 
 #ifdef __cplusplus
 }
