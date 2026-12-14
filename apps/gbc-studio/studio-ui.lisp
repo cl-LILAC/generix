@@ -3111,6 +3111,8 @@ already-selected ROM row, or clicking any directory), loads or enters it."
   (setf *gbc-studios* (delete app *gbc-studios*))
   (when (eq *active-gbc-studio* app)
     (setf *active-gbc-studio* (first *gbc-studios*)))
+  (when (and (studio-rewind-buffer app) (fboundp 'gbc-rewind-clear))
+    (ignore-errors (funcall 'gbc-rewind-clear (studio-rewind-buffer app))))
   (let ((m (studio-machine app)))
     (when m
       (ignore-errors (gbc-save-battery m))
