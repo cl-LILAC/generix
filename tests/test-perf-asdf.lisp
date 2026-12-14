@@ -289,7 +289,7 @@
                          (and (consp act)
                               (typep (car act) 'asdf:compile-op)
                               (typep (cdr act) 'asdf:cl-source-file)))
-                       (asdf:plan-actions plan))))
+                       (asdf/plan:plan-actions plan))))
       (check (format nil "asdf:make-plan compile-op succeeds for ~A (pending file compiles: ~D)"
                      sys-name file-compiles)
         (and (typep plan 'asdf:sequential-plan)
