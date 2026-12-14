@@ -285,7 +285,7 @@
                          (when (plusp i) (write-char #\Newline out))
                          (format out "(list ~D)" i)))))
          (view (make-instance 'ed:ui-editor-view :buffer buf :read-only-p t)))
-    (setf (ui-w view) 480 (ui-h view) 208)
+    (ui-layout view 0 0 480 208)
     (let ((moved (ui-handle-scroll view 0 0 1)))
       (check "ui-editor-view ui-handle-scroll scrolls down without arity error"
         (and moved (= (ed:buffer-scroll-line buf) 3))))
