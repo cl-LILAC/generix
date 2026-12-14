@@ -27,8 +27,8 @@
   active-index  ; integer 0..n-1
   next-seq      ; monotonically increasing tab number
   tab-strip     ; ui-hstack
-  deck          ; deck
-  zoom-btn      ; help-button showing "13px"
+  deck          ; ui-deck
+  zoom-btn      ; ui-button showing "13px"
   info-label)   ; ui-label showing pid/cwd/grid
 
 (defvar *terminal-hosts* (make-hash-table :test #'eq :weakness :key)
@@ -141,14 +141,12 @@
       (let ((buttons
               (loop for tab in tabs for idx from 0
                     collect (let ((i idx) (this-tab tab))
-                              (make-instance 'state-button
+                              (make-instance 'ui-button
                                 :id (list :term-tab (term-host-kind host) (term-tab-id this-tab))
                                 :label (%tab-display-title this-tab)
                                 :hint "Switch to this shell tab"
-                                :active (lambda () (= i (term-host-active-index host)))
-                                :action (lambda (node)
-                                          (declare (ignore node))
-                                          (select-terminal-tab host i)))))))
+                                :active-fn (lambda () (= i (term-host-active-index host)))
+                                :on-click (lambda () (select-terminal-tab host i)))))))
         (ui-rebuild-children
          strip
          (append buttons
@@ -310,8 +308,8 @@
 
 (defun build-terminal-body (app kind)
   (let* ((strip (make-instance 'ui-hstack :padding 2 :gap 4))
-         (deck (make-instance 'deck :weight 1))
-         (info (make-instance 'ui-label :text ""))
+         (deck (make-instance 'ui-deck :weight 1))
+         (info (make-instance 'ui-label :text "" :font :mono-small :color-role :muted))
          (host (or (%get-term-host app kind)
                    (%set-term-host app kind
                                    (make-term-host :app app :kind kind :active-index 0 :next-seq 0)))))
@@ -320,7 +318,7 @@
           (term-host-info-label host) info)
     (%rebuild-term-strip host)
     (make-instance 'ui-vstack :padding 0 :gap 2 :weight 1
-                   :children (list strip deck info))))
+                   :children (list strip deck (ui-status-bar info)))))
 
 (defun build-terminal-header (app kind)
   (let* ((host (or (%get-term-host app kind)
@@ -330,11 +328,11 @@
          (add-hint (if (eq kind :lisp-shell)
                        "Open a new glish Lisp Shell tab"
                        "Open a new system shell terminal tab"))
-         (zbtn (make-instance 'help-button
+         (zbtn (make-instance 'ui-button
                  :id (list :term-zoom-reset kind)
                  :label "13px"
                  :hint "Ctrl+0 · reset terminal font size"
-                 :action (lambda (n) (declare (ignore n)) (zoom-active-terminal-tab host :reset)))))
+                 :on-click (lambda () (zoom-active-terminal-tab host :reset)))))
     (setf (term-host-zoom-btn host) zbtn)
     (make-instance 'ui-hstack :padding 0 :gap 4 :children
       (list (button add-lbl (lambda () (add-terminal-tab host))

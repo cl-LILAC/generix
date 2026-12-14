@@ -335,7 +335,7 @@ for client-side matching (or NIL when blank)."
              (setf (ui-rows (logs-state-table state))
                    (mapcar #'%log-row-cells (reverse trimmed))))
            (when (logs-state-status-badge state)
-             (setf (badge-ink (logs-state-status-badge state)) #x52D17AFF
+             (setf (ui-badge-color-role (logs-state-status-badge state)) :ok
                    (ui-label-text (logs-state-status-badge state))
                    (format nil "lilac-logd · ~D shown~@[ / ~D total~]"
                            (length trimmed) (logs-state-total-entries state))))
@@ -352,7 +352,7 @@ for client-side matching (or NIL when blank)."
          (setf (logs-state-connected-p state) nil
                (logs-state-error-message state) msg)
          (when (logs-state-status-badge state)
-           (setf (badge-ink (logs-state-status-badge state)) #xF5B942FF
+           (setf (ui-badge-color-role (logs-state-status-badge state)) :warn
                  (ui-label-text (logs-state-status-badge state))
                  (format nil "Offline · ~A" (effective-logd-socket-path))))
          (when (logs-state-detail-label state)
@@ -463,35 +463,35 @@ for client-side matching (or NIL when blank)."
 
 (defun build-logs-header (app)
   (let* ((state (%ensure-logs-state app))
-         (badge (make-instance 'toolbar-badge :id :logs-status :text "lilac-logd" :min-w 180)))
+         (badge (make-instance 'ui-badge :id :logs-status :text "lilac-logd" :min-w 180 :font :ui)))
     (setf (logs-state-status-badge state) badge)
     (make-instance 'ui-hstack :padding 0 :gap 4 :children
       (list (button "REFRESH" (lambda () (enqueue-logs-refresh app :kind :full))
                     :id :logs-refresh :primary t :hint "Query lilac-logd with current filters")
-            (make-instance 'state-button :id :logs-tail :label "LIVE TAIL"
+            (make-instance 'ui-button :id :logs-tail :label "LIVE TAIL"
                            :hint "Poll lilac-logd incrementally (:after-seq) every second"
-                           :active (lambda () (logs-state-live-tail-p state))
-                           :action (lambda (n) (declare (ignore n)) (toggle-logs-live-tail app)))
+                           :active-fn (lambda () (logs-state-live-tail-p state))
+                           :on-click (lambda () (toggle-logs-live-tail app)))
             (button "CLEAR FILTERS" (lambda () (clear-logs-filters app))
                     :id :logs-clear-filters :hint "Reset source, level, subsystem, and text filters")
             badge))))
 
 (defun build-logs-body (app)
   (let* ((state (%ensure-logs-state app))
-         (src-btn (make-instance 'help-button :id :logs-source :label "Source: All"
+         (src-btn (make-instance 'ui-button :id :logs-source :label "Source: All"
                                  :hint "Cycle log source (:cl-init, :kernel, :app, :service-event, ...)"
-                                 :action (lambda (n) (declare (ignore n)) (cycle-logs-source app))))
-         (lvl-btn (make-instance 'help-button :id :logs-level :label "Level: All"
+                                 :on-click (lambda () (cycle-logs-source app))))
+         (lvl-btn (make-instance 'ui-button :id :logs-level :label "Level: All"
                                  :hint "Cycle minimum severity (:debug, :info, :warn, :error)"
-                                 :action (lambda (n) (declare (ignore n)) (cycle-logs-level app))))
+                                 :on-click (lambda () (cycle-logs-level app))))
          (sub-in  (make-instance 'logs-filter-input :id :logs-subsystem :app app :value "" :min-w 100))
          (q-in    (make-instance 'logs-filter-input :id :logs-contains :app app :value "" :weight 1))
-         (table   (make-instance 'viewport-table :id :logs-table
+         (table   (make-instance 'ui-table :id :logs-table :fit-viewport-p t :min-w 240
                                  :headers '("# / Time" "Level" "Origin" "Message")
                                  :action (lambda (n)
                                            (let ((rec (ui-value n)))
                                              (when rec (inspect-value app rec))))))
-         (detail  (make-instance 'ui-label :id :logs-detail
+         (detail  (make-instance 'ui-label :id :logs-detail :font :mono-small :color-role :muted
                                  :text (format nil "Socket: ~A" (effective-logd-socket-path)))))
     (setf (logs-state-source-btn state) src-btn
           (logs-state-level-btn state) lvl-btn
@@ -506,7 +506,7 @@ for client-side matching (or NIL when blank)."
                    (button "APPLY" (lambda () (enqueue-logs-refresh app :kind :full))
                            :id :logs-apply :hint "Apply subsystem and search filters"))
             (scroller table)
-            detail))))
+            (ui-status-bar detail)))))
 
 (defun enter-logs-mode (app)
   (let ((state (%get-logs-state app)))

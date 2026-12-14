@@ -64,42 +64,61 @@
 
 ;;; Notes sidebar, Pinned rail dock, Quick-Jump, Session persistence & Editor<->glish hooks.
 (defgeneric notes-sidebar-open-p (app)
+  (:documentation "Return true when APP's Notes page-list sidebar is open.")
   (:method ((app t)) t))
 (defgeneric (setf notes-sidebar-open-p) (open app)
+  (:documentation "Show or hide APP's Notes page-list sidebar.")
   (:method (open (app t)) open))
 (defgeneric toggle-notes-sidebar (app)
+  (:documentation "Toggle visibility of APP's Notes page-list sidebar.")
   (:method ((app t)) nil))
 (defgeneric refresh-notes-footer (app)
+  (:documentation "Refresh APP's Notes footer word/line summary when buffer revision changes.")
   (:method ((app t)) nil))
 (defgeneric rail-pin-nodes (app)
+  (:documentation "Return the retained rail nodes for persisted Workbench pins.")
   (:method ((app t)) nil))
 (defgeneric pin-current-context (app)
+  (:documentation "Pin or unpin APP's currently active file, note, or inspected object.")
   (:method ((app t)) nil))
 (defgeneric refresh-pin-buttons (app)
+  (:documentation "Update PIN/UNPIN button labels in APP to match current pin state.")
   (:method ((app t)) nil))
 (defgeneric build-quick-jump-bar (app)
+  (:documentation "Build the retained inline Quick-Jump / Command Palette bar for APP.")
   (:method ((app t)) nil))
 (defgeneric quick-jump-open-p (app)
+  (:documentation "Return true while APP's inline Quick-Jump / Command Palette bar is visible.")
   (:method ((app t)) nil))
 (defgeneric toggle-quick-jump (app)
+  (:documentation "Toggle APP's inline Quick-Jump bar.")
   (:method ((app t)) nil))
 (defgeneric open-quick-jump (app &optional initial-query)
+  (:documentation "Open APP's inline Quick-Jump bar pre-populated with INITIAL-QUERY.")
   (:method ((app t) &optional initial-query) (declare (ignore initial-query)) nil))
 (defgeneric open-command-palette (app)
+  (:documentation "Open APP's inline Quick-Jump bar in command palette ('> ') mode.")
   (:method ((app t)) nil))
 (defgeneric record-recent-file (app path)
+  (:documentation "Record PATH as a recently opened document for Quick-Jump ranking.")
   (:method ((app t) path) (declare (ignore path)) nil))
 (defgeneric build-attention-strip (app)
+  (:documentation "Build the retained inline waiting-agent Attention Strip for APP.")
   (:method ((app t)) nil))
 (defgeneric refresh-attention-strip (app)
+  (:documentation "Poll waiting Side2 prompts and update APP's Attention Strip (0 B when idle).")
   (:method ((app t)) nil))
 (defgeneric attention-strip-visible-p (app)
+  (:documentation "Return true while APP's waiting-agent Attention Strip is visible.")
   (:method ((app t)) nil))
 (defgeneric save-workbench-state (app)
+  (:documentation "Persist APP's layout, zoom, workspace root, and recent files to disk.")
   (:method ((app t)) nil))
 (defgeneric restore-workbench-state (app)
+  (:documentation "Restore APP's persisted layout, zoom, workspace root, and recent files.")
   (:method ((app t)) nil))
 (defgeneric send-to-lisp-shell (app &optional text)
+  (:documentation "Send TEXT (or the active Editor selection/form/line) to APP's glish shell.")
   (:method ((app t) &optional text) (declare (ignore text)) nil))
 
 (defclass workbench-app (ui-window-app)
@@ -150,109 +169,30 @@
   (:documentation "Retained desktop studio hosting editing, evaluation, notebook and documentation workspaces.")
   (:default-initargs :title "Generix Super-Workbench"))
 
+(dolist (pair '((workbench-split-mode      . "Return the mode keyword mounted in APP's secondary workspace split, or NIL.")
+                (workbench-split-direction . "Return APP's secondary split direction (:RIGHT or :BELOW).")
+                (workbench-focused-split   . "Return which workspace split pane currently holds focus (:PRIMARY or :SECONDARY).")))
+  (setf (documentation (car pair) 'function) (cdr pair)))
+
 (defun widget (app id) (gethash id (widgets app)))
 (defun control (app type id &rest args)
   (setf (gethash id (widgets app)) (apply #'make-instance type :id id args)))
 (defun button (text action &rest args)
-  (apply #'make-instance (if (getf args :hint) 'help-button 'ui-button)
-         :label text :action (lambda (node) (declare (ignore node)) (funcall action)) args))
+  (apply #'make-instance 'ui-button :label text :on-click action args))
 (defun column (&rest children) (make-instance 'ui-vstack :children children))
 (defun strip (&rest children) (make-instance 'ui-hstack :children children))
 (defun scroller (content) (make-instance 'ui-scroll-view :children (list content) :weight 1))
 (defun label (text) (make-instance 'ui-label :text text))
 (defun status (app text) (setf (ui-label-text (widget app :status)) text))
 
-(defclass toolbar-badge (ui-label)
-  ((face :initform nil :accessor badge-face)
-   (ink :initform nil :accessor badge-ink)))
-(defun badge-caption (badge) (or (badge-face badge) (ui-label-text badge)))
-(defmethod ui-mouse-doc ((node toolbar-badge))
-  (values (badge-caption node) (ui-label-text node) nil nil))
-(defmethod ui-measure ((node toolbar-badge) w h)
-  (declare (ignore w h))
-  ;; Weighted status badges flex to fill spare header space instead of pushing
-  ;; neighboring action buttons off-screen when displaying long messages.
-  (values (max (ui-min-w node)
-               (if (plusp (ui-weight node))
-                   80
-                   (+ 12 (measure-text (badge-caption node) :font :ui))))
-          (generix.ui::ui-control-height)))
-(defmethod ui-render ((node toolbar-badge) canvas theme root)
-  (let ((ramp (theme-chrome-ramp theme))
-        (x (ui-draw-x node root)) (y (ui-draw-y node root))
-        (w (ui-w node)) (h (ui-h node)))
-    (canvas-fill-bevel-rect canvas x y w h (bevel-ramp-base ramp)
-                            (bevel-ramp-hi ramp) (bevel-ramp-lo ramp) :sunken-p t)
-    (generix.ui::with-widget-clip (canvas (+ x 2) (+ y 2) (max 0 (- w 4)) (max 0 (- h 4)))
-      (canvas-draw-text canvas (badge-caption node) (+ x 5) (+ y 4)
-                        (or (badge-ink node) (bevel-ramp-fg ramp)) :font :ui))))
-
-;;; A paragraph wraps against its assigned viewport rather than setting the
-;;; minimum width of the navigation pane to the length of a lesson prompt.
-(defclass paragraph (ui-label)
-  ((width :initform nil :accessor paragraph-width)
-   (text :initform nil :accessor paragraph-text)
-   (theme :initform nil :accessor paragraph-theme)
-   (lines :initform nil :accessor paragraph-lines)))
-(defun wrapped-lines (text width)
-  (loop with start = 0 while (< start (length text))
-        for end = (or (position #\Newline text :start start) (length text))
-        for cut = (loop with last = start
-                        for space = (position #\Space text :start start :end end)
-                        then (position #\Space text :start (1+ space) :end end)
-                        when (> (measure-text (subseq text start (or space end)) :font :ui)
-                                (max 1 (- width 12)))
-                          return (if (= start last) (or space end) last)
-                        unless space return end
-                        do (setf last space))
-        collect (subseq text start cut)
-        do (setf start (1+ cut))))
-(defun paragraph-layout (node width)
-  (unless (and (eql width (paragraph-width node)) (eq (ui-label-text node) (paragraph-text node))
-               (eql (theme-generation) (paragraph-theme node)))
-    (setf (paragraph-width node) width (paragraph-text node) (ui-label-text node)
-          (paragraph-theme node) (theme-generation)
-          (paragraph-lines node) (wrapped-lines (ui-label-text node) width)))
-  (paragraph-lines node))
-(defmethod ui-measure ((node paragraph) w h)
-  (values 56 (+ 6 (* 18 (length (paragraph-layout node w))))))
-(defmethod ui-render ((node paragraph) canvas theme root)
-  (loop for line in (paragraph-layout node (ui-w node))
-        for y from (+ (ui-draw-y node root) 3) by 18
-        do (canvas-draw-text canvas line (+ (ui-draw-x node root) 5) y
-                             (bevel-ramp-fg (theme-chrome-ramp theme)) :font :ui)))
-
-(defclass proportional-split (ui-split-pane)
-  ((fraction :initarg :fraction :reader split-fraction)))
-(defmethod ui-layout :before ((node proportional-split) x y w h)
-  (when (and (null (ui-sash-position node)) (plusp w))
-    (setf (ui-sash-position node) (floor (* (split-fraction node) (max 0 (- w 8)))))))
-
-(defclass help-button (ui-button)
-  ((hint :initarg :hint :reader button-hint)))
-(defmethod ui-mouse-doc ((node help-button))
-  (values (ui-label-text node) (button-hint node) nil nil))
-
-;;; A button that stays pressed and highlighted while its predicate holds:
-;;; the rail's current mode, the open drawer, the selected Docs section.
-(defclass state-button (help-button)
-  ((active :initarg :active :reader button-active-test)))
-(defmethod generix.ui::latched-p ((node state-button)) (funcall (button-active-test node)))
-(defmethod generix.ui::primary-p ((node state-button)) (funcall (button-active-test node)))
-
 ;;; A deck shows one child at a time and draws no tab strip. The rail selects
 ;;; the workspace page; the header shows the action page of the same mode.
-(defclass deck (ui-tab-view) () (:default-initargs :focusable-p nil))
-(defmethod ui-measure ((node deck) w h)
-  (let ((child (first (ui-active-children node))))
-    (if child (ui-measure child w h) (values 0 0))))
-(defmethod ui-layout ((node deck) x y w h)
-  (dolist (child (ui-active-children node)) (ui-layout child x y w h)))
-(defmethod ui-render ((node deck) canvas theme root)
-  (dolist (child (ui-active-children node)) (ui-render child canvas theme root)))
-(defmethod ui-handle-pointer ((node deck) phase x y button mods) nil)
-(defmethod ui-handle-key ((node deck) kc ks mods state) nil)
-(defmethod ui-pointer-action ((node deck) (button (eql 272))) (values :focus "Focus"))
+(defclass deck (ui-deck)
+  ()
+  (:documentation "Headerless multi-page container (Workbench alias for UI-DECK)."))
+
+(defvar *suppress-deck-hooks* nil
+  "When true, programmatic index restoration skips extension on-leave/on-enter hooks.")
 
 ;;; Extensions are installed on the UI thread. Builders receive the Workbench
 ;;; and return a fresh, unattached retained node. Other callbacks take the app.
@@ -488,7 +428,7 @@ primary and secondary so MODE becomes primary while keeping the split open."
     mode))
 
 ;;; One mode of the rail: its icon, label, and optional hardware activity LED.
-(defclass rail-button (state-button)
+(defclass rail-button (ui-button)
   ((app :initarg :app :initform nil :reader rail-button-app)
    (mode-id :initarg :mode-id :initform nil :reader rail-button-mode-id)))
 (defconstant +rail-icon-size+ 16)
@@ -508,14 +448,15 @@ primary and secondary so MODE becomes primary while keeping the split open."
   (let* ((x (ui-draw-x node root)) (y (ui-draw-y node root)) (w (ui-w node)) (h (ui-h node))
          (app (rail-button-app node))
          (slim (and app (rail-slim-p app)))
-         (current (funcall (button-active-test node)))
-         (pressed (generix.ui::pressed-p node))
+         (afn (ui-button-active-fn node))
+         (current (and afn (funcall afn)))
+         (pressed (ui-pressed-p node))
          (ramp (if (or current (eq node (ui-hovered-node root)))
                    (theme-active-ramp theme)
                    (theme-chrome-ramp theme)))
          (accent (if (and current (rail-button-mode-id node))
                      (mode-accent-rgba (rail-button-mode-id node) theme)
-                     (theme-warn-fg theme))))
+                     (theme-chrome-warn-fg theme))))
     (if current
         (generix.jewel:jewel-bevel canvas x y w h (bevel-ramp-base ramp) (bevel-ramp-hi ramp)
                                    (bevel-ramp-lo ramp) :bevel 2 :sunken-p pressed
@@ -544,7 +485,7 @@ primary and secondary so MODE becomes primary while keeping the split open."
     (let ((led (and app (rail-button-mode-id node) (mode-led-rgba app (rail-button-mode-id node)))))
       (when (and led (> w 14) (> h 10))
         (let ((lx (+ x w -8)) (ly (+ y 4)))
-          (canvas-fill-rect canvas (1- lx) (1- ly) 7 7 #x181C24FF)
+          (canvas-fill-rect canvas (1- lx) (1- ly) 7 7 (theme-hairline theme))
           (canvas-fill-rect canvas lx ly 5 5 led))))))
 
 ;;; The header across the top of the studio: one machined bar that holds the
@@ -572,7 +513,7 @@ primary and secondary so MODE becomes primary while keeping the split open."
   (call-next-method))
 
 ;;; Rail toggle button: left-click toggles Hide/Show; right-click cycles Full -> Slim -> Hidden.
-(defclass rail-toggle-button (state-button)
+(defclass rail-toggle-button (ui-button)
   ((app :initarg :app :reader rail-toggle-app)))
 (defmethod ui-pointer-action ((node rail-toggle-button) (button (eql 273)))
   (values :cycle "Cycle Full / Slim (icons) / Hidden rail"))
@@ -647,56 +588,15 @@ primary and secondary so MODE becomes primary while keeping the split open."
         (%set-focused-split app slot)))))
 
 (defclass workspace-split (ui-split-pane)
-  ((app :initarg :app :reader split-app)
-   (ratio :initarg :ratio :initform 0.5 :accessor split-ratio)
-   (laid-extent :initform 0 :accessor split-laid-extent)
-   (laid-orientation :initform :horizontal :accessor split-laid-orientation))
-  (:default-initargs :orientation :horizontal :collapsed-p t :weight 1 :focusable-p nil))
+  ((app :initarg :app :reader split-app))
+  (:default-initargs :orientation :horizontal :collapsed-p t :hide-sash-when-collapsed-p t
+                     :ratio 0.5f0 :preserve-ratio-p t :weight 1 :focusable-p nil)
+  (:documentation "Zero-clutter workspace split pane hiding its sash when collapsed and preserving ratio across resizes."))
 
 (defmethod ui-measure ((node workspace-split) w h)
-  (if (generix.ui::split-collapsed-p node)
+  (if (split-collapsed-p node)
       (let ((child (first (ui-active-children node))))
         (if child (ui-measure child w h) (values 0 0)))
-      (call-next-method)))
-
-(defmethod ui-layout :before ((node workspace-split) x y w h)
-  (declare (ignore x y))
-  (unless (generix.ui::split-collapsed-p node)
-    (let* ((orient (generix.ui::split-orientation node))
-           (horiz (eq orient :horizontal))
-           (extent (if horiz w h)))
-      (when (and (plusp extent)
-                 (or (null (ui-sash-position node))
-                     (/= extent (split-laid-extent node))
-                     (not (eq orient (split-laid-orientation node)))))
-        (let ((space (max 0 (- extent (min 8 extent)))))
-          (setf (slot-value node 'position) (round (* (split-ratio node) space))
-                (split-laid-extent node) extent
-                (split-laid-orientation node) orient))))))
-
-(defmethod (setf ui-sash-position) :after (value (node workspace-split))
-  (unless (generix.ui::split-collapsed-p node)
-    (let* ((horiz (eq (generix.ui::split-orientation node) :horizontal))
-           (extent (if horiz (ui-w node) (ui-h node)))
-           (space (max 1 (- extent (min 8 extent)))))
-      (when (plusp extent)
-        (setf (split-ratio node) (max 0.15 (min 0.85 (/ (float value 1.0f0) space))))))))
-
-(defmethod ui-layout ((node workspace-split) x y w h)
-  (if (generix.ui::split-collapsed-p node)
-      (let ((child (first (ui-active-children node))))
-        (when child (ui-layout child x y w h)))
-      (call-next-method)))
-
-(defmethod ui-render ((node workspace-split) canvas theme root)
-  (if (generix.ui::split-collapsed-p node)
-      (dolist (child (ui-active-children node))
-        (ui-render child canvas theme root))
-      (call-next-method)))
-
-(defmethod ui-handle-pointer ((node workspace-split) phase x y button mods)
-  (if (generix.ui::split-collapsed-p node)
-      nil
       (call-next-method)))
 
 (defmethod ui-handle-key ((node workspace-split) kc ks mods state)
@@ -708,8 +608,9 @@ primary and secondary so MODE becomes primary while keeping the split open."
 (defclass drawer-split (ui-split-pane)
   ((app :initarg :app :reader split-app)
    (share :initform nil :accessor drawer-share)
-   (laid-w :initform 0 :accessor split-laid-w)))
-(defun window-width (node) (let ((root (generix.ui::ui-root-of node))) (max 1 (if root (ui-w root) (ui-w node)))))
+   (laid-w :initform 0 :accessor split-laid-w))
+  (:default-initargs :click-sash-to-reopen-p t))
+(defun window-width (node) (let ((root (ui-root-of node))) (max 1 (if root (ui-w root) (ui-w node)))))
 (defmethod ui-layout :before ((node drawer-split) x y w h)
   (when (and (plusp w) (or (null (ui-sash-position node)) (/= w (split-laid-w node))))
     (let* ((window (window-width node))
@@ -724,7 +625,7 @@ primary and secondary so MODE becomes primary while keeping the split open."
 
 (defun drawer-open-p (app)
   "Return true if the context drawer occupies part of the workspace."
-  (not (generix.ui::split-collapsed-p (widget app :inner))))
+  (not (split-collapsed-p (widget app :inner))))
 (defun (setf rail-mode) (mode app)
   (check-type mode (member :full :slim :hidden))
   (let ((rail (widget app :rail)) (root (ui-app-root app))
@@ -735,7 +636,7 @@ primary and secondary so MODE becomes primary while keeping the split open."
     (when rail
       (setf (ui-min-w rail) (if (eq mode :slim) 40 112)
             (ui-visible-p rail) (not (eq mode :hidden)))
-      (generix.ui::repair-root root)
+      (ui-repair-root root)
       (unless (ui-focused-node root) (focus-workspace app))
       (ui-invalidate root :layout t))
     (unless (eq old mode)
@@ -839,15 +740,13 @@ primary and secondary so MODE becomes primary while keeping the split open."
          (want-orient (if (eq direction :below) :vertical :horizontal)))
     (when ws
       (setf (workbench-split-direction app) direction)
-      (unless (eq want-orient (generix.ui::split-orientation ws))
+      (unless (eq want-orient (ui-split-orientation ws))
         (setf (slot-value ws 'generix.ui::orientation) want-orient
-              (slot-value ws 'position) nil
-              (split-laid-extent ws) 0))
+              (slot-value ws 'position) nil))
       (when uncollapse
-        (when (generix.ui::split-collapsed-p ws)
-          (setf (slot-value ws 'position) nil
-                (split-laid-extent ws) 0))
-        (setf (generix.ui::split-collapsed-p ws) nil))
+        (when (split-collapsed-p ws)
+          (setf (slot-value ws 'position) nil))
+        (setf (split-collapsed-p ws) nil))
       (ui-invalidate ws :layout t))))
 
 (defun %restore-stashed-split-pane (app)
@@ -934,7 +833,7 @@ primary and secondary so MODE becomes primary while keeping the split open."
          (set-mode-led app mode nil)
          (when spec
            (call-extension spec (extension-on-enter spec) app))
-         (generix.ui::repair-root (ui-app-root app))
+         (ui-repair-root (ui-app-root app))
          (focus-mode-workspace app mode)
          (ui-invalidate (ui-app-root app) :layout t)
          (status app (format nil "Split ~A: ~A"
@@ -969,13 +868,12 @@ KEEP may be :FOCUSED (default), :PRIMARY, or :SECONDARY."
     (%restore-stashed-split-pane app)
     (setf (workbench-focused-split app) :primary)
     (when ws
-      (setf (generix.ui::split-collapsed-p ws) t
-            (slot-value ws 'position) nil
-            (split-laid-extent ws) 0))
+      (setf (split-collapsed-p ws) t
+            (slot-value ws 'position) nil))
     (if (and target-mode (not (eq target-mode primary-mode)))
         (select-mode app target-mode)
         (progn
-          (generix.ui::repair-root root)
+          (ui-repair-root root)
           (focus-workspace app)))
     (ui-invalidate root :layout t)
     (status app "Split closed")
@@ -999,7 +897,7 @@ KEEP may be :FOCUSED (default), :PRIMARY, or :SECONDARY."
       (setf (workbench-focused-split app) :primary)
       (setf (ui-selected-index (widget app :center)) idx2)
       (%mount-secondary-split-pane app m1 idx1 dir focused)
-      (generix.ui::repair-root root)
+      (ui-repair-root root)
       (focus-workspace app)
       (ui-invalidate root :layout t)
       (let ((s1 (nth idx2 modes))
@@ -1053,9 +951,9 @@ or toggle split direction between :RIGHT and :BELOW when already open."
           (workbench-split-open app candidate :direction :right)))))
 (defun (setf drawer-open-p) (open app)
   (let ((split (widget app :inner)) (root (ui-app-root app)))
-    (unless (eq (not open) (generix.ui::split-collapsed-p split))
-      (setf (generix.ui::split-collapsed-p split) (not open))
-      (generix.ui::repair-root root)
+    (unless (eq (not open) (split-collapsed-p split))
+      (setf (split-collapsed-p split) (not open))
+      (ui-repair-root root)
       ;; Focus that was inside a closing drawer returns to the workspace.
       (unless (ui-focused-node root) (focus-workspace app)))
     open))
@@ -1063,11 +961,6 @@ or toggle split direction between :RIGHT and :BELOW when already open."
   "Show or hide the context drawer."
   (prog1 (setf (drawer-open-p app) (not (drawer-open-p app)))
     (generix.jewel:jewel-sound :click)))
-(defmethod ui-handle-pointer :around ((node drawer-split) phase x y button mods)
-  (if (and (generix.ui::split-collapsed-p node) (eq phase :press) (= button 272)
-           (>= (- x (ui-x node)) (generix.ui::split-geometry node)))
-      (progn (setf (drawer-open-p (split-app node)) t) t)
-      (call-next-method)))
 
 ;;; Drawer tabs take the width their titles need, so five fit a narrow drawer.
 ;;; Below that width the two longest titles are shortened instead of clipped.
@@ -1615,9 +1508,6 @@ One column stays free for the cursor after the last character of a row."
       (progn (if (= button 273) (inspect-value (chip-app chip) (ui-object chip)) (splice-chip chip)) t)
       (call-next-method)))
 
-(defmethod ui-mouse-doc ((node toolbar-badge))
-  (values (ui-label-text node) "Use ? for Workbench and desktop shortcuts" nil nil))
-
 (defparameter *shortcut-rows*
   '((select-mode "Ctrl+1 / 2 / 3 / 4" "Show Editor / REPL / Notes / Docs")
     (select-mode "Ctrl+5 / 6 / 7 / 8" "Show Lisp Shell (glish) / Terminal / Logs / Settings")
@@ -1664,11 +1554,9 @@ One column stays free for the cursor after the last character of a row."
 
 ;; Keep both presentation columns in the viewport, including when a slot
 ;; contains a long source pathname or a multiline documentation string.
-(defclass viewport-table (ui-table) ())
-(defclass docs-table (viewport-table) ((app :initarg :app :reader doc-app)))
-(defmethod ui-measure ((table viewport-table) w h)
-  (values 240 (* (generix.ui::ui-control-height)
-                 (+ (length (ui-children table)) (if (generix.ui::table-headers table) 1 0)))))
+(defclass docs-table (ui-table)
+  ((app :initarg :app :reader doc-app))
+  (:default-initargs :fit-viewport-p t :min-w 240))
 
 (defvar *last-doc-reference* 0)
 (defparameter *doc-splices-limit* 64
@@ -1770,15 +1658,17 @@ One column stays free for the cursor after the last character of a row."
     (refresh-docs (doc-app field))))
 
 (defmethod (setf ui-selected-index) :before (index (deck mode-deck))
-  (let* ((app (deck-app deck)) (spec (nth (ui-selected-index deck) (published-modes app))))
-    (when (and spec (/= index (ui-selected-index deck)))
-      (call-extension spec (extension-on-leave spec) app))))
+  (unless *suppress-deck-hooks*
+    (let* ((app (deck-app deck)) (spec (nth (ui-selected-index deck) (published-modes app))))
+      (when (and spec (/= index (ui-selected-index deck)))
+        (call-extension spec (extension-on-leave spec) app)))))
 (defmethod (setf ui-selected-index) :after (index (deck mode-deck))
-  (let* ((app (deck-app deck)) (spec (nth index (published-modes app))))
-    (setf (ui-selected-index (widget app :actions)) index)
-    (unless (eq :docs (extension-id spec)) (setf (docs-change-test app) nil))
-    (call-extension spec (extension-on-enter spec) app)
-    (update-header app)))
+  (unless *suppress-deck-hooks*
+    (let* ((app (deck-app deck)) (spec (nth index (published-modes app))))
+      (setf (ui-selected-index (widget app :actions)) index)
+      (unless (eq :docs (extension-id spec)) (setf (docs-change-test app) nil))
+      (call-extension spec (extension-on-enter spec) app)
+      (update-header app))))
 
 (defun display-docs (app section &key clear-filter chapter)
   ;; The Examiner remembers its selected registry while a guide is open.
@@ -1814,13 +1704,13 @@ One column stays free for the cursor after the last character of a row."
     (let ((filter (control app 'docs-filter :docs-filter :app app :weight 1))
           (sections (loop for section in '(:protocols :apps :settings :commands :keymaps :workers)
                           collect (let ((key section))
-                                    (make-instance 'state-button :id (list :docs key) :label (string-capitalize key)
+                                    (make-instance 'ui-button :id (list :docs key) :label (string-capitalize key)
                                                    :hint "Browse this live registry"
-                                                   :active (lambda () (eq key (docs-section app)))
-                                                   :action (lambda (n) (declare (ignore n)) (display-docs app key))))))
-          (source (control app 'help-button :doc-source :label "OPEN SOURCE" :enabled-p nil
+                                                   :active-fn (lambda () (eq key (docs-section app)))
+                                                   :on-click (lambda () (display-docs app key))))))
+          (source (control app 'ui-button :doc-source :label "OPEN SOURCE" :enabled-p nil
                            :hint "Visit the selected definition in Editor"
-                           :action (lambda (n) (declare (ignore n)) (open-doc-source app))))
+                           :on-click (lambda () (open-doc-source app))))
           (help (rows :shortcuts '("Workbench" "Action")))
           (items (rows :docs-items)))
       (column (apply #'strip sections)
@@ -1834,8 +1724,8 @@ One column stays free for the cursor after the last character of a row."
                      collect (or (car (find (tour:card-id card) (lessons app)
                                             :key (lambda (pair) (tour:card-id (car pair)))))
                                  card))))
-    (column (make-instance 'paragraph :text "Guided Tour. Choose a lesson to open it in Editor, where its prompt and Run buttons sit above the editor.")
-            (scroller (control app 'viewport-table :cards :headers '("Lesson" "Runs in")
+    (column (make-instance 'ui-wrapped-label :text "Guided Tour. Choose a lesson to open it in Editor, where its prompt and Run buttons sit above the editor.")
+            (scroller (control app 'ui-table :cards :fit-viewport-p t :min-w 240 :headers '("Lesson" "Runs in")
                                :rows (loop for card in cards
                                            collect (list card (tour:card-title card)
                                                          (string-capitalize (tour:card-target card))))
@@ -1868,8 +1758,9 @@ One column stays free for the cursor after the last character of a row."
                                     collect (list (tour:row-value row) (tour:row-label row))))))))
 
 (defmethod (setf ui-selected-index) :after (index (tabs drawer-tabs))
-  (let* ((app (tabs-app tabs)) (spec (nth index (published-drawers app))))
-    (when spec (call-extension spec (extension-on-enter spec) app))))
+  (unless *suppress-deck-hooks*
+    (let* ((app (tabs-app tabs)) (spec (nth index (published-drawers app))))
+      (when spec (call-extension spec (extension-on-enter spec) app)))))
 
 (defun buffer-display-name (buffer)
   (if (ed:buffer-modified-p buffer)
@@ -1892,9 +1783,9 @@ One column stays free for the cursor after the last character of a row."
   (let ((view (workbench-code app)) (badge (widget app :file-status)))
     (when (and badge (slot-boundp view 'buffer))
       (let* ((b (code-buffer view)) (dirty (ed:buffer-modified-p b))
-             (ink (if dirty #xF5B942FF #x52D17AFF)))
-        (unless (eql ink (badge-ink badge))
-          (setf (badge-ink badge) ink
+             (role (if dirty :warn :ok)))
+        (unless (eq role (ui-badge-color-role badge))
+          (setf (ui-badge-color-role badge) role
                 (ui-label-text badge) (if dirty "● UNSAVED" "✓ SAVED")
                 (ui-label-text (widget app :document-name)) (buffer-display-name b))
           (refresh-buffer-list app)
@@ -2093,7 +1984,7 @@ One column stays free for the cursor after the last character of a row."
      (widget app :stop)
      (append
       (list (label (format nil "~A  /  stop ~D" (ev:job-target job) gen))
-            (make-instance 'paragraph :text (getf stop :message)))
+            (make-instance 'ui-wrapped-label :text (getf stop :message)))
       (when (find :value rows :key (lambda (r) (getf r :input)))
         (list (label "USE-VALUE argument") input))
       (loop for row in rows collect
@@ -2120,7 +2011,7 @@ One column stays free for the cursor after the last character of a row."
                    (button "Re-enable layout hook" (lambda () (invoke-command 'reset-layout-hook nil)))
                    (button "Reload Generix" (lambda () (invoke-command 'generix.session:reload-generix nil))))
              (loop for snapshot in snapshots append
-               (cons (make-instance 'paragraph :text (format nil "~A  /  ~A (~Dx)~%~A" (getf snapshot :phase)
+               (cons (make-instance 'ui-wrapped-label :text (format nil "~A  /  ~A (~Dx)~%~A" (getf snapshot :phase)
                                                              (getf snapshot :condition) (getf snapshot :count 1)
                                                              (getf snapshot :message)))
                      (loop for frame in (getf snapshot :frames) collect (label (frame-label frame))))))))
@@ -2519,8 +2410,8 @@ One column stays free for the cursor after the last character of a row."
                                  :icon (or (workbench-mode-icon spec)
                                            (and (workbench-icon-known-p id) id))
                                  :hint (or (extension-description spec) (extension-label spec))
-                                 :active (lambda () (eq (workbench-mode app) id))
-                                 :action (lambda (button) (declare (ignore button)) (select-mode app id))))
+                                 :active-fn (lambda () (eq (workbench-mode app) id))
+                                 :on-click (lambda () (select-mode app id))))
                   (list body))))))
 
 (defun refresh-extension-badges (app)
@@ -2574,9 +2465,10 @@ One column stays free for the cursor after the last character of a row."
                 collect (progn (setf separated t) (make-instance 'rail-divider :min-h 2))
               collect (third view))
         (rail-pin-nodes app)))
-      (setf (slot-value right 'generix.ui::index) draw-index
-            (slot-value center 'generix.ui::index) index
-            (slot-value (widget app :actions) 'generix.ui::index) index)
+      (let ((*suppress-deck-hooks* t))
+        (setf (ui-selected-index right) draw-index
+              (ui-selected-index center) index
+              (ui-selected-index (widget app :actions)) index))
       (when (and old (not (eq old (nth index modes))))
         (call-extension old (extension-on-leave old) app)
         (setf (ui-selected-index center) index))
@@ -2590,15 +2482,14 @@ One column stays free for the cursor after the last character of a row."
               (let ((ws (widget app :workspace-split)))
                 (setf (workbench-focused-split app) :primary)
                 (when ws
-                  (setf (generix.ui::split-collapsed-p ws) t
-                        (slot-value ws 'position) nil
-                        (split-laid-extent ws) 0))))))
+                  (setf (split-collapsed-p ws) t
+                        (slot-value ws 'position) nil))))))
       (refresh-extension-badges app)
       ;; A studio laid out before a live reload gets the machined header now.
       (let ((header (ui-parent (widget app :actions))))
         (when (and header (eq (type-of header) 'ui-hstack)) (change-class header 'workbench-header))
         (when (typep header 'workbench-header) (setf (header-app header) app)))
-      (generix.ui::repair-root (ui-app-root app))
+      (ui-repair-root (ui-app-root app))
       (when (and focus (eq old (nth index modes))) (ui-focus (ui-app-root app) focus))
       (ui-invalidate (ui-app-root app) :layout t))))
 
@@ -2627,8 +2518,7 @@ One column stays free for the cursor after the last character of a row."
 
 (defun build-studio (app)
   "Build the retained tree: header, mode rail, one workspace deck and the context drawer."
-  (labels ((act (function) (lambda (node) (declare (ignore node)) (funcall function)))
-           (pane (kind id node) (setf (gethash (cons kind id) (core-panes app)) node))
+  (labels ((pane (kind id node) (setf (gethash (cons kind id) (core-panes app)) node))
            (drawer (id node) (pane :drawer id (scroller node)))
            (bar (id &rest children)
              (pane :header id (make-instance 'ui-hstack :padding 0 :children children))))
@@ -2637,34 +2527,36 @@ One column stays free for the cursor after the last character of a row."
            (code-page
              (make-instance 'ui-vstack :padding 0 :children
                (list (strip (control app 'ui-label :document-name :weight 1)
-                            (control app 'help-button :code-pin :label "PIN"
+                            (control app 'ui-button :code-pin :label "PIN"
                                      :hint "Pin or unpin this file in the left rail"
-                                     :action (act (lambda () (pin-current-context app))))
-                            (control app 'help-button :code-send-glish :label "→ GLISH"
+                                     :on-click (lambda () (pin-current-context app)))
+                            (control app 'ui-button :code-send-glish :label "→ GLISH"
                                      :hint "Ctrl+Shift+G · send selection/form/line to glish"
-                                     :action (act (lambda () (send-to-lisp-shell app))))
-                            (control app 'help-button :code-zoom-out :label "-" :min-w 24
+                                     :on-click (lambda () (send-to-lisp-shell app)))
+                            (control app 'ui-button :code-zoom-out :label "-" :min-w 24
                                      :hint "Ctrl+- · decrease editor font size"
-                                     :action (act (lambda () (apply-code-zoom code :out))))
-                            (control app 'help-button :code-zoom-reset :min-w 44
+                                     :on-click (lambda () (apply-code-zoom code :out)))
+                            (control app 'ui-button :code-zoom-reset :min-w 44
                                      :label (format nil "~Dpx" (ed:editor-effective-font-size code))
                                      :hint "Ctrl+0 · reset editor font size"
-                                     :action (act (lambda () (apply-code-zoom code :reset))))
-                            (control app 'help-button :code-zoom-in :label "+" :min-w 24
+                                     :on-click (lambda () (apply-code-zoom code :reset)))
+                            (control app 'ui-button :code-zoom-in :label "+" :min-w 24
                                      :hint "Ctrl+= · increase editor font size"
-                                     :action (act (lambda () (apply-code-zoom code :in))))
-                            (control app 'toolbar-badge :file-status)
-                            (control app 'toolbar-badge :package))
+                                     :on-click (lambda () (apply-code-zoom code :in)))
+                            (control app 'ui-badge :file-status :font :ui)
+                            (control app 'ui-badge :package :font :ui))
                      (control app 'ui-vstack :lesson-bar :padding 0 :visible-p nil :children
                        (list (strip (control app 'ui-label :lesson-title :weight 1)
                                     (control app 'ui-button :run-live :label "RUN LIVE"
-                                             :action (act (lambda () (run-card app :live))))
+                                             :on-click (lambda () (run-card app :live)))
                                     (control app 'ui-button :run-sandbox :label "RUN SANDBOX"
-                                             :action (act (lambda () (run-card app :sandbox))))
+                                             :on-click (lambda () (run-card app :sandbox)))
                                     (button "REVERT" (lambda () (revert-card app)) :id :revert))
-                             (control app 'paragraph :prompt)))
+                             (control app 'ui-wrapped-label :prompt)))
                      code
-                     (label "Ctrl+Enter Eval  /  F1 IDE Help  /  Alt+I Indent  /  Alt+./, Def/Back  /  Ctrl+Shift+O/X/M/D/B IDE Drawer"))))
+                     (ui-status-bar
+                      (ui-lbl "Ctrl+Enter Eval  /  F1 IDE Help  /  Alt+I Indent  /  Alt+./, Def/Back  /  Ctrl+Shift+O/X/M/D/B IDE Drawer"
+                              :font :mono-small :color-role :muted)))))
            (center (control app 'mode-deck :center :app app :min-w 240 :children
                      (list (pane :mode :code code-page)
                            (pane :mode :repl (control app 'ui-vstack :shell :padding 0 :weight 1
@@ -2682,11 +2574,11 @@ One column stays free for the cursor after the last character of a row."
            (inspection
              (column (strip (button "Back" (lambda () (when (and (inspector app) (tour:inspector-back (inspector app)))
                                                         (show-inspector app))))
-                            (control app 'help-button :inspect-pin :label "PIN REF"
+                            (control app 'ui-button :inspect-pin :label "PIN REF"
                                      :hint "Pin the inspected symbol/object into the left rail"
-                                     :action (act (lambda () (pin-current-context app)))))
-                     (control app 'paragraph :crumbs :text "Select a result, a Docs entry or a System row.")
-                     (control app 'viewport-table :slots :headers '("Slot" "Value")
+                                     :on-click (lambda () (pin-current-context app))))
+                     (control app 'ui-wrapped-label :crumbs :text "Select a result, a Docs entry or a System row.")
+                     (control app 'ui-table :slots :fit-viewport-p t :min-w 240 :headers '("Slot" "Value")
                               :action (lambda (n) (when (tour:inspect-row (inspector app) (ui-value n))
                                                     (show-inspector app))))))
            (debugger (column (control app 'ui-vstack :incidents)
@@ -2715,56 +2607,57 @@ One column stays free for the cursor after the last character of a row."
                                   :hint "Ctrl+Enter · evaluate the form at point" :primary t)
                           (button "EVAL BUFFER" (lambda () (workbench-evaluate app :buffer)) :id :eval-buffer
                                   :hint "Ctrl+Shift+Enter · evaluate the active buffer")
-                          (control app 'help-button :target :label "SANDBOX"
+                          (control app 'ui-button :target :label "SANDBOX"
                                    :hint "Evaluate in an isolated sandbox worker, or in the live desktop image"
-                                   :action (act (lambda ()
-                                                  (setf (run-target app) (if (eq (run-target app) :sandbox) :live :sandbox))
-                                                  (update-header app)))))
+                                   :on-click (lambda ()
+                                               (setf (run-target app) (if (eq (run-target app) :sandbox) :live :sandbox))
+                                               (update-header app))))
                      (bar :repl (button "CLEAR" (lambda () (clear-repl app)) :id :repl-clear
                                   :hint "Ctrl+L · clear the transcript")
-                          (control app 'help-button :repl-run :label "RUN" :primary t
+                          (control app 'ui-button :repl-run :label "RUN" :primary t
                                    :hint "Enter · run the command line, or interrupt the running job"
-                                   :action (act (lambda () (run-repl app))))
+                                   :on-click (lambda () (run-repl app)))
                           (label "Live image  ·  GENERIX.SESSION"))
-                     (bar :notes (control app 'state-button :pages-toggle :label "PAGES"
+                     (bar :notes (control app 'ui-button :pages-toggle :label "PAGES"
                                    :hint "Alt+P · show or hide the Notes page sidebar"
-                                   :active (lambda () (notes-sidebar-open-p app))
-                                   :action (act (lambda () (toggle-notes-sidebar app))))
-                          (control app 'toolbar-badge :note-status :text "Synced" :min-w 190)
+                                   :active-fn (lambda () (notes-sidebar-open-p app))
+                                   :on-click (lambda () (toggle-notes-sidebar app)))
+                          (control app 'ui-badge :note-status :text "Synced" :min-w 190 :font :ui)
                           (button "NEW NOTE" (lambda () (new-note app)) :id :new-note
                                   :hint "Start a Switchyard note. It is created there after your first edit")
                           (button "SYNC NOW" (lambda () (sync-notes-now app)) :id :sync-now
                                   :hint "Send unsynced notes now and read the Switchyard list again"))
-                     (bar :docs (control app 'state-button :tour :label "Guided Tour" :hint "Guided Tour lessons"
-                                   :active (lambda () (= 1 (ui-selected-index (widget app :docs-deck))))
-                                   :action (act (lambda () (toggle-tour app))))
+                     (bar :docs (control app 'ui-button :tour :label "Guided Tour" :hint "Guided Tour lessons"
+                                   :active-fn (lambda () (= 1 (ui-selected-index (widget app :docs-deck))))
+                                   :on-click (lambda () (toggle-tour app)))
                           (button "REFRESH" (lambda () (refresh-docs app) (refresh-explorer app)) :id :refresh-docs
                                   :hint "Read the live registries again")))))
            (header
              (make-instance 'workbench-header :app app :children
                (list (control app 'rail-toggle-button :rail-toggle :app app :label "RAIL"
                               :hint "Ctrl+Shift+\\ · hide/show rail · right-click for Slim icon rail"
-                              :active (lambda () (rail-open-p app))
-                              :action (act (lambda () (toggle-rail app))))
-                     (control app 'state-button :zen-toggle :label "ZEN"
+                              :active-fn (lambda () (rail-open-p app))
+                              :on-click (lambda () (toggle-rail app)))
+                     (control app 'ui-button :zen-toggle :label "ZEN"
                               :hint "F11 · toggle distraction-free Zen mode"
-                              :active (lambda () (zen-mode-p app))
-                              :action (act (lambda () (toggle-zen-mode app))))
+                              :active-fn (lambda () (zen-mode-p app))
+                              :on-click (lambda () (toggle-zen-mode app)))
                      actions
-                    (control app 'toolbar-badge :status :text "Ready" :weight 1)
+                    (control app 'ui-badge :status :text "Ready" :weight 1 :min-w 80 :font :ui
+                             :hint "Use ? for Workbench and desktop shortcuts")
                     (control app 'ui-button :cancel :label "CANCEL" :visible-p nil
-                             :action (act (lambda () (when (active-job app) (ev:cancel-job (active-job app))))))
-                    (control app 'help-button :dock :label (if (overlay-p app) "DOCK" "POP OUT")
+                             :on-click (lambda () (when (active-job app) (ev:cancel-job (active-job app)))))
+                    (control app 'ui-button :dock :label (if (overlay-p app) "DOCK" "POP OUT")
                              :hint "Float above Activities or return to tiling"
-                             :action (act (lambda () (if (overlay-p app) (dock-super-workbench nil)
-                                                         (pop-out-super-workbench nil)))))
-                    (control app 'state-button :drawer :label "DRAWER"
+                             :on-click (lambda () (if (overlay-p app) (dock-super-workbench nil)
+                                                      (pop-out-super-workbench nil))))
+                    (control app 'ui-button :drawer :label "DRAWER"
                              :hint "Ctrl+\\ · show or hide Inspector, Debugger, Buffers, System and Output"
-                             :active (lambda () (drawer-open-p app))
-                             :action (act (lambda () (toggle-drawer app))))
-                    (control app 'help-button :keys :label "?"
+                             :active-fn (lambda () (drawer-open-p app))
+                             :on-click (lambda () (toggle-drawer app)))
+                    (control app 'ui-button :keys :label "?"
                              :hint "Show Workbench shortcuts and live desktop keymaps"
-                             :action (act (lambda () (display-docs app :keymaps :clear-filter t))))))))
+                             :on-click (lambda () (display-docs app :keymaps :clear-filter t)))))))
       (let ((qjump (build-quick-jump-bar app))
             (attn (build-attention-strip app)))
         (ui-rebuild-children

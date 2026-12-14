@@ -379,7 +379,7 @@ pairs. OPEN-FN takes APP and the selected string ID. Call on the UI thread."
 ;;; filter. The tree is how those rows are arranged on screen. While a filter
 ;;; is typed the matches are listed flat, each tagged with its place.
 (defparameter *note-sections* '((:silverbullet . "SilverBullet") (:switchyard . "Switchyard Notes")))
-(defclass note-table (viewport-table)
+(defclass note-table (ui-table)
   ((app :initarg :app :reader note-host)
    ;; Keys of the folded branches: a section keyword or a folder path such as "Projects/nested/".
    (collapsed :initform nil :accessor collapsed-branches)
@@ -521,7 +521,7 @@ the folder tree, or the flat list of matches while a filter is typed."
                                (ui-label-text row) selected)
     (when (marked-row-p row)
       (canvas-draw-text canvas "●" (+ x indent 6) (+ y (max 1 (floor (- (ui-h row) 15) 2)))
-                        #xF5B942FF :font :ui))
+                        (theme-semantic-fg theme :warn :surface (if selected :active :chrome)) :font :ui))
     ;; In the tree a local page already sits under its folder; its tag would repeat it.
     (when (and state (not (and (plusp depth) (eq :local (page-kind page)))))
       (paint-row-tag canvas theme row root (note-tag state page) selected))))
@@ -579,12 +579,12 @@ the folder tree, or the flat list of matches while a filter is typed."
 
 (defun sync-badge-face (kind)
   (case kind
-    ((:queued :edited) (values "● UNSYNCED" #xF5B942FF))
-    (:syncing (values "● SYNCING…" #x66D9EFFF))
-    (:conflict (values "! CONFLICT" #xF25567FF))
-    (:synced (values "✓ SYNCED" #x52D17AFF))
-    (:reading (values nil #x66D9EFFF))
-    (:offline (values nil #xF5B942FF))))
+    ((:queued :edited) (values "● UNSYNCED" :warn))
+    (:syncing (values "● SYNCING…" :accent))
+    (:conflict (values "! CONFLICT" :err))
+    (:synced (values "✓ SYNCED" :ok))
+    (:reading (values nil :accent))
+    (:offline (values nil :warn))))
 
 (defun update-note-status (app &optional now)
   "Rewrite the header's sync label only when what it says has changed."
@@ -592,7 +592,7 @@ the folder tree, or the flat list of matches while a filter is typed."
     (multiple-value-bind (kind detail) (note-status-kind state now)
       (unless (and (eq kind (shown-kind state)) (= detail (shown-detail state)))
         (let ((badge (widget app :note-status)))
-          (setf (values (badge-face badge) (badge-ink badge)) (sync-badge-face kind))
+          (setf (values (ui-badge-caption badge) (ui-badge-color-role badge)) (sync-badge-face kind))
           ;; Drive the :notes rail LED from sync state.
           (case kind
             ((:queued :edited) (set-mode-led app :notes #xF5B942FF))
@@ -996,7 +996,8 @@ the folder tree, or the flat list of matches while a filter is typed."
           (ui-value (widget app :note-pages)) nil)
     ;; A closed notebook shows no sections either.
     (ui-rebuild-children (widget app :note-pages) nil)
-    (setf (values (badge-face (widget app :note-status)) (badge-ink (widget app :note-status)))
+    (setf (values (ui-badge-caption (widget app :note-status))
+                  (ui-badge-color-role (widget app :note-status)))
           (sync-badge-face :synced))
     (setf (ui-label-text (widget app :note-title)) "Notebook"
           (ui-label-text (widget app :note-status)) "Synced")
@@ -1081,59 +1082,18 @@ the folder tree, or the flat list of matches while a filter is typed."
 
 ;;; Left-collapsible split for Notes: hiding the note-selection sidebar gives
 ;;; the full workspace width to the Markdown editor (with an 8 px left sash to reopen).
-(defclass notes-split (proportional-split)
-  ((app :initarg :app :reader notes-split-app)
-   (sidebar-collapsed :initform nil :accessor notes-split-collapsed-p)
-   (collapsed-cache :initform nil :accessor %notes-split-collapsed-cache)))
-
-(defmethod ui-active-children ((node notes-split))
-  (if (notes-split-collapsed-p node)
-      (let ((editor (second (ui-children node)))
-            (cache (%notes-split-collapsed-cache node)))
-        (when editor
-          (unless (and cache (eq (first cache) editor))
-            (setf cache (list editor)
-                  (%notes-split-collapsed-cache node) cache))
-          cache))
-      (call-next-method)))
-
-(defmethod ui-layout ((node notes-split) x y w h)
-  (if (notes-split-collapsed-p node)
-      (let ((editor (second (ui-children node)))
-            (sash (min 8 w)))
-        (when editor (ui-layout editor (+ x sash) y (max 0 (- w sash)) h)))
-      (call-next-method)))
-
-(defmethod ui-render ((node notes-split) canvas theme root)
-  (if (notes-split-collapsed-p node)
-      (let ((r (theme-chrome-ramp theme))
-            (editor (second (ui-children node)))
-            (sash (min 8 (ui-w node))))
-        (when editor (ui-render editor canvas theme root))
-        (generix.ui::paint-bevel canvas (ui-draw-x node root) (ui-draw-y node root)
-                                 sash (ui-h node)
-                                 (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r)))
-      (call-next-method)))
-
-(defmethod ui-handle-pointer :around ((node notes-split) phase x y button mods)
-  (if (notes-split-collapsed-p node)
-      (if (and (eq phase :press) (= button 272) (< (- x (ui-x node)) 8))
-          (progn (setf (notes-sidebar-open-p (notes-split-app node)) t) t)
-          nil)
-      (call-next-method)))
-
 (defmethod notes-sidebar-open-p ((app workbench-app))
   (let ((split (widget app :notes)))
-    (if (typep split 'notes-split)
-        (not (notes-split-collapsed-p split))
+    (if (typep split 'ui-split-pane)
+        (not (split-collapsed-p split))
         t)))
 
 (defmethod (setf notes-sidebar-open-p) (open (app workbench-app))
   (let ((split (widget app :notes)) (root (ui-app-root app)))
-    (when (typep split 'notes-split)
-      (unless (eq (not open) (notes-split-collapsed-p split))
-        (setf (notes-split-collapsed-p split) (not open))
-        (generix.ui::repair-root root)
+    (when (typep split 'ui-split-pane)
+      (unless (eq (not open) (split-collapsed-p split))
+        (setf (split-collapsed-p split) (not open))
+        (ui-repair-root root)
         (unless (ui-focused-node root) (focus-workspace app))
         (let ((nv (widget app :note-view)))
           (when nv (ui-invalidate nv :layout t)))
@@ -1164,8 +1124,7 @@ the folder tree, or the flat list of matches while a filter is typed."
                         (length (ed:buffer-lines buf)))))))))
 
 (defmethod notes-page ((app workbench-app))
-  (let* ((act (lambda (function) (lambda (node) (declare (ignore node)) (funcall function app))))
-         (table (control app 'note-table :note-pages :app app
+  (let* ((table (control app 'note-table :note-pages :app app
                          :action (lambda (n) (visit-note app (ui-value n)))))
          (view (control app 'ui-code-view :note-view :app app :visible-p nil
                         :unsaved-fn #'note-view-unsaved-p
@@ -1176,30 +1135,32 @@ the folder tree, or the flat list of matches while a filter is typed."
                         (scroller table))))
          (editor (make-instance 'ui-vstack :padding 0 :min-w 200 :children
                    (list (strip (control app 'ui-label :note-title :weight 1 :text "Notebook")
-                                (control app 'help-button :note-pin :label "PIN"
+                                (control app 'ui-button :note-pin :label "PIN"
                                          :hint "Pin or unpin this note in the left rail"
-                                         :action (funcall act #'pin-current-context))
-                                (control app 'help-button :note-zoom-out :label "-" :min-w 24
+                                         :on-click (lambda () (pin-current-context app)))
+                                (control app 'ui-button :note-zoom-out :label "-" :min-w 24
                                          :hint "Ctrl+- · decrease notes font size"
-                                         :action (lambda (node) (declare (ignore node)) (apply-code-zoom view :out)))
-                                (control app 'help-button :note-zoom-reset :min-w 44
+                                         :on-click (lambda () (apply-code-zoom view :out)))
+                                (control app 'ui-button :note-zoom-reset :min-w 44
                                          :label (format nil "~Dpx" (ed:editor-effective-font-size view))
                                          :hint "Ctrl+0 · reset notes font size"
-                                         :action (lambda (node) (declare (ignore node)) (apply-code-zoom view :reset)))
-                                (control app 'help-button :note-zoom-in :label "+" :min-w 24
+                                         :on-click (lambda () (apply-code-zoom view :reset)))
+                                (control app 'ui-button :note-zoom-in :label "+" :min-w 24
                                          :hint "Ctrl+= · increase notes font size"
-                                         :action (lambda (node) (declare (ignore node)) (apply-code-zoom view :in)))
-                                (control app 'help-button :follow-link :label "FOLLOW LINK" :visible-p nil
+                                         :on-click (lambda () (apply-code-zoom view :in)))
+                                (control app 'ui-button :follow-link :label "FOLLOW LINK" :visible-p nil
                                          :hint "Alt+. · open the [[page]] under the cursor"
-                                         :action (funcall act #'follow-note-link))
-                                (control app 'help-button :publish-note :label "COPY TO SWITCHYARD" :visible-p nil
+                                         :on-click (lambda () (follow-note-link app)))
+                                (control app 'ui-button :publish-note :label "COPY TO SWITCHYARD" :visible-p nil
                                          :hint "Publish this local page as a new Switchyard note"
-                                         :action (funcall act #'publish-note)))
-                         (control app 'paragraph :note-hint :text "Choose a page on the left, or press NEW NOTE. SilverBullet pages are listed under their folders and Switchyard notes in their own section: click a section or a folder to fold it. The Notes viewport uses the same editing keys as Editor. Switchyard notes are sent in the background: ten seconds after you stop typing, and at least every ten minutes while you keep typing. Ctrl+S saves a local page, or sends a Switchyard note at once.")
+                                         :on-click (lambda () (publish-note app))))
+                         (control app 'ui-wrapped-label :note-hint :text "Choose a page on the left, or press NEW NOTE. SilverBullet pages are listed under their folders and Switchyard notes in their own section: click a section or a folder to fold it. The Notes viewport uses the same editing keys as Editor. Switchyard notes are sent in the background: ten seconds after you stop typing, and at least every ten minutes while you keep typing. Ctrl+S saves a local page, or sends a Switchyard note at once.")
                          view
-                         (control app 'ui-label :note-footer
-                                  :text "Ctrl+Enter Toggle [ ] · Ctrl+Click [[link]] · Alt+P Pages · F11 Zen")))))
-    (control app 'notes-split :notes :app app :fraction 3/10 :children (list pages editor))))
+                         (ui-status-bar
+                          (control app 'ui-label :note-footer :font :mono-small :color-role :muted
+                                   :text "Ctrl+Enter Toggle [ ] · Ctrl+Click [[link]] · Alt+P Pages · F11 Zen"))))))
+    (control app 'ui-split-pane :notes :ratio 3/10 :collapse-side :first :click-sash-to-reopen-p t
+             :children (list pages editor))))
 
 (defun replay-note (app path)
   (with-open-file (in path :external-format :utf-8)

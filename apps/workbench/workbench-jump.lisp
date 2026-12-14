@@ -942,7 +942,7 @@ Notes, Side2 objects, local Shell/Terminal tabs, Workspace Files, Actions)."
   items            ; currently ranked & capped list of jump-item (max 12)
   selected         ; integer 0..n-1
   bar              ; quick-jump-frame (ui-vstack, visible-p nil when closed)
-  badge            ; toolbar-badge
+  badge            ; ui-badge
   input            ; quick-jump-input (ui-readline-input)
   table            ; ui-vstack of ui-chooser-row widgets (:quick-jump-results)
   viewport         ; ui-chooser-viewport
@@ -1009,7 +1009,7 @@ Notes, Side2 objects, local Shell/Terminal tabs, Workspace Files, Actions)."
       (declare (ignore _old-mode))
       (let ((next (concatenate 'string prefix term)))
         (setf (ui-value input) next)
-        (generix.ui::text-move input (length next) nil)
+        (ui-text-set-caret input (length next))
         (ui-focus (ui-app-root (jump-state-app state)) input)))))
 
 (defun %cycle-palette-mode (state &optional backwards)
@@ -1021,10 +1021,10 @@ Notes, Side2 objects, local Shell/Terminal tabs, Workspace Files, Actions)."
 (defun %reveal-jump-selection (state)
   (let ((vp (jump-state-viewport state)))
     (when vp
-      (let* ((rh (generix.ui::chooser-row-height))
+      (let* ((rh (max 25 (+ (ui-control-height) 1)))
              (y (* (jump-state-selected state) rh))
              (offset (ui-scroll-y vp))
-             (h (max rh (generix.ui::viewport-height vp))))
+             (h (max rh (max 0 (- (ui-h vp) 14)))))
         (setf (ui-scroll-y vp) (max 0 (min y (max offset (- (+ y rh) h)))))))))
 
 (defun %render-jump-table (state)
@@ -1056,7 +1056,7 @@ Notes, Side2 objects, local Shell/Terminal tabs, Workspace Files, Actions)."
          (list (make-instance 'ui-label :text "No matching candidates"))))
     (let ((vp (jump-state-viewport state)))
       (when vp
-        (let* ((rh (generix.ui::chooser-row-height))
+        (let* ((rh (max 25 (+ (ui-control-height) 1)))
                (want-h (max 36 (min 220 (* (max 1 (min 8 (length items))) rh)))))
           (setf (ui-min-h vp) want-h))))
     (%reveal-jump-selection state)
@@ -1089,7 +1089,7 @@ Notes, Side2 objects, local Shell/Terminal tabs, Workspace Files, Actions)."
 
 (defun %close-quick-jump (state &key (restore-focus t))
   (setf (ui-visible-p (jump-state-bar state)) nil)
-  (generix.ui::repair-root (ui-app-root (jump-state-app state)))
+  (ui-repair-root (ui-app-root (jump-state-app state)))
   (when restore-focus (focus-workspace (jump-state-app state)))
   (ui-invalidate (ui-app-root (jump-state-app state)) :layout t))
 
@@ -1153,7 +1153,7 @@ Notes, Side2 objects, local Shell/Terminal tabs, Workspace Files, Actions)."
                                                          (%set-palette-mode
                                                           st (if (eq mode (jump-state-mode st)) :all mode)))))))
          (header (make-instance 'ui-chooser-header :children chips))
-         (badge (control app 'toolbar-badge :quick-jump-badge :text "QUICK JUMP"))
+         (badge (control app 'ui-badge :quick-jump-badge :text "QUICK JUMP" :font :ui))
          (input (control app 'quick-jump-input :quick-jump-input :state st :value "" :weight 1))
          (count-lbl (make-instance 'ui-label :text "0 matches"))
          (rows-box (control app 'ui-vstack :quick-jump-results :padding 0 :gap 0))
@@ -1196,7 +1196,7 @@ Notes, Side2 objects, local Shell/Terminal tabs, Workspace Files, Actions)."
                (setf (ui-visible-p (jump-state-bar st)) t
                      (jump-state-selected st) 0
                      (ui-value input) query)
-               (generix.ui::text-move input (length query) nil))
+               (ui-text-set-caret input (length query)))
           (setf (jump-state-suppress-refresh st) nil))
         (%refresh-jump-matches st)
         (ui-focus (ui-app-root app) input)
@@ -1221,8 +1221,8 @@ Notes, Side2 objects, local Shell/Terminal tabs, Workspace Files, Actions)."
 (defstruct attention-state
   app
   bar               ; attention-strip-bar (ui-hstack, visible-p nil by default)
-  badge             ; toolbar-badge
-  opt-buttons       ; simple-vector of 3 help-button widgets
+  badge             ; ui-badge
+  opt-buttons       ; simple-vector of 3 ui-button widgets
   prompt            ; active side2-prompt currently displayed, or NIL
   dismissed-prompts ; list of side2-prompt objects dismissed by user
   (generation -1 :type fixnum)
@@ -1281,7 +1281,7 @@ Notes, Side2 objects, local Shell/Terminal tabs, Workspace Files, Actions)."
     (setf (attention-state-prompt st) nil)
     (when (ui-visible-p bar)
       (setf (ui-visible-p bar) nil)
-      (generix.ui::repair-root (ui-app-root app))
+      (ui-repair-root (ui-app-root app))
       (ui-invalidate (ui-app-root app) :layout t))))
 
 (defun %answer-attention-prompt (app st option-index)
@@ -1324,13 +1324,14 @@ Notes, Side2 objects, local Shell/Terminal tabs, Workspace Files, Actions)."
 
 (defmethod build-attention-strip ((app workbench-app))
   (let* ((st (make-attention-state :app app :generation -1))
-         (badge (control app 'toolbar-badge :attention-badge :text "" :weight 1))
+         (badge (control app 'ui-badge :attention-badge :text "" :weight 1 :min-w 80
+                         :color-role :warn :font :ui))
          (opts (make-array 3))
          (opt-list
            (loop for i from 0 below 3
                  collect (let ((idx i))
                            (setf (svref opts idx)
-                                 (control app 'help-button
+                                 (control app 'ui-button
                                           (ecase idx
                                             (0 :attention-opt-0)
                                             (1 :attention-opt-1)
@@ -1339,24 +1340,17 @@ Notes, Side2 objects, local Shell/Terminal tabs, Workspace Files, Actions)."
                                           :visible-p nil
                                           :primary (zerop idx)
                                           :hint "Send quick answer to waiting Side2 agent"
-                                          :action (lambda (node)
-                                                    (declare (ignore node))
-                                                    (%answer-attention-prompt app st idx)))))))
-         (open-btn (control app 'help-button :attention-open-side2 :label "OPEN SIDE2"
+                                          :on-click (lambda () (%answer-attention-prompt app st idx)))))))
+         (open-btn (control app 'ui-button :attention-open-side2 :label "OPEN SIDE2"
                             :hint "Open Side2 Prompts tab"
-                            :action (lambda (node)
-                                      (declare (ignore node))
-                                      (%open-side2-from-attention app st))))
-         (dismiss-btn (control app 'help-button :attention-dismiss :label "×"
+                            :on-click (lambda () (%open-side2-from-attention app st))))
+         (dismiss-btn (control app 'ui-button :attention-dismiss :label "×"
                                :hint "Dismiss banner for this prompt"
-                               :action (lambda (node)
-                                         (declare (ignore node))
-                                         (%dismiss-attention-prompt app st))))
+                               :on-click (lambda () (%dismiss-attention-prompt app st))))
          (bar (control app 'attention-strip-bar :attention-strip
                        :visible-p nil :padding 4 :gap 4
                        :children (append (list badge) opt-list (list open-btn dismiss-btn)))))
-    (setf (badge-ink badge) #xF59E0BFF
-          (attention-state-bar st) bar
+    (setf (attention-state-bar st) bar
           (attention-state-badge st) badge
           (attention-state-opt-buttons st) opts
           (gethash app *attention-states*) st)
@@ -1433,7 +1427,7 @@ Notes, Side2 objects, local Shell/Terminal tabs, Workspace Files, Actions)."
                                  (setf (ui-visible-p btn) nil))))
                          (unless (ui-visible-p bar)
                            (setf (ui-visible-p bar) t)
-                           (generix.ui::repair-root (ui-app-root app)))
+                           (ui-repair-root (ui-app-root app)))
                          (ui-invalidate (ui-app-root app) :layout t)))))))))))))
 
 ;;; ---------------------------------------------------------------------------

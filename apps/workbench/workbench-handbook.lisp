@@ -34,14 +34,14 @@
   (let ((chapter (or (assoc chapter-id *handbook-chapters*)
                      (error "Unknown Handbook chapter ~S" chapter-id))))
     (unless (widget app :chapters)
-      (let* ((table (control app 'viewport-table :chapters :headers '("Chapter")
+      (let* ((table (control app 'ui-table :chapters :fit-viewport-p t :min-w 240 :headers '("Chapter")
                              :rows (loop for (id title) in *handbook-chapters* collect (list id title))
                              :action (lambda (table) (show-handbook-chapter app (ui-value table)))))
-             (article (column (control app 'paragraph :chapter-title)
-                              (control app 'paragraph :chapter-text)))
+             (article (column (control app 'ui-wrapped-label :chapter-title)
+                              (control app 'ui-wrapped-label :chapter-text)))
              (scroll (control app 'ui-scroll-view :chapter-scroll :weight 1 :children (list article))))
         (ui-rebuild-children (widget app :handbook)
-          (list (make-instance 'proportional-split :fraction 1/3 :weight 1
+          (list (make-instance 'ui-split-pane :ratio 1/3 :weight 1
                                :children (list (scroller table) scroll))))))
     (setf (handbook-chapter app) chapter-id
           (ui-value (widget app :chapters)) chapter-id

@@ -639,10 +639,10 @@
   "Build the retained IDE Context Drawer (Outline, Xref, Macroexpand, Diagnostics, System Browser, LSP)."
   (let* ((st (%ide-state app))
          (hdr (control app 'ui-label :ide-header :text "IDE · Outline"))
-         (lsp-btn (control app 'help-button :ide-lsp-btn :label "LSP"
+         (lsp-btn (control app 'ui-button :ide-lsp-btn :label "LSP"
                            :hint "Attach/status of async LSP server (e.g. clangd for C files)"
-                           :action (lambda (n) (declare (ignore n)) (ide-attach-lsp app))))
-         (tbl (control app 'viewport-table :ide-table
+                           :on-click (lambda () (ide-attach-lsp app))))
+         (tbl (control app 'ui-table :ide-table :fit-viewport-p t :min-w 240
                        :headers '("Item" "Info")
                        :action (lambda (n) (%ide-handle-drawer-activate app (ui-value n))))))
     (setf (ide-state-drawer-header st) hdr

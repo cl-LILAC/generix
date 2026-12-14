@@ -278,7 +278,7 @@
           (unless (equal lbl (ui-label-text nbtn)) (setf (ui-label-text nbtn) lbl)))))))
 
 ;;; Pin rail button: left-click activates, right-click unpins.
-(defclass pin-button (help-button)
+(defclass pin-button (ui-button)
   ((app :initarg :app :reader pin-button-app)
    (pin :initarg :pin :reader pin-button-pin)))
 
@@ -302,7 +302,7 @@
 (defmethod ui-render ((node pin-button) canvas theme root)
   (let* ((x (ui-draw-x node root)) (y (ui-draw-y node root)) (w (ui-w node)) (h (ui-h node))
          (slim (rail-slim-p (pin-button-app node)))
-         (pressed (generix.ui::pressed-p node))
+         (pressed (ui-pressed-p node))
          (hovered (eq node (ui-hovered-node root)))
          (ramp (if hovered (theme-active-ramp theme) (theme-chrome-ramp theme)))
          (icon-id (or (workbench-pin-icon (pin-button-pin node)) :pin)))
@@ -316,7 +316,7 @@
         (let ((room (if (draw-workbench-icon canvas icon-id (+ x 4)
                                              (+ y (floor (- h 14) 2)) :size 14)
                         18 0)))
-          (generix.ui::with-widget-clip (canvas (+ x 3) (+ y 2) (max 0 (- w 6)) (max 0 (- h 4)))
+          (with-widget-clip (canvas (+ x 3) (+ y 2) (max 0 (- w 6)) (max 0 (- h 4)))
             (canvas-draw-text canvas (ui-label-text node) (+ x 4 room)
                               (+ y (max 1 (floor (- h 13) 2)))
                               (bevel-ramp-fg ramp) :font :ui-small))))))

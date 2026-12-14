@@ -20,7 +20,7 @@
   scroll                  ; ui-scroll-view
   sections                ; alist ((:fonts . card) (:layout . card) ...)
   preview                 ; font-preview-card
-  summary-badge           ; toolbar-badge in header bar
+  summary-badge           ; ui-badge in header bar
   ;; Dynamic value labels / inputs refreshed on change
   ui-size-lbl
   code-size-lbl
@@ -188,7 +188,7 @@
          (ls-px (%current-element-font-size app :lisp-shell)))
     (canvas-fill-bevel-rect canvas x y w h (theme-well-base theme)
                             (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 2 :sunken-p t)
-    (generix.ui::with-widget-clip (canvas (+ x 6) (+ y 4) (max 0 (- w 12)) (max 0 (- h 8)))
+    (with-widget-clip (canvas (+ x 6) (+ y 4) (max 0 (- w 12)) (max 0 (- h 8)))
       (let* ((cy (+ y 8))
              (ui-line (format nil "UI Chrome (~Dpx, ~A) · Buttons, Rail, Headers & Tables"
                               ui-px (if generix.canvas:*ui-font-use-mono-p* "Mono" "Sans")))
@@ -235,9 +235,10 @@
             (setf (ui-label-text (settings-state-side2-size-lbl st))
                   (if (integerp s2) (format nil "~Dpx" s2) "AUTO"))))
         (when (settings-state-mcp-status-lbl st)
-          (let ((running (and (fboundp 'workbench-mcp-running-p) (workbench-mcp-running-p))))
-            (setf (ui-label-text (settings-state-mcp-status-lbl st))
-                  (if running "RUNNING" "STOPPED"))))
+          (let ((running (and (fboundp 'workbench-mcp-running-p) (workbench-mcp-running-p)))
+                (lbl (settings-state-mcp-status-lbl st)))
+            (setf (ui-badge-color-role lbl) (if running :ok :muted)
+                  (ui-label-text lbl) (if running "RUNNING" "STOPPED"))))
         (when (settings-state-summary-badge st)
           (setf (ui-label-text (settings-state-summary-badge st))
                 (format nil "UI ~D · Ed ~D · Note ~D · REPL ~D · glish ~D"
@@ -282,45 +283,45 @@
 (defun %section-heading (title subtitle)
   (make-instance 'ui-hstack :padding 0 :gap 8 :children
     (list (make-instance 'ui-label :text title :font :ui-bold)
-          (make-instance 'ui-label :text subtitle :font :ui-small :weight 1))))
+          (make-instance 'ui-label :text subtitle :font :ui-small :color-role :muted :weight 1))))
 
 (defun %font-stepper-row (app element title id-prefix min-px max-px)
-  (let* ((val-lbl (control app 'toolbar-badge (intern (format nil "~A-VAL" id-prefix) :keyword)
+  (let* ((val-lbl (control app 'ui-badge (intern (format nil "~A-VAL" id-prefix) :keyword)
                            :text (format nil "~Dpx" (%current-element-font-size app element))
-                           :min-w 54))
-         (dec-btn (control app 'help-button (intern (format nil "~A-DEC" id-prefix) :keyword)
+                           :min-w 54 :font :ui))
+         (dec-btn (control app 'ui-button (intern (format nil "~A-DEC" id-prefix) :keyword)
                            :label "-" :min-w 28
                            :hint (format nil "Decrease ~A font size (min ~Dpx)" title min-px)
-                           :action (lambda (n) (declare (ignore n))
-                                     (workbench-set-font-size app element
-                                                              (1- (%current-element-font-size app element)))
-                                     (generix.jewel:jewel-sound :click))))
-         (inc-btn (control app 'help-button (intern (format nil "~A-INC" id-prefix) :keyword)
+                           :on-click (lambda ()
+                                       (workbench-set-font-size app element
+                                                                (1- (%current-element-font-size app element)))
+                                       (generix.jewel:jewel-sound :click))))
+         (inc-btn (control app 'ui-button (intern (format nil "~A-INC" id-prefix) :keyword)
                            :label "+" :min-w 28
                            :hint (format nil "Increase ~A font size (max ~Dpx)" title max-px)
-                           :action (lambda (n) (declare (ignore n))
-                                     (workbench-set-font-size app element
-                                                              (1+ (%current-element-font-size app element)))
-                                     (generix.jewel:jewel-sound :click))))
-         (rst-btn (control app 'help-button (intern (format nil "~A-RST" id-prefix) :keyword)
+                           :on-click (lambda ()
+                                       (workbench-set-font-size app element
+                                                                (1+ (%current-element-font-size app element)))
+                                       (generix.jewel:jewel-sound :click))))
+         (rst-btn (control app 'ui-button (intern (format nil "~A-RST" id-prefix) :keyword)
                            :label "13px" :min-w 44
                            :hint (format nil "Reset ~A font size to 13px" title)
-                           :action (lambda (n) (declare (ignore n))
-                                     (workbench-set-font-size app element 13)
-                                     (generix.jewel:jewel-sound :click)))))
+                           :on-click (lambda ()
+                                       (workbench-set-font-size app element 13)
+                                       (generix.jewel:jewel-sound :click)))))
     (values (%setting-row title dec-btn val-lbl inc-btn rst-btn
-                          (make-instance 'ui-label :text (format nil "(~D-~Dpx)" min-px max-px) :font :ui-small))
+                          (make-instance 'ui-label :text (format nil "(~D-~Dpx)" min-px max-px)
+                                         :font :ui-small :color-role :muted))
             val-lbl)))
 
 (defun %choice-btn (app id label active-fn on-click &optional hint)
-  (control app 'state-button id :label label :hint (or hint label)
-           :active active-fn
-           :action (lambda (n)
-                     (declare (ignore n))
-                     (funcall on-click)
-                     (%invalidate-workbench-layout app)
-                     (%refresh-settings-ui app)
-                     (generix.jewel:jewel-sound :click))))
+  (control app 'ui-button id :label label :hint (or hint label)
+           :active-fn active-fn
+           :on-click (lambda ()
+                       (funcall on-click)
+                       (%invalidate-workbench-layout app)
+                       (%refresh-settings-ui app)
+                       (generix.jewel:jewel-sound :click))))
 
 (defun %save-all-settings (app)
   (save-workbench-state app)
@@ -377,7 +378,7 @@
                                                 (lambda () (setf (setting-value :ui-font-mode :by :workbench) :mono))
                                                 "Uniform monospace everywhere")))))
                        ;; 2. Layout & Chrome section
-                       (prose-lbl (control app 'toolbar-badge :set-prose-val :text "760px" :min-w 58))
+                       (prose-lbl (control app 'ui-badge :set-prose-val :text "760px" :min-w 58 :font :ui))
                        (layout-card
                          (make-instance 'settings-section-card :id :settings-sec-layout
                            :title "Layout & Chrome" :accent #x7AA2F7FF
@@ -429,8 +430,8 @@
                        ;; 3. Editor & Notes section
                        (notes-dir-in (control app 'ui-text-input :set-notes-dir-input
                                               :value (namestring *notes-dir*) :weight 1))
-                       (idle-sync-lbl (control app 'toolbar-badge :set-idle-sync-val :text "10s" :min-w 54))
-                       (max-sync-lbl (control app 'toolbar-badge :set-max-sync-val :text "10m" :min-w 54))
+                       (idle-sync-lbl (control app 'ui-badge :set-idle-sync-val :text "10s" :min-w 54 :font :ui))
+                       (max-sync-lbl (control app 'ui-badge :set-max-sync-val :text "10m" :min-w 54 :font :ui))
                        (editor-card
                          (make-instance 'settings-section-card :id :settings-sec-editor
                            :title "Editor & Notes" :accent #xE5B567FF
@@ -493,9 +494,9 @@
                                           :weight 1))
                        (logd-in (control app 'ui-text-input :set-logd-input
                                          :value (effective-logd-socket-path) :weight 1))
-                       (log-tail-lbl (control app 'toolbar-badge :set-log-tail-val :text "1000ms" :min-w 68))
-                       (log-rows-lbl (control app 'toolbar-badge :set-log-rows-val :text "400 rows" :min-w 76))
-                       (mcp-lbl (control app 'toolbar-badge :set-mcp-status :text "STOPPED" :min-w 76))
+                       (log-tail-lbl (control app 'ui-badge :set-log-tail-val :text "1000ms" :min-w 68 :font :ui))
+                       (log-rows-lbl (control app 'ui-badge :set-log-rows-val :text "400 rows" :min-w 76 :font :ui))
+                       (mcp-lbl (control app 'ui-badge :set-mcp-status :text "STOPPED" :min-w 76 :font :ui))
                        (shells-card
                          (make-instance 'settings-section-card :id :settings-sec-shells
                            :title "glish & Logs" :accent #x52D17AFF
@@ -624,33 +625,33 @@
                                    (%choice-btn app :set-sounds-off "OFF"
                                                 (lambda () (null (setting-value :ui-sounds)))
                                                 (lambda () (setf (setting-value :ui-sounds :by :workbench) nil)))))))
-                       ;; Category filter strip (uses state-button, never ui-tab-view)
+                       ;; Category filter strip (uses ui-button :active-fn, never ui-tab-view)
                        (cat-bar
                          (make-instance 'ui-hstack :padding 2 :gap 4 :children
-                           (list (control app 'state-button :set-cat-all :label "All"
+                           (list (control app 'ui-button :set-cat-all :label "All"
                                           :hint "Show all Super-Workbench setting sections"
-                                          :active (lambda () (eq (settings-state-category st) :all))
-                                          :action (lambda (n) (declare (ignore n)) (%set-settings-category app :all)))
-                                 (control app 'state-button :set-cat-fonts :label "Fonts"
+                                          :active-fn (lambda () (eq (settings-state-category st) :all))
+                                          :on-click (lambda () (%set-settings-category app :all)))
+                                 (control app 'ui-button :set-cat-fonts :label "Fonts"
                                           :hint "Show Typography & Font Sizes section"
-                                          :active (lambda () (eq (settings-state-category st) :fonts))
-                                          :action (lambda (n) (declare (ignore n)) (%set-settings-category app :fonts)))
-                                 (control app 'state-button :set-cat-layout :label "Layout"
+                                          :active-fn (lambda () (eq (settings-state-category st) :fonts))
+                                          :on-click (lambda () (%set-settings-category app :fonts)))
+                                 (control app 'ui-button :set-cat-layout :label "Layout"
                                           :hint "Show Layout & Chrome section"
-                                          :active (lambda () (eq (settings-state-category st) :layout))
-                                          :action (lambda (n) (declare (ignore n)) (%set-settings-category app :layout)))
-                                 (control app 'state-button :set-cat-editor :label "Editor & Notes"
+                                          :active-fn (lambda () (eq (settings-state-category st) :layout))
+                                          :on-click (lambda () (%set-settings-category app :layout)))
+                                 (control app 'ui-button :set-cat-editor :label "Editor & Notes"
                                           :hint "Show Editor & Notes section"
-                                          :active (lambda () (eq (settings-state-category st) :editor))
-                                          :action (lambda (n) (declare (ignore n)) (%set-settings-category app :editor)))
-                                 (control app 'state-button :set-cat-shells :label "glish & Logs"
+                                          :active-fn (lambda () (eq (settings-state-category st) :editor))
+                                          :on-click (lambda () (%set-settings-category app :editor)))
+                                 (control app 'ui-button :set-cat-shells :label "glish & Logs"
                                           :hint "Show glish & Logs section"
-                                          :active (lambda () (eq (settings-state-category st) :shells))
-                                          :action (lambda (n) (declare (ignore n)) (%set-settings-category app :shells)))
-                                 (control app 'state-button :set-cat-theme :label "Theme"
+                                          :active-fn (lambda () (eq (settings-state-category st) :shells))
+                                          :on-click (lambda () (%set-settings-category app :shells)))
+                                 (control app 'ui-button :set-cat-theme :label "Theme"
                                           :hint "Show Theme, Motion & Sound section"
-                                          :active (lambda () (eq (settings-state-category st) :theme))
-                                          :action (lambda (n) (declare (ignore n)) (%set-settings-category app :theme))))))
+                                          :active-fn (lambda () (eq (settings-state-category st) :theme))
+                                          :on-click (lambda () (%set-settings-category app :theme))))))
                        (cards-stack
                          (make-instance 'ui-vstack :padding 6 :gap 8
                            :children (list fonts-card layout-card editor-card shells-card theme-card)))
@@ -684,8 +685,8 @@
                     :children (list cat-bar scroll)))))))))))
 
 (defun build-settings-header (app)
-  (let* ((summary (control app 'toolbar-badge :settings-font-summary
-                           :text "UI 13 · Ed 13 · Note 13 · REPL 13 · glish 13" :min-w 230))
+  (let* ((summary (control app 'ui-badge :settings-font-summary
+                           :text "UI 13 · Ed 13 · Note 13 · REPL 13 · glish 13" :min-w 230 :font :ui))
          (st (%get-settings-state app)))
     (when st (setf (settings-state-summary-badge st) summary))
     (make-instance 'ui-hstack :padding 0 :gap 4
