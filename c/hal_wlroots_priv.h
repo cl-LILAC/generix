@@ -11,7 +11,7 @@
 
 #define MAX_OUTPUTS  HAL_MAX_OUTPUTS
 #define MAX_SURFACES 256u
-#define MAX_TEXTURES 128u
+#define MAX_TEXTURES 512u
 #define MAX_CTRL_Q   2048u
 
 /* --------------------------------------------------------------------------
@@ -76,6 +76,8 @@ struct hal_surface_slot {
     struct wl_listener       xw_focus_in;
     bool                     client_decorated;
     struct wl_listener       set_decorations;
+    uint32_t                 last_buf_w;
+    uint32_t                 last_buf_h;
     bool                     xw_has_pos;
     bool                     xw_has_size;
     int16_t                  xw_x;
@@ -117,6 +119,21 @@ struct hal_texture_slot {
     uint8_t               *argb_pixels; /* Protected by tex_lock */
     struct hal_wlr_buffer *wlr_buf;     /* Owned by Tier 0 thread */
     bool                   dirty;
+    bool                   dirty_box_valid;
+    uint32_t               dirty_x0;
+    uint32_t               dirty_y0;
+    uint32_t               dirty_x1;
+    uint32_t               dirty_y1;
+};
+
+struct hal_tex_update {
+    struct hal_wlr_buffer *old_buf;
+    struct hal_wlr_buffer *new_buf;
+    uint8_t               *old_pixels;
+    uint32_t               dx0, dy0, dx1, dy1;
+    uint32_t               width, height;
+    bool                   dirty_box_valid;
+    bool                   destroyed;
 };
 
 struct hal_keyboard {
@@ -181,9 +198,16 @@ struct hal_ctx {
     ctrl_msg_t       ctrl_q[MAX_CTRL_Q];
     uint32_t         ctrl_head;
     uint32_t         ctrl_tail;
+    _Atomic bool     tex_refresh_pending;
+    _Atomic bool     frame_commit_pending;
 
-    /* Texture pixel upload lock */
+    /* Frame swap reader synchronization & snapshot (eliminates double-buffer race) */
+    pthread_mutex_t  swap_lock;
+    hal_draw_op_t    frame_ops_snap[HAL_MAX_DRAW_OPS]; /* Owned by Tier 0 thread */
+
+    /* Texture pixel upload lock & Tier 0 update scratch */
     pthread_mutex_t  tex_lock;
+    struct hal_tex_update tex_updates[MAX_TEXTURES];   /* Owned by Tier 0 thread */
 
     /* Frame capture handshake */
     pthread_mutex_t  cap_lock;
@@ -307,6 +331,8 @@ static inline uint32_t handle_gen(hal_handle_t h) {
 void hal_priv_render_output_slot(struct hal_output_slot *oslot);
 int hal_priv_on_headless_timer(void *data);
 void hal_priv_drop_scene_buffers(hal_ctx_t *ctx);
+void hal_priv_refresh_textures(hal_ctx_t *ctx);
+void hal_priv_handle_frame_commit(hal_ctx_t *ctx);
 void hal_priv_scene_command(hal_ctx_t *ctx, ctrl_msg_t msg);
 
 /* Output discovery and configuration */
@@ -331,6 +357,7 @@ void hal_priv_input_command(hal_ctx_t *ctx, ctrl_msg_t msg);
 void hal_priv_ring_push_string(hal_event_ring_t *ring, const char *s,
                               uint32_t *out_off, uint32_t *out_len);
 bool hal_priv_ring_push_event(hal_ctx_t *ctx, const hal_event_t *ev);
+void hal_priv_signal_ctrl(hal_ctx_t *ctx);
 void hal_priv_push_ctrl(hal_ctx_t *ctx, ctrl_msg_t msg);
 struct hal_surface_slot *hal_priv_find_surface(hal_ctx_t *ctx, hal_handle_t h);
 

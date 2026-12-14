@@ -248,6 +248,12 @@ TYPED-ARGS is a list of (VAR PRESENTATION-TYPE)."
 (defvar *setting-change-hook* nil
   "Optional global callback (FN NAME NEW-VAL BY) invoked after (SETF SETTING-VALUE) for auto-persistence.")
 
+(defun %observer-fn (entry)
+  (if (consp entry) (cdr entry) entry))
+
+(defun %observer-key (entry)
+  (if (consp entry) (car entry) entry))
+
 (defun (setf setting-value) (new-val name &key (by :user))
   (let ((desc (or (find-setting name)
                   (error "Unknown setting: ~S" name))))
@@ -257,16 +263,40 @@ TYPED-ARGS is a list of (VAR PRESENTATION-TYPE)."
     (setf (%setting-value desc) new-val
           (%setting-modified-by desc) by)
     (dolist (obs (%setting-observers desc))
-      (ignore-errors (funcall obs name new-val)))
+      (ignore-errors (funcall (%observer-fn obs) name new-val)))
     (when (and (functionp *setting-change-hook*)
                (not (member by '(:config :default))))
       (ignore-errors (funcall *setting-change-hook* name new-val by)))
     new-val))
 
-(defun register-setting-observer (name fn)
-  (let ((desc (or (find-setting name)
-                  (error "Unknown setting: ~S" name))))
-    (pushnew fn (%setting-observers desc))
+(defun register-setting-observer (name fn &key key)
+  "Register observer FN for setting NAME, deduplicating by KEY (when supplied),
+by symbol identity, by named-function symbol, or by EQL function identity."
+  (let* ((desc (or (find-setting name)
+                   (error "Unknown setting: ~S" name)))
+         (eff-key (or key
+                      (when (symbolp fn) fn)
+                      (when (functionp fn)
+                        (multiple-value-bind (lam closure-p fn-name)
+                            (function-lambda-expression fn)
+                          (declare (ignore lam closure-p))
+                          (when (and fn-name (symbolp fn-name))
+                            fn-name)))
+                      fn))
+         (obs (%setting-observers desc))
+         (existing (find eff-key obs :key #'%observer-key :test #'equal)))
+    (cond
+      (existing
+       (if (consp existing)
+           (setf (cdr existing) fn)
+           (setf (%setting-observers desc)
+                 (cons (if (eq eff-key fn) fn (cons eff-key fn))
+                       (remove existing obs :test #'eq :count 1)))))
+      (t
+       (push (if (or key (not (eq eff-key fn)))
+                 (cons eff-key fn)
+                 fn)
+             (%setting-observers desc))))
     fn))
 
 ;;; ---------------------------------------------------------------------------
@@ -309,8 +339,38 @@ CONSTRUCTOR-BODY should return an application object implementing APPLICATION-PR
   ((name :initarg :name :reader keymap-name)
    (documentation :initarg :documentation :reader keymap-documentation)
    (bindings :initform (make-hash-table :test #'equal) :reader keymap-bindings)
+   (fast-bindings :initform (make-hash-table :test #'eql) :accessor %keymap-fast-bindings)
    (default-bindings :initform (make-hash-table :test #'equal) :reader keymap-default-bindings)
    (source-location :initarg :source-location :reader keymap-source-location)))
+
+(declaim (inline %pack-key-chord))
+(defun %pack-key-chord (mods keysym)
+  "Pack (MODS, KEYSYM) into a single fixnum for 0-cons EQL lookup, or NIL if non-standard."
+  (cond
+    ((and (typep mods 'fixnum) (typep keysym 'fixnum)
+          (<= 0 (the fixnum mods) #xFFFFFFF)
+          (<= 0 (the fixnum keysym) #xFFFFFFFF))
+     (logior (ash (the (unsigned-byte 28) mods) 32)
+             (the (unsigned-byte 32) keysym)))
+    ((and (eq mods :any) (typep keysym 'fixnum)
+          (<= 0 (the fixnum keysym) #xFFFFFFFF))
+     (lognot (the (unsigned-byte 32) keysym)))
+    (t nil)))
+
+(defun %rebuild-fast-bindings (km)
+  (let* ((tbl (keymap-bindings km))
+         (fast (make-hash-table :test #'eql :size (max 16 (hash-table-count tbl)))))
+    (maphash (lambda (k v)
+               (when (consp k)
+                 (let ((pk (%pack-key-chord (car k) (cdr k))))
+                   (when pk (setf (gethash pk fast) v)))))
+             tbl)
+    (setf (slot-value km 'fast-bindings) fast)
+    fast))
+
+(defmethod update-instance-for-redefined-class :after ((km keymap-descriptor) added discarded plist &rest initargs)
+  (declare (ignore added discarded plist initargs))
+  (%rebuild-fast-bindings km))
 
 (defun %register-keymap (name doc source-path)
   (let ((existing (gethash name *keymaps*)))
@@ -339,8 +399,14 @@ MODS is an integer modifier bitmask (or :ANY). KEYSYM is an XKB keysym integer o
                 (or (find-keymap keymap)
                     (error "Unknown keymap: ~S" keymap))))
         (ks (if (characterp keysym) (char-code keysym) keysym)))
-    (setf (gethash (cons mods ks) (keymap-bindings km))
-          (cons command arg))
+    (let ((val (cons command arg)))
+      (setf (gethash (cons mods ks) (keymap-bindings km)) val)
+      (let ((pk (%pack-key-chord mods ks)))
+        (when pk
+          (let ((fast (if (slot-boundp km 'fast-bindings)
+                          (%keymap-fast-bindings km)
+                          (%rebuild-fast-bindings km))))
+            (setf (gethash pk fast) val)))))
     km))
 
 (defun bind-prefix (keymap mods keysym sub-keymap)
@@ -354,6 +420,9 @@ MODS is an integer modifier bitmask (or :ANY). KEYSYM is an XKB keysym integer o
                 (find-keymap keymap)))
         (ks (if (characterp keysym) (char-code keysym) keysym)))
     (when km
+      (let ((pk (%pack-key-chord mods ks)))
+        (when (and pk (slot-boundp km 'fast-bindings))
+          (remhash pk (%keymap-fast-bindings km))))
       (remhash (cons mods ks) (keymap-bindings km)))))
 
 (defun format-key-chord (mods keysym)
@@ -395,14 +464,29 @@ Returns (VALUES COMMAND ARG FOUND-P). Prefix chords return (VALUES :PREFIX SUB-K
                 keymap
                 (find-keymap keymap))))
     (when km
-      (let ((tbl (keymap-bindings km)))
-        (multiple-value-bind (entry hit) (gethash (cons mods keysym) tbl)
-          (if hit
-              (values (car entry) (cdr entry) t)
-              (multiple-value-bind (any-entry any-hit) (gethash (cons :any keysym) tbl)
-                (if any-hit
-                    (values (car any-entry) (cdr any-entry) t)
-                    (values nil nil nil)))))))))
+      (let ((pk (%pack-key-chord mods keysym)))
+        (if pk
+            (let ((fast (if (slot-boundp km 'fast-bindings)
+                            (%keymap-fast-bindings km)
+                            (%rebuild-fast-bindings km))))
+              (multiple-value-bind (entry hit) (gethash pk fast)
+                (if hit
+                    (values (car entry) (cdr entry) t)
+                    (let ((any-pk (%pack-key-chord :any keysym)))
+                      (if any-pk
+                          (multiple-value-bind (any-entry any-hit) (gethash any-pk fast)
+                            (if any-hit
+                                (values (car any-entry) (cdr any-entry) t)
+                                (values nil nil nil)))
+                          (values nil nil nil))))))
+            (let ((tbl (keymap-bindings km)))
+              (multiple-value-bind (entry hit) (gethash (cons mods keysym) tbl)
+                (if hit
+                    (values (car entry) (cdr entry) t)
+                    (multiple-value-bind (any-entry any-hit) (gethash (cons :any keysym) tbl)
+                      (if any-hit
+                          (values (car any-entry) (cdr any-entry) t)
+                          (values nil nil nil)))))))))))
 
 (defmacro define-keymap (name docstring &body bindings)
   "Define a live, introspectable keymap with initial (MODS KEYSYM COMMAND &OPTIONAL ARG) entries.
