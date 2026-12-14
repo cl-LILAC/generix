@@ -1997,35 +1997,108 @@ terminal has a grid to paint."
               (funcall (term-on-input node) sent problem))
             sent))))))
 
-(defun %side2-blend-selection-rect (canvas x y w h rgba)
-  "Alpha-blend selection tint RGBA (38% opacity) over CANVAS pixels in [X,Y,W,H]."
-  (declare (type fixnum x y w h)
+(defun side2-terminal-screen-text (terminal)
+  "Extract the full visible screen text of attached TERMINAL, trimming trailing blank lines."
+  (when (and terminal (side2-terminal-attached-p terminal))
+    (multiple-value-bind (cols rows) (side2-terminal-geometry terminal)
+      (declare (ignore cols))
+      (when (plusp rows)
+        (let ((lines (loop for r from 0 below rows
+                           collect (or (side2-terminal-row-text terminal r) ""))))
+          ;; Drop trailing blank lines so Copy Mode lands right on the last live output.
+          (loop while (and lines (zerop (length (car (last lines)))))
+                do (setf lines (butlast lines)))
+          (with-output-to-string (out)
+            (loop for (line . more) on lines
+                  do (write-string line out)
+                     (when more (write-char #\Newline out)))))))))
+
+(defun side2-terminal-copy-screen (node &optional engine)
+  "Copy NODE's full visible terminal text straight to the Wayland clipboard."
+  (let* ((terminal (term-terminal node))
+         (text (side2-terminal-screen-text terminal)))
+    (when (and (stringp text) (plusp (length text)))
+      (let ((eng (%side2-resolve-engine engine)))
+        (when (and eng (generix.tier1:engine-backend eng))
+          (generix.hal:backend-clipboard-set (generix.tier1:engine-backend eng) text)))
+      text)))
+
+(defun default-side2-copy-mode (terminal text)
+  "Open TEXT from TERMINAL in a read-only Super-Workbench Editor buffer for Vim/Evil copy."
+  (let* ((session (and (boundp 'generix.session:*active-session*)
+                       (symbol-value 'generix.session:*active-session*)))
+         (wb-win (and session (fboundp 'generix.session:session-workbench-win)
+                      (ignore-errors (funcall 'generix.session:session-workbench-win session))))
+         (wb-app (and wb-win (native-window-live-p wb-win) (native-window-app wb-win)))
+         (wb-pkg (find-package "GENERIX.WORKBENCH"))
+         (sel-buf (and wb-pkg (find-symbol "SELECT-BUFFER" wb-pkg)))
+         (sel-mode (and wb-pkg (find-symbol "SELECT-MODE" wb-pkg)))
+         (name (format nil "*side2-copy: ~A*"
+                       (or (and (fboundp 'terminal-name) (funcall 'terminal-name terminal))
+                           (format nil "#~D" (side2-object-id terminal))))))
+    (cond
+      ((and wb-app sel-buf (fboundp sel-buf) sel-mode (fboundp sel-mode))
+       (let* ((buf (generix.editor:make-editor-buffer :name name :text (or text "") :syntax :plain))
+              (nlines (length (generix.editor:buffer-lines buf))))
+         (when (plusp nlines)
+           (setf (generix.editor:buffer-cursor-line buf) (1- nlines)
+                 (generix.editor:buffer-cursor-col buf) 0))
+         (funcall sel-buf wb-app buf)
+         (funcall sel-mode wb-app :code)
+         buf))
+      (t
+       ;; Fallback when Workbench is not open: copy the full screen directly to clipboard.
+       (let ((eng (%side2-resolve-engine)))
+         (when (and eng (generix.tier1:engine-backend eng) (stringp text) (plusp (length text)))
+           (generix.hal:backend-clipboard-set (generix.tier1:engine-backend eng) text)))
+       text))))
+
+(defvar *side2-copy-mode-fn* 'default-side2-copy-mode
+  "Function of (TERMINAL TEXT) invoked by Ctrl+Shift+E Copy Mode on UI-SIDE2-TERMINAL.")
+
+(defun side2-terminal-open-copy-mode (node)
+  "Snapshot NODE's terminal text into Copy Mode (Super-Workbench Editor by default)."
+  (let ((terminal (term-terminal node)))
+    (when (and terminal (side2-terminal-attached-p terminal) *side2-copy-mode-fn*)
+      (let ((text (or (side2-terminal-screen-text terminal) "")))
+        (%side2-term-clear-selection node)
+        (funcall *side2-copy-mode-fn* terminal text)))))
+
+(defun %side2-blend-selection-rect-phys (canvas px0 py0 pw ph rgba)
+  "Alpha-blend selection tint RGBA (38% opacity) over physical CANVAS pixels [PX0,PY0,PW,PH]."
+  (declare (type fixnum px0 py0 pw ph)
            (type (unsigned-byte 32) rgba))
-  (when (and (plusp w) (plusp h))
-    (multiple-value-bind (cl ct cr cb) (generix.canvas::%clip-bounds canvas)
-      (let* ((x0 (max 0 cl x))
-             (y0 (max 0 ct y))
-             (x1 (min (canvas-width canvas) cr (+ x w)))
-             (y1 (min (canvas-height canvas) cb (+ y h)))
-             (cw (canvas-width canvas))
-             (sap (canvas-sap canvas))
-             (sr (ldb (byte 8 24) rgba))
-             (sg (ldb (byte 8 16) rgba))
-             (sb (ldb (byte 8 8) rgba)))
-        (when (and (< x0 x1) (< y0 y1))
-          (loop for py fixnum from y0 below y1
-                for row-off fixnum = (* py cw 4)
-                do (loop for px fixnum from x0 below x1
-                         for off fixnum = (+ row-off (* px 4))
-                         for dst of-type (unsigned-byte 32) = (sb-sys:sap-ref-32 sap off)
-                         for db = (ldb (byte 8 0) dst)
-                         for dg = (ldb (byte 8 8) dst)
-                         for dr = (ldb (byte 8 16) dst)
-                         for nb = (ash (+ (* db 158) (* sb 98)) -8)
-                         for ng = (ash (+ (* dg 158) (* sg 98)) -8)
-                         for nr = (ash (+ (* dr 158) (* sr 98)) -8)
-                         do (setf (sb-sys:sap-ref-32 sap off)
-                                  (logior #xFF000000 (ash nr 16) (ash ng 8) nb)))))))))
+  (when (and (plusp pw) (plusp ph))
+    (let* ((sfp (generix.canvas:canvas-scale-fp canvas))
+           (hi-p (> sfp generix.canvas:+canvas-scale-fp-one+))
+           (phys-w (generix.canvas:canvas-pixel-width canvas))
+           (phys-h (generix.canvas:canvas-pixel-height canvas))
+           (sap (canvas-sap canvas))
+           (sr (ldb (byte 8 24) rgba))
+           (sg (ldb (byte 8 16) rgba))
+           (sb (ldb (byte 8 8) rgba)))
+      (multiple-value-bind (cl ct cr cb)
+          (if hi-p
+              (generix.canvas::%physical-clip-bounds canvas)
+              (generix.canvas::%clip-bounds canvas))
+        (let* ((x0 (max 0 cl px0))
+               (y0 (max 0 ct py0))
+               (x1 (min phys-w cr (+ px0 pw)))
+               (y1 (min phys-h cb (+ py0 ph))))
+          (when (and (< x0 x1) (< y0 y1))
+            (loop for py fixnum from y0 below y1
+                  for row-off fixnum = (* py phys-w 4)
+                  do (loop for px fixnum from x0 below x1
+                           for off fixnum = (+ row-off (* px 4))
+                           for dst of-type (unsigned-byte 32) = (sb-sys:sap-ref-32 sap off)
+                           for db = (ldb (byte 8 0) dst)
+                           for dg = (ldb (byte 8 8) dst)
+                           for dr = (ldb (byte 8 16) dst)
+                           for nb = (ash (+ (* db 158) (* sb 98)) -8)
+                           for ng = (ash (+ (* dg 158) (* sg 98)) -8)
+                           for nr = (ash (+ (* dr 158) (* sr 98)) -8)
+                           do (setf (sb-sys:sap-ref-32 sap off)
+                                    (logior #xFF000000 (ash nr 16) (ash ng 8) nb))))))))))
 
 (defun %side2-paint-selection (node canvas theme)
   (let* ((key (term-key node))
@@ -2035,8 +2108,16 @@ terminal has a grid to paint."
          (cell-h (aref key +tk-cell-h+))
          (gx (aref key +tk-grid-x+))
          (gy (aref key +tk-grid-y+))
+         (vtop (aref key +tk-top+))
+         (sfp (generix.canvas:canvas-scale-fp canvas))
+         (hi-p (> sfp generix.canvas:+canvas-scale-fp-one+))
+         (sgx (if hi-p (generix.canvas:canvas-scale-px gx sfp) gx))
+         (sgy (if hi-p (generix.canvas:canvas-scale-px gy sfp) gy))
+         (svtop (if hi-p (generix.canvas:canvas-scale-px vtop sfp) vtop))
+         (scw (if hi-p (max 1 (generix.canvas:canvas-scale-px cell-w sfp)) cell-w))
+         (sch (if hi-p (max 1 (generix.canvas:canvas-scale-px cell-h sfp)) cell-h))
          (tint (bevel-ramp-base (theme-active-ramp theme))))
-    (when (and (plusp cols) (plusp rows) (plusp cell-w) (plusp cell-h))
+    (when (and (plusp cols) (plusp rows) (plusp scw) (plusp sch))
       (multiple-value-bind (sr sc er ec) (%side2-term-normalize-selection node)
         (setf sr (max 0 (min (1- rows) sr))
               er (max 0 (min (1- rows) er))
@@ -2045,13 +2126,16 @@ terminal has a grid to paint."
         (loop for r from sr to er
               for start-c = (if (= r sr) sc 0)
               for end-c = (if (= r er) ec (1- cols))
-              when (<= start-c end-c)
-                do (%side2-blend-selection-rect
+              for ry0 = (+ sgy (* r sch))
+              for ry1 = (+ ry0 sch)
+              for cy0 = (max svtop ry0)
+              when (and (<= start-c end-c) (< cy0 ry1))
+                do (%side2-blend-selection-rect-phys
                     canvas
-                    (+ gx (* start-c cell-w))
-                    (+ gy (* r cell-h))
-                    (* (1+ (- end-c start-c)) cell-w)
-                    cell-h
+                    (+ sgx (* start-c scw))
+                    cy0
+                    (* (1+ (- end-c start-c)) scw)
+                    (- ry1 cy0)
                     tint))))))
 
 (defmethod ui-render ((node ui-side2-terminal) canvas theme root)
@@ -2273,6 +2357,14 @@ Returns (VALUES resolved-path line col) or NIL."
                (%side2-term-clear-selection node)
                (side2-scroll-terminal terminal :pages (if (= ks #xff55) 1 -1))
                (setf (term-took-input node) t))
+              ;; Ctrl+Shift+E opens Copy Mode (terminal snapshot in Super-Workbench Editor).
+              ((and (= (logand mods #x0d) 5) (member ks '(#x45 #x65)))
+               (side2-terminal-open-copy-mode node)
+               (setf (term-took-input node) t))
+              ;; Ctrl+Shift+Y copies the full visible terminal screen to clipboard.
+              ((and (= (logand mods #x0d) 5) (member ks '(#x59 #x79)))
+               (side2-terminal-copy-screen node)
+               (setf (term-took-input node) t))
               ;; Ctrl+Shift+C and Ctrl+Insert copy the active selection (never send SIGINT).
               ((or (and (= (logand mods #x0d) 5) (member ks '(#x43 #x63)))
                    (and (= (logand mods #x0d) 4) (= ks #xff63)))
@@ -2309,7 +2401,7 @@ Returns (VALUES resolved-path line col) or NIL."
 
 (defmethod ui-pointer-action ((node ui-side2-terminal) (button (eql 272)))
   (declare (ignore node))
-  (values :focus "Drag/2x/3x select · Ctrl+click file:line · Ctrl+Shift+C/V copy/paste"))
+  (values :focus "Ctrl+Shift+E Copy Mode · Ctrl+Shift+Y Copy Screen · Ctrl+Shift+C/V Copy/Paste"))
 
 (defmethod ui-pointer-action ((node ui-side2-terminal) (button (eql 274)))
   (declare (ignore node))

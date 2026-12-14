@@ -2147,7 +2147,57 @@ steps ran while the worker was busy."
             (ui-handle-pointer node :press rx ry 273 0))
           (wait-until "right-click paste" (lambda () (= (1+ pastes) (mock-counter *mock* +pastes+))))
           (check "Right-click with no selection pastes clipboard text"
-            (string= "alpha_beta" (mock-last-paste))))))
+            (string= "alpha_beta" (mock-last-paste))))
+        ;; 5. Ctrl+Shift+Y copies full visible screen text without sending keys
+        (let ((keys-now (mock-counter *mock* +keys+)))
+          (key #x59 5) ; Ctrl+Shift+Y
+          (pump 2)
+          (let ((clip (backend-clipboard-get (session-backend *session*))))
+            (check "Ctrl+Shift+Y copies full visible Side2 terminal screen to clipboard"
+              (and (stringp clip)
+                   (search "hello world from side2" clip)
+                   (search "second line alpha_beta" clip)
+                   (= keys-now (mock-counter *mock* +keys+))))))
+        ;; 6. Ctrl+Shift+E opens keyboard Copy Mode with full terminal snapshot
+        (let ((captured nil)
+              (keys-now (mock-counter *mock* +keys+)))
+          (let ((mc::*side2-copy-mode-fn* (lambda (term txt) (setf captured (list term txt)))))
+            (key #x45 5) ; Ctrl+Shift+E
+            (pump 2))
+          (check "Ctrl+Shift+E invokes Copy Mode with terminal snapshot without sending keys"
+            (and (eq terminal (first captured))
+                 (stringp (second captured))
+                 (search "hello world from side2" (second captured))
+                 (search "second line alpha_beta" (second captured))
+                 (= keys-now (mock-counter *mock* +keys+)))))
+        ;; 7. HiDPI 2x selection highlight lands at scaled physical coordinates, not 1x logical Y
+        (let* ((hi-canvas (generix.canvas:make-rgba-canvas
+                           (canvas-width (native-window-canvas *win*))
+                           (canvas-height (native-window-canvas *win*))
+                           :scale-fp (* 2 generix.canvas:+canvas-scale-fp-one+)))
+               (gx-phys (* 2 (aref key-arr mc::+tk-grid-x+)))
+               (gy-phys (* 2 (aref key-arr mc::+tk-grid-y+)))
+               (cw-phys (* 2 cw))
+               (ch-phys (* 2 ch))
+               (pw (generix.canvas:canvas-pixel-width hi-canvas)))
+          (unwind-protect
+               (progn
+                 (generix.canvas:canvas-clear hi-canvas #x101010FF)
+                 (setf (mc::term-sel-active node) t
+                       (mc::term-sel-r0 node) 2 (mc::term-sel-c0 node) 0
+                       (mc::term-sel-r1 node) 2 (mc::term-sel-c1 node) 4)
+                 (mc::%side2-paint-selection node hi-canvas (generix.theme:active-theme))
+                 (let* ((sap (generix.canvas:canvas-sap hi-canvas))
+                        (hit-x (+ gx-phys (floor cw-phys 2)))
+                        (hit-y (+ gy-phys (* 2 ch-phys) (floor ch-phys 2)))
+                        (miss-y (+ (aref key-arr mc::+tk-grid-y+) (* 2 ch) (floor ch 2)))
+                        (hit-px (sb-sys:sap-ref-32 sap (* 4 (+ hit-x (* hit-y pw)))))
+                        (miss-px (sb-sys:sap-ref-32 sap (* 4 (+ hit-x (* miss-y pw))))))
+                   (check "HiDPI 2x selection highlight paints at scaled physical Y, not unscaled logical Y"
+                     (and (/= hit-px #xFF101010)
+                          (= miss-px #xFF101010)))))
+            (setf (mc::term-sel-active node) nil)
+            (generix.canvas:destroy-rgba-canvas hi-canvas)))))
     (check "Input to an exited or detached terminal is refused before anything is sent"
       (let ((keys (mock-counter *mock* +keys+)) (other (side2-find-terminal (daemon) 2)))
         (and (null (side2-send-terminal-key other #x61 0))
