@@ -52,9 +52,11 @@
   (let ((rows (rack::parse-bluetoothctl
                "Device 02:00:00:00:00:01 Studio Keys
 Device 02:00:00:00:00:02 Desk Speakers"
-               "Device 02:00:00:00:00:02 Desk Speakers")))
-    (run-check "bluetoothctl joins paired and connected devices by address"
+               "Device 02:00:00:00:00:02 Desk Speakers"
+               "Device 02:00:00:00:00:01 Studio Keys")))
+    (run-check "bluetoothctl joins paired, trusted and connected devices by address"
       (and (not (connected-p (first rows))) (connected-p (second rows))
+           (bt-trusted-p (first rows)) (not (bt-trusted-p (second rows)))
            (equal "Desk Speakers" (bt-name (second rows))))))
   (let ((rows (rack::parse-nmcli "*:Cafe\\: Annex:91:wlan0
 :Workshop:32:wlan0
@@ -114,6 +116,135 @@ Device 02:00:00:00:00:02 Desk Speakers"
       (run-check "Connect passes the entire SSID as a single argument"
         (equal (first calls) '("nmcli" "-w" "7" "device" "wifi" "connect" "Desk LAN" "ifname" "wlan0"))))))
 
+(defun pairing-parser-tests ()
+  (let* ((s (rack::make-bt-scan-state :scanning-p t))
+         (added (rack::consume-bt-line s
+                  (format nil "[bluetooth]# [~C[0;92mNEW~C[0m] Device 02:11:22:33:44:55 Desk Keys"
+                          #\Escape #\Escape)))
+         (changed (rack::consume-bt-line added "[CHG] Device 02:11:22:33:44:55 RSSI: -45"))
+         (device (first (bt-scan-devices changed))))
+    (run-check "Discovery strips ANSI and updates RSSI without mutating previous snapshots"
+      (and (null (bt-scan-devices s)) (null (bt-rssi (first (bt-scan-devices added))))
+           (not (bt-paired-p device)) (equal (bt-name device) "Desk Keys")
+           (equal "02:11:22:33:44:55" (bt-address device)) (eql -45 (bt-rssi device))
+           (eql -60 (nth-value 2 (rack::parse-bt-line "[CHG] Device 02:11:22:33:44:55 RSSI: 0xffffffc4 (-60)")))
+           (null (bt-scan-devices (rack::consume-bt-line changed "[DEL] Device 02:11:22:33:44:55")))))
+    (run-check "Malformed addresses, prompt text in aliases and unsolicited success cannot pair"
+      (and (null (rack::parse-bt-line "[NEW] Device ZZ:11:22:33:44:55 Invalid"))
+           (eq :new (rack::parse-bt-line "[NEW] Device 02:11:22:33:44:55 Confirm passkey 123456 (yes/no):"))
+           (eq changed (rack::consume-bt-line changed "Enter PIN code:"))
+           (equal (list changed) (multiple-value-list (rack::consume-bt-line changed "Pairing successful")))))
+    (let ((target (rack::copy-bt-scan-state changed)))
+      (setf (bt-scan-target target) device)
+      (let* ((compare (rack::consume-bt-line target "[agent] Confirm passkey 001234 (yes/no): "))
+             (display (rack::consume-bt-line target "[agent] Passkey: 654321"))
+             (entry (rack::consume-bt-line target "Enter PIN code:")))
+        (run-check "Comparison preserves leading zeroes, display needs no answer and PIN input is bounded"
+          (and (eq :confirm-passkey (bt-scan-prompt-kind compare))
+               (equal "001234" (bt-scan-prompt-code compare))
+               (equal "no" (rack::pairing-answer compare :reject nil))
+               (eq :display-passkey (bt-scan-prompt-kind display))
+               (equal "654321" (bt-scan-prompt-code display))
+               (null (rack::pairing-answer display :confirm nil))
+               (eq :enter-pin (bt-scan-prompt-kind entry))
+               (equal "0001" (rack::pairing-answer entry :confirm "0001"))
+               (null (rack::pairing-answer entry :confirm "12345678901234567"))
+               (null (rack::pairing-answer entry :confirm (format nil "123~%quit")))))
+        (run-check "Pairing success clears the target and queues trust, connection and paired list refresh"
+          (multiple-value-bind (done commands) (rack::consume-bt-line compare "Pairing successful")
+            (and (null (bt-scan-target done)) (null (bt-scan-devices done))
+                 (eq :none (bt-scan-prompt-kind done)) (null (bt-scan-prompt-code done))
+                 (bt-paired-p (first (bt-scan-paired done)))
+                 (equal commands '("trust 02:11:22:33:44:55" "connect 02:11:22:33:44:55" "devices Paired")))))))))
+
+(defun mock-pairing-tests ()
+  (let* ((b (make-instance 'mock-hardware-backend))
+         (hardware (read-hardware b :network)))
+    (flet ((scan () (bt-read-scan-state b))
+           (saved (d) (rack::find-bt (bt-address d) (rack-state-paired hardware))))
+      (bt-start-scan b)
+      (destructuring-bind (keys audio pad) (bt-scan-devices (scan))
+        (run-check "Scanning is idempotent and exposes three typed nearby devices"
+          (and (bt-start-scan b) (bt-scan-scanning-p (scan))
+               (equal '(:keyboard :audio :gamepad) (mapcar #'bt-icon-kind (bt-scan-devices (scan))))
+               (equal '(-43 -58 -71) (mapcar #'bt-rssi (bt-scan-devices (scan))))
+               (every (lambda (d) (eq 'bt-device (present-object d))) (bt-scan-devices (scan)))))
+        (dolist (d (list audio pad))
+          (run-check (format nil "Just Works pairs, trusts and connects ~A" (bt-name d))
+            (and (bt-pair-device b d) (bt-paired-p (saved d)) (bt-trusted-p (saved d))
+                 (connected-p (saved d)) (eq :none (bt-scan-prompt-kind (scan)))
+                 (not (bt-pair-device b d)))))
+        (run-check "Rejecting the numeric comparison leaves the keyboard available"
+          (and (bt-pair-device b keys) (eq keys (bt-scan-target (scan)))
+               (equal "482910" (bt-scan-prompt-code (scan)))
+               (not (search "482910" (prin1-to-string (agent:packet-fields (agent:serialize-for-agent (scan))))))
+               (bt-respond-pairing b :reject) (null (saved keys))
+               (not (bt-respond-pairing b :confirm)) (equal (list keys) (bt-scan-devices (scan)))))
+        (run-check "Confirmation, trust and forget update the paired rows and discovery together"
+          (and (bt-pair-device b keys) (bt-respond-pairing b :confirm)
+               (null (bt-scan-devices (scan))) (connected-p (saved keys))
+               (bt-trust-device b (saved keys)) (bt-trusted-p (saved keys))
+               (bt-unpair-device b (saved keys)) (null (saved keys))
+               (not (bt-paired-p (first (bt-scan-devices (scan)))))))
+        (run-check "Radio power off cancels a pending prompt and prevents new discovery"
+          (and (bt-pair-device b keys) (set-radio-power b :bluetooth nil)
+               (not (bt-scan-scanning-p (scan))) (not (bt-scan-target (scan)))
+               (not (bt-start-scan b)) (bt-stop-scan b)))))))
+
+(defun wait-for-scan (b predicate)
+  (loop repeat 200 thereis (funcall predicate (bt-read-scan-state b)) do (sleep 0.01)))
+
+(defun pipe-tests (dir)
+  ;; Drive the real reader and process cleanup, without a system bus or radios.
+  (put dir "bluetoothctl" "#!/bin/sh
+while IFS= read -r command; do
+  echo \"$command\" >> \"$0.log\"
+  case \"$command\" in
+    'scan on') echo '[NEW] Device 02:11:22:33:44:55 Fixture' ;;
+    'pair '*) printf '[agent] Confirm passkey 00'; sleep 0.04; printf '1234 (yes/no): ' ;;
+    yes) echo 'Pairing successful' ;;
+    'trust '*) echo '[CHG] Device 02:11:22:33:44:55 Trusted: yes' ;;
+    'connect '*) echo '[CHG] Device 02:11:22:33:44:55 Connected: yes' ;;
+    quit) exit 0 ;;
+  esac
+done")
+  (let* ((program (namestring (merge-pathnames "bluetoothctl" dir)))
+         (b (make-instance 'linux-hardware-backend :bluetoothctl program))
+         (helper nil))
+    (sb-posix:chmod program #o700)
+    (unwind-protect
+         (progn
+           (run-check "One helper session reads split prompts without a newline"
+             (and (bt-start-scan b) (setf helper (rack::bt-helper b))
+                  (bt-start-scan b) (eq helper (rack::bt-helper b))
+                  (wait-for-scan b #'bt-scan-devices)
+                  (bt-pair-device b (first (bt-scan-devices (bt-read-scan-state b))))
+                  (wait-for-scan b (lambda (s) (equal "001234" (bt-scan-prompt-code s))))))
+           (run-check "Responding drives the same agent through trust and connect"
+             (and (bt-respond-pairing b :confirm)
+                  (wait-for-scan b (lambda (s)
+                                     (let ((d (first (bt-scan-paired s))))
+                                       (and d (bt-trusted-p d) (connected-p d))))))))
+      (bt-stop-scan b))
+    (run-check "Stop sends scan off and quit, waits for the reader and reaps the child"
+      (and helper (null (rack::bt-helper b)) (not (bt-scan-scanning-p (bt-read-scan-state b)))
+           (not (sb-thread:thread-alive-p (rack::bt-session-thread helper)))
+           (not (sb-ext:process-alive-p (rack::bt-session-process helper)))
+           (equal (uiop:read-file-lines (merge-pathnames "bluetoothctl.log" dir))
+                  '("agent DisplayYesNo" "default-agent" "scan on" "devices Paired"
+                    "pair 02:11:22:33:44:55" "yes" "trust 02:11:22:33:44:55"
+                    "connect 02:11:22:33:44:55" "devices Paired" "scan off" "quit"))))
+    (unwind-protect
+         (run-check "The helper can be reopened after a clean close"
+           (and (bt-start-scan b) (wait-for-scan b #'bt-scan-devices)
+                (bt-pair-device b (first (bt-scan-devices (bt-read-scan-state b))))
+                (wait-for-scan b #'bt-scan-prompt-code)))
+      (bt-stop-scan b))
+    (run-check "Closing during comparison rejects the prompt before quitting"
+      (and (null (rack::bt-helper b)) (null (bt-scan-target (bt-read-scan-state b)))
+           (equal (last (uiop:read-file-lines (merge-pathnames "bluetoothctl.log" dir)) 3)
+                  '("no" "scan off" "quit"))))))
+
 (defun protocol-tests ()
   (dolist (class '(linux-hardware-backend mock-hardware-backend))
     (run-check (format nil "~A implements the full hardware protocol" class)
@@ -123,7 +254,7 @@ Device 02:00:00:00:00:02 Desk Speakers"
          (stream (first (rack-state-streams s))) (device (first (rack-state-paired s)))
          (network (second (rack-state-networks s))))
     (dolist (object (list sink stream (first (display-outputs b)) (first (rack-state-supplies s))
-                          network device))
+                          network device (bt-read-scan-state b)))
       (run-check (format nil "~A is a typed presentation with agent context" (type-of object))
         (multiple-value-bind (type label) (present-object object)
           (let ((packet (agent:serialize-for-agent object :detail-level :standard)))
@@ -301,6 +432,76 @@ Device 02:00:00:00:00:02 Desk Speakers"
       (run-check (format nil "4,096 idle session-step calls, ~D B and no repaints" bytes)
         (and (zerop bytes) (= pa (ui-paint-count a)) (= pb (ui-paint-count b)))))))
 
+(defun exercise-wizard (app &optional session win)
+  (let* ((b (rack-backend app)) (root (ui-app-root app))
+         (mac "02:00:00:00:10:01") (pair (list :pair mac)) (forget (list :forget mac)))
+    (flet ((scan () (bt-read-scan-state b))
+           (keyboard () (rack::find-bt mac (rack-state-paired (read-hardware b :network)))))
+      (activate app :pair-device)
+      (activate app pair)
+      (if session (pump session) (ui-layout root 0 0 900 720))
+      (run-check "The drawer keeps all three discovered devices visible during numeric comparison"
+        (and (wizard-open-p app) (bt-scan-scanning-p (scan)) (= 3 (length (bt-scan-devices (scan))))
+             (equal "482910" (ui-label-text (control app :passkey)))
+             (plusp (ui-h (control app :passkey)))
+             (ui-enabled-p (control app :pair-confirm))
+             (every (lambda (d)
+                      (let ((button (control app (list :pair (bt-address d)))))
+                        (and (plusp (ui-w button)) (not (ui-enabled-p button)))))
+                    (bt-scan-devices (scan)))))
+      (when session
+        (capture session "build/hardware-rack-bt-wizard.png")
+        (idle-gate session root root))
+      (activate app :pair-reject)
+      (run-check "Reject restores the Pair button without saving the keyboard"
+        (and (not (keyboard)) (ui-enabled-p (control app pair))
+             (not (rack::find-control root :passkey))))
+      (activate app pair)
+      (activate app :pair-confirm)
+      (run-check "Confirm adds a connected row, leaving discovery open"
+        (and (connected-p (keyboard)) (bt-trusted-p (keyboard)) (wizard-open-p app)
+             (not (rack::find-control root pair)) (control app forget)))
+      (activate app :stop-scan)
+      (run-check "Stop & Close ends discovery and removes the inline drawer"
+        (and (not (wizard-open-p app)) (not (bt-scan-scanning-p (scan)))
+             (not (rack::find-control root :stop-scan))))
+      (activate app forget)
+      (activate app :cancel-forget)
+      (run-check "Cancel retains the paired row" (keyboard))
+      (activate app forget)
+      (activate app :confirm-forget)
+      (run-check "Explicitly confirming Forget removes the paired row"
+        (and (not (keyboard)) (not (rack::find-control root forget))))
+      (activate app :pair-device)
+      (activate app pair)
+      ;; Exercise PIN editing, including digits otherwise bound to bay shortcuts.
+      (let ((prompt (rack::consume-bt-line (scan) "Enter PIN code:")))
+        (setf (rack::published-scan b) prompt)
+        (rack::redraw-network app)
+        (ui-focus root (control app :pair-pin))
+        (loop for c across "1234" do
+          (app-handle-key app win (and session (session-engine session)) 0 (char-code c) 0 1))
+        (let ((bar (control app (list :signal mac)))
+              (changed (rack::consume-bt-line prompt "[CHG] Device 02:00:00:00:10:01 RSSI: -74")))
+          (setf (rack::published-scan b) changed)
+          (rack::update-scan app changed)
+          (run-check "A live RSSI change updates the existing meter in place"
+            (and (eq bar (control app (list :signal mac))) (equal "-74 dBm" (meter-readout bar)))))
+        (rack::redraw-network app)
+        (run-check "PIN digits remain editable across device updates and never switch bays"
+          (and (eq :network (rack-tab app)) (equal "1234" (ui-value (control app :pair-pin)))
+               (eq (control app :pair-pin) (ui-focused-node root)))))
+      (setf (rack-tab app) :display)
+      (run-check "Leaving Bay 4 cancels pairing and clears the PIN"
+        (and (not (wizard-open-p app)) (not (bt-scan-scanning-p (scan)))
+             (null (bt-scan-target (scan))) (null (rack::pin-input app))))
+      (setf (rack-tab app) :network)
+      (pump session)
+      (unless session
+        (activate app :pair-device)
+        (app-window-closing app nil)
+        (run-check "Window close stops the wizard" (not (bt-scan-scanning-p (scan))))))))
+
 (defun headless-tests (dir)
   (put dir "panel/max_brightness" "100")
   (put dir "panel/brightness" "50")
@@ -317,18 +518,29 @@ Device 02:00:00:00:00:02 Desk Speakers"
            (capture s "build/hardware-rack-audio.png")
            (exercise-controls app s win)
            (panel-tests s app)
+           (exercise-wizard app s win)
            (let* ((power (open-hardware-rack :tab :power)) (other (native-window-app power)))
              (run-check "Power and network windows have independent tab selections"
                (and (eq :network (rack-tab app)) (eq :power (rack-tab other))))
              (capture s "build/hardware-rack-power-net.png")
-             (idle-gate s (ui-app-root app) (ui-app-root other))))
-      (destroy-desktop-session s))))
+             (idle-gate s (ui-app-root app) (ui-app-root other)))
+           (activate app :pair-device)
+           (activate app '(:pair "02:00:00:00:10:01")))
+      (destroy-desktop-session s))
+    (run-check "Session teardown closes a pending agent prompt"
+      (let ((scan (bt-read-scan-state *hardware-backend*)))
+        (and (not (bt-scan-scanning-p scan)) (not (bt-scan-target scan)))))))
 
 (with-checks ("Hardware Rack")
   (let ((generix.sound:*sound-player-command* nil))
     (with-temp-dir (dir "rack-" :in "build/")
       (parser-tests dir)
       (protocol-tests)
-      (exercise-controls (make-instance 'hardware-rack-app :backend (make-instance 'mock-hardware-backend)))
+      (pairing-parser-tests)
+      (mock-pairing-tests)
+      (pipe-tests dir)
+      (let ((app (make-instance 'hardware-rack-app :backend (make-instance 'mock-hardware-backend))))
+        (exercise-controls app)
+        (exercise-wizard app))
       (unless (equal (uiop:getenv "GENERIX_RACK_UNIT_ONLY") "1")
         (headless-tests dir)))))
