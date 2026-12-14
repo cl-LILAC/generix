@@ -2341,6 +2341,72 @@ steps ran while the worker was busy."
     (click node)
     (pump 3)))
 
+(defun terminal-focus-tests ()
+  "Focusing the Side2 terminal expands it to fill the full center workspace."
+  (let* ((body (find-id :body))
+         (outer (find-id :outer))
+         (node (term-node))
+         (focus-btn (find-id :term-focus))
+         (sash-before (ui-sash-position outer))
+         (w-before (ui-w node))
+         (h-before (ui-h node))
+         (resizes-before (mock-counter *mock* +resizes+)))
+    (check "Terminal starts unfocused with FOCUS toggle visible and unchecked"
+      (and focus-btn (not (mc:side2-terminal-focused-p *app*))
+           (not (ui-value focus-btn))
+           (ui-visible-p (find-id :toolbar))
+           (ui-visible-p (find-id :hosts-bar))))
+    ;; Click [ ] FOCUS -> hides chrome, left tree, bottom card, and tab strip.
+    (click focus-btn)
+    (pump 4)
+    (check "Clicking FOCUS expands the terminal to fill the full Side2 workspace"
+      (and (mc:side2-terminal-focused-p *app*)
+           (ui-value focus-btn)
+           (not (ui-visible-p (find-id :toolbar)))
+           (not (ui-visible-p (find-id :hosts-bar)))
+           (not (ui-visible-p (find-id :chips)))
+           (> (ui-w node) (+ w-before 200))
+           (> (ui-h node) (+ h-before 70))
+           (= (ui-w (find-id :terminal)) (ui-w outer))
+           (>= (ui-w node) (- (ui-w body) 20))
+           (eq node (ui-focused-node (ui-app-root *app*)))
+           ;; Observer policy stays intact: no TerminalResize sent unless claimed.
+           (= resizes-before (mock-counter *mock* +resizes+))))
+    ;; Claiming size while focused resizes side2d to the wider focused grid, then releases.
+    (click (find-id :claim-size))
+    (wait-until "focused claim resize" (lambda () (> (mock-counter *mock* +resizes+) resizes-before)))
+    (pump 3)
+    (let ((claimed-cols (term-info :columns)))
+      (check "CLAIM SIZE while focused claims the expanded full-width terminal grid"
+        (and (ui-value (find-id :claim-size)) (> claimed-cols 100)))
+      (click (find-id :claim-size))
+      (wait-until "release focused claim" (lambda () (= 64 (term-info :columns))))
+      (pump 3))
+    ;; 0 B idle allocation while focused!
+    (idle-allocation-test "Side2 Terminal in Focus mode")
+    ;; Ctrl+Shift+F restores the full Mission Control dashboard and exact sash position.
+    (key #x46 5)
+    (pump 4)
+    (check "Ctrl+Shift+F exits Focus mode and restores chrome, tree, tab bar and sash"
+      (and (not (mc:side2-terminal-focused-p *app*))
+           (not (ui-value focus-btn))
+           (ui-visible-p (find-id :toolbar))
+           (ui-visible-p (find-id :hosts-bar))
+           (ui-visible-p (find-id :chips))
+           (= sash-before (ui-sash-position outer))
+           (= w-before (ui-w node))
+           (= h-before (ui-h node))))
+    ;; Embedded Side2 Workbench view API also toggles Focus cleanly.
+    (let ((wb-view (mc:make-side2-workbench-view)))
+      (unwind-protect
+           (check "toggle-side2-terminal-focus works on embedded make-side2-workbench-view"
+             (and (not (mc:side2-terminal-focused-p wb-view))
+                  (mc:toggle-side2-terminal-focus wb-view)
+                  (mc:side2-terminal-focused-p wb-view)
+                  (not (mc:toggle-side2-terminal-focus wb-view))
+                  (not (mc:side2-terminal-focused-p wb-view))))
+        (mc::retire-control wb-view)))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Phase 4: workspace edits, remote hosts, hooks and Activity pairing
 ;;; ---------------------------------------------------------------------------
@@ -3453,14 +3519,14 @@ gets both the next time it refreshes, as one left open across reload-generix doe
          (zerop (+ (mock-term-attached *mock* 1) (mock-term-attached *mock* 2)
                    (mock-term-attached *mock* 3)))
          (= (mock-counter *mock* +attaches+) (1+ (mock-counter *mock* +detaches+)))))
-  (check "Across every scenario side2d saw only reads, prompt answers, hunk resolves, two pastes, one open, the keys typed into the attached terminal and the eight explicit resizes"
+  (check "Across every scenario side2d saw only reads, prompt answers, hunk resolves, two pastes, one open, the keys typed into the attached terminal and the ten explicit resizes"
     (and (zerop (mock-counter *mock* +unexpected+))
          ;; The workspace edits all went to the lab daemon.
          (every #'zerop (edit-counters))
          (zerop (mock-counter *mock* +workspace-refusals+))
          (= 1 (mock-counter *mock* +buffer-opens+))
          (= 2 (mock-counter *mock* +pastes+))
-         (= 8 (mock-counter *mock* +resizes+)) ; includes the 200x80 scrollback test
+         (= 10 (mock-counter *mock* +resizes+)) ; includes 200x80 scrollback + focused claim/release
          (= 1 (mock-counter *mock* +inputs+))
          (= (mock-counter *mock* +resolves+)
             (+ (mock-counter *mock* +accepts+) (mock-counter *mock* +rejects+)))))
@@ -3637,7 +3703,17 @@ hunks, one that a second Generix image accepts and one it refuses."
                (> (file-length in) 4096))
              (= 96 (term-info :columns)) (zerop (mock-counter *mock* +resizes+))
              (search "96x30 observer" (term-status))
-             (plusp (mock-term-history *mock* 1)))))))
+             (plusp (mock-term-history *mock* 1))))
+      ;; Also capture Terminal Focus mode filling the full Side2 workspace!
+      (mc:set-side2-terminal-focus *app* t)
+      (loop repeat 8 do (pump) (sleep .02))
+      (save-capture "build/side2-terminal-focused.png")
+      (check "Captured Side2 Terminal Focus mode to build/side2-terminal-focused.png"
+        (and (mc:side2-terminal-focused-p *app*)
+             (with-open-file (in "build/side2-terminal-focused.png" :element-type '(unsigned-byte 8))
+               (> (file-length in) 4096))))
+      (mc:set-side2-terminal-focus *app* nil)
+      (pump 4))))
 
 ;;; ---------------------------------------------------------------------------
 
@@ -3697,6 +3773,7 @@ hunks, one that a second Generix image accepts and one it refuses."
                            (terminal-claim-tests) (terminal-scrollback-tests)
                            (wide-terminal-scrollback-tests)
                            (terminal-session-tests)
+                           (terminal-focus-tests)
                            (idle-allocation-test
                             "Terminal tab attached to a live session, focused")
                            (terminal-stream-test)
