@@ -674,8 +674,11 @@
         (out nil))
     (dolist (e queue)
       (let ((br (or (train-entry-branch e) (train-entry-worktree e) (train-entry-id e))))
-        (dolist (f (train-entry-overlaps e))
-          (pushnew br (gethash f by-file) :test #'string=))))
+        (dolist (item (train-entry-overlaps e))
+          (let ((f (cond ((stringp item) item)
+                         ((typep item 'worktree-overlap) (overlap-file item))
+                         (t (princ-to-string item)))))
+            (pushnew br (gethash f by-file) :test #'string=)))))
     (maphash (lambda (file branches)
                (when (>= (length branches) 1)
                  (push (cons file (nreverse branches)) out)))
@@ -1308,7 +1311,7 @@
                     :action (lambda (n) (declare (ignore n)) (%bus-update-mq-detail state))
                     :on-inspect (lambda (obj) (%bus-inspect-in-workbench app obj))))
          (mq-detail (make-instance 'generix.ui:ui-label :id :bus-mq-detail
-                      :font :mono-small :color-role :well :text ""))
+                      :font :mono-small :color-role :well :text "" :weight 1))
          (mq-toolbar (make-instance 'generix.ui:ui-hstack :raised-p t :gap 4 :padding 4
                        :children
                        (list (%bus-btn :bus-btn-claim   "Claim Next"    (lambda () (%bus-action-claim-next app)) :primary t)
@@ -1444,7 +1447,7 @@
                       :column-weights '(3 1 1 5)
                       :action (lambda (n) (declare (ignore n)) (%bus-update-tool-detail state))))
          (tool-det (make-instance 'generix.ui:ui-label :id :bus-tool-detail
-                     :font :mono-small :color-role :well :text ""))
+                     :font :mono-small :color-role :well :text "" :weight 1))
          (tools-pane (make-instance 'generix.ui:ui-vstack :gap 4 :padding 2 :min-w 300
                        :children
                        (list tools-bar
@@ -1459,7 +1462,7 @@
                                (declare (ignore n))
                                (%bus-update-tap-detail state))))
          (tap-det (make-instance 'generix.ui:ui-label :id :bus-tap-detail
-                    :font :mono-small :color-role :well :text ""))
+                    :font :mono-small :color-role :well :text "" :weight 1))
          (tap-toolbar (make-instance 'generix.ui:ui-hstack :raised-p t :gap 4 :padding 4
                         :children
                         (list (%bus-btn :bus-btn-clear-tap "Clear Tap"

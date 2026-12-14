@@ -61,8 +61,7 @@
   (sleep 0.05)
   (pump 60 0)
   ;; Keep the desktop's 1 Hz bar-widget poller from firing mid-gate.
-  (setf (generix.session::next-widget-poll *session*)
-        (+ (get-internal-real-time) (* 10 internal-time-units-per-second)))
+  (setf (generix.session::next-widget-poll *session*) most-positive-fixnum)
   (let* ((root (ui-app-root *app*))
          (paints (ui-paint-count root))
          (uploads (ui-upload-count root)))
@@ -145,17 +144,20 @@
       ;; 5. Exercise [Hold / Resume] toggle on selected entry
       (let* ((sel (ui-value mq))
              (sel-id (and sel (bus:train-entry-id sel)))
+             (was-held-p (and sel (eq :held (bus:train-entry-status sel))))
              (hold-btn (find-id :bus-btn-hold)))
         (when sel
           (click-node hold-btn)
-          (let ((after-hold (find sel-id (bus:merge-queue-list) :key #'bus:train-entry-id :test #'equal)))
-            (check "[Hold / Resume] button transitions selected entry to :HELD"
-              (and after-hold (eq :held (bus:train-entry-status after-hold)))))
-          ;; Toggle back to resume
+          (let ((after-first (find sel-id (bus:merge-queue-list) :key #'bus:train-entry-id :test #'equal)))
+            (check "[Hold / Resume] button toggles selected entry held state"
+              (and after-first
+                   (not (eq was-held-p (eq :held (bus:train-entry-status after-first)))))))
+          ;; Toggle back to restore original status
           (click-node hold-btn)
-          (let ((after-resume (find sel-id (bus:merge-queue-list) :key #'bus:train-entry-id :test #'equal)))
-            (check "[Hold / Resume] second click resumes held entry"
-              (and after-resume (not (eq :held (bus:train-entry-status after-resume))))))))
+          (let ((after-second (find sel-id (bus:merge-queue-list) :key #'bus:train-entry-id :test #'equal)))
+            (check "[Hold / Resume] second click restores original entry state"
+              (and after-second
+                   (eq was-held-p (eq :held (bus:train-entry-status after-second))))))))
 
       ;; 6. Exercise [Rebase main] button cleanly (updates feedback well without signalling)
       (let ((rebase-btn (find-id :bus-btn-rebase))
@@ -221,7 +223,12 @@
   (with-temp-dir (dir "agent-bus-ui-" :in "build/")
     (unless (and (probe-file "build/libhal_wlroots.so") (probe-file "build/libgenerix_font.so"))
       (uiop:run-program '("make" "-j1" "wlroots" "font") :output t :error-output t))
-    (let ((*session* (make-workspace-session :library "build/libhal_wlroots.so"
+    (let ((generix.switchyard-app::*next-poll* most-positive-fixnum)
+          (wb:*switchyard-notes-provider* nil)
+          (wb:*workbench-state-path* (merge-pathnames "wb-state.sexp" dir))
+          (wb:*workbench-pins-path* (merge-pathnames "wb-pins.sexp" dir))
+          (wb::*workbench-pins-loaded-path* :unloaded)
+          (*session* (make-workspace-session :library "build/libhal_wlroots.so"
                                              :nested-p nil :headless-p t
                                              :width 1400 :height 800
                                              :launch-listener-p nil :launch-inspector-p nil)))
