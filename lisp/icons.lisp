@@ -557,18 +557,28 @@
       (let* ((source (realize-icon icon))
              (sw (canvas-width source))
              (sh (canvas-height source))
-             (w (or size sw))
-             (h (or size sh))
+             (lw (or size sw))
+             (lh (or size sh))
+             (sfp (canvas-scale-fp canvas))
+             (hi-p (> sfp +canvas-scale-fp-one+))
+             (dx (if hi-p (canvas-scale-px x sfp) x))
+             (dy (if hi-p (canvas-scale-px y sfp) y))
+             (w (if hi-p (max 1 (the fixnum (- (canvas-scale-px (the fixnum (+ x lw)) sfp) dx))) lw))
+             (h (if hi-p (max 1 (the fixnum (- (canvas-scale-px (the fixnum (+ y lh)) sfp) dy))) lh))
              (dst (canvas-sap canvas))
-             (stride (canvas-width canvas)))
-        (declare (type fixnum sw sh w h stride))
-        (when (and (plusp w) (plusp h) (plusp alpha))
-          (multiple-value-bind (left top right bottom) (generix.canvas::%clip-bounds canvas)
+             (stride (canvas-pixel-width canvas)))
+        (declare (type fixnum sw sh lw lh dx dy w h stride)
+                 (type (unsigned-byte 32) sfp))
+        (when (and (plusp lw) (plusp lh) (plusp w) (plusp h) (plusp alpha))
+          (multiple-value-bind (left top right bottom)
+              (if hi-p
+                  (generix.canvas::%physical-clip-bounds canvas)
+                  (generix.canvas::%clip-bounds canvas))
             (declare (type fixnum left top right bottom))
-            (let ((y0 (max top y))
-                  (y1 (min bottom (the fixnum (+ y h))))
-                  (x0 (max left x))
-                  (x1 (min right (the fixnum (+ x w)))))
+            (let ((y0 (max top dy))
+                  (y1 (min bottom (the fixnum (+ dy h))))
+                  (x0 (max left dx))
+                  (x1 (min right (the fixnum (+ dx w)))))
               (declare (type fixnum y0 y1 x0 x1))
               (when (and (< y0 y1) (< x0 x1))
                 (cond
@@ -576,11 +586,11 @@
                   ((and (= w sw) (= h sh))
                    (let ((src (canvas-sap source)))
                      (loop for py fixnum from y0 below y1
-                           for src-row fixnum = (the fixnum (* (- py y) sw))
+                           for src-row fixnum = (the fixnum (* (- py dy) sw))
                            for dst-row fixnum = (the fixnum (* py stride)) do
                              (loop for px fixnum from x0 below x1
                                    for color of-type (unsigned-byte 32) =
-                                     (sb-sys:sap-ref-32 src (the fixnum (ash (+ src-row (- px x)) 2)))
+                                     (sb-sys:sap-ref-32 src (the fixnum (ash (+ src-row (- px dx)) 2)))
                                    unless (zerop (ldb (byte 8 24) color)) do
                                      (let ((dest (the fixnum (ash (+ dst-row px) 2))))
                                        (setf (sb-sys:sap-ref-32 dst dest)
@@ -590,10 +600,10 @@
                    (let ((pixels (%get-scaled-icon-pixels icon source w h)))
                      (declare (type (simple-array (unsigned-byte 32) (*)) pixels))
                      (loop for py fixnum from y0 below y1
-                           for src-row fixnum = (the fixnum (* (- py y) w))
+                           for src-row fixnum = (the fixnum (* (- py dy) w))
                            for dst-row fixnum = (the fixnum (* py stride)) do
                              (loop for px fixnum from x0 below x1
-                                   for color of-type (unsigned-byte 32) = (aref pixels (+ src-row (- px x)))
+                                   for color of-type (unsigned-byte 32) = (aref pixels (+ src-row (- px dx)))
                                    unless (zerop (ldb (byte 8 24) color)) do
                                      (let ((dest (the fixnum (ash (+ dst-row px) 2))))
                                        (setf (sb-sys:sap-ref-32 dst dest)
@@ -602,11 +612,11 @@
                   (t
                    (let ((src (canvas-sap source)))
                      (loop for py fixnum from y0 below y1
-                           for sy fixnum = (floor (the fixnum (* (- py y) sh)) h)
+                           for sy fixnum = (floor (the fixnum (* (- py dy) sh)) h)
                            for src-row fixnum = (the fixnum (* sy sw))
                            for dst-row fixnum = (the fixnum (* py stride)) do
                              (loop for px fixnum from x0 below x1
-                                   for sx fixnum = (floor (the fixnum (* (- px x) sw)) w)
+                                   for sx fixnum = (floor (the fixnum (* (- px dx) sw)) w)
                                    for color of-type (unsigned-byte 32) =
                                      (sb-sys:sap-ref-32 src (the fixnum (ash (+ src-row sx) 2)))
                                    unless (zerop (ldb (byte 8 24) color)) do

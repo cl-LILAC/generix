@@ -603,6 +603,78 @@
   (declare (ignore x y w h))
   (%screen-blit-rect node))
 
+(defun %studio-blit-bgra-hidpi (src-octets src-w src-h canvas dst-x dst-y dst-w dst-h)
+  "Nearest-neighbor HiDPI BGRA8888 blit from SRC-OCTETS into physical backing of CANVAS (0 B GC)."
+  (declare (type (simple-array (unsigned-byte 8) (*)) src-octets)
+           (type fixnum src-w src-h dst-x dst-y dst-w dst-h)
+           (optimize (speed 3) (safety 1)))
+  (let* ((sap (canvas-sap canvas))
+         (sfp (canvas-scale-fp canvas))
+         (pw (the fixnum (canvas-pixel-width canvas)))
+         (ph (the fixnum (canvas-pixel-height canvas)))
+         (px0 (canvas-scale-px dst-x sfp))
+         (py0 (canvas-scale-px dst-y sfp))
+         (px1 (canvas-scale-px (the fixnum (+ dst-x dst-w)) sfp))
+         (py1 (canvas-scale-px (the fixnum (+ dst-y dst-h)) sfp))
+         (prw (the fixnum (- px1 px0)))
+         (prh (the fixnum (- py1 py0))))
+    (declare (type (unsigned-byte 32) sfp)
+             (type fixnum pw ph px0 py0 px1 py1 prw prh))
+    (when (and (plusp prw) (plusp prh))
+      (multiple-value-bind (cx0 cy0 cx1 cy1) (generix.canvas::%physical-clip-bounds canvas)
+        (declare (type fixnum cx0 cy0 cx1 cy1))
+        (let ((x0 (max 0 cx0 px0))
+              (y0 (max 0 cy0 py0))
+              (x1 (min pw cx1 px1))
+              (y1 (min ph cy1 py1)))
+          (declare (type fixnum x0 y0 x1 y1))
+          (loop for py fixnum from y0 below y1
+                for sy fixnum = (min (1- src-h) (the fixnum (floor (the fixnum (* (- py py0) src-h)) prh)))
+                for src-row fixnum = (the fixnum (* sy src-w 4))
+                for dst-row fixnum = (the fixnum (* py pw 4))
+                do (loop for px fixnum from x0 below x1
+                         for sx fixnum = (min (1- src-w) (the fixnum (floor (the fixnum (* (- px px0) src-w)) prw)))
+                         for si fixnum = (the fixnum (+ src-row (the fixnum (* sx 4))))
+                         for di fixnum = (the fixnum (+ dst-row (the fixnum (* px 4))))
+                         do (setf (sb-sys:sap-ref-8 sap (+ di 0)) (aref src-octets (+ si 0))
+                                  (sb-sys:sap-ref-8 sap (+ di 1)) (aref src-octets (+ si 1))
+                                  (sb-sys:sap-ref-8 sap (+ di 2)) (aref src-octets (+ si 2))
+                                  (sb-sys:sap-ref-8 sap (+ di 3)) (aref src-octets (+ si 3))))))))))
+
+(defun %studio-blit-sap-hidpi (src-sap src-w src-h canvas dst-x dst-y dst-w dst-h)
+  "Nearest-neighbor HiDPI BGRA8888 blit from off-heap SRC-SAP into physical backing of CANVAS (0 B GC)."
+  (declare (type sb-sys:system-area-pointer src-sap)
+           (type fixnum src-w src-h dst-x dst-y dst-w dst-h)
+           (optimize (speed 3) (safety 1)))
+  (let* ((sap (canvas-sap canvas))
+         (sfp (canvas-scale-fp canvas))
+         (pw (the fixnum (canvas-pixel-width canvas)))
+         (ph (the fixnum (canvas-pixel-height canvas)))
+         (px0 (canvas-scale-px dst-x sfp))
+         (py0 (canvas-scale-px dst-y sfp))
+         (px1 (canvas-scale-px (the fixnum (+ dst-x dst-w)) sfp))
+         (py1 (canvas-scale-px (the fixnum (+ dst-y dst-h)) sfp))
+         (prw (the fixnum (- px1 px0)))
+         (prh (the fixnum (- py1 py0))))
+    (declare (type (unsigned-byte 32) sfp)
+             (type fixnum pw ph px0 py0 px1 py1 prw prh))
+    (when (and (plusp prw) (plusp prh))
+      (multiple-value-bind (cx0 cy0 cx1 cy1) (generix.canvas::%physical-clip-bounds canvas)
+        (declare (type fixnum cx0 cy0 cx1 cy1))
+        (let ((x0 (max 0 cx0 px0))
+              (y0 (max 0 cy0 py0))
+              (x1 (min pw cx1 px1))
+              (y1 (min ph cy1 py1)))
+          (declare (type fixnum x0 y0 x1 y1))
+          (loop for py fixnum from y0 below y1
+                for sy fixnum = (min (1- src-h) (the fixnum (floor (the fixnum (* (- py py0) src-h)) prh)))
+                for src-row fixnum = (the fixnum (* sy src-w))
+                for dst-row fixnum = (the fixnum (* py pw))
+                do (loop for px fixnum from x0 below x1
+                         for sx fixnum = (min (1- src-w) (the fixnum (floor (the fixnum (* (- px px0) src-w)) prw)))
+                         do (setf (sb-sys:sap-ref-32 sap (the fixnum (ash (the fixnum (+ dst-row px)) 2)))
+                                  (sb-sys:sap-ref-32 src-sap (the fixnum (ash (the fixnum (+ src-row sx)) 2)))))))))))
+
 (defmethod ui-render ((node ui-gbc-screen) canvas theme root)
   (let* ((app (screen-app node))
          (m (studio-machine app))
@@ -625,8 +697,28 @@
                                 (bevel-ramp-base ar)
                                 (bevel-ramp-hi cr)))
         (when (and m (gbc-open-p m))
-          ;; Zero-consing integer-scaled LCD blit
-          (gbc-blit-screen m canvas sx sy sc)
+          ;; Zero-consing integer-scaled LCD blit (HiDPI-aware)
+          (let ((sfp (canvas-scale-fp canvas)))
+            (cond
+              ((<= sfp +canvas-scale-fp-one+)
+               (gbc-blit-screen m canvas sx sy sc))
+              ((and (typep m 'sameboy-machine) (%sameboy-fb-sap m))
+               (let ((fb-sap (%sameboy-fb-sap m)))
+                 (if (zerop (logand sfp #xFFFF))
+                     (let ((psx (canvas-scale-px sx sfp))
+                           (psy (canvas-scale-px sy sfp))
+                           (psc (* (max 1 sc) (ash sfp -16)))
+                           (pw (canvas-pixel-width canvas))
+                           (ph (canvas-pixel-height canvas)))
+                       (multiple-value-bind (cx0 cy0 cx1 cy1) (generix.canvas::%physical-clip-bounds canvas)
+                         (%gx-gbc-blit-scaled fb-sap +gbc-screen-width+ +gbc-screen-height+
+                                              (canvas-sap canvas) pw ph psx psy psc cx0 cy0 cx1 cy1)))
+                     (%studio-blit-sap-hidpi fb-sap +gbc-screen-width+ +gbc-screen-height+
+                                             canvas sx sy bw bh))))
+              (t
+               (%studio-blit-bgra-hidpi (gbc-framebuffer-octets m)
+                                        +gbc-screen-width+ +gbc-screen-height+
+                                        canvas sx sy bw bh))))
           ;; Crisp selection reticle over selected OAM sprite or clicked BG tile
           (let ((sel (studio-selected-object app)))
             (with-canvas-clip (canvas sx sy bw bh)
@@ -830,8 +922,11 @@
       (let ((sx (+ dx bx))
             (sy (+ dy by)))
         (when octets
-          (%pure-lisp-blit-bgra octets +gbc-tileset-width+ +gbc-tileset-height+
-                                canvas sx sy sc))
+          (if (<= (canvas-scale-fp canvas) +canvas-scale-fp-one+)
+              (%pure-lisp-blit-bgra octets +gbc-tileset-width+ +gbc-tileset-height+
+                                    canvas sx sy sc)
+              (%studio-blit-bgra-hidpi octets +gbc-tileset-width+ +gbc-tileset-height+
+                                       canvas sx sy bw bh)))
         ;; Bank 0 | Bank 1 center divider
         (canvas-fill-rect canvas (+ sx (* 128 sc)) sy 1 bh (theme-warn-fg theme))
         (canvas-stroke-rect canvas (1- sx) (1- sy) (+ bw 2) (+ bh 2) 1 (bevel-ramp-hi cr))
@@ -1292,6 +1387,39 @@
   (%blinken-draw-hex-digit sap cw left top right bottom x y (the fixnum (ash byte -4)) px32)
   (%blinken-draw-hex-digit sap cw left top right bottom (the fixnum (+ x 6)) y (logand byte #xF) px32))
 
+(defun %blinken-draw-hex-digit-scaled (sap cw left top right bottom x y nibble px32 sfp)
+  (declare (type sb-sys:system-area-pointer sap)
+           (type fixnum cw left top right bottom x y nibble)
+           (type (unsigned-byte 32) px32 sfp)
+           (optimize (speed 3) (safety 1)))
+  (let ((font *blinken-hex-font-5x7*))
+    (declare (type (simple-array (unsigned-byte 8) (16 7)) font))
+    (dotimes (row 7)
+      (let* ((ry0 (max top (canvas-scale-px (the fixnum (+ y row)) sfp)))
+             (ry1 (min bottom (canvas-scale-px (the fixnum (+ y row 1)) sfp))))
+        (declare (type fixnum ry0 ry1))
+        (when (< ry0 ry1)
+          (let ((bits (aref font nibble row)))
+            (declare (type (unsigned-byte 8) bits))
+            (dotimes (col 5)
+              (when (logbitp (the (integer 0 4) (- 4 col)) bits)
+                (let* ((rx0 (max left (canvas-scale-px (the fixnum (+ x col)) sfp)))
+                       (rx1 (min right (canvas-scale-px (the fixnum (+ x col 1)) sfp))))
+                  (declare (type fixnum rx0 rx1))
+                  (when (< rx0 rx1)
+                    (loop for py fixnum from ry0 below ry1
+                          for row-off fixnum = (the fixnum (ash (the fixnum (* py cw)) 2)) do
+                            (loop for px fixnum from rx0 below rx1 do
+                              (setf (sb-sys:sap-ref-32 sap (the fixnum (+ row-off (the fixnum (ash px 2)))))
+                                    px32)))))))))))))
+
+(defun %blinken-draw-hex-byte-scaled (sap cw left top right bottom x y byte px32 sfp)
+  (declare (type sb-sys:system-area-pointer sap)
+           (type fixnum cw left top right bottom x y byte)
+           (type (unsigned-byte 32) px32 sfp))
+  (%blinken-draw-hex-digit-scaled sap cw left top right bottom x y (ash byte -4) px32 sfp)
+  (%blinken-draw-hex-digit-scaled sap cw left top right bottom (+ x 6) y (logand byte #xF) px32 sfp))
+
 (defclass ui-gbc-blinkenlights (ui-node)
   ((app           :initarg :app :reader blinken-app)
    (mem-base      :initarg :mem-base :initform #xC000 :accessor blinken-mem-base)
@@ -1623,7 +1751,9 @@ Returns number of bytes that changed on this sample."
            (cell-w (max 15 (min 21 (floor (- w 168) 16))))
            (ascii-x (+ hex-x (* 16 cell-w) 10))
            (sap (generix.canvas::canvas-sap canvas))
-           (canvas-w (the fixnum (generix.canvas::canvas-width canvas))))
+           (sfp (canvas-scale-fp canvas))
+           (hi-p (> sfp +canvas-scale-fp-one+))
+           (canvas-w (the fixnum (canvas-pixel-width canvas))))
       (canvas-draw-text canvas
                         (format nil "LIVE MEMORY $~4,'0X..$~4,'0X  (~DΔ/frame · scroll to pan)"
                                 (blinken-mem-base node)
@@ -1631,7 +1761,10 @@ Returns number of bytes that changed on this sample."
                                 (%blinken-wram-writes node))
                         lx y #xE6A23CFF :font :mono-small)
       (incf y 15)
-      (multiple-value-bind (cl ct cr-b cb) (generix.canvas::%clip-bounds canvas)
+      (multiple-value-bind (cl ct cr-b cb)
+          (if hi-p
+              (generix.canvas::%physical-clip-bounds canvas)
+              (generix.canvas::%clip-bounds canvas))
         (dotimes (row 16)
           (when (> (+ y row-h) max-hex-y)
             (return))
@@ -1648,9 +1781,13 @@ Returns number of bytes that changed on this sample."
               (when (>= ht 2)
                 (canvas-fill-rect canvas (- cx 1) (- y 1) (- cell-w 1) (- row-h 2)
                                   (aref *blinken-heat-bg* ht)))
-              (%blinken-draw-hex-byte sap canvas-w cl ct cr-b cb
-                                      (+ cx 1) (+ y 3) b
-                                      (generix.canvas::%rgba->premul-argb32 fg))))
+              (if hi-p
+                  (%blinken-draw-hex-byte-scaled sap canvas-w cl ct cr-b cb
+                                                 (+ cx 1) (+ y 3) b
+                                                 (generix.canvas::%rgba->premul-argb32 fg) sfp)
+                  (%blinken-draw-hex-byte sap canvas-w cl ct cr-b cb
+                                          (+ cx 1) (+ y 3) b
+                                          (generix.canvas::%rgba->premul-argb32 fg)))))
           (when (< (+ ascii-x 96) (+ dx w -6))
             (dotimes (col 16)
               (let ((b (aref mem-curr (+ (* row 16) col))))

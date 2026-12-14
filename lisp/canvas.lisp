@@ -93,7 +93,18 @@
 (defvar *mono-bold-fonts-by-size* (make-hash-table :test #'eql))
 (defvar *ui-fonts-by-size* (make-hash-table :test #'eql))
 (defvar *ui-bold-fonts-by-size* (make-hash-table :test #'eql))
+(defvar *scaled-fonts* (make-hash-table :test #'eql)
+  "Cache of HiDPI-scaled FreeType handles keyed by (logior (ash kind-code 16) phys-px).")
+(defvar *font-sap-info* (make-hash-table :test #'eql)
+  "Reverse map from base FreeType handle address to (logior (ash kind-code 16) base-px).")
 (defvar *font-metrics-available* :unknown)
+
+(defun %record-font-sap-info (handle kind-code px)
+  (when (and handle (sb-sys:system-area-pointer-p handle)
+             (not (sb-sys:sap= handle (sb-sys:int-sap 0))))
+    (setf (gethash (sb-sys:sap-int handle) *font-sap-info*)
+          (logior (ash kind-code 16) (logand px #xFFFF))))
+  handle)
 
 (defun %font-metrics-available-p ()
   (when (eq *font-metrics-available* :unknown)
@@ -305,21 +316,35 @@ CANDIDATES, then Fontconfig FC-PATTERNS."
         (setf *font-regular*    (%open-ft-checked mono 13 fallbacks)
               *font-large*      (%open-ft-checked mono 15 fallbacks)
               *font-mono-small* (%open-ft-checked mono 11 fallbacks))
-        (when *font-regular*    (setf (gethash 13 *mono-fonts-by-size*) *font-regular*))
-        (when *font-large*      (setf (gethash 15 *mono-fonts-by-size*) *font-large*))
-        (when *font-mono-small* (setf (gethash 11 *mono-fonts-by-size*) *font-mono-small*)))
+        (when *font-regular*
+          (setf (gethash 13 *mono-fonts-by-size*) *font-regular*)
+          (%record-font-sap-info *font-regular* 0 13))
+        (when *font-large*
+          (setf (gethash 15 *mono-fonts-by-size*) *font-large*)
+          (%record-font-sap-info *font-large* 0 15))
+        (when *font-mono-small*
+          (setf (gethash 11 *mono-fonts-by-size*) *font-mono-small*)
+          (%record-font-sap-info *font-mono-small* 0 11)))
       (setf *font-mono-bold*  (or (%open-ft-checked mono-bold 13 fallbacks) *font-regular*)
             *font-ui-regular* (or (%open-ft-checked ui 13 fallbacks) *font-regular*)
             *font-ui-bold*    (or (%open-ft-checked ui-bold 13 fallbacks) *font-mono-bold* *font-regular*)
             *font-ui-small*   (or (%open-ft-checked ui 11 fallbacks) *font-mono-small* *font-regular*))
       (when *font-mono-bold*
-        (setf (gethash 13 *mono-bold-fonts-by-size*) *font-mono-bold*))
+        (setf (gethash 13 *mono-bold-fonts-by-size*) *font-mono-bold*)
+        (unless (eq *font-mono-bold* *font-regular*)
+          (%record-font-sap-info *font-mono-bold* 1 13)))
       (when *font-ui-regular*
-        (setf (gethash 13 *ui-fonts-by-size*) *font-ui-regular*))
+        (setf (gethash 13 *ui-fonts-by-size*) *font-ui-regular*)
+        (unless (eq *font-ui-regular* *font-regular*)
+          (%record-font-sap-info *font-ui-regular* 2 13)))
       (when *font-ui-small*
-        (setf (gethash 11 *ui-fonts-by-size*) *font-ui-small*))
+        (setf (gethash 11 *ui-fonts-by-size*) *font-ui-small*)
+        (unless (or (eq *font-ui-small* *font-mono-small*) (eq *font-ui-small* *font-regular*))
+          (%record-font-sap-info *font-ui-small* 2 11)))
       (when *font-ui-bold*
-        (setf (gethash 13 *ui-bold-fonts-by-size*) *font-ui-bold*))))
+        (setf (gethash 13 *ui-bold-fonts-by-size*) *font-ui-bold*)
+        (unless (or (eq *font-ui-bold* *font-mono-bold*) (eq *font-ui-bold* *font-regular*))
+          (%record-font-sap-info *font-ui-bold* 3 13)))))
   (not (null *font-regular*)))
 
 (defun active-font-paths ()
@@ -343,6 +368,7 @@ CANDIDATES, then Fontconfig FC-PATTERNS."
       (maphash (lambda (k v) (declare (ignore k)) (close-once v)) *mono-bold-fonts-by-size*)
       (maphash (lambda (k v) (declare (ignore k)) (close-once v)) *ui-fonts-by-size*)
       (maphash (lambda (k v) (declare (ignore k)) (close-once v)) *ui-bold-fonts-by-size*)
+      (maphash (lambda (k v) (declare (ignore k)) (close-once v)) *scaled-fonts*)
       (dolist (f (list *font-regular* *font-large* *font-mono-bold* *font-mono-small*
                        *font-ui-regular* *font-ui-bold* *font-ui-small*))
         (close-once f))))
@@ -350,6 +376,8 @@ CANDIDATES, then Fontconfig FC-PATTERNS."
   (clrhash *mono-bold-fonts-by-size*)
   (clrhash *ui-fonts-by-size*)
   (clrhash *ui-bold-fonts-by-size*)
+  (clrhash *scaled-fonts*)
+  (clrhash *font-sap-info*)
   (setf *font-regular* nil
         *font-large* nil
         *font-mono-bold* nil
@@ -374,6 +402,7 @@ CANDIDATES, then Fontconfig FC-PATTERNS."
                  (handle (and path (%open-ft-checked path px *font-fallbacks*))))
             (when handle
               (setf (gethash px table) handle)
+              (%record-font-sap-info handle (if bold-p 1 0) px)
               handle)))
         (if bold-p (or *font-mono-bold* *font-regular*) *font-regular*))))
 
@@ -391,6 +420,7 @@ CANDIDATES, then Fontconfig FC-PATTERNS."
                      (handle (and path (%open-ft-checked path px *font-fallbacks*))))
                 (when handle
                   (setf (gethash px table) handle)
+                  (%record-font-sap-info handle (if bold-p 3 2) px)
                   handle)))
             (if bold-p (or *font-ui-bold* *font-mono-bold* *font-regular*)
                 (or *font-ui-regular* *font-regular*))))))
@@ -403,6 +433,14 @@ CANDIDATES, then Fontconfig FC-PATTERNS."
 ;;; Off-Heap Premultiplied BGRA8888 Canvas (Zero GC heap, Zero C swizzle!)
 ;;; ---------------------------------------------------------------------------
 
+(defconstant +canvas-scale-fp-one+ 65536
+  "16.16 fixed-point identity backing scale factor (1.0x).")
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(+canvas-scale-fp-one+
+            canvas-pixel-width canvas-pixel-height canvas-stride
+            canvas-scale-fp canvas-scale-px scaled-font-handle)))
+
 (defstruct (rgba-canvas (:constructor %make-rgba-canvas)
                         (:conc-name canvas-))
   (width 0 :type (unsigned-byte 32))
@@ -410,16 +448,108 @@ CANDIDATES, then Fontconfig FC-PATTERNS."
   (alien nil)
   (sap (sb-sys:int-sap 0) :type sb-sys:system-area-pointer))
 
-(defun make-rgba-canvas (width height)
-  (let* ((nbytes (* width height 4))
-         (alien (sb-alien:make-alien (sb-alien:unsigned 8) nbytes)))
-    (%make-rgba-canvas :width width
-                       :height height
-                       :alien alien
-                       :sap (sb-alien:alien-sap alien))))
+;; Keep RGBA-CANVAS struct layout unchanged for live reload safety; store HiDPI
+;; backing metadata externally ONLY for canvases with scale-fp > 65536 (0 B at 1x).
+(defstruct (canvas-hidpi-meta (:conc-name chm-))
+  (logical-w 0 :type (unsigned-byte 32))
+  (logical-h 0 :type (unsigned-byte 32))
+  (pixel-width 0 :type (unsigned-byte 32))
+  (pixel-height 0 :type (unsigned-byte 32))
+  (scale-fp 65536 :type (unsigned-byte 32)))
+
+(defvar *canvas-hidpi-meta* (make-hash-table :test #'eq :weakness :key :synchronized t)
+  "Weak-key map from HiDPI RGBA-CANVAS (scale-fp > 65536) to CANVAS-HIDPI-META.")
+(defvar *canvas-hidpi-by-sap* (make-hash-table :test #'eql :synchronized t)
+  "Secondary map from HiDPI canvas SAP address to CANVAS-HIDPI-META for C-address callers.")
+
+(declaim (inline canvas-scale-px %scale-canvas-dim %canvas-hidpi-meta %lookup-hidpi-meta-by-sap
+                 canvas-pixel-width canvas-pixel-height canvas-stride canvas-scale-fp))
+
+(defun canvas-scale-px (v scale-fp)
+  "Scale signed logical pixel coordinate or extent V by 16.16 SCALE-FP (identity at <= 1.0x, 0 B GC)."
+  (declare (type fixnum v) (type (unsigned-byte 32) scale-fp)
+           (optimize (speed 3) (safety 1)))
+  (if (<= scale-fp +canvas-scale-fp-one+)
+      v
+      (the fixnum (values (round (the fixnum (* v (the fixnum scale-fp))) +canvas-scale-fp-one+)))))
+
+(defun %scale-canvas-dim (px scale-fp)
+  (declare (type fixnum px) (type (unsigned-byte 32) scale-fp)
+           (optimize (speed 3) (safety 1)))
+  (if (<= scale-fp +canvas-scale-fp-one+)
+      px
+      (max 1 (canvas-scale-px (max 1 px) scale-fp))))
+
+(defun %canvas-hidpi-meta (canvas)
+  (declare (type rgba-canvas canvas) (optimize (speed 3) (safety 1)))
+  (let ((ht *canvas-hidpi-meta*))
+    (unless (zerop (hash-table-count ht))
+      (gethash canvas ht))))
+
+(defun %lookup-hidpi-meta-by-sap (sap-int)
+  (declare (type (unsigned-byte 64) sap-int) (optimize (speed 3) (safety 1)))
+  (let ((ht *canvas-hidpi-by-sap*))
+    (unless (zerop (hash-table-count ht))
+      (gethash sap-int ht))))
+
+(defun canvas-pixel-width (canvas)
+  "Return CANVAS's physical backing buffer width in pixels (equals CANVAS-WIDTH at 1.0x)."
+  (declare (type rgba-canvas canvas) (optimize (speed 3) (safety 1)))
+  (let ((meta (%canvas-hidpi-meta canvas)))
+    (if meta
+        (chm-pixel-width (the canvas-hidpi-meta meta))
+        (canvas-width canvas))))
+
+(defun canvas-pixel-height (canvas)
+  "Return CANVAS's physical backing buffer height in pixels (equals CANVAS-HEIGHT at 1.0x)."
+  (declare (type rgba-canvas canvas) (optimize (speed 3) (safety 1)))
+  (let ((meta (%canvas-hidpi-meta canvas)))
+    (if meta
+        (chm-pixel-height (the canvas-hidpi-meta meta))
+        (canvas-height canvas))))
+
+(defun canvas-stride (canvas)
+  "Return CANVAS's physical row stride in bytes (4 * CANVAS-PIXEL-WIDTH)."
+  (declare (type rgba-canvas canvas) (optimize (speed 3) (safety 1)))
+  (the fixnum (ash (the fixnum (canvas-pixel-width canvas)) 2)))
+
+(defun canvas-scale-fp (canvas)
+  "Return CANVAS's 16.16 fixed-point HiDPI scale factor (65536 = 1.0x)."
+  (declare (type rgba-canvas canvas) (optimize (speed 3) (safety 1)))
+  (let ((meta (%canvas-hidpi-meta canvas)))
+    (if meta
+        (chm-scale-fp (the canvas-hidpi-meta meta))
+        +canvas-scale-fp-one+)))
+
+(defun make-rgba-canvas (width height &key (scale-fp +canvas-scale-fp-one+))
+  (let* ((sfp (if (and (integerp scale-fp) (> scale-fp +canvas-scale-fp-one+))
+                  scale-fp
+                  +canvas-scale-fp-one+))
+         (pw (if (> sfp +canvas-scale-fp-one+) (%scale-canvas-dim width sfp) width))
+         (ph (if (> sfp +canvas-scale-fp-one+) (%scale-canvas-dim height sfp) height))
+         (nbytes (* pw ph 4))
+         (alien (sb-alien:make-alien (sb-alien:unsigned 8) nbytes))
+         (sap (sb-alien:alien-sap alien))
+         (canvas (%make-rgba-canvas :width width
+                                    :height height
+                                    :alien alien
+                                    :sap sap)))
+    (when (> sfp +canvas-scale-fp-one+)
+      (let ((meta (make-canvas-hidpi-meta :logical-w width
+                                          :logical-h height
+                                          :pixel-width pw
+                                          :pixel-height ph
+                                          :scale-fp sfp)))
+        (setf (gethash canvas *canvas-hidpi-meta*) meta
+              (gethash (sb-sys:sap-int sap) *canvas-hidpi-by-sap*) meta)))
+    canvas))
 
 (defun destroy-rgba-canvas (canvas)
   (when (canvas-alien canvas)
+    (unless (zerop (hash-table-count *canvas-hidpi-meta*))
+      (remhash canvas *canvas-hidpi-meta*))
+    (unless (zerop (hash-table-count *canvas-hidpi-by-sap*))
+      (remhash (sb-sys:sap-int (canvas-sap canvas)) *canvas-hidpi-by-sap*))
     (sb-alien:free-alien (canvas-alien canvas))
     (setf (canvas-alien canvas) nil)))
 
@@ -438,7 +568,7 @@ CANDIDATES, then Fontconfig FC-PATTERNS."
 
 (defvar *canvas-clips* nil)
 
-(declaim (inline %clip-bounds))
+(declaim (inline %clip-bounds %physical-clip-bounds))
 (defun %clip-bounds (canvas)
   (declare (type rgba-canvas canvas) (optimize (speed 3) (safety 1)))
   (let ((clips *canvas-clips*))
@@ -450,6 +580,23 @@ CANDIDATES, then Fontconfig FC-PATTERNS."
                 (values (the fixnum (first b)) (the fixnum (second b))
                         (the fixnum (third b)) (the fixnum (fourth b))))
               (values 0 0 (the fixnum (canvas-width canvas)) (the fixnum (canvas-height canvas))))))))
+
+(defun %physical-clip-bounds (canvas)
+  "Return CANVAS's active half-open clip rectangle in physical backing pixels (0 B GC)."
+  (declare (type rgba-canvas canvas) (optimize (speed 3) (safety 1)))
+  (multiple-value-bind (left top right bottom) (%clip-bounds canvas)
+    (declare (type fixnum left top right bottom))
+    (let ((meta (%canvas-hidpi-meta canvas)))
+      (if (null meta)
+          (values left top right bottom)
+          (let* ((m (the canvas-hidpi-meta meta))
+                 (sfp (chm-scale-fp m))
+                 (pw (the fixnum (chm-pixel-width m)))
+                 (ph (the fixnum (chm-pixel-height m))))
+            (values (max 0 (min pw (canvas-scale-px left sfp)))
+                    (max 0 (min ph (canvas-scale-px top sfp)))
+                    (max 0 (min pw (canvas-scale-px right sfp)))
+                    (max 0 (min ph (canvas-scale-px bottom sfp)))))))))
 
 (defun %call-with-clip (canvas x y w h function)
   (multiple-value-bind (left top right bottom) (%clip-bounds canvas)
@@ -470,22 +617,47 @@ CANDIDATES, then Fontconfig FC-PATTERNS."
            (type fixnum x y w h)
            (type (unsigned-byte 32) rgba)
            (optimize (speed 3) (safety 1)))
-  (multiple-value-bind (left top right bottom) (%clip-bounds canvas)
-    (let* ((cw (the fixnum (canvas-width canvas)))
-           (sap (canvas-sap canvas))
-           (x0 (max left x))
-           (y0 (max top y))
-           (x1 (min right (+ x w)))
-           (y1 (min bottom (+ y h)))
-           (px32 (%rgba->premul-argb32 rgba)))
-      (declare (type fixnum cw x0 y0 x1 y1)
-               (type (unsigned-byte 32) px32))
-      (loop for py fixnum from y0 below y1 do
-        (let ((row-off (the fixnum (* (the fixnum (* py cw)) 4))))
-          (declare (type fixnum row-off))
-          (loop for px fixnum from x0 below x1 do
-            (setf (sb-sys:sap-ref-32 sap (the fixnum (+ row-off (the fixnum (* px 4)))))
-                  px32)))))))
+  (let ((meta (%canvas-hidpi-meta canvas)))
+    (if (null meta)
+        (multiple-value-bind (left top right bottom) (%clip-bounds canvas)
+          (let* ((cw (the fixnum (canvas-width canvas)))
+                 (sap (canvas-sap canvas))
+                 (x0 (max left x))
+                 (y0 (max top y))
+                 (x1 (min right (the fixnum (+ x w))))
+                 (y1 (min bottom (the fixnum (+ y h))))
+                 (px32 (%rgba->premul-argb32 rgba)))
+            (declare (type fixnum cw x0 y0 x1 y1)
+                     (type (unsigned-byte 32) px32))
+            (loop for py fixnum from y0 below y1 do
+              (let ((row-off (the fixnum (* (the fixnum (* py cw)) 4))))
+                (declare (type fixnum row-off))
+                (loop for px fixnum from x0 below x1 do
+                  (setf (sb-sys:sap-ref-32 sap (the fixnum (+ row-off (the fixnum (* px 4)))))
+                        px32))))))
+        (let* ((m (the canvas-hidpi-meta meta))
+               (sfp (chm-scale-fp m))
+               (cw (the fixnum (chm-pixel-width m)))
+               (sap (canvas-sap canvas))
+               (rx0 (canvas-scale-px x sfp))
+               (ry0 (canvas-scale-px y sfp))
+               (rx1 (canvas-scale-px (the fixnum (+ x w)) sfp))
+               (ry1 (canvas-scale-px (the fixnum (+ y h)) sfp))
+               (px32 (%rgba->premul-argb32 rgba)))
+          (declare (type fixnum cw rx0 ry0 rx1 ry1)
+                   (type (unsigned-byte 32) px32))
+          (multiple-value-bind (left top right bottom) (%physical-clip-bounds canvas)
+            (let ((x0 (max left rx0))
+                  (y0 (max top ry0))
+                  (x1 (min right rx1))
+                  (y1 (min bottom ry1)))
+              (declare (type fixnum left top right bottom x0 y0 x1 y1))
+              (loop for py fixnum from y0 below y1 do
+                (let ((row-off (the fixnum (ash (the fixnum (* py cw)) 2))))
+                  (declare (type fixnum row-off))
+                  (loop for px fixnum from x0 below x1 do
+                    (setf (sb-sys:sap-ref-32 sap (the fixnum (+ row-off (the fixnum (ash px 2)))))
+                          px32))))))))))
 
 (defun canvas-clear (canvas rgba)
   (canvas-fill-rect canvas 0 0 (canvas-width canvas) (canvas-height canvas) rgba))
@@ -756,6 +928,64 @@ CANDIDATES, then Fontconfig FC-PATTERNS."
             (:mono-small (mono-font-handle (max 9 (- *ui-font-size* 2)) :bold-p nil))
             (otherwise   (if (>= scale 2) *font-large* *font-regular*))))))
 
+(defun %font-spec-kind-and-px (font scale)
+  "Return (VALUES kind-code base-px) where kind-code is 0=:mono, 1=:mono-bold, 2=:ui, 3=:ui-bold."
+  (if (consp font)
+      (let ((kind (car font))
+            (px (if (integerp (cdr font)) (max 8 (min 36 (cdr font))) 13)))
+        (case kind
+          (:mono-bold (values 1 px))
+          (:ui-bold   (values (if *ui-font-use-mono-p* 1 3) px))
+          (:ui        (values (if *ui-font-use-mono-p* 0 2) px))
+          (otherwise  (values 0 px))))
+      (case font
+        (:ui-bold    (values (if *ui-font-use-mono-p* 1 3) *ui-font-size*))
+        (:ui         (values (if *ui-font-use-mono-p* 0 2) *ui-font-size*))
+        (:ui-small   (values (if *ui-font-use-mono-p* 0 2) (max 9 (- *ui-font-size* 2))))
+        (:mono-bold  (values 1 13))
+        (:mono-small (values 0 (if (= *ui-font-size* 13) 11 (max 9 (- *ui-font-size* 2)))))
+        (otherwise   (values 0 (if (>= scale 2) 15 13))))))
+
+(defun %get-scaled-font-by-kind-px (kind phys-px)
+  "Return a cached FreeType handle for KIND (0..3) at physical pixel size PHYS-PX (clamped 8..144)."
+  (let* ((px (max 8 (min 144 phys-px)))
+         (key (logior (ash kind 16) px)))
+    (or (gethash key *scaled-fonts*)
+        (when *font-lib-loaded*
+          (let* ((path (case kind
+                         (1 (or *mono-bold-font-path* *mono-font-path*))
+                         (2 (or *ui-font-path* *mono-font-path*))
+                         (3 (or *ui-bold-font-path* *ui-font-path* *mono-bold-font-path* *mono-font-path*))
+                         (otherwise *mono-font-path*)))
+                 (handle (and path (%open-ft-checked path px *font-fallbacks*))))
+            (when handle
+              (setf (gethash key *scaled-fonts*) handle)
+              handle))))))
+
+(defun scaled-font-handle (font scale-fp &key (scale 1))
+  "Return a cached FreeType font handle for FONT scaled by 16.16 SCALE-FP.
+At SCALE-FP <= 65536 (1.0x), returns the exact base handle with zero extra overhead."
+  (if (<= scale-fp +canvas-scale-fp-one+)
+      (%resolve-font scale font)
+      (multiple-value-bind (kind base-px) (%font-spec-kind-and-px font scale)
+        (or (%get-scaled-font-by-kind-px
+             kind (values (round (* base-px scale-fp) +canvas-scale-fp-one+)))
+            (%resolve-font scale font)))))
+
+(defun %scale-font-sap-int (sap-int scale-fp)
+  "Map a base FreeType handle integer address SAP-INT to its SCALE-FP scaled handle address (0 B on hit)."
+  (declare (type (unsigned-byte 64) sap-int) (type (unsigned-byte 32) scale-fp))
+  (if (or (zerop sap-int) (<= scale-fp +canvas-scale-fp-one+))
+      sap-int
+      (let ((info (gethash sap-int *font-sap-info*)))
+        (if (null info)
+            sap-int
+            (let* ((kind (ash info -16))
+                   (base-px (logand info #xFFFF))
+                   (phys-px (values (round (* base-px scale-fp) +canvas-scale-fp-one+)))
+                   (handle (%get-scaled-font-by-kind-px kind phys-px)))
+              (if handle (sb-sys:sap-int handle) sap-int))))))
+
 (defun font-metrics (&key (scale 1) font)
   "Return (VALUES cell-w cell-h ascender) in pixels for FONT/SCALE."
   (let ((f (%resolve-font scale font)))
@@ -801,7 +1031,7 @@ CANDIDATES, then Fontconfig FC-PATTERNS."
 
 (defun %legacy-clipped-text (font canvas text x y color left top right bottom)
   (let* ((w (- right left)) (h (- bottom top)) (size (* w h))
-         (sap (canvas-sap canvas)) (stride (canvas-width canvas)))
+         (sap (canvas-sap canvas)) (stride (canvas-pixel-width canvas)))
     (sb-thread:with-mutex (*font-scratch-lock*)
       (when (< (length *font-scratch*) size)
         (setf *font-scratch* (make-array size :element-type '(unsigned-byte 32))))
@@ -823,32 +1053,67 @@ CANDIDATES, then Fontconfig FC-PATTERNS."
 
 (defun canvas-draw-text (canvas text x y rgba &key (scale 1) font)
   "Draw TEXT using crisp anti-aliased FreeType2 (BGRA fast path) or 8x8 bitmap fallback."
-  (let ((f (%resolve-font scale font)))
-    (if f
-        (let ((text (%font-text text)))
-          (multiple-value-bind (left top right bottom) (%clip-bounds canvas)
-            (cond ((%font-cells-available-p)
-                   (sb-kernel:with-array-data ((data (the string text)) (start) (end (length text))
-                                               :force-inline t)
-                     (let ((unit (if (typep data 'simple-base-string) 1 4)))
-                       (sb-sys:with-pinned-objects (data)
-                         (%ft-draw-cells f (canvas-sap canvas) (canvas-width canvas)
-                                         (canvas-height canvas) x y rgba
-                                         (sb-sys:sap+ (sb-sys:vector-sap data) (* start unit))
-                                         (- end start) unit left top right bottom)))))
-                  ((and (zerop left) (zerop top) (= right (canvas-width canvas))
-                        (= bottom (canvas-height canvas)))
-                   (%ft-draw-bgra f (canvas-sap canvas) right bottom x y rgba text))
-                  ((%clipped-font-available-p)
-                   (%ft-draw-clipped f (canvas-sap canvas) (canvas-width canvas)
-                                     (canvas-height canvas) x y rgba text left top right bottom))
-                  (t (%legacy-clipped-text f canvas text x y rgba left top right bottom)))))
-        (let ((cx x)
-              (step (* 8 scale)))
-          (loop for ch across text do
-            (%draw-char-bitmap canvas ch cx y scale rgba)
-            (incf cx step))
-          (- cx x)))))
+  (let ((meta (%canvas-hidpi-meta canvas)))
+    (if (null meta)
+        (let ((f (%resolve-font scale font)))
+          (if f
+              (let ((text (%font-text text)))
+                (multiple-value-bind (left top right bottom) (%clip-bounds canvas)
+                  (cond ((%font-cells-available-p)
+                         (sb-kernel:with-array-data ((data (the string text)) (start) (end (length text))
+                                                     :force-inline t)
+                           (let ((unit (if (typep data 'simple-base-string) 1 4)))
+                             (sb-sys:with-pinned-objects (data)
+                               (%ft-draw-cells f (canvas-sap canvas) (canvas-width canvas)
+                                               (canvas-height canvas) x y rgba
+                                               (sb-sys:sap+ (sb-sys:vector-sap data) (* start unit))
+                                               (- end start) unit left top right bottom)))))
+                        ((and (zerop left) (zerop top) (= right (canvas-width canvas))
+                              (= bottom (canvas-height canvas)))
+                         (%ft-draw-bgra f (canvas-sap canvas) right bottom x y rgba text))
+                        ((%clipped-font-available-p)
+                         (%ft-draw-clipped f (canvas-sap canvas) (canvas-width canvas)
+                                           (canvas-height canvas) x y rgba text left top right bottom))
+                        (t (%legacy-clipped-text f canvas text x y rgba left top right bottom)))))
+              (let ((cx x)
+                    (step (* 8 scale)))
+                (loop for ch across text do
+                  (%draw-char-bitmap canvas ch cx y scale rgba)
+                  (incf cx step))
+                (- cx x))))
+        (let* ((m (the canvas-hidpi-meta meta))
+               (sfp (chm-scale-fp m))
+               (pw (the fixnum (chm-pixel-width m)))
+               (ph (the fixnum (chm-pixel-height m)))
+               (f (scaled-font-handle font sfp :scale scale)))
+          (if f
+              (let ((text (%font-text text))
+                    (px (canvas-scale-px x sfp))
+                    (py (canvas-scale-px y sfp)))
+                (multiple-value-bind (left top right bottom) (%physical-clip-bounds canvas)
+                  (let ((adv
+                          (cond ((%font-cells-available-p)
+                                 (sb-kernel:with-array-data ((data (the string text)) (start) (end (length text))
+                                                             :force-inline t)
+                                   (let ((unit (if (typep data 'simple-base-string) 1 4)))
+                                     (sb-sys:with-pinned-objects (data)
+                                       (%ft-draw-cells f (canvas-sap canvas) pw ph px py rgba
+                                                       (sb-sys:sap+ (sb-sys:vector-sap data) (* start unit))
+                                                       (- end start) unit left top right bottom)))))
+                                ((and (zerop left) (zerop top) (= right pw) (= bottom ph))
+                                 (%ft-draw-bgra f (canvas-sap canvas) pw ph px py rgba text))
+                                ((%clipped-font-available-p)
+                                 (%ft-draw-clipped f (canvas-sap canvas) pw ph px py rgba text
+                                                   left top right bottom))
+                                (t (%legacy-clipped-text f canvas text px py rgba
+                                                         left top right bottom)))))
+                    (values (round (* adv +canvas-scale-fp-one+) sfp)))))
+              (let ((cx x)
+                    (step (* 8 scale)))
+                (loop for ch across text do
+                  (%draw-char-bitmap canvas ch cx y scale rgba)
+                  (incf cx step))
+                (- cx x)))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Core Presentation Hit-Box & Listener Entry Data Structures
@@ -909,25 +1174,55 @@ CANDIDATES, then Fontconfig FC-PATTERNS."
       (incf x b) (incf y b) (decf w (the fixnum (* 2 b))) (decf h (the fixnum (* 2 b)))
       (when (and (plusp w) (plusp h))
         (when sheen-p
-          (multiple-value-bind (left top right bottom) (%clip-bounds canvas)
-            (let* ((x0 (max left x))
-                   (x1 (min right (the fixnum (+ x w))))
-                   (r0 (max 0 (the fixnum (- top y))))
-                   (r1 (min h (the fixnum (- bottom y))))
-                   (denom (max 1 (the fixnum (1- h))))
-                   (cw (the fixnum (canvas-width canvas)))
-                   (sap (canvas-sap canvas)))
-              (declare (type fixnum left top right bottom x0 x1 r0 r1 denom cw)
-                       (type sb-sys:system-area-pointer sap))
-              (when (and (< x0 x1) (< r0 r1))
-                (loop for row fixnum from r0 below r1
-                      for change fixnum = (- 7 (the fixnum (round (the fixnum (* 16 row)) denom)))
-                      for pct of-type (integer -9 9) = (if sunken-p (- change) change)
-                      for px32 of-type (unsigned-byte 32) = (%rgba->premul-argb32 (sheen-color base-rgba pct))
-                      for start fixnum = (the fixnum (ash (the fixnum (+ (the fixnum (* (the fixnum (+ y row)) cw)) x0)) 2))
-                      for end fixnum = (the fixnum (+ start (the fixnum (ash (the fixnum (- x1 x0)) 2))))
-                      do (loop for off fixnum from start below end by 4 do
-                           (setf (sb-sys:sap-ref-32 sap off) px32)))))))
+          (let ((meta (%canvas-hidpi-meta canvas)))
+            (if (null meta)
+                (multiple-value-bind (left top right bottom) (%clip-bounds canvas)
+                  (let* ((x0 (max left x))
+                         (x1 (min right (the fixnum (+ x w))))
+                         (r0 (max 0 (the fixnum (- top y))))
+                         (r1 (min h (the fixnum (- bottom y))))
+                         (denom (max 1 (the fixnum (1- h))))
+                         (cw (the fixnum (canvas-width canvas)))
+                         (sap (canvas-sap canvas)))
+                    (declare (type fixnum left top right bottom x0 x1 r0 r1 denom cw)
+                             (type sb-sys:system-area-pointer sap))
+                    (when (and (< x0 x1) (< r0 r1))
+                      (loop for row fixnum from r0 below r1
+                            for change fixnum = (- 7 (the fixnum (round (the fixnum (* 16 row)) denom)))
+                            for pct of-type (integer -9 9) = (if sunken-p (- change) change)
+                            for px32 of-type (unsigned-byte 32) = (%rgba->premul-argb32 (sheen-color base-rgba pct))
+                            for start fixnum = (the fixnum (ash (the fixnum (+ (the fixnum (* (the fixnum (+ y row)) cw)) x0)) 2))
+                            for end fixnum = (the fixnum (+ start (the fixnum (ash (the fixnum (- x1 x0)) 2))))
+                            do (loop for off fixnum from start below end by 4 do
+                                 (setf (sb-sys:sap-ref-32 sap off) px32))))))
+                (let* ((m (the canvas-hidpi-meta meta))
+                       (sfp (chm-scale-fp m))
+                       (cw (the fixnum (chm-pixel-width m)))
+                       (sap (canvas-sap canvas))
+                       (px (canvas-scale-px x sfp))
+                       (py (canvas-scale-px y sfp))
+                       (px-end (canvas-scale-px (the fixnum (+ x w)) sfp))
+                       (py-end (canvas-scale-px (the fixnum (+ y h)) sfp))
+                       (ph (the fixnum (- py-end py))))
+                  (declare (type fixnum cw px py px-end py-end ph)
+                           (type sb-sys:system-area-pointer sap))
+                  (when (plusp ph)
+                    (multiple-value-bind (left top right bottom) (%physical-clip-bounds canvas)
+                      (let* ((x0 (max left px))
+                             (x1 (min right px-end))
+                             (r0 (max 0 (the fixnum (- top py))))
+                             (r1 (min ph (the fixnum (- bottom py))))
+                             (denom (max 1 (the fixnum (1- ph)))))
+                        (declare (type fixnum left top right bottom x0 x1 r0 r1 denom))
+                        (when (and (< x0 x1) (< r0 r1))
+                          (loop for row fixnum from r0 below r1
+                                for change fixnum = (- 7 (the fixnum (round (the fixnum (* 16 row)) denom)))
+                                for pct of-type (integer -9 9) = (if sunken-p (- change) change)
+                                for px32 of-type (unsigned-byte 32) = (%rgba->premul-argb32 (sheen-color base-rgba pct))
+                                for start fixnum = (the fixnum (ash (the fixnum (+ (the fixnum (* (the fixnum (+ py row)) cw)) x0)) 2))
+                                for end fixnum = (the fixnum (+ start (the fixnum (ash (the fixnum (- x1 x0)) 2))))
+                                do (loop for off fixnum from start below end by 4 do
+                                     (setf (sb-sys:sap-ref-32 sap off) px32)))))))))))
         (when accent-top-rgba (canvas-fill-rect canvas x y w (min 2 h) accent-top-rgba))))))
 
 (defun canvas-draw-corner-reticle (canvas x y w h rgba &key (arm 6) (thickness 2))
@@ -987,35 +1282,42 @@ CANDIDATES, then Fontconfig FC-PATTERNS."
   (declare (type rgba-canvas canvas) (type fixnum x y w h offset-x offset-y spread)
            (type (unsigned-byte 8) alpha) (optimize (speed 3) (safety 1)))
   (when (and (plusp w) (plusp h) (plusp alpha))
-    (let* ((sx (the fixnum (+ x offset-x)))
-           (sy (the fixnum (+ y offset-y)))
-           (spread (max 0 spread))
-           (ex (the fixnum (+ sx w)))
-           (ey (the fixnum (+ sy h)))
-           (x-end (the fixnum (+ x w)))
-           (y-end (the fixnum (+ y h)))
-           (cw (the fixnum (canvas-width canvas)))
+    (let* ((meta (%canvas-hidpi-meta canvas))
+           (sfp (if meta (chm-scale-fp (the canvas-hidpi-meta meta)) +canvas-scale-fp-one+))
+           (hi-p (not (null meta)))
+           (cx0 (if hi-p (canvas-scale-px x sfp) x))
+           (cy0 (if hi-p (canvas-scale-px y sfp) y))
+           (x-end (if hi-p (canvas-scale-px (the fixnum (+ x w)) sfp) (the fixnum (+ x w))))
+           (y-end (if hi-p (canvas-scale-px (the fixnum (+ y h)) sfp) (the fixnum (+ y h))))
+           (sx (if hi-p (canvas-scale-px (the fixnum (+ x offset-x)) sfp) (the fixnum (+ x offset-x))))
+           (sy (if hi-p (canvas-scale-px (the fixnum (+ y offset-y)) sfp) (the fixnum (+ y offset-y))))
+           (ex (if hi-p (canvas-scale-px (the fixnum (+ x offset-x w)) sfp) (the fixnum (+ sx w))))
+           (ey (if hi-p (canvas-scale-px (the fixnum (+ y offset-y h)) sfp) (the fixnum (+ sy h))))
+           (spread-c (max 0 spread))
+           (pspread (if hi-p (canvas-scale-px spread-c sfp) spread-c))
+           (cw (the fixnum (if meta (chm-pixel-width (the canvas-hidpi-meta meta)) (canvas-width canvas))))
            (sap (canvas-sap canvas))
            (inner-a alpha)
            (inner-inv (the (unsigned-byte 8) (- 255 inner-a)))
            (outer-a (the (unsigned-byte 8) (round alpha 3)))
            (outer-inv (the (unsigned-byte 8) (- 255 outer-a))))
-      (declare (type fixnum sx sy spread ex ey x-end y-end cw)
+      (declare (type fixnum cx0 cy0 sx sy spread-c pspread ex ey x-end y-end cw)
                (type sb-sys:system-area-pointer sap)
                (type (unsigned-byte 8) inner-a inner-inv outer-a outer-inv))
-      (multiple-value-bind (left top right bottom) (%clip-bounds canvas)
-        (let ((py0 (max top (the fixnum (- sy spread))))
-              (py1 (min bottom (the fixnum (+ ey spread))))
-              (px0 (max left (the fixnum (- sx spread))))
-              (px1 (min right (the fixnum (+ ex spread)))))
+      (multiple-value-bind (left top right bottom)
+          (if hi-p (%physical-clip-bounds canvas) (%clip-bounds canvas))
+        (let ((py0 (max top (the fixnum (- sy pspread))))
+              (py1 (min bottom (the fixnum (+ ey pspread))))
+              (px0 (max left (the fixnum (- sx pspread))))
+              (px1 (min right (the fixnum (+ ex pspread)))))
           (declare (type fixnum left top right bottom py0 py1 px0 px1))
           (when (and (< px0 px1) (< py0 py1))
             (loop for py fixnum from py0 below py1
-                  for in-y-ctrl = (and (<= y py) (< py y-end))
+                  for in-y-ctrl = (and (<= cy0 py) (< py y-end))
                   for in-y-inner = (and (<= sy py) (< py ey))
                   for off fixnum = (the fixnum (ash (the fixnum (+ (the fixnum (* py cw)) px0)) 2)) do
                     (loop for px fixnum from px0 below px1 do
-                      (unless (and in-y-ctrl (<= x px) (< px x-end))
+                      (unless (and in-y-ctrl (<= cx0 px) (< px x-end))
                         (if (and in-y-inner (<= sx px) (< px ex))
                             (setf (sb-sys:sap-ref-32 sap off)
                                   (%darken-pixel-black (sb-sys:sap-ref-32 sap off) inner-a inner-inv))

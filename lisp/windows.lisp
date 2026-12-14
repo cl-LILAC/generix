@@ -141,6 +141,7 @@ multiples of 120 and unit detents, plus smooth touchpad deltas) into integer whe
    (canvas        :initform nil :accessor native-window-canvas)
    (tex-w         :initform 0 :accessor %native-window-tex-w)
    (tex-h         :initform 0 :accessor %native-window-tex-h)
+   (scale-fp      :initform 65536 :accessor %native-window-scale-fp)
    (hit-boxes     :initform nil :accessor native-window-hit-boxes)
    (hovered-box   :initform nil :accessor %native-window-hovered-box)
    (scroll-offset :initform 0 :accessor native-window-scroll-offset)
@@ -209,23 +210,55 @@ has NOT been closed or recycled by another window (foreign or native)."
     (when *on-native-window-destroyed*
       (funcall *on-native-window-destroyed* win engine))))
 
+(defun %output-scale-fp-for-id (engine oid)
+  "Look up active output OID's clamped 16.16 scale-fp (falling back to primary output), 0 B GC."
+  (declare (type tier1-engine engine)
+           (type (unsigned-byte 64) oid)
+           (optimize (speed 3) (safety 1)))
+  (let* ((outputs (engine-outputs engine))
+         (n (engine-output-count engine))
+         (primary-id (engine-output-id engine))
+         (fallback +output-scale-fp-one+))
+    (declare (type simple-vector outputs)
+             (type fixnum n)
+             (type (unsigned-byte 64) primary-id)
+             (type (unsigned-byte 32) fallback))
+    (dotimes (i n fallback)
+      (let ((o (the output-entry (svref outputs i))))
+        (when (output-entry-active-p o)
+          (let* ((id (output-entry-id o))
+                 (sfp (output-entry-scale-fp o))
+                 (clamped (if (> sfp +output-scale-fp-one+) sfp +output-scale-fp-one+)))
+            (declare (type (unsigned-byte 64) id)
+                     (type (unsigned-byte 32) sfp clamped))
+            (when (and (not (zerop oid)) (= id oid))
+              (return-from %output-scale-fp-for-id clamped))
+            (when (= id primary-id)
+              (setf fallback clamped))))))))
+
 (defun %ensure-native-backing (win engine)
   (let* ((entry (window-entry win))
          (w (max 64 (surface-entry-width entry)))
          (h (max 64 (surface-entry-height entry)))
+         (scale-fp (%output-scale-fp-for-id engine (surface-entry-output-id entry)))
          (backend (engine-backend engine)))
     (when (or (null (native-window-canvas win))
               (/= w (%native-window-tex-w win))
-              (/= h (%native-window-tex-h win)))
+              (/= h (%native-window-tex-h win))
+              (/= scale-fp (%native-window-scale-fp win)))
       (when (/= (surface-entry-texture-id entry) +hal-handle-null+)
         (backend-destroy-texture backend (surface-entry-texture-id entry)))
       (when (native-window-canvas win)
         (destroy-rgba-canvas (native-window-canvas win)))
-      (setf (native-window-canvas win) (make-rgba-canvas w h)
-            (surface-entry-texture-id entry) (backend-create-texture backend w h)
-            (%native-window-tex-w win) w
-            (%native-window-tex-h win) h
-            (native-window-dirty-p win) t))))
+      (let* ((canvas (make-rgba-canvas w h :scale-fp scale-fp))
+             (pw (canvas-pixel-width canvas))
+             (ph (canvas-pixel-height canvas)))
+        (setf (native-window-canvas win) canvas
+              (surface-entry-texture-id entry) (backend-create-texture backend pw ph)
+              (%native-window-tex-w win) w
+              (%native-window-tex-h win) h
+              (%native-window-scale-fp win) scale-fp
+              (native-window-dirty-p win) t)))))
 
 (defun native-window-hit-test (win sx sy)
   (let ((ix (truncate sx))
@@ -544,12 +577,23 @@ has NOT been closed or recycled by another window (foreign or native)."
     (let ((pane (pane-begin win engine)))
       (app-render (native-window-app win) pane)
       (pane-end pane)))
-  (let ((stride (* 4 (canvas-width canvas))))
-    ;; HAL x/y address the destination only. Each source row starts at
-    ;; sub-sap + row*stride, including when the rectangle is a single column.
-    (backend-upload-texture (engine-backend engine) (surface-entry-texture-id (window-entry win))
-                            x y width height
-                            (sb-sys:sap+ (canvas-sap canvas) (+ (* y stride) (* 4 x))) stride))
+  (let* ((sfp (canvas-scale-fp canvas))
+         (pw (canvas-pixel-width canvas))
+         (ph (canvas-pixel-height canvas))
+         (stride (canvas-stride canvas))
+         (hi-p (> sfp +canvas-scale-fp-one+))
+         (px (if hi-p (max 0 (min pw (canvas-scale-px x sfp))) x))
+         (py (if hi-p (max 0 (min ph (canvas-scale-px y sfp))) y))
+         (px1 (if hi-p (max px (min pw (canvas-scale-px (+ x width) sfp))) (+ x width)))
+         (py1 (if hi-p (max py (min ph (canvas-scale-px (+ y height) sfp))) (+ y height)))
+         (upw (- px1 px))
+         (uph (- py1 py)))
+    (when (and (plusp upw) (plusp uph))
+      ;; HAL x/y address the destination only. Each source row starts at
+      ;; sub-sap + row*stride, including when the rectangle is a single column.
+      (backend-upload-texture (engine-backend engine) (surface-entry-texture-id (window-entry win))
+                              px py upw uph
+                              (sb-sys:sap+ (canvas-sap canvas) (+ (* py stride) (* 4 px))) stride)))
   (app-content-uploaded (native-window-app win))
   (engine-mark-dirty engine))
 
