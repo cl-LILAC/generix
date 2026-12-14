@@ -59,11 +59,21 @@
    (sandbox-mode :initarg :sandbox-mode :initform :bare       :accessor buffer-sandbox-mode)
    ;; The eval spark: the lines it lights, when it ends and how long it lasts.
    ;; SPARK-UNTIL-MS is 0 when there is none.
-   (spark-start-line   :initform 0 :accessor %buffer-spark-start-line)
-   (spark-end-line     :initform 0 :accessor %buffer-spark-end-line)
-   (spark-until-ms     :initform 0 :accessor %buffer-spark-until-ms)
-   (spark-duration-ms  :initform 1 :accessor %buffer-spark-duration-ms)
-   (spark-rgba         :initform nil :accessor %buffer-spark-rgba))
+   (spark-start-line     :initform 0   :accessor %buffer-spark-start-line)
+   (spark-end-line       :initform 0   :accessor %buffer-spark-end-line)
+   (spark-until-ms       :initform 0   :accessor %buffer-spark-until-ms)
+   (spark-duration-ms    :initform 1   :accessor %buffer-spark-duration-ms)
+   (spark-rgba           :initform nil :accessor %buffer-spark-rgba)
+   ;; Per-buffer soft-wrap, syntax-span, and search-count caches (all NIL-init for CLOS reload safety).
+   (wrap-cache-cols      :initform nil :accessor %buffer-wrap-cache-cols)
+   (wrap-cache-table     :initform nil :accessor %buffer-wrap-cache-table)
+   (syntax-cache-syntax  :initform nil :accessor %buffer-syntax-cache-syntax)
+   (syntax-cache-theme   :initform nil :accessor %buffer-syntax-cache-theme)
+   (syntax-cache-tgen    :initform nil :accessor %buffer-syntax-cache-tgen)
+   (syntax-cache-table   :initform nil :accessor %buffer-syntax-cache-table)
+   (search-count-rev     :initform nil :accessor %buffer-search-count-rev)
+   (search-count-pattern :initform nil :accessor %buffer-search-count-pattern)
+   (search-count-value   :initform 0   :accessor %buffer-search-count-value))
   (:documentation "Editable text buffer backed by an adjustable line vector with per-buffer sandbox mode."))
 
 ;;; ---------------------------------------------------------------------------
@@ -217,6 +227,227 @@ its sound, and a pulse of the Front Panel's lambda light."
                                    :lisp))
                    :sandbox-mode smode)))
 
+(defparameter *editor-undo-limit* 256
+  "Maximum number of undo records retained per buffer.")
+
+(defparameter *editor-redo-limit* 256
+  "Maximum number of redo records retained per buffer.")
+
+;; Named vector-backed structs are compact and live-reload safe under SBCL.
+(defstruct (%undo-delta (:type vector) :named)
+  (start 0 :type fixnum)
+  (old-lines #())
+  (new-count 0 :type fixnum)
+  (pre-line 0 :type fixnum)
+  (pre-col 0 :type fixnum)
+  (post-line 0 :type fixnum)
+  (post-col 0 :type fixnum))
+
+(defstruct (%undo-group (:type vector) :named)
+  (deltas nil)
+  (pre-line 0 :type fixnum)
+  (pre-col 0 :type fixnum)
+  (post-line 0 :type fixnum)
+  (post-col 0 :type fixnum))
+
+(defvar *undo-group-buf* nil
+  "Buffer currently accumulating primitive deltas inside %WITH-SINGLE-UNDO.")
+
+(defvar *undo-group-deltas* nil
+  "Cons cell whose CAR accumulates primitive undo deltas in reverse order.")
+
+(defun %copy-lines-slice (lines start count)
+  "Copy COUNT line references starting at START from LINES into a fresh simple-vector."
+  (declare (type fixnum start count))
+  (if (zerop count)
+      #()
+      (let ((out (make-array count)))
+        (dotimes (i count out)
+          (setf (aref out i) (aref lines (+ start i)))))))
+
+(defun %splice-lines! (lines start remove-count insert-vec)
+  "Replace REMOVE-COUNT elements of adjustable vector LINES at START with INSERT-VEC.
+Returns a simple-vector of the displaced elements."
+  (declare (type fixnum start remove-count))
+  (let* ((old-n (length lines))
+         (ins-n (length insert-vec))
+         (removed (%copy-lines-slice lines start remove-count))
+         (delta (- ins-n remove-count))
+         (new-n (+ old-n delta)))
+    (declare (type fixnum old-n ins-n delta new-n))
+    (cond
+      ((plusp delta)
+       (when (< (array-dimension lines 0) new-n)
+         (adjust-array lines (max new-n (* 2 (max 16 (array-dimension lines 0))))))
+       (setf (fill-pointer lines) new-n)
+       (loop for k fixnum from (1- old-n) downto (+ start remove-count)
+             do (setf (aref lines (+ k delta)) (aref lines k))))
+      ((minusp delta)
+       (let ((shrink (- delta)))
+         (declare (type fixnum shrink))
+         (loop for k fixnum from (+ start remove-count) below old-n
+               do (setf (aref lines (- k shrink)) (aref lines k)))
+         (loop for k fixnum from new-n below old-n
+               do (setf (aref lines k) nil))
+         (setf (fill-pointer lines) new-n))))
+    (dotimes (i ins-n)
+      (setf (aref lines (+ start i)) (aref insert-vec i)))
+    removed))
+
+(defun %cap-stack! (stack limit)
+  "Truncate STACK in place to at most LIMIT entries without consing."
+  (when (and stack (plusp limit))
+    (let ((tail (nthcdr (1- limit) stack)))
+      (when tail (setf (cdr tail) nil))))
+  stack)
+
+(defun %begin-buffer-edit (buf)
+  "Advance revision and clear transient selection/goal-column state before an edit."
+  (incf (buffer-revision buf))
+  (setf (buffer-mark buf) nil
+        (%buffer-goal-col buf) nil))
+
+(defun %finish-buffer-edit (buf start old-lines new-count pre-line pre-col)
+  "Record a compact line-range undo delta for BUF after mutating lines and cursor."
+  (declare (type fixnum start new-count pre-line pre-col))
+  (when (< start 30)
+    (setf (buffer-package-name buf) (%detect-buffer-package (buffer-lines buf))))
+  (let ((delta (make-%undo-delta :start start
+                                 :old-lines old-lines
+                                 :new-count new-count
+                                 :pre-line pre-line
+                                 :pre-col pre-col
+                                 :post-line (buffer-cursor-line buf)
+                                 :post-col (buffer-cursor-col buf))))
+    (if (eq *undo-group-buf* buf)
+        (push delta (car *undo-group-deltas*))
+        (progn
+          (setf (%buffer-redo-stack buf) nil)
+          (push delta (%buffer-undo-stack buf))
+          (%cap-stack! (%buffer-undo-stack buf) *editor-undo-limit*)))
+    delta))
+
+(defun %call-with-single-undo (buf thunk)
+  (if (eq *undo-group-buf* buf)
+      (funcall thunk)
+      (let ((pre-line (buffer-cursor-line buf))
+            (pre-col (buffer-cursor-col buf))
+            (holder (list nil)))
+        (unwind-protect
+             (let ((*undo-group-buf* buf)
+                   (*undo-group-deltas* holder))
+               (funcall thunk))
+          (let ((deltas (car holder)))
+            (when deltas
+              (setf (%buffer-redo-stack buf) nil)
+              (let ((rec (if (null (cdr deltas))
+                             (let ((d (car deltas)))
+                               (setf (%undo-delta-pre-line d) pre-line
+                                     (%undo-delta-pre-col d) pre-col
+                                     (%undo-delta-post-line d) (buffer-cursor-line buf)
+                                     (%undo-delta-post-col d) (buffer-cursor-col buf))
+                               d)
+                             (make-%undo-group :deltas deltas
+                                               :pre-line pre-line
+                                               :pre-col pre-col
+                                               :post-line (buffer-cursor-line buf)
+                                               :post-col (buffer-cursor-col buf)))))
+                (push rec (%buffer-undo-stack buf))
+                (%cap-stack! (%buffer-undo-stack buf) *editor-undo-limit*))))))))
+
+(defmacro %with-single-undo ((buf) &body body)
+  "Run BODY's edits of BUF as one undo record."
+  `(%call-with-single-undo ,buf (lambda () ,@body)))
+
+(defun %apply-undo-record (buf rec)
+  "Apply REC (delta, group, or legacy snapshot) to BUF and return its inverse record."
+  (incf (buffer-revision buf))
+  (setf (buffer-mark buf) nil
+        (%buffer-goal-col buf) nil
+        (buffer-modified-p buf) t)
+  (cond
+    ((%undo-delta-p rec)
+     (let* ((start (%undo-delta-start rec))
+            (old-lines (%undo-delta-old-lines rec))
+            (new-count (%undo-delta-new-count rec))
+            (pre-line (%undo-delta-pre-line rec))
+            (pre-col (%undo-delta-pre-col rec))
+            (post-line (%undo-delta-post-line rec))
+            (post-col (%undo-delta-post-col rec))
+            (displaced (%splice-lines! (buffer-lines buf) start new-count old-lines)))
+       (setf (buffer-cursor-line buf) pre-line
+             (buffer-cursor-col buf) pre-col)
+       (when (< start 30)
+         (setf (buffer-package-name buf) (%detect-buffer-package (buffer-lines buf))))
+       (make-%undo-delta :start start
+                         :old-lines displaced
+                         :new-count (length old-lines)
+                         :pre-line post-line
+                         :pre-col post-col
+                         :post-line pre-line
+                         :post-col pre-col)))
+    ((%undo-group-p rec)
+     (let ((inv-deltas nil)
+           (min-start most-positive-fixnum)
+           (lines (buffer-lines buf)))
+       (dolist (d (%undo-group-deltas rec))
+         (let* ((start (%undo-delta-start d))
+                (old-lines (%undo-delta-old-lines d))
+                (new-count (%undo-delta-new-count d))
+                (displaced (%splice-lines! lines start new-count old-lines)))
+           (when (< start min-start) (setf min-start start))
+           (push (make-%undo-delta :start start
+                                   :old-lines displaced
+                                   :new-count (length old-lines)
+                                   :pre-line (%undo-delta-post-line d)
+                                   :pre-col (%undo-delta-post-col d)
+                                   :post-line (%undo-delta-pre-line d)
+                                   :post-col (%undo-delta-pre-col d))
+                 inv-deltas)))
+       (setf (buffer-cursor-line buf) (%undo-group-pre-line rec)
+             (buffer-cursor-col buf) (%undo-group-pre-col rec))
+       (when (< min-start 30)
+         (setf (buffer-package-name buf) (%detect-buffer-package lines)))
+       (make-%undo-group :deltas inv-deltas
+                         :pre-line (%undo-group-post-line rec)
+                         :pre-col (%undo-group-post-col rec)
+                         :post-line (%undo-group-pre-line rec)
+                         :post-col (%undo-group-pre-col rec))))
+    ((consp rec)
+     ;; Legacy full-buffer snapshot fallback across live CLOS hot-reload.
+     (destructuring-bind (old-lines line col) rec
+       (let* ((cur-lines (buffer-lines buf))
+              (displaced (%copy-lines-slice cur-lines 0 (length cur-lines)))
+              (cur-l (buffer-cursor-line buf))
+              (cur-c (buffer-cursor-col buf)))
+         (setf (buffer-lines buf) old-lines
+               (buffer-cursor-line buf) line
+               (buffer-cursor-col buf) col
+               (buffer-package-name buf) (%detect-buffer-package old-lines))
+         (make-%undo-delta :start 0
+                           :old-lines displaced
+                           :new-count (length old-lines)
+                           :pre-line cur-l
+                           :pre-col cur-c
+                           :post-line line
+                           :post-col col))))))
+
+(defun buffer-undo (buf)
+  "Restore the previous buffer state via compact delta and retain the inverse for redo."
+  (when (%buffer-undo-stack buf)
+    (let ((inv (%apply-undo-record buf (pop (%buffer-undo-stack buf)))))
+      (push inv (%buffer-redo-stack buf))
+      (%cap-stack! (%buffer-redo-stack buf) *editor-redo-limit*)
+      t)))
+
+(defun buffer-redo (buf)
+  "Reapply the edit that the last BUFFER-UNDO took back."
+  (when (%buffer-redo-stack buf)
+    (let ((inv (%apply-undo-record buf (pop (%buffer-redo-stack buf)))))
+      (push inv (%buffer-undo-stack buf))
+      (%cap-stack! (%buffer-undo-stack buf) *editor-undo-limit*)
+      t)))
+
 (defun buffer-toggle-markdown-checkbox (buf &optional (line (buffer-cursor-line buf)))
   "Toggle a Markdown task checkbox (- [ ] <-> - [x]) on LINE of BUF. Returns T if toggled."
   (let* ((lines (buffer-lines buf))
@@ -230,12 +461,16 @@ its sound, and a pulse of the Front Panel's lambda light."
                (char= (char text (+ indent 2)) #\[)
                (char= (char text (+ indent 4)) #\])
                (find (char text (+ indent 3)) " xX"))
-      (%buffer-push-undo buf)
-      (let ((copy (copy-seq text)))
+      (let ((pre-l (buffer-cursor-line buf))
+            (pre-c (buffer-cursor-col buf))
+            (old (vector text))
+            (copy (copy-seq text)))
+        (%begin-buffer-edit buf)
         (setf (char copy (+ indent 3))
               (if (char= (char text (+ indent 3)) #\Space) #\x #\Space)
               (aref lines idx) copy
-              (buffer-modified-p buf) t))
+              (buffer-modified-p buf) t)
+        (%finish-buffer-edit buf idx old 1 pre-l pre-c))
       t)))
 
 (defun buffer-word-count (buf)
@@ -268,56 +503,6 @@ its sound, and a pulse of the Front Panel's lambda light."
           (buffer-name buf) (file-namestring (pathname path))
           (buffer-modified-p buf) nil)
     path))
-
-(defun %buffer-snapshot (buf)
-  (let* ((lines (buffer-lines buf))
-         (copy (make-array (length lines) :adjustable t :fill-pointer (length lines))))
-    (dotimes (i (length lines))
-      (setf (aref copy i) (copy-seq (aref lines i))))
-    (list copy (buffer-cursor-line buf) (buffer-cursor-col buf))))
-
-(defvar *undo-grouped* nil
-  "True inside %WITH-SINGLE-UNDO: the edits that follow belong to the record already pushed.")
-
-(defun %buffer-push-undo (buf)
-  ;; Every edit comes through here, so this is also where a selection, the
-  ;; column kept by vertical motion and the redo history end.
-  (incf (buffer-revision buf))
-  (setf (buffer-mark buf) nil (%buffer-goal-col buf) nil)
-  (unless *undo-grouped*
-    (setf (%buffer-redo-stack buf) nil)
-    (push (%buffer-snapshot buf) (%buffer-undo-stack buf))
-    (when (> (length (%buffer-undo-stack buf)) 64)
-      (setf (%buffer-undo-stack buf) (subseq (%buffer-undo-stack buf) 0 64)))))
-
-(defmacro %with-single-undo ((buf) &body body)
-  "Run BODY's edits of BUF as one undo record."
-  `(progn (%buffer-push-undo ,buf)
-          (let ((*undo-grouped* t)) ,@body)))
-
-(defun %buffer-restore (buf snapshot)
-  (destructuring-bind (lines line col) snapshot
-    (incf (buffer-revision buf))
-    (setf (buffer-lines buf) lines
-          (buffer-cursor-line buf) line
-          (buffer-cursor-col buf) col
-          (buffer-mark buf) nil
-          (%buffer-goal-col buf) nil
-          (buffer-modified-p buf) t
-          (buffer-package-name buf) (%detect-buffer-package lines))
-    t))
-
-(defun buffer-undo (buf)
-  "Restore the previous buffer snapshot and retain the displaced state for redo."
-  (when (%buffer-undo-stack buf)
-    (push (%buffer-snapshot buf) (%buffer-redo-stack buf))
-    (%buffer-restore buf (pop (%buffer-undo-stack buf)))))
-
-(defun buffer-redo (buf)
-  "Reapply the edit that the last BUFFER-UNDO took back."
-  (when (%buffer-redo-stack buf)
-    (push (%buffer-snapshot buf) (%buffer-undo-stack buf))
-    (%buffer-restore buf (pop (%buffer-redo-stack buf)))))
 
 (defun %clamp-cursor (buf &optional (insert-p nil))
   (let* ((lines (buffer-lines buf))
@@ -377,6 +562,14 @@ its sound, and a pulse of the Front Panel's lambda light."
     "setf" "setq" "values" "multiple-value-bind" "destructuring-bind"
     "declare" "and" "or" "not" "t" "nil" "eval-when"))
 
+(defun %make-keyword-set (words)
+  (let ((ht (make-hash-table :test #'equalp :size (max 16 (* 2 (length words))))))
+    (dolist (w words ht)
+      (setf (gethash w ht) t))))
+
+(defparameter *lisp-definers-table* (%make-keyword-set *lisp-definers*))
+(defparameter *lisp-specials-table* (%make-keyword-set *lisp-specials*))
+
 (defun %sym-char-p (ch)
   (and (not (member ch '(#\Space #\Tab #\( #\) #\" #\; #\' #\` #\, #\@)))
        (graphic-char-p ch)))
@@ -389,6 +582,19 @@ its sound, and a pulse of the Front Panel's lambda light."
                 (or (digit-char-p (char tok 1))
                     (member (char tok 1) '(#\x #\X #\b #\B)))))))
 
+(defun %number-range-p (line start end)
+  (declare (type fixnum start end))
+  (let ((len (- end start)))
+    (and (> len 0)
+         (let ((c0 (char line start)))
+           (or (digit-char-p c0)
+               (and (> len 1)
+                    (or (char= c0 #\-) (char= c0 #\+) (char= c0 #\#))
+                    (let ((c1 (char line (1+ start))))
+                      (or (digit-char-p c1)
+                          (char= c1 #\x) (char= c1 #\X)
+                          (char= c1 #\b) (char= c1 #\B)))))))))
+
 (defun %scan-lisp-line (line &optional (theme (active-theme)))
   "Tokenize LINE into a list of (START END RGBA) spans using THEME's live syntax palette."
   (let ((len (length line))
@@ -399,11 +605,13 @@ its sound, and a pulse of the Front Panel's lambda light."
         (c-def (theme-syn-def theme))
         (c-kw  (theme-syn-kw theme))
         (c-num (theme-syn-num theme))
-        (c-fg  (theme-well-fg theme)))
+        (c-fg  (theme-well-fg theme))
+        (def-ht *lisp-definers-table*)
+        (spc-ht *lisp-specials-table*))
     (loop while (< i len) do
       (let ((ch (char line i)))
         (cond
-          ((member ch '(#\Space #\Tab))
+          ((or (char= ch #\Space) (char= ch #\Tab))
            (incf i))
           ((char= ch #\;)
            (push (list i len c-com) spans)
@@ -417,22 +625,27 @@ its sound, and a pulse of the Front Panel's lambda light."
                  (cond ((char= c #\\) (when (< i len) (incf i)))
                        ((char= c #\") (return)))))
              (push (list start i c-str) spans)))
-          ((member ch '(#\( #\)))
+          ((or (char= ch #\() (char= ch #\)))
            (push (list i (1+ i) c-kw) spans)
            (incf i))
-          ((member ch '(#\' #\` #\, #\@))
+          ((or (char= ch #\') (char= ch #\`) (char= ch #\,) (char= ch #\@))
            (push (list i (1+ i) c-num) spans)
            (incf i))
           (t
            (let ((start i))
              (loop while (and (< i len) (%sym-char-p (char line i))) do (incf i))
              (when (= i start) (incf i)) ; control character outside a token
-             (let* ((tok (subseq line start i))
+             (let* ((tlen (- i start))
+                    (c0 (char line start))
                     (col (cond
-                           ((and (> (length tok) 0) (char= (char tok 0) #\:)) c-kw)
-                           ((member tok *lisp-definers* :test #'string-equal) c-def)
-                           ((member tok *lisp-specials* :test #'string-equal) c-kw)
-                           ((%number-token-p tok) c-num)
+                           ((char= c0 #\:) c-kw)
+                           ((and (<= 1 tlen 24) (alpha-char-p c0))
+                            (let ((tok (subseq line start i)))
+                              (cond
+                                ((gethash tok def-ht) c-def)
+                                ((gethash tok spc-ht) c-kw)
+                                (t c-fg))))
+                           ((%number-range-p line start i) c-num)
                            (t c-fg))))
                (push (list start i col) spans)))))))
     (nreverse spans)))
@@ -681,9 +894,66 @@ that row is the last. COLS NIL means no wrapping."
             count t while next)
       1))
 
+(defparameter *single-row-starts* #(0)
+  "Shared zero-allocation wrap-starts vector for lines that fit on one visual row.")
+
+(defparameter *editor-wrap-cache-limit* 4096
+  "Maximum number of wrapped line entries cached per buffer.")
+
+(defun %compute-wrap-starts-vec (line cols)
+  (let ((first-break (%wrap-break line 0 cols)))
+    (if (null first-break)
+        *single-row-starts*
+        (let ((acc (list first-break 0)))
+          (loop for start = (%wrap-break line first-break cols) then (%wrap-break line start cols)
+                while start do (push start acc))
+          (coerce (nreverse acc) 'simple-vector)))))
+
+(defun %buffer-line-wrap-starts (buf line cols)
+  "Return a cached simple-vector of visual-row start columns for LINE at wrap width COLS."
+  (if (null cols)
+      *single-row-starts*
+      (let ((text (aref (buffer-lines buf) line)))
+        (if (<= (length text) cols)
+            *single-row-starts*
+            (let ((table (%buffer-wrap-cache-table buf)))
+              (when (or (null table)
+                        (not (eql cols (%buffer-wrap-cache-cols buf))))
+                (if table
+                    (clrhash table)
+                    (setf table (make-hash-table :test #'eq :size 128)
+                          (%buffer-wrap-cache-table buf) table))
+                (setf (%buffer-wrap-cache-cols buf) cols))
+              (multiple-value-bind (cached found) (gethash text table)
+                (if found
+                    cached
+                    (let ((starts (%compute-wrap-starts-vec text cols)))
+                      (when (>= (hash-table-count table) *editor-wrap-cache-limit*)
+                        (clrhash table))
+                      (setf (gethash text table) starts)
+                      starts))))))))
+
+(defun %row-of-col-from-starts (len starts col)
+  (declare (type fixnum len col) (type simple-vector starts))
+  (let ((n (length starts)))
+    (loop for r fixnum from 0 below n
+          for start fixnum = (svref starts r)
+          for next = (when (< (1+ r) n) (svref starts (1+ r)))
+          when (or (null next) (< col (the fixnum next)))
+            return (values r start (or next len)))))
+
+(defun %row-bounds-from-starts (len starts row)
+  (declare (type fixnum len row) (type simple-vector starts))
+  (let* ((n (length starts))
+         (r (max 0 (min (1- n) row)))
+         (start (svref starts r))
+         (lastp (= r (1- n)))
+         (end (if lastp len (svref starts (1+ r)))))
+    (values start end lastp)))
+
 (defun buffer-line-rows (buf line cols)
   "How many display rows LINE takes: its visual rows and the extra row below it, if any."
-  (+ (%text-rows (aref (buffer-lines buf) line) cols)
+  (+ (length (%buffer-line-wrap-starts buf line cols))
      (if (eql line (buffer-extra-row-line buf)) 1 0)))
 
 (defun %row-of-col (line cols col)
@@ -746,9 +1016,11 @@ that row is the last. COLS NIL means no wrapping."
 
 (defun buffer-cursor-row (buf cols)
   "The cursor's line, its visual row within that line and that row's first column."
-  (let ((line (buffer-cursor-line buf)))
+  (let* ((line (buffer-cursor-line buf))
+         (text (aref (buffer-lines buf) line))
+         (starts (%buffer-line-wrap-starts buf line cols)))
     (multiple-value-bind (row start)
-        (%row-of-col (aref (buffer-lines buf) line) cols (buffer-cursor-col buf))
+        (%row-of-col-from-starts (length text) starts (buffer-cursor-col buf))
       (values line row start))))
 
 (defun buffer-reveal-cursor (buf rows cols &optional (hcols 72))
@@ -775,19 +1047,26 @@ Lines wrap at COLS; with COLS NIL the view scrolls sideways within HCOLS columns
 (LINE START END): columns START to END of LINE. The extra row of a line is
 (LINE NIL NIL)."
   (%normalize-scroll buf cols)
-  (let ((lines (buffer-lines buf)) (result nil) (count 0))
-    (loop for line from (buffer-scroll-line buf) below (length lines)
+  (let ((lines (buffer-lines buf))
+        (scroll-line (buffer-scroll-line buf))
+        (scroll-row (buffer-scroll-row buf))
+        (extra-line (buffer-extra-row-line buf))
+        (result nil)
+        (count 0))
+    (loop for line from scroll-line below (length lines)
           while (< count rows) do
-            (let ((text (aref lines line)))
-              (loop for row from 0
-                    for start = 0 then next
-                    for next = (%wrap-break text start cols)
-                    do (when (and (< count rows)
-                                  (or (> line (buffer-scroll-line buf)) (>= row (buffer-scroll-row buf))))
-                         (push (list line start (or next (length text))) result)
-                         (incf count))
-                    while next)
-              (when (and (eql line (buffer-extra-row-line buf)) (< count rows))
+            (let* ((text (aref lines line))
+                   (len (length text))
+                   (starts (%buffer-line-wrap-starts buf line cols))
+                   (nrows (length starts))
+                   (r0 (if (= line scroll-line) scroll-row 0)))
+              (loop for r fixnum from r0 below nrows
+                    while (< count rows) do
+                      (let ((start (svref starts r))
+                            (end (if (< (1+ r) nrows) (svref starts (1+ r)) len)))
+                        (push (list line start end) result)
+                        (incf count)))
+              (when (and (eql line extra-line) (< count rows))
                 (push (list line nil nil) result)
                 (incf count))))
     (nreverse result)))
@@ -812,14 +1091,18 @@ so that a drag past the edge scrolls. Returns line and column."
         (destructuring-bind (line start end) row
           (declare (ignore end))
           (let* ((text (aref lines line))
-                 (text-rows (%text-rows text cols))
+                 (len (length text))
+                 (starts (%buffer-line-wrap-starts buf line cols))
+                 (text-rows (length starts))
                  ;; The extra row stands for the last text row of its line.
-                 (r (if start (%row-of-col text cols start) (1- text-rows))))
+                 (r (if start (%row-of-col-from-starts len starts start) (1- text-rows))))
             (unless (zerop outside)
               (multiple-value-setq (line r) (%step-rows buf cols line (if start r text-rows) outside))
               (setf text (aref lines line)
-                    r (min r (1- (%text-rows text cols)))))
-            (multiple-value-bind (s e lastp) (%row-bounds text cols r)
+                    len (length text)
+                    starts (%buffer-line-wrap-starts buf line cols)
+                    r (min r (1- (length starts)))))
+            (multiple-value-bind (s e lastp) (%row-bounds-from-starts len starts r)
               (values line (%clamp-row-col text s e lastp x-col insert-p))))))))
 
 ;;; Selections. The mark is one end and the cursor the other; the range excludes
@@ -857,15 +1140,17 @@ or NIL when nothing is selected."
 
 (defun %delete-region (buf sl sc el ec)
   "Remove the text from (SL, SC) up to but excluding (EL, EC) and leave the cursor at its start."
-  (%buffer-push-undo buf)
-  (let* ((lines (buffer-lines buf)) (drop (- el sl)))
-    (setf (aref lines sl) (concatenate 'string (subseq (aref lines sl) 0 sc) (subseq (aref lines el) ec)))
-    (when (plusp drop)
-      (loop for k from (1+ el) below (length lines)
-            do (setf (aref lines (- k drop)) (aref lines k)))
-      (decf (fill-pointer lines) drop))
-    (setf (buffer-cursor-line buf) sl (buffer-cursor-col buf) sc
-          (buffer-modified-p buf) t)
+  (let* ((lines (buffer-lines buf))
+         (pre-l (buffer-cursor-line buf))
+         (pre-c (buffer-cursor-col buf))
+         (merged (concatenate 'string (subseq (aref lines sl) 0 sc) (subseq (aref lines el) ec)))
+         (old-count (1+ (- el sl))))
+    (%begin-buffer-edit buf)
+    (let ((old (%splice-lines! lines sl old-count (vector merged))))
+      (setf (buffer-cursor-line buf) sl
+            (buffer-cursor-col buf) sc
+            (buffer-modified-p buf) t)
+      (%finish-buffer-edit buf sl old 1 pre-l pre-c))
     t))
 
 (defun buffer-selection-text (buf)
@@ -1371,11 +1656,36 @@ switching). Return true when handled.")
           (buffer-scroll-row buf) 0)
     idx))
 
+(defparameter *editor-syntax-cache-limit* 512
+  "Maximum number of per-line syntax span entries cached per buffer.")
+
 (defun buffer-syntax-spans (buf line &optional (theme (active-theme)))
-  "Return start, end and theme color triples for a zero-based buffer line."
-  (if (eq (buffer-syntax buf) :markdown)
-      (%scan-markdown-line (aref (buffer-lines buf) line) theme)
-      (%scan-lisp-line (aref (buffer-lines buf) line) theme)))
+  "Return start, end and theme color triples for a zero-based buffer line, cached by line identity."
+  (let* ((syntax (buffer-syntax buf))
+         (tgen (theme-generation))
+         (text (aref (buffer-lines buf) line))
+         (table (%buffer-syntax-cache-table buf)))
+    (when (or (null table)
+              (not (eq syntax (%buffer-syntax-cache-syntax buf)))
+              (not (eq theme (%buffer-syntax-cache-theme buf)))
+              (not (eql tgen (%buffer-syntax-cache-tgen buf))))
+      (if table
+          (clrhash table)
+          (setf table (make-hash-table :test #'eq :size 128)
+                (%buffer-syntax-cache-table buf) table))
+      (setf (%buffer-syntax-cache-syntax buf) syntax
+            (%buffer-syntax-cache-theme buf) theme
+            (%buffer-syntax-cache-tgen buf) tgen))
+    (multiple-value-bind (cached found) (gethash text table)
+      (if found
+          cached
+          (let ((spans (if (eq syntax :markdown)
+                           (%scan-markdown-line text theme)
+                           (%scan-lisp-line text theme))))
+            (when (>= (hash-table-count table) *editor-syntax-cache-limit*)
+              (clrhash table))
+            (setf (gethash text table) spans)
+            spans)))))
 
 (defun buffer-matching-paren (buf)
   "Find the line and column of the delimiter matching the one at point."
@@ -1397,29 +1707,200 @@ switching). Return true when handled.")
                    (t (return))))
     pos))
 
-(defun buffer-form-at-point (buf)
-  "Return a top-level form's exact source and inclusive zero-based lines.
-Use the standard suppressed reader to measure boundaries without constructing
-objects, interning symbols or executing reader evaluation on the UI thread."
-  (let* ((source (buffer-text buf)) (lines (buffer-lines buf)) (line (buffer-cursor-line buf))
-         (point (+ (loop for i below line sum (1+ (length (aref lines i)))) (buffer-cursor-col buf)))
-         (size (length source)) (previous nil) (*read-eval* nil) (*read-suppress* t)
-         (*readtable* (copy-readtable nil)))
+(defun %join-lines-range (lines start-line end-line)
+  "Join LINES[START-LINE..END-LINE] (inclusive) with newlines."
+  (declare (type fixnum start-line end-line))
+  (with-output-to-string (out)
+    (loop for i fixnum from start-line to end-line do
+      (when (> i start-line) (write-char #\Newline out))
+      (write-string (aref lines i) out))))
+
+(defun %col0-form-opener-p (line)
+  (and (plusp (length line))
+       (let ((ch (char line 0)))
+         (or (char= ch #\()
+             (and (char= ch #\#)
+                  (not (and (> (length line) 1) (char= (char line 1) #\|))))))))
+
+(defun %scan-line-balance (line in-str block-depth paren-depth)
+  "Advance Lisp lexical balance state across LINE.
+Returns (VALUES IN-STR BLOCK-DEPTH PAREN-DEPTH UNDERFLOW-P)."
+  (declare (type fixnum block-depth paren-depth))
+  (let ((len (length line))
+        (i 0)
+        (underflow nil))
+    (declare (type fixnum len i))
+    (loop while (< i len) do
+      (let ((ch (char line i)))
+        (cond
+          (in-str
+           (cond ((char= ch #\\) (incf i 2))
+                 ((char= ch #\") (setf in-str nil) (incf i))
+                 (t (incf i))))
+          ((plusp block-depth)
+           (let ((next (when (< (1+ i) len) (char line (1+ i)))))
+             (cond ((and (char= ch #\#) (eql next #\|)) (incf block-depth) (incf i 2))
+                   ((and (char= ch #\|) (eql next #\#)) (decf block-depth) (incf i 2))
+                   (t (incf i)))))
+          ((char= ch #\;)
+           (return))
+          ((char= ch #\")
+           (setf in-str t)
+           (incf i))
+          ((char= ch #\\)
+           (incf i 2))
+          ((and (char= ch #\#) (< (1+ i) len))
+           (let ((next (char line (1+ i))))
+             (cond ((char= next #\\) (incf i 3))
+                   ((char= next #\|) (incf block-depth) (incf i 2))
+                   (t (incf i)))))
+          ((and (char= ch #\|) (< (1+ i) len) (char= (char line (1+ i)) #\#))
+           (setf underflow t)
+           (incf i 2))
+          ((char= ch #\|)
+           (incf i)
+           (let ((closed nil))
+             (loop while (< i len) do
+               (let ((c (char line i)))
+                 (cond ((char= c #\\) (incf i 2))
+                       ((char= c #\|) (setf closed t) (incf i) (return))
+                       (t (incf i)))))
+             (unless closed (setf underflow t))))
+          ((char= ch #\()
+           (incf paren-depth)
+           (incf i))
+          ((char= ch #\))
+           (decf paren-depth)
+           (when (minusp paren-depth) (setf underflow t))
+           (incf i))
+          (t (incf i)))))
+    (values in-str block-depth paren-depth underflow)))
+
+(defun %reader-prefix-line-p (line)
+  "True if LINE begins with a reader conditional or quote prefix that may attach to the next line."
+  (let ((trimmed (string-trim '(#\Space #\Tab) line)))
+    (and (plusp (length trimmed))
+         (or (and (>= (length trimmed) 2)
+                  (char= (char trimmed 0) #\#)
+                  (or (char= (char trimmed 1) #\+) (char= (char trimmed 1) #\-)))
+             (member (char trimmed 0) '(#\' #\` #\,))))))
+
+(defun %local-form-window (lines cur-line)
+  "Find a safe local line window (VALUES START-LINE END-LINE) around CUR-LINE,
+or (VALUES NIL NIL) when a full-buffer scan should be used."
+  (let* ((n (length lines))
+         (max-back 512)
+         (max-span 1024)
+         (min-l (max 0 (- cur-line max-back)))
+         (cand nil))
+    (loop for l fixnum from cur-line downto min-l
+          when (%col0-form-opener-p (aref lines l))
+            do (setf cand l) (return))
+    (unless cand
+      (return-from %local-form-window (values nil nil)))
+    ;; Include any immediately preceding reader-conditional / quote prefix line (e.g. #+sbcl).
+    (loop while (plusp cand) do
+      (let ((prev (loop for k fixnum from (1- cand) downto (max 0 (- cand 8))
+                        for s = (string-trim '(#\Space #\Tab) (aref lines k))
+                        unless (or (zerop (length s)) (char= (char s 0) #\;))
+                          return k)))
+        (if (and prev (%reader-prefix-line-p (aref lines prev)))
+            (setf cand prev)
+            (return))))
+    (when (plusp cand)
+      (let ((prev-opener nil)
+            (check-min (max 0 (- cand 256))))
+        (loop for l fixnum from (1- cand) downto check-min
+              when (%col0-form-opener-p (aref lines l))
+                do (setf prev-opener l) (return))
+        (let ((verify-start (or prev-opener check-min))
+              (in-str nil) (bdepth 0) (pdepth 0) (bad nil))
+          (loop for l fixnum from verify-start below cand do
+            (multiple-value-setq (in-str bdepth pdepth bad)
+              (%scan-line-balance (aref lines l) in-str bdepth pdepth))
+            (when bad (return)))
+          (when (or bad in-str (not (zerop bdepth)) (not (zerop pdepth)))
+            (return-from %local-form-window (values nil nil))))))
+    (let ((in-str nil) (bdepth 0) (pdepth 0) (bad nil)
+          (limit (min (1- n) (+ cand max-span))))
+      (loop for l fixnum from cand to limit do
+        (multiple-value-setq (in-str bdepth pdepth bad)
+          (%scan-line-balance (aref lines l) in-str bdepth pdepth))
+        (when bad
+          (return-from %local-form-window (values nil nil)))
+        (when (and (>= l cur-line) (not in-str) (zerop bdepth) (zerop pdepth)
+                   (not (%reader-prefix-line-p (aref lines l))))
+          (return-from %local-form-window (values cand l)))))
+    (values nil nil)))
+
+(defparameter *standard-readtable* (copy-readtable nil)
+  "Immutable standard Common Lisp readtable used by suppressed form boundary scanning.")
+
+(defun %read-form-in-slice (source line-offset point &key allow-eof-p)
+  "Read top-level forms in SOURCE (starting at LINE-OFFSET) to find the form at POINT.
+Returns (VALUES FORM START-LINE END-LINE OK-P)."
+  (let ((size (length source))
+        (previous nil)
+        (*read-eval* nil)
+        (*read-suppress* t)
+        (*readtable* *standard-readtable*))
     (labels ((emit (start end)
-               (values (subseq source start end) (count #\Newline source :end start)
-                       (count #\Newline source :end end))))
+               (values (subseq source start end)
+                       (+ line-offset (count #\Newline source :end start))
+                       (+ line-offset (count #\Newline source :end end))
+                       t)))
       (loop for start = (next-form-start source 0) then (next-form-start source end)
             while (< start size)
             for end = (handler-case
                           (nth-value 1 (read-from-string source t nil :start start :preserve-whitespace t))
                         ;; Let the evaluator diagnose an incomplete form with its original text.
-                        (reader-error () size) (end-of-file () size))
+                        (reader-error ()
+                          (if allow-eof-p size (return-from %read-form-in-slice (values nil nil nil nil))))
+                        (end-of-file ()
+                          (if allow-eof-p size (return-from %read-form-in-slice (values nil nil nil nil)))))
             when (or (<= start point (1- end))
                      (and (< point start) (not (find #\Newline source :start point :end start))))
               return (emit start end)
-            when (> start point) return (when previous (emit (car previous) (cdr previous)))
+            when (> start point)
+              return (cond
+                       (previous (emit (car previous) (cdr previous)))
+                       ((plusp line-offset) (values nil nil nil nil))
+                       (t (values nil nil nil t)))
             do (setf previous (cons start end))
-            finally (when previous (return (emit (car previous) (cdr previous))))))))
+            finally (return (cond
+                              (previous (emit (car previous) (cdr previous)))
+                              ((plusp line-offset) (values nil nil nil nil))
+                              (t (values nil nil nil t))))))))
+
+(defun buffer-form-at-point (buf)
+  "Return a top-level form's exact source and inclusive zero-based lines.
+Uses a local top-level window for large buffers (falling back to a full scan on
+ambiguous multi-line strings/comments or incomplete forms) and the standard
+suppressed reader without constructing objects, interning symbols or executing
+reader evaluation on the UI thread."
+  (let* ((lines (buffer-lines buf))
+         (n (length lines))
+         (line (buffer-cursor-line buf))
+         (col (buffer-cursor-col buf)))
+    (when (> n 32)
+      (multiple-value-bind (win-start win-end) (%local-form-window lines line)
+        (when win-start
+          (let* ((slice (%join-lines-range lines win-start win-end))
+                 (point (+ (loop for i fixnum from win-start below line
+                                 sum (1+ (length (aref lines i))))
+                           col)))
+            (multiple-value-bind (form sl el ok-p)
+                (%read-form-in-slice slice win-start point
+                                     :allow-eof-p (= win-end (1- n)))
+              (when ok-p
+                (return-from buffer-form-at-point
+                  (if form (values form sl el) nil))))))))
+    (let* ((source (buffer-text buf))
+           (point (+ (loop for i fixnum below line sum (1+ (length (aref lines i)))) col)))
+      (multiple-value-bind (form sl el ok-p)
+          (%read-form-in-slice source 0 point :allow-eof-p t)
+        (declare (ignore ok-p))
+        (if form (values form sl el) nil)))))
 
 (defun buffer-source-location (buf &optional (name (%symbol-name-at-point
                                                     (buffer-lines buf) (buffer-cursor-line buf)
@@ -1431,13 +1912,17 @@ objects, interning symbols or executing reader evaluation on the UI thread."
 
 (defun buffer-replace-text (buf text)
   "Replace the document as one undoable edit, retaining its identity."
-  (%buffer-push-undo buf)
-  (let ((lines (%string->lines-vector text)))
+  (let* ((old-lines-vec (buffer-lines buf))
+         (old (%copy-lines-slice old-lines-vec 0 (length old-lines-vec)))
+         (pre-l (buffer-cursor-line buf))
+         (pre-c (buffer-cursor-col buf))
+         (lines (%string->lines-vector text)))
+    (%begin-buffer-edit buf)
     (setf (buffer-lines buf) lines
-          (buffer-package-name buf) (%detect-buffer-package lines)
           (buffer-cursor-line buf) 0 (buffer-cursor-col buf) 0
           (buffer-scroll-line buf) 0 (buffer-scroll-col buf) 0 (buffer-scroll-row buf) 0
-          (buffer-modified-p buf) t))
+          (buffer-modified-p buf) t)
+    (%finish-buffer-edit buf 0 old (length lines) pre-l pre-c))
   buf)
 
 (defun editor-jump-to-symbol (app sym-or-name)
@@ -1631,39 +2116,41 @@ worker has taken it."
 
 (defun buffer-insert-char (buf ch)
   "Insert CH at point, advance one column and mark BUF modified."
-  (%buffer-push-undo buf)
-  (let* ((lines (buffer-lines buf))
-         (l (buffer-cursor-line buf))
-         (c (buffer-cursor-col buf))
-         (s (aref lines l)))
-    (setf (aref lines l)
-          (concatenate 'string (subseq s 0 c) (string ch) (subseq s c))
-          (buffer-cursor-col buf) (1+ c)
-          (buffer-modified-p buf) t)))
-
-(defun buffer-newline (buf)
-  "Split the current line at point and indent the new line for its syntax."
-  (%buffer-push-undo buf)
   (let* ((lines (buffer-lines buf))
          (l (buffer-cursor-line buf))
          (c (buffer-cursor-col buf))
          (s (aref lines l))
+         (old (vector s)))
+    (%begin-buffer-edit buf)
+    (setf (aref lines l)
+          (concatenate 'string (subseq s 0 c) (string ch) (subseq s c))
+          (buffer-cursor-col buf) (1+ c)
+          (buffer-modified-p buf) t)
+    (%finish-buffer-edit buf l old 1 l c)
+    t))
+
+(defun buffer-newline (buf)
+  "Split the current line at point and indent the new line for its syntax."
+  (let* ((lines (buffer-lines buf))
+         (l (buffer-cursor-line buf))
+         (c (buffer-cursor-col buf))
+         (s (aref lines l))
+         (old (vector s))
          (head (subseq s 0 c))
-         (tail (string-left-trim '(#\Space #\Tab) (subseq s c)))
-         (n (length lines)))
+         (tail (string-left-trim '(#\Space #\Tab) (subseq s c))))
+    (%begin-buffer-edit buf)
     (setf (aref lines l) head)
     (let* ((indent (if (eq (buffer-syntax buf) :markdown)
                        ;; Prose continues at the indentation of its own line.
                        (min c (or (position-if-not #'%blank-char-p head) (length head)))
                        (%compute-lisp-indent lines l)))
            (new-line (concatenate 'string (make-string indent :initial-element #\Space) tail)))
-      (vector-push-extend "" lines)
-      (loop for k from n downto (+ l 2) do
-        (setf (aref lines k) (aref lines (1- k))))
-      (setf (aref lines (1+ l)) new-line
-            (buffer-cursor-line buf) (1+ l)
+      (%splice-lines! lines (1+ l) 0 (vector new-line))
+      (setf (buffer-cursor-line buf) (1+ l)
             (buffer-cursor-col buf) indent
-            (buffer-modified-p buf) t))))
+            (buffer-modified-p buf) t)
+      (%finish-buffer-edit buf l old 2 l c)
+      t)))
 
 (defun buffer-backspace (buf)
   "Remove the previous character, joining lines when point is at column zero."
@@ -1672,23 +2159,25 @@ worker has taken it."
          (c (buffer-cursor-col buf)))
     (cond
       ((> c 0)
-       (%buffer-push-undo buf)
-       (let ((s (aref lines l)))
+       (let* ((s (aref lines l))
+              (old (vector s)))
+         (%begin-buffer-edit buf)
          (setf (aref lines l) (concatenate 'string (subseq s 0 (1- c)) (subseq s c))
                (buffer-cursor-col buf) (1- c)
-               (buffer-modified-p buf) t)))
+               (buffer-modified-p buf) t)
+         (%finish-buffer-edit buf l old 1 l c)
+         t))
       ((> l 0)
-       (%buffer-push-undo buf)
        (let* ((prev (aref lines (1- l)))
               (cur (aref lines l))
               (new-col (length prev)))
-         (setf (aref lines (1- l)) (concatenate 'string prev cur))
-         (loop for k from l below (1- (length lines)) do
-           (setf (aref lines k) (aref lines (1+ k))))
-         (decf (fill-pointer lines))
-         (setf (buffer-cursor-line buf) (1- l)
-               (buffer-cursor-col buf) new-col
-               (buffer-modified-p buf) t))))))
+         (%begin-buffer-edit buf)
+         (let ((old (%splice-lines! lines (1- l) 2 (vector (concatenate 'string prev cur)))))
+           (setf (buffer-cursor-line buf) (1- l)
+                 (buffer-cursor-col buf) new-col
+                 (buffer-modified-p buf) t)
+           (%finish-buffer-edit buf (1- l) old 1 l 0))
+         t)))))
 
 (defun buffer-delete-char (buf)
   "Delete the character at point if it lies within the current line."
@@ -1697,25 +2186,31 @@ worker has taken it."
          (c (buffer-cursor-col buf))
          (s (aref lines l)))
     (when (< c (length s))
-      (%buffer-push-undo buf)
-      (setf (aref lines l) (concatenate 'string (subseq s 0 c) (subseq s (1+ c)))
-            (buffer-modified-p buf) t)
-      (%clamp-cursor buf nil))))
+      (let ((old (vector s)))
+        (%begin-buffer-edit buf)
+        (setf (aref lines l) (concatenate 'string (subseq s 0 c) (subseq s (1+ c)))
+              (buffer-modified-p buf) t)
+        (prog1 (%clamp-cursor buf nil)
+          (%finish-buffer-edit buf l old 1 l c))))))
 
 (defun buffer-delete-line (buf)
   "Delete the current line, keeping an empty line in a single-line buffer."
-  (%buffer-push-undo buf)
   (let* ((lines (buffer-lines buf))
          (l (buffer-cursor-line buf))
+         (c (buffer-cursor-col buf))
          (n (length lines)))
+    (%begin-buffer-edit buf)
     (if (= n 1)
-        (setf (aref lines 0) "" (buffer-cursor-col buf) 0)
-        (progn
-          (loop for k from l below (1- n) do
-            (setf (aref lines k) (aref lines (1+ k))))
-          (decf (fill-pointer lines))))
-    (setf (buffer-modified-p buf) t)
-    (%clamp-cursor buf nil)))
+        (let ((old (vector (aref lines 0))))
+          (setf (aref lines 0) ""
+                (buffer-cursor-col buf) 0
+                (buffer-modified-p buf) t)
+          (prog1 (%clamp-cursor buf nil)
+            (%finish-buffer-edit buf 0 old 1 l c)))
+        (let ((old (%splice-lines! lines l 1 #())))
+          (setf (buffer-modified-p buf) t)
+          (prog1 (%clamp-cursor buf nil)
+            (%finish-buffer-edit buf l old 0 l c))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 6b. Visual Selection, Yank/Paste (Wayland Clipboard) & /Search Helpers
@@ -1762,29 +2257,36 @@ worker has taken it."
            (write-string (subseq last-s 0 (min (1+ ec) (length last-s))) out)))))))
 
 (defun %delete-range (buf sl sc el ec linewise-p)
-  (%buffer-push-undo buf)
   (let* ((lines (buffer-lines buf))
-         (n (length lines)))
+         (n (length lines))
+         (pre-l (buffer-cursor-line buf))
+         (pre-c (buffer-cursor-col buf))
+         (edit-start sl)
+         (old nil)
+         (new-count 1))
+    (%begin-buffer-edit buf)
     (cond
       (linewise-p
        (let ((count (1+ (- el sl))))
          (if (>= count n)
-             (progn
-               (setf (fill-pointer lines) 1
-                     (aref lines 0) ""
-                     (buffer-cursor-line buf) 0
-                     (buffer-cursor-col buf) 0))
-             (progn
-               (loop for k from sl below (- n count) do
-                 (setf (aref lines k) (aref lines (+ k count))))
-               (decf (fill-pointer lines) count)
-               (setf (buffer-cursor-line buf) (min sl (1- (length lines)))
-                     (buffer-cursor-col buf) 0)))))
+             (setf edit-start 0
+                   old (%splice-lines! lines 0 n #(""))
+                   new-count 1
+                   (buffer-cursor-line buf) 0
+                   (buffer-cursor-col buf) 0)
+             (setf edit-start sl
+                   old (%splice-lines! lines sl count #())
+                   new-count 0
+                   (buffer-cursor-line buf) (min sl (1- (length lines)))
+                   (buffer-cursor-col buf) 0))))
       ((= sl el)
        (let* ((s (aref lines sl))
               (a (min sc (length s)))
               (b (min (1+ ec) (length s))))
-         (setf (aref lines sl) (concatenate 'string (subseq s 0 a) (subseq s b))
+         (setf edit-start sl
+               old (vector s)
+               new-count 1
+               (aref lines sl) (concatenate 'string (subseq s 0 a) (subseq s b))
                (buffer-cursor-line buf) sl
                (buffer-cursor-col buf) a)))
       (t
@@ -1792,15 +2294,15 @@ worker has taken it."
               (last-s (aref lines el))
               (head (subseq first-s 0 (min sc (length first-s))))
               (tail (subseq last-s (min (1+ ec) (length last-s))))
-              (drop (- el sl)))
-         (setf (aref lines sl) (concatenate 'string head tail))
-         (loop for k from (1+ sl) below (- n drop) do
-           (setf (aref lines k) (aref lines (+ k drop))))
-         (decf (fill-pointer lines) drop)
-         (setf (buffer-cursor-line buf) sl
+              (old-count (1+ (- el sl))))
+         (setf edit-start sl
+               old (%splice-lines! lines sl old-count (vector (concatenate 'string head tail)))
+               new-count 1
+               (buffer-cursor-line buf) sl
                (buffer-cursor-col buf) (length head)))))
     (setf (buffer-modified-p buf) t)
-    (%clamp-cursor buf nil)))
+    (prog1 (%clamp-cursor buf nil)
+      (%finish-buffer-edit buf edit-start old new-count pre-l pre-c))))
 
 (defun %yank-text (app eng text &optional (label "selection"))
   (setf (editor-yank-register app) text)
@@ -1828,35 +2330,38 @@ worker has taken it."
   "Insert literal (possibly multiline) TEXT with one undo record. In normal
 mode a trailing newline uses linewise paste semantics."
   (when (plusp (length text))
-    (%buffer-push-undo buf)
     (let* ((lines (buffer-lines buf))
            (l (buffer-cursor-line buf))
-           (n (length lines))
+           (pre-c (buffer-cursor-col buf))
            (linewise-p (and (not insert-p)
-                            (char= (char text (1- (length text))) #\Newline))))
+                            (char= (char text (1- (length text))) #\Newline)))
+           (edit-start l)
+           (old nil)
+           (new-count 1))
+      (%begin-buffer-edit buf)
       (if linewise-p
           (let* ((trimmed (subseq text 0 (1- (length text))))
                  (plines (%string->lines-vector trimmed))
                  (k (length plines))
                  (ins-at (if before-p l (1+ l))))
-            (loop repeat k do
-              (vector-push-extend "" lines))
-            (loop for idx from (+ n k -1) downto (+ ins-at k) do
-              (setf (aref lines idx) (aref lines (- idx k))))
-            (dotimes (i k)
-              (setf (aref lines (+ ins-at i)) (aref plines i)))
-            (setf (buffer-cursor-line buf) ins-at
+            (setf edit-start ins-at
+                  old (%splice-lines! lines ins-at 0 plines)
+                  new-count k
+                  (buffer-cursor-line buf) ins-at
                   (buffer-cursor-col buf) 0))
           (let* ((cur (aref lines l))
                  (col (cond
-                        ((or insert-p before-p) (min (buffer-cursor-col buf) (length cur)))
+                        ((or insert-p before-p) (min pre-c (length cur)))
                         ((zerop (length cur)) 0)
-                        (t (min (length cur) (1+ (buffer-cursor-col buf))))))
+                        (t (min (length cur) (1+ pre-c)))))
                  (plines (%string->lines-vector text))
                  (k (length plines)))
             (if (= k 1)
                 (let ((p0 (aref plines 0)))
-                  (setf (aref lines l)
+                  (setf edit-start l
+                        old (vector cur)
+                        new-count 1
+                        (aref lines l)
                         (concatenate 'string (subseq cur 0 col) p0 (subseq cur col))
                         (buffer-cursor-col buf)
                         (if insert-p
@@ -1864,20 +2369,21 @@ mode a trailing newline uses linewise paste semantics."
                             (max 0 (+ col (length p0) -1)))))
                 (let ((head (subseq cur 0 col))
                       (tail (subseq cur col))
-                      (extra (1- k)))
-                  (loop repeat extra do
-                    (vector-push-extend "" lines))
-                  (loop for idx from (+ n extra -1) downto (+ l k) do
-                    (setf (aref lines idx) (aref lines (- idx extra))))
-                  (setf (aref lines l) (concatenate 'string head (aref plines 0)))
+                      (extra (1- k))
+                      (ins-vec (make-array k)))
+                  (setf (aref ins-vec 0) (concatenate 'string head (aref plines 0)))
                   (loop for i from 1 below (1- k) do
-                    (setf (aref lines (+ l i)) (aref plines i)))
-                  (setf (aref lines (+ l extra)) (concatenate 'string (aref plines (1- k)) tail)
+                    (setf (aref ins-vec i) (aref plines i)))
+                  (setf (aref ins-vec extra) (concatenate 'string (aref plines (1- k)) tail)
+                        edit-start l
+                        old (%splice-lines! lines l 1 ins-vec)
+                        new-count k
                         (buffer-cursor-line buf) (+ l extra)
-                        (buffer-cursor-col buf) (length (aref plines (1- k)))))))))
-    (setf (buffer-modified-p buf) t)
-    (%clamp-cursor buf insert-p)
-    t))
+                        (buffer-cursor-col buf) (length (aref plines (1- k))))))))
+      (setf (buffer-modified-p buf) t)
+      (%clamp-cursor buf insert-p)
+      (%finish-buffer-edit buf edit-start old new-count l pre-c)
+      t)))
 
 (defun %count-search-matches (lines pattern)
   (if (or (null pattern) (zerop (length pattern)))
@@ -1892,6 +2398,21 @@ mode a trailing newline uses linewise paste semantics."
                     (incf total)
                     (setf pos (+ hit (max 1 plen))))))
         total)))
+
+(defun %buffer-search-match-count (buf pattern)
+  "Return the case-insensitive match count for PATTERN in BUF, cached by (revision, pattern)."
+  (if (or (null pattern) (zerop (length pattern)))
+      0
+      (let ((rev (buffer-revision buf)))
+        (if (and (eql rev (%buffer-search-count-rev buf))
+                 (stringp (%buffer-search-count-pattern buf))
+                 (string-equal pattern (%buffer-search-count-pattern buf)))
+            (%buffer-search-count-value buf)
+            (let ((total (%count-search-matches (buffer-lines buf) pattern)))
+              (setf (%buffer-search-count-rev buf) rev
+                    (%buffer-search-count-pattern buf) (copy-seq pattern)
+                    (%buffer-search-count-value buf) total)
+              total)))))
 
 (defun %search-in-buffer (app pattern &key backward-p)
   (when (or (null pattern) (zerop (length pattern)))
@@ -1930,7 +2451,7 @@ mode a trailing newline uses linewise paste semantics."
                    (hit (search pattern (aref lines li) :test #'char-equal)))
               (when hit (setf found-l li found-c hit) (return-from fsearch))))))
     (if found-l
-        (let ((total (%count-search-matches lines pattern)))
+        (let ((total (%buffer-search-match-count buf pattern)))
           (setf (buffer-cursor-line buf) found-l
                 (buffer-cursor-col buf) found-c
                 (editor-status-message app)
@@ -1973,7 +2494,10 @@ mode a trailing newline uses linewise paste semantics."
            (text (format nil "~A~%~{~A~^~%~}" header (or hits (list ";; (no matches)"))))
            (existing (find "*grep*" (editor-buffers app) :key #'buffer-name :test #'string=))
            (buf (or existing (make-editor-buffer :name "*grep*" :text text :sandbox-mode :generix))))
+      (incf (buffer-revision buf))
       (setf (buffer-lines buf) (%string->lines-vector text)
+            (%buffer-undo-stack buf) nil
+            (%buffer-redo-stack buf) nil
             (buffer-cursor-line buf) (if hits 1 0)
             (buffer-cursor-col buf) 0
             (buffer-scroll-line buf) 0
@@ -2065,22 +2589,24 @@ mode a trailing newline uses linewise paste semantics."
          (line (buffer-cursor-line buf))
          (col (buffer-cursor-col buf))
          (text (aref lines line))
+         (starts (%buffer-line-wrap-starts buf line cols))
          (kept (%buffer-goal-col buf)))
-    (multiple-value-bind (row start) (%row-of-col text cols col)
+    (multiple-value-bind (row start) (%row-of-col-from-starts (length text) starts col)
       ;; The goal survives only while the cursor is where the last such motion left it.
       (let ((goal (if (and kept (= line (second kept)) (= col (third kept)))
                       (first kept)
                       (- col start)))
-            (rows (%text-rows text cols)))
+            (rows (length starts)))
         (cond ((and (plusp direction) (< (1+ row) rows)) (incf row))
               ((plusp direction)
                (when (< line (1- (length lines))) (incf line) (setf row 0)))
               ((plusp row) (decf row))
               ((plusp line)
                (decf line)
-               (setf row (1- (%text-rows (aref lines line) cols)))))
-        (let ((target (aref lines line)))
-          (multiple-value-bind (s e lastp) (%row-bounds target cols row)
+               (setf row (1- (length (%buffer-line-wrap-starts buf line cols))))))
+        (let* ((target (aref lines line))
+               (target-starts (%buffer-line-wrap-starts buf line cols)))
+          (multiple-value-bind (s e lastp) (%row-bounds-from-starts (length target) target-starts row)
             (setf (buffer-cursor-line buf) line
                   (buffer-cursor-col buf) (%clamp-row-col target s e lastp goal insert-p)
                   (%buffer-goal-col buf) (list goal line (buffer-cursor-col buf)))))))))
@@ -2280,16 +2806,14 @@ system clipboard and the yank register."
              (buffer-cursor-col buf) (length (aref lines (buffer-cursor-line buf))))
        (buffer-newline buf))
       (:open-above
-       (%buffer-push-undo buf)
        (let ((l (buffer-cursor-line buf))
-             (n (length lines)))
-         (vector-push-extend "" lines)
-         (loop for k from n downto (1+ l) do
-           (setf (aref lines k) (aref lines (1- k))))
-         (setf (aref lines l) ""
-               (buffer-cursor-col buf) 0
-               (buffer-modified-p buf) t
-               (editor-mode core) :insert)))
+             (c (buffer-cursor-col buf)))
+         (%begin-buffer-edit buf)
+         (let ((old (%splice-lines! lines l 0 #(""))))
+           (setf (buffer-cursor-col buf) 0
+                 (buffer-modified-p buf) t
+                 (editor-mode core) :insert)
+           (%finish-buffer-edit buf l old 1 l c))))
       (:enter-normal
        (setf (editor-mode core) :normal
              (editor-status-message core) "-- NORMAL --")
@@ -2640,18 +3164,25 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
       t)))
 
 (defun %col-for-pixel-x (line code-x click-x insert-p &optional (font :mono))
+  "Map pixel coordinate CLICK-X relative to CODE-X onto a character column via O(log L) binary search."
   (let ((len (length line)))
     (when (or (zerop len) (<= click-x code-x))
       (return-from %col-for-pixel-x 0))
     (let ((rel (- click-x code-x))
-          (prev-w 0))
-      (dotimes (i len)
-        (let* ((next-w (measure-text (subseq line 0 (1+ i)) :font font))
-               (mid (truncate (+ prev-w next-w) 2)))
-          (when (< rel mid)
-            (return-from %col-for-pixel-x i))
-          (setf prev-w next-w)))
-      (if insert-p len (max 0 (1- len))))))
+          (lo 0)
+          (hi len))
+      (declare (type fixnum len lo hi))
+      (loop while (< lo hi) do
+        (let* ((mid-idx (ash (+ lo hi) -1))
+               (w0 (if (zerop mid-idx) 0 (measure-text (subseq line 0 mid-idx) :font font)))
+               (w1 (+ w0 (measure-text (subseq line mid-idx (1+ mid-idx)) :font font)))
+               (mid-px (truncate (+ w0 w1) 2)))
+          (if (< rel mid-px)
+              (setf hi mid-idx)
+              (setf lo (1+ mid-idx)))))
+      (if (< lo len)
+          lo
+          (if insert-p len (max 0 (1- len)))))))
 
 (defun %viewport-position (app win eng)
   "The buffer line and insertion column under the pointer in APP's code viewport."
@@ -2726,6 +3257,14 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
   "Pixels from the start of a display row to column COL of its line."
   (measure-text (subseq text start (max start (min col (length text)))) :font font))
 
+(defun %measure-gap (text start end space-w font)
+  "Exact pixel width of TEXT[START..END), fast-pathed for all-space gaps."
+  (declare (type fixnum start end space-w))
+  (if (loop for k fixnum from start below end
+            always (char= (char text k) #\Space))
+      (* space-w (- end start))
+      (measure-text (subseq text start end) :font font)))
+
 (defun paint-unsaved-edge (canvas x y width &optional (height 2))
   (canvas-fill-rect canvas x y width (min height 2) #xF5B942FF))
 
@@ -2787,6 +3326,7 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
            (row-h (max 13 (+ font-px 4)))
            (vis-rows (max 1 (truncate code-h row-h)))
            (advance (max 1 (measure-text "M" :font font)))
+           (space-w (measure-text " " :font font))
            (gutter-w (max 34 (+ 10 (* 3 advance))))
            (code-x (+ well-x 2 gutter-w 4))
            (code-right (+ well-x well-w -3))
@@ -2852,17 +3392,25 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
                                                               (min 255 (* 2 spark)))))
                        ;; /search match highlights (drawn under the selection)
                        (when (> (length spat) 0)
-                         (let ((pos from) (plen (length spat)))
+                         (let ((pos from) (plen (length spat))
+                               (s-pen-x code-x) (s-pen-col from))
                            (loop for hit = (search spat full :start2 pos :end2 end :test #'char-equal)
                                  while hit do
-                                   (let* ((sx (+ code-x (%row-x full from hit font)))
-                                          (sw (max 8 (- (%row-x full from (+ hit plen) font) (%row-x full from hit font)))))
+                                   (when (> hit s-pen-col)
+                                     (incf s-pen-x (%measure-gap full s-pen-col hit space-w font))
+                                     (setf s-pen-col hit))
+                                   (let* ((hit-end (min end (+ hit plen)))
+                                          (match-w (measure-text (subseq full hit hit-end) :font font))
+                                          (sx s-pen-x)
+                                          (sw (max 8 match-w)))
                                      (when (< sx (- code-right 4))
                                        (canvas-fill-rect c sx ry (min sw (max 0 (- code-right sx))) row-h
                                                          (theme-search-bg th))
                                        (canvas-stroke-rect c sx ry (min sw (max 0 (- code-right sx))) row-h 1
-                                                           (theme-search-border th))))
-                                   (setf pos (+ hit (max 1 plen))))))
+                                                           (theme-search-border th)))
+                                     (incf s-pen-x match-w)
+                                     (setf s-pen-col hit-end
+                                           pos (+ hit (max 1 plen)))))))
                        ;; Selection highlight (over search matches, under the text)
                        (when (and sel-sl (<= sel-sl li sel-el))
                          (if sel-lines
@@ -2871,7 +3419,8 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
                                    (hi (min end (if (= li sel-el) sel-ec end))))
                                (when (or (< lo hi) (and (< li sel-el) lastp (<= lo end)))
                                  (let* ((hx1 (+ code-x (%row-x full from lo font)))
-                                        (hx2 (+ code-x (%row-x full from (max lo hi) font)
+                                        (sel-w (if (< lo hi) (measure-text (subseq full lo hi) :font font) 0))
+                                        (hx2 (+ hx1 sel-w
                                                 ;; The line break itself is selected.
                                                 (if (and (< li sel-el) lastp) advance 0)))
                                         (hw (max 2 (- hx2 hx1))))
@@ -2889,17 +3438,25 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
                                (pw (max 8 (measure-text "(" :font font))))
                            (canvas-fill-rect c px ry pw row-h (theme-search-bg th))
                            (canvas-stroke-rect c px ry pw row-h 1 (theme-search-border th))))
-                       ;; Syntax-colored spans, cut to this row
-                       (dolist (sp (buffer-syntax-spans buf li th))
-                         (destructuring-bind (a b col) sp
-                           (let ((va (max a from)) (vb (min b end)))
-                             (when (< va vb)
-                               (let ((tx (+ code-x (%row-x full from va font))))
-                                 (when (< tx (- code-right 4))
-                                   (canvas-draw-text
-                                    c (truncate-text (subseq full va vb)
-                                                     (max 1 (truncate (- code-right tx) (max 1 advance))))
-                                    tx (+ ry 1) col :font font)))))))
+                       ;; Syntax-colored spans, cut to this row, advancing pen-x incrementally
+                       (let ((pen-x code-x)
+                             (pen-col from))
+                         (dolist (sp (buffer-syntax-spans buf li th))
+                           (destructuring-bind (a b col) sp
+                             (let ((va (max a from)) (vb (min b end)))
+                               (when (< va vb)
+                                 (when (> va pen-col)
+                                   (incf pen-x (%measure-gap full pen-col va space-w font)))
+                                 (when (>= pen-x (- code-right 4))
+                                   (return))
+                                 (let* ((seg (subseq full va vb))
+                                        (max-ch (max 1 (truncate (- code-right pen-x) (max 1 advance))))
+                                        (truncated-p (> (length seg) max-ch))
+                                        (drawn (canvas-draw-text
+                                                c (if truncated-p (truncate-text seg max-ch) seg)
+                                                pen-x (+ ry 1) col :font font)))
+                                   (incf pen-x (if truncated-p (measure-text seg :font font) drawn))
+                                   (setf pen-col vb)))))))
                        ;; Cursor indicator (block in Normal/Visual, thin bar in Insert)
                        (when (and cur-here (>= cur-c from))
                          (let ((cx-pos (+ code-x (%row-x full from cur-c font))))
