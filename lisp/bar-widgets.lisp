@@ -270,7 +270,7 @@
   (declare (ignore context))
   (rim canvas x y w h theme t)
   (canvas-draw-text canvas (bar-widget-label widget) (+ x 5) (+ y (max 1 (floor (- h 14) 2)))
-                    (theme-syn-kw theme) :font :mono-bold))
+                    (bevel-ramp-fg (theme-chrome-ramp theme)) :font :mono-bold))
 (defun paint-menu-medallion (widget canvas x y w h theme context)
   (rim canvas x y w h theme t)
   (let ((cx (+ x (floor w 2))) (cy (+ y (floor h 2))))
@@ -323,7 +323,7 @@
   (declare (ignore ctx))
   (rim c x y w h theme)
   (canvas-draw-text c (clock-text widget) (+ x 5) (+ y (if (> h 34) 8 2))
-                    (bevel-ramp-fg (theme-active-ramp theme)) :font :mono-bold)
+                    (theme-well-fg theme) :font :mono-bold)
   (when (> h 34)
     (canvas-draw-text c (clock-date widget) (+ x 5) (+ y 28) (theme-syn-num theme) :font :ui-small)))
 (defun %invoke-clock-calendar (ctx)
@@ -507,12 +507,12 @@ Process CPU is interval usage, where one saturated core is 100%. The first obser
           for ink = (case i (0 (theme-ok-fg theme)) (1 (theme-syn-kw theme))
                              (2 (theme-syn-num theme)) (3 (theme-warn-fg theme)))
           do (canvas-draw-text c tag xx yy ink :font :ui-small)
-             (canvas-draw-text c (aref (metrics widget) i) (+ xx 25) yy (bevel-ramp-fg (theme-chrome-ramp theme)) :font :ui-small)
+             (canvas-draw-text c (aref (metrics widget) i) (+ xx 25) yy (theme-well-fg theme) :font :ui-small)
              (when (and wide n)
                (canvas-fill-rect c (+ xx 56) (+ yy 6) (floor (* bar-width (min 100 (max 0 n))) 100) 3 ink)))
     (when wide
       (loop for row in (host-rows widget) for yy from (+ y 3) by 17
-            do (canvas-draw-text c row (+ x bar-width 64) yy (bevel-ramp-fg (theme-chrome-ramp theme)) :font :mono-small)))))
+            do (canvas-draw-text c row (+ x bar-width 64) yy (theme-well-fg theme) :font :mono-small)))))
 (defmethod bar-widget-handle-click ((w host-widget) x y button ctx)
   (declare (ignore x y ctx))
   (case button

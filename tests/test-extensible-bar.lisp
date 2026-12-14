@@ -239,6 +239,40 @@
         (check "Unregister removes the live tree and keeps the legacy registry"
                (and (not (mount fp :frame-sampler :front-panel)) (find-panel-instrument :gc-scope)))))))
 
+(defun host-widget-contrast-test ()
+  (let* ((w (make-instance 'generix.bar-widgets::host-widget :id :host-test :width 244 :zones :both))
+         (canvas (generix.canvas:make-rgba-canvas 244 64)))
+    (unwind-protect
+         (progn
+           (setf (generix.bar-widgets::snapshot w)
+                 '(:cpu 42 :gpu 18 :ram 63 :disk 51
+                   :processes (("sbcl" 42 18) ("chrome" 12 31) ("side2d" 3 4))))
+           (generix.bar-widgets::format-host w)
+           (dolist (name '(:motif-broica :motif-indigo :motif-crimson :motif-obsidian :motif-parchment))
+             (let* ((th (generix.theme:find-theme name))
+                    (bg (generix.theme:theme-well-base th))
+                    (bg-l (+ (* 299 (ldb (byte 8 24) bg))
+                             (* 587 (ldb (byte 8 16) bg))
+                             (* 114 (ldb (byte 8 8) bg))))
+                    (sap (generix.canvas:canvas-sap canvas))
+                    (max-diff 0))
+               (generix.canvas:canvas-clear canvas 0)
+               (generix.bar-widgets:bar-widget-render w canvas 0 0 244 64 th nil)
+               ;; Sample both the percentage values column (x 28..54) and process list (x 88..230).
+               (loop for py from 4 below 60 do
+                 (loop for px in (append (loop for x from 28 below 54 collect x)
+                                         (loop for x from 88 below 220 collect x))
+                       for off = (* 4 (+ px (* py 244)))
+                       for b = (sb-sys:sap-ref-8 sap off)
+                       for g = (sb-sys:sap-ref-8 sap (+ off 1))
+                       for r = (sb-sys:sap-ref-8 sap (+ off 2))
+                       for l = (+ (* 299 r) (* 587 g) (* 114 b))
+                       do (setf max-diff (max max-diff (abs (- l bg-l))))))
+               (check (format nil "Host activity text has high luminance contrast on ~A (delta=~D)" name max-diff)
+                 (> max-diff 90000)))))
+      (generix.canvas:destroy-rgba-canvas canvas))))
+
 (with-checks ("Extensible bar")
   (let ((session (make-workspace-session :headless-p t :nested-p nil :width 1360 :height 800)))
-    (unwind-protect (progn (exercise session) (legacy-plugin-test session)) (destroy-desktop-session session))))
+    (unwind-protect (progn (host-widget-contrast-test) (exercise session) (legacy-plugin-test session))
+      (destroy-desktop-session session))))
