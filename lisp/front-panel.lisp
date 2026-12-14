@@ -1136,13 +1136,26 @@ When NIL, invokes TOGGLE-CALENDAR / OPEN-CALENDAR if registered, or cycles layou
 (defvar *audio-cached-muted* nil)
 (defvar *audio-last-poll-ts* 0)
 (defvar *audio-probe-inflight-p* nil)
+(defvar *wpctl-available-p* :unchecked)
+
+(defun %headless-backend-p ()
+  (equal (sb-ext:posix-getenv "WLR_BACKENDS") "headless"))
+
+(defun %wpctl-available-p ()
+  (when (eq *wpctl-available-p* :unchecked)
+    (setf *wpctl-available-p*
+          (not (null (or (probe-file "/usr/bin/wpctl")
+                         (probe-file "/bin/wpctl")
+                         (probe-file "/usr/local/bin/wpctl"))))))
+  *wpctl-available-p*)
 
 (defun %default-wpctl-runner (&rest args)
-  (multiple-value-bind (out err code)
-      (generix.async:run-bounded-command (cons "wpctl" args) :timeout 1
-                                        :output-limit 1024 :error-limit 1024)
-    (declare (ignore err))
-    (when (zerop code) out)))
+  (when (%wpctl-available-p)
+    (multiple-value-bind (out err code)
+        (generix.async:run-bounded-command (cons "wpctl" args) :timeout 1
+                                          :output-limit 1024 :error-limit 1024)
+      (declare (ignore err))
+      (when (zerop code) out))))
 
 (defvar *wpctl-runner* #'%default-wpctl-runner)
 
@@ -1179,8 +1192,10 @@ When NIL, invokes TOGGLE-CALENDAR / OPEN-CALENDAR if registered, or cycles layou
 (defun %schedule-audio-probe (now)
   (let ((runner *wpctl-runner*)
         (start-p nil))
-    (when (or generix.settings:*auto-save-config-p*
-              (not (eq runner #'%default-wpctl-runner)))
+    (when (or (not (eq runner #'%default-wpctl-runner))
+              (and generix.settings:*auto-save-config-p*
+                   (not (%headless-backend-p))
+                   (%wpctl-available-p)))
       (sb-thread:with-mutex (*probe-lock*)
         (unless *audio-probe-inflight-p*
           (setf *audio-probe-inflight-p* t
@@ -1312,8 +1327,9 @@ thread: returns cached values immediately and refreshes on a single-flight backg
 (defun %schedule-network-probe (now)
   (let ((probe-fn *network-probe-fn*)
         (start-p nil))
-    (when (or generix.settings:*auto-save-config-p*
-              (not (eq probe-fn #'%probe-network-sysfs)))
+    (when (or (not (eq probe-fn #'%probe-network-sysfs))
+              (and generix.settings:*auto-save-config-p*
+                   (not (%headless-backend-p))))
       (sb-thread:with-mutex (*probe-lock*)
         (unless *net-probe-inflight-p*
           (setf *net-probe-inflight-p* t
@@ -1407,8 +1423,9 @@ immediately and refreshes on a single-flight background thread."
 (defun %schedule-battery-probe (now)
   (let ((probe-fn *battery-probe-fn*)
         (start-p nil))
-    (when (or generix.settings:*auto-save-config-p*
-              (not (eq probe-fn #'%probe-battery-sysfs)))
+    (when (or (not (eq probe-fn #'%probe-battery-sysfs))
+              (and generix.settings:*auto-save-config-p*
+                   (not (%headless-backend-p))))
       (sb-thread:with-mutex (*probe-lock*)
         (unless *bat-probe-inflight-p*
           (setf *bat-probe-inflight-p* t

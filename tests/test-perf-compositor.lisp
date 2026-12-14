@@ -120,7 +120,7 @@
            (generix.session::%mark-bar-dirty s)
            (check "%mark-bar-dirty dirties front panel and top/tab bars without dirtying windows"
              (and (front-panel-dirty-p fp)
-                  (session-top-bar-dirty-p s)
+                  (generix.session::session-top-bar-dirty-p s)
                   (not (native-window-dirty-p w1))
                   (not (native-window-dirty-p w2))
                   (not (native-window-dirty-p w3))))
