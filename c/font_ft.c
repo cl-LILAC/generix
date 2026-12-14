@@ -8,10 +8,12 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 typedef struct cached_glyph {
     int width, rows, left, top, advance;
-    int loaded, substitute;
+    int loaded, substitute, borrowed_alpha;
     uint8_t *alpha;
 } cached_glyph_t;
 
@@ -26,6 +28,9 @@ typedef struct cache_entry {
 
 typedef struct font_face {
     FT_Face face;
+    char *path;       /* non-NULL for lazily opened fallback faces */
+    int load_tried;   /* 0 = not yet opened, 1 = open_face attempted */
+    int skip_color;   /* 1 = color-only non-scalable bitmap face */
     struct font_face *next;
 } font_face_t;
 
@@ -36,6 +41,8 @@ typedef struct generix_font {
     pthread_mutex_t lock;  /* FT glyph slots and cached bitmaps are shared by callers. */
     cached_glyph_t ascii[128];
     cache_entry_t cache[CACHE_SIZE];
+    cached_glyph_t replacement;
+    int replacement_loaded;
     uint64_t clock;
 } generix_font_t;
 
@@ -197,11 +204,49 @@ static int load_builtin(generix_font_t *f, uint32_t cp, cached_glyph_t *g) {
     return 1;
 }
 
+static void free_glyph_alpha(cached_glyph_t *g) {
+    if (!g->borrowed_alpha) free(g->alpha);
+    g->alpha = NULL;
+    g->borrowed_alpha = 0;
+}
+
+static int is_color_only_face(FT_Face face) {
+#ifdef FT_HAS_COLOR
+    return FT_HAS_COLOR(face) && !FT_IS_SCALABLE(face);
+#else
+    (void)face;
+    return 0;
+#endif
+}
+
+static int open_face(generix_font_t *f, const char *path, FT_Face *face) {
+    if (FT_New_Face(f->ft, path, 0, face)) return 0;
+    if (FT_Set_Pixel_Sizes(*face, 0, (FT_UInt)f->px_size)) {
+        FT_Done_Face(*face);
+        *face = NULL;
+        return 0;
+    }
+    return 1;
+}
+
+static FT_Face ensure_face_loaded(generix_font_t *f, font_face_t *link) {
+    if (!link->load_tried) {
+        link->load_tried = 1;
+        if (link->path && open_face(f, link->path, &link->face)) {
+            link->skip_color = is_color_only_face(link->face);
+        }
+    }
+    return link->face;
+}
+
 static FT_GlyphSlot find_glyph(generix_font_t *f, uint32_t cp) {
     for (font_face_t *link = &f->primary; link; link = link->next) {
-        FT_UInt index = FT_Get_Char_Index(link->face, cp);
-        if (!index || FT_Load_Glyph(link->face, index, FT_LOAD_RENDER)) continue;
-        FT_GlyphSlot slot = link->face->glyph;
+        FT_Face face = ensure_face_loaded(f, link);
+        if (!face || link->skip_color) continue;
+        FT_UInt index = FT_Get_Char_Index(face, cp);
+        if (!index) continue;
+        if (FT_Load_Glyph(face, index, FT_LOAD_RENDER)) continue;
+        FT_GlyphSlot slot = face->glyph;
         if (!slot->bitmap.width || !slot->bitmap.rows) {
             /* Some symbol/emoji faces expose a cmap entry with an empty
              * outline. Continue searching for its visible monochrome strike.
@@ -216,23 +261,7 @@ static FT_GlyphSlot find_glyph(generix_font_t *f, uint32_t cp) {
     return NULL;
 }
 
-static void load_glyph(generix_font_t *f, uint32_t cp, cached_glyph_t *g) {
-    g->loaded = 1;
-    if (cp < 32 || cp == 127) return; /* Historical ASCII control advances. */
-    FT_GlyphSlot slot = find_glyph(f, cp);
-    if (!slot) {
-        if (load_builtin(f, cp, g)) return;
-        g->substitute = 1;
-        slot = find_glyph(f, 0xfffd);
-        if (!slot && cp != 0xfffd && load_builtin(f, 0xfffd, g)) return;
-        if (!slot) slot = find_glyph(f, '?');
-        if (!slot && !FT_Load_Glyph(f->primary.face, 0, FT_LOAD_RENDER))
-            slot = f->primary.face->glyph;
-    }
-    if (!slot) {
-        g->advance = f->cell_w;
-        return;
-    }
+static void fill_glyph_from_slot(cached_glyph_t *g, FT_GlyphSlot slot) {
     FT_Bitmap *bm = &slot->bitmap;
     g->width = (int)bm->width;
     g->rows = (int)bm->rows;
@@ -255,6 +284,49 @@ static void load_glyph(generix_font_t *f, uint32_t cp, cached_glyph_t *g) {
     }
 }
 
+static void ensure_replacement(generix_font_t *f) {
+    if (f->replacement_loaded) return;
+    f->replacement_loaded = 1;
+    cached_glyph_t *r = &f->replacement;
+    *r = (cached_glyph_t){ .loaded = 1, .substitute = 1 };
+    FT_GlyphSlot slot = find_glyph(f, 0xfffd);
+    if (!slot && load_builtin(f, 0xfffd, r)) return;
+    if (!slot) slot = find_glyph(f, '?');
+    if (!slot && f->primary.face && !FT_Load_Glyph(f->primary.face, 0, FT_LOAD_RENDER))
+        slot = f->primary.face->glyph;
+    if (!slot) {
+        r->advance = f->cell_w;
+        return;
+    }
+    fill_glyph_from_slot(r, slot);
+}
+
+static void load_glyph(generix_font_t *f, uint32_t cp, cached_glyph_t *g) {
+    g->loaded = 1;
+    if (cp < 32 || cp == 127) return; /* Historical ASCII control advances. */
+    FT_GlyphSlot slot = find_glyph(f, cp);
+    if (!slot) {
+        if (load_builtin(f, cp, g)) return;
+        if (cp != 0xfffd) {
+            ensure_replacement(f);
+            *g = f->replacement;
+            g->loaded = 1;
+            g->substitute = 1;
+            g->borrowed_alpha = (g->alpha != NULL);
+            return;
+        }
+        g->substitute = 1;
+        slot = find_glyph(f, '?');
+        if (!slot && f->primary.face && !FT_Load_Glyph(f->primary.face, 0, FT_LOAD_RENDER))
+            slot = f->primary.face->glyph;
+    }
+    if (!slot) {
+        g->advance = f->cell_w;
+        return;
+    }
+    fill_glyph_from_slot(g, slot);
+}
+
 static const cached_glyph_t *glyph_for(generix_font_t *f, uint32_t cp) {
     if (cp < 128) {
         cached_glyph_t *g = &f->ascii[cp];
@@ -273,7 +345,7 @@ static const cached_glyph_t *glyph_for(generix_font_t *f, uint32_t cp) {
         }
         if (entry->last_used < victim->last_used) victim = entry;
     }
-    free(victim->glyph.alpha);
+    free_glyph_alpha(&victim->glyph);
     *victim = (cache_entry_t){ .codepoint = cp, .last_used = ++f->clock };
     load_glyph(f, cp, &victim->glyph);
     return &victim->glyph;
@@ -289,15 +361,6 @@ int generix_font_has_glyph(generix_font_t *f, uint32_t cp) {
     return found;
 }
 
-static int open_face(generix_font_t *f, const char *path, FT_Face *face) {
-    if (FT_New_Face(f->ft, path, 0, face)) return 0;
-    if (FT_Set_Pixel_Sizes(*face, 0, (FT_UInt)f->px_size)) {
-        FT_Done_Face(*face);
-        return 0;
-    }
-    return 1;
-}
-
 generix_font_t *generix_font_open(const char *path, int px_size) {
     if (!path || px_size <= 0) return NULL;
     generix_font_t *f = calloc(1, sizeof(*f));
@@ -309,6 +372,8 @@ generix_font_t *generix_font_open(const char *path, int px_size) {
         free(f);
         return NULL;
     }
+    f->primary.load_tried = 1;
+    f->primary.skip_color = is_color_only_face(f->primary.face);
     FT_Face face = f->primary.face;
     if (pthread_mutex_init(&f->lock, NULL)) {
         FT_Done_Face(face);
@@ -327,17 +392,21 @@ generix_font_t *generix_font_open(const char *path, int px_size) {
     return f;
 }
 
-/* Returns nonzero on success. Existing handles keep their primary metrics. */
+/* Returns nonzero on success. Existing handles keep their primary metrics.
+ * Fallback faces are validated on registration and opened lazily on first miss. */
 int generix_font_add_fallback(generix_font_t *f, const char *path) {
-    if (!f || !path) return 0;
+    if (!f || !path || !path[0]) return 0;
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || access(path, R_OK) != 0)
+        return 0;
     font_face_t *link = calloc(1, sizeof(*link));
     if (!link) return 0;
-    pthread_mutex_lock(&f->lock);
-    if (!open_face(f, path, &link->face)) {
-        pthread_mutex_unlock(&f->lock);
+    link->path = strdup(path);
+    if (!link->path) {
         free(link);
         return 0;
     }
+    pthread_mutex_lock(&f->lock);
     font_face_t *tail = &f->primary;
     while (tail->next) tail = tail->next;
     tail->next = link;
@@ -345,24 +414,29 @@ int generix_font_add_fallback(generix_font_t *f, const char *path) {
      * preserve uninterrupted probe chains without tombstones. */
     for (size_t i = 0; i < 128; ++i) {
         if (f->ascii[i].substitute) {
-            free(f->ascii[i].alpha);
+            free_glyph_alpha(&f->ascii[i]);
             f->ascii[i] = (cached_glyph_t){0};
         }
     }
-    for (size_t i = 0; i < CACHE_SIZE; ++i) free(f->cache[i].glyph.alpha);
+    for (size_t i = 0; i < CACHE_SIZE; ++i) free_glyph_alpha(&f->cache[i].glyph);
     memset(f->cache, 0, sizeof(f->cache));
+    free_glyph_alpha(&f->replacement);
+    f->replacement = (cached_glyph_t){0};
+    f->replacement_loaded = 0;
     pthread_mutex_unlock(&f->lock);
     return 1;
 }
 
 void generix_font_close(generix_font_t *f) {
     if (!f) return;
-    for (size_t i = 0; i < 128; ++i) free(f->ascii[i].alpha);
-    for (size_t i = 0; i < CACHE_SIZE; ++i) free(f->cache[i].glyph.alpha);
+    for (size_t i = 0; i < 128; ++i) free_glyph_alpha(&f->ascii[i]);
+    for (size_t i = 0; i < CACHE_SIZE; ++i) free_glyph_alpha(&f->cache[i].glyph);
+    free_glyph_alpha(&f->replacement);
     font_face_t *link = f->primary.next;
     while (link) {
         font_face_t *next = link->next;
-        FT_Done_Face(link->face);
+        if (link->face) FT_Done_Face(link->face);
+        free(link->path);
         free(link);
         link = next;
     }
@@ -389,17 +463,26 @@ int generix_font_measure_ascii(generix_font_t *f, const char *text) {
     return advance > INT_MAX ? INT_MAX : (int)advance;
 }
 
+/* Bit-identical to (v + 127) / 255 for all v in 0..65025 (u in 127..65152). */
+static inline unsigned gx_div255_round(unsigned v) {
+    unsigned u = v + 127u;
+    return (u + 1u + (u >> 8)) >> 8;
+}
+
 static int draw_text(generix_font_t *f, uint8_t *buf, int w, int h, int x, int y,
                      uint32_t color, const char *text, int x0, int y0, int x1, int y1,
                      int bgra, size_t length, int unit) {
     if (!f || !buf || !text) return 0;
-    unsigned red = color >> 24, green = (color >> 16) & 255, blue = (color >> 8) & 255;
+    unsigned red = color >> 24, green = (color >> 16) & 255u, blue = (color >> 8) & 255u;
+    unsigned color_a = color & 255u;
     unsigned first = bgra ? blue : red, third = bgra ? red : blue;
     int64_t pen = x, baseline = (int64_t)y + f->ascender;
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
     if (x1 > w) x1 = w;
     if (y1 > h) y1 = h;
+    int can_draw = (color_a != 0u && x0 < x1 && y0 < y1 && w > 0 && h > 0);
+    size_t dst_stride = (size_t)(w > 0 ? w : 0) * 4u;
 
     pthread_mutex_lock(&f->lock);
     const unsigned char *p = (const unsigned char *)text;
@@ -419,21 +502,62 @@ static int draw_text(generix_font_t *f, uint8_t *buf, int w, int h, int x, int y
         const cached_glyph_t *g = glyph_for(f, cp);
         int64_t left = pen + g->left, top = baseline - g->top;
         pen += g->advance;
-        if (!g->alpha) continue;
-        for (int r = 0; r < g->rows; ++r) {
-            int64_t dy = top + r;
-            if (dy < y0 || dy >= y1) continue;
-            for (int c = 0; c < g->width; ++c) {
-                int64_t dx = left + c;
-                if (dx < x0 || dx >= x1) continue;
-                unsigned cov = g->alpha[(size_t)r * g->width + c];
-                if (!cov) continue;
-                unsigned a = (cov * (color & 255) + 127) / 255, inv = 255 - a;
-                uint8_t *dst = buf + ((size_t)dy * w + (size_t)dx) * 4;
-                dst[0] = (first * a + dst[0] * inv + 127) / 255;
-                dst[1] = (green * a + dst[1] * inv + 127) / 255;
-                dst[2] = (third * a + dst[2] * inv + 127) / 255;
-                dst[3] = a + (dst[3] * inv + 127) / 255;
+        if (!can_draw || !g->alpha || g->width <= 0 || g->rows <= 0) continue;
+
+        /* Pre-clip glyph bounds against [x0, x1) x [y0, y1) once per glyph. */
+        int64_t cy0 = top > y0 ? top : y0;
+        int64_t cy1 = (top + g->rows) < y1 ? (top + g->rows) : y1;
+        int64_t cx0 = left > x0 ? left : x0;
+        int64_t cx1 = (left + g->width) < x1 ? (left + g->width) : x1;
+        if (cx0 >= cx1 || cy0 >= cy1) continue;
+
+        int r_start = (int)(cy0 - top);
+        int c_start = (int)(cx0 - left);
+        int rows = (int)(cy1 - cy0);
+        int cols = (int)(cx1 - cx0);
+        const uint8_t *src_row = g->alpha + (size_t)r_start * (size_t)g->width + (size_t)c_start;
+        uint8_t *dst_row = buf + ((size_t)cy0 * (size_t)w + (size_t)cx0) * 4u;
+
+        if (color_a == 255u) {
+            for (int r = 0; r < rows; ++r) {
+                const uint8_t *src = src_row;
+                uint8_t *dst = dst_row;
+                for (int c = 0; c < cols; ++c, dst += 4) {
+                    unsigned cov = src[c];
+                    if (!cov) continue;
+                    if (cov == 255u) {
+                        dst[0] = (uint8_t)first;
+                        dst[1] = (uint8_t)green;
+                        dst[2] = (uint8_t)third;
+                        dst[3] = 255u;
+                    } else {
+                        unsigned inv = 255u - cov;
+                        dst[0] = (uint8_t)gx_div255_round(first * cov + dst[0] * inv);
+                        dst[1] = (uint8_t)gx_div255_round(green * cov + dst[1] * inv);
+                        dst[2] = (uint8_t)gx_div255_round(third * cov + dst[2] * inv);
+                        dst[3] = (uint8_t)(cov + gx_div255_round(dst[3] * inv));
+                    }
+                }
+                src_row += g->width;
+                dst_row += dst_stride;
+            }
+        } else {
+            for (int r = 0; r < rows; ++r) {
+                const uint8_t *src = src_row;
+                uint8_t *dst = dst_row;
+                for (int c = 0; c < cols; ++c, dst += 4) {
+                    unsigned cov = src[c];
+                    if (!cov) continue;
+                    unsigned a = gx_div255_round(cov * color_a);
+                    if (!a) continue;
+                    unsigned inv = 255u - a;
+                    dst[0] = (uint8_t)gx_div255_round(first * a + dst[0] * inv);
+                    dst[1] = (uint8_t)gx_div255_round(green * a + dst[1] * inv);
+                    dst[2] = (uint8_t)gx_div255_round(third * a + dst[2] * inv);
+                    dst[3] = (uint8_t)(a + gx_div255_round(dst[3] * inv));
+                }
+                src_row += g->width;
+                dst_row += dst_stride;
             }
         }
     }

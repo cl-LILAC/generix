@@ -361,6 +361,7 @@ std::optional<Ev> translate(const Packet &p, std::map<uint64_t, bool> &dirty,
           put_terminals(e, m.terminals);
           return e;
         } else if constexpr (std::is_same_v<T, BufferListing>) {
+          dirty.clear();
           for (auto &b : m.buffers)
             dirty[b.buffer_id.value] = b.dirty;
           Ev e(EvBuffers, flag_full, req);
@@ -876,8 +877,8 @@ struct Client {
     if (fd >= 0)
       close(fd);
     fd = -1;
-    incoming.clear();
-    sending.clear();
+    Bytes{}.swap(incoming);
+    Bytes{}.swap(sending);
     send_pos = 0;
     sync_waiting = 0;
     dirty.clear();
@@ -1021,6 +1022,7 @@ void handle(Client &c, const Packet &p) {
     Ev terminals(EvTerminals, flag_full, 0);
     put_terminals(terminals, w->terminals);
     c.publish(std::move(terminals));
+    c.dirty.clear();
     for (auto &b : w->buffers)
       c.dirty[b.buffer_id.value] = b.dirty;
     Ev buffers(EvBuffers, flag_full, 0);
@@ -1053,6 +1055,7 @@ void handle(Client &c, const Packet &p) {
         // Highlights, diagnostics and annotations are optional. Text is not:
         // the buffer was closed while we were asking.
         if (tag == FetchText && c.watched.count(buffer)) {
+          c.dirty.erase(buffer);
           Ev e(EvBufferText, flag_missing, 0);
           e.u64(buffer);
           e.u64(0);
@@ -1168,12 +1171,25 @@ void read_frames(Client &c) {
     }
     handle(c, packet);
   }
-  c.incoming.erase(c.incoming.begin(), c.incoming.begin() + pos);
+  if (pos == c.incoming.size()) {
+    c.incoming.clear();
+    if (c.incoming.capacity() > (size_t(512) << 10)) {
+      Bytes tmp;
+      tmp.reserve(size_t(64) << 10);
+      c.incoming.swap(tmp);
+    }
+  } else if (pos > 0) {
+    c.incoming.erase(c.incoming.begin(), c.incoming.begin() + pos);
+  }
 }
 
 bool flush_output(Client &c) { // true when everything queued was written
   for (;;) {
     if (c.send_pos == c.sending.size()) {
+      if (c.sending.capacity() > (size_t(512) << 10)) {
+        Bytes{}.swap(c.sending);
+        c.send_pos = 0;
+      }
       std::lock_guard lock(c.out_mu);
       if (c.outgoing.empty())
         return true;
@@ -1742,14 +1758,21 @@ GX_API void gx_side2_pop_event(void *handle) {
   uint32_t h = c->head.load(std::memory_order_relaxed);
   if (h == c->tail.load(std::memory_order_acquire))
     return;
+  uint32_t next_h = (h + 1) % ring_slots;
+  Bytes old;
+  bool was_full = false;
   {
     std::lock_guard lock(c->ring_mu);
-    Bytes{}.swap(c->ring[h]);
-    c->head.store((h + 1) % ring_slots, std::memory_order_release);
+    uint32_t t = c->tail.load(std::memory_order_acquire);
+    was_full = ((t + 1) % ring_slots) == h;
+    old.swap(c->ring[h]);
+    c->head.store(next_h, std::memory_order_release);
   }
-  c->ring_space.notify_one();
+  if (was_full)
+    c->ring_space.notify_one();
   g_pending.fetch_sub(1, std::memory_order_release);
-  if (c->overflow.load())
+  if (c->overflow.load(std::memory_order_acquire) &&
+      next_h == c->tail.load(std::memory_order_acquire))
     wake(*c);
 }
 

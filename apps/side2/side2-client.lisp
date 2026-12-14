@@ -1111,7 +1111,9 @@ while a Space is being selected because the Activity changed.")
 
 (defun %copy-foreign (sap length)
   (let ((octets (make-array length :element-type '(unsigned-byte 8))))
-    (dotimes (i length octets) (setf (aref octets i) (sb-sys:sap-ref-8 sap i)))))
+    (when (plusp length)
+      (sb-kernel:copy-ub8-from-system-area sap 0 octets 0 length))
+    octets))
 
 (defun side2-wire-fixture (name)
   "Bytes of the named sample message, produced by side2's own encoder, or NIL."

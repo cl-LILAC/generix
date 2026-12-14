@@ -343,9 +343,19 @@ void paint_underline(const Painter &p, unsigned style, int xa, int xb, int y,
   }
 }
 
+bool font_matches_cell_w(gx_draw_fn draw, void *font, int cw) {
+  if (!draw || !font || cw <= 0)
+    return false;
+  uint8_t dummy[4] = {0, 0, 0, 0};
+  return draw(font, dummy, 1, 1, 0, 0, 0, "M", 0, 0, 0, 0) == cw &&
+         draw(font, dummy, 1, 1, 0, 0, 0, "i", 0, 0, 0, 0) == cw &&
+         draw(font, dummy, 1, 1, 0, 0, 0, " ", 0, 0, 0, 0) == cw &&
+         draw(font, dummy, 1, 1, 0, 0, 0, "MiW. ", 0, 0, 0, 0) == 5 * cw;
+}
+
 // One view row. CELLS is null for a history line that has not arrived.
 void paint_row(const Painter &p, const TerminalGrid &t, const GxCell *cells, int ox,
-               int y, int cursor_col) {
+               int y, int cursor_col, bool reg_mono_ok, bool bold_mono_ok) {
   const auto &v = p.v;
   int cw = v.cell_w, ch = v.cell_h, cols = int(t.cols);
   if (!cells) {
@@ -376,19 +386,97 @@ void paint_row(const Painter &p, const TerminalGrid &t, const GxCell *cells, int
     p.fill(ox + i * cw, y, ox + j * cw, y + ch, bg);
     i = j;
   }
+
+  void *regular = reinterpret_cast<void *>(uintptr_t(v.font));
+  void *bold_face =
+      v.font_bold ? reinterpret_cast<void *>(uintptr_t(v.font_bold)) : regular;
+  char run_buf[term_max_cols + 1];
+  int run_start = -1;
+  int run_len = 0;
+  int run_nonspace = 0;
+  uint32_t run_fg = 0;
+  bool run_bold = false;
+  bool has_deco = false;
+
+  auto flush_run = [&]() {
+    if (run_start >= 0 && run_nonspace > 0) {
+      run_buf[run_nonspace] = '\0';
+      int rx = ox + run_start * cw;
+      int rx1 = rx + run_nonspace * cw;
+      void *font = run_bold ? bold_face : regular;
+      p.text(font, rx, y, run_fg, run_buf, rx, y, rx1, y + ch);
+    }
+    run_start = -1;
+    run_len = 0;
+    run_nonspace = 0;
+  };
+
   for (int i = first; i < last; i++) {
     const GxCell &c = cells[i];
     unsigned wide = (c.flags >> 8) & 3;
-    if (wide >= 2)
+    if (wide >= 2) {
+      flush_run();
       continue; // the spacer beside a wide glyph
+    }
+    if ((c.flags & cell_strike) || ((c.flags >> 5) & 7))
+      has_deco = true;
     colors(c, fg, bg);
+    bool bold = (c.flags & cell_bold) != 0;
+    bool italic = (c.flags & cell_italic) != 0;
+    bool mono_ok = bold ? bold_mono_ok : reg_mono_ok;
+
+    if (wide == 0 && !italic && c.cp2 <= 0x20 && c.cp <= 0x20) {
+      if (run_start >= 0) {
+        if (run_len < int(term_max_cols))
+          run_buf[run_len++] = ' ';
+        else
+          flush_run();
+      }
+      continue;
+    }
+
+    if (wide == 0 && !italic && c.cp2 <= 0x20 && mono_ok &&
+        c.cp >= 0x21 && c.cp <= 0x7E) {
+      if (run_start >= 0 &&
+          (fg != run_fg || bold != run_bold || run_len >= int(term_max_cols))) {
+        flush_run();
+      }
+      if (run_start < 0) {
+        run_start = i;
+        run_len = 0;
+        run_nonspace = 0;
+        run_fg = fg;
+        run_bold = bold;
+      }
+      run_buf[run_len++] = char(c.cp);
+      run_nonspace = run_len;
+      continue;
+    }
+
+    flush_run();
     int x = ox + i * cw, span = wide == 1 ? 2 : 1;
     paint_glyph(p, c, x, y, span, fg, bg);
-    if (unsigned underline = (c.flags >> 5) & 7)
-      paint_underline(p, underline, x, x + span * cw, y, fg);
-    if (c.flags & cell_strike) {
-      int sy = y + v.ascent * 2 / 3;
-      p.fill(x, sy, x + span * cw, sy + 1, fg);
+  }
+  flush_run();
+
+  if (has_deco) {
+    for (int i = first; i < last; i++) {
+      const GxCell &c = cells[i];
+      unsigned wide = (c.flags >> 8) & 3;
+      if (wide >= 2)
+        continue;
+      unsigned underline = (c.flags >> 5) & 7;
+      bool strike = (c.flags & cell_strike) != 0;
+      if (!underline && !strike)
+        continue;
+      colors(c, fg, bg);
+      int x = ox + i * cw, span = wide == 1 ? 2 : 1;
+      if (underline)
+        paint_underline(p, underline, x, x + span * cw, y, fg);
+      if (strike) {
+        int sy = y + v.ascent * 2 / 3;
+        p.fill(x, sy, x + span * cw, sy + 1, fg);
+      }
     }
   }
   if (cursor_col < 0 || cursor_col >= cols)
@@ -452,6 +540,13 @@ int paint_terminal(TerminalGrid &grid, uint32_t *bgra, int canvas_w, int canvas_
     p.fill(grid_x1, v.y, p.x1, grid_y1, v.bg);
     grow(p.x0, p.y0, p.x1, p.y1);
   }
+  auto draw = reinterpret_cast<gx_draw_fn>(uintptr_t(v.draw));
+  void *regular = reinterpret_cast<void *>(uintptr_t(v.font));
+  void *bold_face =
+      v.font_bold ? reinterpret_cast<void *>(uintptr_t(v.font_bold)) : nullptr;
+  bool reg_mono_ok = font_matches_cell_w(draw, regular, cw);
+  bool bold_mono_ok = bold_face && bold_face != regular &&
+                      font_matches_cell_w(draw, bold_face, cw);
   int64_t cursor_row = -1;
   if (grid.cursor.visible && grid.state != TermMissing)
     cursor_row = int64_t(grid.offset) + grid.cursor.y;
@@ -472,7 +567,8 @@ int paint_terminal(TerminalGrid &grid, uint32_t *bgra, int canvas_w, int canvas_
     if (cy0 >= cy1 || cx0 >= cx1)
       continue; // outside this damage: still dirty
     paint_row(p, grid, grid.view_row(r), v.x, y,
-              int64_t(r) == cursor_row ? int(grid.cursor.x) : -1);
+              int64_t(r) == cursor_row ? int(grid.cursor.x) : -1,
+              reg_mono_ok, bold_mono_ok);
     painted++;
     grow(cx0, cy0, cx1, cy1);
     if (cy0 == ry0 && cy1 == ry1 && cx0 == rx0 && cx1 == rx1)

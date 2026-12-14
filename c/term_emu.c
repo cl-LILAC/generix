@@ -144,11 +144,56 @@ struct gx_term {
     int child_alive;
     int exit_code;
     uint8_t read_buf[TERM_READ_CHUNK];
+
+    /* Per-row dirty tracking & retained viewport pixel cache */
+    uint8_t *row_dirty;
+    int full_dirty;
+    uint32_t *cache_bgra;
+    int cache_w, cache_h;
+
+    /* Last paint configuration snapshot for incremental diffing */
+    int paint_valid;
+    int last_incremental;
+    uint64_t last_font;
+    uint64_t last_font_bold;
+    uint64_t last_draw_fn;
+    int last_x, last_y, last_w, last_h;
+    int last_canvas_w, last_canvas_h;
+    const uint8_t *last_bgra_ptr;
+    int last_cell_w, last_cell_h;
+    int last_sel_active;
+    int last_sel_r0, last_sel_c0, last_sel_r1, last_sel_c1;
+    uint32_t last_focused;
+    uint32_t last_fg, last_bg, last_cursor_bg, last_sel_bg;
+    uint32_t last_ansi[16];
+    int last_cur_row, last_cur_col, last_cursor_vis;
+    int last_scroll_offset, last_alt_screen;
+    int reg_mono_ok, bld_mono_ok;
 };
 
 typedef int (*gx_draw_clipped_fn)(void *font, uint8_t *buf, int w, int h,
                                   int x, int y, uint32_t rgba, const char *text,
                                   int x0, int y0, int x1, int y1);
+
+static inline void mark_view_row_dirty(gx_term_t *t, int view_r) {
+    if (t->row_dirty && view_r >= 0 && view_r < t->rows) {
+        t->row_dirty[view_r] = 1;
+    }
+}
+
+static inline void mark_row_dirty(gx_term_t *t, int live_r) {
+    int off = t->alt_screen ? 0 : t->scroll_offset;
+    mark_view_row_dirty(t, live_r + off);
+    t->dirty = 1;
+}
+
+static inline void mark_all_rows_dirty(gx_term_t *t) {
+    if (t->row_dirty && t->rows > 0) {
+        memset(t->row_dirty, 1, (size_t)t->rows);
+    }
+    t->full_dirty = 1;
+    t->dirty = 1;
+}
 
 static inline gx_cell_t blank_cell(uint32_t fg, uint32_t bg) {
     gx_cell_t c;
@@ -172,10 +217,25 @@ static void clear_row(gx_term_t *t, int r, int c0, int c1) {
     for (int c = c0; c < c1; ++c) {
         *cell_at(t, r, c) = b;
     }
+    mark_row_dirty(t, r);
 }
 
 static void clear_all_rows(gx_term_t *t) {
     for (int r = 0; r < t->rows; ++r) clear_row(t, r, 0, t->cols);
+    mark_all_rows_dirty(t);
+}
+
+static void sb_clear(gx_term_t *t) {
+    if (t->sb) {
+        for (int i = 0; i < TERM_SB_MAX; ++i) {
+            free(t->sb[i].cells);
+            t->sb[i].cells = NULL;
+            t->sb[i].len = 0;
+        }
+    }
+    t->sb_count = 0;
+    t->sb_head = 0;
+    t->scroll_offset = 0;
 }
 
 static void sb_push_row(gx_term_t *t, const gx_cell_t *row_cells, int cols) {
@@ -190,8 +250,11 @@ static void sb_push_row(gx_term_t *t, const gx_cell_t *row_cells, int cols) {
     memcpy(slot->cells, row_cells, (size_t)cols * sizeof(gx_cell_t));
     t->sb_head = (t->sb_head + 1) % TERM_SB_MAX;
     if (t->sb_count < TERM_SB_MAX) t->sb_count++;
-    if (t->scroll_offset > 0 && t->scroll_offset < t->sb_count) {
-        t->scroll_offset++;
+    if (t->scroll_offset > 0) {
+        if (t->scroll_offset < t->sb_count) {
+            t->scroll_offset++;
+        }
+        mark_all_rows_dirty(t);
     }
 }
 
@@ -221,6 +284,9 @@ static void scroll_up_region(gx_term_t *t, int top, int bottom, int n) {
     for (int r = bottom - n + 1; r <= bottom; ++r) {
         clear_row(t, r, 0, t->cols);
     }
+    for (int r = top; r <= bottom; ++r) {
+        mark_row_dirty(t, r);
+    }
 }
 
 static void scroll_down_region(gx_term_t *t, int top, int bottom, int n) {
@@ -236,6 +302,9 @@ static void scroll_down_region(gx_term_t *t, int top, int bottom, int n) {
     }
     for (int r = top; r < top + n; ++r) {
         clear_row(t, r, 0, t->cols);
+    }
+    for (int r = top; r <= bottom; ++r) {
+        mark_row_dirty(t, r);
     }
 }
 
@@ -294,6 +363,7 @@ static void leave_alt_screen(gx_term_t *t, int restore_cur) {
     t->scroll_top = 0;
     t->scroll_bottom = t->rows - 1;
     if (restore_cur) restore_cursor(t);
+    mark_all_rows_dirty(t);
 }
 
 static void term_reset(gx_term_t *t) {
@@ -344,13 +414,13 @@ static void put_char(gx_term_t *t, uint32_t cp) {
     c->fg = t->fg;
     c->bg = t->bg;
     c->attrs = t->attrs;
+    mark_row_dirty(t, t->cur_row);
 
     if (t->cur_col + 1 >= t->cols) {
         if (t->auto_wrap) t->wrap_pending = 1;
     } else {
         t->cur_col++;
     }
-    t->dirty = 1;
 }
 
 static int csi_param(const gx_term_t *t, int idx, int def) {
@@ -600,10 +670,8 @@ static void dispatch_csi(gx_term_t *t, char final) {
         } else if (n == 2) {
             clear_all_rows(t);
         } else if (n == 3) {
+            sb_clear(t);
             clear_all_rows(t);
-            t->sb_count = 0;
-            t->sb_head = 0;
-            t->scroll_offset = 0;
         }
         t->dirty = 1;
         break;
@@ -934,10 +1002,12 @@ gx_term_t *generix_term_create(int cols, int rows) {
     t->grid = (gx_cell_t *)calloc((size_t)cols * (size_t)rows, sizeof(gx_cell_t));
     t->alt_grid = (gx_cell_t *)calloc((size_t)cols * (size_t)rows, sizeof(gx_cell_t));
     t->sb = (gx_sb_line_t *)calloc(TERM_SB_MAX, sizeof(gx_sb_line_t));
-    if (!t->grid || !t->alt_grid || !t->sb) {
+    t->row_dirty = (uint8_t *)calloc((size_t)rows, 1);
+    if (!t->grid || !t->alt_grid || !t->sb || !t->row_dirty) {
         free(t->grid);
         free(t->alt_grid);
         free(t->sb);
+        free(t->row_dirty);
         free(t);
         return NULL;
     }
@@ -977,6 +1047,8 @@ void generix_term_destroy(gx_term_t *t) {
         for (int i = 0; i < TERM_SB_MAX; ++i) free(t->sb[i].cells);
         free(t->sb);
     }
+    free(t->row_dirty);
+    free(t->cache_bgra);
     free(t->grid);
     free(t->alt_grid);
     free(t);
@@ -1116,7 +1188,10 @@ int generix_term_poll(gx_term_t *t) {
 
 int generix_term_write(gx_term_t *t, const uint8_t *data, int len) {
     if (!t || t->master_fd < 0 || !data || len <= 0) return -1;
-    t->scroll_offset = 0;
+    if (t->scroll_offset != 0) {
+        t->scroll_offset = 0;
+        mark_all_rows_dirty(t);
+    }
     ssize_t n = write(t->master_fd, data, (size_t)len);
     if (n >= 0) return (int)n;
     if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
@@ -1149,15 +1224,19 @@ void generix_term_resize(gx_term_t *t, int cols, int rows) {
 
     gx_cell_t *ng = resize_grid_buf(t->grid, t->cols, t->rows, cols, rows);
     gx_cell_t *na = resize_grid_buf(t->alt_grid, t->cols, t->rows, cols, rows);
-    if (!ng || !na) {
+    uint8_t *nrd = (uint8_t *)calloc((size_t)rows, 1);
+    if (!ng || !na || !nrd) {
         free(ng);
         free(na);
+        free(nrd);
         return;
     }
     free(t->grid);
     free(t->alt_grid);
+    free(t->row_dirty);
     t->grid = ng;
     t->alt_grid = na;
+    t->row_dirty = nrd;
     t->cols = cols;
     t->rows = rows;
     if (t->cur_col >= cols) t->cur_col = cols - 1;
@@ -1165,7 +1244,7 @@ void generix_term_resize(gx_term_t *t, int cols, int rows) {
     t->wrap_pending = 0;
     t->scroll_top = 0;
     t->scroll_bottom = rows - 1;
-    t->dirty = 1;
+    mark_all_rows_dirty(t);
 
     if (t->master_fd >= 0) {
         struct winsize ws;
@@ -1186,29 +1265,26 @@ int generix_term_scroll(gx_term_t *t, int delta_lines) {
     if (next > t->sb_count) next = t->sb_count;
     int changed = (next != t->scroll_offset);
     t->scroll_offset = next;
-    if (changed) t->dirty = 1;
+    if (changed) mark_all_rows_dirty(t);
     return changed;
 }
 
 void generix_term_scroll_to_bottom(gx_term_t *t) {
     if (t && t->scroll_offset != 0) {
         t->scroll_offset = 0;
-        t->dirty = 1;
+        mark_all_rows_dirty(t);
     }
 }
 
 void generix_term_clear(gx_term_t *t, int clear_scrollback) {
     if (!t) return;
+    if (clear_scrollback) {
+        sb_clear(t);
+    }
     clear_all_rows(t);
     t->cur_col = 0;
     t->cur_row = 0;
     t->wrap_pending = 0;
-    if (clear_scrollback) {
-        t->sb_count = 0;
-        t->sb_head = 0;
-        t->scroll_offset = 0;
-    }
-    t->dirty = 1;
 }
 
 void generix_term_signal(gx_term_t *t, int sig) {
@@ -1396,88 +1472,434 @@ static int cell_selected(const gx_term_paint_cfg_t *cfg, int r, int c) {
     return 1;
 }
 
+typedef struct resolved_cell {
+    uint32_t cp;
+    uint32_t fg;
+    uint32_t bg;
+    uint16_t attrs;
+    uint8_t is_cursor;
+} resolved_cell_t;
+
+static int probe_mono_font(gx_draw_clipped_fn draw, void *font, int cell_w) {
+    if (!draw || !font || cell_w <= 0) return 0;
+    uint8_t dummy[4] = {0, 0, 0, 0};
+    return draw(font, dummy, 1, 1, 0, 0, 0u, "M", 0, 0, 0, 0) == cell_w &&
+           draw(font, dummy, 1, 1, 0, 0, 0u, "i", 0, 0, 0, 0) == cell_w &&
+           draw(font, dummy, 1, 1, 0, 0, 0u, " ", 0, 0, 0, 0) == cell_w &&
+           draw(font, dummy, 1, 1, 0, 0, 0u, "MiW. ", 0, 0, 0, 0) == 5 * cell_w;
+}
+
+static void paint_term_row(const gx_term_t *t, int r,
+                           uint32_t *bgra, uint8_t *bgra_bytes,
+                           int buf_w, int buf_h, int base_x, int py,
+                           int cx0, int cy0, int cx1, int cy1,
+                           const gx_term_paint_cfg_t *cfg,
+                           gx_draw_clipped_fn draw, void *font_reg, void *font_bld,
+                           int focused, int off) {
+    int row_cy0 = py > cy0 ? py : cy0;
+    int row_cy1 = (py + cfg->cell_h) < cy1 ? (py + cfg->cell_h) : cy1;
+    if (row_cy0 >= row_cy1) return;
+
+    int first_c = (cx0 > base_x) ? (cx0 - base_x) / cfg->cell_w : 0;
+    int last_c = (cx1 > base_x) ? (cx1 - base_x + cfg->cell_w - 1) / cfg->cell_w : 0;
+    if (first_c < 0) first_c = 0;
+    if (last_c > t->cols) last_c = t->cols;
+    if (first_c >= last_c) return;
+
+    resolved_cell_t row_cells[TERM_MAX_COLS];
+    uint32_t default_bg = cfg->bg & 0xFFFFFFu;
+    int has_deco = 0;
+
+    for (int c = first_c; c < last_c; ++c) {
+        const gx_cell_t *cell = view_cell(t, r, c);
+        uint32_t fg = resolve_rgb(cell->fg, cfg->fg, cfg->ansi);
+        uint32_t bg = resolve_rgb(cell->bg, cfg->bg, cfg->ansi);
+        uint16_t a = cell->attrs;
+
+        if ((a & ATTR_BOLD) && ((cell->fg & 0xFF000000u) == COL_PALETTE) && ((cell->fg & 0xFFu) < 8u)) {
+            fg = cfg->ansi[8u + (cell->fg & 0x7u)] & 0xFFFFFFu;
+        }
+        if (a & ATTR_FAINT) {
+            fg = (((fg >> 16) & 255u) * 2 / 3 << 16) |
+                 (((fg >> 8) & 255u) * 2 / 3 << 8) |
+                 ((fg & 255u) * 2 / 3);
+        }
+        if (a & ATTR_INVERSE) {
+            uint32_t tmp = fg; fg = bg; bg = tmp;
+        }
+        if (cell_selected(cfg, r, c)) {
+            bg = cfg->sel_bg & 0xFFFFFFu;
+        }
+
+        int is_cursor = (off == 0 && t->cursor_visible && r == t->cur_row && c == t->cur_col);
+        if (is_cursor && focused) {
+            bg = cfg->cursor_bg & 0xFFFFFFu;
+            fg = default_bg;
+        }
+
+        row_cells[c].cp = cell->cp;
+        row_cells[c].fg = fg;
+        row_cells[c].bg = bg;
+        row_cells[c].attrs = a;
+        row_cells[c].is_cursor = (uint8_t)is_cursor;
+        if ((a & (ATTR_UNDERLINE | ATTR_STRIKE)) || (is_cursor && !focused)) {
+            has_deco = 1;
+        }
+    }
+
+    /* Pass 1: merge contiguous cell backgrounds differing from default_bg */
+    for (int c = first_c; c < last_c; ) {
+        uint32_t bg = row_cells[c].bg;
+        int end = c + 1;
+        while (end < last_c && row_cells[end].bg == bg) ++end;
+        if (bg != default_bg) {
+            fill_bgra_rect(bgra, buf_w, buf_h,
+                           base_x + c * cfg->cell_w, py,
+                           (end - c) * cfg->cell_w, cfg->cell_h,
+                           cx0, row_cy0, cx1, row_cy1, bg);
+        }
+        c = end;
+    }
+
+    /* Pass 2: batch contiguous same-style ASCII mono runs into one draw_fn call */
+    if (draw && font_reg) {
+        char run_buf[TERM_MAX_COLS + 1];
+        int run_start = -1;
+        int run_len = 0;
+        int run_nonspace = 0;
+        uint32_t run_fg = 0;
+        int run_bold = 0;
+
+        for (int c = first_c; c < last_c; ++c) {
+            const resolved_cell_t *rc = &row_cells[c];
+            int hidden = (rc->attrs & ATTR_HIDDEN) != 0;
+            int bold = (rc->attrs & ATTR_BOLD) != 0;
+            int mono_ok = bold ? t->bld_mono_ok : t->reg_mono_ok;
+
+            if (hidden || rc->cp <= ' ') {
+                if (run_start >= 0) {
+                    if (!hidden && run_len < TERM_MAX_COLS) {
+                        run_buf[run_len++] = ' ';
+                    } else {
+                        run_buf[run_nonspace] = '\0';
+                        void *f = run_bold ? font_bld : font_reg;
+                        draw(f, bgra_bytes, buf_w, buf_h,
+                             base_x + run_start * cfg->cell_w, py,
+                             rgb_to_rgba(run_fg), run_buf,
+                             cx0, row_cy0, cx1, row_cy1);
+                        run_start = -1;
+                        run_len = 0;
+                        run_nonspace = 0;
+                    }
+                }
+                continue;
+            }
+
+            if (mono_ok && rc->cp >= 0x21u && rc->cp <= 0x7Eu) {
+                if (run_start >= 0 &&
+                    (rc->fg != run_fg || bold != run_bold || run_len >= TERM_MAX_COLS)) {
+                    run_buf[run_nonspace] = '\0';
+                    void *f = run_bold ? font_bld : font_reg;
+                    draw(f, bgra_bytes, buf_w, buf_h,
+                         base_x + run_start * cfg->cell_w, py,
+                         rgb_to_rgba(run_fg), run_buf,
+                         cx0, row_cy0, cx1, row_cy1);
+                    run_start = -1;
+                    run_len = 0;
+                    run_nonspace = 0;
+                }
+                if (run_start < 0) {
+                    run_start = c;
+                    run_len = 0;
+                    run_nonspace = 0;
+                    run_fg = rc->fg;
+                    run_bold = bold;
+                }
+                run_buf[run_len++] = (char)rc->cp;
+                run_nonspace = run_len;
+            } else {
+                if (run_start >= 0 && run_nonspace > 0) {
+                    run_buf[run_nonspace] = '\0';
+                    void *f = run_bold ? font_bld : font_reg;
+                    draw(f, bgra_bytes, buf_w, buf_h,
+                         base_x + run_start * cfg->cell_w, py,
+                         rgb_to_rgba(run_fg), run_buf,
+                         cx0, row_cy0, cx1, row_cy1);
+                    run_start = -1;
+                    run_len = 0;
+                    run_nonspace = 0;
+                }
+                char utf8[8];
+                int n = encode_utf8(rc->cp, utf8);
+                utf8[n] = '\0';
+                void *f = bold ? font_bld : font_reg;
+                draw(f, bgra_bytes, buf_w, buf_h,
+                     base_x + c * cfg->cell_w, py,
+                     rgb_to_rgba(rc->fg), utf8,
+                     cx0, row_cy0, cx1, row_cy1);
+            }
+        }
+        if (run_start >= 0 && run_nonspace > 0) {
+            run_buf[run_nonspace] = '\0';
+            void *f = run_bold ? font_bld : font_reg;
+            draw(f, bgra_bytes, buf_w, buf_h,
+                 base_x + run_start * cfg->cell_w, py,
+                 rgb_to_rgba(run_fg), run_buf,
+                 cx0, row_cy0, cx1, row_cy1);
+        }
+    }
+
+    /* Pass 3: decorations (batched underline/strike) and unfocused hollow cursor */
+    if (has_deco) {
+        for (int c = first_c; c < last_c; ) {
+            if (!(row_cells[c].attrs & ATTR_UNDERLINE)) { ++c; continue; }
+            uint32_t fg = row_cells[c].fg;
+            int end = c + 1;
+            while (end < last_c && (row_cells[end].attrs & ATTR_UNDERLINE) && row_cells[end].fg == fg) ++end;
+            fill_bgra_rect(bgra, buf_w, buf_h,
+                           base_x + c * cfg->cell_w, py + cfg->cell_h - 2,
+                           (end - c) * cfg->cell_w, 1,
+                           cx0, row_cy0, cx1, row_cy1, fg);
+            c = end;
+        }
+        for (int c = first_c; c < last_c; ) {
+            if (!(row_cells[c].attrs & ATTR_STRIKE)) { ++c; continue; }
+            uint32_t fg = row_cells[c].fg;
+            int end = c + 1;
+            while (end < last_c && (row_cells[end].attrs & ATTR_STRIKE) && row_cells[end].fg == fg) ++end;
+            fill_bgra_rect(bgra, buf_w, buf_h,
+                           base_x + c * cfg->cell_w, py + cfg->cell_h / 2,
+                           (end - c) * cfg->cell_w, 1,
+                           cx0, row_cy0, cx1, row_cy1, fg);
+            c = end;
+        }
+        if (!focused) {
+            for (int c = first_c; c < last_c; ++c) {
+                if (row_cells[c].is_cursor) {
+                    int px = base_x + c * cfg->cell_w;
+                    fill_bgra_rect(bgra, buf_w, buf_h, px, py, cfg->cell_w, 1, cx0, row_cy0, cx1, row_cy1, cfg->cursor_bg);
+                    fill_bgra_rect(bgra, buf_w, buf_h, px, py + cfg->cell_h - 1, cfg->cell_w, 1, cx0, row_cy0, cx1, row_cy1, cfg->cursor_bg);
+                    fill_bgra_rect(bgra, buf_w, buf_h, px, py, 1, cfg->cell_h, cx0, row_cy0, cx1, row_cy1, cfg->cursor_bg);
+                    fill_bgra_rect(bgra, buf_w, buf_h, px + cfg->cell_w - 1, py, 1, cfg->cell_h, cx0, row_cy0, cx1, row_cy1, cfg->cursor_bg);
+                }
+            }
+        }
+    }
+}
+
 void generix_term_paint(gx_term_t *t, uint8_t *bgra_bytes, int canvas_w, int canvas_h,
                         const gx_term_paint_cfg_t *cfg) {
-    if (!t || !bgra_bytes || !cfg || cfg->cell_w <= 0 || cfg->cell_h <= 0) return;
-    uint32_t *bgra = (uint32_t *)bgra_bytes;
+    if (!t || !bgra_bytes || !cfg || cfg->cell_w <= 0 || cfg->cell_h <= 0 ||
+        canvas_w <= 0 || canvas_h <= 0 || cfg->w <= 0 || cfg->h <= 0) return;
+
     int cx0 = cfg->clip_x0 > cfg->x ? cfg->clip_x0 : cfg->x;
     int cy0 = cfg->clip_y0 > cfg->y ? cfg->clip_y0 : cfg->y;
     int cx1 = cfg->clip_x1 < (cfg->x + cfg->w) ? cfg->clip_x1 : (cfg->x + cfg->w);
     int cy1 = cfg->clip_y1 < (cfg->y + cfg->h) ? cfg->clip_y1 : (cfg->y + cfg->h);
+    if (cx0 < 0) cx0 = 0;
+    if (cy0 < 0) cy0 = 0;
+    if (cx1 > canvas_w) cx1 = canvas_w;
+    if (cy1 > canvas_h) cy1 = canvas_h;
+    if (cx0 >= cx1 || cy0 >= cy1) return;
 
-    /* Fill terminal background */
-    fill_bgra_rect(bgra, canvas_w, canvas_h, cfg->x, cfg->y, cfg->w, cfg->h,
-                   cx0, cy0, cx1, cy1, cfg->bg);
-
+    uint32_t *bgra = (uint32_t *)bgra_bytes;
     gx_draw_clipped_fn draw = (gx_draw_clipped_fn)(uintptr_t)cfg->draw_fn;
     void *font_reg = (void *)(uintptr_t)cfg->font;
     void *font_bld = (void *)(uintptr_t)(cfg->font_bold ? cfg->font_bold : cfg->font);
-    int focused = (cfg->flags & 1u) != 0;
+    uint32_t focused = (cfg->flags & GX_TERM_PAINT_FOCUSED) != 0u ? 1u : 0u;
+    int incremental = (cfg->flags & GX_TERM_PAINT_INCREMENTAL) != 0u;
     int off = t->alt_screen ? 0 : t->scroll_offset;
 
-    for (int r = 0; r < t->rows; ++r) {
-        int py = cfg->y + r * cfg->cell_h;
-        if (py + cfg->cell_h <= cy0 || py >= cy1) continue;
+    int fonts_changed = (!t->paint_valid ||
+                         cfg->font != t->last_font ||
+                         cfg->font_bold != t->last_font_bold ||
+                         cfg->draw_fn != t->last_draw_fn ||
+                         cfg->cell_w != t->last_cell_w);
+    if (fonts_changed) {
+        t->reg_mono_ok = probe_mono_font(draw, font_reg, cfg->cell_w);
+        t->bld_mono_ok = (font_bld == font_reg)
+                         ? t->reg_mono_ok
+                         : probe_mono_font(draw, font_bld, cfg->cell_w);
+    }
 
-        for (int c = 0; c < t->cols; ++c) {
-            int px = cfg->x + c * cfg->cell_w;
-            if (px + cfg->cell_w <= cx0 || px >= cx1) continue;
+    int target_changed = incremental &&
+                         (cfg->x != t->last_x || cfg->y != t->last_y ||
+                          canvas_w != t->last_canvas_w || canvas_h != t->last_canvas_h ||
+                          bgra_bytes != t->last_bgra_ptr);
 
-            const gx_cell_t *cell = view_cell(t, r, c);
-            uint32_t fg = resolve_rgb(cell->fg, cfg->fg, cfg->ansi);
-            uint32_t bg = resolve_rgb(cell->bg, cfg->bg, cfg->ansi);
-            uint16_t a = cell->attrs;
-
-            if ((a & ATTR_BOLD) && ((cell->fg & 0xFF000000u) == COL_PALETTE) && ((cell->fg & 0xFFu) < 8u)) {
-                fg = cfg->ansi[8u + (cell->fg & 0x7u)] & 0xFFFFFFu;
+    if (!t->paint_valid ||
+        fonts_changed ||
+        target_changed ||
+        incremental != t->last_incremental ||
+        cfg->cell_h != t->last_cell_h ||
+        cfg->w != t->last_w ||
+        cfg->h != t->last_h ||
+        (cfg->fg & 0xFFFFFFu) != t->last_fg ||
+        (cfg->bg & 0xFFFFFFu) != t->last_bg ||
+        (cfg->cursor_bg & 0xFFFFFFu) != t->last_cursor_bg ||
+        (cfg->sel_bg & 0xFFFFFFu) != t->last_sel_bg ||
+        off != t->last_scroll_offset ||
+        t->alt_screen != t->last_alt_screen ||
+        memcmp(cfg->ansi, t->last_ansi, sizeof(t->last_ansi)) != 0) {
+        t->full_dirty = 1;
+    } else {
+        if (off == 0 && (t->cur_row != t->last_cur_row ||
+                         t->cur_col != t->last_cur_col ||
+                         t->cursor_visible != t->last_cursor_vis ||
+                         focused != t->last_focused)) {
+            mark_view_row_dirty(t, t->last_cur_row);
+            mark_view_row_dirty(t, t->cur_row);
+        }
+        int sel_changed = (cfg->sel_active != t->last_sel_active) ||
+                          (cfg->sel_active && (cfg->sel_r0 != t->last_sel_r0 ||
+                                               cfg->sel_c0 != t->last_sel_c0 ||
+                                               cfg->sel_r1 != t->last_sel_r1 ||
+                                               cfg->sel_c1 != t->last_sel_c1));
+        if (sel_changed) {
+            if (t->last_sel_active) {
+                int a = t->last_sel_r0 < t->last_sel_r1 ? t->last_sel_r0 : t->last_sel_r1;
+                int b = t->last_sel_r0 > t->last_sel_r1 ? t->last_sel_r0 : t->last_sel_r1;
+                for (int rr = a; rr <= b; ++rr) mark_view_row_dirty(t, rr);
             }
-            if (a & ATTR_FAINT) {
-                fg = (((fg >> 16) & 255u) * 2 / 3 << 16) |
-                     (((fg >> 8) & 255u) * 2 / 3 << 8) |
-                     ((fg & 255u) * 2 / 3);
-            }
-            if (a & ATTR_INVERSE) {
-                uint32_t tmp = fg; fg = bg; bg = tmp;
-            }
-            if (cell_selected(cfg, r, c)) {
-                bg = cfg->sel_bg & 0xFFFFFFu;
-            }
-
-            int is_cursor = (off == 0 && t->cursor_visible && r == t->cur_row && c == t->cur_col);
-            if (is_cursor && focused) {
-                bg = cfg->cursor_bg & 0xFFFFFFu;
-                fg = cfg->bg & 0xFFFFFFu;
-            }
-
-            if (bg != (cfg->bg & 0xFFFFFFu)) {
-                fill_bgra_rect(bgra, canvas_w, canvas_h, px, py, cfg->cell_w, cfg->cell_h,
-                               cx0, cy0, cx1, cy1, bg);
-            }
-
-            if (draw && font_reg && cell->cp > ' ' && !(a & ATTR_HIDDEN)) {
-                char utf8[8];
-                int n = encode_utf8(cell->cp, utf8);
-                utf8[n] = '\0';
-                void *f = (a & ATTR_BOLD) ? font_bld : font_reg;
-                draw(f, bgra_bytes, canvas_w, canvas_h, px, py,
-                     rgb_to_rgba(fg), utf8, cx0, cy0, cx1, cy1);
-            }
-
-            if (a & ATTR_UNDERLINE) {
-                fill_bgra_rect(bgra, canvas_w, canvas_h, px, py + cfg->cell_h - 2,
-                               cfg->cell_w, 1, cx0, cy0, cx1, cy1, fg);
-            }
-            if (a & ATTR_STRIKE) {
-                fill_bgra_rect(bgra, canvas_w, canvas_h, px, py + cfg->cell_h / 2,
-                               cfg->cell_w, 1, cx0, cy0, cx1, cy1, fg);
-            }
-            if (is_cursor && !focused) {
-                /* Hollow cursor box when unfocused */
-                fill_bgra_rect(bgra, canvas_w, canvas_h, px, py, cfg->cell_w, 1, cx0, cy0, cx1, cy1, cfg->cursor_bg);
-                fill_bgra_rect(bgra, canvas_w, canvas_h, px, py + cfg->cell_h - 1, cfg->cell_w, 1, cx0, cy0, cx1, cy1, cfg->cursor_bg);
-                fill_bgra_rect(bgra, canvas_w, canvas_h, px, py, 1, cfg->cell_h, cx0, cy0, cx1, cy1, cfg->cursor_bg);
-                fill_bgra_rect(bgra, canvas_w, canvas_h, px + cfg->cell_w - 1, py, 1, cfg->cell_h, cx0, cy0, cx1, cy1, cfg->cursor_bg);
+            if (cfg->sel_active) {
+                int a = cfg->sel_r0 < cfg->sel_r1 ? cfg->sel_r0 : cfg->sel_r1;
+                int b = cfg->sel_r0 > cfg->sel_r1 ? cfg->sel_r0 : cfg->sel_r1;
+                for (int rr = a; rr <= b; ++rr) mark_view_row_dirty(t, rr);
             }
         }
     }
+
+    int use_cache = !incremental &&
+                    ((int64_t)cfg->w * (int64_t)cfg->h <= 16777216);
+    if (use_cache) {
+        if (!t->cache_bgra || t->cache_w != cfg->w || t->cache_h != cfg->h) {
+            uint32_t *nc = (uint32_t *)malloc((size_t)cfg->w * (size_t)cfg->h * sizeof(uint32_t));
+            if (nc) {
+                free(t->cache_bgra);
+                t->cache_bgra = nc;
+                t->cache_w = cfg->w;
+                t->cache_h = cfg->h;
+                t->full_dirty = 1;
+            } else {
+                use_cache = 0;
+            }
+        }
+    }
+
+    if (use_cache) {
+        if (t->full_dirty) {
+            uint32_t bg_px = rgb_to_bgra(cfg->bg);
+            size_t total_px = (size_t)t->cache_w * (size_t)t->cache_h;
+            for (size_t i = 0; i < total_px; ++i) t->cache_bgra[i] = bg_px;
+            if (t->row_dirty && t->rows > 0) memset(t->row_dirty, 1, (size_t)t->rows);
+        }
+        uint8_t *cache_bytes = (uint8_t *)t->cache_bgra;
+        for (int r = 0; r < t->rows; ++r) {
+            if (!t->full_dirty && t->row_dirty && !t->row_dirty[r]) continue;
+            int py = r * cfg->cell_h;
+            if (py < t->cache_h) {
+                if (!t->full_dirty) {
+                    fill_bgra_rect(t->cache_bgra, t->cache_w, t->cache_h,
+                                   0, py, t->cache_w, cfg->cell_h,
+                                   0, 0, t->cache_w, t->cache_h, cfg->bg);
+                }
+                paint_term_row(t, r, t->cache_bgra, cache_bytes,
+                               t->cache_w, t->cache_h, 0, py,
+                               0, 0, t->cache_w, t->cache_h,
+                               cfg, draw, font_reg, font_bld, (int)focused, off);
+            }
+            if (t->row_dirty) t->row_dirty[r] = 0;
+        }
+        t->full_dirty = 0;
+
+        /* Blit clipped viewport region from retained cache to destination canvas */
+        int copy_w = cx1 - cx0;
+        int src_x = cx0 - cfg->x;
+        for (int py = cy0; py < cy1; ++py) {
+            int src_y = py - cfg->y;
+            memcpy(bgra + (size_t)py * (size_t)canvas_w + (size_t)cx0,
+                   t->cache_bgra + (size_t)src_y * (size_t)t->cache_w + (size_t)src_x,
+                   (size_t)copy_w * sizeof(uint32_t));
+        }
+    } else {
+        if (t->full_dirty || !incremental) {
+            fill_bgra_rect(bgra, canvas_w, canvas_h, cfg->x, cfg->y, cfg->w, cfg->h,
+                           cx0, cy0, cx1, cy1, cfg->bg);
+            if (t->row_dirty && t->rows > 0) memset(t->row_dirty, 1, (size_t)t->rows);
+        }
+        int view_x0 = cfg->x > 0 ? cfg->x : 0;
+        int view_x1 = (cfg->x + cfg->w) < canvas_w ? (cfg->x + cfg->w) : canvas_w;
+        int view_y0 = cfg->y > 0 ? cfg->y : 0;
+        int view_y1 = (cfg->y + cfg->h) < canvas_h ? (cfg->y + cfg->h) : canvas_h;
+        for (int r = 0; r < t->rows; ++r) {
+            if (incremental && !t->full_dirty && t->row_dirty && !t->row_dirty[r]) continue;
+            int py = cfg->y + r * cfg->cell_h;
+            int ry0 = py > view_y0 ? py : view_y0;
+            int ry1 = (py + cfg->cell_h) < view_y1 ? (py + cfg->cell_h) : view_y1;
+            if (ry0 >= ry1 || view_x0 >= view_x1) {
+                if (t->row_dirty) t->row_dirty[r] = 0;
+                continue;
+            }
+            if (py + cfg->cell_h <= cy0 || py >= cy1) continue;
+            if (incremental && !t->full_dirty) {
+                fill_bgra_rect(bgra, canvas_w, canvas_h, cfg->x, py, cfg->w, cfg->cell_h,
+                               cx0, cy0, cx1, cy1, cfg->bg);
+            }
+            paint_term_row(t, r, bgra, bgra_bytes, canvas_w, canvas_h,
+                           cfg->x, py, cx0, cy0, cx1, cy1,
+                           cfg, draw, font_reg, font_bld, (int)focused, off);
+            if (t->row_dirty && cx0 <= view_x0 && cx1 >= view_x1 && cy0 <= ry0 && cy1 >= ry1) {
+                t->row_dirty[r] = 0;
+            }
+        }
+        if (cx0 <= view_x0 && cx1 >= view_x1 && cy0 <= view_y0 && cy1 >= view_y1) {
+            t->full_dirty = 0;
+        }
+    }
+
+    t->paint_valid = 1;
+    t->last_incremental = incremental;
+    t->last_font = cfg->font;
+    t->last_font_bold = cfg->font_bold;
+    t->last_draw_fn = cfg->draw_fn;
+    t->last_x = cfg->x;
+    t->last_y = cfg->y;
+    t->last_w = cfg->w;
+    t->last_h = cfg->h;
+    t->last_canvas_w = canvas_w;
+    t->last_canvas_h = canvas_h;
+    t->last_bgra_ptr = bgra_bytes;
+    t->last_cell_w = cfg->cell_w;
+    t->last_cell_h = cfg->cell_h;
+    t->last_sel_active = cfg->sel_active;
+    t->last_sel_r0 = cfg->sel_r0;
+    t->last_sel_c0 = cfg->sel_c0;
+    t->last_sel_r1 = cfg->sel_r1;
+    t->last_sel_c1 = cfg->sel_c1;
+    t->last_focused = focused;
+    t->last_fg = cfg->fg & 0xFFFFFFu;
+    t->last_bg = cfg->bg & 0xFFFFFFu;
+    t->last_cursor_bg = cfg->cursor_bg & 0xFFFFFFu;
+    t->last_sel_bg = cfg->sel_bg & 0xFFFFFFu;
+    memcpy(t->last_ansi, cfg->ansi, sizeof(t->last_ansi));
+    t->last_cur_row = t->cur_row;
+    t->last_cur_col = t->cur_col;
+    t->last_cursor_vis = t->cursor_visible;
+    t->last_scroll_offset = off;
+    t->last_alt_screen = t->alt_screen;
+}
+
+int generix_term_dirty_row_count(const gx_term_t *t) {
+    if (!t || !t->row_dirty) return 0;
+    if (t->full_dirty) return t->rows;
+    int n = 0;
+    for (int r = 0; r < t->rows; ++r) {
+        if (t->row_dirty[r]) ++n;
+    }
+    return n;
+}
+
+int generix_term_row_dirty(const gx_term_t *t, int row) {
+    if (!t || !t->row_dirty || row < 0 || row >= t->rows) return 0;
+    return (t->full_dirty || t->row_dirty[row]) ? 1 : 0;
 }
