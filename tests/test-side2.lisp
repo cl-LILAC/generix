@@ -2511,10 +2511,159 @@ steps ran while the worker was busy."
          (let ((wb-view (mc:make-side2-workbench-view)))
            (unwind-protect
                 (check "Embedded Workbench Side2 view enables compact chrome by default"
-                  (mc:side2-compact-chrome-p wb-view))
+                  (and (mc:side2-compact-chrome-p wb-view)
+                       (eq :terminal (mc:side2-active-view wb-view))))
              (mc::retire-control wb-view))))
     (mc:set-side2-compact-chrome *app* nil)
     (pump 2)))
+
+(defun master-detail-tests ()
+  "Master-Detail UX in compact mode: View dropdown, Space/Tab scoping, clean tree, nav collapse, hosts drawer."
+  (unwind-protect
+       (let* ((spaces (side2-daemon-spaces (daemon)))
+              (sp-gen (find "generix" spaces :key #'side2-space-name :test #'string=))
+              (sp-side2 (find "side2" spaces :key #'side2-space-name :test #'string=))
+              (all-agent-count 0))
+         (mc:set-side2-compact-chrome *app* t)
+         (pump 3)
+         (check "Compact Master-Detail mode shows :view-bar, hides tab strip, :hosts-bar, :resnapshot and flattens split rows"
+           (and (ui-visible-p (find-id :view-bar))
+                (not (ui-visible-p (find-id :view-menu)))
+                (mc::tab-strip-hidden-p (find-id :tabs))
+                (not (ui-visible-p (find-id :hosts-bar)))
+                (not (ui-visible-p (find-id :resnapshot)))
+                (ui-visible-p (find-id :nav-toggle))
+                (ui-visible-p (find-id :hosts-toggle))
+                (not (some (lambda (lbl) (search "split  " lbl)) (row-labels :tree)))))
+         ;; Expanding LAYOUT shows split rows in the tree; collapsing hides them again.
+         (click (find-id :layout-toggle))
+         (pump 3)
+         (check "Expanding LAYOUT reveals internal split rows in the left tree"
+           (and (ui-visible-p (find-id :layout-buttons))
+                (some (lambda (lbl) (search "split  " lbl)) (row-labels :tree))))
+         (click (find-id :layout-toggle))
+         (pump 3)
+         ;; Open View dropdown and select Agents.
+         (click (find-id :view-selector))
+         (pump 2)
+         (check "Clicking :view-selector opens the View dropdown menu"
+           (ui-visible-p (find-id :view-menu)))
+         (click (find-id :view-opt-agents))
+         (pump 3)
+         (setf all-agent-count (length (row-labels :agents)))
+         (check "Selecting Agents switches active-view to :agents, closes menu, and shows all agents under Scope: All"
+           (and (eq :agents (mc:side2-active-view *app*))
+                (not (ui-visible-p (find-id :view-menu)))
+                (eql 0 (ui-selected-index (find-id :tabs)))
+                (null (mc:side2-scope-target *app*))
+                (string= "Scope: All" (ui-label-text (find-id :scope-label)))
+                (not (ui-visible-p (find-id :scope-clear)))
+                (>= all-agent-count 2)))
+         ;; Clicking a Space scopes the Agents view to that Space.
+         (check "Mock has both generix and side2 spaces for scoping checks"
+           (and sp-gen sp-side2))
+         (when (and sp-gen sp-side2)
+           (click (row-for :tree sp-gen))
+           (pump 3)
+           (let ((gen-agents (length (row-labels :agents))))
+             (check "Clicking Space generix in the left tree scopes the Agents view to generix"
+               (and (eq sp-gen (mc:side2-scope-target *app*))
+                    (search "generix" (ui-label-text (find-id :scope-label)))
+                    (ui-visible-p (find-id :scope-clear))
+                    (plusp gen-agents)))
+             (click (row-for :tree sp-side2))
+             (pump 3)
+             (let ((side2-agents (length (row-labels :agents))))
+               (check "Clicking Space side2 re-scopes the Agents view to side2 (fewer agents than All)"
+                 (and (eq sp-side2 (mc:side2-scope-target *app*))
+                      (search "side2" (ui-label-text (find-id :scope-label)))
+                      (< side2-agents all-agent-count)))))
+           ;; Clicking [x] clears the scope back to All.
+           (click (find-id :scope-clear))
+           (pump 3)
+           (check "Clicking :scope-clear restores Scope: All and all agents"
+             (and (null (mc:side2-scope-target *app*))
+                  (string= "Scope: All" (ui-label-text (find-id :scope-label)))
+                  (= all-agent-count (length (row-labels :agents)))))
+           ;; Clicking Space rows folded them in the tree; unfold them again for pane click + later tests.
+           (click (row-for :tree sp-gen))
+           (click (row-for :tree sp-side2))
+           (mc:clear-side2-scope *app*)
+           (pump 3))
+         ;; Selecting Terminal in the dropdown and clicking an agent/pane shows that terminal.
+         (click (find-id :view-selector))
+         (pump 2)
+         (click (find-id :view-opt-terminal))
+         (pump 3)
+         (let* ((pane2 (find-if (lambda (n)
+                                  (and (typep (ui-object n) 'side2-pane)
+                                       (side2-pane-terminal (ui-object n))
+                                       (not (eq (shown-term) (side2-pane-terminal (ui-object n))))))
+                                (ui-children (find-id :tree))))
+                (want-term (and pane2 (side2-pane-terminal (ui-object pane2)))))
+           (when pane2
+             (click pane2)
+             (wait-until "clicked pane terminal attached"
+                         (lambda () (and (eq want-term (shown-term)) (eq :live (term-info :state)))))
+             (pump 2)
+             (check "With Terminal selected, clicking another agent/pane in the left tree switches the main terminal"
+               (and (eq :terminal (mc:side2-active-view *app*))
+                    (eq want-term (shown-term))))))
+         ;; Restore session 1 for clean Chat switch test via dropdown.
+         (setf (mc::term-choice *app*) (side2-find-terminal (daemon) 1))
+         (mc::refresh-terminal *app*)
+         (wait-until "session 1 restored"
+                     (lambda () (and (eql 1 (term-id)) (eq :live (term-info :state)))))
+         (let ((w-before (mock-counter *mock* +transcript-watches+)))
+           (mc:set-side2-active-view *app* :chat)
+           (wait-until "View dropdown Chat watch"
+                       (lambda () (> (mock-counter *mock* +transcript-watches+) w-before)))
+           (pump 2)
+           (check "Selecting :chat view shows :chat-pane and updates the View selector"
+             (and (eq :chat (mc:side2-active-view *app*))
+                  (eq :chat (mc:side2-terminal-view-mode *app*))
+                  (ui-visible-p (find-id :chat-pane))
+                  (search "Chat" (ui-label-text (find-id :view-selector)))))
+           (mc:set-side2-active-view *app* :terminal)
+           (wait-until "View dropdown Terminal unwatch"
+                       (lambda () (= (mock-counter *mock* +transcript-watches+)
+                                     (mock-counter *mock* +transcript-unwatches+))))
+           (pump 2))
+         ;; Collapsing the left nav sidebar leaves an 8px clickable reopen sash.
+         (click (find-id :nav-toggle))
+         (pump 3)
+         (let ((outer (find-id :outer)))
+           (check "Clicking :nav-toggle collapses left sidebar and shows 8px reopen sash"
+             (and (not (mc:side2-nav-open-p *app*))
+                  (eq :second (mc::split-only-child outer))
+                  (mc::split-reopen-strip-p outer)))
+           ;; Click inside the 8px reopen sash at left edge of outer.
+           (drop-stale-toast-boxes)
+           (at (+ (ui-x outer) 3) (+ (ui-y outer) 80))
+           (press 272 1)
+           (press 272 0)
+           (pump 3)
+           (check "Clicking the 8px left reopen sash expands the navigation sidebar again"
+             (and (mc:side2-nav-open-p *app*)
+                  (null (mc::split-only-child outer))
+                  (not (mc::split-reopen-strip-p outer)))))
+         ;; Clicking + HOST toggles the Hosts bar drawer on and off.
+         (click (find-id :hosts-toggle))
+         (pump 2)
+         (check "Clicking :hosts-toggle opens :hosts-bar in compact mode"
+           (ui-visible-p (find-id :hosts-bar)))
+         (click (find-id :hosts-toggle))
+         (pump 2)
+         (check "Clicking :hosts-toggle again closes :hosts-bar"
+           (not (ui-visible-p (find-id :hosts-bar))))
+         ;; 0 B idle allocation gate in Master-Detail compact mode.
+         (idle-allocation-test "Master-Detail compact mode on Terminal view"))
+    (mc:clear-side2-scope *app*)
+    (mc:set-side2-active-view *app* :terminal)
+    (mc:set-side2-compact-chrome *app* nil)
+    (wait-until "session 1 live after master-detail"
+                (lambda () (and (shown-term) (eq :live (term-info :state)))))
+    (pump 3)))
 
 (defun terminal-file-jump-tests ()
   "Ctrl+click on a file:line:col token in Side2 Terminal extracts and opens the target file."
@@ -3625,10 +3774,15 @@ gets both the next time it refreshes, as one left open across reload-generix doe
     (ui-rebuild-children main (remove (gethash :hosts-bar widgets) (ui-children main)))
     (ui-rebuild-children outer (list scroll (second (ui-children outer))))
     (ui-rebuild-children toolbar (remove-if (lambda (n)
-                                              (member (ui-id n) '(:sync-activities :compact-toggle)))
+                                              (member (ui-id n) '(:nav-toggle :sync-activities
+                                                                  :hosts-toggle :compact-toggle)))
                                             (ui-children toolbar)))
     (dolist (id '(:hosts-bar :hosts :host-name :host-add :host-reconnect :host-disconnect
-                  :sync-activities :compact-toggle :host-status :layout-bar :layout-toggle
+                  :nav-toggle :sync-activities :hosts-toggle :compact-toggle :host-status
+                  :view-bar :view-selector :view-menu :scope-bar :scope-label :scope-clear
+                  :view-opt-terminal :view-opt-chat :view-opt-agents :view-opt-reviewer
+                  :view-opt-status :view-opt-prompts
+                  :layout-bar :layout-toggle
                   :layout-buttons :layout-add-tab :layout-close-tab
                   :layout-select :layout-split-v :layout-split-h :layout-close-pane
                   :layout-flip :layout-status))
@@ -3641,16 +3795,18 @@ gets both the next time it refreshes, as one left open across reload-generix doe
            (null (find-id :hosts-bar (ui-app-root app)))
            (null (find-id :layout-bar (ui-app-root app)))))
     (mc::refresh app)
-    (check "Refreshing it adds the Hosts bar under the toolbar, the layout buttons over the tree and the checkbox"
+    (check "Refreshing it adds the Hosts bar under the toolbar, Master-Detail and layout controls, and the checkbox"
       (let ((rows (ui-children main)) (left (first (ui-children outer))))
         (and (= 4 (length rows)) (eq (second rows) (gethash :hosts-bar widgets))
              (eq toolbar (first rows))
-             (eq (gethash :sync-activities widgets) (third (ui-children toolbar)))
-             (equal '(:reconnect :resnapshot :sync-activities :link :detail :compact-toggle)
+             (eq (gethash :sync-activities widgets) (fourth (ui-children toolbar)))
+             (equal '(:nav-toggle :reconnect :resnapshot :sync-activities :hosts-toggle
+                      :link :detail :compact-toggle)
                     (mapcar #'ui-id (ui-children toolbar)))
              (eq (gethash :hosts-bar widgets) (find-id :hosts-bar (ui-app-root app)))
              (eq outer (fourth rows))
-             (equal (list (gethash :layout-bar widgets) scroll) (ui-children left))
+             (equal (list (gethash :view-bar widgets) scroll (gethash :layout-bar widgets))
+                    (ui-children left))
              (eq tree (find-id :tree (ui-app-root app)))
              (= 2 (length (ui-children outer)))
              (every (lambda (id) (find-id id (ui-app-root app)))
@@ -3946,6 +4102,31 @@ hunks, one that a second Generix image accepts and one it refuses."
              (with-open-file (in "build/side2-terminal-focused.png" :element-type '(unsigned-byte 8))
                (> (file-length in) 4096))))
       (mc:set-side2-terminal-focus *app* nil)
+      (pump 4)
+      ;; Capture compact Master-Detail Workbench layout (Terminal view + View dropdown + clean tree).
+      (mc:set-side2-compact-chrome *app* t)
+      (mc:set-side2-active-view *app* :terminal)
+      (loop repeat 8 do (pump) (sleep .02))
+      (save-capture "build/side2-workbench-compact.png")
+      (check "Captured Master-Detail compact Terminal view to build/side2-workbench-compact.png"
+        (and (mc:side2-compact-chrome-p *app*)
+             (with-open-file (in "build/side2-workbench-compact.png" :element-type '(unsigned-byte 8))
+               (> (file-length in) 4096))))
+      ;; Capture compact Master-Detail layout with View dropdown open and Agents scoped to generix.
+      (let ((sp-gen (find "generix" (side2-daemon-spaces (daemon))
+                          :key #'side2-space-name :test #'string=)))
+        (mc:set-side2-active-view *app* :agents)
+        (when sp-gen (mc:set-side2-scope-target *app* sp-gen))
+        (setf (mc::view-menu-open-p *app*) t)
+        (mc::apply-chrome-visibility *app*)
+        (loop repeat 8 do (pump) (sleep .02))
+        (save-capture "build/side2-workbench-agents.png")
+        (check "Captured Master-Detail scoped Agents view with View dropdown to build/side2-workbench-agents.png"
+          (with-open-file (in "build/side2-workbench-agents.png" :element-type '(unsigned-byte 8))
+            (> (file-length in) 4096))))
+      (mc:clear-side2-scope *app*)
+      (mc:set-side2-active-view *app* :terminal)
+      (mc:set-side2-compact-chrome *app* nil)
       (pump 4))))
 
 ;;; ---------------------------------------------------------------------------
@@ -4012,6 +4193,7 @@ hunks, one that a second Generix image accepts and one it refuses."
                            (terminal-stream-test)
                            (terminal-font-zoom-tests)
                            (compact-chrome-tests)
+                           (master-detail-tests)
                            (terminal-file-jump-tests)
                            (terminal-chat-mode-tests)
                            (phase4-tests)
