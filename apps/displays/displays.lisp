@@ -1065,11 +1065,7 @@ Return NIL when nothing is pending, the milliseconds left while waiting, or
 
 (defun arranger-widget (app id)
   "Return the widget of APP whose ID is ID."
-  (labels ((visit (node)
-             (if (equal (ui-id node) id)
-                 node
-                 (and (typep node 'ui-container) (some #'visit (ui-children node))))))
-    (visit (ui-app-root app))))
+  (ui-find-node (ui-app-root app) id))
 
 (defun arranger-dirty-p (app)
   "True when the draft differs from the layout in force."
@@ -1077,10 +1073,6 @@ Return NIL when nothing is pending, the milliseconds left while waiting, or
     (and layout
          (not (and (layout= (arranger-draft app) (profile-outputs layout))
                    (equal (arranger-front-panel app) (profile-front-panel-output layout)))))))
-
-;; A label that takes the space left over and never pushes its siblings out.
-(defclass status-label (ui-label) ())
-(defmethod ui-measure ((node status-label) w h) (declare (ignore w h)) (values 48 24))
 
 (defclass inspector-panel (ui-vstack) ())
 (defmethod ui-measure ((node inspector-panel) w h)
@@ -1090,15 +1082,21 @@ Return NIL when nothing is pending, the milliseconds left while waiting, or
   ((remaining-ms :initform 0 :accessor banner-remaining-ms))
   (:default-initargs :padding 8 :gap 8 :visible-p nil))
 (defclass banner-text (ui-node) ())
-(defmethod ui-measure ((node banner-text) w h) (declare (ignore w h)) (values 160 28))
+(defmethod ui-measure ((node banner-text) w h)
+  (declare (ignore w h))
+  (values 160 (+ 4 (ui-control-height))))
 (defmethod ui-render ((node banner-text) canvas theme root)
-  (canvas-draw-text canvas (ui-label-text node) (+ (ui-draw-x node root) 4)
-                    (+ (ui-draw-y node root) (max 1 (floor (- (ui-h node) 15) 2)))
-                    (auto-contrast-fg (theme-warn-fg theme)) :font :ui))
+  (let ((x (ui-draw-x node root)) (y (ui-draw-y node root))
+        (w (ui-w node)) (h (ui-h node)))
+    (with-widget-clip (canvas x y w h)
+      (canvas-draw-text canvas (ui-label-text node) (+ x 4)
+                        (+ y (max 1 (floor (- h (+ 2 generix.canvas:*ui-font-size*)) 2)))
+                        (auto-contrast-fg (theme-warn-bg theme)) :font :ui))))
 (defmethod ui-render ((node confirm-banner) canvas theme root)
-  (let ((x (ui-draw-x node root)) (y (ui-draw-y node root)) (w (ui-w node)) (h (ui-h node)))
-    (canvas-fill-rect canvas x y w h (theme-warn-fg theme))
-    (canvas-stroke-rect canvas x y w h 2 (theme-err-fg theme))
+  (let ((x (ui-draw-x node root)) (y (ui-draw-y node root)) (w (ui-w node)) (h (ui-h node))
+        (r (theme-chrome-ramp theme)))
+    (paint-bevel canvas x y w h (theme-warn-bg theme) (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 1)
+    (canvas-stroke-rect canvas x y w h 2 (theme-warn-fg theme))
     ;; The bar drains with the countdown.
     (canvas-fill-rect canvas (+ x 2) (+ y h -6)
                       (floor (* (- w 4) (max 0 (banner-remaining-ms node)))
@@ -1195,23 +1193,36 @@ drawn touching."
          (selected-p (eq output (arranger-selected app)))
          (enabled-p (output-enabled-p output))
          (ramp (if selected-p (theme-active-ramp theme) (theme-chrome-ramp theme)))
-         (ink (if enabled-p (bevel-ramp-fg ramp) (theme-muted-fg theme))))
+         (surface (if selected-p :active :chrome))
+         (ink (if enabled-p
+                  (bevel-ramp-fg ramp)
+                  (theme-semantic-fg theme :muted :surface :well))))
     (multiple-value-bind (left top right bottom) (canvas-output-box canvas-node output)
       (let ((x (+ (ui-draw-x canvas-node root) left)) (y (+ (ui-draw-y canvas-node root) top))
             (w (- right left)) (h (- bottom top)))
         (cond (enabled-p
-               (canvas-fill-bevel-rect canvas x y w h (bevel-ramp-base ramp)
-                                       (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)))
-              (t (canvas-fill-rect canvas x y w h (theme-well-base theme))
-                 (canvas-stroke-rect canvas x y w h (if selected-p 2 1) (theme-muted-fg theme))))
+               (paint-bevel canvas x y w h (bevel-ramp-base ramp)
+                            (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)))
+              (t (canvas-fill-rect canvas x y w h (theme-well-dim-bg theme))
+                 (canvas-stroke-rect canvas x y w h (if selected-p 2 1)
+                                     (theme-semantic-fg theme :muted :surface :well))))
         (when (eq output (canvas-hover canvas-node))
           (canvas-stroke-rect canvas x y w h 1 ink))
+        (when (and enabled-p (> w 18) (> h 18))
+          (let ((led-col (theme-semantic-fg theme (if (output-primary-p output) :ok :accent)
+                                            :surface surface)))
+            (canvas-fill-disc canvas (+ x 9) (+ y 9) 3 led-col)))
         (when (eq output (front-panel-host app))
           ;; A miniature Front Panel along the bottom edge.
-          (canvas-fill-bevel-rect canvas (+ x (floor w 5)) (+ y h -10) (- w (* 2 (floor w 5))) 6
-                                  (bevel-ramp-sel ramp) (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
-                                  :bevel 1))
-        (with-canvas-clip (canvas (+ x 3) (+ y 3) (- w 6) (- h 6))
+          (let ((px (+ x (floor w 5)))
+                (pw (- w (* 2 (floor w 5)))))
+            (paint-bevel canvas px (+ y h -10) pw 6
+                         (bevel-ramp-sel ramp) (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
+                         :bevel 1)
+            (when (> pw 6)
+              (canvas-draw-line canvas (+ px 2) (+ y h -11) (+ px pw -3) (+ y h -11)
+                                (theme-hairline theme)))))
+        (with-widget-clip (canvas (+ x 3) (+ y 3) (max 0 (- w 6)) (max 0 (- h 6)))
           (let* ((full (output-label output))
                  (lines (append
                          (if (<= (measure-text full :font :ui) (- w 14))
@@ -1231,13 +1242,13 @@ drawn touching."
 
 (defmethod ui-render ((node ui-display-canvas) canvas theme root)
   (let* ((app (canvas-app node)) (selected (arranger-selected app))
-         (x (ui-draw-x node root)) (y (ui-draw-y node root)))
-    (canvas-fill-bevel-rect canvas x y (ui-w node) (ui-h node) (theme-well-base theme)
-                            (bevel-ramp-hi (theme-chrome-ramp theme))
-                            (bevel-ramp-lo (theme-chrome-ramp theme)) :bevel 1 :sunken-p t)
+         (x (ui-draw-x node root)) (y (ui-draw-y node root))
+         (r (theme-chrome-ramp theme)))
+    (paint-bevel canvas x y (ui-w node) (ui-h node) (theme-well-base theme)
+                 (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 1 :sunken-p t)
     (cond ((null (arranger-draft app))
            (canvas-draw-text canvas "No displays reported" (+ x 12) (+ y 12)
-                             (theme-muted-fg theme) :font :ui))
+                             (theme-semantic-fg theme :muted :surface :well) :font :ui))
           (t (dolist (output (arranger-draft app))
                (unless (eq output selected) (paint-output node canvas theme root output)))
              (when selected (paint-output node canvas theme root selected))))
@@ -1248,7 +1259,7 @@ drawn touching."
           (multiple-value-bind (left top right bottom)
               (canvas-box node (ghost-x node) (ghost-y node) w h)
             (canvas-stroke-rect canvas (+ x left) (+ y top) (- right left) (- bottom top) 2
-                                (theme-ok-fg theme))))))))
+                                (theme-semantic-fg theme :ok :surface :well))))))))
 
 (defmethod ui-pointer-action ((node ui-display-canvas) (button (eql 272)))
   (values :drag "Select, or drag to arrange"))
@@ -1560,11 +1571,12 @@ were on."
     (setf (ui-enabled-p node) (and enabled-p t))))
 
 (defun set-latched (button latched-p)
-  ;; UI-BUTTON paints a latched primary button as the chosen option.
-  (unless (eq latched-p (slot-value button 'generix.ui::latched))
-    (setf (slot-value button 'generix.ui::latched) latched-p
-          (slot-value button 'generix.ui::primary) latched-p)
-    (ui-invalidate button)))
+  "Update BUTTON's latched and primary state via public UI-BUTTON accessors."
+  (let ((flag (and latched-p t)))
+    (unless (and (eq flag (ui-button-latched-p button))
+                 (eq flag (ui-button-primary-p button)))
+      (setf (ui-button-latched-p button) flag
+            (ui-button-primary-p button) flag))))
 
 (defun sync-arranger (app)
   "Bring every widget in line with the draft, the selection and the manager."
@@ -1574,6 +1586,20 @@ were on."
          (enabled (and selected (output-enabled-p selected)))
          (banner (arranger-widget app :confirm-banner)))
     (flet ((widget (id) (arranger-widget app id)))
+      (let ((dled (widget :display-led)))
+        (when dled
+          (setf (led-state dled)
+                (cond ((not selected) :off)
+                      ((not enabled) :warn)
+                      ((output-primary-p selected) :ok)
+                      (t :accent)))))
+      (let ((sled (widget :status-led)))
+        (when sled
+          (setf (led-state sled)
+                (cond ((manager-config-problem manager) :err)
+                      ((or pending (arranger-dirty-p app)) :warn)
+                      ((manager-active-profile manager) :ok)
+                      (t :muted)))))
       (set-control (widget :selected)
                    (if selected (output-label selected) "No display selected") t)
       (set-control (widget :identity)
@@ -1638,53 +1664,66 @@ were on."
       (ui-invalidate (widget :canvas)))))
 
 (defmethod initialize-instance :after ((app display-arranger-app) &key)
-  (flet ((button (id label action &rest initargs)
-           (apply #'make-instance 'ui-button :id id :label label
-                  :action (lambda (node) (declare (ignore node)) (funcall action)) initargs))
-         (label (id) (make-instance 'status-label :id id))
-         (row (&rest children) (make-instance 'ui-hstack :padding 0 :gap 4 :children children)))
-    (let* ((canvas (make-instance 'ui-display-canvas :app app :id :canvas :weight 1))
-           (inspector
-             (make-instance 'inspector-panel :padding 8 :gap 6 :children
-               (list (label :selected) (label :identity) (label :fingerprint)
-                     (make-instance 'ui-divider)
-                     (button :mode "Resolution" (lambda () (cycle-output-mode app)))
-                     (button :refresh "Refresh" (lambda () (cycle-output-refresh app)))
-                     (make-instance 'ui-label :text "Scale")
-                     (apply #'row
-                            (loop for scale in *arranger-scales*
-                                  collect (let ((scale scale))
-                                            (button (list :scale scale) (format nil "~A" scale)
-                                                    (lambda () (set-output-scale app scale))
-                                                    :weight 1))))
-                     (make-instance 'ui-label :text "Transform")
-                     (apply #'row
-                            (loop for (transform . text) in *arranger-transforms*
-                                  collect (let ((transform transform))
-                                            (button (list :transform transform) text
-                                                    (lambda () (set-output-transform app transform))
-                                                    :weight 1))))
-                     (make-instance 'ui-divider)
-                     (button :primary "SET PRIMARY" (lambda () (set-primary-output app)))
-                     (button :enable "DISABLE" (lambda () (toggle-output-enabled app)))
-                     (button :front-panel "FRONT PANEL HERE"
-                             (lambda () (set-front-panel-here app))))))
-           (banner
-             (make-instance 'confirm-banner :id :confirm-banner :children
-               (list (make-instance 'banner-text :id :countdown :weight 1)
-                     (button :keep "KEEP CHANGES" (lambda () (arranger-keep app)) :primary t)
-                     (button :revert "REVERT NOW" (lambda () (arranger-revert app))))))
-           (actions
-             (make-instance 'ui-hstack :padding 0 :gap 6 :children
-               (list (make-instance 'status-label :id :status :weight 1)
-                     (button :apply "APPLY" (lambda () (arranger-apply app)) :primary t)
-                     (button :reset "RESET" (lambda () (arranger-reset app)))
-                     (button :save "SAVE PROFILE" (lambda () (arranger-save-profile app)))))))
-      (ui-attach (ui-app-root app)
-                 (make-instance 'ui-vstack :padding 8 :gap 6 :children
-                   (list (make-instance 'ui-hstack :padding 0 :gap 8 :weight 1
-                                                   :children (list canvas inspector))
-                         banner actions)))))
+  (let* ((canvas (make-instance 'ui-display-canvas :app app :id :canvas :weight 1))
+         (info-card
+           (make-instance 'ui-section-card :title "Selected Display" :well-body-p t
+             :header-actions (list (make-instance 'ui-status-led :id :display-led :state :ok :size 8))
+             :children
+             (list (ui-lbl "" :id :selected :font :ui-bold :color-role :accent :shrink-p t :min-w 48)
+                   (ui-lbl "" :id :identity :font :mono-small :shrink-p t :min-w 48)
+                   (ui-lbl "" :id :fingerprint :font :mono-small :color-role :muted :shrink-p t :min-w 48))))
+         (inspector
+           (make-instance 'inspector-panel :padding 8 :gap 6 :children
+             (list info-card
+                   (ui-btn "Resolution" (lambda () (cycle-output-mode app))
+                           :id :mode :hint "Cycle output resolution")
+                   (ui-btn "Refresh" (lambda () (cycle-output-refresh app))
+                           :id :refresh :hint "Cycle output refresh rate")
+                   (ui-lbl "Scale" :color-role :muted)
+                   (apply #'ui-row :padding 0 :gap 4
+                          (loop for scale in *arranger-scales*
+                                collect (let ((scale scale))
+                                          (ui-btn (format nil "~A" scale)
+                                                  (lambda () (set-output-scale app scale))
+                                                  :id (list :scale scale) :weight 1
+                                                  :hint (format nil "Set display scale to ~Ax" scale)))))
+                   (ui-lbl "Transform" :color-role :muted)
+                   (apply #'ui-row :padding 0 :gap 4
+                          (loop for (transform . text) in *arranger-transforms*
+                                collect (let ((transform transform))
+                                          (ui-btn text
+                                                  (lambda () (set-output-transform app transform))
+                                                  :id (list :transform transform) :weight 1
+                                                  :hint (format nil "Rotate display (~A)" text)))))
+                   (make-instance 'ui-divider)
+                   (ui-btn "SET PRIMARY" (lambda () (set-primary-output app))
+                           :id :primary :hint "Make selected monitor primary")
+                   (ui-btn "DISABLE" (lambda () (toggle-output-enabled app))
+                           :id :enable :hint "Enable or disable selected monitor")
+                   (ui-btn "FRONT PANEL HERE" (lambda () (set-front-panel-here app))
+                           :id :front-panel :hint "Anchor Front Panel on this display"))))
+         (banner
+           (make-instance 'confirm-banner :id :confirm-banner :children
+             (list (make-instance 'banner-text :id :countdown :weight 1)
+                   (ui-btn "KEEP CHANGES" (lambda () (arranger-keep app))
+                           :id :keep :primary t :hint "Confirm and persist new layout")
+                   (ui-btn "REVERT NOW" (lambda () (arranger-revert app))
+                           :id :revert :hint "Immediately restore previous layout"))))
+         (actions
+           (ui-row :padding 0 :gap 6
+             (ui-status-bar :weight 1
+               (make-instance 'ui-status-led :id :status-led :state :ok :size 8)
+               (ui-lbl "" :id :status :font :mono-small :weight 1 :shrink-p t :min-w 48))
+             (ui-btn "APPLY" (lambda () (arranger-apply app))
+                     :id :apply :primary t :hint "Apply draft layout with 10 s revert guard")
+             (ui-btn "RESET" (lambda () (arranger-reset app))
+                     :id :reset :hint "Discard unapplied draft edits")
+             (ui-btn "SAVE PROFILE" (lambda () (arranger-save-profile app))
+                     :id :save :hint "Save draft profile without applying"))))
+    (ui-attach (ui-app-root app)
+               (ui-col :padding 8 :gap 6
+                 (ui-row :padding 0 :gap 8 :weight 1 canvas inspector)
+                 banner actions)))
   (push app *arranger-windows*)
   (refresh-displays :manager (arranger-manager app))
   (reset-draft app :restore t)
