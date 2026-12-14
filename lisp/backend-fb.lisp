@@ -271,7 +271,7 @@ BACKEND-STOP. Other readers can obtain a synchronized copy with BACKEND-CAPTURE-
              (type fixnum dstride row-bytes s d)
              (type (unsigned-byte 32) alpha-mask))
     (dotimes (row h)
-      (declare (ignore row))
+      (declare (ignorable row))
       (loop for i fixnum from 0 below row-bytes by 4
             for px of-type (unsigned-byte 32) = (sb-sys:sap-ref-32 src (the fixnum (+ s i))) do
               (setf alpha-mask (logand alpha-mask px)
