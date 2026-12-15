@@ -4102,11 +4102,11 @@ gets both the next time it refreshes, as one left open across reload-generix doe
     (ui-rebuild-children main (remove (gethash :hosts-bar widgets) (ui-children main)))
     (ui-rebuild-children outer (list scroll (second (ui-children outer))))
     (ui-rebuild-children toolbar (remove-if (lambda (n)
-                                              (member (ui-id n) '(:nav-toggle :sync-activities
+                                              (member (ui-id n) '(:nav-toggle :side2-find-btn :sync-activities
                                                                   :hosts-toggle :compact-toggle)))
                                             (ui-children toolbar)))
     (dolist (id '(:hosts-bar :hosts :host-name :host-add :host-reconnect :host-disconnect
-                  :nav-toggle :sync-activities :hosts-toggle :compact-toggle :host-status
+                  :nav-toggle :side2-find-btn :sync-activities :hosts-toggle :compact-toggle :host-status
                   :view-bar :view-selector :view-menu :scope-bar :scope-label :scope-clear
                   :view-opt-terminal :view-opt-chat :view-opt-agents :view-opt-reviewer
                   :view-opt-status :view-opt-prompts
@@ -5640,9 +5640,16 @@ hunks, one that a second Generix image accepts and one it refuses."
                           (ui-enabled-p think-btn)
                           (string= "THINK (2) ▾" (ui-label-text think-btn))
                           has-img))
-                   ;; Click first thinking header -> expands card & flips THINK button to ▴
-                   (click (mc::thinking-card-header (first tcards)))
-                   (pump 3)
+                   ;; Click first thinking header -> scroll into view & click via drawn coords!
+                   (let* ((scroll (find-id :chat-scroll))
+                          (hdr (mc::thinking-card-header (first tcards)))
+                          (root (ui-app-root *app*)))
+                     (ui-scroll-to scroll :y 0)
+                     (pump 2)
+                     (drop-stale-toast-boxes)
+                     (at (+ (ui-draw-x hdr root) 8) (+ (ui-draw-y hdr root) 8))
+                     (press 272 1 0) (press 272 0 0)
+                     (pump 3))
                    (check "Clicking chat-thinking-header expands that card and updates THINK header toggle"
                      (and (mc:chat-thinking-card-expanded-p (first tcards))
                           (not (mc:chat-thinking-card-expanded-p (second tcards)))
