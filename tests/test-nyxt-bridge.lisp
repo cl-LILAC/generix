@@ -30,7 +30,8 @@
                  "FFI-BUFFER-LOAD" "MAKE-BUFFER-FOCUS" "RELOAD-CURRENT-BUFFER"
                  "SWITCH-BUFFER" "SWITCH-BUFFER-NEXT" "SWITCH-BUFFER-PREVIOUS"
                  "DELETE-CURRENT-BUFFER" "REOPEN-BUFFER" "COPY-URL" "COPY-TITLE"
-                 "EXECUTE-COMMAND" "BASE-MODE" "ENABLE-MODES*" "DISABLE-MODES*" "ENABLED-MODES")
+                 "EXECUTE-COMMAND" "BASE-MODE" "ENABLE-MODES*" "DISABLE-MODES*" "ENABLED-MODES"
+                 "FORWARD-INPUT-EVENTS-P" "ENABLE-MODE-HOOK" "DISABLE-MODE-HOOK")
                 ("NYXT/MODE/BOOKMARK" "SET-URL-FROM-BOOKMARK" "ADD-BOOKMARK" "BOOKMARK-MODE")
                 ("NYXT/MODE/EMACS" "EMACS-MODE")
                 ("NYXT/MODE/VI" "VI-NORMAL-MODE" "VI-NORMAL-MODE-P" "VI-INSERT-MODE" "VI-INSERT-MODE-P"
@@ -165,6 +166,13 @@
                 (assoc 'require (rest forms))
                 (search "generix-evil-mode" text)
                 (search "generix-prompt-mode" text)
+               (search "\"vi-insert-mode\"" text)
+               (search "\"passthrough-mode\"" text)
+               (search "\"vi-insert-mode-generix-prompt\"" text)
+               (search "generix-mode-enabled-p" text)
+               (not (search "vi-normal-mode-p buf" text))
+               (not (search "vi-insert-mode-p buf" text))
+               (not (search "\"generix-passthrough\"" text))
                 (search "nyxt/mode/vi:vi-normal-mode" text)
                 (search "nyxt/mode/vi:vi-insert-mode" text)
                 (search "\"space g w\"" text)
