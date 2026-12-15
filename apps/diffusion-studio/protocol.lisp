@@ -433,9 +433,8 @@
   "Alist of (LABEL . PROMPT-SNIPPET) style chips. Editable live from the Workbench REPL.")
 
 (defvar *diffusion-anchor-chips*
-  '(("+ Sandy" . "sandy, expressive character portrait, warm freckles, windswept hair, signature amber scarf, consistent face")
-    ("+ Lyra"  . "lyra, poised adventurer, cobalt cloak with brass clasp, sharp emerald eyes, braided hair, consistent face"))
-  "Alist of (LABEL . CHARACTER-ANCHOR-SNIPPET) chips. Add or edit character anchors live from the REPL.")
+  nil
+  "Optional alist of (LABEL . ANCHOR-SNIPPET) prompt chips. Empty by default; add custom entries live from the REPL or config.lisp.")
 
 (defvar *diffusion-size-presets*
   '((832  . 640)

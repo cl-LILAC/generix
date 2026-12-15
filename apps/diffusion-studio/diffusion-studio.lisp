@@ -915,20 +915,24 @@ for desktop notifications, fetch cached PNGs, and update gallery + hero preview.
                                            (%btn short (lambda () (diff-app-apply-style-chip app l))
                                                  :hint (format nil "Append style (~A): ~A" l (%truncate-str snip 60)))))))
              (anchor-chips-row
-               (make-instance 'ui-hstack :gap 3 :padding 0
+               (when *diffusion-anchor-chips*
+                 (make-instance 'ui-hstack :gap 3 :padding 0
+                   :children
+                   (loop for (lbl . snip) in *diffusion-anchor-chips*
+                         collect (let ((l lbl))
+                                   (%btn l (lambda () (diff-app-apply-anchor-chip app l))
+                                         :hint (format nil "Append anchor: ~A" (%truncate-str snip 60))))))))
+             (neg-header-row
+               (make-instance 'ui-hstack :gap 6 :padding 0
                  :children
-                 (append
-                  (loop for (lbl . snip) in *diffusion-anchor-chips*
-                        collect (let ((l lbl))
-                                  (%btn l (lambda () (diff-app-apply-anchor-chip app l))
-                                        :hint (format nil "Append anchor: ~A" (%truncate-str snip 60)))))
-                  (list (%btn "Clear Neg"
-                              (lambda ()
-                                (setf (diff-app-negative-prompt app) ""
-                                      (ui-value (%diff-neg-input app)) "")
-                                (%diff-set-footer app "Cleared negative prompt")
-                                (ui-play-sound :click))
-                              :hint "Clear negative prompt field")))))
+                 (list (make-instance 'ui-label :text "Negative Prompt" :font :mono-small :color-role :muted :weight 1)
+                       (%btn "Clear Neg"
+                             (lambda ()
+                               (setf (diff-app-negative-prompt app) ""
+                                     (ui-value (%diff-neg-input app)) "")
+                               (%diff-set-footer app "Cleared negative prompt")
+                               (ui-play-sound :click))
+                             :hint "Clear negative prompt field"))))
              (neg-in (make-instance 'ui-text-input
                        :id :diff-neg-input :value (diff-app-negative-prompt app) :min-w 220 :weight 1
                        :on-change (lambda (inp val)
@@ -1052,25 +1056,26 @@ for desktop notifications, fetch cached PNGs, and update gallery + hero preview.
              (controls-vstack
                (make-instance 'ui-vstack :gap 4 :padding 5 :min-w 340
                  :children
-                 (list mode-bar
-                       img2img-box
-                       (make-instance 'ui-label :text "Prompt" :font :mono-bold :color-role :accent)
-                       prompt-in
-                       style-chips-row
-                       anchor-chips-row
-                       (make-instance 'ui-label :text "Negative Prompt" :font :mono-small :color-role :muted)
-                       neg-in
-                       (make-instance 'ui-label :text "LoRAs (click to append <lora:name:0.8>)" :font :mono-small :color-role :kw)
-                       lora-row
-                       (make-instance 'ui-label :text "Resolution & Presets" :font :mono-bold :color-role :accent)
-                       size-row
-                       size-presets-row1
-                       size-presets-row2
-                       wf-row
-                       (make-instance 'ui-hstack :gap 4 :padding 0 :children (list sampler-btn sched-btn))
-                       params-row
-                       seed-row
-                       submit-row)))
+                 (remove nil
+                         (list mode-bar
+                               img2img-box
+                               (make-instance 'ui-label :text "Prompt" :font :mono-bold :color-role :accent)
+                               prompt-in
+                               style-chips-row
+                               anchor-chips-row
+                               neg-header-row
+                               neg-in
+                               (make-instance 'ui-label :text "LoRAs (click to append <lora:name:0.8>)" :font :mono-small :color-role :kw)
+                               lora-row
+                               (make-instance 'ui-label :text "Resolution & Presets" :font :mono-bold :color-role :accent)
+                               size-row
+                               size-presets-row1
+                               size-presets-row2
+                               wf-row
+                               (make-instance 'ui-hstack :gap 4 :padding 0 :children (list sampler-btn sched-btn))
+                               params-row
+                               seed-row
+                               submit-row))))
              (left-pane (make-instance 'ui-scroll-view :id :diff-controls-scroll
                           :min-w 390 :shrink-p t :children (list controls-vstack)))
 

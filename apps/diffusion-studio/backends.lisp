@@ -1162,7 +1162,7 @@ unique to SEED (blending SRC-IMAGE-PATH when MODE is :IMG2IMG)."
               (make-diffusion-job
                :id "job-1002" :status :done :mode :txt2img :endpoint-id "mock-darkroom"
                :model (mock-model b)
-               :prompt "sandy, expressive character portrait, painterly RPG illustration, golden harbor sunset, amber scarf <lora:painterly-rpg:0.8>"
+               :prompt "weathered brass astrolabe on an oak desk, painterly RPG illustration, golden harbor sunset <lora:painterly-rpg:0.8>"
                :negative-prompt "bad anatomy, blurry"
                :width 640 :height 832 :steps 28 :cfg-scale 7.0f0
                :sampler "dpm++2m" :scheduler "karras" :seed 884210
@@ -1170,7 +1170,7 @@ unique to SEED (blending SRC-IMAGE-PATH when MODE is :IMG2IMG)."
               (make-diffusion-job
                :id "job-1001" :status :done :mode :txt2img :endpoint-id "mock-darkroom"
                :model (mock-model b)
-               :prompt "lyra, cobalt cloak with brass clasp, cinematic 35mm film still in a misty alpine observatory <lora:soft-cinematic:0.6>"
+               :prompt "misty alpine observatory at twilight, cinematic 35mm film still, warm lantern light <lora:soft-cinematic:0.6>"
                :negative-prompt "oversaturated, noise"
                :width 896 :height 512 :steps 22 :cfg-scale 6.0f0
                :sampler "euler" :scheduler "ays" :seed 193055

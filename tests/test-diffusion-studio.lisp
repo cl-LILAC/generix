@@ -155,16 +155,19 @@
                  (< (abs (- 0.7 (json:json-field s-lora "strength_model"))) 0.01)
                  (string= "euler_ancestral" (json:json-field s-ks "sampler_name"))))))))
 
-  ;; 5. Style, anchor, and LoRA prompt chip insertion
-  (let* ((p0 "moonlit harbor")
+  ;; 5. Style, optional custom anchor, and LoRA prompt chip insertion
+  (check "Default *diffusion-anchor-chips* has no hardcoded character presets"
+    (null ds:*diffusion-anchor-chips*))
+  (let* ((ds:*diffusion-anchor-chips* '(("+ Brass" . "weathered brass trim, warm patina")))
+         (p0 "moonlit harbor")
          (p1 (ds:diffusion-append-snippet p0 (cdr (assoc "Chroma Litho" ds:*diffusion-style-chips* :test #'string=))))
-         (p2 (ds:diffusion-append-snippet p1 (cdr (assoc "+ Sandy" ds:*diffusion-anchor-chips* :test #'string=))))
+         (p2 (ds:diffusion-append-snippet p1 (cdr (assoc "+ Brass" ds:*diffusion-anchor-chips* :test #'string=))))
          (p3 (ds:diffusion-append-lora p2 "ink-litho" :weight 0.8f0))
          (p4 (ds:diffusion-append-lora p3 "ink-litho" :weight 0.8f0)))
-    (check "Style, anchor, and LoRA chips append cleanly without duplicating existing tags"
+    (check "Style, optional anchor, and LoRA chips append cleanly without duplicating existing tags"
       (and (search "moonlit harbor" p3)
            (search "chroma lithograph" p3)
-           (search "sandy," p3)
+           (search "weathered brass" p3)
            (search "<lora:ink-litho:0.8>" p3)
            (string= p3 p4))))
 
@@ -305,18 +308,16 @@
              (not (null (ds:gen-image-thumb (ds:diff-app-selected-image app))))
              (= 3 (length (getf (ds:diff-app-info app) :loras)))))
 
-      ;; 2. Apply style chip, anchor chip, LoRA chip, size preset & swap
+      ;; 2. Apply style chip, LoRA chip, size preset & swap
       (setf (ds:diff-app-prompt app) "ancient coastal observatory"
             (ui-value (ds::%diff-prompt-input app)) "ancient coastal observatory")
       (ds:diff-app-apply-style-chip app "Chroma Litho")
-      (ds:diff-app-apply-anchor-chip app "+ Lyra")
       (ds:diff-app-apply-lora app "ink-litho")
       (ds:diff-app-set-size app 896 512)
       (ds:diff-app-swap-size app)
       (pump s 2)
-      (check "Style/Anchor/LoRA chips and Size Preset/Swap update prompt & resolution controls"
+      (check "Style/LoRA chips and Size Preset/Swap update prompt & resolution controls"
         (and (search "chroma lithograph" (ds:diff-app-prompt app))
-             (search "lyra," (ds:diff-app-prompt app))
              (search "<lora:ink-litho:0.8>" (ds:diff-app-prompt app))
              (= 512 (ds:diff-app-width app))
              (= 896 (ds:diff-app-height app))))
