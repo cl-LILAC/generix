@@ -1151,7 +1151,10 @@ and any open pop-up subpanel drawer."
       (let* ((output (engine-panel-output eng))
              (fp-w (max 1 (if output (output-entry-width output) (engine-output-width eng))))
              (out-h (max 1 (if output (output-entry-height output) (engine-output-height eng))))
-             (fp-h (if (litho-theme-p (active-theme)) 64 94))
+             (fp-h (let ((fn (find-symbol "FRONT-PANEL-TARGET-HEIGHT" :generix.front-panel)))
+                     (if (and fn (fboundp fn))
+                         (funcall fn (active-theme))
+                         (if (litho-theme-p (active-theme)) 64 94))))
              (fp-x (if output (output-entry-x output) 0))
              (fp-y (+ (if output (output-entry-y output) 0) (max 0 (- out-h fp-h))))
              (sfp (%output-clamped-scale-fp output))
@@ -1332,9 +1335,46 @@ and any open pop-up subpanel drawer."
         (%session-mouse-doc-probe-p session) probe-p
         (%session-mouse-doc-title session) title))
 
-(defun %set-mouse-doc-and-peek (fp label left mid right obj ptype sx sy)
+(defun %resolve-ui-node-tooltip (node)
+  "Walk up at most 3 parent levels from NODE to find the nearest non-NIL UI-TOOLTIP (0 B GC).
+Returns (VALUES OWNER SPEC)."
+  (loop repeat 4
+        for cur = node then (generix.ui:ui-parent cur)
+        while cur
+        do (let ((tip (generix.ui:ui-tooltip cur)))
+             (when tip
+               (return (values cur tip))))))
+
+(defun %foreign-gadget-kind-at (surf lx ly w)
+  "Return :FOREIGN-MENU, :FOREIGN-FLOAT, :FOREIGN-CLOSE, or NIL for surface-local (LX, LY) (0 B GC).
+Reads actual drawn :GADGETS rects stored in SURFACE-ENTRY-EXT, falling back to legacy offsets when absent."
+  (let ((gadgets (getf (surface-entry-ext surf) :gadgets)))
+    (if gadgets
+        (let ((menu  (first gadgets))
+              (zoom  (second gadgets))
+              (close (third gadgets)))
+          (flet ((in-rect-p (r)
+                   (and (consp r)
+                        (let ((rx (first r)) (ry (second r))
+                              (rw (third r)) (rh (fourth r)))
+                          (and (<= rx lx) (< lx (+ rx rw))
+                               (<= ry ly) (< ly (+ ry rh)))))))
+            (cond
+              ((in-rect-p close) :foreign-close)
+              ((in-rect-p zoom)  :foreign-float)
+              ((in-rect-p menu)  :foreign-menu)
+              (t nil))))
+        (cond
+          ((and (< ly 31) (>= lx (- w 30))) :foreign-close)
+          ((and (< ly 31) (>= lx (- w 54))) :foreign-float)
+          ((and (< ly 31) (< lx 30)) :foreign-menu)
+          (t nil)))))
+
+(defun %set-mouse-doc-and-peek (fp label left mid right obj ptype sx sy &key (clear-tooltip-p t))
   (front-panel-set-mouse-doc fp label left mid right obj)
-  (generix.litho-overlays:note-pointer-hover obj ptype label left mid right sx sy))
+  (generix.litho-overlays:note-pointer-hover obj ptype label left mid right sx sy)
+  (when clear-tooltip-p
+    (generix.litho-overlays:note-widget-tooltip nil nil sx sy)))
 
 (defun %update-mouse-doc-for-point (session sx sy)
   "Update the Front Panel's live Genera Mouse-Documentation Strip and pointer cursor shape.
@@ -1449,14 +1489,18 @@ Caches the resolved target tuple on SESSION so repeated motion over the same tar
                            (let* ((uobj (generix.ui:ui-object node))
                                   (uptype (or (generix.ui:ui-ptype node)
                                               (when uobj (nth-value 0 (present-object uobj))))))
-                             (%set-mouse-doc-and-peek fp label left mid right uobj uptype sx sy)))
+                             (%set-mouse-doc-and-peek fp label left mid right uobj uptype sx sy
+                                                      :clear-tooltip-p nil)))
+                         (multiple-value-bind (tip-owner tip) (%resolve-ui-node-tooltip node)
+                           (generix.litho-overlays:note-widget-tooltip (or tip-owner node) tip sx sy))
                          (return-from %update-mouse-doc-for-point node))))
                    (let* ((box (when nw (native-window-hit-test nw sx sy)))
                           (foreign-ssd-p (and (eq (surface-entry-kind surf) :foreign)
                                               (not (surface-client-decorated-p surf))))
                           (w (surface-entry-width surf))
                           (h (surface-entry-height surf))
-                          (title (surface-entry-title surf)))
+                          (title (surface-entry-title surf))
+                          (fg-kind (when foreign-ssd-p (%foreign-gadget-kind-at surf lx ly w))))
                      (unless probe-p
                        (%set-cursor-shape-cached
                         session
@@ -1464,15 +1508,13 @@ Caches the resolved target tuple on SESSION so repeated motion over the same tar
                           ((and box (eq (presentation-box-object box) :code-viewport)) +hal-cursor-text+)
                           (box +hal-cursor-pointer+)
                           ((and nw (< ly 31)) +hal-cursor-pointer+)
-                          ((and foreign-ssd-p (< ly 31)) +hal-cursor-pointer+)
+                          ((or fg-kind (and foreign-ssd-p (< ly 31))) +hal-cursor-pointer+)
                           (t +hal-cursor-default+))))
                      (multiple-value-bind (kind subtarget)
                          (cond
                            ((and box (eq (presentation-box-object box) :code-viewport)) (values :code-viewport box))
                            ((and box (presentation-box-object box)) (values :box box))
-                           ((and foreign-ssd-p (< ly 31) (>= lx (- w 30))) (values :foreign-close nil))
-                           ((and foreign-ssd-p (< ly 31) (>= lx (- w 54))) (values :foreign-float nil))
-                           ((and foreign-ssd-p (< ly 31) (< lx 30)) (values :foreign-menu nil))
+                           (fg-kind (values fg-kind nil))
                            ((and (< ly 30) (not (surface-client-decorated-p surf))) (values :titlebar nil))
                            ((or (< lx 6) (< ly 6) (> lx (- w 7)) (> ly (- h 7))) (values :motif-frame nil))
                            (t (values :surface-body nil)))
@@ -1484,7 +1526,8 @@ Caches the resolved target tuple on SESSION so repeated motion over the same tar
                          (:code-viewport
                           (front-panel-set-mouse-doc fp (format nil "#<EDITOR ~S>" title)
                                                      "Click to Position Cursor" "Paste Clipboard" "Visual / Search" box)
-                          (generix.litho-overlays:note-pointer-hover nil nil nil nil nil nil sx sy))
+                          (generix.litho-overlays:note-pointer-hover nil nil nil nil nil nil sx sy)
+                          (generix.litho-overlays:note-widget-tooltip nil nil sx sy))
                          (:box
                           (let* ((bobj (presentation-box-object box))
                                  (bptype (or (presentation-box-ptype box)

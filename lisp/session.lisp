@@ -1059,16 +1059,22 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
     on-p))
 
 (define-command toggle-hover-peek ((ignored presentation-object)) ()
-  "Toggle Chroma Lithograph Presentation Hover Peek cards on pointer dwell."
+  "Toggle Chroma Lithograph Presentation Hover Peek mode between :ALWAYS and :XRAY-ONLY."
   (declare (ignore ignored))
-  (let ((on-p (setf generix.litho-overlays:*hover-peek-enabled*
-                    (not generix.litho-overlays:*hover-peek-enabled*))))
-    (unless on-p
-      (generix.litho-overlays:dismiss-hover-peek)
-      (when *active-session*
-        (generix.litho-overlays:sync-litho-overlays *active-session*)
-        (engine-mark-dirty (session-engine *active-session*))))
-    on-p))
+  (let* ((cur (if (find-setting :hover-peek-mode)
+                  (setting-value :hover-peek-mode)
+                  :xray-only))
+         (next (if (eq cur :always) :xray-only :always)))
+    (setf generix.litho-overlays:*hover-peek-enabled* t)
+    (if (find-setting :hover-peek-mode)
+        (setf (setting-value :hover-peek-mode) next)
+        (setf generix.litho-overlays:*hover-peek-enabled* (eq next :always)))
+    (unless (eq next :always)
+      (generix.litho-overlays:dismiss-hover-peek))
+    (when *active-session*
+      (generix.litho-overlays:sync-litho-overlays *active-session*)
+      (engine-mark-dirty (session-engine *active-session*)))
+    next))
 
 (define-command eval-listener ((app presentation-object))
     (:keybinding "Return")
@@ -1997,6 +2003,19 @@ Preserves lazy XWayland under default :scaled mode (dpi=96) unless transitioning
   (when (session-backend session)
     (backend-set-xkb-options (session-backend session) (or new-val ""))))
 
+(define-session-setting-handler :litho-show-wholine (session new-val)
+  (declare (ignore new-val))
+  (when (session-front-panel session)
+    (setf (front-panel-dirty-p (session-front-panel session)) t))
+  (when (session-engine session)
+    (engine-mark-dirty (session-engine session))))
+
+(define-session-setting-handler :hover-peek-mode (session new-val)
+  (declare (ignore new-val))
+  (generix.litho-overlays:dismiss-hover-peek)
+  (when (session-engine session)
+    (engine-mark-dirty (session-engine session))))
+
 (defun %on-tier1-hook-fault (hook cond)
   (declare (ignore hook cond))
   (when *active-session*
@@ -2033,7 +2052,8 @@ Preserves lazy XWayland under default :scaled mode (dpi=96) unless transitioning
           (lambda (kind a b c d &optional (e 0))
             (when (or (and (eq kind :pointer-button) (= d 1))
                       (and (eq kind :key) (= d +hal-key-pressed+)))
-              (generix.litho-overlays:dismiss-hover-peek))
+              (generix.litho-overlays:dismiss-hover-peek)
+              (generix.litho-overlays:hide-ui-tooltip))
             (%handle-session-input session kind a b c d e)))
     (backend-set-emergency-chord backend #x05 111)
     (backend-set-touchpad-tap backend (if (setting-value :touchpad-tap-to-click) 1 0))
@@ -2101,7 +2121,8 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
                    (lambda (kind a b c d &optional (e 0))
                      (when (or (and (eq kind :pointer-button) (= d 1))
                                (and (eq kind :key) (= d +hal-key-pressed+)))
-                       (generix.litho-overlays:dismiss-hover-peek))
+                       (generix.litho-overlays:dismiss-hover-peek)
+                       (generix.litho-overlays:hide-ui-tooltip))
                      (%handle-session-input session kind a b c d e)))
              (backend-set-emergency-chord backend #x05 111)
              (backend-set-touchpad-tap backend (if (setting-value :touchpad-tap-to-click) 1 0))
