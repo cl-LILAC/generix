@@ -342,7 +342,7 @@
            (let ((sch (gethash "RAM_C040" *chroma-table-schemas*)))
              (check "Clicking ->DATA promotes selected WRAM address ($C040) to *chroma-table-schemas*"
                     (and (typep sch 'chroma-table-schema)
-                         (= (table-base-address sch) #xC040)
+                         (= (generix.chroma::table-base-address sch) #xC040)
                          (eq (caar promo-log) :data))))
 
            (multiple-value-bind (bx by bw bh) (generix.chroma::%sd-promo-rect view 1)
