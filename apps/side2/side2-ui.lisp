@@ -15,7 +15,8 @@
           chat-message chat-message-role chat-message-text
           chat-message-tool-name chat-message-tool-detail chat-message-file-refs
           chat-message-model chat-message-tool-args chat-message-tool-output
-          chat-message-tool-diff chat-message-tool-error-p chat-message-turn-index))
+          chat-message-tool-diff chat-message-tool-error-p chat-message-turn-index
+          chat-message-images))
 
 (defvar *badge-generation* -1)
 (defvar *workbench-badge* "OFF")
@@ -472,7 +473,9 @@ siblings placed after it in a UI-VSTACK are never starved when content grows tal
 
 (defun tree-rows (&optional compact-p show-splits-p)
   (let ((flatten (and compact-p (not show-splits-p))))
-    (loop for endpoint in (side2-endpoints)
+    (append
+     (when (fboundp 'side2-unread-tree-rows) (funcall 'side2-unread-tree-rows))
+     (loop for endpoint in (side2-endpoints)
           for daemon = (endpoint-daemon endpoint)
           for text = (if compact-p
                          (multiple-value-bind (word _led) (host-state endpoint)
@@ -502,7 +505,7 @@ siblings placed after it in a UI-VSTACK are never starved when content grows tal
                                                         (side2-tab-title tab) (side2-tab-pinned-p tab))
                                                 48)
                                                (layout-rows tab flatten))))))
-              (list endpoint text)))))
+              (list endpoint text))))))
 
 ;;; Scope helpers: filter main-pane views by the Space, Tab, or Daemon picked on the left.
 
@@ -2370,6 +2373,11 @@ Returns (VALUES resolved-path line col) or NIL."
     (when (and (= (logand mods #x0d) 5) (member ks '(#x46 #x66)) (term-on-focus-toggle node))
       (funcall (term-on-focus-toggle node))
       (return-from ui-handle-key t))
+    ;; Ctrl+K toggles the Side2 thread fuzzy finder (never forwarded to side2d).
+    (when (and (= (logand mods #x4d) 4) (member ks '(#x6b #x4b))
+               (fboundp 'side2-handle-finder-shortcut))
+      (when (funcall 'side2-handle-finder-shortcut node)
+        (return-from ui-handle-key t)))
     ;; Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 zoom the terminal font (before forwarding to side2d).
     (let ((clean (logand mods #x4d)))
       (when (and (logbitp 2 clean) (not (logbitp 3 clean)) (not (logbitp 6 clean)))
@@ -2737,7 +2745,8 @@ is :AUTO or NIL. When currently :AUTO, starts from 13px."
   (tool-output nil)
   (tool-diff nil)
   (tool-error-p nil)
-  (turn-index nil))
+  (turn-index nil)
+  (images nil))
 
 (defun extract-file-refs (text &optional base-dir)
   "Extract resolvable file[:line[:col]] references from TEXT.
@@ -2953,6 +2962,7 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
                          (:user "YOU")
                          (:assistant "ASSISTANT")
                          (:system "SYSTEM")
+                         (:thinking "THINKING")
                          (:tool "TOOL")))
                (body-widgets (%build-chat-text-widgets (chat-message-text msg)))
                (ref-strip
@@ -3241,7 +3251,9 @@ gets back any size claimed for it."
       (ui-invalidate node))
     (when (and terminal (terminal-shown-p app) (fboundp 'side2-mark-terminal-viewed))
       (when (funcall 'side2-mark-terminal-viewed terminal)
-        (when (widget app :tree) (ui-invalidate (widget app :tree)))))))
+        (if (fboundp 'side2-refresh-tree-rows)
+            (funcall 'side2-refresh-tree-rows app)
+            (when (widget app :tree) (ui-invalidate (widget app :tree))))))))
 
 (defun refresh-terminal (app)
   (let* ((node (widget app :terminal-view)) (terminal (choose-terminal app))
@@ -3252,7 +3264,9 @@ gets back any size claimed for it."
       (cond (shown
              (when (fboundp 'side2-mark-terminal-viewed)
                (when (funcall 'side2-mark-terminal-viewed terminal)
-                 (when (widget app :tree) (ui-invalidate (widget app :tree)))))
+                 (if (fboundp 'side2-refresh-tree-rows)
+                     (funcall 'side2-refresh-tree-rows app)
+                     (when (widget app :tree) (ui-invalidate (widget app :tree))))))
              (unless (eq terminal (observed-terminal app))
                (incf (gethash terminal *terminal-readers* 0))
                (setf (observed-terminal app) terminal))
@@ -4387,7 +4401,10 @@ Activity pairing switch, and with the Terminal tab shown two counters more."
         (funcall handler))))
 
 (defmethod app-handle-key :around ((app mission-control-app) win eng kc ks mods state)
-  (call-with-terminal-input app win #'call-next-method))
+  (if (and (= state 1) (= (logand mods #x4d) 4) (member ks '(#x6b #x4b))
+           (fboundp 'toggle-side2-finder))
+      (progn (funcall 'toggle-side2-finder app) t)
+      (call-with-terminal-input app win #'call-next-method)))
 
 (defmethod app-handle-scroll :around ((app mission-control-app) win eng dx dy discrete)
   (call-with-terminal-input app win #'call-next-method))
@@ -4399,6 +4416,9 @@ In compact Master-Detail mode:
   Reviewer, Prompts) to that container, and if Terminal/Chat is active switches to
   a terminal inside that Space/Tab when available.
 - Picking an Agent, Terminal or Pane displays that terminal/chat directly."
+  (when (and (fboundp 'side2-handle-unread-tree-pick)
+             (funcall 'side2-handle-unread-tree-pick app object))
+    (return-from pick-tree-row nil))
   (setf (layout-target app) object (layout-note app) "")
   (let ((endpoint (typecase object
                     (side2-endpoint object)
@@ -4473,14 +4493,18 @@ In compact Master-Detail mode:
                                      (setf (selected-prompt app) (ui-value n)
                                            (card-key app) :unset)
                                      (refresh-card app))))
-         (tabs (control app 'focusable-tab-view :tabs :min-w 120 :min-h 72
+         (tabs (control app 'focusable-tab-view :tabs :weight 1 :min-w 120 :min-h 72
                         :titles (copy-list *tab-titles*)
                         :children (append (mapcar #'ui-scroll (list agents status prompts))
                                           (list (build-reviewer app) (build-terminal app)))))
+         (main-col (control app 'ui-vstack :main-col :padding 0 :gap 0 :weight 1
+                            :children (append (when (fboundp 'build-side2-finder-panel)
+                                                (list (funcall 'build-side2-finder-panel app)))
+                                              (list tabs))))
          (card (make-instance 'ui-scroll-view :weight 1
                               :children (list (control app 'ui-vstack :card))))
          (right (control app 'collapsible-split :right :orientation :vertical :ratio 1/2
-                         :children (list tabs card)))
+                         :children (list main-col card)))
          (outer (control app 'collapsible-split :outer :ratio 3/10 :weight 1
                          :on-reopen (lambda () (set-side2-nav-open app t))
                          :children (list (make-instance
@@ -4493,7 +4517,11 @@ In compact Master-Detail mode:
                                          right)))
          (toolbar (control app 'side2-chrome-bar :toolbar :rule-role :hairline :gap 3 :padding 3
                            :children
-                           (list (build-nav-toggle app)
+                           (append
+                            (list (build-nav-toggle app))
+                            (when (fboundp 'build-side2-finder-btn)
+                              (list (funcall 'build-side2-finder-btn app)))
+                            (list
                                  (control app 'ui-button :reconnect :label "RECONNECT ALL"
                                           :action (lambda (node) (declare (ignore node))
                                                     (dolist (endpoint (or (side2-endpoints) (ensure-side2-connection)))
@@ -4506,7 +4534,7 @@ In compact Master-Detail mode:
                                  (build-hosts-toggle app)
                                  (control app 'ui-badge :link)
                                  (control app 'ui-badge :detail :weight 1)
-                                 (build-compact-toggle app)))))
+                                 (build-compact-toggle app))))))
     (when on-pop-out
       (ui-attach toolbar (ui-btn "DETACH" on-pop-out :id :pop-out
                                  :hint "Open Side2 Mission Control in its own standalone window")))
@@ -4542,305 +4570,3 @@ In compact Master-Detail mode:
   (:default-initargs :weight 1 :gap 0 :padding 0))
 
 (defvar *mounted-controls* nil)
-
-(defmethod ui-layout :after ((view workbench-mission-control) x y w h)
-  (when (and (ui-root-of view) (not (member view *mounted-controls*)))
-    (let ((app (embedded-control view)))
-      (unless *mounted-controls*
-        (generix.session:register-session-poller :side2-view-cleanup 'prune-controls))
-      (push view *mounted-controls*)
-      (setf (closed-p app) nil (seen-generation app) -1))))
-
-(defun retire-control (view)
-  (let ((app (embedded-control view)))
-    (close-reviewer app)
-    (close-terminal app))
-  (setf *mounted-controls* (delete view *mounted-controls*))
-  (unless *mounted-controls*
-    (generix.session:unregister-session-poller :side2-view-cleanup)))
-
-(defun prune-controls (session)
-  (declare (ignore session))
-  (dolist (view *mounted-controls*)
-    (let* ((root (ui-root-of view)) (win (and root (generix.ui::root-window root))))
-      (when (or (null root) (and win (not (native-window-live-p win))))
-        (retire-control view)))))
-
-(defmethod app-window-closing :before ((app ui-window-app) win)
-  (declare (ignore win))
-  (dolist (view *mounted-controls*)
-    (when (eq (ui-root-of view) (ui-app-root app)) (retire-control view))))
-
-(defun side2-workbench-poll ()
-  "After the session drains Side2 events, synchronize the mounted Mission Control bodies."
-  (when (fboundp 'side2-update-agent-unread-state)
-    (funcall 'side2-update-agent-unread-state))
-  (prune-controls nil)
-  (dolist (view *mounted-controls*) (mission-control-sync (embedded-control view))))
-
-(defun make-side2-workbench-view (&key on-pop-out (auto-claim-p t))
-  "Return a mountable Mission Control body. ON-POP-OUT is a nullary callback."
-  (ensure-side2-connection)
-  (let ((app (make-instance 'mission-control-app :embedded t :on-pop-out on-pop-out
-                                                 :auto-claim-p auto-claim-p)))
-    (make-instance 'workbench-mission-control :app app :children (list (widget app :body)))))
-
-;;; ---------------------------------------------------------------------------
-;;; Lightweight Read-Only Marginalia Context API (0 B GC signature check)
-;;; ---------------------------------------------------------------------------
-
-(eval-when (:compile-toplevel :load-toplevel :execute)
-  (export '(side2-current-marginalia-context
-            side2-marginalia-signature
-            side2-focus-terminal-by-id)))
-
-(declaim (inline %marginalia-mix-fixnum))
-(defun %marginalia-mix-fixnum (acc val)
-  (declare (type fixnum acc val))
-  (logand most-positive-fixnum
-          (logxor (the fixnum (logand most-positive-fixnum (* acc 31)))
-                  (the fixnum (logand most-positive-fixnum val)))))
-
-(defun %marginalia-obj-key (obj)
-  "Cheap fixnum key for OBJ with 0 B allocation."
-  (cond
-    ((null obj) 0)
-    ((typep obj 'side2-object)
-     (let ((id (side2-object-id obj)))
-       (if (typep id 'fixnum) id (sxhash id))))
-    ((typep obj 'side2-daemon)
-     (let ((id (side2-daemon-id obj)))
-       (if (typep id 'fixnum) id (sxhash id))))
-    (t (sxhash obj))))
-
-(declaim (inline %marginalia-status-code))
-(defun %marginalia-status-code (status)
-  (case status
-    (:working 1)
-    (:blocked 2)
-    (:idle 3)
-    (:exited 4)
-    (:alive 5)
-    (:pty 6)
-    (:connected 7)
-    (:disconnected 8)
-    (otherwise 0)))
-
-(defun %marginalia-find-agent-0b (daemon session-id)
-  "Locate the SIDE2-AGENT for SESSION-ID on DAEMON with 0 B allocation."
-  (when daemon
-    (dolist (ag (side2-daemon-agents daemon) nil)
-      (when (eql (side2-object-id ag) session-id)
-        (return ag)))))
-
-(defun %marginalia-active-daemon-0b (sel-term lt sc sh)
-  "Resolve the active SIDE2-DAEMON with 0 B allocation (never calls SIDE2-DAEMONS)."
-  (or (and sel-term (side2-object-daemon sel-term))
-      (and (typep lt 'side2-daemon) lt)
-      (and (typep lt 'side2-object) (side2-object-daemon lt))
-      (and (typep lt 'side2-endpoint) (endpoint-daemon lt))
-      (and (typep sc 'side2-daemon) sc)
-      (and (typep sc 'side2-object) (side2-object-daemon sc))
-      (and (typep sc 'side2-endpoint) (endpoint-daemon sc))
-      (and sh (endpoint-daemon sh))
-      (dolist (ep generix.side2::*endpoints* nil)
-        (let ((d (endpoint-daemon ep)))
-          (when d (return d))))))
-
-(defun %marginalia-mix-u64 (acc val)
-  (declare (type fixnum acc))
-  (%marginalia-mix-fixnum acc (if (integerp val) (logand most-positive-fixnum val) 0)))
-
-(defun side2-marginalia-signature (app)
-  "Return a fixnum signature for APP's current Side2 selection and structural state.
-Strictly 0 B allocation and immune to PTY output churn (never hashes *MODEL-GENERATION*)."
-  (if (not (typep app 'mission-control-app))
-      0
-      (let* ((tc (term-choice app))
-             (tv (widget app :terminal-view))
-             (tt (and tv (term-terminal tv)))
-             (lt (layout-target app))
-             (sc (scope-target app))
-             (sp (selected-prompt app))
-             (sh (selected-host app))
-             (sel-term (or tc tt
-                           (typecase lt
-                             (side2-terminal lt)
-                             (side2-pane (side2-pane-terminal lt)))))
-             (daemon (%marginalia-active-daemon-0b sel-term lt sc sh))
-             (sel-agent (cond
-                          ((and (typep lt 'side2-agent)
-                                (or (null sel-term)
-                                    (eql (side2-object-id lt) (side2-object-id sel-term))))
-                           lt)
-                          ((and sel-term daemon)
-                           (%marginalia-find-agent-0b daemon (side2-object-id sel-term)))
-                          (t nil)))
-             (sel-status-code (%marginalia-status-code (and sel-agent (side2-agent-state sel-agent))))
-             (flags (+ (if (eq (term-view-mode app) :chat) 1 0)
-                       (if (term-focused-p app) 2 0)
-                       (if (and sel-term (side2-terminal-alive-p sel-term)) 4 0)
-                       (if (and sel-term (side2-terminal-attention-p sel-term)) 8 0)
-                       (if (and sel-term (side2-terminal-unread-p sel-term)) 16 0)
-                       (if (and daemon (side2-daemon-live-p daemon)) 32 0)))
-             (view-tag (case (active-view app)
-                         (:agents 1) (:status 2) (:prompts 3)
-                         (:reviewer 4) (:terminal 5) (:chat 6)
-                         (otherwise 0)))
-             (h 17))
-        (declare (type fixnum sel-status-code flags view-tag h))
-        (setf h (%marginalia-mix-fixnum h (%marginalia-obj-key tc)))
-        (setf h (%marginalia-mix-fixnum h (%marginalia-obj-key tt)))
-        (setf h (%marginalia-mix-fixnum h (%marginalia-obj-key lt)))
-        (setf h (%marginalia-mix-fixnum h (%marginalia-obj-key sc)))
-        (setf h (%marginalia-mix-fixnum h (%marginalia-obj-key sp)))
-        (setf h (%marginalia-mix-fixnum h (%marginalia-obj-key sh)))
-        (setf h (%marginalia-mix-fixnum h (%marginalia-obj-key daemon)))
-        (setf h (%marginalia-mix-fixnum h (+ (ash view-tag 10) (ash sel-status-code 6) flags)))
-        (when daemon
-          (setf h (%marginalia-mix-u64 h (side2-daemon-workspace-rev daemon)))
-          (setf h (%marginalia-mix-u64 h (side2-daemon-active-space-id daemon)))
-          (let ((tcount 0) (acount 0))
-            (declare (type fixnum tcount acount))
-            (dolist (tm (side2-daemon-terminals daemon))
-              (incf tcount)
-              (let ((tb (+ (if (side2-terminal-alive-p tm) 1 0)
-                           (if (side2-terminal-attention-p tm) 2 0)
-                           (if (side2-terminal-unread-p tm) 4 0))))
-                (declare (type fixnum tb))
-                (setf h (%marginalia-mix-fixnum h (%marginalia-obj-key tm)))
-                (setf h (%marginalia-mix-fixnum h tb))))
-            (dolist (ag (side2-daemon-agents daemon))
-              (incf acount)
-              (setf h (%marginalia-mix-fixnum h (%marginalia-obj-key ag)))
-              (setf h (%marginalia-mix-fixnum h (%marginalia-status-code (side2-agent-state ag)))))
-            (setf h (%marginalia-mix-fixnum h (+ (ash tcount 8) acount)))))
-        h)))
-
-(defun %side2-effective-status-kw (agent terminal &optional daemon)
-  "Resolve a crisp status keyword for Marginalia (never :UNKNOWN or NIL)."
-  (let ((astate (and agent (side2-agent-state agent))))
-    (cond
-      ((and astate (not (eq astate :unknown))) astate)
-      ((and terminal (side2-terminal-alive-p terminal))
-       (if agent :alive :pty))
-      (terminal :exited)
-      ((and daemon (side2-daemon-live-p daemon)) :connected)
-      (daemon :disconnected)
-      (t :idle))))
-
-(defun %side2-terminal-status-kw (terminal)
-  (%side2-effective-status-kw (and terminal (side2-terminal-agent terminal)) terminal))
-
-(defun %side2-terminal-label-str (terminal)
-  (or (and (fboundp 'side2-terminal-display-name)
-           (funcall 'side2-terminal-display-name terminal))
-      (terminal-name terminal)))
-
-(defun side2-current-marginalia-context (app)
-  "Return a compact read-only plist describing APP's selected Side2 session, or NIL.
-Only call when (SIDE2-MARGINALIA-SIGNATURE APP) has changed."
-  (when (typep app 'mission-control-app)
-    (let* ((tv (widget app :terminal-view))
-           (lt (layout-target app))
-           (sc (scope-target app))
-           (term (or (term-choice app)
-                     (and tv (term-terminal tv))
-                     (typecase lt
-                       (side2-terminal lt)
-                       (side2-agent (side2-agent-terminal lt))
-                       (side2-pane (side2-pane-terminal lt)))))
-           (agent (or (and term (side2-terminal-agent term))
-                      (and (typep lt 'side2-agent) lt)))
-           (pane (or (and term (side2-terminal-pane term))
-                     (and (typep lt 'side2-pane) lt)))
-           (tab (or (and pane (side2-pane-tab pane))
-                    (and (typep lt 'side2-tab) lt)
-                    (and (typep sc 'side2-tab) sc)))
-           (space (or (and tab (side2-tab-space tab))
-                      (and (typep lt 'side2-space) lt)
-                      (and (typep sc 'side2-space) sc)))
-           (daemon (or (and term (side2-object-daemon term))
-                       (and space (side2-object-daemon space))
-                       (and tab (side2-object-daemon tab))
-                       (and agent (side2-object-daemon agent))
-                       (and (typep lt 'side2-daemon) lt)
-                       (and (typep sc 'side2-daemon) sc)
-                       (and (typep lt 'side2-endpoint) (endpoint-daemon lt))
-                       (and (typep sc 'side2-endpoint) (endpoint-daemon sc))
-                       (let ((ep (selected-host app)))
-                         (and ep (endpoint-daemon ep)))
-                       (first (side2-daemons)))))
-      (when (and (null space) daemon)
-        (setf space (or (side2-daemon-active-space daemon)
-                        (first (side2-daemon-spaces daemon)))))
-      (when (and (null tab) space)
-        (setf tab (or (side2-space-active-tab space)
-                      (first (side2-space-tabs space)))))
-      (when (and (null term) tab)
-        (let ((ap (or (side2-tab-active-pane tab) (first (side2-tab-panes tab)))))
-          (when ap
-            (setf pane (or pane ap)
-                  term (side2-pane-terminal ap)
-                  agent (or agent (and term (side2-terminal-agent term)))))))
-      (let* ((ep (or (and daemon (side2-daemon-endpoint daemon))
-                     (selected-host app)))
-             (host (if ep (or (endpoint-name ep) (endpoint-label ep) "") ""))
-             (agent-name (cond
-                           (term (%side2-terminal-label-str term))
-                           (agent (or (side2-agent-name agent) ""))
-                           (pane (or (side2-pane-label pane) ""))
-                           (t "")))
-             (space-name (if space (or (side2-space-name space) "") ""))
-             (tab-name (if tab (or (side2-tab-title tab) "") ""))
-             (cwd (cond
-                    ((and pane (stringp (side2-pane-cwd pane))
-                          (plusp (length (side2-pane-cwd pane))))
-                     (side2-pane-cwd pane))
-                    ((and space (stringp (side2-space-cwd space))
-                          (plusp (length (side2-space-cwd space))))
-                     (side2-space-cwd space))
-                    (t "")))
-             (status (%side2-effective-status-kw agent term daemon))
-             (raw-siblings (or (and space (space-terminals space))
-                               (and daemon (side2-daemon-terminals daemon))))
-             (siblings (loop for st in raw-siblings
-                             unless (eq st term)
-                               collect (list (%side2-terminal-label-str st)
-                                             (side2-object-id st)
-                                             (%side2-terminal-status-kw st)))))
-        (list :signature (side2-marginalia-signature app)
-              :agent-name agent-name
-              :space-name space-name
-              :cwd cwd
-              :status status
-              :tab-name tab-name
-              :host host
-              :siblings siblings
-              :terminal term
-              :agent agent
-              :space space
-              :view-mode (term-view-mode app))))))
-
-(defun side2-focus-terminal-by-id (app terminal-id)
-  "Focus the Side2 terminal with TERMINAL-ID inside APP (switching to Terminal/Chat view)."
-  (when (typep app 'mission-control-app)
-    (let ((target (block found
-                    (dolist (daemon (side2-daemons))
-                      (dolist (tm (side2-daemon-terminals daemon))
-                        (when (equal (side2-object-id tm) terminal-id)
-                          (return-from found tm)))))))
-      (when target
-        (setf (term-choice app) target)
-        (let ((tabs (widget app :tabs))
-              (want-view (if (eq (term-view-mode app) :chat) :chat :terminal)))
-          (setf (active-view app) want-view)
-          (when (and tabs (not (eql (ui-selected-index tabs) *terminal-tab*)))
-            (setf (ui-selected-index tabs) *terminal-tab*
-                  (last-tab app) *terminal-tab*)))
-        (refresh-view-selector app)
-        (refresh-terminal app)
-        (if (eq (term-view-mode app) :chat)
-            (focus-chat-input app)
-            (focus-terminal app))
-        t))))
