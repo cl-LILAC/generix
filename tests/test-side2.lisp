@@ -5875,7 +5875,7 @@ hunks, one that a second Generix image accepts and one it refuses."
                (mc:side2-commit-add-dialog *app*)
                (wait-until "new codex tab on local"
                            (lambda ()
-                             (find "codex-review" (side2-daemon-tabs d1)
+                             (find "codex-review" (side2-space-tabs sp1)
                                    :key #'side2-tab-title :test #'string=)))
                (pump 3)
                (check "Add Tab dialog sends TerminalCreate(codex) + TabCreate and updates sidebar live"
@@ -5957,7 +5957,8 @@ hunks, one that a second Generix image accepts and one it refuses."
                         (= (1- panes-before) (length (side2-tab-panes tab1)))))))
 
              ;; 7. Confirm Delete Tab -> sends TabClose and removes tab from sidebar!
-             (let* ((codex-tab (find "codex-review" (side2-daemon-tabs d1)
+             (let* ((sp1 (side2-find-space d1 1))
+                    (codex-tab (find "codex-review" (side2-space-tabs sp1)
                                      :key #'side2-tab-title :test #'string=))
                     (tabc-before (mock-counter m1 +tab-closes+)))
                (setf (mc::layout-target *app*) codex-tab)
@@ -5970,7 +5971,7 @@ hunks, one that a second Generix image accepts and one it refuses."
                (wait-until "codex-review tab deleted"
                            (lambda ()
                              (and (> (mock-counter m1 +tab-closes+) tabc-before)
-                                  (null (find "codex-review" (side2-daemon-tabs d1)
+                                  (null (find "codex-review" (side2-space-tabs sp1)
                                               :key #'side2-tab-title :test #'string=)))))
                (pump 3)
                (check "Confirming Delete Tab sends TabClose and removes tab from sidebar tree"
