@@ -868,7 +868,7 @@ Called ONLY when dirty-p is true or after an explicit user action (0 B idle)."
              (h (generix.ui:ui-h node))
              (routines (hack-lifter-routines node))
              (sel (hack-lifter-selected-index node))
-             (app (%hl-app node)))
+             (app (hack-lifter-app node)))
         (when (and app (> w 240) (<= 0 sel (1- (length routines)))
                    (<= (- w 72) lx) (< lx (- w 8))
                    (<= (- h 18) ly) (< ly (- h 2)))

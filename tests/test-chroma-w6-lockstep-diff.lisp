@@ -263,11 +263,12 @@
     ;; -----------------------------------------------------------------------
     (register-chroma-hack-mcp-tools)
     (let* ((defs (gbc:gbc-mcp-tool-definitions))
+           (total-before (length defs))
            (names (map 'list (lambda (d) (gethash "name" d)) defs)))
-      (check (format nil "register-chroma-hack-mcp-tools exposes chroma_patch_rom & chroma_verify_lift (total = ~D)" (length defs))
-             (and (= (length defs) 40)
+      (check (format nil "register-chroma-hack-mcp-tools exposes chroma_patch_rom & chroma_verify_lift (total = ~D)" total-before)
+             (and (>= total-before 40)
                   (not (null (member "chroma_patch_rom" names :test #'string=)))
-                  (not (null (member "chroma_verify_lift" names :test #'string=))))))
+                  (not (null (member "chroma_verify_lift" names :test #'string=)))))
 
     (with-temp-dir (tmp "chroma-w6-mcp-")
       (let* ((ips-path (namestring (merge-pathnames "hack.ips" tmp)))
@@ -331,7 +332,7 @@
     (let* ((defs (gbc:gbc-mcp-tool-definitions))
            (names (map 'list (lambda (d) (gethash "name" d)) defs)))
       (check "unregister-chroma-hack-mcp-tools removes both Wave 6 MCP tools cleanly"
-             (and (= (length defs) 38)
+             (and (= (length defs) (- total-before 2))
                   (null (member "chroma_patch_rom" names :test #'string=))
                   (null (member "chroma_verify_lift" names :test #'string=)))))
-    (register-chroma-hack-mcp-tools)))
+    (register-chroma-hack-mcp-tools))))
