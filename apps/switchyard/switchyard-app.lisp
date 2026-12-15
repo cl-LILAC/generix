@@ -1,4 +1,7 @@
 ;;;; Read-only Switchyard views. The worker returns data, never UI nodes.
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (require :sb-posix))
+
 (defpackage #:generix.switchyard-app
   (:use #:cl #:generix.protocol #:generix.ui #:generix.canvas #:generix.theme)
   (:local-nicknames (#:fp #:generix.front-panel))
@@ -7,6 +10,7 @@
            #:switchyard-workbench-badge #:switchyard-workbench-poll #:switchyard-desk-app
            #:refresh-switchyard #:*switchyard-source*
            #:*switchyard-open-url-fn* #:default-open-artifact-url
+           #:*switchyard-browser-command* #:*switchyard-spawn-fn*
            #:open-artifact-url #:copy-artifact-url #:open-switchyard-artifact
            #:sy-host #:sy-lease #:sy-job #:sy-artifact #:sy-id #:sy-name
            #:sy-artifact-url #:sy-artifact-download-url #:sy-artifact-content-type
@@ -93,27 +97,171 @@
 
 (defvar *switchyard-open-url-fn* 'default-open-artifact-url
   "Function of one validated HTTP(S) URL string used to open Switchyard artifacts.")
+(defvar *switchyard-browser-command* nil
+  "Optional explicit browser command override (e.g. \"nyxt\" or \"firefox\") for Switchyard artifact links.")
+(defvar *switchyard-path-env* nil
+  "Optional override for $PATH used by %FIND-EXECUTABLE-ON-PATH (NIL reads POSIX PATH).")
+(defvar *switchyard-browser-env* :env
+  "Optional override for $BROWSER used by %RESOLVE-BROWSER-ARGV (:ENV reads POSIX BROWSER).")
 (defvar *last-copied-artifact-url* nil
   "Most recently copied artifact URL (retained for diagnostics and headless fallback).")
 
+(defun %socket-exists-p (path)
+  "Return T when PATH names an existing Unix domain socket (probe-file can fail on sockets in SBCL)."
+  (let ((p (cond ((and (stringp path) (plusp (length path))) path)
+                 ((pathnamep path) (namestring path))
+                 (t nil))))
+    (when p
+      (handler-case
+          (let ((st (sb-posix:stat p)))
+            (not (null (sb-posix:s-issock (sb-posix:stat-mode st)))))
+        (error () nil)))))
+
+(defun %nyxt-bridge-reachable-p ()
+  "Return T when generix.nyxt-bridge is loaded and either connected or its Unix socket exists."
+  (let ((pkg (find-package :generix.nyxt-bridge)))
+    (when pkg
+      (let ((conn-fn (find-symbol "NYXT-CONNECTED-P" pkg))
+            (ep-fn (find-symbol "ENDPOINT" pkg)))
+        (or (and conn-fn (fboundp conn-fn)
+                 (ignore-errors (funcall conn-fn)))
+            (and ep-fn (fboundp ep-fn)
+                 (let ((ep (ignore-errors (funcall ep-fn))))
+                   (and (stringp ep)
+                        (not (uiop:string-suffix-p ep "/nyxt/nyxt.socket"))
+                        (%socket-exists-p ep)))))))))
+
+(defun %focus-nyxt-surface ()
+  "Best-effort focus of any mapped Nyxt surface in the active Generix session."
+  (let* ((pkg (find-package :generix.nyxt-bridge))
+         (focus-fn (and pkg (find-symbol "FOCUS-NYXT-WINDOW" pkg))))
+    (when (and focus-fn (fboundp focus-fn))
+      (ignore-errors (funcall focus-fn)))))
+
+(defun %executable-file-p (path)
+  "Return T when PATH resolves (following symlinks) to an existing regular executable file."
+  (and (stringp path)
+       (plusp (length path))
+       (handler-case
+           (let ((st (sb-posix:stat path)))
+             (and (sb-posix:s-isreg (sb-posix:stat-mode st))
+                  (zerop (sb-posix:access path sb-posix:x-ok))))
+         (error () nil))))
+
+(defun %find-executable-on-path (name)
+  "Resolve executable NAME against $PATH (or directly when NAME contains '/').
+Returns the resolved executable path string when it exists as a regular executable file, else NIL."
+  (when (and (stringp name) (plusp (length name)))
+    (let ((trimmed (string-trim '(#\Space #\Tab #\Return #\Newline) name)))
+      (when (plusp (length trimmed))
+        (if (find #\/ trimmed)
+            (when (%executable-file-p trimmed) trimmed)
+            (let* ((path-str (if (stringp *switchyard-path-env*)
+                                 *switchyard-path-env*
+                                 (or (sb-ext:posix-getenv "PATH") "")))
+                   (len (length path-str))
+                   (start 0))
+              (loop for i from 0 to len do
+                (when (or (= i len) (char= (char path-str i) #\:))
+                  (let ((dir (subseq path-str start i)))
+                    (when (plusp (length dir))
+                      (let ((cand (format nil "~A/~A" (string-right-trim "/" dir) trimmed)))
+                        (when (%executable-file-p cand)
+                          (return-from %find-executable-on-path cand)))))
+                  (setf start (1+ i))))
+              nil))))))
+
+(defun %first-command-word (str)
+  "Extract the leading command token from STR, trimming surrounding whitespace."
+  (when (stringp str)
+    (let* ((trimmed (string-trim '(#\Space #\Tab #\Return #\Newline) str))
+           (end (position-if (lambda (ch) (member ch '(#\Space #\Tab))) trimmed)))
+      (when (plusp (length trimmed))
+        (subseq trimmed 0 (or end (length trimmed)))))))
+
+(defun %executable-basename (path)
+  (let* ((s (string-right-trim "/" (or path "")))
+         (slash (position #\/ s :from-end t)))
+    (if slash (subseq s (1+ slash)) s)))
+
+(defun %resolve-browser-argv (url)
+  "Resolve an executable browser command argv for URL.
+Returns (values argv browser-label) or (values NIL NIL) when no browser is found."
+  (flet ((try-cmd (raw &optional extra-args)
+           (let* ((word (%first-command-word raw))
+                  (resolved (and word (%find-executable-on-path word))))
+             (when resolved
+               (values (append (list resolved) extra-args (list url))
+                       (%executable-basename resolved))))))
+    (when (stringp *switchyard-browser-command*)
+      (multiple-value-bind (argv label) (try-cmd *switchyard-browser-command*)
+        (when argv (return-from %resolve-browser-argv (values argv label)))))
+    (let ((browser-env (if (eq *switchyard-browser-env* :env)
+                           (sb-ext:posix-getenv "BROWSER")
+                           *switchyard-browser-env*)))
+      (when (and (stringp browser-env) (plusp (length browser-env)))
+        (multiple-value-bind (argv label) (try-cmd browser-env)
+          (when argv (return-from %resolve-browser-argv (values argv label))))))
+    (multiple-value-bind (argv label) (try-cmd "nyxt")
+      (when argv (return-from %resolve-browser-argv (values argv label))))
+    (multiple-value-bind (argv label) (try-cmd "xdg-open")
+      (when argv (return-from %resolve-browser-argv (values argv label))))
+    (multiple-value-bind (argv label) (try-cmd "gio" '("open"))
+      (when argv (return-from %resolve-browser-argv (values argv label))))
+    (dolist (cand '("firefox" "librewolf" "chromium" "google-chrome" "brave"))
+      (multiple-value-bind (argv label) (try-cmd cand)
+        (when argv (return-from %resolve-browser-argv (values argv label)))))
+    (values nil nil)))
+
+(defun %desktop-launch-env-argv (exec-argv)
+  "Wrap EXEC-ARGV with Generix's Wayland/XWayland environment via /usr/bin/env when a session display is active.
+Returns (values program args)."
+  (let* ((session generix.session:*active-session*)
+         (backend (and session (ignore-errors (generix.session:session-backend session))))
+         (display-name (or (and session
+                                (%non-empty-string (ignore-errors (generix.session::session-display-name session))))
+                           (and backend
+                                (%non-empty-string (ignore-errors (generix.hal:backend-display-name backend))))))
+         (xdisplay-name (or (and backend
+                                 (%non-empty-string (ignore-errors (generix.hal:backend-xwayland-display backend))))
+                            (%non-empty-string (sb-ext:posix-getenv "DISPLAY"))))
+         (pkg (find-package :generix.palette))
+         (env-fn (and pkg (find-symbol "BUILD-DESKTOP-ENV-ARGS" pkg))))
+    (if (and display-name env-fn (fboundp env-fn))
+        (values "/usr/bin/env" (funcall env-fn display-name xdisplay-name exec-argv))
+        (values (first exec-argv) (rest exec-argv)))))
+
+(defun %default-spawn-browser (program args)
+  (sb-ext:run-program program args
+                      :search (not (find #\/ program))
+                      :wait nil :input nil :output nil :error nil))
+
+(defvar *switchyard-spawn-fn* '%default-spawn-browser
+  "Function of (program args) used by DEFAULT-OPEN-ARTIFACT-URL to launch a browser asynchronously.")
+
 (defun default-open-artifact-url (url)
-  "Open validated URL in a live Nyxt bridge when connected, else asynchronously via xdg-open."
+  "Open validated URL in a live Nyxt bridge when reachable, else launch a browser with Generix's Wayland env.
+Returns (values T url via) on success, or (values NIL reason) on failure."
   (unless (%safe-http-url-p url)
     (return-from default-open-artifact-url (values nil "Invalid or unsafe URL")))
-  (let* ((pkg (find-package :generix.nyxt-bridge))
-         (conn-fn (and pkg (find-symbol "NYXT-CONNECTED-P" pkg)))
-         (open-fn (and pkg (find-symbol "NYXT-OPEN-URL" pkg))))
-    (when (and conn-fn (fboundp conn-fn) (funcall conn-fn)
-               open-fn (fboundp open-fn))
-      (when (ignore-errors (funcall open-fn url))
-        (return-from default-open-artifact-url (values t url)))))
-  (handler-case
-      (progn
-        (sb-ext:run-program "xdg-open" (list url)
-                            :search t :wait nil :input nil :output nil :error nil)
-        (values t url))
-    (error (e)
-      (values nil (princ-to-string e)))))
+  (when (%nyxt-bridge-reachable-p)
+    (let* ((pkg (find-package :generix.nyxt-bridge))
+           (open-fn (and pkg (find-symbol "NYXT-OPEN-URL" pkg))))
+      (when (and open-fn (fboundp open-fn)
+                 (ignore-errors (funcall open-fn url)))
+        (%focus-nyxt-surface)
+        (return-from default-open-artifact-url (values t url "Nyxt")))))
+  (multiple-value-bind (exec-argv via) (%resolve-browser-argv url)
+    (unless exec-argv
+      (return-from default-open-artifact-url
+        (values nil "No browser found (install nyxt, xdg-open, or set $BROWSER)")))
+    (multiple-value-bind (program args) (%desktop-launch-env-argv exec-argv)
+      (handler-case
+          (progn
+            (funcall *switchyard-spawn-fn* program args)
+            (values t url (or via (%executable-basename (first exec-argv)))))
+        (error (e)
+          (values nil (princ-to-string e)))))))
 
 (defun %resolve-artifact-url (target &key download-p)
   (cond
@@ -133,14 +281,14 @@
      (values nil "Missing artifact or URL"))))
 
 (defun open-artifact-url (target &key download-p)
-  "Open TARGET (a SY-ARTIFACT or validated HTTP(S) URL string). Returns (values T url) or (values NIL reason)."
+  "Open TARGET (a SY-ARTIFACT or validated HTTP(S) URL string). Returns (values T url via) or (values NIL reason)."
   (multiple-value-bind (url reason) (%resolve-artifact-url target :download-p download-p)
     (unless url
       (return-from open-artifact-url (values nil reason)))
     (handler-case
-        (multiple-value-bind (ok detail) (funcall *switchyard-open-url-fn* url)
+        (multiple-value-bind (ok detail via) (funcall *switchyard-open-url-fn* url)
           (if ok
-              (values t url)
+              (values t url via)
               (values nil (or detail "Failed to open URL"))))
       (error (e)
         (values nil (princ-to-string e))))))
@@ -354,14 +502,18 @@
     (values t url)))
 
 (defun open-artifact-in-desk (app artifact &key download-p)
-  (multiple-value-bind (ok detail) (open-artifact-url artifact :download-p download-p)
+  (multiple-value-bind (ok detail via) (open-artifact-url artifact :download-p download-p)
     (if ok
-        (%set-desk-status-text app (format nil "Opened ~A"
-                                           (if (typep artifact 'sy-artifact)
-                                               (sy-name artifact)
-                                               (%truncate-url detail 64))))
+        (let ((label (if (typep artifact 'sy-artifact)
+                         (sy-name artifact)
+                         (%truncate-url detail 64))))
+          (%set-desk-status-text
+           app
+           (if (and (stringp via) (plusp (length via)))
+               (format nil "Opened ~A via ~A" label via)
+               (format nil "Opened ~A" label))))
         (%set-desk-status-text app (or detail "No URL")))
-    (values ok detail)))
+    (values ok detail via)))
 
 (defclass artifact-link-button (ui-button) ()
   (:default-initargs :min-w 80 :weight 1 :font :mono-small))

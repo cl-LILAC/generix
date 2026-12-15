@@ -1249,6 +1249,9 @@ and return the event plist, :IGNORED for traffic the companion skips, or
           ;; An unanswered request can no longer complete; let the user retry.
           (let ((daemon (endpoint-daemon endpoint)))
             (when daemon
+              (dolist (terminal (side2-daemon-terminals daemon))
+                (setf (side2-terminal-attention-p terminal) nil
+                      (side2-terminal-unread-p terminal) nil))
               (dolist (prompt (side2-daemon-prompts daemon))
                 (when (eq (side2-prompt-status prompt) :answering)
                   (setf (side2-prompt-status prompt) :open)))

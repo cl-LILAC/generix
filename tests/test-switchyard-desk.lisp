@@ -162,6 +162,164 @@
                          (null ok5) (stringp r5)
                          (= 3 (length opened)))))))))))))
 
+(defun %make-fake-executable (dir name &key (mode #o755))
+  (let ((path (namestring (merge-pathnames name dir))))
+    (with-open-file (out path :direction :output :if-exists :supersede)
+      (format out "#!/bin/sh~%exit 0~%"))
+    (sb-posix:chmod path mode)
+    path))
+
+(defun browser-launch-and-nyxt-tests (home)
+  (let ((url "https://switchyard.watson.lan:8712/artifacts/art-board/"))
+    ;; 1. Live Nyxt Unix socket detection even when nyxt-connected-p is NIL
+    (let* ((sock-path (format nil "/tmp/gx-sy-nyxt-~D-~D.sock"
+                              (sb-posix:getpid) (random 1000000)))
+           (listener (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
+      (unwind-protect
+           (progn
+             (ignore-errors (sb-posix:unlink sock-path))
+             (sb-bsd-sockets:socket-bind listener sock-path)
+             (sb-bsd-sockets:socket-listen listener 2)
+             (check "%socket-exists-p detects real Unix domain sockets and rejects directories/missing paths"
+               (and (sy::%socket-exists-p sock-path)
+                    (not (sy::%socket-exists-p (namestring home)))
+                    (not (sy::%socket-exists-p "/tmp/gx-sy-definitely-missing.sock"))))
+             (let* ((transport-call nil)
+                    (spawned nil)
+                    (prev-status generix.nyxt-bridge::*status*)
+                    (prev-job generix.nyxt-bridge::*job*)
+                    (prev-queue generix.nyxt-bridge::*queue*)
+                    (generix.nyxt-bridge:*nyxt-endpoint* nil)
+                    (generix.nyxt-bridge:*nyxt-socket-path* sock-path)
+                    (generix.nyxt-bridge:*nyxt-transport*
+                      (lambda (ep op src)
+                        (setf transport-call (list ep op src))
+                        "(\"ok\")"))
+                    (sy:*switchyard-spawn-fn*
+                      (lambda (prog args) (setf spawned (list prog args)) t)))
+               (unwind-protect
+                    (progn
+                      (setf generix.nyxt-bridge::*status* :initial
+                            generix.nyxt-bridge::*job* nil
+                            generix.nyxt-bridge::*queue* nil)
+                      (check "%nyxt-bridge-reachable-p returns T for live Unix socket even when nyxt-connected-p is NIL"
+                        (and (not (generix.nyxt-bridge:nyxt-connected-p))
+                             (sy::%nyxt-bridge-reachable-p)))
+                      (multiple-value-bind (ok out-url via) (sy:default-open-artifact-url url)
+                        (loop repeat 200
+                              until transport-call
+                              do (sleep 0.005))
+                        (check "default-open-artifact-url routes via nyxt-open-url when socket exists and returns via=\"Nyxt\""
+                          (and ok
+                               (equal out-url url)
+                               (equal via "Nyxt")
+                               (null spawned)
+                               (equal sock-path (first transport-call))
+                               (eq :open (second transport-call))
+                               (search url (third transport-call))))))
+                 (setf generix.nyxt-bridge::*status* prev-status
+                       generix.nyxt-bridge::*job* prev-job
+                       generix.nyxt-bridge::*queue* prev-queue))))
+        (ignore-errors (sb-bsd-sockets:socket-close listener))
+        (ignore-errors (sb-posix:unlink sock-path))))
+
+    ;; 2. Browser resolution + /usr/bin/env WAYLAND_DISPLAY=... via build-desktop-env-args
+    (let* ((bin-all (merge-pathnames "bin-all/" home))
+           (bin-xdg (merge-pathnames "bin-xdg/" home))
+           (dir-entry (merge-pathnames "dir-not-exec/" bin-all))
+           (prev-disp (generix.session::session-display-name *session*)))
+      (ensure-directories-exist bin-all)
+      (ensure-directories-exist bin-xdg)
+      (ensure-directories-exist dir-entry)
+      (let ((nyxt-bin (%make-fake-executable bin-all "nyxt"))
+            (xdg-bin (%make-fake-executable bin-all "xdg-open"))
+            (ff-bin (%make-fake-executable bin-all "firefox"))
+            (xdg-only-bin (%make-fake-executable bin-xdg "xdg-open"))
+            (noexec-bin (%make-fake-executable bin-all "noexec" :mode #o644)))
+        (declare (ignore xdg-bin noexec-bin))
+        (unwind-protect
+             (progn
+               (setf (generix.session::session-display-name *session*) "wayland-test-9")
+             (let ((generix.nyxt-bridge:*nyxt-endpoint* nil)
+                   (generix.nyxt-bridge:*nyxt-socket-path* "/tmp/gx-sy-missing-nyxt.sock")
+                   (generix.nyxt-bridge::*status* :offline))
+               (check "%find-executable-on-path rejects directories and non-executable files"
+                 (let ((sy::*switchyard-path-env* (namestring bin-all)))
+                   (and (equal nyxt-bin (sy::%find-executable-on-path "nyxt"))
+                        (null (sy::%find-executable-on-path "dir-not-exec"))
+                        (null (sy::%find-executable-on-path "noexec")))))
+
+               ;; Priority: nyxt beats xdg-open when $BROWSER is unset
+               (let* ((spawned nil)
+                      (sy::*switchyard-path-env* (namestring bin-all))
+                      (sy::*switchyard-browser-env* nil)
+                      (sy:*switchyard-browser-command* nil)
+                      (sy:*switchyard-spawn-fn* (lambda (p a) (setf spawned (list p a)) t)))
+                 (multiple-value-bind (ok out-url via) (sy:default-open-artifact-url url)
+                   (check "default-open-artifact-url launches nyxt via /usr/bin/env with WAYLAND_DISPLAY"
+                     (and ok
+                          (equal out-url url)
+                          (equal via "nyxt")
+                          (equal "/usr/bin/env" (first spawned))
+                          (member "WAYLAND_DISPLAY=wayland-test-9" (second spawned) :test #'string=)
+                          (member "MOZ_ENABLE_WAYLAND=1" (second spawned) :test #'string=)
+                          (equal (list nyxt-bin url) (last (second spawned) 2))))))
+
+               ;; $BROWSER overrides nyxt (splitting first word when flags are present)
+               (let* ((spawned nil)
+                      (sy::*switchyard-path-env* (namestring bin-all))
+                      (sy::*switchyard-browser-env* "firefox --new-tab")
+                      (sy:*switchyard-browser-command* nil)
+                      (sy:*switchyard-spawn-fn* (lambda (p a) (setf spawned (list p a)) t)))
+                 (multiple-value-bind (ok out-url via) (sy:default-open-artifact-url url)
+                   (check "default-open-artifact-url honors $BROWSER ahead of nyxt with desktop Wayland env"
+                     (and ok
+                          (equal out-url url)
+                          (equal via "firefox")
+                          (equal "/usr/bin/env" (first spawned))
+                          (member "WAYLAND_DISPLAY=wayland-test-9" (second spawned) :test #'string=)
+                          (equal (list ff-bin url) (last (second spawned) 2))))))
+
+               ;; Fallback to xdg-open when nyxt and $BROWSER are absent
+               (let* ((spawned nil)
+                      (sy::*switchyard-path-env* (namestring bin-xdg))
+                      (sy::*switchyard-browser-env* nil)
+                      (sy:*switchyard-browser-command* nil)
+                      (sy:*switchyard-spawn-fn* (lambda (p a) (setf spawned (list p a)) t)))
+                 (multiple-value-bind (ok out-url via) (sy:default-open-artifact-url url)
+                   (check "default-open-artifact-url falls back to xdg-open with WAYLAND_DISPLAY env"
+                     (and ok
+                          (equal out-url url)
+                          (equal via "xdg-open")
+                          (equal "/usr/bin/env" (first spawned))
+                          (equal (list xdg-only-bin url) (last (second spawned) 2))))))
+
+               ;; Explicit *switchyard-browser-command* override (absolute path)
+               (let* ((spawned nil)
+                      (sy::*switchyard-path-env* (namestring bin-xdg))
+                      (sy::*switchyard-browser-env* nil)
+                      (sy:*switchyard-browser-command* ff-bin)
+                      (sy:*switchyard-spawn-fn* (lambda (p a) (setf spawned (list p a)) t)))
+                 (multiple-value-bind (ok out-url via) (sy:default-open-artifact-url url)
+                   (check "default-open-artifact-url honors explicit *switchyard-browser-command* override"
+                     (and ok
+                          (equal out-url url)
+                          (equal via "firefox")
+                          (equal (list ff-bin url) (last (second spawned) 2))))))
+
+               ;; Missing-browser actionable error message
+               (let* ((spawned nil)
+                      (sy::*switchyard-path-env* "")
+                      (sy::*switchyard-browser-env* nil)
+                      (sy:*switchyard-browser-command* nil)
+                      (sy:*switchyard-spawn-fn* (lambda (p a) (setf spawned (list p a)) t)))
+                 (multiple-value-bind (ok reason) (sy:default-open-artifact-url url)
+                   (check "default-open-artifact-url returns explicit error when no browser binary exists"
+                     (and (null ok)
+                          (null spawned)
+                          (equal "No browser found (install nyxt, xdg-open, or set $BROWSER)" reason)))))))
+        (setf (generix.session::session-display-name *session*) prev-disp))))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; 2. Standalone Switchyard Desk Interactive Click & Link Bar Tests
 ;;; ---------------------------------------------------------------------------
@@ -413,6 +571,7 @@
                (if capture-p
                    (capture-fleet-artifacts-screenshot capture-dir)
                    (progn
+                     (browser-launch-and-nyxt-tests home)
                      (standalone-desk-tests)
                      (embedded-view-and-idle-tests))))
           (ignore-errors (destroy-desktop-session *session*)))))))

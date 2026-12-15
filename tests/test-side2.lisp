@@ -4102,11 +4102,11 @@ gets both the next time it refreshes, as one left open across reload-generix doe
     (ui-rebuild-children main (remove (gethash :hosts-bar widgets) (ui-children main)))
     (ui-rebuild-children outer (list scroll (second (ui-children outer))))
     (ui-rebuild-children toolbar (remove-if (lambda (n)
-                                              (member (ui-id n) '(:nav-toggle :sync-activities
+                                              (member (ui-id n) '(:nav-toggle :side2-find-btn :sync-activities
                                                                   :hosts-toggle :compact-toggle)))
                                             (ui-children toolbar)))
     (dolist (id '(:hosts-bar :hosts :host-name :host-add :host-reconnect :host-disconnect
-                  :nav-toggle :sync-activities :hosts-toggle :compact-toggle :host-status
+                  :nav-toggle :side2-find-btn :sync-activities :hosts-toggle :compact-toggle :host-status
                   :view-bar :view-selector :view-menu :scope-bar :scope-label :scope-clear
                   :view-opt-terminal :view-opt-chat :view-opt-agents :view-opt-reviewer
                   :view-opt-status :view-opt-prompts
@@ -4507,9 +4507,33 @@ hunks, one that a second Generix image accepts and one it refuses."
             (> (file-length in) 4096))))
       (mc:clear-side2-scope *app*)
       ;; Capture Moshi-style Chat view with Antigravity Markdown/code/diff, collapsible tool cards,
+      ;; thinking card, real decoded inline PNG image, FIND toolbar button, Unread (1) sidebar section,
       ;; Prompt Minimap rail, contextual header, larger readable left tree, and + SPACE in LAYOUT.
       (let* ((d (daemon))
-             (t1 (side2-find-terminal d 1)))
+             (t1 (side2-find-terminal d 1))
+             (preview-path (namestring (merge-pathnames "side2-capture-preview.png"
+                                                        (uiop:ensure-directory-pathname *directory*)))))
+        ;; Generate a crisp 160x80 RGBA PNG with gradient + border for inline image showcase
+        (let* ((pw 160) (ph 80)
+               (rgba (make-array (* 4 pw ph) :element-type '(unsigned-byte 8))))
+          (dotimes (py ph)
+            (dotimes (px pw)
+              (let* ((off (* 4 (+ px (* py pw))))
+                     (border (or (< px 3) (>= px (- pw 3)) (< py 3) (>= py (- ph 3))))
+                     (grid (or (zerop (mod px 16)) (zerop (mod py 16)))))
+                (cond
+                  (border
+                   (setf (aref rgba off) 245 (aref rgba (+ off 1)) 158
+                         (aref rgba (+ off 2)) 11 (aref rgba (+ off 3)) 255))
+                  (grid
+                   (setf (aref rgba off) 139 (aref rgba (+ off 1)) 92
+                         (aref rgba (+ off 2)) 246 (aref rgba (+ off 3)) 255))
+                  (t
+                   (setf (aref rgba off) (min 255 (+ 24 (floor (* px 140) pw)))
+                         (aref rgba (+ off 1)) (min 255 (+ 40 (floor (* py 160) ph)))
+                         (aref rgba (+ off 2)) (min 255 (+ 110 (floor (* (- pw px) 130) pw)))
+                         (aref rgba (+ off 3)) 255))))))
+          (generix.image:write-rgba-png preview-path rgba pw ph))
         (mock-set-agent *mock* 1 +working+ "claude" "Polishing Side2" "hook")
         (mock-set-agent *mock* 2 +blocked+ "codex" "Needs approval to deploy" "hook")
         (mock-terminal-status *mock* 3 0 1 1 -1)
@@ -4525,43 +4549,51 @@ hunks, one that a second Generix image accepts and one it refuses."
                                     (>= (length (mc::chat-messages-data *app*)) 3))))
         (mock-push-transcript
          *mock* "/tmp/mock-claude-1.jsonl"
-         "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>Upgrade Side2 Chat to Moshi style and enlarge the sidebar tree in apps/side2/side2-ui.lisp:392</USER_REQUEST>\"}")
+         "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>Upgrade Side2 Chat with inline PNG images, thinking cards, fuzzy finder, and Unread sidebar in apps/side2/side2-ui.lisp:392</USER_REQUEST>\"}")
         (mock-push-transcript
          *mock* "/tmp/mock-claude-1.jsonl"
-         "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-high\",\"content\":\"## Moshi Rich Markdown\\nHere is **bold**, *italic*, `inline-code`, ~~old~~, and [side2-chat-ui.lisp](file:///apps/side2/side2-chat-ui.lisp#L10).\\n\\n- [x] Rich **inline** spans with `chat-rich-text`\\n- [ ] Multi-line **auto-expanding** composer\\n1. Numbered step one\\n\\n> Blockquote with `code` and **emphasis** inside.\\n\\n| Widget | Purpose | Status |\\n| --- | --- | --- |\\n| chat-rich-text | Bold, code pills & links | Ready |\\n| chat-md-table | Bordered GFM tables | Ready |\\n| chat-composer-input | Auto-expanding input | Ready |\\n\\n```diff\\n@@ -12,2 +12,3 @@\\n- (old-chat-badge msg)\\n+ (build-moshi-chat-message-widget msg)\\n+ (chat-minimap-rail scroll)\\n```\",\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"\\\"apps/side2/side2-ui.lisp\\\"\"}},{\"name\":\"edit_file\",\"args\":{\"Path\":\"\\\"apps/side2/side2-chat-ui.lisp\\\"\",\"Target\":\"\\\"(old-chat-badge msg)\\\"\",\"Replacement\":\"\\\"(build-moshi-chat-message-widget msg)\\\"\"}}]}")
+         (format nil "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-high\",\"thinking\":\"Checking inline BGRA32 blit clip bounds and Unread sidebar tree state before rendering.\",\"content\":\"## Moshi Chat v3\\nHere is **bold**, *italic*, `inline-code`, and a decoded inline PNG preview:\\n\\n![Render Preview](~A)\\n\\n```diff\\n@@ -12,2 +12,3 @@\\n- (old-chat-badge msg)\\n+ (build-moshi-chat-message-widget msg)\\n+ (chat-inline-image spec)\\n```\",\"tool_calls\":[{\"name\":\"edit_file\",\"args\":{\"Path\":\"\\\"apps/side2/side2-chat-ui.lisp\\\"\",\"Target\":\"\\\"(old-chat-badge msg)\\\"\",\"Replacement\":\"\\\"(build-moshi-chat-message-widget msg)\\\"\"}}]}"
+                 preview-path))
         (mock-push-transcript
          *mock* "/tmp/mock-claude-1.jsonl"
-         "{\"type\":\"GENERIC\",\"source\":\"MODEL\",\"status\":\"DONE\",\"output\":\"Read 120 lines cleanly\"}")
+         "{\"type\":\"GENERIC\",\"source\":\"MODEL\",\"status\":\"DONE\",\"output\":\"Decoded 160x80 PNG at 0 B idle\"}")
         (mock-push-transcript
          *mock* "/tmp/mock-claude-1.jsonl"
          "{\"type\":\"CHECKPOINT\"}")
         (wait-until "capture agy messages ingested"
                     (lambda () (>= (length (mc::chat-messages-data *app*)) 8)))
-        ;; Expand the edit_file tool card so the capture shows both collapsed & expanded tool cards with mini-diff!
+        ;; Expand the thinking card and edit_file tool card so the capture showcases all 4 features cleanly!
         (let* ((box (find-id :chat-messages))
+               (think-card (find-if (lambda (kid) (typep kid 'mc:chat-thinking-card))
+                                    (ui-children box)))
                (edit-card (find-if (lambda (kid)
                                      (and (typep kid 'mc:chat-tool-card)
                                           (string-equal "edit_file"
                                                         (mc:chat-message-tool-name
                                                          (mc::tool-card-message kid)))))
                                    (ui-children box))))
+          (when think-card
+            (mc:toggle-chat-thinking-card think-card t))
           (when edit-card
             (mc:toggle-chat-tool-card edit-card t)))
         (loop repeat 10 do (pump) (sleep .02))
-        ;; Populate a 3-line draft in the auto-expanding composer so the capture shows vertical growth!
+        ;; Populate a 2-line draft in the auto-expanding composer so the capture shows vertical growth!
         (let ((cin (find-id :chat-input)))
           (when cin
             (setf (ui-value cin)
-                  (format nil "Stack multi-line thoughts cleanly:~%- Shift+Enter inserts a newline~%- Long lines wrap & grow vertically"))
+                  (format nil "Press Ctrl+K or FIND to jump across threads.~%Inline PNG + Thinking + Unread ready!"))
             (ui-focus (ui-app-root *app*) cin)
             (pump 4)))
         (save-capture "build/side2-chat-dots.png")
         (let ((cin (find-id :chat-input)))
           (when cin (setf (ui-value cin) "") (pump 2)))
-        (check "Captured Moshi Chat view, readable status-glyph tree, and + SPACE layout to build/side2-chat-dots.png"
+        (check "Captured Moshi Chat v3 (inline PNG, thinking card, Unread tree, FIND button) to build/side2-chat-dots.png"
           (and (eq :chat (mc:side2-active-view *app*))
                (eq :blocked (mc:side2-node-status-dot (side2-find-tab d 1)))
                (eq :done-unread (mc:side2-node-status-dot (side2-find-tab d 3)))
+               (plusp (length (mc:side2-unread-terminals)))
+               (ui-visible-p (find-id :side2-find-btn))
+               (ui-visible-p (find-id :chat-thinking-toggle))
                (ui-visible-p (find-id :layout-add-space))
                (typep (find-id :chat-minimap) 'mc:chat-minimap-rail)
                (with-open-file (in "build/side2-chat-dots.png" :element-type '(unsigned-byte 8))
@@ -5392,6 +5424,319 @@ hunks, one that a second Generix image accepts and one it refuses."
       (dismiss-notification :all)
       (pump 3))))
 
+(defun %test-encode-base64 (octets)
+  "Pure-CL base64 encoder helper for test fixtures."
+  (let* ((alpha "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+         (n (length octets)))
+    (with-output-to-string (out)
+      (loop for i from 0 below n by 3 do
+        (let* ((b0 (aref octets i))
+               (b1 (if (< (+ i 1) n) (aref octets (+ i 1)) 0))
+               (b2 (if (< (+ i 2) n) (aref octets (+ i 2)) 0))
+               (triple (logior (ash b0 16) (ash b1 8) b2)))
+          (write-char (char alpha (logand #x3F (ash triple -18))) out)
+          (write-char (char alpha (logand #x3F (ash triple -12))) out)
+          (write-char (if (< (+ i 1) n) (char alpha (logand #x3F (ash triple -6))) #\=) out)
+          (write-char (if (< (+ i 2) n) (char alpha (logand #x3F triple)) #\=) out))))))
+
+(defun %make-test-rgba (w h r g b &optional (a 255))
+  (let ((buf (make-array (* 4 w h) :element-type '(unsigned-byte 8))))
+    (dotimes (i (* w h) buf)
+      (let ((off (* 4 i)))
+        (setf (aref buf off) r
+              (aref buf (+ off 1)) g
+              (aref buf (+ off 2)) b
+              (aref buf (+ off 3)) a)))))
+
+(defun side2-chat-v3-tests ()
+  "Comprehensive tests for:
+  1) Inline image decoding/caching/rendering (base64 PNG, local file, agy media, Claude image, Markdown, fallback),
+  2) Thinking cards across agy/Claude/Codex + THINK (N) toggle,
+  3) Inline fuzzy finder (FIND button, Ctrl+K, ranking, Up/Down/Enter jump, Escape close),
+  4) Unread section in left sidebar tree (auto-expand, green lambda, click-to-jump & clear, disappear when empty),
+  5) 0 B idle allocation gate with images, thinking cards, and Unread section active."
+  ;; --- 1. Pure parsing & widget unit tests for inline images & thinking ---
+  (let* ((small-png (generix.image:encode-rgba-png (%make-test-rgba 24 16 40 200 120 255) 24 16))
+         (small-b64 (%test-encode-base64 small-png))
+         (wide-png (generix.image:encode-rgba-png (%make-test-rgba 880 440 20 120 240 200) 880 440))
+         (wide-b64 (%test-encode-base64 wide-png))
+         (disk-path (namestring (merge-pathnames "chat-v3-test.png"
+                                                 (uiop:ensure-directory-pathname *directory*))))
+         (missing-path (namestring (merge-pathnames "chat-v3-does-not-exist.png"
+                                                    (uiop:ensure-directory-pathname *directory*)))))
+    (generix.image:write-rgba-png disk-path (%make-test-rgba 32 20 220 90 40 255) 32 20)
+    ;; Base64 round-trip & PNG decode
+    (let* ((decoded (mc::%decode-base64-octets small-b64))
+           (b64-img (mc::make-chat-inline-image
+                     (list :kind :base64 :data small-b64 :alt "Tiny" :mime "image/png")))
+           (wide-img (mc::make-chat-inline-image
+                      (list :kind :base64 :data wide-b64 :alt "Wide" :mime "image/png")))
+           (disk-img (mc::make-chat-inline-image
+                      (list :kind :path :path disk-path :alt "Disk" :mime "image/png")))
+           (miss-img (mc::make-chat-inline-image
+                      (list :kind :path :path missing-path :alt "Missing" :mime "image/png")))
+           (remote-img (mc::make-chat-inline-image
+                        (list :kind :path :path "https://example.com/pic.png" :alt "Remote" :mime "image/png")))
+           (bad-b64-img (mc::make-chat-inline-image
+                         (list :kind :base64 :data "!!!not-base64!!!" :alt "Corrupt" :mime "image/png"))))
+      (multiple-value-bind (sw sh sdw sdh) (mc:chat-inline-image-dimensions b64-img)
+        (multiple-value-bind (ww wh wdw wdh) (mc:chat-inline-image-dimensions wide-img)
+          (multiple-value-bind (dw dh) (mc:chat-inline-image-dimensions disk-img)
+            (check "Inline image decodes base64 PNG & local PNG, scales wide images preserving aspect ratio, and degrades safely on missing/remote/bad data"
+              (and (= (length decoded) (length small-png))
+                   (mc:chat-inline-image-loaded-p b64-img)
+                   (= sw 24) (= sh 16) (= sdw 24) (= sdh 16)
+                   (mc:chat-inline-image-loaded-p wide-img)
+                   (= ww 880) (= wh 440) (= wdw 440) (= wdh 220)
+                   (mc:chat-inline-image-loaded-p disk-img)
+                   (= dw 32) (= dh 20)
+                   (not (mc:chat-inline-image-loaded-p miss-img))
+                   (not (mc:chat-inline-image-loaded-p remote-img))
+                   (not (mc:chat-inline-image-loaded-p bad-b64-img))
+                   (search "unavailable" (mc::inline-image-placeholder miss-img)))))))
+      ;; Clicking a local file chat-inline-image invokes *side2-open-file-fn*
+      (let* ((opened nil)
+             (mc:*side2-open-file-fn* (lambda (p l c) (setf opened (list p l c)))))
+        (ui-handle-pointer disk-img :press 10 10 272 0)
+        (check "Clicking local chat-inline-image opens its path via *side2-open-file-fn*"
+          (and opened (string= disk-path (first opened))))))
+    ;; JSONL parsing: Antigravity media + thinking, Claude image + thinking, Codex reasoning
+    (let* ((jsonl
+             (format nil
+                     "~A~%~A~%~A~%~A~%~A~%~A~%~A~%~A"
+                     (format nil "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>Inspect shot</USER_REQUEST>\",\"media\":[{\"mime_type\":\"image/png\",\"uri\":\"file://~A\"}]}" disk-path)
+                     "{\"type\":\"THINKING\",\"summary\":\"Comparing pixel buffers first.\"}"
+                     (format nil "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-pro\",\"thinking\":\"Step 1: verify layout.\",\"content\":\"Looks good!\",\"media\":[{\"mime_type\":\"image/png\",\"uri\":\"data:image/png;base64,~A\"}],\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"\\\"/tmp/a.png\\\"\"}}]}" small-b64)
+                     (format nil "{\"type\":\"VIEW_FILE\",\"source\":\"MODEL\",\"status\":\"DONE\",\"output\":\"ok\",\"media\":[{\"mime_type\":\"image/png\",\"uri\":\"~A\"}]}" disk-path)
+                     (format nil "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Claude screenshot\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"~A\"}},{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"file://~A\"}}]}}" small-b64 disk-path)
+                     "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-opus\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Tracing Claude chain of thought.\"},{\"type\":\"text\",\"text\":\"Claude answer.\"}]}}"
+                     "{\"type\":\"response_item\",\"payload\":{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Codex reasoning summary.\"}]}}"
+                     "{\"type\":\"response_item\",\"payload\":{\"type\":\"reasoning\",\"summary\":\"Codex plain summary.\"}}"))
+           (msgs (mc:parse-transcript-jsonl jsonl))
+           (thinks (remove-if-not (lambda (m) (eq :thinking (mc:chat-message-role m))) msgs))
+           (tools (remove-if-not (lambda (m) (eq :tool (mc:chat-message-role m))) msgs))
+           (agy-user (first msgs))
+           (claude-user (find-if (lambda (m) (and (eq :user (mc:chat-message-role m))
+                                                  (search "Claude screenshot" (mc:chat-message-text m))))
+                                 msgs)))
+      (check "JSONL parser extracts agy/Claude/Codex thinking blocks and agy/Claude/tool-step images"
+        (and (= 5 (length thinks))
+             (search "Comparing pixel buffers" (mc:chat-message-text (first thinks)))
+             (search "Step 1: verify layout" (mc:chat-message-text (second thinks)))
+             (search "Tracing Claude" (mc:chat-message-text (third thinks)))
+             (search "Codex reasoning summary" (mc:chat-message-text (fourth thinks)))
+             (search "Codex plain summary" (mc:chat-message-text (fifth thinks)))
+             ;; agy PLANNER_RESPONSE.thinking precedes its assistant message
+             (< (position (second thinks) msgs)
+                (position-if (lambda (m) (and (eq :assistant (mc:chat-message-role m))
+                                              (search "Looks good!" (mc:chat-message-text m))))
+                             msgs))
+             ;; Images attached to agy USER_INPUT, agy tool-step, and Claude user message
+             (= 1 (length (mc:chat-message-images agy-user)))
+             (eq :path (getf (first (mc:chat-message-images agy-user)) :kind))
+             (= 1 (length tools))
+             (= 1 (length (mc:chat-message-images (first tools))))
+             claude-user
+             (= 2 (length (mc:chat-message-images claude-user)))
+             (eq :base64 (getf (first (mc:chat-message-images claude-user)) :kind))
+             (eq :path (getf (second (mc:chat-message-images claude-user)) :kind)))))
+    ;; Markdown inline image extraction (and ignoring inline code)
+    (let* ((md (format nil "Before~%![Chart](~A)~%Literal `![ignored](~A)` here~%![URI](file://~A)"
+                       disk-path disk-path disk-path))
+           (widgets (mc::%build-moshi-markdown-widgets md))
+           (img-widgets (remove-if-not (lambda (w) (typep w 'mc:chat-inline-image)) widgets)))
+      (check "Markdown inline image parser emits chat-inline-image for path and file:// while skipping backtick code"
+        (and (= 2 (length img-widgets))
+             (every #'mc:chat-inline-image-loaded-p img-widgets))))
+
+    ;; --- 2. Live Mission Control tests: Unread tree, Thinking cards + THINK(N), Images, Fuzzy Finder, 0 B idle ---
+    (let* ((vmock (mock-start (socket-path "v3") *revision* 8010))
+           (*mock* vmock)
+           (*endpoint* (side2-connect :socket-path (socket-path "v3")
+                                      :name "v3" :backoff-min-ms 20 :backoff-max-ms 200)))
+      (unwind-protect
+           (progn
+             (wait-until "v3 mock connected" #'connected-and-synced-p)
+             (pump 4)
+             (let* ((d (daemon))
+                    (t1 (side2-find-terminal d 1))
+                    (t2 (side2-find-terminal d 2))
+                    (t3 (side2-find-terminal d 3))
+                    (tab1 (side2-find-tab d 1)))
+               ;; Set up distinct states: t1 working, t2 blocked, t3 unread!
+               (mock-set-agent *mock* 1 +working+ "claude" "Building images" "hook")
+               (mock-set-agent *mock* 2 +blocked+ "codex" "Needs review" "hook")
+               (mock-terminal-status *mock* 3 0 1 1 -1)
+               (wait-until "v3 states synced"
+                           (lambda () (and (eq :blocked (side2-agent-state (agent 2)))
+                                           (side2-terminal-unread-p t3))))
+               (mc:side2-rename-terminal t1 "Alpha Renderer" :sync-tab nil)
+               (mc:side2-rename-terminal t2 "Bravo Reviewer" :sync-tab nil)
+               (mc:side2-rename-terminal t3 "Gamma Unread" :sync-tab nil)
+               (pump 3)
+
+               ;; --- Deliverable 4: Unread section in left sidebar tree ---
+               (let* ((tree (find-id :tree))
+                      (rows (ui-rows tree))
+                      (top (first rows))
+                      (sec (first top))
+                      (entries (cddr top))
+                      (entry (first (first entries))))
+                 (check "Unread section appears auto-expanded at top of left tree with green lambda glyphs"
+                   (and (= 1 (length (mc:side2-unread-terminals)))
+                        (eq t3 (first (mc:side2-unread-terminals)))
+                        (typep sec 'mc:side2-unread-section)
+                        (string= "Unread (1)" (second top))
+                        (member sec (generix.ui::tree-expanded tree) :test #'eq)
+                        (eq :done-unread (mc:side2-node-status-dot sec))
+                        (typep entry 'mc:side2-unread-entry)
+                        (eq t3 (mc:unread-entry-terminal entry))
+                        (eq :done-unread (mc:side2-node-status-dot entry))
+                        (search "Gamma Unread" (second (first entries)))))
+                 ;; Clicking *side2-unread-section* does not corrupt layout-target or scope-target
+                 (setf (mc::layout-target *app*) tab1)
+                 (mc::pick-tree-row *app* sec)
+                 (pump 2)
+                 (check "Clicking Unread section header leaves layout-target intact"
+                   (eq tab1 (mc::layout-target *app*)))
+
+                 ;; Switch to Chat mode on t1 first to test thinking + images + 0 B idle while t3 is STILL unread!
+                 (setf (ui-selected-index (find-id :tabs)) mc::*terminal-tab*
+                       (mc::term-choice *app*) t1)
+                 (mc::refresh-terminal *app*)
+                 (mc:set-side2-terminal-view-mode *app* :chat)
+                 (wait-until "v3 chat ready"
+                             (lambda () (and (stringp (mc::chat-watch-path *app*))
+                                             (>= (length (mc::chat-messages-data *app*)) 3))))
+                 (mock-push-transcript
+                  *mock* "/tmp/mock-claude-1.jsonl"
+                  (format nil "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon\",\"thinking\":\"First thought block with several analytical words.\",\"content\":\"See inline PNG below:\\n![InlineShot](~A)\"}" disk-path))
+                 (mock-push-transcript
+                  *mock* "/tmp/mock-claude-1.jsonl"
+                  "{\"type\":\"THINKING\",\"summary\":\"Second thought block verifying toggle-all.\"}")
+                 (wait-until "v3 thinking & image ingested"
+                             (lambda ()
+                               (>= (count-if (lambda (m) (eq :thinking (mc:chat-message-role m)))
+                                             (mc::chat-messages-data *app*))
+                                   2)))
+                 (pump 4)
+                 (let* ((box (find-id :chat-messages))
+                        (tcards (remove-if-not (lambda (k) (typep k 'mc:chat-thinking-card))
+                                               (ui-children box)))
+                        (think-btn (find-id :chat-thinking-toggle))
+                        (has-img (some (lambda (k)
+                                         (and (typep k 'mc::chat-message-card)
+                                              (some (lambda (sub)
+                                                      (and (typep sub 'mc:chat-inline-image)
+                                                           (mc:chat-inline-image-loaded-p sub)))
+                                                    (ui-children k))))
+                                       (ui-children box))))
+                   (check "Thinking cards start collapsed, THINK (2) button is visible, and inline PNG rendered in chat card"
+                     (and (= 2 (length tcards))
+                          (not mc:*chat-thinking-default-expanded-p*)
+                          (every (lambda (c) (not (mc:chat-thinking-card-expanded-p c))) tcards)
+                          think-btn
+                          (ui-visible-p think-btn)
+                          (ui-enabled-p think-btn)
+                          (string= "THINK (2) ▾" (ui-label-text think-btn))
+                          has-img))
+                   ;; Click first thinking header -> dismiss blocked-agent toast, scroll into viewport & click!
+                   (dismiss-notification :all)
+                   (let* ((scroll (find-id :chat-scroll))
+                          (hdr (mc::thinking-card-header (first tcards)))
+                          (target-y (max 0 (+ (ui-scroll-y scroll)
+                                              (- (ui-y hdr) (ui-y scroll) 12)))))
+                     (ui-scroll-to scroll :y target-y)
+                     (pump 2)
+                     (click hdr)
+                     (pump 3))
+                   (check "Clicking chat-thinking-header expands that card and updates THINK header toggle"
+                     (and (mc:chat-thinking-card-expanded-p (first tcards))
+                          (not (mc:chat-thinking-card-expanded-p (second tcards)))
+                          (string= "THINK (2) ▴" (ui-label-text think-btn))))
+                   ;; chat-toggle-all-thinking expands all, then collapses all!
+                   (mc:chat-toggle-all-thinking *app* t)
+                   (pump 2)
+                   (check "chat-toggle-all-thinking expands all thinking cards"
+                     (every #'mc:chat-thinking-card-expanded-p tcards))
+                   (mc:chat-toggle-all-thinking *app* nil)
+                   (pump 2)
+                   (check "chat-toggle-all-thinking collapses all thinking cards and resets button to ▾"
+                     (and (every (lambda (c) (not (mc:chat-thinking-card-expanded-p c))) tcards)
+                          (string= "THINK (2) ▾" (ui-label-text think-btn))))
+
+                   ;; --- 0 B Idle Allocation Gate with Images + Thinking + Unread Section! ---
+                   (idle-allocation-test "Side2 Chat v3 with inline PNG image, thinking cards, and Unread tree section")
+
+                   ;; --- Deliverable 3: Inline Fuzzy Finder ---
+                   (let* ((empty-cands (mc:side2-finder-candidates ""))
+                          (by-name (mc:side2-finder-candidates "bravo"))
+                          (by-harness (mc:side2-finder-candidates "codex"))
+                          (by-space (mc:side2-finder-candidates "generix"))
+                          (by-status (mc:side2-finder-candidates "unread"))
+                          (find-btn (find-id :side2-find-btn)))
+                     (check "side2-finder-candidates ranks blocked > unread > working and matches name, harness, space, and status"
+                       (and (>= (length empty-cands) 3)
+                            (eq t2 (getf (first empty-cands) :terminal))
+                            (eq t3 (getf (second empty-cands) :terminal))
+                            (eq t1 (getf (third empty-cands) :terminal))
+                            (eq t2 (getf (first by-name) :terminal))
+                            (eq t2 (getf (first by-harness) :terminal))
+                            (plusp (length by-space))
+                            (eq t3 (getf (first by-status) :terminal))
+                            find-btn
+                            (ui-visible-p find-btn)))
+                     ;; Clicking FIND button opens finder and focuses input
+                     (click find-btn)
+                     (pump 3)
+                     (check "Clicking FIND opens fuzzy finder overlay and focuses :side2-finder-input"
+                       (and (mc:side2-finder-open-p *app*)
+                            (eq (find-id :side2-finder-input) (ui-focused-node (ui-app-root *app*)))))
+                     ;; Escape closes finder cleanly
+                     (key #xff1b 0)
+                     (pump 3)
+                     (check "Pressing Escape closes fuzzy finder cleanly"
+                       (not (mc:side2-finder-open-p *app*)))
+                     ;; Ctrl+K opens finder from Chat composer!
+                     (mc::focus-chat-input *app*)
+                     (pump 2)
+                     (key #x6b 4) ; Ctrl+K
+                     (pump 3)
+                     (check "Ctrl+K opens fuzzy finder from Chat composer"
+                       (and (mc:side2-finder-open-p *app*)
+                            (eq (find-id :side2-finder-input) (ui-focused-node (ui-app-root *app*)))))
+                     ;; Down arrow selects second item (t3), Up returns to first (t2), Enter jumps to t2 preserving :chat!
+                     (let ((panel (find-id :side2-finder-panel)))
+                       (key #xff54 0) ; Down -> index 1
+                       (pump 2)
+                       (let ((after-down (mc::finder-panel-selected-index panel)))
+                         (key #xff52 0) ; Up -> index 0 (t2)
+                         (pump 2)
+                         (key #xff0d 0) ; Enter -> jump to t2!
+                         (pump 4)
+                         (check "Up/Down/Enter navigates fuzzy finder and jumps to matched terminal preserving :chat mode"
+                           (and (= 1 after-down)
+                                (not (mc:side2-finder-open-p *app*))
+                                (eq t2 (shown-term))
+                                (eq :chat (mc:side2-terminal-view-mode *app*))))))))
+
+                 ;; --- Clicking Unread entry jumps to t3 and clears Unread section! ---
+                 (mc::pick-tree-row *app* entry)
+                 (pump 4)
+                 (check "Clicking Unread entry jumps to unread terminal, clears it, and removes empty Unread section"
+                   (and (eq t3 (shown-term))
+                        (eq :chat (mc:side2-terminal-view-mode *app*))
+                        (null (mc:side2-unread-terminals))
+                        (not (typep (first (first (ui-rows tree))) 'mc:side2-unread-section)))))))
+        (ignore-errors (mc:close-side2-finder *app* :focus nil))
+        (ignore-errors (mc:set-side2-terminal-view-mode *app* :pty))
+        (ignore-errors (side2-disconnect-all))
+        (ignore-errors (mock-stop vmock))
+        (clrhash mc::*side2-names-table*)
+        (setf mc::*side2-names-loaded-path* :unloaded)
+        (dismiss-notification :all)
+        (pump 3)))))
+
 ;;; ---------------------------------------------------------------------------
 
 (defun cleanup ()
@@ -5465,6 +5810,7 @@ hunks, one that a second Generix image accepts and one it refuses."
                            (close-tests)
                            (side2-polish-live-tests)
                            (side2-moshi-ux-tests)
-                           (side2-terminal-rename-protocol-tests))))
+                           (side2-terminal-rename-protocol-tests)
+                           (side2-chat-v3-tests))))
                 (destroy-desktop-session *session*))))
        (cleanup)))))

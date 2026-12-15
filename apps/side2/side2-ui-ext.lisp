@@ -26,7 +26,15 @@
           *side2-notify-on-idle-p*
           side2-begin-add-space
           side2-cancel-add-space
-          side2-commit-add-space))
+          side2-commit-add-space
+          side2-unread-terminals
+          side2-unread-section
+          side2-unread-entry
+          unread-entry-terminal
+          side2-finder-candidates
+          side2-current-marginalia-context
+          side2-marginalia-signature
+          side2-focus-terminal-by-id))
 
 ;;; ===========================================================================
 ;;; 1. Antigravity (agy) JSONL Transcript Parser & Large Transcript Catch-Up
@@ -47,9 +55,9 @@
 (defparameter *agy-ignored-types*
   '("GENERIC" "RUN_COMMAND" "VIEW_FILE" "WRITE_TO_FILE" "REPLACE_FILE_CONTENT"
     "MULTI_REPLACE_FILE_CONTENT" "FIND_BY_NAME" "GREP_SEARCH" "LIST_DIR"
-    "EPHEMERAL_MESSAGE" "CONVERSATION_HISTORY" "THINKING" "REASONING"
+    "EPHEMERAL_MESSAGE" "CONVERSATION_HISTORY"
     "TASK_BOUNDARY" "NOTIFY_USER" "COMMAND_STATUS")
-  "Noisy Antigravity transcript step types ignored unless they carry status=ERROR.")
+  "Noisy Antigravity transcript step types ignored unless they carry status=ERROR or media.")
 
 (defun %trim-ws (s)
   (if (stringp s)
@@ -232,6 +240,232 @@
           (concatenate 'string (subseq trimmed 0 max-chars) "...")
           trimmed))))
 
+;;; Inline image descriptor helpers (shared by Antigravity, Claude Code, Codex, and Markdown)
+
+(defparameter *chat-image-ext-mimes*
+  '(("png"  . "image/png")
+    ("bmp"  . "image/bmp")
+    ("ppm"  . "image/x-portable-pixmap")
+    ("pgm"  . "image/x-portable-graymap")
+    ("jpg"  . "image/jpeg")
+    ("jpeg" . "image/jpeg")
+    ("webp" . "image/webp")
+    ("gif"  . "image/gif"))
+  "File extensions recognized as inline chat images.")
+
+(defun %percent-decode-uri (str)
+  "Decode %XX sequences in a file:// URI path."
+  (if (or (not (stringp str)) (not (find #\% str)))
+      (or str "")
+      (with-output-to-string (out)
+        (let ((len (length str)) (i 0))
+          (loop while (< i len) do
+            (let ((ch (char str i)))
+              (if (and (char= ch #\%) (<= (+ i 3) len))
+                  (let ((hi (digit-char-p (char str (+ i 1)) 16))
+                        (lo (digit-char-p (char str (+ i 2)) 16)))
+                    (if (and hi lo)
+                        (progn
+                          (write-char (code-char (logior (ash hi 4) lo)) out)
+                          (incf i 3))
+                        (progn (write-char ch out) (incf i))))
+                  (progn (write-char ch out) (incf i)))))))))
+
+(defun %strip-uri-query (path)
+  (let ((q (position-if (lambda (ch) (or (char= ch #\?) (char= ch #\#))) path)))
+    (if q (subseq path 0 q) path)))
+
+(defun %image-ext-mime (path)
+  "Return the MIME type for PATH if its extension is an image type, else NIL."
+  (when (and (stringp path) (plusp (length path)))
+    (let* ((clean (%strip-uri-query path))
+           (dot (position #\. clean :from-end t))
+           (slash (position #\/ clean :from-end t)))
+      (when (and dot (or (null slash) (> dot slash)) (< (1+ dot) (length clean)))
+        (cdr (assoc (string-downcase (subseq clean (1+ dot)))
+                    *chat-image-ext-mimes* :test #'string=))))))
+
+(defun %parse-data-image-uri (uri)
+  "Parse data:image/...;base64,<payload> into (VALUES mime data) or NIL."
+  (when (and (stringp uri) (>= (length uri) 19)
+             (string-equal "data:" uri :end2 5))
+    (let ((semi (search ";base64," uri :test #'char-equal)))
+      (when (and semi (> semi 5) (< (+ semi 8) (length uri)))
+        (let ((mime (string-downcase (subseq uri 5 semi)))
+              (payload (%trim-ws (subseq uri (+ semi 8)))))
+          (when (and (>= (length mime) 6)
+                     (string-equal "image/" mime :end2 6)
+                     (plusp (length payload)))
+            (values mime payload)))))))
+
+(defun %make-image-spec-from-uri (uri &key alt mime (allow-unknown-ext nil))
+  "Normalize URI (file://..., /abs/path, data:image/...;base64,..., or remote URL) into a chat image spec plist."
+  (when (stringp uri)
+    (let ((trimmed (%trim-ws uri))
+          (alt-s (if (stringp alt) (%trim-ws alt) ""))
+          (mime-s (when (and (stringp mime) (plusp (length (%trim-ws mime))))
+                    (string-downcase (%trim-ws mime)))))
+      (when (plusp (length trimmed))
+        (cond
+          ;; data:image/...;base64,...
+          ((and (>= (length trimmed) 11) (string-equal "data:image/" trimmed :end2 11))
+           (multiple-value-bind (dm b64) (%parse-data-image-uri trimmed)
+             (when (and dm b64)
+               (list :kind :base64 :data b64 :alt alt-s :mime dm))))
+          ;; Remote http(s):// -> preserved as :path so chat-inline-image shows a safe unavailable placeholder.
+          ((or (and (>= (length trimmed) 7) (string-equal "http://" trimmed :end2 7))
+               (and (>= (length trimmed) 8) (string-equal "https://" trimmed :end2 8)))
+           (list :kind :path :path trimmed :alt alt-s :mime (or mime-s (%image-ext-mime trimmed) "image/png")))
+          ;; file:///...
+          ((and (>= (length trimmed) 7) (string-equal "file://" trimmed :end2 7))
+           (let* ((raw-path (%percent-decode-uri (subseq trimmed 7)))
+                  (clean (%strip-uri-query raw-path))
+                  (ext-mime (%image-ext-mime clean)))
+             (when (and (plusp (length clean))
+                        (or ext-mime allow-unknown-ext
+                            (and mime-s (>= (length mime-s) 6)
+                                 (string-equal "image/" mime-s :end2 6))))
+               (list :kind :path :path clean :alt alt-s :mime (or ext-mime mime-s "image/png")))))
+          ;; Ignore other URI schemes (e.g. ftp://, mailto:)
+          ((search "://" trimmed)
+           nil)
+          ;; Local file path
+          (t
+           (let* ((clean (%strip-uri-query trimmed))
+                  (ext-mime (%image-ext-mime clean)))
+             (when (and (plusp (length clean))
+                        (or ext-mime allow-unknown-ext
+                            (and mime-s (>= (length mime-s) 6)
+                                 (string-equal "image/" mime-s :end2 6))))
+               (list :kind :path :path clean :alt alt-s :mime (or ext-mime mime-s "image/png"))))))))))
+
+(defun %extract-agy-media-images (media)
+  "Extract normalized image spec plists from an Antigravity obj.media array/list."
+  (when (or (vectorp media) (listp media))
+    (let ((imgs nil))
+      (flet ((handle-item (m)
+               (when (hash-table-p m)
+                 (let* ((mime (or (generix.json:json-field m "mime_type")
+                                  (generix.json:json-field m "mimeType")
+                                  (generix.json:json-field m "media_type")
+                                  ""))
+                        (alt (or (generix.json:json-field m "alt")
+                                 (generix.json:json-field m "name")
+                                 (generix.json:json-field m "caption")
+                                 ""))
+                        (data (generix.json:json-field m "data"))
+                        (uri (or (generix.json:json-field m "uri")
+                                 (generix.json:json-field m "path")
+                                 (generix.json:json-field m "url")))
+                        (spec
+                          (cond
+                            ((and (stringp data) (plusp (length (%trim-ws data))))
+                             (multiple-value-bind (dm b64) (%parse-data-image-uri data)
+                               (if (and dm b64)
+                                   (list :kind :base64 :data b64 :alt (if (stringp alt) alt "") :mime dm)
+                                   (list :kind :base64 :data (%trim-ws data)
+                                         :alt (if (stringp alt) alt "")
+                                         :mime (if (and (stringp mime) (plusp (length (%trim-ws mime))))
+                                                   (string-downcase (%trim-ws mime))
+                                                   "image/png")))))
+                            ((and (stringp uri) (plusp (length (%trim-ws uri))))
+                             (%make-image-spec-from-uri
+                              uri :alt alt :mime mime
+                              :allow-unknown-ext (and (stringp mime)
+                                                      (>= (length mime) 6)
+                                                      (string-equal "image/" mime :end2 6))))
+                            (t nil))))
+                   (when spec (push spec imgs))))))
+        (if (vectorp media)
+            (loop for m across media do (handle-item m))
+            (dolist (m media) (handle-item m))))
+      (nreverse imgs))))
+
+(defun %extract-claude-image-block (block)
+  "Extract a normalized image spec plist from a Claude Code / Codex image content block."
+  (when (hash-table-p block)
+    (let ((btype (generix.json:json-field block "type")))
+      (when (member btype '("image" "input_image" "image_url") :test #'equal)
+        (let ((alt (or (generix.json:json-field block "alt")
+                       (generix.json:json-field block "name")
+                       ""))
+              (src (generix.json:json-field block "source"))
+              (iu (or (generix.json:json-field block "image_url")
+                      (generix.json:json-field block "url")))
+              (data (generix.json:json-field block "data"))
+              (path (generix.json:json-field block "path")))
+          (cond
+            ((hash-table-p src)
+             (let ((stype (generix.json:json-field src "type"))
+                   (sdata (generix.json:json-field src "data"))
+                   (smime (or (generix.json:json-field src "media_type")
+                              (generix.json:json-field src "mime_type")
+                              "image/png"))
+                   (surl (or (generix.json:json-field src "url")
+                             (generix.json:json-field src "path"))))
+               (cond
+                 ((and (equal stype "base64") (stringp sdata) (plusp (length (%trim-ws sdata))))
+                  (list :kind :base64 :data (%trim-ws sdata)
+                        :alt (if (stringp alt) alt "")
+                        :mime (if (stringp smime) (string-downcase smime) "image/png")))
+                 ((and (stringp surl) (plusp (length (%trim-ws surl))))
+                  (%make-image-spec-from-uri surl :alt alt :mime smime :allow-unknown-ext t)))))
+            ((or (stringp iu) (hash-table-p iu))
+             (let ((url (if (hash-table-p iu) (generix.json:json-field iu "url") iu)))
+               (when (stringp url)
+                 (%make-image-spec-from-uri url :alt alt :allow-unknown-ext t))))
+            ((and (stringp data) (plusp (length (%trim-ws data))))
+             (multiple-value-bind (dm b64) (%parse-data-image-uri data)
+               (if (and dm b64)
+                   (list :kind :base64 :data b64 :alt (if (stringp alt) alt "") :mime dm)
+                   (list :kind :base64 :data (%trim-ws data)
+                         :alt (if (stringp alt) alt "")
+                         :mime (or (generix.json:json-field block "media_type")
+                                   (generix.json:json-field block "mime_type")
+                                   "image/png")))))
+            ((and (stringp path) (plusp (length (%trim-ws path))))
+             (%make-image-spec-from-uri path :alt alt :allow-unknown-ext t))
+            (t nil)))))))
+
+(defun %extract-result-images (raw)
+  "Extract any image specs from a tool_result content vector."
+  (when (vectorp raw)
+    (let ((imgs nil))
+      (loop for b across raw
+            for spec = (%extract-claude-image-block b)
+            when spec do (push spec imgs))
+      (nreverse imgs))))
+
+(defun %extract-codex-reasoning-text (payload)
+  "Extract reasoning/thinking text from a Codex response_item payload."
+  (when (hash-table-p payload)
+    (let ((summary (generix.json:json-field payload "summary"))
+          (content (generix.json:json-field payload "content"))
+          (text (generix.json:json-field payload "text")))
+      (flet ((flatten (val)
+               (cond
+                 ((stringp val) (%trim-ws val))
+                 ((vectorp val)
+                  (let ((parts nil))
+                    (loop for el across val do
+                      (cond ((stringp el)
+                             (let ((s (%trim-ws el)))
+                               (when (plusp (length s)) (push s parts))))
+                            ((hash-table-p el)
+                             (let ((s (%trim-ws (or (generix.json:json-field el "text")
+                                                    (generix.json:json-field el "summary")
+                                                    (generix.json:json-field el "content")))))
+                               (when (plusp (length s)) (push s parts))))))
+                    (when parts (format nil "~{~A~^~%~%~}" (nreverse parts)))))
+                 (t ""))))
+        (let ((s (flatten summary)))
+          (if (and (stringp s) (plusp (length s)))
+              s
+              (let ((c (flatten content)))
+                (if (and (stringp c) (plusp (length c)))
+                    c
+                    (flatten text)))))))))
+
 (defun %parse-agy-jsonl-entry (obj base-dir &optional pending-tools)
   "Parse one Antigravity (agy) JSONL object.
 Returns (VALUES chat-messages handled-p new-pending-pairs)."
@@ -239,25 +473,40 @@ Returns (VALUES chat-messages handled-p new-pending-pairs)."
     (cond
       ((equal type "USER_INPUT")
        (let ((inner (%strip-tag-wrapper (generix.json:json-field obj "content")
-                                        "<USER_REQUEST>" "</USER_REQUEST>")))
-         (values (when (plusp (length inner))
+                                        "<USER_REQUEST>" "</USER_REQUEST>"))
+             (imgs (%extract-agy-media-images (generix.json:json-field obj "media"))))
+         (values (when (or (plusp (length inner)) imgs)
                    (list (make-chat-message :role :user :text inner
-                                            :file-refs (extract-file-refs inner base-dir))))
+                                            :file-refs (extract-file-refs inner base-dir)
+                                            :images imgs)))
+                 t nil)))
+      ((or (equal type "THINKING") (equal type "REASONING"))
+       (let ((txt (%trim-ws (or (generix.json:json-field obj "summary")
+                                (generix.json:json-field obj "content")
+                                (generix.json:json-field obj "thinking")))))
+         (values (when (plusp (length txt))
+                   (list (make-chat-message :role :thinking :text txt)))
                  t nil)))
       ((equal type "PLANNER_RESPONSE")
        (let ((messages nil)
              (added-tools nil)
+             (thinking (%trim-ws (generix.json:json-field obj "thinking")))
              (content (%trim-ws (generix.json:json-field obj "content")))
+             (imgs (%extract-agy-media-images (generix.json:json-field obj "media")))
              (model (let ((m (or (generix.json:json-field obj "model")
                                  (generix.json:json-field obj "model_name")
                                  (generix.json:json-field obj "modelName"))))
                       (when (and (stringp m) (plusp (length (%trim-ws m))))
                         (%trim-ws m))))
              (calls (generix.json:json-field obj "tool_calls")))
-         (when (plusp (length content))
+         (when (plusp (length thinking))
+           (push (make-chat-message :role :thinking :text thinking :model model)
+                 messages))
+         (when (or (plusp (length content)) imgs)
            (push (make-chat-message :role :assistant :text content
                                     :model model
-                                    :file-refs (extract-file-refs content base-dir))
+                                    :file-refs (extract-file-refs content base-dir)
+                                    :images imgs)
                  messages))
          (flet ((emit-call (call)
                   (when (hash-table-p call)
@@ -309,6 +558,7 @@ Returns (VALUES chat-messages handled-p new-pending-pairs)."
                            (generix.json:json-field obj "stdout")
                            (generix.json:json-field obj "content")))
               (out-text (%cap-tool-output (%extract-result-text out-raw)))
+              (imgs (%extract-agy-media-images (generix.json:json-field obj "media")))
               (call-id (or (generix.json:json-field obj "tool_call_id")
                            (generix.json:json-field obj "id")))
               (is-err (equal status "ERROR"))
@@ -326,21 +576,29 @@ Returns (VALUES chat-messages handled-p new-pending-pairs)."
              (out-text
               (setf (chat-message-tool-output target) out-text)
               (when is-err
-                (setf (chat-message-tool-error-p target) t)))))
-         (if (and is-err (plusp (length err)))
-             (let ((msg (display-text (if (and (>= (length err) 6)
-                                               (string-equal "Error:" err :end2 6))
-                                          err
-                                          (concatenate 'string "Error: " err))
-                                      240)))
-               (values (list (make-chat-message :role :system :text msg
-                                                :file-refs (extract-file-refs err base-dir)))
-                       t nil))
-             (values nil t nil))))
+                (setf (chat-message-tool-error-p target) t))))
+           (when imgs
+             (setf (chat-message-images target)
+                   (append (chat-message-images target) imgs))))
+         (cond
+           ((and is-err (plusp (length err)))
+            (let ((msg (display-text (if (and (>= (length err) 6)
+                                              (string-equal "Error:" err :end2 6))
+                                         err
+                                         (concatenate 'string "Error: " err))
+                                     240)))
+              (values (list (make-chat-message :role :system :text msg
+                                               :file-refs (extract-file-refs err base-dir)
+                                               :images (unless target imgs)))
+                      t nil)))
+           ((and imgs (null target))
+            (values (list (make-chat-message :role :assistant :text "" :images imgs)) t nil))
+           (t
+            (values nil t nil)))))
       (t (values nil nil nil)))))
 
 (defun %parse-claude-content-ext (role content base-dir model pending-tools)
-  "Enriched Claude/Codex block parser preserving model, tool-args, tool-diff, and tool_result pairing."
+  "Enriched Claude/Codex block parser preserving model, thinking, images, tool-args, tool-diff, and tool_result pairing."
   (let ((messages nil)
         (added-tools nil))
     (cond
@@ -353,20 +611,36 @@ Returns (VALUES chat-messages handled-p new-pending-pairs)."
                  messages))))
       ((vectorp content)
        (let ((text-buf (make-string-output-stream))
-             (has-text nil))
+             (has-text nil)
+             (pending-imgs nil))
          (flet ((flush-text ()
-                  (when has-text
-                    (let ((txt (%trim-ws (get-output-stream-string text-buf))))
-                      (when (plusp (length txt))
+                  (when (or has-text pending-imgs)
+                    (let ((txt (if has-text (%trim-ws (get-output-stream-string text-buf)) ""))
+                          (imgs (nreverse pending-imgs)))
+                      (when (or (plusp (length txt)) imgs)
                         (push (make-chat-message :role role :text txt
                                                  :model (when (eq role :assistant) model)
-                                                 :file-refs (extract-file-refs txt base-dir))
+                                                 :file-refs (extract-file-refs txt base-dir)
+                                                 :images imgs)
                               messages)))
-                    (setf text-buf (make-string-output-stream) has-text nil))))
+                    (setf text-buf (make-string-output-stream)
+                          has-text nil
+                          pending-imgs nil))))
            (loop for block across content
                  when (hash-table-p block) do
                    (let ((btype (generix.json:json-field block "type")))
                      (cond
+                       ((or (equal btype "thinking") (equal btype "redacted_thinking"))
+                        (flush-text)
+                        (let ((think-txt (%trim-ws (or (generix.json:json-field block "thinking")
+                                                       (generix.json:json-field block "text")))))
+                          (when (plusp (length think-txt))
+                            (push (make-chat-message :role :thinking :text think-txt
+                                                     :model (when (eq role :assistant) model))
+                                  messages))))
+                       ((member btype '("image" "input_image" "image_url") :test #'equal)
+                        (let ((spec (%extract-claude-image-block block)))
+                          (when spec (push spec pending-imgs))))
                        ((equal btype "tool_use")
                         (flush-text)
                         (let* ((name (or (generix.json:json-field block "name") "tool"))
@@ -385,8 +659,9 @@ Returns (VALUES chat-messages handled-p new-pending-pairs)."
                        ((equal btype "tool_result")
                         (let* ((tid (generix.json:json-field block "tool_use_id"))
                                (is-err (eq t (generix.json:json-field block "is_error")))
-                               (out-text (%cap-tool-output
-                                          (%extract-result-text (generix.json:json-field block "content"))))
+                               (raw-content (generix.json:json-field block "content"))
+                               (out-text (%cap-tool-output (%extract-result-text raw-content)))
+                               (tr-imgs (%extract-result-images raw-content))
                                (target (when pending-tools
                                          (or (and tid
                                                   (cdr (find tid pending-tools :key #'car :test #'equal)))
@@ -397,7 +672,10 @@ Returns (VALUES chat-messages handled-p new-pending-pairs)."
                             (when out-text
                               (setf (chat-message-tool-output target) out-text))
                             (when is-err
-                              (setf (chat-message-tool-error-p target) t)))))
+                              (setf (chat-message-tool-error-p target) t))
+                            (when tr-imgs
+                              (setf (chat-message-images target)
+                                    (append (chat-message-images target) tr-imgs))))))
                        (t
                         (let ((txt (or (generix.json:json-field block "text")
                                        (generix.json:json-field block "output_text"))))
@@ -410,7 +688,7 @@ Returns (VALUES chat-messages handled-p new-pending-pairs)."
 
 (defun %parse-transcript-jsonl-ext (text &optional base-dir)
   "Enriched JSONL transcript parser supporting Antigravity, Claude Code, Codex, and generic
-transcripts with model metadata, tool args, inline mini-diffs, tool output pairing, and turn indices."
+transcripts with model metadata, thinking, inline images, tool args, mini-diffs, tool output pairing, and turn indices."
   (when (and (stringp text) (plusp (length text)))
     (let* ((messages nil)
            (existing-unpaired
@@ -439,7 +717,8 @@ transcripts with model metadata, tool args, inline mini-diffs, tool output pairi
                     (if handled-p
                         (record-msgs agy-msgs added)
                         (let ((type (generix.json:json-field parsed "type"))
-                              (msg (generix.json:json-field parsed "message")))
+                              (msg (generix.json:json-field parsed "message"))
+                              (payload (generix.json:json-field parsed "payload")))
                           (cond
                             ((and (member type '("user" "assistant") :test #'equal)
                                   (hash-table-p msg))
@@ -452,13 +731,31 @@ transcripts with model metadata, tool args, inline mini-diffs, tool output pairi
                                     mrole (generix.json:json-field msg "content")
                                     base-dir model pending-tools)
                                  (record-msgs cmsgs ctools))))
+                            ((and (equal type "response_item") (hash-table-p payload))
+                             (let ((ptype (generix.json:json-field payload "type")))
+                               (cond
+                                 ((equal ptype "reasoning")
+                                  (let ((rtxt (%extract-codex-reasoning-text payload)))
+                                    (when (and (stringp rtxt) (plusp (length rtxt)))
+                                      (record-msgs (list (make-chat-message :role :thinking :text rtxt)) nil))))
+                                 ((equal ptype "message")
+                                  (let ((mrole (%role-keyword (or (generix.json:json-field payload "role") "assistant"))))
+                                    (multiple-value-bind (cmsgs ctools)
+                                        (%parse-claude-content-ext
+                                         mrole (generix.json:json-field payload "content")
+                                         base-dir nil pending-tools)
+                                      (record-msgs cmsgs ctools))))
+                                 (t
+                                  (record-msgs (%parse-jsonl-entry parsed base-dir) nil)))))
                             (t
                              (let ((fallback (%parse-jsonl-entry parsed base-dir)))
                                (record-msgs fallback nil)))))))))))))
       (when (and *chat-pairing-app* existing-unpaired (fboundp 'refresh-moshi-tool-card-for-message))
         (dolist (pair existing-unpaired)
           (let ((m (cdr pair)))
-            (when (or (chat-message-tool-output m) (chat-message-tool-error-p m))
+            (when (or (chat-message-tool-output m)
+                      (chat-message-tool-error-p m)
+                      (chat-message-images m))
               (funcall 'refresh-moshi-tool-card-for-message *chat-pairing-app* m)))))
       (nreverse messages))))
 
@@ -607,6 +904,21 @@ with error surfacing and large-transcript backfill / tail-skip catch-up."
 ;;; 2. Colored Status Dots in Side2 Left Tree (and Roll-up to Tab & Space)
 ;;; ===========================================================================
 
+(defclass side2-unread-section () ()
+  (:documentation "Singleton branch row heading for the Unread section in side2-nav-tree."))
+
+(defclass side2-unread-entry ()
+  ((terminal   :initarg :terminal   :reader unread-entry-terminal)
+   (pane       :initarg :pane       :initform nil :accessor unread-entry-pane)
+   (space-name :initarg :space-name :initform ""  :accessor unread-entry-space-name))
+  (:documentation "Cached leaf row in the Unread section pointing to a :DONE-UNREAD terminal."))
+
+(defvar *side2-unread-section* (make-instance 'side2-unread-section)
+  "Stable sentinel object for the Unread branch so tree expand state persists across refreshes.")
+
+(defvar *unread-entry-cache* (make-hash-table :test #'eq)
+  "Maps live SIDE2-TERMINAL -> stable SIDE2-UNREAD-ENTRY instance.")
+
 (defparameter *dot-color-blocked*     #xef4444ff)
 (defparameter *dot-color-working*     #x3b82f6ff)
 (defparameter *dot-color-done-unread* #x22c55eff)
@@ -687,7 +999,7 @@ Returns true if a done-unread indicator was cleared."
         (dolist (term (side2-daemon-terminals daemon))
           (setf (gethash term live) t)))
       (dolist (tbl (list *terminal-last-agent-state* *terminal-done-unread*
-                         *terminal-unread-cleared*))
+                         *terminal-unread-cleared* *unread-entry-cache*))
         (let ((dead nil))
           (maphash (lambda (k v)
                      (declare (ignore v))
@@ -790,15 +1102,20 @@ Allocates 0 B when the model generation is unchanged."
                  (when viewed
                    (side2-mark-terminal-viewed terminal)))))
             (t
-             ;; Drop cached last-state for offline daemons so reconnect snapshots
-             ;; never fire a spurious :working -> :idle finished notification.
-             (let ((drop nil))
-               (maphash (lambda (term st)
-                          (declare (ignore st))
-                          (when (eq daemon (side2-object-daemon term))
-                            (push term drop)))
-                        *terminal-last-agent-state*)
-               (dolist (term drop) (remhash term *terminal-last-agent-state*))))))
+             ;; Drop cached state for offline daemons so reconnect snapshots
+             ;; never fire a spurious :working -> :idle finished notification
+             ;; or leave stale unread entries across daemon restarts.
+             (dolist (tbl (list *terminal-last-agent-state*
+                                *terminal-done-unread*
+                                *terminal-unread-cleared*))
+               (let ((drop nil))
+                 (maphash (lambda (term val)
+                            (declare (ignore val))
+                            (when (eq daemon (side2-object-daemon term))
+                              (push term drop)))
+                          tbl)
+                 (dolist (term drop)
+                   (remhash term tbl)))))))
         (setf *any-agent-working-p* any-working))
       (%prune-status-dot-tables)
       t)))
@@ -885,6 +1202,8 @@ Allocates 0 B on steady frames."
          (let ((d (side2-node-status-dot tab)))
            (setf best (%merge-status-dot best d))
            (when (eq best :blocked) (return :blocked))))))
+    (side2-unread-section :done-unread)
+    (side2-unread-entry :done-unread)
     (t nil)))
 
 (defun %status-spinner-enabled-p ()
@@ -1074,7 +1393,7 @@ Allocates 0 B on steady ticks."
                   (glyph-adv (%status-glyph-column-advance)))
               (dolist (row (ui-children n))
                 (let* ((obj (ui-object row))
-                       (font (if (typep obj '(or side2-daemon side2-endpoint side2-space))
+                       (font (if (typep obj '(or side2-daemon side2-endpoint side2-space side2-unread-section))
                                  *side2-tree-font-bold*
                                  *side2-tree-font-normal*))
                        (cell (first (generix.ui::row-cells row)))
@@ -1143,7 +1462,7 @@ Allocates 0 B on steady ticks."
           (%ensure-side2-tree-font-cache)
           (let* ((obj (ui-object row))
                  (dot (side2-node-status-dot obj))
-                 (header-p (typep obj '(or side2-daemon side2-endpoint side2-space)))
+                 (header-p (typep obj '(or side2-daemon side2-endpoint side2-space side2-unread-section)))
                  (font (if header-p *side2-tree-font-bold* *side2-tree-font-normal*))
                  (indent (* 14 (generix.ui::row-depth row)))
                  (rx (ui-draw-x row root))
@@ -1692,3 +2011,556 @@ with its current custom or display name."
                    (setf (layout-note app)
                          (format nil "+ SPACE: ~A" (or problem "Could not create Space")))
                    (refresh-layout app))))))))))))
+
+;;; ===========================================================================
+;;; 6. "UNREAD" Section in Side2 Left-Hand Sidebar Column (0 B idle)
+;;; ===========================================================================
+
+(defmethod present-object ((obj side2-unread-section))
+  (declare (ignore obj))
+  (values 'side2-unread-section "Unread agents"))
+
+(defmethod present-object ((obj side2-unread-entry))
+  (let ((term (unread-entry-terminal obj)))
+    (values 'side2-unread-entry
+            (if term (format nil "Unread: ~A" (terminal-name term)) "Unread"))))
+
+(defun %terminal-space-and-pane (terminal)
+  "Return (VALUES pane tab space space-name) for TERMINAL."
+  (let* ((pane (and terminal (side2-terminal-pane terminal)))
+         (tab (and pane (side2-pane-tab pane)))
+         (space (and tab (side2-tab-space tab)))
+         (sp-name (if (and space (stringp (side2-space-name space)))
+                      (side2-space-name space)
+                      "")))
+    (values pane tab space sp-name)))
+
+(defun %intern-unread-entry (terminal)
+  (multiple-value-bind (pane _tab _space sp-name) (%terminal-space-and-pane terminal)
+    (declare (ignore _tab _space))
+    (let ((entry (gethash terminal *unread-entry-cache*)))
+      (if entry
+          (progn
+            (setf (unread-entry-pane entry) pane
+                  (unread-entry-space-name entry) sp-name)
+            entry)
+          (setf (gethash terminal *unread-entry-cache*)
+                (make-instance 'side2-unread-entry
+                               :terminal terminal :pane pane :space-name sp-name))))))
+
+(defun side2-unread-terminals ()
+  "Return all live SIDE2-TERMINAL objects across live daemons whose status dot is :DONE-UNREAD."
+  (side2-update-agent-unread-state)
+  (loop for daemon in (side2-daemons)
+        when (side2-daemon-live-p daemon)
+          append (loop for term in (side2-daemon-terminals daemon)
+                       when (eq :done-unread (side2-node-status-dot term))
+                         collect term)))
+
+(defun side2-unread-tree-rows ()
+  "Return a 1-element list containing the top-level Unread branch row when any terminal is
+:DONE-UNREAD, or NIL when all terminals are read."
+  (let ((unread (side2-unread-terminals)))
+    (when unread
+      (let ((entries (mapcar #'%intern-unread-entry unread)))
+        (list
+         (list* *side2-unread-section*
+                (format nil "Unread (~D)" (length unread))
+                (loop for entry in entries
+                      for term = (unread-entry-terminal entry)
+                      for sp = (unread-entry-space-name entry)
+                      collect (list entry
+                                    (display-text
+                                     (if (plusp (length sp))
+                                         (format nil "~A  [~A]" (terminal-name term) sp)
+                                         (terminal-name term))
+                                     48)))))))))
+
+(defun side2-refresh-tree-rows (app)
+  "Rebuild APP's left tree rows immediately (e.g. right after viewing an unread terminal)."
+  (let ((tree (and app (widget app :tree))))
+    (when tree
+      (let ((rows (tree-rows (compact-chrome-p app) (layout-bar-open-p app))))
+        (expand-new-branches app tree rows)
+        (unless (equal rows (ui-rows tree))
+          (setf (ui-rows tree) rows))
+        (ui-invalidate tree :layout t)))))
+
+(defun side2-handle-unread-tree-pick (app object)
+  "Handle clicking a SIDE2-UNREAD-SECTION or SIDE2-UNREAD-ENTRY row in the left tree.
+Returns T when handled so PICK-TREE-ROW does not corrupt LAYOUT-TARGET or SCOPE-TARGET."
+  (typecase object
+    (side2-unread-section t)
+    (side2-unread-entry
+     (let ((term (unread-entry-terminal object)))
+       (when term
+         (setf (term-choice app) term)
+         (let ((tabs (widget app :tabs))
+               (want-view (if (eq (term-view-mode app) :chat) :chat :terminal)))
+           (setf (active-view app) want-view)
+           (when (and tabs (not (eql (ui-selected-index tabs) *terminal-tab*)))
+             (setf (ui-selected-index tabs) *terminal-tab*
+                   (last-tab app) *terminal-tab*)))
+         (show-terminal app term)
+         (refresh-view-selector app)
+         (refresh-terminal app)
+         (refresh app)
+         (if (eq (term-view-mode app) :chat)
+             (focus-chat-input app)
+             (focus-terminal app))))
+     t)
+    (t nil)))
+
+;;; ===========================================================================
+;;; 7. Fuzzy Finder Candidate Collection & Ranking
+;;; ===========================================================================
+
+(defun %finder-status-priority (dot)
+  "Empty-query priority: :BLOCKED > :DONE-UNREAD > :WORKING > :IDLE > NIL."
+  (case dot
+    (:blocked 4)
+    (:done-unread 3)
+    (:working 2)
+    (:idle 1)
+    (otherwise 0)))
+
+(defun %finder-status-word (dot)
+  (case dot
+    (:blocked "blocked")
+    (:done-unread "unread")
+    (:working "working")
+    (:idle "idle")
+    (otherwise "idle")))
+
+(defun %finder-boundary-char-p (ch)
+  (or (char= ch #\Space) (char= ch #\/) (char= ch #\-)
+      (char= ch #\_) (char= ch #\#) (char= ch #\.) (char= ch #\:)))
+
+(defun %fuzzy-score (query target)
+  "Case-insensitive subsequence fuzzy score of QUERY against TARGET.
+Returns an integer score or NIL if QUERY is not a subsequence of TARGET."
+  (let* ((q (string-downcase (%trim-ws (or query ""))))
+         (qlen (length q)))
+    (when (zerop qlen)
+      (return-from %fuzzy-score 0))
+    (let* ((tstr (string-downcase (or target "")))
+           (tlen (length tstr)))
+      (when (> qlen tlen)
+        (return-from %fuzzy-score nil))
+      ;; Fast exact / prefix / substring bonuses
+      (let ((sub-pos (search q tstr)))
+        (when sub-pos
+          (return-from %fuzzy-score
+            (+ (if (zerop sub-pos) 1000 450)
+               (if (and (plusp sub-pos) (%finder-boundary-char-p (char tstr (1- sub-pos)))) 120 0)
+               (if (= qlen tlen) 250 0)
+               (- (* sub-pos 3))
+               (- (min 80 (- tlen qlen)))))))
+      ;; General subsequence fuzzy match
+      (let ((qi 0)
+            (score 100)
+            (prev-idx -2))
+        (loop for ti from 0 below tlen
+              while (< qi qlen) do
+                (when (char= (char q qi) (char tstr ti))
+                  (incf score 15)
+                  (when (= ti (1+ prev-idx))
+                    (incf score 25))
+                  (when (or (zerop ti) (%finder-boundary-char-p (char tstr (1- ti))))
+                    (incf score 40))
+                  (when (>= prev-idx 0)
+                    (decf score (min 20 (- ti prev-idx 1))))
+                  (setf prev-idx ti)
+                  (incf qi)))
+        (when (= qi qlen)
+          (- score (min 60 (- tlen qlen))))))))
+
+(defun side2-finder-candidates (&optional (query ""))
+  "Return ranked candidate plists for all live Side2 terminals matching QUERY.
+Empty QUERY ranks :BLOCKED > :DONE-UNREAD > :WORKING > :IDLE."
+  (side2-update-agent-unread-state)
+  (let ((q (%trim-ws (or query "")))
+        (items nil)
+        (ord 0))
+    (dolist (daemon (side2-daemons))
+      (when (side2-daemon-live-p daemon)
+        (let* ((ep (side2-daemon-endpoint daemon))
+               (host (if ep (or (endpoint-name ep) (endpoint-label ep) "") "")))
+          (dolist (term (side2-daemon-terminals daemon))
+            (multiple-value-bind (pane tab space space-name) (%terminal-space-and-pane term)
+              (declare (ignore pane))
+              (let* ((tab-title (if (and tab (stringp (side2-tab-title tab)))
+                                    (side2-tab-title tab)
+                                    ""))
+                     (agent (side2-terminal-agent term))
+                     (harness (if (and agent (stringp (side2-agent-harness agent))
+                                       (plusp (length (side2-agent-harness agent))))
+                                  (side2-agent-harness agent)
+                                  "shell"))
+                     (default-id (format nil "~A #~D" harness (side2-object-id term)))
+                     (disp-name (terminal-name term))
+                     (dot (side2-node-status-dot term))
+                     (prio (%finder-status-priority dot))
+                     (st-word (%finder-status-word dot))
+                     (loc (cond ((and (plusp (length space-name)) (plusp (length tab-title)))
+                                 (format nil "~A / ~A" space-name tab-title))
+                                ((plusp (length space-name)) space-name)
+                                ((plusp (length tab-title)) tab-title)
+                                (t host)))
+                     (subtitle (display-text
+                                (format nil "~@[~A · ~]~A · ~A"
+                                        (when (plusp (length loc)) loc)
+                                        default-id
+                                        (string-upcase st-word))
+                                84))
+                     (score
+                       (if (zerop (length q))
+                           (* prio 1000)
+                           (let* ((s-name (%fuzzy-score q disp-name))
+                                  (s-st   (%fuzzy-score q st-word))
+                                  (s-def  (%fuzzy-score q default-id))
+                                  (s-sp   (%fuzzy-score q space-name))
+                                  (s-tab  (%fuzzy-score q tab-title))
+                                  (s-host (%fuzzy-score q host))
+                                  (best (loop for v in (list (when s-name (* s-name 3))
+                                                             (when s-st   (* s-st 2))
+                                                             (when s-def  (* s-def 2))
+                                                             (when s-sp   (floor (* s-sp 3) 2))
+                                                             (when s-tab  (floor (* s-tab 3) 2))
+                                                             s-host)
+                                              when v maximize v)))
+                             (or best
+                                 (let ((combined (format nil "~A ~A ~A ~A ~A ~A"
+                                                         disp-name default-id space-name
+                                                         tab-title host st-word)))
+                                   (%fuzzy-score q combined)))))))
+                (when score
+                  (push (list :terminal term
+                              :name disp-name
+                              :subtitle subtitle
+                              :status dot
+                              :status-word st-word
+                              :priority prio
+                              :score score
+                              :order ord
+                              :space-name space-name
+                              :tab-title tab-title
+                              :harness harness
+                              :host-name host)
+                        items))
+                (incf ord)))))))
+    (sort items
+          (lambda (a b)
+            (let ((sa (getf a :score)) (sb (getf b :score)))
+              (cond ((/= sa sb) (> sa sb))
+                    ((/= (getf a :priority) (getf b :priority))
+                     (> (getf a :priority) (getf b :priority)))
+                    (t (< (getf a :order) (getf b :order)))))))))
+
+;;; ===========================================================================
+;;; 8. Workbench Embedded Lifecycle & Ctrl+K Finder Shortcut
+;;; ===========================================================================
+
+(defmethod ui-handle-key ((view workbench-mission-control) kc ks mods state)
+  (declare (ignore kc))
+  (when (and (= state 1) (= (logand mods #x4d) 4) (member ks '(#x6b #x4b))
+             (fboundp 'toggle-side2-finder))
+    (funcall 'toggle-side2-finder (embedded-control view))
+    t))
+
+(defmethod ui-layout :after ((view workbench-mission-control) x y w h)
+  (when (and (ui-root-of view) (not (member view *mounted-controls*)))
+    (let ((app (embedded-control view)))
+      (unless *mounted-controls*
+        (generix.session:register-session-poller :side2-view-cleanup 'prune-controls))
+      (push view *mounted-controls*)
+      (setf (closed-p app) nil (seen-generation app) -1))))
+
+(defun retire-control (view)
+  (let ((app (embedded-control view)))
+    (close-reviewer app)
+    (close-terminal app))
+  (setf *mounted-controls* (delete view *mounted-controls*))
+  (unless *mounted-controls*
+    (generix.session:unregister-session-poller :side2-view-cleanup)))
+
+(defun prune-controls (session)
+  (declare (ignore session))
+  (dolist (view *mounted-controls*)
+    (let* ((root (ui-root-of view)) (win (and root (generix.ui::root-window root))))
+      (when (or (null root) (and win (not (native-window-live-p win))))
+        (retire-control view)))))
+
+(defmethod app-window-closing :before ((app ui-window-app) win)
+  (declare (ignore win))
+  (dolist (view *mounted-controls*)
+    (when (eq (ui-root-of view) (ui-app-root app)) (retire-control view))))
+
+(defun side2-workbench-poll ()
+  "After the session drains Side2 events, synchronize the mounted Mission Control bodies."
+  (when (fboundp 'side2-update-agent-unread-state)
+    (funcall 'side2-update-agent-unread-state))
+  (prune-controls nil)
+  (dolist (view *mounted-controls*) (mission-control-sync (embedded-control view))))
+
+(defun make-side2-workbench-view (&key on-pop-out (auto-claim-p t))
+  "Return a mountable Mission Control body. ON-POP-OUT is a nullary callback."
+  (ensure-side2-connection)
+  (let ((app (make-instance 'mission-control-app :embedded t :on-pop-out on-pop-out
+                                                 :auto-claim-p auto-claim-p)))
+    (make-instance 'workbench-mission-control :app app :children (list (widget app :body)))))
+
+;;; ===========================================================================
+;;; 9. Lightweight Read-Only Marginalia Context API (0 B GC signature check)
+;;; ===========================================================================
+
+(declaim (inline %marginalia-mix-fixnum))
+(defun %marginalia-mix-fixnum (acc val)
+  (declare (type fixnum acc val))
+  (logand most-positive-fixnum
+          (logxor (the fixnum (logand most-positive-fixnum (* acc 31)))
+                  (the fixnum (logand most-positive-fixnum val)))))
+
+(defun %marginalia-obj-key (obj)
+  "Cheap fixnum key for OBJ with 0 B allocation."
+  (cond
+    ((null obj) 0)
+    ((typep obj 'side2-object)
+     (let ((id (side2-object-id obj)))
+       (if (typep id 'fixnum) id (sxhash id))))
+    ((typep obj 'side2-daemon)
+     (let ((id (side2-daemon-id obj)))
+       (if (typep id 'fixnum) id (sxhash id))))
+    (t (sxhash obj))))
+
+(declaim (inline %marginalia-status-code))
+(defun %marginalia-status-code (status)
+  (case status
+    (:working 1)
+    (:blocked 2)
+    (:idle 3)
+    (:exited 4)
+    (:alive 5)
+    (:pty 6)
+    (:connected 7)
+    (:disconnected 8)
+    (otherwise 0)))
+
+(defun %marginalia-find-agent-0b (daemon session-id)
+  "Locate the SIDE2-AGENT for SESSION-ID on DAEMON with 0 B allocation."
+  (when daemon
+    (dolist (ag (side2-daemon-agents daemon) nil)
+      (when (eql (side2-object-id ag) session-id)
+        (return ag)))))
+
+(defun %marginalia-active-daemon-0b (sel-term lt sc sh)
+  "Resolve the active SIDE2-DAEMON with 0 B allocation (never calls SIDE2-DAEMONS)."
+  (or (and sel-term (side2-object-daemon sel-term))
+      (and (typep lt 'side2-daemon) lt)
+      (and (typep lt 'side2-object) (side2-object-daemon lt))
+      (and (typep lt 'side2-endpoint) (endpoint-daemon lt))
+      (and (typep sc 'side2-daemon) sc)
+      (and (typep sc 'side2-object) (side2-object-daemon sc))
+      (and (typep sc 'side2-endpoint) (endpoint-daemon sc))
+      (and sh (endpoint-daemon sh))
+      (dolist (ep generix.side2::*endpoints* nil)
+        (let ((d (endpoint-daemon ep)))
+          (when d (return d))))))
+
+(defun %marginalia-mix-u64 (acc val)
+  (declare (type fixnum acc))
+  (%marginalia-mix-fixnum acc (if (integerp val) (logand most-positive-fixnum val) 0)))
+
+(defun side2-marginalia-signature (app)
+  "Return a fixnum signature for APP's current Side2 selection and structural state.
+Strictly 0 B allocation and immune to PTY output churn (never hashes *MODEL-GENERATION*)."
+  (if (not (typep app 'mission-control-app))
+      0
+      (let* ((tc (term-choice app))
+             (tv (widget app :terminal-view))
+             (tt (and tv (term-terminal tv)))
+             (lt (layout-target app))
+             (sc (scope-target app))
+             (sp (selected-prompt app))
+             (sh (selected-host app))
+             (sel-term (or tc tt
+                           (typecase lt
+                             (side2-terminal lt)
+                             (side2-pane (side2-pane-terminal lt)))))
+             (daemon (%marginalia-active-daemon-0b sel-term lt sc sh))
+             (sel-agent (cond
+                          ((and (typep lt 'side2-agent)
+                                (or (null sel-term)
+                                    (eql (side2-object-id lt) (side2-object-id sel-term))))
+                           lt)
+                          ((and sel-term daemon)
+                           (%marginalia-find-agent-0b daemon (side2-object-id sel-term)))
+                          (t nil)))
+             (sel-status-code (%marginalia-status-code (and sel-agent (side2-agent-state sel-agent))))
+             (flags (+ (if (eq (term-view-mode app) :chat) 1 0)
+                       (if (term-focused-p app) 2 0)
+                       (if (and sel-term (side2-terminal-alive-p sel-term)) 4 0)
+                       (if (and sel-term (side2-terminal-attention-p sel-term)) 8 0)
+                       (if (and sel-term (side2-terminal-unread-p sel-term)) 16 0)
+                       (if (and daemon (side2-daemon-live-p daemon)) 32 0)))
+             (view-tag (case (active-view app)
+                         (:agents 1) (:status 2) (:prompts 3)
+                         (:reviewer 4) (:terminal 5) (:chat 6)
+                         (otherwise 0)))
+             (h 17))
+        (declare (type fixnum sel-status-code flags view-tag h))
+        (setf h (%marginalia-mix-fixnum h (%marginalia-obj-key tc)))
+        (setf h (%marginalia-mix-fixnum h (%marginalia-obj-key tt)))
+        (setf h (%marginalia-mix-fixnum h (%marginalia-obj-key lt)))
+        (setf h (%marginalia-mix-fixnum h (%marginalia-obj-key sc)))
+        (setf h (%marginalia-mix-fixnum h (%marginalia-obj-key sp)))
+        (setf h (%marginalia-mix-fixnum h (%marginalia-obj-key sh)))
+        (setf h (%marginalia-mix-fixnum h (%marginalia-obj-key daemon)))
+        (setf h (%marginalia-mix-fixnum h (+ (ash view-tag 10) (ash sel-status-code 6) flags)))
+        (when daemon
+          (setf h (%marginalia-mix-u64 h (side2-daemon-workspace-rev daemon)))
+          (setf h (%marginalia-mix-u64 h (side2-daemon-active-space-id daemon)))
+          (let ((tcount 0) (acount 0))
+            (declare (type fixnum tcount acount))
+            (dolist (tm (side2-daemon-terminals daemon))
+              (incf tcount)
+              (let ((tb (+ (if (side2-terminal-alive-p tm) 1 0)
+                           (if (side2-terminal-attention-p tm) 2 0)
+                           (if (side2-terminal-unread-p tm) 4 0))))
+                (declare (type fixnum tb))
+                (setf h (%marginalia-mix-fixnum h (%marginalia-obj-key tm)))
+                (setf h (%marginalia-mix-fixnum h tb))))
+            (dolist (ag (side2-daemon-agents daemon))
+              (incf acount)
+              (setf h (%marginalia-mix-fixnum h (%marginalia-obj-key ag)))
+              (setf h (%marginalia-mix-fixnum h (%marginalia-status-code (side2-agent-state ag)))))
+            (setf h (%marginalia-mix-fixnum h (+ (ash tcount 8) acount)))))
+        h)))
+
+(defun %side2-effective-status-kw (agent terminal &optional daemon)
+  "Resolve a crisp status keyword for Marginalia (never :UNKNOWN or NIL)."
+  (let ((astate (and agent (side2-agent-state agent))))
+    (cond
+      ((and astate (not (eq astate :unknown))) astate)
+      ((and terminal (side2-terminal-alive-p terminal))
+       (if agent :alive :pty))
+      (terminal :exited)
+      ((and daemon (side2-daemon-live-p daemon)) :connected)
+      (daemon :disconnected)
+      (t :idle))))
+
+(defun %side2-terminal-status-kw (terminal)
+  (%side2-effective-status-kw (and terminal (side2-terminal-agent terminal)) terminal))
+
+(defun %side2-terminal-label-str (terminal)
+  (or (and (fboundp 'side2-terminal-display-name)
+           (funcall 'side2-terminal-display-name terminal))
+      (terminal-name terminal)))
+
+(defun side2-current-marginalia-context (app)
+  "Return a compact read-only plist describing APP's selected Side2 session, or NIL.
+Only call when (SIDE2-MARGINALIA-SIGNATURE APP) has changed."
+  (when (typep app 'mission-control-app)
+    (let* ((tv (widget app :terminal-view))
+           (lt (layout-target app))
+           (sc (scope-target app))
+           (term (or (term-choice app)
+                     (and tv (term-terminal tv))
+                     (typecase lt
+                       (side2-terminal lt)
+                       (side2-agent (side2-agent-terminal lt))
+                       (side2-pane (side2-pane-terminal lt)))))
+           (agent (or (and term (side2-terminal-agent term))
+                      (and (typep lt 'side2-agent) lt)))
+           (pane (or (and term (side2-terminal-pane term))
+                     (and (typep lt 'side2-pane) lt)))
+           (tab (or (and pane (side2-pane-tab pane))
+                    (and (typep lt 'side2-tab) lt)
+                    (and (typep sc 'side2-tab) sc)))
+           (space (or (and tab (side2-tab-space tab))
+                      (and (typep lt 'side2-space) lt)
+                      (and (typep sc 'side2-space) sc)))
+           (daemon (or (and term (side2-object-daemon term))
+                       (and space (side2-object-daemon space))
+                       (and tab (side2-object-daemon tab))
+                       (and agent (side2-object-daemon agent))
+                       (and (typep lt 'side2-daemon) lt)
+                       (and (typep sc 'side2-daemon) sc)
+                       (and (typep lt 'side2-endpoint) (endpoint-daemon lt))
+                       (and (typep sc 'side2-endpoint) (endpoint-daemon sc))
+                       (let ((ep (selected-host app)))
+                         (and ep (endpoint-daemon ep)))
+                       (first (side2-daemons)))))
+      (when (and (null space) daemon)
+        (setf space (or (side2-daemon-active-space daemon)
+                        (first (side2-daemon-spaces daemon)))))
+      (when (and (null tab) space)
+        (setf tab (or (side2-space-active-tab space)
+                      (first (side2-space-tabs space)))))
+      (when (and (null term) tab)
+        (let ((ap (or (side2-tab-active-pane tab) (first (side2-tab-panes tab)))))
+          (when ap
+            (setf pane (or pane ap)
+                  term (side2-pane-terminal ap)
+                  agent (or agent (and term (side2-terminal-agent term)))))))
+      (let* ((ep (or (and daemon (side2-daemon-endpoint daemon))
+                     (selected-host app)))
+             (host (if ep (or (endpoint-name ep) (endpoint-label ep) "") ""))
+             (agent-name (cond
+                           (term (%side2-terminal-label-str term))
+                           (agent (or (side2-agent-name agent) ""))
+                           (pane (or (side2-pane-label pane) ""))
+                           (t "")))
+             (space-name (if space (or (side2-space-name space) "") ""))
+             (tab-name (if tab (or (side2-tab-title tab) "") ""))
+             (cwd (cond
+                    ((and pane (stringp (side2-pane-cwd pane))
+                          (plusp (length (side2-pane-cwd pane))))
+                     (side2-pane-cwd pane))
+                    ((and space (stringp (side2-space-cwd space))
+                          (plusp (length (side2-space-cwd space))))
+                     (side2-space-cwd space))
+                    (t "")))
+             (status (%side2-effective-status-kw agent term daemon))
+             (raw-siblings (or (and space (space-terminals space))
+                               (and daemon (side2-daemon-terminals daemon))))
+             (siblings (loop for st in raw-siblings
+                             unless (eq st term)
+                               collect (list (%side2-terminal-label-str st)
+                                             (side2-object-id st)
+                                             (%side2-terminal-status-kw st)))))
+        (list :signature (side2-marginalia-signature app)
+              :agent-name agent-name
+              :space-name space-name
+              :cwd cwd
+              :status status
+              :tab-name tab-name
+              :host host
+              :siblings siblings
+              :terminal term
+              :agent agent
+              :space space
+              :view-mode (term-view-mode app))))))
+
+(defun side2-focus-terminal-by-id (app terminal-id)
+  "Focus the Side2 terminal with TERMINAL-ID inside APP (switching to Terminal/Chat view)."
+  (when (typep app 'mission-control-app)
+    (let ((target (block found
+                    (dolist (daemon (side2-daemons))
+                      (dolist (tm (side2-daemon-terminals daemon))
+                        (when (equal (side2-object-id tm) terminal-id)
+                          (return-from found tm)))))))
+      (when target
+        (setf (term-choice app) target)
+        (let ((tabs (widget app :tabs))
+              (want-view (if (eq (term-view-mode app) :chat) :chat :terminal)))
+          (setf (active-view app) want-view)
+          (when (and tabs (not (eql (ui-selected-index tabs) *terminal-tab*)))
+            (setf (ui-selected-index tabs) *terminal-tab*
+                  (last-tab app) *terminal-tab*)))
+        (refresh-view-selector app)
+        (refresh-terminal app)
+        (if (eq (term-view-mode app) :chat)
+            (focus-chat-input app)
+            (focus-terminal app))
+        t))))

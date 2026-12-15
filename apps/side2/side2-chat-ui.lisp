@@ -4,6 +4,18 @@
           chat-tool-card-expanded-p
           toggle-chat-tool-card
           chat-toggle-all-tools
+          chat-inline-image
+          chat-inline-image-loaded-p
+          chat-inline-image-dimensions
+          chat-thinking-card
+          chat-thinking-card-expanded-p
+          toggle-chat-thinking-card
+          chat-toggle-all-thinking
+          *chat-thinking-default-expanded-p*
+          side2-finder-open-p
+          open-side2-finder
+          close-side2-finder
+          toggle-side2-finder
           chat-minimap-rail
           chat-jump-to-turn
           chat-stop-agent
@@ -108,6 +120,21 @@
         (:h3-fg          #x0F766EFF)
         (:checkbox-done  #x15803DFF)
         (:composer-ph    #x94A3B8FF)
+        (:think-bg       #xF3F0FAFF)
+        (:think-hover    #xEAE4F7FF)
+        (:think-drawer-bg #xF8F6FCFF)
+        (:think-border   #xD8CEEFFF)
+        (:think-accent   #x6D28D9FF)
+        (:think-pill-bg  #xEDE9FEFF)
+        (:think-pill-fg  #x6D28D9FF)
+        (:img-bg         #x141A24FF)
+        (:img-cap-bg     #xE2E8F0FF)
+        (:img-border     #xCBD5E1FF)
+        (:finder-bg      #xF1F5F9FF)
+        (:finder-border  #x94A3B8FF)
+        (:finder-sel-bg  #xDBEAFEFF)
+        (:finder-hover-bg #xE2E8F0FF)
+        (:finder-accent  #x2563EBFF)
         (otherwise       (theme-well-base theme)))
       (case key
         (:header-bg      #x182028FF)
@@ -174,6 +201,21 @@
         (:h3-fg          #x93C5FDFF)
         (:checkbox-done  #x4ADE80FF)
         (:composer-ph    #x64748BFF)
+        (:think-bg       #x1C192BFF)
+        (:think-hover    #x25213BFF)
+        (:think-drawer-bg #x161322FF)
+        (:think-border   #x352E54FF)
+        (:think-accent   #x8B5CF6FF)
+        (:think-pill-bg  #x2A2347FF)
+        (:think-pill-fg  #xC4B5FDFF)
+        (:img-bg         #x141A24FF)
+        (:img-cap-bg     #x1B2430FF)
+        (:img-border     #x2C394AFF)
+        (:finder-bg      #x141B24FF)
+        (:finder-border  #x3B4C63FF)
+        (:finder-sel-bg  #x1E334EFF)
+        (:finder-hover-bg #x1C2634FF)
+        (:finder-accent  #x3B82F6FF)
         (otherwise       (theme-well-base theme)))))
 
 (defun %chat-copy-to-clipboard (text)
@@ -191,6 +233,404 @@
 (defun %chat-open-file (path line col)
   (when *side2-open-file-fn*
     (funcall *side2-open-file-fn* path line col)))
+
+(defun %chat-open-image-path (path)
+  "Open a local image PATH via *SIDE2-OPEN-FILE-FN* or Image Viewer if loaded."
+  (when (and (stringp path) (plusp (length path))
+             (not (and (>= (length path) 7) (string-equal "http://" path :end2 7)))
+             (not (and (>= (length path) 8) (string-equal "https://" path :end2 8))))
+    (cond
+      (*side2-open-file-fn*
+       (%chat-open-file path 1 0))
+      (t
+       (let* ((pkg (find-package :generix.image-studio))
+              (fn (and pkg (find-symbol "VIEW-IMAGE" pkg))))
+         (when (and fn (fboundp fn))
+           (ignore-errors (funcall fn path))))))))
+
+;;; ---------------------------------------------------------------------------
+;;; 1b. Pure-CL Base64 Decoder, Bounded Image Cache & chat-inline-image (0 B render)
+;;; ---------------------------------------------------------------------------
+
+(defparameter *chat-image-max-w* 440
+  "Maximum logical pixel width for inline chat image cards.")
+(defparameter *chat-image-max-h* 240
+  "Maximum logical pixel height for inline chat image cards.")
+(defparameter *chat-image-cache-max* 24
+  "Maximum number of decoded scaled images retained in *CHAT-IMAGE-CACHE*.")
+
+(defvar *chat-image-cache* (make-hash-table :test #'equal)
+  "Bounded cache mapping image key -> (%CHAT-CACHED-IMAGE struct).")
+(defvar *chat-image-cache-order* nil
+  "FIFO/LRU key list bounding *CHAT-IMAGE-CACHE* to *CHAT-IMAGE-CACHE-MAX* entries.")
+
+(defstruct (%chat-cached-image (:conc-name cimg-))
+  (orig-w 0 :type fixnum)
+  (orig-h 0 :type fixnum)
+  (disp-w 0 :type fixnum)
+  (disp-h 0 :type fixnum)
+  (pixels #() :type (simple-array (unsigned-byte 32) (*))))
+
+(defvar *b64-decode-table*
+  (let ((tbl (make-array 256 :element-type '(signed-byte 8) :initial-element -1)))
+    ;; A-Z -> 0..25
+    (loop for c from (char-code #\A) to (char-code #\Z) for v from 0 do (setf (aref tbl c) v))
+    ;; a-z -> 26..51
+    (loop for c from (char-code #\a) to (char-code #\z) for v from 26 do (setf (aref tbl c) v))
+    ;; 0-9 -> 52..61
+    (loop for c from (char-code #\0) to (char-code #\9) for v from 52 do (setf (aref tbl c) v))
+    ;; standard + / and URL-safe - _
+    (setf (aref tbl (char-code #\+)) 62
+          (aref tbl (char-code #\-)) 62
+          (aref tbl (char-code #\/)) 63
+          (aref tbl (char-code #\_)) 63
+          ;; whitespace -> -2, padding '=' -> -3
+          (aref tbl (char-code #\Space)) -2
+          (aref tbl (char-code #\Tab)) -2
+          (aref tbl (char-code #\Newline)) -2
+          (aref tbl (char-code #\Return)) -2
+          (aref tbl (char-code #\=)) -3)
+    tbl)
+  "256-entry lookup table for fast pure-CL base64 decoding.")
+
+(defun %decode-base64-octets (str)
+  "Decode base64 (standard or URL-safe, whitespace-tolerant) string STR into (SIMPLE-ARRAY (UNSIGNED-BYTE 8) (*))."
+  (unless (stringp str)
+    (error "Base64 input must be a string"))
+  (let* ((len (length str))
+         (tbl *b64-decode-table*)
+         (max-out (max 0 (* 3 (ceiling len 4))))
+         (out (make-array max-out :element-type '(unsigned-byte 8)))
+         (opos 0)
+         (acc 0)
+         (qcount 0)
+         (pad-seen nil))
+    (declare (type (simple-array (signed-byte 8) (256)) tbl)
+             (type (simple-array (unsigned-byte 8) (*)) out)
+             (type fixnum len max-out opos acc qcount))
+    (dotimes (i len)
+      (let ((code (char-code (char str i))))
+        (when (>= code 256)
+          (error "Invalid base64 character code ~D" code))
+        (let ((v (aref tbl code)))
+          (declare (type (signed-byte 8) v))
+          (cond
+            ((>= v 0)
+             (when pad-seen (error "Unexpected data after base64 padding"))
+             (setf acc (logior (ash acc 6) v))
+             (incf qcount)
+             (when (= qcount 4)
+               (setf (aref out opos)       (logand #xFF (ash acc -16))
+                     (aref out (+ opos 1)) (logand #xFF (ash acc -8))
+                     (aref out (+ opos 2)) (logand #xFF acc))
+               (incf opos 3)
+               (setf acc 0 qcount 0)))
+            ((= v -2) nil) ; whitespace
+            ((= v -3) (setf pad-seen t)) ; '='
+            (t (error "Invalid base64 character ~S" (char str i)))))))
+    (case qcount
+      (0 nil)
+      (1 (error "Truncated base64 quantum"))
+      (2
+       (setf (aref out opos) (logand #xFF (ash acc -4)))
+       (incf opos 1))
+      (3
+       (setf (aref out opos)       (logand #xFF (ash acc -10))
+             (aref out (+ opos 1)) (logand #xFF (ash acc -2)))
+       (incf opos 2)))
+    (if (= opos max-out)
+        out
+        (let ((trimmed (make-array opos :element-type '(unsigned-byte 8))))
+          (replace trimmed out :end1 opos :end2 opos)
+          trimmed))))
+
+(defun %b64-fingerprint (data)
+  "Fast O(1) sampled hash of base64 string DATA for cache keys."
+  (let* ((n (length data))
+         (h 5381))
+    (flet ((feed (a b)
+             (loop for i from a below (min n b) do
+               (setf h (logand #xFFFFFFFF (+ (* h 33) (char-code (char data i))))))))
+      (if (<= n 1024)
+          (feed 0 n)
+          (progn
+            (feed 0 256)
+            (feed (floor n 2) (+ (floor n 2) 256))
+            (feed (- n 256) n))))
+    h))
+
+(defun %fit-image-dimensions (orig-w orig-h &optional (max-w *chat-image-max-w*) (max-h *chat-image-max-h*))
+  "Fit ORIG-W x ORIG-H within MAX-W x MAX-H preserving exact aspect ratio without upscaling."
+  (cond
+    ((or (<= orig-w 0) (<= orig-h 0)) (values 1 1))
+    ((and (<= orig-w max-w) (<= orig-h max-h)) (values orig-w orig-h))
+    (t
+     (let* ((sx (/ (float max-w 1.0d0) (float orig-w 1.0d0)))
+            (sy (/ (float max-h 1.0d0) (float orig-h 1.0d0)))
+            (sc (min sx sy)))
+       (values (max 1 (min max-w (round (* orig-w sc))))
+               (max 1 (min max-h (round (* orig-h sc)))))))))
+
+(defun %build-cached-image-pixels (img)
+  "Convert GENERIX-IMAGE IMG into a scaled premultiplied ARGB32/BGRA32 %CHAT-CACHED-IMAGE."
+  (let* ((sw (the fixnum (generix.image:image-width img)))
+         (sh (the fixnum (generix.image:image-height img)))
+         (src (the (simple-array (unsigned-byte 8) (*)) (generix.image:image-rgba img))))
+    (multiple-value-bind (dw dh) (%fit-image-dimensions sw sh)
+      (let ((pixels (make-array (* dw dh) :element-type '(unsigned-byte 32))))
+        (declare (type fixnum sw sh dw dh)
+                 (type (simple-array (unsigned-byte 32) (*)) pixels))
+        (dotimes (dy dh)
+          (let* ((sy (min (1- sh) (the fixnum (floor (* dy sh) dh))))
+                 (srow (* sy sw))
+                 (drow (* dy dw))
+                 (ck-y (logand (ash dy -3) 1)))
+            (dotimes (dx dw)
+              (let* ((sx (min (1- sw) (the fixnum (floor (* dx sw) dw))))
+                     (soff (* 4 (+ srow sx)))
+                     (r (aref src soff))
+                     (g (aref src (+ soff 1)))
+                     (b (aref src (+ soff 2)))
+                     (a (aref src (+ soff 3))))
+                (setf (aref pixels (+ drow dx))
+                      (if (= a 255)
+                          (logior #xFF000000 (ash r 16) (ash g 8) b)
+                          (let* ((dark-p (zerop (logxor ck-y (logand (ash dx -3) 1))))
+                                 (br (if dark-p 26 36))
+                                 (bg (if dark-p 32 44))
+                                 (bb (if dark-p 43 58))
+                                 (inv (- 255 a))
+                                 (or-v (ash (+ (* r a) (* br inv) 127) -8))
+                                 (og-v (ash (+ (* g a) (* bg inv) 127) -8))
+                                 (ob-v (ash (+ (* b a) (* bb inv) 127) -8)))
+                            (logior #xFF000000 (ash or-v 16) (ash og-v 8) ob-v))))))))
+        (make-%chat-cached-image :orig-w sw :orig-h sh :disp-w dw :disp-h dh :pixels pixels)))))
+
+(defun %decode-image-spec-raw (spec)
+  "Safely decode image SPEC plist into a GENERIX-IMAGE, returning NIL on any error."
+  (handler-case
+      (let ((kind (getf spec :kind)))
+        (case kind
+          (:path
+           (let ((p (getf spec :path)))
+             (when (and (stringp p) (plusp (length p))
+                        (not (and (>= (length p) 7) (string-equal "http://" p :end2 7)))
+                        (not (and (>= (length p) 8) (string-equal "https://" p :end2 8)))
+                        (probe-file p))
+               (generix.image:load-image-file p))))
+          (:base64
+           (let ((data (getf spec :data)))
+             (when (and (stringp data) (plusp (length data)))
+               (let* ((bytes (%decode-base64-octets data))
+                      (n (length bytes)))
+                 (cond
+                   ((and (>= n 8) (null (mismatch bytes #(137 80 78 71 13 10 26 10) :end1 8)))
+                    (generix.image:decode-png-octets bytes))
+                   ((and (>= n 2) (= (aref bytes 0) 66) (= (aref bytes 1) 77))
+                    (generix.image:decode-bmp-octets bytes))
+                   ((and (>= n 2) (= (aref bytes 0) 80) (member (aref bytes 1) '(53 54)))
+                    (generix.image:decode-ppm-octets bytes))
+                   (t nil))))))
+          (otherwise nil)))
+    (error () nil)))
+
+(defun %load-cached-chat-image (spec)
+  "Decode and cache SPEC in *CHAT-IMAGE-CACHE* (bounded to *CHAT-IMAGE-CACHE-MAX* entries).
+Returns a %CHAT-CACHED-IMAGE or NIL."
+  (let* ((kind (getf spec :kind))
+         (key (case kind
+                (:path
+                 (let ((p (getf spec :path)))
+                   (when (stringp p)
+                     (let ((mtime (and (not (and (>= (length p) 7) (string-equal "http://" p :end2 7)))
+                                       (not (and (>= (length p) 8) (string-equal "https://" p :end2 8)))
+                                       (ignore-errors (file-write-date p)))))
+                       (list :path p mtime)))))
+                (:base64
+                 (let ((data (getf spec :data)))
+                   (when (stringp data)
+                     (list :base64 (or (getf spec :mime) "image/png")
+                           (length data) (%b64-fingerprint data)))))
+                (otherwise nil))))
+    (when key
+      (multiple-value-bind (cached found) (gethash key *chat-image-cache*)
+        (when found
+          (return-from %load-cached-chat-image cached)))
+      (let* ((img (%decode-image-spec-raw spec))
+             (entry (when img (%build-cached-image-pixels img))))
+        (when entry
+          (loop while (>= (hash-table-count *chat-image-cache*) *chat-image-cache-max*)
+                for evict = (pop *chat-image-cache-order*)
+                while evict do (remhash evict *chat-image-cache*))
+          (setf (gethash key *chat-image-cache*) entry
+                *chat-image-cache-order* (nconc *chat-image-cache-order* (list key))))
+        entry))))
+
+(defun %blit-cached-bgra32 (canvas pixels src-w src-h rx ry rw rh)
+  "Blit premultiplied ARGB32/BGRA32 PIXELS (SRC-W x SRC-H) onto CANVAS at logical rect (RX, RY, RW, RH),
+intersected with CANVAS's active physical clip bounds (0 B GC)."
+  (declare (type (simple-array (unsigned-byte 32) (*)) pixels)
+           (type fixnum src-w src-h rx ry rw rh)
+           (optimize (speed 3) (safety 1)))
+  (let* ((dst (canvas-sap canvas))
+         (sfp (canvas-scale-fp canvas))
+         (hi-p (> sfp +canvas-scale-fp-one+))
+         (cw (the fixnum (canvas-pixel-width canvas)))
+         (ch (the fixnum (canvas-pixel-height canvas)))
+         (prx (if hi-p (canvas-scale-px rx sfp) rx))
+         (pry (if hi-p (canvas-scale-px ry sfp) ry))
+         (prx1 (if hi-p (canvas-scale-px (the fixnum (+ rx rw)) sfp) (the fixnum (+ rx rw))))
+         (pry1 (if hi-p (canvas-scale-px (the fixnum (+ ry rh)) sfp) (the fixnum (+ ry rh))))
+         (prw (the fixnum (- prx1 prx)))
+         (prh (the fixnum (- pry1 pry))))
+    (declare (type (unsigned-byte 32) sfp)
+             (type fixnum cw ch prx pry prx1 pry1 prw prh))
+    (multiple-value-bind (cleft ctop cright cbottom)
+        (generix.canvas::%physical-clip-bounds canvas)
+      (declare (type fixnum cleft ctop cright cbottom))
+      (let ((x0 (max 0 cleft prx))
+            (y0 (max 0 ctop pry))
+            (x1 (min cw cright prx1))
+            (y1 (min ch cbottom pry1)))
+        (declare (type fixnum x0 y0 x1 y1))
+        (when (and (< x0 x1) (< y0 y1) (plusp prw) (plusp prh) (plusp src-w) (plusp src-h))
+          (if (and (= prw src-w) (= prh src-h))
+              (loop for py fixnum from y0 below y1
+                    for sy fixnum = (the fixnum (- py pry))
+                    for srow fixnum = (the fixnum (* sy src-w))
+                    for drow fixnum = (the fixnum (* py cw)) do
+                      (loop for px fixnum from x0 below x1
+                            for sx fixnum = (the fixnum (- px prx))
+                            for doff fixnum = (the fixnum (ash (the fixnum (+ drow px)) 2)) do
+                              (setf (sb-sys:sap-ref-32 dst doff)
+                                    (aref pixels (the fixnum (+ srow sx))))))
+              (loop for py fixnum from y0 below y1
+                    for sy fixnum = (min (1- src-h) (the fixnum (floor (the fixnum (* (- py pry) src-h)) prh)))
+                    for srow fixnum = (the fixnum (* sy src-w))
+                    for drow fixnum = (the fixnum (* py cw)) do
+                      (loop for px fixnum from x0 below x1
+                            for sx fixnum = (min (1- src-w) (the fixnum (floor (the fixnum (* (- px prx) src-w)) prw)))
+                            for doff fixnum = (the fixnum (ash (the fixnum (+ drow px)) 2)) do
+                              (setf (sb-sys:sap-ref-32 dst doff)
+                                    (aref pixels (the fixnum (+ srow sx))))))))))))
+
+(defun %image-display-label (spec)
+  (let ((alt (getf spec :alt))
+        (path (getf spec :path))
+        (mime (getf spec :mime)))
+    (cond
+      ((and (stringp alt) (plusp (length (%trim-ws alt)))) (%trim-ws alt))
+      ((and (stringp path) (plusp (length path)))
+       (let ((slash (position #\/ path :from-end t)))
+         (if (and slash (< (1+ slash) (length path)))
+             (subseq path (1+ slash))
+             path)))
+      ((and (stringp mime) (plusp (length mime))) mime)
+      (t "image"))))
+
+(defclass chat-inline-image (ui-node)
+  ((spec        :initarg :spec        :initform nil :reader inline-image-spec)
+   (local-path  :initarg :local-path  :initform nil :reader inline-image-path)
+   (cached      :initarg :cached      :initform nil :reader inline-image-cached)
+   (caption     :initarg :caption     :initform ""  :reader inline-image-caption)
+   (placeholder :initarg :placeholder :initform ""  :reader inline-image-placeholder))
+  (:default-initargs :min-w 80 :min-h 30)
+  (:documentation "Retained inline chat image card with cached scaled BGRA32 buffer (0 B render)."))
+
+(defun chat-inline-image-loaded-p (widget)
+  "True when CHAT-INLINE-IMAGE WIDGET successfully decoded its image."
+  (and (typep widget 'chat-inline-image)
+       (not (null (inline-image-cached widget)))))
+
+(defun chat-inline-image-dimensions (widget)
+  "Return (VALUES orig-w orig-h disp-w disp-h) for a loaded CHAT-INLINE-IMAGE, or (VALUES NIL NIL)."
+  (let ((c (and (typep widget 'chat-inline-image) (inline-image-cached widget))))
+    (if c
+        (values (cimg-orig-w c) (cimg-orig-h c) (cimg-disp-w c) (cimg-disp-h c))
+        (values nil nil))))
+
+(defun make-chat-inline-image (spec)
+  "Construct a CHAT-INLINE-IMAGE widget from SPEC (:kind :path|:base64 ...), degrading cleanly on errors."
+  (let* ((cached (%load-cached-chat-image spec))
+         (lbl (display-text (%image-display-label spec) 48))
+         (path (when (eq (getf spec :kind) :path)
+                 (let ((p (getf spec :path)))
+                   (when (and (stringp p)
+                              (not (and (>= (length p) 7) (string-equal "http://" p :end2 7)))
+                              (not (and (>= (length p) 8) (string-equal "https://" p :end2 8))))
+                     p))))
+         (caption (if cached
+                      (format nil "~A · ~Dx~D" lbl (cimg-orig-w cached) (cimg-orig-h cached))
+                      ""))
+         (placeholder (if cached
+                          ""
+                          (format nil "[Image: ~A — unavailable]" lbl))))
+    (make-instance 'chat-inline-image
+                   :spec spec
+                   :local-path path
+                   :cached cached
+                   :caption caption
+                   :placeholder placeholder)))
+
+(defmethod ui-pointer-action ((n chat-inline-image) (button (eql 272)))
+  (when (and (inline-image-path n) (chat-inline-image-loaded-p n))
+    (values :open "Open image")))
+
+(defmethod ui-measure ((n chat-inline-image) w h)
+  (declare (ignore h))
+  (let ((c (inline-image-cached n)))
+    (if (null c)
+        (values (min (if (and (integerp w) (> w 80)) w 360) 360) 30)
+        (let* ((dw (cimg-disp-w c))
+               (dh (cimg-disp-h c))
+               (max-w (if (and (integerp w) (> w 40)) (- w 8) *chat-image-max-w*))
+               (fit-w (min dw max-w))
+               (fit-h (if (< fit-w dw) (max 1 (round (* dh fit-w) (max 1 dw))) dh)))
+          (values (max 120 (+ fit-w 8)) (+ fit-h 8 20))))))
+
+(defmethod ui-handle-pointer ((n chat-inline-image) phase x y button mods)
+  (declare (ignore x y mods))
+  (when (and (eq phase :press) (= button 272) (inline-image-path n))
+    (play-sound :click)
+    (%chat-open-image-path (inline-image-path n))
+    t))
+
+(defmethod ui-render ((n chat-inline-image) c theme root)
+  (let* ((x (ui-draw-x n root))
+         (y (ui-draw-y n root))
+         (w (ui-w n))
+         (h (ui-h n))
+         (cached (inline-image-cached n)))
+    (if (null cached)
+        (let ((ty (+ y (max 2 (floor (- h generix.canvas:*ui-font-size*) 2)))))
+          (canvas-fill-rect c x y w h (%chat-color theme :code-bg))
+          (canvas-stroke-rect c x y w h 1 (%chat-color theme :img-border))
+          (with-widget-clip (c (+ x 6) y (max 0 (- w 12)) h)
+            (canvas-draw-text c (inline-image-placeholder n) (+ x 8) ty
+                              (theme-muted-fg theme) :font :ui-small)))
+        (let* ((dw (cimg-disp-w cached))
+               (dh (cimg-disp-h cached))
+               (avail-w (max 16 (- w 8)))
+               (avail-h (max 16 (- h 28)))
+               (draw-w (min dw avail-w))
+               (draw-h (min dh avail-h))
+               (card-w (min w (max 120 (+ draw-w 8))))
+               (card-h (min h (+ draw-h 8 20)))
+               (img-x (+ x 4))
+               (img-y (+ y 4))
+               (cap-y (+ y card-h -20))
+               (cap-ty (+ cap-y (max 2 (floor (- 20 generix.canvas:*ui-font-size*) 2)))))
+          ;; Dark backdrop behind image (great for transparent PNGs)
+          (canvas-fill-rect c x y card-w card-h (%chat-color theme :img-bg))
+          ;; Direct 0-B BGRA32 blit into canvas
+          (%blit-cached-bgra32 c (cimg-pixels cached) dw dh img-x img-y draw-w draw-h)
+          ;; Bottom caption bar
+          (canvas-fill-rect c (+ x 1) cap-y (max 0 (- card-w 2)) 19 (%chat-color theme :img-cap-bg))
+          (with-widget-clip (c (+ x 6) cap-y (max 0 (- card-w 12)) 19)
+            (canvas-draw-text c (inline-image-caption n) (+ x 6) cap-ty
+                              (theme-muted-fg theme) :font :ui-small))
+          ;; Crisp 1 px outer border
+          (canvas-stroke-rect c x y card-w card-h 1 (%chat-color theme :img-border))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 2. Contextual Moshi Chat Header
@@ -600,6 +1040,7 @@
         (args (chat-message-tool-args msg))
         (diff (chat-message-tool-diff msg))
         (out (chat-message-tool-output msg))
+        (imgs (chat-message-images msg))
         (refs (chat-message-file-refs msg))
         (err-p (chat-message-tool-error-p msg)))
     (when (and (stringp args) (plusp (length args)))
@@ -615,6 +1056,8 @@
               for i from 0
               do (setf (svref vec i) (cons (if err-p :del :normal) ln)))
         (push (make-instance 'chat-code-body :lines vec) kids)))
+    (dolist (spec imgs)
+      (push (make-chat-inline-image spec) kids))
     (when refs
       (let ((first-ref (first refs)))
         (destructuring-bind (lbl path line col) first-ref
@@ -637,7 +1080,8 @@
          (err-p (not (null (chat-message-tool-error-p msg))))
          (has-result (or (and (stringp (chat-message-tool-output msg))
                               (plusp (length (chat-message-tool-output msg))))
-                         (not (null (chat-message-tool-diff msg)))))
+                         (not (null (chat-message-tool-diff msg)))
+                         (not (null (chat-message-images msg)))))
          (status (cond (err-p :error)
                        (has-result :ok)
                        (t :neutral)))
@@ -667,7 +1111,8 @@
           (let* ((err-p (not (null (chat-message-tool-error-p msg))))
                  (has-res (or (and (stringp (chat-message-tool-output msg))
                                    (plusp (length (chat-message-tool-output msg))))
-                              (not (null (chat-message-tool-diff msg)))))
+                              (not (null (chat-message-tool-diff msg)))
+                              (not (null (chat-message-images msg)))))
                  (hdr (tool-card-header card))
                  (drawer (tool-card-drawer card)))
             (setf (tool-card-error-p card) err-p)
@@ -1326,10 +1771,73 @@ Returns (VALUES prefix prefix-kind indent-px body-text) or NIL."
                    :indent-px indent-px :heading-level heading-level
                    :error-p error-p :quote-p quote-p)))
 
+(defun %strip-md-image-target (raw-target)
+  "Normalize Markdown image target: unwrap <...> or strip trailing \"title\" / 'title'."
+  (let ((tstr (%trim-ws raw-target)))
+    (cond
+      ((and (>= (length tstr) 2) (char= #\< (char tstr 0)))
+       (let ((gt (position #\> tstr :start 1)))
+         (if gt (%trim-ws (subseq tstr 1 gt)) tstr)))
+      (t
+       (let ((sp (position #\Space tstr)))
+         (if (and sp (< (1+ sp) (length tstr))
+                  (member (char tstr (1+ sp)) '(#\" #\')))
+             (subseq tstr 0 sp)
+             tstr))))))
+
+(defun %split-line-markdown-images (line)
+  "Split LINE into (:TEXT . str) and (:IMAGE . spec) segments, ignoring inline backtick code.
+Returns NIL when LINE contains no Markdown image specs."
+  (when (and (stringp line) (search "![" line))
+    (let ((len (length line))
+          (i 0)
+          (buf (make-string-output-stream))
+          (parts nil)
+          (found nil))
+      (flet ((flush ()
+               (let ((chunk (%trim-ws (get-output-stream-string buf))))
+                 (when (plusp (length chunk))
+                   (push (cons :text chunk) parts)))))
+        (loop while (< i len) do
+          (let ((ch (char line i)))
+            (cond
+              ((char= ch #\`)
+               (let* ((ticks (loop for j from i below len
+                                   while (char= #\` (char line j)) count 1))
+                      (delim (subseq line i (+ i ticks)))
+                      (close (search delim line :start2 (+ i ticks)))
+                      (end (if close (+ close ticks) (+ i ticks))))
+                 (write-string (subseq line i end) buf)
+                 (setf i end)))
+              ((and (char= ch #\!) (< (1+ i) len) (char= #\[ (char line (1+ i))))
+               (let* ((rb (position #\] line :start (+ i 2)))
+                      (lp (and rb (< (1+ rb) len) (char= #\( (char line (1+ rb))) (1+ rb)))
+                      (rp (and lp (position #\) line :start (1+ lp)))))
+                 (if (and rb lp rp (> rp (1+ lp)))
+                     (let* ((alt (subseq line (+ i 2) rb))
+                            (target (%strip-md-image-target (subseq line (1+ lp) rp)))
+                            (spec (%make-image-spec-from-uri target :alt alt)))
+                       (if spec
+                           (progn
+                             (flush)
+                             (push (cons :image spec) parts)
+                             (setf found t i (1+ rp)))
+                           (progn
+                             (write-char ch buf)
+                             (incf i))))
+                     (progn
+                       (write-char ch buf)
+                       (incf i)))))
+              (t
+               (write-char ch buf)
+               (incf i)))))
+        (flush))
+      (when found (nreverse parts)))))
+
 (defun %build-moshi-markdown-widgets (text &key error-p quote-p)
   "Turn Markdown TEXT into rich inline blocks (bold/italic/code-pills/links/strike),
 multi-level headings, hanging-indent lists/checkboxes, blockquotes, GFM tables, HRs,
-and sunken diff-aware CHAT-CODE-BLOCKs."
+inline images, and sunken diff-aware CHAT-CODE-BLOCKs."
   (let* ((widgets nil)
          (in-code nil)
          (code-lang "")
@@ -1406,6 +1914,15 @@ and sunken diff-aware CHAT-CODE-BLOCKs."
              (flush-quote)
              (push (make-instance 'chat-hr) widgets)
              (incf idx))
+            ;; Inline Markdown image(s): ![alt](/abs/path.png) or ![alt](file:///...)
+            ((%split-line-markdown-images trimmed)
+             (flush-para)
+             (flush-quote)
+             (dolist (seg (%split-line-markdown-images trimmed))
+               (if (eq (car seg) :image)
+                   (push (make-chat-inline-image (cdr seg)) widgets)
+                   (push (%make-rich-widget (cdr seg) :error-p error-p :quote-p quote-p) widgets)))
+             (incf idx))
             (t
              (flush-quote)
              (multiple-value-bind (hl htext) (%heading-parts trimmed)
@@ -1427,6 +1944,206 @@ and sunken diff-aware CHAT-CODE-BLOCKs."
       (if in-code (flush-code) (flush-para)))
     (nreverse widgets)))
 
+;;; ---------------------------------------------------------------------------
+;;; 5b. Collapsible Thinking Cards (chat-thinking-card, 0 B render)
+;;; ---------------------------------------------------------------------------
+
+(defparameter *chat-thinking-default-expanded-p* nil
+  "When NIL (default), CHAT-THINKING-CARDs start collapsed to keep transcripts scannable.")
+
+(defun %thinking-word-count (text)
+  (let ((n 0) (in-word nil))
+    (when (stringp text)
+      (loop for ch across text do
+        (if (member ch '(#\Space #\Tab #\Newline #\Return))
+            (setf in-word nil)
+            (unless in-word
+              (setf in-word t)
+              (incf n)))))
+    n))
+
+(defun %thinking-preview-snippet (text)
+  (if (not (stringp text))
+      ""
+      (let* ((trimmed (%trim-ws text))
+             (nl (position #\Newline trimmed))
+             (first-ln (if nl (%trim-ws (subseq trimmed 0 nl)) trimmed)))
+        (display-text (%strip-inline-md first-ln) 72))))
+
+(defclass chat-thinking-header (ui-node)
+  ((owner-card :initarg :owner-card :reader thinking-header-card)
+   (preview    :initarg :preview    :initform "" :reader thinking-header-preview)
+   (words-text :initarg :words-text :initform "(0w)" :reader thinking-header-words)
+   (pill-w     :initform 56 :accessor thinking-header-pill-w)
+   (words-w    :initform 32 :accessor thinking-header-words-w)
+   (cached-gen :initform nil :accessor thinking-header-cached-gen)
+   (pressed    :initform nil :accessor thinking-header-pressed-p))
+  (:default-initargs :focusable-p t :min-w 100 :min-h 26)
+  (:documentation "Single-row clickable header for CHAT-THINKING-CARD (0 B render)."))
+
+(defun %ensure-thinking-header-widths (n)
+  (let ((gen (theme-generation)))
+    (unless (eql gen (thinking-header-cached-gen n))
+      (setf (thinking-header-pill-w n) (measure-text "THINKING" :font :ui-small)
+            (thinking-header-words-w n) (measure-text (thinking-header-words n) :font :ui-small)
+            (thinking-header-cached-gen n) gen))))
+
+(defmethod ui-pointer-action ((n chat-thinking-header) (button (eql 272)))
+  (values :activate "Expand or collapse thinking block"))
+
+(defmethod ui-measure ((n chat-thinking-header) w h)
+  (declare (ignore w h))
+  (values (max 100 (ui-min-w n)) (max 26 (ui-control-height))))
+
+(defun %activate-thinking-header (n)
+  (play-sound :click)
+  (toggle-chat-thinking-card (thinking-header-card n)))
+
+(defmethod ui-handle-pointer ((n chat-thinking-header) phase x y button mods)
+  (declare (ignore mods))
+  (let ((inside (eq n (and (ui-root-of n) (ui-hit-test (ui-root-of n) x y)))))
+    (case phase
+      (:press
+       (when (= button 272)
+         (setf (thinking-header-pressed-p n) t)
+         (ui-invalidate n)
+         (values t n)))
+      (:motion
+       (when (eq n generix.ui::*captured-target*)
+         (unless (eq inside (thinking-header-pressed-p n))
+           (setf (thinking-header-pressed-p n) inside)
+           (ui-invalidate n))
+         t))
+      ((:release :cancel)
+       (when (or (thinking-header-pressed-p n) (eq n generix.ui::*captured-target*))
+         (setf (thinking-header-pressed-p n) nil)
+         (ui-invalidate n)
+         (when (and inside (eq phase :release) (= button 272))
+           (%activate-thinking-header n))
+         t)))))
+
+(defmethod ui-handle-key ((n chat-thinking-header) kc ks mods state)
+  (declare (ignore kc))
+  (when (and (= state 1) (zerop mods) (member ks '(#x20 #xff0d)))
+    (%activate-thinking-header n)
+    t))
+
+(defmethod ui-render ((n chat-thinking-header) c theme root)
+  (%ensure-thinking-header-widths n)
+  (let* ((x (ui-draw-x n root))
+         (y (ui-draw-y n root))
+         (w (ui-w n))
+         (h (ui-h n))
+         (card (thinking-header-card n))
+         (expanded (chat-thinking-card-expanded-p card))
+         (hovered (or (eq n (ui-hovered-node root)) (thinking-header-pressed-p n)))
+         (bg (%chat-color theme (if hovered :think-hover :think-bg)))
+         (caret (if expanded "▾" "▸"))
+         (preview (thinking-header-preview n))
+         (wtxt (thinking-header-words n))
+         (ty (+ y (max 2 (floor (- h (+ 2 generix.canvas:*ui-font-size*)) 2))))
+         (small-ty (+ y (max 2 (floor (- h generix.canvas:*ui-font-size*) 2))))
+         (cx (+ x 8))
+         (right-limit (+ x w -6)))
+    (canvas-fill-rect c x y w h bg)
+    (with-widget-clip (c x y w h)
+      (canvas-draw-text c caret cx ty (%chat-color theme :think-accent) :font :mono-small)
+      (incf cx 14)
+      ;; THINKING pill
+      (let* ((pw (+ (thinking-header-pill-w n) 10))
+             (ph (max 16 (- h 8)))
+             (py (+ y (floor (- h ph) 2))))
+        (canvas-fill-rect c cx py pw ph (%chat-color theme :think-pill-bg))
+        (canvas-draw-text c "THINKING" (+ cx 5) small-ty (%chat-color theme :think-pill-fg) :font :ui-small)
+        (incf cx (+ pw 8)))
+      ;; Right-aligned word count pill
+      (let* ((ww (thinking-header-words-w n))
+             (wx (- right-limit ww 2)))
+        (when (> wx (+ cx 20))
+          (canvas-draw-text c wtxt wx small-ty (theme-muted-fg theme) :font :ui-small)
+          (setf right-limit (- wx 8))))
+      ;; 1-line muted preview snippet
+      (when (and (plusp (length preview)) (> right-limit cx))
+        (with-widget-clip (c cx y (max 0 (- right-limit cx)) h)
+          (canvas-draw-text c preview cx ty (%chat-color theme :italic-fg) :font :ui))))))
+
+(defclass chat-thinking-card (ui-vstack)
+  ((message    :initarg :message    :reader thinking-card-message)
+   (expanded-p :initarg :expanded-p :initform nil :accessor chat-thinking-card-expanded-p)
+   (header     :initform nil        :accessor thinking-card-header)
+   (drawer     :initform nil        :accessor thinking-card-drawer))
+  (:default-initargs :padding 1 :gap 0)
+  (:documentation "Collapsible low-noise Moshi thinking card with violet left accent stripe (0 B render)."))
+
+(defmethod ui-render :around ((n chat-thinking-card) c theme root)
+  (let ((*ui-well-context-p* t))
+    (call-next-method)))
+
+(defmethod ui-render :before ((n chat-thinking-card) c theme root)
+  (let ((x (ui-draw-x n root))
+        (y (ui-draw-y n root))
+        (w (ui-w n))
+        (h (ui-h n)))
+    (canvas-fill-rect c x y w h (%chat-color theme :think-drawer-bg))
+    (canvas-stroke-rect c x y w h 1 (%chat-color theme :think-border))
+    (canvas-fill-rect c x y 3 h (%chat-color theme :think-accent))))
+
+(defun %app-for-ui-node (node)
+  "Find the MISSION-CONTROL-APP owning NODE (if any), for live header refreshes."
+  (loop for p = node then (ui-parent p)
+        while p
+        when (typep p 'workbench-mission-control)
+          return (embedded-control p)
+        finally (let ((root (ui-root-of node)))
+                  (when root
+                    (let* ((win (generix.ui::root-window root))
+                           (wapp (and win (ignore-errors (native-window-app win)))))
+                      (when (typep wapp 'mission-control-app)
+                        (return wapp)))
+                    (dolist (app (%live-mission-control-apps))
+                      (when (eq root (ui-app-root app))
+                        (return app)))))))
+
+(defun toggle-chat-thinking-card (card &optional (force-state :toggle))
+  "Expand or collapse CHAT-THINKING-CARD CARD. Returns the new expanded state."
+  (when (typep card 'chat-thinking-card)
+    (let* ((next (if (eq force-state :toggle)
+                     (not (chat-thinking-card-expanded-p card))
+                     (not (null force-state))))
+           (drawer (thinking-card-drawer card)))
+      (setf (chat-thinking-card-expanded-p card) next)
+      (when drawer
+        (setf (ui-visible-p drawer) next))
+      (let ((owner (%app-for-ui-node card)))
+        (when owner (refresh-moshi-chat-header owner)))
+      (ui-invalidate card :layout t)
+      (let ((root (ui-root-of card)))
+        (when root
+          (ui-repair-root root)
+          (ui-invalidate root :layout t)))
+      next)))
+
+(defun %build-chat-thinking-card (msg)
+  "Construct a CHAT-THINKING-CARD for a :THINKING CHAT-MESSAGE."
+  (let* ((text (or (chat-message-text msg) ""))
+         (expanded (not (null *chat-thinking-default-expanded-p*)))
+         (words (%thinking-word-count text))
+         (preview (%thinking-preview-snippet text))
+         (card (make-instance 'chat-thinking-card :message msg :expanded-p expanded))
+         (hdr (make-instance 'chat-thinking-header
+                             :owner-card card
+                             :preview preview
+                             :words-text (format nil "(~Dw)" words)))
+         (body (%build-moshi-markdown-widgets text :quote-p t))
+         (drawer (make-instance 'ui-vstack :padding 6 :gap 4 :visible-p expanded
+                                :children (or body
+                                              (list (make-instance 'ui-label :text "(empty)"
+                                                                   :font :ui-small :color-role :muted))))))
+    (setf (thinking-card-header card) hdr
+          (thinking-card-drawer card) drawer)
+    (ui-rebuild-children card (list hdr drawer))
+    card))
+
 (defun %system-error-p (text)
   (and (stringp text)
        (or (and (>= (length text) 6) (string-equal "Error:" text :end2 6))
@@ -1442,11 +2159,14 @@ and sunken diff-aware CHAT-CODE-BLOCKs."
   (let* ((role (chat-message-role msg))
          (text (or (chat-message-text msg) ""))
          (refs (chat-message-file-refs msg))
+         (imgs (chat-message-images msg))
          (model (chat-message-model msg))
          (turn (chat-message-turn-index msg)))
     (cond
       ((eq role :tool)
        (%build-chat-tool-card msg))
+      ((eq role :thinking)
+       (%build-chat-thinking-card msg))
       ((and (eq role :system) (%checkpoint-text-p text))
        (make-instance 'chat-checkpoint-divider :caption text))
       (t
@@ -1472,6 +2192,14 @@ and sunken diff-aware CHAT-CODE-BLOCKs."
                                                :font :ui-small :color-role :muted)))))
               (hdr-row (make-instance 'ui-hstack :padding 0 :gap 6 :children hdr-children))
               (body-widgets (%build-moshi-markdown-widgets text :error-p err-p))
+              (md-img-paths (loop for w in body-widgets
+                                  when (and (typep w 'chat-inline-image) (inline-image-path w))
+                                    collect (inline-image-path w)))
+              (attached-img-widgets
+                (loop for spec in imgs
+                      unless (and (eq (getf spec :kind) :path)
+                                  (member (getf spec :path) md-img-paths :test #'equal))
+                        collect (make-chat-inline-image spec)))
               (ref-strip
                 (when refs
                   (make-instance
@@ -1485,6 +2213,7 @@ and sunken diff-aware CHAT-CODE-BLOCKs."
                         :role role :error-p err-p :turn-index turn :model model
                         :children (append (list hdr-row)
                                           body-widgets
+                                          attached-img-widgets
                                           (when ref-strip (list ref-strip)))))))))
 
 ;;; ---------------------------------------------------------------------------
@@ -1686,25 +2415,57 @@ Returns the matched CHAT-MESSAGE-CARD or NIL."
         (when (and (stringp mdl) (plusp (length mdl)))
           (setf found mdl))))))
 
+(defun chat-toggle-all-thinking (target &optional (force-state :toggle))
+  "Expand or collapse all CHAT-THINKING-CARD widgets in TARGET's Chat view.
+When FORCE-STATE is :TOGGLE, expands all if any thinking card is collapsed, else collapses all.
+Returns the new expanded state (T or NIL)."
+  (let* ((app (%resolve-mc-app target))
+         (box (and app (widget app :chat-messages))))
+    (when box
+      (let* ((cards (loop for child in (ui-children box)
+                          when (typep child 'chat-thinking-card) collect child))
+             (next (cond
+                     ((not (eq force-state :toggle)) (not (null force-state)))
+                     ((some (lambda (c) (not (chat-thinking-card-expanded-p c))) cards) t)
+                     (t nil))))
+        (dolist (card cards)
+          (setf (chat-thinking-card-expanded-p card) next)
+          (when (thinking-card-drawer card)
+            (setf (ui-visible-p (thinking-card-drawer card)) next)))
+        (refresh-moshi-chat-header app)
+        (ui-invalidate box :layout t)
+        (let* ((body (widget app :body))
+               (root (or (and body (ui-root-of body)) (ui-app-root app))))
+          (when root
+            (ui-repair-root root)
+            (ui-invalidate root :layout t)))
+        next))))
+
 (defun %chat-turn-and-tool-counts (app)
-  "Return (VALUES user-turns tool-count any-expanded-p)."
-  (let ((turns 0) (tools 0) (any-exp nil)
+  "Return (VALUES user-turns tool-count any-tool-expanded-p think-count any-think-expanded-p)."
+  (let ((turns 0) (tools 0) (any-exp nil) (thinks 0) (any-think-exp nil)
         (box (widget app :chat-messages)))
     (dolist (m (chat-messages-data app))
       (when (eq (chat-message-role m) :user)
         (incf turns)))
     (when box
       (dolist (child (ui-children box))
-        (when (typep child 'chat-tool-card)
-          (incf tools)
-          (when (chat-tool-card-expanded-p child)
-            (setf any-exp t)))))
-    (values turns tools any-exp)))
+        (cond
+          ((typep child 'chat-tool-card)
+           (incf tools)
+           (when (chat-tool-card-expanded-p child)
+             (setf any-exp t)))
+          ((typep child 'chat-thinking-card)
+           (incf thinks)
+           (when (chat-thinking-card-expanded-p child)
+             (setf any-think-exp t))))))
+    (values turns tools any-exp thinks any-think-exp)))
 
 (defun refresh-moshi-chat-header (app)
-  "Update contextual header pill, TOOLS (N) toggle, and STOP button from live model state."
+  "Update contextual header pill, TOOLS (N), THINK (N) toggles, and STOP button from live model state."
   (let* ((pill (widget app :chat-session-pill))
          (tools-btn (widget app :chat-tools-toggle))
+         (think-btn (widget app :chat-thinking-toggle))
          (stop-btn (widget app :chat-stop-btn))
          (node (widget app :terminal-view))
          (terminal (and node (term-terminal node)))
@@ -1713,7 +2474,8 @@ Returns the matched CHAT-MESSAGE-CARD or NIL."
          (working-p (eq astate :working))
          (model (%chat-latest-model (chat-messages-data app)))
          (harness (and agent (side2-agent-harness agent))))
-    (multiple-value-bind (turns tool-count any-exp) (%chat-turn-and-tool-counts app)
+    (multiple-value-bind (turns tool-count any-exp think-count any-think-exp)
+        (%chat-turn-and-tool-counts app)
       (when pill
         (let* ((title (if terminal (display-text (terminal-name terminal) 28) "Chat"))
                (state-word (case astate
@@ -1752,6 +2514,12 @@ Returns the matched CHAT-MESSAGE-CARD or NIL."
                                 (format nil "TOOLS (~D) ▴" tool-count)
                                 (format nil "TOOLS (~D) ▾" tool-count)))
         (set-enabled tools-btn (plusp tool-count)))
+      (when think-btn
+        (setf (ui-visible-p think-btn) (plusp think-count))
+        (set-text think-btn (if any-think-exp
+                                (format nil "THINK (~D) ▴" think-count)
+                                (format nil "THINK (~D) ▾" think-count)))
+        (set-enabled think-btn (plusp think-count)))
       (when stop-btn
         (setf (ui-visible-p stop-btn) working-p)
         (set-enabled stop-btn (and working-p terminal (side2-terminal-alive-p terminal)))))))
@@ -2136,13 +2904,15 @@ Returns a list of (START END SLICE) triples where indices are into TEXT."
            (setf (generix.ui::text-anchor n) st)
            (generix.ui::text-replace n ""))
          t)
-        ;; Ctrl+K -> kill to end of current line
-        ((and ctrl (member ks '(#x6b #x4b)))
-         (setf (composer-goal-x n) nil)
-         (multiple-value-bind (li st en) (%composer-cursor-line-and-x n pos)
-           (declare (ignore li st))
-           (setf (generix.ui::text-anchor n) en)
-           (generix.ui::text-replace n ""))
+        ;; Ctrl+K -> toggle Side2 thread fuzzy finder (or kill to end of line if standalone)
+        ((and ctrl (not alt) (member ks '(#x6b #x4b)))
+         (unless (and (fboundp 'side2-handle-finder-shortcut)
+                      (funcall 'side2-handle-finder-shortcut n))
+           (setf (composer-goal-x n) nil)
+           (multiple-value-bind (li st en) (%composer-cursor-line-and-x n pos)
+             (declare (ignore li st))
+             (setf (generix.ui::text-anchor n) en)
+             (generix.ui::text-replace n "")))
          t)
         ;; Up / Down -> navigate wrapped visual lines preserving horizontal pixel column
         ((member ks '(#xff52 #xff54))
@@ -2278,6 +3048,10 @@ Returns a list of (START END SLICE) triples where indices are into TEXT."
                              :font :ui-small :enabled-p nil
                              :action (lambda (node) (declare (ignore node))
                                        (chat-toggle-all-tools app))))
+         (think-btn (control app 'ui-button :chat-thinking-toggle :label "THINK (0) ▾"
+                             :font :ui-small :visible-p nil :enabled-p nil
+                             :action (lambda (node) (declare (ignore node))
+                                       (chat-toggle-all-thinking app))))
          (tail-btn (control app 'ui-button :chat-tail-btn :label "↓ TAIL" :font :ui-small
                             :action (lambda (node) (declare (ignore node))
                                       (let ((scroll (widget app :chat-scroll))
@@ -2294,7 +3068,7 @@ Returns a list of (START END SLICE) triples where indices are into TEXT."
                           :font :ui-small :color-role :muted :shrink-p t))
          (header (control app 'chat-header-bar :chat-header
                           :children (list (make-instance 'ui-hstack :padding 0 :gap 4
-                                                         :children (list pill tools-btn tail-btn stop-btn))
+                                                         :children (list pill tools-btn think-btn tail-btn stop-btn))
                                           status)))
          (messages (control app 'ui-vstack :chat-messages :padding 8 :gap 8))
          (scroll (control app 'flex-scroll-view :chat-scroll :weight 1 :well-p t
@@ -2313,3 +3087,308 @@ Returns a list of (START END SLICE) triples where indices are into TEXT."
                                                   send-btn))))
     (control app 'ui-vstack :chat-pane :weight 1 :padding 0 :gap 2 :visible-p nil
              :children (list header viewport-row prompt-bar (ui-row input send-col)))))
+
+;;; ---------------------------------------------------------------------------
+;;; 9. Inline Fuzzy Finder Overlay for Side2 Threads / Chats (0 B idle)
+;;; ---------------------------------------------------------------------------
+
+(defparameter *side2-finder-max-rows* 8
+  "Maximum visible result rows in the inline Side2 fuzzy finder.")
+
+(defclass side2-finder-panel (ui-vstack)
+  ((owner-app      :initarg :owner-app :reader finder-panel-app)
+   (candidates     :initform nil :accessor finder-panel-candidates)
+   (selected-index :initform 0   :accessor finder-panel-selected-index)
+   (prev-focus     :initform nil :accessor finder-panel-prev-focus))
+  (:default-initargs :padding 6 :gap 4 :visible-p nil)
+  (:documentation "Hidden-by-default inline fuzzy finder overlay sitting above :TABS (0 B idle when closed)."))
+
+(defmethod ui-render :around ((n side2-finder-panel) c theme root)
+  (let ((*ui-well-context-p* t))
+    (call-next-method)))
+
+(defmethod ui-render :before ((n side2-finder-panel) c theme root)
+  (let ((x (ui-draw-x n root))
+        (y (ui-draw-y n root))
+        (w (ui-w n))
+        (h (ui-h n)))
+    (canvas-fill-rect c x y w h (%chat-color theme :finder-bg))
+    (canvas-stroke-rect c x y w h 1 (%chat-color theme :finder-border))
+    (canvas-fill-rect c x y w 2 (%chat-color theme :finder-accent))))
+
+(defclass side2-finder-input (ui-text-input)
+  ((owner-app   :initarg :owner-app :reader finder-input-app)
+   (placeholder :initarg :placeholder
+                :initform "Find chat / agent… (Up/Down, Enter jump, Esc close)"
+                :reader finder-input-placeholder))
+  (:default-initargs :value "" :font :ui :weight 1 :min-w 120)
+  (:documentation "Search input for the inline Side2 thread fuzzy finder."))
+
+(defmethod ui-render :after ((n side2-finder-input) c theme root)
+  (when (zerop (length (ui-value n)))
+    (let* ((x (ui-draw-x n root))
+           (y (ui-draw-y n root))
+           (w (ui-w n))
+           (h (ui-h n))
+           (ty (+ y (max 2 (floor (- h (+ 2 generix.canvas:*ui-font-size*)) 2)))))
+      (with-widget-clip (c (+ x 5) y (max 0 (- w 10)) h)
+        (canvas-draw-text c (finder-input-placeholder n) (+ x 6) ty
+                          (%chat-color theme :composer-ph) :font :ui)))))
+
+(defclass side2-finder-row (ui-node)
+  ((owner-panel :initarg :owner-panel :reader finder-row-panel)
+   (row-index   :initarg :row-index   :initform 0 :reader finder-row-index)
+   (terminal    :initarg :terminal    :initform nil :reader finder-row-terminal)
+   (name        :initarg :name        :initform "" :reader finder-row-name)
+   (subtitle    :initarg :subtitle    :initform "" :reader finder-row-subtitle)
+   (status      :initarg :status      :initform nil :reader finder-row-status)
+   (name-w      :initform 40          :accessor finder-row-name-w)
+   (cached-gen  :initform nil         :accessor finder-row-cached-gen))
+  (:default-initargs :min-w 120 :min-h 26)
+  (:documentation "Clickable candidate row inside :SIDE2-FINDER-RESULTS (0 B render)."))
+
+(defmethod ui-pointer-action ((n side2-finder-row) (button (eql 272)))
+  (declare (ignore n))
+  (values :activate "Jump to chat / terminal"))
+
+(defmethod ui-measure ((n side2-finder-row) w h)
+  (declare (ignore h))
+  (values (max 120 (if (integerp w) w 240)) (max 26 (ui-control-height))))
+
+(defmethod ui-render ((n side2-finder-row) c theme root)
+  (let ((gen (theme-generation)))
+    (unless (eql gen (finder-row-cached-gen n))
+      (setf (finder-row-name-w n) (measure-text (finder-row-name n) :font :ui-bold)
+            (finder-row-cached-gen n) gen)))
+  (let* ((x (ui-draw-x n root))
+         (y (ui-draw-y n root))
+         (w (ui-w n))
+         (h (ui-h n))
+         (panel (finder-row-panel n))
+         (selected (eql (finder-row-index n) (finder-panel-selected-index panel)))
+         (hovered (eq n (ui-hovered-node root)))
+         (dot (finder-row-status n))
+         (glyph (when dot (side2-status-glyph dot)))
+         (name (finder-row-name n))
+         (sub (finder-row-subtitle n))
+         (ty (+ y (max 2 (floor (- h (+ 2 generix.canvas:*ui-font-size*)) 2))))
+         (small-ty (+ y (max 2 (floor (- h generix.canvas:*ui-font-size*) 2))))
+         (cx (+ x 8)))
+    (cond
+      (selected
+       (canvas-fill-rect c x y w h (%chat-color theme :finder-sel-bg))
+       (canvas-fill-rect c x y 3 h (%chat-color theme :finder-accent)))
+      (hovered
+       (canvas-fill-rect c x y w h (%chat-color theme :finder-hover-bg))))
+    (with-widget-clip (c x y w h)
+      (when glyph
+        (canvas-draw-text c glyph cx ty (%dot-color dot theme nil) :font :mono-small)
+        (incf cx 16))
+      (when (plusp (length name))
+        (canvas-draw-text c name cx ty (theme-well-fg theme) :font :ui-bold)
+        (incf cx (+ (finder-row-name-w n) 10)))
+      (when (and (plusp (length sub)) (< cx (+ x w -8)))
+        (with-widget-clip (c cx y (max 0 (- (+ x w -6) cx)) h)
+          (canvas-draw-text c sub cx small-ty (theme-muted-fg theme) :font :ui-small))))))
+
+(defun %side2-finder-jump (app terminal)
+  "Close the finder and switch APP to TERMINAL, preserving :CHAT vs :TERMINAL mode."
+  (when (and app terminal)
+    (close-side2-finder app :focus nil)
+    (setf (term-choice app) terminal)
+    (let ((tabs (widget app :tabs))
+          (want-view (if (eq (term-view-mode app) :chat) :chat :terminal)))
+      (setf (active-view app) want-view)
+      (when (and tabs (not (eql (ui-selected-index tabs) *terminal-tab*)))
+        (setf (ui-selected-index tabs) *terminal-tab*
+              (last-tab app) *terminal-tab*)))
+    (show-terminal app terminal)
+    (refresh-view-selector app)
+    (refresh-terminal app)
+    (refresh app)
+    (if (eq (term-view-mode app) :chat)
+        (focus-chat-input app)
+        (focus-terminal app))
+    terminal))
+
+(defmethod ui-handle-pointer ((n side2-finder-row) phase x y button mods)
+  (declare (ignore x y mods))
+  (when (and (eq phase :press) (= button 272) (finder-row-terminal n))
+    (play-sound :click)
+    (%side2-finder-jump (finder-panel-app (finder-row-panel n))
+                        (finder-row-terminal n))
+    t))
+
+(defun %refresh-side2-finder-results (app)
+  "Recompute fuzzy-matched candidates from :SIDE2-FINDER-INPUT and rebuild :SIDE2-FINDER-RESULTS."
+  (let* ((panel (widget app :side2-finder-panel))
+         (input (widget app :side2-finder-input))
+         (results (widget app :side2-finder-results)))
+    (when (and panel input results)
+      (let* ((all (side2-finder-candidates (ui-value input)))
+             (shown (subseq all 0 (min *side2-finder-max-rows* (length all))))
+             (count (length shown))
+             (sel (if (plusp count)
+                      (max 0 (min (1- count) (finder-panel-selected-index panel)))
+                      0)))
+        (setf (finder-panel-candidates panel) shown
+              (finder-panel-selected-index panel) sel)
+        (ui-rebuild-children
+         results
+         (if shown
+             (loop for cand in shown for idx from 0
+                   collect (make-instance 'side2-finder-row
+                                          :owner-panel panel
+                                          :row-index idx
+                                          :terminal (getf cand :terminal)
+                                          :name (display-text (getf cand :name) 34)
+                                          :subtitle (getf cand :subtitle)
+                                          :status (getf cand :status)))
+             (list (make-instance 'ui-label :text "No matching threads"
+                                  :font :ui-small :color-role :muted))))
+        (ui-invalidate panel :layout t)
+        (let* ((body (widget app :body))
+               (root (or (and body (ui-root-of body)) (ui-app-root app))))
+          (when root
+            (ui-repair-root root)
+            (ui-invalidate root :layout t)))))))
+
+(defun %side2-finder-move-selection (app delta)
+  (let ((panel (widget app :side2-finder-panel)))
+    (when panel
+      (let ((n (length (finder-panel-candidates panel))))
+        (when (plusp n)
+          (setf (finder-panel-selected-index panel)
+                (mod (+ (finder-panel-selected-index panel) delta) n))
+          (ui-invalidate panel))))))
+
+(defmethod ui-handle-key ((n side2-finder-input) kc ks mods state)
+  (let ((app (finder-input-app n)))
+    (if (= state 1)
+        (let ((ctrl (logbitp 2 mods))
+              (alt (logbitp 3 mods)))
+          (cond
+            ;; Escape -> close finder & restore focus
+            ((= ks #xff1b)
+             (close-side2-finder app :focus t)
+             t)
+            ;; Ctrl+K -> close finder
+            ((and ctrl (not alt) (member ks '(#x6b #x4b)))
+             (close-side2-finder app :focus t)
+             t)
+            ;; Enter -> jump to selected match
+            ((member ks '(#xff0d #xff8d))
+             (let* ((panel (widget app :side2-finder-panel))
+                    (cands (and panel (finder-panel-candidates panel)))
+                    (sel (and panel (finder-panel-selected-index panel)))
+                    (picked (and cands (< sel (length cands)) (nth sel cands))))
+               (if picked
+                   (%side2-finder-jump app (getf picked :terminal))
+                   (close-side2-finder app :focus t)))
+             t)
+            ;; Up or Ctrl+P -> previous candidate
+            ((or (= ks #xff52) (and ctrl (not alt) (member ks '(#x70 #x50))))
+             (%side2-finder-move-selection app -1)
+             t)
+            ;; Down or Ctrl+N -> next candidate
+            ((or (= ks #xff54) (and ctrl (not alt) (member ks '(#x6e #x4e))))
+             (%side2-finder-move-selection app 1)
+             t)
+            (t (call-next-method))))
+        (call-next-method))))
+
+(defun build-side2-finder-btn (app)
+  "Compact FIND button placed in Side2's top toolbar (both compact and classic modes)."
+  (control app 'ui-button :side2-find-btn :label "FIND"
+           :hint "Find chat / agent (Ctrl+K)"
+           :action (lambda (node) (declare (ignore node))
+                     (toggle-side2-finder app))))
+
+(defun build-side2-finder-panel (app)
+  "Build the hidden inline fuzzy finder overlay placed above :TABS."
+  (let* ((input (control app 'side2-finder-input :side2-finder-input
+                         :owner-app app
+                         :on-change (lambda (node val)
+                                      (declare (ignore node val))
+                                      (let ((p (widget app :side2-finder-panel)))
+                                        (when p (setf (finder-panel-selected-index p) 0)))
+                                      (%refresh-side2-finder-results app))))
+         (close-btn (control app 'ui-button :side2-finder-close :label "ESC" :font :ui-small
+                             :action (lambda (node) (declare (ignore node))
+                                       (close-side2-finder app :focus t))))
+         (results (control app 'ui-vstack :side2-finder-results :padding 0 :gap 2)))
+    (control app 'side2-finder-panel :side2-finder-panel
+             :owner-app app :visible-p nil
+             :children (list (make-instance 'ui-hstack :padding 0 :gap 4
+                                            :children (list (ui-lbl "FIND:") input close-btn))
+                             results))))
+
+(defun side2-finder-open-p (target)
+  "True when TARGET's inline fuzzy finder overlay is currently open."
+  (let* ((app (%resolve-mc-app target))
+         (panel (and app (widget app :side2-finder-panel))))
+    (and panel (not (null (ui-visible-p panel))))))
+
+(defun open-side2-finder (target &optional (initial-query ""))
+  "Open the inline Side2 thread fuzzy finder on TARGET and focus its search input."
+  (let ((app (%resolve-mc-app target)))
+    (when app
+      (let* ((panel (or (widget app :side2-finder-panel)
+                        (let ((mc (widget app :main-col)))
+                          (when mc
+                            (let ((p (build-side2-finder-panel app)))
+                              (ui-rebuild-children mc (cons p (ui-children mc)))
+                              p)))))
+             (input (widget app :side2-finder-input))
+             (body (widget app :body))
+             (root (or (and body (ui-root-of body)) (ui-app-root app))))
+        (when (and panel input)
+          (when (and root (not (ui-visible-p panel)))
+            (setf (finder-panel-prev-focus panel) (ui-focused-node root)))
+          (setf (finder-panel-selected-index panel) 0
+                (ui-visible-p panel) t
+                (ui-value input) (or initial-query ""))
+          (ui-text-set-caret input (length (ui-value input)) nil)
+          (%refresh-side2-finder-results app)
+          (when root
+            (ui-repair-root root)
+            (ui-invalidate root :layout t)
+            (ui-focus root input))
+          panel)))))
+
+(defun close-side2-finder (target &key (focus t))
+  "Close TARGET's inline Side2 fuzzy finder overlay and optionally restore focus."
+  (let ((app (%resolve-mc-app target)))
+    (when app
+      (let* ((panel (widget app :side2-finder-panel))
+             (prev (and panel (finder-panel-prev-focus panel)))
+             (body (widget app :body))
+             (root (or (and body (ui-root-of body)) (ui-app-root app))))
+        (when (and panel (ui-visible-p panel))
+          (setf (ui-visible-p panel) nil
+                (finder-panel-prev-focus panel) nil)
+          (when root
+            (ui-repair-root root)
+            (ui-invalidate root :layout t))
+          (when focus
+            (cond
+              ((and prev root (eq root (ui-root-of prev)) (ui-visible-p prev) (ui-focusable-p prev))
+               (ui-focus root prev))
+              ((terminal-shown-p app)
+               (if (eq (term-view-mode app) :chat)
+                   (focus-chat-input app)
+                   (focus-terminal app)))))
+          t)))))
+
+(defun toggle-side2-finder (target)
+  "Toggle TARGET's inline Side2 fuzzy finder open or closed. Returns T if now open."
+  (if (side2-finder-open-p target)
+      (progn (close-side2-finder target :focus t) nil)
+      (progn (open-side2-finder target) t)))
+
+(defun side2-handle-finder-shortcut (node)
+  "Invoke TOGGLE-SIDE2-FINDER for the MISSION-CONTROL-APP owning widget NODE."
+  (let ((app (%app-for-ui-node node)))
+    (when app
+      (toggle-side2-finder app)
+      t)))
