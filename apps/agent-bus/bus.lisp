@@ -348,6 +348,11 @@
     (object "type" "object" "properties" properties "additionalProperties" :false
             "required" (coerce (nreverse required) 'vector))))
 
+(defun %decimal-string-p (s)
+  "True when S is a non-empty base-10 non-negative integer string."
+  (and (stringp s) (plusp (length s))
+       (every #'digit-char-p s)))
+
 (defun validate-input (args schema)
   (when (hash-table-p schema)
     (map nil (lambda (key)
@@ -361,7 +366,10 @@
              (when (and (not field) (eq :false (gethash "additionalProperties" schema)))
                (error "Unknown argument ~A" key))
              (unless (cond ((equal type "string") (and (stringp value) (not (find (code-char 0) value))))
-                           ((equal type "integer") (integerp value))
+                           ((equal type "integer")
+                            (or (integerp value)
+                                (and (member key '("id" "window_id" "output_id") :test #'equal)
+                                     (%decimal-string-p value))))
                            ((equal type "boolean") (member value '(t :false)))
                            (t t))
                (error "Expected ~A for ~A" type key))))
@@ -438,11 +446,99 @@
 (defun live-windows ()
   (let ((engine (current-engine))) (when engine (tier:engine-list-all-active-surfaces engine))))
 
+(defvar *window-id-lock* (sb-thread:make-mutex :name "MCP window id map"))
+(defvar *surface->mcp-window-id* (make-hash-table :test 'eql)
+  "Map internal 64-bit SURFACE-ENTRY-ID to a small JSON-safe integer (< 2^53).")
+(defvar *mcp-window-id->surface* (make-hash-table :test 'eql)
+  "Reverse map from small JSON-safe MCP window ID back to internal 64-bit SURFACE-ENTRY-ID.")
+(defvar *next-mcp-window-id* 0)
+
+(defun mcp-window-id (surface-id)
+  "Return a stable, small monotonic integer ID (< 2^53) for 64-bit SURFACE-ID."
+  (sb-thread:with-mutex (*window-id-lock*)
+    (or (gethash surface-id *surface->mcp-window-id*)
+        (let ((id (incf *next-mcp-window-id*)))
+          (setf (gethash surface-id *surface->mcp-window-id*) id
+                (gethash id *mcp-window-id->surface*) surface-id)
+          id))))
+
+(defun %parse-int-or-decimal (raw)
+  "Parse integer or base-10 decimal string RAW into an integer, or NIL."
+  (cond
+    ((integerp raw) raw)
+    ((%decimal-string-p raw) (parse-integer raw))
+    (t nil)))
+
+(defun live-window-title (entry)
+  "Return ENTRY's live displayed title (querying APP-TITLE on native Lisp windows),
+falling back to SURFACE-ENTRY-TITLE."
+  (let* ((peer (and (eq (tier:surface-entry-kind entry) :native)
+                    (tier:surface-entry-peer entry)))
+         (app (and peer (typep peer 'win:native-lisp-window)
+                   (win:native-window-app peer)))
+         (dyn (and app (ignore-errors (win:app-title app)))))
+    (or (and (stringp dyn) (plusp (length dyn)) dyn)
+        (tier:surface-entry-title entry)
+        "")))
+
+(defun %find-window-by-id (raw entries)
+  "Locate a live window in ENTRIES by small MCP window ID or raw 64-bit surface ID (int or string)."
+  (let ((parsed (%parse-int-or-decimal raw)))
+    (when parsed
+      (let ((mapped (sb-thread:with-mutex (*window-id-lock*)
+                      (gethash parsed *mcp-window-id->surface*))))
+        (or (and mapped (find mapped entries :key #'tier:surface-entry-id))
+            (find parsed entries :key #'tier:surface-entry-id))))))
+
+(defun %find-window-by-title (query entries &optional active-ws)
+  "Match QUERY against ENTRIES by live displayed title, base title, or app-id:
+exact case-insensitive live title first, then exact base title/app-id, then substring match."
+  (when (nonempty query)
+    (labels ((pick (predicate)
+               (let ((matches (remove-if-not predicate entries)))
+                 (when matches
+                   (or (and active-ws
+                            (find active-ws matches :key #'tier:surface-entry-activity))
+                       (first matches)))))
+             (str-eq (a b) (and (stringp a) (string-equal a b)))
+             (str-sub (needle hay) (and (stringp hay) (search needle hay :test #'char-equal))))
+      (or (pick (lambda (e) (str-eq query (live-window-title e))))
+          (pick (lambda (e) (or (str-eq query (tier:surface-entry-title e))
+                                (str-eq query (tier:surface-entry-app-id e)))))
+          (pick (lambda (e) (or (str-sub query (live-window-title e))
+                                (str-sub query (tier:surface-entry-title e))
+                                (str-sub query (tier:surface-entry-app-id e)))))))))
+
+(defun %switch-to-window-workspace (engine entry)
+  "Switch ENGINE to ENTRY's workspace via SWITCH-ACTIVITY (falling back to ENGINE-SET-ACTIVITY)."
+  (let ((target-ws (tier:surface-entry-activity entry)))
+    (unless (eq target-ws (tier:engine-active-activity engine))
+      (if (find-command 'switch-activity)
+          (invoke-command 'switch-activity target-ws)
+          (tier:engine-set-activity engine target-ws))
+      t)))
+
+(defun %flush-compositor-frame (session engine)
+  "Synchronize dirty native windows/chrome and commit a Tier 0 scene frame before pixel readback."
+  (tier:engine-mark-dirty engine)
+  (session:session-sync-hud session)
+  (let* ((pkg (find-package :generix.litho-overlays))
+         (sym (and pkg (find-symbol "SYNC-LITHO-OVERLAYS" pkg))))
+    (when (and sym (fboundp sym))
+      (funcall sym session)))
+  (tier:engine-tick engine :force-commit t :drain-events nil))
+
 (defun window-json (entry)
-  (object "id" (tier:surface-entry-id entry) "title" (tier:surface-entry-title entry)
-          "app" (tier:surface-entry-app-id entry)
-          "floating" (boolean-value (tier:surface-entry-floating-p entry))
-          "workspace" (string-downcase (tier:surface-entry-activity entry))))
+  (let* ((sid (tier:surface-entry-id entry))
+         (live (live-window-title entry))
+         (base (or (tier:surface-entry-title entry) "")))
+    (object "id" (mcp-window-id sid)
+            "surface_id" (princ-to-string sid)
+            "title" live
+            "base_title" base
+            "app" (tier:surface-entry-app-id entry)
+            "floating" (boolean-value (tier:surface-entry-floating-p entry))
+            "workspace" (string-downcase (tier:surface-entry-activity entry)))))
 
 (defun output-json (out)
   (object "id" (tier:output-entry-id out) "x" (tier:output-entry-x out) "y" (tier:output-entry-y out)
@@ -474,13 +570,13 @@
    (lambda ()
      (let* ((engine (current-engine)) (id (gethash "id" args)) (title (gethash "title" args))
             (entries (live-windows))
-            (entry (if id (find id entries :key #'tier:surface-entry-id)
-                       (and (nonempty title) (find title entries :test #'string-equal
-                                                         :key #'tier:surface-entry-title)))))
+            (active-ws (and engine (tier:engine-active-activity engine)))
+            (entry (if id (%find-window-by-id id entries)
+                       (%find-window-by-title title entries active-ws))))
        (unless entry (error "No matching window"))
-       (unless (eq (tier:surface-entry-activity entry) (tier:engine-active-activity engine))
-         (tier:engine-set-activity engine (tier:surface-entry-activity entry)))
+       (%switch-to-window-workspace engine entry)
        (invoke-command 'focus-window entry)
+       (tier:engine-mark-dirty engine)
        (window-json entry)))))
 
 (defun launch-app (args)
@@ -610,33 +706,40 @@ encoding, file I/O, and optional base64 encoding off the compositor thread."
                         (entry (when (eq mode-kw :window)
                                  (cond
                                    (win-id
-                                    (or (find win-id entries :key #'tier:surface-entry-id)
-                                        (error "No window with id ~D" win-id)))
+                                    (or (%find-window-by-id win-id entries)
+                                        (error "No window with id ~A" win-id)))
                                    ((nonempty win-title)
-                                    (or (find win-title entries :test #'string-equal
-                                                                :key #'tier:surface-entry-title)
-                                        (error "No window titled ~S" win-title)))
+                                    (or (%find-window-by-title win-title entries active-ws)
+                                        (error "No window matching title ~S" win-title)))
                                    (t
                                     (let ((fid (tier:engine-focused-surface-id engine)))
                                       (or (find fid entries :key #'tier:surface-entry-id)
-                                          (error "No focused window to capture"))))))))
+                                          (error "No focused window to capture")))))))
+                        (need-flush nil))
                    (when (and entry (not (eq (tier:surface-entry-activity entry) active-ws)))
                      (if focus-p
                          (progn
-                           (tier:engine-set-activity engine (tier:surface-entry-activity entry))
+                           (%switch-to-window-workspace engine entry)
                            (invoke-command 'focus-window entry)
-                           (setf active-ws (tier:engine-active-activity engine)))
+                           (setf active-ws (tier:engine-active-activity engine)
+                                 need-flush t))
                          (error "Window ~S (id ~D) is on workspace ~(~A~); focus it first or pass focus=true"
-                                (tier:surface-entry-title entry)
-                                (tier:surface-entry-id entry)
+                                (live-window-title entry)
+                                (mcp-window-id (tier:surface-entry-id entry))
                                 (tier:surface-entry-activity entry))))
-                   (when (and entry focus-p)
-                     (invoke-command 'focus-window entry))
+                   (when (and entry focus-p (not need-flush))
+                     (invoke-command 'focus-window entry)
+                     (setf need-flush t))
+                   ;; Commit any workspace switch, focus change, or pending dirty frame to Tier 0
+                   ;; BEFORE reading back output pixels so capture never sees the prior workspace.
+                   (when (or need-flush (tier:engine-scene-dirty-p engine))
+                     (%flush-compositor-frame s engine))
                    (let* ((outputs (tier:engine-list-outputs engine))
+                          (parsed-out-id (and req-out-id (%parse-int-or-decimal req-out-id)))
                           (out (cond
-                                 (req-out-id
-                                  (or (tier:engine-find-output engine req-out-id)
-                                      (error "No output with id ~D" req-out-id)))
+                                 (parsed-out-id
+                                  (or (tier:engine-find-output engine parsed-out-id)
+                                      (error "No output with id ~A" req-out-id)))
                                  (entry
                                   (or (tier:engine-find-output engine (tier:surface-entry-output-id entry))
                                       (tier:engine-find-output engine (tier:engine-output-id engine))
@@ -675,13 +778,15 @@ encoding, file I/O, and optional base64 encoding off the compositor thread."
                                        (cpw (max 1 (min (- bw cpx) (round (* req-w sx)))))
                                        (cph (max 1 (min (- bh cpy) (round (* req-h sy))))))
                                   (values rlx rly req-w req-h cpx cpy cpw cph))))
-                           (list rgba bw bh px py pw ph lx ly lw lh
-                                 (and entry (tier:surface-entry-id entry))
-                                 (and entry (tier:surface-entry-title entry))
-                                 (string-downcase active-ws)
-                                 out-id out-scale)))))))))))
+                           (let ((cap-sid (and entry (tier:surface-entry-id entry))))
+                             (list rgba bw bh px py pw ph lx ly lw lh
+                                   (and cap-sid (mcp-window-id cap-sid))
+                                   (and cap-sid (princ-to-string cap-sid))
+                                   (and entry (live-window-title entry))
+                                   (string-downcase active-ws)
+                                   out-id out-scale))))))))))))
       ;; Phase 2: crop, PNG encode, disk write, and base64 encode off the compositor thread.
-      (destructuring-bind (rgba bw bh px py pw ph lx ly lw lh cap-win-id cap-win-title ws out-id out-scale)
+      (destructuring-bind (rgba bw bh px py pw ph lx ly lw lh cap-win-id cap-sid cap-win-title ws out-id out-scale)
           snap
         (multiple-value-bind (final-rgba fw fh)
             (if (and (= px 0) (= py 0) (= pw bw) (= ph bh))
@@ -717,6 +822,7 @@ encoding, file I/O, and optional base64 encoding off the compositor thread."
                                "image_included" (boolean-value include-image))))
             (when cap-win-id
               (setf (gethash "window_id" meta) cap-win-id
+                    (gethash "surface_id" meta) cap-sid
                     (gethash "window_title" meta) (or cap-win-title "")))
             (let* ((text-block (object "type" "text" "text" (encode-json meta)))
                    (content (if include-image
@@ -735,7 +841,7 @@ encoding, file I/O, and optional base64 encoding off the compositor thread."
 (register-bus-tool "sys_list_windows" "List windows across all workspaces." (schema)
   (lambda (args) (declare (ignore args))
     (desktop-call (lambda () (object "windows" (map 'vector #'window-json (live-windows)))))))
-(register-bus-tool "sys_focus_window" "Focus an exact window id or title."
+(register-bus-tool "sys_focus_window" "Focus a window by id (or surface_id) or live/base title (exact or substring match)."
                    (schema '("id" "integer") '("title" "string")) #'focus-target)
 (register-bus-tool "sys_notify" "Post a desktop toast."
   (schema '("summary" "string" t) '("body" "string"))

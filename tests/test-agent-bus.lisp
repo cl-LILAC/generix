@@ -317,7 +317,62 @@
                              (eq t (field (call-result "sys_screenshot" "mode" "region") "result" "isError"))
                              (eq t (field (call-result "sys_screenshot" "window_id" 999999) "result" "isError")))))
                  (when (and auto-meta (field auto-meta "path") (probe-file (field auto-meta "path")))
-                   (ignore-errors (delete-file (field auto-meta "path")))))))
+                   (ignore-errors (delete-file (field auto-meta "path"))))))
+             ;; Regression: Bug #2 (window_id < 2^53 + string/int/surface_id compatibility)
+             (let* ((sid-str (field launched "surface_id"))
+                    (sid-int (parse-integer sid-str))
+                    (id-str (princ-to-string id)))
+               (run-check "window_id is IEEE-754 safe (< 2^53) and accepts int/string/surface_id inputs"
+                 (and (integerp id) (plusp id) (< id (expt 2 53))
+                      (stringp sid-str) (> sid-int (expt 2 53))
+                      (= id (field (tool "sys_focus_window" "id" id) "id"))
+                      (= id (field (tool "sys_focus_window" "id" id-str) "id"))
+                      (= id (field (tool "sys_focus_window" "id" sid-str) "id"))
+                      (= id (field (tool "sys_focus_window" "id" sid-int) "id"))
+                      (= id (field (tool "sys_screenshot" "window_id" id-str "include_image" :false
+                                         "path" (namestring (merge-pathnames "mcp-id-str.png" dir)))
+                                   "window_id"))
+                      (= id (field (tool "sys_screenshot" "window_id" sid-str "include_image" :false
+                                         "path" (namestring (merge-pathnames "mcp-sid-str.png" dir)))
+                                   "window_id")))))
+             ;; Regression: Bug #3 (dynamic app-title matching) & Bug #1 (cross-workspace commit barrier)
+             (let* ((eng (session:session-engine s))
+                    (backend (session:session-backend s))
+                    (dyn-app (make-instance 'generix.ui:ui-window-app :title "CHROMA"))
+                    (dyn-win (generix.windows:make-native-lisp-window eng dyn-app
+                                                                      :title "CHROMA"
+                                                                      :app-id "chroma-studio"
+                                                                      :activity :web))
+                    (dyn-entry (generix.windows:window-entry dyn-win)))
+               ;; Register native window with session and mutate live app-title dynamically
+               (push dyn-win (generix.session:session-native-windows s))
+               (setf (slot-value dyn-app 'generix.ui::title) "CHROMA — DEADWEIGHT")
+               (generix.tier1:engine-set-activity eng :dev)
+               (let* ((dyn-id (generix.agent-bus::mcp-window-id (generix.tier1:surface-entry-id dyn-entry)))
+                      (listed (find dyn-id (field (tool "sys_list_windows") "windows")
+                                    :key (lambda (w) (field w "id"))))
+                      (off-ws-err (field (call-result "sys_screenshot" "window_title" "CHROMA — DEADWEIGHT"
+                                                      "include_image" :false)
+                                         "result" "isError"))
+                      (commits-before (generix.hal:hal-mock-get-scanout-count backend))
+                      (cross-shot (tool "sys_screenshot" "window_title" "deadweight" "focus" t
+                                        "include_image" :false
+                                        "path" (namestring (merge-pathnames "mcp-cross-ws.png" dir))))
+                      (commits-after (generix.hal:hal-mock-get-scanout-count backend)))
+                 (run-check "sys_list_windows, sys_focus_window, and sys_screenshot match live dynamic app-title, base title, and substring"
+                   (and listed
+                        (equal "CHROMA — DEADWEIGHT" (field listed "title"))
+                        (equal "CHROMA" (field listed "base_title"))
+                        (= dyn-id (field (tool "sys_focus_window" "title" "CHROMA — DEADWEIGHT") "id"))
+                        (= dyn-id (field (tool "sys_focus_window" "title" "CHROMA") "id"))
+                        (= dyn-id (field (tool "sys_focus_window" "title" "deadweight") "id"))))
+                 (run-check "sys_screenshot across workspaces enforces focus=true and flushes a compositor commit before capture"
+                   (and (eq t off-ws-err)
+                        (> commits-after commits-before)
+                        (equal "web" (field cross-shot "workspace"))
+                        (= dyn-id (field cross-shot "window_id"))
+                        (equal "CHROMA — DEADWEIGHT" (field cross-shot "window_title"))
+                        (probe-file (field cross-shot "path")))))))
            ;; Regression: %session-enqueue-eval must survive multiple 50ms condition-wait timeouts
            ;; without throwing "The current thread is not holding #<SB-THREAD:MUTEX generix-eval-lock>".
            (let* ((err nil)
