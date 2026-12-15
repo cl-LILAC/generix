@@ -266,7 +266,7 @@ print('BRIDGE_OK')
                (write-sequence octets out))
              (call-tool srv-live 7 "gbc_load_rom" (gbc::%jobj "path" tmp-rom))
              (let* ((chip (gbc::%studio-widget app :selection-chip))
-                    (lbl (and chip (ui:ui-label chip))))
+                    (lbl (and chip (ui:ui-label-text chip))))
                (check "MCP gbc_load_rom updates Studio :selection-chip and studio-rom-path"
                       (and (stringp lbl)
                            (search "DEADWEIGHT" lbl)

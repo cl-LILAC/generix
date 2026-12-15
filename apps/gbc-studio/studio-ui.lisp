@@ -2101,7 +2101,7 @@ When SELECT is true (default), selects the hit live object on APP."
           (when rom-or-run-changed
             (let ((chip (%studio-widget app :selection-chip)))
               (when (and chip (eq (ui-object chip) m))
-                (setf (ui-label chip) (nth-value 1 (present-object m)))
+                (setf (ui-label-text chip) (nth-value 1 (present-object m)))
                 (ui-invalidate chip)))))))
     (when (eq (studio-view-mode app) :debug)
       (%studio-set-label app :cpu-strip-1
