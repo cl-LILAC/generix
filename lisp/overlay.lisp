@@ -179,9 +179,34 @@
 
 (defun render-genera-hud (canvas engine &key (display-name "") hud)
   "Render the interactive Presentation Listener (left), tabbed Object Inspector /
-Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
+Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)
+using the active Motif/CDE theme tokens."
   (let* ((w (canvas-width canvas))
          (h (canvas-height canvas))
+         (th (active-theme))
+         (cr (theme-chrome-ramp th))
+         (ar (theme-active-ramp th))
+         (chrome-base (bevel-ramp-base cr))
+         (chrome-hi (bevel-ramp-hi cr))
+         (chrome-lo (bevel-ramp-lo cr))
+         (chrome-fg (bevel-ramp-fg cr))
+         (active-base (bevel-ramp-base ar))
+         (well-bg (theme-well-base th))
+         (well-dim (theme-well-dim-bg th))
+         (well-fg (theme-well-fg th))
+         (gutter-bg (theme-gutter-bg th))
+         (cur-bg (theme-cur-line-bg th))
+         (muted-fg (theme-muted-fg th))
+         (ok-fg (theme-ok-fg th))
+         (warn-fg (theme-warn-fg th))
+         (err-fg (theme-err-fg th))
+         (kw-fg (theme-syn-kw th))
+         (def-fg (theme-syn-def th))
+         (warn-bg (theme-warn-bg th))
+         (err-bg (theme-err-bg th))
+         (warn-ink (auto-contrast-fg warn-bg))
+         (err-ink (auto-contrast-fg err-bg))
+         (hairline (theme-hairline th))
          (ov-rect (engine-overlay-rect engine))
          (ox (truncate (aref ov-rect 0)))
          (oy (truncate (aref ov-rect 1)))
@@ -210,38 +235,44 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
                                             :object obj :ptype ptype
                                             :label label :action-fn action-fn)
                      boxes))))
-      ;; Outer frame (crimson if hook tripped, amber if Visual Probe active, blue normal)
-      (canvas-clear canvas #x0D1119F2)
+      ;; Outer frame (error if hook tripped, warning if Visual Probe active, active accent normal)
+      (canvas-clear canvas well-bg)
       (canvas-stroke-rect canvas 0 0 w h 2
-                          (cond (tripped #xF7768EFF)
-                                (probe-p #xE0AF68FF)
-                                (t #x7AA2F7FF)))
+                          (cond (tripped err-fg)
+                                (probe-p warn-fg)
+                                (t active-base)))
 
       ;; ---------------- HEADER BAR ----------------
-      (canvas-fill-rect canvas 2 2 (- w 4) 30 #x171F30FF)
-      (canvas-fill-rect canvas 2 32 (- w 4) 2 #x344363FF)
+      (theme-paint-bevel canvas 2 2 (- w 4) 30 chrome-base chrome-hi chrome-lo
+                         :bevel 1 :hairline-p nil
+                         :accent-top-rgba (cond (tripped err-fg)
+                                                (probe-p warn-fg)
+                                                (t active-base)))
+      (canvas-fill-rect canvas 2 32 (- w 4) 2 hairline)
       (canvas-draw-text canvas
                         (format nil "GENERIX // SBCL ~A // ~A // ~A~A"
                                 (lisp-implementation-version)
                                 display-name
                                 (engine-layout-mode engine)
                                 (if probe-p " [PROBE MODE]" ""))
-                        12 8 (if probe-p #xE0AF68FF #xE0E8FFFF) :scale 2)
+                        12 8 (if probe-p (theme-chrome-warn-fg th) chrome-fg) :scale 2)
 
-      ;; Right-aligned telemetry pill + [PROBE] button
+      ;; Right-aligned recessed telemetry pill
       (let* ((status-str (format nil "GC:~DB  ARENA:~DB  HOOK:~A"
                                  (engine-last-gc-bytes engine)
                                  (engine-last-arena-bytes engine)
                                  (if tripped "FALLBACK" "OK")))
              (pill-w (+ (measure-text status-str :scale 1) 18))
              (pill-x (max 12 (- w pill-w 10)))
-             (pill-col (if tripped #xF7768EFF #x9ECE6AFF)))
-        (canvas-fill-rect canvas pill-x 6 pill-w 20 #x101521FF)
+             (pill-col (if tripped err-fg ok-fg)))
+        (theme-paint-bevel canvas pill-x 6 pill-w 20 well-bg chrome-hi chrome-lo
+                           :bevel 1 :sunken-p t :hairline-p nil :sheen-p nil)
         (canvas-stroke-rect canvas pill-x 6 pill-w 20 1 pill-col)
         (canvas-draw-text canvas status-str (+ pill-x 9) 9 pill-col :scale 1))
 
-      ;; Vertical divider
-      (canvas-fill-rect canvas split-x 34 2 (- h 66) #x2C3854FF)
+      ;; Vertical Motif groove divider
+      (canvas-draw-groove canvas split-x 34 (- h 66) :orientation :vertical
+                          :hi-rgba chrome-hi :lo-rgba chrome-lo)
 
       ;; ---------------- LEFT PANE: Interactive Presentation Listener ----------------
       (let* ((lw (- split-x 24))
@@ -250,10 +281,10 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
                                   (if hud (hud-input-buffer hud) "(list-windows)")
                                   (if prompt-focused "_" ""))))
         ;; Clickable prompt box
-        (canvas-fill-rect canvas 10 38 (+ lw 4) 24 (if prompt-focused #x1B263BFF #x131926FF))
-        (canvas-stroke-rect canvas 10 38 (+ lw 4) 24 1 (if prompt-focused #x7DCFFFFF #x2F3B57FF))
+        (canvas-fill-rect canvas 10 38 (+ lw 4) 24 (if prompt-focused cur-bg gutter-bg))
+        (canvas-stroke-rect canvas 10 38 (+ lw 4) 24 1 (if prompt-focused kw-fg hairline))
         (canvas-draw-text canvas (truncate-text prompt-text (max 20 (truncate lw 8)))
-                          16 42 #x7DCFFFFF :scale 2)
+                          16 42 kw-fg :scale 2)
         (record-box 10 38 (+ lw 4) 24 :listener-prompt 'presentation-object "[PROMPT]"
                     (lambda (h-st eng)
                       (setf (hud-listener-focused-p h-st) t
@@ -270,7 +301,7 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
                 (canvas-draw-text canvas
                                   (truncate-text (format nil "> ~A" (listener-entry-input entry))
                                                  (max 20 (truncate lw 8)))
-                                  14 py #x7A849EFF :scale 1)
+                                  14 py muted-fg :scale 1)
                 (incf py 16)
                 (if (listener-entry-objects entry)
                     (let ((px 18))
@@ -280,14 +311,14 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
                                  (tlbl (truncate-text lbl 38))
                                  (bw (min (- lw 12) (+ (measure-text tlbl :scale 1) 14))))
                             (when (< (+ px bw) (- split-x 8))
-                              (canvas-fill-rect canvas px py bw 20 (if hl-p #x322818FF #x192336FF))
+                              (canvas-fill-rect canvas px py bw 20 (if hl-p warn-bg well-dim))
                               (canvas-stroke-rect canvas px py bw 20 1
-                                                  (cond (hl-p #xE0AF68FF)
-                                                        ((eq ptype 'worker-result) #x9ECE6AFF)
-                                                        ((eq ptype 'desktop-setting) #x7DCFFFFF)
-                                                        (t #xBB9AF7FF)))
+                                                  (cond (hl-p warn-fg)
+                                                        ((eq ptype 'worker-result) ok-fg)
+                                                        ((eq ptype 'desktop-setting) kw-fg)
+                                                        (t def-fg)))
                               (canvas-draw-text canvas tlbl (+ px 7) (+ py 3)
-                                                (if hl-p #xFFE5B4FF #xE6ECFFFF) :scale 1)
+                                                (if hl-p warn-ink well-fg) :scale 1)
                               (record-box px py bw 20 obj ptype tlbl)
                               (incf px (+ bw 6))))))
                       (incf py 24))
@@ -295,13 +326,13 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
                       (canvas-draw-text canvas
                                         (truncate-text (listener-entry-output-label entry)
                                                        (max 20 (truncate lw 8)))
-                                        18 py (if (listener-entry-error-p entry) #xF7768EFF #x9ECE6AFF) :scale 1)
+                                        18 py (if (listener-entry-error-p entry) err-fg ok-fg) :scale 1)
                       (incf py 18))))))
 
           ;; Always render live DESKTOP-WINDOW presentations for instant hover/click access
           (if (null active)
               (when (< py max-y)
-                (canvas-draw-text canvas "  NIL ; no Wayland surfaces mapped" 14 py #x7A849EFF :scale 1))
+                (canvas-draw-text canvas "  NIL ; no Wayland surfaces mapped" 14 py muted-fg :scale 1))
               (dolist (entry active)
                 (when (< py (- max-y 18))
                   (let* ((hl-p (or (eq entry hovered-obj)
@@ -315,13 +346,13 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
                                           (surface-entry-height entry)))
                          (label (truncate-text raw-lbl (max 20 (truncate (- lw 18) 8))))
                          (box-w (min lw (+ (measure-text label :scale 1) 18)))
-                         (bg-col (cond (hl-p #x322818FF)
-                                       (foc-p #x1B2B3EFF)
-                                       (t #x192030FF)))
-                         (bd-col (cond (hl-p #xE0AF68FF)
-                                       (foc-p #x7DCFFFFF)
-                                       (t #xBB9AF7FF)))
-                         (fg-col (if hl-p #xFFE5B4FF #xE6ECFFFF)))
+                         (bg-col (cond (hl-p warn-bg)
+                                       (foc-p cur-bg)
+                                       (t well-dim)))
+                         (bd-col (cond (hl-p warn-fg)
+                                       (foc-p kw-fg)
+                                       (t def-fg)))
+                         (fg-col (if hl-p warn-ink well-fg)))
                     (canvas-fill-rect canvas 14 py box-w 22 bg-col)
                     (canvas-stroke-rect canvas 14 py box-w 22 (if hl-p 2 1) bd-col)
                     (canvas-draw-text canvas label 22 (+ py 4) fg-col :scale 1)
@@ -331,7 +362,7 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
         ;; Action echo line at bottom of Listener pane
         (when hud
           (let ((echo (truncate-text (hud-last-action hud) (max 20 (truncate lw 8)))))
-            (canvas-draw-text canvas echo 12 (- h 49) #x9ECE6AFF :scale 1))))
+            (canvas-draw-text canvas echo 12 (- h 49) ok-fg :scale 1))))
 
       ;; ---------------- RIGHT PANE: Tabs + Inspector / Docs / Workers ----------------
       (let ((ix (+ split-x 10))
@@ -344,13 +375,13 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
             (destructuring-bind (tkey tlbl) tab-spec
               (let* ((active-tab (eq right-tab tkey))
                      (hl (equal hovered-label tlbl))
-                     (tw (+ (measure-text tlbl :scale 1) 14)))
-                (canvas-fill-rect canvas tx 38 tw 20
-                                  (cond (active-tab #x25324EFF) (hl #x202A40FF) (t #x141A28FF)))
-                (canvas-stroke-rect canvas tx 38 tw 20 1
-                                    (if active-tab #x7DCFFFFF #x344363FF))
+                     (tw (+ (measure-text tlbl :scale 1) 14))
+                     (tab-ramp (if (or active-tab hl) ar cr)))
+                (theme-paint-bevel canvas tx 38 tw 20
+                                   (bevel-ramp-base tab-ramp) (bevel-ramp-hi tab-ramp) (bevel-ramp-lo tab-ramp)
+                                   :bevel 1 :sunken-p active-tab :hairline-p nil)
                 (canvas-draw-text canvas tlbl (+ tx 7) 41
-                                  (if active-tab #xFFFFFFFF #x9AA5CEFF) :scale 1)
+                                  (bevel-ramp-fg tab-ramp) :scale 1)
                 (record-box tx 38 tw 20 tkey 'presentation-object tlbl
                             (lambda (h-st eng)
                               (declare (ignore eng))
@@ -363,24 +394,26 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
           (cond
             ;; 1) FAULT RECOVERY INSPECTOR (overrides when circuit breaker tripped)
             (tripped
-             (canvas-fill-rect canvas (- ix 2) by (+ iw 2) (- h by 36) #x241219FF)
-             (canvas-stroke-rect canvas (- ix 2) by (+ iw 2) (- h by 36) 1 #xF7768EFF)
-             (canvas-draw-text canvas "FAULT RECOVERY INSPECTOR" (+ ix 4) (+ by 6) #xF7768EFF :scale 1)
+             (canvas-fill-rect canvas (- ix 2) by (+ iw 2) (- h by 36) err-bg)
+             (canvas-stroke-rect canvas (- ix 2) by (+ iw 2) (- h by 36) 1 err-fg)
+             (canvas-draw-text canvas "FAULT RECOVERY INSPECTOR" (+ ix 4) (+ by 6) err-fg :scale 1)
              (canvas-draw-text canvas (format nil "HOOK: ~S (FAULTS: ~D)  ROLLBACK: LAST-GOOD"
                                               (guarded-hook-name hook)
                                               (guarded-hook-fault-count hook))
-                               (+ ix 4) (+ by 24) #xFFD0D8FF :scale 1)
+                               (+ ix 4) (+ by 24) err-ink :scale 1)
              (canvas-draw-text canvas
                                (truncate-text (format nil "ERR: ~A"
                                                       (guarded-hook-last-condition-message hook))
                                               (max 20 (truncate iw 8)))
-                               (+ ix 4) (+ by 42) #xFFE5B4FF :scale 1)
+                               (+ ix 4) (+ by 42) err-ink :scale 1)
              (let* ((btn-lbl "[RESET-HOOK]")
                     (bw (+ (measure-text btn-lbl :scale 1) 16))
-                    (hl (equal hovered-label btn-lbl)))
-               (canvas-fill-rect canvas (+ ix 4) (+ by 66) bw 22 (if hl #x3A2028FF #x28161EFF))
-               (canvas-stroke-rect canvas (+ ix 4) (+ by 66) bw 22 1 #xF7768EFF)
-               (canvas-draw-text canvas btn-lbl (+ ix 12) (+ by 70) #xFFFFFFFF :scale 1)
+                    (hl (equal hovered-label btn-lbl))
+                    (br (if hl ar cr)))
+               (theme-paint-bevel canvas (+ ix 4) (+ by 66) bw 22
+                                  (bevel-ramp-base br) (bevel-ramp-hi br) (bevel-ramp-lo br)
+                                  :bevel 1 :sunken-p hl :hairline-p nil)
+               (canvas-draw-text canvas btn-lbl (+ ix 12) (+ by 70) (bevel-ramp-fg br) :scale 1)
                (record-box (+ ix 4) (+ by 66) bw 22 hook 'presentation-object btn-lbl
                            (lambda (h-st eng)
                              (reset-guarded-hook (engine-layout-hook eng))
@@ -389,7 +422,7 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
             ;; 2) DOCUMENT EXAMINER TAB (Option B)
             ((eq right-tab :docs)
              (let ((dy by))
-               (canvas-draw-text canvas "LIVE DOCUMENT EXAMINER" ix dy #xE0AF68FF :scale 1)
+               (canvas-draw-text canvas "LIVE DOCUMENT EXAMINER" ix dy warn-fg :scale 1)
                (incf dy 18)
                ;; Protocols
                (dolist (p (list-protocols))
@@ -399,9 +432,9 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
                                        (protocol-name p) (length (protocol-operations p))
                                        (if (and ok (null missing)) "100% OK" "PARTIAL")))
                           (bw (min iw (+ (measure-text lbl :scale 1) 12))))
-                     (canvas-fill-rect canvas ix dy bw 18 #x162033FF)
-                     (canvas-stroke-rect canvas ix dy bw 18 1 #x7AA2F7FF)
-                     (canvas-draw-text canvas (truncate-text lbl (truncate iw 8)) (+ ix 6) (+ dy 2) #xE0E8FFFF :scale 1)
+                     (canvas-fill-rect canvas ix dy bw 18 well-dim)
+                     (canvas-stroke-rect canvas ix dy bw 18 1 kw-fg)
+                     (canvas-draw-text canvas (truncate-text lbl (truncate iw 8)) (+ ix 6) (+ dy 2) well-fg :scale 1)
                      (record-box ix dy bw 18 p 'desktop-protocol lbl)
                      (incf dy 22))))
                ;; Live Settings (clickable to inspect/tweak!)
@@ -411,9 +444,9 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
                                        (setting-name s) (setting-value (setting-name s))
                                        (setting-modified-by s)))
                           (bw (min iw (+ (measure-text lbl :scale 1) 12))))
-                     (canvas-fill-rect canvas ix dy bw 18 #x142228FF)
-                     (canvas-stroke-rect canvas ix dy bw 18 1 #x7DCFFFFF)
-                     (canvas-draw-text canvas (truncate-text lbl (truncate iw 8)) (+ ix 6) (+ dy 2) #xC0F0FFFF :scale 1)
+                     (canvas-fill-rect canvas ix dy bw 18 gutter-bg)
+                     (canvas-stroke-rect canvas ix dy bw 18 1 ok-fg)
+                     (canvas-draw-text canvas (truncate-text lbl (truncate iw 8)) (+ ix 6) (+ dy 2) well-fg :scale 1)
                      (record-box ix dy bw 18 s 'desktop-setting lbl)
                      (incf dy 22))))
                ;; Summary footer
@@ -422,30 +455,30 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
                                    (format nil "COMMANDS: ~D  PTYPES: ~D  (click any item to inspect)"
                                            (length (list-commands))
                                            (length (list-presentation-types)))
-                                   ix dy #x9AA5CEFF :scale 1))))
+                                   ix dy muted-fg :scale 1))))
 
             ;; 3) WORKERS TAB (Option C: Layer 2 Out-of-Core SBCL Images)
             ((eq right-tab :workers)
              (let ((wy by)
                    (ws (list-workers)))
-               (canvas-draw-text canvas "LAYER 2 ISOLATED SBCL WORKERS" ix wy #x9ECE6AFF :scale 1)
+               (canvas-draw-text canvas "LAYER 2 ISOLATED SBCL WORKERS" ix wy ok-fg :scale 1)
                (incf wy 18)
                (if (null ws)
                    (canvas-draw-text canvas "No active worker images. Run (spawn-worker \"bg\") in Listener."
-                                     ix wy #x9AA5CEFF :scale 1)
+                                     ix wy muted-fg :scale 1)
                    (dolist (wk ws)
                      (when (< wy (- h 52))
                        (let* ((st (worker-status wk))
                               (col (case st
-                                     (:ready #x9ECE6AFF)
-                                     (:busy #xE0AF68FF)
-                                     (t #xF7768EFF)))
+                                     (:ready ok-fg)
+                                     (:busy warn-fg)
+                                     (t err-fg)))
                               (lbl (format nil "WORKER ~S pid=~D ~DMB ~A jobs=~D"
                                            (worker-name wk) (worker-pid wk)
                                            (worker-memory-mb wk) st (worker-job-count wk)))
                               (kw 54)
                               (bw (max 80 (- iw kw 6))))
-                         (canvas-fill-rect canvas ix wy bw 20 #x171E2EFF)
+                         (canvas-fill-rect canvas ix wy bw 20 well-dim)
                          (canvas-stroke-rect canvas ix wy bw 20 1 col)
                          (canvas-draw-text canvas (truncate-text lbl (max 12 (truncate (- bw 10) 8)))
                                            (+ ix 6) (+ wy 3) col :scale 1)
@@ -453,9 +486,9 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
                          ;; Clickable [KILL] button when worker is alive
                          (when (member st '(:ready :busy))
                            (let ((kx (+ ix bw 6)))
-                             (canvas-fill-rect canvas kx wy kw 20 #x2E161EFF)
-                             (canvas-stroke-rect canvas kx wy kw 20 1 #xF7768EFF)
-                             (canvas-draw-text canvas "[KILL]" (+ kx 4) (+ wy 3) #xFFD0D8FF :scale 1)
+                             (canvas-fill-rect canvas kx wy kw 20 err-bg)
+                             (canvas-stroke-rect canvas kx wy kw 20 1 err-fg)
+                             (canvas-draw-text canvas "[KILL]" (+ kx 4) (+ wy 3) err-fg :scale 1)
                              (record-box kx wy kw 20 wk 'presentation-object
                                          (format nil "[KILL:~A]" (worker-name wk))
                                          (lambda (h-st eng)
@@ -469,30 +502,32 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
             ;; 4) OBJECT INSPECTOR TAB
             ((and hud (typep (hud-inspected-object hud) 'surface-entry))
              (let ((obj (hud-inspected-object hud)))
-               (canvas-draw-text canvas "OBJECT INSPECTOR [DESKTOP-WINDOW]" ix by #xBB9AF7FF :scale 1)
+               (canvas-draw-text canvas "OBJECT INSPECTOR [DESKTOP-WINDOW]" ix by def-fg :scale 1)
                (canvas-draw-text canvas (format nil "HANDLE: 0x~X   POS: (~D,~D) ~Dx~D"
                                                 (surface-entry-id obj)
                                                 (surface-entry-x obj) (surface-entry-y obj)
                                                 (surface-entry-width obj) (surface-entry-height obj))
-                                 ix (+ by 18) #xE0E8FFFF :scale 1)
+                                 ix (+ by 18) well-fg :scale 1)
                (canvas-draw-text canvas (truncate-text (format nil "APP-ID: ~S   TITLE: ~S"
                                                                (surface-entry-app-id obj)
                                                                (surface-entry-title obj))
                                                        (max 16 (truncate iw 8)))
-                                 ix (+ by 34) #xE0E8FFFF :scale 1)
+                                 ix (+ by 34) well-fg :scale 1)
                (canvas-draw-text canvas (format nil "FOCUSED: ~A   GAP: ~Dpx"
                                                 (if (= (surface-entry-id obj)
                                                        (engine-focused-surface-id engine))
                                                     "T" "NIL")
                                                 (truncate (engine-window-gap engine)))
-                                 ix (+ by 50) #x7DCFFFFF :scale 1)
+                                 ix (+ by 50) kw-fg :scale 1)
                (let* ((next-mode (if (eq (engine-layout-mode engine) :bsp) :tabbed :bsp))
                       (btn-lbl (format nil "[LAYOUT -> ~A]" next-mode))
                       (bw (+ (measure-text btn-lbl :scale 1) 16))
-                      (hl (equal hovered-label btn-lbl)))
-                 (canvas-fill-rect canvas ix (+ by 72) bw 22 (if hl #x2B3854FF #x1C2538FF))
-                 (canvas-stroke-rect canvas ix (+ by 72) bw 22 1 #x7DCFFFFF)
-                 (canvas-draw-text canvas btn-lbl (+ ix 8) (+ by 76) #xE6ECFFFF :scale 1)
+                      (hl (equal hovered-label btn-lbl))
+                      (br (if hl ar cr)))
+                 (theme-paint-bevel canvas ix (+ by 72) bw 22
+                                    (bevel-ramp-base br) (bevel-ramp-hi br) (bevel-ramp-lo br)
+                                    :bevel 1 :sunken-p hl :hairline-p nil)
+                 (canvas-draw-text canvas btn-lbl (+ ix 8) (+ by 76) (bevel-ramp-fg br) :scale 1)
                  (record-box ix (+ by 72) bw 22 next-mode 'presentation-object btn-lbl
                              (lambda (h-st eng)
                                (engine-set-layout-mode eng next-mode)
@@ -503,26 +538,26 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
              (let* ((s (hud-inspected-object hud))
                     (sname (setting-name s))
                     (val (setting-value sname)))
-               (canvas-draw-text canvas (format nil "SETTING INSPECTOR [~S]" sname) ix by #x7DCFFFFF :scale 1)
+               (canvas-draw-text canvas (format nil "SETTING INSPECTOR [~S]" sname) ix by kw-fg :scale 1)
                (canvas-draw-text canvas (format nil "VALUE: ~S  (DEFAULT: ~S, BY: ~S)"
                                                 val (setting-default-value s) (setting-modified-by s))
-                                 ix (+ by 18) #xE0E8FFFF :scale 1)
+                                 ix (+ by 18) well-fg :scale 1)
                (canvas-draw-text canvas (truncate-text (setting-documentation s) (max 16 (truncate iw 8)))
-                                 ix (+ by 36) #x9AA5CEFF :scale 1)
+                                 ix (+ by 36) muted-fg :scale 1)
                (when (and (integerp val) (eq sname :window-gap))
                  (let ((b1 "[GAP +8]") (b2 "[GAP -8]"))
-                   (canvas-fill-rect canvas ix (+ by 60) 80 22 #x1C2538FF)
-                   (canvas-stroke-rect canvas ix (+ by 60) 80 22 1 #x7DCFFFFF)
-                   (canvas-draw-text canvas b1 (+ ix 8) (+ by 64) #xFFFFFFFF :scale 1)
+                   (theme-paint-bevel canvas ix (+ by 60) 80 22
+                                      chrome-base chrome-hi chrome-lo :bevel 1 :hairline-p nil)
+                   (canvas-draw-text canvas b1 (+ ix 8) (+ by 64) chrome-fg :scale 1)
                    (record-box ix (+ by 60) 80 22 :gap-inc 'presentation-object b1
                                (lambda (h-st eng)
                                  (declare (ignore eng))
                                  (let ((nv (min 64 (+ (setting-value :window-gap) 8))))
                                    (setf (setting-value :window-gap :by :inspector) nv
                                          (hud-last-action h-st) (format nil "> (SETF (SETTING-VALUE :WINDOW-GAP) ~D)" nv)))))
-                   (canvas-fill-rect canvas (+ ix 88) (+ by 60) 80 22 #x1C2538FF)
-                   (canvas-stroke-rect canvas (+ ix 88) (+ by 60) 80 22 1 #x7DCFFFFF)
-                   (canvas-draw-text canvas b2 (+ ix 96) (+ by 64) #xFFFFFFFF :scale 1)
+                   (theme-paint-bevel canvas (+ ix 88) (+ by 60) 80 22
+                                      chrome-base chrome-hi chrome-lo :bevel 1 :hairline-p nil)
+                   (canvas-draw-text canvas b2 (+ ix 96) (+ by 64) chrome-fg :scale 1)
                    (record-box (+ ix 88) (+ by 60) 80 22 :gap-dec 'presentation-object b2
                                (lambda (h-st eng)
                                  (declare (ignore eng))
@@ -532,44 +567,45 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
 
             ((and hud (typep (hud-inspected-object hud) 'protocol-descriptor))
              (let ((p (hud-inspected-object hud)))
-               (canvas-draw-text canvas (format nil "PROTOCOL [~A]" (protocol-name p)) ix by #x7AA2F7FF :scale 1)
+               (canvas-draw-text canvas (format nil "PROTOCOL [~A]" (protocol-name p)) ix by kw-fg :scale 1)
                (canvas-draw-text canvas (truncate-text (format nil "SRC: ~A" (protocol-source-location p))
                                                        (max 16 (truncate iw 8)))
-                                 ix (+ by 18) #x9ECE6AFF :scale 1)
+                                 ix (+ by 18) ok-fg :scale 1)
                (canvas-draw-text canvas (format nil "OPERATIONS: ~D generics" (length (protocol-operations p)))
-                                 ix (+ by 36) #xE0E8FFFF :scale 1)))
+                                 ix (+ by 36) well-fg :scale 1)))
 
             ((and hud (typep (hud-inspected-object hud) 'worker-eval-result))
              (let ((r (hud-inspected-object hud)))
                (canvas-draw-text canvas (format nil "WORKER RESULT [~A] (~Dms)"
                                                 (worker-eval-result-worker-name r)
                                                 (worker-eval-result-elapsed-ms r))
-                                 ix by #x9ECE6AFF :scale 1)
+                                 ix by ok-fg :scale 1)
                (canvas-draw-text canvas (truncate-text (format nil "EXPR: ~A" (worker-eval-result-expr r))
                                                        (max 16 (truncate iw 8)))
-                                 ix (+ by 18) #x9AA5CEFF :scale 1)
+                                 ix (+ by 18) muted-fg :scale 1)
                (canvas-draw-text canvas (truncate-text (format nil "VAL:  ~A" (worker-eval-result-value-str r))
                                                        (max 16 (truncate iw 8)))
-                                 ix (+ by 36) #xE0E8FFFF :scale 1)))
+                                 ix (+ by 36) well-fg :scale 1)))
 
             (t
-             (canvas-draw-text canvas "OBJECT INSPECTOR" ix by #x7A849EFF :scale 1)
+             (canvas-draw-text canvas "OBJECT INSPECTOR" ix by muted-fg :scale 1)
              (canvas-draw-text canvas "Click any pill, or press Super+? to probe any window."
-                               ix (+ by 20) #x9AA5CEFF :scale 1)
+                               ix (+ by 20) well-fg :scale 1)
              (canvas-draw-text canvas (format nil "PROTOCOLS: ~D  COMMANDS: ~D  SETTINGS: ~D  WORKERS: ~D"
                                               (length (list-protocols))
                                               (length (list-commands))
                                               (length (list-settings))
                                               (length (list-workers)))
-                               ix (+ by 40) #x7DCFFFFF :scale 1)))))
+                               ix (+ by 40) kw-fg :scale 1)))))
 
       ;; ---------------- BOTTOM BAR: Dynamic Context Discovery ----------------
       (let ((bar-y (- h 32))
             (cx 12))
-        (canvas-fill-rect canvas 2 bar-y (- w 4) 30 #x141A27FF)
-        (canvas-fill-rect canvas 2 (- bar-y 1) (- w 4) 1 #x344363FF)
+        (theme-paint-bevel canvas 2 bar-y (- w 4) 30 chrome-base chrome-hi chrome-lo
+                           :bevel 1 :hairline-p nil)
+        (canvas-fill-rect canvas 2 (- bar-y 1) (- w 4) 1 hairline)
         (let ((prefix (format nil "COMMANDS [~A]: " ctx-type)))
-          (canvas-draw-text canvas prefix cx (+ bar-y 8) #xE0AF68FF :scale 1)
+          (canvas-draw-text canvas prefix cx (+ bar-y 8) (theme-chrome-warn-fg th) :scale 1)
           (incf cx (+ (measure-text prefix :scale 1) 4)))
         (dolist (c cmds)
           (let* ((lbl (format nil "[~A (~A)]"
@@ -577,10 +613,12 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
                               (or (command-keybinding-hint c) "-")))
                  (cw (+ (measure-text lbl :scale 1) 12)))
             (when (< (+ cx cw) (- w 8))
-              (let ((hl (equal hovered-label lbl)))
-                (canvas-fill-rect canvas cx (+ bar-y 5) cw 20 (if hl #x302918FF #x1C2232FF))
-                (canvas-stroke-rect canvas cx (+ bar-y 5) cw 20 1 (if hl #xFFE5B4FF #xE0AF68FF))
-                (canvas-draw-text canvas lbl (+ cx 6) (+ bar-y 8) #xF0C674FF :scale 1)
+              (let* ((hl (equal hovered-label lbl))
+                     (br (if hl ar cr)))
+                (theme-paint-bevel canvas cx (+ bar-y 5) cw 20
+                                   (bevel-ramp-base br) (bevel-ramp-hi br) (bevel-ramp-lo br)
+                                   :bevel 1 :sunken-p hl :hairline-p nil)
+                (canvas-draw-text canvas lbl (+ cx 6) (+ bar-y 8) (bevel-ramp-fg br) :scale 1)
                 (record-box cx (+ bar-y 5) cw 20 c 'desktop-command lbl
                             (lambda (h-st eng)
                               (let ((target (or (hud-inspected-object h-st)
@@ -599,9 +637,9 @@ Document Examiner / Worker Monitor (right), and Context Discovery bar (bottom)."
         (let ((lx (- (truncate (engine-pointer-x engine)) ox))
               (ly (- (truncate (engine-pointer-y engine)) oy)))
           (when (and (>= lx 0) (< lx w) (>= ly 0) (< ly h))
-            (canvas-fill-rect canvas (- lx 6) ly 13 2 #xFFFFFFFF)
-            (canvas-fill-rect canvas lx (- ly 6) 2 13 #xFFFFFFFF)
-            (canvas-fill-rect canvas (- lx 2) (- ly 2) 5 5 #xE0AF68FF))))
+            (canvas-fill-rect canvas (- lx 6) ly 13 2 well-fg)
+            (canvas-fill-rect canvas lx (- ly 6) 2 13 well-fg)
+            (canvas-fill-rect canvas (- lx 2) (- ly 2) 5 5 warn-fg))))
 
       (when hud
         (setf (hud-hit-boxes hud) (nreverse boxes)

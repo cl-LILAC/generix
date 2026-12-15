@@ -151,34 +151,36 @@
 (defun make-shell-line (&key (raw "") spans presentations)
   (make-instance 'shell-line :raw raw :spans spans :presentations presentations))
 
-(defun %sgr-code->rgba (code bold-p current-col)
-  (case code
-    (0  (values #xE0E8FFFF nil))
-    (1  (values current-col t))
-    (30 (values (if bold-p #x565F89FF #x414868FF) bold-p))
-    (31 (values #xF7768EFF bold-p))
-    (32 (values #x9ECE6AFF bold-p))
-    (33 (values #xE0AF68FF bold-p))
-    (34 (values #x7AA2F7FF bold-p))
-    (35 (values #xBB9AF7FF bold-p))
-    (36 (values #x7DCFFFFF bold-p))
-    (37 (values #xE0E8FFFF bold-p))
-    (39 (values #xE0E8FFFF bold-p))
-    (90 (values #x7A849EFF bold-p))
-    (91 (values #xFF899DFF bold-p))
-    (92 (values #xB9F27CFF bold-p))
-    (93 (values #xFFCE7BFF bold-p))
-    (94 (values #x89B4FAFF bold-p))
-    (95 (values #xD2B4FFFF bold-p))
-    (96 (values #xA4E8FFFF bold-p))
-    (97 (values #xFFFFFFFF bold-p))
-    (otherwise (values current-col bold-p))))
+(defun %sgr-code->token (code bold-p current-tok)
+  "Map an SGR numeric CODE to a theme-adaptive color token (:FG or ANSI palette index 0..15)."
+  (cond
+    ((= code 0) (values :fg nil))
+    ((= code 1) (values current-tok t))
+    ((= code 39) (values :fg bold-p))
+    ((<= 30 code 37)
+     (values (if (and bold-p (= code 30)) 8 (- code 30)) bold-p))
+    ((<= 90 code 97)
+     (values (+ 8 (- code 90)) bold-p))
+    (t (values current-tok bold-p))))
+
+(defun %resolve-shell-span-color (token theme)
+  "Resolve a shell span color TOKEN (ANSI index 0..15, semantic keyword, or raw RGBA) for THEME with 0 B allocation."
+  (cond
+    ((null token) (theme-well-fg theme))
+    ((keywordp token) (theme-semantic-fg theme token :surface :well))
+    ((and (integerp token) (<= 0 token 15))
+     (svref (theme-ansi-palette theme) token))
+    ((integerp token)
+     (if (and (theme-well-light-p theme) (= token #xE0E8FFFF))
+         (theme-well-fg theme)
+         token))
+    (t (theme-well-fg theme))))
 
 (defun %parse-sgr-line (raw)
-  "Parse SGR ANSI color escapes into a list of (TEXT . RGBA) spans and clean plain text."
+  "Parse SGR ANSI color escapes into a list of (TEXT . COLOR-TOKEN) spans and clean plain text."
   (let ((len (length raw))
         (i 0)
-        (col #xE0E8FFFF)
+        (col :fg)
         (bold nil)
         (spans '())
         (plain (make-string-output-stream))
@@ -204,13 +206,13 @@
                        (params (subseq raw pstart j)))
                    (when (char= final #\m)
                      (if (zerop (length params))
-                         (setf col #xE0E8FFFF bold nil)
+                         (setf col :fg bold nil)
                          (let ((pos 0) (plen (length params)))
                            (loop while (<= pos plen) do
                              (let* ((semi (or (position #\; params :start pos) plen))
                                     (part (subseq params pos semi))
                                     (num (or (ignore-errors (parse-integer part)) 0)))
-                               (multiple-value-bind (nc nb) (%sgr-code->rgba num bold col)
+                               (multiple-value-bind (nc nb) (%sgr-code->token num bold col)
                                  (setf col nc bold nb))
                                (setf pos (1+ semi))))))))
                  (setf i (1+ j)))
@@ -415,7 +417,7 @@ punctuation tokens before touching the filesystem."
                          (let ((lbl (format nil "~A:~D" path-part line-num)))
                            (when (mark-seen lbl)
                              (push (list (make-source-reference real-path :line line-num :label lbl)
-                                         'presentation-object lbl #xE0AF68FF)
+                                         'presentation-object lbl :warn)
                                    pres))))))
                     ;; Pattern 2: standalone existing source/project file path (git status, ls)
                     (t
@@ -433,7 +435,7 @@ punctuation tokens before touching the filesystem."
                            (when real-path
                              (when (mark-seen cand)
                                (push (list (make-source-reference real-path :label cand)
-                                           'presentation-object cand #x7DCFFFFF)
+                                           'presentation-object cand :kw)
                                      pres)))))))))))))))
     (nreverse pres)))
 
@@ -514,7 +516,7 @@ falling back cleanly to /bin/sh."
       (flet ((row-end (row) (+ (- (ui-y row) (ui-y stack)) (ui-h row) padding)))
         (let* ((index (or (position-if (lambda (row) (<= (row-end row) bottom)) rows :from-end t) 0))
                (next (max 0 (min (1- (length rows)) (+ index delta)))))
-          (generix.ui::scroll-to view :y (- (row-end (nth next rows)) height)))))))
+          (ui-scroll-to view :y (- (row-end (nth next rows)) height)))))))
 
 (defmethod ui-handle-scroll ((view shell-transcript) dx dy discrete)
   (if (zerop discrete) (call-next-method)
@@ -549,11 +551,10 @@ falling back cleanly to /bin/sh."
         (y (+ 2 (ui-draw-y label root)))
         (font (%shell-font-spec)))
     (dolist (span (output-spans label))
-      (let ((color (cdr span)))
-        (canvas-draw-text canvas (car span) x y
-          (if (and (theme-well-light-p theme) (= color #xE0E8FFFF)) (theme-well-fg theme) color)
-          :font font)
-        (incf x (measure-text (car span) :font font))))))
+      (canvas-draw-text canvas (car span) x y
+                        (%resolve-shell-span-color (cdr span) theme)
+                        :font font)
+      (incf x (measure-text (car span) :font font)))))
 
 (eval-when (:load-toplevel :execute)
   ;; Drop the old primary renderer once when upgrading an open desktop.
@@ -627,7 +628,7 @@ falling back cleanly to /bin/sh."
     (%shell-append-line app
                         (format nil "Genera Presentation Shell [~A] :: PTY + SGR + file:line + Lisp eval (Alt+L inserts λ()"
                                 shell-name)
-                        :color #x7DCFFFFF)))
+                        :color :kw)))
 
 (defmethod app-title ((app lisp-shell-app))
   (let* ((cwd (shell-app-cwd app))
@@ -640,7 +641,7 @@ falling back cleanly to /bin/sh."
   (let ((field (shell-field app)))
     (unless (eq value (ui-value field))
       (setf (ui-value field) value)
-      (generix.ui::text-move field (length value) nil))))
+      (ui-text-set-caret field (length value) nil))))
 
 (defmethod (setf shell-app-active-job) :after (job (app lisp-shell-app))
   (setf (ui-label-text (shell-submit app)) (if job "Interrupt" "Run")))
@@ -679,7 +680,7 @@ falling back cleanly to /bin/sh."
     (setf (ui-value field) (shell-app-input-buffer app)
           (ui-label-text submit) (if (shell-app-active-job app) "Interrupt" "Run")
           (ui-scroll-y (shell-view app)) most-positive-fixnum)
-    (generix.ui::text-move field (length (ui-value field)) nil)
+    (ui-text-set-caret field (length (ui-value field)) nil)
     (ui-focus root field)))
 
 (defmethod shared-initialize :after ((app lisp-shell-app) slots &key)
@@ -708,7 +709,7 @@ falling back cleanly to /bin/sh."
       (when (null kids)
         (setf (slot-value rows 'generix.ui::children-tail) nil))
       (generix.ui::invalidate-measure-cache rows)
-      (generix.ui::repair-root (generix.ui::ui-root-of rows)))))
+      (ui-repair-root (ui-root-of rows)))))
 
 (defun %shell-trim-history (app)
   (let* ((hist (shell-app-history app))
@@ -800,7 +801,7 @@ falling back cleanly to /bin/sh."
   (let ((job (shell-app-active-job app)))
     (when (and job (eq (shell-job-status job) :running))
       (%pty-signal (shell-job-pid job) 2)
-      (%shell-append-line app "^C [SIGINT sent to job]" :color #xF7768EFF)
+      (%shell-append-line app "^C [SIGINT sent to job]" :color :err)
       t)))
 
 (defun shell-run-command (app cmd-str)
@@ -814,7 +815,7 @@ or real non-blocking PTY subprocess."
     (%shell-trim-history app)
     (setf (%shell-history-idx app) -1
           (shell-app-input-buffer app) "")
-    (%shell-append-line app (format nil "$ ~A" trimmed) :color #x7DCFFFFF)
+    (%shell-append-line app (format nil "$ ~A" trimmed) :color :kw)
     (let ((head (%first-word trimmed)))
       (cond
         ;; 1) Built-in clear
@@ -837,8 +838,8 @@ or real non-blocking PTY subprocess."
                (progn
                  (setf (shell-app-cwd app) (namestring real))
                  (clrhash (%ensure-stat-cache app))
-                 (%shell-append-line app (format nil "cwd -> ~A" (shell-app-cwd app)) :color #x9ECE6AFF))
-               (%shell-append-line app (format nil "cd: no such directory: ~A" arg) :color #xF7768EFF)))
+                 (%shell-append-line app (format nil "cwd -> ~A" (shell-app-cwd app)) :color :ok))
+               (%shell-append-line app (format nil "cd: no such directory: ~A" arg) :color :err)))
          :cd)
 
         ;; 3) Inline Common Lisp S-expression (Emacs eshell / Genera Listener style!)
@@ -852,25 +853,25 @@ or real non-blocking PTY subprocess."
                  (flet ((try-add (item)
                           (multiple-value-bind (pt lbl) (present-object item)
                             (when (and pt lbl)
-                              (push (list item pt lbl #xBB9AF7FF) pres)))))
+                              (push (list item pt lbl :def) pres)))))
                    (try-add val)
                    (when (and (null pres) (listp val))
                      (dolist (x (subseq val 0 (min 6 (length val)))) (try-add x))))
                  (unless pres
-                   (push (list val 'presentation-object (prin1-to-string val) #xBB9AF7FF) pres))
+                   (push (list val 'presentation-object (prin1-to-string val) :def) pres))
                  (%shell-append-line app (format nil "=> ~S" val)
-                                     :color #x9ECE6AFF
+                                     :color :ok
                                      :presentations (nreverse pres))
                  val))
            (error (c)
-             (%shell-append-line app (format nil "LISP ERROR: ~A" c) :color #xF7768EFF)
+             (%shell-append-line app (format nil "LISP ERROR: ~A" c) :color :err)
              nil)))
 
         ;; 4) Visual full-screen TUI handoff -> spawn configured/detected external terminal!
         ((member head *visual-commands* :test #'string=)
          (%shell-append-line app (format nil "[VISUAL TUI] Launching ~S in ~A..."
                                          trimmed (or (resolve-terminal-command) "terminal"))
-                             :color #xE0AF68FF)
+                             :color :warn)
          (ignore-errors (invoke-command 'spawn-terminal trimmed))
          :visual-handoff)
 
@@ -879,7 +880,7 @@ or real non-blocking PTY subprocess."
          (unless *pty-lib-loaded*
            (load-pty-library))
          (when (shell-app-active-job app)
-           (%shell-append-line app "A job is already running (press Ctrl-C to interrupt)." :color #xE0AF68FF)
+           (%shell-append-line app "A job is already running (press Ctrl-C to interrupt)." :color :warn)
            (return-from shell-run-command nil))
          (sb-alien:with-alien ((pid-box sb-alien:int 0))
            (let* ((shell-path (resolve-shell-program))
@@ -887,7 +888,7 @@ or real non-blocking PTY subprocess."
                                              (sb-alien:addr pid-box))))
              (if (< fd 0)
                  (progn
-                   (%shell-append-line app "PTY spawn failed." :color #xF7768EFF)
+                   (%shell-append-line app "PTY spawn failed." :color :err)
                    nil)
                  (let ((job (make-instance 'shell-job
                                            :command trimmed
@@ -1026,12 +1027,12 @@ or real non-blocking PTY subprocess."
                 (%shell-append-line
                  app
                  (format nil "[exit ~D in ~Dms]" (shell-job-exit-code job) ms)
-                 :color (if (zerop (shell-job-exit-code job)) #x6B7394FF #xF7768EFF)
+                 :color (if (zerop (shell-job-exit-code job)) :muted :err)
                  :presentations (list (list job 'presentation-object
                                             (format nil "#<JOB ~A exit=~D>"
                                                     (%first-word (shell-job-command job))
                                                     (shell-job-exit-code job))
-                                            (if (zerop (shell-job-exit-code job)) #x9ECE6AFF #xF7768EFF))))))))))
+                                            (if (zerop (shell-job-exit-code job)) :ok :err))))))))))
     changed))
 
 ;;; ---------------------------------------------------------------------------
@@ -1095,7 +1096,7 @@ or real non-blocking PTY subprocess."
          (%shell-append-line app
                              (format nil "completions: ~{~A~^  ~}"
                                      (subseq matches 0 (min 8 (length matches))))
-                             :color #x9AA5CEFF)
+                             :color :muted)
          cp)))))
 
 (defmethod app-handle-key ((app lisp-shell-app) win eng kc ks mods st)
@@ -1105,7 +1106,7 @@ or real non-blocking PTY subprocess."
       (cond
         ((and alt-p (member ks '(#x6C #x4C))) ;; Alt+L -> insert λ( for glish quasiquote Lisp
          (let ((field (shell-field app)))
-           (generix.ui::text-replace field (format nil "~C(" (code-char #x03BB)))
+           (ui-text-insert field (format nil "~C(" (code-char #x03BB)))
            (ui-focus (ui-app-root app) field)
            (setf (shell-app-input-buffer app) (ui-value field)))
          t)
