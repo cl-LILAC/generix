@@ -180,7 +180,52 @@
                  (dotimes (i 4096) (paint))
                  (let ((bytes (- (sb-ext:get-bytes-consed) before)))
                    (check (format nil "~A cached paints: ~D B in 4096 calls" id bytes) (zerop bytes)))))))
-      (generix.canvas:destroy-rgba-canvas canvas))))
+      (generix.canvas:destroy-rgba-canvas canvas))
+    ;; Verify AI Quota renders 3 horizontal circular rings across left/middle/right slots
+    ;; at both Front Panel (44px) and compact Top Strip (24px) heights, and 0 B at 2x HiDPI.
+    (let* ((inst (fp:find-panel-instrument :ai-quota))
+           (iw (fp:instrument-width inst))
+           (hi (generix.canvas:make-rgba-canvas iw 44 :scale-fp (* 2 generix.canvas:+canvas-scale-fp-one+)))
+           (compact (generix.canvas:make-rgba-canvas iw 24)))
+      (unwind-protect
+           (progn
+             (generix.canvas:canvas-clear compact 0)
+             (fp:instrument-render inst compact 0 0 iw 24 engine fp theme)
+             (flet ((slot-painted-p (c x0 x1 h)
+                      (let ((sap (generix.canvas:canvas-sap c))
+                            (pw (generix.canvas:canvas-pixel-width c)))
+                        (loop for py below h thereis
+                          (loop for px from x0 below x1 thereis
+                            (plusp (sb-sys:sap-ref-32 sap (* 4 (+ (* py pw) px)))))))))
+               (check "AI Quota draws 3 distinct horizontal gauges at compact 24px height"
+                      (and (slot-painted-p compact 0 35 24)
+                           (slot-painted-p compact 35 70 24)
+                           (slot-painted-p compact 70 iw 24))))
+             (generix.canvas:canvas-clear hi 0)
+             (dotimes (i 8) (fp:instrument-render inst hi 0 0 iw 44 engine fp theme))
+             (sb-ext:gc :full t)
+             (let ((before (sb-ext:get-bytes-consed)))
+               (dotimes (i 256) (fp:instrument-render inst hi 0 0 iw 44 engine fp theme))
+               (let ((bytes (- (sb-ext:get-bytes-consed) before)))
+                 (check (format nil "AI Quota 2x HiDPI ring gauges allocate ~D B in 256 calls" bytes)
+                        (zerop bytes))))
+             ;; Write 2x HiDPI preview of the 3 circular gauges on Chroma Lithograph light paper
+             (let ((litho (or (ignore-errors (generix.theme:find-theme :chroma-litho-light)) theme)))
+               (generix.canvas:canvas-clear hi (generix.theme:bevel-ramp-base (generix.theme:theme-chrome-ramp litho)))
+               (fp:instrument-render inst hi 0 0 iw 44 engine fp litho)
+               (let* ((pw (generix.canvas:canvas-pixel-width hi))
+                      (ph (generix.canvas:canvas-pixel-height hi))
+                      (rgba (make-array (* 4 pw ph) :element-type '(unsigned-byte 8)))
+                      (sap (generix.canvas:canvas-sap hi)))
+                 (dotimes (i (* pw ph))
+                   (let ((px (sb-sys:sap-ref-32 sap (* i 4))) (o (* i 4)))
+                     (setf (aref rgba o)       (ldb (byte 8 16) px)
+                           (aref rgba (+ o 1)) (ldb (byte 8 8) px)
+                           (aref rgba (+ o 2)) (ldb (byte 8 0) px)
+                           (aref rgba (+ o 3)) (ldb (byte 8 24) px))))
+                 (write-rgba-png "build/ai-quota-rings-2x.png" rgba pw ph))))
+        (generix.canvas:destroy-rgba-canvas hi)
+        (generix.canvas:destroy-rgba-canvas compact)))))
 
 (defun desktop-tests (s dir gate)
   (let* ((qw (instrument-window s :ai-quota)) (qa (native-window-app qw)))

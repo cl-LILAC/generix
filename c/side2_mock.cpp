@@ -322,8 +322,9 @@ struct Mock {
   std::map<uint64_t, std::string> transcript_paths;
   std::map<std::string, std::string> transcripts;
   uint64_t next_space{3}, next_tab{4}, next_session{4};
-  uint64_t counters[56]{};
-  std::string last_client_name, last_answer_key, last_paste, key_log, input_log;
+  uint64_t counters[60]{};
+  std::string last_client_name, last_answer_key, last_paste, key_log, input_log,
+      last_terminal_argv;
 };
 enum Counter {
   Hellos = 0,
@@ -377,6 +378,10 @@ enum Counter {
   TranscriptWatches = 48,
   TranscriptUnwatches = 49,
   TerminalRenames = 50,
+  SpaceDeletes = 51,
+  TerminalCloses = 52,
+  LastCloseSession = 53,
+  LastCloseSignal = 54,
 };
 
 SplitNode terminal_leaf(uint64_t sid, const char *harness) {
@@ -774,6 +779,21 @@ WorkspaceState space_select(Mock &m, SpaceId id) {
   commit_workspace(m, std::move(next));
   return m.workspace;
 }
+void space_delete(Mock &m, SpaceId id) {
+  auto next = m.workspace;
+  auto it = std::find_if(next.spaces.begin(), next.spaces.end(),
+                         [&](const auto &s) { return s.space_id == id; });
+  if (it == next.spaces.end())
+    throw Refusal{ErrorCode::Missing, "unknown space"};
+  next.spaces.erase(it);
+  next.tabs.erase(std::remove_if(next.tabs.begin(), next.tabs.end(),
+                                 [&](const auto &t) { return t.space_id == id; }),
+                  next.tabs.end());
+  if (next.active_space_id == id)
+    next.active_space_id =
+        next.spaces.empty() ? SpaceId{} : next.spaces.front().space_id;
+  commit_workspace(m, std::move(next));
+}
 TabState tab_create(Mock &m, const TabCreate &req) {
   check_title(req.title);
   if (m.workspace.tabs.size() >= 512)
@@ -934,6 +954,11 @@ std::optional<Message> respond_workspace(Mock &m, Peer &peer,
       m.counters[SpaceSelects]++;
       return space_select(m, r->space_id);
     }
+    if (auto *r = std::get_if<SpaceDelete>(&msg)) {
+      m.counters[SpaceDeletes]++;
+      space_delete(m, r->space_id);
+      return Ack{};
+    }
     if (auto *r = std::get_if<TabCreate>(&msg)) {
       m.counters[TabCreates]++;
       return tab_create(m, *r);
@@ -956,12 +981,51 @@ std::optional<Message> respond_workspace(Mock &m, Peer &peer,
       terminal_rename(m, *r);
       return Ack{};
     }
+    if (auto *r = std::get_if<TerminalClose>(&msg)) {
+      m.counters[TerminalCloses]++;
+      m.counters[LastCloseSession] = r->session_id.value;
+      m.counters[LastCloseSignal] = uint64_t(r->signal);
+      if (r->signal < 0 || r->signal >= 64)
+        throw Refusal{ErrorCode::Invalid, "invalid signal"};
+      auto it = std::find_if(m.terminals.begin(), m.terminals.end(),
+                             [&](const auto &t) { return t.session_id == r->session_id; });
+      if (it == m.terminals.end())
+        throw Refusal{ErrorCode::Missing, "unknown terminal"};
+      if (it->alive) {
+        int sig = r->signal ? r->signal : SIGHUP;
+        it->alive = false;
+        it->exit_status = 128 + sig;
+        if (auto ait = m.agents.find(r->session_id.value); ait != m.agents.end()) {
+          ait->second.state = AgentState::Exited;
+          ait->second.detail = "closed";
+          ait->second.seq = ++m.seq;
+          broadcast(m, ait->second);
+        }
+        broadcast(m, TerminalStatusUpdate{r->session_id, false, false, false,
+                                          it->exit_status});
+      } else {
+        for (auto &p : m.peers)
+          p.attached.erase(r->session_id.value);
+        m.terms.erase(r->session_id.value);
+        m.agents.erase(r->session_id.value);
+        m.terminals.erase(it);
+      }
+      return Ack{};
+    }
     if (auto *r = std::get_if<TerminalCreate>(&msg)) {
       m.counters[TerminalCreates]++;
       if (m.terminals.size() >= 128)
         throw Refusal{ErrorCode::Limit, "terminal limit reached"};
       if (!valid_size(r->cols, r->rows) || !valid_utf8(r->cwd))
         throw Refusal{ErrorCode::Invalid, "invalid terminal"};
+      std::string joined;
+      for (size_t i = 0; i < r->argv.size(); ++i) {
+        if (!valid_utf8(r->argv[i]))
+          throw Refusal{ErrorCode::Invalid, "invalid argv"};
+        if (i) joined.push_back(' ');
+        joined += r->argv[i];
+      }
+      m.last_terminal_argv = joined;
       uint64_t sid = m.next_session++;
       auto &t = m.terms[sid];
       t.sid = sid;
@@ -973,8 +1037,15 @@ std::optional<Message> respond_workspace(Mock &m, Peer &peer,
                              frame.generation});
       // side2d subscribes the creator to the terminal it asked for.
       peer.attached.insert(sid);
-      m.agents[sid] = {SessionId{sid}, AgentState::Unknown, "", "", "", "",
-                       ++m.seq};
+      std::string harness;
+      if (!r->argv.empty()) {
+        const auto &cmd = r->argv.front();
+        if (cmd == "claude" || cmd == "codex" || cmd == "agy")
+          harness = cmd;
+      }
+      m.agents[sid] = {SessionId{sid},
+                       harness.empty() ? AgentState::Unknown : AgentState::Idle,
+                       harness.empty() ? "" : "spawn", "", harness, "", ++m.seq};
       broadcast(m, TerminalStatusUpdate{SessionId{sid}, false, false, true, -1});
       broadcast(m, m.agents[sid]);
       return TerminalCreated{SessionId{sid}, std::move(frame)};
@@ -1423,7 +1494,7 @@ GX_API int gx_mock_drop_clients(void *handle) {
 GX_API uint64_t gx_mock_counter(void *handle, int which) {
   auto *m = static_cast<Mock *>(handle);
   std::lock_guard lock(m->mu);
-  return which >= 0 && which < 56 ? m->counters[which] : 0;
+  return which >= 0 && which < 60 ? m->counters[which] : 0;
 }
 
 GX_API int gx_mock_live_clients(void *handle) {
@@ -1849,6 +1920,11 @@ GX_API int gx_mock_input_log(void *handle, char *out, uint32_t cap) {
   auto *m = static_cast<Mock *>(handle);
   std::lock_guard lock(m->mu);
   return copy_out(m->input_log, out, cap);
+}
+GX_API int gx_mock_last_terminal_argv(void *handle, char *out, uint32_t cap) {
+  auto *m = static_cast<Mock *>(handle);
+  std::lock_guard lock(m->mu);
+  return copy_out(m->last_terminal_argv, out, cap);
 }
 
 // A wake callback for tests: USER points at a counter, which it increments.

@@ -1056,7 +1056,7 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
       ;; Clean 14x14 archival print dot-stipple tile (1px subtle dot per 14x14 cell).
       (let* ((base (theme-backdrop-base theme))
              (c (max 0.02f0 (min 0.30f0 (float (theme-backdrop-contrast theme) 1.0f0))))
-             (light-p (> (rgba-relative-luminance base) 0.50f0))
+             (light-p (> (rgba-relative-luminance base) 0.20f0))
              (dot (%pack-premul-bgra32 (adjust-rgba-luma base (if light-p (- c) c))))
              (tile (make-array (* 14 14) :element-type '(unsigned-byte 32)
                                          :initial-element (%pack-premul-bgra32 base))))
@@ -1269,7 +1269,7 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
   :documentation "Workbench steel and cobalt with ruled title bars and black-and-white gadget pens.")
 
 (define-theme :litho-stone :class 'litho-theme
-  :backdrop-base #xD9D4C7FF :backdrop-pattern :stipple :backdrop-contrast 0.12f0
+  :backdrop-base #xA59F91FF :backdrop-pattern :stipple :backdrop-contrast 0.16f0
   :chrome-base #xEFEADDFF :well-base #xFDFBF5FF :active-base #x161614FF
   :signal-accent #xD44D28FF :hairline #x161614FF :rule-muted #xBFB8A6FF :shadow-rgba #x161614FF
   :inactive-flag-bg #xE2DDD0FF :inactive-flag-fg #x5C5950FF
@@ -1280,7 +1280,7 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
   :documentation "Chroma Lithograph Warm Stone: archival cream paper, deep carbon ink, and vermilion signal accents.")
 
 (define-theme :litho-botanical :class 'litho-theme
-  :backdrop-base #xCDD3C7FF :backdrop-pattern :stipple :backdrop-contrast 0.12f0
+  :backdrop-base #x8B9988FF :backdrop-pattern :stipple :backdrop-contrast 0.16f0
   :chrome-base #xECECE2FF :well-base #xFCFCF8FF :active-base #x234539FF
   :signal-accent #xCC4E28FF :hairline #x1C2B23FF :rule-muted #xB8BFB3FF :shadow-rgba #x1C2B23FF
   :inactive-flag-bg #xDFE2D8FF :inactive-flag-fg #x556159FF
@@ -1291,7 +1291,7 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
   :documentation "Chroma Lithograph Botanical: sage drafting paper, deep pine ink, and terracotta accents.")
 
 (define-theme :litho-charcoal :class 'litho-theme
-  :backdrop-base #x151613FF :backdrop-pattern :stipple :backdrop-contrast 0.08f0
+  :backdrop-base #x33352FFF :backdrop-pattern :stipple :backdrop-contrast 0.14f0
   :chrome-base #x242521FF :well-base #x131411FF :active-base #xF0673EFF
   :signal-accent #xF0673EFF :hairline #x6F7064FF :rule-muted #x3E4038FF :shadow-rgba #x070705FF
   :inactive-flag-bg #x292A25FF :inactive-flag-fg #xACA799FF
