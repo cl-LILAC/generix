@@ -319,6 +319,7 @@ struct Mock {
   std::map<uint64_t, std::vector<Annotation>> notes;
   uint64_t next_proposal{};
   std::map<uint64_t, MockTerm> terms;
+  std::map<uint64_t, std::pair<bool, bool>> term_flags;
   std::map<uint64_t, std::string> transcript_paths;
   std::map<std::string, std::string> transcripts;
   uint64_t next_space{3}, next_tab{4}, next_session{4};
@@ -382,6 +383,8 @@ enum Counter {
   TerminalCloses = 52,
   LastCloseSession = 53,
   LastCloseSignal = 54,
+  TerminalClearFlagsCount = 55,
+  LastClearFlagsSession = 56,
 };
 
 SplitNode terminal_leaf(uint64_t sid, const char *harness) {
@@ -981,6 +984,22 @@ std::optional<Message> respond_workspace(Mock &m, Peer &peer,
       terminal_rename(m, *r);
       return Ack{};
     }
+    if (auto *r = std::get_if<TerminalClearFlags>(&msg)) {
+      m.counters[TerminalClearFlagsCount]++;
+      m.counters[LastClearFlagsSession] = r->session_id.value;
+      auto it = std::find_if(m.terminals.begin(), m.terminals.end(),
+                             [&](const auto &t) { return t.session_id == r->session_id; });
+      if (it == m.terminals.end())
+        throw Refusal{ErrorCode::Missing, "unknown terminal"};
+      auto &fl = m.term_flags[r->session_id.value];
+      if (fl.first || fl.second) {
+        fl.first = false;
+        fl.second = false;
+        broadcast(m, TerminalStatusUpdate{r->session_id, false, false,
+                                          it->alive, it->exit_status});
+      }
+      return Ack{};
+    }
     if (auto *r = std::get_if<TerminalClose>(&msg)) {
       m.counters[TerminalCloses]++;
       m.counters[LastCloseSession] = r->session_id.value;
@@ -1556,6 +1575,7 @@ GX_API int gx_mock_terminal_status(void *handle, uint64_t sid, int attention,
         t.alive = alive;
         t.exit_status = exit_status;
       }
+    m->term_flags[sid] = {bool(attention), bool(unread)};
     broadcast(*m, TerminalStatusUpdate{SessionId{sid}, bool(attention),
                                        bool(unread), bool(alive), exit_status});
     return 0;
