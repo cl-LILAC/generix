@@ -178,12 +178,14 @@
 (defmethod bar-widget-preferred-width ((w string-widget) context)
   (declare (ignore context)) (+ 8 (* 8 (length (provider-text w)))))
 (defmethod bar-widget-render ((widget string-widget) canvas x y w h theme context)
-  (declare (ignore w h context))
-  (canvas-draw-text canvas (provider-text widget) (+ x 4) (+ y 2)
-                    (if (litho-theme-p theme)
-                        (theme-chrome-muted-fg theme)
-                        (bevel-ramp-fg (theme-chrome-ramp theme)))
-                    :font :mono-small))
+  (declare (ignore w context))
+  (let ((litho-p (litho-theme-p theme)))
+    (canvas-draw-text canvas (provider-text widget) (+ x 4)
+                      (if litho-p (+ y (max 1 (floor (- h 11) 2))) (+ y 2))
+                      (if litho-p
+                          (theme-chrome-muted-fg theme)
+                          (bevel-ramp-fg (theme-chrome-ramp theme)))
+                      :font :mono-small)))
 
 (defvar *front-items* nil)
 (defvar *top-items* nil)
@@ -272,7 +274,9 @@
       (cond
         ((and raised (eq *zone* :front-panel))
          (canvas-fill-rect canvas x y w h (theme-surface-2 theme))
-         (canvas-stroke-rect canvas x y w h 1 (theme-hairline theme)))
+         (canvas-stroke-rect canvas x y w h 1 (theme-rule-muted theme)))
+        ((eq *zone* :top-strip)
+         (canvas-fill-rect canvas x y w h (theme-surface-0 theme)))
         (t
          (canvas-fill-rect canvas x y w h (theme-chrome-base theme))))
       (let ((r (theme-chrome-ramp theme)))
@@ -292,23 +296,44 @@
       t)))
 (defun tile (widget canvas x y w h theme context)
   (declare (ignore context))
-  (rim canvas x y w h theme t)
-  (canvas-draw-text canvas (bar-widget-label widget) (+ x 5) (+ y (max 1 (floor (- h 14) 2)))
-                    (bevel-ramp-fg (theme-chrome-ramp theme)) :font :mono-bold))
+  (let ((litho-p (litho-theme-p theme)))
+    (rim canvas x y w h theme t)
+    (canvas-draw-text canvas (bar-widget-label widget) (+ x 5)
+                      (+ y (max 1 (floor (- h (if litho-p 13 14)) 2)))
+                      (bevel-ramp-fg (theme-chrome-ramp theme)) :font :mono-bold)))
 (defun paint-menu-medallion (widget canvas x y w h theme context)
-  (rim canvas x y w h theme t)
   (let ((cx (+ x (floor w 2))) (cy (+ y (floor h 2))))
-    (unless (generix.ui:draw-icon canvas :lambda (- cx 12) (- cy 16) 24)
-      (canvas-draw-text canvas (bar-widget-label widget) (+ x 4) (- cy 12)
-                        (if (litho-theme-p theme)
-                            (bevel-ramp-fg (theme-chrome-ramp theme))
-                            (theme-chrome-accent-fg theme))
-                        :font :mono-bold))
-    (canvas-fill-rect canvas (- cx 5) (+ cy 10) 10 6 #x161B20FF)
-    (canvas-fill-rect canvas (- cx 4) (+ cy 11) 8 4
-                      (ecase (fp::update-lambda-led context)
-                        (:blocked #xF25567FF) (:working #xF5B942FF)
-                        (:eval #xFFD180FF) (:idle #x52D17AFF)))))
+    (if (litho-theme-p theme)
+        ;; Crisp solid-ink brand block under Chroma Lithograph
+        (let* ((light-p (theme-chrome-light-p theme))
+               (block-bg (if light-p (theme-active-base theme) (theme-surface-2 theme)))
+               (glyph-fg (if light-p
+                             (bevel-ramp-fg (theme-active-ramp theme))
+                             (bevel-ramp-fg (theme-chrome-ramp theme))))
+               (led-y (+ y h -7))
+               (gw (measure-text "λ" :font :mono-bold)))
+          (canvas-fill-rect canvas x y w h block-bg)
+          (canvas-stroke-rect canvas x y w h 1 (theme-hairline theme))
+          (unless light-p
+            (canvas-fill-rect canvas (+ x 1) (+ y 1) (max 0 (- w 2)) 2 (theme-signal-accent theme)))
+          (canvas-draw-text canvas "λ" (- cx (floor gw 2))
+                            (+ y (max 3 (floor (- (max 12 (- h 10)) 13) 2)))
+                            glyph-fg :font :mono-bold)
+          (canvas-fill-rect canvas (- cx 6) (- led-y 1) 12 5 #x0C0D0BFF)
+          (canvas-fill-rect canvas (- cx 5) led-y 10 3
+                            (ecase (fp::update-lambda-led context)
+                              (:blocked #xF25567FF) (:working #xF5B942FF)
+                              (:eval #xFFD180FF) (:idle #x52D17AFF))))
+        (progn
+          (rim canvas x y w h theme t)
+          (unless (generix.ui:draw-icon canvas :lambda (- cx 12) (- cy 16) 24)
+            (canvas-draw-text canvas (bar-widget-label widget) (+ x 4) (- cy 12)
+                              (theme-chrome-accent-fg theme) :font :mono-bold))
+          (canvas-fill-rect canvas (- cx 5) (+ cy 10) 10 6 #x161B20FF)
+          (canvas-fill-rect canvas (- cx 4) (+ cy 11) 8 4
+                            (ecase (fp::update-lambda-led context)
+                              (:blocked #xF25567FF) (:working #xF5B942FF)
+                              (:eval #xFFD180FF) (:idle #x52D17AFF)))))))
 
 (define-bar-widget :menu-button :label "[λ]" :zones :front-panel :width 36 :render #'paint-menu-medallion :click #'menu-click)
 (define-bar-widget :apps-drawer :label "Apps" :zones :front-panel :width 46 :render #'tile
@@ -319,10 +344,17 @@
                (fp:front-panel-toggle-drawer ctx :tools (if box (presentation-box-x box) 0))) t)))
 
 (defclass compound-bay (bar-widget) ())
+(defclass activities-bay (compound-bay) ())
+(defmethod bar-widget-preferred-width ((w activities-bay) context)
+  (declare (ignore w context))
+  (if (litho-theme-p (active-theme)) 248 176))
+(defmethod minimum-width ((w activities-bay))
+  (declare (ignore w))
+  (if (litho-theme-p (active-theme)) 180 116))
 (define-bar-widget :workbench :class 'compound-bay :zones :front-panel :width 98 :min-width 58
   :render (lambda (widget c x y w h theme ctx)
             (declare (ignore widget)) (fp::paint-workbench-bay c ctx x w (+ h 10) theme y)))
-(define-bar-widget :activities :class 'compound-bay :zones :front-panel :width 176 :min-width 116
+(define-bar-widget :activities :class 'activities-bay :zones :front-panel :width 176 :min-width 116
   :render (lambda (widget c x y w h theme ctx)
             (declare (ignore widget)) (fp::paint-activities-bay c ctx x w (+ h 10) theme y)))
 
@@ -344,13 +376,21 @@
 (defmethod bar-widget-render ((widget clock-widget) c x y w h theme ctx)
   (declare (ignore ctx))
   (if (litho-theme-p theme)
-      (progn
+      (let* ((tstr (clock-text widget))
+             (tw (measure-text tstr :font :mono-bold))
+             (fg (bevel-ramp-fg (theme-chrome-ramp theme))))
         (rim c x y w h theme)
-        (canvas-draw-text c (clock-text widget) (+ x 3) (+ y (if (> h 34) 8 2))
-                          (bevel-ramp-fg (theme-chrome-ramp theme)) :font :mono-bold)
-        (when (> h 34)
-          (canvas-draw-text c (clock-date widget) (+ x 3) (+ y 28)
-                            (theme-chrome-muted-fg theme) :font :ui-small)))
+        (if (>= h 30)
+            (progn
+              (canvas-draw-text c tstr (+ x (max 3 (floor (- w tw) 2)))
+                                (+ y (if (> h 42) 8 3)) fg :font :mono-bold)
+              (let* ((dstr (clock-date widget))
+                     (dw (measure-text dstr :font :ui-small)))
+                (canvas-draw-text c dstr (+ x (max 3 (floor (- w dw) 2)))
+                                  (+ y (if (> h 42) 28 19))
+                                  (theme-chrome-muted-fg theme) :font :ui-small)))
+            (canvas-draw-text c tstr (+ x (max 3 (floor (- w tw) 2)))
+                              (+ y (max 1 (floor (- h 13) 2))) fg :font :mono-bold)))
       (fp::render-clock-face c x y w h theme (clock-text widget)
                              :subtitle (when (> h 34) (clock-date widget))
                              :sunken-well-p t)))
@@ -390,15 +430,19 @@
   (rim c x y w h theme)
   (let* ((litho-p (litho-theme-p theme))
          (icon-fg (if litho-p (bevel-ramp-fg (theme-chrome-ramp theme)) (theme-syn-num theme)))
-         (text-fg (if litho-p (bevel-ramp-fg (theme-chrome-ramp theme)) (theme-well-fg theme))))
-    (unless (generix.ui:draw-icon c :sun (+ x 4) (+ y 3) 16)
-      (canvas-draw-text c "☀" (+ x 4) (+ y 3) icon-fg :font :mono-small))
-    (canvas-draw-text c (brightness-text widget) (+ x 22) (+ y 3) text-fg :font :mono-small)
-    (when (brightness-percent widget)
+         (text-fg (if litho-p (bevel-ramp-fg (theme-chrome-ramp theme)) (theme-well-fg theme)))
+         (pct (brightness-percent widget))
+         (content-h (if (and litho-p pct) (max 14 (- h 7)) h))
+         (iy (if litho-p (+ y (max 1 (floor (- content-h 16) 2))) (+ y 3)))
+         (ty (if litho-p (+ y (max 1 (floor (- content-h 12) 2))) (+ y 3))))
+    (unless (generix.ui:draw-icon c :sun (+ x 4) iy 16)
+      (canvas-draw-text c "☀" (+ x 4) ty icon-fg :font :mono-small))
+    (canvas-draw-text c (brightness-text widget) (+ x 22) ty text-fg :font :mono-small)
+    (when pct
       (let ((bw (max 0 (- w 6))))
         (when litho-p
           (canvas-fill-rect c (+ x 3) (+ y h -5) bw 2 (theme-rule-muted theme)))
-        (canvas-fill-rect c (+ x 3) (+ y h -5) (floor (* bw (brightness-percent widget)) 100)
+        (canvas-fill-rect c (+ x 3) (+ y h -5) (floor (* bw pct) 100)
                           2 (if litho-p (theme-signal-accent theme) (theme-syn-num theme)))))))
 (defmethod bar-widget-handle-scroll ((widget brightness-widget) dy ctx)
   (declare (ignore ctx))
@@ -517,25 +561,53 @@ Process CPU is interval usage, where one saturated core is 100%. The first obser
   (let* ((litho-p (litho-theme-p theme))
          (val-fg (if litho-p (bevel-ramp-fg (theme-chrome-ramp theme)) (theme-well-fg theme)))
          (pad (if litho-p 2 3))
-         (wide (> h 35)) (pitch (if wide 15 0))
-         (bar-width (max 6 (min 30 (floor w 12)))))
-    (loop for tag across #("CPU" "GPU" "MEM" "DSK") for i from 0
-          for key in '(:cpu :gpu :ram :disk) for n = (getf (snapshot widget) key)
-          for xx = (+ x pad (if wide 0 (floor (* i w) 4))) for yy = (+ y 1 (* pitch i))
-          for ink = (if litho-p
-                        (case i (0 (theme-chrome-ok-fg theme)) (1 (theme-chrome-accent-fg theme))
-                                (2 (theme-chrome-warn-fg theme)) (3 (theme-chrome-err-fg theme)))
-                        (case i (0 (theme-ok-fg theme)) (1 (theme-syn-kw theme))
-                                (2 (theme-syn-num theme)) (3 (theme-warn-fg theme))))
-          do (canvas-draw-text c tag xx yy ink :font :ui-small)
-             (canvas-draw-text c (aref (metrics widget) i) (+ xx 25) yy val-fg :font :ui-small)
-             (when (and wide n)
-               (when litho-p
-                 (canvas-fill-rect c (+ xx 56) (+ yy 6) bar-width 3 (theme-rule-muted theme)))
-               (canvas-fill-rect c (+ xx 56) (+ yy 6) (floor (* bar-width (min 100 (max 0 n))) 100) 3 ink)))
-    (when wide
-      (loop for row in (host-rows widget) for yy from (+ y 3) by 17
-            do (canvas-draw-text c row (+ x bar-width (if litho-p 62 64)) yy val-fg :font :mono-small)))))
+         (mets (metrics widget)))
+    (cond
+      ((and litho-p (>= h 28) (<= h 42))
+       ;; Slim Litho Plinth (h ~ 34..35): clean 2-row 2x2 metrics + top 2 processes, zero overlap
+       (let ((r1 (+ y 3))
+             (r2 (+ y 18))
+             (col2 (+ x pad 56)))
+         (canvas-draw-text c "CPU" (+ x pad) r1 (theme-chrome-ok-fg theme) :font :ui-small)
+         (canvas-draw-text c (aref mets 0) (+ x pad 24) r1 val-fg :font :ui-small)
+         (canvas-draw-text c "MEM" col2 r1 (theme-chrome-warn-fg theme) :font :ui-small)
+         (canvas-draw-text c (aref mets 2) (+ col2 26) r1 val-fg :font :ui-small)
+         (canvas-draw-text c "GPU" (+ x pad) r2 (theme-chrome-accent-fg theme) :font :ui-small)
+         (canvas-draw-text c (aref mets 1) (+ x pad 24) r2 val-fg :font :ui-small)
+         (canvas-draw-text c "DSK" col2 r2 (theme-chrome-err-fg theme) :font :ui-small)
+         (canvas-draw-text c (aref mets 3) (+ col2 26) r2 val-fg :font :ui-small)
+         (when (>= w 140)
+           (let ((div-x (+ x 114))
+                 (px (+ x 119))
+                 (pw (max 0 (- w 121))))
+             (canvas-fill-rect c div-x (+ y 4) 1 (max 4 (- h 8)) (theme-rule-muted theme))
+             (with-canvas-clip (c px y pw h)
+               (let ((rows (host-rows widget)))
+                 (when (first rows)
+                   (canvas-draw-text c (first rows) px r1 val-fg :font :ui-small))
+                 (when (second rows)
+                   (canvas-draw-text c (second rows) px r2 (theme-chrome-muted-fg theme) :font :ui-small))))))))
+      (t
+       (let* ((wide (> h 35)) (pitch (if wide 15 0))
+              (base-y (if (and litho-p (not wide)) (+ y (max 1 (floor (- h 11) 2))) (+ y 1)))
+              (bar-width (max 6 (min 30 (floor w 12)))))
+         (loop for tag across #("CPU" "GPU" "MEM" "DSK") for i from 0
+               for key in '(:cpu :gpu :ram :disk) for n = (getf (snapshot widget) key)
+               for xx = (+ x pad (if wide 0 (floor (* i w) 4))) for yy = (+ base-y (* pitch i))
+               for ink = (if litho-p
+                             (case i (0 (theme-chrome-ok-fg theme)) (1 (theme-chrome-accent-fg theme))
+                                     (2 (theme-chrome-warn-fg theme)) (3 (theme-chrome-err-fg theme)))
+                             (case i (0 (theme-ok-fg theme)) (1 (theme-syn-kw theme))
+                                     (2 (theme-syn-num theme)) (3 (theme-warn-fg theme))))
+               do (canvas-draw-text c tag xx yy ink :font :ui-small)
+                  (canvas-draw-text c (aref mets i) (+ xx 25) yy val-fg :font :ui-small)
+                  (when (and wide n)
+                    (when litho-p
+                      (canvas-fill-rect c (+ xx 56) (+ yy 6) bar-width 3 (theme-rule-muted theme)))
+                    (canvas-fill-rect c (+ xx 56) (+ yy 6) (floor (* bar-width (min 100 (max 0 n))) 100) 3 ink)))
+         (when wide
+           (loop for row in (host-rows widget) for yy from (+ y 3) by 17
+                 do (canvas-draw-text c row (+ x bar-width (if litho-p 62 64)) yy val-fg :font :mono-small))))))))
 (defmethod bar-widget-handle-click ((w host-widget) x y button ctx)
   (declare (ignore x y ctx))
   (case button
@@ -603,7 +675,7 @@ Process CPU is interval usage, where one saturated core is 100%. The first obser
 (defun %np-button-bounds (w h action)
   "Return widget-local (VALUES X Y BW BH) for ACTION (:prev :play-pause :next :deck) with 0 B consing."
   (declare (type fixnum w h))
-  (if (>= h 34)
+  (if (>= h 44)
       (let* ((bh 18)
              (by (- h 23))
              (prev-w 24) (play-w 28) (next-w 24) (gap 3)
@@ -615,7 +687,7 @@ Process CPU is interval usage, where one saturated core is 100%. The first obser
           (:play-pause (values play-x by play-w bh))
           (:next       (values next-x by next-w bh))
           (:deck       (values 4 4 (max 24 (- w 8)) (max 16 (- by 6))))))
-      (let* ((bh (max 14 (- h 4)))
+      (let* ((bh (min 22 (max 14 (- h 4))))
              (by (floor (- h bh) 2))
              (prev-w 18) (play-w 20) (next-w 18) (gap 2)
              (next-x (- w 4 next-w))
@@ -796,8 +868,8 @@ Process CPU is interval usage, where one saturated core is 100%. The first obser
           ;; Update 6-bar equalizer steps with 0 B allocation when levels are unchanged
           (when (%update-np-levels raw steps levels playing-p)
             (setf changed t))
-          (let* ((in-top-p (or (< (np-last-h w) 34) (not (null (member w *top-items* :test #'eq)))))
-                 (in-front-p (or (>= (np-last-h w) 34) (not (null (member w *front-items* :test #'eq)))))
+          (let* ((in-top-p (or (< (np-last-h w) 44) (not (null (member w *top-items* :test #'eq)))))
+                 (in-front-p (or (>= (np-last-h w) 44) (not (null (member w *front-items* :test #'eq)))))
                  (needs-scroll-p
                    (or (and in-top-p (> (np-compact-len w) (np-max-compact-chars w)))
                        (and in-front-p (> (length (now-playing-title w)) (np-max-title-chars w))))))
@@ -816,32 +888,37 @@ Process CPU is interval usage, where one saturated core is 100%. The first obser
 title/artist, and transport buttons. Allocates 0 B on heap."
   (declare (ignore ctx))
   (setf (np-last-w widget) w (np-last-h widget) h)
-  (if (>= h 34)
+  (if (>= h 44)
       (setf (np-tall-w widget) w)
       (setf (np-compact-w widget) w))
   (let* ((cr (theme-chrome-ramp theme))
          (ar (theme-active-ramp theme))
          (well (theme-well-base theme))
          (litho-p (litho-theme-p theme))
-         (tall-p (>= h 34))
+         (light-p (theme-chrome-light-p theme))
+         (tall-p (>= h 44))
+         (strip-p (or (eq *zone* :top-strip) (< h 28)))
          (has-media-p (np-has-media-p widget))
          (playing-p (now-playing-playing-p widget))
          (steps (np-level-steps widget)))
     (declare (type (simple-array fixnum (6)) steps))
-    ;; Outer frame: flat Litho card / plinth cell vs sunken Motif LCD rim honoring :ui-chrome-finish
+    ;; Outer frame: flat Litho card / plinth cell / quiet top-strip vs sunken Motif LCD rim
     (if litho-p
-        (if tall-p
-            (progn
-              (canvas-fill-rect c x y w h (theme-surface-2 theme))
-              (canvas-stroke-rect c x y w h 1 (theme-hairline theme)))
-            (canvas-fill-rect c x y w h (theme-chrome-base theme)))
+        (cond
+          (tall-p
+           (canvas-fill-rect c x y w h (theme-surface-2 theme))
+           (canvas-stroke-rect c x y w h 1 (theme-rule-muted theme)))
+          (strip-p
+           (canvas-fill-rect c x y w h (theme-surface-0 theme)))
+          (t
+           (canvas-fill-rect c x y w h (theme-chrome-base theme))))
         (generix.ui:paint-bevel c x y w h well (bevel-ramp-hi cr) (bevel-ramp-lo cr)
                                 :bevel 1 :sunken-p t))
     ;; Left micro 6-bar equalizer meter
     (let* ((mx (+ x (if tall-p 5 4)))
-           (my (+ y (if tall-p 5 3)))
+           (mh (min (if tall-p 50 22) (max 10 (- h (if tall-p 10 6)))))
+           (my (+ y (floor (- h mh) 2)))
            (mw (if tall-p 27 23))
-           (mh (max 10 (- h (if tall-p 10 6))))
            (bar-w (if tall-p 3 2))
            (bar-gap 1)
            (inner-h (max 4 (- mh 4)))
@@ -849,7 +926,7 @@ title/artist, and transport buttons. Allocates 0 B on heap."
            (green-cap (floor (* inner-h 60) 100))
            (amber-cap (floor (* inner-h 85) 100)))
       (canvas-fill-rect c mx my mw mh (theme-gutter-bg theme))
-      (canvas-stroke-rect c mx my mw mh 1 (if litho-p (theme-hairline theme) (bevel-ramp-lo cr)))
+      (canvas-stroke-rect c mx my mw mh 1 (if litho-p (theme-rule-muted theme) (bevel-ramp-lo cr)))
       (dotimes (i 6)
         (let ((bx (+ mx 2 (* i (+ bar-w bar-gap)))))
           (if playing-p
@@ -898,22 +975,36 @@ title/artist, and transport buttons. Allocates 0 B on heap."
     ;; Right-side clickable transport buttons: [|<] [>]/[||] [>|]
     (flet ((draw-btn (action label active-p bold-p)
              (multiple-value-bind (lx ly bw bh) (%np-button-bounds w h action)
-               (let ((bx (+ x lx)) (by (+ y ly))
-                     (r (if active-p ar cr)))
+               (let* ((bx (+ x lx)) (by (+ y ly))
+                      (r (if active-p ar cr))
+                      (fg (if litho-p
+                              (cond
+                                (strip-p (if active-p (theme-chrome-accent-fg theme) (bevel-ramp-fg cr)))
+                                ((and active-p light-p) (bevel-ramp-fg ar))
+                                (t (bevel-ramp-fg cr)))
+                              (bevel-ramp-fg r))))
                  (if litho-p
-                     (progn
-                       (canvas-fill-rect c bx by bw bh
-                                         (if active-p (theme-active-base theme) (theme-surface-0 theme)))
-                       (canvas-stroke-rect c bx by bw bh 1 (theme-hairline theme))
-                       (when (and active-p (>= bh 6))
-                         (canvas-fill-rect c bx (+ by bh -2) bw 2 (theme-signal-accent theme))))
+                     (if strip-p
+                         ;; Clean borderless transport controls on Litho Top Strip
+                         (when (and active-p (>= bh 4))
+                           (canvas-fill-rect c bx (+ by bh -2) bw 2 (theme-signal-accent theme)))
+                         ;; Quiet plinth transport buttons
+                         (progn
+                           (canvas-fill-rect c bx by bw bh
+                                             (if (and active-p light-p)
+                                                 (theme-active-base theme)
+                                                 (theme-surface-2 theme)))
+                           (canvas-stroke-rect c bx by bw bh 1
+                                               (if active-p (theme-hairline theme) (theme-rule-muted theme)))
+                           (when (and active-p (>= bh 6))
+                             (canvas-fill-rect c bx (+ by bh -2) bw 2 (theme-signal-accent theme)))))
                      (generix.ui:paint-bevel c bx by bw bh
                                              (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r)
                                              :bevel 1))
                  (canvas-draw-text c label
                                    (+ bx (max 2 (floor (- bw (* 6 (length label))) 2)))
                                    (+ by (max 1 (floor (- bh 11) 2)))
-                                   (bevel-ramp-fg r)
+                                   fg
                                    :font (if bold-p :mono-bold :mono-small))))))
       (draw-btn :prev "|<" nil nil)
       (draw-btn :play-pause (if playing-p "||" ">") playing-p t)
@@ -978,6 +1069,7 @@ title/artist, and transport buttons. Allocates 0 B on heap."
   (let* ((eng (fp::widget-engine ctx)) (ids (and eng (generix.tier1:engine-activities eng)))
          (windows (and eng (generix.tier1:engine-list-all-active-surfaces eng)))
          (litho-p (litho-theme-p theme))
+         (light-p (theme-chrome-light-p theme))
          (remaining w))
     (loop for (id . tail) on ids do
       (let* ((key id) (n (count id windows :key #'generix.tier1:surface-entry-activity))
@@ -989,14 +1081,22 @@ title/artist, and transport buttons. Allocates 0 B on heap."
           (if litho-p
               (progn
                 (canvas-fill-rect canvas x y (- width 2) h
-                                  (if active-p (theme-active-base theme) (theme-surface-2 theme)))
-                (canvas-stroke-rect canvas x y (- width 2) h 1
-                                    (if active-p (theme-hairline theme) (theme-rule-muted theme)))
+                                  (cond
+                                    ((and active-p light-p) (theme-active-base theme))
+                                    (active-p (theme-surface-2 theme))
+                                    (t (theme-surface-0 theme))))
                 (when (and active-p (>= h 4))
-                  (canvas-fill-rect canvas x (+ y h -2) (- width 2) 2 (theme-signal-accent theme))))
-              (generix.ui:paint-bevel canvas x y (- width 2) h (bevel-ramp-base r)
-                                      (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 1))
-          (canvas-draw-text canvas label (+ x 3) (+ y 2) (bevel-ramp-fg r) :font :mono-small)
+                  (canvas-fill-rect canvas x (+ y h -2) (- width 2) 2 (theme-signal-accent theme)))
+                (canvas-draw-text canvas label (+ x 4) (+ y (max 1 (floor (- h 11) 2)))
+                                  (cond
+                                    ((and active-p light-p) (bevel-ramp-fg (theme-active-ramp theme)))
+                                    (active-p (bevel-ramp-fg (theme-chrome-ramp theme)))
+                                    (t (theme-chrome-muted-fg theme)))
+                                  :font :mono-small))
+              (progn
+                (generix.ui:paint-bevel canvas x y (- width 2) h (bevel-ramp-base r)
+                                        (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 1)
+                (canvas-draw-text canvas label (+ x 3) (+ y 2) (bevel-ramp-fg r) :font :mono-small)))
           (funcall fp::*record-box* x y (- width 2) h key 'desktop-activity label
                    (lambda (hud engine) (declare (ignore hud engine))
                      (invoke-command 'switch-activity key))))
@@ -1007,9 +1107,12 @@ title/artist, and transport buttons. Allocates 0 B on heap."
   :render (lambda (widget canvas x y w h theme ctx)
             (declare (ignore widget))
             (rim canvas x y w h theme t)
-            (let ((eng (fp::widget-engine ctx)))
-              (when eng (canvas-draw-text canvas (symbol-name (generix.tier1:engine-layout-mode eng))
-                                          (+ x 4) (+ y 2) (theme-chrome-accent-fg theme) :font :mono-small))))
+            (let ((eng (fp::widget-engine ctx))
+                  (litho-p (litho-theme-p theme)))
+              (when eng
+                (canvas-draw-text canvas (symbol-name (generix.tier1:engine-layout-mode eng))
+                                  (+ x 4) (if litho-p (+ y (max 1 (floor (- h 11) 2))) (+ y 2))
+                                  (theme-chrome-accent-fg theme) :font :mono-small))))
   :click (lambda (widget x y button ctx) (declare (ignore widget x y ctx))
            (when (= button 272) (invoke-command 'switch-layout-mode :cycle) t)))
 (define-bar-widget :status-probe :zones :top-strip :width 84 :label "Inspection mode"
@@ -1018,16 +1121,20 @@ title/artist, and transport buttons. Allocates 0 B on heap."
             (let* ((s (fp::panel-session ctx))
                    (on-p (and s (generix.overlay:hud-probe-mode-p (generix.session:session-hud s)))))
               (if (litho-theme-p theme)
-                  (progn
+                  (let ((light-p (theme-chrome-light-p theme)))
                     (canvas-fill-rect canvas x y w h
-                                      (if on-p (theme-active-base theme) (theme-chrome-base theme)))
+                                      (cond
+                                        ((and on-p light-p) (theme-active-base theme))
+                                        (on-p (theme-surface-2 theme))
+                                        (t (theme-surface-0 theme))))
                     (when (and on-p (>= h 4))
                       (canvas-fill-rect canvas x (+ y h -2) w 2 (theme-signal-accent theme)))
                     (canvas-draw-text canvas (if on-p "[PROBE:ON]" "[PROBE]")
-                                      (+ x 4) (+ y 2)
-                                      (if on-p
-                                          (bevel-ramp-fg (theme-active-ramp theme))
-                                          (theme-chrome-muted-fg theme))
+                                      (+ x 4) (+ y (max 1 (floor (- h 11) 2)))
+                                      (cond
+                                        ((and on-p light-p) (bevel-ramp-fg (theme-active-ramp theme)))
+                                        (on-p (bevel-ramp-fg (theme-chrome-ramp theme)))
+                                        (t (theme-chrome-muted-fg theme)))
                                       :font :mono-small))
                   (progn
                     (rim canvas x y w h theme t)
@@ -1049,7 +1156,7 @@ title/artist, and transport buttons. Allocates 0 B on heap."
                     (format nil "~A  GC ~DB  ARENA ~DB  ~A" (fp::front-panel-display-name ctx)
                             (generix.tier1:engine-last-gc-bytes e) (generix.tier1:engine-last-arena-bytes e)
                             (if fault "FAULT" "OK"))
-                    (+ x 4) (+ y 2)
+                    (+ x 4) (if litho-p (+ y (max 1 (floor (- h 11) 2))) (+ y 2))
                     (if litho-p
                         (if fault (theme-chrome-err-fg theme) (theme-chrome-ok-fg theme))
                         (if fault (theme-err-fg theme) (theme-ok-fg theme)))
@@ -1106,7 +1213,7 @@ title/artist, and transport buttons. Allocates 0 B on heap."
                        (lambda (hud engine) (declare (ignore hud engine))
                          (bar-widget-handle-click item 0 0 272 context))))
             (when (and litho-p tail (< (+ left w 2) limit))
-              (let ((pad (if (eq zone :front-panel) 3 2)))
+              (let ((pad (if (eq zone :front-panel) 4 3)))
                 (canvas-fill-rect canvas (+ left w 1) (+ y pad) 1 (max 1 (- height (* 2 pad)))
                                   (theme-rule-muted theme))))
             (incf x (+ w 4)))
@@ -1138,7 +1245,7 @@ Supply ENGINE when painting before the first Front Panel render. Returns the use
                                                  :ptype type :label label :action-fn action) boxes))))
             (canvas-fill-rect canvas x y w h
                               (if (litho-theme-p theme)
-                                  (theme-chrome-base theme)
+                                  (theme-surface-0 theme)
                                   (bevel-ramp-base (theme-chrome-ramp theme))))
             (paint-items :top-strip canvas x y w h theme context))
           (setf (fp::top-widget-boxes context) boxes

@@ -1200,6 +1200,19 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
   (or *active-theme*
       (setf *active-theme* (find-theme :motif-crimson))))
 
+(declaim (special generix.tier1:*floating-shadow-params-fn*
+                  generix.tier1::*tiled-shadow-enabled*
+                  generix.tier1::*litho-min-window-gap*))
+
+(defun %sync-tier1-litho-flags (th)
+  "Sync Tier-1 tiled shadow and minimum paper-margin flags with TH (0 B GC)."
+  (if (litho-theme-p th)
+      (setf generix.tier1::*tiled-shadow-enabled* t
+            generix.tier1::*litho-min-window-gap* 10)
+      (setf generix.tier1::*tiled-shadow-enabled* nil
+            generix.tier1::*litho-min-window-gap* 0))
+  nil)
+
 (defun set-active-theme (name-or-theme)
   (let ((th (if (typep name-or-theme 'motif-theme)
                 name-or-theme
@@ -1207,6 +1220,7 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
     (unless th
       (error "Unknown theme: ~S" name-or-theme))
     (setf *active-theme* th)
+    (%sync-tier1-litho-flags th)
     (%bump-theme-generation)
     th))
 
@@ -1357,7 +1371,7 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
 (register-setting-observer :ui-font-size 'ui-font-size-changed)
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (export '(theme-chrome-finish theme-jewel-color)))
+  (export '(theme-chrome-finish theme-jewel-color litho-signal-accent-fg)))
 
 (define-setting :ui-chrome-finish (member :jewel-hybrid :sgi-machined :flat-motif) :jewel-hybrid
   "Chrome surface finish for controls, bars and window furniture.")
@@ -1400,7 +1414,7 @@ or flat ink-bordered print chrome when a LITHO-THEME is active, with 0 B allocat
 (defvar *last-synced-shadow-gen* -1)
 
 (defun %sync-tier1-floating-shadow (offsets colors)
-  "Keep Tier-1 floating shadow arrays synced with ACTIVE-THEME (0 B GC)."
+  "Keep Tier-1 shadow arrays and Litho tiled/margin flags synced with ACTIVE-THEME (0 B GC)."
   (declare (type (simple-array single-float (4)) offsets)
            (type (simple-array (unsigned-byte 32) (2)) colors)
            (optimize (speed 3) (safety 1)))
@@ -1410,6 +1424,7 @@ or flat ink-bordered print chrome when a LITHO-THEME is active, with 0 B allocat
                  (eql gen *last-synced-shadow-gen*))
       (setf *last-synced-shadow-theme* th
             *last-synced-shadow-gen* gen)
+      (%sync-tier1-litho-flags th)
       (if (litho-theme-p th)
           (setf (aref offsets 0) 4.0f0
                 (aref offsets 1) 4.0f0
@@ -1425,8 +1440,8 @@ or flat ink-bordered print chrome when a LITHO-THEME is active, with 0 B allocat
                 (aref colors 1) #x030509B0))))
   nil)
 
-(declaim (special generix.tier1:*floating-shadow-params-fn*))
 (setf generix.tier1:*floating-shadow-params-fn* #'%sync-tier1-floating-shadow)
+(%sync-tier1-litho-flags (active-theme))
 
 (defun theme-jewel-color (activity-name &optional (theme (active-theme)))
   "Stable activity identity color, shared across chrome themes."
