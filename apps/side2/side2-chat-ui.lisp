@@ -2096,6 +2096,10 @@ inline images, and sunken diff-aware CHAT-CODE-BLOCKs."
           return (embedded-control p)
         finally (let ((root (ui-root-of node)))
                   (when root
+                    (let* ((win (generix.ui::root-window root))
+                           (wapp (and win (ignore-errors (native-window-app win)))))
+                      (when (typep wapp 'mission-control-app)
+                        (return wapp)))
                     (dolist (app (%live-mission-control-apps))
                       (when (eq root (ui-app-root app))
                         (return app)))))))
