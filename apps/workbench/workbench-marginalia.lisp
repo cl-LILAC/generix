@@ -205,17 +205,23 @@
       (when (plusp (length line))
         (%marg-truncate line limit)))))
 
-(defun %marg-chip (label ptype object thunk &key hint (font :ui))
-  (make-instance 'ui-presentation-chip
-                 :label label
-                 :ptype ptype
-                 :object object
-                 :font font
-                 :align :left
-                 :hint (or hint label)
-                 :action (lambda (node)
-                           (declare (ignore node))
-                           (funcall thunk))))
+(defun %marg-chip (label ptype object thunk &key hint tooltip (font :ui))
+  (let ((chip (make-instance 'ui-presentation-chip
+                             :label label
+                             :ptype ptype
+                             :object object
+                             :font font
+                             :align :left
+                             :hint (or hint tooltip label)
+                             :action (lambda (node)
+                                       (declare (ignore node))
+                                       (funcall thunk))))
+        (tip (or tooltip hint)))
+    (when (and (stringp tip) (plusp (length tip)))
+      (let ((fn (find-symbol "UI-NODE-TOOLTIP" :generix.ui)))
+        (when (and fn (fboundp (list 'setf fn)))
+          (funcall (fdefinition (list 'setf fn)) tip chip))))
+    chip))
 
 (defun %marg-open-dir-or-file (app path)
   "Jump to directory PATH in File Browser (or update workspace root), or open file in Editor."
@@ -249,10 +255,38 @@
 
 (defun %marg-status-role (status-kw)
   (case status-kw
-    ((:working :alive :connected) :ok)
+    ((:working :running :alive :pty :connected) :ok)
     ((:blocked :waiting) :warn)
     ((:exited :error :disconnected) :err)
     (otherwise :muted)))
+
+(defun %marg-status-badge-text (status-kw)
+  (case status-kw
+    ((:working :running) "RUN")
+    (:blocked "BLOCKED")
+    (:waiting "WAIT")
+    (:idle "IDLE")
+    (:alive "ALIVE")
+    (:pty "PTY")
+    (:exited "EXITED")
+    (:connected "LIVE")
+    (:disconnected "OFFLINE")
+    ((nil :unknown) "IDLE")
+    (otherwise (string-upcase (symbol-name status-kw)))))
+
+(defun %marg-status-short-label (status-kw)
+  (case status-kw
+    ((:working :running) "run")
+    (:blocked "blocked")
+    (:waiting "wait")
+    (:idle "idle")
+    (:alive "alive")
+    (:pty "pty")
+    (:exited "exited")
+    (:connected "live")
+    (:disconnected "offline")
+    ((nil :unknown) "idle")
+    (otherwise (string-downcase (symbol-name status-kw)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Mode-Aware Card Builders
@@ -272,7 +306,8 @@
            (%marg-chip "Connect Side2" :command 'generix.side2-ui:ensure-side2-connection
                        (lambda ()
                          (generix.side2-ui:ensure-side2-connection)
-                         (status app "Requested Side2 connection"))))
+                         (status app "Requested Side2 connection"))
+                       :tooltip "Connect Workbench to the local Side2 daemon"))
           :top-rule-p nil))
         (let* ((agent-name (getf ctx :agent-name))
                (space-name (getf ctx :space-name))
@@ -306,7 +341,7 @@
                                            :text (%marg-truncate session-title 22)
                                            :font :ui-bold :weight 1 :shrink-p t)
                             (make-instance 'ui-badge
-                                           :text (string-upcase (symbol-name (or st :idle)))
+                                           :text (%marg-status-badge-text st)
                                            :surface :pill
                                            :color-role (%marg-status-role st)))))
                    (when meta-lines
@@ -327,14 +362,16 @@
                             collect (destructuring-bind (sname sid sst) entry
                                       (let ((target-id sid)
                                             (target-mc mc)
-                                            (lbl (format nil "~A · ~(~A~)"
+                                            (lbl (format nil "~A · ~A"
                                                          (%marg-truncate sname 20)
-                                                         (or sst :idle))))
+                                                         (%marg-status-short-label sst))))
                                         (%marg-chip lbl :agent target-id
                                                     (lambda ()
                                                       (when (generix.side2-ui:side2-focus-terminal-by-id target-mc target-id)
-                                                        (refresh-marginalia-pane app)))
-                                                    :hint (format nil "Focus ~A in Side2" sname)))))
+                                                        (refresh-marginalia-pane app t)))
+                                                    :hint (format nil "Focus ~A in Side2" sname)
+                                                    :tooltip (format nil "Switch Side2 focus to ~A (~A)"
+                                                                     sname (%marg-status-badge-text sst))))))
                       (list (make-instance 'ui-wrapped-label
                                            :text "No sibling agents in this Space."
                                            :font :ui-small :color-role :muted)))))
@@ -356,8 +393,9 @@
                                  (let* ((cur (generix.side2-ui:side2-terminal-view-mode mc))
                                         (next (if (eq cur :chat) :pty :chat)))
                                    (generix.side2-ui:set-side2-terminal-view-mode mc next)
-                                   (refresh-marginalia-pane app)))
-                               :hint "Switch Side2 terminal between PTY and Chat view")))))
+                                   (refresh-marginalia-pane app t)))
+                               :hint "Switch Side2 terminal between PTY and Chat view"
+                               :tooltip "Switch Side2 terminal between raw PTY and structured Chat view")))))
           (list session-card siblings-card commands-card)))))
 
 (defun %marg-token-char-p (ch)
@@ -610,18 +648,22 @@
          (cmd-chips (append
                      (when (eq mode :notes)
                        (list (%marg-chip "New Note" :command 'new-note
-                                         (lambda () (select-mode app :notes) (new-note app)))
+                                         (lambda () (select-mode app :notes) (new-note app))
+                                         :tooltip "Create a new SilverBullet note")
                              (%marg-chip "Sync Notes Now" :command 'sync-notes-now
-                                         (lambda () (select-mode app :notes) (sync-notes-now app)))))
+                                         (lambda () (select-mode app :notes) (sync-notes-now app))
+                                         :tooltip "Synchronize local notes with the SilverBullet space")))
                      (%marg-command-chips-for app ctx-obj)))
          (cmds-card
            (%make-marginalia-card
             "COMMANDS"
             (or cmd-chips
                 (list (%marg-chip "Inspect Context" :command 'inspect-value
-                                  (lambda () (inspect-value app ctx-obj)))
+                                  (lambda () (inspect-value app ctx-obj))
+                                  :tooltip "Open current context object in Inspector")
                       (%marg-chip "Toggle Zen Mode" :command 'toggle-zen-mode
-                                  (lambda () (toggle-zen-mode app)))))))
+                                  (lambda () (toggle-zen-mode app))
+                                  :tooltip "Toggle distraction-free Zen Mode")))))
          (recent-bufs (subseq (documents app) 0 (min 4 (length (documents app)))))
          (related-card
            (when recent-bufs
@@ -655,9 +697,43 @@
         (ui-repair-root root)))
     (ui-invalidate (marginalia-state-scroll st) :layout t)))
 
-(defun refresh-marginalia-pane (app)
+(defun %node-in-subtree-p (node ancestor)
+  "Return T when NODE is ANCESTOR or a descendant of ANCESTOR (0 B allocation)."
+  (when (and node ancestor)
+    (loop for n = node then (ui-parent n)
+          while n
+          when (eq n ancestor) return t)))
+
+(defun %any-button-pressed-in-subtree-p (node)
+  "Return T when any UI-BUTTON inside NODE currently has UI-PRESSED-P true (0 B allocation)."
+  (cond
+    ((null node) nil)
+    ((and (typep node 'ui-button) (ui-pressed-p node)) t)
+    ((typep node 'ui-container)
+     (dolist (child (ui-children node) nil)
+       (when (%any-button-pressed-in-subtree-p child)
+         (return t))))
+    (t nil)))
+
+(defun %pointer-interacting-with-marginalia-p (app st)
+  "Return T when the pointer is currently hovering, pressing, or capturing a widget
+inside Marginalia's body container (0 B allocation)."
+  (let* ((body (marginalia-state-body st))
+         (root (and app (ui-app-root app))))
+    (when (and body root)
+      (or (%node-in-subtree-p (ui-hovered-node root) body)
+          (let* ((sess (and (boundp 'generix.session:*active-session*)
+                            generix.session:*active-session*))
+                 (cap (and sess (generix.session::capture-target sess))))
+            (%node-in-subtree-p cap body))
+          (%node-in-subtree-p generix.ui::*captured-target* body)
+          (%any-button-pressed-in-subtree-p body)))))
+
+(defun refresh-marginalia-pane (app &optional force)
   "Refresh APP's Live Semantic Marginalia drawer ONLY when mode, context signature,
-or theme generation changed. Allocates 0 B on idle ticks."
+or theme generation changed. Allocates 0 B on idle ticks.
+Defers rebuilds while the pointer is hovering or pressing inside Marginalia
+unless FORCE is true or the Workbench mode itself changed."
   (let ((st (%get-marginalia-state app)))
     (unless (and st (widget app :center) (published-modes app))
       (return-from refresh-marginalia-pane nil))
@@ -669,6 +745,12 @@ or theme generation changed. Allocates 0 B on idle ticks."
                    (eq obj-a (marginalia-state-last-obj-a st))
                    (eq obj-b (marginalia-state-last-obj-b st))
                    (eql tgen (marginalia-state-last-theme-gen st)))
+          (return-from refresh-marginalia-pane nil))
+        ;; Never destroy chips under the user's cursor mid-hover or mid-click;
+        ;; leave last-sig stale so the next tick after pointer leaves applies it.
+        (when (and (not force)
+                   (eq mode (marginalia-state-last-mode st))
+                   (%pointer-interacting-with-marginalia-p app st))
           (return-from refresh-marginalia-pane nil))
         (setf (marginalia-state-last-mode st) mode
               (marginalia-state-last-sig st) sig
