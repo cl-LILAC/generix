@@ -4908,10 +4908,10 @@ hunks, one that a second Generix image accepts and one it refuses."
                         (eq :normal (notification-urgency note))
                         (search "generix" (notification-body note))
                         (search "42 checks green" (notification-body note))
-                        (functionp (notification-action-fn note))))
+                        (functionp (generix.notifications::notification-action-fn note))))
                  ;; Clicking the toast selects t2 in Mission Control!
-                 (when (and note (notification-action-fn note))
-                   (funcall (notification-action-fn note))
+                 (when (and note (generix.notifications::notification-action-fn note))
+                   (funcall (generix.notifications::notification-action-fn note))
                    (wait-until "toast click selects t2" (lambda () (eq t2 (shown-term))))
                    (pump 2)
                    (check "Clicking the finished notification focuses and selects that terminal"

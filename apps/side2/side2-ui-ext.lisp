@@ -384,7 +384,7 @@ Returns (VALUES chat-messages handled-p new-pending-pairs)."
                           (push (cons tid m) added-tools)))
                        ((equal btype "tool_result")
                         (let* ((tid (generix.json:json-field block "tool_use_id"))
-                               (is-err (not (null (generix.json:json-field block "is_error"))))
+                               (is-err (eq t (generix.json:json-field block "is_error")))
                                (out-text (%cap-tool-output
                                           (%extract-result-text (generix.json:json-field block "content"))))
                                (target (when pending-tools
