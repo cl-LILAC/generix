@@ -195,7 +195,16 @@ In Chroma Lithograph themes, draws a clean 2px rectangular outline instead of co
                    (canvas-fill-rect canvas (if (zerop right) x (+ x (- w tw)))
                                      (if (zerop bottom) y (+ y (- h ah))) tw ah rgba)))))))))
 
-(defvar *jewel-icon-ids* '(:lambda :sun :workbench :files :side2 :fleet :displays :notes :settings :lock)
+(defvar *jewel-icon-ids*
+  '(:lambda :sun :workbench :files :side2 :fleet :displays :notes :settings :lock
+    :listener :presentation-listener :inspector :object-inspector
+    :docs-examiner :document-examiner :lisp-editor :bar-customizer
+    :meta-run :command-palette :run-launcher :process-inspector :activity-monitor
+    :ai-quota :nyxt-bridge :browser-desk :gbc-studio :image-viewer
+    :screenshot-studio :chroma-visual :chroma-visual-studio :calendar
+    :hardware-rack :lispcalc :lispamp :hacker-news :agent-bus
+    :layout :workspaces :theme :reload :quit
+    :terminal :lisp-shell :file-browser :display-arranger :switchyard-desk)
   "The names of the bundled icons. Push the name of an icon you add.")
 
 (defun jewel-icon-known-p (id)
@@ -316,9 +325,46 @@ names, or a list of those of which the first registered one is used.")
     (format stream "~S ~S" (desktop-menu-item-id item) (desktop-menu-item-label item))))
 
 (defvar *desktop-menu-stock-icons*
-  '((:workbench . :workbench) (:file-browser . :files) (:side2 . :side2)
-    (:display-arranger . :displays) (:displays . :displays) (:settings . :settings)
-    (:lock . :lock))
+  '((:meta-run          . :meta-run)
+    (:command-palette   . :meta-run)
+    (:run-launcher      . :meta-run)
+    (:workbench         . :workbench)
+    (:terminal          . :terminal)
+    (:lisp-shell        . :lisp-shell)
+    (:file-browser      . :files)
+    (:files             . :files)
+    (:side2             . :side2)
+    (:calendar          . :calendar)
+    (:hacker-news       . :hacker-news)
+    (:browser-desk      . :nyxt-bridge)
+    (:nyxt-bridge       . :nyxt-bridge)
+    (:lispcalc          . :lispcalc)
+    (:lispamp           . :lispamp)
+    (:hardware-rack     . :hardware-rack)
+    (:process-inspector . :process-inspector)
+    (:display-arranger  . :displays)
+    (:displays          . :displays)
+    (:settings          . :settings)
+    (:layout            . :layout)
+    (:workspaces        . :workspaces)
+    (:theme             . :theme)
+    (:reload            . :reload)
+    (:quit              . :quit)
+    (:lock              . :lock)
+    (:gbc-studio        . :gbc-studio)
+    (:screenshot-studio . :screenshot-studio)
+    (:image-viewer      . :image-viewer)
+    (:switchyard-desk   . :fleet)
+    (:fleet             . :fleet)
+    (:ai-quota          . :ai-quota)
+    (:bar-customizer    . :bar-customizer)
+    (:listener          . :listener)
+    (:inspector         . :inspector)
+    (:docs-examiner     . :docs-examiner)
+    (:lisp-editor       . :lisp-editor)
+    (:chroma-visual     . :chroma-visual)
+    (:agent-bus         . :agent-bus)
+    (:notes             . :notes))
   "Item names and the icons they carry when they are made without :ICON.")
 
 (defun stock-icon (id)
