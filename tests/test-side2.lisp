@@ -5640,7 +5640,8 @@ hunks, one that a second Generix image accepts and one it refuses."
                           (ui-enabled-p think-btn)
                           (string= "THINK (2) ▾" (ui-label-text think-btn))
                           has-img))
-                   ;; Click first thinking header -> scroll into viewport & click!
+                   ;; Click first thinking header -> dismiss blocked-agent toast, scroll into viewport & click!
+                   (dismiss-notification :all)
                    (let* ((scroll (find-id :chat-scroll))
                           (hdr (mc::thinking-card-header (first tcards)))
                           (target-y (max 0 (+ (ui-scroll-y scroll)
