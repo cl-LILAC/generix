@@ -59,7 +59,7 @@
       (and (= (length names) (length (remove-duplicates names :test #'equal)))
            (every (lambda (name) (member name names :test #'equal))
                   '("sys_status" "sys_list_windows" "sys_focus_window" "sys_notify" "sys_list_apps"
-                    "sys_launch_app" "bus_register_agent" "bus_unregister_agent" "bus_list_agents"
+                    "sys_launch_app" "sys_screenshot" "bus_register_agent" "bus_unregister_agent" "bus_list_agents"
                     "bus_post_event" "bus_list_events" "merge_scan_worktrees" "merge_overlaps"
                     "merge_queue_status" "merge_queue_enqueue" "merge_queue_claim"
                     "merge_queue_release" "merge_queue_reorder" "wb_status")))))
@@ -82,7 +82,8 @@
            (plusp (length (field (tool "sys_list_apps") "apps")))
            (equalp #() (field (tool "sys_list_windows") "windows"))
            (eq t (field (call-result "sys_focus_window" "title" "absent") "result" "isError"))
-           (eq t (field (call-result "sys_launch_app" "name" "absent") "result" "isError")))))
+           (eq t (field (call-result "sys_launch_app" "name" "absent") "result" "isError"))
+           (eq t (field (call-result "sys_screenshot") "result" "isError")))))
   (run-check "Notification tool creates a Generix toast"
     (let ((id (field (tool "sys_notify" "summary" "Train ready") "id")))
       (prog1 (find id (generix.notifications:list-notifications) :key #'generix.notifications:notification-id)
@@ -265,7 +266,58 @@
                (and (plusp (length (field (tool "sys_status") "outputs")))
                     (find id (field (tool "sys_list_windows") "windows") :key (lambda (w) (field w "id")))
                     (= id (field (tool "sys_focus_window" "title" title) "id"))
-                    (= id (field (tool "sys_focus_window" "id" id) "id")))))
+                    (= id (field (tool "sys_focus_window" "id" id) "id"))))
+             ;; sys_screenshot tests: full screen (+ inline MCP image/png), window, region, validation
+             (let* ((screen-path (namestring (merge-pathnames "mcp-screen.png" dir)))
+                    (win-path (namestring (merge-pathnames "mcp-window.png" dir)))
+                    (reg-path (namestring (merge-pathnames "mcp-region.png" dir)))
+                    (screen-reply (call-result "sys_screenshot" "path" screen-path))
+                    (screen-res (field screen-reply "result"))
+                    (screen-meta (field screen-res "structuredContent"))
+                    (screen-content (field screen-res "content"))
+                    (img-block (and (>= (length screen-content) 2) (aref screen-content 1)))
+                    (win-reply (call-result "sys_screenshot" "window_id" id "path" win-path
+                                            "include_image" :false))
+                    (win-res (field win-reply "result"))
+                    (win-meta (field win-res "structuredContent"))
+                    (reg-meta (tool "sys_screenshot" "mode" "region" "x" 10 "y" 20
+                                    "width" 120 "height" 80 "path" reg-path "include_image" :false))
+                    (auto-meta (tool "sys_screenshot" "include_image" :false)))
+               (unwind-protect
+                    (progn
+                      (run-check "sys_screenshot screen captures valid PNG and inline MCP image/png block"
+                        (and (eq :false (field screen-res "isError"))
+                             (equal "screen" (field screen-meta "mode"))
+                             (plusp (field screen-meta "width"))
+                             (plusp (field screen-meta "height"))
+                             (plusp (field screen-meta "bytes"))
+                             (= 8 (length (field screen-meta "pixel_hash")))
+                             (eq t (field screen-meta "image_included"))
+                             (probe-file screen-path)
+                             (= 2 (length screen-content))
+                             (equal "image" (field img-block "type"))
+                             (equal "image/png" (field img-block "mimeType"))
+                             (>= (length (field img-block "data")) 16)
+                             (string= "iVBORw0KGgo" (subseq (field img-block "data") 0 11))))
+                      (run-check "sys_screenshot window & region modes crop accurately and honor include_image=false"
+                        (and (eq :false (field win-res "isError"))
+                             (equal "window" (field win-meta "mode"))
+                             (= id (field win-meta "window_id"))
+                             (equal title (field win-meta "window_title"))
+                             (= 1 (length (field win-res "content")))
+                             (eq :false (field win-meta "image_included"))
+                             (probe-file win-path)
+                             (equal "region" (field reg-meta "mode"))
+                             (= 120 (field reg-meta "width"))
+                             (= 80 (field reg-meta "height"))
+                             (probe-file reg-path)
+                             (probe-file (field auto-meta "path"))))
+                      (run-check "sys_screenshot rejects invalid mode, missing region dimensions, and unknown window"
+                        (and (eq t (field (call-result "sys_screenshot" "mode" "bogus") "result" "isError"))
+                             (eq t (field (call-result "sys_screenshot" "mode" "region") "result" "isError"))
+                             (eq t (field (call-result "sys_screenshot" "window_id" 999999) "result" "isError")))))
+                 (when (and auto-meta (field auto-meta "path") (probe-file (field auto-meta "path")))
+                   (ignore-errors (delete-file (field auto-meta "path")))))))
            ;; Regression: %session-enqueue-eval must survive multiple 50ms condition-wait timeouts
            ;; without throwing "The current thread is not holding #<SB-THREAD:MUTEX generix-eval-lock>".
            (let* ((err nil)

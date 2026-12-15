@@ -7,7 +7,9 @@
   (:use #:cl #:generix.protocol)
   (:local-nicknames (#:agent #:generix.agentic) (#:session #:generix.session)
                     (#:tier #:generix.tier1) (#:win #:generix.windows)
-                    (#:toast #:generix.notifications) (#:net #:sb-bsd-sockets))
+                    (#:toast #:generix.notifications) (#:net #:sb-bsd-sockets)
+                    (#:hal #:generix.hal) (#:img #:generix.image)
+                    (#:shot #:generix.screenshot-overlay))
   (:import-from #:generix.json #:parse-json)
   (:import-from #:generix.lsp #:encode-json)
   (:export
@@ -491,6 +493,243 @@
        (unless (current-engine) (error "No desktop session"))
        (window-json (win:window-entry (session:open-session-tool (application-name app))))))))
 
+(defparameter *%base64-alphabet*
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  "RFC 4648 base64 encoding alphabet for inline MCP image blocks.")
+
+(defvar *%screenshot-seq* (cons 0 nil)
+  "Monotonic atomic counter for unique default screenshot filenames.")
+
+(defun %base64-encode-octets (octets)
+  "Encode octet vector OCTETS to a standard RFC 4648 base64 string."
+  (let* ((len (length octets))
+         (out-len (* 4 (ceiling len 3)))
+         (out (make-string out-len))
+         (alpha *%base64-alphabet*)
+         (oi 0))
+    (loop for i from 0 below len by 3
+          for b0 = (aref octets i)
+          for has1 = (< (1+ i) len)
+          for has2 = (< (+ i 2) len)
+          for b1 = (if has1 (aref octets (1+ i)) 0)
+          for b2 = (if has2 (aref octets (+ i 2)) 0)
+          for triple = (logior (ash b0 16) (ash b1 8) b2)
+          do (setf (char out oi)       (char alpha (ldb (byte 6 18) triple))
+                   (char out (+ oi 1)) (char alpha (ldb (byte 6 12) triple))
+                   (char out (+ oi 2)) (if has1 (char alpha (ldb (byte 6 6) triple)) #\=)
+                   (char out (+ oi 3)) (if has2 (char alpha (ldb (byte 6 0) triple)) #\=))
+             (incf oi 4))
+    out))
+
+(defun %fnv1a-rgba-hash (octets)
+  "Compute a deterministic 32-bit FNV-1a hash over RGBA OCTETS."
+  (let ((h #x811c9dc5))
+    (declare (type (unsigned-byte 32) h))
+    (dotimes (i (length octets))
+      (setf h (logand #xffffffff (* (logxor h (aref octets i)) #x01000193))))
+    h))
+
+(defun %write-octets-file (path octets)
+  "Write OCTETS to PATH, creating parent directories if needed, and return namestring."
+  (let ((pn (pathname path)))
+    (ensure-directories-exist pn)
+    (with-open-file (out pn :direction :output :element-type '(unsigned-byte 8)
+                            :if-exists :supersede :if-does-not-exist :create)
+      (write-sequence octets out))
+    (namestring pn)))
+
+(defun %default-mcp-screenshot-path (mode-str)
+  "Generate a unique temporary PNG path for an MCP desktop screenshot."
+  (namestring
+   (merge-pathnames
+    (format nil "generix-screenshot-~A-~D-~D.png"
+            mode-str (get-universal-time)
+            (sb-ext:atomic-incf (car *%screenshot-seq*)))
+    (uiop:temporary-directory))))
+
+(defun %capture-output-pixels (session backend engine target-out)
+  "Capture output RGBA on the desktop main thread, honoring TARGET-OUT when multi-monitor."
+  (let* ((out-id (if target-out (tier:output-entry-id target-out) (tier:engine-output-id engine)))
+         (ow (max 64 (if target-out (tier:output-entry-width target-out) (tier:engine-output-width engine))))
+         (oh (max 64 (if target-out (tier:output-entry-height target-out) (tier:engine-output-height engine))))
+         (primary-id (tier:engine-output-id engine)))
+    (if (and target-out backend out-id (/= out-id hal:+hal-handle-null+) (/= out-id primary-id))
+        (let ((direct (ignore-errors (multiple-value-list (hal:backend-capture-rgba backend out-id)))))
+          (if (and (consp direct) (first direct)
+                   (integerp (second direct)) (integerp (third direct))
+                   (plusp (second direct)) (plusp (third direct))
+                   (= (length (first direct)) (* 4 (second direct) (third direct))))
+              (values (copy-seq (first direct)) (second direct) (third direct))
+              (shot:capture-compositor-rgba session backend engine :width ow :height oh)))
+        (shot:capture-compositor-rgba session backend engine :width ow :height oh))))
+
+(defun take-screenshot (args)
+  "Capture the live Generix desktop (screen, active/specific window, or region) as PNG.
+Grabs the framebuffer quickly on the desktop main thread and runs cropping, PNG
+encoding, file I/O, and optional base64 encoding off the compositor thread."
+  (let* ((raw-mode (gethash "mode" args))
+         (win-id (gethash "window_id" args))
+         (win-title (gethash "window_title" args))
+         (req-out-id (gethash "output_id" args))
+         (req-x (gethash "x" args))
+         (req-y (gethash "y" args))
+         (req-w (gethash "width" args))
+         (req-h (gethash "height" args))
+         (req-path (gethash "path" args))
+         (focus-p (eq t (gethash "focus" args)))
+         (copy-p (eq t (gethash "copy_to_clipboard" args)))
+         (include-image (multiple-value-bind (val present) (gethash "include_image" args)
+                          (if present (eq t val) t)))
+         (mode-kw (cond
+                    (raw-mode
+                     (let ((c (choice raw-mode '(:screen :full :output :active_window :window :region))))
+                       (case c
+                         ((:full :output) :screen)
+                         ((:active_window :window) :window)
+                         (otherwise c))))
+                    ((or win-id (nonempty win-title)) :window)
+                    ((or req-w req-h) :region)
+                    (t :screen)))
+         (mode-str (ecase mode-kw (:screen "screen") (:window "window") (:region "region"))))
+    (when (eq mode-kw :region)
+      (unless (and (integerp req-w) (plusp req-w) (integerp req-h) (plusp req-h))
+        (error "mode=region requires positive integer width and height")))
+    (when (and req-path (not (nonempty req-path)))
+      (error "path must be a non-empty string"))
+    ;; Phase 1: fast framebuffer capture + geometry snapshot on desktop main thread.
+    (let ((snap
+            (desktop-call
+             (lambda ()
+               (let* ((s session:*active-session*)
+                      (engine (and s (session:session-engine s)))
+                      (backend (and s (session:session-backend s))))
+                 (unless (and s engine backend)
+                   (error "No desktop session"))
+                 (let* ((entries (live-windows))
+                        (active-ws (tier:engine-active-activity engine))
+                        (entry (when (eq mode-kw :window)
+                                 (cond
+                                   (win-id
+                                    (or (find win-id entries :key #'tier:surface-entry-id)
+                                        (error "No window with id ~D" win-id)))
+                                   ((nonempty win-title)
+                                    (or (find win-title entries :test #'string-equal
+                                                                :key #'tier:surface-entry-title)
+                                        (error "No window titled ~S" win-title)))
+                                   (t
+                                    (let ((fid (tier:engine-focused-surface-id engine)))
+                                      (or (find fid entries :key #'tier:surface-entry-id)
+                                          (error "No focused window to capture"))))))))
+                   (when (and entry (not (eq (tier:surface-entry-activity entry) active-ws)))
+                     (if focus-p
+                         (progn
+                           (tier:engine-set-activity engine (tier:surface-entry-activity entry))
+                           (invoke-command 'focus-window entry)
+                           (setf active-ws (tier:engine-active-activity engine)))
+                         (error "Window ~S (id ~D) is on workspace ~(~A~); focus it first or pass focus=true"
+                                (tier:surface-entry-title entry)
+                                (tier:surface-entry-id entry)
+                                (tier:surface-entry-activity entry))))
+                   (when (and entry focus-p)
+                     (invoke-command 'focus-window entry))
+                   (let* ((outputs (tier:engine-list-outputs engine))
+                          (out (cond
+                                 (req-out-id
+                                  (or (tier:engine-find-output engine req-out-id)
+                                      (error "No output with id ~D" req-out-id)))
+                                 (entry
+                                  (or (tier:engine-find-output engine (tier:surface-entry-output-id entry))
+                                      (tier:engine-find-output engine (tier:engine-output-id engine))
+                                      (first outputs)))
+                                 (t
+                                  (or (tier:engine-find-output engine (tier:engine-output-id engine))
+                                      (first outputs)))))
+                          (ox (if out (tier:output-entry-x out) 0))
+                          (oy (if out (tier:output-entry-y out) 0))
+                          (ow (max 1 (if out (tier:output-entry-width out) (tier:engine-output-width engine))))
+                          (oh (max 1 (if out (tier:output-entry-height out) (tier:engine-output-height engine))))
+                          (out-id (if out (tier:output-entry-id out) (tier:engine-output-id engine)))
+                          (out-scale (if out (/ (tier:output-entry-scale-fp out) 65536.0) 1.0)))
+                     (multiple-value-bind (rgba bw bh) (%capture-output-pixels s backend engine out)
+                       (let* ((sx (/ (float bw 1.0d0) (float ow 1.0d0)))
+                              (sy (/ (float bh 1.0d0) (float oh 1.0d0))))
+                         (multiple-value-bind (lx ly lw lh px py pw ph)
+                             (ecase mode-kw
+                               (:screen
+                                (values 0 0 ow oh 0 0 bw bh))
+                               (:window
+                                (let* ((wlx (max 0 (- (tier:surface-entry-x entry) ox)))
+                                       (wly (max 0 (- (tier:surface-entry-y entry) oy)))
+                                       (wlw (max 1 (tier:surface-entry-width entry)))
+                                       (wlh (max 1 (tier:surface-entry-height entry)))
+                                       (cpx (max 0 (min (1- bw) (round (* wlx sx)))))
+                                       (cpy (max 0 (min (1- bh) (round (* wly sy)))))
+                                       (cpw (max 1 (min (- bw cpx) (round (* wlw sx)))))
+                                       (cph (max 1 (min (- bh cpy) (round (* wlh sy))))))
+                                  (values wlx wly wlw wlh cpx cpy cpw cph)))
+                               (:region
+                                (let* ((rlx (max 0 (or req-x 0)))
+                                       (rly (max 0 (or req-y 0)))
+                                       (cpx (max 0 (min (1- bw) (round (* rlx sx)))))
+                                       (cpy (max 0 (min (1- bh) (round (* rly sy)))))
+                                       (cpw (max 1 (min (- bw cpx) (round (* req-w sx)))))
+                                       (cph (max 1 (min (- bh cpy) (round (* req-h sy))))))
+                                  (values rlx rly req-w req-h cpx cpy cpw cph))))
+                           (list rgba bw bh px py pw ph lx ly lw lh
+                                 (and entry (tier:surface-entry-id entry))
+                                 (and entry (tier:surface-entry-title entry))
+                                 (string-downcase active-ws)
+                                 out-id out-scale)))))))))))
+      ;; Phase 2: crop, PNG encode, disk write, and base64 encode off the compositor thread.
+      (destructuring-bind (rgba bw bh px py pw ph lx ly lw lh cap-win-id cap-win-title ws out-id out-scale)
+          snap
+        (multiple-value-bind (final-rgba fw fh)
+            (if (and (= px 0) (= py 0) (= pw bw) (= ph bh))
+                (values rgba bw bh)
+                (let* ((full (img:make-generix-image bw bh rgba :format :png :name "Capture"))
+                       (cropped (img:image-crop full px py pw ph :name "Capture")))
+                  (values (img:image-rgba cropped)
+                          (img:image-width cropped)
+                          (img:image-height cropped))))
+          (let* ((png (img:encode-rgba-png final-rgba fw fh))
+                 (out-path (%write-octets-file (or req-path (%default-mcp-screenshot-path mode-str)) png))
+                 (hash-u32 (%fnv1a-rgba-hash final-rgba))
+                 (copied (when copy-p
+                           (desktop-call
+                            (lambda ()
+                              (let* ((s session:*active-session*)
+                                     (backend (and s (session:session-backend s))))
+                                (and (shot:copy-png-to-clipboard backend png) t))))))
+                 (meta (object "path" out-path
+                               "mode" mode-str
+                               "width" fw
+                               "height" fh
+                               "logical_x" lx
+                               "logical_y" ly
+                               "logical_width" lw
+                               "logical_height" lh
+                               "output_id" out-id
+                               "scale" out-scale
+                               "workspace" ws
+                               "bytes" (length png)
+                               "pixel_hash" (format nil "~8,'0x" hash-u32)
+                               "copied" (boolean-value copied)
+                               "image_included" (boolean-value include-image))))
+            (when cap-win-id
+              (setf (gethash "window_id" meta) cap-win-id
+                    (gethash "window_title" meta) (or cap-win-title "")))
+            (let* ((text-block (object "type" "text" "text" (encode-json meta)))
+                   (content (if include-image
+                                (vector text-block
+                                        (object "type" "image"
+                                                "data" (%base64-encode-octets png)
+                                                "mimeType" "image/png"))
+                                (vector text-block))))
+              (values (object "content" content
+                              "isError" :false
+                              "structuredContent" meta)
+                      :mcp))))))))
+
 (register-bus-tool "sys_status" "Desktop, outputs, applications, agents and merge trains."
                    (schema) #'system-status)
 (register-bus-tool "sys_list_windows" "List windows across all workspaces." (schema)
@@ -510,6 +749,13 @@
   (lambda (args) (declare (ignore args)) (desktop-call (lambda () (object "apps" (app-catalog))))))
 (register-bus-tool "sys_launch_app" "Launch a registered application by name or title."
                    (schema '("name" "string" t)) #'launch-app)
+(register-bus-tool "sys_screenshot"
+  "Capture the live Generix desktop (screen, active/target window, or region) as PNG and return metadata plus an inline MCP image/png block by default."
+  (schema '("mode" "string") '("window_id" "integer") '("window_title" "string")
+          '("output_id" "integer") '("x" "integer") '("y" "integer")
+          '("width" "integer") '("height" "integer") '("path" "string")
+          '("focus" "boolean") '("copy_to_clipboard" "boolean") '("include_image" "boolean"))
+  #'take-screenshot)
 
 (register-bus-tool "bus_register_agent" "Register or update an agent by its stable id."
   (schema '("id" "string" t) '("name" "string") '("harness" "string") '("state" "string")
