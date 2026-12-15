@@ -198,6 +198,8 @@
 (defconstant +terminal-closes+ 52)
 (defconstant +last-close-session+ 53)
 (defconstant +last-close-signal+ 54)
+(defconstant +terminal-clear-flags+ 55)
+(defconstant +last-clear-flags-session+ 56)
 (defconstant +idle+ 1)
 (defconstant +working+ 2)
 (defconstant +blocked+ 3)
@@ -6011,7 +6013,76 @@ hunks, one that a second Generix image accepts and one it refuses."
                  (key #xff1b 0) ;; Escape closes Delete dialog!
                  (pump 2)
                  (check "Ctrl+N opens Add dialog, Ctrl+Shift+D switches to Delete dialog, Escape closes cleanly"
-                   (and opened-add switched-del (not (ui-visible-p del-dlg))))))))
+                   (and opened-add switched-del (not (ui-visible-p del-dlg)))))))
+
+           ;; 10. 2-way read/unread sync via TerminalClearFlags (Workbench <-> side2d <-> cadrlet)
+           (let* ((d1 (endpoint-daemon ep1))
+                  (t1 (side2-find-terminal d1 1))
+                  (t2 (side2-find-terminal d1 2))
+                  (t3 (side2-find-terminal d1 3))
+                  (tree (find-id :tree))
+                  (cf-before (mock-counter m1 +terminal-clear-flags+)))
+             (check "TerminalClearFlags wire fixture encodes cleanly and client export is live"
+               (and (plusp (length (side2-wire-fixture "terminal-clear-flags")))
+                    (side2-clear-flags-available-p)))
+             ;; Ensure t1 is currently viewed in Terminal tab so t3 and t2 are background threads
+             (setf (ui-selected-index (find-id :tabs)) mc::*terminal-tab*
+                   (mc::term-choice *app*) t1)
+             (mc::refresh-terminal *app*)
+             (pump 3)
+             ;; Direction A: side2d marks t3 unread+attention -> viewing t3 in Workbench sends TerminalClearFlags once
+             (mock-terminal-status m1 3 1 1 1 -1)
+             (wait-until "t3 unread+attention synced"
+                         (lambda () (and (side2-terminal-unread-p t3)
+                                         (side2-terminal-attention-p t3))))
+             (pump 2)
+             (let ((in-unread (member t3 (mc:side2-unread-terminals) :test #'eq))
+                   (cf-while-bg (mock-counter m1 +terminal-clear-flags+)))
+               ;; Switch Workbench to view t3 -> triggers side2-mark-terminal-viewed -> TerminalClearFlags!
+               (setf (mc::term-choice *app*) t3)
+               (mc::refresh-terminal *app*)
+               (wait-until "TerminalClearFlags clears t3 on side2d and broadcasts back"
+                           (lambda () (and (> (mock-counter m1 +terminal-clear-flags+) cf-before)
+                                           (not (side2-terminal-unread-p t3))
+                                           (not (side2-terminal-attention-p t3)))))
+               (pump 6)
+               (check "Viewing an unread terminal in Workbench sends TerminalClearFlags once and clears daemon flags"
+                 (and in-unread
+                      (= cf-before cf-while-bg)
+                      (= (1+ cf-before) (mock-counter m1 +terminal-clear-flags+))
+                      (= 3 (mock-counter m1 +last-clear-flags-session+))
+                      (not (side2-terminal-unread-p t3))
+                      (not (side2-terminal-attention-p t3))
+                      (not (member t3 (mc:side2-unread-terminals) :test #'eq)))))
+             ;; Direction B: remote client (cadrlet) clears unread -> clears Workbench local *terminal-done-unread* & λ badge!
+             (mock-set-agent m1 2 +working+ "codex" "Running tests" "hook")
+             (wait-until "t2 working" (lambda () (eq :working (side2-agent-state (side2-terminal-agent t2)))))
+             (pump 2)
+             (mock-set-agent m1 2 +idle+ "codex" "Tests finished" "hook")
+             (mock-terminal-status m1 2 0 1 1 -1)
+             (wait-until "t2 done-unread + remote unread"
+                         (lambda () (and (eq :idle (side2-agent-state (side2-terminal-agent t2)))
+                                         (side2-terminal-unread-p t2)
+                                         (gethash t2 mc::*terminal-done-unread*))))
+             (pump 3)
+             (let ((was-unread-dot (eq :done-unread (mc:side2-node-status-dot t2)))
+                   (was-in-tree (typep (first (first (ui-rows tree))) 'mc:side2-unread-section)))
+               ;; Simulate cadrlet reading t2 -> side2d broadcasts TerminalStatusUpdate{2, false, false, true, -1}
+               (mock-terminal-status m1 2 0 0 1 -1)
+               (wait-until "remote clear propagates to Workbench"
+                           (lambda () (and (not (side2-terminal-unread-p t2))
+                                           (not (gethash t2 mc::*terminal-done-unread*)))))
+               (pump 3)
+               (check "Remote TerminalStatusUpdate{unread:false} from cadrlet clears local *terminal-done-unread* and Unread tree section"
+                 (and was-unread-dot
+                      was-in-tree
+                      (not (side2-terminal-unread-p t2))
+                      (not (gethash t2 mc::*terminal-done-unread*))
+                      (eq :idle (mc:side2-node-status-dot t2))
+                      (null (mc:side2-unread-terminals))
+                      (not (typep (first (first (ui-rows tree))) 'mc:side2-unread-section)))))
+             ;; 0 B idle gate after 2-way unread sync
+             (idle-allocation-test "Side2 after 2-way read/unread TerminalClearFlags sync")))
       (ignore-errors (mc:side2-close-add-dialog *app*))
       (ignore-errors (mc:side2-close-delete-dialog *app*))
       (ignore-errors (side2-disconnect-all))

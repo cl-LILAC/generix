@@ -981,15 +981,33 @@ with error surfacing and large-transcript backfill / tail-skip catch-up."
         (and tv (eq terminal (term-terminal tv)))))))
 
 (defun side2-mark-terminal-viewed (terminal)
-  "Clear done-unread state for TERMINAL now that the user is viewing it.
-Returns true if a done-unread indicator was cleared."
+  "Clear done-unread state for TERMINAL now that the user is viewing it, and
+send TerminalClearFlags to side2d when remote unread/attention flags are set so
+other clients (e.g. cadrlet) clear their badge live.
+Returns true if a done-unread or remote flag was cleared."
   (when terminal
-    (let ((cleared (remhash terminal *terminal-done-unread*)))
-      (when (side2-terminal-unread-p terminal)
+    (let ((cleared (remhash terminal *terminal-done-unread*))
+          (has-remote-flag (or (side2-terminal-unread-p terminal)
+                               (side2-terminal-attention-p terminal))))
+      (when has-remote-flag
         (unless (gethash terminal *terminal-unread-cleared*)
           (setf (gethash terminal *terminal-unread-cleared*) t
-                cleared t)))
+                cleared t)
+          (let ((daemon (side2-object-daemon terminal)))
+            (when (and daemon (side2-daemon-live-p daemon)
+                       (side2-clear-flags-available-p))
+              (side2-clear-terminal-flags terminal)))))
       (and cleared t))))
+
+(defun %on-terminal-unread-cleared (terminal)
+  "Clear local :DONE-UNREAD state when side2d broadcasts TerminalStatusUpdate
+clearing TERMINAL's unread/attention flags (e.g. viewed remotely in cadrlet)."
+  (when terminal
+    (remhash terminal *terminal-done-unread*)
+    (remhash terminal *terminal-unread-cleared*)
+    (setf *status-dot-generation* -1)))
+
+(setf *side2-terminal-unread-cleared-hook* #'%on-terminal-unread-cleared)
 
 (defun %prune-status-dot-tables ()
   "Drop dead terminals from status-dot tables when they grow large."
@@ -1083,7 +1101,8 @@ Allocates 0 B when the model generation is unchanged."
           (cond
             ((side2-daemon-live-p daemon)
              (dolist (terminal (side2-daemon-terminals daemon))
-               (unless (side2-terminal-unread-p terminal)
+               (unless (or (side2-terminal-unread-p terminal)
+                           (side2-terminal-attention-p terminal))
                  (remhash terminal *terminal-unread-cleared*))
                (let* ((viewed (%terminal-currently-viewed-p terminal))
                       (agent (side2-terminal-agent terminal)))

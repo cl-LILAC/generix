@@ -1714,6 +1714,8 @@ std::optional<Packet> fixture(const std::string &name) {
     return Packet{{67}, TerminalClose{SessionId{7}, 15}};
   if (name == "terminal-create-argv")
     return Packet{{68}, TerminalCreate{80, 24, "/src/generix", {"claude"}}};
+  if (name == "terminal-clear-flags")
+    return Packet{{69}, TerminalClearFlags{SessionId{7}}};
   return std::nullopt;
 }
 } // namespace
@@ -2100,6 +2102,16 @@ GX_API int gx_side2_terminal_close(void *handle, uint64_t request_id,
       return -3;
     return send_request(handle, request_id,
                         TerminalClose{SessionId{session_id}, signal});
+  });
+}
+
+GX_API int gx_side2_terminal_clear_flags(void *handle, uint64_t request_id,
+                                         uint64_t session_id) {
+  return guarded([&] {
+    if (!session_id)
+      return -1;
+    return send_request(handle, request_id,
+                        TerminalClearFlags{SessionId{session_id}});
   });
 }
 

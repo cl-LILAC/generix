@@ -117,7 +117,11 @@
           side2-close-terminal
           side2-delete-terminal
           delete-side2-space
-          close-side2-terminal))
+          close-side2-terminal
+          ;; 2-way read/unread TerminalClearFlags sync
+          side2-clear-flags-available-p
+          side2-clear-terminal-flags
+          *side2-terminal-unread-cleared-hook*))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 1. Foreign interface
@@ -227,6 +231,9 @@ An ABI 4 shim still loads cleanly with transcript features gated off.")
 (sb-alien:define-alien-routine ("gx_side2_terminal_close" %terminal-close) sb-alien:int
   (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
   (session-id (sb-alien:unsigned 64)) (signal sb-alien:int))
+(sb-alien:define-alien-routine ("gx_side2_terminal_clear_flags" %terminal-clear-flags) sb-alien:int
+  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
+  (session-id (sb-alien:unsigned 64)))
 (sb-alien:define-alien-routine ("gx_side2_terminal_rename" %terminal-rename) sb-alien:int
   (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
   (session-id (sb-alien:unsigned 64))
@@ -392,6 +399,15 @@ is supplied) DAEMON is live and speaks protocol revision >= 7."
   (and *library-loaded*
        (not (null (sb-sys:find-foreign-symbol-address "gx_side2_space_delete")))
        (not (null (sb-sys:find-foreign-symbol-address "gx_side2_terminal_close")))))
+
+(defun side2-clear-flags-available-p ()
+  "True when the loaded shim exports gx_side2_terminal_clear_flags."
+  (and *library-loaded*
+       (not (null (sb-sys:find-foreign-symbol-address "gx_side2_terminal_clear_flags")))))
+
+(defvar *side2-terminal-unread-cleared-hook* nil
+  "Optional callback (lambda (terminal)) invoked when a live TerminalStatusUpdate
+clears a terminal's unread/attention flags (e.g. read remotely in cadrlet).")
 
 (defun %terminal-argv-available-p ()
   (and *library-loaded*
@@ -1807,11 +1823,19 @@ pushed TranscriptUpdate events (request id 0).")
            (:prompts (%apply-prompts daemon event))
            (:prompt-result (%apply-prompt-result daemon event))
            (:terminal-status
-            (let ((terminal (%ensure-terminal daemon (getf event :session-id))))
-              (setf (side2-terminal-attention-p terminal) (getf event :attention)
-                    (side2-terminal-unread-p terminal) (getf event :unread)
+            (let* ((terminal (%ensure-terminal daemon (getf event :session-id)))
+                   (was-unread (side2-terminal-unread-p terminal))
+                   (was-attention (side2-terminal-attention-p terminal))
+                   (now-unread (getf event :unread))
+                   (now-attention (getf event :attention)))
+              (setf (side2-terminal-attention-p terminal) now-attention
+                    (side2-terminal-unread-p terminal) now-unread
                     (side2-terminal-alive-p terminal) (getf event :alive)
-                    (side2-terminal-exit-status terminal) (getf event :exit-status))))
+                    (side2-terminal-exit-status terminal) (getf event :exit-status))
+              (when (and *side2-terminal-unread-cleared-hook*
+                         (or (and was-unread (not now-unread))
+                             (and was-attention (not now-attention) (not now-unread))))
+                (ignore-errors (funcall *side2-terminal-unread-cleared-hook* terminal)))))
            (:buffer
             (let ((buffer (%lookup daemon 'side2-buffer (getf event :id))))
               (if buffer
@@ -2694,6 +2718,23 @@ CONTINUATION receives T and NIL on Ack, or NIL and a reason string on failure."
         (t (%send-edit (side2-object-daemon terminal) continuation
                        (lambda (handle request)
                          (%terminal-close handle request (side2-object-id terminal) signal))))))
+
+(defun side2-clear-terminal-flags (terminal &optional continuation)
+  "Send TerminalClearFlags for TERMINAL so side2d clears its attention/unread
+flags and broadcasts TerminalStatusUpdate{false, false} to all connected clients
+(including ws_bridge / cadrlet). Returns T when queued, else NIL and reason."
+  (let ((daemon (and (typep terminal 'side2-terminal) (side2-object-daemon terminal))))
+    (cond ((null daemon)
+           (%refuse continuation "not a side2 terminal"))
+          ((not (side2-clear-flags-available-p))
+           (%refuse continuation "restart Generix to load the rebuilt side2 client library"))
+          ((not (side2-daemon-live-p daemon))
+           (%refuse continuation "side2d is not connected"))
+          (t (multiple-value-bind (sent problem)
+                 (%send daemon (%edit-reply daemon continuation)
+                        (lambda (handle request)
+                          (%terminal-clear-flags handle request (side2-object-id terminal))))
+               (if sent t (%refuse continuation problem)))))))
 
 (defun side2-delete-terminal (terminal &key (signal 0) (remove-pane t) continuation)
   "Kill/close TERMINAL via side2d's TerminalClose RPC and (when REMOVE-PANE is
