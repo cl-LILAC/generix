@@ -5640,15 +5640,14 @@ hunks, one that a second Generix image accepts and one it refuses."
                           (ui-enabled-p think-btn)
                           (string= "THINK (2) ▾" (ui-label-text think-btn))
                           has-img))
-                   ;; Click first thinking header -> scroll into view & click via drawn coords!
+                   ;; Click first thinking header -> scroll into viewport & click!
                    (let* ((scroll (find-id :chat-scroll))
                           (hdr (mc::thinking-card-header (first tcards)))
-                          (root (ui-app-root *app*)))
-                     (ui-scroll-to scroll :y 0)
+                          (target-y (max 0 (+ (ui-scroll-y scroll)
+                                              (- (ui-y hdr) (ui-y scroll) 12)))))
+                     (ui-scroll-to scroll :y target-y)
                      (pump 2)
-                     (drop-stale-toast-boxes)
-                     (at (+ (ui-draw-x hdr root) 8) (+ (ui-draw-y hdr root) 8))
-                     (press 272 1 0) (press 272 0 0)
+                     (click hdr)
                      (pump 3))
                    (check "Clicking chat-thinking-header expands that card and updates THINK header toggle"
                      (and (mc:chat-thinking-card-expanded-p (first tcards))

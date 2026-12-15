@@ -184,19 +184,19 @@
                (and (sy::%socket-exists-p sock-path)
                     (not (sy::%socket-exists-p (namestring home)))
                     (not (sy::%socket-exists-p "/tmp/gx-sy-definitely-missing.sock"))))
-             (let ((transport-call nil)
-                   (spawned nil)
-                   (prev-status generix.nyxt-bridge::*status*)
-                   (prev-job generix.nyxt-bridge::*job*)
-                   (prev-queue generix.nyxt-bridge::*queue*)
-                   (generix.nyxt-bridge:*nyxt-endpoint* nil)
-                   (generix.nyxt-bridge:*nyxt-socket-path* sock-path)
-                   (generix.nyxt-bridge:*nyxt-transport*
-                     (lambda (ep op src)
-                       (setf transport-call (list ep op src))
-                       "(\"ok\")"))
-                   (sy:*switchyard-spawn-fn*
-                     (lambda (prog args) (setf spawned (list prog args)) t)))
+             (let* ((transport-call nil)
+                    (spawned nil)
+                    (prev-status generix.nyxt-bridge::*status*)
+                    (prev-job generix.nyxt-bridge::*job*)
+                    (prev-queue generix.nyxt-bridge::*queue*)
+                    (generix.nyxt-bridge:*nyxt-endpoint* nil)
+                    (generix.nyxt-bridge:*nyxt-socket-path* sock-path)
+                    (generix.nyxt-bridge:*nyxt-transport*
+                      (lambda (ep op src)
+                        (setf transport-call (list ep op src))
+                        "(\"ok\")"))
+                    (sy:*switchyard-spawn-fn*
+                      (lambda (prog args) (setf spawned (list prog args)) t)))
                (unwind-protect
                     (progn
                       (setf generix.nyxt-bridge::*status* :initial
