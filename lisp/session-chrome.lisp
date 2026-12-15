@@ -1332,6 +1332,10 @@ and any open pop-up subpanel drawer."
         (%session-mouse-doc-probe-p session) probe-p
         (%session-mouse-doc-title session) title))
 
+(defun %set-mouse-doc-and-peek (fp label left mid right obj ptype sx sy)
+  (front-panel-set-mouse-doc fp label left mid right obj)
+  (generix.litho-overlays:note-pointer-hover obj ptype label left mid right sx sy))
+
 (defun %update-mouse-doc-for-point (session sx sy)
   "Update the Front Panel's live Genera Mouse-Documentation Strip and pointer cursor shape.
 Caches the resolved target tuple on SESSION so repeated motion over the same target allocates 0 B."
@@ -1358,45 +1362,62 @@ Caches the resolved target tuple on SESSION so repeated motion over the same tar
                            ((typep obj 'surface-entry) (surface-entry-title obj))
                            (t nil))))
              (when (%mouse-doc-cache-hit-p session :tab-box tab-box obj probe-p title)
+               (generix.litho-overlays:note-pointer-motion sx sy)
                (return-from %update-mouse-doc-for-point nil))
              (%mouse-doc-cache-store session :tab-box tab-box obj probe-p title)
              (cond
                ((and (consp obj) (eq (car obj) :tab-close))
-                (front-panel-set-mouse-doc fp (format nil "#<CLOSE-TAB ~S>" title)
-                                           "Close Window" "Pop Out (Float)" "Super+Right: inspect" (cdr obj)))
+                (%set-mouse-doc-and-peek fp (format nil "#<CLOSE-TAB ~S>" title)
+                                         "Close Window" "Pop Out (Float)" "Super+Right: inspect"
+                                         (cdr obj) 'desktop-window sx sy))
                ((typep obj 'surface-entry)
-                (front-panel-set-mouse-doc fp (format nil "#<TAB ~S>" title)
-                                           "Switch to Tab" "Pop Out (Float)" "Super+Right: inspect" obj))
+                (%set-mouse-doc-and-peek fp (format nil "#<TAB ~S>" title)
+                                         "Switch to Tab" "Pop Out (Float)" "Super+Right: inspect"
+                                         obj 'desktop-window sx sy))
                (t
-                (front-panel-set-mouse-doc fp (presentation-box-label tab-box)
-                                           "Cycle Layout Mode" "Toggle Tabbed" "Super+Right: inspect" obj)))))
+                (%set-mouse-doc-and-peek fp (presentation-box-label tab-box)
+                                         "Cycle Layout Mode" "Toggle Tabbed" "Super+Right: inspect"
+                                         obj (or (presentation-box-ptype tab-box) 'presentation-object) sx sy)))))
           (sp-box
            (when (%mouse-doc-cache-hit-p session :sp-box sp-box nil probe-p nil)
+             (generix.litho-overlays:note-pointer-motion sx sy)
              (return-from %update-mouse-doc-for-point nil))
            (%mouse-doc-cache-store session :sp-box sp-box nil probe-p nil)
-           (front-panel-set-mouse-doc fp (format nil "#<SUBPANEL ~A>" (presentation-box-label sp-box))
-                                      "Execute Drawer Item" "Close Drawer" "Super+Right: inspect" sp-box))
+           (%set-mouse-doc-and-peek fp (format nil "#<SUBPANEL ~A>" (presentation-box-label sp-box))
+                                    "Execute Drawer Item" "Close Drawer" "Super+Right: inspect"
+                                    (or (presentation-box-object sp-box) sp-box)
+                                    (or (presentation-box-ptype sp-box) 'presentation-object) sx sy))
           (fp-box
            (let ((obj (presentation-box-object fp-box)))
              (when (%mouse-doc-cache-hit-p session :fp-box fp-box obj probe-p nil)
+               (generix.litho-overlays:note-pointer-motion sx sy)
                (return-from %update-mouse-doc-for-point nil))
              (%mouse-doc-cache-store session :fp-box fp-box obj probe-p nil)
              (cond
                ((and (consp obj) (eq (first obj) :drawer))
-                (front-panel-set-mouse-doc fp (format nil "#<SUBPANEL ~S>" (second obj))
-                                           "Toggle Pop-Up Drawer" "—" "Super+Right: inspect" obj))
+                (%set-mouse-doc-and-peek fp (format nil "#<SUBPANEL ~S>" (second obj))
+                                         "Toggle Pop-Up Drawer" "—" "Super+Right: inspect"
+                                         obj :drawer sx sy))
                ((eq (presentation-box-ptype fp-box) 'desktop-activity)
-                (front-panel-set-mouse-doc fp (format nil "#<ACTIVITY ~S>" obj)
-                                           (format nil "Switch to ~S" obj) "Splice Activity" "Rename / Super+Right: inspect" (engine-find-activity eng obj)))
+                (let ((act (or (engine-find-activity eng obj) obj)))
+                  (%set-mouse-doc-and-peek fp (format nil "#<ACTIVITY ~S>" obj)
+                                           (format nil "Switch to ~S" obj) "Splice Activity" "Rename / Super+Right: inspect"
+                                           act 'desktop-activity sx sy)))
                (t
                 (multiple-value-bind (ol l m r) (describe-pointer-actions obj)
-                  (front-panel-set-mouse-doc fp ol l m r obj))))))
+                  (%set-mouse-doc-and-peek fp ol l m r obj
+                                           (or (presentation-box-ptype fp-box)
+                                               (when obj (nth-value 0 (present-object obj))))
+                                           sx sy))))))
           (tb-box
            (when (%mouse-doc-cache-hit-p session :tb-box tb-box nil probe-p nil)
+             (generix.litho-overlays:note-pointer-motion sx sy)
              (return-from %update-mouse-doc-for-point nil))
            (%mouse-doc-cache-store session :tb-box tb-box nil probe-p nil)
-           (front-panel-set-mouse-doc fp (presentation-box-label tb-box)
-                                      "Activate Top Strip Control" "—" "Super+Right: inspect" tb-box))
+           (%set-mouse-doc-and-peek fp (presentation-box-label tb-box)
+                                    "Activate Top Strip Control" "—" "Super+Right: inspect"
+                                    (or (presentation-box-object tb-box) tb-box)
+                                    (or (presentation-box-ptype tb-box) 'presentation-object) sx sy))
           (t
            (let ((surf (engine-surface-at-point eng sx sy)))
              (if (null surf)
@@ -1406,8 +1427,9 @@ Caches the resolved target tuple on SESSION so repeated motion over the same tar
                    (when (%mouse-doc-cache-hit-p session :backdrop pat nil probe-p nil)
                      (return-from %update-mouse-doc-for-point nil))
                    (%mouse-doc-cache-store session :backdrop pat nil probe-p nil)
-                   (front-panel-set-mouse-doc fp (format nil "#<BACKDROP ~S>" pat)
-                                              "Desktop Backdrop" "—" "Super+Right: inspect theme" nil))
+                   (%set-mouse-doc-and-peek fp (format nil "#<BACKDROP ~S>" pat)
+                                            "Desktop Backdrop" "—" "Super+Right: inspect theme"
+                                            nil nil sx sy))
                  (let* ((nw (and (eq (surface-entry-kind surf) :native)
                                  (typep (surface-entry-peer surf) 'native-lisp-window)
                                  (surface-entry-peer surf)))
@@ -1420,10 +1442,14 @@ Caches the resolved target tuple on SESSION so repeated motion over the same tar
                          (%set-cursor-shape-cached session
                            (if (typep node 'generix.ui:ui-text-input) +hal-cursor-text+ +hal-cursor-pointer+))
                          (when (%mouse-doc-cache-hit-p session :ui-node surf node probe-p nil)
+                           (generix.litho-overlays:note-pointer-motion sx sy)
                            (return-from %update-mouse-doc-for-point node))
                          (%mouse-doc-cache-store session :ui-node surf node probe-p nil)
                          (multiple-value-bind (label left mid right) (generix.ui:ui-mouse-doc node)
-                           (front-panel-set-mouse-doc fp label left mid right (generix.ui:ui-object node)))
+                           (let* ((uobj (generix.ui:ui-object node))
+                                  (uptype (or (generix.ui:ui-ptype node)
+                                              (when uobj (nth-value 0 (present-object uobj))))))
+                             (%set-mouse-doc-and-peek fp label left mid right uobj uptype sx sy)))
                          (return-from %update-mouse-doc-for-point node))))
                    (let* ((box (when nw (native-window-hit-test nw sx sy)))
                           (foreign-ssd-p (and (eq (surface-entry-kind surf) :foreign)
@@ -1451,33 +1477,43 @@ Caches the resolved target tuple on SESSION so repeated motion over the same tar
                            ((or (< lx 6) (< ly 6) (> lx (- w 7)) (> ly (- h 7))) (values :motif-frame nil))
                            (t (values :surface-body nil)))
                        (when (%mouse-doc-cache-hit-p session kind surf subtarget probe-p title)
+                         (generix.litho-overlays:note-pointer-motion sx sy)
                          (return-from %update-mouse-doc-for-point nil))
                        (%mouse-doc-cache-store session kind surf subtarget probe-p title)
                        (case kind
                          (:code-viewport
                           (front-panel-set-mouse-doc fp (format nil "#<EDITOR ~S>" title)
-                                                     "Click to Position Cursor" "Paste Clipboard" "Visual / Search" box))
+                                                     "Click to Position Cursor" "Paste Clipboard" "Visual / Search" box)
+                          (generix.litho-overlays:note-pointer-hover nil nil nil nil nil nil sx sy))
                          (:box
-                          (multiple-value-bind (ol l m r) (describe-pointer-actions (presentation-box-object box))
-                            (front-panel-set-mouse-doc fp ol l m r (presentation-box-object box))))
+                          (let* ((bobj (presentation-box-object box))
+                                 (bptype (or (presentation-box-ptype box)
+                                             (when bobj (nth-value 0 (present-object bobj))))))
+                            (multiple-value-bind (ol l m r) (describe-pointer-actions bobj)
+                              (%set-mouse-doc-and-peek fp ol l m r bobj bptype sx sy))))
                          (:foreign-close
-                          (front-panel-set-mouse-doc fp (format nil "#<CLOSE-BTN ~S>" title)
-                                                     "Close Window" "Toggle Float" "Super+Right: inspect" surf))
+                          (%set-mouse-doc-and-peek fp (format nil "#<CLOSE-BTN ~S>" title)
+                                                   "Close Window" "Toggle Float" "Super+Right: inspect"
+                                                   surf 'desktop-window sx sy))
                          (:foreign-float
-                          (front-panel-set-mouse-doc fp (format nil "#<FLOAT-BTN ~S>" title)
-                                                     "Toggle Float / Tile" "Snap Maximize (Super+Up)" "Super+Right: inspect" surf))
+                          (%set-mouse-doc-and-peek fp (format nil "#<FLOAT-BTN ~S>" title)
+                                                   "Toggle Float / Tile" "Snap Maximize (Super+Up)" "Super+Right: inspect"
+                                                   surf 'desktop-window sx sy))
                          (:foreign-menu
-                          (front-panel-set-mouse-doc fp (format nil "#<MENU-BTN ~S>" title)
-                                                     "Open Window Menu" "—" "Super+Right: inspect" surf))
+                          (%set-mouse-doc-and-peek fp (format nil "#<MENU-BTN ~S>" title)
+                                                   "Open Window Menu" "—" "Super+Right: inspect"
+                                                   surf 'desktop-window sx sy))
                          (:titlebar
-                          (front-panel-set-mouse-doc fp (format nil "#<TITLEBAR ~S>" title)
-                                                     "Focus / Drag to Float & Move" "Toggle Float" "Super+Right: inspect" surf))
+                          (%set-mouse-doc-and-peek fp (format nil "#<TITLEBAR ~S>" title)
+                                                   "Focus / Drag to Float & Move" "Toggle Float" "Super+Right: inspect"
+                                                   surf 'desktop-window sx sy))
                          (:motif-frame
-                          (front-panel-set-mouse-doc fp (format nil "#<MOTIF-FRAME ~S>" title)
-                                                     "Super+Left Drag Move" "Super+Right Drag Resize" "Toggle Float" surf))
+                          (%set-mouse-doc-and-peek fp (format nil "#<MOTIF-FRAME ~S>" title)
+                                                   "Super+Left Drag Move" "Super+Right Drag Resize" "Toggle Float"
+                                                   surf 'desktop-window sx sy))
                          (t
                           (multiple-value-bind (ol l m r) (describe-pointer-actions surf)
-                            (front-panel-set-mouse-doc fp ol l m r surf)))))))))))))))
+                            (%set-mouse-doc-and-peek fp ol l m r surf 'desktop-window sx sy)))))))))))))))
 
 (defun workspace-focus-changed-p (eng old-focus old-highlight)
   ;; Native IDs have bit 63 set. Compare machine words; materializing either
