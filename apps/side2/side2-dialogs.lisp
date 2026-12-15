@@ -59,13 +59,18 @@
       (progn (funcall (dialog-panel-on-escape node)) t)
       (call-next-method)))
 
+(defmethod ui-render :around ((n side2-dialog-panel) c theme root)
+  (declare (ignore c theme root))
+  (let ((*ui-well-context-p* t))
+    (call-next-method)))
+
 (defmethod ui-render :before ((n side2-dialog-panel) c theme root)
   (let* ((x (ui-draw-x n root))
          (y (ui-draw-y n root))
          (w (ui-w n))
          (h (ui-h n))
          (litho-p (and (fboundp 'litho-theme-p) (litho-theme-p theme)))
-         (bg (if litho-p (theme-surface-2 theme) (theme-well-base theme)))
+         (bg (theme-well-base theme))
          (border (theme-hairline theme))
          (accent (cond
                    ((dialog-panel-danger-p n) #xC93A2BFF)

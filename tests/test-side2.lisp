@@ -5828,7 +5828,7 @@ hunks, one that a second Generix image accepts and one it refuses."
                  (and (eq ep2 (mc::add-dialog-endpoint add-dlg))
                       (search "chungus2" (ui-label-text (find-id :side2-add-host-btn)))))
                ;; Escape closes cleanly without sending any RPC
-               (key 1 #xff1b 0)
+               (key #xff1b 0)
                (pump 2)
                (check "Pressing Escape closes Add dialog cleanly without sending RPCs"
                  (and (not (ui-visible-p add-dlg))
@@ -6001,13 +6001,13 @@ hunks, one that a second Generix image accepts and one it refuses."
                       (not (some (lambda (lbl) (search "cadrlet" lbl)) (row-labels :tree))))))
 
              ;; 9. Keyboard shortcuts Ctrl+N (Add) and Ctrl+Shift+D (Delete) + Escape
-             (key 49 #x6e 4) ;; Ctrl+N
+             (key #x6e 4) ;; Ctrl+N
              (pump 2)
              (let ((opened-add (ui-visible-p add-dlg)))
-               (key 32 #x44 5) ;; Ctrl+Shift+D switches cleanly to Delete dialog!
+               (key #x44 5) ;; Ctrl+Shift+D switches cleanly to Delete dialog!
                (pump 2)
                (let ((switched-del (and (not (ui-visible-p add-dlg)) (ui-visible-p del-dlg))))
-                 (key 1 #xff1b 0) ;; Escape closes Delete dialog!
+                 (key #xff1b 0) ;; Escape closes Delete dialog!
                  (pump 2)
                  (check "Ctrl+N opens Add dialog, Ctrl+Shift+D switches to Delete dialog, Escape closes cleanly"
                    (and opened-add switched-del (not (ui-visible-p del-dlg))))))))
