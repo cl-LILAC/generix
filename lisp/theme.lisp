@@ -439,6 +439,14 @@ with guaranteed contrast on SURFACE (:well, :chrome, or :active)."
                          :sel  (adjust-rgba-luma base -0.14f0)
                          :fg   fg))))
 
+;; Pre-Litho live images defined %recompute-theme-derived as an ordinary DEFUN.
+;; Clear a non-generic binding right before DEFGENERIC on hot-reload so
+;; reload-generix upgrades cleanly instead of signaling a redefinition error.
+(eval-when (:load-toplevel :execute)
+  (when (and (fboundp '%recompute-theme-derived)
+             (not (typep (fdefinition '%recompute-theme-derived) 'generic-function)))
+    (fmakunbound '%recompute-theme-derived)))
+
 (defgeneric %recompute-theme-derived (theme))
 
 (defmethod %recompute-theme-derived ((theme motif-theme))

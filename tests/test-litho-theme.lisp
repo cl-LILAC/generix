@@ -257,6 +257,33 @@
              (and (stringp form) (plusp (length form))
                   (search "background-color" form)))))
 
+  ;; 6b. Live hot-reload upgrade regression: ordinary DEFUN -> DEFGENERIC
+  ;; Simulates reloading lisp/theme.lisp into a pre-Litho running Generix image
+  ;; where %recompute-theme-derived was an ordinary compiled function.
+  (let ((prev-theme (active-theme))
+        (reload-err nil))
+    (unwind-protect
+         (progn
+           (fmakunbound 'generix.theme::%recompute-theme-derived)
+           (setf (fdefinition 'generix.theme::%recompute-theme-derived)
+                 (lambda (theme) theme))
+           (check "pre-reload %recompute-theme-derived is ordinary function"
+                  (not (typep (fdefinition 'generix.theme::%recompute-theme-derived)
+                              'generic-function)))
+           (handler-case
+               (handler-bind ((warning #'muffle-warning))
+                 (load (asdf:system-relative-pathname :generix "lisp/theme.lisp")))
+             (error (c) (setf reload-err c)))
+           (check (format nil "hot-reloading theme.lisp over ordinary defun succeeds (~A)" reload-err)
+                  (null reload-err))
+           (check "post-reload %recompute-theme-derived is generic-function"
+                  (typep (fdefinition 'generix.theme::%recompute-theme-derived)
+                         'generic-function))
+           (check "post-reload all 3 Litho themes remain registered"
+                  (every #'find-theme '(:litho-stone :litho-botanical :litho-charcoal))))
+      (when prev-theme
+        (ignore-errors (set-active-theme (theme-name prev-theme))))))
+
   ;; 7. Live Session (mock or headless wlroots capture) + Workbench Settings + 0 B idle gate
   (let ((capture-p (equal "1" (sb-ext:posix-getenv "GENERIX_LITHO_CAPTURE"))))
     (run-session-checks capture-p)))
