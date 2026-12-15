@@ -691,14 +691,12 @@ fresh. Returns NIL when generix/nyxt-bridge is not loaded or not connected."
   (canvas-draw-text canvas (ui-label-text label) (+ 6 (ui-draw-x label root))
                     (+ 4 (ui-draw-y label root)) (theme-well-fg theme) :font :ui))
 
-(defclass candidate-row (ui-presentation-chip)
+(defclass candidate-row (ui-chooser-row)
   ((app :initarg :app :reader row-app)
-   (index :initarg :index :reader row-index)))
+   (index :initarg :index :reader row-index))
+  (:documentation "One ranked palette/launcher/Meta-Run candidate row backed by UI-CHOOSER-ROW."))
 
 (defparameter *candidate-height* 25)
-
-(defmethod ui-measure ((row candidate-row) width height)
-  (values 0 *candidate-height*))
 
 (defun candidate-badge (kind)
   "The bracketed category badge shown before a candidate of KIND."
@@ -715,22 +713,29 @@ fresh. Returns NIL when generix/nyxt-bridge is not loaded or not connected."
     ((:nyxt-tab :nyxt-bookmark :bookmark) (theme-err-fg theme)) (:setting (theme-well-fg theme))
     (otherwise (theme-muted-fg theme))))
 
-(defmethod ui-render ((row candidate-row) canvas theme root)
-  (let* ((item (ui-object row)) (x (ui-draw-x row root)) (y (ui-draw-y row root))
-         (kind (palette-item-kind item))
-         (selected (= (row-index row) (chooser-index (row-app row))))
-         (active (or selected (eq row (ui-hovered-node root))))
-         (ramp (if active (theme-active-ramp theme) (theme-chrome-ramp theme)))
-         (fg (if active (bevel-ramp-fg ramp) (theme-well-fg theme)))
-         (detail-x (+ x (max 150 (floor (ui-w row) 2)))))
-    (canvas-fill-rect canvas x y (ui-w row) (ui-h row)
-                      (if active (bevel-ramp-base ramp) (theme-well-base theme)))
-    (canvas-draw-text canvas (candidate-badge kind) (+ x 6) (+ y 6)
-                      (if active fg (candidate-badge-color kind theme)) :font :mono-small)
-    (with-canvas-clip (canvas (+ x 64) y (max 0 (- detail-x x 70)) (ui-h row))
-      (canvas-draw-text canvas (palette-item-label item) (+ x 64) (+ y 4) fg :font :ui))
-    (canvas-draw-text canvas (palette-item-detail item) detail-x (+ y 5)
-                      (if active fg (theme-muted-fg theme)) :font :ui-small)))
+(defun candidate-chip-accent-color (kind theme)
+  "Surface-aware accent underline colour for a Meta-Run filter chip on chrome."
+  (case kind
+    ((:app :desk :bin) (theme-chrome-ok-fg theme))
+    (:cmd (theme-chrome-accent-fg theme))
+    ((:win :buf) (theme-semantic-fg theme :def :surface :chrome))
+    (:file (theme-chrome-warn-fg theme))
+    ((:nyxt-tab :nyxt-bookmark :bookmark) (theme-chrome-err-fg theme))
+    (:setting (bevel-ramp-fg (theme-chrome-ramp theme)))
+    (otherwise (theme-chrome-muted-fg theme))))
+
+(defmethod chooser-row-selected-p ((row candidate-row))
+  (= (row-index row) (chooser-index (row-app row))))
+
+(defmethod chooser-row-badge-color ((row candidate-row))
+  (case (palette-item-kind (ui-object row))
+    ((:app :desk :bin) #'theme-syn-str)
+    (:cmd #'theme-syn-kw)
+    ((:win :buf) #'theme-syn-def)
+    (:file #'theme-syn-num)
+    ((:nyxt-tab :nyxt-bookmark :bookmark) #'theme-err-fg)
+    (:setting #'theme-well-fg)
+    (otherwise #'theme-muted-fg)))
 
 (defmethod select-candidate ((app command-palette-app) index)
   (setf (palette-selected-index app) index))
@@ -758,7 +763,10 @@ fresh. Returns NIL when generix/nyxt-bridge is not loaded or not connected."
          (loop for item in results for index from 0
                collect (make-instance 'candidate-row :app app :index index
                                       :object item :ptype 'presentation-object
-                                      :label (palette-item-label item) :action #'activate-candidate))
+                                      :label (palette-item-label item)
+                                      :badge (candidate-badge (palette-item-kind item))
+                                      :detail (palette-item-detail item)
+                                      :action #'activate-candidate))
          (list (make-instance 'empty-results-label :text (chooser-empty-text app)))))))
 
 (defgeneric chooser-prompt (app)
@@ -793,9 +801,10 @@ fresh. Returns NIL when generix/nyxt-bridge is not loaded or not connected."
 
 (defun reveal-selection (app index)
   (let* ((view (chooser-view app)) (offset (ui-scroll-y view))
-         (height (max *candidate-height* (generix.ui::viewport-height view)))
-         (y (* index *candidate-height*)))
-    (setf (ui-scroll-y view) (max 0 (min y (max offset (- (+ y *candidate-height*) height)))))))
+         (row-h (max *candidate-height* (1+ (ui-control-height))))
+         (height (max row-h (generix.ui::viewport-height view)))
+         (y (* index row-h)))
+    (setf (ui-scroll-y view) (max 0 (min y (max offset (- (+ y row-h) height)))))))
 
 (defmethod (setf palette-selected-index) :after (index (app command-palette-app))
   (reveal-selection app index))
@@ -806,7 +815,7 @@ fresh. Returns NIL when generix/nyxt-bridge is not loaded or not connected."
   (let ((field (chooser-field app)))
     (unless (eq text (ui-value field))
       (setf (ui-value field) text)
-      (generix.ui::text-move field (length text) nil))))
+      (ui-text-set-caret field (length text) nil))))
 
 (defmethod (setf palette-query) :after (text (app command-palette-app))
   (sync-query-field app text))
@@ -966,40 +975,15 @@ starting with ~/."
   (loop for (label . path) in (list-home-files)
         collect (%file-item label path "Home file")))
 
-;;; libreadline editing. READLINE-EDIT is a pure function of the line; the field
-;;; below applies it to the query.
-
-(defun %word-start (text pos)
-  "Where the word before POS begins. A word is a run of letters and digits."
-  (let ((i pos))
-    (loop while (and (plusp i) (not (alphanumericp (char text (1- i))))) do (decf i))
-    (loop while (and (plusp i) (alphanumericp (char text (1- i)))) do (decf i))
-    i))
-
-(defun %word-end (text pos)
-  "Where the word at or after POS ends."
-  (let ((i pos) (len (length text)))
-    (loop while (and (< i len) (not (alphanumericp (char text i)))) do (incf i))
-    (loop while (and (< i len) (alphanumericp (char text i))) do (incf i))
-    i))
-
-(defun %blank-word-start (text pos)
-  "Where the blank-delimited word before POS begins (unix-word-rubout)."
-  (let ((i pos))
-    (loop while (and (plusp i) (char= #\Space (char text (1- i)))) do (decf i))
-    (loop while (and (plusp i) (char/= #\Space (char text (1- i)))) do (decf i))
-    i))
+;;; libreadline editing delegates to GENERIX.UI:READLINE-EDIT-TEXT and UI-READLINE-INPUT.
 
 (defun readline-edit (text cursor keysym mods &optional (kill ""))
-  "Delegate to GENERIX.UI:READLINE-EDIT-TEXT."
+  "Apply one libreadline chord to TEXT at CURSOR via GENERIX.UI:READLINE-EDIT-TEXT."
   (generix.ui:readline-edit-text text cursor keysym mods kill))
 
 (defclass meta-run-field (ui-readline-input) ()
   (:default-initargs :always-caret-p t :reticle-p t)
   (:documentation "The Meta-Run query: a toolkit UI-READLINE-INPUT with solid cursor and reticle."))
-
-(defun field-kill (field) (generix.ui::readline-input-kill field))
-(defun (setf field-kill) (val field) (setf (generix.ui::readline-input-kill field) val))
 
 ;;; The dialog
 
@@ -1101,17 +1085,6 @@ The category lives in the query's prefix character, so this rewrites the query."
   (:default-initargs :focusable-p nil)
   (:documentation "One category filter chip in the Meta-Run header."))
 
-(defmethod initialize-instance :after ((chip meta-run-chip) &key)
-  (let ((app (chip-app chip))
-        (cat (chip-category chip)))
-    (setf (generix.ui::chooser-chip-selected-fn chip)
-          (lambda () (eq cat (meta-run-category app)))
-          (generix.ui::chooser-chip-accent-color-fn chip)
-          (unless (eq cat :all)
-            (lambda (theme)
-              (candidate-badge-color
-               (first (fourth (assoc cat *meta-run-categories*))) theme))))))
-
 (defun %chip-activated (chip)
   ;; Clicking the chip of the current category returns to All.
   (let ((app (chip-app chip)))
@@ -1130,9 +1103,17 @@ header bar casts its shadow."))
 (defmethod chooser-panel-class ((app meta-run-app)) 'meta-run-panel)
 
 (defmethod chooser-header-nodes ((app meta-run-app))
-  (let ((chips (loop for (category label) in *meta-run-categories*
-                     collect (make-instance 'meta-run-chip :app app :category category
-                                                           :label label :action #'%chip-activated))))
+  (let ((chips (loop for (category label _prefix kinds) in *meta-run-categories*
+                     collect (let ((cat category)
+                                   (primary-kind (first kinds)))
+                               (make-instance 'meta-run-chip
+                                              :app app :category cat
+                                              :label label :action #'%chip-activated
+                                              :selected-fn (lambda () (eq cat (meta-run-category app)))
+                                              :accent-color-fn
+                                              (unless (eq cat :all)
+                                                (lambda (theme)
+                                                  (candidate-chip-accent-color primary-kind theme))))))))
     (setf (%meta-run-chips app) chips)
     (list (make-instance 'meta-run-header :children chips))))
 

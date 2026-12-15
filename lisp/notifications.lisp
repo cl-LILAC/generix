@@ -31,7 +31,9 @@
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (export 'notifications-present-p))
 
-(defun notifications-present-p () (consp *notifications*))
+(defun notifications-present-p ()
+  "True when at least one desktop notification toast is currently active (0 B GC)."
+  (consp *notifications*))
 
 (defun list-notifications ()
   (copy-list *notifications*))
@@ -204,26 +206,27 @@ GLib.MainLoop().run()
       (when (<= (+ y card-h) h)
         (let* ((urg (notification-urgency n))
                (bar-col (case urg
-                          (:critical #xF25567FF)
-                          (:low      #x7AA2F7FF)
+                          (:critical (theme-semantic-fg th :err :surface :chrome))
+                          (:low      (theme-semantic-fg th :accent :surface :chrome))
                           (otherwise (bevel-ramp-base ar))))
                (nid (notification-id n))
                (nobj n))
-          ;; Dark outline + raised Motif card
-          (canvas-fill-rect canvas 0 y w card-h #x12161CFF)
-          (canvas-fill-bevel-rect canvas 1 (+ y 1) (- w 2) (- card-h 2)
-                                  (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                                  :bevel 2)
+          ;; Hairline outline + raised finish-aware card
+          (canvas-fill-rect canvas 0 y w card-h (theme-hairline th))
+          (theme-paint-bevel canvas 1 (+ y 1) (- w 2) (- card-h 2)
+                             (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                             :bevel 2 :hairline-p nil
+                             :accent-top-rgba (when (eq urg :critical) bar-col))
           ;; Left urgency accent stripe
           (canvas-fill-rect canvas 4 (+ y 4) 5 (- card-h 8) bar-col)
           ;; Header row: App name + close [x] gadget
           (canvas-draw-text canvas (truncate-text (string-upcase (notification-app-name n)) 18)
-                            14 (+ y 5) (theme-chrome-accent-fg th) :font :mono-bold)
+                            14 (+ y 5) (theme-semantic-fg th :accent :surface :chrome) :font :mono-bold)
           (let ((cx (- w 24))
                 (cy (+ y 4)))
-            (canvas-fill-bevel-rect canvas cx cy 18 16
-                                    (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                                    :bevel 1)
+            (theme-paint-bevel canvas cx cy 18 16
+                               (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                               :bevel 1)
             (canvas-draw-text canvas "x" (+ cx 6) (+ cy 1) (bevel-ramp-fg cr) :font :mono-small)
             (push (make-presentation-box :x (+ screen-x cx) :y (+ screen-y cy) :w 18 :h 16
                                          :object nobj :ptype 'presentation-object
@@ -264,16 +267,16 @@ GLib.MainLoop().run()
          (bx (max 16 (truncate (- w bw) 2)))
          (by (max 16 (truncate (- h bh) 2))))
     (render-backdrop-canvas th canvas)
-    ;; Outer drop shadow + Motif dialog frame
+    ;; Outer drop shadow + finish-aware Motif dialog frame
     (canvas-fill-rect canvas (+ bx 8) (+ by 8) bw bh #x06080CFF)
-    (canvas-fill-rect canvas bx by bw bh #x12161CFF)
-    (canvas-fill-bevel-rect canvas (+ bx 2) (+ by 2) (- bw 4) (- bh 4)
-                            (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                            :bevel 3)
+    (canvas-fill-rect canvas bx by bw bh (theme-hairline th))
+    (theme-paint-bevel canvas (+ bx 2) (+ by 2) (- bw 4) (- bh 4)
+                       (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                       :bevel 3 :hairline-p nil)
     ;; Titlebar
-    (canvas-fill-bevel-rect canvas (+ bx 6) (+ by 6) (- bw 12) 26
-                            (bevel-ramp-base ar) (bevel-ramp-hi ar) (bevel-ramp-lo ar)
-                            :bevel 2)
+    (theme-paint-bevel canvas (+ bx 6) (+ by 6) (- bw 12) 26
+                       (bevel-ramp-base ar) (bevel-ramp-hi ar) (bevel-ramp-lo ar)
+                       :bevel 2 :accent-top-rgba (bevel-ramp-hi ar))
     (canvas-draw-text canvas "GENERIX WORKSTATION :: SESSION LOCKED"
                       (+ bx 16) (+ by 12) (bevel-ramp-fg ar) :font :mono-bold)
     ;; Time + prompt
@@ -282,16 +285,19 @@ GLib.MainLoop().run()
       (canvas-draw-text canvas (format nil "~2,'0D:~2,'0D  -  Enter passphrase + Return to unlock" hr min)
                         (+ bx 20) (+ by 48) (bevel-ramp-fg cr) :font :ui))
     ;; Sunken password well
-    (canvas-fill-bevel-rect canvas (+ bx 20) (+ by 80) (- bw 40) 32
-                            (theme-well-base th) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                            :bevel 2 :sunken-p t)
+    (theme-paint-bevel canvas (+ bx 20) (+ by 80) (- bw 40) 32
+                       (theme-well-base th) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                       :bevel 2 :sunken-p t :sheen-p nil)
     (let ((dots (if (> input-len 0)
                     (make-string (min 36 input-len) :initial-element #\*)
                     "(press Return to unlock)")))
       (canvas-draw-text canvas dots (+ bx 30) (+ by 88)
-                        (if (> input-len 0) (theme-syn-kw th) (theme-muted-fg th))
+                        (if (> input-len 0)
+                            (theme-semantic-fg th :kw :surface :well)
+                            (theme-semantic-fg th :muted :surface :well))
                         :font :mono-bold))
     (when (and status-msg (> (length status-msg) 0))
-      (canvas-draw-text canvas status-msg (+ bx 20) (+ by 126) (theme-chrome-warn-fg th) :font :mono-small))
+      (canvas-draw-text canvas status-msg (+ bx 20) (+ by 126)
+                        (theme-semantic-fg th :warn :surface :chrome) :font :mono-small))
     (canvas-draw-text canvas "Ctrl+Alt+F1..F12 emergency VT switch active in Tier 0"
                       (+ bx 20) (+ by 154) (bevel-ramp-fg cr) :font :ui-small)))

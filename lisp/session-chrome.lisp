@@ -23,29 +23,91 @@
                    (<= (output-entry-y o) y) (< y (+ (output-entry-y o) (output-entry-height o))))
           (return (%output-clamped-scale-fp o)))))))
 
+(declaim (inline %surface-matches-p ensure-overlay-surface upload-overlay-surface))
+
+(defun %surface-matches-p (canvas tex w h scale-fp)
+  "True when CANVAS and HAL texture TEX match logical size (W, H) and clamped HiDPI SCALE-FP (0 B GC)."
+  (declare (type fixnum w h)
+           (type (unsigned-byte 32) scale-fp)
+           (type (unsigned-byte 64) tex)
+           (optimize (speed 3) (safety 1)))
+  (and canvas
+       (/= tex +hal-handle-null+)
+       (= (the fixnum (canvas-width (the rgba-canvas canvas))) w)
+       (= (the fixnum (canvas-height (the rgba-canvas canvas))) h)
+       (= (the (unsigned-byte 32) (canvas-scale-fp (the rgba-canvas canvas))) scale-fp)))
+
+(defun %recreate-overlay-surface (backend canvas tex w h scale-fp)
+  "Cold path for ENSURE-OVERLAY-SURFACE: destroy stale resources and allocate a matched canvas/texture pair."
+  (when (/= tex +hal-handle-null+)
+    (ignore-errors (backend-destroy-texture backend tex)))
+  (when canvas
+    (ignore-errors (destroy-rgba-canvas canvas)))
+  (let* ((fresh-c (make-rgba-canvas w h :scale-fp scale-fp))
+         (fresh-t (backend-create-texture backend
+                                          (canvas-pixel-width fresh-c)
+                                          (canvas-pixel-height fresh-c))))
+    (values fresh-c fresh-t t)))
+
+(defun ensure-overlay-surface (backend canvas tex w h &optional (scale-fp +canvas-scale-fp-one+))
+  "Ensure off-heap RGBA canvas CANVAS and HAL texture TEX match logical size (W, H) and HiDPI SCALE-FP.
+Returns (VALUES CANVAS TEX RECREATED-P). On steady-state hit, returns the existing pair with 0 B allocation;
+on size/scale mismatch or missing texture, destroys stale resources and allocates fresh ones."
+  (let ((sfp (if (and (integerp scale-fp) (> scale-fp +canvas-scale-fp-one+))
+                 scale-fp
+                 +canvas-scale-fp-one+)))
+    (declare (type (unsigned-byte 32) sfp))
+    (if (%surface-matches-p canvas tex w h sfp)
+        (values canvas tex nil)
+        (%recreate-overlay-surface backend canvas tex w h sfp))))
+
+(defun upload-overlay-surface (backend tex canvas)
+  "Upload CANVAS's full physical backing buffer into HAL texture TEX (0 B GC)."
+  (backend-upload-texture backend tex
+                          0 0 (canvas-pixel-width canvas) (canvas-pixel-height canvas)
+                          (canvas-sap canvas) (canvas-stride canvas)))
+
+(defun upload-overlay-subrect (backend tex canvas dx dy dw dh)
+  "Upload logical sub-rectangle (DX, DY, DW, DH) of CANVAS into HAL texture TEX, scaling to
+physical coordinates when CANVAS is HiDPI. Returns T if a non-empty region was uploaded."
+  (let* ((pw (canvas-pixel-width canvas))
+         (ph (canvas-pixel-height canvas))
+         (stride (canvas-stride canvas))
+         (sfp (canvas-scale-fp canvas))
+         (hi-p (> sfp +canvas-scale-fp-one+))
+         (px (max 0 (min pw (if hi-p (canvas-scale-px dx sfp) dx))))
+         (py (max 0 (min ph (if hi-p (canvas-scale-px dy sfp) dy))))
+         (px1 (max px (min pw (if hi-p (canvas-scale-px (+ dx dw) sfp) (+ dx dw)))))
+         (py1 (max py (min ph (if hi-p (canvas-scale-px (+ dy dh) sfp) (+ dy dh)))))
+         (upw (- px1 px))
+         (uph (- py1 py)))
+    (when (and (plusp upw) (plusp uph))
+      (backend-upload-texture backend tex
+                              px py upw uph
+                              (sb-sys:sap+ (canvas-sap canvas)
+                                           (+ (* py stride) (* 4 px)))
+                              stride)
+      t)))
+
 (defun paint-workspace-popup (session w h x y painter)
-  (let* ((eng (session-engine session)) (backend (session-backend session))
-         (canvas (session-canvas session))
+  (let* ((eng (session-engine session))
+         (backend (session-backend session))
          (sfp (%output-scale-fp-at eng x y)))
-    (unless (and canvas (= w (canvas-width canvas)) (= h (canvas-height canvas))
-                 (= sfp (canvas-scale-fp canvas)))
-      (when canvas
-        (backend-destroy-texture backend (session-overlay-tex session))
-        (destroy-rgba-canvas canvas))
-      (setf canvas (make-rgba-canvas w h :scale-fp sfp) (session-canvas session) canvas
-            (session-overlay-tex session)
-            (backend-create-texture backend (canvas-pixel-width canvas) (canvas-pixel-height canvas))))
-    (funcall painter canvas)
-    (backend-upload-texture backend (session-overlay-tex session)
-                            0 0 (canvas-pixel-width canvas) (canvas-pixel-height canvas)
-                            (canvas-sap canvas) (canvas-stride canvas))
-    (let ((r (engine-overlay-rect eng)))
-      (setf (aref r 0) (float x 1f0)
-            (aref r 1) (float y 1f0)
-            (aref r 2) (float w 1f0) (aref r 3) (float h 1f0)))
-    (setf (engine-overlay-texture eng) (session-overlay-tex session)
-          (getf (engine-ext eng) :switcher) t)
-    (engine-mark-dirty eng)))
+    (multiple-value-bind (canvas tex recreated-p)
+        (ensure-overlay-surface backend (session-canvas session) (session-overlay-tex session)
+                                w h sfp)
+      (when recreated-p
+        (setf (session-canvas session) canvas
+              (session-overlay-tex session) tex))
+      (funcall painter canvas)
+      (upload-overlay-surface backend tex canvas)
+      (let ((r (engine-overlay-rect eng)))
+        (setf (aref r 0) (float x 1f0)
+              (aref r 1) (float y 1f0)
+              (aref r 2) (float w 1f0) (aref r 3) (float h 1f0)))
+      (setf (engine-overlay-texture eng) tex
+            (getf (engine-ext eng) :switcher) t)
+      (engine-mark-dirty eng))))
 
 (defun customizer-zone-rows (zone)
   "Keep the legacy expansion editable in its own stable order. Explicit
@@ -113,24 +175,24 @@ widget placements use the unified zone ordering, including multi-zone items."
       ((generix.desktop-menu:desktop-menu-open-p menu)
        (when (or force (generix.desktop-menu:desktop-menu-dirty-p menu))
          (multiple-value-bind (x y w h) (generix.desktop-menu:desktop-menu-bounds menu)
-           (let ((canvas (session-menu-canvas session)) (backend (session-backend session))
+           (let ((backend (session-backend session))
                  (sfp (%output-scale-fp-at eng x y)))
-             (unless (and canvas (= w (canvas-width canvas)) (= h (canvas-height canvas))
-                          (= sfp (canvas-scale-fp canvas)))
-               (free-desktop-menu-canvas session)
-               (setf canvas (make-rgba-canvas w h :scale-fp sfp) (session-menu-canvas session) canvas
-                     (session-menu-texture session)
-                     (backend-create-texture backend (canvas-pixel-width canvas) (canvas-pixel-height canvas))))
-             (generix.desktop-menu:desktop-menu-render menu canvas (active-theme))
-             (backend-upload-texture backend (session-menu-texture session)
-                                     0 0 (canvas-pixel-width canvas) (canvas-pixel-height canvas)
-                                     (canvas-sap canvas) (canvas-stride canvas))
-             (let ((r (engine-overlay-rect eng)))
-               (setf (aref r 0) (float x 1f0) (aref r 1) (float y 1f0)
-                     (aref r 2) (float w 1f0) (aref r 3) (float h 1f0)))
-             (setf (engine-overlay-texture eng) (session-menu-texture session)
-                   (getf (engine-ext eng) :switcher) t)
-             (engine-mark-dirty eng)))))
+             (multiple-value-bind (canvas tex recreated-p)
+                 (ensure-overlay-surface backend
+                                         (session-menu-canvas session)
+                                         (session-menu-texture session)
+                                         w h sfp)
+               (when recreated-p
+                 (setf (session-menu-canvas session) canvas
+                       (session-menu-texture session) tex))
+               (generix.desktop-menu:desktop-menu-render menu canvas (active-theme))
+               (upload-overlay-surface backend tex canvas)
+               (let ((r (engine-overlay-rect eng)))
+                 (setf (aref r 0) (float x 1f0) (aref r 1) (float y 1f0)
+                       (aref r 2) (float w 1f0) (aref r 3) (float h 1f0)))
+               (setf (engine-overlay-texture eng) tex
+                     (getf (engine-ext eng) :switcher) t)
+               (engine-mark-dirty eng))))))
       ((and (plusp (session-menu-texture session)) (= (engine-overlay-texture eng) (session-menu-texture session)))
        (setf (engine-overlay-texture eng) +hal-handle-null+ (getf (engine-ext eng) :switcher) nil)
        (engine-mark-dirty eng)))))
@@ -171,13 +233,18 @@ widget placements use the unified zone ordering, including multi-zone items."
                            (floor (- (engine-output-height eng) h) 2)
      (lambda (canvas)
        (let ((chrome (theme-chrome-ramp theme)))
-         (canvas-fill-bevel-rect canvas 0 0 w h (bevel-ramp-base chrome) (bevel-ramp-hi chrome) (bevel-ramp-lo chrome))
+         (theme-paint-bevel canvas 0 0 w h (bevel-ramp-base chrome)
+                            (bevel-ramp-hi chrome) (bevel-ramp-lo chrome) :bevel 2)
          (loop for id in (nthcdr start ids) for i from start for row below rows
                for entry = (generix.tier1::%find-surface-entry eng id)
-               for ramp = (if (= i selected) (theme-active-ramp theme) chrome)
+               for active-p = (= i selected)
+               for ramp = (if active-p (theme-active-ramp theme) chrome)
                for y = (+ 5 (* 28 row)) when entry do
-                 (canvas-fill-bevel-rect canvas 5 y (- w 10) 26 (bevel-ramp-base ramp)
-                                         (bevel-ramp-hi ramp) (bevel-ramp-lo ramp))
+                 (theme-paint-bevel canvas 5 y (- w 10) 26 (bevel-ramp-base ramp)
+                                    (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
+                                    :bevel 2
+                                    :accent-top-rgba (when active-p
+                                                       (theme-jewel-color (surface-entry-activity entry) theme)))
                  (canvas-draw-text canvas (format nil "~A   ~A" (surface-entry-activity entry) (surface-entry-title entry))
                                    11 (+ y 4) (bevel-ramp-fg ramp))))))))
 
@@ -186,20 +253,28 @@ widget placements use the unified zone ordering, including multi-zone items."
          (out (or (engine-find-output eng (engine-focused-output-id eng)) (engine-panel-output eng)))
          (ow (if out (output-entry-width out) (engine-output-width eng)))
          (oh (if out (output-entry-height out) (engine-output-height eng)))
-         (w (min ow 300)) (h 92) (r (theme-chrome-ramp (active-theme))))
+         (w (min ow 300)) (h 92)
+         (th (active-theme))
+         (r (theme-chrome-ramp th)))
     (paint-workspace-popup
      session w h (+ (if out (output-entry-x out) 0) (floor (- ow w) 2))
      (+ (if out (output-entry-y out) 0) (max 0 (floor (- oh h) 2)))
      (lambda (canvas)
-       (flet ((bevel (x y width height)
-                (canvas-fill-bevel-rect canvas x y width height
-                                        (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r))))
+       (flet ((bevel (x y width height &optional accent)
+                (theme-paint-bevel canvas x y width height
+                                   (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r)
+                                   :bevel 2 :accent-top-rgba accent)))
          (bevel 0 0 w h)
          (canvas-draw-text canvas "Quit Generix session?" 14 14 (bevel-ramp-fg r) :font :ui-bold)
          (loop for label in '("YES, EXIT" "CANCEL") for i from 0
                for x = (+ 8 (* i (floor w 2))) do
-                 (bevel x 48 (- (floor w 2) 16) 32)
-                 (canvas-draw-text canvas label (+ x 8) 55 (bevel-ramp-fg r) :font :ui)))))))
+                 (bevel x 48 (- (floor w 2) 16) 32
+                        (when (zerop i) (theme-semantic-fg th :err :surface :chrome)))
+                 (canvas-draw-text canvas label (+ x 8) 55
+                                   (if (zerop i)
+                                       (theme-semantic-fg th :err :surface :chrome)
+                                       (bevel-ramp-fg r))
+                                   :font (if (zerop i) :ui-bold :ui))))))))
 
 (defun dismiss-quit-confirmation (session)
   (let ((eng (session-engine session)))
@@ -223,19 +298,17 @@ widget placements use the unified zone ordering, including multi-zone items."
          (bar-h 24)
          (sfp (%output-clamped-scale-fp output))
          (show-top-p (eq (setting-value :chrome-mode) :front-panel+top-strip)))
-    (when (/= (session-top-bar-tex session) +hal-handle-null+)
-      (backend-destroy-texture backend (session-top-bar-tex session)))
-    (when (session-top-bar-canvas session)
-      (destroy-rgba-canvas (session-top-bar-canvas session)))
     (when (session-front-panel session)
       (setf (generix.front-panel::top-cache (session-front-panel session)) nil))
-    (let* ((bar-canvas (make-rgba-canvas w bar-h :scale-fp sfp))
-           (bar-tex (backend-create-texture backend
-                                            (canvas-pixel-width bar-canvas)
-                                            (canvas-pixel-height bar-canvas))))
-      (setf (session-top-bar-canvas session) bar-canvas
-            (session-top-bar-tex session) bar-tex
-            (engine-top-bar-texture eng) (if show-top-p bar-tex +hal-handle-null+)
+    (multiple-value-bind (bar-canvas bar-tex recreated-p)
+        (ensure-overlay-surface backend
+                                (session-top-bar-canvas session)
+                                (session-top-bar-tex session)
+                                w bar-h sfp)
+      (when recreated-p
+        (setf (session-top-bar-canvas session) bar-canvas
+              (session-top-bar-tex session) bar-tex))
+      (setf (engine-top-bar-texture eng) (if show-top-p bar-tex +hal-handle-null+)
             (session-top-bar-dirty-p session) t)
       (let ((r (engine-top-bar-rect eng)))
         (setf (aref r 0) (if output (float (output-entry-x output) 1f0) 0f0)
@@ -414,40 +487,34 @@ Returns (VALUES KEPT REAPED-P)."
                  (setf ob (make-output-backing :output-id oid))
                  (push ob backings))
                (setf (ob-seen-p ob) t)
-               (let* ((cur-c (ob-canvas ob))
-                      (need-alloc (or (null cur-c)
-                                      (= (ob-texture ob) +hal-handle-null+)
-                                      (/= (canvas-width cur-c) pw)
-                                      (/= (canvas-height cur-c) ph)))
-                      (need-render (or force need-alloc
-                                       (/= (ob-logical-w ob) ow)
-                                       (/= (ob-logical-h ob) oh)
-                                       (/= (ob-scale-fp ob) sfp)
-                                       (/= (ob-theme-gen ob) tgen)
-                                       (not (eq (ob-empty-p ob) empty-p))
-                                       (not (eq (ob-primary-p ob) is-primary)))))
-                 (when need-alloc
-                   (%free-output-backing backend ob)
-                   (setf cur-c (make-rgba-canvas pw ph)
-                         (ob-canvas ob) cur-c
-                         (ob-texture ob) (backend-create-texture backend pw ph)))
-                 (when need-render
-                   (render-backdrop-canvas th cur-c)
-                   (when (and empty-p is-primary)
-                     (%etch-empty-desktop-crest cur-c th))
-                   (backend-upload-texture backend (ob-texture ob)
-                                           0 0 pw ph (canvas-sap cur-c) (* pw 4))
-                   (setf (ob-logical-w ob) ow
-                         (ob-logical-h ob) oh
-                         (ob-scale-fp ob) sfp
-                         (ob-theme-gen ob) tgen
-                         (ob-empty-p ob) empty-p
-                         (ob-primary-p ob) is-primary
-                         changed t))
-                 (setf (aref btexs i) (ob-texture ob))
-                 (when (or is-primary (= primary-tex +hal-handle-null+))
-                   (setf primary-canvas (ob-canvas ob)
-                         primary-tex (ob-texture ob)))))))))
+               (multiple-value-bind (cur-c btex recreated-p)
+                   (ensure-overlay-surface backend (ob-canvas ob) (ob-texture ob) pw ph)
+                 (when recreated-p
+                   (setf (ob-canvas ob) cur-c
+                         (ob-texture ob) btex))
+                 (let ((need-render (or force recreated-p
+                                        (/= (ob-logical-w ob) ow)
+                                        (/= (ob-logical-h ob) oh)
+                                        (/= (ob-scale-fp ob) sfp)
+                                        (/= (ob-theme-gen ob) tgen)
+                                        (not (eq (ob-empty-p ob) empty-p))
+                                        (not (eq (ob-primary-p ob) is-primary)))))
+                   (when need-render
+                     (render-backdrop-canvas th cur-c)
+                     (when (and empty-p is-primary)
+                       (%etch-empty-desktop-crest cur-c th))
+                     (upload-overlay-surface backend btex cur-c)
+                     (setf (ob-logical-w ob) ow
+                           (ob-logical-h ob) oh
+                           (ob-scale-fp ob) sfp
+                           (ob-theme-gen ob) tgen
+                           (ob-empty-p ob) empty-p
+                           (ob-primary-p ob) is-primary
+                           changed t))
+                   (setf (aref btexs i) btex)
+                   (when (or is-primary (= primary-tex +hal-handle-null+))
+                     (setf primary-canvas cur-c
+                           primary-tex btex)))))))))
       ;; Fallback when no output entries are registered yet.
       (when (zerop active-n)
         (let* ((ow (max 64 (engine-output-width eng)))
@@ -457,21 +524,15 @@ Returns (VALUES KEPT REAPED-P)."
                          (push fresh backings)
                          fresh))))
           (setf (ob-seen-p ob) t)
-          (let* ((cur-c (ob-canvas ob))
-                 (need-alloc (or (null cur-c)
-                                 (= (ob-texture ob) +hal-handle-null+)
-                                 (/= (canvas-width cur-c) ow)
-                                 (/= (canvas-height cur-c) oh))))
-            (when need-alloc
-              (%free-output-backing backend ob)
-              (setf cur-c (make-rgba-canvas ow oh)
-                    (ob-canvas ob) cur-c
-                    (ob-texture ob) (backend-create-texture backend ow oh)))
+          (multiple-value-bind (cur-c btex recreated-p)
+              (ensure-overlay-surface backend (ob-canvas ob) (ob-texture ob) ow oh)
+            (when recreated-p
+              (setf (ob-canvas ob) cur-c
+                    (ob-texture ob) btex))
             (render-backdrop-canvas th cur-c)
             (when empty-p
               (%etch-empty-desktop-crest cur-c th))
-            (backend-upload-texture backend (ob-texture ob)
-                                    0 0 ow oh (canvas-sap cur-c) (* ow 4))
+            (upload-overlay-surface backend btex cur-c)
             (setf (ob-logical-w ob) ow
                   (ob-logical-h ob) oh
                   (ob-scale-fp ob) +output-scale-fp-one+
@@ -479,7 +540,7 @@ Returns (VALUES KEPT REAPED-P)."
                   (ob-empty-p ob) empty-p
                   (ob-primary-p ob) t
                   primary-canvas cur-c
-                  primary-tex (ob-texture ob)
+                  primary-tex btex
                   changed t))))
       (multiple-value-bind (kept reaped-p) (%reap-unseen-backings backend backings)
         (when reaped-p (setf changed t))
@@ -514,30 +575,26 @@ Returns (VALUES KEPT REAPED-P)."
               (th (min 300 (+ (* (length notes) 74) 4)))
               (tx (max 8 (- out-w tw 14)))
               (ty (if (/= (engine-top-bar-texture eng) +hal-handle-null+) 32 14))
-              (sfp (%output-clamped-scale-fp (engine-panel-output eng)))
-              (cur-c (%session-toast-canvas session)))
-         (when (or (null cur-c) (/= (canvas-width cur-c) tw) (/= (canvas-height cur-c) th)
-                   (/= (canvas-scale-fp cur-c) sfp))
-           (when (/= (%session-toast-tex session) +hal-handle-null+)
-             (backend-destroy-texture backend (%session-toast-tex session)))
-           (when cur-c (destroy-rgba-canvas cur-c))
-           (setf cur-c (make-rgba-canvas tw th :scale-fp sfp)
-                 (%session-toast-canvas session) cur-c
-                 (%session-toast-tex session)
-                 (backend-create-texture backend (canvas-pixel-width cur-c) (canvas-pixel-height cur-c))))
-         (render-notification-toasts cur-c tx ty)
-         (backend-upload-texture backend (%session-toast-tex session)
-                                 0 0 (canvas-pixel-width cur-c) (canvas-pixel-height cur-c)
-                                 (canvas-sap cur-c) (canvas-stride cur-c))
-         (setf (engine-toast-texture eng) (%session-toast-tex session))
-         (let ((r (engine-toast-rect eng)))
-           (setf (aref r 0) (float tx 1.0f0)
-                 (aref r 1) (float ty 1.0f0)
-                 (aref r 2) (float tw 1.0f0)
-                 (aref r 3) (float th 1.0f0)))
-         (mark-notifications-clean)
-         (engine-mark-dirty eng)
-         t)))))
+              (sfp (%output-clamped-scale-fp (engine-panel-output eng))))
+         (multiple-value-bind (cur-c ttex recreated-p)
+             (ensure-overlay-surface backend
+                                     (%session-toast-canvas session)
+                                     (%session-toast-tex session)
+                                     tw th sfp)
+           (when recreated-p
+             (setf (%session-toast-canvas session) cur-c
+                   (%session-toast-tex session) ttex))
+           (render-notification-toasts cur-c tx ty)
+           (upload-overlay-surface backend ttex cur-c)
+           (setf (engine-toast-texture eng) ttex)
+           (let ((r (engine-toast-rect eng)))
+             (setf (aref r 0) (float tx 1.0f0)
+                   (aref r 1) (float ty 1.0f0)
+                   (aref r 2) (float tw 1.0f0)
+                   (aref r 3) (float th 1.0f0)))
+           (mark-notifications-clean)
+           (engine-mark-dirty eng)
+           t))))))
 
 (defun %overview-emit-frame (session engine sap off)
   "Emit per-output Mission Control chrome/covers plus live thumbnails (0 B GC)."
@@ -613,144 +670,114 @@ clear Tier 1 hook and release per-output textures on close (0 B GC idle)."
               (ow (max 64 (if out (output-entry-width out) (engine-output-width eng))))
               (oh (max 64 (if out (output-entry-height out) (engine-output-height eng))))
               (primary-sfp (%output-clamped-scale-fp out))
-              (cur-c (%session-overview-canvas session))
               (r (%session-overview-rect session))
               (moved (or (/= (aref r 0) ox) (/= (aref r 1) oy)))
-              (resized (or (null cur-c)
-                           (= (%session-overview-tex session) +hal-handle-null+)
-                           (/= (canvas-width cur-c) ow)
-                           (/= (canvas-height cur-c) oh)
-                           (/= (canvas-scale-fp cur-c) primary-sfp)))
               (th (active-theme))
               (tgen (theme-generation))
               (ogen (engine-output-generation eng))
               (shown (max 0.0f0 (min 1.0f0 (generix.overview:overview-zoom))))
               (sel-act (generix.overview:overview-selected-activity ov))
               (changed nil))
-         (when resized
-           (when (/= (%session-overview-tex session) +hal-handle-null+)
-             (backend-destroy-texture backend (%session-overview-tex session)))
-           (when cur-c (destroy-rgba-canvas cur-c))
-           (setf cur-c (make-rgba-canvas ow oh :scale-fp primary-sfp)
-                 (%session-overview-canvas session) cur-c
-                 (%session-overview-tex session)
-                 (backend-create-texture backend (canvas-pixel-width cur-c) (canvas-pixel-height cur-c)))
-           (generix.overview:overview-compute-layout ov eng ox oy ow oh))
-         (when (and moved (not resized))
-           (generix.overview:overview-compute-layout ov eng ox oy ow oh))
-         (when (or resized moved
-                   (/= (aref r 2) ow) (/= (aref r 3) oh))
-           (setf (aref r 0) (float ox 1.0f0)
-                 (aref r 1) (float oy 1.0f0)
-                 (aref r 2) (float ow 1.0f0)
-                 (aref r 3) (float oh 1.0f0)))
-         (setf (engine-overview-texture eng) (%session-overview-tex session))
-         (when primary-idx
-           (setf (aref (engine-output-overview-textures eng) primary-idx)
-                 (%session-overview-tex session)))
-         ;; Reconcile per-output secondary Mission Control dim covers (HiDPI physical resolution).
-         (unless (and (not force) (not resized)
-                      (%overview-secondary-current-p session eng primary-id ogen tgen sel-act shown))
-           (let* ((backings (%session-overview-outputs session))
-                  (outputs (engine-outputs eng))
-                  (otexs (engine-output-overview-textures eng))
-                  (n (engine-output-count eng))
-                  (visual-dirty (or force
-                                    (/= (%session-overview-secondary-theme-gen session) tgen)
-                                    (not (eq (%session-overview-secondary-activity session) sel-act))
-                                    (/= (%session-overview-secondary-zoom session) shown))))
-             (dolist (ob backings)
-               (setf (ob-seen-p ob) nil))
-             (dotimes (i n)
-               (let ((o (the output-entry (svref outputs i))))
-                 (cond
-                   ((not (output-entry-active-p o))
-                    (setf (aref otexs i) +hal-handle-null+))
-                   ((= (output-entry-id o) primary-id)
-                    (setf (aref otexs i) (%session-overview-tex session)))
-                   (t
-                    (let* ((oid (output-entry-id o))
-                           (sow (max 64 (output-entry-width o)))
-                           (soh (max 64 (output-entry-height o)))
-                           (sfp (output-entry-scale-fp o))
-                           (spw (scale-logical-px sow sfp))
-                           (sph (scale-logical-px soh sfp))
-                           (ob (%find-output-backing backings oid)))
-                      (unless ob
-                        (setf ob (make-output-backing :output-id oid))
-                        (push ob backings))
-                      (setf (ob-seen-p ob) t)
-                      (let* ((sc (ob-canvas ob))
-                             (need-alloc (or (null sc)
-                                             (= (ob-texture ob) +hal-handle-null+)
-                                             (/= (canvas-width sc) spw)
-                                             (/= (canvas-height sc) sph)))
-                             (need-render (or visual-dirty need-alloc
-                                              (/= (ob-logical-w ob) sow)
-                                              (/= (ob-logical-h ob) soh)
-                                              (/= (ob-scale-fp ob) sfp)
-                                              (/= (ob-theme-gen ob) tgen))))
-                        (when need-alloc
-                          (%free-output-backing backend ob)
-                          (setf sc (make-rgba-canvas spw sph)
-                                (ob-canvas ob) sc
-                                (ob-texture ob) (backend-create-texture backend spw sph)))
-                        (when need-render
-                          (generix.overview:overview-render-secondary-cover ov sc th)
-                          (backend-upload-texture backend (ob-texture ob)
-                                                  0 0 spw sph (canvas-sap sc) (* spw 4))
-                          (setf (ob-logical-w ob) sow
-                                (ob-logical-h ob) soh
-                                (ob-scale-fp ob) sfp
-                                (ob-theme-gen ob) tgen
-                                changed t))
-                        (setf (aref otexs i) (ob-texture ob))))))))
-             (multiple-value-bind (kept reaped-p) (%reap-unseen-backings backend backings)
-               (when reaped-p (setf changed t))
-               (setf (%session-overview-outputs session) kept
-                     (%session-overview-output-gen session) ogen
-                     (%session-overview-secondary-zoom session) shown
-                     (%session-overview-secondary-activity session) sel-act
-                     (%session-overview-secondary-theme-gen session) tgen))))
-         (unless (%session-overview-emit-closure session)
-           (setf (%session-overview-emit-closure session)
-                 (lambda (engine sap off)
-                   (%overview-emit-frame session engine sap off))))
-         (setf generix.tier1:*overview-emit-fn* (%session-overview-emit-closure session)
-               (%session-overview-was-visible-p session) t)
-         (when (or force resized moved (generix.overview:overview-dirty-p ov))
-           (multiple-value-bind (_c dx dy dw dh)
-               (generix.overview:overview-render-chrome ov eng cur-c th)
-             (declare (ignore _c))
-             (let ((pw (canvas-pixel-width cur-c))
-                   (ph (canvas-pixel-height cur-c))
-                   (stride (canvas-stride cur-c))
-                   (sfp (canvas-scale-fp cur-c)))
+         (multiple-value-bind (cur-c otex resized)
+             (ensure-overlay-surface backend
+                                     (%session-overview-canvas session)
+                                     (%session-overview-tex session)
+                                     ow oh primary-sfp)
+           (when resized
+             (setf (%session-overview-canvas session) cur-c
+                   (%session-overview-tex session) otex)
+             (generix.overview:overview-compute-layout ov eng ox oy ow oh))
+           (when (and moved (not resized))
+             (generix.overview:overview-compute-layout ov eng ox oy ow oh))
+           (when (or resized moved
+                     (/= (aref r 2) ow) (/= (aref r 3) oh))
+             (setf (aref r 0) (float ox 1.0f0)
+                   (aref r 1) (float oy 1.0f0)
+                   (aref r 2) (float ow 1.0f0)
+                   (aref r 3) (float oh 1.0f0)))
+           (setf (engine-overview-texture eng) otex)
+           (when primary-idx
+             (setf (aref (engine-output-overview-textures eng) primary-idx) otex))
+           ;; Reconcile per-output secondary Mission Control dim covers (HiDPI physical resolution).
+           (unless (and (not force) (not resized)
+                        (%overview-secondary-current-p session eng primary-id ogen tgen sel-act shown))
+             (let* ((backings (%session-overview-outputs session))
+                    (outputs (engine-outputs eng))
+                    (otexs (engine-output-overview-textures eng))
+                    (n (engine-output-count eng))
+                    (visual-dirty (or force
+                                      (/= (%session-overview-secondary-theme-gen session) tgen)
+                                      (not (eq (%session-overview-secondary-activity session) sel-act))
+                                      (/= (%session-overview-secondary-zoom session) shown))))
+               (dolist (ob backings)
+                 (setf (ob-seen-p ob) nil))
+               (dotimes (i n)
+                 (let ((o (the output-entry (svref outputs i))))
+                   (cond
+                     ((not (output-entry-active-p o))
+                      (setf (aref otexs i) +hal-handle-null+))
+                     ((= (output-entry-id o) primary-id)
+                      (setf (aref otexs i) otex))
+                     (t
+                      (let* ((oid (output-entry-id o))
+                             (sow (max 64 (output-entry-width o)))
+                             (soh (max 64 (output-entry-height o)))
+                             (sfp (output-entry-scale-fp o))
+                             (clamped-sfp (%output-clamped-scale-fp o))
+                             (ob (%find-output-backing backings oid)))
+                        (unless ob
+                          (setf ob (make-output-backing :output-id oid))
+                          (push ob backings))
+                        (setf (ob-seen-p ob) t)
+                        (multiple-value-bind (sc stex recreated-p)
+                            (ensure-overlay-surface backend (ob-canvas ob) (ob-texture ob)
+                                                    sow soh clamped-sfp)
+                          (when recreated-p
+                            (setf (ob-canvas ob) sc
+                                  (ob-texture ob) stex))
+                          (let ((need-render (or visual-dirty recreated-p
+                                                 (/= (ob-logical-w ob) sow)
+                                                 (/= (ob-logical-h ob) soh)
+                                                 (/= (ob-scale-fp ob) sfp)
+                                                 (/= (ob-theme-gen ob) tgen))))
+                            (when need-render
+                              (generix.overview:overview-render-secondary-cover ov sc th)
+                              (upload-overlay-surface backend stex sc)
+                              (setf (ob-logical-w ob) sow
+                                    (ob-logical-h ob) soh
+                                    (ob-scale-fp ob) sfp
+                                    (ob-theme-gen ob) tgen
+                                    changed t)))
+                          (setf (aref otexs i) stex)))))))
+               (multiple-value-bind (kept reaped-p) (%reap-unseen-backings backend backings)
+                 (when reaped-p (setf changed t))
+                 (setf (%session-overview-outputs session) kept
+                       (%session-overview-output-gen session) ogen
+                       (%session-overview-secondary-zoom session) shown
+                       (%session-overview-secondary-activity session) sel-act
+                       (%session-overview-secondary-theme-gen session) tgen))))
+           (unless (%session-overview-emit-closure session)
+             (setf (%session-overview-emit-closure session)
+                   (lambda (engine sap off)
+                     (%overview-emit-frame session engine sap off))))
+           (setf generix.tier1:*overview-emit-fn* (%session-overview-emit-closure session)
+                 (%session-overview-was-visible-p session) t)
+           (when (or force resized moved (generix.overview:overview-dirty-p ov))
+             (multiple-value-bind (_c dx dy dw dh)
+                 (generix.overview:overview-render-chrome ov eng cur-c th)
+               (declare (ignore _c))
                (cond
                  ((and (not resized) dx dy dw dh (zerop dw) (zerop dh))
                   nil)
                  ((and (not resized) dx dy dw dh (plusp dw) (plusp dh))
-                  (let* ((hi-p (> sfp +canvas-scale-fp-one+))
-                         (px (max 0 (min pw (if hi-p (canvas-scale-px dx sfp) dx))))
-                         (py (max 0 (min ph (if hi-p (canvas-scale-px dy sfp) dy))))
-                         (px1 (max px (min pw (if hi-p (canvas-scale-px (+ dx dw) sfp) (+ dx dw)))))
-                         (py1 (max py (min ph (if hi-p (canvas-scale-px (+ dy dh) sfp) (+ dy dh)))))
-                         (upw (- px1 px))
-                         (uph (- py1 py)))
-                    (when (and (plusp upw) (plusp uph))
-                      (backend-upload-texture backend (%session-overview-tex session)
-                                              px py upw uph
-                                              (sb-sys:sap+ (canvas-sap cur-c)
-                                                           (+ (* py stride) (* 4 px)))
-                                              stride)
-                      (setf changed t))))
+                  (when (upload-overlay-subrect backend otex cur-c dx dy dw dh)
+                    (setf changed t)))
                  (t
-                  (backend-upload-texture backend (%session-overview-tex session)
-                                          0 0 pw ph (canvas-sap cur-c) stride)
-                  (setf changed t))))))
-         (when changed
-           (engine-mark-dirty eng)
-           t)))
+                  (upload-overlay-surface backend otex cur-c)
+                  (setf changed t)))))
+           (when changed
+             (engine-mark-dirty eng)
+             t))))
       ((or (%session-overview-was-visible-p session)
            (%session-overview-outputs session))
        (setf (%session-overview-was-visible-p session) nil)
@@ -777,44 +804,43 @@ clear Tier 1 hook and release per-output textures on close (0 B GC idle)."
                 (backend (session-backend session))
                 (w (max 64 ow))
                 (h (max 64 oh))
-                (cur-c (%session-screenshot-overlay-canvas session))
-                (resized (or (null cur-c) (/= (canvas-width cur-c) w) (/= (canvas-height cur-c) h))))
-           (when resized
-             (when (/= (%session-screenshot-overlay-tex session) +hal-handle-null+)
-               (backend-destroy-texture backend (%session-screenshot-overlay-tex session)))
-             (when cur-c (destroy-rgba-canvas cur-c))
-             (setf cur-c (make-rgba-canvas w h)
-                   (%session-screenshot-overlay-canvas session) cur-c
-                   (%session-screenshot-overlay-tex session) (backend-create-texture backend w h)))
-           (let ((r (%session-screenshot-overlay-rect session)))
-             (when (or resized
-                       (/= (aref r 0) ox) (/= (aref r 1) oy)
-                       (/= (aref r 2) w) (/= (aref r 3) h))
-               (setf (aref r 0) (float ox 1.0f0)
-                     (aref r 1) (float oy 1.0f0)
-                     (aref r 2) (float w 1.0f0)
-                     (aref r 3) (float h 1.0f0))))
-           (unless (%session-screenshot-overlay-emit-closure session)
-             (setf (%session-screenshot-overlay-emit-closure session)
-                   (lambda (engine sap off)
-                     (declare (ignore engine))
-                     (let ((state (session-screenshot-overlay session))
-                           (tex (%session-screenshot-overlay-tex session)))
-                       (when (and (generix.screenshot-overlay:screenshot-overlay-active-p state)
-                                  (/= tex +hal-handle-null+))
-                         (let ((rect (%session-screenshot-overlay-rect session)))
-                           (frame-buffer-emit-textured-quad sap off tex
-                                                            (aref rect 0) (aref rect 1)
-                                                            (aref rect 2) (aref rect 3)))
-                         t)))))
-           (setf generix.tier1:*screenshot-overlay-emit-fn* (%session-screenshot-overlay-emit-closure session)
-                 (%session-screenshot-overlay-was-active-p session) t)
-           (when (or force resized (generix.screenshot-overlay:screenshot-overlay-dirty-p ov))
-             (generix.screenshot-overlay:screenshot-overlay-render ov cur-c (active-theme))
-             (backend-upload-texture backend (%session-screenshot-overlay-tex session)
-                                     0 0 w h (canvas-sap cur-c) (* w 4))
-             (engine-mark-dirty eng)
-             t))))
+                (sfp (%output-scale-fp-at eng ox oy)))
+           (multiple-value-bind (cur-c stex resized)
+               (ensure-overlay-surface backend
+                                       (%session-screenshot-overlay-canvas session)
+                                       (%session-screenshot-overlay-tex session)
+                                       w h sfp)
+             (when resized
+               (setf (%session-screenshot-overlay-canvas session) cur-c
+                     (%session-screenshot-overlay-tex session) stex))
+             (let ((r (%session-screenshot-overlay-rect session)))
+               (when (or resized
+                         (/= (aref r 0) ox) (/= (aref r 1) oy)
+                         (/= (aref r 2) w) (/= (aref r 3) h))
+                 (setf (aref r 0) (float ox 1.0f0)
+                       (aref r 1) (float oy 1.0f0)
+                       (aref r 2) (float w 1.0f0)
+                       (aref r 3) (float h 1.0f0))))
+             (unless (%session-screenshot-overlay-emit-closure session)
+               (setf (%session-screenshot-overlay-emit-closure session)
+                     (lambda (engine sap off)
+                       (declare (ignore engine))
+                       (let ((state (session-screenshot-overlay session))
+                             (tex (%session-screenshot-overlay-tex session)))
+                         (when (and (generix.screenshot-overlay:screenshot-overlay-active-p state)
+                                    (/= tex +hal-handle-null+))
+                           (let ((rect (%session-screenshot-overlay-rect session)))
+                             (frame-buffer-emit-textured-quad sap off tex
+                                                              (aref rect 0) (aref rect 1)
+                                                              (aref rect 2) (aref rect 3)))
+                           t)))))
+             (setf generix.tier1:*screenshot-overlay-emit-fn* (%session-screenshot-overlay-emit-closure session)
+                   (%session-screenshot-overlay-was-active-p session) t)
+             (when (or force resized (generix.screenshot-overlay:screenshot-overlay-dirty-p ov))
+               (generix.screenshot-overlay:screenshot-overlay-render ov cur-c (active-theme))
+               (upload-overlay-surface backend stex cur-c)
+               (engine-mark-dirty eng)
+               t)))))
       ((%session-screenshot-overlay-was-active-p session)
        (setf (%session-screenshot-overlay-was-active-p session) nil)
        (when (eq generix.tier1:*screenshot-overlay-emit-fn* (%session-screenshot-overlay-emit-closure session))
@@ -840,12 +866,13 @@ clear Tier 1 hook and release per-output textures on close (0 B GC idle)."
              (bx (floor (- w bw) 2))
              (by (floor (- h bh) 2)))
         (canvas-fill-rect canvas (+ bx 6) (+ by 6) bw bh #x06080CFF)
-        (canvas-fill-bevel-rect canvas bx by bw bh
-                                (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                                :bevel 2)
-        (canvas-fill-bevel-rect canvas (+ bx 4) (+ by 4) (- bw 8) (- bh 8)
-                                (bevel-ramp-base ar) (bevel-ramp-hi ar) (bevel-ramp-lo ar)
-                                :bevel 1)
+        (canvas-fill-rect canvas (- bx 1) (- by 1) (+ bw 2) (+ bh 2) (theme-hairline theme))
+        (theme-paint-bevel canvas bx by bw bh
+                           (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                           :bevel 2 :hairline-p nil)
+        (theme-paint-bevel canvas (+ bx 4) (+ by 4) (- bw 8) (- bh 8)
+                           (bevel-ramp-base ar) (bevel-ramp-hi ar) (bevel-ramp-lo ar)
+                           :bevel 1 :accent-top-rgba (bevel-ramp-hi ar))
         (canvas-draw-text canvas text
                           (+ bx (max 12 (floor (- bw tw) 2)))
                           (+ by 14)
@@ -948,40 +975,34 @@ clear Tier 1 hook and release per-output textures on close (0 B GC idle)."
                       (setf ob (make-output-backing :output-id oid))
                       (push ob backings))
                     (setf (ob-seen-p ob) t)
-                    (let* ((cur-c (ob-canvas ob))
-                           (need-alloc (or (null cur-c)
-                                           (= (ob-texture ob) +hal-handle-null+)
-                                           (/= (canvas-width cur-c) pw)
-                                           (/= (canvas-height cur-c) ph)))
-                           (need-render (or force need-alloc
-                                            (and is-primary lock-dirty)
-                                            (/= (ob-logical-w ob) lw)
-                                            (/= (ob-logical-h ob) lh)
-                                            (/= (ob-scale-fp ob) sfp)
-                                            (/= (ob-theme-gen ob) tgen)
-                                            (not (eq (ob-primary-p ob) is-primary)))))
-                      (when need-alloc
-                        (%free-output-backing backend ob)
-                        (setf cur-c (make-rgba-canvas pw ph)
-                              (ob-canvas ob) cur-c
-                              (ob-texture ob) (backend-create-texture backend pw ph)))
-                      (when need-render
-                        (if is-primary
-                            (render-lock-screen cur-c (length (%session-lock-input session))
-                                                (%session-lock-status session))
-                            (%render-secondary-lock-cover cur-c th))
-                        (backend-upload-texture backend (ob-texture ob)
-                                                0 0 pw ph (canvas-sap cur-c) (* pw 4))
-                        (setf (ob-logical-w ob) lw
-                              (ob-logical-h ob) lh
-                              (ob-scale-fp ob) sfp
-                              (ob-theme-gen ob) tgen
-                              (ob-primary-p ob) is-primary
-                              changed t))
-                      (setf (aref ltexs i) (ob-texture ob))
-                      (when (or is-primary (= primary-tex +hal-handle-null+))
-                        (setf primary-canvas (ob-canvas ob)
-                              primary-tex (ob-texture ob)))))))))
+                    (multiple-value-bind (cur-c ltex recreated-p)
+                        (ensure-overlay-surface backend (ob-canvas ob) (ob-texture ob) pw ph)
+                      (when recreated-p
+                        (setf (ob-canvas ob) cur-c
+                              (ob-texture ob) ltex))
+                      (let ((need-render (or force recreated-p
+                                             (and is-primary lock-dirty)
+                                             (/= (ob-logical-w ob) lw)
+                                             (/= (ob-logical-h ob) lh)
+                                             (/= (ob-scale-fp ob) sfp)
+                                             (/= (ob-theme-gen ob) tgen)
+                                             (not (eq (ob-primary-p ob) is-primary)))))
+                        (when need-render
+                          (if is-primary
+                              (render-lock-screen cur-c (length (%session-lock-input session))
+                                                  (%session-lock-status session))
+                              (%render-secondary-lock-cover cur-c th))
+                          (upload-overlay-surface backend ltex cur-c)
+                          (setf (ob-logical-w ob) lw
+                                (ob-logical-h ob) lh
+                                (ob-scale-fp ob) sfp
+                                (ob-theme-gen ob) tgen
+                                (ob-primary-p ob) is-primary
+                                changed t))
+                        (setf (aref ltexs i) ltex)
+                        (when (or is-primary (= primary-tex +hal-handle-null+))
+                          (setf primary-canvas cur-c
+                                primary-tex ltex)))))))))
            ;; Fallback when no output entries are registered yet.
            (when (zerop active-n)
              (let* ((lw (max 320 (engine-output-width eng)))
@@ -991,27 +1012,21 @@ clear Tier 1 hook and release per-output textures on close (0 B GC idle)."
                               (push fresh backings)
                               fresh))))
                (setf (ob-seen-p ob) t)
-               (let* ((cur-c (ob-canvas ob))
-                      (need-alloc (or (null cur-c)
-                                      (= (ob-texture ob) +hal-handle-null+)
-                                      (/= (canvas-width cur-c) lw)
-                                      (/= (canvas-height cur-c) lh))))
-                 (when need-alloc
-                   (%free-output-backing backend ob)
-                   (setf cur-c (make-rgba-canvas lw lh)
-                         (ob-canvas ob) cur-c
-                         (ob-texture ob) (backend-create-texture backend lw lh)))
+               (multiple-value-bind (cur-c ltex recreated-p)
+                   (ensure-overlay-surface backend (ob-canvas ob) (ob-texture ob) lw lh)
+                 (when recreated-p
+                   (setf (ob-canvas ob) cur-c
+                         (ob-texture ob) ltex))
                  (render-lock-screen cur-c (length (%session-lock-input session))
                                      (%session-lock-status session))
-                 (backend-upload-texture backend (ob-texture ob)
-                                         0 0 lw lh (canvas-sap cur-c) (* lw 4))
+                 (upload-overlay-surface backend ltex cur-c)
                  (setf (ob-logical-w ob) lw
                        (ob-logical-h ob) lh
                        (ob-scale-fp ob) +output-scale-fp-one+
                        (ob-theme-gen ob) tgen
                        (ob-primary-p ob) t
                        primary-canvas cur-c
-                       primary-tex (ob-texture ob)
+                       primary-tex ltex
                        changed t))))
            (multiple-value-bind (kept reaped-p) (%reap-unseen-backings backend backings)
              (when reaped-p (setf changed t))
@@ -1097,79 +1112,64 @@ and any open pop-up subpanel drawer."
              (previous-auto (getf (engine-ext eng) :front-panel-auto-hide))
              (visible (panel-reveal-height session fp fp-x (+ fp-y fp-h) fp-w fp-h))
              (rect (engine-front-panel-rect eng))
-             (moved (or (/= (aref rect 0) fp-x) (/= (+ (aref rect 1) (aref rect 3)) (+ fp-y fp-h))))
-             (cur-c (%session-front-panel-canvas session))
-             (size-changed (or (null cur-c)
-                               (/= (canvas-width cur-c) fp-w)
-                               (/= (canvas-height cur-c) fp-h)
-                               (/= (canvas-scale-fp cur-c) sfp))))
-        (when size-changed
-          (when (/= (%session-front-panel-tex session) +hal-handle-null+)
-            (backend-destroy-texture backend (%session-front-panel-tex session)))
-          (when cur-c (destroy-rgba-canvas cur-c))
-          (setf cur-c (make-rgba-canvas fp-w fp-h :scale-fp sfp)
-                (%session-front-panel-canvas session) cur-c
-                (%session-front-panel-tex session)
-                (backend-create-texture backend (canvas-pixel-width cur-c) (canvas-pixel-height cur-c))
-                (engine-front-panel-texture eng) (%session-front-panel-tex session)
-                (generix.front-panel::front-cache fp) nil
-                (front-panel-dirty-p fp) t))
-        (setf (engine-front-panel-texture eng)
-              (if (zerop visible) +hal-handle-null+ (%session-front-panel-tex session)))
-        (when (or size-changed moved (/= visible (aref rect 3)))
-          (let ((r rect))
-            (setf (aref r 0) (float fp-x 1.0f0)
-                  (aref r 1) (float (+ fp-y (- fp-h visible)) 1.0f0)
-                  (aref r 2) (float fp-w 1.0f0)
-                  (aref r 3) (float visible 1.0f0))))
-        (unless (eq previous-auto (getf (engine-ext eng) :front-panel-auto-hide))
-          (engine-reconfigure-surfaces eng))
-        (when (and (plusp visible) (or force size-changed moved (generix.front-panel::panel-needs-paint-p fp)))
-          (front-panel-sample-telemetry fp eng)
-          (render-motif-front-panel cur-c eng fp fp-x fp-y)
-          (backend-upload-texture backend (%session-front-panel-tex session)
-                                  0 0 (canvas-pixel-width cur-c) (canvas-pixel-height cur-c)
-                                  (canvas-sap cur-c) (canvas-stride cur-c))
-          (engine-mark-dirty eng))
-        ;; Pop-up subpanel drawer above Front Panel
-        (let ((drawer (front-panel-open-drawer fp)))
-          (if drawer
-              (let* ((sw 196)
-                     (sh (drawer-height drawer))
-                     (sx (max (+ fp-x 8) (min (- (+ fp-x fp-w) sw 8) (front-panel-drawer-anchor-x fp))))
-                     (sy (max (+ (if output (output-entry-y output) 0) 8) (- fp-y sh 2)))
-                     (sc (%session-subpanel-canvas session)))
-                (when (and sc (or (/= sw (canvas-width sc))
-                                  (/= sh (canvas-height sc))
-                                  (/= (canvas-scale-fp sc) sfp)))
-                  (backend-destroy-texture backend (%session-subpanel-tex session))
-                  (destroy-rgba-canvas sc)
-                  (setf sc nil
-                        (%session-subpanel-canvas session) nil
-                        (%session-subpanel-tex session) +hal-handle-null+
-                        (engine-subpanel-texture eng) +hal-handle-null+))
-                (when (null sc)
-                  (setf sc (make-rgba-canvas sw sh :scale-fp sfp)
-                        (%session-subpanel-canvas session) sc
-                        (%session-subpanel-tex session)
-                        (backend-create-texture backend (canvas-pixel-width sc) (canvas-pixel-height sc))))
-                (when (or force size-changed moved (generix.front-panel::panel-needs-paint-p fp)
-                          (= (engine-subpanel-texture eng) +hal-handle-null+))
-                  (render-front-panel-subpanel sc fp sx sy :editor-win (session-editor-win session))
-                  (backend-upload-texture backend (%session-subpanel-tex session)
-                                          0 0 (canvas-pixel-width sc) (canvas-pixel-height sc)
-                                          (canvas-sap sc) (canvas-stride sc))
-                  (setf (engine-subpanel-texture eng) (%session-subpanel-tex session))
-                  (let ((r (engine-subpanel-rect eng)))
-                    (setf (aref r 0) (float sx 1.0f0)
-                          (aref r 1) (float sy 1.0f0)
-                          (aref r 2) (float sw 1.0f0)
-                          (aref r 3) (float sh 1.0f0)))
-                  (engine-mark-dirty eng)))
-              (when (/= (engine-subpanel-texture eng) +hal-handle-null+)
-                (setf (engine-subpanel-texture eng) +hal-handle-null+
-                      (front-panel-subpanel-hit-boxes fp) nil)
-                (engine-mark-dirty eng))))))))
+             (moved (or (/= (aref rect 0) fp-x) (/= (+ (aref rect 1) (aref rect 3)) (+ fp-y fp-h)))))
+        (multiple-value-bind (cur-c fp-tex size-changed)
+            (ensure-overlay-surface backend
+                                    (%session-front-panel-canvas session)
+                                    (%session-front-panel-tex session)
+                                    fp-w fp-h sfp)
+          (when size-changed
+            (setf (%session-front-panel-canvas session) cur-c
+                  (%session-front-panel-tex session) fp-tex
+                  (engine-front-panel-texture eng) fp-tex
+                  (generix.front-panel::front-cache fp) nil
+                  (front-panel-dirty-p fp) t))
+          (setf (engine-front-panel-texture eng)
+                (if (zerop visible) +hal-handle-null+ fp-tex))
+          (when (or size-changed moved (/= visible (aref rect 3)))
+            (let ((r rect))
+              (setf (aref r 0) (float fp-x 1.0f0)
+                    (aref r 1) (float (+ fp-y (- fp-h visible)) 1.0f0)
+                    (aref r 2) (float fp-w 1.0f0)
+                    (aref r 3) (float visible 1.0f0))))
+          (unless (eq previous-auto (getf (engine-ext eng) :front-panel-auto-hide))
+            (engine-reconfigure-surfaces eng))
+          (when (and (plusp visible) (or force size-changed moved (generix.front-panel::panel-needs-paint-p fp)))
+            (front-panel-sample-telemetry fp eng)
+            (render-motif-front-panel cur-c eng fp fp-x fp-y)
+            (upload-overlay-surface backend fp-tex cur-c)
+            (engine-mark-dirty eng))
+          ;; Pop-up subpanel drawer above Front Panel
+          (let ((drawer (front-panel-open-drawer fp)))
+            (if drawer
+                (let* ((sw 196)
+                       (sh (drawer-height drawer))
+                       (sx (max (+ fp-x 8) (min (- (+ fp-x fp-w) sw 8) (front-panel-drawer-anchor-x fp))))
+                       (sy (max (+ (if output (output-entry-y output) 0) 8) (- fp-y sh 2))))
+                  (multiple-value-bind (sc stex sub-resized)
+                      (ensure-overlay-surface backend
+                                              (%session-subpanel-canvas session)
+                                              (%session-subpanel-tex session)
+                                              sw sh sfp)
+                    (when sub-resized
+                      (setf (%session-subpanel-canvas session) sc
+                            (%session-subpanel-tex session) stex
+                            (engine-subpanel-texture eng) +hal-handle-null+))
+                    (when (or force size-changed sub-resized moved (generix.front-panel::panel-needs-paint-p fp)
+                              (= (engine-subpanel-texture eng) +hal-handle-null+))
+                      (render-front-panel-subpanel sc fp sx sy :editor-win (session-editor-win session))
+                      (upload-overlay-surface backend stex sc)
+                      (setf (engine-subpanel-texture eng) stex)
+                      (let ((r (engine-subpanel-rect eng)))
+                        (setf (aref r 0) (float sx 1.0f0)
+                              (aref r 1) (float sy 1.0f0)
+                              (aref r 2) (float sw 1.0f0)
+                              (aref r 3) (float sh 1.0f0)))
+                      (engine-mark-dirty eng))))
+                (when (/= (engine-subpanel-texture eng) +hal-handle-null+)
+                  (setf (engine-subpanel-texture eng) +hal-handle-null+
+                        (front-panel-subpanel-hit-boxes fp) nil)
+                  (engine-mark-dirty eng)))))))))
 
 (defstruct tab-strip output-id canvas texture)
 
@@ -1195,14 +1195,19 @@ and any open pop-up subpanel drawer."
                        (w (max 1 (- width gap gap))) (h +tab-bar-height+)
                        (sfp (%output-clamped-scale-fp output))
                        (old (find id cache :key #'tab-strip-output-id))
-                       (strip (if (and old (= w (canvas-width (tab-strip-canvas old)))
-                                       (= sfp (canvas-scale-fp (tab-strip-canvas old))))
-                                  old
-                                  (let ((c (make-rgba-canvas w h :scale-fp sfp)))
-                                    (make-tab-strip :output-id id :canvas c
-                                                    :texture (backend-create-texture backend
-                                                                                     (canvas-pixel-width c)
-                                                                                     (canvas-pixel-height c))))))
+                       (strip (if old
+                                  (multiple-value-bind (c tex recreated-p)
+                                      (ensure-overlay-surface backend
+                                                              (tab-strip-canvas old)
+                                                              (tab-strip-texture old)
+                                                              w h sfp)
+                                    (when recreated-p
+                                      (setf (tab-strip-canvas old) c
+                                            (tab-strip-texture old) tex))
+                                    old)
+                                  (multiple-value-bind (c tex)
+                                      (ensure-overlay-surface backend nil +hal-handle-null+ w h sfp)
+                                    (make-tab-strip :output-id id :canvas c :texture tex))))
                        (canvas (tab-strip-canvas strip)) (texture (tab-strip-texture strip))
                        (view (generix.tier1::copy-tier1-engine eng)))
                   (setf (engine-focused-surface-id view)
@@ -1210,9 +1215,7 @@ and any open pop-up subpanel drawer."
                   (let ((*tab-bar-hit-boxes* nil))
                     (render-motif-tab-bar canvas view tx ty)
                     (setf boxes (nconc *tab-bar-hit-boxes* boxes)))
-                  (backend-upload-texture backend texture
-                                          0 0 (canvas-pixel-width canvas) (canvas-pixel-height canvas)
-                                          (canvas-sap canvas) (canvas-stride canvas))
+                  (upload-overlay-surface backend texture canvas)
                   (push strip next)
                   (push (list texture (float tx 1f0) (float ty 1f0) (float w 1f0) (float h 1f0)) quads)))))))
       (dolist (strip cache) (unless (member strip next) (free-tab-strip session strip)))
@@ -1237,40 +1240,32 @@ and any open pop-up subpanel drawer."
                (h (if (surface-shaded-p entry) (surface-visible-height entry) (max 48 (surface-entry-height entry))))
                (sfp (generix.windows::%output-scale-fp-for-id eng (surface-entry-output-id entry)))
                (cur-c (surface-entry-chrome-canvas entry))
-               (need-resize (or (null cur-c)
-                                (= (surface-entry-chrome-texture-id entry) +hal-handle-null+)
+               (cur-t (surface-entry-chrome-texture-id entry))
+               (need-resize (or (not (%surface-matches-p cur-c cur-t w h sfp))
                                 (/= (surface-entry-chrome-w entry) w)
-                                (/= (surface-entry-chrome-h entry) h)
-                                (/= (canvas-scale-fp cur-c) sfp))))
+                                (/= (surface-entry-chrome-h entry) h))))
           (when (or force need-resize (surface-entry-chrome-dirty-p entry))
-            (when need-resize
-              (when (/= (surface-entry-chrome-texture-id entry) +hal-handle-null+)
-                (backend-destroy-texture backend (surface-entry-chrome-texture-id entry)))
-              (when cur-c
-                (destroy-rgba-canvas cur-c))
-              (let ((fresh (make-rgba-canvas w h :scale-fp sfp)))
+            (multiple-value-bind (c ctex recreated-p)
+                (ensure-overlay-surface backend cur-c cur-t w h sfp)
+              (when (or recreated-p need-resize)
                 (setf (getf (surface-entry-ext entry) :free-canvas) 'destroy-rgba-canvas
-                      (surface-entry-chrome-canvas entry) fresh
-                      (surface-entry-chrome-texture-id entry)
-                      (backend-create-texture backend (canvas-pixel-width fresh) (canvas-pixel-height fresh))
+                      (surface-entry-chrome-canvas entry) c
+                      (surface-entry-chrome-texture-id entry) ctex
                       (surface-entry-chrome-w entry) w
-                      (surface-entry-chrome-h entry) h)))
-            (let ((c (surface-entry-chrome-canvas entry))
-                  (sid (surface-entry-id entry)))
-              (multiple-value-bind (cx cy cw ch menu title zoom close)
-                  (draw-window-frame th c w (max 48 (surface-entry-height entry))
-                                 (let ((ttl (surface-entry-title entry)))
-                                   (if (> (length ttl) 0) ttl (surface-entry-app-id entry)))
-                                 :focused-p (= sid foc-id)
-                                 :hovered-p (= sid hl-id)
-                                 :floating-p (surface-entry-floating-p entry))
-                (declare (ignore cx cy cw ch title))
-                (setf (getf (surface-entry-ext entry) :gadgets) (list menu zoom close)))
-              (backend-upload-texture backend (surface-entry-chrome-texture-id entry)
-                                      0 0 (canvas-pixel-width c) (canvas-pixel-height c)
-                                      (canvas-sap c) (canvas-stride c))
-              (setf (surface-entry-chrome-dirty-p entry) nil
-                    changed t))))))
+                      (surface-entry-chrome-h entry) h))
+              (let ((sid (surface-entry-id entry)))
+                (multiple-value-bind (cx cy cw ch menu title zoom close)
+                    (draw-window-frame th c w (max 48 (surface-entry-height entry))
+                                   (let ((ttl (surface-entry-title entry)))
+                                     (if (> (length ttl) 0) ttl (surface-entry-app-id entry)))
+                                   :focused-p (= sid foc-id)
+                                   :hovered-p (= sid hl-id)
+                                   :floating-p (surface-entry-floating-p entry))
+                  (declare (ignore cx cy cw ch title))
+                  (setf (getf (surface-entry-ext entry) :gadgets) (list menu zoom close)))
+                (upload-overlay-surface backend ctex c)
+                (setf (surface-entry-chrome-dirty-p entry) nil
+                      changed t)))))))
     (when changed (engine-mark-dirty eng))
     changed))
 
@@ -1513,10 +1508,12 @@ unified foreign Wayland SSD frames, and native Lisp windows."
     (when (%sync-backdrop session :force force)
       (setf changed t))
     (when (/= (engine-top-bar-texture eng) +hal-handle-null+)
-      (let ((tc (session-top-bar-canvas session))
-            (panel-out (engine-panel-output eng)))
-        (when (and tc (/= (canvas-scale-fp tc) (%output-clamped-scale-fp panel-out)))
-          (%resize-top-bar session (if panel-out (output-entry-width panel-out) (canvas-width tc)))))
+      (let* ((tc (session-top-bar-canvas session))
+             (panel-out (engine-panel-output eng))
+             (tw (if panel-out (output-entry-width panel-out) (if tc (canvas-width tc) (engine-output-width eng))))
+             (sfp (%output-clamped-scale-fp panel-out)))
+        (unless (%surface-matches-p tc (session-top-bar-tex session) (max 1 tw) 24 sfp)
+          (%resize-top-bar session tw)))
       (let ((text (generix.front-panel::sample-top-bar-segments)))
         (unless (eq text (session-segment-text session))
           (setf (session-segment-text session) text (session-top-bar-dirty-p session) t))))
@@ -1527,10 +1524,7 @@ unified foreign Wayland SSD frames, and native Lisp windows."
       (setf *top-bar-hit-boxes* nil)
       (let ((tc (session-top-bar-canvas session))
             (generix.front-panel::*compose-top-widgets* #'generix.bar-widgets:render-top-bar-widgets))
-        (backend-upload-texture (session-backend session)
-                                (session-top-bar-tex session)
-                                0 0 (canvas-pixel-width tc) (canvas-pixel-height tc)
-                                (canvas-sap tc) (canvas-stride tc)))
+        (upload-overlay-surface (session-backend session) (session-top-bar-tex session) tc))
       ;; The bar and its upload hook produce canvas-local hit boxes.
       (let* ((r (engine-top-bar-rect eng)) (dx (round (aref r 0))) (dy (round (aref r 1))))
         (dolist (box *top-bar-hit-boxes*)
@@ -1576,11 +1570,19 @@ unified foreign Wayland SSD frames, and native Lisp windows."
             (setf (session-last-surface-count session) active-n
                   (hud-dirty-p hud) t))
           (when (and (not (quit-confirmation-p session)) (or force (hud-dirty-p hud)))
-            (render-genera-hud canvas eng
-                               :display-name (session-display-name session)
-                               :hud hud)
-            (backend-upload-texture (session-backend session)
-                                    (session-overlay-tex session)
-                                    0 0 (canvas-pixel-width canvas) (canvas-pixel-height canvas)
-                                    (canvas-sap canvas) (canvas-stride canvas))
-            t)))))
+            (let* ((backend (session-backend session))
+                   (r (engine-overlay-rect eng))
+                   (w (if canvas (canvas-width canvas) (max 64 (round (aref r 2)))))
+                   (h (if canvas (canvas-height canvas) (max 64 (round (aref r 3)))))
+                   (sfp (%output-scale-fp-at eng (round (aref r 0)) (round (aref r 1)))))
+              (multiple-value-bind (c otex recreated-p)
+                  (ensure-overlay-surface backend canvas (session-overlay-tex session) w h sfp)
+                (when recreated-p
+                  (setf (session-canvas session) c
+                        (session-overlay-tex session) otex
+                        (engine-overlay-texture eng) otex))
+                (render-genera-hud c eng
+                                   :display-name (session-display-name session)
+                                   :hud hud)
+                (upload-overlay-surface backend otex c)
+                t)))))))
