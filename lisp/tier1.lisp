@@ -164,15 +164,109 @@
   (export '(surface-client-decorated-p surface-shaded-p surface-visible-height surface-render-height surface-render-y
             engine-chrome-jewel-p engine-jewel-accent-rgba engine-swap-flash-rect engine-swap-flash-rgba
             bsp-layout engine-set-bsp-ratio *overview-emit-fn* *screenshot-overlay-emit-fn*
+            *litho-overlay-emit-fn* *target-light-rects* *target-light-count*
+            clear-target-light-rects add-target-light-rect target-light-count
             *floating-shadow-params-fn* *tiled-shadow-enabled* *litho-min-window-gap* engine-drain-events)))
 
 (defvar *overview-emit-fn* nil
   "Optional zero-cons callback (FN ENGINE FBUF-SAP OFF-OPS) invoked after backdrop emission
 to render Mission Control / Exposé chrome and live scaled thumbnails in place of desktop windows.")
 
+(defvar *litho-overlay-emit-fn* nil
+  "Optional zero-cons callback (FN ENGINE FBUF-SAP OFF-OPS) invoked after desktop emission
+and right before *SCREENSHOT-OVERLAY-EMIT-FN* to render Chroma Lithograph overlays
+(X-Ray structural blueprint + Presentation Hover Peek card).")
+
 (defvar *screenshot-overlay-emit-fn* nil
   "Optional zero-cons callback (FN ENGINE FBUF-SAP OFF-OPS) invoked after desktop emission
 to render the compositor-native screenshot region capture overlay above all windows and chrome.")
+
+(defvar *target-light-rects*
+  (make-array (* 32 5) :element-type 'fixnum :initial-element 0)
+  "Pre-allocated flat fixnum table of up to 32 target-lighting rectangles (x y w h rgba) for 0 B GC.")
+(declaim (type (simple-array fixnum (160)) *target-light-rects*))
+
+(defvar *target-light-count* 0
+  "Active count of compositor target-lighting rectangles (0..32).")
+(declaim (type fixnum *target-light-count*))
+
+(defun clear-target-light-rects ()
+  "Clear all active compositor target-lighting highlights (0 B GC)."
+  (setf *target-light-count* 0)
+  nil)
+
+(defun target-light-count ()
+  "Return the number of active compositor target-lighting rectangles (0 B GC)."
+  *target-light-count*)
+
+(defun add-target-light-rect (x y w h rgba)
+  "Append target-lighting rect (X Y W H RGBA) to the pre-allocated table if < 32 entries (0 B GC)."
+  (let ((idx *target-light-count*))
+    (declare (type fixnum idx))
+    (when (< idx 32)
+      (let ((ix (if (typep x 'fixnum) (the fixnum x) (the fixnum (truncate x))))
+            (iy (if (typep y 'fixnum) (the fixnum y) (the fixnum (truncate y))))
+            (iw (if (typep w 'fixnum) (the fixnum w) (the fixnum (truncate w))))
+            (ih (if (typep h 'fixnum) (the fixnum h) (the fixnum (truncate h))))
+            (col (if (typep rgba 'fixnum)
+                     (logand (the fixnum rgba) #xFFFFFFFF)
+                     (if (integerp rgba) (logand rgba #xFFFFFFFF) 0)))
+            (rects *target-light-rects*))
+        (declare (type fixnum ix iy iw ih col)
+                 (type (simple-array fixnum (160)) rects))
+        (when (and (> iw 0) (> ih 0))
+          (let ((base (the fixnum (* idx 5))))
+            (declare (type fixnum base))
+            (setf (aref rects base) ix
+                  (aref rects (+ base 1)) iy
+                  (aref rects (+ base 2)) iw
+                  (aref rects (+ base 3)) ih
+                  (aref rects (+ base 4)) col
+                  *target-light-count* (1+ idx))
+            *target-light-count*))))))
+
+(defun %emit-target-lights (fbuf-sap off-ops)
+  "Emit crisp 2px glowing accent borders plus 3px bottom-right offset shadow bars (0 B GC)."
+  (declare (type sb-sys:system-area-pointer fbuf-sap)
+           (type (unsigned-byte 32) off-ops)
+           (optimize (speed 3) (safety 1)))
+  (let ((n *target-light-count*))
+    (declare (type fixnum n))
+    (when (> n 0)
+      (let ((rects *target-light-rects*)
+            (limit (if (> n 32) 32 n)))
+        (declare (type (simple-array fixnum (160)) rects)
+                 (type fixnum limit))
+        (dotimes (i limit)
+          (let* ((base (the fixnum (* i 5)))
+                 (rx (float (aref rects base) 1.0f0))
+                 (ry (float (aref rects (+ base 1)) 1.0f0))
+                 (rw (float (aref rects (+ base 2)) 1.0f0))
+                 (rh (float (aref rects (+ base 3)) 1.0f0))
+                 (raw-col (aref rects (+ base 4)))
+                 (col (the (unsigned-byte 32)
+                           (if (zerop raw-col) #xD44D28FF (logand raw-col #xFFFFFFFF)))))
+            (declare (type single-float rx ry rw rh)
+                     (type fixnum base raw-col)
+                     (type (unsigned-byte 32) col))
+            (when (and (> rw 0.0f0) (> rh 0.0f0))
+              ;; 3px bottom-right offset shadow bars (L-shaped, never occluding target interior)
+              (frame-buffer-emit-rect fbuf-sap off-ops
+                                      (+ rx 3.0f0) (+ ry rh) rw 3.0f0
+                                      :fill-rgba #x161614CC
+                                      :border-rgba 0
+                                      :border-w 0.0f0)
+              (frame-buffer-emit-rect fbuf-sap off-ops
+                                      (+ rx rw) (+ ry 3.0f0) 3.0f0 rh
+                                      :fill-rgba #x161614CC
+                                      :border-rgba 0
+                                      :border-w 0.0f0)
+              ;; Crisp 2px glowing vermilion/accent border around the target rect
+              (frame-buffer-emit-rect fbuf-sap off-ops
+                                      rx ry rw rh
+                                      :fill-rgba 0
+                                      :border-rgba col
+                                      :border-w 2.0f0))))))))
 
 (defvar *floating-shadow-offsets*
   (make-array 4 :element-type 'single-float
@@ -699,6 +793,10 @@ cleanly in true painter's order."
             (frame-buffer-emit-foreign-surface sap off (surface-entry-id fs) x y w h)
             (frame-buffer-emit-textured-quad sap off (surface-entry-texture-id fs) x y w h))
         (when (getf (engine-ext engine) :switcher) (%emit-overlay engine sap off))))
+    (when (plusp *target-light-count*)
+      (%emit-target-lights sap off))
+    (let ((litho-fn *litho-overlay-emit-fn*))
+      (when litho-fn (funcall litho-fn engine sap off)))
     (let ((ss-fn *screenshot-overlay-emit-fn*))
       (when ss-fn (funcall ss-fn engine sap off)))
     t))

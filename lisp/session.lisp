@@ -1045,6 +1045,31 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
   "Toggle one-shot inspection (Visual Probe compatibility command)."
   (toggle-inspection-mode obj))
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(toggle-xray-mode toggle-hover-peek)))
+
+(define-command toggle-xray-mode ((ignored presentation-object))
+    (:keybinding "Super-Shift-x")
+  "Toggle live Chroma Lithograph Structural X-Ray blueprint outlines and geometry tags."
+  (declare (ignore ignored))
+  (let ((on-p (generix.litho-overlays:toggle-xray-mode-state)))
+    (when *active-session*
+      (generix.litho-overlays:sync-litho-overlays *active-session*)
+      (engine-mark-dirty (session-engine *active-session*)))
+    on-p))
+
+(define-command toggle-hover-peek ((ignored presentation-object)) ()
+  "Toggle Chroma Lithograph Presentation Hover Peek cards on pointer dwell."
+  (declare (ignore ignored))
+  (let ((on-p (setf generix.litho-overlays:*hover-peek-enabled*
+                    (not generix.litho-overlays:*hover-peek-enabled*))))
+    (unless on-p
+      (generix.litho-overlays:dismiss-hover-peek)
+      (when *active-session*
+        (generix.litho-overlays:sync-litho-overlays *active-session*)
+        (engine-mark-dirty (session-engine *active-session*))))
+    on-p))
+
 (define-command eval-listener ((app presentation-object))
     (:keybinding "Return")
   "Evaluate the active Presentation Listener's input buffer."
@@ -1680,7 +1705,10 @@ presentation pills into scrollback."
     (#x41 #x73   screenshot-region-overlay nil)
     (#x41 #x53   screenshot-region-overlay nil)
     (#x40 #xFF61 screenshot-active-window nil)
-    (#x01 #xFF61 screenshot-full-screen nil)))
+    (#x01 #xFF61 screenshot-full-screen nil)
+    ;; Chroma Lithograph Structural X-Ray blueprint overlay (Super+Shift+X)
+    (#x41 #x78   toggle-xray-mode nil)
+    (#x41 #x58   toggle-xray-mode nil)))
 
 (define-command screenshot-region-overlay ((ignored presentation-object))
     (:keybinding "Print")
@@ -2003,6 +2031,9 @@ Preserves lazy XWayland under default :scaled mode (dpi=96) unless transitioning
     (setf *fault-observer* '%on-tier1-hook-fault)
     (setf (engine-input-callback engine)
           (lambda (kind a b c d &optional (e 0))
+            (when (or (and (eq kind :pointer-button) (= d 1))
+                      (and (eq kind :key) (= d +hal-key-pressed+)))
+              (generix.litho-overlays:dismiss-hover-peek))
             (%handle-session-input session kind a b c d e)))
     (backend-set-emergency-chord backend #x05 111)
     (backend-set-touchpad-tap backend (if (setting-value :touchpad-tap-to-click) 1 0))
@@ -2068,6 +2099,9 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
              (setf *fault-observer* '%on-tier1-hook-fault)
              (setf (engine-input-callback engine)
                    (lambda (kind a b c d &optional (e 0))
+                     (when (or (and (eq kind :pointer-button) (= d 1))
+                               (and (eq kind :key) (= d +hal-key-pressed+)))
+                       (generix.litho-overlays:dismiss-hover-peek))
                      (%handle-session-input session kind a b c d e)))
              (backend-set-emergency-chord backend #x05 111)
              (backend-set-touchpad-tap backend (if (setting-value :touchpad-tap-to-click) 1 0))
@@ -2232,6 +2266,7 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
     (%release-overview-resources session)
     (when (eq generix.tier1:*screenshot-overlay-emit-fn* (%session-screenshot-overlay-emit-closure session))
       (setf generix.tier1:*screenshot-overlay-emit-fn* nil))
+    (ignore-errors (generix.litho-overlays:release-litho-overlays (session-backend session)))
     (when (/= (%session-screenshot-overlay-tex session) +hal-handle-null+)
       (ignore-errors (backend-destroy-texture (session-backend session)
                                               (%session-screenshot-overlay-tex session))))
@@ -2360,7 +2395,8 @@ and commit to Tier 0 at most ONCE when scene or native pane state actually chang
                            ((or (%session-repeat-active-p session)
                                 (generix.motion:motion-any-active-p)
                                 (generix.overview:overview-visible-p (session-overview session))
-                                (%hot-corner-dwelling-p session))
+                                (%hot-corner-dwelling-p session)
+                                (generix.litho-overlays:litho-overlays-dwelling-p))
                             (min timeout-ms 16))
                            (t timeout-ms)))
     (when high-rate
@@ -2373,6 +2409,7 @@ and commit to Tier 0 at most ONCE when scene or native pane state actually chang
     (%step-overview session)
     (when (session-sync-hud session)
       (engine-mark-dirty eng))
+    (generix.litho-overlays:sync-litho-overlays session)
     (engine-tick eng :force-commit nil :drain-events nil)))
 
 (defun record-compositor-incident (session condition)
