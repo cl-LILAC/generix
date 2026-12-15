@@ -601,12 +601,12 @@ and return (VALUES pathname byte-count)."
 ;;; ---------------------------------------------------------------------------
 
 (defparameter *%rp-btn-labels*
-  #("NOP 1B" "NOP 3B" "RET" "LD A,$63" "REVERT ALL" "EXPORT IPS" "SEND->CODE"))
+  #("NOP 1B" "NOP 3B" "RET" "LD A,$63" "REVERT ALL" "EXPORT IPS" "SEND->CODE" "FREE CAVES" "DETOUR"))
 
 (defparameter *%rp-btn-widths*
-  #(58 58 42 74 88 86 90))
+  #(58 58 42 74 88 86 90 86 64))
 
-(defconstant +rp-btn-count+ 7)
+(defconstant +rp-btn-count+ 9)
 (defconstant +rp-row-height+ 20)
 (defconstant +rp-list-y+ 84)
 
@@ -819,7 +819,31 @@ live clickable patch ledger rows, IPS export, SEND->CODE, and 0-B idle allocatio
                                (length code))))
                (setf (%rp-cached-status node)
                      (format nil "Exported ~D chars of CHROMA patch Lisp"
-                             (length code))))))))
+                             (length code))))))
+        (7 ; FREE CAVES (Wave 8 Track 3)
+         (if (fboundp 'chroma-find-free-space)
+             (let ((caves (funcall 'chroma-find-free-space m :min-size 16 :max-results 4)))
+               (if caves
+                   (let ((c0 (first caves)))
+                     (setf (%rp-cached-status node)
+                           (format nil "Free caves: ~D found · Top: B~2,'0X:$~4,'0X (~D B, fill $~2,'0X)"
+                                   (length caves) (getf c0 :bank) (getf c0 :addr)
+                                   (getf c0 :size) (getf c0 :fill-byte))))
+                   (setf (%rp-cached-status node) "No contiguous >=16B free caves found in ROM")))
+             (setf (%rp-cached-status node) "Free-space scanner not loaded")))
+        (8 ; DETOUR (Wave 8 Track 3)
+         (if (fboundp 'chroma-install-detour-patch)
+             (let ((res (funcall 'chroma-install-detour-patch ledger m addr "(nop) (nop)"
+                                 :bank bank :mode :call
+                                 :label (format nil "Detour @ $~4,'0X" addr))))
+               (if (getf res :ok)
+                   (let ((cv (getf res :cave)))
+                     (setf (%rp-cached-status node)
+                           (format nil "Installed CALL detour $~4,'0X -> B~2,'0X:$~4,'0X (~D B)"
+                                   addr (getf cv :bank) (getf cv :addr) (getf res :payload-bytes))))
+                   (setf (%rp-cached-status node)
+                         (format nil "Detour failed: ~A" (or (getf res :reason) :error)))))
+             (setf (%rp-cached-status node) "Detour patcher not loaded")))))
     (setf (%rp-dirty-p node) t)
     (%rp-ensure-cache node)
     (generix.ui:ui-invalidate node)

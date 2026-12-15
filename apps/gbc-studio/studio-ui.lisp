@@ -31,17 +31,17 @@
 (defparameter *studio-view-modes* #(:debug :play :blinkenlights)
   "Ordered GBC Studio display modes: full debugger, expanded play view, and Blinkenlights live front panel.")
 
-(defparameter *studio-tabs* #(:cpu :vram :oam :memory :breaks :search :cdl)
-  "Ordered LAB inspector tab keywords matching the 7-tab UI-TAB-VIEW.")
+(defparameter *studio-tabs* #(:cpu :vram :oam :memory :breaks :search :cdl :diff)
+  "Ordered LAB inspector tab keywords matching the 8-tab UI-TAB-VIEW.")
 
-(defparameter *studio-tab-titles* '("CPU" "VRAM" "OAM" "Memory" "Breaks" "RAM" "CDL")
-  "Display titles for the 7 LAB inspector tabs.")
+(defparameter *studio-tab-titles* '("CPU" "VRAM" "OAM" "Memory" "Breaks" "RAM" "CDL" "DIFF")
+  "Display titles for the 8 LAB inspector tabs.")
 
-(defparameter *studio-make-tabs* #(:spr :pal :map :sfx :uge :data)
-  "Ordered MAKE toolkit tab keywords matching the 6-tab CHROMA maker deck.")
+(defparameter *studio-make-tabs* #(:cart :spr :pal :map :sfx :uge :data)
+  "Ordered MAKE toolkit tab keywords matching the 7-tab CHROMA maker deck.")
 
-(defparameter *studio-make-tab-titles* '("SPR" "PAL" "MAP/UI" "SFX" ".UGE" "DATA")
-  "Display titles for the 6 MAKE toolkit tabs.")
+(defparameter *studio-make-tab-titles* '("CART" "SPR" "PAL" "MAP/UI" "SFX" ".UGE" "DATA")
+  "Display titles for the 7 MAKE toolkit tabs.")
 
 (defparameter *studio-hack-tabs* #(:code :lift :patch :diff)
   "Ordered HACK ROM-hacking & disassembly tab keywords matching the 4-tab CHROMA hack deck.")
@@ -430,7 +430,7 @@
    (owns-machine-p      :initarg :owns-machine-p :initform nil :accessor %studio-owns-machine-p)
    (active-deck         :initarg :deck :initform :lab :accessor studio-deck)
    (active-tab          :initarg :active-tab :initform :cpu :accessor studio-active-tab)
-   (active-make-tab     :initarg :active-make-tab :initform :spr :accessor %studio-active-make-tab)
+   (active-make-tab     :initarg :active-make-tab :initform :cart :accessor %studio-active-make-tab)
    (active-hack-tab     :initarg :active-hack-tab :initform :code :accessor %studio-active-hack-tab)
    (selected-object     :initform nil :accessor studio-selected-object)
    (selected-tile-rect  :initform nil :accessor %studio-selected-tile-rect)
@@ -2137,9 +2137,13 @@ When SELECT is true (default), selects the hit live object on APP."
     (when (or force (and (eq (studio-view-mode app) :debug) (eq (studio-deck app) :lab) (eq (studio-active-tab app) :cdl)))
       (let ((cv (%studio-widget app :cdl-view)))
         (when cv (ui-invalidate cv))))
+    (when (or force (and (eq (studio-view-mode app) :debug) (eq (studio-deck app) :lab) (eq (studio-active-tab app) :diff)))
+      (let ((dv (%studio-widget app :state-diff-view)))
+        (when dv (ui-invalidate dv))))
     ;; Sync active MAKE tab when MAKE deck is visible
     (when (and (eq (studio-view-mode app) :debug) (eq (studio-deck app) :make))
       (let ((mk-id (case (%studio-active-make-tab app)
+                     (:cart :make-cart-view)
                      (:spr :make-spr-view)
                      (:pal :make-pal-view)
                      (:map :make-map-view)
@@ -3646,6 +3650,14 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                              (reg (make-instance 'ui-gbc-cdl-view
                                                                  :id :cdl-view :app app))
                                              (make-instance 'ui-label :text "CDL Lifter not loaded"))))))
+             ;; Tab 8: :diff (Live WRAM/VRAM/OAM State Snapshot Diff — Wave 8)
+             (tab-diff
+               (let ((cls (%chroma-sym "UI-CHROMA-STATE-DIFF-VIEW")))
+                 (reg (make-instance 'ui-vstack :id :tab-diff :padding 6 :gap 5
+                                     :children
+                                     (list (if (and cls (find-class cls nil))
+                                               (reg (make-instance cls :id :state-diff-view :app app :machine m))
+                                               (make-instance 'ui-label :text "State Diff requires generix/chroma")))))))
              ;; Right Pane Header: Grouped Always-Split IDE Deck Switcher ([LAB] [MAKE] [HACK])
              (deck-bar
                (reg (make-instance 'ui-hstack
@@ -3674,7 +3686,7 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                                     (unless (eq tab (studio-active-tab app))
                                                       (setf (studio-active-tab app) tab)
                                                       (%studio-sync app)))))
-                                   :children (list tab-cpu tab-vram tab-oam tab-memory tab-breaks tab-search tab-cdl))))
+                                   :children (list tab-cpu tab-vram tab-oam tab-memory tab-breaks tab-search tab-cdl tab-diff))))
              ;; Right Pane A2: 6-Tab MAKE Creation Deck (visible in :debug + :make deck)
              (make-tabs
                (labels ((chroma-tab (tab-id class-name widget-id fallback-text &key (pass-app t) commit-bar-id)
@@ -3705,7 +3717,9 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                                           (aref *studio-make-tabs* value))
                                                     (%studio-sync app)))
                                      :children
-                                     (list (chroma-tab :tab-make-spr "UI-CHROMA-METASPRITE-EDITOR" :make-spr-view
+                                     (list (chroma-tab :tab-make-cart "UI-CHROMA-CART-WORKSPACE" :make-cart-view
+                                                       "CART Workspace & Bank Map requires generix/chroma")
+                                           (chroma-tab :tab-make-spr "UI-CHROMA-METASPRITE-EDITOR" :make-spr-view
                                                        "SPR Metasprite Editor requires generix/chroma"
                                                        :commit-bar-id :spr-commit-bar)
                                            (chroma-tab :tab-make-pal "UI-CHROMA-PALETTE-EDITOR" :make-pal-view

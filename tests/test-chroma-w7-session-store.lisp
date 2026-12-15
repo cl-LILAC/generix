@@ -301,19 +301,20 @@
   ;; -------------------------------------------------------------------------
   (register-chroma-provenance-mcp-tools)
   (let* ((names (%mcp-tool-names))
+         (total-before (length names))
          (def (%find-mcp-tool-def "chroma_vram_provenance"))
          (schema (and def (gethash "inputSchema" def)))
          (props (and schema (gethash "properties" schema)))
          (req (and schema (gethash "required" schema))))
-    (check (format nil "register-chroma-provenance-mcp-tools registers MCP tool #41 chroma_vram_provenance (total = ~D)" (length names))
-           (and (= (length names) 41)
+    (check (format nil "register-chroma-provenance-mcp-tools registers MCP tool #41 chroma_vram_provenance (total = ~D)" total-before)
+           (and (>= total-before 41)
                 (not (null (member "chroma_vram_provenance" names :test #'string=)))
                 def
                 (gethash "vram_bank" props)
                 (gethash "tile_index" props)
                 (gethash "tile_count" props)
                 (and (vectorp req) (not (stringp req))
-                     (find "tile_index" req :test #'string=)))))
+                     (find "tile_index" req :test #'string=))))
 
   (let ((m (gbc:make-mock-gbc-machine)))
     (unwind-protect
@@ -376,6 +377,6 @@
   (unregister-chroma-provenance-mcp-tools)
   (let ((names (%mcp-tool-names)))
     (check "unregister-chroma-provenance-mcp-tools removes chroma_vram_provenance cleanly"
-           (and (= (length names) 40)
+           (and (= (length names) (- total-before 1))
                 (null (member "chroma_vram_provenance" names :test #'string=)))))
-  (register-chroma-provenance-mcp-tools))
+  (register-chroma-provenance-mcp-tools)))

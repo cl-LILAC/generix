@@ -280,6 +280,10 @@
                  (:file "live-roundtrip")
                  (:file "studio-flows")
                  (:file "session-store")
+                 (:file "cart-scaffolds")
+                 (:file "cart-outline")
+                 (:file "freespace-detour")
+                 (:file "state-diff")
                  (:file "scenarios")
                  (:file "semantic-debug")))))
 

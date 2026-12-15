@@ -123,13 +123,13 @@
                (and (equal (jget pong "id") 2)
                     (hash-table-p (jget pong "result")))))
 
-           ;; 2. tools/list (all 41 tools)
+           ;; 2. tools/list (all 43 tools)
            (let* ((res (mcp-rpc proc 3 "tools/list"))
                   (tools (jget res "result" "tools"))
                   (names (when (vectorp tools)
                            (loop for tl across tools collect (jget tl "name")))))
-             (run-check "headless tools/list exposes all 41 GBC + CDL + Power + CHROMA + HACK + Provenance tools"
-               (and (= (length names) 41)
+             (run-check "headless tools/list exposes all 43 GBC + CDL + Power + CHROMA + HACK + Provenance + Wave 8 tools"
+               (and (= (length names) 43)
                     (every (lambda (n) (member n names :test #'string=))
                            '("gbc_status" "gbc_screenshot" "gbc_run_until" "gbc_rewind"
                              "gbc_apu_status" "gbc_capture_audio" "gbc_cdl_control"
@@ -138,7 +138,7 @@
                              "chroma_compile" "chroma_inspect_struct" "chroma_run_scenario"
                              "chroma_hot_patch" "chroma_inspect_scene" "chroma_import_uge"
                              "chroma_inspect_table" "chroma_patch_rom" "chroma_verify_lift"
-                             "chroma_vram_provenance")))))
+                             "chroma_vram_provenance" "chroma_find_free_space" "gbc_state_diff")))))
 
            ;; 3. resources/list (7 resources) & prompts/list (4 prompts)
            (let* ((rlist (mcp-rpc proc 4 "resources/list"))
