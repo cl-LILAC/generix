@@ -50,9 +50,12 @@
   (let ((x (ui-draw-x node root)) (y (ui-draw-y node root)))
     (canvas-fill-rect canvas x y (ui-w node) (ui-h node) (theme-well-base theme))
     (canvas-draw-text canvas (ui-label-text node) (+ x 5) (+ y 4)
-                      (ecase (label-role node)
-                        (:input (theme-well-fg theme))
-                        (:error (theme-err-fg theme)) (:result (theme-ok-fg theme)))
+                      (theme-semantic-fg theme
+                                         (ecase (label-role node)
+                                           (:input :fg)
+                                           (:error :err)
+                                           (:result :ok))
+                                         :surface :well)
                       :font :mono)))
 
 (defmethod ui-measure ((node transcript-label) w h)
@@ -146,7 +149,7 @@
   (let ((field (listener-field app)) (text (listener-app-input-buffer app)))
     (unless (eq text (ui-value field))
       (setf (ui-value field) text)
-      (generix.ui::text-move field (length text) nil))))
+      (ui-text-set-caret field (length text) nil))))
 
 (defmethod (setf listener-app-input-buffer) :after (value (app presentation-listener-app))
   (sync-listener-field app))
@@ -611,7 +614,8 @@
 ;;; 4. Slim 28px Top Genera Status & Activity Bar
 ;;; ---------------------------------------------------------------------------
 
-(defvar *top-bar-hit-boxes* nil)
+(defvar *top-bar-hit-boxes* nil
+  "Screen-space presentation hit boxes published by the most recent RENDER-TOP-STATUS-BAR paint.")
 
 (defun render-top-status-bar (canvas engine &key (display-name "") (probe-p nil) (segment-text "") (widget-width 0)
                                                  on-switch-activity on-cycle-layout on-toggle-probe)
@@ -631,15 +635,16 @@
              (push (make-presentation-box :x lx :y ly :w bw :h bh
                                           :object obj :ptype ptype :label lbl :action-fn fn)
                    boxes)))
-      (canvas-fill-bevel-rect canvas 0 0 w h
-                              (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                              :bevel 2)
+      (paint-bevel canvas 0 0 w h
+                   (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                   :bevel 2 :hairline-p nil)
+      (canvas-fill-rect canvas 0 (1- h) w 1 (theme-hairline th))
       ;; Brand
       (let* ((brand "GENERIX")
              (bw (+ (measure-text brand :font :ui-bold) 12)))
-        (canvas-fill-bevel-rect canvas x 3 bw (- h 6)
-                                (bevel-ramp-base ar) (bevel-ramp-hi ar) (bevel-ramp-lo ar)
-                                :bevel 1)
+        (paint-bevel canvas x 3 bw (- h 6)
+                     (bevel-ramp-base ar) (bevel-ramp-hi ar) (bevel-ramp-lo ar)
+                     :bevel 1)
         (canvas-draw-text canvas brand (+ x 6) 5 (bevel-ramp-fg ar) :font :ui-bold)
         (incf x (+ bw 8)))
 
@@ -650,9 +655,9 @@
                (lbl (format nil "~S (~D)" act cnt))
                (bw (+ (measure-text lbl :font :mono-small) 12))
                (r (if active-p ar cr)))
-          (canvas-fill-bevel-rect canvas x 3 bw (- h 6)
-                                  (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r)
-                                  :bevel 1 :sunken-p active-p)
+          (paint-bevel canvas x 3 bw (- h 6)
+                       (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r)
+                       :bevel 1 :sunken-p active-p)
           (canvas-draw-text canvas lbl (+ x 6) 6 (bevel-ramp-fg r) :font :mono-small)
           (let ((target-act act))
             (rec x 3 bw (- h 6) target-act 'desktop-activity lbl
@@ -667,9 +672,9 @@
       (incf x 4)
       (let* ((mlbl (format nil "[~A]" (engine-layout-mode engine)))
              (mw (+ (measure-text mlbl :font :mono-small) 10)))
-        (canvas-fill-bevel-rect canvas x 3 mw (- h 6)
-                                (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                                :bevel 1)
+        (paint-bevel canvas x 3 mw (- h 6)
+                     (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                     :bevel 1)
         (canvas-draw-text canvas mlbl (+ x 5) 6 (bevel-ramp-fg cr) :font :mono-small)
         (rec x 3 mw (- h 6) (engine-layout-mode engine) 'presentation-object mlbl
              (lambda (hh e)
@@ -683,9 +688,9 @@
       (let* ((plbl (if probe-p "[PROBE:ON]" "[PROBE]"))
              (pw (+ (measure-text plbl :font :mono-small) 10))
              (r (if probe-p ar cr)))
-        (canvas-fill-bevel-rect canvas x 3 pw (- h 6)
-                                (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r)
-                                :bevel 1 :sunken-p probe-p)
+        (paint-bevel canvas x 3 pw (- h 6)
+                     (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r)
+                     :bevel 1 :sunken-p probe-p)
         (canvas-draw-text canvas plbl (+ x 5) 6 (bevel-ramp-fg r) :font :mono-small)
         (rec x 3 pw (- h 6) :probe 'presentation-object plbl
              (lambda (hh e)
@@ -706,10 +711,10 @@
                        (string-left-trim " |" segment-text) combined))
              (sw (+ (measure-text stat :font :mono-small) 14))
              (sx (max start (- w sw 8))))
-        (canvas-fill-bevel-rect canvas sx 3 sw (- h 6)
-                                (theme-well-base th) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                                :bevel 1 :sunken-p t)
+        (paint-bevel canvas sx 3 sw (- h 6)
+                     (theme-well-base th) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                     :bevel 1 :sunken-p t :sheen-p nil)
         (canvas-draw-text canvas stat (+ sx 7) 6
-                          (if tripped (theme-err-fg th) (theme-ok-fg th))
+                          (theme-semantic-fg th (if tripped :err :ok) :surface :well)
                           :font :mono-small)))
     (setf *top-bar-hit-boxes* (nreverse boxes))))

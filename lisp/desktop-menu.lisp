@@ -60,30 +60,31 @@
 
 (defun jewel-bevel (canvas x y w h base hi lo
                     &key (bevel 2) sunken-p (hairline-p t) (sheen-p t) accent-top-rgba)
-  "Fill a machined control: a dark hairline, a bevel of BEVEL pixels inside it, a
-face with a soft sheen, and a two pixel stripe of ACCENT-TOP-RGBA along the top
-of the face when one is given. The control keeps inside X, Y, W, H."
-  (let ((machined (and (not (jewel-flat-p))
-                       (jewel-function "GENERIX.CANVAS" "CANVAS-FILL-MACHINED-BEVEL"))))
-    (cond
-      (machined
-       (funcall machined canvas x y w h base hi lo :bevel bevel :sunken-p sunken-p
-                :hairline-p hairline-p :sheen-p sheen-p :accent-top-rgba accent-top-rgba))
-      ((and (plusp w) (plusp h))
-       (let ((flat (jewel-flat-p)))
-         (when (and hairline-p (not flat))
-           (canvas-stroke-rect canvas x y w h 1 +hairline+)
-           (incf x) (incf y) (decf w 2) (decf h 2))
-         (let ((b (max 0 (min bevel (floor w 2) (floor h 2)))))
-           (canvas-fill-bevel-rect canvas x y w h base hi lo :bevel b :sunken-p sunken-p)
-           (incf x b) (incf y b) (decf w (* 2 b)) (decf h (* 2 b))
-           (when (and (plusp w) (plusp h))
-             (when (and sheen-p (not flat))
-               ;; One lighter band stands in for the graded sheen.
-               (canvas-fill-rect canvas x (if sunken-p (+ y (- h (floor h 3))) y) w (floor h 3)
-                                 (lighten base 5)))
-             (when accent-top-rgba
-               (canvas-fill-rect canvas x y w (min 2 h) accent-top-rgba)))))))))
+  "Fill a machined control via GENERIX.THEME:THEME-PAINT-BEVEL: a dark hairline, a
+bevel of BEVEL pixels inside it, a face with a soft sheen, and a two pixel stripe
+of ACCENT-TOP-RGBA along the top of the face when one is given. Keeps inside X, Y,
+W, H and allocates nothing. Falls back when CANVAS-FILL-MACHINED-BEVEL is absent."
+  (when (and (plusp w) (plusp h))
+    (if (or (jewel-flat-p)
+            (jewel-function "GENERIX.CANVAS" "CANVAS-FILL-MACHINED-BEVEL"))
+        (generix.theme:theme-paint-bevel canvas x y w h base hi lo
+                                         :bevel bevel :sunken-p sunken-p
+                                         :hairline-p hairline-p :sheen-p sheen-p
+                                         :accent-top-rgba accent-top-rgba)
+        (progn
+          (when hairline-p
+            (canvas-stroke-rect canvas x y w h 1 +hairline+)
+            (incf x) (incf y) (decf w 2) (decf h 2))
+          (let ((b (max 0 (min bevel (floor w 2) (floor h 2)))))
+            (canvas-fill-bevel-rect canvas x y w h base hi lo :bevel b :sunken-p sunken-p)
+            (incf x b) (incf y b) (decf w (* 2 b)) (decf h (* 2 b))
+            (when (and (plusp w) (plusp h))
+              (when sheen-p
+                ;; One lighter band stands in for the graded sheen.
+                (canvas-fill-rect canvas x (if sunken-p (+ y (- h (floor h 3))) y) w (floor h 3)
+                                  (lighten base 5)))
+              (when accent-top-rgba
+                (canvas-fill-rect canvas x y w (min 2 h) accent-top-rgba))))))))
 
 (defun shade-pixels (canvas x y w h offset-x offset-y spread alpha)
   "Darken what lies around the rectangle X, Y, W, H: ALPHA where the rectangle
@@ -593,17 +594,25 @@ Returns true when there was something to run."
 (defun clamp (value low high)
   (max low (min value high)))
 
+(defun clamp-panel-to-screen (state panel x y)
+  "Position PANEL at (X, Y), clamped so both its face and drop shadow stay inside STATE's screen bounds."
+  (let ((w (+ (panel-w panel) +shadow-right+))
+        (h (+ (panel-h panel) +shadow-bottom+)))
+    (setf (panel-x panel) (clamp x (state-left state) (max (state-left state) (- (state-right state) w)))
+          (panel-y panel) (clamp y (state-top state) (max (state-top state) (- (state-bottom state) h))))))
+
 (defun place-root (state panel x y)
   "Put the panel's corner at the pointer, on the far side of it near an edge."
-  (let ((w (+ (panel-w panel) +shadow-right+)) (h (+ (panel-h panel) +shadow-bottom+)))
-    (setf (panel-x panel) (clamp (if (> (+ x w) (state-right state)) (- x w) x)
-                                 (state-left state) (max (state-left state) (- (state-right state) w)))
-          (panel-y panel) (clamp (if (> (+ y h) (state-bottom state)) (- y h) y)
-                                 (state-top state) (max (state-top state) (- (state-bottom state) h))))))
+  (let* ((w (+ (panel-w panel) +shadow-right+))
+         (h (+ (panel-h panel) +shadow-bottom+))
+         (px (if (> (+ x w) (state-right state)) (- x w) x))
+         (py (if (> (+ y h) (state-bottom state)) (- y h) y)))
+    (clamp-panel-to-screen state panel px py)))
 
 (defun place-submenu (state panel parent row)
   "Cascade to the right of the parent's row, or to its left and upwards near an edge."
-  (let* ((w (+ (panel-w panel) +shadow-right+)) (h (+ (panel-h panel) +shadow-bottom+))
+  (let* ((w (+ (panel-w panel) +shadow-right+))
+         (h (+ (panel-h panel) +shadow-bottom+))
          (row-y (+ (panel-y parent) (aref (panel-tops parent) row)))
          (x (- (+ (panel-x parent) (panel-w parent)) +overlap+))
          (y (- row-y +padding+)))
@@ -611,8 +620,7 @@ Returns true when there was something to run."
       (setf x (+ (- (panel-x parent) (panel-w panel)) +overlap+)))
     (when (> (+ y h) (state-bottom state))
       (setf y (- (+ row-y +row-height+ +padding+) (panel-h panel))))
-    (setf (panel-x panel) (clamp x (state-left state) (max (state-left state) (- (state-right state) w)))
-          (panel-y panel) (clamp y (state-top state) (max (state-top state) (- (state-bottom state) h))))))
+    (clamp-panel-to-screen state panel x y)))
 
 (defun desktop-menu-close (state)
   "Close the menu. Returns true if it was open."
@@ -854,7 +862,7 @@ or NIL when the menu is closed or the key is a Control, Alt or Super chord."
                   (armed (and enabled (= i (panel-selected panel))))
                   (fg (cond (armed (bevel-ramp-fg active))
                             (enabled (bevel-ramp-fg chrome))
-                            (t (bevel-ramp-lo chrome)))))
+                            (t (theme-chrome-muted-fg theme)))))
              (when armed
                ;; The hover bar: a machined key in the active colours.
                (jewel-bevel canvas row-x row-y inner +row-height+ (bevel-ramp-base active)
@@ -863,9 +871,9 @@ or NIL when the menu is closed or the key is a Control, Alt or Super chord."
                ((logtest flag +flag-checked+)
                 ;; The Motif toggle indicator: a small sunken well holding a filled square.
                 (let ((ramp (if armed active chrome)))
-                  (canvas-fill-bevel-rect canvas (+ row-x 6) (+ row-y 7) 10 10 (bevel-ramp-sel ramp)
-                                          (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
-                                          :bevel 1 :sunken-p t)
+                  (jewel-bevel canvas (+ row-x 6) (+ row-y 7) 10 10 (bevel-ramp-sel ramp)
+                               (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
+                               :bevel 1 :sunken-p t :hairline-p nil :sheen-p nil)
                   (canvas-fill-rect canvas (+ row-x 9) (+ row-y 10) 4 4 fg)))
                ;; The icon takes the toggle's place: no stock item has both.
                ((desktop-menu-item-icon item)
