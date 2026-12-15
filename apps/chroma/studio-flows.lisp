@@ -396,6 +396,8 @@ symbol table via CHROMA-ANNOTATE-SYMBOL, update APP status message, and return t
    (cached-badge-str  :initform "SELECT"        :accessor %sb-cached-badge-str)
    (cached-summary    :initform "Click LCD sprite/tile · Double-click to edit in SPR"
                       :accessor %sb-cached-summary)
+   (cached-detail     :initform "Click LCD sprite/tile · Double-click to edit in SPR"
+                      :accessor %sb-cached-detail)
    (cached-actions    :initform nil             :accessor %sb-cached-actions)
    ;; Pre-allocated flat button layout vectors (0 B during idle ui-render)
    (btn-count         :initform 0               :accessor %sb-btn-count)
@@ -407,7 +409,7 @@ symbol table via CHROMA-ANNOTATE-SYMBOL, update APP status message, and return t
                       :reader %sb-btn-x)
    (btn-w             :initform (make-array +sb-max-buttons+ :element-type 'fixnum :initial-element 0)
                       :reader %sb-btn-w))
-  (:default-initargs :focusable-p nil :min-w 240 :min-h 54 :weight 0)
+  (:default-initargs :focusable-p nil :min-w 240 :min-h 48 :weight 0)
   (:documentation "Compact two-line contextual LCD selection action strip placed beneath the LCD.
 Displays selected object badge, live ROM provenance, and contextual action buttons with 0 B idle render."))
 
@@ -608,6 +610,28 @@ Displays selected object badge, live ROM provenance, and contextual action butto
        (:toggle-bp  . "TOGGLE BP")))
     (t nil)))
 
+(defun %sb-compute-detail-line (sel)
+  "Non-redundant metadata displayed beside the provenance badge pill in UI-RENDER."
+  (cond
+    ((typep sel 'gbc:gbc-oam-sprite)
+     (format nil "OAM #~D · T$~2,'0X (~Dx~D) · P~D · V~D"
+             (gbc:sprite-index sel) (gbc:sprite-tile sel)
+             8 (gbc:sprite-height sel)
+             (gbc:sprite-palette-index sel) (gbc:sprite-vram-bank sel)))
+    ((typep sel 'gbc:gbc-vram-tile)
+     (format nil "Tile V~D:$~2,'0X · VRAM $~4,'0X"
+             (gbc:tile-bank sel) (gbc:tile-index sel) (gbc:tile-address sel)))
+    ((typep sel 'gbc:gbc-palette)
+     "Live CGB CRAM · Click EDIT PAL to tune RGB555")
+    ((typep sel 'gbc:gbc-symbol)
+     (format nil "~A" (gbc:sym-name sel)))
+    ((typep sel 'gbc:gbc-breakpoint)
+     (format nil "~A $~4,'0X~@[ (~A)~]"
+             (string-upcase (symbol-name (gbc:bp-kind sel)))
+             (gbc:bp-address sel) (gbc:bp-symbol-name sel)))
+    (t
+     "Click LCD sprite/tile · Double-click to edit in SPR")))
+
 (defun %sb-rebuild-cache (node sel rev)
   (let* ((m (%sb-resolve-machine node))
          (prov (%sb-resolve-provenance m sel))
@@ -620,6 +644,7 @@ Displays selected object badge, live ROM provenance, and contextual action butto
             (%sb-cached-badge-kind node) bkind
             (%sb-cached-badge-str node) bstr
             (%sb-cached-summary node) sstr
+            (%sb-cached-detail node) (%sb-compute-detail-line sel)
             (%sb-cached-actions node) actions))
     ;; Pre-populate flat button layout vectors (so ui-render allocates 0 B!)
     (let ((bacts (%sb-btn-actions node))
@@ -794,7 +819,7 @@ Allocates strictly 0 B when state is unchanged."
 
 (defmethod generix.ui:ui-measure ((node ui-chroma-selection-bar) w h)
   (declare (ignore w h))
-  (values 240 56))
+  (values 240 48))
 
 (defmethod generix.ui:ui-render ((node ui-chroma-selection-bar) canvas theme root)
   (%sb-ensure-cache node)
@@ -823,26 +848,26 @@ Allocates strictly 0 B when state is unchanged."
     ;; Outer sunken Motif well
     (generix.canvas:canvas-fill-bevel-rect
      canvas dx dy w h (generix.theme:theme-well-base theme) hi lo :bevel 1 :sunken-p t)
-    ;; Line 1: Provenance badge pill + summary text
-    (generix.canvas:canvas-fill-rect canvas (+ dx 6) (+ dy 5) badge-w 16 badge-col)
+    ;; Line 1: Provenance badge pill + non-redundant detail text
+    (generix.canvas:canvas-fill-rect canvas (+ dx 6) (+ dy 4) badge-w 15 badge-col)
     (generix.canvas:canvas-draw-text
-     canvas bstr (+ dx 11) (+ dy 7) #xFFFFFFFF :font :mono-small)
+     canvas bstr (+ dx 11) (+ dy 5) #xFFFFFFFF :font :mono-small)
     (generix.canvas:canvas-draw-text
-     canvas (%sb-cached-summary node) (+ dx 12 badge-w) (+ dy 7) fg :font :mono-small)
+     canvas (%sb-cached-detail node) (+ dx 12 badge-w) (+ dy 5) fg :font :mono-small)
     ;; Line 2: Context-sensitive Motif action buttons (pre-laid-out, 0 B consing!)
     (if (zerop cnt)
         (generix.canvas:canvas-draw-text
          canvas "Select a sprite, tile, palette, symbol, or breakpoint for actions"
-         (+ dx 6) (+ dy 30) #x8894A4FF :font :mono-small)
+         (+ dx 6) (+ dy 25) #x8894A4FF :font :mono-small)
         (dotimes (i cnt)
           (let ((bx (aref bxs i))
                 (bw (aref bws i)))
             (declare (type fixnum bx bw))
             (when (< (+ bx bw) (- w 4))
               (generix.canvas:canvas-fill-bevel-rect
-               canvas (+ dx bx) (+ dy 27) bw 21 btn-bg hi lo :bevel 1)
+               canvas (+ dx bx) (+ dy 23) bw 20 btn-bg hi lo :bevel 1)
               (generix.canvas:canvas-draw-text
-               canvas (svref blbls i) (+ dx bx 6) (+ dy 31) btn-fg :font :mono-small)))))))
+               canvas (svref blbls i) (+ dx bx 6) (+ dy 26) btn-fg :font :mono-small)))))))
 
 (defmethod generix.ui:ui-pointer-action ((node ui-chroma-selection-bar) (button (eql 272)))
   (values :edit "Click contextual action button for the currently selected LCD/debugger object"))
@@ -858,7 +883,7 @@ Allocates strictly 0 B when state is unchanged."
           (bxs (%sb-btn-x node))
           (bws (%sb-btn-w node)))
       (declare (type fixnum lx ly cnt))
-      (when (and (<= 27 ly) (< ly 48))
+      (when (and (<= 23 ly) (< ly 45))
         (dotimes (i cnt)
           (let ((bx (aref bxs i))
                 (bw (aref bws i)))

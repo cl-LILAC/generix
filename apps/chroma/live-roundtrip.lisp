@@ -686,7 +686,7 @@ Uses pure fixnum integer arithmetic (0 B allocated)."
   (let* ((w (max 340 (generix.ui:ui-w node)))
          (gap 4)
          (pad-r 6)
-         (b0 92) (b1 74) (b2 88) (b3 54)
+         (b0 104) (b1 82) (b2 98) (b3 58)
          (sum-b (+ b0 b1 b2 b3))
          (total (+ sum-b (* 3 gap)))
          (x0 (max 140 (- w pad-r total)))
@@ -722,13 +722,13 @@ Uses pure fixnum integer arithmetic (0 B allocated)."
      canvas dx dy w h (generix.theme:theme-well-base theme) hi lo
      :bevel 1 :sunken-p t)
     ;; Status pill: SYNCED vs VRAM MODIFIED
-    (let ((pill-w (if mod-p 94 56))
+    (let ((pill-w (if mod-p 104 58))
           (pill-bg (if mod-p +%cb-color-modified+ +%cb-color-synced+))
           (pill-txt (if mod-p "VRAM MODIFIED" "SYNCED")))
       (generix.canvas:canvas-fill-bevel-rect
        canvas (+ dx 6) (+ dy 5) pill-w btn-h pill-bg hi lo :bevel 1)
       (generix.canvas:canvas-draw-text
-       canvas pill-txt (+ dx 10) (+ dy 9) #xF8F8FFFF :font :mono-small)
+       canvas pill-txt (+ dx 11) (+ dy 9) #xF8F8FFFF :font :mono-small)
       ;; Provenance summary pill (if width permits)
       (let* ((px (+ dx 6 pill-w 6))
              (b0x (+ dx (nth-value 0 (%commit-bar-button-rect node 0))))
@@ -739,9 +739,9 @@ Uses pure fixnum integer arithmetic (0 B allocated)."
                        (:compressed +%cb-color-comp+)
                        (otherwise +%cb-color-live+))))
             (generix.canvas:canvas-fill-bevel-rect
-             canvas px (+ dy 5) (min 112 avail) btn-h pbg hi lo :bevel 1)
+             canvas px (+ dy 5) (min 120 avail) btn-h pbg hi lo :bevel 1)
             (generix.canvas:canvas-draw-text
-             canvas pstr (+ px 5) (+ dy 9) #xF8F8FFFF :font :mono-small)))))
+             canvas pstr (+ px 6) (+ dy 9) #xF8F8FFFF :font :mono-small)))))
     ;; 4 Action buttons
     (let ((btn-bg (generix.theme:bevel-ramp-base cr))
           (btn-fg (generix.theme:bevel-ramp-fg cr)))
@@ -751,7 +751,7 @@ Uses pure fixnum integer arithmetic (0 B allocated)."
            canvas (+ dx bx) (+ dy by) bw bh btn-bg hi lo :bevel 1)
           (generix.canvas:canvas-draw-text
            canvas (svref *%cb-btn-labels* i)
-           (+ dx bx 4) (+ dy by 4) btn-fg :font :mono-small))))))
+           (+ dx bx 6) (+ dy by 4) btn-fg :font :mono-small))))))
 
 (defmethod generix.ui:ui-pointer-action ((node ui-chroma-commit-bar) (button (eql 272)))
   (values :select "Click COMMIT->PATCH, EMIT->CODE, AGENT PROMPT, or REVERT"))

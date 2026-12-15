@@ -349,18 +349,18 @@ and hitbox editor with 8x8/8x16/16x16 modes, live VRAM hot-patch, and 0-B idle a
 (defun %metasprite-grid-metrics (node)
   "Return (VALUES gx gy cell spr-w spr-h) for the zoom pixel canvas."
   (multiple-value-bind (sw sh) (%metasprite-mode-dims (metasprite-editor-size-mode node))
-    (let* ((avail-w (max 96 (- (generix.ui:ui-w node) 118)))
+    (let* ((avail-w (max 96 (- (generix.ui:ui-w node) 136)))
            (avail-h (max 96 (- (generix.ui:ui-h node) 58)))
-           (cell (max 8 (min 20 (floor avail-w sw) (floor avail-h sh)))))
+           (cell (max 8 (min 28 (floor avail-w sw) (floor avail-h sh)))))
       (values 10 48 cell sw sh))))
 
 (defun %metasprite-swatch-rect (node color-idx)
   "Return (VALUES sx sy sw sh) for 4-color OBJ palette bar entry COLOR-IDX (0..3)."
   (multiple-value-bind (gx gy cell sw sh) (%metasprite-grid-metrics node)
     (declare (ignore sh))
-    (let ((sx (+ gx (* sw cell) 14))
-          (sy (+ gy (* color-idx 26))))
-      (values sx sy 74 22))))
+    (let ((sx (+ gx (* sw cell) 16))
+          (sy (+ gy (* color-idx 28))))
+      (values sx sy 92 24))))
 
 (defmethod generix.ui:ui-render ((node ui-chroma-metasprite-editor) canvas theme root)
   (let* ((dx (generix.ui:ui-draw-x node root))
@@ -471,21 +471,24 @@ and hitbox editor with 8x8/8x16/16x16 modes, live VRAM hot-patch, and 0-B idle a
              canvas (svref *%spr-swatch-labels* c) (+ px 8) (+ py 4)
              (if (or (zerop c) (> c 1)) #xF8F8FFFF #x101018FF)
              :font :mono-small))))
-      ;; Live 2x sprite preview + cached hitbox readout below swatches
-      (let ((pvx (+ dx gx (* sw cell) 14))
-            (pvy (+ dy gy 110)))
+      ;; Live 4x (or 2x) sprite preview + cached hitbox readout below swatches
+      (let* ((pvx (+ dx gx (* sw cell) 16))
+             (pvy (+ dy gy 120))
+             (pscale (if (and (>= (- (+ dy h) pvy) (+ (* sh 4) 28))
+                              (>= (- (+ dx w) pvx) (+ (* sw 4) 12)))
+                         4 2)))
         (generix.canvas:canvas-stroke-rect
-         canvas (- pvx 1) (- pvy 1) (+ (* sw 2) 2) (+ (* sh 2) 2) 1 hi)
+         canvas (- pvx 1) (- pvy 1) (+ (* sw pscale) 2) (+ (* sh pscale) 2) 1 hi)
         (dotimes (py sh)
           (let ((row-off (* py 16)))
             (dotimes (px sw)
               (let* ((ci (logand (aref buf (+ row-off px)) 3))
                      (rgba (if (zerop ci) #x181E28FF (%rgb555->rgba32 (aref pal ci)))))
                 (generix.canvas:canvas-fill-rect
-                 canvas (+ pvx (* px 2)) (+ pvy (* py 2)) 2 2 rgba)))))
+                 canvas (+ pvx (* px pscale)) (+ pvy (* py pscale)) pscale pscale rgba)))))
         (generix.canvas:canvas-draw-text
          canvas (%metasprite-cached-hb-label node)
-         pvx (+ pvy (* sh 2) 8) #x80E8D8FF :font :mono-small)))))
+         pvx (+ pvy (* sh pscale) 8) #x80E8D8FF :font :mono-small)))))
 
 (defmethod generix.ui:ui-pointer-action ((node ui-chroma-metasprite-editor) (button (eql 272)))
   (values :edit "Paint metasprite pixel (live VRAM patch), switch size/frame, or toggle hitbox"))

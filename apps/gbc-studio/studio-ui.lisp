@@ -2093,8 +2093,8 @@ When SELECT is true (default), selects the hit live object on APP."
               (%studio-status-cache-run app) (and running t)
               (%studio-status-cache-msg app) msg)
         (%studio-set-label app :toolbar-status
-                           (format nil "~A  [~A]  ~A"
-                                   rom (if running "RUN" "PAUSED") msg))))
+                           (format nil "[~A] ~A"
+                                   (if running "RUN" "PAUSED") msg))))
     (when (eq (studio-view-mode app) :debug)
       (%studio-set-label app :cpu-strip-1
                          (format nil "PC:$~4,'0X AF:$~4,'0X BC:$~4,'0X DE:$~4,'0X HL:$~4,'0X SP:$~4,'0X"
@@ -2257,6 +2257,93 @@ When SELECT is true (default), selects the hit live object on APP."
       (%studio-sync app)
       t)))
 
+(defun %studio-open-rename-bar (app)
+  "Reveal the inline Rename Symbol bar in LAB -> CPU pre-populated with the symbol at PC."
+  (let* ((bar (%studio-widget app :cpu-rename-bar))
+         (inp (%studio-widget app :cpu-rename-input))
+         (m (studio-machine app))
+         (cpu (%studio-cpu app))
+         (pc (if cpu (cpu-pc cpu) #x0100))
+         (bank (if (and cpu (>= pc #x4000) (< pc #x8000)) (cpu-rom-bank cpu) 0))
+         (existing (when (and m (gbc-symbol-table m) (fboundp 'resolve-address))
+                     (multiple-value-bind (sym off)
+                         (funcall 'resolve-address (gbc-symbol-table m) pc :bank bank)
+                       (when (and sym (eql off 0)) (sym-name sym))))))
+    (when bar
+      (setf (ui-visible-p bar) t)
+      (when inp
+        (setf (ui-value inp) (or existing (format nil "fn_~4,'0X" pc)))
+        (ui-focus (ui-app-root app) inp))
+      (let ((tab (%studio-widget app :tab-cpu)))
+        (when tab (ui-invalidate tab :layout t))))
+    t))
+
+(defun %studio-commit-rename-bar (app)
+  "Apply the inline Rename Symbol bar input at current PC via CHROMA-RENAME-SYMBOL-LIVE."
+  (let* ((bar (%studio-widget app :cpu-rename-bar))
+         (inp (%studio-widget app :cpu-rename-input))
+         (cpu (%studio-cpu app))
+         (pc (if cpu (cpu-pc cpu) #x0100))
+         (bank (if (and cpu (>= pc #x4000) (< pc #x8000)) (cpu-rom-bank cpu) 0))
+         (raw (string-trim '(#\Space #\Tab #\Newline #\Return) (or (and inp (ui-value inp)) ""))))
+    (when (plusp (length raw))
+      (%chroma-fcall "CHROMA-RENAME-SYMBOL-LIVE" app pc raw :bank bank))
+    (when bar
+      (setf (ui-visible-p bar) nil)
+      (let ((tab (%studio-widget app :tab-cpu)))
+        (when tab (ui-invalidate tab :layout t))))
+    (let ((screen (%studio-widget app :screen)))
+      (when screen (ui-focus (ui-app-root app) screen)))
+    (%studio-bump-revision app)
+    (%studio-sync app :force t)
+    t))
+
+(defun %studio-add-pc-bookmark (app)
+  "Bookmark the current PC (with bank and symbol label) via CHROMA-ADD-BOOKMARK and refresh the bookmark strip."
+  (let* ((cpu (%studio-cpu app))
+         (m (studio-machine app))
+         (pc (if cpu (cpu-pc cpu) #x0100))
+         (bank (if (and cpu (>= pc #x4000) (< pc #x8000)) (cpu-rom-bank cpu) 0))
+         (sym-name (when (and m (gbc-symbol-table m) (fboundp 'resolve-address))
+                     (multiple-value-bind (sym off)
+                         (funcall 'resolve-address (gbc-symbol-table m) pc :bank bank)
+                       (when (and sym (eql off 0)) (sym-name sym)))))
+         (lbl (or sym-name (format nil "BM_$~4,'0X" pc))))
+    (%chroma-fcall "CHROMA-ADD-BOOKMARK" app pc :bank bank :label lbl)
+    (setf (studio-status-message app) (format nil "Bookmarked ~A ($~2,'0X:$~4,'0X)" lbl bank pc))
+    (%studio-sync-bookmarks-strip app)
+    (%studio-sync app)
+    t))
+
+(defun %studio-sync-bookmarks-strip (app)
+  "Refresh the compact clickable Bookmarks strip in LAB -> CPU (hidden when empty, 0 B idle)."
+  (let ((bar (%studio-widget app :cpu-bm-bar)))
+    (when bar
+      (let ((bms (%chroma-fcall "CHROMA-LIST-BOOKMARKS" app)))
+        (if (null bms)
+            (when (ui-visible-p bar)
+              (setf (ui-visible-p bar) nil)
+              (let ((tab (%studio-widget app :tab-cpu)))
+                (when tab (ui-invalidate tab :layout t))))
+            (let ((chips
+                    (cons (make-instance 'ui-label :text "BM:" :shrink-p nil :min-w 24 :min-h 20)
+                          (loop for bm in (subseq bms 0 (min 5 (length bms)))
+                                collect (let ((addr (getf bm :address))
+                                              (bank (or (getf bm :bank) -1))
+                                              (lbl (or (getf bm :label) (format nil "$~4,'0X" (getf bm :address)))))
+                                          (make-instance 'ui-button
+                                                         :label (format nil "~A ($~4,'0X)" lbl addr)
+                                                         :on-click (lambda ()
+                                                                     (%studio-jump-memory app addr)
+                                                                     (setf (studio-status-message app)
+                                                                           (format nil "Bookmark ~A ($~2,'0X:$~4,'0X)"
+                                                                                   lbl (max 0 bank) addr))
+                                                                     (%studio-sync app))))))))
+              (ui-rebuild-children bar chips)
+              (setf (ui-visible-p bar) t)
+              (let ((tab (%studio-widget app :tab-cpu)))
+                (when tab (ui-invalidate tab :layout t)))))))))
+
 (defun gbc-studio-save-session (app &key path)
   "Persist APP's symbols, patch ledger, DATA schemas, and bookmarks to a .chroma-session.sexp file."
   (let ((saved (%chroma-fcall "CHROMA-SAVE-STUDIO-SESSION" app :path path)))
@@ -2275,6 +2362,7 @@ When SELECT is true (default), selects the hit live object on APP."
                     (or (getf res :symbols) 0)
                     (or (getf res :patches) 0)
                     (or (getf res :bookmarks) 0)))
+      (%studio-sync-bookmarks-strip app)
       (%studio-bump-revision app)
       (%studio-sync app :force t))
     res))
@@ -3315,7 +3403,7 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                            :shrink-p t :min-w 48 :min-h 24 initargs)))
              (strip (id text)
                (reg (make-instance 'ui-badge :id id :text text :surface :sunken-well
-                                   :font :mono-small :color-role :well :min-w 120 :min-h 22)))
+                                   :font :mono-small :color-role :well :min-w 120 :min-h 18)))
              (row (children &key (gap 4) (padding 0) (weight 0))
                (make-instance 'ui-hstack :gap gap :padding padding :weight weight :children children)))
       (let* (;; Top Toolbar — Option A Compact Single Grouped Bar (preserves all widget IDs!)
@@ -3353,6 +3441,7 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                  (gbc-studio-select-deck
                                   app (if (eq (studio-deck app) :make) :lab :make))))
                           (btn :btn-watch "WATCH" (lambda () (%studio-toggle-watch app)))
+                          (btn :btn-save-session "SAVE" (lambda () (gbc-studio-save-session app)))
                           (btn :btn-export "EXPORT" (lambda () (%studio-export-cart app)))
                           (btn :btn-mcp "MCP"
                                (lambda ()
@@ -3395,16 +3484,43 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                  (when (and cls (find-class cls nil))
                    (reg (make-instance cls :id :budget-strip :app app :machine m)))))
              (left-pane
-               (reg (make-instance 'ui-vstack :id :left-pane :min-w 200 :padding 6 :gap 5
+               (reg (make-instance 'ui-vstack :id :left-pane :min-w 200 :padding 4 :gap 3
                                    :children (remove nil (list screen sel-chip sel-bar cpu-strip-1 cpu-strip-2 budget-strip)))))
-             ;; Tab 1: :cpu
+             ;; Tab 1: :cpu (with inline Rename Symbol bar & Bookmarks jump bar — hidden when unused)
+             (cpu-rename-input
+               (reg (make-instance 'ui-text-input :id :cpu-rename-input :value "" :weight 1
+                                   :action (lambda (fld)
+                                             (declare (ignore fld))
+                                             (%studio-commit-rename-bar app)))))
+             (cpu-rename-bar
+               (reg (make-instance 'ui-hstack :id :cpu-rename-bar :visible-p nil :gap 4 :padding 0 :weight 0
+                                   :children (list (make-instance 'ui-label :text "Name @PC:")
+                                                   cpu-rename-input
+                                                   (btn :btn-cpu-rename-ok "APPLY"
+                                                        (lambda () (%studio-commit-rename-bar app))
+                                                        :primary t)
+                                                   (btn :btn-cpu-rename-cancel "X"
+                                                        (lambda ()
+                                                          (let ((b (%studio-widget app :cpu-rename-bar)))
+                                                            (when b (setf (ui-visible-p b) nil)))
+                                                          (let ((tab (%studio-widget app :tab-cpu)))
+                                                            (when tab (ui-invalidate tab :layout t)))))))))
+             (cpu-bm-bar
+               (reg (make-instance 'ui-hstack :id :cpu-bm-bar :visible-p nil :gap 4 :padding 0 :weight 0
+                                   :children nil)))
              (tab-cpu
                (reg (make-instance 'ui-vstack :id :tab-cpu :padding 6 :gap 5
                                    :children
-                                   (list (row (list (make-instance 'ui-label :text "SM83 CPU & Disassembly")
+                                   (list (row (list (make-instance 'ui-label :text "SM83 CPU & Disassembly" :weight 1)
                                                     (btn :btn-cpu-bp "+/- BP @PC"
-                                                         (lambda () (%studio-toggle-bp-at-pc app))))
-                                              :gap 6)
+                                                         (lambda () (%studio-toggle-bp-at-pc app)))
+                                                    (btn :btn-cpu-rename "RENAME"
+                                                         (lambda () (%studio-open-rename-bar app)))
+                                                    (btn :btn-cpu-bm "+BM"
+                                                         (lambda () (%studio-add-pc-bookmark app))))
+                                              :gap 4)
+                                         cpu-rename-bar
+                                         cpu-bm-bar
                                          (reg (make-instance 'ui-gbc-cpu-view :id :cpu-view :app app))))))
              ;; Tab 2: :vram
              (tab-vram
@@ -3546,7 +3662,7 @@ already-selected ROM row, or clicking any directory), loads or enters it."
              ;; Right Pane A: 7-Tab LAB Inspector (visible in :debug + :lab deck)
              (tabs
                (reg (make-instance 'ui-tab-view
-                                   :id :inspector-tabs :min-w 360
+                                   :id :inspector-tabs :min-w 360 :weight 1
                                    :visible-p (eq (studio-deck app) :lab)
                                    :titles *studio-tab-titles*
                                    :selected-index (or (position (studio-active-tab app) *studio-tabs*) 0)
@@ -3578,7 +3694,7 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                             (reg (make-instance 'ui-vstack :id tab-id :padding 6 :gap 5
                                                 :children (remove nil (list child cbar)))))))
                  (reg (make-instance 'ui-tab-view
-                                     :id :maker-tabs :min-w 360
+                                     :id :maker-tabs :min-w 360 :weight 1
                                      :visible-p (eq (studio-deck app) :make)
                                      :titles *studio-make-tab-titles*
                                      :selected-index (or (position (%studio-active-make-tab app) *studio-make-tabs*) 0)
@@ -3615,7 +3731,7 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                             (reg (make-instance 'ui-vstack :id tab-id :padding 6 :gap 5
                                                 :children (list child))))))
                  (reg (make-instance 'ui-tab-view
-                                     :id :hack-tabs :min-w 360
+                                     :id :hack-tabs :min-w 360 :weight 1
                                      :visible-p (eq (studio-deck app) :hack)
                                      :titles *studio-hack-tab-titles*
                                      :selected-index (or (position (%studio-active-hack-tab app) *studio-hack-tabs*) 0)
@@ -3759,7 +3875,7 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                (reg (make-instance 'ui-split-pane
                                    :id :main-split
                                    :orientation :horizontal
-                                   :sash-position 510
+                                   :sash-position 504
                                    :weight 1
                                    :children (list left-pane right-pane)))))
         (ui-attach (ui-app-root app)
@@ -3797,6 +3913,17 @@ already-selected ROM row, or clicking any directory), loads or enters it."
 
 (defmethod win:app-window-closing :after ((app gbc-studio-app) window)
   (declare (ignore window))
+  ;; Auto-save workspace session if ROM has active patches/bookmarks or an existing sidecar
+  (let* ((rp (studio-rom-path app))
+         (m (studio-machine app))
+         (led (studio-patch-ledger app))
+         (has-patches (and led (plusp (length (or (%chroma-fcall "PATCH-LEDGER-ENTRIES" led) nil)))))
+         (has-bms (plusp (length (or (%chroma-fcall "CHROMA-LIST-BOOKMARKS" app) nil))))
+         (spath (and rp m (%chroma-fcall "CHROMA-SESSION-PATH-FOR-ROM" rp
+                                         :rom-crc32 (gbc-rom-crc32 m)
+                                         :rom-title (gbc-rom-title m)))))
+    (when (and rp (or has-patches has-bms (and spath (probe-file spath))))
+      (ignore-errors (gbc-studio-save-session app :path spath))))
   (setf *gbc-studios* (delete app *gbc-studios*))
   (when (eq *active-gbc-studio* app)
     (setf *active-gbc-studio* (first *gbc-studios*)))

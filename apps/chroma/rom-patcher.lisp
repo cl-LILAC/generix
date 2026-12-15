@@ -676,6 +676,16 @@ live clickable patch ledger rows, IPS export, SEND->CODE, and 0-B idle allocatio
       (t
        (values #x0100 0 nil)))))
 
+(defun %rp-format-hex-preview (octets &optional (max-bytes 4))
+  (let ((n (length octets)))
+    (if (<= n (+ max-bytes 2))
+        (%rp-format-hex-bytes octets)
+        (with-output-to-string (out)
+          (dotimes (i max-bytes)
+            (when (plusp i) (write-char #\Space out))
+            (format out "~2,'0X" (aref octets i)))
+          (write-string ".." out)))))
+
 (defun %rp-rebuild-cache (node)
   (let* ((m (%rp-resolve-machine node))
          (ledger (%rp-ledger node))
@@ -703,11 +713,17 @@ live clickable patch ledger rows, IPS export, SEND->CODE, and 0-B idle allocatio
                  (setf (aref ids i) id
                        (aref ons i) (if on-p 1 0)
                        (aref strs i)
-                       (format nil "[~A] #~D $~2,'0X:~4,'0X ~A (~A -> ~A)"
-                               (if on-p "ON " "OFF")
-                               id bank addr lbl
-                               (%rp-format-hex-bytes orig)
-                               (%rp-format-hex-bytes patched)))))
+                       (if (> (length patched) 6)
+                           (format nil "[~A] #~D $~2,'0X:~4,'0X ~A (~DB: ~A -> ~A)"
+                                   (if on-p "ON " "OFF")
+                                   id bank addr lbl (length patched)
+                                   (%rp-format-hex-preview orig 4)
+                                   (%rp-format-hex-preview patched 4))
+                           (format nil "[~A] #~D $~2,'0X:~4,'0X ~A (~A -> ~A)"
+                                   (if on-p "ON " "OFF")
+                                   id bank addr lbl
+                                   (%rp-format-hex-bytes orig)
+                                   (%rp-format-hex-bytes patched))))))
       (setf (%rp-cached-row-strs node) strs
             (%rp-cached-row-ids node) ids
             (%rp-cached-row-on node) ons))))

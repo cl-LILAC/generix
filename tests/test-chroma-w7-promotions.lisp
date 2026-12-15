@@ -154,7 +154,7 @@
                (dotimes (i n) (setf (aref octs i) (sb-sys:sap-ref-8 sap i)))
                (run-check "ui-chroma-selection-bar renders badge, summary, and buttons to RGBA canvas"
                  (and (>= (ui:ui-w bar) 240)
-                      (>= (ui:ui-h bar) 54)
+                      (>= (ui:ui-h bar) 48)
                       (> (distinct-octet-count octs) 3))))
 
              (loop repeat 8 do

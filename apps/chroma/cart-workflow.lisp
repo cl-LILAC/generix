@@ -175,7 +175,7 @@ respecting LCDC bit 2 (0 -> 8x8 sprites, 1 -> 8x16 sprites)."
                :reader %budget-strip-pcts)
    (labels     :initform (make-array 4 :initial-element "")
                :reader %budget-strip-labels))
-  (:default-initargs :focusable-p nil :min-w 240 :min-h 32 :weight 0)
+  (:default-initargs :focusable-p nil :min-w 240 :min-h 28 :weight 0)
   (:documentation "Compact horizontal Motif Hardware Budget HUD strip (ROM / VRAM / OAM+LINE / CPU%) with 0-B idle allocation."))
 
 (defun %budget-strip-target-machine (node)
@@ -238,7 +238,7 @@ respecting LCDC bit 2 (0 -> 8x8 sprites, 1 -> 8x16 sprites)."
 
 (defmethod generix.ui:ui-measure ((node ui-chroma-budget-strip) w h)
   (declare (ignore w h))
-  (values 240 32))
+  (values 240 28))
 
 (defmethod generix.ui:ui-render ((node ui-chroma-budget-strip) canvas theme root)
   (%budget-strip-ensure-cache node)
@@ -254,8 +254,8 @@ respecting LCDC bit 2 (0 -> 8x8 sprites, 1 -> 8x16 sprites)."
          (gap 6)
          (inner-w (max 64 (- w (* 2 pad) (* 3 gap))))
          (cell-w (max 16 (truncate inner-w 4)))
-         (bar-y (+ dy (max 16 (- h 10))))
-         (bar-h 6))
+         (bar-y (+ dy (max 16 (- h 8))))
+         (bar-h 5))
     (declare (type fixnum dx dy w h pad gap inner-w cell-w bar-y bar-h))
     (generix.canvas:canvas-fill-bevel-rect
      canvas dx dy w h (generix.theme:theme-well-base theme)
@@ -270,7 +270,7 @@ respecting LCDC bit 2 (0 -> 8x8 sprites, 1 -> 8x16 sprites)."
              (col (%budget-bar-color pct)))
         (declare (type fixnum cx pct fill-w))
         (generix.canvas:canvas-draw-text
-         canvas (svref labels i) cx (+ dy 3) fg :font :mono-small)
+         canvas (svref labels i) cx (+ dy 2) fg :font :mono-small)
         (generix.canvas:canvas-fill-rect canvas cx bar-y cell-w bar-h +budget-track-bg+)
         (when (plusp fill-w)
           (generix.canvas:canvas-fill-rect canvas cx bar-y fill-w bar-h col))))))
