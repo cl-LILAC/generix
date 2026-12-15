@@ -956,8 +956,10 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
                                      (let ((r (if (= chunk 1)
                                                   (gbc-step-frame m)
                                                   (gbc-step-frames m chunk))))
-                                       (when (and rb (fboundp 'gbc-rewind-maybe-record))
-                                         (ignore-errors (funcall 'gbc-rewind-maybe-record rb m)))
+                                       (when (and rb (fboundp 'gbc-rewind-push))
+                                         (ignore-errors
+                                           (funcall 'gbc-rewind-push rb m
+                                                    :force (>= chunk (max 1 (rewind-interval-frames rb))))))
                                        r))))
                             (decf rem chunk)
                             (when (member (stop-reason last)

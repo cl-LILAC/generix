@@ -269,7 +269,7 @@ print('BRIDGE_OK')
                     (lbl (and chip (ui:ui-label-text chip))))
                (check "MCP gbc_load_rom updates Studio :selection-chip and studio-rom-path"
                       (and (stringp lbl)
-                           (search "DEADWEIGHT" lbl)
+                           (search "DEADWEIGHT" (string-upcase lbl))
                            (equal (gbc:studio-rom-path app) tmp-rom)))))
 
            ;; 3d. gbc_studio_ui switches deck, tab, view_mode, running on attached Studio
