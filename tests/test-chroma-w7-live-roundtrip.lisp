@@ -453,6 +453,9 @@
            (loop repeat 8 do
              (ui:ui-render bar canvas theme root))
            (sb-ext:gc :full t)
+           (sb-impl::run-pending-finalizers)
+           (sb-ext:gc :full t)
+           (sleep 0.05)
            (let ((b0 (sb-ext:get-bytes-consed)))
              (loop repeat 64 do
                (ui:ui-render bar canvas theme root))

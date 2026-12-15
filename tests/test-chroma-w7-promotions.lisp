@@ -161,6 +161,9 @@
                (generix.chroma::%sb-ensure-cache bar)
                (ui:ui-render bar canvas theme root))
              (sb-ext:gc :full t)
+             (sb-impl::run-pending-finalizers)
+             (sb-ext:gc :full t)
+             (sleep 0.05)
              (let ((c0 (sb-ext:get-bytes-consed)))
                (loop repeat 1024 do
                  (generix.chroma::%sb-ensure-cache bar))
