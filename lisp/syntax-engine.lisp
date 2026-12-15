@@ -176,7 +176,11 @@ escapes. Returns the index after the closing quote, or NIL."
             "multiple-value-list" "nth-value" "destructuring-bind" "handler-case"
             "handler-bind" "restart-case" "restart-bind" "ignore-errors" "declare"
             "declaim" "proclaim" "in-package" "assert" "check-type" "time" "trace"
-            "untrace" "step" "print-unreadable-object" "pprint-logical-block"))
+            "untrace" "step" "print-unreadable-object" "pprint-logical-block"
+            ;; CHROMA GBC DSL & SM83 macro-assembler special forms
+            "goal" "go-state" "with-chroma-program" "with-section"
+            "wait-vblank" "lcd-off" "lcd-on" "emit-oam-dma-routine"
+            "import-uge-song" "org" "db" "dw" "ds" "lbl"))
 
 (declaim (inline lisp-terminator-p))
 (defun lisp-terminator-p (ch)

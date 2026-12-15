@@ -197,4 +197,25 @@
    #:defdata-table #:find-table-schema
    #:chroma-read-table #:chroma-write-table-cell
    #:ui-chroma-data-inspector
-   #:register-chroma-data-mcp-tools #:unregister-chroma-data-mcp-tools))
+   #:register-chroma-data-mcp-tools #:unregister-chroma-data-mcp-tools
+
+   ;; Wave 6 Track 1: Embedded Workbench CHROMA Code Editor (code-editor.lisp)
+   #:ui-chroma-code-editor #:code-editor-view #:code-editor-buffer
+   #:code-editor-load-text #:code-editor-load-file #:code-editor-lift-active-rom
+   #:code-editor-extract-top-level-form #:code-editor-eval-form-at-cursor
+   #:code-editor-build-and-run
+
+   ;; Wave 6 Track 2: Interactive ROM Disassembler, Bank Heatmap & CHROMA Lifter (hack-lifter.lisp)
+   #:chroma-discover-routines #:chroma-annotate-symbol #:chroma-verify-lift-roundtrip
+   #:ui-chroma-hack-lifter
+
+   ;; Wave 6 Track 3: Live SM83/Hex ROM Patcher & Standard IPS Codec (rom-patcher.lisp)
+   #:chroma-assemble-patch-spec
+   #:chroma-patch-ledger #:make-chroma-patch-ledger #:patch-ledger-entries
+   #:chroma-apply-rom-patch #:chroma-toggle-rom-patch #:chroma-revert-all-patches
+   #:encode-ips-patch #:decode-ips-patch #:write-ips-patch-file
+   #:export-patch-ledger-chroma #:ui-chroma-rom-patcher
+
+   ;; Wave 6 Track 4: Lockstep ROM Diff Workbench & ROM-Hacking MCP Tools (lockstep-view.lisp)
+   #:chroma-diff-rom-vs-source #:ui-chroma-lockstep-view
+   #:register-chroma-hack-mcp-tools #:unregister-chroma-hack-mcp-tools))

@@ -564,14 +564,23 @@ Returns a simple-vector of the displaced elements."
   '("defun" "defmethod" "defgeneric" "defclass" "defstruct" "defmacro"
     "defvar" "defparameter" "defconstant" "defpackage" "in-package"
     "define-protocol" "define-command" "define-presentation-type"
-    "define-setting" "define-application" "define-keymap"))
+    "define-setting" "define-application" "define-keymap"
+    ;; CHROMA GBC DSL definers
+    "defchroma-program" "defproc" "definterrupt" "defdata" "defpalette"
+    "deftile" "deftileset" "defmap" "defmetasprite" "defblob"
+    "defwram" "defwram-var" "defhram-var" "defentity" "defscene"
+    "defdialog" "def-sfx" "def-song" "defdata-table" "defgbc-scenario"))
 
 (defparameter *lisp-specials*
   '("let" "let*" "if" "when" "unless" "cond" "case" "ecase" "typecase"
     "loop" "dolist" "dotimes" "lambda" "flet" "labels" "progn" "block"
     "return" "return-from" "unwind-protect" "handler-case" "handler-bind"
     "setf" "setq" "values" "multiple-value-bind" "destructuring-bind"
-    "declare" "and" "or" "not" "t" "nil" "eval-when"))
+    "declare" "and" "or" "not" "t" "nil" "eval-when"
+    ;; CHROMA GBC DSL special forms
+    "goal" "go-state" "with-chroma-program" "with-section"
+    "wait-vblank" "lcd-off" "lcd-on" "emit-oam-dma-routine"
+    "import-uge-song" "org" "db" "dw" "ds" "lbl"))
 
 (defun %make-keyword-set (words)
   (let ((ht (make-hash-table :test #'equalp :size (max 16 (* 2 (length words))))))

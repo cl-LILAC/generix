@@ -153,4 +153,7 @@
    #:register-gbc-power-debug-mcp-tools #:unregister-gbc-power-debug-mcp-tools
 
    ;; Wave 5 Unified CHROMA Branding & Always-Split IDE Deck aliases (studio-ui.lisp)
-   #:open-chroma #:studio-deck #:gbc-studio-select-deck))
+   #:open-chroma #:studio-deck #:gbc-studio-select-deck
+
+   ;; Wave 6 HACK Deck & Embedded Workbench Editor helpers (studio-ui.lisp)
+   #:gbc-studio-select-hack-tab #:gbc-studio-send-to-code))
