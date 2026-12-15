@@ -59,6 +59,7 @@
                 ("NHOOKS" "ADD-HOOK")
                 ("SPINNERET" "WITH-HTML-STRING")
                 ("QURI" "URI")
+                ("CEF" "LAUNCH-OPTIONS")
                 ("NFILES" "CONTENT")
                 ("PS" "CHAIN" "@" "CREATE")
                 ("THEME" "THEME" "THEMED-CSS" "BACKGROUND-COLOR" "BACKGROUND-COLOR-"
@@ -170,6 +171,7 @@
                 (search "\"space space\"" text)
                 (search "generix-show-cheatsheet" text)
                 (search "DuckDuckGo" text)
+                (search "--ozone-platform=wayland" text)
                 (search "nyxt:format-status" text)
                 (not (search "remote-execution-p" (n:nyxt-generate-generix-config nil)))
                 (not (n:nyxt-busy-p))))

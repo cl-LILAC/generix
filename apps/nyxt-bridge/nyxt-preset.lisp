@@ -375,8 +375,24 @@
           (generix-print-status win))))))
 
 ;;; ============================================================================
-;;; 3. Search Engines (DuckDuckGo default + g / k / w / gh / cl)
+;;; 3. Native Wayland Ozone (Crisp HiDPI / Fractional Scaling) & Search Engines
 ;;; ============================================================================
+
+;; Nyxt 5.2.0 injects --ozone-platform=x11 on Wayland unless an --ozone-platform
+;; switch is already present in CEF:LAUNCH-OPTIONS, forcing blurry 1x XWayland
+;; scaling under HiDPI (e.g. 1.5x). Use native Ozone Wayland so Generix's
+;; wp_fractional_scale_v1 + viewporter render crisp native pixels.
+;; Set NYXT_FORCE_X11=1 in the environment to fall back to XWayland if needed.
+(define-configuration nyxt:browser
+  ((cef:launch-options
+    (if (and (uiop:getenvp \"WAYLAND_DISPLAY\")
+             (not (equal \"1\" (uiop:getenvp \"NYXT_FORCE_X11\"))))
+        (append (remove-if (lambda (opt)
+                             (and (stringp opt)
+                                  (uiop:string-prefix-p \"--ozone-platform\" opt)))
+                           %slot-value%)
+                '(\"--ozone-platform=wayland\"))
+        %slot-value%))))
 
 (define-configuration nyxt:browser
   ((nyxt:search-engines
