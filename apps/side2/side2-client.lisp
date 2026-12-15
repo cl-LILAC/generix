@@ -109,7 +109,15 @@
           ;; Protocol Rev 7 TerminalRename
           side2-terminal-rename-available-p
           side2-rename-terminal-protocol
-          *side2-pane-name-hook*))
+          *side2-pane-name-hook*
+          ;; SpaceDelete / TerminalClose / starter template argv
+          side2-delete-available-p
+          side2-template-argv
+          side2-delete-space
+          side2-close-terminal
+          side2-delete-terminal
+          delete-side2-space
+          close-side2-terminal))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 1. Foreign interface
@@ -171,11 +179,20 @@ An ABI 4 shim still loads cleanly with transcript features gated off.")
 (sb-alien:define-alien-routine ("gx_side2_space_select" %space-select) sb-alien:int
   (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
   (space-id (sb-alien:unsigned 64)))
+(sb-alien:define-alien-routine ("gx_side2_space_delete" %space-delete) sb-alien:int
+  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
+  (space-id (sb-alien:unsigned 64)))
 (sb-alien:define-alien-routine ("gx_side2_tab_create" %tab-create) sb-alien:int
   (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
   (space-id (sb-alien:unsigned 64)) (title (sb-alien:c-string :external-format :utf-8))
   (nodes sb-sys:system-area-pointer) (count sb-alien:unsigned-int)
   (cwd (sb-alien:c-string :external-format :utf-8)))
+(sb-alien:define-alien-routine ("gx_side2_tab_create_tpl" %tab-create-tpl) sb-alien:int
+  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
+  (space-id (sb-alien:unsigned 64)) (title (sb-alien:c-string :external-format :utf-8))
+  (nodes sb-sys:system-area-pointer) (count sb-alien:unsigned-int)
+  (cwd (sb-alien:c-string :external-format :utf-8))
+  (template-name (sb-alien:c-string :external-format :utf-8)))
 ;; A NIL title is a null pointer: keep the tab's title.
 (sb-alien:define-alien-routine ("gx_side2_tab_update" %tab-update) sb-alien:int
   (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
@@ -184,6 +201,14 @@ An ABI 4 shim still loads cleanly with transcript features gated off.")
   (active-leaf sb-alien:unsigned-int)
   (nodes sb-sys:system-area-pointer) (count sb-alien:unsigned-int)
   (cwd (sb-alien:c-string :external-format :utf-8)))
+(sb-alien:define-alien-routine ("gx_side2_tab_update_tpl" %tab-update-tpl) sb-alien:int
+  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
+  (tab-id (sb-alien:unsigned 64)) (workspace-rev (sb-alien:unsigned 64))
+  (title (sb-alien:c-string :external-format :utf-8)) (pinned sb-alien:int)
+  (active-leaf sb-alien:unsigned-int)
+  (nodes sb-sys:system-area-pointer) (count sb-alien:unsigned-int)
+  (cwd (sb-alien:c-string :external-format :utf-8))
+  (template-name (sb-alien:c-string :external-format :utf-8)))
 (sb-alien:define-alien-routine ("gx_side2_tab_close" %tab-close) sb-alien:int
   (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
   (tab-id (sb-alien:unsigned 64)))
@@ -194,6 +219,14 @@ An ABI 4 shim still loads cleanly with transcript features gated off.")
   (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
   (cols sb-alien:unsigned-int) (rows sb-alien:unsigned-int)
   (cwd (sb-alien:c-string :external-format :utf-8)))
+(sb-alien:define-alien-routine ("gx_side2_terminal_create_argv" %terminal-create-argv) sb-alien:int
+  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
+  (cols sb-alien:unsigned-int) (rows sb-alien:unsigned-int)
+  (cwd (sb-alien:c-string :external-format :utf-8))
+  (argv sb-sys:system-area-pointer) (argc sb-alien:unsigned-int))
+(sb-alien:define-alien-routine ("gx_side2_terminal_close" %terminal-close) sb-alien:int
+  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
+  (session-id (sb-alien:unsigned 64)) (signal sb-alien:int))
 (sb-alien:define-alien-routine ("gx_side2_terminal_rename" %terminal-rename) sb-alien:int
   (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
   (session-id (sb-alien:unsigned 64))
@@ -353,6 +386,61 @@ is supplied) DAEMON is live and speaks protocol revision >= 7."
        (or (null daemon)
            (and (side2-daemon-live-p daemon)
                 (>= (side2-daemon-version daemon) +terminal-rename-revision+)))))
+
+(defun side2-delete-available-p ()
+  "True when the loaded shim exports gx_side2_space_delete and gx_side2_terminal_close."
+  (and *library-loaded*
+       (not (null (sb-sys:find-foreign-symbol-address "gx_side2_space_delete")))
+       (not (null (sb-sys:find-foreign-symbol-address "gx_side2_terminal_close")))))
+
+(defun %terminal-argv-available-p ()
+  (and *library-loaded*
+       (not (null (sb-sys:find-foreign-symbol-address "gx_side2_terminal_create_argv")))))
+
+(defun %tab-tpl-available-p ()
+  (and *library-loaded*
+       (not (null (sb-sys:find-foreign-symbol-address "gx_side2_tab_create_tpl")))
+       (not (null (sb-sys:find-foreign-symbol-address "gx_side2_tab_update_tpl")))))
+
+(defun side2-template-argv (template)
+  "Map a starter template keyword or name (shell, claude, codex, agy) to TerminalCreate argv."
+  (let ((key (cond ((null template) "shell")
+                   ((symbolp template) (string-downcase (symbol-name template)))
+                   ((stringp template) (string-downcase (string-trim '(#\Space #\Tab) template)))
+                   (t "shell"))))
+    (cond ((or (zerop (length key)) (string= key "shell")) nil)
+          ((member key '("claude" "codex" "agy") :test #'string=) (list key))
+          (t (list key)))))
+
+(defun %normalize-template-name (template)
+  (let ((key (cond ((null template) nil)
+                   ((symbolp template) (string-downcase (symbol-name template)))
+                   ((stringp template) (string-downcase (string-trim '(#\Space #\Tab) template)))
+                   (t nil))))
+    (when (and (stringp key) (plusp (length key))) key)))
+
+(defun %call-with-c-argv (argv fn)
+  "Marshal a list of UTF-8 strings ARGV into a temporary C char** array and invoke FN with (SAP COUNT)."
+  (let ((n (length argv)))
+    (if (zerop n)
+        (funcall fn (sb-sys:int-sap 0) 0)
+        (let ((ptrs (sb-alien:make-alien sb-sys:system-area-pointer n))
+              (bufs nil))
+          (unwind-protect
+               (progn
+                 (loop for s in argv
+                       for i from 0
+                       do (let* ((octets (sb-ext:string-to-octets s :external-format :utf-8 :null-terminate t))
+                                 (len (length octets))
+                                 (buf (sb-alien:make-alien (sb-alien:unsigned 8) len))
+                                 (sap (sb-alien:alien-sap buf)))
+                            (push buf bufs)
+                            (dotimes (j len)
+                              (setf (sb-sys:sap-ref-8 sap j) (aref octets j)))
+                            (setf (sb-alien:deref ptrs i) sap)))
+                 (funcall fn (sb-alien:alien-sap ptrs) n))
+            (dolist (b bufs) (sb-alien:free-alien b))
+            (sb-alien:free-alien ptrs))))))
 
 (defun side2-protocol-info ()
   "Describe the side2 protocol the shim was compiled against."
@@ -2568,12 +2656,63 @@ Every side2 client follows."
   (%send-edit (side2-object-daemon space) continuation
               (lambda (handle request) (%space-select handle request (side2-object-id space)))))
 
-(defun side2-create-terminal (daemon &key (cwd "") (cols 80) (rows 24) continuation)
-  "Start a shell on DAEMON in CWD. CONTINUATION receives the SIDE2-TERMINAL. A
-terminal is not in any tab until a layout names it; one that never gets a pane
-keeps running and stays in the daemon's terminal list."
-  (%send-edit daemon continuation
-              (lambda (handle request) (%terminal-create handle request cols rows cwd))))
+(defun side2-delete-space (space &optional continuation)
+  "Permanently delete SPACE and its tabs via side2d's SpaceDelete RPC.
+CONTINUATION receives T and NIL on Ack, or NIL and a reason string on failure."
+  (cond ((not (typep space 'side2-space))
+         (%refuse continuation "not a side2 Space"))
+        ((not (side2-delete-available-p))
+         (%refuse continuation "restart Generix to load the rebuilt side2 client library"))
+        (t (%send-edit (side2-object-daemon space) continuation
+                       (lambda (handle request)
+                         (%space-delete handle request (side2-object-id space)))))))
+
+(defun side2-create-terminal (daemon &key (cwd "") (cols 80) (rows 24) template argv continuation)
+  "Start a shell or agent (via TEMPLATE or explicit ARGV) on DAEMON in CWD.
+CONTINUATION receives the SIDE2-TERMINAL. A terminal is not in any tab until a
+layout names it; one that never gets a pane keeps running and stays in the
+daemon's terminal list."
+  (let ((cmd-argv (or argv (and template (side2-template-argv template)))))
+    (%send-edit daemon continuation
+                (lambda (handle request)
+                  (if (and cmd-argv (%terminal-argv-available-p))
+                      (%call-with-c-argv
+                       cmd-argv
+                       (lambda (ptr argc)
+                         (%terminal-create-argv handle request cols rows cwd ptr argc)))
+                      (%terminal-create handle request cols rows cwd))))))
+
+(defun side2-close-terminal (terminal &key (signal 0) continuation)
+  "Send TerminalClose for TERMINAL (SIGNAL 0 defaults to SIGHUP on side2d).
+CONTINUATION receives T and NIL on Ack, or NIL and a reason string on failure."
+  (cond ((not (typep terminal 'side2-terminal))
+         (%refuse continuation "not a side2 terminal"))
+        ((not (and (integerp signal) (<= 0 signal 63)))
+         (%refuse continuation "invalid signal number"))
+        ((not (side2-delete-available-p))
+         (%refuse continuation "restart Generix to load the rebuilt side2 client library"))
+        (t (%send-edit (side2-object-daemon terminal) continuation
+                       (lambda (handle request)
+                         (%terminal-close handle request (side2-object-id terminal) signal))))))
+
+(defun side2-delete-terminal (terminal &key (signal 0) (remove-pane t) continuation)
+  "Kill/close TERMINAL via side2d's TerminalClose RPC and (when REMOVE-PANE is
+true and TERMINAL is mounted in a tab pane) remove its pane from its tab so the
+sidebar updates immediately."
+  (let ((pane (and remove-pane (typep terminal 'side2-terminal) (side2-terminal-pane terminal))))
+    (side2-close-terminal
+     terminal :signal signal
+     :continuation
+     (lambda (ok problem)
+       (cond ((not ok)
+              (when continuation (funcall continuation nil problem)))
+             ((and pane (%pane-current-p pane))
+              (side2-close-pane pane
+                                (lambda (pane-ok pane-problem)
+                                  (declare (ignore pane-ok pane-problem))
+                                  (when continuation (funcall continuation t nil)))))
+             (t
+              (when continuation (funcall continuation t nil))))))))
 
 (defun side2-rename-terminal-protocol (terminal name &optional continuation)
   "Rename TERMINAL via protocol Rev 7 TerminalRename (empty string \"\" clears
@@ -2610,24 +2749,26 @@ else NIL and the reason."
                                     :fresh-p fresh))
         (buffer (make-layout-node :kind :editor :buffer-id (side2-object-id buffer)))))
 
-(defun %with-new-leaf (daemon cwd terminal buffer continuation then)
+(defun %with-new-leaf (daemon cwd terminal buffer continuation then &key template argv)
   "Call THEN with the layout node of a new pane showing TERMINAL or BUFFER, or
-of a shell started in CWD when neither is given."
+of a shell/agent started in CWD when neither is given."
   (cond ((and terminal buffer) (%refuse continuation "a pane shows a terminal or a buffer"))
         ((or terminal buffer) (funcall then (%new-leaf terminal buffer nil)))
         (t (side2-create-terminal
-            daemon :cwd cwd
+            daemon :cwd cwd :template template :argv argv
             :continuation (lambda (created problem)
                             (if (typep created 'side2-terminal)
                                 (funcall then (%new-leaf created nil t))
                                 (%refuse continuation (or problem "side2d made no terminal"))))))))
 
 (defun side2-create-tab (space &key (title "shell") (cwd (side2-space-cwd space))
-                                 terminal buffer continuation)
+                                 terminal buffer template argv continuation)
   "Add a tab to SPACE with one pane: TERMINAL or BUFFER when given, else a new
-shell started in CWD. side2d makes the new tab the Space's active one.
-CONTINUATION receives the SIDE2-TAB."
-  (let ((daemon (side2-object-daemon space)) (problem (%name-problem title "the tab title")))
+shell or starter agent (TEMPLATE / ARGV) started in CWD. side2d makes the new
+tab the Space's active one. CONTINUATION receives the SIDE2-TAB."
+  (let ((daemon (side2-object-daemon space))
+        (problem (%name-problem title "the tab title"))
+        (tpl (%normalize-template-name template)))
     (cond (problem (%refuse continuation problem))
           ((not (side2-daemon-live-p daemon)) (%refuse continuation "side2d is not connected"))
           (t (%with-new-leaf
@@ -2637,8 +2778,12 @@ CONTINUATION receives the SIDE2-TAB."
                   (sb-sys:with-pinned-objects (octets)
                     (%send-edit daemon continuation
                                 (lambda (handle request)
-                                  (%tab-create handle request (side2-object-id space) title
-                                               (sb-sys:vector-sap octets) 1 cwd)))))))))))
+                                  (if (and tpl (%tab-tpl-available-p))
+                                      (%tab-create-tpl handle request (side2-object-id space) title
+                                                       (sb-sys:vector-sap octets) 1 cwd tpl)
+                                      (%tab-create handle request (side2-object-id space) title
+                                                   (sb-sys:vector-sap octets) 1 cwd)))))))
+              :template tpl :argv argv)))))
 
 (defun side2-close-tab (tab &optional continuation)
   "Close TAB. Its terminals keep running, as they do when the side2 window
@@ -2659,7 +2804,7 @@ closes a tab."
   (eq tab (side2-find-tab (side2-object-daemon tab) (side2-object-id tab))))
 
 (defun side2-update-tab-layout (tab layout &key active-leaf title (pinned :keep) (cwd "")
-                                             continuation)
+                                             template continuation)
   "Replace TAB's split tree with LAYOUT, a vector made by SIDE2-TAB-LAYOUT,
 SIDE2-LAYOUT-SPLIT or SIDE2-LAYOUT-CLOSE from TAB as it is now. ACTIVE-LEAF
 defaults to the tab's active pane where LAYOUT still has it. TITLE and PINNED
@@ -2672,7 +2817,8 @@ receives the SIDE2-TAB."
                        (find origin leaves
                              :key (lambda (index) (layout-node-origin (aref layout index)))))
                      (first leaves)))
-         (problem (and title (%name-problem title "the tab title"))))
+         (problem (and title (%name-problem title "the tab title")))
+         (tpl (%normalize-template-name template)))
     (cond ((not (%tab-current-p tab)) (%refuse continuation "that tab is gone"))
           ((null leaves) (%refuse continuation "that is not a layout side2d accepts"))
           ((not (member active leaves)) (%refuse continuation "the active pane must be a leaf"))
@@ -2681,10 +2827,15 @@ receives the SIDE2-TAB."
                (sb-sys:with-pinned-objects (octets)
                  (%send-edit daemon continuation
                              (lambda (handle request)
-                               (%tab-update handle request (side2-object-id tab) revision title
-                                            (case pinned (:keep -1) ((nil) 0) (t 1))
-                                            active (sb-sys:vector-sap octets) (length layout)
-                                            cwd)))))))))
+                               (if (and tpl (%tab-tpl-available-p))
+                                   (%tab-update-tpl handle request (side2-object-id tab) revision title
+                                                    (case pinned (:keep -1) ((nil) 0) (t 1))
+                                                    active (sb-sys:vector-sap octets) (length layout)
+                                                    cwd tpl)
+                                   (%tab-update handle request (side2-object-id tab) revision title
+                                                (case pinned (:keep -1) ((nil) 0) (t 1))
+                                                active (sb-sys:vector-sap octets) (length layout)
+                                                cwd))))))))))
 
 (defun %pane-current-p (pane)
   (let ((tab (side2-pane-tab pane)))
@@ -2710,20 +2861,24 @@ may no longer be.")
           (space (side2-space-cwd space))
           (t ""))))
 
-(defun side2-split-pane (pane &key vertical terminal buffer (ratio 500) continuation)
+(defun side2-split-pane (pane &key vertical terminal buffer (ratio 500) cwd template argv continuation)
   "Split PANE in two and make the new half the active pane. VERTICAL puts the
 new pane to the right of PANE, otherwise below it. The new pane shows TERMINAL
-or BUFFER when given, else a new shell started in PANE's directory.
-CONTINUATION receives the SIDE2-TAB."
-  (let ((daemon (side2-object-daemon pane)) (tab (side2-pane-tab pane)) (cwd nil))
+or BUFFER when given, else a new shell or starter agent (TEMPLATE / ARGV)
+started in CWD (defaulting to PANE's directory). CONTINUATION receives the
+SIDE2-TAB."
+  (let ((daemon (side2-object-daemon pane))
+        (tab (side2-pane-tab pane))
+        (tpl (%normalize-template-name template))
+        (use-cwd nil))
     (cond ((not (%pane-current-p pane)) (%refuse continuation "that pane is gone"))
           ((not (side2-tab-editable-p tab)) (%refuse continuation "that tab's layout is damaged"))
           ((> (+ 2 (length (side2-tab-nodes tab))) +layout-max-nodes+)
            (%refuse continuation "that tab is full"))
           ((not (side2-daemon-live-p daemon)) (%refuse continuation "side2d is not connected"))
-          (t (setf cwd (%pane-cwd pane))
+          (t (setf use-cwd (if (and (stringp cwd) (plusp (length cwd))) cwd (%pane-cwd pane)))
              (%with-new-leaf
-              daemon cwd terminal buffer continuation
+              daemon use-cwd terminal buffer continuation
               (lambda (leaf)
                 ;; A new shell took a round trip: the tab may have changed.
                 (if (%pane-current-p pane)
@@ -2731,10 +2886,11 @@ CONTINUATION receives the SIDE2-TAB."
                         (side2-layout-split (side2-tab-layout tab) (side2-pane-index pane)
                                             vertical leaf :ratio ratio)
                       (if layout
-                          (side2-update-tab-layout tab layout :active-leaf active :cwd cwd
-                                                              :continuation continuation)
+                          (side2-update-tab-layout tab layout :active-leaf active :cwd use-cwd
+                                                              :template tpl :continuation continuation)
                           (%refuse continuation "that split is not possible")))
-                    (%refuse continuation "the layout changed; try again"))))))))
+                    (%refuse continuation "the layout changed; try again")))
+              :template tpl :argv argv)))))
 
 (defun side2-close-pane (pane &optional continuation)
   "Remove PANE from its tab; its sibling takes the room. Closing a tab's only
@@ -3810,6 +3966,14 @@ Generix runs for the endpoint is started again first if it is down."
 (define-command select-side2-space ((space side2-space)) ()
   "Make this the active Space of its side2d. Every side2 window follows."
   (side2-select-space space))
+
+(define-command delete-side2-space ((space side2-space)) ()
+  "Delete a side2 Space and its tabs via side2d SpaceDelete."
+  (side2-delete-space space))
+
+(define-command close-side2-terminal ((terminal side2-terminal)) ()
+  "Kill/close a side2 terminal via side2d TerminalClose."
+  (side2-delete-terminal terminal))
 
 (define-command create-side2-tab ((space side2-space)) ()
   "Add a tab with a new shell to a side2 Space."

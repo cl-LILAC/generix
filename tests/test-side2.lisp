@@ -137,6 +137,9 @@
 (sb-alien:define-alien-routine ("gx_mock_input_log" %mock-input-log) sb-alien:int
   (mock sb-sys:system-area-pointer) (out sb-sys:system-area-pointer)
   (cap sb-alien:unsigned-int))
+(sb-alien:define-alien-routine ("gx_mock_last_terminal_argv" %mock-last-terminal-argv) sb-alien:int
+  (mock sb-sys:system-area-pointer) (out sb-sys:system-area-pointer)
+  (cap sb-alien:unsigned-int))
 
 (sb-alien:define-alien-routine ("gx_mock_select_space" mock-select-space) sb-alien:int
   (mock sb-sys:system-area-pointer) (space (sb-alien:unsigned 64)))
@@ -191,6 +194,10 @@
 (defconstant +transcript-watches+ 48)
 (defconstant +transcript-unwatches+ 49)
 (defconstant +terminal-renames+ 50)
+(defconstant +space-deletes+ 51)
+(defconstant +terminal-closes+ 52)
+(defconstant +last-close-session+ 53)
+(defconstant +last-close-signal+ 54)
 (defconstant +idle+ 1)
 (defconstant +working+ 2)
 (defconstant +blocked+ 3)
@@ -208,6 +215,8 @@
 (defun mock-text (buffer-id)
   (mock-string (lambda (out cap) (%mock-buffer-text *mock* buffer-id out cap))))
 (defun mock-last-paste () (mock-string (lambda (out cap) (%mock-last-paste *mock* out cap))))
+(defun mock-last-terminal-argv (&optional (mock *mock*))
+  (mock-string (lambda (out cap) (%mock-last-terminal-argv mock out cap))))
 
 (defun mock-client-name (mock)
   (let ((buffer (sb-alien:make-alien sb-alien:char 256)))
@@ -4102,11 +4111,14 @@ gets both the next time it refreshes, as one left open across reload-generix doe
     (ui-rebuild-children main (remove (gethash :hosts-bar widgets) (ui-children main)))
     (ui-rebuild-children outer (list scroll (second (ui-children outer))))
     (ui-rebuild-children toolbar (remove-if (lambda (n)
-                                              (member (ui-id n) '(:nav-toggle :side2-find-btn :sync-activities
+                                              (member (ui-id n) '(:nav-toggle :side2-find-btn
+                                                                  :side2-add-btn :side2-delete-btn
+                                                                  :sync-activities
                                                                   :hosts-toggle :compact-toggle)))
                                             (ui-children toolbar)))
     (dolist (id '(:hosts-bar :hosts :host-name :host-add :host-reconnect :host-disconnect
-                  :nav-toggle :side2-find-btn :sync-activities :hosts-toggle :compact-toggle :host-status
+                  :nav-toggle :side2-find-btn :side2-add-btn :side2-delete-btn
+                  :sync-activities :hosts-toggle :compact-toggle :host-status
                   :view-bar :view-selector :view-menu :scope-bar :scope-label :scope-clear
                   :view-opt-terminal :view-opt-chat :view-opt-agents :view-opt-reviewer
                   :view-opt-status :view-opt-prompts
@@ -4587,16 +4599,32 @@ hunks, one that a second Generix image accepts and one it refuses."
         (save-capture "build/side2-chat-dots.png")
         (let ((cin (find-id :chat-input)))
           (when cin (setf (ui-value cin) "") (pump 2)))
-        (check "Captured Moshi Chat v3 (inline PNG, thinking card, Unread tree, FIND button) to build/side2-chat-dots.png"
+        ;; Also capture the Add Space/Tab/Agent dialog and Delete confirmation dialog!
+        (mc:side2-open-add-dialog *app* :kind :shell :template "claude")
+        (setf (ui-value (find-id :side2-add-name)) "Refactor Agent")
+        (pump 4)
+        (save-capture "build/side2-add-dialog.png")
+        (mc:side2-open-delete-dialog *app* :kind :shell)
+        (pump 4)
+        (save-capture "build/side2-delete-dialog.png")
+        (mc:side2-close-delete-dialog *app*)
+        (pump 2)
+        (check "Captured Moshi Chat v3 + Add & Delete dialogs to build/side2-{chat-dots,add-dialog,delete-dialog}.png"
           (and (eq :chat (mc:side2-active-view *app*))
                (eq :blocked (mc:side2-node-status-dot (side2-find-tab d 1)))
                (eq :done-unread (mc:side2-node-status-dot (side2-find-tab d 3)))
                (plusp (length (mc:side2-unread-terminals)))
                (ui-visible-p (find-id :side2-find-btn))
+               (ui-visible-p (find-id :side2-add-btn))
+               (ui-visible-p (find-id :side2-delete-btn))
                (ui-visible-p (find-id :chat-thinking-toggle))
                (ui-visible-p (find-id :layout-add-space))
                (typep (find-id :chat-minimap) 'mc:chat-minimap-rail)
                (with-open-file (in "build/side2-chat-dots.png" :element-type '(unsigned-byte 8))
+                 (> (file-length in) 4096))
+               (with-open-file (in "build/side2-add-dialog.png" :element-type '(unsigned-byte 8))
+                 (> (file-length in) 4096))
+               (with-open-file (in "build/side2-delete-dialog.png" :element-type '(unsigned-byte 8))
                  (> (file-length in) 4096))))
         (setf (mc::layout-bar-open-p *app*) nil)
         (mc::apply-chrome-visibility *app*)
@@ -5737,6 +5765,262 @@ hunks, one that a second Generix image accepts and one it refuses."
         (dismiss-notification :all)
         (pump 3)))))
 
+(defun side2-add-delete-dialog-tests ()
+  "End-to-end tests for:
+  1) SpaceDelete, TerminalClose, and TerminalCreate(argv) wire fixtures & Lisp client RPCs,
+  2) Add Space / Tab / Shell-or-Agent (shell, claude, codex, agy) dialog with fleet Host picker,
+  3) Delete Shell / Tab / Space dialog with explicit confirmation prompt (0 RPCs until confirmed),
+  4) Ctrl+N / Ctrl+Shift+D / Escape shortcuts and 0 B idle allocation."
+  (check "SpaceDelete, TerminalClose, and TerminalCreate(argv) wire fixtures encode cleanly"
+    (and (plusp (length (fixture "space-delete")))
+         (plusp (length (fixture "terminal-close")))
+         (plusp (length (fixture "terminal-create-argv")))
+         (side2-delete-available-p)
+         (null (side2-template-argv "shell"))
+         (equal '("claude") (side2-template-argv "claude"))
+         (equal '("codex") (side2-template-argv "codex"))
+         (equal '("agy") (side2-template-argv "agy"))))
+  (let* ((m1 (mock-start (socket-path "dlg-local") *revision* 9101))
+         (m2 (mock-start (socket-path "dlg-remote") *revision* 9102))
+         (*mock* m1)
+         (ep1 (side2-connect :socket-path (socket-path "dlg-local")
+                             :name "local" :backoff-min-ms 20 :backoff-max-ms 200))
+         (ep2 (side2-connect
+               :endpoint (make-instance 'side2-forwarded-endpoint
+                                        :name "chungus2" :remote-host "chungus2"
+                                        :remote-socket "/run/user/1000/side2/side2d.sock"
+                                        :socket-path (socket-path "dlg-remote"))))
+         (*endpoint* ep1))
+    (unwind-protect
+         (progn
+           (wait-until "dlg fleet connected"
+                       (lambda () (and (connected-and-synced-p ep1) (connected-and-synced-p ep2))))
+           (pump 4)
+           (dismiss-notification :all)
+           (let* ((d1 (endpoint-daemon ep1))
+                  (d2 (endpoint-daemon ep2))
+                  (add-btn (find-id :side2-add-btn))
+                  (del-btn (find-id :side2-delete-btn))
+                  (add-dlg (find-id :side2-add-dialog))
+                  (del-dlg (find-id :side2-delete-dialog)))
+             (check "Side2 toolbar exposes + NEW and DELETE buttons with dialogs hidden by default"
+               (and add-btn del-btn add-dlg del-dlg
+                    (ui-visible-p add-btn) (ui-enabled-p add-btn)
+                    (ui-visible-p del-btn) (ui-enabled-p del-btn)
+                    (not (ui-visible-p add-dlg))
+                    (not (ui-visible-p del-dlg))))
+             ;; Idle 0 B check with both dialogs mounted & hidden!
+             (idle-allocation-test "Side2 with Add & Delete dialog panels mounted (hidden)")
+
+             ;; 1. Clicking + NEW opens Add dialog, shows Fleet Host picker (>1 live host), Escape closes with 0 RPCs
+             (let ((sc-before (mock-counter m1 +space-creates+))
+                   (tc-before (mock-counter m1 +tab-creates+))
+                   (tm-before (mock-counter m1 +terminal-creates+)))
+               (click add-btn)
+               (pump 3)
+               (check "Clicking + NEW opens Add dialog with fleet Host picker visible and focuses name input"
+                 (and (ui-visible-p add-dlg)
+                      (ui-visible-p (find-id :side2-add-host-row))
+                      (eq (find-id :side2-add-name) (ui-focused-node (ui-app-root *app*)))))
+               (mc:side2-add-dialog-cycle-host *app*)
+               (pump 2)
+               (check "Cycling Host in fleet mode switches target endpoint to chungus2"
+                 (and (eq ep2 (mc::add-dialog-endpoint add-dlg))
+                      (search "chungus2" (ui-label-text (find-id :side2-add-host-btn)))))
+               ;; Escape closes cleanly without sending any RPC
+               (key 1 #xff1b 0)
+               (pump 2)
+               (check "Pressing Escape closes Add dialog cleanly without sending RPCs"
+                 (and (not (ui-visible-p add-dlg))
+                      (= sc-before (mock-counter m1 +space-creates+))
+                      (= tc-before (mock-counter m1 +tab-creates+))
+                      (= tm-before (mock-counter m1 +terminal-creates+)))))
+
+             ;; 2. Add Space on remote host chungus2 with starter template 'claude'
+             (let ((sc2 (mock-counter m2 +space-creates+))
+                   (tc2 (mock-counter m2 +tab-creates+))
+                   (tm2 (mock-counter m2 +terminal-creates+)))
+               (mc:side2-open-add-dialog *app* :kind :space :template "claude" :host ep2)
+               (setf (ui-value (find-id :side2-add-name)) "cadrlet"
+                     (ui-value (find-id :side2-add-cwd)) "/src/cadrlet")
+               (pump 2)
+               (mc:side2-commit-add-dialog *app*)
+               (wait-until "new Space + claude tab on chungus2"
+                           (lambda ()
+                             (let ((sp (find "cadrlet" (side2-daemon-spaces d2)
+                                             :key #'side2-space-name :test #'string=)))
+                               (and sp (plusp (length (side2-space-tabs sp)))))))
+               (pump 3)
+               (let* ((sp (find "cadrlet" (side2-daemon-spaces d2)
+                                :key #'side2-space-name :test #'string=))
+                      (tb (first (side2-space-tabs sp))))
+                 (check "Add Space dialog sends SpaceCreate + TabCreate + TerminalCreate(claude) on chosen fleet host and updates sidebar"
+                   (and (not (ui-visible-p add-dlg))
+                        (= (1+ sc2) (mock-counter m2 +space-creates+))
+                        (= (1+ tc2) (mock-counter m2 +tab-creates+))
+                        (= (1+ tm2) (mock-counter m2 +terminal-creates+))
+                        (string= "claude" (mock-last-terminal-argv m2))
+                        sp tb (string= "claude" (side2-tab-title tb))
+                        (some (lambda (lbl) (search "cadrlet" lbl)) (row-labels :tree))))))
+
+             ;; 3. Add Tab on local host with starter template 'codex'
+             (let* ((sp1 (side2-find-space d1 1))
+                    (tc1 (mock-counter m1 +tab-creates+))
+                    (tm1 (mock-counter m1 +terminal-creates+)))
+               (setf (mc::layout-target *app*) sp1)
+               (mc:side2-open-add-dialog *app* :kind :tab :template "codex" :host ep1)
+               (setf (ui-value (find-id :side2-add-name)) "codex-review"
+                     (ui-value (find-id :side2-add-cwd)) "/home/dev/generix")
+               (pump 2)
+               (mc:side2-commit-add-dialog *app*)
+               (wait-until "new codex tab on local"
+                           (lambda ()
+                             (find "codex-review" (side2-daemon-tabs d1)
+                                   :key #'side2-tab-title :test #'string=)))
+               (pump 3)
+               (check "Add Tab dialog sends TerminalCreate(codex) + TabCreate and updates sidebar live"
+                 (and (not (ui-visible-p add-dlg))
+                      (= (1+ tc1) (mock-counter m1 +tab-creates+))
+                      (= (1+ tm1) (mock-counter m1 +terminal-creates+))
+                      (string= "codex" (mock-last-terminal-argv m1))
+                      (some (lambda (lbl) (search "codex-review" lbl)) (row-labels :tree)))))
+
+             ;; 4. Add Shell/Agent (agy) via Split V (PaneSplit -> TerminalCreate + TabUpdate) + optional TerminalRename!
+             (let* ((tab1 (side2-find-tab d1 1))
+                    (pane1 (first (side2-tab-panes tab1)))
+                    (panes-before (length (side2-tab-panes tab1)))
+                    (tu1 (mock-counter m1 +tab-updates+))
+                    (tm1 (mock-counter m1 +terminal-creates+))
+                    (rn1 (mock-counter m1 +terminal-renames+)))
+               (setf (mc::layout-target *app*) pane1)
+               (mc:side2-open-add-dialog *app* :kind :shell :template "agy" :host ep1)
+               (mc:side2-add-dialog-set-split-mode *app* :split-v)
+               (setf (ui-value (find-id :side2-add-name)) "Agy Worker")
+               (pump 2)
+               (mc:side2-commit-add-dialog *app*)
+               (wait-until "split pane agy + rename"
+                           (lambda ()
+                             (and (> (length (side2-tab-panes tab1)) panes-before)
+                                  (> (mock-counter m1 +terminal-renames+) rn1))))
+               (pump 3)
+               (check "Add Shell/Agent dialog splits pane with agy argv, renames via TerminalRename, and updates sidebar live"
+                 (and (not (ui-visible-p add-dlg))
+                      (= (1+ tm1) (mock-counter m1 +terminal-creates+))
+                      (= (1+ tu1) (mock-counter m1 +tab-updates+))
+                      (string= "agy" (mock-last-terminal-argv m1))
+                      (= (1+ panes-before) (length (side2-tab-panes tab1)))
+                      (some (lambda (lbl) (search "Agy Worker" lbl)) (row-labels :tree)))))
+
+             ;; 5. Delete Confirmation Dialog — Safety: opening & canceling sends ZERO destructive RPCs!
+             (let* ((tab1 (side2-find-tab d1 1))
+                    (target-pane (side2-tab-active-pane tab1))
+                    (target-term (and target-pane (side2-pane-terminal target-pane)))
+                    (tc-before (mock-counter m1 +terminal-closes+))
+                    (tabc-before (mock-counter m1 +tab-closes+))
+                    (sd-before (mock-counter m1 +space-deletes+)))
+               (setf (mc::layout-target *app*) target-pane
+                     (mc::term-choice *app*) target-term)
+               (click del-btn)
+               (pump 3)
+               (check "Opening Delete dialog shows explicit confirmation prompt, focuses CANCEL, and sends 0 destructive RPCs"
+                 (and (ui-visible-p del-dlg)
+                      (search "Confirm permanent deletion" (ui-label-text (find-id :side2-delete-warning)))
+                      (search "TerminalClose" (ui-label-text (find-id :side2-delete-warning)))
+                      (eq (find-id :side2-delete-cancel) (ui-focused-node (ui-app-root *app*)))
+                      (= tc-before (mock-counter m1 +terminal-closes+))
+                      (= tabc-before (mock-counter m1 +tab-closes+))
+                      (= sd-before (mock-counter m1 +space-deletes+))))
+               ;; Click CANCEL -> closes safely with 0 destructive RPCs
+               (click (find-id :side2-delete-cancel))
+               (pump 2)
+               (check "Clicking CANCEL in Delete dialog aborts safely with 0 destructive RPCs"
+                 (and (not (ui-visible-p del-dlg))
+                      (= tc-before (mock-counter m1 +terminal-closes+))
+                      (= tabc-before (mock-counter m1 +tab-closes+))
+                      (= sd-before (mock-counter m1 +space-deletes+))))
+
+               ;; 6. Confirm Delete Shell -> sends TerminalClose + removes pane from tab!
+               (let ((panes-before (length (side2-tab-panes tab1))))
+                 (mc:side2-open-delete-dialog *app* :kind :shell)
+                 (pump 2)
+                 (click (find-id :side2-delete-confirm))
+                 (wait-until "shell deleted via TerminalClose"
+                             (lambda ()
+                               (and (> (mock-counter m1 +terminal-closes+) tc-before)
+                                    (< (length (side2-tab-panes tab1)) panes-before))))
+                 (pump 3)
+                 (check "Confirming Delete Shell sends TerminalClose, closes terminal, removes pane, and updates sidebar"
+                   (and (not (ui-visible-p del-dlg))
+                        (= (1+ tc-before) (mock-counter m1 +terminal-closes+))
+                        (= (side2-object-id target-term) (mock-counter m1 +last-close-session+))
+                        (not (side2-terminal-alive-p target-term))
+                        (= (1- panes-before) (length (side2-tab-panes tab1)))))))
+
+             ;; 7. Confirm Delete Tab -> sends TabClose and removes tab from sidebar!
+             (let* ((codex-tab (find "codex-review" (side2-daemon-tabs d1)
+                                     :key #'side2-tab-title :test #'string=))
+                    (tabc-before (mock-counter m1 +tab-closes+)))
+               (setf (mc::layout-target *app*) codex-tab)
+               (mc:side2-open-delete-dialog *app* :kind :tab)
+               (pump 2)
+               (check "Delete Tab confirmation names exact tab and mentions TabClose"
+                 (and (search "codex-review" (ui-label-text (find-id :side2-delete-warning)))
+                      (search "TabClose" (ui-label-text (find-id :side2-delete-warning)))))
+               (mc:side2-confirm-delete-dialog *app*)
+               (wait-until "codex-review tab deleted"
+                           (lambda ()
+                             (and (> (mock-counter m1 +tab-closes+) tabc-before)
+                                  (null (find "codex-review" (side2-daemon-tabs d1)
+                                              :key #'side2-tab-title :test #'string=)))))
+               (pump 3)
+               (check "Confirming Delete Tab sends TabClose and removes tab from sidebar tree"
+                 (and (not (ui-visible-p del-dlg))
+                      (= (1+ tabc-before) (mock-counter m1 +tab-closes+))
+                      (not (some (lambda (lbl) (search "codex-review" lbl)) (row-labels :tree))))))
+
+             ;; 8. Confirm Delete Space -> sends SpaceDelete and removes Space + its tabs!
+             (let* ((sp-del (find "cadrlet" (side2-daemon-spaces d2)
+                                  :key #'side2-space-name :test #'string=))
+                    (sd2-before (mock-counter m2 +space-deletes+)))
+               (setf (mc::layout-target *app*) sp-del)
+               (mc:side2-open-delete-dialog *app* :kind :space)
+               (pump 2)
+               (check "Delete Space confirmation warns about permanent SpaceDelete and its tabs"
+                 (and (search "cadrlet" (ui-label-text (find-id :side2-delete-warning)))
+                      (search "SpaceDelete" (ui-label-text (find-id :side2-delete-warning)))))
+               (mc:side2-confirm-delete-dialog *app*)
+               (wait-until "cadrlet space deleted via SpaceDelete"
+                           (lambda ()
+                             (and (> (mock-counter m2 +space-deletes+) sd2-before)
+                                  (null (find "cadrlet" (side2-daemon-spaces d2)
+                                              :key #'side2-space-name :test #'string=)))))
+               (pump 3)
+               (check "Confirming Delete Space sends SpaceDelete on target host and removes Space from sidebar"
+                 (and (not (ui-visible-p del-dlg))
+                      (= (1+ sd2-before) (mock-counter m2 +space-deletes+))
+                      (not (some (lambda (lbl) (search "cadrlet" lbl)) (row-labels :tree))))))
+
+             ;; 9. Keyboard shortcuts Ctrl+N (Add) and Ctrl+Shift+D (Delete) + Escape
+             (key 49 #x6e 4) ;; Ctrl+N
+             (pump 2)
+             (let ((opened-add (ui-visible-p add-dlg)))
+               (key 32 #x44 5) ;; Ctrl+Shift+D switches cleanly to Delete dialog!
+               (pump 2)
+               (let ((switched-del (and (not (ui-visible-p add-dlg)) (ui-visible-p del-dlg))))
+                 (key 1 #xff1b 0) ;; Escape closes Delete dialog!
+                 (pump 2)
+                 (check "Ctrl+N opens Add dialog, Ctrl+Shift+D switches to Delete dialog, Escape closes cleanly"
+                   (and opened-add switched-del (not (ui-visible-p del-dlg))))))))
+      (ignore-errors (mc:side2-close-add-dialog *app*))
+      (ignore-errors (mc:side2-close-delete-dialog *app*))
+      (ignore-errors (side2-disconnect-all))
+      (ignore-errors (mock-stop m1))
+      (ignore-errors (mock-stop m2))
+      (clrhash mc::*side2-names-table*)
+      (setf mc::*side2-names-loaded-path* :unloaded)
+      (dismiss-notification :all)
+      (pump 3))))
+
 ;;; ---------------------------------------------------------------------------
 
 (defun cleanup ()
@@ -5811,6 +6095,7 @@ hunks, one that a second Generix image accepts and one it refuses."
                            (side2-polish-live-tests)
                            (side2-moshi-ux-tests)
                            (side2-terminal-rename-protocol-tests)
-                           (side2-chat-v3-tests))))
+                           (side2-chat-v3-tests)
+                           (side2-add-delete-dialog-tests))))
                 (destroy-desktop-session *session*))))
        (cleanup)))))
