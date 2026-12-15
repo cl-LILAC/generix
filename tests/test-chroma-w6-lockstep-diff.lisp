@@ -193,12 +193,10 @@
                (multiple-value-bind (px py pw ph) (generix.chroma::%lockstep-preset-rect view 2)
                  (%click-node-local view (+ px (floor pw 2)) (+ py (floor ph 2))))
                (let ((f120 (generix.chroma::lockstep-view-frames view)))
-                 ;; Switch back to 30F for snappy diff runs
-                 (multiple-value-bind (px py pw ph) (generix.chroma::%lockstep-preset-rect view 0)
-                   (%click-node-local view (+ px (floor pw 2)) (+ py (floor ph 2))))
+                 ;; Keep 120F horizon so SameBoy clears the CGB boot ROM and executes $0150
                  (check "Clicking 30F/120F frame preset buttons updates lockstep horizon"
                         (and (= f30 30) (= f120 120)
-                             (= (generix.chroma::lockstep-view-frames view) 30)))))
+                             (= (generix.chroma::lockstep-view-frames view) 120)))))
 
              ;; Click SNAP BASE (action idx 0) -> patch 1 ROM byte -> Click RUN DIFF (action idx 1)
              (multiple-value-bind (bx by bw bh) (generix.chroma::%lockstep-action-rect view 0)
@@ -208,9 +206,10 @@
                          (= (length (generix.chroma::lockstep-view-baseline-rom view))
                             (length demo-rom))))
 
+             ;; Patch $0150 (Start: DI) -> $C9 (RET) so execution diverges immediately on SameBoy (1 B diff)
              (let* ((orig-b (aref (gbc:gbc-read-region mock :rom #x0150 1) 0))
                     (mut-buf (make-array 1 :element-type '(unsigned-byte 8)
-                                           :initial-element (logxor orig-b #xFF))))
+                                           :initial-element (if (= orig-b #xC9) #x76 #xC9))))
                (gbc:gbc-write-region mock :rom #x0150 mut-buf)
                (multiple-value-bind (bx by bw bh) (generix.chroma::%lockstep-action-rect view 1)
                  (%click-node-local view (+ bx (floor bw 2)) (+ by (floor bh 2))))

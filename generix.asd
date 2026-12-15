@@ -270,6 +270,10 @@
                  (:file "sfx-uge-deck")
                  (:file "cart-workflow")
                  (:file "data-inspector")
+                 (:file "code-editor")
+                 (:file "hack-lifter")
+                 (:file "rom-patcher")
+                 (:file "lockstep-view")
                  (:file "scenarios")
                  (:file "semantic-debug")))))
 

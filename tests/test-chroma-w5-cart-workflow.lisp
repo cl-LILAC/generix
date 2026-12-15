@@ -305,12 +305,20 @@
                (setf (generix.ui:ui-selected-index mtabs) i)
                (generix.ui:ui-layout root 0 0 1280 800)
                (generix.ui:ui-render root canvas theme root)))
+           (gbc:gbc-studio-select-deck app :hack)
+           (let ((htabs (gbc::%studio-widget app :hack-tabs)))
+             (dotimes (i 4)
+               (setf (generix.ui:ui-selected-index htabs) i)
+               (generix.ui:ui-layout root 0 0 1280 800)
+               (generix.ui:ui-render root canvas theme root)))
+           (gbc:gbc-studio-send-to-code app "(defpalette 'TestPal :bg 0 '(#x7FFF #x5AD6 #x294A #x0000))"
+                                        :name "*hack-test*")
            (gbc:gbc-studio-select-deck app :lab)
            (chroma-compile-and-load 'chroma-quest :machine m)
            (gbc::%studio-export-cart app)
            (let ((w-on (gbc::%studio-toggle-watch app))
                  (w-off (gbc::%studio-toggle-watch app)))
-             (run-check "Unified CHROMA Always-Split IDE Deck embeds Budget Strip, 6 MAKE tabs, Export, and Watch"
+             (run-check "Unified CHROMA Always-Split IDE Deck embeds Budget Strip, 6 MAKE tabs, 4 HACK tabs, Export, and Watch"
                (and (typep (gbc::%studio-widget app :budget-strip) 'ui-chroma-budget-strip)
                     (typep (gbc::%studio-widget app :make-spr-view) 'ui-chroma-metasprite-editor)
                     (typep (gbc::%studio-widget app :make-pal-view) 'ui-chroma-palette-editor)
@@ -318,6 +326,10 @@
                     (typep (gbc::%studio-widget app :make-sfx-view) 'ui-chroma-sfx-lab)
                     (typep (gbc::%studio-widget app :make-uge-view) 'ui-chroma-uge-deck)
                     (typep (gbc::%studio-widget app :make-data-view) 'ui-chroma-data-inspector)
+                    (typep (gbc::%studio-widget app :hack-code-view) 'ui-chroma-code-editor)
+                    (typep (gbc::%studio-widget app :hack-lift-view) 'ui-chroma-hack-lifter)
+                    (typep (gbc::%studio-widget app :hack-patch-view) 'ui-chroma-rom-patcher)
+                    (typep (gbc::%studio-widget app :hack-diff-view) 'ui-chroma-lockstep-view)
                     (probe-file "build/chroma-quest.gbc")
                     (probe-file "build/chroma-quest.chroma.lisp")
                     w-on

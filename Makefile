@@ -522,7 +522,19 @@ test-chroma-w5-cart-workflow: mock font gbc
 test-chroma-w5-data-inspector: mock font gbc
 	$(TEST_SBCL) --load tests/test-chroma-w5-data-inspector.lisp
 
-test-chroma: test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-audio test-chroma-studio test-chroma-exprs test-chroma-entities test-chroma-game test-chroma-semantic test-chroma-layer3 test-chroma-wave4-audio-games test-chroma-wave4-hotpatch test-chroma-w5-spr-map test-chroma-w5-sfx-uge test-chroma-w5-cart-workflow test-chroma-w5-data-inspector
+test-chroma-w6-code-editor: mock font gbc
+	$(TEST_SBCL) --load tests/test-chroma-w6-code-editor.lisp
+
+test-chroma-w6-hack-lifter: mock font gbc
+	$(TEST_SBCL) --load tests/test-chroma-w6-hack-lifter.lisp
+
+test-chroma-w6-rom-patcher: mock font gbc
+	$(TEST_SBCL) --load tests/test-chroma-w6-rom-patcher.lisp
+
+test-chroma-w6-lockstep-diff: mock font gbc
+	$(TEST_SBCL) --load tests/test-chroma-w6-lockstep-diff.lisp
+
+test-chroma: test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-audio test-chroma-studio test-chroma-exprs test-chroma-entities test-chroma-game test-chroma-semantic test-chroma-layer3 test-chroma-wave4-audio-games test-chroma-wave4-hotpatch test-chroma-w5-spr-map test-chroma-w5-sfx-uge test-chroma-w5-cart-workflow test-chroma-w5-data-inspector test-chroma-w6-code-editor test-chroma-w6-hack-lifter test-chroma-w6-rom-patcher test-chroma-w6-lockstep-diff
 
 PERF_TESTS := \
 	tests/test-perf-lifecycle.lisp \

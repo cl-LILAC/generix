@@ -43,6 +43,12 @@
 (defparameter *studio-make-tab-titles* '("SPR" "PAL" "MAP/UI" "SFX" ".UGE" "DATA")
   "Display titles for the 6 MAKE toolkit tabs.")
 
+(defparameter *studio-hack-tabs* #(:code :lift :patch :diff)
+  "Ordered HACK ROM-hacking & disassembly tab keywords matching the 4-tab CHROMA hack deck.")
+
+(defparameter *studio-hack-tab-titles* '("CODE" "LIFT" "PATCH" "DIFF")
+  "Display titles for the 4 HACK ROM-hacking & disassembly tabs.")
+
 (defparameter *studio-palette-modes* #(:auto :grayscale :bg :obj)
   "Tileset preview palette modes cycled by the VRAM header button.")
 
@@ -425,6 +431,7 @@
    (active-deck         :initarg :deck :initform :lab :accessor studio-deck)
    (active-tab          :initarg :active-tab :initform :cpu :accessor studio-active-tab)
    (active-make-tab     :initarg :active-make-tab :initform :spr :accessor %studio-active-make-tab)
+   (active-hack-tab     :initarg :active-hack-tab :initform :code :accessor %studio-active-hack-tab)
    (selected-object     :initform nil :accessor studio-selected-object)
    (selected-tile-rect  :initform nil :accessor %studio-selected-tile-rect)
    (scale               :initarg :scale :initform 3 :accessor studio-scale)
@@ -473,7 +480,7 @@
                          %studio-apply-symbol-filter %studio-handle-shortcut
                          %studio-rewind-step %studio-cycle-fast-forward
                          %studio-toggle-watch %studio-export-cart
-                         gbc-studio-select-deck
+                         gbc-studio-select-deck gbc-studio-select-hack-tab gbc-studio-send-to-code
                          gbc-studio-open-rom-picker gbc-studio-close-rom-picker
                          gbc-studio-picker-navigate gbc-studio-picker-select
                          gbc-studio-set-view-mode gbc-studio-cycle-view-mode))
@@ -786,6 +793,15 @@
      (unless (eq (studio-view-mode app) :debug)
        (gbc-studio-set-view-mode app :debug))
      (gbc-studio-select-deck app :make) t)
+    ((and (logbitp 2 mods) (member ks '(#x68 #x48))) ; Ctrl+H -> HACK deck
+     (unless (eq (studio-view-mode app) :debug)
+       (gbc-studio-set-view-mode app :debug))
+     (gbc-studio-select-deck app :hack) t)
+    ((let ((focused (ui-focused-node (ui-app-root app))))
+       (and focused (or (typep focused 'ui-text-input)
+                        (typep focused 'generix.editor:ui-editor-view))))
+     ;; Do not hijack single-key editing keys (Backspace/Tab/etc.) while typing in an input or embedded editor
+     nil)
     ((and (logbitp 2 mods) (member ks '(#x6D #x4D))) ; Ctrl+M -> Toggle Audio Mute
      (let* ((m (studio-machine app))
             (next (not (gbc-audio-muted-p m))))
@@ -2014,7 +2030,8 @@ When SELECT is true (default), selects the hit live object on APP."
         (setf (ui-button-latched-p watch-btn) (and watch-on t))))
     (let* ((deck (studio-deck app))
            (lab-btn (%studio-widget app :btn-deck-lab))
-           (make-btn (%studio-widget app :btn-deck-make)))
+           (make-btn (%studio-widget app :btn-deck-make))
+           (hack-btn (%studio-widget app :btn-deck-hack)))
       (when lab-btn
         (let ((on (eq deck :lab)))
           (unless (eq on (ui-button-latched-p lab-btn))
@@ -2024,7 +2041,12 @@ When SELECT is true (default), selects the hit live object on APP."
         (let ((on (eq deck :make)))
           (unless (eq on (ui-button-latched-p make-btn))
             (setf (ui-button-latched-p make-btn) on
-                  (ui-button-primary-p make-btn) on)))))
+                  (ui-button-primary-p make-btn) on))))
+      (when hack-btn
+        (let ((on (eq deck :hack)))
+          (unless (eq on (ui-button-latched-p hack-btn))
+            (setf (ui-button-latched-p hack-btn) on
+                  (ui-button-primary-p hack-btn) on)))))
     (let ((msg (studio-status-message app)))
       (unless (and (equal rom (%studio-status-cache-rom app))
                    (eq (and running t) (%studio-status-cache-run app))
@@ -2086,31 +2108,76 @@ When SELECT is true (default), selects the hit live object on APP."
                      (:data :make-data-view))))
         (when mk-id
           (let ((mv (%studio-widget app mk-id)))
-            (when mv (ui-invalidate mv)))))))
+            (when mv (ui-invalidate mv))))))
+    ;; Sync active HACK tab when HACK deck is visible
+    (when (and (eq (studio-view-mode app) :debug) (eq (studio-deck app) :hack))
+      (let ((hk-id (case (%studio-active-hack-tab app)
+                     (:code :hack-code-view)
+                     (:lift :hack-lift-view)
+                     (:patch :hack-patch-view)
+                     (:diff :hack-diff-view))))
+        (when hk-id
+          (let ((hv (%studio-widget app hk-id)))
+            (when hv (ui-invalidate hv)))))))
   app)
 
 (defun gbc-studio-select-deck (app deck)
-  "Switch the Always-Split IDE Deck right pane between :LAB (7 hardware debugger tabs)
-and :MAKE (6 CHROMA creation tabs: SPR, PAL, MAP/UI, SFX, .UGE, DATA)."
-  (unless (member deck '(:lab :make))
-    (error "Unknown CHROMA IDE deck: ~S (expected :LAB or :MAKE)" deck))
+  "Switch the Always-Split IDE Deck right pane between :LAB (7 hardware debugger tabs),
+:MAKE (6 CHROMA creation tabs), and :HACK (4 ROM-hacking, disassembly & embedded CHROMA editor tabs)."
+  (unless (member deck '(:lab :make :hack))
+    (error "Unknown CHROMA IDE deck: ~S (expected :LAB, :MAKE, or :HACK)" deck))
   (setf (studio-deck app) deck)
   (let ((tabs (%studio-widget app :inspector-tabs))
         (mtabs (%studio-widget app :maker-tabs))
+        (htabs (%studio-widget app :hack-tabs))
         (rpane (%studio-widget app :right-pane)))
     (when (eq (studio-view-mode app) :debug)
       (when tabs (setf (ui-visible-p tabs) (eq deck :lab)))
       (when mtabs (setf (ui-visible-p mtabs) (eq deck :make)))
+      (when htabs (setf (ui-visible-p htabs) (eq deck :hack)))
       (when rpane (ui-invalidate rpane :layout t))))
   (setf (studio-status-message app)
-        (if (eq deck :make)
-            "MAKE deck (SPR · PAL · MAP/UI · SFX · .UGE · DATA)"
-            "LAB deck (CPU · VRAM · OAM · Memory · Breaks · RAM · CDL)"))
+        (ecase deck
+          (:lab  "LAB deck (CPU · VRAM · OAM · Memory · Breaks · RAM · CDL)")
+          (:make "MAKE deck (SPR · PAL · MAP/UI · SFX · .UGE · DATA)")
+          (:hack "HACK deck (CODE · LIFT · PATCH · DIFF)")))
   (%studio-sync app :force t)
   deck)
 
+(defun gbc-studio-select-hack-tab (app tab)
+  "Select a HACK deck tab (:CODE :LIFT :PATCH :DIFF or index 0..3) and reveal the HACK deck."
+  (let* ((idx (etypecase tab
+                (keyword (or (position tab *studio-hack-tabs*)
+                             (error "Unknown CHROMA HACK tab: ~S" tab)))
+                (integer (if (<= 0 tab (1- (length *studio-hack-tabs*)))
+                             tab
+                             (error "CHROMA HACK tab index out of range: ~D" tab)))))
+         (kw (aref *studio-hack-tabs* idx))
+         (htabs (%studio-widget app :hack-tabs)))
+    (setf (%studio-active-hack-tab app) kw)
+    (unless (eq (studio-view-mode app) :debug)
+      (gbc-studio-set-view-mode app :debug))
+    (unless (eq (studio-deck app) :hack)
+      (gbc-studio-select-deck app :hack))
+    (when (and htabs (/= idx (ui-selected-index htabs)))
+      (setf (ui-selected-index htabs) idx))
+    (%studio-sync app)
+    kw))
+
+(defun gbc-studio-send-to-code (app text &key (name "*chroma*") pathname)
+  "Switch APP to the HACK -> CODE embedded Workbench editor and load TEXT into its buffer."
+  (gbc-studio-select-hack-tab app :code)
+  (let ((cv (%studio-widget app :hack-code-view)))
+    (when cv
+      (%chroma-fcall "CODE-EDITOR-LOAD-TEXT" cv text :name name :pathname pathname)
+      (let ((ev (%chroma-fcall "CODE-EDITOR-VIEW" cv)))
+        (when ev (ui-focus (ui-app-root app) ev)))))
+  (setf (studio-status-message app) (format nil "Loaded ~A into HACK -> CODE editor" name))
+  (%studio-sync app)
+  t)
+
 (defun gbc-studio-set-view-mode (app mode)
-  "Switch CHROMA view mode between :DEBUG (Always-Split LAB/MAKE deck), :PLAY (expanded full-window LCD),
+  "Switch CHROMA view mode between :DEBUG (Always-Split LAB/MAKE/HACK deck), :PLAY (expanded full-window LCD),
 and :BLINKENLIGHTS (live play + mainframe CPU/memory front panel)."
   (unless (find mode *studio-view-modes*)
     (error "Unknown CHROMA view mode: ~S (expected :DEBUG, :PLAY, or :BLINKENLIGHTS)" mode))
@@ -2119,6 +2186,7 @@ and :BLINKENLIGHTS (live play + mainframe CPU/memory front panel)."
          (deck-bar (%studio-widget app :deck-bar))
          (tabs (%studio-widget app :inspector-tabs))
          (mtabs (%studio-widget app :maker-tabs))
+         (htabs (%studio-widget app :hack-tabs))
          (blink-panel (%studio-widget app :blinken-panel))
          (chip (%studio-widget app :selection-chip))
          (strip1 (%studio-widget app :cpu-strip-1))
@@ -2140,6 +2208,7 @@ and :BLINKENLIGHTS (live play + mainframe CPU/memory front panel)."
        (when deck-bar (setf (ui-visible-p deck-bar) t))
        (when tabs (setf (ui-visible-p tabs) (eq (studio-deck app) :lab)))
        (when mtabs (setf (ui-visible-p mtabs) (eq (studio-deck app) :make)))
+       (when htabs (setf (ui-visible-p htabs) (eq (studio-deck app) :hack)))
        (when blink-panel (setf (ui-visible-p blink-panel) nil))
        (when split
          (setf (split-collapsed-p split) nil)
@@ -2155,6 +2224,7 @@ and :BLINKENLIGHTS (live play + mainframe CPU/memory front panel)."
        (when deck-bar (setf (ui-visible-p deck-bar) nil))
        (when tabs (setf (ui-visible-p tabs) nil))
        (when mtabs (setf (ui-visible-p mtabs) nil))
+       (when htabs (setf (ui-visible-p htabs) nil))
        (when blink-panel (setf (ui-visible-p blink-panel) nil))
        (when split
          (setf (split-collapsed-p split) t)
@@ -2170,6 +2240,7 @@ and :BLINKENLIGHTS (live play + mainframe CPU/memory front panel)."
        (when deck-bar (setf (ui-visible-p deck-bar) nil))
        (when tabs (setf (ui-visible-p tabs) nil))
        (when mtabs (setf (ui-visible-p mtabs) nil))
+       (when htabs (setf (ui-visible-p htabs) nil))
        (when blink-panel (setf (ui-visible-p blink-panel) t))
        (when split
          (setf (split-collapsed-p split) nil)
@@ -3300,16 +3371,18 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                              (reg (make-instance 'ui-gbc-cdl-view
                                                                  :id :cdl-view :app app))
                                              (make-instance 'ui-label :text "CDL Lifter not loaded"))))))
-             ;; Right Pane Header: Grouped Always-Split IDE Deck Switcher ([LAB] [MAKE])
+             ;; Right Pane Header: Grouped Always-Split IDE Deck Switcher ([LAB] [MAKE] [HACK])
              (deck-bar
                (reg (make-instance 'ui-hstack
                                    :id :deck-bar :gap 4 :padding 4 :weight 0
                                    :children
-                                   (list (btn :btn-deck-lab "LAB (Hardware & Debugger)"
+                                   (list (btn :btn-deck-lab "LAB"
                                               (lambda () (gbc-studio-select-deck app :lab))
                                               :primary t)
-                                         (btn :btn-deck-make "MAKE (SPR · PAL · MAP · SFX · .UGE · DATA)"
+                                         (btn :btn-deck-make "MAKE"
                                               (lambda () (gbc-studio-select-deck app :make)))
+                                         (btn :btn-deck-hack "HACK (CODE · LIFT · PATCH · DIFF)"
+                                              (lambda () (gbc-studio-select-deck app :hack)))
                                          (make-instance 'ui-label :text "" :weight 1)))))
              ;; Right Pane A: 7-Tab LAB Inspector (visible in :debug + :lab deck)
              (tabs
@@ -3362,6 +3435,35 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                                        "External .uge Deck requires generix/chroma")
                                            (chroma-tab :tab-make-data "UI-CHROMA-DATA-INSPECTOR" :make-data-view
                                                        "Live Data-Table Inspector requires generix/chroma"))))))
+             ;; Right Pane A3: 4-Tab HACK Disassembly, ROM-Hacking & Embedded CHROMA Editor Deck
+             (hack-tabs
+               (labels ((hack-tab (tab-id class-name widget-id fallback-text)
+                          (let* ((sym (%chroma-sym class-name))
+                                 (child (if (and sym (find-class sym nil))
+                                            (reg (make-instance sym :id widget-id :app app :machine m))
+                                            (make-instance 'ui-label :text fallback-text))))
+                            (reg (make-instance 'ui-vstack :id tab-id :padding 6 :gap 5
+                                                :children (list child))))))
+                 (reg (make-instance 'ui-tab-view
+                                     :id :hack-tabs :min-w 360
+                                     :visible-p (eq (studio-deck app) :hack)
+                                     :titles *studio-hack-tab-titles*
+                                     :selected-index (or (position (%studio-active-hack-tab app) *studio-hack-tabs*) 0)
+                                     :on-change (lambda (n old value)
+                                                  (declare (ignore n old))
+                                                  (when (<= 0 value (1- (length *studio-hack-tabs*)))
+                                                    (setf (%studio-active-hack-tab app)
+                                                          (aref *studio-hack-tabs* value))
+                                                    (%studio-sync app)))
+                                     :children
+                                     (list (hack-tab :tab-hack-code "UI-CHROMA-CODE-EDITOR" :hack-code-view
+                                                     "Embedded CHROMA Code Editor requires generix/chroma")
+                                           (hack-tab :tab-hack-lift "UI-CHROMA-HACK-LIFTER" :hack-lift-view
+                                                     "ROM Disassembler & CHROMA Lifter requires generix/chroma")
+                                           (hack-tab :tab-hack-patch "UI-CHROMA-ROM-PATCHER" :hack-patch-view
+                                                     "Live SM83/IPS ROM Patcher requires generix/chroma")
+                                           (hack-tab :tab-hack-diff "UI-CHROMA-LOCKSTEP-VIEW" :hack-diff-view
+                                                     "Lockstep ROM Diff Workbench requires generix/chroma"))))))
              ;; Right Pane B: Blinkenlights Mainframe Front Panel (visible in :blinkenlights mode)
              (blinken-view
                (reg (make-instance 'ui-gbc-blinkenlights :id :blinken-view :app app)))
@@ -3389,7 +3491,7 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                    :weight 1
                                    :padding 0
                                    :gap 0
-                                   :children (list deck-bar tabs make-tabs blinken-panel))))
+                                   :children (list deck-bar tabs make-tabs hack-tabs blinken-panel))))
              ;; Inline ROM File Picker Panel (hidden by default; swaps with :main-split on OPEN / Ctrl+O)
              (picker-dir-input
                (reg (make-instance 'ui-text-input
@@ -3507,7 +3609,9 @@ already-selected ROM row, or clicking any directory), loads or enters it."
         (let* ((root (ui-app-root app))
                (focused (ui-focused-node root))
                (screen (%studio-widget app :screen)))
-          (when (and screen (not (typep focused 'ui-text-input)))
+          (when (and screen
+                     (not (typep focused 'ui-text-input))
+                     (not (typep focused 'generix.editor:ui-editor-view)))
             (ui-handle-key screen kc ks mods state))))))
 
 (defun %machine-retained-externally-p (m)
