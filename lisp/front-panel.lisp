@@ -237,6 +237,23 @@ strictly synchronous probes in deterministic tests.")
 (defvar *hardware-probe-generation* 0
   "Monotonic counter incremented only when a background hardware probe observes a value change.")
 
+(defun %litho-show-wholine-p ()
+  "Return T when the optional Chroma Lithograph bottom Wholine is enabled (0 B allocation)."
+  (and (find-setting :litho-show-wholine)
+       (not (null (setting-value :litho-show-wholine)))))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(front-panel-target-height)))
+
+(defun front-panel-target-height (&optional (th (active-theme)))
+  "Return the target logical height in pixels for the bottom Front Panel under theme TH.
+Under Chroma Lithograph returns 64 when :LITHO-SHOW-WHOLINE is enabled (40px Plinth +
+24px Wholine), or 40 for the default sleek Wholine-free single-row Plinth. Under Motif /
+BeOS / Amiga returns 94."
+  (if (and th (litho-theme-p th))
+      (if (%litho-show-wholine-p) 64 40)
+      94))
+
 (defclass front-panel-state ()
   ((widget-engine :initform nil :accessor widget-engine)
    (finish :initform nil :accessor panel-finish)
@@ -253,7 +270,7 @@ strictly synchronous probes in deterministic tests.")
    (panel-interactive :initform t :accessor panel-interactive-p)
    (dock-latched :initform nil :accessor dock-latched-p)
    (edge-revealed :initform nil :accessor edge-revealed-p)
-   (dock-height :initform (if (and (active-theme) (litho-theme-p (active-theme))) 64 94) :accessor dock-height)
+   (dock-height :initform (front-panel-target-height (active-theme)) :accessor dock-height)
    (super-held :initform nil :accessor super-held-p)
    (mounts :initform nil :accessor panel-mounts)
    (session :initform nil :accessor panel-session)
@@ -2248,17 +2265,19 @@ immediately and refreshes on a single-flight background thread."
 
 (defun paint-front-panel (canvas engine fp screen-x screen-y)
   "Render the centered bottom CDE Front Panel + extensible hardware instruments +
-integrated Genera Mouse-Documentation Strip into CANVAS."
+optional Genera Mouse-Documentation Strip into CANVAS."
   (let* ((w (canvas-width canvas))
          (h (canvas-height canvas))
          (th (active-theme))
          (cr (theme-chrome-ramp th))
          (litho-p (litho-theme-p th))
-         (doc-h 24)
+         (show-wholine-p (or (not litho-p)
+                             (and (> h 48) (%litho-show-wholine-p))))
+         (doc-h (if show-wholine-p 24 0))
          (main-h (- h doc-h))
          (compact-p (and litho-p (<= main-h 46)))
          (widget-y (if compact-p 3 5))
-         (widget-h (if compact-p (max 1 (- main-h 5)) (max 1 (- main-h 10))))
+         (widget-h (if compact-p (max 1 (- main-h 6)) (max 1 (- main-h 10))))
          (boxes '())
          (x (if litho-p 2 6)))
     (flet ((rec (lx ly bw bh obj ptype lbl fn)
@@ -2287,7 +2306,7 @@ integrated Genera Mouse-Documentation Strip into CANVAS."
           (progn
             (canvas-fill-rect canvas 0 0 w h (theme-chrome-base th))
             (canvas-fill-rect canvas 0 0 w 2 (theme-hairline th))
-            (when (> main-h 2)
+            (when (and (plusp doc-h) (> main-h 2))
               (canvas-fill-rect canvas 0 (1- main-h) w 1 (theme-rule-muted th))))
           (progn
             (canvas-fill-rect canvas 0 0 w h (theme-hairline th))
@@ -2342,34 +2361,35 @@ integrated Genera Mouse-Documentation Strip into CANVAS."
                  "Customize bars" (lambda (hud engine) (declare (ignore hud engine))
                                     (invoke-command 'open-bar-customizer nil)))))
 
-      ;; Bottom Integrated Genera Mouse-Documentation Strip!
-      (let ((my main-h))
-        (if litho-p
-            (%paint-litho-wholine canvas fp w my doc-h th)
-            (progn
-              (canvas-draw-groove canvas 3 my (- w 6) :orientation :horizontal
-                                  :hi-rgba (bevel-ramp-hi cr) :lo-rgba (bevel-ramp-lo cr))
-              (generix.ui:paint-bevel canvas 4 (+ my 2) (- w 8) (- doc-h 5)
-                                      (theme-well-base th) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                                      :bevel 1 :sunken-p t)
-              (let* ((obj-str (truncate-text (front-panel-mouse-doc-obj fp) 38))
-                     (obj-w (measure-text obj-str :font :mono-small))
-                     (obj-x (max 320 (- w obj-w 12)))
-                     (hints (cond ((rename-target fp)
-                                   (format nil "Rename ~A: ~A_    Enter to save / Esc to cancel"
-                                           (activity-name (rename-target fp)) (rename-text fp)))
-                                  ((and (panel-session fp) (generix.overlay:hud-probe-mode-p
-                                                         (generix.session:session-hud (panel-session fp))))
-                                   "INSPECTION MODE   Click an object to inspect   Esc to cancel")
-                                  (t
-                                   (format nil "[L] ~A   [M] ~A   [R] ~A"
-                                           (front-panel-mouse-doc-left fp)
-                                           (front-panel-mouse-doc-mid fp)
-                                           (front-panel-mouse-doc-right fp)))))
-                     (max-hint-ch (max 20 (truncate (- obj-x 24) 7))))
-                (canvas-draw-text canvas (truncate-text hints max-hint-ch)
-                                  12 (+ my 5) (theme-syn-kw th) :font :mono-small)
-                (canvas-draw-text canvas obj-str obj-x (+ my 5) (theme-syn-num th) :font :mono-small))))))
+      ;; Bottom Integrated Genera Mouse-Documentation Strip (optional under Litho)!
+      (when (plusp doc-h)
+        (let ((my main-h))
+          (if litho-p
+              (%paint-litho-wholine canvas fp w my doc-h th)
+              (progn
+                (canvas-draw-groove canvas 3 my (- w 6) :orientation :horizontal
+                                    :hi-rgba (bevel-ramp-hi cr) :lo-rgba (bevel-ramp-lo cr))
+                (generix.ui:paint-bevel canvas 4 (+ my 2) (- w 8) (- doc-h 5)
+                                        (theme-well-base th) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                        :bevel 1 :sunken-p t)
+                (let* ((obj-str (truncate-text (front-panel-mouse-doc-obj fp) 38))
+                       (obj-w (measure-text obj-str :font :mono-small))
+                       (obj-x (max 320 (- w obj-w 12)))
+                       (hints (cond ((rename-target fp)
+                                     (format nil "Rename ~A: ~A_    Enter to save / Esc to cancel"
+                                             (activity-name (rename-target fp)) (rename-text fp)))
+                                    ((and (panel-session fp) (generix.overlay:hud-probe-mode-p
+                                                           (generix.session:session-hud (panel-session fp))))
+                                     "INSPECTION MODE   Click an object to inspect   Esc to cancel")
+                                    (t
+                                     (format nil "[L] ~A   [M] ~A   [R] ~A"
+                                             (front-panel-mouse-doc-left fp)
+                                             (front-panel-mouse-doc-mid fp)
+                                             (front-panel-mouse-doc-right fp)))))
+                       (max-hint-ch (max 20 (truncate (- obj-x 24) 7))))
+                  (canvas-draw-text canvas (truncate-text hints max-hint-ch)
+                                    12 (+ my 5) (theme-syn-kw th) :font :mono-small)
+                  (canvas-draw-text canvas obj-str obj-x (+ my 5) (theme-syn-num th) :font :mono-small)))))))
     (reconcile-bar-input fp)
     (setf (front-panel-hit-boxes fp) (nreverse boxes)
           (front-panel-dirty-p fp) nil)))

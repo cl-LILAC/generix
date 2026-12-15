@@ -1,5 +1,9 @@
 (in-package #:generix.ui)
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(ui-node-tooltip ui-tooltip show-tooltip hide-tooltip
+            *ui-tooltip-show-fn* *ui-tooltip-hide-fn*)))
+
 (define-protocol ui-widget-protocol
   "Retained widget protocol. Geometry and input use content-local integer pixels."
   (:generic ui-measure (node width height) "Return preferred width and height.")
@@ -27,6 +31,7 @@
    (object :initarg :object :writer (setf ui-object))
    (ptype :initarg :ptype :initform nil :accessor ui-ptype)
    (label :initarg :label :initarg :text :initform "" :accessor ui-label-text)
+   (tooltip :initarg :tooltip :initform nil :accessor ui-node-tooltip)
    ;; Per-layout-pass ui-measure memoization slots (0 B allocation, O(1) lookup).
    (measure-pass :initform 0)
    (measure-avail-w :initform 0)
@@ -36,6 +41,26 @@
 
 (defun ui-object-bound-p (node) (slot-boundp node 'object))
 (defun ui-object (node) (if (ui-object-bound-p node) (slot-value node 'object) node))
+
+(defgeneric ui-tooltip (node)
+  (:documentation "Return a tooltip spec for NODE: NIL, a string, or a plist (:title ... :body ... :shortcut ... :accent ...)."))
+(defmethod ui-tooltip ((node ui-node)) (ui-node-tooltip node))
+(defmethod ui-tooltip ((node t)) nil)
+
+(defvar *ui-tooltip-show-fn* nil
+  "Callback (fn spec x y owner) installed by generix.litho-overlays to render imperative toolkit tooltips.")
+(defvar *ui-tooltip-hide-fn* nil
+  "Callback (fn &optional owner) installed by generix.litho-overlays to hide toolkit tooltips.")
+
+(defun show-tooltip (spec x y &key owner)
+  "Display a crisp toolkit tooltip SPEC (string or plist) immediately at logical screen (X, Y)."
+  (when *ui-tooltip-show-fn*
+    (funcall *ui-tooltip-show-fn* spec x y owner)))
+
+(defun hide-tooltip (&optional owner)
+  "Dismiss the active toolkit tooltip (or only if owned by OWNER when non-NIL)."
+  (when *ui-tooltip-hide-fn*
+    (funcall *ui-tooltip-hide-fn* owner)))
 
 (defclass ui-container (ui-node)
   ((children :initform nil :reader ui-children)

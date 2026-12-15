@@ -1018,32 +1018,121 @@ or toggle split direction between :RIGHT and :BELOW when already open."
   (prog1 (setf (drawer-open-p app) (not (drawer-open-p app)))
     (generix.jewel:jewel-sound :click)))
 
-;;; Drawer tabs take the width their titles need, so five fit a narrow drawer.
-;;; Below that width the two longest titles are shortened instead of clipped.
-(defclass drawer-tabs (ui-tab-view) ((app :initarg :app :reader tabs-app)))
-(defun tab-strip-width (titles) (loop for title in titles sum (+ 8 (measure-text title :font :ui))))
+;;; Drawer tabs adapt across three width tiers (full -> compact -> crisp narrow
+;;; abbreviations in :ui-small) and cache their layout so steady-state rendering
+;;; allocates 0 B and tab labels never clip.
+(defclass drawer-tabs (ui-tab-view)
+  ((app :initarg :app :reader tabs-app)
+   (layout-cache-w :initform -1 :accessor drawer-tabs-cache-w)
+   (layout-cache-gen :initform -1 :accessor drawer-tabs-cache-gen)
+   (layout-cache-src :initform nil :accessor drawer-tabs-cache-src)
+   (layout-cache-titles :initform nil :accessor drawer-tabs-cache-titles)
+   (layout-cache-widths :initform nil :accessor drawer-tabs-cache-widths)
+   (layout-cache-edges :initform nil :accessor drawer-tabs-cache-edges)
+   (layout-cache-font :initform :ui :accessor drawer-tabs-cache-font)))
+
+(defun tab-strip-width (titles &key (font :ui) (pad 8))
+  (loop for title in titles sum (+ pad (measure-text title :font font))))
+
+(defun %drawer-title-compact (title)
+  (cond ((equal title "Inspector") "Inspect")
+        ((equal title "Debugger") "Debug")
+        (t title)))
+
+(defun %drawer-title-short (title)
+  (cond ((equal title "Inspector") "Insp")
+        ((equal title "Debugger") "Dbg")
+        ((equal title "Buffers") "Buf")
+        ((equal title "System") "Sys")
+        ((equal title "Output") "Out")
+        ((equal title "IDE") "IDE")
+        ((equal title "Margin") "Marg")
+        ((> (length title) 5) (subseq title 0 4))
+        (t title)))
+
+(defun %drawer-titles-eq-p (a b)
+  "0 B element-wise EQ check on two title lists (catches in-place badge updates)."
+  (loop
+    (cond
+      ((and (null a) (null b)) (return t))
+      ((or (null a) (null b)) (return nil))
+      ((not (eq (car a) (car b))) (return nil))
+      (t (setf a (cdr a) b (cdr b))))))
+
+(defun %ensure-drawer-tabs-cache (tabs)
+  "Recompute cached titles/widths/edges/font for TABS only when width, theme,
+or source titles change. Strictly 0 B allocation on cache hit."
+  (let ((w (ui-w tabs))
+        (gen (theme-generation))
+        (src (generix.ui::tab-titles tabs)))
+    (unless (and (eql w (drawer-tabs-cache-w tabs))
+                 (eql gen (drawer-tabs-cache-gen tabs))
+                 (drawer-tabs-cache-edges tabs)
+                 (%drawer-titles-eq-p src (drawer-tabs-cache-src tabs)))
+      (let ((chosen-titles nil)
+            (chosen-font :ui)
+            (chosen-pad 8))
+        (cond
+          ((>= w (tab-strip-width src :font :ui :pad 8))
+           (setf chosen-titles src
+                 chosen-font :ui
+                 chosen-pad 8))
+          (t
+           (let ((compact (mapcar #'%drawer-title-compact src)))
+             (if (>= w (tab-strip-width compact :font :ui :pad 4))
+                 (setf chosen-titles compact
+                       chosen-font :ui
+                       chosen-pad 4)
+                 (setf chosen-titles (mapcar #'%drawer-title-short src)
+                       chosen-font :ui-small
+                       chosen-pad 4)))))
+        (let* ((widths (loop for title in chosen-titles
+                             collect (measure-text title :font chosen-font)))
+               (wants (loop for tw in widths collect (+ chosen-pad tw)))
+               (total (max 1 (reduce #'+ wants)))
+               (sum 0)
+               (edges (append (loop for want in wants
+                                    collect (floor (* w sum) total)
+                                    do (incf sum want))
+                              (list w))))
+          (setf (drawer-tabs-cache-w tabs) w
+                (drawer-tabs-cache-gen tabs) gen
+                (drawer-tabs-cache-src tabs) (copy-list src)
+                (drawer-tabs-cache-titles tabs) chosen-titles
+                (drawer-tabs-cache-widths tabs) widths
+                (drawer-tabs-cache-edges tabs) edges
+                (drawer-tabs-cache-font tabs) chosen-font))))
+    tabs))
+
 (defun drawer-tab-titles (tabs)
-  (let ((titles (generix.ui::tab-titles tabs)))
-    (if (>= (ui-w tabs) (tab-strip-width titles))
-        titles
-        (loop for title in titles
-              collect (cond ((equal title "Inspector") "Inspect") ((equal title "Debugger") "Debug") (t title))))))
+  (%ensure-drawer-tabs-cache tabs)
+  (drawer-tabs-cache-titles tabs))
+
 (defun drawer-tab-edges (tabs)
   "Left edge of every tab, then the right edge of the last."
-  (let* ((wants (loop for title in (drawer-tab-titles tabs) collect (+ 8 (measure-text title :font :ui))))
-         (total (max 1 (reduce #'+ wants))) (sum 0))
-    (append (loop for want in wants collect (floor (* (ui-w tabs) sum) total) do (incf sum want))
-            (list (ui-w tabs)))))
+  (%ensure-drawer-tabs-cache tabs)
+  (drawer-tabs-cache-edges tabs))
+
 (defmethod ui-render ((node drawer-tabs) canvas theme root)
   (dolist (child (ui-active-children node)) (ui-render child canvas theme root))
-  (let ((litho (litho-theme-p theme))
-        (total-w (ui-w node)))
+  (%ensure-drawer-tabs-cache node)
+  (let* ((litho (litho-theme-p theme))
+         (total-w (ui-w node))
+         (font (drawer-tabs-cache-font node))
+         (narrow-p (eq font :ui-small))
+         (pad (if narrow-p 2 4))
+         (text-y-off (if litho
+                         (if narrow-p 6 5)
+                         (if narrow-p 5 4))))
     (loop with x = (ui-draw-x node root) and y = (ui-draw-y node root)
-          for (left right) on (drawer-tab-edges node)
-          for title in (drawer-tab-titles node) for i from 0
+          for (left right) on (drawer-tabs-cache-edges node)
+          for title in (drawer-tabs-cache-titles node)
+          for text-w in (drawer-tabs-cache-widths node)
+          for i from 0
           for selected = (= i (ui-selected-index node))
           for tx = (+ x left)
           for tw = (- right left)
+          for text-x = (+ tx (max pad (floor (- tw text-w) 2)))
           do (with-canvas-clip (canvas tx y tw 24)
                (if litho
                    (progn
@@ -1060,15 +1149,16 @@ or toggle split direction between :RIGHT and :BELOW when already open."
                            (canvas-fill-rect canvas tx (+ y 23) tw 1 (theme-hairline theme))
                            (when (< right total-w)
                              (canvas-fill-rect canvas (+ tx tw -1) y 1 23 (theme-rule-muted theme)))))
-                     (canvas-draw-text canvas title (+ tx 4) (+ y 5)
+                     (canvas-draw-text canvas title text-x (+ y text-y-off)
                                        (if selected
                                            (bevel-ramp-fg (theme-chrome-ramp theme))
                                            (theme-chrome-muted-fg theme))
-                                       :font :ui))
+                                       :font font))
                    (let ((ramp (if selected (theme-active-ramp theme) (theme-chrome-ramp theme))))
                      (canvas-fill-bevel-rect canvas tx y tw 24
                                              (bevel-ramp-base ramp) (bevel-ramp-hi ramp) (bevel-ramp-lo ramp))
-                     (canvas-draw-text canvas title (+ tx 4) (+ y 4) (bevel-ramp-fg ramp) :font :ui)))))))
+                     (canvas-draw-text canvas title text-x (+ y text-y-off)
+                                       (bevel-ramp-fg ramp) :font font)))))))
 (defmethod ui-handle-pointer ((node drawer-tabs) phase x y button mods)
   (when (and (= button 272) (eq phase :press) (< (- y (ui-y node)) 24))
     (let ((edges (drawer-tab-edges node)) (point (- x (ui-x node))))

@@ -324,14 +324,45 @@
                                          :font :ui-small :color-role :muted))
             val-lbl)))
 
-(defun %choice-btn (app id label active-fn on-click &optional hint)
-  (control app 'ui-button id :label label :hint (or hint label)
-           :active-fn active-fn
-           :on-click (lambda ()
-                       (funcall on-click)
-                       (%invalidate-workbench-layout app)
-                       (%refresh-settings-ui app)
-                       (generix.jewel:jewel-sound :click))))
+(defun %safe-setting-value (name &optional default)
+  "Read setting NAME when registered, otherwise return DEFAULT (0 B allocation)."
+  (if (find-setting name)
+      (setting-value name)
+      default))
+
+(defun %safe-set-setting-value (name value)
+  "Update setting NAME from :WORKBENCH when registered."
+  (when (find-setting name)
+    (setf (setting-value name :by :workbench) value)))
+
+(defun %mark-front-panel-dirty ()
+  (let ((sess (and (boundp 'generix.session:*active-session*) generix.session:*active-session*)))
+    (when (and sess (fboundp 'generix.session:session-front-panel))
+      (let ((fp (generix.session:session-front-panel sess)))
+        (when fp
+          (setf (generix.front-panel:front-panel-dirty-p fp) t))))))
+
+(defun %attach-node-tooltip (node text)
+  "Attach TOOLTIP text to NODE when GENERIX.UI provides the UI-NODE-TOOLTIP accessor."
+  (when (and node text)
+    (let* ((pkg (find-package :generix.ui))
+           (sym (and pkg (find-symbol "UI-NODE-TOOLTIP" pkg)))
+           (setter (and sym (list 'setf sym))))
+      (when (and setter (fboundp setter))
+        (funcall (fdefinition setter) text node))))
+  node)
+
+(defun %choice-btn (app id label active-fn on-click &optional hint tooltip)
+  (let ((btn (control app 'ui-button id :label label :hint (or hint label)
+                      :active-fn active-fn
+                      :on-click (lambda ()
+                                  (funcall on-click)
+                                  (%invalidate-workbench-layout app)
+                                  (%refresh-settings-ui app)
+                                  (generix.jewel:jewel-sound :click)))))
+    (when tooltip
+      (%attach-node-tooltip btn tooltip))
+    btn))
 
 (defparameter *theme-display-specs*
   '((:motif-crimson   :set-theme-crimson         "Crimson")
@@ -663,6 +694,37 @@
                                                     "Live desktop themes, Chroma Lithograph, chrome finish, springs & audio"))
                             (%build-theme-choice-rows app)
                             (list
+                             (%setting-row "Bottom Wholine"
+                               (%choice-btn app :set-litho-wholine-off "Off (40px)"
+                                            (lambda () (not (%safe-setting-value :litho-show-wholine nil)))
+                                            (lambda ()
+                                              (%safe-set-setting-value :litho-show-wholine nil)
+                                              (%mark-front-panel-dirty))
+                                            "Sleek 40px single-row Litho Plinth without the bottom Wholine strip"
+                                            "Sleek 40px single-row Litho Plinth without the bottom Genera Wholine strip.")
+                               (%choice-btn app :set-litho-wholine-on "On (64px)"
+                                            (lambda () (not (null (%safe-setting-value :litho-show-wholine nil))))
+                                            (lambda ()
+                                              (%safe-set-setting-value :litho-show-wholine t)
+                                              (%mark-front-panel-dirty))
+                                            "Show the 24px dark-ink Genera Wholine beneath the 40px Litho Plinth"
+                                            "Show the 24px dark-ink Genera Wholine strip beneath the 40px Litho Plinth."))
+                             (%setting-row "Object Hover Peek"
+                               (%choice-btn app :set-hover-peek-xray "X-Ray Only"
+                                            (lambda () (eq (%safe-setting-value :hover-peek-mode :xray-only) :xray-only))
+                                            (lambda () (%safe-set-setting-value :hover-peek-mode :xray-only))
+                                            "Show Hover Peek only while Structural X-Ray (Super+Shift+X) is active"
+                                            "Show the presentation Hover Peek inspector card only while X-Ray mode (Super+Shift+X) is active.")
+                               (%choice-btn app :set-hover-peek-always "Always"
+                                            (lambda () (eq (%safe-setting-value :hover-peek-mode :xray-only) :always))
+                                            (lambda () (%safe-set-setting-value :hover-peek-mode :always))
+                                            "Show Hover Peek on pointer dwell over any live desktop object"
+                                            "Show the presentation Hover Peek card after dwelling over any live desktop object.")
+                               (%choice-btn app :set-hover-peek-off "Off"
+                                            (lambda () (eq (%safe-setting-value :hover-peek-mode :xray-only) :off))
+                                            (lambda () (%safe-set-setting-value :hover-peek-mode :off))
+                                            "Disable the floating presentation Hover Peek card"
+                                            "Disable the floating presentation Hover Peek card completely."))
                              (%setting-row "Chrome Finish"
                                (%choice-btn app :set-finish-jewel "Jewel"
                                             (lambda () (eq (setting-value :ui-chrome-finish) :jewel-hybrid))
