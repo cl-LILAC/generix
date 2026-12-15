@@ -266,11 +266,15 @@ defined with, or else the bundled icon that shares its name, or NIL."
     (when spec
       (or (gethash spec *mode-icons*)
           (and (generix.jewel:jewel-icon-known-p (extension-id spec)) (extension-id spec))))))
-(defun define-workbench-drawer (id &key label (order 50) badge-fn body-builder on-enter description)
-  "Install or replace a context drawer. Builder and callbacks take the Workbench."
-  (install-extension *drawer-registry* id label order
-                     (list :badge-fn badge-fn :body-builder body-builder
-                           :on-enter on-enter :description description)))
+(defun define-workbench-drawer (id &key label title (order 50) badge-fn body-builder builder on-enter poll-fn refresh description)
+  "Install or replace a context drawer. Builder and callbacks take the Workbench.
+TITLE aliases LABEL, BUILDER aliases BODY-BUILDER, and REFRESH aliases POLL-FN/ON-ENTER."
+  (install-extension *drawer-registry* id (or label title) order
+                     (list :badge-fn badge-fn
+                           :body-builder (or body-builder builder)
+                           :on-enter (or on-enter refresh)
+                           :poll-fn (or poll-fn refresh)
+                           :description description)))
 (defun remove-extension (registry defaults id)
   (let ((current (gethash id registry)) (builtin (gethash id defaults)))
     (when current
@@ -991,10 +995,20 @@ or toggle split direction between :RIGHT and :BELOW when already open."
                       (and other (extension-id other)))))))
         (when candidate
           (workbench-split-open app candidate :direction :right)))))
+(defun %refresh-active-drawer (app)
+  "Invoke the active right-drawer's refresh/poll hook when the drawer is open (0 B when idle)."
+  (when (and (widget app :inner) (drawer-open-p app))
+    (let* ((right (widget app :right))
+           (dspec (and right (nth (ui-selected-index right) (published-drawers app)))))
+      (when (and dspec (extension-poll-fn dspec))
+        (call-extension dspec (extension-poll-fn dspec) app)))))
+
 (defun (setf drawer-open-p) (open app)
   (let ((split (widget app :inner)) (root (ui-app-root app)))
     (unless (eq (not open) (split-collapsed-p split))
       (setf (split-collapsed-p split) (not open))
+      (when open
+        (%refresh-active-drawer app))
       (ui-repair-root root)
       ;; Focus that was inside a closing drawer returns to the workspace.
       (unless (ui-focused-node root) (focus-workspace app)))
@@ -1541,11 +1555,40 @@ One column stays free for the cursor after the last character of a row."
     (record-recent-file app true)
     (select-buffer app (read-document app true))))
 
+(defun %presentation-chip-ptype (object &key target)
+  "Choose a semantic presentation-type keyword for left-bar chip coloring."
+  (cond
+    ((eq target :sandbox) :worker)
+    ((typep object 'pathname) :file)
+    ((typep object 'generix.shell:source-reference) :file)
+    ((typep object 'ed:editor-buffer) :buffer)
+    ((typep object 'command-descriptor) :command)
+    ((typep object 'protocol-descriptor) :protocol)
+    ((typep object 'setting-descriptor) :setting)
+    ((typep object 'keymap-descriptor) :setting)
+    ((typep object 'application-descriptor) :window)
+    ((typep object 'generix.worker:worker-eval-result) :worker)
+    (t (let ((pt (ignore-errors (present-object object))))
+         (if (and pt (not (eq pt 'presentation-object)))
+             pt
+             :object)))))
+
 (defun fill-inspector (app)
-  (let ((model (inspector app)))
+  (let* ((model (inspector app))
+         (obj (tour:inspector-object model))
+         (chip (widget app :inspect-object-chip)))
+    (when chip
+      (let* ((preview (tour:object-preview obj))
+             (short (if (> (length preview) 42)
+                        (concatenate 'string (subseq preview 0 41) "…")
+                        preview)))
+        (setf (ui-object chip) obj
+              (ui-ptype chip) (%presentation-chip-ptype obj)
+              (ui-label-text chip) short
+              (ui-visible-p chip) t)))
     (setf (ui-label-text (widget app :crumbs)) (format nil "~{~A~^ / ~}" (tour:inspector-breadcrumbs model))
           (ui-rows (widget app :slots))
-          (loop for row in (tour:inspector-rows (tour:inspector-object model))
+          (loop for row in (tour:inspector-rows obj)
                 collect (list row (tour:row-label row) (tour:row-preview row))))))
 (defun show-inspector (app)
   (fill-inspector app)
@@ -1585,6 +1628,7 @@ One column stays free for the cursor after the last character of a row."
     (toggle-notes-sidebar "Alt+P / Ctrl+Shift+N" "Show or hide the Notes page sidebar (centers prose)")
     (toggle-zen-mode "F11 / Ctrl+Shift+Z" "Zen mode: hide/restore Rail, Drawer, and Notes sidebar together")
     (toggle-drawer "Ctrl+\\" "Show or hide the context drawer")
+    (toggle-semantic-marginalia "Ctrl+Alt+M" "Toggle Live Semantic Marginalia drawer")
     (workbench-split-open "Ctrl+Alt+V" "Quick Split Right with recent/Notes mode (or toggle Right / Below)")
     (workbench-split-focus-other "Ctrl+Alt+O" "Focus the other workspace split pane")
     (workbench-split-swap "Ctrl+Alt+X" "Swap primary and secondary split panes")
@@ -2029,7 +2073,9 @@ One column stays free for the cursor after the last character of a row."
                                     :ok-p t :value-str value)))
              (chip (make-instance 'result-chip :app app :job-id id :target (ev:job-target job)
                                   :revision revision :buffer b :line (submission-line app)
-                                  :object object :action (lambda (n) (inspect-value app (ui-object n)))
+                                  :object object
+                                  :ptype (%presentation-chip-ptype object :target (ev:job-target job))
+                                  :action (lambda (n) (inspect-value app (ui-object n)))
                                   :label (format nil "~A  =>  ~A" (if live "LIVE" "SANDBOX") summary))))
         (when live (setf (gethash id *live-results*) object))
         (push chip (results app))
@@ -2113,6 +2159,8 @@ One column stays free for the cursor after the last character of a row."
                (shell-chip)
                (ui-presentation-chip
                 (change-class node 'shell-chip :app app)
+                (when (or (null (ui-ptype node)) (eq (ui-ptype node) 'presentation-object))
+                  (setf (ui-ptype node) (%presentation-chip-ptype (ui-object node))))
                 (setf (ui-action node) #'inspect-shell-chip))
                (ui-container (mapc #'visit (ui-children node))))))
     (visit (generix.shell::shell-rows (shell-model app)))))
@@ -2166,8 +2214,8 @@ One column stays free for the cursor after the last character of a row."
   (let ((command (find-command name)))
     (if command (command-documentation command) (error "Unknown command ~S" name))))
 
-(defun guide-link (app id title section)
-  (control app 'ui-presentation-chip id :label title :object section
+(defun guide-link (app id title section &key (ptype :command))
+  (control app 'ui-presentation-chip id :label title :object section :ptype ptype
            :action (lambda (node)
                      (display-docs app (ui-object node) :clear-filter t))))
 
@@ -2377,6 +2425,11 @@ One column stays free for the cursor after the last character of a row."
       (when (and (= 4 clean) (= ks #x5c))
         (toggle-drawer app)
         (return-from app-handle-key t))
+      ;; Ctrl+Alt+M toggles Live Semantic Marginalia drawer
+      (when (and (= 12 clean) (member ks '(#x6d #x4d)))
+        (when (fboundp 'toggle-semantic-marginalia)
+          (funcall 'toggle-semantic-marginalia app))
+        (return-from app-handle-key t))
       ;; Ctrl+Shift+\ or Ctrl+Shift+B toggles rail hide/show
       (when (and (= 5 clean) (member ks '(#x5c #x7c #x62 #x42)))
         (toggle-rail app)
@@ -2571,6 +2624,7 @@ One column stays free for the cursor after the last character of a row."
                   (setf (split-collapsed-p ws) t
                         (slot-value ws 'position) nil))))))
       (refresh-extension-badges app)
+      (%refresh-active-drawer app)
       ;; A studio laid out before a live reload gets the machined header now.
       (let ((header (ui-parent (widget app :actions))))
         (when (and header (eq (type-of header) 'ui-hstack)) (change-class header 'workbench-header))
@@ -2646,24 +2700,28 @@ One column stays free for the cursor after the last character of a row."
            (center (control app 'mode-deck :center :app app :min-w 240 :children
                      (list (pane :mode :code code-page)
                            (pane :mode :repl (control app 'ui-vstack :shell :padding 0 :weight 1
-                              :children (list (strip (guide-link app :repl-handbook "Handbook" :handbook)
-                                                     (guide-link app :repl-tour "Guided Tour" :tour)
-                                                     (guide-link app :repl-keymaps "Keymaps" :keymaps)))))
+                              :children (list (strip (guide-link app :repl-handbook "Handbook" :handbook :ptype :file)
+                                                     (guide-link app :repl-tour "Guided Tour" :tour :ptype :command)
+                                                     (guide-link app :repl-keymaps "Keymaps" :keymaps :ptype :setting)))))
                            (pane :mode :notes (notes-page app))
                            (pane :mode :docs
                                  (column
-                                  (strip (guide-link app :handbook-link "Handbook" :handbook)
-                                         (guide-link app :examiner-link "Symbol Examiner" :protocols))
+                                  (strip (guide-link app :handbook-link "Handbook" :handbook :ptype :file)
+                                         (guide-link app :examiner-link "Symbol Examiner" :protocols :ptype :protocol))
                                   (control app 'deck :docs-deck :weight 1
                                            :children (list (docs-pane app) (tour-pane app)
                                                            (control app 'ui-vstack :handbook :weight 1))))))))
            (inspection
              (column (strip (button "Back" (lambda () (when (and (inspector app) (tour:inspector-back (inspector app)))
                                                         (show-inspector app))))
-                            (control app 'ui-button :inspect-pin :label "PIN REF"
+                            (control app 'ui-presentation-chip :inspect-pin :label "PIN REF" :ptype :command
                                      :hint "Pin the inspected symbol/object into the left rail"
-                                     :on-click (lambda () (pin-current-context app))))
+                                     :action (lambda (n) (declare (ignore n)) (pin-current-context app))))
                      (control app 'ui-wrapped-label :crumbs :text "Select a result, a Docs entry or a System row.")
+                     (control app 'ui-presentation-chip :inspect-object-chip :label "" :ptype :object
+                              :visible-p nil :align :left
+                              :hint "Click to splice inspected object into Editor"
+                              :action (lambda (n) (splice-doc-object app (ui-object n))))
                      (control app 'ui-table :slots :fit-viewport-p t :min-w 240 :headers '("Slot" "Value")
                               :action (lambda (n) (when (tour:inspect-row (inspector app) (ui-value n))
                                                     (show-inspector app))))))
@@ -2829,6 +2887,7 @@ A live reload calls this for a window that was laid out by an earlier version."
     (unless (or (eq mode :lisp-shell) (eq smode :lisp-shell)) (poll-terminal-host app :lisp-shell))
     (unless (or (eq mode :terminal) (eq smode :terminal)) (poll-terminal-host app :terminal)))
   (refresh-extension-badges app)
+  (%refresh-active-drawer app)
   (sync-super-state app)
   (let ((model (shell-model app)))
     (when model
