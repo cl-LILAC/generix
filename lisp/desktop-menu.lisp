@@ -202,7 +202,7 @@ In Chroma Lithograph themes, draws a clean 2px rectangular outline instead of co
     :meta-run :command-palette :run-launcher :process-inspector :activity-monitor
     :ai-quota :nyxt-bridge :browser-desk :gbc-studio :image-viewer
     :screenshot-studio :chroma-visual :chroma-visual-studio :calendar
-    :hardware-rack :lispcalc :lispamp :hacker-news :agent-bus
+    :hardware-rack :lispcalc :lispamp :hacker-news :agent-bus :llm-chat :llm-studio
     :layout :workspaces :theme :reload :quit
     :terminal :lisp-shell :file-browser :display-arranger :switchyard-desk)
   "The names of the bundled icons. Push the name of an icon you add.")
@@ -364,6 +364,8 @@ names, or a list of those of which the first registered one is used.")
     (:lisp-editor       . :lisp-editor)
     (:chroma-visual     . :chroma-visual)
     (:agent-bus         . :agent-bus)
+    (:llm-chat          . :llm-chat)
+    (:llm-studio        . :llm-chat)
     (:notes             . :notes))
   "Item names and the icons they carry when they are made without :ICON.")
 
@@ -543,6 +545,7 @@ Returns true when there was something to run."
            :children (list (item :file-browser "File Browser" :command "OPEN-FILE-BROWSER")
                            (item :calendar "Calendar & Agenda" :command "OPEN-CALENDAR")
                            (item :hacker-news "Hacker News" :command "OPEN-HACKER-NEWS")
+                           (item :llm-chat "LLM Studio" :command "OPEN-LLM-CHAT")
                            (item :side2 "Side2 Mission Control" :shortcut "Super+A"
                                  :command "OPEN-SIDE2-MISSION-CONTROL")
                            (item :browser-desk "Browser Desk" :command "OPEN-NYXT-BRIDGE")

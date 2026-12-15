@@ -100,6 +100,14 @@ All desktop apps live under `apps/<name>/` as standalone ASDF subsystems (`gener
   - Live Lisp filter/boost predicates (`*hn-mute-domains*`, `*hn-boost-predicates*`) can be edited interactively from the Workbench REPL to mute domains or highlight/filter stories matching custom Lisp predicates.
 - **Explicit Exceptions:** Invokes `curl` via `generix.async:run-bounded-command` (strict argument vector, no shell interpolation) on background worker threads for HTTPS JSON fetches.
 
+### LLM Studio (`generix/llm-chat`)
+- **Goal:** Native Motif/CDE + Chroma Lithograph desktop studio for local and LAN LLMs with a unified multi-backend CLOS protocol (`Avalon / llama.cpp`, `Ollama`, `Open WebUI` API, localhost OpenAI-compatible servers, and an offline `mock-llm-backend`), incremental SSE/NDJSON token streaming with clean mid-stream cancellation, live VRAM / context / `tok/s` telemetry, collapsible `<think>` reasoning cards, and local branchable S-exp/Markdown conversations (`~/.local/share/generix/chats/`).
+- **Lisp Machine Twist:**
+  - Endpoints (`llm-endpoint`), messages (`llm-message`), conversations (`llm-conversation`), and extracted fenced code blocks (`llm-code-block`) are first-class typed presentations with Object Inspector drill-down and secret-safe `serialize-for-agent` context packets.
+  - Live REPL-editable presets (`*llm-presets*`, `defchat-preset`) and endpoint registry (`*default-llm-endpoints*`) can be tuned without restarting the window.
+  - Deep cross-app Generix splicing: attach the active Super-Workbench Editor buffer, local text/image files, or the latest `generix-screenshot` (base64 vision multimodal payloads), evaluate fenced Lisp code blocks directly in a bounded sandbox or open them in a Workbench scratch buffer, clip conversations to SilverBullet Notes, hand off prompts to Diffusion Studio (`llm-illustrate-turn`), and optionally read replies aloud via Kokoro TTS (`bc250-1:8880`).
+- **Explicit Exceptions:** Invokes `curl` via `generix.async:run-bounded-command` for metadata/telemetry fetches and streaming `uiop:launch-program` (`curl -sS -N --no-buffer`) for HTTP SSE/NDJSON streaming and optional Kokoro TTS playback (`pw-play`/`aplay`).
+
 ### Weather App
 - **Goal:** Lightweight Front Panel weather instrument (current temp + condition icon) that opens a clean Motif forecast card (hourly, 7-day, severe weather alerts, optional radar image) over keyless/open feeds (Open-Meteo, NWS).
 - **Lisp Machine Twist:** Forecast and alert objects are presentations polled on the same zero-cons async worker pattern as `generix/ai-quota`, hookable into Front Panel alert lamps or daily notes.

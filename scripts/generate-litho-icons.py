@@ -865,6 +865,27 @@ def icon_app_agent_bus() -> Image.Image:
     return finalize(im, 32)
 
 
+def icon_app_llm_chat() -> Image.Image:
+    im, d = new_canvas(32)
+    plate(d, (8, 8, 116, 116), radius=10, fill=PAPER, outline=INK, width=8)
+    # Structured speech/prompt bubble (dark archival well inside paper plate)
+    rrect(d, (18, 18, 106, 86), radius=10, fill=WELL_DARK, outline=INK, width=6)
+    # Crisp bottom-left architectural speech tail
+    d.polygon([(28, 82), (48, 82), (24, 104)], fill=WELL_DARK)
+    d.line([(28, 82), (24, 104), (48, 82)], fill=INK, width=6, joint="curve")
+    # Left side: bold LILAC + JADE live token bars
+    rrect(d, (28, 30, 68, 42), radius=4, fill=LILAC)
+    rrect(d, (28, 48, 58, 60), radius=4, fill=JADE)
+    rrect(d, (28, 66, 66, 76), radius=4, fill=LILAC_LT)
+    # Right side: crisp architectural lambda glyph + jade spark pip
+    draw_lambda_glyph(d, 85, 56, 36, color=PAPER_HI, stroke=7)
+    d.rectangle((86, 26, 98, 38), fill=JADE)
+    # Subtle lower status telemetry rule on paper base
+    rrect(d, (56, 94, 82, 104), radius=3, fill=JADE)
+    rrect(d, (88, 94, 104, 104), radius=3, fill=LILAC)
+    return finalize(im, 32)
+
+
 def icon_app_layout() -> Image.Image:
     im, d = new_canvas(32)
     plate(d, (8, 10, 116, 114), radius=10, fill=PAPER, outline=INK, width=8)
@@ -981,6 +1002,7 @@ MANIFEST: list[tuple[str, str, int, Callable[[], Image.Image]]] = [
     ("apps", "assets/icons/apps/lispamp.png", 32, icon_app_lispamp),
     ("apps", "assets/icons/apps/hacker-news.png", 32, icon_app_hacker_news),
     ("apps", "assets/icons/apps/agent-bus.png", 32, icon_app_agent_bus),
+    ("apps", "assets/icons/apps/llm-chat.png", 32, icon_app_llm_chat),
     ("apps", "assets/icons/apps/layout.png", 32, icon_app_layout),
     ("apps", "assets/icons/apps/workspaces.png", 32, icon_app_workspaces),
     ("apps", "assets/icons/apps/theme.png", 32, icon_app_theme),

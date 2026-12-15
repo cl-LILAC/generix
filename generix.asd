@@ -305,6 +305,18 @@
                  (:file "state")
                  (:file "hacker-news")))))
 
+(asdf:defsystem "generix/llm-chat"
+  :description "Native Common Lisp LLM Studio with multi-backend SSE/NDJSON streaming (Avalon/llama.cpp, Ollama, Open WebUI, Mock), live telemetry, vision splicing, sandbox eval, and branchable chats"
+  :version "0.1.0"
+  :depends-on ("generix/base" "generix/agentic")
+  :components
+  ((:module "apps/llm-chat"
+    :serial t
+    :components ((:file "protocol")
+                 (:file "backends")
+                 (:file "state")
+                 (:file "llm-chat")))))
+
 (asdf:defsystem "generix"
   :description "Symbolics-inspired dynamic Common Lisp desktop environment"
   :version "0.1.0"
@@ -324,4 +336,5 @@
                "generix/lispamp"
                "generix/chroma"
                "generix/calendar"
-               "generix/hacker-news"))
+               "generix/hacker-news"
+               "generix/llm-chat"))

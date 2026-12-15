@@ -571,6 +571,8 @@
     (:lispamp               . "assets/icons/apps/lispamp.png")
     (:hacker-news           . "assets/icons/apps/hacker-news.png")
     (:agent-bus             . "assets/icons/apps/agent-bus.png")
+    (:llm-chat              . "assets/icons/apps/llm-chat.png")
+    (:llm-studio            . "assets/icons/apps/llm-chat.png")
     (:layout                . "assets/icons/apps/layout.png")
     (:workspaces            . "assets/icons/apps/workspaces.png")
     (:theme                 . "assets/icons/apps/theme.png")
