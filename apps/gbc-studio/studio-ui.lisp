@@ -2089,12 +2089,20 @@ When SELECT is true (default), selects the hit live object on APP."
       (unless (and (equal rom (%studio-status-cache-rom app))
                    (eq (and running t) (%studio-status-cache-run app))
                    (equal msg (%studio-status-cache-msg app)))
-        (setf (%studio-status-cache-rom app) rom
-              (%studio-status-cache-run app) (and running t)
-              (%studio-status-cache-msg app) msg)
-        (%studio-set-label app :toolbar-status
-                           (format nil "[~A] ~A"
-                                   (if running "RUN" "PAUSED") msg))))
+        (let ((rom-or-run-changed
+                (or (not (equal rom (%studio-status-cache-rom app)))
+                    (not (eq (and running t) (%studio-status-cache-run app))))))
+          (setf (%studio-status-cache-rom app) rom
+                (%studio-status-cache-run app) (and running t)
+                (%studio-status-cache-msg app) msg)
+          (%studio-set-label app :toolbar-status
+                             (format nil "[~A] ~A"
+                                     (if running "RUN" "PAUSED") msg))
+          (when rom-or-run-changed
+            (let ((chip (%studio-widget app :selection-chip)))
+              (when (and chip (eq (ui-object chip) m))
+                (setf (ui-label chip) (nth-value 1 (present-object m)))
+                (ui-invalidate chip)))))))
     (when (eq (studio-view-mode app) :debug)
       (%studio-set-label app :cpu-strip-1
                          (format nil "PC:$~4,'0X AF:$~4,'0X BC:$~4,'0X DE:$~4,'0X HL:$~4,'0X SP:$~4,'0X"

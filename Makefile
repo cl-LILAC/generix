@@ -494,7 +494,10 @@ test-gbc-power-debug: mock font gbc
 test-gbc-mcp-stdio: gbc gamepad
 	$(TEST_SBCL) --load tests/test-gbc-mcp-stdio.lisp
 
-test-gbc-studio: test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-gamepad-rewind test-gbc-cdl test-gbc-stage2-cdl test-gbc-power-debug test-gbc-mcp-stdio
+test-gbc-mcp-hardening: mock font gbc gamepad
+	$(TEST_SBCL) --load tests/test-gbc-mcp-hardening.lisp
+
+test-gbc-studio: test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-gamepad-rewind test-gbc-cdl test-gbc-stage2-cdl test-gbc-power-debug test-gbc-mcp-stdio test-gbc-mcp-hardening
 
 test-chroma-asm:
 	$(TEST_SBCL) --load tests/test-chroma-asm.lisp

@@ -56,6 +56,7 @@ to *ERROR-OUTPUT* so OUT-STREAM carries only clean newline-delimited JSON-RPC fr
                        (funcall 'make-gbc-rewind-buffer :capacity 180 :interval-frames 4)))
          (server (make-instance 'gbc-mcp-server
                                 :machine machine
+                                :transport :headless
                                 :rewind-buffer rewind-buf)))
     (unwind-protect
          (progn
@@ -123,6 +124,9 @@ to *ERROR-OUTPUT* so OUT-STREAM carries only clean newline-delimited JSON-RPC fr
   "Save a standalone executable SBCL core image for fast (<150 ms) headless MCP startup."
   (let ((out (pathname output-path)))
     (ensure-directories-exist out)
+    ;; Bake current git commit hash into the saved core so gbc_status/serverInfo report it at 0 ms cost.
+    (setf *gbc-mcp-build-commit* nil)
+    (%mcp-resolve-build-commit)
     (sb-ext:save-lisp-and-die out
                               :executable t
                               :toplevel #'%gbc-mcp-core-toplevel

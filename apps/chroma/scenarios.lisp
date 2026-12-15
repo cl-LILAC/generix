@@ -317,6 +317,25 @@
               :format-control "Invalid scenario step (expected list or hash-table): ~S"
               :format-arguments (list step)))))
 
+(defun %scenario-call-in-slice (thunk)
+  (let ((fn (find-symbol "%MCP-CALL-IN-SLICE" :generix.gbc-studio)))
+    (if (and fn (fboundp fn))
+        (funcall fn thunk)
+        (funcall thunk))))
+
+(defun %scenario-step-frames-sliced (machine count)
+  (let* ((runner-sym (find-symbol "*MCP-SLICE-RUNNER*" :generix.gbc-studio))
+         (slicing-p (and runner-sym (boundp runner-sym) (symbol-value runner-sym)))
+         (lim-sym (find-symbol "*GBC-MCP-LIVE-FRAME-SLICE*" :generix.gbc-studio))
+         (slice-lim (if (and slicing-p lim-sym (boundp lim-sym))
+                        (symbol-value lim-sym)
+                        (max 1 count)))
+         (rem (max 0 count)))
+    (loop while (plusp rem) do
+      (let ((chunk (min rem slice-lim)))
+        (%scenario-call-in-slice (lambda () (gbc:gbc-step-frames machine chunk)))
+        (decf rem chunk)))))
+
 (defun run-scenario-steps (machine program steps)
   "Execute STEPS (a list or vector of Lisp or JSON scenario steps) against live
 MACHINE and CHROMA PROGRAM. Never aborts early on assertion failures; returns a
@@ -350,10 +369,12 @@ CHROMA-SCENARIO-RESULT summarizing all checks, frames run, screenshots, and fail
               (case op
                 (:boot-cgb
                  (multiple-value-bind (cgb-ok ran)
-                     (%boot-cgb-machine machine
-                                        :max-frames (or (getf args :max-frames) 240)
-                                        :wram-addr (getf args :wram-addr)
-                                        :min-ticks (or (getf args :min-ticks) 2))
+                     (%scenario-call-in-slice
+                      (lambda ()
+                        (%boot-cgb-machine machine
+                                           :max-frames (or (getf args :max-frames) 240)
+                                           :wram-addr (getf args :wram-addr)
+                                           :min-ticks (or (getf args :min-ticks) 2))))
                    (incf frames-run ran)
                    (record-check :boot-cgb cgb-ok "boot_cgb"
                                  :expected t :actual cgb-ok
@@ -362,31 +383,31 @@ CHROMA-SCENARIO-RESULT summarizing all checks, frames run, screenshots, and fail
 
                 (:step-frames
                  (let ((n (max 0 (or (getf args :count) 1))))
-                   (gbc:gbc-step-frames machine n)
+                   (%scenario-step-frames-sliced machine n)
                    (incf frames-run n)))
 
                 (:hold
                  (let* ((mask (%parse-scenario-buttons (getf args :buttons)))
                         (n (max 0 (or (getf args :frames) 1)))
-                        (prev (gbc:gbc-key-mask machine)))
+                        (prev (%scenario-call-in-slice (lambda () (gbc:gbc-key-mask machine)))))
                    (unwind-protect
                         (progn
-                          (setf (gbc:gbc-key-mask machine) mask)
-                          (gbc:gbc-step-frames machine n)
+                          (%scenario-call-in-slice (lambda () (setf (gbc:gbc-key-mask machine) mask)))
+                          (%scenario-step-frames-sliced machine n)
                           (incf frames-run n))
-                     (setf (gbc:gbc-key-mask machine) prev))))
+                     (ignore-errors (%scenario-call-in-slice (lambda () (setf (gbc:gbc-key-mask machine) prev)))))))
 
                 (:snapshot
                  (let ((slot (getf args :slot)))
                    (unless slot
                      (error 'chroma-error :format-control ":snapshot requires a slot name."))
-                   (gbc:gbc-save-state machine (string slot))))
+                   (%scenario-call-in-slice (lambda () (gbc:gbc-save-state machine (string slot))))))
 
                 (:restore
                  (let ((slot (getf args :slot)))
                    (unless slot
                      (error 'chroma-error :format-control ":restore requires a slot name."))
-                   (gbc:gbc-load-state machine (string slot))))
+                   (%scenario-call-in-slice (lambda () (gbc:gbc-load-state machine (string slot))))))
 
                 (:screenshot
                  (incf shot-index)
@@ -394,7 +415,8 @@ CHROMA-SCENARIO-RESULT summarizing all checks, frames run, screenshots, and fail
                                       (%default-scenario-screenshot-path shot-index)))
                         (scale (max 1 (min 4 (or (getf args :scale) 1))))
                         (surface (%normalize-surface-keyword (getf args :surface))))
-                   (gbc:gbc-capture-screen-png machine out-path :surface surface :scale scale)
+                   (%scenario-call-in-slice
+                    (lambda () (gbc:gbc-capture-screen-png machine out-path :surface surface :scale scale)))
                    (push (if (pathnamep out-path) (namestring out-path) out-path) screenshots)))
 
                 (:assert-struct
@@ -402,7 +424,7 @@ CHROMA-SCENARIO-RESULT summarizing all checks, frames run, screenshots, and fail
                         (fname (getf args :field))
                         (cmp (or (getf args :op) :=))
                         (expected (getf args :value))
-                        (st (chroma-read-struct machine program sname))
+                        (st (%scenario-call-in-slice (lambda () (chroma-read-struct machine program sname))))
                         (fentry (find (normalize-symbol-name fname)
                                       (getf st :fields)
                                       :key (lambda (e) (normalize-symbol-name (first e)))
@@ -424,7 +446,8 @@ CHROMA-SCENARIO-RESULT summarizing all checks, frames run, screenshots, and fail
                  (let* ((ename (getf args :entity))
                         (idx (or (getf args :index) 0))
                         (expected (getf args :state))
-                        (slots (chroma-read-entities machine program ename :active-only nil))
+                        (slots (%scenario-call-in-slice
+                                (lambda () (chroma-read-entities machine program ename :active-only nil))))
                         (slot (find idx slots :key (lambda (s) (getf s :index)) :test #'eql)))
                    (unless slot
                      (error 'chroma-error
@@ -440,7 +463,7 @@ CHROMA-SCENARIO-RESULT summarizing all checks, frames run, screenshots, and fail
                                                      label actual (getf slot :active-p)))))))
 
                 (:assert-oam-count
-                 (let* ((sprites (gbc:gbc-oam-entries machine))
+                 (let* ((sprites (%scenario-call-in-slice (lambda () (gbc:gbc-oam-entries machine))))
                         (visible-list (remove-if-not #'gbc:sprite-visible-p sprites))
                         (vis (length visible-list))
                         (obscured (count-if #'gbc:sprite-obscured-p visible-list))
@@ -461,7 +484,8 @@ CHROMA-SCENARIO-RESULT summarizing all checks, frames run, screenshots, and fail
 
                 (:assert-frame-cpu
                  (let* ((max-cpu (float (or (getf args :max) 1.0d0) 1.0d0))
-                        (actual (gbc:cpu-frame-usage (gbc:gbc-snapshot-cpu machine)))
+                        (actual (gbc:cpu-frame-usage
+                                 (%scenario-call-in-slice (lambda () (gbc:gbc-snapshot-cpu machine)))))
                         (ok (<= actual max-cpu))
                         (label (format nil "assert_frame_cpu <= ~,3F" max-cpu)))
                    (record-check :assert-frame-cpu ok label
@@ -471,7 +495,8 @@ CHROMA-SCENARIO-RESULT summarizing all checks, frames run, screenshots, and fail
 
                 (:assert-sp-above
                  (let* ((min-sp (or (getf args :min) #xDF00))
-                        (actual (gbc:cpu-sp (gbc:gbc-snapshot-cpu machine)))
+                        (actual (gbc:cpu-sp
+                                 (%scenario-call-in-slice (lambda () (gbc:gbc-snapshot-cpu machine)))))
                         (ok (>= actual min-sp))
                         (label (format nil "assert_sp_above $~4,'0X" min-sp)))
                    (record-check :assert-sp-above ok label

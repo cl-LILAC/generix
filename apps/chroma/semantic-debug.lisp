@@ -310,11 +310,24 @@ Returns (VALUES INDEX EFF-BANK), where INDEX is -1 when PC is outside known ROM 
               (t (return-from %locate-pc-section-index (values mid eff-bank))))))))
     (values -1 (max 0 eff-bank))))
 
+(defun %prof-call-in-slice (thunk)
+  (let ((fn (find-symbol "%MCP-CALL-IN-SLICE" :generix.gbc-studio)))
+    (if (and fn (fboundp fn))
+        (funcall fn thunk)
+        (funcall thunk))))
+
+(defun %prof-slicing-active-p ()
+  (let ((sym (find-symbol "*MCP-SLICE-RUNNER*" :generix.gbc-studio)))
+    (and sym (boundp sym) (not (null (symbol-value sym))))))
+
 (defun chroma-profile-procs (machine program &key (frames 2) (max-steps 50000))
   "Profile live SM83 execution on MACHINE instruction-by-instruction for up to
-FRAMES VBlank transitions or MAX-STEPS instructions, attributing cycles, steps,
-and section entry counts to each ROM section in PROGRAM.
-Returns (:TOTAL-CYCLES N :TOTAL-STEPS M :FRAMES-PROFILED F :HOTSPOTS (...))
+FRAMES VBlank transitions or MAX-STEPS active (non-HALT) instructions, attributing
+cycles, steps, and section entry counts to each ROM section in PROGRAM.
+Time spent halted (CPU HALT / opcode $76) is tracked in a dedicated \"<HALT/IDLE>\"
+row and does not consume the active MAX-STEPS budget.
+Returns (:TOTAL-CYCLES N :ACTIVE-CYCLES A :HALT-CYCLES H :TOTAL-STEPS M
+         :FRAMES-REQUESTED R :FRAMES-PROFILED F :TRUNCATED BOOL :HOTSPOTS (...))
 with hotspots sorted descending by :CYCLES."
   (let* ((prog (or program *active-chroma-program*))
          (ranges (%build-rom-section-ranges prog))
@@ -324,47 +337,75 @@ with hotspots sorted descending by :CYCLES."
          (range-steps (make-array n-ranges :element-type 'fixnum :initial-element 0))
          (range-entries (make-array n-ranges :element-type 'fixnum :initial-element 0))
          (other-stats (make-hash-table :test #'eql))
+         (halt-cycles 0)
+         (halt-steps 0)
+         (halt-entries 0)
          (total-cycles 0)
-         (total-steps 0)
+         (active-steps 0)
+         (total-ticks 0)
+         (max-active (max 1 max-steps))
+         (max-total-ticks (* max-active 8))
          (frames-profiled 0)
          (prev-id most-negative-fixnum)
-         (cpu (gbc:gbc-snapshot-cpu machine))
+         (halt-sec-id most-positive-fixnum)
+         (cpu (%prof-call-in-slice (lambda () (gbc:gbc-snapshot-cpu machine))))
          (prev-fc (gbc:cpu-frame-count cpu))
-         (target-frames (max 1 frames)))
-    (loop repeat (max 1 max-steps)
-          while (< frames-profiled target-frames)
-          do (let* ((pc (gbc:cpu-pc cpu))
-                    (bank (gbc:cpu-rom-bank cpu))
-                    (ev (gbc:gbc-step-instruction machine))
-                    (cyc (max 1 (gbc:stop-cycles-run ev)))
-                    (cpu-next (gbc:gbc-snapshot-cpu machine))
-                    (cur-fc (gbc:cpu-frame-count cpu-next)))
-               (multiple-value-bind (idx eff-bank) (%locate-pc-section-index range-vec bank pc)
-                 (let ((sec-id (if (>= idx 0) idx (- -1 eff-bank))))
-                   (if (>= idx 0)
-                       (progn
-                         (incf (aref range-cycles idx) cyc)
-                         (incf (aref range-steps idx) 1)
-                         (unless (= sec-id prev-id)
-                           (incf (aref range-entries idx) 1)
-                           (setf prev-id sec-id)))
-                       (let ((cell (or (gethash eff-bank other-stats)
-                                       (setf (gethash eff-bank other-stats) (vector 0 0 0)))))
-                         (incf (svref cell 0) cyc)
-                         (incf (svref cell 1) 1)
-                         (unless (= sec-id prev-id)
-                           (incf (svref cell 2) 1)
-                           (setf prev-id sec-id))))
-                   (incf total-cycles cyc)
-                   (incf total-steps 1)))
-               (setf cpu cpu-next)
-               (cond
-                 ((> cur-fc prev-fc)
-                  (incf frames-profiled (- cur-fc prev-fc))
-                  (setf prev-fc cur-fc))
-                 ((eq (gbc:stop-reason ev) :frame)
-                  (incf frames-profiled 1)))))
-    (let ((hotspots nil))
+         (target-frames (max 1 frames))
+         (slice-ticks (if (%prof-slicing-active-p) 20000 max-total-ticks)))
+    (loop while (and (< frames-profiled target-frames)
+                     (< active-steps max-active)
+                     (< total-ticks max-total-ticks))
+          do (%prof-call-in-slice
+              (lambda ()
+                (loop repeat slice-ticks
+                      while (and (< frames-profiled target-frames)
+                                 (< active-steps max-active)
+                                 (< total-ticks max-total-ticks))
+                      do (let* ((pc (gbc:cpu-pc cpu))
+                                (bank (gbc:cpu-rom-bank cpu))
+                                (halted-p (or (gbc:cpu-halted-p cpu)
+                                              (= (gbc:gbc-read-u8 machine pc) #x76)))
+                                (ev (gbc:gbc-step-instruction machine))
+                                (cyc (max 1 (gbc:stop-cycles-run ev)))
+                                (cpu-next (gbc:gbc-snapshot-cpu machine))
+                                (cur-fc (gbc:cpu-frame-count cpu-next)))
+                           (incf total-ticks 1)
+                           (incf total-cycles cyc)
+                           (if halted-p
+                               (progn
+                                 (incf halt-cycles cyc)
+                                 (incf halt-steps 1)
+                                 (unless (= prev-id halt-sec-id)
+                                   (incf halt-entries 1)
+                                   (setf prev-id halt-sec-id)))
+                               (multiple-value-bind (idx eff-bank)
+                                   (%locate-pc-section-index range-vec bank pc)
+                                 (let ((sec-id (if (>= idx 0) idx (- -1 eff-bank))))
+                                   (if (>= idx 0)
+                                       (progn
+                                         (incf (aref range-cycles idx) cyc)
+                                         (incf (aref range-steps idx) 1)
+                                         (unless (= sec-id prev-id)
+                                           (incf (aref range-entries idx) 1)
+                                           (setf prev-id sec-id)))
+                                       (let ((cell (or (gethash eff-bank other-stats)
+                                                       (setf (gethash eff-bank other-stats) (vector 0 0 0)))))
+                                         (incf (svref cell 0) cyc)
+                                         (incf (svref cell 1) 1)
+                                         (unless (= sec-id prev-id)
+                                           (incf (svref cell 2) 1)
+                                           (setf prev-id sec-id))))
+                                   (incf active-steps 1))))
+                           (setf cpu cpu-next)
+                           (cond
+                             ((> cur-fc prev-fc)
+                              (incf frames-profiled (- cur-fc prev-fc))
+                              (setf prev-fc cur-fc))
+                             ((eq (gbc:stop-reason ev) :frame)
+                              (incf frames-profiled 1))))))))
+    (let ((hotspots nil)
+          (active-cycles (max 0 (- total-cycles halt-cycles)))
+          (truncated (< frames-profiled target-frames)))
       (dotimes (i n-ranges)
         (let ((st (aref range-steps i)))
           (when (plusp st)
@@ -393,10 +434,26 @@ with hotspots sorted descending by :CYCLES."
                                :pct pct)
                          hotspots)))
                other-stats)
+      (when (plusp halt-steps)
+        (let ((pct (if (plusp total-cycles)
+                       (* 100.0d0 (/ (float halt-cycles 1.0d0) (float total-cycles 1.0d0)))
+                       0.0d0)))
+          (push (list :section "<HALT/IDLE>"
+                      :bank 0
+                      :cycles halt-cycles
+                      :steps halt-steps
+                      :entries halt-entries
+                      :pct pct)
+                hotspots)))
       (setf hotspots (sort hotspots #'> :key (lambda (h) (getf h :cycles))))
       (list :total-cycles total-cycles
-            :total-steps total-steps
+            :active-cycles active-cycles
+            :halt-cycles halt-cycles
+            :total-steps active-steps
+            :halt-steps halt-steps
+            :frames-requested target-frames
             :frames-profiled frames-profiled
+            :truncated truncated
             :hotspots hotspots))))
 
 ;;; ---------------------------------------------------------------------------
@@ -495,8 +552,9 @@ with hotspots sorted descending by :CYCLES."
          (field-name (%arg args "field"))
          (has-value (and (hash-table-p args)
                          (nth-value 1 (gethash "value" args))))
-         (prog (%resolve-chroma-program (or prog-name *active-chroma-program*)
-                                        :rebuild-if-builder nil)))
+         (prog (%resolve-chroma-program prog-name
+                                        :rebuild-if-builder nil
+                                        :machine machine)))
     (when (and struct-name (not (stringp struct-name)))
       (%signal-invalid-params "struct must be a string"))
     (when (and field-name (not (stringp field-name)))
@@ -510,12 +568,15 @@ with hotspots sorted descending by :CYCLES."
               (fschema (and schema (find-field-schema schema field-name)))
               (new-val (chroma-write-struct-field machine prog struct-name field-name val))
               (updated (%struct-plist->json (chroma-read-struct machine prog struct-name))))
-         (setf (gethash "mutated" updated) t
+         (setf (gethash "program" updated) (program-name prog)
+               (gethash "mutated" updated) t
                (gethash "mutated_field" updated) field-name
                (gethash "new_value" updated) (%semantic-value->json new-val (and fschema (field-type fschema))))
          updated))
       (struct-name
-       (%struct-plist->json (chroma-read-struct machine prog struct-name)))
+       (let ((obj (%struct-plist->json (chroma-read-struct machine prog struct-name))))
+         (setf (gethash "program" obj) (program-name prog))
+         obj))
       (t
        (let ((all (loop for schema in (program-structs prog)
                         collect (%struct-plist->json
@@ -532,8 +593,9 @@ with hotspots sorted descending by :CYCLES."
                              (and v (not (eq v :false))))))
          (force-state (%arg args "force_state"))
          (index (and (hash-table-p args) (gethash "index" args)))
-         (prog (%resolve-chroma-program (or prog-name *active-chroma-program*)
-                                        :rebuild-if-builder nil)))
+         (prog (%resolve-chroma-program prog-name
+                                        :rebuild-if-builder nil
+                                        :machine machine)))
     (when (and entity-name (not (stringp entity-name)))
       (%signal-invalid-params "entity must be a string"))
     (when (and force-state (not (stringp force-state)))
@@ -545,7 +607,8 @@ with hotspots sorted descending by :CYCLES."
        (let* ((new-st (chroma-force-entity-state machine prog entity-name index force-state))
               (schema (find-entity-schema entity-name prog))
               (pool-json (%entity-pool->json machine prog schema :active-only active-only)))
-         (setf (gethash "forced" pool-json) t
+         (setf (gethash "program" pool-json) (program-name prog)
+               (gethash "forced" pool-json) t
                (gethash "forced_index" pool-json) index
                (gethash "new_state" pool-json) (string-downcase (symbol-name new-st)))
          pool-json))
@@ -553,7 +616,9 @@ with hotspots sorted descending by :CYCLES."
        (let ((schema (find-entity-schema entity-name prog)))
          (unless schema
            (%signal-invalid-params "Unknown CHROMA entity: ~S" entity-name))
-         (%entity-pool->json machine prog schema :active-only active-only)))
+         (let ((pool-json (%entity-pool->json machine prog schema :active-only active-only)))
+           (setf (gethash "program" pool-json) (program-name prog))
+           pool-json)))
       (t
        (let ((all (loop for schema in (program-entities prog)
                         collect (%entity-pool->json machine prog schema :active-only active-only))))
@@ -565,8 +630,11 @@ with hotspots sorted descending by :CYCLES."
   (let* ((prog-name (%arg args "program"))
          (frames (or (%arg args "frames") 2))
          (max-steps (or (%arg args "max_steps") 40000))
-         (prog (%resolve-chroma-program (or prog-name *active-chroma-program*)
-                                        :rebuild-if-builder nil)))
+         (prog (%prof-call-in-slice
+                (lambda ()
+                  (%resolve-chroma-program prog-name
+                                           :rebuild-if-builder nil
+                                           :machine machine)))))
     (unless (and (integerp frames) (<= 1 frames 10))
       (%signal-invalid-params "frames must be an integer in 1..10"))
     (unless (and (integerp max-steps) (<= 100 max-steps 200000))
@@ -584,8 +652,13 @@ with hotspots sorted descending by :CYCLES."
               'vector)))
       (%jobj "program" (program-name prog)
              "total_cycles" (getf prof :total-cycles)
+             "active_cycles" (getf prof :active-cycles)
+             "halt_cycles" (getf prof :halt-cycles)
              "total_steps" (getf prof :total-steps)
+             "halt_steps" (getf prof :halt-steps)
+             "frames_requested" (getf prof :frames-requested)
              "frames_profiled" (getf prof :frames-profiled)
+             "truncated" (%jbool (getf prof :truncated))
              "hotspots" hotspots))))
 
 (defun %mcp-chroma-run-scenario (machine args)
@@ -598,10 +671,12 @@ with hotspots sorted descending by :CYCLES."
       (%signal-invalid-params "steps must be a JSON array of step objects"))
     (unless (or scenario-name steps)
       (%signal-invalid-params "chroma_run_scenario requires 'scenario' or 'steps'"))
-    (let* ((prog (cond
-                   (prog-name (%resolve-chroma-program prog-name :rebuild-if-builder nil))
-                   (*active-chroma-program* *active-chroma-program*)
-                   (t nil)))
+    (let* ((prog (%prof-call-in-slice
+                  (lambda ()
+                    (cond
+                      (prog-name (%resolve-chroma-program prog-name :rebuild-if-builder nil :machine machine))
+                      (*active-chroma-program* *active-chroma-program*)
+                      (t nil)))))
            (res (if steps
                     (run-scenario-steps machine prog steps)
                     (run-gbc-scenario scenario-name :machine machine :program prog))))
@@ -729,18 +804,20 @@ with hotspots sorted descending by :CYCLES."
                             'vector)))
 
 (defun %mcp-chroma-inspect-scene (machine args)
-  (declare (ignore machine))
   (let* ((prog-name (%arg args "program"))
          (scene-name (%arg args "scene"))
-         (prog (%resolve-chroma-program (or prog-name *active-chroma-program*)
-                                        :rebuild-if-builder t)))
+         (prog (%resolve-chroma-program prog-name
+                                        :rebuild-if-builder nil
+                                        :machine machine)))
     (when (and scene-name (not (stringp scene-name)))
       (%signal-invalid-params "scene must be a string"))
     (if scene-name
         (let ((sc (find-scene-asset scene-name prog)))
           (unless sc
             (%signal-invalid-params "Unknown scene ~S in program ~A" scene-name (program-name prog)))
-          (%scene-asset->json sc))
+          (let ((obj (%scene-asset->json sc)))
+            (setf (gethash "program" obj) (program-name prog))
+            obj))
         (let ((all (mapcar #'%scene-asset->json (program-scenes prog))))
           (%jobj "program" (program-name prog)
                  "count" (length all)

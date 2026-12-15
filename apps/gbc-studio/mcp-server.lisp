@@ -153,21 +153,51 @@
 
 (defparameter *%mcp-protocol-version* "2025-06-18")
 (defparameter *%mcp-server-name* "generix-gbc-studio")
-(defparameter *%mcp-server-version* "0.2.0")
+(defparameter *%mcp-server-version* "0.3.0")
+(defvar *gbc-mcp-build-commit* nil
+  "Cached short git commit hash (or \"unknown\") reported in serverInfo and gbc_status.")
 (defvar *current-mcp-server* nil
   "Dynamically bound to the active GBC-MCP-SERVER while dispatching a tool call.")
+(defvar *mcp-slice-runner* nil
+  "When bound inside a cooperative live-socket MCP call, a 1-arg function
+(LAMBDA (THUNK) ...) that runs THUNK as one bounded main-loop turn.")
 (defparameter *gbc-mcp-max-line-bytes* (* 2 1024 1024)
   "Maximum allowed UTF-8 byte length of a single JSON-RPC request line on the MCP socket.")
 (defparameter *gbc-mcp-line-timeout* 5.0d0
   "Maximum seconds to wait for the remainder of a partial JSON-RPC request line.")
-(defparameter *gbc-mcp-max-frame-steps* 600
-  "Maximum frames executed in a single gbc_step frame call to prevent compositor stalls.")
+(defparameter *gbc-mcp-max-frame-steps* 3600
+  "Maximum frames executed in a single gbc_step frame call (~60s emulated).")
+(defparameter *gbc-mcp-live-frame-slice* 200
+  "Maximum frames executed per compositor main-loop turn during cooperative live stepping.")
+(defparameter *gbc-mcp-live-scanline-slice* 2000
+  "Maximum scanlines executed per compositor main-loop turn during cooperative live stepping.")
+(defparameter *gbc-mcp-live-insn-slice* 25000
+  "Maximum SM83 instructions executed per compositor main-loop turn during cooperative live stepping.")
 (defparameter *gbc-mcp-max-scanline-steps* 4096
   "Maximum scanlines executed in a single gbc_step scanline call.")
 (defparameter *gbc-mcp-max-insn-steps* 100000
   "Maximum instructions executed in a single gbc_step instruction call.")
 (defparameter *gbc-mcp-max-cycles* 25165824
   "Maximum SM83 cycles executed in a single gbc_step until_break call (~6s emulated).")
+
+(defun %mcp-resolve-build-commit ()
+  "Return cached short git HEAD commit for Generix, or \"unknown\"."
+  (or *gbc-mcp-build-commit*
+      (setf *gbc-mcp-build-commit*
+            (let ((env (sb-ext:posix-getenv "GENERIX_BUILD_COMMIT")))
+              (if (and (stringp env) (plusp (length env)))
+                  (string-trim '(#\Space #\Tab #\Newline #\Return) env)
+                  (or (ignore-errors
+                        (let* ((root (or (sb-ext:posix-getenv "GENERIX_ROOT") "."))
+                               (out (with-output-to-string (s)
+                                      (let ((p (sb-ext:run-program
+                                                "git" (list "-C" root "rev-parse" "--short" "HEAD")
+                                                :search t :output s :error nil)))
+                                        (unless (zerop (sb-ext:process-exit-code p))
+                                          (return-from %mcp-resolve-build-commit "unknown")))))
+                               (trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) out)))
+                          (when (plusp (length trimmed)) trimmed)))
+                      "unknown"))))))
 
 (defvar *gbc-mcp-socket-path* nil
   "Optional override Unix socket path for Generix GBC Studio MCP server.")
@@ -191,8 +221,9 @@
            "/tmp/generix-gbc-mcp.sock")))))
 
 (defclass gbc-mcp-server ()
-  ((machine        :initarg :machine     :initform nil :accessor mcp-server-machine)
-   (socket-path    :initarg :socket-path :initform nil :accessor mcp-server-socket-path)
+  ((machine        :initarg :machine     :initform nil   :accessor mcp-server-machine)
+   (socket-path    :initarg :socket-path :initform nil   :accessor mcp-server-socket-path)
+   (transport      :initarg :transport   :initform :live :accessor mcp-server-transport)
    (running-p      :initform nil         :accessor mcp-server-running-p)
    (socket         :initform nil         :accessor %mcp-server-socket)
    (thread         :initform nil         :accessor %mcp-server-thread)
@@ -248,6 +279,66 @@
                enqueue-fn (fboundp enqueue-fn)
                (ignore-errors (funcall running-fn sess)))
       (values sess enqueue-fn))))
+
+(defun %mcp-call-in-slice (thunk)
+  "Run THUNK inside the active cooperative main-loop slice runner if bound, else directly."
+  (if *mcp-slice-runner*
+      (funcall *mcp-slice-runner* thunk)
+      (funcall thunk)))
+
+(defun %mcp-resolve-attached-studio (&optional (server *current-mcp-server*) machine)
+  "Return *ACTIVE-GBC-STUDIO* when bound and attached to MACHINE (or SERVER's machine)."
+  (when (and (boundp '*active-gbc-studio*) *active-gbc-studio* (fboundp 'studio-machine))
+    (let* ((st *active-gbc-studio*)
+           (sm (funcall 'studio-machine st))
+           (m (or machine (and server (mcp-server-machine server)))))
+      (when (or (null m) (eq sm m))
+        st))))
+
+(defun %mcp-transport-label (server)
+  "Return human-readable transport string: \"headless\", \"live-studio\", or \"live-socket\"."
+  (cond
+    ((and server (eq (mcp-server-transport server) :headless)) "headless")
+    ((%mcp-resolve-attached-studio server) "live-studio")
+    (t "live-socket")))
+
+(defun %mcp-active-chroma-program-name ()
+  "Return active CHROMA program name string if generix.chroma:*active-chroma-program* is set, else NIL."
+  (let* ((pkg (find-package :generix.chroma))
+         (sym (and pkg (find-symbol "*ACTIVE-CHROMA-PROGRAM*" pkg)))
+         (fn (and pkg (find-symbol "PROGRAM-NAME" pkg)))
+         (prog (and sym (boundp sym) (symbol-value sym))))
+    (when (and prog fn (fboundp fn))
+      (ignore-errors (funcall fn prog)))))
+
+(defparameter *%mcp-readonly-tools*
+  '("gbc_status" "gbc_read_memory" "gbc_disassemble" "gbc_oam" "gbc_palettes"
+    "gbc_symbols" "gbc_screenshot" "gbc_apu_status" "gbc_tilemap"
+    "chroma_inspect_program" "chroma_disassemble_proc" "chroma_inspect_scene"
+    "chroma_import_uge" "chroma_vram_provenance" "chroma_find_free_space"
+    "gbc_lockstep_diff")
+  "MCP tools that never mutate emulator state and need no Studio UI refresh.")
+
+(defparameter *%mcp-cooperative-tools*
+  '("gbc_step" "gbc_run_until" "chroma_run_scenario" "chroma_profile_procs")
+  "Long-running MCP tools that execute cooperatively across bounded main-loop slices when live.")
+
+(defun %mcp-sync-attached-studio (server machine &optional tool-name)
+  "Refresh an attached live GBC Studio window after an MCP state change."
+  (let ((st (%mcp-resolve-attached-studio server machine)))
+    (when st
+      (ignore-errors
+        (when (and tool-name (member tool-name '("gbc_load_rom" "gbc_reload_rom") :test #'string=))
+          (when (fboundp '(setf studio-rom-path))
+            (setf (funcall #'(setf studio-rom-path) (gbc-rom-path machine) st)))
+          (when (fboundp '(setf studio-status-message))
+            (setf (funcall #'(setf studio-status-message)
+                           (format nil "MCP loaded ~A" (or (gbc-rom-title machine) ""))
+                           st))))
+        (when (fboundp '%studio-bump-revision)
+          (funcall '%studio-bump-revision st))
+        (when (fboundp '%studio-sync)
+          (funcall '%studio-sync st :force t))))))
 
 (defun %call-in-server-context (server thunk &key from-worker-thread)
   "Execute THUNK serialized with SERVER's mutex; when invoked from a background
@@ -723,12 +814,48 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
                                 "x" (%jobj "type" "integer" "minimum" 0 "maximum" 31 "default" 0 "description" "Start tile column.")
                                 "y" (%jobj "type" "integer" "minimum" 0 "maximum" 31 "default" 0 "description" "Start tile row.")
                                 "w" (%jobj "type" "integer" "minimum" 1 "maximum" 32 "default" 20 "description" "Width in tiles.")
-                                "h" (%jobj "type" "integer" "minimum" 1 "maximum" 32 "default" 18 "description" "Height in tiles.")))))))
+                                "h" (%jobj "type" "integer" "minimum" 1 "maximum" 32 "default" 18 "description" "Height in tiles."))))
+    (%jobj "name" "gbc_studio_ui"
+           "description" "Inspect or control the live attached CHROMA (GBC Studio) window UI: switch deck (lab|make|hack), tab, view mode (debug|play|blinkenlights), or running state (pause/resume)."
+           "inputSchema" (%schema-obj
+                          (%jobj "action" (%jobj "type" "string"
+                                                 "enum" (%jarr "status" "select_deck" "select_tab" "view_mode" "set_running")
+                                                 "default" "status"
+                                                 "description" "Studio UI action to perform.")
+                                 "deck" (%jobj "type" "string"
+                                               "enum" (%jarr "lab" "make" "hack")
+                                               "description" "Target deck for select_deck (or optional deck qualifier for select_tab).")
+                                 "tab" (%jobj "type" "string"
+                                              "description" "Target tab name (LAB: cpu|vram|oam|memory|breaks|ram|cdl|diff; MAKE: cart|spr|pal|map|sfx|uge|data; HACK: code|lift|patch|diff).")
+                                 "mode" (%jobj "type" "string"
+                                               "enum" (%jarr "debug" "play" "blinkenlights")
+                                               "description" "Target view mode for view_mode.")
+                                 "running" (%jobj "type" "boolean"
+                                                  "description" "True to run, false to pause (for set_running).")))))))
     (coerce (append base (mapcar #'cadr *%extra-mcp-tools*)) 'vector)))
 
 (defun %tool-gbc-status (m args)
   (declare (ignore args))
-  (%machine-status-json m))
+  (let ((st (%machine-status-json m))
+        (srv *current-mcp-server*))
+    (setf (gethash "mcp_transport" st) (%mcp-transport-label srv)
+          (gethash "studio_attached" st) (%jbool (not (null (%mcp-resolve-attached-studio srv m))))
+          (gethash "socket_path" st) (and srv (mcp-server-socket-path srv))
+          (gethash "tool_count" st) (length (gbc-mcp-tool-definitions))
+          (gethash "build_commit" st) (%mcp-resolve-build-commit)
+          (gethash "active_chroma_program" st) (%mcp-active-chroma-program-name))
+    st))
+
+(defun %mcp-clear-stale-chroma-program (m)
+  "Clear generix.chroma:*active-chroma-program* if it no longer matches the ROM loaded in M."
+  (let* ((pkg (find-package :generix.chroma))
+         (active-sym (and pkg (find-symbol "*ACTIVE-CHROMA-PROGRAM*" pkg)))
+         (match-fn (and pkg (find-symbol "%PROGRAM-MATCHES-MACHINE-P" pkg))))
+    (when (and active-sym (boundp active-sym) (symbol-value active-sym))
+      (let ((prog (symbol-value active-sym)))
+        (unless (and match-fn (fboundp match-fn)
+                     (ignore-errors (funcall match-fn prog m)))
+          (setf (symbol-value active-sym) nil))))))
 
 (defun %tool-gbc-load-rom (m args)
   (let ((path (%arg args "path"))
@@ -744,6 +871,7 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
         (%invalid-params "boot_rom must be a string"))
       (gbc-load-boot-rom m boot-rom))
     (gbc-load-rom m path)
+    (%mcp-clear-stale-chroma-program m)
     (let ((resolved-sym
             (cond
               (sym-path
@@ -805,39 +933,83 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
            (clamped-p (or (/= effective-count count)
                           (and (string= mode "until_break")
                                (/= effective-max-cycles max-cycles))))
-           (prev-mask (gbc-key-mask m))
+           (prev-mask (%mcp-call-in-slice (lambda () (gbc-key-mask m))))
+           (rb (%resolve-server-rewind-buffer))
            (ev nil))
       (unless (member mode '("frame" "instruction" "scanline" "until_break") :test #'string=)
         (%invalid-params "Unknown step mode: ~S (expected frame|instruction|scanline|until_break)" mode-raw))
       (unwind-protect
            (progn
              (when has-buttons
-               (setf (gbc-key-mask m) btn-mask))
+               (%mcp-call-in-slice (lambda () (setf (gbc-key-mask m) btn-mask))))
              (setf ev
                    (cond
                      ((string= mode "frame")
-                      (if (= effective-count 1)
-                          (gbc-step-frame m)
-                          (gbc-step-frames m effective-count)))
+                      (let ((rem effective-count)
+                            (slice-lim (if *mcp-slice-runner* *gbc-mcp-live-frame-slice* effective-count))
+                            (last (make-gbc-stop-event :reason :frame)))
+                        (loop while (plusp rem) do
+                          (let ((chunk (min rem slice-lim)))
+                            (setf last
+                                  (%mcp-call-in-slice
+                                   (lambda ()
+                                     (let ((r (if (= chunk 1)
+                                                  (gbc-step-frame m)
+                                                  (gbc-step-frames m chunk))))
+                                       (when (and rb (fboundp 'gbc-rewind-maybe-record))
+                                         (ignore-errors (funcall 'gbc-rewind-maybe-record rb m)))
+                                       r))))
+                            (decf rem chunk)
+                            (when (member (stop-reason last)
+                                          '(:breakpoint :watchpoint-read :watchpoint-write :error))
+                              (return))))
+                        last))
                      ((string= mode "instruction")
-                      (let ((last (make-gbc-stop-event :reason :step)))
-                        (dotimes (i effective-count last)
-                          (setf last (gbc-step-instruction m))
-                          (when (member (stop-reason last)
-                                        '(:breakpoint :watchpoint-read :watchpoint-write :error))
-                            (return last)))))
+                      (let ((rem effective-count)
+                            (slice-lim (if *mcp-slice-runner* *gbc-mcp-live-insn-slice* effective-count))
+                            (last (make-gbc-stop-event :reason :step)))
+                        (loop while (plusp rem) do
+                          (let ((chunk (min rem slice-lim)))
+                            (setf last
+                                  (%mcp-call-in-slice
+                                   (lambda ()
+                                     (let ((inner last))
+                                       (dotimes (i chunk inner)
+                                         (setf inner (gbc-step-instruction m))
+                                         (when (member (stop-reason inner)
+                                                       '(:breakpoint :watchpoint-read :watchpoint-write :error))
+                                           (return inner)))))))
+                            (decf rem chunk)
+                            (when (member (stop-reason last)
+                                          '(:breakpoint :watchpoint-read :watchpoint-write :error))
+                              (return))))
+                        last))
                      ((string= mode "scanline")
-                      (let ((last (make-gbc-stop-event :reason :scanline)))
-                        (dotimes (i effective-count last)
-                          (setf last (gbc-step-scanline m))
-                          (when (member (stop-reason last)
-                                        '(:breakpoint :watchpoint-read :watchpoint-write :error))
-                            (return last)))))
+                      (let ((rem effective-count)
+                            (slice-lim (if *mcp-slice-runner* *gbc-mcp-live-scanline-slice* effective-count))
+                            (last (make-gbc-stop-event :reason :scanline)))
+                        (loop while (plusp rem) do
+                          (let ((chunk (min rem slice-lim)))
+                            (setf last
+                                  (%mcp-call-in-slice
+                                   (lambda ()
+                                     (let ((inner last))
+                                       (dotimes (i chunk inner)
+                                         (setf inner (gbc-step-scanline m))
+                                         (when (member (stop-reason inner)
+                                                       '(:breakpoint :watchpoint-read :watchpoint-write :error))
+                                           (return inner)))))))
+                            (decf rem chunk)
+                            (when (member (stop-reason last)
+                                          '(:breakpoint :watchpoint-read :watchpoint-write :error))
+                              (return))))
+                        last))
                      ((string= mode "until_break")
-                      (gbc-run-until-break m :max-cycles effective-max-cycles)))))
+                      (%mcp-call-in-slice
+                       (lambda () (gbc-run-until-break m :max-cycles effective-max-cycles)))))))
         (when has-buttons
-          (setf (gbc-key-mask m) prev-mask)))
-      (let ((cpu (gbc-snapshot-cpu m)))
+          (ignore-errors (%mcp-call-in-slice (lambda () (setf (gbc-key-mask m) prev-mask))))))
+      (let ((cpu (%mcp-call-in-slice (lambda () (gbc-snapshot-cpu m)))))
         (%jobj "mode" mode
                "count" effective-count
                "clamped" (%jbool clamped-p)
@@ -1268,57 +1440,75 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
     (unless (and (integerp max-frames) (<= 1 max-frames 3600))
       (%invalid-params "max_frames must be an integer in 1..3600"))
     (let* ((kind (string-downcase until-raw))
-           (prev-mask (gbc-key-mask m))
+           (prev-mask (%mcp-call-in-slice (lambda () (gbc-key-mask m))))
+           (slice-lim (if *mcp-slice-runner* *gbc-mcp-live-frame-slice* max-frames))
            (matched nil)
            (frames-run 0)
            (last-ev nil))
       (unwind-protect
            (progn
-             (when has-buttons (setf (gbc-key-mask m) btn-mask))
+             (when has-buttons
+               (%mcp-call-in-slice (lambda () (setf (gbc-key-mask m) btn-mask))))
              (cond
                ((string= kind "pc")
                 (let* ((pc-arg (%arg args "pc"))
-                       (target (and pc-arg (%parse-gbc-address m pc-arg)))
+                       (target (and pc-arg (%mcp-call-in-slice (lambda () (%parse-gbc-address m pc-arg)))))
                        (tmp-bp nil))
                   (unless target
                     (%invalid-params "until='pc' requires 'pc' address or symbol"))
                   (unwind-protect
                        (progn
-                         (setf tmp-bp (gbc-add-breakpoint m target))
-                         (loop repeat max-frames do
-                           (setf last-ev (gbc-step-frame m))
-                           (incf frames-run)
-                           (when (and (eq (stop-reason last-ev) :breakpoint)
-                                      (= (stop-pc last-ev) target))
-                             (setf matched t)
-                             (return))
-                           (when (member (stop-reason last-ev) '(:breakpoint :watchpoint-read :watchpoint-write :error))
-                             (return))))
+                         (setf tmp-bp (%mcp-call-in-slice (lambda () (gbc-add-breakpoint m target))))
+                         (loop while (< frames-run max-frames) do
+                           (let ((chunk (min (- max-frames frames-run) slice-lim))
+                                 (stop-early nil))
+                             (%mcp-call-in-slice
+                              (lambda ()
+                                (loop repeat chunk do
+                                  (setf last-ev (gbc-step-frame m))
+                                  (incf frames-run)
+                                  (when (and (eq (stop-reason last-ev) :breakpoint)
+                                             (= (stop-pc last-ev) target))
+                                    (setf matched t stop-early t)
+                                    (return))
+                                  (when (member (stop-reason last-ev) '(:breakpoint :watchpoint-read :watchpoint-write :error))
+                                    (setf stop-early t)
+                                    (return)))))
+                             (when stop-early (return)))))
                     (when tmp-bp
-                      (ignore-errors (gbc-remove-breakpoint m (bp-id tmp-bp)))))))
+                      (ignore-errors (%mcp-call-in-slice (lambda () (gbc-remove-breakpoint m (bp-id tmp-bp)))))))))
                ((string= kind "vblank")
-                (loop repeat max-frames do
-                  (setf last-ev (gbc-step-frame m))
-                  (incf frames-run)
-                  (setf matched t)
-                  (return)))
+                (%mcp-call-in-slice
+                 (lambda ()
+                   (setf last-ev (gbc-step-frame m)
+                         frames-run 1
+                         matched t))))
                ((string= kind "ly")
                 (let ((target-ly (or (%arg args "ly") 144)))
                   (unless (and (integerp target-ly) (<= 0 target-ly 153))
                     (%invalid-params "ly must be an integer in 0..153"))
-                  (let ((max-lines (* max-frames 154)))
-                    (loop repeat max-lines do
-                      (setf last-ev (gbc-step-scanline m))
-                      (let ((cpu (gbc-snapshot-cpu m)))
-                        (when (= (cpu-ly cpu) target-ly)
-                          (setf matched t)
-                          (return)))
-                      (when (member (stop-reason last-ev) '(:breakpoint :watchpoint-read :watchpoint-write :error))
-                        (return)))
-                    (setf frames-run (max 1 (floor (cpu-frame-count (gbc-snapshot-cpu m))))))))
+                  (let ((rem-lines (* max-frames 154))
+                        (line-lim (if *mcp-slice-runner* *gbc-mcp-live-scanline-slice* (* max-frames 154))))
+                    (loop while (plusp rem-lines) do
+                      (let ((chunk (min rem-lines line-lim))
+                            (stop-early nil))
+                        (%mcp-call-in-slice
+                         (lambda ()
+                           (loop repeat chunk do
+                             (setf last-ev (gbc-step-scanline m))
+                             (decf rem-lines)
+                             (let ((cpu (gbc-snapshot-cpu m)))
+                               (when (= (cpu-ly cpu) target-ly)
+                                 (setf matched t stop-early t)
+                                 (return)))
+                             (when (member (stop-reason last-ev) '(:breakpoint :watchpoint-read :watchpoint-write :error))
+                               (setf stop-early t)
+                               (return)))))
+                        (when stop-early (return))))
+                    (setf frames-run (max 1 (floor (cpu-frame-count (%mcp-call-in-slice (lambda () (gbc-snapshot-cpu m))))))))))
                ((string= kind "wram_eq")
                 (let* ((addr-arg (%arg args "address"))
-                       (addr (and addr-arg (%parse-gbc-address m addr-arg)))
+                       (addr (and addr-arg (%mcp-call-in-slice (lambda () (%parse-gbc-address m addr-arg)))))
                        (val (%arg args "value"))
                        (mask (or (%arg args "mask") #xFF)))
                   (unless (and addr (integerp val) (<= 0 val 255))
@@ -1326,33 +1516,49 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
                   (unless (and (integerp mask) (<= 0 mask 255))
                     (%invalid-params "mask must be an integer in 0..255"))
                   (let ((expected (logand val mask)))
-                    (if (= (logand (gbc-read-u8 m addr) mask) expected)
+                    (if (= (logand (%mcp-call-in-slice (lambda () (gbc-read-u8 m addr))) mask) expected)
                         (setf matched t)
-                        (loop repeat max-frames do
-                          (setf last-ev (gbc-step-frame m))
-                          (incf frames-run)
-                          (when (= (logand (gbc-read-u8 m addr) mask) expected)
-                            (setf matched t)
-                            (return))
-                          (when (member (stop-reason last-ev) '(:breakpoint :watchpoint-read :watchpoint-write :error))
-                            (return)))))))
+                        (loop while (< frames-run max-frames) do
+                          (let ((chunk (min (- max-frames frames-run) slice-lim))
+                                (stop-early nil))
+                            (%mcp-call-in-slice
+                             (lambda ()
+                               (loop repeat chunk do
+                                 (setf last-ev (gbc-step-frame m))
+                                 (incf frames-run)
+                                 (when (= (logand (gbc-read-u8 m addr) mask) expected)
+                                   (setf matched t stop-early t)
+                                   (return))
+                                 (when (member (stop-reason last-ev) '(:breakpoint :watchpoint-read :watchpoint-write :error))
+                                   (setf stop-early t)
+                                   (return)))))
+                            (when stop-early (return))))))))
                ((string= kind "break")
-                (loop repeat max-frames do
-                  (setf last-ev (gbc-step-frame m))
-                  (incf frames-run)
-                  (when (member (stop-reason last-ev) '(:breakpoint :watchpoint-read :watchpoint-write))
-                    (setf matched t)
-                    (return))
-                  (when (eq (stop-reason last-ev) :error)
-                    (return))))
+                (loop while (< frames-run max-frames) do
+                  (let ((chunk (min (- max-frames frames-run) slice-lim))
+                        (stop-early nil))
+                    (%mcp-call-in-slice
+                     (lambda ()
+                       (loop repeat chunk do
+                         (setf last-ev (gbc-step-frame m))
+                         (incf frames-run)
+                         (when (member (stop-reason last-ev) '(:breakpoint :watchpoint-read :watchpoint-write))
+                           (setf matched t stop-early t)
+                           (return))
+                         (when (eq (stop-reason last-ev) :error)
+                           (setf stop-early t)
+                           (return)))))
+                    (when stop-early (return)))))
                (t
                 (%invalid-params "Unknown until condition: ~S (expected pc|vblank|wram_eq|ly|break)" until-raw))))
-        (when has-buttons (setf (gbc-key-mask m) prev-mask)))
-      (let ((cpu (gbc-snapshot-cpu m)))
+        (when has-buttons
+          (ignore-errors (%mcp-call-in-slice (lambda () (setf (gbc-key-mask m) prev-mask))))))
+      (let ((cpu (%mcp-call-in-slice (lambda () (gbc-snapshot-cpu m))))
+            (ev (or last-ev (%mcp-call-in-slice (lambda () (gbc-last-stop m))))))
         (%jobj "until" kind
                "matched" (%jbool matched)
                "frames_run" frames-run
-               "stop_event" (%stop-event->json (or last-ev (gbc-last-stop m)))
+               "stop_event" (%stop-event->json ev)
                "cpu" (%cpu->json cpu))))))
 
 (defun %tool-gbc-rewind (m args)
@@ -1577,6 +1783,84 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
       (%invalid-params "tilemap crop x,y must be 0..31 and w,h must be 1..32"))
     (%tilemap-json m :map-sel map-sel :x0 x0 :y0 y0 :w w :h h)))
 
+(defun %tool-gbc-studio-ui (m args)
+  (let* ((action (string-downcase (or (%arg args "action") "status")))
+         (st (%mcp-resolve-attached-studio *current-mcp-server* m)))
+    (unless (member action '("status" "select_deck" "select_tab" "view_mode" "set_running") :test #'string=)
+      (%invalid-params "Unknown gbc_studio_ui action: ~S" action))
+    (unless st
+      (return-from %tool-gbc-studio-ui
+        (%jobj "studio_attached" :false
+               "action" action
+               "message" "No live CHROMA (GBC Studio) window is attached (running in headless mode).")))
+    (cond
+      ((string= action "select_deck")
+       (let ((deck-str (%arg args "deck")))
+         (unless (stringp deck-str)
+           (%invalid-params "select_deck requires string 'deck' (lab|make|hack)"))
+         (let ((dk (cond ((string-equal deck-str "lab") :lab)
+                         ((string-equal deck-str "make") :make)
+                         ((string-equal deck-str "hack") :hack)
+                         (t (%invalid-params "Unknown deck: ~S (expected lab|make|hack)" deck-str)))))
+           (when (fboundp 'gbc-studio-select-deck)
+             (funcall 'gbc-studio-select-deck st dk)))))
+      ((string= action "select_tab")
+       (let ((tab-str (%arg args "tab"))
+             (deck-str (%arg args "deck")))
+         (unless (and (stringp tab-str) (plusp (length tab-str)))
+           (%invalid-params "select_tab requires string 'tab'"))
+         (let* ((tl (string-downcase tab-str))
+                (dl (and (stringp deck-str) (string-downcase deck-str)))
+                (dk (cond
+                      ((string= dl "lab") :lab)
+                      ((string= dl "make") :make)
+                      ((string= dl "hack") :hack)
+                      ((member tl '("cart" "spr" "pal" "map" "map/ui" "sfx" "uge" ".uge" "data") :test #'string=) :make)
+                      ((member tl '("code" "lift" "patch") :test #'string=) :hack)
+                      ((and (string= tl "diff") (fboundp 'studio-deck)) (if (eq (funcall 'studio-deck st) :hack) :hack :lab))
+                      (t :lab)))
+                (tkw (cond
+                       ((string= tl "ram") :search)
+                       ((string= tl "map/ui") :map)
+                       ((string= tl ".uge") :uge)
+                       (t (intern (string-upcase tl) :keyword)))))
+           (when (fboundp 'gbc-studio-select-deck)
+             (funcall 'gbc-studio-select-deck st dk))
+           (case dk
+             (:lab  (when (fboundp 'gbc-studio-select-tab) (funcall 'gbc-studio-select-tab st tkw)))
+             (:make (when (fboundp 'gbc-studio-select-make-tab) (funcall 'gbc-studio-select-make-tab st tkw)))
+             (:hack (when (fboundp 'gbc-studio-select-hack-tab) (funcall 'gbc-studio-select-hack-tab st tkw)))))))
+      ((string= action "view_mode")
+       (let ((mode-str (%arg args "mode")))
+         (unless (stringp mode-str)
+           (%invalid-params "view_mode requires string 'mode' (debug|play|blinkenlights)"))
+         (let ((mkw (cond ((string-equal mode-str "debug") :debug)
+                          ((string-equal mode-str "play") :play)
+                          ((or (string-equal mode-str "blinkenlights") (string-equal mode-str "blink")) :blinkenlights)
+                          (t (%invalid-params "Unknown view_mode: ~S (expected debug|play|blinkenlights)" mode-str)))))
+           (when (fboundp 'gbc-studio-set-view-mode)
+             (funcall 'gbc-studio-set-view-mode st mkw)))))
+      ((string= action "set_running")
+       (unless (%arg-present-p args "running")
+         (%invalid-params "set_running requires boolean 'running'"))
+       (let ((run-p (%json-truthy-p (gethash "running" args))))
+         (setf (gbc-running-p m) run-p))))
+    (%mcp-sync-attached-studio *current-mcp-server* m "gbc_studio_ui")
+    (let* ((dk (and (fboundp 'studio-deck) (funcall 'studio-deck st)))
+           (tab (case dk
+                  (:make (and (fboundp '%studio-active-make-tab) (funcall '%studio-active-make-tab st)))
+                  (:hack (and (fboundp '%studio-active-hack-tab) (funcall '%studio-active-hack-tab st)))
+                  (otherwise (and (fboundp 'studio-active-tab) (funcall 'studio-active-tab st))))))
+      (%jobj "studio_attached" t
+             "action" action
+             "view_mode" (and (fboundp 'studio-view-mode)
+                              (string-downcase (symbol-name (funcall 'studio-view-mode st))))
+             "deck" (and dk (string-downcase (symbol-name dk)))
+             "active_tab" (and tab (string-downcase (symbol-name tab)))
+             "running" (%jbool (gbc-running-p m))
+             "rom_title" (or (gbc-rom-title m) "")
+             "status_message" (and (fboundp 'studio-status-message) (funcall 'studio-status-message st))))))
+
 (defparameter *%mcp-tool-dispatch*
   '(("gbc_status"        . %tool-gbc-status)
     ("gbc_load_rom"      . %tool-gbc-load-rom)
@@ -1599,7 +1883,8 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
     ("gbc_apu_status"    . %tool-gbc-apu-status)
     ("gbc_capture_audio" . %tool-gbc-capture-audio)
     ("gbc_cdl_control"   . %tool-gbc-cdl-control)
-    ("gbc_tilemap"       . %tool-gbc-tilemap)))
+    ("gbc_tilemap"       . %tool-gbc-tilemap)
+    ("gbc_studio_ui"     . %tool-gbc-studio-ui)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 5. MCP Resource & Prompt Definitions / Registries
@@ -1834,7 +2119,12 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
                                                                      "listChanged" :false)
                                                   "prompts" (%jobj "listChanged" :false))
                             "serverInfo" (%jobj "name" *%mcp-server-name*
-                                                "version" *%mcp-server-version*)))
+                                                "version" *%mcp-server-version*
+                                                "transport" (%mcp-transport-label server)
+                                                "socket_path" (mcp-server-socket-path server)
+                                                "studio_attached" (%jbool (not (null (%mcp-resolve-attached-studio server))))
+                                                "tool_count" (length (gbc-mcp-tool-definitions))
+                                                "build_commit" (%mcp-resolve-build-commit))))
                     ((or (string= method "notifications/initialized")
                          (string= method "initialized"))
                      (setf (%mcp-server-initialized-p server) t)
@@ -1858,7 +2148,7 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
                                            (cddr (assoc name *%extra-mcp-tools* :test #'string=)))))
                          (unless handler
                            (%invalid-params "Unknown tool: ~A" name))
-                         (let ((m (%resolve-server-machine server))
+                         (let ((m (%mcp-call-in-slice (lambda () (%resolve-server-machine server))))
                                (*current-mcp-server* server))
                            (handler-case
                                (let* ((payload (funcall handler m args))
@@ -1868,6 +2158,9 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
                                       (json-text (%json-encode payload))
                                       (content-list (cons (%jobj "type" "text" "text" json-text)
                                                           (or extra-content nil))))
+                                 (unless (member name *%mcp-readonly-tools* :test #'string=)
+                                   (%mcp-call-in-slice
+                                    (lambda () (%mcp-sync-attached-studio server m name))))
                                  (%jobj "content" (coerce content-list 'vector)
                                         "structuredContent" payload
                                         "isError" :false))
@@ -1918,6 +2211,14 @@ Returns the response hash-table, or NIL for notifications."
    (lambda () (%dispatch-mcp-request-inner server request-hash))
    :from-worker-thread nil))
 
+(defun %mcp-cooperative-request-p (parsed)
+  "Return T when PARSED is a tools/call for a cooperatively-sliced long-running tool."
+  (when (and (hash-table-p parsed)
+             (equal (gethash "method" parsed) "tools/call"))
+    (let ((params (gethash "params" parsed)))
+      (and (hash-table-p params)
+           (member (gethash "name" params) *%mcp-cooperative-tools* :test #'string=)))))
+
 (defun %handle-mcp-json-line-internal (server line &key from-worker-thread)
   (let ((trimmed (string-trim '(#\Space #\Tab #\Return #\Newline) line)))
     (when (zerop (length trimmed))
@@ -1927,12 +2228,34 @@ Returns the response hash-table, or NIL for notifications."
                       (return-from %handle-mcp-json-line-internal
                         (%json-encode (%jsonrpc-error nil -32700
                                                       (format nil "Parse error: ~A" e))))))))
-      (let ((resp (%call-in-server-context
-                   server
-                   (lambda () (%dispatch-mcp-request-inner server parsed))
-                   :from-worker-thread from-worker-thread)))
-        (when resp
-          (%json-encode resp))))))
+      (multiple-value-bind (req-id has-id-p)
+          (if (hash-table-p parsed)
+              (gethash "id" parsed)
+              (values nil nil))
+        (let ((resp
+                (handler-case
+                    (multiple-value-bind (sess enqueue-fn)
+                        (and from-worker-thread (%live-session-for-marshal))
+                      (if (and sess (%mcp-cooperative-request-p parsed))
+                          ;; Run cooperative long-running tool on worker thread, marshalling each
+                          ;; bounded slice onto the compositor main loop so it never trips the 1s limit.
+                          (sb-thread:with-recursive-lock ((%mcp-server-lock server))
+                            (let ((*mcp-slice-runner*
+                                    (lambda (thunk)
+                                      (multiple-value-bind (vals err)
+                                          (funcall enqueue-fn sess `(funcall ,thunk))
+                                        (when err (error "~A" err))
+                                        (first vals)))))
+                              (%dispatch-mcp-request-inner server parsed)))
+                          (%call-in-server-context
+                           server
+                           (lambda () (%dispatch-mcp-request-inner server parsed))
+                           :from-worker-thread from-worker-thread)))
+                  (error (e)
+                    (when has-id-p
+                      (%jsonrpc-error req-id -32000 (princ-to-string e)))))))
+          (when resp
+            (%json-encode resp)))))))
 
 (defun handle-mcp-json-line (server line)
   "Parse and dispatch one JSON-RPC LINE against SERVER synchronously.

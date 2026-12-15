@@ -95,19 +95,55 @@
     (funcall 'assemble-program program))
   program)
 
-(defun %resolve-chroma-program (program-or-name &key (rebuild-if-builder t))
+(defun %program-matches-machine-p (prog machine)
+  "Return T when PROG's assembled ROM matches the ROM currently loaded in MACHINE."
+  (when (and prog (typep prog 'chroma-program) (program-rom-octets prog)
+             machine (gbc:gbc-open-p machine))
+    (let* ((prom (program-rom-octets prog))
+           (plen (length prom))
+           (mlen (gbc:gbc-region-size machine :rom)))
+      (and (= plen mlen)
+           (>= mlen #x0150)
+           (equalp (subseq prom #x0134 #x0150)
+                   (gbc:gbc-read-region machine :rom #x0134 28))))))
+
+(defun %machine-has-external-rom-p (machine)
+  "Return T when MACHINE currently has a loaded ROM (not an empty/default mock machine)."
+  (when (and machine (gbc:gbc-open-p machine))
+    (let ((crc (gbc:gbc-rom-crc32 machine))
+          (title (or (gbc:gbc-rom-title machine) "")))
+      (and (integerp crc) (plusp crc)
+           (not (member title '("" "NO-ROM" "MOCK-GBC-TEST") :test #'string-equal))))))
+
+(defun %resolve-chroma-program (program-or-name &key (rebuild-if-builder t) machine (allow-demo-fallback t))
   "Resolve PROGRAM-OR-NAME (a CHROMA-PROGRAM, builder thunk, registered name, or NIL)
-into an assembled CHROMA-PROGRAM."
+into an assembled CHROMA-PROGRAM. When MACHINE is provided and PROGRAM-OR-NAME is NIL,
+refuses to silently substitute CHROMA-DEMO or a mismatched *ACTIVE-CHROMA-PROGRAM* for
+an unrelated loaded ROM."
   (let ((prog
           (cond
             ((null program-or-name)
-             (or *active-chroma-program*
-                 (let ((demo (find-chroma-program "CHROMA-DEMO")))
-                   (cond
-                     ((functionp demo) (funcall demo))
-                     ((typep demo 'chroma-program) demo)
-                     (t (error 'chroma-error
-                               :format-control "No active CHROMA program and CHROMA-DEMO is not registered."))))))
+             (cond
+               (*active-chroma-program*
+                (when (and machine (%machine-has-external-rom-p machine)
+                           (not (%program-matches-machine-p *active-chroma-program* machine)))
+                  (error 'chroma-error
+                         :format-control "Loaded ROM (~A) does not match active CHROMA program (~A). Run chroma_compile or pass explicit 'program'."
+                         :format-arguments (list (or (gbc:gbc-rom-title machine) "unknown")
+                                                 (program-name *active-chroma-program*))))
+                *active-chroma-program*)
+               ((or (not allow-demo-fallback)
+                    (and machine (%machine-has-external-rom-p machine)))
+                (error 'chroma-error
+                       :format-control "No active CHROMA program for loaded ROM (~A). Run chroma_compile to compile/load a CHROMA program, or pass an explicit 'program' argument."
+                       :format-arguments (list (or (and machine (gbc:gbc-rom-title machine)) "unknown"))))
+               (t
+                (let ((demo (find-chroma-program "CHROMA-DEMO")))
+                  (cond
+                    ((functionp demo) (funcall demo))
+                    ((typep demo 'chroma-program) demo)
+                    (t (error 'chroma-error
+                              :format-control "No active CHROMA program and CHROMA-DEMO is not registered.")))))))
             ((typep program-or-name 'chroma-program)
              program-or-name)
             ((functionp program-or-name)
@@ -687,22 +723,24 @@ ROM size, compile timing, symbol count, bank usage, sections, and assets."
     (%eval-result->json (chroma-eval-form source :machine machine :program *active-chroma-program*))))
 
 (defun %mcp-chroma-inspect-program (machine args)
-  (declare (ignore machine))
   (let ((prog-name (%arg args "program")))
     (when (and prog-name (not (stringp prog-name)))
       (%signal-invalid-params "program must be a string"))
-    (chroma-program-summary (or prog-name *active-chroma-program*))))
+    (let ((prog (%resolve-chroma-program prog-name
+                                         :rebuild-if-builder nil
+                                         :machine machine)))
+      (chroma-program-summary prog))))
 
 (defun %mcp-chroma-disassemble-proc (machine args)
-  (declare (ignore machine))
   (let ((section (%arg args "section"))
         (prog-name (%arg args "program")))
     (unless (and (stringp section) (plusp (length section)))
       (%signal-invalid-params "chroma_disassemble_proc requires a non-empty string 'section'"))
     (when (and prog-name (not (stringp prog-name)))
       (%signal-invalid-params "program must be a string"))
-    (let* ((prog (%resolve-chroma-program (or prog-name *active-chroma-program*)
-                                          :rebuild-if-builder nil))
+    (let* ((prog (%resolve-chroma-program prog-name
+                                          :rebuild-if-builder nil
+                                          :machine machine))
            (sec (%find-section-ci section prog)))
       (unless sec
         (%signal-invalid-params "Unknown section ~S in program ~A" section (program-name prog)))
