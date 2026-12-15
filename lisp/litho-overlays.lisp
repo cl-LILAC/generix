@@ -11,6 +11,13 @@
    #:note-pointer-motion
    #:dismiss-hover-peek
    #:hover-peek-rect
+   ;; First-class Toolkit Tooltips (shared zero-extra-texture surface)
+   #:*tooltip-dwell-ms*
+   #:tooltip-visible-p
+   #:tooltip-rect
+   #:note-widget-tooltip
+   #:show-ui-tooltip
+   #:hide-ui-tooltip
    ;; Structural X-Ray Overlay
    #:*xray-mode-p*
    #:xray-mode-p
@@ -34,6 +41,12 @@
 (defconstant +hover-peek-shadow+ 3)
 (defconstant +hover-peek-canvas-w+ (+ +hover-peek-w+ +hover-peek-shadow+))
 (defconstant +hover-peek-canvas-h+ (+ +hover-peek-h+ +hover-peek-shadow+))
+
+(defconstant +tooltip-shadow+ 3)
+(defconstant +tooltip-pad-l+ 13)
+(defconstant +tooltip-pad-r+ 10)
+(defconstant +tooltip-max-text-w+ 268)
+(defconstant +tooltip-min-w+ 72)
 
 (defconstant +xray-cyan+ #x57C7FFFF)
 (defconstant +xray-cyan-line+ #x57C7FF99)
@@ -146,8 +159,34 @@
 (declaim (type (unsigned-byte 64) *hover-peek-tex*))
 (defvar *hover-peek-rect*
   (make-array 4 :element-type 'single-float :initial-element 0.0f0)
-  "Pre-allocated #(x y w h) screen quad for Hover Peek card emission (0 B GC).")
+  "Pre-allocated #(x y w h) screen quad for Hover Peek / Toolkit Tooltip emission (0 B GC).")
 (declaim (type (simple-array single-float (4)) *hover-peek-rect*))
+
+;; Feature A2: First-Class Toolkit Tooltips (shares *hover-peek-canvas* & *hover-peek-tex*, 0 extra GPU textures)
+(defvar *tooltip-dwell-ms* 320
+  "Hover dwell time in milliseconds before showing a widget Toolkit Tooltip.")
+(declaim (type fixnum *tooltip-dwell-ms*))
+
+(defvar *tooltip-owner* nil)
+(defvar *tooltip-spec* nil)
+(defvar *tooltip-imperative-p* nil)
+(defvar *tooltip-anchor-x* 0)
+(defvar *tooltip-anchor-y* 0)
+(defvar *tooltip-dwell-start-ms* 0)
+(declaim (type fixnum *tooltip-anchor-x* *tooltip-anchor-y* *tooltip-dwell-start-ms*))
+
+(defvar *tooltip-active-p* nil)
+(defvar *tooltip-visible-p* nil)
+(defvar *tooltip-was-visible-p* nil)
+(defvar *tooltip-dirty-p* nil)
+(defvar *tooltip-pos-dirty-p* nil)
+(defvar *tooltip-needs-engine-dirty* nil)
+
+(defvar *card-surface-mode* :none
+  "Which card currently owns the shared *HOVER-PEEK-CANVAS*/*HOVER-PEEK-TEX*: :NONE, :HOVER-PEEK, or :TOOLTIP.")
+(defvar *card-w* +hover-peek-canvas-w+)
+(defvar *card-h* +hover-peek-canvas-h+)
+(declaim (type fixnum *card-w* *card-h*))
 
 ;; Feature B: Structural X-Ray Overlay (Super+Shift+X)
 (defvar *xray-mode-p* nil
@@ -172,10 +211,19 @@
 ;;; Public State Predicates & Controls
 ;;; ---------------------------------------------------------------------------
 
+(defun %hover-peek-mode ()
+  "Return the active :hover-peek-mode setting (:xray-only, :always, or :off) with 0 B GC."
+  (if (find-setting :hover-peek-mode)
+      (setting-value :hover-peek-mode)
+      :xray-only))
+
 (defun hover-peek-enabled-p ()
-  "True when Presentation Hover Peek is enabled and the active theme is a Chroma Lithograph theme (0 B GC)."
-  (and *hover-peek-enabled*
-       (litho-theme-p (active-theme))))
+  "True when automatic Presentation Hover Peek is permitted under :hover-peek-mode (0 B GC)."
+  (when *hover-peek-enabled*
+    (case (%hover-peek-mode)
+      (:off nil)
+      (:always (litho-theme-p (active-theme)))
+      (otherwise *xray-mode-p*))))
 
 (defun hover-peek-visible-p ()
   "True when the Presentation Hover Peek card is currently visible (0 B GC)."
@@ -185,11 +233,24 @@
   "Return the pre-allocated 4-element single-float screen rect #(x y w h) of the Hover Peek card."
   *hover-peek-rect*)
 
+(defun tooltip-visible-p ()
+  "True when a Toolkit Tooltip card is currently visible (and not superseded by Hover Peek) (0 B GC)."
+  (and *tooltip-visible-p*
+       (or *tooltip-imperative-p*
+           (not (and *hover-peek-visible-p* (hover-peek-enabled-p))))))
+
+(defun tooltip-rect ()
+  "Return the pre-allocated 4-element single-float screen rect #(x y w h) of the active Tooltip card."
+  *hover-peek-rect*)
+
 (defun litho-overlays-dwelling-p ()
-  "True during the brief dwell countdown before a pending Hover Peek card appears (0 B GC)."
-  (and *hover-peek-pending-obj*
-       (not *hover-peek-visible-p*)
-       (hover-peek-enabled-p)))
+  "True during the brief dwell countdown before a pending Hover Peek or Toolkit Tooltip appears (0 B GC)."
+  (or (and *hover-peek-pending-obj*
+           (not *hover-peek-visible-p*)
+           (hover-peek-enabled-p))
+      (and *tooltip-spec*
+           (not *tooltip-visible-p*)
+           (not *tooltip-imperative-p*))))
 
 (defun xray-mode-p ()
   "Return T when Structural X-Ray blueprint diagnostics are active (0 B GC)."
@@ -200,7 +261,9 @@
   (let ((flag (not (null on-p))))
     (unless (eq flag *xray-mode-p*)
       (setf *xray-mode-p* flag
-            *xray-last-sig* -1))
+            *xray-last-sig* -1)
+      (when (and (not flag) (not (hover-peek-enabled-p)))
+        (dismiss-hover-peek)))
     flag))
 
 (defun toggle-xray-mode-state ()
@@ -231,19 +294,121 @@
   nil)
 
 (defun note-pointer-motion (sx sy)
-  "Zero-cons anchor update when pointer moves over the SAME hovered object (> 18px threshold)."
-  (when *hover-peek-pending-obj*
+  "Zero-cons anchor update when pointer moves over the SAME hovered object or tooltip owner (> 18px threshold)."
+  (when (or *hover-peek-pending-obj* (and *tooltip-spec* (not *tooltip-imperative-p*)))
     (let ((ix (if (typep sx 'fixnum) (the fixnum sx) (the fixnum (truncate sx))))
           (iy (if (typep sy 'fixnum) (the fixnum sy) (the fixnum (truncate sy)))))
       (declare (type fixnum ix iy))
-      (when (> (+ (abs (- ix *hover-peek-anchor-x*))
-                  (abs (- iy *hover-peek-anchor-y*)))
-               18)
-        (setf *hover-peek-anchor-x* ix
-              *hover-peek-anchor-y* iy)
-        (when *hover-peek-visible-p*
-          (setf *hover-peek-pos-dirty-p* t)))))
+      (when *hover-peek-pending-obj*
+        (when (> (+ (abs (- ix *hover-peek-anchor-x*))
+                    (abs (- iy *hover-peek-anchor-y*)))
+                 18)
+          (setf *hover-peek-anchor-x* ix
+                *hover-peek-anchor-y* iy)
+          (when *hover-peek-visible-p*
+            (setf *hover-peek-pos-dirty-p* t))))
+      (when (and *tooltip-spec* (not *tooltip-imperative-p*))
+        (when (> (+ (abs (- ix *tooltip-anchor-x*))
+                    (abs (- iy *tooltip-anchor-y*)))
+                 18)
+          (setf *tooltip-anchor-x* ix
+                *tooltip-anchor-y* iy)
+          (when *tooltip-visible-p*
+            (setf *tooltip-pos-dirty-p* t))))))
   nil)
+
+(defun hide-ui-tooltip (&optional owner)
+  "Dismiss any active or pending Toolkit Tooltip (or only if owned by OWNER when non-NIL) (0 B GC)."
+  (when (and owner (not (eq owner *tooltip-owner*)))
+    (return-from hide-ui-tooltip nil))
+  (when (or *tooltip-visible-p* *tooltip-active-p* *tooltip-owner* *tooltip-spec* *tooltip-imperative-p*)
+    (when *tooltip-visible-p*
+      (setf *tooltip-needs-engine-dirty* t))
+    (setf *tooltip-visible-p* nil
+          *tooltip-active-p* nil
+          *tooltip-owner* nil
+          *tooltip-spec* nil
+          *tooltip-imperative-p* nil
+          *tooltip-dwell-start-ms* 0
+          *tooltip-dirty-p* nil
+          *tooltip-pos-dirty-p* nil))
+  nil)
+
+(defun %tooltip-spec-empty-p (spec)
+  "True when tooltip SPEC has no displayable content (0 B GC)."
+  (cond
+    ((null spec) t)
+    ((stringp spec) (zerop (length spec)))
+    ((and (consp spec) (keywordp (car spec)))
+     (let ((ti (getf spec :title))
+           (bo (getf spec :body))
+           (sh (getf spec :shortcut)))
+       (not (or (and (stringp ti) (plusp (length ti)))
+                (and (stringp bo) (plusp (length bo)))
+                (and (stringp sh) (plusp (length sh)))))))
+    (t nil)))
+
+(defun show-ui-tooltip (spec x y &optional owner)
+  "Display a Toolkit Tooltip SPEC (string or plist) immediately at logical (X, Y) with no dwell."
+  (when (%tooltip-spec-empty-p spec)
+    (hide-ui-tooltip owner)
+    (return-from show-ui-tooltip nil))
+  (let ((ix (if (typep x 'fixnum) (the fixnum x) (the fixnum (truncate x))))
+        (iy (if (typep y 'fixnum) (the fixnum y) (the fixnum (truncate y)))))
+    (declare (type fixnum ix iy))
+    (setf *tooltip-owner* owner
+          *tooltip-spec* spec
+          *tooltip-imperative-p* t
+          *tooltip-anchor-x* ix
+          *tooltip-anchor-y* iy
+          *tooltip-dwell-start-ms* 0
+          *tooltip-visible-p* t
+          *tooltip-active-p* t
+          *tooltip-dirty-p* t
+          *tooltip-pos-dirty-p* t
+          *tooltip-needs-engine-dirty* t)
+    (when (and (boundp 'generix.session:*active-session*) generix.session:*active-session*)
+      (let ((eng (generix.session:session-engine generix.session:*active-session*)))
+        (when eng (engine-mark-dirty eng))))
+    t))
+
+(defun note-widget-tooltip (owner spec sx sy &optional now-ms)
+  "Record hovered widget OWNER and its tooltip SPEC at logical (SX, SY).
+Strictly 0 B GC when SPEC is NIL (already hidden) or OWNER/SPEC are EQ to the last tooltip."
+  (when (%tooltip-spec-empty-p spec)
+    (unless *tooltip-imperative-p*
+      (hide-ui-tooltip))
+    (return-from note-widget-tooltip nil))
+  (let ((ix (if (typep sx 'fixnum) (the fixnum sx) (the fixnum (truncate sx))))
+        (iy (if (typep sy 'fixnum) (the fixnum sy) (the fixnum (truncate sy)))))
+    (declare (type fixnum ix iy))
+    (when (and owner (eq owner *tooltip-owner*) (eq spec *tooltip-spec*) (not *tooltip-imperative-p*))
+      (when (> (+ (abs (- ix *tooltip-anchor-x*))
+                  (abs (- iy *tooltip-anchor-y*)))
+               18)
+        (setf *tooltip-anchor-x* ix
+              *tooltip-anchor-y* iy)
+        (when *tooltip-visible-p*
+          (setf *tooltip-pos-dirty-p* t)))
+      (return-from note-widget-tooltip nil))
+    (let ((was-visible *tooltip-visible-p*)
+          (t-now (if now-ms
+                     (if (typep now-ms 'fixnum) (the fixnum now-ms) (the fixnum (truncate now-ms)))
+                     (%now-ms))))
+      (declare (type fixnum t-now))
+      (setf *tooltip-owner* owner
+            *tooltip-spec* spec
+            *tooltip-imperative-p* nil
+            *tooltip-anchor-x* ix
+            *tooltip-anchor-y* iy
+            *tooltip-dwell-start-ms* t-now
+            *tooltip-visible-p* nil
+            *tooltip-active-p* nil
+            *tooltip-dirty-p* t
+            *tooltip-pos-dirty-p* t)
+      (when was-visible
+        (setf *tooltip-needs-engine-dirty* t))
+      t)))
 
 (defun note-pointer-hover (obj ptype label left mid right sx sy &optional now-ms)
   "Record hovered presentation OBJ and pointer anchor (SX, SY).
@@ -456,13 +621,12 @@
                    (t 'presentation-object)))))
     (string-upcase (if (symbolp sym) (symbol-name sym) (princ-to-string sym)))))
 
-(defun %compute-hover-peek-position (engine)
-  "Compute clamped logical (X, Y) for the Hover Peek card above Front Panel and store in *HOVER-PEEK-RECT* (0 B GC)."
+(defun %compute-card-position (engine card-w card-h ax ay)
+  "Compute clamped logical (X, Y) for a CARD-W x CARD-H overlay card above Front Panel and store in *HOVER-PEEK-RECT* (0 B GC)."
   (declare (type tier1-engine engine)
+           (type fixnum card-w card-h ax ay)
            (optimize (speed 3) (safety 1)))
-  (let* ((ax *hover-peek-anchor-x*)
-         (ay *hover-peek-anchor-y*)
-         (out (%find-output-at engine ax ay))
+  (let* ((out (%find-output-at engine ax ay))
          (ox (if out (output-entry-x out) 0))
          (oy (if out (output-entry-y out) 0))
          (ow (if out (the fixnum (output-entry-width out)) (the fixnum (engine-output-width engine))))
@@ -470,7 +634,7 @@
          (right-edge (+ ox ow))
          (min-y (+ oy 6))
          (max-y (- (+ oy oh) 6)))
-    (declare (type fixnum ax ay ox oy ow oh right-edge min-y max-y))
+    (declare (type fixnum ox oy ow oh right-edge min-y max-y))
     ;; Respect Top Strip if visible on this output
     (when (/= (engine-top-bar-texture engine) +hal-handle-null+)
       (let* ((tr (engine-top-bar-rect engine))
@@ -483,7 +647,7 @@
           (let ((below (+ ty th 6)))
             (when (> below min-y)
               (setf min-y below))))))
-    ;; Stay strictly above Front Panel if visible on this output
+    ;; Stay strictly above Front Panel if visible on this output (40px, 64px, or 94px)
     (when (/= (engine-front-panel-texture engine) +hal-handle-null+)
       (let* ((fr (engine-front-panel-rect engine))
              (fx (the fixnum (truncate (aref fr 0))))
@@ -499,13 +663,13 @@
     (let ((px (+ ax 16))
           (py (+ ay 18)))
       (declare (type fixnum px py))
-      (when (> (+ px +hover-peek-canvas-w+ 6) right-edge)
-        (setf px (- ax +hover-peek-canvas-w+ 12)))
-      (when (> (+ py +hover-peek-canvas-h+) max-y)
-        (setf py (- ay +hover-peek-canvas-h+ 12)))
+      (when (> (+ px card-w 6) right-edge)
+        (setf px (- ax card-w 12)))
+      (when (> (+ py card-h) max-y)
+        (setf py (- ay card-h 12)))
       ;; Clamp strictly inside output bounds & above Front Panel
-      (let ((max-x (max (+ ox 6) (- right-edge +hover-peek-canvas-w+ 6)))
-            (clamped-max-y (max min-y (- max-y +hover-peek-canvas-h+))))
+      (let ((max-x (max (+ ox 6) (- right-edge card-w 6)))
+            (clamped-max-y (max min-y (- max-y card-h))))
         (declare (type fixnum max-x clamped-max-y))
         (setf px (max (+ ox 6) (min px max-x))
               py (max min-y (min py clamped-max-y)))
@@ -513,9 +677,14 @@
           (declare (type (simple-array single-float (4)) r))
           (setf (aref r 0) (float px 1.0f0)
                 (aref r 1) (float py 1.0f0)
-                (aref r 2) (float +hover-peek-canvas-w+ 1.0f0)
-                (aref r 3) (float +hover-peek-canvas-h+ 1.0f0))))))
+                (aref r 2) (float card-w 1.0f0)
+                (aref r 3) (float card-h 1.0f0))))))
   nil)
+
+(defun %compute-hover-peek-position (engine)
+  "Compute clamped logical (X, Y) for the Hover Peek card above Front Panel and store in *HOVER-PEEK-RECT* (0 B GC)."
+  (%compute-card-position engine +hover-peek-canvas-w+ +hover-peek-canvas-h+
+                          *hover-peek-anchor-x* *hover-peek-anchor-y*))
 
 (defun %paint-hover-peek-card (canvas engine theme)
   "Paint the 280x118 Chroma Lithograph Presentation Hover Peek card + 3x3 hard shadow onto CANVAS."
@@ -575,6 +744,159 @@
     (let ((foot-fit (%fit-text-to-px canvas footer-raw text-w :mono-small)))
       (with-canvas-clip (canvas text-x (+ footer-y 2) text-w (- h footer-y 4))
         (canvas-draw-text canvas foot-fit text-x (+ footer-y 6)
+                          (theme-chrome-muted-fg theme) :font :mono-small))))
+  canvas)
+
+;;; ---------------------------------------------------------------------------
+;;; Feature A2 — First-Class Toolkit Tooltip Layout & Rendering (Cold Path Only)
+;;; ---------------------------------------------------------------------------
+
+(defun %fit-text-at-scale (text max-px font scale-fp)
+  "Truncate TEXT with '..' until MEASURE-TEXT-AT-SCALE fits within MAX-PX."
+  (let ((s (if (stringp text) text "")))
+    (when (or (zerop (length s)) (<= max-px 8))
+      (return-from %fit-text-at-scale ""))
+    (if (<= (measure-text-at-scale s scale-fp :font font) max-px)
+        s
+        (let ((lo 0)
+              (hi (length s)))
+          (loop while (< lo hi) do
+            (let* ((mid (ceiling (+ lo hi) 2))
+                   (cand (truncate-text s mid)))
+              (if (<= (measure-text-at-scale cand scale-fp :font font) max-px)
+                  (setf lo mid)
+                  (setf hi (1- mid)))))
+          (truncate-text s (max 2 lo))))))
+
+(defun %wrap-lines-at-scale (text max-px font scale-fp &optional (max-lines 3))
+  "Word-wrap TEXT into at most MAX-LINES lines fitting MAX-PX at SCALE-FP."
+  (let ((rem (%sanitize-single-line text))
+        (lines nil))
+    (when (zerop (length rem))
+      (return-from %wrap-lines-at-scale nil))
+    (loop for idx from 1 to max-lines
+          while (plusp (length rem)) do
+            (cond
+              ((<= (measure-text-at-scale rem scale-fp :font font) max-px)
+               (push rem lines)
+               (setf rem ""))
+              ((= idx max-lines)
+               (push (%fit-text-at-scale rem max-px font scale-fp) lines)
+               (setf rem ""))
+              (t
+               (let ((lo 1)
+                     (hi (length rem)))
+                 (loop while (< lo hi) do
+                   (let* ((mid (ceiling (+ lo hi) 2))
+                          (sub (subseq rem 0 mid)))
+                     (if (<= (measure-text-at-scale sub scale-fp :font font) max-px)
+                         (setf lo mid)
+                         (setf hi (1- mid)))))
+                 (let* ((cut lo)
+                        (sp (position #\Space rem :end cut :from-end t))
+                        (split (if (and sp (> sp (floor cut 2))) sp cut))
+                        (head (string-right-trim '(#\Space) (subseq rem 0 split))))
+                   (push (if (plusp (length head)) head (subseq rem 0 cut)) lines)
+                   (setf rem (string-left-trim '(#\Space) (subseq rem split))))))))
+    (nreverse lines)))
+
+(defun %parse-tooltip-spec (spec)
+  "Normalize tooltip SPEC (plain string or plist) into (VALUES TITLE BODY SHORTCUT ACCENT)."
+  (cond
+    ((stringp spec)
+     (let ((clean (%sanitize-single-line spec)))
+       (values nil (when (plusp (length clean)) clean) nil nil)))
+    ((and (consp spec) (keywordp (car spec)))
+     (let* ((raw-t (getf spec :title))
+            (raw-b (getf spec :body))
+            (raw-s (getf spec :shortcut))
+            (acc   (getf spec :accent))
+            (title (when (and (stringp raw-t) (plusp (length raw-t))) (%sanitize-single-line raw-t)))
+            (body  (when (and (stringp raw-b) (plusp (length raw-b))) (%sanitize-single-line raw-b)))
+            (short (when (and (stringp raw-s) (plusp (length raw-s))) (%sanitize-single-line raw-s))))
+       (values (when (and title (plusp (length title))) title)
+               (when (and body (plusp (length body))) body)
+               (when (and short (plusp (length short))) short)
+               acc)))
+    (spec
+     (let ((clean (%sanitize-single-line (princ-to-string spec))))
+       (values nil (when (plusp (length clean)) clean) nil nil)))
+    (t (values nil nil nil nil))))
+
+(defun %layout-tooltip-spec (spec scale-fp)
+  "Measure and auto-size tooltip SPEC at SCALE-FP.
+Returns (VALUES CARD-W CARD-H TITLE-FIT BODY-LINES SHORTCUT-FIT ACCENT-KW)."
+  (multiple-value-bind (title body shortcut accent) (%parse-tooltip-spec spec)
+    (let* ((max-tw +tooltip-max-text-w+)
+           (title-fit (when title (%fit-text-at-scale title max-tw :ui-bold scale-fp)))
+           (body-lines (when body (%wrap-lines-at-scale body max-tw :ui scale-fp 3)))
+           (short-fit (when shortcut (%fit-text-at-scale shortcut max-tw :mono-small scale-fp)))
+           (structured-p (or title-fit short-fit))
+           (max-w 0))
+      (when title-fit
+        (setf max-w (max max-w (measure-text-at-scale title-fit scale-fp :font :ui-bold))))
+      (dolist (line body-lines)
+        (setf max-w (max max-w (measure-text-at-scale line scale-fp :font :ui))))
+      (when short-fit
+        (setf max-w (max max-w (measure-text-at-scale short-fit scale-fp :font :mono-small))))
+      (let* ((min-w (if structured-p 110 +tooltip-min-w+))
+             (card-w (max min-w (min (+ +tooltip-pad-l+ max-tw +tooltip-pad-r+)
+                                     (+ +tooltip-pad-l+ max-w +tooltip-pad-r+))))
+             (line-h 17)
+             (y (if structured-p 8 7)))
+        (when title-fit
+          (incf y 20))
+        (when body-lines
+          (when title-fit (incf y 1))
+          (incf y (* (length body-lines) line-h)))
+        (unless (or title-fit body-lines)
+          (incf y line-h))
+        (incf y (if structured-p 6 7))
+        (when short-fit
+          (incf y 24))
+        (values card-w (max 28 y) title-fit body-lines short-fit accent)))))
+
+(defun %paint-tooltip-card (canvas theme card-w card-h title-fit body-lines short-fit accent-kw)
+  "Paint a crisp auto-sized Litho/Motif Toolkit Tooltip card + 3x3 hard shadow onto CANVAS."
+  (let* ((sh +tooltip-shadow+)
+         (accent (if accent-kw
+                     (theme-presentation-accent theme accent-kw)
+                     (theme-signal-accent theme)))
+         (text-x +tooltip-pad-l+)
+         (text-w (max 16 (- card-w +tooltip-pad-l+ +tooltip-pad-r+)))
+         (footer-h (if short-fit 24 0))
+         (footer-y (- card-h footer-h))
+         (structured-p (or title-fit short-fit))
+         (y (if structured-p 8 7)))
+    ;; Transparent background + 3x3 hard graphic offset shadow
+    (canvas-clear canvas #x00000000)
+    (canvas-fill-rect canvas sh sh card-w card-h (theme-shadow-rgba theme))
+    ;; Card body sheet
+    (canvas-fill-rect canvas 0 0 card-w card-h (theme-well-base theme))
+    ;; Optional shortcut footer strip + 1px divider
+    (when short-fit
+      (canvas-fill-rect canvas 5 (1+ footer-y) (- card-w 7) (- card-h footer-y 3) (theme-chrome-base theme))
+      (canvas-fill-rect canvas 5 footer-y (- card-w 7) 1 (theme-rule-muted theme)))
+    ;; 3px left accent bar
+    (canvas-fill-rect canvas 2 2 3 (- card-h 4) accent)
+    ;; 2px crisp outer border
+    (canvas-stroke-rect canvas 0 0 card-w card-h 2 (theme-hairline theme))
+    ;; Optional tracked bold title row
+    (when title-fit
+      (with-canvas-clip (canvas text-x (- y 1) text-w 20)
+        (canvas-draw-text canvas title-fit text-x y (theme-well-fg theme) :font :ui-bold))
+      (incf y 21))
+    ;; Body lines (primary ink on plain pill, secondary muted ink below title)
+    (when body-lines
+      (let ((body-col (if title-fit (theme-muted-fg theme) (theme-well-fg theme))))
+        (dolist (line body-lines)
+          (with-canvas-clip (canvas text-x (- y 1) text-w 18)
+            (canvas-draw-text canvas line text-x y body-col :font :ui))
+          (incf y 17))))
+    ;; Bottom shortcut hint strip
+    (when short-fit
+      (with-canvas-clip (canvas text-x (+ footer-y 2) text-w (- footer-h 4))
+        (canvas-draw-text canvas short-fit text-x (+ footer-y 5)
                           (theme-chrome-muted-fg theme) :font :mono-small))))
   canvas)
 
@@ -823,8 +1145,8 @@
           (frame-buffer-emit-textured-quad sap off xtex
                                            (aref r 0) (aref r 1)
                                            (aref r 2) (aref r 3))))))
-  ;; 2) Presentation Hover Peek Card (always above X-Ray outlines)
-  (when *hover-peek-visible-p*
+  ;; 2) Shared Presentation Hover Peek Card OR Toolkit Tooltip (always above X-Ray outlines)
+  (when (not (eq *card-surface-mode* :none))
     (let ((ptex *hover-peek-tex*))
       (declare (type (unsigned-byte 64) ptex))
       (when (/= ptex +hal-handle-null+)
@@ -866,9 +1188,15 @@
   (setf *litho-overlay-emit-installed-p* nil)
   (clear-target-light-rects)
   (dismiss-hover-peek)
+  (hide-ui-tooltip)
   (setf *hover-peek-was-visible-p* nil
         *hover-peek-needs-engine-dirty* nil
         *hover-peek-theme-gen* -1
+        *tooltip-was-visible-p* nil
+        *tooltip-needs-engine-dirty* nil
+        *card-surface-mode* :none
+        *card-w* +hover-peek-canvas-w+
+        *card-h* +hover-peek-canvas-h+
         *xray-mode-p* nil
         *xray-was-active-p* nil
         *xray-last-sig* -1)
@@ -877,15 +1205,19 @@
   nil)
 
 (defun sync-litho-overlays (session &optional now-ms)
-  "Synchronize Chroma Lithograph Hover Peek Card & Structural X-Ray Overlay once per session-step.
-STRICT 0 B GC FAST PATH when both overlays are inactive and idle."
-  ;; Critical 0-B-GC fast path (~3 instructions when idle)
+  "Synchronize Chroma Lithograph Hover Peek Card, Toolkit Tooltips, and Structural X-Ray Overlay once per session-step.
+STRICT 0 B GC FAST PATH when all overlays are inactive and idle."
+  ;; Critical 0-B-GC fast path (~4 instructions when idle)
   (when (and (not *xray-mode-p*)
              (not *xray-was-active-p*)
              (not *hover-peek-active-p*)
              (not *hover-peek-was-visible-p*)
              (null *hover-peek-pending-obj*)
              (not *hover-peek-needs-engine-dirty*)
+             (not *tooltip-active-p*)
+             (not *tooltip-was-visible-p*)
+             (null *tooltip-spec*)
+             (not *tooltip-needs-engine-dirty*)
              (not *litho-overlay-emit-installed-p*))
     (return-from sync-litho-overlays nil))
   (when (null session)
@@ -899,110 +1231,192 @@ STRICT 0 B GC FAST PATH when both overlays are inactive and idle."
       (return-from sync-litho-overlays nil))
     (let ((changed nil))
       ;; ------------------------------------------------------------------
-      ;; 1) Presentation Hover Peek Card
+      ;; 1) Shared Card Surface: Presentation Hover Peek Card OR Toolkit Tooltip
       ;; ------------------------------------------------------------------
       (when (and (or *hover-peek-active-p* *hover-peek-pending-obj*)
                  (or (not (hover-peek-enabled-p)) (engine-locked-p eng)))
         (dismiss-hover-peek))
-      ;; Advance dwell timer when hovering a pending object (0 B GC while counting down)
-      (when (and *hover-peek-pending-obj*
-                 (not *hover-peek-visible-p*)
-                 (hover-peek-enabled-p))
-        (let ((t-now (if now-ms
-                         (if (typep now-ms 'fixnum) (the fixnum now-ms) (the fixnum (truncate now-ms)))
-                         (%now-ms))))
-          (declare (type fixnum t-now))
-          (when (>= (- t-now *hover-peek-dwell-start-ms*) *hover-peek-dwell-ms*)
-            (setf *hover-peek-visible-p* t
-                  *hover-peek-active-p* t
-                  *hover-peek-dirty-p* t
-                  *hover-peek-pos-dirty-p* t))))
-      (cond
-        (*hover-peek-visible-p*
-         (let* ((out (%find-output-at eng *hover-peek-anchor-x* *hover-peek-anchor-y*))
-                (sfp (%clamped-scale-fp out))
-                (tgen (theme-generation)))
-           (multiple-value-bind (c tex recreated-p)
-               (%ensure-overlay-surface backend *hover-peek-canvas* *hover-peek-tex*
-                                        +hover-peek-canvas-w+ +hover-peek-canvas-h+ sfp)
-             (when recreated-p
-               (setf *hover-peek-canvas* c
-                     *hover-peek-tex* tex
-                     *hover-peek-dirty-p* t))
-             (when (/= tgen *hover-peek-theme-gen*)
-               (setf *hover-peek-dirty-p* t))
-             (when *hover-peek-dirty-p*
-               (%paint-hover-peek-card c eng (active-theme))
-               (%upload-overlay-surface backend tex c)
-               (setf *hover-peek-dirty-p* nil
-                     *hover-peek-theme-gen* tgen
-                     changed t))
-             (when (or *hover-peek-pos-dirty-p* changed)
-               (%compute-hover-peek-position eng)
-               (setf *hover-peek-pos-dirty-p* nil
-                     changed t))
-             (setf *hover-peek-was-visible-p* t))))
-        ((or *hover-peek-was-visible-p* *hover-peek-needs-engine-dirty*)
-         (setf *hover-peek-was-visible-p* nil
-               *hover-peek-needs-engine-dirty* nil
-               changed t)))
-      ;; ------------------------------------------------------------------
-      ;; 2) Structural X-Ray Blueprint Overlay
-      ;; ------------------------------------------------------------------
-      (cond
-        ((and *xray-mode-p* (not (engine-locked-p eng)))
-         (let* ((out (engine-panel-output eng))
-                (ox (if out (output-entry-x out) 0))
-                (oy (if out (output-entry-y out) 0))
-                (ow (max 64 (if out (output-entry-width out) (engine-output-width eng))))
-                (oh (max 64 (if out (output-entry-height out) (engine-output-height eng))))
-                (sfp (%clamped-scale-fp out))
-                (sig (%compute-xray-signature eng)))
-           (setf *xray-titlebar-h* (theme-titlebar-h (active-theme)))
-           (multiple-value-bind (xc xtex recreated-p)
-               (%ensure-overlay-surface backend *xray-canvas* *xray-tex* ow oh sfp)
-             (when recreated-p
-               (setf *xray-canvas* xc
-                     *xray-tex* xtex))
-             (when (or recreated-p
-                       (/= sig *xray-last-sig*)
-                       (/= ox *xray-origin-x*)
-                       (/= oy *xray-origin-y*))
-               (%paint-xray-overlay xc eng ox oy)
-               (%upload-overlay-surface backend xtex xc)
-               (let ((r *xray-rect*))
-                 (declare (type (simple-array single-float (4)) r))
-                 (setf (aref r 0) (float ox 1.0f0)
-                       (aref r 1) (float oy 1.0f0)
-                       (aref r 2) (float ow 1.0f0)
-                       (aref r 3) (float oh 1.0f0)))
-               (setf *xray-origin-x* ox
-                     *xray-origin-y* oy
-                     *xray-last-sig* sig
-                     changed t))
-             (setf *xray-was-active-p* t))))
-        (*xray-was-active-p*
-         (%destroy-xray-surface backend)
-         (setf *xray-was-active-p* nil
-               *xray-last-sig* -1
-               changed t)))
-      ;; ------------------------------------------------------------------
-      ;; 3) Install / Uninstall Tier-1 Zero-Cons Emit Callback
-      ;; ------------------------------------------------------------------
-      (let ((any-visible (or (and *xray-mode-p* (not (engine-locked-p eng)))
-                             *hover-peek-visible-p*)))
+      (when (and (or *tooltip-active-p* *tooltip-spec*)
+                 (engine-locked-p eng))
+        (hide-ui-tooltip))
+      ;; Advance dwell timers (0 B GC while counting down)
+      (let ((need-clock (or (and *hover-peek-pending-obj*
+                                 (not *hover-peek-visible-p*)
+                                 (hover-peek-enabled-p))
+                            (and *tooltip-spec*
+                                 (not *tooltip-visible-p*)
+                                 (not *tooltip-imperative-p*)))))
+        (when need-clock
+          (let ((t-now (if now-ms
+                           (if (typep now-ms 'fixnum) (the fixnum now-ms) (the fixnum (truncate now-ms)))
+                           (%now-ms))))
+            (declare (type fixnum t-now))
+            (when (and *hover-peek-pending-obj*
+                       (not *hover-peek-visible-p*)
+                       (hover-peek-enabled-p)
+                       (>= (- t-now *hover-peek-dwell-start-ms*) *hover-peek-dwell-ms*))
+              (setf *hover-peek-visible-p* t
+                    *hover-peek-active-p* t
+                    *hover-peek-dirty-p* t
+                    *hover-peek-pos-dirty-p* t))
+            (when (and *tooltip-spec*
+                       (not *tooltip-visible-p*)
+                       (not *tooltip-imperative-p*)
+                       (>= (- t-now *tooltip-dwell-start-ms*) *tooltip-dwell-ms*))
+              (setf *tooltip-visible-p* t
+                    *tooltip-active-p* t
+                    *tooltip-dirty-p* t
+                    *tooltip-pos-dirty-p* t)))))
+      ;; Priority: imperative show-tooltip wins immediately; otherwise X-Ray Hover Peek wins over widget tooltip.
+      (let* ((show-peek-p (and *hover-peek-visible-p*
+                               (hover-peek-enabled-p)
+                               (not *tooltip-imperative-p*)))
+             (show-tip-p  (and (not show-peek-p) *tooltip-visible-p*)))
         (cond
-          (any-visible
-           (unless (and *litho-overlay-emit-installed-p*
-                        (eq generix.tier1:*litho-overlay-emit-fn* #'%emit-litho-overlays))
-             (setf generix.tier1:*litho-overlay-emit-fn* #'%emit-litho-overlays
-                   *litho-overlay-emit-installed-p* t
-                   changed t)))
-          (*litho-overlay-emit-installed-p*
-           (when (eq generix.tier1:*litho-overlay-emit-fn* #'%emit-litho-overlays)
-             (setf generix.tier1:*litho-overlay-emit-fn* nil))
-           (setf *litho-overlay-emit-installed-p* nil
-                 changed t))))
+          (show-peek-p
+           (unless (eq *card-surface-mode* :hover-peek)
+             (setf *card-surface-mode* :hover-peek
+                   *hover-peek-dirty-p* t
+                   *hover-peek-pos-dirty-p* t))
+           (let* ((out (%find-output-at eng *hover-peek-anchor-x* *hover-peek-anchor-y*))
+                  (sfp (%clamped-scale-fp out))
+                  (tgen (theme-generation)))
+             (multiple-value-bind (c tex recreated-p)
+                 (%ensure-overlay-surface backend *hover-peek-canvas* *hover-peek-tex*
+                                          +hover-peek-canvas-w+ +hover-peek-canvas-h+ sfp)
+               (when recreated-p
+                 (setf *hover-peek-canvas* c
+                       *hover-peek-tex* tex
+                       *hover-peek-dirty-p* t))
+               (setf *card-w* +hover-peek-canvas-w+
+                     *card-h* +hover-peek-canvas-h+)
+               (when (/= tgen *hover-peek-theme-gen*)
+                 (setf *hover-peek-dirty-p* t))
+               (when *hover-peek-dirty-p*
+                 (%paint-hover-peek-card c eng (active-theme))
+                 (%upload-overlay-surface backend tex c)
+                 (setf *hover-peek-dirty-p* nil
+                       *hover-peek-theme-gen* tgen
+                       changed t))
+               (when (or *hover-peek-pos-dirty-p* changed)
+                 (%compute-card-position eng +hover-peek-canvas-w+ +hover-peek-canvas-h+
+                                         *hover-peek-anchor-x* *hover-peek-anchor-y*)
+                 (setf *hover-peek-pos-dirty-p* nil
+                       changed t))
+               (setf *hover-peek-was-visible-p* t
+                     *hover-peek-needs-engine-dirty* nil))))
+          (show-tip-p
+           (unless (eq *card-surface-mode* :tooltip)
+             (setf *card-surface-mode* :tooltip
+                   *tooltip-dirty-p* t
+                   *tooltip-pos-dirty-p* t))
+           (let* ((out (%find-output-at eng *tooltip-anchor-x* *tooltip-anchor-y*))
+                  (sfp (%clamped-scale-fp out))
+                  (tgen (theme-generation)))
+             (when (or (/= tgen *hover-peek-theme-gen*)
+                       (null *hover-peek-canvas*)
+                       (= *hover-peek-tex* +hal-handle-null+)
+                       (/= (canvas-scale-fp *hover-peek-canvas*) sfp))
+               (setf *tooltip-dirty-p* t))
+             (when *tooltip-dirty-p*
+               (multiple-value-bind (cw ch title-fit body-lines short-fit accent-kw)
+                   (%layout-tooltip-spec *tooltip-spec* sfp)
+                 (let ((canvas-w (+ cw +tooltip-shadow+))
+                       (canvas-h (+ ch +tooltip-shadow+)))
+                   (setf *card-w* canvas-w
+                         *card-h* canvas-h)
+                   (multiple-value-bind (c tex recreated-p)
+                       (%ensure-overlay-surface backend *hover-peek-canvas* *hover-peek-tex*
+                                                canvas-w canvas-h sfp)
+                     (when recreated-p
+                       (setf *hover-peek-canvas* c
+                             *hover-peek-tex* tex))
+                     (%paint-tooltip-card c (active-theme) cw ch
+                                          title-fit body-lines short-fit accent-kw)
+                     (%upload-overlay-surface backend tex c)
+                     (setf *tooltip-dirty-p* nil
+                           *hover-peek-theme-gen* tgen
+                           changed t)))))
+             (when (or *tooltip-pos-dirty-p* changed)
+               (%compute-card-position eng *card-w* *card-h*
+                                       *tooltip-anchor-x* *tooltip-anchor-y*)
+               (setf *tooltip-pos-dirty-p* nil
+                     changed t))
+             (setf *tooltip-was-visible-p* t
+                   *tooltip-needs-engine-dirty* nil)))
+          (t
+           (unless (eq *card-surface-mode* :none)
+             (setf *card-surface-mode* :none
+                   changed t))
+           (when (or *hover-peek-was-visible-p* *hover-peek-needs-engine-dirty*
+                     *tooltip-was-visible-p* *tooltip-needs-engine-dirty*)
+             (setf *hover-peek-was-visible-p* nil
+                   *hover-peek-needs-engine-dirty* nil
+                   *tooltip-was-visible-p* nil
+                   *tooltip-needs-engine-dirty* nil
+                   changed t))))
+        ;; ------------------------------------------------------------------
+        ;; 2) Structural X-Ray Blueprint Overlay
+        ;; ------------------------------------------------------------------
+        (cond
+          ((and *xray-mode-p* (not (engine-locked-p eng)))
+           (let* ((out (engine-panel-output eng))
+                  (ox (if out (output-entry-x out) 0))
+                  (oy (if out (output-entry-y out) 0))
+                  (ow (max 64 (if out (output-entry-width out) (engine-output-width eng))))
+                  (oh (max 64 (if out (output-entry-height out) (engine-output-height eng))))
+                  (sfp (%clamped-scale-fp out))
+                  (sig (%compute-xray-signature eng)))
+             (setf *xray-titlebar-h* (theme-titlebar-h (active-theme)))
+             (multiple-value-bind (xc xtex recreated-p)
+                 (%ensure-overlay-surface backend *xray-canvas* *xray-tex* ow oh sfp)
+               (when recreated-p
+                 (setf *xray-canvas* xc
+                       *xray-tex* xtex))
+               (when (or recreated-p
+                         (/= sig *xray-last-sig*)
+                         (/= ox *xray-origin-x*)
+                         (/= oy *xray-origin-y*))
+                 (%paint-xray-overlay xc eng ox oy)
+                 (%upload-overlay-surface backend xtex xc)
+                 (let ((r *xray-rect*))
+                   (declare (type (simple-array single-float (4)) r))
+                   (setf (aref r 0) (float ox 1.0f0)
+                         (aref r 1) (float oy 1.0f0)
+                         (aref r 2) (float ow 1.0f0)
+                         (aref r 3) (float oh 1.0f0)))
+                 (setf *xray-origin-x* ox
+                       *xray-origin-y* oy
+                       *xray-last-sig* sig
+                       changed t))
+               (setf *xray-was-active-p* t))))
+          (*xray-was-active-p*
+           (%destroy-xray-surface backend)
+           (setf *xray-was-active-p* nil
+                 *xray-last-sig* -1
+                 changed t)))
+        ;; ------------------------------------------------------------------
+        ;; 3) Install / Uninstall Tier-1 Zero-Cons Emit Callback
+        ;; ------------------------------------------------------------------
+        (let ((any-visible (or (and *xray-mode-p* (not (engine-locked-p eng)))
+                               show-peek-p
+                               show-tip-p)))
+          (cond
+            (any-visible
+             (unless (and *litho-overlay-emit-installed-p*
+                          (eq generix.tier1:*litho-overlay-emit-fn* #'%emit-litho-overlays))
+               (setf generix.tier1:*litho-overlay-emit-fn* #'%emit-litho-overlays
+                     *litho-overlay-emit-installed-p* t
+                     changed t)))
+            (*litho-overlay-emit-installed-p*
+             (when (eq generix.tier1:*litho-overlay-emit-fn* #'%emit-litho-overlays)
+               (setf generix.tier1:*litho-overlay-emit-fn* nil))
+             (setf *litho-overlay-emit-installed-p* nil
+                   changed t)))))
       (when changed
         (engine-mark-dirty eng)
         t))))
+
+;; Wire first-class generix.ui toolkit tooltip hooks at load time
+(setf generix.ui:*ui-tooltip-show-fn* #'show-ui-tooltip
+      generix.ui:*ui-tooltip-hide-fn* #'hide-ui-tooltip)
