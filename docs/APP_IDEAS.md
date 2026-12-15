@@ -108,6 +108,17 @@ All desktop apps live under `apps/<name>/` as standalone ASDF subsystems (`gener
   - Deep cross-app Generix splicing: attach the active Super-Workbench Editor buffer, local text/image files, or the latest `generix-screenshot` (base64 vision multimodal payloads), evaluate fenced Lisp code blocks directly in a bounded sandbox or open them in a Workbench scratch buffer, clip conversations to SilverBullet Notes, hand off prompts to Diffusion Studio (`llm-illustrate-turn`), and optionally read replies aloud via Kokoro TTS (`bc250-1:8880`).
 - **Explicit Exceptions:** Invokes `curl` via `generix.async:run-bounded-command` for metadata/telemetry fetches and streaming `uiop:launch-program` (`curl -sS -N --no-buffer`) for HTTP SSE/NDJSON streaming and optional Kokoro TTS playback (`pw-play`/`aplay`).
 
+### Diffusion Studio (`generix/diffusion-studio`)
+- **Goal:** Native Motif/CDE × Chroma Lithograph darkroom & persistent render queue/gallery inspired by `bc250-1:8190`'s Playground UI, supporting `txt2img` and `img2img`, clickable Style/Anchor/LoRA prompt chips, batch queueing (1–12), seed reuse, live queue controls, and one-click handoff to Image Viewer & Pixel Loupe.
+- **Backends (`image-gen-backend-protocol`):** Clean three-backend CLOS seam (plus deterministic offline `mock-diffusion-backend` for zero-network tests):
+  1. **BC-250 Playground (`:bc250-playground`, `:8190`):** Talks directly to `playground_server.py`'s persistent server-side queue, gallery history, and LoRA discovery (`/api/sd-info`, `/api/state`, `/api/jobs`, `/api/images/<file>`).
+  2. **Direct `sd-server` / A1111 (`:sd-a1111`, `:8189`):** Talks directly to `/sdapi/v1/{sd-models,loras,txt2img,img2img}` with local PNG cache & history.
+  3. **ComfyUI Saved Workflow Runner (`:comfyui`, `:8188`):** Parameterized runner for saved API workflow templates (`01-z-image-turbo`, `02-z-image-gguf`, `03-sdxl-lora`, `04-qwen-image-lora`, plus `~/.config/generix/comfy-workflows/`) via `/prompt`, `/queue`, `/history`, and `/view` — intentionally **NOT** cloning ComfyUI's visual node-graph editor.
+- **Lisp Machine Twist:**
+  - Every endpoint (`diffusion-endpoint`), queued/finished job (`diffusion-job`), finished render (`generated-image`), and LoRA (`lora-spec`) is a first-class typed presentation with Object Inspector drill-down, `present-to-agent` serialization, SilverBullet Notes clipping (prompt/seed/settings + local PNG link), and background completion toasts.
+  - Style chips (`*diffusion-style-chips*`), character anchor chips (`*diffusion-anchor-chips*`), endpoints (`*default-diffusion-endpoints*`), and parameter-sweep scripts (`diffusion-batch-sweep`) are live REPL-editable in Common Lisp; Screenshot Studio, File Browser, and Image Viewer hand off images straight into `img2img` via `send-image-to-diffusion-img2img`.
+- **Explicit Exceptions:** Invokes `curl` via `generix.async:run-bounded-command` (strict argument vector, stdin JSON, binary PNG fetch) on background worker threads and shares the `generix.image-studio` / `generix.image` codec shim for PNG/JPEG/WebP decoding.
+
 ### Weather App
 - **Goal:** Lightweight Front Panel weather instrument (current temp + condition icon) that opens a clean Motif forecast card (hourly, 7-day, severe weather alerts, optional radar image) over keyless/open feeds (Open-Meteo, NWS).
 - **Lisp Machine Twist:** Forecast and alert objects are presentations polled on the same zero-cons async worker pattern as `generix/ai-quota`, hookable into Front Panel alert lamps or daily notes.

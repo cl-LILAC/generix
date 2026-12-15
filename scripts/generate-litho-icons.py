@@ -847,6 +847,48 @@ def icon_app_hacker_news() -> Image.Image:
     return finalize(im, 32)
 
 
+def icon_app_diffusion_studio() -> Image.Image:
+    im, d = new_canvas(32)
+    # Outer Chroma Lithograph architectural plate
+    plate(d, (8, 8, 116, 116), radius=10, fill=PAPER, outline=INK, width=8, shadow_offset=4)
+    # Darkroom litho print well inside warm paper frame
+    d.rectangle((18, 18, 106, 92), fill=WELL_DARK, outline=INK, width=5)
+    # Warm stone litho registration strip across bottom of plate
+    d.rectangle((18, 92, 106, 106), fill=STONE)
+    d.line([(18, 92), (106, 92)], fill=INK, width=5)
+    # Micro CMYK-inspired litho ink register blocks on the stone strip
+    d.rectangle((24, 96, 44, 103), fill=VERMILION)
+    d.rectangle((50, 96, 70, 103), fill=COBALT)
+    d.rectangle((76, 96, 96, 103), fill=AMBER)
+    # 2x2 litho halftone register dots + 4-point generative diamond sparkle inside darkroom well
+    # Top-left: Vermilion dot
+    d.ellipse((26, 24, 56, 54), fill=VERMILION, outline=INK, width=4)
+    # Bottom-left: Cobalt dot
+    d.ellipse((26, 58, 56, 86), fill=COBALT, outline=INK, width=4)
+    # Bottom-right: Amber dot
+    d.ellipse((62, 58, 92, 86), fill=AMBER, outline=INK, width=4)
+    # Top-right: Crisp 4-point PAPER_HI diamond sparkle
+    sx, sy = 80, 40
+    sparkle = [
+        (sx, sy - 20),
+        (sx + 6, sy - 6),
+        (sx + 20, sy),
+        (sx + 6, sy + 6),
+        (sx, sy + 20),
+        (sx - 6, sy + 6),
+        (sx - 20, sy),
+        (sx - 6, sy - 6),
+    ]
+    d.polygon(sparkle, fill=PAPER_HI)
+    # Secondary micro sparkle at center intersection for tactile darkroom gleam
+    cx, cy = 58, 56
+    d.polygon([(cx, cy - 8), (cx + 3, cy - 3), (cx + 8, cy), (cx + 3, cy + 3),
+               (cx, cy + 8), (cx - 3, cy + 3), (cx - 8, cy), (cx - 3, cy - 3)], fill=PAPER_HI)
+    # Re-stroke outer border crisply
+    rrect(d, (8, 8, 116, 116), radius=10, outline=INK, width=8)
+    return finalize(im, 32)
+
+
 def icon_app_agent_bus() -> Image.Image:
     im, d = new_canvas(32)
     plate(d, (8, 10, 116, 114), radius=10, fill=PAPER, outline=INK, width=8)
@@ -1001,6 +1043,7 @@ MANIFEST: list[tuple[str, str, int, Callable[[], Image.Image]]] = [
     ("apps", "assets/icons/apps/lispcalc.png", 32, icon_app_lispcalc),
     ("apps", "assets/icons/apps/lispamp.png", 32, icon_app_lispamp),
     ("apps", "assets/icons/apps/hacker-news.png", 32, icon_app_hacker_news),
+    ("apps", "assets/icons/apps/diffusion-studio.png", 32, icon_app_diffusion_studio),
     ("apps", "assets/icons/apps/agent-bus.png", 32, icon_app_agent_bus),
     ("apps", "assets/icons/apps/llm-chat.png", 32, icon_app_llm_chat),
     ("apps", "assets/icons/apps/layout.png", 32, icon_app_layout),

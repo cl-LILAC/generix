@@ -317,6 +317,18 @@
                  (:file "state")
                  (:file "llm-chat")))))
 
+(asdf:defsystem "generix/diffusion-studio"
+  :description "Native Diffusion Studio darkroom, persistent queue & gallery for BC-250 Playground (:8190), sd-server/A1111 (:8189), and ComfyUI saved workflows (:8188)"
+  :version "0.1.0"
+  :depends-on ("generix/base" "generix/agentic" "generix/image-studio" "generix/file-browser")
+  :components
+  ((:module "apps/diffusion-studio"
+    :serial t
+    :components ((:file "protocol")
+                 (:file "state")
+                 (:file "backends")
+                 (:file "diffusion-studio")))))
+
 (asdf:defsystem "generix"
   :description "Symbolics-inspired dynamic Common Lisp desktop environment"
   :version "0.1.0"
@@ -337,4 +349,5 @@
                "generix/chroma"
                "generix/calendar"
                "generix/hacker-news"
-               "generix/llm-chat"))
+               "generix/llm-chat"
+               "generix/diffusion-studio"))

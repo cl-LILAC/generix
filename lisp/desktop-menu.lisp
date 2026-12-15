@@ -202,7 +202,8 @@ In Chroma Lithograph themes, draws a clean 2px rectangular outline instead of co
     :meta-run :command-palette :run-launcher :process-inspector :activity-monitor
     :ai-quota :nyxt-bridge :browser-desk :gbc-studio :image-viewer
     :screenshot-studio :chroma-visual :chroma-visual-studio :calendar
-    :hardware-rack :lispcalc :lispamp :hacker-news :agent-bus :llm-chat :llm-studio
+    :hardware-rack :lispcalc :lispamp :hacker-news :agent-bus
+    :llm-chat :llm-studio :diffusion-studio :darkroom
     :layout :workspaces :theme :reload :quit
     :terminal :lisp-shell :file-browser :display-arranger :switchyard-desk)
   "The names of the bundled icons. Push the name of an icon you add.")
@@ -336,6 +337,7 @@ names, or a list of those of which the first registered one is used.")
     (:side2             . :side2)
     (:calendar          . :calendar)
     (:hacker-news       . :hacker-news)
+    (:diffusion-studio  . :diffusion-studio)
     (:browser-desk      . :nyxt-bridge)
     (:nyxt-bridge       . :nyxt-bridge)
     (:lispcalc          . :lispcalc)
@@ -366,6 +368,8 @@ names, or a list of those of which the first registered one is used.")
     (:agent-bus         . :agent-bus)
     (:llm-chat          . :llm-chat)
     (:llm-studio        . :llm-chat)
+    (:diffusion-studio  . :diffusion-studio)
+    (:darkroom          . :diffusion-studio)
     (:notes             . :notes))
   "Item names and the icons they carry when they are made without :ICON.")
 
@@ -546,6 +550,7 @@ Returns true when there was something to run."
                            (item :calendar "Calendar & Agenda" :command "OPEN-CALENDAR")
                            (item :hacker-news "Hacker News" :command "OPEN-HACKER-NEWS")
                            (item :llm-chat "LLM Studio" :command "OPEN-LLM-CHAT")
+                           (item :diffusion-studio "Diffusion Studio" :command "OPEN-DIFFUSION-STUDIO")
                            (item :side2 "Side2 Mission Control" :shortcut "Super+A"
                                  :command "OPEN-SIDE2-MISSION-CONTROL")
                            (item :browser-desk "Browser Desk" :command "OPEN-NYXT-BRIDGE")

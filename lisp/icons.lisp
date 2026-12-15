@@ -570,6 +570,8 @@
     (:lispcalc              . "assets/icons/apps/lispcalc.png")
     (:lispamp               . "assets/icons/apps/lispamp.png")
     (:hacker-news           . "assets/icons/apps/hacker-news.png")
+    (:diffusion-studio      . "assets/icons/apps/diffusion-studio.png")
+    (:darkroom              . "assets/icons/apps/diffusion-studio.png")
     (:agent-bus             . "assets/icons/apps/agent-bus.png")
     (:llm-chat              . "assets/icons/apps/llm-chat.png")
     (:llm-studio            . "assets/icons/apps/llm-chat.png")
