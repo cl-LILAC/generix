@@ -450,6 +450,7 @@ Returns true when there was something to run."
      (item :applications "Applications"
            :children (list (item :file-browser "File Browser" :command "OPEN-FILE-BROWSER")
                            (item :calendar "Calendar & Agenda" :command "OPEN-CALENDAR")
+                           (item :hacker-news "Hacker News" :command "OPEN-HACKER-NEWS")
                            (item :side2 "Side2 Mission Control" :shortcut "Super+A"
                                  :command "OPEN-SIDE2-MISSION-CONTROL")
                            (item :browser-desk "Browser Desk" :command "OPEN-NYXT-BRIDGE")

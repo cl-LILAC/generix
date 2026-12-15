@@ -92,6 +92,14 @@ All desktop apps live under `apps/<name>/` as standalone ASDF subsystems (`gener
 - **Lisp Machine Twist:** Tracks, playlists, and radio stations are typed presentations (`audio-track`, `playlist`) usable from the Command Palette, Front Panel mini-transport, or Lisp hooks (e.g., auto-pause or activity-linked playlists).
 - **Explicit Exceptions:** Thin native audio playback/decode shim (`libmpv` or PipeWire + decoders) and PipeWire monitor tap for FFT visualization; official web playback stays inside Nyxt/browser for streaming services.
 
+### Hacker News Desktop Reader (`generix/hacker-news`)
+- **Goal:** Tactile Motif/CDE split-pane Hacker News reader with feed tabs (`Top`, `Best`, `New`, `Ask`, `Show`, `Saved`), Algolia live search (`/`), persistent read/saved state with `+N new` comment deltas, and a keyboard-driven foldable comment tree (`j`/`k`, `n`/`p` top-level jumps, `Space`/`z`/`Z` subtree folding).
+- **APIs:** Talks directly to the official public **Firebase HN API** (`hacker-news.firebaseio.com/v0/`) and **Algolia HN Search/Items API** (`hn.algolia.com/api/v1/` — single-request full comment trees and search) behind a CLOS `hn-backend-protocol`, paired with a deterministic `mock-hn-backend` for offline/headless tests.
+- **Lisp Machine Twist:**
+  - Every story (`hn-story`), comment (`hn-comment`), and user (`hn-user`) is a first-class typed presentation with Object Inspector drill-down, `present-to-agent` context serialization, and one-key handoff to **Nyxt** (`generix/nyxt-bridge`) or **SilverBullet Notes** clippings in Super-Workbench.
+  - Live Lisp filter/boost predicates (`*hn-mute-domains*`, `*hn-boost-predicates*`) can be edited interactively from the Workbench REPL to mute domains or highlight/filter stories matching custom Lisp predicates.
+- **Explicit Exceptions:** Invokes `curl` via `generix.async:run-bounded-command` (strict argument vector, no shell interpolation) on background worker threads for HTTPS JSON fetches.
+
 ### Weather App
 - **Goal:** Lightweight Front Panel weather instrument (current temp + condition icon) that opens a clean Motif forecast card (hourly, 7-day, severe weather alerts, optional radar image) over keyless/open feeds (Open-Meteo, NWS).
 - **Lisp Machine Twist:** Forecast and alert objects are presentations polled on the same zero-cons async worker pattern as `generix/ai-quota`, hookable into Front Panel alert lamps or daily notes.

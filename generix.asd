@@ -283,6 +283,18 @@
     :components ((:file "ics")
                  (:file "calendar")))))
 
+(asdf:defsystem "generix/hacker-news"
+  :description "Native Hacker News desktop reader with Firebase/Algolia backends, live Lisp filter/boost predicates, foldable comment tree, Nyxt handoff, and SilverBullet Notes clipping"
+  :version "0.1.0"
+  :depends-on ("generix/base" "generix/agentic")
+  :components
+  ((:module "apps/hacker-news"
+    :serial t
+    :components ((:file "protocol")
+                 (:file "backends")
+                 (:file "state")
+                 (:file "hacker-news")))))
+
 (asdf:defsystem "generix"
   :description "Symbolics-inspired dynamic Common Lisp desktop environment"
   :version "0.1.0"
@@ -301,4 +313,5 @@
                "generix/lispcalc"
                "generix/lispamp"
                "generix/chroma"
-               "generix/calendar"))
+               "generix/calendar"
+               "generix/hacker-news"))
