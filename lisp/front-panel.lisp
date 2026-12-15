@@ -1363,18 +1363,17 @@ When NIL, invokes TOGGLE-CALENDAR / OPEN-CALENDAR if registered, or cycles layou
                 (canvas-fill-rect canvas x y w h
                                   (if (<= h 26) (theme-surface-0 theme) (theme-chrome-base theme)))
                 (let ((tw (measure-text time-str :font :mono-bold)))
-                  (if (>= h 30)
+                  (if (and subtitle (>= h 38))
                       (progn
                         (canvas-draw-text canvas time-str
                                           (+ x (max pad (floor (- w tw) 2)))
                                           (+ y (if (> h 42) 8 3))
                                           (bevel-ramp-fg cr) :font :mono-bold)
-                        (when subtitle
-                          (let ((sw (measure-text subtitle :font :ui-small)))
-                            (canvas-draw-text canvas subtitle
-                                              (+ x (max pad (floor (- w sw) 2)))
-                                              (+ y (if (> h 42) 28 19))
-                                              (theme-chrome-muted-fg theme) :font :ui-small))))
+                        (let ((sw (measure-text subtitle :font :ui-small)))
+                          (canvas-draw-text canvas subtitle
+                                            (+ x (max pad (floor (- w sw) 2)))
+                                            (+ y (if (> h 42) 28 20))
+                                            (theme-chrome-muted-fg theme) :font :ui-small)))
                       (canvas-draw-text canvas time-str
                                         (+ x (max pad (floor (- w tw) 2)))
                                         (+ y (max 1 (floor (- h 13) 2)))
@@ -1399,14 +1398,19 @@ When NIL, invokes TOGGLE-CALENDAR / OPEN-CALENDAR if registered, or cycles layou
                                  fg :font :mono-bold)))
             ((and litho-p (<= h 42))
              (let ((tw (measure-text time-str :font :mono-bold)))
-               (canvas-draw-text canvas time-str
-                                 (+ x (max 2 (floor (- w tw) 2)))
-                                 (+ y 3) fg :font :mono-bold)
-               (when bottom-label
-                 (let ((bw (measure-text bottom-label :font :ui-small)))
-                   (canvas-draw-text canvas bottom-label
-                                     (+ x (max 2 (floor (- w bw) 2)))
-                                     (+ y 19) (theme-chrome-muted-fg theme) :font :ui-small)))))
+               (if (and bottom-label (>= h 38))
+                   (progn
+                     (canvas-draw-text canvas time-str
+                                       (+ x (max 2 (floor (- w tw) 2)))
+                                       (+ y 3) fg :font :mono-bold)
+                     (let ((bw (measure-text bottom-label :font :ui-small)))
+                       (canvas-draw-text canvas bottom-label
+                                         (+ x (max 2 (floor (- w bw) 2)))
+                                         (+ y 20) (theme-chrome-muted-fg theme) :font :ui-small)))
+                   (canvas-draw-text canvas time-str
+                                     (+ x (max 2 (floor (- w tw) 2)))
+                                     (+ y (max 1 (floor (- h 13) 2)))
+                                     fg :font :mono-bold))))
             (t
              (when top-label
                (canvas-draw-text canvas top-label (+ x (if litho-p 4 8)) (+ y 4)
@@ -1582,15 +1586,23 @@ thread: returns cached values immediately and refreshes on a single-flight backg
                (canvas-fill-rect c (+ x pad) (+ y h -3) fw 2
                                  (if muted (theme-chrome-muted-fg th) (theme-signal-accent th))))))
           ((and litho-p (<= h 42))
-           ;; Slim Litho Plinth: AUDIO 60% header + sleek horizontal slim bar vertically centered
+           ;; Slim Litho Plinth: non-overlapping AUDIO/VOL + % header + sleek horizontal bar
            (let* ((bw (max 6 (- w (* 2 pad))))
                   (fw (truncate (* (min 100 pct) bw) 100))
-                  (by (+ y 22)))
-             (canvas-draw-text c (if (< w 66) "VOL" "AUDIO") (+ x pad) (+ y 4)
-                               (theme-chrome-muted-fg th) :font :mono-small)
-             (canvas-draw-text c lbl (- (+ x w) (measure-text lbl :font :mono-bold) pad) (+ y 4)
-                               (if muted (theme-chrome-warn-fg th) (bevel-ramp-fg cr))
-                               :font :mono-bold)
+                  (by (+ y 22))
+                  (lbl-w (measure-text lbl :font :mono-bold))
+                  (prefix (if (< w 76) "VOL" "AUDIO"))
+                  (prefix-w (measure-text prefix :font :mono-small)))
+             (if (>= (- w (* 2 pad)) (+ prefix-w lbl-w 4))
+                 (progn
+                   (canvas-draw-text c prefix (+ x pad) (+ y 4)
+                                     (theme-chrome-muted-fg th) :font :mono-small)
+                   (canvas-draw-text c lbl (- (+ x w) lbl-w pad) (+ y 4)
+                                     (if muted (theme-chrome-warn-fg th) (bevel-ramp-fg cr))
+                                     :font :mono-bold))
+                 (canvas-draw-text c lbl (+ x (max 1 (floor (- w lbl-w) 2))) (+ y 4)
+                                   (if muted (theme-chrome-warn-fg th) (bevel-ramp-fg cr))
+                                   :font :mono-bold))
              (canvas-fill-rect c (+ x pad) by bw 4 (theme-rule-muted th))
              (when (plusp fw)
                (canvas-fill-rect c (+ x pad) by fw 4
@@ -1937,18 +1949,19 @@ immediately and refreshes on a single-flight background thread."
                     (lambda (hh e)
                       (declare (ignore hh e))
                       (front-panel-toggle-drawer fp dkey ax)))
-           ;; Centered 16x16 icon + "Workbench" label inside single row
+           ;; Centered icon + "Workbench" label inside single row (never clips at ~84px)
            (with-canvas-clip (canvas (+ x 2) ty (max 0 (- slot-w 4)) th-h)
              (let* ((tw (measure-text title :font :ui-small))
-                    (icon-sz 16)
-                    (content-w (+ icon-sz 4 tw))
-                    (cx (+ x (max 3 (floor (- slot-w content-w) 2))))
+                    (icon-sz (if (< slot-w 92) 14 16))
+                    (icon-gap (if (< slot-w 92) 3 4))
+                    (content-w (+ icon-sz icon-gap tw))
+                    (cx (+ x (max 2 (floor (- slot-w content-w) 2))))
                     (iy (+ ty (max 0 (floor (- th-h icon-sz) 2))))
                     (ly (+ ty (max 1 (floor (- th-h 12) 2)))))
                (unless (generix.ui:draw-icon canvas :workbench cx iy icon-sz)
-                 (canvas-draw-text canvas glyph (+ cx 3) ly
+                 (canvas-draw-text canvas glyph (+ cx 2) ly
                                    (theme-chrome-accent-fg th) :font :mono-bold))
-               (canvas-draw-text canvas title (+ cx icon-sz 4) ly
+               (canvas-draw-text canvas title (+ cx icon-sz icon-gap) ly
                                  (bevel-ramp-fg cr) :font :ui-small)))
            (funcall *record-box* x ty slot-w th-h (find-command cmd-sym) 'desktop-command
                     (format nil "[LAUNCH:~A]" title)
@@ -2038,7 +2051,7 @@ immediately and refreshes on a single-flight background thread."
                (pill-y (+ y (floor (- bay-h pill-h) 2)))
                (n-shown (max 1 (min 4 (length acts))))
                (page-w (if (> pages 1) 20 0))
-               (gap 4)
+               (gap 3)
                (usable-w (max 24 (- bay-w page-w)))
                (sw-w (max 20 (floor (- usable-w (* gap (1- n-shown))) n-shown))))
           (when (> pages 1)
@@ -2063,20 +2076,22 @@ immediately and refreshes on a single-flight background thread."
                                         (t (theme-surface-2 th))))
                          (pill-border (if active-p (theme-hairline th) (theme-rule-muted th)))
                          (pill-fg (if (and active-p light-p) (bevel-ramp-fg ar) (bevel-ramp-fg cr)))
-                         (jewel-sz 6))
+                         (jewel-sz 5))
                     (canvas-fill-rect canvas sx pill-y sw-w pill-h pill-bg)
                     (canvas-stroke-rect canvas sx pill-y sw-w pill-h 1 pill-border)
                     (when (and active-p (>= pill-h 6))
                       (canvas-fill-rect canvas sx (+ pill-y pill-h -2) sw-w 2 (theme-signal-accent th)))
-                    (canvas-fill-rect canvas (+ sx 5) (+ pill-y (floor (- pill-h jewel-sz) 2))
+                    (canvas-fill-rect canvas (+ sx 4) (+ pill-y (floor (- pill-h jewel-sz) 2))
                                       jewel-sz jewel-sz (activity-jewel act th active-p))
-                    (let ((text-x (+ sx 5 jewel-sz 4))
-                          (text-w (max 0 (- sw-w (+ 5 jewel-sz 6)))))
+                    (let ((text-x (+ sx 4 jewel-sz 3))
+                          (text-w (max 0 (- sw-w (+ 4 jewel-sz 5)))))
                       (with-canvas-clip (canvas text-x pill-y text-w pill-h)
                         (let* ((font (if active-p :ui-bold :ui-small))
-                               (tw (measure-text lbl :font font)))
-                          (canvas-draw-text canvas lbl
-                                            (+ text-x (max 0 (floor (- text-w tw) 2)))
+                               (tw (measure-text lbl :font font))
+                               (draw-lbl (if (and (> tw text-w) (plusp cnt)) aname lbl))
+                               (draw-w (if (eq draw-lbl lbl) tw (measure-text draw-lbl :font font))))
+                          (canvas-draw-text canvas draw-lbl
+                                            (+ text-x (max 0 (floor (- text-w draw-w) 2)))
                                             (+ pill-y (max 2 (floor (- pill-h 12) 2)))
                                             pill-fg :font font))))
                     (let ((target-act act))
