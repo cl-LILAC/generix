@@ -235,15 +235,25 @@ of managed native applications. Foreign clients stay connected. Return SESSION."
 (defun poll-session-widgets (session)
   (let ((panel (session-front-panel session)))
     (when panel
-      (let ((now (get-internal-real-time)))
+      (let* ((now (get-internal-real-time))
+             (fast-p (or (session-high-rate-active-p session)
+                         (generix.bar-widgets::now-playing-active-p)))
+             (interval (if fast-p
+                           (floor internal-time-units-per-second 10)
+                           (* 4 internal-time-units-per-second)))
+             (next (next-widget-poll session)))
         (cond
-          ((zerop (next-widget-poll session))
+          ((zerop next)
            ;; Defer first background telemetry poll past startup / short warmup bursts.
-           (setf (next-widget-poll session) (+ now (* 4 internal-time-units-per-second))))
-          ((>= now (next-widget-poll session))
-           (setf (next-widget-poll session) (+ now (* 4 internal-time-units-per-second)))
-           (generix.bar-widgets::poll-widgets
-            panel (floor (* now 1000) internal-time-units-per-second))))))))
+           (setf (next-widget-poll session) (+ now interval)))
+          ((>= now next)
+           (setf (next-widget-poll session) (+ now interval))
+           (generix.bar-widgets::poll-widgets panel now))
+          ((and fast-p
+                (< next (ash most-positive-fixnum -1))
+                (> (- next now) interval))
+           ;; Wake promptly when playback or high-rate activity starts while idle.
+           (setf (next-widget-poll session) (+ now interval))))))))
 
 ;; Transfer the standalone panel registration to the pre-render session phase.
 (setf *panel-pollers* (remove 'generix.bar-widgets::poll-widgets *panel-pollers*))

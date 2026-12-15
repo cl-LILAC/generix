@@ -49,7 +49,9 @@
   (let* ((fp (session-front-panel s))
          (eng (session-engine s))
          (np (find-bar-widget :now-playing))
-         (saved-front (setting-value :front-panel-widgets)))
+         (saved-front (setting-value :front-panel-widgets))
+         (saved-top (setting-value :top-bar-widgets))
+         (saved-chrome (setting-value :chrome-mode)))
     (unwind-protect
          (progn
            ;; 1. Decoupled hooks, commands, key formatting, and default Front Panel preservation
@@ -203,8 +205,74 @@
                  (let ((bytes (- (sb-ext:get-bytes-consed) before)))
                    (format t "~&4096 idle session-step calls with :now-playing allocated ~D B~%" bytes)
                    (check "4096 idle session-step calls allocate 0 B"
-                     (zerop bytes)))))))
-      (setf (setting-value :front-panel-widgets) saved-front))))
+                     (zerop bytes)))))
+
+             ;; 7. Top Strip compact :now-playing scrolls title+artist, reacts live, and renders 0 B
+             (setf (setting-value :chrome-mode) :front-panel+top-strip)
+             (toggle-bar-widget :front-panel :now-playing)
+             (toggle-bar-widget :top-strip :now-playing)
+             (pump s 4)
+             (let* ((lvl-a (vector 0.20f0 0.30f0 0.40f0 0.25f0 0.35f0 0.15f0))
+                    (lvl-b (vector 0.90f0 0.85f0 0.95f0 0.80f0 0.92f0 0.88f0))
+                    (cur-levels lvl-a)
+                    (long-title "Midnight on the Ring Road")
+                    (long-artist "Glass Meridian")
+                    (*now-playing-provider*
+                      (lambda ()
+                        (list :title long-title :artist long-artist
+                              :playing-p t :levels cur-levels :track nil))))
+               (setf (bw::np-deadline np) -1
+                     (bw::np-scroll-offset np) 0
+                     (bw::np-scroll-deadline np) -1)
+               ;; Poll using real internal-time ticks (as poll-session-widgets does)
+               (let ((t0 (* 100 internal-time-units-per-second)))
+                 (bw::poll-widgets fp t0)
+                 (session-sync-workspace s :force t)
+                 (let ((initial-compact (copy-seq (bw::np-compact-display np)))
+                       (top-box (find np (fp::top-widget-boxes fp) :key #'presentation-box-object)))
+                   ;; Advance 1.1 seconds in ticks -> must trigger scroll in compact top strip!
+                   (setf cur-levels lvl-b
+                         (generix.session::session-top-bar-dirty-p s) nil)
+                   (bw::poll-widgets fp (+ t0 (floor (* 11 internal-time-units-per-second) 10)))
+                   (let ((scrolled-compact (copy-seq (bw::np-compact-display np)))
+                         (dirty-after-poll (generix.session::session-top-bar-dirty-p s))
+                         (steps-b (copy-seq (bw::np-level-steps np))))
+                     (check "Top-bar compact :now-playing scrolls long title, reacts to levels, and dirties top bar"
+                       (and top-box
+                            (< (presentation-box-h top-box) 34)
+                            (plusp (bw::np-scroll-offset np))
+                            (not (string= initial-compact scrolled-compact))
+                            dirty-after-poll
+                            (>= (aref steps-b 0) 13)))))
+                 ;; Verify poll-session-widgets passes raw ticks (no double ms division) and schedules fast ~100ms when playing
+                 (let ((before-rt (get-internal-real-time)))
+                   (setf (bw::np-deadline np) -1
+                         (generix.session::next-widget-poll s) 1)
+                   (generix.session::poll-session-widgets s)
+                   (let* ((after-rt (get-internal-real-time))
+                          (next-poll (generix.session::next-widget-poll s))
+                          (delta-ms (floor (* (- next-poll before-rt) 1000) internal-time-units-per-second))
+                          (now-ms (floor (* after-rt 1000) internal-time-units-per-second)))
+                     (check "poll-session-widgets uses real ms timestamps and ~100ms cadence during playback"
+                       (and (<= 50 delta-ms 300)
+                            (<= (- now-ms 50) (bw::np-deadline np) (+ now-ms 300))))))
+                 ;; Zero-allocation gate: 256 steady compact Top Strip repaints -> 0 B
+                 (let ((top-canvas (session-top-bar-canvas s)))
+                   (dotimes (i 4)
+                     (render-top-bar-widgets top-canvas fp :engine eng :x 4 :y 2
+                                             :width (- (canvas-width top-canvas) 8) :height 20))
+                   (sb-ext:gc :full t)
+                   (let ((before (sb-ext:get-bytes-consed)))
+                     (dotimes (i 256)
+                       (render-top-bar-widgets top-canvas fp :engine eng :x 4 :y 2
+                                               :width (- (canvas-width top-canvas) 8) :height 20))
+                     (let ((bytes (- (sb-ext:get-bytes-consed) before)))
+                       (format t "~&256 steady compact Top Strip repaints with :now-playing allocated ~D B~%" bytes)
+                       (check "256 steady compact Top Strip repaints with :now-playing allocate 0 B"
+                         (zerop bytes)))))))))
+      (setf (setting-value :front-panel-widgets) saved-front
+            (setting-value :top-bar-widgets) saved-top
+            (setting-value :chrome-mode) saved-chrome))))
 
 (ensure-directories-exist "build/")
 (with-checks ("Global Media Keys & :now-playing Bar Widget")

@@ -47,8 +47,61 @@
 (defmethod deck-stop ((b audio-source)) (send-control b :stop nil))
 (defmethod deck-prev ((b audio-source)) (send-control b :prev nil))
 (defmethod deck-next ((b audio-source)) (send-control b :next nil))
+(defun note-user-volume (b value)
+  "Optimistically record a user-requested volume and lock out stale in-flight polls."
+  (let ((v (fraction value)))
+    (setf (deck-volume b) v
+          (deck-desired-volume b) v
+          (deck-volume-lock-until b) (+ (get-internal-real-time) (* 2 internal-time-units-per-second))
+          (deck-track-reapply-count b) 0)
+    (incf (deck-volume-generation b))
+    v))
+
+(defun track-transition-p (prev next)
+  (and next
+       (or (null prev)
+           (not (equal (track-title prev) (track-title next)))
+           (not (equal (track-artist prev) (track-artist next))))))
+
+(defun sync-polled-volume (b volume start-gen track-changed-p &key reapply-fn)
+  "Reconcile a polled backend VOLUME against user-requested volume and track transitions."
+  (let* ((now (get-internal-real-time))
+         (desired (deck-desired-volume b))
+         (gen-changed-p (/= start-gen (deck-volume-generation b))))
+    (when track-changed-p
+      (setf (deck-track-change-grace-until b) (+ now (* 5 internal-time-units-per-second))
+            (deck-track-reapply-count b) 0))
+    (cond
+      ;; An explicit user volume change happened while this poll was in flight.
+      (gen-changed-p (deck-volume b))
+      ((null volume) (deck-volume b))
+      ;; Within the post-adjustment lock window, ignore stale player readings.
+      ((and desired (< now (deck-volume-lock-until b)))
+       (if (<= (abs (- volume desired)) 0.02f0)
+           (setf (deck-volume b) volume)
+           (deck-volume b)))
+      ;; Player unexpectedly snapped volume to 100% on or right after a track transition.
+      ((and desired (< desired 0.95f0) (>= volume 0.99f0)
+            (or track-changed-p (< now (deck-track-change-grace-until b)))
+            (< (deck-track-reapply-count b) 2))
+       (incf (deck-track-reapply-count b))
+       (setf (deck-volume b) desired
+             (deck-volume-lock-until b) (+ now (* 2 internal-time-units-per-second)))
+       (when reapply-fn (funcall reapply-fn desired))
+       desired)
+      ;; Otherwise accept the backend's volume (e.g., deliberate mid-track browser change).
+      (t
+       (when desired
+         (setf (deck-desired-volume b) volume))
+       (setf (deck-volume b) volume)))))
+
 (defmethod deck-seek ((b audio-source) seconds) (send-control b :seek (seconds-value seconds)))
-(defmethod deck-set-volume ((b audio-source) fraction) (send-control b :volume (fraction fraction)))
+(defmethod deck-set-volume ((b audio-source) fraction)
+  (let ((v (fraction fraction)))
+    (unless (and (eql v (deck-desired-volume b))
+                 (< (get-internal-real-time) (deck-volume-lock-until b)))
+      (note-user-volume b v))
+    (send-control b :volume v)))
 (defmethod deck-toggle-shuffle ((b audio-source)) (send-control b :shuffle nil))
 (defmethod deck-toggle-repeat ((b audio-source)) (send-control b :repeat nil))
 (defmethod deck-toggle-like ((b audio-source)) (send-control b :like nil))
@@ -125,6 +178,15 @@
 (defparameter *media-read-form*
   (format nil "(nyxt:ps-eval :buffer b
      (let* ((m (ps:chain document (query-selector \"video, audio\")))
+            (mp (or (ps:chain document (get-element-by-id \"movie_player\"))
+                    (let ((yp (ps:chain document (query-selector \"ytmusic-player\"))))
+                      (and yp (or (ps:@ yp player-api_)
+                                  (and (ps:@ yp get-player) (ps:chain yp (get-player))))))))
+            (vol (cond ((and mp (ps:@ mp is-muted) (ps:chain mp (is-muted))) 0)
+                       ((and mp (ps:@ mp get-volume)) (/ (ps:chain mp (get-volume)) 100.0))
+                       ((and m (ps:@ m muted)) 0)
+                       (m (ps:@ m volume))
+                       (t nil)))
             (s (ps:@ navigator media-session)) (d (and s (ps:@ s metadata)))
             (like (ps:chain document (query-selector ~S)))
             (rows (ps:chain document (query-selector-all ~S))) (queue (array)))
@@ -149,7 +211,7 @@
                                \"currentTime\" (and m (ps:@ m current-time))
                                \"duration\" (and m (ps:@ m duration))
                                \"paused\" (and m (ps:@ m paused))
-                               \"volume\" (and m (ps:@ m volume)))))))"
+                               \"volume\" vol)))))"
           *like-selector* *queue-selector*))
 
 (defun media-control-form (op arg)
@@ -166,7 +228,26 @@
             (:play-pause "(if (ps:@ m paused) (ps:chain m (play)) (ps:chain m (pause)))")
             (:stop "(progn (ps:chain m (pause)) (setf (ps:@ m current-time) 0))")
             (:seek (format nil "(setf (ps:@ m current-time) ~,3F)" arg))
-            (:volume (format nil "(setf (ps:@ m volume) ~,3F)" arg))
+            (:volume
+             (let ((pct (round (* 100 arg))))
+               (format nil "(let* ((vol ~,3F) (pct ~D)
+                                   (mp (or (ps:chain document (get-element-by-id \"movie_player\"))
+                                           (let ((yp (ps:chain document (query-selector \"ytmusic-player\"))))
+                                             (and yp (or (ps:@ yp player-api_)
+                                                         (and (ps:@ yp get-player) (ps:chain yp (get-player))))))))
+                                   (sl (ps:chain document (query-selector \"ytmusic-player-bar #volume-slider, ytmusic-player-bar tp-yt-paper-slider#volume-slider\"))))
+                              (when (and mp (ps:@ mp set-volume))
+                                (ps:chain mp (set-volume pct))
+                                (if (> vol 0)
+                                    (when (and (ps:@ mp is-muted) (ps:chain mp (is-muted)) (ps:@ mp un-mute))
+                                      (ps:chain mp (un-mute)))
+                                    (when (ps:@ mp mute)
+                                      (ps:chain mp (mute)))))
+                              (when sl
+                                (setf (ps:@ sl value) pct))
+                              (setf (ps:@ m volume) vol
+                                    (ps:@ m muted) (<= vol 0)))"
+                       arg pct)))
             (otherwise
              (let ((selector (ecase op
                                (:like *like-selector*)
@@ -220,11 +301,14 @@
       (error () nil))))
 
 (defmethod deck-poll-state ((b nyxt-ytm-backend))
-  (let ((reply (ytm-exchange b :poll)))
+  (let ((prev-track (deck-track b))
+        (start-gen (deck-volume-generation b))
+        (reply (ytm-exchange b :poll)))
     (multiple-value-bind (track volume liked queue)
         (when (and (listp reply) (equal (first reply) "media") (stringp (second reply)))
           (ignore-errors (parse-nyxt-media-json (second reply))))
-      (when volume (setf (deck-volume b) volume))
+      (sync-polled-volume b volume start-gen (track-transition-p prev-track track)
+                          :reapply-fn (lambda (v) (send-control b :volume v)))
       (setf (deck-liked-p b) liked (deck-queue b) queue
             (deck-status b) (cond ((null reply) *nyxt-offline*)
                                   ((equal reply '("missing")) "Open YTM in Nyxt to start listening")
@@ -279,7 +363,9 @@
   (ignore-errors (let ((n (generix.json:parse-json s))) (when (realp n) n))))
 
 (defmethod deck-poll-state ((b mpris-cockpit-backend))
-  (let* ((text (playerctl b "--all-players" "metadata" "--format" *player-format*))
+  (let* ((prev-track (deck-track b))
+         (start-gen (deck-volume-generation b))
+         (text (playerctl b "--all-players" "metadata" "--format" *player-format*))
          (rows (when text
                  (loop for line in (uiop:split-string text :separator '(#\Newline))
                        for row = (uiop:split-string line :separator (list (code-char 31)))
@@ -289,16 +375,20 @@
     (if (not row)
         (setf (deck-status b) "No MPRIS player available" (deck-track b) nil)
         (destructuring-bind (name status artist title album position length volume art shuffle repeat) row
-          (setf (player-instance b) name (deck-status b) (format nil "MPRIS · ~A" (clean-text name))
-                (deck-volume b) (fraction (or (player-number volume) (deck-volume b)))
-                (deck-shuffle-p b) (not (null (member shuffle '("true" "On") :test #'string-equal)))
-                (deck-repeat-p b) (not (null (member repeat '("Playlist" "Track") :test #'string-equal)))
-                (deck-track b)
-                (make-audio-track :source-name "MPRIS" :artist (clean-text artist)
-                                  :title (clean-text title) :album (clean-text album)
-                                  :art-url art :playing-p (equal status "Playing")
-                                  :position-sec (/ (seconds-value (/ (or (player-number position) 0) 1000000)) 1f0)
-                                  :duration-sec (/ (seconds-value (/ (or (player-number length) 0) 1000000)) 1f0)))))))
+          (let* ((raw-vol (player-number volume))
+                 (parsed-vol (when (and raw-vol (>= raw-vol 0)) (fraction raw-vol)))
+                 (new-track (make-audio-track :source-name "MPRIS" :artist (clean-text artist)
+                                              :title (clean-text title) :album (clean-text album)
+                                              :art-url art :playing-p (equal status "Playing")
+                                              :position-sec (/ (seconds-value (/ (or (player-number position) 0) 1000000)) 1f0)
+                                              :duration-sec (/ (seconds-value (/ (or (player-number length) 0) 1000000)) 1f0))))
+            (setf (player-instance b) name
+                  (deck-status b) (format nil "MPRIS · ~A" (clean-text name))
+                  (deck-shuffle-p b) (not (null (member shuffle '("true" "On") :test #'string-equal)))
+                  (deck-repeat-p b) (not (null (member repeat '("Playlist" "Track") :test #'string-equal))))
+            (sync-polled-volume b parsed-vol start-gen (track-transition-p prev-track new-track)
+                                :reapply-fn (lambda (v) (send-control b :volume v)))
+            (setf (deck-track b) new-track))))))
 
 (defmethod send-control ((b mpris-cockpit-backend) op arg)
   (let ((args (ecase op

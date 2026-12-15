@@ -516,24 +516,41 @@ Process CPU is interval usage, where one saturated core is 100%. The first obser
 ;;; DISPATCH-MEDIA-COMMAND so LispAmp or any future deck plugs straight in.
 ;;; ---------------------------------------------------------------------------
 
+(defvar *now-playing-widget* nil
+  "Cached reference to the registered :now-playing widget for 0 B activity checks.")
+
+(defun now-playing-active-p ()
+  "Return true when :now-playing is currently tracking active playback (0 B GC)."
+  (let ((w *now-playing-widget*))
+    (and w (now-playing-playing-p w))))
+
 (defclass now-playing-widget (bar-widget)
-  ((deadline        :initform -1 :type fixnum :accessor np-deadline)
-   (scroll-deadline :initform -1 :type fixnum :accessor np-scroll-deadline)
-   (scroll-offset   :initform 0  :type fixnum :accessor np-scroll-offset)
-   (has-media-p     :initform nil :accessor np-has-media-p)
-   (playing-p       :initform nil :accessor now-playing-playing-p)
-   (raw-title       :initform ""  :accessor now-playing-title)
-   (raw-artist      :initform ""  :accessor now-playing-artist)
-   (track           :initform nil :accessor now-playing-track)
-   (title-display   :initform "No media · Click deck" :accessor np-title-display)
-   (artist-display  :initform "Click deck to open"    :accessor np-artist-display)
-   (compact-display :initform "No media · Click deck" :accessor np-compact-display)
-   (raw-levels      :initform (make-array 6 :element-type 'single-float :initial-element 0.0f0) :reader np-raw-levels)
-   (level-steps     :initform (make-array 6 :element-type 'fixnum :initial-element 0) :reader np-level-steps)
-   (last-w          :initform 196 :type fixnum :accessor np-last-w)
-   (last-h          :initform 60  :type fixnum :accessor np-last-h)
-   (max-title-chars :initform 18  :type fixnum :accessor np-max-title-chars))
+  ((deadline          :initform -1 :type fixnum :accessor np-deadline)
+   (scroll-deadline   :initform -1 :type fixnum :accessor np-scroll-deadline)
+   (scroll-offset     :initform 0  :type fixnum :accessor np-scroll-offset)
+   (has-media-p       :initform nil :accessor np-has-media-p)
+   (playing-p         :initform nil :accessor now-playing-playing-p)
+   (raw-title         :initform ""  :accessor now-playing-title)
+   (raw-artist        :initform ""  :accessor now-playing-artist)
+   (track             :initform nil :accessor now-playing-track)
+   (title-display     :initform "No media · Click deck" :accessor np-title-display)
+   (artist-display    :initform "Click deck to open"    :accessor np-artist-display)
+   (compact-display   :initform "♫ No media"            :accessor np-compact-display)
+   (raw-levels        :initform (make-array 6 :element-type 'single-float :initial-element 0.0f0) :reader np-raw-levels)
+   (level-steps       :initform (make-array 6 :element-type 'fixnum :initial-element 0) :reader np-level-steps)
+   (last-w            :initform 196 :type fixnum :accessor np-last-w)
+   (last-h            :initform 60  :type fixnum :accessor np-last-h)
+   (tall-w            :initform 196 :type fixnum :accessor np-tall-w)
+   (compact-w         :initform 196 :type fixnum :accessor np-compact-w)
+   (cached-tall-w     :initform -1  :type fixnum :accessor np-cached-tall-w)
+   (cached-compact-w  :initform -1  :type fixnum :accessor np-cached-compact-w)
+   (max-title-chars   :initform 18  :type fixnum :accessor np-max-title-chars)
+   (max-compact-chars :initform 11  :type fixnum :accessor np-max-compact-chars)
+   (compact-len       :initform 0   :type fixnum :accessor np-compact-len))
   (:documentation "Front Panel / Top Strip sunken-LCD mini-transport widget with 6-bar micro meter."))
+
+(defmethod initialize-instance :after ((w now-playing-widget) &key)
+  (setf *now-playing-widget* w))
 
 (define-presentation-type now-playing-widget (bar-widget)
   "Live Front Panel media mini-transport bar widget.")
@@ -582,34 +599,48 @@ Process CPU is interval usage, where one saturated core is 100%. The first obser
     (and (<= bx lx) (< lx (+ bx bw))
          (<= by ly) (< ly (+ by bh)))))
 
+(defun %np-marquee-slice (text max-chars off)
+  "Return a MAX-CHARS window into TEXT scrolled by OFF characters, or truncated at OFF = 0."
+  (let ((len (length text)))
+    (cond
+      ((<= len max-chars) text)
+      ((zerop off) (truncate-text text max-chars))
+      (t (let* ((sep "   ·   ")
+                (ring (concatenate 'string text sep text))
+                (span (+ len (length sep)))
+                (pos (mod off span)))
+           (subseq ring pos (min (length ring) (+ pos max-chars))))))))
+
 (defun %np-refresh-strings (w)
   "Pre-compute cached display strings on state or scroll change (never called on steady render/poll)."
-  (let* ((max-t (max 8 (floor (max 40 (- (np-last-w w) 46)) 7)))
-         (max-a (max 10 (floor (max 40 (- (np-last-w w) 44)) 6)))
-         (max-c (max 8 (floor (max 32 (- (np-last-w w) 96)) 7))))
-    (setf (np-max-title-chars w) max-t)
+  (let* ((tw (np-tall-w w))
+         (cw (np-compact-w w))
+         (max-t (max 8 (floor (max 40 (- tw 46)) 7)))
+         (max-a (max 10 (floor (max 40 (- tw 44)) 6)))
+         (max-c (max 6 (floor (max 28 (- cw 114)) 7))))
+    (setf (np-cached-tall-w w) tw
+          (np-cached-compact-w w) cw
+          (np-max-title-chars w) max-t
+          (np-max-compact-chars w) max-c)
     (if (not (np-has-media-p w))
-        (setf (np-title-display w) "No media · Click deck"
+        (setf (np-compact-len w) 0
+              (np-title-display w) "No media · Click deck"
               (np-artist-display w) "Click to open deck"
-              (np-compact-display w) "No media · Click deck")
+              (np-compact-display w) (concatenate 'string "♫ " (truncate-text "No media" max-c)))
         (let* ((title (now-playing-title w))
                (artist (now-playing-artist w))
-               (tlen (length title))
+               (compact-src (if (plusp (length artist))
+                                (concatenate 'string title " — " artist)
+                                title))
                (off (np-scroll-offset w))
-               (shown-title
-                 (cond
-                   ((<= tlen max-t) title)
-                   ((zerop off) (truncate-text title max-t))
-                   (t (let* ((sep "   ·   ")
-                             (ring (concatenate 'string title sep title))
-                             (span (+ tlen (length sep)))
-                             (pos (mod off span)))
-                        (subseq ring pos (min (length ring) (+ pos max-t))))))))
-          (setf (np-title-display w) (concatenate 'string "♫ " shown-title)
+               (shown-title (%np-marquee-slice title max-t off))
+               (shown-compact (%np-marquee-slice compact-src max-c off)))
+          (setf (np-compact-len w) (length compact-src)
+                (np-title-display w) (concatenate 'string "♫ " shown-title)
                 (np-artist-display w) (if (plusp (length artist))
                                           (truncate-text artist max-a)
                                           "Unknown Artist")
-                (np-compact-display w) (concatenate 'string "♫ " (truncate-text title max-c)))))))
+                (np-compact-display w) (concatenate 'string "♫ " shown-compact))))))
 
 (defun %np-reset-idle (w)
   (let ((raw (np-raw-levels w))
@@ -703,33 +734,44 @@ Process CPU is interval usage, where one saturated core is 100%. The first obser
              (steps (np-level-steps w))
              (changed nil)
              (text-changed nil))
-        (unless (np-has-media-p w)
-          (setf (np-has-media-p w) t changed t text-changed t))
-        (unless (eq playing-p (now-playing-playing-p w))
-          (setf (now-playing-playing-p w) playing-p changed t))
-        (unless (and (stringp (now-playing-title w)) (string= title (now-playing-title w)))
-          (setf (now-playing-title w) (copy-seq title)
-                (np-scroll-offset w) 0
-                (np-scroll-deadline w) (+ now 700)
-                changed t text-changed t))
-        (unless (and (stringp (now-playing-artist w)) (string= artist (now-playing-artist w)))
-          (setf (now-playing-artist w) (copy-seq artist)
-                changed t text-changed t))
-        (unless (eq track (now-playing-track w))
-          (setf (now-playing-track w) track changed t))
-        ;; Update 6-bar equalizer steps with 0 B allocation when levels are unchanged
-        (when (%update-np-levels raw steps levels playing-p)
-          (setf changed t))
-        (cond
-          (text-changed
-           (%np-refresh-strings w))
-          ((and playing-p
-                (> (length (now-playing-title w)) (np-max-title-chars w))
-                (>= now (np-scroll-deadline w)))
-           (setf (np-scroll-offset w) (1+ (np-scroll-offset w))
-                 (np-scroll-deadline w) (+ now 350)
-                 changed t)
-           (%np-refresh-strings w)))
+        (let ((was-playing (now-playing-playing-p w)))
+          (unless (np-has-media-p w)
+            (setf (np-has-media-p w) t changed t text-changed t))
+          (unless (eq playing-p was-playing)
+            (setf (now-playing-playing-p w) playing-p changed t)
+            (when (and playing-p (zerop (np-scroll-offset w)))
+              (setf (np-scroll-deadline w) (+ now 700))))
+          (unless (and (stringp (now-playing-title w)) (string= title (now-playing-title w)))
+            (setf (now-playing-title w) (copy-seq title)
+                  (np-scroll-offset w) 0
+                  (np-scroll-deadline w) (+ now 700)
+                  changed t text-changed t))
+          (unless (and (stringp (now-playing-artist w)) (string= artist (now-playing-artist w)))
+            (setf (now-playing-artist w) (copy-seq artist)
+                  (np-scroll-offset w) 0
+                  (np-scroll-deadline w) (+ now 700)
+                  changed t text-changed t))
+          (when (or (/= (np-tall-w w) (np-cached-tall-w w))
+                    (/= (np-compact-w w) (np-cached-compact-w w)))
+            (setf changed t text-changed t))
+          (unless (eq track (now-playing-track w))
+            (setf (now-playing-track w) track changed t))
+          ;; Update 6-bar equalizer steps with 0 B allocation when levels are unchanged
+          (when (%update-np-levels raw steps levels playing-p)
+            (setf changed t))
+          (let* ((in-top-p (or (< (np-last-h w) 34) (not (null (member w *top-items* :test #'eq)))))
+                 (in-front-p (or (>= (np-last-h w) 34) (not (null (member w *front-items* :test #'eq)))))
+                 (needs-scroll-p
+                   (or (and in-top-p (> (np-compact-len w) (np-max-compact-chars w)))
+                       (and in-front-p (> (length (now-playing-title w)) (np-max-title-chars w))))))
+            (cond
+              (text-changed
+               (%np-refresh-strings w))
+              ((and playing-p needs-scroll-p (>= now (np-scroll-deadline w)))
+               (setf (np-scroll-offset w) (1+ (np-scroll-offset w))
+                     (np-scroll-deadline w) (+ now 300)
+                     changed t)
+               (%np-refresh-strings w)))))
         changed))))
 
 (defmethod bar-widget-render ((widget now-playing-widget) c x y w h theme ctx)
@@ -737,6 +779,9 @@ Process CPU is interval usage, where one saturated core is 100%. The first obser
 Allocates 0 B on heap."
   (declare (ignore ctx))
   (setf (np-last-w widget) w (np-last-h widget) h)
+  (if (>= h 34)
+      (setf (np-tall-w widget) w)
+      (setf (np-compact-w widget) w))
   (let* ((cr (theme-chrome-ramp theme))
          (ar (theme-active-ramp theme))
          (well (theme-well-base theme))

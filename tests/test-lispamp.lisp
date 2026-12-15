@@ -88,7 +88,55 @@
     (run-check "Seek is numeric, volume clamped and player controls scoped to YTM"
       (and (amp:deck-seek nyxt 103) (search "103.000" (car forms))
            (amp:deck-set-volume nyxt 2) (search "1.000" (car forms))
+           (search "movie_player" (car forms)) (search "set-volume" (car forms))
+           (search "volume-slider" (car forms)) (search "muted" (car forms))
            (amp:deck-next nyxt) (search "next-button" (car forms))))
+    (run-check "Media read form queries YTM movie_player volume consistently"
+      (and (search "movie_player" amp::*media-read-form*)
+           (search "get-volume" amp::*media-read-form*)
+           (search "is-muted" amp::*media-read-form*)))
+    ;; Volume persistence: stale in-flight poll and track-transition 1.0 snap-back
+    (let* ((sent-vols nil)
+           (json-reply "{\"title\":\"Track A\",\"artist\":\"Band\",\"paused\":false,\"volume\":1.0}")
+           (on-poll-hook nil)
+           (vol-nyxt (make-instance 'amp:nyxt-ytm-backend :endpoint "vol-test"
+                       :transport
+                       (lambda (endpoint op source)
+                         (declare (ignore endpoint op))
+                         (cond
+                           ((search "stringify" source)
+                            (when on-poll-hook (funcall on-poll-hook))
+                            (prin1-to-string (list "media" json-reply)))
+                           (t
+                            (when (search "set-volume" source) (push source sent-vols))
+                            "(\"ok\")"))))))
+      (amp:deck-poll-state vol-nyxt)
+      ;; 1. In-flight poll race: user adjusts volume to 0.40 while poll is in flight returning 1.0
+      (setf on-poll-hook (lambda () (amp::note-user-volume vol-nyxt 0.40f0) (setf on-poll-hook nil)))
+      (amp:deck-poll-state vol-nyxt)
+      (run-check "Stale in-flight poll returning 1.0 does not snap user volume back"
+        (< (abs (- 0.40f0 (amp:deck-volume vol-nyxt))) 0.001f0))
+      ;; 2. Lock window still active: poll returning 1.0 is ignored
+      (amp:deck-poll-state vol-nyxt)
+      (run-check "Post-adjustment lock window blocks stale 1.0 poll readings"
+        (< (abs (- 0.40f0 (amp:deck-volume vol-nyxt))) 0.001f0))
+      ;; 3. Lock window expired + track transition snaps to 1.0 -> keep 0.40 and re-apply to YTM
+      (setf (amp::deck-volume-lock-until vol-nyxt) 0
+            sent-vols nil
+            json-reply "{\"title\":\"Track B\",\"artist\":\"Band\",\"paused\":false,\"volume\":1.0}")
+      (amp:deck-poll-state vol-nyxt)
+      (run-check "Track transition reset to 1.0 keeps user volume and re-applies to YTM"
+        (and (< (abs (- 0.40f0 (amp:deck-volume vol-nyxt))) 0.001f0)
+             (= 1 (length sent-vols))
+             (search "0.400" (first sent-vols))
+             (search "set-volume" (first sent-vols))))
+      ;; 4. Deliberate mid-track browser volume change outside lock & grace window syncs cleanly
+      (setf (amp::deck-volume-lock-until vol-nyxt) 0
+            (amp::deck-track-change-grace-until vol-nyxt) 0
+            json-reply "{\"title\":\"Track B\",\"artist\":\"Band\",\"paused\":false,\"volume\":0.65}")
+      (amp:deck-poll-state vol-nyxt)
+      (run-check "Deliberate mid-track browser volume change syncs cleanly"
+        (< (abs (- 0.65f0 (amp:deck-volume vol-nyxt))) 0.001f0)))
     (run-check "Lookalike host cannot open as a pin"
       (and (not (amp:deck-open-bookmark nyxt
                     (amp:make-audio-bookmark :url "https://music.youtube.com.invalid/")))
@@ -401,6 +449,28 @@
         (and (typep (amp:album-art app) 'generix.image:generix-image)
              (eq (ui-object (node :art)) (amp:album-art app))
              (= (amp:dominant-accent (amp:album-art app)) (amp::deck-tint app))))
+      (let ((art (node :art)) (scope (node :scope)))
+        (run-check "Hero album art bay is prominent while spectrum scope is a compact minor detail"
+          (and (>= (ui-w art) 152) (>= (ui-h art) 152)
+               (<= 140 (ui-w scope) 180) (<= 38 (ui-h scope) 60)
+               (> (* (ui-w art) (ui-h art)) (* 2 (ui-w scope) (ui-h scope))))))
+      (let* ((img (amp:album-art app))
+             (c1 (generix.canvas:make-rgba-canvas 200 200))
+             (c2 (generix.canvas:make-rgba-canvas 200 200 :scale-fp (* 2 generix.canvas:+canvas-scale-fp-one+))))
+        (unwind-protect
+             (progn
+               (amp::blit-cover c1 img 10 10 156)
+               (amp::blit-cover c2 img 10 10 156)
+               (sb-ext:gc :full t)
+               (let ((before (sb-ext:get-bytes-consed)))
+                 (dotimes (i 64)
+                   (amp::blit-cover c1 img 10 10 156)
+                   (amp::blit-cover c2 img 10 10 156))
+                 (let ((bytes (- (sb-ext:get-bytes-consed) before)))
+                   (run-check (format nil "128 1x+2x HiDPI hero blit-cover calls allocated ~D B" bytes)
+                     (zerop bytes)))))
+          (generix.canvas:destroy-rgba-canvas c1)
+          (generix.canvas:destroy-rgba-canvas c2)))
       (click :clock)
       (run-check "Clock switches to remaining time" (equal "-01:13" (ui-label-text (node :clock))))
       (click :clock)
