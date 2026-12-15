@@ -9,6 +9,9 @@
             meta-run-category meta-run-set-category meta-run-cycle-category
             meta-run-parse-query meta-run-refresh-candidates meta-run-execute-selected
             meta-run-window meta-run-window-p meta-run-close-if-open open-meta-run meta-run-open-with-prefix
+            meta-run-lit-target-count meta-run-target-ptype
+            meta-run-context-object meta-run-context-ptype
+            meta-run-update-target-lighting meta-run-clear-target-lighting
             open-command-palette open-run-launcher
             *meta-run-categories* *meta-run-result-limit* *palette-result-limit*
             *project-files-cache-ttl-sec* invalidate-project-files-cache
@@ -226,7 +229,65 @@
               (:nyxt-tab 35) (:nyxt-bookmark 30) (:file 20)
               ((:doc :proto :setting :keymap) 10) (t 0)))))
 
-(defun %rank-candidates (items term &key kinds bonus limit strict-detail reverse-ties)
+(defun %command-target-ptype (cmd-desc)
+  "Return the presentation type symbol accepted by CMD-DESC's first argument,
+or NIL if CMD-DESC takes no real presentation target (no args or IGNORED).
+Zero-allocation: inspects existing descriptor symbols only."
+  (let ((cd (cond ((typep cmd-desc 'command-descriptor) cmd-desc)
+                  ((symbolp cmd-desc) (find-command cmd-desc))
+                  (t nil))))
+    (when cd
+      (let ((first-arg (first (command-arg-specs cd))))
+        (when first-arg
+          (let ((var (getf first-arg :var))
+                (ptype (getf first-arg :type)))
+            (when (and ptype
+                       (symbolp ptype)
+                       (not (eq ptype t))
+                       (not (and (symbolp var)
+                                 (or (string-equal (symbol-name var) "IGNORED")
+                                     (string-equal (symbol-name var) "_")
+                                     (string-equal (symbol-name var) "UNUSED")))))
+              ptype)))))))
+
+(defun %candidate-target-ptype (cand)
+  "Return the presentation target type symbol for palette candidate CAND, or NIL (0 B GC).
+Accepts a PALETTE-ITEM (for :CMD items), a COMMAND-DESCRIPTOR, or a command symbol."
+  (cond
+    ((null cand) nil)
+    ((typep cand 'command-descriptor) (%command-target-ptype cand))
+    ((symbolp cand) (%command-target-ptype cand))
+    ((and (typep cand 'palette-item) (eq (palette-item-kind cand) :cmd))
+     (%command-target-ptype (palette-item-object cand)))
+    (t nil)))
+
+(defun %object-presentation-type (obj &optional engine)
+  "Return the presentation type symbol of OBJ via PRESENT-OBJECT, or NIL."
+  (cond
+    ((null obj) nil)
+    ((typep obj 'presentation-box) (presentation-box-ptype obj))
+    ((typep obj 'surface-entry) 'desktop-window)
+    ((typep obj 'activity-descriptor) 'desktop-activity)
+    ((and (keywordp obj) engine (engine-find-activity engine obj)) 'desktop-activity)
+    (t (multiple-value-bind (ptype label) (present-object obj)
+         (declare (ignore label))
+         ptype))))
+
+(defun %context-command-boost (item context-ptype category)
+  "Return a score bonus when ITEM is a command whose target presentation type
+accepts CONTEXT-PTYPE (0 B GC). Boosts context-relevant commands in :ALL and :CMDS
+without overriding native apps on an empty :ALL query."
+  (when (and context-ptype
+             (eq (palette-item-kind item) :cmd)
+             (member category '(:all :cmds)))
+    (let ((target-ptype (%command-target-ptype (palette-item-object item))))
+      (when (and target-ptype (presentation-subtypep context-ptype target-ptype))
+        (let ((specific-p (not (eq target-ptype 'presentation-object))))
+          (if (eq category :cmds)
+              (if specific-p 35 10)
+              (if specific-p 18 5)))))))
+
+(defun %rank-candidates (items term &key kinds bonus limit strict-detail reverse-ties context-ptype category)
   "Return the ITEMS that match TERM, the best first.
 KINDS, when given, admits only those kinds. A PATH executable is matched on the
 first word of TERM, so that a command line with arguments still finds its program.
@@ -234,7 +295,8 @@ BONUS is NIL, :LAUNCHER or :BLEND (see %KIND-BONUS); with either, a native or
 desktop application whose title holds the whole multiword TERM comes first.
 STRICT-DETAIL admits a detail text only when it holds TERM, not as a scattered
 subsequence. REVERSE-TIES keeps the order in which the Command Palette and the Run
-Launcher have always listed equal scores."
+Launcher have always listed equal scores. CONTEXT-PTYPE and CATEGORY boost
+commands matching an active hovered/focused presentation object."
   (let* ((term (string-trim '(#\Space #\Tab) term))
          (space (position #\Space term))
          (program (if space (subseq term 0 space) term))
@@ -254,13 +316,15 @@ Launcher have always listed equal scores."
                              (s1 s1)
                              (s2 (truncate s2 2)))))
             (when best
-              (push (cons (cond ((null bonus) best)
-                                ((and space (member kind '(:app :cmd :desk))
-                                      (%search-ci term (palette-item-label item)))
-                                 (+ best 1100))
-                                (t (+ best (%kind-bonus kind bonus))))
-                          item)
-                    scored))))))
+              (let ((ctx-boost (or (%context-command-boost item context-ptype category) 0)))
+                (push (cons (+ ctx-boost
+                               (cond ((null bonus) best)
+                                     ((and space (member kind '(:app :cmd :desk))
+                                           (%search-ci term (palette-item-label item)))
+                                      (+ best 1100))
+                                     (t (+ best (%kind-bonus kind bonus)))))
+                            item)
+                      scored)))))))
     (unless reverse-ties (setf scored (nreverse scored)))
     (setf scored (stable-sort scored #'> :key #'car))
     (mapcar #'cdr (if (and limit (> (length scored) limit)) (subseq scored 0 limit) scored))))
@@ -834,6 +898,18 @@ fresh. Returns NIL when generix/nyxt-bridge is not loaded or not connected."
   (setf (launcher-query app) text)
   (%refilter-launcher app))
 
+(defgeneric chooser-input-row (app field)
+  (:documentation "The horizontal strip holding the prompt, query field, optional badges, and match count.")
+  (:method ((app candidate-chooser) field)
+    (make-instance 'ui-hstack :padding 0 :children
+      (list (make-instance 'ui-label :text (chooser-prompt app))
+            field (chooser-count-label app)))))
+
+(defgeneric chooser-make-hint-label (app)
+  (:documentation "Construct the footer hint label widget for APP.")
+  (:method ((app candidate-chooser))
+    (make-instance 'ui-label :text (chooser-hint app))))
+
 (defun initialize-chooser-view (app)
   (let* ((field (chooser-field app))
          (view (make-instance 'candidate-viewport :weight 1 :children (list (chooser-rows app)))))
@@ -841,11 +917,9 @@ fresh. Returns NIL when generix/nyxt-bridge is not loaded or not connected."
     (ui-attach (ui-app-root app)
       (make-instance (chooser-panel-class app) :padding 8 :gap 5 :children
         (append (chooser-header-nodes app)
-                (list (make-instance 'ui-hstack :padding 0 :children
-                        (list (make-instance 'ui-label :text (chooser-prompt app))
-                              field (chooser-count-label app)))
+                (list (chooser-input-row app field)
                       view
-                      (setf (chooser-hint-label app) (make-instance 'ui-label :text (chooser-hint app)))))))
+                      (setf (chooser-hint-label app) (chooser-make-hint-label app))))))
     (sync-query-field app (chooser-query app))
     (refresh-candidate-rows app)
     (reveal-selection app (chooser-index app))
@@ -990,28 +1064,285 @@ starting with ~/."
   (:default-initargs :always-caret-p t :reticle-p t)
   (:documentation "The Meta-Run query: a toolkit UI-READLINE-INPUT with solid cursor and reticle."))
 
+;;; ---------------------------------------------------------------------------
+;;; Chroma Lithograph Command Matrix Styling & Zero-Cons Target Lighting Bridge
+;;; ---------------------------------------------------------------------------
+
+(defconstant +target-light-max-rects+ 32)
+
+(defvar *tier1-clear-target-lights-sym* nil)
+(defvar *tier1-add-target-light-sym* nil)
+
+(defun %tier1-clear-target-light-rects ()
+  "Safely invoke GENERIX.TIER1:CLEAR-TARGET-LIGHT-RECTS when loaded (0 B when cached)."
+  (let ((sym (or *tier1-clear-target-lights-sym*
+                 (let ((s (find-symbol "CLEAR-TARGET-LIGHT-RECTS" :generix.tier1)))
+                   (when (and s (fboundp s))
+                     (setf *tier1-clear-target-lights-sym* s))))))
+    (when (and sym (fboundp sym))
+      (funcall sym)
+      t)))
+
+(defun %tier1-add-target-light-rect (x y w h rgba)
+  "Safely invoke GENERIX.TIER1:ADD-TARGET-LIGHT-RECT when loaded (0 B when cached)."
+  (let ((sym (or *tier1-add-target-light-sym*
+                 (let ((s (find-symbol "ADD-TARGET-LIGHT-RECT" :generix.tier1)))
+                   (when (and s (fboundp s))
+                     (setf *tier1-add-target-light-sym* s))))))
+    (when (and sym (fboundp sym))
+      (funcall sym (float x 1.0f0) (float y 1.0f0) (float w 1.0f0) (float h 1.0f0) rgba)
+      t)))
+
+(defvar *slot-badge-label-cache* (make-hash-table :test #'eq)
+  "Interned SLOT: <PTYPE> strings keyed by presentation-type symbol (0 B after warmup).")
+
+(defvar *ctx-badge-label-cache* (make-hash-table :test #'eq)
+  "Interned CTX: <PTYPE> strings keyed by presentation-type symbol (0 B after warmup).")
+
+(defun %slot-badge-label (ptype)
+  (when ptype
+    (or (gethash ptype *slot-badge-label-cache*)
+        (setf (gethash ptype *slot-badge-label-cache*)
+              (format nil "SLOT: ~A" (symbol-name ptype))))))
+
+(defun %ctx-badge-label (ptype)
+  (when ptype
+    (or (gethash ptype *ctx-badge-label-cache*)
+        (setf (gethash ptype *ctx-badge-label-cache*)
+              (let ((name (symbol-name ptype)))
+                (cond
+                  ((string-equal name "DESKTOP-WINDOW") "CTX: WINDOW")
+                  ((string-equal name "DESKTOP-ACTIVITY") "CTX: ACTIVITY")
+                  ((string-equal name "PRESENTATION-OBJECT") "CTX: OBJECT")
+                  (t (format nil "CTX: ~A" (truncate-text name 14)))))))))
+
+(defparameter *litho-default-hint*
+  "Tab: category · Enter: execute · Shift+Enter: raw · Esc: close")
+
+(defparameter *litho-window-unlit-hint*
+  "Enter: jump to window · Shift+Enter: bring here · Esc: close")
+
+(defparameter *litho-window-lit-hint*
+  "1 LIVE TARGET LIT · Enter: jump to window · Shift+Enter: bring here · Esc: close")
+
+(defparameter *litho-lit-hint-table*
+  (let ((vec (make-array (1+ +target-light-max-rects+) :initial-element nil)))
+    (setf (aref vec 0) *litho-default-hint*
+          (aref vec 1) "1 LIVE TARGET LIT · Tab: category · Enter: execute · Esc: close")
+    (loop for i from 2 to +target-light-max-rects+ do
+      (setf (aref vec i)
+            (format nil "~D LIVE TARGETS LIT · Tab: category · Enter: execute · Esc: close" i)))
+    vec)
+  "Pre-allocated footer hint strings for 0..32 lit presentation targets (0 B GC).")
+
+(defun %draw-dashed-rect (canvas x y w h rgba &key (dash 4) (gap 3))
+  "Draw a crisp 1px dashed rectangular border on CANVAS with 0 B allocation."
+  (when (and (> w 1) (> h 1))
+    (let ((step (+ dash gap))
+          (x2 (+ x w))
+          (y2 (+ y h)))
+      (loop for cx = x then (+ cx step)
+            while (< cx x2)
+            for seg = (min dash (- x2 cx)) do
+              (canvas-fill-rect canvas cx y seg 1 rgba)
+              (canvas-fill-rect canvas cx (1- y2) seg 1 rgba))
+      (loop for cy = y then (+ cy step)
+            while (< cy y2)
+            for seg = (min dash (- y2 cy)) do
+              (canvas-fill-rect canvas x cy 1 seg rgba)
+              (canvas-fill-rect canvas (1- x2) cy 1 seg rgba)))))
+
+(defclass meta-run-prompt-label (ui-label) ()
+  (:documentation "Command Matrix prompt: 'Run' in Motif themes, bold vermilion 'λ >' in Litho."))
+
+(defmethod ui-measure ((n meta-run-prompt-label) w h)
+  (declare (ignore w h))
+  (if (litho-theme-p (active-theme))
+      (values (+ 12 (measure-text "λ >" :font :mono-bold)) (ui-control-height))
+      (call-next-method)))
+
+(defmethod ui-render ((n meta-run-prompt-label) canvas theme root)
+  (if (litho-theme-p theme)
+      (let* ((x (ui-draw-x n root))
+             (y (ui-draw-y n root))
+             (h (ui-h n)))
+        (multiple-value-bind (_cw ch _asc) (generix.canvas:font-metrics :font :mono-bold)
+          (declare (ignore _cw _asc))
+          (canvas-draw-text canvas "λ >" (+ x 4) (+ y (max 1 (floor (- h ch) 2)))
+                            (theme-signal-accent theme) :font :mono-bold)))
+      (call-next-method)))
+
+(defclass meta-run-slot-badge (ui-label)
+  ((app :initarg :app :reader badge-app)
+   (ptype :initarg :ptype :initform nil :accessor badge-ptype))
+  (:default-initargs :font :mono-small :visible-p nil)
+  (:documentation "Live dashed/framed SLOT: <PTYPE> presentation-type badge in the Litho Command Matrix."))
+
+(defmethod ui-measure ((badge meta-run-slot-badge) w h)
+  (declare (ignore w h))
+  (let ((text (ui-label-text badge)))
+    (values (if (plusp (length text))
+                (+ 18 (measure-text text :font :mono-small))
+                0)
+            (ui-control-height))))
+
+(defmethod ui-render ((badge meta-run-slot-badge) canvas theme root)
+  (when (and (litho-theme-p theme) (plusp (length (ui-label-text badge))))
+    (let* ((x (ui-draw-x badge root))
+           (y (ui-draw-y badge root))
+           (w (ui-w badge))
+           (h (ui-h badge))
+           (ptype (badge-ptype badge))
+           (accent (theme-presentation-accent theme (or ptype 'presentation-object)))
+           (fg (bevel-ramp-fg (theme-chrome-ramp theme))))
+      (canvas-fill-rect canvas x y w h (theme-surface-2 theme))
+      (%draw-dashed-rect canvas x y w h accent :dash 4 :gap 3)
+      (when (and (> w 8) (> h 4))
+        (canvas-fill-rect canvas (+ x 3) (+ y 3) 3 (- h 6) accent))
+      (multiple-value-bind (_cw ch _asc) (generix.canvas:font-metrics :font :mono-small)
+        (declare (ignore _cw _asc))
+        (with-widget-clip (canvas (+ x 8) y (max 0 (- w 12)) h)
+          (canvas-draw-text canvas (ui-label-text badge)
+                            (+ x 10) (+ y (max 1 (floor (- h ch) 2)))
+                            fg :font :mono-small))))))
+
+(defclass meta-run-context-badge (ui-label)
+  ((app :initarg :app :reader badge-app)
+   (ptype :initarg :ptype :initform nil :accessor badge-ptype))
+  (:default-initargs :font :mono-small :visible-p nil)
+  (:documentation "Subtle presentation context badge when Meta-Run opens over a hovered object or focused window."))
+
+(defmethod ui-measure ((badge meta-run-context-badge) w h)
+  (declare (ignore w h))
+  (let ((text (ui-label-text badge)))
+    (values (if (plusp (length text))
+                (+ 18 (measure-text text :font :mono-small))
+                0)
+            (ui-control-height))))
+
+(defmethod ui-render ((badge meta-run-context-badge) canvas theme root)
+  (when (and (litho-theme-p theme) (plusp (length (ui-label-text badge))))
+    (let* ((x (ui-draw-x badge root))
+           (y (ui-draw-y badge root))
+           (w (ui-w badge))
+           (h (ui-h badge))
+           (ptype (badge-ptype badge))
+           (accent (theme-presentation-accent theme (or ptype 'presentation-object)))
+           (fg (theme-muted-fg theme)))
+      (canvas-fill-rect canvas x y w h (theme-surface-2 theme))
+      (when (and (> w 1) (> h 1))
+        (canvas-stroke-rect canvas x y w h 1 (theme-rule-muted theme)))
+      (when (and (> w 10) (> h 6))
+        (canvas-fill-rect canvas (+ x 4) (+ y (floor (- h 4) 2)) 4 4 accent))
+      (multiple-value-bind (_cw ch _asc) (generix.canvas:font-metrics :font :mono-small)
+        (declare (ignore _cw _asc))
+        (with-widget-clip (canvas (+ x 10) y (max 0 (- w 14)) h)
+          (canvas-draw-text canvas (ui-label-text badge)
+                            (+ x 11) (+ y (max 1 (floor (- h ch) 2)))
+                            fg :font :mono-small))))))
+
+(defclass meta-run-input-strip (ui-hstack) ()
+  (:documentation "Meta-Run query strip: plain UI-HSTACK in Motif, surface-0 strip with 2px hairline rule in Litho."))
+
+(defmethod ui-measure ((strip meta-run-input-strip) w h)
+  (if (litho-theme-p (active-theme))
+      (multiple-value-bind (cw ch) (call-next-method strip (max 0 (- w 12)) (max 0 (- h 10)))
+        (values (+ cw 12) (+ ch 10)))
+      (call-next-method)))
+
+(defmethod ui-layout ((strip meta-run-input-strip) x y w h)
+  (if (litho-theme-p (active-theme))
+      (call-next-method strip (+ x 6) (+ y 4) (max 0 (- w 12)) (max 0 (- h 10)))
+      (call-next-method)))
+
+(defmethod ui-render ((strip meta-run-input-strip) canvas theme root)
+  (when (litho-theme-p theme)
+    (let ((x (ui-draw-x strip root))
+          (y (ui-draw-y strip root))
+          (w (ui-w strip))
+          (h (ui-h strip)))
+      (canvas-fill-rect canvas x y w h (theme-surface-0 theme))
+      (when (and (> w 0) (>= h 2))
+        (canvas-fill-rect canvas x (+ y h -2) w 2 (theme-hairline theme)))))
+  (call-next-method))
+
+(defclass meta-run-hint-label (ui-label)
+  ((app :initarg :app :reader hint-label-app))
+  (:documentation "Meta-Run footer hint bar: plain UI-LABEL in Motif, surface-0 bar with live target status in Litho."))
+
+(defmethod ui-measure ((n meta-run-hint-label) w h)
+  (declare (ignore w h))
+  (if (litho-theme-p (active-theme))
+      (values 0 (max 22 (+ (ui-control-height) 2)))
+      (call-next-method)))
+
 ;;; The dialog
 
 (defclass meta-run-app (candidate-chooser)
-  ((field          :initform (make-instance 'meta-run-field :weight 1))
-   (query          :initform ""  :accessor meta-run-query :reader chooser-query)
-   (all-items      :initform nil :accessor %meta-run-all-items)
-   (results        :initform nil :accessor meta-run-results :reader chooser-results)
-   (selected-index :initform 0   :accessor meta-run-selected-index :reader chooser-index)
-   (category       :initform :all :reader meta-run-category)
-   (chips          :initform nil :accessor %meta-run-chips)
-   (display-name   :initform ""  :accessor %meta-run-display-name)
-   (xdisplay-name  :initform ""  :accessor %meta-run-xdisplay-name))
+  ((field            :initform (make-instance 'meta-run-field :weight 1))
+   (query            :initform ""  :accessor meta-run-query :reader chooser-query)
+   (all-items        :initform nil :accessor %meta-run-all-items)
+   (results          :initform nil :accessor meta-run-results :reader chooser-results)
+   (selected-index   :initform 0   :accessor meta-run-selected-index :reader chooser-index)
+   (category         :initform :all :reader meta-run-category)
+   (chips            :initform nil :accessor %meta-run-chips)
+   (display-name     :initform ""  :accessor %meta-run-display-name)
+   (xdisplay-name    :initform ""  :accessor %meta-run-xdisplay-name)
+   (lit-target-count :initform 0   :accessor meta-run-lit-target-count)
+   (target-ptype     :initform nil :accessor meta-run-target-ptype)
+   (context-object   :initform nil :reader meta-run-context-object)
+   (context-ptype    :initform nil :reader meta-run-context-ptype)
+   (context-badge    :initform nil :accessor %meta-run-context-badge)
+   (slot-badge       :initform nil :accessor %meta-run-slot-badge)
+   (litho-hint-text  :initform *litho-default-hint* :accessor %meta-run-litho-hint-text))
   (:documentation "Meta-Run: the unified fuzzy dialog for applications and PATH
 executables, commands, open windows and buffers, files, Nyxt tabs and bookmarks,
 and Lisp documentation. The query's prefix character selects the category; the
-chips above the query show it and change it."))
+chips above the query show it and change it. Under Chroma Lithograph themes it
+anchors above the bottom Instrument Plinth as the Command Matrix with live
+presentation Target Lighting."))
+
+(defmethod ui-render ((n meta-run-hint-label) canvas theme root)
+  (if (litho-theme-p theme)
+      (let* ((x (ui-draw-x n root))
+             (y (ui-draw-y n root))
+             (w (ui-w n))
+             (h (ui-h n))
+             (app (hint-label-app n))
+             (lit (and app (meta-run-lit-target-count app)))
+             (lit-p (and lit (plusp lit)))
+             (text (ui-label-text n)))
+        (canvas-fill-rect canvas x y w h (theme-surface-0 theme))
+        (when (and (> w 0) (> h 0))
+          (canvas-fill-rect canvas x y w 1 (theme-rule-muted theme)))
+        (when (and lit-p (> w 14) (> h 6))
+          (canvas-fill-rect canvas (+ x 6) (+ y (floor (- h 5) 2)) 5 5 (theme-signal-accent theme)))
+        (multiple-value-bind (_cw ch _asc) (generix.canvas:font-metrics :font :mono-small)
+          (declare (ignore _cw _asc))
+          (let ((tx (+ x (if lit-p 16 6))))
+            (with-widget-clip (canvas tx (+ y 1) (max 0 (- (+ x w) tx 6)) (max 0 (- h 1)))
+              (canvas-draw-text canvas text tx (+ y (max 2 (floor (- h ch) 2)))
+                                (theme-muted-fg theme) :font :mono-small)))))
+      (call-next-method)))
 
 (defmethod app-title ((app meta-run-app))
   (declare (ignore app))
   "Meta-Run")
 
 (defmethod chooser-prompt ((app meta-run-app)) "Run")
+
+(defmethod chooser-input-row ((app meta-run-app) field)
+  (let ((prompt (make-instance 'meta-run-prompt-label :text (chooser-prompt app)))
+        (ctx-badge (make-instance 'meta-run-context-badge :app app :visible-p nil))
+        (slot-badge (make-instance 'meta-run-slot-badge :app app :visible-p nil)))
+    (setf (%meta-run-context-badge app) ctx-badge
+          (%meta-run-slot-badge app) slot-badge)
+    (make-instance 'meta-run-input-strip :padding 0 :children
+      (list prompt field ctx-badge slot-badge (chooser-count-label app)))))
+
+(defmethod chooser-make-hint-label ((app meta-run-app))
+  (make-instance 'meta-run-hint-label :app app :text (chooser-hint app)))
+
 (defun window-candidate-p (item)
   (and item (or (eq :win (palette-item-kind item))
                 (and (eq :buf (palette-item-kind item))
@@ -1024,9 +1355,11 @@ chips above the query show it and change it."))
             ((and (typep obj 'surface-entry) (surface-entry-active-p obj)) obj)))))
 
 (defmethod chooser-hint ((app meta-run-app))
-  (if (window-candidate-p (nth (meta-run-selected-index app) (meta-run-results app)))
-      "Enter  Jump to Window   Shift+Enter  Bring Here   Esc  Close"
-      "! Apps   > Cmds   # Wins   @ Files   % Nyxt   ? Docs      Tab  Filter    Enter  Run    Shift+Enter  Run as typed    Esc  Close"))
+  (if (litho-theme-p (active-theme))
+      (%meta-run-litho-hint-text app)
+      (if (window-candidate-p (nth (meta-run-selected-index app) (meta-run-results app)))
+          "Enter  Jump to Window   Shift+Enter  Bring Here   Esc  Close"
+          "! Apps   > Cmds   # Wins   @ Files   % Nyxt   ? Docs      Tab  Filter    Enter  Run    Shift+Enter  Run as typed    Esc  Close")))
 
 (defun sync-meta-run-hint (app)
   (let ((label (or (chooser-hint-label app)
@@ -1036,6 +1369,141 @@ chips above the query show it and change it."))
         (text (chooser-hint app)))
     (when (and label (not (equal (ui-label-text label) text)))
       (setf (ui-label-text label) text))))
+
+(defun %sync-meta-run-badges (app litho-p target-ptype)
+  "Update the Litho SLOT: <PTYPE> and CTX: <PTYPE> badges without needless invalidation."
+  (let ((slot-badge (%meta-run-slot-badge app)))
+    (when slot-badge
+      (let* ((show-p (and litho-p (not (null target-ptype))))
+             (label (if show-p (or (%slot-badge-label target-ptype) "") "")))
+        (unless (eq (badge-ptype slot-badge) target-ptype)
+          (setf (badge-ptype slot-badge) target-ptype)
+          (ui-invalidate slot-badge))
+        (unless (equal (ui-label-text slot-badge) label)
+          (setf (ui-label-text slot-badge) label))
+        (unless (eq (ui-visible-p slot-badge) show-p)
+          (setf (ui-visible-p slot-badge) show-p)))))
+  (let ((ctx-badge (%meta-run-context-badge app)))
+    (when ctx-badge
+      (let* ((ctx-ptype (meta-run-context-ptype app))
+             (show-p (and litho-p (not (null ctx-ptype))))
+             (label (if show-p (or (%ctx-badge-label ctx-ptype) "") "")))
+        (unless (eq (badge-ptype ctx-badge) ctx-ptype)
+          (setf (badge-ptype ctx-badge) ctx-ptype)
+          (ui-invalidate ctx-badge))
+        (unless (equal (ui-label-text ctx-badge) label)
+          (setf (ui-label-text ctx-badge) label))
+        (unless (eq (ui-visible-p ctx-badge) show-p)
+          (setf (ui-visible-p ctx-badge) show-p))))))
+
+(defun meta-run-clear-target-lighting (app &optional engine)
+  "Clear all live Tier-1 presentation target-lighting rects and reset APP's lit count."
+  (%tier1-clear-target-light-rects)
+  (let* ((old-count (if (typep app 'meta-run-app) (meta-run-lit-target-count app) 0))
+         (eng (or engine (and (typep app 'candidate-chooser) (chooser-engine app))
+                  (and generix.session:*active-session*
+                       (generix.session:session-engine generix.session:*active-session*)))))
+    (when (typep app 'meta-run-app)
+      (setf (meta-run-lit-target-count app) 0
+            (%meta-run-litho-hint-text app) *litho-default-hint*))
+    (when (and eng (plusp old-count))
+      (engine-mark-dirty eng))
+    0))
+
+(defun %emit-front-panel-box-lights (eng fp predicate accent count)
+  "Emit target-light rects for Front Panel hit-boxes satisfying PREDICATE (up to cap).
+Handles both screen-space hit-boxes (from PAINT-FRONT-PANEL) and panel-local coords."
+  (when (and fp (< count +target-light-max-rects+))
+    (let* ((fp-rect (and eng (engine-front-panel-rect eng)))
+           (fp-x (if fp-rect (truncate (aref fp-rect 0)) 0))
+           (fp-y (if fp-rect (truncate (aref fp-rect 1)) 0))
+           (fp-h (if fp-rect (truncate (aref fp-rect 3)) 0)))
+      (dolist (box (generix.front-panel:front-panel-hit-boxes fp))
+        (when (>= count +target-light-max-rects+)
+          (return))
+        (when (funcall predicate box)
+          (let* ((bx (presentation-box-x box))
+                 (by (presentation-box-y box))
+                 (bw (presentation-box-w box))
+                 (bh (presentation-box-h box))
+                 (local-p (and (plusp fp-h) (plusp fp-y) (>= by 0) (< by fp-h) (< by fp-y)))
+                 (sx (if local-p (+ fp-x bx) bx))
+                 (sy (if local-p (+ fp-y by) by)))
+            (when (and (plusp bw) (plusp bh))
+              (%tier1-add-target-light-rect sx sy bw bh accent)
+              (incf count)))))))
+  count)
+
+(defun %emit-visible-window-lights (eng accent count)
+  "Emit target-light rects for all visible non-chooser windows on the current Activity."
+  (when (and eng (< count +target-light-max-rects+))
+    (dolist (surf (engine-list-active-surfaces eng))
+      (when (>= count +target-light-max-rects+)
+        (return))
+      (unless (member (surface-entry-app-id surf) *chooser-app-ids* :test #'string=)
+        (let ((w (surface-entry-width surf))
+              (h (surface-visible-height surf)))
+          (when (and (surface-entry-active-p surf) (plusp w) (plusp h))
+            (%tier1-add-target-light-rect (surface-entry-x surf) (surface-entry-y surf) w h accent)
+            (incf count))))))
+  count)
+
+(defun meta-run-update-target-lighting (app)
+  "Refresh live desktop Presentation Target Lighting rects for APP's highlighted candidate.
+Active only under LITHO-THEME-P; returns the count of lit desktop targets."
+  (let* ((theme (active-theme))
+         (litho-p (litho-theme-p theme))
+         (eng (chooser-engine app))
+         (old-count (meta-run-lit-target-count app))
+         (results (meta-run-results app))
+         (index (meta-run-selected-index app))
+         (selected (and results (< index (length results)) (nth index results)))
+         (win-cand-p (window-candidate-p selected))
+         (cmd-ptype (%candidate-target-ptype selected))
+         (effective-ptype (or cmd-ptype (and win-cand-p 'desktop-window)))
+         (count 0))
+    (%tier1-clear-target-light-rects)
+    (setf (meta-run-target-ptype app) effective-ptype)
+    (%sync-meta-run-badges app litho-p effective-ptype)
+    (when (and litho-p eng selected)
+      (let* ((accent (theme-signal-accent theme))
+             (fp (and generix.session:*active-session*
+                      (generix.session:session-front-panel generix.session:*active-session*))))
+        (cond
+          (win-cand-p
+           (let ((surf (candidate-window-entry eng selected)))
+             (when (and surf
+                        (surface-entry-active-p surf)
+                        (eq (surface-entry-activity surf) (engine-active-activity eng))
+                        (not (member (surface-entry-app-id surf) *chooser-app-ids* :test #'string=)))
+               (let ((w (surface-entry-width surf))
+                     (h (surface-visible-height surf)))
+                 (when (and (plusp w) (plusp h))
+                   (%tier1-add-target-light-rect (surface-entry-x surf) (surface-entry-y surf) w h accent)
+                   (setf count 1))))))
+          ((and cmd-ptype (presentation-subtypep cmd-ptype 'desktop-window))
+           (setf count (%emit-visible-window-lights eng accent count)))
+          ((and cmd-ptype (presentation-subtypep cmd-ptype 'desktop-activity))
+           (setf count (%emit-front-panel-box-lights
+                        eng fp (lambda (box) (eq (presentation-box-ptype box) 'desktop-activity))
+                        accent count)))
+          ((eq cmd-ptype 'presentation-object)
+           (setf count (%emit-visible-window-lights eng accent count))
+           (setf count (%emit-front-panel-box-lights eng fp (constantly t) accent count)))
+          (cmd-ptype
+           (setf count (%emit-front-panel-box-lights
+                        eng fp (lambda (box)
+                                 (let ((bptype (presentation-box-ptype box)))
+                                   (and bptype (presentation-subtypep bptype cmd-ptype))))
+                        accent count))))))
+    (setf (meta-run-lit-target-count app) count
+          (%meta-run-litho-hint-text app)
+          (cond
+            (win-cand-p (if (plusp count) *litho-window-lit-hint* *litho-window-unlit-hint*))
+            (t (aref *litho-lit-hint-table* (min count +target-light-max-rects+)))))
+    (when (and eng (or (plusp count) (plusp old-count)))
+      (engine-mark-dirty eng))
+    count))
 
 (defmethod chooser-empty-text ((app meta-run-app))
   (if (member (meta-run-category app) '(:all :apps))
@@ -1050,18 +1518,23 @@ chips above the query show it and change it."))
     (setf (meta-run-results app)
           (%rank-candidates (%meta-run-all-items app) term
                             :kinds (fourth (assoc category *meta-run-categories*))
-                            :bonus :blend :strict-detail t :limit *meta-run-result-limit*)
+                            :bonus :blend :strict-detail t :limit *meta-run-result-limit*
+                            :context-ptype (meta-run-context-ptype app)
+                            :category category)
           (meta-run-selected-index app) 0)))
 
 (defmethod select-candidate ((app meta-run-app) index)
   (setf (meta-run-selected-index app) index))
 (defmethod (setf meta-run-results) :after (items (app meta-run-app))
-  "Refresh the retained rows and their contextual keyboard hint."
+  "Refresh the retained rows, target lighting, and contextual keyboard hint."
+  (declare (ignore items))
   (refresh-candidate-rows app)
+  (meta-run-update-target-lighting app)
   (sync-meta-run-hint app))
 (defmethod (setf meta-run-selected-index) :after (index (app meta-run-app))
-  "Reveal the selected row and update its keyboard hint."
+  "Reveal the selected row, update target lighting, and refresh the keyboard hint."
   (reveal-selection app index)
+  (meta-run-update-target-lighting app)
   (sync-meta-run-hint app))
 (defmethod (setf meta-run-query) :after (text (app meta-run-app))
   (sync-query-field app text))
@@ -1103,7 +1576,16 @@ The category lives in the query's prefix character, so this rewrites the query."
 
 (defclass meta-run-panel (ui-chooser-panel) ()
   (:documentation "The body of the Meta-Run dialog: a machined slab on which the
-header bar casts its shadow."))
+header bar casts its shadow, or a framed architectural Command Matrix under Litho."))
+
+(defmethod ui-render :after ((panel meta-run-panel) canvas theme root)
+  (when (litho-theme-p theme)
+    (let ((x (ui-draw-x panel root))
+          (y (ui-draw-y panel root))
+          (w (ui-w panel))
+          (h (ui-h panel)))
+      (when (and (> w 2) (> h 2))
+        (canvas-stroke-rect canvas x y w h 2 (theme-hairline theme))))))
 
 (defmethod chooser-panel-class ((app meta-run-app)) 'meta-run-panel)
 
@@ -1122,12 +1604,33 @@ header bar casts its shadow."))
     (setf (%meta-run-chips app) chips)
     (list (make-instance 'meta-run-header :children chips))))
 
-(defun meta-run-refresh-candidates (app engine &key editor-app (query ""))
+(defun %resolve-meta-run-context-object (engine)
+  "Determine the active presentation context object when Meta-Run opens:
+prefer the Front Panel's hovered presentation object, falling back to the
+currently focused non-chooser desktop window."
+  (let* ((session generix.session:*active-session*)
+         (fp (and session (generix.session:session-front-panel session)))
+         (hovered (and fp (generix.front-panel:front-panel-hovered-obj fp))))
+    (or hovered
+        (when engine
+          (let* ((fid (engine-focused-surface-id engine))
+                 (surf (and (/= fid +hal-handle-null+)
+                            (generix.tier1::%find-surface-entry engine fid))))
+            (when (and surf
+                       (surface-entry-active-p surf)
+                       (not (member (surface-entry-app-id surf) *chooser-app-ids* :test #'string=)))
+              surf))))))
+
+(defun meta-run-refresh-candidates (app engine &key editor-app (query "") (context-object nil context-object-p))
   "Collect Meta-Run's candidates from every source and show the matches for QUERY.
 Nyxt candidates come from the bridge's cache alone; see %NYXT-ITEMS."
   (multiple-value-bind (disp xdisp) (%engine-displays engine)
-    (let ((desktop (%desktop-app-items disp xdisp)))
+    (let* ((desktop (%desktop-app-items disp xdisp))
+           (ctx-obj (if context-object-p context-object (%resolve-meta-run-context-object engine)))
+           (ctx-ptype (%object-presentation-type ctx-obj engine)))
       (setf (chooser-engine app) engine
+            (slot-value app 'context-object) ctx-obj
+            (slot-value app 'context-ptype) ctx-ptype
             (%meta-run-display-name app) (or disp "")
             (%meta-run-xdisplay-name app) (or xdisp "")
             (%meta-run-all-items app)
@@ -1159,9 +1662,23 @@ Nyxt candidates come from the bridge's cache alone; see %NYXT-ITEMS."
   "Return true when WIN is a live native Meta-Run dialog, even before its first paint."
   (and (native-window-live-p win) (typep (native-window-app win) 'meta-run-app)))
 
+(defmethod app-window-closing :before ((app meta-run-app) win)
+  (declare (ignore win))
+  (meta-run-clear-target-lighting app (chooser-engine app)))
+
+(defmethod app-render :before ((app meta-run-app) pane)
+  (let ((win (pane-ctx-window pane))
+        (eng (pane-ctx-engine pane)))
+    (when (and win eng)
+      (unless (= (surface-entry-id (window-entry win))
+                 (engine-focused-surface-id eng))
+        (when (plusp (meta-run-lit-target-count app))
+          (meta-run-clear-target-lighting app eng))))))
+
 (defun dismiss-meta-run (win eng)
   (when (and (meta-run-window-p win) generix.session:*active-session*
              (eq eng (generix.session:session-engine generix.session:*active-session*)))
+    (meta-run-clear-target-lighting (native-window-app win) eng)
     (backend-set-input-grab (engine-backend eng) +hal-grab-none+)
     (invoke-command 'close-window (window-entry win))
     (unless (native-window-live-p win)
@@ -1293,29 +1810,44 @@ session."
       (cond
         (win (edit-query (native-window-app win) query))
         (t
-         (setf win (let ((*window-mapped-hook* nil)) (launch-application 'meta-run eng))
-               *meta-run-window* win)
-         (push win (generix.session:session-native-windows session))
-         (let* ((entry (window-entry win))
-                (out (engine-find-output eng (surface-entry-output-id entry)))
-                (out-w (if out (output-entry-width out) (engine-output-width eng)))
-                (out-h (if out (output-entry-height out) (engine-output-height eng)))
-                (fw (min 820 (max 520 (truncate (* out-w 56) 100))))
-                (fh (min 460 (max 300 (truncate (* out-h 58) 100))))
-                (fx (max 16 (truncate (- out-w fw) 2)))
-                (fy (max 44 (truncate (- out-h fh) 5)))
-                (editor (generix.session:session-editor-win session)))
-           (engine-set-floating eng (surface-entry-id entry) t
-                                :x (+ fx (if out (output-entry-x out) 0))
-                                :y (+ fy (if out (output-entry-y out) 0)) :width fw :height fh)
-           ;; Modal placement is a launch default. Apply map policy once, after it.
-           (when *window-mapped-hook* (funcall *window-mapped-hook* eng entry))
-           (unless (eq (surface-entry-activity entry) (engine-active-activity eng))
-             (engine-set-activity eng (surface-entry-activity entry)))
-           (meta-run-refresh-candidates (native-window-app win) eng
-                                        :editor-app (and (native-window-live-p editor)
-                                                         (native-window-app editor))
-                                        :query query))))
+         ;; Capture hovered presentation object or focused window BEFORE launching Meta-Run.
+         (let ((ctx-obj (%resolve-meta-run-context-object eng)))
+           (setf win (let ((*window-mapped-hook* nil)) (launch-application 'meta-run eng))
+                 *meta-run-window* win)
+           (push win (generix.session:session-native-windows session))
+           (let* ((entry (window-entry win))
+                  (out (engine-find-output eng (surface-entry-output-id entry)))
+                  (out-w (if out (output-entry-width out) (engine-output-width eng)))
+                  (out-h (if out (output-entry-height out) (engine-output-height eng)))
+                  (litho-p (litho-theme-p (active-theme)))
+                  (fp-rect (engine-front-panel-rect eng))
+                  (fp-rect-h (if fp-rect (truncate (aref fp-rect 3)) 0))
+                  (fp-h (if (plusp fp-rect-h) fp-rect-h 64))
+                  (fw (if litho-p
+                          (max 560 (min 1080 (- out-w 28)))
+                          (min 820 (max 520 (truncate (* out-w 56) 100)))))
+                  (fh (if litho-p
+                          (max 240 (min 310 (truncate (* out-h 36) 100)))
+                          (min 460 (max 300 (truncate (* out-h 58) 100)))))
+                  (fx (if litho-p
+                          (max 0 (floor (- out-w fw) 2))
+                          (max 16 (truncate (- out-w fw) 2))))
+                  (fy (if litho-p
+                          (max 40 (- out-h fh fp-h 10))
+                          (max 44 (truncate (- out-h fh) 5))))
+                  (editor (generix.session:session-editor-win session)))
+             (engine-set-floating eng (surface-entry-id entry) t
+                                  :x (+ fx (if out (output-entry-x out) 0))
+                                  :y (+ fy (if out (output-entry-y out) 0)) :width fw :height fh)
+             ;; Modal placement is a launch default. Apply map policy once, after it.
+             (when *window-mapped-hook* (funcall *window-mapped-hook* eng entry))
+             (unless (eq (surface-entry-activity entry) (engine-active-activity eng))
+               (engine-set-activity eng (surface-entry-activity entry)))
+             (meta-run-refresh-candidates (native-window-app win) eng
+                                          :editor-app (and (native-window-live-p editor)
+                                                           (native-window-app editor))
+                                          :query query
+                                          :context-object ctx-obj)))))
       (invoke-command 'focus-window (window-entry win))
       win)))
 
