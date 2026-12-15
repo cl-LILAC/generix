@@ -407,7 +407,7 @@ symbol table via CHROMA-ANNOTATE-SYMBOL, update APP status message, and return t
                       :reader %sb-btn-x)
    (btn-w             :initform (make-array +sb-max-buttons+ :element-type 'fixnum :initial-element 0)
                       :reader %sb-btn-w))
-  (:default-initargs :focusable-p nil :min-w 240 :min-h 54 :max-h 60 :weight 0)
+  (:default-initargs :focusable-p nil :min-w 240 :min-h 54 :weight 0)
   (:documentation "Compact two-line contextual LCD selection action strip placed beneath the LCD.
 Displays selected object badge, live ROM provenance, and contextual action buttons with 0 B idle render."))
 

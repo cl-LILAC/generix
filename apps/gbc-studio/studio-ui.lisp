@@ -535,7 +535,7 @@
 ;;; ---------------------------------------------------------------------------
 
 (defclass ui-gbc-vsep (ui-node) ()
-  (:default-initargs :min-w 6 :max-w 6 :min-h 18)
+  (:default-initargs :min-w 6 :min-h 18 :weight 0)
   (:documentation "Zero-alloc vertical Motif groove divider for Option A grouped toolbar."))
 
 (defmethod ui-render ((n ui-gbc-vsep) c theme root)

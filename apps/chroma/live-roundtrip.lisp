@@ -635,7 +635,7 @@ to the Generix Agent Bus. Returns the packet plist."
    (cached-prov-ref  :initform :unset    :accessor %cb-cached-prov-ref)
    (cached-prov-str  :initform "LIVE"    :accessor %cb-cached-prov-str)
    (cached-prov-kind :initform :live     :accessor %cb-cached-prov-kind))
-  (:default-initargs :focusable-p t :min-w 340 :min-h 32 :max-h 34)
+  (:default-initargs :focusable-p t :min-w 340 :min-h 32 :weight 0)
   (:documentation "Compact single-row Motif commit bar for SPR/PAL live round-trip (0 B idle)."))
 
 (defun %cb-compute-prov-label (prov)
