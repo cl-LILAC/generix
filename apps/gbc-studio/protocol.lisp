@@ -474,6 +474,8 @@
                 :accessor %mock-cpu)
    (bus         :initform (make-array #x10000 :element-type '(unsigned-byte 8) :initial-element 0)
                 :accessor %mock-bus)
+   (rom         :initform (make-array #x8000 :element-type '(unsigned-byte 8) :initial-element 0)
+                :accessor %mock-rom)
    (vram        :initform (make-array #x4000 :element-type '(unsigned-byte 8) :initial-element 0)
                 :accessor %mock-vram)
    (wram        :initform (make-array #x8000 :element-type '(unsigned-byte 8) :initial-element 0)
@@ -499,9 +501,11 @@
         (bgp (%mock-bgp m))
         (obp (%mock-obp m)))
     ;; Small looping SM83 program at $0100: NOP; INC A; LD ($C000),A; JR -6
-    (let ((code #(#x00 #x3C #xEA #x00 #xC0 #x18 #xF9)))
+    (let ((code #(#x00 #x3C #xEA #x00 #xC0 #x18 #xF9))
+          (rom (%mock-rom m)))
       (loop for i from 0 below (length code)
-            do (setf (aref bus (+ #x0100 i)) (aref code i))))
+            do (setf (aref bus (+ #x0100 i)) (aref code i)
+                     (aref rom (+ #x0100 i)) (aref code i))))
     ;; Seed 8 BG + 8 OBJ CGB palettes (RGB555 little-endian)
     (let ((pal-colors #(#x7FFF #x5AD6 #x294A #x0842
                         #x7FFF #x03FF #x027F #x001F
@@ -582,7 +586,12 @@
     (gbc-load-rom-octets m bytes :title (pathname-name p))))
 
 (defmethod gbc-load-rom-octets ((m mock-gbc-machine) octets &key title)
-  (let ((n (min (length octets) #x8000)))
+  (let* ((len (length octets))
+         (rom-len (max #x8000 len))
+         (rom (make-array rom-len :element-type '(unsigned-byte 8) :initial-element #xFF))
+         (n (min len #x8000)))
+    (replace rom octets :end1 len :end2 len)
+    (setf (%mock-rom m) rom)
     (replace (%mock-bus m) octets :end1 n :end2 n)
     (setf (gbc-rom-title m)
           (or title
@@ -695,6 +704,8 @@
   (let ((a (logand address #xFFFF))
         (v (logand value #xFF)))
     (setf (aref (%mock-bus m) a) v)
+    (when (< a (length (%mock-rom m)))
+      (setf (aref (%mock-rom m) a) v))
     (when (<= #xFE00 a #xFE9F)
       (setf (aref (%mock-oam m) (- a #xFE00)) v))
     (when (<= #xC000 a #xDFFF)
@@ -744,7 +755,7 @@
 (defun %mock-region-vec (m region)
   (ecase region
     (:bus (%mock-bus m))
-    (:rom (%mock-bus m))
+    (:rom (%mock-rom m))
     (:wram (%mock-wram m))
     (:vram (%mock-vram m))
     (:oam (%mock-oam m))
@@ -758,7 +769,6 @@
   (case region
     (:hram 127)
     (:io 128)
-    (:rom #x8000)
     (otherwise (length (%mock-region-vec m region)))))
 
 (defmethod gbc-read-region ((m mock-gbc-machine) region offset length)
@@ -776,6 +786,9 @@
          (max-len (max 0 (- (gbc-region-size m region) offset)))
          (n (min (length octets) max-len)))
     (replace vec octets :start1 (+ base offset) :end1 (+ base offset n) :end2 n)
+    (when (and (eq region :rom) (< offset #x8000))
+      (let ((bn (min n (- #x8000 offset))))
+        (replace (%mock-bus m) octets :start1 offset :end1 (+ offset bn) :end2 bn)))
     n))
 
 (defmethod gbc-framebuffer-octets ((m mock-gbc-machine))

@@ -69,9 +69,9 @@
 
 (defun %read-file-text (path)
   (with-open-file (in path :direction :input :external-format :utf-8)
-    (let ((buf (make-string (file-length in))))
-      (read-sequence buf in)
-      buf)))
+    (let* ((buf (make-string (file-length in)))
+           (n (read-sequence buf in)))
+      (subseq buf 0 n))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 1. Scaffold Templates Registry & Generator
