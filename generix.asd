@@ -265,6 +265,10 @@
                  (:file "studio-bridge")
                  (:file "uge-audition")
                  (:file "visual-editors")
+                 (:file "maker-editors")
+                 (:file "sfx-uge-deck")
+                 (:file "cart-workflow")
+                 (:file "data-inspector")
                  (:file "scenarios")
                  (:file "semantic-debug")))))
 

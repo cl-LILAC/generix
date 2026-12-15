@@ -59,10 +59,11 @@
   "Read and evaluate exported CHROMA Lisp CODE-STR inside a fresh CHROMA-PROGRAM."
   (let* ((*package* (find-package :generix.chroma))
          (*read-eval* nil)
-         (form (read-from-string code-str)))
-    (with-chroma-program (p "W5-EXPORT-ROUNDTRIP")
-      (let ((res (multiple-value-list (eval form))))
-        (values p res)))))
+         (form (read-from-string code-str))
+         (res nil))
+    (let ((p (with-chroma-program (prog "W5-EXPORT-ROUNDTRIP")
+               (setf res (multiple-value-list (eval form))))))
+      (values p res))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 1. Metasprite Editor: 8x8 / 8x16 / 16x16, Animation Frames, Hitbox & Export
@@ -77,12 +78,13 @@
                             :tile-base 10
                             :vram-bank 0
                             :live-patch-p t))
-         (canvas (cvs:make-rgba-canvas 460 340))
-         (theme (th:active-theme)))
-    (unwind-protect
-        (progn
-          (ui:ui-layout ed 0 0 460 340)
-          (ui:ui-render ed canvas theme ed)
+          (canvas (cvs:make-rgba-canvas 460 340))
+          (root (make-instance 'ui:ui-root))
+          (theme (th:active-theme)))
+     (unwind-protect
+         (progn
+           (ui:ui-layout ed 0 0 460 340)
+           (ui:ui-render ed canvas theme root)
 
           ;; 1. Default :16x16 mode painting across all 4 quadrants + live VRAM patch
           (multiple-value-bind (gx gy cell sw sh)
@@ -197,12 +199,13 @@
                             :layout-name "sector-map"
                             :map-base #x9800
                             :live-patch-p t))
-         (canvas (cvs:make-rgba-canvas 460 380))
-         (theme (th:active-theme)))
-    (unwind-protect
-        (progn
-          (ui:ui-layout ed 0 0 460 380)
-          (ui:ui-render ed canvas theme ed)
+          (canvas (cvs:make-rgba-canvas 460 380))
+          (root (make-instance 'ui:ui-root))
+          (theme (th:active-theme)))
+     (unwind-protect
+         (progn
+           (ui:ui-layout ed 0 0 460 380)
+           (ui:ui-render ed canvas theme root)
 
           ;; 1. :ROOM mode (20x18 tile + '#' collision + live VRAM patch + defscene export)
           (multiple-value-bind (gx gy cell) (generix.chroma::%layout-grid-metrics ed)
@@ -346,21 +349,22 @@
   (let* ((m (make-test-mock-machine))
          (spr (make-instance 'ui-chroma-metasprite-editor :machine m))
          (lay (make-instance 'ui-chroma-layout-editor :machine m :mode :strip))
-         (canvas (cvs:make-rgba-canvas 460 380))
-         (theme (th:active-theme)))
-    (unwind-protect
-        (progn
-          (ui:ui-layout spr 0 0 460 340)
-          (ui:ui-layout lay 0 0 460 380)
-          ;; Warm up JIT/caches
-          (loop repeat 8 do
-            (ui:ui-render spr canvas theme spr)
-            (ui:ui-render lay canvas theme lay))
-          (sb-ext:gc :full t)
-          (let ((b0 (sb-ext:get-bytes-consed)))
-            (loop repeat 64 do
-              (ui:ui-render spr canvas theme spr)
-              (ui:ui-render lay canvas theme lay))
+          (canvas (cvs:make-rgba-canvas 460 380))
+          (root (make-instance 'ui:ui-root))
+          (theme (th:active-theme)))
+     (unwind-protect
+         (progn
+           (ui:ui-layout spr 0 0 460 340)
+           (ui:ui-layout lay 0 0 460 380)
+           ;; Warm up JIT/caches
+           (loop repeat 8 do
+             (ui:ui-render spr canvas theme root)
+             (ui:ui-render lay canvas theme root))
+           (sb-ext:gc :full t)
+           (let ((b0 (sb-ext:get-bytes-consed)))
+             (loop repeat 64 do
+               (ui:ui-render spr canvas theme root)
+               (ui:ui-render lay canvas theme root))
             (let ((render-bytes (- (sb-ext:get-bytes-consed) b0)))
               (check "ui-chroma-metasprite-editor and ui-chroma-layout-editor allocate 0 B across repeated idle renders"
                      (zerop render-bytes)))))

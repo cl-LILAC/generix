@@ -32,10 +32,16 @@
   "Ordered GBC Studio display modes: full debugger, expanded play view, and Blinkenlights live front panel.")
 
 (defparameter *studio-tabs* #(:cpu :vram :oam :memory :breaks :search :cdl)
-  "Ordered inspector tab keywords matching the 7-tab UI-TAB-VIEW.")
+  "Ordered LAB inspector tab keywords matching the 7-tab UI-TAB-VIEW.")
 
 (defparameter *studio-tab-titles* '("CPU" "VRAM" "OAM" "Memory" "Breaks" "RAM" "CDL")
-  "Display titles for the 7 inspector tabs.")
+  "Display titles for the 7 LAB inspector tabs.")
+
+(defparameter *studio-make-tabs* #(:spr :pal :map :sfx :uge :data)
+  "Ordered MAKE toolkit tab keywords matching the 6-tab CHROMA maker deck.")
+
+(defparameter *studio-make-tab-titles* '("SPR" "PAL" "MAP/UI" "SFX" ".UGE" "DATA")
+  "Display titles for the 6 MAKE toolkit tabs.")
 
 (defparameter *studio-palette-modes* #(:auto :grayscale :bg :obj)
   "Tileset preview palette modes cycled by the VRAM header button.")
@@ -96,6 +102,17 @@
   "Call SYM if FBOUNDP, else return NIL."
   (when (fboundp sym)
     (apply (fdefinition sym) args)))
+
+(defun %chroma-sym (name)
+  "Resolve exported/internal symbol NAME in :GENERIX.CHROMA if loaded, else NIL."
+  (let ((pkg (find-package :generix.chroma)))
+    (and pkg (find-symbol name pkg))))
+
+(defun %chroma-fcall (name &rest args)
+  "Call function NAME in :GENERIX.CHROMA if loaded and FBOUNDP, else return NIL."
+  (let ((sym (%chroma-sym name)))
+    (when (and sym (fboundp sym))
+      (apply (fdefinition sym) args))))
 
 (defun %fallback-disassemble-one (machine addr bank)
   "Minimal standalone SM83 instruction decoder used when Track 2 disasm.lisp is not loaded."
@@ -405,7 +422,9 @@
 (defclass gbc-studio-app (ui-window-app)
   ((machine             :initarg :machine :initform nil :accessor studio-machine)
    (owns-machine-p      :initarg :owns-machine-p :initform nil :accessor %studio-owns-machine-p)
+   (active-deck         :initarg :deck :initform :lab :accessor studio-deck)
    (active-tab          :initarg :active-tab :initform :cpu :accessor studio-active-tab)
+   (active-make-tab     :initarg :active-make-tab :initform :spr :accessor %studio-active-make-tab)
    (selected-object     :initform nil :accessor studio-selected-object)
    (selected-tile-rect  :initform nil :accessor %studio-selected-tile-rect)
    (scale               :initarg :scale :initform 3 :accessor studio-scale)
@@ -440,18 +459,21 @@
    (picker-scan-cache   :initform nil :accessor %studio-picker-scan-cache)
    (picker-selected     :initform nil :accessor %studio-picker-selected)
    (picker-last-clicked :initform nil :accessor %studio-picker-last-clicked)
-   ;; Rewind ring buffer, fast-forward & Linux evdev gamepad state (0 B when paused/idle)
+   ;; Rewind ring buffer, fast-forward, file-watcher & Linux evdev gamepad state (0 B when paused/idle)
    (rewind-buffer       :initform nil :accessor studio-rewind-buffer)
+   (file-watcher        :initform nil :accessor %studio-file-watcher)
    (fast-forward-rate   :initform 1   :accessor %studio-fast-forward-rate)
    (kbd-key-mask        :initform 0   :accessor %studio-kbd-key-mask)
    (pad-key-mask        :initform 0   :accessor %studio-pad-key-mask)
    (tabs-syncing-p      :initform nil :accessor %studio-tabs-syncing-p))
-  (:default-initargs :title "GBC Studio"))
+  (:default-initargs :title "CHROMA"))
 
 (declaim (ftype function %studio-sync %studio-select-object %studio-toggle-bp-at-pc
                          %studio-toggle-bp-at-addr %studio-jump-memory
                          %studio-apply-symbol-filter %studio-handle-shortcut
                          %studio-rewind-step %studio-cycle-fast-forward
+                         %studio-toggle-watch %studio-export-cart
+                         gbc-studio-select-deck
                          gbc-studio-open-rom-picker gbc-studio-close-rom-picker
                          gbc-studio-picker-navigate gbc-studio-picker-select
                          gbc-studio-set-view-mode gbc-studio-cycle-view-mode))
@@ -492,8 +514,8 @@
   (let* ((m (studio-machine app))
          (rom (and m (gbc-rom-title m))))
     (if (and rom (plusp (length rom)))
-        (format nil "GBC Studio — ~A" rom)
-        "GBC Studio")))
+        (format nil "CHROMA — ~A" rom)
+        "CHROMA")))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 6. Custom Widget 1: UI-GBC-SCREEN (160x144 LCD + Reticle + Joypad + Click)
@@ -756,6 +778,14 @@
      (gbc-studio-set-view-mode app :play) t)
     ((and (logbitp 2 mods) (= ks #x33)) ; Ctrl+3 -> Blinkenlights
      (gbc-studio-set-view-mode app :blinkenlights) t)
+    ((and (logbitp 2 mods) (member ks '(#x6C #x4C))) ; Ctrl+L -> LAB deck
+     (unless (eq (studio-view-mode app) :debug)
+       (gbc-studio-set-view-mode app :debug))
+     (gbc-studio-select-deck app :lab) t)
+    ((and (logbitp 2 mods) (member ks '(#x65 #x45))) ; Ctrl+E -> MAKE deck
+     (unless (eq (studio-view-mode app) :debug)
+       (gbc-studio-set-view-mode app :debug))
+     (gbc-studio-select-deck app :make) t)
     ((and (logbitp 2 mods) (member ks '(#x6D #x4D))) ; Ctrl+M -> Toggle Audio Mute
      (let* ((m (studio-machine app))
             (next (not (gbc-audio-muted-p m))))
@@ -1976,6 +2006,25 @@ When SELECT is true (default), selects the hit live object on APP."
                          (:play "MODE: PLAY")
                          (:blinkenlights "MODE: BLINK")
                          (otherwise "MODE: DEBUG")))
+    (let* ((w (%studio-file-watcher app))
+           (watch-on (and w (%chroma-fcall "WATCHER-ENABLED-P" w)))
+           (watch-btn (%studio-widget app :btn-watch)))
+      (%studio-set-label app :btn-watch (if watch-on "WATCH: ON" "WATCH"))
+      (when (and watch-btn (not (eq (and watch-on t) (ui-button-latched-p watch-btn))))
+        (setf (ui-button-latched-p watch-btn) (and watch-on t))))
+    (let* ((deck (studio-deck app))
+           (lab-btn (%studio-widget app :btn-deck-lab))
+           (make-btn (%studio-widget app :btn-deck-make)))
+      (when lab-btn
+        (let ((on (eq deck :lab)))
+          (unless (eq on (ui-button-latched-p lab-btn))
+            (setf (ui-button-latched-p lab-btn) on
+                  (ui-button-primary-p lab-btn) on))))
+      (when make-btn
+        (let ((on (eq deck :make)))
+          (unless (eq on (ui-button-latched-p make-btn))
+            (setf (ui-button-latched-p make-btn) on
+                  (ui-button-primary-p make-btn) on)))))
     (let ((msg (studio-status-message app)))
       (unless (and (equal rom (%studio-status-cache-rom app))
                    (eq (and running t) (%studio-status-cache-run app))
@@ -1995,49 +2044,86 @@ When SELECT is true (default), selects the hit live object on APP."
                          (format nil "LY:~3,'0D ROM:~2,'0X WRAM:~D VRAM:~D [~A] FR:~D"
                                  (cpu-ly cpu) (cpu-rom-bank cpu) (cpu-wram-bank cpu)
                                  (cpu-vram-bank cpu) (%format-cpu-flags cpu)
-                                 (cpu-frame-count cpu))))
+                                 (cpu-frame-count cpu)))
+      (let ((bs (%studio-widget app :budget-strip)))
+        (when bs (ui-invalidate bs))))
     (let ((screen (%studio-widget app :screen)))
       (when screen (ui-invalidate screen)))
     (when (eq (studio-view-mode app) :blinkenlights)
       (let ((bl (%studio-widget app :blinken-view)))
         (when bl (ui-invalidate bl))))
-    ;; Sync active tab (or all tabs on :force t at startup)
-    (when (or force (and (eq (studio-view-mode app) :debug) (eq (studio-active-tab app) :cpu)))
+    ;; Sync active LAB tab (or all tabs on :force t at startup)
+    (when (or force (and (eq (studio-view-mode app) :debug) (eq (studio-deck app) :lab) (eq (studio-active-tab app) :cpu)))
       (let ((cv (%studio-widget app :cpu-view)))
         (when cv (ui-invalidate cv))))
-    (when (or force (and (eq (studio-view-mode app) :debug) (eq (studio-active-tab app) :vram)))
+    (when (or force (and (eq (studio-view-mode app) :debug) (eq (studio-deck app) :lab) (eq (studio-active-tab app) :vram)))
       (let ((ts (%studio-widget app :tileset))
             (pl (%studio-widget app :palettes)))
         (when ts (ui-invalidate ts))
         (when pl (ui-invalidate pl))))
-    (when (or force (and (eq (studio-view-mode app) :debug) (eq (studio-active-tab app) :oam)))
+    (when (or force (and (eq (studio-view-mode app) :debug) (eq (studio-deck app) :lab) (eq (studio-active-tab app) :oam)))
       (%studio-sync-oam-table app))
-    (when (or force (and (eq (studio-view-mode app) :debug) (eq (studio-active-tab app) :memory)))
+    (when (or force (and (eq (studio-view-mode app) :debug) (eq (studio-deck app) :lab) (eq (studio-active-tab app) :memory)))
       (%studio-sync-symbols-table app)
       (let ((hv (%studio-widget app :hex-view)))
         (when hv (ui-invalidate hv))))
-    (when (or force (and (eq (studio-view-mode app) :debug) (eq (studio-active-tab app) :breaks)))
+    (when (or force (and (eq (studio-view-mode app) :debug) (eq (studio-deck app) :lab) (eq (studio-active-tab app) :breaks)))
       (%studio-sync-breaks-tab app))
-    (when (or force (and (eq (studio-view-mode app) :debug) (eq (studio-active-tab app) :search)))
+    (when (or force (and (eq (studio-view-mode app) :debug) (eq (studio-deck app) :lab) (eq (studio-active-tab app) :search)))
       (let ((rv (%studio-widget app :ram-search-view)))
         (when rv (ui-invalidate rv))))
-    (when (or force (and (eq (studio-view-mode app) :debug) (eq (studio-active-tab app) :cdl)))
+    (when (or force (and (eq (studio-view-mode app) :debug) (eq (studio-deck app) :lab) (eq (studio-active-tab app) :cdl)))
       (let ((cv (%studio-widget app :cdl-view)))
-        (when cv (ui-invalidate cv)))))
+        (when cv (ui-invalidate cv))))
+    ;; Sync active MAKE tab when MAKE deck is visible
+    (when (and (eq (studio-view-mode app) :debug) (eq (studio-deck app) :make))
+      (let ((mk-id (case (%studio-active-make-tab app)
+                     (:spr :make-spr-view)
+                     (:pal :make-pal-view)
+                     (:map :make-map-view)
+                     (:sfx :make-sfx-view)
+                     (:uge :make-uge-view)
+                     (:data :make-data-view))))
+        (when mk-id
+          (let ((mv (%studio-widget app mk-id)))
+            (when mv (ui-invalidate mv)))))))
   app)
 
+(defun gbc-studio-select-deck (app deck)
+  "Switch the Always-Split IDE Deck right pane between :LAB (7 hardware debugger tabs)
+and :MAKE (6 CHROMA creation tabs: SPR, PAL, MAP/UI, SFX, .UGE, DATA)."
+  (unless (member deck '(:lab :make))
+    (error "Unknown CHROMA IDE deck: ~S (expected :LAB or :MAKE)" deck))
+  (setf (studio-deck app) deck)
+  (let ((tabs (%studio-widget app :inspector-tabs))
+        (mtabs (%studio-widget app :maker-tabs))
+        (rpane (%studio-widget app :right-pane)))
+    (when (eq (studio-view-mode app) :debug)
+      (when tabs (setf (ui-visible-p tabs) (eq deck :lab)))
+      (when mtabs (setf (ui-visible-p mtabs) (eq deck :make)))
+      (when rpane (ui-invalidate rpane :layout t))))
+  (setf (studio-status-message app)
+        (if (eq deck :make)
+            "MAKE deck (SPR · PAL · MAP/UI · SFX · .UGE · DATA)"
+            "LAB deck (CPU · VRAM · OAM · Memory · Breaks · RAM · CDL)"))
+  (%studio-sync app :force t)
+  deck)
+
 (defun gbc-studio-set-view-mode (app mode)
-  "Switch GBC Studio view mode between :DEBUG (5-tab inspector), :PLAY (expanded full-window LCD),
+  "Switch CHROMA view mode between :DEBUG (Always-Split LAB/MAKE deck), :PLAY (expanded full-window LCD),
 and :BLINKENLIGHTS (live play + mainframe CPU/memory front panel)."
   (unless (find mode *studio-view-modes*)
-    (error "Unknown GBC Studio view mode: ~S (expected :DEBUG, :PLAY, or :BLINKENLIGHTS)" mode))
+    (error "Unknown CHROMA view mode: ~S (expected :DEBUG, :PLAY, or :BLINKENLIGHTS)" mode))
   (let* ((old (studio-view-mode app))
          (split (%studio-widget app :main-split))
+         (deck-bar (%studio-widget app :deck-bar))
          (tabs (%studio-widget app :inspector-tabs))
+         (mtabs (%studio-widget app :maker-tabs))
          (blink-panel (%studio-widget app :blinken-panel))
          (chip (%studio-widget app :selection-chip))
          (strip1 (%studio-widget app :cpu-strip-1))
          (strip2 (%studio-widget app :cpu-strip-2))
+         (budget (%studio-widget app :budget-strip))
          (screen (%studio-widget app :screen)))
     (unless (eq old :play)
       (setf (%studio-prev-non-play-mode app) old))
@@ -2050,7 +2136,10 @@ and :BLINKENLIGHTS (live play + mainframe CPU/memory front panel)."
        (when chip (setf (ui-visible-p chip) t))
        (when strip1 (setf (ui-visible-p strip1) t))
        (when strip2 (setf (ui-visible-p strip2) t))
-       (when tabs (setf (ui-visible-p tabs) t))
+       (when budget (setf (ui-visible-p budget) t))
+       (when deck-bar (setf (ui-visible-p deck-bar) t))
+       (when tabs (setf (ui-visible-p tabs) (eq (studio-deck app) :lab)))
+       (when mtabs (setf (ui-visible-p mtabs) (eq (studio-deck app) :make)))
        (when blink-panel (setf (ui-visible-p blink-panel) nil))
        (when split
          (setf (split-collapsed-p split) nil)
@@ -2062,7 +2151,10 @@ and :BLINKENLIGHTS (live play + mainframe CPU/memory front panel)."
        (when chip (setf (ui-visible-p chip) nil))
        (when strip1 (setf (ui-visible-p strip1) nil))
        (when strip2 (setf (ui-visible-p strip2) nil))
+       (when budget (setf (ui-visible-p budget) nil))
+       (when deck-bar (setf (ui-visible-p deck-bar) nil))
        (when tabs (setf (ui-visible-p tabs) nil))
+       (when mtabs (setf (ui-visible-p mtabs) nil))
        (when blink-panel (setf (ui-visible-p blink-panel) nil))
        (when split
          (setf (split-collapsed-p split) t)
@@ -2074,7 +2166,10 @@ and :BLINKENLIGHTS (live play + mainframe CPU/memory front panel)."
        (when chip (setf (ui-visible-p chip) nil))
        (when strip1 (setf (ui-visible-p strip1) nil))
        (when strip2 (setf (ui-visible-p strip2) nil))
+       (when budget (setf (ui-visible-p budget) nil))
+       (when deck-bar (setf (ui-visible-p deck-bar) nil))
        (when tabs (setf (ui-visible-p tabs) nil))
+       (when mtabs (setf (ui-visible-p mtabs) nil))
        (when blink-panel (setf (ui-visible-p blink-panel) t))
        (when split
          (setf (split-collapsed-p split) nil)
@@ -2116,9 +2211,63 @@ and :BLINKENLIGHTS (live play + mainframe CPU/memory front panel)."
           (%studio-selected-tile-rect app) nil)
     (when (and (studio-rewind-buffer app) (fboundp 'gbc-rewind-clear))
       (funcall 'gbc-rewind-clear (studio-rewind-buffer app)))
+    (let ((w (%studio-file-watcher app)))
+      (when w (%chroma-fcall "WATCHER-WATCH-PATH" w p)))
     (%studio-bump-revision app)
     (%studio-sync app :force t)
     app))
+
+(defun %studio-toggle-watch (app)
+  "Toggle live file-watcher auto-hot-reload for APP's loaded ROM/Lisp files."
+  (let ((make-fn (%chroma-sym "MAKE-GBC-FILE-WATCHER"))
+        (en-fn (%chroma-sym "WATCHER-ENABLED-P")))
+    (cond
+      ((and make-fn (fboundp make-fn) en-fn (fboundp en-fn))
+       (let ((w (or (%studio-file-watcher app)
+                    (setf (%studio-file-watcher app)
+                          (funcall (fdefinition make-fn) :enabled-p nil)))))
+         (let ((next (not (funcall (fdefinition en-fn) w))))
+           (funcall (fdefinition `(setf ,en-fn)) next w)
+           (when (and next (studio-rom-path app))
+             (%chroma-fcall "WATCHER-WATCH-PATH" w (studio-rom-path app)))
+           (setf (studio-status-message app)
+                 (if next
+                     (format nil "Watch ON~@[: ~A~]"
+                             (and (studio-rom-path app) (file-namestring (pathname (studio-rom-path app)))))
+                     "Watch OFF"))
+           (%studio-sync app)
+           next)))
+      (t
+       (setf (studio-status-message app) "File watcher requires generix/chroma")
+       (%studio-sync app)
+       nil))))
+
+(defun %studio-export-cart (app)
+  "Export active CHROMA program as primary .gbc ROM (+ .sym) and single-file .chroma.lisp cart."
+  (let* ((prog-sym (%chroma-sym "*ACTIVE-CHROMA-PROGRAM*"))
+         (prog (and prog-sym (boundp prog-sym) (symbol-value prog-sym)))
+         (rom-fn (%chroma-sym "EXPORT-CHROMA-ROM-ARTIFACT"))
+         (cart-fn (%chroma-sym "EXPORT-CHROMA-SINGLE-FILE-CART"))
+         (name-fn (%chroma-sym "PROGRAM-NAME")))
+    (cond
+      ((and prog rom-fn (fboundp rom-fn) cart-fn (fboundp cart-fn))
+       (handler-case
+           (let* ((raw-name (if (and name-fn (fboundp name-fn))
+                                (string-downcase (string (funcall (fdefinition name-fn) prog)))
+                                "chroma-cart"))
+                  (slug (substitute #\- #\Space raw-name))
+                  (gbc-out (format nil "build/~A.gbc" slug))
+                  (cart-out (format nil "build/~A.chroma.lisp" slug)))
+             (ensure-directories-exist gbc-out)
+             (funcall (fdefinition rom-fn) prog gbc-out)
+             (funcall (fdefinition cart-fn) prog cart-out)
+             (setf (studio-status-message app)
+                   (format nil "Exported ~A + .chroma.lisp" gbc-out)))
+         (error (c)
+           (setf (studio-status-message app) (format nil "Export failed: ~A" c)))))
+      (t
+       (setf (studio-status-message app) "No active CHROMA program to export (OPEN -> CHROMA)")))
+    (%studio-sync app)))
 
 (defun %studio-rewind-step (app)
   "Step APP's machine back one snapshot in its rewind ring buffer."
@@ -2367,6 +2516,10 @@ and :BLINKENLIGHTS (live play + mainframe CPU/memory front panel)."
          (member ext *rom-file-extensions* :test #'string-equal)
          t)))
 
+(defun %uge-extension-p (path)
+  (let ((ext (pathname-type (pathname path))))
+    (and (stringp ext) (string-equal ext "uge"))))
+
 (defun %expand-picker-path (raw)
   "Expand leading ~/ against USER-HOMEDIR-PATHNAME."
   (let ((s (string-trim '(#\Space #\Tab #\Newline #\Return) (or raw ""))))
@@ -2525,19 +2678,21 @@ Returns a plist (:TITLE :CGB-MODE :MBC :ROM-KIB :RAM-KIB :HEADER-OK-P :FILE-BYTE
         (dolist (f files)
           (let ((fname (file-namestring f)))
             (when (and fname (not (and (plusp (length fname)) (char= (char fname 0) #\.)))
-                       (or show-all-p (%rom-extension-p f))
+                       (or show-all-p (%rom-extension-p f) (%uge-extension-p f))
                        (match-p fname))
               (let* ((fsize (%picker-file-size f))
+                     (uge-p (%uge-extension-p f))
                      (ext (string-upcase (or (pathname-type f) "FILE")))
                      (sym (and (%rom-extension-p f)
                                (%safe-fcall 'auto-discover-symbol-file (namestring f)))))
-                (push (list :kind :file
+                (push (list :kind (if uge-p :uge :file)
                             :path f
                             :name fname
                             :type ext
                             :file-bytes (or fsize 0)
                             :size (if (eql fsize 0) "0 B (EMPTY)" (%format-human-bytes fsize))
                             :sym-note (cond
+                                        (uge-p "SONG")
                                         ((eql fsize 0) "STUB")
                                         ((and sym (probe-file sym)) "+sym")
                                         (t "-")))
@@ -2578,6 +2733,9 @@ Returns a plist (:TITLE :CGB-MODE :MBC :ROM-KIB :RAM-KIB :HEADER-OK-P :FILE-BYTE
        ((eq (getf sel :kind) :chroma)
         (format nil "CHROMA Program: ~A  — click LOAD (or click row again) to compile & run live"
                 (getf sel :name)))
+       ((eq (getf sel :kind) :uge)
+        (format nil "Thor Tracker Song (.uge): ~A  — click LOAD (or click row again) to audition live in SameBoy"
+                (namestring (getf sel :path))))
        ((eq (getf sel :kind) :file)
         (let* ((p (namestring (getf sel :path)))
                (fbytes (getf sel :file-bytes))
@@ -2687,6 +2845,25 @@ directory/mode cache key matches, filters the cached scan in memory without I/O.
          (error (c)
            (%studio-picker-update-status app (format nil "Load failed: ~A" c))
            nil)))
+      (:uge
+       (let ((fn (%chroma-sym "AUDITION-UGE-IN-STUDIO")))
+         (if (and fn (fboundp fn))
+             (handler-case
+                 (let ((p (namestring (getf entry :path))))
+                   (funcall (fdefinition fn) p :machine (studio-machine app))
+                   (setf (studio-rom-path app) nil
+                         (studio-status-message app)
+                         (format nil "Auditioning .uge: ~A" (file-namestring (pathname p))))
+                   (%studio-bump-revision app)
+                   (%studio-sync app :force t)
+                   (gbc-studio-close-rom-picker app)
+                   t)
+               (error (c)
+                 (%studio-picker-update-status app (format nil ".uge audition failed: ~A" c))
+                 nil))
+             (progn
+               (%studio-picker-update-status app ".uge audition requires generix/chroma")
+               nil))))
       (:chroma
        (let* ((pkg (find-package :generix.chroma))
               (fn (and pkg (find-symbol "CHROMA-COMPILE-AND-LOAD" pkg)))
@@ -2851,14 +3028,24 @@ already-selected ROM row, or clicking any directory), loads or enters it."
         (%studio-sync app :force stopped)))))
 
 (defun gbc-studio-tick (&optional ticks)
-  "Advance any running GBC Studio instances. Allocates 0 bytes when all studios are paused/idle."
+  "Advance any running CHROMA / GBC Studio instances. Allocates 0 bytes when all studios are paused/idle."
   (declare (optimize (speed 3) (safety 1)))
   (let ((studios *gbc-studios*))
     (when studios
       (dolist (app studios)
         (let ((m (studio-machine app)))
-          (when (and m (gbc-running-p m) (gbc-open-p m))
-            (%studio-tick-running app m ticks))))))
+          (when (and m (gbc-open-p m))
+            (when (gbc-running-p m)
+              (%studio-tick-running app m ticks))
+            (let ((w (%studio-file-watcher app)))
+              (when w
+                (let ((ev (%chroma-fcall "WATCHER-POLL" w m)))
+                  (when ev
+                    (setf (studio-status-message app)
+                          (format nil "Auto-reloaded ~A"
+                                  (file-namestring (pathname (getf ev :reloaded-path)))))
+                    (%studio-bump-revision app)
+                    (%studio-sync app :force t))))))))))
   nil)
 
 (defun %poll-gbc-studios (session)
@@ -2933,12 +3120,14 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                    (%studio-sync app))))
                           (btn :btn-save0 "SAVE 0" (lambda () (%studio-save-slot app 0)))
                           (btn :btn-load0 "LOAD 0" (lambda () (%studio-load-slot app 0)))
-                          (btn :btn-editors "EDITORS"
+                          (btn :btn-editors "MAKE"
                                (lambda ()
-                                 (if (%studio-open-visual-editors)
-                                     (setf (studio-status-message app) "Opened CHROMA Visual Studio")
-                                     (setf (studio-status-message app) "CHROMA Visual Studio not loaded"))
-                                 (%studio-sync app)))
+                                 (unless (eq (studio-view-mode app) :debug)
+                                   (gbc-studio-set-view-mode app :debug))
+                                 (gbc-studio-select-deck
+                                  app (if (eq (studio-deck app) :make) :lab :make))))
+                          (btn :btn-watch "WATCH" (lambda () (%studio-toggle-watch app)))
+                          (btn :btn-export "EXPORT" (lambda () (%studio-export-cart app)))
                           (btn :btn-mcp "MCP"
                                (lambda ()
                                  (let* ((srv (and (boundp '*gbc-mcp-server*) (symbol-value '*gbc-mcp-server*)))
@@ -2971,9 +3160,13 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                                  (ignore-errors (invoke-command 'inspect-anything obj))))))))
              (cpu-strip-1 (strip :cpu-strip-1 ""))
              (cpu-strip-2 (strip :cpu-strip-2 ""))
+             (budget-strip
+               (let ((cls (%chroma-sym "UI-CHROMA-BUDGET-STRIP")))
+                 (when (and cls (find-class cls nil))
+                   (reg (make-instance cls :id :budget-strip :app app :machine m)))))
              (left-pane
                (reg (make-instance 'ui-vstack :id :left-pane :min-w 200 :padding 6 :gap 5
-                                   :children (list screen sel-chip cpu-strip-1 cpu-strip-2))))
+                                   :children (remove nil (list screen sel-chip cpu-strip-1 cpu-strip-2 budget-strip)))))
              ;; Tab 1: :cpu
              (tab-cpu
                (reg (make-instance 'ui-vstack :id :tab-cpu :padding 6 :gap 5
@@ -3107,10 +3300,22 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                              (reg (make-instance 'ui-gbc-cdl-view
                                                                  :id :cdl-view :app app))
                                              (make-instance 'ui-label :text "CDL Lifter not loaded"))))))
-             ;; Right Pane A: 7-Tab Inspector (visible in :debug mode)
+             ;; Right Pane Header: Grouped Always-Split IDE Deck Switcher ([LAB] [MAKE])
+             (deck-bar
+               (reg (make-instance 'ui-hstack
+                                   :id :deck-bar :gap 4 :padding 4 :weight 0
+                                   :children
+                                   (list (btn :btn-deck-lab "LAB (Hardware & Debugger)"
+                                              (lambda () (gbc-studio-select-deck app :lab))
+                                              :primary t)
+                                         (btn :btn-deck-make "MAKE (SPR · PAL · MAP · SFX · .UGE · DATA)"
+                                              (lambda () (gbc-studio-select-deck app :make)))
+                                         (make-instance 'ui-label :text "" :weight 1)))))
+             ;; Right Pane A: 7-Tab LAB Inspector (visible in :debug + :lab deck)
              (tabs
                (reg (make-instance 'ui-tab-view
                                    :id :inspector-tabs :min-w 360
+                                   :visible-p (eq (studio-deck app) :lab)
                                    :titles *studio-tab-titles*
                                    :selected-index (or (position (studio-active-tab app) *studio-tabs*) 0)
                                    :on-change (lambda (n old value)
@@ -3122,6 +3327,41 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                                       (setf (studio-active-tab app) tab)
                                                       (%studio-sync app)))))
                                    :children (list tab-cpu tab-vram tab-oam tab-memory tab-breaks tab-search tab-cdl))))
+             ;; Right Pane A2: 6-Tab MAKE Creation Deck (visible in :debug + :make deck)
+             (make-tabs
+               (labels ((chroma-tab (tab-id class-name widget-id fallback-text &key (pass-app t))
+                          (let* ((sym (%chroma-sym class-name))
+                                 (child (if (and sym (find-class sym nil))
+                                            (reg (if pass-app
+                                                     (make-instance sym :id widget-id :app app :machine m)
+                                                     (make-instance sym :id widget-id :machine m)))
+                                            (make-instance 'ui-label :text fallback-text))))
+                            (reg (make-instance 'ui-vstack :id tab-id :padding 6 :gap 5
+                                                :children (list child))))))
+                 (reg (make-instance 'ui-tab-view
+                                     :id :maker-tabs :min-w 360
+                                     :visible-p (eq (studio-deck app) :make)
+                                     :titles *studio-make-tab-titles*
+                                     :selected-index (or (position (%studio-active-make-tab app) *studio-make-tabs*) 0)
+                                     :on-change (lambda (n old value)
+                                                  (declare (ignore n old))
+                                                  (when (<= 0 value (1- (length *studio-make-tabs*)))
+                                                    (setf (%studio-active-make-tab app)
+                                                          (aref *studio-make-tabs* value))
+                                                    (%studio-sync app)))
+                                     :children
+                                     (list (chroma-tab :tab-make-spr "UI-CHROMA-METASPRITE-EDITOR" :make-spr-view
+                                                       "SPR Metasprite Editor requires generix/chroma")
+                                           (chroma-tab :tab-make-pal "UI-CHROMA-PALETTE-EDITOR" :make-pal-view
+                                                       "PAL Palette Editor requires generix/chroma" :pass-app nil)
+                                           (chroma-tab :tab-make-map "UI-CHROMA-LAYOUT-EDITOR" :make-map-view
+                                                       "MAP/UI Layout Editor requires generix/chroma")
+                                           (chroma-tab :tab-make-sfx "UI-CHROMA-SFX-LAB" :make-sfx-view
+                                                       "4-Ch SFX Lab requires generix/chroma")
+                                           (chroma-tab :tab-make-uge "UI-CHROMA-UGE-DECK" :make-uge-view
+                                                       "External .uge Deck requires generix/chroma")
+                                           (chroma-tab :tab-make-data "UI-CHROMA-DATA-INSPECTOR" :make-data-view
+                                                       "Live Data-Table Inspector requires generix/chroma"))))))
              ;; Right Pane B: Blinkenlights Mainframe Front Panel (visible in :blinkenlights mode)
              (blinken-view
                (reg (make-instance 'ui-gbc-blinkenlights :id :blinken-view :app app)))
@@ -3149,7 +3389,7 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                    :weight 1
                                    :padding 0
                                    :gap 0
-                                   :children (list tabs blinken-panel))))
+                                   :children (list deck-bar tabs make-tabs blinken-panel))))
              ;; Inline ROM File Picker Panel (hidden by default; swaps with :main-split on OPEN / Ctrl+O)
              (picker-dir-input
                (reg (make-instance 'ui-text-input
@@ -3301,12 +3541,12 @@ already-selected ROM row, or clicking any directory), loads or enters it."
 ;;; 13. Application Registration, Command & Launch Helper
 ;;; ---------------------------------------------------------------------------
 
-(define-application gbc-studio (:title "GBC Studio" :default-activity :dev)
-  "Native Game Boy Color emulator, debugger, VRAM/OAM inspector, and live presentation IDE."
+(define-application gbc-studio (:title "CHROMA" :default-activity :dev)
+  "CHROMA: Unified Game Boy Color creation toolkit, hardware emulator, debugger, and live presentation IDE."
   (make-instance 'gbc-studio-app))
 
 (define-command open-gbc-studio ((object presentation-object)) ()
-  "Open Generix GBC Studio in the current Activity."
+  "Open CHROMA (Game Boy Color Toolkit & Hardware Lab) in the current Activity."
   (declare (ignore object))
   (let ((session generix.session:*active-session*))
     (if session
@@ -3316,6 +3556,10 @@ already-selected ROM row, or clicking any directory), loads or enters it."
           (invoke-command 'focus-window (win:window-entry window))
           window)
         (make-instance 'gbc-studio-app))))
+
+(define-command open-chroma ((object presentation-object)) ()
+  "Open CHROMA (Game Boy Color Toolkit & Hardware Lab) in the current Activity."
+  (invoke-command 'open-gbc-studio object))
 
 (defun launch-gbc-studio-with-rom (rom-path &key sym-path (backend :auto) (model :cgb-e))
   "Open a GBC Studio window (or standalone app if headless) with ROM-PATH loaded.

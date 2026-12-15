@@ -286,6 +286,49 @@
                  (equalp rebuilt-rom orig-rom))))))))
 
 ;;; ---------------------------------------------------------------------------
+;;; 5. Unified CHROMA Always-Split IDE Deck Smoke (Budget + LAB/MAKE + Export + Watch)
+;;; ---------------------------------------------------------------------------
+
+(defun test-unified-chroma-ide-deck ()
+  (let* ((m (gbc:make-mock-gbc-machine))
+         (app (make-instance 'gbc:gbc-studio-app :machine m))
+         (root (generix.ui:ui-app-root app))
+         (canvas (generix.canvas:make-rgba-canvas 1280 800))
+         (theme (generix.theme:active-theme)))
+    (unwind-protect
+         (progn
+           (generix.ui:ui-layout root 0 0 1280 800)
+           (generix.ui:ui-render root canvas theme root)
+           (gbc:gbc-studio-select-deck app :make)
+           (let ((mtabs (gbc::%studio-widget app :maker-tabs)))
+             (dotimes (i 6)
+               (setf (generix.ui:ui-selected-index mtabs) i)
+               (generix.ui:ui-layout root 0 0 1280 800)
+               (generix.ui:ui-render root canvas theme root)))
+           (gbc:gbc-studio-select-deck app :lab)
+           (chroma-compile-and-load 'chroma-quest :machine m)
+           (gbc::%studio-export-cart app)
+           (let ((w-on (gbc::%studio-toggle-watch app))
+                 (w-off (gbc::%studio-toggle-watch app)))
+             (run-check "Unified CHROMA Always-Split IDE Deck embeds Budget Strip, 6 MAKE tabs, Export, and Watch"
+               (and (typep (gbc::%studio-widget app :budget-strip) 'ui-chroma-budget-strip)
+                    (typep (gbc::%studio-widget app :make-spr-view) 'ui-chroma-metasprite-editor)
+                    (typep (gbc::%studio-widget app :make-pal-view) 'ui-chroma-palette-editor)
+                    (typep (gbc::%studio-widget app :make-map-view) 'ui-chroma-layout-editor)
+                    (typep (gbc::%studio-widget app :make-sfx-view) 'ui-chroma-sfx-lab)
+                    (typep (gbc::%studio-widget app :make-uge-view) 'ui-chroma-uge-deck)
+                    (typep (gbc::%studio-widget app :make-data-view) 'ui-chroma-data-inspector)
+                    (probe-file "build/chroma-quest.gbc")
+                    (probe-file "build/chroma-quest.chroma.lisp")
+                    w-on
+                    (not w-off)))))
+      (generix.canvas:destroy-rgba-canvas canvas)
+      (setf gbc:*gbc-studios* (delete app gbc:*gbc-studios*))
+      (when (eq gbc:*active-gbc-studio* app)
+        (setf gbc:*active-gbc-studio* (first gbc:*gbc-studios*)))
+      (ignore-errors (gbc:gbc-close m)))))
+
+;;; ---------------------------------------------------------------------------
 ;;; Entry Point
 ;;; ---------------------------------------------------------------------------
 
@@ -293,4 +336,5 @@
   (test-hardware-budget)
   (test-ui-budget-strip)
   (test-file-watcher)
-  (test-cart-exporters))
+  (test-cart-exporters)
+  (test-unified-chroma-ide-deck))

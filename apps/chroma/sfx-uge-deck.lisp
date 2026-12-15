@@ -329,7 +329,9 @@ SameBoy instance with no ROM loaded. Returns the 5-element register byte list."
                   (chroma-sfx-patch patch-or-lab)
                   (ui-chroma-sfx-lab (sfx-lab-patch patch-or-lab))))
          (m (or (%sfx-deck-resolve-machine
-                 machine
+                 (or machine
+                     (when (typep patch-or-lab 'ui-chroma-sfx-lab)
+                       (sfx-lab-machine patch-or-lab)))
                  (when (typep patch-or-lab 'ui-chroma-sfx-lab)
                    (sfx-lab-app patch-or-lab)))
                 (error 'chroma-error
@@ -671,7 +673,7 @@ vector, or CHROMA-SONG-ASSET) as a playable slot in DECK. Returns the slot plist
          (clean-name (normalize-symbol-name base-name))
          (song (cond
                  ((typep path-or-octets 'chroma-song-asset) path-or-octets)
-                 ((vectorp path-or-octets)
+                 ((and (vectorp path-or-octets) (not (stringp path-or-octets)))
                   (parse-uge-octets path-or-octets :name clean-name))
                  ((and path-str (probe-file path-str))
                   (%load-uge-song-source path-str :song-name clean-name))

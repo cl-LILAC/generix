@@ -147,9 +147,10 @@
           (inspect-object obj body)
           (check (format nil "inspect-object populates rows for ~A" expected-type)
                  (plusp (length (ui-children body)))))))
-    (check "gbc-studio application and open-gbc-studio command are registered"
+    (check "gbc-studio application, open-gbc-studio, and open-chroma commands are registered"
            (and (find-application 'gbc:gbc-studio)
-                (find-command 'gbc:open-gbc-studio)))))
+                (find-command 'gbc:open-gbc-studio)
+                (find-command 'gbc:open-chroma)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 2. Full Headless Desktop UI, Hit-Test, Joypad, Slots & 0-B Idle Tests
@@ -170,6 +171,17 @@
                   (typep screen 'gbc:ui-gbc-screen)
                   (plusp (ui-w screen)) (plusp (ui-h screen))
                   (plusp (ui-w tabs)) (plusp (ui-h tabs))))
+
+      ;; Always-Split IDE Deck: switch between :lab (7 tabs) and :make (6 tabs) cleanly
+      (check "CHROMA Always-Split IDE Deck starts on :lab and switches cleanly to :make and back"
+             (and (eq :lab (gbc:studio-deck app))
+                  (search "CHROMA" (app-title app))
+                  (eq :make (gbc:gbc-studio-select-deck app :make))
+                  (ui-visible-p (gbc::%studio-widget app :maker-tabs))
+                  (not (ui-visible-p (gbc::%studio-widget app :inspector-tabs)))
+                  (eq :lab (gbc:gbc-studio-select-deck app :lab))
+                  (ui-visible-p (gbc::%studio-widget app :inspector-tabs))
+                  (not (ui-visible-p (gbc::%studio-widget app :maker-tabs)))))
 
       ;; All 5 tabs render and switch cleanly
       (dolist (tab '(:cpu :vram :oam :memory :breaks))
