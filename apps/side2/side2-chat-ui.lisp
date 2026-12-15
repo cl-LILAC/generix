@@ -2228,7 +2228,7 @@ Returns a list of (START END SLICE) triples where indices are into TEXT."
     (canvas-fill-rect c x y w h (theme-well-base theme))
     (if (litho-theme-p theme)
         (canvas-stroke-rect c x y w h (if focused 2 1)
-                            (if focused (theme-accent-fg theme) (bevel-ramp-lo r)))
+                            (if focused (theme-signal-accent theme) (bevel-ramp-lo r)))
         (generix.ui::paint-bevel c x y w h (theme-well-base theme)
                                  (bevel-ramp-lo r) (bevel-ramp-hi r) :bevel 1))
     (generix.ui::with-widget-clip (c (+ x 3) (+ y 3) (max 0 (- w 8)) (max 0 (- h 6)))
