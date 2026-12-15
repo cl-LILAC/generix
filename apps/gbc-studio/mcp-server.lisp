@@ -671,7 +671,9 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
                                                "description" "Step count for frame/instruction/scanline modes.")
                                 "max_cycles" (%jobj "type" "integer" "minimum" 1 "default" 702240
                                                     "description" "Cycle budget for until_break mode.")
-                                "buttons" (%jobj "description" "Optional array of button names or 0..255 bitmask held during the step."))))
+                                "buttons" (%jobj "description" "Optional array of button names or 0..255 bitmask held during the step.")
+                                "record_rewind" (%jobj "type" "boolean" "default" :false
+                                                       "description" "When true (frame mode), snapshot state into the rewind ring before stepping."))))
    (%jobj "name" "gbc_set_input"
           "description" "Set the 8-bit Game Boy joypad state using an array of button names (a,b,start,select,up,down,left,right) or an integer mask."
           "inputSchema" (%schema-obj
@@ -915,7 +917,8 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
          (max-cycles (or (%arg args "max_cycles") 702240))
          (has-buttons (and (%arg-present-p args "buttons")
                            (not (null (gethash "buttons" args)))))
-         (btn-mask (when has-buttons (%parse-gbc-buttons (gethash "buttons" args)))))
+         (btn-mask (when has-buttons (%parse-gbc-buttons (gethash "buttons" args))))
+         (record-rewind (%json-truthy-p (%arg args "record_rewind"))))
     (unless (stringp mode-raw)
       (%invalid-params "mode must be a string"))
     (unless (and (integerp count) (<= 1 count 100000))
@@ -953,14 +956,13 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
                             (setf last
                                   (%mcp-call-in-slice
                                    (lambda ()
-                                     (let ((r (if (= chunk 1)
-                                                  (gbc-step-frame m)
-                                                  (gbc-step-frames m chunk))))
-                                       (when (and rb (fboundp 'gbc-rewind-push))
-                                         (ignore-errors
-                                           (funcall 'gbc-rewind-push rb m
-                                                    :force (>= chunk (max 1 (rewind-interval-frames rb))))))
-                                       r))))
+                                     (when (and record-rewind rb (fboundp 'gbc-rewind-push))
+                                       (ignore-errors
+                                         (funcall 'gbc-rewind-push rb m
+                                                  :force (>= chunk (max 1 (rewind-interval-frames rb))))))
+                                     (if (= chunk 1)
+                                         (gbc-step-frame m)
+                                         (gbc-step-frames m chunk)))))
                             (decf rem chunk)
                             (when (member (stop-reason last)
                                           '(:breakpoint :watchpoint-read :watchpoint-write :error))

@@ -250,7 +250,7 @@ print('BRIDGE_OK')
            ;; 3b. MCP gbc_step auto-refreshes Studio revision + cached CPU + auto-feeds rewind ring
            (let ((rev-before (gbc::%studio-state-revision app))
                  (fc-before (gbc:cpu-frame-count (gbc::%studio-cpu app))))
-             (call-tool srv-live 5 "gbc_step" (gbc::%jobj "mode" "frame" "count" 12))
+             (call-tool srv-live 5 "gbc_step" (gbc::%jobj "mode" "frame" "count" 12 "record_rewind" t))
              (let* ((rev-after (gbc::%studio-state-revision app))
                     (fc-after (gbc:cpu-frame-count (gbc::%studio-cached-cpu app)))
                     (rw (tool-payload (call-tool srv-live 6 "gbc_rewind" (gbc::%jobj "action" "status")))))
