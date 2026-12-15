@@ -171,7 +171,7 @@
                 (search "\"space space\"" text)
                 (search "generix-show-cheatsheet" text)
                 (search "DuckDuckGo" text)
-                (search "--ozone-platform=wayland" text)
+                (search "GENERIX_NYXT_SCALE" text)
                 (search "nyxt:format-status" text)
                 (not (search "remote-execution-p" (n:nyxt-generate-generix-config nil)))
                 (not (n:nyxt-busy-p))))

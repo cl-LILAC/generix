@@ -375,24 +375,23 @@
           (generix-print-status win))))))
 
 ;;; ============================================================================
-;;; 3. Native Wayland Ozone (Crisp HiDPI / Fractional Scaling) & Search Engines
+;;; 3. Search Engines (DuckDuckGo default + g / k / w / gh / cl)
 ;;; ============================================================================
 
-;; Nyxt 5.2.0 injects --ozone-platform=x11 on Wayland unless an --ozone-platform
-;; switch is already present in CEF:LAUNCH-OPTIONS, forcing blurry 1x XWayland
-;; scaling under HiDPI (e.g. 1.5x). Use native Ozone Wayland so Generix's
-;; wp_fractional_scale_v1 + viewporter render crisp native pixels.
-;; Set NYXT_FORCE_X11=1 in the environment to fall back to XWayland if needed.
+;; Note: Nyxt 5.2.0's CEF Views backend requires --ozone-platform=x11 on Linux
+;; (--ozone-platform=wayland hangs before creating a window). If running on an
+;; unscaled XWayland compositor (or with GENERIX_NYXT_SCALE set), forward
+;; --force-device-scale-factor so CEF renders crisp HiDPI pixels directly.
 (define-configuration nyxt:browser
   ((cef:launch-options
-    (if (and (uiop:getenvp \"WAYLAND_DISPLAY\")
-             (not (equal \"1\" (uiop:getenvp \"NYXT_FORCE_X11\"))))
-        (append (remove-if (lambda (opt)
-                             (and (stringp opt)
-                                  (uiop:string-prefix-p \"--ozone-platform\" opt)))
-                           %slot-value%)
-                '(\"--ozone-platform=wayland\"))
-        %slot-value%))))
+    (let ((scale (uiop:getenvp \"GENERIX_NYXT_SCALE\")))
+      (if (and scale (plusp (length scale)))
+          (append (remove-if (lambda (opt)
+                               (and (stringp opt)
+                                    (uiop:string-prefix-p \"--force-device-scale-factor\" opt)))
+                             %slot-value%)
+                  (list (format nil \"--force-device-scale-factor=~A\" scale)))
+          %slot-value%)))))
 
 (define-configuration nyxt:browser
   ((nyxt:search-engines
