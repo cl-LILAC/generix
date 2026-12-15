@@ -6,7 +6,16 @@
           chat-toggle-all-tools
           chat-minimap-rail
           chat-jump-to-turn
-          chat-stop-agent))
+          chat-stop-agent
+          parse-inline-markdown
+          chat-rich-text
+          chat-blockquote
+          chat-md-table
+          chat-hr
+          chat-composer-input
+          *chat-input-max-lines*
+          chat-composer-line-count
+          chat-composer-visual-lines))
 
 ;;; ===========================================================================
 ;;; Side2 Moshi-Inspired Chat View (apps/side2/side2-chat-ui.lisp)
@@ -81,6 +90,24 @@
         (:prompt-accent  #xD97706FF)
         (:pill-bg        #xE2E8F0FF)
         (:pill-border    #xCBD5E1FF)
+        (:inline-code-bg #xE2E8F0FF)
+        (:inline-code-border #xCBD5E1FF)
+        (:inline-code-fg #x0F766EFF)
+        (:italic-fg      #x475569FF)
+        (:link-fg        #x2563EBFF)
+        (:strike-fg      #x94A3B8FF)
+        (:quote-bg       #xF1F5F9FF)
+        (:quote-bar      #x64748BFF)
+        (:quote-fg       #x475569FF)
+        (:table-hdr-bg   #xE2E8F0FF)
+        (:table-row-alt  #xF1F5F9FF)
+        (:table-border   #xCBD5E1FF)
+        (:h1-fg          #x0F172AFF)
+        (:h1-rule        #xCBD5E1FF)
+        (:h2-fg          #x1D4ED8FF)
+        (:h3-fg          #x0F766EFF)
+        (:checkbox-done  #x15803DFF)
+        (:composer-ph    #x94A3B8FF)
         (otherwise       (theme-well-base theme)))
       (case key
         (:header-bg      #x182028FF)
@@ -129,6 +156,24 @@
         (:prompt-accent  #xF59E0BFF)
         (:pill-bg        #x232E3CFF)
         (:pill-border    #x344356FF)
+        (:inline-code-bg #x121923FF)
+        (:inline-code-border #x2C3A4DFF)
+        (:inline-code-fg #x7DD3FCFF)
+        (:italic-fg      #xCBD5E1FF)
+        (:link-fg        #x60A5FAFF)
+        (:strike-fg      #x64748BFF)
+        (:quote-bg       #x161E28FF)
+        (:quote-bar      #x4B6280FF)
+        (:quote-fg       #x94A3B8FF)
+        (:table-hdr-bg   #x16202CFF)
+        (:table-row-alt  #x18212BFF)
+        (:table-border   #x2D3B4EFF)
+        (:h1-fg          #xF8FAFCFF)
+        (:h1-rule        #x334155FF)
+        (:h2-fg          #x7DD3FCFF)
+        (:h3-fg          #x93C5FDFF)
+        (:checkbox-done  #x4ADE80FF)
+        (:composer-ph    #x64748BFF)
         (otherwise       (theme-well-base theme)))))
 
 (defun %chat-copy-to-clipboard (text)
@@ -706,71 +751,614 @@
     (canvas-stroke-rect c px py pw ph 1 (%chat-color theme :cp-rule))
     (canvas-draw-text c cap (+ px 8) ty (%chat-color theme :cp-fg) :font :ui-small)))
 
-;;; Rich Markdown parser -> retained widget list
+;;; Rich Markdown parser & retained rich-text / table / blockquote / hr widgets
+
+(defun %chat-open-url-or-file (target)
+  "Open a Markdown link TARGET: file:// URI or workspace path -> Editor, http(s):// -> browser."
+  (when (and (stringp target) (plusp (length target)))
+    (cond
+      ((and (>= (length target) 7) (string-equal "file://" target :end2 7))
+       (let* ((rest (subseq target 7))
+              (hash (position #\# rest))
+              (path (if hash (subseq rest 0 hash) rest))
+              (frag (if hash (subseq rest (1+ hash)) ""))
+              (line (when (and (>= (length frag) 2)
+                               (member (char frag 0) '(#\L #\l)))
+                      (ignore-errors
+                        (parse-integer frag :start 1 :junk-allowed t)))))
+         (%chat-open-file path (or line 1) 0)))
+      ((or (and (>= (length target) 8) (string-equal "https://" target :end2 8))
+           (and (>= (length target) 7) (string-equal "http://" target :end2 7)))
+       (let ((sy-pkg (find-package :generix.switchyard-app)))
+         (let ((fn (and sy-pkg (find-symbol "OPEN-ARTIFACT-URL" sy-pkg))))
+           (if (and fn (fboundp fn))
+               (ignore-errors (funcall fn target))
+               (when (and (<= (length target) 2048)
+                          (notany (lambda (ch)
+                                    (let ((c (char-code ch)))
+                                      (or (< c 33) (= c 127))))
+                                  target))
+                 (ignore-errors
+                   (sb-ext:run-program "xdg-open" (list target)
+                                       :search t :wait nil
+                                       :input nil :output nil :error nil)))))))
+      (t
+       (let ((refs (extract-file-refs target nil)))
+         (if refs
+             (destructuring-bind (lbl path line col) (first refs)
+               (declare (ignore lbl))
+               (%chat-open-file path line col))
+             (%chat-open-file target 1 0)))))))
+
+(defun %md-word-char-p (ch)
+  (and (characterp ch) (or (alphanumericp ch) (char= ch #\_))))
+
+(defun %md-find-closing (text delim start)
+  "Find DELIM in TEXT starting at START, ignoring escaped occurrences."
+  (let ((dlen (length delim))
+        (len (length text)))
+    (loop for i from start to (- len dlen)
+          when (and (string= text delim :start1 i :end1 (+ i dlen))
+                    (or (zerop i) (not (char= #\\ (char text (1- i))))))
+            return i)))
+
+(defun parse-inline-markdown (text)
+  "Parse inline Markdown in TEXT into a list of spans:
+  (:TEXT str) | (:BOLD str) | (:ITALIC str) | (:CODE str)
+  (:STRIKE str) | (:LINK label target).
+Preserves unmatched markers verbatim and never drops characters."
+  (let* ((s (if (stringp text) text ""))
+         (len (length s))
+         (runs nil)
+         (buf (make-string-output-stream))
+         (i 0))
+    (flet ((flush-text ()
+             (let ((chunk (get-output-stream-string buf)))
+               (when (plusp (length chunk))
+                 (push (list :text chunk) runs)))))
+      (loop while (< i len) do
+        (let ((ch (char s i)))
+          (cond
+            ;; Backslash escape for punctuation
+            ((and (char= ch #\\) (< (1+ i) len)
+                  (find (char s (1+ i)) "\\`*_{}[]()#+-.!~"))
+             (write-char (char s (1+ i)) buf)
+             (incf i 2))
+            ;; Inline code: `...` or ``...``
+            ((char= ch #\`)
+             (let* ((ticks (loop for j from i below len
+                                 while (char= #\` (char s j)) count 1))
+                    (delim (subseq s i (+ i ticks)))
+                    (close (search delim s :start2 (+ i ticks))))
+               (if close
+                   (let ((inner (subseq s (+ i ticks) close)))
+                     (flush-text)
+                     (push (list :code (if (and (> (length inner) 1)
+                                                (char= #\Space (char inner 0))
+                                                (char= #\Space (char inner (1- (length inner)))))
+                                           (subseq inner 1 (1- (length inner)))
+                                           inner))
+                           runs)
+                     (setf i (+ close ticks)))
+                   (progn
+                     (write-string delim buf)
+                     (incf i ticks)))))
+            ;; Markdown link: [label](target)
+            ((char= ch #\[)
+             (let* ((rb (position #\] s :start (1+ i)))
+                    (lp (and rb (< (1+ rb) len) (char= #\( (char s (1+ rb))) (1+ rb)))
+                    (rp (and lp (position #\) s :start (1+ lp)))))
+               (if (and rb lp rp (> rb (1+ i)) (> rp (1+ lp)))
+                   (let ((label (subseq s (1+ i) rb))
+                         (target (%trim-ws (subseq s (1+ lp) rp))))
+                     (flush-text)
+                     (push (list :link label target) runs)
+                     (setf i (1+ rp)))
+                   (progn
+                     (write-char ch buf)
+                     (incf i)))))
+            ;; Bold: **...** or __...__
+            ((and (< (1+ i) len)
+                  (or (and (char= ch #\*) (char= #\* (char s (1+ i))))
+                      (and (char= ch #\_) (char= #\_ (char s (1+ i)))
+                           (or (zerop i) (not (%md-word-char-p (char s (1- i))))))))
+             (let* ((delim (subseq s i (+ i 2)))
+                    (close (%md-find-closing s delim (+ i 2))))
+               (if (and close (> close (+ i 2))
+                        (not (char= #\Space (char s (+ i 2)))))
+                   (progn
+                     (flush-text)
+                     (push (list :bold (subseq s (+ i 2) close)) runs)
+                     (setf i (+ close 2)))
+                   (progn
+                     (write-string delim buf)
+                     (incf i 2)))))
+            ;; Strikethrough: ~~...~~
+            ((and (< (1+ i) len) (char= ch #\~) (char= #\~ (char s (1+ i))))
+             (let ((close (%md-find-closing s "~~" (+ i 2))))
+               (if (and close (> close (+ i 2)))
+                   (progn
+                     (flush-text)
+                     (push (list :strike (subseq s (+ i 2) close)) runs)
+                     (setf i (+ close 2)))
+                   (progn
+                     (write-string "~~" buf)
+                     (incf i 2)))))
+            ;; Italic: *...* or _..._ (underscore requires non-word boundary so foo_bar_baz stays plain)
+            ((or (and (char= ch #\*) (< (1+ i) len) (not (char= #\Space (char s (1+ i)))))
+                 (and (char= ch #\_) (< (1+ i) len) (not (char= #\Space (char s (1+ i))))
+                      (or (zerop i) (not (%md-word-char-p (char s (1- i)))))))
+             (let* ((delim (string ch))
+                    (close (%md-find-closing s delim (1+ i))))
+               (if (and close (> close (1+ i))
+                        (not (char= #\Space (char s (1- close))))
+                        (or (char= ch #\*)
+                            (>= (1+ close) len)
+                            (not (%md-word-char-p (char s (1+ close))))))
+                   (progn
+                     (flush-text)
+                     (push (list :italic (subseq s (1+ i) close)) runs)
+                     (setf i (1+ close)))
+                   (progn
+                     (write-char ch buf)
+                     (incf i)))))
+            (t
+             (write-char ch buf)
+             (incf i)))))
+      (flush-text))
+    (nreverse runs)))
 
 (defun %strip-inline-md (text)
-  "Lightly clean **bold** and inline `code` markers for clean readable UI prose."
-  (let ((len (length text)))
-    (if (and (not (find #\* text)) (not (find #\` text)))
-        text
-        (with-output-to-string (out)
-          (let ((i 0))
-            (loop while (< i len) do
-              (cond
-                ((and (< (1+ i) len) (char= #\* (char text i)) (char= #\* (char text (1+ i))))
-                 (incf i 2))
-                ((char= #\` (char text i))
-                 (incf i 1))
-                (t
-                 (write-char (char text i) out)
-                 (incf i)))))))))
+  "Flatten inline Markdown spans into plain text (for table cells and summaries)."
+  (with-output-to-string (out)
+    (dolist (run (parse-inline-markdown text))
+      (write-string (second run) out))))
 
-(defun %heading-text (trimmed)
-  "If TRIMMED starts with 1..3 '#' followed by space, return the heading text, else NIL."
+;;; Cached rich-text font helpers (0 B on steady frames)
+(declaim (type fixnum *md-font-cache-sz*))
+(defvar *md-font-cache-sz* -1)
+(defvar *md-font-h1* :ui-bold)
+(defvar *md-font-h2* :ui-bold)
+(defvar *md-font-code* :mono-small)
+
+(defun %ensure-md-fonts ()
+  (let ((sz (if (boundp 'generix.canvas:*ui-font-size*)
+                (the fixnum generix.canvas:*ui-font-size*)
+                13)))
+    (unless (= sz *md-font-cache-sz*)
+      (setf *md-font-h1* (cons :ui-bold (min 26 (+ sz 3)))
+            *md-font-h2* (cons :ui-bold (min 24 (+ sz 1)))
+            *md-font-code* (cons :mono (max 10 (1- sz)))
+            *md-font-cache-sz* sz))))
+
+(defun %rich-span-font (kind heading-level)
+  (%ensure-md-fonts)
+  (cond
+    ((eql heading-level 1) *md-font-h1*)
+    ((eql heading-level 2) *md-font-h2*)
+    ((integerp heading-level) :ui-bold)
+    ((eq kind :bold) :ui-bold)
+    ((eq kind :code) *md-font-code*)
+    (t :ui)))
+
+(defclass chat-rich-text (ui-node)
+  ((raw-text      :initarg :text          :initform ""  :reader rich-raw-text)
+   (runs          :initarg :runs          :initform nil :accessor rich-runs)
+   (prefix        :initarg :prefix        :initform nil :reader rich-prefix)
+   (prefix-kind   :initarg :prefix-kind   :initform nil :reader rich-prefix-kind)
+   (indent-px     :initarg :indent-px     :initform 0   :reader rich-indent-px)
+   (heading-level :initarg :heading-level :initform nil :reader rich-heading-level)
+   (error-p       :initarg :error-p       :initform nil :reader rich-error-p)
+   (quote-p       :initarg :quote-p       :initform nil :reader rich-quote-p)
+   ;; Cached layout (recomputed only when width or font-size changes -> 0 B render)
+   (wrapped-lines :initform nil :accessor rich-wrapped-lines)
+   (link-rects    :initform nil :accessor rich-link-rects)
+   (prefix-w      :initform 0   :accessor rich-prefix-w)
+   (line-h        :initform 18  :accessor rich-line-h)
+   (wrap-w        :initform -1  :accessor rich-wrap-w)
+   (wrap-fs       :initform -1  :accessor rich-wrap-fs))
+  (:default-initargs :min-w 40 :min-h 18)
+  (:documentation "Rich inline Markdown block (bold, italic, inline code pills, links, strike, headings, hanging-indent lists). 0 B render."))
+
+(defmethod ui-pointer-action ((n chat-rich-text) (button (eql 272)))
+  (when (rich-link-rects n)
+    (values :open "Open Markdown link")))
+
+(defun %tokenize-rich-runs (runs)
+  "Split text/bold/italic/strike/link runs into word+space tokens; keep :code pills atomic."
+  (let ((tokens nil))
+    (dolist (run runs)
+      (destructuring-bind (kind text &optional target) run
+        (if (eq kind :code)
+            (push (list :code text nil) tokens)
+            (let ((len (length text)) (i 0))
+              (loop while (< i len) do
+                (let ((ws (char= #\Space (char text i))))
+                  (let ((j (loop for k from (1+ i) below len
+                                 while (eq ws (char= #\Space (char text k)))
+                                 finally (return k))))
+                    (push (list kind (subseq text i j) target) tokens)
+                    (setf i j))))))))
+    (nreverse tokens)))
+
+(defun %ensure-rich-layout (node avail-w)
+  "Recompute wrapped visual lines and link hit-rects only when width or font size changes."
+  (%ensure-md-fonts)
+  (let* ((sz (if (boundp 'generix.canvas:*ui-font-size*)
+                 (the fixnum generix.canvas:*ui-font-size*)
+                 13))
+         (w (max 80 avail-w)))
+    (when (or (/= w (rich-wrap-w node)) (/= sz (rich-wrap-fs node)))
+      (let* ((hl (rich-heading-level node))
+             (base-font (%rich-span-font :text hl))
+             (lh (multiple-value-bind (_cw ch _asc) (generix.canvas:font-metrics :font base-font)
+                   (declare (ignore _cw _asc))
+                   (max (+ ch 5) (cond ((eql hl 1) (+ sz 11))
+                                       ((eql hl 2) (+ sz 8))
+                                       (t (+ sz 6))))))
+             (pref (rich-prefix node))
+             (pref-w (if (and (stringp pref) (plusp (length pref)))
+                         (+ (measure-text pref :font :ui-bold) 4)
+                         0))
+             (content-x (+ (rich-indent-px node) pref-w))
+             (max-w (max 48 (- w content-x 2)))
+             (tokens (%tokenize-rich-runs (rich-runs node)))
+             (lines nil)
+             (cur-segs nil)
+             (cur-x 0)
+             (links nil))
+        (flet ((flush-line ()
+                 (push (nreverse cur-segs) lines)
+                 (setf cur-segs nil cur-x 0)))
+          (dolist (tok tokens)
+            (destructuring-bind (kind txt target) tok
+              (let* ((space-only (and (not (eq kind :code))
+                                      (plusp (length txt))
+                                      (every (lambda (ch) (char= #\Space ch)) txt)))
+                     (font (%rich-span-font kind hl))
+                     (tw (measure-text txt :font font))
+                     (seg-w (if (eq kind :code) (+ tw 8) tw)))
+                (cond
+                  ((and space-only (zerop cur-x))
+                   nil)
+                  ((and (plusp cur-x) (> (+ cur-x seg-w) max-w))
+                   (flush-line)
+                   (unless space-only
+                     (push (list cur-x seg-w kind txt target font) cur-segs)
+                     (incf cur-x seg-w)))
+                  (t
+                   (push (list cur-x seg-w kind txt target font) cur-segs)
+                   (incf cur-x seg-w))))))
+          (when (or cur-segs (null lines))
+            (flush-line)))
+        (let ((ordered (nreverse lines)))
+          (loop for line in ordered for row from 0
+                for ly = (* row lh) do
+                  (dolist (seg line)
+                    (destructuring-bind (sx sw kind txt target font) seg
+                      (declare (ignore txt font))
+                      (when (and (eq kind :link) (stringp target) (plusp (length target)))
+                        (push (list (+ content-x sx) ly sw lh target) links)))))
+          (setf (rich-wrapped-lines node) ordered
+                (rich-link-rects node) (nreverse links)
+                (rich-prefix-w node) pref-w
+                (rich-line-h node) lh
+                (rich-wrap-w node) w
+                (rich-wrap-fs node) sz))))))
+
+(defmethod ui-measure ((n chat-rich-text) w h)
+  (declare (ignore h))
+  (%ensure-rich-layout n (if (and (integerp w) (> w 60)) w 520))
+  (let* ((nlines (max 1 (length (rich-wrapped-lines n))))
+         (extra (if (eql (rich-heading-level n) 1) 6 2)))
+    (values (min (max 80 (if (integerp w) w 520)) (max 80 (rich-wrap-w n)))
+            (+ (* nlines (rich-line-h n)) extra))))
+
+(defmethod ui-layout ((n chat-rich-text) x y w h)
+  (declare (ignore x y h))
+  (%ensure-rich-layout n w))
+
+(defmethod ui-handle-pointer ((n chat-rich-text) phase x y button mods)
+  (declare (ignore mods))
+  (when (and (eq phase :press) (= button 272) (rich-link-rects n))
+    (let ((lx (- x (ui-x n)))
+          (ly (- y (ui-y n))))
+      (dolist (rect (rich-link-rects n))
+        (destructuring-bind (rx ry rw rh target) rect
+          (when (and (<= rx lx (+ rx rw)) (<= ry ly (+ ry rh)))
+            (play-sound :click)
+            (%chat-open-url-or-file target)
+            (return-from ui-handle-pointer t)))))))
+
+(defmethod ui-render ((n chat-rich-text) c theme root)
+  (let* ((x (ui-draw-x n root))
+         (y (ui-draw-y n root))
+         (w (ui-w n))
+         (h (ui-h n))
+         (lh (rich-line-h n))
+         (hl (rich-heading-level n))
+         (indent (rich-indent-px n))
+         (pref (rich-prefix n))
+         (pref-w (rich-prefix-w n))
+         (content-x (+ x indent pref-w))
+         (base-fg (cond ((rich-error-p n) (%chat-color theme :err-fg))
+                        ((eql hl 1) (%chat-color theme :h1-fg))
+                        ((eql hl 2) (%chat-color theme :h2-fg))
+                        ((eql hl 3) (%chat-color theme :h3-fg))
+                        ((integerp hl) (theme-syn-kw theme))
+                        ((rich-quote-p n) (%chat-color theme :quote-fg))
+                        (t (theme-well-fg theme)))))
+    (generix.ui::with-widget-clip (c x y w h)
+      ;; Hanging bullet / number / checkbox prefix on line 0
+      (when (and (stringp pref) (plusp (length pref)))
+        (let ((pcol (case (rich-prefix-kind n)
+                      (:check-done (%chat-color theme :checkbox-done))
+                      (:check-open (theme-muted-fg theme))
+                      (t (theme-syn-kw theme)))))
+          (canvas-draw-text c pref (+ x indent) (+ y 2) pcol :font :ui-bold)))
+      ;; Wrapped rich spans (0 B steady-state)
+      (loop for line in (rich-wrapped-lines n)
+            for row from 0
+            for ly = (+ y (* row lh)) do
+              (dolist (seg line)
+                (destructuring-bind (sx sw kind txt target font) seg
+                  (declare (ignore target))
+                  (let ((px (+ content-x sx)))
+                    (case kind
+                      (:code
+                       (let ((ph (max 14 (- lh 3))))
+                         (canvas-fill-rect c px (+ ly 1) sw ph (%chat-color theme :inline-code-bg))
+                         (canvas-stroke-rect c px (+ ly 1) sw ph 1 (%chat-color theme :inline-code-border))
+                         (canvas-draw-text c txt (+ px 4) (+ ly 2)
+                                           (%chat-color theme :inline-code-fg) :font font)))
+                      (:link
+                       (let ((lcol (%chat-color theme :link-fg)))
+                         (canvas-draw-text c txt px (+ ly 2) lcol :font font)
+                         (canvas-fill-rect c px (+ ly lh -3) (max 1 sw) 1 lcol)))
+                      (:strike
+                       (let ((scol (%chat-color theme :strike-fg)))
+                         (canvas-draw-text c txt px (+ ly 2) scol :font font)
+                         (canvas-fill-rect c px (+ ly (floor lh 2)) (max 1 sw) 1 scol)))
+                      (:italic
+                       (canvas-draw-text c txt px (+ ly 2) (%chat-color theme :italic-fg) :font font))
+                      (t
+                       (canvas-draw-text c txt px (+ ly 2) base-fg :font font)))))))
+      ;; Subtle hairline under H1 headings
+      (when (eql hl 1)
+        (canvas-fill-rect c x (+ y h -2) w 1 (%chat-color theme :h1-rule))))))
+
+(defclass chat-blockquote (ui-vstack) ()
+  (:default-initargs :padding 6 :gap 3)
+  (:documentation "Left-accented Markdown blockquote container (0 B render)."))
+
+(defmethod ui-render :before ((n chat-blockquote) c theme root)
+  (let ((x (ui-draw-x n root)) (y (ui-draw-y n root))
+        (w (ui-w n)) (h (ui-h n)))
+    (canvas-fill-rect c x y w h (%chat-color theme :quote-bg))
+    (canvas-fill-rect c x y 3 h (%chat-color theme :quote-bar))))
+
+(defclass chat-hr (ui-node) ()
+  (:default-initargs :min-w 40 :min-h 9)
+  (:documentation "Sleek horizontal rule for Markdown --- / *** dividers (0 B render)."))
+
+(defmethod ui-measure ((n chat-hr) w h)
+  (declare (ignore h))
+  (values (max 40 (if (integerp w) w 240)) 9))
+
+(defmethod ui-render ((n chat-hr) c theme root)
+  (let ((x (ui-draw-x n root)) (y (ui-draw-y n root)) (w (ui-w n)) (h (ui-h n)))
+    (canvas-fill-rect c x (+ y (floor h 2)) w 1 (%chat-color theme :cp-rule))))
+
+(defclass chat-md-table (ui-node)
+  ((headers    :initarg :headers :initform nil :reader md-table-headers)
+   (rows       :initarg :rows    :initform nil :reader md-table-rows)
+   (col-widths :initform nil :accessor md-table-col-widths)
+   (row-h      :initform 22  :accessor md-table-row-h)
+   (cached-w   :initform -1  :accessor md-table-cached-w)
+   (cached-fs  :initform -1  :accessor md-table-cached-fs))
+  (:default-initargs :min-w 120 :min-h 44)
+  (:documentation "Bordered GFM Markdown table with bold header and zebra rows (0 B render)."))
+
+(defun %ensure-md-table-layout (n avail-w)
+  (let* ((sz (if (boundp 'generix.canvas:*ui-font-size*)
+                 (the fixnum generix.canvas:*ui-font-size*)
+                 13))
+         (w (max 120 avail-w))
+         (ncols (max 1 (length (md-table-headers n)))))
+    (when (or (/= w (md-table-cached-w n)) (/= sz (md-table-cached-fs n)))
+      (let ((nat (make-array ncols :initial-element 40)))
+        (loop for h in (md-table-headers n) for i from 0 below ncols do
+          (setf (aref nat i) (max (aref nat i) (+ 16 (measure-text h :font :ui-bold)))))
+        (dolist (row (md-table-rows n))
+          (loop for cell in row for i from 0 below ncols do
+            (setf (aref nat i) (max (aref nat i) (+ 16 (measure-text cell :font :ui))))))
+        (let* ((total (max 1 (loop for cw across nat sum cw)))
+               (scaled (make-array ncols :initial-element 40))
+               (used 0))
+          (dotimes (i ncols)
+            (let ((cw (if (= i (1- ncols))
+                          (max 28 (- w used))
+                          (max 28 (floor (* w (aref nat i)) total)))))
+              (setf (aref scaled i) cw)
+              (incf used cw)))
+          (setf (md-table-col-widths n) scaled
+                (md-table-row-h n) (max 22 (+ sz 9))
+                (md-table-cached-w n) w
+                (md-table-cached-fs n) sz))))))
+
+(defmethod ui-measure ((n chat-md-table) w h)
+  (declare (ignore h))
+  (%ensure-md-table-layout n (if (and (integerp w) (> w 80)) w 480))
+  (values (md-table-cached-w n)
+          (+ 2 (* (1+ (length (md-table-rows n))) (md-table-row-h n)))))
+
+(defmethod ui-layout ((n chat-md-table) x y w h)
+  (declare (ignore x y h))
+  (%ensure-md-table-layout n w))
+
+(defmethod ui-render ((n chat-md-table) c theme root)
+  (let* ((x (ui-draw-x n root)) (y (ui-draw-y n root))
+         (w (ui-w n)) (h (ui-h n))
+         (rh (md-table-row-h n))
+         (widths (md-table-col-widths n))
+         (ncols (if widths (length widths) 0))
+         (border (%chat-color theme :table-border))
+         (hdr-bg (%chat-color theme :table-hdr-bg))
+         (alt-bg (%chat-color theme :table-row-alt))
+         (fg (theme-well-fg theme))
+         (ty-off (max 2 (floor (- rh 15) 2))))
+    (when (plusp ncols)
+      (canvas-fill-rect c x y w h (theme-well-base theme))
+      ;; Header row
+      (canvas-fill-rect c x y w rh hdr-bg)
+      (let ((cx x))
+        (loop for cell in (md-table-headers n) for i from 0 below ncols
+              for cw = (aref widths i) do
+                (generix.ui::with-widget-clip (c (+ cx 6) y (max 0 (- cw 10)) rh)
+                  (canvas-draw-text c cell (+ cx 6) (+ y ty-off) fg :font :ui-bold))
+                (when (< i (1- ncols))
+                  (canvas-fill-rect c (+ cx cw -1) y 1 h border))
+                (incf cx cw)))
+      (canvas-fill-rect c x (+ y rh -1) w 1 border)
+      ;; Body rows
+      (loop for row in (md-table-rows n) for ri from 0
+            for ry = (+ y (* (1+ ri) rh)) do
+              (when (oddp ri)
+                (canvas-fill-rect c x ry w rh alt-bg))
+              (let ((cx x))
+                (loop for cell in row for i from 0 below ncols
+                      for cw = (aref widths i) do
+                        (generix.ui::with-widget-clip (c (+ cx 6) ry (max 0 (- cw 10)) rh)
+                          (canvas-draw-text c cell (+ cx 6) (+ ry ty-off) fg :font :ui))
+                        (incf cx cw)))
+              (canvas-fill-rect c x (+ ry rh -1) w 1 border))
+      (canvas-stroke-rect c x y w h 1 border))))
+
+(defun %heading-parts (trimmed)
+  "If TRIMMED starts with 1..4 '#' followed by space, return (VALUES level text)."
   (let ((len (length trimmed)))
     (when (and (> len 2) (char= #\# (char trimmed 0)))
-      (let ((hashes (loop for i from 0 below (min 4 len)
+      (let ((hashes (loop for i from 0 below (min 5 len)
                           while (char= #\# (char trimmed i))
                           count 1)))
-        (when (and (<= 1 hashes 3) (< hashes len) (char= #\Space (char trimmed hashes)))
-          (%trim-ws (subseq trimmed (1+ hashes))))))))
+        (when (and (<= 1 hashes 4) (< hashes len) (char= #\Space (char trimmed hashes)))
+          (values hashes (%trim-ws (subseq trimmed (1+ hashes)))))))))
 
-(defun %bullet-text (trimmed)
-  "If TRIMMED is a bullet item (- , * , • ), return clean indented bullet line, else NIL."
-  (let ((len (length trimmed)))
+(defun %hr-line-p (trimmed)
+  (and (>= (length trimmed) 3)
+       (let ((ch (char trimmed 0)))
+         (and (member ch '(#\- #\* #\_))
+              (every (lambda (c) (or (char= c ch) (char= c #\Space))) trimmed)
+              (>= (count ch trimmed) 3)))))
+
+(defun %table-row-cells (trimmed)
+  "Split a Markdown pipe-table row into cleaned cell strings, or NIL if not a pipe row."
+  (when (and (>= (length trimmed) 3) (find #\| trimmed))
+    (let* ((s (string-trim '(#\Space #\Tab) trimmed))
+           (s (if (and (plusp (length s)) (char= #\| (char s 0))) (subseq s 1) s))
+           (s (if (and (plusp (length s)) (char= #\| (char s (1- (length s)))))
+                  (subseq s 0 (1- (length s)))
+                  s))
+           (parts (uiop:split-string s :separator '(#\|))))
+      (when (>= (length parts) 2)
+        (mapcar (lambda (c) (%strip-inline-md (%trim-ws c))) parts)))))
+
+(defun %table-sep-line-p (trimmed)
+  (let ((cells (%table-row-cells trimmed)))
+    (and cells
+         (every (lambda (c)
+                  (and (plusp (length c))
+                       (every (lambda (ch) (member ch '(#\- #\: #\Space))) c)
+                       (find #\- c)))
+                cells))))
+
+(defun %list-item-parts (raw)
+  "Parse a Markdown list item (bullet, nested bullet, task checkbox, or numbered list).
+Returns (VALUES prefix prefix-kind indent-px body-text) or NIL."
+  (let* ((lead-spaces (loop for ch across raw while (char= ch #\Space) count 1))
+         (level (min 3 (floor lead-spaces 2)))
+         (trimmed (%trim-ws raw))
+         (len (length trimmed))
+         (indent (+ 4 (* level 14))))
     (cond
+      ;; Task checkbox: - [x] ... or - [ ] ...
+      ((and (>= len 6)
+            (member (char trimmed 0) '(#\- #\*))
+            (char= #\Space (char trimmed 1))
+            (char= #\[ (char trimmed 2))
+            (member (char trimmed 3) '(#\Space #\x #\X))
+            (char= #\] (char trimmed 4))
+            (char= #\Space (char trimmed 5)))
+       (let ((done (not (char= #\Space (char trimmed 3)))))
+         (values (if done "☑" "☐") (if done :check-done :check-open)
+                 indent (%trim-ws (subseq trimmed 6)))))
+      ;; Unordered bullet: - , * , • 
       ((and (>= len 2)
             (member (char trimmed 0) '(#\- #\*))
             (char= #\Space (char trimmed 1)))
-       (concatenate 'string "  • " (%strip-inline-md (%trim-ws (subseq trimmed 2)))))
+       (values (case level (0 "•") (1 "◦") (t "▪")) :bullet indent
+               (%trim-ws (subseq trimmed 2))))
       ((and (>= len 2) (eql 0 (search "• " trimmed)))
-       (concatenate 'string "  • " (%strip-inline-md (%trim-ws (subseq trimmed 2)))))
+       (values "•" :bullet indent (%trim-ws (subseq trimmed 2))))
+      ;; Ordered numbered list: 1. foo, 12. bar
+      ((and (>= len 3) (digit-char-p (char trimmed 0)))
+       (let ((dot (position #\. trimmed)))
+         (when (and dot (<= 1 dot 3)
+                    (< (1+ dot) len)
+                    (char= #\Space (char trimmed (1+ dot)))
+                    (every #'digit-char-p (subseq trimmed 0 dot)))
+           (values (subseq trimmed 0 (1+ dot)) :number indent
+                   (%trim-ws (subseq trimmed (+ dot 2)))))))
       (t nil))))
 
-(defun %build-moshi-markdown-widgets (text &key error-p)
-  "Turn Markdown TEXT into headings, bullets, readable :UI prose labels, and sunken CHAT-CODE-BLOCKs."
-  (let ((widgets nil)
-        (in-code nil)
-        (code-lang "")
-        (code-lines nil)
-        (para-lines nil)
-        (lines (uiop:split-string (or text "") :separator '(#\Newline))))
+(defun %blockquote-line-text (trimmed)
+  (when (and (plusp (length trimmed)) (char= #\> (char trimmed 0)))
+    (if (and (> (length trimmed) 1) (char= #\Space (char trimmed 1)))
+        (subseq trimmed 2)
+        (subseq trimmed 1))))
+
+(defun %make-rich-widget (text &key prefix prefix-kind (indent-px 0) heading-level error-p quote-p)
+  (let ((capped (if (> (length text) 8000) (concatenate 'string (subseq text 0 7997) "...") text)))
+    (make-instance 'chat-rich-text
+                   :text capped
+                   :runs (parse-inline-markdown capped)
+                   :prefix prefix :prefix-kind prefix-kind
+                   :indent-px indent-px :heading-level heading-level
+                   :error-p error-p :quote-p quote-p)))
+
+(defun %build-moshi-markdown-widgets (text &key error-p quote-p)
+  "Turn Markdown TEXT into rich inline blocks (bold/italic/code-pills/links/strike),
+multi-level headings, hanging-indent lists/checkboxes, blockquotes, GFM tables, HRs,
+and sunken diff-aware CHAT-CODE-BLOCKs."
+  (let* ((widgets nil)
+         (in-code nil)
+         (code-lang "")
+         (code-lines nil)
+         (para-lines nil)
+         (quote-lines nil)
+         (vec (coerce (uiop:split-string (or text "") :separator '(#\Newline)) 'vector))
+         (n (length vec))
+         (idx 0))
     (flet ((flush-para ()
              (when para-lines
                (let ((joined (format nil "~{~A~^ ~}" (nreverse para-lines))))
                  (when (plusp (length joined))
-                   (push (make-instance 'ui-wrapped-label
-                                        :text (display-text (%strip-inline-md joined) 800)
-                                        :font :ui
-                                        :color-role (if error-p :err nil))
-                         widgets)))
+                   (push (%make-rich-widget joined :error-p error-p :quote-p quote-p) widgets)))
                (setf para-lines nil)))
+           (flush-quote ()
+             (when quote-lines
+               (let* ((qtext (format nil "~{~A~^~%~}" (nreverse quote-lines)))
+                      (children (%build-moshi-markdown-widgets qtext :error-p error-p :quote-p t)))
+                 (when children
+                   (push (make-instance 'chat-blockquote :children children) widgets)))
+               (setf quote-lines nil)))
            (flush-code ()
              (when code-lines
                (push (%build-chat-code-block code-lang (nreverse code-lines)) widgets)
                (setf code-lines nil code-lang ""))))
-      (dolist (raw lines)
-        (let ((trimmed (%trim-ws raw)))
+      (loop while (< idx n) do
+        (let* ((raw (string-right-trim '(#\Return) (aref vec idx)))
+               (trimmed (%trim-ws raw)))
           (cond
             ((eql 0 (search "```" trimmed))
              (cond
@@ -779,32 +1367,63 @@
                 (setf in-code nil))
                (t
                 (flush-para)
+                (flush-quote)
                 (setf in-code t
                       code-lang (%trim-ws (subseq trimmed 3))
-                      code-lines nil))))
+                      code-lines nil)))
+             (incf idx))
             (in-code
-             (push (string-right-trim '(#\Return) raw) code-lines))
+             (push raw code-lines)
+             (incf idx))
             ((zerop (length trimmed))
-             (flush-para))
+             (flush-para)
+             (flush-quote)
+             (incf idx))
+            ;; Blockquote lines (> ...)
+            ((and (not quote-p) (%blockquote-line-text trimmed))
+             (flush-para)
+             (push (%blockquote-line-text trimmed) quote-lines)
+             (incf idx))
+            ;; GFM Markdown Table (header row + |---| separator row + body rows)
+            ((and (< (1+ idx) n)
+                  (%table-row-cells trimmed)
+                  (%table-sep-line-p (%trim-ws (string-right-trim '(#\Return) (aref vec (1+ idx))))))
+             (flush-para)
+             (flush-quote)
+             (let ((headers (%table-row-cells trimmed))
+                   (rows nil))
+               (incf idx 2)
+               (loop while (< idx n)
+                     for next-t = (%trim-ws (string-right-trim '(#\Return) (aref vec idx)))
+                     for cells = (and (plusp (length next-t)) (%table-row-cells next-t))
+                     while cells do
+                       (push cells rows)
+                       (incf idx))
+               (push (make-instance 'chat-md-table :headers headers :rows (nreverse rows)) widgets)))
+            ;; Horizontal rule (--- / ***)
+            ((%hr-line-p trimmed)
+             (flush-para)
+             (flush-quote)
+             (push (make-instance 'chat-hr) widgets)
+             (incf idx))
             (t
-             (let ((hd (%heading-text trimmed))
-                   (bl (%bullet-text trimmed)))
-               (cond
-                 (hd
-                  (flush-para)
-                  (push (make-instance 'ui-wrapped-label
-                                       :text (display-text (%strip-inline-md hd) 200)
-                                       :font :ui-bold
-                                       :color-role :kw)
-                        widgets))
-                 (bl
-                  (flush-para)
-                  (push (make-instance 'ui-wrapped-label
-                                       :text (display-text bl 400)
-                                       :font :ui)
-                        widgets))
-                 (t
-                  (push trimmed para-lines))))))))
+             (flush-quote)
+             (multiple-value-bind (hl htext) (%heading-parts trimmed)
+               (if hl
+                   (progn
+                     (flush-para)
+                     (push (%make-rich-widget htext :heading-level hl :error-p error-p :quote-p quote-p)
+                           widgets))
+                   (multiple-value-bind (pref pkind indent body) (%list-item-parts raw)
+                     (if pref
+                         (progn
+                           (flush-para)
+                           (push (%make-rich-widget body :prefix pref :prefix-kind pkind
+                                                         :indent-px indent :error-p error-p :quote-p quote-p)
+                                 widgets))
+                         (push trimmed para-lines)))))
+             (incf idx)))))
+      (flush-quote)
       (if in-code (flush-code) (flush-para)))
     (nreverse widgets)))
 
@@ -1221,6 +1840,437 @@ Returns the matched CHAT-MESSAGE-CARD or NIL."
     (when rail (ui-invalidate rail)))
   (refresh-moshi-chat-header app))
 
+;;; ---------------------------------------------------------------------------
+;;; 8b. Auto-Expanding Multi-Line Chat Composer Input (1..*chat-input-max-lines*)
+;;; ---------------------------------------------------------------------------
+
+(defparameter *chat-input-max-lines* 6
+  "Maximum visible lines CHAT-COMPOSER-INPUT grows to vertically before scrolling internally.")
+
+(defclass chat-composer-input (ui-text-input)
+  ((placeholder   :initarg :placeholder :initform "Message agent… (Enter send · Shift+Enter newline)"
+                  :reader composer-placeholder)
+   (wrapped-lines :initform nil :accessor composer-lines-cache)
+   (cache-text    :initform nil :accessor composer-cache-text)
+   (cache-w       :initform -1  :accessor composer-cache-w)
+   (cache-fs      :initform -1  :accessor composer-cache-fs)
+   (line-h        :initform 18  :accessor composer-line-h)
+   (scroll-line   :initform 0   :accessor composer-scroll-line)
+   (last-vis-rows :initform 1   :accessor composer-last-vis-rows)
+   (goal-x        :initform nil :accessor composer-goal-x))
+  (:default-initargs :value "" :font :ui :min-w 64 :min-h 28)
+  (:documentation "Auto-wrapping, vertically auto-expanding multi-line chat input (subclass of UI-TEXT-INPUT, 0 B idle)."))
+
+(defmethod ui-pointer-action ((n chat-composer-input) (button (eql 272)))
+  (values :select "Place cursor or select message text"))
+
+(defmethod ui-repeatable-key-p ((n chat-composer-input) ks mods)
+  (and (zerop (logand mods #x48))
+       (or (<= #x20 ks #x7e)
+           (member ks '(#xff08 #xffff #xff51 #xff52 #xff53 #xff54)))))
+
+(defun %composer-wrap-text (text max-w font)
+  "Wrap TEXT across explicit #\\Newline boundaries and soft word/char wraps to fit MAX-W.
+Returns a list of (START END SLICE) triples where indices are into TEXT."
+  (let* ((s (if (stringp text) text ""))
+         (len (length s))
+         (limit (max 40 max-w))
+         (out nil)
+         (p 0))
+    (flet ((wrap-segment (seg-start seg-end)
+             (if (= seg-start seg-end)
+                 (push (list seg-start seg-end "") out)
+                 (let ((cur seg-start))
+                   (loop while (< cur seg-end) do
+                     (let* ((slice (subseq s cur seg-end))
+                            (sw (measure-text slice :font font)))
+                       (if (<= sw limit)
+                           (progn
+                             (push (list cur seg-end slice) out)
+                             (setf cur seg-end))
+                           ;; Binary search longest prefix fitting LIMIT, then back up to word space.
+                           (let ((lo 1) (hi (- seg-end cur)))
+                             (loop while (< lo hi)
+                                   for mid = (ash (+ lo hi 1) -1) do
+                                     (if (<= (measure-text (subseq s cur (+ cur mid)) :font font) limit)
+                                         (setf lo mid)
+                                         (setf hi (1- mid))))
+                             (let* ((hard-end (+ cur (max 1 lo)))
+                                    (sp (position #\Space s :start cur :end hard-end :from-end t))
+                                    (brk (if (and sp (> sp cur)) (1+ sp) hard-end)))
+                               (push (list cur brk (subseq s cur brk)) out)
+                               (setf cur brk))))))))))
+      (loop
+        (let ((nl (position #\Newline s :start p)))
+          (if nl
+              (progn
+                (wrap-segment p nl)
+                (setf p (1+ nl))
+                (when (= p len)
+                  (push (list len len "") out)
+                  (return)))
+              (progn
+                (wrap-segment p len)
+                (return))))))
+    (nreverse out)))
+
+(defun %composer-ensure-wrap (n &optional avail-w)
+  (let* ((val (ui-value n))
+         (font (generix.ui::text-input-font n))
+         (sz (if (boundp 'generix.canvas:*ui-font-size*)
+                 (the fixnum generix.canvas:*ui-font-size*)
+                 13))
+         (raw-w (or avail-w (and (plusp (ui-w n)) (ui-w n)) 360))
+         (inner-w (max 48 (- raw-w 14))))
+    (when (or (not (eq val (composer-cache-text n)))
+              (/= inner-w (composer-cache-w n))
+              (/= sz (composer-cache-fs n)))
+      (let ((lh (multiple-value-bind (_cw ch _asc) (generix.canvas:font-metrics :font font)
+                  (declare (ignore _cw _asc))
+                  (max 16 (+ ch 4)))))
+        (setf (composer-lines-cache n) (%composer-wrap-text val inner-w font)
+              (composer-cache-text n) val
+              (composer-cache-w n) inner-w
+              (composer-cache-fs n) sz
+              (composer-line-h n) lh)))
+    (composer-lines-cache n)))
+
+(defun chat-composer-visual-lines (input)
+  "Return the current wrapped visual lines of INPUT as a list of strings."
+  (mapcar #'third (%composer-ensure-wrap input)))
+
+(defun chat-composer-line-count (input)
+  "Return the current wrapped visual line count of INPUT (>= 1)."
+  (max 1 (length (%composer-ensure-wrap input))))
+
+(defun %composer-cursor-line-and-x (n pos &optional canvas)
+  "Locate character index POS in wrapped lines; return (VALUES line-idx start end px)."
+  (let* ((lines (%composer-ensure-wrap n))
+         (font (generix.ui::text-input-font n))
+         (sfp (if canvas (generix.canvas:canvas-scale-fp canvas) (generix.ui::input-last-scale-fp n)))
+         (total (length lines)))
+    (loop for entry in lines for li from 0
+          for st = (first entry)
+          for en = (second entry)
+          for sl = (third entry)
+          when (or (and (<= st pos) (< pos en))
+                   (and (= pos en)
+                        (or (= li (1- total))
+                            (< en (first (nth (1+ li) lines))))))
+            do (let* ((rel (max 0 (min (- pos st) (length sl))))
+                      (px (if (zerop rel)
+                              0
+                              (generix.canvas:measure-text-at-scale (subseq sl 0 rel) sfp :font font))))
+                 (return-from %composer-cursor-line-and-x (values li st en px))))
+    (let* ((last-idx (max 0 (1- total)))
+           (entry (nth last-idx lines))
+           (sl (if entry (third entry) "")))
+      (values last-idx (if entry (first entry) 0) (if entry (second entry) 0)
+              (if (plusp (length sl))
+                  (generix.canvas:measure-text-at-scale sl sfp :font font)
+                  0)))))
+
+(defun %composer-index-in-line (n entry target-px)
+  "Binary search character index inside wrapped line ENTRY closest to TARGET-PX."
+  (destructuring-bind (st en sl) entry
+    (let* ((len (length sl))
+           (font (generix.ui::text-input-font n))
+           (sfp (generix.ui::input-last-scale-fp n))
+           (lo 0) (hi len)
+           (two-px (* 2 (max 0 target-px))))
+      (loop while (< lo hi)
+            for mid = (ash (+ lo hi) -1)
+            for w0 = (if (zerop mid) 0
+                         (generix.canvas:measure-text-at-scale (subseq sl 0 mid) sfp :font font))
+            for w1 = (generix.canvas:measure-text-at-scale (subseq sl 0 (1+ mid)) sfp :font font)
+            do (if (< two-px (+ w0 w1))
+                   (setf hi mid)
+                   (setf lo (1+ mid))))
+      (min en (+ st lo)))))
+
+(defun %composer-keep-cursor-visible (n)
+  (let* ((lines (%composer-ensure-wrap n))
+         (total (max 1 (length lines)))
+         (vis (min *chat-input-max-lines* total)))
+    (multiple-value-bind (li) (%composer-cursor-line-and-x n (generix.ui::text-cursor n))
+      (let ((sl (composer-scroll-line n)))
+        (when (< li sl) (setf sl li))
+        (when (>= li (+ sl vis)) (setf sl (- li vis -1)))
+        (setf (composer-scroll-line n) (max 0 (min sl (max 0 (- total vis)))))))))
+
+(defun %composer-sync-height (n)
+  (let* ((lines (%composer-ensure-wrap n))
+         (vis (min *chat-input-max-lines* (max 1 (length lines)))))
+    (%composer-keep-cursor-visible n)
+    (unless (= vis (composer-last-vis-rows n))
+      (setf (composer-last-vis-rows n) vis)
+      (ui-invalidate n :layout t)
+      (let ((root (ui-root-of n)))
+        (when root
+          (ui-repair-root root)
+          (ui-invalidate root :layout t))))))
+
+(defmethod (setf ui-value) :after (value (n chat-composer-input))
+  (declare (ignore value))
+  (setf (composer-goal-x n) nil)
+  (%composer-sync-height n))
+
+(defmethod ui-measure ((n chat-composer-input) w h)
+  (declare (ignore h))
+  (let* ((avail (if (and (integerp w) (> w 64)) w (if (plusp (ui-w n)) (ui-w n) 360)))
+         (lines (%composer-ensure-wrap n avail))
+         (vis (min *chat-input-max-lines* (max 1 (length lines))))
+         (lh (composer-line-h n))
+         (pref-h (max 28 (+ (* vis lh) 10))))
+    (setf (composer-last-vis-rows n) vis)
+    (values (max (ui-min-w n) 64) pref-h)))
+
+(defmethod ui-layout ((n chat-composer-input) x y w h)
+  (declare (ignore x y h))
+  (%composer-ensure-wrap n w)
+  (%composer-keep-cursor-visible n))
+
+(defmethod ui-handle-scroll ((n chat-composer-input) dx dy discrete)
+  (declare (ignore dx discrete))
+  (let* ((total (max 1 (length (%composer-ensure-wrap n))))
+         (vis (min *chat-input-max-lines* total)))
+    (when (> total vis)
+      (let* ((step (cond ((plusp dy) 1) ((minusp dy) -1) (t 0)))
+             (next (max 0 (min (- total vis) (+ (composer-scroll-line n) step)))))
+        (unless (= next (composer-scroll-line n))
+          (setf (composer-scroll-line n) next)
+          (ui-invalidate n)))
+      t)))
+
+(defmethod ui-handle-pointer ((n chat-composer-input) phase x y button mods)
+  (when (or (and (= button 272) (eq phase :press))
+            (and (eq n generix.ui::*captured-target*) (eq phase :motion)))
+    (let* ((lines (%composer-ensure-wrap n))
+           (lh (max 1 (composer-line-h n)))
+           (rel-y (max 0 (- y (ui-y n) 5)))
+           (row (+ (composer-scroll-line n) (floor rel-y lh)))
+           (clamped (max 0 (min (1- (length lines)) row)))
+           (entry (nth clamped lines))
+           (px (max 0 (- x (ui-x n) 6)))
+           (idx (if entry (%composer-index-in-line n entry px) 0)))
+      (setf (composer-goal-x n) nil)
+      (generix.ui::text-move n idx (or (eq phase :motion) (logbitp 0 mods)))
+      (%composer-keep-cursor-visible n)
+      (values t (when (eq phase :press) n)))))
+
+(defun %composer-word-left (s pos)
+  (let ((i (max 0 (min pos (length s)))))
+    (loop while (and (plusp i) (not (alphanumericp (char s (1- i))))) do (decf i))
+    (loop while (and (plusp i) (alphanumericp (char s (1- i)))) do (decf i))
+    i))
+
+(defun %composer-word-right (s pos)
+  (let ((len (length s)) (i (max 0 (min pos (length s)))))
+    (loop while (and (< i len) (alphanumericp (char s i))) do (incf i))
+    (loop while (and (< i len) (not (alphanumericp (char s i)))) do (incf i))
+    i))
+
+(defmethod ui-handle-key ((n chat-composer-input) kc ks mods state)
+  (declare (ignore kc))
+  (when (= state 1)
+    (let* ((shift (logbitp 0 mods))
+           (ctrl (logbitp 2 mods))
+           (alt (logbitp 3 mods))
+           (pos (generix.ui::text-cursor n))
+           (anc (generix.ui::text-anchor n))
+           (s (ui-value n))
+           (len (length s)))
+      (cond
+        ;; Shift+Enter, Alt+Enter, or Ctrl+J -> insert literal newline & expand!
+        ((or (and (member ks '(#xff0d #xff8d)) (or shift alt))
+             (and ctrl (member ks '(#x6a #x4a))))
+         (setf (composer-goal-x n) nil)
+         (generix.ui::text-replace n (string #\Newline))
+         t)
+        ;; Plain Enter -> send message!
+        ((member ks '(#xff0d #xff8d))
+         (setf (composer-goal-x n) nil)
+         (generix.ui::notify-control n)
+         t)
+        ;; Ctrl+A -> select all
+        ((and ctrl (member ks '(#x61 #x41)) (not shift))
+         (setf (composer-goal-x n) nil
+               (generix.ui::text-anchor n) 0)
+         (generix.ui::text-move n len t)
+         (%composer-keep-cursor-visible n)
+         t)
+        ;; Ctrl+C -> copy selection
+        ((and ctrl (member ks '(#x63 #x43)))
+         (when (/= pos anc)
+           (%chat-copy-to-clipboard (subseq s (min pos anc) (max pos anc))))
+         t)
+        ;; Ctrl+X -> cut selection
+        ((and ctrl (member ks '(#x78 #x58)))
+         (when (/= pos anc)
+           (%chat-copy-to-clipboard (subseq s (min pos anc) (max pos anc)))
+           (generix.ui::text-replace n ""))
+         t)
+        ;; Ctrl+V -> paste (preserving newlines!)
+        ((and ctrl (member ks '(#x76 #x56)))
+         (let ((clip (and generix.ui::*input-engine*
+                          (ignore-errors
+                            (generix.hal:backend-clipboard-get
+                             (generix.tier1:engine-backend generix.ui::*input-engine*))))))
+           (when (and (stringp clip) (plusp (length clip)))
+             (let ((clean (remove #\Return clip)))
+               (setf (composer-goal-x n) nil)
+               (generix.ui::text-replace n clean))))
+         t)
+        ;; Ctrl+W -> rubout word
+        ((and ctrl (member ks '(#x77 #x57)))
+         (setf (composer-goal-x n) nil)
+         (when (= pos anc)
+           (generix.ui::text-move n (%composer-word-left s pos) t))
+         (generix.ui::text-replace n "")
+         t)
+        ;; Ctrl+U -> kill to start of current line
+        ((and ctrl (member ks '(#x75 #x55)))
+         (setf (composer-goal-x n) nil)
+         (multiple-value-bind (li st) (%composer-cursor-line-and-x n pos)
+           (declare (ignore li))
+           (setf (generix.ui::text-anchor n) st)
+           (generix.ui::text-replace n ""))
+         t)
+        ;; Ctrl+K -> kill to end of current line
+        ((and ctrl (member ks '(#x6b #x4b)))
+         (setf (composer-goal-x n) nil)
+         (multiple-value-bind (li st en) (%composer-cursor-line-and-x n pos)
+           (declare (ignore li st))
+           (setf (generix.ui::text-anchor n) en)
+           (generix.ui::text-replace n ""))
+         t)
+        ;; Up / Down -> navigate wrapped visual lines preserving horizontal pixel column
+        ((member ks '(#xff52 #xff54))
+         (let ((lines (%composer-ensure-wrap n)))
+           (multiple-value-bind (li st en px) (%composer-cursor-line-and-x n pos)
+             (declare (ignore st en))
+             (let* ((gx (or (composer-goal-x n) (setf (composer-goal-x n) px)))
+                    (next-li (if (= ks #xff52) (1- li) (1+ li))))
+               (cond
+                 ((<= 0 next-li (1- (length lines)))
+                  (generix.ui::text-move n (%composer-index-in-line n (nth next-li lines) gx) shift))
+                 ((= ks #xff52) (generix.ui::text-move n 0 shift))
+                 (t (generix.ui::text-move n len shift)))
+               (%composer-keep-cursor-visible n))))
+         t)
+        ;; Home / End (visual line; Ctrl+Home/End for full buffer)
+        ((= ks #xff50)
+         (setf (composer-goal-x n) nil)
+         (if ctrl
+             (generix.ui::text-move n 0 shift)
+             (multiple-value-bind (li st) (%composer-cursor-line-and-x n pos)
+               (declare (ignore li))
+               (generix.ui::text-move n st shift)))
+         (%composer-keep-cursor-visible n)
+         t)
+        ((= ks #xff57)
+         (setf (composer-goal-x n) nil)
+         (if ctrl
+             (generix.ui::text-move n len shift)
+             (multiple-value-bind (li st en) (%composer-cursor-line-and-x n pos)
+               (declare (ignore li st))
+               (generix.ui::text-move n en shift)))
+         (%composer-keep-cursor-visible n)
+         t)
+        ;; Left / Right (with Ctrl for word jump)
+        ((= ks #xff51)
+         (setf (composer-goal-x n) nil)
+         (generix.ui::text-move n (if ctrl (%composer-word-left s pos) (1- pos)) shift)
+         (%composer-keep-cursor-visible n)
+         t)
+        ((= ks #xff53)
+         (setf (composer-goal-x n) nil)
+         (generix.ui::text-move n (if ctrl (%composer-word-right s pos) (1+ pos)) shift)
+         (%composer-keep-cursor-visible n)
+         t)
+        ;; Backspace / Delete
+        ((member ks '(#xff08 #xffff))
+         (setf (composer-goal-x n) nil)
+         (when (= pos anc)
+           (generix.ui::text-move n (+ pos (if (= ks #xff08) -1 1)) t))
+         (generix.ui::text-replace n "")
+         t)
+        ;; Printable ASCII / Unicode
+        ((and (zerop (logand mods #x4c))
+              (or (<= #x20 ks #x7e)
+                  (and (>= ks #x01000000) (<= ks #x0110ffff))))
+         (let ((code (if (>= ks #x01000000) (- ks #x01000000) ks)))
+           (setf (composer-goal-x n) nil)
+           (generix.ui::text-replace n (string (code-char code))))
+         t)
+        (t nil)))))
+
+(defmethod ui-render ((n chat-composer-input) c theme root)
+  (setf (generix.ui::input-last-scale-fp n) (generix.canvas:canvas-scale-fp c))
+  (let* ((x (ui-draw-x n root)) (y (ui-draw-y n root))
+         (w (ui-w n)) (h (ui-h n))
+         (font (generix.ui::text-input-font n))
+         (sfp (generix.canvas:canvas-scale-fp c))
+         (lines (%composer-ensure-wrap n w))
+         (total (max 1 (length lines)))
+         (vis (min *chat-input-max-lines* total))
+         (sl (max 0 (min (composer-scroll-line n) (max 0 (- total vis)))))
+         (lh (composer-line-h n))
+         (focused (eq (ui-focused-node root) n))
+         (val (ui-value n))
+         (pos (generix.ui::text-cursor n))
+         (anc (generix.ui::text-anchor n))
+         (sel-lo (min pos anc))
+         (sel-hi (max pos anc))
+         (pad-x 6)
+         (pad-y 5)
+         (r (theme-chrome-ramp theme)))
+    (canvas-fill-rect c x y w h (theme-well-base theme))
+    (if (litho-theme-p theme)
+        (canvas-stroke-rect c x y w h (if focused 2 1)
+                            (if focused (theme-signal-accent theme) (bevel-ramp-lo r)))
+        (generix.ui::paint-bevel c x y w h (theme-well-base theme)
+                                 (bevel-ramp-lo r) (bevel-ramp-hi r) :bevel 1))
+    (generix.ui::with-widget-clip (c (+ x 3) (+ y 3) (max 0 (- w 8)) (max 0 (- h 6)))
+      (if (zerop (length val))
+          (progn
+            (canvas-draw-text c (composer-placeholder n) (+ x pad-x) (+ y pad-y)
+                              (%chat-color theme :composer-ph) :font font)
+            (when focused
+              (canvas-fill-rect c (+ x pad-x) (+ y pad-y) 2 (max 12 (- lh 3))
+                                (theme-well-fg theme))))
+          (let ((tail (nthcdr sl lines)))
+            (loop for entry in tail for vi from 0 below vis
+                  for st = (first entry)
+                  for en = (second entry)
+                  for slice = (third entry)
+                  for ly = (+ y pad-y (* vi lh)) do
+                    ;; Selection highlight across wrapped lines
+                    (when (and (/= sel-lo sel-hi) (< sel-lo en) (> sel-hi st))
+                      (let* ((a (max 0 (- sel-lo st)))
+                             (b (min (length slice) (- sel-hi st)))
+                             (x0 (if (zerop a) 0
+                                     (generix.canvas:measure-text-at-scale (subseq slice 0 a) sfp :font font)))
+                             (x1 (if (zerop b) 0
+                                     (generix.canvas:measure-text-at-scale (subseq slice 0 b) sfp :font font))))
+                        (canvas-fill-rect c (+ x pad-x x0) ly (max 2 (- x1 x0)) (max 12 (- lh 2))
+                                          (theme-search-bg theme))))
+                    (when (plusp (length slice))
+                      (canvas-draw-text c slice (+ x pad-x) ly (theme-well-fg theme) :font font)))
+            (when focused
+              (multiple-value-bind (li _st _en px) (%composer-cursor-line-and-x n pos c)
+                (declare (ignore _st _en))
+                (when (<= sl li (+ sl vis -1))
+                  (let ((cy (+ y pad-y (* (- li sl) lh))))
+                    (canvas-fill-rect c (+ x pad-x px) cy 2 (max 12 (- lh 3))
+                                      (theme-well-fg theme)))))))))
+    ;; Subtle scrollbar indicator on right edge when text exceeds *chat-input-max-lines*
+    (when (> total vis)
+      (let* ((track-h (max 8 (- h 8)))
+             (thumb-h (max 8 (floor (* track-h vis) total)))
+             (thumb-y (+ y 4 (floor (* (- track-h thumb-h) sl) (max 1 (- total vis))))))
+        (canvas-fill-rect c (+ x w -4) thumb-y 2 thumb-h (%chat-color theme :rail-thumb))))))
+
 (defun build-moshi-chat-pane (app)
   "Build the elevated Moshi-inspired Chat view inside :TERMINAL."
   (let* ((pill (control app 'chat-session-pill :chat-session-pill))
@@ -1254,9 +2304,12 @@ Returns the matched CHAT-MESSAGE-CARD or NIL."
          (viewport-row (make-instance 'ui-hstack :padding 0 :gap 2 :weight 1
                                       :children (list scroll minimap)))
          (prompt-bar (control app 'chat-approval-card :chat-prompt-bar :visible-p nil))
-         (input (control app 'ui-text-input :chat-input :weight 1 :font :ui
+         (input (control app 'chat-composer-input :chat-input :weight 1 :font :ui
                          :action (lambda (node) (declare (ignore node)) (send-chat-input app))))
          (send-btn (control app 'ui-button :chat-send :label "SEND" :primary t
-                            :action (lambda (node) (declare (ignore node)) (send-chat-input app)))))
+                            :action (lambda (node) (declare (ignore node)) (send-chat-input app))))
+         (send-col (make-instance 'ui-vstack :padding 0 :gap 0
+                                  :children (list (make-instance 'ui-node :weight 1 :min-w 0 :min-h 0)
+                                                  send-btn))))
     (control app 'ui-vstack :chat-pane :weight 1 :padding 0 :gap 2 :visible-p nil
-             :children (list header viewport-row prompt-bar (ui-row input send-btn)))))
+             :children (list header viewport-row prompt-bar (ui-row input send-col)))))
