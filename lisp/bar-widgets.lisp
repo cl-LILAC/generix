@@ -45,7 +45,7 @@
   (declare (ignore context)) (preferred-width w))
 (defmethod bar-widget-render ((widget bar-widget) canvas x y w h theme context)
   (if (painter widget) (funcall (painter widget) widget canvas x y w h theme context)
-      (canvas-draw-text canvas (bar-widget-label widget) (+ x 4) (+ y 2) (theme-syn-kw theme) :font :ui)))
+      (canvas-draw-text canvas (bar-widget-label widget) (+ x 4) (+ y 2) (theme-chrome-accent-fg theme) :font :ui)))
 (defmethod bar-widget-poll ((w bar-widget) now context)
   (when (poller w) (funcall (poller w) w now context)))
 (defmethod bar-widget-handle-click ((w bar-widget) x y button context)
@@ -58,9 +58,12 @@
 
 (defvar *registry* (make-hash-table))
 (defun register-bar-widget (widget)
-  (check-type (bar-widget-id widget) keyword)
-  (check-type (bar-widget-zones widget) (member :both :front-panel :top-strip))
-  (setf (gethash (bar-widget-id widget) *registry*) widget)
+  "Register bar widget WIDGET in the shared bar-widget registry and notify live bars."
+  (let ((id (bar-widget-id widget))
+        (zones (bar-widget-zones widget)))
+    (check-type id keyword)
+    (check-type zones (member :both :front-panel :top-strip))
+    (setf (gethash id *registry*) widget))
   (fp::bar-definitions-changed)
   widget)
 
@@ -106,7 +109,13 @@
 (defmethod bar-widget-handle-scroll ((w fp:bar-item) dy context) (declare (ignore dy context)) nil)
 
 (defun find-bar-widget (id)
+  "Look up a registered bar widget or legacy bar item by keyword ID."
   (or (gethash id *registry*) (fp::bar-item (or (cdr (assoc id *legacy-aliases*)) id))))
+
+(defun widget-allowed-in-zone-p (widget zone)
+  "Return true when WIDGET may be mounted on bar ZONE (:front-panel or :top-strip) with 0 B allocation."
+  (let ((z (bar-widget-zones widget)))
+    (or (eq z :both) (eq z zone))))
 
 (defun list-bar-widgets (&optional zone)
   "List registered objects, or the mounted objects in display order for ZONE."
@@ -170,7 +179,8 @@
   (declare (ignore context)) (+ 8 (* 8 (length (provider-text w)))))
 (defmethod bar-widget-render ((widget string-widget) canvas x y w h theme context)
   (declare (ignore w h context))
-  (canvas-draw-text canvas (provider-text widget) (+ x 4) (+ y 2) (theme-syn-num theme) :font :mono-small))
+  (canvas-draw-text canvas (provider-text widget) (+ x 4) (+ y 2)
+                    (bevel-ramp-fg (theme-chrome-ramp theme)) :font :mono-small))
 
 (defvar *front-items* nil)
 (defvar *top-items* nil)
@@ -179,18 +189,20 @@
   (let ((hidden (loop for spec across (coerce specs 'vector) when (hidden-spec-p spec) collect (svref spec 1)))
         items)
     (labels ((add (w)
-               (when (and w (not (member (bar-widget-id w) hidden :test #'equal)) (member (bar-widget-zones w) (list :both zone)))
+               (when (and w (not (member (bar-widget-id w) hidden :test #'equal))
+                          (widget-allowed-in-zone-p w zone))
                  (pushnew w items)))
              (resolve (spec)
-               (cond ((eq spec :legacy-items)
-                      (dolist (item (fp:list-bar-items :bar zone :enabled-only t))
-                        (add (find-bar-widget (bar-widget-id item)))))
-                     ((find-bar-widget spec)
-                      (let ((w (find-bar-widget spec)))
-                        (when (or (not (typep w 'fp:bar-item)) (fp:bar-item-enabled-p w)) (add w))))
-                     ((and (eq zone :top-strip) (or (stringp spec) (and (symbolp spec) (fboundp spec))))
-                      (add (make-instance 'string-widget :id spec :label (string spec) :zones :top-strip
-                                          :text (if (stringp spec) spec "") :provider (unless (stringp spec) spec)))))))
+               (let ((found (unless (eq spec :legacy-items) (find-bar-widget spec))))
+                 (cond ((eq spec :legacy-items)
+                        (dolist (item (fp:list-bar-items :bar zone :enabled-only t))
+                          (add (find-bar-widget (bar-widget-id item)))))
+                       (found
+                        (when (or (not (typep found 'fp:bar-item)) (fp:bar-item-enabled-p found))
+                          (add found)))
+                       ((and (eq zone :top-strip) (or (stringp spec) (and (symbolp spec) (fboundp spec))))
+                        (add (make-instance 'string-widget :id spec :label (string spec) :zones :top-strip
+                                            :text (if (stringp spec) spec "") :provider (unless (stringp spec) spec))))))))
       (map nil #'resolve specs)
       (when (and (null items) (eq zone :front-panel) (not (find :empty specs)))
         (map nil #'resolve *default-front*)))
@@ -246,13 +258,13 @@
   (let ((ids (mapcar #'bar-widget-id (ordered-items bar))))
     (if (member widget-id ids :test #'equal) (save-order bar (remove widget-id ids :test #'equal) widget-id)
         (let ((w (or (find-bar-widget widget-id) (error "Unknown widget ~S" widget-id))))
-          (unless (member (bar-widget-zones w) (list :both bar)) (error "Invalid zone ~S" bar))
+          (unless (widget-allowed-in-zone-p w bar) (error "Invalid zone ~S" bar))
           (when (and (typep w 'fp:bar-item) (not (fp:bar-item-enabled-p w)))
             (fp:set-bar-item-enabled (fp:instrument-name w) t))
           (save-order bar (append ids (list widget-id)))))))
 (defun rim (canvas x y w h theme &optional raised)
   (let ((r (theme-chrome-ramp theme)))
-    (generix.ui::paint-bevel canvas x y w h (if raised (bevel-ramp-base r) (theme-well-base theme))
+    (generix.ui:paint-bevel canvas x y w h (if raised (bevel-ramp-base r) (theme-well-base theme))
                             (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 1 :sunken-p (not raised))))
 
 (defvar *desktop-menu-trigger-fn* nil
@@ -274,9 +286,9 @@
 (defun paint-menu-medallion (widget canvas x y w h theme context)
   (rim canvas x y w h theme t)
   (let ((cx (+ x (floor w 2))) (cy (+ y (floor h 2))))
-    (unless (generix.ui::draw-icon canvas :lambda (- cx 12) (- cy 16) 24)
+    (unless (generix.ui:draw-icon canvas :lambda (- cx 12) (- cy 16) 24)
       (canvas-draw-text canvas (bar-widget-label widget) (+ x 4) (- cy 12)
-                        (theme-syn-kw theme) :font :mono-bold))
+                        (theme-chrome-accent-fg theme) :font :mono-bold))
     (canvas-fill-rect canvas (- cx 5) (+ cy 10) 10 6 #x161B20FF)
     (canvas-fill-rect canvas (- cx 4) (+ cy 11) 8 4
                       (ecase (fp::update-lambda-led context)
@@ -304,15 +316,10 @@
    (stamp :initform -1 :accessor clock-stamp) (time :initform "--:--" :accessor clock-text)
    (date :initform "" :accessor clock-date)))
 (defun update-clock (w universal-time)
-  (multiple-value-bind (s m h day month year weekday) (decode-universal-time universal-time)
-    (declare (ignore year))
-    (setf (clock-text w)
-          (format nil "~2,'0D:~2,'0D~@[~A~]~A"
-                  (if (hour24 w) h (1+ (mod (1- h) 12))) m
-                  (when (show-seconds w) (format nil ":~2,'0D" s))
-                  (cond ((hour24 w) "") ((< h 12) " AM") (t " PM")))
-          (clock-date w) (format nil "~A ~A ~D" (aref #("Mon" "Tue" "Wed" "Thu" "Fri" "Sat" "Sun") weekday)
-                                 (aref #("Jan" "Feb" "Mar" "Apr" "May" "Jun" "Jul" "Aug" "Sep" "Oct" "Nov" "Dec") (1- month)) day))))
+  (multiple-value-bind (time-str date-str)
+      (fp::format-clock-strings universal-time :hour24 (hour24 w) :show-seconds (show-seconds w))
+    (setf (clock-text w) time-str
+          (clock-date w) date-str)))
 (defmethod bar-widget-poll ((w clock-widget) now ctx)
   (declare (ignore now ctx))
   (let* ((ut (get-universal-time)) (stamp (if (show-seconds w) ut (floor ut 60))))
@@ -321,34 +328,13 @@
   (bar-widget-poll widget 0 nil))
 (defmethod bar-widget-render ((widget clock-widget) c x y w h theme ctx)
   (declare (ignore ctx))
-  (rim c x y w h theme)
-  (canvas-draw-text c (clock-text widget) (+ x 5) (+ y (if (> h 34) 8 2))
-                    (theme-well-fg theme) :font :mono-bold)
-  (when (> h 34)
-    (canvas-draw-text c (clock-date widget) (+ x 5) (+ y 28) (theme-syn-num theme) :font :ui-small)))
-(defun %invoke-clock-calendar (ctx)
-  "Invoke the registered clock-click hook or Calendar command when a live session is active."
-  (when (and (boundp 'generix.session:*active-session*)
-             generix.session:*active-session*)
-    (cond
-      ((functionp fp:*clock-click-fn*)
-       (funcall fp:*clock-click-fn* (and ctx (fp::widget-engine ctx)) ctx) t)
-      ((and (symbolp fp:*clock-click-fn*) (fboundp fp:*clock-click-fn*))
-       (funcall fp:*clock-click-fn* (and ctx (fp::widget-engine ctx)) ctx) t)
-      (t
-       (let ((cal-cmd (or (loop for cmd in (list-commands)
-                                when (string-equal (symbol-name (command-name cmd)) "TOGGLE-CALENDAR")
-                                  return (command-name cmd))
-                          (loop for cmd in (list-commands)
-                                when (string-equal (symbol-name (command-name cmd)) "OPEN-CALENDAR")
-                                  return (command-name cmd)))))
-         (when cal-cmd
-           (invoke-command cal-cmd)
-           t))))))
+  (fp::render-clock-face c x y w h theme (clock-text widget)
+                         :subtitle (when (> h 34) (clock-date widget))
+                         :sunken-well-p t))
 (defmethod bar-widget-handle-click ((widget clock-widget) x y button ctx)
   (declare (ignore x y))
   (case button
-    (272 (when (%invoke-clock-calendar ctx)
+    (272 (when (fp::invoke-clock-action (and ctx (fp::widget-engine ctx)) ctx :require-session-p t)
            (return-from bar-widget-handle-click t))
          (setf (hour24 widget) (not (hour24 widget))))
     (273 (setf (show-seconds widget) (not (show-seconds widget))))
@@ -379,9 +365,9 @@
 (defmethod bar-widget-render ((widget brightness-widget) c x y w h theme ctx)
   (declare (ignore ctx))
   (rim c x y w h theme)
-  (unless (generix.ui::draw-icon c :sun (+ x 4) (+ y 3) 16)
+  (unless (generix.ui:draw-icon c :sun (+ x 4) (+ y 3) 16)
     (canvas-draw-text c "☀" (+ x 4) (+ y 3) (theme-syn-num theme) :font :mono-small))
-  (canvas-draw-text c (brightness-text widget) (+ x 22) (+ y 3) (theme-syn-num theme) :font :mono-small)
+  (canvas-draw-text c (brightness-text widget) (+ x 22) (+ y 3) (theme-well-fg theme) :font :mono-small)
   (when (brightness-percent widget)
     (canvas-fill-rect c (+ x 3) (+ y h -5) (floor (* (max 0 (- w 6)) (brightness-percent widget)) 100)
                       2 (theme-syn-num theme))))
@@ -759,8 +745,8 @@ Allocates 0 B on heap."
          (playing-p (now-playing-playing-p widget))
          (steps (np-level-steps widget)))
     (declare (type (simple-array fixnum (6)) steps))
-    ;; Dark sunken Motif LCD rim (all colored/muted ink sits inside this dark well)
-    (canvas-fill-bevel-rect c x y w h well (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+    ;; Sunken Motif LCD rim honoring :ui-chrome-finish (all colored/muted ink sits inside well)
+    (generix.ui:paint-bevel c x y w h well (bevel-ramp-hi cr) (bevel-ramp-lo cr)
                             :bevel 1 :sunken-p t)
     ;; Left micro 6-bar equalizer meter
     (let* ((mx (+ x (if tall-p 5 4)))
@@ -773,7 +759,7 @@ Allocates 0 B on heap."
            (base-y (+ my mh -2))
            (green-cap (floor (* inner-h 60) 100))
            (amber-cap (floor (* inner-h 85) 100)))
-      (canvas-fill-rect c mx my mw mh #x0D1217FF)
+      (canvas-fill-rect c mx my mw mh (theme-gutter-bg theme))
       (canvas-stroke-rect c mx my mw mh 1 (bevel-ramp-lo cr))
       (dotimes (i 6)
         (let ((bx (+ mx 2 (* i (+ bar-w bar-gap)))))
@@ -790,8 +776,8 @@ Allocates 0 B on heap."
                 (when (plusp p-h)
                   (canvas-fill-rect c bx (- base-y amber-cap p-h) bar-w p-h (theme-err-fg theme))))
               ;; Dim flat baseline when paused or idle
-              (canvas-fill-rect c bx (- base-y 2) bar-w 2 #x34424FFF)))))
-    ;; Track text inside dark LCD well
+              (canvas-fill-rect c bx (- base-y 2) bar-w 2 (theme-well-dim-bg theme))))))
+    ;; Track text inside LCD well
     (if tall-p
         (let ((tx (+ x 37)))
           (canvas-draw-text c (np-title-display widget) tx (+ y 5)
@@ -815,7 +801,7 @@ Allocates 0 B on heap."
              (multiple-value-bind (lx ly bw bh) (%np-button-bounds w h action)
                (let ((bx (+ x lx)) (by (+ y ly))
                      (r (if active-p ar cr)))
-                 (canvas-fill-bevel-rect c bx by bw bh
+                 (generix.ui:paint-bevel c bx by bw bh
                                          (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r)
                                          :bevel 1)
                  (canvas-draw-text c label
@@ -893,7 +879,7 @@ Allocates 0 B on heap."
              (r (if (eq id (generix.tier1:engine-active-activity eng))
                     (theme-active-ramp theme) (theme-chrome-ramp theme))))
         (when (> width 2)
-          (canvas-fill-bevel-rect canvas x y (- width 2) h (bevel-ramp-base r)
+          (generix.ui:paint-bevel canvas x y (- width 2) h (bevel-ramp-base r)
                                   (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 1)
           (canvas-draw-text canvas label (+ x 3) (+ y 2) (bevel-ramp-fg r) :font :mono-small)
           (funcall fp::*record-box* x y (- width 2) h key 'desktop-activity label
@@ -908,16 +894,19 @@ Allocates 0 B on heap."
             (rim canvas x y w h theme t)
             (let ((eng (fp::widget-engine ctx)))
               (when eng (canvas-draw-text canvas (symbol-name (generix.tier1:engine-layout-mode eng))
-                                          (+ x 4) (+ y 2) (theme-syn-kw theme) :font :mono-small))))
+                                          (+ x 4) (+ y 2) (theme-chrome-accent-fg theme) :font :mono-small))))
   :click (lambda (widget x y button ctx) (declare (ignore widget x y ctx))
            (when (= button 272) (invoke-command 'switch-layout-mode :cycle) t)))
 (define-bar-widget :status-probe :zones :top-strip :width 84 :label "Inspection mode"
   :render (lambda (widget canvas x y w h theme ctx)
             (declare (ignore widget)) (rim canvas x y w h theme t)
-            (let ((s (fp::panel-session ctx)))
-              (canvas-draw-text canvas
-                (if (and s (generix.overlay:hud-probe-mode-p (generix.session:session-hud s)))
-                    "[PROBE:ON]" "[PROBE]") (+ x 4) (+ y 2) (theme-syn-num theme) :font :mono-small)))
+            (let* ((s (fp::panel-session ctx))
+                   (on-p (and s (generix.overlay:hud-probe-mode-p (generix.session:session-hud s)))))
+              (canvas-draw-text canvas (if on-p "[PROBE:ON]" "[PROBE]")
+                                (+ x 4) (+ y 2)
+                                (if on-p (theme-chrome-warn-fg theme)
+                                    (bevel-ramp-fg (theme-chrome-ramp theme)))
+                                :font :mono-small)))
   :click (lambda (widget x y button ctx) (declare (ignore widget x y ctx))
            (when (= button 272) (invoke-command 'toggle-probe-mode nil) t)))
 (define-bar-widget :status-telemetry :zones :top-strip :width 270
@@ -944,7 +933,8 @@ Allocates 0 B on heap."
            (when drawer
              (let ((ax (+ x w (- arrow))))
                (rim c ax y arrow h theme t)
-               (canvas-draw-triangle c (+ ax (floor arrow 2)) (+ y (floor h 2)) 3 :down (theme-syn-kw theme))
+               (canvas-draw-triangle c (+ ax (floor arrow 2)) (+ y (floor h 2)) 3 :down
+                                     (bevel-ramp-fg (theme-chrome-ramp theme)))
                (funcall fp::*record-box* ax y arrow h item 'presentation-object "Open drawer"
                         (lambda (hud engine) (declare (ignore hud engine))
                           (fp:front-panel-toggle-drawer ctx item
@@ -952,6 +942,7 @@ Allocates 0 B on heap."
         (t (fp:instrument-render item c x y w h (fp::widget-engine ctx) ctx theme))))
 
 (defun top-bar-widgets-width (context)
+  "Return the total preferred width in pixels of all widgets mounted on the Top Strip."
   (loop for item in (ordered-items :top-strip) sum (+ 4 (bar-widget-preferred-width item context))))
 
 (defun paint-items (zone canvas x y width height theme context)
@@ -1037,8 +1028,8 @@ Supply ENGINE when painting before the first Front Panel render. Returns the use
       (loop for mount in (fp::panel-mounts context)
             when (and (eq (fp::mount-surface mount) :top-strip) (fp::mount-visible-p mount))
               do (let* ((root (fp::mount-root mount))
-                        (lx (- (floor x) (generix.ui::root-origin-x root)))
-                        (ly (- (floor y) (generix.ui::root-origin-y root)))
+                        (lx (- (floor x) (- (generix.ui:ui-draw-x root root) (generix.ui:ui-x root))))
+                        (ly (- (floor y) (- (generix.ui:ui-draw-y root root) (generix.ui:ui-y root))))
                         (node (generix.ui:ui-hit-test root lx ly)))
                    (when node
                      (let ((sx (+ lx (fp::mount-x mount))) (sy (+ ly (fp::mount-y mount))))
@@ -1096,22 +1087,19 @@ Supply ENGINE when painting before the first Front Panel render. Returns the use
             (when (bar-widget-poll item now ctx) (invalidate-widget ctx))))))))
 
 (defun widget-customizer-rows ()
+  "Build unified Bar Customizer rows for both Front Panel and Top Strip zones."
   (loop for zone in '(:front-panel :top-strip)
+        for bar = zone
         for shown = (ordered-items zone)
-        for available = (remove-if-not (lambda (w) (member (bar-widget-zones w) (list :both zone)))
+        for available = (remove-if-not (lambda (w) (widget-allowed-in-zone-p w zone))
                                        (list-bar-widgets))
-        append (cons (make-instance 'generix.ui:ui-label
-                                    :label (if (eq zone :front-panel) "Front Panel" "Top Strip"))
-                     (loop for widget in (append shown (remove-if (lambda (w) (member w shown)) available))
-                           for i from 0
-                           collect (let* ((bar zone) (id (bar-widget-id widget))
-                                          (enabled (not (null (member widget shown)))))
-                                     (fp::customizer-row widget (or (not enabled) (zerop i))
-                                       (or (not enabled) (= i (1- (length shown))))
-                                       :name id :enabled enabled :label (string id)
-                                       :move (lambda (dir) (move-bar-widget bar id (if (eq dir :left) -1 1)))
-                                       :toggle (lambda (on)
-                                                 (unless (eql on enabled) (toggle-bar-widget bar id)))))))))
+        for ordered = (append shown (remove-if (lambda (w) (member w shown)) available))
+        append (fp::build-customizer-zone-rows
+                zone ordered
+                :id-fn #'bar-widget-id
+                :enabled-fn (let ((mounted shown)) (lambda (w) (not (null (member w mounted)))))
+                :move-fn (let ((z bar)) (lambda (id dir) (move-bar-widget z id (if (eq dir :left) -1 1))))
+                :toggle-fn (let ((z bar)) (lambda (id on was) (unless (eql on was) (toggle-bar-widget z id)))))))
 
 (setf fp::*item-mounted-in-zone-p* (lambda (widget zone) (member widget (ordered-items zone)))
       fp::*compose-front-widgets* #'paint-front fp::*protocol-bar-input* #'widget-input
