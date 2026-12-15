@@ -155,7 +155,7 @@
                          (null (getf zero-diff :vram-tile-diffs))
                          (null (getf zero-diff :oam-diffs))
                          (string= (getf zero-diff :summary)
-                                  "WRAM: 0 Δ · VRAM: 0 tiles · OAM: 0 sprites")))
+                                  "WRAM: 0 B | VRAM: 0 tiles | OAM: 0 sprites")))
 
              ;; Mutate 3 WRAM bytes and 2 HRAM bytes
              (gbc:gbc-write-u8 m #xC010 #x15)  ; delta +5

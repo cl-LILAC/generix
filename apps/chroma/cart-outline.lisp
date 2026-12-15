@@ -674,9 +674,12 @@ clickable Asset Outline, source write-back sync, and Visual ROM Bank Map with 0-
         (setf (aref row-ents rc) e
               (aref row-bdg rc) (%cart-ws-kind->badge kind)
               (aref row-bcol rc) (%cart-ws-kind->badge-color kind)
-              (aref row-lbl rc) (if (and (integerp line) (plusp line))
-                                    (format nil "~A  L~D · ~A" name line sum)
-                                    (format nil "~A  ~A" name sum))))
+              (aref row-lbl rc) (let ((raw (if (and (integerp line) (plusp line))
+                                               (format nil "~A L~D | ~A" name line sum)
+                                               (format nil "~A  ~A" name sum))))
+                                  (if (> (length raw) 38)
+                                      (concatenate 'string (subseq raw 0 35) "...")
+                                      raw))))
       (incf rc))
     (setf (%cart-ws-row-count ws) rc)
     (when (>= (%cart-ws-selected-index ws) rc)
@@ -716,12 +719,12 @@ clickable Asset Outline, source write-back sync, and Visual ROM Bank Map with 0-
         (incf bc))
       (setf (%cart-ws-bank-count ws) bc
             (%cart-ws-cached-header ws)
-            (format nil "CART WORKSPACE — ~A (~D assets)"
+            (format nil "CART WORKSPACE - ~A (~D assets)"
                     (if path (file-namestring (pathname path))
                         (if *active-chroma-program* (program-name *active-chroma-program*) "*scratch*"))
                     rc)
             (%cart-ws-cached-bank-hdr ws)
-            (format nil "ROM BANK MAP (~D banks · ~:D / ~:D B)"
+            (format nil "ROM BANK MAP (~D banks | ~:D / ~:D B)"
                     (or (getf bmap :bank-count) bc)
                     (or (getf bmap :used-bytes) 0)
                     (or (getf bmap :total-bytes) 0))
@@ -823,11 +826,11 @@ clickable Asset Outline, source write-back sync, and Visual ROM Bank Map with 0-
   "Return (VALUES px py pw ph) for top-bar button IDX (0..4)."
   (declare (ignore node))
   (case idx
-    (0 (values  10 22 76 18))   ; NEW:TRADERS
-    (1 (values  90 22 66 18))   ; NEW:SHMUP
-    (2 (values 160 22 78 18))   ; NEW:TOPDOWN
-    (3 (values 242 22 86 18))   ; REBUILD & RUN
-    (4 (values 332 22 66 18))   ; SYNC->SRC
+    (0 (values  10 22  92 18))   ; NEW:TRADER
+    (1 (values 106 22  84 18))   ; NEW:SHMUP
+    (2 (values 194 22  98 18))   ; NEW:TOPDOWN
+    (3 (values 296 22 114 18))   ; REBUILD & RUN
+    (4 (values 414 22  84 18))   ; SYNC->SRC
     (otherwise (values 0 0 0 0))))
 
 (defun %cart-ws-pane-metrics (node)
@@ -885,7 +888,7 @@ clickable Asset Outline, source write-back sync, and Visual ROM Bank Map with 0-
              (lbls (%cart-ws-row-labels node)))
         (if (zerop rc)
             (generix.canvas:canvas-draw-text
-             canvas "No assets — click NEW:* or load a .chroma.lisp"
+             canvas "No assets - click NEW:* or load a .chroma.lisp"
              (+ dx lx 8) (+ dy by 24) #x68788CFF :font :mono-small)
             (dotimes (vi (min vis (max 0 (- rc scroll))))
               (let* ((idx (+ scroll vi))
@@ -921,7 +924,7 @@ clickable Asset Outline, source write-back sync, and Visual ROM Bank Map with 0-
              (s-sizes (%cart-ws-seg-sizes node))
              (s-cols (%cart-ws-seg-colors node))
              (bar-x (+ dx rx 36))
-             (bar-w (max 40 (- rw 120)))
+             (bar-w (max 40 (- rw 158)))
              (max-vis-banks (max 1 (floor (- bh 36) 22))))
         (dotimes (bi (min bc max-vis-banks))
           (let ((bar-y (+ dy by 36 (* bi 22))))

@@ -201,7 +201,7 @@ between SNAP-A and SNAP-B. Returns a plist with :WRAM-DIFFS, :WRAM-TOTAL-COUNT,
            (v-list (nreverse vram-diffs))
            (o-list (nreverse oam-diffs))
            (o-total (length o-list))
-           (summary (format nil "WRAM: ~D Δ · VRAM: ~D tiles · OAM: ~D sprites"
+           (summary (format nil "WRAM: ~D B | VRAM: ~D tiles | OAM: ~D sprites"
                             wram-total vram-total o-total)))
       (list :snap-a-label (state-snapshot-label snap-a)
             :snap-b-label (state-snapshot-label snap-b)
@@ -256,7 +256,7 @@ between SNAP-A and SNAP-B. Returns a plist with :WRAM-DIFFS, :WRAM-TOTAL-COUNT,
    ;; Pre-formatted cached display state (ONLY mutated on user action -> 0 B in ui-render!)
    (cached-snap-str    :initform "SNAP A: none"
                        :accessor %sd-cached-snap-str)
-   (cached-summary-str :initform "WRAM: 0 Δ · VRAM: 0 tiles · OAM: 0 sprites"
+   (cached-summary-str :initform "WRAM: 0 B | VRAM: 0 tiles | OAM: 0 sprites"
                        :accessor %sd-cached-summary-str)
    (cached-filter-lbls :initform #("WRAM" "VRAM" "OAM")
                        :accessor %sd-cached-filter-lbls)
@@ -315,9 +315,9 @@ SNAP A / DIFF NOW / CLEAR toolbar, filter pills, clickable presentation selectio
   "Node-local (VALUES x y w h) for top toolbar action button INDEX (0..2 -> SNAP A, DIFF NOW, CLEAR)."
   (declare (ignore node))
   (case index
-    (0 (values 8 6 58 20))
-    (1 (values 70 6 70 20))
-    (otherwise (values 144 6 50 20))))
+    (0 (values 8 6 66 20))
+    (1 (values 78 6 82 20))
+    (otherwise (values 164 6 58 20))))
 
 (defun %sd-filter-rect (node index)
   "Node-local (VALUES x y w h) for filter pill INDEX (0..2 -> WRAM, VRAM, OAM)."
@@ -325,7 +325,7 @@ SNAP A / DIFF NOW / CLEAR toolbar, filter pills, clickable presentation selectio
          (pill-w 48)
          (gap 4)
          (total-w (+ (* 3 pill-w) (* 2 gap)))
-         (x0 (max 202 (- w total-w 8))))
+         (x0 (max 228 (- w total-w 8))))
     (values (+ x0 (* index (+ pill-w gap))) 6 pill-w 20)))
 
 (defun %sd-promo-rect (node index)
@@ -521,7 +521,7 @@ SNAP A / DIFF NOW / CLEAR toolbar, filter pills, clickable presentation selectio
         (state-diff-view-selected-object node) nil
         (state-diff-view-scroll-offset node) 0
         (%sd-cached-snap-str node) "SNAP A: none"
-        (%sd-cached-summary-str node) "WRAM: 0 Δ · VRAM: 0 tiles · OAM: 0 sprites"
+        (%sd-cached-summary-str node) "WRAM: 0 B | VRAM: 0 tiles | OAM: 0 sprites"
         (%sd-cached-filter-lbls node) #("WRAM" "VRAM" "OAM")
         (%sd-cached-wram-rows node) #()
         (%sd-cached-wram-cols node) #()
