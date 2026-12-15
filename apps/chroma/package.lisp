@@ -242,4 +242,23 @@
    #:*chroma-session-dir* #:chroma-session-path-for-rom
    #:chroma-save-studio-session #:chroma-load-studio-session
    #:chroma-add-bookmark #:chroma-list-bookmarks #:chroma-remove-bookmark
-   #:register-chroma-provenance-mcp-tools #:unregister-chroma-provenance-mcp-tools))
+   #:register-chroma-provenance-mcp-tools #:unregister-chroma-provenance-mcp-tools
+
+   ;; Wave 8 Track 1: Cart / Project Asset Outline, Source Write-Back & MAKE->CART (cart-outline.lisp)
+   #:chroma-parse-source-outline #:chroma-outline-from-program
+   #:chroma-replace-source-form #:chroma-open-outline-asset
+   #:ui-chroma-cart-workspace
+
+   ;; Wave 8 Track 2: Starter Cart Scaffolds & Visual ROM Bank Map (cart-scaffolds.lisp)
+   #:*chroma-scaffold-templates* #:chroma-generate-scaffold
+   #:chroma-create-scaffold-project #:chroma-compute-bank-map
+
+   ;; Wave 8 Track 3: ROM Free-Space Scanner, Detour Patcher & Blob Relocator (freespace-detour.lisp)
+   #:chroma-find-free-space #:chroma-install-detour-patch
+   #:chroma-relocate-blob-to-free-space
+   #:register-chroma-freespace-mcp-tools #:unregister-chroma-freespace-mcp-tools
+
+   ;; Wave 8 Track 4: Live WRAM/VRAM/OAM State Snapshot Diff & MCP Tool (state-diff.lisp)
+   #:chroma-state-snapshot #:chroma-capture-state-snapshot #:chroma-diff-state-snapshots
+   #:ui-chroma-state-diff-view
+   #:register-chroma-state-diff-mcp-tools #:unregister-chroma-state-diff-mcp-tools))
