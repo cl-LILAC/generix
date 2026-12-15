@@ -55,9 +55,10 @@
      (:file "side2-ui"           :pathname "apps/side2/side2-ui"               :depends-on ("json" "ui-widgets" "side2-client" "notifications" "workbench-eval"))
      (:file "side2-ui-ext"       :pathname "apps/side2/side2-ui-ext"           :depends-on ("side2-ui"))
      (:file "side2-chat-ui"      :pathname "apps/side2/side2-chat-ui"          :depends-on ("side2-ui-ext"))
-     ;; Plugins & desktop session
+     ;; Plugins, Litho overlays & desktop session
+     (:file "litho-overlays"     :pathname "lisp/litho-overlays"     :depends-on ("tier1" "theme" "windows" "front-panel"))
      (:file "plugins"            :pathname "lisp/plugins"            :depends-on ("workbench"))
-     (:file "session"            :pathname "lisp/session"            :depends-on ("brightness" "overview" "screenshot-overlay" "palette" "front-panel" "side2-ui" "side2-ui-ext" "side2-chat-ui" "plugins"))
+     (:file "session"            :pathname "lisp/session"            :depends-on ("brightness" "overview" "screenshot-overlay" "palette" "front-panel" "side2-ui" "side2-ui-ext" "side2-chat-ui" "litho-overlays" "plugins"))
      (:file "session-chrome"     :pathname "lisp/session-chrome"     :depends-on ("bar-widgets" "session"))
      (:file "session-input"      :pathname "lisp/session-input"      :depends-on ("session-chrome"))
      (:file "session-workspace"  :pathname "lisp/session-workspace"  :depends-on ("bar-widgets" "session"))))))
@@ -76,6 +77,7 @@
      (:file "workbench-pins"     :depends-on ("workbench-notes" "workbench-terminal"))
      (:file "workbench-jump"     :depends-on ("workbench-logs" "workbench-pins"))
      (:file "workbench-settings" :depends-on ("workbench-notes" "workbench-terminal" "workbench-logs"))
+     (:file "workbench-marginalia" :depends-on ("workbench-settings" "workbench-jump"))
      (:file "workbench-mcp"      :depends-on ("workbench-pins" "workbench-settings"))))))
 
 (asdf:defsystem "generix/workbench-ide"

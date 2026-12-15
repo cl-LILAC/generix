@@ -107,6 +107,86 @@
                        (multiple-value-bind (written w h) (capture-session-png sess path)
                          (check (format nil "wlroots capture ~A (~Dx~D)" tid w h)
                                 (and (probe-file written) (= w 1280) (= h 800)))))))
+                 ;; Pass 3 Signature Genera Juice checks:
+                 ;; (a) Presentation Hover Peek dwell -> visible -> clamped -> dismiss
+                 (switch-theme :litho-stone)
+                 (generix.notifications:dismiss-notification :all)
+                 (pump 4)
+                 (generix.litho-overlays:dismiss-hover-peek)
+                 (let ((t0 100000))
+                   (generix.litho-overlays:note-pointer-hover
+                    (find-theme :litho-stone) 'presentation-object
+                    "#<LITHO-THEME :LITHO-STONE>"
+                    "Inspect" "Splice" "Actions" 420 260 t0)
+                   (generix.litho-overlays:sync-litho-overlays sess (+ t0 100))
+                   (check "Hover Peek stays hidden before dwell threshold"
+                          (not (generix.litho-overlays:hover-peek-visible-p)))
+                   (generix.litho-overlays:sync-litho-overlays sess (+ t0 350))
+                   (check "Hover Peek activates after dwell threshold"
+                          (generix.litho-overlays:hover-peek-visible-p))
+                   (let* ((r (generix.litho-overlays:hover-peek-rect))
+                          (px (aref r 0)) (py (aref r 1))
+                          (pw (aref r 2)) (ph (aref r 3)))
+                     (check "Hover Peek card is clamped inside 1280x800 above 64px Plinth"
+                            (and (>= px 0) (>= py 0) (> pw 100) (> ph 60)
+                                 (<= (+ px pw) 1280) (<= (+ py ph) (- 800 64)))))
+                   (when capture-p
+                     (pump 2)
+                     (capture-session-png sess "build/litho-hover-peek-demo.png")
+                     (check "wlroots capture Hover Peek card"
+                            (probe-file "build/litho-hover-peek-demo.png")))
+                   (generix.litho-overlays:dismiss-hover-peek)
+                   (generix.litho-overlays:sync-litho-overlays sess (+ t0 380))
+                   (check "Hover Peek dismisses immediately"
+                          (not (generix.litho-overlays:hover-peek-visible-p))))
+
+                 ;; (b) Structural X-Ray Overlay (Super+Shift+X)
+                 (generix.litho-overlays:set-xray-mode t)
+                 (pump 4)
+                 (check "X-Ray overlay activates and installs *litho-overlay-emit-fn*"
+                        (and (generix.litho-overlays:xray-mode-p)
+                             (not (null generix.tier1:*litho-overlay-emit-fn*))))
+                 (when capture-p
+                   (capture-session-png sess "build/litho-xray-demo.png")
+                   (check "wlroots capture X-Ray blueprint overlay"
+                          (probe-file "build/litho-xray-demo.png")))
+                 (generix.litho-overlays:set-xray-mode nil)
+                 (pump 4)
+                 (check "X-Ray overlay turns off cleanly"
+                        (not (generix.litho-overlays:xray-mode-p)))
+
+                 ;; (c) Anchored Bottom Command Matrix (Alt+X) + Live Target Lighting
+                 (generix.palette:meta-run-open-with-prefix ">focus-window")
+                 (pump 6)
+                 (let* ((eng (session-engine sess))
+                        (mr-win (find-if (lambda (e)
+                                           (search "Meta-Run" (or (generix.tier1:surface-entry-title e) "")
+                                                   :test #'char-equal))
+                                         (generix.tier1:engine-list-all-active-surfaces eng))))
+                   (check "Command Matrix anchors in bottom half above Plinth under Litho"
+                          (and mr-win (> (generix.tier1:surface-entry-y mr-win) 360)))
+                   (check "Command Matrix lights matching desktop targets live"
+                          (> (generix.tier1:target-light-count) 0))
+                   (when capture-p
+                     (capture-session-png sess "build/litho-command-matrix-demo.png")
+                     (check "wlroots capture Anchored Command Matrix + Target Lighting"
+                            (probe-file "build/litho-command-matrix-demo.png"))))
+                 (let ((mw (generix.palette:meta-run-window)))
+                   (when mw (generix.palette:meta-run-close-if-open (generix.windows:native-window-app mw))))
+                 (pump 4)
+                 (check "Dismissing Command Matrix clears all Target Lighting rects"
+                        (zerop (generix.tier1:target-light-count)))
+
+                 ;; (d) Live Semantic Marginalia Drawer in Super-Workbench
+                 (wb:toggle-semantic-marginalia app)
+                 (pump 4)
+                 (check "Semantic Marginalia drawer opens cleanly in Workbench"
+                        (wb::%marginalia-drawer-active-p app))
+                 (when capture-p
+                   (capture-session-png sess "build/litho-marginalia-demo.png")
+                   (check "wlroots capture Live Semantic Marginalia drawer"
+                          (probe-file "build/litho-marginalia-demo.png")))
+
                  ;; Verify toast dismissal clears *toast-hit-boxes* & 0 B steady-state idle under :litho-stone
                  (switch-theme :litho-stone)
                  (generix.notifications:push-notification :summary "transient" :body "dismiss me")
