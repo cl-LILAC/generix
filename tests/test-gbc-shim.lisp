@@ -297,7 +297,7 @@ reliably increments across consecutive frames (SameBoy randomizes CGB WRAM at po
                                    found
                                    (getf found :valid-p)
                                    (member (getf found :kind) '(:cpu :gdma :hdma))
-                                   (>= (getf found :pc) #x0100))))))
+                                   (>= (getf found :pc) #x0100)))))))
 
                   (gbc-close m))
 
