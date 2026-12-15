@@ -3416,6 +3416,7 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
       (multiple-value-bind (sel-sl sel-sc sel-el sel-ec sel-lines) (editor-selection-range app)
         (multiple-value-bind (match-l match-c) (buffer-matching-paren buf)
           (let ((sel-fill (bevel-ramp-base ar))
+                (sel-fg (bevel-ramp-fg ar))
                 (cur-l (buffer-cursor-line buf))
                 (cur-c (buffer-cursor-col buf))
                 (spark (editor-spark-alpha buf)))
@@ -3429,7 +3430,12 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
                             (from (if wrap-cols start (min full-len (buffer-scroll-col buf))))
                             (is-cur (= li cur-l))
                             (cur-here (and is-cur (<= start cur-c)
-                                           (or (< cur-c end) (and lastp (= cur-c end))))))
+                                           (or (< cur-c end) (and lastp (= cur-c end)))))
+                            (in-sel-line (and sel-sl (<= sel-sl li sel-el)))
+                            (row-sel-lo (when in-sel-line
+                                          (if sel-lines from (max from (if (= li sel-sl) sel-sc 0)))))
+                            (row-sel-hi (when in-sel-line
+                                          (if sel-lines end (min end (if (= li sel-el) sel-ec end))))))
                        ;; Active line tint
                        (when is-cur
                          (canvas-fill-rect c text-left ry (max 4 (- code-right text-left))
@@ -3465,11 +3471,11 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
                                      (setf s-pen-col hit-end
                                            pos (+ hit (max 1 plen)))))))
                        ;; Selection highlight (over search matches, under the text)
-                       (when (and sel-sl (<= sel-sl li sel-el))
+                       (when in-sel-line
                          (if sel-lines
                              (canvas-fill-rect c text-left ry (max 4 (- code-right text-left)) row-h sel-fill)
-                             (let ((lo (max from (if (= li sel-sl) sel-sc 0)))
-                                   (hi (min end (if (= li sel-el) sel-ec end))))
+                             (let ((lo row-sel-lo)
+                                   (hi row-sel-hi))
                                (when (or (< lo hi) (and (< li sel-el) lastp (<= lo end)))
                                  (let* ((hx1 (+ code-x (%row-x full from lo font)))
                                         (sel-w (if (< lo hi) (measure-text (subseq full lo hi) :font font) 0))
@@ -3494,27 +3500,43 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
                        ;; Syntax-colored spans, cut to this row, advancing pen-x incrementally
                        (let ((pen-x code-x)
                              (pen-col from))
-                         (dolist (sp (buffer-syntax-spans buf li th))
-                           (destructuring-bind (a b col) sp
-                             (let ((va (max a from)) (vb (min b end)))
-                               (when (< va vb)
-                                 (when (> va pen-col)
-                                   (incf pen-x (%measure-gap full pen-col va space-w font)))
-                                 (when (>= pen-x (- code-right 4))
-                                   (return))
-                                 (let* ((seg (subseq full va vb))
-                                        (max-ch (max 1 (truncate (- code-right pen-x) (max 1 advance))))
-                                        (truncated-p (> (length seg) max-ch))
-                                        (drawn (canvas-draw-text
-                                                c (if truncated-p (truncate-text seg max-ch) seg)
-                                                pen-x (+ ry 1) col :font font)))
-                                   (incf pen-x (if truncated-p (measure-text seg :font font) drawn))
-                                   (setf pen-col vb)))))))
+                         (flet ((draw-seg (sa sb fg)
+                                  (when (< sa sb)
+                                    (when (> sa pen-col)
+                                      (incf pen-x (%measure-gap full pen-col sa space-w font)))
+                                    (when (< pen-x (- code-right 4))
+                                      (let* ((seg (subseq full sa sb))
+                                             (max-ch (max 1 (truncate (- code-right pen-x) (max 1 advance))))
+                                             (truncated-p (> (length seg) max-ch))
+                                             (drawn (canvas-draw-text
+                                                     c (if truncated-p (truncate-text seg max-ch) seg)
+                                                     pen-x (+ ry 1) fg :font font)))
+                                        (incf pen-x (if truncated-p (measure-text seg :font font) drawn))
+                                        (setf pen-col sb))))))
+                           (dolist (sp (buffer-syntax-spans buf li th))
+                             (destructuring-bind (a b col) sp
+                               (let ((va (max a from)) (vb (min b end)))
+                                 (when (< va vb)
+                                   (when (>= pen-x (- code-right 4))
+                                     (return))
+                                   (if (and row-sel-lo (< row-sel-lo row-sel-hi)
+                                            (< va row-sel-hi) (< row-sel-lo vb))
+                                       (progn
+                                         (draw-seg va (min vb row-sel-lo) col)
+                                         (draw-seg (max va row-sel-lo) (min vb row-sel-hi) sel-fg)
+                                         (draw-seg (max va row-sel-hi) vb col))
+                                       (draw-seg va vb col))))))))
                        ;; Cursor indicator (block in Normal/Visual, thin bar in Insert)
                        (when (and cur-here (>= cur-c from))
-                         (let ((cx-pos (+ code-x (%row-x full from cur-c font c))))
+                         (let* ((cx-pos (+ code-x (%row-x full from cur-c font c)))
+                                (caret-in-sel (and row-sel-lo
+                                                   (if sel-lines
+                                                       t
+                                                       (and (< row-sel-lo row-sel-hi)
+                                                            (<= row-sel-lo cur-c row-sel-hi))))))
                            (if (eq mode :insert)
-                               (canvas-fill-rect c cx-pos ry 2 (- row-h 1) (theme-ok-fg th))
+                               (canvas-fill-rect c cx-pos ry 2 (- row-h 1)
+                                                 (if caret-in-sel sel-fg (theme-ok-fg th)))
                                (let ((cur-w (if (< cur-c full-len)
                                                 (max 6 (canvas-measure-text c (string (char full cur-c)) :font font))
                                                 (max 9 advance))))
