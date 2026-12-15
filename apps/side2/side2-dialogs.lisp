@@ -65,8 +65,8 @@
          (w (ui-w n))
          (h (ui-h n))
          (litho-p (and (fboundp 'litho-theme-p) (litho-theme-p theme)))
-         (bg (if litho-p (theme-surface-1 theme) (theme-well-base theme)))
-         (border (if litho-p (theme-ink-border theme) (theme-hairline theme)))
+         (bg (if litho-p (theme-surface-2 theme) (theme-well-base theme)))
+         (border (theme-hairline theme))
          (accent (cond
                    ((dialog-panel-danger-p n) #xC93A2BFF)
                    (litho-p (theme-signal-accent theme))
@@ -167,9 +167,8 @@
 (defun %set-btn-selected (btn active-p)
   (when btn
     (let ((want (not (null active-p))))
-      (unless (eq (not (null (generix.ui::button-primary-p btn))) want)
-        (setf (generix.ui::button-primary-p btn) want)
-        (ui-invalidate btn)))))
+      (unless (eq (not (null (generix.ui:ui-button-primary-p btn))) want)
+        (setf (generix.ui:ui-button-primary-p btn) want)))))
 
 (defun %close-other-side2-overlays (app &key except)
   (unless (eq except :finder)

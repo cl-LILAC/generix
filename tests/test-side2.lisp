@@ -5772,9 +5772,9 @@ hunks, one that a second Generix image accepts and one it refuses."
   3) Delete Shell / Tab / Space dialog with explicit confirmation prompt (0 RPCs until confirmed),
   4) Ctrl+N / Ctrl+Shift+D / Escape shortcuts and 0 B idle allocation."
   (check "SpaceDelete, TerminalClose, and TerminalCreate(argv) wire fixtures encode cleanly"
-    (and (plusp (length (fixture "space-delete")))
-         (plusp (length (fixture "terminal-close")))
-         (plusp (length (fixture "terminal-create-argv")))
+    (and (plusp (length (side2-wire-fixture "space-delete")))
+         (plusp (length (side2-wire-fixture "terminal-close")))
+         (plusp (length (side2-wire-fixture "terminal-create-argv")))
          (side2-delete-available-p)
          (null (side2-template-argv "shell"))
          (equal '("claude") (side2-template-argv "claude"))
