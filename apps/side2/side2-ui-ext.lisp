@@ -1102,18 +1102,20 @@ Allocates 0 B when the model generation is unchanged."
                  (when viewed
                    (side2-mark-terminal-viewed terminal)))))
             (t
-             ;; Drop cached last-state for offline daemons so reconnect snapshots
-             ;; never fire a spurious :working -> :idle finished notification.
-             (let ((drop nil))
-               (maphash (lambda (term st)
-                          (declare (ignore st))
-                          (when (eq daemon (side2-object-daemon term))
-                            (push term drop)))
-                        *terminal-last-agent-state*)
-               (dolist (term drop)
-                 (remhash term *terminal-last-agent-state*)
-                 (remhash term *terminal-done-unread*)
-                 (remhash term *terminal-unread-cleared*)))))
+             ;; Drop cached state for offline daemons so reconnect snapshots
+             ;; never fire a spurious :working -> :idle finished notification
+             ;; or leave stale unread entries across daemon restarts.
+             (dolist (tbl (list *terminal-last-agent-state*
+                                *terminal-done-unread*
+                                *terminal-unread-cleared*))
+               (let ((drop nil))
+                 (maphash (lambda (term val)
+                            (declare (ignore val))
+                            (when (eq daemon (side2-object-daemon term))
+                              (push term drop)))
+                          tbl)
+                 (dolist (term drop)
+                   (remhash term tbl)))))))
         (setf *any-agent-working-p* any-working))
       (%prune-status-dot-tables)
       t)))
