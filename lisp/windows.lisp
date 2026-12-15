@@ -426,16 +426,25 @@ has NOT been closed or recycled by another window (foreign or native)."
              (bw (min max-w (+ (measure-text tlbl :font font) 18)))
              (ramp (if hl ar cr)))
         (if (litho-theme-p th)
-            (let ((c (pane-ctx-canvas pane))
-                  (bg (if hl (theme-active-base th) (theme-surface-2 th)))
-                  (border (if hl (theme-hairline th) (theme-rule-muted th)))
-                  (fg (if hl (bevel-ramp-fg ar) (bevel-ramp-fg cr)))
-                  (accent (theme-presentation-accent th ptype)))
-              (canvas-fill-rect c x y bw 22 bg)
-              (canvas-stroke-rect c x y bw 22 1 border)
-              (when (> bw 5)
-                (canvas-fill-rect c (+ x 1) (+ y 1) 3 20 accent))
-              (canvas-draw-text c tlbl (+ x 9) (+ y 4) fg :font font))
+            (let* ((c (pane-ctx-canvas pane))
+                   (lift-p (and hl (> bw 5)))
+                   (fw (if lift-p (- bw 2) bw))
+                   (fh (if lift-p 20 22))
+                   (bg (if hl
+                           (if (theme-well-light-p th) (theme-well-base th) (theme-surface-2 th))
+                           (theme-surface-2 th)))
+                   (border (if hl (theme-hairline th) (theme-rule-muted th)))
+                   (fg (bevel-ramp-fg cr))
+                   (accent (theme-presentation-accent th ptype)))
+              (when lift-p
+                (let ((sh (theme-shadow-rgba th)))
+                  (canvas-fill-rect c (+ x fw) (+ y 2) 2 20 sh)
+                  (canvas-fill-rect c (+ x 2) (+ y fh) (- bw 2) 2 sh)))
+              (canvas-fill-rect c x y fw fh bg)
+              (canvas-stroke-rect c x y fw fh 1 border)
+              (when (> fw 5)
+                (canvas-fill-rect c (+ x 1) (+ y 1) 3 (- fh 2) accent))
+              (canvas-draw-text c tlbl (+ x 9) (+ y (if lift-p 3 4)) fg :font font))
             (progn
               (canvas-fill-bevel-rect (pane-ctx-canvas pane) x y bw 22
                                       (bevel-ramp-base ramp) (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
@@ -471,16 +480,30 @@ has NOT been closed or recycled by another window (foreign or native)."
               (incf y 25))
             (when (and (< (+ x bw) limit) (< y limit-y))
               (if litho-p
-                  (let ((c (pane-ctx-canvas pane))
-                        (bg (if active (theme-active-base th) (theme-surface-2 th)))
-                        (border (if active (theme-hairline th) (theme-rule-muted th)))
-                        (fg (if active (bevel-ramp-fg ar) (bevel-ramp-fg cr)))
-                        (accent (theme-presentation-accent th ptype)))
-                    (canvas-fill-rect c x y bw 22 bg)
-                    (canvas-stroke-rect c x y bw 22 1 border)
-                    (when (> bw 5)
-                      (canvas-fill-rect c (+ x 1) (+ y 1) 3 20 accent))
-                    (canvas-draw-text c label (+ x 9) (+ y 4) fg :font font))
+                  (let* ((c (pane-ctx-canvas pane))
+                         (lift-p (and hl (not active-tab-p) (> bw 5)))
+                         (fw (if lift-p (- bw 2) bw))
+                         (fh (if lift-p 20 22))
+                         (bg (cond (active-tab-p
+                                    (if (theme-well-light-p th) (theme-hairline th) (theme-surface-2 th)))
+                                   (hl (if (theme-well-light-p th) (theme-well-base th) (theme-surface-2 th)))
+                                   (t (theme-surface-2 th))))
+                         (border (if active (theme-hairline th) (theme-rule-muted th)))
+                         (fg (cond (active-tab-p
+                                    (if (theme-well-light-p th) (theme-surface-2 th) (theme-well-fg th)))
+                                   (t (bevel-ramp-fg cr))))
+                         (accent (theme-presentation-accent th ptype)))
+                    (when lift-p
+                      (let ((sh (theme-shadow-rgba th)))
+                        (canvas-fill-rect c (+ x fw) (+ y 2) 2 20 sh)
+                        (canvas-fill-rect c (+ x 2) (+ y fh) (- bw 2) 2 sh)))
+                    (canvas-fill-rect c x y fw fh bg)
+                    (canvas-stroke-rect c x y fw fh 1 border)
+                    (when (> fw 5)
+                      (canvas-fill-rect c (+ x 1) (+ y 1) 3 (- fh 2) accent))
+                    (when (and active-tab-p (> fw 5))
+                      (canvas-fill-rect c (+ x 4) (+ y fh -3) (- fw 5) 2 (theme-signal-accent th)))
+                    (canvas-draw-text c label (+ x 9) (+ y (if lift-p 3 4)) fg :font font))
                   (progn
                     (canvas-fill-bevel-rect (pane-ctx-canvas pane) x y bw 22
                                             (if active (bevel-ramp-base ramp) (bevel-ramp-base cr))
@@ -519,9 +542,10 @@ has NOT been closed or recycled by another window (foreign or native)."
     (incf (pane-ctx-cursor-y pane) 32)))
 
 (defun pane-draw-scrollbar (pane x y w h total visible offset)
-  "Render an interactive Motif recessed scrollbar with clickable up/down arrows and page-up/down track."
+  "Render an interactive scrollbar (sleek arrowless 8px track under Litho; Motif recessed with arrows otherwise)."
   (let* ((win (pane-ctx-window pane))
          (th (active-theme))
+         (litho-p (litho-theme-p th))
          (cr (theme-chrome-ramp th))
          (tot (max 1 total))
          (vis (max 1 (min tot visible)))
@@ -530,69 +554,95 @@ has NOT been closed or recycled by another window (foreign or native)."
     (setf (%native-window-max-scroll win) max-off)
     (when (/= (native-window-scroll-offset win) clamped-off)
       (setf (native-window-scroll-offset win) clamped-off))
-    (when (and (>= w 10) (>= h 36))
-      (let* ((btn-h (min 14 (truncate (- h 12) 2)))
-             (top-y (+ y 2))
-             (bot-y (- (+ y h) btn-h 2))
-             (track-y (+ top-y btn-h 2))
-             (track-h (max 8 (- bot-y track-y 2)))
-             (denom (max 1 max-off))
-             (thumb-h (max 14 (min track-h (truncate (* track-h vis) tot))))
-             (thumb-y (+ track-y (if (<= tot vis)
-                                     0
-                                     (truncate (* (- track-h thumb-h) clamped-off) denom))))
-             (page-step (max 1 (- vis 2))))
-        (if (litho-theme-p th)
-            (let ((c (pane-ctx-canvas pane))
-                  (track-bg (theme-surface-0 th))
-                  (rule (theme-rule-muted th))
-                  (ink (theme-hairline th))
-                  (thumb-col (theme-hairline th))
-                  (cx (+ x (truncate w 2)))
-                  (thumb-x (+ x 3))
-                  (thumb-w (max 4 (- w 6))))
-              (canvas-fill-rect c x y w h track-bg)
-              (canvas-stroke-rect c x y w h 1 rule)
-              (canvas-draw-triangle c cx (+ top-y (truncate btn-h 2)) 3 :up ink)
-              (canvas-fill-rect c (+ x 2) (+ top-y btn-h) (max 1 (- w 4)) 1 rule)
-              (canvas-draw-triangle c cx (+ bot-y (truncate btn-h 2)) 3 :down ink)
-              (canvas-fill-rect c (+ x 2) (- bot-y 1) (max 1 (- w 4)) 1 rule)
-              (canvas-fill-rect c thumb-x thumb-y thumb-w thumb-h thumb-col))
+    (if litho-p
+        (when (and (>= w 6) (>= h 20))
+          (let* ((c (pane-ctx-canvas pane))
+                 (denom (max 1 max-off))
+                 (thumb-h (max 14 (min h (truncate (* h vis) tot))))
+                 (thumb-y (+ y (if (<= tot vis)
+                                   0
+                                   (truncate (* (- h thumb-h) clamped-off) denom))))
+                 (page-step (max 1 (- vis 2)))
+                 (ho (pane-ctx-hovered-obj pane))
+                 (hovered-p (or (eq ho :scroll-thumb) (eq ho :scroll-page-up) (eq ho :scroll-page-down)))
+                 (rule (theme-rule-muted th))
+                 (thumb-col (if hovered-p (theme-hairline th) rule))
+                 (thumb-x (+ x 2))
+                 (thumb-w (max 2 (- w 4)))
+                 (ty (max (+ y 2) thumb-y))
+                 (ty2 (min (+ y h -2) (+ thumb-y thumb-h)))
+                 (draw-h (max 4 (- ty2 ty))))
+            ;; Sleek flat arrowless track + 1px inner rule-muted edge + 2px-inset rectangular thumb
+            (canvas-fill-rect c x y w h (theme-surface-0 th))
+            (canvas-fill-rect c x y 1 h rule)
+            (canvas-fill-rect c thumb-x ty thumb-w draw-h thumb-col)
+            ;; Track above thumb -> page up
+            (when (> thumb-y y)
+              (%pane-record-box pane x y w (- thumb-y y)
+                                :scroll-page-up 'presentation-object "[PAGE-UP]"
+                                (lambda (hh e)
+                                  (declare (ignore hh e))
+                                  (native-window-scroll-by win (- page-step)))))
+            ;; Thumb itself -> informative hit-box
+            (%pane-record-box pane x thumb-y w thumb-h
+                              :scroll-thumb 'presentation-object "[SCROLL]"
+                              (lambda (hh e) (declare (ignore hh e)) nil))
+            ;; Track below thumb -> page down
+            (let ((below-y (+ thumb-y thumb-h))
+                  (track-end (+ y h)))
+              (when (< below-y track-end)
+                (%pane-record-box pane x below-y w (- track-end below-y)
+                                  :scroll-page-down 'presentation-object "[PAGE-DOWN]"
+                                  (lambda (hh e)
+                                    (declare (ignore hh e))
+                                    (native-window-scroll-by win page-step)))))))
+        (when (and (>= w 10) (>= h 36))
+          (let* ((btn-h (min 14 (truncate (- h 12) 2)))
+                 (top-y (+ y 2))
+                 (bot-y (- (+ y h) btn-h 2))
+                 (track-y (+ top-y btn-h 2))
+                 (track-h (max 8 (- bot-y track-y 2)))
+                 (denom (max 1 max-off))
+                 (thumb-h (max 14 (min track-h (truncate (* track-h vis) tot))))
+                 (thumb-y (+ track-y (if (<= tot vis)
+                                         0
+                                         (truncate (* (- track-h thumb-h) clamped-off) denom))))
+                 (page-step (max 1 (- vis 2))))
             (canvas-draw-scrollbar (pane-ctx-canvas pane) x y w h tot vis clamped-off
                                    (bevel-ramp-base cr) (bevel-ramp-hi cr)
                                    (bevel-ramp-lo cr) (bevel-ramp-sel cr)
-                                   (bevel-ramp-fg cr)))
-        ;; Up arrow button
-        (%pane-record-box pane x y w (+ btn-h 4) :scroll-up 'presentation-object "[SCROLL-UP]"
-                          (lambda (hh e)
-                            (declare (ignore hh e))
-                            (native-window-scroll-by win -2)))
-        ;; Track above thumb -> page up
-        (when (> thumb-y track-y)
-          (%pane-record-box pane x track-y w (- thumb-y track-y)
-                            :scroll-page-up 'presentation-object "[PAGE-UP]"
-                            (lambda (hh e)
-                              (declare (ignore hh e))
-                              (native-window-scroll-by win (- page-step)))))
-        ;; Thumb itself -> informative hit-box
-        (%pane-record-box pane x thumb-y w thumb-h
-                          :scroll-thumb 'presentation-object
-                          (format nil "[SCROLL ~D-~D/~D]" (1+ clamped-off) (min tot (+ clamped-off vis)) tot)
-                          (lambda (hh e) (declare (ignore hh e)) nil))
-        ;; Track below thumb -> page down
-        (let ((below-y (+ thumb-y thumb-h))
-              (track-end (+ track-y track-h)))
-          (when (< below-y track-end)
-            (%pane-record-box pane x below-y w (- track-end below-y)
-                              :scroll-page-down 'presentation-object "[PAGE-DOWN]"
+                                   (bevel-ramp-fg cr))
+            ;; Up arrow button
+            (%pane-record-box pane x y w (+ btn-h 4) :scroll-up 'presentation-object "[SCROLL-UP]"
                               (lambda (hh e)
                                 (declare (ignore hh e))
-                                (native-window-scroll-by win page-step)))))
-        ;; Down arrow button
-        (%pane-record-box pane x (- bot-y 2) w (+ btn-h 4) :scroll-down 'presentation-object "[SCROLL-DOWN]"
-                          (lambda (hh e)
-                            (declare (ignore hh e))
-                            (native-window-scroll-by win 2)))))))
+                                (native-window-scroll-by win -2)))
+            ;; Track above thumb -> page up
+            (when (> thumb-y track-y)
+              (%pane-record-box pane x track-y w (- thumb-y track-y)
+                                :scroll-page-up 'presentation-object "[PAGE-UP]"
+                                (lambda (hh e)
+                                  (declare (ignore hh e))
+                                  (native-window-scroll-by win (- page-step)))))
+            ;; Thumb itself -> informative hit-box
+            (%pane-record-box pane x thumb-y w thumb-h
+                              :scroll-thumb 'presentation-object
+                              (format nil "[SCROLL ~D-~D/~D]" (1+ clamped-off) (min tot (+ clamped-off vis)) tot)
+                              (lambda (hh e) (declare (ignore hh e)) nil))
+            ;; Track below thumb -> page down
+            (let ((below-y (+ thumb-y thumb-h))
+                  (track-end (+ track-y track-h)))
+              (when (< below-y track-end)
+                (%pane-record-box pane x below-y w (- track-end below-y)
+                                  :scroll-page-down 'presentation-object "[PAGE-DOWN]"
+                                  (lambda (hh e)
+                                    (declare (ignore hh e))
+                                    (native-window-scroll-by win page-step)))))
+            ;; Down arrow button
+            (%pane-record-box pane x (- bot-y 2) w (+ btn-h 4) :scroll-down 'presentation-object "[SCROLL-DOWN]"
+                              (lambda (hh e)
+                                (declare (ignore hh e))
+                                (native-window-scroll-by win 2))))))))
 
 (defun pane-scroll-list (pane items render-item-fn &key (bottom-margin 10) (min-row-h 24))
   "Render scrollable ITEMS inside a recessed Motif well with an interactive proportional scrollbar."
@@ -600,7 +650,7 @@ has NOT been closed or recycled by another window (foreign or native)."
          (start-y (pane-ctx-cursor-y pane))
          (end-y (- (+ (pane-ctx-content-y pane) (pane-ctx-content-h pane)) bottom-margin))
          (list-h (max 36 (- end-y start-y)))
-         (sb-w 15)
+         (sb-w (if (litho-theme-p (active-theme)) 8 15))
          (sb-x (- (+ (pane-ctx-content-x pane) (pane-ctx-content-w pane)) sb-w 4))
          (total (length items))
          (max-s (max 0 (%native-window-max-scroll win)))

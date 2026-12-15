@@ -164,7 +164,7 @@
   (export '(surface-client-decorated-p surface-shaded-p surface-visible-height surface-render-height surface-render-y
             engine-chrome-jewel-p engine-jewel-accent-rgba engine-swap-flash-rect engine-swap-flash-rgba
             bsp-layout engine-set-bsp-ratio *overview-emit-fn* *screenshot-overlay-emit-fn*
-            *floating-shadow-params-fn* engine-drain-events)))
+            *floating-shadow-params-fn* *tiled-shadow-enabled* *litho-min-window-gap* engine-drain-events)))
 
 (defvar *overview-emit-fn* nil
   "Optional zero-cons callback (FN ENGINE FBUF-SAP OFF-OPS) invoked after backdrop emission
@@ -187,8 +187,16 @@ to render the compositor-native screenshot region capture overlay above all wind
 (declaim (type (simple-array (unsigned-byte 32) (2)) *floating-shadow-colors*))
 
 (defvar *floating-shadow-params-fn* nil
-  "Optional zero-cons callback (FN OFFSETS COLORS) invoked before floating window emission
-to refresh *FLOATING-SHADOW-OFFSETS* and *FLOATING-SHADOW-COLORS* from the active theme.")
+  "Optional zero-cons callback (FN OFFSETS COLORS) invoked before window emission
+to refresh *FLOATING-SHADOW-OFFSETS*, *FLOATING-SHADOW-COLORS*, *TILED-SHADOW-ENABLED*,
+and *LITHO-MIN-WINDOW-GAP* from the active theme.")
+
+(defvar *tiled-shadow-enabled* nil
+  "When non-NIL (e.g. Chroma Lithograph theme), emit hard graphic offset shadows beneath tiled windows (0 B GC).")
+
+(defvar *litho-min-window-gap* 0
+  "Minimum positive tiled window gap enforced by the active theme (0 under Motif, 10 under Litho).")
+(declaim (type fixnum *litho-min-window-gap*))
 
 (defun surface-client-decorated-p (entry) (getf (surface-entry-ext entry) :csd))
 (defun surface-shaded-p (entry) (not (null (getf (surface-entry-ext entry) :shade-height))))
@@ -602,6 +610,9 @@ cleanly in true painter's order."
 
 (defun emit-desktop-layout (engine sap)
   "Paint the same output-local geometries used for configure and pointer routing."
+  (let ((sync-fn *floating-shadow-params-fn*))
+    (when sync-fn
+      (funcall (the function sync-fn) *floating-shadow-offsets* *floating-shadow-colors*)))
   (let* ((off (engine-fbuf-off-ops engine)) (n (engine-surface-count engine))
          (stacked (member (engine-layout-mode engine) '(:monocle :tabbed)))
          (focus (and stacked (%find-surface-entry engine (engine-focused-surface-id engine))))
@@ -642,11 +653,36 @@ cleanly in true painter's order."
               (when (or (minusp (aref chosen slot))
                         (eql (surface-entry-id e) (selected-tile-id engine (svref (engine-outputs engine) slot) focus)))
                 (setf (aref chosen slot) i)))))))
-    (dotimes (i n)
-      (let ((e (the surface-entry (svref (engine-surfaces engine) i))))
-        (when (and (%entry-tiled-visible-p engine e) (or (not stacked) (position i chosen)))
-          (%emit-one-window engine sap off e (float (surface-entry-x e) 1f0) (float (surface-entry-y e) 1f0)
-                            (float (surface-entry-width e) 1f0) (float (surface-entry-height e) 1f0)))))
+    (let ((tiled-shadow-p *tiled-shadow-enabled*)
+          (offs *floating-shadow-offsets*)
+          (cols *floating-shadow-colors*)
+          (foc-id (engine-focused-surface-id engine))
+          (fs-id (engine-fullscreen-surface-id engine)))
+      (declare (type (simple-array single-float (4)) offs)
+               (type (simple-array (unsigned-byte 32) (2)) cols)
+               (type (unsigned-byte 64) foc-id fs-id))
+      (dotimes (i n)
+        (let ((e (the surface-entry (svref (engine-surfaces engine) i))))
+          (when (and (%entry-tiled-visible-p engine e) (or (not stacked) (position i chosen)))
+            (let ((x (float (surface-entry-x e) 1f0))
+                  (y (float (surface-entry-y e) 1f0))
+                  (w (float (surface-entry-width e) 1f0))
+                  (h (float (surface-entry-height e) 1f0)))
+              (declare (type single-float x y w h))
+              (when (and tiled-shadow-p (/= (surface-entry-id e) fs-id))
+                (let* ((foc-p (= (surface-entry-id e) foc-id))
+                       (ox (aref offs (if foc-p 0 2)))
+                       (oy (aref offs (if foc-p 1 3)))
+                       (shadow-rgba (aref cols (if foc-p 0 1)))
+                       (sy (float (surface-render-y e) 1f0))
+                       (sh (float (surface-render-height e) 1f0)))
+                  (declare (type single-float ox oy sy sh)
+                           (type (unsigned-byte 32) shadow-rgba))
+                  (frame-buffer-emit-rect sap off (+ x ox) (+ sy oy) w sh
+                                          :fill-rgba shadow-rgba
+                                          :border-rgba 0
+                                          :border-w 0.0f0)))
+              (%emit-one-window engine sap off e x y w h))))))
     (when (and (eq (engine-layout-mode engine) :tabbed) (eq engine *tab-bar-owner*) (plusp *tab-bar-texture*))
       (let ((r *tab-bar-rect*))
         (frame-buffer-emit-textured-quad sap off *tab-bar-texture* (aref r 0) (aref r 1) (aref r 2) (aref r 3))))
@@ -1012,7 +1048,11 @@ Checks floating windows in descending Z-order first, then tiled windows."
                  (configure-entry engine entry w h cfg-flags))))
         ;; Tiled windows
         (when (> n 0)
-          (let* ((gap (min (truncate (engine-window-gap engine)) (floor out-w (+ n 2)) (floor work-h (+ n 2))))
+          (let* ((raw-gap (truncate (engine-window-gap engine)))
+                 (eff-gap (if (and (plusp raw-gap) (> *litho-min-window-gap* raw-gap))
+                              *litho-min-window-gap*
+                              raw-gap))
+                 (gap (min eff-gap (floor out-w (+ n 2)) (floor work-h (+ n 2))))
                  (inner-w (- out-w (* 2 gap)))
                  (inner-h (- work-h (* 2 gap))))
             (ecase (normalize-layout-mode (engine-layout-mode engine))
