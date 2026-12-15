@@ -694,6 +694,22 @@
     (register-icon-file id (asdf:system-relative-pathname
                             :generix (format nil "assets/icons/~(~A~).png" id)))))
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(reload-icons)))
+
+(defun reload-icons ()
+  "Clear cached icon bitmaps and re-register default/app icons from disk (used by reload-generix)."
+  (sb-thread:with-mutex (*decode-lock*)
+    (clrhash *icons*)
+    (clrhash *app-icons*)
+    (sb-thread:with-mutex (*scaled-cache-lock*)
+      (clrhash *scaled-icon-table*)
+      (setf *scaled-icon-entries* nil
+            *scaled-icon-count* 0)))
+  (dolist (id *default-ids* t)
+    (register-icon-file id (asdf:system-relative-pathname
+                            :generix (format nil "assets/icons/~(~A~).png" id)))))
+
 (defun ensure-default-icons-loaded ()
   "Warm all ten built-in icon canvases before the first frame."
   (dolist (id *default-ids* t) (find-icon id)))

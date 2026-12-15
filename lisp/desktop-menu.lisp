@@ -195,7 +195,7 @@ In Chroma Lithograph themes, draws a clean 2px rectangular outline instead of co
                    (canvas-fill-rect canvas (if (zerop right) x (+ x (- w tw)))
                                      (if (zerop bottom) y (+ y (- h ah))) tw ah rgba)))))))))
 
-(defvar *jewel-icon-ids*
+(defparameter *jewel-icon-ids*
   '(:lambda :sun :workbench :files :side2 :fleet :displays :notes :settings :lock
     :listener :presentation-listener :inspector :object-inspector
     :docs-examiner :document-examiner :lisp-editor :bar-customizer
@@ -324,7 +324,7 @@ names, or a list of those of which the first registered one is used.")
   (print-unreadable-object (item stream :type t)
     (format stream "~S ~S" (desktop-menu-item-id item) (desktop-menu-item-label item))))
 
-(defvar *desktop-menu-stock-icons*
+(defparameter *desktop-menu-stock-icons*
   '((:meta-run          . :meta-run)
     (:command-palette   . :meta-run)
     (:run-launcher      . :meta-run)

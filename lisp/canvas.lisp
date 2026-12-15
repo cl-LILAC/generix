@@ -1416,3 +1416,185 @@ At SCALE-FP <= 65536 (1.0x), returns the exact base handle with zero extra overh
                             (setf (sb-sys:sap-ref-32 sap off)
                                   (%darken-pixel-black (sb-sys:sap-ref-32 sap off) outer-a outer-inv))))
                       (incf off 4)))))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Physical-Pixel Anti-Aliased Vector Window Decorator Glyphs (HiDPI-Native, 0 B GC)
+;;; ---------------------------------------------------------------------------
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(canvas-draw-window-glyph)))
+
+(declaim (inline %fill-phys-rect %stroke-phys-rect %seg-dist-sq))
+
+(defun %fill-phys-rect (sap cw cleft ctop cright cbottom x0 y0 x1 y1 px32)
+  "Fill an exact physical-pixel rectangle [X0,X1) x [Y0,Y1) with PX32 (0 B GC)."
+  (declare (type sb-sys:system-area-pointer sap)
+           (type fixnum cw cleft ctop cright cbottom x0 y0 x1 y1)
+           (type (unsigned-byte 32) px32)
+           (optimize (speed 3) (safety 0)))
+  (let ((ax0 (max cleft x0))
+        (ay0 (max ctop y0))
+        (ax1 (min cright x1))
+        (ay1 (min cbottom y1)))
+    (declare (type fixnum ax0 ay0 ax1 ay1))
+    (when (and (< ax0 ax1) (< ay0 ay1))
+      (loop for py fixnum from ay0 below ay1
+            for off fixnum = (the fixnum (ash (the fixnum (+ (the fixnum (* py cw)) ax0)) 2)) do
+              (loop for px fixnum from ax0 below ax1 do
+                (setf (sb-sys:sap-ref-32 sap off) px32)
+                (incf off 4))))))
+
+(defun %stroke-phys-rect (sap cw cleft ctop cright cbottom x0 y0 x1 y1 sw px32)
+  "Stroke an exact physical-pixel border of uniform thickness SW inside [X0,X1) x [Y0,Y1) (0 B GC)."
+  (declare (type sb-sys:system-area-pointer sap)
+           (type fixnum cw cleft ctop cright cbottom x0 y0 x1 y1 sw)
+           (type (unsigned-byte 32) px32)
+           (optimize (speed 3) (safety 0)))
+  (when (and (< x0 x1) (< y0 y1) (plusp sw))
+    (%fill-phys-rect sap cw cleft ctop cright cbottom x0 y0 x1 (+ y0 sw) px32)
+    (%fill-phys-rect sap cw cleft ctop cright cbottom x0 (- y1 sw) x1 y1 px32)
+    (%fill-phys-rect sap cw cleft ctop cright cbottom x0 y0 (+ x0 sw) y1 px32)
+    (%fill-phys-rect sap cw cleft ctop cright cbottom (- x1 sw) y0 x1 y1 px32)))
+
+(defun %seg-dist-sq (px py ax ay bx by)
+  "Squared Euclidean distance from (PX,PY) to line segment (AX,AY)->(BX,BY) (0 B GC)."
+  (declare (type single-float px py ax ay bx by)
+           (optimize (speed 3) (safety 0)))
+  (let* ((vx (- bx ax))
+         (vy (- by ay))
+         (wx (- px ax))
+         (wy (- py ay))
+         (len2 (+ (* vx vx) (* vy vy)))
+         (tval (if (> len2 1.0f-6)
+                   (max 0.0f0 (min 1.0f0 (/ (+ (* wx vx) (* wy vy)) len2)))
+                   0.0f0))
+         (dx (- wx (* tval vx)))
+         (dy (- wy (* tval vy))))
+    (+ (* dx dx) (* dy dy))))
+
+(defun canvas-draw-window-glyph (canvas kind cx cy size rgba &key bg-rgba)
+  "Draw a crisp, HiDPI-native vector window decorator glyph at logical center (CX, CY).
+KIND is one of :CLOSE, :MENU, :TILE, :FLOAT, :MAXIMIZE, :SHADE.
+Renders directly in physical backing pixels (SDF anti-aliased for diagonals, uniform
+physical integer strokes for orthogonal geometry) so 1.0x, 1.25x, 1.5x, 2.0x, and 3.0x
+outputs are equally razor-sharp with 0 B heap allocation."
+  (declare (type rgba-canvas canvas)
+           (type fixnum cx cy size)
+           (type (unsigned-byte 32) rgba)
+           (optimize (speed 3) (safety 1)))
+  (let* ((meta (%canvas-hidpi-meta canvas))
+         (hi-p (not (null meta)))
+         (sfp (if hi-p (chm-scale-fp (the canvas-hidpi-meta meta)) +canvas-scale-fp-one+))
+         (scale (the single-float (/ (float sfp 1.0f0) 65536.0f0)))
+         (cw (the fixnum (if hi-p (chm-pixel-width (the canvas-hidpi-meta meta)) (canvas-width canvas))))
+         (sap (canvas-sap canvas))
+         (pcx (the single-float (* (float cx 1.0f0) scale)))
+         (pcy (the single-float (* (float cy 1.0f0) scale)))
+         (px32 (%rgba->premul-argb32 rgba))
+         (bg32 (if bg-rgba (%rgba->premul-argb32 (the (unsigned-byte 32) bg-rgba)) 0)))
+    (declare (type fixnum sfp cw)
+             (type single-float scale pcx pcy)
+             (type (unsigned-byte 32) px32 bg32)
+             (type sb-sys:system-area-pointer sap))
+    (multiple-value-bind (cleft ctop cright cbottom)
+        (if hi-p (%physical-clip-bounds canvas) (%clip-bounds canvas))
+      (declare (type fixnum cleft ctop cright cbottom))
+      (case kind
+        (:close
+         ;; True continuous 2D SDF anti-aliased 45-degree cross in physical pixels!
+         (let* ((r (the single-float (* (float size 1.0f0) 0.41f0 scale)))
+                (hw (the single-float (max 0.65f0 (* 0.68f0 scale))))
+                (pad (the fixnum (ceiling (+ r hw 1.5f0))))
+                (bx0 (max cleft (the fixnum (- (floor pcx) pad))))
+                (by0 (max ctop (the fixnum (- (floor pcy) pad))))
+                (bx1 (min cright (the fixnum (+ (ceiling pcx) pad))))
+                (by1 (min cbottom (the fixnum (+ (ceiling pcy) pad))))
+                (src-a (ldb (byte 8 24) px32))
+                (edge-hi (+ hw 0.52f0)))
+           (declare (type single-float r hw edge-hi)
+                    (type fixnum pad bx0 by0 bx1 by1)
+                    (type (unsigned-byte 8) src-a))
+           (when (and (< bx0 bx1) (< by0 by1) (plusp src-a))
+             (loop for py fixnum from by0 below by1
+                   for fy single-float = (- (+ (float py 1.0f0) 0.5f0) pcy)
+                   for row-off fixnum = (the fixnum (* py cw)) do
+                     (loop for px fixnum from bx0 below bx1
+                           for fx single-float = (- (+ (float px 1.0f0) 0.5f0) pcx) do
+                             (let* ((d1sq (%seg-dist-sq fx fy (- r) (- r) r r))
+                                    (d2sq (%seg-dist-sq fx fy (- r) r r (- r)))
+                                    (d (sqrt (the (single-float 0.0f0) (min d1sq d2sq)))))
+                               (declare (type single-float d1sq d2sq d))
+                               (when (< d edge-hi)
+                                 (let* ((cov (max 0.0f0 (min 1.0f0 (- edge-hi d))))
+                                        (op (the (unsigned-byte 8)
+                                                 (min 255 (max 0 (the fixnum (round (* cov 255.0f0)))))))
+                                        (off (the fixnum (ash (the fixnum (+ row-off px)) 2))))
+                                   (declare (type single-float cov)
+                                            (type (unsigned-byte 8) op)
+                                            (type fixnum off))
+                                   (when (plusp op)
+                                     (setf (sb-sys:sap-ref-32 sap off)
+                                           (pixel-over px32 (sb-sys:sap-ref-32 sap off) op)))))))))))
+        (:menu
+         ;; Three uniform physical-pixel horizontal bars with exact symmetric spacing
+         (let* ((bar-h (the fixnum (max 1 (round (* 1.15f0 scale)))))
+                (bar-w (the fixnum (max 6 (round (* (float size 1.0f0) 1.05f0 scale)))))
+                (step  (the fixnum (max (+ bar-h 2) (round (* 3.6f0 scale)))))
+                (x0    (the fixnum (round (- pcx (* 0.5f0 (float bar-w 1.0f0))))))
+                (x1    (the fixnum (+ x0 bar-w)))
+                (ymid  (the fixnum (round (- pcy (* 0.5f0 (float bar-h 1.0f0))))))
+                (ytop  (the fixnum (- ymid step)))
+                (ybot  (the fixnum (+ ymid step))))
+           (%fill-phys-rect sap cw cleft ctop cright cbottom x0 ytop x1 (+ ytop bar-h) px32)
+           (%fill-phys-rect sap cw cleft ctop cright cbottom x0 ymid x1 (+ ymid bar-h) px32)
+           (%fill-phys-rect sap cw cleft ctop cright cbottom x0 ybot x1 (+ ybot bar-h) px32)))
+        (:tile
+         ;; Uniform physical-pixel tiled split-pane frame with crisp top bar & center split
+         (let* ((sw (the fixnum (max 1 (round (* 1.05f0 scale)))))
+                (bw (the fixnum (max 8 (round (* (float size 1.0f0) 1.05f0 scale)))))
+                (bh (the fixnum (max 7 (round (* (float size 1.0f0) 0.94f0 scale)))))
+                (x0 (the fixnum (round (- pcx (* 0.5f0 (float bw 1.0f0))))))
+                (y0 (the fixnum (round (- pcy (* 0.5f0 (float bh 1.0f0))))))
+                (x1 (the fixnum (+ x0 bw)))
+                (y1 (the fixnum (+ y0 bh)))
+                (hdr-h (the fixnum (max (+ sw 1) (round (* 2.1f0 scale)))))
+                (mx (the fixnum (- (floor (+ x0 x1) 2) (floor sw 2)))))
+           (%stroke-phys-rect sap cw cleft ctop cright cbottom x0 y0 x1 y1 sw px32)
+           (%fill-phys-rect sap cw cleft ctop cright cbottom x0 y0 x1 (+ y0 hdr-h) px32)
+           (%fill-phys-rect sap cw cleft ctop cright cbottom mx (+ y0 hdr-h) (+ mx sw) y1 px32)))
+        (:float
+         ;; Uniform physical-pixel overlapping dual-window icon
+         (let* ((sw (the fixnum (max 1 (round (* 1.05f0 scale)))))
+                (fw (the fixnum (max 6 (round (* (float size 1.0f0) 0.78f0 scale)))))
+                (fh (the fixnum (max 6 (round (* (float size 1.0f0) 0.74f0 scale)))))
+                (sh (the fixnum (max 2 (round (* 2.6f0 scale)))))
+                (tw (the fixnum (+ fw sh)))
+                (th (the fixnum (+ fh sh)))
+                (bx0 (the fixnum (round (- pcx (* 0.5f0 (float tw 1.0f0))))))
+                (by0 (the fixnum (round (- pcy (* 0.5f0 (float th 1.0f0))))))
+                (fx0 (the fixnum (+ bx0 sh)))
+                (fy0 (the fixnum (+ by0 sh)))
+                (hdr-h (the fixnum (max (+ sw 1) (round (* 2.0f0 scale))))))
+           (%stroke-phys-rect sap cw cleft ctop cright cbottom bx0 by0 (+ bx0 fw) (+ by0 fh) sw px32)
+           (when bg-rgba
+             (%fill-phys-rect sap cw cleft ctop cright cbottom fx0 fy0 (+ fx0 fw) (+ fy0 fh) bg32))
+           (%stroke-phys-rect sap cw cleft ctop cright cbottom fx0 fy0 (+ fx0 fw) (+ fy0 fh) sw px32)
+           (%fill-phys-rect sap cw cleft ctop cright cbottom fx0 fy0 (+ fx0 fw) (+ fy0 hdr-h) px32)))
+        (:maximize
+         ;; Uniform physical-pixel crisp maximize frame with bold title band
+         (let* ((sw (the fixnum (max 1 (round (* 1.05f0 scale)))))
+                (bw (the fixnum (max 8 (round (* (float size 1.0f0) 1.0f0 scale)))))
+                (bh (the fixnum (max 7 (round (* (float size 1.0f0) 0.92f0 scale)))))
+                (x0 (the fixnum (round (- pcx (* 0.5f0 (float bw 1.0f0))))))
+                (y0 (the fixnum (round (- pcy (* 0.5f0 (float bh 1.0f0))))))
+                (hdr-h (the fixnum (max (+ sw 1) (round (* 2.3f0 scale))))))
+           (%stroke-phys-rect sap cw cleft ctop cright cbottom x0 y0 (+ x0 bw) (+ y0 bh) sw px32)
+           (%fill-phys-rect sap cw cleft ctop cright cbottom x0 y0 (+ x0 bw) (+ y0 hdr-h) px32)))
+        (:shade
+         ;; Uniform physical-pixel crisp horizontal shade bar
+         (let* ((bh (the fixnum (max 2 (round (* 2.0f0 scale)))))
+                (bw (the fixnum (max 8 (round (* (float size 1.0f0) 1.05f0 scale)))))
+                (x0 (the fixnum (round (- pcx (* 0.5f0 (float bw 1.0f0))))))
+                (y0 (the fixnum (round (- pcy (* 0.5f0 (float bh 1.0f0)))))))
+           (%fill-phys-rect sap cw cleft ctop cright cbottom x0 y0 (+ x0 bw) (+ y0 bh) px32))))))
+  nil)

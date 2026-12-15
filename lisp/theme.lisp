@@ -877,12 +877,9 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
     (canvas-fill-rect canvas ix iy iw ih chrome)
     (canvas-stroke-rect canvas 0 0 w h fw rule-col)
 
-    ;; 2) Left 26px menu gadget (three ultra-crisp 10x1px horizontal strokes) + 1px ink divider
-    (let ((mcx (+ menu-x (truncate btn-w 2)))
-          (mcy (+ iy (truncate th 2))))
-      (canvas-fill-rect canvas (- mcx 5) (- mcy 4) 10 1 gadget-ink)
-      (canvas-fill-rect canvas (- mcx 5) mcy       10 1 gadget-ink)
-      (canvas-fill-rect canvas (- mcx 5) (+ mcy 4) 10 1 gadget-ink))
+    ;; 2) Left 26px menu gadget (HiDPI-native physical-pixel vector bars) + 1px ink divider
+    (generix.canvas:canvas-draw-window-glyph
+     canvas :menu (+ menu-x (truncate btn-w 2)) (+ iy (truncate th 2)) 10 gadget-ink)
     (canvas-fill-rect canvas (+ menu-x btn-w -1) iy 1 th rule-col)
 
     ;; 3) Solid-ink Active Title Flag + 2px ink rule + Stippled Header Spine + framed badge pill
@@ -934,39 +931,18 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
           (canvas-draw-text canvas badge-str (+ bx 6) (+ by (max 1 (truncate (- bh 13) 2)))
                             badge-fg :font :mono-small))))
 
-    ;; 4) Right 26px float/tile gadget (pixel-exact split window or overlapping double-window)
+    ;; 4) Right 26px float/tile gadget (HiDPI-native physical-pixel vector icon)
     (canvas-fill-rect canvas float-x iy 1 th rule-col)
-    (let ((fcx (+ float-x (truncate btn-w 2)))
-          (fcy (+ iy (truncate th 2))))
-      (if floating-p
-          (progn
-            ;; Back 7x7 1px frame
-            (canvas-stroke-rect canvas (- fcx 4) (- fcy 4) 7 7 1 gadget-ink)
-            ;; Front 7x7 frame filled with chrome + 1px outline + crisp 2px top header bar
-            (canvas-fill-rect canvas (- fcx 1) (- fcy 1) 7 7 chrome)
-            (canvas-stroke-rect canvas (- fcx 1) (- fcy 1) 7 7 1 gadget-ink)
-            (canvas-fill-rect canvas (- fcx 1) (- fcy 1) 7 2 gadget-ink))
-          (progn
-            ;; Tiled 10x10 1px outer frame + crisp 2px top header bar + 1px vertical split
-            (canvas-stroke-rect canvas (- fcx 5) (- fcy 5) 10 10 1 gadget-ink)
-            (canvas-fill-rect canvas (- fcx 5) (- fcy 5) 10 2 gadget-ink)
-            (canvas-fill-rect canvas fcx (- fcy 3) 1 7 gadget-ink))))
+    (generix.canvas:canvas-draw-window-glyph
+     canvas (if floating-p :float :tile)
+     (+ float-x (truncate btn-w 2)) (+ iy (truncate th 2)) 10 gadget-ink
+     :bg-rgba chrome)
 
-    ;; 5) Far-right 26px close gadget (razor-sharp symmetric 9x9 anti-aliased 45-degree cross)
+    ;; 5) Far-right 26px close gadget (HiDPI-native SDF anti-aliased vector cross)
     (canvas-fill-rect canvas close-x iy 1 th rule-col)
-    (let ((ccx (+ close-x (truncate btn-w 2)))
-          (ccy (+ iy (truncate th 2)))
-          (aa-ink (mix-rgba chrome gadget-ink 0.45f0)))
-      ;; Subpixel-smooth 45% blended AA shoulders (disjoint from the 9x9 core diagonals)
-      (loop for i from -3 to 3 do
-        (canvas-fill-rect canvas (+ ccx i -1) (+ ccy i) 1 1 aa-ink)
-        (canvas-fill-rect canvas (+ ccx i 1)  (+ ccy i) 1 1 aa-ink)
-        (canvas-fill-rect canvas (+ ccx i -1) (- ccy i) 1 1 aa-ink)
-        (canvas-fill-rect canvas (+ ccx i 1)  (- ccy i) 1 1 aa-ink))
-      ;; Full-ink 100% symmetric 9x9 diagonal strokes with sharp 1px tips
-      (loop for i from -4 to 4 do
-        (canvas-fill-rect canvas (+ ccx i) (+ ccy i) 1 1 gadget-ink)
-        (canvas-fill-rect canvas (+ ccx i) (- ccy i) 1 1 gadget-ink)))
+    (generix.canvas:canvas-draw-window-glyph
+     canvas :close
+     (+ close-x (truncate btn-w 2)) (+ iy (truncate th 2)) 10 gadget-ink)
 
     ;; 6) Bottom header ink rule (2px ink when focused/hovered; 1px muted rule when inactive)
     (canvas-fill-rect canvas ix (+ iy th) iw (if active-p 2 1) rule-col)

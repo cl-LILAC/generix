@@ -166,15 +166,26 @@ of managed native applications. Foreign clients stay connected. Return SESSION."
 
 (defun %session-enqueue-eval (session form)
   "Enqueue FORM for race-free execution on the desktop main thread and wait for its result."
-  (let ((req (make-%eval-request :form form)))
-    (sb-thread:with-mutex ((%session-eval-lock session))
+  (let ((req (make-%eval-request :form form))
+        (lock (%session-eval-lock session))
+        (cond (%session-eval-cond session)))
+    (sb-thread:with-mutex (lock)
       (setf (%session-eval-queue session)
-            (nconc (%session-eval-queue session) (list req)))
-      (loop until (or (%eval-request-done-p req)
-                      (not (session-running-p session)))
-            do (sb-thread:condition-wait (%session-eval-cond session)
-                                         (%session-eval-lock session)
-                                         :timeout 0.05)))
+            (nconc (%session-eval-queue session) (list req))))
+    (loop until (or (%eval-request-done-p req)
+                    (not (session-running-p session)))
+          do (let ((acquired nil))
+               (unwind-protect
+                    (progn
+                      (setf acquired (sb-thread:grab-mutex lock :timeout 0.05))
+                      (when (and acquired
+                                 (not (%eval-request-done-p req))
+                                 (session-running-p session))
+                        ;; SBCL condition-wait with :timeout can return NIL without holding LOCK;
+                        ;; track ownership explicitly so unwind-protect never unlocks an unheld mutex.
+                        (setf acquired (not (null (sb-thread:condition-wait cond lock :timeout 0.05))))))
+                 (when (and acquired (sb-thread:holding-mutex-p lock))
+                   (sb-thread:release-mutex lock)))))
     (values (%eval-request-values req) (%eval-request-error-string req))))
 
 (defun %session-drain-eval-queue (session)
