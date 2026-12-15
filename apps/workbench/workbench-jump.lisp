@@ -366,6 +366,24 @@ Returns the live mission-control-app if available."
           (status app "Side2 Mission Control is not active")
           nil))))
 
+(defun %side2-dialog-cmd (app sym-name)
+  (let ((mc (or (%find-side2-mc-app app) (%open-side2-workspace app))))
+    (if mc
+        (let ((sym (%s2-sym :generix.side2-ui sym-name)))
+          (if (and sym (fboundp sym))
+              (progn
+                (unless (or (eq :side2 (workbench-mode app))
+                            (eq :side2 (workbench-split-mode app)))
+                  (%open-side2-workspace app))
+                (funcall sym mc)
+                t)
+              (progn
+                (status app "Side2 dialog module is not loaded")
+                nil)))
+        (progn
+          (status app "Side2 Mission Control is not active")
+          nil))))
+
 (defun %rename-side2-terminal-cmd (app)
   "Open the inline rename bar for the active Side2 terminal (switching to Side2 if needed)."
   (let ((mc (or (%find-side2-mc-app app) (%open-side2-workspace app))))
@@ -757,6 +775,10 @@ Returns the live mission-control-app if available."
            (lambda () (%toggle-side2-terminal-focus-cmd app)))
       (cmd "Rename Side2 Terminal…" "Side2"
            (lambda () (%rename-side2-terminal-cmd app)))
+      (cmd "Side2: Add Space / Tab / Agent…" "Side2 · Ctrl+N"
+           (lambda () (%side2-dialog-cmd app "SIDE2-OPEN-ADD-DIALOG")))
+      (cmd "Side2: Delete Shell / Tab / Space…" "Side2 · Ctrl+Shift+D"
+           (lambda () (%side2-dialog-cmd app "SIDE2-OPEN-DELETE-DIALOG")))
       (cmd "Open Side2 Mission Control" "Side2"
            (lambda () (%open-side2-workspace app)))
 

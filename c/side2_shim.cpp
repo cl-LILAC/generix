@@ -1437,9 +1437,10 @@ bool layout_ok(const std::vector<SplitNode> &nodes) {
 
 std::optional<std::vector<SplitNode>>
 build_nodes(const TabState *current, const gx_layout_node *in, uint32_t count,
-            const std::string &cwd) {
+            const std::string &cwd, const char *template_name = nullptr) {
   if (!in || !count || count > 64)
     return std::nullopt;
+  std::string tpl = (template_name && *template_name) ? std::string(template_name) : std::string("shell");
   std::vector<SplitNode> out(count);
   for (uint32_t i = 0; i < count; i++) {
     const auto &g = in[i];
@@ -1459,8 +1460,12 @@ build_nodes(const TabState *current, const gx_layout_node *in, uint32_t count,
       n.session_id = SessionId{g.session_id};
       if (g.fresh) {
         n.keep.enabled = true;
-        n.keep.template_name = "shell";
+        n.keep.template_name = tpl;
         n.keep.cwd = cwd;
+        if (tpl != "shell") {
+          n.keep.harness = tpl;
+          n.keep.argv = {tpl};
+        }
       }
     } else if (g.kind == uint8_t(PaneKind::Editor) && g.buffer_id) {
       n.kind = PaneKind::Editor;
@@ -1479,10 +1484,11 @@ build_nodes(const TabState *current, const gx_layout_node *in, uint32_t count,
 std::optional<TabUpdate> update_tab(const TabState &current, const char *title,
                                     int pinned, uint32_t active_leaf,
                                     const gx_layout_node *in, uint32_t count,
-                                    const std::string &cwd) {
+                                    const std::string &cwd,
+                                    const char *template_name = nullptr) {
   if (title && !text_ok(title, 256, false))
     return std::nullopt;
-  auto nodes = build_nodes(&current, in, count, cwd);
+  auto nodes = build_nodes(&current, in, count, cwd, template_name);
   if (!nodes || active_leaf >= nodes->size() || (*nodes)[active_leaf].is_split)
     return std::nullopt;
   return TabUpdate{current.tab_id,
@@ -1702,6 +1708,12 @@ std::optional<Packet> fixture(const std::string &name) {
                                        70, 70, false}};
   if (name == "terminal-rename")
     return Packet{{65}, TerminalRename{SessionId{7}, "Build Runner"}};
+  if (name == "space-delete")
+    return Packet{{66}, SpaceDelete{SpaceId{2}}};
+  if (name == "terminal-close")
+    return Packet{{67}, TerminalClose{SessionId{7}, 15}};
+  if (name == "terminal-create-argv")
+    return Packet{{68}, TerminalCreate{80, 24, "/src/generix", {"claude"}}};
   return std::nullopt;
 }
 } // namespace
@@ -1940,15 +1952,26 @@ GX_API int gx_side2_space_select(void *handle, uint64_t request_id,
   });
 }
 
+GX_API int gx_side2_space_delete(void *handle, uint64_t request_id,
+                                 uint64_t space_id) {
+  return guarded([&] {
+    if (!space_id)
+      return -1;
+    return send_request(handle, request_id, SpaceDelete{SpaceId{space_id}});
+  });
+}
+
 // A new tab in a Space. NODES describes its panes; every leaf is new.
-GX_API int gx_side2_tab_create(void *handle, uint64_t request_id,
-                               uint64_t space_id, const char *title,
-                               const gx_layout_node *nodes, uint32_t count,
-                               const char *cwd) {
+GX_API int gx_side2_tab_create_tpl(void *handle, uint64_t request_id,
+                                   uint64_t space_id, const char *title,
+                                   const gx_layout_node *nodes, uint32_t count,
+                                   const char *cwd, const char *template_name) {
   return guarded([&] {
     if (!text_ok(title, 256, false) || !text_ok(cwd, 4096, true))
       return -3;
-    auto built = build_nodes(nullptr, nodes, count, cwd);
+    if (template_name && !text_ok(template_name, 64, true))
+      return -3;
+    auto built = build_nodes(nullptr, nodes, count, cwd, template_name);
     if (!built)
       return -3;
     return send_request(handle, request_id,
@@ -1957,14 +1980,22 @@ GX_API int gx_side2_tab_create(void *handle, uint64_t request_id,
   });
 }
 
-// Replace a tab's layout. WORKSPACE_REV is the revision the caller built
-// NODES from. TITLE may be null and PINNED negative to keep what the tab has.
-GX_API int gx_side2_tab_update(void *handle, uint64_t request_id,
-                               uint64_t tab_id, uint64_t workspace_rev,
-                               const char *title, int pinned,
-                               uint32_t active_leaf,
+GX_API int gx_side2_tab_create(void *handle, uint64_t request_id,
+                               uint64_t space_id, const char *title,
                                const gx_layout_node *nodes, uint32_t count,
                                const char *cwd) {
+  return gx_side2_tab_create_tpl(handle, request_id, space_id, title, nodes,
+                                 count, cwd, nullptr);
+}
+
+// Replace a tab's layout. WORKSPACE_REV is the revision the caller built
+// NODES from. TITLE may be null and PINNED negative to keep what the tab has.
+GX_API int gx_side2_tab_update_tpl(void *handle, uint64_t request_id,
+                                   uint64_t tab_id, uint64_t workspace_rev,
+                                   const char *title, int pinned,
+                                   uint32_t active_leaf,
+                                   const gx_layout_node *nodes, uint32_t count,
+                                   const char *cwd, const char *template_name) {
   return guarded([&] {
     auto *c = static_cast<Client *>(handle);
     if (!c)
@@ -1972,6 +2003,8 @@ GX_API int gx_side2_tab_update(void *handle, uint64_t request_id,
     if (c->state.load() != Connected)
       return -2;
     if (!text_ok(cwd, 4096, true))
+      return -3;
+    if (template_name && !text_ok(template_name, 64, true))
       return -3;
     const auto generation = c->connection_generation.load();
     std::optional<TabUpdate> update;
@@ -1986,13 +2019,24 @@ GX_API int gx_side2_tab_update(void *handle, uint64_t request_id,
       if (!current)
         return -4;
       update = update_tab(*current, title, pinned, active_leaf, nodes, count,
-                          cwd);
+                          cwd, template_name);
     }
     if (!update)
       return -3;
     if (!request_id || (request_id & internal_bit)) return -1;
     return enqueue_request(*c, generation, request_id, std::move(*update));
   });
+}
+
+GX_API int gx_side2_tab_update(void *handle, uint64_t request_id,
+                               uint64_t tab_id, uint64_t workspace_rev,
+                               const char *title, int pinned,
+                               uint32_t active_leaf,
+                               const gx_layout_node *nodes, uint32_t count,
+                               const char *cwd) {
+  return gx_side2_tab_update_tpl(handle, request_id, tab_id, workspace_rev,
+                                 title, pinned, active_leaf, nodes, count, cwd,
+                                 nullptr);
 }
 
 // Close a tab. Its terminals keep running in side2d, as they do when side2's
@@ -2015,16 +2059,47 @@ GX_API int gx_side2_tab_select(void *handle, uint64_t request_id,
 // Start a shell in side2d for a pane about to be added. The reply names the
 // new session; side2d also subscribes this client to its frames, which are
 // ignored unless the consumer attaches.
-GX_API int gx_side2_terminal_create(void *handle, uint64_t request_id,
-                                    uint32_t cols, uint32_t rows,
-                                    const char *cwd) {
+GX_API int gx_side2_terminal_create_argv(void *handle, uint64_t request_id,
+                                         uint32_t cols, uint32_t rows,
+                                         const char *cwd,
+                                         const char *const *argv,
+                                         uint32_t argc) {
   return guarded([&] {
     if (cols < 2 || rows < 1 || cols > term_max_cols || rows > term_max_rows || cols * rows > 32768)
       return -1;
     if (!text_ok(cwd, 4096, true))
       return -3;
+    if (argc > 32 || (argc > 0 && !argv))
+      return -3;
+    std::vector<std::string> vec;
+    vec.reserve(argc);
+    for (uint32_t i = 0; i < argc; i++) {
+      if (!text_ok(argv[i], 1024, false))
+        return -3;
+      vec.emplace_back(argv[i]);
+    }
     return send_request(handle, request_id,
-                        TerminalCreate{uint16_t(cols), uint16_t(rows), cwd, {}});
+                        TerminalCreate{uint16_t(cols), uint16_t(rows), cwd,
+                                       std::move(vec)});
+  });
+}
+
+GX_API int gx_side2_terminal_create(void *handle, uint64_t request_id,
+                                    uint32_t cols, uint32_t rows,
+                                    const char *cwd) {
+  return gx_side2_terminal_create_argv(handle, request_id, cols, rows, cwd,
+                                       nullptr, 0);
+}
+
+GX_API int gx_side2_terminal_close(void *handle, uint64_t request_id,
+                                   uint64_t session_id, int32_t signal) {
+  return guarded([&] {
+    if (!session_id)
+      return -1;
+    if (signal < 0 || signal >= 64)
+      return -3;
+    return send_request(handle, request_id,
+                        TerminalClose{SessionId{session_id}, signal});
   });
 }
 

@@ -3343,6 +3343,8 @@ Returns a list of (START END SLICE) triples where indices are into TEXT."
              (body (widget app :body))
              (root (or (and body (ui-root-of body)) (ui-app-root app))))
         (when (and panel input)
+          (when (fboundp 'side2-close-add-dialog) (funcall 'side2-close-add-dialog app))
+          (when (fboundp 'side2-close-delete-dialog) (funcall 'side2-close-delete-dialog app))
           (when (and root (not (ui-visible-p panel)))
             (setf (finder-panel-prev-focus panel) (ui-focused-node root)))
           (setf (finder-panel-selected-index panel) 0

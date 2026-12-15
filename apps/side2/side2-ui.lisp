@@ -4321,6 +4321,7 @@ collapses are theirs to keep."
   (refresh-hosts app)
   (refresh-layout app)
   (refresh-view-selector app)
+  (when (fboundp 'refresh-side2-dialogs) (funcall 'refresh-side2-dialogs app))
   (let* ((compact (compact-chrome-p app))
          (endpoints (side2-endpoints))
          (endpoint (or (find "local" endpoints :key #'endpoint-name :test #'string=)
@@ -4401,10 +4402,14 @@ Activity pairing switch, and with the Terminal tab shown two counters more."
         (funcall handler))))
 
 (defmethod app-handle-key :around ((app mission-control-app) win eng kc ks mods state)
-  (if (and (= state 1) (= (logand mods #x4d) 4) (member ks '(#x6b #x4b))
-           (fboundp 'toggle-side2-finder))
-      (progn (funcall 'toggle-side2-finder app) t)
-      (call-with-terminal-input app win #'call-next-method)))
+  (cond
+    ((and (= state 1) (= (logand mods #x4d) 4) (member ks '(#x6b #x4b))
+          (fboundp 'toggle-side2-finder))
+     (funcall 'toggle-side2-finder app) t)
+    ((and (fboundp 'side2-handle-dialog-shortcut)
+          (funcall 'side2-handle-dialog-shortcut app ks mods state))
+     t)
+    (t (call-with-terminal-input app win #'call-next-method))))
 
 (defmethod app-handle-scroll :around ((app mission-control-app) win eng dx dy discrete)
   (call-with-terminal-input app win #'call-next-method))
@@ -4549,6 +4554,7 @@ In compact Master-Detail mode:
       (setf (active-view app) :terminal
             (ui-selected-index tabs) *terminal-tab*
             (last-tab app) *terminal-tab*))
+    (when (fboundp 'ensure-side2-dialogs) (funcall 'ensure-side2-dialogs app))
     (apply-chrome-visibility app)
     (mission-control-sync app)
     (unless embedded (ui-focus (ui-app-root app) tabs))))

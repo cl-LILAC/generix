@@ -2263,10 +2263,14 @@ Empty QUERY ranks :BLOCKED > :DONE-UNREAD > :WORKING > :IDLE."
 
 (defmethod ui-handle-key ((view workbench-mission-control) kc ks mods state)
   (declare (ignore kc))
-  (when (and (= state 1) (= (logand mods #x4d) 4) (member ks '(#x6b #x4b))
-             (fboundp 'toggle-side2-finder))
-    (funcall 'toggle-side2-finder (embedded-control view))
-    t))
+  (cond
+    ((and (= state 1) (= (logand mods #x4d) 4) (member ks '(#x6b #x4b))
+          (fboundp 'toggle-side2-finder))
+     (funcall 'toggle-side2-finder (embedded-control view))
+     t)
+    ((and (fboundp 'side2-handle-dialog-shortcut)
+          (funcall 'side2-handle-dialog-shortcut (embedded-control view) ks mods state))
+     t)))
 
 (defmethod ui-layout :after ((view workbench-mission-control) x y w h)
   (when (and (ui-root-of view) (not (member view *mounted-controls*)))
