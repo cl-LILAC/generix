@@ -1062,11 +1062,25 @@ other than the one on the stage, the symbol NEW-CARD for the New card, or NIL."
               (not (eq (ov-hovered-activity ov) (ov-selected-activity ov))))
          (ov-hovered-activity ov))))
 
+(declaim (inline overview-tray-muted-fg overview-reticle-warn-fg))
+
+(defun overview-tray-muted-fg (theme)
+  "Contrast-safe muted label color for text drawn over Overview's dark +TRAY-BASE+ pill across all themes."
+  (if (theme-well-light-p theme)
+      #xC6CFDFFF
+      (theme-semantic-fg theme :muted :surface :well)))
+
+(defun overview-reticle-warn-fg (theme)
+  "Contrast-safe highlight reticle color over Overview's dark scrim across all themes."
+  (if (theme-well-light-p theme)
+      #xF2BE74FF
+      (theme-semantic-fg theme :warn :surface :well)))
+
 (defun render-close-button (canvas x y w h ramp hot-p theme)
-  (let ((base (if hot-p (theme-err-fg theme) (bevel-ramp-base ramp)))
-        (ink (if hot-p #xFFFFFFFF (bevel-ramp-fg ramp))))
-    (canvas-fill-machined-bevel canvas x y w h base (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
-                                :bevel 1 :sheen-p (not hot-p))
+  (let* ((base (if hot-p (theme-semantic-fg theme :err :surface :well) (bevel-ramp-base ramp)))
+         (ink (if hot-p (auto-contrast-fg base) (bevel-ramp-fg ramp))))
+    (theme-paint-bevel canvas x y w h base (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
+                       :bevel 1 :sheen-p (not hot-p))
     ;; A cross of two diagonals, two pixels thick.
     (let ((span (- (min w h) 8)))
       (dotimes (k (max 0 span))
@@ -1079,9 +1093,9 @@ other than the one on the stage, the symbol NEW-CARD for the New card, or NIL."
          (w (+ text-w 36)) (h 34)
          (x (+ dx (ov-stage-x ov) (floor (- (ov-stage-w ov) w) 2)))
          (y (+ dy (ov-stage-y ov) (floor (- (ov-stage-h ov) h) 2))))
-    (canvas-fill-machined-bevel canvas x y w h +tray-base+ +tray-hi+ +tray-lo+
-                                :bevel 1 :sunken-p t)
-    (canvas-draw-text canvas text (+ x 18) (+ y 10) (theme-muted-fg theme) :font :ui)))
+    (theme-paint-bevel canvas x y w h +tray-base+ +tray-hi+ +tray-lo+
+                       :bevel 1 :sunken-p t)
+    (canvas-draw-text canvas text (+ x 18) (+ y 10) (overview-tray-muted-fg theme) :font :ui)))
 
 (declaim (inline card-padded-bounds rects-intersect-p compute-emittable-masks record-render-state))
 
@@ -1153,9 +1167,9 @@ that half-open rectangle are skipped."
                   (if motion-shadow-p
                       (render-card-motion-shadow canvas fx fy fw fh shown)
                       (canvas-fill-drop-shadow canvas fx fy fw fh))
-                  (canvas-fill-machined-bevel canvas fx fy fw fh (bevel-ramp-base ramp)
-                                              (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
-                                              :bevel 2 :accent-top-rgba (and focused jewel))
+                  (theme-paint-bevel canvas fx fy fw fh (bevel-ramp-base ramp)
+                                     (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
+                                     :bevel 2 :accent-top-rgba (and focused jewel))
                   ;; The miniature shows through a hole. A card with nothing to show,
                   ;; or one whose miniature is travelling with the pointer, keeps a
                   ;; dark well instead.
@@ -1173,7 +1187,7 @@ that half-open rectangle are skipped."
                                              chrome (and hovered (ov-hovered-close-p ov)) theme))))
                   (when hovered
                     (canvas-draw-corner-reticle canvas (- fx 4) (- fy 4) (+ fw 8) (+ fh 8)
-                                                (theme-warn-fg theme) :arm 10 :thickness 2)))))))))))
+                                                (overview-reticle-warn-fg theme) :arm 10 :thickness 2)))))))))))
 
 (defun render-strip (ov canvas theme chrome active dx dy)
   "The tray along the top with a card per Activity and the New card."
@@ -1183,12 +1197,12 @@ that half-open rectangle are skipped."
          (first (svref cards 0))
          (new (svref cards n))
          (target (and (dragged-card ov) (drop-target ov)))
-         (warn (theme-warn-fg theme)))
+         (warn (overview-reticle-warn-fg theme)))
     (declare (type overview-activity-card first new))
-    (canvas-fill-machined-bevel canvas (+ dx (ac-x first) -10) (+ dy (ac-y first) -7)
-                                (+ (- (+ (ac-x new) (ac-w new)) (ac-x first)) 20)
-                                (+ (ac-h first) 14)
-                                +tray-base+ +tray-hi+ +tray-lo+ :bevel 1 :sunken-p t)
+    (theme-paint-bevel canvas (+ dx (ac-x first) -10) (+ dy (ac-y first) -7)
+                       (+ (- (+ (ac-x new) (ac-w new)) (ac-x first)) 20)
+                       (+ (ac-h first) 14)
+                       +tray-base+ +tray-hi+ +tray-lo+ :bevel 1 :sunken-p t)
     (dotimes (i n)
       (let* ((card (svref cards i))
              (activity (ac-activity card))
@@ -1197,14 +1211,14 @@ that half-open rectangle are skipped."
              (ramp (if selected active chrome))
              (jewel (theme-jewel-color activity theme)))
         (declare (type overview-activity-card card))
-        (canvas-fill-machined-bevel canvas x y w h (bevel-ramp-base ramp)
-                                    (bevel-ramp-hi ramp) (bevel-ramp-lo ramp) :bevel 2)
+        (theme-paint-bevel canvas x y w h (bevel-ramp-base ramp)
+                           (bevel-ramp-hi ramp) (bevel-ramp-lo ramp) :bevel 2)
         (canvas-fill-rect canvas (+ x 1) (+ y 1) (- w 2) (min 3 (max 0 (- h 2))) jewel)
         (multiple-value-bind (wx wy ww wh) (activity-well x y w h)
           (when (and (> ww 6) (> wh 6))
-            (canvas-fill-bevel-rect canvas wx wy ww wh +well-rgba+
-                                    (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
-                                    :bevel 1 :sunken-p t)))
+            (theme-paint-bevel canvas wx wy ww wh +well-rgba+
+                               (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
+                               :bevel 1 :sunken-p t :hairline-p nil :sheen-p nil)))
         (dotimes (k (ac-preview-count card))
           (multiple-value-bind (bx by bw bh) (overview-activity-card-preview card k)
             (canvas-fill-rect canvas (+ dx bx) (+ dy by) bw bh jewel)
@@ -1230,8 +1244,8 @@ that half-open rectangle are skipped."
            (cx (+ x (floor w 2)))
            (cy (+ y (floor (max 0 (- h 20)) 2)))
            (arm (max 3 (min 12 (floor (min w h) 5)))))
-      (canvas-fill-machined-bevel canvas x y w h (bevel-ramp-base ramp)
-                                  (bevel-ramp-hi ramp) (bevel-ramp-lo ramp) :bevel 2)
+      (theme-paint-bevel canvas x y w h (bevel-ramp-base ramp)
+                         (bevel-ramp-hi ramp) (bevel-ramp-lo ramp) :bevel 2)
       (canvas-fill-rect canvas (- cx arm) (- cy 1) (* 2 arm) 3 ink)
       (canvas-fill-rect canvas (- cx 1) (- cy arm) 3 (* 2 arm) ink)
       (when (plusp (length (ac-label new)))
@@ -1451,14 +1465,14 @@ that says where a release would put the window."
                (text (drag-badge-text ov card))
                (text-w (measure-text text :font :ui-small)))
           (canvas-fill-drop-shadow canvas (- x 3) (- y 3) (+ w 6) (+ h 6))
-          (canvas-stroke-rect canvas (- x 3) (- y 3) (+ w 6) (+ h 6) 1 +hairline+)
+          (canvas-stroke-rect canvas (- x 3) (- y 3) (+ w 6) (+ h 6) 1 (theme-hairline theme))
           (canvas-stroke-rect canvas (- x 2) (- y 2) (+ w 4) (+ h 4) 2 jewel)
           (canvas-fill-rect canvas x y w h (if (card-emittable-p card) 0 +well-rgba+))
           (when (plusp (length text))
             ;; Below the miniature, where it never hides the card it would drop on.
-            (canvas-fill-machined-bevel canvas (- x 3) (+ y h 6) (+ text-w 14) 19 jewel
-                                        (adjust-rgba-luma jewel 0.3) (adjust-rgba-luma jewel -0.4)
-                                        :bevel 1)
+            (theme-paint-bevel canvas (- x 3) (+ y h 6) (+ text-w 14) 19 jewel
+                               (adjust-rgba-luma jewel 0.3) (adjust-rgba-luma jewel -0.4)
+                               :bevel 1)
             (canvas-draw-text canvas text (+ x 4) (+ y h 9) (auto-contrast-fg jewel)
                               :font :ui-small)))))))
 
@@ -1741,12 +1755,12 @@ On a closed overview CANVAS is cleared to transparent."
                 (bh 38)
                 (bx (floor (- w bw) 2))
                 (by (floor (- h bh) 2)))
-           (canvas-fill-machined-bevel canvas bx by bw bh +tray-base+ +tray-hi+ +tray-lo+
-                                       :bevel 2 :accent-top-rgba jewel)
+           (theme-paint-bevel canvas bx by bw bh +tray-base+ +tray-hi+ +tray-lo+
+                              :bevel 2 :accent-top-rgba jewel)
            (canvas-draw-text canvas text
                              (+ bx (max 12 (floor (- bw text-w) 2)))
                              (+ by 11)
-                             (theme-muted-fg theme)
+                             (overview-tray-muted-fg theme)
                              :font :ui-bold))))))
   canvas)
 

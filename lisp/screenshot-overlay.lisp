@@ -416,20 +416,24 @@ with a clean theme-aware fallback for headless/mock backends."
 
 (defun %blit-frozen-backdrop (canvas src bw bh cut-p sx sy sw sh)
   "Render frozen RGBA backdrop into premultiplied BGRA CANVAS in one tight pass:
-dimmed scrim outside (SX, SY, SW, SH) and full-brightness cutout inside."
+dimmed scrim outside logical (SX, SY, SW, SH) and full-brightness cutout inside.
+Honors CANVAS's HiDPI scale-fp and physical backing dimensions."
   (declare (type rgba-canvas canvas)
            (type (simple-array (unsigned-byte 8) (*)) src)
            (type fixnum bw bh sx sy sw sh)
            (optimize (speed 3) (safety 1)))
-  (let* ((cw (the fixnum (canvas-width canvas)))
-         (ch (the fixnum (canvas-height canvas)))
+  (let* ((sfp (canvas-scale-fp canvas))
+         (hi-p (> sfp +canvas-scale-fp-one+))
+         (cw (the fixnum (canvas-pixel-width canvas)))
+         (ch (the fixnum (canvas-pixel-height canvas)))
          (dst (canvas-sap canvas))
-         (x0 (max 0 sx))
-         (y0 (max 0 sy))
-         (x1 (min cw (+ sx sw)))
-         (y1 (min ch (+ sy sh)))
+         (x0 (max 0 (if hi-p (canvas-scale-px sx sfp) sx)))
+         (y0 (max 0 (if hi-p (canvas-scale-px sy sfp) sy)))
+         (x1 (min cw (if hi-p (canvas-scale-px (the fixnum (+ sx sw)) sfp) (the fixnum (+ sx sw)))))
+         (y1 (min ch (if hi-p (canvas-scale-px (the fixnum (+ sy sh)) sfp) (the fixnum (+ sy sh)))))
          (same-size (and (= bw cw) (= bh ch))))
-    (declare (type fixnum cw ch x0 y0 x1 y1))
+    (declare (type (unsigned-byte 32) sfp)
+             (type fixnum cw ch x0 y0 x1 y1))
     (if same-size
         (loop for py fixnum from 0 below ch
               for in-y = (and cut-p (>= py y0) (< py y1))
@@ -469,11 +473,11 @@ dimmed scrim outside (SX, SY, SW, SH) and full-brightness cutout inside."
                               (setf (sb-sys:sap-ref-32 dst doff)
                                     (logior #xFF000000 (ash dr 16) (ash dg 8) db)))))))))
 
-(defun %draw-corner-reticles (canvas x y w h accent-rgba)
+(defun %draw-corner-reticles (canvas theme x y w h accent-rgba)
   "Draw crisp Motif L-shaped corner reticles + midpoint ticks around (X, Y, W, H)."
   (let* ((arm (min 14 (max 5 (floor (min w h) 3))))
          (th 3)
-         (dark #x0C1016FF)
+         (dark (theme-hairline theme))
          (bright #xF2F6FAFF)
          (x1 (+ x w))
          (y1 (+ y h)))
@@ -508,9 +512,9 @@ dimmed scrim outside (SX, SY, SW, SH) and full-brightness cutout inside."
         (canvas-fill-rect canvas (- x 2) my 2 8 accent-rgba)
         (canvas-fill-rect canvas x1 my 2 8 accent-rgba)))))
 
-(defun %draw-crosshair (canvas px py cw ch accent-rgba)
+(defun %draw-crosshair (canvas theme px py cw ch accent-rgba)
   "Draw full-screen Motif crosshair guides and reticle centered at (PX, PY)."
-  (let ((guide-dark #x0A0E14FF)
+  (let ((guide-dark (theme-hairline theme))
         (guide-lite #xCBD7E6FF)
         (arm 14)
         (gap 4))
@@ -528,32 +532,26 @@ dimmed scrim outside (SX, SY, SW, SH) and full-brightness cutout inside."
     (canvas-fill-rect canvas (- px 1) (- py 1) 2 2 #xF2F6FAFF)))
 
 (defun %draw-sunken-well-badge (canvas theme x y segments)
-  "Render a high-contrast dark sunken well (THEME-WELL-BASE) containing colored text SEGMENTS.
-Each segment is (TEXT . COLOR-ROLE) where colored ink sits strictly inside the dark well."
+  "Render a high-contrast sunken well (THEME-WELL-BASE) containing colored text SEGMENTS.
+Each segment is (TEXT . COLOR-ROLE) resolved via THEME-SEMANTIC-FG for guaranteed contrast."
   (let* ((cr (theme-chrome-ramp theme))
          (pad-x 9)
          (h 22)
          (text-w (loop for seg in segments
                        sum (measure-text (car seg) :font :mono-bold)))
          (w (+ (* 2 pad-x) text-w)))
-    ;; Drop shadow + outer keyline + sunken Motif dark well
+    ;; Drop shadow + outer keyline + sunken finish-aware well
     (canvas-fill-rect canvas (+ x 3) (+ y 3) w h #x070A10FF)
-    (canvas-fill-rect canvas (- x 1) (- y 1) (+ w 2) (+ h 2) #x0C1016FF)
-    (canvas-fill-bevel-rect canvas x y w h
-                            (theme-well-base theme) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                            :bevel 1 :sunken-p t)
+    (canvas-fill-rect canvas (- x 1) (- y 1) (+ w 2) (+ h 2) (theme-hairline theme))
+    (theme-paint-bevel canvas x y w h
+                       (theme-well-base theme) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                       :bevel 1 :sunken-p t :hairline-p nil :sheen-p nil)
     (let ((tx (+ x pad-x))
           (ty (+ y 4)))
       (dolist (seg segments)
         (let* ((txt (car seg))
                (role (cdr seg))
-               (col (case role
-                      (:ok    (theme-ok-fg theme))
-                      (:warn  (theme-warn-fg theme))
-                      (:kw    (theme-syn-kw theme))
-                      (:num   (theme-syn-num theme))
-                      (:muted (theme-muted-fg theme))
-                      (t      (theme-well-fg theme)))))
+               (col (theme-semantic-fg theme role :surface :well)))
           (canvas-draw-text canvas txt tx ty col :font :mono-bold)
           (incf tx (measure-text txt :font :mono-bold)))))
     (values w h)))
@@ -568,43 +566,46 @@ Each segment is (TEXT . COLOR-ROLE) where colored ink sits strictly inside the d
          (ar (theme-active-ramp theme))
          (hov (screenshot-overlay-hovered-button state)))
     (when (and (plusp pw) (plusp ph))
-      ;; Crisp drop shadow + 1px dark keyline + raised 2px Motif chrome frame
+      ;; Crisp drop shadow + 1px hairline + raised finish-aware chrome frame
       (canvas-fill-rect canvas (+ px 5) (+ py 5) pw ph #x070A10FF)
-      (canvas-fill-rect canvas (- px 1) (- py 1) (+ pw 2) (+ ph 2) #x10141AFF)
-      (canvas-fill-bevel-rect canvas px py pw ph
-                              (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                              :bevel 2)
+      (canvas-fill-rect canvas (- px 1) (- py 1) (+ pw 2) (+ ph 2) (theme-hairline theme))
+      (theme-paint-bevel canvas px py pw ph
+                         (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                         :bevel 2 :hairline-p nil)
       ;; Render each pill item
       (loop for (act bx by bw bh label) in (screenshot-overlay-pill-buttons state)
             for hovered-p = (eq act hov) do
               (cond
-                ;; [Copied ✓] status badge: :ok green text strictly inside dark sunken well!
+                ;; [Copied ✓] status badge: contrast-checked :ok ink strictly inside sunken well
                 ((eq act :copied)
-                 (canvas-fill-bevel-rect canvas bx by bw bh
-                                         (theme-well-base theme)
-                                         (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                                         :bevel 1 :sunken-p t)
+                 (theme-paint-bevel canvas bx by bw bh
+                                    (theme-well-base theme)
+                                    (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                    :bevel 1 :sunken-p t :hairline-p nil :sheen-p nil)
                  (let* ((tw (measure-text label :font :mono-bold))
                         (tx (+ bx (max 4 (floor (- bw tw) 2))))
                         (ty (+ by 5)))
-                   (canvas-draw-text canvas label tx ty (theme-ok-fg theme) :font :mono-bold))
+                   (canvas-draw-text canvas label tx ty
+                                     (theme-semantic-fg theme :ok :surface :well)
+                                     :font :mono-bold))
                  ;; Etched vertical Motif groove separating status badge from action buttons
                  (canvas-draw-groove canvas (+ bx bw 6) (+ py 5) (- ph 10)
                                      :orientation :vertical
                                      :hi-rgba (bevel-ramp-hi cr)
                                      :lo-rgba (bevel-ramp-lo cr)))
-                ;; [Annotate in Studio]: Primary crimson Motif button with ivory high-contrast ink
+                ;; [Annotate in Studio]: Primary active button with guaranteed contrast ink
                 ((eq act :annotate)
                  (let ((fill (if hovered-p (adjust-rgba-luma (bevel-ramp-base ar) 0.14f0)
                                  (bevel-ramp-base ar))))
-                   (canvas-fill-bevel-rect canvas bx by bw bh
-                                           fill (bevel-ramp-hi ar) (bevel-ramp-lo ar)
-                                           :bevel 2)
+                   (theme-paint-bevel canvas bx by bw bh
+                                      fill (bevel-ramp-hi ar) (bevel-ramp-lo ar)
+                                      :bevel 2
+                                      :accent-top-rgba (when hovered-p (bevel-ramp-hi ar)))
                    (let* ((tw (measure-text label :font :ui-bold))
                           (tx (+ bx (max 5 (floor (- bw tw) 2))))
                           (ty (+ by 4)))
-                     (canvas-draw-text canvas label tx ty (bevel-ramp-fg ar) :font :ui-bold))))
-                ;; Standard Motif chrome buttons ([Save], [Switchyard], [Agent]): dark ink on slate
+                     (canvas-draw-text canvas label tx ty (auto-contrast-fg fill) :font :ui-bold))))
+                ;; Standard chrome buttons ([Save], [Switchyard], [Agent])
                 (t
                  (let* ((font (if (eq act :save) :ui-bold :ui))
                         (fill (if hovered-p (adjust-rgba-luma (bevel-ramp-base cr) 0.12f0)
@@ -612,10 +613,10 @@ Each segment is (TEXT . COLOR-ROLE) where colored ink sits strictly inside the d
                         (tw (measure-text label :font font))
                         (tx (+ bx (max 5 (floor (- bw tw) 2))))
                         (ty (+ by 4)))
-                   (canvas-fill-bevel-rect canvas bx by bw bh
-                                           fill (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                                           :bevel 2)
-                   (canvas-draw-text canvas label tx ty (bevel-ramp-fg cr) :font font))))))))
+                   (theme-paint-bevel canvas bx by bw bh
+                                      fill (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                      :bevel 2)
+                   (canvas-draw-text canvas label tx ty (auto-contrast-fg fill) :font font))))))))
 
 (defun screenshot-overlay-render (state canvas theme)
   "Render the full screenshot region overlay into CANVAS using THEME."
@@ -642,7 +643,7 @@ Each segment is (TEXT . COLOR-ROLE) where colored ink sits strictly inside the d
       (:ready
        (let ((px (%ov-pointer-x state))
              (py (%ov-pointer-y state)))
-         (%draw-crosshair canvas px py cw ch accent)
+         (%draw-crosshair canvas theme px py cw ch accent)
          ;; Top-center dark sunken-well instruction pill
          (let* ((segs '(("SCREENSHOT REGION" . :kw)
                         ("  ·  " . :muted)
@@ -668,7 +669,7 @@ Each segment is (TEXT . COLOR-ROLE) where colored ink sits strictly inside the d
          (canvas-fill-rect canvas sx 0 1 ch #x4E5C6EFF)
          (canvas-fill-rect canvas (+ sx sw) 0 1 ch #x4E5C6EFF))
        ;; Crisp Motif selection frame + corner reticles
-       (%draw-corner-reticles canvas sx sy sw sh accent)
+       (%draw-corner-reticles canvas theme sx sy sw sh accent)
        ;; Live sunken-well coordinate & dimensions readout (X,Y · W×H)
        (let* ((xy-str (format nil "~D,~D" (+ (%ov-output-x state) sx) (+ (%ov-output-y state) sy)))
               (wh-str (format nil "~D×~D" sw sh))
