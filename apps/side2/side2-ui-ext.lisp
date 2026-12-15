@@ -1128,7 +1128,7 @@ Allocates 0 B on steady ticks."
     (dolist (child (generix.ui::ui-active-children n))
       (when (ui-visible-p child)
         (ui-render child c theme root)))
-    (when (generix.ui::table-headers n)
+    (when (and (generix.ui::table-headers n) (not (litho-theme-p theme)))
       (generix.ui::paint-cells c (ui-draw-x n root) (ui-draw-y n root) (ui-w n) rh
                                (generix.ui::table-headers n) theme t
                                :weights (generix.ui::table-column-weights n) :header-p t
@@ -1146,37 +1146,61 @@ Allocates 0 B on steady ticks."
                  (header-p (typep obj '(or side2-daemon side2-endpoint side2-space)))
                  (font (if header-p *side2-tree-font-bold* *side2-tree-font-normal*))
                  (indent (* 14 (generix.ui::row-depth row)))
-                 (x (+ (ui-draw-x row root) indent))
+                 (rx (ui-draw-x row root))
+                 (rw (ui-w row))
+                 (x (+ rx indent))
                  (y (ui-draw-y row root))
                  (rh (ui-h row))
                  (selected (eql (ui-value table) obj))
                  (hovered (eq row (ui-hovered-node root)))
                  (cells (generix.ui::row-cells row))
                  (branch (generix.ui::row-branch row))
+                 (litho (litho-theme-p theme))
                  (ar (theme-active-ramp theme))
-                 (bg (cond (selected (bevel-ramp-base ar))
-                           (hovered (theme-cur-line-bg theme))
-                           ((evenp (generix.ui::row-index row)) (theme-well-base theme))
-                           (t (theme-gutter-bg theme))))
-                 (fg (if selected (bevel-ramp-fg ar) (theme-well-fg theme)))
+                 (bg (if litho
+                         (cond (selected (if (theme-chrome-light-p theme)
+                                             (theme-hairline theme)
+                                             (theme-surface-2 theme)))
+                               (hovered (theme-cur-line-bg theme))
+                               ((evenp (generix.ui::row-index row)) (theme-well-base theme))
+                               (t (theme-surface-0 theme)))
+                         (cond (selected (bevel-ramp-base ar))
+                               (hovered (theme-cur-line-bg theme))
+                               ((evenp (generix.ui::row-index row)) (theme-well-base theme))
+                               (t (theme-gutter-bg theme)))))
+                 (fg (if litho
+                         (if selected
+                             (if (theme-chrome-light-p theme)
+                                 (theme-surface-2 theme)
+                                 (theme-well-fg theme))
+                             (theme-well-fg theme))
+                         (if selected (bevel-ramp-fg ar) (theme-well-fg theme))))
+                 (branch-fg (if selected fg (theme-syn-kw theme)))
+                 (dot-selected-p (if (and litho (not (theme-chrome-light-p theme))) nil selected))
                  (glyph (when dot (side2-status-glyph dot)))
                  (lead-x (+ x (if branch 18 8)))
                  (text-y (+ y (max 1 (floor (- rh *side2-tree-font-cell-h*) 2))))
                  (glyph-y (+ y (max 1 (floor (- rh *side2-tree-glyph-cell-h*) 2))))
                  (text-x (if glyph (+ lead-x (%status-glyph-column-advance)) lead-x))
-                 (clip-w (max 0 (- (+ (ui-draw-x row root) (ui-w row)) text-x 4))))
-            (canvas-fill-rect c (ui-draw-x row root) y (ui-w row) rh bg)
-            (when selected
-              (paint-bevel c (ui-draw-x row root) y (ui-w row) rh
-                           (bevel-ramp-base ar) (bevel-ramp-hi ar)
-                           (bevel-ramp-lo ar) :bevel 1))
+                 (clip-w (max 0 (- (+ rx rw) text-x 4))))
+            (canvas-fill-rect c rx y rw rh bg)
+            (if litho
+                (cond (selected
+                       (canvas-fill-rect c rx y (min 3 rw) rh (theme-signal-accent theme)))
+                      ((and header-p (> rh 1))
+                       (canvas-fill-rect c rx (+ y rh -1) rw 1 (theme-rule-muted theme))))
+                (when selected
+                  (paint-bevel c rx y rw rh
+                               (bevel-ramp-base ar) (bevel-ramp-hi ar)
+                               (bevel-ramp-lo ar) :bevel 1)))
             (when branch
               (canvas-draw-triangle c (+ x 8) (+ y (floor rh 2)) 4
                                     (if (generix.ui::tree-expanded-p table obj)
                                         :down :right)
-                                    (if selected (bevel-ramp-fg ar) (theme-syn-kw theme))))
+                                    branch-fg))
             (when glyph
-              (%paint-status-glyph c lead-x glyph-y glyph (%dot-color dot theme selected) selected theme))
+              (%paint-status-glyph c lead-x glyph-y glyph (%dot-color dot theme dot-selected-p)
+                                   (and selected (not litho)) theme))
             (with-widget-clip (c text-x y clip-w rh)
               (let ((cell (first cells)))
                 (canvas-draw-text c (if (stringp cell) cell (princ-to-string cell))

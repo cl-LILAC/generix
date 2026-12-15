@@ -304,10 +304,22 @@
          (slim (rail-slim-p (pin-button-app node)))
          (pressed (ui-pressed-p node))
          (hovered (eq node (ui-hovered-node root)))
+         (litho (litho-theme-p theme))
          (ramp (if hovered (theme-active-ramp theme) (theme-chrome-ramp theme)))
+         (fg (if litho
+                 (bevel-ramp-fg (theme-chrome-ramp theme))
+                 (bevel-ramp-fg ramp)))
          (icon-id (or (workbench-pin-icon (pin-button-pin node)) :pin)))
-    (canvas-fill-bevel-rect canvas x y w h (bevel-ramp-base ramp) (bevel-ramp-hi ramp)
-                            (bevel-ramp-lo ramp) :sunken-p pressed)
+    (if litho
+        (progn
+          (canvas-fill-rect canvas x y w h
+                            (if (or hovered pressed)
+                                (theme-surface-2 theme)
+                                (theme-surface-0 theme)))
+          (when (> h 1)
+            (canvas-fill-rect canvas x (+ y h -1) w 1 (theme-rule-muted theme))))
+        (canvas-fill-bevel-rect canvas x y w h (bevel-ramp-base ramp) (bevel-ramp-hi ramp)
+                                (bevel-ramp-lo ramp) :sunken-p pressed))
     (if slim
         (draw-workbench-icon canvas icon-id
                              (+ x (max 2 (floor (- w +rail-icon-size+) 2)))
@@ -319,7 +331,7 @@
           (with-widget-clip (canvas (+ x 3) (+ y 2) (max 0 (- w 6)) (max 0 (- h 4)))
             (canvas-draw-text canvas (ui-label-text node) (+ x 4 room)
                               (+ y (max 1 (floor (- h 13) 2)))
-                              (bevel-ramp-fg ramp) :font :ui-small))))))
+                              fg :font :ui-small))))))
 
 (defclass rail-section-label (ui-label)
   ((app :initarg :app :reader section-label-app)))
@@ -327,12 +339,22 @@
   (declare (ignore w h))
   (if (rail-slim-p (section-label-app node))
       (values 24 6)
-      (values 48 16)))
+      (values 48 18)))
 (defmethod ui-render ((node rail-section-label) canvas theme root)
   (unless (rail-slim-p (section-label-app node))
-    (canvas-draw-text canvas (ui-label-text node)
-                      (+ (ui-draw-x node root) 4) (+ (ui-draw-y node root) 2)
-                      (bevel-ramp-fg (theme-chrome-ramp theme)) :font :ui-small)))
+    (let* ((x (ui-draw-x node root))
+           (y (ui-draw-y node root))
+           (w (ui-w node))
+           (h (ui-h node))
+           (litho (litho-theme-p theme))
+           (fg (if litho
+                   (theme-chrome-muted-fg theme)
+                   (bevel-ramp-fg (theme-chrome-ramp theme)))))
+      (canvas-draw-text canvas (ui-label-text node)
+                        (+ x 4) (+ y 2)
+                        fg :font :ui-small)
+      (when (and litho (> w 0) (> h 1))
+        (canvas-fill-rect canvas x (+ y h -1) w 1 (theme-rule-muted theme))))))
 
 (defmethod rail-pin-nodes ((app workbench-app))
   (let ((pins (list-workbench-pins)))

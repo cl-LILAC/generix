@@ -457,7 +457,9 @@ primary and secondary so MODE becomes primary while keeping the split open."
          (fg
            (if litho
                (cond ((not enabled) (theme-disabled-fg theme))
-                     (current (bevel-ramp-fg (theme-active-ramp theme)))
+                     (current (if (theme-chrome-light-p theme)
+                                  (theme-surface-2 theme)
+                                  (theme-well-fg theme)))
                      (t (bevel-ramp-fg (theme-chrome-ramp theme))))
                (let ((ramp (if (or current hovered)
                                (theme-active-ramp theme)
@@ -466,7 +468,9 @@ primary and secondary so MODE becomes primary while keeping the split open."
     (if litho
         (progn
           (canvas-fill-rect canvas x y w h
-                            (cond (current (theme-active-base theme))
+                            (cond (current (if (theme-chrome-light-p theme)
+                                               (theme-hairline theme)
+                                               (theme-surface-2 theme)))
                                   ((or hovered pressed) (theme-surface-2 theme))
                                   (t (theme-surface-0 theme))))
           (if current
@@ -513,7 +517,8 @@ primary and secondary so MODE becomes primary while keeping the split open."
 ;;; current mode's actions, the status badge and the window controls, finished
 ;;; with a crisp 2px per-mode accent hairline along its lower bevel.
 (defclass workbench-header (ui-hstack)
-  ((app :initarg :app :initform nil :accessor header-app)))
+  ((app :initarg :app :initform nil :accessor header-app))
+  (:default-initargs :padding 3 :gap 4))
 (defmethod ui-render ((node workbench-header) canvas theme root)
   (let ((x (ui-draw-x node root)) (y (ui-draw-y node root))
         (w (ui-w node)) (h (ui-h node)))
@@ -521,7 +526,7 @@ primary and secondary so MODE becomes primary while keeping the split open."
         (progn
           (canvas-fill-rect canvas x y w h (theme-chrome-base theme))
           (when (> h 1)
-            (canvas-fill-rect canvas x (+ y h -1) w 1 (theme-hairline theme))))
+            (canvas-fill-rect canvas x (+ y h -1) w 1 (theme-rule-muted theme))))
         (let ((ramp (theme-chrome-ramp theme)))
           (generix.jewel:jewel-bevel canvas x y w h
                                      (bevel-ramp-base ramp) (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
@@ -2458,6 +2463,18 @@ One column stays free for the cursor after the last character of a row."
                  (make-instance 'extension-frame :app app :spec spec :children (list node)))
              (error (c) (extension-problem spec app c) (label (princ-to-string c)))))))
 
+(defun %dedupe-extension-header-buttons (node)
+  "Rename extension header buttons labeled \"Pop Out\" to \"DETACH\" so they do not duplicate Workbench's :DOCK button."
+  (when (typep node 'ui-button)
+    (when (string-equal "Pop Out" (ui-label-text node))
+      (setf (ui-label-text node) "DETACH")
+      (unless (ui-button-hint node)
+        (setf (ui-button-hint node) "Open this mode in its own standalone window"))))
+  (when (typep node 'ui-container)
+    (dolist (child (ui-children node))
+      (%dedupe-extension-header-buttons child)))
+  node)
+
 (defun extension-view (app spec mode-p)
   ;; Each descriptor owns its per-window view until replaced or unloaded.
   (or (gethash spec (extension-views app))
@@ -2466,16 +2483,19 @@ One column stays free for the cursor after the last character of a row."
                                    (gethash (cons (if mode-p :mode :drawer) id) (core-panes app)))))
         (setf (gethash spec (extension-views app))
               (if mode-p
-                  (list body (extension-pane app spec (extension-header-builder spec)
-                                             (gethash (cons :header id) (core-panes app)))
-                        (control app 'rail-button (intern (format nil "RAIL-~A" id) :keyword)
-                                 :app app :mode-id id
-                                 :min-h 34 :label (extension-label spec)
-                                 :icon (or (workbench-mode-icon spec)
-                                           (and (workbench-icon-known-p id) id))
-                                 :hint (or (extension-description spec) (extension-label spec))
-                                 :active-fn (lambda () (eq (workbench-mode app) id))
-                                 :on-click (lambda () (select-mode app id))))
+                  (let ((header (extension-pane app spec (extension-header-builder spec)
+                                                (gethash (cons :header id) (core-panes app)))))
+                    (when (extension-header-builder spec)
+                      (%dedupe-extension-header-buttons header))
+                    (list body header
+                          (control app 'rail-button (intern (format nil "RAIL-~A" id) :keyword)
+                                   :app app :mode-id id
+                                   :min-h 34 :label (extension-label spec)
+                                   :icon (or (workbench-mode-icon spec)
+                                             (and (workbench-icon-known-p id) id))
+                                   :hint (or (extension-description spec) (extension-label spec))
+                                   :active-fn (lambda () (eq (workbench-mode app) id))
+                                   :on-click (lambda () (select-mode app id)))))
                   (list body))))))
 
 (defun refresh-extension-badges (app)
@@ -2524,6 +2544,8 @@ One column stays free for the cursor after the last character of a row."
       (ui-rebuild-children
        (widget app :rail)
        (append
+        (when (find-class 'rail-section-label nil)
+          (list (make-instance 'rail-section-label :app app :text "WORKBENCH")))
         (loop with separated = nil for spec in modes for view in views
               when (and (not separated) (>= (extension-order spec) 50))
                 collect (progn (setf separated t) (make-instance 'rail-divider :min-h 2))

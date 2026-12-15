@@ -202,6 +202,7 @@ opened a prompt gets the prompt toast only."
 
 (defclass side2-chrome-bar (ui-hstack)
   ((rule-role :initarg :rule-role :initform :muted :reader chrome-bar-rule-role))
+  (:default-initargs :gap 3 :padding 3)
   (:documentation "Horizontal chrome strip painting a crisp 1px ink rule in Chroma Lithograph themes."))
 
 (defmethod ui-render ((node side2-chrome-bar) canvas theme root)
@@ -240,12 +241,14 @@ opened a prompt gets the prompt toast only."
     (let* ((x (ui-draw-x node root))
            (y (ui-draw-y node root))
            (w (ui-w node))
-           (hh (ui-control-height))
+           (hh (if (fboundp 'side2-tree-row-height)
+                   (funcall 'side2-tree-row-height)
+                   (ui-control-height)))
            (title (first (table-headers node))))
       (when (and (plusp w) (plusp hh))
         (canvas-fill-rect canvas x y w hh (theme-surface-0 theme))
         (when (> hh 1)
-          (canvas-fill-rect canvas x (+ y hh -1) w 1 (theme-hairline theme)))
+          (canvas-fill-rect canvas x (+ y hh -1) w 1 (theme-rule-muted theme)))
         (when title
           (with-widget-clip (canvas (+ x 4) y (max 0 (- w 8)) hh)
             (canvas-draw-text canvas (if (stringp title) title (princ-to-string title))
@@ -3487,19 +3490,24 @@ Visible only in compact chrome / Workbench mode."
       (setf (ui-visible-p (widget app :toolbar)) (not focused)))
     (when (widget app :nav-toggle)
       (setf (ui-visible-p (widget app :nav-toggle)) compact)
-      (set-text (widget app :nav-toggle) (if nav-open "« NAV" "» NAV")))
+      (set-text (widget app :nav-toggle) (if nav-open "«" "»")))
     (when (widget app :hosts-toggle)
       (setf (ui-visible-p (widget app :hosts-toggle)) compact)
+      (set-text (widget app :hosts-toggle) (if compact "+HOST" "+ HOST"))
       (set-toggle (widget app :hosts-toggle) hosts-open))
     (let* ((tb (widget app :toolbar))
            (resnap (or (widget app :resnapshot)
                        (and tb (find :resnapshot (ui-children tb) :key #'ui-id))))
            (reconn (or (widget app :reconnect)
-                       (and tb (find :reconnect (ui-children tb) :key #'ui-id)))))
+                       (and tb (find :reconnect (ui-children tb) :key #'ui-id))))
+           (pop-out (or (widget app :pop-out)
+                        (and tb (find :pop-out (ui-children tb) :key #'ui-id)))))
       (when resnap
         (setf (ui-visible-p resnap) (not compact)))
       (when reconn
-        (set-text reconn (if compact "↻" "RECONNECT ALL"))))
+        (set-text reconn (if compact "↻" "RECONNECT ALL")))
+      (when pop-out
+        (set-text pop-out (if compact "↗" "DETACH"))))
     (when (widget app :sync-activities)
       (set-text (widget app :sync-activities) (if compact "SYNC" "SYNC ACTIVITIES")))
     (when (widget app :hosts-bar)
@@ -3523,6 +3531,7 @@ Visible only in compact chrome / Workbench mode."
     (when (widget app :layout-buttons)
       (setf (ui-visible-p (widget app :layout-buttons)) (or (not compact) layout-open)))
     (when (widget app :compact-toggle)
+      (set-text (widget app :compact-toggle) (if compact "CMPT" "COMPACT"))
       (set-toggle (widget app :compact-toggle) compact))
     (when (widget app :tree)
       (let ((want-hdr (if compact '("Spaces & Agents") '("Daemons / Spaces / Tabs / Panes"))))
@@ -3626,6 +3635,55 @@ Visible only in compact chrome / Workbench mode."
   "Toggle Side2 Terminal Focus mode on TARGET."
   (set-side2-terminal-focus target (not (side2-terminal-focused-p target))))
 
+(defclass term-session-button (ui-button)
+  ((max-w :initarg :max-w :initform 130 :accessor button-max-w)
+   (elide-source :initform nil :accessor button-elide-source)
+   (elide-width :initform -1 :accessor button-elide-width)
+   (elide-font-size :initform -1 :accessor button-elide-font-size)
+   (elide-text :initform "" :accessor button-elide-text))
+  (:documentation "Width-clamped terminal session switcher button that elides long labels with 0 B steady-state GC."))
+
+(defmethod ui-measure ((n term-session-button) w h)
+  (declare (ignore w h))
+  (values (min (button-max-w n)
+               (+ 16 (if (ui-button-icon n) 20 0)
+                  (measure-text (ui-label-text n) :font (ui-button-font n))))
+          (ui-control-height)))
+
+(defun %elide-button-text (text max-px font)
+  (let ((len (length text)))
+    (cond
+      ((or (zerop len) (<= (measure-text text :font font) max-px))
+       text)
+      ((<= max-px 8) "…")
+      (t
+       (let ((lo 0)
+             (hi len)
+             (ell-w (measure-text "…" :font font)))
+         (loop while (< lo hi)
+               for mid = (ceiling (+ lo hi) 2)
+               do (if (<= (+ (measure-text (subseq text 0 mid) :font font) ell-w) max-px)
+                      (setf lo mid)
+                      (setf hi (1- mid))))
+         (if (plusp lo)
+             (concatenate 'string (subseq text 0 lo) "…")
+             "…"))))))
+
+(defmethod generix.ui::control-label ((n term-session-button))
+  (let* ((raw (ui-label-text n))
+         (w (ui-w n))
+         (box-w (if (plusp w) w (button-max-w n)))
+         (avail (max 8 (- box-w 12)))
+         (fsize generix.canvas:*ui-font-size*))
+    (unless (and (eq raw (button-elide-source n))
+                 (= avail (button-elide-width n))
+                 (= fsize (button-elide-font-size n)))
+      (setf (button-elide-source n) raw
+            (button-elide-width n) avail
+            (button-elide-font-size n) fsize
+            (button-elide-text n) (%elide-button-text raw avail (ui-button-font n))))
+    (button-elide-text n)))
+
 (defun build-terminal (app)
   "The Terminal tab: single-row header, optional chips strip (classic mode), live grid, and Chat view."
   (let ((view (control app 'ui-side2-terminal :terminal-view
@@ -3645,9 +3703,10 @@ Visible only in compact chrome / Workbench mode."
      :children
      ;; Controls come first in the header row so a narrow window clips status from the right.
      (append
-      (list (control app 'side2-chrome-bar :term-bar :rule-role :muted
+      (list (control app 'side2-chrome-bar :term-bar :rule-role :muted :gap 3 :padding 3
                      :children
-                     (list (control app 'ui-button :term-session :label "NO TERMINAL"
+                     (list (control app 'term-session-button :term-session :label "NO TERMINAL"
+                                    :max-w 130 :hint "Cycle terminal session"
                                     :action (lambda (node) (declare (ignore node)) (cycle-terminal app)))
                            (control app 'ui-button :term-rename-btn :label "REN" :min-w 34
                                     :action (lambda (node) (declare (ignore node))
@@ -3752,15 +3811,21 @@ that were disconnected and not forgotten."
          (selected (chip-selected-p node))
          (hovered (eq node (ui-hovered-node root))))
     (if (litho-theme-p theme)
-        (let ((bg (cond (selected (theme-active-base theme))
+        (let ((bg (cond (selected (if (theme-chrome-light-p theme)
+                                      (theme-hairline theme)
+                                      (theme-surface-2 theme)))
                         ((or hovered (ui-pressed-p node)) (theme-surface-2 theme))
                         (t (theme-surface-0 theme))))
               (fg (if selected
-                      (bevel-ramp-fg (theme-active-ramp theme))
+                      (if (theme-chrome-light-p theme)
+                          (theme-surface-2 theme)
+                          (theme-well-fg theme))
                       (bevel-ramp-fg (theme-chrome-ramp theme))))
               (border (if selected (theme-hairline theme) (theme-rule-muted theme))))
           (canvas-fill-rect canvas x y w h bg)
           (canvas-stroke-rect canvas x y w h 1 border)
+          (when (and selected (> w 2) (> h 2))
+            (canvas-fill-rect canvas (+ x 1) (+ y h -2) (- w 2) 2 (theme-signal-accent theme)))
           (canvas-fill-rect canvas (+ x 6) (+ y 6) 12 12 (theme-hairline theme))
           (canvas-fill-rect canvas (+ x 7) (+ y 7) 10 10 (chip-led node))
           (with-widget-clip (canvas (+ x 22) y (max 0 (- w 24)) h)
@@ -3890,7 +3955,8 @@ user turned pairing on."
 
 (defun build-nav-toggle (app)
   "Compact-mode button to collapse or expand the left navigation sidebar."
-  (control app 'ui-button :nav-toggle :label "« NAV" :visible-p nil
+  (control app 'ui-button :nav-toggle :label "«" :visible-p nil
+           :hint "Hide or show Spaces & Agents navigation tree"
            :action (lambda (node) (declare (ignore node)) (toggle-side2-nav app))))
 
 (defun build-hosts-toggle (app)
@@ -4417,7 +4483,7 @@ In compact Master-Detail mode:
                                                                          :children (list tree))
                                                           (build-layout-bar app)))
                                          right)))
-         (toolbar (control app 'side2-chrome-bar :toolbar :rule-role :hairline
+         (toolbar (control app 'side2-chrome-bar :toolbar :rule-role :hairline :gap 3 :padding 3
                            :children
                            (list (build-nav-toggle app)
                                  (control app 'ui-button :reconnect :label "RECONNECT ALL"
