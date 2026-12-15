@@ -778,10 +778,6 @@
       nyxt/keyscheme:vi-insert
       (list \"escape\" 'generix-evil-escape
             \"C-g\" 'generix-evil-escape
-            \"C-z\" 'generix-toggle-passthrough)
-      nyxt/keyscheme:default
-      (list \"escape\" 'generix-evil-escape
-            \"C-g\" 'generix-evil-escape
             \"C-z\" 'generix-toggle-passthrough)))))
 
 (nyxt:define-mode generix-prompt-mode ()
