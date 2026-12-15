@@ -59,10 +59,10 @@
 
 (defun icon-tests (canvas)
   ;; CRCs of independently decoded BGRA bytes, premultiplied with round-to-nearest.
-  (dolist (fixture '((:lambda 24 #xfe27d659) (:sun 24 #x936a2f47) (:workbench 32 #xd3d575aa)
-                     (:files 32 #x879b82ef) (:side2 32 #x3f5d0b8d) (:fleet 32 #xe9f7ce20)
-                     (:displays 32 #x8eafc12e) (:notes 32 #x113bf895) (:settings 32 #xcb7600bb)
-                     (:lock 32 #x67bc6c0f)))
+  (dolist (fixture '((:lambda 24 #xf428fe7d) (:sun 24 #x4af30e0f) (:workbench 32 #x8adfd833)
+                     (:files 32 #xa889ef06) (:side2 32 #x3a3e4f60) (:fleet 32 #xec666ea2)
+                     (:displays 32 #x5beb2deb) (:notes 32 #x157cd06f) (:settings 32 #x76699079)
+                     (:lock 32 #xd7fddfd2)))
     (destructuring-bind (id size crc) fixture
       (run-check (format nil "~A native dimensions, opaque pixels and reference checksum" id)
         (let ((icon (find-icon id)) (dst (make-rgba-canvas size size)))

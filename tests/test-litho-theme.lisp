@@ -107,38 +107,93 @@
                        (multiple-value-bind (written w h) (capture-session-png sess path)
                          (check (format nil "wlroots capture ~A (~Dx~D)" tid w h)
                                 (and (probe-file written) (= w 1280) (= h 800)))))))
-                 ;; Pass 3 Signature Genera Juice checks:
-                 ;; (a) Presentation Hover Peek dwell -> visible -> clamped -> dismiss
+                 ;; Pass 3 & Pass 4 Signature Genera Juice & Polish checks:
+                 ;; (a0) Default Wholine-free 40px Litho Plinth + live toggle to 64px
                  (switch-theme :litho-stone)
                  (generix.notifications:dismiss-notification :all)
                  (pump 4)
+                 (check "default :litho-show-wholine is NIL -> 40px sleek Litho Plinth"
+                        (and (null (setting-value :litho-show-wholine))
+                             (= 40 (generix.front-panel:front-panel-target-height (active-theme)))))
+                 (setf (setting-value :litho-show-wholine) t)
+                 (pump 4)
+                 (check "enabling :litho-show-wholine switches Plinth to 64px"
+                        (= 64 (generix.front-panel:front-panel-target-height (active-theme))))
+                 (setf (setting-value :litho-show-wholine) nil)
+                 (pump 4)
+
+                 ;; (a1) Presentation Hover Peek is gated behind X-Ray by default (:xray-only)
+                 (check "default :hover-peek-mode is :xray-only"
+                        (eq :xray-only (setting-value :hover-peek-mode)))
+                 (generix.litho-overlays:set-xray-mode nil)
                  (generix.litho-overlays:dismiss-hover-peek)
                  (let ((t0 100000))
                    (generix.litho-overlays:note-pointer-hover
                     (find-theme :litho-stone) 'presentation-object
                     "#<LITHO-THEME :LITHO-STONE>"
                     "Inspect" "Splice" "Actions" 420 260 t0)
-                   (generix.litho-overlays:sync-litho-overlays sess (+ t0 100))
-                   (check "Hover Peek stays hidden before dwell threshold"
+                   (generix.litho-overlays:sync-litho-overlays sess (+ t0 400))
+                   (check "Object Hover Peek stays quiet outside X-Ray mode"
                           (not (generix.litho-overlays:hover-peek-visible-p)))
-                   (generix.litho-overlays:sync-litho-overlays sess (+ t0 350))
-                   (check "Hover Peek activates after dwell threshold"
+                   ;; Turning on X-Ray unlocks live object Hover Peek
+                   (generix.litho-overlays:set-xray-mode t)
+                   (generix.litho-overlays:note-pointer-hover
+                    (find-theme :litho-stone) 'presentation-object
+                    "#<LITHO-THEME :LITHO-STONE>"
+                    "Inspect" "Splice" "Actions" 420 260 (+ t0 500))
+                   (generix.litho-overlays:sync-litho-overlays sess (+ t0 600))
+                   (check "Hover Peek stays hidden before dwell threshold in X-Ray"
+                          (not (generix.litho-overlays:hover-peek-visible-p)))
+                   (generix.litho-overlays:sync-litho-overlays sess (+ t0 850))
+                   (check "Hover Peek activates after dwell threshold in X-Ray"
                           (generix.litho-overlays:hover-peek-visible-p))
                    (let* ((r (generix.litho-overlays:hover-peek-rect))
                           (px (aref r 0)) (py (aref r 1))
                           (pw (aref r 2)) (ph (aref r 3)))
-                     (check "Hover Peek card is clamped inside 1280x800 above 64px Plinth"
+                     (check "Hover Peek card is clamped inside 1280x800 above 40px Plinth"
                             (and (>= px 0) (>= py 0) (> pw 100) (> ph 60)
-                                 (<= (+ px pw) 1280) (<= (+ py ph) (- 800 64)))))
+                                 (<= (+ px pw) 1280) (<= (+ py ph) (- 800 40)))))
                    (when capture-p
                      (pump 2)
                      (capture-session-png sess "build/litho-hover-peek-demo.png")
-                     (check "wlroots capture Hover Peek card"
+                     (check "wlroots capture X-Ray + Hover Peek card"
                             (probe-file "build/litho-hover-peek-demo.png")))
                    (generix.litho-overlays:dismiss-hover-peek)
-                   (generix.litho-overlays:sync-litho-overlays sess (+ t0 380))
+                   (generix.litho-overlays:set-xray-mode nil)
+                   (generix.litho-overlays:sync-litho-overlays sess (+ t0 900))
                    (check "Hover Peek dismisses immediately"
                           (not (generix.litho-overlays:hover-peek-visible-p))))
+
+                 ;; (a2) First-class generix.ui Toolkit Tooltip works outside X-Ray mode
+                 (let ((t1 200000))
+                   (generix.ui:show-tooltip
+                    '(:title "Semantic Marginalia"
+                      :body "Live context cards & presentation chips for the active mode."
+                      :shortcut "Ctrl+Alt+M"
+                      :accent :cobalt)
+                    420 240)
+                   (generix.litho-overlays:sync-litho-overlays sess t1)
+                   (check "First-class generix.ui:show-tooltip displays outside X-Ray mode"
+                          (generix.litho-overlays:tooltip-visible-p))
+                   (when capture-p
+                     (pump 2)
+                     (capture-session-png sess "build/litho-toolkit-tooltip-demo.png")
+                     (check "wlroots capture Toolkit Tooltip card"
+                            (probe-file "build/litho-toolkit-tooltip-demo.png")))
+                   (generix.ui:hide-tooltip)
+                   (generix.litho-overlays:sync-litho-overlays sess (+ t1 50))
+                   (check "generix.ui:hide-tooltip dismisses toolkit tooltip immediately"
+                          (not (generix.litho-overlays:tooltip-visible-p))))
+
+                 ;; (a3) Pass 4 Unified Chroma Lithograph App Icon Set
+                 (check "All key built-in app icons resolve as 32x32 canvases"
+                        (every (lambda (id)
+                                 (let ((ic (generix.icons:find-icon id)))
+                                   (and ic (= 32 (generix.icons:icon-width ic)
+                                                 (generix.icons:icon-height ic)))))
+                               '(:gbc-studio :lispamp :hacker-news :lispcalc :calendar
+                                 :hardware-rack :nyxt-bridge :process-inspector
+                                 :screenshot-studio :image-viewer :meta-run :agent-bus)))
 
                  ;; (b) Structural X-Ray Overlay (Super+Shift+X)
                  (generix.litho-overlays:set-xray-mode t)
