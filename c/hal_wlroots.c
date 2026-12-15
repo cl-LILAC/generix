@@ -35,7 +35,6 @@
 #include <wlr/types/wlr_viewporter.h>
 #include <wlr/types/wlr_xcursor_manager.h>
 #include <wlr/types/wlr_xdg_activation_v1.h>
-#include <wlr/types/wlr_xdg_output_v1.h>
 #include <wlr/util/log.h>
 #include <wlr/xwayland.h>
 
@@ -153,6 +152,7 @@ static int on_ctrl_readable(int fd, uint32_t mask, void *data) {
     }
 
     if (atomic_exchange(&ctx->tap_update_pending, false)) hal_priv_update_touchpads(ctx);
+    if (atomic_exchange(&ctx->xw_scale_update_pending, false)) hal_priv_update_xw_scale(ctx);
     hal_priv_service_output_request(ctx);
 
     for (;;) {
@@ -354,7 +354,7 @@ static void *wlr_thread_main(void *arg) {
     wl_signal_add(&ctx->xdg_activation->events.request_activate, &ctx->xdg_activation_request);
 
     ctx->output_layout = wlr_output_layout_create(ctx->wl_display);
-    wlr_xdg_output_manager_v1_create(ctx->wl_display, ctx->output_layout);
+    hal_priv_init_xdg_output(ctx);
     ctx->scene = wlr_scene_create();
     ctx->scene_layout = wlr_scene_attach_output_layout(ctx->scene, ctx->output_layout);
     hal_priv_init_output_manager(ctx);
@@ -451,6 +451,10 @@ cleanup_full:
     wl_list_remove(&ctx->cursor_axis.link);
 
     wl_display_destroy_clients(ctx->wl_display);
+    if (ctx->xdg_output_global) {
+        wl_global_destroy(ctx->xdg_output_global);
+        ctx->xdg_output_global = NULL;
+    }
     hal_priv_drop_scene_buffers(ctx);
     wlr_xcursor_manager_destroy(ctx->cursor_mgr);
     wlr_cursor_destroy(ctx->cursor);
@@ -501,9 +505,13 @@ hal_ctx_t *hal_create(const hal_config_t *cfg) {
     memset(ctx, 0, sizeof(hal_ctx_t));
     atomic_init(&ctx->tap_enabled, true);
     atomic_init(&ctx->tap_update_pending, false);
+    atomic_init(&ctx->xw_native_scale, false);
+    atomic_init(&ctx->xw_scale_update_pending, false);
+    ctx->xw_scale = 1.0f;
     atomic_init(&ctx->tex_refresh_pending, false);
     atomic_init(&ctx->frame_commit_pending, false);
     wl_list_init(&ctx->touchpads);
+    wl_list_init(&ctx->xdg_outputs);
 
     if (cfg) {
         ctx->cfg = *cfg;
@@ -804,6 +812,21 @@ int hal_set_touchpad_tap(hal_ctx_t *ctx, int enabled) {
     atomic_store(&ctx->tap_enabled, enabled != 0);
     /* Coalesce policy changes without relying on spare control queue slots. */
     atomic_store(&ctx->tap_update_pending, true);
+    uint64_t one = 1;
+    ssize_t n;
+    do { n = write(ctx->ctrl_fd, &one, sizeof(one)); } while (n < 0 && errno == EINTR);
+    if (n < 0 && errno != EAGAIN) return -1;
+    return 0;
+}
+
+int hal_get_xwayland_scale(hal_ctx_t *ctx) {
+    return ctx ? atomic_load(&ctx->xw_native_scale) : -1;
+}
+
+int hal_set_xwayland_scale(hal_ctx_t *ctx, int native_p) {
+    if (!ctx) return -1;
+    atomic_store(&ctx->xw_native_scale, native_p != 0);
+    atomic_store(&ctx->xw_scale_update_pending, true);
     uint64_t one = 1;
     ssize_t n;
     do { n = write(ctx->ctrl_fd, &one, sizeof(one)); } while (n < 0 && errno == EINTR);

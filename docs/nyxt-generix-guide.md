@@ -65,6 +65,14 @@ Generix ships a **first-class Nyxt 5 preset** (`apps/nyxt-bridge/nyxt-preset.lis
 - **Default:** DuckDuckGo (`ddg`)
 - **Prefixes:** `g` (Google), `k` (Kagi), `w` (Wikipedia), `gh` (GitHub), `cl` (Common Lisp CLHS/Quickdocs)
 
+## HiDPI Display Scaling (Crisp Nyxt via `:xwayland-scaling :native`)
+
+Nyxt 5.2.0's embedded CEF layer runs over XWayland (not Ozone Wayland). On HiDPI / fractionally scaled outputs (such as `1.5x` or `2x`), Generix defaults to `:xwayland-scaling :scaled` so legacy DPI-unaware X11 apps remain at normal size. To render Nyxt and other DPI-aware XWayland apps at crisp 1:1 physical pixels:
+
+1. Open **Super+,** (Settings Studio) → **Live Settings** → set **`:xwayland-scaling`** to **`:native`** (or evaluate `(setf (setting-value :xwayland-scaling) :native)` in the Listener).
+2. Generix immediately configures XWayland in physical pixels, downscales XWayland buffers 1:1 onto logical layout geometry without upscale blur, scales XWayland pointer coordinates to match, merges `Xft.dpi` into `RESOURCE_MANAGER`, and exports `GENERIX_NYXT_SCALE=<scale>` to launched apps/terminals.
+3. Restart Nyxt (from Meta-Run or a newly spawned terminal) so CEF picks up `--force-device-scale-factor=<scale>`. Switch `:xwayland-scaling` back to `:scaled` at any time if a legacy X11 app renders too small.
+
 ## Socket Paths & Security
 
 - Outbound Generix → Nyxt eval: `$XDG_RUNTIME_DIR/generix/nyxt-bridge.sock` (override: `GENERIX_NYXT_SOCKET`), `#o600` in `#o700` dir.

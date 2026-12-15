@@ -23,6 +23,7 @@ struct hal_ctx {
     pthread_t        scanout_thread;
     _Atomic bool     running;
     _Atomic bool     tap_enabled;
+    _Atomic bool     xw_native_scale;
     bool             thread_started;
 
     pthread_mutex_t  producer_lock;
@@ -162,6 +163,7 @@ hal_ctx_t *hal_create(const hal_config_t *cfg) {
     }
     memset(ctx, 0, sizeof(hal_ctx_t));
     atomic_init(&ctx->tap_enabled, true);
+    atomic_init(&ctx->xw_native_scale, false);
 
     if (cfg) {
         ctx->cfg = *cfg;
@@ -398,6 +400,16 @@ int hal_get_touchpad_tap(hal_ctx_t *ctx) {
 int hal_set_touchpad_tap(hal_ctx_t *ctx, int enabled) {
     if (!ctx) return -1;
     atomic_store(&ctx->tap_enabled, enabled != 0);
+    return 0;
+}
+
+int hal_get_xwayland_scale(hal_ctx_t *ctx) {
+    return ctx ? atomic_load(&ctx->xw_native_scale) : -1;
+}
+
+int hal_set_xwayland_scale(hal_ctx_t *ctx, int native_p) {
+    if (!ctx) return -1;
+    atomic_store(&ctx->xw_native_scale, native_p != 0);
     return 0;
 }
 

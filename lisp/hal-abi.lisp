@@ -84,7 +84,8 @@
 ;;; ---------------------------------------------------------------------------
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (export '(backend-set-touchpad-tap backend-get-touchpad-tap)))
+  (export '(backend-set-touchpad-tap backend-get-touchpad-tap
+            backend-set-xwayland-scale backend-get-xwayland-scale)))
 
 (define-protocol display-backend
   "Low-level display, input, and surface compositing interface.
@@ -125,6 +126,10 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
    "Set tap policy for attached and future touchpads. Accept T/NIL or 1/0.")
   (:generic backend-get-touchpad-tap (backend)
    "Return the requested tap policy as 1 (enabled) or 0 (disabled).")
+  (:generic backend-set-xwayland-scale (backend native-p)
+   "Set XWayland HiDPI scaling policy: 0/NIL = :scaled (compositor upscales), 1/T = :native (1:1 physical pixels).")
+  (:generic backend-get-xwayland-scale (backend)
+   "Return the XWayland HiDPI scaling policy as 1 (:native) or 0 (:scaled).")
   (:generic backend-set-input-grab (backend grab-flags)
    "Control whether Tier 0 forwards keyboard/pointer to Wayland clients or keeps them in Lisp.")
   (:generic backend-commit-count (backend)
@@ -283,6 +288,10 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
 (sb-alien:define-alien-routine ("hal_set_touchpad_tap" %hal-set-touchpad-tap) sb-alien:int
   (ctx sb-sys:system-area-pointer) (enabled sb-alien:int))
 (sb-alien:define-alien-routine ("hal_get_touchpad_tap" %hal-get-touchpad-tap) sb-alien:int
+  (ctx sb-sys:system-area-pointer))
+(sb-alien:define-alien-routine ("hal_set_xwayland_scale" %hal-set-xwayland-scale) sb-alien:int
+  (ctx sb-sys:system-area-pointer) (native-p sb-alien:int))
+(sb-alien:define-alien-routine ("hal_get_xwayland_scale" %hal-get-xwayland-scale) sb-alien:int
   (ctx sb-sys:system-area-pointer))
 
 (sb-alien:define-alien-routine ("hal_set_input_grab" %hal-set-input-grab)
@@ -796,6 +805,19 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
 
 (defmethod backend-get-touchpad-tap ((backend c-hal-backend))
   (%hal-get-touchpad-tap (c-hal-backend-ctx backend)))
+
+(defmethod backend-set-xwayland-scale (backend native-p)
+  (declare (ignore backend native-p)) -1)
+
+(defmethod backend-get-xwayland-scale (backend)
+  (declare (ignore backend)) -1)
+
+(defmethod backend-set-xwayland-scale ((backend c-hal-backend) native-p)
+  (%hal-set-xwayland-scale (c-hal-backend-ctx backend)
+                           (ecase native-p ((t 1 :native) 1) ((nil 0 :scaled) 0))))
+
+(defmethod backend-get-xwayland-scale ((backend c-hal-backend))
+  (%hal-get-xwayland-scale (c-hal-backend-ctx backend)))
 
 (defmethod backend-set-input-grab ((backend c-hal-backend) grab-flags)
   (%hal-set-input-grab (c-hal-backend-ctx backend) grab-flags))

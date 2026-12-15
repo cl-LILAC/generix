@@ -14,6 +14,132 @@
 #include <wlr/types/wlr_output_management_v1.h>
 #include <wlr/types/wlr_output_swapchain_manager.h>
 #include <wlr/types/wlr_scene.h>
+#include <wlr/xwayland.h>
+#include "xdg-output-unstable-v1-protocol.h"
+#include "xdg-output-unstable-v1-protocol.c"
+
+/* --------------------------------------------------------------------------
+ * Custom zxdg_output_manager_v1: sends logical coordinates to Wayland clients
+ * and physical-scaled coordinates to XWayland when :xwayland-scaling :native.
+ * -------------------------------------------------------------------------- */
+struct hal_xdg_output_res {
+    struct wl_list     link;
+    hal_ctx_t         *ctx;
+    struct wl_resource *resource;
+    struct wlr_output *output;
+};
+
+static bool xdg_output_client_is_xwayland(hal_ctx_t *ctx, struct wl_client *client) {
+    return ctx && ctx->xwayland && ctx->xwayland->server &&
+           ctx->xwayland->server->client != NULL &&
+           ctx->xwayland->server->client == client;
+}
+
+static void send_one_xdg_output(struct hal_xdg_output_res *item, bool send_meta) {
+    hal_ctx_t *ctx = item->ctx;
+    if (!item->output || !item->output->enabled) return;
+    struct wlr_box box;
+    wlr_output_layout_get_box(ctx->output_layout, item->output, &box);
+    if (wlr_box_empty(&box)) return;
+
+    struct wl_client *client = wl_resource_get_client(item->resource);
+    float s = xdg_output_client_is_xwayland(ctx, client) ? ctx->xw_scale : 1.0f;
+    int32_t lx = hal_scale_to_xw(box.x, s);
+    int32_t ly = hal_scale_to_xw(box.y, s);
+    int32_t lw = hal_scale_dim_to_xw(box.width, s);
+    int32_t lh = hal_scale_dim_to_xw(box.height, s);
+
+    uint32_t ver = wl_resource_get_version(item->resource);
+    zxdg_output_v1_send_logical_position(item->resource, lx, ly);
+    zxdg_output_v1_send_logical_size(item->resource, lw, lh);
+    if (send_meta && ver >= ZXDG_OUTPUT_V1_NAME_SINCE_VERSION && item->output->name) {
+        zxdg_output_v1_send_name(item->resource, item->output->name);
+    }
+    if (send_meta && ver >= ZXDG_OUTPUT_V1_DESCRIPTION_SINCE_VERSION && item->output->description) {
+        zxdg_output_v1_send_description(item->resource, item->output->description);
+    }
+    if (ver < 3) {
+        zxdg_output_v1_send_done(item->resource);
+    }
+    wlr_output_schedule_done(item->output);
+}
+
+void hal_priv_send_xdg_outputs(hal_ctx_t *ctx) {
+    if (!ctx) return;
+    struct hal_xdg_output_res *item;
+    wl_list_for_each(item, &ctx->xdg_outputs, link) {
+        send_one_xdg_output(item, false);
+    }
+}
+
+static void xdg_output_handle_destroy(struct wl_client *client, struct wl_resource *resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+static const struct zxdg_output_v1_interface xdg_output_impl = {
+    .destroy = xdg_output_handle_destroy,
+};
+
+static void xdg_output_resource_destroy(struct wl_resource *resource) {
+    struct hal_xdg_output_res *item = wl_resource_get_user_data(resource);
+    if (!item) return;
+    wl_list_remove(&item->link);
+    free(item);
+}
+
+static void xdg_output_mgr_destroy(struct wl_client *client, struct wl_resource *resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+static void xdg_output_mgr_get_xdg_output(struct wl_client *client,
+                                          struct wl_resource *resource,
+                                          uint32_t id,
+                                          struct wl_resource *output_resource) {
+    hal_ctx_t *ctx = wl_resource_get_user_data(resource);
+    struct wlr_output *out = wlr_output_from_resource(output_resource);
+    struct wl_resource *res = wl_resource_create(client, &zxdg_output_v1_interface,
+                                                 wl_resource_get_version(resource), id);
+    if (!res) {
+        wl_resource_post_no_memory(resource);
+        return;
+    }
+    struct hal_xdg_output_res *item = calloc(1, sizeof(*item));
+    if (!item) {
+        wl_resource_destroy(res);
+        wl_resource_post_no_memory(resource);
+        return;
+    }
+    item->ctx = ctx;
+    item->resource = res;
+    item->output = out;
+    wl_list_insert(&ctx->xdg_outputs, &item->link);
+    wl_resource_set_implementation(res, &xdg_output_impl, item, xdg_output_resource_destroy);
+    send_one_xdg_output(item, true);
+}
+
+static const struct zxdg_output_manager_v1_interface xdg_output_mgr_impl = {
+    .destroy = xdg_output_mgr_destroy,
+    .get_xdg_output = xdg_output_mgr_get_xdg_output,
+};
+
+static void bind_xdg_output_manager(struct wl_client *client, void *data,
+                                    uint32_t version, uint32_t id) {
+    struct wl_resource *res = wl_resource_create(client, &zxdg_output_manager_v1_interface,
+                                                 version, id);
+    if (!res) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(res, &xdg_output_mgr_impl, data, NULL);
+}
+
+void hal_priv_init_xdg_output(hal_ctx_t *ctx) {
+    ctx->xdg_output_global = wl_global_create(ctx->wl_display,
+                                              &zxdg_output_manager_v1_interface,
+                                              3, ctx, bind_xdg_output_manager);
+}
 
 static void on_output_frame(struct wl_listener *listener, void *data) {
     (void)data;
@@ -69,6 +195,7 @@ static void on_layout_change(struct wl_listener *listener, void *data) {
         wlr_scene_node_set_position(&ctx->bg_rect->node, box.x, box.y);
         wlr_scene_rect_set_size(ctx->bg_rect, box.width, box.height);
     }
+    hal_priv_update_xw_scale(ctx);
 }
 
 static void update_output_manager_config(hal_ctx_t *ctx);
@@ -79,6 +206,7 @@ static void on_output_request_state(struct wl_listener *listener, void *data) {
     if (wlr_output_commit_state(slot->wlr_output, event->state)) {
         publish_output_geometry(slot);
         update_output_manager_config(slot->ctx);
+        hal_priv_update_xw_scale(slot->ctx);
     }
 }
 
@@ -295,8 +423,13 @@ static void on_output_destroy(struct wl_listener *listener, void *data) {
     wl_list_remove(&oslot->request_state.link);
     wl_list_remove(&oslot->destroy.link);
     oslot->in_use = false;
+    struct hal_xdg_output_res *xitem;
+    wl_list_for_each(xitem, &ctx->xdg_outputs, link) {
+        if (xitem->output == oslot->wlr_output) xitem->output = NULL;
+    }
     oslot->wlr_output = NULL;
     update_output_manager_config(ctx);
+    hal_priv_update_xw_scale(ctx);
 }
 
 void hal_priv_on_new_output(struct wl_listener *listener, void *data) {
@@ -383,6 +516,7 @@ void hal_priv_on_new_output(struct wl_listener *listener, void *data) {
 
     publish_output_geometry(oslot);
     update_output_manager_config(ctx);
+    hal_priv_update_xw_scale(ctx);
 }
 
 void hal_priv_service_output_request(hal_ctx_t *ctx) {

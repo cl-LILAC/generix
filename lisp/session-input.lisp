@@ -766,6 +766,7 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
       (return-from %dispatch-workspace-input))
     (case kind
       (:output-changed
+       (sync-session-xwayland-scaling session)
        (close-desktop-menu session)
        (when (generix.screenshot-overlay:screenshot-overlay-active-p (session-screenshot-overlay session))
          (close-screenshot-overlay session :cancel-p t))

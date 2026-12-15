@@ -346,6 +346,28 @@ int main(int argc, char **argv) {
              (until :accept (lambda () (send "accept") (equal "accepted" (read-line (uiop:process-info-output proc)))))
              (until :focus (lambda () (send "focus") (equal "popup" (read-line (uiop:process-info-output proc)))))
              (record-check "Globally active X11 client accepted WM_TAKE_FOCUS" t)
+             ;; Verify live unscaled HiDPI XWayland (:scaled <-> :native) on a 1.5x output
+             (let* ((orig-heads (backend-probe-outputs be))
+                    (hidpi-heads (copy-tree orig-heads)))
+               (setf (getf (first hidpi-heads) :width) 900
+                     (getf (first hidpi-heads) :height) 600
+                     (getf (first hidpi-heads) :scale) 1.5f0)
+               (assert (backend-apply-output-config be hidpi-heads))
+               (backend-set-xwayland-scale be 0)
+               (backend-configure-surface be popup 200 100 1)
+               (until :xw-scaled-200 (lambda ()
+                        (send "geometry")
+                        (= 200 (parse-integer (read-line (uiop:process-info-output proc))))))
+               (backend-set-xwayland-scale be 1)
+               (until :xw-native-300 (lambda ()
+                        (send "geometry")
+                        (= 300 (parse-integer (read-line (uiop:process-info-output proc))))))
+               (backend-set-xwayland-scale be 0)
+               (until :xw-restored-200 (lambda ()
+                        (send "geometry")
+                        (= 200 (parse-integer (read-line (uiop:process-info-output proc))))))
+               (assert (backend-apply-output-config be orig-heads)))
+             (record-check "XWayland live :scaled <-> :native toggles 200 <-> 300 physical px at 1.5x output scale" t)
              (send "unmap")
              (until :unmap (lambda () (not (or owner popup)))))
         ;; The lazy XWayland process may have inherited a pipe descriptor.
@@ -354,11 +376,19 @@ int main(int argc, char **argv) {
         (close input)
         (assert (zerop (uiop:wait-process proc)))))))
 
+(defun check-xwayland-scale-abi (be)
+  (assert (= 0 (backend-get-xwayland-scale be)))
+  (assert (= 0 (backend-set-xwayland-scale be 1)))
+  (assert (= 1 (backend-get-xwayland-scale be)))
+  (assert (= 0 (backend-set-xwayland-scale be 0)))
+  (assert (= 0 (backend-get-xwayland-scale be)))
+  (record-check "HAL backend-set/get-xwayland-scale round-trips 0 -> 1 -> 0" t))
+
 (defun run (library &optional exe)
   (load-hal-library library)
   (let ((be (make-c-hal-backend :headless-p t :width 400 :height 300)))
     (unwind-protect
-         (progn (backend-start be) (check-gestures be) (when exe (check-xwayland be exe)))
+         (progn (backend-start be) (check-xwayland-scale-abi be) (check-gestures be) (when exe (check-xwayland be exe)))
       (destroy-c-hal-backend be))))
 
 ;; The mock HAL runs in a second image, which reports and exits by itself. An

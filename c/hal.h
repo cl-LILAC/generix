@@ -338,6 +338,11 @@ void         hal_set_emergency_chord(hal_ctx_t *ctx, uint32_t modifiers, uint32_
  * Setter returns 0 on acceptance, getter returns 0/1, errors return -1. */
 int          hal_set_touchpad_tap(hal_ctx_t *ctx, int enabled);
 int          hal_get_touchpad_tap(hal_ctx_t *ctx);
+/* XWayland HiDPI scaling policy: 0 = :scaled (compositor upscales legacy X11),
+ * 1 = :native (unscaled 1:1 physical XWayland pixels on HiDPI outputs).
+ * Setter returns 0 on acceptance, getter returns 0/1, errors return -1. */
+int          hal_set_xwayland_scale(hal_ctx_t *ctx, int native_p);
+int          hal_get_xwayland_scale(hal_ctx_t *ctx);
 void         hal_set_input_grab(hal_ctx_t *ctx, uint32_t grab_flags);
 
 /* Display socket name (e.g. "wayland-2"), XWayland DISPLAY (e.g. ":0"), and RGBA readback */

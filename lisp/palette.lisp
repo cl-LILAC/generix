@@ -151,6 +151,28 @@
     (refresh-desktop-apps))
   *desktop-app-cache*)
 
+(defvar *xwayland-scale-env* nil
+  "When non-NIL (a scale string such as \"1.5\"), exported as GENERIX_NYXT_SCALE for launched apps.")
+
+(defun build-desktop-env-args (display-name xdisplay-name exec-argv &key (unset-display-p nil))
+  "Construct /usr/bin/env argument list for launching desktop apps, commands, or terminals."
+  (let ((has-scale (and (stringp *xwayland-scale-env*) (> (length *xwayland-scale-env*) 0))))
+    (append (when unset-display-p (list "-u" "DISPLAY"))
+            (unless has-scale (list "-u" "GENERIX_NYXT_SCALE"))
+            (when (and (stringp display-name) (> (length display-name) 0))
+              (list (format nil "WAYLAND_DISPLAY=~A" display-name)))
+            (when (and (not unset-display-p)
+                       (stringp xdisplay-name) (> (length xdisplay-name) 0))
+              (list (format nil "DISPLAY=~A" xdisplay-name)))
+            (when has-scale
+              (list (format nil "GENERIX_NYXT_SCALE=~A" *xwayland-scale-env*)))
+            (list "XDG_SESSION_TYPE=wayland"
+                  "XDG_CURRENT_DESKTOP=generix"
+                  "MOZ_ENABLE_WAYLAND=1"
+                  "QT_QPA_PLATFORM=wayland"
+                  "WINIT_UNIX_BACKEND=wayland")
+            exec-argv)))
+
 (defun launch-desktop-app (entry &optional display-name xdisplay-name)
   "Launch a DESKTOP-APP-ENTRY asynchronously with Generix's Wayland + XWayland environment."
   (let* ((cmd (desktop-app-exec entry))
@@ -158,16 +180,7 @@
                         (or (terminal-command-argv cmd)
                             (list "/bin/sh" "-c" cmd))
                         (list "/bin/sh" "-c" cmd)))
-         (env-args (append (when (and (stringp display-name) (> (length display-name) 0))
-                             (list (format nil "WAYLAND_DISPLAY=~A" display-name)))
-                           (when (and (stringp xdisplay-name) (> (length xdisplay-name) 0))
-                             (list (format nil "DISPLAY=~A" xdisplay-name)))
-                           (list "XDG_SESSION_TYPE=wayland"
-                                 "XDG_CURRENT_DESKTOP=generix"
-                                 "MOZ_ENABLE_WAYLAND=1"
-                                 "QT_QPA_PLATFORM=wayland"
-                                 "WINIT_UNIX_BACKEND=wayland")
-                           exec-argv)))
+         (env-args (build-desktop-env-args display-name xdisplay-name exec-argv)))
     (ignore-errors
       (sb-ext:run-program "/usr/bin/env" env-args :wait nil :output nil :error nil))
     entry))
@@ -611,16 +624,8 @@ fresh. Returns NIL when generix/nyxt-bridge is not loaded or not connected."
 
 (defun %spawn-raw-command (cmd-str display-name xdisplay-name)
   "Launch an arbitrary shell command line asynchronously with Generix's Wayland/XWayland env."
-  (let ((env-args (append (when (and (stringp display-name) (> (length display-name) 0))
-                            (list (format nil "WAYLAND_DISPLAY=~A" display-name)))
-                          (when (and (stringp xdisplay-name) (> (length xdisplay-name) 0))
-                            (list (format nil "DISPLAY=~A" xdisplay-name)))
-                          (list "XDG_SESSION_TYPE=wayland"
-                                "XDG_CURRENT_DESKTOP=generix"
-                                "MOZ_ENABLE_WAYLAND=1"
-                                "QT_QPA_PLATFORM=wayland"
-                                "WINIT_UNIX_BACKEND=wayland"
-                                "/bin/sh" "-c" cmd-str))))
+  (let ((env-args (build-desktop-env-args display-name xdisplay-name
+                                          (list "/bin/sh" "-c" cmd-str))))
     (ignore-errors
       (sb-ext:run-program "/usr/bin/env" env-args :wait nil :output nil :error nil))
     cmd-str))

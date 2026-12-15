@@ -77,6 +77,7 @@ struct hal_surface_slot {
     bool                     mapped;
     bool                     is_xwayland;
     bool                     xw_associated;
+    bool                     xw_commit_bound;
     bool                     xw_popup; /* management policy for this map */
     struct wl_listener       xw_geometry;
     struct wl_listener       xw_override;
@@ -204,6 +205,10 @@ struct output_request {
 struct hal_ctx {
     struct wl_list touchpads; /* Wayland thread only */
     _Atomic bool tap_enabled, tap_update_pending;
+    _Atomic bool xw_native_scale, xw_scale_update_pending;
+    float xw_scale; /* Wayland thread only: 1.0f when :scaled, max output scale when :native */
+    struct wl_global *xdg_output_global;
+    struct wl_list xdg_outputs; /* Wayland thread only: hal_xdg_output_res.link */
     /* Synchronous display requests are serviced on the Wayland event loop. */
     struct output_request *output_request;
     bool outputs_online, changing_outputs;
@@ -367,6 +372,32 @@ static inline uint32_t handle_gen(hal_handle_t h) {
     return (uint32_t)(h >> 32);
 }
 
+static inline int hal_roundf_int(float f) {
+    return (int)(f >= 0.0f ? (f + 0.5f) : (f - 0.5f));
+}
+
+static inline int hal_scale_to_xw(int v, float s) {
+    if (s <= 1.001f) return v;
+    return hal_roundf_int((float)v * s);
+}
+
+static inline int hal_scale_from_xw(int v, float s) {
+    if (s <= 1.001f) return v;
+    return hal_roundf_int((float)v / s);
+}
+
+static inline int hal_scale_dim_to_xw(int v, float s) {
+    if (v <= 0) return 0;
+    int r = hal_scale_to_xw(v, s);
+    return r > 0 ? r : 1;
+}
+
+static inline int hal_scale_dim_from_xw(int v, float s) {
+    if (v <= 0) return 0;
+    int r = hal_scale_from_xw(v, s);
+    return r > 0 ? r : 1;
+}
+
 /* Cross-unit interfaces of the wlroots backend, outside the public HAL ABI. */
 #pragma GCC visibility push(hidden)
 
@@ -382,11 +413,14 @@ void hal_priv_scene_command(hal_ctx_t *ctx, ctrl_msg_t msg);
 void hal_priv_on_new_output(struct wl_listener *listener, void *data);
 void hal_priv_service_output_request(hal_ctx_t *ctx);
 void hal_priv_init_output_manager(hal_ctx_t *ctx);
+void hal_priv_init_xdg_output(hal_ctx_t *ctx);
+void hal_priv_send_xdg_outputs(hal_ctx_t *ctx);
 
 /* Foreign window protocols */
 void hal_priv_on_xdg_activation_request(struct wl_listener *listener, void *data);
 void hal_priv_init_xdg_shell(hal_ctx_t *ctx);
 void hal_priv_init_xwayland(hal_ctx_t *ctx);
+void hal_priv_update_xw_scale(hal_ctx_t *ctx);
 void hal_priv_surface_command(hal_ctx_t *ctx, ctrl_msg_t msg);
 
 /* Seat, input devices and clipboard */

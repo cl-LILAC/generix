@@ -15,7 +15,9 @@ SIDE2_MOCK_SO := $(BUILD_DIR)/libgenerix_side2_mock.so
 SIDE2_PAINTER_O := $(BUILD_DIR)/side2_term_painter.o
 SIDE2_SHIM_O := $(BUILD_DIR)/side2_shim.o
 SIDE2_PROTO_O := $(BUILD_DIR)/side2_protocol.o
-XDG_HDR     := $(BUILD_DIR)/xdg-shell-protocol.h
+XDG_HDR        := $(BUILD_DIR)/xdg-shell-protocol.h
+XDG_OUTPUT_HDR := $(BUILD_DIR)/xdg-output-unstable-v1-protocol.h
+XDG_OUTPUT_SRC := $(BUILD_DIR)/xdg-output-unstable-v1-protocol.c
 
 WAYLAND_PROTOCOLS := $(shell pkg-config --variable=pkgdatadir wayland-protocols 2>/dev/null)
 WLR_CFLAGS        := $(shell pkg-config --cflags wlroots-0.20 wayland-server xkbcommon pixman-1 libdrm 2>/dev/null) -DWLR_USE_UNSTABLE -I$(BUILD_DIR)
@@ -107,9 +109,19 @@ $(XDG_HDR): | $(BUILD_DIR)
 	wayland-scanner server-header \
 		$(WAYLAND_PROTOCOLS)/stable/xdg-shell/xdg-shell.xml $@
 
+$(XDG_OUTPUT_HDR): | $(BUILD_DIR)
+	@$(MAKE) --no-print-directory check-wlroots-deps
+	wayland-scanner server-header \
+		$(WAYLAND_PROTOCOLS)/unstable/xdg-output/xdg-output-unstable-v1.xml $@
+
+$(XDG_OUTPUT_SRC): | $(BUILD_DIR)
+	@$(MAKE) --no-print-directory check-wlroots-deps
+	wayland-scanner private-code \
+		$(WAYLAND_PROTOCOLS)/unstable/xdg-output/xdg-output-unstable-v1.xml $@
+
 wlroots: $(WLROOTS_SO)
 
-$(WLROOTS_OBJ): $(BUILD_DIR)/%.o: c/%.c c/hal.h c/hal_wlroots_priv.h $(XDG_HDR) | $(BUILD_DIR) check-wlroots-deps
+$(WLROOTS_OBJ): $(BUILD_DIR)/%.o: c/%.c c/hal.h c/hal_wlroots_priv.h $(XDG_HDR) $(XDG_OUTPUT_HDR) $(XDG_OUTPUT_SRC) | $(BUILD_DIR) check-wlroots-deps
 	$(CC) $(CFLAGS) $(WLR_CFLAGS) -c -o $@.tmp $< && mv -f $@.tmp $@
 
 $(WLROOTS_SO): $(WLROOTS_OBJ)

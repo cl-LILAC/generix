@@ -470,6 +470,83 @@ static void on_xw_focus_in(struct wl_listener *listener, void *data) {
     enter_keyboard_focus(slot->ctx, slot->xsurface->surface);
 }
 
+static void xw_set_buf_dest_size_iter(struct wlr_scene_buffer *sbuf, int sx, int sy, void *data) {
+    (void)sx;
+    (void)sy;
+    float s = *(const float *)data;
+    struct wlr_scene_surface *ssurf = wlr_scene_surface_try_from_buffer(sbuf);
+    if (!ssurf || !ssurf->surface) return;
+    int sw = ssurf->surface->current.width;
+    int sh = ssurf->surface->current.height;
+    if (sw <= 0 || sh <= 0) return;
+    int dw = (s > 1.001f) ? hal_scale_dim_from_xw(sw, s) : sw;
+    int dh = (s > 1.001f) ? hal_scale_dim_from_xw(sh, s) : sh;
+    if (sbuf->dst_width != dw || sbuf->dst_height != dh) {
+        wlr_scene_buffer_set_dest_size(sbuf, dw, dh);
+    }
+}
+
+static void xw_apply_surface_dest_size(struct hal_surface_slot *slot) {
+    if (!slot || !slot->is_xwayland || !slot->scene_tree) return;
+    float s = slot->ctx->xw_scale;
+    wlr_scene_node_for_each_buffer(&slot->scene_tree->node, xw_set_buf_dest_size_iter, &s);
+}
+
+static void on_xw_surface_commit(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct hal_surface_slot *slot = wl_container_of(listener, slot, commit);
+    xw_apply_surface_dest_size(slot);
+}
+
+static float compute_xw_scale(hal_ctx_t *ctx) {
+    if (!ctx || !atomic_load_explicit(&ctx->xw_native_scale, memory_order_relaxed)) {
+        return 1.0f;
+    }
+    float best = 1.0f;
+    for (uint32_t i = 0; i < MAX_OUTPUTS; i++) {
+        struct hal_output_slot *o = &ctx->outputs[i];
+        if (o->in_use && o->wlr_output && o->wlr_output->enabled && o->wlr_output->scale > best) {
+            best = o->wlr_output->scale;
+        }
+    }
+    return best;
+}
+
+void hal_priv_update_xw_scale(hal_ctx_t *ctx) {
+    if (!ctx) return;
+    float new_scale = compute_xw_scale(ctx);
+    bool changed = (new_scale != ctx->xw_scale);
+    ctx->xw_scale = new_scale;
+    hal_priv_send_xdg_outputs(ctx);
+    if (!changed) return;
+
+    for (uint32_t i = 0; i < MAX_SURFACES; i++) {
+        struct hal_surface_slot *slot = &ctx->surfaces[i];
+        if (!slot->in_use || !slot->is_xwayland || !slot->mapped || !slot->xsurface) continue;
+        xw_apply_surface_dest_size(slot);
+        if (slot->xw_popup) {
+            if (slot->scene_tree) {
+                wlr_scene_node_set_position(&slot->scene_tree->node,
+                                            hal_scale_from_xw(slot->xsurface->x, new_scale),
+                                            hal_scale_from_xw(slot->xsurface->y, new_scale));
+            }
+        } else if (!slot->xsurface->override_redirect && slot->xw_has_size &&
+                   slot->xw_w > 0 && slot->xw_h > 0) {
+            int16_t cx = (int16_t)hal_scale_to_xw(slot->xw_has_pos ? slot->xw_x : 0, new_scale);
+            int16_t cy = (int16_t)hal_scale_to_xw(slot->xw_has_pos ? slot->xw_y : 0, new_scale);
+            uint16_t cw = (uint16_t)hal_scale_dim_to_xw(slot->xw_w, new_scale);
+            uint16_t ch = (uint16_t)hal_scale_dim_to_xw(slot->xw_h, new_scale);
+            wlr_xwayland_surface_configure(slot->xsurface, cx, cy, cw, ch);
+        }
+    }
+    for (uint32_t i = 0; i < MAX_OUTPUTS; i++) {
+        if (ctx->outputs[i].in_use && ctx->outputs[i].wlr_output &&
+            ctx->outputs[i].wlr_output->enabled && !ctx->cfg.headless_p) {
+            wlr_output_schedule_frame(ctx->outputs[i].wlr_output);
+        }
+    }
+}
+
 static void on_xw_surface_map(struct wl_listener *listener, void *data) {
     (void)data;
     struct hal_surface_slot *slot = wl_container_of(listener, slot, map);
@@ -486,9 +563,21 @@ static void on_xw_surface_map(struct wl_listener *listener, void *data) {
             wlr_scene_node_set_enabled(&slot->scene_tree->node, true);
         }
     }
+    /* Register commit listener AFTER wlr_scene_subsurface_tree_create so our
+     * dest-size downscaling runs after wlr_scene_surface resets dest_size. */
+    if (xs->surface && !slot->xw_commit_bound) {
+        slot->commit.notify = on_xw_surface_commit;
+        wl_signal_add(&xs->surface->events.commit, &slot->commit);
+        slot->xw_commit_bound = true;
+    }
+    xw_apply_surface_dest_size(slot);
 
     if (slot->xw_popup) {
-        if (slot->scene_tree) wlr_scene_node_set_position(&slot->scene_tree->node, xs->x, xs->y);
+        if (slot->scene_tree) {
+            wlr_scene_node_set_position(&slot->scene_tree->node,
+                                        hal_scale_from_xw(xs->x, ctx->xw_scale),
+                                        hal_scale_from_xw(xs->y, ctx->xw_scale));
+        }
         return;
     }
 
@@ -504,8 +593,8 @@ static void on_xw_surface_map(struct wl_listener *listener, void *data) {
     ev.target = slot->handle;
     ev.flags |= decoration_flags(slot);
     ev.u.surface_map.kind = HAL_SURFACE_TOPLEVEL;
-    ev.u.surface_map.init_w = xs->width ? xs->width : 640u;
-    ev.u.surface_map.init_h = xs->height ? xs->height : 480u;
+    ev.u.surface_map.init_w = xs->width ? (uint32_t)hal_scale_dim_from_xw(xs->width, ctx->xw_scale) : 640u;
+    ev.u.surface_map.init_h = xs->height ? (uint32_t)hal_scale_dim_from_xw(xs->height, ctx->xw_scale) : 480u;
     ev.u.surface_map.app_id_off = app_off;
     ev.u.surface_map.app_id_len = app_len;
     ev.u.surface_map.title_off = title_off;
@@ -520,6 +609,10 @@ static void xw_unmap_slot(struct hal_surface_slot *slot) {
     slot->mapped = false;
     slot->xw_has_pos = false;
     slot->xw_has_size = false;
+    if (slot->xw_commit_bound) {
+        wl_list_remove(&slot->commit.link);
+        slot->xw_commit_bound = false;
+    }
     if (slot->scene_tree) {
         wlr_scene_node_destroy(&slot->scene_tree->node);
         slot->scene_tree = NULL;
@@ -557,6 +650,10 @@ static void on_xw_dissociate(struct wl_listener *listener, void *data) {
         xw_unmap_slot(slot);
     }
     if (slot->xw_associated) {
+        if (slot->xw_commit_bound) {
+            wl_list_remove(&slot->commit.link);
+            slot->xw_commit_bound = false;
+        }
         wl_list_remove(&slot->map.link);
         wl_list_remove(&slot->unmap.link);
         slot->xw_associated = false;
@@ -590,8 +687,12 @@ static void on_xw_type(struct wl_listener *listener, void *data) {
 static void on_xw_geometry(struct wl_listener *listener, void *data) {
     (void)data;
     struct hal_surface_slot *slot = wl_container_of(listener, slot, xw_geometry);
-    if (slot->mapped && slot->xw_popup && slot->scene_tree)
-        wlr_scene_node_set_position(&slot->scene_tree->node, slot->xsurface->x, slot->xsurface->y);
+    if (slot->mapped && slot->xw_popup && slot->scene_tree) {
+        float s = slot->ctx->xw_scale;
+        wlr_scene_node_set_position(&slot->scene_tree->node,
+                                    hal_scale_from_xw(slot->xsurface->x, s),
+                                    hal_scale_from_xw(slot->xsurface->y, s));
+    }
 }
 
 static void on_xw_request_configure(struct wl_listener *listener, void *data) {
@@ -605,10 +706,11 @@ static void on_xw_request_configure(struct wl_listener *listener, void *data) {
     /* Keep managed XWayland windows at the compositor's authoritative position
      * (and size once configured) so client ConfigureRequests cannot move the X11
      * window past the root screen edge and clip XWayland pointer input. */
-    int16_t cx = slot->xw_has_pos ? slot->xw_x : 0;
-    int16_t cy = slot->xw_has_pos ? slot->xw_y : 0;
-    uint16_t cw = slot->xw_has_size ? slot->xw_w : ev->width;
-    uint16_t ch = slot->xw_has_size ? slot->xw_h : ev->height;
+    float s = slot->ctx->xw_scale;
+    int16_t cx = slot->xw_has_pos ? (int16_t)hal_scale_to_xw(slot->xw_x, s) : 0;
+    int16_t cy = slot->xw_has_pos ? (int16_t)hal_scale_to_xw(slot->xw_y, s) : 0;
+    uint16_t cw = slot->xw_has_size ? (uint16_t)hal_scale_dim_to_xw(slot->xw_w, s) : ev->width;
+    uint16_t ch = slot->xw_has_size ? (uint16_t)hal_scale_dim_to_xw(slot->xw_h, s) : ev->height;
     if (cw > 0 && ch > 0) {
         wlr_xwayland_surface_configure(slot->xsurface, cx, cy, cw, ch);
     }
@@ -684,6 +786,10 @@ static void on_xw_destroy(struct wl_listener *listener, void *data) {
         xw_unmap_slot(slot);
     }
     if (slot->xw_associated) {
+        if (slot->xw_commit_bound) {
+            wl_list_remove(&slot->commit.link);
+            slot->xw_commit_bound = false;
+        }
         wl_list_remove(&slot->map.link);
         wl_list_remove(&slot->unmap.link);
         slot->xw_associated = false;
@@ -728,6 +834,7 @@ static void on_xw_ready(struct wl_listener *listener, void *data) {
             snprintf(ctx->xdisplay_name, sizeof(ctx->xdisplay_name), "%s",
                      ctx->xwayland->display_name);
         }
+        hal_priv_update_xw_scale(ctx);
     }
 }
 
@@ -750,6 +857,7 @@ static void on_xw_new_surface(struct wl_listener *listener, void *data) {
     slot->mapped = false;
     slot->is_xwayland = true;
     slot->xw_associated = false;
+    slot->xw_commit_bound = false;
     slot->xw_has_pos = false;
     slot->xw_has_size = false;
     slot->xw_x = 0;
@@ -845,13 +953,14 @@ void hal_priv_surface_command(hal_ctx_t *ctx, ctrl_msg_t msg) {
             wlr_xdg_toplevel_set_activated(slot->toplevel, activated);
         } else if (slot->is_xwayland && slot->xsurface && msg.a <= UINT16_MAX && msg.b <= UINT16_MAX) {
             if (!slot->xsurface->override_redirect) {
-                int16_t cx = slot->xw_has_pos ? slot->xw_x : 0;
-                int16_t cy = slot->xw_has_pos ? slot->xw_y : 0;
-                uint16_t cw = (uint16_t)msg.a;
-                uint16_t ch = (uint16_t)msg.b;
+                float s = ctx->xw_scale;
                 slot->xw_has_size = true;
-                slot->xw_w = cw;
-                slot->xw_h = ch;
+                slot->xw_w = (uint16_t)msg.a;
+                slot->xw_h = (uint16_t)msg.b;
+                int16_t cx = (int16_t)hal_scale_to_xw(slot->xw_has_pos ? slot->xw_x : 0, s);
+                int16_t cy = (int16_t)hal_scale_to_xw(slot->xw_has_pos ? slot->xw_y : 0, s);
+                uint16_t cw = (uint16_t)hal_scale_dim_to_xw(slot->xw_w, s);
+                uint16_t ch = (uint16_t)hal_scale_dim_to_xw(slot->xw_h, s);
                 wlr_xwayland_surface_configure(slot->xsurface, cx, cy, cw, ch);
             }
             /* X activation changes X input focus. A geometry transaction

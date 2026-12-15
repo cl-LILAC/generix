@@ -252,14 +252,24 @@ static void forward_pointer_to_surfaces(hal_ctx_t *ctx, uint32_t time_msec) {
         ctx->pointer_on_foreign = false;
         return;
     }
-    /* Unified painter's-order hit-test: topmost node (foreign or native) wins! */
+    /* Unified painter's-order hit-test: XWayland popups (if visible) above layer_windows. */
     double sx = 0.0, sy = 0.0;
-    struct wlr_scene_node *node =
-        wlr_scene_node_at(&ctx->layer_windows->node, ctx->cursor->x, ctx->cursor->y, &sx, &sy);
+    struct wlr_scene_node *node = NULL;
+    if (ctx->layer_xw_popups && ctx->layer_xw_popups->node.enabled) {
+        node = wlr_scene_node_at(&ctx->layer_xw_popups->node, ctx->cursor->x, ctx->cursor->y, &sx, &sy);
+    }
+    if (!node) {
+        node = wlr_scene_node_at(&ctx->layer_windows->node, ctx->cursor->x, ctx->cursor->y, &sx, &sy);
+    }
     if (node && node->type == WLR_SCENE_NODE_BUFFER) {
         struct wlr_scene_buffer *sbuf = wlr_scene_buffer_from_node(node);
         struct wlr_scene_surface *ssurf = wlr_scene_surface_try_from_buffer(sbuf);
         if (ssurf && ssurf->surface) {
+            if (ctx->xw_scale > 1.001f &&
+                wlr_xwayland_surface_try_from_wlr_surface(ssurf->surface) != NULL) {
+                sx *= (double)ctx->xw_scale;
+                sy *= (double)ctx->xw_scale;
+            }
             ctx->pointer_on_foreign = true;
             wlr_seat_pointer_notify_enter(ctx->seat, ssurf->surface, sx, sy);
             wlr_seat_pointer_notify_motion(ctx->seat, time_msec, sx, sy);

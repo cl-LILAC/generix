@@ -172,7 +172,8 @@
    #:+hal-ev-gesture-swipe+ #:+hal-ev-gesture-pinch+ #:+hal-gesture-begin+ #:+hal-gesture-update+
    #:+hal-gesture-end+ #:hal-inject-gesture-swipe #:hal-ev-gesture-phase #:hal-ev-gesture-fingers
    #:hal-ev-gesture-cancelled #:hal-ev-gesture-dx #:hal-ev-gesture-dy #:hal-ev-gesture-scale
-   #:hal-ev-gesture-rotation #:backend-set-touchpad-tap #:backend-get-touchpad-tap #:hal-wake
+   #:hal-ev-gesture-rotation #:backend-set-touchpad-tap #:backend-get-touchpad-tap
+   #:backend-set-xwayland-scale #:backend-get-xwayland-scale #:hal-wake
    #:+hal-hide-popups+ #:backend-probe-outputs #:backend-apply-output-config
    ;; Constants
    #:+hal-abi-version+
@@ -1059,6 +1060,8 @@
    #:list-desktop-apps
    #:refresh-desktop-apps
    #:launch-desktop-app
+   #:*xwayland-scale-env*
+   #:build-desktop-env-args
    #:list-path-executables
    #:refresh-path-executables
    #:run-launcher
@@ -1277,6 +1280,7 @@
    #:toggle-front-panel-reveal #:toggle-shade-window #:register-session-poller
    #:session-desktop-menu #:session-overview #:toggle-mission-control
    #:session-screenshot-overlay #:screenshot-region-overlay
+   #:sync-session-xwayland-scaling
    #:screenshot-active-window #:screenshot-full-screen
    #:bsp-rotate-window #:bsp-move-to-corner #:bsp-swap-windows
    #:bsp-flip-split #:bsp-flip-parent-split #:bsp-toggle-split-axis

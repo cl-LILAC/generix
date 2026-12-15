@@ -1568,12 +1568,10 @@ presentation pills into scrollback."
       (ignore-errors
         (sb-ext:run-program
          "/usr/bin/env"
-         (append (list "-u" "DISPLAY"
-                       (format nil "WAYLAND_DISPLAY=~A" (session-display-name session))
-                       "XDG_SESSION_TYPE=wayland"
-                       "QT_QPA_PLATFORM=wayland"
-                       "WINIT_UNIX_BACKEND=wayland")
-                 argv)
+         (build-desktop-env-args (session-display-name session)
+                                 (backend-xwayland-display (session-backend session))
+                                 argv
+                                 :unset-display-p t)
          :wait nil :output nil :error nil)))))
 
 ;; On live upgrade remove the two retired defaults while preserving user rebinds.
@@ -1903,6 +1901,70 @@ presentation pills into scrollback."
 (define-session-setting-handler :touchpad-tap-to-click (session enabled)
   (backend-set-touchpad-tap (session-backend session) (if enabled 1 0)))
 
+(define-setting :xwayland-scaling (member :scaled :native) :scaled
+  "XWayland HiDPI scaling: :scaled (compositor upscales legacy apps) or :native (crisp 1:1 physical pixels + Xft.dpi + GENERIX_NYXT_SCALE).")
+
+(defvar *last-synced-xwayland-dpi* nil
+  "Cons of (XDISPLAY . DPI) last pushed to XWayland RESOURCE_MANAGER via xrdb.")
+
+(defun %session-max-output-scale (session)
+  "Return the maximum active output scale factor (>= 1.0f0) for SESSION."
+  (let ((eng (and session (session-engine session)))
+        (best 1.0f0))
+    (when eng
+      (let ((outs (engine-outputs eng)))
+        (dotimes (i (length outs))
+          (let ((out (aref outs i)))
+            (when (and out (generix.tier1::output-entry-active-p out))
+              (let ((s (output-scale-factor out)))
+                (when (> s best) (setf best s))))))))
+    best))
+
+(defun %format-scale-factor (scale)
+  "Format SCALE cleanly for GENERIX_NYXT_SCALE (e.g. 1.5 -> \"1.5\", 2.0 -> \"2\")."
+  (let* ((rounded (/ (round (* scale 100.0f0)) 100.0f0))
+         (whole (round rounded)))
+    (if (< (abs (- rounded whole)) 0.005f0)
+        (format nil "~D" whole)
+        (string-right-trim '(#\0) (format nil "~,2F" rounded)))))
+
+(defun %sync-xwayland-xft-dpi (xdisplay dpi &key force-p)
+  "Asynchronously merge Xft.dpi into XWayland RESOURCE_MANAGER when xrdb is available.
+Preserves lazy XWayland under default :scaled mode (dpi=96) unless transitioning down."
+  (when (and (stringp xdisplay) (> (length xdisplay) 0) (integerp dpi) (> dpi 0))
+    (let ((prev *last-synced-xwayland-dpi*))
+      (when (or force-p
+                (and (> dpi 96) (not (equal prev (cons xdisplay dpi))))
+                (and (<= dpi 96) prev (string= (car prev) xdisplay) (> (cdr prev) 96)))
+        (setf *last-synced-xwayland-dpi* (cons xdisplay dpi))
+        (ignore-errors
+          (sb-ext:run-program
+           "/usr/bin/env"
+           (list (format nil "DISPLAY=~A" xdisplay)
+                 "/bin/sh" "-c"
+                 (format nil "command -v xrdb >/dev/null 2>&1 && printf 'Xft.dpi: ~D\\n' | xrdb -merge" dpi))
+           :wait nil :output nil :error nil))))))
+
+(defun sync-session-xwayland-scaling (session)
+  "Apply :xwayland-scaling live to Tier 0 HAL, GENERIX_NYXT_SCALE env, and XWayland Xft.dpi."
+  (let* ((backend (and session (session-backend session)))
+         (native-p (eq (setting-value :xwayland-scaling) :native))
+         (scale (if native-p (%session-max-output-scale session) 1.0f0))
+         (scale-str (when (and native-p (> scale 1.001f0))
+                      (%format-scale-factor scale)))
+         (dpi (if (and native-p (> scale 1.001f0))
+                  (round (* 96.0f0 scale))
+                  96)))
+    (setf *xwayland-scale-env* scale-str)
+    (when backend
+      (backend-set-xwayland-scale backend (if native-p 1 0))
+      (%sync-xwayland-xft-dpi (backend-xwayland-display backend) dpi))
+    scale-str))
+
+(define-session-setting-handler :xwayland-scaling (session mode)
+  (declare (ignore mode))
+  (sync-session-xwayland-scaling session))
+
 (define-session-setting-handler :xkb-options (session new-val)
   (when (session-backend session)
     (backend-set-xkb-options (session-backend session) (or new-val ""))))
@@ -1944,6 +2006,7 @@ presentation pills into scrollback."
             (%handle-session-input session kind a b c d e)))
     (backend-set-emergency-chord backend #x05 111)
     (backend-set-touchpad-tap backend (if (setting-value :touchpad-tap-to-click) 1 0))
+    (backend-set-xwayland-scale backend (if (eq (setting-value :xwayland-scaling) :native) 1 0))
     (backend-start backend)
     (let ((xkb-opt (setting-value :xkb-options)))
       (when (and (stringp xkb-opt) (> (length xkb-opt) 0))
@@ -2008,6 +2071,7 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
                      (%handle-session-input session kind a b c d e)))
              (backend-set-emergency-chord backend #x05 111)
              (backend-set-touchpad-tap backend (if (setting-value :touchpad-tap-to-click) 1 0))
+             (backend-set-xwayland-scale backend (if (eq (setting-value :xwayland-scaling) :native) 1 0))
              (backend-start backend)
              ;; Wire async-safe C hal_wake into Side2 so terminal frames & events wake hal_wait_events with 0 ms latency.
              (when (typep backend 'c-hal-backend)
@@ -2032,6 +2096,7 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
              (unless (engine-output-ready-p engine)
                (error "No active Wayland/DRM output initialized (~Dx~D). If launching from kmscon, use kmscon-launch-gui."
                       (engine-output-width engine) (engine-output-height engine)))
+             (sync-session-xwayland-scaling session)
 
              ;; Allocate optional slim 24px Motif top strip (hidden by default in pure :FRONT-PANEL mode!)
              (%resize-top-bar session (engine-output-width engine))
@@ -2444,12 +2509,15 @@ error inside rendering/input NEVER kills the compositor, Wayland clients, or :40
   "Propagate WAYLAND_DISPLAY, DISPLAY (XWayland), and XDG_CURRENT_DESKTOP to systemd/D-Bus."
   (when (and (stringp display-name) (> (length display-name) 0))
     (let* ((has-x (and (stringp xdisplay-name) (> (length xdisplay-name) 0)))
+           (has-scale (and (stringp *xwayland-scale-env*) (> (length *xwayland-scale-env*) 0)))
            (env-vars (append (list (format nil "WAYLAND_DISPLAY=~A" display-name)
                                    "XDG_CURRENT_DESKTOP=generix"
                                    "XDG_SESSION_TYPE=wayland")
-                             (when has-x (list (format nil "DISPLAY=~A" xdisplay-name)))))
+                             (when has-x (list (format nil "DISPLAY=~A" xdisplay-name)))
+                             (when has-scale (list (format nil "GENERIX_NYXT_SCALE=~A" *xwayland-scale-env*)))))
            (names (append '("WAYLAND_DISPLAY" "XDG_CURRENT_DESKTOP" "XDG_SESSION_TYPE")
-                          (when has-x '("DISPLAY")))))
+                          (when has-x '("DISPLAY"))
+                          (when has-scale '("GENERIX_NYXT_SCALE")))))
       (ignore-errors
         (sb-ext:run-program
          "/usr/bin/env"

@@ -547,13 +547,18 @@ static void apply_frame_packet(hal_ctx_t *ctx, bool force) {
                 /* scene_xdg_surface_create already positions the surface relative
                  * to xdg_surface.geometry. The node origin is the window origin. */
                 if (slot->is_xwayland && slot->xsurface) {
-                    int16_t nx = (int16_t)px;
-                    int16_t ny = (int16_t)py;
-                    uint16_t nw = slot->xw_has_size ? slot->xw_w : slot->xsurface->width;
-                    uint16_t nh = slot->xw_has_size ? slot->xw_h : slot->xsurface->height;
+                    float s = ctx->xw_scale;
                     slot->xw_has_pos = true;
-                    slot->xw_x = nx;
-                    slot->xw_y = ny;
+                    slot->xw_x = (int16_t)px;
+                    slot->xw_y = (int16_t)py;
+                    int16_t nx = (int16_t)hal_scale_to_xw(px, s);
+                    int16_t ny = (int16_t)hal_scale_to_xw(py, s);
+                    uint16_t nw = slot->xw_has_size
+                        ? (uint16_t)hal_scale_dim_to_xw(slot->xw_w, s)
+                        : slot->xsurface->width;
+                    uint16_t nh = slot->xw_has_size
+                        ? (uint16_t)hal_scale_dim_to_xw(slot->xw_h, s)
+                        : slot->xsurface->height;
                     if (!slot->xsurface->override_redirect && nw > 0 && nh > 0 &&
                         (slot->xsurface->x != nx || slot->xsurface->y != ny)) {
                         wlr_xwayland_surface_configure(slot->xsurface, nx, ny, nw, nh);

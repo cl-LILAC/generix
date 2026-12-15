@@ -181,6 +181,29 @@ open(sys.argv[2], 'wb').write(png)"
            (and (null (setting-value :auto-float-dialogs)) (null (ui-value toggle)))))
   (choose-option :xkb-options "Caps to Ctrl")
   (check "XKB preset writes the actual option string" (equal "ctrl:nocaps" (setting-value :xkb-options)))
+  (check "XWayland scaling defaults to :scaled (HAL 0)"
+         (and (eq :scaled (setting-value :xwayland-scaling))
+              (= 0 (backend-get-xwayland-scale (session-backend *session*)))))
+  (choose-option :xwayland-scaling :native)
+  (check "Settings Studio radio toggles :xwayland-scaling live to :native (HAL 1)"
+         (and (eq :native (setting-value :xwayland-scaling))
+              (= 1 (backend-get-xwayland-scale (session-backend *session*)))))
+  (let ((generix.palette:*xwayland-scale-env* "1.5"))
+    (let ((env-native (generix.palette:build-desktop-env-args "wayland-0" ":0" '("nyxt"))))
+      (check "Desktop env args export GENERIX_NYXT_SCALE when native HiDPI scale is active"
+             (and (member "GENERIX_NYXT_SCALE=1.5" env-native :test #'string=)
+                  (not (member "-u" env-native :test #'string=))))))
+  (let ((generix.palette:*xwayland-scale-env* nil))
+    (let ((env-scaled (generix.palette:build-desktop-env-args "wayland-0" ":0" '("nyxt"))))
+      (check "Desktop env args unset GENERIX_NYXT_SCALE when scaling is :scaled"
+             (and (equal (subseq env-scaled 0 2) '("-u" "GENERIX_NYXT_SCALE"))
+                  (not (find "GENERIX_NYXT_SCALE=" env-scaled
+                             :test (lambda (pfx s) (and (>= (length s) (length pfx))
+                                                        (string= pfx s :end2 (length pfx))))))))))
+  (choose-option :xwayland-scaling :scaled)
+  (check "Settings Studio radio restores :xwayland-scaling to :scaled (HAL 0)"
+         (and (eq :scaled (setting-value :xwayland-scaling))
+              (= 0 (backend-get-xwayland-scale (session-backend *session*)))))
   (choose-option :default-layout :tabbed)
   (choose-option :default-layout :bsp)
   (check "Selecting the layout reconfigures Tier 1" (eq :bsp (engine-layout-mode (session-engine *session*))))
