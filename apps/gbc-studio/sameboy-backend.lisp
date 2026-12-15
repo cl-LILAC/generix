@@ -102,6 +102,14 @@
     (oam-addr  (sb-alien:unsigned 16))
     (reserved2 (sb-alien:unsigned 16))))
 
+(sb-alien:define-alien-type gx-gbc-vram-prov
+  (sb-alien:struct gx-gbc-vram-prov
+    (pc       (sb-alien:unsigned 16))
+    (rom-bank (sb-alien:unsigned 16))
+    (dma-src  (sb-alien:unsigned 16))
+    (kind     (sb-alien:unsigned 8))
+    (valid    (sb-alien:unsigned 8))))
+
 ;; ABI & lifecycle
 (sb-alien:define-alien-routine ("gx_gbc_abi_version" %gx-gbc-abi-version)
     (sb-alien:unsigned 32))
@@ -438,6 +446,30 @@
     (sb-alien:signed 32)
   (ctx sb-sys:system-area-pointer)
   (path (sb-alien:c-string :external-format :utf-8)))
+
+;; VRAM Tile Write-Provenance Tracker (Wave 7, additive ABI v1)
+(sb-alien:define-alien-routine ("gx_gbc_vram_prov_start" %gx-gbc-vram-prov-start)
+    (sb-alien:signed 32)
+  (ctx sb-sys:system-area-pointer))
+
+(sb-alien:define-alien-routine ("gx_gbc_vram_prov_stop" %gx-gbc-vram-prov-stop)
+    sb-alien:void
+  (ctx sb-sys:system-area-pointer))
+
+(sb-alien:define-alien-routine ("gx_gbc_vram_prov_reset" %gx-gbc-vram-prov-reset)
+    sb-alien:void
+  (ctx sb-sys:system-area-pointer))
+
+(sb-alien:define-alien-routine ("gx_gbc_vram_prov_active" %gx-gbc-vram-prov-active)
+    (sb-alien:signed 32)
+  (ctx sb-sys:system-area-pointer))
+
+(sb-alien:define-alien-routine ("gx_gbc_vram_prov_get" %gx-gbc-vram-prov-get)
+    (sb-alien:signed 32)
+  (ctx sb-sys:system-area-pointer)
+  (vram-bank (sb-alien:unsigned 8))
+  (tile-idx (sb-alien:unsigned 16))
+  (out-entry sb-sys:system-area-pointer))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 2. Lazy Shared-Library Loading
@@ -1256,3 +1288,47 @@
                 (%default-battery-path m))))
     (when (and h p (> (%gx-gbc-battery-size h) 0))
       (zerop (%gx-gbc-save-battery h p)))))
+
+;;; ---------------------------------------------------------------------------
+;;; 12. VRAM Tile Write-Provenance Tracker (Wave 7)
+;;; ---------------------------------------------------------------------------
+
+(defun %vram-prov-kind->keyword (code)
+  (case code
+    (1 :cpu)
+    (2 :gdma)
+    (3 :hdma)
+    (otherwise :none)))
+
+(defmethod gbc-vram-prov-start ((m sameboy-machine))
+  (let ((h (%sameboy-handle m)))
+    (and h (zerop (%gx-gbc-vram-prov-start h)))))
+
+(defmethod gbc-vram-prov-stop ((m sameboy-machine))
+  (let ((h (%sameboy-handle m)))
+    (when h (%gx-gbc-vram-prov-stop h)))
+  nil)
+
+(defmethod gbc-vram-prov-reset ((m sameboy-machine))
+  (let ((h (%sameboy-handle m)))
+    (when h (%gx-gbc-vram-prov-reset h)))
+  (values))
+
+(defmethod gbc-vram-prov-active-p ((m sameboy-machine))
+  (let ((h (%sameboy-handle m)))
+    (and h (not (zerop (%gx-gbc-vram-prov-active h))))))
+
+(defmethod gbc-vram-prov-entry ((m sameboy-machine) vram-bank tile-index)
+  (let ((h (%sameboy-handle m)))
+    (if (and h (integerp vram-bank) (<= 0 vram-bank 1)
+             (integerp tile-index) (<= 0 tile-index 383))
+        (sb-alien:with-alien ((st gx-gbc-vram-prov))
+          (let ((rc (%gx-gbc-vram-prov-get h vram-bank tile-index (sb-alien:alien-sap st))))
+            (if (> rc 0)
+                (list :valid-p t
+                      :kind (%vram-prov-kind->keyword (sb-alien:slot st 'kind))
+                      :pc (sb-alien:slot st 'pc)
+                      :rom-bank (sb-alien:slot st 'rom-bank)
+                      :dma-src (sb-alien:slot st 'dma-src))
+                (list :valid-p nil :kind :none :pc 0 :rom-bank 0 :dma-src 0))))
+        (list :valid-p nil :kind :none :pc 0 :rom-bank 0 :dma-src 0))))

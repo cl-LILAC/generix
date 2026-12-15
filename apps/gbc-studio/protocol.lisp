@@ -333,6 +333,36 @@
   (declare (ignore path))
   nil)
 
+;;; VRAM Tile Write-Provenance API (Wave 7)
+(defgeneric gbc-vram-prov-start (machine)
+  (:documentation "Enable VRAM tile write-provenance tracking (CPU/GDMA/HDMA) on MACHINE."))
+(defmethod gbc-vram-prov-start ((m gbc-machine)) nil)
+
+(defgeneric gbc-vram-prov-stop (machine)
+  (:documentation "Disable VRAM tile write-provenance tracking on MACHINE."))
+(defmethod gbc-vram-prov-stop ((m gbc-machine)) nil)
+
+(defgeneric gbc-vram-prov-reset (machine)
+  (:documentation "Clear recorded VRAM tile write-provenance entries on MACHINE."))
+(defmethod gbc-vram-prov-reset ((m gbc-machine)) (values))
+
+(defgeneric gbc-vram-prov-active-p (machine)
+  (:documentation "Return T when VRAM tile write-provenance tracking is active on MACHINE."))
+(defmethod gbc-vram-prov-active-p ((m gbc-machine)) nil)
+
+(defgeneric gbc-vram-prov-entry (machine vram-bank tile-index)
+  (:documentation "Return provenance plist (:VALID-P :KIND :PC :ROM-BANK :DMA-SRC) for VRAM tile (VRAM-BANK 0..1, TILE-INDEX 0..383)."))
+(defmethod gbc-vram-prov-entry ((m gbc-machine) vram-bank tile-index)
+  (declare (ignore vram-bank tile-index))
+  (list :valid-p nil :kind :none :pc 0 :rom-bank 0 :dma-src 0))
+
+(defgeneric gbc-vram-prov-record-mock (machine vram-bank tile-index &key kind pc rom-bank dma-src)
+  (:documentation "Record a synthetic VRAM tile write-provenance entry (for mock machines / tests)."))
+(defmethod gbc-vram-prov-record-mock ((m gbc-machine) vram-bank tile-index
+                                      &key (kind :cpu) (pc #x0150) (rom-bank 0) (dma-src 0))
+  (declare (ignore vram-bank tile-index kind pc rom-bank dma-src))
+  nil)
+
 (defmethod gbc-list-breakpoints ((m gbc-machine))
   (copy-list (%machine-breakpoints m)))
 
@@ -458,7 +488,9 @@
                                       :element-type '(unsigned-byte 8) :initial-element 0)
                 :accessor %mock-fb)
    (next-bp-id  :initform 1 :accessor %mock-next-bp-id)
-   (log-buf     :initform "" :accessor %mock-log)))
+   (log-buf     :initform "" :accessor %mock-log)
+   (vram-prov   :initform (make-array 768 :initial-element nil) :accessor %mock-vram-prov)
+   (vram-prov-active :initform nil :accessor %mock-vram-prov-active)))
 
 (defun %mock-seed-defaults (m)
   "Populate deterministic test ROM opcodes, CGB palettes, 4 OAM sprites, and a color-bar framebuffer."
@@ -577,6 +609,7 @@
           (cpu-frame-count cpu) 0
           (cpu-total-cycles cpu) 0
           (gbc-last-stop m) (make-gbc-stop-event :reason :none :pc #x0100))
+    (fill (%mock-vram-prov m) nil)
     (%mock-repaint-fb m)
     m))
 
@@ -666,7 +699,47 @@
       (setf (aref (%mock-oam m) (- a #xFE00)) v))
     (when (<= #xC000 a #xDFFF)
       (setf (aref (%mock-wram m) (- a #xC000)) v))
+    (when (and (%mock-vram-prov-active m) (<= #x8000 a #x97FF))
+      (let* ((vbank (logand (cpu-vram-bank (%mock-cpu m)) 1))
+             (tidx (ash (- a #x8000) -4))
+             (slot (+ (* vbank 384) tidx))
+             (pc (cpu-pc (%mock-cpu m))))
+        (setf (aref (%mock-vram-prov m) slot)
+              (list :valid-p t :kind :cpu :pc pc
+                    :rom-bank (if (< pc #x4000) 0 (cpu-rom-bank (%mock-cpu m)))
+                    :dma-src 0))))
     v))
+
+(defmethod gbc-vram-prov-start ((m mock-gbc-machine))
+  (setf (%mock-vram-prov-active m) t))
+
+(defmethod gbc-vram-prov-stop ((m mock-gbc-machine))
+  (setf (%mock-vram-prov-active m) nil))
+
+(defmethod gbc-vram-prov-reset ((m mock-gbc-machine))
+  (fill (%mock-vram-prov m) nil)
+  (values))
+
+(defmethod gbc-vram-prov-active-p ((m mock-gbc-machine))
+  (%mock-vram-prov-active m))
+
+(defmethod gbc-vram-prov-record-mock ((m mock-gbc-machine) vram-bank tile-index
+                                      &key (kind :cpu) (pc #x0150) (rom-bank 0) (dma-src 0))
+  (when (and (integerp vram-bank) (<= 0 vram-bank 1)
+             (integerp tile-index) (<= 0 tile-index 383))
+    (let ((entry (list :valid-p t :kind kind
+                       :pc (logand pc #xFFFF)
+                       :rom-bank (logand rom-bank #xFFFF)
+                       :dma-src (logand dma-src #xFFFF))))
+      (setf (aref (%mock-vram-prov m) (+ (* vram-bank 384) tile-index)) entry)
+      entry)))
+
+(defmethod gbc-vram-prov-entry ((m mock-gbc-machine) vram-bank tile-index)
+  (if (and (integerp vram-bank) (<= 0 vram-bank 1)
+           (integerp tile-index) (<= 0 tile-index 383))
+      (or (aref (%mock-vram-prov m) (+ (* vram-bank 384) tile-index))
+          (list :valid-p nil :kind :none :pc 0 :rom-bank 0 :dma-src 0))
+      (list :valid-p nil :kind :none :pc 0 :rom-bank 0 :dma-src 0)))
 
 (defun %mock-region-vec (m region)
   (ecase region

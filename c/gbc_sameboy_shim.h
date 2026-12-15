@@ -292,6 +292,31 @@ enum gx_gbc_layer_flags {
 void     gx_gbc_set_layer_mask(gx_gbc_t *ctx, uint32_t mask);
 uint32_t gx_gbc_get_layer_mask(gx_gbc_t *ctx);
 
+/* VRAM Tile Write-Provenance Tracker (additive ABI v1, Wave 7) */
+#define GX_GBC_VRAM_TILE_SLOTS 768u /* 2 banks x 384 tiles ($8000-$97FF) */
+
+enum gx_gbc_vram_write_kind {
+    GX_GBC_VRAM_WRITE_NONE = 0,
+    GX_GBC_VRAM_WRITE_CPU  = 1,
+    GX_GBC_VRAM_WRITE_GDMA = 2,
+    GX_GBC_VRAM_WRITE_HDMA = 3
+};
+
+typedef struct gx_gbc_vram_prov {
+    uint16_t pc;       /* CPU PC performing direct write or triggering HDMA5 */
+    uint16_t rom_bank; /* Active ROM bank for PC (CPU) or DMA source (GDMA/HDMA) */
+    uint16_t dma_src;  /* Source address for GDMA/HDMA (0 for direct CPU writes) */
+    uint8_t  kind;     /* enum gx_gbc_vram_write_kind */
+    uint8_t  valid;    /* 1 if populated since reset/load, else 0 */
+} gx_gbc_vram_prov_t;
+
+int32_t  gx_gbc_vram_prov_start(gx_gbc_t *ctx);
+void     gx_gbc_vram_prov_stop(gx_gbc_t *ctx);
+void     gx_gbc_vram_prov_reset(gx_gbc_t *ctx);
+int32_t  gx_gbc_vram_prov_active(gx_gbc_t *ctx);
+int32_t  gx_gbc_vram_prov_get(gx_gbc_t *ctx, uint8_t vram_bank, uint16_t tile_idx,
+                              gx_gbc_vram_prov_t *out_entry);
+
 #ifdef __cplusplus
 }
 #endif

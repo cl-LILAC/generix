@@ -218,4 +218,28 @@
 
    ;; Wave 6 Track 4: Lockstep ROM Diff Workbench & ROM-Hacking MCP Tools (lockstep-view.lisp)
    #:chroma-diff-rom-vs-source #:ui-chroma-lockstep-view
-   #:register-chroma-hack-mcp-tools #:unregister-chroma-hack-mcp-tools))
+   #:register-chroma-hack-mcp-tools #:unregister-chroma-hack-mcp-tools
+
+   ;; Wave 7 Track 1: VRAM->ROM Provenance & Edit-Intent Agent Packet (vram-provenance.lisp)
+   #:chroma-scan-rom-for-bytes #:chroma-resolve-tile-provenance
+   #:chroma-resolve-selection-provenance #:chroma-format-tile-ascii
+   #:chroma-build-edit-intent-packet #:chroma-copy-to-clipboard
+
+   ;; Wave 7 Track 2: Live LCD->SPR/PAL Round-Trip & Closed-Loop Commit Bar (live-roundtrip.lisp)
+   #:chroma-load-sprite-into-editor #:chroma-load-palette-into-editor
+   #:chroma-editor-snapshot-bytes #:chroma-editor-modified-p #:chroma-editor-provenance
+   #:chroma-revert-editor-vram #:chroma-commit-editor-to-patch
+   #:chroma-emit-editor-to-code #:chroma-handoff-editor-to-agent
+   #:ui-chroma-commit-bar
+
+   ;; Wave 7 Track 3: Contextual LCD Selection Action Strip & Cross-Tool Promotions (studio-flows.lisp)
+   #:ui-chroma-selection-bar #:selection-bar-summary #:selection-bar-actions
+   #:chroma-promote-ram-to-data #:chroma-promote-ram-to-watchpoint
+   #:chroma-promote-routine-to-patch #:chroma-promote-routine-to-code
+   #:chroma-rename-symbol-live
+
+   ;; Wave 7 Track 4: Per-ROM Session Persistence, Bookmarks & Provenance MCP (session-store.lisp)
+   #:*chroma-session-dir* #:chroma-session-path-for-rom
+   #:chroma-save-studio-session #:chroma-load-studio-session
+   #:chroma-add-bookmark #:chroma-list-bookmarks #:chroma-remove-bookmark
+   #:register-chroma-provenance-mcp-tools #:unregister-chroma-provenance-mcp-tools))

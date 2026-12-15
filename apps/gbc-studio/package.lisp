@@ -156,4 +156,14 @@
    #:open-chroma #:studio-deck #:gbc-studio-select-deck
 
    ;; Wave 6 HACK Deck & Embedded Workbench Editor helpers (studio-ui.lisp)
-   #:gbc-studio-select-hack-tab #:gbc-studio-send-to-code))
+   #:gbc-studio-select-hack-tab #:gbc-studio-send-to-code
+
+   ;; Wave 7 VRAM Write-Provenance API (protocol.lisp, sameboy-backend.lisp)
+   #:gbc-vram-prov-start #:gbc-vram-prov-stop #:gbc-vram-prov-reset
+   #:gbc-vram-prov-active-p #:gbc-vram-prov-entry #:gbc-vram-prov-record-mock
+
+   ;; Wave 7 Connected Studio UX hooks (studio-ui.lisp)
+   #:gbc-studio-select-make-tab #:gbc-studio-open-sprite-in-spr
+   #:gbc-studio-open-palette-in-pal
+   #:gbc-studio-save-session #:gbc-studio-load-session
+   #:studio-patch-ledger #:studio-bookmarks))

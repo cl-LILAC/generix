@@ -106,6 +106,10 @@ struct gx_gbc_instance {
 
     /* PPU layer visibility mask (GX_GBC_LAYER_BG | OBJ | WINDOW) */
     uint32_t layer_mask;
+
+    /* VRAM Tile Write-Provenance Tracker (2 banks x 384 tiles = 768 slots) */
+    gx_gbc_vram_prov_t vram_prov[GX_GBC_VRAM_TILE_SLOTS];
+    bool               vram_prov_active;
 };
 
 /* -------------------------------------------------------------------------
@@ -474,6 +478,57 @@ static void gx_cdl_record_write(gx_gbc_t *ctx, uint16_t addr)
     }
 }
 
+static void gx_vram_prov_record_write(gx_gbc_t *ctx, GB_gameboy_t *gb, uint16_t addr, uint8_t data)
+{
+    if (!ctx || !gb || gx_boot_rom_mapped(gb)) {
+        return;
+    }
+    if (addr >= 0x8000u && addr < 0x9800u) {
+        uint16_t vbank = gx_active_bank_for_addr(ctx, 0x8000u) & 1u;
+        uint16_t tidx = (uint16_t)((addr - 0x8000u) >> 4);
+        uint32_t slot = (uint32_t)vbank * 384u + (uint32_t)tidx;
+        if (slot < GX_GBC_VRAM_TILE_SLOTS) {
+            const GB_registers_t *regs = GB_get_registers(gb);
+            uint16_t pc = regs ? regs->pc : 0u;
+            ctx->vram_prov[slot].pc       = pc;
+            ctx->vram_prov[slot].rom_bank = gx_active_bank_for_addr(ctx, pc);
+            ctx->vram_prov[slot].dma_src  = 0u;
+            ctx->vram_prov[slot].kind     = (uint8_t)GX_GBC_VRAM_WRITE_CPU;
+            ctx->vram_prov[slot].valid    = 1u;
+        }
+    } else if (addr == 0xFF55u) {
+        uint8_t h1 = GB_safe_read_memory(gb, 0xFF51u);
+        uint8_t h2 = GB_safe_read_memory(gb, 0xFF52u);
+        uint8_t h3 = GB_safe_read_memory(gb, 0xFF53u);
+        uint8_t h4 = GB_safe_read_memory(gb, 0xFF54u);
+        uint16_t src = (uint16_t)(((uint16_t)h1 << 8) | (uint16_t)(h2 & 0xF0u));
+        uint16_t dst = (uint16_t)(0x8000u | (((uint16_t)(h3 & 0x1Fu)) << 8) | (uint16_t)(h4 & 0xF0u));
+        uint32_t blocks = (uint32_t)(data & 0x7Fu) + 1u;
+        uint8_t kind = (data & 0x80u)
+            ? (uint8_t)GX_GBC_VRAM_WRITE_HDMA
+            : (uint8_t)GX_GBC_VRAM_WRITE_GDMA;
+        uint16_t vbank = gx_active_bank_for_addr(ctx, 0x8000u) & 1u;
+        const GB_registers_t *regs = GB_get_registers(gb);
+        uint16_t pc = regs ? regs->pc : 0u;
+        for (uint32_t b = 0; b < blocks; b++) {
+            uint32_t d = (uint32_t)dst + (b << 4);
+            if (d < 0x8000u || d >= 0x9800u) {
+                continue;
+            }
+            uint16_t tidx = (uint16_t)((d - 0x8000u) >> 4);
+            uint32_t slot = (uint32_t)vbank * 384u + (uint32_t)tidx;
+            if (slot < GX_GBC_VRAM_TILE_SLOTS) {
+                uint16_t s = (uint16_t)(src + (uint16_t)(b << 4));
+                ctx->vram_prov[slot].pc       = pc;
+                ctx->vram_prov[slot].rom_bank = gx_active_bank_for_addr(ctx, s);
+                ctx->vram_prov[slot].dma_src  = s;
+                ctx->vram_prov[slot].kind     = kind;
+                ctx->vram_prov[slot].valid    = 1u;
+            }
+        }
+    }
+}
+
 static void gx_exec_cb(GB_gameboy_t *gb, uint16_t address, uint8_t opcode)
 {
     gx_gbc_t *ctx = (gx_gbc_t *)GB_get_user_data(gb);
@@ -552,6 +607,9 @@ static bool gx_write_mem_cb(GB_gameboy_t *gb, uint16_t addr, uint8_t data)
     if (ctx->cdl_active) {
         gx_cdl_record_write(ctx, addr);
     }
+    if (ctx->vram_prov_active) {
+        gx_vram_prov_record_write(ctx, gb, addr, data);
+    }
     if (!ctx->stepping_active || ctx->stop_latched || ctx->wp_write_count == 0) {
         return true;
     }
@@ -586,7 +644,7 @@ static void gx_sync_callbacks(gx_gbc_t *ctx)
     }
     GB_set_execution_callback(ctx->gb, (ctx->bp_count > 0 || ctx->cdl_active) ? gx_exec_cb : NULL);
     GB_set_read_memory_callback(ctx->gb, (ctx->wp_read_count > 0 || ctx->cdl_active) ? gx_read_mem_cb : NULL);
-    GB_set_write_memory_callback(ctx->gb, (ctx->wp_write_count > 0 || ctx->cdl_active) ? gx_write_mem_cb : NULL);
+    GB_set_write_memory_callback(ctx->gb, (ctx->wp_write_count > 0 || ctx->cdl_active || ctx->vram_prov_active) ? gx_write_mem_cb : NULL);
 }
 
 static void gx_apply_layer_mask(gx_gbc_t *ctx)
@@ -760,6 +818,7 @@ int32_t gx_gbc_load_rom(gx_gbc_t *ctx, const char *path)
     }
     GB_reset(ctx->gb);
     gx_cdl_free(ctx);
+    memset(ctx->vram_prov, 0, sizeof(ctx->vram_prov));
     gx_sync_callbacks(ctx);
     gx_apply_layer_mask(ctx);
     ctx->total_cycles = 0;
@@ -778,6 +837,7 @@ int32_t gx_gbc_load_rom_buffer(gx_gbc_t *ctx, const uint8_t *buf, size_t len)
     GB_load_rom_from_buffer(ctx->gb, buf, len);
     GB_reset(ctx->gb);
     gx_cdl_free(ctx);
+    memset(ctx->vram_prov, 0, sizeof(ctx->vram_prov));
     gx_sync_callbacks(ctx);
     gx_apply_layer_mask(ctx);
     ctx->total_cycles = 0;
@@ -813,6 +873,7 @@ void gx_gbc_reset(gx_gbc_t *ctx, int32_t quick)
     } else {
         GB_reset(ctx->gb);
     }
+    memset(ctx->vram_prov, 0, sizeof(ctx->vram_prov));
     gx_apply_layer_mask(ctx);
     ctx->total_cycles = 0;
     ctx->frame_count = 0;
@@ -2165,4 +2226,54 @@ uint32_t gx_gbc_get_layer_mask(gx_gbc_t *ctx)
         return GX_GBC_LAYER_ALL;
     }
     return ctx->layer_mask;
+}
+
+/* -------------------------------------------------------------------------
+ * VRAM Tile Write-Provenance Tracker (Additive ABI v1, Wave 7)
+ * ------------------------------------------------------------------------- */
+
+int32_t gx_gbc_vram_prov_start(gx_gbc_t *ctx)
+{
+    if (!ctx || !ctx->gb) {
+        return -EINVAL;
+    }
+    ctx->vram_prov_active = true;
+    gx_sync_callbacks(ctx);
+    return 0;
+}
+
+void gx_gbc_vram_prov_stop(gx_gbc_t *ctx)
+{
+    if (!ctx) {
+        return;
+    }
+    ctx->vram_prov_active = false;
+    gx_sync_callbacks(ctx);
+}
+
+void gx_gbc_vram_prov_reset(gx_gbc_t *ctx)
+{
+    if (!ctx) {
+        return;
+    }
+    memset(ctx->vram_prov, 0, sizeof(ctx->vram_prov));
+}
+
+int32_t gx_gbc_vram_prov_active(gx_gbc_t *ctx)
+{
+    return (ctx && ctx->vram_prov_active) ? 1 : 0;
+}
+
+int32_t gx_gbc_vram_prov_get(gx_gbc_t *ctx, uint8_t vram_bank, uint16_t tile_idx,
+                             gx_gbc_vram_prov_t *out_entry)
+{
+    if (!ctx || !out_entry) {
+        return -EINVAL;
+    }
+    if (vram_bank > 1u || tile_idx >= 384u) {
+        return -EINVAL;
+    }
+    uint32_t slot = (uint32_t)vram_bank * 384u + (uint32_t)tile_idx;
+    *out_entry = ctx->vram_prov[slot];
+    return ctx->vram_prov[slot].valid ? 1 : 0;
 }
