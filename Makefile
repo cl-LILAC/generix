@@ -269,6 +269,10 @@ test-clipboard-editor: wlroots font pty
 test-motif-theme: wlroots font pty
 	$(TEST_SBCL) --load tests/test-motif-theme.lisp
 
+test-litho-theme: wlroots font pty term
+	$(TEST_SBCL) --load tests/test-litho-theme.lisp
+	$(TEST_PREP) && GENERIX_LITHO_CAPTURE=1 $(TEST_ENV) sbcl --noinform --non-interactive --load tests/test-litho-theme.lisp
+
 test-dogfood-a: wlroots font pty
 	$(TEST_SBCL) --load tests/test-dogfood-a.lisp
 

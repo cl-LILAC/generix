@@ -450,19 +450,41 @@ primary and secondary so MODE becomes primary while keeping the split open."
          (slim (and app (rail-slim-p app)))
          (afn (ui-button-active-fn node))
          (current (and afn (funcall afn)))
+         (hovered (eq node (ui-hovered-node root)))
          (pressed (ui-pressed-p node))
-         (ramp (if (or current (eq node (ui-hovered-node root)))
-                   (theme-active-ramp theme)
-                   (theme-chrome-ramp theme)))
-         (accent (if (and current (rail-button-mode-id node))
-                     (mode-accent-rgba (rail-button-mode-id node) theme)
-                     (theme-chrome-warn-fg theme))))
-    (if current
-        (generix.jewel:jewel-bevel canvas x y w h (bevel-ramp-base ramp) (bevel-ramp-hi ramp)
-                                   (bevel-ramp-lo ramp) :bevel 2 :sunken-p pressed
-                                   :accent-top-rgba accent)
-        (canvas-fill-bevel-rect canvas x y w h (bevel-ramp-base ramp) (bevel-ramp-hi ramp)
-                                (bevel-ramp-lo ramp) :sunken-p pressed))
+         (enabled (ui-enabled-p node))
+         (litho (litho-theme-p theme))
+         (fg
+           (if litho
+               (cond ((not enabled) (theme-disabled-fg theme))
+                     (current (bevel-ramp-fg (theme-active-ramp theme)))
+                     (t (bevel-ramp-fg (theme-chrome-ramp theme))))
+               (let ((ramp (if (or current hovered)
+                               (theme-active-ramp theme)
+                               (theme-chrome-ramp theme))))
+                 (if enabled (bevel-ramp-fg ramp) (bevel-ramp-lo ramp))))))
+    (if litho
+        (progn
+          (canvas-fill-rect canvas x y w h
+                            (cond (current (theme-active-base theme))
+                                  ((or hovered pressed) (theme-surface-2 theme))
+                                  (t (theme-surface-0 theme))))
+          (if current
+              (canvas-fill-rect canvas x y (min 3 w) h (theme-signal-accent theme))
+              (when (> h 1)
+                (canvas-fill-rect canvas x (+ y h -1) w 1 (theme-rule-muted theme)))))
+        (let* ((ramp (if (or current hovered)
+                         (theme-active-ramp theme)
+                         (theme-chrome-ramp theme)))
+               (accent (if (and current (rail-button-mode-id node))
+                           (mode-accent-rgba (rail-button-mode-id node) theme)
+                           (theme-chrome-warn-fg theme))))
+          (if current
+              (generix.jewel:jewel-bevel canvas x y w h (bevel-ramp-base ramp) (bevel-ramp-hi ramp)
+                                         (bevel-ramp-lo ramp) :bevel 2 :sunken-p pressed
+                                         :accent-top-rgba accent)
+              (canvas-fill-bevel-rect canvas x y w h (bevel-ramp-base ramp) (bevel-ramp-hi ramp)
+                                      (bevel-ramp-lo ramp) :sunken-p pressed))))
     (if slim
         (unless (draw-workbench-icon canvas (rail-button-icon node)
                                      (+ x (max 2 (floor (- w +rail-icon-size+) 2)))
@@ -472,15 +494,14 @@ primary and secondary so MODE becomes primary while keeping the split open."
             (when (plusp (length lbl))
               (canvas-draw-text canvas (subseq lbl 0 1) (+ x (max 4 (floor (- w 8) 2)))
                                 (+ y (max 1 (floor (- h 15) 2)))
-                                (bevel-ramp-fg ramp) :font :ui-bold))))
+                                fg :font :ui-bold))))
         (let ((room (if (draw-workbench-icon canvas (rail-button-icon node) (+ x 6)
                                              (+ y (floor (- h +rail-icon-size+) 2))
                                              :size +rail-icon-size+)
                         (+ +rail-icon-size+ 4)
                         0)))
           (canvas-draw-text canvas (ui-label-text node) (+ x 6 room) (+ y (max 1 (floor (- h 15) 2)))
-                            (if (ui-enabled-p node) (bevel-ramp-fg ramp) (bevel-ramp-lo ramp))
-                            :font :ui)))
+                            fg :font :ui)))
     ;; Hardware 5x5 activity LED in upper-right corner when signaled.
     (let ((led (and app (rail-button-mode-id node) (mode-led-rgba app (rail-button-mode-id node)))))
       (when (and led (> w 14) (> h 10))
@@ -494,22 +515,34 @@ primary and secondary so MODE becomes primary while keeping the split open."
 (defclass workbench-header (ui-hstack)
   ((app :initarg :app :initform nil :accessor header-app)))
 (defmethod ui-render ((node workbench-header) canvas theme root)
-  (let* ((ramp (theme-chrome-ramp theme))
-         (x (ui-draw-x node root)) (y (ui-draw-y node root))
-         (w (ui-w node)) (h (ui-h node)))
-    (generix.jewel:jewel-bevel canvas x y w h
-                               (bevel-ramp-base ramp) (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
-                               :bevel 1)
-    (let ((app (header-app node)))
-      (when (and app (> h 4))
-        (canvas-fill-rect canvas x (+ y h -2) w 2 (mode-accent-rgba (workbench-mode app) theme)))))
+  (let ((x (ui-draw-x node root)) (y (ui-draw-y node root))
+        (w (ui-w node)) (h (ui-h node)))
+    (if (litho-theme-p theme)
+        (progn
+          (canvas-fill-rect canvas x y w h (theme-chrome-base theme))
+          (when (> h 1)
+            (canvas-fill-rect canvas x (+ y h -1) w 1 (theme-hairline theme))))
+        (let ((ramp (theme-chrome-ramp theme)))
+          (generix.jewel:jewel-bevel canvas x y w h
+                                     (bevel-ramp-base ramp) (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
+                                     :bevel 1)
+          (let ((app (header-app node)))
+            (when (and app (> h 4))
+              (canvas-fill-rect canvas x (+ y h -2) w 2 (mode-accent-rgba (workbench-mode app) theme)))))))
   (call-next-method))
 
 (defclass mode-rail (ui-vstack) () (:default-initargs :min-w 112 :gap 4 :padding 6))
 (defmethod ui-render ((node mode-rail) canvas theme root)
-  (let ((ramp (theme-chrome-ramp theme)))
-    (canvas-fill-bevel-rect canvas (ui-draw-x node root) (ui-draw-y node root) (ui-w node) (ui-h node)
-                            (bevel-ramp-base ramp) (bevel-ramp-hi ramp) (bevel-ramp-lo ramp) :sunken-p t))
+  (let ((x (ui-draw-x node root)) (y (ui-draw-y node root))
+        (w (ui-w node)) (h (ui-h node)))
+    (if (litho-theme-p theme)
+        (progn
+          (canvas-fill-rect canvas x y w h (theme-surface-0 theme))
+          (when (> w 1)
+            (canvas-fill-rect canvas (+ x w -1) y 1 h (theme-hairline theme))))
+        (let ((ramp (theme-chrome-ramp theme)))
+          (canvas-fill-bevel-rect canvas x y w h
+                                  (bevel-ramp-base ramp) (bevel-ramp-hi ramp) (bevel-ramp-lo ramp) :sunken-p t))))
   (call-next-method))
 
 ;;; Rail toggle button: left-click toggles Hide/Show; right-click cycles Full -> Slim -> Hidden.
@@ -562,16 +595,20 @@ primary and secondary so MODE becomes primary while keeping the split open."
             (w (ui-w node))
             (h (ui-h node)))
         (when (and (plusp w) (plusp h))
-          (if (eq (frame-slot node) (workbench-focused-split app))
-              (let* ((mode (if (eq (frame-slot node) :primary)
-                               (workbench-mode app)
-                               (workbench-split-mode app)))
-                     (accent (mode-accent-rgba mode theme))
-                     (border (bevel-ramp-base (theme-active-ramp theme))))
-                (canvas-stroke-rect canvas x y w h 1 border)
-                (canvas-fill-rect canvas x y w (min 2 h) accent))
-              (canvas-stroke-rect canvas x y w h 1
-                                  (bevel-ramp-lo (theme-chrome-ramp theme)))))))))
+          (if (litho-theme-p theme)
+              (if (eq (frame-slot node) (workbench-focused-split app))
+                  (canvas-stroke-rect canvas x y w h 2 (theme-signal-accent theme))
+                  (canvas-stroke-rect canvas x y w h 1 (theme-rule-muted theme)))
+              (if (eq (frame-slot node) (workbench-focused-split app))
+                  (let* ((mode (if (eq (frame-slot node) :primary)
+                                   (workbench-mode app)
+                                   (workbench-split-mode app)))
+                         (accent (mode-accent-rgba mode theme))
+                         (border (bevel-ramp-base (theme-active-ramp theme))))
+                    (canvas-stroke-rect canvas x y w h 1 border)
+                    (canvas-fill-rect canvas x y w (min 2 h) accent))
+                  (canvas-stroke-rect canvas x y w h 1
+                                      (bevel-ramp-lo (theme-chrome-ramp theme))))))))))
 
 (defmethod ui-handle-pointer :before ((node split-pane-frame) phase x y button mods)
   (declare (ignore x y mods))
@@ -980,14 +1017,39 @@ or toggle split direction between :RIGHT and :BELOW when already open."
             (list (ui-w tabs)))))
 (defmethod ui-render ((node drawer-tabs) canvas theme root)
   (dolist (child (ui-active-children node)) (ui-render child canvas theme root))
-  (loop with x = (ui-draw-x node root) and y = (ui-draw-y node root)
-        for (left right) on (drawer-tab-edges node)
-        for title in (drawer-tab-titles node) for i from 0
-        do (let ((ramp (if (= i (ui-selected-index node)) (theme-active-ramp theme) (theme-chrome-ramp theme))))
-             (with-canvas-clip (canvas (+ x left) y (- right left) 24)
-               (canvas-fill-bevel-rect canvas (+ x left) y (- right left) 24
-                                       (bevel-ramp-base ramp) (bevel-ramp-hi ramp) (bevel-ramp-lo ramp))
-               (canvas-draw-text canvas title (+ x left 4) (+ y 4) (bevel-ramp-fg ramp) :font :ui)))))
+  (let ((litho (litho-theme-p theme))
+        (total-w (ui-w node)))
+    (loop with x = (ui-draw-x node root) and y = (ui-draw-y node root)
+          for (left right) on (drawer-tab-edges node)
+          for title in (drawer-tab-titles node) for i from 0
+          for selected = (= i (ui-selected-index node))
+          for tx = (+ x left)
+          for tw = (- right left)
+          do (with-canvas-clip (canvas tx y tw 24)
+               (if litho
+                   (progn
+                     (canvas-fill-rect canvas tx y tw 24
+                                       (if selected (theme-chrome-base theme) (theme-surface-0 theme)))
+                     (if selected
+                         (progn
+                           (canvas-fill-rect canvas tx y tw 3 (theme-signal-accent theme))
+                           (when (plusp left)
+                             (canvas-fill-rect canvas tx y 1 24 (theme-hairline theme)))
+                           (when (< right total-w)
+                             (canvas-fill-rect canvas (+ tx tw -1) y 1 24 (theme-hairline theme))))
+                         (progn
+                           (canvas-fill-rect canvas tx (+ y 23) tw 1 (theme-hairline theme))
+                           (when (< right total-w)
+                             (canvas-fill-rect canvas (+ tx tw -1) y 1 23 (theme-rule-muted theme)))))
+                     (canvas-draw-text canvas title (+ tx 4) (+ y 5)
+                                       (if selected
+                                           (bevel-ramp-fg (theme-chrome-ramp theme))
+                                           (theme-chrome-muted-fg theme))
+                                       :font :ui))
+                   (let ((ramp (if selected (theme-active-ramp theme) (theme-chrome-ramp theme))))
+                     (canvas-fill-bevel-rect canvas tx y tw 24
+                                             (bevel-ramp-base ramp) (bevel-ramp-hi ramp) (bevel-ramp-lo ramp))
+                     (canvas-draw-text canvas title (+ tx 4) (+ y 4) (bevel-ramp-fg ramp) :font :ui)))))))
 (defmethod ui-handle-pointer ((node drawer-tabs) phase x y button mods)
   (when (and (= button 272) (eq phase :press) (< (- y (ui-y node)) 24))
     (let ((edges (drawer-tab-edges node)) (point (- x (ui-x node))))
@@ -2365,7 +2427,9 @@ One column stays free for the cursor after the last character of a row."
 (defclass rail-divider (ui-node) ())
 (defmethod ui-render ((node rail-divider) canvas theme root)
   (canvas-fill-rect canvas (ui-draw-x node root) (ui-draw-y node root) (ui-w node) 1
-                    (bevel-ramp-lo (theme-chrome-ramp theme))))
+                    (if (litho-theme-p theme)
+                        (theme-hairline theme)
+                        (bevel-ramp-lo (theme-chrome-ramp theme)))))
 
 ;;; Guard toolkit dispatch as well as construction. A custom node may fail only
 ;;; after it receives a real paint or width. Retire that subtree on first error.
@@ -2648,7 +2712,7 @@ One column stays free for the cursor after the last character of a row."
                     (control app 'ui-button :cancel :label "CANCEL" :visible-p nil
                              :on-click (lambda () (when (active-job app) (ev:cancel-job (active-job app)))))
                     (control app 'ui-button :dock :label (if (overlay-p app) "DOCK" "POP OUT")
-                             :hint "Float above Activities or return to tiling"
+                             :hint "Float Workbench above Activities or return to tiling"
                              :on-click (lambda () (if (overlay-p app) (dock-super-workbench nil)
                                                       (pop-out-super-workbench nil))))
                     (control app 'ui-button :drawer :label "DRAWER"

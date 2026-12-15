@@ -875,14 +875,21 @@ Redefinition replaces live trees and preserves the user's layout preferences."
 (defun paint-top-items (canvas fp items)
   (let* ((s (panel-session fp)) (eng (generix.session:session-engine s))
          (theme (active-theme)) (ramp (theme-chrome-ramp theme))
+         (litho-p (litho-theme-p theme))
          (boxes generix.apps:*top-bar-hit-boxes*)
          (x (+ 6 (loop for b in boxes maximize (+ (presentation-box-x b) (presentation-box-w b)))))
          (end (- (canvas-width canvas) 4)) (h (- (canvas-height canvas) 4)))
     (when *compose-top-widgets*
       ;; The old session paints stock controls first. Replace its pixels and
       ;; hit map together when the unified strip owns this upload.
-      (generix.ui:paint-bevel canvas 0 0 (canvas-width canvas) (canvas-height canvas)
-                              (bevel-ramp-base ramp) (bevel-ramp-hi ramp) (bevel-ramp-lo ramp))
+      (let ((cw (canvas-width canvas)) (ch (canvas-height canvas)))
+        (if litho-p
+            (progn
+              (canvas-fill-rect canvas 0 0 cw ch (theme-chrome-base theme))
+              (when (> ch 0)
+                (canvas-fill-rect canvas 0 (1- ch) cw 1 (theme-hairline theme))))
+            (generix.ui:paint-bevel canvas 0 0 cw ch
+                                    (bevel-ramp-base ramp) (bevel-ramp-hi ramp) (bevel-ramp-lo ramp))))
       (when (and (top-cache fp) (generix.session::session-top-bar-dirty-p s))
         (setf (bar-image-revision (top-cache fp)) -1))
       (funcall *compose-top-widgets* canvas fp :engine eng :x 4 :y 2 :width (- end 4) :height h)
@@ -897,19 +904,23 @@ Redefinition replaces live trees and preserves the user's layout preferences."
       (return-from paint-top-items))
     (prepare-bar fp eng :top-strip)
     (when (and items (< x end))
-      (dolist (item items)
+      (loop for (item . tail) on items do
         (let ((w (if (typep item 'bar-widget) (min (- end x) (instrument-width item))
                      (instrument-width item)))
               (anchor x))
           (when (and (plusp w) (<= (+ x w) end))
-            (canvas-fill-rect canvas x 2 w h (bevel-ramp-base ramp))
+            (canvas-fill-rect canvas x 2 w h (if litho-p (theme-chrome-base theme) (bevel-ramp-base ramp)))
             (if (typep item 'bar-widget)
                 (let ((arrow (if (widget-drawer item) (min w 16) 0)))
                   (paint-bar-widget fp item :top-strip canvas x 2 (- w arrow) h 0 0)
                   (when (plusp arrow)
                     (let ((ax (+ x w (- arrow))) (open (eq item (front-panel-open-drawer fp))))
-                      (generix.ui:paint-bevel canvas ax 2 arrow h (bevel-ramp-base ramp)
-                                              (bevel-ramp-hi ramp) (bevel-ramp-lo ramp))
+                      (if litho-p
+                          (progn
+                            (canvas-fill-rect canvas ax 2 arrow h (theme-surface-2 theme))
+                            (canvas-stroke-rect canvas ax 2 arrow h 1 (theme-hairline theme)))
+                          (generix.ui:paint-bevel canvas ax 2 arrow h (bevel-ramp-base ramp)
+                                                  (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)))
                       (canvas-draw-triangle canvas (+ ax (floor arrow 2)) (floor h 2) 3 :down (bevel-ramp-fg ramp))
                       (push (make-presentation-box
                              :x ax :y 2 :w arrow :h h :object item :label (%instrument-doc item)
@@ -925,6 +936,8 @@ Redefinition replaces live trees and preserves the user's layout preferences."
                          :ptype 'presentation-object :action-fn
                          (lambda (hud engine) (declare (ignore hud)) (instrument-handle-click instrument engine fp)))
                         generix.apps:*top-bar-hit-boxes*)))
+            (when (and litho-p tail (< (+ x w 2) end))
+              (canvas-fill-rect canvas (+ x w 1) 4 1 (max 1 (- h 4)) (theme-rule-muted theme)))
             (incf x (+ w 4))))))))
 
 (defmethod backend-upload-texture :before (backend texture-id x y w h sap stride)
@@ -1035,11 +1048,14 @@ Redefinition replaces live trees and preserves the user's layout preferences."
 ;;; ---------------------------------------------------------------------------
 
 (defun paint-instrument-well (canvas x y w h theme)
-  "Paint a sunken hardware instrument bay honoring :ui-chrome-finish with 0 B allocation."
-  (let ((cr (theme-chrome-ramp theme)))
-    (generix.ui:paint-bevel canvas x y w h
-                            (bevel-ramp-sel cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                            :bevel 2 :sunken-p t)))
+  "Paint a sunken hardware instrument bay honoring :ui-chrome-finish with 0 B allocation,
+or flat archival plinth backing under Chroma Lithograph (zero nested 2px bevels)."
+  (if (litho-theme-p theme)
+      (canvas-fill-rect canvas x y w h (theme-chrome-base theme))
+      (let ((cr (theme-chrome-ramp theme)))
+        (generix.ui:paint-bevel canvas x y w h
+                                (bevel-ramp-sel cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                :bevel 2 :sunken-p t))))
 
 (define-panel-instrument :gc-scope
   :width 144
@@ -1047,19 +1063,26 @@ Redefinition replaces live trees and preserves the user's layout preferences."
   :render-fn
   (lambda (inst c x y w h engine fp th)
     (declare (ignore inst))
-    (let ((cr (theme-chrome-ramp th))
-          (gc-b (engine-last-gc-bytes engine)))
+    (let* ((cr (theme-chrome-ramp th))
+           (litho-p (litho-theme-p th))
+           (pad (if litho-p 3 6))
+           (gc-b (engine-last-gc-bytes engine)))
       (paint-instrument-well c x y w h th)
-      (canvas-draw-text c "GC/ARENA" (+ x 6) (+ y 4) (bevel-ramp-fg cr) :font :mono-small)
+      (canvas-draw-text c (if (and litho-p (< w 115)) "GC" "GC/ARENA") (+ x pad) (+ y 4) (bevel-ramp-fg cr) :font :mono-small)
       (let ((gstr (format nil "~DB GC" gc-b)))
-        (canvas-draw-text c gstr (- (+ x w) (measure-text gstr :font :mono-small) 6) (+ y 4)
+        (canvas-draw-text c gstr (- (+ x w) (measure-text gstr :font :mono-small) pad) (+ y 4)
                           (if (zerop gc-b) (theme-chrome-ok-fg th) (theme-chrome-warn-fg th))
                           :font :mono-small))
-      (canvas-draw-sparkline c (+ x 5) (+ y 19) (- w 10) (max 14 (- h 24))
-                             (front-panel-gc-samples fp) 32768
-                             #x0A1014FF #x1A2830FF #x52D17AFF
-                             :secondary-samples (front-panel-arena-samples fp)
-                             :secondary-rgba #xE5B869FF)))
+      (let ((sx (+ x (if litho-p 2 5)))
+            (sw (max 4 (- w (if litho-p 4 10))))
+            (sh (max 14 (- h 24))))
+        (canvas-draw-sparkline c sx (+ y 19) sw sh
+                               (front-panel-gc-samples fp) 32768
+                               #x0A1014FF #x1A2830FF #x52D17AFF
+                               :secondary-samples (front-panel-arena-samples fp)
+                               :secondary-rgba #xE5B869FF)
+        (when litho-p
+          (canvas-stroke-rect c sx (+ y 19) sw sh 1 (theme-hairline th))))))
   :click-fn
   (lambda (inst engine fp)
     (declare (ignore inst fp))
@@ -1072,11 +1095,13 @@ Redefinition replaces live trees and preserves the user's layout preferences."
   (lambda (inst c x y w h engine fp th)
     (declare (ignore inst engine fp))
     (let* ((cr (theme-chrome-ramp th))
+           (litho-p (litho-theme-p th))
+           (pad (if litho-p 3 6))
            (ws (list-workers))
            (bare-w (find-if (lambda (wk) (eq (worker-mode wk) :bare)) ws))
            (lde-w  (find-if (lambda (wk) (eq (worker-mode wk) :generix)) ws)))
       (paint-instrument-well c x y w h th)
-      (canvas-draw-text c "L2 WORKERS" (+ x 6) (+ y 4) (bevel-ramp-fg cr) :font :mono-small)
+      (canvas-draw-text c "L2 WORKERS" (+ x pad) (+ y 4) (bevel-ramp-fg cr) :font :mono-small)
       (flet ((draw-led-row (ry label wk)
                (let* ((st (if wk (worker-status wk) :idle))
                       (lcol (case st
@@ -1089,10 +1114,10 @@ Redefinition replaces live trees and preserves the user's layout preferences."
                               (:busy  "RUN")
                               (:dead  "ERR")
                               (t      "OFF"))))
-                 (canvas-fill-rect c (+ x 7) (+ ry 3) 9 9 #x0E1216FF)
-                 (canvas-fill-rect c (+ x 8) (+ ry 4) 7 7 lcol)
-                 (canvas-draw-text c label (+ x 20) ry (bevel-ramp-fg cr) :font :mono-small)
-                 (canvas-draw-text c stxt (- (+ x w) 28) ry (bevel-ramp-fg cr) :font :mono-small))))
+                 (canvas-fill-rect c (+ x (if litho-p 3 7)) (+ ry 3) 9 9 #x0E1216FF)
+                 (canvas-fill-rect c (+ x (if litho-p 4 8)) (+ ry 4) 7 7 lcol)
+                 (canvas-draw-text c label (+ x (if litho-p 16 20)) ry (bevel-ramp-fg cr) :font :mono-small)
+                 (canvas-draw-text c stxt (- (+ x w) (if litho-p 24 28)) ry (bevel-ramp-fg cr) :font :mono-small))))
         (draw-led-row (+ y 20) ":BARE" bare-w)
         (draw-led-row (+ y 36) ":LISP" lde-w))))
   :click-fn
@@ -1110,14 +1135,16 @@ Redefinition replaces live trees and preserves the user's layout preferences."
   :render-fn
   (lambda (inst c x y w h engine fp th)
     (declare (ignore inst engine fp))
-    (let ((cr (theme-chrome-ramp th)))
+    (let* ((cr (theme-chrome-ramp th))
+           (litho-p (litho-theme-p th))
+           (pad (if litho-p 3 6)))
       (paint-instrument-well c x y w h th)
       (multiple-value-bind (blocked working idle prompts link) (generix.side2:side2-agent-summary)
         (let ((link-text (case link
                            (:connected "LINK") (:connecting "DIAL") (:version-mismatch "VER!")
                            (:none "OFF") (:unavailable "N/A") (t "DOWN"))))
-          (canvas-draw-text c "SIDE2" (+ x 6) (+ y 4) (bevel-ramp-fg cr) :font :mono-small)
-          (canvas-draw-text c link-text (- (+ x w) (measure-text link-text :font :mono-small) 6)
+          (canvas-draw-text c "SIDE2" (+ x pad) (+ y 4) (bevel-ramp-fg cr) :font :mono-small)
+          (canvas-draw-text c link-text (- (+ x w) (measure-text link-text :font :mono-small) pad)
                             (+ y 4)
                             (case link
                               (:connected (theme-chrome-ok-fg th))
@@ -1127,9 +1154,9 @@ Redefinition replaces live trees and preserves the user's layout preferences."
         (flet ((led (lx ly label count lit)
                  (canvas-fill-rect c lx (+ ly 3) 9 9 #x0E1216FF)
                  (canvas-fill-rect c (+ lx 1) (+ ly 4) 7 7 (if (plusp count) lit #x4E5A66FF))
-                 (canvas-draw-text c (format nil "~A ~D" label (min count 99)) (+ lx 13) ly
+                 (canvas-draw-text c (format nil "~A ~D" label (min count 99)) (+ lx (if litho-p 12 13)) ly
                                    (bevel-ramp-fg cr) :font :mono-small)))
-          (let ((left (+ x 7)) (right (+ x 7 (floor w 2))))
+          (let ((left (+ x (if litho-p 3 7))) (right (+ x (if litho-p 3 7) (floor w 2))))
             (led left (+ y 20) "BLK" blocked #xF25567FF)
             (led right (+ y 20) "RUN" working #xF5B942FF)
             (led left (+ y 36) "ASK" prompts #xF25567FF)
@@ -1146,19 +1173,30 @@ Redefinition replaces live trees and preserves the user's layout preferences."
   (lambda (inst c x y w h engine fp th)
     (declare (ignore inst fp))
     (let* ((cr (theme-chrome-ramp th))
+           (litho-p (litho-theme-p th))
+           (pad (if litho-p 3 6))
            (hook (engine-layout-hook engine))
            (tripped (guarded-hook-tripped-p hook))
            (fcnt (guarded-hook-fault-count hook))
-           (lamp-bg (if tripped (theme-err-bg th) (theme-ok-bg th)))
-           (lamp-fg (if tripped (theme-err-fg th) (theme-ok-fg th))))
+           (lamp-bg (cond (litho-p (if tripped #x6B2219FF #x193524FF))
+                          (tripped (theme-err-bg th))
+                          (t (theme-ok-bg th))))
+           (lamp-fg (cond (litho-p (if tripped #xFFD37AFF #x7EE29FFF))
+                          (tripped (theme-err-fg th))
+                          (t (theme-ok-fg th))))
+           (lamp-border (if litho-p
+                            (if tripped (theme-signal-accent th) (theme-hairline th))
+                            lamp-fg)))
       (paint-instrument-well c x y w h th)
-      (canvas-draw-text c "HOOK GUARD" (+ x 6) (+ y 4) (bevel-ramp-fg cr) :font :mono-small)
-      (canvas-fill-rect c (+ x 7) (+ y 20) (- w 14) 20 lamp-bg)
-      (canvas-stroke-rect c (+ x 7) (+ y 20) (- w 14) 20 1 lamp-fg)
-      (canvas-draw-text c (if tripped "FAULT!" "HOOK: OK")
-                        (+ x (if tripped 26 20)) (+ y 24)
-                        lamp-fg :font :mono-small)
-      (canvas-draw-text c (format nil "~D faults" fcnt) (+ x 24) (+ y 43)
+      (canvas-draw-text c "HOOK GUARD" (+ x pad) (+ y 4) (bevel-ramp-fg cr) :font :mono-small)
+      (let ((bx (+ x (if litho-p 3 7)))
+            (bw (max 8 (- w (if litho-p 6 14)))))
+        (canvas-fill-rect c bx (+ y 20) bw 20 lamp-bg)
+        (canvas-stroke-rect c bx (+ y 20) bw 20 1 lamp-border)
+        (canvas-draw-text c (if tripped "FAULT!" "HOOK: OK")
+                          (+ x (if tripped (if litho-p 22 26) (if litho-p 16 20))) (+ y 24)
+                          lamp-fg :font :mono-small))
+      (canvas-draw-text c (format nil "~D faults" fcnt) (+ x (if litho-p 20 24)) (+ y 43)
                         (bevel-ramp-fg cr) :font :mono-small)))
   :click-fn
   (lambda (inst engine fp)
@@ -1228,24 +1266,30 @@ When NIL, invokes TOGGLE-CALENDAR / OPEN-CALENDAR if registered, or cycles layou
 (defun render-clock-face (canvas x y w h theme time-str
                           &key subtitle top-label bottom-label sunken-well-p)
   "Shared finish-aware, 7-theme high-contrast clock face renderer for :CLOCK and :CLOCK-DISPLAY."
-  (let ((cr (theme-chrome-ramp theme)))
+  (let ((cr (theme-chrome-ramp theme))
+        (litho-p (litho-theme-p theme)))
     (if sunken-well-p
-        (progn
-          (generix.ui:paint-bevel canvas x y w h
-                                  (theme-well-base theme) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                                  :bevel 1 :sunken-p t)
-          (canvas-draw-text canvas time-str (+ x 5) (+ y (if (> h 34) 8 2))
-                            (theme-well-fg theme) :font :mono-bold)
+        (let ((pad (if litho-p 3 5)))
+          (if litho-p
+              (canvas-fill-rect canvas x y w h (theme-chrome-base theme))
+              (generix.ui:paint-bevel canvas x y w h
+                                      (theme-well-base theme) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                      :bevel 1 :sunken-p t))
+          (canvas-draw-text canvas time-str (+ x pad) (+ y (if (> h 34) 8 2))
+                            (if litho-p (bevel-ramp-fg cr) (theme-well-fg theme)) :font :mono-bold)
           (when (and subtitle (> h 34))
-            (canvas-draw-text canvas subtitle (+ x 5) (+ y 28)
-                              (theme-syn-num theme) :font :ui-small)))
+            (canvas-draw-text canvas subtitle (+ x pad) (+ y 28)
+                              (if litho-p (theme-chrome-muted-fg theme) (theme-syn-num theme))
+                              :font :ui-small)))
         (let ((fg (bevel-ramp-fg cr)))
           (paint-instrument-well canvas x y w h theme)
           (when top-label
-            (canvas-draw-text canvas top-label (+ x 8) (+ y 4) fg :font :mono-small))
-          (canvas-draw-text canvas time-str (+ x 24) (+ y 20) fg :font :mono-bold)
+            (canvas-draw-text canvas top-label (+ x (if litho-p 4 8)) (+ y 4)
+                              (if litho-p (theme-chrome-muted-fg theme) fg) :font :mono-small))
+          (canvas-draw-text canvas time-str (+ x (if litho-p 20 24)) (+ y 20) fg :font :mono-bold)
           (when bottom-label
-            (canvas-draw-text canvas bottom-label (+ x 16) (+ y 39) fg :font :mono-small))))))
+            (canvas-draw-text canvas bottom-label (+ x (if litho-p 14 16)) (+ y 39)
+                              (if litho-p (theme-chrome-accent-fg theme) fg) :font :mono-small))))))
 
 (define-panel-instrument :clock-display
   :width 108
@@ -1393,20 +1437,24 @@ thread: returns cached values immediately and refreshes on a single-flight backg
     (multiple-value-bind (pct muted) (audio-get-state :async t)
       (let* ((cr (theme-chrome-ramp th))
              (ar (theme-active-ramp th))
-             (bar-x (+ x 6))
+             (litho-p (litho-theme-p th))
+             (pad (if litho-p 3 6))
+             (bar-x (+ x pad))
              (bar-y (+ y 24))
-             (bar-w (- w 12))
+             (bar-w (max 6 (- w (* 2 pad))))
              (bar-h 14)
              (fill-w (truncate (* (min 100 pct) (- bar-w 2)) 100)))
         (paint-instrument-well c x y w h th)
-        (canvas-draw-text c "AUDIO" (+ x 6) (+ y 4) (bevel-ramp-fg cr) :font :mono-small)
-        (canvas-fill-rect c bar-x bar-y bar-w bar-h #x0E1216FF)
+        (canvas-draw-text c "AUDIO" (+ x pad) (+ y 4) (bevel-ramp-fg cr) :font :mono-small)
+        (canvas-fill-rect c bar-x bar-y bar-w bar-h (if litho-p (theme-surface-0 th) #x0E1216FF))
         (when (> fill-w 0)
           (canvas-fill-rect c (+ bar-x 1) (+ bar-y 1) fill-w (- bar-h 2)
-                            (if muted #x6A5058FF (bevel-ramp-base ar))))
-        (canvas-stroke-rect c bar-x bar-y bar-w bar-h 1 (bevel-ramp-lo cr))
+                            (cond (litho-p (if muted (theme-rule-muted th) (theme-signal-accent th)))
+                                  (muted #x6A5058FF)
+                                  (t (bevel-ramp-base ar)))))
+        (canvas-stroke-rect c bar-x bar-y bar-w bar-h 1 (if litho-p (theme-hairline th) (bevel-ramp-lo cr)))
         (let ((lbl (if muted "MUTE" (format nil "~D%" pct))))
-          (canvas-draw-text c lbl (+ x (max 6 (truncate (- w (measure-text lbl :font :mono-small)) 2)))
+          (canvas-draw-text c lbl (+ x (max pad (truncate (- w (measure-text lbl :font :mono-small)) 2)))
                             (+ y 42)
                             (if muted (theme-chrome-warn-fg th) (bevel-ramp-fg cr))
                             :font :mono-small)))))
@@ -1511,14 +1559,16 @@ immediately and refreshes on a single-flight background thread."
   (lambda (inst c x y w h engine fp th)
     (declare (ignore inst engine fp))
     (multiple-value-bind (lbl up-p) (network-get-state :async t)
-      (let ((cr (theme-chrome-ramp th)))
+      (let ((cr (theme-chrome-ramp th))
+            (litho-p (litho-theme-p th)))
         (paint-instrument-well c x y w h th)
-        (canvas-draw-text c "NET" (+ x 6) (+ y 4) (bevel-ramp-fg cr) :font :mono-small)
-        (canvas-fill-rect c (+ x 8) (+ y 24) 10 10 #x0E1216FF)
-        (canvas-fill-rect c (+ x 9) (+ y 25) 8 8 (if up-p #x52D17AFF #xF25567FF))
-        (canvas-draw-text c lbl (+ x 24) (+ y 23) (bevel-ramp-fg cr) :font :mono-bold)
-        (canvas-draw-text c (if up-p "LINK" "DOWN") (+ x 14) (+ y 42)
-                          (if up-p (theme-chrome-ok-fg th) (theme-chrome-warn-fg th)) :font :mono-small))))
+        (canvas-draw-text c "NET" (+ x (if litho-p 3 6)) (+ y 4) (bevel-ramp-fg cr) :font :mono-small)
+        (canvas-fill-rect c (+ x (if litho-p 4 8)) (+ y 24) 10 10 #x0E1216FF)
+        (canvas-fill-rect c (+ x (if litho-p 5 9)) (+ y 25) 8 8 (if up-p #x52D17AFF #xF25567FF))
+        (canvas-draw-text c lbl (+ x (if litho-p 20 24)) (+ y 23) (bevel-ramp-fg cr) :font :mono-bold)
+        (canvas-draw-text c (if up-p "LINK" "DOWN") (+ x (if litho-p 12 14)) (+ y 42)
+                          (if up-p (theme-chrome-ok-fg th) (theme-chrome-warn-fg th))
+                          :font :mono-small))))
   :click-fn
   (lambda (inst engine fp)
     (declare (ignore inst engine))
@@ -1606,23 +1656,27 @@ immediately and refreshes on a single-flight background thread."
   (lambda (inst c x y w h engine fp th)
     (declare (ignore inst engine fp))
     (multiple-value-bind (pct st) (battery-get-state :async t)
-      (let ((cr (theme-chrome-ramp th)))
+      (let* ((cr (theme-chrome-ramp th))
+             (litho-p (litho-theme-p th))
+             (pad (if litho-p 3 6)))
         (paint-instrument-well c x y w h th)
-        (canvas-draw-text c "PWR" (+ x 6) (+ y 4) (bevel-ramp-fg cr) :font :mono-small)
+        (canvas-draw-text c "PWR" (+ x pad) (+ y 4) (bevel-ramp-fg cr) :font :mono-small)
         (if pct
-            (let* ((bx (+ x 6)) (by (+ y 22)) (bw (- w 12)) (bh 13)
+            (let* ((bx (+ x pad)) (by (+ y 22)) (bw (max 6 (- w (* 2 pad)))) (bh 13)
                    (fw (truncate (* pct (- bw 2)) 100))
                    (fcol (cond ((<= pct 20) #xF25567FF)
                                ((string= st "CHG") #x52D17AFF)
                                (t #xE5B869FF))))
-              (canvas-fill-rect c bx by bw bh #x0E1216FF)
+              (canvas-fill-rect c bx by bw bh (if litho-p (theme-surface-0 th) #x0E1216FF))
               (when (> fw 0) (canvas-fill-rect c (+ bx 1) (+ by 1) fw (- bh 2) fcol))
-              (canvas-stroke-rect c bx by bw bh 1 (bevel-ramp-lo cr))
-              (canvas-draw-text c (format nil "~D% ~A" pct st) (+ x 8) (+ y 41)
+              (canvas-stroke-rect c bx by bw bh 1 (if litho-p (theme-hairline th) (bevel-ramp-lo cr)))
+              (canvas-draw-text c (format nil "~D% ~A" pct st) (+ x (if litho-p 4 8)) (+ y 41)
                                 (bevel-ramp-fg cr) :font :mono-small))
             (progn
-              (canvas-draw-text c "AC OK" (+ x 14) (+ y 23) (theme-chrome-ok-fg th) :font :mono-bold)
-              (canvas-draw-text c "DESK" (+ x 18) (+ y 41) (bevel-ramp-fg cr) :font :mono-small))))))
+              (canvas-draw-text c "AC OK" (+ x (if litho-p 11 14)) (+ y 23)
+                                (theme-chrome-ok-fg th) :font :mono-bold)
+              (canvas-draw-text c "DESK" (+ x (if litho-p 15 18)) (+ y 41)
+                                (bevel-ramp-fg cr) :font :mono-small))))))
   :click-fn
   (lambda (inst engine fp)
     (declare (ignore inst engine))
@@ -1639,7 +1693,9 @@ immediately and refreshes on a single-flight background thread."
 (defvar *bar-screen-y* 0)
 
 (defun paint-workbench-bay (canvas fp x width main-h th &optional (y 5))
-  (let ((cr (theme-chrome-ramp th)) (screen-x *bar-screen-x*))
+  (let ((cr (theme-chrome-ramp th))
+        (litho-p (litho-theme-p th))
+        (screen-x *bar-screen-x*))
     ;; Workbench and its editor drawer share a single bay.
     (let* ((dkey :editor) (glyph "λ") (title "Workbench")
            (cmd-sym 'generix.workbench::toggle-super-workbench)
@@ -1648,12 +1704,23 @@ immediately and refreshes on a single-flight background thread."
            (open-p (eq (front-panel-open-drawer fp) dkey))
            (ax (+ screen-x x)))
       ;; Pop-up drawer trigger arrow (^)
-      (generix.ui:paint-bevel canvas x y slot-w arr-h
-                              (if open-p (bevel-ramp-sel cr) (bevel-ramp-base cr))
-                              (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                              :bevel 1 :sunken-p open-p)
-      (canvas-draw-triangle canvas (+ x (truncate slot-w 2)) (+ y (truncate arr-h 2))
-                            3 :up (bevel-ramp-fg cr))
+      (if litho-p
+          (let ((ar (theme-active-ramp th)))
+            (canvas-fill-rect canvas x y slot-w arr-h
+                              (if open-p (theme-active-base th) (theme-surface-2 th)))
+            (canvas-stroke-rect canvas x y slot-w arr-h 1 (theme-hairline th))
+            (when open-p
+              (canvas-fill-rect canvas (+ x 1) (+ y arr-h -2) (max 0 (- slot-w 2)) 1
+                                (theme-signal-accent th)))
+            (canvas-draw-triangle canvas (+ x (truncate slot-w 2)) (+ y (truncate arr-h 2))
+                                  3 :up (if open-p (bevel-ramp-fg ar) (bevel-ramp-fg cr))))
+          (progn
+            (generix.ui:paint-bevel canvas x y slot-w arr-h
+                                    (if open-p (bevel-ramp-sel cr) (bevel-ramp-base cr))
+                                    (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                    :bevel 1 :sunken-p open-p)
+            (canvas-draw-triangle canvas (+ x (truncate slot-w 2)) (+ y (truncate arr-h 2))
+                                  3 :up (bevel-ramp-fg cr))))
       (funcall *record-box* x y slot-w arr-h (list :drawer dkey) 'presentation-object
            (format nil "[DRAWER:~A]" dkey)
            (lambda (hh e)
@@ -1662,16 +1729,25 @@ immediately and refreshes on a single-flight background thread."
       ;; Main launcher tile
       (let ((ty (+ y arr-h 2))
             (th-h (- main-h arr-h 12)))
-        (generix.ui:paint-bevel canvas x ty slot-w th-h
-                                (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                                :bevel 2)
+        (if litho-p
+            (progn
+              (canvas-fill-rect canvas x ty slot-w th-h (theme-surface-2 th))
+              (canvas-stroke-rect canvas x ty slot-w th-h 1 (theme-hairline th))
+              (when (and (> slot-w 6) (> th-h 4))
+                (canvas-fill-rect canvas (+ x 1) (+ ty 1) 3 (- th-h 2) (theme-active-base th))))
+            (generix.ui:paint-bevel canvas x ty slot-w th-h
+                                    (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                    :bevel 2))
         (let* ((tw (measure-text title :font :ui-small))
                (beside (>= width (+ tw 34)))
-               (ix (if beside (+ x 4) (+ x (floor (- width 24) 2))))
+               (ix (if beside (+ x (if litho-p 6 4)) (+ x (floor (- width 24) 2))))
                (iy (if beside (+ ty (floor (- th-h 24) 2)) (+ ty 2))))
           (unless (generix.ui:draw-icon canvas :workbench ix iy 24)
-            (canvas-draw-text canvas glyph (+ ix 6) (+ iy 3) (theme-chrome-accent-fg th) :font :mono-bold))
-          (canvas-draw-text canvas title (if beside (+ ix 28) (+ x (max 2 (floor (- width tw) 2))))
+            (canvas-draw-text canvas glyph (+ ix 6) (+ iy 3)
+                              (if litho-p (theme-active-base th) (theme-chrome-accent-fg th))
+                              :font :mono-bold))
+          (canvas-draw-text canvas title
+                            (if beside (+ ix (if litho-p 26 28)) (+ x (max 2 (floor (- width tw) 2))))
                             (if beside (+ ty (floor (- th-h 12) 2)) (+ ty 27))
                             (bevel-ramp-fg cr) :font :ui-small))
         (funcall *record-box* x ty slot-w th-h (find-command cmd-sym) 'desktop-command
@@ -1688,7 +1764,8 @@ immediately and refreshes on a single-flight background thread."
 (defun paint-activities-bay (canvas fp x width main-h th &optional (y 5))
   (let* ((engine (widget-engine fp)) (cur-act (engine-active-activity engine))
          (all-wins (engine-list-all-active-surfaces engine))
-         (ar (theme-active-ramp th)) (cr (theme-chrome-ramp th)))
+         (ar (theme-active-ramp th)) (cr (theme-chrome-ramp th))
+         (litho-p (litho-theme-p th)))
     ;; Center 2x2 Physical Activity Rocker Switch Bay
     (let* ((bay-w width)
            (bay-h (- main-h 10))
@@ -1700,14 +1777,22 @@ immediately and refreshes on a single-flight background thread."
            (acts (nthcdr (* 4 page) activities))
            (sw-w (truncate (- bay-w 14 (if (> pages 1) 22 0)) 2))
            (sw-h (truncate (- bay-h 12) 2)))
-      (generix.ui:paint-bevel canvas x y bay-w bay-h
-                              (bevel-ramp-sel cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                              :bevel 2 :sunken-p t)
+      (if litho-p
+          (progn
+            (canvas-fill-rect canvas x y bay-w bay-h (theme-surface-0 th))
+            (canvas-stroke-rect canvas x y bay-w bay-h 1 (theme-rule-muted th)))
+          (generix.ui:paint-bevel canvas x y bay-w bay-h
+                                  (bevel-ramp-sel cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                  :bevel 2 :sunken-p t))
       (setf (activity-page fp) page (last-active fp) cur-act)
       (when (> pages 1)
         (let ((px (+ x bay-w -24)))
-          (generix.ui:paint-bevel canvas px (+ y 4) 19 (- bay-h 8)
-                                  (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr))
+          (if litho-p
+              (progn
+                (canvas-fill-rect canvas px (+ y 4) 19 (- bay-h 8) (theme-surface-2 th))
+                (canvas-stroke-rect canvas px (+ y 4) 19 (- bay-h 8) 1 (theme-hairline th)))
+              (generix.ui:paint-bevel canvas px (+ y 4) 19 (- bay-h 8)
+                                      (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)))
           (canvas-draw-text canvas ">" (+ px 5) (+ y -5 (truncate main-h 2)) (bevel-ramp-fg cr))
           (funcall *record-box* px (+ y 4) 19 (- bay-h 8) 'activity-pages 'presentation-object "Next activity page"
                (lambda (hud engine)
@@ -1724,9 +1809,16 @@ immediately and refreshes on a single-flight background thread."
                      (cnt (count act all-wins :key #'surface-entry-activity))
                      (lbl (format nil "~S(~D)" act cnt))
                      (r (if active-p ar cr)))
-                (generix.ui:paint-bevel canvas sx sy sw-w sw-h
-                                        (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r)
-                                        :bevel 2 :sunken-p active-p)
+                (if litho-p
+                    (progn
+                      (canvas-fill-rect canvas sx sy sw-w sw-h
+                                        (if active-p (theme-active-base th) (theme-surface-2 th)))
+                      (canvas-stroke-rect canvas sx sy sw-w sw-h 1 (theme-hairline th))
+                      (when (and active-p (>= sw-h 6))
+                        (canvas-fill-rect canvas sx (+ sy sw-h -2) sw-w 2 (theme-signal-accent th))))
+                    (generix.ui:paint-bevel canvas sx sy sw-w sw-h
+                                            (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r)
+                                            :bevel 2 :sunken-p active-p))
                 (canvas-fill-rect canvas (+ sx 4) (+ sy (floor (- sw-h 5) 2)) 5 5
                                   (activity-jewel act th active-p))
                 (with-canvas-clip (canvas (+ sx 11) sy (- sw-w 13) sw-h)
@@ -1744,13 +1836,18 @@ immediately and refreshes on a single-flight background thread."
 
 (defun paint-instrument-bay (inst canvas fp x iw main-h th &optional (y 5))
   (let ((cr (theme-chrome-ramp th)) (engine (widget-engine fp))
+        (litho-p (litho-theme-p th))
         (screen-x *bar-screen-x*) (screen-y *bar-screen-y*))
     (if (typep inst 'bar-widget)
         (let* ((drawer (widget-drawer inst)) (dy (if drawer 14 0))
                (anchor (+ screen-x x)))
           (when drawer
-            (generix.ui:paint-bevel canvas x y iw dy (bevel-ramp-base cr)
-                                    (bevel-ramp-hi cr) (bevel-ramp-lo cr))
+            (if litho-p
+                (progn
+                  (canvas-fill-rect canvas x y iw dy (theme-surface-2 th))
+                  (canvas-stroke-rect canvas x y iw dy 1 (theme-hairline th)))
+                (generix.ui:paint-bevel canvas x y iw dy (bevel-ramp-base cr)
+                                        (bevel-ramp-hi cr) (bevel-ramp-lo cr)))
             (canvas-draw-triangle canvas (+ x (floor iw 2)) (+ y 7) 3 :up (bevel-ramp-fg cr))
             (funcall *record-box* x y iw dy (list :drawer (instrument-name inst)) 'presentation-object
                  (%instrument-doc inst)
@@ -1769,6 +1866,72 @@ immediately and refreshes on a single-flight background thread."
                    (front-panel-close-drawers fp)
                    (instrument-handle-click cur-inst e fp))))))))
 
+(defun %paint-litho-wholine (canvas fp w my doc-h th)
+  "Render the full-bleed two-half Genera Wholine footer strip for LITHO-THEME with 0 B GC."
+  (let* ((bg (theme-wholine-bg th))
+         (fg (theme-wholine-fg th))
+         (dim (theme-wholine-dim th))
+         (sig (theme-signal-accent th))
+         (raw-obj (or (front-panel-mouse-doc-obj fp) ""))
+         (max-obj-w (max 80 (min 340 (floor (* w 42) 100))))
+         (obj-w (min max-obj-w (measure-text raw-obj :font :mono-bold)))
+         (obj-x (max 240 (- w obj-w 12)))
+         (sep-x (- obj-x 16))
+         (left-clip-w (max 0 (- sep-x 18)))
+         (text-y (+ my 6))
+         (box-y (+ my 4))
+         (box-h 16))
+    ;; Full-bleed dark-ink Wholine strip + 1px top structural ink rule
+    (canvas-fill-rect canvas 0 my w doc-h bg)
+    (canvas-fill-rect canvas 0 my w 1 (theme-hairline th))
+    ;; Left half: boxed keycap badges (L / M / R) + hints, or modal rename/probe strip
+    (when (plusp left-clip-w)
+      (with-canvas-clip (canvas 10 (+ my 1) left-clip-w (- doc-h 2))
+        (cond
+          ((rename-target fp)
+           (let ((cx 10))
+             (canvas-fill-rect canvas cx box-y 30 box-h sig)
+             (canvas-draw-text canvas "REN" (+ cx 4) (+ my 5) bg :font :mono-bold)
+             (incf cx 36)
+             (let ((aname (string (activity-name (rename-target fp))))
+                   (rtxt (rename-text fp)))
+               (canvas-draw-text canvas aname cx text-y fg :font :mono-bold)
+               (incf cx (+ (measure-text aname :font :mono-bold) 4))
+               (canvas-draw-text canvas ":" cx text-y dim :font :mono-small)
+               (incf cx 10)
+               (canvas-draw-text canvas rtxt cx text-y fg :font :mono-small)
+               (incf cx (measure-text rtxt :font :mono-small))
+               (canvas-draw-text canvas "_   Enter: save / Esc: cancel" cx text-y dim :font :mono-small))))
+          ((and (panel-session fp)
+                (generix.overlay:hud-probe-mode-p (generix.session:session-hud (panel-session fp))))
+           (canvas-fill-rect canvas 10 box-y 46 box-h sig)
+           (canvas-draw-text canvas "PROBE" 14 (+ my 5) bg :font :mono-bold)
+           (canvas-draw-text canvas "Click an object to inspect   Esc to cancel"
+                             64 text-y fg :font :mono-small))
+          (t
+           (let ((cx 10))
+             (flet ((draw-keycap-hint (key hint)
+                      (when (and hint (< cx (- sep-x 24)))
+                        (let* ((bw 16)
+                               (kw (measure-text key :font :mono-bold))
+                               (kx (+ cx (max 2 (floor (- bw kw) 2)))))
+                          (canvas-stroke-rect canvas cx box-y bw box-h 1 dim)
+                          (canvas-draw-text canvas key kx (+ my 5) fg :font :mono-bold)
+                          (incf cx (+ bw 6))
+                          (canvas-draw-text canvas hint cx text-y fg :font :mono-small)
+                          (incf cx (+ (measure-text hint :font :mono-small) 14))))))
+               (draw-keycap-hint "L" (front-panel-mouse-doc-left fp))
+               (draw-keycap-hint "M" (front-panel-mouse-doc-mid fp))
+               (draw-keycap-hint "R" (front-panel-mouse-doc-right fp))))))))
+    ;; Right half: clean vertical | separator + signal accent pip + bold hovered object label
+    (when (> sep-x 16)
+      (canvas-fill-rect canvas sep-x (+ my 4) 1 (max 4 (- doc-h 8)) dim)
+      (canvas-fill-rect canvas (+ sep-x 6) (+ my 10) 4 4 sig))
+    (let ((obj-clip-w (max 0 (- w obj-x 8))))
+      (when (plusp obj-clip-w)
+        (with-canvas-clip (canvas obj-x (+ my 1) obj-clip-w (- doc-h 2))
+          (canvas-draw-text canvas raw-obj obj-x (+ my 5) fg :font :mono-bold))))))
+
 (defun paint-front-panel (canvas engine fp screen-x screen-y)
   "Render the centered bottom CDE Front Panel + extensible hardware instruments +
 integrated Genera Mouse-Documentation Strip into CANVAS."
@@ -1776,6 +1939,7 @@ integrated Genera Mouse-Documentation Strip into CANVAS."
          (h (canvas-height canvas))
          (th (active-theme))
          (cr (theme-chrome-ramp th))
+         (litho-p (litho-theme-p th))
          (doc-h 24)
          (main-h (- h doc-h))
          (boxes '())
@@ -1785,21 +1949,34 @@ integrated Genera Mouse-Documentation Strip into CANVAS."
                                           :w bw :h bh
                                           :object obj :ptype ptype :label lbl :action-fn fn)
                    boxes))
-           (draw-handle (hx)
-             (generix.ui:paint-bevel canvas hx 6 12 (- main-h 12)
-                                     (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                                     :bevel 2)
-             (dolist (gy (list 14 (truncate main-h 2) (- main-h 18)))
-               (canvas-draw-groove canvas (+ hx 3) gy 6 :orientation :horizontal
-                                   :hi-rgba (bevel-ramp-hi cr) :lo-rgba (bevel-ramp-lo cr)))))
-      ;; Outer dark outline + 2px raised Motif panel body
-      (canvas-fill-rect canvas 0 0 w h (theme-hairline th))
-      (generix.ui:paint-bevel canvas 1 1 (- w 2) (- h 2)
-                              (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                              :bevel 2)
+           (draw-handle (hx side)
+             (if litho-p
+                 (progn
+                   (canvas-fill-stipple-rect canvas hx 6 12 (- main-h 12)
+                                             (theme-chrome-base th) (theme-rule-muted th)
+                                             :step 6 :stripe-w 2)
+                   (canvas-fill-rect canvas (if (eq side :left) (+ hx 15) (- hx 2))
+                                     5 1 (max 1 (- main-h 10)) (theme-rule-muted th)))
+                 (progn
+                   (generix.ui:paint-bevel canvas hx 6 12 (- main-h 12)
+                                           (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                           :bevel 2)
+                   (dolist (gy (list 14 (truncate main-h 2) (- main-h 18)))
+                     (canvas-draw-groove canvas (+ hx 3) gy 6 :orientation :horizontal
+                                         :hi-rgba (bevel-ramp-hi cr) :lo-rgba (bevel-ramp-lo cr)))))))
+      ;; Outer frame + panel body
+      (if litho-p
+          (progn
+            (canvas-fill-rect canvas 0 0 w h (theme-chrome-base th))
+            (canvas-fill-rect canvas 0 0 w 2 (theme-hairline th)))
+          (progn
+            (canvas-fill-rect canvas 0 0 w h (theme-hairline th))
+            (generix.ui:paint-bevel canvas 1 1 (- w 2) (- h 2)
+                                    (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                    :bevel 2)))
 
       ;; Left sculpted handle
-      (draw-handle x)
+      (draw-handle x :left)
       (incf x 18)
 
       (prepare-bar fp engine :front-panel)
@@ -1808,51 +1985,60 @@ integrated Genera Mouse-Documentation Strip into CANVAS."
             (funcall *compose-front-widgets* canvas x 5 (max 0 (- w x 22)) (- main-h 10) th fp)
             (progn
               (paint-workbench-bay canvas fp x 76 main-h th)
+              (when litho-p
+                (canvas-fill-rect canvas (+ x 82) 8 1 (max 1 (- main-h 16)) (theme-rule-muted th)))
               (incf x 90)
               (paint-activities-bay canvas fp x 176 main-h th)
+              (when litho-p
+                (canvas-fill-rect canvas (+ x 183) 8 1 (max 1 (- main-h 16)) (theme-rule-muted th)))
               (incf x 192)
               (let* ((items (list-bar-items :bar :front-panel :enabled-only t))
                      (end (- w 22))
                      (extra (floor (max 0 (- end x (loop for i in items sum (+ 6 (instrument-width i)))))
                                    (max 1 (count-if-not (lambda (i) (typep i 'bar-widget)) items)))))
-                (dolist (item items)
+                (loop for (item . tail) on items do
                   (let ((iw (if (typep item 'bar-widget) (min (- end x) (instrument-width item))
                                 (+ extra (instrument-width item)))))
                     (when (and (plusp iw) (<= (+ x iw) end))
                       (paint-instrument-bay item canvas fp x iw main-h th)
+                      (when (and litho-p tail (< (+ x iw 3) end))
+                        (canvas-fill-rect canvas (+ x iw 2) 8 1 (max 1 (- main-h 16)) (theme-rule-muted th)))
                       (incf x (+ iw 6)))))))))
 
       ;; Right sculpted handle
-      (draw-handle (- w 18))
+      (draw-handle (- w 18) :right)
       (rec (- w 18) 6 12 (- main-h 12) (find-command 'open-bar-customizer) 'desktop-command
            "Customize bars" (lambda (hud engine) (declare (ignore hud engine))
                               (invoke-command 'open-bar-customizer nil)))
 
       ;; Bottom Integrated Genera Mouse-Documentation Strip!
       (let ((my main-h))
-        (canvas-draw-groove canvas 3 my (- w 6) :orientation :horizontal
-                            :hi-rgba (bevel-ramp-hi cr) :lo-rgba (bevel-ramp-lo cr))
-        (generix.ui:paint-bevel canvas 4 (+ my 2) (- w 8) (- doc-h 5)
-                                (theme-well-base th) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                                :bevel 1 :sunken-p t)
-        (let* ((obj-str (truncate-text (front-panel-mouse-doc-obj fp) 38))
-               (obj-w (measure-text obj-str :font :mono-small))
-               (obj-x (max 320 (- w obj-w 12)))
-               (hints (cond ((rename-target fp)
-                             (format nil "Rename ~A: ~A_    Enter to save / Esc to cancel"
-                                     (activity-name (rename-target fp)) (rename-text fp)))
-                            ((and (panel-session fp) (generix.overlay:hud-probe-mode-p
-                                                   (generix.session:session-hud (panel-session fp))))
-                          "INSPECTION MODE   Click an object to inspect   Esc to cancel")
-                            (t
-                          (format nil "[L] ~A   [M] ~A   [R] ~A"
-                              (front-panel-mouse-doc-left fp)
-                              (front-panel-mouse-doc-mid fp)
-                              (front-panel-mouse-doc-right fp)))))
-               (max-hint-ch (max 20 (truncate (- obj-x 24) 7))))
-          (canvas-draw-text canvas (truncate-text hints max-hint-ch)
-                            12 (+ my 5) (theme-syn-kw th) :font :mono-small)
-          (canvas-draw-text canvas obj-str obj-x (+ my 5) (theme-syn-num th) :font :mono-small))))
+        (if litho-p
+            (%paint-litho-wholine canvas fp w my doc-h th)
+            (progn
+              (canvas-draw-groove canvas 3 my (- w 6) :orientation :horizontal
+                                  :hi-rgba (bevel-ramp-hi cr) :lo-rgba (bevel-ramp-lo cr))
+              (generix.ui:paint-bevel canvas 4 (+ my 2) (- w 8) (- doc-h 5)
+                                      (theme-well-base th) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                      :bevel 1 :sunken-p t)
+              (let* ((obj-str (truncate-text (front-panel-mouse-doc-obj fp) 38))
+                     (obj-w (measure-text obj-str :font :mono-small))
+                     (obj-x (max 320 (- w obj-w 12)))
+                     (hints (cond ((rename-target fp)
+                                   (format nil "Rename ~A: ~A_    Enter to save / Esc to cancel"
+                                           (activity-name (rename-target fp)) (rename-text fp)))
+                                  ((and (panel-session fp) (generix.overlay:hud-probe-mode-p
+                                                         (generix.session:session-hud (panel-session fp))))
+                                   "INSPECTION MODE   Click an object to inspect   Esc to cancel")
+                                  (t
+                                   (format nil "[L] ~A   [M] ~A   [R] ~A"
+                                           (front-panel-mouse-doc-left fp)
+                                           (front-panel-mouse-doc-mid fp)
+                                           (front-panel-mouse-doc-right fp)))))
+                     (max-hint-ch (max 20 (truncate (- obj-x 24) 7))))
+                (canvas-draw-text canvas (truncate-text hints max-hint-ch)
+                                  12 (+ my 5) (theme-syn-kw th) :font :mono-small)
+                (canvas-draw-text canvas obj-str obj-x (+ my 5) (theme-syn-num th) :font :mono-small))))))
     (reconcile-bar-input fp)
     (setf (front-panel-hit-boxes fp) (nreverse boxes)
           (front-panel-dirty-p fp) nil)))
@@ -1907,41 +2093,59 @@ integrated Genera Mouse-Documentation Strip into CANVAS."
 (defun render-front-panel-subpanel (canvas fp screen-x screen-y &key editor-win)
   "Render the open CDE pop-up subpanel drawer into CANVAS and return its hit-boxes."
   (let* ((drawer (front-panel-open-drawer fp))
-         (jewel (not (eq :flat-motif (theme-chrome-finish))))
-         (w (- (canvas-width canvas) (if jewel 6 0)))
-         (h (- (canvas-height canvas) (if jewel 5 0)))
          (th (active-theme))
+         (litho-p (litho-theme-p th))
+         (jewel (and (not litho-p) (not (eq :flat-motif (theme-chrome-finish)))))
+         (w (max 1 (- (canvas-width canvas) (cond (litho-p 4) (jewel 6) (t 0)))))
+         (h (max 1 (- (canvas-height canvas) (cond (litho-p 4) (jewel 5) (t 0)))))
          (cr (theme-chrome-ramp th))
          (ar (theme-active-ramp th))
          (items (%subpanel-items drawer editor-win))
          (boxes '())
          (y 26))
-    (when jewel
-      (canvas-clear canvas 0)
-      (canvas-fill-drop-shadow canvas 0 0 w h :offset-x 4 :offset-y 4 :spread 2 :alpha 60)
-      (canvas-fill-drop-shadow canvas 0 0 w h :offset-x 2 :offset-y 2 :spread 1 :alpha 112))
-    (canvas-fill-rect canvas 0 0 w h (theme-hairline th))
-    (generix.ui:paint-bevel canvas 1 1 (- w 2) (- h 2)
-                            (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                            :bevel 2)
-    ;; Subpanel header strip
-    (generix.ui:paint-bevel canvas 4 4 (- w 8) 20
-                            (bevel-ramp-base ar) (bevel-ramp-hi ar) (bevel-ramp-lo ar)
-                            :bevel 1)
-    (with-canvas-clip (canvas 8 4 (- w 16) 20)
+    (cond
+      (litho-p
+       (canvas-clear canvas 0)
+       (canvas-fill-hard-shadow canvas 0 0 w h :offset-x 4 :offset-y 4 :rgba (theme-shadow-rgba th))
+       (canvas-fill-rect canvas 0 0 w h (theme-surface-2 th))
+       (canvas-stroke-rect canvas 0 0 w h 2 (theme-hairline th))
+       ;; Solid-ink active header bar
+       (when (and (> w 4) (> h 26))
+         (canvas-fill-rect canvas 2 2 (- w 4) 22 (theme-active-base th))
+         (canvas-fill-rect canvas 2 23 (- w 4) 1 (theme-hairline th))))
+      (t
+       (when jewel
+         (canvas-clear canvas 0)
+         (canvas-fill-drop-shadow canvas 0 0 w h :offset-x 4 :offset-y 4 :spread 2 :alpha 60)
+         (canvas-fill-drop-shadow canvas 0 0 w h :offset-x 2 :offset-y 2 :spread 1 :alpha 112))
+       (canvas-fill-rect canvas 0 0 w h (theme-hairline th))
+       (generix.ui:paint-bevel canvas 1 1 (- w 2) (- h 2)
+                               (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                               :bevel 2)
+       ;; Subpanel header strip
+       (generix.ui:paint-bevel canvas 4 4 (- w 8) 20
+                               (bevel-ramp-base ar) (bevel-ramp-hi ar) (bevel-ramp-lo ar)
+                               :bevel 1)))
+    (with-canvas-clip (canvas 8 4 (max 0 (- w 16)) 20)
       (canvas-draw-text canvas (if (typep drawer 'bar-item)
                                    (string-capitalize (substitute #\Space #\- (symbol-name (instrument-name drawer))))
                                    (format nil "~A DRAWER" drawer))
                         10 7 (bevel-ramp-fg ar) :font :ui-bold))
     (when (typep drawer 'bar-widget)
       (paint-bar-widget fp drawer :drawer canvas 6 y (- w 12) (- h y 6) screen-x screen-y))
-    ;; Clickable Motif item buttons
-    (dolist (spec items)
+    ;; Clickable item buttons
+    (loop for (spec . tail) on items do
       (destructuring-bind (lbl fn) spec
         (when (<= (+ y 22) (- h 2))
-          (generix.ui:paint-bevel canvas 6 y (- w 12) 22
-                                  (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                                  :bevel 2)
+          (if litho-p
+              (progn
+                (canvas-fill-rect canvas 4 y (max 0 (- w 8)) 22 (theme-surface-2 th))
+                (canvas-fill-rect canvas 6 (+ y 9) 3 4 (theme-signal-accent th))
+                (when (and tail (<= (+ y 24) (- h 2)))
+                  (canvas-fill-rect canvas 6 (+ y 23) (max 0 (- w 12)) 1 (theme-rule-muted th))))
+              (generix.ui:paint-bevel canvas 6 y (- w 12) 22
+                                      (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                      :bevel 2))
           (canvas-draw-text canvas lbl 13 (+ y 4) (bevel-ramp-fg cr) :font :ui)
           (let ((action fn))
             (push (make-presentation-box :x (+ screen-x 6) :y (+ screen-y y)
@@ -1972,15 +2176,21 @@ Returns the updated *TAB-BAR-HIT-BOXES* list (screen coordinates)."
          (th (active-theme))
          (cr (theme-chrome-ramp th))
          (ar (theme-active-ramp th))
+         (litho-p (litho-theme-p th))
          (tiled (remove-if #'surface-entry-floating-p (engine-list-active-surfaces engine)))
          (n (length tiled))
          (foc-id (engine-focused-surface-id engine))
          (active-entry (or (find foc-id tiled :key #'surface-entry-id) (first tiled)))
          (boxes '()))
-    ;; Recessed Motif tab-tray background + bottom ridge line
-    (generix.ui:paint-bevel canvas 0 0 w h (bevel-ramp-sel cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                            :bevel 1 :sunken-p t)
-    (canvas-fill-rect canvas 0 (1- h) w 1 (bevel-ramp-lo cr))
+    ;; Tab-tray background + bottom ridge line
+    (if litho-p
+        (progn
+          (canvas-fill-rect canvas 0 0 w h (theme-chrome-base th))
+          (canvas-fill-rect canvas 0 (1- h) w 1 (theme-hairline th)))
+        (progn
+          (generix.ui:paint-bevel canvas 0 0 w h (bevel-ramp-sel cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                  :bevel 1 :sunken-p t)
+          (canvas-fill-rect canvas 0 (1- h) w 1 (bevel-ramp-lo cr))))
     (when (> n 0)
       (let* ((active-idx (1+ (or (position active-entry tiled) 0)))
              (badge (format nil "TABBED ~D/~D" active-idx n))
@@ -2005,23 +2215,36 @@ Returns the updated *TAB-BAR-HIT-BOXES* list (screen coordinates)."
                        (lbl (format nil "~D: ~A" idx (truncate-text raw-title max-chars))))
                   (when (< (+ tx 32) (- w badge-w 4))
                     (let ((draw-w (min tab-w (- w badge-w 6 tx))))
-                      ;; Raised Motif folder tab (active merges seamlessly downward!)
-                      (generix.ui:paint-bevel canvas tx ty draw-w th-h
-                                              (bevel-ramp-base ramp) (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
-                                              :bevel (if act-p 2 1))
-                      (when act-p
-                        ;; Seamless open bottom seam on the active tab
-                        (canvas-fill-rect canvas (+ tx 2) (- h 2) (max 4 (- draw-w 4)) 2
-                                          (bevel-ramp-base ramp)))
+                      (if litho-p
+                          (progn
+                            (canvas-fill-rect canvas tx ty draw-w th-h
+                                              (if act-p (theme-active-base th) (theme-surface-2 th)))
+                            (canvas-stroke-rect canvas tx ty draw-w th-h 1
+                                                (if act-p (theme-hairline th) (theme-rule-muted th)))
+                            (when act-p
+                              (canvas-fill-rect canvas tx ty draw-w 2 (theme-signal-accent th))))
+                          (progn
+                            ;; Raised Motif folder tab (active merges seamlessly downward!)
+                            (generix.ui:paint-bevel canvas tx ty draw-w th-h
+                                                    (bevel-ramp-base ramp) (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
+                                                    :bevel (if act-p 2 1))
+                            (when act-p
+                              ;; Seamless open bottom seam on the active tab
+                              (canvas-fill-rect canvas (+ tx 2) (- h 2) (max 4 (- draw-w 4)) 2
+                                                (bevel-ramp-base ramp)))))
                       (canvas-draw-text canvas lbl (+ tx 8) (+ ty (if act-p 5 4))
                                         (bevel-ramp-fg ramp)
                                         :font (if act-p :ui-bold :ui-small))
                       ;; Inline [x] close control on the tab's right edge
                       (when (>= draw-w 60)
                         (let ((cx (+ tx draw-w (- close-w) -3)))
-                          (generix.ui:paint-bevel canvas cx close-y 14 14
-                                                  (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
-                                                  :bevel 1)
+                          (if litho-p
+                              (progn
+                                (canvas-fill-rect canvas cx close-y 14 14 (theme-surface-2 th))
+                                (canvas-stroke-rect canvas cx close-y 14 14 1 (theme-hairline th)))
+                              (generix.ui:paint-bevel canvas cx close-y 14 14
+                                                      (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr)
+                                                      :bevel 1))
                           (canvas-draw-text canvas "x" (+ cx 4) (+ close-y 0)
                                             (bevel-ramp-fg cr) :font :mono-small)
                           (push (make-presentation-box
@@ -2045,8 +2268,12 @@ Returns the updated *TAB-BAR-HIT-BOXES* list (screen coordinates)."
                       (incf tx (+ draw-w tab-gap))))))
         ;; Right-side [TABBED i/N] badge pill (click cycles layout)
         (let ((bx (- w badge-w 4)))
-          (generix.ui:paint-bevel canvas bx 4 badge-w (- h 8)
-                                  (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr) :bevel 1)
+          (if litho-p
+              (progn
+                (canvas-fill-rect canvas bx 4 badge-w (- h 8) (theme-surface-2 th))
+                (canvas-stroke-rect canvas bx 4 badge-w (- h 8) 1 (theme-hairline th)))
+              (generix.ui:paint-bevel canvas bx 4 badge-w (- h 8)
+                                      (bevel-ramp-base cr) (bevel-ramp-hi cr) (bevel-ramp-lo cr) :bevel 1))
           (canvas-draw-text canvas badge (+ bx 8) 7 (bevel-ramp-fg cr) :font :mono-small)
           (push (make-presentation-box
                  :x (+ screen-x bx) :y (+ screen-y 4) :w badge-w :h (- h 8)

@@ -428,7 +428,8 @@
    #:floating-layout
    #:engine-snap-window
    #:+tab-bar-height+
-   #:engine-set-tab-bar-quad))
+   #:engine-set-tab-bar-quad
+   #:*floating-shadow-params-fn*))
 
 (defpackage #:generix.worker
   (:use #:cl #:generix.protocol)
@@ -484,6 +485,8 @@
    #:canvas-fill-rect
    #:canvas-stroke-rect
    #:canvas-fill-bevel-rect
+   #:canvas-fill-hard-shadow
+   #:canvas-fill-stipple-rect
    #:canvas-draw-groove
    #:canvas-draw-triangle
    #:canvas-draw-line
@@ -577,6 +580,21 @@
    #:theme-warn-bg
    #:theme-err-bg
    #:theme-hairline
+   ;; Chroma Lithograph theme CLOS class, tokens & presentation accents
+   #:litho-theme
+   #:litho-theme-p
+   #:theme-signal-accent
+   #:theme-rule-muted
+   #:theme-shadow-rgba
+   #:theme-inactive-flag-bg
+   #:theme-inactive-flag-fg
+   #:theme-wholine-bg
+   #:theme-wholine-fg
+   #:theme-wholine-dim
+   #:theme-disabled-fg
+   #:theme-surface-0
+   #:theme-surface-2
+   #:theme-presentation-accent
    ;; Registry & live active theme
    #:*themes*
    #:*active-theme*

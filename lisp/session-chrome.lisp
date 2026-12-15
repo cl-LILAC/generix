@@ -232,21 +232,39 @@ widget placements use the unified zone ordering, including multi-zone items."
     (paint-workspace-popup session w h (floor (- (engine-output-width eng) w) 2)
                            (floor (- (engine-output-height eng) h) 2)
      (lambda (canvas)
-       (let ((chrome (theme-chrome-ramp theme)))
-         (theme-paint-bevel canvas 0 0 w h (bevel-ramp-base chrome)
-                            (bevel-ramp-hi chrome) (bevel-ramp-lo chrome) :bevel 2)
+       (let ((chrome (theme-chrome-ramp theme))
+             (litho-p (litho-theme-p theme)))
+         (if litho-p
+             (progn
+               (canvas-fill-rect canvas 0 0 w h (theme-surface-2 theme))
+               (canvas-stroke-rect canvas 0 0 w h 2 (theme-hairline theme)))
+             (theme-paint-bevel canvas 0 0 w h (bevel-ramp-base chrome)
+                                (bevel-ramp-hi chrome) (bevel-ramp-lo chrome) :bevel 2))
          (loop for id in (nthcdr start ids) for i from start for row below rows
                for entry = (generix.tier1::%find-surface-entry eng id)
                for active-p = (= i selected)
                for ramp = (if active-p (theme-active-ramp theme) chrome)
                for y = (+ 5 (* 28 row)) when entry do
-                 (theme-paint-bevel canvas 5 y (- w 10) 26 (bevel-ramp-base ramp)
-                                    (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
-                                    :bevel 2
-                                    :accent-top-rgba (when active-p
-                                                       (theme-jewel-color (surface-entry-activity entry) theme)))
-                 (canvas-draw-text canvas (format nil "~A   ~A" (surface-entry-activity entry) (surface-entry-title entry))
-                                   11 (+ y 4) (bevel-ramp-fg ramp))))))))
+                 (if litho-p
+                     (progn
+                       (when active-p
+                         (canvas-fill-rect canvas 5 y (- w 10) 26 (theme-active-base theme))
+                         (canvas-fill-rect canvas 5 y 3 26 (theme-signal-accent theme)))
+                       (when (and (not active-p) (< row (1- rows)))
+                         (canvas-fill-rect canvas 5 (+ y 26) (- w 10) 1 (theme-rule-muted theme)))
+                       (with-canvas-clip (canvas 11 y (max 0 (- w 18)) 26)
+                         (canvas-draw-text canvas
+                                           (format nil "~A   ~A" (surface-entry-activity entry) (surface-entry-title entry))
+                                           13 (+ y 5) (bevel-ramp-fg ramp)
+                                           :font (if active-p :ui-bold :ui))))
+                     (progn
+                       (theme-paint-bevel canvas 5 y (- w 10) 26 (bevel-ramp-base ramp)
+                                          (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
+                                          :bevel 2
+                                          :accent-top-rgba (when active-p
+                                                             (theme-jewel-color (surface-entry-activity entry) theme)))
+                       (canvas-draw-text canvas (format nil "~A   ~A" (surface-entry-activity entry) (surface-entry-title entry))
+                                         11 (+ y 4) (bevel-ramp-fg ramp))))))))))
 
 (defun draw-quit-confirmation (session)
   (let* ((eng (session-engine session))
@@ -255,26 +273,45 @@ widget placements use the unified zone ordering, including multi-zone items."
          (oh (if out (output-entry-height out) (engine-output-height eng)))
          (w (min ow 300)) (h 92)
          (th (active-theme))
-         (r (theme-chrome-ramp th)))
+         (r (theme-chrome-ramp th))
+         (litho-p (litho-theme-p th)))
     (paint-workspace-popup
      session w h (+ (if out (output-entry-x out) 0) (floor (- ow w) 2))
      (+ (if out (output-entry-y out) 0) (max 0 (floor (- oh h) 2)))
      (lambda (canvas)
-       (flet ((bevel (x y width height &optional accent)
-                (theme-paint-bevel canvas x y width height
-                                   (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r)
-                                   :bevel 2 :accent-top-rgba accent)))
-         (bevel 0 0 w h)
-         (canvas-draw-text canvas "Quit Generix session?" 14 14 (bevel-ramp-fg r) :font :ui-bold)
-         (loop for label in '("YES, EXIT" "CANCEL") for i from 0
-               for x = (+ 8 (* i (floor w 2))) do
-                 (bevel x 48 (- (floor w 2) 16) 32
-                        (when (zerop i) (theme-semantic-fg th :err :surface :chrome)))
-                 (canvas-draw-text canvas label (+ x 8) 55
-                                   (if (zerop i)
-                                       (theme-semantic-fg th :err :surface :chrome)
-                                       (bevel-ramp-fg r))
-                                   :font (if (zerop i) :ui-bold :ui))))))))
+       (if litho-p
+           (let ((ar (theme-active-ramp th)))
+             (canvas-fill-rect canvas 0 0 w h (theme-surface-2 th))
+             (canvas-stroke-rect canvas 0 0 w h 2 (theme-hairline th))
+             (canvas-fill-rect canvas 2 38 (max 0 (- w 4)) 1 (theme-rule-muted th))
+             (canvas-draw-text canvas "Quit Generix session?" 14 14 (bevel-ramp-fg r) :font :ui-bold)
+             (loop for label in '("YES, EXIT" "CANCEL") for i from 0
+                   for x = (+ 8 (* i (floor w 2)))
+                   for bw = (- (floor w 2) 16)
+                   for primary-p = (zerop i) do
+                     (canvas-fill-rect canvas x 48 bw 32
+                                       (if primary-p (theme-active-base th) (theme-surface-0 th)))
+                     (canvas-stroke-rect canvas x 48 bw 32 1 (theme-hairline th))
+                     (when primary-p
+                       (canvas-fill-rect canvas x 48 3 32 (theme-signal-accent th)))
+                     (canvas-draw-text canvas label (+ x 10) 56
+                                       (if primary-p (bevel-ramp-fg ar) (bevel-ramp-fg r))
+                                       :font (if primary-p :ui-bold :ui))))
+           (flet ((bevel (x y width height &optional accent)
+                    (theme-paint-bevel canvas x y width height
+                                       (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r)
+                                       :bevel 2 :accent-top-rgba accent)))
+             (bevel 0 0 w h)
+             (canvas-draw-text canvas "Quit Generix session?" 14 14 (bevel-ramp-fg r) :font :ui-bold)
+             (loop for label in '("YES, EXIT" "CANCEL") for i from 0
+                   for x = (+ 8 (* i (floor w 2))) do
+                     (bevel x 48 (- (floor w 2) 16) 32
+                            (when (zerop i) (theme-semantic-fg th :err :surface :chrome)))
+                     (canvas-draw-text canvas label (+ x 8) 55
+                                       (if (zerop i)
+                                           (theme-semantic-fg th :err :surface :chrome)
+                                           (bevel-ramp-fg r))
+                                       :font (if (zerop i) :ui-bold :ui)))))))))
 
 (defun dismiss-quit-confirmation (session)
   (let ((eng (session-engine session)))
@@ -555,20 +592,28 @@ Returns (VALUES KEPT REAPED-P)."
         (engine-mark-dirty eng)
         t))))
 
+(defvar *toast-painted-theme-gen* nil
+  "Theme generation at which notification toasts were last painted.")
+
 (defun %sync-notifications (session &key force)
   "Sync clickable Motif notification toast overlay in top-right corner (0 ops/GC when empty)."
   (poll-dbus-notifications)
   (expire-notifications)
   (let* ((eng (session-engine session))
-         (backend (session-backend session)))
+         (backend (session-backend session))
+         (tgen (theme-generation)))
     (cond
       ((not (notifications-present-p))
+       (when generix.notifications::*toast-hit-boxes*
+         (setf generix.notifications::*toast-hit-boxes* nil))
        (when (/= (engine-toast-texture eng) +hal-handle-null+)
          (setf (engine-toast-texture eng) +hal-handle-null+)
          (mark-notifications-clean)
          (engine-mark-dirty eng)
          t))
-      ((or force (notifications-dirty-p) (= (engine-toast-texture eng) +hal-handle-null+))
+      ((or force (notifications-dirty-p)
+           (not (eql *toast-painted-theme-gen* tgen))
+           (= (engine-toast-texture eng) +hal-handle-null+))
        (let* ((notes (list-notifications))
               (out-w (max 400 (engine-output-width eng)))
               (tw 320)
@@ -586,7 +631,8 @@ Returns (VALUES KEPT REAPED-P)."
                    (%session-toast-tex session) ttex))
            (render-notification-toasts cur-c tx ty)
            (upload-overlay-surface backend ttex cur-c)
-           (setf (engine-toast-texture eng) ttex)
+           (setf (engine-toast-texture eng) ttex
+                 *toast-painted-theme-gen* tgen)
            (let ((r (engine-toast-rect eng)))
              (setf (aref r 0) (float tx 1.0f0)
                    (aref r 1) (float ty 1.0f0)

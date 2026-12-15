@@ -669,6 +669,57 @@ CANDIDATES, then Fontconfig FC-PATTERNS."
   (canvas-fill-rect canvas (+ x (- w thickness)) y thickness h rgba))
 
 ;;; ---------------------------------------------------------------------------
+;;; Chroma Lithograph Graphic Shadow & Stipple Helpers (0 B GC, HiDPI-safe)
+;;; ---------------------------------------------------------------------------
+
+(defun canvas-fill-hard-shadow (canvas x y w h &key (offset-x 4) (offset-y 4) (rgba #x161614FF))
+  "Paint the two non-overlapping exposed strips of a solid hard-offset graphic shadow
+shifted by (OFFSET-X, OFFSET-Y) outside (X, Y, W, H), with 0 B GC and HiDPI support."
+  (declare (type rgba-canvas canvas)
+           (type fixnum x y w h offset-x offset-y)
+           (type (unsigned-byte 32) rgba)
+           (optimize (speed 3) (safety 1)))
+  (when (and (plusp w) (plusp h) (not (and (zerop offset-x) (zerop offset-y))))
+    (let ((sx (the fixnum (+ x offset-x)))
+          (sy (the fixnum (+ y offset-y))))
+      (declare (type fixnum sx sy))
+      (if (or (>= (abs offset-x) w) (>= (abs offset-y) h))
+          (canvas-fill-rect canvas sx sy w h rgba)
+          (progn
+            ;; Horizontal exposed strip (bottom for offset-y > 0, top for offset-y < 0)
+            (cond ((plusp offset-y)
+                   (canvas-fill-rect canvas sx (the fixnum (+ y h)) w offset-y rgba))
+                  ((minusp offset-y)
+                   (canvas-fill-rect canvas sx sy w (the fixnum (- offset-y)) rgba)))
+            ;; Vertical exposed strip in the remaining Y span (right for offset-x > 0, left for offset-x < 0)
+            (let ((vy (if (plusp offset-y) sy y))
+                  (vh (the fixnum (- h (abs offset-y)))))
+              (declare (type fixnum vy vh))
+              (when (plusp vh)
+                (cond ((plusp offset-x)
+                       (canvas-fill-rect canvas (the fixnum (+ x w)) vy offset-x vh rgba))
+                      ((minusp offset-x)
+                       (canvas-fill-rect canvas sx vy (the fixnum (- offset-x)) vh rgba)))))))))
+  nil)
+
+(defun canvas-fill-stipple-rect (canvas x y w h bg-rgba stripe-rgba &key (step 6) (stripe-w 2))
+  "Fill (X, Y, W, H) with BG-RGBA, then draw vertical architectural print stripes of width
+STRIPE-W every STEP px in STRIPE-RGBA clipped cleanly within (X, Y, W, H) (0 B GC, HiDPI-safe)."
+  (declare (type rgba-canvas canvas)
+           (type fixnum x y w h step stripe-w)
+           (type (unsigned-byte 32) bg-rgba stripe-rgba)
+           (optimize (speed 3) (safety 1)))
+  (when (and (plusp w) (plusp h))
+    (canvas-fill-rect canvas x y w h bg-rgba)
+    (when (and (plusp step) (plusp stripe-w))
+      (let ((x-end (the fixnum (+ x w))))
+        (declare (type fixnum x-end))
+        (loop for sx fixnum from x below x-end by step
+              for sw fixnum = (min stripe-w (the fixnum (- x-end sx)))
+              do (canvas-fill-rect canvas sx y sw h stripe-rgba)))))
+  nil)
+
+;;; ---------------------------------------------------------------------------
 ;;; Motif / CDE 3D Chiseled Bevel, Groove, Scrollbar & Instrument Primitives
 ;;; ---------------------------------------------------------------------------
 

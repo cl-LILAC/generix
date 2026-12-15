@@ -175,6 +175,143 @@ Native frames supply :BADGE (possibly NIL). Foreign SSDs supply :FLOATING-P with
 (defclass amiga-wb3-theme (motif-theme) ()
   (:documentation "Workbench steel, cobalt, and single-pixel light and shadow pens."))
 
+;;; Safe generic accessors on MOTIF-THEME for Chroma Lithograph tokens (0 B GC)
+(defgeneric theme-signal-accent (theme)
+  (:documentation "High-visibility signal accent color for alerts, live indicators and focus highlights."))
+(defmethod theme-signal-accent ((theme motif-theme)) (theme-active-base theme))
+
+(defgeneric theme-rule-muted (theme)
+  (:documentation "Muted structural divider/border rule color for inactive frames and secondary rules."))
+(defmethod theme-rule-muted ((theme motif-theme)) (bevel-ramp-lo (theme-chrome-ramp theme)))
+
+(defgeneric theme-shadow-rgba (theme)
+  (:documentation "Hard graphic offset shadow color for floating windows and popups."))
+(defmethod theme-shadow-rgba ((theme motif-theme)) #x030509B0)
+
+(defgeneric theme-inactive-flag-bg (theme)
+  (:documentation "Title flag fill color for unfocused windows."))
+(defmethod theme-inactive-flag-bg ((theme motif-theme)) (bevel-ramp-sel (theme-chrome-ramp theme)))
+
+(defgeneric theme-inactive-flag-fg (theme)
+  (:documentation "Title flag ink color for unfocused windows."))
+(defmethod theme-inactive-flag-fg ((theme motif-theme)) (theme-chrome-muted-fg theme))
+
+(defgeneric theme-wholine-bg (theme)
+  (:documentation "Bottom who-line / status strip background color."))
+(defmethod theme-wholine-bg ((theme motif-theme)) (theme-well-base theme))
+
+(defgeneric theme-wholine-fg (theme)
+  (:documentation "Bottom who-line / status strip primary ink color."))
+(defmethod theme-wholine-fg ((theme motif-theme)) (theme-well-fg theme))
+
+(defgeneric theme-wholine-dim (theme)
+  (:documentation "Bottom who-line / status strip secondary muted ink color."))
+(defmethod theme-wholine-dim ((theme motif-theme)) (theme-muted-fg theme))
+
+(defgeneric theme-disabled-fg (theme)
+  (:documentation "Contrast-checked ink color for disabled controls."))
+(defmethod theme-disabled-fg ((theme motif-theme)) (theme-chrome-muted-fg theme))
+
+(defgeneric theme-surface-0 (theme)
+  (:documentation "Recessed / tray chrome surface tone (below chrome-base)."))
+(defmethod theme-surface-0 ((theme motif-theme)) (bevel-ramp-sel (theme-chrome-ramp theme)))
+
+(defgeneric theme-surface-2 (theme)
+  (:documentation "Elevated / card chrome surface tone (above chrome-base)."))
+(defmethod theme-surface-2 ((theme motif-theme)) (bevel-ramp-hi (theme-chrome-ramp theme)))
+
+(defclass litho-theme (motif-theme)
+  ((frame-border-w             :initform 2)
+   (titlebar-h                 :initform 28)
+   (signal-accent              :initarg :signal-accent    :initform #xD44D28FF :accessor theme-signal-accent)
+   (rule-muted                 :initarg :rule-muted       :initform #xBFB8A6FF :accessor theme-rule-muted)
+   (shadow-rgba                :initarg :shadow-rgba      :initform #x161614FF :accessor theme-shadow-rgba)
+   (inactive-flag-bg           :initarg :inactive-flag-bg :initform #xE2DDD0FF :accessor theme-inactive-flag-bg)
+   (inactive-flag-fg           :initarg :inactive-flag-fg :initform #x5C5950FF :accessor theme-inactive-flag-fg)
+   (wholine-bg                 :initarg :wholine-bg       :initform #x161614FF :accessor theme-wholine-bg)
+   (wholine-fg                 :initarg :wholine-fg       :initform #xF5F2E8FF :accessor theme-wholine-fg)
+   (wholine-dim                :initarg :wholine-dim      :initform #xA8A395FF :accessor theme-wholine-dim)
+   (disabled-fg-seed           :initarg :disabled-fg      :initform #x78746AFF :accessor litho-disabled-fg-seed)
+   (disabled-fg                :initform #x78746AFF       :accessor theme-disabled-fg)
+   (surface-0                  :initarg :surface-0        :initform #xE8E3D5FF :accessor theme-surface-0)
+   (surface-2                  :initarg :surface-2        :initform #xFAF8F0FF :accessor theme-surface-2)
+   (ink-strong                 :initarg :hairline :initarg :ink-strong :initform #x161614FF :accessor litho-ink-strong)
+   (cobalt                     :initarg :cobalt           :initform #x2157B0FF :accessor litho-cobalt)
+   (jade                       :initarg :jade             :initform #x1B7D4CFF :accessor litho-jade)
+   (amber                      :initarg :amber            :initform #xB8730BFF :accessor litho-amber)
+   (lilac                      :initarg :lilac            :initform #x723EB0FF :accessor litho-lilac)
+   (err-accent                 :initarg :err              :initform #xC92A2AFF :accessor litho-err)
+   ;; Precomputed 0-B-GC derived tokens (refreshed in %recompute-theme-derived)
+   (signal-accent-fg           :initform #xF5F2E8FF        :accessor litho-signal-accent-fg)
+   (badge-accent-fg            :initform #xD44D28FF        :accessor litho-badge-accent-fg)
+   (shadow-inactive-rgba       :initform #x16161460        :accessor litho-shadow-inactive-rgba)
+   (spine-stripe-rgba          :initform #xC4BEB1FF        :accessor litho-spine-stripe-rgba)
+   (spine-stripe-inactive-rgba :initform #xD6D0C2FF        :accessor litho-spine-stripe-inactive-rgba))
+  (:documentation "Chroma Lithograph architectural print theme: crisp ink rules, flat tonal surfaces,
+solid-ink title flags, stippled spines, and hard graphic offset shadows."))
+
+(defun litho-theme-p (theme)
+  "Return T when THEME is a Chroma Lithograph LITHO-THEME instance."
+  (typep theme 'litho-theme))
+
+(defun %ptype-accent-bucket (ptype)
+  "Classify presentation type symbol/keyword PTYPE into :AMBER, :JADE, :LILAC, :SIGNAL, or :COBALT (0 B GC)."
+  (case ptype
+    ((:file :pathname :buffer :source) :amber)
+    ((:agent :worker :process :session) :jade)
+    ((:command :protocol :setting) :lilac)
+    ((:activity :window :surface) :signal)
+    (otherwise
+     (if (symbolp ptype)
+         (let ((name (symbol-name ptype)))
+           (cond
+             ((or (string-equal name "FILE")
+                  (string-equal name "PATHNAME")
+                  (string-equal name "BUFFER")
+                  (string-equal name "SOURCE"))
+              :amber)
+             ((or (string-equal name "AGENT")
+                  (string-equal name "WORKER")
+                  (string-equal name "WORKER-HANDLE")
+                  (string-equal name "WORKER-RESULT")
+                  (string-equal name "PROCESS")
+                  (string-equal name "SESSION"))
+              :jade)
+             ((or (string-equal name "COMMAND")
+                  (string-equal name "DESKTOP-COMMAND")
+                  (string-equal name "PROTOCOL")
+                  (string-equal name "DESKTOP-PROTOCOL")
+                  (string-equal name "SETTING")
+                  (string-equal name "DESKTOP-SETTING"))
+              :lilac)
+             ((or (string-equal name "ACTIVITY")
+                  (string-equal name "DESKTOP-ACTIVITY")
+                  (string-equal name "WINDOW")
+                  (string-equal name "DESKTOP-WINDOW")
+                  (string-equal name "SURFACE"))
+              :signal)
+             (t :cobalt)))
+         :cobalt))))
+
+(defgeneric theme-presentation-accent (theme ptype)
+  (:documentation "Map presentation type keyword/symbol PTYPE to a theme accent RGBA32 (0 B GC)."))
+
+(defmethod theme-presentation-accent ((theme motif-theme) ptype)
+  (case (%ptype-accent-bucket ptype)
+    (:amber  (theme-warn-fg theme))
+    (:jade   (theme-ok-fg theme))
+    (:lilac  (theme-syn-def theme))
+    (:signal (theme-signal-accent theme))
+    (otherwise (theme-syn-kw theme))))
+
+(defmethod theme-presentation-accent ((theme litho-theme) ptype)
+  (case (%ptype-accent-bucket ptype)
+    (:amber  (litho-amber theme))
+    (:jade   (litho-jade theme))
+    (:lilac  (litho-lilac theme))
+    (:signal (theme-signal-accent theme))
+    (otherwise (litho-cobalt theme))))
+
 (defgeneric theme-bevel-ramp (theme base))
 
 (defmethod theme-bevel-ramp ((theme motif-theme) base)
@@ -281,7 +418,30 @@ with guaranteed contrast on SURFACE (:well, :chrome, or :active)."
                 return cand
               finally (return pole)))))
 
-(defun %recompute-theme-derived (theme)
+(defmethod theme-bevel-ramp ((theme litho-theme) base)
+  (let* ((light-p (> (rgba-relative-luminance base) 0.48f0))
+         (dark-ink (if (< (rgba-relative-luminance (litho-ink-strong theme)) 0.25f0)
+                       (litho-ink-strong theme)
+                       #x131411FF))
+         (light-ink (if (> (rgba-relative-luminance (theme-wholine-fg theme)) 0.80f0)
+                        (theme-wholine-fg theme)
+                        #xF5F2E8FF))
+         (fg (%ensure-contrast-on (if light-p dark-ink light-ink) base 4.2f0)))
+    (if (= base (theme-chrome-base theme))
+        (make-bevel-ramp :base base
+                         :hi   (theme-surface-2 theme)
+                         :lo   (theme-rule-muted theme)
+                         :sel  (theme-surface-0 theme)
+                         :fg   fg)
+        (make-bevel-ramp :base base
+                         :hi   (adjust-rgba-luma base  0.22f0)
+                         :lo   (adjust-rgba-luma base -0.36f0)
+                         :sel  (adjust-rgba-luma base -0.14f0)
+                         :fg   fg))))
+
+(defgeneric %recompute-theme-derived (theme))
+
+(defmethod %recompute-theme-derived ((theme motif-theme))
   (let* ((well (theme-well-base theme))
          (chrome (theme-chrome-base theme))
          (light-p (> (rgba-relative-luminance well) 0.52f0))
@@ -324,6 +484,81 @@ with guaranteed contrast on SURFACE (:well, :chrome, or :active)."
           (theme-hairline theme) (if chrome-light-p #x242A32FF #x0A0D12FF))
     (%bump-theme-generation)
     theme))
+
+(defmethod %recompute-theme-derived ((theme litho-theme))
+  (let* ((well (theme-well-base theme))
+         (chrome (theme-chrome-base theme))
+         (light-p (> (rgba-relative-luminance well) 0.52f0))
+         (chrome-ramp (theme-bevel-ramp theme chrome))
+         (active-ramp (theme-bevel-ramp theme (theme-active-base theme)))
+         (chrome-light-p (< (rgba-relative-luminance (bevel-ramp-fg chrome-ramp)) 0.5f0))
+         (ink (litho-ink-strong theme))
+         (cobalt (litho-cobalt theme))
+         (jade (litho-jade theme))
+         (amber (litho-amber theme))
+         (lilac (litho-lilac theme))
+         (err (litho-err theme))
+         (sig (theme-signal-accent theme)))
+    (setf (theme-chrome-ramp theme) chrome-ramp
+          (theme-active-ramp theme) active-ramp
+          (theme-well-light-p theme) light-p
+          (theme-chrome-light-p theme) chrome-light-p
+          (theme-well-fg theme) (%ensure-contrast-on (if light-p #x161614FF #xF0ECE0FF) well 5.0f0)
+          (theme-well-dim-bg theme) (if light-p
+                                        (theme-surface-0 theme)
+                                        (adjust-rgba-luma well 0.12f0))
+          (theme-gutter-bg theme) (if light-p
+                                      (theme-surface-0 theme)
+                                      (adjust-rgba-luma well 0.06f0))
+          (theme-cur-line-bg theme) (if light-p
+                                        (mix-rgba well (theme-surface-0 theme) 0.55f0)
+                                        (adjust-rgba-luma well 0.10f0))
+          (theme-muted-fg theme) (%ensure-contrast-on (if light-p #x5C5950FF #x8C887BFF) well 3.3f0)
+          (theme-syn-def theme)  (%ensure-contrast-on lilac well 3.6f0)
+          (theme-syn-kw theme)   (%ensure-contrast-on cobalt well 3.6f0)
+          (theme-syn-str theme)  (%ensure-contrast-on jade well 3.6f0)
+          (theme-syn-com theme)  (%ensure-contrast-on (if light-p #x68645AFF #x8B8779FF) well 3.1f0)
+          (theme-syn-num theme)  (%ensure-contrast-on amber well 3.6f0)
+          (theme-search-bg theme)     (if light-p #xF6E3A6FF #x4A3A18FF)
+          (theme-search-border theme) amber
+          (theme-ok-fg theme)   (%ensure-contrast-on jade well 3.6f0)
+          (theme-warn-fg theme) (%ensure-contrast-on amber well 3.6f0)
+          (theme-err-fg theme)  (%ensure-contrast-on err well 3.6f0)
+          (theme-chrome-muted-fg theme)  (%ensure-contrast-on (theme-inactive-flag-fg theme) chrome 3.4f0)
+          (theme-chrome-ok-fg theme)     (%ensure-contrast-on jade chrome 3.6f0)
+          (theme-chrome-warn-fg theme)   (%ensure-contrast-on amber chrome 3.6f0)
+          (theme-chrome-err-fg theme)    (%ensure-contrast-on err chrome 3.6f0)
+          (theme-chrome-accent-fg theme) (%ensure-contrast-on cobalt chrome 3.6f0)
+          (theme-disabled-fg theme)      (%ensure-contrast-on (litho-disabled-fg-seed theme) chrome 3.0f0)
+          (theme-ok-bg theme)   (if light-p #xD6F0E0FF #x163122FF)
+          (theme-warn-bg theme) (if light-p #xF8E8C2FF #x352B14FF)
+          (theme-err-bg theme)  (if light-p #xF7D4DAFF #x461A22FF)
+          (slot-value theme 'hairline) ink
+          (litho-signal-accent-fg theme) (%ensure-contrast-on
+                                          (if (> (rgba-relative-luminance sig) 0.48f0) #x131411FF #xF5F2E8FF)
+                                          sig 3.6f0)
+          (litho-badge-accent-fg theme) (%ensure-contrast-on sig well 3.6f0)
+          (litho-shadow-inactive-rgba theme) (logior (logand (theme-shadow-rgba theme) #xFFFFFF00) 96)
+          (litho-spine-stripe-rgba theme) (mix-rgba chrome ink (if chrome-light-p 0.16f0 0.28f0))
+          (litho-spine-stripe-inactive-rgba theme) (mix-rgba chrome (theme-rule-muted theme) 0.45f0))
+    (%bump-theme-generation)
+    theme))
+
+(defmethod (setf theme-hairline) :after (val (theme litho-theme))
+  (setf (litho-ink-strong theme) val)
+  (%bump-theme-generation))
+
+(defmethod (setf theme-shadow-rgba) :after (val (theme litho-theme))
+  (setf (litho-shadow-inactive-rgba theme) (logior (logand val #xFFFFFF00) 96))
+  (%bump-theme-generation))
+
+(defmethod (setf theme-signal-accent) :after (val (theme litho-theme))
+  (declare (ignore val))
+  (%recompute-theme-derived theme))
+
+(defmethod (setf theme-rule-muted) :after (val (theme litho-theme))
+  (declare (ignore val))
+  (%recompute-theme-derived theme))
 
 (defmethod initialize-instance :after ((theme motif-theme) &key)
   (%recompute-theme-derived theme))
@@ -596,6 +831,130 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
         (canvas-fill-rect canvas (- w dx 1) (- h 4) 1 2 (if hovered-p white black)))
       (values cx cy cw ch depth caption zoom close))))
 
+(defmethod frame-content-geometry ((theme litho-theme) width height)
+  (let ((fw (theme-frame-border-w theme))
+        (header-span (+ (theme-titlebar-h theme) 2)))
+    (values fw (+ fw header-span)
+            (max 20 (- width (* 2 fw)))
+            (max 16 (- (max 20 (- height (* 2 fw))) header-span)))))
+
+(defmethod draw-window-frame ((theme litho-theme) canvas w h title
+                              &key focused-p hovered-p badge floating-p)
+  "Render Chroma Lithograph window chrome: crisp 2px ink outer frame, 28px header bar,
+left 26px menu gadget, solid-ink Title Flag, stippled architectural spine + framed badge pill,
+right 26px float/tile gadget, and far-right 26px close gadget.
+Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLOAT-RECT CLOSE-RECT)."
+  (let* ((fw (theme-frame-border-w theme))
+         (th (theme-titlebar-h theme))
+         (chrome (theme-chrome-base theme))
+         (ink (theme-hairline theme))
+         (muted-rule (theme-rule-muted theme))
+         (active-p (or focused-p hovered-p))
+         (rule-col (if active-p ink muted-rule))
+         (cr (theme-chrome-ramp theme))
+         (ar (theme-active-ramp theme))
+         (gadget-ink (if active-p (bevel-ramp-fg cr) (theme-inactive-flag-fg theme)))
+         (ix fw)
+         (iy fw)
+         (iw (max 20 (- w (* 2 fw))))
+         (ih (max 20 (- h (* 2 fw))))
+         (btn-w (min 26 (max 16 (truncate iw 4))))
+         (menu-x ix)
+         (close-x (- (+ ix iw) btn-w))
+         (float-x (- close-x btn-w))
+         (title-x (+ menu-x btn-w))
+         (title-w (max 20 (- float-x title-x))))
+    ;; 1) Flat chrome interior + crisp 2px outer ink border (zero Motif bevels or corner grooves)
+    (canvas-fill-rect canvas ix iy iw ih chrome)
+    (canvas-stroke-rect canvas 0 0 w h fw rule-col)
+
+    ;; 2) Left 26px menu gadget (three crisp 1px horizontal strokes) + 1px ink divider
+    (let ((gx (+ menu-x (truncate (- btn-w 12) 2)))
+          (gy (+ iy (truncate (- th 9) 2))))
+      (canvas-fill-rect canvas gx gy 12 1 gadget-ink)
+      (canvas-fill-rect canvas gx (+ gy 4) 12 1 gadget-ink)
+      (canvas-fill-rect canvas gx (+ gy 8) 12 1 gadget-ink))
+    (canvas-fill-rect canvas (+ menu-x btn-w -1) iy 1 th rule-col)
+
+    ;; 3) Solid-ink Active Title Flag + 2px ink rule + Stippled Header Spine + framed badge pill
+    (let* ((badge-str (or badge (when floating-p "FLOAT")))
+           (badge-w (if badge-str (+ (measure-text badge-str :font :mono-small) 12) 0))
+           (show-badge-p (and badge-str (> title-w (+ badge-w 64))))
+           (avail-w (max 24 (- title-w (if show-badge-p (+ badge-w 14) 2))))
+           (max-ch (max 6 (truncate (max 16 (- avail-w 22)) 7)))
+           (shown (truncate-text (or title "") max-ch))
+           (text-w (measure-text shown :font :ui-bold))
+           (flag-w (max 24 (min avail-w (+ 22 text-w))))
+           (flag-bg (cond (hovered-p (theme-signal-accent theme))
+                          (focused-p (theme-active-base theme))
+                          (t (theme-inactive-flag-bg theme))))
+           (flag-fg (cond (hovered-p (litho-signal-accent-fg theme))
+                          (focused-p (bevel-ramp-fg ar))
+                          (t (theme-inactive-flag-fg theme))))
+           (text-y (+ iy (max 2 (truncate (- th 16) 2))))
+           (sep-x (+ title-x flag-w))
+           (spine-x (+ sep-x 2))
+           (spine-w (- float-x spine-x)))
+      ;; Title Flag block
+      (canvas-fill-rect canvas title-x iy flag-w th flag-bg)
+      (if (> (+ 16 text-w) flag-w)
+          (with-canvas-clip (canvas (+ title-x 6) iy (max 4 (- flag-w 12)) th)
+            (canvas-draw-text canvas shown (+ title-x 11) text-y flag-fg :font :ui-bold))
+          (canvas-draw-text canvas shown (+ title-x 11) text-y flag-fg :font :ui-bold))
+      ;; Crisp 2px ink rule closing the Title Flag
+      (when (<= (+ sep-x 2) float-x)
+        (canvas-fill-rect canvas sep-x iy 2 th rule-col))
+      ;; Stippled Header Spine filling remaining width up to right gadgets
+      (when (> spine-w 4)
+        (canvas-fill-stipple-rect canvas (+ spine-x 2) iy (- spine-w 4) th
+                                  chrome
+                                  (if active-p
+                                      (litho-spine-stripe-rgba theme)
+                                      (litho-spine-stripe-inactive-rgba theme))
+                                  :step 6 :stripe-w 2))
+      ;; Optional crisp framed rectangular badge pill on right side of spine
+      (when (and show-badge-p (>= spine-w (+ badge-w 8)))
+        (let* ((bx (- float-x badge-w 6))
+               (by (+ iy 4))
+               (bh (max 12 (- th 8)))
+               (badge-fg (if (or active-p floating-p)
+                             (litho-badge-accent-fg theme)
+                             (theme-well-fg theme))))
+          (canvas-fill-rect canvas bx by badge-w bh (theme-well-base theme))
+          (canvas-stroke-rect canvas bx by badge-w bh 1 rule-col)
+          (canvas-draw-text canvas badge-str (+ bx 6) (+ by (max 1 (truncate (- bh 13) 2)))
+                            badge-fg :font :mono-small))))
+
+    ;; 4) Right 26px float/tile gadget (geometric split-square or overlapping double-square)
+    (canvas-fill-rect canvas float-x iy 1 th rule-col)
+    (let ((fcx (+ float-x (truncate btn-w 2)))
+          (fcy (+ iy (truncate th 2))))
+      (if floating-p
+          (progn
+            (canvas-stroke-rect canvas (- fcx 5) (- fcy 5) 8 8 1 gadget-ink)
+            (canvas-fill-rect canvas (- fcx 2) (- fcy 2) 8 8 chrome)
+            (canvas-stroke-rect canvas (- fcx 2) (- fcy 2) 8 8 1 gadget-ink))
+          (progn
+            (canvas-stroke-rect canvas (- fcx 5) (- fcy 5) 10 10 1 gadget-ink)
+            (canvas-fill-rect canvas fcx (- fcy 4) 1 8 gadget-ink))))
+
+    ;; 5) Far-right 26px close gadget (crisp diagonal bold cross)
+    (canvas-fill-rect canvas close-x iy 1 th rule-col)
+    (let ((ccx (+ close-x (truncate btn-w 2)))
+          (ccy (+ iy (truncate th 2))))
+      (canvas-draw-line canvas (- ccx 4) (- ccy 4) (+ ccx 4) (+ ccy 4) gadget-ink :thickness 2)
+      (canvas-draw-line canvas (+ ccx 4) (- ccy 4) (- ccx 4) (+ ccy 4) gadget-ink :thickness 2))
+
+    ;; 6) Bottom header ink rule (2px ink when focused/hovered; 1px muted rule when inactive)
+    (canvas-fill-rect canvas ix (+ iy th) iw (if active-p 2 1) rule-col)
+
+    (multiple-value-bind (cx cy cw ch) (frame-content-geometry theme w h)
+      (values cx cy cw ch
+              (list menu-x iy btn-w th)
+              (list title-x iy title-w th)
+              (list float-x iy btn-w th)
+              (list close-x iy btn-w th)))))
+
 ;;; ---------------------------------------------------------------------------
 
 ;;; 5. Cached Procedural BGRA Backdrop Tile Renderer (0 B GC Steady State!)
@@ -693,6 +1052,19 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
         (values tile 4))
       (call-next-method)))
 
+(defmethod theme-backdrop-tile ((theme litho-theme))
+  (if (eq (theme-backdrop-pattern theme) :stipple)
+      ;; Clean 14x14 archival print dot-stipple tile (1px subtle dot per 14x14 cell).
+      (let* ((base (theme-backdrop-base theme))
+             (c (max 0.02f0 (min 0.30f0 (float (theme-backdrop-contrast theme) 1.0f0))))
+             (light-p (> (rgba-relative-luminance base) 0.50f0))
+             (dot (%pack-premul-bgra32 (adjust-rgba-luma base (if light-p (- c) c))))
+             (tile (make-array (* 14 14) :element-type '(unsigned-byte 32)
+                                         :initial-element (%pack-premul-bgra32 base))))
+        (setf (aref tile (+ 7 (* 7 14))) dot)
+        (values tile 14))
+      (call-next-method)))
+
 (defun %tile-backdrop-sap (sap w h tile sz)
   (declare (type sb-sys:system-area-pointer sap)
            (type (simple-array (unsigned-byte 32) (*)) tile)
@@ -761,24 +1133,49 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
 (defvar *active-theme* nil
   "Currently active THEME-PROTOCOL instance.")
 
-(defun define-theme (name &key (class 'motif-theme)
-                            active-base chrome-base backdrop-base well-base
-                            (backdrop-pattern :weave) (backdrop-contrast 0.08f0)
-                            (frame-border-w 5) (titlebar-h 24)
-                            (documentation ""))
-  (let ((args (list :name name :documentation documentation
-                    :active-base active-base :chrome-base chrome-base
-                    :backdrop-base backdrop-base :well-base well-base
-                    :backdrop-pattern backdrop-pattern :backdrop-contrast backdrop-contrast
-                    :frame-border-w frame-border-w :titlebar-h titlebar-h))
-        (old (gethash name *themes*)))
+(defun %plist-without-keys (plist keys)
+  (loop for (k v) on plist by #'cddr
+        unless (member k keys :test #'eq)
+          collect k and collect v))
+
+(defun define-theme (name &rest initargs
+                     &key (class 'motif-theme)
+                          active-base chrome-base backdrop-base well-base
+                          (backdrop-pattern :weave) (backdrop-contrast 0.08f0)
+                          (frame-border-w nil frame-border-w-p)
+                          (titlebar-h nil titlebar-h-p)
+                          (documentation "")
+                     &allow-other-keys)
+  (let* ((extra (%plist-without-keys
+                 initargs
+                 '(:class :name :documentation :active-base :chrome-base
+                   :backdrop-base :well-base :backdrop-pattern :backdrop-contrast
+                   :frame-border-w :titlebar-h)))
+         (base-args (list :name name :documentation documentation
+                          :active-base active-base :chrome-base chrome-base
+                          :backdrop-base backdrop-base :well-base well-base
+                          :backdrop-pattern backdrop-pattern :backdrop-contrast backdrop-contrast))
+         (old (gethash name *themes*)))
     ;; A live Inspector or the desktop may hold this very instance.
     (if old
         (progn
-          (unless (eq (class-of old) (if (symbolp class) (find-class class) class)) (change-class old class))
-          (apply #'reinitialize-instance old args)
+          (unless (eq (class-of old) (if (symbolp class) (find-class class) class))
+            (change-class old class))
+          (let ((args (append base-args
+                              (list :frame-border-w (if frame-border-w-p
+                                                        frame-border-w
+                                                        (if (typep old 'litho-theme) 2 5))
+                                    :titlebar-h (if titlebar-h-p
+                                                    titlebar-h
+                                                    (if (typep old 'litho-theme) 28 24)))
+                              extra)))
+            (apply #'reinitialize-instance old args))
           old)
-        (setf (gethash name *themes*) (apply #'make-instance class args)))))
+        (let ((args (append base-args
+                            (when frame-border-w-p (list :frame-border-w frame-border-w))
+                            (when titlebar-h-p (list :titlebar-h titlebar-h))
+                            extra)))
+          (setf (gethash name *themes*) (apply #'make-instance class args))))))
 
 (defmethod reinitialize-instance :after ((theme motif-theme) &key)
   (%recompute-theme-derived theme))
@@ -858,6 +1255,39 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
   :backdrop-pattern :linen :backdrop-contrast 0.045f0
   :documentation "Workbench steel and cobalt with ruled title bars and black-and-white gadget pens.")
 
+(define-theme :litho-stone :class 'litho-theme
+  :backdrop-base #xD9D4C7FF :backdrop-pattern :stipple :backdrop-contrast 0.12f0
+  :chrome-base #xEFEADDFF :well-base #xFDFBF5FF :active-base #x161614FF
+  :signal-accent #xD44D28FF :hairline #x161614FF :rule-muted #xBFB8A6FF :shadow-rgba #x161614FF
+  :inactive-flag-bg #xE2DDD0FF :inactive-flag-fg #x5C5950FF
+  :surface-0 #xE8E3D5FF :surface-2 #xFAF8F0FF
+  :wholine-bg #x161614FF :wholine-fg #xF5F2E8FF :wholine-dim #xA8A395FF
+  :disabled-fg #x78746AFF
+  :cobalt #x2157B0FF :jade #x1B7D4CFF :amber #xB8730BFF :lilac #x723EB0FF :err #xC92A2AFF
+  :documentation "Chroma Lithograph Warm Stone: archival cream paper, deep carbon ink, and vermilion signal accents.")
+
+(define-theme :litho-botanical :class 'litho-theme
+  :backdrop-base #xCDD3C7FF :backdrop-pattern :stipple :backdrop-contrast 0.12f0
+  :chrome-base #xECECE2FF :well-base #xFCFCF8FF :active-base #x234539FF
+  :signal-accent #xCC4E28FF :hairline #x1C2B23FF :rule-muted #xB8BFB3FF :shadow-rgba #x1C2B23FF
+  :inactive-flag-bg #xDFE2D8FF :inactive-flag-fg #x556159FF
+  :surface-0 #xE5E5DAFF :surface-2 #xFBFAF5FF
+  :wholine-bg #x182620FF :wholine-fg #xF2F3EBFF :wholine-dim #x9AA89FFF
+  :disabled-fg #x727D75FF
+  :cobalt #x275C8FFF :jade #x1C7A4CFF :amber #xB3750EFF :lilac #x6E459CFF :err #xC4302BFF
+  :documentation "Chroma Lithograph Botanical: sage drafting paper, deep pine ink, and terracotta accents.")
+
+(define-theme :litho-charcoal :class 'litho-theme
+  :backdrop-base #x151613FF :backdrop-pattern :stipple :backdrop-contrast 0.08f0
+  :chrome-base #x242521FF :well-base #x131411FF :active-base #xF0673EFF
+  :signal-accent #xF0673EFF :hairline #x6F7064FF :rule-muted #x3E4038FF :shadow-rgba #x070705FF
+  :inactive-flag-bg #x292A25FF :inactive-flag-fg #xACA799FF
+  :surface-0 #x171815FF :surface-2 #x2C2D28FF
+  :wholine-bg #x0C0D0BFF :wholine-fg #xF0ECE0FF :wholine-dim #x8B8779FF
+  :disabled-fg #x6E6B5FFF
+  :cobalt #x6CA6F5FF :jade #x4CD48CFF :amber #xF0B643FF :lilac #xC496F5FF :err #xF56C6CFF
+  :documentation "Chroma Lithograph Charcoal: dark mineral slate, warm ivory ink, and ember vermilion focus.")
+
 (unless *active-theme* (setf *active-theme* (find-theme :motif-crimson)))
 ;; Source reload may follow a live backdrop override without a saved config.
 (when (and (find-setting :backdrop-pattern) (find-setting :active-theme)
@@ -867,7 +1297,8 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
 ;; Live observable desktop settings wired into Settings Studio & ~/.config/generix/config.lisp!
 (define-setting :active-theme
   (member :motif-crimson :motif-indigo :motif-obsidian :motif-broica :motif-parchment
-          :genera-beos :amiga-wb3)
+          :genera-beos :amiga-wb3
+          :litho-stone :litho-botanical :litho-charcoal)
   :motif-crimson
   "Active desktop frame, control palette, and backdrop (hot-swappable live).")
 
@@ -932,16 +1363,62 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
 
 (defun theme-paint-bevel (canvas x y w h base hi lo
                           &key (bevel 2) sunken-p (hairline-p t) (sheen-p t) accent-top-rgba)
-  "Draw a beveled control honoring THEME-CHROME-FINISH (:jewel-hybrid, :sgi-machined, or :flat-motif) with 0 B allocation."
-  (if (eq (theme-chrome-finish) :flat-motif)
-      (progn
-        (canvas-fill-bevel-rect canvas x y w h base hi lo :bevel bevel :sunken-p sunken-p)
-        (when (and accent-top-rgba (not sunken-p) (> w 2) (> h 3))
-          (canvas-fill-rect canvas (1+ x) (1+ y) (- w 2) 2 accent-top-rgba)))
-      (canvas-fill-machined-bevel canvas x y w h base hi lo
-                                  :bevel bevel :sunken-p sunken-p
-                                  :hairline-p hairline-p :sheen-p sheen-p
-                                  :accent-top-rgba accent-top-rgba)))
+  "Draw a beveled control honoring THEME-CHROME-FINISH (:jewel-hybrid, :sgi-machined, or :flat-motif),
+or flat ink-bordered print chrome when a LITHO-THEME is active, with 0 B allocation."
+  (let ((th (active-theme)))
+    (cond
+      ((litho-theme-p th)
+       (when (and (plusp w) (plusp h))
+         (canvas-fill-rect canvas x y w h base)
+         (when hairline-p
+           (canvas-stroke-rect canvas x y w h 1
+                               (if sunken-p (theme-rule-muted th) (theme-hairline th))))
+         (when (and accent-top-rgba (not sunken-p) (> w 2) (> h 3))
+           (let ((inset (if hairline-p 1 0)))
+             (canvas-fill-rect canvas (+ x inset) (+ y inset)
+                               (max 1 (- w (* 2 inset))) (min 2 (max 1 (- h (* 2 inset))))
+                               accent-top-rgba)))))
+      ((eq (theme-chrome-finish) :flat-motif)
+       (canvas-fill-bevel-rect canvas x y w h base hi lo :bevel bevel :sunken-p sunken-p)
+       (when (and accent-top-rgba (not sunken-p) (> w 2) (> h 3))
+         (canvas-fill-rect canvas (1+ x) (1+ y) (- w 2) 2 accent-top-rgba)))
+      (t
+       (canvas-fill-machined-bevel canvas x y w h base hi lo
+                                   :bevel bevel :sunken-p sunken-p
+                                   :hairline-p hairline-p :sheen-p sheen-p
+                                   :accent-top-rgba accent-top-rgba)))))
+
+(defvar *last-synced-shadow-theme* nil)
+(defvar *last-synced-shadow-gen* -1)
+
+(defun %sync-tier1-floating-shadow (offsets colors)
+  "Keep Tier-1 floating shadow arrays synced with ACTIVE-THEME (0 B GC)."
+  (declare (type (simple-array single-float (4)) offsets)
+           (type (simple-array (unsigned-byte 32) (2)) colors)
+           (optimize (speed 3) (safety 1)))
+  (let ((th (active-theme))
+        (gen *theme-generation*))
+    (unless (and (eq th *last-synced-shadow-theme*)
+                 (eql gen *last-synced-shadow-gen*))
+      (setf *last-synced-shadow-theme* th
+            *last-synced-shadow-gen* gen)
+      (if (litho-theme-p th)
+          (setf (aref offsets 0) 4.0f0
+                (aref offsets 1) 4.0f0
+                (aref offsets 2) 2.0f0
+                (aref offsets 3) 2.0f0
+                (aref colors 0) (the (unsigned-byte 32) (theme-shadow-rgba th))
+                (aref colors 1) (the (unsigned-byte 32) (litho-shadow-inactive-rgba th)))
+          (setf (aref offsets 0) 8.0f0
+                (aref offsets 1) 8.0f0
+                (aref offsets 2) 8.0f0
+                (aref offsets 3) 8.0f0
+                (aref colors 0) #x030509B0
+                (aref colors 1) #x030509B0))))
+  nil)
+
+(declaim (special generix.tier1:*floating-shadow-params-fn*))
+(setf generix.tier1:*floating-shadow-params-fn* #'%sync-tier1-floating-shadow)
 
 (defun theme-jewel-color (activity-name &optional (theme (active-theme)))
   "Stable activity identity color, shared across chrome themes."

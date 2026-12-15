@@ -651,9 +651,116 @@ Zero allocation when idle; never blocks."
 (defun css-color (rgba)
   (format nil "#~6,'0X" (ash rgba -8)))
 
+(defparameter *litho-nyxt-palettes*
+  '((:litho-stone
+     :background-color    #xFDFBF5FF
+     :background-color-   #xEFECE3FF
+     :background-color+   #xFFFFFFFF
+     :on-background-color #x161614FF
+     :surface-color       #xF4F1E8FF
+     :primary-color       #xD44D28FF
+     :primary-color-      #xAE3F21FF
+     :primary-color+      #xDB694AFF
+     :on-primary-color    #xFDFBF5FF
+     :secondary-color     #xE6E1D5FF
+     :secondary-color-    #xD6D0C2FF
+     :secondary-color+    #xF3F0E7FF
+     :on-secondary-color  #x161614FF
+     :button-color        #xEFECE3FF
+     :button-color-       #xE0DBCEFF
+     :heading-color       #x161614FF
+     :action-color        #xD44D28FF
+     :on-action-color     #xFDFBF5FF
+     :highlight-color     #xD44D28FF
+     :on-highlight-color  #xFDFBF5FF
+     :success-color       #x246B45FF
+     :warning-color       #x9E5A10FF)
+    (:litho-botanical
+     :background-color    #xFCFCF8FF
+     :background-color-   #xECF0E9FF
+     :background-color+   #xFFFFFFFF
+     :on-background-color #x1C2B23FF
+     :surface-color       #xF2F5EEFF
+     :primary-color       #xCC4E28FF
+     :primary-color-      #xA63F20FF
+     :primary-color+      #xD96C4BFF
+     :on-primary-color    #xFCFCF8FF
+     :secondary-color     #xE1E7DCFF
+     :secondary-color-    #xCFD7C9FF
+     :secondary-color+    #xEFF3EBFF
+     :on-secondary-color  #x1C2B23FF
+     :button-color        #xECF0E9FF
+     :button-color-       #xDCE3D7FF
+     :heading-color       #x1C2B23FF
+     :action-color        #xCC4E28FF
+     :on-action-color     #xFCFCF8FF
+     :highlight-color     #xCC4E28FF
+     :on-highlight-color  #xFCFCF8FF
+     :success-color       #x256D46FF
+     :warning-color       #x9B5C12FF)
+    (:litho-charcoal
+     :background-color    #x131411FF
+     :background-color-   #x0C0D0BFF
+     :background-color+   #x1E201BFF
+     :on-background-color #xF0ECE0FF
+     :surface-color       #x1C1E19FF
+     :primary-color       #xF0673EFF
+     :primary-color-      #xC7502CFF
+     :primary-color+      #xF58665FF
+     :on-primary-color    #x131411FF
+     :secondary-color     #x272A23FF
+     :secondary-color-    #x1B1D18FF
+     :secondary-color+    #x34382FFF
+     :on-secondary-color  #xF0ECE0FF
+     :button-color        #x232620FF
+     :button-color-       #x181A16FF
+     :heading-color       #xF0ECE0FF
+     :action-color        #xF0673EFF
+     :on-action-color     #x131411FF
+     :highlight-color     #xF0673EFF
+     :on-highlight-color  #x131411FF
+     :success-color       #x7CC98BFF
+     :warning-color       #xE8B45BFF))
+  "Curated Nyxt 3/4/5 theme palettes for Generix's Chroma Lithograph themes.")
+
 (defun theme-colors (theme)
-  "Full Nyxt 3/4/5 palette derived from Generix's active Motif/CDE theme.
-Adapts contrast accents cleanly for light themes such as :motif-parchment."
+  "Full Nyxt 3/4/5 palette derived from Generix's active Motif/CDE or Chroma Lithograph theme.
+Adapts contrast accents cleanly for light themes such as :motif-parchment and :litho-stone."
+  (let ((curated (cdr (assoc (theme-name theme) *litho-nyxt-palettes* :test #'eq))))
+    (when curated
+      (return-from theme-colors curated)))
+  (when (litho-theme-p theme)
+    (let* ((well (theme-well-base theme))
+           (well-fg (theme-well-fg theme))
+           (light-p (theme-well-light-p theme))
+           (surface0 (theme-surface-0 theme))
+           (surface2 (theme-surface-2 theme))
+           (chrome (theme-chrome-base theme))
+           (accent (theme-signal-accent theme))
+           (on-accent (auto-contrast-fg accent)))
+      (return-from theme-colors
+        (list :background-color well
+              :background-color- surface0
+              :background-color+ (if light-p (adjust-rgba-luma well 0.04f0) surface2)
+              :on-background-color well-fg
+              :surface-color chrome
+              :primary-color accent
+              :primary-color- (adjust-rgba-luma accent -0.18f0)
+              :primary-color+ (adjust-rgba-luma accent 0.16f0)
+              :on-primary-color on-accent
+              :secondary-color surface2
+              :secondary-color- (theme-rule-muted theme)
+              :secondary-color+ (if light-p chrome (adjust-rgba-luma surface2 0.10f0))
+              :on-secondary-color (auto-contrast-fg surface2)
+              :button-color surface0
+              :button-color- (theme-rule-muted theme)
+              :heading-color well-fg
+              :action-color accent
+              :on-action-color on-accent
+              :highlight-color accent
+              :on-highlight-color on-accent
+              :success-color (theme-semantic-fg theme :ok :surface :well)
+              :warning-color (theme-semantic-fg theme :warn :surface :well)))))
   (let* ((well (theme-well-base theme))
          (well-fg (theme-well-fg theme))
          (light-p (theme-well-light-p theme))
@@ -687,19 +794,26 @@ Adapts contrast accents cleanly for light themes such as :motif-parchment."
           :success-color (theme-semantic-fg theme :ok :surface :well)
           :warning-color (theme-semantic-fg theme :warn :surface :well))))
 
-(defun theme-constructor (theme indent)
+(defun theme-constructor-from-colors (colors indent)
   ;; The config initializes a browser slot before there is a live *browser*.
   (with-output-to-string (out)
     (write-string "(make-instance 'theme:theme" out)
-    (loop for (key rgba) on (theme-colors theme) by #'cddr
+    (loop for (key rgba) on colors by #'cddr
           do (format out "~%~A:~(~A~) ~S" indent key (css-color rgba)))
     (write-char #\) out)))
+
+(defun theme-constructor (theme indent)
+  (theme-constructor-from-colors (theme-colors theme) indent))
 
 (defun nyxt-theme-form (&optional name)
   "Return readable Nyxt source without needing Nyxt packages in Generix."
   (let ((theme (if name (find-theme name) (active-theme))))
-    (when theme
-      (format nil "(setf (nyxt::theme nyxt::*browser*) ~A)" (theme-constructor theme "  ")))))
+    (cond (theme
+           (format nil "(setf (nyxt::theme nyxt::*browser*) ~A)" (theme-constructor theme "  ")))
+          ((and name (assoc name *litho-nyxt-palettes* :test #'eq))
+           (format nil "(setf (nyxt::theme nyxt::*browser*) ~A)"
+                   (theme-constructor-from-colors
+                    (cdr (assoc name *litho-nyxt-palettes* :test #'eq)) "  "))))))
 
 ;; Preset generator lives in apps/nyxt-bridge/nyxt-preset.lisp.
 (defgeneric %render-generix-nyxt-config (option))
@@ -808,11 +922,17 @@ NIL includes the active Generix colors. Pass :NO-THEME to keep Nyxt's theme."
 (defmethod ui-render ((node preview) c theme root)
   (let* ((x (ui-draw-x node root)) (y (ui-draw-y node root))
          (width (ui-w node)) (height (ui-h node))
-         (r (theme-chrome-ramp theme))
+         (litho (litho-theme-p theme))
          (col (+ x 16)) (line (+ y 13)) (room (max 4 (floor (- width 32) 9)))
-         (item (preview-item node)) (fg (theme-well-fg theme)) (accent (theme-syn-kw theme)))
-    (paint-bevel c x y width height (theme-well-base theme)
-                 (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 1 :sunken-p t)
+         (item (preview-item node)) (fg (theme-well-fg theme))
+         (accent (if litho (theme-signal-accent theme) (theme-syn-kw theme))))
+    (if litho
+        (progn
+          (canvas-fill-rect c x y width height (theme-well-base theme))
+          (canvas-stroke-rect c x y width height 1 (theme-hairline theme)))
+        (let ((r (theme-chrome-ramp theme)))
+          (paint-bevel c x y width height (theme-well-base theme)
+                       (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 1 :sunken-p t)))
     (with-widget-clip (c (+ x 2) (+ y 2) (max 0 (- width 4)) (max 0 (- height 4)))
       (labels ((line (text color &optional (step 21))
                  (canvas-draw-text c (truncate-text text room) col line color :font :mono)

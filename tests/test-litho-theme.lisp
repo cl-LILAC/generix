@@ -1,0 +1,262 @@
+;;;; Chroma Lithograph UI Pass — Comprehensive Suite & Headless wlroots Captures
+;;;; Run: HOME=$(mktemp -d) sbcl --noinform --non-interactive --load tests/test-litho-theme.lisp
+(require :asdf)
+(asdf:load-asd (truename (merge-pathnames "../generix.asd" *load-truename*)))
+(asdf:load-system :generix)
+(load (merge-pathnames "test-helpers.lisp" *load-truename*))
+
+(defpackage #:generix.litho-theme-test
+  (:use #:cl #:generix.protocol #:generix.canvas #:generix.theme #:generix.ui
+        #:generix.windows #:generix.hal #:generix.tier1 #:generix.session #:generix.test-helpers)
+  (:local-nicknames (#:wb #:generix.workbench)))
+(in-package #:generix.litho-theme-test)
+
+(defmacro check (name form) `(run-check ,name ,form))
+
+(defun %srgb-linear (byte)
+  (let ((c (/ (float byte 1.0d0) 255.0d0)))
+    (if (<= c 0.03928d0)
+        (/ c 12.92d0)
+        (expt (/ (+ c 0.055d0) 1.055d0) 2.4d0))))
+
+(defun wcag-luminance (rgba)
+  (+ (* 0.2126d0 (%srgb-linear (ldb (byte 8 24) rgba)))
+     (* 0.7152d0 (%srgb-linear (ldb (byte 8 16) rgba)))
+     (* 0.0722d0 (%srgb-linear (ldb (byte 8 8) rgba)))))
+
+(defun wcag-contrast-ratio (fg bg)
+  (let* ((l1 (wcag-luminance fg))
+         (l2 (wcag-luminance bg))
+         (hi (max l1 l2))
+         (lo (min l1 l2)))
+    (/ (+ hi 0.05d0) (+ lo 0.05d0))))
+
+(defun contrast-ratio (fg bg)
+  (let* ((l1 (rgba-relative-luminance fg))
+         (l2 (rgba-relative-luminance bg))
+         (hi (max l1 l2))
+         (lo (min l1 l2)))
+    (/ (+ hi 0.05d0) (+ lo 0.05d0))))
+
+(defun pixel-at (canvas x y)
+  (let* ((w (canvas-width canvas))
+         (sap (canvas-sap canvas))
+         (off (* 4 (+ x (* y w))))
+         (b (sb-sys:sap-ref-8 sap off))
+         (g (sb-sys:sap-ref-8 sap (+ off 1)))
+         (r (sb-sys:sap-ref-8 sap (+ off 2)))
+         (a (sb-sys:sap-ref-8 sap (+ off 3))))
+    (logior (ash r 24) (ash g 16) (ash b 8) a)))
+
+(defun run-session-checks (capture-p)
+  (with-temp-dir (home "litho-theme-home-" :in "build/")
+    (let* ((wb:*notes-dir* (merge-pathnames "notes/" home))
+           (wb:*notes-outbox-dir* (merge-pathnames "outbox/" home))
+           (wb::*notes-cache-dir* (merge-pathnames "cache/" home))
+           (wb:*workbench-pins-path* (merge-pathnames "pins.sexp" home))
+           (wb:*workbench-state-path* (merge-pathnames "state.sexp" home))
+           (wb::*workbench-pins-loaded-path* :unloaded)
+           (generix.switchyard-app::*next-poll* most-positive-fixnum)
+           (wb:*switchyard-notes-provider* nil))
+      (ensure-directories-exist wb:*notes-dir*)
+      (ensure-directories-exist wb:*notes-outbox-dir*)
+      (let* ((sess (make-workspace-session
+                    :library (if capture-p "build/libhal_wlroots.so" "build/libhal_mock.so")
+                    :headless-p t :nested-p nil :width 1280 :height 800
+                    :launch-listener-p nil :launch-inspector-p nil)))
+        (unwind-protect
+             (flet ((pump (&optional (n 4))
+                      (dotimes (i n) (session-step sess :timeout-ms (if capture-p 16 0)))))
+               (pump 4)
+               (let* ((win (invoke-command 'open-workbench nil))
+                      (app (native-window-app win)))
+                 (pump 6)
+                 ;; Check Workbench Settings registers all 3 Litho theme buttons
+                 (wb:select-mode app :settings)
+                 (pump 4)
+                 (check "Workbench Settings registers :litho-stone / :litho-botanical / :litho-charcoal"
+                        (every (lambda (id) (not (null (ui-find-node (ui-app-root app) id))))
+                               '(:set-theme-litho-stone :set-theme-litho-botanical :set-theme-litho-charcoal)))
+                 (when capture-p
+                   ;; Capture Settings view in :litho-stone
+                   (switch-theme :litho-stone)
+                   (pump 6)
+                   (capture-session-png sess "build/litho-stone-settings.png")
+                   (check "Captured Settings view in :litho-stone"
+                          (probe-file "build/litho-stone-settings.png"))
+                   ;; Switch to REPL + Inspector Drawer + Desktop Toast + Wholine for all 3 colorways
+                   (wb:select-mode app :repl)
+                   (wb:open-workbench-inspector (find-theme :litho-stone))
+                   (generix.notifications:push-notification
+                    :app-name "side2"
+                    :summary "gbc-main finished"
+                    :body "301/301 checks PASS, 0 B idle GC."
+                    :urgency :normal)
+                   (generix.front-panel:front-panel-set-mouse-doc
+                    (session-front-panel sess)
+                    "#<WORKBENCH-STUDIO :LITHO>"
+                    "Focus / Interact"
+                    "Splice into Listener"
+                    "Inspect / Actions")
+                   (dolist (spec '((:litho-stone "build/litho-stone-demo.png")
+                                   (:litho-botanical "build/litho-botanical-demo.png")
+                                   (:litho-charcoal "build/litho-charcoal-demo.png")))
+                     (destructuring-bind (tid path) spec
+                       (switch-theme tid)
+                       (pump 6)
+                       (multiple-value-bind (written w h) (capture-session-png sess path)
+                         (check (format nil "wlroots capture ~A (~Dx~D)" tid w h)
+                                (and (probe-file written) (= w 1280) (= h 800)))))))
+                 ;; Verify toast dismissal clears *toast-hit-boxes* & 0 B steady-state idle under :litho-stone
+                 (switch-theme :litho-stone)
+                 (generix.notifications:push-notification :summary "transient" :body "dismiss me")
+                 (pump 4)
+                 (generix.notifications:dismiss-notification :all)
+                 (pump 12)
+                 (check "toast dismissal clears *toast-hit-boxes*"
+                        (null generix.notifications::*toast-hit-boxes*))
+                 (setf (generix.session::next-widget-poll sess)
+                       (+ (get-internal-real-time) (* 10 internal-time-units-per-second)))
+                 (sb-ext:gc :full t)
+                 (when (fboundp 'sb-impl::run-pending-finalizers)
+                   (funcall 'sb-impl::run-pending-finalizers))
+                 (sb-ext:gc :full t)
+                 (let ((before (sb-ext:get-bytes-consed)))
+                   (dotimes (i 512) (session-step sess :timeout-ms 0))
+                   (let ((delta (- (sb-ext:get-bytes-consed) before)))
+                     (check (format nil "0 B steady-state idle consing under :litho-stone (got ~D B)" delta)
+                            (zerop delta))))
+                 ;; Restore default theme cleanly
+                 (switch-theme :motif-crimson)))
+          (ignore-errors (destroy-desktop-session sess)))))))
+
+(with-checks ("Chroma Lithograph Theme & UI Pass")
+  (format t "~%=== Generix Chroma Lithograph Theme & UI Tests ===~%")
+  (ensure-fonts-loaded)
+
+  ;; 1. Theme registration, setting membership, and Motif default preservation
+  (let ((choices (rest (setting-value-type (find-setting :active-theme)))))
+    (check "default :active-theme stays :motif-crimson for backwards compat"
+           (eq (setting-default-value (find-setting :active-theme)) :motif-crimson))
+    (dolist (tid '(:litho-stone :litho-botanical :litho-charcoal))
+      (check (format nil "~A is registered in :active-theme choices" tid)
+             (not (null (member tid choices))))
+      (check (format nil "~A resolves to a LITHO-THEME instance" tid)
+             (let ((th (find-theme tid)))
+               (and th (litho-theme-p th) (typep th 'litho-theme))))))
+
+  ;; 2. Palette contrast & token integrity across all 3 Litho themes
+  (dolist (tid '(:litho-stone :litho-botanical :litho-charcoal))
+    (let* ((th (find-theme tid))
+           (chrome-bg (bevel-ramp-base (theme-chrome-ramp th)))
+           (active-bg (bevel-ramp-base (theme-active-ramp th)))
+           (well-bg (theme-well-base th)))
+      (check (format nil "~A well semantic contrast >= 3.0" tid)
+             (every (lambda (role)
+                      (>= (contrast-ratio (theme-semantic-fg th role :surface :well) well-bg) 3.0d0))
+                    '(nil :ok :warn :err :accent :muted)))
+      (check (format nil "~A chrome semantic contrast >= 3.0" tid)
+             (every (lambda (role)
+                      (>= (contrast-ratio (theme-semantic-fg th role :surface :chrome) chrome-bg) 3.0d0))
+                    '(nil :ok :warn :err :accent :muted)))
+      (check (format nil "~A active title flag WCAG contrast >= 4.5" tid)
+             (>= (wcag-contrast-ratio (bevel-ramp-fg (theme-active-ramp th)) active-bg) 4.5d0))
+      (check (format nil "~A inactive title flag WCAG contrast >= 4.5" tid)
+             (>= (wcag-contrast-ratio (theme-inactive-flag-fg th) (theme-inactive-flag-bg th)) 4.5d0))
+      (check (format nil "~A disabled label WCAG contrast on surface-0 >= 3.0" tid)
+             (>= (wcag-contrast-ratio (theme-disabled-fg th) (theme-surface-0 th)) 3.0d0))
+      (check (format nil "~A Genera Wholine WCAG contrast >= 10.0" tid)
+             (>= (wcag-contrast-ratio (theme-wholine-fg th) (theme-wholine-bg th)) 10.0d0))
+      (check (format nil "~A presentation accents are distinct RGBA32 values" tid)
+             (let ((f (theme-presentation-accent th :file))
+                   (a (theme-presentation-accent th :agent))
+                   (c (theme-presentation-accent th :command))
+                   (x (theme-presentation-accent th :activity))
+                   (fn (theme-presentation-accent th :function)))
+               (and (plusp f) (plusp a) (plusp c) (plusp x) (plusp fn)
+                    (/= f a) (/= c fn))))))
+
+  ;; 3. Canvas primitives: canvas-fill-hard-shadow & canvas-fill-stipple-rect
+  (let ((c (make-rgba-canvas 64 64)))
+    (unwind-protect
+         (progn
+           (canvas-clear c #xFFFFFFFF)
+           (canvas-fill-hard-shadow c 10 10 20 20 :offset-x 4 :offset-y 4 :rgba #x161614FF)
+           (check "canvas-fill-hard-shadow paints right & bottom L-strips only, not interior"
+                  (and (= (pixel-at c 15 15) #xFFFFFFFF)
+                       (= (pixel-at c 32 15) #x161614FF)
+                       (= (pixel-at c 15 32) #x161614FF)
+                       (= (pixel-at c 32 32) #x161614FF)
+                       (= (pixel-at c 5 5) #xFFFFFFFF)))
+           (canvas-fill-stipple-rect c 0 0 24 12 #xEFEADDFF #x161614FF :step 6 :stripe-w 2)
+           (check "canvas-fill-stipple-rect draws alternating vertical print stripes"
+                  (and (= (pixel-at c 0 4) #x161614FF)
+                       (= (pixel-at c 1 4) #x161614FF)
+                       (= (pixel-at c 3 4) #xEFEADDFF)
+                       (= (pixel-at c 6 4) #x161614FF))))
+      (destroy-rgba-canvas c)))
+
+  ;; 4. Window frame geometry contract & distinct active vs inactive Title Flags
+  (let* ((th (find-theme :litho-stone))
+         (c1 (make-rgba-canvas 320 180))
+         (c2 (make-rgba-canvas 320 180)))
+    (unwind-protect
+         (multiple-value-bind (cx cy cw ch mr tr fr cl)
+             (draw-window-frame th c1 320 180 "Super-Workbench" :focused-p t :badge "SIDE2")
+           (draw-window-frame th c2 320 180 "Super-Workbench" :focused-p nil)
+           (check "litho draw-window-frame returns valid content bounds & 4 gadget rects"
+                  (and (> cx 0) (> cy 20) (> cw 200) (> ch 100)
+                       (= (length mr) 4) (= (length tr) 4) (= (length fr) 4) (= (length cl) 4)
+                       (< (first mr) (first tr))
+                       (< (first fr) (first cl))))
+           (check "litho focused vs inactive title flag fills differ"
+                  (/= (pixel-at c1 (+ (first tr) 4) (+ (second tr) 4))
+                      (pixel-at c2 (+ (first tr) 4) (+ (second tr) 4)))))
+      (destroy-rgba-canvas c1)
+      (destroy-rgba-canvas c2)))
+
+  ;; 5. Widget render sanity & 0 B idle render gate under :litho-stone
+  (let* ((th (find-theme :litho-stone))
+         (prev (active-theme))
+         (c (make-rgba-canvas 420 260)))
+    (unwind-protect
+         (progn
+           (set-active-theme th)
+           (let* ((btn-ok (make-instance 'ui-button :label "Apply" :active-fn (lambda () t)))
+                  (btn-dis (make-instance 'ui-button :label "Disabled" :enabled-p nil))
+                  (chip (make-instance 'ui-presentation-chip :label "theme.lisp" :ptype :file))
+                  (inp (make-instance 'ui-text-input :text "@lisp/theme.lisp"))
+                  (tbl (make-instance 'ui-table :headers '("Slot" "Value")
+                                      :rows '(("NAME" "LITHO-STONE") ("GC" "0 B"))))
+                  (root (make-instance 'ui-root
+                                       :children (list (make-instance 'ui-vstack :gap 6 :padding 8
+                                                                      :children (list btn-ok btn-dis chip inp tbl))))))
+             (ui-measure root 420 260)
+             (ui-layout root 0 0 420 260)
+             (ui-focus root inp)
+             (ui-render root c th root)
+             (check "litho widget tree paints non-empty pixels"
+                    (> (distinct-octet-count
+                        (let ((buf (make-array (* 4 64 64) :element-type '(unsigned-byte 8))))
+                          (dotimes (i (length buf) buf)
+                            (setf (aref buf i) (sb-sys:sap-ref-8 (canvas-sap c) i)))))
+                       3))
+             (sb-ext:gc :full t)
+             (let ((before (sb-ext:get-bytes-consed)))
+               (dotimes (i 128) (ui-render root c th root))
+               (let ((delta (- (sb-ext:get-bytes-consed) before)))
+                 (check (format nil "0 B widget render loop under :litho-stone (got ~D B)" delta)
+                        (zerop delta))))))
+      (set-active-theme prev)
+      (destroy-rgba-canvas c)))
+
+  ;; 6. Nyxt Bridge theme parity across all 3 Litho themes
+  (dolist (tid '(:litho-stone :litho-botanical :litho-charcoal))
+    (let ((form (generix.nyxt-bridge:nyxt-theme-form tid)))
+      (check (format nil "Nyxt bridge generates valid theme form for ~A" tid)
+             (and (stringp form) (plusp (length form))
+                  (search "background-color" form)))))
+
+  ;; 7. Live Session (mock or headless wlroots capture) + Workbench Settings + 0 B idle gate
+  (let ((capture-p (equal "1" (sb-ext:posix-getenv "GENERIX_LITHO_CAPTURE"))))
+    (run-session-checks capture-p)))

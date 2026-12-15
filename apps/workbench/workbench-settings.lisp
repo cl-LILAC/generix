@@ -156,12 +156,18 @@
   (:default-initargs :padding 8 :gap 4))
 
 (defmethod ui-render ((card settings-section-card) canvas theme root)
-  (let* ((r (theme-chrome-ramp theme))
-         (x (ui-draw-x card root)) (y (ui-draw-y card root))
-         (w (ui-w card)) (h (ui-h card)))
-    (generix.jewel:jewel-bevel canvas x y w h
-                               (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r)
-                               :bevel 2 :accent-top-rgba (card-accent card)))
+  (let ((x (ui-draw-x card root)) (y (ui-draw-y card root))
+        (w (ui-w card)) (h (ui-h card)))
+    (if (litho-theme-p theme)
+        (progn
+          (canvas-fill-rect canvas x y w h (theme-chrome-base theme))
+          (canvas-stroke-rect canvas x y w h 1 (theme-hairline theme))
+          (when (> h 3)
+            (canvas-fill-rect canvas x y w 3 (theme-signal-accent theme))))
+        (let ((r (theme-chrome-ramp theme)))
+          (generix.jewel:jewel-bevel canvas x y w h
+                                     (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r)
+                                     :bevel 2 :accent-top-rgba (card-accent card)))))
   (call-next-method))
 
 (defclass font-preview-card (ui-node)
@@ -178,7 +184,6 @@
 
 (defmethod ui-render ((node font-preview-card) canvas theme root)
   (let* ((app (preview-app node))
-         (r (theme-chrome-ramp theme))
          (x (ui-draw-x node root)) (y (ui-draw-y node root))
          (w (ui-w node)) (h (ui-h node))
          (ui-px generix.canvas:*ui-font-size*)
@@ -186,8 +191,13 @@
          (nt-px (%current-element-font-size app :notes))
          (rp-px (%current-element-font-size app :repl))
          (ls-px (%current-element-font-size app :lisp-shell)))
-    (canvas-fill-bevel-rect canvas x y w h (theme-well-base theme)
-                            (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 2 :sunken-p t)
+    (if (litho-theme-p theme)
+        (progn
+          (canvas-fill-rect canvas x y w h (theme-well-base theme))
+          (canvas-stroke-rect canvas x y w h 1 (theme-hairline theme)))
+        (let ((r (theme-chrome-ramp theme)))
+          (canvas-fill-bevel-rect canvas x y w h (theme-well-base theme)
+                                  (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 2 :sunken-p t)))
     (with-widget-clip (canvas (+ x 6) (+ y 4) (max 0 (- w 12)) (max 0 (- h 8)))
       (let* ((cy (+ y 8))
              (ui-line (format nil "UI Chrome (~Dpx, ~A) · Buttons, Rail, Headers & Tables"
@@ -322,6 +332,77 @@
                        (%invalidate-workbench-layout app)
                        (%refresh-settings-ui app)
                        (generix.jewel:jewel-sound :click))))
+
+(defparameter *theme-display-specs*
+  '((:motif-crimson   :set-theme-crimson         "Crimson")
+    (:motif-indigo    :set-theme-indigo          "Indigo")
+    (:motif-obsidian  :set-theme-obsidian        "Obsidian")
+    (:motif-broica    :set-theme-broica          "Broica")
+    (:motif-parchment :set-theme-parchment       "Parchment")
+    (:litho-stone     :set-theme-litho-stone     "Litho Stone")
+    (:litho-botanical :set-theme-litho-botanical "Litho Botanical")
+    (:litho-charcoal  :set-theme-litho-charcoal  "Litho Charcoal")
+    (:genera-beos     :set-theme-genera          "Genera BeOS")
+    (:amiga-wb3       :set-theme-amiga           "Amiga WB3"))
+  "Stable widget IDs and readable display labels for bundled Generix themes.")
+
+(defun %theme-setting-choices ()
+  "Discover every registered desktop theme dynamically from :ACTIVE-THEME and LIST-THEMES."
+  (let* ((desc (find-setting :active-theme))
+         (vtype (and desc (setting-value-type desc)))
+         (from-setting (when (and (consp vtype) (eq (car vtype) 'member))
+                         (copy-list (cdr vtype))))
+         (choices (copy-list from-setting)))
+    (dolist (th (generix.theme:list-themes))
+      (let ((k (generix.theme:theme-name th)))
+        (unless (member k choices :test #'eq)
+          (setf choices (nconc choices (list k))))))
+    choices))
+
+(defun %theme-button-spec (theme-key)
+  "Return (VALUES WIDGET-ID READABLE-LABEL) for THEME-KEY."
+  (let ((entry (assoc theme-key *theme-display-specs* :test #'eq)))
+    (if entry
+        (values (second entry) (third entry))
+        (values (intern (format nil "SET-THEME-~A" (symbol-name theme-key)) :keyword)
+                (substitute #\Space #\- (string-capitalize (symbol-name theme-key)))))))
+
+(defun %theme-litho-key-p (theme-key)
+  (let ((th (generix.theme:find-theme theme-key)))
+    (or (and th (litho-theme-p th))
+        (uiop:string-prefix-p "LITHO-" (symbol-name theme-key)))))
+
+(defun %theme-motif-key-p (theme-key)
+  (uiop:string-prefix-p "MOTIF-" (symbol-name theme-key)))
+
+(defun %make-theme-choice-button (app theme-key)
+  (multiple-value-bind (id label) (%theme-button-spec theme-key)
+    (let* ((key theme-key)
+           (th (generix.theme:find-theme key))
+           (doc (and th (generix.theme:theme-documentation th)))
+           (hint (if (and (stringp doc) (plusp (length doc))) doc label)))
+      (%choice-btn app id label
+                   (lambda () (eq (setting-value :active-theme) key))
+                   (lambda () (generix.theme:switch-theme key))
+                   hint))))
+
+(defun %build-theme-choice-rows (app)
+  "Build grouped, overflow-free theme selector rows covering all registered themes."
+  (let ((motif nil) (litho nil) (other nil))
+    (dolist (key (%theme-setting-choices))
+      (cond ((%theme-motif-key-p key) (push key motif))
+            ((%theme-litho-key-p key) (push key litho))
+            (t (push key other))))
+    (remove nil
+            (list (when motif
+                    (apply #'%setting-row "Motif Themes"
+                           (mapcar (lambda (k) (%make-theme-choice-button app k)) (nreverse motif))))
+                  (when litho
+                    (apply #'%setting-row "Chroma Lithograph"
+                           (mapcar (lambda (k) (%make-theme-choice-button app k)) (nreverse litho))))
+                  (when other
+                    (apply #'%setting-row "Classic & Custom"
+                           (mapcar (lambda (k) (%make-theme-choice-button app k)) (nreverse other))))))))
 
 (defun %save-all-settings (app)
   (save-workbench-state app)
@@ -577,54 +658,41 @@
                          (make-instance 'settings-section-card :id :settings-sec-theme
                            :title "Theme, Motion & Sound" :accent #xD94E5EFF
                            :children
-                           (list (%section-heading "THEME, MOTION & SOUND"
-                                                   "Live desktop Motif ramp, chrome finish, springs & tactile audio")
-                                 (%setting-row "Active Motif Theme"
-                                   (%choice-btn app :set-theme-crimson "Crimson"
-                                                (lambda () (eq (setting-value :active-theme) :motif-crimson))
-                                                (lambda () (generix.theme:switch-theme :motif-crimson)))
-                                   (%choice-btn app :set-theme-indigo "Indigo"
-                                                (lambda () (eq (setting-value :active-theme) :motif-indigo))
-                                                (lambda () (generix.theme:switch-theme :motif-indigo)))
-                                   (%choice-btn app :set-theme-obsidian "Obsidian"
-                                                (lambda () (eq (setting-value :active-theme) :motif-obsidian))
-                                                (lambda () (generix.theme:switch-theme :motif-obsidian)))
-                                   (%choice-btn app :set-theme-broica "Broica"
-                                                (lambda () (eq (setting-value :active-theme) :motif-broica))
-                                                (lambda () (generix.theme:switch-theme :motif-broica)))
-                                   (%choice-btn app :set-theme-parchment "Parchment"
-                                                (lambda () (eq (setting-value :active-theme) :motif-parchment))
-                                                (lambda () (generix.theme:switch-theme :motif-parchment))))
-                                 (%setting-row "Chrome Finish"
-                                   (%choice-btn app :set-finish-jewel "Jewel"
-                                                (lambda () (eq (setting-value :ui-chrome-finish) :jewel-hybrid))
-                                                (lambda () (setf (setting-value :ui-chrome-finish :by :workbench) :jewel-hybrid)))
-                                   (%choice-btn app :set-finish-sgi "SGI"
-                                                (lambda () (eq (setting-value :ui-chrome-finish) :sgi-machined))
-                                                (lambda () (setf (setting-value :ui-chrome-finish :by :workbench) :sgi-machined)))
-                                   (%choice-btn app :set-finish-flat "Flat"
-                                                (lambda () (eq (setting-value :ui-chrome-finish) :flat-motif))
-                                                (lambda () (setf (setting-value :ui-chrome-finish :by :workbench) :flat-motif))))
-                                 (%setting-row "Motion Profile"
-                                   (%choice-btn app :set-motion-spring "Spring"
-                                                (lambda () (eq (setting-value :ui-motion-profile) :spring))
-                                                (lambda () (setf (setting-value :ui-motion-profile :by :workbench) :spring)))
-                                   (%choice-btn app :set-motion-snappy "Snappy"
-                                                (lambda () (eq (setting-value :ui-motion-profile) :snappy))
-                                                (lambda () (setf (setting-value :ui-motion-profile :by :workbench) :snappy)))
-                                   (%choice-btn app :set-motion-smooth "Smooth"
-                                                (lambda () (eq (setting-value :ui-motion-profile) :smooth))
-                                                (lambda () (setf (setting-value :ui-motion-profile :by :workbench) :smooth)))
-                                   (%choice-btn app :set-motion-instant "Instant"
-                                                (lambda () (eq (setting-value :ui-motion-profile) :instant))
-                                                (lambda () (setf (setting-value :ui-motion-profile :by :workbench) :instant))))
-                                 (%setting-row "Tactile UI Sounds"
-                                   (%choice-btn app :set-sounds-on "ON"
-                                                (lambda () (not (null (setting-value :ui-sounds))))
-                                                (lambda () (setf (setting-value :ui-sounds :by :workbench) t)))
-                                   (%choice-btn app :set-sounds-off "OFF"
-                                                (lambda () (null (setting-value :ui-sounds)))
-                                                (lambda () (setf (setting-value :ui-sounds :by :workbench) nil)))))))
+                           (append
+                            (list (%section-heading "THEME, MOTION & SOUND"
+                                                    "Live desktop themes, Chroma Lithograph, chrome finish, springs & audio"))
+                            (%build-theme-choice-rows app)
+                            (list
+                             (%setting-row "Chrome Finish"
+                               (%choice-btn app :set-finish-jewel "Jewel"
+                                            (lambda () (eq (setting-value :ui-chrome-finish) :jewel-hybrid))
+                                            (lambda () (setf (setting-value :ui-chrome-finish :by :workbench) :jewel-hybrid)))
+                               (%choice-btn app :set-finish-sgi "SGI"
+                                            (lambda () (eq (setting-value :ui-chrome-finish) :sgi-machined))
+                                            (lambda () (setf (setting-value :ui-chrome-finish :by :workbench) :sgi-machined)))
+                               (%choice-btn app :set-finish-flat "Flat"
+                                            (lambda () (eq (setting-value :ui-chrome-finish) :flat-motif))
+                                            (lambda () (setf (setting-value :ui-chrome-finish :by :workbench) :flat-motif))))
+                             (%setting-row "Motion Profile"
+                               (%choice-btn app :set-motion-spring "Spring"
+                                            (lambda () (eq (setting-value :ui-motion-profile) :spring))
+                                            (lambda () (setf (setting-value :ui-motion-profile :by :workbench) :spring)))
+                               (%choice-btn app :set-motion-snappy "Snappy"
+                                            (lambda () (eq (setting-value :ui-motion-profile) :snappy))
+                                            (lambda () (setf (setting-value :ui-motion-profile :by :workbench) :snappy)))
+                               (%choice-btn app :set-motion-smooth "Smooth"
+                                            (lambda () (eq (setting-value :ui-motion-profile) :smooth))
+                                            (lambda () (setf (setting-value :ui-motion-profile :by :workbench) :smooth)))
+                               (%choice-btn app :set-motion-instant "Instant"
+                                            (lambda () (eq (setting-value :ui-motion-profile) :instant))
+                                            (lambda () (setf (setting-value :ui-motion-profile :by :workbench) :instant))))
+                             (%setting-row "Tactile UI Sounds"
+                               (%choice-btn app :set-sounds-on "ON"
+                                            (lambda () (not (null (setting-value :ui-sounds))))
+                                            (lambda () (setf (setting-value :ui-sounds :by :workbench) t)))
+                               (%choice-btn app :set-sounds-off "OFF"
+                                            (lambda () (null (setting-value :ui-sounds)))
+                                            (lambda () (setf (setting-value :ui-sounds :by :workbench) nil))))))))
                        ;; Category filter strip (uses ui-button :active-fn, never ui-tab-view)
                        (cat-bar
                          (make-instance 'ui-hstack :padding 2 :gap 4 :children

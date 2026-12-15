@@ -77,6 +77,7 @@
          (w (ui-w n)) (h (ui-h n))
          (r (theme-chrome-ramp theme))
          (ar (theme-active-ramp theme))
+         (litho-p (litho-theme-p theme))
          (surf (ui-badge-surface n))
          (role (label-color-role n))
          (led (ui-badge-led-role n))
@@ -84,21 +85,36 @@
          (text (%badge-display-text n))
          (fg (ecase surf
                (:sunken-well
-                (paint-bevel c x y w h (theme-well-base theme)
-                             (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 1 :sunken-p t)
+                (if litho-p
+                    (progn
+                      (canvas-fill-rect c x y w h (theme-well-base theme))
+                      (when (and (> w 1) (> h 1))
+                        (canvas-stroke-rect c x y w h 1 (theme-hairline theme))))
+                    (paint-bevel c x y w h (theme-well-base theme)
+                                 (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 1 :sunken-p t))
                 (theme-role-color theme role :well))
                (:chrome
-                (paint-bevel c x y w h (bevel-ramp-base r)
-                             (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 1)
+                (if litho-p
+                    (progn
+                      (canvas-fill-rect c x y w h (theme-surface-2 theme))
+                      (when (and (> w 1) (> h 1))
+                        (canvas-stroke-rect c x y w h 1 (theme-hairline theme))))
+                    (paint-bevel c x y w h (bevel-ramp-base r)
+                                 (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 1))
                 (theme-role-color theme role :chrome))
                (:pill
                 (let ((bg (case role
                             (:ok (theme-ok-bg theme))
                             (:warn (theme-warn-bg theme))
                             (:err (theme-err-bg theme))
-                            (:accent (bevel-ramp-base ar))
-                            (otherwise (bevel-ramp-sel r)))))
-                  (paint-bevel c x y w h bg (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 1)
+                            (:accent (if litho-p (theme-active-base theme) (bevel-ramp-base ar)))
+                            (otherwise (if litho-p (theme-surface-0 theme) (bevel-ramp-sel r))))))
+                  (if litho-p
+                      (progn
+                        (canvas-fill-rect c x y w h bg)
+                        (when (and (> w 1) (> h 1))
+                          (canvas-stroke-rect c x y w h 1 (theme-hairline theme))))
+                      (paint-bevel c x y w h bg (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 1))
                   (if (eq role :accent)
                       (bevel-ramp-fg ar)
                       (auto-contrast-fg bg))))))
@@ -393,9 +409,18 @@
     (setf (ui-label-text (card-subtitle-node n)) (or value ""))))
 
 (defmethod ui-render :before ((n ui-section-card) c theme root)
-  (let ((r (theme-chrome-ramp theme)))
-    (paint-bevel c (ui-draw-x n root) (ui-draw-y n root) (ui-w n) (ui-h n)
-                 (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 1)))
+  (let ((x (ui-draw-x n root)) (y (ui-draw-y n root))
+        (w (ui-w n)) (h (ui-h n)))
+    (if (litho-theme-p theme)
+        (progn
+          (canvas-fill-rect c x y w h (theme-surface-2 theme))
+          (when (and (> w 1) (> h 1))
+            (canvas-stroke-rect c x y w h 1 (theme-hairline theme)))
+          (when (and (> w 4) (> h 2))
+            (canvas-fill-rect c (+ x 1) (+ y 1) 2 (- h 2) (theme-signal-accent theme))))
+        (let ((r (theme-chrome-ramp theme)))
+          (paint-bevel c x y w h
+                       (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 1)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; UI-READOUT-STRIP — Sunken LCD/Well Horizontal Telemetry Strip
