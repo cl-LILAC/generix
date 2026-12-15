@@ -385,6 +385,67 @@
       (set-active-theme prev)
       (destroy-rgba-canvas c)))
 
+  ;; 5b. Selection text color inversion regression under :litho-stone and :litho-botanical
+  ;;     Active selection fills with dark ink (carbon black / deep pine), so highlighted
+  ;;     characters in Workbench Notes/Code (ui-code-view) must invert to bevel-ramp-fg.
+  (let ((prev (active-theme))
+        (c (make-rgba-canvas 420 120)))
+    (unwind-protect
+         (dolist (tid '(:litho-stone :litho-botanical))
+           (let* ((th (find-theme tid))
+                  (ar (theme-active-ramp th))
+                  (sel-bg (bevel-ramp-base ar))
+                  (sel-fg (bevel-ramp-fg ar))
+                  (sample "PRE SELECTED TEXT POST")
+                  (buf (generix.editor:make-editor-buffer :name "note.md" :text sample :syntax :markdown))
+                  (view (make-instance 'wb::ui-code-view :buffer buf :app nil))
+                  (root (make-instance 'ui-root :children (list view))))
+             (check (format nil "~A selection active-ramp fg/bg WCAG contrast >= 4.5" tid)
+                    (>= (wcag-contrast-ratio sel-fg sel-bg) 4.5d0))
+             (set-active-theme th)
+             (setf (generix.editor:buffer-mark buf) (cons 0 4)
+                   (generix.editor:buffer-cursor-line buf) 0
+                   (generix.editor:buffer-cursor-col buf) 17)
+             (canvas-clear c #x000000FF)
+             (ui-measure root 420 120)
+             (ui-layout root 0 0 420 120)
+             (ui-render root c th root)
+             (let* ((font (wb::code-font view))
+                    (gutter (wb::code-gutter view))
+                    (row-h (wb::code-row-height view))
+                    (text-x (+ (ui-draw-x view root) (wb::code-prose-margin view) gutter))
+                    (sy (+ (ui-draw-y view root) 3))
+                    (pre-w (canvas-measure-text c (subseq sample 0 4) :font font))
+                    (sel-end-w (canvas-measure-text c (subseq sample 0 17) :font font))
+                    (full-w (canvas-measure-text c sample :font font))
+                    (sel-x0 (min 420 (+ text-x pre-w)))
+                    (sel-x1 (min 420 (+ text-x sel-end-w)))
+                    (full-x1 (min 420 (+ text-x full-w)))
+                    (y1 (min 120 (+ sy row-h)))
+                    (pre-dark-ink-pixels 0)
+                    (dark-bg-pixels 0)
+                    (bright-fg-pixels 0)
+                    (post-dark-ink-pixels 0))
+               (loop for py from sy below y1 do
+                 (loop for px from text-x below (max text-x (- sel-x0 1))
+                       for pix = (pixel-at c px py) do
+                         (when (<= (wcag-luminance pix) 0.25d0) (incf pre-dark-ink-pixels)))
+                 (loop for px from sel-x0 below sel-x1
+                       for pix = (pixel-at c px py) do
+                         (when (= pix sel-bg) (incf dark-bg-pixels))
+                         (when (>= (wcag-luminance pix) 0.50d0) (incf bright-fg-pixels)))
+                 (loop for px from (min 420 (+ sel-x1 2)) below full-x1
+                       for pix = (pixel-at c px py) do
+                         (when (<= (wcag-luminance pix) 0.25d0) (incf post-dark-ink-pixels))))
+               (check (format nil "~A ui-code-view highlighted text inverts to bright ink on dark selection (pre=~D bg=~D bright-fg=~D post=~D)"
+                              tid pre-dark-ink-pixels dark-bg-pixels bright-fg-pixels post-dark-ink-pixels)
+                      (and (> pre-dark-ink-pixels 10)
+                           (> dark-bg-pixels 100)
+                           (> bright-fg-pixels 20)
+                           (> post-dark-ink-pixels 10))))))
+      (set-active-theme prev)
+      (destroy-rgba-canvas c)))
+
   ;; 6. Nyxt Bridge theme parity across all 3 Litho themes
   (dolist (tid '(:litho-stone :litho-botanical :litho-charcoal))
     (let ((form (generix.nyxt-bridge:nyxt-theme-form tid)))

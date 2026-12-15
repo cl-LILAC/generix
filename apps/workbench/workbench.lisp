@@ -1339,6 +1339,7 @@ One column stays free for the cursor after the last character of a row."
          (cursor-line (ed:buffer-cursor-line b)) (cursor-col (ed:buffer-cursor-col b))
          (pattern (ed:editor-search-pattern view))
          (selected (bevel-ramp-base (theme-active-ramp theme)))
+         (sel-fg (bevel-ramp-fg (theme-active-ramp theme)))
          (spark (ed:editor-spark-alpha b))
          (spark-rgba (ed:editor-spark-rgba b)))
     (canvas-fill-rect c x y (ui-w view) (ui-h view) (theme-well-base theme))
@@ -1350,7 +1351,12 @@ One column stays free for the cursor after the last character of a row."
               (let* ((text (aref lines line)) (len (length text)) (lastp (= end len))
                      ;; The columns of TEXT that this row draws: LO up to HI.
                      (lo (if cols start (min len scroll)))
-                     (hi (if cols end (min len (+ scroll cw 1)))))
+                     (hi (if cols end (min len (+ scroll cw 1))))
+                     (in-sel-line (and sl (<= sl line el)))
+                     (row-sel-lo (when in-sel-line
+                                   (if linewise lo (max lo (if (= line sl) sc 0)))))
+                     (row-sel-hi (when in-sel-line
+                                   (if linewise hi (min hi (if (= line el) ec end))))))
                 (flet ((px (col)
                          (let ((c-end (max lo (min col len))))
                            (if (<= c-end lo)
@@ -1379,11 +1385,11 @@ One column stays free for the cursor after the last character of a row."
                                (canvas-fill-rect c hx sy hw row-h (theme-search-bg theme))
                                (canvas-stroke-rect c hx sy hw row-h 1 (theme-search-border theme))
                                (setf at hit-end))))
-                  (when (and sl (<= sl line el))
+                  (when in-sel-line
                     (if linewise
                         (canvas-fill-rect c (- text-x 3) sy (max 0 (- content-w gutter)) row-h selected)
-                        (let ((from (max lo (if (= line sl) sc 0)))
-                              (to (min hi (if (= line el) ec end)))
+                        (let ((from row-sel-lo)
+                              (to row-sel-hi)
                               ;; A selection that runs on past this line includes its line break.
                               (break (if (and (< line el) lastp) step 0)))
                           (when (and (<= from hi) (or (< from to) (plusp break)))
@@ -1401,22 +1407,48 @@ One column stays free for the cursor after the last character of a row."
                     (destructuring-bind (a z color) span
                       (let ((a (max lo a)) (z (min z hi)))
                         (when (< a z)
-                          (canvas-draw-text c (subseq text a z) (px a) (+ sy text-dy) color :font font)))))
+                          (if (and row-sel-lo (< row-sel-lo row-sel-hi)
+                                   (< a row-sel-hi) (< row-sel-lo z))
+                              (let ((pre-z (min z row-sel-lo))
+                                    (mid-a (max a row-sel-lo))
+                                    (mid-z (min z row-sel-hi))
+                                    (post-a (max a row-sel-hi)))
+                                (when (< a pre-z)
+                                  (canvas-draw-text c (subseq text a pre-z) (px a) (+ sy text-dy) color :font font))
+                                (when (< mid-a mid-z)
+                                  (canvas-draw-text c (subseq text mid-a mid-z) (px mid-a) (+ sy text-dy) sel-fg :font font))
+                                (when (< post-a z)
+                                  (canvas-draw-text c (subseq text post-a z) (px post-a) (+ sy text-dy) color :font font)))
+                              (canvas-draw-text c (subseq text a z) (px a) (+ sy text-dy) color :font font))))))
                   (when (fboundp 'ide-render-line-decorations)
                     (ide-render-line-decorations view c theme line text lo hi sy text-x content-x step row-h font))
                   (when (and focused (= line cursor-line) (<= lo cursor-col)
                              (or (< cursor-col end) (and lastp (= cursor-col end))))
-                    (let ((cx-pos (px cursor-col)))
+                    (let* ((cx-pos (px cursor-col))
+                           (cursor-in-sel (and row-sel-lo
+                                               (if linewise
+                                                   t
+                                                   (and (< row-sel-lo row-sel-hi)
+                                                        (<= row-sel-lo cursor-col)
+                                                        (< cursor-col row-sel-hi)))))
+                           (caret-in-sel (and row-sel-lo
+                                              (if linewise
+                                                  t
+                                                  (and (< row-sel-lo row-sel-hi)
+                                                       (<= row-sel-lo cursor-col row-sel-hi))))))
                       (if (eq mode :insert)
-                          (canvas-fill-rect c cx-pos (+ sy cursor-dy) 2 cursor-h (theme-well-fg theme))
+                          (canvas-fill-rect c cx-pos (+ sy cursor-dy) 2 cursor-h
+                                            (if caret-in-sel sel-fg (theme-well-fg theme)))
                           ;; Normal and Visual modes: a block, with its character cut out of it.
                           (let ((cw-cur (if (< cursor-col len)
                                             (max 6 (canvas-measure-text c (string (char text cursor-col)) :font font))
-                                            step)))
-                            (canvas-fill-rect c cx-pos (+ sy cursor-dy) cw-cur cursor-h (theme-well-fg theme))
+                                            step))
+                                (cur-bg (if cursor-in-sel sel-fg (theme-well-fg theme)))
+                                (cur-fg (if cursor-in-sel selected (theme-well-base theme))))
+                            (canvas-fill-rect c cx-pos (+ sy cursor-dy) cw-cur cursor-h cur-bg)
                             (when (< cursor-col len)
                               (canvas-draw-text c (string (char text cursor-col)) cx-pos (+ sy text-dy)
-                                                (theme-well-base theme) :font font))))))))))
+                                                cur-fg :font font))))))))))
     (call-next-method)
     (paint-code-overlay view c theme x y)))
 
