@@ -80,6 +80,9 @@
   (unread sb-alien:int) (alive sb-alien:int) (exit-status sb-alien:int))
 (sb-alien:define-alien-routine ("gx_mock_rename_tab" mock-rename-tab) sb-alien:int
   (mock sb-sys:system-area-pointer) (tab (sb-alien:unsigned 64)) (title sb-alien:c-string))
+(sb-alien:define-alien-routine ("gx_mock_rename_terminal" mock-rename-terminal) sb-alien:int
+  (mock sb-sys:system-area-pointer) (session (sb-alien:unsigned 64))
+  (name (sb-alien:c-string :external-format :utf-8)))
 (sb-alien:define-alien-routine ("gx_mock_push_noise" mock-push-noise) sb-alien:int
   (mock sb-sys:system-area-pointer) (repeats sb-alien:int))
 (sb-alien:define-alien-routine ("gx_mock_edit_buffer" mock-edit-buffer) sb-alien:int
@@ -187,6 +190,7 @@
 (defconstant +transcript-tails+ 47)
 (defconstant +transcript-watches+ 48)
 (defconstant +transcript-unwatches+ 49)
+(defconstant +terminal-renames+ 50)
 (defconstant +idle+ 1)
 (defconstant +working+ 2)
 (defconstant +blocked+ 3)
@@ -5192,6 +5196,202 @@ hunks, one that a second Generix image accepts and one it refuses."
       (dismiss-notification :all)
       (pump 3))))
 
+(defun side2-terminal-rename-protocol-tests ()
+  "Protocol Rev 7 TerminalRename tests:
+  1) Wire fixture encoding & rev 4..6 compatibility/gating (returns -5 on < 7 daemons),
+  2) Mock rev 7 default advertisement, single-pane & multi-pane round-trip + clear to \"\",
+  3) Protocol pane_name precedence over *side2-names-table* & remote client rename/clear,
+  4) Inline rename bar over rev 7 & 0 B idle allocation gate."
+  ;; 1) Wire fixture for TerminalRename
+  (let* ((octets (side2-wire-fixture "terminal-rename"))
+         (reader (and octets (frame-reader octets))))
+    (check "TerminalRename wire fixture encodes session_id and name in protocol.hpp order"
+      (and octets
+           (= 65 (aref octets 13))
+           (= (- (length octets) 4) (+ (ash (aref octets 2) 8) (aref octets 3)))
+           (equal '(7 "Build Runner" t) (read-fields reader :u64 :string :end)))))
+  ;; 2) Rev 6 daemon negotiates cleanly and rejects TerminalRename locally without touching the wire
+  (let* ((m6 (mock-start (socket-path "rename-rev6") 6 8026))
+         (ep6 (side2-connect :socket-path (socket-path "rename-rev6")
+                             :name "rev6" :backoff-min-ms 20 :backoff-max-ms 200)))
+    (unwind-protect
+         (progn
+           (wait-until "rev 6 mock connected" (lambda () (connected-and-synced-p ep6)))
+           (pump 2)
+           (let* ((d6 (endpoint-daemon ep6))
+                  (t1 (side2-find-terminal d6 1))
+                  (reply :pending))
+             (multiple-value-bind (ok reason)
+                 (side2-rename-terminal-protocol t1 "Blocked"
+                                                 (lambda (res err) (setf reply (list res err))))
+               (let ((raw-rc (generix.side2::%terminal-rename
+                              (generix.side2::endpoint-handle ep6) 999 1 "Blocked")))
+                 (check "Rev 6 daemon connects cleanly, refuses TerminalRename with -5 / clear error, and sees 0 unexpected opcodes"
+                   (and (= 6 (side2-daemon-version d6))
+                        (side2-terminal-rename-available-p)
+                        (not (side2-terminal-rename-available-p d6))
+                        (null ok)
+                        (stringp reason) (search "revision 7" reason)
+                        (equal (list nil reason) reply)
+                        (= -5 raw-rc)
+                        (zerop (mock-counter m6 +terminal-renames+))
+                        (zerop (mock-counter m6 +unexpected+))))))))
+      (ignore-errors (side2-disconnect ep6))
+      (ignore-errors (mock-stop m6))
+      (pump 2)))
+  ;; 3) Rev 7 mock (0 = default terminal_rename_server_revision)
+  (let* ((rmock (mock-start (socket-path "rename-rev7") 0 8027))
+         (*mock* rmock)
+         (*endpoint* (side2-connect :socket-path (socket-path "rename-rev7")
+                                    :name "rev7" :backoff-min-ms 20 :backoff-max-ms 200)))
+    (unwind-protect
+         (progn
+           (wait-until "rev 7 mock connected" #'connected-and-synced-p)
+           (pump 4)
+           (let* ((d (daemon))
+                  (t1 (side2-find-terminal d 1))
+                  (t2 (side2-find-terminal d 2))
+                  (t3 (side2-find-terminal d 3))
+                  (tab1 (side2-find-tab d 1))
+                  (tab3 (side2-find-tab d 3)))
+             (clrhash mc::*side2-names-table*)
+             (setf (ui-selected-index (find-id :tabs)) mc::*terminal-tab*
+                   (mc::term-choice *app*) t1)
+             (mc::refresh-terminal *app*)
+             (wait-until "rev 7 t1 attached"
+                         (lambda () (and (eq t1 (shown-term)) (eq :live (term-info :state)))))
+             (pump 2)
+             (check "Default mock advertises rev 7 and enables side2-terminal-rename-available-p"
+               (and (= 7 (side2-daemon-version d))
+                    (side2-terminal-rename-available-p d)))
+             ;; Multi-pane tab: rename t1 and t2 via TerminalRename
+             (let ((ack1 :pending)
+                   (ack2 :pending)
+                   (tab-updates-before (mock-counter *mock* +tab-updates+))
+                   (renames-before (mock-counter *mock* +terminal-renames+)))
+               (mc:side2-rename-terminal t1 "Build Runner"
+                                         :continuation (lambda (ok err) (setf ack1 (list ok err))))
+               (mc:side2-rename-terminal t2 "Review Codex"
+                                         :continuation (lambda (ok err) (setf ack2 (list ok err))))
+               (wait-until "multi-pane TerminalRename round-trip"
+                           (lambda ()
+                             (and (equal '(t nil) ack1)
+                                  (equal '(t nil) ack2)
+                                  (string= "Build Runner" (side2-pane-name (side2-terminal-pane t1)))
+                                  (string= "Review Codex" (side2-pane-name (side2-terminal-pane t2))))))
+               (pump 3)
+               (let ((t1-lines (tab-text 1)))
+                 (check "Multi-pane TerminalRename updates pane_name for both leaves, preserves keep specs, sends 0 TabUpdates, and refreshes UI"
+                   (and (= (+ 2 renames-before) (mock-counter *mock* +terminal-renames+))
+                        (= tab-updates-before (mock-counter *mock* +tab-updates+))
+                        (string= "agents" (side2-tab-title tab1))
+                        (some (lambda (l) (and (search "session=1" l) (search "name=\"Build Runner\"" l)
+                                               (search "keep=1" l)))
+                              t1-lines)
+                        (some (lambda (l) (and (search "session=2" l) (search "name=\"Review Codex\"" l)))
+                              t1-lines)
+                        (string= "Build Runner" (mc:side2-terminal-custom-name t1))
+                        (string= "Build Runner" (mc:side2-terminal-display-name t1))
+                        (string= "Review Codex" (mc:side2-terminal-custom-name t2))
+                        (search "Build Runner" (ui-label-text (find-id :term-session)))
+                        (some (lambda (lbl) (search "Build Runner" lbl)) (row-labels :tree))
+                        (string= "Build Runner (claude #1)" (first (row-cells :agents (agent 1))))
+                        (string= "Review Codex (codex #2)" (first (row-cells :agents (agent 2))))
+                        (string= "Build Runner" (first (row-cells :terminals t1)))))))
+             ;; Single-pane tab: rename t3 via TerminalRename (NOT TabUpdate)
+             (let ((ack3 :pending)
+                   (tab-updates-before (mock-counter *mock* +tab-updates+))
+                   (renames-before (mock-counter *mock* +terminal-renames+)))
+               (mc:side2-rename-terminal t3 "Ops Shell"
+                                         :continuation (lambda (ok err) (setf ack3 (list ok err))))
+               (wait-until "single-pane TerminalRename round-trip"
+                           (lambda ()
+                             (and (equal '(t nil) ack3)
+                                  (string= "Ops Shell" (side2-pane-name (side2-terminal-pane t3))))))
+               (pump 3)
+               (let ((t3-lines (tab-text 3)))
+                 (check "Single-pane TerminalRename updates pane_name without TabUpdate and refreshes display names"
+                   (and (= (1+ renames-before) (mock-counter *mock* +terminal-renames+))
+                        (= tab-updates-before (mock-counter *mock* +tab-updates+))
+                        (string= "shell" (side2-tab-title tab3))
+                        (search "name=\"Ops Shell\"" (second t3-lines))
+                        (string= "Ops Shell" (mc:side2-terminal-custom-name t3))
+                        (string= "Ops Shell" (mc:side2-terminal-display-name t3))
+                        (string= "Ops Shell" (first (row-cells :terminals t3)))))))
+             ;; Clearing to "" via side2-rename-terminal on both multi-pane and single-pane
+             (let ((ack-clear1 :pending)
+                   (ack-clear3 :pending))
+               (mc:side2-rename-terminal t1 "   "
+                                         :continuation (lambda (ok err) (setf ack-clear1 (list ok err))))
+               (mc:side2-rename-terminal t3 ""
+                                         :continuation (lambda (ok err) (setf ack-clear3 (list ok err))))
+               (wait-until "TerminalRename clear round-trip"
+                           (lambda ()
+                             (and (equal '(t nil) ack-clear1)
+                                  (equal '(t nil) ack-clear3)
+                                  (string= "" (side2-pane-name (side2-terminal-pane t1)))
+                                  (string= "" (side2-pane-name (side2-terminal-pane t3))))))
+               (pump 3)
+               (check "Clearing via TerminalRename clears pane_name and restores default display names"
+                 (and (null (mc:side2-terminal-custom-name t1))
+                      (null (mc:side2-terminal-custom-name t3))
+                      (string= "claude #1" (mc:side2-terminal-display-name t1))
+                      (string= "shell #3" (mc:side2-terminal-display-name t3))
+                      (string= "claude #1" (first (row-cells :agents (agent 1))))
+                      (search "claude #1" (ui-label-text (find-id :term-session))))))
+             ;; Protocol pane_name takes precedence over *side2-names-table* and remote clear drops stale local override
+             (let* ((host (mc::%terminal-host-key t1))
+                    (sid-key (cons host (side2-object-id t1)))
+                    (ext-key (list host :ext (mc::%terminal-ext-id t1))))
+               (setf (gethash sid-key mc::*side2-names-table*) "Stale Local"
+                     (gethash ext-key mc::*side2-names-table*) "Stale Local")
+               (check "Local override applies when protocol pane_name is empty"
+                 (string= "Stale Local" (mc:side2-terminal-custom-name t1)))
+               ;; Remote client (e.g. phone/CADRLET) renames t1
+               (mock-rename-terminal *mock* 1 "Phone Label")
+               (wait-until "remote TerminalRename push"
+                           (lambda () (string= "Phone Label" (side2-pane-name (side2-terminal-pane t1)))))
+               (pump 3)
+               (check "Protocol pane_name from remote WorkspaceStateUpdated takes precedence over local override and refreshes Mission Control"
+                 (and (string= "Phone Label" (mc:side2-terminal-custom-name t1))
+                      (string= "Phone Label" (mc:side2-terminal-display-name t1))
+                      (search "Phone Label" (ui-label-text (find-id :term-session)))
+                      (some (lambda (lbl) (search "Phone Label" lbl)) (row-labels :tree))
+                      (string= "Phone Label (claude #1)" (first (row-cells :agents (agent 1))))
+                      (string= "Phone Label" (first (row-cells :terminals t1)))))
+               ;; Remote client clears t1's pane_name to "" -> must clear stale local override too!
+               (mock-rename-terminal *mock* 1 "")
+               (wait-until "remote TerminalRename clear push"
+                           (lambda () (string= "" (side2-pane-name (side2-terminal-pane t1)))))
+               (pump 3)
+               (check "Remote WorkspaceStateUpdated clearing pane_name drops stale local overrides and restores default name"
+                 (and (null (gethash sid-key mc::*side2-names-table*))
+                      (null (gethash ext-key mc::*side2-names-table*))
+                      (null (mc:side2-terminal-custom-name t1))
+                      (string= "claude #1" (mc:side2-terminal-display-name t1))
+                      (search "claude #1" (ui-label-text (find-id :term-session)))
+                      (string= "claude #1" (first (row-cells :agents (agent 1)))))))
+             ;; Inline rename bar on rev 7 daemon
+             (mc:side2-begin-rename-terminal *app* t1)
+             (pump 2)
+             (let ((input (find-id :term-rename-input)))
+               (setf (ui-value input) "Inline Rev7")
+               (key #xff0d 0)
+               (wait-until "inline rename bar rev 7 round-trip"
+                           (lambda () (string= "Inline Rev7" (side2-pane-name (side2-terminal-pane t1)))))
+               (pump 3)
+               (check "Inline rename bar submits TerminalRename on rev 7 daemon and updates pane_name"
+                 (and (string= "Inline Rev7" (mc:side2-terminal-custom-name t1))
+                      (zerop (mock-counter *mock* +unexpected+)))))
+             ;; 0 B idle allocation gate with rev 7 daemon and renamed terminals
+             (idle-allocation-test "Rev 7 connected side2d with protocol-renamed terminals")))
+      (ignore-errors (side2-disconnect-all))
+      (ignore-errors (mock-stop rmock))
+      (clrhash mc::*side2-names-table*)
+      (setf mc::*side2-names-loaded-path* :unloaded)
+      (dismiss-notification :all)
+      (pump 3))))
+
 ;;; ---------------------------------------------------------------------------
 
 (defun cleanup ()
@@ -5264,6 +5464,7 @@ hunks, one that a second Generix image accepts and one it refuses."
                            (phase4-tests)
                            (close-tests)
                            (side2-polish-live-tests)
-                           (side2-moshi-ux-tests))))
+                           (side2-moshi-ux-tests)
+                           (side2-terminal-rename-protocol-tests))))
                 (destroy-desktop-session *session*))))
        (cleanup)))))

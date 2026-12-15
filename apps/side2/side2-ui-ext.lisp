@@ -1331,35 +1331,72 @@ the terminal is attached, alive, ready (state=2), laid out, and not yet claimed.
       (unless (equal target *side2-names-loaded-path*)
         (side2-load-terminal-names target)))))
 
-(defun side2-terminal-custom-name (terminal)
-  "Return the custom name assigned to TERMINAL, or NIL if unnamed."
+(defun %clear-local-terminal-name (terminal)
+  "Remove TERMINAL's local override entries from *SIDE2-NAMES-TABLE* and persist if needed."
   (when (typep terminal 'side2-terminal)
     (%ensure-names-loaded)
-    (when (plusp (hash-table-count *side2-names-table*))
-      (let* ((host (%terminal-host-key terminal))
-             (by-sid (gethash (cons host (side2-object-id terminal)) *side2-names-table*)))
-        (or by-sid
-            (let ((ext (%terminal-ext-id terminal)))
-              (when ext
-                (gethash (list host :ext ext) *side2-names-table*))))))))
+    (let* ((host (%terminal-host-key terminal))
+           (sid-key (cons host (side2-object-id terminal)))
+           (ext (%terminal-ext-id terminal))
+           (ext-key (when ext (list host :ext ext)))
+           (removed nil))
+      (when (remhash sid-key *side2-names-table*)
+        (setf removed t))
+      (when (and ext-key (remhash ext-key *side2-names-table*))
+        (setf removed t))
+      (when (and removed *side2-names-persist-p*)
+        (ignore-errors (side2-save-terminal-names)))
+      removed)))
+
+(defun %on-protocol-pane-name-changed (terminal old-name new-name)
+  "When a WorkspaceStateUpdated clears a previously non-empty protocol pane_name
+to \"\" (e.g. from a remote client), drop any stale local override so Mission
+Control immediately restores the default display name."
+  (when (and (typep terminal 'side2-terminal)
+             (stringp old-name) (plusp (length old-name))
+             (or (null new-name) (and (stringp new-name) (zerop (length new-name)))))
+    (%clear-local-terminal-name terminal)))
+
+(setf *side2-pane-name-hook* '%on-protocol-pane-name-changed)
+
+(defun side2-terminal-custom-name (terminal)
+  "Return the custom name assigned to TERMINAL, or NIL if unnamed.
+Prefers the protocol-backed pane_name from side2d when non-empty, falling back
+to *SIDE2-NAMES-TABLE* for offline or older (< rev 7) daemons."
+  (when (typep terminal 'side2-terminal)
+    (let* ((pane (side2-terminal-pane terminal))
+           (pname (and pane (side2-pane-name pane))))
+      (if (and (stringp pname) (plusp (length pname)))
+          pname
+          (progn
+            (%ensure-names-loaded)
+            (when (plusp (hash-table-count *side2-names-table*))
+              (let* ((host (%terminal-host-key terminal))
+                     (by-sid (gethash (cons host (side2-object-id terminal)) *side2-names-table*)))
+                (or by-sid
+                    (let ((ext (%terminal-ext-id terminal)))
+                      (when ext
+                        (gethash (list host :ext ext) *side2-names-table*)))))))))))
 
 (defun side2-terminal-display-name (terminal)
   "Return TERMINAL's custom name if set, otherwise its default agent/terminal name."
   (when (typep terminal 'side2-terminal)
     (terminal-name terminal)))
 
-(defun side2-rename-terminal (terminal new-name &key (sync-tab t))
+(defun side2-rename-terminal (terminal new-name &key (sync-tab t) continuation)
   "Assign a custom display name to TERMINAL (or clear it when NEW-NAME is blank).
-Persists when *SIDE2-NAMES-PERSIST-P* is true. When SYNC-TAB is true and TERMINAL's
-pane is the sole pane of an editable tab on a live daemon, updates the tab's title
-via SIDE2-UPDATE-TAB-LAYOUT without modifying the layout or pane_name."
+Persists when *SIDE2-NAMES-PERSIST-P* is true. On a live daemon speaking
+protocol revision >= 7, sends TerminalRename for both single-pane and multi-pane
+tabs (including \"\" to clear). On older (< 7) live daemons, falls back to
+updating a sole-pane tab's title via SIDE2-UPDATE-TAB-LAYOUT when SYNC-TAB is true."
   (when (typep terminal 'side2-terminal)
     (%ensure-names-loaded)
     (let* ((trimmed (%trim-ws new-name))
            (host (%terminal-host-key terminal))
            (sid-key (cons host (side2-object-id terminal)))
            (ext (%terminal-ext-id terminal))
-           (ext-key (when ext (list host :ext ext))))
+           (ext-key (when ext (list host :ext ext)))
+           (daemon (side2-object-daemon terminal)))
       (cond
         ((zerop (length trimmed))
          (remhash sid-key *side2-names-table*)
@@ -1369,17 +1406,20 @@ via SIDE2-UPDATE-TAB-LAYOUT without modifying the layout or pane_name."
          (when ext-key (setf (gethash ext-key *side2-names-table*) trimmed))))
       (when *side2-names-persist-p*
         (ignore-errors (side2-save-terminal-names)))
-      (when (and sync-tab (plusp (length trimmed)))
-        (let* ((pane (side2-terminal-pane terminal))
-               (tab (and pane (side2-pane-tab pane)))
-               (daemon (side2-object-daemon terminal)))
-          (when (and tab
-                     (= 1 (length (side2-tab-panes tab)))
-                     (side2-tab-editable-p tab)
-                     daemon
-                     (side2-daemon-live-p daemon)
-                     (side2-layout-available-p))
-            (side2-update-tab-layout tab (side2-tab-layout tab) :title trimmed))))
+      (cond
+        ((and daemon (side2-terminal-rename-available-p daemon))
+         (side2-rename-terminal-protocol terminal trimmed continuation))
+        ((and sync-tab (plusp (length trimmed)))
+         (let* ((pane (side2-terminal-pane terminal))
+                (tab (and pane (side2-pane-tab pane))))
+           (when (and tab
+                      (= 1 (length (side2-tab-panes tab)))
+                      (side2-tab-editable-p tab)
+                      daemon
+                      (side2-daemon-live-p daemon)
+                      (side2-layout-available-p))
+             (side2-update-tab-layout tab (side2-tab-layout tab) :title trimmed
+                                      :continuation continuation)))))
       (dolist (app (%live-mission-control-apps))
         (unless (closed-p app) (refresh app)))
       (when (plusp (length trimmed)) trimmed))))

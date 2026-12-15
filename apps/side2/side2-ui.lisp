@@ -908,7 +908,7 @@ Returns at once; MISSION-CONTROL-SYNC collects the verdict."
       (cond ((active-job app) (review-say app "A sandbox job is already running"))
             ((not (side2-hunk-open-p hunk)) (review-say app "That hunk is no longer pending"))
             ((null patched) (review-say app "The buffer text is not loaded yet"))
-            ((> (length patched) 250000)
+            ((> (length patched) 500000)
              (review-say app "This file is too large for the sandbox worker"))
             (t
              (let* ((mode (if (generix-relative-path (side2-buffer-path buffer)) :generix :bare))

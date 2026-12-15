@@ -25,8 +25,8 @@
 // user action: PromptAnswer, BufferResolveHunk, TerminalPaste, BufferOpen,
 // TerminalKeyEvent, TerminalInputBytes and TerminalResize, and the workspace
 // edits SpaceCreate, SpaceUpdate, SpaceSelect, TabCreate, TabUpdate, TabClose,
-// TabSelect and TerminalCreate (see "Spaces, tabs and split layouts"). It
-// never publishes EditorContext.
+// TabSelect, TerminalCreate and TerminalRename (see "Spaces, tabs and split
+// layouts"). It never publishes EditorContext.
 //
 // Event records are little-endian and independent of side2's wire layout:
 //   u32 kind, u32 flags, u64 request_id, body...
@@ -672,6 +672,7 @@ struct Client {
   int wake_fd{-1};
   std::atomic<bool> stop{false}, kick{false}, want_refresh{false};
   std::atomic<uint32_t> state{Disconnected};
+  std::atomic<uint32_t> daemon_version{0};
   std::atomic<uint64_t> connection_generation{0};
   std::atomic<uint64_t> dropped_events{0}, ignored_frames{0},
       unknown_frames{0}, connect_attempts{0};
@@ -716,7 +717,6 @@ struct Client {
   uint32_t attempt{};
   int sync_waiting{};
   uint64_t daemon_id{};
-  uint32_t daemon_version{};
   ConnState last_state{Closed};
   std::string last_message;
   bool news{}; // something was queued for the consumer since the last wake
@@ -792,7 +792,8 @@ struct Client {
       return;
     last_state = s;
     last_message = message;
-    publish(state_event(s, 0, attempt, retry_ms, daemon_id, daemon_version,
+    publish(state_event(s, 0, attempt, retry_ms, daemon_id,
+                        daemon_version.load(std::memory_order_relaxed),
                         message));
   }
   void queue_internal(uint64_t id, Message m) {
@@ -892,6 +893,7 @@ struct Client {
     {
       std::lock_guard lock(out_mu);
       state.store(Disconnected);
+      daemon_version.store(0, std::memory_order_release);
       ++connection_generation;
       outgoing.clear();
       term_ops.clear(); // a new connection attaches every grid again
@@ -1032,7 +1034,7 @@ void handle(Client &c, const Packet &p) {
     if (!w)
       throw Failure{Disconnected, "expected Welcome"};
     c.daemon_id = w->daemon_id.value;
-    c.daemon_version = w->version;
+    c.daemon_version.store(w->version, std::memory_order_release);
     if (w->version < built_revision)
       throw Failure{VersionMismatch,
                     "side2d speaks protocol revision " +
@@ -1698,6 +1700,8 @@ std::optional<Packet> fixture(const std::string &name) {
     return Packet{{}, TranscriptUpdate{"/tmp/claude-7.jsonl",
                                        "{\"role\":\"assistant\",\"content\":\"hello\"}\n",
                                        70, 70, false}};
+  if (name == "terminal-rename")
+    return Packet{{65}, TerminalRename{SessionId{7}, "Build Runner"}};
   return std::nullopt;
 }
 } // namespace
@@ -2021,6 +2025,37 @@ GX_API int gx_side2_terminal_create(void *handle, uint64_t request_id,
       return -3;
     return send_request(handle, request_id,
                         TerminalCreate{uint16_t(cols), uint16_t(rows), cwd, {}});
+  });
+}
+
+// Rename a terminal pane (or clear its custom name with "").
+// Requires a connected daemon speaking protocol revision >= 7
+// (side2::terminal_rename_server_revision).
+// Returns 0 when queued, -1 for bad handle/request_id/session_id, -2 when not
+// connected, -3 for null/oversized/non-UTF-8 name, -5 when the daemon is < rev 7.
+GX_API int gx_side2_terminal_rename(void *handle, uint64_t request_id,
+                                    uint64_t session_id, const char *name) {
+  return guarded([&] {
+    auto *c = static_cast<Client *>(handle);
+    if (!c || !request_id || (request_id & internal_bit) || !session_id)
+      return -1;
+    if (!text_ok(name, 256, true))
+      return -3;
+    if (c->state.load() != Connected)
+      return -2;
+    auto bytes =
+        encode({{request_id}, TerminalRename{SessionId{session_id}, name}});
+    {
+      std::lock_guard lock(c->out_mu);
+      if (c->state.load() != Connected || c->stop.load())
+        return -2;
+      if (c->daemon_version.load(std::memory_order_acquire) <
+          terminal_rename_server_revision)
+        return -5;
+      c->outgoing.push_back(std::move(bytes));
+    }
+    wake(*c);
+    return 0;
   });
 }
 

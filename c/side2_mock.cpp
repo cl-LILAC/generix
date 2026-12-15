@@ -7,7 +7,7 @@
 // a user action may cause (PromptAnswer, BufferResolveHunk, TerminalPaste,
 // BufferOpen, TerminalKeyEvent, TerminalInputBytes, TerminalResize, and the
 // workspace edits SpaceCreate, SpaceUpdate, SpaceSelect, TabCreate, TabUpdate,
-// TabClose, TabSelect and TerminalCreate), and counts everything else as
+// TabClose, TabSelect, TerminalCreate and TerminalRename), and counts everything else as
 // unexpected. Buffers, proposals, edits and the workspace follow side2d's
 // store semantics, its validation and keep-spec merging included; terminals
 // are a small VT screen with scrollback that echoes input like a shell at its
@@ -300,7 +300,7 @@ struct Peer {
 struct Mock {
   std::string path;
   struct stat bound_socket{};
-  uint16_t welcome_version{};
+  uint16_t welcome_version{terminal_rename_server_revision};
   DaemonId daemon;
   int listener{-1}, wake_fd{-1};
   pthread_t thread{};
@@ -376,6 +376,7 @@ enum Counter {
   TranscriptTails = 47,
   TranscriptWatches = 48,
   TranscriptUnwatches = 49,
+  TerminalRenames = 50,
 };
 
 SplitNode terminal_leaf(uint64_t sid, const char *harness) {
@@ -895,6 +896,27 @@ SpaceState tab_select(Mock &m, const TabSelect &req) {
   commit_workspace(m, std::move(next));
   return copy;
 }
+void terminal_rename(Mock &m, const TerminalRename &req) {
+  if (!req.session_id.value || req.name.size() > 256 || !valid_utf8(req.name))
+    throw Refusal{ErrorCode::Invalid, "invalid terminal name"};
+  std::optional<WorkspaceState> next;
+  for (size_t i = 0; i < m.workspace.tabs.size(); ++i) {
+    const auto &tab = m.workspace.tabs[i];
+    for (size_t j = 0; j < tab.nodes.size(); ++j) {
+      const auto &node = tab.nodes[j];
+      if (node.is_split || node.kind != PaneKind::Terminal ||
+          node.session_id != req.session_id)
+        continue;
+      if (node.pane_name == req.name)
+        continue;
+      if (!next)
+        next = m.workspace;
+      next->tabs[i].nodes[j].pane_name = req.name;
+    }
+  }
+  if (next)
+    commit_workspace(m, std::move(*next));
+}
 
 // The workspace requests, or nothing for any other message.
 std::optional<Message> respond_workspace(Mock &m, Peer &peer,
@@ -928,6 +950,11 @@ std::optional<Message> respond_workspace(Mock &m, Peer &peer,
     if (auto *r = std::get_if<TabSelect>(&msg)) {
       m.counters[TabSelects]++;
       return tab_select(m, *r);
+    }
+    if (auto *r = std::get_if<TerminalRename>(&msg)) {
+      m.counters[TerminalRenames]++;
+      terminal_rename(m, *r);
+      return Ack{};
     }
     if (auto *r = std::get_if<TerminalCreate>(&msg)) {
       m.counters[TerminalCreates]++;
@@ -1328,7 +1355,8 @@ GX_API void *gx_mock_start(const char *path, uint32_t welcome_version,
   try {
     m = new Mock;
     m->path = path;
-    m->welcome_version = uint16_t(welcome_version);
+    m->welcome_version = welcome_version ? uint16_t(welcome_version)
+                                         : terminal_rename_server_revision;
     m->daemon = DaemonId{daemon_id};
     seed(*m);
     sockaddr_un a{};
@@ -1473,6 +1501,23 @@ GX_API int gx_mock_rename_tab(void *handle, uint64_t tab_id, const char *title) 
     m->workspace.workspace_rev++;
     broadcast(*m, WorkspaceStateUpdated{m->workspace});
     return 0;
+  });
+}
+
+// Simulates another client (e.g. phone/CADRLET) sending TerminalRename.
+GX_API int gx_mock_rename_terminal(void *handle, uint64_t sid,
+                                   const char *name) {
+  return guarded([&] {
+    auto *m = static_cast<Mock *>(handle);
+    if (!m || !sid || !name)
+      return -1;
+    std::lock_guard lock(m->mu);
+    try {
+      terminal_rename(*m, TerminalRename{SessionId{sid}, name});
+    } catch (const Refusal &) {
+      return -1;
+    }
+    return int(m->workspace.workspace_rev);
   });
 }
 

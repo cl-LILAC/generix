@@ -105,7 +105,11 @@
           side2-transcript-find side2-transcript-tail
           side2-transcript-watch side2-transcript-unwatch
           *side2-transcript-listener*
-          side2-register-transcript-listener side2-unregister-transcript-listener))
+          side2-register-transcript-listener side2-unregister-transcript-listener
+          ;; Protocol Rev 7 TerminalRename
+          side2-terminal-rename-available-p
+          side2-rename-terminal-protocol
+          *side2-pane-name-hook*))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 1. Foreign interface
@@ -120,6 +124,8 @@ An ABI 4 shim still loads cleanly with transcript features gated off.")
   "ABI version reported by the currently loaded side2 shim.")
 (defconstant +open-minimal+ 1
   "Hydrate with WorkspaceGet + AgentStatusList only (wire probes).")
+(defconstant +terminal-rename-revision+ 7
+  "Minimum side2d protocol revision supporting TerminalRename.")
 
 (sb-alien:define-alien-routine ("gx_side2_abi_version" %abi-version) sb-alien:unsigned-int)
 (sb-alien:define-alien-routine ("gx_side2_built_revision" %built-revision) sb-alien:unsigned-int)
@@ -188,6 +194,10 @@ An ABI 4 shim still loads cleanly with transcript features gated off.")
   (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
   (cols sb-alien:unsigned-int) (rows sb-alien:unsigned-int)
   (cwd (sb-alien:c-string :external-format :utf-8)))
+(sb-alien:define-alien-routine ("gx_side2_terminal_rename" %terminal-rename) sb-alien:int
+  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
+  (session-id (sb-alien:unsigned 64))
+  (name (sb-alien:c-string :external-format :utf-8)))
 (sb-alien:define-alien-routine ("gx_side2_watch_buffer" %watch-buffer) sb-alien:int
   (handle sb-sys:system-area-pointer) (buffer-id (sb-alien:unsigned 64)) (on sb-alien:int))
 (sb-alien:define-alien-routine ("gx_side2_transcript_find" %transcript-find) sb-alien:int
@@ -335,6 +345,15 @@ TranscriptTail, TranscriptWatch, TranscriptUnwatch)."
        (>= *loaded-abi-version* 5)
        (not (null (sb-sys:find-foreign-symbol-address "gx_side2_transcript_watch")))))
 
+(defun side2-terminal-rename-available-p (&optional daemon)
+  "True when the loaded shim exports gx_side2_terminal_rename, and (when DAEMON
+is supplied) DAEMON is live and speaks protocol revision >= 7."
+  (and *library-loaded*
+       (not (null (sb-sys:find-foreign-symbol-address "gx_side2_terminal_rename")))
+       (or (null daemon)
+           (and (side2-daemon-live-p daemon)
+                (>= (side2-daemon-version daemon) +terminal-rename-revision+)))))
+
 (defun side2-protocol-info ()
   "Describe the side2 protocol the shim was compiled against."
   (if (load-side2-library)
@@ -475,7 +494,9 @@ belongs to the editor the user is actually typing in."
    (attention :initform nil :accessor side2-terminal-attention-p)
    (unread :initform nil :accessor side2-terminal-unread-p)
    ;; True while the shim keeps this terminal's screen (section 5b).
-   (attached :initform nil :accessor side2-terminal-attached-p)))
+   (attached :initform nil :accessor side2-terminal-attached-p)
+   ;; Last protocol pane_name observed for this terminal across WorkspaceState updates.
+   (last-pane-name :initform "" :accessor %terminal-last-pane-name)))
 
 (defclass side2-buffer (side2-object)
   ((path :initform "" :accessor side2-buffer-path)
@@ -559,6 +580,10 @@ columns count characters, as side2d reports them."))
 (defvar *side2-event-hook* nil
   "Function designator called on the compositor thread as (KIND OBJECT) for
 :agent-blocked, :prompt-opened, :prompt-resolved and :link.")
+(defvar *side2-pane-name-hook* nil
+  "Optional function designator called on the compositor thread as
+(TERMINAL OLD-NAME NEW-NAME) when a workspace snapshot changes a terminal's
+protocol pane_name.")
 
 (defun side2-endpoints () (copy-list *endpoints*))
 (defun side2-model-generation () *model-generation*)
@@ -1493,10 +1518,12 @@ aligned with the text until side2d's own listing arrives."
   (and (side2-tab-tree-p tab) (plusp (length (side2-tab-nodes tab)))))
 
 (defun %apply-tab-nodes (daemon tab item)
-  "Intern TAB's split tree. Values: its panes in visual order, and its splits."
+  "Intern TAB's split tree. Values: its panes in visual order, its splits,
+and a list of (TERMINAL OLD-NAME NEW-NAME) for terminal panes whose protocol
+pane_name changed."
   (let* ((tab-id (getf item :id)) (nodes (coerce (getf item :nodes) 'simple-vector))
          (count (length nodes)) (objects (make-array count :initial-element nil))
-         (tree t) (panes nil) (splits nil))
+         (tree t) (panes nil) (splits nil) (renamed nil))
     (labels ((walk (index)
                (if (or (>= index count) (svref objects index))
                    (setf tree nil)
@@ -1513,31 +1540,37 @@ aligned with the text until side2d's own listing arrives."
                            (push split splits)
                            (walk (getf node :first))
                            (walk (getf node :second)))
-                         (let ((pane (%intern daemon 'side2-pane (cons tab-id index))))
+                         (let* ((pane (%intern daemon 'side2-pane (cons tab-id index)))
+                                (new-name (or (getf node :name) ""))
+                                (term (when (and (eq (getf node :pane-kind) :terminal)
+                                                 (plusp (getf node :session-id)))
+                                        (%ensure-terminal daemon (getf node :session-id)))))
                            (setf (side2-pane-tab pane) tab
                                  (side2-pane-index pane) index
                                  (side2-pane-kind pane) (getf node :pane-kind)
-                                 (side2-pane-name pane) (getf node :name)
+                                 (side2-pane-name pane) new-name
                                  (side2-pane-harness pane) (getf node :harness)
                                  (side2-pane-cwd pane) (getf node :cwd)
                                  (side2-pane-active-p pane) (= index (getf item :active-leaf))
-                                 (side2-pane-terminal pane)
-                                 (when (and (eq (getf node :pane-kind) :terminal)
-                                            (plusp (getf node :session-id)))
-                                   (%ensure-terminal daemon (getf node :session-id)))
+                                 (side2-pane-terminal pane) term
                                  (side2-pane-buffer pane)
                                  (when (plusp (getf node :buffer-id))
                                    (%lookup daemon 'side2-buffer (getf node :buffer-id)))
                                  (svref objects index) pane)
+                           (when term
+                             (let ((old-name (%terminal-last-pane-name term)))
+                               (unless (string= old-name new-name)
+                                 (setf (%terminal-last-pane-name term) new-name)
+                                 (push (list term old-name new-name) renamed))))
                            (push pane panes)))))))
       (when (plusp count) (walk 0)))
     (setf (side2-tab-nodes tab) objects
           (side2-tab-active-leaf tab) (getf item :active-leaf)
           (side2-tab-tree-p tab) (and tree (plusp count) (null (position nil objects))))
-    (values (nreverse panes) splits)))
+    (values (nreverse panes) splits (nreverse renamed))))
 
 (defun %apply-workspace (daemon event)
-  (let* ((tabs nil) (panes nil) (splits nil) (spaces nil)
+  (let* ((tabs nil) (panes nil) (splits nil) (spaces nil) (renamed nil)
          (previous-id (side2-daemon-active-space-id daemon))
          (previous (side2-find-space daemon previous-id)))
     (dolist (item (getf event :tabs))
@@ -1546,10 +1579,11 @@ aligned with the text until side2d's own listing arrives."
               (side2-tab-pinned-p tab) (getf item :pinned)
               (side2-tab-labels tab) (getf item :labels)
               (side2-tab-space tab) nil)
-        (multiple-value-bind (leaves branches) (%apply-tab-nodes daemon tab item)
+        (multiple-value-bind (leaves branches changes) (%apply-tab-nodes daemon tab item)
           (setf (side2-tab-panes tab) leaves
                 panes (append leaves panes)
-                splits (append branches splits)))
+                splits (append branches splits))
+          (when changes (setf renamed (nconc renamed changes))))
         (push tab tabs)))
     (dolist (item (getf event :spaces))
       (let ((space (%intern daemon 'side2-space (getf item :id))))
@@ -1570,6 +1604,10 @@ aligned with the text until side2d's own listing arrives."
     (%retain daemon 'side2-tab tabs)
     (%retain daemon 'side2-pane panes)
     (%retain daemon 'side2-split splits)
+    (when (and renamed *side2-pane-name-hook*)
+      (dolist (entry renamed)
+        (handler-case (funcall *side2-pane-name-hook* (first entry) (second entry) (third entry))
+          (error (c) (format *error-output* "~&[generix.side2] pane name hook: ~A~%" c)))))
     (let ((space (side2-daemon-active-space daemon)))
       (when (and space (/= (side2-object-id space) previous-id))
         (%fire :on-space-change space previous)
@@ -1867,6 +1905,7 @@ else NIL and the reason."
                                       (-2 "side2d is not connected")
                                       (-3 "the text is empty, too long or not valid UTF-8")
                                       (-4 "the side2 workspace changed; try again")
+                                      (-5 "side2d does not support TerminalRename (requires protocol revision 7+)")
                                       (t "the request was refused"))))))))))
 
 (defun side2-watch-buffer (buffer)
@@ -2532,6 +2571,36 @@ terminal is not in any tab until a layout names it; one that never gets a pane
 keeps running and stays in the daemon's terminal list."
   (%send-edit daemon continuation
               (lambda (handle request) (%terminal-create handle request cols rows cwd))))
+
+(defun side2-rename-terminal-protocol (terminal name &optional continuation)
+  "Rename TERMINAL via protocol Rev 7 TerminalRename (empty string \"\" clears
+the custom name). CONTINUATION, if given, receives T and NIL on Ack, or NIL
+and a reason string on failure. Returns true when the request was queued,
+else NIL and the reason."
+  (let* ((daemon (and (typep terminal 'side2-terminal) (side2-object-daemon terminal)))
+         (name-str (cond ((null name) "")
+                         ((stringp name) name)
+                         (t nil))))
+    (cond ((null daemon)
+           (%refuse continuation "not a side2 terminal"))
+          ((null name-str)
+           (%refuse continuation "the terminal name must be text"))
+          ((find (code-char 0) name-str)
+           (%refuse continuation "the terminal name has a NUL in it"))
+          ((> (length (sb-ext:string-to-octets name-str :external-format :utf-8)) 256)
+           (%refuse continuation "the terminal name is too long"))
+          ((not (side2-terminal-rename-available-p))
+           (%refuse continuation "restart Generix to load the rebuilt side2 client library"))
+          ((not (side2-daemon-live-p daemon))
+           (%refuse continuation "side2d is not connected"))
+          ((< (side2-daemon-version daemon) +terminal-rename-revision+)
+           (%refuse continuation "side2d does not support TerminalRename (requires protocol revision 7+)"))
+          (t
+           (multiple-value-bind (sent problem)
+               (%send daemon (%edit-reply daemon continuation)
+                      (lambda (handle request)
+                        (%terminal-rename handle request (side2-object-id terminal) name-str)))
+             (if sent t (%refuse continuation problem)))))))
 
 (defun %new-leaf (terminal buffer fresh)
   (cond (terminal (make-layout-node :kind :terminal :session-id (side2-object-id terminal)
