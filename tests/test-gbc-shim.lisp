@@ -273,7 +273,31 @@ reliably increments across consecutive frames (SameBoy randomizes CGB WRAM at po
                                      (>= after 1200)
                                      muted-p
                                      (not (gbc-audio-muted-p m))
-                                     (= (length lvls) 4))))))))
+                                     (= (length lvls) 4)))))))
+
+                      (run-check "SameBoy VRAM write-provenance tracker records live CPU tile writes and resets cleanly"
+                        (progn
+                          (gbc-vram-prov-start m)
+                          (gbc-vram-prov-reset m)
+                          (let ((active (gbc-vram-prov-active-p m))
+                                (empty (gbc-vram-prov-entry m 0 1)))
+                            ;; Reset machine with provenance active so test ROM re-initializes VRAM tiles after boot
+                            (gbc-reset m)
+                            (let* ((booted (%boot-until-active m))
+                                   (found (loop for tid from 0 below 384
+                                                for ent = (gbc-vram-prov-entry m 0 tid)
+                                                when (getf ent :valid-p) return ent))
+                                   (stopped (progn (gbc-vram-prov-stop m)
+                                                   (not (gbc-vram-prov-active-p m)))))
+                              (gbc-vram-prov-reset m)
+                              (and active
+                                   booted
+                                   (not (getf empty :valid-p))
+                                   stopped
+                                   found
+                                   (getf found :valid-p)
+                                   (member (getf found :kind) '(:cpu :gdma :hdma))
+                                   (>= (getf found :pc) #x0100))))))
 
                   (gbc-close m))
 

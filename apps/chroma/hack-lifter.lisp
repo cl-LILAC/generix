@@ -807,11 +807,19 @@ Called ONLY when dirty-p is true or after an explicit user action (0 B idle)."
               (generix.canvas:canvas-draw-text
                canvas (aref chrs i) (+ prev-x half-w 8) (+ ry 2)
                (generix.theme:theme-syn-str theme) :font :mono-small))))))
-    ;; Footer status line
+    ;; Footer status line + Wave 7 ->PATCH routine promotion pill
     (generix.canvas:canvas-fill-rect
      canvas (+ dx 4) (+ dy h -20) (max 1 (- w 8)) 1 (generix.theme:theme-hairline theme))
     (generix.canvas:canvas-draw-text
-     canvas (hack-lifter-status-text node) (+ dx 8) (+ dy h -16) fg :font :mono-small)))
+     canvas (hack-lifter-status-text node) (+ dx 8) (+ dy h -16) fg :font :mono-small)
+    (when (and (> w 240) (plusp (length rlabels)))
+      (let ((px (+ dx w -72))
+            (py (+ dy h -18)))
+        (generix.canvas:canvas-fill-bevel-rect
+         canvas px py 64 16 (generix.theme:bevel-ramp-base cr)
+         (generix.theme:bevel-ramp-hi cr) (generix.theme:bevel-ramp-lo cr) :bevel 1)
+        (generix.canvas:canvas-draw-text
+         canvas "->PATCH" (+ px 6) (+ py 2) (generix.theme:bevel-ramp-fg cr) :font :mono-small)))))
 
 (defmethod generix.ui:ui-pointer-action ((node ui-chroma-hack-lifter) (button (eql 272)))
   (values :select "Click CDL ON/OFF, RESET, LIFT S1/S2, SEND->CODE, VERIFY 1:1, or routine row"))
@@ -853,5 +861,22 @@ Called ONLY when dirty-p is true or after an explicit user action (0 B idle)."
             (when (and (<= rx lx) (< lx (+ rx rw)) (<= ry ly) (< ly (+ ry rh)))
               (setf (hack-lifter-selected-index node) i)
               (%hl-sync-selected-preview node)
+              (generix.ui:ui-invalidate node)
+              (return-from generix.ui:ui-handle-pointer t)))))
+      ;; 3. Wave 7 ->PATCH footer promotion pill
+      (let* ((w (generix.ui:ui-w node))
+             (h (generix.ui:ui-h node))
+             (routines (hack-lifter-routines node))
+             (sel (hack-lifter-selected-index node))
+             (app (%hl-app node)))
+        (when (and app (> w 240) (<= 0 sel (1- (length routines)))
+                   (<= (- w 72) lx) (< lx (- w 8))
+                   (<= (- h 18) ly) (< ly (- h 2)))
+          (let ((r (nth sel routines)))
+            (when (and r (fboundp 'chroma-promote-routine-to-patch))
+              (chroma-promote-routine-to-patch app (getf r :address)
+                                               :bank (or (getf r :bank) -1)
+                                               :label (getf r :name))
+              (%hl-set-status node (format nil "Promoted ~A to HACK -> PATCH" (getf r :name)))
               (generix.ui:ui-invalidate node)
               (return-from generix.ui:ui-handle-pointer t))))))))

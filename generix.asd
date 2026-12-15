@@ -276,6 +276,10 @@
                  (:file "hack-lifter")
                  (:file "rom-patcher")
                  (:file "lockstep-view")
+                 (:file "vram-provenance")
+                 (:file "live-roundtrip")
+                 (:file "studio-flows")
+                 (:file "session-store")
                  (:file "scenarios")
                  (:file "semantic-debug")))))
 

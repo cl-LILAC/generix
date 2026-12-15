@@ -472,7 +472,10 @@
    (fast-forward-rate   :initform 1   :accessor %studio-fast-forward-rate)
    (kbd-key-mask        :initform 0   :accessor %studio-kbd-key-mask)
    (pad-key-mask        :initform 0   :accessor %studio-pad-key-mask)
-   (tabs-syncing-p      :initform nil :accessor %studio-tabs-syncing-p))
+   (tabs-syncing-p      :initform nil :accessor %studio-tabs-syncing-p)
+   ;; Wave 7 Connected Studio shared patch ledger & per-ROM bookmarks
+   (patch-ledger        :initform nil :accessor studio-patch-ledger)
+   (bookmarks           :initform nil :accessor studio-bookmarks))
   (:default-initargs :title "CHROMA"))
 
 (declaim (ftype function %studio-sync %studio-select-object %studio-toggle-bp-at-pc
@@ -480,7 +483,10 @@
                          %studio-apply-symbol-filter %studio-handle-shortcut
                          %studio-rewind-step %studio-cycle-fast-forward
                          %studio-toggle-watch %studio-export-cart
-                         gbc-studio-select-deck gbc-studio-select-hack-tab gbc-studio-send-to-code
+                         gbc-studio-select-deck gbc-studio-select-make-tab
+                         gbc-studio-select-hack-tab gbc-studio-send-to-code
+                         gbc-studio-open-sprite-in-spr gbc-studio-open-palette-in-pal
+                         gbc-studio-save-session gbc-studio-load-session
                          gbc-studio-open-rom-picker gbc-studio-close-rom-picker
                          gbc-studio-picker-navigate gbc-studio-picker-select
                          gbc-studio-set-view-mode gbc-studio-cycle-view-mode))
@@ -528,15 +534,30 @@
 ;;; 6. Custom Widget 1: UI-GBC-SCREEN (160x144 LCD + Reticle + Joypad + Click)
 ;;; ---------------------------------------------------------------------------
 
+(defclass ui-gbc-vsep (ui-node) ()
+  (:default-initargs :min-w 6 :max-w 6 :min-h 18)
+  (:documentation "Zero-alloc vertical Motif groove divider for Option A grouped toolbar."))
+
+(defmethod ui-render ((n ui-gbc-vsep) c theme root)
+  (let* ((dx (+ (ui-draw-x n root) (floor (ui-w n) 2)))
+         (dy (+ (ui-draw-y n root) 2))
+         (dh (max 4 (- (ui-h n) 4)))
+         (r (theme-chrome-ramp theme)))
+    (canvas-fill-rect c (1- dx) dy 1 dh (bevel-ramp-lo r))
+    (canvas-fill-rect c dx dy 1 dh (bevel-ramp-hi r))))
+
 (defclass ui-gbc-screen (ui-node)
-  ((app        :initarg :app :reader screen-app)
-   (blit-x     :initform 4 :accessor %screen-blit-x)
-   (blit-y     :initform 4 :accessor %screen-blit-y)
-   (blit-w     :initform +gbc-screen-width+ :accessor %screen-blit-w)
-   (blit-h     :initform +gbc-screen-height+ :accessor %screen-blit-h)
-   (blit-scale :initform 1 :accessor %screen-blit-scale))
+  ((app             :initarg :app :reader screen-app)
+   (blit-x          :initform 4 :accessor %screen-blit-x)
+   (blit-y          :initform 4 :accessor %screen-blit-y)
+   (blit-w          :initform +gbc-screen-width+ :accessor %screen-blit-w)
+   (blit-h          :initform +gbc-screen-height+ :accessor %screen-blit-h)
+   (blit-scale      :initform 1 :accessor %screen-blit-scale)
+   (last-click-time :initform 0 :accessor %screen-last-click-time)
+   (last-click-gx   :initform -999 :accessor %screen-last-click-gx)
+   (last-click-gy   :initform -999 :accessor %screen-last-click-gy))
   (:default-initargs :focusable-p t :min-w 168 :min-h 152 :weight 1)
-  (:documentation "Motif-framed 160x144 GBC LCD widget with integer scaling, sprite/tile click hit-testing, and keyboard joypad input."))
+  (:documentation "Motif-framed 160x144 GBC LCD widget with integer scaling, sprite/tile click & double-click-to-SPR hit-testing, and keyboard joypad input."))
 
 (defun %screen-blit-rect (node)
   "Compute node-local (VALUES BX BY BW BH SCALE) for the centered integer-scaled GBC LCD."
@@ -728,8 +749,23 @@
        (multiple-value-bind (gx gy) (%screen-local->gbc-pixel node lx ly)
          (cond
            ((and (= button 272) gx gy)
-            (let ((hit (gbc-studio-hit-test-screen app gx gy :select t)))
-              (when hit (setf (ui-object node) hit)))
+            (let* ((now (get-internal-real-time))
+                   (prev (%screen-last-click-time node))
+                   (dbl-thresh (max 1 (floor (* internal-time-units-per-second 45) 100)))
+                   (dbl-p (and (plusp prev)
+                               (<= (- now prev) dbl-thresh)
+                               (<= (abs (- gx (%screen-last-click-gx node))) 8)
+                               (<= (abs (- gy (%screen-last-click-gy node))) 8)))
+                   (hit (gbc-studio-hit-test-screen app gx gy :select t)))
+              (when hit (setf (ui-object node) hit))
+              (cond
+                ((and dbl-p (or (typep hit 'gbc-oam-sprite) (typep hit 'gbc-vram-tile)))
+                 (setf (%screen-last-click-time node) 0)
+                 (gbc-studio-open-sprite-in-spr app hit))
+                (t
+                 (setf (%screen-last-click-time node) now
+                       (%screen-last-click-gx node) gx
+                       (%screen-last-click-gy node) gy))))
             t)
            ((and gx gy)
             (let ((hit (gbc-studio-hit-test-screen app gx gy :select nil)))
@@ -1831,6 +1867,8 @@ Returns number of bytes that changed on this sample."
     (when (and oam-table (typep obj 'gbc-oam-sprite))
       (setf (ui-value oam-table) obj)
       (ui-invalidate oam-table)))
+  (let ((sel-bar (%studio-widget app :selection-bar)))
+    (when sel-bar (ui-invalidate sel-bar)))
   obj)
 
 (defun gbc-studio-hit-test-screen (app px py &key (select t))
@@ -2003,25 +2041,25 @@ When SELECT is true (default), selects the hit live object on APP."
         (unless (eq (and running t) (ui-button-latched-p run-btn))
           (setf (ui-button-latched-p run-btn) (and running t)
                 (ui-button-primary-p run-btn) (and running t)))))
-    (%studio-set-label app :btn-scale (if (integerp sc) (format nil "SCALE ~Dx" sc) "SCALE AUTO"))
+    (%studio-set-label app :btn-scale (if (integerp sc) (format nil "~Dx" sc) "AUTO"))
     (%studio-set-label app :btn-mute (if (and m (gbc-audio-muted-p m)) "MUTE" "SFX"))
     (let* ((ff (or (%studio-fast-forward-rate app) 1))
            (ff-btn (%studio-widget app :btn-ff)))
-      (%studio-set-label app :btn-ff (case ff (2 "FF 2x") (4 "FF 4x") (otherwise "FF 1x")))
+      (%studio-set-label app :btn-ff (case ff (2 "2x") (4 "4x") (otherwise "1x")))
       (when (and ff-btn (not (eq (> ff 1) (ui-button-latched-p ff-btn))))
         (setf (ui-button-latched-p ff-btn) (> ff 1))))
     (let* ((mcp-srv (and (boundp '*gbc-mcp-server*) (symbol-value '*gbc-mcp-server*)))
            (mcp-live (and mcp-srv (fboundp 'mcp-server-running-p)
                           (funcall 'mcp-server-running-p mcp-srv)))
            (mcp-btn (%studio-widget app :btn-mcp)))
-      (%studio-set-label app :btn-mcp (if mcp-live "MCP: ON" "MCP"))
+      (%studio-set-label app :btn-mcp (if mcp-live "MCP*" "MCP"))
       (when (and mcp-btn (not (eq (and mcp-live t) (ui-button-latched-p mcp-btn))))
         (setf (ui-button-latched-p mcp-btn) (and mcp-live t))))
     (%studio-set-label app :btn-mode
                        (case (studio-view-mode app)
-                         (:play "MODE: PLAY")
-                         (:blinkenlights "MODE: BLINK")
-                         (otherwise "MODE: DEBUG")))
+                         (:play "PLAY")
+                         (:blinkenlights "BLINK")
+                         (otherwise "DEBUG")))
     (let* ((w (%studio-file-watcher app))
            (watch-on (and w (%chroma-fcall "WATCHER-ENABLED-P" w)))
            (watch-btn (%studio-widget app :btn-watch)))
@@ -2068,7 +2106,9 @@ When SELECT is true (default), selects the hit live object on APP."
                                  (cpu-vram-bank cpu) (%format-cpu-flags cpu)
                                  (cpu-frame-count cpu)))
       (let ((bs (%studio-widget app :budget-strip)))
-        (when bs (ui-invalidate bs))))
+        (when bs (ui-invalidate bs)))
+      (let ((sb (%studio-widget app :selection-bar)))
+        (when sb (ui-invalidate sb))))
     (let ((screen (%studio-widget app :screen)))
       (when screen (ui-invalidate screen)))
     (when (eq (studio-view-mode app) :blinkenlights)
@@ -2108,7 +2148,12 @@ When SELECT is true (default), selects the hit live object on APP."
                      (:data :make-data-view))))
         (when mk-id
           (let ((mv (%studio-widget app mk-id)))
-            (when mv (ui-invalidate mv))))))
+            (when mv (ui-invalidate mv))))
+        (case (%studio-active-make-tab app)
+          (:spr (let ((cb (%studio-widget app :spr-commit-bar)))
+                  (when cb (ui-invalidate cb))))
+          (:pal (let ((cb (%studio-widget app :pal-commit-bar)))
+                  (when cb (ui-invalidate cb)))))))
     ;; Sync active HACK tab when HACK deck is visible
     (when (and (eq (studio-view-mode app) :debug) (eq (studio-deck app) :hack))
       (let ((hk-id (case (%studio-active-hack-tab app)
@@ -2143,6 +2188,96 @@ When SELECT is true (default), selects the hit live object on APP."
           (:hack "HACK deck (CODE · LIFT · PATCH · DIFF)")))
   (%studio-sync app :force t)
   deck)
+
+(defun gbc-studio-select-make-tab (app tab)
+  "Select a MAKE deck tab (:SPR :PAL :MAP :SFX :UGE :DATA or index 0..5) and reveal the MAKE deck."
+  (let* ((idx (etypecase tab
+                (keyword (or (position tab *studio-make-tabs*)
+                             (error "Unknown CHROMA MAKE tab: ~S" tab)))
+                (integer (if (<= 0 tab (1- (length *studio-make-tabs*)))
+                             tab
+                             (error "CHROMA MAKE tab index out of range: ~D" tab)))))
+         (kw (aref *studio-make-tabs* idx))
+         (mtabs (%studio-widget app :maker-tabs)))
+    (setf (%studio-active-make-tab app) kw)
+    (unless (eq (studio-view-mode app) :debug)
+      (gbc-studio-set-view-mode app :debug))
+    (unless (eq (studio-deck app) :make)
+      (gbc-studio-select-deck app :make))
+    (when (and mtabs (/= idx (ui-selected-index mtabs)))
+      (setf (ui-selected-index mtabs) idx))
+    (%studio-sync app)
+    kw))
+
+(defun gbc-studio-open-sprite-in-spr (app &optional sprite-or-tile)
+  "Pull SPRITE-OR-TILE (defaulting to selected LCD object) with real hardware palette into MAKE -> SPR."
+  (let* ((target (or sprite-or-tile (studio-selected-object app)))
+         (m (studio-machine app))
+         (ed (%studio-widget app :make-spr-view)))
+    (when (and target (or (typep target 'gbc-oam-sprite) (typep target 'gbc-vram-tile)))
+      (when (and ed m)
+        (%chroma-fcall "CHROMA-LOAD-SPRITE-INTO-EDITOR" ed m target))
+      (gbc-studio-select-make-tab app :spr)
+      (setf (studio-status-message app)
+            (format nil "Loaded ~A into MAKE -> SPR (live VRAM hot-patch)"
+                    (if (typep target 'gbc-oam-sprite)
+                        (format nil "OAM #~D tile $~2,'0X" (sprite-index target) (sprite-tile target))
+                        (format nil "VRAM B~D tile $~2,'0X" (tile-bank target) (tile-index target)))))
+      (let ((cb (%studio-widget app :spr-commit-bar)))
+        (when cb (ui-invalidate cb)))
+      (%studio-sync app)
+      t)))
+
+(defun gbc-studio-open-palette-in-pal (app &optional palette)
+  "Pull PALETTE (or the selected sprite's OBJ palette / BG pal 0) into MAKE -> PAL."
+  (let* ((m (studio-machine app))
+         (sel (or palette (studio-selected-object app)))
+         (resolved
+           (cond
+             ((typep sel 'gbc-palette) sel)
+             ((and (typep sel 'gbc-oam-sprite) m (gbc-open-p m))
+              (multiple-value-bind (bg obj) (gbc-palettes m)
+                (declare (ignore bg))
+                (nth (min 7 (max 0 (sprite-palette-index sel))) obj)))
+             ((and m (gbc-open-p m))
+              (multiple-value-bind (bg obj) (gbc-palettes m)
+                (declare (ignore obj))
+                (first bg)))
+             (t nil)))
+         (ed (%studio-widget app :make-pal-view)))
+    (when resolved
+      (when (and ed m)
+        (%chroma-fcall "CHROMA-LOAD-PALETTE-INTO-EDITOR" ed m resolved))
+      (gbc-studio-select-make-tab app :pal)
+      (setf (studio-status-message app)
+            (format nil "Loaded ~A palette #~D into MAKE -> PAL (live hot-patch)"
+                    (palette-kind resolved) (palette-index resolved)))
+      (let ((cb (%studio-widget app :pal-commit-bar)))
+        (when cb (ui-invalidate cb)))
+      (%studio-sync app)
+      t)))
+
+(defun gbc-studio-save-session (app &key path)
+  "Persist APP's symbols, patch ledger, DATA schemas, and bookmarks to a .chroma-session.sexp file."
+  (let ((saved (%chroma-fcall "CHROMA-SAVE-STUDIO-SESSION" app :path path)))
+    (when saved
+      (setf (studio-status-message app)
+            (format nil "Saved session: ~A" (file-namestring (pathname saved))))
+      (%studio-sync app))
+    saved))
+
+(defun gbc-studio-load-session (app &key path (apply-patches-p t))
+  "Restore APP's symbols, patch ledger, DATA schemas, and bookmarks from a .chroma-session.sexp file."
+  (let ((res (%chroma-fcall "CHROMA-LOAD-STUDIO-SESSION" app :path path :apply-patches-p apply-patches-p)))
+    (when (and (listp res) (getf res :loaded-p))
+      (setf (studio-status-message app)
+            (format nil "Restored session (~D sym, ~D patch, ~D bm)"
+                    (or (getf res :symbols) 0)
+                    (or (getf res :patches) 0)
+                    (or (getf res :bookmarks) 0)))
+      (%studio-bump-revision app)
+      (%studio-sync app :force t))
+    res))
 
 (defun gbc-studio-select-hack-tab (app tab)
   "Select a HACK deck tab (:CODE :LIFT :PATCH :DIFF or index 0..3) and reveal the HACK deck."
@@ -2189,6 +2324,7 @@ and :BLINKENLIGHTS (live play + mainframe CPU/memory front panel)."
          (htabs (%studio-widget app :hack-tabs))
          (blink-panel (%studio-widget app :blinken-panel))
          (chip (%studio-widget app :selection-chip))
+         (sel-bar (%studio-widget app :selection-bar))
          (strip1 (%studio-widget app :cpu-strip-1))
          (strip2 (%studio-widget app :cpu-strip-2))
          (budget (%studio-widget app :budget-strip))
@@ -2202,6 +2338,7 @@ and :BLINKENLIGHTS (live play + mainframe CPU/memory front panel)."
       (:debug
        (setf (studio-scale app) (%studio-saved-debug-scale app))
        (when chip (setf (ui-visible-p chip) t))
+       (when sel-bar (setf (ui-visible-p sel-bar) t))
        (when strip1 (setf (ui-visible-p strip1) t))
        (when strip2 (setf (ui-visible-p strip2) t))
        (when budget (setf (ui-visible-p budget) t))
@@ -2218,6 +2355,7 @@ and :BLINKENLIGHTS (live play + mainframe CPU/memory front panel)."
        ;; Maximize LCD cleanly to fit the whole window
        (setf (studio-scale app) nil)
        (when chip (setf (ui-visible-p chip) nil))
+       (when sel-bar (setf (ui-visible-p sel-bar) nil))
        (when strip1 (setf (ui-visible-p strip1) nil))
        (when strip2 (setf (ui-visible-p strip2) nil))
        (when budget (setf (ui-visible-p budget) nil))
@@ -2234,6 +2372,7 @@ and :BLINKENLIGHTS (live play + mainframe CPU/memory front panel)."
        ;; Live play on the left + mainframe Blinkenlights panel on the right
        (setf (studio-scale app) nil)
        (when chip (setf (ui-visible-p chip) nil))
+       (when sel-bar (setf (ui-visible-p sel-bar) nil))
        (when strip1 (setf (ui-visible-p strip1) nil))
        (when strip2 (setf (ui-visible-p strip2) nil))
        (when budget (setf (ui-visible-p budget) nil))
@@ -2267,6 +2406,7 @@ and :BLINKENLIGHTS (live play + mainframe CPU/memory front panel)."
          (p (namestring (pathname path))))
     (setf (gbc-running-p m) nil)
     (gbc-load-rom m p)
+    (ignore-errors (gbc-vram-prov-start m))
     (setf (studio-rom-path app) p)
     (setf *gbc-studio-recent-roms*
           (let ((dedup (cons p (remove p *gbc-studio-recent-roms* :test #'string=))))
@@ -2284,6 +2424,12 @@ and :BLINKENLIGHTS (live play + mainframe CPU/memory front panel)."
       (funcall 'gbc-rewind-clear (studio-rewind-buffer app)))
     (let ((w (%studio-file-watcher app)))
       (when w (%chroma-fcall "WATCHER-WATCH-PATH" w p)))
+    ;; Auto-restore adjacent .chroma-session.sexp workspace if one exists
+    (let ((spath (%chroma-fcall "CHROMA-SESSION-PATH-FOR-ROM" p
+                                :rom-crc32 (gbc-rom-crc32 m)
+                                :rom-title (gbc-rom-title m))))
+      (when (and spath (probe-file spath))
+        (ignore-errors (gbc-studio-load-session app :path spath))))
     (%studio-bump-revision app)
     (%studio-sync app :force t)
     app))
@@ -3152,12 +3298,18 @@ already-selected ROM row, or clicking any directory), loads or enters it."
           (%studio-owns-machine-p app) t))
   (when (and (null (studio-rewind-buffer app)) (fboundp 'make-gbc-rewind-buffer))
     (setf (studio-rewind-buffer app) (funcall 'make-gbc-rewind-buffer :capacity 180 :interval-frames 4)))
-  (let ((m (studio-machine app)))
+  (when (null (studio-patch-ledger app))
+    (let ((led (%chroma-fcall "MAKE-CHROMA-PATCH-LEDGER"
+                              :rom-name (or (and (studio-machine app) (gbc-rom-title (studio-machine app))) ""))))
+      (when led (setf (studio-patch-ledger app) led))))
+  (let ((m (studio-machine app))
+        (ledger (studio-patch-ledger app)))
     (setf (studio-selected-object app) m)
     (labels ((reg (node) (%studio-register-widget app node))
              (btn (id label thunk &rest initargs)
                (reg (apply #'make-instance 'ui-button :id id :label label
                            :on-click thunk initargs)))
+             (vsep () (make-instance 'ui-gbc-vsep))
              (lbl (id text &rest initargs)
                (reg (apply #'make-instance 'ui-label :id id :text text
                            :shrink-p t :min-w 48 :min-h 24 initargs)))
@@ -3166,22 +3318,24 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                    :font :mono-small :color-role :well :min-w 120 :min-h 22)))
              (row (children &key (gap 4) (padding 0) (weight 0))
                (make-instance 'ui-hstack :gap gap :padding padding :weight weight :children children)))
-      (let* (;; Top Toolbar
+      (let* (;; Top Toolbar — Option A Compact Single Grouped Bar (preserves all widget IDs!)
              (toolbar
                (row (list (btn :btn-open "OPEN"
                                (lambda ()
                                  (if (gbc-studio-picker-open-p app)
                                      (gbc-studio-close-rom-picker app)
                                      (gbc-studio-open-rom-picker app))))
+                          (vsep)
                           (btn :btn-run "RUN" (lambda () (gbc-studio-toggle-run app)))
-                          (btn :btn-frame "FRAME" (lambda () (gbc-studio-step-frame app)))
+                          (btn :btn-frame "+1F" (lambda () (gbc-studio-step-frame app)))
                           (btn :btn-step "STEP" (lambda () (gbc-studio-step-instruction app)))
-                          (btn :btn-reset "RESET" (lambda () (gbc-studio-reset app)))
-                          (btn :btn-reload "RELOAD" (lambda () (gbc-studio-reload-rom app)))
-                          (btn :btn-rewind "REWIND" (lambda () (%studio-rewind-step app)))
-                          (btn :btn-ff "FF 1x" (lambda () (%studio-cycle-fast-forward app)))
+                          (btn :btn-reset "RST" (lambda () (gbc-studio-reset app)))
+                          (btn :btn-reload "REL" (lambda () (gbc-studio-reload-rom app)))
+                          (btn :btn-rewind "REW" (lambda () (%studio-rewind-step app)))
+                          (btn :btn-ff "1x" (lambda () (%studio-cycle-fast-forward app)))
+                          (vsep)
                           (btn :btn-mode "MODE: DEBUG" (lambda () (gbc-studio-cycle-view-mode app)))
-                          (btn :btn-scale "SCALE 3x" (lambda () (%studio-cycle-scale app)))
+                          (btn :btn-scale "3x" (lambda () (%studio-cycle-scale app)))
                           (btn :btn-mute "SFX"
                                (lambda ()
                                  (let* ((m (studio-machine app))
@@ -3189,8 +3343,9 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                    (setf (gbc-audio-muted-p m) next
                                          (studio-status-message app) (if next "Audio muted" "Audio unmuted"))
                                    (%studio-sync app))))
-                          (btn :btn-save0 "SAVE 0" (lambda () (%studio-save-slot app 0)))
-                          (btn :btn-load0 "LOAD 0" (lambda () (%studio-load-slot app 0)))
+                          (vsep)
+                          (btn :btn-save0 "S0" (lambda () (%studio-save-slot app 0)))
+                          (btn :btn-load0 "L0" (lambda () (%studio-load-slot app 0)))
                           (btn :btn-editors "MAKE"
                                (lambda ()
                                  (unless (eq (studio-view-mode app) :debug)
@@ -3217,8 +3372,8 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                    (%studio-sync app))))
                           (btn :btn-agent "AGENT" (lambda () (%studio-send-to-agent app)))
                           (lbl :toolbar-status "Ready" :weight 1))
-                    :gap 4 :padding 2))
-             ;; Left Pane: LCD + Selection Chip + Quick CPU Strip
+                    :gap 3 :padding 2))
+             ;; Left Pane: LCD + Selection Chip + Contextual Action Strip + Quick CPU Strip + Budget
              (screen (reg (make-instance 'ui-gbc-screen :id :screen :app app :object m :ptype 'gbc-machine)))
              (sel-chip
                (reg (make-instance 'ui-presentation-chip
@@ -3229,6 +3384,10 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                              (let ((obj (ui-object node)))
                                                (when (and obj (find-command 'inspect-anything))
                                                  (ignore-errors (invoke-command 'inspect-anything obj))))))))
+             (sel-bar
+               (let ((cls (%chroma-sym "UI-CHROMA-SELECTION-BAR")))
+                 (when (and cls (find-class cls nil))
+                   (reg (make-instance cls :id :selection-bar :app app :machine m)))))
              (cpu-strip-1 (strip :cpu-strip-1 ""))
              (cpu-strip-2 (strip :cpu-strip-2 ""))
              (budget-strip
@@ -3237,7 +3396,7 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                    (reg (make-instance cls :id :budget-strip :app app :machine m)))))
              (left-pane
                (reg (make-instance 'ui-vstack :id :left-pane :min-w 200 :padding 6 :gap 5
-                                   :children (remove nil (list screen sel-chip cpu-strip-1 cpu-strip-2 budget-strip)))))
+                                   :children (remove nil (list screen sel-chip sel-bar cpu-strip-1 cpu-strip-2 budget-strip)))))
              ;; Tab 1: :cpu
              (tab-cpu
                (reg (make-instance 'ui-vstack :id :tab-cpu :padding 6 :gap 5
@@ -3402,15 +3561,22 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                    :children (list tab-cpu tab-vram tab-oam tab-memory tab-breaks tab-search tab-cdl))))
              ;; Right Pane A2: 6-Tab MAKE Creation Deck (visible in :debug + :make deck)
              (make-tabs
-               (labels ((chroma-tab (tab-id class-name widget-id fallback-text &key (pass-app t))
+               (labels ((chroma-tab (tab-id class-name widget-id fallback-text &key (pass-app t) commit-bar-id)
                           (let* ((sym (%chroma-sym class-name))
                                  (child (if (and sym (find-class sym nil))
                                             (reg (if pass-app
                                                      (make-instance sym :id widget-id :app app :machine m)
                                                      (make-instance sym :id widget-id :machine m)))
-                                            (make-instance 'ui-label :text fallback-text))))
+                                            (make-instance 'ui-label :text fallback-text)))
+                                 (cbar-cls (and commit-bar-id (%chroma-sym "UI-CHROMA-COMMIT-BAR")))
+                                 (cbar (when (and cbar-cls (find-class cbar-cls nil)
+                                                  sym (find-class sym nil))
+                                         (reg (make-instance cbar-cls
+                                                             :id commit-bar-id
+                                                             :app app :machine m
+                                                             :editor child :ledger ledger)))))
                             (reg (make-instance 'ui-vstack :id tab-id :padding 6 :gap 5
-                                                :children (list child))))))
+                                                :children (remove nil (list child cbar)))))))
                  (reg (make-instance 'ui-tab-view
                                      :id :maker-tabs :min-w 360
                                      :visible-p (eq (studio-deck app) :make)
@@ -3424,9 +3590,11 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                                     (%studio-sync app)))
                                      :children
                                      (list (chroma-tab :tab-make-spr "UI-CHROMA-METASPRITE-EDITOR" :make-spr-view
-                                                       "SPR Metasprite Editor requires generix/chroma")
+                                                       "SPR Metasprite Editor requires generix/chroma"
+                                                       :commit-bar-id :spr-commit-bar)
                                            (chroma-tab :tab-make-pal "UI-CHROMA-PALETTE-EDITOR" :make-pal-view
-                                                       "PAL Palette Editor requires generix/chroma" :pass-app nil)
+                                                       "PAL Palette Editor requires generix/chroma"
+                                                       :pass-app nil :commit-bar-id :pal-commit-bar)
                                            (chroma-tab :tab-make-map "UI-CHROMA-LAYOUT-EDITOR" :make-map-view
                                                        "MAP/UI Layout Editor requires generix/chroma")
                                            (chroma-tab :tab-make-sfx "UI-CHROMA-SFX-LAB" :make-sfx-view
@@ -3437,10 +3605,12 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                                        "Live Data-Table Inspector requires generix/chroma"))))))
              ;; Right Pane A3: 4-Tab HACK Disassembly, ROM-Hacking & Embedded CHROMA Editor Deck
              (hack-tabs
-               (labels ((hack-tab (tab-id class-name widget-id fallback-text)
+               (labels ((hack-tab (tab-id class-name widget-id fallback-text &key pass-ledger)
                           (let* ((sym (%chroma-sym class-name))
                                  (child (if (and sym (find-class sym nil))
-                                            (reg (make-instance sym :id widget-id :app app :machine m))
+                                            (reg (if (and pass-ledger ledger)
+                                                     (make-instance sym :id widget-id :app app :machine m :ledger ledger)
+                                                     (make-instance sym :id widget-id :app app :machine m)))
                                             (make-instance 'ui-label :text fallback-text))))
                             (reg (make-instance 'ui-vstack :id tab-id :padding 6 :gap 5
                                                 :children (list child))))))
@@ -3461,7 +3631,8 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                            (hack-tab :tab-hack-lift "UI-CHROMA-HACK-LIFTER" :hack-lift-view
                                                      "ROM Disassembler & CHROMA Lifter requires generix/chroma")
                                            (hack-tab :tab-hack-patch "UI-CHROMA-ROM-PATCHER" :hack-patch-view
-                                                     "Live SM83/IPS ROM Patcher requires generix/chroma")
+                                                     "Live SM83/IPS ROM Patcher requires generix/chroma"
+                                                     :pass-ledger t)
                                            (hack-tab :tab-hack-diff "UI-CHROMA-LOCKSTEP-VIEW" :hack-diff-view
                                                      "Lockstep ROM Diff Workbench requires generix/chroma"))))))
              ;; Right Pane B: Blinkenlights Mainframe Front Panel (visible in :blinkenlights mode)
