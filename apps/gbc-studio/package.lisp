@@ -150,4 +150,7 @@
    #:ram-watch-entries #:ram-watch-read-all
    #:*gbc-fast-forward-rates* #:gbc-fast-forward-multiplier
    #:ui-gbc-ram-search-view
-   #:register-gbc-power-debug-mcp-tools #:unregister-gbc-power-debug-mcp-tools))
+   #:register-gbc-power-debug-mcp-tools #:unregister-gbc-power-debug-mcp-tools
+
+   ;; Wave 5 Unified CHROMA Branding & Always-Split IDE Deck aliases (studio-ui.lisp)
+   #:open-chroma #:studio-deck #:gbc-studio-select-deck))

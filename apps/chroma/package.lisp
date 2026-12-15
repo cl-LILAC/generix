@@ -171,4 +171,30 @@
 
    ;; Wave 4 Track 2: Full Live Hot-Patch (Tile, Tilemap, Workbench) (visual-editors.lisp)
    #:chroma-hot-patch-tile #:chroma-hot-patch-tilemap
-   #:chroma-workbench-eval-and-patch))
+   #:chroma-workbench-eval-and-patch
+
+   ;; Wave 5 Track 1: Metasprite + Animator + Hitbox & Multi-Paradigm Map/UI Layout (maker-editors.lisp)
+   #:ui-chroma-metasprite-editor #:metasprite-editor-size-mode #:metasprite-editor-frames
+   #:metasprite-editor-active-frame #:metasprite-editor-hitbox #:metasprite-editor-hitbox-visible-p
+   #:export-metasprite-lisp
+   #:ui-chroma-layout-editor #:layout-editor-mode #:layout-editor-scroll-x
+   #:export-layout-lisp
+
+   ;; Wave 5 Track 2: 4-Ch Hardware SFX Lab & External Thor Tracker .uge Deck (sfx-uge-deck.lisp)
+   #:chroma-sfx-patch #:make-chroma-sfx-patch #:sfx-patch->nr-regs
+   #:export-sfx-lisp #:audition-sfx-patch
+   #:ui-chroma-sfx-lab #:ui-chroma-uge-deck
+   #:uge-deck-add-slot #:uge-deck-slots #:uge-deck-audition-slot #:uge-deck-channel-muted-p
+
+   ;; Wave 5 Track 3: Hardware Budget HUD, File-Watcher & Cart Exporter (cart-workflow.lisp)
+   #:compute-chroma-hardware-budget #:ui-chroma-budget-strip
+   #:gbc-file-watcher #:make-gbc-file-watcher #:watcher-watch-path #:watcher-unwatch-all
+   #:watcher-enabled-p #:watcher-poll
+   #:export-chroma-rom-artifact #:export-chroma-single-file-cart
+
+   ;; Wave 5 Track 4: Live Data-Table Inspector for Economy / Wave Tables (data-inspector.lisp)
+   #:*chroma-table-schemas* #:chroma-table-schema #:make-chroma-table-schema
+   #:defdata-table #:find-table-schema
+   #:chroma-read-table #:chroma-write-table-cell
+   #:ui-chroma-data-inspector
+   #:register-chroma-data-mcp-tools #:unregister-chroma-data-mcp-tools))
