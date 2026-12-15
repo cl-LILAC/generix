@@ -13,7 +13,9 @@
           side2-terminal-view-mode set-side2-terminal-view-mode
           parse-transcript-jsonl
           chat-message chat-message-role chat-message-text
-          chat-message-tool-name chat-message-tool-detail chat-message-file-refs))
+          chat-message-tool-name chat-message-tool-detail chat-message-file-refs
+          chat-message-model chat-message-tool-args chat-message-tool-output
+          chat-message-tool-diff chat-message-tool-error-p chat-message-turn-index))
 
 (defvar *badge-generation* -1)
 (defvar *workbench-badge* "OFF")
@@ -83,6 +85,8 @@ the default side2d socket.")
 (defun side2-flush-attention ()
   "Turn the events of one poll into toasts. An agent that blocks because it
 opened a prompt gets the prompt toast only."
+  (when (fboundp 'side2-update-agent-unread-state)
+    (funcall 'side2-update-agent-unread-state))
   (let ((events (nreverse (shiftf *attention-queue* nil))))
     (dolist (event events)
       (destructuring-bind (kind . object) event
@@ -109,6 +113,9 @@ opened a prompt gets the prompt toast only."
                                     (if (plusp (length detail)) detail "Waiting for you"))
                                   90)
               :timeout-ms 9000 :action-fn #'open-mission-control)))
+          (:agent-finished
+           (when (fboundp 'side2-notify-agent-finished)
+             (funcall 'side2-notify-agent-finished object)))
           (:link
            (when (eq (endpoint-state object) :version-mismatch)
              (push-notification
@@ -2498,7 +2505,9 @@ Returns (VALUES resolved-path line col) or NIL."
         (set-toggle (widget app :term-focus) (term-focused-p app)))
       (set-enabled (widget app :claim-size)
                    (and terminal (= state 2) (side2-terminal-alive-p terminal)))
-      (set-enabled (widget app :follow-tail) (plusp state)))))
+      (set-enabled (widget app :follow-tail) (plusp state))
+      (when (and (eq (term-view-mode app) :chat) (fboundp 'refresh-moshi-chat-header))
+        (funcall 'refresh-moshi-chat-header app)))))
 
 (defun release-terminal-claim (app)
   "Give a claimed terminal back the size it had."
@@ -2627,7 +2636,13 @@ is :AUTO or NIL. When currently :AUTO, starts from 13px."
   (text "")
   (tool-name nil)
   (tool-detail nil)
-  (file-refs nil))
+  (file-refs nil)
+  (model nil)
+  (tool-args nil)
+  (tool-output nil)
+  (tool-diff nil)
+  (tool-error-p nil)
+  (turn-index nil))
 
 (defun extract-file-refs (text &optional base-dir)
   "Extract resolvable file[:line[:col]] references from TEXT.
@@ -2784,9 +2799,14 @@ Returns a list of (DISPLAY-LABEL RESOLVED-PATH LINE COL) entries."
              (list (make-chat-message :role :system :text txt
                                       :file-refs (extract-file-refs txt base-dir))))))))))
 
+(defvar *chat-pairing-app* nil
+  "Bound during INGEST-CHAT-TRANSCRIPT-CHUNK so live tool results can pair with prior tool cards.")
+
 (defun parse-transcript-jsonl (text &optional base-dir)
   "Parse newline-delimited JSONL transcript TEXT (Claude Code, Codex, or generic
 format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skipped."
+  (when (fboundp '%parse-transcript-jsonl-ext)
+    (return-from parse-transcript-jsonl (funcall '%parse-transcript-jsonl-ext text base-dir)))
   (when (and (stringp text) (plusp (length text)))
     (let ((messages nil))
       (dolist (raw (uiop:split-string text :separator '(#\Newline)))
@@ -2814,6 +2834,8 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
 
 (defun build-chat-message-widget (msg)
   "Build one retained widget representing CHAT-MESSAGE MSG."
+  (when (fboundp 'build-moshi-chat-message-widget)
+    (return-from build-chat-message-widget (funcall 'build-moshi-chat-message-widget msg)))
   (let ((role (chat-message-role msg))
         (refs (chat-message-file-refs msg)))
     (if (eq role :tool)
@@ -2860,6 +2882,8 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
 
 (defun refresh-chat-prompt-bar (app)
   "Show inline quick-answer buttons inside Chat mode when the active terminal has an open prompt."
+  (when (fboundp 'refresh-moshi-chat-prompt-bar)
+    (return-from refresh-chat-prompt-bar (funcall 'refresh-moshi-chat-prompt-bar app)))
   (let* ((bar (widget app :chat-prompt-bar))
          (node (widget app :terminal-view))
          (terminal (and node (term-terminal node)))
@@ -2891,6 +2915,8 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
         (ui-invalidate bar :layout t)))))
 
 (defun refresh-chat-ui (app &key scroll-to-end)
+  (when (fboundp 'refresh-moshi-chat-ui)
+    (return-from refresh-chat-ui (funcall 'refresh-moshi-chat-ui app :scroll-to-end scroll-to-end)))
   (let ((status (widget app :chat-status))
         (box (widget app :chat-messages))
         (scroll (widget app :chat-scroll)))
@@ -2904,6 +2930,8 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
     (refresh-chat-prompt-bar app)))
 
 (defun append-chat-messages (app new-messages)
+  (when (fboundp 'append-moshi-chat-messages)
+    (return-from append-chat-messages (funcall 'append-moshi-chat-messages app new-messages)))
   (when new-messages
     (setf (chat-messages-data app) (append (chat-messages-data app) new-messages))
     (let ((box (widget app :chat-messages)))
@@ -2914,6 +2942,8 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
     (refresh-chat-ui app :scroll-to-end t)))
 
 (defun clear-chat-messages (app)
+  (when (fboundp 'clear-moshi-chat-messages)
+    (return-from clear-chat-messages (funcall 'clear-moshi-chat-messages app)))
   (setf (chat-messages-data app) nil
         (chat-pending-line app) "")
   (let ((box (widget app :chat-messages)))
@@ -2946,7 +2976,8 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
             (let ((complete (subseq combined 0 (1+ last-nl)))
                   (tail (subseq combined (1+ last-nl))))
               (setf (chat-pending-line app) tail)
-              (append-chat-messages app (parse-transcript-jsonl complete base-dir)))
+              (let ((*chat-pairing-app* app))
+                (append-chat-messages app (parse-transcript-jsonl complete base-dir))))
             (setf (chat-pending-line app) combined))))))
 
 (defun on-chat-transcript-update (app endpoint event)
@@ -3054,6 +3085,8 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
 
 (defun build-chat-pane (app)
   "The retained Chat view toggled beside :TERMINAL-VIEW inside :TERMINAL."
+  (when (fboundp 'build-moshi-chat-pane)
+    (return-from build-chat-pane (funcall 'build-moshi-chat-pane app)))
   (let* ((status (control app 'ui-badge :chat-status :text "Chat view"))
          (messages (control app 'ui-vstack :chat-messages :padding 4))
          (scroll (control app 'flex-scroll-view :chat-scroll :weight 1 :children (list messages)))
@@ -3827,6 +3860,9 @@ user turned pairing on."
     (let ((live (and target (side2-layout-available-p)
                      (typep target 'side2-object)
                      (side2-daemon-live-p (side2-object-daemon target)))))
+      (set-enabled (widget app :layout-add-space)
+                   (and (side2-layout-available-p)
+                        (not (null (some #'side2-daemon-live-p (side2-daemons))))))
       (set-enabled (widget app :layout-add-tab)
                    (or (and live (layout-space target))
                        (and (typep target 'side2-daemon) (layout-space target))))
@@ -3911,7 +3947,13 @@ In compact chrome mode the rows collapse behind :LAYOUT-TOGGLE."
            (buttons (control app 'ui-vstack :layout-buttons :padding 0
                              :children
                              (list (make-instance 'ui-hstack :padding 0
-                                                  :children (list (action :layout-add-tab "+ TAB" :add-tab)
+                                                  :children (list (control app 'ui-button :layout-add-space
+                                                                           :label "+ SPACE"
+                                                                           :action (lambda (node)
+                                                                                     (declare (ignore node))
+                                                                                     (when (fboundp 'side2-begin-add-space)
+                                                                                       (funcall 'side2-begin-add-space app))))
+                                                                  (action :layout-add-tab "+ TAB" :add-tab)
                                                                   (action :layout-close-tab "CLOSE TAB" :close-tab)
                                                                   (action :layout-select "SELECT" :select)))
                                    (make-instance 'ui-hstack :padding 0
@@ -3921,7 +3963,9 @@ In compact chrome mode the rows collapse behind :LAYOUT-TOGGLE."
                                                                   (action :layout-flip "FLIP" :flip)))
                                    (control app 'ui-badge :layout-status)))))
       (control app 'ui-vstack :layout-bar :padding 0
-               :children (list toggle buttons)))))
+               :children (append (list toggle buttons)
+                                 (when (fboundp 'build-add-space-bar)
+                                   (list (funcall 'build-add-space-bar app))))))))
 
 (defun ensure-workspace-controls (app)
   "Give a Mission Control built before the Hosts bar, layout buttons, or Master-Detail

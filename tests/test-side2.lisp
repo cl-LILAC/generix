@@ -4502,7 +4502,8 @@ hunks, one that a second Generix image accepts and one it refuses."
           (with-open-file (in "build/side2-workbench-agents.png" :element-type '(unsigned-byte 8))
             (> (file-length in) 4096))))
       (mc:clear-side2-scope *app*)
-      ;; Capture Chat view with Antigravity JSONL messages + colored status dots in the left tree.
+      ;; Capture Moshi-style Chat view with Antigravity Markdown/code/diff, collapsible tool cards,
+      ;; Prompt Minimap rail, contextual header, larger readable left tree, and + SPACE in LAYOUT.
       (let* ((d (daemon))
              (t1 (side2-find-terminal d 1)))
         (mock-set-agent *mock* 1 +working+ "claude" "Polishing Side2" "hook")
@@ -4512,29 +4513,48 @@ hunks, one that a second Generix image accepts and one it refuses."
                     (lambda () (and (eq :blocked (side2-agent-state (agent 2)))
                                     (side2-terminal-unread-p (side2-find-terminal d 3)))))
         (mc:side2-rename-terminal t1 "AgY Polish" :sync-tab nil)
+        (setf (mc::layout-bar-open-p *app*) t)
+        (mc::apply-chrome-visibility *app*)
         (mc:set-side2-active-view *app* :chat)
         (wait-until "capture chat watch ready"
                     (lambda () (and (stringp (mc::chat-watch-path *app*))
                                     (>= (length (mc::chat-messages-data *app*)) 3))))
         (mock-push-transcript
          *mock* "/tmp/mock-claude-1.jsonl"
-         "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>Add status dots and rename terminals in apps/side2/side2-ui.lisp:392</USER_REQUEST>\"}")
+         "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>Upgrade Side2 Chat to Moshi style and enlarge the sidebar tree in apps/side2/side2-ui.lisp:392</USER_REQUEST>\"}")
         (mock-push-transcript
          *mock* "/tmp/mock-claude-1.jsonl"
-         "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Implemented crisp 7x7 status dots and persisted terminal naming in apps/side2/side2-ui-ext.lisp.\",\"tool_calls\":[{\"name\":\"write_file\",\"args\":{\"Path\":\"\\\"apps/side2/side2-ui-ext.lisp\\\"\"}}]}")
+         "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-high\",\"content\":\"## Moshi Chat Upgrade\\n- Elevated user/assistant cards with accent bars\\n- Collapsible tool cards with inline mini-diffs\\n```diff\\n@@ -12,2 +12,3 @@\\n- (old-chat-badge msg)\\n+ (build-moshi-chat-message-widget msg)\\n+ (chat-minimap-rail scroll)\\n```\",\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"\\\"apps/side2/side2-ui.lisp\\\"\"}},{\"name\":\"edit_file\",\"args\":{\"Path\":\"\\\"apps/side2/side2-chat-ui.lisp\\\"\",\"Target\":\"\\\"(old-chat-badge msg)\\\"\",\"Replacement\":\"\\\"(build-moshi-chat-message-widget msg)\\\"\"}}]}")
+        (mock-push-transcript
+         *mock* "/tmp/mock-claude-1.jsonl"
+         "{\"type\":\"GENERIC\",\"source\":\"MODEL\",\"status\":\"DONE\",\"output\":\"Read 120 lines cleanly\"}")
         (mock-push-transcript
          *mock* "/tmp/mock-claude-1.jsonl"
          "{\"type\":\"CHECKPOINT\"}")
         (wait-until "capture agy messages ingested"
-                    (lambda () (>= (length (mc::chat-messages-data *app*)) 7)))
+                    (lambda () (>= (length (mc::chat-messages-data *app*)) 8)))
+        ;; Expand the edit_file tool card so the capture shows both collapsed & expanded tool cards with mini-diff!
+        (let* ((box (find-id :chat-messages))
+               (edit-card (find-if (lambda (kid)
+                                     (and (typep kid 'mc:chat-tool-card)
+                                          (string-equal "edit_file"
+                                                        (mc:chat-message-tool-name
+                                                         (mc::tool-card-message kid)))))
+                                   (ui-children box))))
+          (when edit-card
+            (mc:toggle-chat-tool-card edit-card t)))
         (loop repeat 10 do (pump) (sleep .02))
         (save-capture "build/side2-chat-dots.png")
-        (check "Captured Chat view with Antigravity transcript and colored status-dot tree to build/side2-chat-dots.png"
+        (check "Captured Moshi Chat view, readable status-glyph tree, and + SPACE layout to build/side2-chat-dots.png"
           (and (eq :chat (mc:side2-active-view *app*))
                (eq :blocked (mc:side2-node-status-dot (side2-find-tab d 1)))
                (eq :done-unread (mc:side2-node-status-dot (side2-find-tab d 3)))
+               (ui-visible-p (find-id :layout-add-space))
+               (typep (find-id :chat-minimap) 'mc:chat-minimap-rail)
                (with-open-file (in "build/side2-chat-dots.png" :element-type '(unsigned-byte 8))
                  (> (file-length in) 4096))))
+        (setf (mc::layout-bar-open-p *app*) nil)
+        (mc::apply-chrome-visibility *app*)
         (mc:side2-rename-terminal t1 "" :sync-tab nil)
         (mock-terminal-status *mock* 3 0 0 1 -1)
         (mock-set-agent *mock* 2 +idle+ "codex" "" "screen"))
@@ -4764,6 +4784,306 @@ hunks, one that a second Generix image accepts and one it refuses."
       (ignore-errors (delete-file names-file))
       (pump 3))))
 
+(defun side2-moshi-ux-tests ()
+  "End-to-end tests on a fresh mock for:
+  1) Moshi Chat View (enriched JSONL model/diff/output/turns, Markdown & diff code blocks,
+     collapsible tool cards, chat-toggle-all-tools, Prompt Minimap rail & turn jump,
+     contextual header + STOP Ctrl+C, 0 B idle allocation),
+  2) Larger readable Side2 left-hand sidebar tree font & row height + scaling,
+  3) Working -> Idle desktop notifications (custom name, space, click action, suppression),
+  4) + SPACE button and inline Add Space bar in LAYOUT."
+  ;; --- 1a. Pure enriched JSONL parser checks (Antigravity + Claude) ---
+  (let* ((agy-jsonl
+           (format nil "~{~A~%~}"
+                   (list
+                    "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>Turn one: edit apps/side2/side2-ui.lisp:10</USER_REQUEST>\"}"
+                    "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-high\",\"content\":\"## Plan\\n- Update header\\n```diff\\n@@ -1,1 +1,1 @@\\n- old\\n+ new\\n```\",\"tool_calls\":[{\"id\":\"tc-1\",\"name\":\"edit_file\",\"args\":{\"Path\":\"\\\"apps/side2/side2-ui.lisp\\\"\",\"Target\":\"\\\"(old-call)\\\"\",\"Replacement\":\"\\\"(new-call)\\\"\"}},{\"id\":\"tc-2\",\"name\":\"run_command\",\"args\":{\"CommandLine\":\"make test-side2\"}}]}"
+                    "{\"type\":\"GENERIC\",\"source\":\"MODEL\",\"status\":\"DONE\",\"tool_call_id\":\"tc-1\",\"output\":\"Applied 1 edit cleanly\"}"
+                    "{\"type\":\"RUN_COMMAND\",\"source\":\"MODEL\",\"status\":\"ERROR\",\"tool_call_id\":\"tc-2\",\"error\":\"exit status 2\"}"
+                    "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>Turn two: verify</USER_REQUEST>\"}")))
+         (agy-msgs (mc:parse-transcript-jsonl agy-jsonl))
+         (u1 (nth 0 agy-msgs))
+         (a1 (nth 1 agy-msgs))
+         (ed (nth 2 agy-msgs))
+         (rc (nth 3 agy-msgs))
+         (u2 (car (last agy-msgs))))
+    (check "Enriched Antigravity JSONL extracts model, turn-index, edit_file mini-diff, paired tool output, and error state"
+      (and (eql 1 (mc:chat-message-turn-index u1))
+           (eql 2 (mc:chat-message-turn-index u2))
+           (string= "gemini-4-neon-high" (mc:chat-message-model a1))
+           (eq :tool (mc:chat-message-role ed))
+           (equal '((:del . "(old-call)") (:add . "(new-call)")) (mc:chat-message-tool-diff ed))
+           (string= "Applied 1 edit cleanly" (mc:chat-message-tool-output ed))
+           (not (mc:chat-message-tool-error-p ed))
+           (eq :tool (mc:chat-message-role rc))
+           (mc:chat-message-tool-error-p rc)
+           (search "exit status 2" (mc:chat-message-tool-output rc)))))
+  (let* ((claude-jsonl
+           (format nil "~{~A~%~}"
+                   (list
+                    "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Refactor chat\"}}"
+                    "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-opus-4\",\"content\":[{\"type\":\"text\",\"text\":\"Editing now\"},{\"type\":\"tool_use\",\"id\":\"tu-9\",\"name\":\"Edit\",\"input\":{\"file_path\":\"apps/side2/side2-chat-ui.lisp\",\"old_string\":\"(foo)\",\"new_string\":\"(bar)\"}}]}}"
+                    "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu-9\",\"content\":\"Updated 1 occurrence\",\"is_error\":false}]}}")))
+         (cmsgs (mc:parse-transcript-jsonl claude-jsonl))
+         (asst (second cmsgs))
+         (tool (third cmsgs)))
+    (check "Enriched Claude JSONL extracts message.model, Edit old_string/new_string mini-diff, and pairs tool_result without extra rows"
+      (and (= 3 (length cmsgs))
+           (string= "claude-opus-4" (mc:chat-message-model asst))
+           (equal '((:del . "(foo)") (:add . "(bar)")) (mc:chat-message-tool-diff tool))
+           (string= "Updated 1 occurrence" (mc:chat-message-tool-output tool))
+           (not (mc:chat-message-tool-error-p tool)))))
+
+  ;; --- Live mock tests for Moshi Chat UI, Tree Readability, Idle Notifications, and + SPACE ---
+  (let* ((mmock (mock-start (socket-path "moshi") *revision* 8012))
+         (*mock* mmock)
+         (*endpoint* (side2-connect :socket-path (socket-path "moshi")
+                                    :name "moshi" :backoff-min-ms 20 :backoff-max-ms 200)))
+    (unwind-protect
+         (progn
+           (wait-until "moshi mock connected" #'connected-and-synced-p)
+           (pump 4)
+           (let* ((d (daemon))
+                  (t1 (side2-find-terminal d 1))
+                  (t2 (side2-find-terminal d 2))
+                  (tree (find-id :tree)))
+             ;; --- Deliverable 2: Larger readable Side2 tree font & row height ---
+             (let ((saved-ui-sz generix.canvas:*ui-font-size*)
+                   (saved-tree-sz mc:*side2-tree-font-size*))
+               (unwind-protect
+                    (progn
+                      (mc:set-side2-tree-font-size :auto)
+                      (pump 3)
+                      (let* ((default-px (mc:side2-tree-font-size))
+                             (default-rh (mc::side2-tree-row-height))
+                             (first-row (first (ui-children tree))))
+                        (check "Side2 nav-tree uses >= 14px font and >= 28px row height by default"
+                          (and (>= default-px 14)
+                               (>= default-rh 28)
+                               first-row
+                               (>= (ui-h first-row) 28))))
+                      ;; Scales automatically with *ui-font-size*
+                      (let ((generix.canvas:*ui-font-size* 16))
+                        (check "Side2 nav-tree auto font scales with *ui-font-size*"
+                          (and (= 17 (mc:side2-tree-font-size))
+                               (>= (mc::side2-tree-row-height) 29))))
+                      ;; Explicit override works and relayouts rows
+                      (mc:set-side2-tree-font-size 18)
+                      (pump 3)
+                      (let ((first-row (first (ui-children tree))))
+                        (check "set-side2-tree-font-size applies explicit size and updates row heights"
+                          (and (= 18 (mc:side2-tree-font-size))
+                               (>= (mc::side2-tree-row-height) 30)
+                               first-row
+                               (>= (ui-h first-row) 30))))
+                      (mc:set-side2-tree-font-size :auto)
+                      (pump 3)
+                      (idle-allocation-test "Larger readable Side2 nav-tree"))
+                 (setf generix.canvas:*ui-font-size* saved-ui-sz)
+                 (mc:set-side2-tree-font-size saved-tree-sz)
+                 (pump 2)))
+
+             ;; --- Deliverable 3: Working -> Idle desktop notifications ---
+             (let ((mc:*side2-names-persist-p* nil))
+               (setf (ui-selected-index (find-id :tabs)) mc::*terminal-tab*)
+               (setf (mc::term-choice *app*) t1)
+               (mc::refresh-terminal *app*)
+               (wait-until "moshi t1 shown"
+                           (lambda () (and (eq t1 (shown-term)) (eq :live (term-info :state)))))
+               (pump 2)
+               (mc:side2-rename-terminal t2 "Build Bot" :sync-tab nil)
+               (dismiss-notification :all)
+               (mock-set-agent *mock* 2 +working+ "codex" "Running tests" "hook")
+               (wait-until "moshi t2 working" (lambda () (eq :working (side2-agent-state (agent 2)))))
+               (pump 2)
+               (dismiss-notification :all)
+               (mock-set-agent *mock* 2 +idle+ "codex" "42 checks green" "hook")
+               (wait-until "moshi t2 finished toast"
+                           (lambda () (toast "Build Bot finished")))
+               (pump 2)
+               (let ((note (toast "Build Bot finished")))
+                 (check "Non-visible agent going :working -> :idle raises desktop toast with custom display name and Space"
+                   (and note
+                        (equal "side2" (notification-app-name note))
+                        (eq :normal (notification-urgency note))
+                        (search "generix" (notification-body note))
+                        (search "42 checks green" (notification-body note))
+                        (functionp (generix.notifications::notification-action-fn note))))
+                 ;; Clicking the toast selects t2 in Mission Control!
+                 (when (and note (generix.notifications::notification-action-fn note))
+                   (funcall (generix.notifications::notification-action-fn note))
+                   (wait-until "toast click selects t2" (lambda () (eq t2 (shown-term))))
+                   (pump 2)
+                   (check "Clicking the finished notification focuses and selects that terminal"
+                     (eq t2 (shown-term)))))
+               ;; Currently visible terminal (now t2!) going :working -> :idle must NOT notify!
+               (dismiss-notification :all)
+               (mock-set-agent *mock* 2 +working+ "codex" "Busy while viewed" "hook")
+               (wait-until "t2 working while viewed" (lambda () (eq :working (side2-agent-state (agent 2)))))
+               (pump 2)
+               (mock-set-agent *mock* 2 +idle+ "codex" "Done while viewed" "hook")
+               (wait-until "t2 idle while viewed" (lambda () (eq :idle (side2-agent-state (agent 2)))))
+               (pump 2)
+               (check "Visible terminal transitioning :working -> :idle does not raise a finished toast"
+                 (null (toast "Build Bot finished")))
+               ;; Switch back to t1 and verify *side2-notify-on-idle-p* = NIL suppresses toast!
+               (setf (mc::term-choice *app*) t1)
+               (mc::refresh-terminal *app*)
+               (wait-until "t1 shown again" (lambda () (and (eq t1 (shown-term)) (eq :live (term-info :state)))))
+               (pump 2)
+               (let ((mc:*side2-notify-on-idle-p* nil))
+                 (dismiss-notification :all)
+                 (mock-set-agent *mock* 2 +working+ "codex" "Silent work" "hook")
+                 (wait-until "t2 silent working" (lambda () (eq :working (side2-agent-state (agent 2)))))
+                 (pump 2)
+                 (mock-set-agent *mock* 2 +idle+ "codex" "Silent done" "hook")
+                 (wait-until "t2 silent idle" (lambda () (eq :idle (side2-agent-state (agent 2)))))
+                 (pump 2)
+                 (check "Setting *side2-notify-on-idle-p* to NIL suppresses Working -> Idle notifications"
+                   (null (toast "Build Bot finished"))))
+               (mc:side2-rename-terminal t2 "" :sync-tab nil)
+               (dismiss-notification :all))
+
+             ;; --- Deliverable 1: Moshi Chat View live UI, cards, collapsible tools, minimap, STOP, 0 B idle ---
+             (mc:side2-rename-terminal t1 "AgY Polish" :sync-tab nil)
+             (mock-set-agent *mock* 1 +working+ "claude" "Building Moshi chat" "hook")
+             (wait-until "moshi t1 working" (lambda () (eq :working (side2-agent-state (agent 1)))))
+             (mc:set-side2-terminal-view-mode *app* :chat)
+             (wait-until "moshi chat initial transcript"
+                         (lambda () (and (stringp (mc::chat-watch-path *app*))
+                                         (>= (length (mc::chat-messages-data *app*)) 3))))
+             (mock-push-transcript
+              *mock* "/tmp/mock-claude-1.jsonl"
+              "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>Build Moshi cards and minimap</USER_REQUEST>\"}")
+             (mock-push-transcript
+              *mock* "/tmp/mock-claude-1.jsonl"
+              "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-high\",\"content\":\"## Moshi Cards\\n- Clean visual hierarchy\\n```diff\\n@@ -1,1 +1,1 @@\\n- old\\n+ new\\n```\",\"tool_calls\":[{\"id\":\"m1\",\"name\":\"read_file\",\"args\":{\"Path\":\"\\\"apps/side2/side2-ui.lisp\\\"\"}},{\"id\":\"m2\",\"name\":\"edit_file\",\"args\":{\"Path\":\"\\\"apps/side2/side2-chat-ui.lisp\\\"\",\"Target\":\"\\\"(old)\\\"\",\"Replacement\":\"\\\"(new)\\\"\"}}]}")
+             (mock-push-transcript
+              *mock* "/tmp/mock-claude-1.jsonl"
+              "{\"type\":\"GENERIC\",\"source\":\"MODEL\",\"status\":\"DONE\",\"tool_call_id\":\"m1\",\"output\":\"Read OK\"}")
+             (mock-push-transcript
+              *mock* "/tmp/mock-claude-1.jsonl"
+              "{\"type\":\"CHECKPOINT\"}")
+             (wait-until "moshi chat enriched messages ingested"
+                         (lambda () (>= (length (mc::chat-messages-data *app*)) 8)))
+             (pump 4)
+             (let* ((box (find-id :chat-messages))
+                    (kids (ui-children box))
+                    (tool-cards (remove-if-not (lambda (k) (typep k 'mc:chat-tool-card)) kids))
+                    (msg-cards (remove-if-not (lambda (k) (typep k 'mc::chat-message-card)) kids))
+                    (cp-div (find-if (lambda (k) (typep k 'mc::chat-checkpoint-divider)) kids))
+                    (pill (find-id :chat-session-pill))
+                    (minimap (find-id :chat-minimap))
+                    (stop-btn (find-id :chat-stop-btn))
+                    (tools-btn (find-id :chat-tools-toggle)))
+               (check "Moshi Chat builds elevated cards, checkpoint divider, collapsed tool cards, contextual header, and 16px minimap"
+                 (and (>= (length msg-cards) 2)
+                      (>= (length tool-cards) 2)
+                      cp-div
+                      (every (lambda (c) (not (mc:chat-tool-card-expanded-p c))) tool-cards)
+                      (every (lambda (c) (not (ui-visible-p (mc::tool-card-drawer c)))) tool-cards)
+                      pill
+                      (search "AgY Polish" (mc::pill-title pill))
+                      (search "gemini-4-neon-high" (mc::pill-meta pill))
+                      (search "Turn" (mc::pill-turns pill))
+                      (typep minimap 'mc:chat-minimap-rail)
+                      (= 16 (ui-w minimap))
+                      stop-btn (ui-visible-p stop-btn) (ui-enabled-p stop-btn)
+                      tools-btn (search "TOOLS" (ui-label-text tools-btn))))
+               ;; Expand a single tool card -> reveals drawer (args / mini-diff / OPEN button)
+               (let ((first-tool (first tool-cards)))
+                 (mc:toggle-chat-tool-card first-tool)
+                 (pump 2)
+                 (check "toggle-chat-tool-card expands and reveals the tool detail drawer"
+                   (and (mc:chat-tool-card-expanded-p first-tool)
+                        (ui-visible-p (mc::tool-card-drawer first-tool))))
+                 (mc:toggle-chat-tool-card first-tool)
+                 (pump 2))
+               ;; chat-toggle-all-tools expands all, then collapses all!
+               (let ((st1 (mc:chat-toggle-all-tools *app*)))
+                 (pump 2)
+                 (check "chat-toggle-all-tools expands all tool cards in the session"
+                   (and st1
+                        (every #'mc:chat-tool-card-expanded-p tool-cards)
+                        (search "▴" (ui-label-text tools-btn)))))
+               (let ((st2 (mc:chat-toggle-all-tools *app*)))
+                 (pump 2)
+                 (check "Calling chat-toggle-all-tools again collapses all tool cards"
+                   (and (not st2)
+                        (every (lambda (c) (not (mc:chat-tool-card-expanded-p c))) tool-cards)
+                        (search "▾" (ui-label-text tools-btn)))))
+               ;; Prompt Minimap jump to Turn 1
+               (let ((jumped (mc:chat-jump-to-turn *app* 1)))
+                 (pump 2)
+                 (check "chat-jump-to-turn locates Turn 1 user card and scrolls cleanly"
+                   (and (typep jumped 'mc::chat-message-card)
+                        (eq :user (mc::card-role jumped)))))
+               ;; STOP button sends Ctrl+C key event to active terminal
+               (let ((keys-before (mock-counter *mock* +keys+)))
+                 (mc:chat-stop-agent *app*)
+                 (wait-until "STOP sends Ctrl+C key"
+                             (lambda () (> (mock-counter *mock* +keys+) keys-before)))
+                 (pump 2)
+                 (check "chat-stop-agent sends Ctrl+C key event to active terminal"
+                   (> (mock-counter *mock* +keys+) keys-before)))
+               ;; 0 B idle allocation gate in Moshi Chat mode!
+               (idle-allocation-test "Moshi Chat mode with cards, tool drawers, and Prompt Minimap rail"))
+             (mc:set-side2-terminal-view-mode *app* :pty)
+             (mc:side2-rename-terminal t1 "" :sync-tab nil)
+             (pump 2)
+
+             ;; --- Deliverable 4: + SPACE button & inline Add Space bar in LAYOUT ---
+             (let ((add-btn (find-id :layout-add-space))
+                   (spaces-before (mock-counter *mock* +space-creates+)))
+               (check "+ SPACE button exists in LAYOUT bar and is enabled when a live daemon is connected"
+                 (and add-btn
+                      (string= "+ SPACE" (ui-label-text add-btn))
+                      (ui-enabled-p add-btn)))
+               (click add-btn)
+               (pump 3)
+               (let ((bar (find-id :layout-space-bar))
+                     (name-in (find-id :layout-space-name))
+                     (cwd-in (find-id :layout-space-cwd)))
+                 (check "Clicking + SPACE opens inline Add Space bar, focuses name input, and pre-fills absolute CWD"
+                   (and bar name-in cwd-in
+                        (ui-visible-p bar)
+                        (eq name-in (ui-focused-node (ui-app-root *app*)))
+                        (plusp (length (ui-value cwd-in)))
+                        (char= #\/ (char (ui-value cwd-in) 0))))
+                 ;; Escape cancels without creating a Space
+                 (setf (ui-value name-in) "cancel-space")
+                 (key #xff1b 0)
+                 (pump 3)
+                 (check "Pressing Escape in Add Space bar cancels and hides the bar without calling side2-create-space"
+                   (and (not (ui-visible-p bar))
+                        (= spaces-before (mock-counter *mock* +space-creates+))))
+                 ;; Begin again, enter name + cwd, press Enter -> creates and selects the new Space!
+                 (mc:side2-begin-add-space *app*)
+                 (pump 2)
+                 (setf (ui-value name-in) "moshi-lab"
+                       (ui-value cwd-in) "/tmp")
+                 (key #xff0d 0)
+                 (wait-until "moshi-lab space created"
+                             (lambda () (find "moshi-lab" (side2-daemon-spaces (daemon))
+                                              :key #'side2-space-name :test #'string=)))
+                 (pump 3)
+                 (let ((created (find "moshi-lab" (side2-daemon-spaces (daemon))
+                                      :key #'side2-space-name :test #'string=)))
+                   (check "Submitting Add Space bar calls side2-create-space, selects the new Space, closes bar, and updates status"
+                     (and created
+                          (= (1+ spaces-before) (mock-counter *mock* +space-creates+))
+                          (eq created (mc::layout-target *app*))
+                          (not (ui-visible-p bar))
+                          (search "moshi-lab" (layout-status)))))))))
+      (ignore-errors (mc:set-side2-terminal-view-mode *app* :pty))
+      (ignore-errors (mc:side2-cancel-add-space *app*))
+      (ignore-errors (side2-disconnect-all))
+      (ignore-errors (mock-stop mmock))
+      (clrhash mc::*side2-names-table*)
+      (setf mc::*side2-names-loaded-path* :unloaded)
+      (dismiss-notification :all)
+      (pump 3))))
+
 ;;; ---------------------------------------------------------------------------
 
 (defun cleanup ()
@@ -4835,6 +5155,7 @@ hunks, one that a second Generix image accepts and one it refuses."
                            (status-dot-tests)
                            (phase4-tests)
                            (close-tests)
-                           (side2-polish-live-tests))))
+                           (side2-polish-live-tests)
+                           (side2-moshi-ux-tests))))
                 (destroy-desktop-session *session*))))
        (cleanup)))))

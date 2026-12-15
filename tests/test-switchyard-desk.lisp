@@ -1,0 +1,418 @@
+;;;; Standalone Switchyard Desk & Clickable Artifact Links suite.
+;;;;
+;;;;   sbcl --noinform --non-interactive --load tests/test-switchyard-desk.lisp
+;;;;   GENERIX_FLEET_CAPTURE=1 sbcl --noinform --non-interactive --load tests/test-switchyard-desk.lisp
+(require :asdf)
+(asdf:load-asd (truename "generix.asd"))
+(asdf:load-system :generix)
+(unless (find-package :generix.switchyard-app)
+  (load "apps/switchyard/switchyard-app.lisp"))
+(load (merge-pathnames "test-helpers.lisp" *load-truename*))
+
+(defpackage #:generix.switchyard-desk-tests
+  (:use #:cl #:generix.ui #:generix.windows #:generix.protocol #:generix.session
+        #:generix.hal #:generix.tier1 #:generix.canvas #:generix.test-helpers)
+  (:local-nicknames (#:sy #:generix.switchyard-app)
+                    (#:wb #:generix.workbench)))
+(in-package #:generix.switchyard-desk-tests)
+
+(defvar *session* nil)
+(defvar *real-output* nil)
+
+(defmacro check (description &body expressions)
+  `(run-check ,description ,@expressions))
+
+(defun pump (&optional (n 2) (timeout-ms (if *real-output* 16 0)))
+  (dotimes (i n) (session-step *session* :timeout-ms timeout-ms)))
+
+(defun until-refresh (&optional (limit 800))
+  (loop repeat limit
+        do (sy:switchyard-workbench-poll)
+           (pump 1 0)
+        unless sy::*job* return t
+        do (sleep 0.005)
+        finally (error "Switchyard refresh timed out")))
+
+(defun find-id (id node)
+  (if (equal id (ui-id node)) node
+      (and (typep node 'ui-container)
+           (loop for kid in (ui-children node) thereis (find-id id kid)))))
+
+(defun click-point (win x y &optional (button 272) (mods 0))
+  (let* ((root (ui-app-root (native-window-app win)))
+         (entry (window-entry win))
+         (sx (+ (surface-entry-x entry) (generix.ui::root-origin-x root) x))
+         (sy (+ (surface-entry-y entry) (generix.ui::root-origin-y root) y))
+         (backend (session-backend *session*)))
+    (hal-inject-pointer-motion backend (float sx 1f0) (float sy 1f0))
+    (pump 2)
+    (hal-inject-pointer-button backend button 1 mods)
+    (pump 2)
+    (hal-inject-pointer-button backend button 0 mods)
+    (pump 2)))
+
+(defun click-node (win node &optional (button 272) (mods 0) (dx nil))
+  (let ((x (+ (ui-x node) (or dx (max 5 (floor (ui-w node) 2)))))
+        (y (+ (ui-y node) (max 6 (floor (ui-h node) 2)))))
+    (click-point win x y button mods)))
+
+(defparameter *rich-fixtures*
+  '((:hosts . "{\"hosts\":[{\"id\":\"steam-machine\",\"name\":\"Steam Machine\",\"kind\":\"workstation\",\"verification\":{\"state\":\"verified\"}}]}")
+    (:fleet . "{\"hosts\":[{\"id\":\"steam-machine\",\"name\":\"Steam Machine\",\"hostname\":\"steam-machine.lan\",\"kind\":\"workstation\",\"observation\":{\"freshness\":\"fresh\"}}]}")
+    (:android . "{\"devices\":[{\"device_id\":\"thor\",\"name\":\"AYN Thor\",\"model\":\"Thor\",\"online\":true,\"transport_kind\":\"usb\"}]}")
+    (:leases . "{\"ledgers\":[{\"device\":\"THOR\",\"state\":\"held\",\"current\":{\"lease_id\":\"lease-42\",\"owner\":\"builder\",\"scope\":\"Fleet artifact verification\"}}]}")
+    (:compute . "{\"hosts\":[{\"host_id\":\"chungus2\",\"hostname\":\"chungus2.lan\",\"eligible_now\":true,\"logical_cpus\":24,\"usable_ram_mib\":49152}]}")
+    (:jobs . "{\"tickets\":[{\"ticket_id\":\"ticket-7\",\"status\":\"queued\",\"owner\":\"builder\",\"scope\":\"Build ROM\"}]}")
+    (:artifacts . "{\"artifacts\":[{\"id\":\"art-board\",\"title\":\"Fleet Design Board\",\"project\":\"generix\",\"filename\":\"board.html\",\"size_bytes\":48120,\"content_type\":\"text/html\",\"url\":\"https://switchyard.watson.lan:8712/artifacts/art-board/\",\"download_url\":\"https://switchyard.watson.lan:8712/artifacts/art-board/download\",\"notes\":\"Interactive fleet mockup\"},{\"id\":\"art-minimal\",\"title\":\"Legacy Snapshot\",\"project\":\"generix\",\"filename\":\"legacy.png\",\"size_bytes\":12040},{\"id\":\"art-unsafe\",\"title\":\"Untrusted Entry\",\"project\":\"sandbox\",\"filename\":\"bad.html\",\"size_bytes\":512,\"url\":\"javascript:alert(1)\",\"download_url\":\"file:///etc/passwd\"}]}")))
+
+(defun fixture-source (topic)
+  (or (cdr (assoc topic *rich-fixtures*)) "{}"))
+
+;;; ---------------------------------------------------------------------------
+;;; 1. URL Validator, Decode/Publish, Inspector & Opener Unit Tests
+;;; ---------------------------------------------------------------------------
+
+(defun url-and-model-tests ()
+  (check "%safe-http-url-p accepts valid http:// and https:// URLs"
+    (and (sy::%safe-http-url-p "https://switchyard.watson.lan:8712/artifacts/art-board/")
+         (sy::%safe-http-url-p "http://127.0.0.1:8712/view?id=1&mode=raw#top")
+         (sy::%safe-http-url-p "http://a")))
+
+  (check "%safe-http-url-p rejects unsafe schemes, control chars, whitespace, empty and overlong URLs"
+    (not (or (sy::%safe-http-url-p nil)
+             (sy::%safe-http-url-p 42)
+             (sy::%safe-http-url-p "")
+             (sy::%safe-http-url-p "http://")
+             (sy::%safe-http-url-p "https://")
+             (sy::%safe-http-url-p "javascript:alert(1)")
+             (sy::%safe-http-url-p "file:///etc/passwd")
+             (sy::%safe-http-url-p "data:text/html,<script>x</script>")
+             (sy::%safe-http-url-p "https://example.com/has space")
+             (sy::%safe-http-url-p (format nil "https://example.com/a~%b"))
+             (sy::%safe-http-url-p (format nil "https://example.com/a~Cb" #\Tab))
+             (sy::%safe-http-url-p (format nil "https://example.com/a~Cb" #\Return))
+             (sy::%safe-http-url-p (format nil "https://example.com/a~Cb" (code-char 0)))
+             (sy::%safe-http-url-p (format nil "https://example.com/a~Cb" (code-char 127)))
+             (sy::%safe-http-url-p (concatenate 'string "https://example.com/"
+                                                (make-string 2040 :initial-element #\a))))))
+
+  (let* ((parsed (generix.json:parse-json (fixture-source :artifacts)))
+         (items (generix.json:json-records parsed "artifacts"))
+         (decoded (loop for item across items collect (sy::decode-row :artifacts item)))
+         (published (loop for row in decoded collect (sy::publish-row :artifacts row)))
+         (rich-row (first published))
+         (min-row (second published))
+         (unsafe-row (third published))
+         (rich-art (first rich-row))
+         (min-art (first min-row))
+         (unsafe-art (first unsafe-row)))
+    (check "decode-row/publish-row populates sy-artifact URL/metadata slots and Link column cell"
+      (and (typep rich-art 'sy:sy-artifact)
+           (equal "https://switchyard.watson.lan:8712/artifacts/art-board/" (sy:sy-artifact-url rich-art))
+           (equal "https://switchyard.watson.lan:8712/artifacts/art-board/download" (sy:sy-artifact-download-url rich-art))
+           (equal "text/html" (sy:sy-artifact-content-type rich-art))
+           (equal "board.html" (sy:sy-artifact-filename rich-art))
+           (equal "Interactive fleet mockup" (sy:sy-artifact-notes rich-art))
+           (equal "↗ Open" (sixth rich-row))
+           (let ((fields (cdr (assoc :artifacts (sy::details rich-art)))))
+             (and (equal "https://switchyard.watson.lan:8712/artifacts/art-board/"
+                         (cdr (assoc "URL" fields :test #'string=)))
+                  (equal "https://switchyard.watson.lan:8712/artifacts/art-board/download"
+                         (cdr (assoc "Download" fields :test #'string=)))))))
+
+    (check "Minimal fixture without URL degrades cleanly with NIL accessors and em-dash Link cell"
+      (and (typep min-art 'sy:sy-artifact)
+           (null (sy:sy-artifact-url min-art))
+           (null (sy:sy-artifact-download-url min-art))
+           (null (sy:sy-artifact-content-type min-art))
+           (equal "legacy.png" (sy:sy-artifact-filename min-art))
+           (null (sy:sy-artifact-notes min-art))
+           (equal "—" (sixth min-row))))
+
+    (check "Unsafe URLs in artifact JSON are stripped by validator"
+      (and (typep unsafe-art 'sy:sy-artifact)
+           (null (sy:sy-artifact-url unsafe-art))
+           (null (sy:sy-artifact-download-url unsafe-art))
+           (equal "—" (sixth unsafe-row))))
+
+    (check "inspect-object on sy-artifact shows URL, Download and live [OPEN URL] chip"
+      (let ((body (make-instance 'generix.apps::item-list)))
+        (inspect-object rich-art body)
+        (let ((texts (mapcar #'ui-label-text (ui-children body))))
+          (and (find "[OPEN URL]" texts :test #'string=)
+               (some (lambda (s) (and (search "URL" s) (search "art-board/" s))) texts)
+               (some (lambda (s) (and (search "Download" s) (search "art-board/download" s))) texts)))))
+
+    (check "open-switchyard-artifact presentation command is registered for sy-artifact"
+      (member 'sy:open-switchyard-artifact
+              (mapcar #'command-name (find-commands-for-type 'sy:sy-artifact))))
+
+    (let ((opened nil))
+      (let ((sy:*switchyard-open-url-fn* (lambda (u) (push u opened) (values t u))))
+        (multiple-value-bind (ok1 u1) (sy:open-artifact-url rich-art)
+          (multiple-value-bind (ok2 u2) (sy:open-artifact-url rich-art :download-p t)
+            (multiple-value-bind (ok3 u3) (sy:open-artifact-url "https://example.org/spec")
+              (multiple-value-bind (ok4 r4) (sy:open-artifact-url min-art)
+                (multiple-value-bind (ok5 r5) (sy:open-artifact-url "javascript:alert(1)")
+                  (check "open-artifact-url dispatches validated URLs and refuses missing/unsafe ones"
+                    (and ok1 (equal u1 (sy:sy-artifact-url rich-art))
+                         ok2 (equal u2 (sy:sy-artifact-download-url rich-art))
+                         ok3 (equal u3 "https://example.org/spec")
+                         (null ok4) (stringp r4)
+                         (null ok5) (stringp r5)
+                         (= 3 (length opened)))))))))))))
+
+;;; ---------------------------------------------------------------------------
+;;; 2. Standalone Switchyard Desk Interactive Click & Link Bar Tests
+;;; ---------------------------------------------------------------------------
+
+(defun standalone-desk-tests ()
+  (let* ((opened nil)
+         (sy:*switchyard-source* #'fixture-source)
+         (sy:*switchyard-open-url-fn* (lambda (u) (push u opened) (values t u)))
+         (win (invoke-command 'sy:open-switchyard nil))
+         (desk (native-window-app win))
+         (tabs (sy::desk-tabs desk))
+         (tables (sy::desk-tables desk))
+         (art-table (fourth tables))
+         (root (ui-app-root desk)))
+    (unwind-protect
+         (progn
+           (session-sync-workspace *session* :force t)
+           (until-refresh)
+           (pump 4)
+           (check "Artifact Link Bar is hidden on Hosts tab and shown on Artifacts tab"
+             (let ((bar (find-id :artifact-link-bar root)))
+               (and bar (not (ui-visible-p bar))
+                    (progn (setf (ui-selected-index tabs) 3) (pump 3) t)
+                    (ui-visible-p bar)
+                    ;; Preserve Wave B tab-parent invariant
+                    (eq (ui-parent art-table) (first (ui-active-children tabs))))))
+
+           (check "Artifacts table carries Link column header and 3 artifact rows"
+             (and (equal '("Artifact" "Project" "File" "Bytes" "Link")
+                         (table-headers art-table))
+                  (= 3 (length (ui-children art-table)))))
+
+           (let ((row0 (first (ui-children art-table)))
+                 (row1 (second (ui-children art-table)))
+                 (open-btn (find-id :artifact-open-btn root))
+                 (dl-btn (find-id :artifact-download-btn root))
+                 (copy-btn (find-id :artifact-copy-btn root))
+                 (ins-btn (find-id :artifact-inspect-btn root)))
+             ;; Single-click column 0 selects row0 and populates Link Bar without opening yet
+             (click-node win row0 272 0 12)
+             (check "Single-click on artifact row populates Artifact Link Bar without immediately opening"
+               (and (null opened)
+                    (eq (ui-object row0) (ui-value art-table))
+                    (ui-enabled-p open-btn)
+                    (ui-button-primary-p open-btn)
+                    (search "↗ https://switchyard.watson.lan:8712/artifacts/art-board/"
+                            (ui-label-text open-btn))
+                    (ui-enabled-p dl-btn)
+                    (ui-enabled-p copy-btn)
+                    (ui-enabled-p ins-btn)))
+
+             ;; Clicking Open button invokes *switchyard-open-url-fn* with exact URL and updates status
+             (click-node win open-btn)
+             (check "Clicking Open link button opens exact artifact URL and updates desk status"
+               (and (equal "https://switchyard.watson.lan:8712/artifacts/art-board/" (first opened))
+                    (equal "Opened Fleet Design Board" (ui-label-text (sy::desk-status desk)))))
+
+             ;; Clicking Download button opens exact download_url
+             (click-node win dl-btn)
+             (check "Clicking Download button opens exact artifact download_url"
+               (equal "https://switchyard.watson.lan:8712/artifacts/art-board/download" (first opened)))
+
+             ;; Clicking Copy URL copies URL and updates status to "Copied URL"
+             (setf sy::*last-copied-artifact-url* nil)
+             (click-node win copy-btn)
+             (check "Clicking Copy URL copies artifact URL and updates desk status"
+               (and (equal "https://switchyard.watson.lan:8712/artifacts/art-board/"
+                           sy::*last-copied-artifact-url*)
+                    (equal "Copied URL" (ui-label-text (sy::desk-status desk)))))
+
+             ;; Clicking directly on the Link column cell opens URL immediately in one click
+             (setf (sy::artifact-table-last-click-obj art-table) nil)
+             (let* ((before-count (length opened))
+                    (link-offset (sy::artifact-link-col-offset art-table (ui-w row0)))
+                    (link-dx (+ link-offset (max 4 (floor (- (ui-w row0) link-offset) 2)))))
+               (click-node win row0 272 0 link-dx)
+               (check "Clicking directly on the Link column opens the artifact URL immediately"
+                 (and (= (1+ before-count) (length opened))
+                      (equal "https://switchyard.watson.lan:8712/artifacts/art-board/" (first opened)))))
+
+             ;; Ctrl+click on column 0 opens URL immediately
+             (setf (sy::artifact-table-last-click-obj art-table) nil)
+             (let ((before-count (length opened)))
+               (click-node win row0 272 #x04 12)
+               (check "Ctrl+click on an artifact row opens the artifact URL immediately"
+                 (= (1+ before-count) (length opened))))
+
+             ;; Double-click on column 0 opens URL on second click only
+             (setf (sy::artifact-table-last-click-obj art-table) nil)
+             (let ((before-count (length opened)))
+               (click-node win row0 272 0 12)
+               (let ((after-first (length opened)))
+                 (click-node win row0 272 0 12)
+                 (check "Double-click on an artifact row opens the artifact URL on the second click"
+                   (and (= before-count after-first)
+                        (= (1+ before-count) (length opened))))))
+
+             ;; Selecting missing-URL artifact disables Open/Download/Copy cleanly
+             (click-node win row1 272 0 12)
+             (check "Missing-URL artifact disables Open/Download/Copy buttons and shows 'No URL'"
+               (and (eq (ui-object row1) (ui-value art-table))
+                    (not (ui-enabled-p open-btn))
+                    (not (ui-button-primary-p open-btn))
+                    (equal "No URL" (ui-label-text open-btn))
+                    (not (ui-enabled-p dl-btn))
+                    (not (ui-enabled-p copy-btn))
+                    (ui-enabled-p ins-btn)))
+
+             ;; Clicking Inspect on row1 opens Inspector without error
+             (click-node win ins-btn)
+             (let ((ins-win (session-inspector-win *session*)))
+               (check "Inspect button inspects the selected artifact"
+                 (and ins-win (native-window-live-p ins-win)
+                      (eq (ui-object row1) (generix.apps:inspector-app-target (native-window-app ins-win)))))
+               (when (and ins-win (native-window-live-p ins-win))
+                 (invoke-command 'close-window (window-entry ins-win))))))
+      (when (and win (native-window-live-p win))
+        (invoke-command 'close-window (window-entry win))
+        (pump 3)))))
+
+;;; ---------------------------------------------------------------------------
+;;; 3. Embedded Workbench View + 0 B Idle Allocation Gate
+;;; ---------------------------------------------------------------------------
+
+(defun embedded-view-and-idle-tests ()
+  (let* ((opened nil)
+         (sy:*switchyard-source* #'fixture-source)
+         (sy:*switchyard-open-url-fn* (lambda (u) (push u opened) (values t u)))
+         (win (invoke-command 'open-workbench nil))
+         (root (ui-app-root (native-window-app win)))
+         (original (copy-list (ui-children root)))
+         (fleet (sy:make-switchyard-workbench-view)))
+    (ui-rebuild-children root (list fleet))
+    (unwind-protect
+         (progn
+           (session-sync-workspace *session* :force t)
+           (until-refresh)
+           (pump 4)
+           (let* ((tabs (find-if (lambda (n) (typep n 'ui-tab-view)) (ui-children fleet)))
+                  (art-table (and tabs (first (ui-children (fourth (ui-children tabs)))))))
+             (setf (ui-selected-index tabs) 3)
+             (pump 4)
+             (let* ((row0 (first (ui-children art-table)))
+                    (link-offset (sy::artifact-link-col-offset art-table (ui-w row0)))
+                    (link-dx (+ link-offset (max 4 (floor (- (ui-w row0) link-offset) 2)))))
+               (click-node win row0 272 0 link-dx)
+               (check "Embedded make-switchyard-workbench-view supports direct clickable artifact links"
+                 (and (ui-visible-p (find-id :artifact-link-bar fleet))
+                      (equal "https://switchyard.watson.lan:8712/artifacts/art-board/" (first opened))))))
+           ;; Strict 0 B idle allocation gate across 4,096 steady steps
+           (generix.notifications:dismiss-notification :all)
+           (setf sy::*next-poll* most-positive-fixnum
+                 (generix.session::next-widget-poll *session*) most-positive-fixnum)
+           (let ((aq (find-package :generix.ai-quota)))
+             (when aq
+               (let ((sym (find-symbol "*NEXT-CHECK*" aq)))
+                 (when (and sym (boundp sym)) (setf (symbol-value sym) most-positive-fixnum)))))
+           (pump 16 0)
+           (dotimes (i 16)
+             (sy:switchyard-workbench-badge)
+             (sy:switchyard-workbench-poll)
+             (session-step *session* :timeout-ms 0))
+           (sb-ext:gc :full t)
+           (when (fboundp 'sb-impl::run-pending-finalizers)
+             (funcall 'sb-impl::run-pending-finalizers))
+           (sb-ext:gc :full t)
+           (sleep 0.05)
+           (let ((paints (ui-paint-count root))
+                 (uploads (ui-upload-count root))
+                 (before (sb-ext:get-bytes-consed)))
+             (dotimes (i 4096)
+               (sy:switchyard-workbench-badge)
+               (sy:switchyard-workbench-poll)
+               (session-step *session* :timeout-ms 0))
+             (let ((bytes (- (sb-ext:get-bytes-consed) before))
+                   (dp (- (ui-paint-count root) paints))
+                   (du (- (ui-upload-count root) uploads)))
+               (check (format nil "Embedded Fleet Artifacts idle (4096 steps): ~D B (paints=+~D uploads=+~D)"
+                              bytes dp du)
+                 (and (zerop bytes) (zerop dp) (zerop du))))))
+      (ui-rebuild-children root original)
+      (sy::prune-embedded-desks-for-root root)
+      (when (and win (native-window-live-p win))
+        (invoke-command 'close-window (window-entry win))
+        (pump 3)))))
+
+;;; ---------------------------------------------------------------------------
+;;; 4. Optional Headless wlroots Visual Capture (GENERIX_FLEET_CAPTURE=1)
+;;; ---------------------------------------------------------------------------
+
+(defun capture-fleet-artifacts-screenshot (capture-dir)
+  (let* ((dir (uiop:ensure-directory-pathname capture-dir))
+         (sy:*switchyard-source* #'fixture-source)
+         (win (invoke-command 'sy:open-switchyard nil))
+         (desk (native-window-app win))
+         (tabs (sy::desk-tabs desk))
+         (art-table (fourth (sy::desk-tables desk))))
+    (ensure-directories-exist dir)
+    (unwind-protect
+         (progn
+           (session-sync-workspace *session* :force t)
+           (until-refresh)
+           (setf (ui-selected-index tabs) 3)
+           (pump 6)
+           (let ((row0 (first (ui-children art-table))))
+             (when row0 (click-node win row0 272 0 12)))
+           (pump 8)
+           (let ((path (namestring (merge-pathnames "fleet-artifacts-links.png" dir))))
+             (capture-session-png *session* path)
+             (check (format nil "Captured headless wlroots screenshot ~A" path)
+               (probe-file path))))
+      (when (and win (native-window-live-p win))
+        (invoke-command 'close-window (window-entry win))
+        (pump 3)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Run Suite
+;;; ---------------------------------------------------------------------------
+
+(with-checks ("Switchyard Desk & Clickable Artifact Links Suite")
+  (with-temp-dir (home "switchyard-desk-home-" :in "build/")
+    (let* ((capture-dir-env (sb-ext:posix-getenv "GENERIX_CAPTURE_DIR"))
+           (capture-flag (equal "1" (sb-ext:posix-getenv "GENERIX_FLEET_CAPTURE")))
+           (capture-dir (cond
+                          ((and capture-dir-env (plusp (length capture-dir-env))) capture-dir-env)
+                          (capture-flag "build/")
+                          (t nil)))
+           (capture-p (and capture-dir (probe-file "build/libhal_wlroots.so") t))
+           (*real-output* capture-p)
+           (wb:*notes-dir* (merge-pathnames "notes/" home))
+           (wb:*notes-outbox-dir* (merge-pathnames "outbox/" home))
+           (wb::*notes-cache-dir* (merge-pathnames "cache/" home))
+           (wb:*workbench-pins-path* (merge-pathnames "pins.sexp" home))
+           (wb:*workbench-state-path* (merge-pathnames "state.sexp" home))
+           (wb::*workbench-pins-loaded-path* :unloaded)
+           (wb:*switchyard-notes-provider* nil)
+           (sy::*next-poll* most-positive-fixnum))
+      (ensure-directories-exist wb:*notes-dir*)
+      (ensure-directories-exist wb:*notes-outbox-dir*)
+      (ensure-fonts-loaded)
+      (url-and-model-tests)
+      (let ((*session* (make-workspace-session
+                         :library (if capture-p "build/libhal_wlroots.so" "build/libhal_mock.so")
+                         :headless-p t :nested-p nil :width 1280 :height 800
+                         :launch-listener-p nil :launch-inspector-p nil)))
+        (unwind-protect
+             (progn
+               (pump 4)
+               (if capture-p
+                   (capture-fleet-artifacts-screenshot capture-dir)
+                   (progn
+                     (standalone-desk-tests)
+                     (embedded-view-and-idle-tests))))
+          (ignore-errors (destroy-desktop-session *session*)))))))
