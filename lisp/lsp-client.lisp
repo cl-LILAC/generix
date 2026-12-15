@@ -737,23 +737,30 @@ timed out."
   "Wait for REQUEST's answer or its deadline. Returns the result and the error."
   (let ((lock (client-lock client)) (timed-out nil) (result nil) (problem nil))
     (loop
-      (sb-thread:with-mutex (lock)
-        (cond ((request-done-p request)
-               (setf result (request-result request) problem (request-error request))
-               (return))
-              ((< (now) (request-deadline request))
-               ;; A wait that times out may come back without the lock, so
-               ;; nothing is read after it: leave and take the lock again.
-               (sb-thread:condition-wait (client-cv client) lock
-                                         :timeout (seconds-until (request-deadline request))))
-              (t (remhash (request-id request) (client-pending client))
-                 (setf problem (list :code :timeout
-                                     :message (format nil "No answer to ~A in time."
-                                                      (request-method request)))
-                       (request-error request) problem
-                       (request-done-p request) t
-                       timed-out t)
-                 (return)))))
+      (let ((done nil))
+        (unwind-protect
+             (progn
+               (sb-thread:grab-mutex lock)
+               (cond ((request-done-p request)
+                      (setf result (request-result request)
+                            problem (request-error request)
+                            done t))
+                     ((< (now) (request-deadline request))
+                      ;; SBCL condition-wait with :timeout returns NIL without holding LOCK;
+                      ;; guard release via holding-mutex-p so unwinding never signals.
+                      (sb-thread:condition-wait (client-cv client) lock
+                                                :timeout (seconds-until (request-deadline request))))
+                     (t (remhash (request-id request) (client-pending client))
+                        (setf problem (list :code :timeout
+                                            :message (format nil "No answer to ~A in time."
+                                                             (request-method request)))
+                              (request-error request) problem
+                              (request-done-p request) t
+                              timed-out t
+                              done t))))
+          (when (sb-thread:holding-mutex-p lock)
+            (sb-thread:release-mutex lock)))
+        (when done (return))))
     (when timed-out
       (send-notification client "$/cancelRequest" `(("id" . ,(request-id request))) :force t))
     (values result problem)))
@@ -1183,10 +1190,18 @@ early are queued, and not for the UI thread."
   (let ((deadline (ms-from-now timeout-ms))
         (lock (client-lock client)))
     (loop
-      (sb-thread:with-mutex (lock)
-        (when (or (not (eq (client-state client) :starting)) (<= deadline (now)))
-          (return (client-state client)))
-        (sb-thread:condition-wait (client-cv client) lock :timeout (seconds-until deadline))))))
+      (let ((result nil) (done nil))
+        (unwind-protect
+             (progn
+               (sb-thread:grab-mutex lock)
+               (if (or (not (eq (client-state client) :starting)) (<= deadline (now)))
+                   (setf result (client-state client) done t)
+                   ;; SBCL condition-wait with :timeout returns NIL without holding LOCK;
+                   ;; release only when still owned so unwinding never signals.
+                   (sb-thread:condition-wait (client-cv client) lock :timeout (seconds-until deadline))))
+          (when (sb-thread:holding-mutex-p lock)
+            (sb-thread:release-mutex lock)))
+        (when done (return result))))))
 
 ;;; Stopping
 

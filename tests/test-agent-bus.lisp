@@ -266,6 +266,69 @@
                     (find id (field (tool "sys_list_windows") "windows") :key (lambda (w) (field w "id")))
                     (= id (field (tool "sys_focus_window" "title" title) "id"))
                     (= id (field (tool "sys_focus_window" "id" id) "id")))))
+           ;; Regression: %session-enqueue-eval must survive multiple 50ms condition-wait timeouts
+           ;; without throwing "The current thread is not holding #<SB-THREAD:MUTEX generix-eval-lock>".
+           (let* ((err nil)
+                  (vals nil)
+                  (worker (sb-thread:make-thread
+                           (lambda ()
+                             (handler-case
+                                 (multiple-value-bind (v e)
+                                     (session::%session-enqueue-eval s '(+ 40 2))
+                                   (setf vals v err e))
+                               (error (c) (setf err (princ-to-string c)))))
+                           :name "test-eval-timeout-waiter")))
+             (sleep 0.14)
+             (session::%session-drain-eval-queue s)
+             (sb-thread:join-thread worker)
+             (run-check "Delayed %session-enqueue-eval survives >100ms condition-wait timeouts cleanly"
+               (and (null err) (equal vals '(42)))))
+           ;; Regression: workbench-handler bypasses desktop-call for wb_eval_lisp target="sandbox"
+           ;; (and omitted default target) while routing target="live" through desktop-call.
+           (let ((sandbox-args (let ((h (make-hash-table :test #'equal)))
+                                 (setf (gethash "code" h) "(+ 1 2)"
+                                       (gethash "target" h) "sandbox")
+                                 h))
+                 (default-args (let ((h (make-hash-table :test #'equal)))
+                                 (setf (gethash "code" h) "(+ 1 2)")
+                                 h))
+                 (live-args (let ((h (make-hash-table :test #'equal)))
+                              (setf (gethash "code" h) "(+ 1 2)"
+                                    (gethash "target" h) "live")
+                              h)))
+             (run-check "workbench-handler classifies sandbox/default wb_eval_lisp off main thread and live on main thread"
+               (and (generix.agent-bus::%sandbox-eval-call-p "wb_eval_lisp" sandbox-args)
+                    (generix.agent-bus::%sandbox-eval-call-p "wb_eval_lisp" default-args)
+                    (not (generix.agent-bus::%sandbox-eval-call-p "wb_eval_lisp" live-args))
+                    (not (generix.agent-bus::%sandbox-eval-call-p "wb_status" sandbox-args)))))
+           ;; Verify off-main-thread sandbox call succeeds even while main thread is NOT draining
+           (let* ((dispatched-on-worker nil)
+                  (handler (generix.agent-bus::workbench-handler
+                            "wb_eval_lisp"
+                            (lambda (req)
+                              (declare (ignore req))
+                              (setf dispatched-on-worker sb-thread:*current-thread*)
+                              (let ((resp (make-hash-table :test #'equal))
+                                    (res (make-hash-table :test #'equal)))
+                                (setf (gethash "ok" res) t
+                                      (gethash "result" resp) res)
+                                resp))))
+                  (wthread nil)
+                  (werr nil))
+             (setf wthread
+                   (sb-thread:make-thread
+                    (lambda ()
+                      (handler-case
+                          (let ((generix.agent-bus::*socket-worker* t)
+                                (args (make-hash-table :test #'equal)))
+                            (setf (gethash "code" args) "(+ 1 2)"
+                                  (gethash "target" args) "sandbox")
+                            (funcall handler args))
+                        (error (c) (setf werr (princ-to-string c)))))
+                    :name "test-sandbox-off-main"))
+             (sb-thread:join-thread wthread)
+             (run-check "wb_eval_lisp(target=sandbox) runs directly on MCP worker thread without main-thread drain"
+               (and (null werr) (eq dispatched-on-worker wthread))))
            (dotimes (i 16) (session:session-step s :timeout-ms 8))
            (sb-ext:gc :full t)
            (sleep 0.05)

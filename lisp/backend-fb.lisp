@@ -131,24 +131,30 @@ BACKEND-STOP. Other readers can obtain a synchronized copy with BACKEND-CAPTURE-
   t)
 
 (defmethod backend-wait-events ((b lisp-framebuffer-backend) timeout-ms)
-  (sb-thread:with-mutex ((input-lock b))
-    (let ((q (ring b)))
-      (unless q (return-from backend-wait-events -1))
-      (when (plusp (input-ring-count q)) (return-from backend-wait-events 1))
-      (when (zerop timeout-ms) (return-from backend-wait-events 0))
-      (let ((deadline (when (plusp timeout-ms)
-                        (+ (get-internal-real-time)
-                           (ceiling (* timeout-ms internal-time-units-per-second) 1000)))))
-        (loop
-          (let ((remaining (when deadline (- deadline (get-internal-real-time)))))
-            (when (and remaining (not (plusp remaining))) (return 0))
-            (unless (sb-thread:condition-wait
-                     (ready b) (input-lock b)
-                     :timeout (when remaining (/ remaining (float internal-time-units-per-second 1d0))))
-              ;; SBCL can time out without reacquiring the mutex.
-              (return 0)))
-          (unless (eq q (ring b)) (return -1))
-          (when (plusp (input-ring-count q)) (return 1)))))))
+  (let ((lock (input-lock b)))
+    (unwind-protect
+         (progn
+           (sb-thread:grab-mutex lock)
+           (let ((q (ring b)))
+             (unless q (return-from backend-wait-events -1))
+             (when (plusp (input-ring-count q)) (return-from backend-wait-events 1))
+             (when (zerop timeout-ms) (return-from backend-wait-events 0))
+             (let ((deadline (when (plusp timeout-ms)
+                               (+ (get-internal-real-time)
+                                  (ceiling (* timeout-ms internal-time-units-per-second) 1000)))))
+               (loop
+                 (let ((remaining (when deadline (- deadline (get-internal-real-time)))))
+                   (when (and remaining (not (plusp remaining))) (return 0))
+                   (unless (sb-thread:condition-wait
+                            (ready b) lock
+                            :timeout (when remaining (/ remaining (float internal-time-units-per-second 1d0))))
+                     ;; SBCL can time out without reacquiring the mutex; unwind-protect
+                     ;; checks holding-mutex-p before releasing LOCK.
+                     (return 0)))
+                 (unless (eq q (ring b)) (return -1))
+                 (when (plusp (input-ring-count q)) (return 1))))))
+      (when (sb-thread:holding-mutex-p lock)
+        (sb-thread:release-mutex lock)))))
 
 (defmethod backend-drain-events ((b lisp-framebuffer-backend) handler)
   ;; Keep the current slot reserved across the call. An input handler may

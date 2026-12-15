@@ -172,20 +172,23 @@ of managed native applications. Foreign clients stay connected. Return SESSION."
     (sb-thread:with-mutex (lock)
       (setf (%session-eval-queue session)
             (nconc (%session-eval-queue session) (list req))))
+    ;; Interrupt an idle wlroots backend-wait-events immediately so remote MCP/REPL
+    ;; calls don't wait up to ~150ms for the next idle poll cycle.
+    (let ((backend (session-backend session)))
+      (when (and (typep backend 'c-hal-backend)
+                 (sb-sys:find-foreign-symbol-address "hal_wake"))
+        (ignore-errors (hal-wake backend))))
     (loop until (or (%eval-request-done-p req)
                     (not (session-running-p session)))
-          do (let ((acquired nil))
-               (unwind-protect
-                    (progn
-                      (setf acquired (sb-thread:grab-mutex lock :timeout 0.05))
-                      (when (and acquired
-                                 (not (%eval-request-done-p req))
-                                 (session-running-p session))
-                        ;; SBCL condition-wait with :timeout can return NIL without holding LOCK;
-                        ;; track ownership explicitly so unwind-protect never unlocks an unheld mutex.
-                        (setf acquired (not (null (sb-thread:condition-wait cond lock :timeout 0.05))))))
-                 (when (and acquired (sb-thread:holding-mutex-p lock))
-                   (sb-thread:release-mutex lock)))))
+          do (unwind-protect
+                  (when (sb-thread:grab-mutex lock :timeout 0.05)
+                    (when (and (not (%eval-request-done-p req))
+                               (session-running-p session))
+                      ;; SBCL condition-wait with :timeout returns NIL without holding LOCK;
+                      ;; release only when still owned so unwinding never signals.
+                      (sb-thread:condition-wait cond lock :timeout 0.05)))
+               (when (sb-thread:holding-mutex-p lock)
+                 (sb-thread:release-mutex lock))))
     (values (%eval-request-values req) (%eval-request-error-string req))))
 
 (defun %session-drain-eval-queue (session)

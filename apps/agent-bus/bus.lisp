@@ -292,11 +292,25 @@
 
 (defvar *federated-tools* (object))
 
+(defun %sandbox-eval-call-p (name args)
+  "True when NAME is wb_eval_lisp targeting the isolated sandbox worker (off the desktop main thread)."
+  (and (string= name "wb_eval_lisp")
+       (let ((target (and (hash-table-p args) (gethash "target" args))))
+         (or (null target)
+             (and (stringp target)
+                  (string= (string-downcase (string-trim '(#\Space #\Tab) target))
+                           "sandbox"))))))
+
 (defun workbench-handler (name dispatch)
   (lambda (args)
     (let* ((request (object "jsonrpc" "2.0" "id" 1 "method" "tools/call"
                             "params" (object "name" name "arguments" args)))
-           (response (desktop-call (lambda () (funcall dispatch request))))
+           (response (if (%sandbox-eval-call-p name args)
+                         ;; Sandbox eval runs in its own isolated worker mutex; keep it off
+                         ;; the desktop main thread so it neither touches generix-eval-lock
+                         ;; nor stalls compositor frames.
+                         (funcall dispatch request)
+                         (desktop-call (lambda () (funcall dispatch request)))))
            (problem (gethash "error" response)))
       (when problem (error "~A" (gethash "message" problem)))
       (values (gethash "result" response) :mcp))))
