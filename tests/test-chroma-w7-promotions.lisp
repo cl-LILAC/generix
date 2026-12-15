@@ -73,7 +73,11 @@
                (and (not (null (search "Click LCD sprite/tile" (selection-bar-summary bar))))
                     (null (selection-bar-actions bar))))
 
-             ;; 2. OAM Sprite selection (with mock VRAM writer provenance -> GEN Writer badge!)
+             ;; 2. OAM Sprite selection (unique generated VRAM tile + mock writer provenance -> GEN Writer badge!)
+             (let ((gen-tile (make-array 16 :element-type '(unsigned-byte 8)
+                                            :initial-contents '(#x5A #xA5 #x3C #xC3 #x11 #x22 #x44 #x88
+                                                                #x99 #x66 #x77 #xEE #xAB #xCD #xEF #x13))))
+               (gbc:gbc-write-region m :vram (* #x12 16) gen-tile))
              (gbc:gbc-vram-prov-record-mock m 0 #x12 :kind :gdma :pc #x4120 :rom-bank 2 :dma-src #x5000)
              (let ((sp (make-instance 'gbc:gbc-oam-sprite
                                       :index 3 :x 48 :y 64 :tile #x12 :flags #x02 :height 8)))

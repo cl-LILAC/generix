@@ -337,7 +337,7 @@ and return the generated string."
                 (if chroma-lines
                     (loop for cf in chroma-lines
                           for sm in sm83-lines
-                          do (format out "    ~-34A ;; ~A~%" cf sm))
+                          do (format out "    ~34A ;; ~A~%" cf sm))
                     (format out "    ;; (no bytes available at $~2,'0X:$~4,'0X)~%" eff-bank addr))
                 (format out "  ))~%"))))
         (%sf-send-to-code app code :name (format nil "*~A*" proc-id))
