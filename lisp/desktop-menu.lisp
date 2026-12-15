@@ -52,6 +52,15 @@
   (let ((finish (jewel-function "GENERIX.THEME" "THEME-CHROME-FINISH")))
     (and finish (eq :flat-motif (funcall finish)))))
 
+(defun jewel-active-litho-theme ()
+  "Return the active theme when it is a Chroma Lithograph theme, else NIL (0 B)."
+  (let ((active-fn (jewel-function "GENERIX.THEME" "ACTIVE-THEME"))
+        (litho-fn (jewel-function "GENERIX.THEME" "LITHO-THEME-P")))
+    (when (and active-fn litho-fn)
+      (let ((th (funcall active-fn)))
+        (when (and th (funcall litho-fn th))
+          th)))))
+
 (defconstant +hairline+ #x080a0eff "The dark rule around a machined control.")
 
 (defun lighten (rgba percent)
@@ -64,6 +73,21 @@
 bevel of BEVEL pixels inside it, a face with a soft sheen, and a two pixel stripe
 of ACCENT-TOP-RGBA along the top of the face when one is given. Keeps inside X, Y,
 W, H and allocates nothing. Falls back when CANVAS-FILL-MACHINED-BEVEL is absent."
+  (let ((litho (jewel-active-litho-theme)))
+    (when litho
+      (when (and (plusp w) (plusp h))
+        (canvas-fill-rect canvas x y w h base)
+        (when (and hairline-p (> w 1) (> h 1))
+          (let* ((hl-fn (jewel-function "GENERIX.THEME" "THEME-HAIRLINE"))
+                 (border (if hl-fn (funcall hl-fn litho) +hairline+)))
+            (canvas-stroke-rect canvas x y w h 1 border)))
+        (when accent-top-rgba
+          (let* ((inset (if hairline-p 1 0))
+                 (aw (- w (* 2 inset)))
+                 (ah (- h (* 2 inset))))
+            (when (and (plusp aw) (plusp ah))
+              (canvas-fill-rect canvas (+ x inset) (+ y inset) aw (min 2 ah) accent-top-rgba)))))
+      (return-from jewel-bevel nil)))
   (when (and (plusp w) (plusp h))
     (if (or (jewel-flat-p)
             (jewel-function "GENERIX.CANVAS" "CANVAS-FILL-MACHINED-BEVEL"))
@@ -129,14 +153,36 @@ moved by the offsets covers, a third of it in a skirt of SPREAD pixels beyond."
   "Cast the two layer drop shadow of the rectangle X, Y, W, H on what is already
 painted around it. Paint the shadow first and the control over it."
   (unless (jewel-flat-p)
-    (let ((shadow (jewel-function "GENERIX.CANVAS" "CANVAS-FILL-DROP-SHADOW")))
-      (cond (shadow (funcall shadow canvas x y w h :offset-x offset-x :offset-y offset-y
-                             :spread spread :alpha alpha))
-            ((and (plusp w) (plusp h) (plusp alpha))
-             (shade-pixels canvas x y w h offset-x offset-y (max 0 spread) alpha))))))
+    (let ((litho (jewel-active-litho-theme)))
+      (cond
+        (litho
+         (when (and (plusp w) (plusp h))
+           (let* ((rgba-fn (jewel-function "GENERIX.THEME" "THEME-SHADOW-RGBA"))
+                  (rgba (if rgba-fn (funcall rgba-fn litho) #x161614FF))
+                  (hard (jewel-function "GENERIX.CANVAS" "CANVAS-FILL-HARD-SHADOW")))
+             (if hard
+                 (funcall hard canvas x y w h :offset-x offset-x :offset-y offset-y :rgba rgba)
+                 (progn
+                   (when (plusp offset-x)
+                     (canvas-fill-rect canvas (+ x w) (+ y offset-y) offset-x h rgba))
+                   (when (plusp offset-y)
+                     (canvas-fill-rect canvas (+ x offset-x) (+ y h) w offset-y rgba)))))))
+        (t
+         (let ((shadow (jewel-function "GENERIX.CANVAS" "CANVAS-FILL-DROP-SHADOW")))
+           (cond (shadow (funcall shadow canvas x y w h :offset-x offset-x :offset-y offset-y
+                                  :spread spread :alpha alpha))
+                 ((and (plusp w) (plusp h) (plusp alpha))
+                  (shade-pixels canvas x y w h offset-x offset-y (max 0 spread) alpha)))))))))
 
 (defun jewel-reticle (canvas x y w h rgba &key (arm 6) (thickness 2))
-  "Mark the four corners of the rectangle with brackets: the focus reticle."
+  "Mark the four corners of the rectangle with brackets: the focus reticle.
+In Chroma Lithograph themes, draws a clean 2px rectangular outline instead of corner brackets."
+  (when (jewel-active-litho-theme)
+    (when (and (plusp w) (plusp h))
+      (let ((stroke (min (max 1 thickness) (floor w 2) (floor h 2))))
+        (when (plusp stroke)
+          (canvas-stroke-rect canvas x y w h stroke rgba))))
+    (return-from jewel-reticle nil))
   (unless (jewel-flat-p)
     (let ((reticle (jewel-function "GENERIX.CANVAS" "CANVAS-DRAW-CORNER-RETICLE")))
       (cond (reticle (funcall reticle canvas x y w h rgba :arm arm :thickness thickness))
@@ -844,38 +890,59 @@ or NIL when the menu is closed or the key is a Control, Alt or Super chord."
 
 (defun render-panel (canvas theme panel x y)
   (let* ((chrome (theme-chrome-ramp theme)) (active (theme-active-ramp theme))
+         (litho-p (litho-theme-p theme))
          (w (panel-w panel)) (h (panel-h panel)) (inner (- w (* 2 +padding+)))
          (items (panel-items panel)) (flags (panel-flags panel)) (tops (panel-tops panel)))
     ;; The shadow goes down first, over the backdrop or the panel that opened this one.
-    (jewel-shadow canvas x y w h :offset-x +shadow-offset-x+ :offset-y +shadow-offset-y+
-                                 :spread +shadow-spread+)
-    (jewel-bevel canvas x y w h (bevel-ramp-base chrome) (bevel-ramp-hi chrome)
-                 (bevel-ramp-lo chrome) :bevel 2)
+    (if litho-p
+        (progn
+          (canvas-fill-hard-shadow canvas x y w h :offset-x 3 :offset-y 3
+                                   :rgba (theme-shadow-rgba theme))
+          (canvas-fill-rect canvas x y w h (theme-chrome-base theme))
+          (canvas-stroke-rect canvas x y w h 2 (theme-hairline theme)))
+        (progn
+          (jewel-shadow canvas x y w h :offset-x +shadow-offset-x+ :offset-y +shadow-offset-y+
+                                       :spread +shadow-spread+)
+          (jewel-bevel canvas x y w h (bevel-ramp-base chrome) (bevel-ramp-hi chrome)
+                       (bevel-ramp-lo chrome) :bevel 2)))
     (dotimes (i (length items))
       (let* ((item (aref items i)) (flag (aref flags i))
              (row-x (+ x +padding+)) (row-y (+ y (aref tops i))))
         (cond
           ((logtest flag +flag-separator+)
-           (canvas-draw-groove canvas (+ row-x 2) (+ row-y 3) (- inner 4)
-                               :hi-rgba (bevel-ramp-hi chrome) :lo-rgba (bevel-ramp-lo chrome)))
+           (if litho-p
+               (canvas-fill-rect canvas (+ row-x 2) (+ row-y 4) (- inner 4) 1 (theme-rule-muted theme))
+               (canvas-draw-groove canvas (+ row-x 2) (+ row-y 3) (- inner 4)
+                                   :hi-rgba (bevel-ramp-hi chrome) :lo-rgba (bevel-ramp-lo chrome))))
           (t
            (let* ((enabled (logtest flag +flag-enabled+))
                   (armed (and enabled (= i (panel-selected panel))))
                   (fg (cond (armed (bevel-ramp-fg active))
                             (enabled (bevel-ramp-fg chrome))
+                            (litho-p (theme-disabled-fg theme))
                             (t (theme-chrome-muted-fg theme)))))
              (when armed
-               ;; The hover bar: a machined key in the active colours.
-               (jewel-bevel canvas row-x row-y inner +row-height+ (bevel-ramp-base active)
-                            (bevel-ramp-hi active) (bevel-ramp-lo active) :bevel 1))
+               (if litho-p
+                   (progn
+                     (canvas-fill-rect canvas row-x row-y inner +row-height+ (bevel-ramp-base active))
+                     (canvas-fill-rect canvas row-x row-y 3 +row-height+ (theme-signal-accent theme)))
+                   ;; The hover bar: a machined key in the active colours.
+                   (jewel-bevel canvas row-x row-y inner +row-height+ (bevel-ramp-base active)
+                                (bevel-ramp-hi active) (bevel-ramp-lo active) :bevel 1)))
              (cond
                ((logtest flag +flag-checked+)
-                ;; The Motif toggle indicator: a small sunken well holding a filled square.
-                (let ((ramp (if armed active chrome)))
-                  (jewel-bevel canvas (+ row-x 6) (+ row-y 7) 10 10 (bevel-ramp-sel ramp)
-                               (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
-                               :bevel 1 :sunken-p t :hairline-p nil :sheen-p nil)
-                  (canvas-fill-rect canvas (+ row-x 9) (+ row-y 10) 4 4 fg)))
+                (if litho-p
+                    (progn
+                      (canvas-fill-rect canvas (+ row-x 6) (+ row-y 7) 10 10
+                                        (if armed (bevel-ramp-base active) (theme-surface-2 theme)))
+                      (canvas-stroke-rect canvas (+ row-x 6) (+ row-y 7) 10 10 1 fg)
+                      (canvas-fill-rect canvas (+ row-x 9) (+ row-y 10) 4 4 fg))
+                    ;; The Motif toggle indicator: a small sunken well holding a filled square.
+                    (let ((ramp (if armed active chrome)))
+                      (jewel-bevel canvas (+ row-x 6) (+ row-y 7) 10 10 (bevel-ramp-sel ramp)
+                                   (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
+                                   :bevel 1 :sunken-p t :hairline-p nil :sheen-p nil)
+                      (canvas-fill-rect canvas (+ row-x 9) (+ row-y 10) 4 4 fg))))
                ;; The icon takes the toggle's place: no stock item has both.
                ((desktop-menu-item-icon item)
                 (jewel-icon canvas (desktop-menu-item-icon item) (+ row-x 3)

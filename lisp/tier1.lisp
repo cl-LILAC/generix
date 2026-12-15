@@ -164,7 +164,7 @@
   (export '(surface-client-decorated-p surface-shaded-p surface-visible-height surface-render-height surface-render-y
             engine-chrome-jewel-p engine-jewel-accent-rgba engine-swap-flash-rect engine-swap-flash-rgba
             bsp-layout engine-set-bsp-ratio *overview-emit-fn* *screenshot-overlay-emit-fn*
-            engine-drain-events)))
+            *floating-shadow-params-fn* engine-drain-events)))
 
 (defvar *overview-emit-fn* nil
   "Optional zero-cons callback (FN ENGINE FBUF-SAP OFF-OPS) invoked after backdrop emission
@@ -173,6 +173,22 @@ to render Mission Control / Exposé chrome and live scaled thumbnails in place o
 (defvar *screenshot-overlay-emit-fn* nil
   "Optional zero-cons callback (FN ENGINE FBUF-SAP OFF-OPS) invoked after desktop emission
 to render the compositor-native screenshot region capture overlay above all windows and chrome.")
+
+(defvar *floating-shadow-offsets*
+  (make-array 4 :element-type 'single-float
+                :initial-contents '(8.0f0 8.0f0 8.0f0 8.0f0))
+  "Unboxed single-float vector #(focused-ox focused-oy inactive-ox inactive-oy) for 0 B GC shadows.")
+(declaim (type (simple-array single-float (4)) *floating-shadow-offsets*))
+
+(defvar *floating-shadow-colors*
+  (make-array 2 :element-type '(unsigned-byte 32)
+                :initial-contents '(#x030509B0 #x030509B0))
+  "Unboxed RGBA32 vector #(focused-rgba inactive-rgba) for 0 B GC floating window shadows.")
+(declaim (type (simple-array (unsigned-byte 32) (2)) *floating-shadow-colors*))
+
+(defvar *floating-shadow-params-fn* nil
+  "Optional zero-cons callback (FN OFFSETS COLORS) invoked before floating window emission
+to refresh *FLOATING-SHADOW-OFFSETS* and *FLOATING-SHADOW-COLORS* from the active theme.")
 
 (defun surface-client-decorated-p (entry) (getf (surface-entry-ext entry) :csd))
 (defun surface-shaded-p (entry) (not (null (getf (surface-entry-ext entry) :shade-height))))
@@ -526,19 +542,34 @@ cleanly in true painter's order."
             (setf (aref indices (1+ b)) idx-key
                   (aref zvals (1+ b)) z-key)))
         ;; Emit each floating window with drop shadow + chrome + content in painter's order
-        (dotimes (m float-n)
-          (let* ((entry (the surface-entry (svref surfaces (aref indices m))))
-                 (x (float (surface-entry-x entry) 1.0f0))
-                 (y (float (surface-render-y entry) 1.0f0))
-                 (w (float (surface-entry-width entry) 1.0f0))
-                 (h (float (surface-render-height entry) 1.0f0)))
-            ;; Subtle drop shadow right beneath this floating window
-            (frame-buffer-emit-rect fbuf-sap off-ops
-                                    (+ x 8.0f0) (+ y 8.0f0) w h
-                                    :fill-rgba #x030509B0
-                                    :border-rgba 0
-                                    :border-w 0.0f0)
-            (%emit-one-window engine fbuf-sap off-ops entry x y w h)))))))
+        (let ((sync-fn *floating-shadow-params-fn*)
+              (offs *floating-shadow-offsets*)
+              (cols *floating-shadow-colors*)
+              (foc-id (engine-focused-surface-id engine)))
+          (declare (type (simple-array single-float (4)) offs)
+                   (type (simple-array (unsigned-byte 32) (2)) cols)
+                   (type (unsigned-byte 64) foc-id))
+          (when sync-fn
+            (funcall (the function sync-fn) offs cols))
+          (dotimes (m float-n)
+            (let* ((entry (the surface-entry (svref surfaces (aref indices m))))
+                   (foc-p (= (surface-entry-id entry) foc-id))
+                   (x (float (surface-entry-x entry) 1.0f0))
+                   (y (float (surface-render-y entry) 1.0f0))
+                   (w (float (surface-entry-width entry) 1.0f0))
+                   (h (float (surface-render-height entry) 1.0f0))
+                   (ox (aref offs (if foc-p 0 2)))
+                   (oy (aref offs (if foc-p 1 3)))
+                   (shadow-rgba (aref cols (if foc-p 0 1))))
+              (declare (type single-float x y w h ox oy)
+                       (type (unsigned-byte 32) shadow-rgba))
+              ;; Drop shadow right beneath this floating window (0 B GC)
+              (frame-buffer-emit-rect fbuf-sap off-ops
+                                      (+ x ox) (+ y oy) w h
+                                      :fill-rgba shadow-rgba
+                                      :border-rgba 0
+                                      :border-w 0.0f0)
+              (%emit-one-window engine fbuf-sap off-ops entry x y w h))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Zero-Cons Arena Layouts (Tile Foreign + Native Windows, Float Above in Z-Order!)

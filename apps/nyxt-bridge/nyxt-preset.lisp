@@ -378,6 +378,21 @@
 ;;; 3. Search Engines (DuckDuckGo default + g / k / w / gh / cl)
 ;;; ============================================================================
 
+;; Note: Nyxt 5.2.0's CEF Views backend requires --ozone-platform=x11 on Linux
+;; (--ozone-platform=wayland hangs before creating a window). If running on an
+;; unscaled XWayland compositor (or with GENERIX_NYXT_SCALE set), forward
+;; --force-device-scale-factor so CEF renders crisp HiDPI pixels directly.
+(define-configuration nyxt:browser
+  ((cef:launch-options
+    (let ((scale (uiop:getenvp \"GENERIX_NYXT_SCALE\")))
+      (if (and scale (plusp (length scale)))
+          (append (remove-if (lambda (opt)
+                               (and (stringp opt)
+                                    (uiop:string-prefix-p \"--force-device-scale-factor\" opt)))
+                             %slot-value%)
+                  (list (format nil \"--force-device-scale-factor=~A\" scale)))
+          %slot-value%)))))
+
 (define-configuration nyxt:browser
   ((nyxt:search-engines
     (list (make-instance 'nyxt:search-engine

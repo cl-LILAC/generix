@@ -200,16 +200,68 @@ opened a prompt gets the prompt toast only."
 (defun control (app type id &rest args)
   (setf (gethash id (widgets app)) (apply #'make-instance type :id id args)))
 
+(defclass side2-chrome-bar (ui-hstack)
+  ((rule-role :initarg :rule-role :initform :muted :reader chrome-bar-rule-role))
+  (:documentation "Horizontal chrome strip painting a crisp 1px ink rule in Chroma Lithograph themes."))
+
+(defmethod ui-render ((node side2-chrome-bar) canvas theme root)
+  (when (litho-theme-p theme)
+    (let* ((x (ui-draw-x node root)) (y (ui-draw-y node root))
+           (w (ui-w node)) (h (ui-h node))
+           (primary (eq (chrome-bar-rule-role node) :hairline)))
+      (canvas-fill-rect canvas x y w h
+                        (if primary (theme-chrome-base theme) (theme-surface-0 theme)))
+      (when (> h 1)
+        (canvas-fill-rect canvas x (+ y h -1) w 1
+                          (if primary (theme-hairline theme) (theme-rule-muted theme))))))
+  (call-next-method))
+
+(defclass side2-chrome-vbar (ui-vstack)
+  ((rule-role :initarg :rule-role :initform :muted :reader chrome-bar-rule-role))
+  (:documentation "Vertical chrome strip painting a crisp 1px bottom ink rule in Chroma Lithograph themes."))
+
+(defmethod ui-render ((node side2-chrome-vbar) canvas theme root)
+  (when (litho-theme-p theme)
+    (let* ((x (ui-draw-x node root)) (y (ui-draw-y node root))
+           (w (ui-w node)) (h (ui-h node))
+           (primary (eq (chrome-bar-rule-role node) :hairline)))
+      (canvas-fill-rect canvas x y w h
+                        (if primary (theme-chrome-base theme) (theme-surface-0 theme)))
+      (when (> h 1)
+        (canvas-fill-rect canvas x (+ y h -1) w 1
+                          (if primary (theme-hairline theme) (theme-rule-muted theme))))))
+  (call-next-method))
+
 (defclass side2-nav-tree (ui-tree) ()
   (:documentation "Side2 navigation tree with crisp colored status dots."))
+
+(defmethod ui-render :after ((node side2-nav-tree) canvas theme root)
+  (when (and (litho-theme-p theme) (table-headers node))
+    (let* ((x (ui-draw-x node root))
+           (y (ui-draw-y node root))
+           (w (ui-w node))
+           (hh (ui-control-height))
+           (title (first (table-headers node))))
+      (when (and (plusp w) (plusp hh))
+        (canvas-fill-rect canvas x y w hh (theme-surface-0 theme))
+        (when (> hh 1)
+          (canvas-fill-rect canvas x (+ y hh -1) w 1 (theme-hairline theme)))
+        (when title
+          (with-widget-clip (canvas (+ x 4) y (max 0 (- w 8)) hh)
+            (canvas-draw-text canvas (if (stringp title) title (princ-to-string title))
+                              (+ x 6) (+ y (max 1 (floor (- hh (+ 2 generix.canvas:*ui-font-size*)) 2)))
+                              (theme-chrome-muted-fg theme) :font :ui)))))))
 
 (defclass chat-code-label (ui-wrapped-label) ()
   (:default-initargs :font :mono-small :color-role :well)
   (:documentation "Sunken-well monospace wrapped code block used in Side2 Chat mode."))
 
 (defmethod ui-render :before ((node chat-code-label) canvas theme root)
-  (canvas-fill-rect canvas (ui-draw-x node root) (ui-draw-y node root)
-                    (ui-w node) (ui-h node) (theme-well-base theme)))
+  (let ((x (ui-draw-x node root)) (y (ui-draw-y node root))
+        (w (ui-w node)) (h (ui-h node)))
+    (canvas-fill-rect canvas x y w h (theme-well-base theme))
+    (when (and (litho-theme-p theme) (> w 2) (> h 2))
+      (canvas-stroke-rect canvas x y w h 1 (theme-rule-muted theme)))))
 
 ;;; A split that can focus solely on its :first or :second child without
 ;;; reparenting widgets or losing its user-dragged sash position.
@@ -262,18 +314,50 @@ siblings placed after it in a UI-VSTACK are never starved when content grows tal
         (call-next-method))))
 
 (defmethod ui-render ((node collapsible-split) canvas theme root)
-  (let ((only (%split-focused-child node)))
+  (let ((only (%split-focused-child node))
+        (litho (litho-theme-p theme)))
     (if only
         (progn
           (when (and (eq (split-only-child node) :second)
                      (split-reopen-strip-p node)
                      (> (ui-w node) 8))
-            (let ((r (theme-chrome-ramp theme)))
-              (paint-bevel canvas (ui-draw-x node root) (ui-draw-y node root)
-                           8 (ui-h node)
-                           (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r))))
+            (let ((x (ui-draw-x node root))
+                  (y (ui-draw-y node root))
+                  (h (ui-h node)))
+              (if litho
+                  (progn
+                    (canvas-fill-rect canvas x y 8 h (theme-surface-0 theme))
+                    (canvas-fill-rect canvas (+ x 7) y 1 h (theme-hairline theme))
+                    (when (> h 28)
+                      (let ((gy (+ y (floor (- h 20) 2))))
+                        (canvas-fill-rect canvas (+ x 3) gy 1 20 (theme-rule-muted theme)))))
+                  (let ((r (theme-chrome-ramp theme)))
+                    (paint-bevel canvas x y 8 h
+                                 (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r))))))
           (when (ui-visible-p only) (ui-render only canvas theme root)))
-        (call-next-method))))
+        (if litho
+            (progn
+              (dolist (child (ui-active-children node))
+                (when (ui-visible-p child) (ui-render child canvas theme root)))
+              (multiple-value-bind (pos size horiz) (generix.ui::split-geometry node)
+                (when (plusp size)
+                  (let* ((sx (+ (ui-draw-x node root) (if horiz pos 0)))
+                         (sy (+ (ui-draw-y node root) (if horiz 0 pos)))
+                         (sw (if horiz size (ui-w node)))
+                         (sh (if horiz (ui-h node) size)))
+                    (canvas-fill-rect canvas sx sy sw sh (theme-surface-0 theme))
+                    (if horiz
+                        (let ((mid (+ sx (floor size 2))))
+                          (canvas-fill-rect canvas mid sy 1 sh (theme-hairline theme))
+                          (when (> sh 28)
+                            (canvas-fill-rect canvas (max sx (1- mid)) (+ sy (floor (- sh 20) 2))
+                                              3 20 (theme-rule-muted theme))))
+                        (let ((mid (+ sy (floor size 2))))
+                          (canvas-fill-rect canvas sx mid sw 1 (theme-hairline theme))
+                          (when (> sw 28)
+                            (canvas-fill-rect canvas (+ sx (floor (- sw 20) 2)) (max sy (1- mid))
+                                              20 3 (theme-rule-muted theme)))))))))
+            (call-next-method)))))
 
 (defmethod ui-handle-pointer ((node collapsible-split) phase x y button mods)
   (if (split-only-child node)
@@ -3291,7 +3375,7 @@ Visible only in compact chrome / Workbench mode."
                                             :action (lambda (node)
                                                       (declare (ignore node))
                                                       (clear-side2-scope app)))))))
-    (control app 'ui-vstack :view-bar :padding 2 :visible-p nil
+    (control app 'side2-chrome-vbar :view-bar :rule-role :muted :padding 2 :visible-p nil
              :children (list (make-instance 'ui-hstack :padding 0 :children (list selector))
                              menu
                              scope-bar))))
@@ -3561,41 +3645,43 @@ Visible only in compact chrome / Workbench mode."
      :children
      ;; Controls come first in the header row so a narrow window clips status from the right.
      (append
-      (list (ui-row (control app 'ui-button :term-session :label "NO TERMINAL"
-                             :action (lambda (node) (declare (ignore node)) (cycle-terminal app)))
-                    (control app 'ui-button :term-rename-btn :label "REN" :min-w 34
-                             :action (lambda (node) (declare (ignore node))
-                                       (when (fboundp 'side2-begin-rename-terminal)
-                                         (funcall 'side2-begin-rename-terminal app))))
-                    (control app 'ui-toggle :term-chat-toggle :label "CHAT"
-                             :action (lambda (node)
-                                       (set-side2-terminal-view-mode
-                                        app (if (ui-value node) :chat :pty))))
-                    (control app 'ui-toggle :claim-size :label "CLAIM SIZE"
-                             :action (lambda (node) (toggle-terminal-claim app (ui-value node))))
-                    (control app 'ui-toggle :follow-tail :label "FOLLOW TAIL"
-                             :action (lambda (node)
-                                       (declare (ignore node))
-                                       (let ((terminal (term-terminal view)))
-                                         (when terminal (side2-scroll-terminal terminal :tail)))
-                                       (refresh-terminal-status app)
-                                       (focus-terminal app)))
-                    (control app 'ui-toggle :term-focus :label "FOCUS"
-                             :action (lambda (node)
-                                       (set-side2-terminal-focus app (ui-value node))))
-                    (control app 'ui-button :term-zoom-out :label "-" :min-w 22
-                             :action (lambda (node) (declare (ignore node))
-                                       (zoom-side2-terminal -1 app)
-                                       (focus-terminal app)))
-                    (control app 'ui-button :term-zoom-reset :label (%zoom-reset-label) :min-w 44
-                             :action (lambda (node) (declare (ignore node))
-                                       (set-side2-terminal-font-size :auto app)
-                                       (focus-terminal app)))
-                    (control app 'ui-button :term-zoom-in :label "+" :min-w 22
-                             :action (lambda (node) (declare (ignore node))
-                                       (zoom-side2-terminal 1 app)
-                                       (focus-terminal app)))
-                    (control app 'ui-badge :term-status :weight 1)))
+      (list (control app 'side2-chrome-bar :term-bar :rule-role :muted
+                     :children
+                     (list (control app 'ui-button :term-session :label "NO TERMINAL"
+                                    :action (lambda (node) (declare (ignore node)) (cycle-terminal app)))
+                           (control app 'ui-button :term-rename-btn :label "REN" :min-w 34
+                                    :action (lambda (node) (declare (ignore node))
+                                              (when (fboundp 'side2-begin-rename-terminal)
+                                                (funcall 'side2-begin-rename-terminal app))))
+                           (control app 'ui-toggle :term-chat-toggle :label "CHAT"
+                                    :action (lambda (node)
+                                              (set-side2-terminal-view-mode
+                                               app (if (ui-value node) :chat :pty))))
+                           (control app 'ui-toggle :claim-size :label "CLAIM SIZE"
+                                    :action (lambda (node) (toggle-terminal-claim app (ui-value node))))
+                           (control app 'ui-toggle :follow-tail :label "FOLLOW TAIL"
+                                    :action (lambda (node)
+                                              (declare (ignore node))
+                                              (let ((terminal (term-terminal view)))
+                                                (when terminal (side2-scroll-terminal terminal :tail)))
+                                              (refresh-terminal-status app)
+                                              (focus-terminal app)))
+                           (control app 'ui-toggle :term-focus :label "FOCUS"
+                                    :action (lambda (node)
+                                              (set-side2-terminal-focus app (ui-value node))))
+                           (control app 'ui-button :term-zoom-out :label "-" :min-w 22
+                                    :action (lambda (node) (declare (ignore node))
+                                              (zoom-side2-terminal -1 app)
+                                              (focus-terminal app)))
+                           (control app 'ui-button :term-zoom-reset :label (%zoom-reset-label) :min-w 44
+                                    :action (lambda (node) (declare (ignore node))
+                                              (set-side2-terminal-font-size :auto app)
+                                              (focus-terminal app)))
+                           (control app 'ui-button :term-zoom-in :label "+" :min-w 22
+                                    :action (lambda (node) (declare (ignore node))
+                                              (zoom-side2-terminal 1 app)
+                                              (focus-terminal app)))
+                           (control app 'ui-badge :term-status :weight 1))))
       (when rename-bar (list rename-bar))
       (list (control app 'ui-hstack :term-chips)
             view
@@ -3663,17 +3749,33 @@ that were disconnected and not forgotten."
 (defmethod ui-render ((node host-chip) canvas theme root)
   (let* ((x (ui-draw-x node root)) (y (ui-draw-y node root))
          (w (ui-w node)) (h (ui-h node))
-         (ramp (if (or (chip-selected-p node) (eq node (ui-hovered-node root)))
-                   (theme-active-ramp theme)
-                   (theme-chrome-ramp theme))))
-    (paint-bevel canvas x y w h (bevel-ramp-base ramp)
-                 (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
-                 :sunken-p (or (chip-selected-p node) (ui-pressed-p node)))
-    (canvas-fill-rect canvas (+ x 6) (+ y 6) 12 12 (bevel-ramp-lo ramp))
-    (canvas-fill-rect canvas (+ x 7) (+ y 7) 10 10 (chip-led node))
-    (with-widget-clip (canvas (+ x 22) y (max 0 (- w 24)) h)
-      (canvas-draw-text canvas (ui-label-text node) (+ x 24) (+ y 4) (bevel-ramp-fg ramp)
-                        :font :ui))))
+         (selected (chip-selected-p node))
+         (hovered (eq node (ui-hovered-node root))))
+    (if (litho-theme-p theme)
+        (let ((bg (cond (selected (theme-active-base theme))
+                        ((or hovered (ui-pressed-p node)) (theme-surface-2 theme))
+                        (t (theme-surface-0 theme))))
+              (fg (if selected
+                      (bevel-ramp-fg (theme-active-ramp theme))
+                      (bevel-ramp-fg (theme-chrome-ramp theme))))
+              (border (if selected (theme-hairline theme) (theme-rule-muted theme))))
+          (canvas-fill-rect canvas x y w h bg)
+          (canvas-stroke-rect canvas x y w h 1 border)
+          (canvas-fill-rect canvas (+ x 6) (+ y 6) 12 12 (theme-hairline theme))
+          (canvas-fill-rect canvas (+ x 7) (+ y 7) 10 10 (chip-led node))
+          (with-widget-clip (canvas (+ x 22) y (max 0 (- w 24)) h)
+            (canvas-draw-text canvas (ui-label-text node) (+ x 24) (+ y 4) fg :font :ui)))
+        (let ((ramp (if (or selected hovered)
+                        (theme-active-ramp theme)
+                        (theme-chrome-ramp theme))))
+          (paint-bevel canvas x y w h (bevel-ramp-base ramp)
+                       (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
+                       :sunken-p (or selected (ui-pressed-p node)))
+          (canvas-fill-rect canvas (+ x 6) (+ y 6) 12 12 (bevel-ramp-lo ramp))
+          (canvas-fill-rect canvas (+ x 7) (+ y 7) 10 10 (chip-led node))
+          (with-widget-clip (canvas (+ x 22) y (max 0 (- w 24)) h)
+            (canvas-draw-text canvas (ui-label-text node) (+ x 24) (+ y 4) (bevel-ramp-fg ramp)
+                              :font :ui))))))
 
 (defun host-detail (endpoint)
   "One line on ENDPOINT for the Hosts bar's status field."
@@ -3765,7 +3867,7 @@ that were disconnected and not forgotten."
            (control app 'ui-button id :label text
                     :action (lambda (node) (declare (ignore node)) (funcall thunk)))))
     (control
-     app 'ui-hstack :hosts-bar
+     app 'side2-chrome-bar :hosts-bar :rule-role :muted
      :children
      (list (ui-lbl "HOSTS")
            (control app 'ui-hstack :hosts :padding 0)
@@ -4315,7 +4417,7 @@ In compact Master-Detail mode:
                                                                          :children (list tree))
                                                           (build-layout-bar app)))
                                          right)))
-         (toolbar (control app 'ui-hstack :toolbar
+         (toolbar (control app 'side2-chrome-bar :toolbar :rule-role :hairline
                            :children
                            (list (build-nav-toggle app)
                                  (control app 'ui-button :reconnect :label "RECONNECT ALL"
@@ -4331,7 +4433,9 @@ In compact Master-Detail mode:
                                  (control app 'ui-badge :link)
                                  (control app 'ui-badge :detail :weight 1)
                                  (build-compact-toggle app)))))
-    (when on-pop-out (ui-attach toolbar (ui-btn "POP OUT" on-pop-out :id :pop-out)))
+    (when on-pop-out
+      (ui-attach toolbar (ui-btn "DETACH" on-pop-out :id :pop-out
+                                 :hint "Open Side2 Mission Control in its own standalone window")))
     (let ((body (control app 'ui-vstack :body :weight 1 :children
                          (list toolbar (build-hosts-bar app) (control app 'ui-hstack :chips) outer))))
       (unless embedded (ui-attach (ui-app-root app) body)))

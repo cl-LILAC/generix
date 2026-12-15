@@ -371,7 +371,14 @@ When ACCENT-TOP-RGBA is non-NIL and height permits, paints a 2px luminous top je
               (when hit (return hit))))))))
 
 (defun draw-reticle (canvas x y w h color)
-  "Draw crisp Genera-style corner focus brackets around (X, Y, W, H) in COLOR."
+  "Draw crisp Genera-style corner focus brackets around (X, Y, W, H) in COLOR.
+In Chroma Lithograph themes, draws a clean 2px rectangular outline instead of corner brackets."
+  (let ((th (active-theme)))
+    (when (and th (litho-theme-p th))
+      (let ((stroke (min 2 (floor w 2) (floor h 2))))
+        (when (plusp stroke)
+          (canvas-stroke-rect canvas x y w h stroke color)))
+      (return-from draw-reticle nil)))
   (let ((fn (resolve-chrome-fn :generix.canvas "CANVAS-DRAW-CORNER-RETICLE"))
         (arm (min 6 (floor w 2) (floor h 2))))
     (when (plusp arm)
@@ -410,10 +417,17 @@ When ACCENT-TOP-RGBA is non-NIL and height permits, paints a 2px luminous top je
       (with-widget-clip (canvas x y (ui-w node) (ui-h node))
         (call-next-method)
         (when (and (eq node (ui-focused-node root)) *window-focused-p*)
-          (if (or (not (corner-focus-p node)) (eq :flat-motif (chrome-finish)))
-              (canvas-stroke-rect canvas x y (ui-w node) (ui-h node) 1
-                                  (bevel-ramp-fg (theme-active-ramp theme)))
-              (draw-reticle canvas x y (ui-w node) (ui-h node) (theme-warn-fg theme))))))))
+          (cond
+            ((litho-theme-p theme)
+             (let ((stroke (min 2 (floor (ui-w node) 2) (floor (ui-h node) 2))))
+               (when (plusp stroke)
+                 (canvas-stroke-rect canvas x y (ui-w node) (ui-h node) stroke
+                                     (theme-signal-accent theme)))))
+            ((or (not (corner-focus-p node)) (eq :flat-motif (chrome-finish)))
+             (canvas-stroke-rect canvas x y (ui-w node) (ui-h node) 1
+                                 (bevel-ramp-fg (theme-active-ramp theme))))
+            (t
+             (draw-reticle canvas x y (ui-w node) (ui-h node) (theme-warn-fg theme)))))))))
 (defmethod ui-render ((node ui-node) canvas theme root) nil)
 (defmethod ui-render ((node ui-container) canvas theme root)
   (dolist (child (ui-active-children node)) (ui-render child canvas theme root)))

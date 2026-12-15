@@ -4524,7 +4524,7 @@ hunks, one that a second Generix image accepts and one it refuses."
          "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>Upgrade Side2 Chat to Moshi style and enlarge the sidebar tree in apps/side2/side2-ui.lisp:392</USER_REQUEST>\"}")
         (mock-push-transcript
          *mock* "/tmp/mock-claude-1.jsonl"
-         "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-high\",\"content\":\"## Moshi Chat Upgrade\\n- Elevated user/assistant cards with accent bars\\n- Collapsible tool cards with inline mini-diffs\\n```diff\\n@@ -12,2 +12,3 @@\\n- (old-chat-badge msg)\\n+ (build-moshi-chat-message-widget msg)\\n+ (chat-minimap-rail scroll)\\n```\",\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"\\\"apps/side2/side2-ui.lisp\\\"\"}},{\"name\":\"edit_file\",\"args\":{\"Path\":\"\\\"apps/side2/side2-chat-ui.lisp\\\"\",\"Target\":\"\\\"(old-chat-badge msg)\\\"\",\"Replacement\":\"\\\"(build-moshi-chat-message-widget msg)\\\"\"}}]}")
+         "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-high\",\"content\":\"## Moshi Rich Markdown\\nHere is **bold**, *italic*, `inline-code`, ~~old~~, and [side2-chat-ui.lisp](file:///apps/side2/side2-chat-ui.lisp#L10).\\n\\n- [x] Rich **inline** spans with `chat-rich-text`\\n- [ ] Multi-line **auto-expanding** composer\\n1. Numbered step one\\n\\n> Blockquote with `code` and **emphasis** inside.\\n\\n| Widget | Purpose | Status |\\n| --- | --- | --- |\\n| chat-rich-text | Bold, code pills & links | Ready |\\n| chat-md-table | Bordered GFM tables | Ready |\\n| chat-composer-input | Auto-expanding input | Ready |\\n\\n```diff\\n@@ -12,2 +12,3 @@\\n- (old-chat-badge msg)\\n+ (build-moshi-chat-message-widget msg)\\n+ (chat-minimap-rail scroll)\\n```\",\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"\\\"apps/side2/side2-ui.lisp\\\"\"}},{\"name\":\"edit_file\",\"args\":{\"Path\":\"\\\"apps/side2/side2-chat-ui.lisp\\\"\",\"Target\":\"\\\"(old-chat-badge msg)\\\"\",\"Replacement\":\"\\\"(build-moshi-chat-message-widget msg)\\\"\"}}]}")
         (mock-push-transcript
          *mock* "/tmp/mock-claude-1.jsonl"
          "{\"type\":\"GENERIC\",\"source\":\"MODEL\",\"status\":\"DONE\",\"output\":\"Read 120 lines cleanly\"}")
@@ -4544,7 +4544,16 @@ hunks, one that a second Generix image accepts and one it refuses."
           (when edit-card
             (mc:toggle-chat-tool-card edit-card t)))
         (loop repeat 10 do (pump) (sleep .02))
+        ;; Populate a 3-line draft in the auto-expanding composer so the capture shows vertical growth!
+        (let ((cin (find-id :chat-input)))
+          (when cin
+            (setf (ui-value cin)
+                  (format nil "Stack multi-line thoughts cleanly:~%- Shift+Enter inserts a newline~%- Long lines wrap & grow vertically"))
+            (ui-focus (ui-app-root *app*) cin)
+            (pump 4)))
         (save-capture "build/side2-chat-dots.png")
+        (let ((cin (find-id :chat-input)))
+          (when cin (setf (ui-value cin) "") (pump 2)))
         (check "Captured Moshi Chat view, readable status-glyph tree, and + SPACE layout to build/side2-chat-dots.png"
           (and (eq :chat (mc:side2-active-view *app*))
                (eq :blocked (mc:side2-node-status-dot (side2-find-tab d 1)))
@@ -5026,8 +5035,107 @@ hunks, one that a second Generix image accepts and one it refuses."
                  (pump 2)
                  (check "chat-stop-agent sends Ctrl+C key event to active terminal"
                    (> (mock-counter *mock* +keys+) keys-before)))
+
+               ;; --- Rich Markdown rendering (inline spans, blockquote, table, HR, link click) ---
+               (let ((runs (mc:parse-inline-markdown
+                            "Use **bold**, *ital*, foo_bar_baz, `code`, ~~old~~, and [doc](file:///tmp/a.lisp#L42).")))
+                 (check "parse-inline-markdown extracts bold, italic, code pill, strike, link and preserves foo_bar_baz"
+                   (and (member '(:bold "bold") runs :test #'equal)
+                        (member '(:italic "ital") runs :test #'equal)
+                        (member '(:code "code") runs :test #'equal)
+                        (member '(:strike "old") runs :test #'equal)
+                        (member '(:link "doc" "file:///tmp/a.lisp#L42") runs :test #'equal)
+                        (some (lambda (r) (and (eq (first r) :text) (search "foo_bar_baz" (second r)))) runs))))
+               (let* ((md (format nil "~{~A~%~}"
+                                  '("# Title H1"
+                                    "## Subtitle H2"
+                                    "A **bold** word, `inline` code, and [open](file:///src/demo.lisp#L19)."
+                                    "- [x] Checked item"
+                                    "- [ ] Open item"
+                                    "1. First numbered item"
+                                    "> Quoted **note** with `fn`"
+                                    "---"
+                                    "| Col A | Col B |"
+                                    "| --- | --- |"
+                                    "| Alpha | Beta |")))
+                      (ws (mc::%build-moshi-markdown-widgets md))
+                      (tbl (find-if (lambda (w) (typep w 'mc:chat-md-table)) ws))
+                      (bq (find-if (lambda (w) (typep w 'mc:chat-blockquote)) ws))
+                      (hr (find-if (lambda (w) (typep w 'mc:chat-hr)) ws))
+                      (rich-with-link (find-if (lambda (w)
+                                                 (and (typep w 'mc:chat-rich-text)
+                                                      (some (lambda (r) (eq (first r) :link))
+                                                            (mc::rich-runs w))))
+                                               ws)))
+                 (check "Rich Markdown builds H1/H2 chat-rich-text, checklists, blockquote, HR, and GFM table"
+                   (and tbl bq hr rich-with-link
+                        (equal '("Col A" "Col B") (mc::md-table-headers tbl))
+                        (equal '(("Alpha" "Beta")) (mc::md-table-rows tbl))))
+                 ;; Clicking a Markdown file:// link dispatches *side2-open-file-fn* with exact path & line
+                 (let ((opened nil))
+                   (let ((mc:*side2-open-file-fn* (lambda (p &optional ln cl) (setf opened (list p ln cl)))))
+                     (mc::%chat-open-url-or-file "file:///src/demo.lisp#L19"))
+                   (check "Markdown file:// link opens exact path and line via *side2-open-file-fn*"
+                     (equal '("/src/demo.lisp" 19 0) opened))))
+
+               ;; --- Auto-expanding multi-line chat composer input ---
+               (let* ((cin (find-id :chat-input))
+                      (h1 (ui-h cin)))
+                 (check "Chat composer input is a chat-composer-input subclass of ui-text-input"
+                   (and (typep cin 'mc:chat-composer-input)
+                        (typep cin 'ui-text-input)
+                        (= 1 (mc:chat-composer-line-count cin))))
+                 ;; Long text wraps automatically and expands vertically!
+                 (setf (ui-value cin)
+                       "This is a deliberately long chat prompt that should soft-wrap across multiple visual lines inside the chat composer input so the user can organize text cleanly without scrolling horizontally.")
+                 (pump 3)
+                 (let ((h-wrap (ui-h cin))
+                       (n-wrap (mc:chat-composer-line-count cin)))
+                   (check "Soft-wrapping long input increases line count and expands composer height vertically"
+                     (and (>= n-wrap 2) (> h-wrap h1))))
+                 ;; Shift+Enter and Ctrl+J insert literal newlines and stack lines vertically
+                 (setf (ui-value cin) "Line 1")
+                 (ui-focus (ui-app-root *app*) cin)
+                 (generix.ui::text-move cin (length (ui-value cin)) nil)
+                 (pump 2)
+                 (key #xff0d 1) ; Shift+Enter
+                 (key #x41 0)   ; 'A'
+                 (key #x6a 4)   ; Ctrl+J
+                 (key #x42 0)   ; 'B'
+                 (pump 3)
+                 (check "Shift+Enter and Ctrl+J insert newlines and grow composer to 3 lines"
+                   (and (string= (format nil "Line 1~%A~%B") (ui-value cin))
+                        (= 3 (mc:chat-composer-line-count cin))
+                        (> (ui-h cin) h1)))
+                 ;; Up arrow moves caret onto previous line cleanly
+                 (let ((pos-before (generix.ui::text-cursor cin)))
+                   (key #xff52 0) ; Up
+                   (pump 1)
+                   (check "Up arrow navigates cursor to previous line in multi-line composer"
+                     (< (generix.ui::text-cursor cin) pos-before)))
+                 ;; Height caps at *chat-input-max-lines* when > 6 lines are entered
+                 (setf (ui-value cin)
+                       (format nil "L1~%L2~%L3~%L4~%L5~%L6~%L7~%L8~%L9"))
+                 (pump 3)
+                 (let ((h-cap (ui-h cin)))
+                   (check "Composer caps visual height at *chat-input-max-lines* while holding 9 lines"
+                     (and (= 9 (mc:chat-composer-line-count cin))
+                          (<= h-cap (+ (* mc:*chat-input-max-lines* (mc::composer-line-h cin)) 16)))))
+                 ;; Plain Enter sends message, clears input, and shrinks height back to 1 line!
+                 (let ((pastes-before (mock-counter *mock* +pastes+)))
+                   (setf (ui-value cin) (format nil "Hello~%World"))
+                   (pump 2)
+                   (key #xff0d 0) ; Plain Enter -> Send
+                   (wait-until "composer Enter sends multi-line paste"
+                               (lambda () (> (mock-counter *mock* +pastes+) pastes-before)))
+                   (pump 3)
+                   (check "Plain Enter sends multi-line draft, clears input, and collapses composer back to 1 line"
+                     (and (string= "" (ui-value cin))
+                          (= 1 (mc:chat-composer-line-count cin))
+                          (<= (ui-h cin) (+ h1 2))))))
+
                ;; 0 B idle allocation gate in Moshi Chat mode!
-               (idle-allocation-test "Moshi Chat mode with cards, tool drawers, and Prompt Minimap rail"))
+               (idle-allocation-test "Moshi Chat mode with rich Markdown, tool drawers, composer, and Prompt Minimap rail"))
              (mc:set-side2-terminal-view-mode *app* :pty)
              (mc:side2-rename-terminal t1 "" :sync-tab nil)
              (pump 2)
