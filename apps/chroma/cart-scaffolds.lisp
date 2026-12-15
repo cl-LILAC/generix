@@ -337,7 +337,7 @@
 
   (defblob 'SectorLoreBlob
     (map '(simple-array (unsigned-byte 8) (*)) #'char-code
-         \"SECTOR 01 FREEPORT EXCHANGE — BUY LOW SELL HIGH\")
+         \"SECTOR 01 FREEPORT EXCHANGE - BUY LOW SELL HIGH\")
     :bank :auto))
 "
           rom-title prog-name rom-title))
