@@ -215,6 +215,32 @@
         ;; Capture View 3: MCP Bus & Live Event Tap PNG!
         (capture "build/agent-bus-mcp-tap.png"))
 
+      ;; 9b. Regression: resolved overlaps clear stale conflict radar back to CLEAR
+      (let* ((saved-wts (bus::bus-ui-worktrees st))
+             (saved-ovs (bus::bus-ui-overlaps st))
+             (saved-q   (bus::bus-ui-queue st))
+             (clean-wt  (make-instance 'bus:worktree-info
+                                       :repo "/demo/generix"
+                                       :path "/demo/generix"
+                                       :branch "main"
+                                       :head-sha "0000000"
+                                       :main-p t
+                                       :touched-files nil))
+             (stale-ov  (make-instance 'bus:worktree-overlap
+                                       :file "apps/gbc-studio/studio-ui.lisp"
+                                       :worktrees '("feat/chroma-hack-deck" "main"))))
+        (unwind-protect
+             (progn
+               (setf (bus::bus-ui-worktrees st) (list clean-wt)
+                     (bus::bus-ui-overlaps st) (list stale-ov))
+               (bus:agent-bus-refresh-ui *app* :refresh-proc-p nil :scan-git-p nil)
+               (check "agent-bus-refresh-ui clears stale cached overlaps when current worktrees have 0 overlaps"
+                 (and (null (bus::bus-ui-overlaps st)))))
+          (setf (bus::bus-ui-worktrees st) saved-wts
+                (bus::bus-ui-overlaps st) saved-ovs
+                (bus::bus-ui-queue st) saved-q)
+          (bus:agent-bus-refresh-ui *app* :refresh-proc-p nil :scan-git-p nil)))
+
       ;; 10. Strict 0 B idle allocation gate over 4,096 session-step calls
       (run-allocation-gate "Agent Bus & Merge Master"))))
 

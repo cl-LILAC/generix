@@ -541,6 +541,7 @@ Uses theme-adaptive pill backgrounds and AUTO-CONTRAST-FG for dark & light theme
   events
   (rail-badge nil)                ; cached string or nil (0 B in badge-fn!)
   (next-poll-ticks 0 :type fixnum)
+  (next-git-scan-ticks 0 :type fixnum)
   ;; Header widgets
   tab-merge-btn
   tab-agents-btn
@@ -830,8 +831,11 @@ Uses theme-adaptive pill backgrounds and AUTO-CONTRAST-FG for dark & light theme
         (t
          (setf queue (or (and repo (ignore-errors (merge-queue-list repo)))
                          (ignore-errors (merge-queue-list))))
-         (when worktrees
-           (setf overlaps (or (ignore-errors (compute-worktree-overlaps worktrees)) overlaps)))))
+         (setf overlaps
+               (if worktrees
+                   (handler-case (compute-worktree-overlaps worktrees)
+                     (error () overlaps))
+                   nil))))
       ;; Query agents, tools, events
       (let* ((agents (or (ignore-errors (bus-list-agents :refresh-proc-p refresh-proc-p)) nil))
              (all-tools (or (ignore-errors (list-bus-tools)) nil))
@@ -1449,12 +1453,19 @@ Uses theme-adaptive pill backgrounds and AUTO-CONTRAST-FG for dark & light theme
       (generix.ui:ui-status-bar fb-lbl))))
 
 (defun enter-agent-bus-mode (app)
-  (let ((state (%ensure-bus-ui-state app)))
+  (let* ((state (%ensure-bus-ui-state app))
+         (now (get-internal-real-time))
+         (interactive-p (not (null generix.settings:*auto-save-config-p*)))
+         (repo (%bus-active-repo state))
+         (demo-p (and (stringp repo) (eql 0 (search "/demo/" repo)))))
     (setf (bus-ui-next-poll-ticks state)
-          (+ (get-internal-real-time) (* 2 internal-time-units-per-second)))
+          (+ now (* 2 internal-time-units-per-second))
+          (bus-ui-next-git-scan-ticks state)
+          (+ now (* 6 internal-time-units-per-second)))
     (agent-bus-refresh-ui app
-                          :refresh-proc-p (not (null generix.settings:*auto-save-config-p*))
-                          :scan-git-p (null (bus-ui-worktrees state)))))
+                          :refresh-proc-p interactive-p
+                          :scan-git-p (or (and interactive-p (not demo-p))
+                                          (null (bus-ui-worktrees state))))))
 
 (defun agent-bus-rail-badge (app)
   "Return cached rail badge string or NIL with strictly 0 B allocation."
@@ -1472,7 +1483,15 @@ Allocates strictly 0 B in headless tests and on non-tick frames."
           (when (>= now due)
             (setf (bus-ui-next-poll-ticks state)
                   (+ now (* 2 internal-time-units-per-second)))
-            (agent-bus-refresh-ui app :refresh-proc-p nil :scan-git-p nil))))))
+            (let* ((repo (bus-ui-selected-repo state))
+                   (demo-p (and (stringp repo) (eql 0 (search "/demo/" repo))))
+                   (scan-git-p (and (not demo-p)
+                                    (eq (bus-ui-subview state) :merge-train)
+                                    (>= now (bus-ui-next-git-scan-ticks state)))))
+              (when scan-git-p
+                (setf (bus-ui-next-git-scan-ticks state)
+                      (+ now (* 6 internal-time-units-per-second))))
+              (agent-bus-refresh-ui app :refresh-proc-p nil :scan-git-p scan-git-p)))))))
   nil)
 
 (generix.protocol:define-command open-agent-bus ((target generix.protocol:presentation-object)) ()
