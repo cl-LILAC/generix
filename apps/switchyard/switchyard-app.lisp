@@ -219,7 +219,7 @@ Returns (values program args)."
   (let* ((session generix.session:*active-session*)
          (backend (and session (ignore-errors (generix.session:session-backend session))))
          (display-name (or (and session
-                                (%non-empty-string (ignore-errors (generix.session:session-display-name session))))
+                                (%non-empty-string (ignore-errors (generix.session::session-display-name session))))
                            (and backend
                                 (%non-empty-string (ignore-errors (generix.hal:backend-display-name backend))))))
          (xdisplay-name (or (and backend
