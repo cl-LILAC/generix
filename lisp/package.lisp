@@ -1233,7 +1233,9 @@
   (:export
    #:open-workbench-docs #:open-workbench-inspector #:open-workbench-shell
    #:open-workbench-notes #:open-workbench-lisp-shell #:open-workbench-terminal
-   #:open-workbench-logs #:open-workbench-settings #:toggle-super-workbench #:pop-out-super-workbench
+   #:open-workbench-logs #:open-workbench-settings #:open-shader-playground
+   #:ui-shader-preview #:shader-preview-canvas #:shader-preview-backend
+   #:close-shader-playground #:toggle-super-workbench #:pop-out-super-workbench
    #:dock-super-workbench #:sync-super-workbench-activity #:workbench-mode #:select-mode
    #:drawer-open-p #:toggle-drawer #:rail-open-p #:toggle-rail
    #:rail-mode #:toggle-slim-rail #:cycle-rail-mode
@@ -1383,7 +1385,12 @@
    #:resolve-terminal-command
    #:terminal-command-argv
    #:*setting-change-hook*
-   #:keymap-default-bindings))
+   #:keymap-default-bindings
+   ;; Procedural CL -> GLSL shader desktop backdrop controls
+   #:*shader-backdrop-backend*
+   #:*shader-backdrop-animate-p*
+   #:set-backdrop-shader
+   #:cycle-backdrop-shader))
 
 (defpackage #:generix-user
   (:use #:cl #:generix.protocol)

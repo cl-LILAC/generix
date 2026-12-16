@@ -25,7 +25,10 @@
   (theme-gen -1 :type fixnum)
   (empty-p :uninitialized)
   (primary-p nil :type boolean)
-  (seen-p nil :type boolean))
+  (seen-p nil :type boolean)
+  (shader-name nil)
+  (shader-rev -1 :type fixnum)
+  (gpu-target-p nil :type boolean))
 
 (defclass desktop-session ()
   ((backend            :initarg :backend            :initform nil :accessor session-backend)
@@ -45,6 +48,15 @@
    (backdrop-empty-p   :initform :uninitialized     :accessor %session-backdrop-empty-p)
    (backdrop-outputs   :initform nil                :accessor %session-backdrop-outputs)
    (backdrop-output-gen :initform -1                :accessor %session-backdrop-output-gen)
+   ;; Per-session CL->GLSL shader program caches & animated backdrop clock (0 B idle)
+   (hal-shader-cache          :initform nil   :accessor %session-hal-shader-cache)
+   (egl-shader-cache          :initform nil   :accessor %session-egl-shader-cache)
+   (backdrop-shader-name      :initform nil   :accessor %session-backdrop-shader-name)
+   (backdrop-shader-rev       :initform -1    :accessor %session-backdrop-shader-rev)
+   (backdrop-shader-t0        :initform 0     :accessor %session-backdrop-shader-t0)
+   (backdrop-shader-next-tick :initform 0     :accessor %session-backdrop-shader-next-tick)
+   (backdrop-shader-time      :initform 0.0f0 :accessor %session-backdrop-shader-time)
+   (backdrop-shader-dirty-p   :initform nil   :accessor %session-backdrop-shader-dirty-p)
    ;; Springy motion runtime coordination (0 B GC when idle)
    (motion-was-active-p :initform nil :accessor %session-motion-was-active-p)
    (shade-anim-entry   :initform nil :accessor %session-shade-anim-entry)
@@ -186,7 +198,10 @@
   (when ob
     (when (and backend (/= (ob-texture ob) +hal-handle-null+))
       (ignore-errors (backend-destroy-texture backend (ob-texture ob))))
-    (setf (ob-texture ob) +hal-handle-null+)
+    (setf (ob-texture ob) +hal-handle-null+
+          (ob-gpu-target-p ob) nil
+          (ob-shader-name ob) nil
+          (ob-shader-rev ob) -1)
     (when (ob-canvas ob)
       (ignore-errors (destroy-rgba-canvas (ob-canvas ob)))
       (setf (ob-canvas ob) nil))))
@@ -1955,6 +1970,14 @@ presentation pills into scrollback."
   (setf (theme-backdrop-pattern (active-theme)) new-val)
   (%mark-all-native-dirty session))
 
+(define-session-setting-handler :backdrop-shader (session new-val)
+  (declare (ignore new-val))
+  (setf (%session-backdrop-shader-dirty-p session) t
+        (%session-backdrop-shader-t0 session) (get-internal-real-time)
+        (%session-backdrop-shader-next-tick session) 0)
+  (when (session-engine session)
+    (engine-mark-dirty (session-engine session))))
+
 (define-session-setting-handler :chrome-mode (session new-val)
   (declare (ignore new-val))
   (%sync-chrome-mode session))
@@ -2469,6 +2492,8 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
                                                     (%session-backdrop-tex session))))
           (when (%session-backdrop-canvas session)
             (destroy-rgba-canvas (%session-backdrop-canvas session)))))
+    (when (fboundp '%release-session-shader-caches)
+      (ignore-errors (%release-session-shader-caches session)))
     (when (/= (%session-front-panel-tex session) +hal-handle-null+)
       (ignore-errors (backend-destroy-texture (session-backend session)
                                               (%session-front-panel-tex session))))

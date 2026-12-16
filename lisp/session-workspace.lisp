@@ -273,6 +273,35 @@ of managed native applications. Foreign clients stay connected. Return SESSION."
 (setf *panel-pollers* (remove 'generix.bar-widgets::poll-widgets *panel-pollers*))
 (register-session-poller :bar-widgets 'poll-session-widgets)
 
+(defun poll-backdrop-shader (session)
+  "Advance animated CL->GLSL desktop backdrop shaders at ~30 Hz.
+Strictly 0 B allocated when :BACKDROP-SHADER is NIL, static, paused, locked, or between ticks."
+  (declare (optimize (speed 3) (safety 1)))
+  (when (and session *shader-backdrop-animate-p*)
+    (let ((sh-name (setting-value :backdrop-shader)))
+      (when sh-name
+        (let ((sh (gx.shader:find-shader sh-name)))
+          (when (and sh (gx.shader:shader-animated-p sh))
+            (let ((eng (session-engine session)))
+              (when (and eng (not (engine-locked-p eng)))
+                (let ((now (get-internal-real-time))
+                      (next (%session-backdrop-shader-next-tick session)))
+                  (when (or (zerop next) (>= now next))
+                    (let ((step (max 1 (floor internal-time-units-per-second 30)))
+                          (t0 (%session-backdrop-shader-t0 session)))
+                      (when (zerop t0)
+                        (setf t0 now
+                              (%session-backdrop-shader-t0 session) now))
+                      (setf (%session-backdrop-shader-next-tick session) (+ now step)
+                            (%session-backdrop-shader-time session)
+                            (/ (float (- now t0) 1.0f0)
+                               (float internal-time-units-per-second 1.0f0))
+                            (%session-backdrop-shader-dirty-p session) t)
+                      (engine-mark-dirty eng)
+                      t)))))))))))
+
+(register-session-poller :backdrop-shader 'poll-backdrop-shader)
+
 (defmethod front-panel-dirty-p :before ((panel front-panel-state))
   ;; The pre-render getter also invokes compatibility methods from other apps.
   (when *panel-pollers*

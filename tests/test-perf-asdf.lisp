@@ -170,6 +170,7 @@
   (check "Core packages across base, workbench, and workbench-ide are live"
     (every #'find-package
            '(:generix.protocol :generix.hal :generix.tier1 :generix.ui
+             :generix.shader :generix.shader-hal
              :generix.editor :generix.shell :generix.terminal :generix.palette
              :generix.front-panel :generix.bar-widgets :generix.notifications
              :generix.side2 :generix.side2-ui :generix.workbench
@@ -189,7 +190,7 @@
                              (asdf:component-children wb-mod)
                              (asdf:component-children ide-mod))))
       (check (format nil "All ~D core source files resolve to existing .lisp files" (length all-files))
-        (and (= (length all-files) 56)
+        (and (= (length all-files) 66)
              (every (lambda (c) (probe-file (asdf:component-pathname c))) all-files))))
 
     ;; 2) Non-serial DAG structure and acyclicity
@@ -226,14 +227,14 @@
       ;;   backend-fb: 42, icons: 38, image-codec: 37, overview: 35,
       ;;   desktop-menu: 34, screenshot-overlay: 32, editor: 27, editor-view: 26,
       ;;   shell: 25, terminal: 24, palette: 23.
-      (dolist (spec '(("json"               54 10)
-                      ("async-jobs"         53 12)
+      (dolist (spec '(("json"               54 14)
+                      ("async-jobs"         53 26)
                       ("brightness"         48  6)
                       ("sound"              46 12)
                       ("motion"             45 10)
                       ("backend-fb"         42  0)
-                      ("icons"              38 22)
-                      ("image-codec"        37 20)
+                      ("icons"              38 25)
+                      ("image-codec"        37 24)
                       ("overview"           35  6)
                       ("desktop-menu"       34 16)
                       ("screenshot-overlay" 32  6)
@@ -249,12 +250,13 @@
                            comp n max-fanout old-fanout)
               (and (<= n max-fanout) (< n old-fanout))))))
 
-      (dolist (spec '(("workbench-notes"    4)
-                      ("workbench-terminal" 4)
-                      ("workbench-logs"     3)
-                      ("workbench-pins"     2)
-                      ("workbench-jump"     0)
-                      ("workbench-settings" 1)
+      (dolist (spec '(("workbench-notes"    6)
+                      ("workbench-terminal" 6)
+                      ("workbench-logs"     5)
+                      ("workbench-shaders"  0)
+                      ("workbench-pins"     4)
+                      ("workbench-jump"     2)
+                      ("workbench-settings" 3)
                       ("workbench-mcp"      0)))
         (destructuring-bind (comp max-fanout) spec
           (let ((n (length (transitive-dependents wb-table comp))))

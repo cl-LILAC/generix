@@ -722,3 +722,44 @@ int hal_clipboard_get_data(hal_ctx_t *ctx, const char *mime_type,
     pthread_mutex_unlock(&ctx->producer_lock);
     return (int)n;
 }
+
+int hal_shader_supported(hal_ctx_t *ctx) {
+    (void)ctx;
+    return 0;
+}
+
+hal_handle_t hal_shader_create(hal_ctx_t *ctx, const char *frag_glsl,
+                               char *err_buf, uint32_t err_cap) {
+    (void)ctx;
+    (void)frag_glsl;
+    if (err_buf && err_cap > 0) {
+        snprintf(err_buf, err_cap, "%s", "Mock backend has no GPU shader pipeline");
+    }
+    return HAL_HANDLE_NULL;
+}
+
+void hal_shader_destroy(hal_ctx_t *ctx, hal_handle_t shader_id) {
+    (void)ctx;
+    (void)shader_id;
+}
+
+hal_handle_t hal_shader_target_create(hal_ctx_t *ctx, uint32_t width, uint32_t height) {
+    (void)ctx;
+    (void)width;
+    (void)height;
+    return HAL_HANDLE_NULL;
+}
+
+int hal_shader_render(hal_ctx_t *ctx, hal_handle_t shader_id,
+                      hal_handle_t target_tex_id,
+                      float time_sec, float scale,
+                      const hal_shader_uniform_t *uniforms, uint32_t uniform_count) {
+    (void)ctx;
+    (void)shader_id;
+    (void)target_tex_id;
+    (void)time_sec;
+    (void)scale;
+    (void)uniforms;
+    (void)uniform_count;
+    return -1;
+}

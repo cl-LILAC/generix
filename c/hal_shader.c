@@ -1,0 +1,801 @@
+#define _POSIX_C_SOURCE 200809L
+#include "hal_wlroots_priv.h"
+
+#include <drm_fourcc.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <wlr/render/allocator.h>
+#include <wlr/render/drm_format_set.h>
+#include <wlr/render/egl.h>
+#include <wlr/render/gles2.h>
+#include <wlr/render/wlr_renderer.h>
+#include <wlr/render/wlr_texture.h>
+#include <wlr/types/wlr_buffer.h>
+
+#define MAX_SHADER_TEX_UNITS 8u
+#define MAX_SHADER_TARGET_DIM 16384u
+
+/* Fullscreen triangle in NDC: (-1,-1)->uv(0,0) top-left of FBO/wlr_scene,
+ * (3,-1)->uv(2,0), (-1,3)->uv(0,2). Zero vertical flip needed. */
+static const float k_fullscreen_tri[6] = {
+    -1.0f, -1.0f,
+     3.0f, -1.0f,
+    -1.0f,  3.0f,
+};
+
+static const char k_vert_es300[] =
+    "#version 300 es\n"
+    "layout(location = 0) in vec2 a_pos;\n"
+    "out vec2 v_uv;\n"
+    "void main() {\n"
+    "    v_uv = a_pos * 0.5 + 0.5;\n"
+    "    gl_Position = vec4(a_pos, 0.0, 1.0);\n"
+    "}\n";
+
+static const char k_vert_es100[] =
+    "attribute vec2 a_pos;\n"
+    "varying vec2 v_uv;\n"
+    "void main() {\n"
+    "    v_uv = a_pos * 0.5 + 0.5;\n"
+    "    gl_Position = vec4(a_pos, 0.0, 1.0);\n"
+    "}\n";
+
+static void write_err(char *buf, uint32_t cap, const char *msg) {
+    if (!buf || cap == 0) return;
+    snprintf(buf, cap, "%s", msg ? msg : "");
+}
+
+static bool frag_wants_es300(const char *src) {
+    if (!src) return false;
+    const char *p = src;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (strncmp(p, "#version", 8) != 0) return false;
+    p += 8;
+    while (*p == ' ' || *p == '\t') p++;
+    return strncmp(p, "300", 3) == 0;
+}
+
+/* --------------------------------------------------------------------------
+ * EGL & GL State Save / Restore (never disturb wlroots' GLES2 renderer)
+ * -------------------------------------------------------------------------- */
+typedef struct saved_egl_ctx {
+    EGLDisplay dpy;
+    EGLSurface draw;
+    EGLSurface read;
+    EGLContext ctx;
+} saved_egl_ctx_t;
+
+static bool wlr_shader_get_egl(hal_ctx_t *ctx, EGLDisplay *out_dpy, EGLContext *out_ctx) {
+    if (!ctx || !ctx->renderer || !wlr_renderer_is_gles2(ctx->renderer)) return false;
+    struct wlr_egl *wlr_egl = wlr_gles2_renderer_get_egl(ctx->renderer);
+    if (!wlr_egl) return false;
+    EGLDisplay dpy = wlr_egl_get_display(wlr_egl);
+    EGLContext egl_ctx = wlr_egl_get_context(wlr_egl);
+    if (dpy == EGL_NO_DISPLAY || egl_ctx == EGL_NO_CONTEXT) return false;
+    *out_dpy = dpy;
+    *out_ctx = egl_ctx;
+    return true;
+}
+
+static bool egl_enter(EGLDisplay target_dpy, EGLContext target_ctx, saved_egl_ctx_t *saved) {
+    saved->dpy  = eglGetCurrentDisplay();
+    saved->draw = eglGetCurrentSurface(EGL_DRAW);
+    saved->read = eglGetCurrentSurface(EGL_READ);
+    saved->ctx  = eglGetCurrentContext();
+    if (saved->dpy == target_dpy && saved->ctx == target_ctx &&
+        saved->draw == EGL_NO_SURFACE && saved->read == EGL_NO_SURFACE) {
+        return true;
+    }
+    return eglMakeCurrent(target_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, target_ctx) == EGL_TRUE;
+}
+
+static void egl_leave(EGLDisplay target_dpy, const saved_egl_ctx_t *saved) {
+    if (saved->dpy != EGL_NO_DISPLAY && saved->ctx != EGL_NO_CONTEXT) {
+        eglMakeCurrent(saved->dpy, saved->draw, saved->read, saved->ctx);
+    } else if (target_dpy != EGL_NO_DISPLAY) {
+        eglMakeCurrent(target_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    }
+}
+
+typedef struct saved_gl_state {
+    GLint     program;
+    GLint     fbo;
+    GLint     viewport[4];
+    GLboolean scissor;
+    GLboolean blend;
+    GLboolean cull;
+    GLboolean depth;
+    GLint     active_tex;
+    GLint     array_buf;
+    GLint     attrib0_enabled;
+    GLint     tex_bindings[MAX_SHADER_TEX_UNITS];
+    uint32_t  tex_units_saved;
+} saved_gl_state_t;
+
+static void gl_state_save(saved_gl_state_t *st, uint32_t tex_units) {
+    memset(st, 0, sizeof(*st));
+    glGetIntegerv(GL_CURRENT_PROGRAM, &st->program);
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &st->fbo);
+    glGetIntegerv(GL_VIEWPORT, st->viewport);
+    st->scissor = glIsEnabled(GL_SCISSOR_TEST);
+    st->blend   = glIsEnabled(GL_BLEND);
+    st->cull    = glIsEnabled(GL_CULL_FACE);
+    st->depth   = glIsEnabled(GL_DEPTH_TEST);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &st->active_tex);
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &st->array_buf);
+    glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &st->attrib0_enabled);
+
+    if (tex_units > MAX_SHADER_TEX_UNITS) tex_units = MAX_SHADER_TEX_UNITS;
+    st->tex_units_saved = tex_units;
+    for (uint32_t u = 0; u < tex_units; u++) {
+        glActiveTexture((GLenum)(GL_TEXTURE0 + u));
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &st->tex_bindings[u]);
+    }
+}
+
+static void gl_state_restore(const saved_gl_state_t *st) {
+    for (uint32_t u = 0; u < st->tex_units_saved; u++) {
+        glActiveTexture((GLenum)(GL_TEXTURE0 + u));
+        glBindTexture(GL_TEXTURE_2D, (GLuint)st->tex_bindings[u]);
+    }
+    glActiveTexture((GLenum)st->active_tex);
+    if (st->attrib0_enabled) {
+        glEnableVertexAttribArray(0);
+    } else {
+        glDisableVertexAttribArray(0);
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, (GLuint)st->array_buf);
+    if (st->scissor) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST);
+    if (st->blend)   glEnable(GL_BLEND);        else glDisable(GL_BLEND);
+    if (st->cull)    glEnable(GL_CULL_FACE);    else glDisable(GL_CULL_FACE);
+    if (st->depth)   glEnable(GL_DEPTH_TEST);   else glDisable(GL_DEPTH_TEST);
+    glViewport(st->viewport[0], st->viewport[1], st->viewport[2], st->viewport[3]);
+    glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)st->fbo);
+    glUseProgram((GLuint)st->program);
+}
+
+/* --------------------------------------------------------------------------
+ * Shader Compilation & Program Lookup (Tier 0 wlr_thread only)
+ * -------------------------------------------------------------------------- */
+static struct hal_shader_slot *find_shader(hal_ctx_t *ctx, hal_handle_t h) {
+    uint32_t idx = handle_index(h);
+    if (idx >= MAX_SHADERS) return NULL;
+    struct hal_shader_slot *slot = &ctx->shaders[idx];
+    if (!slot->in_use || slot->gen != handle_gen(h)) return NULL;
+    return slot;
+}
+
+static GLuint compile_stage(GLenum stage, const char *src, char *err_buf, uint32_t err_cap) {
+    GLuint sh = glCreateShader(stage);
+    if (sh == 0) {
+        write_err(err_buf, err_cap, "glCreateShader failed");
+        return 0;
+    }
+    glShaderSource(sh, 1, &src, NULL);
+    glCompileShader(sh);
+    GLint ok = GL_FALSE;
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    if (ok != GL_TRUE) {
+        if (err_buf && err_cap > 0) {
+            GLsizei written = 0;
+            glGetShaderInfoLog(sh, (GLsizei)err_cap, &written, err_buf);
+            if (written == 0) {
+                write_err(err_buf, err_cap,
+                          stage == GL_VERTEX_SHADER ? "vertex shader compile failed"
+                                                    : "fragment shader compile failed");
+            }
+        }
+        glDeleteShader(sh);
+        return 0;
+    }
+    return sh;
+}
+
+static GLuint compile_program_on_current_ctx(const char *frag_glsl,
+                                             char *err_buf, uint32_t err_cap) {
+    const char *vert_src = frag_wants_es300(frag_glsl) ? k_vert_es300 : k_vert_es100;
+    GLuint vs = compile_stage(GL_VERTEX_SHADER, vert_src, err_buf, err_cap);
+    if (vs == 0) return 0;
+    GLuint fs = compile_stage(GL_FRAGMENT_SHADER, frag_glsl, err_buf, err_cap);
+    if (fs == 0) {
+        glDeleteShader(vs);
+        return 0;
+    }
+    GLuint prog = glCreateProgram();
+    if (prog == 0) {
+        glDeleteShader(vs);
+        glDeleteShader(fs);
+        write_err(err_buf, err_cap, "glCreateProgram failed");
+        return 0;
+    }
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glBindAttribLocation(prog, 0, "a_pos");
+    glLinkProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+
+    GLint linked = GL_FALSE;
+    glGetProgramiv(prog, GL_LINK_STATUS, &linked);
+    if (linked != GL_TRUE) {
+        if (err_buf && err_cap > 0) {
+            GLsizei written = 0;
+            glGetProgramInfoLog(prog, (GLsizei)err_cap, &written, err_buf);
+            if (written == 0) {
+                write_err(err_buf, err_cap, "shader program link failed");
+            }
+        }
+        glDeleteProgram(prog);
+        return 0;
+    }
+    write_err(err_buf, err_cap, "");
+    return prog;
+}
+
+static struct wlr_buffer *alloc_gpu_buffer(hal_ctx_t *ctx, uint32_t width, uint32_t height,
+                                           EGLDisplay dpy, EGLContext egl_ctx) {
+    if (!ctx->allocator || !ctx->renderer) return NULL;
+    const struct wlr_drm_format_set *fmts =
+        wlr_renderer_get_texture_formats(ctx->renderer, ctx->allocator->buffer_caps);
+    const uint32_t try_fourccs[2] = { DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888 };
+
+    for (int i = 0; i < 2; i++) {
+        const struct wlr_drm_format *fmt =
+            fmts ? wlr_drm_format_set_get(fmts, try_fourccs[i]) : NULL;
+        if (!fmt) continue;
+        struct wlr_buffer *buf =
+            wlr_allocator_create_buffer(ctx->allocator, (int)width, (int)height, fmt);
+        if (!buf) continue;
+        saved_egl_ctx_t saved;
+        GLuint fbo = 0;
+        if (egl_enter(dpy, egl_ctx, &saved)) {
+            fbo = wlr_gles2_renderer_get_buffer_fbo(ctx->renderer, buf);
+            egl_leave(dpy, &saved);
+        }
+        if (fbo != 0) return buf;
+        wlr_buffer_drop(buf);
+    }
+
+    uint64_t fallback_mods[2] = { DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID };
+    for (int i = 0; i < 2; i++) {
+        struct wlr_drm_format fallback = {
+            .format = try_fourccs[i],
+            .len = 2,
+            .capacity = 2,
+            .modifiers = fallback_mods,
+        };
+        struct wlr_buffer *buf =
+            wlr_allocator_create_buffer(ctx->allocator, (int)width, (int)height, &fallback);
+        if (!buf) continue;
+        saved_egl_ctx_t saved;
+        GLuint fbo = 0;
+        if (egl_enter(dpy, egl_ctx, &saved)) {
+            fbo = wlr_gles2_renderer_get_buffer_fbo(ctx->renderer, buf);
+            egl_leave(dpy, &saved);
+        }
+        if (fbo != 0) return buf;
+        wlr_buffer_drop(buf);
+    }
+    return NULL;
+}
+
+/* --------------------------------------------------------------------------
+ * Tier 0 Request Implementations (always run on wlr_thread)
+ * -------------------------------------------------------------------------- */
+static void exec_shader_create(hal_ctx_t *ctx, struct hal_shader_req *req) {
+    req->out_handle = HAL_HANDLE_NULL;
+    if (!req->frag_glsl || !req->frag_glsl[0]) {
+        write_err(req->err_buf, req->err_cap, "Empty fragment shader source");
+        return;
+    }
+    EGLDisplay dpy = EGL_NO_DISPLAY;
+    EGLContext egl_ctx = EGL_NO_CONTEXT;
+    if (!wlr_shader_get_egl(ctx, &dpy, &egl_ctx)) {
+        write_err(req->err_buf, req->err_cap, "wlroots GLES2 EGL context unavailable");
+        return;
+    }
+
+    int free_idx = -1;
+    for (uint32_t i = 0; i < MAX_SHADERS; i++) {
+        if (!ctx->shaders[i].in_use) {
+            free_idx = (int)i;
+            break;
+        }
+    }
+    if (free_idx < 0) {
+        write_err(req->err_buf, req->err_cap, "Maximum Tier 0 shader slots exhausted");
+        return;
+    }
+
+    saved_egl_ctx_t saved;
+    if (!egl_enter(dpy, egl_ctx, &saved)) {
+        write_err(req->err_buf, req->err_cap, "eglMakeCurrent failed on wlroots EGL context");
+        return;
+    }
+    GLuint prog = compile_program_on_current_ctx(req->frag_glsl, req->err_buf, req->err_cap);
+    GLint loc_res = prog ? glGetUniformLocation(prog, "u_resolution") : -1;
+    GLint loc_time = prog ? glGetUniformLocation(prog, "u_time") : -1;
+    GLint loc_scale = prog ? glGetUniformLocation(prog, "u_scale") : -1;
+    egl_leave(dpy, &saved);
+
+    if (prog == 0) return;
+
+    struct hal_shader_slot *slot = &ctx->shaders[free_idx];
+    slot->in_use = true;
+    slot->gen++;
+    slot->handle = make_handle(slot->gen, (uint32_t)free_idx);
+    slot->program = (uint32_t)prog;
+    slot->u_resolution = (int32_t)loc_res;
+    slot->u_time = (int32_t)loc_time;
+    slot->u_scale = (int32_t)loc_scale;
+    req->out_handle = slot->handle;
+}
+
+static void exec_shader_destroy(hal_ctx_t *ctx, struct hal_shader_req *req) {
+    struct hal_shader_slot *slot = find_shader(ctx, req->shader_id);
+    if (!slot) return;
+    GLuint prog = (GLuint)slot->program;
+    slot->program = 0;
+    slot->in_use = false;
+    slot->handle = HAL_HANDLE_NULL;
+    if (prog != 0) {
+        EGLDisplay dpy = EGL_NO_DISPLAY;
+        EGLContext egl_ctx = EGL_NO_CONTEXT;
+        if (wlr_shader_get_egl(ctx, &dpy, &egl_ctx)) {
+            saved_egl_ctx_t saved;
+            if (egl_enter(dpy, egl_ctx, &saved)) {
+                glDeleteProgram(prog);
+                egl_leave(dpy, &saved);
+            }
+        }
+    }
+}
+
+static void exec_shader_target_create(hal_ctx_t *ctx, struct hal_shader_req *req) {
+    req->out_handle = HAL_HANDLE_NULL;
+    if (req->width == 0 || req->height == 0 ||
+        req->width > MAX_SHADER_TARGET_DIM || req->height > MAX_SHADER_TARGET_DIM) {
+        return;
+    }
+    EGLDisplay dpy = EGL_NO_DISPLAY;
+    EGLContext egl_ctx = EGL_NO_CONTEXT;
+    if (!wlr_shader_get_egl(ctx, &dpy, &egl_ctx)) return;
+
+    struct wlr_buffer *b0 = alloc_gpu_buffer(ctx, req->width, req->height, dpy, egl_ctx);
+    if (!b0) return;
+    struct wlr_buffer *b1 = alloc_gpu_buffer(ctx, req->width, req->height, dpy, egl_ctx);
+    if (!b1) {
+        wlr_buffer_drop(b0);
+        return;
+    }
+
+    hal_handle_t h = HAL_HANDLE_NULL;
+    pthread_mutex_lock(&ctx->tex_lock);
+    for (uint32_t i = 0; i < MAX_TEXTURES; i++) {
+        struct hal_texture_slot *s = &ctx->textures[i];
+        if (!s->in_use && !s->pending_destroy) {
+            s->in_use = true;
+            s->pending_destroy = false;
+            s->gen++;
+            s->handle = make_handle(s->gen, i);
+            s->width = req->width;
+            s->height = req->height;
+            s->format = HAL_TEX_FMT_BGRA8888_PREMUL;
+            s->argb_pixels = NULL;
+            s->wlr_buf = NULL;
+            s->wlr_bufs[0] = NULL;
+            s->wlr_bufs[1] = NULL;
+            s->active_buf = 0;
+            s->buf_dirty[0] = false;
+            s->buf_dirty[1] = false;
+            s->dirty = false;
+            s->dirty_box_valid = false;
+            s->is_gpu_target = true;
+            s->gpu_bufs[0] = b0;
+            s->gpu_bufs[1] = b1;
+            s->gpu_active = 0;
+            s->gpu_current_buf = b0;
+            s->gpu_dirty = false;
+            h = s->handle;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&ctx->tex_lock);
+
+    if (h == HAL_HANDLE_NULL) {
+        wlr_buffer_drop(b0);
+        wlr_buffer_drop(b1);
+        return;
+    }
+    req->out_handle = h;
+}
+
+static void exec_shader_render(hal_ctx_t *ctx, struct hal_shader_req *req) {
+    req->out_rc = -1;
+    struct hal_shader_slot *ss = find_shader(ctx, req->shader_id);
+    if (!ss || ss->program == 0 || ctx->shader_quad_vbo == 0) return;
+
+    struct wlr_buffer *dst_buf = NULL;
+    uint32_t width = 0, height = 0;
+    int next_idx = 0;
+
+    pthread_mutex_lock(&ctx->tex_lock);
+    uint32_t tidx = handle_index(req->target_tex_id);
+    if (tidx < MAX_TEXTURES) {
+        struct hal_texture_slot *ts = &ctx->textures[tidx];
+        if (ts->in_use && !ts->pending_destroy &&
+            ts->gen == handle_gen(req->target_tex_id) &&
+            ts->is_gpu_target && ts->gpu_bufs[0] && ts->gpu_bufs[1]) {
+            next_idx = 1 - ts->gpu_active;
+            dst_buf = ts->gpu_bufs[next_idx];
+            width = ts->width;
+            height = ts->height;
+        }
+    }
+    pthread_mutex_unlock(&ctx->tex_lock);
+    if (!dst_buf || width == 0 || height == 0) return;
+
+    /* Pre-resolve any HAL_UNIFORM_TEX sampler inputs outside our eglMakeCurrent so
+     * wlroots' wlr_texture_from_buffer manages its own EGL save/restore cleanly. */
+    struct wlr_texture *tmp_textures[MAX_SHADER_TEX_UNITS];
+    GLuint tex_gl_ids[MAX_SHADER_TEX_UNITS];
+    GLenum tex_gl_targets[MAX_SHADER_TEX_UNITS];
+    uint32_t tex_uniform_map[MAX_SHADER_TEX_UNITS];
+    uint32_t n_tex = 0;
+    memset(tmp_textures, 0, sizeof(tmp_textures));
+
+    if (req->uniforms && req->uniform_count > 0) {
+        for (uint32_t i = 0; i < req->uniform_count && n_tex < MAX_SHADER_TEX_UNITS; i++) {
+            const hal_shader_uniform_t *u = &req->uniforms[i];
+            if (u->kind != HAL_UNIFORM_TEX || !u->name || !u->name[0]) continue;
+            struct wlr_buffer *src_buf = hal_priv_find_texture_buffer(ctx, u->v.tex_handle);
+            if (!src_buf) continue;
+            struct wlr_texture *tex = wlr_texture_from_buffer(ctx->renderer, src_buf);
+            if (!tex) continue;
+            if (!wlr_texture_is_gles2(tex)) {
+                wlr_texture_destroy(tex);
+                continue;
+            }
+            struct wlr_gles2_texture_attribs attribs;
+            memset(&attribs, 0, sizeof(attribs));
+            wlr_gles2_texture_get_attribs(tex, &attribs);
+            if (attribs.tex == 0 || attribs.target != GL_TEXTURE_2D) {
+                wlr_texture_destroy(tex);
+                continue;
+            }
+            tmp_textures[n_tex] = tex;
+            tex_gl_ids[n_tex] = attribs.tex;
+            tex_gl_targets[n_tex] = attribs.target;
+            tex_uniform_map[n_tex] = i;
+            n_tex++;
+        }
+    }
+
+    EGLDisplay dpy = EGL_NO_DISPLAY;
+    EGLContext egl_ctx = EGL_NO_CONTEXT;
+    if (!wlr_shader_get_egl(ctx, &dpy, &egl_ctx)) {
+        for (uint32_t k = 0; k < n_tex; k++) wlr_texture_destroy(tmp_textures[k]);
+        return;
+    }
+
+    saved_egl_ctx_t saved_egl;
+    if (!egl_enter(dpy, egl_ctx, &saved_egl)) {
+        for (uint32_t k = 0; k < n_tex; k++) wlr_texture_destroy(tmp_textures[k]);
+        return;
+    }
+
+    GLuint fbo = wlr_gles2_renderer_get_buffer_fbo(ctx->renderer, dst_buf);
+    if (fbo == 0) {
+        egl_leave(dpy, &saved_egl);
+        for (uint32_t k = 0; k < n_tex; k++) wlr_texture_destroy(tmp_textures[k]);
+        return;
+    }
+
+    saved_gl_state_t gl_st;
+    gl_state_save(&gl_st, n_tex);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glViewport(0, 0, (GLsizei)width, (GLsizei)height);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_DEPTH_TEST);
+
+    glUseProgram((GLuint)ss->program);
+    if (ss->u_resolution >= 0) glUniform2f(ss->u_resolution, (float)width, (float)height);
+    if (ss->u_time >= 0)       glUniform1f(ss->u_time, req->time_sec);
+    if (ss->u_scale >= 0)      glUniform1f(ss->u_scale, req->scale);
+
+    if (req->uniforms && req->uniform_count > 0) {
+        for (uint32_t i = 0; i < req->uniform_count; i++) {
+            const hal_shader_uniform_t *u = &req->uniforms[i];
+            if (!u->name || !u->name[0]) continue;
+            if (u->kind == HAL_UNIFORM_TEX) continue;
+            GLint loc = glGetUniformLocation((GLuint)ss->program, u->name);
+            if (loc < 0) continue;
+            switch (u->kind) {
+            case HAL_UNIFORM_FLOAT:
+                glUniform1f(loc, u->v.f[0]);
+                break;
+            case HAL_UNIFORM_INT:
+                glUniform1i(loc, u->v.i[0]);
+                break;
+            case HAL_UNIFORM_VEC2:
+                glUniform2f(loc, u->v.f[0], u->v.f[1]);
+                break;
+            case HAL_UNIFORM_VEC3:
+                glUniform3f(loc, u->v.f[0], u->v.f[1], u->v.f[2]);
+                break;
+            case HAL_UNIFORM_VEC4:
+                glUniform4f(loc, u->v.f[0], u->v.f[1], u->v.f[2], u->v.f[3]);
+                break;
+            default:
+                break;
+            }
+        }
+    }
+
+    for (uint32_t k = 0; k < n_tex; k++) {
+        const hal_shader_uniform_t *u = &req->uniforms[tex_uniform_map[k]];
+        GLint loc = glGetUniformLocation((GLuint)ss->program, u->name);
+        if (loc < 0) continue;
+        glActiveTexture((GLenum)(GL_TEXTURE0 + k));
+        glBindTexture(tex_gl_targets[k], tex_gl_ids[k]);
+        glUniform1i(loc, (GLint)k);
+    }
+
+    glBindBuffer(GL_ARRAY_BUFFER, (GLuint)ctx->shader_quad_vbo);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, (const void *)0);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glFlush();
+
+    gl_state_restore(&gl_st);
+    egl_leave(dpy, &saved_egl);
+
+    for (uint32_t k = 0; k < n_tex; k++) {
+        wlr_texture_destroy(tmp_textures[k]);
+    }
+
+    bool swapped = false;
+    pthread_mutex_lock(&ctx->tex_lock);
+    if (tidx < MAX_TEXTURES) {
+        struct hal_texture_slot *ts = &ctx->textures[tidx];
+        if (ts->in_use && !ts->pending_destroy &&
+            ts->gen == handle_gen(req->target_tex_id) &&
+            ts->is_gpu_target) {
+            ts->gpu_active = next_idx;
+            ts->gpu_current_buf = dst_buf;
+            ts->gpu_dirty = true;
+            swapped = true;
+        }
+    }
+    pthread_mutex_unlock(&ctx->tex_lock);
+
+    if (swapped) {
+        atomic_store_explicit(&ctx->tex_refresh_pending, true, memory_order_release);
+        req->out_rc = 0;
+    }
+}
+
+static void exec_req_on_wlr_thread(hal_ctx_t *ctx, struct hal_shader_req *req) {
+    switch (req->op) {
+    case SHADER_OP_CREATE:
+        exec_shader_create(ctx, req);
+        break;
+    case SHADER_OP_DESTROY:
+        exec_shader_destroy(ctx, req);
+        break;
+    case SHADER_OP_TARGET_CREATE:
+        exec_shader_target_create(ctx, req);
+        break;
+    case SHADER_OP_RENDER:
+        exec_shader_render(ctx, req);
+        break;
+    default:
+        break;
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * Tier 0 Lifecycle Hooks (called from c/hal_wlroots.c on wlr_thread)
+ * -------------------------------------------------------------------------- */
+void hal_priv_shader_init(hal_ctx_t *ctx) {
+    if (!ctx) return;
+    atomic_store_explicit(&ctx->shader_supported, false, memory_order_release);
+    ctx->shader_quad_vbo = 0;
+    ctx->shader_gles3 = false;
+
+    EGLDisplay dpy = EGL_NO_DISPLAY;
+    EGLContext egl_ctx = EGL_NO_CONTEXT;
+    if (!wlr_shader_get_egl(ctx, &dpy, &egl_ctx)) {
+        return;
+    }
+
+    saved_egl_ctx_t saved;
+    if (!egl_enter(dpy, egl_ctx, &saved)) {
+        return;
+    }
+
+    const char *ver = (const char *)glGetString(GL_VERSION);
+    if (ver && strstr(ver, "OpenGL ES 3.") != NULL) {
+        ctx->shader_gles3 = true;
+    }
+
+    GLint prev_vbo = 0;
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev_vbo);
+    GLuint vbo = 0;
+    glGenBuffers(1, &vbo);
+    if (vbo != 0) {
+        glBindBuffer(GL_ARRAY_BUFFER, vbo);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(k_fullscreen_tri), k_fullscreen_tri, GL_STATIC_DRAW);
+        glBindBuffer(GL_ARRAY_BUFFER, (GLuint)prev_vbo);
+        ctx->shader_quad_vbo = (uint32_t)vbo;
+    }
+
+    egl_leave(dpy, &saved);
+
+    if (ctx->shader_quad_vbo != 0) {
+        atomic_store_explicit(&ctx->shader_supported, true, memory_order_release);
+    }
+}
+
+void hal_priv_shader_service(hal_ctx_t *ctx) {
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->shader_lock);
+    struct hal_shader_req *req = ctx->shader_req;
+    pthread_mutex_unlock(&ctx->shader_lock);
+    if (!req) return;
+
+    exec_req_on_wlr_thread(ctx, req);
+
+    pthread_mutex_lock(&ctx->shader_lock);
+    if (ctx->shader_req == req) {
+        ctx->shader_req = NULL;
+    }
+    pthread_cond_broadcast(&ctx->shader_cond);
+    pthread_mutex_unlock(&ctx->shader_lock);
+}
+
+void hal_priv_shader_cleanup(hal_ctx_t *ctx) {
+    if (!ctx) return;
+    atomic_store_explicit(&ctx->shader_supported, false, memory_order_release);
+
+    EGLDisplay dpy = EGL_NO_DISPLAY;
+    EGLContext egl_ctx = EGL_NO_CONTEXT;
+    bool have_egl = wlr_shader_get_egl(ctx, &dpy, &egl_ctx);
+    saved_egl_ctx_t saved;
+    bool entered = have_egl && egl_enter(dpy, egl_ctx, &saved);
+
+    for (uint32_t i = 0; i < MAX_SHADERS; i++) {
+        if (ctx->shaders[i].in_use && ctx->shaders[i].program != 0) {
+            if (entered) {
+                glDeleteProgram((GLuint)ctx->shaders[i].program);
+            }
+            ctx->shaders[i].program = 0;
+        }
+        ctx->shaders[i].in_use = false;
+        ctx->shaders[i].handle = HAL_HANDLE_NULL;
+    }
+    if (ctx->shader_quad_vbo != 0) {
+        if (entered) {
+            GLuint vbo = (GLuint)ctx->shader_quad_vbo;
+            glDeleteBuffers(1, &vbo);
+        }
+        ctx->shader_quad_vbo = 0;
+    }
+
+    if (entered) {
+        egl_leave(dpy, &saved);
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * Synchronous Cross-Thread Request Submission (Tier 1 -> Tier 0 wlr_thread)
+ * -------------------------------------------------------------------------- */
+static bool shader_submit_req(hal_ctx_t *ctx, struct hal_shader_req *req) {
+    if (!ctx || !atomic_load_explicit(&ctx->shader_supported, memory_order_acquire)) {
+        return false;
+    }
+    if (ctx->thread_started && pthread_equal(pthread_self(), ctx->wlr_thread)) {
+        exec_req_on_wlr_thread(ctx, req);
+        return true;
+    }
+    pthread_mutex_lock(&ctx->shader_lock);
+    while (ctx->shader_online && ctx->shader_req != NULL) {
+        pthread_cond_wait(&ctx->shader_cond, &ctx->shader_lock);
+    }
+    if (!ctx->shader_online) {
+        pthread_mutex_unlock(&ctx->shader_lock);
+        return false;
+    }
+    ctx->shader_req = req;
+    hal_priv_signal_ctrl(ctx);
+    while (ctx->shader_req == req) {
+        pthread_cond_wait(&ctx->shader_cond, &ctx->shader_lock);
+    }
+    pthread_mutex_unlock(&ctx->shader_lock);
+    return true;
+}
+
+/* --------------------------------------------------------------------------
+ * Public C11 HAL Shader ABI Entrypoints (c/hal.h)
+ * -------------------------------------------------------------------------- */
+int hal_shader_supported(hal_ctx_t *ctx) {
+    if (!ctx) return 0;
+    return atomic_load_explicit(&ctx->shader_supported, memory_order_acquire) ? 1 : 0;
+}
+
+hal_handle_t hal_shader_create(hal_ctx_t *ctx, const char *frag_glsl,
+                               char *err_buf, uint32_t err_cap) {
+    if (!ctx) {
+        write_err(err_buf, err_cap, "NULL HAL context");
+        return HAL_HANDLE_NULL;
+    }
+    if (!hal_shader_supported(ctx)) {
+        write_err(err_buf, err_cap, "GPU shader pipeline requires wlroots GLES2 renderer");
+        return HAL_HANDLE_NULL;
+    }
+    struct hal_shader_req req;
+    memset(&req, 0, sizeof(req));
+    req.op = SHADER_OP_CREATE;
+    req.frag_glsl = frag_glsl;
+    req.err_buf = err_buf;
+    req.err_cap = err_cap;
+    req.out_handle = HAL_HANDLE_NULL;
+    if (!shader_submit_req(ctx, &req)) {
+        write_err(err_buf, err_cap, "Tier 0 shader pipeline offline");
+        return HAL_HANDLE_NULL;
+    }
+    return req.out_handle;
+}
+
+void hal_shader_destroy(hal_ctx_t *ctx, hal_handle_t shader_id) {
+    if (!ctx || shader_id == HAL_HANDLE_NULL || !hal_shader_supported(ctx)) return;
+    struct hal_shader_req req;
+    memset(&req, 0, sizeof(req));
+    req.op = SHADER_OP_DESTROY;
+    req.shader_id = shader_id;
+    shader_submit_req(ctx, &req);
+}
+
+hal_handle_t hal_shader_target_create(hal_ctx_t *ctx, uint32_t width, uint32_t height) {
+    if (!ctx || width == 0 || height == 0 || !hal_shader_supported(ctx)) {
+        return HAL_HANDLE_NULL;
+    }
+    struct hal_shader_req req;
+    memset(&req, 0, sizeof(req));
+    req.op = SHADER_OP_TARGET_CREATE;
+    req.width = width;
+    req.height = height;
+    req.out_handle = HAL_HANDLE_NULL;
+    if (!shader_submit_req(ctx, &req)) return HAL_HANDLE_NULL;
+    return req.out_handle;
+}
+
+int hal_shader_render(hal_ctx_t *ctx, hal_handle_t shader_id,
+                      hal_handle_t target_tex_id,
+                      float time_sec, float scale,
+                      const hal_shader_uniform_t *uniforms, uint32_t uniform_count) {
+    if (!ctx || shader_id == HAL_HANDLE_NULL || target_tex_id == HAL_HANDLE_NULL ||
+        !hal_shader_supported(ctx)) {
+        return -1;
+    }
+    if (uniform_count > 0 && !uniforms) return -1;
+    struct hal_shader_req req;
+    memset(&req, 0, sizeof(req));
+    req.op = SHADER_OP_RENDER;
+    req.shader_id = shader_id;
+    req.target_tex_id = target_tex_id;
+    req.time_sec = time_sec;
+    req.scale = scale;
+    req.uniforms = uniforms;
+    req.uniform_count = uniform_count;
+    req.out_rc = -1;
+    if (!shader_submit_req(ctx, &req)) return -1;
+    return req.out_rc;
+}

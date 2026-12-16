@@ -37,7 +37,8 @@
   log-rows-lbl
   notes-dir-input
   glish-path-input
-  logd-socket-input)
+  logd-socket-input
+  backdrop-shader-btn)
 
 (defvar *settings-states* (make-hash-table :test #'eq :weakness :key))
 (defun %get-settings-state (app) (gethash app *settings-states*))
@@ -265,6 +266,10 @@
           (let ((sp (effective-logd-socket-path)))
             (unless (equal sp (ui-value (settings-state-logd-socket-input st)))
               (setf (ui-value (settings-state-logd-socket-input st)) sp))))
+        (when (settings-state-backdrop-shader-btn st)
+          (let ((lbl (%backdrop-shader-display-label)))
+            (unless (equal lbl (ui-label-text (settings-state-backdrop-shader-btn st)))
+              (setf (ui-label-text (settings-state-backdrop-shader-btn st)) lbl))))
         (let ((cat (settings-state-category st)))
           (dolist (pair (settings-state-sections st))
             (setf (ui-visible-p (cdr pair))
@@ -416,6 +421,15 @@
                    (lambda () (eq (setting-value :active-theme) key))
                    (lambda () (generix.theme:switch-theme key))
                    hint))))
+
+(defun %backdrop-shader-display-label ()
+  "Return a concise label for the currently active :BACKDROP-SHADER setting."
+  (let* ((key (%safe-setting-value :backdrop-shader nil))
+         (sh (and key (gx.shader:find-shader key))))
+    (cond
+      (sh (gx.shader:shader-title sh))
+      (key (substitute #\Space #\- (string-capitalize (symbol-name key))))
+      (t "Classic (Off)"))))
 
 (defun %build-theme-choice-rows (app)
   "Build grouped, overflow-free theme selector rows covering all registered themes."
@@ -685,6 +699,15 @@
                                                (status app "Workbench MCP stopped")))
                                            :id :set-mcp-stop)))))
                        ;; 5. Theme, Motion & Sound section
+                       (backdrop-shader-btn
+                         (control app 'ui-button :set-backdrop-shader-cycle
+                                  :label (%backdrop-shader-display-label)
+                                  :min-w 156
+                                  :hint "Cycle CL -> GLSL procedural desktop backdrop shaders (or Classic canvas)"
+                                  :on-click (lambda ()
+                                              (invoke-command 'generix.session:cycle-backdrop-shader nil)
+                                              (%refresh-settings-ui app)
+                                              (generix.jewel:jewel-sound :click))))
                        (theme-card
                          (make-instance 'settings-section-card :id :settings-sec-theme
                            :title "Theme, Motion & Sound" :accent #xD94E5EFF
@@ -694,6 +717,12 @@
                                                     "Live desktop themes, Chroma Lithograph, chrome finish, springs & audio"))
                             (%build-theme-choice-rows app)
                             (list
+                             (%setting-row "Shader Backdrop"
+                               backdrop-shader-btn
+                               (button "PLAYGROUND"
+                                       (lambda () (select-mode app :shaders))
+                                       :id :set-backdrop-shader-open
+                                       :hint "Open the live CL -> GLSL Shader Playground (Ctrl+8)"))
                              (%setting-row "Window Titlebars"
                                (%choice-btn app :set-window-titlebars-show "Show"
                                             (lambda () (not (null (%safe-setting-value :show-window-titlebars t))))
@@ -820,7 +849,8 @@
                         (settings-state-log-rows-lbl st) log-rows-lbl
                         (settings-state-notes-dir-input st) notes-dir-in
                         (settings-state-glish-path-input st) glish-in
-                        (settings-state-logd-socket-input st) logd-in)
+                        (settings-state-logd-socket-input st) logd-in
+                        (settings-state-backdrop-shader-btn st) backdrop-shader-btn)
                   (%refresh-settings-ui app)
                   (make-instance 'ui-vstack :padding 0 :gap 4 :weight 1
                     :children (list cat-bar scroll)))))))))))
