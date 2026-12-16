@@ -3174,13 +3174,24 @@ Returns a list of (START END SLICE) triples where indices are into TEXT."
 ;;; 9. Inline Fuzzy Finder Overlay for Side2 Threads / Chats (0 B idle)
 ;;; ---------------------------------------------------------------------------
 
-(defparameter *side2-finder-max-rows* 8
+(defparameter *side2-finder-max-rows* 10
   "Maximum visible result rows in the inline Side2 fuzzy finder.")
+
+(defparameter *side2-finder-filters*
+  '((:all   "ALL"       "All items")
+    (:agent "AGENTS @"  "AI agents (@)")
+    (:shell "SHELLS $"  "Shells ($)")
+    (:tab   "TABS #"    "Tabs (#)")
+    (:space "SPACES /"  "Spaces (/)")
+    (:host  "HOSTS :"   "Fleet hosts (:)"))
+  "Ordered category filter specs for the Side2 Mission Control fuzzy finder.")
 
 (defclass side2-finder-panel (ui-vstack)
   ((owner-app      :initarg :owner-app :reader finder-panel-app)
    (candidates     :initform nil :accessor finder-panel-candidates)
    (selected-index :initform 0   :accessor finder-panel-selected-index)
+   (active-filter  :initform :all :accessor finder-panel-filter)
+   (total-count    :initform 0   :accessor finder-panel-total-count)
    (prev-focus     :initform nil :accessor finder-panel-prev-focus))
   (:default-initargs :padding 6 :gap 4 :visible-p nil)
   (:documentation "Hidden-by-default inline fuzzy finder overlay sitting above :TABS (0 B idle when closed)."))
@@ -3201,10 +3212,10 @@ Returns a list of (START END SLICE) triples where indices are into TEXT."
 (defclass side2-finder-input (ui-text-input)
   ((owner-app   :initarg :owner-app :reader finder-input-app)
    (placeholder :initarg :placeholder
-                :initform "Find chat / agent… (Up/Down, Enter jump, Esc close)"
+                :initform "Find agent, shell, tab, space, host… (@ $ # / : filters, Tab category, Enter jump)"
                 :reader finder-input-placeholder))
   (:default-initargs :value "" :font :ui :weight 1 :min-w 120)
-  (:documentation "Search input for the inline Side2 thread fuzzy finder."))
+  (:documentation "Search input for the inline Side2 universal fuzzy finder."))
 
 (defmethod ui-render :after ((n side2-finder-input) c theme root)
   (when (zerop (length (ui-value n)))
@@ -3220,27 +3231,50 @@ Returns a list of (START END SLICE) triples where indices are into TEXT."
 (defclass side2-finder-row (ui-node)
   ((owner-panel :initarg :owner-panel :reader finder-row-panel)
    (row-index   :initarg :row-index   :initform 0 :reader finder-row-index)
+   (kind        :initarg :kind        :initform :agent :reader finder-row-kind)
+   (object      :initarg :object      :initform nil :reader finder-row-object)
    (terminal    :initarg :terminal    :initform nil :reader finder-row-terminal)
+   (candidate   :initarg :candidate   :initform nil :reader finder-row-candidate)
+   (badge       :initarg :badge       :initform "" :reader finder-row-badge)
    (name        :initarg :name        :initform "" :reader finder-row-name)
    (subtitle    :initarg :subtitle    :initform "" :reader finder-row-subtitle)
    (status      :initarg :status      :initform nil :reader finder-row-status)
+   (badge-w     :initform 36          :accessor finder-row-badge-w)
    (name-w      :initform 40          :accessor finder-row-name-w)
    (cached-gen  :initform nil         :accessor finder-row-cached-gen))
   (:default-initargs :min-w 120 :min-h 26)
   (:documentation "Clickable candidate row inside :SIDE2-FINDER-RESULTS (0 B render)."))
 
 (defmethod ui-pointer-action ((n side2-finder-row) (button (eql 272)))
-  (declare (ignore n))
-  (values :activate "Jump to chat / terminal"))
+  (values :activate
+          (case (finder-row-kind n)
+            (:tab   "Jump to tab")
+            (:space "Jump to space")
+            (:host  "Jump to fleet host")
+            (:shell "Jump to shell")
+            (otherwise "Jump to agent / terminal"))))
 
 (defmethod ui-measure ((n side2-finder-row) w h)
   (declare (ignore h))
   (values (max 120 (if (integerp w) w 240)) (max 26 (ui-control-height))))
 
+(defun %finder-kind-badge-color (kind theme)
+  "Return RGBA accent color for finder row KIND badge (0 B)."
+  (case kind
+    (:agent (%chat-color theme :finder-accent))
+    (:shell (theme-ok-fg theme))
+    (:tab   (theme-warn-fg theme))
+    (:space (theme-syn-kw theme))
+    (:host  (theme-syn-num theme))
+    (otherwise (theme-muted-fg theme))))
+
 (defmethod ui-render ((n side2-finder-row) c theme root)
   (let ((gen (theme-generation)))
     (unless (eql gen (finder-row-cached-gen n))
-      (setf (finder-row-name-w n) (measure-text (finder-row-name n) :font :ui-bold)
+      (setf (finder-row-badge-w n) (if (plusp (length (finder-row-badge n)))
+                                       (measure-text (finder-row-badge n) :font :mono-small)
+                                       0)
+            (finder-row-name-w n) (measure-text (finder-row-name n) :font :ui-bold)
             (finder-row-cached-gen n) gen)))
   (let* ((x (ui-draw-x n root))
          (y (ui-draw-y n root))
@@ -3251,6 +3285,8 @@ Returns a list of (START END SLICE) triples where indices are into TEXT."
          (hovered (eq n (ui-hovered-node root)))
          (dot (finder-row-status n))
          (glyph (when dot (side2-status-glyph dot)))
+         (badge (finder-row-badge n))
+         (badge-w (finder-row-badge-w n))
          (name (finder-row-name n))
          (sub (finder-row-subtitle n))
          (ty (+ y (max 2 (floor (- h (+ 2 generix.canvas:*ui-font-size*)) 2))))
@@ -3265,7 +3301,17 @@ Returns a list of (START END SLICE) triples where indices are into TEXT."
     (with-widget-clip (c x y w h)
       (when glyph
         (canvas-draw-text c glyph cx ty (%dot-color dot theme nil) :font :mono-small)
-        (incf cx 16))
+        (incf cx 15))
+      (when (plusp (length badge))
+        (let* ((bw (+ badge-w 10))
+               (bh (max 16 (- h 8)))
+               (by (+ y (floor (- h bh) 2)))
+               (bcol (%finder-kind-badge-color (finder-row-kind n) theme)))
+          (canvas-stroke-rect c cx by bw bh 1 bcol)
+          (canvas-draw-text c badge (+ cx 5)
+                            (+ by (max 1 (floor (- bh (max 9 (- generix.canvas:*ui-font-size* 2))) 2)))
+                            bcol :font :mono-small)
+          (incf cx (+ bw 8))))
       (when (plusp (length name))
         (canvas-draw-text c name cx ty (theme-well-fg theme) :font :ui-bold)
         (incf cx (+ (finder-row-name-w n) 10)))
@@ -3293,28 +3339,111 @@ Returns a list of (START END SLICE) triples where indices are into TEXT."
         (focus-terminal app))
     terminal))
 
+(defun %side2-finder-jump-candidate (app cand)
+  "Close the finder and jump APP to candidate plist CAND (agent, shell, tab, space, or host)."
+  (when (and app cand)
+    (let ((kind (or (getf cand :kind) :agent))
+          (obj (getf cand :object))
+          (term (getf cand :terminal)))
+      (case kind
+        ((:agent :shell)
+         (%side2-finder-jump app (or term obj)))
+        ((:tab :space :host)
+         (close-side2-finder app :focus nil)
+         (when obj
+           (pick-tree-row app obj))
+         (when term
+           (setf (term-choice app) term)
+           (let ((tabs (widget app :tabs))
+                 (want-view (if (eq (term-view-mode app) :chat) :chat :terminal)))
+             (setf (active-view app) want-view)
+             (when (and tabs (not (eql (ui-selected-index tabs) *terminal-tab*)))
+               (setf (ui-selected-index tabs) *terminal-tab*
+                     (last-tab app) *terminal-tab*)))
+           (show-terminal app term)
+           (refresh-view-selector app)
+           (refresh-terminal app)
+           (refresh app)
+           (if (eq (term-view-mode app) :chat)
+               (focus-chat-input app)
+               (focus-terminal app)))
+         (or obj term))
+        (otherwise
+         (when term (%side2-finder-jump app term)))))))
+
 (defmethod ui-handle-pointer ((n side2-finder-row) phase x y button mods)
   (declare (ignore x y mods))
-  (when (and (eq phase :press) (= button 272) (finder-row-terminal n))
+  (when (and (eq phase :press) (= button 272)
+             (or (finder-row-candidate n) (finder-row-terminal n)))
     (play-sound :click)
-    (%side2-finder-jump (finder-panel-app (finder-row-panel n))
-                        (finder-row-terminal n))
+    (let ((app (finder-panel-app (finder-row-panel n))))
+      (if (finder-row-candidate n)
+          (%side2-finder-jump-candidate app (finder-row-candidate n))
+          (%side2-finder-jump app (finder-row-terminal n))))
     t))
+
+(defun %side2-finder-filter-btn-id (filter-kw)
+  (case filter-kw
+    (:all   :side2-finder-filter-all)
+    (:agent :side2-finder-filter-agent)
+    (:shell :side2-finder-filter-shell)
+    (:tab   :side2-finder-filter-tab)
+    (:space :side2-finder-filter-space)
+    (:host  :side2-finder-filter-host)))
+
+(defun %sync-side2-finder-filter-buttons (app effective-filter)
+  (dolist (spec *side2-finder-filters*)
+    (let* ((fkw (first spec))
+           (btn (widget app (%side2-finder-filter-btn-id fkw))))
+      (when btn
+        (setf (ui-button-latched-p btn) (eq fkw effective-filter))))))
+
+(defun %set-side2-finder-filter (app filter-kw &key (refocus t))
+  (let ((panel (widget app :side2-finder-panel))
+        (input (widget app :side2-finder-input)))
+    (when panel
+      (setf (finder-panel-filter panel) filter-kw
+            (finder-panel-selected-index panel) 0)
+      (%refresh-side2-finder-results app)
+      (when (and refocus input)
+        (let* ((body (widget app :body))
+               (root (or (and body (ui-root-of body)) (ui-app-root app))))
+          (when root (ui-focus root input)))))))
+
+(defun %cycle-side2-finder-filter (app delta)
+  (let ((panel (widget app :side2-finder-panel)))
+    (when panel
+      (let* ((keys (mapcar #'first *side2-finder-filters*))
+             (pos (or (position (finder-panel-filter panel) keys) 0))
+             (next (nth (mod (+ pos delta) (length keys)) keys)))
+        (%set-side2-finder-filter app next :refocus t)))))
 
 (defun %refresh-side2-finder-results (app)
   "Recompute fuzzy-matched candidates from :SIDE2-FINDER-INPUT and rebuild :SIDE2-FINDER-RESULTS."
   (let* ((panel (widget app :side2-finder-panel))
          (input (widget app :side2-finder-input))
-         (results (widget app :side2-finder-results)))
+         (results (widget app :side2-finder-results))
+         (count-lbl (widget app :side2-finder-count)))
     (when (and panel input results)
-      (let* ((all (side2-finder-candidates (ui-value input)))
-             (shown (subseq all 0 (min *side2-finder-max-rows* (length all))))
+      (let* ((raw-q (ui-value input))
+             (explicit-filter (finder-panel-filter panel))
+             (eff-filter (nth-value 0 (%finder-parse-query raw-q explicit-filter)))
+             (all (side2-finder-candidates raw-q explicit-filter))
+             (total (length all))
+             (shown (subseq all 0 (min *side2-finder-max-rows* total)))
              (count (length shown))
              (sel (if (plusp count)
                       (max 0 (min (1- count) (finder-panel-selected-index panel)))
                       0)))
         (setf (finder-panel-candidates panel) shown
+              (finder-panel-total-count panel) total
               (finder-panel-selected-index panel) sel)
+        (%sync-side2-finder-filter-buttons app eff-filter)
+        (when count-lbl
+          (setf (ui-label-text count-lbl)
+                (if (> total count)
+                    (format nil "~D / ~D" count total)
+                    (format nil "~D match~:P" total))))
         (ui-rebuild-children
          results
          (if shown
@@ -3322,11 +3451,15 @@ Returns a list of (START END SLICE) triples where indices are into TEXT."
                    collect (make-instance 'side2-finder-row
                                           :owner-panel panel
                                           :row-index idx
+                                          :kind (or (getf cand :kind) :agent)
+                                          :object (getf cand :object)
                                           :terminal (getf cand :terminal)
+                                          :candidate cand
+                                          :badge (or (getf cand :badge) "")
                                           :name (display-text (getf cand :name) 34)
                                           :subtitle (getf cand :subtitle)
                                           :status (getf cand :status)))
-             (list (make-instance 'ui-label :text "No matching threads"
+             (list (make-instance 'ui-label :text "No matching shells, agents, tabs, spaces, or hosts"
                                   :font :ui-small :color-role :muted))))
         (ui-invalidate panel :layout t)
         (let* ((body (widget app :body))
@@ -3348,7 +3481,8 @@ Returns a list of (START END SLICE) triples where indices are into TEXT."
   (let ((app (finder-input-app n)))
     (if (= state 1)
         (let ((ctrl (logbitp 2 mods))
-              (alt (logbitp 3 mods)))
+              (alt (logbitp 3 mods))
+              (shift (logbitp 0 mods)))
           (cond
             ;; Escape -> close finder & restore focus
             ((= ks #xff1b)
@@ -3358,6 +3492,15 @@ Returns a list of (START END SLICE) triples where indices are into TEXT."
             ((and ctrl (not alt) (member ks '(#x6b #x4b)))
              (close-side2-finder app :focus t)
              t)
+            ;; Tab / Shift+Tab / ISO_Left_Tab -> cycle category filter
+            ((or (= ks #xff09) (= ks #xfe20))
+             (%cycle-side2-finder-filter app (if (or shift (= ks #xfe20)) -1 1))
+             t)
+            ;; Ctrl+1..6 -> direct category filter
+            ((and ctrl (not alt) (<= #x31 ks #x36))
+             (let ((spec (nth (- ks #x31) *side2-finder-filters*)))
+               (when spec (%set-side2-finder-filter app (first spec) :refocus t)))
+             t)
             ;; Enter -> jump to selected match
             ((member ks '(#xff0d #xff8d))
              (let* ((panel (widget app :side2-finder-panel))
@@ -3365,7 +3508,7 @@ Returns a list of (START END SLICE) triples where indices are into TEXT."
                     (sel (and panel (finder-panel-selected-index panel)))
                     (picked (and cands (< sel (length cands)) (nth sel cands))))
                (if picked
-                   (%side2-finder-jump app (getf picked :terminal))
+                   (%side2-finder-jump-candidate app picked)
                    (close-side2-finder app :focus t)))
              t)
             ;; Up or Ctrl+P -> previous candidate
@@ -3382,12 +3525,12 @@ Returns a list of (START END SLICE) triples where indices are into TEXT."
 (defun build-side2-finder-btn (app)
   "Compact FIND button placed in Side2's top toolbar (both compact and classic modes)."
   (control app 'ui-button :side2-find-btn :label "FIND"
-           :hint "Find chat / agent (Ctrl+K)"
+           :hint "Fuzzy find shells, agents, tabs, spaces & hosts (Ctrl+K)"
            :action (lambda (node) (declare (ignore node))
                      (toggle-side2-finder app))))
 
 (defun build-side2-finder-panel (app)
-  "Build the hidden inline fuzzy finder overlay placed above :TABS."
+  "Build the hidden inline universal fuzzy finder overlay placed above :TABS."
   (let* ((input (control app 'side2-finder-input :side2-finder-input
                          :owner-app app
                          :on-change (lambda (node val)
@@ -3398,11 +3541,25 @@ Returns a list of (START END SLICE) triples where indices are into TEXT."
          (close-btn (control app 'ui-button :side2-finder-close :label "ESC" :font :ui-small
                              :action (lambda (node) (declare (ignore node))
                                        (close-side2-finder app :focus t))))
+         (filter-btns
+           (loop for (fkw label hint) in *side2-finder-filters*
+                 collect (let ((target-filter fkw))
+                           (control app 'ui-button (%side2-finder-filter-btn-id target-filter)
+                                    :label label :font :mono-small :min-h 20
+                                    :latched (eq target-filter :all) :hint hint
+                                    :action (lambda (node)
+                                              (declare (ignore node))
+                                              (%set-side2-finder-filter app target-filter :refocus t))))))
+         (count-lbl (control app 'ui-label :side2-finder-count :text ""
+                             :font :mono-small :color-role :muted :weight 1))
+         (filter-bar (make-instance 'ui-hstack :padding 0 :gap 3
+                                    :children (append filter-btns (list count-lbl))))
          (results (control app 'ui-vstack :side2-finder-results :padding 0 :gap 2)))
     (control app 'side2-finder-panel :side2-finder-panel
              :owner-app app :visible-p nil
              :children (list (make-instance 'ui-hstack :padding 0 :gap 4
                                             :children (list (ui-lbl "FIND:") input close-btn))
+                             filter-bar
                              results))))
 
 (defun side2-finder-open-p (target)
@@ -3411,8 +3568,8 @@ Returns a list of (START END SLICE) triples where indices are into TEXT."
          (panel (and app (widget app :side2-finder-panel))))
     (and panel (not (null (ui-visible-p panel))))))
 
-(defun open-side2-finder (target &optional (initial-query ""))
-  "Open the inline Side2 thread fuzzy finder on TARGET and focus its search input."
+(defun open-side2-finder (target &optional (initial-query "") (filter :all))
+  "Open the inline Side2 universal fuzzy finder on TARGET and focus its search input."
   (let ((app (%resolve-mc-app target)))
     (when app
       (let* ((panel (or (widget app :side2-finder-panel)
@@ -3430,6 +3587,7 @@ Returns a list of (START END SLICE) triples where indices are into TEXT."
           (when (and root (not (ui-visible-p panel)))
             (setf (finder-panel-prev-focus panel) (ui-focused-node root)))
           (setf (finder-panel-selected-index panel) 0
+                (finder-panel-filter panel) (or filter :all)
                 (ui-visible-p panel) t
                 (ui-value input) (or initial-query ""))
           (ui-text-set-caret input (length (ui-value input)) nil)

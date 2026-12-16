@@ -2524,6 +2524,37 @@ One column stays free for the cursor after the last character of a row."
                     (format nil "Opened ~A" (file-namestring path)))))
   t)
 
+(defun %workbench-mounted-side2-mc (app)
+  "Return the embedded Side2 MISSION-CONTROL-APP mounted in Workbench APP, or NIL."
+  (let* ((pkg (find-package :generix.side2-ui))
+         (mc-sym (and pkg (find-symbol "*MOUNTED-CONTROLS*" pkg)))
+         (emb-sym (and pkg (find-symbol "EMBEDDED-CONTROL" pkg)))
+         (root (and app (ui-app-root app))))
+    (when (and root mc-sym (boundp mc-sym) emb-sym (fboundp emb-sym))
+      (dolist (view (symbol-value mc-sym))
+        (when (eq (ui-root-of view) root)
+          (return (funcall emb-sym view)))))))
+
+(defun %workbench-toggle-side2-finder (app &key switch-mode-p)
+  "Toggle the embedded Side2 universal fuzzy finder in Workbench APP.
+When SWITCH-MODE-P is true, switches to :SIDE2 mode first if registered."
+  (let* ((pkg (find-package :generix.side2-ui))
+         (toggle-sym (and pkg (find-symbol "TOGGLE-SIDE2-FINDER" pkg)))
+         (open-sym (and pkg (find-symbol "OPEN-SIDE2-FINDER" pkg))))
+    (when (and toggle-sym (fboundp toggle-sym))
+      (when (and switch-mode-p
+                 (not (or (eq :side2 (workbench-mode app))
+                          (eq :side2 (workbench-split-mode app))))
+                 (find-workbench-mode :side2))
+        (select-mode app :side2))
+      (let ((mc (%workbench-mounted-side2-mc app)))
+        (when mc
+          (if (and switch-mode-p open-sym (fboundp open-sym)
+                   (not (funcall (find-symbol "SIDE2-FINDER-OPEN-P" pkg) mc)))
+              (funcall open-sym mc)
+              (funcall toggle-sym mc))
+          t)))))
+
 (defmethod app-handle-key :around ((app workbench-app) win eng kc ks mods state)
   (when (and (= state 1) (widget app :rail))
     (let ((clean (logand mods #x4d)))
@@ -2535,6 +2566,24 @@ One column stays free for the cursor after the last character of a row."
           ;; Keep Ctrl+Shift+Z as Redo when focused in Editor; F11 always toggles Zen.
           (toggle-zen-mode app)
           (return-from app-handle-key t)))
+      ;; Ctrl+Shift+K opens/toggles Side2 fuzzy finder from any Workbench mode
+      (when (and (= 5 clean) (member ks '(#x6b #x4b))
+                 (find-workbench-mode :side2))
+        (when (%workbench-toggle-side2-finder app :switch-mode-p t)
+          (return-from app-handle-key t)))
+      ;; Ctrl+K toggles Side2 fuzzy finder whenever Side2 is active (unless focused in a non-Side2 split pane)
+      (when (and (= 4 clean) (member ks '(#x6b #x4b))
+                 (or (eq :side2 (workbench-mode app))
+                     (eq :side2 (workbench-split-mode app))))
+        (let* ((focused (ui-focused-node (ui-app-root app)))
+               (slot (and (workbench-split-open-p app) (%split-slot-of-node app focused)))
+               (focused-mode (case slot
+                               (:primary (workbench-mode app))
+                               (:secondary (workbench-split-mode app))
+                               (otherwise (workbench-mode app)))))
+          (when (eq focused-mode :side2)
+            (when (%workbench-toggle-side2-finder app)
+              (return-from app-handle-key t)))))
       ;; Ctrl+Shift+P opens Command Palette (Quick-Jump pre-populated with "> ")
       (when (and (= 5 clean) (member ks '(#x70 #x50)))
         (open-command-palette app)

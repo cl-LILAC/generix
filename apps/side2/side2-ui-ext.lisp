@@ -2314,87 +2314,306 @@ Returns an integer score or NIL if QUERY is not a subsequence of TARGET."
         (when (= qi qlen)
           (- score (min 60 (- tlen qlen))))))))
 
-(defun side2-finder-candidates (&optional (query ""))
-  "Return ranked candidate plists for all live Side2 terminals matching QUERY.
-Empty QUERY ranks :BLOCKED > :DONE-UNREAD > :WORKING > :IDLE."
+(defun %finder-parse-query (raw-query explicit-filter)
+  "Extract optional prefix filter (@ agent, $ shell, # tab, / space, : host) from RAW-QUERY.
+Returns (VALUES EFFECTIVE-FILTER CLEAN-QUERY)."
+  (let* ((trimmed (%trim-ws (or raw-query "")))
+         (len (length trimmed)))
+    (if (and (or (null explicit-filter) (eq explicit-filter :all))
+             (plusp len))
+        (let ((ch (char trimmed 0)))
+          (case ch
+            (#\@ (values :agent (%trim-ws (subseq trimmed 1))))
+            (#\$ (values :shell (%trim-ws (subseq trimmed 1))))
+            (#\# (values :tab   (%trim-ws (subseq trimmed 1))))
+            (#\/ (values :space (%trim-ws (subseq trimmed 1))))
+            (#\: (values :host  (%trim-ws (subseq trimmed 1))))
+            (otherwise (values :all trimmed))))
+        (values (or explicit-filter :all) trimmed))))
+
+(defun %finder-split-tokens (q)
+  "Split trimmed query Q into non-empty whitespace-delimited tokens."
+  (let ((tokens nil)
+        (start nil)
+        (len (length q)))
+    (dotimes (i len)
+      (let ((ws (member (char q i) '(#\Space #\Tab))))
+        (cond ((and (not ws) (null start)) (setf start i))
+              ((and ws start)
+               (push (subseq q start i) tokens)
+               (setf start nil)))))
+    (when start
+      (push (subseq q start len) tokens))
+    (nreverse tokens)))
+
+(defun %finder-score-tokens (tokens weighted-fields combined)
+  "Score all query TOKENS against WEIGHTED-FIELDS ((num-weight . target-string) ...)
+and COMBINED fallback string. Every token must match; returns summed integer score or NIL."
+  (let ((total 0))
+    (dolist (tok tokens total)
+      (let ((best nil))
+        (dolist (wf weighted-fields)
+          (let ((s (%fuzzy-score tok (cdr wf))))
+            (when s
+              (let ((weighted (floor (* s (car wf)) 2)))
+                (when (or (null best) (> weighted best))
+                  (setf best weighted))))))
+        (unless best
+          (let ((sc (%fuzzy-score tok combined)))
+            (when sc (setf best sc))))
+        (unless best
+          (return-from %finder-score-tokens nil))
+        (incf total best)))))
+
+(defun %finder-kind-priority (kind)
+  (case kind
+    (:agent 5)
+    (:shell 4)
+    (:tab   3)
+    (:space 2)
+    (:host  1)
+    (otherwise 0)))
+
+(defun %finder-plural (n singular)
+  (if (= n 1)
+      (format nil "1 ~A" singular)
+      (format nil "~D ~As" n singular)))
+
+(defun side2-finder-candidates (&optional (query "") (filter :all))
+  "Return ranked candidate plists for live Side2 agents, shells, tabs, spaces, and hosts matching QUERY.
+Supports optional FILTER (:ALL :AGENT :SHELL :TAB :SPACE :HOST), query prefix shortcuts
+(@ agents, $ shells, # tabs, / spaces, : hosts), and multi-token fuzzy search.
+Empty QUERY ranks live terminals (:BLOCKED > :DONE-UNREAD > :WORKING > :IDLE) first,
+followed by tabs, spaces, and fleet hosts."
   (side2-update-agent-unread-state)
-  (let ((q (%trim-ws (or query "")))
-        (items nil)
-        (ord 0))
-    (dolist (daemon (side2-daemons))
-      (when (side2-daemon-live-p daemon)
-        (let* ((ep (side2-daemon-endpoint daemon))
-               (host (if ep (or (endpoint-name ep) (endpoint-label ep) "") "")))
-          (dolist (term (side2-daemon-terminals daemon))
-            (multiple-value-bind (pane tab space space-name) (%terminal-space-and-pane term)
-              (declare (ignore pane))
-              (let* ((tab-title (if (and tab (stringp (side2-tab-title tab)))
-                                    (side2-tab-title tab)
-                                    ""))
-                     (agent (side2-terminal-agent term))
-                     (harness (if (and agent (stringp (side2-agent-harness agent))
-                                       (plusp (length (side2-agent-harness agent))))
-                                  (side2-agent-harness agent)
-                                  "shell"))
-                     (default-id (format nil "~A #~D" harness (side2-object-id term)))
-                     (disp-name (terminal-name term))
-                     (dot (side2-node-status-dot term))
-                     (prio (%finder-status-priority dot))
-                     (st-word (%finder-status-word dot))
-                     (loc (cond ((and (plusp (length space-name)) (plusp (length tab-title)))
-                                 (format nil "~A / ~A" space-name tab-title))
-                                ((plusp (length space-name)) space-name)
-                                ((plusp (length tab-title)) tab-title)
-                                (t host)))
-                     (subtitle (display-text
-                                (format nil "~@[~A · ~]~A · ~A"
-                                        (when (plusp (length loc)) loc)
-                                        default-id
-                                        (string-upcase st-word))
-                                84))
-                     (score
-                       (if (zerop (length q))
-                           (* prio 1000)
-                           (let* ((s-name (%fuzzy-score q disp-name))
-                                  (s-st   (%fuzzy-score q st-word))
-                                  (s-def  (%fuzzy-score q default-id))
-                                  (s-sp   (%fuzzy-score q space-name))
-                                  (s-tab  (%fuzzy-score q tab-title))
-                                  (s-host (%fuzzy-score q host))
-                                  (best (loop for v in (list (when s-name (* s-name 3))
-                                                             (when s-st   (* s-st 2))
-                                                             (when s-def  (* s-def 2))
-                                                             (when s-sp   (floor (* s-sp 3) 2))
-                                                             (when s-tab  (floor (* s-tab 3) 2))
-                                                             s-host)
-                                              when v maximize v)))
-                             (or best
-                                 (let ((combined (format nil "~A ~A ~A ~A ~A ~A"
-                                                         disp-name default-id space-name
-                                                         tab-title host st-word)))
-                                   (%fuzzy-score q combined)))))))
-                (when score
-                  (push (list :terminal term
-                              :name disp-name
-                              :subtitle subtitle
-                              :status dot
-                              :status-word st-word
-                              :priority prio
-                              :score score
-                              :order ord
-                              :space-name space-name
-                              :tab-title tab-title
-                              :harness harness
-                              :host-name host)
-                        items))
-                (incf ord)))))))
-    (sort items
-          (lambda (a b)
-            (let ((sa (getf a :score)) (sb (getf b :score)))
-              (cond ((/= sa sb) (> sa sb))
-                    ((/= (getf a :priority) (getf b :priority))
-                     (> (getf a :priority) (getf b :priority)))
-                    (t (< (getf a :order) (getf b :order)))))))))
+  (multiple-value-bind (eff-filter q) (%finder-parse-query query filter)
+    (let ((tokens (%finder-split-tokens q))
+          (items nil)
+          (ord 0))
+      (labels ((want-kind-p (kind)
+                 (or (eq eff-filter :all) (eq eff-filter kind)))
+               (add-item (item)
+                 (push item items)
+                 (incf ord)))
+        (dolist (daemon (side2-daemons))
+          (when (side2-daemon-live-p daemon)
+            (let* ((ep (side2-daemon-endpoint daemon))
+                   (host (if ep (or (endpoint-name ep) (endpoint-label ep) "") ""))
+                   (host-label (if (plusp (length host)) host "local"))
+                   (d-spaces (side2-daemon-spaces daemon))
+                   (d-terms (side2-daemon-terminals daemon)))
+              ;; 1. Live terminals (Agents & Shells)
+              (when (or (want-kind-p :agent) (want-kind-p :shell))
+                (dolist (term d-terms)
+                  (let* ((agent (side2-terminal-agent term))
+                         (is-agent-p (not (null agent)))
+                         (kind (if is-agent-p :agent :shell)))
+                    (when (want-kind-p kind)
+                      (multiple-value-bind (pane tab space space-name) (%terminal-space-and-pane term)
+                        (declare (ignore pane))
+                        (let* ((tab-title (if (and tab (stringp (side2-tab-title tab)))
+                                              (side2-tab-title tab)
+                                              ""))
+                               (harness (if (and agent (stringp (side2-agent-harness agent))
+                                                 (plusp (length (side2-agent-harness agent))))
+                                            (side2-agent-harness agent)
+                                            "shell"))
+                               (badge (if is-agent-p
+                                          (display-text (string-upcase harness) 7)
+                                          "SHELL"))
+                               (default-id (format nil "~A #~D" harness (side2-object-id term)))
+                               (disp-name (terminal-name term))
+                               (cwd (or (and (fboundp 'side2-terminal-cwd)
+                                             (ignore-errors (side2-terminal-cwd term)))
+                                        ""))
+                               (dot (side2-node-status-dot term))
+                               (prio (%finder-status-priority dot))
+                               (st-word (%finder-status-word dot))
+                               (kind-words (if is-agent-p
+                                               (format nil "agent ~A" harness)
+                                               "shell terminal pty"))
+                               (loc (cond ((and (plusp (length space-name)) (plusp (length tab-title)))
+                                           (format nil "~A / ~A" space-name tab-title))
+                                          ((plusp (length space-name)) space-name)
+                                          ((plusp (length tab-title)) tab-title)
+                                          (t host-label)))
+                               (subtitle (display-text
+                                          (format nil "~@[~A · ~]~A · ~A"
+                                                  (when (plusp (length loc)) loc)
+                                                  default-id
+                                                  (string-upcase st-word))
+                                          84))
+                               (score
+                                 (if (null tokens)
+                                     (+ 10000 (* prio 1000))
+                                     (%finder-score-tokens
+                                      tokens
+                                      (list (cons 6 disp-name)
+                                            (cons 4 st-word)
+                                            (cons 4 default-id)
+                                            (cons 4 kind-words)
+                                            (cons 3 space-name)
+                                            (cons 3 tab-title)
+                                            (cons 2 host-label)
+                                            (cons 2 cwd))
+                                      (format nil "~A ~A ~A ~A ~A ~A ~A ~A"
+                                              disp-name default-id kind-words space-name
+                                              tab-title host-label cwd st-word)))))
+                          (when score
+                            (add-item (list :kind kind
+                                            :object term
+                                            :terminal term
+                                            :badge badge
+                                            :name disp-name
+                                            :subtitle subtitle
+                                            :status dot
+                                            :status-word st-word
+                                            :priority prio
+                                            :score score
+                                            :order ord
+                                            :space-name space-name
+                                            :tab-title tab-title
+                                            :harness harness
+                                            :host-name host-label)))))))))
+              ;; 2. Tabs & 3. Spaces
+              (when (or (want-kind-p :tab) (want-kind-p :space))
+                (dolist (space d-spaces)
+                  (let* ((sname-raw (side2-space-name space))
+                         (space-name (if (and (stringp sname-raw) (plusp (length sname-raw)))
+                                         sname-raw
+                                         (format nil "space #~D" (side2-object-id space))))
+                         (s-tabs (side2-space-tabs space))
+                         (s-terms (space-terminals space)))
+                    (when (want-kind-p :tab)
+                      (dolist (tab s-tabs)
+                        (let* ((tname-raw (side2-tab-title tab))
+                               (tab-title (if (and (stringp tname-raw) (plusp (length tname-raw)))
+                                              tname-raw
+                                              (format nil "tab #~D" (side2-object-id tab))))
+                               (t-terms (tab-terminals tab))
+                               (target-term (or (find-if #'side2-terminal-alive-p t-terms)
+                                                (first t-terms)))
+                               (dot (side2-node-status-dot tab))
+                               (prio (%finder-status-priority dot))
+                               (st-word (%finder-status-word dot))
+                               (subtitle (display-text
+                                          (format nil "~A · ~A · ~A"
+                                                  space-name host-label
+                                                  (%finder-plural (length t-terms) "pane"))
+                                          84))
+                               (score
+                                 (if (null tokens)
+                                     (+ 5000 (* prio 100))
+                                     (%finder-score-tokens
+                                      tokens
+                                      (list (cons 6 tab-title)
+                                            (cons 4 "tab")
+                                            (cons 3 space-name)
+                                            (cons 2 host-label)
+                                            (cons 2 st-word))
+                                      (format nil "tab ~A ~A ~A ~A"
+                                              tab-title space-name host-label st-word)))))
+                          (when score
+                            (add-item (list :kind :tab
+                                            :object tab
+                                            :terminal target-term
+                                            :tab tab
+                                            :space space
+                                            :badge "TAB"
+                                            :name tab-title
+                                            :subtitle subtitle
+                                            :status dot
+                                            :status-word st-word
+                                            :priority prio
+                                            :score score
+                                            :order ord
+                                            :space-name space-name
+                                            :tab-title tab-title
+                                            :host-name host-label))))))
+                    (when (want-kind-p :space)
+                      (let* ((target-term (or (find-if #'side2-terminal-alive-p s-terms)
+                                              (first s-terms)))
+                             (dot (side2-node-status-dot space))
+                             (prio (%finder-status-priority dot))
+                             (st-word (%finder-status-word dot))
+                             (subtitle (display-text
+                                        (format nil "~A · ~A · ~A"
+                                                host-label
+                                                (%finder-plural (length s-tabs) "tab")
+                                                (%finder-plural (length s-terms) "session"))
+                                        84))
+                             (score
+                               (if (null tokens)
+                                   (+ 3000 (* prio 100))
+                                   (%finder-score-tokens
+                                    tokens
+                                    (list (cons 6 space-name)
+                                          (cons 4 "space")
+                                          (cons 3 host-label)
+                                          (cons 2 st-word))
+                                    (format nil "space ~A ~A ~A"
+                                            space-name host-label st-word)))))
+                        (when score
+                          (add-item (list :kind :space
+                                          :object space
+                                          :terminal target-term
+                                          :space space
+                                          :badge "SPACE"
+                                          :name space-name
+                                          :subtitle subtitle
+                                          :status dot
+                                          :status-word st-word
+                                          :priority prio
+                                          :score score
+                                          :order ord
+                                          :space-name space-name
+                                          :host-name host-label))))))))
+              ;; 4. Hosts / Fleet Daemons
+              (when (want-kind-p :host)
+                (let* ((target-term (or (find-if #'side2-terminal-alive-p d-terms)
+                                        (first d-terms)))
+                       (dot (side2-node-status-dot daemon))
+                       (prio (%finder-status-priority dot))
+                       (st-word (%finder-status-word dot))
+                       (subtitle (display-text
+                                  (format nil "Fleet host · ~A · ~A"
+                                          (%finder-plural (length d-spaces) "space")
+                                          (%finder-plural (length d-terms) "session"))
+                                  84))
+                       (score
+                         (if (null tokens)
+                             (+ 1000 (* prio 100))
+                             (%finder-score-tokens
+                              tokens
+                              (list (cons 6 host-label)
+                                    (cons 4 "host fleet daemon")
+                                    (cons 2 st-word))
+                              (format nil "host fleet ~A ~A" host-label st-word)))))
+                  (when score
+                    (add-item (list :kind :host
+                                    :object daemon
+                                    :terminal target-term
+                                    :daemon daemon
+                                    :badge "HOST"
+                                    :name host-label
+                                    :subtitle subtitle
+                                    :status dot
+                                    :status-word st-word
+                                    :priority prio
+                                    :score score
+                                    :order ord
+                                    :host-name host-label)))))))))
+      (sort items
+            (lambda (a b)
+              (let ((sa (getf a :score)) (sb (getf b :score)))
+                (cond ((/= sa sb) (> sa sb))
+                      ((/= (getf a :priority) (getf b :priority))
+                       (> (getf a :priority) (getf b :priority)))
+                      ((/= (%finder-kind-priority (getf a :kind))
+                           (%finder-kind-priority (getf b :kind)))
+                       (> (%finder-kind-priority (getf a :kind))
+                          (%finder-kind-priority (getf b :kind))))
+                      (t (< (getf a :order) (getf b :order))))))))))
 
 ;;; ===========================================================================
 ;;; 8. Workbench Embedded Lifecycle & Ctrl+K Finder Shortcut

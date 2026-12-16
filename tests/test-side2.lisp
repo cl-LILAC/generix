@@ -5774,7 +5774,42 @@ hunks, one that a second Generix image accepts and one it refuses."
                            (and (= 1 after-down)
                                 (not (mc:side2-finder-open-p *app*))
                                 (eq t2 (shown-term))
-                                (eq :chat (mc:side2-terminal-view-mode *app*))))))))
+                                (eq :chat (mc:side2-terminal-view-mode *app*)))))
+                       ;; Universal fuzzy finder: tabs, spaces, hosts, prefix filters & multi-token search
+                       (let* ((only-agents (mc:side2-finder-candidates "@"))
+                              (only-tabs   (mc:side2-finder-candidates "#"))
+                              (only-spaces (mc:side2-finder-candidates "/"))
+                              (only-hosts  (mc:side2-finder-candidates ":"))
+                              (multi-tok   (mc:side2-finder-candidates "generix codex")))
+                         (check "Universal fuzzy finder indexes agents, tabs, spaces, and hosts with @/#/:/ prefix filters and multi-token match"
+                           (and (>= (length only-agents) 3)
+                                (every (lambda (c) (eq :agent (getf c :kind))) only-agents)
+                                (plusp (length only-tabs))
+                                (every (lambda (c) (eq :tab (getf c :kind))) only-tabs)
+                                (plusp (length only-spaces))
+                                (every (lambda (c) (eq :space (getf c :kind))) only-spaces)
+                                (plusp (length only-hosts))
+                                (every (lambda (c) (eq :host (getf c :kind))) only-hosts)
+                                (eq t2 (getf (first multi-tok) :terminal)))))
+                       ;; Tab cycles category filters and Enter on a :tab candidate jumps cleanly
+                       (mc:open-side2-finder *app*)
+                       (pump 2)
+                       (key #xff09 0) ; Tab -> :agent
+                       (pump 2)
+                       (let ((f-agent (mc::finder-panel-filter panel)))
+                         (key #xff09 0) ; Tab -> :shell
+                         (key #xff09 0) ; Tab -> :tab
+                         (pump 2)
+                         (let ((f-tab (mc::finder-panel-filter panel))
+                               (first-tab-cand (first (mc::finder-panel-candidates panel))))
+                           (idle-allocation-test "Universal Side2 fuzzy finder open and idle")
+                           (key #xff0d 0) ; Enter -> jump to tab
+                           (pump 3)
+                           (check "Tab cycles finder categories and Enter jumps to matched :tab candidate"
+                             (and (eq :agent f-agent)
+                                  (eq :tab f-tab)
+                                  (eq :tab (getf first-tab-cand :kind))
+                                  (not (mc:side2-finder-open-p *app*)))))))))
 
                  ;; --- Clicking Unread entry jumps to t3 and clears Unread section! ---
                  (mc::pick-tree-row *app* entry)
