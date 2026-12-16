@@ -4,9 +4,10 @@ LDFLAGS := -shared -pthread
 
 BUILD_DIR   := build
 MOCK_SO     := $(BUILD_DIR)/libhal_mock.so
-WLROOTS_SRC := c/hal_wlroots.c c/hal_scene.c c/hal_outputs.c c/hal_xwayland.c c/hal_input.c
+WLROOTS_SRC := c/hal_wlroots.c c/hal_scene.c c/hal_outputs.c c/hal_xwayland.c c/hal_input.c c/hal_shader.c
 WLROOTS_OBJ := $(patsubst c/%.c,$(BUILD_DIR)/%.o,$(WLROOTS_SRC))
 WLROOTS_SO  := $(BUILD_DIR)/libhal_wlroots.so
+SHADER_SO   := $(BUILD_DIR)/libgenerix_shader.so
 FONT_SO     := $(BUILD_DIR)/libgenerix_font.so
 PTY_SO      := $(BUILD_DIR)/libgenerix_pty.so
 TERM_SO     := $(BUILD_DIR)/libgenerix_term.so
@@ -22,6 +23,8 @@ XDG_OUTPUT_SRC := $(BUILD_DIR)/xdg-output-unstable-v1-protocol.c
 WAYLAND_PROTOCOLS := $(shell pkg-config --variable=pkgdatadir wayland-protocols 2>/dev/null)
 WLR_CFLAGS        := $(shell pkg-config --cflags wlroots-0.20 wayland-server xkbcommon pixman-1 libdrm 2>/dev/null) -DWLR_USE_UNSTABLE -I$(BUILD_DIR)
 WLR_LIBS          := $(shell pkg-config --libs wlroots-0.20 wayland-server xkbcommon pixman-1 2>/dev/null)
+EGL_CFLAGS        := $(shell pkg-config --cflags egl glesv2 2>/dev/null)
+EGL_LIBS          := $(shell pkg-config --libs egl glesv2 2>/dev/null)
 FT_CFLAGS         := $(shell pkg-config --cflags freetype2 2>/dev/null)
 FT_LIBS           := $(shell pkg-config --libs freetype2 2>/dev/null)
 
@@ -52,9 +55,9 @@ TS_CFLAGS    := $(shell pkg-config --cflags tree-sitter 2>/dev/null)
 TS_LIBS      := $(shell pkg-config --libs tree-sitter 2>/dev/null)
 TS_AVAILABLE := $(shell pkg-config --exists tree-sitter 2>/dev/null && echo yes)
 
-.PHONY: all mock wlroots font install-fonts pty term side2 side2-mock gbc gamepad gbc-mcp-core gbc-test-rom ts test-ide test-side2 test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-gamepad-rewind test-gbc-cdl test-gbc-stage2-cdl test-gbc-power-debug test-gbc-mcp-stdio test-gbc-studio test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-audio test-chroma-studio test-chroma-exprs test-chroma-entities test-chroma-game test-chroma-semantic test-chroma-layer3 test-chroma-wave4-audio-games test-chroma-wave4-hotpatch test-chroma check-wlroots-deps check-font-deps build-container bazzite-build bazzite-rebuild-image bazzite-run-nested bazzite-run-standalone lem-container lem-rebuild-image lem-install test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
+.PHONY: all mock wlroots shader font install-fonts pty term side2 side2-mock gbc gamepad gbc-mcp-core gbc-test-rom ts test-ide test-side2 test-shader-compiler test-shader-gpu test-shader-desktop test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-gamepad-rewind test-gbc-cdl test-gbc-stage2-cdl test-gbc-power-debug test-gbc-mcp-stdio test-gbc-studio test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-audio test-chroma-studio test-chroma-exprs test-chroma-entities test-chroma-game test-chroma-semantic test-chroma-layer3 test-chroma-wave4-audio-games test-chroma-wave4-hotpatch test-chroma check-wlroots-deps check-font-deps build-container bazzite-build bazzite-rebuild-image bazzite-run-nested bazzite-run-standalone lem-container lem-rebuild-image lem-install test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
 
-all: mock wlroots font pty term side2 gbc gamepad ts
+all: mock wlroots shader font pty term side2 gbc gamepad ts
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -122,10 +125,15 @@ $(XDG_OUTPUT_SRC): | $(BUILD_DIR)
 wlroots: $(WLROOTS_SO)
 
 $(WLROOTS_OBJ): $(BUILD_DIR)/%.o: c/%.c c/hal.h c/hal_wlroots_priv.h $(XDG_HDR) $(XDG_OUTPUT_HDR) $(XDG_OUTPUT_SRC) | $(BUILD_DIR) check-wlroots-deps
-	$(CC) $(CFLAGS) $(WLR_CFLAGS) -c -o $@.tmp $< && mv -f $@.tmp $@
+	$(CC) $(CFLAGS) $(WLR_CFLAGS) $(EGL_CFLAGS) -c -o $@.tmp $< && mv -f $@.tmp $@
 
 $(WLROOTS_SO): $(WLROOTS_OBJ)
-	$(CC) $(LDFLAGS) -o $@.tmp $^ $(WLR_LIBS) && mv -f $@.tmp $@
+	$(CC) $(LDFLAGS) -o $@.tmp $^ $(WLR_LIBS) $(EGL_LIBS) && mv -f $@.tmp $@
+
+shader: $(SHADER_SO)
+
+$(SHADER_SO): c/hal.h c/shader_egl_shim.h c/shader_egl_shim.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(EGL_CFLAGS) $(LDFLAGS) -o $@.tmp c/shader_egl_shim.c $(EGL_LIBS) -lm && mv -f $@.tmp $@
 
 font: $(FONT_SO)
 
@@ -223,6 +231,15 @@ test-ide: mock font ts
 	$(TEST_SBCL) --load tests/test-syntax-engine.lisp
 	$(TEST_SBCL) --load tests/test-lsp-client.lisp
 	$(TEST_SBCL) --load tests/test-workbench-ide.lisp
+
+test-shader-compiler:
+	$(TEST_SBCL) --load tests/test-shader-compiler.lisp
+
+test-shader-gpu: mock wlroots shader
+	$(TEST_SBCL) --load tests/test-shader-gpu.lisp
+
+test-shader-desktop: mock wlroots font pty shader
+	$(TEST_SBCL) --load tests/test-shader-desktop.lisp
 
 $(GBC_TEST_ROM): tests/gbc-fixtures/test_rom.asm | $(BUILD_DIR)
 	@if command -v rgbasm >/dev/null 2>&1 && command -v rgblink >/dev/null 2>&1 && command -v rgbfix >/dev/null 2>&1; then \

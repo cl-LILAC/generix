@@ -12,6 +12,7 @@
 #define MAX_OUTPUTS  HAL_MAX_OUTPUTS
 #define MAX_SURFACES 256u
 #define MAX_TEXTURES 512u
+#define MAX_SHADERS  256u
 #define MAX_CTRL_Q   2048u
 
 #define HAL_RETAINED_RECT_SOFT_CAP 256u
@@ -140,13 +141,53 @@ struct hal_texture_slot {
     uint32_t               dirty_y0;        /* Protected by tex_lock */
     uint32_t               dirty_x1;        /* Protected by tex_lock */
     uint32_t               dirty_y1;        /* Protected by tex_lock */
+    bool                   is_gpu_target;   /* True for FBO-backed Tier 0 shader target */
+    struct wlr_buffer     *gpu_bufs[2];     /* Ping-pong GPU buffers, owned by Tier 0 */
+    struct wlr_buffer     *gpu_current_buf; /* Currently active GPU buffer for scene scanout */
+    int                    gpu_active;      /* 0 or 1: active slot in gpu_bufs[] */
+    bool                   gpu_dirty;       /* Set by hal_shader_render; cleared on refresh */
+};
+
+struct hal_shader_slot {
+    bool         in_use;
+    uint32_t     gen;
+    hal_handle_t handle;
+    uint32_t     program;      /* GLuint shader program (Tier 0 only) */
+    int32_t      u_resolution;
+    int32_t      u_time;
+    int32_t      u_scale;
+};
+
+typedef enum hal_shader_op {
+    SHADER_OP_NONE = 0,
+    SHADER_OP_CREATE,
+    SHADER_OP_DESTROY,
+    SHADER_OP_TARGET_CREATE,
+    SHADER_OP_RENDER
+} hal_shader_op_t;
+
+struct hal_shader_req {
+    hal_shader_op_t             op;
+    const char                 *frag_glsl;
+    char                       *err_buf;
+    uint32_t                    err_cap;
+    hal_handle_t                shader_id;
+    hal_handle_t                target_tex_id;
+    uint32_t                    width;
+    uint32_t                    height;
+    float                       time_sec;
+    float                       scale;
+    const hal_shader_uniform_t *uniforms;
+    uint32_t                    uniform_count;
+    hal_handle_t                out_handle;
+    int                         out_rc;
 };
 
 struct hal_tex_update {
     hal_handle_t           tex_handle;
-    struct hal_wlr_buffer *prev_buf;     /* Previously active buffer (not dropped unless in drop_bufs) */
-    struct hal_wlr_buffer *new_buf;      /* Newly active buffer */
-    struct hal_wlr_buffer *drop_bufs[2]; /* Displaced/destroyed buffers to drop outside tex_lock */
+    struct wlr_buffer     *prev_buf;     /* Previously active buffer (not dropped unless in drop_bufs) */
+    struct wlr_buffer     *new_buf;      /* Newly active buffer */
+    struct wlr_buffer     *drop_bufs[2]; /* Displaced/destroyed buffers to drop outside tex_lock */
     uint8_t               *old_pixels;   /* Destroyed argb_pixels to free outside tex_lock */
     uint32_t               dx0, dy0, dx1, dy1;
     uint32_t               width, height;
@@ -358,6 +399,16 @@ struct hal_ctx {
     struct hal_texture_slot      textures[MAX_TEXTURES];
     hal_handle_t                 primary_seat;
     uint64_t                     last_applied_commit;
+
+    /* Tier 0 GPU shader pipeline (GLES2-gated, serviced on wlr_thread) */
+    _Atomic bool                 shader_supported;
+    bool                         shader_online;   /* Protected by shader_lock */
+    pthread_mutex_t              shader_lock;
+    pthread_cond_t               shader_cond;
+    struct hal_shader_req       *shader_req;      /* Protected by shader_lock */
+    uint32_t                     shader_quad_vbo; /* GLuint VBO (Tier 0 only) */
+    bool                         shader_gles3;    /* GLES >= 3.0 detected on Tier 0 */
+    struct hal_shader_slot       shaders[MAX_SHADERS];
 };
 
 static inline uint64_t monotonic_ns(void) {
@@ -415,6 +466,12 @@ void hal_priv_drop_scene_buffers(hal_ctx_t *ctx);
 void hal_priv_refresh_textures(hal_ctx_t *ctx);
 void hal_priv_handle_frame_commit(hal_ctx_t *ctx);
 void hal_priv_scene_command(hal_ctx_t *ctx, ctrl_msg_t msg);
+struct wlr_buffer *hal_priv_find_texture_buffer(hal_ctx_t *ctx, hal_handle_t h);
+
+/* Tier 0 GPU shader pipeline (c/hal_shader.c) */
+void hal_priv_shader_init(hal_ctx_t *ctx);
+void hal_priv_shader_service(hal_ctx_t *ctx);
+void hal_priv_shader_cleanup(hal_ctx_t *ctx);
 
 /* Output discovery and configuration */
 void hal_priv_on_new_output(struct wl_listener *listener, void *data);

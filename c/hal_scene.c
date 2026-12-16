@@ -131,12 +131,14 @@ static struct hal_texture_slot *find_texture(hal_ctx_t *ctx, hal_handle_t h) {
     return slot;
 }
 
-static struct hal_wlr_buffer *find_texture_buf_locked(hal_ctx_t *ctx, hal_handle_t h) {
-    struct hal_wlr_buffer *buf = NULL;
+static struct wlr_buffer *find_texture_buf_locked(hal_ctx_t *ctx, hal_handle_t h) {
+    struct wlr_buffer *buf = NULL;
     pthread_mutex_lock(&ctx->tex_lock);
     struct hal_texture_slot *ts = find_texture(ctx, h);
     if (ts && !ts->pending_destroy) {
-        buf = ts->wlr_buf;
+        buf = ts->is_gpu_target
+                  ? ts->gpu_current_buf
+                  : (ts->wlr_buf ? &ts->wlr_buf->base : NULL);
     }
     pthread_mutex_unlock(&ctx->tex_lock);
     return buf;
@@ -276,10 +278,22 @@ static bool refresh_dirty_textures_on_wlr_thread(hal_ctx_t *ctx) {
             struct hal_tex_update *u = &updates[n_updates++];
             memset(u, 0, sizeof(*u));
             u->tex_handle = slot->handle;
-            u->prev_buf = slot->wlr_buf;
-            u->drop_bufs[0] = slot->wlr_bufs[0];
-            u->drop_bufs[1] = slot->wlr_bufs[1];
-            u->old_pixels = slot->argb_pixels;
+            if (slot->is_gpu_target) {
+                u->prev_buf = slot->gpu_current_buf;
+                u->drop_bufs[0] = slot->gpu_bufs[0];
+                u->drop_bufs[1] = slot->gpu_bufs[1];
+                slot->gpu_current_buf = NULL;
+                slot->gpu_bufs[0] = NULL;
+                slot->gpu_bufs[1] = NULL;
+                slot->gpu_active = 0;
+                slot->gpu_dirty = false;
+                slot->is_gpu_target = false;
+            } else {
+                u->prev_buf = slot->wlr_buf ? &slot->wlr_buf->base : NULL;
+                u->drop_bufs[0] = slot->wlr_bufs[0] ? &slot->wlr_bufs[0]->base : NULL;
+                u->drop_bufs[1] = slot->wlr_bufs[1] ? &slot->wlr_bufs[1]->base : NULL;
+                u->old_pixels = slot->argb_pixels;
+            }
             u->width = slot->width;
             u->height = slot->height;
             u->destroyed = true;
@@ -297,7 +311,24 @@ static bool refresh_dirty_textures_on_wlr_thread(hal_ctx_t *ctx) {
             slot->in_use = false;
             continue;
         }
-        if (slot->in_use && slot->dirty && slot->argb_pixels) {
+        if (slot->in_use && slot->is_gpu_target && slot->gpu_dirty && slot->gpu_current_buf) {
+            struct hal_tex_update *u = &updates[n_updates++];
+            memset(u, 0, sizeof(*u));
+            u->tex_handle = slot->handle;
+            u->prev_buf = slot->gpu_bufs[1 - slot->gpu_active];
+            u->new_buf = slot->gpu_current_buf;
+            u->dx0 = 0;
+            u->dy0 = 0;
+            u->dx1 = slot->width;
+            u->dy1 = slot->height;
+            u->width = slot->width;
+            u->height = slot->height;
+            u->dirty_box_valid = true;
+            u->destroyed = false;
+            slot->gpu_dirty = false;
+            continue;
+        }
+        if (slot->in_use && !slot->is_gpu_target && slot->dirty && slot->argb_pixels) {
             uint32_t dx0 = 0, dy0 = 0, dx1 = slot->width, dy1 = slot->height;
             bool partial_dmg = false;
             if (slot->dirty_box_valid &&
@@ -362,9 +393,9 @@ static bool refresh_dirty_textures_on_wlr_thread(hal_ctx_t *ctx) {
                 struct hal_tex_update *u = &updates[n_updates++];
                 memset(u, 0, sizeof(*u));
                 u->tex_handle = slot->handle;
-                u->prev_buf = prev_buf;
-                u->new_buf = nb;
-                u->drop_bufs[0] = drop_buf;
+                u->prev_buf = prev_buf ? &prev_buf->base : NULL;
+                u->new_buf = &nb->base;
+                u->drop_bufs[0] = drop_buf ? &drop_buf->base : NULL;
                 u->dx0 = dx0;
                 u->dy0 = dy0;
                 u->dx1 = dx1;
@@ -394,8 +425,8 @@ static bool refresh_dirty_textures_on_wlr_thread(hal_ctx_t *ctx) {
                 if (!q->sbuf) continue;
                 bool match = (q->tex_handle == u->tex_handle);
                 if (!match && u->destroyed && q->attached_buf != NULL) {
-                    if ((u->drop_bufs[0] && q->attached_buf == &u->drop_bufs[0]->base) ||
-                        (u->drop_bufs[1] && q->attached_buf == &u->drop_bufs[1]->base)) {
+                    if ((u->drop_bufs[0] && q->attached_buf == u->drop_bufs[0]) ||
+                        (u->drop_bufs[1] && q->attached_buf == u->drop_bufs[1])) {
                         match = true;
                     }
                 }
@@ -412,20 +443,20 @@ static bool refresh_dirty_textures_on_wlr_thread(hal_ctx_t *ctx) {
                     q->tex_handle = HAL_HANDLE_NULL;
                     scene_touched = true;
                 } else if (u->new_buf && q->attached_buf != NULL &&
-                           q->attached_buf != &u->new_buf->base) {
-                    if (u->prev_buf && q->attached_buf == &u->prev_buf->base &&
+                           q->attached_buf != u->new_buf) {
+                    if (u->prev_buf && q->attached_buf == u->prev_buf &&
                         u->dirty_box_valid && u->dx1 > u->dx0 && u->dy1 > u->dy0) {
                         pixman_region32_t dmg;
                         pixman_region32_init_rect(&dmg,
                                                   (int)u->dx0, (int)u->dy0,
                                                   (unsigned int)(u->dx1 - u->dx0),
                                                   (unsigned int)(u->dy1 - u->dy0));
-                        wlr_scene_buffer_set_buffer_with_damage(q->sbuf, &u->new_buf->base, &dmg);
+                        wlr_scene_buffer_set_buffer_with_damage(q->sbuf, u->new_buf, &dmg);
                         pixman_region32_fini(&dmg);
                     } else {
-                        wlr_scene_buffer_set_buffer(q->sbuf, &u->new_buf->base);
+                        wlr_scene_buffer_set_buffer(q->sbuf, u->new_buf);
                     }
-                    q->attached_buf = &u->new_buf->base;
+                    q->attached_buf = u->new_buf;
                     scene_touched = true;
                 }
             }
@@ -435,10 +466,10 @@ static bool refresh_dirty_textures_on_wlr_thread(hal_ctx_t *ctx) {
     /* Drop displaced/destroyed wlroots buffers and free destroyed pixel arrays outside tex_lock. */
     for (uint32_t j = 0; j < n_updates; j++) {
         if (updates[j].drop_bufs[0]) {
-            wlr_buffer_drop(&updates[j].drop_bufs[0]->base);
+            wlr_buffer_drop(updates[j].drop_bufs[0]);
         }
         if (updates[j].drop_bufs[1]) {
-            wlr_buffer_drop(&updates[j].drop_bufs[1]->base);
+            wlr_buffer_drop(updates[j].drop_bufs[1]);
         }
         if (updates[j].old_pixels) {
             free(updates[j].old_pixels);
@@ -576,10 +607,10 @@ static void apply_frame_packet(hal_ctx_t *ctx, bool force) {
             break;
         }
         case HAL_OP_TEXTURED_QUAD: {
-            struct hal_wlr_buffer *wlr_buf = find_texture_buf_locked(ctx, op->handle);
+            struct wlr_buffer *wlr_buf = find_texture_buf_locked(ctx, op->handle);
             if (wlr_buf) {
                 struct hal_retained_quad *q =
-                    find_or_create_retained_quad(ctx, op->handle, &wlr_buf->base);
+                    find_or_create_retained_quad(ctx, op->handle, wlr_buf);
                 if (q) {
                     int qx = (int)op->x;
                     int qy = (int)op->y;
@@ -594,9 +625,9 @@ static void apply_frame_packet(hal_ctx_t *ctx, bool force) {
                                     : 1.0f;
 
                     q->tex_handle = op->handle;
-                    if (q->attached_buf != &wlr_buf->base) {
-                        wlr_scene_buffer_set_buffer(q->sbuf, &wlr_buf->base);
-                        q->attached_buf = &wlr_buf->base;
+                    if (q->attached_buf != wlr_buf) {
+                        wlr_scene_buffer_set_buffer(q->sbuf, wlr_buf);
+                        q->attached_buf = wlr_buf;
                     }
                     if (q->x != qx || q->y != qy) {
                         wlr_scene_node_set_position(&q->sbuf->node, qx, qy);
@@ -819,11 +850,25 @@ void hal_priv_drop_scene_buffers(hal_ctx_t *ctx) {
                 wlr_buffer_drop(&ctx->textures[i].wlr_bufs[k]->base);
                 ctx->textures[i].wlr_bufs[k] = NULL;
             }
+            if (ctx->textures[i].gpu_bufs[k]) {
+                wlr_buffer_drop(ctx->textures[i].gpu_bufs[k]);
+                ctx->textures[i].gpu_bufs[k] = NULL;
+            }
             ctx->textures[i].buf_dirty[k] = false;
         }
         ctx->textures[i].wlr_buf = NULL;
         ctx->textures[i].active_buf = 0;
+        ctx->textures[i].gpu_current_buf = NULL;
+        ctx->textures[i].gpu_active = 0;
+        ctx->textures[i].gpu_dirty = false;
+        ctx->textures[i].is_gpu_target = false;
     }
+}
+
+struct wlr_buffer *hal_priv_find_texture_buffer(hal_ctx_t *ctx, hal_handle_t h) {
+    if (!ctx || h == HAL_HANDLE_NULL) return NULL;
+    refresh_dirty_textures_on_wlr_thread(ctx);
+    return find_texture_buf_locked(ctx, h);
 }
 
 void hal_priv_refresh_textures(hal_ctx_t *ctx) {
@@ -931,6 +976,12 @@ hal_handle_t hal_texture_create(hal_ctx_t *ctx, uint32_t width, uint32_t height,
             s->dirty_y0 = 0;
             s->dirty_x1 = width;
             s->dirty_y1 = height;
+            s->is_gpu_target = false;
+            s->gpu_bufs[0] = NULL;
+            s->gpu_bufs[1] = NULL;
+            s->gpu_current_buf = NULL;
+            s->gpu_active = 0;
+            s->gpu_dirty = false;
             h = s->handle;
             break;
         }
@@ -947,7 +998,7 @@ void hal_texture_upload_region(hal_ctx_t *ctx, hal_handle_t texture_id,
     bool updated = false;
     pthread_mutex_lock(&ctx->tex_lock);
     struct hal_texture_slot *s = find_texture(ctx, texture_id);
-    if (s && !s->pending_destroy && s->argb_pixels &&
+    if (s && !s->pending_destroy && !s->is_gpu_target && s->argb_pixels &&
         x <= s->width && w <= s->width - x &&
         y <= s->height && h <= s->height - y) {
         if (s->format == HAL_TEX_FMT_BGRA8888_PREMUL) {
@@ -1003,7 +1054,8 @@ void hal_texture_destroy(hal_ctx_t *ctx, hal_handle_t texture_id) {
     pthread_mutex_lock(&ctx->tex_lock);
     struct hal_texture_slot *s = find_texture(ctx, texture_id);
     if (s) {
-        if (s->wlr_buf == NULL && s->wlr_bufs[0] == NULL && s->wlr_bufs[1] == NULL) {
+        if (!s->is_gpu_target &&
+            s->wlr_buf == NULL && s->wlr_bufs[0] == NULL && s->wlr_bufs[1] == NULL) {
             /* Never materialized as a wlroots buffer yet: reclaim slot immediately. */
             free(s->argb_pixels);
             s->argb_pixels = NULL;
