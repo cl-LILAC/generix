@@ -3,6 +3,8 @@
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (export '(open-workbench-docs open-workbench-inspector open-workbench-shell open-workbench-notes
             open-workbench-lisp-shell open-workbench-terminal open-workbench-logs open-workbench-settings
+            open-shader-playground ui-shader-preview shader-preview-canvas shader-preview-backend
+            close-shader-playground
             toggle-super-workbench pop-out-super-workbench dock-super-workbench sync-super-workbench-activity
             workbench-mode select-mode drawer-open-p toggle-drawer
             rail-open-p toggle-rail rail-mode toggle-slim-rail cycle-rail-mode
@@ -348,6 +350,7 @@ TITLE aliases LABEL, BUILDER aliases BODY-BUILDER, and REFRESH aliases POLL-FN/O
     (:notes      . #xE5B567FF)
     (:docs       . #x7AA2F7FF)
     (:logs       . #xF59E0BFF)
+    (:shaders    . #xFF9E64FF)
     (:settings   . #xBB9AF7FF)))
 
 (defun mode-accent-rgba (mode theme)
@@ -2956,6 +2959,7 @@ A live reload calls this for a window that was laid out by an earlier version."
          (shell (and (shell-model app) (ui-parent (generix.shell::shell-view (shell-model app))))))
     ;; The notebook's widgets go with the old tree. Unsynced notes are sent first.
     (when (notes-model app) (close-notes app))
+    (when (fboundp 'close-shader-playground) (close-shader-playground app))
     (setf (workbench-split-mode app) nil
           (split-stashed-index app) nil
           (split-stashed-pane app) nil
@@ -3069,6 +3073,7 @@ A live reload calls this for a window that was laid out by an earlier version."
     (close-shell app)
     (close-all-terminals app)
     (close-logs-worker app)
+    (when (fboundp 'close-shader-playground) (close-shader-playground app))
     (when (fboundp 'ide-close-lsp-servers) (ide-close-lsp-servers app))
     (when (notes-model app) (close-notes app))
     (dolist (id (doc-splices app)) (remhash id *live-results*))

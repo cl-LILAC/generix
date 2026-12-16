@@ -61,6 +61,8 @@
 
 (in-package #:generix.shader)
 
+(declaim (ftype function %analyze-form %analyze-body %emit-glsl-stmt))
+
 ;;; ---------------------------------------------------------------------------
 ;;; 1. Conditions & Structured Diagnostics
 ;;; ---------------------------------------------------------------------------

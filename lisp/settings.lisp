@@ -16,6 +16,8 @@
   "Show the 24px Genera mouse-documentation Wholine under the Litho Plinth (NIL = sleek 40px Plinth).")
 (define-setting :show-window-titlebars boolean t
   "Show window titlebars and decorator bars at the top of windows (NIL hides titlebars globally).")
+(define-setting :backdrop-shader (or null keyword) nil
+  "Active CL->GLSL procedural desktop backdrop shader keyword (e.g. :litho-archival, :motif-woven-sheen, :aurora-wave, :cadr-blueprint), or NIL for classic canvas backdrop.")
 
 ;; Normalize legacy values at the public SETF place before validation. The
 ;; registry, its observers and the Studio all see the canonical three choices.

@@ -26,6 +26,9 @@
      (:file "icons"              :pathname "lisp/icons"              :depends-on ("canvas"))
      (:file "image-codec"        :pathname "lisp/image-codec"        :depends-on ("protocol" "icons" "async-jobs"))
      (:file "theme"              :pathname "lisp/theme"              :depends-on ("protocol" "canvas"))
+     (:file "shader"             :pathname "lisp/shader"             :depends-on ("canvas" "theme"))
+     (:file "shader-hal"         :pathname "lisp/shader-hal"         :depends-on ("hal-abi" "canvas"))
+     (:file "shader-library"     :pathname "lisp/shader-library"     :depends-on ("shader"))
      (:file "overview"           :pathname "lisp/overview"           :depends-on ("sound" "motion" "tier1" "theme"))
      (:file "desktop-menu"       :pathname "lisp/desktop-menu"       :depends-on ("tier1" "theme"))
      (:file "overlay"            :pathname "lisp/overlay"            :depends-on ("tier1" "worker" "canvas" "theme"))
@@ -60,9 +63,9 @@
      (:file "litho-overlays"     :pathname "lisp/litho-overlays"     :depends-on ("tier1" "theme" "windows" "front-panel"))
      (:file "plugins"            :pathname "lisp/plugins"            :depends-on ("workbench"))
      (:file "session"            :pathname "lisp/session"            :depends-on ("brightness" "overview" "screenshot-overlay" "palette" "front-panel" "side2-ui" "side2-ui-ext" "side2-chat-ui" "side2-dialogs" "litho-overlays" "plugins"))
-     (:file "session-chrome"     :pathname "lisp/session-chrome"     :depends-on ("bar-widgets" "session"))
+     (:file "session-chrome"     :pathname "lisp/session-chrome"     :depends-on ("bar-widgets" "session" "shader-hal" "shader-library"))
      (:file "session-input"      :pathname "lisp/session-input"      :depends-on ("session-chrome"))
-     (:file "session-workspace"  :pathname "lisp/session-workspace"  :depends-on ("bar-widgets" "session"))))))
+     (:file "session-workspace"  :pathname "lisp/session-workspace"  :depends-on ("bar-widgets" "session" "session-chrome"))))))
 
 (asdf:defsystem "generix/workbench"
   :description "Super-Workbench feature modules (Notes, Terminal, Logs, Pins, Quick-Jump, Settings, MCP)"
@@ -75,6 +78,7 @@
     ((:file "workbench-notes")
      (:file "workbench-terminal")
      (:file "workbench-logs")
+     (:file "workbench-shaders"  :depends-on ())
      (:file "workbench-pins"     :depends-on ("workbench-notes" "workbench-terminal"))
      (:file "workbench-jump"     :depends-on ("workbench-logs" "workbench-pins"))
      (:file "workbench-settings" :depends-on ("workbench-notes" "workbench-terminal" "workbench-logs"))

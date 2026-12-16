@@ -170,6 +170,7 @@
   (check "Core packages across base, workbench, and workbench-ide are live"
     (every #'find-package
            '(:generix.protocol :generix.hal :generix.tier1 :generix.ui
+             :generix.shader :generix.shader-hal
              :generix.editor :generix.shell :generix.terminal :generix.palette
              :generix.front-panel :generix.bar-widgets :generix.notifications
              :generix.side2 :generix.side2-ui :generix.workbench
@@ -189,7 +190,7 @@
                              (asdf:component-children wb-mod)
                              (asdf:component-children ide-mod))))
       (check (format nil "All ~D core source files resolve to existing .lisp files" (length all-files))
-        (and (= (length all-files) 56)
+        (and (= (length all-files) 66)
              (every (lambda (c) (probe-file (asdf:component-pathname c))) all-files))))
 
     ;; 2) Non-serial DAG structure and acyclicity
@@ -252,6 +253,7 @@
       (dolist (spec '(("workbench-notes"    4)
                       ("workbench-terminal" 4)
                       ("workbench-logs"     3)
+                      ("workbench-shaders"  0)
                       ("workbench-pins"     2)
                       ("workbench-jump"     0)
                       ("workbench-settings" 1)
