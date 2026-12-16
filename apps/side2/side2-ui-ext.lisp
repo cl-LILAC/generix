@@ -34,7 +34,11 @@
           side2-finder-candidates
           side2-current-marginalia-context
           side2-marginalia-signature
-          side2-focus-terminal-by-id))
+          side2-focus-terminal-by-id
+          side2-agent-question-p
+          side2-notify-agent-blocked
+          side2-blocked-agents-for-card
+          side2-build-blocked-agent-card-widgets))
 
 ;;; ===========================================================================
 ;;; 1. Antigravity (agy) JSONL Transcript Parser & Large Transcript Catch-Up
@@ -1038,21 +1042,133 @@ clearing TERMINAL's unread/attention flags (e.g. viewed remotely in cadrlet)."
                      *attention-queue*)
       (push (cons :agent-finished terminal) *attention-queue*))))
 
-(defun %focus-terminal-in-mission-control (terminal)
-  "Open/focus Mission Control and switch to TERMINAL."
-  (open-mission-control)
-  (dolist (app (%live-mission-control-apps))
-    (unless (closed-p app)
-      (setf (term-choice app) terminal)
-      (let ((tabs (widget app :tabs)))
-        (when (and tabs (not (eql (ui-selected-index tabs) *terminal-tab*)))
-          (setf (ui-selected-index tabs) *terminal-tab*
-                (last-tab app) *terminal-tab*)))
-      (when (compact-chrome-p app)
-        (setf (active-view app)
-              (if (eq (term-view-mode app) :chat) :chat :terminal)))
-      (show-terminal app terminal)
-      (refresh app))))
+(defun %focus-terminal-in-app (app terminal &key force-pty)
+  "Switch APP to TERMINAL (forcing raw :PTY terminal view when FORCE-PTY is true) and focus it."
+  (when (and app (not (closed-p app)) terminal)
+    (setf (term-choice app) terminal)
+    (when (and force-pty (eq (term-view-mode app) :chat))
+      (set-side2-terminal-view-mode app :pty))
+    (let ((tabs (widget app :tabs)))
+      (when (and tabs (not (eql (ui-selected-index tabs) *terminal-tab*)))
+        (setf (ui-selected-index tabs) *terminal-tab*
+              (last-tab app) *terminal-tab*)))
+    (when (compact-chrome-p app)
+      (setf (active-view app)
+            (if (and (not force-pty) (eq (term-view-mode app) :chat)) :chat :terminal)))
+    (show-terminal app terminal)
+    (refresh app)
+    (if (and (not force-pty) (eq (term-view-mode app) :chat))
+        (focus-chat-input app)
+        (focus-terminal app))))
+
+(defun %focus-terminal-in-mission-control (terminal &key force-pty)
+  "Focus Side2 Mission Control (or live Workbench Side2) and switch directly to TERMINAL."
+  (unless *mounted-controls*
+    (open-mission-control))
+  (let ((apps (%live-mission-control-apps)))
+    (unless apps
+      (open-mission-control)
+      (setf apps (%live-mission-control-apps)))
+    (dolist (app apps)
+      (%focus-terminal-in-app app terminal :force-pty force-pty))))
+
+(defun side2-agent-question-p (agent)
+  "True when AGENT is blocked on an interactive TUI question (source \"screen:question\"
+or detail starting with \"Question\", case-insensitive)."
+  (when (typep agent 'side2-agent)
+    (let ((src (or (side2-agent-source agent) ""))
+          (det (string-left-trim '(#\Space #\Tab #\Return #\Newline)
+                                 (or (side2-agent-detail agent) ""))))
+      (or (string-equal src "screen:question")
+          (and (>= (length det) 8)
+               (string-equal det "Question" :end1 8))))))
+
+(defun side2-notify-agent-blocked (agent)
+  "Emit a desktop notification for a :BLOCKED agent with no open MCP prompt.
+Clicking the notification jumps straight to AGENT's terminal in PTY mode.
+Uses :CRITICAL urgency and \"~A asks\" summary for screen:question / Question details."
+  (when (and (typep agent 'side2-agent)
+             (eq (side2-agent-state agent) :blocked)
+             (notany (lambda (prompt)
+                       (= (side2-prompt-session-id prompt) (side2-object-id agent)))
+                     (side2-open-prompts)))
+    (let* ((question-p (side2-agent-question-p agent))
+           (name (side2-agent-name agent))
+           (detail (or (side2-agent-detail agent) ""))
+           (term (side2-agent-terminal agent))
+           (summary (display-text
+                     (format nil (if question-p "~A asks" "~A is blocked") name)
+                     40))
+           (body (display-text
+                  (if (plusp (length detail)) detail "Waiting for you")
+                  90))
+           (action (if term
+                       (lambda () (%focus-terminal-in-mission-control term :force-pty t))
+                       #'open-mission-control)))
+      (push-notification
+       :app-name "side2"
+       :summary summary
+       :body body
+       :urgency (if question-p :critical :normal)
+       :timeout-ms (if question-p 12000 9000)
+       :action-fn action))))
+
+(defun side2-has-unviewed-question-p (app)
+  "True when any live :BLOCKED question agent (screen:question / Question detail)
+is waiting and APP is not already viewing its terminal in PTY mode."
+  (let* ((tv (and app (widget app :terminal-view)))
+         (viewed-term (and (terminal-shown-p app)
+                           (eq (term-view-mode app) :pty)
+                           tv (term-terminal tv))))
+    (some (lambda (a)
+            (and (eq (side2-agent-state a) :blocked)
+                 (side2-agent-question-p a)
+                 (not (eq viewed-term (side2-agent-terminal a)))))
+          (side2-all-agents))))
+
+(defun side2-blocked-agents-for-card ()
+  "Return live :BLOCKED agents (questions first) for the Side2 waiting-agent card."
+  (let ((blocked (remove-if-not (lambda (a) (eq (side2-agent-state a) :blocked))
+                                (side2-all-agents))))
+    (when blocked
+      (stable-sort blocked
+                   (lambda (a b)
+                     (and (side2-agent-question-p a)
+                          (not (side2-agent-question-p b))))))))
+
+(defun side2-build-blocked-agent-card-widgets (app blocked)
+  "Build retained card widgets for non-MCP :BLOCKED agents (e.g. screen:question / screen:approval)
+with a Jump to Terminal button that focuses the agent's live PTY."
+  (loop for agent in blocked
+        for idx from 0
+        for term = (side2-agent-terminal agent)
+        for q-p = (side2-agent-question-p agent)
+        for detail = (or (side2-agent-detail agent) "")
+        for name = (if term
+                       (or (side2-terminal-display-name term) (side2-agent-name agent))
+                       (side2-agent-name agent))
+        append
+        (let ((target-term term))
+          (list
+           (apply #'ui-row
+                  (loop for obj in (list agent target-term)
+                        when obj
+                          collect (make-instance 'ui-presentation-chip :object obj
+                                                 :ptype (present-object obj))))
+           (ui-lbl (format nil (if q-p "~A asks:" "~A is waiting:") name))
+           (make-instance 'ui-wrapped-label
+                          :text (display-text
+                                 (if (plusp (length detail))
+                                     detail
+                                     "Waiting for input in terminal.")
+                                 400))
+           (ui-btn "Jump to Terminal"
+                   (lambda ()
+                     (when target-term
+                       (%focus-terminal-in-app app target-term :force-pty t)))
+                   :id (list :jump-blocked (side2-object-id agent))
+                   :enabled-p (not (null target-term))
+                   :primary (zerop idx))))))
 
 (defun side2-notify-agent-finished (terminal)
   "Emit a desktop notification when TERMINAL's agent finished working while not viewed."
