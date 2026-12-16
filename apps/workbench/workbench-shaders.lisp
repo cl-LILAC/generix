@@ -845,7 +845,7 @@ Strictly 0 B allocated when paused (the default) or not active."
   (open-mode target :shaders))
 
 (let ((*registering-builtins* t))
-  (define-workbench-mode :shaders :label "Shaders" :order 55 :key-chord "Ctrl+8" :icon :palette
+  (define-workbench-mode :shaders :label "Shaders" :order 55 :key-chord "Ctrl+8" :icon :shaders
     :description "Ctrl+8 · Live CL -> GLSL ES 3.00 Shader Playground & Backdrop Studio"
     :header-builder #'build-shaders-header
     :body-builder   #'build-shaders-body

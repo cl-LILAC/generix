@@ -309,6 +309,7 @@ TITLE aliases LABEL, BUILDER aliases BODY-BUILDER, and REFRESH aliases POLL-FN/O
     (:terminal   . "assets/icons/workbench/terminal.png")
     (:docs       . "assets/icons/workbench/docs.png")
     (:logs       . "assets/icons/workbench/logs.png")
+    (:shaders    . "assets/icons/apps/theme.png")
     (:pin        . "assets/icons/workbench/pin.png")))
 (defvar *workbench-icons* (make-hash-table :test #'eq :synchronized t))
 
