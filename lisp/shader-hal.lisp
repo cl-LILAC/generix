@@ -443,8 +443,10 @@ matching scene quads dirty. Returns T on success or NIL on failure."
                                 ((sb-alien:unsigned 32) +err-scratch-cap+))))
         (if (and (sb-sys:system-area-pointer-p ctx)
                  (not (sb-sys:sap= ctx (sb-sys:int-sap 0))))
-            (setf *egl-ctx* ctx
-                  *egl-last-error* nil)
+            (progn
+              (setf *egl-ctx* ctx
+                    *egl-last-error* nil)
+              ctx)
             (progn
               (setf *egl-last-error*
                     (%read-c-string-from-sap *err-scratch-sap* +err-scratch-cap+))

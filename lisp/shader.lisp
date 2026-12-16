@@ -2218,7 +2218,8 @@
                                   (%s-clamp (aref out 1) 0.0f0 1.0f0)
                                   (%s-clamp (aref out 2) 0.0f0 1.0f0)
                                   (%s-clamp (aref out 3) 0.0f0 1.0f0)))))))))
-        (handler-bind ((style-warning #'muffle-warning))
+        (handler-bind ((style-warning #'muffle-warning)
+                       (sb-ext:compiler-note #'muffle-warning))
           (compile nil form))))))
 
 ;;; ---------------------------------------------------------------------------
