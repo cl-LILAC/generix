@@ -386,7 +386,11 @@
        (list (make-instance 'ui-section-card :title "POWER SUPPLY"
                :children (list (caption "No battery telemetry available" :role :muted)))))
    (list (make-instance 'ui-section-card :title "POWER PROFILE"
-           :subtitle (unless (rack-state-profile s) "Unavailable")
+           :subtitle (cond ((null (rack-state-profile s)) "Unavailable")
+                           ((and (typep (rack-backend app) 'linux-hardware-backend)
+                                 (eq (profile-driver (rack-backend app)) :hostd))
+                            "lilac-hostd")
+                           (t nil))
            :children
            (list (apply #'row
                         (mapcar (lambda (profile label)
@@ -904,7 +908,7 @@
   "Find the active descendant control of NODE whose UI-ID equals ID."
   (ui-find-node node id :active-only t))
 
-(defun show-bay (app state ok)
+(defun show-bay (app state ok &optional err)
   (let* ((tabs (rack-tabs app))
          (page (first (ui-active-children tabs)))
          (root (ui-app-root app))
@@ -919,20 +923,26 @@
     (ui-rebuild-children page (list (make-instance 'ui-vstack :gap 8 :padding 7 :children children)))
     (when id (ui-focus root (find-control root id)))
     (setf (ui-label-text (rack-status app))
-          (cond ((not ok) "Change failed. Check device access or service status.")
+          (cond ((not ok)
+                 (if (and (stringp err) (plusp (length err)))
+                     err
+                     "Change failed. Check device access or service status."))
                 ((typep (rack-backend app) 'mock-hardware-backend) "Mock hardware")
                 (t "Linux hardware")))))
 
 (defun sample-bay (backend tab action force)
-  (let ((ok (or (not action) (funcall action backend))))
-    (values (read-hardware backend tab :force (or force (not (null action)))) ok)))
+  (multiple-value-bind (ok err)
+      (if action (funcall action backend) (values t nil))
+    (values (read-hardware backend tab :force (or force (not (null action))))
+            ok
+            (unless ok err))))
 
 (defun request-update (app &optional action (force t))
   (let ((b (rack-backend app)) (tab (rack-tab app)))
     (cond
       ((typep b 'mock-hardware-backend)
-       (multiple-value-bind (state ok) (sample-bay b tab action force)
-         (show-bay app state ok)))
+       (multiple-value-bind (state ok err) (sample-bay b tab action force)
+         (show-bay app state ok err)))
       ((busy-tab app)
        ;; Serialize writes with reads. Multiple refresh requests collapse to one.
        (if action
@@ -966,7 +976,7 @@
                  ((or (refresh-pending-p app) (not (eq tab (rack-tab app))))
                   (setf (refresh-pending-p app) nil)
                   (refresh-hardware-rack app))
-                 ((eq :ok (car reply)) (show-bay app (second reply) (third reply)))
+                 ((eq :ok (car reply)) (show-bay app (second reply) (third reply) (fourth reply)))
                  (t (setf (ui-label-text (rack-status app)) "Hardware service unavailable")))))))
     ((and (not (wizard-open-p app)) (not (wifi-wizard-open-p app)) (>= now (next-refresh app)))
      (request-update app nil nil))))

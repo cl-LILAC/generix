@@ -11,7 +11,8 @@
      (:file "async-jobs"         :pathname "lisp/async-jobs"         :depends-on ("package"))
      (:file "lisp-structural"    :pathname "lisp/lisp-structural")
      (:file "syntax-engine"      :pathname "lisp/syntax-engine")
-     (:file "brightness"         :pathname "lisp/brightness"         :depends-on ("async-jobs"))
+     (:file "hostd-client"       :pathname "lisp/hostd-client"       :depends-on ("package"))
+     (:file "brightness"         :pathname "lisp/brightness"         :depends-on ("async-jobs" "hostd-client"))
      ;; Protocols, audio/motion feedback, fault isolation, HAL ABI, framebuffer & Tier-1 engine
      (:file "protocol"           :pathname "lisp/protocol"           :depends-on ("package"))
      (:file "sound"              :pathname "lisp/sound"              :depends-on ("protocol"))

@@ -845,6 +845,167 @@ done")
       (let ((scan (bt-read-scan-state *hardware-backend*)))
         (and (not (bt-scan-scanning-p scan)) (not (bt-scan-target scan)))))))
 
+(defun hostd-rpc-tests (dir)
+  "Exercise generix.hostd, generix.brightness, and Hardware Rack over a live loopback AF_UNIX socket."
+  (let* ((sock-path (format nil "/tmp/gx-hostd-test-~D-~D.sock"
+                            (sb-posix:getpid) (random 1000000)))
+         (server (make-instance 'sb-bsd-sockets:local-socket :type :stream))
+         (state-profile :balanced)
+         (state-brightness 45)
+         (fail-profile nil)
+         (saw-package-prefix nil)
+         (stop nil)
+         (thread nil))
+    (ignore-errors (delete-file sock-path))
+    (sb-bsd-sockets:socket-bind server sock-path)
+    (sb-bsd-sockets:socket-listen server 8)
+    (labels ((handle-line (line)
+               ;; lilac-hostd rejects package-qualified symbols such as COMMON-LISP:NIL.
+               (when (search "COMMON-LISP:" line :test #'char-equal)
+                 (setf saw-package-prefix t))
+               (let* ((form (let ((*read-eval* nil)) (read-from-string line)))
+                      (id (getf form :id))
+                      (op (getf form :op))
+                      (args (getf form :args)))
+                 (case op
+                   (:power-status
+                    (list :id id :ok t
+                          :result (list :ac-online-p t
+                                        :batteries (list (list :name "BAT0" :capacity 84
+                                                               :status :charging :power-uw 14000000))
+                                        :backlights (list (list :name "amdgpu_bl0"
+                                                                :brightness state-brightness
+                                                                :max-brightness 100
+                                                                :percent state-brightness))
+                                        :cpu-governor "schedutil"
+                                        :profile state-profile)))
+                   (:power-set-backlight
+                    (let ((pct (getf args :percent))
+                          (dev (or (getf args :device) "amdgpu_bl0")))
+                      (setf state-brightness pct)
+                      (list :id id :ok t
+                            :result (list :device dev :brightness pct :max-brightness 100 :percent pct))))
+                   (:power-set-profile
+                    (if fail-profile
+                        (list :id id :ok nil
+                              :error (list :type :auth-required :message "Authentication required"))
+                        (let ((prof (getf args :profile)))
+                          (setf state-profile prof)
+                          (list :id id :ok t
+                                :result (list :profile prof :mechanism :platform-profile :governor "schedutil")))))
+                   (t
+                    (list :id id :ok nil
+                          :error (list :type :unknown-op :message "Unknown op")))))))
+      (setf thread
+            (sb-thread:make-thread
+             (lambda ()
+               (loop until stop do
+                 (handler-case
+                     (let ((client (sb-bsd-sockets:socket-accept server)))
+                       (when client
+                         (unwind-protect
+                              (let* ((io (sb-bsd-sockets:socket-make-stream
+                                          client :input t :output t
+                                          :element-type 'character :external-format :utf-8))
+                                     (line (read-line io nil nil)))
+                                (when line
+                                  (let ((reply (handle-line line)))
+                                    (with-standard-io-syntax
+                                      (let ((*print-pretty* nil) (*print-readably* nil))
+                                        (write reply :stream io)
+                                        (write-char #\Newline io)
+                                        (finish-output io))))))
+                           (ignore-errors (sb-bsd-sockets:socket-close client)))))
+                   (error () (when stop (return))))))
+             :name "test-mock-hostd"))
+      (unwind-protect
+           (let* ((ro-bl-dir (merge-pathnames "ro-backlight/" dir))
+                  (ro-bl-file (merge-pathnames "amdgpu_bl0/brightness" ro-bl-dir))
+                  (ro-sys-dir (merge-pathnames "ro-sys/" dir))
+                  (ro-pp-file (merge-pathnames "firmware/acpi/platform_profile" ro-sys-dir)))
+             (put ro-bl-dir "amdgpu_bl0/max_brightness" "100")
+             (put ro-bl-dir "amdgpu_bl0/brightness" "45")
+             (sb-posix:chmod (namestring ro-bl-file) #o444)
+             (put ro-sys-dir "firmware/acpi/platform_profile" "balanced")
+             (sb-posix:chmod (namestring ro-pp-file) #o444)
+             (unwind-protect
+                  (progn
+                    ;; 1. Brightness via lilac-hostd bypasses read-only sysfs cleanly.
+                    (let ((generix.brightness:*brightness-sysfs-root* ro-bl-dir)
+                          (generix.brightness:*brightness-command* nil)
+                          (generix.hostd:*hostd-socket-path* sock-path))
+                      (run-check "generix.brightness sets backlight through lilac-hostd even when sysfs is 0444"
+                        (and (= 80 (generix.brightness:brightness-set-percent 80))
+                             (= 80 state-brightness)
+                             (not saw-package-prefix))))
+                    ;; 2. Brightness falls back to lilac-hostd for reads when sysfs has no backlight.
+                    (let ((generix.brightness:*brightness-sysfs-root* (merge-pathnames "empty-bl/" dir))
+                          (generix.brightness:*brightness-command* nil)
+                          (generix.hostd:*hostd-socket-path* sock-path))
+                      (run-check "generix.brightness reads and steps backlight via lilac-hostd without sysfs"
+                        (and (generix.brightness:brightness-available-p)
+                             (equal "amdgpu_bl0" (generix.brightness:brightness-device-name))
+                             (= 80 (generix.brightness:brightness-get-percent))
+                             (= 75 (generix.brightness:brightness-down 5))
+                             (= 75 state-brightness))))
+                    ;; 3. Hardware Rack reads & writes power profile and backlight through lilac-hostd.
+                    (let* ((b (make-instance 'linux-hardware-backend
+                                :sysfs ro-sys-dir
+                                :hostd-socket sock-path
+                                :runner (lambda (argv) (declare (ignore argv)) nil)))
+                           (p (read-hardware b :power :force t)))
+                      (run-check "Hardware Rack detects lilac-hostd power profile and supply fallback"
+                        (and (eq :balanced (rack-state-profile p))
+                             (eq :hostd (rack::profile-driver b))
+                             (= 2 (length (rack-state-supplies p)))))
+                      (run-check "Hardware Rack sets :low-power -> :power-saver and :performance via lilac-hostd"
+                        (and (set-power-profile b :low-power)
+                             (eq :power-saver state-profile)
+                             (eq :low-power (rack-state-profile (read-hardware b :power :force t)))
+                             (set-power-profile b :performance)
+                             (eq :performance state-profile)
+                             (eq :performance (rack-state-profile (read-hardware b :power :force t)))))
+                      (let ((generix.brightness:*brightness-sysfs-root* ro-bl-dir)
+                            (generix.brightness:*brightness-command* nil))
+                        (run-check "Hardware Rack set-brightness routes through lilac-hostd"
+                          (and (= 60 (set-brightness b 60))
+                               (= 60 state-brightness))))
+                      ;; 4. Auth/permission errors surface clear diagnostic messages.
+                      (setf fail-profile t)
+                      (multiple-value-bind (ok err) (set-power-profile b :balanced)
+                        (run-check "Hardware Rack surfaces lilac-hostd :auth-required error clearly"
+                          (and (null ok) (stringp err)
+                               (search "policy.sexp" err :test #'char-equal))))
+                      (setf fail-profile nil))
+                    ;; 5. Unwritable sysfs platform_profile reports actionable error instead of silent NIL.
+                    ;; Under root (e.g. build containers), chmod 0444 stays writable, so replace with a
+                    ;; directory after probing :acpi to force an open-for-write error deterministically.
+                    (let* ((b (make-instance 'linux-hardware-backend
+                                :sysfs ro-sys-dir
+                                :hostd-socket :disabled
+                                :runner (lambda (argv) (declare (ignore argv)) nil)))
+                           (as-root (zerop (sb-posix:geteuid))))
+                      (read-hardware b :power :force t)
+                      (when as-root
+                        (sb-posix:chmod (namestring ro-pp-file) #o600)
+                        (delete-file ro-pp-file)
+                        (sb-posix:mkdir (namestring ro-pp-file) #o700))
+                      (unwind-protect
+                           (multiple-value-bind (ok err) (set-power-profile b :performance)
+                             (run-check "Unwritable sysfs platform_profile surfaces permission hint"
+                               (and (null ok) (stringp err)
+                                    (search "lilac-hostd" err :test #'char-equal))))
+                        (when as-root
+                          (ignore-errors (sb-posix:rmdir (namestring ro-pp-file)))
+                          (put ro-sys-dir "firmware/acpi/platform_profile" "balanced")))))
+               (ignore-errors (sb-posix:chmod (namestring ro-bl-file) #o600))
+               (ignore-errors (sb-posix:chmod (namestring ro-pp-file) #o600))))
+        (setf stop t)
+        (ignore-errors (sb-bsd-sockets:socket-close server))
+        (when (and thread (sb-thread:thread-alive-p thread))
+          (ignore-errors (sb-thread:join-thread thread :timeout 1)))
+        (ignore-errors (delete-file sock-path))))))
+
 (with-checks ("Hardware Rack")
   (let ((generix.sound:*sound-player-command* nil))
     (with-temp-dir (dir "rack-" :in "build/")
@@ -854,6 +1015,7 @@ done")
       (pairing-parser-tests)
       (mock-pairing-tests)
       (pipe-tests dir)
+      (hostd-rpc-tests dir)
       (let ((app (make-instance 'hardware-rack-app :backend (make-instance 'mock-hardware-backend))))
         (exercise-controls app)
         (exercise-wizard app)

@@ -379,10 +379,33 @@
    (bluetoothctl :initarg :bluetoothctl :initform "bluetoothctl" :reader bluetoothctl-program)
    (runner :initarg :runner :initform #'command-output :reader runner)
    (sysfs :initarg :sysfs :initform #p"/sys/" :reader sysfs)
+   (hostd-socket :initarg :hostd-socket :initform :auto :accessor hostd-socket)
    (cache :initform (make-hash-table :synchronized t) :reader snapshots)
    (wifi-driver :initform nil :accessor wifi-driver)
    (wifi-adapter :initform nil :accessor wifi-adapter)
    (profile-driver :initform nil :accessor profile-driver)))
+
+(defun backend-hostd-socket (b)
+  "Resolve lilac-hostd socket path for B, or NIL when disabled/unavailable.
+In :AUTO mode, only probes lilac-hostd when B targets real /sys/ so fixture
+backends using a temporary :SYSFS directory remain hermetic on Lilac hosts."
+  (let ((cfg (hostd-socket b)))
+    (cond
+      ((or (null cfg) (eq cfg :disabled) (equal cfg "")) nil)
+      ((stringp cfg) (generix.hostd:hostd-available-p cfg))
+      ((eq cfg :auto)
+       (when (equal (sysfs b) #p"/sys/")
+         (generix.hostd:hostd-available-p)))
+      (t nil))))
+
+(defun %brightness-hostd-override (b)
+  "Return the *HOSTD-SOCKET-PATH* dynamic binding for B's brightness calls."
+  (let ((cfg (hostd-socket b)))
+    (cond
+      ((or (null cfg) (eq cfg :disabled) (equal cfg "")) :disabled)
+      ((stringp cfg) cfg)
+      ((and (eq cfg :auto) (not (equal (sysfs b) #p"/sys/"))) :disabled)
+      (t generix.hostd:*hostd-socket-path*))))
 
 (defun run (b &rest argv)
   (ignore-errors (funcall (runner b) argv)))
@@ -554,7 +577,13 @@
 
 (defmethod set-brightness ((b linux-hardware-backend) percent)
   (remhash :display (snapshots b))
-  (ignore-errors (generix.brightness:brightness-set-percent (level percent))))
+  (let ((generix.hostd:*hostd-socket-path* (%brightness-hostd-override b)))
+    (multiple-value-bind (res err)
+        (handler-case (generix.brightness:brightness-set-percent (level percent))
+          (error (e) (values nil (format nil "Backlight error: ~A" e))))
+      (if res
+          (values res nil)
+          (values nil (or err "Backlight write failed — start lilac-hostd or see packaging/README.md"))))))
 
 ;;; Power supply class units are microvolts, microamps and microwatts.
 (defun read-supply (dir)
@@ -577,13 +606,53 @@
     (:balanced "balanced" "balanced-performance")
     (:performance "performance")))
 
+(defun %hostd-profile->rack (kw)
+  (case kw
+    ((:power-saver :low-power :quiet :cool) :low-power)
+    ((:balanced :balanced-performance) :balanced)
+    (:performance :performance)
+    (t nil)))
+
+(defun %supplies-from-hostd (status)
+  (let ((out '()))
+    (when (getf status :ac-online-p)
+      (push (make-instance 'power-supply-state :name "AC" :status "Online") out))
+    (dolist (bat (getf status :batteries))
+      (when (listp bat)
+        (let ((power-uw (getf bat :power-uw)))
+          (push (make-instance 'power-supply-state
+                  :name (or (getf bat :name) "BAT")
+                  :charge (getf bat :capacity)
+                  :status (let ((st (getf bat :status)))
+                            (if (symbolp st) (string-capitalize (symbol-name st)) (or st "Unknown")))
+                  :watts (and (integerp power-uw) (/ (abs power-uw) 1d6)))
+                out))))
+    (nreverse out)))
+
 (defun read-power (b)
-  (let* ((ppd (trim (run b "powerprofilesctl" "get")))
-         (acpi (unless ppd (sys-line (sysfs b) "firmware/acpi/platform_profile")))
-         (profile (find-if (lambda (p) (member (or ppd acpi) (cdr p) :test #'equal)) *profiles*)))
-    (setf (profile-driver b) (cond (ppd :ppd) (acpi :acpi)))
-    (make-rack-state :profile (car profile)
-      :supplies (remove nil (mapcar #'read-supply (class-devices b "class/power_supply/*/"))))))
+  (let* ((sock (backend-hostd-socket b))
+         (hostd-status nil)
+         (hostd-profile nil))
+    (when sock
+      (multiple-value-bind (status ok) (generix.hostd:hostd-power-status :socket-path sock)
+        (when (and ok (listp status))
+          (setf hostd-status status
+                hostd-profile (%hostd-profile->rack (getf status :profile))))))
+    (let* ((ppd (unless hostd-profile (trim (run b "powerprofilesctl" "get"))))
+           (acpi (unless (or hostd-profile ppd)
+                   (sys-line (sysfs b) "firmware/acpi/platform_profile")))
+           (fallback (when (or ppd acpi)
+                       (car (find-if (lambda (p) (member (or ppd acpi) (cdr p) :test #'equal))
+                                     *profiles*))))
+           (profile (or hostd-profile fallback))
+           (sysfs-supplies (remove nil (mapcar #'read-supply (class-devices b "class/power_supply/*/"))))
+           (supplies (or sysfs-supplies
+                         (when hostd-status (%supplies-from-hostd hostd-status)))))
+      (setf (profile-driver b)
+            (cond (hostd-profile :hostd)
+                  (ppd :ppd)
+                  (acpi :acpi)))
+      (make-rack-state :profile profile :supplies supplies))))
 
 (defmethod set-power-profile ((b linux-hardware-backend) profile)
   (unless (profile-driver b) (read-hardware b :power))
@@ -591,7 +660,17 @@
   (let ((names (cdr (assoc profile *profiles*))))
     (when names
       (case (profile-driver b)
-        (:ppd (run b "powerprofilesctl" "set" (first names)))
+        (:hostd
+         (multiple-value-bind (res ok err)
+             (generix.hostd:hostd-set-power-profile profile :socket-path (backend-hostd-socket b))
+           (declare (ignore res))
+           (if ok
+               (values t nil)
+               (values nil (or err "lilac-hostd failed to set power profile")))))
+        (:ppd
+         (if (run b "powerprofilesctl" "set" (first names))
+             (values t nil)
+             (values nil "powerprofilesctl failed — check power-profiles-daemon status")))
         (:acpi
          (let* ((choices (sys-line (sysfs b) "firmware/acpi/platform_profile_choices"))
                 (available (and choices (uiop:split-string choices)))
@@ -599,10 +678,14 @@
                           (find-if (lambda (n) (member n available :test #'equal)) names)
                           (if (eq :low-power profile) "low-power" (first names)))))
            (when name
-             (ignore-errors
-               (with-open-file (out (merge-pathnames "firmware/acpi/platform_profile" (sysfs b))
-                                    :direction :output :if-exists :overwrite :if-does-not-exist nil)
-                 (when out (write-line name out) t))))))))))
+             (handler-case
+                 (with-open-file (out (merge-pathnames "firmware/acpi/platform_profile" (sysfs b))
+                                      :direction :output :if-exists :overwrite :if-does-not-exist nil)
+                   (if out
+                       (progn (write-line name out) (values t nil))
+                       (values nil "ACPI platform_profile unavailable")))
+               (error ()
+                 (values nil "Permission denied on platform_profile — start lilac-hostd or see packaging/README.md"))))))))))
 
 ;;; Link status is independent of the wireless daemon. Retain class names
 ;;; through symlinks, including when the adapter has no carrier.
@@ -1132,8 +1215,10 @@ into removable/hotplug/USB/MMC STORAGE-VOLUME objects."
         (cdr entry)
         (let ((s (ecase tab
                    (:audio (read-audio b))
-                   (:display (make-rack-state
-                              :brightness (ignore-errors (generix.brightness:brightness-get-percent))))
+                   (:display
+                    (let ((generix.hostd:*hostd-socket-path* (%brightness-hostd-override b)))
+                      (make-rack-state
+                       :brightness (ignore-errors (generix.brightness:brightness-get-percent)))))
                    (:power (read-power b))
                    (:network (read-network b))
                    (:storage (read-storage b)))))
