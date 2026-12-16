@@ -20,6 +20,16 @@
 #pragma weak libinput_device_config_tap_set_enabled
 #pragma weak libinput_device_config_tap_set_button_map
 #pragma weak libinput_device_config_tap_set_drag_enabled
+#pragma weak libinput_device_config_scroll_has_natural_scroll
+#pragma weak libinput_device_config_scroll_set_natural_scroll_enabled
+#pragma weak libinput_device_config_dwt_is_available
+#pragma weak libinput_device_config_dwt_set_enabled
+#pragma weak libinput_device_config_accel_is_available
+#pragma weak libinput_device_config_accel_set_speed
+#pragma weak libinput_device_config_accel_get_profiles
+#pragma weak libinput_device_config_accel_set_profile
+#pragma weak libinput_device_config_left_handed_is_available
+#pragma weak libinput_device_config_left_handed_set
 #endif
 #include <wlr/backend/session.h>
 #include <wlr/types/wlr_cursor.h>
@@ -47,19 +57,28 @@ static void on_request_set_primary_selection(struct wl_listener *listener, void 
  * -------------------------------------------------------------------------- */
 static void apply_xkb_keymap_to_keyboard(hal_ctx_t *ctx, struct hal_keyboard *kb) {
     if (!ctx || !kb || !kb->wlr_keyboard) return;
+    char layout[64];
+    char variant[64];
     char opts[256];
     pthread_mutex_lock(&ctx->xkb_lock);
+    snprintf(layout, sizeof(layout), "%s", ctx->xkb_layout);
+    snprintf(variant, sizeof(variant), "%s", ctx->xkb_variant);
     snprintf(opts, sizeof(opts), "%s", ctx->xkb_options);
     pthread_mutex_unlock(&ctx->xkb_lock);
 
     struct xkb_rule_names rules = {0};
-    if (opts[0] != '\0') {
-        rules.options = opts;
-    }
+    if (layout[0] != '\0') rules.layout = layout;
+    if (variant[0] != '\0') rules.variant = variant;
+    if (opts[0] != '\0') rules.options = opts;
     struct xkb_context *xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     if (!xkb_ctx) return;
     struct xkb_keymap *keymap =
         xkb_keymap_new_from_names(xkb_ctx, &rules, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    if (!keymap && (layout[0] != '\0' || variant[0] != '\0')) {
+        struct xkb_rule_names fallback_rules = {0};
+        if (opts[0] != '\0') fallback_rules.options = opts;
+        keymap = xkb_keymap_new_from_names(xkb_ctx, &fallback_rules, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    }
     if (!keymap) {
         keymap = xkb_keymap_new_from_names(xkb_ctx, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS);
     }
@@ -68,6 +87,18 @@ static void apply_xkb_keymap_to_keyboard(hal_ctx_t *ctx, struct hal_keyboard *kb
         xkb_keymap_unref(keymap);
     }
     xkb_context_unref(xkb_ctx);
+}
+
+void hal_priv_update_keyboard_repeat(hal_ctx_t *ctx) {
+    if (!ctx) return;
+    int rate = atomic_load(&ctx->kb_repeat_rate);
+    int delay = atomic_load(&ctx->kb_repeat_delay);
+    struct hal_keyboard *kb;
+    wl_list_for_each(kb, &ctx->keyboards, link) {
+        if (kb->wlr_keyboard) {
+            wlr_keyboard_set_repeat_info(kb->wlr_keyboard, rate, delay);
+        }
+    }
 }
 
 void hal_priv_on_session_active(struct wl_listener *listener, void *data) {
@@ -422,20 +453,63 @@ static void on_pinch_end(struct wl_listener *listener, void *data) {
 }
 
 #if WLR_HAS_LIBINPUT_BACKEND
-static void apply_tap_policy(struct libinput_device *device, bool enabled) {
-    libinput_device_config_tap_set_button_map(device, LIBINPUT_CONFIG_TAP_MAP_LRM);
-    libinput_device_config_tap_set_drag_enabled(device, LIBINPUT_CONFIG_DRAG_ENABLED);
-    libinput_device_config_tap_set_enabled(device, enabled ? LIBINPUT_CONFIG_TAP_ENABLED
-                                                           : LIBINPUT_CONFIG_TAP_DISABLED);
+static void apply_pointer_policy(hal_ctx_t *ctx, struct libinput_device *device) {
+    if (!ctx || !device) return;
+    if (libinput_device_config_tap_get_finger_count &&
+        libinput_device_config_tap_set_enabled &&
+        libinput_device_config_tap_set_button_map &&
+        libinput_device_config_tap_set_drag_enabled &&
+        libinput_device_config_tap_get_finger_count(device) > 0) {
+        bool enabled = atomic_load(&ctx->tap_enabled);
+        libinput_device_config_tap_set_button_map(device, LIBINPUT_CONFIG_TAP_MAP_LRM);
+        libinput_device_config_tap_set_drag_enabled(device, LIBINPUT_CONFIG_DRAG_ENABLED);
+        libinput_device_config_tap_set_enabled(device, enabled ? LIBINPUT_CONFIG_TAP_ENABLED
+                                                               : LIBINPUT_CONFIG_TAP_DISABLED);
+    }
+    if (libinput_device_config_scroll_has_natural_scroll &&
+        libinput_device_config_scroll_set_natural_scroll_enabled &&
+        libinput_device_config_scroll_has_natural_scroll(device)) {
+        bool nat = atomic_load(&ctx->natural_scroll_enabled);
+        libinput_device_config_scroll_set_natural_scroll_enabled(device, nat ? 1 : 0);
+    }
+    if (libinput_device_config_dwt_is_available &&
+        libinput_device_config_dwt_set_enabled &&
+        libinput_device_config_dwt_is_available(device)) {
+        bool dwt = atomic_load(&ctx->dwt_enabled);
+        libinput_device_config_dwt_set_enabled(device, dwt ? LIBINPUT_CONFIG_DWT_ENABLED
+                                                           : LIBINPUT_CONFIG_DWT_DISABLED);
+    }
+    if (libinput_device_config_accel_is_available &&
+        libinput_device_config_accel_set_speed &&
+        libinput_device_config_accel_is_available(device)) {
+        double speed = (double)atomic_load(&ctx->pointer_accel_micro) / 1000000.0;
+        libinput_device_config_accel_set_speed(device, speed);
+    }
+    if (libinput_device_config_accel_get_profiles &&
+        libinput_device_config_accel_set_profile) {
+        uint32_t profiles = libinput_device_config_accel_get_profiles(device);
+        bool flat_p = atomic_load(&ctx->pointer_accel_flat);
+        enum libinput_config_accel_profile want = flat_p
+            ? LIBINPUT_CONFIG_ACCEL_PROFILE_FLAT
+            : LIBINPUT_CONFIG_ACCEL_PROFILE_ADAPTIVE;
+        if (profiles & (uint32_t)want) {
+            libinput_device_config_accel_set_profile(device, want);
+        }
+    }
+    if (libinput_device_config_left_handed_is_available &&
+        libinput_device_config_left_handed_set &&
+        libinput_device_config_left_handed_is_available(device)) {
+        bool left = atomic_load(&ctx->pointer_left_handed);
+        libinput_device_config_left_handed_set(device, left ? 1 : 0);
+    }
 }
 #endif
 
 void hal_priv_update_touchpads(hal_ctx_t *ctx) {
 #if WLR_HAS_LIBINPUT_BACKEND
-    bool enabled = atomic_load(&ctx->tap_enabled);
     struct hal_touchpad *pad;
     wl_list_for_each(pad, &ctx->touchpads, tap_link)
-        apply_tap_policy(pad->tap_device, enabled);
+        apply_pointer_policy(ctx, pad->tap_device);
 #else
     (void)ctx;
 #endif
@@ -468,12 +542,10 @@ static void listen_for_gestures(hal_ctx_t *ctx, struct wlr_pointer *pointer) {
 #if WLR_HAS_LIBINPUT_BACKEND
     if (wlr_input_device_is_libinput(&pointer->base)) {
         struct libinput_device *li = wlr_libinput_get_device_handle(&pointer->base);
-        if (li && libinput_device_config_tap_get_finger_count &&
-            libinput_device_config_tap_set_enabled && libinput_device_config_tap_set_button_map &&
-            libinput_device_config_tap_set_drag_enabled && libinput_device_config_tap_get_finger_count(li) > 0) {
+        if (li) {
             pad->tap_device = li;
             wl_list_insert(&ctx->touchpads, &pad->tap_link);
-            apply_tap_policy(li, atomic_load(&ctx->tap_enabled));
+            apply_pointer_policy(ctx, li);
         }
     }
 #endif
@@ -509,7 +581,9 @@ static void on_new_input(struct wl_listener *listener, void *data) {
         wl_list_insert(&ctx->keyboards, &kb->link);
 
         apply_xkb_keymap_to_keyboard(ctx, kb);
-        wlr_keyboard_set_repeat_info(wlr_kb, 25, 600);
+        wlr_keyboard_set_repeat_info(wlr_kb,
+                                     atomic_load(&ctx->kb_repeat_rate),
+                                     atomic_load(&ctx->kb_repeat_delay));
 
         kb->modifiers.notify = on_keyboard_modifiers;
         wl_signal_add(&wlr_kb->events.modifiers, &kb->modifiers);

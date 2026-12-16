@@ -154,12 +154,17 @@ new default keybinds are never wiped out by a saved config file."
   "Return T for bare XKB modifier keysyms (Shift, Control, Caps, Alt, Super, Hyper)."
   (and (integerp ks) (>= ks #xFFE1) (<= ks #xFFEE)))
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(settings-pending-power-action)))
+
 (defclass wm-settings-app (ui-window-app)
   ((tab            :initform :keybinds  :accessor settings-app-tab)         ;; :keybinds | :settings
    (keymap-name    :initform :global-wm :accessor settings-app-keymap-name)
    (filter         :initform ""         :accessor settings-app-filter)
    (capturing-p    :initform nil        :accessor settings-capturing-p)
    (capture-target :initform nil        :accessor settings-capture-target)  ;; (KM-NAME OLD-MODS OLD-KS CMD ARG)
+   (pending-power  :initform nil        :accessor settings-pending-power-action
+                   :documentation "Currently armed 2-step power action (:SUSPEND/:HIBERNATE/:REBOOT/:POWEROFF/:LOGOUT) awaiting confirmation, or NIL.")
    (status         :initform "Click [REBIND] to capture a new chord live, or switch to [SETTINGS]."
                    :accessor settings-app-status)
    (tabs :initform nil :accessor studio-tabs)
@@ -168,12 +173,18 @@ new default keybinds are never wiped out by a saved config file."
    (keymap-bar :accessor studio-keymap-bar)
    (key-scroll :accessor studio-key-scroll)
    (settings-scroll :accessor studio-settings-scroll)
+   (settings-rows :initform nil :accessor studio-settings-rows)
+   (ip-widgets :initform nil :accessor studio-ip-widgets)
+   (ip-cache :initform nil :accessor studio-ip-cache)
    (status-label :accessor studio-status-label)
    (keymap-snapshot :initform nil :accessor studio-keymaps)
    (binding-snapshot :initform nil :accessor studio-bindings)
    (binding-map :initform nil :accessor studio-binding-map)
    (rows-dirty :initform t :accessor studio-rows-dirty-p))
-  (:documentation "Interactive WM Settings & Keybinding Studio with press-to-rebind capture and Lisp config export."))
+  (:documentation "Interactive WM Settings & Keybinding Studio with press-to-rebind capture, Input & Power controls, and Lisp config export."))
+
+(setf (documentation 'settings-pending-power-action 'function)
+      "Return the pending 2-step session power action keyword armed in Settings Studio, or NIL.")
 
 (defmethod app-title ((app wm-settings-app))
   (if (eq (settings-app-tab app) :keybinds)
@@ -357,7 +368,295 @@ new default keybinds are never wiped out by a saved config file."
 
 (defparameter *xkb-presets*
   '(("Default" . "") ("Caps to Ctrl" . "ctrl:nocaps") ("Swap Caps/Ctrl" . "ctrl:swapcaps")
-    ("Caps to Esc" . "caps:escape")))
+    ("Swap Caps/Esc" . "caps:swapescape") ("Caps to Esc" . "caps:escape")))
+
+(defparameter *xkb-layout-presets*
+  '(("Default" "" :ip-layout-default)
+    ("us" "us" :ip-layout-us)
+    ("gb" "gb" :ip-layout-gb)
+    ("de" "de" :ip-layout-de)
+    ("fr" "fr" :ip-layout-fr)))
+
+(defparameter *xkb-variant-presets*
+  '(("Default" "" :ip-variant-default)
+    ("colemak" "colemak" :ip-variant-colemak)
+    ("dvorak" "dvorak" :ip-variant-dvorak)))
+
+(defparameter *caps-remap-presets*
+  '(("Default" "" :ip-caps-default)
+    ("Caps -> Ctrl" "ctrl:nocaps" :ip-caps-ctrl)
+    ("Swap Caps/Esc" "caps:swapescape" :ip-caps-swapesc)
+    ("Caps -> Esc" "caps:escape" :ip-caps-esc)))
+
+(defun %power-action-label (action)
+  (case action
+    (:lock "Lock Screen")
+    (:suspend "Suspend")
+    (:hibernate "Hibernate")
+    (:reboot "Reboot")
+    (:poweroff "Power Off")
+    (:logout "Log Out")
+    (otherwise (string-capitalize (symbol-name action)))))
+
+(defun %invoke-session-power (action)
+  "Invoke GENERIX.SESSION:TRIGGER-SESSION-POWER at runtime (settings loads before session)."
+  (let* ((pkg (find-package :generix.session))
+         (fn (and pkg (find-symbol "TRIGGER-SESSION-POWER" pkg))))
+    (if (and fn (fboundp fn))
+        (funcall fn action)
+        (values nil "Session power controller unavailable."))))
+
+(defun %safe-setting-value (name default)
+  (if (find-setting name)
+      (setting-value name)
+      default))
+
+(defun %arm-power-action (app action)
+  (setf (settings-pending-power-action app) action
+        (settings-app-status app)
+        (format nil "Confirm ~A below or click Cancel." (%power-action-label action)))
+  (%sync-power-confirm-bar app))
+
+(defun %clear-power-action (app &optional cancelled-p)
+  (let ((prev (settings-pending-power-action app)))
+    (setf (settings-pending-power-action app) nil)
+    (when (and cancelled-p prev)
+      (setf (settings-app-status app)
+            (format nil "Cancelled ~A." (%power-action-label prev))))
+    (%sync-power-confirm-bar app)))
+
+(defun %confirm-power-action (app)
+  (let ((action (settings-pending-power-action app)))
+    (when action
+      (setf (settings-pending-power-action app) nil)
+      (%sync-power-confirm-bar app)
+      (multiple-value-bind (ok msg) (%invoke-session-power action)
+        (setf (settings-app-status app)
+              (or msg (format nil "~A: ~:[failed~;ok~]" (%power-action-label action) ok)))))))
+
+(defun %sync-power-confirm-bar (app)
+  (let ((w (studio-ip-widgets app)))
+    (when w
+      (let* ((pending (settings-pending-power-action app))
+             (bar (getf w :confirm-bar))
+             (lbl (getf w :confirm-label))
+             (btn (getf w :confirm-btn)))
+        (when pending
+          (let ((name (%power-action-label pending)))
+            (setf (ui-label-text lbl) (format nil "Confirm ~A?" name)
+                  (ui-label-text btn) (format nil "Confirm ~A" name))))
+        (setf (ui-visible-p bar) (not (null pending)))))))
+
+(defun %build-input-power-panel (app)
+  "Construct the dedicated Input & Power control panel for Settings Studio."
+  (let* (;; --- Touchpad ---
+         (tap-toggle (make-instance 'ui-toggle :id :ip-touchpad-tap :label "Tap-to-Click"
+                       :action (lambda (n) (write-studio-setting app :touchpad-tap-to-click (ui-value n)))))
+         (nat-toggle (make-instance 'ui-toggle :id :ip-touchpad-natural-scroll :label "Natural Scroll"
+                       :action (lambda (n) (write-studio-setting app :touchpad-natural-scroll (ui-value n)))))
+         (dwt-toggle (make-instance 'ui-toggle :id :ip-touchpad-dwt :label "Disable While Typing"
+                       :action (lambda (n) (write-studio-setting app :touchpad-dwt (ui-value n)))))
+         ;; --- Pointer ---
+         (speed-slider (make-instance 'ui-slider :id :ip-pointer-accel-speed :min -100 :max 100 :min-w 150
+                         :action (lambda (n) (write-studio-setting app :pointer-accel-speed (ui-value n)))))
+         (speed-label (make-instance 'ui-label :id :ip-pointer-speed-label :label "0% (0.00)" :min-w 90))
+         (accel-adaptive (make-instance 'ui-button :id :ip-accel-adaptive :label "Adaptive"
+                           :action (lambda (n) (declare (ignore n))
+                                     (write-studio-setting app :pointer-accel-profile :adaptive))))
+         (accel-flat (make-instance 'ui-button :id :ip-accel-flat :label "Flat"
+                       :action (lambda (n) (declare (ignore n))
+                                 (write-studio-setting app :pointer-accel-profile :flat))))
+         (left-toggle (make-instance 'ui-toggle :id :ip-pointer-left-handed :label "Left-Handed"
+                        :action (lambda (n) (write-studio-setting app :pointer-left-handed (ui-value n)))))
+         ;; --- Keyboard ---
+         (layout-input (make-instance 'ui-text-input :id :ip-xkb-layout :value "" :min-w 72
+                         :action (lambda (n)
+                                   (write-studio-setting app :xkb-layout
+                                     (string-trim '(#\Space #\Tab) (ui-value n))))))
+         (variant-input (make-instance 'ui-text-input :id :ip-xkb-variant :value "" :min-w 96
+                          :action (lambda (n)
+                                    (write-studio-setting app :xkb-variant
+                                      (string-trim '(#\Space #\Tab) (ui-value n))))))
+         (layout-btns
+           (loop for (lbl val wid) in *xkb-layout-presets*
+                 collect (let ((v val))
+                           (cons v (make-instance 'ui-button :id wid :label lbl
+                                     :action (lambda (n) (declare (ignore n))
+                                               (write-studio-setting app :xkb-layout v)))))))
+         (variant-btns
+           (loop for (lbl val wid) in *xkb-variant-presets*
+                 collect (let ((v val))
+                           (cons v (make-instance 'ui-button :id wid :label lbl
+                                     :action (lambda (n) (declare (ignore n))
+                                               (write-studio-setting app :xkb-variant v)))))))
+         (caps-btns
+           (loop for (lbl val wid) in *caps-remap-presets*
+                 collect (let ((v val))
+                           (cons v (make-instance 'ui-button :id wid :label lbl
+                                     :action (lambda (n) (declare (ignore n))
+                                               (write-studio-setting app :xkb-options v)))))))
+         (apply-xkb-btn (studio-button "Apply" :ip-xkb-apply
+                          (lambda ()
+                            (write-studio-setting app :xkb-layout
+                              (string-trim '(#\Space #\Tab) (ui-value layout-input)))
+                            (write-studio-setting app :xkb-variant
+                              (string-trim '(#\Space #\Tab) (ui-value variant-input))))
+                          :id :ip-xkb-apply))
+         (rate-slider (make-instance 'ui-slider :id :ip-kb-repeat-rate :min 5 :max 120 :min-w 120
+                        :action (lambda (n) (write-studio-setting app :keyboard-repeat-rate (ui-value n)))))
+         (rate-label (make-instance 'ui-label :id :ip-kb-repeat-rate-label :label "35 Hz" :min-w 56))
+         (delay-slider (make-instance 'ui-slider :id :ip-kb-repeat-delay :min 100 :max 1500 :min-w 120
+                         :action (lambda (n) (write-studio-setting app :keyboard-repeat-delay (ui-value n)))))
+         (delay-label (make-instance 'ui-label :id :ip-kb-repeat-delay-label :label "250 ms" :min-w 64))
+         ;; --- Session & Power ---
+         (lock-btn (studio-button "Lock Screen (Super+L)" :ip-power-lock
+                     (lambda ()
+                       (%clear-power-action app nil)
+                       (multiple-value-bind (ok msg) (%invoke-session-power :lock)
+                         (setf (settings-app-status app)
+                               (or msg (if ok "Session locked." "Lock failed.")))))
+                     :id :ip-power-lock))
+         (suspend-btn (studio-button "Suspend" :ip-power-suspend
+                        (lambda () (%arm-power-action app :suspend)) :id :ip-power-suspend))
+         (hibernate-btn (studio-button "Hibernate" :ip-power-hibernate
+                          (lambda () (%arm-power-action app :hibernate)) :id :ip-power-hibernate))
+         (reboot-btn (studio-button "Reboot" :ip-power-reboot
+                       (lambda () (%arm-power-action app :reboot)) :id :ip-power-reboot))
+         (poweroff-btn (studio-button "Power Off" :ip-power-poweroff
+                         (lambda () (%arm-power-action app :poweroff)) :id :ip-power-poweroff))
+         (logout-btn (studio-button "Log Out" :ip-power-logout
+                       (lambda () (%arm-power-action app :logout)) :id :ip-power-logout))
+         (confirm-label (make-instance 'ui-label :id :ip-power-confirm-label :label "Confirm action?"))
+         (confirm-btn (make-instance 'ui-button :id :ip-power-confirm :label "Confirm" :primary t
+                        :action (lambda (n) (declare (ignore n)) (%confirm-power-action app))))
+         (cancel-btn (studio-button "Cancel" :ip-power-cancel
+                       (lambda () (%clear-power-action app t)) :id :ip-power-cancel))
+         (confirm-bar (make-instance 'ui-hstack :id :ip-power-confirm-bar :padding 2 :gap 6 :visible-p nil
+                        :children (list confirm-label confirm-btn cancel-btn)))
+         (panel
+           (make-instance 'ui-vstack :id :input-power-panel :align :start :padding 4 :gap 4
+             :children
+             (list
+               (make-instance 'ui-label :label "Input & Power" :color-role :accent)
+               ;; Touchpad
+               (make-instance 'ui-hstack :padding 0 :gap 6
+                 :children (list (make-instance 'ui-label :label "Touchpad" :min-w 92 :color-role :muted)
+                                 tap-toggle nat-toggle dwt-toggle))
+               ;; Pointer
+               (make-instance 'ui-hstack :padding 0 :gap 4
+                 :children (list (make-instance 'ui-label :label "Pointer Speed" :min-w 92 :color-role :muted)
+                                 (studio-button "-10" :ip-speed-dec
+                                   (lambda () (write-studio-setting app :pointer-accel-speed
+                                                (max -100 (- (%safe-setting-value :pointer-accel-speed 0) 10)))))
+                                 speed-slider
+                                 (studio-button "+10" :ip-speed-inc
+                                   (lambda () (write-studio-setting app :pointer-accel-speed
+                                                (min 100 (+ (%safe-setting-value :pointer-accel-speed 0) 10)))))
+                                 speed-label))
+               (make-instance 'ui-hstack :padding 0 :gap 6
+                 :children (list (make-instance 'ui-label :label "Accel Profile" :min-w 92 :color-role :muted)
+                                 accel-adaptive accel-flat left-toggle))
+               ;; Keyboard
+               (make-instance 'ui-hstack :padding 0 :gap 4
+                 :children (append (list (make-instance 'ui-label :label "KB Layout" :min-w 92 :color-role :muted))
+                                   (mapcar #'cdr layout-btns)
+                                   (list layout-input apply-xkb-btn)))
+               (make-instance 'ui-hstack :padding 0 :gap 4
+                 :children (append (list (make-instance 'ui-label :label "KB Variant" :min-w 92 :color-role :muted))
+                                   (mapcar #'cdr variant-btns)
+                                   (list variant-input)))
+               (make-instance 'ui-hstack :padding 0 :gap 4
+                 :children (cons (make-instance 'ui-label :label "Caps Lock" :min-w 92 :color-role :muted)
+                                 (mapcar #'cdr caps-btns)))
+               (make-instance 'ui-hstack :padding 0 :gap 4
+                 :children (list (make-instance 'ui-label :label "Repeat Rate" :min-w 92 :color-role :muted)
+                                 (studio-button "-5" :ip-rate-dec
+                                   (lambda () (write-studio-setting app :keyboard-repeat-rate
+                                                (max 5 (- (%safe-setting-value :keyboard-repeat-rate 35) 5)))))
+                                 rate-slider
+                                 (studio-button "+5" :ip-rate-inc
+                                   (lambda () (write-studio-setting app :keyboard-repeat-rate
+                                                (min 120 (+ (%safe-setting-value :keyboard-repeat-rate 35) 5)))))
+                                 rate-label))
+               (make-instance 'ui-hstack :padding 0 :gap 4
+                 :children (list (make-instance 'ui-label :label "Repeat Delay" :min-w 92 :color-role :muted)
+                                 (studio-button "-50" :ip-delay-dec
+                                   (lambda () (write-studio-setting app :keyboard-repeat-delay
+                                                (max 100 (- (%safe-setting-value :keyboard-repeat-delay 250) 50)))))
+                                 delay-slider
+                                 (studio-button "+50" :ip-delay-inc
+                                   (lambda () (write-studio-setting app :keyboard-repeat-delay
+                                                (min 1500 (+ (%safe-setting-value :keyboard-repeat-delay 250) 50)))))
+                                 delay-label))
+               ;; Session & Power
+               (make-instance 'ui-divider)
+               (make-instance 'ui-hstack :padding 0 :gap 6
+                 :children (list (make-instance 'ui-label :label "Session & Power" :min-w 92 :color-role :muted)
+                                 lock-btn suspend-btn hibernate-btn reboot-btn poweroff-btn logout-btn))
+               confirm-bar
+               (make-instance 'ui-divider)
+               (make-instance 'ui-label :label "All Live Settings" :color-role :accent)))))
+    (setf (studio-ip-widgets app)
+          (list :tap tap-toggle :nat nat-toggle :dwt dwt-toggle
+                :speed speed-slider :speed-label speed-label
+                :accel-adaptive accel-adaptive :accel-flat accel-flat :left left-toggle
+                :layout-input layout-input :variant-input variant-input
+                :layout-btns layout-btns :variant-btns variant-btns :caps-btns caps-btns
+                :rate rate-slider :rate-label rate-label
+                :delay delay-slider :delay-label delay-label
+                :confirm-bar confirm-bar :confirm-label confirm-label :confirm-btn confirm-btn))
+    panel))
+
+(defun refresh-input-power-panel (app)
+  "Sync Input & Power widgets from the live setting registry without unnecessary allocations."
+  (let ((w (studio-ip-widgets app)))
+    (when w
+      (let ((tap (%safe-setting-value :touchpad-tap-to-click t))
+            (nat (%safe-setting-value :touchpad-natural-scroll nil))
+            (dwt (%safe-setting-value :touchpad-dwt t))
+            (speed (%safe-setting-value :pointer-accel-speed 0))
+            (profile (%safe-setting-value :pointer-accel-profile :adaptive))
+            (left (%safe-setting-value :pointer-left-handed nil))
+            (layout (or (%safe-setting-value :xkb-layout "") ""))
+            (variant (or (%safe-setting-value :xkb-variant "") ""))
+            (options (or (%safe-setting-value :xkb-options "") ""))
+            (rate (%safe-setting-value :keyboard-repeat-rate 35))
+            (delay (%safe-setting-value :keyboard-repeat-delay 250))
+            (cache (studio-ip-cache app)))
+        (unless (and cache
+                     (eq tap (svref cache 0)) (eq nat (svref cache 1)) (eq dwt (svref cache 2))
+                     (eql speed (svref cache 3)) (eq profile (svref cache 4)) (eq left (svref cache 5))
+                     (equal layout (svref cache 6)) (equal variant (svref cache 7)) (equal options (svref cache 8))
+                     (eql rate (svref cache 9)) (eql delay (svref cache 10)))
+          (unless cache
+            (setf cache (make-array 11 :initial-element nil)
+                  (studio-ip-cache app) cache))
+          (setf (svref cache 0) tap (svref cache 1) nat (svref cache 2) dwt
+                (svref cache 3) speed (svref cache 4) profile (svref cache 5) left
+                (svref cache 6) layout (svref cache 7) variant (svref cache 8) options
+                (svref cache 9) rate (svref cache 10) delay)
+          (setf (ui-value (getf w :tap)) tap
+                (ui-value (getf w :nat)) nat
+                (ui-value (getf w :dwt)) dwt
+                (ui-value (getf w :speed)) speed
+                (ui-label-text (getf w :speed-label)) (format nil "~@D% (~,2F)" speed (/ (float speed 1.0f0) 100.0f0))
+                (ui-button-latched-p (getf w :accel-adaptive)) (eq profile :adaptive)
+                (ui-button-latched-p (getf w :accel-flat)) (eq profile :flat)
+                (ui-value (getf w :left)) left)
+          (unless (equal layout (ui-value (getf w :layout-input)))
+            (setf (ui-value (getf w :layout-input)) layout))
+          (unless (equal variant (ui-value (getf w :variant-input)))
+            (setf (ui-value (getf w :variant-input)) variant))
+          (dolist (pair (getf w :layout-btns))
+            (setf (ui-button-latched-p (cdr pair)) (string= layout (car pair))))
+          (dolist (pair (getf w :variant-btns))
+            (setf (ui-button-latched-p (cdr pair)) (string= variant (car pair))))
+          (dolist (pair (getf w :caps-btns))
+            (setf (ui-button-latched-p (cdr pair)) (string= options (car pair))))
+          (setf (ui-value (getf w :rate)) rate
+                (ui-label-text (getf w :rate-label)) (format nil "~D Hz" rate)
+                (ui-value (getf w :delay)) delay
+                (ui-label-text (getf w :delay-label)) (format nil "~D ms" delay)))))))
 
 (defun write-studio-setting (app name value &optional (by :settings-ui))
   (setf (setting-value name :by by) value
@@ -420,7 +719,8 @@ new default keybinds are never wiped out by a saved config file."
     row))
 
 (defun refresh-settings (app)
-  (let* ((rows (first (ui-children (studio-settings-scroll app))))
+  (refresh-input-power-panel app)
+  (let* ((rows (or (studio-settings-rows app) (first (ui-children (studio-settings-scroll app)))))
          (descs (sort (list-settings) #'string< :key (lambda (d) (symbol-name (setting-name d))))))
     (unless (and (= (length descs) (length (ui-children rows)))
                  (every (lambda (desc row)
@@ -439,9 +739,9 @@ new default keybinds are never wiped out by a saved config file."
         (when (and (row-control row) (not (equal selection (ui-value (row-control row)))))
           (setf (ui-value (row-control row)) selection))))))
 
-(defun studio-scroll (id)
+(defun studio-scroll (id &optional content)
   (make-instance 'ui-scroll-view :id id :weight 1
-                 :children (list (make-instance 'ui-vstack :padding 1))))
+                 :children (list (or content (make-instance 'ui-vstack :padding 1)))))
 
 (defun ensure-studio-widgets (app)
   ;; Lazy installation also upgrades existing instances after class redefinition.
@@ -451,7 +751,11 @@ new default keybinds are never wiped out by a saved config file."
            (prompt (make-instance 'ui-label :id :capture-prompt :visible-p nil))
            (bar (make-instance 'ui-vstack :padding 0 :gap 2))
            (bindings (studio-scroll :bindings))
-           (settings (studio-scroll :settings))
+           (ip-panel (%build-input-power-panel app))
+           (settings-rows (make-instance 'ui-vstack :id :all-settings-rows :padding 0))
+           (settings (studio-scroll :settings
+                                    (make-instance 'ui-vstack :padding 1 :gap 4
+                                      :children (list ip-panel settings-rows))))
            (status (make-instance 'ui-label :label (settings-app-status app)))
            (keys (make-instance 'ui-vstack :padding 0 :children
                     (list bar (make-instance 'ui-hstack :padding 0 :children
@@ -460,7 +764,12 @@ new default keybinds are never wiped out by a saved config file."
                                  :selected-index (if (eq (settings-app-tab app) :keybinds) 0 1)
                                  :children (list keys settings)))
            (toolbar (make-instance 'ui-hstack :padding 0 :children
-                      (list (studio-button "Export config" :export
+                      (list (studio-button "Input & Power" :ip-jump
+                              (lambda ()
+                                (setf (settings-app-tab app) :settings
+                                      (ui-scroll-y settings) 0
+                                      (settings-app-status app) "Input & Power controls active.")))
+                            (studio-button "Export config" :export
                               (lambda () (setf (settings-app-status app)
                                          (format nil "Exported config to ~A" (export-user-config)))))
                             (studio-button "Edit config" :edit-cfg
@@ -470,7 +779,8 @@ new default keybinds are never wiped out by a saved config file."
                             status))))
       (setf (studio-capture-prompt app) prompt (studio-filter app) filter
             (studio-keymap-bar app) bar (studio-key-scroll app) bindings
-            (studio-settings-scroll app) settings (studio-status-label app) status (studio-tabs app) tabs)
+            (studio-settings-scroll app) settings (studio-settings-rows app) settings-rows
+            (studio-status-label app) status (studio-tabs app) tabs)
       (ui-rebuild-children (ui-app-root app)
         (list (make-instance 'ui-vstack :children (list toolbar tabs))))
       (sync-capture-prompt app)

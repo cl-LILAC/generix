@@ -334,10 +334,21 @@ void         hal_set_emergency_chord(hal_ctx_t *ctx, uint32_t modifiers, uint32_
 #define HAL_GRAB_KEYBOARD 1u
 #define HAL_GRAB_POINTER  2u
 #define HAL_HIDE_POPUPS   4u
-/* Tap policy for current and future libinput touchpads. Nonzero enables.
- * Setter returns 0 on acceptance, getter returns 0/1, errors return -1. */
+/* Tap & pointer/touchpad policy for current and future libinput pointers.
+ * Boolean setters accept nonzero/0 and return 0 on acceptance, getters return 0/1,
+ * errors return -1. Accel speed is clamped to [-1.0, 1.0]. Profile: 0 = adaptive, 1 = flat. */
 int          hal_set_touchpad_tap(hal_ctx_t *ctx, int enabled);
 int          hal_get_touchpad_tap(hal_ctx_t *ctx);
+int          hal_set_touchpad_natural_scroll(hal_ctx_t *ctx, int enabled);
+int          hal_get_touchpad_natural_scroll(hal_ctx_t *ctx);
+int          hal_set_touchpad_dwt(hal_ctx_t *ctx, int enabled);
+int          hal_get_touchpad_dwt(hal_ctx_t *ctx);
+int          hal_set_pointer_accel_speed(hal_ctx_t *ctx, double speed);
+double       hal_get_pointer_accel_speed(hal_ctx_t *ctx);
+int          hal_set_pointer_accel_profile(hal_ctx_t *ctx, int flat_p);
+int          hal_get_pointer_accel_profile(hal_ctx_t *ctx);
+int          hal_set_pointer_left_handed(hal_ctx_t *ctx, int enabled);
+int          hal_get_pointer_left_handed(hal_ctx_t *ctx);
 /* XWayland HiDPI scaling policy: 0 = :scaled (compositor upscales legacy X11),
  * 1 = :native (unscaled 1:1 physical XWayland pixels on HiDPI outputs).
  * Setter returns 0 on acceptance, getter returns 0/1, errors return -1. */
@@ -380,8 +391,12 @@ int          hal_clipboard_set_data(hal_ctx_t *ctx, const char *mime_type,
 int          hal_clipboard_get_data(hal_ctx_t *ctx, const char *mime_type,
                                     uint8_t *out_buf, uint32_t cap);
 
-/* Live XKB keyboard options (e.g. "ctrl:nocaps", "ctrl:swapcaps", "") */
+/* Live XKB keyboard config (layout, variant, options) and repeat policy */
 int          hal_set_xkb_options(hal_ctx_t *ctx, const char *options);
+int          hal_set_xkb_config(hal_ctx_t *ctx, const char *layout,
+                                const char *variant, const char *options);
+int          hal_set_keyboard_repeat(hal_ctx_t *ctx, int rate_hz, int delay_ms);
+int          hal_get_keyboard_repeat(hal_ctx_t *ctx, int *out_rate_hz, int *out_delay_ms);
 
 #ifdef __cplusplus
 }

@@ -1935,10 +1935,173 @@ presentation pills into scrollback."
   (invalidate-ui-layouts session)
   (%mark-all-native-dirty session))
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(apply-input-settings
+            *session-power-backend-fn*
+            trigger-session-power)))
+
 (define-setting :touchpad-tap-to-click boolean t "Enable tap-to-click on supported touchpads.")
+(define-setting :touchpad-natural-scroll boolean nil
+  "Reverse scroll direction (natural scrolling) on supported touchpads and pointers.")
+(define-setting :touchpad-dwt boolean t
+  "Disable touchpad while typing on supported libinput touchpads.")
+(define-setting :pointer-accel-speed (integer -100 100) 0
+  "Pointer acceleration speed percentage (-100..100, mapped to libinput -1.0..1.0).")
+(define-setting :pointer-accel-profile (member :adaptive :flat) :adaptive
+  "Pointer acceleration profile (:adaptive or :flat) for supported libinput pointers.")
+(define-setting :pointer-left-handed boolean nil
+  "Swap primary and secondary mouse buttons for left-handed operation.")
+(define-setting :xkb-layout string ""
+  "Live XKB keyboard layout (e.g. \"us\", \"gb\", \"de\", or \"\" for system default).")
+(define-setting :xkb-variant string ""
+  "Live XKB keyboard variant (e.g. \"\", \"colemak\", \"dvorak\").")
+(define-setting :keyboard-repeat-rate (integer 5 120) 35
+  "Keyboard auto-repeat rate in characters per second (5..120 Hz).")
+(define-setting :keyboard-repeat-delay (integer 100 1500) 250
+  "Keyboard auto-repeat initial delay in milliseconds (100..1500 ms).")
+
+(defun %apply-session-xkb-config (backend)
+  "Apply live XKB layout, variant, and options settings to BACKEND."
+  (when backend
+    (let ((layout  (or (setting-value :xkb-layout) ""))
+          (variant (or (setting-value :xkb-variant) ""))
+          (options (or (setting-value :xkb-options) "")))
+      (backend-set-xkb-config backend layout variant options))))
+
+(defun %apply-session-keyboard-repeat (backend)
+  "Apply live keyboard repeat rate and delay settings to BACKEND."
+  (when backend
+    (backend-set-keyboard-repeat backend
+                                 (or (setting-value :keyboard-repeat-rate) 35)
+                                 (or (setting-value :keyboard-repeat-delay) 250))))
+
+(defun apply-input-settings (session)
+  "Apply all persisted touchpad, pointer, XKB, and keyboard repeat settings to SESSION's backend."
+  (let ((backend (and session (session-backend session))))
+    (when backend
+      (backend-set-touchpad-tap backend (if (setting-value :touchpad-tap-to-click) 1 0))
+      (backend-set-touchpad-natural-scroll backend (if (setting-value :touchpad-natural-scroll) 1 0))
+      (backend-set-touchpad-dwt backend (if (setting-value :touchpad-dwt) 1 0))
+      (backend-set-pointer-accel-speed backend (/ (float (or (setting-value :pointer-accel-speed) 0) 1.0d0) 100.0d0))
+      (backend-set-pointer-accel-profile backend (if (eq (setting-value :pointer-accel-profile) :flat) 1 0))
+      (backend-set-pointer-left-handed backend (if (setting-value :pointer-left-handed) 1 0))
+      (%apply-session-xkb-config backend)
+      (%apply-session-keyboard-repeat backend)
+      t)))
 
 (define-session-setting-handler :touchpad-tap-to-click (session enabled)
   (backend-set-touchpad-tap (session-backend session) (if enabled 1 0)))
+
+(define-session-setting-handler :touchpad-natural-scroll (session enabled)
+  (backend-set-touchpad-natural-scroll (session-backend session) (if enabled 1 0)))
+
+(define-session-setting-handler :touchpad-dwt (session enabled)
+  (backend-set-touchpad-dwt (session-backend session) (if enabled 1 0)))
+
+(define-session-setting-handler :pointer-accel-speed (session pct)
+  (backend-set-pointer-accel-speed (session-backend session)
+                                   (/ (float (or pct 0) 1.0d0) 100.0d0)))
+
+(define-session-setting-handler :pointer-accel-profile (session profile)
+  (backend-set-pointer-accel-profile (session-backend session)
+                                     (if (eq profile :flat) 1 0)))
+
+(define-session-setting-handler :pointer-left-handed (session enabled)
+  (backend-set-pointer-left-handed (session-backend session) (if enabled 1 0)))
+
+(define-session-setting-handler :xkb-layout (session new-val)
+  (declare (ignore new-val))
+  (%apply-session-xkb-config (session-backend session)))
+
+(define-session-setting-handler :xkb-variant (session new-val)
+  (declare (ignore new-val))
+  (%apply-session-xkb-config (session-backend session)))
+
+(define-session-setting-handler :keyboard-repeat-rate (session new-val)
+  (declare (ignore new-val))
+  (%apply-session-keyboard-repeat (session-backend session)))
+
+(define-session-setting-handler :keyboard-repeat-delay (session new-val)
+  (declare (ignore new-val))
+  (%apply-session-keyboard-repeat (session-backend session)))
+
+;;; ---------------------------------------------------------------------------
+;;; Pluggable Session Power Controller (lilac-init socket -> loginctl fallback)
+;;; ---------------------------------------------------------------------------
+
+(defvar *session-power-backend-fn* nil
+  "Optional override (LAMBDA (ACTION)) invoked by TRIGGER-SESSION-POWER for testing or custom supervisors.
+ACTION is one of :LOCK, :SUSPEND, :HIBERNATE, :REBOOT, :POWEROFF, :LOGOUT.")
+
+(defun %lilac-init-socket-path ()
+  "Resolve the lilac-init control socket path from LILAC_INIT_SOCKET or the default path."
+  (let ((env (uiop:getenv "LILAC_INIT_SOCKET")))
+    (if (and (stringp env) (plusp (length env)))
+        env
+        "/run/cl-init/control.sock")))
+
+(defun %lilac-init-system-power (action &optional (path (%lilac-init-socket-path)))
+  "Attempt to dispatch ACTION (:SUSPEND/:HIBERNATE/:REBOOT/:POWEROFF) via lilac-init's Unix socket.
+Returns (VALUES T MESSAGE) if lilac-init accepted the request, or (VALUES NIL REASON) if unavailable."
+  (handler-case
+      (let ((socket (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
+        (unwind-protect
+             (sb-ext:with-timeout 1.5
+               (sb-bsd-sockets:socket-connect socket path)
+               (let ((io (sb-bsd-sockets:socket-make-stream
+                          socket :input t :output t
+                          :element-type 'character :external-format :utf-8)))
+                 (format io "(:id 1 :op :system-power :args (:action :~(~A~)))~%" (symbol-name action))
+                 (finish-output io)
+                 (let* ((line (with-output-to-string (out)
+                                (loop repeat 16384
+                                      for ch = (read-char io nil nil)
+                                      while (and ch (not (char= ch #\Newline)))
+                                      do (write-char ch out))))
+                        (*read-eval* nil)
+                        (*readtable* (copy-readtable nil))
+                        (*package* (find-package :generix.session)))
+                   (set-macro-character #\# (lambda (s c) (declare (ignore s c))
+                                              (error "Invalid lilac-init reply syntax")))
+                   (let ((reply (and (plusp (length line)) (read-from-string line))))
+                     (if (and (consp reply) (eql 1 (getf reply :id)) (eq t (getf reply :ok)))
+                         (values t (format nil "lilac-init accepted :~(~A~)" action))
+                         (values nil (format nil "lilac-init rejected :~(~A~)" action)))))))
+          (ignore-errors (sb-bsd-sockets:socket-close socket))))
+    (error (e)
+      (values nil (format nil "lilac-init socket unavailable: ~A" e)))))
+
+(defun trigger-session-power (action)
+  "Execute an allowlisted session/system power ACTION (:LOCK, :SUSPEND, :HIBERNATE, :REBOOT, :POWEROFF, :LOGOUT).
+When *SESSION-POWER-BACKEND-FN* is bound, delegates directly to it. Otherwise :LOCK engages LOCK-SESSION,
+:LOGOUT quits Generix cleanly, and power states try the lilac-init control socket before falling back to loginctl."
+  (unless (member action '(:lock :suspend :hibernate :reboot :poweroff :logout) :test #'eq)
+    (error "Unsupported session power action: ~S" action))
+  (when *session-power-backend-fn*
+    (return-from trigger-session-power (funcall *session-power-backend-fn* action)))
+  (case action
+    (:lock
+     (invoke-command 'lock-session nil)
+     (values t "Session locked."))
+    (:logout
+     (invoke-command 'quit-session :force)
+     (values t "Logging out of Generix session."))
+    (otherwise
+     (multiple-value-bind (ok msg) (%lilac-init-system-power action)
+       (if ok
+           (values t msg)
+           (let ((verb (ecase action
+                         (:suspend "suspend")
+                         (:hibernate "hibernate")
+                         (:reboot "reboot")
+                         (:poweroff "poweroff"))))
+             (multiple-value-bind (stdout stderr code)
+                 (generix.async:run-bounded-command (list "loginctl" verb) :timeout 10)
+               (declare (ignore stdout))
+               (if (zerop code)
+                   (values t (format nil "loginctl ~A dispatched." verb))
+                   (values nil (format nil "loginctl ~A failed (exit ~D): ~A"
+                                       verb code (string-trim '(#\Space #\Newline #\Return) stderr)))))))))))
 
 (define-setting :xwayland-scaling (member :scaled :native) :scaled
   "XWayland HiDPI scaling: :scaled (compositor upscales legacy apps) or :native (crisp 1:1 physical pixels + Xft.dpi + GENERIX_NYXT_SCALE).")
@@ -2005,8 +2168,8 @@ Preserves lazy XWayland under default :scaled mode (dpi=96) unless transitioning
   (sync-session-xwayland-scaling session))
 
 (define-session-setting-handler :xkb-options (session new-val)
-  (when (session-backend session)
-    (backend-set-xkb-options (session-backend session) (or new-val ""))))
+  (declare (ignore new-val))
+  (%apply-session-xkb-config (session-backend session)))
 
 (define-session-setting-handler :litho-show-wholine (session new-val)
   (declare (ignore new-val))
@@ -2061,12 +2224,9 @@ Preserves lazy XWayland under default :scaled mode (dpi=96) unless transitioning
               (generix.litho-overlays:hide-ui-tooltip))
             (%handle-session-input session kind a b c d e)))
     (backend-set-emergency-chord backend #x05 111)
-    (backend-set-touchpad-tap backend (if (setting-value :touchpad-tap-to-click) 1 0))
+    (apply-input-settings session)
     (backend-set-xwayland-scale backend (if (eq (setting-value :xwayland-scaling) :native) 1 0))
     (backend-start backend)
-    (let ((xkb-opt (setting-value :xkb-options)))
-      (when (and (stringp xkb-opt) (> (length xkb-opt) 0))
-        (backend-set-xkb-options backend xkb-opt)))
     (setf (session-display-name session) (backend-display-name backend))
     (backend-wait-events backend 500)
     (engine-tick engine)
@@ -2130,7 +2290,7 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
                        (generix.litho-overlays:hide-ui-tooltip))
                      (%handle-session-input session kind a b c d e)))
              (backend-set-emergency-chord backend #x05 111)
-             (backend-set-touchpad-tap backend (if (setting-value :touchpad-tap-to-click) 1 0))
+             (apply-input-settings session)
              (backend-set-xwayland-scale backend (if (eq (setting-value :xwayland-scaling) :native) 1 0))
              (backend-start backend)
              ;; Wire async-safe C hal_wake into Side2 so terminal frames & events wake hal_wait_events with 0 ms latency.
@@ -2140,9 +2300,6 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
                  (when (and wake-addr ctx-sap (not (zerop (sb-sys:sap-int ctx-sap))))
                    (ignore-errors
                      (generix.side2:side2-set-wake-callback wake-addr (sb-sys:sap-int ctx-sap))))))
-             (let ((xkb-opt (setting-value :xkb-options)))
-               (when (and (stringp xkb-opt) (> (length xkb-opt) 0))
-                 (backend-set-xkb-options backend xkb-opt)))
              (setf (session-display-name session) (backend-display-name backend)
                    (session-front-panel session) (make-front-panel-state :display-name (session-display-name session)))
              (attach-session-bars session)

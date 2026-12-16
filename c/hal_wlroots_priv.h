@@ -204,7 +204,12 @@ struct output_request {
 
 struct hal_ctx {
     struct wl_list touchpads; /* Wayland thread only */
-    _Atomic bool tap_enabled, tap_update_pending;
+    _Atomic bool tap_enabled, natural_scroll_enabled, dwt_enabled;
+    _Atomic bool pointer_accel_flat, pointer_left_handed, tap_update_pending;
+    _Atomic int pointer_accel_micro; /* clamped [-1000000, 1000000] = [-1.0, 1.0] */
+    _Atomic int kb_repeat_rate;      /* clamped [5, 120] Hz */
+    _Atomic int kb_repeat_delay;     /* clamped [100, 1500] ms */
+    _Atomic bool kb_repeat_update_pending;
     _Atomic bool xw_native_scale, xw_scale_update_pending;
     float xw_scale; /* Wayland thread only: 1.0f when :scaled, max output scale when :native */
     struct wl_global *xdg_output_global;
@@ -330,6 +335,8 @@ struct hal_ctx {
     struct wl_listener           session_active;
     struct wl_list               keyboards;
     pthread_mutex_t              xkb_lock;
+    char                         xkb_layout[64];
+    char                         xkb_variant[64];
     char                         xkb_options[256];
     struct wl_event_source      *ctrl_source;
     struct wl_event_source      *headless_timer;
@@ -427,6 +434,7 @@ void hal_priv_surface_command(hal_ctx_t *ctx, ctrl_msg_t msg);
 void hal_priv_on_session_active(struct wl_listener *listener, void *data);
 void hal_priv_cancel_clip_reader(hal_ctx_t *ctx);
 void hal_priv_update_touchpads(hal_ctx_t *ctx);
+void hal_priv_update_keyboard_repeat(hal_ctx_t *ctx);
 void hal_priv_init_seat(hal_ctx_t *ctx);
 void hal_priv_input_command(hal_ctx_t *ctx, ctrl_msg_t msg);
 

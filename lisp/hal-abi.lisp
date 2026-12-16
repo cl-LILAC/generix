@@ -85,6 +85,13 @@
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (export '(backend-set-touchpad-tap backend-get-touchpad-tap
+            backend-set-touchpad-natural-scroll backend-get-touchpad-natural-scroll
+            backend-set-touchpad-dwt backend-get-touchpad-dwt
+            backend-set-pointer-accel-speed backend-get-pointer-accel-speed
+            backend-set-pointer-accel-profile backend-get-pointer-accel-profile
+            backend-set-pointer-left-handed backend-get-pointer-left-handed
+            backend-set-xkb-config
+            backend-set-keyboard-repeat backend-get-keyboard-repeat
             backend-set-xwayland-scale backend-get-xwayland-scale)))
 
 (define-protocol display-backend
@@ -126,6 +133,26 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
    "Set tap policy for attached and future touchpads. Accept T/NIL or 1/0.")
   (:generic backend-get-touchpad-tap (backend)
    "Return the requested tap policy as 1 (enabled) or 0 (disabled).")
+  (:generic backend-set-touchpad-natural-scroll (backend enabled)
+   "Set natural scrolling policy for attached and future libinput pointers. Accept T/NIL or 1/0.")
+  (:generic backend-get-touchpad-natural-scroll (backend)
+   "Return the requested natural scroll policy as 1 (enabled), 0 (disabled), or -1 (unsupported).")
+  (:generic backend-set-touchpad-dwt (backend enabled)
+   "Set disable-while-typing policy for attached and future touchpads. Accept T/NIL or 1/0.")
+  (:generic backend-get-touchpad-dwt (backend)
+   "Return the requested disable-while-typing policy as 1 (enabled), 0 (disabled), or -1 (unsupported).")
+  (:generic backend-set-pointer-accel-speed (backend speed)
+   "Set pointer acceleration speed in [-1.0, 1.0] for attached and future libinput pointers.")
+  (:generic backend-get-pointer-accel-speed (backend)
+   "Return the requested pointer acceleration speed as a double-float in [-1.0, 1.0].")
+  (:generic backend-set-pointer-accel-profile (backend profile)
+   "Set pointer acceleration profile (:FLAT/T/1 = flat, :ADAPTIVE/NIL/0 = adaptive).")
+  (:generic backend-get-pointer-accel-profile (backend)
+   "Return the pointer acceleration profile as 1 (flat), 0 (adaptive), or -1 (unsupported).")
+  (:generic backend-set-pointer-left-handed (backend enabled)
+   "Set left-handed pointer button mapping for attached and future pointers. Accept T/NIL or 1/0.")
+  (:generic backend-get-pointer-left-handed (backend)
+   "Return the left-handed pointer policy as 1 (enabled), 0 (disabled), or -1 (unsupported).")
   (:generic backend-set-xwayland-scale (backend native-p)
    "Set XWayland HiDPI scaling policy: 0/NIL = :scaled (compositor upscales), 1/T = :native (1:1 physical pixels).")
   (:generic backend-get-xwayland-scale (backend)
@@ -143,7 +170,13 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
   (:generic backend-set-cursor-shape (backend seat-id shape)
    "Set the compositor pointer cursor shape (HAL_CURSOR_*).")
   (:generic backend-set-xkb-options (backend options)
-   "Apply XKB keyboard options string live (e.g. \"ctrl:nocaps\" or \"ctrl:swapcaps\")."))
+   "Apply XKB keyboard options string live (e.g. \"ctrl:nocaps\" or \"ctrl:swapcaps\").")
+  (:generic backend-set-xkb-config (backend layout variant options)
+   "Apply XKB layout, variant, and options strings live to attached and future keyboards.")
+  (:generic backend-set-keyboard-repeat (backend rate-hz delay-ms)
+   "Set keyboard repeat rate (5..120 Hz) and delay (100..1500 ms) for attached and future keyboards.")
+  (:generic backend-get-keyboard-repeat (backend)
+   "Return (VALUES RATE-HZ DELAY-MS) for keyboard repeat settings, or (VALUES NIL NIL) if unsupported."))
 
 ;;; ---------------------------------------------------------------------------
 ;;; SBCL Native FFI (sb-alien) to c/hal.h
@@ -289,6 +322,26 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
   (ctx sb-sys:system-area-pointer) (enabled sb-alien:int))
 (sb-alien:define-alien-routine ("hal_get_touchpad_tap" %hal-get-touchpad-tap) sb-alien:int
   (ctx sb-sys:system-area-pointer))
+(sb-alien:define-alien-routine ("hal_set_touchpad_natural_scroll" %hal-set-touchpad-natural-scroll) sb-alien:int
+  (ctx sb-sys:system-area-pointer) (enabled sb-alien:int))
+(sb-alien:define-alien-routine ("hal_get_touchpad_natural_scroll" %hal-get-touchpad-natural-scroll) sb-alien:int
+  (ctx sb-sys:system-area-pointer))
+(sb-alien:define-alien-routine ("hal_set_touchpad_dwt" %hal-set-touchpad-dwt) sb-alien:int
+  (ctx sb-sys:system-area-pointer) (enabled sb-alien:int))
+(sb-alien:define-alien-routine ("hal_get_touchpad_dwt" %hal-get-touchpad-dwt) sb-alien:int
+  (ctx sb-sys:system-area-pointer))
+(sb-alien:define-alien-routine ("hal_set_pointer_accel_speed" %hal-set-pointer-accel-speed) sb-alien:int
+  (ctx sb-sys:system-area-pointer) (speed sb-alien:double-float))
+(sb-alien:define-alien-routine ("hal_get_pointer_accel_speed" %hal-get-pointer-accel-speed) sb-alien:double-float
+  (ctx sb-sys:system-area-pointer))
+(sb-alien:define-alien-routine ("hal_set_pointer_accel_profile" %hal-set-pointer-accel-profile) sb-alien:int
+  (ctx sb-sys:system-area-pointer) (flat-p sb-alien:int))
+(sb-alien:define-alien-routine ("hal_get_pointer_accel_profile" %hal-get-pointer-accel-profile) sb-alien:int
+  (ctx sb-sys:system-area-pointer))
+(sb-alien:define-alien-routine ("hal_set_pointer_left_handed" %hal-set-pointer-left-handed) sb-alien:int
+  (ctx sb-sys:system-area-pointer) (enabled sb-alien:int))
+(sb-alien:define-alien-routine ("hal_get_pointer_left_handed" %hal-get-pointer-left-handed) sb-alien:int
+  (ctx sb-sys:system-area-pointer))
 (sb-alien:define-alien-routine ("hal_set_xwayland_scale" %hal-set-xwayland-scale) sb-alien:int
   (ctx sb-sys:system-area-pointer) (native-p sb-alien:int))
 (sb-alien:define-alien-routine ("hal_get_xwayland_scale" %hal-get-xwayland-scale) sb-alien:int
@@ -383,6 +436,25 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
     sb-alien:int
   (ctx sb-sys:system-area-pointer)
   (options sb-alien:c-string))
+
+(sb-alien:define-alien-routine ("hal_set_xkb_config" %hal-set-xkb-config)
+    sb-alien:int
+  (ctx sb-sys:system-area-pointer)
+  (layout sb-alien:c-string)
+  (variant sb-alien:c-string)
+  (options sb-alien:c-string))
+
+(sb-alien:define-alien-routine ("hal_set_keyboard_repeat" %hal-set-keyboard-repeat)
+    sb-alien:int
+  (ctx sb-sys:system-area-pointer)
+  (rate-hz sb-alien:int)
+  (delay-ms sb-alien:int))
+
+(sb-alien:define-alien-routine ("hal_get_keyboard_repeat" %hal-get-keyboard-repeat)
+    sb-alien:int
+  (ctx sb-sys:system-area-pointer)
+  (out-rate-hz (* sb-alien:int))
+  (out-delay-ms (* sb-alien:int)))
 
 (defvar *loaded-hal-library* nil)
 
@@ -806,6 +878,91 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
 (defmethod backend-get-touchpad-tap ((backend c-hal-backend))
   (%hal-get-touchpad-tap (c-hal-backend-ctx backend)))
 
+(defmethod backend-set-touchpad-natural-scroll (backend enabled)
+  (declare (ignore backend enabled)) -1)
+
+(defmethod backend-get-touchpad-natural-scroll (backend)
+  (declare (ignore backend)) -1)
+
+(defmethod backend-set-touchpad-natural-scroll ((backend c-hal-backend) enabled)
+  (if (sb-sys:find-foreign-symbol-address "hal_set_touchpad_natural_scroll")
+      (%hal-set-touchpad-natural-scroll (c-hal-backend-ctx backend)
+                                        (ecase enabled ((t 1) 1) ((nil 0) 0)))
+      -1))
+
+(defmethod backend-get-touchpad-natural-scroll ((backend c-hal-backend))
+  (if (sb-sys:find-foreign-symbol-address "hal_get_touchpad_natural_scroll")
+      (%hal-get-touchpad-natural-scroll (c-hal-backend-ctx backend))
+      -1))
+
+(defmethod backend-set-touchpad-dwt (backend enabled)
+  (declare (ignore backend enabled)) -1)
+
+(defmethod backend-get-touchpad-dwt (backend)
+  (declare (ignore backend)) -1)
+
+(defmethod backend-set-touchpad-dwt ((backend c-hal-backend) enabled)
+  (if (sb-sys:find-foreign-symbol-address "hal_set_touchpad_dwt")
+      (%hal-set-touchpad-dwt (c-hal-backend-ctx backend)
+                             (ecase enabled ((t 1) 1) ((nil 0) 0)))
+      -1))
+
+(defmethod backend-get-touchpad-dwt ((backend c-hal-backend))
+  (if (sb-sys:find-foreign-symbol-address "hal_get_touchpad_dwt")
+      (%hal-get-touchpad-dwt (c-hal-backend-ctx backend))
+      -1))
+
+(defmethod backend-set-pointer-accel-speed (backend speed)
+  (declare (ignore backend speed)) -1)
+
+(defmethod backend-get-pointer-accel-speed (backend)
+  (declare (ignore backend)) 0.0d0)
+
+(defmethod backend-set-pointer-accel-speed ((backend c-hal-backend) speed)
+  (if (sb-sys:find-foreign-symbol-address "hal_set_pointer_accel_speed")
+      (%hal-set-pointer-accel-speed (c-hal-backend-ctx backend)
+                                    (float (or speed 0.0d0) 1.0d0))
+      -1))
+
+(defmethod backend-get-pointer-accel-speed ((backend c-hal-backend))
+  (if (sb-sys:find-foreign-symbol-address "hal_get_pointer_accel_speed")
+      (%hal-get-pointer-accel-speed (c-hal-backend-ctx backend))
+      0.0d0))
+
+(defmethod backend-set-pointer-accel-profile (backend profile)
+  (declare (ignore backend profile)) -1)
+
+(defmethod backend-get-pointer-accel-profile (backend)
+  (declare (ignore backend)) -1)
+
+(defmethod backend-set-pointer-accel-profile ((backend c-hal-backend) profile)
+  (if (sb-sys:find-foreign-symbol-address "hal_set_pointer_accel_profile")
+      (%hal-set-pointer-accel-profile (c-hal-backend-ctx backend)
+                                      (ecase profile ((t 1 :flat) 1) ((nil 0 :adaptive) 0)))
+      -1))
+
+(defmethod backend-get-pointer-accel-profile ((backend c-hal-backend))
+  (if (sb-sys:find-foreign-symbol-address "hal_get_pointer_accel_profile")
+      (%hal-get-pointer-accel-profile (c-hal-backend-ctx backend))
+      -1))
+
+(defmethod backend-set-pointer-left-handed (backend enabled)
+  (declare (ignore backend enabled)) -1)
+
+(defmethod backend-get-pointer-left-handed (backend)
+  (declare (ignore backend)) -1)
+
+(defmethod backend-set-pointer-left-handed ((backend c-hal-backend) enabled)
+  (if (sb-sys:find-foreign-symbol-address "hal_set_pointer_left_handed")
+      (%hal-set-pointer-left-handed (c-hal-backend-ctx backend)
+                                    (ecase enabled ((t 1) 1) ((nil 0) 0)))
+      -1))
+
+(defmethod backend-get-pointer-left-handed ((backend c-hal-backend))
+  (if (sb-sys:find-foreign-symbol-address "hal_get_pointer_left_handed")
+      (%hal-get-pointer-left-handed (c-hal-backend-ctx backend))
+      -1))
+
 (defmethod backend-set-xwayland-scale (backend native-p)
   (declare (ignore backend native-p)) -1)
 
@@ -902,6 +1059,42 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
 
 (defmethod backend-set-xkb-options ((backend c-hal-backend) options)
   (%hal-set-xkb-options (c-hal-backend-ctx backend) (or options "")))
+
+(defmethod backend-set-xkb-config (backend layout variant options)
+  (declare (ignore layout variant))
+  (backend-set-xkb-options backend (or options "")))
+
+(defmethod backend-set-xkb-config ((backend c-hal-backend) layout variant options)
+  (if (sb-sys:find-foreign-symbol-address "hal_set_xkb_config")
+      (%hal-set-xkb-config (c-hal-backend-ctx backend)
+                           (or layout "")
+                           (or variant "")
+                           (or options ""))
+      (backend-set-xkb-options backend (or options ""))))
+
+(defmethod backend-set-keyboard-repeat (backend rate-hz delay-ms)
+  (declare (ignore backend rate-hz delay-ms)) -1)
+
+(defmethod backend-get-keyboard-repeat (backend)
+  (declare (ignore backend)) (values nil nil))
+
+(defmethod backend-set-keyboard-repeat ((backend c-hal-backend) rate-hz delay-ms)
+  (if (sb-sys:find-foreign-symbol-address "hal_set_keyboard_repeat")
+      (%hal-set-keyboard-repeat (c-hal-backend-ctx backend)
+                                (truncate (or rate-hz 35))
+                                (truncate (or delay-ms 250)))
+      -1))
+
+(defmethod backend-get-keyboard-repeat ((backend c-hal-backend))
+  (if (sb-sys:find-foreign-symbol-address "hal_get_keyboard_repeat")
+      (sb-alien:with-alien ((rate sb-alien:int)
+                            (delay sb-alien:int))
+        (if (zerop (%hal-get-keyboard-repeat (c-hal-backend-ctx backend)
+                                             (sb-alien:addr rate)
+                                             (sb-alien:addr delay)))
+            (values rate delay)
+            (values nil nil)))
+      (values nil nil)))
 
 ;; Mock test helpers
 (defun hal-mock-inject-surface-map (backend app-id title w h)

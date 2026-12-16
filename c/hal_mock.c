@@ -23,7 +23,17 @@ struct hal_ctx {
     pthread_t        scanout_thread;
     _Atomic bool     running;
     _Atomic bool     tap_enabled;
+    _Atomic bool     natural_scroll_enabled;
+    _Atomic bool     dwt_enabled;
+    _Atomic bool     pointer_accel_flat;
+    _Atomic bool     pointer_left_handed;
+    _Atomic int      pointer_accel_micro;
+    _Atomic int      kb_repeat_rate;
+    _Atomic int      kb_repeat_delay;
     _Atomic bool     xw_native_scale;
+    char             xkb_layout[64];
+    char             xkb_variant[64];
+    char             xkb_options[256];
     bool             thread_started;
 
     pthread_mutex_t  producer_lock;
@@ -163,6 +173,13 @@ hal_ctx_t *hal_create(const hal_config_t *cfg) {
     }
     memset(ctx, 0, sizeof(hal_ctx_t));
     atomic_init(&ctx->tap_enabled, true);
+    atomic_init(&ctx->natural_scroll_enabled, false);
+    atomic_init(&ctx->dwt_enabled, true);
+    atomic_init(&ctx->pointer_accel_flat, false);
+    atomic_init(&ctx->pointer_left_handed, false);
+    atomic_init(&ctx->pointer_accel_micro, 0);
+    atomic_init(&ctx->kb_repeat_rate, 35);
+    atomic_init(&ctx->kb_repeat_delay, 250);
     atomic_init(&ctx->xw_native_scale, false);
 
     if (cfg) {
@@ -403,6 +420,61 @@ int hal_set_touchpad_tap(hal_ctx_t *ctx, int enabled) {
     return 0;
 }
 
+int hal_get_touchpad_natural_scroll(hal_ctx_t *ctx) {
+    return ctx ? atomic_load(&ctx->natural_scroll_enabled) : -1;
+}
+
+int hal_set_touchpad_natural_scroll(hal_ctx_t *ctx, int enabled) {
+    if (!ctx) return -1;
+    atomic_store(&ctx->natural_scroll_enabled, enabled != 0);
+    return 0;
+}
+
+int hal_get_touchpad_dwt(hal_ctx_t *ctx) {
+    return ctx ? atomic_load(&ctx->dwt_enabled) : -1;
+}
+
+int hal_set_touchpad_dwt(hal_ctx_t *ctx, int enabled) {
+    if (!ctx) return -1;
+    atomic_store(&ctx->dwt_enabled, enabled != 0);
+    return 0;
+}
+
+double hal_get_pointer_accel_speed(hal_ctx_t *ctx) {
+    return ctx ? ((double)atomic_load(&ctx->pointer_accel_micro) / 1000000.0) : 0.0;
+}
+
+int hal_set_pointer_accel_speed(hal_ctx_t *ctx, double speed) {
+    if (!ctx) return -1;
+    if (speed != speed) speed = 0.0;
+    if (speed < -1.0) speed = -1.0;
+    if (speed > 1.0) speed = 1.0;
+    double scaled = speed * 1000000.0;
+    int micro = (int)(scaled >= 0.0 ? (scaled + 0.5) : (scaled - 0.5));
+    atomic_store(&ctx->pointer_accel_micro, micro);
+    return 0;
+}
+
+int hal_get_pointer_accel_profile(hal_ctx_t *ctx) {
+    return ctx ? atomic_load(&ctx->pointer_accel_flat) : -1;
+}
+
+int hal_set_pointer_accel_profile(hal_ctx_t *ctx, int flat_p) {
+    if (!ctx) return -1;
+    atomic_store(&ctx->pointer_accel_flat, flat_p != 0);
+    return 0;
+}
+
+int hal_get_pointer_left_handed(hal_ctx_t *ctx) {
+    return ctx ? atomic_load(&ctx->pointer_left_handed) : -1;
+}
+
+int hal_set_pointer_left_handed(hal_ctx_t *ctx, int enabled) {
+    if (!ctx) return -1;
+    atomic_store(&ctx->pointer_left_handed, enabled != 0);
+    return 0;
+}
+
 int hal_get_xwayland_scale(hal_ctx_t *ctx) {
     return ctx ? atomic_load(&ctx->xw_native_scale) : -1;
 }
@@ -428,7 +500,39 @@ const char *hal_get_xwayland_display(hal_ctx_t *ctx) {
 }
 
 int hal_set_xkb_options(hal_ctx_t *ctx, const char *options) {
-    (void)ctx; (void)options;
+    if (!ctx) return -1;
+    pthread_mutex_lock(&ctx->producer_lock);
+    snprintf(ctx->xkb_options, sizeof(ctx->xkb_options), "%s", options ? options : "");
+    pthread_mutex_unlock(&ctx->producer_lock);
+    return 0;
+}
+
+int hal_set_xkb_config(hal_ctx_t *ctx, const char *layout,
+                       const char *variant, const char *options) {
+    if (!ctx) return -1;
+    pthread_mutex_lock(&ctx->producer_lock);
+    snprintf(ctx->xkb_layout, sizeof(ctx->xkb_layout), "%s", layout ? layout : "");
+    snprintf(ctx->xkb_variant, sizeof(ctx->xkb_variant), "%s", variant ? variant : "");
+    snprintf(ctx->xkb_options, sizeof(ctx->xkb_options), "%s", options ? options : "");
+    pthread_mutex_unlock(&ctx->producer_lock);
+    return 0;
+}
+
+int hal_set_keyboard_repeat(hal_ctx_t *ctx, int rate_hz, int delay_ms) {
+    if (!ctx) return -1;
+    if (rate_hz < 5) rate_hz = 5;
+    if (rate_hz > 120) rate_hz = 120;
+    if (delay_ms < 100) delay_ms = 100;
+    if (delay_ms > 1500) delay_ms = 1500;
+    atomic_store(&ctx->kb_repeat_rate, rate_hz);
+    atomic_store(&ctx->kb_repeat_delay, delay_ms);
+    return 0;
+}
+
+int hal_get_keyboard_repeat(hal_ctx_t *ctx, int *out_rate_hz, int *out_delay_ms) {
+    if (!ctx) return -1;
+    if (out_rate_hz) *out_rate_hz = atomic_load(&ctx->kb_repeat_rate);
+    if (out_delay_ms) *out_delay_ms = atomic_load(&ctx->kb_repeat_delay);
     return 0;
 }
 
