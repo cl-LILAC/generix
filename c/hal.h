@@ -398,6 +398,42 @@ int          hal_set_xkb_config(hal_ctx_t *ctx, const char *layout,
 int          hal_set_keyboard_repeat(hal_ctx_t *ctx, int rate_hz, int delay_ms);
 int          hal_get_keyboard_repeat(hal_ctx_t *ctx, int *out_rate_hz, int *out_delay_ms);
 
+/* --------------------------------------------------------------------------
+ * Optional Tier 0 GPU Shader Pipeline (GLES2/3 FBO -> wlr_scene_buffer)
+ * Strictly additive; HAL_ABI_VERSION remains 1 and all existing structs are unchanged.
+ * -------------------------------------------------------------------------- */
+typedef enum hal_shader_uniform_kind {
+    HAL_UNIFORM_FLOAT = 1,
+    HAL_UNIFORM_INT   = 2,
+    HAL_UNIFORM_VEC2  = 3,
+    HAL_UNIFORM_VEC3  = 4,
+    HAL_UNIFORM_VEC4  = 5,
+    HAL_UNIFORM_TEX   = 6
+} hal_shader_uniform_kind_t;
+
+typedef struct hal_shader_uniform {
+    const char *name;
+    uint32_t    kind;
+    uint32_t    pad;
+    union {
+        float        f[4];
+        int32_t      i[4];
+        hal_handle_t tex_handle;
+    } v;
+} hal_shader_uniform_t;
+
+_Static_assert(sizeof(hal_shader_uniform_t) == 32, "hal_shader_uniform_t must be 32 bytes");
+
+int          hal_shader_supported(hal_ctx_t *ctx);
+hal_handle_t hal_shader_create(hal_ctx_t *ctx, const char *frag_glsl,
+                               char *err_buf, uint32_t err_cap);
+void         hal_shader_destroy(hal_ctx_t *ctx, hal_handle_t shader_id);
+hal_handle_t hal_shader_target_create(hal_ctx_t *ctx, uint32_t width, uint32_t height);
+int          hal_shader_render(hal_ctx_t *ctx, hal_handle_t shader_id,
+                               hal_handle_t target_tex_id,
+                               float time_sec, float scale,
+                               const hal_shader_uniform_t *uniforms, uint32_t uniform_count);
+
 #ifdef __cplusplus
 }
 #endif

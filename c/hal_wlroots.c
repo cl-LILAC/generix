@@ -155,6 +155,7 @@ static int on_ctrl_readable(int fd, uint32_t mask, void *data) {
     if (atomic_exchange(&ctx->kb_repeat_update_pending, false)) hal_priv_update_keyboard_repeat(ctx);
     if (atomic_exchange(&ctx->xw_scale_update_pending, false)) hal_priv_update_xw_scale(ctx);
     hal_priv_service_output_request(ctx);
+    hal_priv_shader_service(ctx);
 
     for (;;) {
         ctrl_msg_t msg = {0};
@@ -339,6 +340,8 @@ static void *wlr_thread_main(void *arg) {
         return NULL;
     }
 
+    hal_priv_shader_init(ctx);
+
     ctx->compositor = wlr_compositor_create(ctx->wl_display, 6, ctx->renderer);
     wlr_subcompositor_create(ctx->wl_display);
     wlr_data_device_manager_create(ctx->wl_display);
@@ -408,6 +411,9 @@ static void *wlr_thread_main(void *arg) {
     pthread_mutex_lock(&ctx->init_lock);
     ctx->outputs_online = true;
     pthread_mutex_unlock(&ctx->init_lock);
+    pthread_mutex_lock(&ctx->shader_lock);
+    ctx->shader_online = true;
+    pthread_mutex_unlock(&ctx->shader_lock);
     signal_init(ctx, 0);
     wl_display_run(ctx->wl_display);
     goto cleanup_full;
@@ -416,6 +422,11 @@ cleanup_partial:
     signal_init(ctx, ctx->init_rc);
 
 cleanup_full:
+    pthread_mutex_lock(&ctx->shader_lock);
+    ctx->shader_online = false;
+    ctx->shader_req = NULL;
+    pthread_cond_broadcast(&ctx->shader_cond);
+    pthread_mutex_unlock(&ctx->shader_lock);
     pthread_mutex_lock(&ctx->init_lock);
     ctx->outputs_online = false;
     ctx->output_request = NULL;
@@ -457,6 +468,7 @@ cleanup_full:
         ctx->xdg_output_global = NULL;
     }
     hal_priv_drop_scene_buffers(ctx);
+    hal_priv_shader_cleanup(ctx);
     wlr_xcursor_manager_destroy(ctx->cursor_mgr);
     wlr_cursor_destroy(ctx->cursor);
     wl_list_remove(&ctx->layout_change.link);
@@ -519,6 +531,7 @@ hal_ctx_t *hal_create(const hal_config_t *cfg) {
     ctx->xw_scale = 1.0f;
     atomic_init(&ctx->tex_refresh_pending, false);
     atomic_init(&ctx->frame_commit_pending, false);
+    atomic_init(&ctx->shader_supported, false);
     wl_list_init(&ctx->touchpads);
     wl_list_init(&ctx->xdg_outputs);
 
@@ -558,6 +571,8 @@ hal_ctx_t *hal_create(const hal_config_t *cfg) {
     pthread_mutex_init(&ctx->tex_lock, NULL);
     pthread_mutex_init(&ctx->cap_lock, NULL);
     pthread_cond_init(&ctx->cap_cond, NULL);
+    pthread_mutex_init(&ctx->shader_lock, NULL);
+    pthread_cond_init(&ctx->shader_cond, NULL);
     pthread_mutex_init(&ctx->clip_lock, NULL);
     ctx->clip_read_fd = -1;
     pthread_mutex_init(&ctx->xkb_lock, NULL);
@@ -603,6 +618,8 @@ void hal_destroy(hal_ctx_t *ctx) {
     ctx->clip_data_len = 0;
     pthread_mutex_unlock(&ctx->clip_lock);
 
+    pthread_cond_destroy(&ctx->shader_cond);
+    pthread_mutex_destroy(&ctx->shader_lock);
     pthread_cond_destroy(&ctx->cap_cond);
     pthread_mutex_destroy(&ctx->cap_lock);
     pthread_mutex_destroy(&ctx->clip_lock);
@@ -1015,4 +1032,7 @@ int hal_get_keyboard_repeat(hal_ctx_t *ctx, int *out_rate_hz, int *out_delay_ms)
 #include "hal_outputs.c"
 #include "hal_xwayland.c"
 #include "hal_input.c"
+void hal_priv_shader_init(hal_ctx_t *ctx)    { if (ctx) atomic_store(&ctx->shader_supported, false); }
+void hal_priv_shader_service(hal_ctx_t *ctx) { (void)ctx; }
+void hal_priv_shader_cleanup(hal_ctx_t *ctx) { (void)ctx; }
 #endif
