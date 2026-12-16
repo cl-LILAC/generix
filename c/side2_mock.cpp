@@ -288,10 +288,13 @@ bool valid_size(uint32_t cols, uint32_t rows) {
 
 struct Peer {
   int fd{-1};
+  int proxy_fd{-1}; // non-negative after FleetBind proxies to another Mock
   bool ready{};
   Bytes incoming;
   Bytes outgoing;
   size_t sent{};
+  Bytes proxy_out;
+  size_t proxy_sent{};
   explicit Peer(int socket) : fd(socket) {}
   std::set<uint64_t> attached; // terminals whose frames this client gets
   std::set<std::string> watched_transcripts;
@@ -322,8 +325,11 @@ struct Mock {
   std::map<uint64_t, std::pair<bool, bool>> term_flags;
   std::map<uint64_t, std::string> transcript_paths;
   std::map<std::string, std::string> transcripts;
+  std::map<std::string, ImageData> images;
+  std::map<std::string, FleetPeerInfo> fleet_peers;
+  std::map<std::string, std::string> fleet_target_paths;
   uint64_t next_space{3}, next_tab{4}, next_session{4};
-  uint64_t counters[60]{};
+  uint64_t counters[72]{};
   std::string last_client_name, last_answer_key, last_paste, key_log, input_log,
       last_terminal_argv;
 };
@@ -385,6 +391,14 @@ enum Counter {
   LastCloseSignal = 54,
   TerminalClearFlagsCount = 55,
   LastClearFlagsSession = 56,
+  ClientNegotiates = 57,
+  Pings = 58,
+  ImageFetches = 59,
+  FleetPeersLists = 60,
+  FleetPeerUpserts = 61,
+  FleetPeerRemoves = 62,
+  FleetPeerReconnects = 63,
+  FleetBinds = 64,
 };
 
 SplitNode terminal_leaf(uint64_t sid, const char *harness) {
@@ -481,20 +495,61 @@ void seed(Mock &m) {
 
 void wake(Mock &m);
 
-void flush_peer(Peer &p) {
-  while (p.sent < p.outgoing.size()) {
-    ssize_t n = send(p.fd, p.outgoing.data() + p.sent, p.outgoing.size() - p.sent,
+void flush_buf(int fd, Bytes &buf, size_t &sent) {
+  while (sent < buf.size()) {
+    ssize_t n = send(fd, buf.data() + sent, buf.size() - sent,
                      MSG_DONTWAIT | MSG_NOSIGNAL);
     if (n < 0 && errno == EINTR) continue;
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
     if (n <= 0) {
-      shutdown(p.fd, SHUT_RDWR);
+      shutdown(fd, SHUT_RDWR);
       break;
     }
-    p.sent += size_t(n);
+    sent += size_t(n);
   }
-  p.outgoing.clear();
-  p.sent = 0;
+  buf.clear();
+  sent = 0;
+}
+
+void flush_peer(Peer &p) {
+  flush_buf(p.fd, p.outgoing, p.sent);
+}
+
+void flush_proxy(Peer &p) {
+  if (p.proxy_fd >= 0)
+    flush_buf(p.proxy_fd, p.proxy_out, p.proxy_sent);
+}
+
+void send_proxy(Mock &m, Peer &p, const uint8_t *data, size_t len) {
+  if (p.proxy_fd < 0 || !len)
+    return;
+  if (p.proxy_sent) {
+    p.proxy_out.erase(p.proxy_out.begin(), p.proxy_out.begin() + p.proxy_sent);
+    p.proxy_sent = 0;
+  }
+  p.proxy_out.insert(p.proxy_out.end(), data, data + len);
+  flush_proxy(p);
+  if (!p.proxy_out.empty())
+    wake(m);
+}
+
+int connect_unix_nonblock(const std::string &socket_path) {
+  if (socket_path.empty())
+    return -1;
+  sockaddr_un a{};
+  a.sun_family = AF_UNIX;
+  if (socket_path.size() >= sizeof(a.sun_path))
+    return -1;
+  memcpy(a.sun_path, socket_path.data(), socket_path.size());
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  if (fd < 0)
+    return -1;
+  if (connect(fd, reinterpret_cast<sockaddr *>(&a), sizeof a) != 0 &&
+      errno != EINPROGRESS) {
+    close(fd);
+    return -1;
+  }
+  return fd;
 }
 
 void send_all(Mock &m, Peer &p, const Bytes &bytes) {
@@ -1337,6 +1392,87 @@ Message respond(Mock &m, Peer &peer, const Message &msg) {
     return TranscriptUpdate{r->path, all.substr(size_t(off), size_t(take)),
                             off + take, size, trunc};
   }
+  if (auto *r = std::get_if<ClientNegotiate>(&msg)) {
+    m.counters[ClientNegotiates]++;
+    uint64_t supported = 0;
+    if (m.welcome_version >= wire_v5_server_revision)
+      supported |= WireCapCompactFrames | WireCapEventReplay |
+                   WireCapTranscriptPush | WireCapFleetMesh | WireCapHeartbeat;
+    if (m.welcome_version >= image_fetch_server_revision)
+      supported |= WireCapImageFetch;
+    if (m.welcome_version >= terminal_rename_server_revision)
+      supported |= WireCapTerminalRename;
+    return ServerCapabilities{r->capabilities & supported, m.seq, 0, false};
+  }
+  if (auto *r = std::get_if<Ping>(&msg)) {
+    m.counters[Pings]++;
+    return Pong{r->nonce, r->sent_ms, r->sent_ms, m.seq};
+  }
+  if (auto *r = std::get_if<ImageFetch>(&msg)) {
+    m.counters[ImageFetches]++;
+    auto it = m.images.find(r->path);
+    if (it == m.images.end())
+      return ErrorResponse{ErrorCode::Missing, "image not found"};
+    if (r->max_bytes && it->second.bytes.size() > r->max_bytes)
+      return ErrorResponse{ErrorCode::Limit, "image exceeds max_bytes"};
+    return it->second;
+  }
+  if (std::holds_alternative<FleetPeersList>(msg)) {
+    m.counters[FleetPeersLists]++;
+    FleetPeersListing out;
+    for (const auto &[id, info] : m.fleet_peers)
+      out.peers.push_back(info);
+    return out;
+  }
+  if (auto *r = std::get_if<FleetPeerUpsert>(&msg)) {
+    m.counters[FleetPeerUpserts]++;
+    if (r->spec.id.empty() || r->spec.ssh.empty())
+      return ErrorResponse{ErrorCode::Invalid, "invalid fleet peer spec"};
+    auto &info = m.fleet_peers[r->spec.id];
+    info.id = r->spec.id;
+    info.label = r->spec.label.empty() ? r->spec.id : r->spec.label;
+    info.ssh = r->spec.ssh;
+    info.state = !r->spec.auto_connect
+                     ? FleetPeerState::Disconnected
+                     : (m.fleet_target_paths.count(r->spec.id)
+                            ? FleetPeerState::Connected
+                            : FleetPeerState::Connecting);
+    info.error.clear();
+    info.active_target = r->spec.ssh;
+    info.transport = "ssh";
+    if (info.rtt_ms == 0)
+      info.rtt_ms = 7;
+    info.protocol_version = m.welcome_version;
+    info.capabilities = WireCapCompactFrames | WireCapEventReplay |
+                        WireCapTranscriptPush | WireCapFleetMesh |
+                        WireCapHeartbeat | WireCapImageFetch |
+                        WireCapTerminalRename;
+    broadcast(m, FleetPeerUpdated{info});
+    return Ack{};
+  }
+  if (auto *r = std::get_if<FleetPeerRemove>(&msg)) {
+    m.counters[FleetPeerRemoves]++;
+    auto it = m.fleet_peers.find(r->id);
+    if (it == m.fleet_peers.end())
+      return ErrorResponse{ErrorCode::Missing, "unknown fleet peer"};
+    FleetPeerInfo removed = it->second;
+    removed.state = FleetPeerState::Disconnected;
+    removed.error = "removed";
+    m.fleet_peers.erase(it);
+    m.fleet_target_paths.erase(r->id);
+    broadcast(m, FleetPeerUpdated{removed});
+    return Ack{};
+  }
+  if (auto *r = std::get_if<FleetPeerReconnect>(&msg)) {
+    m.counters[FleetPeerReconnects]++;
+    auto it = m.fleet_peers.find(r->id);
+    if (it == m.fleet_peers.end())
+      return ErrorResponse{ErrorCode::Missing, "unknown fleet peer"};
+    it->second.state = FleetPeerState::Connected;
+    it->second.error.clear();
+    broadcast(m, FleetPeerUpdated{it->second});
+    return Ack{};
+  }
   if (auto *r = std::get_if<TranscriptUnwatch>(&msg)) {
     m.counters[TranscriptUnwatches]++;
     peer.watched_transcripts.erase(r->path);
@@ -1352,6 +1488,11 @@ bool service(Mock &m, Peer &peer) { // false when the peer is gone
   ssize_t n = recv(peer.fd, buf, sizeof buf, MSG_DONTWAIT);
   if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR))
     return false;
+  if (peer.proxy_fd >= 0) {
+    if (n > 0)
+      send_proxy(m, peer, buf, size_t(n));
+    return true;
+  }
   if (n > 0)
     peer.incoming.insert(peer.incoming.end(), buf, buf + n);
   size_t pos = 0;
@@ -1363,6 +1504,27 @@ bool service(Mock &m, Peer &peer) { // false when the peer is gone
       auto packet =
           decode(std::span<const uint8_t>(peer.incoming).subspan(pos + 4, size));
       pos += 4 + size;
+      if (auto *fb = std::get_if<FleetBind>(&packet.message)) {
+        m.counters[FleetBinds]++;
+        auto it = m.fleet_target_paths.find(fb->peer_id);
+        int pfd = it == m.fleet_target_paths.end()
+                      ? -1
+                      : connect_unix_nonblock(it->second);
+        if (pfd < 0) {
+          send_all(m, peer,
+                   encode({packet.request_id,
+                           ErrorResponse{ErrorCode::Missing,
+                                         "unknown fleet peer"}}));
+          continue;
+        }
+        peer.proxy_fd = pfd;
+        send_all(m, peer, encode({packet.request_id, Ack{}}));
+        if (pos < peer.incoming.size())
+          send_proxy(m, peer, peer.incoming.data() + pos,
+                     peer.incoming.size() - pos);
+        peer.incoming.clear();
+        return true;
+      }
       send_all(m, peer,
                encode({packet.request_id, respond(m, peer, packet.message)}));
     }
@@ -1370,6 +1532,18 @@ bool service(Mock &m, Peer &peer) { // false when the peer is gone
     return false;
   }
   peer.incoming.erase(peer.incoming.begin(), peer.incoming.begin() + pos);
+  return true;
+}
+
+bool service_proxy(Mock &m, Peer &peer) {
+  uint8_t buf[16384];
+  ssize_t n = recv(peer.proxy_fd, buf, sizeof buf, MSG_DONTWAIT);
+  if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR))
+    return false;
+  if (n > 0) {
+    Bytes chunk(buf, buf + n);
+    send_all(m, peer, chunk);
+  }
   return true;
 }
 
@@ -1389,8 +1563,14 @@ void *thread_main(void *arg) {
       std::lock_guard lock(m.mu);
       fds.push_back({m.wake_fd, POLLIN, 0});
       fds.push_back({m.listener, POLLIN, 0});
-      for (auto &p : m.peers)
-        fds.push_back({p.fd, short(POLLIN | (p.outgoing.empty() ? 0 : POLLOUT)), 0});
+      for (auto &p : m.peers) {
+        fds.push_back(
+            {p.fd, short(POLLIN | (p.outgoing.empty() ? 0 : POLLOUT)), 0});
+        if (p.proxy_fd >= 0)
+          fds.push_back(
+              {p.proxy_fd, short(POLLIN | (p.proxy_out.empty() ? 0 : POLLOUT)),
+               0});
+      }
     }
     if (poll(fds.data(), fds.size(), -1) < 0)
       continue;
@@ -1410,15 +1590,31 @@ void *thread_main(void *arg) {
     for (size_t i = 2; i < fds.size(); i++) {
       if (!fds[i].revents)
         continue;
-      for (auto it = m.peers.begin(); it != m.peers.end(); ++it)
+      for (auto it = m.peers.begin(); it != m.peers.end(); ++it) {
         if (it->fd == fds[i].fd) {
-          if (fds[i].revents & POLLOUT) flush_peer(*it);
-          if ((fds[i].revents & (POLLIN | POLLERR | POLLHUP)) && !service(m, *it)) {
+          if (fds[i].revents & POLLOUT)
+            flush_peer(*it);
+          if ((fds[i].revents & (POLLIN | POLLERR | POLLHUP)) &&
+              !service(m, *it)) {
             close(it->fd);
+            if (it->proxy_fd >= 0)
+              close(it->proxy_fd);
             m.peers.erase(it);
           }
           break;
         }
+        if (it->proxy_fd >= 0 && it->proxy_fd == fds[i].fd) {
+          if (fds[i].revents & POLLOUT)
+            flush_proxy(*it);
+          if ((fds[i].revents & (POLLIN | POLLERR | POLLHUP)) &&
+              !service_proxy(m, *it)) {
+            close(it->fd);
+            close(it->proxy_fd);
+            m.peers.erase(it);
+          }
+          break;
+        }
+      }
     }
   }
   return nullptr;
@@ -1490,8 +1686,11 @@ GX_API void gx_mock_stop(void *handle) {
   m->stop.store(true);
   wake(*m);
   pthread_join(m->thread, nullptr);
-  for (auto &p : m->peers)
+  for (auto &p : m->peers) {
     close(p.fd);
+    if (p.proxy_fd >= 0)
+      close(p.proxy_fd);
+  }
   close(m->listener);
   close(m->wake_fd);
   unlink_bound_socket(*m);
@@ -1503,8 +1702,11 @@ GX_API int gx_mock_drop_clients(void *handle) {
   auto *m = static_cast<Mock *>(handle);
   std::lock_guard lock(m->mu);
   int n = int(m->peers.size());
-  for (auto &p : m->peers)
+  for (auto &p : m->peers) {
     close(p.fd);
+    if (p.proxy_fd >= 0)
+      close(p.proxy_fd);
+  }
   m->peers.clear();
   wake(*m);
   return n;
@@ -1513,7 +1715,7 @@ GX_API int gx_mock_drop_clients(void *handle) {
 GX_API uint64_t gx_mock_counter(void *handle, int which) {
   auto *m = static_cast<Mock *>(handle);
   std::lock_guard lock(m->mu);
-  return which >= 0 && which < 60 ? m->counters[which] : 0;
+  return which >= 0 && which < 72 ? m->counters[which] : 0;
 }
 
 GX_API int gx_mock_live_clients(void *handle) {
@@ -1982,5 +2184,61 @@ GX_API int gx_mock_push_transcript(void *handle, const char *path,
       if (p.ready && p.watched_transcripts.count(key))
         send_all(*m, p, bytes);
     return int(size);
+  });
+}
+
+// Register an image payload served by ImageFetch for PATH.
+GX_API int gx_mock_set_image(void *handle, const char *path,
+                             const uint8_t *bytes, uint32_t len,
+                             const char *mime) {
+  return guarded([&] {
+    auto *m = static_cast<Mock *>(handle);
+    if (!m || !path || !*path || (!bytes && len))
+      return -1;
+    std::lock_guard lock(m->mu);
+    ImageData img;
+    img.path = path;
+    img.mime_type = (mime && *mime) ? mime : "image/png";
+    if (len)
+      img.bytes.assign(reinterpret_cast<const char *>(bytes), len);
+    img.mtime_ms = 1700000000000ULL;
+    m->images[img.path] = std::move(img);
+    return 0;
+  });
+}
+
+// Register a FleetMesh peer on HANDLE backed by TARGET_SOCKET_PATH (another
+// Mock's Unix socket) and broadcast FleetPeerUpdated to connected clients.
+GX_API int gx_mock_add_fleet_peer(void *handle, const char *id,
+                                  const char *label, const char *ssh,
+                                  uint32_t rtt_ms,
+                                  const char *target_socket_path) {
+  return guarded([&] {
+    auto *m = static_cast<Mock *>(handle);
+    if (!m || !id || !*id)
+      return -1;
+    std::lock_guard lock(m->mu);
+    FleetPeerInfo info;
+    info.id = id;
+    info.label = (label && *label) ? label : id;
+    info.ssh = (ssh && *ssh) ? ssh : id;
+    info.state = (target_socket_path && *target_socket_path)
+                     ? FleetPeerState::Connected
+                     : FleetPeerState::Disconnected;
+    info.active_target = info.ssh;
+    info.transport = "ssh";
+    info.rtt_ms = rtt_ms;
+    info.protocol_version = m->welcome_version;
+    info.capabilities = WireCapCompactFrames | WireCapEventReplay |
+                        WireCapTranscriptPush | WireCapFleetMesh |
+                        WireCapHeartbeat | WireCapImageFetch |
+                        WireCapTerminalRename;
+    m->fleet_peers[info.id] = info;
+    if (target_socket_path && *target_socket_path)
+      m->fleet_target_paths[info.id] = target_socket_path;
+    else
+      m->fleet_target_paths.erase(info.id);
+    broadcast(*m, FleetPeerUpdated{info});
+    return 0;
   });
 }

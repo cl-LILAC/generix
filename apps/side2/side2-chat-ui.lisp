@@ -263,6 +263,12 @@
   "Bounded cache mapping image key -> (%CHAT-CACHED-IMAGE struct).")
 (defvar *chat-image-cache-order* nil
   "FIFO/LRU key list bounding *CHAT-IMAGE-CACHE* to *CHAT-IMAGE-CACHE-MAX* entries.")
+(defvar *chat-image-fetch-daemon* nil
+  "Active SIDE2-DAEMON bound during chat widget construction for remote ImageFetch.")
+(defvar *chat-image-fetch-cwd* ""
+  "Active terminal CWD bound during chat widget construction for relative ImageFetch.")
+(defvar *chat-remote-image-inflight* (make-hash-table :test #'equal)
+  "Maps (:REMOTE daemon-id path) -> list of (WIDGET . LABEL) awaiting ImageFetch reply.")
 
 (defstruct (%chat-cached-image (:conc-name cimg-))
   (orig-w 0 :type fixnum)
@@ -406,6 +412,29 @@
                             (logior #xFF000000 (ash or-v 16) (ash og-v 8) ob-v))))))))
         (make-%chat-cached-image :orig-w sw :orig-h sh :disp-w dw :disp-h dh :pixels pixels)))))
 
+(defun %decode-image-octets (bytes)
+  "Decode raw PNG, BMP, or PPM octets into a GENERIX-IMAGE, or NIL."
+  (when (and (typep bytes '(simple-array (unsigned-byte 8) (*)))
+             (plusp (length bytes)))
+    (let ((n (length bytes)))
+      (cond
+        ((and (>= n 8) (null (mismatch bytes #(137 80 78 71 13 10 26 10) :end1 8)))
+         (generix.image:decode-png-octets bytes))
+        ((and (>= n 2) (= (aref bytes 0) 66) (= (aref bytes 1) 77))
+         (generix.image:decode-bmp-octets bytes))
+        ((and (>= n 2) (= (aref bytes 0) 80) (member (aref bytes 1) '(53 54)))
+         (generix.image:decode-ppm-octets bytes))
+        (t nil)))))
+
+(defun %cache-chat-image-entry (key entry)
+  (when (and key entry)
+    (unless (gethash key *chat-image-cache*)
+      (loop while (>= (hash-table-count *chat-image-cache*) *chat-image-cache-max*)
+            for evict = (pop *chat-image-cache-order*)
+            while evict do (remhash evict *chat-image-cache*))
+      (setf *chat-image-cache-order* (nconc *chat-image-cache-order* (list key))))
+    (setf (gethash key *chat-image-cache*) entry)))
+
 (defun %decode-image-spec-raw (spec)
   "Safely decode image SPEC plist into a GENERIX-IMAGE, returning NIL on any error."
   (handler-case
@@ -421,16 +450,7 @@
           (:base64
            (let ((data (getf spec :data)))
              (when (and (stringp data) (plusp (length data)))
-               (let* ((bytes (%decode-base64-octets data))
-                      (n (length bytes)))
-                 (cond
-                   ((and (>= n 8) (null (mismatch bytes #(137 80 78 71 13 10 26 10) :end1 8)))
-                    (generix.image:decode-png-octets bytes))
-                   ((and (>= n 2) (= (aref bytes 0) 66) (= (aref bytes 1) 77))
-                    (generix.image:decode-bmp-octets bytes))
-                   ((and (>= n 2) (= (aref bytes 0) 80) (member (aref bytes 1) '(53 54)))
-                    (generix.image:decode-ppm-octets bytes))
-                   (t nil))))))
+               (%decode-image-octets (%decode-base64-octets data)))))
           (otherwise nil)))
     (error () nil)))
 
@@ -445,7 +465,7 @@ Returns a %CHAT-CACHED-IMAGE or NIL."
                      (let ((mtime (and (not (and (>= (length p) 7) (string-equal "http://" p :end2 7)))
                                        (not (and (>= (length p) 8) (string-equal "https://" p :end2 8)))
                                        (ignore-errors (file-write-date p)))))
-                       (list :path p mtime)))))
+                       (when mtime (list :path p mtime))))))
                 (:base64
                  (let ((data (getf spec :data)))
                    (when (stringp data)
@@ -459,11 +479,7 @@ Returns a %CHAT-CACHED-IMAGE or NIL."
       (let* ((img (%decode-image-spec-raw spec))
              (entry (when img (%build-cached-image-pixels img))))
         (when entry
-          (loop while (>= (hash-table-count *chat-image-cache*) *chat-image-cache-max*)
-                for evict = (pop *chat-image-cache-order*)
-                while evict do (remhash evict *chat-image-cache*))
-          (setf (gethash key *chat-image-cache*) entry
-                *chat-image-cache-order* (nconc *chat-image-cache-order* (list key))))
+          (%cache-chat-image-entry key entry))
         entry))))
 
 (defun %blit-cached-bgra32 (canvas pixels src-w src-h rx ry rw rh)
@@ -531,9 +547,9 @@ intersected with CANVAS's active physical clip bounds (0 B GC)."
 (defclass chat-inline-image (ui-node)
   ((spec        :initarg :spec        :initform nil :reader inline-image-spec)
    (local-path  :initarg :local-path  :initform nil :reader inline-image-path)
-   (cached      :initarg :cached      :initform nil :reader inline-image-cached)
-   (caption     :initarg :caption     :initform ""  :reader inline-image-caption)
-   (placeholder :initarg :placeholder :initform ""  :reader inline-image-placeholder))
+   (cached      :initarg :cached      :initform nil :accessor inline-image-cached)
+   (caption     :initarg :caption     :initform ""  :accessor inline-image-caption)
+   (placeholder :initarg :placeholder :initform ""  :accessor inline-image-placeholder))
   (:default-initargs :min-w 80 :min-h 30)
   (:documentation "Retained inline chat image card with cached scaled BGRA32 buffer (0 B render)."))
 
@@ -549,28 +565,76 @@ intersected with CANVAS's active physical clip bounds (0 B GC)."
         (values (cimg-orig-w c) (cimg-orig-h c) (cimg-disp-w c) (cimg-disp-h c))
         (values nil nil))))
 
-(defun make-chat-inline-image (spec)
-  "Construct a CHAT-INLINE-IMAGE widget from SPEC (:kind :path|:base64 ...), degrading cleanly on errors."
+(defun %invalidate-inline-image-widget (widget)
+  (let ((root (ui-root-of widget)))
+    (if root
+        (ui-invalidate root :layout t)
+        (ui-invalidate widget :layout t))))
+
+(defun %request-remote-chat-image (widget daemon path cwd lbl)
+  "Fetch PATH over side2d Protocol Rev 6 ImageFetch and update WIDGET in place."
+  (let* ((key (list :remote (side2-daemon-id daemon) path))
+         (waiting (gethash key *chat-remote-image-inflight*)))
+    (setf (gethash key *chat-remote-image-inflight*)
+          (cons (cons widget lbl) waiting))
+    (unless waiting
+      (side2-fetch-image
+       daemon path :cwd (or cwd "")
+       :continuation
+       (lambda (ev)
+         (let* ((waiters (gethash key *chat-remote-image-inflight*))
+                (entry (when (eq (getf ev :kind) :image-data)
+                         (let ((img (ignore-errors (%decode-image-octets (getf ev :octets)))))
+                           (when img (%build-cached-image-pixels img))))))
+           (remhash key *chat-remote-image-inflight*)
+           (when entry
+             (%cache-chat-image-entry key entry))
+           (dolist (pair waiters)
+             (let ((w (car pair))
+                   (wlbl (cdr pair)))
+               (if entry
+                   (setf (inline-image-cached w) entry
+                         (inline-image-caption w)
+                         (format nil "~A · ~Dx~D" wlbl (cimg-orig-w entry) (cimg-orig-h entry))
+                         (inline-image-placeholder w) "")
+                   (setf (inline-image-placeholder w)
+                         (format nil "[Image: ~A — unavailable]" wlbl)))
+               (%invalidate-inline-image-widget w)))))))))
+
+(defun make-chat-inline-image (spec &key (daemon *chat-image-fetch-daemon*)
+                                      (cwd *chat-image-fetch-cwd*))
+  "Construct a CHAT-INLINE-IMAGE widget from SPEC (:kind :path|:base64 ...).
+When a :path image is absent locally and DAEMON supports Protocol Rev 6 ImageFetch,
+fetches it asynchronously from DAEMON and updates the widget in place."
   (let* ((cached (%load-cached-chat-image spec))
          (lbl (display-text (%image-display-label spec) 48))
          (path (when (eq (getf spec :kind) :path)
                  (let ((p (getf spec :path)))
-                   (when (and (stringp p)
+                   (when (and (stringp p) (plusp (length p))
                               (not (and (>= (length p) 7) (string-equal "http://" p :end2 7)))
                               (not (and (>= (length p) 8) (string-equal "https://" p :end2 8))))
                      p))))
-         (caption (if cached
-                      (format nil "~A · ~Dx~D" lbl (cimg-orig-w cached) (cimg-orig-h cached))
-                      ""))
-         (placeholder (if cached
-                          ""
-                          (format nil "[Image: ~A — unavailable]" lbl))))
-    (make-instance 'chat-inline-image
-                   :spec spec
-                   :local-path path
-                   :cached cached
-                   :caption caption
-                   :placeholder placeholder)))
+         (remote-p nil))
+    (when (and (null cached) path daemon (side2-image-fetch-available-p daemon))
+      (let ((rcached (gethash (list :remote (side2-daemon-id daemon) path) *chat-image-cache*)))
+        (if rcached
+            (setf cached rcached)
+            (setf remote-p t))))
+    (let* ((caption (if cached
+                        (format nil "~A · ~Dx~D" lbl (cimg-orig-w cached) (cimg-orig-h cached))
+                        ""))
+           (placeholder (cond (cached "")
+                              (remote-p (format nil "[Loading remote image: ~A...]" lbl))
+                              (t (format nil "[Image: ~A — unavailable]" lbl))))
+           (widget (make-instance 'chat-inline-image
+                                  :spec spec
+                                  :local-path path
+                                  :cached cached
+                                  :caption caption
+                                  :placeholder placeholder)))
+      (when remote-p
+        (%request-remote-chat-image widget daemon path cwd lbl))
+      widget)))
 
 (defmethod ui-pointer-action ((n chat-inline-image) (button (eql 272)))
   (when (and (inline-image-path n) (chat-inline-image-loaded-p n))
@@ -1099,31 +1163,47 @@ intersected with CANVAS's active physical clip bounds (0 B GC)."
     (ui-rebuild-children card (list hdr drawer))
     card))
 
+(defun %chat-app-image-context (app)
+  "Return (VALUES daemon cwd) for remote ImageFetch in APP's active chat."
+  (let* ((term (or (chat-watch-terminal app)
+                   (let ((tv (widget app :terminal-view))) (and tv (term-terminal tv)))))
+         (daemon (or (chat-watch-daemon app)
+                     (and term (side2-object-daemon term))))
+         (pane (and term (side2-terminal-pane term)))
+         (tab (and pane (side2-pane-tab pane)))
+         (sp (and tab (side2-tab-space tab)))
+         (cwd (or (and pane (plusp (length (side2-pane-cwd pane))) (side2-pane-cwd pane))
+                  (and sp (plusp (length (side2-space-cwd sp))) (side2-space-cwd sp))
+                  "")))
+    (values daemon cwd)))
+
 (defun refresh-moshi-tool-card-for-message (app msg)
   "Update an existing CHAT-TOOL-CARD in APP when a live tool output/error arrives in a later chunk."
-  (let ((box (widget app :chat-messages)))
-    (when box
-      (let ((card (find-if (lambda (child)
-                             (and (typep child 'chat-tool-card)
-                                  (eq msg (tool-card-message child))))
-                           (ui-children box))))
-        (when card
-          (let* ((err-p (not (null (chat-message-tool-error-p msg))))
-                 (has-res (or (and (stringp (chat-message-tool-output msg))
-                                   (plusp (length (chat-message-tool-output msg))))
-                              (not (null (chat-message-tool-diff msg)))
-                              (not (null (chat-message-images msg)))))
-                 (hdr (tool-card-header card))
-                 (drawer (tool-card-drawer card)))
-            (setf (tool-card-error-p card) err-p)
-            (when hdr
-              (setf (tool-header-status-kind hdr)
-                    (cond (err-p :error) (has-res :ok) (t :neutral))))
-            (when drawer
-              (ui-rebuild-children drawer (%build-tool-drawer-children msg)))
-            (ui-invalidate card :layout t)
-            (when (widget app :chat-minimap)
-              (ui-invalidate (widget app :chat-minimap)))))))))
+  (multiple-value-bind (*chat-image-fetch-daemon* *chat-image-fetch-cwd*)
+      (%chat-app-image-context app)
+    (let ((box (widget app :chat-messages)))
+      (when box
+        (let ((card (find-if (lambda (child)
+                               (and (typep child 'chat-tool-card)
+                                    (eq msg (tool-card-message child))))
+                             (ui-children box))))
+          (when card
+            (let* ((err-p (not (null (chat-message-tool-error-p msg))))
+                   (has-res (or (and (stringp (chat-message-tool-output msg))
+                                     (plusp (length (chat-message-tool-output msg))))
+                                (not (null (chat-message-tool-diff msg)))
+                                (not (null (chat-message-images msg)))))
+                   (hdr (tool-card-header card))
+                   (drawer (tool-card-drawer card)))
+              (setf (tool-card-error-p card) err-p)
+              (when hdr
+                (setf (tool-header-status-kind hdr)
+                      (cond (err-p :error) (has-res :ok) (t :neutral))))
+              (when drawer
+                (ui-rebuild-children drawer (%build-tool-drawer-children msg)))
+              (ui-invalidate card :layout t)
+              (when (widget app :chat-minimap)
+                (ui-invalidate (widget app :chat-minimap))))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 5. Visual Message Cards & Checkpoint Divider (0 B render)
@@ -2590,11 +2670,13 @@ Returns the new expanded state (T or NIL)."
           (incf turn-count)
           (setf (chat-message-turn-index m) turn-count))))
     (setf (chat-messages-data app) (append (chat-messages-data app) new-messages))
-    (let ((box (widget app :chat-messages)))
-      (when box
-        (dolist (m new-messages)
-          (ui-attach box (build-moshi-chat-message-widget m)))
-        (ui-invalidate box :layout t)))
+    (multiple-value-bind (*chat-image-fetch-daemon* *chat-image-fetch-cwd*)
+        (%chat-app-image-context app)
+      (let ((box (widget app :chat-messages)))
+        (when box
+          (dolist (m new-messages)
+            (ui-attach box (build-moshi-chat-message-widget m)))
+          (ui-invalidate box :layout t))))
     (refresh-moshi-chat-ui app :scroll-to-end t)))
 
 (defun clear-moshi-chat-messages (app)

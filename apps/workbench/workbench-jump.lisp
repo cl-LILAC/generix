@@ -385,10 +385,11 @@ Returns the live mission-control-app if available."
           nil))))
 
 (defun %rename-side2-terminal-cmd (app)
-  "Open the inline rename bar for the active Side2 terminal (switching to Side2 if needed)."
+  "Open the inline rename bar for the active Side2 Space, Tab, or Terminal (switching to Side2 if needed)."
   (let ((mc (or (%find-side2-mc-app app) (%open-side2-workspace app))))
     (if mc
-        (let ((sym (%s2-sym :generix.side2-ui "SIDE2-BEGIN-RENAME-TERMINAL")))
+        (let ((sym (or (%s2-sym :generix.side2-ui "SIDE2-BEGIN-RENAME-TARGET")
+                       (%s2-sym :generix.side2-ui "SIDE2-BEGIN-RENAME-TERMINAL"))))
           (if (and sym (fboundp sym))
               (progn
                 (unless (or (eq :side2 (workbench-mode app))
@@ -773,7 +774,7 @@ Returns the live mission-control-app if available."
            (lambda () (select-mode app :notes) (sync-notes-now app)))
       (cmd "Toggle Side2 Terminal Focus" "Side2 · Ctrl+Shift+F"
            (lambda () (%toggle-side2-terminal-focus-cmd app)))
-      (cmd "Rename Side2 Terminal…" "Side2"
+      (cmd "Side2: Rename Space / Tab / Terminal…" "Side2 · F2"
            (lambda () (%rename-side2-terminal-cmd app)))
       (cmd "Side2: Add Space / Tab / Agent…" "Side2 · Ctrl+N"
            (lambda () (%side2-dialog-cmd app "SIDE2-OPEN-ADD-DIALOG")))

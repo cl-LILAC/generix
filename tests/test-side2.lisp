@@ -149,6 +149,22 @@
   (mock sb-sys:system-area-pointer)
   (path (sb-alien:c-string :external-format :utf-8))
   (jsonl-line (sb-alien:c-string :external-format :utf-8)))
+(sb-alien:define-alien-routine ("gx_mock_set_image" %mock-set-image) sb-alien:int
+  (mock sb-sys:system-area-pointer)
+  (path (sb-alien:c-string :external-format :utf-8))
+  (bytes sb-sys:system-area-pointer) (len sb-alien:unsigned-int)
+  (mime (sb-alien:c-string :external-format :utf-8)))
+(sb-alien:define-alien-routine ("gx_mock_add_fleet_peer" mock-add-fleet-peer) sb-alien:int
+  (mock sb-sys:system-area-pointer)
+  (id (sb-alien:c-string :external-format :utf-8))
+  (label (sb-alien:c-string :external-format :utf-8))
+  (ssh (sb-alien:c-string :external-format :utf-8))
+  (rtt-ms sb-alien:unsigned-int)
+  (target-socket-path (sb-alien:c-string :external-format :utf-8)))
+
+(defun mock-set-image (mock path octets &optional (mime "image/png"))
+  (sb-sys:with-pinned-objects (octets)
+    (%mock-set-image mock path (sb-sys:vector-sap octets) (length octets) mime)))
 
 (defconstant +hellos+ 0)
 (defconstant +workspace-gets+ 2)
@@ -200,6 +216,14 @@
 (defconstant +last-close-signal+ 54)
 (defconstant +terminal-clear-flags+ 55)
 (defconstant +last-clear-flags-session+ 56)
+(defconstant +client-negotiates+ 57)
+(defconstant +pings+ 58)
+(defconstant +image-fetches+ 59)
+(defconstant +fleet-peers-lists+ 60)
+(defconstant +fleet-peer-upserts+ 61)
+(defconstant +fleet-peer-removes+ 62)
+(defconstant +fleet-peer-reconnects+ 63)
+(defconstant +fleet-binds+ 64)
 (defconstant +idle+ 1)
 (defconstant +working+ 2)
 (defconstant +blocked+ 3)
@@ -4115,12 +4139,13 @@ gets both the next time it refreshes, as one left open across reload-generix doe
     (ui-rebuild-children outer (list scroll (second (ui-children outer))))
     (ui-rebuild-children toolbar (remove-if (lambda (n)
                                               (member (ui-id n) '(:nav-toggle :side2-find-btn
-                                                                  :side2-add-btn :side2-delete-btn
+                                                                  :side2-add-btn :side2-rename-btn
+                                                                  :side2-delete-btn
                                                                   :sync-activities
                                                                   :hosts-toggle :compact-toggle)))
                                             (ui-children toolbar)))
     (dolist (id '(:hosts-bar :hosts :host-name :host-add :host-reconnect :host-disconnect
-                  :nav-toggle :side2-find-btn :side2-add-btn :side2-delete-btn
+                  :nav-toggle :side2-find-btn :side2-add-btn :side2-rename-btn :side2-delete-btn
                   :sync-activities :hosts-toggle :compact-toggle :host-status
                   :view-bar :view-selector :view-menu :scope-bar :scope-label :scope-clear
                   :view-opt-terminal :view-opt-chat :view-opt-agents :view-opt-reviewer
@@ -6180,6 +6205,207 @@ hunks, one that a second Generix image accepts and one it refuses."
       (dismiss-notification :all)
       (pump 3))))
 
+(defun side2-v5-v6-fleet-mesh-tests ()
+  "End-to-end verification of:
+  1) Wire v5 ClientNegotiate + ServerCapabilities + 0 unexpected opcodes,
+  2) Daemon-owned FleetMesh (FleetPeersList, FleetPeerUpdated, auto-FleetBind with 0 SSH tunnels,
+     MESH + rtt_ms chips, Hosts bar preferring FleetPeerUpsert / FleetPeerReconnect / FleetPeerRemove),
+  3) Protocol Rev 6 ImageFetch over FleetBind into Chat inline image cards,
+  4) Unified Space & Tab Rename UI (SpaceUpdate & TabUpdate :title + F2 shortcut),
+  5) 0 B idle allocation gate with FleetMesh + remote image + rename bar."
+  (check "Wire fixtures encode v5/v6/FleetMesh messages cleanly"
+    (every (lambda (name)
+             (let ((bytes (side2-wire-fixture name)))
+               (and bytes (> (length bytes) 4))))
+           '("client-negotiate" "image-fetch" "fleet-peers-list"
+             "fleet-peer-upsert" "fleet-peer-remove" "fleet-peer-reconnect" "fleet-bind")))
+  (let* ((local-sock (socket-path "mesh-local"))
+         (remote-sock (socket-path "mesh-remote"))
+         (m-local (mock-start local-sock 7 9301))
+         (m-remote (mock-start remote-sock 7 9302))
+         (remote-png (generix.image:encode-rgba-png (%make-test-rgba 18 12 60 180 240 255) 18 12))
+         (remote-img-path "/remote-only/mesh-shots/chart.png")
+         (ssh-starts-before (length *tunnels*)))
+    (unwind-protect
+         (progn
+           (mock-set-image m-remote remote-img-path remote-png "image/png")
+           (let ((ep-local (side2-connect :socket-path local-sock :name "local"
+                                          :backoff-min-ms 20 :backoff-max-ms 100)))
+             (wait-until "local rev 7 mock connected, synced & negotiated"
+                         (lambda ()
+                           (and (connected-and-synced-p ep-local)
+                                (side2-fleet-mesh-available-p ep-local))))
+             (pump 3)
+             (check "Rev 7 connection negotiates v5 capabilities + FleetPeersList with 0 unexpected opcodes"
+               (and (>= (mock-counter m-local +client-negotiates+) 1)
+                    (>= (mock-counter m-local +fleet-peers-lists+) 1)
+                    (zerop (mock-counter m-local +unexpected+))
+                    (endpoint-has-capability-p ep-local +wire-cap-compact-frames+)
+                    (endpoint-has-capability-p ep-local +wire-cap-event-replay+)
+                    (endpoint-has-capability-p ep-local +wire-cap-fleet-mesh+)
+                    (endpoint-has-capability-p ep-local +wire-cap-heartbeat+)
+                    (endpoint-has-capability-p ep-local +wire-cap-image-fetch+)
+                    (endpoint-has-capability-p ep-local +wire-cap-terminal-rename+)
+                    (eq ep-local (side2-primary-fleet-endpoint))))
+             ;; 2. Register FleetMesh peer on local side2d -> auto-bind via FleetBind (0 SSH tunnels!)
+             (mock-add-fleet-peer m-local "chungus2" "chungus2" "dev@chungus2" 14 remote-sock)
+             (wait-until "FleetMesh peer auto-bound via FleetBind and synced"
+                         (lambda ()
+                           (let ((ep (side2-find-endpoint "chungus2")))
+                             (and (typep ep 'side2-fleet-endpoint)
+                                  (connected-and-synced-p ep)
+                                  (endpoint-daemon ep)
+                                  (= 9302 (side2-daemon-id (endpoint-daemon ep)))))))
+             (pump 4)
+             (let ((ep-mesh (side2-find-endpoint "chungus2")))
+               (check "FleetMesh peer auto-binds over FleetBind with 0 SSH tunnels and shows MESH 14ms"
+                 (and (typep ep-mesh 'side2-fleet-endpoint)
+                      (>= (mock-counter m-local +fleet-binds+) 1)
+                      (= ssh-starts-before (length *tunnels*))
+                      (= 9302 (side2-daemon-id (endpoint-daemon ep-mesh)))
+                      (>= (length (side2-daemon-spaces (endpoint-daemon ep-mesh))) 2)
+                      (equal "chungus2  MESH 14ms" (ui-label-text (host-chip "chungus2")))
+                      (eql mc::*led-on* (mc::chip-led (host-chip "chungus2")))))
+               ;; 3. Protocol Rev 6 ImageFetch over FleetBind into Chat inline image card!
+               (let* ((r-daemon (endpoint-daemon ep-mesh))
+                      (r-term (first (side2-daemon-terminals r-daemon))))
+                 (setf (mc::term-choice *app*) r-term)
+                 (mc:set-side2-terminal-view-mode *app* :chat)
+                 (let ((tabs (find-id :tabs)))
+                   (when tabs (setf (ui-selected-index tabs) mc::*terminal-tab*)))
+                 (mc::show-terminal *app* r-term)
+                 (mc::refresh *app*)
+                 (pump 3)
+                 (clrhash mc::*chat-image-cache*)
+                 (clrhash mc::*chat-remote-image-inflight*)
+                 (mc::append-moshi-chat-messages
+                  *app*
+                  (list (mc::make-chat-message
+                         :role :assistant
+                         :text (format nil "Remote render:~%![RemoteChart](~A)" remote-img-path))))
+                 (labels ((find-img-widget (node)
+                            (when node
+                              (cond ((typep node 'mc:chat-inline-image) node)
+                                    ((typep node 'ui-container)
+                                     (some #'find-img-widget (ui-children node)))
+                                    (t nil)))))
+                   (wait-until "remote chat image fetched via Rev 6 ImageFetch over FleetBind"
+                               (lambda ()
+                                 (let ((w (find-img-widget (find-id :chat-messages))))
+                                   (and w (mc:chat-inline-image-loaded-p w)))))
+                   (pump 3)
+                   (let ((img-w (find-img-widget (find-id :chat-messages))))
+                     (multiple-value-bind (ow oh dw dh) (mc:chat-inline-image-dimensions img-w)
+                       (check "Remote chat image fetches via ImageFetch over FleetBind and decodes exact dimensions"
+                         (and (>= (mock-counter m-remote +image-fetches+) 1)
+                              (mc:chat-inline-image-loaded-p img-w)
+                              (= ow 18) (= oh 12) (= dw 18) (= dh 12)))))))
+               ;; 4. Hosts bar prefers FleetMesh for ADD HOST, RECONNECT, and DISCONNECT!
+               (setf (ui-value (find-id :host-name)) "dev@bazzite")
+               (click (find-id :host-add))
+               (wait-until "ADD HOST routes to FleetPeerUpsert when FleetMesh is advertised"
+                           (lambda () (>= (mock-counter m-local +fleet-peer-upserts+) 1)))
+               (pump 2)
+               (check "Hosts bar ADD HOST prefers daemon-owned FleetPeerUpsert with 0 SSH tunnels"
+                 (and (>= (mock-counter m-local +fleet-peer-upserts+) 1)
+                      (= ssh-starts-before (length *tunnels*))
+                      (find "bazzite" (side2-fleet-peers ep-local)
+                            :key #'fleet-peer-id :test #'string=)))
+               (click (host-chip "chungus2"))
+               (click (find-id :host-reconnect))
+               (wait-until "RECONNECT on mesh peer sends FleetPeerReconnect"
+                           (lambda () (>= (mock-counter m-local +fleet-peer-reconnects+) 1)))
+               (pump 2)
+               (check "Hosts bar RECONNECT on FleetMesh peer sends FleetPeerReconnect"
+                 (>= (mock-counter m-local +fleet-peer-reconnects+) 1))
+               (click (host-chip "chungus2"))
+               (click (find-id :host-disconnect))
+               (wait-until "DISCONNECT on mesh peer sends FleetPeerRemove and drops FleetBind endpoint"
+                           (lambda ()
+                             (and (>= (mock-counter m-local +fleet-peer-removes+) 1)
+                                  (null (side2-find-endpoint "chungus2")))))
+               (pump 2)
+               (check "Hosts bar DISCONNECT on FleetMesh peer removes peer via FleetPeerRemove"
+                 (and (>= (mock-counter m-local +fleet-peer-removes+) 1)
+                      (null (side2-find-endpoint "chungus2")))))
+             ;; 5. Unified Space & Tab Rename UI (SpaceUpdate & TabUpdate :title + F2 shortcut)
+             (let* ((l-daemon (endpoint-daemon ep-local))
+                    (sp (first (side2-daemon-spaces l-daemon)))
+                    (tb (first (side2-space-tabs sp)))
+                    (sp-updates-before (mock-counter m-local +space-updates+))
+                    (tb-updates-before (mock-counter m-local +tab-updates+)))
+               ;; Rename Space via unified inline rename bar
+               (setf (mc::layout-target *app*) sp)
+               (mc:side2-begin-rename-target *app*)
+               (pump 1)
+               (let ((rbar (find-id :target-rename-bar))
+                     (rinp (find-id :target-rename-input)))
+                 (check "Unified rename bar opens for Space with current name"
+                   (and rbar (ui-visible-p rbar)
+                        rinp (equal (side2-space-name sp) (ui-value rinp))))
+                 (setf (ui-value rinp) "generix-mesh")
+                 (mc:side2-commit-rename-target *app*)
+                 (wait-until "Space rename committed via SpaceUpdate"
+                             (lambda ()
+                               (and (> (mock-counter m-local +space-updates+) sp-updates-before)
+                                    (equal "generix-mesh" (side2-space-name sp)))))
+                 (pump 2)
+                 (check "Space rename updates live workspace via SpaceUpdate and hides bar"
+                   (and (not (ui-visible-p rbar))
+                        (equal "generix-mesh" (side2-space-name sp)))))
+               ;; Rename Tab via unified inline rename bar
+               (setf (mc::layout-target *app*) tb)
+               (click (find-id :side2-rename-btn))
+               (pump 1)
+               (let ((rbar (find-id :target-rename-bar))
+                     (rinp (find-id :target-rename-input)))
+                 (check "RENAME toolbar button opens unified rename bar for Tab with current title"
+                   (and rbar (ui-visible-p rbar)
+                        rinp (equal (side2-tab-title tb) (ui-value rinp))))
+                 (setf (ui-value rinp) "agents-mesh")
+                 (mc:side2-commit-rename-target *app*)
+                 (wait-until "Tab rename committed via TabUpdate"
+                             (lambda ()
+                               (and (> (mock-counter m-local +tab-updates+) tb-updates-before)
+                                    (equal "agents-mesh" (side2-tab-title tb)))))
+                 (pump 2)
+                 (check "Tab rename updates live workspace via TabUpdate :title"
+                   (and (not (ui-visible-p rbar))
+                        (equal "agents-mesh" (side2-tab-title tb)))))
+               ;; F2 shortcut opens rename bar and Escape cancels cleanly
+               (mc::side2-handle-dialog-shortcut *app* #xffbf 0 1)
+               (pump 1)
+               (let ((rbar (find-id :target-rename-bar)))
+                 (check "F2 opens unified rename bar and Escape cancels it cleanly"
+                   (and rbar (ui-visible-p rbar)
+                        (progn
+                          (mc::side2-handle-dialog-shortcut *app* #xff1b 0 1)
+                          (pump 1)
+                          (not (ui-visible-p rbar)))))))
+             ;; 6. 0 B idle allocation gate with FleetMesh + remote image + rename bar
+             (side2-remove-fleet-peer "bazzite" :endpoint ep-local)
+             (mock-add-fleet-peer m-local "chungus2" "chungus2" "dev@chungus2" 14 remote-sock)
+             (wait-until "FleetMesh peer re-bound for idle gate"
+                         (lambda ()
+                           (let ((ep (side2-find-endpoint "chungus2")))
+                             (and (typep ep 'side2-fleet-endpoint)
+                                  (connected-and-synced-p ep)
+                                  (null (find "bazzite" (side2-fleet-peers ep-local)
+                                              :key #'fleet-peer-id :test #'string=))))))
+             (dismiss-notification :all)
+             (pump 6)
+             (let ((*mock* m-local)
+                   (*endpoint* ep-local))
+               (idle-allocation-test "Rev 7 FleetMesh + remote ImageFetch + unified rename bar"))))
+      (ignore-errors (mc:side2-cancel-rename-target *app* :focus nil))
+      (ignore-errors (side2-disconnect-all))
+      (ignore-errors (mock-stop m-local))
+      (ignore-errors (mock-stop m-remote))
+      (clrhash mc::*chat-image-cache*)
+      (clrhash mc::*chat-remote-image-inflight*)
+      (dismiss-notification :all)
+      (pump 3))))
+
 ;;; ---------------------------------------------------------------------------
 
 (defun cleanup ()
@@ -6255,6 +6481,7 @@ hunks, one that a second Generix image accepts and one it refuses."
                            (side2-moshi-ux-tests)
                            (side2-terminal-rename-protocol-tests)
                            (side2-chat-v3-tests)
-                           (side2-add-delete-dialog-tests))))
+                           (side2-add-delete-dialog-tests)
+                           (side2-v5-v6-fleet-mesh-tests))))
                 (destroy-desktop-session *session*))))
        (cleanup)))))
