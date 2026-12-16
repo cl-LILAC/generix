@@ -1324,9 +1324,8 @@
                 (%compile-error form "Shader function ~S expects ~D argument~:P, got ~D"
                                 head (length params) (length arg-irs)))
               (loop for arg-ir in arg-irs
-                    for (pkey pglsl pty) in params
+                    for (pkey nil pty) in params
                     for idx from 1 do
-                      (declare (ignore pglsl))
                       (unless (eq (ir-node-type arg-ir) pty)
                         (%compile-error form "Argument ~D (~S) to ~S expects ~S, got ~S"
                                         idx pkey head pty (ir-node-type arg-ir))))
@@ -2507,37 +2506,38 @@ Returns (VALUES PROGRAM OK-P ERROR-STRING)."
     (when (and sym (fboundp sym))
       (apply sym args))))
 
-(defun shader-theme-uniforms (&optional theme &key (surface :backdrop))
+(defun shader-theme-uniforms (&optional theme &rest keys)
   "Map active (or supplied) Generix THEME colors to standard float4 uniform bindings:
-:U-BASE, :U-ACCENT, :U-INK, :U-HI, and :U-LO. SURFACE may be :BACKDROP (default) or :CHROME/:FINISH."
-  (let ((th (or theme (%theme-call "ACTIVE-THEME"))))
-    (if th
-        (let* ((chrome-p (member surface '(:chrome :finish)))
-               (base-rgba (if chrome-p
-                              (or (%theme-call "THEME-CHROME-BASE" th) #xE8E3D5FF)
-                              (or (%theme-call "THEME-BACKDROP-BASE" th) #xE8E3D5FF)))
-               (accent-rgba (or (%theme-call "THEME-SIGNAL-ACCENT" th)
-                                (%theme-call "THEME-ACTIVE-BASE" th)
-                                #xD44D28FF))
-               (ink-rgba (or (%theme-call "THEME-HAIRLINE" th) #x161614FF))
-               (ramp (and chrome-p (%theme-call "THEME-CHROME-RAMP" th)))
-               (hi-rgba (or (and ramp (%theme-call "BEVEL-RAMP-HI" ramp))
-                            (%theme-call "ADJUST-RGBA-LUMA" base-rgba 0.28f0)
-                            #xFAF8F0FF))
-               (lo-rgba (or (and ramp (%theme-call "BEVEL-RAMP-LO" ramp))
-                            (%theme-call "ADJUST-RGBA-LUMA" base-rgba -0.32f0)
-                            #xBFB8A6FF)))
-          (list (cons :u-base   (%rgba32->vec4 base-rgba))
-                (cons :u-accent (%rgba32->vec4 accent-rgba))
-                (cons :u-ink    (%rgba32->vec4 ink-rgba))
-                (cons :u-hi     (%rgba32->vec4 hi-rgba))
-                (cons :u-lo     (%rgba32->vec4 lo-rgba))))
-        ;; Standalone fallback (Chroma Lithograph Stone defaults)
-        (list (cons :u-base   (%rgba32->vec4 #xE8E3D5FF))
-              (cons :u-accent (%rgba32->vec4 #xD44D28FF))
-              (cons :u-ink    (%rgba32->vec4 #x161614FF))
-              (cons :u-hi     (%rgba32->vec4 #xFAF8F0FF))
-              (cons :u-lo     (%rgba32->vec4 #xBFB8A6FF))))))
+:U-BASE, :U-ACCENT, :U-INK, :U-HI, and :U-LO. Accepts :SURFACE :BACKDROP (default) or :CHROME/:FINISH."
+  (destructuring-bind (&key (surface :backdrop)) keys
+    (let ((th (or theme (%theme-call "ACTIVE-THEME"))))
+      (if th
+          (let* ((chrome-p (member surface '(:chrome :finish)))
+                 (base-rgba (if chrome-p
+                                (or (%theme-call "THEME-CHROME-BASE" th) #xE8E3D5FF)
+                                (or (%theme-call "THEME-BACKDROP-BASE" th) #xE8E3D5FF)))
+                 (accent-rgba (or (%theme-call "THEME-SIGNAL-ACCENT" th)
+                                  (%theme-call "THEME-ACTIVE-BASE" th)
+                                  #xD44D28FF))
+                 (ink-rgba (or (%theme-call "THEME-HAIRLINE" th) #x161614FF))
+                 (ramp (and chrome-p (%theme-call "THEME-CHROME-RAMP" th)))
+                 (hi-rgba (or (and ramp (%theme-call "BEVEL-RAMP-HI" ramp))
+                              (%theme-call "ADJUST-RGBA-LUMA" base-rgba 0.28f0)
+                              #xFAF8F0FF))
+                 (lo-rgba (or (and ramp (%theme-call "BEVEL-RAMP-LO" ramp))
+                              (%theme-call "ADJUST-RGBA-LUMA" base-rgba -0.32f0)
+                              #xBFB8A6FF)))
+            (list (cons :u-base   (%rgba32->vec4 base-rgba))
+                  (cons :u-accent (%rgba32->vec4 accent-rgba))
+                  (cons :u-ink    (%rgba32->vec4 ink-rgba))
+                  (cons :u-hi     (%rgba32->vec4 hi-rgba))
+                  (cons :u-lo     (%rgba32->vec4 lo-rgba))))
+          ;; Standalone fallback (Chroma Lithograph Stone defaults)
+          (list (cons :u-base   (%rgba32->vec4 #xE8E3D5FF))
+                (cons :u-accent (%rgba32->vec4 #xD44D28FF))
+                (cons :u-ink    (%rgba32->vec4 #x161614FF))
+                (cons :u-hi     (%rgba32->vec4 #xFAF8F0FF))
+                (cons :u-lo     (%rgba32->vec4 #xBFB8A6FF)))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 14. CPU Fallback Evaluation & Direct Canvas Rendering
