@@ -1,9 +1,90 @@
 ;;;; Retained Motif controls. Build the selected bay only when data arrives.
 (in-package #:generix.hardware-rack)
 
-(defparameter *bays* '(:audio :display :power :network))
+(defparameter *bays* '(:audio :display :power :network :storage))
 (defvar *hardware-backend* nil "Bind to a backend to override the default for new rack windows.")
 (defvar *initial-tab* :audio)
+
+;;; Masked passphrase input. Keeps the visible UI-VALUE strictly as bullet
+;;; characters so paint, inspectors, and UI dumps never see the secret.
+(defclass masked-text-input (ui-text-input)
+  ((secret-chars :initform (make-array 0 :element-type 'character :adjustable t :fill-pointer 0)
+                 :accessor masked-secret-chars)
+   (updating-mask-p :initform nil :accessor masked-updating-p))
+  (:documentation "Single-line text input that displays bullet masks and scrubs secrets on consume/cancel."))
+
+(defun sync-masked-display (n)
+  (let* ((len (length (masked-secret-chars n)))
+         (mask (if (zerop len) "" (make-string len :initial-element #\Bullet))))
+    (setf (masked-updating-p n) t)
+    (unwind-protect
+         (progn
+           (setf (ui-value n) mask)
+           (ui-text-set-caret n len))
+      (setf (masked-updating-p n) nil))))
+
+(defun scrub-string (s)
+  (when (and (stringp s) (plusp (length s)))
+    (ignore-errors (fill s #\Nul)))
+  nil)
+
+(defun scrub-masked-input (n)
+  (when n
+    (let ((buf (masked-secret-chars n)))
+      (dotimes (i (length buf))
+        (setf (aref buf i) #\Nul))
+      (setf (fill-pointer buf) 0))
+    (sync-masked-display n))
+  nil)
+
+(defun consume-masked-passphrase (n)
+  "Return a fresh mutable copy of N's secret and immediately scrub N."
+  (if (not n)
+      ""
+      (let* ((buf (masked-secret-chars n))
+             (len (length buf))
+             (copy (make-string len :initial-element #\Nul)))
+        (dotimes (i len)
+          (setf (char copy i) (aref buf i)))
+        (scrub-masked-input n)
+        copy)))
+
+(defmethod (setf ui-value) :around (value (n masked-text-input))
+  (cond
+    ((masked-updating-p n) (call-next-method))
+    ((stringp value)
+     (let ((buf (masked-secret-chars n)))
+       (dotimes (i (length buf)) (setf (aref buf i) #\Nul))
+       (setf (fill-pointer buf) 0)
+       (loop for c across value
+             for count from 0 below 128
+             unless (member c '(#\Newline #\Return #\Nul))
+               do (vector-push-extend c buf)))
+     (sync-masked-display n)
+     (ui-value n))
+    (t (call-next-method))))
+
+(defmethod ui-handle-key ((n masked-text-input) kc ks mods state)
+  (declare (ignore kc))
+  (when (= state 1)
+    (let ((buf (masked-secret-chars n)))
+      (cond
+        ((= ks #xff0d) (call-next-method))
+        ((or (= ks #xff08) (= ks #xffff))
+         (when (plusp (length buf))
+           (setf (aref buf (1- (length buf))) #\Nul)
+           (vector-pop buf)
+           (sync-masked-display n))
+         t)
+        ((and (logbitp 2 mods) (= ks #x75))
+         (scrub-masked-input n)
+         t)
+        ((and (zerop (logand mods #x4c)) (<= #x20 ks #x7e))
+         (when (< (length buf) 128)
+           (vector-push-extend (code-char ks) buf)
+           (sync-masked-display n))
+         t)
+        (t nil)))))
 
 (defclass hardware-rack-app (ui-window-app)
   ((backend :initarg :backend :initform (or *hardware-backend* (make-instance 'linux-hardware-backend))
@@ -21,11 +102,23 @@
    (signals :initform (make-hash-table :test 'equal) :reader signal-controls)
    (pin-input :initform nil :accessor pin-input)
    (forgetting :initform nil :accessor forgetting)
+   ;; Inline Wi-Fi setup wizard state (never stores any passphrase string).
+   (wifi-connect-mode :initform nil :accessor wifi-connect-mode)
+   (wifi-connect-ssid :initform nil :accessor wifi-connect-ssid)
+   (wifi-connect-security :initform nil :accessor wifi-connect-security)
+   (wifi-connect-error :initform nil :accessor wifi-connect-error)
+   (wifi-ssid-input :initform nil :accessor wifi-ssid-input)
+   (wifi-pass-input :initform nil :accessor wifi-pass-input)
+   (forgetting-wifi :initform nil :accessor forgetting-wifi)
    (busy :initform nil :accessor busy-tab)
    (pending :initform nil :accessor pending-actions)
    (refresh :initform nil :accessor refresh-pending-p)
    (deadline :initform 0 :accessor next-refresh))
   (:default-initargs :title "Hardware Rack"))
+
+(defun wifi-wizard-open-p (app)
+  "Return T when APP currently displays the inline Wi-Fi connection banner."
+  (not (null (wifi-connect-mode app))))
 
 (defun rack-tab (app)
   (nth (ui-selected-index (rack-tabs app)) *bays*))
@@ -160,11 +253,53 @@
            (meter (list id :level) (audio-volume n) :role (when (audio-muted-p n) :muted))
            (audio-actions app n id))))
 
+(defun cycle-card-profile (app card)
+  (let* ((profiles (audio-card-profiles card))
+         (names (mapcar #'car profiles))
+         (pos (position (audio-card-active-profile card) names :test #'equal)))
+    (when (plusp (length names))
+      (let ((next (nth (mod (if pos (1+ pos) 0) (length names)) names)))
+        (change-control app #'set-audio-card-profile card next)))))
+
+(defun card-profile-button (app card pair active)
+  (let ((prof-name (car pair))
+        (prof-desc (cdr pair)))
+    (button (list :card-profile (audio-card-name card) prof-name)
+            (generix.canvas:truncate-text prof-desc 30)
+            (lambda () (change-control app #'set-audio-card-profile card prof-name))
+            :selected (equal prof-name active)
+            :hint (format nil "Switch card profile to ~A" prof-desc))))
+
+(defun audio-card-panel (app card)
+  (let* ((active (audio-card-active-profile card))
+         (profiles (audio-card-profiles card))
+         (active-label (or (cdr (assoc active profiles :test #'equal)) active "Off")))
+    (apply #'panel
+           (row (ui-status-bar :padding 4 :gap 4 :weight 1
+                  (object-label card (or (audio-card-description card) (audio-card-name card)))
+                  (make-instance 'ui-badge :caption (generix.canvas:truncate-text active-label 32)
+                                 :surface :pill :color-role (if (equal active "off") :muted :accent)
+                                 :hint "Active card profile"))
+                (button (list :card-profile-cycle (audio-card-name card)) "Cycle Profile"
+                        (lambda () (cycle-card-profile app card))
+                        :enabled (> (length profiles) 1)
+                        :hint "Cycle to next audio card profile"))
+           (loop for (first second) on profiles by #'cddr
+                 for label = "Profile" then ""
+                 collect (apply #'row
+                                (caption label :font :ui-bold :width 58)
+                                (card-profile-button app card first active)
+                                (when second
+                                  (list (card-profile-button app card second active))))))))
+
 (defun audio-bay (app s)
   (list (master-panel app s :sink) (master-panel app s :source)
         (make-instance 'ui-section-card :title "STREAM MIXER" :subtitle "PipeWire"
           :children (or (mapcar (lambda (n) (stream-row app n)) (rack-state-streams s))
-                        (list (caption "No application streams" :role :muted))))))
+                        (list (caption "No application streams" :role :muted))))
+        (make-instance 'ui-section-card :title "CARD PROFILES" :subtitle "PipeWire / PulseAudio"
+          :children (or (mapcar (lambda (c) (audio-card-panel app c)) (rack-state-cards s))
+                        (list (caption "No sound cards detected" :role :muted))))))
 
 (defun brightness-change (app delta)
   (request-update app
@@ -262,19 +397,148 @@
                                 '(:low-power :balanced :performance) '("Low Power" "Balanced" "Performance"))))))))
 
 (defun link-card (n)
-  (lcd (object-label n (interface-name n))
-       (make-instance 'ui-badge :caption (if (interface-wireless-p n) "Wi-Fi" "Wired")
-                      :surface :chrome :color-role :muted)
-       (make-instance 'ui-status-led :state (if (connected-p n) :ok :warn)
-                      :text (if (connected-p n) "UP" "DOWN") :font :mono-bold :min-w 68)))
+  (apply #'lcd
+         (object-label n (interface-name n))
+         (append
+          (when (interface-ip n)
+            (list (caption (interface-ip n) :font :mono-small :role :num)))
+          (list (make-instance 'ui-badge :caption (if (interface-wireless-p n) "Wi-Fi" "Wired")
+                               :surface :chrome :color-role :muted)
+                (make-instance 'ui-status-led :state (if (connected-p n) :ok :warn)
+                               :text (if (connected-p n) "UP" "DOWN") :font :mono-bold :min-w 68)))))
 
-;;; The wizard is inline. It owns exactly one scan from open to close. Draw
-;;; from the last network snapshot so an RSSI change never starts a probe.
+;;; Inline Bluetooth & Wi-Fi wizards. Draw from the last network snapshot so
+;;; opening a banner or an RSSI tick never starts a blocking probe.
 (declaim (ftype function show-bay refresh-hardware-rack))
 
 (defun redraw-network (app &optional (ok t))
   (when (and (eq (rack-tab app) :network) (last-network app))
     (show-bay app (last-network app) ok)))
+
+(defun close-wifi-banner (app)
+  (scrub-masked-input (wifi-pass-input app))
+  (setf (wifi-connect-mode app) nil
+        (wifi-connect-ssid app) nil
+        (wifi-connect-security app) nil
+        (wifi-connect-error app) nil
+        (wifi-ssid-input app) nil
+        (wifi-pass-input app) nil))
+
+(defun open-wifi-banner (app mode &key ssid security)
+  (close-wifi-banner app)
+  (setf (forgetting-wifi app) nil
+        (wifi-connect-mode app) mode
+        (wifi-connect-ssid app) ssid
+        (wifi-connect-security app) security
+        (wifi-connect-error app) nil)
+  (redraw-network app))
+
+(defun submit-wifi-connect (app)
+  (let* ((hidden-p (eq (wifi-connect-mode app) :hidden))
+         (ssid (if hidden-p
+                   (trim (and (wifi-ssid-input app) (ui-value (wifi-ssid-input app))))
+                   (wifi-connect-ssid app)))
+         (sec (wifi-connect-security app))
+         ;; Immediately extract & scrub the widget buffer on the UI thread.
+         (secret (consume-masked-passphrase (wifi-pass-input app))))
+    (cond
+      ((not (and (stringp ssid) (plusp (length ssid))))
+       (scrub-string secret)
+       (setf (wifi-connect-error app) "Enter a network name (SSID).")
+       (redraw-network app))
+      ((and (not hidden-p) (member sec '("psk" "8021x") :test #'equalp) (zerop (length secret)))
+       (scrub-string secret)
+       (setf (wifi-connect-error app) "Enter the network passphrase.")
+       (redraw-network app))
+      (t
+       (close-wifi-banner app)
+       (request-update app
+         (lambda (b)
+           (unwind-protect
+                (wifi-connect b ssid
+                              :passphrase (when (plusp (length secret)) secret)
+                              :hidden-p hidden-p)
+             (scrub-string secret))))))))
+
+(defun security-pill-caption (sec)
+  (cond ((equalp sec "psk") "PSK")
+        ((equalp sec "8021x") "802.1X")
+        ((equalp sec "open") "OPEN")
+        ((and (stringp sec) (plusp (length sec))) (string-upcase sec))
+        (t nil)))
+
+(defun wifi-connect-banner (app)
+  (when (wifi-wizard-open-p app)
+    (let* ((hidden-p (eq (wifi-connect-mode app) :hidden))
+           (submit (lambda () (submit-wifi-connect app)))
+           (sec-cap (security-pill-caption (wifi-connect-security app)))
+           (pass-widget (or (wifi-pass-input app)
+                            (setf (wifi-pass-input app)
+                                  (make-instance 'masked-text-input :id :wifi-passphrase-input :weight 1
+                                    :action (lambda (n) (declare (ignore n)) (funcall submit)))))))
+      (apply #'ui-well :padding 8 :gap 5 :id :wifi-connect-banner
+             (append
+              (list (apply #'row
+                           (caption (if hidden-p
+                                        "JOIN HIDDEN WI-FI NETWORK"
+                                        (format nil "CONNECT TO ~A" (wifi-connect-ssid app)))
+                                    :role :accent :font :mono-bold :weight 1)
+                           (when sec-cap
+                             (list (make-instance 'ui-badge :caption sec-cap :surface :pill
+                                                  :color-role :warn :hint "Wi-Fi security mode")))))
+              (when hidden-p
+                (list (row (caption "SSID" :font :mono-bold :width 92)
+                           (or (wifi-ssid-input app)
+                               (setf (wifi-ssid-input app)
+                                     (make-instance 'ui-text-input :id :wifi-ssid-input :weight 1
+                                       :action (lambda (n)
+                                                 (declare (ignore n))
+                                                 (ui-focus (ui-app-root app) pass-widget))))))))
+              (list (row (caption "PASSPHRASE" :font :mono-bold :width 92)
+                         pass-widget))
+              (when (wifi-connect-error app)
+                (list (caption (wifi-connect-error app) :role :err :font :mono-small)))
+              (list (row (caption (if hidden-p
+                                      "Leave passphrase blank for an open hidden network."
+                                      "Passphrase is masked and cleared immediately after submit.")
+                                  :role :muted :weight 1)
+                         (button :wifi-connect-submit "Connect" submit :selected t
+                                 :hint "Connect to Wi-Fi network")
+                         (button :wifi-connect-cancel "Cancel"
+                                 (lambda () (close-wifi-banner app) (redraw-network app))
+                                 :hint "Cancel Wi-Fi connection"))))))))
+
+(defun wifi-station-bar (s)
+  (let* ((st (rack-state-station s))
+         (ts (rack-state-tailscale s))
+         (ts-installed (getf ts :installed-p))
+         (ts-running (getf ts :running-p))
+         (ts-ip (getf ts :ip))
+         (connected (and st (equalp (wifi-station-state st) "connected"))))
+    (when (or st ts-installed)
+      (apply #'lcd
+             (append
+              (if st
+                  (list (object-label st (or (wifi-station-adapter st) "wlan0") :role :accent :weight 0 :width 64)
+                        (make-instance 'ui-badge
+                          :caption (string-upcase (or (wifi-station-state st) "IDLE"))
+                          :surface :pill :color-role (if connected :ok :muted)
+                          :hint "Wi-Fi station state")
+                        (caption (or (wifi-station-network st) "Not connected")
+                                 :font :mono-bold :weight 1)
+                        (caption (or (wifi-station-ip st) "No IP") :font :mono-small :role :num))
+                  (list (caption "Station idle" :role :muted :weight 1)))
+              (when (and st (wifi-station-frequency st))
+                (list (make-instance 'ui-badge :caption (wifi-station-frequency st)
+                                     :surface :chrome :color-role :muted
+                                     :hint "Wi-Fi operating band")))
+              (when ts-installed
+                (list (make-instance 'ui-badge
+                        :caption (if (and ts-running ts-ip)
+                                     (format nil "TS ~A" ts-ip)
+                                     (if ts-running "TS ON" "TS OFF"))
+                        :surface :pill :color-role (if ts-running :ok :muted)
+                        :hint (format nil "Tailscale~@[ (~A)~]" (getf ts :hostname))))))))))
 
 (defun stop-wizard (app)
   (when (wizard-open-p app)
@@ -416,48 +680,141 @@
                (lambda () (setf (forgetting app) nil) (redraw-network app))
                :hint "Keep paired Bluetooth device")))
 
+(defun wifi-forget-row (app n)
+  (let ((ssid (interface-ssid n)))
+    (row (ui-status-bar :padding 4 :gap 4 :weight 1
+           (object-label n (format nil "Forget ~A?" ssid) :role :warn))
+         (button :confirm-wifi-forget "Forget Network"
+                 (lambda ()
+                   (setf (forgetting-wifi app) nil)
+                   (redraw-network app)
+                   (change-control app #'wifi-forget ssid))
+                 :selected t :hint "Remove saved Wi-Fi network")
+         (button :cancel-wifi-forget "Cancel"
+                 (lambda () (setf (forgetting-wifi app) nil) (redraw-network app))
+                 :hint "Keep saved Wi-Fi network"))))
+
+(defun wifi-needs-passphrase-p (n)
+  (and (not (connected-p n))
+       (not (interface-known-p n))
+       (member (interface-security n) '("psk" "8021x") :test #'equalp)))
+
 (defun connection-row (app n)
   (let* ((wifi (typep n 'net-interface)) (connected (connected-p n))
          (key (if wifi (interface-ssid n) (bt-address n))))
     (when (and (not wifi) (equal (forgetting app) key))
       (return-from connection-row (forget-row app n)))
-    (apply #'row
-           (ui-status-bar :padding 4 :gap 4 :weight 1
-             (object-label n (if wifi key (bt-name n)))
-             (caption (if wifi (percent-text (interface-signal n)) key)
-                      :font :mono-small :role :num)
-             (make-instance 'ui-status-led :state (if connected :ok :muted)
-                            :text (if connected "LINK" "IDLE") :font :mono-bold :min-w 64))
-           (button (list :connection key) (if connected "Disconnect" "Connect")
-                   (lambda () (change-control app #'set-device-connected n (not connected)))
-                   :enabled (or wifi (not (and (shown-scan app) (bt-scan-target (shown-scan app)))))
-                   :hint (if connected "Disconnect link" "Connect link"))
-           (unless wifi
-             (list (button (list :forget key) "Forget"
-                           (lambda () (setf (forgetting app) key) (redraw-network app))
-                           :hint "Prompt to unpair Bluetooth device"))))))
+    (if wifi
+        (let* ((sec-cap (security-pill-caption (interface-security n)))
+               (sig (interface-signal n))
+               (needs-pass (wifi-needs-passphrase-p n)))
+          (row (apply #'ui-status-bar :padding 4 :gap 4 :weight 2
+                      (append
+                       (list (object-label n key))
+                       (when sec-cap
+                         (list (make-instance 'ui-badge :caption sec-cap :surface :chrome
+                                              :color-role (if (equal sec-cap "OPEN") :muted :warn)
+                                              :hint "Network security")))
+                       (when (interface-known-p n)
+                         (list (make-instance 'ui-badge :caption "KNOWN" :surface :pill
+                                              :color-role :accent :hint "Saved known network")))
+                       (list (make-instance 'ui-status-led :state (if connected :ok :muted)
+                                            :text (if connected "LINK" "IDLE") :font :mono-bold :min-w 64))))
+               (make-instance 'ui-bar-meter :id (list :wifi-signal key)
+                              :value (or sig 0) :readout (percent-text sig)
+                              :color-role (if (and sig (>= sig 60)) :ok :warn)
+                              :segments 10 :readout-width 46 :label-width 0 :min-w 96)
+               (button (list :connection key) (if connected "Disconnect" "Connect")
+                       (lambda ()
+                         (cond
+                           (connected (change-control app #'set-device-connected n nil))
+                           (needs-pass (open-wifi-banner app :passphrase :ssid key
+                                                         :security (interface-security n)))
+                           (t (change-control app #'set-device-connected n t))))
+                       :selected connected
+                       :hint (cond (connected "Disconnect Wi-Fi network")
+                                   (needs-pass "Enter passphrase to connect")
+                                   (t "Connect to Wi-Fi network")))))
+        (row (ui-status-bar :padding 4 :gap 4 :weight 1
+               (object-label n (bt-name n))
+               (caption key :font :mono-small :role :num)
+               (make-instance 'ui-status-led :state (if connected :ok :muted)
+                              :text (if connected "LINK" "IDLE") :font :mono-bold :min-w 64))
+             (button (list :connection key) (if connected "Disconnect" "Connect")
+                     (lambda () (change-control app #'set-device-connected n (not connected)))
+                     :enabled (not (and (shown-scan app) (bt-scan-target (shown-scan app))))
+                     :hint (if connected "Disconnect link" "Connect link"))
+             (button (list :forget key) "Forget"
+                     (lambda () (setf (forgetting app) key) (redraw-network app))
+                     :hint "Prompt to unpair Bluetooth device")))))
 
-(defun radio-panel (app radio state devices)
+(defun known-wifi-row (app n)
+  (let ((ssid (interface-ssid n)))
+    (if (equal (forgetting-wifi app) ssid)
+        (wifi-forget-row app n)
+        (let ((sec-cap (security-pill-caption (interface-security n))))
+          (row (apply #'ui-status-bar :padding 4 :gap 4 :weight 1
+                      (append (list (object-label n ssid))
+                              (when sec-cap
+                                (list (make-instance 'ui-badge :caption sec-cap :surface :chrome
+                                                     :color-role :muted)))))
+               (button (list :wifi-forget ssid) "Forget"
+                       (lambda () (setf (forgetting-wifi app) ssid) (redraw-network app))
+                       :hint "Prompt to forget saved Wi-Fi network"))))))
+
+(defun known-networks-panel (app s)
+  (let ((known (rack-state-known-networks s)))
+    (make-instance 'ui-section-card :title "KNOWN NETWORKS" :subtitle "Saved Wi-Fi profiles"
+      :children (or (mapcar (lambda (n) (known-wifi-row app n)) known)
+                    (list (caption "No saved Wi-Fi networks" :role :muted))))))
+
+(defun radio-panel (app radio state devices &optional full-state)
   (let* ((wifi (eq radio :wifi))
+         (any-wifi-conn (and wifi (or (some #'connected-p devices)
+                                      (and full-state (rack-state-station full-state)
+                                           (equalp (wifi-station-state (rack-state-station full-state))
+                                                   "connected")))))
          (toggle (button radio (case state (:unavailable "Unavailable") ((t) "Power ON") (t "Power OFF"))
                          (lambda ()
-                           (unless wifi
-                             (stop-wizard app)
-                             (setf (forgetting app) nil)
-                             (redraw-network app))
+                           (if wifi
+                               (progn
+                                 (close-wifi-banner app)
+                                 (setf (forgetting-wifi app) nil))
+                               (progn
+                                 (stop-wizard app)
+                                 (setf (forgetting app) nil)
+                                 (redraw-network app)))
                            (change-control app #'set-radio-power radio (not state)))
                          :selected (eq state t) :enabled (not (eq state :unavailable))
                          :hint (if wifi "Toggle Wi-Fi radio" "Toggle Bluetooth radio"))))
     (make-instance 'ui-section-card
       :title (if wifi "Wi-Fi   /   Visible networks" "Bluetooth   /   Paired devices")
-      :header-actions (append (unless wifi
-                                (list (button :pair-device (if (wizard-open-p app) "Close pairing" "+ Pair Device...")
-                                              (lambda () (toggle-wizard app)) :enabled (eq state t)
-                                              :hint "Open inline Bluetooth pairing wizard")))
-                              (list toggle))
-      :children (when (eq state t)
-                  (or (mapcar (lambda (n) (connection-row app n)) devices)
-                      (list (caption (if wifi "No visible networks" "No paired devices") :role :muted)))))))
+      :header-actions
+      (append
+       (if wifi
+           (list (button :wifi-scan "Scan"
+                         (lambda () (change-control app #'wifi-scan))
+                         :enabled (eq state t) :hint "Scan for nearby Wi-Fi networks")
+                 (button :wifi-hidden "Hidden Network..."
+                         (lambda () (open-wifi-banner app :hidden))
+                         :enabled (eq state t) :hint "Join a hidden Wi-Fi SSID")
+                 (button :wifi-disconnect "Disconnect"
+                         (lambda () (change-control app #'wifi-disconnect))
+                         :enabled (and (eq state t) any-wifi-conn)
+                         :hint "Disconnect active Wi-Fi station"))
+           (list (button :pair-device (if (wizard-open-p app) "Close pairing" "+ Pair Device...")
+                         (lambda () (toggle-wizard app)) :enabled (eq state t)
+                         :hint "Open inline Bluetooth pairing wizard")))
+       (list toggle))
+      :children
+      (when (eq state t)
+        (let ((station-bar (and wifi full-state (wifi-station-bar full-state)))
+              (banner (and wifi (wifi-connect-banner app)))
+              (rows (or (mapcar (lambda (n) (connection-row app n)) devices)
+                        (list (caption (if wifi "No visible networks" "No paired devices") :role :muted)))))
+          (append (when station-bar (list station-bar))
+                  (when banner (list banner))
+                  rows))))))
 
 (defun network-bay (app s)
   (let* ((scan (when (wizard-open-p app) (bt-read-scan-state (rack-backend app))))
@@ -465,10 +822,82 @@
          (links (make-instance 'ui-section-card :title "LINK STATUS"
                   :children (or (mapcar #'link-card (rack-state-links s))
                                 (list (caption "No interfaces detected" :role :muted)))))
-         (wifi (radio-panel app :wifi (rack-state-wifi s) (rack-state-networks s))))
+         (wifi (radio-panel app :wifi (rack-state-wifi s) (rack-state-networks s) s))
+         (known (when (eq t (rack-state-wifi s)) (known-networks-panel app s))))
     (setf (last-network app) s (shown-scan app) scan)
     (let ((bluetooth (radio-panel app :bluetooth (rack-state-bluetooth s) paired)))
-      (if scan (list (wizard-panel app scan) bluetooth wifi links) (list links wifi bluetooth)))))
+      (if scan
+          (append (list (wizard-panel app scan) bluetooth wifi) (when known (list known)) (list links))
+          (append (list links wifi) (when known (list known)) (list bluetooth))))))
+
+;;; Storage bay — removable USB & SD volume management.
+(defun transport-badge-text (v)
+  (let ((tr (storage-transport v)))
+    (cond ((equalp tr "usb") "USB")
+          ((equalp tr "mmc") "SD")
+          ((equalp tr "nvme") "NVME")
+          ((and (stringp tr) (plusp (length tr))) (string-upcase tr))
+          (t "DISK"))))
+
+(defun open-volume-in-files (mountpoint)
+  "Open MOUNTPOINT in File & Object Browser when GENERIX.FILE-BROWSER is loaded."
+  (when (and (stringp mountpoint) (plusp (length mountpoint)))
+    (let* ((pkg (find-package "GENERIX.FILE-BROWSER"))
+           (open-sym (and pkg (find-symbol "OPEN-FILE-BROWSER" pkg)))
+           (nav-sym (and pkg (find-symbol "NAVIGATE-DIRECTORY" pkg))))
+      (when (and open-sym (find-command open-sym))
+        (let ((win (ignore-errors (invoke-command open-sym nil))))
+          (when (and win nav-sym (fboundp nav-sym))
+            (ignore-errors (funcall (symbol-function nav-sym) (win:native-window-app win) mountpoint)))
+          win)))))
+
+(defun volume-usage-percent (v)
+  (let ((size (storage-size-bytes v))
+        (used (storage-used-bytes v)))
+    (when (and (integerp size) (plusp size) (integerp used) (>= used 0))
+      (level (* 100 (/ used (float size 1d0)))))))
+
+(defun volume-card (app v)
+  (let* ((path (storage-device-path v))
+         (mounted (not (null (storage-mountpoint v))))
+         (pct (volume-usage-percent v))
+         (size-str (if (and (storage-used-bytes v) (storage-size-bytes v))
+                       (format nil "~A / ~A" (format-bytes (storage-used-bytes v))
+                               (format-bytes (storage-size-bytes v)))
+                       (format-bytes (storage-size-bytes v))))
+         (meta (format nil "~A  ·  ~A" path (or (storage-fstype v) "raw"))))
+    (panel
+     (lcd (make-instance 'ui-badge :caption (transport-badge-text v)
+                         :surface :pill :color-role :accent :hint "Bus transport")
+          (object-label v (or (storage-label v) (storage-name v)))
+          (caption meta :font :mono-small :role :muted)
+          (make-instance 'ui-status-led :state (if mounted :ok :muted)
+                         :text (if mounted "MOUNTED" "IDLE") :font :mono-bold :min-w 82))
+     (row (caption size-str :font :mono-small :role :num :width 156)
+          (meter (list :storage-usage path) pct
+                 :role (if (and pct (>= pct 90)) :warn :ok) :height 24))
+     (row (caption (or (storage-mountpoint v) "Not mounted")
+                   :font :mono-small :role (if mounted :fg :muted) :weight 1)
+          (button (list :storage-mount path) (if mounted "Unmount" "Mount")
+                  (lambda ()
+                    (change-control app (if mounted #'unmount-volume #'mount-volume) v))
+                  :selected mounted
+                  :hint (if mounted "Unmount storage volume" "Mount storage volume"))
+          (button (list :storage-eject path) "Eject"
+                  (lambda () (change-control app #'eject-volume v))
+                  :hint "Safely unmount and power off removable drive")
+          (button (list :storage-open path) "Open in Files"
+                  (lambda () (open-volume-in-files (storage-mountpoint v)))
+                  :enabled mounted
+                  :hint "Open mounted volume in File Browser")))))
+
+(defun storage-bay (app s)
+  (list (make-instance 'ui-section-card :title "REMOVABLE STORAGE" :subtitle "USB & SD Volumes"
+          :header-actions
+          (list (button :storage-refresh "Refresh" (lambda () (refresh-hardware-rack app))
+                        :hint "Rescan removable block devices"))
+          :children (or (mapcar (lambda (v) (volume-card app v)) (rack-state-storage-volumes s))
+                        (list (caption "No removable drives detected" :role :muted))))))
 
 ;;; Session integration. No background job or timer for the in-memory rack.
 (defun find-control (node id)
@@ -485,7 +914,8 @@
                      (:audio (audio-bay app state))
                      (:display (display-bay app state))
                      (:power (power-bay app state))
-                     (:network (network-bay app state)))))
+                     (:network (network-bay app state))
+                     (:storage (storage-bay app state)))))
     (ui-rebuild-children page (list (make-instance 'ui-vstack :gap 8 :padding 7 :children children)))
     (when id (ui-focus root (find-control root id)))
     (setf (ui-label-text (rack-status app))
@@ -538,7 +968,7 @@
                   (refresh-hardware-rack app))
                  ((eq :ok (car reply)) (show-bay app (second reply) (third reply)))
                  (t (setf (ui-label-text (rack-status app)) "Hardware service unavailable")))))))
-    ((and (not (wizard-open-p app)) (>= now (next-refresh app)))
+    ((and (not (wizard-open-p app)) (not (wifi-wizard-open-p app)) (>= now (next-refresh app)))
      (request-update app nil nil))))
 
 (defun poll-hardware-racks (session)
@@ -550,8 +980,9 @@
             ((or (generix.tier1:engine-locked-p engine)
                  (generix.tier1:surface-shaded-p (win:window-entry win))
                  (not (eq (win:window-activity win) (generix.tier1:engine-active-activity engine))))
-             (when (wizard-open-p app)
+             (when (or (wizard-open-p app) (wifi-wizard-open-p app))
                (stop-wizard app)
+               (close-wifi-banner app)
                (redraw-network app)))
             ((and (not (typep (rack-backend app) 'mock-hardware-backend))
                   (not (eq win (session::capture-window session))))
@@ -559,20 +990,23 @@
 
 (defmethod win:app-window-closing :before ((app hardware-rack-app) win)
   (declare (ignore win))
-  (stop-wizard app))
+  (stop-wizard app)
+  (close-wifi-banner app))
 
 (defmethod initialize-instance :after ((app hardware-rack-app) &key (tab *initial-tab*))
   (let ((tabs (make-instance 'ui-tab-view :id :bays :weight 1
                 :selected-index (bay-index tab)
-                :titles '("1   Audio" "2   Display" "3   Power" "4   Network + BT")
+                :titles '("1   Audio" "2   Display" "3   Power" "4   Network + BT" "5   Storage")
                 :before-change (lambda (tv old value)
                                  (declare (ignore tv old))
                                  ;; Clear the retained network page before hiding it. Returning to this bay
-                                 ;; must never expose an old PIN or a live button for a closed agent.
+                                 ;; must never expose an old PIN, passphrase, or live button for a closed agent.
                                  (when (and (not (eq (nth value *bays*) :network))
-                                            (or (wizard-open-p app) (forgetting app)))
-                                   (setf (forgetting app) nil)
+                                            (or (wizard-open-p app) (forgetting app)
+                                                (wifi-wizard-open-p app) (forgetting-wifi app)))
+                                   (setf (forgetting app) nil (forgetting-wifi app) nil)
                                    (stop-wizard app)
+                                   (close-wifi-banner app)
                                    (redraw-network app))
                                  t)
                 :on-change (lambda (tv old value)
@@ -589,7 +1023,7 @@
           (caption "HARDWARE RACK" :role :accent :font :mono-bold)
           (rack-status app))
         tabs
-        (row (ui-lbl "1-4  Bay     M  Mute     [ ]  Level" :font :mono-small :color-role :muted :weight 1 :shrink-p t)
+        (row (ui-lbl "1-5  Bay     M  Mute     [ ]  Level" :font :mono-small :color-role :muted :weight 1 :shrink-p t)
              (button :refresh "Refresh  R" (lambda () (refresh-hardware-rack app))
                      :hint "Refresh selected hardware bay (r)"))))
     (refresh-hardware-rack app)))
@@ -603,7 +1037,7 @@
   (cond ((or (/= state 1) (logtest mods #x4c)
              (typep (ui-focused-node (ui-app-root app)) 'ui-text-input))
          (call-next-method))
-        ((<= #x31 ks #x34) (setf (rack-tab app) (nth (- ks #x31) *bays*)) t)
+        ((<= #x31 ks #x35) (setf (rack-tab app) (nth (- ks #x31) *bays*)) t)
         ((= ks #x6d) (audio-change app nil))
         ((= ks #x5b) (step-level app -5))
         ((= ks #x5d) (step-level app 5))
@@ -611,7 +1045,7 @@
         (t (call-next-method))))
 
 (define-application hardware-rack (:title "Hardware Rack")
-  "Route PipeWire audio, set brightness and power profiles, and manage wireless links."
+  "Route PipeWire audio, set brightness and power profiles, manage Wi-Fi, Bluetooth, and removable storage."
   (make-instance 'hardware-rack-app))
 
 (defun open-hardware-rack (&key (tab :audio) (backend *hardware-backend*))

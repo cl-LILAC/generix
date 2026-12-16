@@ -2,6 +2,51 @@
 
 (defun level (n) (max 0 (min 100 (round n))))
 
+(defun strip-ansi-escapes (text)
+  "Remove ANSI CSI, OSC, and simple ESC escape sequences from TEXT."
+  (when (stringp text)
+    (if (not (find #\Escape text))
+        text
+        (with-output-to-string (out)
+          (loop with state = nil
+                with len = (length text)
+                for i below len
+                for c = (char text i)
+                do (cond
+                     ((eq state :csi)
+                      ;; CSI terminates on a final byte in #x40..#x7e ('@'..'~').
+                      (when (char<= #\@ c #\~) (setf state nil)))
+                     ((eq state :osc)
+                      (cond ((= (char-code c) 7) (setf state nil))
+                            ((char= c #\Escape) (setf state :osc-esc))))
+                     ((eq state :osc-esc)
+                      (setf state nil))
+                     ((eq state :esc)
+                      (cond ((char= c #\[) (setf state :csi))
+                            ((char= c #\]) (setf state :osc))
+                            ((member c '(#\( #\) #\* #\+)) (setf state :charset))
+                            (t (setf state nil))))
+                     ((eq state :charset)
+                      (setf state nil))
+                     ((char= c #\Escape)
+                      (setf state :esc))
+                     (t (write-char c out))))))))
+
+(defun safe-single-line-p (text &key (allow-empty nil) (max-length 256))
+  (and (stringp text)
+       (<= (if allow-empty 0 1) (length text) max-length)
+       (notany (lambda (c) (member c '(#\Newline #\Return #\Nul))) text)))
+
+(defun valid-block-device-path-p (path)
+  "Return T when PATH is a safe /dev/ block device path suitable for udisksctl."
+  (and (stringp path)
+       (<= 6 (length path) 64)
+       (uiop:string-prefix-p "/dev/" path)
+       (not (search ".." path))
+       (loop for i from 5 below (length path)
+             for c = (char path i)
+             always (or (alphanumericp c) (member c '(#\/ #\_ #\- #\.))))))
+
 ;;; Publish snapshots by replacing one reference. Never mutate a device or
 ;;; list shared with the live reader. Only explicit user actions write commands.
 (defclass bt-controller ()
@@ -43,31 +88,84 @@
 
 ;;; In-memory hardware. Each instance owns all of its mutable objects.
 (defun demo-state ()
-  (make-rack-state
-   :devices
-   (list (make-instance 'audio-device :id 40 :kind :sink :name "Studio monitors" :volume 72 :default-p t)
-         (make-instance 'audio-device :id 41 :kind :sink :name "USB headphones" :volume 45)
-         (make-instance 'audio-device :id 42 :kind :source :name "Desk microphone" :volume 55 :default-p t)
-         (make-instance 'audio-device :id 43 :kind :source :name "Line input" :volume 35))
-   :streams
-   (list (make-instance 'audio-stream :id 61 :name "Music Player" :volume 85)
-         (make-instance 'audio-stream :id 62 :name "Web Browser" :volume 40)
-         (make-instance 'audio-stream :id 63 :name "Voice Chat" :volume 65 :muted-p t))
-   :brightness 70
-   :supplies (list (make-instance 'power-supply-state :name "BAT0" :status "Discharging"
-                                  :charge 78 :watts 12.4 :volts 11.86))
-   :profile :balanced
-   :links (list (make-instance 'net-interface :name "enp3s0")
-                (make-instance 'net-interface :name "wlan0" :wireless-p t :connected-p t))
-   :wifi t :bluetooth t
-   :networks (loop for (name signal connected) in '(("Studio" 93 t) ("Workshop" 76) ("Guest" 51))
-                   collect (make-instance 'net-interface :name "wlan0" :wireless-p t :ssid name
-                                          :signal signal :connected-p connected))
-   :paired (list (make-instance 'bt-device :name "Studio keys" :address "02:00:00:00:00:01" :connected-p t)
-                 (make-instance 'bt-device :name "Headphones" :address "02:00:00:00:00:02"))))
+  (let* ((networks
+           (list (make-instance 'net-interface :name "wlan0" :wireless-p t :ssid "Studio"
+                                :signal 93 :security "psk" :known-p t :connected-p t
+                                :ip-address "192.168.1.42" :frequency "5220 MHz (5 GHz)")
+                 (make-instance 'net-interface :name "wlan0" :wireless-p t :ssid "Workshop"
+                                :signal 76 :security "psk" :known-p t :connected-p nil)
+                 (make-instance 'net-interface :name "wlan0" :wireless-p t :ssid "Guest"
+                                :signal 51 :security "open" :known-p nil :connected-p nil)
+                 (make-instance 'net-interface :name "wlan0" :wireless-p t :ssid "Cafe Secure"
+                                :signal 64 :security "psk" :known-p nil :connected-p nil)))
+         (known
+           (list (make-instance 'net-interface :name "wlan0" :wireless-p t :ssid "Studio"
+                                :security "psk" :known-p t :connected-p t)
+                 (make-instance 'net-interface :name "wlan0" :wireless-p t :ssid "Workshop"
+                                :security "psk" :known-p t :connected-p nil))))
+    (make-rack-state
+     :devices
+     (list (make-instance 'audio-device :id 40 :kind :sink :name "Studio monitors" :volume 72 :default-p t)
+           (make-instance 'audio-device :id 41 :kind :sink :name "USB headphones" :volume 45)
+           (make-instance 'audio-device :id 42 :kind :source :name "Desk microphone" :volume 55 :default-p t)
+           (make-instance 'audio-device :id 43 :kind :source :name "Line input" :volume 35))
+     :streams
+     (list (make-instance 'audio-stream :id 61 :name "Music Player" :volume 85)
+           (make-instance 'audio-stream :id 62 :name "Web Browser" :volume 40)
+           (make-instance 'audio-stream :id 63 :name "Voice Chat" :volume 65 :muted-p t))
+     :cards
+     (list (make-instance 'audio-card
+             :id 46 :name "alsa_card.pci-0000_03_00.1"
+             :description "GPU HDMI / Analog"
+             :active-profile "output:hdmi-stereo"
+             :profiles '(("output:hdmi-stereo" . "Digital Stereo (HDMI) Output")
+                         ("output:analog-stereo" . "Analog Stereo Output")
+                         ("pro-audio" . "Pro Audio")
+                         ("off" . "Off")))
+           (make-instance 'audio-card
+             :id 52 :name "bluez_card.02_00_00_00_00_02"
+             :description "Bluetooth Headset"
+             :active-profile "a2dp-sink"
+             :profiles '(("a2dp-sink" . "High Fidelity Playback (A2DP Sink)")
+                         ("headset-head-unit" . "Headset Head Unit (HSP/HFP)")
+                         ("off" . "Off"))))
+     :brightness 70
+     :supplies (list (make-instance 'power-supply-state :name "BAT0" :status "Discharging"
+                                    :charge 78 :watts 12.4 :volts 11.86))
+     :profile :balanced
+     :links (list (make-instance 'net-interface :name "enp3s0")
+                  (make-instance 'net-interface :name "wlan0" :wireless-p t :connected-p t
+                                 :ip-address "192.168.1.42"))
+     :wifi t :bluetooth t
+     :networks networks
+     :known-networks known
+     :station (make-wifi-station-info :adapter "wlan0" :state "connected" :network "Studio"
+                                      :ip "192.168.1.42" :frequency "5220 MHz (5 GHz)"
+                                      :security "WPA2-Personal" :scanning-p nil)
+     :tailscale (list :installed-p t :running-p t :ip "100.64.0.10"
+                      :hostname "generix-workstation" :exit-node nil)
+     :paired (list (make-instance 'bt-device :name "Studio keys" :address "02:00:00:00:00:01" :connected-p t)
+                   (make-instance 'bt-device :name "Headphones" :address "02:00:00:00:00:02"))
+     :storage-volumes
+     (list (make-instance 'storage-volume
+             :name "sdb1" :device-path "/dev/sdb1" :parent-device "/dev/sdb"
+             :label "THOR-SD" :fstype "exfat"
+             :size-bytes (* 128 1024 1024 1024)
+             :used-bytes (* 74 1024 1024 1024)
+             :avail-bytes (* 54 1024 1024 1024)
+             :mountpoint "/run/media/swatson/THOR-SD"
+             :removable-p t :transport "mmc" :model "SDXC Card Reader")
+           (make-instance 'storage-volume
+             :name "sdc1" :device-path "/dev/sdc1" :parent-device "/dev/sdc"
+             :label "FLASHCART" :fstype "vfat"
+             :size-bytes (* 32 1024 1024 1024)
+             :used-bytes nil :avail-bytes nil
+             :mountpoint nil
+             :removable-p t :transport "usb" :model "USB Mass Storage")))))
 
 (defclass mock-hardware-backend (bt-controller)
   ((state :initarg :state :initform (demo-state) :reader mock-state)
+   (wifi-scans :initform 0 :accessor mock-wifi-scans)
    (outputs :initform
             (list (make-instance 'display-output :name "eDP-1" :width 1920 :height 1080
                                   :refresh-mhz 60000 :scale 1.25 :primary-p t)
@@ -96,12 +194,39 @@
         (when (eq (audio-kind d) (audio-kind other))
           (setf (audio-default-p other) (eq other d)))))))
 
+(defmethod set-audio-card-profile ((b mock-hardware-backend) (c audio-card) profile-name)
+  (let ((cards (rack-state-cards (mock-state b))))
+    (when (and (member c cards)
+               (stringp profile-name)
+               (assoc profile-name (audio-card-profiles c) :test #'equal))
+      (setf (audio-card-active-profile c) profile-name)
+      t)))
+
 (defmethod set-brightness ((b mock-hardware-backend) percent)
   (setf (rack-state-brightness (mock-state b)) (level percent)) t)
 
 (defmethod set-power-profile ((b mock-hardware-backend) profile)
   (when (member profile '(:low-power :balanced :performance))
     (setf (rack-state-profile (mock-state b)) profile) t))
+
+(defun mock-sync-wifi-station (s)
+  (let* ((active (find-if #'connected-p (rack-state-networks s)))
+         (st (rack-state-station s))
+         (adapter (if st (wifi-station-adapter st) "wlan0")))
+    (dolist (link (rack-state-links s))
+      (when (interface-wireless-p link)
+        (setf (connected-p link) (not (null active))
+              (interface-ip link) (when active "192.168.1.42"))))
+    (setf (rack-state-station s)
+          (if (not (eq t (rack-state-wifi s)))
+              (make-wifi-station-info :adapter adapter :state "powered off")
+              (make-wifi-station-info
+               :adapter adapter
+               :state (if active "connected" "disconnected")
+               :network (when active (interface-ssid active))
+               :ip (when active "192.168.1.42")
+               :frequency (when active (or (interface-frequency active) "5220 MHz (5 GHz)"))
+               :security (when active (or (interface-security active) "psk")))))))
 
 (defmethod set-radio-power ((b mock-hardware-backend) radio on-p)
   (let ((s (mock-state b)))
@@ -111,7 +236,8 @@
        (unless on-p
          (dolist (network (rack-state-networks s)) (setf (connected-p network) nil))
          (dolist (link (rack-state-links s))
-           (when (interface-wireless-p link) (setf (connected-p link) nil)))))
+           (when (interface-wireless-p link) (setf (connected-p link) nil))))
+       (mock-sync-wifi-station s))
       (:bluetooth
        (unless on-p (bt-stop-scan b))
        (setf (rack-state-bluetooth s) on-p)
@@ -126,12 +252,101 @@
           (when (equal (interface-name other) (interface-name n))
             (setf (connected-p other) nil))))
       (setf (connected-p n) connected)
-      (dolist (link (rack-state-links s))
-        (when (equal (interface-name link) (interface-name n))
-          (setf (connected-p link)
-                (some (lambda (row) (and (equal (interface-name row) (interface-name n))
-                                          (connected-p row)))
-                      (rack-state-networks s)))))
+      (when connected
+        (setf (interface-known-p n) t)
+        (unless (find (interface-ssid n) (rack-state-known-networks s)
+                      :key #'interface-ssid :test #'equal)
+          (push (make-instance 'net-interface :name (interface-name n) :wireless-p t
+                               :ssid (interface-ssid n) :security (interface-security n)
+                               :known-p t :connected-p t)
+                (rack-state-known-networks s))))
+      (mock-sync-wifi-station s)
+      t)))
+
+(defmethod wifi-scan ((b mock-hardware-backend))
+  (let ((s (mock-state b)))
+    (when (eq t (rack-state-wifi s))
+      (incf (mock-wifi-scans b))
+      t)))
+
+(defmethod wifi-connect ((b mock-hardware-backend) ssid &key passphrase hidden-p)
+  (let ((s (mock-state b)))
+    (when (and (eq t (rack-state-wifi s))
+               (safe-single-line-p ssid)
+               (or (null passphrase) (safe-single-line-p passphrase :allow-empty t)))
+      (let* ((existing (find ssid (rack-state-networks s) :key #'interface-ssid :test #'equal))
+             (sec (if existing (interface-security existing)
+                      (if (and passphrase (plusp (length passphrase))) "psk" "open")))
+             (needs-pass (and (not (and existing (interface-known-p existing)))
+                              (member sec '("psk" "8021x") :test #'equalp))))
+        ;; Reject unknown secured networks without a non-empty passphrase.
+        ;; Never store or inspect the passphrase value beyond this length check.
+        (when (and needs-pass (not (and (stringp passphrase) (plusp (length passphrase)))))
+          (return-from wifi-connect nil))
+        (let ((target (or existing
+                          (let ((new (make-instance 'net-interface :name "wlan0" :wireless-p t
+                                                    :ssid ssid :signal (if hidden-p 78 72)
+                                                    :security sec :known-p t :connected-p nil)))
+                            (setf (rack-state-networks s)
+                                  (append (rack-state-networks s) (list new)))
+                            new))))
+          (set-device-connected b target t))))))
+
+(defmethod wifi-disconnect ((b mock-hardware-backend))
+  (let ((s (mock-state b)))
+    (when (eq t (rack-state-wifi s))
+      (dolist (n (rack-state-networks s))
+        (setf (connected-p n) nil))
+      (mock-sync-wifi-station s)
+      t)))
+
+(defmethod wifi-forget ((b mock-hardware-backend) ssid)
+  (let ((s (mock-state b)))
+    (when (safe-single-line-p ssid)
+      (let ((known (find ssid (rack-state-known-networks s) :key #'interface-ssid :test #'equal))
+            (vis (find ssid (rack-state-networks s) :key #'interface-ssid :test #'equal)))
+        (when (or known vis)
+          (setf (rack-state-known-networks s)
+                (remove ssid (rack-state-known-networks s) :key #'interface-ssid :test #'equal))
+          (when vis
+            (setf (interface-known-p vis) nil)
+            (when (connected-p vis)
+              (setf (connected-p vis) nil)
+              (mock-sync-wifi-station s)))
+          t)))))
+
+(defmethod read-tailscale-status ((b mock-hardware-backend))
+  (copy-list (rack-state-tailscale (mock-state b))))
+
+(defmethod mount-volume ((b mock-hardware-backend) (v storage-volume))
+  (let ((s (mock-state b)))
+    (when (and (member v (rack-state-storage-volumes s))
+               (valid-block-device-path-p (storage-device-path v))
+               (null (storage-mountpoint v)))
+      (setf (storage-mountpoint v)
+            (format nil "/run/media/swatson/~A" (or (storage-label v) (storage-name v))))
+      t)))
+
+(defmethod unmount-volume ((b mock-hardware-backend) (v storage-volume))
+  (let ((s (mock-state b)))
+    (when (and (member v (rack-state-storage-volumes s))
+               (valid-block-device-path-p (storage-device-path v))
+               (storage-mountpoint v))
+      (setf (storage-mountpoint v) nil)
+      t)))
+
+(defmethod eject-volume ((b mock-hardware-backend) (v storage-volume))
+  (let ((s (mock-state b)))
+    (when (and (member v (rack-state-storage-volumes s))
+               (valid-block-device-path-p (storage-device-path v)))
+      (let ((parent (or (storage-parent-device v) (storage-device-path v))))
+        (setf (storage-mountpoint v) nil
+              (rack-state-storage-volumes s)
+              (remove-if (lambda (other)
+                           (or (eq other v)
+                               (and (storage-parent-device other)
+                                    (equal parent (storage-parent-device other)))))
+                         (rack-state-storage-volumes s))))
       t)))
 
 (defmethod set-device-connected ((b mock-hardware-backend) (d bt-device) connected)
@@ -145,8 +360,16 @@
   (ignore-errors
     (multiple-value-bind (out err status truncated)
         (async:run-bounded-command (list* "env" "LC_ALL=C" argv)
-          :timeout (if (member "connect" argv :test #'equal) 8 2)
-          :output-limit (if (equal (car argv) "pw-dump") (* 8 1024 1024) 65536)
+          :timeout (cond ((or (member "connect" argv :test #'equal)
+                              (member "connect-hidden" argv :test #'equal)) 10)
+                         ((or (member "scan" argv :test #'equal)
+                              (member "power-off" argv :test #'equal)
+                              (member "mount" argv :test #'equal)
+                              (member "unmount" argv :test #'equal)) 6)
+                         (t 2))
+          :output-limit (if (member (car argv) '("pw-dump" "pactl" "lsblk") :test #'equal)
+                            (* 8 1024 1024)
+                            65536)
           :error-limit 1024)
       (declare (ignore err))
       (when (and (zerop status) (not truncated)) out))))
@@ -243,6 +466,43 @@
           do (typecase n (audio-device (push n devices)) (audio-stream (push n streams))))
     (make-rack-state :devices (nreverse devices) :streams (nreverse streams))))
 
+(defun parse-pactl-cards (text)
+  "Parse JSON from `pactl -f json list cards` into a list of AUDIO-CARD objects."
+  (let ((parsed (and (stringp text) (plusp (length (trim text)))
+                     (ignore-errors (parse-json text)))))
+    (when (vectorp parsed)
+      (loop for obj across parsed
+            when (hash-table-p obj)
+              collect
+              (let* ((id (json-field obj "index"))
+                     (name (json-field obj "name"))
+                     (props (json-field obj "properties"))
+                     (desc (or (json-field props "device.description")
+                               (json-field props "alsa.card_name")
+                               name))
+                     (active (json-field obj "active_profile"))
+                     (profiles-ht (json-field obj "profiles"))
+                     (entries nil))
+                (when (hash-table-p profiles-ht)
+                  (maphash (lambda (pname info)
+                             (let ((avail (if (hash-table-p info) (json-field info "available" t) t))
+                                   (pdesc (or (and (hash-table-p info) (json-field info "description")) pname))
+                                   (prio (or (and (hash-table-p info) (json-field info "priority")) 0)))
+                               (when (or (not (eq avail :false)) (equal pname active))
+                                 (push (list pname pdesc (if (integerp prio) prio 0)) entries))))
+                           profiles-ht))
+                (setf entries
+                      (sort entries
+                            (lambda (a b)
+                              (cond ((equal (first a) "off") nil)
+                                    ((equal (first b) "off") t)
+                                    ((/= (third a) (third b)) (> (third a) (third b)))
+                                    (t (string< (first a) (first b)))))))
+                (make-instance 'audio-card
+                  :id id :name name :description desc
+                  :active-profile active
+                  :profiles (mapcar (lambda (e) (cons (first e) (second e))) entries)))))))
+
 (defun read-audio (b)
   (let ((s (parse-pw-dump (run b "pw-dump"))))
     (dolist (kind '(:sink :source))
@@ -267,6 +527,7 @@
                 (parse-wpctl-volume (run b "wpctl" "get-volume" (princ-to-string (audio-id n))))
               (unless pct (return))
               (setf (audio-volume n) pct (audio-muted-p n) muted)))
+    (setf (rack-state-cards s) (parse-pactl-cards (run b "pactl" "-f" "json" "list" "cards")))
     s))
 
 (defun wpctl-write (b command n &rest arguments)
@@ -281,6 +542,12 @@
 
 (defmethod select-audio-device ((b linux-hardware-backend) (d audio-device))
   (and (integerp (audio-id d)) (wpctl-write b "set-default" d)))
+
+(defmethod set-audio-card-profile ((b linux-hardware-backend) (c audio-card) profile-name)
+  (let ((cname (audio-card-name c)))
+    (when (and (safe-single-line-p cname) (safe-single-line-p profile-name))
+      (remhash :audio (snapshots b))
+      (not (null (run b "pactl" "set-card-profile" cname profile-name))))))
 
 (defmethod display-outputs ((b linux-hardware-backend))
   (ignore-errors (funcall displays:*display-probe-fn*)))
@@ -359,37 +626,203 @@
             (t (write-char c field))))
     (nreverse (cons (get-output-stream-string field) fields))))
 
+(defun normalize-wifi-security (raw)
+  (let ((s (trim raw)))
+    (cond ((or (null s) (zerop (length s)) (equal s "--") (equalp s "none") (equalp s "open")) "open")
+          ((or (search "802" s) (search "eap" (string-downcase s))) "8021x")
+          ((or (search "wpa" (string-downcase s)) (search "psk" (string-downcase s))
+               (search "sae" (string-downcase s)) (search "wep" (string-downcase s))) "psk")
+          (t (string-downcase s)))))
+
 (defun parse-nmcli (text)
   (let (rows)
     (loop for line in (lines text)
-          for (active ssid signal adapter) = (nm-fields line)
+          for fields = (nm-fields line)
+          for (active ssid signal adapter security) = fields
           when (and (plusp (length ssid)) (plusp (length adapter))
                     (not (find-if (lambda (n) (and (equal ssid (interface-ssid n))
                                                    (equal adapter (interface-name n)))) rows)))
             do (push (make-instance 'net-interface :name adapter :ssid ssid :wireless-p t
-                       :signal (parse-integer signal :junk-allowed t) :connected-p (equal active "*"))
+                       :signal (parse-integer signal :junk-allowed t)
+                       :security (when (>= (length fields) 5) (normalize-wifi-security security))
+                       :connected-p (equal active "*"))
                      rows))
     (nreverse rows)))
 
+(defun whitespace-char-p (c)
+  (member c '(#\Space #\Tab #\Return #\Newline)))
+
+(defun first-token (text)
+  (let* ((s (trim text))
+         (end (and s (position-if #'whitespace-char-p s))))
+    (when (and s (plusp (length s)))
+      (subseq s 0 end))))
+
+(defun separator-line-p (line)
+  (let ((s (trim line)))
+    (or (zerop (length s))
+        (every (lambda (c) (or (char= c #\-) (char= c #\=) (char= c #\Space))) s))))
+
+(defun parse-iwctl-signal (text)
+  "Parse an iwctl signal cell containing '*' bars or signed dBm into 0..100."
+  (let ((s (trim text)))
+    (when (and s (plusp (length s)))
+      (let ((stars (count #\* s)))
+        (if (plusp stars)
+            (min 100 (* 25 stars))
+            (let ((n (parse-integer s :junk-allowed t)))
+              (when (and n (minusp n))
+                ;; iwd may report dBm (-55) or hundredths of dBm (-5500).
+                (let ((dbm (if (< n -150) (round n 100) n)))
+                  (when (<= -127 dbm 0)
+                    (level (* 2 (+ 95 dbm))))))))))))
+
 (defun parse-iwctl (text adapter)
-  ;; iwd prints a fixed-width table. The security column marks the end of
-  ;; the SSID, so embedded spaces in a network name are significant.
-  (let (column rows)
-    (dolist (line (lines text) (nreverse rows))
-      (cond ((and (search "Network name" line) (search "Security" line))
-             (setf column (search "Security" line)))
-            ((and column (> (length line) column)
-                  (not (find #\Escape line)))
-             (let* ((field (trim (subseq line 0 column)))
+  "Parse `iwctl station <dev> get-networks` output, stripping ANSI CSI escapes
+so active '>' rows, embedded spaces in SSIDs, security modes, and signal bars/dBm are preserved."
+  (let (sec-col sig-col rows)
+    (dolist (raw-line (lines text) (nreverse rows))
+      (let ((line (strip-ansi-escapes raw-line)))
+        (cond
+          ((and (search "Network name" line) (search "Security" line))
+           (setf sec-col (search "Security" line)
+                 sig-col (search "Signal" line)))
+          ((and sec-col (not (separator-line-p line)) (> (length line) sec-col))
+           (let* ((split sec-col))
+             ;; If a leading '>' shifted the security column slightly left, step back to whitespace.
+             (when (and (plusp split) (< split (length line))
+                        (not (whitespace-char-p (char line (1- split))))
+                        (not (whitespace-char-p (char line split))))
+               (let ((ws (position-if #'whitespace-char-p line :end split :from-end t)))
+                 (when ws (setf split (1+ ws)))))
+             (let* ((field (trim (subseq line 0 split)))
                     (connected (uiop:string-prefix-p ">" field))
                     (ssid (if connected (trim (subseq field 1)) field))
-                    (stars (count #\* line :start column)))
-               (when (and (plusp (length ssid)) (plusp stars))
+                    (rest (trim (subseq line split)))
+                    (security (if (and sig-col (> (length line) sig-col) (>= sig-col split))
+                                  (first-token (subseq line split sig-col))
+                                  (first-token rest)))
+                    (sig-cell (if (and sig-col (> (length line) sig-col) (>= sig-col split))
+                                  (trim (subseq line sig-col))
+                                  (let ((sp (and rest (position-if #'whitespace-char-p rest))))
+                                    (when sp (trim (subseq rest sp))))))
+                    (signal (parse-iwctl-signal sig-cell)))
+               (when (and (plusp (length ssid)) signal)
                  (push (make-instance 'net-interface :name adapter :ssid ssid :wireless-p t
-                         :signal (min 100 (* 25 stars)) :connected-p connected) rows))))))))
+                         :security (when (and security (plusp (length security)))
+                                     (normalize-wifi-security security))
+                         :signal signal :connected-p connected)
+                       rows))))))))))
+
+(defun parse-iwctl-known-networks (text &optional adapter)
+  "Parse `iwctl known-networks list` output into a list of known NET-INTERFACE objects."
+  (let (sec-col hid-col rows)
+    (dolist (raw-line (lines text) (nreverse rows))
+      (let ((line (strip-ansi-escapes raw-line)))
+        (cond
+          ((and (search "Name" line) (search "Security" line))
+           (setf sec-col (search "Security" line)
+                 hid-col (search "Hidden" line)))
+          ((and sec-col (not (separator-line-p line))
+                (not (search "No known networks" line))
+                (> (length line) sec-col))
+           (let* ((ssid (trim (subseq line 0 sec-col)))
+                  (sec-end (if (and hid-col (<= hid-col (length line)) (> hid-col sec-col))
+                               hid-col (length line)))
+                  (security (first-token (subseq line sec-col sec-end))))
+             (when (plusp (length ssid))
+               (push (make-instance 'net-interface :name (or adapter "wlan0")
+                       :ssid ssid :wireless-p t :known-p t
+                       :security (when (and security (plusp (length security)))
+                                   (normalize-wifi-security security)))
+                     rows)))))))))
+
+(defun format-wifi-frequency (raw)
+  (let* ((s (trim raw))
+         (mhz (and s (parse-integer s :junk-allowed t))))
+    (cond ((not (and s (plusp (length s)))) nil)
+          ((null mhz) s)
+          ((<= 2400 mhz 2500) (format nil "~D MHz (2.4 GHz)" mhz))
+          ((<= 4900 mhz 5900) (format nil "~D MHz (5 GHz)" mhz))
+          ((<= 5925 mhz 7125) (format nil "~D MHz (6 GHz)" mhz))
+          (t (format nil "~D MHz" mhz)))))
+
+(defun parse-iwctl-station-show (text &optional adapter)
+  "Parse `iwctl station <dev> show` output into a WIFI-STATION-INFO snapshot."
+  (let ((found nil) (dev adapter) (val-col nil)
+        state network ip freq security scanning)
+    (dolist (raw-line (lines text))
+      (let* ((line (strip-ansi-escapes raw-line))
+             (trimmed (trim line)))
+        (cond
+          ((and (not dev) (search "Station:" trimmed))
+           (let ((pos (search "Station:" trimmed)))
+             (setf dev (trim (subseq trimmed (+ pos 8))))))
+          ((and (search "Property" line) (search "Value" line))
+           (setf val-col (search "Value" line)))
+          ((not (separator-line-p line))
+           (let* ((clean-key-val (if (uiop:string-prefix-p "*" trimmed)
+                                     (trim (subseq trimmed 1))
+                                     trimmed))
+                  (val (when (and val-col (> (length line) val-col))
+                         (trim (subseq line val-col)))))
+             (flet ((extract (prefix)
+                      (when (uiop:string-prefix-p prefix clean-key-val)
+                        (let ((v (or (and val (plusp (length val)) val)
+                                     (trim (subseq clean-key-val (length prefix))))))
+                          (when (plusp (length v)) v)))))
+               (let ((v nil))
+                 (cond
+                   ((setf v (extract "Scanning"))
+                    (setf found t scanning (equalp v "yes")))
+                   ((setf v (extract "State"))
+                    (setf found t state v))
+                   ((setf v (extract "Connected network"))
+                    (setf found t network v))
+                   ((setf v (extract "IPv4 address"))
+                    (setf found t ip v))
+                   ((setf v (extract "Frequency"))
+                    (setf found t freq (format-wifi-frequency v)))
+                   ((setf v (extract "Security"))
+                    (setf found t security v))))))))))
+    (when found
+      (make-wifi-station-info :adapter dev :state state :network network
+                              :ip ip :frequency freq :security security
+                              :scanning-p scanning))))
+
+(defun parse-ip-addr-ipv4 (text)
+  "Extract the first IPv4 address from `ip -4 -o addr show dev <dev>` output."
+  (when (stringp text)
+    (let ((pos (search "inet " text)))
+      (when pos
+        (let* ((start (+ pos 5))
+               (end (position-if (lambda (c) (or (char= c #\/) (whitespace-char-p c)))
+                                 text :start start))
+               (ip (subseq text start end)))
+          (when (and (plusp (length ip)) (find #\. ip))
+            ip))))))
+
+(defun parse-tailscale-status (text)
+  "Parse `tailscale status --json` into a read-only plist summary."
+  (let ((obj (and (stringp text) (plusp (length (trim text)))
+                  (ignore-errors (parse-json text)))))
+    (if (not (hash-table-p obj))
+        (list :installed-p nil :running-p nil :ip nil :hostname nil :exit-node nil)
+        (let* ((state (json-field obj "BackendState"))
+               (running (equal state "Running"))
+               (self (json-field obj "Self"))
+               (ips (and (hash-table-p self) (json-field self "TailscaleIPs")))
+               (ip (when (and (vectorp ips) (plusp (length ips)) (stringp (aref ips 0)))
+                     (aref ips 0)))
+               (hostname (and (hash-table-p self) (json-field self "HostName")))
+               (exit-obj (json-field obj "ExitNodeStatus"))
+               (exit-node (when (hash-table-p exit-obj)
+                            (or (json-field exit-obj "ID")
+                                (and (eq t (json-field exit-obj "Online")) "active")))))
+          (list :installed-p t :running-p running :ip ip :hostname hostname :exit-node exit-node)))))
 
 (defun property-value (text key)
-  (loop for line in (lines text) for field = (trim line)
+  (loop for raw in (lines text) for field = (trim (strip-ansi-escapes raw))
         when (uiop:string-prefix-p key field)
           return (trim (subseq field (length key)))))
 
@@ -421,6 +854,18 @@
                   :trusted-p (not (null (member mac trusted-addresses :test #'equalp))))
                 rows))))))
 
+(defun parse-nmcli-known (text &optional adapter)
+  (let (rows)
+    (dolist (line (lines text) (nreverse rows))
+      (let* ((fields (nm-fields line))
+             (name (first fields))
+             (type (second fields)))
+        (when (and (plusp (length name))
+                   (member type '("802-11-wireless" "wifi") :test #'equalp))
+          (push (make-instance 'net-interface :name (or adapter "wlan0")
+                  :ssid name :wireless-p t :known-p t)
+                rows))))))
+
 (defun read-network (b)
   (let* ((links (read-links b))
          (wifi (find-if #'interface-wireless-p links))
@@ -431,21 +876,111 @@
          (wireless (radio-state (or nm (property-value iw "Powered"))))
          (scan (bt-read-scan-state b))
          (bt (or (bt-scan-scanning-p scan)
-                 (radio-state (property-value (run b "bluetoothctl" "show") "Powered:")))))
+                 (radio-state (property-value (run b "bluetoothctl" "show") "Powered:"))))
+         (networks nil)
+         (known nil)
+         (station nil))
     (setf (wifi-driver b) (cond (nm :nmcli) (iw :iwctl)) (wifi-adapter b) adapter)
+    (when (eq t wireless)
+      (cond
+        (nm
+         (setf networks (parse-nmcli (run b "nmcli" "-t" "-f" "IN-USE,SSID,SIGNAL,DEVICE,SECURITY"
+                                          "device" "wifi" "list" "--rescan" "no"))
+               known (parse-nmcli-known (run b "nmcli" "-t" "-f" "NAME,TYPE" "connection" "show") adapter))
+         (let ((active (find-if #'connected-p networks)))
+           (when adapter
+             (setf station (make-wifi-station-info
+                            :adapter adapter
+                            :state (if active "connected" "disconnected")
+                            :network (when active (interface-ssid active))
+                            :security (when active (interface-security active)))))))
+        (adapter
+         (setf networks (parse-iwctl (run b "iwctl" "station" adapter "get-networks") adapter)
+               known (parse-iwctl-known-networks (run b "iwctl" "known-networks" "list") adapter)
+               station (parse-iwctl-station-show (run b "iwctl" "station" adapter "show") adapter))))
+      (dolist (n networks)
+        (when (find (interface-ssid n) known :key #'interface-ssid :test #'equal)
+          (setf (interface-known-p n) t)))
+      (when (and adapter (or (null station) (null (wifi-station-ip station))))
+        (let ((ip (parse-ip-addr-ipv4 (run b "ip" "-4" "-o" "addr" "show" "dev" adapter))))
+          (when ip
+            (if station
+                (setf (wifi-station-ip station) ip)
+                (setf station (make-wifi-station-info :adapter adapter :state "connected" :ip ip)))
+            (when wifi (setf (interface-ip wifi) ip))))))
+    (when (and wifi station (wifi-station-ip station))
+      (setf (interface-ip wifi) (wifi-station-ip station)))
     (make-rack-state
      :links links :wifi wireless :bluetooth bt
-     :networks (when (eq t wireless)
-                 (if nm
-                     (parse-nmcli (run b "nmcli" "-t" "-f" "IN-USE,SSID,SIGNAL,DEVICE"
-                                       "device" "wifi" "list" "--rescan" "no"))
-                     (parse-iwctl (run b "iwctl" "station" adapter "get-networks") adapter)))
+     :networks networks
+     :known-networks known
+     :station station
+     :tailscale (read-tailscale-status b)
      :paired (cond ((bt-scan-scanning-p scan) (bt-scan-paired scan))
                    ((eq t bt)
                     (parse-bluetoothctl (or (run b "bluetoothctl" "devices" "Paired")
                                             (run b "bluetoothctl" "paired-devices"))
                                         (run b "bluetoothctl" "devices" "Connected")
                                         (run b "bluetoothctl" "devices" "Trusted")))))))
+
+(defmethod read-tailscale-status ((b linux-hardware-backend))
+  (parse-tailscale-status (run b "tailscale" "status" "--json")))
+
+(defun ensure-wifi-driver (b)
+  (unless (and (wifi-driver b) (wifi-adapter b))
+    (read-hardware b :network))
+  (values (wifi-driver b) (wifi-adapter b)))
+
+(defmethod wifi-scan ((b linux-hardware-backend))
+  (multiple-value-bind (driver adapter) (ensure-wifi-driver b)
+    (remhash :network (snapshots b))
+    (case driver
+      (:iwctl (and adapter (not (null (run b "iwctl" "station" adapter "scan")))))
+      (:nmcli (not (null (run b "nmcli" "device" "wifi" "rescan")))))))
+
+(defmethod wifi-connect ((b linux-hardware-backend) ssid &key passphrase hidden-p)
+  ;; Security note: non-interactive `iwctl` without a PTY rejects stdin prompts
+  ;; ("No passphrase is provided as '--passphrase' command-line option.").
+  ;; We therefore pass `--dont-ask` and `--passphrase` only on the direct execve
+  ;; argv (no shell) and NEVER log, store, or present the passphrase anywhere in Lisp.
+  (when (and (safe-single-line-p ssid)
+             (or (null passphrase) (safe-single-line-p passphrase :allow-empty t)))
+    (multiple-value-bind (driver adapter) (ensure-wifi-driver b)
+      (remhash :network (snapshots b))
+      (let ((has-pass (and (stringp passphrase) (plusp (length passphrase)))))
+        (case driver
+          (:iwctl
+           (when adapter
+             (let ((cmd (if hidden-p "connect-hidden" "connect")))
+               (not (null
+                     (if has-pass
+                         (run b "iwctl" "--dont-ask" "--passphrase" passphrase
+                              "station" adapter cmd ssid)
+                         (run b "iwctl" "--dont-ask"
+                              "station" adapter cmd ssid)))))))
+          (:nmcli
+           (let ((args (list "nmcli" "-w" "10" "device" "wifi" "connect" ssid)))
+             (when adapter (setf args (append args (list "ifname" adapter))))
+             (when hidden-p (setf args (append args (list "hidden" "yes"))))
+             (when has-pass (setf args (append args (list "password" passphrase))))
+             (not (null (apply #'run b args))))))))))
+
+(defmethod wifi-disconnect ((b linux-hardware-backend))
+  (multiple-value-bind (driver adapter) (ensure-wifi-driver b)
+    (remhash :network (snapshots b))
+    (when adapter
+      (case driver
+        (:iwctl (not (null (run b "iwctl" "station" adapter "disconnect"))))
+        (:nmcli (not (null (run b "nmcli" "device" "disconnect" adapter))))))))
+
+(defmethod wifi-forget ((b linux-hardware-backend) ssid)
+  (when (safe-single-line-p ssid)
+    (multiple-value-bind (driver adapter) (ensure-wifi-driver b)
+      (declare (ignore adapter))
+      (remhash :network (snapshots b))
+      (case driver
+        (:iwctl (not (null (run b "iwctl" "known-networks" ssid "forget"))))
+        (:nmcli (not (null (run b "nmcli" "connection" "delete" "id" ssid))))))))
 
 (defmethod set-radio-power ((b linux-hardware-backend) radio on-p)
   (when (and (eq radio :bluetooth) (not on-p)) (bt-stop-scan b))
@@ -473,6 +1008,107 @@
                     (run b "iwctl" "station" adapter "connect" ssid)
                     (run b "iwctl" "station" adapter "disconnect")))))))
 
+;;; Removable storage via lsblk -J and udisksctl.
+(defun json-bool-p (v)
+  (or (eq v t) (eql v 1) (equal v "1") (equalp v "true")))
+
+(defun json-byte-count (v)
+  (cond ((and (integerp v) (>= v 0)) v)
+        ((stringp v) (let ((n (parse-integer v :junk-allowed t)))
+                       (when (and n (>= n 0)) n)))))
+
+(defun parse-lsblk (text)
+  "Parse `lsblk -J -b -o NAME,KNAME,PKNAME,LABEL,FSTYPE,SIZE,FSUSED,FSAVAIL,MOUNTPOINT,RM,HOTPLUG,MODEL,TRAN,TYPE`
+into removable/hotplug/USB/MMC STORAGE-VOLUME objects."
+  (let ((parsed (and (stringp text) (plusp (length (trim text)))
+                     (ignore-errors (parse-json text))))
+        (volumes nil))
+    (labels ((walk (nodes p-rm p-hot p-tran p-model p-dev)
+               (when (vectorp nodes)
+                 (loop for obj across nodes
+                       when (hash-table-p obj) do
+                         (let* ((name (json-field obj "name"))
+                                (kname (or (json-field obj "kname") name))
+                                (pkname (json-field obj "pkname"))
+                                (label (json-field obj "label"))
+                                (fstype (json-field obj "fstype"))
+                                (size (json-byte-count (json-field obj "size")))
+                                (used (json-byte-count (json-field obj "fsused")))
+                                (avail (json-byte-count (json-field obj "fsavail")))
+                                (mp (json-field obj "mountpoint"))
+                                (rm (or (json-bool-p (json-field obj "rm")) p-rm))
+                                (hot (or (json-bool-p (json-field obj "hotplug")) p-hot))
+                                (tran (or (json-field obj "tran") p-tran))
+                                (model (or (trim (json-field obj "model")) p-model))
+                                (type (json-field obj "type"))
+                                (children (json-field obj "children"))
+                                (has-children (and (vectorp children) (plusp (length children))))
+                                (dev-path (when (and (stringp kname) (plusp (length kname)))
+                                            (format nil "/dev/~A" kname)))
+                                (parent-dev (cond ((and (stringp pkname) (plusp (length pkname)))
+                                                   (format nil "/dev/~A" pkname))
+                                                  (p-dev p-dev)
+                                                  (t dev-path)))
+                                (external-p (or rm hot
+                                                (member tran '("usb" "mmc") :test #'equalp))))
+                           (when (and external-p dev-path
+                                      (valid-block-device-path-p dev-path)
+                                      (and size (plusp size))
+                                      (not (equalp fstype "swap"))
+                                      (or (equal type "part")
+                                          (and (equal type "disk") (not has-children)
+                                               (stringp fstype) (plusp (length fstype)))))
+                             (push (make-instance 'storage-volume
+                                     :name (or name kname)
+                                     :device-path dev-path
+                                     :parent-device parent-dev
+                                     :label (when (and (stringp label) (plusp (length label))) label)
+                                     :fstype (when (and (stringp fstype) (plusp (length fstype))) fstype)
+                                     :size-bytes size :used-bytes used :avail-bytes avail
+                                     :mountpoint (when (and (stringp mp) (plusp (length mp))
+                                                            (not (equal mp "[SWAP]")))
+                                                   mp)
+                                     :removable-p (not (null (or rm hot)))
+                                     :transport (when (and (stringp tran) (plusp (length tran)))
+                                                  (string-downcase tran))
+                                     :model (when (and (stringp model) (plusp (length model))) model))
+                                   volumes))
+                           (when has-children
+                             (walk children rm hot tran model dev-path)))))))
+      (when (hash-table-p parsed)
+        (walk (json-field parsed "blockdevices") nil nil nil nil nil)))
+    (nreverse volumes)))
+
+(defun read-storage (b)
+  (make-rack-state
+   :storage-volumes
+   (parse-lsblk
+    (run b "lsblk" "-J" "-b" "-o"
+         "NAME,KNAME,PKNAME,LABEL,FSTYPE,SIZE,FSUSED,FSAVAIL,MOUNTPOINT,RM,HOTPLUG,MODEL,TRAN,TYPE"))))
+
+(defmethod mount-volume ((b linux-hardware-backend) (v storage-volume))
+  (let ((path (storage-device-path v)))
+    (when (valid-block-device-path-p path)
+      (remhash :storage (snapshots b))
+      (not (null (run b "udisksctl" "mount" "-b" path))))))
+
+(defmethod unmount-volume ((b linux-hardware-backend) (v storage-volume))
+  (let ((path (storage-device-path v)))
+    (when (valid-block-device-path-p path)
+      (remhash :storage (snapshots b))
+      (not (null (run b "udisksctl" "unmount" "-b" path))))))
+
+(defmethod eject-volume ((b linux-hardware-backend) (v storage-volume))
+  (let ((path (storage-device-path v))
+        (parent (or (storage-parent-device v) (storage-device-path v))))
+    (when (and (valid-block-device-path-p path)
+               (valid-block-device-path-p parent))
+      (remhash :storage (snapshots b))
+      (when (storage-mountpoint v)
+        (unless (run b "udisksctl" "unmount" "-b" path)
+          (return-from eject-volume nil)))
+      (not (null (run b "udisksctl" "power-off" "-b" parent))))))
+
 (defmethod read-hardware ((b linux-hardware-backend) tab &key force)
   (let ((entry (gethash tab (snapshots b))))
     (if (and entry (not force) (< (get-internal-real-time) (car entry)))
@@ -482,7 +1118,8 @@
                    (:display (make-rack-state
                               :brightness (ignore-errors (generix.brightness:brightness-get-percent))))
                    (:power (read-power b))
-                   (:network (read-network b)))))
+                   (:network (read-network b))
+                   (:storage (read-storage b)))))
           (setf (gethash tab (snapshots b))
                 (cons (+ (get-internal-real-time) (* 2 internal-time-units-per-second)) s))
           s))))
@@ -561,11 +1198,8 @@
 ;;; trailing newline. Match records at the start, never inside a device name.
 (defun bt-clean-line (line)
   (let* ((clean (trim (with-output-to-string (out)
-                        (loop with escape for c across line do
-                          (cond ((char= c #\Escape) (setf escape :start))
-                                ((eq escape :start) (setf escape (and (char= c #\[) :csi)))
-                                (escape (when (char<= #\@ c #\~) (setf escape nil)))
-                                ((graphic-char-p c) (write-char c out)))))))
+                        (loop for c across (strip-ansi-escapes line)
+                              when (graphic-char-p c) do (write-char c out)))))
          (prefix (and (uiop:string-prefix-p "[" clean) (search "]# " clean))))
     (when (and prefix (eql prefix (position #\] clean)))
       (setf clean (trim (subseq clean (+ prefix 3)))))

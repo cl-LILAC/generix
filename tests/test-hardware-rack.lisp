@@ -105,7 +105,7 @@ Device 02:00:00:00:00:02 Desk Speakers"
                               (t "")))))
          (s (read-hardware b :audio)) (sink (default-audio-device s :sink)))
     (run-check "Snapshot cache avoids re-running probes and wpctl overrides the master reading"
-      (and (eq s (read-hardware b :audio)) (= 3 (length calls))
+      (and (eq s (read-hardware b :audio)) (= 4 (length calls))
            (= 63 (audio-volume sink)) (audio-muted-p sink)))
     (set-audio-volume b sink 120)
     (run-check "Linux levels clamp, emit literal argv and invalidate the read cache"
@@ -253,8 +253,11 @@ done")
          (sink (default-audio-device s :sink)) (source (default-audio-device s :source))
          (stream (first (rack-state-streams s))) (device (first (rack-state-paired s)))
          (network (second (rack-state-networks s))))
-    (dolist (object (list sink stream (first (display-outputs b)) (first (rack-state-supplies s))
-                          network device (bt-read-scan-state b)))
+    (dolist (object (list sink stream (first (rack-state-cards s))
+                          (first (display-outputs b)) (first (rack-state-supplies s))
+                          network (rack-state-station s)
+                          (first (rack-state-storage-volumes s))
+                          device (bt-read-scan-state b)))
       (run-check (format nil "~A is a typed presentation with agent context" (type-of object))
         (multiple-value-bind (type label) (present-object object)
           (let ((packet (agent:serialize-for-agent object :detail-level :standard)))
@@ -502,6 +505,299 @@ done")
         (app-window-closing app nil)
         (run-check "Window close stops the wizard" (not (bt-scan-scanning-p (scan))))))))
 
+(defun baremetal-parser-tests (dir)
+  ;; 1. ANSI stripping & iwctl table/known/station parsing
+  (let* ((esc (string #\Escape))
+         (colored-scan
+           (format nil
+                   "                                Available networks~%--------------------------------------------------------------------------------~%  Network name                      Security            Signal~%--------------------------------------------------------------------------------~%~A[1;90m>~A[0m   My Home WiFi                      psk                 ~A[1;32m****~A[0m~%    Coffee Shop 5G                    open                ***~%    Corp Lab Net                      8021x               -60 dBm~%"
+                   esc esc esc esc))
+         (rows (rack::parse-iwctl colored-scan "wlan0")))
+    (run-check "strip-ansi-escapes removes CSI color codes cleanly"
+      (and (equal ">   My Home WiFi"
+                  (strip-ansi-escapes (format nil "~A[1;90m>~A[0m   My Home WiFi" esc esc)))
+           (equal "plain text" (strip-ansi-escapes "plain text"))))
+    (run-check "parse-iwctl preserves ANSI-colored '>' connected row, spaces, security and bars/dBm"
+      (and (= 3 (length rows))
+           (connected-p (first rows))
+           (equal "My Home WiFi" (interface-ssid (first rows)))
+           (equal "psk" (interface-security (first rows)))
+           (= 100 (interface-signal (first rows)))
+           (not (connected-p (second rows)))
+           (equal "Coffee Shop 5G" (interface-ssid (second rows)))
+           (equal "open" (interface-security (second rows)))
+           (= 75 (interface-signal (second rows)))
+           (equal "Corp Lab Net" (interface-ssid (third rows)))
+           (equal "8021x" (interface-security (third rows)))
+           (= 70 (interface-signal (third rows))))))
+  (let* ((esc (string #\Escape))
+         (known-text
+           (format nil
+                   "                                 Known Networks~%--------------------------------------------------------------------------------~%  Name                              Security     Hidden     Last connected~%--------------------------------------------------------------------------------~%  ~A[0;36mMy Home WiFi~A[0m                      psk          no         Dec 15,  8:14 PM~%  Office 8021X                      8021x        yes        Dec 10,  2:00 PM~%"
+                   esc esc))
+         (known (rack::parse-iwctl-known-networks known-text "wlan0")))
+    (run-check "parse-iwctl-known-networks parses saved SSIDs and security modes"
+      (and (= 2 (length known))
+           (equal "My Home WiFi" (interface-ssid (first known)))
+           (equal "psk" (interface-security (first known)))
+           (interface-known-p (first known))
+           (equal "Office 8021X" (interface-ssid (second known)))
+           (equal "8021x" (interface-security (second known))))))
+  (let* ((esc (string #\Escape))
+         (station-text
+           (format nil
+                   "                                Station: wlan0~%--------------------------------------------------------------------------------~%  Settable  Property              Value~%--------------------------------------------------------------------------------~%            Scanning              no~%            State                 ~A[1;32mconnected~A[0m~%            Connected network     My Home WiFi~%            IPv4 address          192.168.1.32~%            Frequency             5220~%            Security              WPA2-Personal~%"
+                   esc esc))
+         (st (rack::parse-iwctl-station-show station-text)))
+    (run-check "parse-iwctl-station-show extracts state, SSID, IPv4, band and security"
+      (and st (equal "wlan0" (wifi-station-adapter st))
+           (equal "connected" (wifi-station-state st))
+           (equal "My Home WiFi" (wifi-station-network st))
+           (equal "192.168.1.32" (wifi-station-ip st))
+           (equal "5220 MHz (5 GHz)" (wifi-station-frequency st))
+           (equal "WPA2-Personal" (wifi-station-security st))
+           (not (wifi-station-scanning-p st))))
+    (run-check "parse-ip-addr-ipv4 extracts IPv4 fallback and parse-tailscale-status handles JSON and absence"
+      (and (equal "192.168.1.99"
+                  (rack::parse-ip-addr-ipv4
+                   "4: wlan0    inet 192.168.1.99/24 brd 192.168.1.255 scope global wlan0"))
+           (let ((ts (rack::parse-tailscale-status
+                      "{\"BackendState\":\"Running\",\"Self\":{\"HostName\":\"generix\",\"TailscaleIPs\":[\"100.96.43.31\"]}}"))
+                 (missing (rack::parse-tailscale-status nil)))
+             (and (getf ts :installed-p) (getf ts :running-p)
+                  (equal "100.96.43.31" (getf ts :ip))
+                  (equal "generix" (getf ts :hostname))
+                  (not (getf missing :installed-p)))))))
+  ;; 2. Linux iwctl backend integration & IPv4 fallback
+  (let* (calls
+         (esc (string #\Escape))
+         (b (make-instance 'linux-hardware-backend :sysfs dir
+              :runner (lambda (args)
+                        (push args calls)
+                        (cond
+                          ((equal args '("nmcli" "radio" "wifi")) nil)
+                          ((equal args '("iwctl" "device" "wlan0" "show")) "  Powered  on")
+                          ((equal args '("iwctl" "station" "wlan0" "get-networks"))
+                           (format nil "  Network name         Security    Signal~%~A[1;90m>~A[0m My Home WiFi         psk         ****~%" esc esc))
+                          ((equal args '("iwctl" "known-networks" "list"))
+                           (format nil "  Name                 Security     Hidden~%  My Home WiFi         psk          no~%"))
+                          ((equal args '("iwctl" "station" "wlan0" "show"))
+                           (format nil "  Property             Value~%  State                connected~%  Connected network    My Home WiFi~%"))
+                          ((equal args '("ip" "-4" "-o" "addr" "show" "dev" "wlan0"))
+                           "4: wlan0    inet 10.0.0.55/24 scope global wlan0")
+                          ((equal (car args) "iwctl") "")
+                          (t nil)))))
+         (net (read-hardware b :network)))
+    (run-check "Linux iwctl read-network joins known flag and falls back to ip addr for IPv4"
+      (and (eq t (rack-state-wifi net))
+           (= 1 (length (rack-state-networks net)))
+           (interface-known-p (first (rack-state-networks net)))
+           (equal "10.0.0.55" (wifi-station-ip (rack-state-station net)))
+           (not (getf (rack-state-tailscale net) :installed-p))))
+    (run-check "Linux iwctl wifi-scan, wifi-connect (hidden), wifi-disconnect and wifi-forget emit clean argv"
+      (and (wifi-scan b)
+           (equal (first calls) '("iwctl" "station" "wlan0" "scan"))
+           (wifi-connect b "Secret Lab" :passphrase "s3cretPass" :hidden-p t)
+           (equal (first calls) '("iwctl" "--dont-ask" "--passphrase" "s3cretPass"
+                                  "station" "wlan0" "connect-hidden" "Secret Lab"))
+           (wifi-disconnect b)
+           (equal (first calls) '("iwctl" "station" "wlan0" "disconnect"))
+           (wifi-forget b "My Home WiFi")
+           (equal (first calls) '("iwctl" "known-networks" "My Home WiFi" "forget")))))
+  ;; 3. lsblk -J JSON parsing & udisksctl device path validation
+  (let* ((lsblk-json
+           "{\"blockdevices\":[
+              {\"name\":\"nvme0n1\",\"kname\":\"nvme0n1\",\"pkname\":null,\"label\":null,\"fstype\":null,\"size\":512110190592,\"fsused\":null,\"fsavail\":null,\"mountpoint\":null,\"rm\":false,\"hotplug\":false,\"model\":\"NVMe OS\",\"tran\":\"nvme\",\"type\":\"disk\",
+               \"children\":[{\"name\":\"nvme0n1p1\",\"kname\":\"nvme0n1p1\",\"pkname\":\"nvme0n1\",\"label\":\"ROOT\",\"fstype\":\"ext4\",\"size\":500000000000,\"fsused\":100000000000,\"fsavail\":400000000000,\"mountpoint\":\"/\",\"rm\":false,\"hotplug\":false,\"model\":null,\"tran\":null,\"type\":\"part\"}]},
+              {\"name\":\"sda\",\"kname\":\"sda\",\"pkname\":null,\"label\":null,\"fstype\":null,\"size\":0,\"fsused\":null,\"fsavail\":null,\"mountpoint\":null,\"rm\":true,\"hotplug\":true,\"model\":\"Empty Reader\",\"tran\":\"usb\",\"type\":\"disk\"},
+              {\"name\":\"sdb\",\"kname\":\"sdb\",\"pkname\":null,\"label\":null,\"fstype\":null,\"size\":137438953472,\"fsused\":null,\"fsavail\":null,\"mountpoint\":null,\"rm\":true,\"hotplug\":true,\"model\":\"SDXC Reader\",\"tran\":\"mmc\",\"type\":\"disk\",
+               \"children\":[{\"name\":\"sdb1\",\"kname\":\"sdb1\",\"pkname\":\"sdb\",\"label\":\"THOR-SD\",\"fstype\":\"exfat\",\"size\":137438953472,\"fsused\":79456894976,\"fsavail\":57982058496,\"mountpoint\":\"/run/media/swatson/THOR-SD\",\"rm\":true,\"hotplug\":true,\"model\":null,\"tran\":null,\"type\":\"part\"}]},
+              {\"name\":\"sdc\",\"kname\":\"sdc\",\"pkname\":null,\"label\":\"FLASHCART\",\"fstype\":\"vfat\",\"size\":34359738368,\"fsused\":null,\"fsavail\":null,\"mountpoint\":null,\"rm\":true,\"hotplug\":true,\"model\":\"USB Stick\",\"tran\":\"usb\",\"type\":\"disk\"}
+            ]}")
+         (vols (rack::parse-lsblk lsblk-json))
+         (v1 (first vols))
+         (v2 (second vols)))
+    (run-check "lsblk -J filters to removable/external partitions & whole-disk FS, inheriting transport/model"
+      (and (= 2 (length vols))
+           (equal "/dev/sdb1" (storage-device-path v1))
+           (equal "/dev/sdb" (storage-parent-device v1))
+           (equal "THOR-SD" (storage-label v1))
+           (equal "exfat" (storage-fstype v1))
+           (equal "mmc" (storage-transport v1))
+           (equal "SDXC Reader" (storage-model v1))
+           (equal "/run/media/swatson/THOR-SD" (storage-mountpoint v1))
+           (equal "/dev/sdc" (storage-device-path v2))
+           (equal "FLASHCART" (storage-label v2))
+           (equal "usb" (storage-transport v2))
+           (null (storage-mountpoint v2))))
+    (let* (ucalls
+           (ub (make-instance 'linux-hardware-backend :sysfs dir
+                 :runner (lambda (args) (push args ucalls) "")))
+           (bad (make-instance 'storage-volume :name "bad" :device-path "/dev/../etc/passwd"
+                               :parent-device "/dev/sda")))
+      (run-check "udisksctl mount/unmount/eject validate /dev/ paths and unmount before power-off"
+        (and (not (mount-volume ub bad))
+             (null ucalls)
+             (mount-volume ub v2)
+             (equal (first ucalls) '("udisksctl" "mount" "-b" "/dev/sdc"))
+             (eject-volume ub v1)
+             (equal (first ucalls) '("udisksctl" "power-off" "-b" "/dev/sdb"))
+             (equal (second ucalls) '("udisksctl" "unmount" "-b" "/dev/sdb1"))))))
+  ;; 4. pactl -f json list cards parsing & profile switch
+  (let* ((pactl-json
+           "[{\"index\":46,\"name\":\"alsa_card.pci-0000_03_00.1\",
+              \"properties\":{\"device.description\":\"Navi 31 HDMI/DP Audio\"},
+              \"active_profile\":\"output:hdmi-stereo\",
+              \"profiles\":{
+                \"off\":{\"description\":\"Off\",\"priority\":0,\"available\":true},
+                \"output:hdmi-stereo\":{\"description\":\"Digital Stereo (HDMI)\",\"priority\":5900,\"available\":true},
+                \"output:hdmi-extra\":{\"description\":\"HDMI 2\",\"priority\":5700,\"available\":false},
+                \"pro-audio\":{\"description\":\"Pro Audio\",\"priority\":1,\"available\":true}}}]")
+         (cards (rack::parse-pactl-cards pactl-json))
+         (c (first cards)))
+    (run-check "pactl JSON parses cards, filters unavailable profiles and degrades gracefully on empty input"
+      (and (= 1 (length cards))
+           (= 46 (audio-card-id c))
+           (equal "Navi 31 HDMI/DP Audio" (audio-card-description c))
+           (equal "output:hdmi-stereo" (audio-card-active-profile c))
+           (= 3 (length (audio-card-profiles c)))
+           (not (assoc "output:hdmi-extra" (audio-card-profiles c) :test #'equal))
+           (null (rack::parse-pactl-cards nil))
+           (null (rack::parse-pactl-cards "not-json"))))
+    (let* (pcalls
+           (pb (make-instance 'linux-hardware-backend :sysfs dir
+                 :runner (lambda (args) (push args pcalls) ""))))
+      (run-check "Linux set-audio-card-profile emits pactl set-card-profile argv"
+        (and (set-audio-card-profile pb c "pro-audio")
+             (equal (first pcalls) '("pactl" "set-card-profile" "alsa_card.pci-0000_03_00.1" "pro-audio")))))))
+
+(defun exercise-baremetal-ui (app &optional session win)
+  (let* ((b (rack-backend app)) (root (ui-app-root app))
+         (secret "UltraSecretWifiPass99!"))
+    (flet ((type-str (str)
+             (loop for c across str do
+               (app-handle-key app win (and session (session-engine session)) 0 (char-code c) 0 1))))
+      ;; 1. Audio Card Profiles UI
+      (setf (rack-tab app) :audio)
+      (let* ((s (read-hardware b :audio))
+             (bt-card (second (rack-state-cards s))))
+        (activate app (list :card-profile (audio-card-name bt-card) "headset-head-unit"))
+        (run-check "Audio card profile selector updates active profile"
+          (equal "headset-head-unit" (audio-card-active-profile bt-card)))
+        (activate app (list :card-profile-cycle (audio-card-name bt-card)))
+        (run-check "Audio card cycle button advances to next profile"
+          (equal "off" (audio-card-active-profile bt-card)))
+        (activate app (list :card-profile (audio-card-name bt-card) "a2dp-sink")))
+      ;; 2. Inline Wi-Fi Setup Wizard UI & zero passphrase retention
+      (setf (rack-tab app) :network)
+      (pump session)
+      (let ((scans-before (rack::mock-wifi-scans b)))
+        (activate app :wifi-scan)
+        (run-check "Wi-Fi Scan button triggers backend scan"
+          (= (1+ scans-before) (rack::mock-wifi-scans b))))
+      ;; Click Connect on unknown secured network "Cafe Secure" -> opens inline banner
+      (activate app '(:connection "Cafe Secure"))
+      (let ((pass-input (control app :wifi-passphrase-input)))
+        (ui-focus root pass-input)
+        (type-str secret)
+        (run-check "Wi-Fi passphrase input masks visible UI-VALUE with bullets"
+          (and (wifi-wizard-open-p app)
+               (= (length secret) (length (ui-value pass-input)))
+               (every (lambda (c) (char= c #\Bullet)) (ui-value pass-input))
+               (not (search secret (ui-value pass-input)))))
+        (when session
+          (capture session "build/hardware-rack-wifi-wizard.png"))
+        (activate app :wifi-connect-submit)
+        (pump session)
+        (let* ((net (read-hardware b :network))
+               (cafe (find "Cafe Secure" (rack-state-networks net) :key #'interface-ssid :test #'equal))
+               (dumped (with-output-to-string (out)
+                         (dolist (n (append (rack-state-networks net) (rack-state-known-networks net)
+                                            (rack-state-links net)))
+                           (multiple-value-bind (_ lbl) (present-object n)
+                             (declare (ignore _))
+                             (write-string lbl out))
+                           (prin1 (agent:packet-fields (agent:serialize-for-agent n)) out))
+                         (when (rack-state-station net)
+                           (prin1 (agent:packet-fields (agent:serialize-for-agent (rack-state-station net))) out))
+                         (write-string (ui-label-text (rack::rack-status app)) out))))
+          (run-check "Submitting Wi-Fi passphrase connects, closes banner, and retains ZERO secret anywhere"
+            (and (not (wifi-wizard-open-p app))
+                 (null (rack::wifi-pass-input app))
+                 (zerop (length (ui-value pass-input)))
+                 (zerop (length (rack::masked-secret-chars pass-input)))
+                 cafe (connected-p cafe) (interface-known-p cafe)
+                 (equal "Cafe Secure" (wifi-station-network (rack-state-station net)))
+                 (not (search secret dumped))))))
+      ;; Join Hidden SSID
+      (activate app :wifi-hidden)
+      (let ((ssid-in (control app :wifi-ssid-input))
+            (pass-in (control app :wifi-passphrase-input)))
+        (ui-focus root ssid-in)
+        (type-str "Hidden Studio")
+        (ui-focus root pass-in)
+        (type-str "HiddenPass42!")
+        (activate app :wifi-connect-submit)
+        (pump session)
+        (let* ((net (read-hardware b :network))
+               (hidden (find "Hidden Studio" (rack-state-networks net) :key #'interface-ssid :test #'equal)))
+          (run-check "Hidden Network banner joins hidden SSID and clears passphrase"
+            (and hidden (connected-p hidden) (not (wifi-wizard-open-p app))
+                 (zerop (length (rack::masked-secret-chars pass-in)))))))
+      ;; Cancel & tab-leave scrub passphrase
+      (activate app :wifi-hidden)
+      (let ((cancel-in (control app :wifi-passphrase-input)))
+        (ui-focus root cancel-in)
+        (type-str "DoNotKeepMe!")
+        (activate app :wifi-connect-cancel)
+        (run-check "Cancel scrubs passphrase buffer and closes Wi-Fi banner"
+          (and (not (wifi-wizard-open-p app))
+               (zerop (length (ui-value cancel-in)))
+               (zerop (length (rack::masked-secret-chars cancel-in))))))
+      ;; Disconnect button
+      (activate app :wifi-disconnect)
+      (run-check "Wi-Fi Disconnect button disconnects active station"
+        (and (notany #'connected-p (rack-state-networks (read-hardware b :network)))
+             (equal "disconnected" (wifi-station-state (rack-state-station (read-hardware b :network))))))
+      ;; Known Network 2-click Forget + Cancel
+      (activate app '(:wifi-forget "Workshop"))
+      (activate app :cancel-wifi-forget)
+      (run-check "Cancel Forget retains known Wi-Fi network"
+        (find "Workshop" (rack-state-known-networks (read-hardware b :network))
+              :key #'interface-ssid :test #'equal))
+      (activate app '(:wifi-forget "Workshop"))
+      (activate app :confirm-wifi-forget)
+      (run-check "Confirm Forget removes saved Wi-Fi network"
+        (null (find "Workshop" (rack-state-known-networks (read-hardware b :network))
+                    :key #'interface-ssid :test #'equal)))
+      ;; 3. Removable Storage tab UI
+      (app-handle-key app win (and session (session-engine session)) 0 (char-code #\5) 0 1)
+      (pump session)
+      (let* ((st (read-hardware b :storage))
+             (sd (first (rack-state-storage-volumes st)))
+             (usb (second (rack-state-storage-volumes st))))
+        (run-check "Key 5 opens Storage tab showing THOR-SD and FLASHCART volumes"
+          (and (eq :storage (rack-tab app))
+               (= 2 (length (rack-state-storage-volumes st)))
+               (control app (list :storage-mount (storage-device-path sd)))
+               (control app (list :storage-mount (storage-device-path usb)))
+               (ui-enabled-p (control app (list :storage-open (storage-device-path sd))))
+               (not (ui-enabled-p (control app (list :storage-open (storage-device-path usb)))))))
+        (when session
+          (capture session "build/hardware-rack-storage.png")
+          (idle-gate session root root))
+        (activate app (list :storage-mount (storage-device-path usb)))
+        (run-check "Mount button mounts FLASHCART and enables Open in Files"
+          (and (equal "/run/media/swatson/FLASHCART" (storage-mountpoint usb))
+               (ui-enabled-p (control app (list :storage-open (storage-device-path usb))))))
+        (activate app (list :storage-mount (storage-device-path usb)))
+        (run-check "Unmount button unmounts FLASHCART"
+          (null (storage-mountpoint usb)))
+        (activate app (list :storage-eject (storage-device-path sd)))
+        (run-check "Eject button unmounts and removes THOR-SD from volume list"
+          (and (null (storage-mountpoint sd))
+               (= 1 (length (rack-state-storage-volumes (read-hardware b :storage))))))))))
+
 (defun headless-tests (dir)
   (put dir "panel/max_brightness" "100")
   (put dir "panel/brightness" "50")
@@ -519,6 +815,9 @@ done")
            (exercise-controls app s win)
            (panel-tests s app)
            (exercise-wizard app s win)
+           (exercise-baremetal-ui app s win)
+           (setf (rack-tab app) :network)
+           (pump s)
            (let* ((power (open-hardware-rack :tab :power)) (other (native-window-app power)))
              (run-check "Power and network windows have independent tab selections"
                (and (eq :network (rack-tab app)) (eq :power (rack-tab other))))
@@ -535,12 +834,14 @@ done")
   (let ((generix.sound:*sound-player-command* nil))
     (with-temp-dir (dir "rack-" :in "build/")
       (parser-tests dir)
+      (baremetal-parser-tests dir)
       (protocol-tests)
       (pairing-parser-tests)
       (mock-pairing-tests)
       (pipe-tests dir)
       (let ((app (make-instance 'hardware-rack-app :backend (make-instance 'mock-hardware-backend))))
         (exercise-controls app)
-        (exercise-wizard app))
+        (exercise-wizard app)
+        (exercise-baremetal-ui app))
       (unless (equal (uiop:getenv "GENERIX_RACK_UNIT_ONLY") "1")
         (headless-tests dir)))))
