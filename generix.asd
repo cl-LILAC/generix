@@ -375,6 +375,7 @@
     :serial t
     :components ((:file "protocol")
                  (:file "backends")
+                 (:file "herbarium")
                  (:file "service-manager")))))
 
 (asdf:defsystem "generix"

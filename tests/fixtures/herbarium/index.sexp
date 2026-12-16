@@ -1,0 +1,1 @@
+(:updated-at 1 :version 1 :registry "fixture" :channels ((:name "desktop/x86_64" :slot :desktop :arch :x86_64 :latest "test" :entries ((:created-at 123 :description "test" :git nil :blob "blobs/test.tar.zst" :sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :size-bytes 123 :id "test")))))

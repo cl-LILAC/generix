@@ -620,7 +620,9 @@
     (:failed  . "Failed")))
 
 (defclass service-manager-app (ui-window-app)
-  ((backend :initarg :backend :initform nil :accessor svc-app-backend)
+  ((herb-start :initform nil :accessor %herb-start)
+   (generation-cli :initform nil :accessor %generation-cli)
+   (backend :initarg :backend :initform nil :accessor svc-app-backend)
    (backend-choice :initarg :backend-choice :initform :auto :accessor svc-app-backend-choice)
    (tab :initarg :tab :initform :services :accessor svc-app-tab)
    (filter :initarg :filter :initform :core :accessor svc-app-filter)
@@ -809,7 +811,8 @@
     (setf (svc-app-selected-service app) (svc-list-selected (%w-svc-list app)))
     (%svc-fetch-logs-for-selected app)))
 
-(defun %svc-apply-snapshot (app ping services faults generations)
+(defun %svc-apply-snapshot (app ping services faults generations &optional cli problem)
+  (setf (%generation-cli app) cli)
   (setf (%svc-ping-info app) ping
         (svc-app-services app) services
         (svc-app-faults app) faults
@@ -829,17 +832,23 @@
          (systemd-p (or (typep backend 'systemd-backend)
                         (and (typep backend 'mock-service-backend)
                              (eq (mock-backend-mode backend) :systemd))))
-         (note (if systemd-p
-                   "Generations are a lilac-init feature — systemd does not expose per-slot rollbackable generations."
-                   "No lilac-init generations found for this host.")))
+         (note (cond (problem problem)
+                     (cli "No installed generations")
+                     (systemd-p "No local LILAC generation provider. Browse remote generations on the right.")
+                     (t "No lilac-init generations found for this host."))))
+    (dolist (id '(:svc-gen-activate :svc-gen-confirm :svc-gen-rollback))
+      (let ((button (ui-find-node (ui-app-root app) id)))
+        (when button (setf (ui-enabled-p button) (not (null generations))))))
     (svc-gen-list-rebuild-cache (%w-gen-list app) generations :empty-note note)
     (setf (svc-app-selected-generation app) (svc-gen-list-selected (%w-gen-list app)))
     (setf (ui-label-text (%w-gen-summary app))
           (cond
+            (problem problem)
+            (cli (format nil "~D installed generations" (length generations)))
             (generations
              (format nil "~D lilac-init generation~:P — Activate Trial, Confirm Healthy, or Rollback"
                      (length generations)))
-            (systemd-p "systemd active — switch to lilac-init (or Mock) to manage rollbackable slot generations")
+            (systemd-p "Browse only")
             (t "No generations recorded yet")))))
 
 ;;; ---------------------------------------------------------------------------
@@ -867,16 +876,21 @@
             (lambda ()
               (let ((ping (svc-ping backend))
                     (svcs (svc-list-services backend))
-                    (faults (svc-list-faults backend))
-                    (gens (svc-list-generations backend)))
-                (async:channel-post inbox (list :snapshot seq ping svcs faults gens))))
+                    (faults (svc-list-faults backend)))
+                (multiple-value-bind (gens cli problem) (herb-local-snapshot backend)
+                  (async:channel-post inbox (list :snapshot seq ping svcs faults gens cli problem)))))
             :name "service-manager-refresh"))))))
   app)
 
 (defun svc-app-switch-backend (app choice &key backend)
   "Switch APP to backend CHOICE (:AUTO, :LILAC-INIT, :SYSTEMD-USER, :SYSTEMD-SYSTEM, :MOCK) or explicit BACKEND."
   (let ((resolved (or backend (detect-service-backend :prefer choice))))
-    (setf (svc-app-backend-choice app) choice
+    ;; Discard pending snapshots and selection before switching generation providers.
+    (incf (%svc-refresh-seq app))
+    (svc-gen-list-rebuild-cache (%w-gen-list app) nil)
+    (setf (%generation-cli app) nil
+          (svc-app-selected-generation app) nil
+          (svc-app-backend-choice app) choice
           (svc-app-backend app) resolved)
     (when (%w-backend-btn app)
       (setf (ui-value (%w-backend-btn app)) choice))
@@ -890,6 +904,7 @@
     (setf (svc-app-tab app) (nth idx '(:services :faults :generations)))
     (when (%w-tab-bar app) (setf (ui-value (%w-tab-bar app)) (svc-app-tab app)))
     (when (%w-deck app) (setf (ui-selected-index (%w-deck app)) idx))
+    (when (and (= idx 2) (%herb-start app)) (funcall (%herb-start app)))
     (svc-app-tab app)))
 
 (defun svc-app-select-filter (app filter)
@@ -1004,8 +1019,11 @@
       (%svc-set-footer app "No generation selected.")
       (return-from svc-app-generation-action (values nil "No generation selected")))
     (let ((slot (generation-slot g))
-          (id (generation-id g)))
+          (id (generation-id g))
+          (cli (%generation-cli app)))
       (flet ((run-op ()
+               (when cli
+                 (return-from run-op (herb-local-action action slot id (generation-active-p g))))
                (ecase action
                  (:activate (svc-activate-generation backend slot id :trial t))
                  (:confirm  (svc-confirm-generation backend slot))
@@ -1120,11 +1138,12 @@
       (let ((changed nil))
         (dolist (msg msgs)
           (case (first msg)
+            (:herbarium (funcall (second msg)) (setf changed t))
             (:snapshot
-             (destructuring-bind (_ seq ping svcs faults gens) msg
+             (destructuring-bind (_ seq ping svcs faults gens &optional cli problem) msg
                (declare (ignore _))
                (when (= seq (%svc-refresh-seq app))
-                 (%svc-apply-snapshot app ping svcs faults gens)
+                 (%svc-apply-snapshot app ping svcs faults gens cli problem)
                  (%svc-set-footer app (format nil "Loaded ~D services (~A)"
                                               (length svcs) (svc-backend-label (svc-app-backend app))))
                  (setf changed t))))
@@ -1141,8 +1160,8 @@
             (:action-done
              (destructuring-bind (_ ok msg refresh-p) msg
                (declare (ignore _))
+               (when (and ok refresh-p) (svc-app-refresh app))
                (%svc-set-footer app (or msg (if ok "Operation succeeded" "Operation failed")))
-               (when refresh-p (svc-app-refresh app))
                (setf changed t)))))
         changed))))
 
@@ -1362,8 +1381,16 @@
                      :on-select (lambda (g) (setf (svc-app-selected-generation app) g))))
          (gen-scroll (make-instance 'ui-scroll-view :id :svc-gen-scroll :well-p t :shrink-p t :weight 1
                        :children (list gen-list)))
+         (remote (multiple-value-bind (panel start)
+                     (herb-panel (%svc-inbox app) (lambda () (svc-app-refresh app))
+                                 (lambda () (not (typep (svc-app-backend app) 'mock-service-backend))))
+                   (setf (%herb-start app) start)
+                   panel))
+         (comparison (make-instance 'ui-split-pane :orientation :horizontal
+                       :ratio 0.48f0 :preserve-ratio-p t :weight 1
+                       :children (list gen-scroll remote)))
          (tab-generations (make-instance 'ui-vstack :gap 4 :padding 2 :weight 1
-                            :children (list gen-actions gen-scroll)))
+                            :children (list gen-actions comparison)))
          ;; Deck & Footer
          (deck (make-instance 'ui-deck :id :svc-deck :selected-index 0 :weight 1
                  :children (list tab-services tab-faults tab-generations)))
