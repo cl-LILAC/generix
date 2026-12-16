@@ -60,10 +60,11 @@
      (:file "side2-ui-ext"       :pathname "apps/side2/side2-ui-ext"           :depends-on ("side2-ui"))
      (:file "side2-chat-ui"      :pathname "apps/side2/side2-chat-ui"          :depends-on ("side2-ui-ext"))
      (:file "side2-dialogs"      :pathname "apps/side2/side2-dialogs"          :depends-on ("side2-chat-ui"))
+     (:file "side2-workbench"    :pathname "apps/side2/side2-workbench"        :depends-on ("workbench" "side2-dialogs"))
      ;; Plugins, Litho overlays & desktop session
      (:file "litho-overlays"     :pathname "lisp/litho-overlays"     :depends-on ("tier1" "theme" "windows" "front-panel"))
      (:file "plugins"            :pathname "lisp/plugins"            :depends-on ("workbench"))
-     (:file "session"            :pathname "lisp/session"            :depends-on ("brightness" "overview" "screenshot-overlay" "palette" "front-panel" "side2-ui" "side2-ui-ext" "side2-chat-ui" "side2-dialogs" "litho-overlays" "plugins"))
+     (:file "session"            :pathname "lisp/session"            :depends-on ("brightness" "overview" "screenshot-overlay" "palette" "front-panel" "side2-ui" "side2-ui-ext" "side2-chat-ui" "side2-dialogs" "side2-workbench" "litho-overlays" "plugins"))
      (:file "session-chrome"     :pathname "lisp/session-chrome"     :depends-on ("bar-widgets" "session" "shader-hal" "shader-library"))
      (:file "session-input"      :pathname "lisp/session-input"      :depends-on ("session-chrome"))
      (:file "session-workspace"  :pathname "lisp/session-workspace"  :depends-on ("bar-widgets" "session" "session-chrome"))))))

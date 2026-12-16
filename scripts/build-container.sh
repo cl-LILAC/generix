@@ -58,7 +58,18 @@ fi
 
 mounts=(-v "${REPO_DIR}:/src${MOUNT_OPT}")
 make_vars=()
-for candidate in "${SIDE2_DIR:-}" "${REPO_DIR}/../../side2" "${HOME}/Repos/side2" /home/swatson/Repos/side2; do
+if [[ -n "${SIDE2_DIR:-}" ]]; then
+    side2_candidates=("${SIDE2_DIR}")
+else
+    side2_candidates=(
+        "${REPO_DIR}/../side2d"
+        "${HOME}/Repos/lilac/side2d"
+        "${REPO_DIR}/../../side2"
+        "${HOME}/Repos/side2"
+        /home/swatson/Repos/side2
+    )
+fi
+for candidate in "${side2_candidates[@]}"; do
     if [[ -n "$candidate" && -f "$candidate/shared/protocol.cpp" ]]; then
         side2_root="$(cd -- "$candidate" && pwd -P)"
         mounts+=(-v "${side2_root}:/side2:ro")
@@ -69,12 +80,17 @@ for candidate in "${SIDE2_DIR:-}" "${REPO_DIR}/../../side2" "${HOME}/Repos/side2
 done
 
 if (( ! ${#make_vars[@]} )); then
+    if [[ "${SIDE2_REQUIRE_NATIVE:-0}" == "1" ]]; then
+        echo "error: SIDE2_REQUIRE_NATIVE=1 set, but no Side2 checkout with shared/protocol.cpp found (SIDE2_DIR=${SIDE2_DIR:-<auto>})" >&2
+        exit 1
+    fi
     echo "==> Side2 checkout unavailable; companion libraries skipped."
 fi
 
 echo "==> Building [${TARGETS[*]}] inside ${IMAGE_TAG}..."
 "$RUNTIME" run --rm \
     "${RUN_OPTS[@]}" \
+    -e "SIDE2_REQUIRE_NATIVE=${SIDE2_REQUIRE_NATIVE:-0}" \
     "${mounts[@]}" \
     -w /src \
     "$IMAGE_TAG" \
@@ -88,7 +104,7 @@ echo "==> Building [${TARGETS[*]}] inside ${IMAGE_TAG}..."
 
 if (( ${#make_vars[@]} )); then
     case " ${TARGETS[*]} " in
-        *" all "*|*" side2 "*)
+        *" all "*|*" side2 "*|*" side2-mock "*|*" test-side2 "*)
             test -s "${REPO_DIR}/build/libgenerix_side2.so"
             echo "==> Side2 client built: build/libgenerix_side2.so" ;;
         *) echo "==> Side2 client build was not requested by these targets." ;;

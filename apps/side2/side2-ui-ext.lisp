@@ -2665,9 +2665,11 @@ followed by tabs, spaces, and fleet hosts."
   (prune-controls nil)
   (dolist (view *mounted-controls*) (mission-control-sync (embedded-control view))))
 
-(defun make-side2-workbench-view (&key on-pop-out (auto-claim-p t))
-  "Return a mountable Mission Control body. ON-POP-OUT is a nullary callback."
-  (ensure-side2-connection)
+(defun make-side2-workbench-view (&key on-pop-out (auto-claim-p t) (auto-connect-p t))
+  "Return a mountable Mission Control body. ON-POP-OUT is a nullary callback.
+When AUTO-CONNECT-P is true (default), ensures a default side2d connection first."
+  (when auto-connect-p
+    (ensure-side2-connection))
   (let ((app (make-instance 'mission-control-app :embedded t :on-pop-out on-pop-out
                                                  :auto-claim-p auto-claim-p)))
     (make-instance 'workbench-mission-control :app app :children (list (widget app :body)))))

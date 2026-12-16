@@ -16,7 +16,8 @@
         #:generix.hal #:generix.tier1 #:generix.canvas #:generix.side2
         #:generix.notifications #:generix.test-helpers)
   (:local-nicknames (#:mc #:generix.side2-ui) (#:fp #:generix.front-panel)
-                    (#:apps #:generix.apps)))
+                    (#:apps #:generix.apps) (#:wb #:generix.workbench)
+                    (#:plugins #:generix.plugins)))
 (in-package #:generix.side2-tests)
 
 (defmacro check (description &body expressions)
@@ -1856,7 +1857,7 @@ steps ran while the worker was busy."
 
 (defun ghostty-header-keys ()
   "Key names and codes from the Ghostty header in the side2 tree, when it is there."
-  (let ((header (loop for root in (list (uiop:getenv "SIDE2_DIR") "../../side2" "../side2")
+  (let ((header (loop for root in (list (uiop:getenv "SIDE2_DIR") "../side2d" "../../side2" "../side2")
                       for path = (and root (probe-file
                                             (format nil "~A/.tools/src/ghostty/include/ghostty/vt/key/event.h"
                                                     (string-right-trim "/" root))))
@@ -6441,6 +6442,229 @@ hunks, one that a second Generix image accepts and one it refuses."
       (dismiss-notification :all)
       (pump 3))))
 
+(defun builtin-workbench-mode-tests ()
+  "Verify built-in :SIDE2 Super-Workbench mode cold start, shortcuts, daemon-absent lifecycle, and plugin coexistence."
+  (let ((builtin (wb:find-workbench-mode :side2))
+        (orig-auto mc:*side2-auto-connect*))
+    (unwind-protect
+         (progn
+           (setf mc:*side2-auto-connect* nil)
+           (check "Cold start with no personal plugin registers built-in :side2 Workbench mode"
+             (and builtin
+                  (wb:workbench-builtin-mode-p :side2)
+                  (eq builtin (gethash :side2 wb::*builtin-modes*))
+                  (string= "Side2" (wb:extension-label builtin))
+                  (eq :side2 (wb:workbench-mode-icon builtin))
+                  (= 60 (wb:extension-order builtin))
+                  (string-equal "Ctrl+Alt+S" (wb::extension-key-chord builtin))
+                  (not (null (wb::extension-badge-fn builtin)))
+                  (not (null (wb::extension-header-builder builtin)))
+                  (not (null (wb::extension-body-builder builtin)))
+                  (not (null (wb::extension-on-enter builtin)))
+                  (not (null (wb::extension-poll-fn builtin)))))
+           (let* ((modes (wb:list-workbench-modes))
+                  (chords (remove nil (mapcar #'wb::extension-key-chord modes))))
+             (check "All registered Workbench modes have unique, non-overlapping key-chords and documented Ctrl+Alt+S"
+               (and (= (length chords) (length (remove-duplicates chords :test #'string-equal)))
+                    (find "Ctrl+Alt+S" wb::*shortcut-rows* :key #'second :test #'string-equal))))
+           ;; Daemon-absent cold start, shortcut dispatch, two Workbenches, and final cleanup.
+           (let ((app1 (make-instance 'wb:workbench-app))
+                 (app2 (make-instance 'wb:workbench-app)))
+             (unwind-protect
+                  (progn
+                    (ui-layout (ui-app-root app1) 0 0 1200 780)
+                    (ui-layout (ui-app-root app2) 0 0 1200 780)
+                    (check "Ctrl+Alt+S dispatches to built-in :side2 while Ctrl+5 and Ctrl+6 keep glish and Logs"
+                      (and (eq :code (wb:workbench-mode app1))
+                           (app-handle-key app1 nil nil 0 (char-code #\5) #x04 1)
+                           (eq :lisp-shell (wb:workbench-mode app1))
+                           (app-handle-key app1 nil nil 0 (char-code #\6) #x04 1)
+                           (eq :logs (wb:workbench-mode app1))
+                           (app-handle-key app1 nil nil 0 (char-code #\s) #x0c 1)
+                           (eq :side2 (wb:workbench-mode app1))))
+                    (wb:select-mode app2 :side2)
+                    (ui-layout (ui-app-root app1) 0 0 1200 780)
+                    (ui-layout (ui-app-root app2) 0 0 1200 780)
+                    (wb:workbench-sync app1 nil)
+                    (wb:workbench-sync app2 nil)
+                    (check "Two Workbenches mount embedded :side2 views cleanly when daemon is absent"
+                      (and (string= "OFF" (mc:side2-workbench-badge))
+                           (>= (length mc::*mounted-controls*) 2)
+                           (not (null (wb::%workbench-mounted-side2-mc app1)))
+                           (not (null (wb::%workbench-mounted-side2-mc app2)))
+                           (not (eq (wb::%workbench-mounted-side2-mc app1)
+                                    (wb::%workbench-mounted-side2-mc app2)))
+                           (not (null (ui-find-node (ui-app-root app1) :side2-pop-out))))))
+               (app-window-closing app1 nil)
+               (app-window-closing app2 nil)))
+           (check "Closing both Workbenches retires all mounted embedded Side2 controls"
+             (null mc::*mounted-controls*))
+           ;; Plugin override + unload restores built-in :side2.
+           (unwind-protect
+                (progn
+                  (plugins:define-generix-plugin :test-side2-override
+                    :version "0.1.0"
+                    :on-load (lambda ()
+                               (wb:define-workbench-mode :side2
+                                 :label "Side2 Override"
+                                 :order 60
+                                 :icon :side2
+                                 :key-chord "Ctrl+Alt+S"
+                                 :body-builder (lambda (app)
+                                                 (declare (ignore app))
+                                                 (make-instance 'ui-label :text "Override")))))
+                  (let ((override (wb:find-workbench-mode :side2)))
+                    (check "Plugin override replaces active :side2 descriptor while keeping built-in backup"
+                      (and override
+                           (not (eq builtin override))
+                           (string= "Side2 Override" (wb:extension-label override))
+                           (wb:workbench-builtin-mode-p :side2))))
+                  (plugins:unload-generix-plugin :test-side2-override)
+                  (check "Unloading an overriding plugin restores the built-in :side2 descriptor"
+                    (and (eq builtin (wb:find-workbench-mode :side2))
+                         (wb:workbench-builtin-mode-p :side2))))
+             (ignore-errors (plugins:unload-generix-plugin :test-side2-override)))
+           ;; Plugin skip-registration + tracked-ownership reload/unload preserves built-in :side2.
+           (let ((owned nil))
+             (unwind-protect
+                  (flet ((install-coexist ()
+                           (plugins:define-generix-plugin :test-personal-coexist
+                             :version "0.2.0"
+                             :on-load (lambda ()
+                                        (setf owned nil)
+                                        (unless (wb:workbench-builtin-mode-p :side2)
+                                          (wb:define-workbench-mode :side2 :label "Fallback Side2" :order 60)
+                                          (pushnew :side2 owned :test #'eq))
+                                        (wb:define-workbench-mode :test-fleet
+                                          :label "Fleet"
+                                          :order 70
+                                          :icon :fleet
+                                          :key-chord "Ctrl+Alt+Y"
+                                          :body-builder (lambda (app)
+                                                          (declare (ignore app))
+                                                          (make-instance 'ui-label :text "Fleet")))
+                                        (pushnew :test-fleet owned :test #'eq)
+                                        (wb:refresh-workbench-extensions))
+                             :on-unload (lambda ()
+                                          (let ((mine (shiftf owned nil)))
+                                            (dolist (id mine)
+                                              (wb:remove-workbench-mode id)))
+                                          (wb:refresh-workbench-extensions)))))
+                    (install-coexist)
+                    (let* ((modes (wb:list-workbench-modes))
+                           (chords (remove nil (mapcar #'wb::extension-key-chord modes))))
+                      (check "Coexisting plugin skips built-in :side2, mounts Fleet, and keeps zero chord collisions"
+                        (and (eq builtin (wb:find-workbench-mode :side2))
+                             (equal owned '(:test-fleet))
+                             (wb:find-workbench-mode :test-fleet)
+                             (= (length chords) (length (remove-duplicates chords :test #'string-equal))))))
+                    ;; Reload redefinition cycle
+                    (install-coexist)
+                    (check "Reloading coexisting plugin keeps built-in :side2 untouched and Fleet live"
+                      (and (eq builtin (wb:find-workbench-mode :side2))
+                           (wb:find-workbench-mode :test-fleet)))
+                    ;; Unload removes only plugin-owned Fleet, never built-in :side2
+                    (plugins:unload-generix-plugin :test-personal-coexist)
+                    (check "Unloading coexisting plugin removes Fleet and does NOT delete built-in :side2"
+                      (and (null (wb:find-workbench-mode :test-fleet))
+                           (eq builtin (wb:find-workbench-mode :side2))
+                           (wb:workbench-builtin-mode-p :side2)
+                           (null owned))))
+               (ignore-errors (plugins:unload-generix-plugin :test-personal-coexist))
+               (when (wb:find-workbench-mode :test-fleet)
+                 (wb:remove-workbench-mode :test-fleet)))))
+      (setf mc:*side2-auto-connect* orig-auto))))
+
+(defun builtin-workbench-live-integration-tests ()
+  "Exercise built-in :SIDE2 Workbench mode with a live mock daemon: badge polling, jump/marginalia, pop-out, focus, approvals, and cleanup."
+  (let* ((sock (socket-path "wb-builtin-live"))
+         (m (mock-start sock 7 707))
+         (ep nil)
+         (wb-win nil)
+         (mc-win nil))
+    (unwind-protect
+         (progn
+           (setf ep (side2-connect :socket-path sock :name "wb-live"))
+           (wait-until "wb-live mock connected"
+             (lambda () (and (side2-poll) (eq :connected (endpoint-state ep)))))
+           (setf wb-win (invoke-command 'wb:toggle-super-workbench nil))
+           (pump 4)
+           (let ((wb-app (and wb-win (native-window-app wb-win))))
+             (check "Super-Workbench opens and switches to built-in :side2 mode on live mock"
+               (and wb-win wb-app
+                    (wb:select-mode wb-app :side2)
+                    (eq :side2 (wb:workbench-mode wb-app))))
+             (pump 6)
+             (let ((emb-mc (wb::%workbench-mounted-side2-mc wb-app))
+                   (jump-mc (wb::%find-side2-mc-app wb-app)))
+               (check "Workbench jump and marginalia resolve the mounted embedded Side2 Mission Control"
+                 (and emb-mc
+                      (eq emb-mc jump-mc)
+                      (eq emb-mc (wb::%open-side2-workspace wb-app))
+                      (integerp (mc:side2-marginalia-signature emb-mc))
+                      (listp (mc:side2-current-marginalia-context emb-mc))))
+               ;; Badge updates through 1 RUN -> 1 BLK on live mock transitions
+               (let* ((d (first (side2-daemons)))
+                      (term (first (side2-daemon-terminals d)))
+                      (tid (and term (side2-object-id term))))
+                 (mock-set-agent m tid +working+ "claude" "Editing workbench" "hook")
+                 (wait-until "badge sees working agent"
+                   (lambda ()
+                     (side2-poll)
+                     (wb:workbench-sync wb-app nil)
+                     (string= "1 RUN" (mc:side2-workbench-badge))))
+                 (let ((pid (mock-open-prompt m tid "Approve workbench patch?"
+                                              (format nil "Approve~%Skip"))))
+                   (mock-set-agent m tid +blocked+ "claude" "Approve change?" "prompt")
+                   (wait-until "badge sees blocked agent and prompt"
+                     (lambda ()
+                       (side2-poll)
+                       (wb:workbench-sync wb-app nil)
+                       (and (string= "1 BLK" (mc:side2-workbench-badge))
+                            (find pid (side2-daemon-prompts d) :key #'side2-object-id))))
+                   (check "Built-in :side2 badge polls live agent transitions (1 RUN -> 1 BLK) into rail"
+                     (and (string= "1 BLK" (mc:side2-workbench-badge))
+                          (search "1 BLK" (ui-label-text (wb::widget wb-app :rail-side2)))))
+                   ;; Pop-out opens standalone Mission Control alongside embedded Workbench view
+                   (let ((pop-btn (ui-find-node (ui-app-root wb-app) :side2-pop-out)))
+                     (check "Header DETACH button pops out standalone Mission Control while keeping embedded view"
+                       (and pop-btn
+                            (progn (setf mc-win (mc::%pop-out-side2-mission-control))
+                                   (pump 4)
+                                   (and mc-win (native-window-live-p mc-win)
+                                        (eq emb-mc (wb::%workbench-mounted-side2-mc wb-app)))))))
+                   ;; Terminal focus toggle on embedded view
+                   (check "Focus mode toggles cleanly on built-in embedded :side2 view"
+                     (and (not (mc:side2-terminal-focused-p emb-mc))
+                          (mc:toggle-side2-terminal-focus emb-mc)
+                          (mc:side2-terminal-focused-p emb-mc)
+                          (not (mc:toggle-side2-terminal-focus emb-mc))))
+                   ;; Answer pending approval prompt from live daemon model
+                   (let ((p (find pid (side2-daemon-prompts d) :key #'side2-object-id)))
+                     (invoke-command 'side2-answer-prompt p 0)
+                     (wait-until "prompt answered"
+                       (lambda ()
+                         (side2-poll)
+                         (plusp (mock-counter m +prompt-answers+))))
+                     (check "Prompt approval succeeds with built-in :side2 Workbench mode active"
+                       (plusp (mock-counter m +prompt-answers+)))
+                     (dismiss-notification :all)
+                     (pump 6)
+                     (let ((*mock* m)
+                           (*endpoint* ep))
+                       (idle-allocation-test "Built-in :side2 Workbench mode + pop-out open"))))))))
+      (when (and mc-win (native-window-live-p mc-win))
+        (ignore-errors (window-close-request mc-win (session-engine *session*))))
+      (when (and wb-win (native-window-live-p wb-win))
+        (ignore-errors (window-close-request wb-win (session-engine *session*))))
+      (pump 4)
+      (ignore-errors (side2-disconnect-all))
+      (ignore-errors (mock-stop m))
+      (dismiss-notification :all)
+      (pump 2))
+    (check "Live Workbench + pop-out teardown leaves zero lingering mounted Side2 controls"
+      (null mc::*mounted-controls*))))
+
 ;;; ---------------------------------------------------------------------------
 
 (defun cleanup ()
@@ -6452,6 +6676,11 @@ hunks, one that a second Generix image accepts and one it refuses."
 (with-checks ("Side2 client")
   (cond
     ((not (and (probe-file "build/libgenerix_side2.so") (probe-file "build/libgenerix_side2_mock.so")))
+     (when (equal "1" (uiop:getenv "SIDE2_REQUIRE_NATIVE"))
+       (check "SIDE2_REQUIRE_NATIVE=1 requires built libgenerix_side2.so and libgenerix_side2_mock.so"
+         nil))
+     (unless (uiop:getenvp "GENERIX_SIDE2_CAPTURE")
+       (builtin-workbench-mode-tests))
      ;; Hosts without a side2 checkout build no shim. Generix must still run.
      (unwind-protect
           (let ((endpoint (side2-connect :socket-path (socket-path "absent"))))
@@ -6517,6 +6746,9 @@ hunks, one that a second Generix image accepts and one it refuses."
                            (side2-terminal-rename-protocol-tests)
                            (side2-chat-v3-tests)
                            (side2-add-delete-dialog-tests)
-                           (side2-v5-v6-fleet-mesh-tests))))
-                (destroy-desktop-session *session*))))
+                           (side2-v5-v6-fleet-mesh-tests)
+                           (builtin-workbench-live-integration-tests))))
+                (destroy-desktop-session *session*)))
+            (unless capture
+              (builtin-workbench-mode-tests)))
        (cleanup)))))

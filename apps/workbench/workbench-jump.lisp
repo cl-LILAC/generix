@@ -764,7 +764,7 @@ Returns the live mission-control-app if available."
                (status app "No active workspace split"))))
 
       ;; Modes & Notes & Side2
-      (cmd "Open Settings" "Ctrl+8 / Ctrl+,"
+      (cmd "Open Settings" "Ctrl+7 / Ctrl+,"
            (lambda () (select-mode app :settings)))
       (cmd "Open Docs & Shortcuts" "Ctrl+4"
            (lambda () (display-docs app :keymaps :clear-filter t)))
@@ -780,7 +780,7 @@ Returns the live mission-control-app if available."
            (lambda () (%side2-dialog-cmd app "SIDE2-OPEN-ADD-DIALOG")))
       (cmd "Side2: Delete Shell / Tab / Space…" "Side2 · Ctrl+Shift+D"
            (lambda () (%side2-dialog-cmd app "SIDE2-OPEN-DELETE-DIALOG")))
-      (cmd "Open Side2 Mission Control" "Side2"
+      (cmd "Open Side2 Mission Control" "Ctrl+Alt+S · Side2"
            (lambda () (%open-side2-workspace app)))
 
       ;; Themes

@@ -24,6 +24,7 @@
             save-workbench-state restore-workbench-state
             send-to-lisp-shell open-file-at-line
             define-workbench-mode remove-workbench-mode find-workbench-mode list-workbench-modes
+            workbench-builtin-mode-p
             define-workbench-drawer remove-workbench-drawer find-workbench-drawer list-workbench-drawers
             extension-id extension-label extension-description extension-order refresh-workbench-extensions
             workbench-mode-icon open-workbench-handbook
@@ -226,6 +227,9 @@
 (defun find-workbench-mode (id)
   "Look up a mode descriptor by its keyword ID, or return NIL."
   (gethash id *mode-registry*))
+(defun workbench-builtin-mode-p (id)
+  "Return T when ID has a built-in Workbench mode descriptor."
+  (not (null (gethash id *builtin-modes*))))
 (defun find-workbench-drawer (id)
   "Look up a drawer descriptor by its keyword ID, or return NIL."
   (gethash id *drawer-registry*))
@@ -253,7 +257,8 @@
     entry))
 (defun define-workbench-mode (id &key label (order 50) key-chord badge-fn header-builder body-builder
                                    on-enter on-leave poll-fn description icon)
-  "Install or replace a workspace. KEY-CHORD is a display string such as Ctrl+5.
+  "Install or replace a workspace. KEY-CHORD is a chord string such as Ctrl+5 or
+Ctrl+Alt+S matched by FORMAT-KEY-CHORD for dispatch and display.
 BADGE-FN returns a string or NIL. All callbacks receive the Workbench instance.
 ICON names the 16 pixel icon of the mode's rail button. A mode defined without
 one takes the bundled icon that shares its name, if there is one."
@@ -1746,7 +1751,8 @@ One column stays free for the cursor after the last character of a row."
 
 (defparameter *shortcut-rows*
   '((select-mode "Ctrl+1 / 2 / 3 / 4" "Show Editor / REPL / Notes / Docs")
-    (select-mode "Ctrl+5 / 6 / 7 / 8" "Show Lisp Shell (glish) / Terminal / Logs / Settings")
+    (select-mode "Ctrl+5 / 6 / 7 / 8 / 9" "Show glish / Logs / Settings / Shaders / Agent Bus")
+    (select-mode "Ctrl+Alt+S" "Show Side2 Mission Control")
     (open-workbench-settings "Ctrl+," "Open Super-Workbench Settings tab (fonts, layout, shells, theme)")
     (toggle-quick-jump "Ctrl+P" "Quick-Jump across files, recent files, Side2, pins, buffers, notes & modes")
     (open-command-palette "Ctrl+Shift+P" "Workbench Command Palette (> commands, @ buffer symbols, : go to line)")

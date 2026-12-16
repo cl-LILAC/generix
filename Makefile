@@ -28,9 +28,11 @@ EGL_LIBS          := $(shell pkg-config --libs egl glesv2 2>/dev/null)
 FT_CFLAGS         := $(shell pkg-config --cflags freetype2 2>/dev/null)
 FT_LIBS           := $(shell pkg-config --libs freetype2 2>/dev/null)
 
-# Optional side2d companion client. The wire codec is compiled from a side2
-# checkout, so hosts without one (or without a C++20 compiler) simply skip it.
-SIDE2_DIR   ?= $(HOME)/Repos/side2
+# Optional side2d companion client. The wire codec is compiled from a side2d
+# (or legacy side2) checkout, so hosts without one (or without a C++20 compiler)
+# simply skip it unless SIDE2_REQUIRE_NATIVE=1 is set.
+SIDE2_DETECTED_DIR := $(patsubst %/shared/protocol.cpp,%,$(firstword $(wildcard $(CURDIR)/../side2d/shared/protocol.cpp $(HOME)/Repos/lilac/side2d/shared/protocol.cpp $(HOME)/Repos/side2/shared/protocol.cpp)))
+SIDE2_DIR   ?= $(if $(SIDE2_DETECTED_DIR),$(SIDE2_DETECTED_DIR),$(HOME)/Repos/side2)
 CXX         ?= g++
 # -O1 without debug info: the 110-way std::variant codec needs over 2 GiB and
 # minutes of compiler time at -O2 -g, and only carries control-plane traffic.
@@ -182,6 +184,10 @@ $(SIDE2_MOCK_SO): c/side2_mock.cpp $(SIDE2_PROTO_O) | $(BUILD_DIR)
 	$(CXX) $(SIDE2_CXXFLAGS) -Wall -Wextra -Werror $(LDFLAGS) -o $@.tmp c/side2_mock.cpp $(SIDE2_PROTO_O) && mv -f $@.tmp $@
 else
 side2 side2-mock:
+	@if [ "$${SIDE2_REQUIRE_NATIVE:-0}" = "1" ]; then \
+		echo "ERROR: SIDE2_REQUIRE_NATIVE=1 set, but side2 native shim cannot be built (SIDE2_DIR=$(SIDE2_DIR), CXX=$(CXX))." >&2; \
+		exit 1; \
+	fi
 	@echo "side2 client skipped: no side2 checkout at SIDE2_DIR=$(SIDE2_DIR) or no $(CXX). Generix runs without it."
 endif
 
