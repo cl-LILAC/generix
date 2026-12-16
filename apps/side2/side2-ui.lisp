@@ -3792,20 +3792,8 @@ Visible only in compact chrome / Workbench mode."
   (and (typep endpoint 'side2-forwarded-endpoint) (endpoint-managed-p endpoint)))
 
 (defun host-state (endpoint)
-  "Values: one word for ENDPOINT's link and tunnel, and the colour of its light."
-  (let ((link (endpoint-state endpoint))
-        (tunnel (and (managed-host-p endpoint) (endpoint-tunnel-state endpoint))))
-    (cond ((eq link :closed) (values "OFF" *led-off*))
-          ((eq tunnel :failed) (values "NO TUNNEL" *led-fault*))
-          ((eq link :connected)
-           (if (endpoint-synced-p endpoint)
-               (values "LIVE" *led-on*)
-               (values "SYNCING" *led-busy*)))
-          ((eq link :version-mismatch) (values "MISMATCH" *led-fault*))
-          ((eq link :unavailable) (values "UNAVAILABLE" *led-fault*))
-          ((eq tunnel :starting) (values "DIALLING" *led-busy*))
-          ((eq link :connecting) (values "CONNECTING" *led-busy*))
-          (t (values "DOWN" *led-fault*)))))
+  "Values: one word for ENDPOINT's link and tunnel/mesh, and the colour of its light."
+  (%host-state-ext endpoint))
 
 (defun known-hosts ()
   "The endpoints of the Hosts bar: the connected ones, then the remote hosts
@@ -3859,15 +3847,7 @@ that were disconnected and not forgotten."
 
 (defun host-detail (endpoint)
   "One line on ENDPOINT for the Hosts bar's status field."
-  (display-text
-   (format nil "~A: ~A~@[  ~A~]~@[  ~A~]" (endpoint-label endpoint) (link-text endpoint)
-           (and (managed-host-p endpoint)
-                (format nil "tunnel ~(~A~)" (endpoint-tunnel-state endpoint)))
-           (cond ((and (managed-host-p endpoint)
-                       (plusp (length (endpoint-tunnel-message endpoint))))
-                  (endpoint-tunnel-message endpoint))
-                 ((plusp (length (endpoint-message endpoint))) (endpoint-message endpoint))))
-   110))
+  (%host-detail-ext endpoint))
 
 (defun select-host (app endpoint)
   (setf (selected-host app) endpoint (host-note app) "")
@@ -3911,36 +3891,11 @@ that were disconnected and not forgotten."
     (setf (sync-shown app) (and *side2-sync-activities-p* t))
     (set-toggle (widget app :sync-activities) (sync-shown app))))
 
-(defun add-host (app)
-  (let* ((input (widget app :host-name))
-         (name (string-trim '(#\Space #\Tab) (ui-value input))))
-    (if (zerop (length name))
-        (setf (host-note app) "Type a host name ssh knows, then press + ADD HOST.")
-        (multiple-value-bind (endpoint problem) (side2-connect-remote-host name)
-          (cond (endpoint
-                 (setf (selected-host app) endpoint (host-note app) "" (ui-value input) "")
-                 (ui-invalidate input))
-                (t (setf (host-note app) (format nil "~A: ~A" name problem))))))
-    (refresh app)))
+(defun add-host (app) (%add-host-ext app))
 
-(defun reconnect-host (app)
-  (let ((host (selected-host app)))
-    (when host
-      (setf (host-note app) "")
-      (cond ((managed-host-p host) (invoke-command 'reconnect-side2-host host))
-            ((eq (endpoint-state host) :closed) (side2-connect :endpoint host))
-            (t (invoke-command 'side2-reconnect host)))
-      (refresh app))))
+(defun reconnect-host (app) (%reconnect-host-ext app))
 
-(defun disconnect-host (app)
-  (let ((host (selected-host app)))
-    (when host
-      (setf (host-note app) "")
-      (cond ((not (typep host 'side2-forwarded-endpoint)) (side2-disconnect host))
-            ((and (managed-host-p host) (eq (endpoint-state host) :closed))
-             (side2-forget-remote-host host))
-            (t (invoke-command 'disconnect-side2-host host)))
-      (refresh app))))
+(defun disconnect-host (app) (%disconnect-host-ext app))
 
 (defun build-hosts-bar (app)
   (flet ((action (id text thunk)

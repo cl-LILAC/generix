@@ -38,7 +38,11 @@
           side2-agent-question-p
           side2-notify-agent-blocked
           side2-blocked-agents-for-card
-          side2-build-blocked-agent-card-widgets))
+          side2-build-blocked-agent-card-widgets
+          side2-rename-object
+          side2-begin-rename-target
+          side2-commit-rename-target
+          side2-cancel-rename-target))
 
 ;;; ===========================================================================
 ;;; 1. Antigravity (agy) JSONL Transcript Parser & Large Transcript Catch-Up
@@ -2703,3 +2707,300 @@ Only call when (SIDE2-MARGINALIA-SIGNATURE APP) has changed."
             (focus-chat-input app)
             (focus-terminal app))
         t))))
+
+;;; ===========================================================================
+;;; 10. Unified Space, Tab & Terminal Rename UI
+;;; ===========================================================================
+
+(defun side2-rename-object (object new-name &key continuation)
+  "Rename OBJECT (SIDE2-SPACE via SpaceUpdate, SIDE2-TAB via TabUpdate :title,
+SIDE2-PANE or SIDE2-TERMINAL via TerminalRename / local fallback).
+Returns true if a rename was applied/queued, else NIL and a reason."
+  (let ((trimmed (%trim-ws (or new-name ""))))
+    (typecase object
+      (side2-space
+       (if (zerop (length trimmed))
+           (values nil "Space name cannot be empty")
+           (side2-rename-space object trimmed continuation)))
+      (side2-tab
+       (cond ((zerop (length trimmed))
+              (values nil "Tab title cannot be empty"))
+             ((not (side2-tab-editable-p object))
+              (values nil "Tab layout cannot be edited"))
+             (t (side2-update-tab-layout object (side2-tab-layout object)
+                                         :title trimmed :continuation continuation))))
+      (side2-pane
+       (let ((term (side2-pane-terminal object)))
+         (if term
+             (side2-rename-terminal term new-name :continuation continuation)
+             (let ((tab (side2-pane-tab object)))
+               (if tab
+                   (side2-rename-object tab new-name :continuation continuation)
+                   (values nil "Pane has no terminal or tab to rename"))))))
+      (side2-terminal
+       (side2-rename-terminal object new-name :continuation continuation)
+       t)
+      (t (values nil "Select a Space, Tab, or Terminal to rename")))))
+
+(defun %resolve-rename-target (app &optional explicit)
+  (or (and (typep explicit '(or side2-space side2-tab side2-pane side2-terminal)) explicit)
+      (let ((lt (layout-target app)))
+        (when (typep lt '(or side2-space side2-tab side2-pane side2-terminal))
+          lt))
+      (let ((tv (widget app :terminal-view)))
+        (and tv (term-terminal tv)))
+      (choose-terminal app)))
+
+(defun %rename-target-kind-label (object)
+  (typecase object
+    (side2-space "RENAME SPACE:")
+    (side2-tab "RENAME TAB:")
+    (side2-pane (if (side2-pane-terminal object) "RENAME TERMINAL:" "RENAME TAB:"))
+    (side2-terminal "RENAME TERMINAL:")
+    (t "RENAME:")))
+
+(defun %rename-target-current-name (object)
+  (typecase object
+    (side2-space (or (side2-space-name object) ""))
+    (side2-tab (or (side2-tab-title object) ""))
+    (side2-pane
+     (let ((term (side2-pane-terminal object)))
+       (if term
+           (or (side2-terminal-custom-name term) (terminal-name term) "")
+           (let ((tab (side2-pane-tab object)))
+             (if tab (or (side2-tab-title tab) "") "")))))
+    (side2-terminal (or (side2-terminal-custom-name object) (terminal-name object) ""))
+    (t "")))
+
+(defun side2-cancel-rename-target (target &key (focus t))
+  "Hide the unified Space/Tab/Terminal inline rename bar without saving."
+  (let ((app (%resolve-mc-app target)))
+    (when app
+      (let ((bar (widget app :target-rename-bar)))
+        (when (and bar (ui-visible-p bar))
+          (setf (rename-bar-target bar) nil
+                (ui-visible-p bar) nil)
+          (let* ((body (widget app :body))
+                 (root (or (and body (ui-root-of body)) (ui-app-root app))))
+            (when root
+              (ui-repair-root root)
+              (ui-invalidate root :layout t)))
+          (when focus (%refocus-after-rename app))
+          t)))))
+
+(defun side2-commit-rename-target (target)
+  "Commit the unified inline rename bar to its target Space, Tab, or Terminal."
+  (let ((app (%resolve-mc-app target)))
+    (when app
+      (let ((bar (widget app :target-rename-bar))
+            (input (widget app :target-rename-input)))
+        (when (and bar input)
+          (let ((obj (or (rename-bar-target bar) (%resolve-rename-target app)))
+                (new-val (ui-value input)))
+            (setf (rename-bar-target bar) nil
+                  (ui-visible-p bar) nil)
+            (when obj
+              (multiple-value-bind (ok problem)
+                  (side2-rename-object
+                   obj new-val
+                   :continuation
+                   (lambda (result err)
+                     (declare (ignore result))
+                     (unless (closed-p app)
+                       (when (and (stringp err) (plusp (length err)))
+                         (setf (layout-note app) (format nil "RENAME: ~A" err)))
+                       (refresh app))))
+                (unless ok
+                  (when (and (stringp problem) (plusp (length problem)))
+                    (setf (layout-note app) (format nil "RENAME: ~A" problem))))))
+            (refresh app)
+            (let* ((body (widget app :body))
+                   (root (or (and body (ui-root-of body)) (ui-app-root app))))
+              (when root
+                (ui-repair-root root)
+                (ui-invalidate root :layout t)))
+            (%refocus-after-rename app)
+            obj))))))
+
+(defun build-target-rename-bar (app)
+  "Build the hidden unified Space/Tab/Terminal inline rename bar mounted in :MAIN-COL."
+  (let* ((lbl (control app 'ui-label :target-rename-label :text "RENAME:" :font :ui-bold))
+         (input (control app 'side2-rename-input :target-rename-input :weight 1
+                         :action (lambda (node) (declare (ignore node))
+                                   (side2-commit-rename-target app))
+                         :on-cancel (lambda () (side2-cancel-rename-target app :focus t))))
+         (save-btn (control app 'ui-button :target-rename-save :label "SAVE" :primary t
+                            :action (lambda (node) (declare (ignore node))
+                                      (side2-commit-rename-target app))))
+         (cancel-btn (control app 'ui-button :target-rename-cancel :label "CANCEL"
+                              :action (lambda (node) (declare (ignore node))
+                                        (side2-cancel-rename-target app :focus t)))))
+    (control app 'side2-rename-bar :target-rename-bar :visible-p nil :padding 3 :gap 4
+             :children (list lbl input save-btn cancel-btn))))
+
+(defun %ensure-target-rename-bar (app)
+  (or (widget app :target-rename-bar)
+      (let ((main-col (widget app :main-col)))
+        (when main-col
+          (let* ((bar (build-target-rename-bar app))
+                 (kids (ui-children main-col))
+                 (tabs-pos (position :tabs kids :key #'ui-id)))
+            (ui-rebuild-children
+             main-col
+             (if tabs-pos
+                 (append (subseq kids 0 tabs-pos) (list bar) (nthcdr tabs-pos kids))
+                 (cons bar kids)))
+            bar)))))
+
+(defun side2-begin-rename-target (target &optional object)
+  "Open the inline rename bar for OBJECT (a SIDE2-SPACE, SIDE2-TAB, SIDE2-PANE,
+or SIDE2-TERMINAL), or TARGET's currently selected Space/Tab/Terminal."
+  (let ((app (%resolve-mc-app target)))
+    (when app
+      (let ((obj (%resolve-rename-target app object)))
+        (when obj
+          (let* ((bar (%ensure-target-rename-bar app))
+                 (lbl (widget app :target-rename-label))
+                 (input (widget app :target-rename-input))
+                 (initial (%rename-target-current-name obj)))
+            (when (and bar input)
+              (when lbl (set-text lbl (%rename-target-kind-label obj)))
+              (setf (rename-bar-target bar) obj
+                    (ui-value input) initial
+                    (ui-visible-p bar) t)
+              (ui-text-set-caret input 0 nil)
+              (ui-text-set-caret input (length initial) t)
+              (let* ((body (widget app :body))
+                     (root (or (and body (ui-root-of body)) (ui-app-root app))))
+                (when root
+                  (ui-repair-root root)
+                  (ui-invalidate root :layout t)
+                  (ui-focus root input)))
+              obj)))))))
+
+;;; ===========================================================================
+;;; 11. FleetMesh-Preferred Hosts Bar (delegated from side2-ui.lisp)
+;;; ===========================================================================
+
+(defun %host-state-ext (endpoint)
+  "Values: concise state word (including MESH / RTT when known) and LED color."
+  (let ((link (endpoint-state endpoint))
+        (rtt (endpoint-rtt-ms endpoint)))
+    (if (typep endpoint 'side2-fleet-endpoint)
+        (let ((pstate (endpoint-fleet-peer-state endpoint)))
+          (cond ((eq link :closed) (values "OFF" *led-off*))
+                ((eq link :connected)
+                 (if (endpoint-synced-p endpoint)
+                     (values (if (plusp rtt) (format nil "MESH ~Dms" rtt) "MESH") *led-on*)
+                     (values "SYNCING" *led-busy*)))
+                ((eq link :version-mismatch) (values "MISMATCH" *led-fault*))
+                ((eq link :unavailable) (values "UNAVAILABLE" *led-fault*))
+                ((or (eq link :connecting) (member pstate '(:connecting :reconnecting)))
+                 (values "MESH CONN" *led-busy*))
+                (t (values "MESH DOWN" *led-fault*))))
+        (let ((tunnel (and (managed-host-p endpoint) (endpoint-tunnel-state endpoint))))
+          (cond ((eq link :closed) (values "OFF" *led-off*))
+                ((eq tunnel :failed) (values "NO TUNNEL" *led-fault*))
+                ((eq link :connected)
+                 (if (endpoint-synced-p endpoint)
+                     (values (if (plusp rtt) (format nil "LIVE ~Dms" rtt) "LIVE") *led-on*)
+                     (values "SYNCING" *led-busy*)))
+                ((eq link :version-mismatch) (values "MISMATCH" *led-fault*))
+                ((eq link :unavailable) (values "UNAVAILABLE" *led-fault*))
+                ((eq tunnel :starting) (values "DIALLING" *led-busy*))
+                ((eq link :connecting) (values "CONNECTING" *led-busy*))
+                (t (values "DOWN" *led-fault*)))))))
+
+(defun %host-detail-ext (endpoint)
+  "One line on ENDPOINT for the Hosts bar's status field, including FleetMesh & RTT."
+  (let ((rtt (endpoint-rtt-ms endpoint)))
+    (if (typep endpoint 'side2-fleet-endpoint)
+        (display-text
+         (format nil "~A: ~A  mesh ~(~A~)~@[  ~Dms~]~@[  ~A~]"
+                 (endpoint-label endpoint) (link-text endpoint)
+                 (endpoint-fleet-peer-state endpoint)
+                 (and (plusp rtt) rtt)
+                 (cond ((plusp (length (endpoint-fleet-peer-error endpoint)))
+                        (endpoint-fleet-peer-error endpoint))
+                       ((plusp (length (endpoint-message endpoint)))
+                        (endpoint-message endpoint))))
+         110)
+        (display-text
+         (format nil "~A: ~A~@[  ~A~]~@[  ~Dms~]~@[  ~A~]"
+                 (endpoint-label endpoint) (link-text endpoint)
+                 (and (managed-host-p endpoint)
+                      (format nil "tunnel ~(~A~)" (endpoint-tunnel-state endpoint)))
+                 (and (plusp rtt) rtt)
+                 (cond ((and (managed-host-p endpoint)
+                             (plusp (length (endpoint-tunnel-message endpoint))))
+                        (endpoint-tunnel-message endpoint))
+                       ((plusp (length (endpoint-message endpoint)))
+                        (endpoint-message endpoint))))
+         110))))
+
+(defun %fleet-peer-id-from-host (host)
+  "Extract a clean FleetMesh peer id from HOST (e.g. \"dev@chungus2\" -> \"chungus2\")."
+  (let ((at (position #\@ host)))
+    (if (and at (< (1+ at) (length host)))
+        (subseq host (1+ at))
+        host)))
+
+(defun %add-host-ext (app)
+  "Add a remote host: prefers local side2d's daemon-owned FleetMesh (FleetPeerUpsert)
+whenever WireCapFleetMesh is advertised, falling back to legacy ssh -L tunnels otherwise."
+  (let* ((input (widget app :host-name))
+         (name (string-trim '(#\Space #\Tab) (ui-value input))))
+    (cond
+      ((zerop (length name))
+       (setf (host-note app) "Type a host name ssh knows, then press + ADD HOST."))
+      ((not (valid-ssh-host-p name))
+       (setf (host-note app) (format nil "~A: that is not a host name ssh accepts" name)))
+      (t
+       (let ((primary (side2-primary-fleet-endpoint)))
+         (if primary
+             (let ((peer-id (%fleet-peer-id-from-host name)))
+               (setf (ui-value input) ""
+                     (host-note app) (format nil "Adding FleetMesh peer ~A..." name))
+               (ui-invalidate input)
+               (side2-upsert-fleet-peer
+                peer-id name :label name :auto-connect t :endpoint primary
+                :continuation
+                (lambda (ev)
+                  (unless (closed-p app)
+                    (if (eq (getf ev :kind) :ack)
+                        (let ((ep (side2-find-endpoint name)))
+                          (when ep (setf (selected-host app) ep))
+                          (setf (host-note app) ""))
+                        (setf (host-note app)
+                              (format nil "~A: ~A" name
+                                      (or (getf ev :message) "FleetPeerUpsert failed"))))
+                    (refresh app)))))
+             (multiple-value-bind (endpoint problem) (side2-connect-remote-host name)
+               (cond (endpoint
+                      (setf (selected-host app) endpoint (host-note app) "" (ui-value input) "")
+                      (ui-invalidate input))
+                     (t (setf (host-note app) (format nil "~A: ~A" name problem)))))))))
+    (refresh app)))
+
+(defun %reconnect-host-ext (app)
+  (let ((host (selected-host app)))
+    (when host
+      (setf (host-note app) "")
+      (cond ((typep host 'side2-fleet-endpoint)
+             (invoke-command 'reconnect-side2-host host))
+            ((managed-host-p host) (invoke-command 'reconnect-side2-host host))
+            ((eq (endpoint-state host) :closed) (side2-connect :endpoint host))
+            (t (invoke-command 'side2-reconnect host)))
+      (refresh app))))
+
+(defun %disconnect-host-ext (app)
+  (let ((host (selected-host app)))
+    (when host
+      (setf (host-note app) "")
+      (cond ((typep host 'side2-fleet-endpoint)
+             (invoke-command 'disconnect-side2-host host))
+            ((not (typep host 'side2-forwarded-endpoint)) (side2-disconnect host))
+            ((and (managed-host-p host) (eq (endpoint-state host) :closed))
+             (side2-forget-remote-host host))
+            (t (invoke-command 'disconnect-side2-host host)))
+      (refresh app))))

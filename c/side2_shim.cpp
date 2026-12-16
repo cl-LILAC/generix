@@ -123,7 +123,17 @@ enum EventKind : uint32_t {
   EvTranscriptPath = 22,
   EvTranscriptChunk = 23,
   EvTranscriptUpdate = 24,
+  EvFleetPeers = 25,
+  EvImageData = 26,
+  EvCapabilities = 27,
 };
+constexpr uint64_t internal_fleet_bind = 10;
+constexpr uint64_t internal_negotiate = 11;
+constexpr uint64_t internal_ping = 12;
+constexpr uint64_t internal_fleet_list = 13;
+constexpr int64_t heartbeat_idle_ms = 10000;
+constexpr int64_t heartbeat_timeout_ms = 15000;
+constexpr size_t image_fetch_max_cap = size_t(8) << 20;
 enum ConnState : uint32_t {
   Disconnected = 0,
   Connecting = 1,
@@ -496,6 +506,48 @@ std::optional<Ev> translate(const Packet &p, std::map<uint64_t, bool> &dirty,
           e.str(m.path);
           e.str(m.data);
           return e;
+        } else if constexpr (std::is_same_v<T, FleetPeersListing>) {
+          Ev e(EvFleetPeers, flag_full, req);
+          e.u32(uint32_t(m.peers.size()));
+          for (const auto &peer : m.peers) {
+            e.str(peer.id);
+            e.str(peer.label);
+            e.str(peer.ssh);
+            e.u32(uint32_t(peer.state));
+            e.str(peer.error);
+            e.str(peer.active_target);
+            e.str(peer.transport);
+            e.u32(peer.rtt_ms);
+            e.u64(peer.daemon_id.value);
+            e.u32(peer.protocol_version);
+            e.u64(peer.capabilities);
+          }
+          return e;
+        } else if constexpr (std::is_same_v<T, FleetPeerUpdated>) {
+          Ev e(EvFleetPeers, 0, req);
+          e.u32(1);
+          const auto &peer = m.peer;
+          e.str(peer.id);
+          e.str(peer.label);
+          e.str(peer.ssh);
+          e.u32(uint32_t(peer.state));
+          e.str(peer.error);
+          e.str(peer.active_target);
+          e.str(peer.transport);
+          e.u32(peer.rtt_ms);
+          e.u64(peer.daemon_id.value);
+          e.u32(peer.protocol_version);
+          e.u64(peer.capabilities);
+          return e;
+        } else if constexpr (std::is_same_v<T, ImageData>) {
+          Ev e(EvImageData, 0, req);
+          e.str(m.path);
+          e.str(m.mime_type);
+          e.str(m.bytes);
+          e.u64(m.mtime_ms);
+          return e;
+        } else if constexpr (std::is_same_v<T, EventSeqMarker>) {
+          return std::nullopt;
         } else {
           if (!req)
             return std::nullopt;
@@ -664,7 +716,7 @@ void apply_history(Term &t, const ScrollbackRows &h) {
 }
 
 struct Client {
-  std::string path, name;
+  std::string path, name, fleet_peer_id;
   int backoff_min_ms, backoff_max_ms;
   uint32_t open_flags{};
   pthread_t thread{};
@@ -673,6 +725,8 @@ struct Client {
   std::atomic<bool> stop{false}, kick{false}, want_refresh{false};
   std::atomic<uint32_t> state{Disconnected};
   std::atomic<uint32_t> daemon_version{0};
+  std::atomic<uint64_t> server_caps{0};
+  std::atomic<uint32_t> rtt_ms{0};
   std::atomic<uint64_t> connection_generation{0};
   std::atomic<uint64_t> dropped_events{0}, ignored_frames{0},
       unknown_frames{0}, connect_attempts{0};
@@ -717,6 +771,13 @@ struct Client {
   uint32_t attempt{};
   int sync_waiting{};
   uint64_t daemon_id{};
+  uint64_t last_daemon_id{};
+  uint64_t last_event_seq{};
+  uint64_t ping_nonce{};
+  int64_t last_rx_ms{};
+  int64_t ping_sent_ms{};
+  bool awaiting_fleet_bind{};
+  bool ping_in_flight{};
   ConnState last_state{Closed};
   std::string last_message;
   bool news{}; // something was queued for the consumer since the last wake
@@ -1017,8 +1078,24 @@ void term_reply(Client &c, uint64_t tag, uint64_t session, const Message &m) {
 }
 
 void handle(Client &c, const Packet &p) {
+  c.last_rx_ms = now_ms();
   uint64_t req = p.request_id.value;
   if (c.state.load() == Connecting) {
+    if (c.awaiting_fleet_bind) {
+      if (req != (internal_bit | internal_fleet_bind))
+        return;
+      if (auto *err = std::get_if<ErrorResponse>(&p.message))
+        throw Failure{Disconnected, "fleet bind refused: " + err->message};
+      if (!std::holds_alternative<Ack>(p.message))
+        throw Failure{Disconnected, "expected Ack after FleetBind"};
+      c.awaiting_fleet_bind = false;
+      {
+        std::lock_guard lock(c.out_mu);
+        c.outgoing.push_back(
+            encode({{internal_bit | 1}, Hello{built_revision, c.name}}));
+      }
+      return;
+    }
     if (req != (internal_bit | 1))
       return; // nothing is pushed before Welcome
     if (auto *err = std::get_if<ErrorResponse>(&p.message)) {
@@ -1033,7 +1110,10 @@ void handle(Client &c, const Packet &p) {
     auto *w = std::get_if<Welcome>(&p.message);
     if (!w)
       throw Failure{Disconnected, "expected Welcome"};
+    const bool same_daemon =
+        (c.last_daemon_id != 0 && c.last_daemon_id == w->daemon_id.value);
     c.daemon_id = w->daemon_id.value;
+    c.last_daemon_id = c.daemon_id;
     c.daemon_version.store(w->version, std::memory_order_release);
     if (w->version < built_revision)
       throw Failure{VersionMismatch,
@@ -1056,6 +1136,22 @@ void handle(Client &c, const Packet &p) {
     c.hydrate_buffers(w->buffers);
     for (auto &t : c.all_terms())
       c.attach(*t);
+    if (w->version >= wire_v5_server_revision) {
+      constexpr uint64_t want_caps =
+          WireCapCompactFrames | WireCapEventReplay | WireCapTranscriptPush |
+          WireCapFleetMesh | WireCapHeartbeat | WireCapImageFetch |
+          WireCapTerminalRename;
+      std::lock_guard lock(c.out_mu);
+      c.outgoing.push_back(encode(
+          {{internal_bit | internal_negotiate},
+           ClientNegotiate{want_caps, 16, 512 * 1024,
+                           same_daemon ? c.last_event_seq : 0}}));
+    }
+    return;
+  }
+  if (auto *em = std::get_if<EventSeqMarker>(&p.message)) {
+    if (em->seq > c.last_event_seq)
+      c.last_event_seq = em->seq;
     return;
   }
   if (auto *w = std::get_if<WorkspaceState>(&p.message)) {
@@ -1069,6 +1165,47 @@ void handle(Client &c, const Packet &p) {
   }
   if (req & internal_bit) {
     uint64_t id = req & ~internal_bit;
+    if (id == internal_negotiate) {
+      if (auto *sc = std::get_if<ServerCapabilities>(&p.message)) {
+        c.server_caps.store(sc->capabilities, std::memory_order_release);
+        if (sc->current_event_seq > c.last_event_seq)
+          c.last_event_seq = sc->current_event_seq;
+        Ev ev(EvCapabilities, 0, 0);
+        ev.u64(sc->capabilities);
+        ev.u64(sc->current_event_seq);
+        ev.u64(sc->oldest_event_seq);
+        ev.u8(sc->replay_gap ? 1 : 0);
+        c.publish(std::move(ev));
+        if (sc->replay_gap && c.sync_waiting == 0)
+          c.request_snapshot(false);
+        if ((sc->capabilities & WireCapFleetMesh) &&
+            c.fleet_peer_id.empty() && !(c.open_flags & open_minimal)) {
+          std::lock_guard lock(c.out_mu);
+          c.outgoing.push_back(
+              encode({{internal_bit | internal_fleet_list}, FleetPeersList{}}));
+        }
+      }
+      return;
+    }
+    if (id == internal_ping) {
+      c.ping_in_flight = false;
+      if (auto *pg = std::get_if<Pong>(&p.message)) {
+        int64_t elapsed = now_ms() - int64_t(pg->sent_ms);
+        c.rtt_ms.store(uint32_t(std::max<int64_t>(0, elapsed)),
+                       std::memory_order_release);
+        if (pg->event_seq > c.last_event_seq)
+          c.last_event_seq = pg->event_seq;
+      }
+      return;
+    }
+    if (id == internal_fleet_list) {
+      if (std::holds_alternative<FleetPeersListing>(p.message)) {
+        Packet as_push{{}, p.message};
+        if (auto ev = translate(as_push, c.dirty, &c.watched, true))
+          c.publish(std::move(*ev));
+      }
+      return;
+    }
     if (uint64_t tag = id >> fetch_shift) {
       uint64_t buffer = id & fetch_id_mask;
       if (tag >= FetchTermAttach) {
@@ -1243,11 +1380,21 @@ void drain_wake(Client &c) {
 
 void session(Client &c) {
   open_socket(c);
+  c.server_caps.store(0, std::memory_order_release);
+  c.ping_in_flight = false;
+  c.last_rx_ms = now_ms();
   {
     std::lock_guard lock(c.out_mu);
     c.state.store(Connecting);
-    c.outgoing.push_back(
-        encode({{internal_bit | 1}, Hello{built_revision, c.name}}));
+    if (!c.fleet_peer_id.empty()) {
+      c.awaiting_fleet_bind = true;
+      c.outgoing.push_back(encode(
+          {{internal_bit | internal_fleet_bind}, FleetBind{c.fleet_peer_id}}));
+    } else {
+      c.awaiting_fleet_bind = false;
+      c.outgoing.push_back(
+          encode({{internal_bit | 1}, Hello{built_revision, c.name}}));
+    }
   }
   int64_t deadline = now_ms() + handshake_timeout_ms;
   while (!c.stop.load()) {
@@ -1260,6 +1407,14 @@ void session(Client &c) {
       if (left <= 0)
         throw Failure{Disconnected, "side2d handshake timed out"};
       timeout = left;
+    }
+    if (c.state.load() == Connected &&
+        (c.server_caps.load(std::memory_order_acquire) & WireCapHeartbeat)) {
+      int64_t hb_due = c.ping_in_flight
+                           ? (c.ping_sent_ms + heartbeat_timeout_ms)
+                           : (c.last_rx_ms + heartbeat_idle_ms);
+      int64_t left = std::max<int64_t>(0, hb_due - now);
+      timeout = timeout < 0 ? left : std::min(timeout, left);
     }
     for (auto &[id, due] : c.highlight_due) {
       int64_t left = std::max<int64_t>(0, due - now);
@@ -1280,6 +1435,19 @@ void session(Client &c) {
     c.apply_watch_ops();
     c.apply_term_ops();
     now = now_ms();
+    if (c.server_caps.load(std::memory_order_acquire) & WireCapHeartbeat) {
+      if (c.ping_in_flight) {
+        if (now - c.ping_sent_ms >= heartbeat_timeout_ms)
+          throw Failure{Disconnected, "side2d heartbeat timed out"};
+      } else if (now - c.last_rx_ms >= heartbeat_idle_ms) {
+        c.ping_in_flight = true;
+        c.ping_sent_ms = now;
+        std::lock_guard lock(c.out_mu);
+        c.outgoing.push_back(encode(
+            {{internal_bit | internal_ping},
+             Ping{++c.ping_nonce, uint64_t(now)}}));
+      }
+    }
     for (auto it = c.highlight_due.begin(); it != c.highlight_due.end();)
       if (it->second <= now) {
         c.fetch_highlights(it->first);
@@ -1716,6 +1884,20 @@ std::optional<Packet> fixture(const std::string &name) {
     return Packet{{68}, TerminalCreate{80, 24, "/src/generix", {"claude"}}};
   if (name == "terminal-clear-flags")
     return Packet{{69}, TerminalClearFlags{SessionId{7}}};
+  if (name == "client-negotiate")
+    return Packet{{70}, ClientNegotiate{WireCapCompactFrames | WireCapFleetMesh | WireCapImageFetch, 16, 524288, 0}};
+  if (name == "image-fetch")
+    return Packet{{71}, ImageFetch{"/tmp/shot.png", "/src/generix", 2 * 1024 * 1024}};
+  if (name == "fleet-peers-list")
+    return Packet{{72}, FleetPeersList{}};
+  if (name == "fleet-peer-upsert")
+    return Packet{{73}, FleetPeerUpsert{FleetPeerSpec{"chungus2", "Chungus 2", "chungus2", {}, {}, true}}};
+  if (name == "fleet-peer-remove")
+    return Packet{{74}, FleetPeerRemove{"chungus2"}};
+  if (name == "fleet-peer-reconnect")
+    return Packet{{75}, FleetPeerReconnect{"chungus2"}};
+  if (name == "fleet-bind")
+    return Packet{{76}, FleetBind{"chungus2"}};
   return std::nullopt;
 }
 } // namespace
@@ -1729,13 +1911,14 @@ GX_API const uint32_t *gx_side2_pending_ptr(void) {
   return reinterpret_cast<const uint32_t *>(&g_pending);
 }
 
-GX_API void *gx_side2_open(const char *socket_path, const char *client_name,
-                           int backoff_min_ms, int backoff_max_ms,
-                           uint32_t flags) {
+static void *open_client_impl(const char *socket_path, const char *peer_id,
+                              const char *client_name, int backoff_min_ms,
+                              int backoff_max_ms, uint32_t flags) {
   Client *c = nullptr;
   try {
     c = new Client;
     c->path = socket_path ? socket_path : "";
+    c->fleet_peer_id = peer_id ? peer_id : "";
     c->name = client_name && *client_name ? client_name : "generix";
     c->backoff_min_ms = std::max(1, backoff_min_ms);
     c->backoff_max_ms = std::max(c->backoff_min_ms, backoff_max_ms);
@@ -1762,6 +1945,34 @@ GX_API void *gx_side2_open(const char *socket_path, const char *client_name,
     }
     return nullptr;
   }
+}
+
+GX_API void *gx_side2_open(const char *socket_path, const char *client_name,
+                           int backoff_min_ms, int backoff_max_ms,
+                           uint32_t flags) {
+  return open_client_impl(socket_path, nullptr, client_name, backoff_min_ms,
+                          backoff_max_ms, flags);
+}
+
+GX_API void *gx_side2_open_fleet_peer(const char *socket_path,
+                                      const char *peer_id,
+                                      const char *client_name,
+                                      int backoff_min_ms, int backoff_max_ms,
+                                      uint32_t flags) {
+  if (!peer_id || !*peer_id || !text_ok(peer_id, 128, false))
+    return nullptr;
+  return open_client_impl(socket_path, peer_id, client_name, backoff_min_ms,
+                          backoff_max_ms, flags);
+}
+
+GX_API uint64_t gx_side2_capabilities(void *handle) {
+  auto *c = static_cast<Client *>(handle);
+  return c ? c->server_caps.load(std::memory_order_acquire) : 0;
+}
+
+GX_API uint32_t gx_side2_rtt_ms(void *handle) {
+  auto *c = static_cast<Client *>(handle);
+  return c ? c->rtt_ms.load(std::memory_order_acquire) : 0;
 }
 
 GX_API void gx_side2_close(void *handle) {
@@ -2112,6 +2323,72 @@ GX_API int gx_side2_terminal_clear_flags(void *handle, uint64_t request_id,
       return -1;
     return send_request(handle, request_id,
                         TerminalClearFlags{SessionId{session_id}});
+  });
+}
+
+GX_API int gx_side2_image_fetch(void *handle, uint64_t request_id,
+                                const char *path, const char *cwd,
+                                uint32_t max_bytes) {
+  return guarded([&] {
+    auto *c = static_cast<Client *>(handle);
+    if (!c || !request_id || (request_id & internal_bit))
+      return -1;
+    if (!text_ok(path, 4096, false) || !text_ok(cwd, 4096, true))
+      return -3;
+    if (c->state.load() != Connected)
+      return -2;
+    uint32_t cap = max_bytes == 0
+                       ? uint32_t(2 * 1024 * 1024)
+                       : uint32_t(std::min<size_t>(max_bytes, image_fetch_max_cap));
+    auto bytes = encode({{request_id}, ImageFetch{path, cwd ? cwd : "", cap}});
+    {
+      std::lock_guard lock(c->out_mu);
+      if (c->state.load() != Connected || c->stop.load())
+        return -2;
+      if (c->daemon_version.load(std::memory_order_acquire) <
+          image_fetch_server_revision)
+        return -5;
+      c->outgoing.push_back(std::move(bytes));
+    }
+    wake(*c);
+    return 0;
+  });
+}
+
+GX_API int gx_side2_fleet_peers_list(void *handle, uint64_t request_id) {
+  return guarded([&] {
+    return send_request(handle, request_id, FleetPeersList{});
+  });
+}
+
+GX_API int gx_side2_fleet_peer_upsert(void *handle, uint64_t request_id,
+                                      const char *id, const char *label,
+                                      const char *ssh, int auto_connect) {
+  return guarded([&] {
+    if (!text_ok(id, 128, false) || !text_ok(label, 256, true) ||
+        !text_ok(ssh, 256, false))
+      return -3;
+    std::string lbl = (label && *label) ? std::string(label) : std::string(id);
+    FleetPeerSpec spec{id, lbl, ssh, {}, {}, auto_connect != 0};
+    return send_request(handle, request_id, FleetPeerUpsert{std::move(spec)});
+  });
+}
+
+GX_API int gx_side2_fleet_peer_remove(void *handle, uint64_t request_id,
+                                      const char *id) {
+  return guarded([&] {
+    if (!text_ok(id, 128, false))
+      return -3;
+    return send_request(handle, request_id, FleetPeerRemove{id});
+  });
+}
+
+GX_API int gx_side2_fleet_peer_reconnect(void *handle, uint64_t request_id,
+                                         const char *id) {
+  return guarded([&] {
+    if (!text_ok(id, 128, false))
+      return -3;
+    return send_request(handle, request_id, FleetPeerReconnect{id});
   });
 }
 

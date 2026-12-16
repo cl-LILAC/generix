@@ -121,7 +121,25 @@
           ;; 2-way read/unread TerminalClearFlags sync
           side2-clear-flags-available-p
           side2-clear-terminal-flags
-          *side2-terminal-unread-cleared-hook*))
+          *side2-terminal-unread-cleared-hook*
+          ;; Wire v5 capabilities, heartbeat, Rev 6 ImageFetch, and daemon-owned FleetMesh
+          +wire-cap-compact-frames+ +wire-cap-event-replay+ +wire-cap-transcript-push+
+          +wire-cap-fleet-mesh+ +wire-cap-heartbeat+ +wire-cap-image-fetch+
+          +wire-cap-terminal-rename+
+          endpoint-capabilities endpoint-has-capability-p endpoint-rtt-ms
+          side2-image-fetch-available-p side2-fetch-image
+          side2-fleet-mesh-available-p side2-primary-fleet-endpoint
+          side2-fleet-peer fleet-peer-id fleet-peer-label fleet-peer-ssh
+          fleet-peer-state fleet-peer-error fleet-peer-active-target
+          fleet-peer-transport fleet-peer-rtt-ms fleet-peer-daemon-id
+          fleet-peer-protocol-version fleet-peer-capabilities
+          endpoint-fleet-peers side2-fleet-peers
+          side2-fleet-endpoint endpoint-fleet-peer-id endpoint-fleet-parent
+          endpoint-fleet-ssh endpoint-fleet-peer-state endpoint-fleet-peer-error
+          endpoint-fleet-transport endpoint-fleet-peer-rtt-ms
+          *side2-auto-bind-fleet-peers-p*
+          side2-connect-fleet-peer side2-list-fleet-peers
+          side2-upsert-fleet-peer side2-remove-fleet-peer side2-reconnect-fleet-peer))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 1. Foreign interface
@@ -136,8 +154,17 @@ An ABI 4 shim still loads cleanly with transcript features gated off.")
   "ABI version reported by the currently loaded side2 shim.")
 (defconstant +open-minimal+ 1
   "Hydrate with WorkspaceGet + AgentStatusList only (wire probes).")
+(defconstant +image-fetch-revision+ 6
+  "Minimum side2d protocol revision supporting ImageFetch.")
 (defconstant +terminal-rename-revision+ 7
   "Minimum side2d protocol revision supporting TerminalRename.")
+(defconstant +wire-cap-compact-frames+  (ash 1 0) "Wire v5 capability: compact terminal frame encoding.")
+(defconstant +wire-cap-event-replay+    (ash 1 1) "Wire v5 capability: event sequence markers and replay.")
+(defconstant +wire-cap-transcript-push+ (ash 1 2) "Wire v5 capability: daemon-pushed transcript updates.")
+(defconstant +wire-cap-fleet-mesh+      (ash 1 3) "Wire v5 capability: daemon-owned FleetMesh peer proxy.")
+(defconstant +wire-cap-heartbeat+       (ash 1 4) "Wire v5 capability: Ping/Pong keepalive and RTT.")
+(defconstant +wire-cap-image-fetch+     (ash 1 5) "Wire v6 capability: remote ImageFetch RPC.")
+(defconstant +wire-cap-terminal-rename+ (ash 1 6) "Wire v7 capability: TerminalRename RPC.")
 
 (sb-alien:define-alien-routine ("gx_side2_abi_version" %abi-version) sb-alien:unsigned-int)
 (sb-alien:define-alien-routine ("gx_side2_built_revision" %built-revision) sb-alien:unsigned-int)
@@ -146,6 +173,14 @@ An ABI 4 shim still loads cleanly with transcript features gated off.")
 (sb-alien:define-alien-routine ("gx_side2_open" %open) sb-sys:system-area-pointer
   (socket-path sb-alien:c-string) (client-name sb-alien:c-string)
   (backoff-min-ms sb-alien:int) (backoff-max-ms sb-alien:int) (flags sb-alien:unsigned-int))
+(sb-alien:define-alien-routine ("gx_side2_open_fleet_peer" %open-fleet-peer) sb-sys:system-area-pointer
+  (socket-path sb-alien:c-string) (peer-id (sb-alien:c-string :external-format :utf-8))
+  (client-name sb-alien:c-string)
+  (backoff-min-ms sb-alien:int) (backoff-max-ms sb-alien:int) (flags sb-alien:unsigned-int))
+(sb-alien:define-alien-routine ("gx_side2_capabilities" %capabilities) (sb-alien:unsigned 64)
+  (handle sb-sys:system-area-pointer))
+(sb-alien:define-alien-routine ("gx_side2_rtt_ms" %rtt-ms) sb-alien:unsigned-int
+  (handle sb-sys:system-area-pointer))
 (sb-alien:define-alien-routine ("gx_side2_close" %close) sb-alien:void
   (handle sb-sys:system-area-pointer))
 (sb-alien:define-alien-routine ("gx_side2_state" %state) sb-alien:int
@@ -238,6 +273,25 @@ An ABI 4 shim still loads cleanly with transcript features gated off.")
   (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
   (session-id (sb-alien:unsigned 64))
   (name (sb-alien:c-string :external-format :utf-8)))
+(sb-alien:define-alien-routine ("gx_side2_image_fetch" %image-fetch) sb-alien:int
+  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
+  (path (sb-alien:c-string :external-format :utf-8))
+  (cwd (sb-alien:c-string :external-format :utf-8))
+  (max-bytes sb-alien:unsigned-int))
+(sb-alien:define-alien-routine ("gx_side2_fleet_peers_list" %fleet-peers-list) sb-alien:int
+  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64)))
+(sb-alien:define-alien-routine ("gx_side2_fleet_peer_upsert" %fleet-peer-upsert) sb-alien:int
+  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
+  (id (sb-alien:c-string :external-format :utf-8))
+  (label (sb-alien:c-string :external-format :utf-8))
+  (ssh (sb-alien:c-string :external-format :utf-8))
+  (auto-connect sb-alien:int))
+(sb-alien:define-alien-routine ("gx_side2_fleet_peer_remove" %fleet-peer-remove) sb-alien:int
+  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
+  (id (sb-alien:c-string :external-format :utf-8)))
+(sb-alien:define-alien-routine ("gx_side2_fleet_peer_reconnect" %fleet-peer-reconnect) sb-alien:int
+  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
+  (id (sb-alien:c-string :external-format :utf-8)))
 (sb-alien:define-alien-routine ("gx_side2_watch_buffer" %watch-buffer) sb-alien:int
   (handle sb-sys:system-area-pointer) (buffer-id (sb-alien:unsigned 64)) (on sb-alien:int))
 (sb-alien:define-alien-routine ("gx_side2_transcript_find" %transcript-find) sb-alien:int
@@ -405,6 +459,25 @@ is supplied) DAEMON is live and speaks protocol revision >= 7."
   (and *library-loaded*
        (not (null (sb-sys:find-foreign-symbol-address "gx_side2_terminal_clear_flags")))))
 
+(defun side2-image-fetch-available-p (&optional daemon)
+  "True when the loaded shim exports gx_side2_image_fetch, and (when DAEMON is
+supplied) DAEMON is live and speaks protocol revision >= 6."
+  (and *library-loaded*
+       (not (null (sb-sys:find-foreign-symbol-address "gx_side2_image_fetch")))
+       (or (null daemon)
+           (and (side2-daemon-live-p daemon)
+                (>= (side2-daemon-version daemon) +image-fetch-revision+)))))
+
+(defun side2-fleet-mesh-available-p (&optional endpoint)
+  "True when the loaded shim supports daemon-owned FleetMesh, and (when ENDPOINT
+is supplied) ENDPOINT is connected and negotiated WireCapFleetMesh."
+  (and *library-loaded*
+       (not (null (sb-sys:find-foreign-symbol-address "gx_side2_open_fleet_peer")))
+       (not (null (sb-sys:find-foreign-symbol-address "gx_side2_fleet_peer_upsert")))
+       (or (null endpoint)
+           (and (eq (endpoint-state endpoint) :connected)
+                (endpoint-has-capability-p endpoint +wire-cap-fleet-mesh+)))))
+
 (defvar *side2-terminal-unread-cleared-hook* nil
   "Optional callback (lambda (terminal)) invoked when a live TerminalStatusUpdate
 clears a terminal's unread/attention flags (e.g. read remotely in cadrlet).")
@@ -494,8 +567,49 @@ clears a terminal's unread/attention flags (e.g. read remotely in cadrlet).")
    (daemon :initform nil :accessor endpoint-daemon)
    (next-request :initform 0 :accessor endpoint-next-request)
    (continuations :initform (make-hash-table) :reader endpoint-continuations)
-   (decode-faults :initform 0 :accessor endpoint-decode-faults))
+   (decode-faults :initform 0 :accessor endpoint-decode-faults)
+   (capabilities :initform 0 :accessor endpoint-capabilities)
+   (fleet-peers :initform nil :accessor endpoint-fleet-peers))
   (:documentation "One way to reach a side2d. The base class is a Unix socket on this host."))
+
+(defclass side2-fleet-peer ()
+  ((id :initarg :id :reader fleet-peer-id)
+   (label :initarg :label :initform "" :accessor fleet-peer-label)
+   (ssh :initarg :ssh :initform "" :accessor fleet-peer-ssh)
+   (state :initarg :state :initform :disconnected :accessor fleet-peer-state)
+   (error :initarg :error :initform "" :accessor fleet-peer-error)
+   (active-target :initarg :active-target :initform "" :accessor fleet-peer-active-target)
+   (transport :initarg :transport :initform "" :accessor fleet-peer-transport)
+   (rtt-ms :initarg :rtt-ms :initform 0 :accessor fleet-peer-rtt-ms)
+   (daemon-id :initarg :daemon-id :initform 0 :accessor fleet-peer-daemon-id)
+   (protocol-version :initarg :protocol-version :initform 0 :accessor fleet-peer-protocol-version)
+   (capabilities :initarg :capabilities :initform 0 :accessor fleet-peer-capabilities))
+  (:documentation "One remote side2d peer managed by a local side2d's FleetMesh."))
+
+(defclass side2-fleet-endpoint (side2-endpoint)
+  ((peer-id :initarg :peer-id :reader endpoint-fleet-peer-id)
+   (parent :initarg :parent :reader endpoint-fleet-parent)
+   (ssh :initarg :ssh :initform "" :accessor endpoint-fleet-ssh)
+   (peer-state :initarg :peer-state :initform :disconnected :accessor endpoint-fleet-peer-state)
+   (peer-error :initarg :peer-error :initform "" :accessor endpoint-fleet-peer-error)
+   (transport :initarg :transport :initform "" :accessor endpoint-fleet-transport)
+   (peer-rtt-ms :initarg :peer-rtt-ms :initform 0 :accessor endpoint-fleet-peer-rtt-ms))
+  (:documentation "A remote side2d reached via local side2d's daemon-owned FleetMesh (FleetBind)."))
+
+(defun endpoint-has-capability-p (endpoint cap)
+  "True when ENDPOINT negotiated wire capability bitmask CAP."
+  (and endpoint (not (zerop (logand (endpoint-capabilities endpoint) cap)))))
+
+(defun endpoint-rtt-ms (endpoint)
+  "Latest measured heartbeat RTT in ms for ENDPOINT (0 if not yet measured). Allocates nothing."
+  (let* ((handle (and endpoint (endpoint-handle endpoint)))
+         (live (if (and handle *library-loaded*
+                        (sb-sys:find-foreign-symbol-address "gx_side2_rtt_ms"))
+                   (%rtt-ms handle)
+                   0)))
+    (if (and (zerop live) (typep endpoint 'side2-fleet-endpoint))
+        (endpoint-fleet-peer-rtt-ms endpoint)
+        live)))
 
 (defclass side2-forwarded-endpoint (side2-endpoint)
   ((ssh-host :initarg :ssh-host :initarg :remote-host :reader endpoint-ssh-host
@@ -522,6 +636,10 @@ SIDE2-CONNECT expects a tunnel that something else keeps up."))
 
 (defgeneric endpoint-label (endpoint)
   (:method ((endpoint side2-endpoint)) (endpoint-name endpoint))
+  (:method ((endpoint side2-fleet-endpoint))
+    (format nil "~A (mesh~:[~; ~A~])" (endpoint-name endpoint)
+            (plusp (length (endpoint-fleet-ssh endpoint)))
+            (endpoint-fleet-ssh endpoint)))
   (:method ((endpoint side2-forwarded-endpoint))
     (format nil "~A (ssh ~A)" (endpoint-name endpoint) (endpoint-remote-host endpoint))))
 
@@ -1168,7 +1286,9 @@ while a Space is being selected because the Activity changed.")
   #(nil :state :terminals :buffers :workspace :agents :prompts :prompt-result
     :terminal-status :buffer :error :ack :synced :reply
     :buffer-text :buffer-delta :highlights :proposals :diagnostics :annotations :object :overflow
-    :transcript-path :transcript-chunk :transcript-update))
+    :transcript-path :transcript-chunk :transcript-update
+    :fleet-peers :image-data :capabilities))
+(defparameter *fleet-peer-states* #(:disconnected :connecting :connected :reconnecting))
 (defparameter *object-kinds* #(nil :space :tab :terminal))
 (defparameter *highlight-kinds*
   #(:keyword :type :function :string :comment :number :operator :property :constant))
@@ -1285,7 +1405,22 @@ while a Space is being selected because the Activity changed.")
                       :truncated (logbitp 1 flags)))
                (:transcript-update
                 (list :next-offset (rd-u64 r) :file-size (rd-u64 r) :path (rd-string r)
-                      :data (rd-string r) :truncated (logbitp 1 flags))))))))
+                      :data (rd-string r) :truncated (logbitp 1 flags)))
+               (:fleet-peers
+                (list :peers
+                      (rd-list r (lambda (r)
+                                   (list :id (rd-string r) :label (rd-string r) :ssh (rd-string r)
+                                         :state (%enum *fleet-peer-states* (rd-u32 r))
+                                         :error (rd-string r) :active-target (rd-string r)
+                                         :transport (rd-string r) :rtt-ms (rd-u32 r)
+                                         :daemon-id (rd-u64 r) :protocol-version (rd-u32 r)
+                                         :capabilities (rd-u64 r))))))
+               (:image-data
+                (list :path (rd-string r) :mime-type (rd-string r)
+                      :octets (rd-octets r) :mtime-ms (rd-u64 r)))
+               (:capabilities
+                (list :capabilities (rd-u64 r) :current-event-seq (rd-u64 r)
+                      :oldest-event-seq (rd-u64 r) :replay-gap (rd-flag r))))))))
 
 (defun %copy-foreign (sap length)
   (let ((octets (make-array length :element-type '(unsigned-byte 8))))
@@ -1348,7 +1483,8 @@ and return the event plist, :IGNORED for traffic the companion skips, or
                 (endpoint-daemon endpoint) daemon
                 (endpoint-synced-p endpoint) nil))
         (progn
-          (setf (endpoint-synced-p endpoint) nil)
+          (setf (endpoint-synced-p endpoint) nil
+                (endpoint-capabilities endpoint) 0)
           (%fail-continuations endpoint (getf event :message))
           ;; An unanswered request can no longer complete; let the user retry.
           (let ((daemon (endpoint-daemon endpoint)))
@@ -1807,12 +1943,145 @@ pushed TranscriptUpdate events (request id 0).")
     (handler-case (funcall (cdr entry) endpoint event)
       (error (c) (format *error-output* "~&[generix.side2] transcript listener: ~A~%" c)))))
 
+(defvar *side2-auto-bind-fleet-peers-p* t
+  "When T, automatically open a FleetBind endpoint for each Connected FleetMesh
+peer reported by a primary side2d, preferring FleetMesh over legacy SSH tunnels.")
+
+(defun %find-fleet-endpoint (parent peer-id)
+  (find-if (lambda (ep)
+             (and (typep ep 'side2-fleet-endpoint)
+                  (eq (endpoint-fleet-parent ep) parent)
+                  (string= peer-id (endpoint-fleet-peer-id ep))))
+           (union *endpoints* *remote-hosts*)))
+
+(defun %retire-shadowed-ssh-tunnel (peer)
+  "If a legacy client-side SSH tunnel matches PEER's id/label/ssh, stop it so
+daemon-owned FleetMesh owns the remote host cleanly with zero duplicate tunnels."
+  (let* ((pid (fleet-peer-id peer))
+         (lbl (fleet-peer-label peer))
+         (ssh (fleet-peer-ssh peer))
+         (matches (remove-if-not
+                   (lambda (ep)
+                     (and (typep ep 'side2-forwarded-endpoint)
+                          (or (string= (endpoint-name ep) pid)
+                              (and (plusp (length lbl)) (string= (endpoint-name ep) lbl))
+                              (and (plusp (length ssh)) (string= (endpoint-ssh-host ep) ssh)))))
+                   (union *endpoints* *remote-hosts*))))
+    (dolist (ep matches)
+      (when (member ep *endpoints*) (side2-disconnect ep))
+      (%stop-tunnel ep)
+      (setf *remote-hosts* (remove ep *remote-hosts*)))))
+
+(defun side2-connect-fleet-peer (parent peer &key (backoff-min-ms 250) (backoff-max-ms 5000))
+  "Open (or return) a SIDE2-FLEET-ENDPOINT bound through PARENT's side2d to PEER
+via FleetBind (no client-side ssh -L tunnel)."
+  (let* ((peer-id (if (typep peer 'side2-fleet-peer) (fleet-peer-id peer) (string peer)))
+         (label (if (and (typep peer 'side2-fleet-peer) (plusp (length (fleet-peer-label peer))))
+                    (fleet-peer-label peer)
+                    peer-id))
+         (existing (%find-fleet-endpoint parent peer-id)))
+    (when (typep peer 'side2-fleet-peer)
+      (%retire-shadowed-ssh-tunnel peer))
+    (if existing
+        (progn
+          (when (typep peer 'side2-fleet-peer)
+            (setf (endpoint-fleet-ssh existing) (fleet-peer-ssh peer)
+                  (endpoint-fleet-peer-state existing) (fleet-peer-state peer)
+                  (endpoint-fleet-peer-error existing) (fleet-peer-error peer)
+                  (endpoint-fleet-transport existing) (fleet-peer-transport peer)
+                  (endpoint-fleet-peer-rtt-ms existing) (fleet-peer-rtt-ms peer)))
+          (unless (endpoint-handle existing)
+            (side2-connect :endpoint existing :backoff-min-ms backoff-min-ms
+                                              :backoff-max-ms backoff-max-ms))
+          existing)
+        (let ((ep (make-instance 'side2-fleet-endpoint
+                                 :name label
+                                 :socket-path (endpoint-socket-path parent)
+                                 :peer-id peer-id
+                                 :parent parent
+                                 :ssh (if (typep peer 'side2-fleet-peer) (fleet-peer-ssh peer) "")
+                                 :peer-state (if (typep peer 'side2-fleet-peer)
+                                                 (fleet-peer-state peer)
+                                                 :connecting)
+                                 :peer-error (if (typep peer 'side2-fleet-peer) (fleet-peer-error peer) "")
+                                 :transport (if (typep peer 'side2-fleet-peer) (fleet-peer-transport peer) "")
+                                 :peer-rtt-ms (if (typep peer 'side2-fleet-peer) (fleet-peer-rtt-ms peer) 0))))
+          (unless (member ep *remote-hosts*)
+            (setf *remote-hosts* (append *remote-hosts* (list ep))))
+          (side2-connect :endpoint ep :backoff-min-ms backoff-min-ms
+                                      :backoff-max-ms backoff-max-ms)
+          ep))))
+
+(defun %sync-fleet-peer-endpoints (endpoint)
+  "Keep SIDE2-FLEET-ENDPOINT children synchronized with ENDPOINT-FLEET-PEERS."
+  (when (and *side2-auto-bind-fleet-peers-p*
+             (not (typep endpoint 'side2-fleet-endpoint))
+             (side2-fleet-mesh-available-p))
+    (let ((peers (endpoint-fleet-peers endpoint)))
+      (dolist (peer peers)
+        (let ((ep (%find-fleet-endpoint endpoint (fleet-peer-id peer))))
+          (cond
+            ((eq (fleet-peer-state peer) :connected)
+             (side2-connect-fleet-peer endpoint peer))
+            (ep
+             (setf (endpoint-fleet-ssh ep) (fleet-peer-ssh peer)
+                   (endpoint-fleet-peer-state ep) (fleet-peer-state peer)
+                   (endpoint-fleet-peer-error ep) (fleet-peer-error peer)
+                   (endpoint-fleet-transport ep) (fleet-peer-transport peer)
+                   (endpoint-fleet-peer-rtt-ms ep) (fleet-peer-rtt-ms peer))))))
+      ;; Disconnect and drop any fleet endpoints whose peer was removed from the mesh.
+      (let ((live-ids (mapcar #'fleet-peer-id peers)))
+        (dolist (ep (copy-list (union *endpoints* *remote-hosts*)))
+          (when (and (typep ep 'side2-fleet-endpoint)
+                     (eq (endpoint-fleet-parent ep) endpoint)
+                     (not (member (endpoint-fleet-peer-id ep) live-ids :test #'string=)))
+            (when (member ep *endpoints*) (side2-disconnect ep))
+            (setf *remote-hosts* (remove ep *remote-hosts*))))))))
+
+(defun %apply-fleet-peers (endpoint event)
+  (let* ((items (getf event :peers))
+         (full (getf event :full))
+         (existing (endpoint-fleet-peers endpoint)))
+    (flet ((upsert-one (item)
+             (let* ((id (getf item :id))
+                    (peer (or (find id existing :key #'fleet-peer-id :test #'string=)
+                              (make-instance 'side2-fleet-peer :id id))))
+               (setf (fleet-peer-label peer) (getf item :label)
+                     (fleet-peer-ssh peer) (getf item :ssh)
+                     (fleet-peer-state peer) (getf item :state)
+                     (fleet-peer-error peer) (getf item :error)
+                     (fleet-peer-active-target peer) (getf item :active-target)
+                     (fleet-peer-transport peer) (getf item :transport)
+                     (fleet-peer-rtt-ms peer) (getf item :rtt-ms)
+                     (fleet-peer-daemon-id peer) (getf item :daemon-id)
+                     (fleet-peer-protocol-version peer) (getf item :protocol-version)
+                     (fleet-peer-capabilities peer) (getf item :capabilities))
+               peer)))
+      (if full
+          (setf (endpoint-fleet-peers endpoint) (mapcar #'upsert-one items))
+          (dolist (item items)
+            (let* ((id (getf item :id))
+                   (state (getf item :state))
+                   (err (or (getf item :error) "")))
+              (if (and (eq state :disconnected) (string-equal err "removed"))
+                  (setf existing (remove id existing :key #'fleet-peer-id :test #'string=)
+                        (endpoint-fleet-peers endpoint) existing)
+                  (let ((peer (upsert-one item)))
+                    (unless (member peer existing)
+                      (setf existing (append existing (list peer))
+                            (endpoint-fleet-peers endpoint) existing))))))))
+    (%sync-fleet-peer-endpoints endpoint)))
+
 (defun %apply-event (endpoint event)
   (let ((kind (getf event :kind)) (daemon (endpoint-daemon endpoint)))
     (case kind
       (:overflow (%fail-continuations endpoint "Side2 event overflow; outcome unknown"))
       (:state (%apply-state endpoint event))
       (:synced (setf (endpoint-synced-p endpoint) t))
+      (:capabilities
+       (setf (endpoint-capabilities endpoint) (getf event :capabilities)))
+      (:fleet-peers
+       (%apply-fleet-peers endpoint event))
       (t
        (when daemon
          (case kind
@@ -1905,12 +2174,23 @@ connects, validates the protocol revision, snapshots, and reconnects with
 bounded backoff on its own thread; watch ENDPOINT-STATE for progress.
 PROBE limits hydration to WorkspaceGet + AgentStatusList."
   (let ((endpoint (or endpoint
-                      (find socket-path *endpoints* :key #'endpoint-socket-path :test #'string=)
+                      (find-if (lambda (ep)
+                                 (and (not (typep ep 'side2-fleet-endpoint))
+                                      (string= socket-path (endpoint-socket-path ep))))
+                               *endpoints*)
                       (make-instance 'side2-endpoint :name name :socket-path socket-path))))
     (unless (endpoint-handle endpoint)
       (if (load-side2-library)
-          (let ((handle (%open (endpoint-socket-path endpoint) (endpoint-client-name endpoint)
-                               backoff-min-ms backoff-max-ms (if probe +open-minimal+ 0))))
+          (let ((handle (if (typep endpoint 'side2-fleet-endpoint)
+                            (if (sb-sys:find-foreign-symbol-address "gx_side2_open_fleet_peer")
+                                (%open-fleet-peer (endpoint-socket-path endpoint)
+                                                  (endpoint-fleet-peer-id endpoint)
+                                                  (endpoint-client-name endpoint)
+                                                  backoff-min-ms backoff-max-ms
+                                                  (if probe +open-minimal+ 0))
+                                (sb-sys:int-sap 0))
+                            (%open (endpoint-socket-path endpoint) (endpoint-client-name endpoint)
+                                   backoff-min-ms backoff-max-ms (if probe +open-minimal+ 0)))))
             (if (zerop (sb-sys:sap-int handle))
                 (setf (endpoint-state endpoint) :unavailable
                       (endpoint-message endpoint) "could not start the side2 client thread")
@@ -1926,8 +2206,15 @@ PROBE limits hydration to WorkspaceGet + AgentStatusList."
 
 (defun side2-disconnect (endpoint)
   "Close ENDPOINT's connection and forget it. Its objects stay inspectable. A
-tunnel Generix runs for it is stopped."
+tunnel Generix runs for it is stopped. Any FleetMesh child endpoints bound
+through ENDPOINT are also closed."
   (when (typep endpoint 'side2-forwarded-endpoint) (%stop-tunnel endpoint))
+  (unless (typep endpoint 'side2-fleet-endpoint)
+    (dolist (child (copy-list (union *endpoints* *remote-hosts*)))
+      (when (and (typep child 'side2-fleet-endpoint)
+                 (eq (endpoint-fleet-parent child) endpoint))
+        (when (member child *endpoints*) (side2-disconnect child))
+        (setf *remote-hosts* (remove child *remote-hosts*)))))
   (let ((handle (shiftf (endpoint-handle endpoint) nil)))
     (when handle (%close handle)))
   ;; The watches and the terminal grids went with the connection.
@@ -1937,7 +2224,10 @@ tunnel Generix runs for it is stopped."
       (dolist (terminal (side2-daemon-terminals daemon))
         (setf (side2-terminal-attached-p terminal) nil))))
   (%fail-continuations endpoint "closed")
-  (setf (endpoint-state endpoint) :closed (endpoint-synced-p endpoint) nil
+  (setf (endpoint-state endpoint) :closed
+        (endpoint-synced-p endpoint) nil
+        (endpoint-capabilities endpoint) 0
+        (endpoint-fleet-peers endpoint) nil
         *endpoints* (remove endpoint *endpoints*))
   (%touch)
   endpoint)
@@ -2020,7 +2310,7 @@ else NIL and the reason."
                                       (-2 "side2d is not connected")
                                       (-3 "the text is empty, too long or not valid UTF-8")
                                       (-4 "the side2 workspace changed; try again")
-                                      (-5 "side2d does not support TerminalRename (requires protocol revision 7+)")
+                                      (-5 "side2d does not support that request on its protocol revision")
                                       (t "the request was refused"))))))))))
 
 (defun side2-watch-buffer (buffer)
@@ -3220,7 +3510,13 @@ listed in SIDE2-REMOTE-HOSTS ready for one-click RECONNECT."
                     (auto-connect (if (member :auto-connect entry) (getf entry :auto-connect) t)))
                 (when (and (stringp host) (plusp (length host))
                            (stringp name) (plusp (length name))
-                           (not (side2-find-endpoint name)))
+                           (not (side2-find-endpoint name))
+                           ;; Skip legacy SSH tunnel if a FleetMesh peer already covers this host.
+                           (not (find-if (lambda (ep)
+                                           (and (typep ep 'side2-fleet-endpoint)
+                                                (or (string= (endpoint-fleet-peer-id ep) name)
+                                                    (string= (endpoint-fleet-ssh ep) host))))
+                                         (union *endpoints* *remote-hosts*))))
                   (if auto-connect
                       (let ((ep (side2-connect-remote-host host :name name
                                                            :remote-socket remote-sock)))
@@ -3246,13 +3542,18 @@ listed in SIDE2-REMOTE-HOSTS ready for one-click RECONNECT."
 (defun side2-forget-remote-host (endpoint)
   "Disconnect a remote host and drop it from SIDE2-REMOTE-HOSTS."
   (let ((endpoint (if (stringp endpoint) (side2-find-endpoint endpoint) endpoint)))
-    (when (typep endpoint 'side2-forwarded-endpoint)
-      (when (member endpoint *endpoints*) (side2-disconnect endpoint))
-      (%stop-tunnel endpoint)
-      (setf *remote-hosts* (remove endpoint *remote-hosts*))
-      (%maybe-save-remote-hosts)
-      (%touch)
-      endpoint)))
+    (cond ((typep endpoint 'side2-forwarded-endpoint)
+           (when (member endpoint *endpoints*) (side2-disconnect endpoint))
+           (%stop-tunnel endpoint)
+           (setf *remote-hosts* (remove endpoint *remote-hosts*))
+           (%maybe-save-remote-hosts)
+           (%touch)
+           endpoint)
+          ((typep endpoint 'side2-fleet-endpoint)
+           (side2-disconnect-remote-host endpoint)
+           (setf *remote-hosts* (remove endpoint *remote-hosts*))
+           (%touch)
+           endpoint))))
 
 (defun side2-connect-remote-host (host &key (name host) remote-socket local-socket
                                          (auto-reconnect-p t)
@@ -3291,28 +3592,50 @@ unusable. Calling it again for a host that is configured reconnects it."
                endpoint)))))
 
 (defun side2-reconnect-remote-host (endpoint)
-  "Start ENDPOINT's tunnel afresh and try its socket again now. Also brings back
-an endpoint that was disconnected. Returns the endpoint."
-  (check-type endpoint side2-forwarded-endpoint)
-  (when (endpoint-managed-p endpoint)
-    (setf (endpoint-tunnel-attempts endpoint) 0)
-    (%start-tunnel endpoint)
-    (pushnew endpoint *forwarded-endpoints*))
-  (let ((handle (endpoint-handle endpoint)))
-    (if handle
-        (%reconnect-now handle)
-        (side2-connect :endpoint endpoint)))
-  (%maybe-save-remote-hosts)
-  (%touch)
-  endpoint)
+  "Start ENDPOINT's tunnel (or FleetMesh peer) afresh and try its socket again now.
+Also brings back an endpoint that was disconnected. Returns the endpoint."
+  (etypecase endpoint
+    (side2-fleet-endpoint
+     (let ((parent (endpoint-fleet-parent endpoint)))
+       (when (and parent (side2-fleet-mesh-available-p parent))
+         (side2-reconnect-fleet-peer (endpoint-fleet-peer-id endpoint) :endpoint parent)))
+     (let ((handle (endpoint-handle endpoint)))
+       (if handle
+           (%reconnect-now handle)
+           (side2-connect :endpoint endpoint)))
+     (%touch)
+     endpoint)
+    (side2-forwarded-endpoint
+     (when (endpoint-managed-p endpoint)
+       (setf (endpoint-tunnel-attempts endpoint) 0)
+       (%start-tunnel endpoint)
+       (pushnew endpoint *forwarded-endpoints*))
+     (let ((handle (endpoint-handle endpoint)))
+       (if handle
+           (%reconnect-now handle)
+           (side2-connect :endpoint endpoint)))
+     (%maybe-save-remote-hosts)
+     (%touch)
+     endpoint)))
 
 (defun side2-disconnect-remote-host (endpoint)
-  "Close the connection to a remote side2d and stop its tunnel. ENDPOINT is the
-endpoint or its name. Returns the endpoint, or NIL when there is none."
+  "Close the connection to a remote side2d and stop its tunnel (or remove its
+FleetMesh peer on the parent daemon). ENDPOINT is the endpoint or its name.
+Returns the endpoint, or NIL when there is none."
   (let ((endpoint (if (stringp endpoint) (side2-find-endpoint endpoint) endpoint)))
-    (when (typep endpoint 'side2-forwarded-endpoint)
-      (prog1 (side2-disconnect endpoint)
-        (%maybe-save-remote-hosts)))))
+    (cond ((typep endpoint 'side2-forwarded-endpoint)
+           (prog1 (side2-disconnect endpoint)
+             (%maybe-save-remote-hosts)))
+          ((typep endpoint 'side2-fleet-endpoint)
+           (let ((parent (endpoint-fleet-parent endpoint))
+                 (peer-id (endpoint-fleet-peer-id endpoint)))
+             (when (and parent (side2-fleet-mesh-available-p parent))
+               (side2-remove-fleet-peer peer-id :endpoint parent))
+             (when (member endpoint *endpoints*)
+               (side2-disconnect endpoint))
+             (setf *remote-hosts* (remove endpoint *remote-hosts*))
+             (%touch)
+             endpoint)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 5e. Spaces and Activities
@@ -3539,6 +3862,93 @@ pushes arrive via *SIDE2-TRANSCRIPT-LISTENER* and SIDE2-REGISTER-TRANSCRIPT-LIST
                (if sent t (%refuse-transcript continuation problem)))))))
 
 ;;; ---------------------------------------------------------------------------
+;;; 5g. Protocol Rev 6 ImageFetch & Daemon-Owned FleetMesh
+;;; ---------------------------------------------------------------------------
+
+(defun side2-primary-fleet-endpoint ()
+  "Return the first live non-proxied endpoint that negotiated WireCapFleetMesh, or NIL."
+  (find-if (lambda (ep)
+             (and (not (typep ep 'side2-fleet-endpoint))
+                  (not (typep ep 'side2-forwarded-endpoint))
+                  (side2-fleet-mesh-available-p ep)))
+           *endpoints*))
+
+(defun side2-fleet-peers (&optional (endpoint (side2-primary-fleet-endpoint)))
+  "Return the current FleetMesh peer objects reported by ENDPOINT."
+  (when endpoint (copy-list (endpoint-fleet-peers endpoint))))
+
+(defun side2-fetch-image (target path &key (cwd "") (max-bytes (* 2 1024 1024)) continuation)
+  "Fetch image bytes at PATH from TARGET's side2d over Protocol Rev 6 ImageFetch.
+CONTINUATION receives the :IMAGE-DATA event plist (:PATH, :MIME-TYPE, :OCTETS,
+:MTIME-MS) or an :ERROR/:DISCONNECTED event on the compositor thread."
+  (let ((daemon (%transcript-daemon target)))
+    (cond ((null daemon)
+           (%refuse-transcript continuation "side2d is not connected"))
+          ((not (side2-image-fetch-available-p daemon))
+           (%refuse-transcript continuation
+                               "side2d does not support ImageFetch (requires protocol revision 6+)"))
+          ((not (and (stringp path) (plusp (length path))))
+           (%refuse-transcript continuation "an image path is required"))
+          (t (multiple-value-bind (sent problem)
+                 (%send daemon continuation
+                        (lambda (handle request)
+                          (%image-fetch handle request path (or cwd "")
+                                        (max 1 (min max-bytes (* 8 1024 1024))))))
+               (if sent t (%refuse-transcript continuation problem)))))))
+
+(defun %fleet-send (endpoint continuation fn)
+  (let* ((ep (or endpoint (side2-primary-fleet-endpoint)))
+         (daemon (and ep (endpoint-daemon ep))))
+    (cond ((null ep)
+           (%refuse-transcript continuation "no FleetMesh-capable side2d is connected"))
+          ((not (side2-fleet-mesh-available-p ep))
+           (%refuse-transcript continuation "side2d does not advertise FleetMesh"))
+          ((null daemon)
+           (%refuse-transcript continuation "side2d is not connected"))
+          (t (multiple-value-bind (sent problem) (%send daemon continuation fn)
+               (if sent t (%refuse-transcript continuation problem)))))))
+
+(defun side2-list-fleet-peers (&optional (endpoint (side2-primary-fleet-endpoint)) continuation)
+  "Request a fresh FleetPeersListing from ENDPOINT."
+  (%fleet-send endpoint continuation
+               (lambda (handle request) (%fleet-peers-list handle request))))
+
+(defun side2-upsert-fleet-peer (id ssh &key label (auto-connect t)
+                                         (endpoint (side2-primary-fleet-endpoint)) continuation)
+  "Register or update a FleetMesh peer on ENDPOINT's side2d via FleetPeerUpsert."
+  (cond ((not (and (stringp id) (plusp (length id))))
+         (%refuse-transcript continuation "a peer id is required"))
+        ((not (valid-ssh-host-p ssh))
+         (%refuse-transcript continuation "that is not a host name ssh accepts"))
+        (t (%fleet-send endpoint continuation
+                        (lambda (handle request)
+                          (%fleet-peer-upsert handle request id (or label id) ssh
+                                              (if auto-connect 1 0)))))))
+
+(defun side2-remove-fleet-peer (id &key (endpoint (side2-primary-fleet-endpoint)) continuation)
+  "Remove FleetMesh peer ID from ENDPOINT's side2d via FleetPeerRemove."
+  (if (not (and (stringp id) (plusp (length id))))
+      (%refuse-transcript continuation "a peer id is required")
+      (%fleet-send endpoint
+                   (lambda (event)
+                     (when (eq (getf event :kind) :ack)
+                       (let ((ep (or endpoint (side2-primary-fleet-endpoint))))
+                         (when ep
+                           (setf (endpoint-fleet-peers ep)
+                                 (remove id (endpoint-fleet-peers ep)
+                                         :key #'fleet-peer-id :test #'string=))
+                           (%sync-fleet-peer-endpoints ep))))
+                     (when continuation (funcall continuation event)))
+                   (lambda (handle request) (%fleet-peer-remove handle request id)))))
+
+(defun side2-reconnect-fleet-peer (id &key (endpoint (side2-primary-fleet-endpoint)) continuation)
+  "Ask ENDPOINT's side2d to reconnect FleetMesh peer ID via FleetPeerReconnect."
+  (if (not (and (stringp id) (plusp (length id))))
+      (%refuse-transcript continuation "a peer id is required")
+      (%fleet-send endpoint continuation
+                   (lambda (handle request) (%fleet-peer-reconnect handle request id)))))
+
+;;; ---------------------------------------------------------------------------
 ;;; 6. Presentations, inspection and commands
 ;;; ---------------------------------------------------------------------------
 
@@ -3555,6 +3965,8 @@ pushes arrive via *SIDE2-TRANSCRIPT-LISTENER* and SIDE2-REGISTER-TRANSCRIPT-LIST
   "A split in a side2 Tab's layout: two panes or splits side by side, or one above the other.")
 (define-presentation-type side2-forwarded-endpoint (side2-endpoint)
   "A side2d on another host, reached through an ssh tunnel.")
+(define-presentation-type side2-fleet-endpoint (side2-endpoint)
+  "A side2d on another host, reached via local side2d's daemon-owned FleetMesh.")
 (define-presentation-type side2-hook (presentation-object)
   "A Lisp function the user registered for a side2 event.")
 (define-presentation-type side2-terminal (side2-object) "A side2d terminal session.")
@@ -3640,6 +4052,10 @@ characters become ?; the canvas fonts draw the rest of Unicode."
 (defmethod present-object ((object side2-forwarded-endpoint))
   (values 'side2-forwarded-endpoint
           (format nil "#<SIDE2-HOST ~A ~A>" (display-text (endpoint-label object) 32)
+                  (endpoint-state object))))
+(defmethod present-object ((object side2-fleet-endpoint))
+  (values 'side2-fleet-endpoint
+          (format nil "#<SIDE2-MESH ~A ~A>" (display-text (endpoint-label object) 32)
                   (endpoint-state object))))
 (defmethod present-object ((object side2-endpoint))
   (values 'side2-endpoint
@@ -3766,6 +4182,20 @@ characters become ?; the canvas fonts draw the rest of Unicode."
   "A pill-row entry that runs COMMAND on OBJECT and ARGUMENTS."
   (list label object 'presentation-object rgba
         (lambda (h e) (declare (ignore h e)) (apply #'invoke-command command object arguments))))
+
+(defmethod inspect-object :after ((object side2-fleet-endpoint) pane)
+  (pane-divider pane)
+  (%line pane "MESH PEER: ~A~@[   SSH: ~A~]" (endpoint-fleet-peer-id object)
+         (and (plusp (length (endpoint-fleet-ssh object))) (endpoint-fleet-ssh object)))
+  (%line pane "TRANSPORT: ~A   RTT: ~D ms   PEER STATE: ~A"
+         (if (plusp (length (endpoint-fleet-transport object)))
+             (endpoint-fleet-transport object) "mesh")
+         (endpoint-rtt-ms object)
+         (endpoint-fleet-peer-state object))
+  (when (plusp (length (endpoint-fleet-peer-error object)))
+    (%line pane "DETAIL:    ~A" (endpoint-fleet-peer-error object)))
+  (pane-pill-row pane (list (%action "[RECONNECT PEER]" object #x7DCFFFFF 'reconnect-side2-host)
+                            (%action "[REMOVE PEER]" object #xF7768EFF 'disconnect-side2-host))))
 
 (defmethod inspect-object :after ((object side2-forwarded-endpoint) pane)
   (pane-divider pane)
@@ -4048,10 +4478,10 @@ Generix runs for the endpoint is started again first if it is down."
   "Turn a side2 split from side by side to one above the other, or back."
   (side2-set-split split :vertical (not (side2-split-vertical-p split))))
 
-(define-command reconnect-side2-host ((endpoint side2-forwarded-endpoint)) ()
-  "Start a remote side2d's ssh tunnel afresh and connect to it again."
+(define-command reconnect-side2-host ((endpoint side2-endpoint)) ()
+  "Start a remote side2d's ssh tunnel or FleetMesh peer afresh and connect to it again."
   (side2-reconnect-remote-host endpoint))
 
-(define-command disconnect-side2-host ((endpoint side2-forwarded-endpoint)) ()
-  "Close the connection to a remote side2d and stop its ssh tunnel."
+(define-command disconnect-side2-host ((endpoint side2-endpoint)) ()
+  "Close the connection to a remote side2d and stop its ssh tunnel or remove its FleetMesh peer."
   (side2-disconnect-remote-host endpoint))

@@ -962,6 +962,13 @@ NEVER deletes anything until the user confirms via SIDE2-CONFIRM-DELETE-DIALOG."
                         (if (and p (ui-visible-p p))
                             (side2-close-add-dialog app)
                             (side2-open-add-dialog app)))))
+   (control app 'ui-button :side2-rename-btn :label "RENAME" :font :ui-small
+            :tooltip "Rename selected Space, Tab, or Terminal (F2)"
+            :action (lambda (n) (declare (ignore n))
+                      (let ((bar (widget app :target-rename-bar)))
+                        (if (and bar (ui-visible-p bar))
+                            (side2-cancel-rename-target app :focus t)
+                            (side2-begin-rename-target app)))))
    (control app 'ui-button :side2-delete-btn :label "DELETE" :font :ui-small
             :tooltip "Delete selected Shell, Tab, or Space with confirmation (Ctrl+Shift+D)"
             :action (lambda (n) (declare (ignore n))
@@ -997,12 +1004,13 @@ NEVER deletes anything until the user confirms via SIDE2-CONFIRM-DELETE-DIALOG."
              (append panels kids)))))))
 
 (defun refresh-side2-dialogs (app)
-  "Sync + NEW / DELETE button enablement and any currently visible dialog (0 B when dialogs hidden)."
+  "Sync + NEW / RENAME / DELETE button enablement and any currently visible dialog (0 B when dialogs hidden)."
   (let ((add-btn (widget app :side2-add-btn))
+        (ren-btn (widget app :side2-rename-btn))
         (del-btn (widget app :side2-delete-btn))
         (add-panel (widget app :side2-add-dialog))
         (del-panel (widget app :side2-delete-dialog)))
-    (when (or add-btn del-btn)
+    (when (or add-btn ren-btn del-btn)
       (let ((any-live nil))
         (dolist (ep generix.side2::*endpoints*)
           (let ((d (endpoint-daemon ep)))
@@ -1011,6 +1019,8 @@ NEVER deletes anything until the user confirms via SIDE2-CONFIRM-DELETE-DIALOG."
               (return))))
         (when add-btn
           (set-enabled add-btn any-live))
+        (when ren-btn
+          (set-enabled ren-btn any-live))
         (when del-btn
           (set-enabled del-btn any-live))))
     (when (and add-panel (ui-visible-p add-panel))
@@ -1019,10 +1029,17 @@ NEVER deletes anything until the user confirms via SIDE2-CONFIRM-DELETE-DIALOG."
       (%refresh-delete-dialog-ui app))))
 
 (defun side2-handle-dialog-shortcut (app ks mods state)
-  "Handle Ctrl+N (Add dialog) and Ctrl+Shift+D (Delete dialog). Returns T if handled."
+  "Handle Ctrl+N (Add dialog), Ctrl+Shift+D (Delete dialog), and F2 (Rename target). Returns T if handled."
   (when (= state 1)
     (let ((clean-mods (logand mods #x4d))) ; Shift=#x1, Ctrl=#x4, Alt=#x8, Super=#x40
       (cond
+        ;; F2 -> toggle unified Space / Tab / Terminal rename bar
+        ((and (zerop clean-mods) (= ks #xffbf))
+         (let ((bar (widget app :target-rename-bar)))
+           (if (and bar (ui-visible-p bar))
+               (side2-cancel-rename-target app :focus t)
+               (side2-begin-rename-target app)))
+         t)
         ;; Ctrl+N -> toggle Add Space / Tab / Agent dialog
         ((and (= clean-mods 4) (member ks '(#x6e #x4e)))
          (let ((p (widget app :side2-add-dialog)))
@@ -1037,11 +1054,13 @@ NEVER deletes anything until the user confirms via SIDE2-CONFIRM-DELETE-DIALOG."
                (side2-close-delete-dialog app)
                (side2-open-delete-dialog app)))
          t)
-        ;; Escape closes an open Add or Delete dialog even when focus is on a button
+        ;; Escape closes an open Add/Delete dialog or target rename bar even when focus is on a button
         ((= ks #xff1b)
          (cond
            ((let ((p (widget app :side2-add-dialog))) (and p (ui-visible-p p)))
             (side2-close-add-dialog app) t)
            ((let ((p (widget app :side2-delete-dialog))) (and p (ui-visible-p p)))
             (side2-close-delete-dialog app) t)
+           ((let ((b (widget app :target-rename-bar))) (and b (ui-visible-p b)))
+            (side2-cancel-rename-target app :focus t) t)
            (t nil)))))))
