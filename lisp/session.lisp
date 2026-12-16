@@ -1797,16 +1797,28 @@ presentation pills into scrollback."
         (cancel-ui-capture *active-session*)
         (%disarm-key-repeat *active-session*)
         (let* ((was-shaded (surface-shaded-p entry))
-               (title-h (nth-value 1 (frame-content-geometry (active-theme) (surface-entry-width entry)
-                                                             (surface-entry-height entry))))
-               (full-h (max title-h (surface-entry-height entry)))
-               (from-h (if was-shaded title-h full-h))
-               (to-h (if was-shaded full-h title-h)))
+               (bsp-tiled-p (and (not (surface-entry-floating-p entry))
+                                 (eq (normalize-layout-mode (engine-layout-mode eng)) :bsp)))
+               (title-h (let ((generix.theme:*force-draw-window-titlebar* t))
+                          (nth-value 1 (frame-content-geometry (active-theme) (surface-entry-width entry)
+                                                               (surface-entry-height entry)))))
+               (prev-h (max title-h (surface-entry-height entry))))
           (setf (getf (surface-entry-ext entry) :shade-height) (unless was-shaded title-h)
                 (surface-entry-chrome-dirty-p entry) t)
-          (let ((prev (%session-shade-anim-entry *active-session*))
-                (animate-p (or generix.settings:*auto-save-config-p*
-                               (not (eq generix.motion:*motion-now-fn* 'generix.motion::motion-clock-ms)))))
+          (when bsp-tiled-p
+            (engine-reconfigure-surfaces eng)
+            (invalidate-ui-layouts *active-session*))
+          (let* ((full-h (if was-shaded
+                             (max title-h (surface-entry-height entry))
+                             prev-h))
+                 (reclaimed-p (and bsp-tiled-p (not was-shaded)
+                                   (<= (surface-entry-height entry) title-h)))
+                 (from-h (if was-shaded title-h full-h))
+                 (to-h (if was-shaded full-h title-h))
+                 (prev (%session-shade-anim-entry *active-session*))
+                 (animate-p (and (not reclaimed-p)
+                                 (or generix.settings:*auto-save-config-p*
+                                     (not (eq generix.motion:*motion-now-fn* 'generix.motion::motion-clock-ms))))))
             (when (and prev (not (eq prev entry)))
               (remf (surface-entry-ext prev) :shade-render-height))
             (if animate-p
@@ -1908,9 +1920,35 @@ presentation pills into scrollback."
     (engine-set-layout-mode (session-engine session) new-val)
     (%mark-all-native-dirty session)))
 
+(defun %sync-foreign-frame-insets (session)
+  "Update Tier-1 foreign SSD frame insets to match global titlebar visibility and active theme."
+  (let ((eng (and session (session-engine session))))
+    (when eng
+      (if (generix.theme:show-window-titlebars-p)
+          (setf (engine-foreign-inset-x eng) 6
+                (engine-foreign-inset-top eng) 31
+                (engine-foreign-inset-bottom eng) 6)
+          (let* ((th (active-theme))
+                 (fw (if (litho-theme-p th)
+                         (max 1 (theme-frame-border-w th))
+                         (1+ (theme-frame-border-w th)))))
+            (setf (engine-foreign-inset-x eng) fw
+                  (engine-foreign-inset-top eng) fw
+                  (engine-foreign-inset-bottom eng) fw)))
+      eng)))
+
+(define-command toggle-window-titlebars () ()
+  "Toggle global visibility of window titlebars/decorator bars across all windows."
+  (setf (setting-value :show-window-titlebars :by :command)
+        (not (setting-value :show-window-titlebars))))
+
 (define-session-setting-handler :active-theme (session new-val)
   (let ((th (set-active-theme new-val)))
     (setf (setting-value :backdrop-pattern :by :config) (theme-backdrop-pattern th))
+    (%sync-foreign-frame-insets session)
+    (when (and (session-engine session) (not (generix.theme:show-window-titlebars-p)))
+      (engine-reconfigure-surfaces (session-engine session))
+      (%sync-foreign-ssd-frames session :force t))
     (%mark-all-native-dirty session)))
 
 (define-session-setting-handler :backdrop-pattern (session new-val)
@@ -2184,6 +2222,16 @@ Preserves lazy XWayland under default :scaled mode (dpi=96) unless transitioning
   (when (session-engine session)
     (engine-mark-dirty (session-engine session))))
 
+(define-session-setting-handler :show-window-titlebars (session new-val)
+  (generix.theme:set-show-window-titlebars new-val)
+  (%sync-foreign-frame-insets session)
+  (invalidate-ui-layouts session)
+  (%mark-all-native-dirty session)
+  (when (session-engine session)
+    (engine-reconfigure-surfaces (session-engine session))
+    (%sync-foreign-ssd-frames session :force t)
+    (engine-mark-dirty (session-engine session))))
+
 (defun %on-tier1-hook-fault (hook cond)
   (declare (ignore hook cond))
   (when *active-session*
@@ -2274,13 +2322,12 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
       (unwind-protect
            (progn
              (setf *active-session* session)
-             ;; Enable unified 5px Motif SSD frame insets for foreign Wayland surfaces!
-             (setf (engine-foreign-inset-x engine) 6
-                   (engine-foreign-inset-top engine) 31
-                   (engine-foreign-inset-bottom engine) 6
-                   (engine-window-gap engine) (float (setting-value :window-gap) 1.0f0)
-                   *ui-font-use-mono-p* (eq (setting-value :ui-font-mode) :mono))
+             ;; Enable unified SSD frame insets for foreign Wayland surfaces!
+             (generix.theme:set-show-window-titlebars (setting-value :show-window-titlebars))
              (set-active-theme (setting-value :active-theme))
+             (%sync-foreign-frame-insets session)
+             (setf (engine-window-gap engine) (float (setting-value :window-gap) 1.0f0)
+                   *ui-font-use-mono-p* (eq (setting-value :ui-font-mode) :mono))
              (setf *fault-observer* '%on-tier1-hook-fault)
              (setf (engine-input-callback engine)
                    (lambda (kind a b c d &optional (e 0))

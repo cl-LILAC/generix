@@ -1066,20 +1066,58 @@ Checks floating windows in descending Z-order first, then tiled windows."
 
 (defun opposite-axis (axis) (if (eq axis :horizontal) :vertical :horizontal))
 
-(defun partition-bsp (node x y w h gap place &optional (depth 0))
+(defun bsp-subtree-shaded-height (engine node gap)
+  "Return the compact height required by NODE if every leaf in NODE is shaded, else NIL."
+  (when (and engine node)
+    (let ((sid (bsp-node-leaf-sid node)))
+      (if sid
+          (let ((entry (%find-surface-entry engine sid)))
+            (when (and entry (surface-shaded-p entry))
+              (max 1 (surface-visible-height entry))))
+          (let ((lsh (bsp-subtree-shaded-height engine (bsp-node-left node) gap))
+                (rsh (bsp-subtree-shaded-height engine (bsp-node-right node) gap)))
+            (when (and lsh rsh)
+              (if (eq (bsp-node-axis node) :vertical)
+                  (+ lsh gap rsh)
+                  (max lsh rsh))))))))
+
+(defun partition-bsp (node x y w h gap place &optional (depth 0) engine)
   (if (bsp-node-leaf-sid node)
       (funcall place node x y w h depth)
-      (let* ((across (eq (bsp-node-axis node) :horizontal))
-             (span (if across w h)) (space (min gap (max 0 (- span 2))))
-             (available (- span space))
-             (first (max 1 (min (1- available) (round (* available (bsp-node-ratio node))))))
-             (second (max 1 (- available first)))
-             ;; A one-pixel span cannot be split into two disjoint pixels.
-             (offset (min (1- span) (+ first space))))
-        (partition-bsp (bsp-node-left node) x y (if across first w) (if across h first) gap place (1+ depth))
-        (partition-bsp (bsp-node-right node)
-                       (if across (+ x offset) x) (if across y (+ y offset))
-                       (if across second w) (if across h second) gap place (1+ depth)))))
+      (let* ((left (bsp-node-left node))
+             (right (bsp-node-right node))
+             (lsh (and engine (bsp-subtree-shaded-height engine left gap)))
+             (rsh (and engine (bsp-subtree-shaded-height engine right gap)))
+             (one-shaded-p (and (or lsh rsh) (not (and lsh rsh))))
+             (v-space (min gap (max 0 (- h 2))))
+             (v-avail (- h v-space)))
+        (if (and one-shaded-p (> v-avail 48))
+            ;; Reclaim space from a shaded leaf/subtree: stack the shaded strip along
+            ;; top (left shaded) or bottom (right shaded) and give the unshaded sibling
+            ;; full width and all remaining height without mutating the BSP tree.
+            (let* ((sh (or lsh rsh))
+                   (band (max 1 (min sh (max 1 (- v-avail 48)))))
+                   (rest (max 1 (- v-avail band))))
+              (if lsh
+                  (let ((offset (min (1- h) (+ band v-space))))
+                    (partition-bsp left x y w band gap place (1+ depth) engine)
+                    (partition-bsp right x (+ y offset) w rest gap place (1+ depth) engine))
+                  (let ((offset (min (1- h) (+ rest v-space))))
+                    (partition-bsp left x y w rest gap place (1+ depth) engine)
+                    (partition-bsp right x (+ y offset) w band gap place (1+ depth) engine))))
+            (let* ((across (eq (bsp-node-axis node) :horizontal))
+                   (span (if across w h)) (space (min gap (max 0 (- span 2))))
+                   (available (- span space))
+                   (first (if (and (not across) lsh rsh (<= available (+ lsh rsh)))
+                              (max 1 (min (1- available) lsh))
+                              (max 1 (min (1- available) (round (* available (bsp-node-ratio node)))))))
+                   (second (max 1 (- available first)))
+                   ;; A one-pixel span cannot be split into two disjoint pixels.
+                   (offset (min (1- span) (+ first space))))
+              (partition-bsp left x y (if across first w) (if across h first) gap place (1+ depth) engine)
+              (partition-bsp right
+                             (if across (+ x offset) x) (if across y (+ y offset))
+                             (if across second w) (if across h second) gap place (1+ depth) engine))))))
 
 (defun insert-bsp (root sid focus w h gap ratio)
   (unless root (return-from insert-bsp (make-bsp-node :leaf-sid sid)))
@@ -1142,7 +1180,8 @@ Checks floating windows in descending Z-order first, then tiled windows."
                      (surface-entry-y entry) ty
                      (surface-entry-width entry) w
                      (surface-entry-height entry) h)
-               (when (eq (surface-entry-kind entry) :foreign)
+               (when (and (eq (surface-entry-kind entry) :foreign)
+                          (not (surface-shaded-p entry)))
                  (configure-entry engine entry w h cfg-flags))))
         ;; Tiled windows
         (when (> n 0)
@@ -1167,7 +1206,8 @@ Checks floating windows in descending Z-order first, then tiled windows."
                  (partition-bsp root gap (+ work-y gap) w h gap
                    (lambda (node x y width height depth)
                      (declare (ignore depth))
-                     (apply-geom (%find-surface-entry engine (bsp-node-leaf-sid node)) x y width height)))))
+                     (apply-geom (%find-surface-entry engine (bsp-node-leaf-sid node)) x y width height))
+                   0 engine)))
               (:tabbed
                (let ((tab-y (+ work-y gap +tab-bar-height+))
                      (tab-h (max 1 (- inner-h +tab-bar-height+))))

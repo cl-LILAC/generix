@@ -242,6 +242,77 @@
                    (check "wlroots capture Live Semantic Marginalia drawer"
                           (probe-file "build/litho-marginalia-demo.png")))
 
+                 ;; (e) Global :show-window-titlebars NIL (borderless mode) + BSP shade space reclamation
+                 (switch-theme :litho-stone)
+                 (let* ((eng (session-engine sess))
+                        (extra-win (generix.protocol:invoke-command 'generix.session::open-listener nil)))
+                   (unwind-protect
+                        (progn
+                          (generix.tier1:engine-set-layout-mode eng :bsp)
+                          (pump 4)
+                          (setf (generix.protocol:setting-value :show-window-titlebars :by :test) nil)
+                          (pump 4)
+                          (let ((th (active-theme)))
+                            (multiple-value-bind (cx cy cw ch) (frame-content-geometry th 600 400)
+                              (declare (ignore cx cw ch))
+                              (check "Borderless Litho mode reclaims top titlebar height (cy = fw = 2)"
+                                     (and (not (generix.theme:show-window-titlebars-p))
+                                          (= cy (theme-frame-border-w th))
+                                          (= 2 (generix.tier1:engine-foreign-inset-top eng)))))
+                            (when capture-p
+                              (capture-session-png sess "build/litho-borderless-demo.png")
+                              (check "wlroots capture Borderless Litho desktop"
+                                     (probe-file "build/litho-borderless-demo.png"))))
+                          ;; Restore titlebars and verify BSP shade space reclamation visually
+                          (setf (generix.protocol:setting-value :show-window-titlebars :by :test) t)
+                          (pump 4)
+                          (check "Re-enabling :show-window-titlebars restores titlebar insets"
+                                 (and (generix.theme:show-window-titlebars-p)
+                                      (= 31 (generix.tier1:engine-foreign-inset-top eng))))
+                          (let* ((tiled (remove-if #'generix.tier1:surface-entry-floating-p
+                                                   (generix.tier1:engine-list-active-surfaces eng))))
+                            (check "BSP workspace has >= 2 tiled windows for shade reclamation check"
+                                   (>= (length tiled) 2))
+                            (let* ((w-a (first tiled))
+                                   (w-b (second tiled))
+                                   (orig-a (list (generix.tier1:surface-entry-x w-a)
+                                                 (generix.tier1:surface-entry-y w-a)
+                                                 (generix.tier1:surface-entry-width w-a)
+                                                 (generix.tier1:surface-entry-height w-a)))
+                                   (orig-b (list (generix.tier1:surface-entry-x w-b)
+                                                 (generix.tier1:surface-entry-y w-b)
+                                                 (generix.tier1:surface-entry-width w-b)
+                                                 (generix.tier1:surface-entry-height w-b)))
+                                   (orig-area-b (* (third orig-b) (fourth orig-b))))
+                              (generix.protocol:invoke-command 'generix.session::toggle-shade-window w-a)
+                              (pump 4)
+                              (let ((new-area-b (* (generix.tier1:surface-entry-width w-b)
+                                                   (generix.tier1:surface-entry-height w-b))))
+                                (check "Shading a tiled BSP window lets sibling reclaim freed space"
+                                       (and (generix.tier1:surface-shaded-p w-a)
+                                            (> new-area-b orig-area-b))))
+                              (when capture-p
+                                (capture-session-png sess "build/litho-bsp-shaded-demo.png")
+                                (check "wlroots capture BSP shaded space reclamation"
+                                       (probe-file "build/litho-bsp-shaded-demo.png")))
+                              (generix.protocol:invoke-command 'generix.session::toggle-shade-window w-a)
+                              (pump 4)
+                              (check "Unshading restores exact original BSP window rectangles"
+                                     (and (not (generix.tier1:surface-shaded-p w-a))
+                                          (equal orig-a (list (generix.tier1:surface-entry-x w-a)
+                                                              (generix.tier1:surface-entry-y w-a)
+                                                              (generix.tier1:surface-entry-width w-a)
+                                                              (generix.tier1:surface-entry-height w-a)))
+                                          (equal orig-b (list (generix.tier1:surface-entry-x w-b)
+                                                              (generix.tier1:surface-entry-y w-b)
+                                                              (generix.tier1:surface-entry-width w-b)
+                                                              (generix.tier1:surface-entry-height w-b))))))))
+                     (setf (generix.protocol:setting-value :show-window-titlebars :by :test) t)
+                     (when extra-win
+                       (generix.protocol:invoke-command 'generix.session::close-window
+                                                        (generix.windows:window-entry extra-win)))
+                     (pump 4)))
+
                  ;; Verify toast dismissal clears *toast-hit-boxes* & 0 B steady-state idle under :litho-stone
                  (switch-theme :litho-stone)
                  (generix.notifications:push-notification :summary "transient" :body "dismiss me")

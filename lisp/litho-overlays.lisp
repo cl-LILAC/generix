@@ -1083,7 +1083,9 @@ Returns (VALUES CARD-W CARD-H TITLE-FIT BODY-LINES SHORTCUT-FIT ACCENT-KW)."
                                       :border-rgba +xray-cyan+
                                       :border-w 1.0f0)
               ;; Subtle inner titlebar separator + content-rect outline
-              (unless (or (surface-shaded-p e) (surface-client-decorated-p e))
+              (unless (or (surface-shaded-p e)
+                          (surface-client-decorated-p e)
+                          (not (generix.theme:show-window-titlebars-p)))
                 (let* ((th-px (if (eq (surface-entry-kind e) :foreign)
                                   (if (> foreign-top 0) foreign-top default-title-h)
                                   default-title-h))
@@ -1367,7 +1369,9 @@ STRICT 0 B GC FAST PATH when all overlays are inactive and idle."
                   (oh (max 64 (if out (output-entry-height out) (engine-output-height eng))))
                   (sfp (%clamped-scale-fp out))
                   (sig (%compute-xray-signature eng)))
-             (setf *xray-titlebar-h* (theme-titlebar-h (active-theme)))
+             (setf *xray-titlebar-h* (if (generix.theme:show-window-titlebars-p)
+                                         (theme-titlebar-h (active-theme))
+                                         0))
              (multiple-value-bind (xc xtex recreated-p)
                  (%ensure-overlay-surface backend *xray-canvas* *xray-tex* ow oh sfp)
                (when recreated-p

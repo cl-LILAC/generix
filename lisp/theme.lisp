@@ -611,12 +611,34 @@ with guaranteed contrast on SURFACE (:well, :chrome, or :active)."
 ;;; 4. Unified 5px Motif Window Frame Decorator (Native Panes + Wayland SSD!)
 ;;; ---------------------------------------------------------------------------
 
+(defvar *show-window-titlebars* t
+  "When NIL, hide window management/decorator titlebars globally across all windows.")
+
+(defvar *force-draw-window-titlebar* nil
+  "Dynamically bound to T while painting or measuring a shaded window so its titlebar strip stays visible.")
+
+(defun show-window-titlebars-p ()
+  "Return non-NIL when window titlebars should be drawn (0 B GC)."
+  (or *force-draw-window-titlebar* *show-window-titlebars*))
+
+(defun set-show-window-titlebars (on-p)
+  "Toggle global window titlebar visibility and bump theme generation when changed."
+  (let ((next (not (null on-p))))
+    (unless (eq *show-window-titlebars* next)
+      (setf *show-window-titlebars* next)
+      (%bump-theme-generation))
+    *show-window-titlebars*))
+
 (defgeneric frame-content-geometry (theme width height)
   (:documentation "Return the content origin and extent shared by frame painting and input."))
 (defmethod frame-content-geometry ((theme motif-theme) width height)
-  (let ((inset (1+ (theme-frame-border-w theme))) (title (1+ (theme-titlebar-h theme))))
-    (values inset (+ inset title) (max 20 (- width (* 2 inset)))
-            (max 16 (- (max 20 (- height (* 2 inset))) title)))))
+  (let ((inset (1+ (theme-frame-border-w theme))))
+    (if (show-window-titlebars-p)
+        (let ((title (1+ (theme-titlebar-h theme))))
+          (values inset (+ inset title) (max 20 (- width (* 2 inset)))
+                  (max 16 (- (max 20 (- height (* 2 inset))) title))))
+        (values inset inset (max 20 (- width (* 2 inset)))
+                (max 16 (- height (* 2 inset)))))))
 
 (defparameter *hovered-window-bevel-ramp* (compute-bevel-ramp #xC8943EFF)
   "Cached amber bevel ramp used for hovered/probe-highlighted window frames.")
@@ -674,6 +696,11 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
     ;; 3) Inner 1px recessed cavity outline & chrome plate background
     (canvas-stroke-rect canvas fw fw (- w (* 2 fw)) (- h (* 2 fw)) 1 dark-line)
     (canvas-fill-rect canvas ix iy iw ih (bevel-ramp-base cr))
+
+    (unless (show-window-titlebars-p)
+      (multiple-value-bind (cx cy cw ch) (frame-content-geometry theme w h)
+        (return-from draw-window-frame
+          (values cx cy cw ch '(0 0 0 0) '(0 0 0 0) '(0 0 0 0) '(0 0 0 0)))))
 
     ;; 4) Motif Titlebar row (menu button | raised title bar | float gadget | close x)
     ;; Left window-menu button (`---` bar)
@@ -759,6 +786,17 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
 (defmethod draw-window-frame ((theme genera-beos-theme) canvas w h title
                               &key focused-p hovered-p (badge nil badge-p) (floating-p nil floating-state-p))
   (multiple-value-bind (cx cy cw ch) (frame-content-geometry theme w h)
+    (unless (show-window-titlebars-p)
+      (let* ((chrome (theme-chrome-ramp theme))
+             (body (bevel-ramp-base chrome))
+             (edge (bevel-ramp-lo chrome))
+             (accent (if (or focused-p hovered-p) #x68c5bdff #x526369ff)))
+        (canvas-fill-bevel-rect canvas 0 0 w h body (bevel-ramp-hi chrome) edge :bevel 1)
+        (when (or focused-p hovered-p)
+          (canvas-fill-rect canvas 1 1 (max 1 (- w 2)) 2 accent))
+        (canvas-fill-rect canvas cx cy cw ch body)
+        (return-from draw-window-frame
+          (values cx cy cw ch '(0 0 0 0) '(0 0 0 0) '(0 0 0 0) '(0 0 0 0)))))
     (let* ((external (and floating-state-p (not badge-p)))
            (chrome (theme-chrome-ramp theme)) (tab (theme-active-ramp theme))
            (body (bevel-ramp-base chrome)) (edge (bevel-ramp-lo chrome))
@@ -805,6 +843,19 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
 (defmethod draw-window-frame ((theme amiga-wb3-theme) canvas w h title
                               &key focused-p hovered-p (badge nil badge-p) (floating-p nil floating-state-p))
   (multiple-value-bind (cx cy cw ch) (frame-content-geometry theme w h)
+    (unless (show-window-titlebars-p)
+      (let* ((chrome (theme-chrome-ramp theme))
+             (active (theme-active-ramp theme))
+             (steel (bevel-ramp-base chrome))
+             (white (bevel-ramp-hi chrome))
+             (black (bevel-ramp-lo chrome))
+             (bar (if focused-p (bevel-ramp-base active) steel)))
+        (canvas-fill-bevel-rect canvas 0 0 w h steel white black :bevel 1)
+        (when focused-p
+          (canvas-fill-rect canvas 1 1 (max 1 (- w 2)) 2 bar))
+        (canvas-stroke-rect canvas (1- cx) (1- cy) (+ cw 2) (+ ch 2) 1 black)
+        (return-from draw-window-frame
+          (values cx cy cw ch '(0 0 0 0) '(0 0 0 0) '(0 0 0 0) '(0 0 0 0)))))
     (let* ((external (and floating-state-p (not badge-p)))
            (chrome (theme-chrome-ramp theme)) (active (theme-active-ramp theme))
            (steel (bevel-ramp-base chrome)) (white (bevel-ramp-hi chrome)) (black (bevel-ramp-lo chrome))
@@ -841,11 +892,15 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
       (values cx cy cw ch depth caption zoom close))))
 
 (defmethod frame-content-geometry ((theme litho-theme) width height)
-  (let ((fw (theme-frame-border-w theme))
-        (header-span (+ (theme-titlebar-h theme) 2)))
-    (values fw (+ fw header-span)
-            (max 20 (- width (* 2 fw)))
-            (max 16 (- (max 20 (- height (* 2 fw))) header-span)))))
+  (let ((fw (theme-frame-border-w theme)))
+    (if (show-window-titlebars-p)
+        (let ((header-span (+ (theme-titlebar-h theme) 2)))
+          (values fw (+ fw header-span)
+                  (max 20 (- width (* 2 fw)))
+                  (max 16 (- (max 20 (- height (* 2 fw))) header-span))))
+        (values fw fw
+                (max 20 (- width (* 2 fw)))
+                (max 16 (- height (* 2 fw)))))))
 
 (defmethod draw-window-frame ((theme litho-theme) canvas w h title
                               &key focused-p hovered-p badge floating-p)
@@ -875,7 +930,14 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
          (title-w (max 20 (- float-x title-x))))
     ;; 1) Flat chrome interior + crisp 2px outer ink border (zero Motif bevels or corner grooves)
     (canvas-fill-rect canvas ix iy iw ih chrome)
-    (canvas-stroke-rect canvas 0 0 w h fw rule-col)
+    (canvas-stroke-rect canvas 0 0 w h fw (if hovered-p (theme-signal-accent theme) rule-col))
+
+    (unless (show-window-titlebars-p)
+      (when (or focused-p hovered-p)
+        (canvas-fill-rect canvas 0 0 w fw (theme-signal-accent theme)))
+      (multiple-value-bind (cx cy cw ch) (frame-content-geometry theme w h)
+        (return-from draw-window-frame
+          (values cx cy cw ch '(0 0 0 0) '(0 0 0 0) '(0 0 0 0) '(0 0 0 0)))))
 
     ;; 2) Left 26px menu gadget (HiDPI-native physical-pixel vector bars) + 1px ink divider
     (generix.canvas:canvas-draw-window-glyph

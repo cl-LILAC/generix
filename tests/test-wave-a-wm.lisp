@@ -57,6 +57,24 @@
              (and (> (surface-entry-width a) width)
                   (eq a (engine-surface-at-point eng (1- (+ (surface-entry-x a) (surface-entry-width a)))
                                                   (1+ (surface-entry-y a)))))))
+    ;; Vertical-split and whole-subtree BSP shade space reclamation
+    (let ((orig-a (geometry a)) (orig-b (geometry b))
+          (orig-c (geometry c)) (orig-d (geometry d)))
+      (invoke-command 'toggle-shade-window a) (pump s)
+      (check "Vertical BSP split: shading top leaf expands bottom sibling vertically"
+             (and (surface-shaded-p a)
+                  (> (surface-entry-height b) (fourth orig-b))
+                  (= (surface-entry-width b) (third orig-b))))
+      (invoke-command 'toggle-shade-window b) (pump s)
+      (check "Nested BSP subtree: shading all leaves on left expands right subtree to full width"
+             (and (surface-shaded-p a) (surface-shaded-p b)
+                  (> (surface-entry-width c) (third orig-c))
+                  (> (surface-entry-width d) (third orig-d))))
+      (invoke-command 'toggle-shade-window b) (pump s)
+      (invoke-command 'toggle-shade-window a) (pump s)
+      (check "Unshading nested BSP leaves restores all 4 exact rectangles"
+             (and (equal orig-a (geometry a)) (equal orig-b (geometry b))
+                  (equal orig-c (geometry c)) (equal orig-d (geometry d)))))
     (invoke-command 'switch-activity :web)
     (engine-set-layout-mode eng :monocle)
     (invoke-command 'switch-activity :dev)
@@ -108,6 +126,48 @@
     (check "Committing a background candidate changes activity"
            (and (eq :web (engine-active-activity eng)) (= (surface-entry-id d) (engine-focused-surface-id eng))))
     (invoke-command 'switch-activity :dev) (pump s)
+    ;; BSP shading space reclamation (horizontal + vertical splits) & exact restore on unshade
+    (let* ((orig-b (geometry b))
+           (orig-c (geometry c)))
+      (invoke-command 'toggle-shade-window b) (pump s)
+      (check "Shading a tiled BSP window shrinks it to a bar and expands its sibling"
+             (and (surface-shaded-p b)
+                  (<= (surface-entry-height b) (surface-visible-height b))
+                  (> (* (surface-entry-width c) (surface-entry-height c))
+                     (* (third orig-c) (fourth orig-c)))
+                  (>= (surface-entry-width c) (+ (third orig-b) (third orig-c)))))
+      (invoke-command 'toggle-shade-window b) (pump s)
+      (check "Unshading a tiled BSP window restores exact original sibling geometries"
+             (and (not (surface-shaded-p b))
+                  (equal orig-b (geometry b))
+                  (equal orig-c (geometry c)))))
+    ;; Global :show-window-titlebars NIL hides titlebar chrome & hit-boxes while preserving shaded strips
+    (unwind-protect
+         (progn
+           (setf (generix.protocol:setting-value :show-window-titlebars :by :test) nil)
+           (pump s)
+           (let* ((nw (surface-entry-peer b))
+                  (boxes (and nw (generix.windows:native-window-hit-boxes nw))))
+             (check "Hiding titlebars globally removes native [MENU]/[FLOAT]/[CLOSE] boxes and shrinks foreign top inset"
+                    (and (not (generix.theme:show-window-titlebars-p))
+                         (= (engine-foreign-inset-top eng) (1+ (generix.theme:theme-frame-border-w (generix.theme:active-theme))))
+                         (not (some (lambda (bx) (member (generix.windows::presentation-box-label bx)
+                                                         '("[MENU]" "[FLOAT]" "[CLOSE]") :test #'string=))
+                                    boxes)))))
+           ;; Shaded window still has full clickable titlebar height when titlebars are globally hidden
+           (check "Shaded floating window retains full visible titlebar height even when titlebars are globally hidden"
+                  (and (surface-shaded-p a)
+                       (>= (surface-visible-height a) 24)))
+           (click s 220 96) (click s 220 96)
+           (check "Double click still unshades a shaded window while global titlebars are hidden"
+                  (not (surface-shaded-p a)))
+           (click s 220 96) (click s 220 96)
+           (check "Double click on borderless window body does NOT spuriously shade it"
+                  (not (surface-shaded-p a)))
+           ;; Re-shade a so the subsequent allocation gate tests the shaded-window path too
+           (invoke-command 'toggle-shade-window a) (pump s))
+      (setf (generix.protocol:setting-value :show-window-titlebars :by :test) t)
+      (pump s))
     (allocation-gate "Forced BSP frame with a shaded window" (lambda () (engine-tick eng :force-commit t)))
     (allocation-gate "Full idle session-step" (lambda () (pump s)))))
 

@@ -14,6 +14,8 @@
   "When to show automatic live object-inspection Hover Peek cards (:xray-only, :always, or :off).")
 (define-setting :litho-show-wholine boolean nil
   "Show the 24px Genera mouse-documentation Wholine under the Litho Plinth (NIL = sleek 40px Plinth).")
+(define-setting :show-window-titlebars boolean t
+  "Show window titlebars and decorator bars at the top of windows (NIL hides titlebars globally).")
 
 ;; Normalize legacy values at the public SETF place before validation. The
 ;; registry, its observers and the Studio all see the canonical three choices.

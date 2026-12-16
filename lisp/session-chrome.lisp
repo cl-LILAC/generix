@@ -1305,7 +1305,8 @@ and any open pop-up subpanel drawer."
                       (surface-entry-chrome-texture-id entry) ctex
                       (surface-entry-chrome-w entry) w
                       (surface-entry-chrome-h entry) h))
-              (let ((sid (surface-entry-id entry)))
+              (let ((sid (surface-entry-id entry))
+                    (generix.theme:*force-draw-window-titlebar* (surface-shaded-p entry)))
                 (multiple-value-bind (cx cy cw ch menu title zoom close)
                     (draw-window-frame th c w (max 48 (surface-entry-height entry))
                                    (let ((ttl (surface-entry-title entry)))
@@ -1314,7 +1315,9 @@ and any open pop-up subpanel drawer."
                                    :hovered-p (= sid hl-id)
                                    :floating-p (surface-entry-floating-p entry))
                   (declare (ignore cx cy cw ch title))
-                  (setf (getf (surface-entry-ext entry) :gadgets) (list menu zoom close)))
+                  (setf (getf (surface-entry-ext entry) :gadgets)
+                        (when (generix.theme:show-window-titlebars-p)
+                          (list menu zoom close))))
                 (upload-overlay-surface backend ctex c)
                 (setf (surface-entry-chrome-dirty-p entry) nil
                       changed t)))))))

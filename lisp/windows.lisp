@@ -362,23 +362,26 @@ has NOT been closed or recycled by another window (foreign or native)."
             (pane-ctx-pad pane) (+ cx 6)
             (pane-ctx-cursor-y pane) (+ cy 5))
       ;; The session owns the transient action menu for this window.
-      (%pane-record-box pane (first menu-r) (second menu-r) (third menu-r) (fourth menu-r)
-                        entry 'desktop-window "[MENU]"
-                        (lambda (hh e)
-                          (declare (ignore hh e))
-                          (invoke-command 'generix.session::open-window-menu entry)))
+      (when (and (> (third menu-r) 0) (> (fourth menu-r) 0))
+        (%pane-record-box pane (first menu-r) (second menu-r) (third menu-r) (fourth menu-r)
+                          entry 'desktop-window "[MENU]"
+                          (lambda (hh e)
+                            (declare (ignore hh e))
+                            (invoke-command 'generix.session::open-window-menu entry))))
       ;; Float / Tile toggle gadget (`[]`)
-      (%pane-record-box pane (first float-r) (second float-r) (third float-r) (fourth float-r)
-                        entry 'desktop-window "[FLOAT]"
-                        (lambda (hh e)
-                          (declare (ignore hh e))
-                          (invoke-command 'toggle-floating entry)))
+      (when (and (> (third float-r) 0) (> (fourth float-r) 0))
+        (%pane-record-box pane (first float-r) (second float-r) (third float-r) (fourth float-r)
+                          entry 'desktop-window "[FLOAT]"
+                          (lambda (hh e)
+                            (declare (ignore hh e))
+                            (invoke-command 'toggle-floating entry))))
       ;; Close gadget (`x`)
-      (%pane-record-box pane (first close-r) (second close-r) (third close-r) (fourth close-r)
-                        win 'presentation-object "[CLOSE]"
-                        (lambda (hh e)
-                          (declare (ignore hh))
-                          (window-close-request win e))))))
+      (when (and (> (third close-r) 0) (> (fourth close-r) 0))
+        (%pane-record-box pane (first close-r) (second close-r) (third close-r) (fourth close-r)
+                          win 'presentation-object "[CLOSE]"
+                          (lambda (hh e)
+                            (declare (ignore hh))
+                            (window-close-request win e)))))))
 
 (defun pane-divider (pane &optional rgba)
   (declare (ignore rgba))

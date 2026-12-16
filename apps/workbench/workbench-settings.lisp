@@ -694,6 +694,17 @@
                                                     "Live desktop themes, Chroma Lithograph, chrome finish, springs & audio"))
                             (%build-theme-choice-rows app)
                             (list
+                             (%setting-row "Window Titlebars"
+                               (%choice-btn app :set-window-titlebars-show "Show"
+                                            (lambda () (not (null (%safe-setting-value :show-window-titlebars t))))
+                                            (lambda () (%safe-set-setting-value :show-window-titlebars t))
+                                            "Show top window titlebars and decorator buttons on all windows"
+                                            "Show window management titlebars and decorator buttons at the top of every window.")
+                               (%choice-btn app :set-window-titlebars-hide "Hide"
+                                            (lambda () (not (%safe-setting-value :show-window-titlebars t)))
+                                            (lambda () (%safe-set-setting-value :show-window-titlebars nil))
+                                            "Hide window titlebars globally for a borderless tiled workspace"
+                                            "Hide top window titlebars globally across all windows while keeping crisp outer frames (shaded windows retain their strip)."))
                              (%setting-row "Bottom Wholine"
                                (%choice-btn app :set-litho-wholine-off "Off (40px)"
                                             (lambda () (not (%safe-setting-value :litho-show-wholine nil)))

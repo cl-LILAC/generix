@@ -531,6 +531,10 @@
    #:theme-backdrop-contrast
    #:frame-content-geometry
    #:draw-window-frame
+   #:*show-window-titlebars*
+   #:*force-draw-window-titlebar*
+   #:show-window-titlebars-p
+   #:set-show-window-titlebars
    #:render-backdrop-canvas
    #:describe-pointer-actions
    ;; Parametric color ramp math

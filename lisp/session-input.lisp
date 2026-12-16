@@ -1014,6 +1014,7 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
                           (let* ((nw (surface-entry-peer surf))
                                  (box (native-window-hit-test nw a b))
                                  (on-titlebar-p (and (null box)
+                                                     (generix.theme:show-window-titlebars-p)
                                                      (/= (engine-fullscreen-surface-id eng) new-foc)
                                                      (< (- (floor b) (surface-entry-y surf))
                                                         (nth-value 1 (frame-content-geometry
@@ -1048,8 +1049,11 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
                           (let* ((lx (- (truncate a) (surface-entry-x surf)))
                                  (ly (- (truncate b) (surface-entry-y surf)))
                                  (title-p (and (/= (engine-fullscreen-surface-id eng) new-foc)
-                                               (or (surface-shaded-p surf) (not (surface-client-decorated-p surf)))
-                                               (< ly (engine-foreign-inset-top eng))))
+                                               (or (and (surface-shaded-p surf)
+                                                        (< ly (surface-visible-height surf)))
+                                                   (and (generix.theme:show-window-titlebars-p)
+                                                        (not (surface-client-decorated-p surf))
+                                                        (< ly (engine-foreign-inset-top eng))))))
                                  (gadget (and title-p (frame-gadget-at surf lx ly))))
                             ;; Unfocus native Listener prompt when clicking a Wayland client
                             (%disarm-key-repeat session)
