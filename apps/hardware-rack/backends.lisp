@@ -822,13 +822,21 @@ so active '>' rows, embedded spaces in SSIDs, security modes, and signal bars/dB
           (list :installed-p t :running-p running :ip ip :hostname hostname :exit-node exit-node)))))
 
 (defun property-value (text key)
-  (loop for raw in (lines text) for field = (trim (strip-ansi-escapes raw))
-        when (uiop:string-prefix-p key field)
+  (loop for raw in (lines text)
+        for cleaned = (trim (strip-ansi-escapes raw))
+        ;; `iwctl device <dev> show` prefixes settable properties with a leading `*` column.
+        for field = (if (and cleaned (uiop:string-prefix-p "*" cleaned))
+                        (trim (subseq cleaned 1))
+                        cleaned)
+        when (and field (uiop:string-prefix-p key field)
+                  (or (= (length field) (length key))
+                      (char= #\: (char key (1- (length key))))
+                      (whitespace-char-p (char field (length key)))))
           return (trim (subseq field (length key)))))
 
 (defun radio-state (value)
-  (cond ((member value '("enabled" "yes" "on") :test #'equal) t)
-        ((member value '("disabled" "no" "off") :test #'equal) nil)
+  (cond ((member value '("enabled" "yes" "on") :test #'equalp) t)
+        ((member value '("disabled" "no" "off") :test #'equalp) nil)
         (t :unavailable)))
 
 (defun bt-address-p (text)
@@ -895,21 +903,30 @@ so active '>' rows, embedded spaces in SSIDs, security modes, and signal bars/dB
                             :network (when active (interface-ssid active))
                             :security (when active (interface-security active)))))))
         (adapter
-         (setf networks (parse-iwctl (run b "iwctl" "station" adapter "get-networks") adapter)
-               known (parse-iwctl-known-networks (run b "iwctl" "known-networks" "list") adapter)
-               station (parse-iwctl-station-show (run b "iwctl" "station" adapter "show") adapter))))
+         (let ((dbm-raw (run b "iwctl" "station" adapter "get-networks" "rssi-dbms")))
+           (setf networks (or (and dbm-raw (parse-iwctl dbm-raw adapter))
+                              (parse-iwctl (run b "iwctl" "station" adapter "get-networks") adapter))
+                 known (parse-iwctl-known-networks (run b "iwctl" "known-networks" "list") adapter)
+                 station (parse-iwctl-station-show (run b "iwctl" "station" adapter "show") adapter)))))
       (dolist (n networks)
         (when (find (interface-ssid n) known :key #'interface-ssid :test #'equal)
-          (setf (interface-known-p n) t)))
-      (when (and adapter (or (null station) (null (wifi-station-ip station))))
-        (let ((ip (parse-ip-addr-ipv4 (run b "ip" "-4" "-o" "addr" "show" "dev" adapter))))
-          (when ip
-            (if station
-                (setf (wifi-station-ip station) ip)
-                (setf station (make-wifi-station-info :adapter adapter :state "connected" :ip ip)))
-            (when wifi (setf (interface-ip wifi) ip))))))
+          (setf (interface-known-p n) t))))
+    ;; Populate IPv4 for all connected links (wired and wireless), even when iwctl/nmcli is absent.
     (when (and wifi station (wifi-station-ip station))
       (setf (interface-ip wifi) (wifi-station-ip station)))
+    (dolist (link links)
+      (when (and (connected-p link) (null (interface-ip link)))
+        (let ((ip (parse-ip-addr-ipv4 (run b "ip" "-4" "-o" "addr" "show" "dev" (interface-name link)))))
+          (when ip
+            (setf (interface-ip link) ip)))))
+    (when (and (eq t wireless) adapter (or (null station) (null (wifi-station-ip station))))
+      (let ((ip (or (and wifi (interface-ip wifi))
+                    (parse-ip-addr-ipv4 (run b "ip" "-4" "-o" "addr" "show" "dev" adapter)))))
+        (when ip
+          (if station
+              (setf (wifi-station-ip station) ip)
+              (setf station (make-wifi-station-info :adapter adapter :state "connected" :ip ip)))
+          (when wifi (setf (interface-ip wifi) ip)))))
     (make-rack-state
      :links links :wifi wireless :bluetooth bt
      :networks networks
@@ -1005,8 +1022,8 @@ so active '>' rows, embedded spaces in SSIDs, security modes, and signal bars/dB
                     (run b "nmcli" "-w" "7" "device" "wifi" "connect" ssid "ifname" adapter)
                     (run b "nmcli" "device" "disconnect" adapter)))
         (:iwctl (if connected
-                    (run b "iwctl" "station" adapter "connect" ssid)
-                    (run b "iwctl" "station" adapter "disconnect")))))))
+                    (run b "iwctl" "--dont-ask" "station" adapter "connect" ssid)
+                    (run b "iwctl" "--dont-ask" "station" adapter "disconnect")))))))
 
 ;;; Removable storage via lsblk -J and udisksctl.
 (defun json-bool-p (v)
