@@ -1537,7 +1537,9 @@ the first buffer with something to review."
                          (and (or shown
                                   (terminal-shown-p app)
                                   (and (compact-chrome-p app) (not (eql tab-idx 2))))
-                              (null (side2-open-prompts))))))
+                              (null (side2-open-prompts))
+                              (not (and (fboundp 'side2-has-unviewed-question-p)
+                                        (funcall 'side2-has-unviewed-question-p app)))))))
       (unless (eq collapse (and (split-collapsed-p right) t))
         (setf (split-collapsed-p right) collapse)
         (ui-repair-root (ui-root-of right))))

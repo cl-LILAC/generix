@@ -6129,8 +6129,8 @@ hunks, one that a second Generix image accepts and one it refuses."
                       (eq :pty (mc:side2-terminal-view-mode *app*)))))
              ;; 11b. Switch back to t1 in :chat mode and click Jump to Terminal button on the card!
              (setf (mc::term-choice *app*) t1)
-             (mc::refresh-terminal *app*)
              (mc:set-side2-terminal-view-mode *app* :chat)
+             (mc::refresh *app*)
              (pump 2)
              (dismiss-notification :all)
              (let ((jump-btn (find-id '(:jump-blocked 2))))

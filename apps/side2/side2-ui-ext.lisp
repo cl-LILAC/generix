@@ -1113,6 +1113,19 @@ Uses :CRITICAL urgency and \"~A asks\" summary for screen:question / Question de
        :timeout-ms (if question-p 12000 9000)
        :action-fn action))))
 
+(defun side2-has-unviewed-question-p (app)
+  "True when any live :BLOCKED question agent (screen:question / Question detail)
+is waiting and APP is not already viewing its terminal in PTY mode."
+  (let* ((tv (and app (widget app :terminal-view)))
+         (viewed-term (and (terminal-shown-p app)
+                           (eq (term-view-mode app) :pty)
+                           tv (term-terminal tv))))
+    (some (lambda (a)
+            (and (eq (side2-agent-state a) :blocked)
+                 (side2-agent-question-p a)
+                 (not (eq viewed-term (side2-agent-terminal a)))))
+          (side2-all-agents))))
+
 (defun side2-blocked-agents-for-card ()
   "Return live :BLOCKED agents (questions first) for the Side2 waiting-agent card."
   (let ((blocked (remove-if-not (lambda (a) (eq (side2-agent-state a) :blocked))
