@@ -365,11 +365,29 @@ An ABI 4 shim still loads cleanly with transcript features gated off.")
   (frame sb-sys:system-area-pointer) (len sb-alien:unsigned-int)
   (out sb-sys:system-area-pointer) (cap sb-alien:unsigned-int))
 
-(declaim (type (or null sb-sys:system-area-pointer) *pending-sap* *term-serial-sap*))
+(declaim (type (or null sb-sys:system-area-pointer) *pending-sap* *term-serial-sap* *grid-serial-sap*))
 (defvar *pending-sap* nil
   "Address of the shim's atomic count of unread events, or NIL without the shim.")
 (defvar *term-serial-sap* nil
   "Address of the shim's terminal change counter, or NIL without a terminal-capable shim.")
+(defvar *grid-serial-sap* nil
+  "Address of the standalone C ABI grid adapter's change counter, or NIL when not loaded.")
+(defvar *cl-side2-endpoints* nil
+  "Active SIDE2-CL-ENDPOINT instances polled on the compositor thread.")
+
+(declaim (ftype (function (t) boolean) side2-cl-endpoint-p side2-cl-terminal-p)
+         (ftype (function () t) %poll-cl-side2-endpoints)
+         (ftype (function (&key (:socket-path t) (:name t) (:endpoint t) (:transport t)
+                                (:protocol t) (:binary-frames-p t)) t)
+                %connect-cl-side2-endpoint)
+         (ftype (function (t) t) %disconnect-cl-side2-endpoint %cl-attach-terminal %cl-detach-terminal
+                %cl-terminal-grid %cl-terminal-frames side2-grid-info)
+         (ftype (function (t) (values fixnum fixnum fixnum fixnum fixnum)) %cl-terminal-geometry)
+         (ftype (function (t t t t t t t t) t) %cl-paint-terminal)
+         (ftype (function (t t) t) side2-grid-read-text %cl-send-terminal-text %cl-clear-terminal-flags)
+         (ftype (function (t t &optional t) t) side2-grid-scroll)
+         (ftype (function (t t t) t) side2-grid-read-cell %cl-paste-to-terminal %cl-send-prompt-answer)
+         (ftype (function (t t t t) t) %cl-send-terminal-key %cl-claim-terminal-size))
 (defvar *library-loaded* nil)
 (defvar *library-problem* "side2 client library not loaded"
   "Why the shim is unavailable, for display.")
@@ -715,8 +733,10 @@ belongs to the editor the user is actually typing in."
    (exit-status :initform -1 :accessor side2-terminal-exit-status)
    (attention :initform nil :accessor side2-terminal-attention-p)
    (unread :initform nil :accessor side2-terminal-unread-p)
-   ;; True while the shim keeps this terminal's screen (section 5b).
+   ;; True while the shim or C ABI grid adapter keeps this terminal's screen (section 5b).
    (attached :initform nil :accessor side2-terminal-attached-p)
+   ;; side2.v2 lifecycle state: :active, :exited, :detached, or :removed.
+   (lifecycle :initform :active :accessor side2-terminal-lifecycle)
    ;; Last protocol pane_name observed for this terminal across WorkspaceState updates.
    (last-pane-name :initform "" :accessor %terminal-last-pane-name)))
 
@@ -2156,6 +2176,8 @@ Activity pairing one comparison."
       (let ((count 0))
         (dolist (endpoint *endpoints*) (incf count (%drain-endpoint endpoint)))
         (setf changed (plusp count))))
+    (when *cl-side2-endpoints*
+      (when (%poll-cl-side2-endpoints) (setf changed t)))
     (when *forwarded-endpoints*
       (when (%tunnel-upkeep) (setf changed t)))
     (if *side2-sync-activities-p*
@@ -2167,12 +2189,26 @@ Activity pairing one comparison."
 ;;; 5. Connections and requests
 ;;; ---------------------------------------------------------------------------
 
-(defun side2-connect (&key (socket-path (default-socket-path)) (name "local") endpoint
-                        (backoff-min-ms 250) (backoff-max-ms 5000) probe)
+(defun side2-connect (&key (socket-path (default-socket-path) socket-path-p) (name "local") endpoint
+                        (backoff-min-ms 250) (backoff-max-ms 5000) probe
+                        backend transport (protocol :v2) (binary-frames-p t))
   "Start (or return) the connection to the side2d at SOCKET-PATH. The shim
 connects, validates the protocol revision, snapshots, and reconnects with
 bounded backoff on its own thread; watch ENDPOINT-STATE for progress.
-PROBE limits hydration to WorkspaceGet + AgentStatusList."
+PROBE limits hydration to WorkspaceGet + AgentStatusList.
+Pass :BACKEND :CL-SIDE2 (or set *SIDE2-BACKEND* / GENERIX_SIDE2_BACKEND=cl-side2)
+to use the opt-in pure-CL cl-side2 transport + thin C ABI grid/painter adapter."
+  (when (or (eq backend :cl-side2)
+            transport
+            (side2-cl-endpoint-p endpoint)
+            (and (null backend)
+                 (null endpoint)
+                 (fboundp 'side2-active-backend)
+                 (eq (side2-active-backend) :cl-side2)))
+    (return-from side2-connect
+      (%connect-cl-side2-endpoint :socket-path (when socket-path-p socket-path)
+                                  :name name :endpoint endpoint :transport transport
+                                  :protocol protocol :binary-frames-p binary-frames-p)))
   (let ((endpoint (or endpoint
                       (find-if (lambda (ep)
                                  (and (not (typep ep 'side2-fleet-endpoint))
@@ -2208,6 +2244,8 @@ PROBE limits hydration to WorkspaceGet + AgentStatusList."
   "Close ENDPOINT's connection and forget it. Its objects stay inspectable. A
 tunnel Generix runs for it is stopped. Any FleetMesh child endpoints bound
 through ENDPOINT are also closed."
+  (when (side2-cl-endpoint-p endpoint)
+    (return-from side2-disconnect (%disconnect-cl-side2-endpoint endpoint)))
   (when (typep endpoint 'side2-forwarded-endpoint) (%stop-tunnel endpoint))
   (unless (typep endpoint 'side2-fleet-endpoint)
     (dolist (child (copy-list (union *endpoints* *remote-hosts*)))
@@ -2259,6 +2297,9 @@ request was queued."
   (let* ((daemon (side2-object-daemon prompt))
          (endpoint (side2-daemon-endpoint daemon))
          (handle (and endpoint (endpoint-handle endpoint))))
+    (when (side2-cl-endpoint-p endpoint)
+      (return-from side2-send-prompt-answer
+        (%cl-send-prompt-answer prompt option-index continuation)))
     (cond
       ((not (and handle (side2-daemon-live-p daemon))) (values nil "side2d is not connected"))
       ((not (eq (side2-prompt-status prompt) :open)) (values nil "prompt is no longer open"))
@@ -2388,6 +2429,8 @@ true when the request was queued, else NIL and the reason."
           ((or (eq (side2-agent-state agent) :exited)
                (and terminal (not (side2-terminal-alive-p terminal))))
            (values nil "that terminal has exited"))
+          ((and terminal (side2-cl-terminal-p terminal))
+           (%cl-paste-to-terminal terminal text continuation))
           (t (%send (side2-object-daemon agent) continuation
                     (lambda (handle request)
                       (%terminal-paste handle request (side2-object-id agent) text)))))))
@@ -2420,20 +2463,22 @@ given, receives the SIDE2-BUFFER, or NIL and the reason."
 ;;; unless the user claims it with SIDE2-CLAIM-TERMINAL-SIZE.
 
 (defun side2-terminals-available-p ()
-  "True when the loaded shim has the terminal grid. An image that loaded an
-older shim keeps it until Generix restarts."
-  (and *library-loaded*
-       (or *term-serial-sap*
-           (and (sb-sys:find-foreign-symbol-address "generix_side2_paint_terminal")
-                (setf *term-serial-sap* (%term-serial-ptr))))
-       t))
+  "True when either the loaded shim or the standalone C ABI grid adapter has terminal grids."
+  (or (and *library-loaded*
+           (or *term-serial-sap*
+               (and (sb-sys:find-foreign-symbol-address "generix_side2_paint_terminal")
+                    (setf *term-serial-sap* (%term-serial-ptr))))
+           t)
+      (and (fboundp 'side2-grid-cabi-available-p)
+           (side2-grid-cabi-available-p))))
 
 (declaim (inline side2-terminal-serial))
 (defun side2-terminal-serial ()
   "A counter that moves whenever any attached terminal has something new to
-paint or report. One memory read: no foreign call and no allocation."
-  (let ((sap *term-serial-sap*))
-    (if sap (sb-sys:sap-ref-32 sap 0) 0)))
+paint or report. Reads atomic counters directly: no foreign call and no allocation."
+  (let ((s1 (let ((sap *term-serial-sap*)) (if sap (sb-sys:sap-ref-32 sap 0) 0)))
+        (s2 (let ((sap *grid-serial-sap*)) (if sap (sb-sys:sap-ref-32 sap 0) 0))))
+    (logand (+ s1 s2) #xffffffff)))
 
 (defun side2-set-wake-callback (function-address user-address &optional endpoint)
   "Have the shim call the C function at FUNCTION-ADDRESS with USER-ADDRESS
@@ -2460,6 +2505,8 @@ FUNCTION-ADDRESS clears it. Returns true when the shim took it."
   "Start receiving TERMINAL's screen as an observer. Read-only: the terminal
 keeps its size and nothing is typed. The shim attaches again after every
 reconnect. Returns true when attached, else NIL and the reason."
+  (when (side2-cl-terminal-p terminal)
+    (return-from side2-attach-terminal (%cl-attach-terminal terminal)))
   (let* ((endpoint (side2-daemon-endpoint (side2-object-daemon terminal)))
          (handle (and endpoint (endpoint-handle endpoint))))
     (cond ((not (side2-terminals-available-p))
@@ -2474,6 +2521,8 @@ reconnect. Returns true when attached, else NIL and the reason."
 
 (defun side2-detach-terminal (terminal)
   "Stop receiving TERMINAL's screen and free its grid."
+  (when (side2-cl-terminal-p terminal)
+    (return-from side2-detach-terminal (%cl-detach-terminal terminal)))
   (let ((handle (%terminal-handle terminal)))
     (when (side2-terminal-attached-p terminal)
       (setf (side2-terminal-attached-p terminal) nil)
@@ -2525,6 +2574,9 @@ the arrow and paging keys, function keys, and any of them with Ctrl, Alt or
 Shift. KEYSYM and MODS are what a key event carries. A key held down sends
 REPEAT. Returns true when the key was queued; NIL for a key that sends
 nothing (a bare modifier, say) or with the reason it could not be sent."
+  (when (side2-cl-terminal-p terminal)
+    (return-from side2-send-terminal-key
+      (%cl-send-terminal-key terminal keysym mods repeat)))
   (let* ((handle (%terminal-handle terminal))
          (key (ghostty-key keysym))
          (text (keysym-text keysym)))
@@ -2538,6 +2590,8 @@ nothing (a bare modifier, say) or with the reason it could not be sent."
 (defun side2-send-terminal-text (terminal text)
   "Send TEXT to TERMINAL's input as raw bytes, exactly as given: nothing is
 added and no key encoding applies. Returns true when it was queued."
+  (when (side2-cl-terminal-p terminal)
+    (return-from side2-send-terminal-text (%cl-send-terminal-text terminal text)))
   (let ((handle (%terminal-handle terminal))
         (octets (sb-ext:string-to-octets text :external-format :utf-8)))
     (cond ((null handle) (values nil "the terminal is not attached"))
@@ -2552,6 +2606,8 @@ added and no key encoding applies. Returns true when it was queued."
   "Paste TEXT into TERMINAL the way the side2 window pastes: bracketed when the
 program asked for it, and without pressing Enter."
   (let ((text (remove (code-char 0) text)))
+    (when (side2-cl-terminal-p terminal)
+      (return-from side2-paste-to-terminal (%cl-paste-to-terminal terminal text continuation)))
     (cond ((zerop (length text)) (values nil "there is nothing to paste"))
           ((not (side2-terminal-alive-p terminal)) (values nil "that terminal has exited"))
           (t (%send (side2-object-daemon terminal) continuation
@@ -2562,6 +2618,9 @@ program asked for it, and without pressing Enter."
   "Resize TERMINAL to COLUMNS by ROWS. Every side2 window showing it follows,
 so this is only for the user's explicit request; attaching never does it.
 Returns true when the request was queued, else NIL and the reason."
+  (when (side2-cl-terminal-p terminal)
+    (return-from side2-claim-terminal-size
+      (%cl-claim-terminal-size terminal columns rows continuation)))
   (let ((handle (%terminal-handle terminal)))
     (cond ((not (and (typep columns '(integer 2 512)) (typep rows '(integer 1 512))
                      (<= (* columns rows) 32768)))
@@ -2588,6 +2647,9 @@ Returns true when the request was queued, else NIL and the reason."
 :TOP for the oldest line. Returns the view's distance from the tail in lines
 as far as the history known so far allows; history the view needs, and a newer
 line count, are read from side2d in the background and the view follows."
+  (when (side2-cl-terminal-p terminal)
+    (let ((grid (%cl-terminal-grid terminal)))
+      (return-from side2-scroll-terminal (and grid (side2-grid-scroll grid how amount)))))
   (let ((handle (%terminal-handle terminal)))
     (when handle
       (let ((offset (%term-scroll handle (side2-object-id terminal)
@@ -2612,6 +2674,9 @@ visible style), :GENERATION, :HISTORY lines side2d reported, :OFFSET of the
 view above the tail, whether the history count is :HISTORY-KNOWN and a read
 is :HISTORY-WAITING, and the shim's :FRAMES, :FULL-FRAMES, :ROWS-UPDATED,
 :DIRTY-ROWS, :HISTORY-READS and :INPUT-ERRORS counters. NIL when not attached."
+  (when (side2-cl-terminal-p terminal)
+    (let ((grid (%cl-terminal-grid terminal)))
+      (return-from side2-terminal-info (and grid (side2-grid-info grid)))))
   (let ((handle (%terminal-handle terminal)) (sap (%terminal-scratch)))
     (when (and handle (zerop (%term-info handle (side2-object-id terminal) sap)))
       (flet ((u32 (offset) (sb-sys:sap-ref-32 sap offset))
@@ -2630,6 +2695,8 @@ is :HISTORY-WAITING, and the shim's :FRAMES, :FULL-FRAMES, :ROWS-UPDATED,
 (0 not attached, 1 attaching, 2 live, 3 missing, 4 stale), the view's offset
 above the tail and the history total. Allocates nothing, so a view may call
 it for every frame."
+  (when (side2-cl-terminal-p terminal)
+    (return-from side2-terminal-geometry (%cl-terminal-geometry terminal)))
   (let ((handle (%terminal-handle terminal)) (sap (%terminal-scratch)))
     (if (and handle (zerop (%term-info handle (side2-object-id terminal) sap)))
         (values (sb-sys:sap-ref-32 sap 4) (sb-sys:sap-ref-32 sap 8) (sb-sys:sap-ref-32 sap 0)
@@ -2640,6 +2707,8 @@ it for every frame."
 (defun side2-terminal-frames (terminal)
   "How many frames the shim has applied to the attached TERMINAL's grid, as a
 fixnum and without allocating."
+  (when (side2-cl-terminal-p terminal)
+    (return-from side2-terminal-frames (%cl-terminal-frames terminal)))
   (let ((handle (%terminal-handle terminal)) (sap (%terminal-scratch)))
     (if (and handle (zerop (%term-info handle (side2-object-id terminal) sap)))
         (ldb (byte 48 0) (sb-sys:sap-ref-64 sap 72))
@@ -2653,13 +2722,16 @@ fixnum and without allocating."
       (setf *side2-hidpi-view-scratch*
             (sb-alien:alien-sap (sb-alien:make-alien (sb-alien:unsigned 8) 160)))))
 
-(defun side2-paint-terminal (terminal pixels width height view full rectangle)
-  "Have the shim paint the attached TERMINAL into a premultiplied BGRA canvas.
+(defun side2-paint-terminal (terminal pixels width height view full rectangle &optional (view-id 0))
+  "Have the shim or C ABI grid adapter paint the attached TERMINAL into a premultiplied BGRA canvas.
 PIXELS, VIEW and RECTANGLE are addresses as integers: the canvas of WIDTH by
 HEIGHT pixels, a filled gx_term_view (see c/side2_shim.cpp) and four int32 that
 receive the painted x, y, width and height. With FULL every row is painted,
-otherwise only the rows that changed since they were last painted. Returns the
+otherwise only the rows that changed since VIEW-ID last painted. Returns the
 number of rows painted, or -1. Allocates nothing."
+  (when (side2-cl-terminal-p terminal)
+    (return-from side2-paint-terminal
+      (%cl-paint-terminal terminal pixels width height view full rectangle view-id)))
   (let ((handle (%terminal-handle terminal)))
     (unless handle
       (return-from side2-paint-terminal -1))
@@ -2717,6 +2789,9 @@ number of rows painted, or -1. Allocates nothing."
 (defun side2-terminal-row-text (terminal row)
   "The text of view row ROW of the attached TERMINAL, without trailing blanks,
 or NIL when there is no such row."
+  (when (side2-cl-terminal-p terminal)
+    (let ((grid (%cl-terminal-grid terminal)))
+      (return-from side2-terminal-row-text (and grid (side2-grid-read-text grid row)))))
   (let ((handle (%terminal-handle terminal)))
     (when handle
       (let ((length (%term-row-text handle (side2-object-id terminal) row (%terminal-scratch)
@@ -2727,6 +2802,9 @@ or NIL when there is no such row."
   "One view cell of the attached TERMINAL: its code point, foreground and
 background (each (tag . value): :DEFAULT, :PALETTE with an index or :RGB with
 #xRRGGBB) and a list of attributes. NIL when there is no such cell."
+  (when (side2-cl-terminal-p terminal)
+    (let ((grid (%cl-terminal-grid terminal)))
+      (return-from side2-terminal-cell (and grid (side2-grid-read-cell grid row column)))))
   (let ((handle (%terminal-handle terminal)) (sap (%terminal-scratch)))
     (when (and handle (zerop (%term-cell handle (side2-object-id terminal) row column sap)))
       (flet ((color (word)
@@ -3013,6 +3091,9 @@ CONTINUATION receives T and NIL on Ack, or NIL and a reason string on failure."
   "Send TerminalClearFlags for TERMINAL so side2d clears its attention/unread
 flags and broadcasts TerminalStatusUpdate{false, false} to all connected clients
 (including ws_bridge / cadrlet). Returns T when queued, else NIL and reason."
+  (when (side2-cl-terminal-p terminal)
+    (return-from side2-clear-terminal-flags
+      (%cl-clear-terminal-flags terminal continuation)))
   (let ((daemon (and (typep terminal 'side2-terminal) (side2-object-daemon terminal))))
     (cond ((null daemon)
            (%refuse continuation "not a side2 terminal"))

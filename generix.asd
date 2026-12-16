@@ -1,3 +1,28 @@
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (let* ((here (or *load-truename* *compile-file-truename*))
+         (root (when here (make-pathname :name nil :type nil :defaults here)))
+         (env-dir (uiop:getenv "CL_SIDE2_DIR"))
+         (candidates
+           (remove nil
+                   (list (when (and env-dir (plusp (length env-dir)))
+                           (merge-pathnames "cl-side2.asd"
+                                            (uiop:ensure-directory-pathname env-dir)))
+                         (when root
+                           (merge-pathnames "../cl-side2/cl-side2.asd" root))
+                         (merge-pathnames "Repos/lilac/cl-side2/cl-side2.asd"
+                                          (user-homedir-pathname))))))
+    (dolist (asd candidates)
+      (when (probe-file asd)
+        (handler-case
+            (progn
+              (asdf:load-asd (truename asd))
+              (asdf:load-system "cl-side2")
+              (pushnew :generix-cl-side2 *features*)
+              (return))
+          (error (e)
+            (warn "Optional cl-side2 at ~A failed to load (continuing with :shim fallback): ~A"
+                  asd e)))))))
+
 (asdf:defsystem "generix/base"
   :description "Generix core foundation: compositor, HAL, Motif/BeOS/Amiga themes, retained UI toolkit, editor/shell/terminal, Side2 client/UI, front panel, Workbench core, and desktop session"
   :version "0.1.0"
@@ -46,9 +71,10 @@
      (:file "terminal"           :pathname "lisp/terminal"           :depends-on ("ui-core"))
      (:file "palette"            :pathname "lisp/palette"            :depends-on ("ui-widgets" "editor"))
      (:file "settings"           :pathname "lisp/settings"           :depends-on ("ui-widgets"))
-     ;; Side2 passive client, front panel, extensible bar widgets, notifications
+     ;; Side2 passive client, optional cl-side2 backend, front panel, extensible bar widgets, notifications
      (:file "side2-client"       :pathname "apps/side2/side2-client" :depends-on ("windows"))
-     (:file "front-panel"        :pathname "lisp/front-panel"        :depends-on ("json" "async-jobs" "overlay" "apps" "editor" "settings" "side2-client"))
+     (:file "side2-cl-backend"   :pathname "apps/side2/side2-cl-backend" :depends-on ("side2-client"))
+     (:file "front-panel"        :pathname "lisp/front-panel"        :depends-on ("json" "async-jobs" "overlay" "apps" "editor" "settings" "side2-client" "side2-cl-backend"))
      (:file "bar-widgets"        :pathname "lisp/bar-widgets"        :depends-on ("front-panel"))
      (:file "notifications"      :pathname "lisp/notifications"      :depends-on ("theme"))
      ;; Workbench core (evaluator, tour/inspector, handbook, studio shell) & Side2 Mission Control UI
@@ -56,7 +82,7 @@
      (:file "workbench-tour"     :pathname "apps/workbench/workbench-tour"     :depends-on ("apps" "editor" "settings" "workbench-eval"))
      (:file "workbench-handbook" :pathname "apps/workbench/workbench-handbook" :depends-on ("ui-widgets"))
      (:file "workbench"          :pathname "apps/workbench/workbench"          :depends-on ("sound" "motion" "shell" "workbench-tour" "workbench-handbook"))
-     (:file "side2-ui"           :pathname "apps/side2/side2-ui"               :depends-on ("json" "ui-widgets" "side2-client" "notifications" "workbench-eval"))
+     (:file "side2-ui"           :pathname "apps/side2/side2-ui"               :depends-on ("json" "ui-widgets" "side2-client" "side2-cl-backend" "notifications" "workbench-eval"))
      (:file "side2-ui-ext"       :pathname "apps/side2/side2-ui-ext"           :depends-on ("side2-ui"))
      (:file "side2-chat-ui"      :pathname "apps/side2/side2-chat-ui"          :depends-on ("side2-ui-ext"))
      (:file "side2-dialogs"      :pathname "apps/side2/side2-dialogs"          :depends-on ("side2-chat-ui"))

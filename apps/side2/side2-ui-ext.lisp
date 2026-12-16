@@ -830,6 +830,21 @@ with error surfacing and large-transcript backfill / tail-skip catch-up."
                (chat-watch-daemon app) daemon)
          (clear-chat-messages app)
          (cond
+           ((side2-transcript-stream-available-p daemon)
+            (setf (chat-status-text app) "TranscriptStream (side2.v2)")
+            (let ((cached (side2-terminal-transcript-entries terminal)))
+              (when (and cached (fboundp 'apply-transcript-stream-entries))
+                (funcall 'apply-transcript-stream-entries app cached)))
+            (refresh-chat-ui app)
+            (side2-register-transcript-stream-listener
+             app
+             (lambda (ep ev)
+               (when (and (%chat-watch-active-p app tok)
+                          (eq ep (side2-daemon-endpoint daemon))
+                          (eql (getf ev :session-id) (side2-object-id terminal))
+                          (fboundp 'apply-transcript-stream-entries))
+                 (funcall 'apply-transcript-stream-entries app (getf ev :entries)))))
+            (side2-transcript-subscribe terminal))
            ((not (side2-transcript-available-p))
             (setf (chat-status-text app)
                   "Transcript streaming requires ABI 5 side2 shim — switch to PTY or rebuild libgenerix_side2.so")

@@ -1746,8 +1746,12 @@ reviewer wrote, and the sandbox verdict if there is a current one."
 (defconstant +tk-shown-rows+ 18)
 (defconstant +tk-size+ 19)
 
+(defvar *next-terminal-view-id* 0
+  "Monotonic per-widget view identifier for independent per-view terminal damage tracking.")
+
 (defclass ui-side2-terminal (ui-node)
   ((terminal :initform nil :accessor term-terminal)
+   (view-id :initform (incf *next-terminal-view-id*) :reader term-view-id)
    ;; Foreign: a gx_term_view, then the four int32 of the painted rectangle.
    (view :initform nil :accessor term-view)
    (canvas :initform nil :accessor term-canvas)
@@ -1789,6 +1793,8 @@ Shift+PageUp/PageDown move through scrollback, and typing returns to the live ta
 
 (defmethod (setf term-terminal) :before (value (node ui-side2-terminal))
   (unless (eq value (term-terminal node))
+    (when (term-terminal node)
+      (side2-release-terminal-view (term-terminal node) (term-view-id node)))
     (setf (term-sel-active node) nil
           (term-sel-dragging node) nil
           (term-click-streak node) 0)))
@@ -1804,6 +1810,8 @@ Shift+PageUp/PageDown move through scrollback, and typing returns to the live ta
              (sb-alien:make-alien (sb-alien:unsigned 8) (+ +term-view-bytes+ 16))))))
 
 (defun release-terminal-view (node)
+  (when (term-terminal node)
+    (side2-release-terminal-view (term-terminal node) (term-view-id node)))
   (let ((sap (shiftf (term-view node) nil)))
     (when sap (sb-alien:free-alien (sb-alien:sap-alien sap (* (sb-alien:unsigned 8))))))
   (setf (term-canvas node) nil (term-row-saps node) #())
@@ -2188,7 +2196,8 @@ terminal has a grid to paint."
                 (if (and (eq node (ui-focused-node root)) generix.ui::*window-focused-p*) 1 0))
           (side2-paint-terminal terminal (sb-sys:sap-int (canvas-sap canvas))
                                 (canvas-width canvas) (canvas-height canvas)
-                                (sb-sys:sap-int sap) t (+ (sb-sys:sap-int sap) +term-view-bytes+))
+                                (sb-sys:sap-int sap) t (+ (sb-sys:sap-int sap) +term-view-bytes+)
+                                (term-view-id node))
           (when (term-sel-active node)
             (%side2-paint-selection node canvas theme))
           ;; Between renders the damage is the whole grid area.
@@ -2230,7 +2239,8 @@ steady path allocates nothing."
                   (painted (side2-paint-terminal
                             terminal (sb-sys:sap-int (canvas-sap canvas))
                             (canvas-width canvas) (canvas-height canvas)
-                            address nil (+ address +term-view-bytes+))))
+                            address nil (+ address +term-view-bytes+)
+                            (term-view-id node))))
              (when (plusp painted)
                (let* ((x (sb-sys:signed-sap-ref-32 sap 160)) (y (sb-sys:signed-sap-ref-32 sap 164))
                       (w (sb-sys:signed-sap-ref-32 sap 168)) (h (sb-sys:signed-sap-ref-32 sap 172))
@@ -2739,7 +2749,10 @@ is :AUTO or NIL. When currently :AUTO, starts from 13px."
   (tool-diff nil)
   (tool-error-p nil)
   (turn-index nil)
-  (images nil))
+  (images nil)
+  (uid nil)
+  (rev 0)
+  (status nil))
 
 (defun extract-file-refs (text &optional base-dir)
   "Extract resolvable file[:line[:col]] references from TEXT.
@@ -3091,11 +3104,14 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
   "Stop any active transcript watch cleanly, sending TranscriptUnwatch if needed."
   (incf (chat-watch-token app))
   (side2-unregister-transcript-listener app)
+  (side2-unregister-transcript-stream-listener app)
   (let ((daemon (shiftf (chat-watch-daemon app) nil))
-        (path (shiftf (chat-watch-path app) nil)))
-    (setf (chat-watch-terminal app) nil
-          (chat-watch-offset app) 0
+        (path (shiftf (chat-watch-path app) nil))
+        (term (shiftf (chat-watch-terminal app) nil)))
+    (setf (chat-watch-offset app) 0
           (chat-pending-line app) "")
+    (when (and term daemon (side2-transcript-stream-available-p daemon))
+      (side2-transcript-unsubscribe term))
     (when (and daemon path (side2-daemon-live-p daemon) (side2-transcript-available-p))
       (side2-transcript-unwatch daemon path))))
 

@@ -87,6 +87,24 @@ if (( ! ${#make_vars[@]} )); then
     echo "==> Side2 checkout unavailable; companion libraries skipped."
 fi
 
+if [[ -n "${CL_SIDE2_DIR:-}" ]]; then
+    cl_side2_candidates=("${CL_SIDE2_DIR}")
+else
+    cl_side2_candidates=(
+        "${REPO_DIR}/../cl-side2"
+        "${HOME}/Repos/lilac/cl-side2"
+    )
+fi
+for candidate in "${cl_side2_candidates[@]}"; do
+    if [[ -n "$candidate" && -f "$candidate/cl-side2.asd" ]]; then
+        cl_side2_root="$(cd -- "$candidate" && pwd -P)"
+        mounts+=(-v "${cl_side2_root}:/cl-side2:ro")
+        make_vars+=(CL_SIDE2_DIR=/cl-side2)
+        echo "==> cl-side2 checkout mounted read-only: ${cl_side2_root} -> /cl-side2"
+        break
+    fi
+done
+
 echo "==> Building [${TARGETS[*]}] inside ${IMAGE_TAG}..."
 "$RUNTIME" run --rm \
     "${RUN_OPTS[@]}" \
@@ -110,3 +128,8 @@ if (( ${#make_vars[@]} )); then
         *) echo "==> Side2 client build was not requested by these targets." ;;
     esac
 fi
+case " ${TARGETS[*]} " in
+    *" all "*|*" side2-grid "*|*" test-side2 "*)
+        test -s "${REPO_DIR}/build/libgenerix_side2_grid.so"
+        echo "==> Side2 C ABI grid adapter built: build/libgenerix_side2_grid.so" ;;
+esac

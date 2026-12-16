@@ -27,7 +27,10 @@
           chat-composer-input
           *chat-input-max-lines*
           chat-composer-line-count
-          chat-composer-visual-lines))
+          chat-composer-visual-lines
+          project-transcript-stream-entry
+          project-transcript-stream-entries
+          apply-transcript-stream-entries))
 
 ;;; ===========================================================================
 ;;; Side2 Moshi-Inspired Chat View (apps/side2/side2-chat-ui.lisp)
@@ -2689,6 +2692,115 @@ Returns the new expanded state (T or NIL)."
       (ui-invalidate box :layout t))
     (when rail (ui-invalidate rail)))
   (refresh-moshi-chat-header app))
+
+;;; ---------------------------------------------------------------------------
+;;; 8a. Daemon-Side TranscriptStream Projection (side2.v2 monotonic rev upserts)
+;;; ---------------------------------------------------------------------------
+
+(defun %ts-entry-field (entry slot-name plist-key &optional default)
+  "Read field from either a cl-side2:side2-chat-entry CLOS object or a plist."
+  (cond
+    ((listp entry)
+     (getf entry plist-key default))
+    #+generix-cl-side2
+    ((typep entry 'cl-side2:side2-chat-entry)
+     (case slot-name
+       (:uid         (cl-side2:chat-entry-uid entry))
+       (:rev         (cl-side2:chat-entry-rev entry))
+       (:role        (cl-side2:chat-entry-role entry))
+       (:kind        (cl-side2:chat-entry-kind entry))
+       (:status      (cl-side2:chat-entry-status entry))
+       (:text        (cl-side2:chat-entry-text entry))
+       (:detail      (cl-side2:chat-entry-detail entry))
+       (:tool-name   (cl-side2:chat-entry-tool-name entry))
+       (:exit-code   (cl-side2:chat-entry-exit-code entry))
+       (:attachments (cl-side2:chat-entry-attachments entry))
+       (otherwise    default)))
+    (t default)))
+
+(defun %ts-role-keyword (role kind)
+  (let ((r (if (stringp role) (string-downcase role) ""))
+        (k (if (stringp kind) (string-downcase kind) "")))
+    (cond
+      ((or (string= r "tool") (string= k "tool") (string= k "tool_call")) :tool)
+      ((or (string= r "thinking") (string= r "reasoning") (string= k "thinking")) :thinking)
+      ((string= r "user") :user)
+      ((string= r "system") :system)
+      (t :assistant))))
+
+(defun %ts-status-keyword (status)
+  (let ((s (if (stringp status) (string-downcase status) "complete")))
+    (cond
+      ((string= s "running") :running)
+      ((or (string= s "failed") (string= s "error")) :failed)
+      ((string= s "interrupted") :interrupted)
+      (t :complete))))
+
+(defun project-transcript-stream-entry (entry &optional base-dir)
+  "Project one daemon-side TranscriptStream entry (cl-side2:side2-chat-entry or plist)
+into a CHAT-MESSAGE struct preserving UID, REV, STATUS, and tool RUNNING/DONE state."
+  (let* ((uid (%ts-entry-field entry :uid :uid ""))
+         (rev (or (%ts-entry-field entry :rev :rev 1) 1))
+         (role-kw (%ts-role-keyword (%ts-entry-field entry :role :role "")
+                                    (%ts-entry-field entry :kind :kind "")))
+         (status-kw (%ts-status-keyword (%ts-entry-field entry :status :status "complete")))
+         (text (or (%ts-entry-field entry :text :text "") ""))
+         (detail (or (%ts-entry-field entry :detail :detail "") ""))
+         (tool-name (or (%ts-entry-field entry :tool-name :tool-name "") ""))
+         (exit-code (%ts-entry-field entry :exit-code :exit-code nil))
+         (err-p (or (eq status-kw :failed)
+                    (and (integerp exit-code) (/= exit-code 0))))
+         (tool-p (eq role-kw :tool))
+         (tool-out (when (and tool-p (not (eq status-kw :running)) (plusp (length text)))
+                     text))
+         (refs (extract-file-refs (if tool-p detail text) base-dir)))
+    (make-chat-message :role role-kw
+                       :text (if tool-p "" text)
+                       :tool-name (when tool-p (if (plusp (length tool-name)) tool-name "tool"))
+                       :tool-detail (when tool-p detail)
+                       :tool-output tool-out
+                       :tool-error-p err-p
+                       :file-refs refs
+                       :uid (and (stringp uid) (plusp (length uid)) uid)
+                       :rev rev
+                       :status status-kw)))
+
+(defun project-transcript-stream-entries (entries &optional base-dir)
+  "Project an ordered list of TranscriptStream entries into CHAT-MESSAGE structs."
+  (loop for e in entries collect (project-transcript-stream-entry e base-dir)))
+
+(defun apply-transcript-stream-entries (app entries &optional base-dir)
+  "Idempotently upsert daemon-side TranscriptStream ENTRIES into APP's chat view.
+Monotonic REV ordering is enforced per UID: older revisions never overwrite newer
+revisions, and RUNNING -> DONE updates revise existing tool cards in place."
+  (let ((to-append nil)
+        (revised nil)
+        (existing-list (chat-messages-data app)))
+    (dolist (entry entries)
+      (let* ((projected (project-transcript-stream-entry entry base-dir))
+             (uid (chat-message-uid projected))
+             (rev (chat-message-rev projected))
+             (existing (and uid (find uid existing-list :key #'chat-message-uid :test #'equal))))
+        (cond
+          ((null existing)
+           (push projected to-append))
+          ((> rev (chat-message-rev existing))
+           (setf (chat-message-rev existing) rev
+                 (chat-message-status existing) (chat-message-status projected)
+                 (chat-message-text existing) (chat-message-text projected)
+                 (chat-message-tool-detail existing) (chat-message-tool-detail projected)
+                 (chat-message-tool-output existing) (chat-message-tool-output projected)
+                 (chat-message-tool-error-p existing) (chat-message-tool-error-p projected)
+                 (chat-message-file-refs existing) (chat-message-file-refs projected))
+           (push existing revised)))))
+    (when to-append
+      (append-moshi-chat-messages app (nreverse to-append)))
+    (when revised
+      (dolist (m (nreverse revised))
+        (when (eq (chat-message-role m) :tool)
+          (refresh-moshi-tool-card-for-message app m)))
+      (refresh-moshi-chat-ui app))
+    (chat-messages-data app)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 8b. Auto-Expanding Multi-Line Chat Composer Input (1..*chat-input-max-lines*)

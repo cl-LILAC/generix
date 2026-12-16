@@ -6666,6 +6666,479 @@ hunks, one that a second Generix image accepts and one it refuses."
       (null mc::*mounted-controls*))))
 
 ;;; ---------------------------------------------------------------------------
+;;; Phase 2.3: Thin C ABI Grid/Painter Adapter, Opt-In cl-side2 Backend,
+;;; Dual-Run Parity & Zero-Alloc Benchmarks
+;;; ---------------------------------------------------------------------------
+
+(defun %make-test-term-view-sap (width height &key (fg #xE2E8F0) (bg #x11171F) (cursor #xF59E0B)
+                                                   (focused t))
+  "Allocate and populate a 160-byte gx_term_view + 16-byte out_rect off-heap buffer."
+  (let* ((buf (sb-alien:make-alien (sb-alien:unsigned 8) 176))
+         (sap (sb-alien:alien-sap buf))
+         (face (or (car (last (mc::terminal-fonts)))
+                   (list nil nil 8 16 12)))
+         (font-sap (first face))
+         (bold-sap (or (second face) font-sap))
+         (cell-w (third face))
+         (cell-h (fourth face))
+         (ascent (fifth face))
+         (draw-addr (if font-sap
+                        (or (sb-sys:find-foreign-symbol-address "generix_font_draw_clipped") 0)
+                        0)))
+    (dotimes (i 176) (setf (sb-sys:sap-ref-8 sap i) 0))
+    (setf (sb-sys:sap-ref-64 sap 0) (if font-sap (sb-sys:sap-int font-sap) 0)
+          (sb-sys:sap-ref-64 sap 8) (if bold-sap (sb-sys:sap-int bold-sap) 0)
+          (sb-sys:sap-ref-64 sap 16) draw-addr
+          (sb-sys:signed-sap-ref-32 sap 24) 0
+          (sb-sys:signed-sap-ref-32 sap 28) 0
+          (sb-sys:signed-sap-ref-32 sap 32) 0
+          (sb-sys:signed-sap-ref-32 sap 36) 0
+          (sb-sys:signed-sap-ref-32 sap 40) width
+          (sb-sys:signed-sap-ref-32 sap 44) height
+          (sb-sys:signed-sap-ref-32 sap 48) 0
+          (sb-sys:signed-sap-ref-32 sap 52) 0
+          (sb-sys:signed-sap-ref-32 sap 56) width
+          (sb-sys:signed-sap-ref-32 sap 60) height
+          (sb-sys:signed-sap-ref-32 sap 64) cell-w
+          (sb-sys:signed-sap-ref-32 sap 68) cell-h
+          (sb-sys:signed-sap-ref-32 sap 72) ascent
+          (sb-sys:sap-ref-32 sap 76) (if focused 1 0)
+          (sb-sys:sap-ref-32 sap 80) fg
+          (sb-sys:sap-ref-32 sap 84) bg
+          (sb-sys:sap-ref-32 sap 88) cursor)
+    (let ((ansi #(#x1E293B #xEF4444 #x22C55E #xEAB308 #x3B82F6 #xA855F7 #x06B6D4 #xE2E8F0
+                  #x64748B #xF87171 #x4ADE80 #xFACC15 #x60A5FA #xC084FC #x22D3EE #xF8FAFC)))
+      (dotimes (i 16)
+        (setf (sb-sys:sap-ref-32 sap (+ 92 (* i 4))) (svref ansi i))))
+    (values buf sap)))
+
+(defun %canvases-pixel-equal-p (c1 c2)
+  (and (= (canvas-width c1) (canvas-width c2))
+       (= (canvas-height c1) (canvas-height c2))
+       (let ((s1 (canvas-sap c1))
+             (s2 (canvas-sap c2))
+             (n (* (canvas-width c1) (canvas-height c1))))
+         (loop for i below n
+               always (= (sb-sys:sap-ref-32 s1 (* i 4))
+                         (sb-sys:sap-ref-32 s2 (* i 4)))))))
+
+(defun side2-grid-cabi-tests ()
+  "Verify thin versioned C ABI grid/painter adapter (libgenerix_side2_grid.so):
+S2F2 snapshot/diff/repeat/wide/combining/bounds rejection, per-view damage isolation,
+pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
+  (check "libgenerix_side2_grid.so loads and reports SIDE2_GRID_CABI_VERSION = 1"
+    (and (side2-grid-cabi-available-p)
+         (= +side2-grid-cabi-expected-version+ (side2-grid-cabi-version))))
+  #+generix-cl-side2
+  (let* ((grid (side2-grid-create 40 12))
+         (c1 (make-rgba-canvas 640 384))
+         (c2 (make-rgba-canvas 640 384)))
+    (canvas-fill-rect c1 0 0 640 384 #x11171FFF)
+    (canvas-fill-rect c2 0 0 640 384 #x11171FFF)
+    (multiple-value-bind (vbuf vsap) (%make-test-term-view-sap 640 384)
+      (unwind-protect
+           (let* ((s2f2-snap
+                    (cl-side2:encode-s2f2-frame
+                     :snapshot t :cols 40 :rows 12 :cursor-x 4 :cursor-y 1
+                     :cursor-visible t :cursor-style 1 :session-id 42 :generation 10
+                     :dirty-rows
+                     (list
+                      (cons 0 (list (list :fg-tag 1 :fg-r 196 :bg-tag 2 :bg-r 10 :bg-g 20 :bg-b 30
+                                          :attrs 1 :underline 1 :text "Hello")
+                                    (list :bg-tag 2 :bg-r 40 :bg-g 50 :bg-b 60 :repeat 5)
+                                    (list :text "World")))
+                      (cons 1 (list (list :text "$ ls")))
+                      (cons 2 (list (list :wide 1 :text (string (code-char #x6F22)))
+                                    (list :text (format nil "e~Cx" (code-char #x301))))))))
+                  (rc-snap (side2-grid-apply-s2f2 grid s2f2-snap)))
+             (check "S2F2 snapshot decodes into native grid with dims, generation, repeat runs, wide & combining UTF-8"
+               (multiple-value-bind (gc gr) (side2-grid-dims grid)
+                 (multiple-value-bind (cp0 fg0 bg0 attrs0) (side2-grid-read-cell grid 0 0)
+                   (multiple-value-bind (cp-sp fg-sp bg-sp attrs-sp) (side2-grid-read-cell grid 0 7)
+                     (declare (ignore fg-sp attrs-sp))
+                     (multiple-value-bind (cp-w fg-w bg-w attrs-w) (side2-grid-read-cell grid 2 0)
+                       (declare (ignore fg-w bg-w))
+                       (and (zerop rc-snap)
+                            (= gc 40) (= gr 12)
+                            (= 42 (side2-grid-session-id grid))
+                            (= 10 (side2-grid-generation grid))
+                            (= cp0 (char-code #\H))
+                            (equal fg0 '(:palette . 196))
+                            (equal bg0 '(:rgb . #x0A141E))
+                            (equal attrs0 '(:bold :underline))
+                            (= cp-sp 32)
+                            (equal bg-sp '(:rgb . #x28323C))
+                            (string= "Hello     World" (side2-grid-read-text grid 0))
+                            (string= "$ ls" (side2-grid-read-text grid 1))
+                            (= cp-w #x6F22)
+                            (equal attrs-w '(:wide))
+                            (= (char-code #\x) (side2-grid-read-cell grid 2 3))
+                            (string= (format nil "~Ce~Cx" (code-char #x6F22) (code-char #x301))
+                                     (side2-grid-read-text grid 2))))))))
+             ;; Bounds & corrupt frame rejection BEFORE mutating grid!
+             (let* ((short-buf (make-array 12 :element-type '(unsigned-byte 8) :initial-element 0))
+                    (bad-magic (copy-seq s2f2-snap))
+                    (bad-dims (copy-seq s2f2-snap))
+                    (bad-row-y (copy-seq s2f2-snap))
+                    (trunc-buf (subseq s2f2-snap 0 (- (length s2f2-snap) 3)))
+                    (bad-utf8 (cl-side2:encode-s2f2-frame
+                               :snapshot nil :cols 40 :rows 12 :session-id 42 :generation 99
+                               :dirty-rows (list (cons 0 (list (list :text "ABCD")))))))
+               (setf (aref bad-magic 3) #x31) ; S2F1
+               (setf (aref bad-dims 6) 0 (aref bad-dims 7) 0) ; cols = 0
+               (setf (aref bad-row-y 32) 99 (aref bad-row-y 33) 0) ; row_y = 99 >= 12
+               ;; Corrupt last 2 UTF-8 bytes of bad-utf8 payload to invalid sequence #xFF #xFE
+               (setf (aref bad-utf8 (- (length bad-utf8) 2)) #xFF
+                     (aref bad-utf8 (- (length bad-utf8) 1)) #xFE)
+               (check "Corrupt, truncated, out-of-bounds, and invalid-UTF-8 S2F2 frames are rejected without mutating grid"
+                 (and (< (side2-grid-apply-s2f2 grid short-buf) 0)
+                      (< (side2-grid-apply-s2f2 grid bad-magic) 0)
+                      (< (side2-grid-apply-s2f2 grid bad-dims) 0)
+                      (< (side2-grid-apply-s2f2 grid bad-row-y) 0)
+                      (< (side2-grid-apply-s2f2 grid trunc-buf) 0)
+                      (< (side2-grid-apply-s2f2 grid bad-utf8) 0)
+                      (= 10 (side2-grid-generation grid))
+                      (string= "Hello     World" (side2-grid-read-text grid 0)))))
+             ;; Per-view damage isolation: view 1 (Workbench) vs view 2 (pop-out)
+             (let* ((vaddr (sb-sys:sap-int vsap))
+                    (raddr (+ vaddr 160))
+                    (p1 (side2-grid-paint grid 1 (sb-sys:sap-int (canvas-sap c1)) 640 384 vaddr nil raddr))
+                    (d1-after-p1 (side2-grid-dirty-count grid 1))
+                    (d2-after-p1 (side2-grid-dirty-count grid 2))
+                    (p2 (side2-grid-paint grid 2 (sb-sys:sap-int (canvas-sap c2)) 640 384 vaddr nil raddr))
+                    (d2-after-p2 (side2-grid-dirty-count grid 2)))
+               (check "Per-view damage isolation: painting view 1 clears view 1 without stealing view 2's dirty rows; pixels match 100%"
+                 (and (= p1 12) (= d1-after-p1 0)
+                      (= d2-after-p1 12)
+                      (= p2 12) (= d2-after-p2 0)
+                      (%canvases-pixel-equal-p c1 c2)))
+               ;; Single-row dirty diff updates ONLY row 1 on BOTH views independently
+               (let* ((s2f2-diff
+                        (cl-side2:encode-s2f2-frame
+                         :snapshot nil :cols 40 :rows 12 :cursor-x 10 :cursor-y 1
+                         :cursor-visible t :cursor-style 1 :session-id 42 :generation 11
+                         :dirty-rows (list (cons 1 (list (list :text "$ ls -la"))))))
+                      (rc-diff (side2-grid-apply-s2f2 grid s2f2-diff))
+                      (d1-before (side2-grid-dirty-count grid 1))
+                      (d2-before (side2-grid-dirty-count grid 2))
+                      (p1-diff (side2-grid-paint grid 1 (sb-sys:sap-int (canvas-sap c1)) 640 384 vaddr nil raddr))
+                      (d1-mid (side2-grid-dirty-count grid 1))
+                      (d2-mid (side2-grid-dirty-count grid 2))
+                      (p2-diff (side2-grid-paint grid 2 (sb-sys:sap-int (canvas-sap c2)) 640 384 vaddr nil raddr))
+                      (d2-end (side2-grid-dirty-count grid 2)))
+                 (check "Incremental S2F2 diff marks 1 dirty row per view; view 1 and view 2 paint independently with pixel parity"
+                   (and (zerop rc-diff)
+                        (= 11 (side2-grid-generation grid))
+                        (string= "Hello     World" (side2-grid-read-text grid 0))
+                        (string= "$ ls -la" (side2-grid-read-text grid 1))
+                        (= d1-before 1) (= d2-before 1)
+                        (= p1-diff 1) (= d1-mid 0) (= d2-mid 1)
+                        (= p2-diff 1) (= d2-end 0)
+                        (%canvases-pixel-equal-p c1 c2)))
+                 ;; Release view 2 cleanly
+                 (check "side2-grid-release-view releases closed pop-out view slot cleanly"
+                   (zerop (side2-grid-release-view grid 2)))
+                 ;; Zero-allocation steady-state benchmark: 1,024 S2F2 apply + paint frames!
+                 (let ((px-addr (sb-sys:sap-int (canvas-sap c1)))
+                       (n-frames 1024)
+                       (s2f2-len (length s2f2-diff)))
+                   ;; Warm up once
+                   (side2-grid-apply-s2f2 grid s2f2-diff s2f2-len)
+                   (side2-grid-paint grid 1 px-addr 640 384 vaddr nil raddr)
+                   (sb-ext:gc :full t)
+                   (let* ((t0 (get-internal-real-time))
+                          (b0 (sb-ext:get-bytes-consed)))
+                     (dotimes (i n-frames)
+                       (side2-grid-apply-s2f2 grid s2f2-diff s2f2-len)
+                       (side2-grid-paint grid 1 px-addr 640 384 vaddr nil raddr))
+                     (let* ((bytes (- (sb-ext:get-bytes-consed) b0))
+                            (dt-ms (/ (* 1000.0d0 (- (get-internal-real-time) t0))
+                                      internal-time-units-per-second))
+                            (us-per-frame (/ (* dt-ms 1000.0d0) n-frames)))
+                       (format t "~&[BENCH] S2F2 apply+paint (~D frames): ~D B consed, ~,2F ms total (~,2F us/frame)~%"
+                               n-frames bytes dt-ms us-per-frame)
+                       (check (format nil "1024 steady-state S2F2 apply+paint frames allocate 0 B in Lisp (actual: ~D B)" bytes)
+                         (zerop bytes))))))))
+        (sb-alien:free-alien vbuf)
+        (destroy-rgba-canvas c1)
+        (destroy-rgba-canvas c2)
+        (side2-grid-destroy grid)))))
+
+(defun side2-cl-backend-parity-and-lifecycle-tests ()
+  "Verify opt-in :CL-SIDE2 backend selection, dual-run read-only parity against :SHIM mock daemon,
+object identity across refreshes, side2.v2 lifecycle events, TranscriptStream RUNNING->DONE upserts,
+and 0 B across 4,096 idle session-step calls with :CL-SIDE2 active."
+  (check "Backend switch defaults to :SHIM and supports dynamic :CL-SIDE2 selection"
+    (and (eq :shim (side2-active-backend))
+         (let ((*side2-backend* :cl-side2))
+           (eq :cl-side2 (side2-active-backend)))
+         (side2-cl-backend-available-p)))
+  #+generix-cl-side2
+  (let* ((shim-sock (socket-path "dual-parity-shim"))
+         (m (mock-start shim-sock 7 909))
+         (shim-ep nil)
+         (tr (cl-side2:make-mock-transport :subprotocol cl-side2:+ws-subprotocol-v2+ :auto-open-p t))
+         (cl-ep nil)
+         (mc-win nil))
+    (unwind-protect
+         (progn
+           ;; 1. Start :SHIM mock daemon and wait for sync
+           (setf shim-ep (side2-connect :socket-path shim-sock :name "parity-shim" :backend :shim))
+           (wait-until "parity-shim connected"
+             (lambda ()
+               (side2-poll)
+               (and (eq :connected (endpoint-state shim-ep))
+                    (endpoint-synced-p shim-ep))))
+           (let* ((sd (endpoint-daemon shim-ep))
+                  (sterm (first (side2-daemon-terminals sd)))
+                  (sid (side2-object-id sterm)))
+             (mock-set-agent m sid +working+ "claude" "Running parity check" "hook")
+             (let ((pid (mock-open-prompt m sid "Approve parity test?" (format nil "Yes~%No"))))
+               (wait-until "parity-shim sees working agent and prompt"
+                 (lambda ()
+                   (side2-poll)
+                   (and (eq :working (side2-agent-state (side2-terminal-agent sterm)))
+                        (find pid (side2-daemon-prompts sd) :key #'side2-object-id))))
+               ;; 2. Connect :CL-SIDE2 mock-transport fed equivalent side2.v2 Welcome JSON!
+               (setf cl-ep (side2-connect :name "parity-cl" :backend :cl-side2 :transport tr))
+               (let* ((shim-snap (side2-daemon-parity-snapshot sd))
+                      (sp-list (getf shim-snap :spaces))
+                      (tm-list (getf shim-snap :terminals))
+                      (pr-list (getf shim-snap :prompts))
+                      (tabs-vec
+                        (coerce
+                         (loop for sp in sp-list
+                               append (loop for tb in (getf sp :tabs)
+                                            collect (cl-side2:jhash
+                                                     "tab_id" (format nil "~D" (getf tb :id))
+                                                     "space_id" (format nil "~D" (getf sp :id))
+                                                     "title" (getf tb :title)
+                                                     "pinned" (if (getf tb :pinned) :true :false)
+                                                     "panes" (coerce
+                                                              (loop for psid in (getf tb :pane-sids)
+                                                                    collect (cl-side2:jhash
+                                                                             "kind" "terminal"
+                                                                             "session_id" (format nil "~D" psid)))
+                                                              'vector))))
+                         'vector))
+                      (spaces-vec
+                        (coerce
+                         (loop for sp in sp-list
+                               collect (cl-side2:jhash
+                                        "space_id" (format nil "~D" (getf sp :id))
+                                        "name" (getf sp :name)
+                                        "cwd" (getf sp :cwd)
+                                        "active_tab_id" (format nil "~D" (getf sp :active-tab-id))
+                                        "tab_order" (coerce
+                                                     (loop for tb in (getf sp :tabs)
+                                                           collect (format nil "~D" (getf tb :id)))
+                                                     'vector)))
+                         'vector))
+                      (terms-vec
+                        (coerce
+                         (loop for tm in tm-list
+                               collect (cl-side2:jhash
+                                        "session_id" (format nil "~D" (getf tm :id))
+                                        "cols" (getf tm :cols)
+                                        "rows" (getf tm :rows)
+                                        "alive" (if (getf tm :alive) :true :false)
+                                        "exit_status" (getf tm :exit-status)
+                                        "attention" (if (getf tm :attention) :true :false)
+                                        "unread" (if (getf tm :unread) :true :false)
+                                        "agent" (cl-side2:jhash
+                                                 "harness" (getf tm :agent-harness)
+                                                 "state" (string-downcase (symbol-name (getf tm :agent-state)))
+                                                 "detail" (getf tm :agent-detail))))
+                         'vector))
+                      (qs-vec
+                        (coerce
+                         (loop for pr in pr-list
+                               collect (cl-side2:jhash
+                                        "prompt_id" (format nil "~D" (getf pr :id))
+                                        "prompt_epoch" (format nil "~D" (getf pr :epoch))
+                                        "session_id" (format nil "~D" (getf pr :session-id))
+                                        "question" (getf pr :question)
+                                        "options" (coerce (getf pr :options) 'vector)))
+                         'vector))
+                      (welcome-json
+                        (cl-side2:json-stringify
+                         (cl-side2:jhash
+                          "type" "welcome"
+                          "protocol" cl-side2:+ws-subprotocol-v2+
+                          "peer_id" "parity-local"
+                          "daemon_id" "9909"
+                          "boot_id" "boot-9909"
+                          "epoch" "1"
+                          "cursor" "10"
+                          "active_space_id" (format nil "~D" (getf shim-snap :active-space-id))
+                          "spaces" spaces-vec
+                          "tabs" tabs-vec
+                          "terminals" terms-vec
+                          "questions" qs-vec))))
+                 (cl-side2:mock-transport-inject-text tr welcome-json)
+                 (side2-poll)
+                 (let* ((cd (endpoint-daemon cl-ep))
+                        (cl-snap (side2-daemon-parity-snapshot cd)))
+                   (unless (equal shim-snap cl-snap)
+                     (format t "~&[DEBUG] shim-snap=~S~%[DEBUG] cl-snap=~S~%" shim-snap cl-snap))
+                   (check "Dual-run read-only parity: :SHIM and :CL-SIDE2 project identical spaces, tabs, sessions, statuses & prompts"
+                     (and (eq :connected (endpoint-state cl-ep))
+                          (endpoint-synced-p cl-ep)
+                          (equal shim-snap cl-snap)))
+                   ;; 3. Object identity preserved across workspace.updated refresh!
+                   (let* ((sp-before (first (side2-daemon-spaces cd)))
+                          (tb-before (first (side2-space-tabs sp-before)))
+                          (tm-before (first (side2-daemon-terminals cd))))
+                     (cl-side2:mock-transport-inject-text
+                      tr (cl-side2:json-stringify
+                          (cl-side2:jhash "type" "event" "event" "workspace.updated"
+                                          "epoch" "1" "cursor" "11"
+                                          "data" (cl-side2:jhash "workspace_rev" "2"
+                                                                 "active_space_id" (format nil "~D" (getf shim-snap :active-space-id))
+                                                                 "spaces" spaces-vec
+                                                                 "tabs" tabs-vec))))
+                     (side2-poll)
+                     (check "cl-side2 backend preserves space, tab, and terminal EQ identity across workspace.updated refreshes"
+                       (and (eq sp-before (first (side2-daemon-spaces cd)))
+                            (eq tb-before (first (side2-space-tabs sp-before)))
+                            (eq tm-before (first (side2-daemon-terminals cd)))
+                            (= 2 (side2-daemon-workspace-rev cd)))))
+                   ;; 4. side2.v2 lifecycle events: created -> detached -> exited -> removed
+                    (cl-side2:mock-transport-inject-text
+                     tr (cl-side2:json-stringify
+                         (cl-side2:jhash "type" "event" "event" "terminal.created" "epoch" "1" "cursor" "12"
+                                         "data" (cl-side2:jhash "session_id" "777" "cols" 80 "rows" 24
+                                                                "alive" :true "harness" "codex" "state" "idle"))))
+                   (side2-poll)
+                   (let ((t777 (side2-find-terminal cd 777)))
+                     (check "terminal.created interns an active terminal with lifecycle :ACTIVE"
+                       (and t777 (side2-terminal-alive-p t777) (eq :active (side2-terminal-lifecycle t777))))
+                     (cl-side2:mock-transport-inject-text
+                      tr (cl-side2:json-stringify
+                          (cl-side2:jhash "type" "event" "event" "terminal.detached" "epoch" "1" "cursor" "13"
+                                          "data" (cl-side2:jhash "session_id" "777"))))
+                     (side2-poll)
+                     (check "terminal.detached keeps terminal in daemon list with lifecycle :DETACHED"
+                       (and (eq t777 (side2-find-terminal cd 777))
+                            (eq :detached (side2-terminal-lifecycle t777))))
+                     (cl-side2:mock-transport-inject-text
+                      tr (cl-side2:json-stringify
+                          (cl-side2:jhash "type" "event" "event" "terminal.exited" "epoch" "1" "cursor" "14"
+                                          "data" (cl-side2:jhash "session_id" "777" "alive" :false "exit_status" 0))))
+                     (side2-poll)
+                     (check "terminal.exited preserves retained session with alive=NIL, exit_status=0, lifecycle :EXITED"
+                       (and (eq t777 (side2-find-terminal cd 777))
+                            (not (side2-terminal-alive-p t777))
+                            (zerop (side2-terminal-exit-status t777))
+                            (eq :exited (side2-terminal-lifecycle t777))
+                            (eq :exited (side2-agent-state (side2-terminal-agent t777)))))
+                     (cl-side2:mock-transport-inject-text
+                      tr (cl-side2:json-stringify
+                          (cl-side2:jhash "type" "event" "event" "terminal.removed" "epoch" "1" "cursor" "15"
+                                          "data" (cl-side2:jhash "session_id" "777"))))
+                     (side2-poll)
+                     (check "terminal.removed tombstones and removes session from daemon terminals"
+                       (and (null (side2-find-terminal cd 777))
+                            (eq :removed (side2-terminal-lifecycle t777)))))
+                   ;; 5. Attach terminal + S2F2 binary frame over cl-side2 transport + TranscriptStream RUNNING->DONE
+                   (let* ((cterm (first (side2-daemon-terminals cd)))
+                          (csid (side2-object-id cterm)))
+                     (check "cl-side2 attach-terminal sends observer attach with binary_frames=true"
+                       (side2-attach-terminal cterm))
+                     (let ((bin-frame (cl-side2:encode-s2f2-frame
+                                       :snapshot t :cols 80 :rows 24 :cursor-x 2 :cursor-y 0
+                                       :session-id csid :generation 5
+                                       :dirty-rows (list (cons 0 (list (list :text "cl-side2 live!")))))))
+                       (cl-side2:mock-transport-inject-binary tr bin-frame)
+                       (side2-poll)
+                       (check "S2F2 binary WS frame routes directly into native C ABI grid with matching text & geometry"
+                         (multiple-value-bind (gc gr gstate) (side2-terminal-geometry cterm)
+                           (and (= gc 80) (= gr 24) (= gstate 2)
+                                (= 1 (side2-terminal-frames cterm))
+                                (string= "cl-side2 live!" (side2-terminal-row-text cterm 0))))))
+                     ;; TranscriptStream monotonic rev upsert RUNNING -> DONE in side2-chat-ui!
+                     (setf mc-win (invoke-command 'open-side2-mission-control nil))
+                     (pump 4)
+                     (let ((mc-app (and mc-win (native-window-app mc-win))))
+                       (cl-side2:mock-transport-inject-text
+                        tr (cl-side2:json-stringify
+                            (cl-side2:jhash
+                             "type" "event" "event" "transcript.entries" "epoch" "1" "cursor" "20"
+                             "data" (cl-side2:jhash
+                                     "session_id" (format nil "~D" csid)
+                                     "epoch" "1" "change_cursor" "20"
+                                     "entries" (vector
+                                                (cl-side2:jhash "uid" "u1" "display_pos" 1 "rev" 1
+                                                                "role" "user" "status" "complete"
+                                                                "text" "Run unit tests")
+                                                (cl-side2:jhash "uid" "t1" "display_pos" 2 "rev" 1
+                                                                "role" "tool" "kind" "tool" "status" "running"
+                                                                "tool_name" "run_command" "detail" "make test"
+                                                                "text" ""))))))
+                       (side2-poll)
+                       (mc::clear-moshi-chat-messages mc-app)
+                       (mc:apply-transcript-stream-entries mc-app (side2-terminal-transcript-entries cterm))
+                       (let* ((msgs1 (mc::chat-messages-data mc-app))
+                              (tool1 (second msgs1)))
+                         (check "TranscriptStream rev=1 projects user message and RUNNING tool card into chat-ui"
+                           (and (= 2 (length msgs1))
+                                (eq :user (mc::chat-message-role (first msgs1)))
+                                (eq :tool (mc::chat-message-role tool1))
+                                (eq :running (mc::chat-message-status tool1))
+                                (= 1 (mc::chat-message-rev tool1))
+                                (null (mc::chat-message-tool-output tool1))))
+                         ;; Now deliver rev=2 DONE update!
+                         (cl-side2:mock-transport-inject-text
+                          tr (cl-side2:json-stringify
+                              (cl-side2:jhash
+                               "type" "event" "event" "transcript.entries" "epoch" "1" "cursor" "21"
+                               "data" (cl-side2:jhash
+                                       "session_id" (format nil "~D" csid)
+                                       "epoch" "1" "change_cursor" "21"
+                                       "entries" (vector
+                                                  (cl-side2:jhash "uid" "t1" "display_pos" 2 "rev" 2
+                                                                  "role" "tool" "kind" "tool" "status" "complete"
+                                                                  "tool_name" "run_command" "detail" "make test"
+                                                                  "text" "All checks passed" "exit_code" 0))))))
+                         (side2-poll)
+                         (mc:apply-transcript-stream-entries mc-app (side2-terminal-transcript-entries cterm))
+                         ;; Deliver stale delayed rev=1 — must NOT overwrite rev=2!
+                         (mc:apply-transcript-stream-entries
+                          mc-app (list (list :uid "t1" :rev 1 :role "tool" :status "running"
+                                             :tool-name "run_command" :detail "make test" :text "")))
+                         (check "TranscriptStream RUNNING->DONE revises tool entry in place (EQ) and ignores stale rev=1"
+                           (and (= 2 (length (mc::chat-messages-data mc-app)))
+                                (eq tool1 (second (mc::chat-messages-data mc-app)))
+                                (= 2 (mc::chat-message-rev tool1))
+                                (eq :complete (mc::chat-message-status tool1))
+                                (string= "All checks passed" (mc::chat-message-tool-output tool1))
+                                (not (mc::chat-message-tool-error-p tool1))))))
+                     ;; 6. Strict 0 B idle allocation gate with :CL-SIDE2 backend active!
+                     ;; Disconnect :SHIM first so we measure :CL-SIDE2 cleanly on 4,096 idle session-step calls.
+                     (side2-disconnect shim-ep)
+                     (setf shim-ep nil)
+                     (dismiss-notification :all)
+                     (pump 40)
+                     (sb-ext:gc :full t)
+                     (let ((before (sb-ext:get-bytes-consed))
+                           (gen (side2-model-generation)))
+                       (pump 4096)
+                       (let ((bytes (- (sb-ext:get-bytes-consed) before)))
+                         (format t "~&[BENCH] cl-side2 backend idle (4096 session-step calls): ~D B consed~%" bytes)
+                         (check (format nil ":CL-SIDE2 backend allocates 0 B across 4096 idle session-step calls (actual: ~D B)" bytes)
+                           (and (zerop bytes)
+                                (= gen (side2-model-generation))
+                                (eq :connected (endpoint-state cl-ep))))))))))))
+      (when (and mc-win (native-window-live-p mc-win))
+        (ignore-errors (window-close-request mc-win (session-engine *session*))))
+      (pump 4)
+      (when cl-ep (ignore-errors (side2-disconnect cl-ep)))
+      (when shim-ep (ignore-errors (side2-disconnect shim-ep)))
+      (ignore-errors (mock-stop m))
+      (dismiss-notification :all)
+      (pump 2))))
+
+;;; ---------------------------------------------------------------------------
 
 (defun cleanup ()
   (ignore-errors (side2-disconnect-all))
@@ -6747,7 +7220,9 @@ hunks, one that a second Generix image accepts and one it refuses."
                            (side2-chat-v3-tests)
                            (side2-add-delete-dialog-tests)
                            (side2-v5-v6-fleet-mesh-tests)
-                           (builtin-workbench-live-integration-tests))))
+                           (builtin-workbench-live-integration-tests)
+                           (side2-grid-cabi-tests)
+                           (side2-cl-backend-parity-and-lifecycle-tests))))
                 (destroy-desktop-session *session*)))
             (unless capture
               (builtin-workbench-mode-tests)))
