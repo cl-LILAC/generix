@@ -334,6 +334,17 @@
                  (:file "backends")
                  (:file "diffusion-studio")))))
 
+(asdf:defsystem "generix/service-manager"
+  :description "Native Common Lisp Pluggable Service & System Manager GUI supporting lilac-init (/run/cl-init/control.sock), systemd (user/system), interactive faults, generations, logs, and safe 2-step power controls"
+  :version "0.1.0"
+  :depends-on ("generix/base" "generix/agentic")
+  :components
+  ((:module "apps/service-manager"
+    :serial t
+    :components ((:file "protocol")
+                 (:file "backends")
+                 (:file "service-manager")))))
+
 (asdf:defsystem "generix"
   :description "Symbolics-inspired dynamic Common Lisp desktop environment"
   :version "0.1.0"
@@ -355,4 +366,5 @@
                "generix/calendar"
                "generix/hacker-news"
                "generix/llm-chat"
-               "generix/diffusion-studio"))
+               "generix/diffusion-studio"
+               "generix/service-manager"))

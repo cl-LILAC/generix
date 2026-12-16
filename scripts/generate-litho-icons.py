@@ -928,6 +928,31 @@ def icon_app_llm_chat() -> Image.Image:
     return finalize(im, 32)
 
 
+def icon_app_service_manager() -> Image.Image:
+    im, d = new_canvas(32)
+    plate(d, (8, 8, 116, 116), radius=12, fill=PAPER, outline=INK, width=8, shadow_offset=4)
+    # Recessed WELL_DARK service-rack housing inside a crisp warm ivory PAPER bezel
+    rrect(d, (18, 18, 106, 106), radius=6, fill=WELL_DARK, outline=INK, width=4)
+    # 3 crisp horizontal service-rack blades with JADE/COBALT live pips & VERMILION alert dot
+    blades = [
+        (24, 46, STONE, JADE, COBALT),
+        (51, 73, PAPER, JADE, COBALT),
+        (78, 100, STONE, VERMILION, COBALT),
+    ]
+    for y0, y1, bg, pip_col, bar_col in blades:
+        rrect(d, (24, y0, 100, y1), radius=3, fill=bg, outline=INK, width=3)
+        cy = (y0 + y1) // 2
+        # Left live status pip (jade healthy / vermilion alert)
+        d.ellipse((29, cy - 6, 41, cy + 6), fill=pip_col, outline=INK, width=3)
+        # Central cobalt service blade telemetry bar
+        d.rectangle((48, cy - 4, 80, cy + 4), fill=bar_col)
+        # Right rack latch indicator
+        d.rectangle((86, cy - 4, 94, cy + 4), fill=INK)
+    # Re-stroke outer plate border crisply
+    rrect(d, (8, 8, 116, 116), radius=12, outline=INK, width=8)
+    return finalize(im, 32)
+
+
 def icon_app_layout() -> Image.Image:
     im, d = new_canvas(32)
     plate(d, (8, 10, 116, 114), radius=10, fill=PAPER, outline=INK, width=8)
@@ -1046,6 +1071,7 @@ MANIFEST: list[tuple[str, str, int, Callable[[], Image.Image]]] = [
     ("apps", "assets/icons/apps/diffusion-studio.png", 32, icon_app_diffusion_studio),
     ("apps", "assets/icons/apps/agent-bus.png", 32, icon_app_agent_bus),
     ("apps", "assets/icons/apps/llm-chat.png", 32, icon_app_llm_chat),
+    ("apps", "assets/icons/apps/service-manager.png", 32, icon_app_service_manager),
     ("apps", "assets/icons/apps/layout.png", 32, icon_app_layout),
     ("apps", "assets/icons/apps/workspaces.png", 32, icon_app_workspaces),
     ("apps", "assets/icons/apps/theme.png", 32, icon_app_theme),

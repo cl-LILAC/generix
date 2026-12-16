@@ -119,6 +119,15 @@ All desktop apps live under `apps/<name>/` as standalone ASDF subsystems (`gener
   - Style chips (`*diffusion-style-chips*`), character anchor chips (`*diffusion-anchor-chips*`), endpoints (`*default-diffusion-endpoints*`), and parameter-sweep scripts (`diffusion-batch-sweep`) are live REPL-editable in Common Lisp; Screenshot Studio, File Browser, and Image Viewer hand off images straight into `img2img` via `send-image-to-diffusion-img2img`.
 - **Explicit Exceptions:** Invokes `curl` via `generix.async:run-bounded-command` (strict argument vector, stdin JSON, binary PNG fetch) on background worker threads and shares the `generix.image-studio` / `generix.image` codec shim for PNG/JPEG/WebP decoding.
 
+### Service & System Manager (`generix/service-manager`)
+- **Goal:** Native Motif/CDE × Chroma Lithograph service supervisor, log tailer, and safe system power console supporting both `lilac-init` and `systemd` behind a single pluggable CLOS `service-manager-protocol` (`:lilac-init`, `:systemd-user`, `:systemd-system`, and deterministic offline `:mock`).
+- **Backends & Capabilities:**
+  - **`lilac-init` (`/run/cl-init/control.sock` + `lilac-ctl` fallback):** Speaks the live newline-delimited s-expression v0 control protocol (`*read-eval*` strictly `NIL`) for service start/stop/restart, `:recent-logs` tailing, interactive **Faults & Restarts** resolution (`:retry-service`, `:disable-service`, `:mark-failed`), and per-slot **Generations** management (`:activate-generation`, `:confirm-generation-healthy`, `:rollback-generation`).
+  - **`systemd` (`:user` / `:system`):** Wraps `systemctl`, `journalctl`, and `loginctl` via bounded argument-vector subprocesses with strict unit-name validation, mapping failed units into actionable retry fault records.
+  - **Safe 2-Step System Power Controls:** `Lock`, `Suspend`, `Reboot`, and `Poweroff` controls with an inline 2-click confirmation banner (`Confirm` / `Cancel`) for destructive transitions.
+- **Lisp Machine Twist:** Every service (`managed-service`), pending fault (`service-fault-record`), system generation (`system-generation`), and log record (`service-log-line`) is a first-class typed CLOS presentation with Object Inspector drill-down, `serialize-for-agent` context packets, and one-click handoff to Super-Workbench Logs.
+- **Explicit Exceptions:** Invokes `systemctl`, `journalctl`, `loginctl`, and optional `lilac-ctl` via `generix.async:run-bounded-command` (strict arg vectors, zero shell interpolation); direct `lilac-init` control uses SBCL `sb-bsd-sockets:local-socket` natively.
+
 ### Weather App
 - **Goal:** Lightweight Front Panel weather instrument (current temp + condition icon) that opens a clean Motif forecast card (hourly, 7-day, severe weather alerts, optional radar image) over keyless/open feeds (Open-Meteo, NWS).
 - **Lisp Machine Twist:** Forecast and alert objects are presentations polled on the same zero-cons async worker pattern as `generix/ai-quota`, hookable into Front Panel alert lamps or daily notes.
