@@ -789,7 +789,8 @@ carry a 32-bit count."
            (equal "answered" (side2-prompt-status prompt))
            (eql 1 (side2-prompt-choice prompt))
            (null (find-id '(:option 0)))
-           (equal "No agent is waiting on you." (first (card-texts)))
+           (null (find-id :dismiss))
+           (find-id '(:jump-blocked 2))
            (null (ui-children (find-id :prompts)))
            (zerop (mock-counter *mock* +unexpected+)))))
   (let* ((prompt (open-prompt 2 "Run the full test suite?" '("Run" "Not now")))
@@ -6082,7 +6083,93 @@ hunks, one that a second Generix image accepts and one it refuses."
                       (null (mc:side2-unread-terminals))
                       (not (typep (first (first (ui-rows tree))) 'mc:side2-unread-section)))))
              ;; 0 B idle gate after 2-way unread sync
-             (idle-allocation-test "Side2 after 2-way read/unread TerminalClearFlags sync")))
+             (idle-allocation-test "Side2 after 2-way read/unread TerminalClearFlags sync"))
+
+           ;; 11. Non-MCP :blocked TUI questions (screen:question / screen:approval) toast + waiting card
+           (let* ((d1 (endpoint-daemon ep1))
+                  (t1 (side2-find-terminal d1 1))
+                  (t2 (side2-find-terminal d1 2)))
+             ;; Put Workbench on t1 in :chat mode so we prove notification & Jump to Terminal switch to t2 in :pty!
+             (setf (ui-selected-index (find-id :tabs)) mc::*terminal-tab*
+                   (mc::term-choice *app*) t1)
+             (mc::refresh-terminal *app*)
+             (mc:set-side2-terminal-view-mode *app* :chat)
+             (mock-set-agent m1 1 +working+ "claude" "Thinking" "hook")
+             (mock-set-agent m1 2 +working+ "codex" "Planning" "hook")
+             (wait-until "both agents working before screen:question"
+                         (lambda () (and (eq :working (side2-agent-state (side2-terminal-agent t1)))
+                                         (eq :working (side2-agent-state (side2-terminal-agent t2))))))
+             (pump 3)
+             (dismiss-notification :all)
+             ;; 11a. screen:question -> :critical urgency, "~A asks" summary, clicking toast jumps to t2 in :pty!
+             (mock-set-agent m1 2 +blocked+ "codex" "Question 1/5: Which renderer?" "screen:question")
+             (wait-until "t2 blocked on screen:question"
+                         (lambda () (and (eq :blocked (side2-agent-state (side2-terminal-agent t2)))
+                                         (toast "codex #2 asks"))))
+             (pump 3)
+             (let ((qnote (toast "codex #2 asks"))
+                   (jump-btn (find-id '(:jump-blocked 2))))
+               (check "screen:question blocked agent raises :critical '~A asks' toast and populates waiting card with Jump to Terminal"
+                 (and qnote
+                      (eq :critical (notification-urgency qnote))
+                      (equal "Question 1/5: Which renderer?" (notification-body qnote))
+                      (functionp (generix.notifications::notification-action-fn qnote))
+                      (not (equal "No agent is waiting on you." (first (card-texts))))
+                      (some (lambda (txt) (search "Question 1/5: Which renderer?" txt)) (card-texts))
+                      jump-btn
+                      (string= "Jump to Terminal" (ui-label-text jump-btn))))
+               ;; Clicking the notification jumps straight to t2 in PTY mode!
+               (funcall (generix.notifications::notification-action-fn qnote))
+               (wait-until "notification click jumps to t2 PTY"
+                           (lambda () (and (eq t2 (shown-term))
+                                           (eq :pty (mc:side2-terminal-view-mode *app*)))))
+               (pump 2)
+               (check "Clicking screen:question notification focuses blocked terminal directly in PTY mode"
+                 (and (eq t2 (shown-term))
+                      (eq :pty (mc:side2-terminal-view-mode *app*)))))
+             ;; 11b. Switch back to t1 in :chat mode and click Jump to Terminal button on the card!
+             (setf (mc::term-choice *app*) t1)
+             (mc::refresh-terminal *app*)
+             (mc:set-side2-terminal-view-mode *app* :chat)
+             (pump 2)
+             (dismiss-notification :all)
+             (let ((jump-btn (find-id '(:jump-blocked 2))))
+               (click jump-btn)
+               (wait-until "Jump to Terminal button focuses t2 PTY"
+                           (lambda () (and (eq t2 (shown-term))
+                                           (eq :pty (mc:side2-terminal-view-mode *app*)))))
+               (pump 2)
+               (check "Clicking Jump to Terminal on waiting-agent card focuses blocked terminal in PTY mode"
+                 (and (eq t2 (shown-term))
+                      (eq :pty (mc:side2-terminal-view-mode *app*)))))
+             ;; 11c. Non-question screen:approval keeps "~A is blocked" & :normal, still jumps directly to terminal!
+             (dismiss-notification :all)
+             (mock-set-agent m1 1 +blocked+ "claude" "Allow shell command?" "screen:approval")
+             (wait-until "t1 blocked on screen:approval"
+                         (lambda () (and (eq :blocked (side2-agent-state (side2-terminal-agent t1)))
+                                         (toast "claude #1 is blocked"))))
+             (pump 2)
+             (let ((anote (toast "claude #1 is blocked")))
+               (funcall (generix.notifications::notification-action-fn anote))
+               (wait-until "screen:approval toast jumps to t1 PTY"
+                           (lambda () (eq t1 (shown-term))))
+               (pump 2)
+               (check "Non-question screen:approval keeps :normal '~A is blocked' toast and focuses blocked terminal on click"
+                 (and anote
+                      (eq :normal (notification-urgency anote))
+                      (eq t1 (shown-term))
+                      (eq :pty (mc:side2-terminal-view-mode *app*)))))
+             ;; 11d. 0 B idle gate with waiting-agent card rendered, then resume both -> calm idle card returns!
+             (idle-allocation-test "Side2 waiting-agent card for screen:question / screen:approval")
+             (mock-set-agent m1 1 +working+ "claude" "Resumed" "hook")
+             (mock-set-agent m1 2 +idle+ "codex" "" "hook")
+             (wait-until "both agents unblocked"
+                         (lambda () (and (eq :working (side2-agent-state (side2-terminal-agent t1)))
+                                         (eq :idle (side2-agent-state (side2-terminal-agent t2))))))
+             (pump 3)
+             (check "Clearing all blocked agents restores 'No agent is waiting on you.' on the card"
+               (and (equal "No agent is waiting on you." (first (card-texts)))
+                    (null (find-id '(:jump-blocked 2)))))))
       (ignore-errors (mc:side2-close-add-dialog *app*))
       (ignore-errors (mc:side2-close-delete-dialog *app*))
       (ignore-errors (side2-disconnect-all))

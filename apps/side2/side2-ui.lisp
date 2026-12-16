@@ -103,17 +103,8 @@ opened a prompt gets the prompt toast only."
                 :body (display-text (side2-prompt-question object) 90)
                 :urgency :critical :timeout-ms 12000 :action-fn #'open-mission-control))))
           (:agent-blocked
-           (when (and (eq (side2-agent-state object) :blocked)
-                      (notany (lambda (prompt)
-                                (= (side2-prompt-session-id prompt) (side2-object-id object)))
-                              (side2-open-prompts)))
-             (push-notification
-              :app-name "side2"
-              :summary (display-text (format nil "~A is blocked" (side2-agent-name object)) 40)
-              :body (display-text (let ((detail (side2-agent-detail object)))
-                                    (if (plusp (length detail)) detail "Waiting for you"))
-                                  90)
-              :timeout-ms 9000 :action-fn #'open-mission-control)))
+           (when (fboundp 'side2-notify-agent-blocked)
+             (funcall 'side2-notify-agent-blocked object)))
           (:agent-finished
            (when (fboundp 'side2-notify-agent-finished)
              (funcall 'side2-notify-agent-finished object)))
@@ -4257,35 +4248,45 @@ collapses are theirs to keep."
 
 (defun refresh-card (app)
   (let* ((prompt (current-prompt app))
-         (key (if prompt (list prompt (side2-prompt-status prompt)) (list :idle (note app)))))
+         (blocked (and (null prompt)
+                       (fboundp 'side2-blocked-agents-for-card)
+                       (funcall 'side2-blocked-agents-for-card)))
+         (key (cond (prompt (list prompt (side2-prompt-status prompt)))
+                    (blocked (loop for a in blocked
+                                   collect (list a (side2-agent-source a) (side2-agent-detail a))))
+                    (t (list :idle (note app))))))
     (unless (equal key (card-key app))
       (setf (card-key app) key)
       (ui-rebuild-children
        (widget app :card)
-       (if prompt
-           (let ((agent (side2-prompt-agent prompt))
-                 (open (eq (side2-prompt-status prompt) :open)))
-             (append
-              (list (apply #'ui-row
-                           (loop for object in (list prompt agent)
-                                 when object
-                                   collect (make-instance 'ui-presentation-chip :object object
-                                                          :ptype (present-object object))))
-                    (ui-lbl (format nil "~A asks:" (if agent (side2-agent-name agent) "An agent")))
-                    (make-instance 'ui-wrapped-label
-                                   :text (display-text (side2-prompt-question prompt) 400)))
-              (loop for option in (side2-prompt-options prompt) for index from 0
-                    collect (let ((choice index))
-                              (ui-btn (format nil "~D   ~A" (1+ index) (display-text option 60))
-                                      (lambda () (answer app prompt choice))
-                                      :id (list :option index) :enabled-p open
-                                      :primary (zerop index))))
-              (list (ui-btn "Dismiss question" (lambda () (answer app prompt -1))
-                            :id :dismiss :enabled-p open)
-                    (ui-lbl (if open "Your answer goes to the waiting agent."
-                                "Sending answer to side2d...")))))
-           (list (ui-lbl "No agent is waiting on you.")
-                 (make-instance 'ui-wrapped-label :text (note app))))))))
+       (cond
+         (prompt
+          (let ((agent (side2-prompt-agent prompt))
+                (open (eq (side2-prompt-status prompt) :open)))
+            (append
+             (list (apply #'ui-row
+                          (loop for object in (list prompt agent)
+                                when object
+                                  collect (make-instance 'ui-presentation-chip :object object
+                                                         :ptype (present-object object))))
+                   (ui-lbl (format nil "~A asks:" (if agent (side2-agent-name agent) "An agent")))
+                   (make-instance 'ui-wrapped-label
+                                  :text (display-text (side2-prompt-question prompt) 400)))
+             (loop for option in (side2-prompt-options prompt) for index from 0
+                   collect (let ((choice index))
+                             (ui-btn (format nil "~D   ~A" (1+ index) (display-text option 60))
+                                     (lambda () (answer app prompt choice))
+                                     :id (list :option index) :enabled-p open
+                                     :primary (zerop index))))
+             (list (ui-btn "Dismiss question" (lambda () (answer app prompt -1))
+                           :id :dismiss :enabled-p open)
+                   (ui-lbl (if open "Your answer goes to the waiting agent."
+                               "Sending answer to side2d..."))))))
+         ((and blocked (fboundp 'side2-build-blocked-agent-card-widgets))
+          (funcall 'side2-build-blocked-agent-card-widgets app blocked))
+         (t
+          (list (ui-lbl "No agent is waiting on you.")
+                (make-instance 'ui-wrapped-label :text (note app)))))))))
 
 (defun refresh (app)
   (when (fboundp 'side2-update-agent-unread-state)
