@@ -294,7 +294,7 @@
          (f (if (= f 0.0f0) 0.0f0 f)) ; eliminate -0.0
          (af (abs f)))
     (cond
-      ((and (not (= af 0.0f0)) (or (< af 1.0e-5f0) (>= af 1.0e7f0)))
+      ((and (not (= af 0.0f0)) (or (< af 1.0f-5) (>= af 1.0f7)))
        (let* ((*read-default-float-format* 'single-float)
               (s (format nil "~E" f)))
          ;; Normalize any Lisp exponent marker (d/D/f/F/s/S/l/L/E) to lowercase 'e'
@@ -1607,13 +1607,13 @@
   (the single-float (sqrt (max 0.0f0 (%f x)))))
 
 (defun %s-inversesqrt (x)
-  (/ 1.0f0 (the single-float (sqrt (max 1.0e-12f0 (%f x))))))
+  (/ 1.0f0 (the single-float (sqrt (max 1.0f-12 (%f x))))))
 
 (defun %s-log (x)
-  (float (log (max 1.0e-12f0 (%f x))) 1.0f0))
+  (float (log (max 1.0f-12 (%f x))) 1.0f0))
 
 (defun %s-log2 (x)
-  (float (log (max 1.0e-12f0 (%f x)) 2.0f0) 1.0f0))
+  (float (log (max 1.0f-12 (%f x)) 2.0f0) 1.0f0))
 
 (defun %s-exp (x)
   (float (exp (max -80.0f0 (min 80.0f0 (%f x)))) 1.0f0))
@@ -1874,7 +1874,7 @@
 
 (defun %cpu-normalize (a)
   (let ((len (%cpu-length a)))
-    (if (< len 1.0e-12f0)
+    (if (< len 1.0f-12)
         (if (arrayp a)
             (make-array (length a) :element-type 'single-float :initial-element 0.0f0)
             0.0f0)
