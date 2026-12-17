@@ -61,23 +61,22 @@
           accept-hunk reject-hunk send-to-side2-agent open-side2-buffer
           attach-side2-terminal detach-side2-terminal))
 
-;; Spaces, tabs and layouts; remote hosts; hooks; Activity pairing.
+;; Spaces, tabs and flat shell lists; remote hosts; hooks; Activity pairing.
 (export '(side2-layout-available-p
-          side2-split side2-split-tab side2-split-index side2-split-vertical-p
-          side2-split-ratio side2-split-first side2-split-second side2-split-label
           side2-tab-nodes side2-tab-node side2-tab-active-leaf side2-tab-active-pane
+          side2-tab-shells side2-tab-active-shell side2-tab-active-session-id
           side2-tab-editable-p side2-find-space side2-find-tab side2-daemon-active-space
           side2-space-active-tab
-          side2-tab-layout side2-layout-split side2-layout-close side2-layout-leaves
-          side2-layout-valid-p
+          side2-tab-layout side2-layout-append side2-layout-remove side2-layout-close
+          side2-layout-leaves side2-layout-valid-p
           side2-create-space side2-rename-space side2-select-space
           side2-create-tab side2-close-tab side2-select-tab side2-create-terminal
-          side2-update-tab-layout side2-split-pane side2-close-pane side2-focus-pane
-          side2-set-split
+          side2-update-tab-layout side2-add-shell side2-select-shell side2-close-shell
+          side2-close-pane side2-focus-pane
           create-side2-space rename-side2-space select-side2-space
           create-side2-tab close-side2-tab select-side2-tab
-          split-side2-pane-right split-side2-pane-down close-side2-pane focus-side2-pane
-          flip-side2-split
+          add-side2-shell select-side2-shell close-side2-shell
+          close-side2-pane focus-side2-pane
           ;; Remote hosts
           endpoint-ssh-host endpoint-local-forward-socket endpoint-ssh-process
           endpoint-tunnel-state endpoint-tunnel-message endpoint-tunnel-attempts
@@ -384,10 +383,14 @@ An ABI 4 shim still loads cleanly with transcript features gated off.")
                 %cl-terminal-grid %cl-terminal-frames side2-grid-info)
          (ftype (function (t) (values fixnum fixnum fixnum fixnum fixnum)) %cl-terminal-geometry)
          (ftype (function (t t t t t t t t) t) %cl-paint-terminal)
-         (ftype (function (t t) t) side2-grid-read-text %cl-send-terminal-text %cl-clear-terminal-flags)
+         (ftype (function (t t) t) side2-grid-read-text %cl-send-terminal-text %cl-clear-terminal-flags
+                %cl-close-tab %cl-select-tab %cl-close-shell)
          (ftype (function (t t &optional t) t) side2-grid-scroll)
          (ftype (function (t t t) t) side2-grid-read-cell %cl-paste-to-terminal %cl-send-prompt-answer)
-         (ftype (function (t t t t) t) %cl-send-terminal-key %cl-claim-terminal-size))
+         (ftype (function (t t t t) t) %cl-send-terminal-key %cl-claim-terminal-size)
+         (ftype (function (t &key (:cwd t) (:template t) (:argv t) (:continuation t)) t) %cl-add-shell)
+         (ftype (function (t &key (:select-tab t) (:continuation t)) t) %cl-select-shell)
+         (ftype (function (t &key (:title t) (:cwd t) (:template t) (:continuation t)) t) %cl-create-tab))
 (defvar *library-loaded* nil)
 (defvar *library-problem* "side2 client library not loaded"
   "Why the shim is unavailable, for display.")
@@ -697,27 +700,18 @@ belongs to the editor the user is actually typing in."
    (pinned :initform nil :accessor side2-tab-pinned-p)
    (panes :initform nil :accessor side2-tab-panes)
    (labels :initform nil :accessor side2-tab-labels)
-   ;; The split tree as side2d holds it: a vector indexed by node number whose
-   ;; elements are SIDE2-SPLIT or SIDE2-PANE objects (NIL for a node the root
-   ;; does not reach). Node 0 is the root.
+   ;; Flat vector of SIDE2-PANE shells in this tab (legacy is_split trees are
+   ;; auto-flattened into leaf order on read). ACTIVE-LEAF indexes NODES.
    (nodes :initform #() :accessor side2-tab-nodes)
    (active-leaf :initform 0 :accessor side2-tab-active-leaf)
    (tree-p :initform nil :accessor side2-tab-tree-p)))
 
-(defclass side2-split (side2-object)
-  ((tab :initform nil :accessor side2-split-tab)
-   (index :initform 0 :accessor side2-split-index)
-   ;; True for a vertical divider: the two children sit side by side.
-   (vertical :initform nil :accessor side2-split-vertical-p)
-   ;; The first child's share of the split, in thousandths (50 to 950).
-   (ratio :initform 500 :accessor side2-split-ratio)
-   (first :initform 0 :accessor side2-split-first)
-   (second :initform 0 :accessor side2-split-second))
-  (:documentation "A split node of a tab's layout. Its id is (tab-id . node index)."))
-
 (defclass side2-pane (side2-object)
   ((tab :initform nil :accessor side2-pane-tab)
    (index :initform 0 :accessor side2-pane-index)
+   ;; Raw node index in the last wire TabState from side2d (differs from INDEX
+   ;; only before a legacy split TabState has been flattened on the daemon).
+   (wire-index :initform 0 :accessor %pane-wire-index)
    (kind :initform :terminal :accessor side2-pane-kind)
    (terminal :initform nil :accessor side2-pane-terminal)
    (buffer :initform nil :accessor side2-pane-buffer)
@@ -1770,70 +1764,100 @@ aligned with the text until side2d's own listing arrives."
 (defun side2-space-active-tab (space)
   (find (side2-space-active-tab-id space) (side2-space-tabs space) :key #'side2-object-id))
 (defun side2-tab-node (tab index)
-  "The SIDE2-SPLIT or SIDE2-PANE at node INDEX of TAB, or NIL."
+  "The flat SIDE2-PANE shell at INDEX of TAB, or NIL."
   (let ((nodes (side2-tab-nodes tab)))
     (and (< -1 index (length nodes)) (svref nodes index))))
+(defun side2-tab-shells (tab)
+  "Flat ordered list of shells (SIDE2-PANE entries) in TAB."
+  (side2-tab-panes tab))
 (defun side2-tab-active-pane (tab)
+  "Active shell (SIDE2-PANE) of TAB, falling back to its first shell."
   (let ((node (side2-tab-node tab (side2-tab-active-leaf tab))))
     (if (typep node 'side2-pane) node (first (side2-tab-panes tab)))))
+(defun side2-tab-active-shell (tab)
+  "Active shell (SIDE2-PANE) of TAB (alias for SIDE2-TAB-ACTIVE-PANE)."
+  (side2-tab-active-pane tab))
+(defun side2-tab-active-session-id (tab)
+  "Session ID of TAB's active shell terminal, or NIL if it has no terminal."
+  (let* ((pane (side2-tab-active-pane tab))
+         (term (and pane (side2-pane-terminal pane))))
+    (and term (side2-object-id term))))
 (defun side2-tab-editable-p (tab)
-  "True when TAB's nodes form one tree, which is what a layout edit needs."
+  "True when TAB holds a non-empty flat shell list that can be updated."
   (and (side2-tab-tree-p tab) (plusp (length (side2-tab-nodes tab)))))
 
-(defun %apply-tab-nodes (daemon tab item)
-  "Intern TAB's split tree. Values: its panes in visual order, its splits,
-and a list of (TERMINAL OLD-NAME NEW-NAME) for terminal panes whose protocol
-pane_name changed."
-  (let* ((tab-id (getf item :id)) (nodes (coerce (getf item :nodes) 'simple-vector))
-         (count (length nodes)) (objects (make-array count :initial-element nil))
-         (tree t) (panes nil) (splits nil) (renamed nil))
+(defun %flatten-raw-tab-leaves (nodes)
+  "Extract (RAW-INDEX . NODE-PLIST) pairs for every non-split leaf in wire NODES.
+Auto-flattens legacy binary split trees in visual order (first then second) and
+preserves flat leaf lists in index order."
+  (let* ((count (length nodes))
+         (has-split (loop for i below count thereis (getf (svref nodes i) :split)))
+         (visited (make-array count :initial-element nil))
+         (leaves nil))
     (labels ((walk (index)
-               (if (or (>= index count) (svref objects index))
-                   (setf tree nil)
-                   (let ((node (svref nodes index)))
-                     (if (getf node :split)
-                         (let ((split (%intern daemon 'side2-split (cons tab-id index))))
-                           (setf (side2-split-tab split) tab
-                                 (side2-split-index split) index
-                                 (side2-split-vertical-p split) (getf node :vertical)
-                                 (side2-split-ratio split) (getf node :ratio)
-                                 (side2-split-first split) (getf node :first)
-                                 (side2-split-second split) (getf node :second)
-                                 (svref objects index) split)
-                           (push split splits)
-                           (walk (getf node :first))
-                           (walk (getf node :second)))
-                         (let* ((pane (%intern daemon 'side2-pane (cons tab-id index)))
-                                (new-name (or (getf node :name) ""))
-                                (term (when (and (eq (getf node :pane-kind) :terminal)
-                                                 (plusp (getf node :session-id)))
-                                        (%ensure-terminal daemon (getf node :session-id)))))
-                           (setf (side2-pane-tab pane) tab
-                                 (side2-pane-index pane) index
-                                 (side2-pane-kind pane) (getf node :pane-kind)
-                                 (side2-pane-name pane) new-name
-                                 (side2-pane-harness pane) (getf node :harness)
-                                 (side2-pane-cwd pane) (getf node :cwd)
-                                 (side2-pane-active-p pane) (= index (getf item :active-leaf))
-                                 (side2-pane-terminal pane) term
-                                 (side2-pane-buffer pane)
-                                 (when (plusp (getf node :buffer-id))
-                                   (%lookup daemon 'side2-buffer (getf node :buffer-id)))
-                                 (svref objects index) pane)
-                           (when term
-                             (let ((old-name (%terminal-last-pane-name term)))
-                               (unless (string= old-name new-name)
-                                 (setf (%terminal-last-pane-name term) new-name)
-                                 (push (list term old-name new-name) renamed))))
-                           (push pane panes)))))))
-      (when (plusp count) (walk 0)))
+               (when (and (< -1 index count) (not (svref visited index)))
+                 (setf (svref visited index) t)
+                 (let ((node (svref nodes index)))
+                   (if (getf node :split)
+                       (progn
+                         (walk (getf node :first))
+                         (walk (getf node :second)))
+                       (push (cons index node) leaves))))))
+      (when (plusp count)
+        (when has-split
+          (walk 0))
+        (dotimes (i count)
+          (unless (or (svref visited i) (getf (svref nodes i) :split))
+            (setf (svref visited i) t)
+            (push (cons i (svref nodes i)) leaves)))))
+    (nreverse leaves)))
+
+(defun %apply-tab-nodes (daemon tab item)
+  "Intern TAB's flat shell list, auto-flattening any legacy is_split nodes.
+Values: its panes in flat order, and a list of (TERMINAL OLD-NAME NEW-NAME)
+for terminal shells whose protocol pane_name changed."
+  (let* ((tab-id (getf item :id))
+         (raw-nodes (coerce (getf item :nodes) 'simple-vector))
+         (raw-active (getf item :active-leaf))
+         (leaf-pairs (%flatten-raw-tab-leaves raw-nodes))
+         (count (length leaf-pairs))
+         (objects (make-array count :initial-element nil))
+         (flat-active (or (position raw-active leaf-pairs :key #'car :test #'eql) 0))
+         (panes nil)
+         (renamed nil))
+    (loop for (raw-idx . node) in leaf-pairs
+          for flat-idx from 0
+          do (let* ((pane (%intern daemon 'side2-pane (cons tab-id flat-idx)))
+                    (new-name (or (getf node :name) ""))
+                    (term (when (and (eq (getf node :pane-kind) :terminal)
+                                     (plusp (getf node :session-id)))
+                            (%ensure-terminal daemon (getf node :session-id)))))
+               (setf (side2-pane-tab pane) tab
+                     (side2-pane-index pane) flat-idx
+                     (%pane-wire-index pane) raw-idx
+                     (side2-pane-kind pane) (getf node :pane-kind)
+                     (side2-pane-name pane) new-name
+                     (side2-pane-harness pane) (getf node :harness)
+                     (side2-pane-cwd pane) (getf node :cwd)
+                     (side2-pane-active-p pane) (= flat-idx flat-active)
+                     (side2-pane-terminal pane) term
+                     (side2-pane-buffer pane)
+                     (when (plusp (getf node :buffer-id))
+                       (%lookup daemon 'side2-buffer (getf node :buffer-id)))
+                     (svref objects flat-idx) pane)
+               (when term
+                 (let ((old-name (%terminal-last-pane-name term)))
+                   (unless (string= old-name new-name)
+                     (setf (%terminal-last-pane-name term) new-name)
+                     (push (list term old-name new-name) renamed))))
+               (push pane panes)))
     (setf (side2-tab-nodes tab) objects
-          (side2-tab-active-leaf tab) (getf item :active-leaf)
-          (side2-tab-tree-p tab) (and tree (plusp count) (null (position nil objects))))
-    (values (nreverse panes) splits (nreverse renamed))))
+          (side2-tab-active-leaf tab) flat-active
+          (side2-tab-tree-p tab) (plusp count))
+    (values (nreverse panes) (nreverse renamed))))
 
 (defun %apply-workspace (daemon event)
-  (let* ((tabs nil) (panes nil) (splits nil) (spaces nil) (renamed nil)
+  (let* ((tabs nil) (panes nil) (spaces nil) (renamed nil)
          (previous-id (side2-daemon-active-space-id daemon))
          (previous (side2-find-space daemon previous-id)))
     (dolist (item (getf event :tabs))
@@ -1842,10 +1866,9 @@ pane_name changed."
               (side2-tab-pinned-p tab) (getf item :pinned)
               (side2-tab-labels tab) (getf item :labels)
               (side2-tab-space tab) nil)
-        (multiple-value-bind (leaves branches changes) (%apply-tab-nodes daemon tab item)
+        (multiple-value-bind (leaves changes) (%apply-tab-nodes daemon tab item)
           (setf (side2-tab-panes tab) leaves
-                panes (append leaves panes)
-                splits (append branches splits))
+                panes (append leaves panes))
           (when changes (setf renamed (nconc renamed changes))))
         (push tab tabs)))
     (dolist (item (getf event :spaces))
@@ -1866,7 +1889,6 @@ pane_name changed."
     (%retain daemon 'side2-space (side2-daemon-spaces daemon))
     (%retain daemon 'side2-tab tabs)
     (%retain daemon 'side2-pane panes)
-    (%retain daemon 'side2-split splits)
     (when (and renamed *side2-pane-name-hook*)
       (dolist (entry renamed)
         (handler-case (funcall *side2-pane-name-hook* (first entry) (second entry) (third entry))
@@ -2863,106 +2885,70 @@ background (each (tag . value): :DEFAULT, :PALETTE with an index or :RGB with
 (defconstant +layout-node-octets+ 40 "sizeof(gx_layout_node) in the shim.")
 
 (defun side2-tab-layout (tab)
-  "A fresh layout holding TAB's nodes as they are now, or NIL when they are not
-one tree."
+  "A fresh flat shell layout vector holding TAB's shells (is_split = false) in
+order, carrying each shell's wire origin index, or NIL when TAB is not editable."
   (when (side2-tab-editable-p tab)
     (map 'vector
-         (lambda (node)
-           (etypecase node
-             (side2-split (make-layout-node :split-p t
-                                            :vertical-p (side2-split-vertical-p node)
-                                            :ratio (side2-split-ratio node)
-                                            :first (side2-split-first node)
-                                            :second (side2-split-second node)))
-             (side2-pane (make-layout-node :origin (side2-pane-index node)
-                                           :kind (side2-pane-kind node)))))
+         (lambda (pane)
+           (make-layout-node :split-p nil
+                             :origin (%pane-wire-index pane)
+                             :kind (side2-pane-kind pane)))
          (side2-tab-nodes tab))))
 
 (defun side2-layout-valid-p (layout)
-  "True when LAYOUT is what side2d accepts: 1 to 64 nodes, split ratios from 50
-to 950, and every node reached from the root exactly once."
-  (let* ((count (length layout)) (seen (make-array count :initial-element nil)))
-    (labels ((walk (index)
-               (and (< -1 index count)
-                    (not (svref seen index))
-                    (let ((node (aref layout index)))
-                      (setf (svref seen index) t)
-                      (or (not (layout-node-split-p node))
-                          (and (<= 50 (layout-node-ratio node) 950)
-                               (/= (layout-node-first node) (layout-node-second node))
-                               (walk (layout-node-first node))
-                               (walk (layout-node-second node))))))))
-      (and (<= 1 count +layout-max-nodes+) (walk 0) (every #'identity seen)))))
+  "True when LAYOUT is a valid flat shell list: 1 to 64 leaf nodes (no splits)."
+  (and (vectorp layout)
+       (<= 1 (length layout) +layout-max-nodes+)
+       (every (lambda (node)
+                (and (typep node 'layout-node)
+                     (not (layout-node-split-p node))))
+              layout)))
 
 (defun side2-layout-leaves (layout)
-  "LAYOUT's leaf indices in visual order: left to right, top to bottom."
-  (let ((leaves nil))
-    (labels ((walk (index)
-               (let ((node (aref layout index)))
-                 (cond ((layout-node-split-p node)
-                        (walk (layout-node-first node))
-                        (walk (layout-node-second node)))
-                       (t (push index leaves))))))
-      (when (side2-layout-valid-p layout) (walk 0)))
-    (nreverse leaves)))
+  "Flat leaf indices (0 .. N-1) for LAYOUT when valid, else NIL."
+  (when (side2-layout-valid-p layout)
+    (loop for i below (length layout) collect i)))
 
 (defun %layout-leaf-p (layout index)
   (and (< -1 index (length layout)) (not (layout-node-split-p (aref layout index)))))
 
-(defun side2-layout-split (layout leaf vertical new-leaf &key (ratio 500))
-  "Split the leaf at index LEAF the way the side2 window does: the node becomes
-a split whose first child is the old leaf and whose second is NEW-LEAF, both
-appended. VERTICAL puts them side by side, otherwise one above the other.
-Values: the new layout and NEW-LEAF's index; NIL when LEAF is not a leaf or
-the tab is full."
-  (let ((count (length layout)))
-    (when (and (%layout-leaf-p layout leaf) (<= (+ count 2) +layout-max-nodes+)
-               (<= 50 ratio 950))
-      (let ((new (make-array (+ count 2))))
-        (dotimes (i count) (setf (aref new i) (copy-layout-node (aref layout i))))
-        (setf (aref new count) (copy-layout-node (aref layout leaf))
-              (aref new (1+ count)) new-leaf
-              (aref new leaf) (make-layout-node :split-p t :vertical-p (and vertical t)
-                                                :ratio ratio :first count :second (1+ count)))
-        (values new (1+ count))))))
+(defun side2-layout-append (layout new-leaf)
+  "Append flat leaf NEW-LEAF (is_split = false) to flat LAYOUT.
+Values: the new layout vector and NEW-LEAF's index, or NIL when LAYOUT is
+invalid, full (64 shells), or NEW-LEAF is a split."
+  (when (and (side2-layout-valid-p layout)
+             (typep new-leaf 'layout-node)
+             (not (layout-node-split-p new-leaf))
+             (< (length layout) +layout-max-nodes+))
+    (let* ((count (length layout))
+           (new (make-array (1+ count))))
+      (dotimes (i count)
+        (setf (aref new i) (copy-layout-node (aref layout i))))
+      (setf (aref new count) (copy-layout-node new-leaf))
+      (values new count))))
+
+(defun side2-layout-remove (layout leaf &optional (active leaf))
+  "Remove the flat shell at index LEAF from LAYOUT. ACTIVE is the tab's active
+shell index before the edit. Values: the new flat layout and the new active
+index; NIL when LEAF is invalid or is the tab's only shell (close the tab instead)."
+  (let ((count (and (side2-layout-valid-p layout) (length layout))))
+    (when (and count (> count 1) (< -1 leaf count))
+      (let ((out (make-array (1- count)))
+            (j 0))
+        (dotimes (i count)
+          (unless (= i leaf)
+            (setf (aref out j) (copy-layout-node (aref layout i)))
+            (incf j)))
+        (let ((next-active (cond ((not (and (integerp active) (< -1 active count)))
+                                  (min leaf (- count 2)))
+                                 ((< active leaf) active)
+                                 ((> active leaf) (1- active))
+                                 (t (min leaf (- count 2))))))
+          (values out next-active))))))
 
 (defun side2-layout-close (layout leaf &optional (active leaf))
-  "Remove the leaf at index LEAF: its sibling takes the place of their split,
-and the nodes are renumbered from the root. ACTIVE is the tab's active leaf
-before the edit. Values: the new layout and the leaf to make active; NIL when
-LEAF is the tab's only pane (close the tab instead)."
-  (let* ((count (length layout))
-         (parent (and (%layout-leaf-p layout leaf) (side2-layout-valid-p layout)
-                      (position-if (lambda (node)
-                                     (and (layout-node-split-p node)
-                                          (or (= leaf (layout-node-first node))
-                                              (= leaf (layout-node-second node)))))
-                                   layout))))
-    (when parent
-      (let* ((split (aref layout parent))
-             (sibling (if (= leaf (layout-node-first split))
-                          (layout-node-second split)
-                          (layout-node-first split)))
-             (map (make-array count :initial-element nil))
-             (out (make-array (- count 2)))
-             (next 0))
-        (labels ((source (index) (if (= index parent) sibling index))
-                 (walk (index)
-                   (let* ((from (source index)) (node (copy-layout-node (aref layout from)))
-                          (to next))
-                     (incf next)
-                     (setf (svref map from) to (aref out to) node)
-                     (when (layout-node-split-p node)
-                       (setf (layout-node-first node) (walk (layout-node-first node))
-                             (layout-node-second node) (walk (layout-node-second node))))
-                     to)))
-          (walk 0))
-        (let ((target (and (/= active leaf) (< -1 active count) (svref map active))))
-          (unless (and target (not (layout-node-split-p (aref out target))))
-            (setf target (svref map sibling))
-            (loop while (layout-node-split-p (aref out target))
-                  do (setf target (layout-node-first (aref out target)))))
-          (values out target))))))
+  "Remove the flat shell at index LEAF from LAYOUT (alias for SIDE2-LAYOUT-REMOVE)."
+  (side2-layout-remove layout leaf active))
 
 (defun %pack-layout (layout)
   "LAYOUT as an array of the shim's gx_layout_node records."
@@ -3175,14 +3161,17 @@ of a shell/agent started in CWD when neither is given."
 
 (defun side2-create-tab (space &key (title "shell") (cwd (side2-space-cwd space))
                                  terminal buffer template argv continuation)
-  "Add a tab to SPACE with one pane: TERMINAL or BUFFER when given, else a new
+  "Add a tab to SPACE with one shell: TERMINAL or BUFFER when given, else a new
 shell or starter agent (TEMPLATE / ARGV) started in CWD. side2d makes the new
 tab the Space's active one. CONTINUATION receives the SIDE2-TAB."
-  (let ((daemon (side2-object-daemon space))
-        (problem (%name-problem title "the tab title"))
-        (tpl (%normalize-template-name template)))
+  (let* ((daemon (side2-object-daemon space))
+         (endpoint (and daemon (side2-daemon-endpoint daemon)))
+         (problem (%name-problem title "the tab title"))
+         (tpl (%normalize-template-name template)))
     (cond (problem (%refuse continuation problem))
           ((not (side2-daemon-live-p daemon)) (%refuse continuation "side2d is not connected"))
+          ((side2-cl-endpoint-p endpoint)
+           (%cl-create-tab space :title title :cwd cwd :template tpl :continuation continuation))
           (t (%with-new-leaf
               daemon cwd terminal buffer continuation
               (lambda (leaf)
@@ -3200,40 +3189,48 @@ tab the Space's active one. CONTINUATION receives the SIDE2-TAB."
 (defun side2-close-tab (tab &optional continuation)
   "Close TAB. Its terminals keep running, as they do when the side2 window
 closes a tab."
-  (%send-edit (side2-object-daemon tab) continuation
-              (lambda (handle request) (%tab-close handle request (side2-object-id tab)))))
+  (let* ((daemon (side2-object-daemon tab))
+         (endpoint (and daemon (side2-daemon-endpoint daemon))))
+    (if (side2-cl-endpoint-p endpoint)
+        (%cl-close-tab tab continuation)
+        (%send-edit daemon continuation
+                    (lambda (handle request) (%tab-close handle request (side2-object-id tab)))))))
 
 (defun side2-select-tab (tab &optional continuation)
   "Make TAB the active tab of its Space."
-  (let ((space (side2-tab-space tab)))
-    (if space
-        (%send-edit (side2-object-daemon tab) continuation
-                    (lambda (handle request)
-                      (%tab-select handle request (side2-object-id space) (side2-object-id tab))))
-        (%refuse continuation "that tab is in no Space"))))
+  (let* ((space (side2-tab-space tab))
+         (daemon (side2-object-daemon tab))
+         (endpoint (and daemon (side2-daemon-endpoint daemon))))
+    (cond ((null space) (%refuse continuation "that tab is in no Space"))
+          ((side2-cl-endpoint-p endpoint) (%cl-select-tab tab continuation))
+          (t (%send-edit daemon continuation
+                         (lambda (handle request)
+                           (%tab-select handle request (side2-object-id space) (side2-object-id tab))))))))
 
 (defun %tab-current-p (tab)
   (eq tab (side2-find-tab (side2-object-daemon tab) (side2-object-id tab))))
 
 (defun side2-update-tab-layout (tab layout &key active-leaf title (pinned :keep) (cwd "")
                                              template continuation)
-  "Replace TAB's split tree with LAYOUT, a vector made by SIDE2-TAB-LAYOUT,
-SIDE2-LAYOUT-SPLIT or SIDE2-LAYOUT-CLOSE from TAB as it is now. ACTIVE-LEAF
-defaults to the tab's active pane where LAYOUT still has it. TITLE and PINNED
-change those too. CWD is where a new shell pane restarts. CONTINUATION
-receives the SIDE2-TAB."
+  "Replace TAB's flat shell list with LAYOUT, a flat vector made by
+SIDE2-TAB-LAYOUT, SIDE2-LAYOUT-APPEND or SIDE2-LAYOUT-REMOVE from TAB as it is
+now. ACTIVE-LEAF defaults to the tab's active shell where LAYOUT still has it.
+TITLE and PINNED change those too. CWD is where a new shell restarts.
+CONTINUATION receives the SIDE2-TAB."
   (let* ((daemon (side2-object-daemon tab))
          (leaves (and (vectorp layout) (side2-layout-leaves layout)))
+         (active-pane (side2-tab-active-pane tab))
          (active (or active-leaf
-                     (let ((origin (side2-tab-active-leaf tab)))
-                       (find origin leaves
-                             :key (lambda (index) (layout-node-origin (aref layout index)))))
+                     (when active-pane
+                       (let ((origin (%pane-wire-index active-pane)))
+                         (find origin leaves
+                               :key (lambda (index) (layout-node-origin (aref layout index))))))
                      (first leaves)))
          (problem (and title (%name-problem title "the tab title")))
          (tpl (%normalize-template-name template)))
     (cond ((not (%tab-current-p tab)) (%refuse continuation "that tab is gone"))
           ((null leaves) (%refuse continuation "that is not a layout side2d accepts"))
-          ((not (member active leaves)) (%refuse continuation "the active pane must be a leaf"))
+          ((not (member active leaves)) (%refuse continuation "the active shell must be a leaf"))
           (problem (%refuse continuation problem))
           (t (let ((octets (%pack-layout layout)) (revision (side2-daemon-workspace-rev daemon)))
                (sb-sys:with-pinned-objects (octets)
@@ -3255,93 +3252,118 @@ receives the SIDE2-TAB."
 
 (defgeneric side2-object-current-p (object)
   (:documentation "True while OBJECT is still part of its daemon's workspace. A
-layout edit renumbers a tab's nodes, so a pane or split held from before one
-may no longer be.")
+tab edit renumbers a tab's flat shell list, so a pane held from before one may
+no longer be current.")
   (:method ((object t)) nil)
   (:method ((object side2-space))
     (eq object (side2-find-space (side2-object-daemon object) (side2-object-id object))))
   (:method ((object side2-tab)) (%tab-current-p object))
-  (:method ((object side2-pane)) (%pane-current-p object))
-  (:method ((object side2-split))
-    (let ((tab (side2-split-tab object)))
-      (and tab (%tab-current-p tab)
-           (eq object (side2-tab-node tab (side2-split-index object)))))))
+  (:method ((object side2-pane)) (%pane-current-p object)))
 
 (defun %pane-cwd (pane)
-  (let ((space (side2-tab-space (side2-pane-tab pane))))
-    (cond ((plusp (length (side2-pane-cwd pane))) (side2-pane-cwd pane))
+  (let ((space (and pane (side2-pane-tab pane) (side2-tab-space (side2-pane-tab pane)))))
+    (cond ((and pane (plusp (length (side2-pane-cwd pane)))) (side2-pane-cwd pane))
           (space (side2-space-cwd space))
           (t ""))))
 
-(defun side2-split-pane (pane &key vertical terminal buffer (ratio 500) cwd template argv continuation)
-  "Split PANE in two and make the new half the active pane. VERTICAL puts the
-new pane to the right of PANE, otherwise below it. The new pane shows TERMINAL
-or BUFFER when given, else a new shell or starter agent (TEMPLATE / ARGV)
-started in CWD (defaulting to PANE's directory). CONTINUATION receives the
-SIDE2-TAB."
-  (let ((daemon (side2-object-daemon pane))
-        (tab (side2-pane-tab pane))
-        (tpl (%normalize-template-name template))
-        (use-cwd nil))
-    (cond ((not (%pane-current-p pane)) (%refuse continuation "that pane is gone"))
-          ((not (side2-tab-editable-p tab)) (%refuse continuation "that tab's layout is damaged"))
-          ((> (+ 2 (length (side2-tab-nodes tab))) +layout-max-nodes+)
-           (%refuse continuation "that tab is full"))
+(defun %tab-cwd (tab &optional pane)
+  (let ((ref (or pane (side2-tab-active-pane tab)))
+        (space (and tab (side2-tab-space tab))))
+    (cond ((and ref (plusp (length (side2-pane-cwd ref)))) (side2-pane-cwd ref))
+          (space (side2-space-cwd space))
+          (t ""))))
+
+(defun side2-add-shell (target &key terminal buffer cwd template argv continuation)
+  "Append a new flat shell (is_split = false) to TARGET (a SIDE2-TAB or
+SIDE2-PANE) and make it the tab's active shell. Uses TerminalCreate + flat
+TabUpdate on :SHIM and tab.add_shell on :CL-SIDE2. CONTINUATION receives the
+updated SIDE2-TAB."
+  (let* ((pane (when (typep target 'side2-pane) target))
+         (tab (typecase target
+                (side2-tab target)
+                (side2-pane (side2-pane-tab target))
+                (otherwise nil)))
+         (daemon (and tab (side2-object-daemon tab)))
+         (endpoint (and daemon (side2-daemon-endpoint daemon)))
+         (tpl (%normalize-template-name template))
+         (use-cwd (if (and (stringp cwd) (plusp (length cwd))) cwd (%tab-cwd tab pane))))
+    (cond ((null tab) (%refuse continuation "select a tab or shell first"))
+          ((not (%tab-current-p tab)) (%refuse continuation "that tab is gone"))
           ((not (side2-daemon-live-p daemon)) (%refuse continuation "side2d is not connected"))
-          (t (setf use-cwd (if (and (stringp cwd) (plusp (length cwd))) cwd (%pane-cwd pane)))
-             (%with-new-leaf
+          ((side2-cl-endpoint-p endpoint)
+           (%cl-add-shell tab :cwd use-cwd :template tpl :argv argv :continuation continuation))
+          ((not (side2-tab-editable-p tab)) (%refuse continuation "that tab's shell list is damaged"))
+          ((>= (length (side2-tab-nodes tab)) +layout-max-nodes+)
+           (%refuse continuation "that tab is full"))
+          (t (%with-new-leaf
               daemon use-cwd terminal buffer continuation
               (lambda (leaf)
-                ;; A new shell took a round trip: the tab may have changed.
-                (if (%pane-current-p pane)
+                (if (%tab-current-p tab)
                     (multiple-value-bind (layout active)
-                        (side2-layout-split (side2-tab-layout tab) (side2-pane-index pane)
-                                            vertical leaf :ratio ratio)
+                        (side2-layout-append (side2-tab-layout tab) leaf)
                       (if layout
                           (side2-update-tab-layout tab layout :active-leaf active :cwd use-cwd
                                                               :template tpl :continuation continuation)
-                          (%refuse continuation "that split is not possible")))
-                    (%refuse continuation "the layout changed; try again")))
+                          (%refuse continuation "could not append shell to tab")))
+                    (%refuse continuation "the tab changed; try again")))
               :template tpl :argv argv)))))
 
-(defun side2-close-pane (pane &optional continuation)
-  "Remove PANE from its tab; its sibling takes the room. Closing a tab's only
-pane closes the tab. The pane's terminal keeps running."
-  (let ((tab (side2-pane-tab pane)))
-    (cond ((not (%pane-current-p pane)) (%refuse continuation "that pane is gone"))
-          ((not (side2-tab-editable-p tab)) (%refuse continuation "that tab's layout is damaged"))
-          ((= 1 (length (side2-tab-nodes tab))) (side2-close-tab tab continuation))
+(defun side2-close-shell (pane &optional continuation)
+  "Remove shell PANE from its tab's flat shell list. Closing a tab's sole shell
+closes the tab. The shell's terminal keeps running."
+  (let* ((tab (and (typep pane 'side2-pane) (side2-pane-tab pane)))
+         (daemon (and tab (side2-object-daemon tab)))
+         (endpoint (and daemon (side2-daemon-endpoint daemon))))
+    (cond ((not (and (typep pane 'side2-pane) (%pane-current-p pane)))
+           (%refuse continuation "that shell is gone"))
+          ((side2-cl-endpoint-p endpoint)
+           (%cl-close-shell pane continuation))
+          ((not (side2-tab-editable-p tab)) (%refuse continuation "that tab's shell list is damaged"))
+          ((<= (length (side2-tab-nodes tab)) 1) (side2-close-tab tab continuation))
           (t (multiple-value-bind (layout active)
-                 (side2-layout-close (side2-tab-layout tab) (side2-pane-index pane)
-                                     (side2-tab-active-leaf tab))
+                 (side2-layout-remove (side2-tab-layout tab) (side2-pane-index pane)
+                                      (side2-tab-active-leaf tab))
                (if layout
                    (side2-update-tab-layout tab layout :active-leaf active
                                                        :continuation continuation)
-                   (%refuse continuation "that pane cannot be closed")))))))
+                   (%refuse continuation "that shell cannot be closed")))))))
+
+(defun side2-close-pane (pane &optional continuation)
+  "Remove PANE from its tab's flat shell list (alias for SIDE2-CLOSE-SHELL)."
+  (side2-close-shell pane continuation))
+
+(defun side2-select-shell (target &key (select-tab t) continuation)
+  "Set TARGET (a SIDE2-PANE or SIDE2-TERMINAL) as its tab's active shell
+(active-leaf / active-session-id), and when SELECT-TAB is true also select its
+tab as the Space's active tab. Dispatches to tab.select_shell on :CL-SIDE2 and
+flat TabUpdate (+ TabSelect if needed) on :SHIM."
+  (let* ((pane (typecase target
+                 (side2-pane target)
+                 (side2-terminal (side2-terminal-pane target))
+                 (otherwise nil)))
+         (tab (and pane (side2-pane-tab pane)))
+         (space (and tab (side2-tab-space tab)))
+         (daemon (and tab (side2-object-daemon tab)))
+         (endpoint (and daemon (side2-daemon-endpoint daemon))))
+    (cond ((not (and pane (%pane-current-p pane)))
+           (%refuse continuation "that shell is gone"))
+          ((not (side2-daemon-live-p daemon))
+           (%refuse continuation "side2d is not connected"))
+          ((side2-cl-endpoint-p endpoint)
+           (%cl-select-shell pane :select-tab select-tab :continuation continuation))
+          ((not (side2-tab-editable-p tab))
+           (%refuse continuation "that tab's shell list is damaged"))
+          (t
+           (when (and select-tab space
+                      (not (eql (side2-object-id tab) (side2-space-active-tab-id space))))
+             (side2-select-tab tab))
+           (side2-update-tab-layout tab (side2-tab-layout tab)
+                                    :active-leaf (side2-pane-index pane)
+                                    :continuation continuation)))))
 
 (defun side2-focus-pane (pane &optional continuation)
-  "Make PANE its tab's active pane."
-  (let ((tab (side2-pane-tab pane)))
-    (cond ((not (%pane-current-p pane)) (%refuse continuation "that pane is gone"))
-          ((not (side2-tab-editable-p tab)) (%refuse continuation "that tab's layout is damaged"))
-          (t (side2-update-tab-layout tab (side2-tab-layout tab)
-                                      :active-leaf (side2-pane-index pane)
-                                      :continuation continuation)))))
-
-(defun side2-set-split (split &key (vertical nil vertical-given) ratio continuation)
-  "Change SPLIT's direction, its RATIO (the first child's share in thousandths,
-50 to 950), or both."
-  (let* ((tab (side2-split-tab split))
-         (layout (and tab (%tab-current-p tab)
-                      (eq split (side2-tab-node tab (side2-split-index split)))
-                      (side2-tab-layout tab))))
-    (cond ((null layout) (%refuse continuation "that split is gone"))
-          ((and ratio (not (and (integerp ratio) (<= 50 ratio 950))))
-           (%refuse continuation "a split ratio is from 50 to 950"))
-          (t (let ((node (aref layout (side2-split-index split))))
-               (when vertical-given (setf (layout-node-vertical-p node) (and vertical t)))
-               (when ratio (setf (layout-node-ratio node) ratio))
-               (side2-update-tab-layout tab layout :continuation continuation))))))
+  "Make PANE its tab's active shell (alias for SIDE2-SELECT-SHELL)."
+  (side2-select-shell pane :select-tab t :continuation continuation))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 5d. Remote hosts
@@ -4040,10 +4062,8 @@ CONTINUATION receives the :IMAGE-DATA event plist (:PATH, :MIME-TYPE, :OCTETS,
 (define-presentation-type side2-daemon (presentation-object)
   "A running side2d and its workspace.")
 (define-presentation-type side2-space (side2-object) "A side2 Space: a named project workspace.")
-(define-presentation-type side2-tab (side2-object) "A side2 Tab: one pane layout in a Space.")
-(define-presentation-type side2-pane (side2-object) "A terminal or editor pane in a side2 Tab.")
-(define-presentation-type side2-split (side2-object)
-  "A split in a side2 Tab's layout: two panes or splits side by side, or one above the other.")
+(define-presentation-type side2-tab (side2-object) "A side2 Tab: a flat list of shells in a Space.")
+(define-presentation-type side2-pane (side2-object) "A shell or editor pane in a side2 Tab.")
 (define-presentation-type side2-forwarded-endpoint (side2-endpoint)
   "A side2d on another host, reached through an ssh tunnel.")
 (define-presentation-type side2-fleet-endpoint (side2-endpoint)
@@ -4097,12 +4117,6 @@ characters become ?; the canvas fonts draw the rest of Unicode."
            (t (format nil "~(~A~) pane" (side2-pane-kind pane))))
      48)))
 
-(defun side2-split-label (split)
-  "The split's direction and the share each side has, in percent."
-  (let ((share (round (side2-split-ratio split) 10)))
-    (format nil "~:[top / bottom~;left | right~]  ~D:~D" (side2-split-vertical-p split)
-            share (- 100 share))))
-
 (defun side2-buffer-label (buffer)
   (let ((name (file-namestring (side2-buffer-path buffer))))
     (display-text (if (plusp (length name)) name (format nil "buffer #~D" (side2-object-id buffer)))
@@ -4150,9 +4164,7 @@ characters become ?; the canvas fonts draw the rest of Unicode."
 (defmethod present-object ((object side2-tab))
   (values 'side2-tab (format nil "#<SIDE2-TAB ~A>" (display-text (side2-tab-title object) 32))))
 (defmethod present-object ((object side2-pane))
-  (values 'side2-pane (format nil "#<SIDE2-PANE ~A>" (side2-pane-label object))))
-(defmethod present-object ((object side2-split))
-  (values 'side2-split (format nil "#<SIDE2-SPLIT ~A>" (side2-split-label object))))
+  (values 'side2-pane (format nil "#<SIDE2-SHELL ~A>" (side2-pane-label object))))
 (defmethod present-object ((object side2-hook))
   (values 'side2-hook (format nil "#<SIDE2-HOOK ~A ~A>" (side2-hook-name object)
                               (side2-hook-event object))))
@@ -4299,31 +4311,17 @@ characters become ?; the canvas fonts draw the rest of Unicode."
 
 (defmethod inspect-object :after ((object side2-tab) pane)
   (pane-divider pane)
-  (%line pane "LAYOUT: ~D panes, ~D splits~:[   (damaged: not editable)~;~]"
+  (%line pane "SHELLS: ~D~:[   (not editable)~;~]"
          (length (side2-tab-panes object))
-         (count-if (lambda (node) (typep node 'side2-split)) (side2-tab-nodes object))
          (side2-tab-editable-p object))
-  (loop for node across (side2-tab-nodes object)
-        when (typep node 'side2-split) do (%link pane node))
-  (pane-pill-row pane (list (%action "[SELECT TAB]" object #x7DCFFFFF 'select-side2-tab)
+  (pane-pill-row pane (list (%action "[+ SHELL]" object #x9ECE6AFF 'add-side2-shell)
+                            (%action "[SELECT TAB]" object #x7DCFFFFF 'select-side2-tab)
                             (%action "[CLOSE TAB]" object #xF7768EFF 'close-side2-tab))))
 
 (defmethod inspect-object :after ((object side2-pane) pane)
-  (pane-pill-row pane (list (%action "[SPLIT V]" object #x9ECE6AFF 'split-side2-pane-right)
-                            (%action "[SPLIT H]" object #x9ECE6AFF 'split-side2-pane-down)
-                            (%action "[FOCUS]" object #x7DCFFFFF 'focus-side2-pane)
-                            (%action "[CLOSE PANE]" object #xF7768EFF 'close-side2-pane))))
-
-(defmethod inspect-object ((object side2-split) pane)
-  (pane-text-line pane (format nil "SIDE2 SPLIT  ~A" (side2-split-label object)) :font :ui-bold)
-  (%line pane "NODE: ~D   RATIO: ~D / 1000" (side2-split-index object) (side2-split-ratio object))
-  (pane-divider pane)
-  (let ((tab (side2-split-tab object)))
-    (%link pane tab)
-    (when tab
-      (%link pane (side2-tab-node tab (side2-split-first object)))
-      (%link pane (side2-tab-node tab (side2-split-second object)))))
-  (pane-pill-row pane (list (%action "[FLIP]" object #xBB9AF7FF 'flip-side2-split))))
+  (pane-pill-row pane (list (%action "[+ SHELL]" (side2-pane-tab object) #x9ECE6AFF 'add-side2-shell)
+                            (%action "[SELECT SHELL]" object #x7DCFFFFF 'select-side2-shell)
+                            (%action "[CLOSE SHELL]" object #xF7768EFF 'close-side2-shell))))
 
 (defmethod inspect-object ((object side2-hook) pane)
   (pane-text-line pane (format nil "SIDE2 HOOK  ~A" (side2-hook-name object)) :font :ui-bold)
@@ -4539,25 +4537,25 @@ Generix runs for the endpoint is started again first if it is down."
   "Close a side2 tab. Its terminals keep running."
   (side2-close-tab tab))
 
-(define-command split-side2-pane-right ((pane side2-pane)) ()
-  "Split a side2 pane with a vertical divider: a new shell opens to its right."
-  (side2-split-pane pane :vertical t))
+(define-command add-side2-shell ((tab side2-tab)) ()
+  "Append a new shell to a side2 tab and make it active."
+  (side2-add-shell tab))
 
-(define-command split-side2-pane-down ((pane side2-pane)) ()
-  "Split a side2 pane with a horizontal divider: a new shell opens below it."
-  (side2-split-pane pane :vertical nil))
+(define-command select-side2-shell ((pane side2-pane)) ()
+  "Select this shell's tab and make this shell the active shell."
+  (side2-select-shell pane :select-tab t))
+
+(define-command close-side2-shell ((pane side2-pane)) ()
+  "Remove a shell from its side2 tab (or close the tab if it is the sole shell)."
+  (side2-close-shell pane))
 
 (define-command focus-side2-pane ((pane side2-pane)) ()
-  "Make this the active pane of its side2 tab."
+  "Make this the active shell of its side2 tab."
   (side2-focus-pane pane))
 
 (define-command close-side2-pane ((pane side2-pane)) ()
-  "Remove a pane from its side2 tab. Its terminal keeps running."
+  "Remove a shell from its side2 tab. Its terminal keeps running."
   (side2-close-pane pane))
-
-(define-command flip-side2-split ((split side2-split)) ()
-  "Turn a side2 split from side by side to one above the other, or back."
-  (side2-set-split split :vertical (not (side2-split-vertical-p split))))
 
 (define-command reconnect-side2-host ((endpoint side2-endpoint)) ()
   "Start a remote side2d's ssh tunnel or FleetMesh peer afresh and connect to it again."

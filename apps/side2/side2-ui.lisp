@@ -11,6 +11,7 @@
           side2-nav-open-p set-side2-nav-open toggle-side2-nav
           *side2-open-file-fn* side2-terminal-path-at-cell
           side2-terminal-view-mode set-side2-terminal-view-mode
+          side2-add-shell-in-active-tab side2-next-shell-in-tab side2-prev-shell-in-tab
           parse-transcript-jsonl
           chat-message chat-message-role chat-message-text
           chat-message-tool-name chat-message-tool-detail chat-message-file-refs
@@ -53,9 +54,9 @@
 ;;; The Hosts bar lists the local side2d and the remote ones side by side, each
 ;;; with a status light, and adds, reconnects and disconnects remote hosts. The
 ;;; SYNC ACTIVITIES checkbox in the toolbar pairs side2 Spaces with Activities. The
-;;; buttons above the tree edit the workspace of the side2d: they add and close
-;;; tabs and split, focus and close panes. The tree shows each tab's splits as
-;;; rows of their own.
+;;; buttons below the tree edit the workspace of the side2d: they add and close
+;;; spaces, tabs and flat shells inside a tab, and switch between shells. The tree
+;;; always shows Daemon -> Space -> Tab -> Shell(s) with no split-pane rows.
 
 (defvar *side2-auto-connect* t
   "When true, opening Mission Control with no endpoint configured connects to
@@ -445,58 +446,49 @@ siblings placed after it in a UI-VSTACK are never starved when content grows tal
                   (otherwise "")))
         (or custom (side2-pane-label pane)))))
 
-(defun layout-rows (tab &optional flatten-p)
-  "TAB's panes as tree rows. When FLATTEN-P is true, omits internal split rows."
-  (if flatten-p
-      (loop for pane in (side2-tab-panes tab)
-            collect (list pane (display-text (%compact-pane-label pane) 42)))
-      (labels ((row (index)
-                 (let ((node (side2-tab-node tab index)))
-                   (typecase node
-                     (side2-split
-                      (list* node (format nil "split  ~A" (side2-split-label node))
-                             (remove nil (list (row (side2-split-first node))
-                                               (row (side2-split-second node))))))
-                     (side2-pane (list node (%pane-display-label node)))))))
-        (if (side2-tab-editable-p tab)
-            (remove nil (list (row 0)))
-            (loop for pane in (side2-tab-panes tab) collect (list pane (%pane-display-label pane)))))))
+(defun layout-rows (tab &optional compact-p)
+  "TAB's flat shell list as tree rows (Host -> Space -> Tab -> Shell(s), never split rows)."
+  (loop for pane in (side2-tab-panes tab)
+        collect (list pane
+                      (if compact-p
+                          (display-text (%compact-pane-label pane) 42)
+                          (%pane-display-label pane)))))
 
-(defun tree-rows (&optional compact-p show-splits-p)
-  (let ((flatten (and compact-p (not show-splits-p))))
-    (append
-     (when (fboundp 'side2-unread-tree-rows) (funcall 'side2-unread-tree-rows))
-     (loop for endpoint in (side2-endpoints)
-          for daemon = (endpoint-daemon endpoint)
-          for text = (if compact-p
-                         (multiple-value-bind (word _led) (host-state endpoint)
-                           (declare (ignore _led))
-                           (display-text (format nil "~A  ~A" (endpoint-label endpoint) word) 48))
-                         (display-text (format nil "~A  ~A" (endpoint-label endpoint) (link-text endpoint)) 60))
-          collect
-          (if daemon
-              (list* daemon text
-                     (loop for space in (side2-daemon-spaces daemon)
-                           collect
-                           (list* space
-                                  (display-text
-                                   (if compact-p
-                                       (format nil "~A~:[~;  ★~]" (side2-space-name space)
-                                               (= (side2-object-id space)
-                                                  (side2-daemon-active-space-id daemon)))
-                                       (format nil "~A~:[~;  (active)~]" (side2-space-name space)
-                                               (= (side2-object-id space)
-                                                  (side2-daemon-active-space-id daemon))))
-                                   48)
-                                  (loop for tab in (side2-space-tabs space)
-                                        collect
-                                        (list* tab
-                                               (display-text
-                                                (format nil "~A~:[~;  [pinned]~]"
-                                                        (side2-tab-title tab) (side2-tab-pinned-p tab))
-                                                48)
-                                               (layout-rows tab flatten))))))
-              (list endpoint text))))))
+(defun tree-rows (&optional compact-p ignored-show-splits-p)
+  (declare (ignore ignored-show-splits-p))
+  (append
+   (when (fboundp 'side2-unread-tree-rows) (funcall 'side2-unread-tree-rows))
+   (loop for endpoint in (side2-endpoints)
+         for daemon = (endpoint-daemon endpoint)
+         for text = (if compact-p
+                        (multiple-value-bind (word _led) (host-state endpoint)
+                          (declare (ignore _led))
+                          (display-text (format nil "~A  ~A" (endpoint-label endpoint) word) 48))
+                        (display-text (format nil "~A  ~A" (endpoint-label endpoint) (link-text endpoint)) 60))
+         collect
+         (if daemon
+             (list* daemon text
+                    (loop for space in (side2-daemon-spaces daemon)
+                          collect
+                          (list* space
+                                 (display-text
+                                  (if compact-p
+                                      (format nil "~A~:[~;  ★~]" (side2-space-name space)
+                                              (= (side2-object-id space)
+                                                 (side2-daemon-active-space-id daemon)))
+                                      (format nil "~A~:[~;  (active)~]" (side2-space-name space)
+                                              (= (side2-object-id space)
+                                                 (side2-daemon-active-space-id daemon))))
+                                  48)
+                                 (loop for tab in (side2-space-tabs space)
+                                       collect
+                                       (list* tab
+                                              (display-text
+                                               (format nil "~A~:[~;  [pinned]~]"
+                                                       (side2-tab-title tab) (side2-tab-pinned-p tab))
+                                               48)
+                                              (layout-rows tab compact-p))))))
+             (list endpoint text)))))
 
 ;;; Scope helpers: filter main-pane views by the Space, Tab, or Daemon picked on the left.
 
@@ -2381,6 +2373,12 @@ Returns (VALUES resolved-path line col) or NIL."
                (fboundp 'side2-handle-finder-shortcut))
       (when (funcall 'side2-handle-finder-shortcut node)
         (return-from ui-handle-key t)))
+    ;; Flat shell shortcuts (Ctrl+Shift+T add shell, Ctrl+Shift+[ / ] prev/next shell in tab).
+    (when (and (= (logand mods #x4d) 5) (member ks '(#x74 #x54 #x5b #x7b #x5d #x7d))
+               (fboundp 'side2-handle-dialog-shortcut) (fboundp '%app-for-ui-node))
+      (let ((owner (funcall '%app-for-ui-node node)))
+        (when (and owner (funcall 'side2-handle-dialog-shortcut owner ks mods state))
+          (return-from ui-handle-key t))))
     ;; Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 zoom the terminal font (before forwarding to side2d).
     (let ((clean (logand mods #x4d)))
       (when (and (logbitp 2 clean) (not (logbitp 3 clean)) (not (logbitp 6 clean)))
@@ -3565,7 +3563,7 @@ Visible only in compact chrome / Workbench mode."
       (set-text (widget app :compact-toggle) (if compact "CMPT" "COMPACT"))
       (set-toggle (widget app :compact-toggle) compact))
     (when (widget app :tree)
-      (let ((want-hdr (if compact '("Spaces & Agents") '("Daemons / Spaces / Tabs / Panes"))))
+      (let ((want-hdr (if compact '("Spaces & Shells") '("Daemons / Spaces / Tabs / Shells"))))
         (unless (equal want-hdr (table-headers (widget app :tree)))
           (setf (table-headers (widget app :tree)) want-hdr)
           (ui-invalidate (widget app :tree)))))
@@ -3972,32 +3970,116 @@ user turned pairing on."
     (side2-space target)
     (side2-tab (side2-tab-space target))
     (side2-pane (side2-tab-space (side2-pane-tab target)))
-    (side2-split (side2-tab-space (side2-split-tab target)))
     (side2-daemon (and (side2-daemon-live-p target) (side2-daemon-active-space target)))))
 
 (defun layout-tab (target)
   (typecase target
     (side2-tab target)
-    (side2-pane (side2-pane-tab target))
-    (side2-split (side2-split-tab target))))
+    (side2-pane (side2-pane-tab target))))
 
 (defun layout-pane (target)
   (typecase target
     (side2-pane target)
     (side2-tab (and (side2-tab-editable-p target) (side2-tab-active-pane target)))))
 
+(defun %active-shell-tab-for-app (app)
+  "Resolve the active SIDE2-TAB for flat shell commands (+ Shell, Next/Prev Shell)."
+  (or (layout-tab (layout-target app))
+      (let* ((tv (widget app :terminal-view))
+             (term (or (term-choice app) (and tv (term-terminal tv))))
+             (pane (and term (side2-terminal-pane term))))
+        (and pane (side2-pane-tab pane)))
+      (let* ((sh (selected-host app))
+             (d (or (and sh (endpoint-daemon sh) (side2-daemon-live-p (endpoint-daemon sh))
+                         (endpoint-daemon sh))
+                    (find-if #'side2-daemon-live-p (side2-daemons))))
+             (sp (and d (or (side2-daemon-active-space d) (first (side2-daemon-spaces d))))))
+        (and sp (or (side2-space-active-tab sp) (first (side2-space-tabs sp)))))))
+
+(defun %activate-shell-in-app (app pane &key (notify-daemon t))
+  "Switch APP's single active shell viewport to PANE and optionally sync active shell on side2d."
+  (when (typep pane 'side2-pane)
+    (let ((term (side2-pane-terminal pane))
+          (tree (widget app :tree)))
+      (setf (layout-target app) pane
+            (layout-note app) "")
+      (when term
+        (setf (term-choice app) term))
+      (when tree
+        (setf (ui-value tree) pane))
+      (when notify-daemon
+        (side2-select-shell pane :select-tab t))
+      (refresh app)
+      (when (terminal-shown-p app)
+        (if (eq (term-view-mode app) :chat)
+            (focus-chat-input app)
+            (focus-terminal app)))
+      pane)))
+
+(defun side2-add-shell-in-active-tab (target &key template cwd continuation)
+  "Append a new flat shell to TARGET's active tab and make it the active shell."
+  (let* ((app (%resolve-mc-app target))
+         (tab (and app (%active-shell-tab-for-app app))))
+    (when (and app tab)
+      (setf (layout-note app) "")
+      (side2-add-shell
+       tab :template template :cwd cwd
+       :continuation
+       (lambda (result problem)
+         (unless (closed-p app)
+           (cond ((typep result 'side2-tab)
+                  (let ((new-pane (side2-tab-active-pane result)))
+                    (if new-pane
+                        (%activate-shell-in-app app new-pane :notify-daemon nil)
+                        (progn
+                          (setf (layout-target app) result)
+                          (refresh app)))))
+                 (result
+                  (refresh app))
+                 (t
+                  (setf (layout-note app) (format nil "+ SHELL: ~A" problem))
+                  (refresh-layout app))))
+         (when continuation (funcall continuation result problem)))))))
+
+(defun %step-shell-in-active-tab (target delta)
+  "Move to the next (+1) or previous (-1) shell inside TARGET's active tab."
+  (let* ((app (%resolve-mc-app target))
+         (tab (and app (%active-shell-tab-for-app app)))
+         (shells (and tab (side2-tab-panes tab)))
+         (count (length shells)))
+    (when (and app (> count 1))
+      (let* ((cur (or (and (typep (layout-target app) 'side2-pane)
+                           (eq tab (side2-pane-tab (layout-target app)))
+                           (layout-target app))
+                      (let* ((tv (widget app :terminal-view))
+                             (term (or (term-choice app) (and tv (term-terminal tv))))
+                             (p (and term (side2-terminal-pane term))))
+                        (and p (eq tab (side2-pane-tab p)) p))
+                      (side2-tab-active-pane tab)))
+             (pos (or (position cur shells :test #'eq) (side2-tab-active-leaf tab) 0))
+             (next-idx (mod (+ pos delta) count))
+             (next-pane (nth next-idx shells)))
+        (when next-pane
+          (%activate-shell-in-app app next-pane :notify-daemon t))))))
+
+(defun side2-next-shell-in-tab (target)
+  "Switch to the next shell inside TARGET's active tab (wrapping around)."
+  (%step-shell-in-active-tab target 1))
+
+(defun side2-prev-shell-in-tab (target)
+  "Switch to the previous shell inside TARGET's active tab (wrapping around)."
+  (%step-shell-in-active-tab target -1))
+
 (defun layout-target-text (target)
   (display-text
    (typecase target
      (side2-space (format nil "Space ~A" (side2-space-name target)))
-     (side2-tab (format nil "Tab ~A: ~D pane~:P" (side2-tab-title target)
+     (side2-tab (format nil "Tab ~A: ~D shell~:P" (side2-tab-title target)
                         (length (side2-tab-panes target))))
-     (side2-pane (format nil "Pane ~A in ~A" (side2-pane-label target)
+     (side2-pane (format nil "Shell ~A in ~A" (side2-pane-label target)
                          (side2-tab-title (side2-pane-tab target))))
-     (side2-split (format nil "Split ~A in ~A" (side2-split-label target)
-                          (side2-tab-title (side2-split-tab target))))
      (side2-daemon "Daemon: + TAB adds to its active Space")
-     (t "Pick a Space, tab or pane."))
+     (t "Pick a Space, tab or shell."))
    64))
 
 (defun refresh-layout (app)
@@ -4011,29 +4093,34 @@ user turned pairing on."
                                  (member (side2-daemon-endpoint (side2-object-daemon target))
                                          (side2-endpoints)))))
       (setf target nil (layout-target app) nil))
-    (let ((live (and target (side2-layout-available-p)
-                     (typep target 'side2-object)
-                     (side2-daemon-live-p (side2-object-daemon target)))))
+    (let* ((live (and target
+                      (typep target 'side2-object)
+                      (side2-daemon-live-p (side2-object-daemon target))
+                      (or (side2-cl-endpoint-p (side2-daemon-endpoint (side2-object-daemon target)))
+                          (side2-layout-available-p))))
+           (tab (and live (layout-tab target)))
+           (pane (and live (layout-pane target)))
+           (multi-shell (and tab (> (length (side2-tab-panes tab)) 1))))
       (set-enabled (widget app :layout-add-space)
                    (and (side2-layout-available-p)
                         (not (null (some #'side2-daemon-live-p (side2-daemons))))))
       (set-enabled (widget app :layout-add-tab)
                    (or (and live (layout-space target))
                        (and (typep target 'side2-daemon) (layout-space target))))
-      (set-enabled (widget app :layout-close-tab) (and live (layout-tab target)))
+      (set-enabled (widget app :layout-close-tab) (not (null tab)))
       (set-enabled (widget app :layout-select)
                    (and live (typep target '(or side2-space side2-tab side2-pane))))
-      (set-enabled (widget app :layout-split-v) (and live (layout-pane target)))
-      (set-enabled (widget app :layout-split-h) (and live (layout-pane target)))
-      (set-enabled (widget app :layout-close-pane) (and live (layout-pane target)))
-      (set-enabled (widget app :layout-flip) (and live (typep target 'side2-split))))
+      (set-enabled (widget app :layout-add-shell) (not (null tab)))
+      (set-enabled (widget app :layout-prev-shell) (not (null multi-shell)))
+      (set-enabled (widget app :layout-next-shell) (not (null multi-shell)))
+      (set-enabled (widget app :layout-close-shell) (not (null pane))))
     (set-text (widget app :layout-status)
               (if (plusp (length (layout-note app)))
                   (display-text (layout-note app) 64)
                   (layout-target-text target)))))
 
 (defun layout-act (app action)
-  "Run one layout button. The reply moves the selection to what the edit made."
+  "Run one flat workspace/shell action button. The reply moves selection to what the edit made."
   (let* ((target (layout-target app))
          (space (layout-space target)) (tab (layout-tab target)) (pane (layout-pane target)))
     (labels ((after (verb choose)
@@ -4042,9 +4129,15 @@ user turned pairing on."
                    (cond (result
                           (setf (layout-note app) "")
                           (let ((next (funcall choose result)))
-                            (when next (setf (layout-target app) next))))
+                            (when next
+                              (setf (layout-target app) next)
+                              (when (typep next 'side2-pane)
+                                (let ((tm (side2-pane-terminal next)))
+                                  (when tm (setf (term-choice app) tm))))
+                              (let ((tree (widget app :tree)))
+                                (when tree (setf (ui-value tree) next))))))
                          (t (setf (layout-note app) (format nil "~A: ~A" verb problem))))
-                   (refresh-layout app))))
+                   (refresh app))))
              (active-pane (result) (and (typep result 'side2-tab) (side2-tab-active-pane result)))
              (same (result) (declare (ignore result)) nil))
       (setf (layout-note app) "")
@@ -4061,35 +4154,27 @@ user turned pairing on."
         (:select (typecase target
                    (side2-space (side2-select-space target (after "SELECT" #'same)))
                    (side2-tab (side2-select-tab target (after "SELECT" #'same)))
-                   (side2-pane (side2-focus-pane target (after "SELECT" #'active-pane)))))
-        (:split-v (when pane
-                    (side2-split-pane pane :vertical t
-                                           :continuation (after "SPLIT V" #'active-pane))))
-        (:split-h (when pane
-                    (side2-split-pane pane :vertical nil
-                                           :continuation (after "SPLIT H" #'active-pane))))
-        (:close-pane (when pane
-                       (let ((home (side2-pane-tab pane)))
-                         (side2-close-pane
-                          pane (after "CLOSE PANE"
-                                      (lambda (result)
-                                        (cond ((typep result 'side2-tab)
-                                               (side2-tab-active-pane result))
-                                              (t (side2-tab-space home)))))))))
-        (:flip (when (typep target 'side2-split)
-                 (let ((index (side2-split-index target)))
-                   (side2-set-split
-                    target :vertical (not (side2-split-vertical-p target))
-                    :continuation (after "FLIP" (lambda (result)
-                                                  (and (typep result 'side2-tab)
-                                                       (side2-tab-node result index)))))))))
+                   (side2-pane (side2-select-shell target :select-tab t
+                                                          :continuation (after "SELECT" #'active-pane)))))
+        (:add-shell (when tab
+                      (side2-add-shell tab :continuation (after "+ SHELL" #'active-pane))))
+        (:prev-shell (side2-prev-shell-in-tab app))
+        (:next-shell (side2-next-shell-in-tab app))
+        (:close-shell (when pane
+                        (let ((home (side2-pane-tab pane)))
+                          (side2-close-shell
+                           pane (after "CLOSE SHELL"
+                                       (lambda (result)
+                                         (cond ((typep result 'side2-tab)
+                                                (side2-tab-active-pane result))
+                                               (t (side2-tab-space home))))))))))
       (refresh-layout app))))
 
 (defun build-layout-bar (app)
-  "The buttons above the tree, in two rows, and the line that says what they act on.
+  "The flat Space/Tab/Shell action buttons below the tree, and the status line.
 In compact chrome mode the rows collapse behind :LAYOUT-TOGGLE."
-  (flet ((action (id text key)
-           (control app 'ui-button id :label text
+  (flet ((action (id text key &optional tooltip)
+           (control app 'ui-button id :label text :tooltip tooltip
                     :action (lambda (node) (declare (ignore node)) (layout-act app key)))))
     (let* ((toggle (control app 'ui-button :layout-toggle :label "LAYOUT ▾"
                             :visible-p nil
@@ -4111,10 +4196,14 @@ In compact chrome mode the rows collapse behind :LAYOUT-TOGGLE."
                                                                   (action :layout-close-tab "CLOSE TAB" :close-tab)
                                                                   (action :layout-select "SELECT" :select)))
                                    (make-instance 'ui-hstack :padding 0
-                                                  :children (list (action :layout-split-v "SPLIT V" :split-v)
-                                                                  (action :layout-split-h "SPLIT H" :split-h)
-                                                                  (action :layout-close-pane "CLOSE PANE" :close-pane)
-                                                                  (action :layout-flip "FLIP" :flip)))
+                                                  :children (list (action :layout-add-shell "+ SHELL" :add-shell
+                                                                          "Append a new shell to the active tab (Ctrl+Shift+T)")
+                                                                  (action :layout-prev-shell "< SHELL" :prev-shell
+                                                                          "Previous shell in active tab (Ctrl+Shift+[)")
+                                                                  (action :layout-next-shell "SHELL >" :next-shell
+                                                                          "Next shell in active tab (Ctrl+Shift+])")
+                                                                  (action :layout-close-shell "CLOSE SHELL" :close-shell
+                                                                          "Close selected shell (or tab if sole shell)")))
                                    (control app 'ui-badge :layout-status)))))
       (control app 'ui-vstack :layout-bar :padding 0
                :children (append (list toggle buttons)
@@ -4407,6 +4496,19 @@ In compact Master-Detail mode:
       (refresh-hosts app)))
   (refresh-layout app)
   (describe-selection app object)
+  ;; Clicking a shell under a tab selects that tab AND sets that shell as active.
+  (when (typep object 'side2-pane)
+    (let* ((tab (side2-pane-tab object))
+           (space (and tab (side2-tab-space tab)))
+           (daemon (and tab (side2-object-daemon tab)))
+           (ep (and daemon (side2-daemon-endpoint daemon))))
+      (when (and tab daemon (side2-daemon-live-p daemon)
+                 (or (side2-cl-endpoint-p ep)
+                     (and (side2-layout-available-p) (side2-tab-editable-p tab)))
+                 (or (not (side2-pane-active-p object))
+                     (and space (not (eql (side2-object-id tab)
+                                          (side2-space-active-tab-id space))))))
+        (side2-select-shell object :select-tab t))))
   (when (compact-chrome-p app)
     (typecase object
       ((or side2-endpoint side2-daemon side2-space side2-tab)
@@ -4419,7 +4521,11 @@ In compact Master-Detail mode:
                              (and d (side2-daemon-terminals d)))))))
            (when (and terms (not (member (term-choice app) terms)))
              (setf (term-choice app)
-                   (or (find-if #'side2-terminal-alive-p terms) (first terms))))))
+                   (or (when (typep object 'side2-tab)
+                         (let ((ap (side2-tab-active-pane object)))
+                           (and ap (side2-pane-terminal ap))))
+                       (find-if #'side2-terminal-alive-p terms)
+                       (first terms))))))
        (refresh app))
       (t
        (let ((terminal (typecase object
@@ -4453,7 +4559,7 @@ In compact Master-Detail mode:
 (defmethod initialize-instance :after ((app mission-control-app)
                                        &key embedded on-pop-out (auto-claim-p nil auto-claim-supplied-p))
   (declare (ignore auto-claim-p))
-  (let* ((tree (control app 'side2-nav-tree :tree :headers '("Daemons / Spaces / Tabs / Panes")
+  (let* ((tree (control app 'side2-nav-tree :tree :headers '("Daemons / Spaces / Tabs / Shells")
                         :action (lambda (n) (pick-tree-row app (ui-value n)))))
          (agents (control app 'ui-table :agents :headers '("Agent" "State" "Detail")
                           :action (lambda (n)

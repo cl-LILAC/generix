@@ -732,12 +732,13 @@ carry a 32-bit count."
          (typep (find-id :tabs) 'ui-tab-view) (typep (find-id :tree) 'ui-tree)
          (every (lambda (id) (typep (find-id id) 'ui-table))
                 '(:agents :terminals :buffers :prompts))))
-  (check "Tree shows the daemon, 2 Spaces, 3 Tabs, the one split and 4 Panes"
+  (check "Tree shows the daemon, 2 Spaces, 3 Tabs and 4 flat Shells (zero split rows)"
     (let ((labels (row-labels :tree)))
-      (and (= 11 (length labels))
+      (and (= 10 (length labels))
            (search "CONNECTED rev 4" (first labels))
+           (not (some (lambda (lbl) (search "split  " lbl)) labels))
            (equal (rest labels)
-                  '("generix  (active)" "agents" "split  left | right  50:50"
+                  '("generix  (active)" "agents"
                     "claude #1  WORKING" "codex #2  IDLE"
                     "session.lisp" "edit session.lisp" "side2" "shell" "shell #3  --")))))
   (check "Agents table lists every session, busiest first"
@@ -944,7 +945,7 @@ carry a 32-bit count."
     (check "Objects keep their identity across the reconnect; no toast is repeated"
       (and (eq daemon (daemon)) (eq claude (agent 1))
            (eq space (first (side2-daemon-spaces (daemon))))
-           (= 11 (length (row-labels :tree)))
+           (= 10 (length (row-labels :tree)))
            (null (list-notifications)))))
   ;; Daemon restart with state that must not survive it.
   (let* ((daemon (daemon)) (prompt (open-prompt 2 "Unanswered when the daemon dies?" '("Yes" "No")))
@@ -959,7 +960,7 @@ carry a 32-bit count."
     (check "Daemon gone: the link reports OFFLINE and live tables empty, the tree keeps its shape"
       (and (search "OFFLINE" (ui-label-text (find-id :link)))
            (search "OFFLINE" (first (row-labels :tree)))
-           (= 11 (length (row-labels :tree)))
+           (= 10 (length (row-labels :tree)))
            (null (ui-children (find-id :agents)))
            (null (side2-all-agents))
            (not (side2-daemon-live-p daemon))
@@ -1060,12 +1061,12 @@ carry a 32-bit count."
            (not (eq (daemon) (endpoint-daemon endpoint)))
            (= 2 (length (side2-daemons)))
            (= 6 (length (side2-all-agents)))
-           (= 22 (length (row-labels :tree)))))
+           (= 20 (length (row-labels :tree)))))
     (side2-disconnect endpoint)
     (mock-stop mock)
     (pump 2)
     (check "Disconnecting it leaves one daemon on screen"
-      (and (= 11 (length (row-labels :tree))) (= 3 (length (row-labels :agents)))))))
+      (and (= 10 (length (row-labels :tree))) (= 3 (length (row-labels :agents)))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Phase 2: the Reviewer
@@ -2683,12 +2684,19 @@ steps ran while the worker was busy."
                 (ui-visible-p (find-id :nav-toggle))
                 (ui-visible-p (find-id :hosts-toggle))
                 (not (some (lambda (lbl) (search "split  " lbl)) (row-labels :tree)))))
-         ;; Expanding LAYOUT shows split rows in the tree; collapsing hides them again.
+         ;; Expanding LAYOUT shows flat shell action buttons and NEVER reveals split rows.
          (click (find-id :layout-toggle))
          (pump 3)
-         (check "Expanding LAYOUT reveals internal split rows in the left tree"
+         (check "Expanding LAYOUT keeps zero split rows in the flat sidebar tree"
            (and (ui-visible-p (find-id :layout-buttons))
-                (some (lambda (lbl) (search "split  " lbl)) (row-labels :tree))))
+                (find-id :layout-add-shell)
+                (find-id :layout-prev-shell)
+                (find-id :layout-next-shell)
+                (find-id :layout-close-shell)
+                (null (find-id :layout-split-v))
+                (null (find-id :layout-split-h))
+                (null (find-id :layout-flip))
+                (not (some (lambda (lbl) (search "split  " lbl)) (row-labels :tree)))))
          (click (find-id :layout-toggle))
          (pump 3)
          ;; Open View dropdown and select Agents.
@@ -2750,13 +2758,19 @@ steps ran while the worker was busy."
                                 (ui-children (find-id :tree))))
                 (want-term (and pane2 (side2-pane-terminal (ui-object pane2)))))
            (when pane2
-             (click pane2)
-             (wait-until "clicked pane terminal attached"
-                         (lambda () (and (eq want-term (shown-term)) (eq :live (term-info :state)))))
-             (pump 2)
-             (check "With Terminal selected, clicking another agent/pane in the left tree switches the main terminal"
-               (and (eq :terminal (mc:side2-active-view *app*))
-                    (eq want-term (shown-term))))))
+             (let ((pane2-obj (ui-object pane2)))
+               (click pane2)
+               (wait-until "clicked shell terminal attached and active"
+                           (lambda () (and (eq want-term (shown-term))
+                                           (eq :live (term-info :state))
+                                           (side2-pane-active-p pane2-obj))))
+               (pump 2)
+               (check "Clicking a shell in the left tree switches the single active viewport and selects it on side2d"
+                 (and (eq :terminal (mc:side2-active-view *app*))
+                      (eq want-term (shown-term))
+                      (side2-pane-active-p pane2-obj)
+                      (eql (side2-object-id (side2-pane-tab pane2-obj))
+                           (side2-space-active-tab-id (side2-tab-space (side2-pane-tab pane2-obj)))))))))
          ;; Restore session 1 for clean Chat switch test via dropdown.
          (setf (mc::term-choice *app*) (side2-find-terminal (daemon) 1))
          (mc::refresh-terminal *app*)
@@ -3190,8 +3204,8 @@ steps ran while the worker was busy."
             (and (side2-pane-terminal pane) (side2-object-id (side2-pane-terminal pane))))
           (side2-tab-panes (tab-of tab-id))))
 (defun layout-flags ()
-  (enabled-flags :layout-add-tab :layout-close-tab :layout-select :layout-split-v
-                 :layout-split-h :layout-close-pane :layout-flip))
+  (enabled-flags :layout-add-tab :layout-close-tab :layout-select :layout-add-shell
+                 :layout-prev-shell :layout-next-shell :layout-close-shell))
 (defun layout-status () (ui-label-text (find-id :layout-status)))
 (defun pick (object) (mc::pick-tree-row *app* object) (pump 2))
 (defun edit-counters (&optional (mock *mock*))
@@ -3209,55 +3223,44 @@ steps ran while the worker was busy."
        ,@checks)))
 
 (defun layout-function-tests ()
-  "The layout arithmetic, with no daemon."
+  "Flat shell list arithmetic, with no daemon."
   (flet ((leaf (origin) (generix.side2::make-layout-node :origin origin))
          (split (vertical first second &optional (ratio 500))
            (generix.side2::make-layout-node :split-p t :vertical-p vertical :ratio ratio
                                             :first first :second second))
-         (shape (layout)
-           (map 'list (lambda (node)
-                        (if (generix.side2::layout-node-split-p node)
-                            (list (if (generix.side2::layout-node-vertical-p node) :v :h)
-                                  (generix.side2::layout-node-first node)
-                                  (generix.side2::layout-node-second node))
-                            (generix.side2::layout-node-origin node)))
-                layout)))
-    (let ((two (vector (split t 1 2) (leaf 1) (leaf 2))))
-      (check "A layout's leaves come in visual order and a valid tree is recognised"
-        (and (side2-layout-valid-p two) (equal '(1 2) (side2-layout-leaves two))
+         (origins (layout)
+           (map 'list #'generix.side2::layout-node-origin layout)))
+    (let ((two (vector (leaf 1) (leaf 2))))
+      (check "A flat shell layout is valid iff it holds 1..64 non-split leaf nodes"
+        (and (side2-layout-valid-p two)
+             (equal '(0 1) (side2-layout-leaves two))
              (side2-layout-valid-p (vector (leaf 0)))
-             ;; A child out of range, a node used twice, an orphan, a bad ratio.
-             (not (side2-layout-valid-p (vector (split t 1 5) (leaf 1) (leaf 2))))
-             (not (side2-layout-valid-p (vector (split t 1 1) (leaf 1) (leaf 2))))
-             (not (side2-layout-valid-p (vector (leaf 0) (leaf 1))))
-             (not (side2-layout-valid-p (vector (split t 1 2 20) (leaf 1) (leaf 2))))
+             ;; Split nodes and empty vectors are rejected.
+             (not (side2-layout-valid-p (vector (split t 1 2) (leaf 1) (leaf 2))))
              (not (side2-layout-valid-p (vector)))
              (null (side2-layout-leaves (vector (split t 0 1) (leaf 1))))))
-      (multiple-value-bind (three new) (side2-layout-split two 1 nil (leaf -1))
-        (check "Splitting a leaf the way side2 does: it becomes a split of itself and the new pane"
-          (and (= 4 new) (side2-layout-valid-p three)
-               (equal '((:v 1 2) (:h 3 4) 2 1 -1) (shape three))
-               (equal '(3 4 2) (side2-layout-leaves three))
-               ;; The layout it was made from is untouched.
-               (equal '((:v 1 2) 1 2) (shape two))
-               (null (side2-layout-split two 0 t (leaf -1)))
-               (null (side2-layout-split two 7 t (leaf -1)))))
-        (multiple-value-bind (closed active) (side2-layout-close three 3 4)
-          (check "Closing a leaf gives its sibling the room and renumbers from the root"
-            (and (equal '((:v 1 2) -1 2) (shape closed)) (= 1 active)
+      (multiple-value-bind (three new) (side2-layout-append two (leaf -1))
+        (check "Appending a shell adds a flat leaf at the end and preserves the original vector"
+          (and (= 2 new) (side2-layout-valid-p three)
+               (equal '(1 2 -1) (origins three))
+               (equal '(0 1 2) (side2-layout-leaves three))
+               (equal '(1 2) (origins two))
+               (null (side2-layout-append two (split t 0 1)))))
+        (multiple-value-bind (closed active) (side2-layout-remove three 0 2)
+          (check "Removing a shell before active shifts active index down cleanly"
+            (and (equal '(2 -1) (origins closed)) (= 1 active)
                  (side2-layout-valid-p closed))))
         (multiple-value-bind (closed active) (side2-layout-close three 2 2)
-          (check "Closing the active leaf moves to the first pane of what took its place"
-            (and (equal '((:h 1 2) 1 -1) (shape closed)) (= 1 active))))
-        (check "A tab's only pane cannot be closed out of its layout, and a full tab cannot split"
+          (check "Removing the last active shell clamps active to the new last shell"
+            (and (equal '(1 2) (origins closed)) (= 1 active))))
+        (check "A tab's sole shell cannot be removed out of its layout, and a 64-shell tab cannot grow"
           (and (null (side2-layout-close (vector (leaf 0)) 0))
-               (null (side2-layout-close three 1))
+               (null (side2-layout-remove three 9 0))
                (let ((layout (vector (leaf 0))))
-                 (loop repeat 31
-                       do (setf layout (side2-layout-split layout (1- (length layout)) t
-                                                           (leaf -1))))
-                 (and (= 63 (length layout)) (side2-layout-valid-p layout)
-                      (null (side2-layout-split layout 62 t (leaf -1)))))))))))
+                 (loop repeat 63
+                       do (setf layout (side2-layout-append layout (leaf -1))))
+                 (and (= 64 (length layout)) (side2-layout-valid-p layout)
+                      (null (side2-layout-append layout (leaf -1)))))))))))
 
 (defun lab-connect ()
   (setf *main-mock* *mock*
@@ -3268,21 +3271,28 @@ steps ran while the worker was busy."
   (pump 2))
 
 (defun workspace-edit-tests ()
-  (with-lab
-    (check "The lab daemon starts with the seeded workspace: one split, a kept claude pane"
-      (and (= 22 (length (row-labels :tree)))
-           (equal (tab-text 1)
-                  '("tab 1 space=1 \"agents\" pinned=0 leaf=1 labels=pane.home.terminal.1=1 meta={\"icon\":\"robot\"}"
-                    " 0 split v 500 1 2"
-                    " 1 terminal session=1 buffer=0 name=\"\" keep=1 tpl=\"claude\" cwd=\"/home/dev/generix\" argv=claude|--resume harness=\"claude\" ext=\"ext-claude-1\""
-                    " 2 terminal session=2 buffer=0 name=\"\" keep=0 tpl=\"\" cwd=\"\" argv= harness=\"codex\" ext=\"\""))
-           (let ((tab (tab-of 1)))
-             (and (side2-tab-editable-p tab) (= 1 (side2-tab-active-leaf tab))
-                  (typep (side2-tab-node tab 0) 'side2-split)
-                  (side2-split-vertical-p (side2-tab-node tab 0))
-                  (eq (pane-of 1 1) (side2-tab-active-pane tab))
-                  (equal "left | right  50:50" (side2-split-label (side2-tab-node tab 0)))))
-           (every #'zerop (edit-counters))))
+  (let ((main-edits-before (edit-counters *main-mock*)))
+    (with-lab
+      (check "Legacy split TabState from side2d is auto-flattened into flat shells on read (zero split rows)"
+        (and (= 20 (length (row-labels :tree)))
+             (not (some (lambda (lbl) (search "split  " lbl)) (row-labels :tree)))
+             (equal (tab-text 1)
+                    '("tab 1 space=1 \"agents\" pinned=0 leaf=1 labels=pane.home.terminal.1=1 meta={\"icon\":\"robot\"}"
+                      " 0 split v 500 1 2"
+                      " 1 terminal session=1 buffer=0 name=\"\" keep=1 tpl=\"claude\" cwd=\"/home/dev/generix\" argv=claude|--resume harness=\"claude\" ext=\"ext-claude-1\""
+                      " 2 terminal session=2 buffer=0 name=\"\" keep=0 tpl=\"\" cwd=\"\" argv= harness=\"codex\" ext=\"\""))
+             (let ((tab (tab-of 1)))
+               (and (side2-tab-editable-p tab)
+                    (= 2 (length (side2-tab-nodes tab)))
+                    (= 2 (length (side2-tab-shells tab)))
+                    (= 0 (side2-tab-active-leaf tab))
+                    (= 1 (side2-tab-active-session-id tab))
+                    (every (lambda (n) (typep n 'side2-pane)) (side2-tab-nodes tab))
+                    (eq (pane-of 1 0) (side2-tab-active-pane tab))
+                    (eq (pane-of 1 0) (side2-tab-active-shell tab))
+                    (side2-pane-active-p (pane-of 1 0))
+                    (not (side2-pane-active-p (pane-of 1 1)))))
+             (every #'zerop (edit-counters))))
     ;; Spaces
     (awaiting ("SpaceCreate" space problem)
         (lambda (k) (side2-create-space *endpoint* "notes" :cwd "/home/dev/notes" :continuation k))
@@ -3339,114 +3349,96 @@ steps ran while the worker was busy."
           (and (zerop (mock-term-attached *mock* 4))
                (find 4 (side2-daemon-terminals (daemon)) :key #'side2-object-id)
                (not (side2-terminal-attached-p (side2-find-terminal (daemon) 4)))))))
-    ;; A tree row is a click away, splits included. This one is the first
-    ;; daemon's: selecting sends nothing.
-    (let* ((first-daemon (endpoint-daemon (first (side2-endpoints))))
-           (split (side2-tab-node (side2-find-tab first-daemon 1) 0))
-           (rows (length (row-labels :tree))))
-      (click (row-for :tree split))
-      (pump 2)
-      (check "Clicking a split row in the tree selects that split for the layout buttons"
-        (and (eq split (mc::layout-target *app*))
-             (equal '(t t nil nil nil nil t) (layout-flags))
-             (equal "Split left | right  50:50 in agents" (layout-status))
-             (search "SIDE2-SPLIT" (mc::note *app*))
-             ;; Like any branch of the tree, the click also folded it.
-             (= (- rows 2) (length (row-labels :tree)))))
-      (click (row-for :tree split))
-      (pump 2)
-      (check "A split row folds and unfolds like any branch of the tree"
-        (and (= rows (length (row-labels :tree))) (eq split (mc::layout-target *app*)))))
-    ;; SPLIT V on the claude pane
-    (pick (pane-of 1 1))
-    (check "Picking a pane enables the pane buttons"
-      (and (equal '(t t t t t t nil) (layout-flags))
-           (equal "Pane claude #1  WORKING in agents" (layout-status))))
-    (click (find-id :layout-split-v))
-    (wait-until "the SPLIT V round trip"
+    ;; Picking the active shell (flat index 0) enables flat shell actions without sending redundant RPCs.
+    (pick (pane-of 1 0))
+    (check "Picking a shell in a multi-shell tab enables + SHELL, < SHELL, SHELL >, and CLOSE SHELL"
+      (and (equal '(t t t t t t t) (layout-flags))
+           (equal "Shell claude #1  WORKING in agents" (layout-status))
+           (zerop (mock-counter *mock* +tab-updates+))))
+    ;; + SHELL button appends a flat leaf (is_split = false) to tab.nodes and makes it active!
+    (click (find-id :layout-add-shell))
+    (wait-until "the + SHELL round trip"
                 (lambda () (and (= 3 (length (side2-tab-panes (tab-of 1))))
                                 (typep (mc::layout-target *app*) 'side2-pane)
                                 (eq (tab-of 1) (side2-pane-tab (mc::layout-target *app*)))
-                                (= 4 (side2-pane-index (mc::layout-target *app*))))))
+                                (= 2 (side2-pane-index (mc::layout-target *app*))))))
     (pump 2)
-    (check "SPLIT V starts a shell and puts it to the right of the pane, which keeps everything side2 knew about it"
+    (check "+ SHELL starts a shell, auto-flattens legacy nodes into flat leaves (is_split = false), and preserves kept metadata"
       (and (equal (tab-text 1)
-                  '("tab 1 space=1 \"agents\" pinned=0 leaf=4 labels=pane.home.terminal.1=1 meta={\"icon\":\"robot\"}"
-                    " 0 split v 500 1 2"
-                    " 1 split v 500 3 4"
-                    " 2 terminal session=2 buffer=0 name=\"\" keep=0 tpl=\"\" cwd=\"\" argv= harness=\"codex\" ext=\"\""
-                    " 3 terminal session=1 buffer=0 name=\"\" keep=1 tpl=\"claude\" cwd=\"/home/dev/generix\" argv=claude|--resume harness=\"claude\" ext=\"ext-claude-1\""
-                    " 4 terminal session=5 buffer=0 name=\"\" keep=1 tpl=\"shell\" cwd=\"/home/dev/generix\" argv= harness=\"\" ext=\"\""))
-           (equal '(1 5 2) (pane-sessions 1))
-           (= 4 (side2-tab-active-leaf (tab-of 1)))
+                  '("tab 1 space=1 \"agents\" pinned=0 leaf=2 labels=pane.home.terminal.1=1 meta={\"icon\":\"robot\"}"
+                    " 0 terminal session=1 buffer=0 name=\"\" keep=1 tpl=\"claude\" cwd=\"/home/dev/generix\" argv=claude|--resume harness=\"claude\" ext=\"ext-claude-1\""
+                    " 1 terminal session=2 buffer=0 name=\"\" keep=0 tpl=\"\" cwd=\"\" argv= harness=\"codex\" ext=\"\""
+                    " 2 terminal session=5 buffer=0 name=\"\" keep=1 tpl=\"shell\" cwd=\"/home/dev/generix\" argv= harness=\"\" ext=\"\""))
+           (equal '(1 2 5) (pane-sessions 1))
+           (= 2 (side2-tab-active-leaf (tab-of 1)))
+           (= 5 (side2-tab-active-session-id (tab-of 1)))
            (= 2 (mock-counter *mock* +terminal-creates+))
            (= 1 (mock-counter *mock* +tab-updates+))
            (equal "" (mc::layout-note *app*))))
-    (check "The tree shows the new split and its panes, and the selection moved to the new pane"
+    (check "The sidebar tree shows the new flat shell with zero split rows, and selection moved to it"
       (let ((labels (row-labels :tree)))
-        ;; The first daemon's split, and now two in the lab.
-        (and (= 3 (count "split  left | right  50:50" labels :test #'string=))
+        (and (not (some (lambda (lbl) (search "split  " lbl)) labels))
              (find "shell #5  --" labels :test #'string=)
-             (eq (pane-of 1 4) (mc::layout-target *app*))
-             (equal "Pane shell #5  -- in agents" (layout-status)))))
-    ;; SPLIT H on the pane it just made
-    (click (find-id :layout-split-h))
-    (wait-until "the SPLIT H round trip"
+             (eq (pane-of 1 2) (mc::layout-target *app*))
+             (equal "Shell shell #5  -- in agents" (layout-status)))))
+    ;; Ctrl+Shift+T keybind appends a fourth flat shell to the active tab!
+    (key #x54 5)
+    (wait-until "Ctrl+Shift+T + SHELL round trip"
                 (lambda () (and (= 4 (length (side2-tab-panes (tab-of 1))))
-                                (eq (pane-of 1 6) (mc::layout-target *app*)))))
+                                (eq (pane-of 1 3) (mc::layout-target *app*)))))
     (pump 2)
-    (check "SPLIT H puts the next shell below it"
-      (and (equal (subseq (tab-text 1) 5)
-                  '(" 4 split h 500 5 6"
-                    " 5 terminal session=5 buffer=0 name=\"\" keep=1 tpl=\"shell\" cwd=\"/home/dev/generix\" argv= harness=\"\" ext=\"\""
-                    " 6 terminal session=6 buffer=0 name=\"\" keep=1 tpl=\"shell\" cwd=\"/home/dev/generix\" argv= harness=\"\" ext=\"\""))
-           (search "leaf=6 " (first (tab-text 1)))
-           (equal '(1 5 6 2) (pane-sessions 1))
-           (find "split  top / bottom  50:50" (row-labels :tree) :test #'string=)))
-    ;; FLIP and the ratio
-    (pick (side2-tab-node (tab-of 1) 4))
-    (check "Picking a split enables FLIP and not the pane buttons"
-      (equal '(t t nil nil nil nil t) (layout-flags)))
-    (click (find-id :layout-flip))
-    (wait-until "the flip" (lambda () (side2-split-vertical-p (side2-tab-node (tab-of 1) 4))))
+    (check "Ctrl+Shift+T appends another flat shell to the active tab and activates it"
+      (and (= 3 (side2-tab-active-leaf (tab-of 1)))
+           (= 6 (side2-tab-active-session-id (tab-of 1)))
+           (equal '(1 2 5 6) (pane-sessions 1))
+           (not (some (lambda (lbl) (search "split  " lbl)) (row-labels :tree)))))
+    ;; Previous / Next Shell buttons and Ctrl+Shift+[ / Ctrl+Shift+] keybinds cycle inside the active tab!
+    (click (find-id :layout-prev-shell))
+    (wait-until "< SHELL previous shell" (lambda () (= 2 (side2-tab-active-leaf (tab-of 1)))))
     (pump 2)
-    (check "FLIP turns the split and leaves its panes alone"
-      (and (equal " 4 split v 500 5 6" (nth 5 (tab-text 1)))
-           (equal '(1 5 6 2) (pane-sessions 1))
-           (eq (side2-tab-node (tab-of 1) 4) (mc::layout-target *app*))))
-    (awaiting ("the new ratio" tab problem)
-        (lambda (k) (side2-set-split (side2-tab-node (tab-of 1) 0) :ratio 300 :continuation k))
-      (check "side2-set-split changes a split's share; a share side2d refuses is not sent"
-        (and tab (equal " 0 split v 300 1 2" (second (tab-text 1)))
-             (equal "left | right  30:70" (side2-split-label (side2-tab-node (tab-of 1) 0)))
-             (null (side2-set-split (side2-tab-node (tab-of 1) 0) :ratio 990)))))
-    ;; SELECT focuses a pane
-    (pick (pane-of 1 2))
-    (click (find-id :layout-select))
-    (wait-until "the focus" (lambda () (= 2 (side2-tab-active-leaf (tab-of 1)))))
+    (check "< SHELL moves to the previous shell in the active tab"
+      (and (= 2 (side2-tab-active-leaf (tab-of 1)))
+           (eq (pane-of 1 2) (side2-tab-active-pane (tab-of 1)))
+           (eq (pane-of 1 2) (mc::layout-target *app*))))
+    (key #x7b 5) ; Ctrl+Shift+[ -> index 1 (codex #2)
+    (wait-until "Ctrl+Shift+[ previous shell" (lambda () (= 1 (side2-tab-active-leaf (tab-of 1)))))
     (pump 2)
-    (check "SELECT on a pane makes it the tab's active pane"
-      (and (search "leaf=2 " (first (tab-text 1))) (side2-pane-active-p (pane-of 1 2))
+    (check "Ctrl+Shift+[ switches to the previous shell in the active tab"
+      (and (= 1 (side2-tab-active-leaf (tab-of 1)))
+           (eq (pane-of 1 1) (side2-tab-active-pane (tab-of 1)))
+           (side2-pane-active-p (pane-of 1 1))))
+    (key #x7d 5) ; Ctrl+Shift+] -> index 2 (shell #5)
+    (wait-until "Ctrl+Shift+] next shell" (lambda () (= 2 (side2-tab-active-leaf (tab-of 1)))))
+    (pump 2)
+    (check "Ctrl+Shift+] switches to the next shell in the active tab"
+      (and (= 2 (side2-tab-active-leaf (tab-of 1)))
            (eq (pane-of 1 2) (side2-tab-active-pane (tab-of 1)))))
-    ;; CLOSE PANE
+    ;; Clicking a shell in the sidebar tree selects it AND sets active_leaf on side2d!
+    (pick (pane-of 1 1))
+    (wait-until "picking shell 1 updates active_leaf" (lambda () (= 1 (side2-tab-active-leaf (tab-of 1)))))
+    (pump 2)
+    (check "Picking a shell in the sidebar tree sets it as the tab's active shell"
+      (and (search "leaf=1 " (first (tab-text 1)))
+           (side2-pane-active-p (pane-of 1 1))
+           (eq (pane-of 1 1) (side2-tab-active-pane (tab-of 1)))))
+    ;; CLOSE SHELL removes a flat leaf while keeping the closed terminal alive and active shell valid!
     (let ((updates (mock-counter *mock* +tab-updates+)))
-      (pick (pane-of 1 6))
-      (click (find-id :layout-close-pane))
-      (wait-until "the pane to close" (lambda () (= 3 (length (side2-tab-panes (tab-of 1))))))
+      (setf (mc::layout-target *app*) (pane-of 1 3))
+      (mc::refresh-layout *app*)
+      (click (find-id :layout-close-shell))
+      (wait-until "the shell to close" (lambda () (= 3 (length (side2-tab-panes (tab-of 1))))))
       (pump 2)
-      (check "CLOSE PANE gives the sibling the room; the closed pane's terminal keeps running"
+      (check "CLOSE SHELL removes the flat shell; remaining shells stay flat and the terminal keeps running"
         (and (equal (rest (tab-text 1))
-                    '(" 0 split v 300 1 4"
-                      " 1 split v 500 2 3"
-                      " 2 terminal session=1 buffer=0 name=\"\" keep=1 tpl=\"claude\" cwd=\"/home/dev/generix\" argv=claude|--resume harness=\"claude\" ext=\"ext-claude-1\""
-                      " 3 terminal session=5 buffer=0 name=\"\" keep=1 tpl=\"shell\" cwd=\"/home/dev/generix\" argv= harness=\"\" ext=\"\""
-                      " 4 terminal session=2 buffer=0 name=\"\" keep=0 tpl=\"\" cwd=\"\" argv= harness=\"codex\" ext=\"\""))
-             ;; The codex pane was active and still is, under its new number.
-             (search "leaf=4 " (first (tab-text 1)))
+                    '(" 0 terminal session=1 buffer=0 name=\"\" keep=1 tpl=\"claude\" cwd=\"/home/dev/generix\" argv=claude|--resume harness=\"claude\" ext=\"ext-claude-1\""
+                      " 1 terminal session=2 buffer=0 name=\"\" keep=0 tpl=\"\" cwd=\"\" argv= harness=\"codex\" ext=\"\""
+                      " 2 terminal session=5 buffer=0 name=\"\" keep=1 tpl=\"shell\" cwd=\"/home/dev/generix\" argv= harness=\"\" ext=\"\""))
+             ;; The codex shell (index 1) was active and still is!
+             (search "leaf=1 " (first (tab-text 1)))
              (= (1+ updates) (mock-counter *mock* +tab-updates+))
              (find 6 (side2-daemon-terminals (daemon)) :key #'side2-object-id)
              (side2-terminal-alive-p (side2-find-terminal (daemon) 6))
-             (eq (pane-of 1 4) (mc::layout-target *app*)))))
+             (eq (pane-of 1 1) (mc::layout-target *app*)))))
     ;; An edit worked out from a workspace that has since changed
     (let* ((tab (tab-of 1)) (layout (side2-tab-layout tab))
            (updates (mock-counter *mock* +tab-updates+)))
@@ -3463,10 +3455,12 @@ steps ran while the worker was busy."
         (check "Tried again from the current workspace it goes through"
           (and (typep result 'side2-tab) (= 2 (side2-tab-active-leaf (tab-of 1)))
                (= (1+ updates) (mock-counter *mock* +tab-updates+))))))
-    (check "A layout that is not a tree, or a stale pane, is refused here"
+    (check "A layout with split nodes, out-of-range active-leaf, or empty title is refused here"
       (let ((tab (tab-of 1)) (updates (mock-counter *mock* +tab-updates+)))
-        (and (null (side2-update-tab-layout tab (subseq (side2-tab-layout tab) 0 3)))
-             (null (side2-update-tab-layout tab (side2-tab-layout tab) :active-leaf 0))
+        (and (null (side2-update-tab-layout tab (vector (generix.side2::make-layout-node :split-p t :first 1 :second 2)
+                                                        (generix.side2::make-layout-node :origin 0)
+                                                        (generix.side2::make-layout-node :origin 1))))
+             (null (side2-update-tab-layout tab (side2-tab-layout tab) :active-leaf 9))
              (null (side2-update-tab-layout tab (side2-tab-layout tab) :title ""))
              (= updates (mock-counter *mock* +tab-updates+)))))
     ;; + TAB and CLOSE TAB from the buttons
@@ -3476,18 +3470,26 @@ steps ran while the worker was busy."
     (click (find-id :layout-add-tab))
     (wait-until "+ TAB" (lambda () (and (tab-of 5) (eq (tab-of 5) (mc::layout-target *app*)))))
     (pump 2)
-    (check "+ TAB adds a shell tab to the picked Space and selects it"
+    (check "+ TAB adds a shell tab to the picked Space and selects it (single shell disables prev/next)"
       (and (equal '(4 5) (mapcar #'side2-object-id (side2-space-tabs (space-named "notes"))))
            (equal '(7) (pane-sessions 5))
            (workspace-line-p "space 3 \"notes\" cwd=\"/home/dev/notes\" tab=5 order=4,5 labels= meta=")
-           (equal '(t t t t t t nil) (layout-flags))
-           (equal "Tab shell: 1 pane" (layout-status))))
+           (equal '(t t t t nil nil t) (layout-flags))
+           (equal "Tab shell: 1 shell" (layout-status))))
     (awaiting ("TabSelect" result problem)
         (lambda (k) (side2-select-tab (tab-of 4) k))
       (check "side2-select-tab makes it the Space's active tab"
         (and result (= 4 (side2-space-active-tab-id (space-named "notes")))
              (eq (tab-of 4) (side2-space-active-tab (space-named "notes")))
              (= 1 (mock-counter *mock* +tab-selects+)))))
+    ;; Picking a shell inside non-active tab 5 selects tab 5 AND activates that shell!
+    (pick (pane-of 5 0))
+    (wait-until "picking shell in non-active tab selects tab 5"
+                (lambda () (= 5 (side2-space-active-tab-id (space-named "notes")))))
+    (pump 2)
+    (check "Clicking a shell in a non-active tab selects that tab AND sets its active shell"
+      (and (= 5 (side2-space-active-tab-id (space-named "notes")))
+           (eq (pane-of 5 0) (side2-tab-active-pane (tab-of 5)))))
     (pick (tab-of 5))
     (click (find-id :layout-close-tab))
     (wait-until "CLOSE TAB" (lambda () (null (tab-of 5))))
@@ -3508,26 +3510,28 @@ steps ran while the worker was busy."
              (stringp (second second-reply)) (plusp (length (second second-reply)))
              (= 1 (mock-counter *mock* +workspace-refusals+))
              (null (tab-of 4)) (null (side2-space-tabs (space-named "notes"))))))
-    (check "Closing the last pane of a tab closes the tab"
+    (check "Closing the sole shell of a tab closes the tab"
       (let ((closes (mock-counter *mock* +tab-closes+)) (done nil))
-        (side2-close-pane (pane-of 3 0) (lambda (r p) (declare (ignore p)) (setf done r)))
+        (side2-close-shell (pane-of 3 0) (lambda (r p) (declare (ignore p)) (setf done r)))
         (wait-until "the tab to go" (lambda () done))
         (pump 2)
         (and (null (tab-of 3)) (= (1+ closes) (mock-counter *mock* +tab-closes+)))))
-    (check "Every edit is a typed command on the object it changes"
+    (check "Every flat Space/Tab/Shell edit is a typed command (and split commands are removed)"
       (and (every #'find-command
                   '(create-side2-space rename-side2-space select-side2-space create-side2-tab
-                    select-side2-tab close-side2-tab split-side2-pane-right
-                    split-side2-pane-down focus-side2-pane close-side2-pane flip-side2-split
+                    select-side2-tab close-side2-tab add-side2-shell select-side2-shell
+                    close-side2-shell focus-side2-pane close-side2-pane
                     reconnect-side2-host disconnect-side2-host))
-           (subsetp '(split-side2-pane-right split-side2-pane-down focus-side2-pane
-                      close-side2-pane)
+           (member 'add-side2-shell
+                   (mapcar #'command-name (find-commands-for-type 'side2-tab)))
+           (subsetp '(select-side2-shell close-side2-shell focus-side2-pane close-side2-pane)
                     (mapcar #'command-name (find-commands-for-type 'side2-pane)))
-           (member 'flip-side2-split
-                   (mapcar #'command-name (find-commands-for-type 'side2-split)))))
-    (check "The lab daemon was sent nothing it does not serve, and the first daemon no edit at all"
+           (null (find-symbol "SPLIT-SIDE2-PANE-RIGHT" :generix.side2))
+           (null (find-symbol "SPLIT-SIDE2-PANE-DOWN" :generix.side2))
+           (null (find-symbol "FLIP-SIDE2-SPLIT" :generix.side2))))
+    (check "The lab daemon was sent nothing it does not serve, and the first daemon received no edit from lab tests"
       (and (zerop (mock-counter *mock* +unexpected+))
-           (every #'zerop (edit-counters *main-mock*))))))
+           (equal main-edits-before (edit-counters *main-mock*)))))))
 
 ;;; Hooks ----------------------------------------------------------------------
 
@@ -4115,13 +4119,13 @@ pairing on: an idle frame still allocates nothing and runs no hook."
   (pump 4)
   (dismiss-notification :all)
   (check "With the lab and the remote hosts gone the first daemon is all that is on screen"
-    (and (equal (list *endpoint*) (side2-endpoints)) (= 11 (length (row-labels :tree)))
+    (and (equal (list *endpoint*) (side2-endpoints)) (= 10 (length (row-labels :tree)))
          (equal '("local  LIVE") (host-labels)) (null (list-side2-hooks))
          (connected-and-synced-p)))
   (check "A picked row that left the tree is no longer the layout buttons' target"
     (and (null (mc::layout-target *app*))
          (equal '(nil nil nil nil nil nil nil) (layout-flags))
-         (equal "Pick a Space, tab or pane." (layout-status)))))
+         (equal "Pick a Space, tab or shell." (layout-status)))))
 
 (defun retrofit-test ()
   "A Mission Control built before the Hosts bar and the layout buttons existed
@@ -4153,8 +4157,8 @@ gets both the next time it refreshes, as one left open across reload-generix doe
                   :view-opt-status :view-opt-prompts
                   :layout-bar :layout-toggle
                   :layout-buttons :layout-add-tab :layout-close-tab
-                  :layout-select :layout-split-v :layout-split-h :layout-close-pane
-                  :layout-flip :layout-status))
+                  :layout-select :layout-add-shell :layout-prev-shell :layout-next-shell
+                  :layout-close-shell :layout-status))
       (remhash id widgets))
     (check "The stand-in is the old shape: three rows, no Hosts bar, no layout buttons, no checkbox"
       (and (= 3 (length (ui-children main))) (eq scroll (first (ui-children outer)))
@@ -4180,7 +4184,8 @@ gets both the next time it refreshes, as one left open across reload-generix doe
              (= 2 (length (ui-children outer)))
              (every (lambda (id) (find-id id (ui-app-root app)))
                     '(:host-add :host-reconnect :host-disconnect :sync-activities
-                      :layout-add-tab :layout-close-tab :layout-split-v :layout-split-h))
+                      :layout-add-tab :layout-close-tab :layout-add-shell
+                      :layout-prev-shell :layout-next-shell :layout-close-shell))
              (equal (host-labels)
                     (mapcar #'ui-label-text (ui-children (gethash :hosts widgets)))))))
     (mc::close-reviewer app)
@@ -4191,21 +4196,21 @@ gets both the next time it refreshes, as one left open across reload-generix doe
     (let* ((eng (session-engine *session*)) (faults (session-fault-count *session*))
            (host (side2-find-endpoint "chungus2"))
            (first-daemon (endpoint-daemon (first (side2-endpoints))))
-           (split (side2-tab-node (side2-find-tab first-daemon 1) 0))
+           (shell (side2-tab-node (side2-find-tab first-daemon 1) 0))
            (rows (length (row-labels :tree))))
-      (click (row-for :tree split) 273 #x40)
+      (click (row-for :tree shell) 273 #x40)
       (pump 4)
       (let ((inspector (session-inspector-win *session*)))
-        (check "Super+right-click on a split row opens the split in the Object Inspector"
+        (check "Super+right-click on a flat shell row opens the shell in the Object Inspector"
           (and (native-window-live-p inspector)
-               (eq split (apps:inspector-app-target (native-window-app inspector)))
-               (eq 'side2-split (apps:inspector-app-target-type (native-window-app inspector)))
+               (eq shell (apps:inspector-app-target (native-window-app inspector)))
+               (eq 'side2-pane (apps:inspector-app-target-type (native-window-app inspector)))
                (= rows (length (row-labels :tree)))))
-        (dolist (object (list (side2-tab-node (tab-of 1) 0) (pane-of 1 2) (tab-of 1)
+        (dolist (object (list (pane-of 1 0) (tab-of 1)
                               (space-named "notes") (find-side2-hook 'log-agent) host))
           (invoke-command 'inspect-anything object)
           (pump 3))
-        (check "The Inspector renders a split, a pane, a tab and a Space with their layout actions, a hook and a remote host"
+        (check "The Inspector renders a shell, a tab and a Space with their flat shell actions, a hook and a remote host"
           (and (eq host (apps:inspector-app-target (native-window-app inspector)))
                (eq 'side2-forwarded-endpoint
                    (apps:inspector-app-target-type (native-window-app inspector)))
@@ -4327,10 +4332,15 @@ gets both the next time it refreshes, as one left open across reload-generix doe
          (zerop (+ (mock-term-attached *mock* 1) (mock-term-attached *mock* 2)
                    (mock-term-attached *mock* 3)))
          (= (mock-counter *mock* +attaches+) (1+ (mock-counter *mock* +detaches+)))))
-  (check "Across every scenario side2d saw only reads, prompt answers, hunk resolves, five pastes, one open, transcript watches, the keys typed into the attached terminal and the thirteen explicit resizes"
+  (check "Across every scenario side2d saw only reads, shell selection, prompt answers, hunk resolves, five pastes, one open, transcript watches, the keys typed into the attached terminal and the thirteen explicit resizes"
     (and (zerop (mock-counter *mock* +unexpected+))
-         ;; The workspace edits all went to the lab daemon.
-         (every #'zerop (edit-counters))
+         ;; Only flat shell selection (TabUpdate) reached the main daemon; workspace creation/deletion all went to lab.
+         (zerop (mock-counter *mock* +space-creates+))
+         (zerop (mock-counter *mock* +space-updates+))
+         (zerop (mock-counter *mock* +space-selects+))
+         (zerop (mock-counter *mock* +tab-creates+))
+         (zerop (mock-counter *mock* +tab-closes+))
+         (zerop (mock-counter *mock* +terminal-creates+))
          (zerop (mock-counter *mock* +workspace-refusals+))
          (= 1 (mock-counter *mock* +buffer-opens+))
          (= 5 (mock-counter *mock* +pastes+)) ; includes Chat composer + middle/right-click pastes
@@ -4381,24 +4391,25 @@ gets both the next time it refreshes, as one left open across reload-generix doe
   (let ((chungus2 (side2-connect-remote-host "chungus2" :backoff-min-ms 20 :backoff-max-ms 200)))
     (side2-connect-remote-host "bazzite")
     (wait-until "the remote daemon" (lambda () (host-up-p chungus2))))
-  (pick (pane-of 1 1))
-  (click (find-id :layout-split-h))
-  (wait-until "the pane split from Generix"
+  (pick (pane-of 1 0))
+  (click (find-id :layout-add-shell))
+  (wait-until "the flat shell added from Generix"
               (lambda () (and (= 3 (length (side2-tab-panes (tab-of 1))))
                               (typep (mc::layout-target *app*) 'side2-pane)
-                              (= 4 (side2-pane-index (mc::layout-target *app*))))))
+                              (= 2 (side2-pane-index (mc::layout-target *app*))))))
   (click (find-id :sync-activities))
   (loop repeat 8 do (pump) (sleep .02))
   (save-capture "build/side2-mission-control.png")
   (check "Captured headless wlroots Mission Control to build/side2-mission-control.png"
     (with-open-file (in "build/side2-mission-control.png" :element-type '(unsigned-byte 8))
       (> (file-length in) 4096)))
-  (check "The capture shows three hosts with their lights, a split made from Generix and pairing on"
+  (check "The capture shows three hosts with their lights, a flat shell added from Generix (zero splits) and pairing on"
     (and (equal '("local  LIVE" "chungus2  LIVE" "bazzite  NO TUNNEL") (host-labels))
          (equal (list mc::*led-on* mc::*led-on* mc::*led-fault*)
                 (mapcar #'mc::chip-led (host-chips)))
-         (find "split  top / bottom  50:50" (row-labels :tree) :test #'string=)
-         (equal "Pane shell #4  -- in agents" (layout-status))
+         (not (some (lambda (lbl) (search "split  " lbl)) (row-labels :tree)))
+         (find "shell #4  --" (row-labels :tree) :test #'string=)
+         (equal "Shell shell #4  -- in agents" (layout-status))
          (eq t *side2-sync-activities-p*)
          (equal "[x] SYNC ACTIVITIES" (generix.ui::control-label (find-id :sync-activities)))
          (every #'fake-tunnel-p *tunnels*)))
@@ -4471,7 +4482,10 @@ hunks, one that a second Generix image accepts and one it refuses."
            (braille (map 'string #'code-char '(#x28FF #x28F7 #x28E7 #x28C7 #x2887 #x2807 #x2803 #x2801)))
            (shade (map 'string #'code-char '(#x2591 #x2592 #x2593 #x2588 #x2584 #x2580 #x258C #x2590))))
       (mock-set-agent *mock* 1 +working+ "claude" "Editing lisp/session.lisp" "hook")
+      (let ((t1 (side2-find-terminal (daemon) 1)))
+        (when t1 (setf (mc::term-choice *app*) t1)))
       (setf (ui-selected-index (find-id :tabs)) mc::*terminal-tab*)
+      (mc::refresh-terminal *app*)
       (wait-until "the attached terminal" (lambda () (and (shown-term) (eq :live (term-info :state)))))
       (mock-term-reset *mock* 1 96 30)
       (wait-until "the demo size" (lambda () (= 96 (term-info :columns))))
@@ -5858,7 +5872,11 @@ hunks, one that a second Generix image accepts and one it refuses."
     (unwind-protect
          (progn
            (wait-until "dlg fleet connected"
-                       (lambda () (and (connected-and-synced-p ep1) (connected-and-synced-p ep2))))
+                       (lambda ()
+                         (and (connected-and-synced-p ep1)
+                              (connected-and-synced-p ep2)
+                              (side2-fleet-mesh-available-p ep1)
+                              (side2-fleet-mesh-available-p ep2))))
            (pump 4)
            (dismiss-notification :all)
            (let* ((d1 (endpoint-daemon ep1))
@@ -5949,7 +5967,7 @@ hunks, one that a second Generix image accepts and one it refuses."
                       (string= "codex" (mock-last-terminal-argv m1))
                       (some (lambda (lbl) (search "codex-review" lbl)) (row-labels :tree)))))
 
-             ;; 4. Add Shell/Agent (agy) via Split V (PaneSplit -> TerminalCreate + TabUpdate) + optional TerminalRename!
+             ;; 4. Add Shell/Agent (agy) via flat Current Tab (TerminalCreate + flat TabUpdate) + optional TerminalRename!
              (let* ((tab1 (side2-find-tab d1 1))
                     (pane1 (first (side2-tab-panes tab1)))
                     (panes-before (length (side2-tab-panes tab1)))
@@ -5958,21 +5976,22 @@ hunks, one that a second Generix image accepts and one it refuses."
                     (rn1 (mock-counter m1 +terminal-renames+)))
                (setf (mc::layout-target *app*) pane1)
                (mc:side2-open-add-dialog *app* :kind :shell :template "agy" :host ep1)
-               (mc:side2-add-dialog-set-split-mode *app* :split-v)
+               (mc:side2-add-dialog-set-place-mode *app* :current-tab)
                (setf (ui-value (find-id :side2-add-name)) "Agy Worker")
                (pump 2)
                (mc:side2-commit-add-dialog *app*)
-               (wait-until "split pane agy + rename"
+               (wait-until "flat add shell agy + rename"
                            (lambda ()
                              (and (> (length (side2-tab-panes tab1)) panes-before)
                                   (> (mock-counter m1 +terminal-renames+) rn1))))
                (pump 3)
-               (check "Add Shell/Agent dialog splits pane with agy argv, renames via TerminalRename, and updates sidebar live"
+               (check "Add Shell/Agent dialog appends flat shell with agy argv, renames via TerminalRename, and updates sidebar live"
                  (and (not (ui-visible-p add-dlg))
                       (= (1+ tm1) (mock-counter m1 +terminal-creates+))
                       (= (1+ tu1) (mock-counter m1 +tab-updates+))
                       (string= "agy" (mock-last-terminal-argv m1))
                       (= (1+ panes-before) (length (side2-tab-panes tab1)))
+                      (not (some (lambda (lbl) (search "split  " lbl)) (row-labels :tree)))
                       (some (lambda (lbl) (search "Agy Worker" lbl)) (row-labels :tree)))))
 
              ;; 5. Delete Confirmation Dialog — Safety: opening & canceling sends ZERO destructive RPCs!
@@ -7002,7 +7021,49 @@ and 0 B across 4,096 idle session-step calls with :CL-SIDE2 active."
                        (and (eq sp-before (first (side2-daemon-spaces cd)))
                             (eq tb-before (first (side2-space-tabs sp-before)))
                             (eq tm-before (first (side2-daemon-terminals cd)))
-                            (= 2 (side2-daemon-workspace-rev cd)))))
+                            (= 2 (side2-daemon-workspace-rev cd))
+                            (side2-tab-editable-p tb-before)
+                            (= (length (side2-tab-panes tb-before)) (length (side2-tab-shells tb-before)))))
+                     ;; 3b. :CL-SIDE2 flat shell RPCs: side2-add-shell -> "tab.add_shell", side2-select-shell -> "tab.select_shell"
+                     (let* ((sent-before (length (cl-side2:mock-transport-sent-messages tr)))
+                            (pane2 (second (side2-tab-panes tb-before)))
+                            (add-reply nil)
+                            (sel-reply nil))
+                       (side2-add-shell tb-before :template "claude" :cwd "/home/dev/generix"
+                                                  :continuation (lambda (r p) (setf add-reply (list r p))))
+                       (when pane2
+                         (side2-select-shell pane2 :select-tab t
+                                                   :continuation (lambda (r p) (setf sel-reply (list r p)))))
+                       (let* ((sent-new (loop for msg in (subseq (cl-side2:mock-transport-sent-messages tr) sent-before)
+                                              when (eq (car msg) :text) collect (cdr msg)))
+                              (parsed (mapcar #'cl-side2:json-parse sent-new))
+                              (add-req (find "tab.add_shell" parsed
+                                             :key (lambda (ht) (gethash "type" ht)) :test #'equal))
+                              (sel-req (find "tab.select_shell" parsed
+                                             :key (lambda (ht) (gethash "type" ht)) :test #'equal)))
+                         (when add-req
+                           (cl-side2:mock-transport-inject-text
+                            tr (cl-side2:json-stringify
+                                (cl-side2:jhash "type" "response" "ok" :true "id" (gethash "id" add-req)))))
+                         (when sel-req
+                           (cl-side2:mock-transport-inject-text
+                            tr (cl-side2:json-stringify
+                                (cl-side2:jhash "type" "response" "ok" :true "id" (gethash "id" sel-req)
+                                                "result" (cl-side2:jhash "tab_id" (format nil "~D" (side2-object-id tb-before))
+                                                                         "active_shell_index" 1)))))
+                         (side2-poll)
+                         (check ":CL-SIDE2 backend sends tab.add_shell and tab.select_shell RPCs and updates active shell"
+                           (and add-req
+                                (equal "claude" (gethash "name" add-req))
+                                (equal "/home/dev/generix" (gethash "cwd" add-req))
+                                (eq tb-before (first add-reply))
+                                (null (second add-reply))
+                                (or (null pane2)
+                                    (and sel-req
+                                         (eql 1 (gethash "index" sel-req))
+                                         (eq tb-before (first sel-reply))
+                                         (= 1 (side2-tab-active-leaf tb-before))
+                                         (side2-pane-active-p pane2))))))))
                    ;; 4. side2.v2 lifecycle events: created -> detached -> exited -> removed
                     (cl-side2:mock-transport-inject-text
                      tr (cl-side2:json-stringify

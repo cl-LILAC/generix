@@ -3,8 +3,8 @@
 ;;;; Provides feature parity with cadrlet inside Generix Super-Workbench & Mission Control:
 ;;;;   1. Add Space / Add Tab / Add Shell-or-Agent (shell, claude, codex, agy) dialog:
 ;;;;      pick Host (in fleet mode), Kind, starter template, Name/Title, optional CWD,
-;;;;      and split mode (Split V / Split H / New Tab), wired to side2d's native
-;;;;      SpaceCreate, TabCreate, TerminalCreate(argv), and TabUpdate (PaneSplit) RPCs.
+;;;;      and placement mode (Current Tab / New Tab), wired to side2d's native
+;;;;      SpaceCreate, TabCreate, TerminalCreate(argv), and flat TabUpdate / tab.add_shell RPCs.
 ;;;;   2. Delete Shell / Delete Tab / Delete Space dialog with explicit confirmation prompt:
 ;;;;      wired to side2d's TerminalClose, TabClose, and SpaceDelete RPCs.
 ;;;;
@@ -19,7 +19,7 @@
             side2-commit-add-dialog
             side2-add-dialog-set-kind
             side2-add-dialog-set-template
-            side2-add-dialog-set-split-mode
+            side2-add-dialog-set-place-mode
             side2-add-dialog-cycle-host
             side2-open-delete-dialog
             side2-close-delete-dialog
@@ -129,9 +129,7 @@
                      (side2-agent (let ((tm (side2-agent-terminal lt)))
                                     (and tm (side2-terminal-pane tm)))))
                    (and term (side2-terminal-pane term))))
-         (tab (or (typecase lt
-                    (side2-tab lt)
-                    (side2-split (side2-split-tab lt)))
+         (tab (or (and (typep lt 'side2-tab) lt)
                   (and pane (side2-pane-tab pane))
                   (and (typep sc 'side2-tab) sc)))
          (space (or (and (typep lt 'side2-space) lt)
@@ -193,22 +191,24 @@
 ;;; ---------------------------------------------------------------------------
 
 (defclass side2-add-dialog-panel (side2-dialog-panel)
-  ((kind       :initform :shell  :accessor add-dialog-kind)
-   (template   :initform "shell" :accessor add-dialog-template)
-   (split-mode :initform :split-v :accessor add-dialog-split-mode)
-   (endpoint   :initform nil     :accessor add-dialog-endpoint)
-   (space      :initform nil     :accessor add-dialog-space)
-   (pane       :initform nil     :accessor add-dialog-pane)
-   (busy-p     :initform nil     :accessor add-dialog-busy-p))
+  ((kind       :initform :shell       :accessor add-dialog-kind)
+   (template   :initform "shell"      :accessor add-dialog-template)
+   (place-mode :initform :current-tab :accessor add-dialog-place-mode)
+   (endpoint   :initform nil          :accessor add-dialog-endpoint)
+   (space      :initform nil          :accessor add-dialog-space)
+   (tab        :initform nil          :accessor add-dialog-tab)
+   (pane       :initform nil          :accessor add-dialog-pane)
+   (busy-p     :initform nil          :accessor add-dialog-busy-p))
   (:documentation "Add Space / Tab / Shell-or-Agent dialog for Side2."))
 
 (defun %add-dialog-sync-host-targets (panel)
-  "Keep PANEL's space & pane aligned with its currently selected endpoint."
+  "Keep PANEL's space, tab & pane aligned with its currently selected endpoint."
   (let* ((ep (add-dialog-endpoint panel))
          (daemon (and ep (endpoint-daemon ep))))
     (cond
       ((not (and daemon (side2-daemon-live-p daemon)))
        (setf (add-dialog-space panel) nil
+             (add-dialog-tab panel) nil
              (add-dialog-pane panel) nil))
       (t
        (unless (and (add-dialog-space panel)
@@ -217,12 +217,17 @@
          (setf (add-dialog-space panel)
                (or (side2-daemon-active-space daemon)
                    (first (side2-daemon-spaces daemon)))))
+       (unless (and (add-dialog-tab panel)
+                    (eq daemon (side2-object-daemon (add-dialog-tab panel)))
+                    (side2-object-current-p (add-dialog-tab panel)))
+         (let ((sp (add-dialog-space panel)))
+           (setf (add-dialog-tab panel)
+                 (and sp (or (side2-space-active-tab sp)
+                             (first (side2-space-tabs sp)))))))
        (unless (and (add-dialog-pane panel)
                     (eq daemon (side2-object-daemon (add-dialog-pane panel)))
                     (side2-object-current-p (add-dialog-pane panel)))
-         (let* ((sp (add-dialog-space panel))
-                (tb (and sp (or (side2-space-active-tab sp)
-                                (first (side2-space-tabs sp))))))
+         (let ((tb (add-dialog-tab panel)))
            (setf (add-dialog-pane panel)
                  (and tb (or (side2-tab-active-pane tb)
                              (first (side2-tab-panes tb)))))))))))
@@ -238,17 +243,18 @@
              (kind (add-dialog-kind panel))
              (tpl (add-dialog-template panel))
              (sp (add-dialog-space panel))
-             (pane (add-dialog-pane panel))
-             (can-split (and pane (side2-object-current-p pane)
-                             (let ((tb (side2-pane-tab pane)))
-                               (and tb (side2-tab-editable-p tb)
-                                    (<= (+ 2 (length (side2-tab-nodes tb))) 64)))))
-             (mode (if (and (eq kind :shell) (not can-split))
-                       (setf (add-dialog-split-mode panel) :new-tab)
-                       (add-dialog-split-mode panel)))
+             (tb (or (add-dialog-tab panel)
+                     (and (add-dialog-pane panel) (side2-pane-tab (add-dialog-pane panel)))))
+             (can-append (and tb (side2-object-current-p tb)
+                              (or (side2-cl-endpoint-p ep)
+                                  (and (side2-tab-editable-p tb)
+                                       (< (length (side2-tab-nodes tb)) 64)))))
+             (mode (if (and (eq kind :shell) (not can-append))
+                       (setf (add-dialog-place-mode panel) :new-tab)
+                       (add-dialog-place-mode panel)))
              (host-row (widget app :side2-add-host-row))
              (host-btn (widget app :side2-add-host-btn))
-             (split-row (widget app :side2-add-split-row))
+             (place-row (widget app :side2-add-place-row))
              (name-lbl (widget app :side2-add-name-lbl))
              (badge (widget app :side2-add-target-badge))
              (status (widget app :side2-add-status))
@@ -269,14 +275,12 @@
         (%set-btn-selected (widget app :side2-add-kind-shell) (eq kind :shell))
         (set-enabled (widget app :side2-add-kind-tab) (not (null sp)))
         (set-enabled (widget app :side2-add-kind-shell) (not (null sp)))
-        ;; Split mode row (visible only for :shell)
-        (when split-row
-          (setf (ui-visible-p split-row) (eq kind :shell)))
-        (%set-btn-selected (widget app :side2-add-mode-v) (eq mode :split-v))
-        (%set-btn-selected (widget app :side2-add-mode-h) (eq mode :split-h))
+        ;; Placement row (visible only for :shell: Current Tab vs New Tab)
+        (when place-row
+          (setf (ui-visible-p place-row) (eq kind :shell)))
+        (%set-btn-selected (widget app :side2-add-mode-current) (eq mode :current-tab))
         (%set-btn-selected (widget app :side2-add-mode-tab) (eq mode :new-tab))
-        (set-enabled (widget app :side2-add-mode-v) (not (null can-split)))
-        (set-enabled (widget app :side2-add-mode-h) (not (null can-split)))
+        (set-enabled (widget app :side2-add-mode-current) (not (null can-append)))
         (set-enabled (widget app :side2-add-mode-tab) (not (null sp)))
         ;; Starter template buttons
         (%set-btn-selected (widget app :side2-add-tpl-shell) (string= tpl "shell"))
@@ -298,11 +302,11 @@
                        ((null ep) "No connected side2d host")
                        ((eq kind :space)
                         (format nil "Host: ~A" (%endpoint-display-name ep)))
-                       ((and (eq kind :shell) (not (eq mode :new-tab)) pane)
+                       ((and (eq kind :shell) (eq mode :current-tab) tb)
                         (format nil "Host: ~A · ~A / ~A"
                                 (%endpoint-display-name ep)
                                 (if sp (side2-space-name sp) "?")
-                                (side2-tab-title (side2-pane-tab pane))))
+                                (side2-tab-title tb)))
                        (sp
                         (format nil "Host: ~A · Space: ~A"
                                 (%endpoint-display-name ep)
@@ -323,9 +327,9 @@
                         (if sp
                             (format nil "Creates ~A tab in '~A' via TabCreate" tpl (side2-space-name sp))
                             "Create a Space first before adding a Tab."))
-                       ((and (eq kind :shell) (not (eq mode :new-tab)) can-split)
-                        (format nil "Splits pane (~A) with ~A via TerminalCreate + TabUpdate"
-                                (if (eq mode :split-v) "vertical" "horizontal") tpl))
+                       ((and (eq kind :shell) (eq mode :current-tab) can-append)
+                        (format nil "Appends ~A shell to tab '~A' via TerminalCreate + flat TabUpdate"
+                                tpl (side2-tab-title tb)))
                        (sp
                         (format nil "Creates ~A tab in '~A' via TerminalCreate + TabCreate"
                                 tpl (side2-space-name sp)))
@@ -368,17 +372,14 @@
                                     (control app 'ui-button :side2-add-kind-shell :label "SHELL / AGENT" :font :ui-small
                                              :action (lambda (n) (declare (ignore n))
                                                        (side2-add-dialog-set-kind app :shell))))))
-         (split-row (control app 'ui-hstack :side2-add-split-row :padding 0 :gap 4
+         (place-row (control app 'ui-hstack :side2-add-place-row :padding 0 :gap 4
                              :children (list (make-instance 'ui-label :text "Place:" :font :ui-small)
-                                             (control app 'ui-button :side2-add-mode-v :label "SPLIT V" :font :ui-small
+                                             (control app 'ui-button :side2-add-mode-current :label "CURRENT TAB" :font :ui-small
                                                       :action (lambda (n) (declare (ignore n))
-                                                                (side2-add-dialog-set-split-mode app :split-v)))
-                                             (control app 'ui-button :side2-add-mode-h :label "SPLIT H" :font :ui-small
-                                                      :action (lambda (n) (declare (ignore n))
-                                                                (side2-add-dialog-set-split-mode app :split-h)))
+                                                                (side2-add-dialog-set-place-mode app :current-tab)))
                                              (control app 'ui-button :side2-add-mode-tab :label "NEW TAB" :font :ui-small
                                                       :action (lambda (n) (declare (ignore n))
-                                                                (side2-add-dialog-set-split-mode app :new-tab))))))
+                                                                (side2-add-dialog-set-place-mode app :new-tab))))))
          (tpl-row (make-instance
                    'ui-hstack :padding 0 :gap 4
                    :children (list (make-instance 'ui-label :text "Starter:" :font :ui-small)
@@ -416,7 +417,7 @@
                                   (control app 'ui-button :side2-add-cancel :label "CANCEL"
                                            :action (lambda (n) (declare (ignore n))
                                                      (side2-close-add-dialog app)))))))
-    (ui-rebuild-children panel (list header host-row kind-row split-row tpl-row inputs-row footer))
+    (ui-rebuild-children panel (list header host-row kind-row place-row tpl-row inputs-row footer))
     panel))
 
 (defun side2-open-add-dialog (target &key kind template host)
@@ -429,8 +430,8 @@
             (cwd-in (widget app :side2-add-cwd)))
         (when panel
           (%close-other-side2-overlays app :except :add)
-          (multiple-value-bind (ep _daemon space _tab pane _term) (%resolve-context-for-app app)
-            (declare (ignore _daemon _tab _term))
+          (multiple-value-bind (ep _daemon space tab pane _term) (%resolve-context-for-app app)
+            (declare (ignore _daemon _term))
             (let* ((chosen-ep (or (and (typep host 'side2-endpoint) host)
                                   (and (stringp host) (side2-find-endpoint host))
                                   ep))
@@ -442,10 +443,11 @@
                                    "shell")))
               (setf (add-dialog-endpoint panel) chosen-ep
                     (add-dialog-space panel) space
+                    (add-dialog-tab panel) tab
                     (add-dialog-pane panel) pane
                     (add-dialog-kind panel) chosen-kind
                     (add-dialog-template panel) chosen-tpl
-                    (add-dialog-split-mode panel) (if pane :split-v :new-tab)
+                    (add-dialog-place-mode panel) (if tab :current-tab :new-tab)
                     (add-dialog-busy-p panel) nil
                     (ui-visible-p panel) t)
               (%add-dialog-sync-host-targets panel)
@@ -494,12 +496,12 @@
       (%dialog-root-repair app)
       norm)))
 
-(defun side2-add-dialog-set-split-mode (target mode)
-  "Select shell placement mode (:SPLIT-V, :SPLIT-H, or :NEW-TAB) in the Add dialog."
+(defun side2-add-dialog-set-place-mode (target mode)
+  "Select shell placement mode (:CURRENT-TAB or :NEW-TAB) in the Add dialog."
   (let* ((app (%resolve-mc-app target))
          (panel (and app (widget app :side2-add-dialog))))
-    (when (and panel (member mode '(:split-v :split-h :new-tab)))
-      (setf (add-dialog-split-mode panel) mode)
+    (when (and panel (member mode '(:current-tab :new-tab)))
+      (setf (add-dialog-place-mode panel) mode)
       (%refresh-add-dialog-ui app)
       (%dialog-root-repair app)
       mode)))
@@ -521,6 +523,7 @@
         (when next
           (setf (add-dialog-endpoint panel) next
                 (add-dialog-space panel) nil
+                (add-dialog-tab panel) nil
                 (add-dialog-pane panel) nil)
           (%add-dialog-sync-host-targets panel)
           (let ((cwd-in (widget app :side2-add-cwd)))
@@ -547,7 +550,7 @@
       (refresh app))))
 
 (defun side2-commit-add-dialog (target)
-  "Submit the Add dialog, dispatching SpaceCreate / TabCreate / PaneSplit (TerminalCreate + TabUpdate)."
+  "Submit the Add dialog, dispatching SpaceCreate / TabCreate / flat Add Shell (TerminalCreate + TabUpdate or tab.add_shell)."
   (let* ((app (%resolve-mc-app target))
          (panel (and app (widget app :side2-add-dialog))))
     (when (and panel (ui-visible-p panel) (not (add-dialog-busy-p panel)))
@@ -555,9 +558,10 @@
       (let* ((ep (add-dialog-endpoint panel))
              (kind (add-dialog-kind panel))
              (tpl (add-dialog-template panel))
-             (mode (add-dialog-split-mode panel))
+             (mode (add-dialog-place-mode panel))
              (sp (add-dialog-space panel))
-             (pane (add-dialog-pane panel))
+             (tb (or (add-dialog-tab panel)
+                     (and (add-dialog-pane panel) (side2-pane-tab (add-dialog-pane panel)))))
              (name-in (widget app :side2-add-name))
              (cwd-in (widget app :side2-add-cwd))
              (name (if name-in (%trim-ws (ui-value name-in)) ""))
@@ -623,25 +627,26 @@
                           (%focus-created-tab-terminal app new-tab)
                           (done (format nil "Created Tab ~A (~A)"
                                         (side2-tab-title new-tab) tpl)))))))))
-            (t ;; :shell (Shell or Agent via PaneSplit or New Tab)
+            (t ;; :shell (Shell or Agent appended flat to Current Tab, or New Tab)
              (when (null sp)
                (return-from side2-commit-add-dialog (fail "Create a Space on this host first.")))
-             (let ((can-split (and (not (eq mode :new-tab))
-                                   pane (side2-object-current-p pane)
-                                   (side2-tab-editable-p (side2-pane-tab pane)))))
+             (let ((can-append (and (eq mode :current-tab)
+                                    tb (side2-object-current-p tb)
+                                    (or (side2-cl-endpoint-p ep)
+                                        (side2-tab-editable-p tb)))))
                (setf (add-dialog-busy-p panel) t)
                (%refresh-add-dialog-ui app)
-               (if can-split
-                   (side2-split-pane
-                    pane :vertical (eq mode :split-v) :cwd cwd :template tpl
+               (if can-append
+                   (side2-add-shell
+                    tb :cwd cwd :template tpl
                     :continuation
                     (lambda (updated-tab problem)
                       (unless (closed-p app)
                         (if (not (typep updated-tab 'side2-tab))
-                            (fail (or problem "Could not split pane."))
+                            (fail (or problem "Could not add shell to tab."))
                             (progn
                               (%focus-created-tab-terminal app updated-tab name)
-                              (done (format nil "Added ~A pane in ~A"
+                              (done (format nil "Added ~A shell in ~A"
                                             tpl (side2-tab-title updated-tab))))))))
                    (let ((tab-title (if (plusp (length name)) name tpl)))
                      (side2-create-tab
@@ -740,7 +745,7 @@
                          (let* ((pane (side2-terminal-pane term))
                                 (ptab (and pane (side2-pane-tab pane)))
                                 (psp (and ptab (side2-tab-space ptab))))
-                           (format nil "Confirm permanent deletion: close Shell '~A' (session #~D, ~:[exited~;alive~])~@[ in ~A~] on ~A via TerminalClose? The process receives SIGHUP~:[.~; and its pane is removed.~]"
+                           (format nil "Confirm permanent deletion: close Shell '~A' (session #~D, ~:[exited~;alive~])~@[ in ~A~] on ~A via TerminalClose? The process receives SIGHUP~:[.~; and is removed from its tab.~]"
                                    (terminal-name term)
                                    (side2-object-id term)
                                    (side2-terminal-alive-p term)
@@ -750,7 +755,7 @@
                         ((and (eq kind :tab) tab)
                          (let ((psp (side2-tab-space tab))
                                (np (length (side2-tab-panes tab))))
-                           (format nil "Confirm permanent deletion: close Tab '~A' (~D pane~:P)~@[ in Space '~A'~] on ~A via TabClose? This removes the tab from the workspace."
+                           (format nil "Confirm permanent deletion: close Tab '~A' (~D shell~:P)~@[ in Space '~A'~] on ~A via TabClose? This removes the tab from the workspace."
                                    (side2-tab-title tab) np
                                    (and psp (side2-space-name psp))
                                    host)))
@@ -1029,7 +1034,9 @@ NEVER deletes anything until the user confirms via SIDE2-CONFIRM-DELETE-DIALOG."
       (%refresh-delete-dialog-ui app))))
 
 (defun side2-handle-dialog-shortcut (app ks mods state)
-  "Handle Ctrl+N (Add dialog), Ctrl+Shift+D (Delete dialog), and F2 (Rename target). Returns T if handled."
+  "Handle Ctrl+N (Add dialog), Ctrl+Shift+D (Delete dialog), F2 (Rename target),
+Ctrl+Shift+T (Add Shell in active tab), Ctrl+Shift+[ / Ctrl+Shift+] (Prev / Next Shell in active tab),
+and Escape. Returns T if handled."
   (when (= state 1)
     (let ((clean-mods (logand mods #x4d))) ; Shift=#x1, Ctrl=#x4, Alt=#x8, Super=#x40
       (cond
@@ -1053,6 +1060,18 @@ NEVER deletes anything until the user confirms via SIDE2-CONFIRM-DELETE-DIALOG."
            (if (and p (ui-visible-p p))
                (side2-close-delete-dialog app)
                (side2-open-delete-dialog app)))
+         t)
+        ;; Ctrl+Shift+T -> append a new flat shell to the active tab
+        ((and (= clean-mods 5) (member ks '(#x74 #x54)))
+         (side2-add-shell-in-active-tab app)
+         t)
+        ;; Ctrl+Shift+[ (or {) -> previous shell in active tab
+        ((and (= clean-mods 5) (member ks '(#x5b #x7b)))
+         (side2-prev-shell-in-tab app)
+         t)
+        ;; Ctrl+Shift+] (or }) -> next shell in active tab
+        ((and (= clean-mods 5) (member ks '(#x5d #x7d)))
+         (side2-next-shell-in-tab app)
          t)
         ;; Escape closes an open Add/Delete dialog or target rename bar even when focus is on a button
         ((= ks #xff1b)

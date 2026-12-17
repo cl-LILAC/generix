@@ -1617,7 +1617,14 @@ Allocates 0 B on steady ticks."
           (let* ((obj (ui-object row))
                  (dot (side2-node-status-dot obj))
                  (header-p (typep obj '(or side2-daemon side2-endpoint side2-space side2-unread-section)))
-                 (font (if header-p *side2-tree-font-bold* *side2-tree-font-normal*))
+                 (active-shell-p
+                   (and (typep obj 'side2-pane)
+                        (side2-pane-active-p obj)
+                        (let* ((tb (side2-pane-tab obj))
+                               (sp (and tb (side2-tab-space tb))))
+                          (and tb (or (null sp)
+                                      (eql (side2-object-id tb) (side2-space-active-tab-id sp)))))))
+                 (font (if (or header-p active-shell-p) *side2-tree-font-bold* *side2-tree-font-normal*))
                  (indent (* 14 (generix.ui::row-depth row)))
                  (rx (ui-draw-x row root))
                  (rw (ui-w row))
@@ -1660,12 +1667,16 @@ Allocates 0 B on steady ticks."
             (if litho
                 (cond (selected
                        (canvas-fill-rect c rx y (min 3 rw) rh (theme-signal-accent theme)))
+                      (active-shell-p
+                       (canvas-fill-rect c rx (+ y 4) (min 2 rw) (max 1 (- rh 8)) (theme-signal-accent theme)))
                       ((and header-p (> rh 1))
                        (canvas-fill-rect c rx (+ y rh -1) rw 1 (theme-rule-muted theme))))
-                (when selected
-                  (paint-bevel c rx y rw rh
-                               (bevel-ramp-base ar) (bevel-ramp-hi ar)
-                               (bevel-ramp-lo ar) :bevel 1)))
+                (cond (selected
+                       (paint-bevel c rx y rw rh
+                                    (bevel-ramp-base ar) (bevel-ramp-hi ar)
+                                    (bevel-ramp-lo ar) :bevel 1))
+                      (active-shell-p
+                       (canvas-fill-rect c rx (+ y 4) (min 2 rw) (max 1 (- rh 8)) (bevel-ramp-base ar)))))
             (when branch
               (canvas-draw-triangle c (+ x 8) (+ y (floor rh 2)) 4
                                     (if (generix.ui::tree-expanded-p table obj)
@@ -2514,7 +2525,7 @@ followed by tabs, spaces, and fleet hosts."
                                (subtitle (display-text
                                           (format nil "~A · ~A · ~A"
                                                   space-name host-label
-                                                  (%finder-plural (length t-terms) "pane"))
+                                                  (%finder-plural (length t-terms) "shell"))
                                           84))
                                (score
                                  (if (null tokens)

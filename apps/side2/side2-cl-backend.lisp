@@ -585,16 +585,56 @@ Each VIEW-ID maintains independent dirty-row damage tracking."
                     (%fire :on-agent-state-change agent prev-state))))))
           term))))
 
+(defun %cl-wire-id (client id)
+  (if (eq (cl-side2:client-protocol client) :v2)
+      (format nil "~D" id)
+      id))
+
+(defun %cl-tab-shell-list (ctab)
+  "Return CTAB's ordered shell/pane list, supporting both CL-SIDE2:TAB-SHELLS and CL-SIDE2:TAB-PANES."
+  (let* ((pkg (find-package "CL-SIDE2"))
+         (shells-fn (and pkg (find-symbol "TAB-SHELLS" pkg))))
+    (if (and shells-fn (fboundp shells-fn))
+        (or (funcall shells-fn ctab) (cl-side2:tab-panes ctab))
+        (cl-side2:tab-panes ctab))))
+
+(defun %cl-tab-active-index (ctab cpane-list)
+  "Resolve active shell index (0-based) for CTAB from tab-active-shell-index / tab-active-session-id / tab-active-leaf when available."
+  (let* ((pkg (find-package "CL-SIDE2"))
+         (active-shell-idx-fn (and pkg (find-symbol "TAB-ACTIVE-SHELL-INDEX" pkg)))
+         (active-sid-fn (and pkg (find-symbol "TAB-ACTIVE-SESSION-ID" pkg)))
+         (active-leaf-fn (and pkg (find-symbol "TAB-ACTIVE-LEAF" pkg)))
+         (pane-active-fn (and pkg (find-symbol "PANE-ACTIVE-P" pkg)))
+         (count (length cpane-list)))
+    (cond
+      ((zerop count) 0)
+      ((and active-shell-idx-fn (fboundp active-shell-idx-fn)
+            (let ((ai (funcall active-shell-idx-fn ctab)))
+              (and (integerp ai) (<= 0 ai (1- count)))))
+       (funcall active-shell-idx-fn ctab))
+      ((and active-sid-fn (fboundp active-sid-fn))
+       (let* ((asid (funcall active-sid-fn ctab))
+              (pos (and (integerp asid) (plusp asid)
+                        (position asid cpane-list :key #'cl-side2:pane-session-id :test #'eql))))
+         (or pos 0)))
+      ((and active-leaf-fn (fboundp active-leaf-fn))
+       (let ((al (funcall active-leaf-fn ctab)))
+         (if (and (integerp al) (<= 0 al (1- count))) al 0)))
+      ((and pane-active-fn (fboundp pane-active-fn))
+       (or (position-if (lambda (p) (funcall pane-active-fn p)) cpane-list) 0))
+      (t 0))))
+
 (defun %cl-project-workspace (daemon fleet)
-  "Project cl-side2 spaces, tabs, and panes into DAEMON while preserving object identity."
+  "Project cl-side2 spaces, tabs, and flat shells/panes into DAEMON while preserving object identity."
   (let* ((previous-id (side2-daemon-active-space-id daemon))
          (previous (side2-find-space daemon previous-id))
          (tabs nil) (panes nil) (spaces nil) (renamed nil))
     (dolist (ctab (cl-side2:fleet-list-tabs fleet))
       (let* ((tid (cl-side2:tab-id ctab))
              (tab (%intern daemon 'side2-tab tid))
-             (cpane-list (cl-side2:tab-panes ctab))
+             (cpane-list (%cl-tab-shell-list ctab))
              (count (length cpane-list))
+             (active-idx (%cl-tab-active-index ctab cpane-list))
              (nodes (make-array count :initial-element nil))
              (tab-panes nil))
         (setf (side2-tab-title tab) (or (cl-side2:tab-title ctab) "")
@@ -611,11 +651,12 @@ Each VIEW-ID maintains independent dirty-row damage tracking."
                         (new-name (or (cl-side2:pane-name cp) "")))
                    (setf (side2-pane-tab pane) tab
                          (side2-pane-index pane) idx
+                         (%pane-wire-index pane) idx
                          (side2-pane-kind pane) kind
                          (side2-pane-name pane) new-name
                          (side2-pane-harness pane) (or (cl-side2:pane-harness cp) "")
                          (side2-pane-cwd pane) (or (cl-side2:pane-cwd cp) "")
-                         (side2-pane-active-p pane) (zerop idx)
+                         (side2-pane-active-p pane) (= idx active-idx)
                          (side2-pane-terminal pane) term
                          (side2-pane-buffer pane)
                          (let ((bid (cl-side2:pane-buffer-id cp)))
@@ -631,8 +672,8 @@ Each VIEW-ID maintains independent dirty-row damage tracking."
                    (push pane panes)))
         (setf (side2-tab-panes tab) (nreverse tab-panes)
               (side2-tab-nodes tab) nodes
-              (side2-tab-active-leaf tab) 0
-              (side2-tab-tree-p tab) (= count 1))
+              (side2-tab-active-leaf tab) active-idx
+              (side2-tab-tree-p tab) (plusp count))
         (push tab tabs)))
     (dolist (csp (cl-side2:fleet-list-spaces fleet))
       (let* ((spid (cl-side2:space-id csp))
@@ -1177,6 +1218,197 @@ Allocates 0 bytes so idle session-step loops pass the strict 0 B gate."
           (error (c) (%refuse continuation (princ-to-string c))))
         (%refuse continuation "side2d is not connected"))))
 
+;;; Flat Shell & Tab RPCs over cl-side2 (uses new cl-side2 helpers when present,
+;;; gracefully falling back to cl-side2:client-send-request).
+
+(defun %cl-find-helper (names)
+  (let ((pkg (find-package "CL-SIDE2")))
+    (when pkg
+      (loop for name in names
+            for sym = (find-symbol name pkg)
+            when (and sym (fboundp sym)) return sym))))
+
+(defun %cl-create-tab (space &key (title "shell") cwd template continuation)
+  (let* ((daemon (side2-object-daemon space))
+         (ep (and daemon (side2-daemon-endpoint daemon)))
+         (client (and ep (cl-endpoint-client ep))))
+    (if (and client (cl-side2:client-connected-p client))
+        (handler-case
+            (progn
+              (cl-side2:create-tab
+               client (side2-object-id space)
+               :template (or template "shell")
+               :cwd (when (and (stringp cwd) (plusp (length cwd))) cwd)
+               :title title
+               :on-success (lambda (res)
+                             (declare (ignore res))
+                             (when continuation
+                               (funcall continuation (or (side2-space-active-tab space) t) nil)))
+               :on-error (lambda (err)
+                           (when continuation (funcall continuation nil (princ-to-string err)))))
+              (%touch)
+              t)
+          (error (c) (%refuse continuation (princ-to-string c))))
+        (%refuse continuation "side2d is not connected"))))
+
+(defun %cl-close-tab (tab continuation)
+  (let* ((daemon (side2-object-daemon tab))
+         (ep (and daemon (side2-daemon-endpoint daemon)))
+         (client (and ep (cl-endpoint-client ep))))
+    (if (and client (cl-side2:client-connected-p client))
+        (handler-case
+            (progn
+              (cl-side2:close-tab
+               client (side2-object-id tab)
+               :on-success (lambda (res)
+                             (declare (ignore res))
+                             (when continuation (funcall continuation t nil)))
+               :on-error (lambda (err)
+                           (when continuation (funcall continuation nil (princ-to-string err)))))
+              (%touch)
+              t)
+          (error (c) (%refuse continuation (princ-to-string c))))
+        (%refuse continuation "side2d is not connected"))))
+
+(defun %cl-select-tab (tab continuation)
+  (let* ((space (side2-tab-space tab))
+         (daemon (side2-object-daemon tab))
+         (ep (and daemon (side2-daemon-endpoint daemon)))
+         (client (and ep (cl-endpoint-client ep))))
+    (if (and client (cl-side2:client-connected-p client) space)
+        (handler-case
+            (let ((helper (%cl-find-helper '("SELECT-TAB" "TAB-SELECT")))
+                  (on-ok (lambda (res)
+                           (declare (ignore res))
+                           (setf (side2-space-active-tab-id space) (side2-object-id tab))
+                           (%touch)
+                           (when continuation (funcall continuation tab nil))))
+                  (on-err (lambda (err)
+                            (when continuation (funcall continuation nil (princ-to-string err))))))
+              (if helper
+                  (funcall helper client (side2-object-id tab) :on-success on-ok :on-error on-err)
+                  (cl-side2:client-send-request
+                   client "tab.select"
+                   (list "space_id" (%cl-wire-id client (side2-object-id space))
+                         "tab_id" (%cl-wire-id client (side2-object-id tab)))
+                   :on-success on-ok :on-error on-err))
+              (%touch)
+              t)
+          (error (c) (%refuse continuation (princ-to-string c))))
+        (%refuse continuation "side2d is not connected"))))
+
+(defun %cl-add-shell (tab &key cwd template argv continuation)
+  (let* ((daemon (side2-object-daemon tab))
+         (ep (and daemon (side2-daemon-endpoint daemon)))
+         (client (and ep (cl-endpoint-client ep))))
+    (if (and client (cl-side2:client-connected-p client))
+        (handler-case
+            (let* ((helper (%cl-find-helper '("ADD-SHELL" "TAB-ADD-SHELL")))
+                   (tid (side2-object-id tab))
+                   (name-opt (when (and (stringp template) (plusp (length template))) template))
+                   (cwd-opt (when (and (stringp cwd) (plusp (length cwd))) cwd))
+                   (cmd-opt (cond ((and (stringp argv) (plusp (length argv))) argv)
+                                  ((and (consp argv) (every #'stringp argv))
+                                   (format nil "~{~A~^ ~}" argv))
+                                  (t nil)))
+                   (on-ok (lambda (res)
+                            (declare (ignore res))
+                            (when continuation
+                              (funcall continuation (or (side2-find-tab daemon tid) tab) nil))))
+                   (on-err (lambda (err)
+                             (when continuation (funcall continuation nil (princ-to-string err))))))
+              (if helper
+                  (funcall helper client tid
+                           :name name-opt :cwd cwd-opt :command cmd-opt
+                           :on-success on-ok :on-error on-err)
+                  (cl-side2:client-send-request
+                   client "tab.add_shell"
+                   (list "tab_id" (%cl-wire-id client tid)
+                         "name" name-opt
+                         "cwd" cwd-opt
+                         "command" cmd-opt)
+                   :non-idempotent-p t
+                   :on-success on-ok :on-error on-err))
+              (%touch)
+              t)
+          (error (c) (%refuse continuation (princ-to-string c))))
+        (%refuse continuation "side2d is not connected"))))
+
+(defun %cl-select-shell (pane &key (select-tab t) continuation)
+  (let* ((tab (side2-pane-tab pane))
+         (space (and tab (side2-tab-space tab)))
+         (term (side2-pane-terminal pane))
+         (daemon (and tab (side2-object-daemon tab)))
+         (ep (and daemon (side2-daemon-endpoint daemon)))
+         (client (and ep (cl-endpoint-client ep))))
+    (if (and client (cl-side2:client-connected-p client) tab)
+        (handler-case
+            (let* ((helper (%cl-find-helper '("SELECT-SHELL" "TAB-SELECT-SHELL")))
+                   (tid (side2-object-id tab))
+                   (idx (side2-pane-index pane))
+                   (sid (and term (side2-object-id term)))
+                   (on-ok (lambda (res)
+                            (declare (ignore res))
+                            (setf (side2-tab-active-leaf tab) idx)
+                            (dolist (p (side2-tab-panes tab))
+                              (setf (side2-pane-active-p p) (eq p pane)))
+                            (when (and select-tab space)
+                              (setf (side2-space-active-tab-id space) tid))
+                            (%touch)
+                            (when continuation
+                              (funcall continuation (or (side2-find-tab daemon tid) tab) nil))))
+                   (on-err (lambda (err)
+                             (when continuation (funcall continuation nil (princ-to-string err))))))
+              (if helper
+                  (funcall helper client tid :session-id sid :index idx
+                           :on-success on-ok :on-error on-err)
+                  (cl-side2:client-send-request
+                   client "tab.select_shell"
+                   (list "tab_id" (%cl-wire-id client tid)
+                         "session_id" (when sid (%cl-wire-id client sid))
+                         "index" idx)
+                   :on-success on-ok :on-error on-err))
+              (%touch)
+              t)
+          (error (c) (%refuse continuation (princ-to-string c))))
+        (%refuse continuation "side2d is not connected"))))
+
+(defun %cl-close-shell (pane continuation)
+  (let* ((tab (side2-pane-tab pane))
+         (term (side2-pane-terminal pane))
+         (daemon (and tab (side2-object-daemon tab)))
+         (ep (and daemon (side2-daemon-endpoint daemon)))
+         (client (and ep (cl-endpoint-client ep))))
+    (cond
+      ((not (and client (cl-side2:client-connected-p client) tab))
+       (%refuse continuation "side2d is not connected"))
+      ((<= (length (side2-tab-panes tab)) 1)
+       (%cl-close-tab tab continuation))
+      (t
+       (handler-case
+           (let* ((helper (%cl-find-helper '("CLOSE-SHELL" "TAB-CLOSE-SHELL")))
+                  (tid (side2-object-id tab))
+                  (idx (side2-pane-index pane))
+                  (sid (and term (side2-object-id term)))
+                  (on-ok (lambda (res)
+                           (declare (ignore res))
+                           (when continuation
+                             (funcall continuation (or (side2-find-tab daemon tid) t) nil))))
+                  (on-err (lambda (err)
+                            (when continuation (funcall continuation nil (princ-to-string err))))))
+             (if helper
+                 (funcall helper client tid (or sid idx) :on-success on-ok :on-error on-err)
+                 (cl-side2:client-send-request
+                  client "tab.close_shell"
+                  (list "tab_id" (%cl-wire-id client tid)
+                        "shell_index" idx
+                        "session_id" (when sid (%cl-wire-id client sid)))
+                  :non-idempotent-p t
+                  :on-success on-ok :on-error on-err))
+             (%touch)
+             t)
+         (error (c) (%refuse continuation (princ-to-string c))))))))
+
 ;;; Daemon-side TranscriptStream API
 (defun side2-transcript-stream-available-p (&optional daemon)
   "True when DAEMON (or the active cl-side2 backend) supports daemon-side TranscriptStream."
@@ -1275,6 +1507,24 @@ Allocates 0 bytes so idle session-step loops pass the strict 0 B gate."
     (values nil "cl-side2 is not installed"))
   (defun %cl-clear-terminal-flags (terminal continuation)
     (declare (ignore terminal))
+    (%refuse continuation "cl-side2 is not installed"))
+  (defun %cl-create-tab (space &key title cwd template continuation)
+    (declare (ignore space title cwd template))
+    (%refuse continuation "cl-side2 is not installed"))
+  (defun %cl-close-tab (tab continuation)
+    (declare (ignore tab))
+    (%refuse continuation "cl-side2 is not installed"))
+  (defun %cl-select-tab (tab continuation)
+    (declare (ignore tab))
+    (%refuse continuation "cl-side2 is not installed"))
+  (defun %cl-add-shell (tab &key cwd template argv continuation)
+    (declare (ignore tab cwd template argv))
+    (%refuse continuation "cl-side2 is not installed"))
+  (defun %cl-select-shell (pane &key select-tab continuation)
+    (declare (ignore pane select-tab))
+    (%refuse continuation "cl-side2 is not installed"))
+  (defun %cl-close-shell (pane continuation)
+    (declare (ignore pane))
     (%refuse continuation "cl-side2 is not installed"))
   (defun side2-transcript-stream-available-p (&optional daemon)
     (declare (ignore daemon))

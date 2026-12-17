@@ -1577,11 +1577,21 @@ bool text_ok(const char *s, size_t max, bool may_be_empty) {
   return (may_be_empty || !v.empty()) && v.size() <= max && valid_utf8(v);
 }
 
-// side2d's own rules for a tab's nodes, and one more: every node is reached
-// from the root exactly once, so the vector really is one tree.
+// side2d's own rules for a tab's nodes: either a flat shell list (every node
+// is a leaf, is_split == false) or a legacy binary split tree where every node
+// is reached from the root exactly once.
 bool layout_ok(const std::vector<SplitNode> &nodes) {
   if (nodes.empty() || nodes.size() > 64)
     return false;
+  bool all_leaves = true;
+  for (const auto &n : nodes) {
+    if (n.is_split) {
+      all_leaves = false;
+      break;
+    }
+  }
+  if (all_leaves)
+    return true;
   std::vector<uint8_t> seen(nodes.size());
   std::vector<uint32_t> stack{0};
   size_t reached = 0;
