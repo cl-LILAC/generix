@@ -305,7 +305,7 @@ there was a panel to pulse."
    (icon :initarg :icon :initform nil :accessor desktop-menu-item-icon
          :documentation "The name of a 16 pixel icon drawn before the label, or NIL.")
    (shortcut :initarg :shortcut :initform nil :accessor desktop-menu-item-shortcut
-             :documentation "Key chord shown beside the label, or NIL.")
+             :documentation "Explicit key chord, or NIL to look up the live command binding.")
    (kind :initarg :kind :initform :action :accessor desktop-menu-item-kind
          :documentation ":ACTION, :SUBMENU or :SEPARATOR.")
    (command :initarg :command :initform nil :accessor desktop-menu-item-command
@@ -515,10 +515,9 @@ Returns true when there was something to run."
          (active (and engine (generix.tier1:engine-active-activity engine)))
          (next (and keys (or (second (member active keys)) (first keys)))))
     (append
-     (loop for key in keys for number from 1
+     (loop for key in keys
            collect (make-desktop-menu-item
                     :id (list :workspace key) :label (pretty-name key)
-                    :shortcut (and (<= number 4) (format nil "Super+~D" number))
                     :command "SWITCH-ACTIVITY" :argument key :checked (eq key active)))
      (and keys (list (make-desktop-menu-item :id :workspace-separator :kind :separator)))
      (list (make-desktop-menu-item :id :workspace-rename :label "Rename Current..."
@@ -543,18 +542,18 @@ Returns true when there was something to run."
   (flet ((item (id label &rest initargs)
            (apply #'make-desktop-menu-item :id id :label label initargs)))
     (list
-     (item :meta-run "Meta-Run..." :shortcut "Super+Space"
+     (item :meta-run "Meta-Run..."
            :command '("OPEN-META-RUN" "OPEN-LAUNCHER"))
-     (item :workbench "Generix Super-Workbench" :shortcut "Super+`"
+     (item :workbench "Generix Super-Workbench"
            :command '("TOGGLE-SUPER-WORKBENCH" "OPEN-WORKBENCH"))
-     (item :terminal "Terminal" :shortcut "Super+Return" :command "SPAWN-TERMINAL")
+     (item :terminal "Terminal" :command "SPAWN-TERMINAL")
      (item :applications "Applications"
            :children (list (item :file-browser "File Browser" :command "OPEN-FILE-BROWSER")
                            (item :calendar "Calendar & Agenda" :command "OPEN-CALENDAR")
                            (item :hacker-news "Hacker News" :command "OPEN-HACKER-NEWS")
                            (item :llm-chat "LLM Studio" :command "OPEN-LLM-CHAT")
                            (item :diffusion-studio "Diffusion Studio" :command "OPEN-DIFFUSION-STUDIO")
-                           (item :side2 "Side2 Mission Control" :shortcut "Super+A"
+                           (item :side2 "Side2 Mission Control"
                                  :command "OPEN-SIDE2-MISSION-CONTROL")
                            (item :browser-desk "Browser Desk" :command "OPEN-NYXT-BRIDGE")
                            (item :display-arranger "Display Arranger"
@@ -566,23 +565,23 @@ Returns true when there was something to run."
                                  :command "OPEN-SERVICE-MANAGER")
                            (item :process-inspector "Process Inspector"
                                  :command "OPEN-PROCESS-INSPECTOR")
-                           (item :settings "Settings Studio" :shortcut "Super+,"
+                           (item :settings "Settings Studio"
                                  :command "OPEN-SETTINGS")))
      (item :layout "Layout"
-           :children (list (item :layout-bsp "BSP" :shortcut "Super+B"
+           :children (list (item :layout-bsp "BSP"
                                  :command "SWITCH-LAYOUT-MODE" :argument :bsp
                                  :checked (layout-checked-p :bsp))
-                           (item :layout-tabbed "Tabbed" :shortcut "Super+W"
+                           (item :layout-tabbed "Tabbed"
                                  :command "SWITCH-LAYOUT-MODE" :argument :tabbed
                                  :checked (layout-checked-p :tabbed))
-                           (item :layout-floating "Floating" :shortcut "Super+Shift+F"
+                           (item :layout-floating "Floating"
                                  :command "SWITCH-LAYOUT-MODE" :argument :floating
                                  :checked (layout-checked-p :floating))))
      (item :workspaces "Workspaces" :kind :submenu :children 'desktop-menu-workspace-items)
      (item :theme "Theme" :kind :submenu :children 'desktop-menu-theme-items)
      (item :separator "" :kind :separator)
-     (item :reload "Hot-Reload Generix" :shortcut "Super+Shift+R" :command "RELOAD-GENERIX")
-     (item :quit "Quit Generix..." :shortcut "Super+Escape" :command "QUIT-SESSION"))))
+     (item :reload "Hot-Reload Generix" :command "RELOAD-GENERIX")
+     (item :quit "Quit Generix..." :command "QUIT-SESSION"))))
 
 (defun desktop-menu-reset-defaults ()
   "Replace *DESKTOP-MENU* with the stock menu and return it."
@@ -630,6 +629,15 @@ Returns true when there was something to run."
   (selected -1 :type fixnum)
   (shortcut-x 0 :type fixnum))
 
+;; Extend PANEL so a hot reload can still draw an already-open menu.
+(defstruct (shortcut-panel (:include panel))
+  (shortcuts #() :type simple-vector))
+
+(defun panel-shortcut (panel index)
+  (if (shortcut-panel-p panel)
+      (aref (shortcut-panel-shortcuts panel) index)
+      (desktop-menu-item-shortcut (aref (panel-items panel) index))))
+
 (defclass desktop-menu-state ()
   ((open :initform nil :accessor state-open)
    (panels :initform nil :accessor state-panels
@@ -657,11 +665,25 @@ Returns true when there was something to run."
       (funcall designator engine)
       designator))
 
-(defun item-flags (item engine)
+(defun item-shortcut (item command activities)
+  (or (desktop-menu-item-shortcut item)
+      (when (and command (eq :action (desktop-menu-item-kind item))
+                 (not (desktop-menu-item-action item)))
+        (let ((arg (desktop-menu-item-argument item)))
+          (flet ((chord (value)
+                   (generix.protocol:where-is-chord command :keymaps '(:global-wm) :arg value)))
+            (or (chord arg)
+                ;; SESSION::SHORTCUT-ACTIVITY maps 1..4 to the current order.
+                (when (eq command 'switch-activity)
+                  (let ((index (position arg activities)))
+                    (when (and index (< index 4))
+                      (chord (1+ index)))))))))))
+
+(defun item-flags (item engine command)
   (let ((kind (desktop-menu-item-kind item)))
     (logior (if (and (not (eq kind :separator)) (truth (desktop-menu-item-enabled item) engine)
                      (or (eq kind :submenu) (desktop-menu-item-action item)
-                         (resolve-command (desktop-menu-item-command item))))
+                         command))
                 +flag-enabled+ 0)
             (if (truth (desktop-menu-item-checked item) engine) +flag-checked+ 0)
             (if (eq kind :submenu) +flag-submenu+ 0)
@@ -675,10 +697,16 @@ Returns true when there was something to run."
                         'simple-vector))
          (count (length items))
          (flags (make-array count)) (tops (make-array count))
+         (shortcuts (make-array count))
+         (activities (and (typep engine 'generix.tier1:tier1-engine)
+                          (generix.tier1:engine-activities engine)))
          (label-width 0) (shortcut-width 0) (y +padding+))
     (dotimes (i count)
-      (let* ((item (aref items i)) (flag (item-flags item engine))
-             (shortcut (desktop-menu-item-shortcut item)))
+      (let* ((item (aref items i))
+             (command (resolve-command (desktop-menu-item-command item)))
+             (flag (item-flags item engine command))
+             (shortcut (item-shortcut item command activities)))
+        (setf (aref shortcuts i) shortcut)
         (setf (aref flags i) flag (aref tops i) y)
         (cond ((logtest flag +flag-separator+) (incf y +separator-height+))
               (t (incf y +row-height+)
@@ -688,11 +716,12 @@ Returns true when there was something to run."
                    (setf shortcut-width (max shortcut-width
                                              (measure-text shortcut :font :ui-small))))))))
     (let ((shortcut-x (+ +padding+ +label-inset+ label-width +shortcut-gap+)))
-      (%make-panel :items items :flags flags :tops tops :shortcut-x shortcut-x
-                   :w (max +minimum-width+
-                           (+ shortcut-x shortcut-width +arrow-gutter+ +padding+
-                              (if (plusp shortcut-width) 0 (- +shortcut-gap+))))
-                   :h (+ y +padding+)))))
+      (make-shortcut-panel :items items :flags flags :tops tops
+                           :shortcuts shortcuts :shortcut-x shortcut-x
+                           :w (max +minimum-width+
+                                   (+ shortcut-x shortcut-width +arrow-gutter+ +padding+
+                                      (if (plusp shortcut-width) 0 (- +shortcut-gap+))))
+                           :h (+ y +padding+)))))
 
 (defun row-height (panel index)
   (if (logtest (aref (panel-flags panel) index) +flag-separator+) +separator-height+ +row-height+))
@@ -976,6 +1005,7 @@ or NIL when the menu is closed or the key is a Control, Alt or Super chord."
           (t
            (let* ((enabled (logtest flag +flag-enabled+))
                   (armed (and enabled (= i (panel-selected panel))))
+                  (shortcut (panel-shortcut panel i))
                   (fg (cond (armed (bevel-ramp-fg active))
                             (enabled (bevel-ramp-fg chrome))
                             (litho-p (theme-disabled-fg theme))
@@ -1009,8 +1039,8 @@ or NIL when the menu is closed or the key is a Control, Alt or Super chord."
                             :size +icon-size+ :alpha (if enabled 255 110))))
              (canvas-draw-text canvas (desktop-menu-item-label item) (+ row-x +label-inset+)
                                (+ row-y 4) fg :font :ui)
-             (when (desktop-menu-item-shortcut item)
-               (canvas-draw-text canvas (desktop-menu-item-shortcut item)
+             (when shortcut
+               (canvas-draw-text canvas shortcut
                                  (+ x (panel-shortcut-x panel)) (+ row-y 5)
                                  (cond (armed fg) (enabled (theme-chrome-muted-fg theme)) (t fg))
                                  :font :ui-small))
