@@ -1443,7 +1443,7 @@ the first buffer with something to review."
 
 (defun review-message (buffer)
   (cond ((not (side2-reviewer-available-p))
-         "Restart Generix to load the rebuilt side2 client library.")
+         "Buffer review needs a local side2d with desktop WebSocket support.")
         ((null buffer) "No buffer has pending hunks. Pick a buffer to read it.")
         (t (case (side2-buffer-text-state buffer)
              (:loading "Reading the buffer from side2d...")
@@ -1684,7 +1684,7 @@ reviewer wrote, and the sandbox verdict if there is a current one."
 ;;; Terminal: the grid widget
 ;;; ---------------------------------------------------------------------------
 ;;;
-;;; The shim keeps an attached terminal's cells off the Lisp heap and paints
+;;; The grid adapter keeps an attached terminal's cells off the Lisp heap and paints
 ;;; them itself. UI-RENDER has it paint the whole grid under the canvas clip.
 ;;; Between renders TERMINAL-PAINT-DIRTY has it paint only the rows a frame
 ;;; changed, straight into the window's canvas, and uploads just that
@@ -1692,7 +1692,7 @@ reviewer wrote, and the sandbox verdict if there is a current one."
 
 (defparameter *terminal-tab* 4)
 
-(defconstant +term-view-bytes+ 160 "sizeof (gx_term_view) in c/side2_shim.cpp.")
+(defconstant +term-view-bytes+ 160 "sizeof (gx_term_view) in c/side2_term_painter.hpp.")
 (defconstant +term-inset+ 2 "Pixels kept clear around the grid for the focus ring.")
 
 (sb-alien:define-alien-routine ("generix_font_metrics" %font-metrics) sb-alien:void
@@ -3099,83 +3099,17 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
     (ingest-chat-transcript-chunk app event)))
 
 (defun chat-stop-watch (app)
-  "Stop any active transcript watch cleanly, sending TranscriptUnwatch if needed."
+  "Release the active transcript subscription."
   (incf (chat-watch-token app))
-  (side2-unregister-transcript-listener app)
   (side2-unregister-transcript-stream-listener app)
-  (let ((daemon (shiftf (chat-watch-daemon app) nil))
-        (path (shiftf (chat-watch-path app) nil))
-        (term (shiftf (chat-watch-terminal app) nil)))
-    (setf (chat-watch-offset app) 0
-          (chat-pending-line app) "")
-    (when (and term daemon (side2-transcript-stream-available-p daemon))
-      (side2-transcript-unsubscribe term))
-    (when (and daemon path (side2-daemon-live-p daemon) (side2-transcript-available-p))
-      (side2-transcript-unwatch daemon path))))
+  (let ((term (shiftf (chat-watch-terminal app) nil)))
+    (setf (chat-watch-daemon app) nil (chat-watch-path app) nil
+          (chat-watch-offset app) 0 (chat-pending-line app) "")
+    (when term (side2-transcript-unsubscribe term))))
 
 (defun sync-chat-watch (app)
-  "Ensure the active terminal's transcript watch matches (TERM-VIEW-MODE APP) and tab visibility."
-  (when (fboundp '%sync-chat-watch-ext)
-    (return-from sync-chat-watch (funcall '%sync-chat-watch-ext app)))
-  (let* ((node (widget app :terminal-view))
-         (terminal (and node (term-terminal node)))
-         (want (and (not (closed-p app))
-                    (terminal-shown-p app)
-                    (eq (term-view-mode app) :chat)
-                    terminal
-                    (side2-daemon-live-p (side2-object-daemon terminal)))))
-    (cond
-      ((not want)
-       (when (or (chat-watch-path app) (chat-watch-terminal app))
-         (chat-stop-watch app)))
-      ((not (eq terminal (chat-watch-terminal app)))
-       (chat-stop-watch app)
-       (let ((daemon (side2-object-daemon terminal))
-             (tok (incf (chat-watch-token app))))
-         (setf (chat-watch-terminal app) terminal
-               (chat-watch-daemon app) daemon
-               (chat-messages-data app) nil
-               (chat-pending-line app) "")
-         (when (widget app :chat-messages)
-           (ui-rebuild-children (widget app :chat-messages) nil))
-         (cond
-           ((not (side2-transcript-available-p))
-            (setf (chat-status-text app)
-                  "Transcript streaming requires ABI 5 side2 shim — switch to PTY or rebuild libgenerix_side2.so")
-            (refresh-chat-ui app))
-           (t
-            (setf (chat-status-text app) "Finding agent transcript...")
-            (refresh-chat-ui app)
-            (side2-transcript-find
-             terminal
-             :continuation
-             (lambda (event)
-               (when (and (not (closed-p app)) (= tok (chat-watch-token app)))
-                 (let ((path (and (eq (getf event :kind) :transcript-path)
-                                  (getf event :path))))
-                   (cond
-                     ((and (stringp path) (plusp (length path)))
-                      (setf (chat-watch-path app) path
-                            (chat-watch-offset app) 0
-                            (chat-status-text app)
-                            (format nil "Transcript: ~A" (file-namestring path)))
-                      (side2-register-transcript-listener
-                       app (lambda (ep ev) (on-chat-transcript-update app ep ev)))
-                      (side2-transcript-watch
-                       daemon path :offset 0
-                       :continuation
-                       (lambda (ev)
-                         (when (and (not (closed-p app)) (= tok (chat-watch-token app)))
-                           (when (eq (getf ev :kind) :transcript-update)
-                             (ingest-chat-transcript-chunk app ev)))))
-                      (refresh-chat-ui app))
-                     (t
-                      (setf (chat-watch-path app) nil
-                            (chat-status-text app)
-                            "No agent transcript for this shell — switch to PTY or type below to send input")
-                      (refresh-chat-ui app)))))))))))
-      (t
-       (refresh-chat-prompt-bar app)))))
+  "Subscribe to the current terminal while the chat view is visible."
+  (%sync-chat-watch-ext app))
 
 (defun send-chat-input (app)
   "Send the Chat composer input to the active terminal via paste + Return."

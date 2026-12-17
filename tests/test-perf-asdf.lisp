@@ -190,7 +190,7 @@
                              (asdf:component-children wb-mod)
                              (asdf:component-children ide-mod))))
       (check (format nil "All ~D core source files resolve to existing .lisp files" (length all-files))
-        (and (= (length all-files) 69)
+        (and (= (length all-files) 70)
              (every (lambda (c) (probe-file (asdf:component-pathname c))) all-files))))
 
     ;; 2) Non-serial DAG structure and acyclicity

@@ -2702,7 +2702,6 @@ Returns the new expanded state (T or NIL)."
   (cond
     ((listp entry)
      (getf entry plist-key default))
-    #+generix-cl-side2
     ((typep entry 'cl-side2:side2-chat-entry)
      (case slot-name
        (:uid         (cl-side2:chat-entry-uid entry))

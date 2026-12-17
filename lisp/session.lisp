@@ -2363,13 +2363,6 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
              (apply-input-settings session)
              (backend-set-xwayland-scale backend (if (eq (setting-value :xwayland-scaling) :native) 1 0))
              (backend-start backend)
-             ;; Wire async-safe C hal_wake into Side2 so terminal frames & events wake hal_wait_events with 0 ms latency.
-             (when (typep backend 'c-hal-backend)
-               (let ((wake-addr (sb-sys:find-foreign-symbol-address "hal_wake"))
-                     (ctx-sap (generix.hal::c-hal-backend-ctx backend)))
-                 (when (and wake-addr ctx-sap (not (zerop (sb-sys:sap-int ctx-sap))))
-                   (ignore-errors
-                     (generix.side2:side2-set-wake-callback wake-addr (sb-sys:sap-int ctx-sap))))))
              (setf (session-display-name session) (backend-display-name backend)
                    (session-front-panel session) (make-front-panel-state :display-name (session-display-name session)))
              (attach-session-bars session)
@@ -2445,7 +2438,6 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
       (let* ((wb-pkg (find-package :generix.workbench))
              (wb-fn (and wb-pkg (find-symbol "STOP-WORKBENCH-MCP-SERVER" wb-pkg))))
         (when (and wb-fn (fboundp wb-fn)) (funcall wb-fn))))
-    (ignore-errors (generix.side2:side2-set-wake-callback 0 0))
     (ignore-errors (generix.side2:side2-disconnect-all))
     (when (eq session *active-session*) (setf *inspection-mode-p* nil))
     (cancel-ui-capture session)
@@ -2647,6 +2639,7 @@ and commit to Tier 0 at most ONCE when scene or native pane state actually chang
     (backend-wait-events (session-backend session)
                          (cond
                            (high-rate (min timeout-ms 2))
+                           (generix.side2::*endpoints* (min timeout-ms 16))
                            ((or (%session-repeat-active-p session)
                                 (generix.motion:motion-any-active-p)
                                 (generix.overview:overview-visible-p (session-overview session))

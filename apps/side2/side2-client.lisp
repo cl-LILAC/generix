@@ -1,26 +1,11 @@
 (in-package #:generix.side2)
 
 ;;; side2d companion client.
-;;;
-;;; build/libgenerix_side2.so owns the socket on a plain pthread and publishes
-;;; decoded control-plane events into an off-heap ring. Nothing here runs off
-;;; the compositor thread: SIDE2-POLL reads one process-wide pending counter
-;;; (no foreign call, no allocation while it is zero) and drains events into
-;;; interned CLOS objects. The screens of attached terminals never reach the
-;;; Lisp heap: the shim keeps their cells and paints them (section 5b).
-;;;
-;;; The companion attaches to a terminal only as an observer, which never
-;;; resizes it, and never publishes EditorContext. The requests that change
-;;; daemon state are each sent once for one user action: PromptAnswer,
-;;; BufferResolveHunk, TerminalPaste, BufferOpen, a key or text typed into an
-;;; attached terminal, TerminalResize from SIDE2-CLAIM-TERMINAL-SIZE, and the
-;;; workspace edits of section 5c (a new Space, tab or pane, a changed layout,
-;;; a selected Space or tab). Everything else it sends is a read.
-;;;
-;;; Section 5d reaches a side2d on another host through an ssh tunnel that
-;;; Generix starts and watches. Section 2c is the hook registry that stands in
-;;; for side2's Lua hooks, and section 5e pairs side2 Spaces with Generix
-;;; Activities when the user turns that on.
+
+;;; The shared cl-side2 client owns the protocol, RPCs and connection state.
+;;; Workbench interns presentation objects here and paints binary frames through
+;;; libgenerix_side2_grid. Loading this file never opens a socket.
+
 
 ;; The reviewer's and the terminal's additions are exported here so
 ;; lisp/package.lisp, which other work owns, stays as it is.
@@ -50,7 +35,7 @@
           ;; Talking to an agent
           side2-send-to-agent
           ;; Terminals
-          side2-terminals-available-p side2-terminal-serial side2-set-wake-callback
+          side2-terminals-available-p side2-terminal-serial
           side2-terminal-attached-p side2-attach-terminal side2-detach-terminal
           side2-send-terminal-key side2-send-terminal-text side2-paste-to-terminal
           side2-claim-terminal-size side2-scroll-terminal
@@ -100,12 +85,6 @@
           side2-sync-daemon side2-space-activity-name side2-activity-space
           side2-sync-activity-to-space side2-on-activity-switched
           ;; Transcripts (ABI 5)
-          side2-transcript-available-p
-          side2-transcript-find side2-transcript-tail
-          side2-transcript-watch side2-transcript-unwatch
-          *side2-transcript-listener*
-          side2-register-transcript-listener side2-unregister-transcript-listener
-          ;; Protocol Rev 7 TerminalRename
           side2-terminal-rename-available-p
           side2-rename-terminal-protocol
           *side2-pane-name-hook*
@@ -139,20 +118,6 @@
           *side2-auto-bind-fleet-peers-p*
           side2-connect-fleet-peer side2-list-fleet-peers
           side2-upsert-fleet-peer side2-remove-fleet-peer side2-reconnect-fleet-peer))
-
-;;; ---------------------------------------------------------------------------
-;;; 1. Foreign interface
-;;; ---------------------------------------------------------------------------
-
-(defparameter *shim-abi* 5
-  "The shim ABI this file speaks. ABI 2 added buffers, proposals and paste;
-ABI 3 added terminal grids, their painter and the wake callback; ABI 4 added
-workspace edits; ABI 5 added transcript discovery, tailing and live watching.
-An ABI 4 shim still loads cleanly with transcript features gated off.")
-(defvar *loaded-abi-version* 0
-  "ABI version reported by the currently loaded side2 shim.")
-(defconstant +open-minimal+ 1
-  "Hydrate with WorkspaceGet + AgentStatusList only (wire probes).")
 (defconstant +image-fetch-revision+ 6
   "Minimum side2d protocol revision supporting ImageFetch.")
 (defconstant +terminal-rename-revision+ 7
@@ -165,352 +130,31 @@ An ABI 4 shim still loads cleanly with transcript features gated off.")
 (defconstant +wire-cap-image-fetch+     (ash 1 5) "Wire v6 capability: remote ImageFetch RPC.")
 (defconstant +wire-cap-terminal-rename+ (ash 1 6) "Wire v7 capability: TerminalRename RPC.")
 
-(sb-alien:define-alien-routine ("gx_side2_abi_version" %abi-version) sb-alien:unsigned-int)
-(sb-alien:define-alien-routine ("gx_side2_built_revision" %built-revision) sb-alien:unsigned-int)
-(sb-alien:define-alien-routine ("gx_side2_opcode_count" %opcode-count) sb-alien:unsigned-int)
-(sb-alien:define-alien-routine ("gx_side2_pending_ptr" %pending-ptr) sb-sys:system-area-pointer)
-(sb-alien:define-alien-routine ("gx_side2_open" %open) sb-sys:system-area-pointer
-  (socket-path sb-alien:c-string) (client-name sb-alien:c-string)
-  (backoff-min-ms sb-alien:int) (backoff-max-ms sb-alien:int) (flags sb-alien:unsigned-int))
-(sb-alien:define-alien-routine ("gx_side2_open_fleet_peer" %open-fleet-peer) sb-sys:system-area-pointer
-  (socket-path sb-alien:c-string) (peer-id (sb-alien:c-string :external-format :utf-8))
-  (client-name sb-alien:c-string)
-  (backoff-min-ms sb-alien:int) (backoff-max-ms sb-alien:int) (flags sb-alien:unsigned-int))
-(sb-alien:define-alien-routine ("gx_side2_capabilities" %capabilities) (sb-alien:unsigned 64)
-  (handle sb-sys:system-area-pointer))
-(sb-alien:define-alien-routine ("gx_side2_rtt_ms" %rtt-ms) sb-alien:unsigned-int
-  (handle sb-sys:system-area-pointer))
-(sb-alien:define-alien-routine ("gx_side2_close" %close) sb-alien:void
-  (handle sb-sys:system-area-pointer))
-(sb-alien:define-alien-routine ("gx_side2_state" %state) sb-alien:int
-  (handle sb-sys:system-area-pointer))
-(sb-alien:define-alien-routine ("gx_side2_next_event" %next-event) sb-alien:int
-  (handle sb-sys:system-area-pointer)
-  (data sb-sys:system-area-pointer :out) (len sb-alien:unsigned-int :out))
-(sb-alien:define-alien-routine ("gx_side2_pop_event" %pop-event) sb-alien:void
-  (handle sb-sys:system-area-pointer))
-(sb-alien:define-alien-routine ("gx_side2_refresh" %refresh) sb-alien:int
-  (handle sb-sys:system-area-pointer))
-(sb-alien:define-alien-routine ("gx_side2_reconnect_now" %reconnect-now) sb-alien:int
-  (handle sb-sys:system-area-pointer))
-(sb-alien:define-alien-routine ("gx_side2_answer_prompt" %answer-prompt) sb-alien:int
-  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
-  (prompt-id (sb-alien:unsigned 64)) (prompt-epoch (sb-alien:unsigned 64))
-  (idempotency-key sb-alien:c-string) (option-index sb-alien:int))
-(sb-alien:define-alien-routine ("gx_side2_resolve_hunk" %resolve-hunk) sb-alien:int
-  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
-  (buffer-id (sb-alien:unsigned 64)) (proposal-id (sb-alien:unsigned 64))
-  (hunk-index sb-alien:unsigned-int) (accept sb-alien:int))
-(sb-alien:define-alien-routine ("gx_side2_terminal_paste" %terminal-paste) sb-alien:int
-  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
-  (session-id (sb-alien:unsigned 64)) (utf8 (sb-alien:c-string :external-format :utf-8)))
-(sb-alien:define-alien-routine ("gx_side2_open_buffer" %open-buffer) sb-alien:int
-  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
-  (path (sb-alien:c-string :external-format :utf-8)))
-(sb-alien:define-alien-routine ("gx_side2_space_create" %space-create) sb-alien:int
-  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
-  (name (sb-alien:c-string :external-format :utf-8))
-  (cwd (sb-alien:c-string :external-format :utf-8)))
-(sb-alien:define-alien-routine ("gx_side2_space_rename" %space-rename) sb-alien:int
-  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
-  (space-id (sb-alien:unsigned 64)) (name (sb-alien:c-string :external-format :utf-8)))
-(sb-alien:define-alien-routine ("gx_side2_space_select" %space-select) sb-alien:int
-  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
-  (space-id (sb-alien:unsigned 64)))
-(sb-alien:define-alien-routine ("gx_side2_space_delete" %space-delete) sb-alien:int
-  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
-  (space-id (sb-alien:unsigned 64)))
-(sb-alien:define-alien-routine ("gx_side2_tab_create" %tab-create) sb-alien:int
-  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
-  (space-id (sb-alien:unsigned 64)) (title (sb-alien:c-string :external-format :utf-8))
-  (nodes sb-sys:system-area-pointer) (count sb-alien:unsigned-int)
-  (cwd (sb-alien:c-string :external-format :utf-8)))
-(sb-alien:define-alien-routine ("gx_side2_tab_create_tpl" %tab-create-tpl) sb-alien:int
-  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
-  (space-id (sb-alien:unsigned 64)) (title (sb-alien:c-string :external-format :utf-8))
-  (nodes sb-sys:system-area-pointer) (count sb-alien:unsigned-int)
-  (cwd (sb-alien:c-string :external-format :utf-8))
-  (template-name (sb-alien:c-string :external-format :utf-8)))
-;; A NIL title is a null pointer: keep the tab's title.
-(sb-alien:define-alien-routine ("gx_side2_tab_update" %tab-update) sb-alien:int
-  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
-  (tab-id (sb-alien:unsigned 64)) (workspace-rev (sb-alien:unsigned 64))
-  (title (sb-alien:c-string :external-format :utf-8)) (pinned sb-alien:int)
-  (active-leaf sb-alien:unsigned-int)
-  (nodes sb-sys:system-area-pointer) (count sb-alien:unsigned-int)
-  (cwd (sb-alien:c-string :external-format :utf-8)))
-(sb-alien:define-alien-routine ("gx_side2_tab_update_tpl" %tab-update-tpl) sb-alien:int
-  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
-  (tab-id (sb-alien:unsigned 64)) (workspace-rev (sb-alien:unsigned 64))
-  (title (sb-alien:c-string :external-format :utf-8)) (pinned sb-alien:int)
-  (active-leaf sb-alien:unsigned-int)
-  (nodes sb-sys:system-area-pointer) (count sb-alien:unsigned-int)
-  (cwd (sb-alien:c-string :external-format :utf-8))
-  (template-name (sb-alien:c-string :external-format :utf-8)))
-(sb-alien:define-alien-routine ("gx_side2_tab_close" %tab-close) sb-alien:int
-  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
-  (tab-id (sb-alien:unsigned 64)))
-(sb-alien:define-alien-routine ("gx_side2_tab_select" %tab-select) sb-alien:int
-  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
-  (space-id (sb-alien:unsigned 64)) (tab-id (sb-alien:unsigned 64)))
-(sb-alien:define-alien-routine ("gx_side2_terminal_create" %terminal-create) sb-alien:int
-  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
-  (cols sb-alien:unsigned-int) (rows sb-alien:unsigned-int)
-  (cwd (sb-alien:c-string :external-format :utf-8)))
-(sb-alien:define-alien-routine ("gx_side2_terminal_create_argv" %terminal-create-argv) sb-alien:int
-  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
-  (cols sb-alien:unsigned-int) (rows sb-alien:unsigned-int)
-  (cwd (sb-alien:c-string :external-format :utf-8))
-  (argv sb-sys:system-area-pointer) (argc sb-alien:unsigned-int))
-(sb-alien:define-alien-routine ("gx_side2_terminal_close" %terminal-close) sb-alien:int
-  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
-  (session-id (sb-alien:unsigned 64)) (signal sb-alien:int))
-(sb-alien:define-alien-routine ("gx_side2_terminal_clear_flags" %terminal-clear-flags) sb-alien:int
-  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
-  (session-id (sb-alien:unsigned 64)))
-(sb-alien:define-alien-routine ("gx_side2_terminal_rename" %terminal-rename) sb-alien:int
-  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
-  (session-id (sb-alien:unsigned 64))
-  (name (sb-alien:c-string :external-format :utf-8)))
-(sb-alien:define-alien-routine ("gx_side2_image_fetch" %image-fetch) sb-alien:int
-  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
-  (path (sb-alien:c-string :external-format :utf-8))
-  (cwd (sb-alien:c-string :external-format :utf-8))
-  (max-bytes sb-alien:unsigned-int))
-(sb-alien:define-alien-routine ("gx_side2_fleet_peers_list" %fleet-peers-list) sb-alien:int
-  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64)))
-(sb-alien:define-alien-routine ("gx_side2_fleet_peer_upsert" %fleet-peer-upsert) sb-alien:int
-  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
-  (id (sb-alien:c-string :external-format :utf-8))
-  (label (sb-alien:c-string :external-format :utf-8))
-  (ssh (sb-alien:c-string :external-format :utf-8))
-  (auto-connect sb-alien:int))
-(sb-alien:define-alien-routine ("gx_side2_fleet_peer_remove" %fleet-peer-remove) sb-alien:int
-  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
-  (id (sb-alien:c-string :external-format :utf-8)))
-(sb-alien:define-alien-routine ("gx_side2_fleet_peer_reconnect" %fleet-peer-reconnect) sb-alien:int
-  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
-  (id (sb-alien:c-string :external-format :utf-8)))
-(sb-alien:define-alien-routine ("gx_side2_watch_buffer" %watch-buffer) sb-alien:int
-  (handle sb-sys:system-area-pointer) (buffer-id (sb-alien:unsigned 64)) (on sb-alien:int))
-(sb-alien:define-alien-routine ("gx_side2_transcript_find" %transcript-find) sb-alien:int
-  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
-  (session-id (sb-alien:unsigned 64))
-  (harness (sb-alien:c-string :external-format :utf-8))
-  (cwd (sb-alien:c-string :external-format :utf-8))
-  (external-session-id (sb-alien:c-string :external-format :utf-8)))
-(sb-alien:define-alien-routine ("gx_side2_transcript_tail" %transcript-tail) sb-alien:int
-  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
-  (path (sb-alien:c-string :external-format :utf-8))
-  (offset (sb-alien:unsigned 64)) (max-bytes sb-alien:unsigned-int))
-(sb-alien:define-alien-routine ("gx_side2_transcript_watch" %transcript-watch) sb-alien:int
-  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
-  (path (sb-alien:c-string :external-format :utf-8))
-  (offset (sb-alien:unsigned 64)) (max-bytes sb-alien:unsigned-int))
-(sb-alien:define-alien-routine ("gx_side2_transcript_unwatch" %transcript-unwatch) sb-alien:int
-  (handle sb-sys:system-area-pointer) (request-id (sb-alien:unsigned 64))
-  (path (sb-alien:c-string :external-format :utf-8)))
-(sb-alien:define-alien-routine ("gx_side2_term_serial_ptr" %term-serial-ptr)
-    sb-sys:system-area-pointer)
-(sb-alien:define-alien-routine ("generix_side2_set_wake_callback" %set-wake-callback)
-    sb-alien:void
-  (handle sb-sys:system-area-pointer) (callback sb-sys:system-area-pointer)
-  (user sb-sys:system-area-pointer))
-(sb-alien:define-alien-routine ("gx_side2_terminal_attach" %terminal-attach) sb-alien:int
-  (handle sb-sys:system-area-pointer) (session-id (sb-alien:unsigned 64)) (on sb-alien:int))
-(sb-alien:define-alien-routine ("gx_side2_terminal_key" %terminal-key) sb-alien:int
-  (handle sb-sys:system-area-pointer) (session-id (sb-alien:unsigned 64))
-  (key sb-alien:unsigned-int) (action sb-alien:unsigned-int) (mods sb-alien:unsigned-int)
-  (utf8 (sb-alien:c-string :external-format :utf-8)))
-(sb-alien:define-alien-routine ("gx_side2_terminal_input" %terminal-input) sb-alien:int
-  (handle sb-sys:system-area-pointer) (session-id (sb-alien:unsigned 64))
-  (bytes sb-sys:system-area-pointer) (len sb-alien:unsigned-int))
-(sb-alien:define-alien-routine ("gx_side2_terminal_resize" %terminal-resize) sb-alien:int
-  (handle sb-sys:system-area-pointer) (session-id (sb-alien:unsigned 64))
-  (cols sb-alien:unsigned-int) (rows sb-alien:unsigned-int)
-  (cell-w sb-alien:unsigned-int) (cell-h sb-alien:unsigned-int))
-(sb-alien:define-alien-routine ("gx_side2_terminal_resize_request" %terminal-resize-request) sb-alien:int
-  (handle sb-sys:system-area-pointer) (request (sb-alien:unsigned 64))
-  (session-id (sb-alien:unsigned 64))
-  (cols sb-alien:unsigned-int) (rows sb-alien:unsigned-int)
-  (cell-w sb-alien:unsigned-int) (cell-h sb-alien:unsigned-int))
-(sb-alien:define-alien-routine ("gx_side2_term_scroll" %term-scroll) (sb-alien:signed 64)
-  (handle sb-sys:system-area-pointer) (session-id (sb-alien:unsigned 64))
-  (mode sb-alien:int) (amount (sb-alien:signed 64)))
-(sb-alien:define-alien-routine ("gx_side2_term_info" %term-info) sb-alien:int
-  (handle sb-sys:system-area-pointer) (session-id (sb-alien:unsigned 64))
-  (out sb-sys:system-area-pointer))
-(sb-alien:define-alien-routine ("gx_side2_term_error" %term-error) sb-alien:int
-  (handle sb-sys:system-area-pointer) (session-id (sb-alien:unsigned 64))
-  (out sb-sys:system-area-pointer) (cap sb-alien:unsigned-int))
-(sb-alien:define-alien-routine ("gx_side2_term_row_text" %term-row-text) sb-alien:int
-  (handle sb-sys:system-area-pointer) (session-id (sb-alien:unsigned 64))
-  (row sb-alien:unsigned-int) (out sb-sys:system-area-pointer) (cap sb-alien:unsigned-int))
-(sb-alien:define-alien-routine ("gx_side2_term_cell" %term-cell) sb-alien:int
-  (handle sb-sys:system-area-pointer) (session-id (sb-alien:unsigned 64))
-  (row sb-alien:unsigned-int) (column sb-alien:unsigned-int)
-  (out sb-sys:system-area-pointer))
-;; The canvas, view and rectangle are passed as addresses: a fixnum argument
-;; allocates nothing, where a fresh pointer object would on every frame.
-(sb-alien:define-alien-routine ("generix_side2_paint_terminal" %paint-terminal) sb-alien:int
-  (handle sb-sys:system-area-pointer) (session-id (sb-alien:unsigned 64))
-  (bgra (sb-alien:unsigned 64)) (canvas-w sb-alien:int) (canvas-h sb-alien:int)
-  (view (sb-alien:unsigned 64)) (full sb-alien:int) (out-rect (sb-alien:unsigned 64)))
-(sb-alien:define-alien-routine ("gx_side2_counter" %counter) (sb-alien:unsigned 64)
-  (handle sb-sys:system-area-pointer) (which sb-alien:int))
-(sb-alien:define-alien-routine ("gx_side2_fixture" %fixture) sb-alien:int
-  (name sb-alien:c-string) (out sb-sys:system-area-pointer) (cap sb-alien:unsigned-int))
-(sb-alien:define-alien-routine ("gx_side2_frame_to_event" %frame-to-event) sb-alien:int
-  (frame sb-sys:system-area-pointer) (len sb-alien:unsigned-int)
-  (out sb-sys:system-area-pointer) (cap sb-alien:unsigned-int))
+(defvar *grid-serial-sap* nil)
+(declaim (type (or null sb-sys:system-area-pointer) *grid-serial-sap*))
 
-(declaim (type (or null sb-sys:system-area-pointer) *pending-sap* *term-serial-sap* *grid-serial-sap*))
-(defvar *pending-sap* nil
-  "Address of the shim's atomic count of unread events, or NIL without the shim.")
-(defvar *term-serial-sap* nil
-  "Address of the shim's terminal change counter, or NIL without a terminal-capable shim.")
-(defvar *grid-serial-sap* nil
-  "Address of the standalone C ABI grid adapter's change counter, or NIL when not loaded.")
-(defvar *cl-side2-endpoints* nil
-  "Active SIDE2-CL-ENDPOINT instances polled on the compositor thread.")
+(defun default-socket-path ()
+  "WebSocket endpoint for the local side2d. SIDE2_SOCKET belongs to binary IPC."
+  (let ((path (sb-posix:getenv "SIDE2_WS_SOCKET")))
+    (if (plusp (length path)) path (cl-side2:default-side2-ws-unix-path))))
 
-(declaim (ftype (function (t) boolean) side2-cl-endpoint-p side2-cl-terminal-p)
-         (ftype (function () t) %poll-cl-side2-endpoints)
-         (ftype (function (&key (:socket-path t) (:name t) (:endpoint t) (:transport t)
-                                (:protocol t) (:binary-frames-p t)) t)
-                %connect-cl-side2-endpoint)
-         (ftype (function (t) t) %disconnect-cl-side2-endpoint %cl-attach-terminal %cl-detach-terminal
-                %cl-terminal-grid %cl-terminal-frames side2-grid-info)
-         (ftype (function (t) (values fixnum fixnum fixnum fixnum fixnum)) %cl-terminal-geometry)
-         (ftype (function (t t t t t t t t) t) %cl-paint-terminal)
-         (ftype (function (t t) t) side2-grid-read-text %cl-send-terminal-text %cl-clear-terminal-flags
-                %cl-close-tab %cl-select-tab %cl-close-shell)
-         (ftype (function (t t &optional t) t) side2-grid-scroll)
-         (ftype (function (t t t) t) side2-grid-read-cell %cl-paste-to-terminal %cl-send-prompt-answer)
-         (ftype (function (t t t t) t) %cl-send-terminal-key %cl-claim-terminal-size)
-         (ftype (function (t &key (:cwd t) (:template t) (:argv t) (:continuation t)) t) %cl-add-shell)
-         (ftype (function (t &key (:select-tab t) (:continuation t)) t) %cl-select-shell)
-         (ftype (function (t &key (:title t) (:cwd t) (:template t) (:continuation t)) t) %cl-create-tab))
-(defvar *library-loaded* nil)
-(defvar *library-problem* "side2 client library not loaded"
-  "Why the shim is unavailable, for display.")
-
-(defvar *library-lock* (sb-thread:make-mutex :name "Side2 library and wake callback"))
-(defvar *wake-function-address* 0)
-(defvar *wake-user-address* 0)
-(defun %install-global-wake ()
-  (when (sb-sys:find-foreign-symbol-address "generix_side2_set_wake_callback")
-    (%set-wake-callback (sb-sys:int-sap 0) (sb-sys:int-sap *wake-function-address*)
-                        (sb-sys:int-sap *wake-user-address*))
-    t))
-
-(defun %library-candidates ()
-  (remove nil
-          (list (sb-posix:getenv "GENERIX_SIDE2_LIBRARY")
-                "build/libgenerix_side2.so"
-                (ignore-errors
-                 (namestring (asdf:system-relative-pathname :generix "build/libgenerix_side2.so"))))))
-
-(defun load-side2-library (&optional path)
-  "Load the optional side2 shim once. Returns T when it is usable; a host
-without a side2 checkout simply has no shim and Generix runs without it."
-  (sb-thread:with-mutex (*library-lock*)
-    (or *library-loaded*
-        (dolist (candidate (if path (list path) (%library-candidates))
-                           (progn (setf *library-problem*
-                                        "libgenerix_side2.so is not built (make side2 needs a side2 checkout)")
-                                  nil))
-          (let ((file (probe-file candidate)))
-            (when file
-              (return
-                (handler-case
-                    (progn
-                      (sb-alien:load-shared-object (namestring file) :dont-save t)
-                      (let ((abi (%abi-version)))
-                        (unless (<= 4 abi *shim-abi*)
-                          (error "shim ABI ~D, expected 4..~D; rebuild with make side2"
-                                 abi *shim-abi*))
-                        (%install-global-wake)
-                        (setf *loaded-abi-version* abi
-                              *library-problem* nil
-                              *pending-sap* (%pending-ptr)
-                              *library-loaded* t)))
-                  (error (c)
-                    (setf *library-problem* (format nil "~A" c))
-                    nil)))))))))
-
-(defun side2-available-p () (and *library-loaded* t))
-
-(defun side2-reviewer-available-p ()
-  "True when the loaded shim can read buffers and proposals. An image that
-loaded the first shim keeps it until Generix restarts."
-  (and *library-loaded*
-       (not (null (sb-sys:find-foreign-symbol-address "gx_side2_watch_buffer")))))
-
-(defun side2-layout-available-p ()
-  "True when the loaded shim can edit Spaces, tabs and layouts. An image that
-loaded an older shim keeps it until Generix restarts."
-  (and *library-loaded*
-       (not (null (sb-sys:find-foreign-symbol-address "gx_side2_tab_update")))))
-
-(defun side2-transcript-available-p ()
-  "True when the loaded shim speaks ABI 5+ transcript requests (TranscriptFind,
-TranscriptTail, TranscriptWatch, TranscriptUnwatch)."
-  (and *library-loaded*
-       (>= *loaded-abi-version* 5)
-       (not (null (sb-sys:find-foreign-symbol-address "gx_side2_transcript_watch")))))
-
+(defun side2-available-p () "Whether the Common Lisp client is present." t)
+(defun side2-protocol-info ()
+  "Return the protocol and client used for new connections."
+  (list :available t :protocol :v2 :backend :cl-side2))
+(defun side2-layout-available-p () "Whether the client supports workspace edits." t)
+(defun side2-delete-available-p () "Whether the client supports removal." t)
+(defun side2-clear-flags-available-p () "Whether the client can clear attention flags." t)
 (defun side2-terminal-rename-available-p (&optional daemon)
-  "True when the loaded shim exports gx_side2_terminal_rename, and (when DAEMON
-is supplied) DAEMON is live and speaks protocol revision >= 7."
-  (and *library-loaded*
-       (not (null (sb-sys:find-foreign-symbol-address "gx_side2_terminal_rename")))
-       (or (null daemon)
-           (and (side2-daemon-live-p daemon)
-                (>= (side2-daemon-version daemon) +terminal-rename-revision+)))))
-
-(defun side2-delete-available-p ()
-  "True when the loaded shim exports gx_side2_space_delete and gx_side2_terminal_close."
-  (and *library-loaded*
-       (not (null (sb-sys:find-foreign-symbol-address "gx_side2_space_delete")))
-       (not (null (sb-sys:find-foreign-symbol-address "gx_side2_terminal_close")))))
-
-(defun side2-clear-flags-available-p ()
-  "True when the loaded shim exports gx_side2_terminal_clear_flags."
-  (and *library-loaded*
-       (not (null (sb-sys:find-foreign-symbol-address "gx_side2_terminal_clear_flags")))))
-
+  "Return true if DAEMON is live and accepts rename requests."
+  (or (null daemon) (side2-daemon-live-p daemon)))
 (defun side2-image-fetch-available-p (&optional daemon)
-  "True when the loaded shim exports gx_side2_image_fetch, and (when DAEMON is
-supplied) DAEMON is live and speaks protocol revision >= 6."
-  (and *library-loaded*
-       (not (null (sb-sys:find-foreign-symbol-address "gx_side2_image_fetch")))
-       (or (null daemon)
-           (and (side2-daemon-live-p daemon)
-                (>= (side2-daemon-version daemon) +image-fetch-revision+)))))
-
-(defun side2-fleet-mesh-available-p (&optional endpoint)
-  "True when the loaded shim supports daemon-owned FleetMesh, and (when ENDPOINT
-is supplied) ENDPOINT is connected and negotiated WireCapFleetMesh."
-  (and *library-loaded*
-       (not (null (sb-sys:find-foreign-symbol-address "gx_side2_open_fleet_peer")))
-       (not (null (sb-sys:find-foreign-symbol-address "gx_side2_fleet_peer_upsert")))
-       (or (null endpoint)
-           (and (eq (endpoint-state endpoint) :connected)
-                (endpoint-has-capability-p endpoint +wire-cap-fleet-mesh+)))))
+  "Return true if DAEMON is live and supports image fetch."
+  (or (null daemon) (side2-daemon-live-p daemon)))
 
 (defvar *side2-terminal-unread-cleared-hook* nil
   "Optional callback (lambda (terminal)) invoked when a live TerminalStatusUpdate
 clears a terminal's unread/attention flags (e.g. read remotely in cadrlet).")
-
-(defun %terminal-argv-available-p ()
-  (and *library-loaded*
-       (not (null (sb-sys:find-foreign-symbol-address "gx_side2_terminal_create_argv")))))
-
-(defun %tab-tpl-available-p ()
-  (and *library-loaded*
-       (not (null (sb-sys:find-foreign-symbol-address "gx_side2_tab_create_tpl")))
-       (not (null (sb-sys:find-foreign-symbol-address "gx_side2_tab_update_tpl")))))
 
 (defun side2-template-argv (template)
   "Map a starter template keyword or name (shell, claude, codex, agy) to TerminalCreate argv."
@@ -529,48 +173,6 @@ clears a terminal's unread/attention flags (e.g. read remotely in cadrlet).")
                    (t nil))))
     (when (and (stringp key) (plusp (length key))) key)))
 
-(defun %call-with-c-argv (argv fn)
-  "Marshal a list of UTF-8 strings ARGV into a temporary C char** array and invoke FN with (SAP COUNT)."
-  (let ((n (length argv)))
-    (if (zerop n)
-        (funcall fn (sb-sys:int-sap 0) 0)
-        (let ((ptrs (sb-alien:make-alien sb-sys:system-area-pointer n))
-              (bufs nil))
-          (unwind-protect
-               (progn
-                 (loop for s in argv
-                       for i from 0
-                       do (let* ((octets (sb-ext:string-to-octets s :external-format :utf-8 :null-terminate t))
-                                 (len (length octets))
-                                 (buf (sb-alien:make-alien (sb-alien:unsigned 8) len))
-                                 (sap (sb-alien:alien-sap buf)))
-                            (push buf bufs)
-                            (dotimes (j len)
-                              (setf (sb-sys:sap-ref-8 sap j) (aref octets j)))
-                            (setf (sb-alien:deref ptrs i) sap)))
-                 (funcall fn (sb-alien:alien-sap ptrs) n))
-            (dolist (b bufs) (sb-alien:free-alien b))
-            (sb-alien:free-alien ptrs))))))
-
-(defun side2-protocol-info ()
-  "Describe the side2 protocol the shim was compiled against."
-  (if (load-side2-library)
-      (list :available t :abi (%abi-version) :revision (%built-revision)
-            :opcode-count (%opcode-count))
-      (list :available nil :problem *library-problem*)))
-
-(defun default-socket-path ()
-  "The socket side2d listens on, resolved the way side2 itself resolves it."
-  (let ((explicit (sb-posix:getenv "SIDE2_SOCKET"))
-        (runtime (sb-posix:getenv "XDG_RUNTIME_DIR")))
-    (cond ((and explicit (plusp (length explicit))) explicit)
-          ((and runtime (plusp (length runtime))) (format nil "~A/side2/side2d.sock" runtime))
-          (t "/tmp/side2/side2d.sock"))))
-
-;;; ---------------------------------------------------------------------------
-;;; 2. Object model
-;;; ---------------------------------------------------------------------------
-
 (defclass side2-endpoint ()
   ((name :initarg :name :initform "local" :reader endpoint-name)
    (socket-path :initarg :socket-path :reader endpoint-socket-path)
@@ -579,20 +181,30 @@ clears a terminal's unread/attention flags (e.g. read remotely in cadrlet).")
    (mode :initarg :mode :initform :companion :reader endpoint-mode)
    ;; Policy for a future terminal attach. :observer never sends TerminalResize.
    (resize-policy :initarg :resize-policy :initform :observer :reader endpoint-resize-policy)
-   (handle :initform nil :accessor endpoint-handle)
    (state :initform :closed :accessor endpoint-state)
    (message :initform "" :accessor endpoint-message)
    (attempt :initform 0 :accessor endpoint-attempt)
    (retry-ms :initform 0 :accessor endpoint-retry-ms)
    (synced :initform nil :accessor endpoint-synced-p)
    (daemon :initform nil :accessor endpoint-daemon)
-   (next-request :initform 0 :accessor endpoint-next-request)
-   (continuations :initform (make-hash-table) :reader endpoint-continuations)
    (decode-faults :initform 0 :accessor endpoint-decode-faults)
    (capabilities :initform 0 :accessor endpoint-capabilities)
    (fleet-peers :initform nil :accessor endpoint-fleet-peers))
   (:documentation "One way to reach a side2d. The base class is a Unix socket on this host."))
 
+(defclass side2-cl-endpoint (side2-endpoint)
+  ((cl-client       :initarg :cl-client       :initform nil :accessor cl-endpoint-client)
+   (cl-transport    :initarg :cl-transport    :initform nil :accessor cl-endpoint-transport)
+   (cl-peer-id      :initarg :cl-peer-id         :initform ""  :accessor cl-endpoint-peer-id)
+   (binary-frames-p :initarg :binary-frames-p :initform t   :accessor cl-endpoint-binary-frames-p)
+   (grids           :initform (make-hash-table :test #'eql) :reader cl-endpoint-grids)
+   (transcript-subs :initform (make-hash-table :test #'eql) :reader cl-endpoint-transcript-subs)
+   (retry-at :initform nil :accessor retry-at)
+   (refreshing :initform nil :accessor refreshing)
+   (terminal-errors :initform (make-hash-table) :reader terminal-errors)
+   (buffer-changes :initform nil :accessor buffer-changes)
+   (consume-frame :initform nil :accessor consume-frame))
+  (:documentation "Side2 endpoint driven by pure-CL cl-side2 transport + thin C ABI grid/painter adapter."))
 (defclass side2-fleet-peer ()
   ((id :initarg :id :reader fleet-peer-id)
    (label :initarg :label :initform "" :accessor fleet-peer-label)
@@ -607,7 +219,7 @@ clears a terminal's unread/attention flags (e.g. read remotely in cadrlet).")
    (capabilities :initarg :capabilities :initform 0 :accessor fleet-peer-capabilities))
   (:documentation "One remote side2d peer managed by a local side2d's FleetMesh."))
 
-(defclass side2-fleet-endpoint (side2-endpoint)
+(defclass side2-fleet-endpoint (side2-cl-endpoint)
   ((peer-id :initarg :peer-id :reader endpoint-fleet-peer-id)
    (parent :initarg :parent :reader endpoint-fleet-parent)
    (ssh :initarg :ssh :initform "" :accessor endpoint-fleet-ssh)
@@ -621,18 +233,16 @@ clears a terminal's unread/attention flags (e.g. read remotely in cadrlet).")
   "True when ENDPOINT negotiated wire capability bitmask CAP."
   (and endpoint (not (zerop (logand (endpoint-capabilities endpoint) cap)))))
 
-(defun endpoint-rtt-ms (endpoint)
-  "Latest measured heartbeat RTT in ms for ENDPOINT (0 if not yet measured). Allocates nothing."
-  (let* ((handle (and endpoint (endpoint-handle endpoint)))
-         (live (if (and handle *library-loaded*
-                        (sb-sys:find-foreign-symbol-address "gx_side2_rtt_ms"))
-                   (%rtt-ms handle)
-                   0)))
-    (if (and (zerop live) (typep endpoint 'side2-fleet-endpoint))
-        (endpoint-fleet-peer-rtt-ms endpoint)
-        live)))
 
-(defclass side2-forwarded-endpoint (side2-endpoint)
+(defun endpoint-rtt-ms (endpoint)
+  "Measured RTT of a mesh endpoint, or zero if unknown."
+  (if (typep endpoint 'side2-fleet-endpoint) (endpoint-fleet-peer-rtt-ms endpoint) 0))
+(defun side2-fleet-mesh-available-p (&optional endpoint)
+  "Whether ENDPOINT provides daemon-owned fleet routing."
+  (or (null endpoint) (and (eq (endpoint-state endpoint) :connected)
+                           (endpoint-has-capability-p endpoint +wire-cap-fleet-mesh+))))
+
+(defclass side2-forwarded-endpoint (side2-cl-endpoint)
   ((ssh-host :initarg :ssh-host :initarg :remote-host :reader endpoint-ssh-host
              :reader endpoint-remote-host)
    (remote-socket :initarg :remote-socket :initform nil :reader endpoint-remote-socket)
@@ -727,7 +337,7 @@ belongs to the editor the user is actually typing in."
    (exit-status :initform -1 :accessor side2-terminal-exit-status)
    (attention :initform nil :accessor side2-terminal-attention-p)
    (unread :initform nil :accessor side2-terminal-unread-p)
-   ;; True while the shim or C ABI grid adapter keeps this terminal's screen (section 5b).
+   ;; True while the grid adapter keeps this terminal's screen (section 5b).
    (attached :initform nil :accessor side2-terminal-attached-p)
    ;; side2.v2 lifecycle state: :active, :exited, :detached, or :removed.
    (lifecycle :initform :active :accessor side2-terminal-lifecycle)
@@ -809,7 +419,7 @@ columns count characters, as side2d reports them."))
    (status :initform :open :accessor side2-prompt-status)
    (choice :initform nil :accessor side2-prompt-choice)))
 
-(defvar *endpoints* nil "Endpoints with a live shim connection, oldest first.")
+(defvar *endpoints* nil "Endpoints with a live connection, oldest first.")
 (defvar *daemons* (make-hash-table) "Daemon id -> SIDE2-DAEMON, kept across reconnects.")
 (declaim (type fixnum *model-generation*))
 (defvar *model-generation* 0 "Bumped whenever the object model changes.")
@@ -1255,283 +865,8 @@ while a Space is being selected because the Activity changed.")
 (defvar *pending-space-selects* 0 "SpaceSelect requests of section 5e awaiting their reply.")
 (defvar *requested-space-id* 0 "The Space the newest of those requests asked for.")
 
-;;; ---------------------------------------------------------------------------
-;;; 3. Event records
-;;; ---------------------------------------------------------------------------
-
-(define-condition side2-decode-error (error)
-  ((detail :initarg :detail :reader decode-error-detail))
-  (:report (lambda (c s) (format s "Malformed side2 event: ~A" (decode-error-detail c)))))
-
-(defstruct (reader (:constructor make-reader (octets)))
-  (octets nil :type (simple-array (unsigned-byte 8) (*)))
-  (pos 0 :type fixnum))
-
-(defun rd-bytes (r n)
-  (let ((start (reader-pos r)))
-    (when (> (+ start n) (length (reader-octets r)))
-      (error 'side2-decode-error :detail "truncated record"))
-    (setf (reader-pos r) (+ start n))
-    start))
-(defun rd-u8 (r) (aref (reader-octets r) (rd-bytes r 1)))
-(defun rd-flag (r) (/= 0 (rd-u8 r)))
-(defun rd-uint (r n)
-  (let ((start (rd-bytes r n)) (octets (reader-octets r)) (value 0))
-    (dotimes (i n value)
-      (setf value (logior value (ash (aref octets (+ start i)) (* 8 i)))))))
-(defun rd-u32 (r) (rd-uint r 4))
-(defun rd-u64 (r) (rd-uint r 8))
-(defun rd-i32 (r) (let ((v (rd-u32 r))) (if (logbitp 31 v) (- v (ash 1 32)) v)))
-(defun rd-string (r)
-  (let* ((n (rd-u32 r)) (start (rd-bytes r n)))
-    (sb-ext:octets-to-string (reader-octets r) :start start :end (+ start n)
-                             :external-format '(:utf-8 :replacement #\?))))
-(defun rd-octets (r)
-  (let* ((n (rd-u32 r)) (start (rd-bytes r n)))
-    (subseq (reader-octets r) start (+ start n))))
-(defun rd-count (r)
-  (let ((n (rd-u32 r)))
-    (when (> n (length (reader-octets r))) (error 'side2-decode-error :detail "implausible count"))
-    n))
-(defun rd-list (r item) (loop repeat (rd-count r) collect (funcall item r)))
-(defun rd-labels (r) (rd-list r (lambda (r) (let ((key (rd-string r))) (cons key (rd-string r))))))
-
-(defparameter *event-kinds*
-  #(nil :state :terminals :buffers :workspace :agents :prompts :prompt-result
-    :terminal-status :buffer :error :ack :synced :reply
-    :buffer-text :buffer-delta :highlights :proposals :diagnostics :annotations :object :overflow
-    :transcript-path :transcript-chunk :transcript-update
-    :fleet-peers :image-data :capabilities))
-(defparameter *fleet-peer-states* #(:disconnected :connecting :connected :reconnecting))
-(defparameter *object-kinds* #(nil :space :tab :terminal))
 (defparameter *highlight-kinds*
   #(:keyword :type :function :string :comment :number :operator :property :constant))
-(defparameter *link-states* #(:disconnected :connecting :connected :version-mismatch :closed))
-(defparameter *agent-states* #(:unknown :idle :working :blocked :exited))
-(defparameter *pane-kinds* #(:terminal :editor :custom))
-(defun %enum (table index) (if (< index (length table)) (aref table index) :unknown))
-
-(defun decode-event (octets)
-  "Turn one shim event record into a plist. Pure: it touches no model state."
-  (let* ((r (make-reader octets))
-         (kind (%enum *event-kinds* (rd-u32 r)))
-         (flags (rd-u32 r))
-         (request (rd-u64 r)))
-    (flet ((agent (r)
-             (list :session-id (rd-u64 r) :state (%enum *agent-states* (rd-u32 r))
-                   :seq (rd-u64 r) :harness (rd-string r) :detail (rd-string r)
-                   :source (rd-string r) :external-session-id (rd-string r)))
-           (prompt (r)
-             (list :daemon-id (rd-u64 r) :session-id (rd-u64 r) :prompt-id (rd-u64 r)
-                   :epoch (rd-u64 r) :question (rd-string r)
-                   :options (rd-list r #'rd-string))))
-      (list* :kind kind :full (logbitp 0 flags) :request request
-             (ecase kind
-               (:overflow nil)
-               (:state (list :state (%enum *link-states* (rd-u32 r)) :attempt (rd-u32 r)
-                             :retry-ms (rd-u32 r) :version (rd-u32 r)
-                             :daemon-id (rd-u64 r) :message (rd-string r)))
-               (:terminals
-                (list :items (rd-list r (lambda (r)
-                                          (list :id (rd-u64 r) :cols (rd-u32 r) :rows (rd-u32 r)
-                                                :alive (rd-flag r) :exit-status (rd-i32 r))))))
-               (:buffers
-                (list :items (rd-list r (lambda (r)
-                                          (list :id (rd-u64 r) :revision (rd-u64 r)
-                                                :dirty (rd-flag r) :path (rd-string r))))))
-               (:workspace
-                (list :revision (rd-u64 r) :active-space-id (rd-u64 r)
-                      :spaces
-                      (rd-list r (lambda (r)
-                                   (list :id (rd-u64 r) :active-tab-id (rd-u64 r)
-                                         :name (rd-string r) :cwd (rd-string r)
-                                         :tab-order (rd-list r #'rd-u64) :labels (rd-labels r))))
-                      :tabs
-                      (rd-list r (lambda (r)
-                                   (list :id (rd-u64 r) :space-id (rd-u64 r) :title (rd-string r)
-                                         :pinned (rd-flag r) :active-leaf (rd-u32 r)
-                                         :labels (rd-labels r)
-                                         :nodes
-                                         (rd-list r (lambda (r)
-                                                      (list :split (rd-flag r) :vertical (rd-flag r)
-                                                            :ratio (rd-u32 r) :first (rd-u32 r)
-                                                            :second (rd-u32 r)
-                                                            :pane-kind (%enum *pane-kinds* (rd-u8 r))
-                                                            :session-id (rd-u64 r)
-                                                            :buffer-id (rd-u64 r)
-                                                            :name (rd-string r)
-                                                            :harness (rd-string r)
-                                                            :external-session-id (rd-string r)
-                                                            :cwd (rd-string r)))))))))
-               (:agents (list :items (rd-list r #'agent)))
-               (:prompts (list :items (rd-list r #'prompt)))
-               (:prompt-result (list :prompt-id (rd-u64 r) :epoch (rd-u64 r)
-                                     :option (rd-i32 r) :status (rd-string r)))
-               (:terminal-status (list :session-id (rd-u64 r) :attention (rd-flag r)
-                                       :unread (rd-flag r) :alive (rd-flag r)
-                                       :exit-status (rd-i32 r)))
-               (:buffer (list :id (rd-u64 r) :revision (rd-u64 r) :dirty (rd-flag r)))
-               (:error (list :code (rd-u32 r) :message (rd-string r)))
-               ((:ack :synced) nil)
-               (:reply (list :opcode (rd-u32 r)))
-               ;; What a create or update request made: a Space, a tab or a terminal.
-               (:object (list :what (%enum *object-kinds* (rd-u32 r)) :id (rd-u64 r)))
-               (:buffer-text
-                (list :id (rd-u64 r) :revision (rd-u64 r) :dirty (rd-flag r) :cursor (rd-u64 r)
-                      :path (rd-string r) :text (rd-octets r)
-                      :truncated (logbitp 1 flags) :missing (logbitp 2 flags)))
-               (:buffer-delta
-                (list :id (rd-u64 r) :revision (rd-u64 r) :dirty (rd-flag r)
-                      :start (rd-u64 r) :end (rd-u64 r) :replacement (rd-octets r)))
-               (:highlights
-                (list :id (rd-u64 r) :revision (rd-u64 r)
-                      ;; Flat (start end kind) triples: a large file has many.
-                      :spans (let* ((n (rd-count r)) (spans (make-array (* 3 n))))
-                               (dotimes (i n spans)
-                                 (setf (svref spans (* 3 i)) (rd-u32 r)
-                                       (svref spans (+ 1 (* 3 i))) (rd-u32 r)
-                                       (svref spans (+ 2 (* 3 i)))
-                                       (%enum *highlight-kinds* (rd-u8 r)))))))
-               (:proposals
-                (list :id (rd-u64 r)
-                      :items
-                      (rd-list r (lambda (r)
-                                   (list :proposal-id (rd-u64 r) :label (rd-string r)
-                                         :hunks
-                                         (rd-list r (lambda (r)
-                                                      (list :start (rd-u64 r) :end (rd-u64 r)
-                                                            :index (rd-u32 r)
-                                                            :replacement (rd-octets r)))))))))
-               (:diagnostics
-                (list :id (rd-u64 r)
-                      :items (rd-list r (lambda (r)
-                                          (list :line (rd-u32 r) :column (rd-u32 r)
-                                                :end-line (rd-u32 r) :end-column (rd-u32 r)
-                                                :severity (rd-u32 r) :message (rd-string r))))))
-               (:annotations
-                (list :id (rd-u64 r)
-                      :items (rd-list r (lambda (r) (list :line (rd-u32 r) :text (rd-string r))))))
-               (:transcript-path
-                (list :path (rd-string r) :harness (rd-string r)
-                      :external-session-id (rd-string r)))
-               (:transcript-chunk
-                (list :next-offset (rd-u64 r) :file-size (rd-u64 r) :data (rd-string r)
-                      :truncated (logbitp 1 flags)))
-               (:transcript-update
-                (list :next-offset (rd-u64 r) :file-size (rd-u64 r) :path (rd-string r)
-                      :data (rd-string r) :truncated (logbitp 1 flags)))
-               (:fleet-peers
-                (list :peers
-                      (rd-list r (lambda (r)
-                                   (list :id (rd-string r) :label (rd-string r) :ssh (rd-string r)
-                                         :state (%enum *fleet-peer-states* (rd-u32 r))
-                                         :error (rd-string r) :active-target (rd-string r)
-                                         :transport (rd-string r) :rtt-ms (rd-u32 r)
-                                         :daemon-id (rd-u64 r) :protocol-version (rd-u32 r)
-                                         :capabilities (rd-u64 r))))))
-               (:image-data
-                (list :path (rd-string r) :mime-type (rd-string r)
-                      :octets (rd-octets r) :mtime-ms (rd-u64 r)))
-               (:capabilities
-                (list :capabilities (rd-u64 r) :current-event-seq (rd-u64 r)
-                      :oldest-event-seq (rd-u64 r) :replay-gap (rd-flag r))))))))
-
-(defun %copy-foreign (sap length)
-  (let ((octets (make-array length :element-type '(unsigned-byte 8))))
-    (when (plusp length)
-      (sb-kernel:copy-ub8-from-system-area sap 0 octets 0 length))
-    octets))
-
-(defun side2-wire-fixture (name)
-  "Bytes of the named sample message, produced by side2's own encoder, or NIL."
-  (when (load-side2-library)
-    (let* ((cap 4096) (buffer (sb-alien:make-alien (sb-alien:unsigned 8) cap)))
-      (unwind-protect
-           (let ((n (%fixture name (sb-alien:alien-sap buffer) cap)))
-             (when (plusp n) (%copy-foreign (sb-alien:alien-sap buffer) n)))
-        (sb-alien:free-alien buffer)))))
-
-(defun side2-decode-frame (frame)
-  "Decode one complete wire frame (length prefix included) with side2's decoder
-and return the event plist, :IGNORED for traffic the companion skips, or
-:MALFORMED."
-  (when (load-side2-library)
-    (let* ((cap 65536) (n (length frame))
-           (in (sb-alien:make-alien (sb-alien:unsigned 8) (max 1 n)))
-           (out (sb-alien:make-alien (sb-alien:unsigned 8) cap)))
-      (unwind-protect
-           (progn
-             (dotimes (i n) (setf (sb-sys:sap-ref-8 (sb-alien:alien-sap in) i) (aref frame i)))
-             (let ((got (%frame-to-event (sb-alien:alien-sap in) n (sb-alien:alien-sap out) cap)))
-               (cond ((plusp got) (decode-event (%copy-foreign (sb-alien:alien-sap out) got)))
-                     ((zerop got) :ignored)
-                     (t :malformed))))
-        (sb-alien:free-alien in)
-        (sb-alien:free-alien out)))))
-
-;;; ---------------------------------------------------------------------------
-;;; 4. Applying events (compositor thread)
-;;; ---------------------------------------------------------------------------
-
-(defun %fail-continuations (endpoint reason)
-  (let ((pending nil))
-    (maphash (lambda (id fn) (push (cons id fn) pending)) (endpoint-continuations endpoint))
-    (clrhash (endpoint-continuations endpoint))
-    (dolist (entry pending)
-      (handler-case (funcall (cdr entry) (list :kind :disconnected :message reason))
-        (error (c) (format *error-output* "~&[generix.side2] continuation: ~A~%" c))))))
-
-(defun %apply-state (endpoint event)
-  (let ((state (getf event :state)) (previous (endpoint-state endpoint)))
-    (setf (endpoint-state endpoint) state
-          (endpoint-message endpoint) (getf event :message)
-          (endpoint-attempt endpoint) (getf event :attempt)
-          (endpoint-retry-ms endpoint) (getf event :retry-ms))
-    (if (eq state :connected)
-        (let* ((id (getf event :daemon-id))
-               (daemon (or (gethash id *daemons*)
-                           (setf (gethash id *daemons*)
-                                 (make-instance 'side2-daemon :id id :endpoint endpoint)))))
-          (setf (side2-daemon-endpoint daemon) endpoint
-                (side2-daemon-version daemon) (getf event :version)
-                (endpoint-daemon endpoint) daemon
-                (endpoint-synced-p endpoint) nil))
-        (progn
-          (setf (endpoint-synced-p endpoint) nil
-                (endpoint-capabilities endpoint) 0)
-          (%fail-continuations endpoint (getf event :message))
-          ;; An unanswered request can no longer complete; let the user retry.
-          (let ((daemon (endpoint-daemon endpoint)))
-            (when daemon
-              (dolist (terminal (side2-daemon-terminals daemon))
-                (setf (side2-terminal-attention-p terminal) nil
-                      (side2-terminal-unread-p terminal) nil))
-              (dolist (prompt (side2-daemon-prompts daemon))
-                (when (eq (side2-prompt-status prompt) :answering)
-                  (setf (side2-prompt-status prompt) :open)))
-              (dolist (buffer (side2-daemon-buffers daemon))
-                (dolist (hunk (side2-buffer-hunks buffer))
-                  (when (member (side2-hunk-status hunk) '(:accepting :rejecting))
-                    (setf (side2-hunk-status hunk) :open)
-                    (%bump buffer))))))))
-    (unless (eq state previous)
-      ;; A link that changed is the moment to look at its tunnel.
-      (when (typep endpoint 'side2-forwarded-endpoint)
-        (setf (endpoint-liveness-countdown endpoint) 0))
-      (%signal :link endpoint)
-      (%fire :on-endpoint-state endpoint previous))))
-
-(defun %apply-terminals (daemon event)
-  (setf (side2-daemon-terminals daemon)
-        (loop for item in (getf event :items)
-              for terminal = (%intern daemon 'side2-terminal (getf item :id))
-              do (setf (side2-terminal-cols terminal) (getf item :cols)
-                       (side2-terminal-rows terminal) (getf item :rows)
-                       (side2-terminal-alive-p terminal) (getf item :alive)
-                       (side2-terminal-exit-status terminal) (getf item :exit-status))
-              collect terminal))
-  (%retain daemon 'side2-terminal (side2-daemon-terminals daemon)))
-
 (defun %bump (buffer)
   (setf (side2-buffer-stamp buffer)
         (logand (1+ (side2-buffer-stamp buffer)) most-positive-fixnum)))
@@ -1564,14 +899,10 @@ and return the event plist, :IGNORED for traffic the companion skips, or
   (%prune-review daemon))
 
 (defun %buffer-for-event (daemon id)
-  "The buffer ID names. One side2d has not listed to us yet is interned bare and
-a fresh listing is requested to fill it in."
+  "Intern a buffer even if its snapshot precedes the next listing."
   (multiple-value-bind (buffer new) (%intern daemon 'side2-buffer id)
     (when new
-      (setf (side2-daemon-buffers daemon) (append (side2-daemon-buffers daemon) (list buffer)))
-      (let* ((endpoint (side2-daemon-endpoint daemon))
-             (handle (and endpoint (endpoint-handle endpoint))))
-        (when handle (%refresh handle))))
+      (setf (side2-daemon-buffers daemon) (append (side2-daemon-buffers daemon) (list buffer))))
     buffer))
 
 (defun %apply-buffer-text (daemon event)
@@ -1602,57 +933,6 @@ a fresh listing is requested to fill it in."
                             (side2-buffer-revision buffer))
                  (setf (side2-buffer-highlights buffer) nil)))))
       (%bump buffer))))
-
-(defun %shift-hunks (buffer start end inserted)
-  "What side2d's store does to pending hunks on an edit: drop the ones the edit
-overlaps and move the ones behind it. Doing the same here keeps every hunk
-aligned with the text until side2d's own listing arrives."
-  (let ((delta (- inserted (- end start))))
-    (dolist (proposal (side2-buffer-proposals buffer))
-      (setf (side2-proposal-hunks proposal)
-            (remove-if (lambda (hunk)
-                         (let ((from (side2-hunk-start hunk)) (to (side2-hunk-end hunk)))
-                           (cond ((and (= from start) (or (= from to) (= start end))) t)
-                                 ((<= to start) nil)
-                                 ((< from end) t)
-                                 (t (setf (side2-hunk-start hunk) (+ from delta)
-                                          (side2-hunk-end hunk) (+ to delta))
-                                    nil))))
-                       (side2-proposal-hunks proposal))))
-    (setf (side2-buffer-proposals buffer)
-          (remove-if-not #'side2-proposal-hunks (side2-buffer-proposals buffer)))))
-
-(defun %apply-buffer-delta (endpoint daemon event)
-  (let ((buffer (%lookup daemon 'side2-buffer (getf event :id)))
-        (handle (endpoint-handle endpoint)))
-    (if (null buffer)
-        (when handle (%refresh handle))
-        (let ((octets (side2-buffer-octets buffer)) (previous (side2-buffer-revision buffer))
-              (revision (getf event :revision)) (start (getf event :start))
-              (end (getf event :end)) (replacement (getf event :replacement)))
-          (cond ((null octets)
-                 ;; No text held: only the summary moves.
-                 (setf (side2-buffer-revision buffer) revision
-                       (side2-buffer-dirty-p buffer) (getf event :dirty)))
-                ((<= revision previous))        ; already in our snapshot
-                ((and (= revision (1+ previous)) (<= 0 start end (length octets))
-                      (utf8-boundary-p octets start) (utf8-boundary-p octets end))
-                 (%set-buffer-text buffer (concatenate 'octet-vector (subseq octets 0 start)
-                                                       replacement (subseq octets end)))
-                 (%shift-hunks buffer start end (length replacement))
-                 (setf (side2-buffer-revision buffer) revision
-                       (side2-buffer-dirty-p buffer) (getf event :dirty)
-                       (side2-buffer-highlights buffer) nil))
-                (t
-                 ;; An edit went missing. Read the buffer again rather than guess.
-                 (%set-buffer-text buffer nil)
-                 (setf (side2-buffer-revision buffer) revision
-                       (side2-buffer-dirty-p buffer) (getf event :dirty)
-                       (side2-buffer-text-state buffer) :loading
-                       (side2-buffer-highlights buffer) nil)
-                 (when (and handle (side2-reviewer-available-p))
-                   (%watch-buffer handle (side2-object-id buffer) 1))))
-          (%bump buffer)))))
 
 (defun %apply-highlights (daemon event)
   (let ((buffer (%lookup daemon 'side2-buffer (getf event :id))))
@@ -1744,19 +1024,6 @@ aligned with the text until side2d's own listing arrives."
             (append (side2-daemon-terminals daemon) (list terminal))))
     terminal))
 
-(defun %tab-leaves (nodes)
-  "Leaf node indices in visual order. Malformed trees degrade to index order."
-  (let ((count (length nodes)) (seen nil) (leaves nil))
-    (labels ((walk (index)
-               (when (and (< index count) (not (member index seen)))
-                 (push index seen)
-                 (let ((node (nth index nodes)))
-                   (if (getf node :split)
-                       (progn (walk (getf node :first)) (walk (getf node :second)))
-                       (push index leaves))))))
-      (when (plusp count) (walk 0)))
-    (nreverse leaves)))
-
 (defun side2-find-space (daemon space-id) (%lookup daemon 'side2-space space-id))
 (defun side2-find-tab (daemon tab-id) (%lookup daemon 'side2-tab tab-id))
 (defun side2-daemon-active-space (daemon)
@@ -1785,205 +1052,6 @@ aligned with the text until side2d's own listing arrives."
 (defun side2-tab-editable-p (tab)
   "True when TAB holds a non-empty flat shell list that can be updated."
   (and (side2-tab-tree-p tab) (plusp (length (side2-tab-nodes tab)))))
-
-(defun %flatten-raw-tab-leaves (nodes)
-  "Extract (RAW-INDEX . NODE-PLIST) pairs for every non-split leaf in wire NODES.
-Auto-flattens legacy binary split trees in visual order (first then second) and
-preserves flat leaf lists in index order."
-  (let* ((count (length nodes))
-         (has-split (loop for i below count thereis (getf (svref nodes i) :split)))
-         (visited (make-array count :initial-element nil))
-         (leaves nil))
-    (labels ((walk (index)
-               (when (and (< -1 index count) (not (svref visited index)))
-                 (setf (svref visited index) t)
-                 (let ((node (svref nodes index)))
-                   (if (getf node :split)
-                       (progn
-                         (walk (getf node :first))
-                         (walk (getf node :second)))
-                       (push (cons index node) leaves))))))
-      (when (plusp count)
-        (when has-split
-          (walk 0))
-        (dotimes (i count)
-          (unless (or (svref visited i) (getf (svref nodes i) :split))
-            (setf (svref visited i) t)
-            (push (cons i (svref nodes i)) leaves)))))
-    (nreverse leaves)))
-
-(defun %apply-tab-nodes (daemon tab item)
-  "Intern TAB's flat shell list, auto-flattening any legacy is_split nodes.
-Values: its panes in flat order, and a list of (TERMINAL OLD-NAME NEW-NAME)
-for terminal shells whose protocol pane_name changed."
-  (let* ((tab-id (getf item :id))
-         (raw-nodes (coerce (getf item :nodes) 'simple-vector))
-         (raw-active (getf item :active-leaf))
-         (leaf-pairs (%flatten-raw-tab-leaves raw-nodes))
-         (count (length leaf-pairs))
-         (objects (make-array count :initial-element nil))
-         (flat-active (or (position raw-active leaf-pairs :key #'car :test #'eql) 0))
-         (panes nil)
-         (renamed nil))
-    (loop for (raw-idx . node) in leaf-pairs
-          for flat-idx from 0
-          do (let* ((pane (%intern daemon 'side2-pane (cons tab-id flat-idx)))
-                    (new-name (or (getf node :name) ""))
-                    (term (when (and (eq (getf node :pane-kind) :terminal)
-                                     (plusp (getf node :session-id)))
-                            (%ensure-terminal daemon (getf node :session-id)))))
-               (setf (side2-pane-tab pane) tab
-                     (side2-pane-index pane) flat-idx
-                     (%pane-wire-index pane) raw-idx
-                     (side2-pane-kind pane) (getf node :pane-kind)
-                     (side2-pane-name pane) new-name
-                     (side2-pane-harness pane) (getf node :harness)
-                     (side2-pane-cwd pane) (getf node :cwd)
-                     (side2-pane-active-p pane) (= flat-idx flat-active)
-                     (side2-pane-terminal pane) term
-                     (side2-pane-buffer pane)
-                     (when (plusp (getf node :buffer-id))
-                       (%lookup daemon 'side2-buffer (getf node :buffer-id)))
-                     (svref objects flat-idx) pane)
-               (when term
-                 (let ((old-name (%terminal-last-pane-name term)))
-                   (unless (string= old-name new-name)
-                     (setf (%terminal-last-pane-name term) new-name)
-                     (push (list term old-name new-name) renamed))))
-               (push pane panes)))
-    (setf (side2-tab-nodes tab) objects
-          (side2-tab-active-leaf tab) flat-active
-          (side2-tab-tree-p tab) (plusp count))
-    (values (nreverse panes) (nreverse renamed))))
-
-(defun %apply-workspace (daemon event)
-  (let* ((tabs nil) (panes nil) (spaces nil) (renamed nil)
-         (previous-id (side2-daemon-active-space-id daemon))
-         (previous (side2-find-space daemon previous-id)))
-    (dolist (item (getf event :tabs))
-      (let ((tab (%intern daemon 'side2-tab (getf item :id))))
-        (setf (side2-tab-title tab) (getf item :title)
-              (side2-tab-pinned-p tab) (getf item :pinned)
-              (side2-tab-labels tab) (getf item :labels)
-              (side2-tab-space tab) nil)
-        (multiple-value-bind (leaves changes) (%apply-tab-nodes daemon tab item)
-          (setf (side2-tab-panes tab) leaves
-                panes (append leaves panes))
-          (when changes (setf renamed (nconc renamed changes))))
-        (push tab tabs)))
-    (dolist (item (getf event :spaces))
-      (let ((space (%intern daemon 'side2-space (getf item :id))))
-        (setf (side2-space-name space) (getf item :name)
-              (side2-space-cwd space) (getf item :cwd)
-              (side2-space-active-tab-id space) (getf item :active-tab-id)
-              (side2-space-labels space) (getf item :labels)
-              (side2-space-tabs space)
-              (loop for tab-id in (getf item :tab-order)
-                    for tab = (%lookup daemon 'side2-tab tab-id)
-                    when (and tab (member tab tabs))
-                      do (setf (side2-tab-space tab) space) and collect tab))
-        (push space spaces)))
-    (setf (side2-daemon-spaces daemon) (nreverse spaces)
-          (side2-daemon-workspace-rev daemon) (getf event :revision)
-          (side2-daemon-active-space-id daemon) (getf event :active-space-id))
-    (%retain daemon 'side2-space (side2-daemon-spaces daemon))
-    (%retain daemon 'side2-tab tabs)
-    (%retain daemon 'side2-pane panes)
-    (when (and renamed *side2-pane-name-hook*)
-      (dolist (entry renamed)
-        (handler-case (funcall *side2-pane-name-hook* (first entry) (second entry) (third entry))
-          (error (c) (format *error-output* "~&[generix.side2] pane name hook: ~A~%" c)))))
-    (let ((space (side2-daemon-active-space daemon)))
-      (when (and space (/= (side2-object-id space) previous-id))
-        (%fire :on-space-change space previous)
-        ;; The first snapshot of a daemon says where it already was: only a
-        ;; change seen while connected moves the desktop.
-        (when (plusp previous-id) (%space-selected daemon space))))))
-
-(defun %apply-agents (daemon event)
-  (let ((seen nil))
-    (dolist (item (getf event :items))
-      (multiple-value-bind (agent new) (%intern daemon 'side2-agent (getf item :session-id))
-        (let ((previous (side2-agent-state agent)) (state (getf item :state)))
-          (setf (side2-agent-state agent) state
-                (side2-agent-harness agent) (getf item :harness)
-                (side2-agent-detail agent) (getf item :detail)
-                (side2-agent-source agent) (getf item :source)
-                (side2-agent-external-session-id agent) (getf item :external-session-id)
-                (side2-agent-seq agent) (getf item :seq))
-          (when new
-            (setf (side2-daemon-agents daemon) (append (side2-daemon-agents daemon) (list agent))))
-          (push agent seen)
-          (when (and (eq state :blocked) (not (eq previous :blocked)))
-            (%signal :agent-blocked agent))
-          (unless (eq state previous) (%fire :on-agent-state-change agent previous)))))
-    (when (getf event :full)
-      (setf (side2-daemon-agents daemon)
-            (remove-if-not (lambda (agent) (member agent seen)) (side2-daemon-agents daemon)))
-      (%retain daemon 'side2-agent seen))))
-
-(defun %apply-prompts (daemon event)
-  (let ((seen nil))
-    (dolist (item (getf event :items))
-      (let* ((id (getf item :prompt-id)) (epoch (getf item :epoch))
-             (prompt (%lookup daemon 'side2-prompt id)))
-        (unless (and prompt (= (side2-prompt-epoch prompt) epoch))
-          (when prompt
-            (setf (side2-daemon-prompts daemon) (remove prompt (side2-daemon-prompts daemon)))
-            (remhash (cons 'side2-prompt id) (%daemon-tables daemon)))
-          (setf prompt (%intern daemon 'side2-prompt id :epoch epoch)
-                (side2-prompt-session-id prompt) (getf item :session-id)
-                (side2-prompt-question prompt) (getf item :question)
-                (side2-prompt-options prompt) (getf item :options)
-                (side2-daemon-prompts daemon) (append (side2-daemon-prompts daemon) (list prompt)))
-          (%signal :prompt-opened prompt)
-          (%fire :on-prompt-open prompt (side2-prompt-agent prompt)))
-        (push prompt seen)))
-    (when (getf event :full)
-      ;; A prompt missing from a full listing was resolved while we were away.
-      (dolist (prompt (side2-daemon-prompts daemon))
-        (unless (member prompt seen)
-          (when (side2-prompt-open-p prompt)
-            (setf (side2-prompt-status prompt) "resolved")
-            (%fire :on-prompt-close prompt "resolved"))))
-      (setf (side2-daemon-prompts daemon) (reverse seen))
-      (%retain daemon 'side2-prompt seen))))
-
-(defun %apply-prompt-result (daemon event)
-  (let ((prompt (%lookup daemon 'side2-prompt (getf event :prompt-id))))
-    (when (and prompt (= (side2-prompt-epoch prompt) (getf event :epoch))
-               (side2-prompt-open-p prompt))
-      (setf (side2-prompt-status prompt) (getf event :status)
-            (side2-prompt-choice prompt) (getf event :option)
-            (side2-daemon-prompts daemon) (remove prompt (side2-daemon-prompts daemon)))
-      (remhash (cons 'side2-prompt (side2-object-id prompt)) (%daemon-tables daemon))
-      (%signal :prompt-resolved prompt)
-      (%fire :on-prompt-close prompt (side2-prompt-status prompt)))))
-
-(defvar *side2-transcript-listener* nil
-  "Optional function of (ENDPOINT EVENT) invoked on the compositor thread for
-pushed TranscriptUpdate events (request id 0).")
-(defvar *transcript-listeners* nil
-  "Registered (KEY . FN) listeners for pushed TranscriptUpdate events.")
-
-(defun side2-register-transcript-listener (key fn)
-  "Register FN of (ENDPOINT EVENT) under KEY for pushed TranscriptUpdate events."
-  (setf *transcript-listeners*
-        (cons (cons key fn) (remove key *transcript-listeners* :key #'car :test #'eq)))
-  key)
-
-(defun side2-unregister-transcript-listener (key)
-  "Remove any TranscriptUpdate listener registered under KEY."
-  (setf *transcript-listeners* (remove key *transcript-listeners* :key #'car :test #'eq))
-  nil)
-
-(defun %dispatch-transcript-update (endpoint event)
-  (when *side2-transcript-listener*
-    (handler-case (funcall *side2-transcript-listener* endpoint event)
-      (error (c) (format *error-output* "~&[generix.side2] transcript listener: ~A~%" c))))
-  (dolist (entry *transcript-listeners*)
-    (handler-case (funcall (cdr entry) endpoint event)
-      (error (c) (format *error-output* "~&[generix.side2] transcript listener: ~A~%" c)))))
 
 (defvar *side2-auto-bind-fleet-peers-p* t
   "When T, automatically open a FleetBind endpoint for each Connected FleetMesh
@@ -2016,7 +1084,7 @@ daemon-owned FleetMesh owns the remote host cleanly with zero duplicate tunnels.
 
 (defun side2-connect-fleet-peer (parent peer &key (backoff-min-ms 250) (backoff-max-ms 5000))
   "Open (or return) a SIDE2-FLEET-ENDPOINT bound through PARENT's side2d to PEER
-via FleetBind (no client-side ssh -L tunnel)."
+via targeted WebSocket requests (no client-side ssh -L tunnel)."
   (let* ((peer-id (if (typep peer 'side2-fleet-peer) (fleet-peer-id peer) (string peer)))
          (label (if (and (typep peer 'side2-fleet-peer) (plusp (length (fleet-peer-label peer))))
                     (fleet-peer-label peer)
@@ -2025,16 +1093,20 @@ via FleetBind (no client-side ssh -L tunnel)."
     (when (typep peer 'side2-fleet-peer)
       (%retire-shadowed-ssh-tunnel peer))
     (if existing
-        (progn
+        (let ((recovered (and (typep peer 'side2-fleet-peer)
+                              (eq (fleet-peer-state peer) :connected)
+                              (not (eq (endpoint-fleet-peer-state existing) :connected)))))
           (when (typep peer 'side2-fleet-peer)
             (setf (endpoint-fleet-ssh existing) (fleet-peer-ssh peer)
                   (endpoint-fleet-peer-state existing) (fleet-peer-state peer)
                   (endpoint-fleet-peer-error existing) (fleet-peer-error peer)
                   (endpoint-fleet-transport existing) (fleet-peer-transport peer)
                   (endpoint-fleet-peer-rtt-ms existing) (fleet-peer-rtt-ms peer)))
-          (unless (endpoint-handle existing)
-            (side2-connect :endpoint existing :backoff-min-ms backoff-min-ms
-                                              :backoff-max-ms backoff-max-ms))
+          ;; The hub connection can outlive the remote subscriptions.
+          (cond ((not (cl-endpoint-client existing))
+                 (side2-connect :endpoint existing :backoff-min-ms backoff-min-ms
+                                                 :backoff-max-ms backoff-max-ms))
+                (recovered (%restart-endpoint existing)))
           existing)
         (let ((ep (make-instance 'side2-fleet-endpoint
                                  :name label
@@ -2114,92 +1186,9 @@ via FleetBind (no client-side ssh -L tunnel)."
                             (endpoint-fleet-peers endpoint) existing))))))))
     (%sync-fleet-peer-endpoints endpoint)))
 
-(defun %apply-event (endpoint event)
-  (let ((kind (getf event :kind)) (daemon (endpoint-daemon endpoint)))
-    (case kind
-      (:overflow (%fail-continuations endpoint "Side2 event overflow; outcome unknown"))
-      (:state (%apply-state endpoint event))
-      (:synced (setf (endpoint-synced-p endpoint) t))
-      (:capabilities
-       (setf (endpoint-capabilities endpoint) (getf event :capabilities)))
-      (:fleet-peers
-       (%apply-fleet-peers endpoint event))
-      (t
-       (when daemon
-         (case kind
-           (:terminals (%apply-terminals daemon event))
-           (:buffers (%apply-buffers daemon event))
-           (:workspace (%apply-workspace daemon event))
-           (:agents (%apply-agents daemon event))
-           (:prompts (%apply-prompts daemon event))
-           (:prompt-result (%apply-prompt-result daemon event))
-           (:terminal-status
-            (let* ((terminal (%ensure-terminal daemon (getf event :session-id)))
-                   (was-unread (side2-terminal-unread-p terminal))
-                   (was-attention (side2-terminal-attention-p terminal))
-                   (now-unread (getf event :unread))
-                   (now-attention (getf event :attention)))
-              (setf (side2-terminal-attention-p terminal) now-attention
-                    (side2-terminal-unread-p terminal) now-unread
-                    (side2-terminal-alive-p terminal) (getf event :alive)
-                    (side2-terminal-exit-status terminal) (getf event :exit-status))
-              (when (and *side2-terminal-unread-cleared-hook*
-                         (or (and was-unread (not now-unread))
-                             (and was-attention (not now-attention) (not now-unread))))
-                (ignore-errors (funcall *side2-terminal-unread-cleared-hook* terminal)))))
-           (:buffer
-            (let ((buffer (%lookup daemon 'side2-buffer (getf event :id))))
-              (if buffer
-                  (setf (side2-buffer-revision buffer) (getf event :revision)
-                        (side2-buffer-dirty-p buffer) (getf event :dirty))
-                  ;; A buffer opened after our snapshot: fetch its path.
-                  (when (endpoint-handle endpoint) (%refresh (endpoint-handle endpoint))))))
-           (:buffer-text (%apply-buffer-text daemon event))
-           (:buffer-delta (%apply-buffer-delta endpoint daemon event))
-           (:highlights (%apply-highlights daemon event))
-           (:proposals (%apply-proposals daemon event))
-           (:diagnostics (%apply-diagnostics daemon event))
-           (:annotations (%apply-annotations daemon event))
-           (:transcript-update
-            (when (zerop (getf event :request))
-              (%dispatch-transcript-update endpoint event)))))))
-    (let* ((request (getf event :request))
-           (continuation (and (plusp request) (gethash request (endpoint-continuations endpoint)))))
-      (when continuation
-        (remhash request (endpoint-continuations endpoint))
-        (funcall continuation event)))
-    (%touch)))
-
-(defconstant +drain-limit+ 256 "Events applied per endpoint per compositor step.")
-
-(defun %drain-endpoint (endpoint)
-  (let ((handle (endpoint-handle endpoint)) (count 0))
-    (when handle
-      ;; A hook or continuation may disconnect this endpoint mid-drain.
-      (loop while (and (< count +drain-limit+) (eq handle (endpoint-handle endpoint))) do
-        (multiple-value-bind (more data length) (%next-event handle)
-          (when (zerop more) (return))
-          (let ((octets (%copy-foreign data length)))
-            (%pop-event handle)
-            (incf count)
-            (handler-case (%apply-event endpoint (decode-event octets))
-              (error (c)
-                (incf (endpoint-decode-faults endpoint))
-                (format *error-output* "~&[generix.side2] dropped event: ~A~%" c)))))))
-    count))
-
 (defun side2-poll ()
-  "Compositor thread only. Apply pending daemon events and return true when the
-model changed. While nothing is pending this is one memory read: no foreign
-call and no allocation. A managed tunnel adds a countdown per poll, and
-Activity pairing one comparison."
-  (let ((sap *pending-sap*) (changed nil))
-    (when (and sap (/= 0 (sb-sys:sap-ref-32 sap 0)))
-      (let ((count 0))
-        (dolist (endpoint *endpoints*) (incf count (%drain-endpoint endpoint)))
-        (setf changed (plusp count))))
-    (when *cl-side2-endpoints*
-      (when (%poll-cl-side2-endpoints) (setf changed t)))
+  "Drive nonblocking cl-side2 clients on the compositor thread."
+  (let ((changed (%poll-cl-side2-endpoints)))
     (when *forwarded-endpoints*
       (when (%tunnel-upkeep) (setf changed t)))
     (if *side2-sync-activities-p*
@@ -2207,67 +1196,20 @@ Activity pairing one comparison."
         (setf *last-activity* nil *pending-space-selects* 0))
     changed))
 
-;;; ---------------------------------------------------------------------------
-;;; 5. Connections and requests
-;;; ---------------------------------------------------------------------------
 
-(defun side2-connect (&key (socket-path (default-socket-path) socket-path-p) (name "local") endpoint
-                        (backoff-min-ms 250) (backoff-max-ms 5000) probe
-                        backend transport (protocol :v2) (binary-frames-p t))
-  "Start (or return) the connection to the side2d at SOCKET-PATH. The shim
-connects, validates the protocol revision, snapshots, and reconnects with
-bounded backoff on its own thread; watch ENDPOINT-STATE for progress.
-PROBE limits hydration to WorkspaceGet + AgentStatusList.
-Pass :BACKEND :CL-SIDE2 (or set *SIDE2-BACKEND* / GENERIX_SIDE2_BACKEND=cl-side2)
-to use the opt-in pure-CL cl-side2 transport + thin C ABI grid/painter adapter."
-  (when (or (eq backend :cl-side2)
-            transport
-            (side2-cl-endpoint-p endpoint)
-            (and (null backend)
-                 (null endpoint)
-                 (fboundp 'side2-active-backend)
-                 (eq (side2-active-backend) :cl-side2)))
-    (return-from side2-connect
-      (%connect-cl-side2-endpoint :socket-path (when socket-path-p socket-path)
-                                  :name name :endpoint endpoint :transport transport
-                                  :protocol protocol :binary-frames-p binary-frames-p)))
-  (let ((endpoint (or endpoint
-                      (find-if (lambda (ep)
-                                 (and (not (typep ep 'side2-fleet-endpoint))
-                                      (string= socket-path (endpoint-socket-path ep))))
-                               *endpoints*)
-                      (make-instance 'side2-endpoint :name name :socket-path socket-path))))
-    (unless (endpoint-handle endpoint)
-      (if (load-side2-library)
-          (let ((handle (if (typep endpoint 'side2-fleet-endpoint)
-                            (if (sb-sys:find-foreign-symbol-address "gx_side2_open_fleet_peer")
-                                (%open-fleet-peer (endpoint-socket-path endpoint)
-                                                  (endpoint-fleet-peer-id endpoint)
-                                                  (endpoint-client-name endpoint)
-                                                  backoff-min-ms backoff-max-ms
-                                                  (if probe +open-minimal+ 0))
-                                (sb-sys:int-sap 0))
-                            (%open (endpoint-socket-path endpoint) (endpoint-client-name endpoint)
-                                   backoff-min-ms backoff-max-ms (if probe +open-minimal+ 0)))))
-            (if (zerop (sb-sys:sap-int handle))
-                (setf (endpoint-state endpoint) :unavailable
-                      (endpoint-message endpoint) "could not start the side2 client thread")
-                (setf (endpoint-handle endpoint) handle
-                      (endpoint-state endpoint) :connecting
-                      (endpoint-message endpoint) "")))
-          (setf (endpoint-state endpoint) :unavailable
-                (endpoint-message endpoint) *library-problem*))
-      (unless (member endpoint *endpoints*)
-        (setf *endpoints* (append *endpoints* (list endpoint))))
-      (%touch))
-    endpoint))
+(defun side2-connect (&key socket-path (name "local") endpoint (backoff-min-ms 250)
+                        (backoff-max-ms 5000) probe backend transport (protocol :v2)
+                        (binary-frames-p t))
+  "Connect via cl-side2. An explicit SOCKET-PATH must speak WebSocket v2."
+  (declare (ignore probe))
+  (unless (and (member backend '(nil :cl-side2)) (eq protocol :v2) binary-frames-p)
+    (error "Workbench requires cl-side2 with WebSocket v2 binary frames."))
+  (%connect-cl-side2-endpoint socket-path name endpoint transport backoff-min-ms backoff-max-ms))
 
 (defun side2-disconnect (endpoint)
   "Close ENDPOINT's connection and forget it. Its objects stay inspectable. A
 tunnel Generix runs for it is stopped. Any FleetMesh child endpoints bound
 through ENDPOINT are also closed."
-  (when (side2-cl-endpoint-p endpoint)
-    (return-from side2-disconnect (%disconnect-cl-side2-endpoint endpoint)))
   (when (typep endpoint 'side2-forwarded-endpoint) (%stop-tunnel endpoint))
   (unless (typep endpoint 'side2-fleet-endpoint)
     (dolist (child (copy-list (union *endpoints* *remote-hosts*)))
@@ -2275,131 +1217,21 @@ through ENDPOINT are also closed."
                  (eq (endpoint-fleet-parent child) endpoint))
         (when (member child *endpoints*) (side2-disconnect child))
         (setf *remote-hosts* (remove child *remote-hosts*)))))
-  (let ((handle (shiftf (endpoint-handle endpoint) nil)))
-    (when handle (%close handle)))
-  ;; The watches and the terminal grids went with the connection.
-  (let ((daemon (endpoint-daemon endpoint)))
-    (when daemon
-      (mapc #'side2-unwatch-buffer (side2-daemon-buffers daemon))
-      (dolist (terminal (side2-daemon-terminals daemon))
-        (setf (side2-terminal-attached-p terminal) nil))))
-  (%fail-continuations endpoint "closed")
-  (setf (endpoint-state endpoint) :closed
-        (endpoint-synced-p endpoint) nil
-        (endpoint-capabilities endpoint) 0
-        (endpoint-fleet-peers endpoint) nil
-        *endpoints* (remove endpoint *endpoints*))
-  (%touch)
-  endpoint)
+  (%disconnect-cl-side2-endpoint endpoint))
 
 (defun side2-disconnect-all () (mapc #'side2-disconnect (side2-endpoints)) nil)
 
 (defun endpoint-counters (endpoint)
-  "Shim counters: events dropped on overflow, frames ignored, unknown opcodes,
-and connection attempts."
-  (let ((handle (endpoint-handle endpoint)))
-    (if handle
-        (list :dropped-events (%counter handle 0) :ignored-frames (%counter handle 1)
-              :unknown-frames (%counter handle 2) :connect-attempts (%counter handle 3)
-              :wakes (%counter handle 4))
-        (list :dropped-events 0 :ignored-frames 0 :unknown-frames 0 :connect-attempts 0
-              :wakes 0))))
-
-(defvar *idempotency-counter* 0)
-
-(defun %next-request-id (endpoint continuation)
-  (let ((id (incf (endpoint-next-request endpoint))))
-    (when continuation (setf (gethash id (endpoint-continuations endpoint)) continuation))
-    id))
+  "Report connection attempts and protocol faults for ENDPOINT."
+  (list :connect-attempts (endpoint-attempt endpoint) :decode-faults (endpoint-decode-faults endpoint)))
 
 (defun side2-send-prompt-answer (prompt option-index &optional continuation)
-  "Answer PROMPT with OPTION-INDEX (-1 cancels it). CONTINUATION, if given,
-receives the reply event plist on the compositor thread. Returns true when the
-request was queued."
-  (let* ((daemon (side2-object-daemon prompt))
-         (endpoint (side2-daemon-endpoint daemon))
-         (handle (and endpoint (endpoint-handle endpoint))))
-    (when (side2-cl-endpoint-p endpoint)
-      (return-from side2-send-prompt-answer
-        (%cl-send-prompt-answer prompt option-index continuation)))
-    (cond
-      ((not (and handle (side2-daemon-live-p daemon))) (values nil "side2d is not connected"))
-      ((not (eq (side2-prompt-status prompt) :open)) (values nil "prompt is no longer open"))
-      ((not (and (integerp option-index)
-                 (< -2 option-index (length (side2-prompt-options prompt)))))
-       (values nil "no such option"))
-      (t
-       (let* ((request
-                (%next-request-id
-                 endpoint
-                 (lambda (event)
-                   ;; The daemon's broadcast PromptResult normally lands first.
-                   (when (eq (side2-prompt-status prompt) :answering)
-                     (if (eq (getf event :kind) :prompt-result)
-                         (setf (side2-prompt-status prompt) (getf event :status)
-                               (side2-prompt-choice prompt) (getf event :option))
-                         (setf (side2-prompt-status prompt) :open)))
-                   (when continuation (funcall continuation event)))))
-              (key (format nil "generix-~D-~D" (sb-posix:getpid) (incf *idempotency-counter*)))
-              (rc (%answer-prompt handle request (side2-object-id prompt)
-                                  (side2-prompt-epoch prompt) key option-index)))
-         (cond ((zerop rc)
-                (setf (side2-prompt-status prompt) :answering)
-                (%touch)
-                t)
-               (t (remhash request (endpoint-continuations endpoint))
-                  (values nil "side2d is not connected"))))))))
-
-;;; Requests made for one user action each.
-
-(defun %live-handle (daemon)
-  (let ((endpoint (side2-daemon-endpoint daemon)))
-    (and endpoint (side2-daemon-live-p daemon) (endpoint-handle endpoint))))
-
-(defun %send (daemon continuation send)
-  "Queue one request to DAEMON. SEND receives the shim handle and a fresh
-request id and returns the shim's result code. CONTINUATION, if given, later
-receives the reply event on the compositor thread. Returns true when queued,
-else NIL and the reason."
-  (let ((handle (%live-handle daemon)) (endpoint (side2-daemon-endpoint daemon)))
-    (cond ((null handle) (values nil "side2d is not connected"))
-          ((not (side2-reviewer-available-p))
-           (values nil "restart Generix to load the rebuilt side2 client library"))
-          (t (let* ((request (%next-request-id endpoint continuation))
-                    (rc (funcall send handle request)))
-               (cond ((zerop rc) (%touch) t)
-                     (t (remhash request (endpoint-continuations endpoint))
-                        (values nil (case rc
-                                      (-2 "side2d is not connected")
-                                      (-3 "the text is empty, too long or not valid UTF-8")
-                                      (-4 "the side2 workspace changed; try again")
-                                      (-5 "side2d does not support that request on its protocol revision")
-                                      (t "the request was refused"))))))))))
-
-(defun side2-watch-buffer (buffer)
-  "Keep BUFFER's text, highlights, diagnostics and annotations current until
-SIDE2-UNWATCH-BUFFER. Read-only. Watching a watched buffer reads it again.
-Returns true when the watch was placed, else NIL and the reason."
-  (let* ((endpoint (side2-daemon-endpoint (side2-object-daemon buffer)))
-         (handle (and endpoint (endpoint-handle endpoint))))
-    (cond ((not (side2-reviewer-available-p))
-           (values nil "restart Generix to load the rebuilt side2 client library"))
-          ((null handle) (values nil "side2d is not connected"))
-          (t (setf (side2-buffer-watched-p buffer) t)
-             (unless (side2-buffer-octets buffer)
-               (setf (side2-buffer-text-state buffer) :loading))
-             (%watch-buffer handle (side2-object-id buffer) 1)
-             (%bump buffer)
-             (%touch)
-             t))))
+  "Answer PROMPT by index, or cancel with -1."
+  (%cl-send-prompt-answer prompt option-index continuation))
 
 (defun side2-unwatch-buffer (buffer)
   "Stop following BUFFER and drop what was held for it. Its proposals stay."
   (when (side2-buffer-watched-p buffer)
-    (let* ((endpoint (side2-daemon-endpoint (side2-object-daemon buffer)))
-           (handle (and endpoint (endpoint-handle endpoint))))
-      (when (and handle (side2-reviewer-available-p))
-        (%watch-buffer handle (side2-object-id buffer) 0)))
     (%set-buffer-text buffer nil)
     (setf (side2-buffer-watched-p buffer) nil
           (side2-buffer-text-state buffer) nil
@@ -2409,35 +1241,6 @@ Returns true when the watch was placed, else NIL and the reason."
     (%bump buffer)
     (%touch))
   buffer)
-
-(defun side2-resolve-hunk (hunk accept &optional continuation)
-  "Accept (apply) or reject (discard) HUNK in side2d. Accepting edits the
-daemon's buffer and leaves it modified; it does not save the file.
-CONTINUATION, if given, receives the reply event. Returns true when the request
-was queued, else NIL and the reason."
-  (let ((buffer (side2-hunk-buffer hunk)))
-    (if (not (side2-hunk-open-p hunk))
-        (values nil "that hunk is no longer pending")
-        (multiple-value-bind (sent problem)
-            (%send (side2-object-daemon hunk)
-                   (lambda (event)
-                     (when (member (side2-hunk-status hunk) '(:accepting :rejecting))
-                       (if (eq (getf event :kind) :ack)
-                           (setf (side2-hunk-status hunk) (if accept :accepted :rejected))
-                           (setf (side2-hunk-status hunk) :open
-                                 (side2-hunk-note hunk)
-                                 (or (getf event :message) "side2d did not answer"))))
-                     (%bump buffer)
-                     (when continuation (funcall continuation event)))
-                   (lambda (handle request)
-                     (%resolve-hunk handle request (side2-object-id buffer)
-                                    (side2-object-id (side2-hunk-proposal hunk))
-                                    (side2-hunk-index hunk) (if accept 1 0))))
-          (when sent
-            (setf (side2-hunk-status hunk) (if accept :accepting :rejecting)
-                  (side2-hunk-note hunk) "")
-            (%bump buffer))
-          (values sent problem)))))
 
 (defun side2-send-to-agent (agent text &optional continuation)
   "Paste TEXT into the input of AGENT's terminal, the way a paste in the side2
@@ -2451,113 +1254,31 @@ true when the request was queued, else NIL and the reason."
           ((or (eq (side2-agent-state agent) :exited)
                (and terminal (not (side2-terminal-alive-p terminal))))
            (values nil "that terminal has exited"))
-          ((and terminal (side2-cl-terminal-p terminal))
-           (%cl-paste-to-terminal terminal text continuation))
-          (t (%send (side2-object-daemon agent) continuation
-                    (lambda (handle request)
-                      (%terminal-paste handle request (side2-object-id agent) text)))))))
+          (terminal (side2-paste-to-terminal terminal text continuation))
+          (t (values nil "No terminal for this agent")))))
 
-(defun side2-open-buffer (endpoint path &optional continuation)
-  "Ask side2d to open the file at PATH as a buffer, or find the buffer it
-already has for it. This can add a buffer to the daemon, so it is for a user
-action only; a review of an existing buffer never needs it. CONTINUATION, if
-given, receives the SIDE2-BUFFER, or NIL and the reason."
-  (let ((daemon (endpoint-daemon endpoint)))
-    (cond ((null daemon) (values nil "side2d is not connected"))
-          ((not (and (stringp path) (plusp (length path)) (char= #\/ (char path 0))))
-           (values nil "an absolute path is required"))
-          (t (%send daemon
-                    (lambda (event)
-                      (when continuation
-                        (if (eq (getf event :kind) :buffer-text)
-                            (funcall continuation (side2-find-buffer daemon (getf event :id)) nil)
-                            (funcall continuation nil
-                                     (or (getf event :message) "side2d did not answer")))))
-                    (lambda (handle request) (%open-buffer handle request path)))))))
+(defvar *terminal-scratch* nil "Foreign scratch for terminal queries. Compositor thread only.")
+(defconstant +terminal-scratch-size+ 4096)
+(defun %terminal-scratch ()
+  (or *terminal-scratch*
+      (setf *terminal-scratch*
+            (sb-alien:alien-sap (sb-alien:make-alien (sb-alien:unsigned 8)
+                                                     +terminal-scratch-size+)))))
 
-;;; ---------------------------------------------------------------------------
-;;; 5b. Terminals
-;;; ---------------------------------------------------------------------------
-;;;
-;;; An attached terminal's cells stay in the shim. Lisp holds the SIDE2-TERMINAL
-;;; object, asks the shim to paint, and sends the user's keys. Attaching is
-;;; read-only and never resizes: side2's own windows decide a terminal's size
-;;; unless the user claims it with SIDE2-CLAIM-TERMINAL-SIZE.
+(defparameter *terminal-states* #(nil :attaching :live :missing :stale))
 
-(defun side2-terminals-available-p ()
-  "True when either the loaded shim or the standalone C ABI grid adapter has terminal grids."
-  (or (and *library-loaded*
-           (or *term-serial-sap*
-               (and (sb-sys:find-foreign-symbol-address "generix_side2_paint_terminal")
-                    (setf *term-serial-sap* (%term-serial-ptr))))
-           t)
-      (and (fboundp 'side2-grid-cabi-available-p)
-           (side2-grid-cabi-available-p))))
+(defvar *side2-hidpi-view-scratch* nil
+  "Pre-allocated 160-byte off-heap gx_term_view scratch for HiDPI side2 terminal painting (0 B/frame).")
 
-(declaim (inline side2-terminal-serial))
-(defun side2-terminal-serial ()
-  "A counter that moves whenever any attached terminal has something new to
-paint or report. Reads atomic counters directly: no foreign call and no allocation."
-  (let ((s1 (let ((sap *term-serial-sap*)) (if sap (sb-sys:sap-ref-32 sap 0) 0)))
-        (s2 (let ((sap *grid-serial-sap*)) (if sap (sb-sys:sap-ref-32 sap 0) 0))))
-    (logand (+ s1 s2) #xffffffff)))
+(defun %side2-hidpi-view-sap ()
+  (or *side2-hidpi-view-scratch*
+      (setf *side2-hidpi-view-scratch*
+            (sb-alien:alien-sap (sb-alien:make-alien (sb-alien:unsigned 8) 160)))))
 
-(defun side2-set-wake-callback (function-address user-address &optional endpoint)
-  "Have the shim call the C function at FUNCTION-ADDRESS with USER-ADDRESS
-each time an I/O thread has queued events or terminal frames, for ENDPOINT or
-by default for every endpoint. It runs on that thread, so it must be
-async-safe C such as the HAL's wake function, never a Lisp callback. A zero
-FUNCTION-ADDRESS clears it. Returns true when the shim took it."
-  (if endpoint
-      (when (and (endpoint-handle endpoint) (side2-terminals-available-p))
-        (%set-wake-callback (endpoint-handle endpoint) (sb-sys:int-sap function-address)
-                            (sb-sys:int-sap user-address))
-        t)
-      (sb-thread:with-mutex (*library-lock*)
-        (setf *wake-function-address* function-address *wake-user-address* user-address)
-        (and *library-loaded* (%install-global-wake)))))
-
-(defun %terminal-handle (terminal)
-  "The shim handle for an attached TERMINAL, connected or not."
-  (and (side2-terminal-attached-p terminal)
-       (let ((endpoint (side2-daemon-endpoint (side2-object-daemon terminal))))
-         (and endpoint (endpoint-handle endpoint)))))
-
-(defun side2-attach-terminal (terminal)
-  "Start receiving TERMINAL's screen as an observer. Read-only: the terminal
-keeps its size and nothing is typed. The shim attaches again after every
-reconnect. Returns true when attached, else NIL and the reason."
-  (when (side2-cl-terminal-p terminal)
-    (return-from side2-attach-terminal (%cl-attach-terminal terminal)))
-  (let* ((endpoint (side2-daemon-endpoint (side2-object-daemon terminal)))
-         (handle (and endpoint (endpoint-handle endpoint))))
-    (cond ((not (side2-terminals-available-p))
-           (values nil "restart Generix to load the rebuilt side2 client library"))
-          ((null handle) (values nil "side2d is not connected"))
-          ((side2-terminal-attached-p terminal) t)
-          ((zerop (%terminal-attach handle (side2-object-id terminal) 1))
-           (setf (side2-terminal-attached-p terminal) t)
-           (%touch)
-           t)
-          (t (values nil "the terminal could not be attached")))))
-
-(defun side2-detach-terminal (terminal)
-  "Stop receiving TERMINAL's screen and free its grid."
-  (when (side2-cl-terminal-p terminal)
-    (return-from side2-detach-terminal (%cl-detach-terminal terminal)))
-  (let ((handle (%terminal-handle terminal)))
-    (when (side2-terminal-attached-p terminal)
-      (setf (side2-terminal-attached-p terminal) nil)
-      (when handle (%terminal-attach handle (side2-object-id terminal) 0))
-      (%touch)
-      t)))
-
-(defun %terminal-result (rc)
-  (case rc
-    (0 t)
-    (-2 (values nil "side2d is not connected"))
-    (-3 (values nil "side2d would refuse that input"))
-    (t (values nil "the terminal is not attached"))))
+(defun %scratch-string (length)
+  (let ((octets (make-array length :element-type '(unsigned-byte 8))) (sap (%terminal-scratch)))
+    (dotimes (i length) (setf (aref octets i) (sb-sys:sap-ref-8 sap i)))
+    (utf8-string octets)))
 
 ;;; Keys go to side2d as key events, not bytes: its encoder knows whether the
 ;;; program in the terminal asked for application cursor keys or the kitty
@@ -2590,287 +1311,51 @@ reconnect. Returns true when attached, else NIL and the reason."
   (logior (if (logbitp 0 mods) 1 0) (if (logbitp 2 mods) 2 0)
           (if (logbitp 3 mods) 4 0) (if (logbitp 6 mods) 8 0)))
 
+
+(defun side2-terminals-available-p ()
+  "Whether Workbench can display the daemon's terminal frames."
+  (side2-grid-cabi-available-p))
+(defun side2-terminal-serial ()
+  "Global frame counter for the terminal grid."
+  (if *grid-serial-sap* (sb-sys:sap-ref-32 *grid-serial-sap* 0) 0))
+(defun side2-attach-terminal (terminal)
+  "Observe TERMINAL without resizing it." (%cl-attach-terminal terminal))
+(defun side2-detach-terminal (terminal)
+  "Release the terminal subscription and grid." (%cl-detach-terminal terminal))
 (defun side2-send-terminal-key (terminal keysym mods &key repeat)
-  "Type one key into TERMINAL: printable text, Enter, Backspace, Tab, Escape,
-the arrow and paging keys, function keys, and any of them with Ctrl, Alt or
-Shift. KEYSYM and MODS are what a key event carries. A key held down sends
-REPEAT. Returns true when the key was queued; NIL for a key that sends
-nothing (a bare modifier, say) or with the reason it could not be sent."
-  (when (side2-cl-terminal-p terminal)
-    (return-from side2-send-terminal-key
-      (%cl-send-terminal-key terminal keysym mods repeat)))
-  (let* ((handle (%terminal-handle terminal))
-         (key (ghostty-key keysym))
-         (text (keysym-text keysym)))
-    (cond ((null handle) (values nil "the terminal is not attached"))
-          ((not (side2-terminal-alive-p terminal)) (values nil "that terminal has exited"))
-          ((and (zerop key) (zerop (length text))) nil)
-          (t (%terminal-result
-              (%terminal-key handle (side2-object-id terminal) key (if repeat 2 1)
-                             (ghostty-mods mods) text))))))
-
+  "Queue a physical key event through cl-side2." (%cl-send-terminal-key terminal keysym mods repeat))
 (defun side2-send-terminal-text (terminal text)
-  "Send TEXT to TERMINAL's input as raw bytes, exactly as given: nothing is
-added and no key encoding applies. Returns true when it was queued."
-  (when (side2-cl-terminal-p terminal)
-    (return-from side2-send-terminal-text (%cl-send-terminal-text terminal text)))
-  (let ((handle (%terminal-handle terminal))
-        (octets (sb-ext:string-to-octets text :external-format :utf-8)))
-    (cond ((null handle) (values nil "the terminal is not attached"))
-          ((not (side2-terminal-alive-p terminal)) (values nil "that terminal has exited"))
-          ((zerop (length octets)) (values nil "there is nothing to send"))
-          (t (sb-sys:with-pinned-objects (octets)
-               (%terminal-result
-                (%terminal-input handle (side2-object-id terminal) (sb-sys:vector-sap octets)
-                                 (length octets))))))))
-
+  "Queue literal text for TERMINAL." (%cl-send-terminal-text terminal text))
 (defun side2-paste-to-terminal (terminal text &optional continuation)
-  "Paste TEXT into TERMINAL the way the side2 window pastes: bracketed when the
-program asked for it, and without pressing Enter."
-  (let ((text (remove (code-char 0) text)))
-    (when (side2-cl-terminal-p terminal)
-      (return-from side2-paste-to-terminal (%cl-paste-to-terminal terminal text continuation)))
-    (cond ((zerop (length text)) (values nil "there is nothing to paste"))
-          ((not (side2-terminal-alive-p terminal)) (values nil "that terminal has exited"))
-          (t (%send (side2-object-daemon terminal) continuation
-                    (lambda (handle request)
-                      (%terminal-paste handle request (side2-object-id terminal) text)))))))
-
+  "Paste TEXT and notify CONTINUATION when the daemon responds."
+  (%cl-paste-to-terminal terminal (remove (code-char 0) text) continuation))
 (defun side2-claim-terminal-size (terminal columns rows &key (cell-width 0) (cell-height 0) continuation)
-  "Resize TERMINAL to COLUMNS by ROWS. Every side2 window showing it follows,
-so this is only for the user's explicit request; attaching never does it.
-Returns true when the request was queued, else NIL and the reason."
-  (when (side2-cl-terminal-p terminal)
-    (return-from side2-claim-terminal-size
-      (%cl-claim-terminal-size terminal columns rows continuation)))
-  (let ((handle (%terminal-handle terminal)))
-    (cond ((not (and (typep columns '(integer 2 512)) (typep rows '(integer 1 512))
-                     (<= (* columns rows) 32768)))
-           (values nil "terminal dimensions exceed the Side2 grid limit"))
-          ((null handle) (values nil "the terminal is not attached"))
-          ((not (side2-terminal-alive-p terminal)) (values nil "that terminal has exited"))
-          ((not (eq (endpoint-resize-policy (side2-daemon-endpoint (side2-object-daemon terminal)))
-                    :observer))
-           (values nil "this endpoint does not allow resizing"))
-          (continuation
-           (if (sb-sys:find-foreign-symbol-address "gx_side2_terminal_resize_request")
-               (%send (side2-object-daemon terminal) continuation
-                      (lambda (h id)
-                        (%terminal-resize-request h id (side2-object-id terminal) columns rows
-                                                  (min 255 cell-width) (min 255 cell-height))))
-               (values nil "rebuild and restart Generix to confirm terminal size claims")))
-          (t (%terminal-result
-              (%terminal-resize handle (side2-object-id terminal) columns rows
-                                (min 255 cell-width) (min 255 cell-height)))))))
-
+  "Explicitly resize the attached terminal."
+  (%cl-claim-terminal-size terminal columns rows continuation cell-width cell-height))
 (defun side2-scroll-terminal (terminal how &optional (amount 1))
-  "Move TERMINAL's view through its scrollback. HOW is :LINES or :PAGES
-(positive AMOUNT goes back in time), :TAIL to follow live output again, or
-:TOP for the oldest line. Returns the view's distance from the tail in lines
-as far as the history known so far allows; history the view needs, and a newer
-line count, are read from side2d in the background and the view follows."
-  (when (side2-cl-terminal-p terminal)
-    (let ((grid (%cl-terminal-grid terminal)))
-      (return-from side2-scroll-terminal (and grid (side2-grid-scroll grid how amount)))))
-  (let ((handle (%terminal-handle terminal)))
-    (when handle
-      (let ((offset (%term-scroll handle (side2-object-id terminal)
-                                  (ecase how (:lines 0) (:tail 1) (:pages 2) (:top 3))
-                                  amount)))
-        (and (>= offset 0) offset)))))
-
-(defvar *terminal-scratch* nil "Foreign scratch for terminal queries. Compositor thread only.")
-(defconstant +terminal-scratch-size+ 4096)
-(defun %terminal-scratch ()
-  (or *terminal-scratch*
-      (setf *terminal-scratch*
-            (sb-alien:alien-sap (sb-alien:make-alien (sb-alien:unsigned 8)
-                                                     +terminal-scratch-size+)))))
-
-(defparameter *terminal-states* #(nil :attaching :live :missing :stale))
-
+  "Read missing scrollback and move the viewport."
+  (%cl-scroll-terminal terminal how amount))
 (defun side2-terminal-info (terminal)
-  "The attached TERMINAL's grid as a plist: :STATE (:ATTACHING, :LIVE, :MISSING
-or :STALE after the link dropped), :COLUMNS, :ROWS, the :CURSOR as (column row
-visible style), :GENERATION, :HISTORY lines side2d reported, :OFFSET of the
-view above the tail, whether the history count is :HISTORY-KNOWN and a read
-is :HISTORY-WAITING, and the shim's :FRAMES, :FULL-FRAMES, :ROWS-UPDATED,
-:DIRTY-ROWS, :HISTORY-READS and :INPUT-ERRORS counters. NIL when not attached."
-  (when (side2-cl-terminal-p terminal)
-    (let ((grid (%cl-terminal-grid terminal)))
-      (return-from side2-terminal-info (and grid (side2-grid-info grid)))))
-  (let ((handle (%terminal-handle terminal)) (sap (%terminal-scratch)))
-    (when (and handle (zerop (%term-info handle (side2-object-id terminal) sap)))
-      (flet ((u32 (offset) (sb-sys:sap-ref-32 sap offset))
-             (u64 (offset) (sb-sys:sap-ref-64 sap offset)))
-        (list :state (svref *terminal-states* (min 4 (u32 0)))
-              :columns (u32 4) :rows (u32 8)
-              :cursor (list (u32 12) (u32 16) (plusp (u32 20)) (u32 24))
-              :dirty-rows (u32 32) :history-known (plusp (u32 36))
-              :history-waiting (plusp (u32 40))
-              :generation (u64 48) :history (u64 56) :offset (u64 64)
-              :frames (u64 72) :full-frames (u64 80) :rows-updated (u64 88)
-              :input-errors (u64 96) :history-reads (u64 104))))))
-
+  "Return the attached terminal's grid metadata."
+  (let ((grid (%cl-terminal-grid terminal))) (when grid (side2-grid-info grid))))
 (defun side2-terminal-geometry (terminal)
-  "The attached TERMINAL's grid as five fixnums: columns, rows, a state code
-(0 not attached, 1 attaching, 2 live, 3 missing, 4 stale), the view's offset
-above the tail and the history total. Allocates nothing, so a view may call
-it for every frame."
-  (when (side2-cl-terminal-p terminal)
-    (return-from side2-terminal-geometry (%cl-terminal-geometry terminal)))
-  (let ((handle (%terminal-handle terminal)) (sap (%terminal-scratch)))
-    (if (and handle (zerop (%term-info handle (side2-object-id terminal) sap)))
-        (values (sb-sys:sap-ref-32 sap 4) (sb-sys:sap-ref-32 sap 8) (sb-sys:sap-ref-32 sap 0)
-                (ldb (byte 48 0) (sb-sys:sap-ref-64 sap 64))
-                (ldb (byte 48 0) (sb-sys:sap-ref-64 sap 56)))
-        (values 0 0 0 0 0))))
-
+  "Return columns, rows, state, offset and history length."
+  (%cl-terminal-geometry terminal))
 (defun side2-terminal-frames (terminal)
-  "How many frames the shim has applied to the attached TERMINAL's grid, as a
-fixnum and without allocating."
-  (when (side2-cl-terminal-p terminal)
-    (return-from side2-terminal-frames (%cl-terminal-frames terminal)))
-  (let ((handle (%terminal-handle terminal)) (sap (%terminal-scratch)))
-    (if (and handle (zerop (%term-info handle (side2-object-id terminal) sap)))
-        (ldb (byte 48 0) (sb-sys:sap-ref-64 sap 72))
-        0)))
-
-(defvar *side2-hidpi-view-scratch* nil
-  "Pre-allocated 160-byte off-heap gx_term_view scratch for HiDPI side2 terminal painting (0 B/frame).")
-
-(defun %side2-hidpi-view-sap ()
-  (or *side2-hidpi-view-scratch*
-      (setf *side2-hidpi-view-scratch*
-            (sb-alien:alien-sap (sb-alien:make-alien (sb-alien:unsigned 8) 160)))))
-
+  "Count frames received by this grid." (%cl-terminal-frames terminal))
 (defun side2-paint-terminal (terminal pixels width height view full rectangle &optional (view-id 0))
-  "Have the shim or C ABI grid adapter paint the attached TERMINAL into a premultiplied BGRA canvas.
-PIXELS, VIEW and RECTANGLE are addresses as integers: the canvas of WIDTH by
-HEIGHT pixels, a filled gx_term_view (see c/side2_shim.cpp) and four int32 that
-receive the painted x, y, width and height. With FULL every row is painted,
-otherwise only the rows that changed since VIEW-ID last painted. Returns the
-number of rows painted, or -1. Allocates nothing."
-  (when (side2-cl-terminal-p terminal)
-    (return-from side2-paint-terminal
-      (%cl-paint-terminal terminal pixels width height view full rectangle view-id)))
-  (let ((handle (%terminal-handle terminal)))
-    (unless handle
-      (return-from side2-paint-terminal -1))
-    (let ((meta (generix.canvas::%lookup-hidpi-meta-by-sap pixels)))
-      (if (and meta
-               (= width (generix.canvas::chm-logical-w meta))
-               (= height (generix.canvas::chm-logical-h meta)))
-          (let* ((sfp (generix.canvas::chm-scale-fp meta))
-                 (pw (generix.canvas::chm-pixel-width meta))
-                 (ph (generix.canvas::chm-pixel-height meta))
-                 (src (sb-sys:int-sap view))
-                 (dst (%side2-hidpi-view-sap)))
-            ;; Copy 160-byte gx_term_view (20 x 8-byte words) into scratch without mutating caller's buffer.
-            (dotimes (i 20)
-              (let ((off (* i 8)))
-                (setf (sb-sys:sap-ref-64 dst off) (sb-sys:sap-ref-64 src off))))
-            ;; Scale font and font_bold handles to physical pixel size.
-            (setf (sb-sys:sap-ref-64 dst 0)
-                  (generix.canvas::%scale-font-sap-int (sb-sys:sap-ref-64 src 0) sfp)
-                  (sb-sys:sap-ref-64 dst 8)
-                  (generix.canvas::%scale-font-sap-int (sb-sys:sap-ref-64 src 8) sfp))
-            ;; Scale 13 int32 geometry/metric fields at offsets 24..72:
-            ;; x, y, view_x0, view_y0, view_x1, view_y1, clip_x0, clip_y0, clip_x1, clip_y1, cell_w, cell_h, ascent.
-            (loop for off from 24 to 72 by 4 do
-              (let* ((v (sb-sys:signed-sap-ref-32 src off))
-                     (sv (generix.canvas:canvas-scale-px v sfp)))
-                (setf (sb-sys:signed-sap-ref-32 dst off)
-                      (if (>= off 64) (max 1 sv) sv))))
-            (let ((painted (%paint-terminal handle (side2-object-id terminal) pixels pw ph
-                                            (sb-sys:sap-int dst) (if full 1 0) rectangle)))
-              ;; When painting incrementally for a logical-coordinate caller, map out_rect back to logical coords.
-              (when (and (plusp painted) (not full) (not (zerop rectangle)))
-                (let* ((rsap (sb-sys:int-sap rectangle))
-                       (rx (sb-sys:signed-sap-ref-32 rsap 0))
-                       (ry (sb-sys:signed-sap-ref-32 rsap 4))
-                       (rw (sb-sys:signed-sap-ref-32 rsap 8))
-                       (rh (sb-sys:signed-sap-ref-32 rsap 12))
-                       (lx0 (max 0 (floor (* rx generix.canvas:+canvas-scale-fp-one+) sfp)))
-                       (ly0 (max 0 (floor (* ry generix.canvas:+canvas-scale-fp-one+) sfp)))
-                       (lx1 (min width (ceiling (* (+ rx rw) generix.canvas:+canvas-scale-fp-one+) sfp)))
-                       (ly1 (min height (ceiling (* (+ ry rh) generix.canvas:+canvas-scale-fp-one+) sfp))))
-                  (setf (sb-sys:signed-sap-ref-32 rsap 0) lx0
-                        (sb-sys:signed-sap-ref-32 rsap 4) ly0
-                        (sb-sys:signed-sap-ref-32 rsap 8) (max 0 (- lx1 lx0))
-                        (sb-sys:signed-sap-ref-32 rsap 12) (max 0 (- ly1 ly0)))))
-              painted))
-          (%paint-terminal handle (side2-object-id terminal) pixels width height view
-                           (if full 1 0) rectangle)))))
-
-(defun %scratch-string (length)
-  (let ((octets (make-array length :element-type '(unsigned-byte 8))) (sap (%terminal-scratch)))
-    (dotimes (i length) (setf (aref octets i) (sb-sys:sap-ref-8 sap i)))
-    (utf8-string octets)))
-
+  "Render the terminal into a BGRA canvas, tracking damage for VIEW-ID."
+  (%cl-paint-terminal terminal pixels width height view full rectangle view-id))
 (defun side2-terminal-row-text (terminal row)
-  "The text of view row ROW of the attached TERMINAL, without trailing blanks,
-or NIL when there is no such row."
-  (when (side2-cl-terminal-p terminal)
-    (let ((grid (%cl-terminal-grid terminal)))
-      (return-from side2-terminal-row-text (and grid (side2-grid-read-text grid row)))))
-  (let ((handle (%terminal-handle terminal)))
-    (when handle
-      (let ((length (%term-row-text handle (side2-object-id terminal) row (%terminal-scratch)
-                                    +terminal-scratch-size+)))
-        (and (>= length 0) (%scratch-string length))))))
-
+  "Read one visible row of the grid."
+  (let ((grid (%cl-terminal-grid terminal))) (when grid (side2-grid-read-text grid row))))
 (defun side2-terminal-cell (terminal row column)
-  "One view cell of the attached TERMINAL: its code point, foreground and
-background (each (tag . value): :DEFAULT, :PALETTE with an index or :RGB with
-#xRRGGBB) and a list of attributes. NIL when there is no such cell."
-  (when (side2-cl-terminal-p terminal)
-    (let ((grid (%cl-terminal-grid terminal)))
-      (return-from side2-terminal-cell (and grid (side2-grid-read-cell grid row column)))))
-  (let ((handle (%terminal-handle terminal)) (sap (%terminal-scratch)))
-    (when (and handle (zerop (%term-cell handle (side2-object-id terminal) row column sap)))
-      (flet ((color (word)
-               (cons (svref #(:default :palette :rgb) (min 2 (ash word -24)))
-                     (logand word #xffffff))))
-        (let ((flags (sb-sys:sap-ref-32 sap 12)))
-          (values (sb-sys:sap-ref-32 sap 0)
-                  (color (sb-sys:sap-ref-32 sap 4))
-                  (color (sb-sys:sap-ref-32 sap 8))
-                  (append (loop for (bit name) in '((0 :bold) (1 :italic) (2 :inverse)
-                                                    (3 :strike) (4 :faint))
-                                when (logbitp bit flags) collect name)
-                          (let ((underline (ldb (byte 3 5) flags)))
-                            (and (plusp underline)
-                                 (list (svref #(:underline :underline :double-underline
-                                                :curly-underline :dotted-underline
-                                                :dashed-underline :underline :underline)
-                                              underline))))
-                          (and (= 1 (ldb (byte 2 8) flags)) '(:wide)))))))))
-
+  "Read the character, colors and attributes at ROW and COLUMN."
+  (let ((grid (%cl-terminal-grid terminal))) (when grid (side2-grid-read-cell grid row column))))
 (defun side2-terminal-error (terminal)
-  "Why side2d last refused TERMINAL's attach or input; empty when it has not."
-  (let ((handle (%terminal-handle terminal)))
-    (if handle
-        (let ((length (%term-error handle (side2-object-id terminal) (%terminal-scratch)
-                                   +terminal-scratch-size+)))
-          (if (plusp length) (%scratch-string length) ""))
-        "")))
-
-;;; ---------------------------------------------------------------------------
-;;; 5c. Spaces, tabs and layouts
-;;; ---------------------------------------------------------------------------
-;;;
-;;; side2d owns the workspace. Each function here sends one edit, and the model
-;;; changes when side2d's WorkspaceStateUpdated broadcast comes back, the same
-;;; way it does for an edit made in the side2 window. A continuation receives
-;;; the object the edit made or changed (or T), or NIL and the reason.
-;;;
-;;; A layout is a vector of nodes numbered the way side2d numbers them: node 0
-;;; is the root and a split names its two children by index. A leaf taken from
-;;; the tab is named by its index there, and the shim sends side2d's own copy of
-;;; it back, with the keep spec this model never holds. The tab's labels and
-;;; metadata are sent back the same way. The shim refuses an edit computed from
-;;; a workspace revision it has since seen replaced.
+  "Last input or attachment error for TERMINAL."
+  (let ((ep (side2-daemon-endpoint (side2-object-daemon terminal))))
+    (gethash (side2-object-id terminal) (terminal-errors ep) "")))
 
 (defstruct (layout-node (:conc-name layout-node-))
   (split-p nil) (vertical-p nil) (ratio 500 :type fixnum)
@@ -2882,8 +1367,6 @@ background (each (tag . value): :DEFAULT, :PALETTE with an index or :RGB with
   (fresh-p nil))
 
 (defconstant +layout-max-nodes+ 64)
-(defconstant +layout-node-octets+ 40 "sizeof(gx_layout_node) in the shim.")
-
 (defun side2-tab-layout (tab)
   "A fresh flat shell layout vector holding TAB's shells (is_split = false) in
 order, carrying each shell's wire origin index, or NIL when TAB is not editable."
@@ -2950,55 +1433,10 @@ index; NIL when LEAF is invalid or is the tab's only shell (close the tab instea
   "Remove the flat shell at index LEAF from LAYOUT (alias for SIDE2-LAYOUT-REMOVE)."
   (side2-layout-remove layout leaf active))
 
-(defun %pack-layout (layout)
-  "LAYOUT as an array of the shim's gx_layout_node records."
-  (let ((octets (make-array (* +layout-node-octets+ (length layout))
-                            :element-type '(unsigned-byte 8) :initial-element 0)))
-    (loop for node across layout
-          for base from 0 by +layout-node-octets+
-          do (flet ((put (offset width value)
-                      (dotimes (i width)
-                        (setf (aref octets (+ base offset i)) (ldb (byte 8 (* 8 i)) value)))))
-               (put 0 1 (if (layout-node-split-p node) 1 0))
-               (put 1 1 (if (layout-node-vertical-p node) 1 0))
-               (put 2 1 (or (position (layout-node-kind node) #(:terminal :editor :custom)) 2))
-               (put 3 1 (if (layout-node-fresh-p node) 1 0))
-               (put 4 4 (layout-node-ratio node))
-               (put 8 4 (layout-node-first node))
-               (put 12 4 (layout-node-second node))
-               (put 16 4 (ldb (byte 32 0) (layout-node-origin node)))
-               (put 24 8 (layout-node-session-id node))
-               (put 32 8 (layout-node-buffer-id node))))
-    octets))
-
-(defun %edit-reply (daemon continuation)
-  "A reply handler that gives CONTINUATION what an edit made or changed, or NIL
-and the reason."
-  (and continuation
-       (lambda (event)
-         (case (getf event :kind)
-           (:object
-            (funcall continuation
-                     (or (case (getf event :what)
-                           (:space (side2-find-space daemon (getf event :id)))
-                           (:tab (side2-find-tab daemon (getf event :id)))
-                           (:terminal (%ensure-terminal daemon (getf event :id))))
-                         t)
-                     nil))
-           ((:workspace :ack) (funcall continuation t nil))
-           (t (funcall continuation nil (or (getf event :message) "side2d did not answer")))))))
-
 (defun %refuse (continuation reason)
   "Report an edit that was not sent. Returns NIL and REASON."
   (when continuation (funcall continuation nil reason))
   (values nil reason))
-
-(defun %send-edit (daemon continuation send)
-  "%SEND for a workspace edit: a refusal also reaches CONTINUATION."
-  (cond ((not (side2-layout-available-p))
-         (%refuse continuation "restart Generix to load the rebuilt side2 client library"))
-        (t (multiple-value-bind (sent problem) (%send daemon (%edit-reply daemon continuation) send)
-             (if sent t (%refuse continuation problem))))))
 
 (defun %name-problem (name what)
   (cond ((not (stringp name)) (format nil "~A must be text" what))
@@ -3006,92 +1444,6 @@ and the reason."
          (format nil "~A is empty" what))
         ((> (length name) 256) (format nil "~A is too long" what))
         ((find (code-char 0) name) (format nil "~A has a NUL in it" what))))
-
-(defun side2-create-space (endpoint name &key (cwd "") continuation)
-  "Ask the side2d of ENDPOINT for a new Space called NAME working in CWD.
-side2d adds it without selecting it. Returns true when the request was queued,
-else NIL and the reason."
-  (let ((daemon (endpoint-daemon endpoint)) (problem (%name-problem name "the Space name")))
-    (cond ((null daemon) (%refuse continuation "side2d is not connected"))
-          (problem (%refuse continuation problem))
-          ((not (and (stringp cwd) (or (zerop (length cwd)) (char= #\/ (char cwd 0)))))
-           (%refuse continuation "the working directory must be an absolute path"))
-          (t (%send-edit daemon continuation
-                         (lambda (handle request) (%space-create handle request name cwd)))))))
-
-(defun side2-rename-space (space name &optional continuation)
-  "Rename SPACE. Its directory, labels, metadata and active tab are kept."
-  (let ((problem (%name-problem name "the Space name")))
-    (if problem
-        (%refuse continuation problem)
-        (%send-edit (side2-object-daemon space) continuation
-                    (lambda (handle request)
-                      (%space-rename handle request (side2-object-id space) name))))))
-
-(defun side2-select-space (space &optional continuation)
-  "Make SPACE the daemon's active Space, as the side2 window's switcher does.
-Every side2 client follows."
-  (%send-edit (side2-object-daemon space) continuation
-              (lambda (handle request) (%space-select handle request (side2-object-id space)))))
-
-(defun side2-delete-space (space &optional continuation)
-  "Permanently delete SPACE and its tabs via side2d's SpaceDelete RPC.
-CONTINUATION receives T and NIL on Ack, or NIL and a reason string on failure."
-  (cond ((not (typep space 'side2-space))
-         (%refuse continuation "not a side2 Space"))
-        ((not (side2-delete-available-p))
-         (%refuse continuation "restart Generix to load the rebuilt side2 client library"))
-        (t (%send-edit (side2-object-daemon space) continuation
-                       (lambda (handle request)
-                         (%space-delete handle request (side2-object-id space)))))))
-
-(defun side2-create-terminal (daemon &key (cwd "") (cols 80) (rows 24) template argv continuation)
-  "Start a shell or agent (via TEMPLATE or explicit ARGV) on DAEMON in CWD.
-CONTINUATION receives the SIDE2-TERMINAL. A terminal is not in any tab until a
-layout names it; one that never gets a pane keeps running and stays in the
-daemon's terminal list."
-  (let ((cmd-argv (or argv (and template (side2-template-argv template)))))
-    (%send-edit daemon continuation
-                (lambda (handle request)
-                  (if (and cmd-argv (%terminal-argv-available-p))
-                      (%call-with-c-argv
-                       cmd-argv
-                       (lambda (ptr argc)
-                         (%terminal-create-argv handle request cols rows cwd ptr argc)))
-                      (%terminal-create handle request cols rows cwd))))))
-
-(defun side2-close-terminal (terminal &key (signal 0) continuation)
-  "Send TerminalClose for TERMINAL (SIGNAL 0 defaults to SIGHUP on side2d).
-CONTINUATION receives T and NIL on Ack, or NIL and a reason string on failure."
-  (cond ((not (typep terminal 'side2-terminal))
-         (%refuse continuation "not a side2 terminal"))
-        ((not (and (integerp signal) (<= 0 signal 63)))
-         (%refuse continuation "invalid signal number"))
-        ((not (side2-delete-available-p))
-         (%refuse continuation "restart Generix to load the rebuilt side2 client library"))
-        (t (%send-edit (side2-object-daemon terminal) continuation
-                       (lambda (handle request)
-                         (%terminal-close handle request (side2-object-id terminal) signal))))))
-
-(defun side2-clear-terminal-flags (terminal &optional continuation)
-  "Send TerminalClearFlags for TERMINAL so side2d clears its attention/unread
-flags and broadcasts TerminalStatusUpdate{false, false} to all connected clients
-(including ws_bridge / cadrlet). Returns T when queued, else NIL and reason."
-  (when (side2-cl-terminal-p terminal)
-    (return-from side2-clear-terminal-flags
-      (%cl-clear-terminal-flags terminal continuation)))
-  (let ((daemon (and (typep terminal 'side2-terminal) (side2-object-daemon terminal))))
-    (cond ((null daemon)
-           (%refuse continuation "not a side2 terminal"))
-          ((not (side2-clear-flags-available-p))
-           (%refuse continuation "restart Generix to load the rebuilt side2 client library"))
-          ((not (side2-daemon-live-p daemon))
-           (%refuse continuation "side2d is not connected"))
-          (t (multiple-value-bind (sent problem)
-                 (%send daemon (%edit-reply daemon continuation)
-                        (lambda (handle request)
-                          (%terminal-clear-flags handle request (side2-object-id terminal))))
-               (if sent t (%refuse continuation problem)))))))
 
 (defun side2-delete-terminal (terminal &key (signal 0) (remove-pane t) continuation)
   "Kill/close TERMINAL via side2d's TerminalClose RPC and (when REMOVE-PANE is
@@ -3112,139 +1464,8 @@ sidebar updates immediately."
              (t
               (when continuation (funcall continuation t nil))))))))
 
-(defun side2-rename-terminal-protocol (terminal name &optional continuation)
-  "Rename TERMINAL via protocol Rev 7 TerminalRename (empty string \"\" clears
-the custom name). CONTINUATION, if given, receives T and NIL on Ack, or NIL
-and a reason string on failure. Returns true when the request was queued,
-else NIL and the reason."
-  (let* ((daemon (and (typep terminal 'side2-terminal) (side2-object-daemon terminal)))
-         (name-str (cond ((null name) "")
-                         ((stringp name) name)
-                         (t nil))))
-    (cond ((null daemon)
-           (%refuse continuation "not a side2 terminal"))
-          ((null name-str)
-           (%refuse continuation "the terminal name must be text"))
-          ((find (code-char 0) name-str)
-           (%refuse continuation "the terminal name has a NUL in it"))
-          ((> (length (sb-ext:string-to-octets name-str :external-format :utf-8)) 256)
-           (%refuse continuation "the terminal name is too long"))
-          ((not (side2-terminal-rename-available-p))
-           (%refuse continuation "restart Generix to load the rebuilt side2 client library"))
-          ((not (side2-daemon-live-p daemon))
-           (%refuse continuation "side2d is not connected"))
-          ((< (side2-daemon-version daemon) +terminal-rename-revision+)
-           (%refuse continuation "side2d does not support TerminalRename (requires protocol revision 7+)"))
-          (t
-           (multiple-value-bind (sent problem)
-               (%send daemon (%edit-reply daemon continuation)
-                      (lambda (handle request)
-                        (%terminal-rename handle request (side2-object-id terminal) name-str)))
-             (if sent t (%refuse continuation problem)))))))
-
-(defun %new-leaf (terminal buffer fresh)
-  (cond (terminal (make-layout-node :kind :terminal :session-id (side2-object-id terminal)
-                                    :fresh-p fresh))
-        (buffer (make-layout-node :kind :editor :buffer-id (side2-object-id buffer)))))
-
-(defun %with-new-leaf (daemon cwd terminal buffer continuation then &key template argv)
-  "Call THEN with the layout node of a new pane showing TERMINAL or BUFFER, or
-of a shell/agent started in CWD when neither is given."
-  (cond ((and terminal buffer) (%refuse continuation "a pane shows a terminal or a buffer"))
-        ((or terminal buffer) (funcall then (%new-leaf terminal buffer nil)))
-        (t (side2-create-terminal
-            daemon :cwd cwd :template template :argv argv
-            :continuation (lambda (created problem)
-                            (if (typep created 'side2-terminal)
-                                (funcall then (%new-leaf created nil t))
-                                (%refuse continuation (or problem "side2d made no terminal"))))))))
-
-(defun side2-create-tab (space &key (title "shell") (cwd (side2-space-cwd space))
-                                 terminal buffer template argv continuation)
-  "Add a tab to SPACE with one shell: TERMINAL or BUFFER when given, else a new
-shell or starter agent (TEMPLATE / ARGV) started in CWD. side2d makes the new
-tab the Space's active one. CONTINUATION receives the SIDE2-TAB."
-  (let* ((daemon (side2-object-daemon space))
-         (endpoint (and daemon (side2-daemon-endpoint daemon)))
-         (problem (%name-problem title "the tab title"))
-         (tpl (%normalize-template-name template)))
-    (cond (problem (%refuse continuation problem))
-          ((not (side2-daemon-live-p daemon)) (%refuse continuation "side2d is not connected"))
-          ((side2-cl-endpoint-p endpoint)
-           (%cl-create-tab space :title title :cwd cwd :template tpl :continuation continuation))
-          (t (%with-new-leaf
-              daemon cwd terminal buffer continuation
-              (lambda (leaf)
-                (let ((octets (%pack-layout (vector leaf))))
-                  (sb-sys:with-pinned-objects (octets)
-                    (%send-edit daemon continuation
-                                (lambda (handle request)
-                                  (if (and tpl (%tab-tpl-available-p))
-                                      (%tab-create-tpl handle request (side2-object-id space) title
-                                                       (sb-sys:vector-sap octets) 1 cwd tpl)
-                                      (%tab-create handle request (side2-object-id space) title
-                                                   (sb-sys:vector-sap octets) 1 cwd)))))))
-              :template tpl :argv argv)))))
-
-(defun side2-close-tab (tab &optional continuation)
-  "Close TAB. Its terminals keep running, as they do when the side2 window
-closes a tab."
-  (let* ((daemon (side2-object-daemon tab))
-         (endpoint (and daemon (side2-daemon-endpoint daemon))))
-    (if (side2-cl-endpoint-p endpoint)
-        (%cl-close-tab tab continuation)
-        (%send-edit daemon continuation
-                    (lambda (handle request) (%tab-close handle request (side2-object-id tab)))))))
-
-(defun side2-select-tab (tab &optional continuation)
-  "Make TAB the active tab of its Space."
-  (let* ((space (side2-tab-space tab))
-         (daemon (side2-object-daemon tab))
-         (endpoint (and daemon (side2-daemon-endpoint daemon))))
-    (cond ((null space) (%refuse continuation "that tab is in no Space"))
-          ((side2-cl-endpoint-p endpoint) (%cl-select-tab tab continuation))
-          (t (%send-edit daemon continuation
-                         (lambda (handle request)
-                           (%tab-select handle request (side2-object-id space) (side2-object-id tab))))))))
-
 (defun %tab-current-p (tab)
   (eq tab (side2-find-tab (side2-object-daemon tab) (side2-object-id tab))))
-
-(defun side2-update-tab-layout (tab layout &key active-leaf title (pinned :keep) (cwd "")
-                                             template continuation)
-  "Replace TAB's flat shell list with LAYOUT, a flat vector made by
-SIDE2-TAB-LAYOUT, SIDE2-LAYOUT-APPEND or SIDE2-LAYOUT-REMOVE from TAB as it is
-now. ACTIVE-LEAF defaults to the tab's active shell where LAYOUT still has it.
-TITLE and PINNED change those too. CWD is where a new shell restarts.
-CONTINUATION receives the SIDE2-TAB."
-  (let* ((daemon (side2-object-daemon tab))
-         (leaves (and (vectorp layout) (side2-layout-leaves layout)))
-         (active-pane (side2-tab-active-pane tab))
-         (active (or active-leaf
-                     (when active-pane
-                       (let ((origin (%pane-wire-index active-pane)))
-                         (find origin leaves
-                               :key (lambda (index) (layout-node-origin (aref layout index))))))
-                     (first leaves)))
-         (problem (and title (%name-problem title "the tab title")))
-         (tpl (%normalize-template-name template)))
-    (cond ((not (%tab-current-p tab)) (%refuse continuation "that tab is gone"))
-          ((null leaves) (%refuse continuation "that is not a layout side2d accepts"))
-          ((not (member active leaves)) (%refuse continuation "the active shell must be a leaf"))
-          (problem (%refuse continuation problem))
-          (t (let ((octets (%pack-layout layout)) (revision (side2-daemon-workspace-rev daemon)))
-               (sb-sys:with-pinned-objects (octets)
-                 (%send-edit daemon continuation
-                             (lambda (handle request)
-                               (if (and tpl (%tab-tpl-available-p))
-                                   (%tab-update-tpl handle request (side2-object-id tab) revision title
-                                                    (case pinned (:keep -1) ((nil) 0) (t 1))
-                                                    active (sb-sys:vector-sap octets) (length layout)
-                                                    cwd tpl)
-                                   (%tab-update handle request (side2-object-id tab) revision title
-                                                (case pinned (:keep -1) ((nil) 0) (t 1))
-                                                active (sb-sys:vector-sap octets) (length layout)
-                                                cwd))))))))))
 
 (defun %pane-current-p (pane)
   (let ((tab (side2-pane-tab pane)))
@@ -3272,94 +1493,6 @@ no longer be current.")
     (cond ((and ref (plusp (length (side2-pane-cwd ref)))) (side2-pane-cwd ref))
           (space (side2-space-cwd space))
           (t ""))))
-
-(defun side2-add-shell (target &key terminal buffer cwd template argv continuation)
-  "Append a new flat shell (is_split = false) to TARGET (a SIDE2-TAB or
-SIDE2-PANE) and make it the tab's active shell. Uses TerminalCreate + flat
-TabUpdate on :SHIM and tab.add_shell on :CL-SIDE2. CONTINUATION receives the
-updated SIDE2-TAB."
-  (let* ((pane (when (typep target 'side2-pane) target))
-         (tab (typecase target
-                (side2-tab target)
-                (side2-pane (side2-pane-tab target))
-                (otherwise nil)))
-         (daemon (and tab (side2-object-daemon tab)))
-         (endpoint (and daemon (side2-daemon-endpoint daemon)))
-         (tpl (%normalize-template-name template))
-         (use-cwd (if (and (stringp cwd) (plusp (length cwd))) cwd (%tab-cwd tab pane))))
-    (cond ((null tab) (%refuse continuation "select a tab or shell first"))
-          ((not (%tab-current-p tab)) (%refuse continuation "that tab is gone"))
-          ((not (side2-daemon-live-p daemon)) (%refuse continuation "side2d is not connected"))
-          ((side2-cl-endpoint-p endpoint)
-           (%cl-add-shell tab :cwd use-cwd :template tpl :argv argv :continuation continuation))
-          ((not (side2-tab-editable-p tab)) (%refuse continuation "that tab's shell list is damaged"))
-          ((>= (length (side2-tab-nodes tab)) +layout-max-nodes+)
-           (%refuse continuation "that tab is full"))
-          (t (%with-new-leaf
-              daemon use-cwd terminal buffer continuation
-              (lambda (leaf)
-                (if (%tab-current-p tab)
-                    (multiple-value-bind (layout active)
-                        (side2-layout-append (side2-tab-layout tab) leaf)
-                      (if layout
-                          (side2-update-tab-layout tab layout :active-leaf active :cwd use-cwd
-                                                              :template tpl :continuation continuation)
-                          (%refuse continuation "could not append shell to tab")))
-                    (%refuse continuation "the tab changed; try again")))
-              :template tpl :argv argv)))))
-
-(defun side2-close-shell (pane &optional continuation)
-  "Remove shell PANE from its tab's flat shell list. Closing a tab's sole shell
-closes the tab. The shell's terminal keeps running."
-  (let* ((tab (and (typep pane 'side2-pane) (side2-pane-tab pane)))
-         (daemon (and tab (side2-object-daemon tab)))
-         (endpoint (and daemon (side2-daemon-endpoint daemon))))
-    (cond ((not (and (typep pane 'side2-pane) (%pane-current-p pane)))
-           (%refuse continuation "that shell is gone"))
-          ((side2-cl-endpoint-p endpoint)
-           (%cl-close-shell pane continuation))
-          ((not (side2-tab-editable-p tab)) (%refuse continuation "that tab's shell list is damaged"))
-          ((<= (length (side2-tab-nodes tab)) 1) (side2-close-tab tab continuation))
-          (t (multiple-value-bind (layout active)
-                 (side2-layout-remove (side2-tab-layout tab) (side2-pane-index pane)
-                                      (side2-tab-active-leaf tab))
-               (if layout
-                   (side2-update-tab-layout tab layout :active-leaf active
-                                                       :continuation continuation)
-                   (%refuse continuation "that shell cannot be closed")))))))
-
-(defun side2-close-pane (pane &optional continuation)
-  "Remove PANE from its tab's flat shell list (alias for SIDE2-CLOSE-SHELL)."
-  (side2-close-shell pane continuation))
-
-(defun side2-select-shell (target &key (select-tab t) continuation)
-  "Set TARGET (a SIDE2-PANE or SIDE2-TERMINAL) as its tab's active shell
-(active-leaf / active-session-id), and when SELECT-TAB is true also select its
-tab as the Space's active tab. Dispatches to tab.select_shell on :CL-SIDE2 and
-flat TabUpdate (+ TabSelect if needed) on :SHIM."
-  (let* ((pane (typecase target
-                 (side2-pane target)
-                 (side2-terminal (side2-terminal-pane target))
-                 (otherwise nil)))
-         (tab (and pane (side2-pane-tab pane)))
-         (space (and tab (side2-tab-space tab)))
-         (daemon (and tab (side2-object-daemon tab)))
-         (endpoint (and daemon (side2-daemon-endpoint daemon))))
-    (cond ((not (and pane (%pane-current-p pane)))
-           (%refuse continuation "that shell is gone"))
-          ((not (side2-daemon-live-p daemon))
-           (%refuse continuation "side2d is not connected"))
-          ((side2-cl-endpoint-p endpoint)
-           (%cl-select-shell pane :select-tab select-tab :continuation continuation))
-          ((not (side2-tab-editable-p tab))
-           (%refuse continuation "that tab's shell list is damaged"))
-          (t
-           (when (and select-tab space
-                      (not (eql (side2-object-id tab) (side2-space-active-tab-id space))))
-             (side2-select-tab tab))
-           (side2-update-tab-layout tab (side2-tab-layout tab)
-                                    :active-leaf (side2-pane-index pane)
-                                    :continuation continuation)))))
 
 (defun side2-focus-pane (pane &optional continuation)
   "Make PANE its tab's active shell (alias for SIDE2-SELECT-SHELL)."
@@ -3410,8 +1543,8 @@ part, that is safe to give to ssh as one argument."
   "Where side2d listens on a host whose user id is the same as here."
   (let ((runtime (sb-posix:getenv "XDG_RUNTIME_DIR")))
     (if (and runtime (plusp (length runtime)))
-        (format nil "~A/side2/side2d.sock" runtime)
-        (format nil "/run/user/~D/side2/side2d.sock" (sb-posix:getuid)))))
+        (format nil "~A/side2/ws.sock" runtime)
+        (format nil "/run/user/~D/side2/ws.sock" (sb-posix:getuid)))))
 
 (defvar *side2-forward-directory* nil
   "Directory for the local ends of tunnels, or NIL for generix/ under
@@ -3590,6 +1723,14 @@ was disconnected and not forgotten."
   (when (and (not *suppress-side2-host-save*) (side2-hosts-persistence-active-p))
     (ignore-errors (side2-save-remote-hosts))))
 
+(defun %saved-websocket-path (path)
+  ;; Only translate the daemon's old standard name. A custom forwarded
+  ;; socket may point at any WebSocket proxy the user configured.
+  (let ((suffix "/side2/side2d.sock"))
+    (if (and (stringp path) (uiop:string-suffix-p path suffix))
+        (concatenate 'string (subseq path 0 (- (length path) (length suffix))) "/side2/ws.sock")
+        path)))
+
 (defun side2-load-saved-hosts (&optional path &key force)
   "Restore remembered remote Side2 hosts from disk (idempotent unless FORCE is true).
 Hosts saved with :AUTO-CONNECT T reconnect immediately; disconnected hosts stay
@@ -3609,7 +1750,7 @@ listed in SIDE2-REMOTE-HOSTS ready for one-click RECONNECT."
             (dolist (entry (getf data :hosts))
               (let ((host (getf entry :host))
                     (name (or (getf entry :name) (getf entry :host)))
-                    (remote-sock (getf entry :remote-socket))
+                    (remote-sock (%saved-websocket-path (getf entry :remote-socket)))
                     (auto-connect (if (member :auto-connect entry) (getf entry :auto-connect) t)))
                 (when (and (stringp host) (plusp (length host))
                            (stringp name) (plusp (length name))
@@ -3702,10 +1843,7 @@ Also brings back an endpoint that was disconnected. Returns the endpoint."
      (let ((parent (endpoint-fleet-parent endpoint)))
        (when (and parent (side2-fleet-mesh-available-p parent))
          (side2-reconnect-fleet-peer (endpoint-fleet-peer-id endpoint) :endpoint parent)))
-     (let ((handle (endpoint-handle endpoint)))
-       (if handle
-           (%reconnect-now handle)
-           (side2-connect :endpoint endpoint)))
+     (%restart-endpoint endpoint)
      (%touch)
      endpoint)
     (side2-forwarded-endpoint
@@ -3713,10 +1851,7 @@ Also brings back an endpoint that was disconnected. Returns the endpoint."
        (setf (endpoint-tunnel-attempts endpoint) 0)
        (%start-tunnel endpoint)
        (pushnew endpoint *forwarded-endpoints*))
-     (let ((handle (endpoint-handle endpoint)))
-       (if handle
-           (%reconnect-now handle)
-           (side2-connect :endpoint endpoint)))
+     (%restart-endpoint endpoint)
      (%maybe-save-remote-hosts)
      (%touch)
      endpoint)))
@@ -3880,94 +2015,6 @@ Returns the Space when a selection was sent."
     (side2-object (side2-object-daemon target))
     (t nil)))
 
-(defun side2-transcript-find (target &key session-id harness cwd external-session-id continuation)
-  "Locate the agent JSONL transcript for TARGET (a SIDE2-TERMINAL, SIDE2-AGENT,
-SIDE2-DAEMON or SIDE2-ENDPOINT). CONTINUATION receives the :TRANSCRIPT-PATH (or
-error) event plist on the compositor thread. Returns true when queued."
-  (let* ((daemon (%transcript-daemon target))
-         (terminal (typecase target
-                     (side2-terminal target)
-                     (side2-agent (side2-agent-terminal target))
-                     (t nil)))
-         (agent (typecase target
-                  (side2-agent target)
-                  (side2-terminal (side2-terminal-agent target))
-                  (t nil)))
-         (pane (and terminal (side2-terminal-pane terminal)))
-         (sid (or session-id
-                  (and terminal (side2-object-id terminal))
-                  (and agent (side2-object-id agent))
-                  0))
-         (h (or harness
-                (and agent (side2-agent-harness agent))
-                (and pane (side2-pane-harness pane))
-                ""))
-         (d (or cwd (and pane (%pane-cwd pane)) ""))
-         (ext (or external-session-id
-                  (and agent (side2-agent-external-session-id agent))
-                  "")))
-    (cond ((not (side2-transcript-available-p))
-           (%refuse-transcript continuation "restart Generix to load the ABI 5 side2 client library"))
-          ((null daemon)
-           (%refuse-transcript continuation "side2d is not connected"))
-          (t (multiple-value-bind (sent problem)
-                 (%send daemon continuation
-                        (lambda (handle request)
-                          (%transcript-find handle request sid h d ext)))
-               (if sent t (%refuse-transcript continuation problem)))))))
-
-(defun side2-transcript-tail (target path &key (offset 0) (max-bytes 262144) continuation)
-  "Read up to MAX-BYTES of the transcript at PATH starting at byte OFFSET.
-CONTINUATION receives the :TRANSCRIPT-CHUNK event plist."
-  (let ((daemon (%transcript-daemon target)))
-    (cond ((not (side2-transcript-available-p))
-           (%refuse-transcript continuation "restart Generix to load the ABI 5 side2 client library"))
-          ((null daemon)
-           (%refuse-transcript continuation "side2d is not connected"))
-          ((not (and (stringp path) (plusp (length path))))
-           (%refuse-transcript continuation "a transcript path is required"))
-          (t (multiple-value-bind (sent problem)
-                 (%send daemon continuation
-                        (lambda (handle request)
-                          (%transcript-tail handle request path (max 0 offset) (max 1 max-bytes))))
-               (if sent t (%refuse-transcript continuation problem)))))))
-
-(defun side2-transcript-watch (target path &key (offset 0) (max-bytes 262144) continuation)
-  "Subscribe to live incremental updates for the transcript at PATH starting at
-OFFSET. CONTINUATION receives the initial :TRANSCRIPT-UPDATE reply; subsequent
-pushes arrive via *SIDE2-TRANSCRIPT-LISTENER* and SIDE2-REGISTER-TRANSCRIPT-LISTENER."
-  (let ((daemon (%transcript-daemon target)))
-    (cond ((not (side2-transcript-available-p))
-           (%refuse-transcript continuation "restart Generix to load the ABI 5 side2 client library"))
-          ((null daemon)
-           (%refuse-transcript continuation "side2d is not connected"))
-          ((not (and (stringp path) (plusp (length path))))
-           (%refuse-transcript continuation "a transcript path is required"))
-          (t (multiple-value-bind (sent problem)
-                 (%send daemon continuation
-                        (lambda (handle request)
-                          (%transcript-watch handle request path (max 0 offset) (max 1 max-bytes))))
-               (if sent t (%refuse-transcript continuation problem)))))))
-
-(defun side2-transcript-unwatch (target path &optional continuation)
-  "Stop receiving live updates for the transcript at PATH."
-  (let ((daemon (%transcript-daemon target)))
-    (cond ((not (side2-transcript-available-p))
-           (%refuse-transcript continuation "restart Generix to load the ABI 5 side2 client library"))
-          ((null daemon)
-           (%refuse-transcript continuation "side2d is not connected"))
-          ((not (and (stringp path) (plusp (length path))))
-           (%refuse-transcript continuation "a transcript path is required"))
-          (t (multiple-value-bind (sent problem)
-                 (%send daemon continuation
-                        (lambda (handle request)
-                          (%transcript-unwatch handle request path)))
-               (if sent t (%refuse-transcript continuation problem)))))))
-
-;;; ---------------------------------------------------------------------------
-;;; 5g. Protocol Rev 6 ImageFetch & Daemon-Owned FleetMesh
-;;; ---------------------------------------------------------------------------
-
 (defun side2-primary-fleet-endpoint ()
   "Return the first live non-proxied endpoint that negotiated WireCapFleetMesh, or NIL."
   (find-if (lambda (ep)
@@ -3980,76 +2027,6 @@ pushes arrive via *SIDE2-TRANSCRIPT-LISTENER* and SIDE2-REGISTER-TRANSCRIPT-LIST
   "Return the current FleetMesh peer objects reported by ENDPOINT."
   (when endpoint (copy-list (endpoint-fleet-peers endpoint))))
 
-(defun side2-fetch-image (target path &key (cwd "") (max-bytes (* 2 1024 1024)) continuation)
-  "Fetch image bytes at PATH from TARGET's side2d over Protocol Rev 6 ImageFetch.
-CONTINUATION receives the :IMAGE-DATA event plist (:PATH, :MIME-TYPE, :OCTETS,
-:MTIME-MS) or an :ERROR/:DISCONNECTED event on the compositor thread."
-  (let ((daemon (%transcript-daemon target)))
-    (cond ((null daemon)
-           (%refuse-transcript continuation "side2d is not connected"))
-          ((not (side2-image-fetch-available-p daemon))
-           (%refuse-transcript continuation
-                               "side2d does not support ImageFetch (requires protocol revision 6+)"))
-          ((not (and (stringp path) (plusp (length path))))
-           (%refuse-transcript continuation "an image path is required"))
-          (t (multiple-value-bind (sent problem)
-                 (%send daemon continuation
-                        (lambda (handle request)
-                          (%image-fetch handle request path (or cwd "")
-                                        (max 1 (min max-bytes (* 8 1024 1024))))))
-               (if sent t (%refuse-transcript continuation problem)))))))
-
-(defun %fleet-send (endpoint continuation fn)
-  (let* ((ep (or endpoint (side2-primary-fleet-endpoint)))
-         (daemon (and ep (endpoint-daemon ep))))
-    (cond ((null ep)
-           (%refuse-transcript continuation "no FleetMesh-capable side2d is connected"))
-          ((not (side2-fleet-mesh-available-p ep))
-           (%refuse-transcript continuation "side2d does not advertise FleetMesh"))
-          ((null daemon)
-           (%refuse-transcript continuation "side2d is not connected"))
-          (t (multiple-value-bind (sent problem) (%send daemon continuation fn)
-               (if sent t (%refuse-transcript continuation problem)))))))
-
-(defun side2-list-fleet-peers (&optional (endpoint (side2-primary-fleet-endpoint)) continuation)
-  "Request a fresh FleetPeersListing from ENDPOINT."
-  (%fleet-send endpoint continuation
-               (lambda (handle request) (%fleet-peers-list handle request))))
-
-(defun side2-upsert-fleet-peer (id ssh &key label (auto-connect t)
-                                         (endpoint (side2-primary-fleet-endpoint)) continuation)
-  "Register or update a FleetMesh peer on ENDPOINT's side2d via FleetPeerUpsert."
-  (cond ((not (and (stringp id) (plusp (length id))))
-         (%refuse-transcript continuation "a peer id is required"))
-        ((not (valid-ssh-host-p ssh))
-         (%refuse-transcript continuation "that is not a host name ssh accepts"))
-        (t (%fleet-send endpoint continuation
-                        (lambda (handle request)
-                          (%fleet-peer-upsert handle request id (or label id) ssh
-                                              (if auto-connect 1 0)))))))
-
-(defun side2-remove-fleet-peer (id &key (endpoint (side2-primary-fleet-endpoint)) continuation)
-  "Remove FleetMesh peer ID from ENDPOINT's side2d via FleetPeerRemove."
-  (if (not (and (stringp id) (plusp (length id))))
-      (%refuse-transcript continuation "a peer id is required")
-      (%fleet-send endpoint
-                   (lambda (event)
-                     (when (eq (getf event :kind) :ack)
-                       (let ((ep (or endpoint (side2-primary-fleet-endpoint))))
-                         (when ep
-                           (setf (endpoint-fleet-peers ep)
-                                 (remove id (endpoint-fleet-peers ep)
-                                         :key #'fleet-peer-id :test #'string=))
-                           (%sync-fleet-peer-endpoints ep))))
-                     (when continuation (funcall continuation event)))
-                   (lambda (handle request) (%fleet-peer-remove handle request id)))))
-
-(defun side2-reconnect-fleet-peer (id &key (endpoint (side2-primary-fleet-endpoint)) continuation)
-  "Ask ENDPOINT's side2d to reconnect FleetMesh peer ID via FleetPeerReconnect."
-  (if (not (and (stringp id) (plusp (length id))))
-      (%refuse-transcript continuation "a peer id is required")
-      (%fleet-send endpoint continuation
-                   (lambda (handle request) (%fleet-peer-reconnect handle request id)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 6. Presentations, inspection and commands
@@ -4221,7 +2198,7 @@ characters become ?; the canvas fonts draw the rest of Unicode."
   (when (plusp (length (endpoint-message object)))
     (%line pane "DETAIL:  ~A" (endpoint-message object)))
   (%line pane "MODE:    ~A, resize ~A" (endpoint-mode object) (endpoint-resize-policy object))
-  (%line pane "SHIM:    ~{~A ~A~^, ~}" (endpoint-counters object))
+  (%line pane "CLIENT   ~{~A ~A~^, ~}" (endpoint-counters object))
   (pane-divider pane)
   (%link pane (endpoint-daemon object))
   (pane-pill-row
@@ -4471,15 +2448,11 @@ Generix runs for the endpoint is started again first if it is down."
   (when (and (typep endpoint 'side2-forwarded-endpoint) (endpoint-managed-p endpoint)
              (not (%tunnel-alive-p endpoint)))
     (%start-tunnel endpoint))
-  (let ((handle (endpoint-handle endpoint)))
-    (if handle
-        (zerop (%reconnect-now handle))
-        (and (side2-connect :endpoint endpoint) t))))
+  (%restart-endpoint endpoint))
 
 (define-command side2-refresh ((endpoint side2-endpoint)) ()
   "Ask side2d for a fresh read-only snapshot of its workspace and agents."
-  (let ((handle (endpoint-handle endpoint)))
-    (and handle (zerop (%refresh handle)))))
+  (%refresh-endpoint endpoint))
 
 (define-command accept-hunk ((hunk side2-hunk)) ()
   "Apply a proposed hunk to its side2d buffer. The buffer is left modified, not saved."

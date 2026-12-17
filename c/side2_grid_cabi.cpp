@@ -150,7 +150,7 @@ struct ViewDamageSlot {
   uint64_t dirty[kDirtyWords]{};
 };
 
-// Matches gx_term_info in c/side2_shim.cpp (112 bytes) identically.
+// Grid info returned to the Lisp renderer (112 bytes).
 struct GridTermInfo {
   uint32_t state, cols, rows, cursor_x, cursor_y, cursor_visible, cursor_style,
       screen;

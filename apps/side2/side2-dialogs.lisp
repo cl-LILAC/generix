@@ -764,7 +764,7 @@
                            (format nil "Confirm permanent deletion: delete Space '~A' (~D tab~:P) on ~A via SpaceDelete? The Space and ALL of its tabs will be permanently removed."
                                    (side2-space-name sp) nt host)))
                         ((not del-avail)
-                         "Rebuild/restart Generix to load SpaceDelete & TerminalClose support in libgenerix_side2.so.")
+                         "The daemon does not support deleting workspaces.")
                         (t "Select a Shell, Tab, or Space in the sidebar first."))))
           (when status
             (set-text status

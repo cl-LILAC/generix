@@ -11,13 +11,9 @@ SHADER_SO   := $(BUILD_DIR)/libgenerix_shader.so
 FONT_SO     := $(BUILD_DIR)/libgenerix_font.so
 PTY_SO      := $(BUILD_DIR)/libgenerix_pty.so
 TERM_SO     := $(BUILD_DIR)/libgenerix_term.so
-SIDE2_SO    := $(BUILD_DIR)/libgenerix_side2.so
-SIDE2_MOCK_SO := $(BUILD_DIR)/libgenerix_side2_mock.so
 SIDE2_GRID_SO := $(BUILD_DIR)/libgenerix_side2_grid.so
 SIDE2_PAINTER_O := $(BUILD_DIR)/side2_term_painter.o
 SIDE2_GRID_O := $(BUILD_DIR)/side2_grid_cabi.o
-SIDE2_SHIM_O := $(BUILD_DIR)/side2_shim.o
-SIDE2_PROTO_O := $(BUILD_DIR)/side2_protocol.o
 XDG_HDR        := $(BUILD_DIR)/xdg-shell-protocol.h
 XDG_OUTPUT_HDR := $(BUILD_DIR)/xdg-output-unstable-v1-protocol.h
 XDG_OUTPUT_SRC := $(BUILD_DIR)/xdg-output-unstable-v1-protocol.c
@@ -30,16 +26,7 @@ EGL_LIBS          := $(shell pkg-config --libs egl glesv2 2>/dev/null)
 FT_CFLAGS         := $(shell pkg-config --cflags freetype2 2>/dev/null)
 FT_LIBS           := $(shell pkg-config --libs freetype2 2>/dev/null)
 
-# Optional side2d companion client. The wire codec is compiled from a side2d
-# (or legacy side2) checkout, so hosts without one (or without a C++20 compiler)
-# simply skip it unless SIDE2_REQUIRE_NATIVE=1 is set.
-SIDE2_DETECTED_DIR := $(patsubst %/shared/protocol.cpp,%,$(firstword $(wildcard $(CURDIR)/../side2d/shared/protocol.cpp $(HOME)/Repos/lilac/side2d/shared/protocol.cpp $(HOME)/Repos/side2/shared/protocol.cpp)))
-SIDE2_DIR   ?= $(if $(SIDE2_DETECTED_DIR),$(SIDE2_DETECTED_DIR),$(HOME)/Repos/side2)
 CXX         ?= g++
-# -O1 without debug info: the 110-way std::variant codec needs over 2 GiB and
-# minutes of compiler time at -O2 -g, and only carries control-plane traffic.
-SIDE2_CXXFLAGS := -std=c++20 -O1 -fPIC -pthread -fvisibility=hidden -I$(SIDE2_DIR)
-SIDE2_AVAILABLE := $(shell test -f $(SIDE2_DIR)/shared/protocol.cpp && command -v $(CXX) >/dev/null 2>&1 && echo yes)
 CXX_AVAILABLE := $(shell command -v $(CXX) >/dev/null 2>&1 && echo yes)
 CL_SIDE2_DETECTED_DIR := $(patsubst %/cl-side2.asd,%,$(firstword $(wildcard $(CURDIR)/../cl-side2/cl-side2.asd $(HOME)/Repos/lilac/cl-side2/cl-side2.asd)))
 CL_SIDE2_DIR ?= $(CL_SIDE2_DETECTED_DIR)
@@ -62,9 +49,9 @@ TS_CFLAGS    := $(shell pkg-config --cflags tree-sitter 2>/dev/null)
 TS_LIBS      := $(shell pkg-config --libs tree-sitter 2>/dev/null)
 TS_AVAILABLE := $(shell pkg-config --exists tree-sitter 2>/dev/null && echo yes)
 
-.PHONY: all mock wlroots shader font install-fonts pty term side2 side2-mock side2-grid gbc gamepad gbc-mcp-core gbc-test-rom ts test-ide test-side2 test-shader-compiler test-shader-gpu test-shader-desktop test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-gamepad-rewind test-gbc-cdl test-gbc-stage2-cdl test-gbc-power-debug test-gbc-mcp-stdio test-gbc-studio test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-audio test-chroma-studio test-chroma-exprs test-chroma-entities test-chroma-game test-chroma-semantic test-chroma-layer3 test-chroma-wave4-audio-games test-chroma-wave4-hotpatch test-chroma check-wlroots-deps check-font-deps build-container bazzite-build bazzite-rebuild-image bazzite-run-nested bazzite-run-standalone lem-container lem-rebuild-image lem-install test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
+.PHONY: all mock wlroots shader font install-fonts pty term side2 side2-grid gbc gamepad gbc-mcp-core gbc-test-rom ts test-ide test-side2 test-shader-compiler test-shader-gpu test-shader-desktop test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-gamepad-rewind test-gbc-cdl test-gbc-stage2-cdl test-gbc-power-debug test-gbc-mcp-stdio test-gbc-studio test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-audio test-chroma-studio test-chroma-exprs test-chroma-entities test-chroma-game test-chroma-semantic test-chroma-layer3 test-chroma-wave4-audio-games test-chroma-wave4-hotpatch test-chroma check-wlroots-deps check-font-deps build-container bazzite-build bazzite-rebuild-image bazzite-run-nested bazzite-run-standalone lem-container lem-rebuild-image lem-install test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
 
-all: mock wlroots shader font pty term side2 side2-grid gbc gamepad ts
+all: mock wlroots shader font pty term side2 gbc gamepad ts
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -189,29 +176,8 @@ side2-grid:
 	@echo "side2-grid skipped: no $(CXX) available."
 endif
 
-ifeq ($(SIDE2_AVAILABLE),yes)
-side2: $(SIDE2_SO)
-side2-mock: $(SIDE2_MOCK_SO)
-
-$(SIDE2_PROTO_O): $(SIDE2_DIR)/shared/protocol.cpp $(SIDE2_DIR)/shared/protocol.hpp | $(BUILD_DIR)
-	$(CXX) $(SIDE2_CXXFLAGS) -c -o $@.tmp.o $(SIDE2_DIR)/shared/protocol.cpp && mv -f $@.tmp.o $@
-
-$(SIDE2_SHIM_O): c/side2_shim.cpp c/side2_term_painter.hpp $(SIDE2_DIR)/shared/protocol.hpp | $(BUILD_DIR)
-	$(CXX) $(SIDE2_CXXFLAGS) -Wall -Wextra -Werror -c -o $@.tmp $< && mv -f $@.tmp $@
-
-$(SIDE2_SO): $(SIDE2_SHIM_O) $(SIDE2_PAINTER_O) $(SIDE2_PROTO_O)
-	$(CXX) $(LDFLAGS) -o $@.tmp $^ && mv -f $@.tmp $@
-
-$(SIDE2_MOCK_SO): c/side2_mock.cpp $(SIDE2_PROTO_O) | $(BUILD_DIR)
-	$(CXX) $(SIDE2_CXXFLAGS) -Wall -Wextra -Werror $(LDFLAGS) -o $@.tmp c/side2_mock.cpp $(SIDE2_PROTO_O) && mv -f $@.tmp $@
-else
-side2 side2-mock:
-	@if [ "$${SIDE2_REQUIRE_NATIVE:-0}" = "1" ]; then \
-		echo "ERROR: SIDE2_REQUIRE_NATIVE=1 set, but side2 native shim cannot be built (SIDE2_DIR=$(SIDE2_DIR), CXX=$(CXX))." >&2; \
-		exit 1; \
-	fi
-	@echo "side2 client skipped: no side2 checkout at SIDE2_DIR=$(SIDE2_DIR) or no $(CXX). Generix runs without it."
-endif
+side2: side2-grid
+	@test -r "$(CL_SIDE2_DIR)/cl-side2.asd" || { echo "Set CL_SIDE2_DIR to the cl-side2 checkout" >&2; exit 1; }
 
 ifeq ($(GBC_AVAILABLE),yes)
 gbc: $(GBC_SO)
@@ -287,11 +253,13 @@ TEST_SBCL := $(TEST_PREP) && $(TEST_ENV) sbcl --noinform --non-interactive
 test: mock
 	$(TEST_SBCL) --load tests/run-tests.lisp
 
-# Mock-daemon suite, then a headless wlroots screenshot of Mission Control.
-# Both runs skip cleanly on hosts where the side2 shim was not built.
-test-side2: mock wlroots font side2 side2-mock side2-grid
+test-side2: mock font side2
 	$(TEST_SBCL) --load tests/test-side2.lisp
-	$(TEST_PREP) && GENERIX_SIDE2_CAPTURE=1 $(TEST_ENV) sbcl --noinform --non-interactive --load tests/test-side2.lisp
+	$(TEST_PREP) && $(TEST_ENV) python3 tests/side2-integration.py
+
+.PHONY: test-side2-capture
+test-side2-capture: wlroots font side2
+	$(TEST_PREP) && $(TEST_ENV) GENERIX_SIDE2_CAPTURE=1 sbcl --noinform --non-interactive --load tests/test-side2.lisp
 
 test-wlroots: wlroots font
 	$(TEST_SBCL) --load tests/test-wlroots.lisp

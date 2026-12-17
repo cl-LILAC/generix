@@ -884,7 +884,7 @@ every edit with a new one."
 
 (defparameter *repository-files*
   '((:lisp "lisp/syntax-engine.lisp") (:lisp "lisp/editor.lisp") (:lisp "tests/test-helpers.lisp")
-    (:c "c/ts_shim.c") (:c "c/hal_mock.c") (:c "c/hal.h") (:c "c/side2_shim.cpp")
+    (:c "c/ts_shim.c") (:c "c/hal_mock.c") (:c "c/hal.h") (:c "c/side2_grid_cabi.cpp")
     (:markdown "README.md") (:markdown "docs/architecture.md")
     (:shell "scripts/build-container.sh") (:shell "scripts/generix-session.sh")))
 

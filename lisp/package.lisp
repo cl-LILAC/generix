@@ -1097,11 +1097,10 @@
 
 (defpackage #:generix.side2
   (:use #:cl #:generix.protocol #:generix.windows)
-  (:documentation "Passive side2d companion client: shim FFI, interned object model, commands.")
+  (:documentation "Passive side2d companion client: interned object model, commands.")
   (:export
-   ;; Shim and protocol
-   #:load-side2-library #:side2-available-p #:side2-protocol-info #:default-socket-path
-   #:side2-wire-fixture #:side2-decode-frame #:decode-event #:side2-decode-error
+   ;; Client and protocol
+   #:side2-available-p #:side2-protocol-info #:default-socket-path
    ;; Connections
    #:side2-endpoint #:side2-forwarded-endpoint #:endpoint-name #:endpoint-label
    #:endpoint-socket-path #:endpoint-remote-host #:endpoint-remote-socket

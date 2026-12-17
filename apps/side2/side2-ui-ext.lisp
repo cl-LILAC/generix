@@ -775,39 +775,6 @@ transcripts with model metadata, thinking, inline images, tool args, mini-diffs,
         (if (and (stringp message) (plusp (length message))) message fallback))
   (refresh-chat-ui app))
 
-(defun %chat-rewatch-at-eof (app daemon path tok offset)
-  "Re-subscribe TranscriptWatch at OFFSET so live daemon pushes stream from EOF."
-  (when (and (%chat-watch-active-p app tok) (side2-daemon-live-p daemon))
-    (side2-transcript-watch
-     daemon path :offset (max 0 offset) :max-bytes *chat-tail-chunk-bytes*
-     :continuation
-     (lambda (ev)
-       (when (%chat-watch-active-p app tok)
-         (case (getf ev :kind)
-           (:error
-            (%chat-surface-error app (getf ev :message) "Could not watch transcript"))
-           (:transcript-update
-            (ingest-chat-transcript-chunk app ev :allow-truncate nil))))))))
-
-(defun %chat-catchup-tail (app daemon path tok cur-offset remaining)
-  "Chain TranscriptTail up to REMAINING chunks to reach EOF, then re-watch at EOF."
-  (when (and (%chat-watch-active-p app tok) (side2-daemon-live-p daemon))
-    (side2-transcript-tail
-     daemon path :offset (max 0 cur-offset) :max-bytes *chat-tail-chunk-bytes*
-     :continuation
-     (lambda (cev)
-       (when (%chat-watch-active-p app tok)
-         (case (getf cev :kind)
-           (:error
-            (%chat-surface-error app (getf cev :message) "Could not read transcript"))
-           (:transcript-chunk
-            (ingest-chat-transcript-chunk app cev :allow-truncate nil)
-            (let ((next-off (or (getf cev :next-offset) cur-offset))
-                  (fsize (or (getf cev :file-size) 0)))
-              (if (and (> fsize next-off) (> next-off cur-offset) (> remaining 1))
-                  (%chat-catchup-tail app daemon path tok next-off (1- remaining))
-                  (%chat-rewatch-at-eof app daemon path tok next-off))))))))))
-
 (defun %sync-chat-watch-ext (app)
   "Ensure the active terminal's transcript watch matches (TERM-VIEW-MODE APP) and tab visibility,
 with error surfacing and large-transcript backfill / tail-skip catch-up."
@@ -829,97 +796,24 @@ with error surfacing and large-transcript backfill / tail-skip catch-up."
          (setf (chat-watch-terminal app) terminal
                (chat-watch-daemon app) daemon)
          (clear-chat-messages app)
-         (cond
-           ((side2-transcript-stream-available-p daemon)
-            (setf (chat-status-text app) "TranscriptStream (side2.v2)")
-            (let ((cached (side2-terminal-transcript-entries terminal)))
-              (when (and cached (fboundp 'apply-transcript-stream-entries))
-                (funcall 'apply-transcript-stream-entries app cached)))
-            (refresh-chat-ui app)
-            (side2-register-transcript-stream-listener
-             app
-             (lambda (ep ev)
-               (when (and (%chat-watch-active-p app tok)
-                          (eq ep (side2-daemon-endpoint daemon))
-                          (eql (getf ev :session-id) (side2-object-id terminal))
-                          (fboundp 'apply-transcript-stream-entries))
-                 (funcall 'apply-transcript-stream-entries app (getf ev :entries)))))
-            (side2-transcript-subscribe terminal))
-           ((not (side2-transcript-available-p))
-            (setf (chat-status-text app)
-                  "Transcript streaming requires ABI 5 side2 shim — switch to PTY or rebuild libgenerix_side2.so")
-            (refresh-chat-ui app))
-           (t
-            (setf (chat-status-text app) "Finding agent transcript...")
-            (refresh-chat-ui app)
-            (side2-transcript-find
-             terminal
-             :continuation
-             (lambda (event)
-               (when (%chat-watch-active-p app tok)
-                 (cond
-                   ((eq (getf event :kind) :error)
-                    (setf (chat-watch-path app) nil)
-                    (%chat-surface-error app (getf event :message) "Could not find transcript"))
-                   ((and (eq (getf event :kind) :transcript-path)
-                         (stringp (getf event :path))
-                         (plusp (length (getf event :path))))
-                    (let ((path (getf event :path)))
-                      (setf (chat-watch-path app) path
-                            (chat-watch-offset app) 0
-                            (chat-status-text app)
-                            (format nil "Transcript: ~A" (file-namestring path)))
-                      (side2-register-transcript-listener
-                       app (lambda (ep ev) (on-chat-transcript-update app ep ev)))
-                      (side2-transcript-watch
-                       daemon path :offset 0 :max-bytes *chat-tail-chunk-bytes*
-                       :continuation
-                       (lambda (ev)
-                         (when (%chat-watch-active-p app tok)
-                           (case (getf ev :kind)
-                             (:error
-                              (%chat-surface-error app (getf ev :message)
-                                                   "Could not watch transcript"))
-                             (:transcript-update
-                              (let ((fsize (or (getf ev :file-size) 0))
-                                    (next-off (or (getf ev :next-offset) 0)))
-                                (cond
-                                  ((> (- fsize next-off) *chat-skip-threshold-bytes*)
-                                   ;; Huge transcript: jump straight to the last 256 KiB.
-                                   (let ((skip-off (max 0 (- fsize *chat-tail-chunk-bytes*))))
-                                     (clear-chat-messages app)
-                                     (setf (chat-watch-offset app) skip-off)
-                                     (side2-transcript-tail
-                                      daemon path :offset skip-off
-                                                  :max-bytes *chat-tail-chunk-bytes*
-                                      :continuation
-                                      (lambda (cev)
-                                        (when (%chat-watch-active-p app tok)
-                                          (case (getf cev :kind)
-                                            (:error
-                                             (%chat-surface-error app (getf cev :message)
-                                                                  "Could not tail transcript"))
-                                            (:transcript-chunk
-                                             (ingest-chat-transcript-chunk
-                                              app cev :drop-first-line (plusp skip-off)
-                                                      :allow-truncate nil)
-                                             (%chat-rewatch-at-eof
-                                              app daemon path tok
-                                              (or (getf cev :next-offset)
-                                                  (chat-watch-offset app))))))))))
-                                  ((and (> fsize next-off) (plusp next-off))
-                                   ;; Medium-large transcript: ingest first chunk then chain tails.
-                                   (ingest-chat-transcript-chunk app ev :allow-truncate nil)
-                                   (%chat-catchup-tail
-                                    app daemon path tok next-off *chat-max-catchup-chunks*))
-                                  (t
-                                   (ingest-chat-transcript-chunk app ev)))))))))
-                      (refresh-chat-ui app)))
-                   (t
-                    (setf (chat-watch-path app) nil
-                          (chat-status-text app)
-                          "No agent transcript for this shell — switch to PTY or type below to send input")
-                    (refresh-chat-ui app))))))))))
+         (setf (chat-status-text app) "Transcript")
+         (let ((cached (side2-terminal-transcript-entries terminal)))
+           (when (and cached (fboundp 'apply-transcript-stream-entries))
+             (funcall 'apply-transcript-stream-entries app cached)))
+         (refresh-chat-ui app)
+         (side2-register-transcript-stream-listener
+          app
+          (lambda (ep ev)
+            (when (and (%chat-watch-active-p app tok)
+                       (eq ep (side2-daemon-endpoint daemon))
+                       (eql (getf ev :session-id) (side2-object-id terminal))
+                       (fboundp 'apply-transcript-stream-entries))
+              (funcall 'apply-transcript-stream-entries app (getf ev :entries)))))
+         (side2-transcript-subscribe
+          terminal :continuation
+          (lambda (event)
+            (when (and (%chat-watch-active-p app tok) (eq (getf event :kind) :error))
+              (%chat-surface-error app (getf event :message) "No transcript for this shell"))))))
       (t
        (refresh-chat-prompt-bar app)))))
 
@@ -2449,9 +2343,8 @@ followed by tabs, spaces, and fleet hosts."
                                           "SHELL"))
                                (default-id (format nil "~A #~D" harness (side2-object-id term)))
                                (disp-name (terminal-name term))
-                               (cwd (or (and (fboundp 'side2-terminal-cwd)
-                                             (ignore-errors (side2-terminal-cwd term)))
-                                        ""))
+                               (cwd (let ((pane (side2-terminal-pane term)))
+                                      (if pane (side2-pane-cwd pane) "")))
                                (dot (side2-node-status-dot term))
                                (prio (%finder-status-priority dot))
                                (st-word (%finder-status-word dot))

@@ -26,6 +26,21 @@ A Symbolics Genera × Motif/CDE-inspired, deeply dynamic desktop environment bui
 
 ## Building & Testing
 
+Generix loads `cl-side2` through ASDF. Place the checkout in `../cl-side2` or set
+`CL_SIDE2_DIR` to its absolute path before starting SBCL. Workbench connects to
+`side2d` over `side2.v2` at `$XDG_RUNTIME_DIR/side2/ws.sock` by default.
+Use `SIDE2_WS_SOCKET` for a custom path. The desktop operations for layout
+edits, review and fleet management require a daemon advertising `desktop`
+in its welcome message. Update the daemon and shared client before restarting
+Workbench in a fresh Lisp image.
+
+`make side2` checks the Lisp dependency and builds the native grid and painter
+when a C++ compiler is available. All communication uses the shared Lisp client.
+`make test-side2` runs the offline suite and exercises two disposable daemons
+when `../side2d/build/side2d` exists. Pass `SIDE2D=/absolute/path/to/side2d` to
+require integration coverage. `make test-side2-capture` uses headless wlroots
+and writes `build/side2-workbench.png`.
+
 ```bash
 make test           # C11 mock Tier 0 shim + 18 SBCL unit/arena/circuit-breaker tests
 make test-wlroots   # Real wlroots 0.20 headless compositor + 2 Alacritty clients + HUD + PNG capture
