@@ -15,6 +15,43 @@
 (defvar *applications* (make-hash-table :test #'eq))
 (defvar *keymaps* (make-hash-table :test #'eq))
 
+(defvar *command-aliases* (make-hash-table :test #'eq))
+(defvar *setting-aliases* (make-hash-table :test #'eq))
+
+(defvar *keymap-generation* 0
+  "Fixnum revision of the live keymaps, defaults and command aliases.")
+(defvar *where-is-cache* (make-hash-table :test #'eq))
+
+(defun %keymaps-changed ()
+  (clrhash *where-is-cache*)
+  (setf *keymap-generation* (if (= *keymap-generation* most-positive-fixnum)
+                               0 (1+ *keymap-generation*))))
+
+(defun %resolve-name (name aliases)
+  (loop for next = (gethash name aliases)
+        while next do (setf name next)
+        finally (return name)))
+
+(defun %register-alias (old new aliases registry)
+  (check-type old (and symbol (not null)))
+  (check-type new (and symbol (not null)))
+  (let ((target (%resolve-name new aliases)))
+    (when (or (eq old target) (gethash old registry))
+      (error "Alias ~S would create a cycle or hide an existing definition." old))
+    (unless (gethash target registry)
+      (error "Unknown alias target: ~S" new)))
+  (setf (gethash old aliases) new)
+  (when (eq aliases *command-aliases*) (%keymaps-changed))
+  old)
+
+(defmacro define-command-alias (old new)
+  "Accept OLD as a non-enumerated name for the existing command NEW."
+  `(%register-alias ',old ',new *command-aliases* *commands*))
+
+(defmacro define-setting-alias (old new)
+  "Accept OLD as a non-enumerated name for the existing setting NEW."
+  `(%register-alias ',old ',new *setting-aliases* *settings*))
+
 (defclass protocol-descriptor ()
   ((name :initarg :name :reader protocol-name)
    (documentation :initarg :documentation :reader protocol-documentation)
@@ -154,6 +191,7 @@
          (presentation-subtypep (presentation-type-supertype desc) super))))))
 
 (defun %register-command (name doc arg-specs keybinding-hint fn source-path)
+  (when (remhash name *command-aliases*) (%keymaps-changed))
   (setf (gethash name *commands*)
         (make-instance 'command-descriptor
                        :name name
@@ -181,7 +219,7 @@ TYPED-ARGS is a list of (VAR PRESENTATION-TYPE)."
        ',name)))
 
 (defun find-command (name)
-  (gethash name *commands*))
+  (gethash (%resolve-name name *command-aliases*) *commands*))
 
 (defun list-commands ()
   (loop for desc being the hash-values of *commands* collect desc))
@@ -209,6 +247,7 @@ TYPED-ARGS is a list of (VAR PRESENTATION-TYPE)."
 ;;; ---------------------------------------------------------------------------
 
 (defun %register-setting (name value-type default-value doc source-path)
+  (remhash name *setting-aliases*)
   (let ((existing (gethash name *settings*)))
     (if existing
         (setf (slot-value existing 'value-type) value-type
@@ -235,7 +274,7 @@ TYPED-ARGS is a list of (VAR PRESENTATION-TYPE)."
      ',name))
 
 (defun find-setting (name)
-  (gethash name *settings*))
+  (gethash (%resolve-name name *setting-aliases*) *settings*))
 
 (defun list-settings ()
   (loop for desc being the hash-values of *settings* collect desc))
@@ -263,10 +302,10 @@ TYPED-ARGS is a list of (VAR PRESENTATION-TYPE)."
     (setf (%setting-value desc) new-val
           (%setting-modified-by desc) by)
     (dolist (obs (%setting-observers desc))
-      (ignore-errors (funcall (%observer-fn obs) name new-val)))
+      (ignore-errors (funcall (%observer-fn obs) (setting-name desc) new-val)))
     (when (and (functionp *setting-change-hook*)
                (not (member by '(:config :default))))
-      (ignore-errors (funcall *setting-change-hook* name new-val by)))
+      (ignore-errors (funcall *setting-change-hook* (setting-name desc) new-val by)))
     new-val))
 
 (defun register-setting-observer (name fn &key key)
@@ -339,6 +378,7 @@ CONSTRUCTOR-BODY should return an application object implementing APPLICATION-PR
   ((name :initarg :name :reader keymap-name)
    (documentation :initarg :documentation :reader keymap-documentation)
    (bindings :initform (make-hash-table :test #'equal) :reader keymap-bindings)
+   (overrides :initform (make-hash-table :test #'equal) :reader %keymap-overrides)
    (fast-bindings :initform (make-hash-table :test #'eql) :accessor %keymap-fast-bindings)
    (default-bindings :initform (make-hash-table :test #'equal) :reader keymap-default-bindings)
    (source-location :initarg :source-location :reader keymap-source-location)))
@@ -399,14 +439,17 @@ MODS is an integer modifier bitmask (or :ANY). KEYSYM is an XKB keysym integer o
                 (or (find-keymap keymap)
                     (error "Unknown keymap: ~S" keymap))))
         (ks (if (characterp keysym) (char-code keysym) keysym)))
-    (let ((val (cons command arg)))
-      (setf (gethash (cons mods ks) (keymap-bindings km)) val)
+    (let ((val (cons command arg))
+          (key (cons mods ks)))
+      (setf (gethash key (%keymap-overrides km)) t
+            (gethash key (keymap-bindings km)) val)
       (let ((pk (%pack-key-chord mods ks)))
         (when pk
           (let ((fast (if (slot-boundp km 'fast-bindings)
                           (%keymap-fast-bindings km)
                           (%rebuild-fast-bindings km))))
             (setf (gethash pk fast) val)))))
+    (%keymaps-changed)
     km))
 
 (defun bind-prefix (keymap mods keysym sub-keymap)
@@ -423,7 +466,10 @@ MODS is an integer modifier bitmask (or :ANY). KEYSYM is an XKB keysym integer o
       (let ((pk (%pack-key-chord mods ks)))
         (when (and pk (slot-boundp km 'fast-bindings))
           (remhash pk (%keymap-fast-bindings km))))
-      (remhash (cons mods ks) (keymap-bindings km)))))
+      (let ((key (cons mods ks)))
+        (setf (gethash key (%keymap-overrides km)) t)
+        (prog1 (remhash key (keymap-bindings km))
+          (%keymaps-changed))))))
 
 (defvar *media-command-fn* nil
   "Optional global media dispatch hook (ACTION) receiving :play-pause, :pause, :stop, :next, or :prev.")
@@ -459,6 +505,18 @@ MODS is an integer modifier bitmask (or :ANY). KEYSYM is an XKB keysym integer o
               (#xFF56 "PgDn")
               (#xFF57 "End")
               (#xFFFF "Del")
+              (#xFFBE "F1")
+              (#xFFBF "F2")
+              (#xFFC0 "F3")
+              (#xFFC1 "F4")
+              (#xFFC2 "F5")
+              (#xFFC3 "F6")
+              (#xFFC4 "F7")
+              (#xFFC5 "F8")
+              (#xFFC6 "F9")
+              (#xFFC7 "F10")
+              (#xFFC8 "F11")
+              (#xFFC9 "F12")
               (#x1008FF11 "XF86AudioLowerVolume")
               (#x1008FF12 "XF86AudioMute")
               (#x1008FF13 "XF86AudioRaiseVolume")
@@ -474,6 +532,73 @@ MODS is an integer modifier bitmask (or :ANY). KEYSYM is an XKB keysym integer o
       (push key-name parts)
       (format nil "~{~A~^+~}" (nreverse parts)))))
 
+(defun %ordered-keymaps ()
+  (let* ((global (find-keymap :global-wm))
+         (maps (sort (remove global (list-keymaps)) #'string<
+                     :key (lambda (km)
+                            (let ((name (keymap-name km)))
+                              (format nil "~A::~A"
+                                      (when (symbol-package name)
+                                        (package-name (symbol-package name)))
+                                      (symbol-name name)))))))
+    (if global (cons global maps) maps)))
+
+(defun %chord-before-p (a b)
+  (let ((ma (second a)) (mb (second b)))
+    (cond ((eql ma mb) (< (third a) (third b)))
+          ((eq ma :any) nil)
+          ((eq mb :any) t)
+          (t (< ma mb)))))
+
+(defun %where-is-rows (command arg supplied-p keymaps defaults-p)
+  (let ((preferred nil) (others nil))
+    (dolist (map keymaps)
+      (let ((km (if (typep map 'keymap-descriptor) map (find-keymap map))))
+        (when km
+          (let ((matches nil) (fallback nil))
+            (maphash
+             (lambda (key binding)
+               (when (eq command (%resolve-name (car binding) *command-aliases*))
+                 (let ((row (list (keymap-name km) (car key) (cdr key))))
+                   (cond ((equal arg (cdr binding)) (push row matches))
+                         ((not supplied-p) (push row fallback))))))
+             (if defaults-p (keymap-default-bindings km) (keymap-bindings km)))
+            (setf preferred (nconc preferred (sort matches #'%chord-before-p))
+                  others (nconc others (sort fallback #'%chord-before-p)))))))
+    (nconc preferred others)))
+
+(defstruct where-is-result arg supplied-p maps defaults-p rows chord)
+
+(defun %where-is (command arg supplied-p maps defaults-p)
+  ;; Avoid allocating a composite key on every render, including for misses.
+  (let ((name (%resolve-name command *command-aliases*)))
+    (dolist (entry (gethash name *where-is-cache*))
+      (when (and (eq supplied-p (where-is-result-supplied-p entry))
+                 (eq defaults-p (where-is-result-defaults-p entry))
+                 (equal arg (where-is-result-arg entry))
+                 (equal maps (where-is-result-maps entry)))
+        (return-from %where-is entry)))
+    (let* ((rows (%where-is-rows name arg supplied-p
+                                 (if (eq maps :all) (%ordered-keymaps) maps) defaults-p))
+           (first (car rows))
+           (entry (make-where-is-result
+                   :arg arg :supplied-p supplied-p :maps maps :defaults-p defaults-p
+                   :rows rows :chord (when first (format-key-chord (second first) (third first))))))
+      (push entry (gethash name *where-is-cache*))
+      entry)))
+
+(defun where-is (command &key (arg nil supplied-p) (keymaps :all) defaults-p)
+  "Return shared read-only (KEYMAP-NAME MODS KEYSYM) rows for COMMAND.
+Explicit ARG restricts results to EQUAL arguments. Omission prefers NIL then
+includes all other arguments. KEYMAPS lists names or descriptors in priority
+order (default :ALL, global WM first). Within each map order by modifiers
+(:ANY last), then keysym. DEFAULTS-P ignores live overrides."
+  (where-is-result-rows (%where-is command arg supplied-p keymaps defaults-p)))
+
+(defun where-is-chord (command &key (arg nil supplied-p) (keymaps :all) defaults-p)
+  "Return the cached read-only chord string of the first WHERE-IS row, or NIL."
+  (where-is-result-chord (%where-is command arg supplied-p keymaps defaults-p)))
+
 (defun lookup-key (keymap mods keysym)
   "Look up (MODS, KEYSYM) in KEYMAP. Checks exact (MODS . KEYSYM) first, then (:ANY . KEYSYM).
 Returns (VALUES COMMAND ARG FOUND-P). Prefix chords return (VALUES :PREFIX SUB-KEYMAP T)."
@@ -488,39 +613,61 @@ Returns (VALUES COMMAND ARG FOUND-P). Prefix chords return (VALUES :PREFIX SUB-K
                             (%rebuild-fast-bindings km))))
               (multiple-value-bind (entry hit) (gethash pk fast)
                 (if hit
-                    (values (car entry) (cdr entry) t)
+                    (values (%resolve-name (car entry) *command-aliases*) (cdr entry) t)
                     (let ((any-pk (%pack-key-chord :any keysym)))
                       (if any-pk
                           (multiple-value-bind (any-entry any-hit) (gethash any-pk fast)
                             (if any-hit
-                                (values (car any-entry) (cdr any-entry) t)
+                                (values (%resolve-name (car any-entry) *command-aliases*) (cdr any-entry) t)
                                 (values nil nil nil)))
                           (values nil nil nil))))))
             (let ((tbl (keymap-bindings km)))
               (multiple-value-bind (entry hit) (gethash (cons mods keysym) tbl)
                 (if hit
-                    (values (car entry) (cdr entry) t)
+                    (values (%resolve-name (car entry) *command-aliases*) (cdr entry) t)
                     (multiple-value-bind (any-entry any-hit) (gethash (cons :any keysym) tbl)
                       (if any-hit
-                          (values (car any-entry) (cdr any-entry) t)
+                          (values (%resolve-name (car any-entry) *command-aliases*) (cdr any-entry) t)
                           (values nil nil nil)))))))))))
 
+(defun %install-defaults (km defaults)
+  ;; Infer edits on instances created before the overrides slot existed.
+  ;; An explicit unbind remains an override even if a default disappears
+  ;; for a generation and is then restored.
+  (let ((live (keymap-bindings km))
+        (previous (keymap-default-bindings km))
+        (overrides (%keymap-overrides km)))
+    (maphash (lambda (key value)
+               (unless (gethash key overrides)
+                 (if (equal value (gethash key live))
+                     (remhash key live)
+                     (setf (gethash key overrides) t))))
+             previous)
+    (clrhash previous)
+    (maphash (lambda (key value)
+               (setf (gethash key previous) value)
+               (unless (or (gethash key overrides) (gethash key live))
+                 (setf (gethash key live) (cons (car value) (cdr value)))))
+             defaults)
+    (%rebuild-fast-bindings km)
+    (%keymaps-changed)
+    km))
+
 (defmacro define-keymap (name docstring &body bindings)
-  "Define a live, introspectable keymap with initial (MODS KEYSYM COMMAND &OPTIONAL ARG) entries.
-Use :PREFIX as COMMAND with a sub-keymap name as ARG for multi-key prefix chords (e.g. C-c, C-x)."
+  "Replace the named keymap defaults, retaining live edits. Entries are (MODS KEYSYM COMMAND &OPTIONAL ARG).
+Use :PREFIX as COMMAND with a sub-keymap name as ARG for multi-key prefix chords."
   (check-type name symbol)
   (check-type docstring string)
-  `(let ((km (%register-keymap ',name ,docstring ',(current-source-pathname))))
-     (clrhash (keymap-default-bindings km))
-     ,@(mapcar (lambda (b)
-                 (destructuring-bind (mods keysym cmd &optional arg) b
-                   `(progn
-                      (bind-key km ,mods ,keysym ',cmd ,arg)
-                      (setf (gethash (cons ,mods (if (characterp ,keysym) (char-code ,keysym) ,keysym))
-                                     (keymap-default-bindings km))
-                            (cons ',cmd ,arg)))))
-               bindings)
-     km))
+  (let ((defaults (gensym "DEFAULTS")))
+    `(let ((,defaults (make-hash-table :test #'equal)))
+       ,@(loop for binding in bindings collect
+               (destructuring-bind (mods keysym cmd &optional arg) binding
+                 `(setf (gethash (cons ,mods (let ((ks ,keysym))
+                                                (if (characterp ks) (char-code ks) ks)))
+                                 ,defaults)
+                        (cons ',cmd ,arg))))
+       (%install-defaults (%register-keymap ',name ,docstring ',(current-source-pathname))
+                          ,defaults))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Open CLOS Presentation & Inspection Generics (No Closed CONDs!)
