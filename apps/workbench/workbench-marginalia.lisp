@@ -142,7 +142,7 @@
              (setf h (%marg-mix-fixnum h (the fixnum (ed:buffer-cursor-line buf))))
              (setf h (%marg-mix-fixnum h (the fixnum (ed:buffer-cursor-col buf))))
              (setf h (%marg-mix-fixnum h (+ (if (ed:buffer-modified-p buf) 1 0)
-                                            (if (eq (run-target app) :live) 2 0))))
+                                            (if (eq (effective-run-target app) :live) 2 0))))
              (values h buf nil))
            (values 0 nil nil))))
     (:notes
@@ -534,7 +534,7 @@
                                    (ed:buffer-cursor-col buf)
                                    (length (ed:buffer-lines buf))
                                    (ed:buffer-package-name buf)
-                                   (if (eq (run-target app) :live) "LIVE" "SANDBOX")))
+                                   (if (eq (effective-run-target app) :live) "LIVE" "SANDBOX")))
                  (file-card
                    (%make-marginalia-card
                     "BUFFER & FILE"

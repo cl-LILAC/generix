@@ -261,12 +261,25 @@
                        (eq buf (tour:lesson-buffer lesson))
                        (equal (ed:buffer-text buf) (tour:card-source card))))))
              (:functions
+              (check "Direct submission cannot send a sandbox lesson to LIVE"
+                (handler-case (progn (tour:submit-lesson-source lesson "42" :live "CL-USER") nil)
+                  (error () t)))
               (result (tour:run-lesson lesson))
               (ed:buffer-replace-text buf "(not (null (fboundp 'square)))")
               (check "Sandbox Revert discards definitions and preserves edited source"
                 (and (equal "T" (result (tour:run-lesson lesson)))
                      (eq :sandbox (tour:revert-lesson lesson))
-                     (equal "NIL" (result (tour:run-lesson lesson))))))
+                     (equal "NIL" (result (tour:run-lesson lesson)))))
+              (check "A fresh Tour sandbox can run the Handbook circuit breaker example"
+                (equal "(42 T)"
+                       (result
+                        (tour:submit-lesson-source
+                         lesson
+                         "(let ((hook (generix.isolation:make-guarded-hook :demo (lambda (a b) (+ a b)))))
+                            (generix.isolation:update-guarded-hook hook (lambda (a b) (error \"boom ~A ~A\" a b)))
+                            (list (generix.isolation:invoke-guarded-hook-2 hook 20 22)
+                                  (generix.isolation:guarded-hook-tripped-p hook)))"
+                         :sandbox "CL-USER")))))
              (:objects
               (check "Live Tour object can be inspected by identity"
                 (eq (result (tour:run-lesson lesson))

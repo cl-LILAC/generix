@@ -1578,14 +1578,9 @@ One column stays free for the cursor after the last character of a row."
       ;; The SLIME chords of a host that keeps them: C-c C-c, C-c C-k and C-c C-p.
       ((:sandbox-eval-form :sandbox-eval-buffer :promote-pending)
        (cond ((not (eq view (workbench-code app))) (status app "Notes are not evaluated"))
-             ((eq action :promote-pending)
-              ;; Promoting is evaluating the form in the live image, this once.
-              (let ((target (run-target app)))
-                (setf (run-target app) :live)
-                (unwind-protect (workbench-evaluate app :form)
-                  (setf (run-target app) target)
-                  (update-header app))))
-             (t (workbench-evaluate app (if (eq action :sandbox-eval-buffer) :buffer :form))))
+             ((eq action :promote-pending) (workbench-evaluate app :form :live))
+             (t (workbench-evaluate app (if (eq action :sandbox-eval-buffer) :buffer :form)
+                                    :sandbox)))
        t))))
 
 (defmethod ed:editor-ex-command ((view ui-code-view) command argument window engine)
@@ -2034,11 +2029,25 @@ One column stays free for the cursor after the last character of a row."
           (refresh-buffer-list app)
           (ui-invalidate view))))))
 
+(defun buffer-lesson (app buffer)
+  (cdr (find buffer (lessons app) :key (lambda (pair) (tour:lesson-buffer (cdr pair))))))
+
+(defun fixed-lesson-target (app)
+  ;; A lesson can constrain this buffer, but never change the editor preference.
+  (let* ((view (workbench-code app))
+         (lesson (and (slot-boundp view 'buffer) (buffer-lesson app (code-buffer view))))
+         (targets (and lesson (tour:card-targets (tour:lesson-card lesson)))))
+    (unless (cdr targets) (car targets))))
+
+(defun effective-run-target (app)
+  (or (fixed-lesson-target app) (run-target app)))
+
 (defun update-header (app)
   (let ((view (workbench-code app)))
     (when (slot-boundp view 'buffer)
       (let ((b (code-buffer view)))
-        (setf (ui-label-text (widget app :target)) (if (eq (run-target app) :live) "LIVE" "SANDBOX")
+        (setf (ui-enabled-p (widget app :target)) (null (fixed-lesson-target app))
+              (ui-label-text (widget app :target)) (if (eq (effective-run-target app) :live) "LIVE" "SANDBOX")
               (ui-label-text (widget app :package)) (format nil "Package  ~A" (ed:buffer-package-name b))
               (ui-label-text (widget app :document-name)) (buffer-display-name b))
         (refresh-file-indicator app)))))
@@ -2082,8 +2091,11 @@ One column stays free for the cursor after the last character of a row."
   (%trim-documents-lru app buffer)
   (refresh-buffer-list app))
 
-(defun buffer-lesson (app buffer)
-  (cdr (find buffer (lessons app) :key (lambda (pair) (tour:lesson-buffer (cdr pair))))))
+(defun toggle-eval-target (app)
+  (unless (fixed-lesson-target app)
+    (setf (run-target app) (if (eq (run-target app) :sandbox) :live :sandbox))
+    (update-header app))
+  (status app (format nil "Eval target: ~A" (effective-run-target app))))
 
 (defun show-lesson (app lesson)
   "A lesson buffer brings its prompt and Run buttons with it; other buffers hide them."
@@ -2128,7 +2140,6 @@ One column stays free for the cursor after the last character of a row."
 (defun select-card (app card)
   (let ((lesson (or (cdr (assoc card (lessons app)))
                     (cdar (push (cons card (tour:open-lesson card)) (lessons app))))))
-    (setf (run-target app) (tour:card-target card))
     (select-buffer app (tour:lesson-buffer lesson))
     lesson))
 
@@ -2145,12 +2156,15 @@ One column stays free for the cursor after the last character of a row."
   (status app (format nil "~A running" (ev:job-target job)))
   job)
 
-(defun workbench-evaluate (app scope)
+(defun workbench-evaluate (app scope &optional (target (effective-run-target app)))
   "Submit the form at point or the whole buffer to the selected evaluation target."
   (when (active-job app) (status app "Evaluation in progress") (return-from workbench-evaluate nil))
   (let* ((b (code-buffer (workbench-code app))) (pkg (ed::%detect-buffer-package (ed:buffer-lines b)))
-         (lesson (find b (lessons app) :key (lambda (pair) (tour:lesson-buffer (cdr pair)))))
-         (owner (if lesson (tour:lesson-evaluator (cdr lesson)) (evaluator app))))
+         (lesson (buffer-lesson app b))
+         (owner (if lesson (tour:lesson-evaluator lesson) (evaluator app))))
+    (when (and lesson (not (member target (tour:card-targets (tour:lesson-card lesson)))))
+      (status app (format nil "This lesson only runs in ~A" (tour:card-target (tour:lesson-card lesson))))
+      (return-from workbench-evaluate nil))
     (setf (ed:buffer-package-name b) pkg)
     (update-header app)
     (multiple-value-bind (text start end)
@@ -2159,8 +2173,8 @@ One column stays free for the cursor after the last character of a row."
           (:buffer (values (ed:buffer-text b) 0 (1- (length (ed:buffer-lines b))))))
       (if text
           (prog1 (start-job app (if lesson
-                                    (tour:submit-lesson-source (cdr lesson) text (run-target app) pkg)
-                                    (ev:submit-evaluation owner text :target (run-target app) :package pkg
+                                    (tour:submit-lesson-source lesson text target pkg)
+                                    (ev:submit-evaluation owner text :target target :package pkg
                                                           :revision (ed:buffer-revision b)))
                             owner b end text)
             ;; The submitted lines glow and the Front Panel's lambda light pulses.
@@ -2170,7 +2184,6 @@ One column stays free for the cursor after the last character of a row."
 (defun run-card (app target)
   (when (active-job app) (status app "Evaluation in progress") (return-from run-card nil))
   (let* ((lesson (selected-lesson app)) (b (tour:lesson-buffer lesson)))
-    (setf (run-target app) target)
     (select-buffer app b)
     (prog1 (start-job app (tour:run-lesson lesson :target target) (tour:lesson-evaluator lesson)
                       b (1- (length (ed:buffer-lines b))) (ed:buffer-text b))
@@ -2934,9 +2947,7 @@ When SWITCH-MODE-P is true, switches to :SIDE2 mode first if registered."
                                   :hint "Ctrl+Shift+Enter · evaluate the active buffer")
                           (control app 'ui-button :target :label "SANDBOX"
                                    :hint "Evaluate in an isolated sandbox worker, or in the live desktop image"
-                                   :on-click (lambda ()
-                                               (setf (run-target app) (if (eq (run-target app) :sandbox) :live :sandbox))
-                                               (update-header app))))
+                                   :on-click (lambda () (toggle-eval-target app))))
                      (bar :repl (button "CLEAR" (lambda () (clear-repl app)) :id :repl-clear
                                   :hint "Ctrl+L · clear the transcript")
                           (control app 'ui-button :repl-run :label "RUN" :primary t

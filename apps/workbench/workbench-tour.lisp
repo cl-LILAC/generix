@@ -8,7 +8,8 @@
 
 (defun card-targets (card)
   "Targets the lesson supports. Definitions with sandbox-scoped Revert stay isolated."
-  (if (eq (card-id card) :arithmetic) '(:sandbox :live) (list (card-target card))))
+  (if (eq (card-id card) :arithmetic) '(:sandbox :live)
+      (ecase (card-target card) (:sandbox '(:sandbox)) (:live '(:live)))))
 
 (defun tour-cards ()
   "Ordered lessons; the target and scope are suitable for the Run/Revert controls."
@@ -43,8 +44,13 @@
          "Create a tiled Activity and match a demo window against its routing rule. Inspect the returned Activity and rule. Revert removes the unchanged rule and unused Activity."
          :live :workspace "(generix.workbench-tour:preview-workspace :app-id \"tour.notebook\")")))
 
+(defun make-lesson-evaluator ()
+  ;; Lessons can refer to Generix packages, just like an Editor sandbox.
+  ;; The worker itself is only started on the first sandbox submission.
+  (ev:make-evaluator :sandbox-mode :generix))
+
 (defstruct (lesson (:constructor %make-lesson))
-  card buffer (evaluator (ev:make-evaluator)) recorded-p recorded-value closed-p)
+  card buffer (evaluator (make-lesson-evaluator)) recorded-p recorded-value closed-p)
 
 (defvar *preview-lessons* (make-hash-table :test 'eq :synchronized t))
 (defvar *workspace-sequence* 0)
@@ -148,6 +154,9 @@
 (defun submit-lesson-source (lesson source target package)
   "Use this lesson's sandbox and record its declared setting before a live run."
   (when (lesson-closed-p lesson) (error "Lesson closed"))
+  ;; Both the lesson buttons and ordinary editor actions reach this boundary.
+  (unless (member target (card-targets (lesson-card lesson)))
+    (error "Unsupported lesson target ~S" target))
   (when (and (eq target :live) (member (card-revert-scope (lesson-card lesson)) '(:theme :workspace)))
     (setf (gethash (lesson-evaluator lesson) *preview-lessons*) lesson))
   (let ((setting (card-setting (lesson-card lesson))))
@@ -159,7 +168,6 @@
 
 (defun run-lesson (lesson &key (target (card-target (lesson-card lesson))))
   "Evaluate the current lesson buffer on one of the card's supported targets."
-  (unless (member target (card-targets (lesson-card lesson))) (error "Unsupported lesson target ~S" target))
   (let ((buffer (lesson-buffer lesson)))
     (submit-lesson-source lesson (editor:buffer-text buffer) target (editor:buffer-package-name buffer))))
 
@@ -173,12 +181,12 @@
       ((:theme :workspace)
        (remhash (lesson-evaluator lesson) *preview-lessons*)
        (ev:close-evaluator (lesson-evaluator lesson))
-       (setf (lesson-evaluator lesson) (ev:make-evaluator))
+       (setf (lesson-evaluator lesson) (make-lesson-evaluator))
        (restore-preview lesson))
       (:setting
        ;; Revoke pending desktop commands before restoring the captured value.
        (ev:close-evaluator (lesson-evaluator lesson))
-       (setf (lesson-evaluator lesson) (ev:make-evaluator))
+       (setf (lesson-evaluator lesson) (make-lesson-evaluator))
        (when (lesson-recorded-p lesson)
          (setf (registry:setting-value (card-setting card)) (lesson-recorded-value lesson)
                (lesson-recorded-p lesson) nil))))

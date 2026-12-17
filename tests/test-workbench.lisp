@@ -441,9 +441,23 @@
              (generix.ui::activate (find-id :run-live)) (await-state :ok)
              (ui-object (current-chip)))
            (revert () (generix.ui::activate (find-id :revert)) (pump)))
+      (setf (wb::run-target *app*) :sandbox)
       (select :keymaps)
+      (check "A LIVE-only lesson displays its fixed target"
+        (and (not (ui-enabled-p (find-id :target))) (equal "LIVE" (ui-label-text (find-id :target)))))
       (check "Keybinding Tour resolves the live command descriptor"
         (eq (find-command (lookup-key :global-wm #x40 #\e)) (run)))
+      (wb::select-buffer *app* (ed:make-editor-buffer :name "ordinary.lisp" :text "42"))
+      (check "Running a LIVE lesson leaves the ordinary editor in SANDBOX"
+        (and (eq :sandbox (wb::effective-run-target *app*)) (ui-enabled-p (find-id :target))
+             (equal "SANDBOX" (ui-label-text (find-id :target)))))
+      (setf (wb::run-target *app*) :live)
+      (select :functions)
+      (ed:editor-host-action (view) :promote-pending nil nil)
+      (wb::toggle-eval-target *app*)
+      (check "Promotion and target toggle cannot escape a sandbox lesson"
+        (and (null (wb::active-job *app*)) (eq :sandbox (wb::effective-run-target *app*))
+             (eq :live (wb::run-target *app*))))
       (select :themes)
       (let ((theme (setting-value :active-theme)) (backdrop (setting-value :backdrop-pattern)))
         (unwind-protect

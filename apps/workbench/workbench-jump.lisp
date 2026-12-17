@@ -699,10 +699,7 @@ Returns the live mission-control-app if available."
       (cmd "Evaluate Buffer" "Ctrl+Shift+Enter"
            (lambda () (select-mode app :code) (workbench-evaluate app :buffer)))
       (cmd "Toggle Eval Target (Sandbox / Live)" "Editor"
-           (lambda ()
-             (setf (run-target app) (if (eq (run-target app) :sandbox) :live :sandbox))
-             (update-header app)
-             (status app (format nil "Eval target: ~A" (run-target app)))))
+           (lambda () (toggle-eval-target app)))
       (cmd "Toggle Line Wrap" ":wrap / :nowrap"
            (lambda ()
              (let ((next (not (ed:editor-line-wrap-p))))
