@@ -257,6 +257,15 @@ open(sys.argv[2], 'wb').write(png)"
     (pump)
     (let ((field (named-widget :filter)) (layouts (ui-layout-count *root*)))
       (check "reload-generix succeeds with Settings open" (invoke-command 'reload-generix nil))
+      (let ((generix.worker::*generation-executable* #p"/test/generix-desktop")
+            (*auto-save-config-p* nil))
+        (setf (setting-value :xkb-options) "")
+        (check "A generation reload applies config and identifies the unchanged packaged code"
+          (and (invoke-command 'reload-generix nil)
+               (equal "ctrl:nocaps" (setting-value :xkb-options))
+               (let ((notice (first (generix.notifications:list-notifications))))
+                 (and (equal "User configuration reloaded" (generix.notifications:notification-summary notice))
+                      (equal "Packaged system code is unchanged." (generix.notifications:notification-body notice)))))))
       (pump)
       (check "Reload preserves the Settings root, filter, and bindings and recomputes geometry"
              (and (eq *root* (ui-app-root app)) (eq field (named-widget :filter))

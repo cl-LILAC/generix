@@ -12,6 +12,9 @@
 (defvar *runs* 0)
 (defvar *source* nil)
 (define-keymap :handbook-test "Isolated config test bindings.")
+(define-setting-alias :handbook-old-threshold :swipe-threshold)
+(define-command handbook-new-command ((value t)) () "Exercise configuration compatibility." (1+ value))
+(define-command-alias handbook-old-command handbook-new-command)
 
 (uiop:with-temporary-file (:pathname path :type "lisp")
   (let ((*auto-save-config-p* t)
@@ -39,18 +42,22 @@
                (incf *runs*)
                (setf *source* *load-truename*)
                (setf (setting-value :handbook-removed) 1)
-               (setf (setting-value :swipe-threshold) 214)
-               (bind-key :handbook-test 0 #x79 :later-command)"
+               (setf (setting-value :handbook-old-threshold) 214)
+               (bind-key :handbook-test 0 #x79 'handbook-old-command 41)"
               "handbook-removed")
              (assert (= *runs* 1))
              (assert (equal *source* (truename path)))
              (assert (eq *package* (find-package :generix.handbook-config-test)))
              (assert (= (setting-value :swipe-threshold) 214))
-             (assert (eq (lookup-key :handbook-test 0 #x79) :later-command))
+             (multiple-value-bind (command argument) (lookup-key :handbook-test 0 #x79)
+               (assert (eq command 'handbook-new-command))
+               (assert (= 42 (invoke-command command argument))))
              (write-config "(setf (setting-value :swipe-threshold) 215)")
              (assert (load-user-config path))
              (assert (= (setting-value :swipe-threshold) 215))
              (assert (auto-save-user-config path))
+             (assert (not (search ":HANDBOOK-OLD-THRESHOLD" (uiop:read-file-string path)
+                                  :test #'char-equal)))
              (check-incomplete
               "(incf generix.handbook-config-test::*runs*) ) (error \"unreachable\")"
               "reading")

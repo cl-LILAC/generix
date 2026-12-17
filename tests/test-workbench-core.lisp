@@ -265,6 +265,21 @@
                 (handler-case (progn (tour:submit-lesson-source lesson "42" :live "CL-USER") nil)
                   (error () t)))
               (result (tour:run-lesson lesson))
+              (let ((hooks (generix.side2:list-side2-hooks :on-agent-state-change)))
+                (check "The Handbook SIDE2 example registers its hook only inside the sandbox"
+                  (and (equal "(ANNOUNCE-BLOCKED)"
+                              (result
+                               (tour:submit-lesson-source
+                                lesson
+                                "(generix.side2:define-side2-hook announce-blocked
+                                     (:on-agent-state-change agent previous)
+                                   (when (eq (generix.side2:side2-agent-state agent) :blocked)
+                                     (format t \"~A is waiting (was ~A)~%\"
+                                             (generix.side2:side2-agent-name agent) previous)))
+                                 (mapcar #'generix.side2:side2-hook-name
+                                         (generix.side2:list-side2-hooks :on-agent-state-change))"
+                                :sandbox "CL-USER")))
+                       (equal hooks (generix.side2:list-side2-hooks :on-agent-state-change)))))
               (ed:buffer-replace-text buf "(not (null (fboundp 'square)))")
               (check "Sandbox Revert discards definitions and preserves edited source"
                 (and (equal "T" (result (tour:run-lesson lesson)))

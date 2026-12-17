@@ -1479,17 +1479,21 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
 
 (define-command reload-generix ((ignored presentation-object))
     (:keybinding "Super-Shift-r")
-  "Hot-reload the :GENERIX Lisp system live, re-apply user config overrides, and redraw all surfaces."
+  "Reload user configuration and redraw all surfaces. Source sessions also reload the Generix system."
   (declare (ignore ignored))
   (let ((*suppress-config-autosave* t)
+        (packaged-p generix.worker::*generation-executable*)
+        (config-loaded-p nil)
         (config-errors 0))
     (handler-case
         (progn
           ;; Later files add exports at load time; muffle SBCL package-at-variance
           ;; warnings during live recompile so ASDF does not abort on package.lisp.
-          (handler-bind ((sb-int:package-at-variance #'muffle-warning))
-            (let ((uiop:*compile-file-warnings-behaviour* :warn))
-              (asdf:load-system :generix)))
+          ;; Packaged desktops run an immutable, preloaded Generix generation.
+          (unless packaged-p
+            (handler-bind ((sb-int:package-at-variance #'muffle-warning))
+              (let ((uiop:*compile-file-warnings-behaviour* :warn))
+                (asdf:load-system :generix))))
           (generix.workbench-eval:expire-evaluations)
           (when (fboundp 'generix.icons:reload-icons)
             (generix.icons:reload-icons))
@@ -1499,7 +1503,7 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
           (generix.workbench:refresh-workbench-extensions)
           (generix.palette:invalidate-project-files-cache)
           (let ((*defer-native-dirty* t))
-            (setf config-errors (nth-value 1 (load-user-config))))
+            (multiple-value-setq (config-loaded-p config-errors) (load-user-config)))
           (when *active-session*
             (let* ((session *active-session*)
                    (eng (session-engine session))
@@ -1516,10 +1520,14 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
               (setf (%session-last-theme-gen session) (theme-generation))
               (%mark-all-native-dirty session)
               (push-notification :app-name "generix"
-                                 :summary "Generix Hot-Reloaded"
-                                 :body (if (plusp config-errors)
-                                           "Config incomplete. Fix errors and reload to restore autosave."
-                                           "Lisp system reloaded & user config re-applied live.")
+                                 :summary (cond ((plusp config-errors) "Config incomplete, autosave off")
+                                                ((not packaged-p) "Generix reloaded")
+                                                (config-loaded-p "User configuration reloaded")
+                                                (t "No user configuration found"))
+                                 :body (cond ((plusp config-errors) "Fix errors and reload for autosave.")
+                                             (packaged-p "Packaged system code is unchanged.")
+                                             (config-loaded-p "User configuration reapplied.")
+                                             (t "No user configuration found."))
                                  :timeout-ms 3500)))
           (sb-ext:gc :full t)
           t)
@@ -1627,14 +1635,6 @@ presentation pills into scrollback."
                                  argv
                                  :unset-display-p t)
          :wait nil :output nil :error nil)))))
-
-;; On live upgrade remove the two retired defaults while preserving user rebinds.
-(let ((km (find-keymap :global-wm)))
-  (when km
-    (dolist (key '(#x65 #x45))
-      (when (and (eq (car (gethash (cons #x41 key) (keymap-default-bindings km))) 'quit-session)
-                 (eq (lookup-key km #x41 key) 'quit-session))
-        (unbind-key km #x41 key)))))
 
 (defparameter *global-keymap*
   (define-keymap :global-wm

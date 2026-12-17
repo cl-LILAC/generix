@@ -321,6 +321,15 @@ test-ui-toolkit: mock wlroots font
 	$(TEST_SBCL) --load tests/test-ui-toolkit.lisp
 	$(TEST_PREP) && GENERIX_UI_CAPTURE=1 $(TEST_ENV) sbcl --noinform --non-interactive --load tests/test-ui-toolkit.lisp
 
+.PHONY: test-handbook-foundations
+test-handbook-foundations:
+	$(TEST_SBCL) --load tests/test-handbook-config.lisp
+	$(TEST_SBCL) --load tests/test-handbook-registry.lisp
+	$(TEST_SBCL) --load tests/test-handbook-menu.lisp
+	$(TEST_SBCL) --load tests/test-worker-startup.lisp
+
+test-all: test-handbook-foundations
+
 .PHONY: test-workbench-core test-workbench test-workbench-dogfood test-workbench-juice test-workbench-settings test-workbench-palette test-workbench-mcp
 test-workbench-core:
 	$(TEST_SBCL) --load tests/test-workbench-core.lisp
