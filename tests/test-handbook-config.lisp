@@ -1,0 +1,63 @@
+(require :asdf)
+
+(let* ((this-dir (make-pathname :name nil :type nil :defaults *load-truename*))
+       (root (truename (merge-pathnames "../" this-dir))))
+  (asdf:load-asd (merge-pathnames "generix.asd" root))
+  (asdf:load-system :generix))
+
+(defpackage #:generix.handbook-config-test
+  (:use #:cl #:generix.protocol #:generix.settings))
+(in-package #:generix.handbook-config-test)
+
+(defvar *runs* 0)
+(defvar *source* nil)
+(define-keymap :handbook-test "Isolated config test bindings.")
+
+(uiop:with-temporary-file (:pathname path :type "lisp")
+  (let ((*auto-save-config-p* t)
+        (*runs* 0)
+        (*source* nil)
+        (original (setting-value :swipe-threshold)))
+    (labels ((write-config (source)
+               (with-open-file (out path :direction :output :if-exists :supersede)
+                 (write-string source out)))
+             (check-incomplete (source message)
+               (write-config source)
+               (let* ((log (make-string-output-stream))
+                      (*error-output* log))
+                 (assert (equal '(nil 1) (multiple-value-list (load-user-config path))))
+                 (let ((diagnostic (get-output-stream-string log)))
+                   (assert (search message diagnostic :test #'char-equal))
+                   (assert (search (namestring path) diagnostic))
+                   (assert (search "form " diagnostic))))
+               (assert (null (auto-save-user-config (namestring path))))
+               (assert (string= source (uiop:read-file-string path)))))
+      (unwind-protect
+           (progn
+             (check-incomplete
+              "(in-package #:generix.handbook-config-test)
+               (incf *runs*)
+               (setf *source* *load-truename*)
+               (setf (setting-value :handbook-removed) 1)
+               (setf (setting-value :swipe-threshold) 214)
+               (bind-key :handbook-test 0 #x79 :later-command)"
+              "handbook-removed")
+             (assert (= *runs* 1))
+             (assert (equal *source* (truename path)))
+             (assert (eq *package* (find-package :generix.handbook-config-test)))
+             (assert (= (setting-value :swipe-threshold) 214))
+             (assert (eq (lookup-key :handbook-test 0 #x79) :later-command))
+             (write-config "(setf (setting-value :swipe-threshold) 215)")
+             (assert (load-user-config path))
+             (assert (= (setting-value :swipe-threshold) 215))
+             (assert (auto-save-user-config path))
+             (check-incomplete
+              "(incf generix.handbook-config-test::*runs*) ) (error \"unreachable\")"
+              "reading")
+             (assert (= *runs* 2))
+             (write-config "")
+             (assert (load-user-config path))
+             (assert (auto-save-user-config path)))
+        (let ((*auto-save-config-p* nil))
+          (setf (setting-value :swipe-threshold) original))))))
+(format t "~&Handbook config recovery tests passed.~%")

@@ -1481,7 +1481,8 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
     (:keybinding "Super-Shift-r")
   "Hot-reload the :GENERIX Lisp system live, re-apply user config overrides, and redraw all surfaces."
   (declare (ignore ignored))
-  (let ((*suppress-config-autosave* t))
+  (let ((*suppress-config-autosave* t)
+        (config-errors 0))
     (handler-case
         (progn
           ;; Later files add exports at load time; muffle SBCL package-at-variance
@@ -1498,7 +1499,7 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
           (generix.workbench:refresh-workbench-extensions)
           (generix.palette:invalidate-project-files-cache)
           (let ((*defer-native-dirty* t))
-            (load-user-config))
+            (setf config-errors (nth-value 1 (load-user-config))))
           (when *active-session*
             (let* ((session *active-session*)
                    (eng (session-engine session))
@@ -1516,7 +1517,9 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
               (%mark-all-native-dirty session)
               (push-notification :app-name "generix"
                                  :summary "Generix Hot-Reloaded"
-                                 :body "Lisp system reloaded & user config re-applied live."
+                                 :body (if (plusp config-errors)
+                                           "Config incomplete. Fix errors and reload to restore autosave."
+                                           "Lisp system reloaded & user config re-applied live.")
                                  :timeout-ms 3500)))
           (sb-ext:gc :full t)
           t)

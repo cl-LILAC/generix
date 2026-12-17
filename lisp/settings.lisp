@@ -131,9 +131,13 @@ new default keybinds are never wiped out by a saved config file."
     (rename-file tmp pn)
     pn))
 
+(defvar *incomplete-config-paths* (make-hash-table :test #'equal)
+  "Paths protected against automatic export until a clean reload, including across hot reloads.")
+
 (defun auto-save-user-config (&optional (path (settings-default-config-path)))
   "Save user config automatically when interactive auto-save is active and not suppressed."
-  (when (and *auto-save-config-p* (not *suppress-config-autosave*))
+  (when (and *auto-save-config-p* (not *suppress-config-autosave*)
+             (not (gethash (merge-pathnames path) *incomplete-config-paths*)))
     (ignore-errors (export-user-config path))))
 
 (setf *setting-change-hook*
@@ -142,13 +146,46 @@ new default keybinds are never wiped out by a saved config file."
         (auto-save-user-config)))
 
 (defun load-user-config (&optional (path (settings-default-config-path)))
-  "Load a saved Common Lisp user configuration file if it exists. Returns T if loaded."
-  (let ((pn (pathname path)))
-    (when (probe-file pn)
-      (let ((*suppress-config-autosave* t)
-            (*package* (or (find-package :generix.session) (find-package :cl-user))))
-        (load pn :verbose nil :print nil)
-        t))))
+  "Evaluate trusted Lisp source in order, once per top-level form.
+Return T for a complete load, NIL for a missing or incomplete file, and
+the number of errors as a second value. Earlier side effects remain in
+place. Automatic saves to an incomplete file require a successful reload."
+  (let ((pn (merge-pathnames path))
+        (*suppress-config-autosave* t)
+        (*package* (or (find-package :generix.session) (find-package :cl-user)))
+        (*readtable* *readtable*)
+        (errors 0)
+        (index 1))
+    (flet ((report-error (phase condition)
+             (incf errors)
+             (format *error-output*
+                     "~&[generix] Warning loading ~A (~A, form ~D): ~A~%  Autosave disabled for this file until a clean reload.~%"
+                     pn phase index condition)))
+      ;; Protect before opening so an I/O error or nonlocal exit also fails safe.
+      (let ((protected (gethash pn *incomplete-config-paths*)))
+        (setf (gethash pn *incomplete-config-paths*) t)
+        (handler-case
+            (with-open-file (input pn :if-does-not-exist nil)
+              (unless input
+                (when protected
+                  (error "Previously incomplete configuration is missing"))
+                (remhash pn *incomplete-config-paths*)
+                (return-from load-user-config (values nil 0)))
+              (let ((*load-pathname* pn)
+                    (*load-truename* (truename input))
+                    (eof (gensym)))
+                ;; Interleave READ and EVAL so IN-PACKAGE and reader changes
+                ;; apply to subsequent forms. Never guess where to resume READ.
+                (loop
+                  (let ((form (read input nil eof)))
+                    (when (eq form eof) (return))
+                    (handler-case (eval form)
+                      (error (c) (report-error "evaluating" c)))
+                    (incf index)))))
+          (error (c) (report-error "reading" c))))
+      (when (zerop errors)
+        (remhash pn *incomplete-config-paths*))
+      (values (zerop errors) errors))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 2. WM Settings & Keybinding Studio Application (WM-SETTINGS-APP)
