@@ -4,7 +4,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fenv.h>
-#include <poll.h>
+#include "hal_poll.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -674,6 +674,10 @@ void hal_stop(hal_ctx_t *ctx) {
 }
 
 int hal_wait_events(hal_ctx_t *ctx, int timeout_ms) {
+    return hal_wait_events_io(ctx, timeout_ms, NULL, 0);
+}
+
+int hal_wait_events_io(hal_ctx_t *ctx, int timeout_ms, const int32_t *pairs, uint32_t count) {
     if (!ctx) return -1;
     uint32_t w = atomic_load_explicit(&ctx->ring.write_idx, memory_order_acquire);
     uint32_t r = atomic_load_explicit(&ctx->ring.read_idx, memory_order_relaxed);
@@ -682,11 +686,10 @@ int hal_wait_events(hal_ctx_t *ctx, int timeout_ms) {
         return 1;
     }
 
-    struct pollfd pfd = { .fd = ctx->wake_fd, .events = POLLIN, .revents = 0 };
-    int rc = poll(&pfd, 1, timeout_ms);
-    if (rc > 0) {
+    int wake_ready = 0;
+    int rc = hal_poll_io(ctx->wake_fd, timeout_ms, pairs, count, &wake_ready);
+    if (wake_ready) {
         drain_wake_fd(ctx);
-        return 1;
     }
     return rc;
 }

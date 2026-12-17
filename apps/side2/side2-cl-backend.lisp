@@ -820,6 +820,40 @@ Each VIEW-ID maintains independent dirty-row damage tracking."
              (cl-side2:client-disconnect client :reason (princ-to-string e))
              t)))))))
 
+(defvar *wait-pairs* (make-array 32 :element-type '(signed-byte 32)))
+(declaim (type (simple-array (signed-byte 32) (*)) *wait-pairs*))
+
+(defun side2-wait-events (backend timeout-ms)
+  "Wait on the compositor thread for display input, client I/O, reconnects or keepalives.
+Rebuild borrowed descriptor numbers each cycle so reconnects never leave stale watches."
+  (when *forwarded-endpoints*
+    (setf timeout-ms (%tunnel-wait-ms timeout-ms (cl-side2:monotonic-ms))))
+  (unless *endpoints*
+    (return-from side2-wait-events (generix.hal:backend-wait-events backend timeout-ms)))
+  (let ((now (cl-side2:monotonic-ms)) (count 0))
+    (declare (type fixnum count))
+    (flet ((watch (fd write-p)
+             (when fd
+               (when (= (* 2 count) (length *wait-pairs*))
+                 (sb-vm:without-arena
+                   (setf *wait-pairs*
+                         (replace (make-array (* 4 count) :element-type '(signed-byte 32))
+                                  *wait-pairs*))))
+               (setf (aref *wait-pairs* (* 2 count)) fd
+                     (aref *wait-pairs* (1+ (* 2 count))) (if write-p 1 0))
+               (incf count))))
+      (dolist (ep *endpoints*)
+        (let* ((tr (cl-endpoint-transport ep))
+               (retry (retry-at ep))
+               (due (or retry (and tr (cl-side2:transport-next-deadline-ms tr now)))))
+          (when due (setf timeout-ms (min timeout-ms (max 0 (- due now)))))
+          (when (and tr (not retry))
+            (let ((write-p (cl-side2:transport-wants-write-p tr)))
+              (if (eq :connecting (cl-side2:transport-state tr))
+                  (dolist (fd (cl-side2:transport-fds tr)) (watch fd write-p))
+                  (watch (cl-side2:transport-fd tr) write-p)))))))
+    (generix.hal:backend-wait-io backend timeout-ms *wait-pairs* count)))
+
 (defun %poll-cl-side2-endpoints ()
   (when *endpoints*
     (let ((now (cl-side2:monotonic-ms)) (changed nil))

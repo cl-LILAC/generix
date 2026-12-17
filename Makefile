@@ -58,7 +58,7 @@ $(BUILD_DIR):
 
 mock: $(MOCK_SO)
 
-$(MOCK_SO): c/hal.h c/hal_mock.c | $(BUILD_DIR)
+$(MOCK_SO): c/hal.h c/hal_poll.h c/hal_mock.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@.tmp c/hal_mock.c && mv -f $@.tmp $@
 
 check-wlroots-deps:
@@ -118,7 +118,7 @@ $(XDG_OUTPUT_SRC): | $(BUILD_DIR)
 
 wlroots: $(WLROOTS_SO)
 
-$(WLROOTS_OBJ): $(BUILD_DIR)/%.o: c/%.c c/hal.h c/hal_wlroots_priv.h $(XDG_HDR) $(XDG_OUTPUT_HDR) $(XDG_OUTPUT_SRC) | $(BUILD_DIR) check-wlroots-deps
+$(WLROOTS_OBJ): $(BUILD_DIR)/%.o: c/%.c c/hal.h c/hal_poll.h c/hal_wlroots_priv.h $(XDG_HDR) $(XDG_OUTPUT_HDR) $(XDG_OUTPUT_SRC) | $(BUILD_DIR) check-wlroots-deps
 	$(CC) $(CFLAGS) $(WLR_CFLAGS) $(EGL_CFLAGS) -c -o $@.tmp $< && mv -f $@.tmp $@
 
 $(WLROOTS_SO): $(WLROOTS_OBJ)

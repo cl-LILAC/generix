@@ -34,7 +34,7 @@ def running(exe, directory, env):
 def main():
     exe = Path(os.environ.get("SIDE2D", "../side2d/build/side2d")).resolve()
     if not exe.is_file():
-        if "SIDE2D" in os.environ:
+        if "SIDE2D" in os.environ or os.environ.get("CI"):
             raise FileNotFoundError(exe)
         print("Set SIDE2D to run the optional daemon integration test.")
         return
@@ -43,7 +43,7 @@ def main():
         ws = root / "ws"
         env = {k: v for k, v in os.environ.items() if not k.startswith("SIDE2_")}
         env.update(HOME=td, XDG_RUNTIME_DIR=td, XDG_CONFIG_HOME=td, SIDE2_FLEET_FILE="/dev/null",
-                   SIDE2_WS_SOCKET=str(ws), SIDE2_TEST_ROOT=td)
+                   SIDE2_WS_SOCKET=str(ws), SIDE2_TEST_ROOT=td, SIDE2D=str(exe))
         # Exercise the fleet administration API entirely within this directory.
         # The test daemon's ssh command can only reach the disposable peer.
         peer = root / "peer"

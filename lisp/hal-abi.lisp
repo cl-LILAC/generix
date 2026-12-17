@@ -224,6 +224,13 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
 (sb-alien:define-alien-routine ("hal_wake" %hal-wake) sb-alien:void
   (ctx sb-sys:system-area-pointer))
 
+(sb-alien:define-alien-routine ("hal_wait_events_io" %hal-wait-events-io)
+    sb-alien:int
+  (ctx sb-sys:system-area-pointer)
+  (timeout-ms sb-alien:int)
+  (pairs sb-alien:unsigned-long)
+  (count sb-alien:unsigned-int))
+
 (sb-alien:define-alien-routine ("hal_wait_events" %hal-wait-events)
     sb-alien:int
   (ctx sb-sys:system-area-pointer)
@@ -745,6 +752,22 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
 
 (defmethod backend-wait-events ((backend c-hal-backend) timeout-ms)
   (%hal-wait-events (c-hal-backend-ctx backend) timeout-ms))
+
+(defgeneric backend-wait-io (backend timeout-ms pairs count)
+  (:documentation "Wait for display input or any of COUNT (fd, watch-write) pairs in a signed 32-bit vector."))
+
+(defmethod backend-wait-io (backend timeout-ms pairs count)
+  ;; Backends without Unix descriptor support still service live transports.
+  (declare (ignore pairs))
+  (backend-wait-events backend (if (plusp count) (min timeout-ms 16) timeout-ms)))
+
+(defmethod backend-wait-io ((backend c-hal-backend) timeout-ms pairs count)
+  (declare (type (simple-array (signed-byte 32) (*)) pairs)
+           (type fixnum count))
+  (assert (<= 0 count (ash (length pairs) -1)))
+  (sb-sys:with-pinned-objects (pairs)
+    (%hal-wait-events-io (c-hal-backend-ctx backend) timeout-ms
+                         (sb-sys:sap-int (sb-sys:vector-sap pairs)) count)))
 
 (defmethod backend-drain-events ((backend c-hal-backend) handler-fn)
   (declare (type function handler-fn)

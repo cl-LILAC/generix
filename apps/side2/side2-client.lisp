@@ -254,8 +254,7 @@ clears a terminal's unread/attention flags (e.g. read remotely in cadrlet).")
    (tunnel-message :initform "" :accessor endpoint-tunnel-message)
    (tunnel-attempts :initform 0 :accessor endpoint-tunnel-attempts)
    (auto-reconnect-p :initarg :auto-reconnect-p :initform t :accessor endpoint-auto-reconnect-p)
-   (next-retry :initform 0 :accessor endpoint-next-retry)
-   (liveness-countdown :initform 0 :accessor endpoint-liveness-countdown))
+   (tunnel-deadline :initform 0 :accessor endpoint-tunnel-deadline))
   (:documentation "A side2d on another host whose socket is forwarded to SOCKET-PATH on
 this host (ssh -L local.sock:remote.sock). SIDE2-CONNECT-REMOTE-HOST makes a
 managed one, whose tunnel Generix runs. One made by hand and given to
@@ -1518,7 +1517,7 @@ stands for the running tunnel, or NIL and the reason.")
 (defvar *ssh-tunnel-alive-p* 'ssh-tunnel-alive-p
   "Function of the object *SSH-TUNNEL-STARTER* returned: true while the tunnel runs.")
 
-(defconstant +tunnel-probe-polls+ 32 "SIDE2-POLL calls between looks at a tunnel.")
+(defconstant +tunnel-probe-ms+ 500 "Interval between managed SSH process checks.")
 
 (defun valid-ssh-host-p (host)
   "True for a host name, address or ssh_config alias, with an optional user@
@@ -1607,10 +1606,9 @@ password: the host must accept a key or an agent."
   (setf (endpoint-ssh-process endpoint) nil
         (endpoint-tunnel-state endpoint) :failed
         (endpoint-tunnel-message endpoint) reason
-        (endpoint-next-retry endpoint)
-        (+ (get-internal-real-time)
-           (* internal-time-units-per-second
-              (%tunnel-retry-delay (endpoint-tunnel-attempts endpoint)))))
+        (endpoint-tunnel-deadline endpoint)
+        (+ (cl-side2:monotonic-ms)
+           (* 1000 (%tunnel-retry-delay (endpoint-tunnel-attempts endpoint)))))
   (%touch))
 
 (defun %kill-tunnel (endpoint)
@@ -1624,7 +1622,7 @@ password: the host must accept a key or an agent."
 the starter gave a process."
   (%kill-tunnel endpoint)
   (incf (endpoint-tunnel-attempts endpoint))
-  (setf (endpoint-liveness-countdown endpoint) +tunnel-probe-polls+)
+  (setf (endpoint-tunnel-deadline endpoint) (+ (cl-side2:monotonic-ms) +tunnel-probe-ms+))
   (multiple-value-bind (process problem)
       (handler-case (funcall *ssh-tunnel-starter* endpoint)
         (error (condition) (values nil (princ-to-string condition))))
@@ -1645,9 +1643,15 @@ the starter gave a process."
     (setf (endpoint-tunnel-state endpoint) :stopped
           (endpoint-tunnel-message endpoint) "")))
 
+(defun %tunnel-wait-ms (timeout-ms now)
+  (dolist (ep *forwarded-endpoints* timeout-ms)
+    (when (or (member (endpoint-tunnel-state ep) '(:starting :up))
+              (and (eq (endpoint-tunnel-state ep) :failed) (endpoint-auto-reconnect-p ep)))
+      (setf timeout-ms (min timeout-ms (max 0 (- (endpoint-tunnel-deadline ep) now)))))))
+
 (defun %tunnel-upkeep ()
   "Look after the managed tunnels. Returns true when one changed state."
-  (let ((changed nil))
+  (let ((changed nil) (now (cl-side2:monotonic-ms)))
     (dolist (endpoint *forwarded-endpoints*)
       (case (endpoint-tunnel-state endpoint)
         ((:starting :up)
@@ -1657,15 +1661,15 @@ the starter gave a process."
                  (endpoint-tunnel-attempts endpoint) 0
                  changed t)
            (%touch))
-         (when (minusp (decf (endpoint-liveness-countdown endpoint)))
-           (setf (endpoint-liveness-countdown endpoint) +tunnel-probe-polls+)
+         (when (>= now (endpoint-tunnel-deadline endpoint))
+           (setf (endpoint-tunnel-deadline endpoint) (+ now +tunnel-probe-ms+))
            (unless (%tunnel-alive-p endpoint)
              (%kill-tunnel endpoint)
              (%tunnel-failed endpoint "the ssh tunnel exited")
              (setf changed t))))
         (:failed
          (when (and (endpoint-auto-reconnect-p endpoint)
-                    (>= (get-internal-real-time) (endpoint-next-retry endpoint)))
+                    (>= now (endpoint-tunnel-deadline endpoint)))
            (%start-tunnel endpoint)
            (setf changed t)))))
     changed))

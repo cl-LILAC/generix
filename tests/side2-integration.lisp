@@ -28,14 +28,64 @@
 (stat)
 (assert (eq :connected (endpoint-state *ep*)))
 (assert (cl-side2:client-desktop-p (cl-endpoint-client *ep*)))
-;; Check the same idle allocation budget over a real Unix socket.
-(dotimes (i 32) (side2-poll))
-(sb-ext:gc :full t)
-(let ((start (sb-ext:get-bytes-consed)))
-  (dotimes (i 4096) (side2-poll))
-  (let ((bytes (- (sb-ext:get-bytes-consed) start)))
-    (format t "TEST idle socket ~D bytes~%" bytes)
-    (assert (zerop bytes))))
+(let* ((ep (make-instance 'side2-forwarded-endpoint :managed t :ssh-host "unused.invalid"))
+       (*forwarded-endpoints* (list ep))
+       (probes 0)
+       (*ssh-tunnel-alive-p* (lambda (process) (declare (ignore process)) (incf probes) t)))
+  (setf (endpoint-ssh-process ep) :fake
+        (endpoint-tunnel-state ep) :up
+        (endpoint-tunnel-deadline ep) (+ (cl-side2:monotonic-ms) 60000))
+  (dotimes (i 100) (%tunnel-upkeep))
+  (assert (zerop probes))
+  (setf (endpoint-tunnel-deadline ep) 0)
+  (assert (zerop (%tunnel-wait-ms 150 (cl-side2:monotonic-ms))))
+  (%tunnel-upkeep)
+  (assert (= probes 1))
+  (setf (endpoint-tunnel-state ep) :failed (endpoint-tunnel-deadline ep) 1040)
+  (assert (= 40 (%tunnel-wait-ms 150 1000)))
+  (setf (endpoint-auto-reconnect-p ep) nil)
+  (assert (= 150 (%tunnel-wait-ms 150 1000))))
+
+(generix.hal:load-hal-library "build/libhal_mock.so")
+;; Leave the mock display thread stopped. Socket readiness must wake the
+;; compositor even when no display input or scanout is scheduled.
+(let ((backend (generix.hal:make-c-hal-backend)))
+  (unwind-protect
+       (flet ((idle-step () (side2-wait-events backend 0) (side2-poll)))
+         (dotimes (i 64) (idle-step))
+         (sb-ext:gc :full t)
+         (let ((start (sb-ext:get-bytes-consed)))
+           (dotimes (i 4096) (idle-step))
+           (let ((bytes (- (sb-ext:get-bytes-consed) start)))
+             (format t "TEST idle socket + wait ~D bytes~%" bytes)
+             (assert (zerop bytes))))
+         (let ((start (cl-side2:monotonic-ms)))
+           (assert (zerop (side2-wait-events backend 150)))
+           (let ((elapsed (- (cl-side2:monotonic-ms) start)))
+             (format t "TEST idle desktop wait ~D ms~%" elapsed)
+             (assert (>= elapsed 125))))
+         (let ((done nil) (start (cl-side2:monotonic-ms)))
+           (cl-side2:list-terminals (cl-endpoint-client *ep*)
+                                    :on-success (lambda (v) (declare (ignore v)) (setf done t)))
+           (assert (plusp (side2-wait-events backend 2000)))
+           (side2-poll)
+           (assert done)
+           (format t "TEST socket wake ~D ms~%" (- (cl-side2:monotonic-ms) start)))
+         ;; Only opt into writable readiness for a nonempty transmit queue.
+         (let ((pair (make-array 2 :element-type '(signed-byte 32) :initial-element 1)))
+           (setf (aref pair 0) (cl-side2:transport-fd (cl-endpoint-transport *ep*)))
+           (assert (plusp (generix.hal:backend-wait-io backend 0 pair 1)))
+           (setf (aref pair 1) 0)
+           (assert (zerop (generix.hal:backend-wait-io backend 0 pair 1))))
+         (let ((old (retry-at *ep*)))
+           (unwind-protect
+                (progn
+                  (setf (retry-at *ep*) (cl-side2:monotonic-ms))
+                  (assert (zerop (side2-wait-events backend 1000)))
+                  (assert (< (- (cl-side2:monotonic-ms) (retry-at *ep*)) 500)))
+             (setf (retry-at *ep*) old))))
+    (generix.hal:destroy-c-hal-backend backend)))
+
 (defvar *dm* (endpoint-daemon *ep*))
 
 (defvar *space* (ask side2-create-space *ep* "Sandbox" :cwd *dir*))
@@ -63,6 +113,37 @@
 (defun wait-for (predicate)
   (loop repeat 1500 when (funcall predicate) return t do (pump 2)
         finally (stat) (error "Timed out waiting for ~S" predicate)))
+(defun propose-edit (replacement)
+  ;; Use a second, independent client to invalidate Workbench's watched buffer.
+  (let* ((args (cl-side2:jhash "buffer_id" (side2-object-id *buf*)
+                               "base_rev" (side2-buffer-revision *buf*) "label" "Review"
+                               "hunks" (vector (cl-side2:jhash "start_byte" 0 "end_byte" 5
+                                                               "replacement_utf8" replacement))))
+         (message (cl-side2:jhash "jsonrpc" "2.0" "id" 1 "method" "tools/call"
+                                  "params" (cl-side2:jhash "name" "side2_propose_edit" "arguments" args)))
+         (reply (uiop:run-program (list (uiop:getenv "SIDE2D") "ctl" "--socket"
+                                        (concatenate 'string *dir* "/ipc") "mcp")
+                                  :input (make-string-input-stream
+                                          (format nil "~A~%" (cl-side2:json-stringify message)))
+                                  :output :string)))
+    (assert (search "proposal_id" reply) () "Proposal failed ~A" reply)
+    (wait-for (lambda () (some #'side2-hunk-open-p (side2-buffer-hunks *buf*))))
+    (find-if #'side2-hunk-open-p (side2-buffer-hunks *buf*))))
+
+(defun resolve-edit (hunk accept)
+  (let ((reply nil))
+    (assert (side2-resolve-hunk hunk accept (lambda (event) (setf reply event))))
+    (wait-for (lambda () reply))
+    (assert (eq :ack (getf reply :kind)) () "Resolution failed ~S" reply)))
+
+(resolve-edit (propose-edit "reject") nil)
+(wait-for (lambda () (null (side2-buffer-hunks *buf*))))
+(assert (search "hello42" (side2-buffer-string *buf*)))
+(resolve-edit (propose-edit "world") t)
+(wait-for (lambda () (search "world42" (side2-buffer-string *buf*))))
+(assert (search "hello42" (uiop:read-file-string *file*)))
+(format t "TEST rejected and accepted review hunks without saving~%")
+
 (defun fleet-test ()
   (let ((*side2-auto-bind-fleet-peers-p* t) (result nil))
     (assert (side2-upsert-fleet-peer "testpeer" "testpeer.invalid" :label "sandbox"
@@ -136,8 +217,19 @@ while True: o.write(os.read(0,256))"))
 (ask-pos side2-clear-terminal-flags *term*)
 (ask-pos side2-select-tab *tab*)
 (defvar *frame-count* (side2-terminal-frames *term*))
-(cl-side2:client-disconnect (cl-endpoint-client *ep*))
-(pump 200)
+;; Disconnect before reading either reply. Requests must complete once, with
+;; an explicit unknown outcome for a write that may have reached the daemon.
+(let ((client (cl-endpoint-client *ep*)) (outcomes nil))
+  (flet ((failed (e) (push (cl-side2:side2-rpc-error-outcome e) outcomes)))
+    (cl-side2:list-terminals client :on-error #'failed)
+    (cl-side2:send-input client (side2-object-id *term*) "" :on-error #'failed)
+    (assert (>= (cl-side2:client-pending-count client) 2))
+    (cl-side2:client-disconnect client)
+    (assert (zerop (cl-side2:client-pending-count client)))
+    (wait-for (lambda () (and (side2-terminal-attached-p *term*)
+                              (> (side2-terminal-frames *term*) *frame-count*))))
+    (assert (and (= (length outcomes) 2) (member :disconnected outcomes)
+                 (member :outcome-unknown outcomes)))))
 (stat)
 (assert (side2-daemon-live-p *dm*))
 (assert (side2-terminal-attached-p *term*))

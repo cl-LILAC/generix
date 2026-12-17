@@ -2636,10 +2636,9 @@ and commit to Tier 0 at most ONCE when scene or native pane state actually chang
   (poll-session session)
   (%session-drain-eval-queue session)
   (let ((high-rate (session-high-rate-active-p session)))
-    (backend-wait-events (session-backend session)
+    (generix.side2:side2-wait-events (session-backend session)
                          (cond
                            (high-rate (min timeout-ms 2))
-                           (generix.side2::*endpoints* (min timeout-ms 16))
                            ((or (%session-repeat-active-p session)
                                 (generix.motion:motion-any-active-p)
                                 (generix.overview:overview-visible-p (session-overview session))

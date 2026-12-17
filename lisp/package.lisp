@@ -226,7 +226,7 @@
    #:display-backend
    #:backend-start
    #:backend-stop
-   #:backend-wait-events
+   #:backend-wait-events #:backend-wait-io
    #:backend-drain-events
    #:backend-begin-frame
    #:backend-commit-frame
@@ -1108,7 +1108,7 @@
    #:endpoint-state #:endpoint-message #:endpoint-attempt #:endpoint-retry-ms
    #:endpoint-synced-p #:endpoint-daemon #:endpoint-counters
    #:side2-connect #:side2-disconnect #:side2-disconnect-all #:side2-endpoints
-   #:side2-poll #:side2-model-generation #:*side2-event-hook*
+   #:side2-poll #:side2-wait-events #:side2-model-generation #:*side2-event-hook*
    ;; Object model
    #:side2-object #:side2-object-daemon #:side2-object-id
    #:side2-daemon #:side2-daemon-id #:side2-daemon-endpoint #:side2-daemon-version

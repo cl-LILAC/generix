@@ -34,11 +34,17 @@ edits, review and fleet management require a daemon advertising `desktop`
 in its welcome message. Update the daemon and shared client before restarting
 Workbench in a fresh Lisp image.
 
+The wlroots and mock backends wait for display input and WebSocket readiness
+in the same poll. Rebuild the HAL with `make mock wlroots` when upgrading
+from the timer-based client. The shared client supplies deadlines for
+handshakes and keepalives. Workbench also tracks reconnects and SSH probes.
+
 `make side2` checks the Lisp dependency and builds the native grid and painter
 when a C++ compiler is available. All communication uses the shared Lisp client.
 `make test-side2` runs the offline suite and exercises two disposable daemons
 when `../side2d/build/side2d` exists. Pass `SIDE2D=/absolute/path/to/side2d` to
-require integration coverage. `make test-side2-capture` uses headless wlroots
+require integration coverage. CI always requires a real daemon.
+`make test-side2-capture` uses headless wlroots
 and writes `build/side2-workbench.png`.
 
 ```bash
