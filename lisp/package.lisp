@@ -48,6 +48,11 @@
    ;; Self-registering defining macros
    #:define-protocol
    #:define-command
+   #:define-command-alias
+   #:define-setting-alias
+   #:where-is
+   #:where-is-chord
+   #:*keymap-generation*
    #:define-presentation-type
    #:define-setting
    #:define-application
