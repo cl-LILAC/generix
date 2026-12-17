@@ -126,8 +126,8 @@
     (check "Docked, the drawer starts open and leaves the rail and workspace 75% of the window"
       (and (drawer-open) (>= (* 4 (- (ui-w root) (ui-w drawer) 8)) (* 3 (ui-w root)))
            (>= (ui-w drawer) 300)))
-    (check "The drawer offers Inspector, Debugger, Buffers, System, Output and IDE"
-      (equal '("Inspector" "Debugger" "Buffers" "System" "Output" "IDE") (generix.ui::tab-titles drawer)))
+    (check "The drawer offers Inspector, Debugger, Buffers, System, Output, IDE and Margin"
+      (equal '("Inspector" "Debugger" "Buffers" "System" "Output" "IDE" "Margin") (generix.ui::tab-titles drawer)))
     (flet ((controls () (remove-if-not #'showing-p
                                        '(:eval-form :eval-buffer :target :repl-clear :repl-run
                                          :note-status :new-note :sync-now :tour :refresh-docs))))
