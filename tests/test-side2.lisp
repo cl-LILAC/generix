@@ -321,6 +321,20 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
   (check "libgenerix_side2_grid.so loads and reports SIDE2_GRID_CABI_VERSION = 1"
     (and (side2-grid-cabi-available-p)
          (= +side2-grid-cabi-expected-version+ (side2-grid-cabi-version))))
+  (let ((dir (sb-ext:posix-getenv "SIDE2_FIXTURES")))
+    (when dir
+      (let ((grid (side2-grid-create 40 10)))
+        (unwind-protect
+             (with-open-file (in (format nil "~A/wide-glyph.s2f2" dir)
+                                 :element-type '(unsigned-byte 8))
+               (let ((bytes (make-array (file-length in) :element-type '(unsigned-byte 8))))
+                 (read-sequence bytes in)
+                 (check "Daemon wide tails count once in the native grid"
+                   (and (zerop (side2-grid-apply-s2f2 grid bytes))
+                        (= 65 (side2-grid-read-cell grid 0 3))
+                        (= 66 (side2-grid-read-cell grid 1 3))
+                        (= 67 (side2-grid-read-cell grid 1 4))))))
+          (side2-grid-destroy grid)))))
   (let* ((grid (side2-grid-create 40 12))
          (c1 (make-rgba-canvas 640 384))
          (c2 (make-rgba-canvas 640 384)))
@@ -652,6 +666,34 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                     (eq (side2-find-terminal cd 1)
                         (side2-pane-terminal
                          (side2-tab-active-shell (side2-space-active-tab (side2-daemon-active-space cd)))))))
+             (let* ((original (side2-tab-active-shell (side2-find-tab cd 3)))
+                    (panel (make-instance 'mc:side2-add-dialog-panel)))
+               (setf (mc::add-dialog-endpoint panel) cl-ep
+                     (mc::add-dialog-pane panel) original)
+               (mc::%add-dialog-sync-host-targets panel)
+               (check "Add dialog captures its initial workspace" (mc::%add-dialog-current-p panel))
+               (flet ((project (sid)
+                        (cl-side2:mock-transport-inject-text
+                         tr (cl-side2:json-stringify
+                             (cl-side2:jhash
+                              "type" "event" "event" "workspace.updated" "host" "demo"
+                              "payload" (cl-side2:jhash
+                                         "active_space_id" "2"
+                                         "spaces" (vector (cl-side2:jhash "space_id" "2" "name" "example"
+                                                                         "active_tab_id" "3" "tab_order" #("3")))
+                                         "tabs" (vector (cl-side2:jhash
+                                                         "tab_id" "3" "space_id" "2" "title" "shell"
+                                                         "shells" (vector (cl-side2:jhash "kind" "terminal"
+                                                                                         "session_id" sid))))))))
+                        (side2-poll)))
+                 (project "5")
+                 (check "Add dialog rejects a replacement target"
+                   (not (mc::%add-dialog-current-p panel)))
+                 (check "Replacing a shell at the same index invalidates the old pane"
+                   (and (not (side2-object-current-p original))
+                        (not (side2-close-shell original))
+                        (not (side2-select-shell original))))
+                 (project "1")))
              (prompt-tests tr cd)
              (reviewer-tests cd)
              ;; side2.v2 lifecycle events: created -> detached -> exited -> removed
