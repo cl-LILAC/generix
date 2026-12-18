@@ -176,12 +176,15 @@ through; any other value is printed readably and bounded."
     (when (packet-truncated-p packet)
       (format out "_Truncated to the ~(~S~) context budget._~%" (packet-detail-level packet)))))
 
+(defun packet-field-limit (budget)
+  (max 80 (floor budget 5)))
+
 (defun finalize-packet (packet object level)
   "Cut PACKET to LEVEL's budget. Whole fields are dropped from the end, then
 the body is cut at a line break where one is close."
   (let* ((budget (detail-budget level))
          (title (one-line (packet-title packet) 100))
-         (value-cap (max 80 (floor budget 5)))
+         (value-cap (packet-field-limit budget))
          (used (+ 8 (length (symbol-name (packet-kind packet))) (length title) 48))
          (truncated (packet-truncated-p packet))
          (kept nil))
@@ -457,15 +460,39 @@ character names do not count."
           (if lambda-list (prin1-to-string lambda-list) "()")))
     (error () nil)))
 
-(defun method-lines (function limit)
-  (let ((methods (sb-mop:generic-function-methods function)))
-    (loop for method in methods repeat limit
-          collect (format nil "~{~A ~}~A"
-                          (mapcar #'safe-print (method-qualifiers method))
-                          (safe-print (loop for spec in (sb-mop:method-specializers method)
-                                            collect (if (typep spec 'class) (class-name spec)
-                                                        (list 'eql (sb-mop:eql-specializer-object spec))))
-                                      160)))))
+(defun method-signature (method)
+  (format nil "~{~A ~}~A"
+          (mapcar #'safe-print (method-qualifiers method))
+          (safe-print (loop for spec in (sb-mop:method-specializers method)
+                            collect (if (typep spec 'class) (class-name spec)
+                                        (list 'eql (sb-mop:eql-specializer-object spec))))
+                      160)))
+
+(defun method-fields (methods)
+  "Group complete signatures within the same per-field cap as FINALIZE-PACKET.
+Stop formatting once the packet budget is exhausted, even for a very large generic."
+  (let* ((budget (detail-budget))
+         (cap (packet-field-limit budget))
+         (lines nil) (width 0) (fields nil))
+    (flet ((flush-lines ()
+             (when lines
+               (push (cons (if fields (format nil "Methods ~D" (1+ (length fields))) "Methods")
+                           (format nil "~{~A~^; ~}" (nreverse lines)))
+                     fields)
+               (setf lines nil width 0))))
+      (loop repeat (by-detail 0 8 (length methods))
+            while methods
+            do (let* ((line (method-signature (first methods)))
+                      (size (length line)))
+                 (when (or (> size cap) (> size budget)) (return))
+                 (when (> (+ width 2 size) cap) (flush-lines))
+                 (when lines (incf width 2))
+                 (incf width size)
+                 (decf budget size)
+                 (push line lines)
+                 (pop methods)))
+      (flush-lines)
+      (values (nreverse fields) (and methods t)))))
 
 (defun doc-text (text)
   (and (stringp text) (plusp (length text)) (one-line text (by-detail 140 400 1200))))
@@ -529,23 +556,23 @@ character names do not count."
          (symbol (cond ((symbolp name) name)
                        ((and (consp name) (eq (first name) 'setf) (symbolp (second name))) (second name))))
          (package (and symbol (symbol-package symbol)))
-         (generic (typep object 'generic-function)))
+         (generic (typep object 'generic-function))
+         (methods (and generic (sb-mop:generic-function-methods object))))
     (multiple-value-bind (file line source)
         (source-location object (and symbol (symbol-name symbol)) :excerpt (by-detail nil 1400 6000))
-      (make-context-packet
-       :function (let ((*package* (find-package :keyword))) (safe-print name 100))
-       :fields (append
-                (context-fields
-                 "Kind" (cond (generic (format nil "generic function, ~D method~:P"
-                                               (length (sb-mop:generic-function-methods object))))
-                              ((sb-kernel::closurep object) "closure")
-                              (t "compiled function"))
-                 "Lambda list" (arglist object package)
-                 "Documentation" (doc-text (ignore-errors (documentation object t)))
-                 "Methods" (and generic (not (eq *detail-level* :brief))
-                                (format nil "~{~A~^; ~}" (method-lines object (by-detail 0 8 64)))))
-                (source-fields file line))
-       :body source :language "lisp"))))
+      (multiple-value-bind (fields more)
+          (when (and methods (not (eq *detail-level* :brief))) (method-fields methods))
+        (make-context-packet
+         :function (let ((*package* (find-package :keyword))) (safe-print name 100))
+         :fields (append
+                  (context-fields
+                   "Kind" (cond (generic (format nil "generic function, ~D method~:P" (length methods)))
+                                ((sb-kernel::closurep object) "closure")
+                                (t "compiled function"))
+                   "Lambda list" (arglist object package)
+                   "Documentation" (doc-text (ignore-errors (documentation object t))))
+                  fields (source-fields file line))
+         :truncated-p more :body source :language "lisp")))))
 
 (defmethod serialize-for-agent ((object condition) &key detail-level)
   (declare (ignore detail-level))

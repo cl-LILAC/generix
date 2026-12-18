@@ -94,6 +94,20 @@
   (check "A generic function lists its methods"
          (let ((text (markdown #'serialize-for-agent :full)))
            (and (has text "generic function") (has text "; (STRING);") (has text ":AROUND (T)"))))
+  (flet ((signatures (packet)
+           (loop for (key . value) in (packet-fields packet)
+                 when (eql 0 (search "Methods" key))
+                   append (ag::split-string value #\;))))
+    (check "The full serializer packet includes every loaded method across bounded fields"
+           (let* ((packet (serialize-for-agent #'serialize-for-agent :detail-level :full))
+                  (lines (signatures packet)))
+             (and (= (length lines) (length (sb-mop:generic-function-methods #'serialize-for-agent)))
+                  (notany (lambda (line) (has line "…")) lines))))
+    (check "The standard eight-method preview reports truncation and brief omits signatures"
+           (let ((packet (serialize-for-agent #'serialize-for-agent)))
+             (and (= 8 (length (signatures packet)))
+                  (packet-truncated-p packet)
+                  (null (signatures (serialize-for-agent #'serialize-for-agent :detail-level :brief)))))))
   (let ((text (markdown (make-condition 'simple-error :format-control "Disk ~A is full"
                                                       :format-arguments '("sda")))))
     (check "A condition reports its type, message and severity"
