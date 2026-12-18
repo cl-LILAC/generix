@@ -77,8 +77,8 @@ the default side2d socket.")
 
 (defun note-side2-event (kind object)
   "Hook for GENERIX.SIDE2: remember events that may deserve a toast."
-  (when (member kind '(:agent-blocked :prompt-opened :link))
-    (push (cons kind object) *attention-queue*)))
+  (when (member kind '(:agent-blocked :agent-finished :prompt-opened :link))
+    (pushnew (cons kind object) *attention-queue* :test #'equal)))
 (setf *side2-event-hook* 'note-side2-event)
 
 (defun open-mission-control ()
@@ -1853,35 +1853,32 @@ Shift+PageUp/PageDown move through scrollback, and typing returns to the live ta
   "Current Side2 terminal font size (:AUTO or an integer pixel size 9..28)."
   *side2-terminal-font-size*)
 
+(defvar *terminal-face-cache* nil
+  "Shared by all terminal views. Rebuild on zoom or a live font reload.")
+
 (defun terminal-fonts ()
-  "The faces a grid may use, largest first, each as (font bold-font cell-width
-cell-height ascent). When *SIDE2-TERMINAL-FONT-SIZE* is an integer 9..28, locks
-to that explicit monospace font size; when :AUTO, uses the default 13px/11px
-auto-fit pair."
-  (let ((size *side2-terminal-font-size*))
-    (cond
-      ((integerp size)
-       (let ((px (max 9 (min 28 size))))
-         (if (sb-sys:find-foreign-symbol-address "generix_font_draw_clipped")
-             (let* ((font (generix.canvas:mono-font-handle px :bold-p nil))
-                    (bold (generix.canvas:mono-font-handle px :bold-p t)))
-               (if font
-                   (multiple-value-bind (nothing cell-w cell-h ascent) (%font-metrics font)
-                     (declare (ignore nothing))
-                     (list (list font bold (max 1 cell-w) (max 1 cell-h) ascent)))
-                   (list (list nil nil (max 5 (round (* px 6/10))) (max 10 (round (* px 12/10)))
-                               (max 8 (round (* px 9/10)))))))
-             (list (list nil nil (max 5 (round (* px 6/10))) (max 10 (round (* px 12/10)))
-                         (max 8 (round (* px 9/10))))))))
-      (t
-       (when (sb-sys:find-foreign-symbol-address "generix_font_draw_clipped")
-         (loop for (font bold) in (list (list generix.canvas::*font-regular*
-                                              generix.canvas::*font-mono-bold*)
-                                        (list generix.canvas::*font-mono-small* nil))
-               when font
-                 collect (multiple-value-bind (nothing cell-w cell-h ascent) (%font-metrics font)
-                           (declare (ignore nothing)) ; a void routine's first value
-                           (list font bold (max 1 cell-w) (max 1 cell-h) ascent))))))))
+  "Return the largest-first grid faces. Each lists regular and bold handles,
+cell width, height, ascent and the native glyph drawing function."
+  (let ((size *side2-terminal-font-size*)
+        (regular generix.canvas::*font-regular*))
+    (unless (and (eql size (first *terminal-face-cache*))
+                 (eq regular (second *terminal-face-cache*)))
+      (let ((draw (sb-sys:find-foreign-symbol-address "generix_font_draw_clipped")))
+        (flet ((face (font bold)
+                 (when (and draw font)
+                   (multiple-value-bind (_ cw ch ascent) (%font-metrics font)
+                     (declare (ignore _))
+                     (list font bold (max 1 cw) (max 1 ch) ascent draw)))))
+          (let ((faces
+                  (if (integerp size)
+                      (let ((px (max 9 (min 28 size))))
+                        (list (or (face (mono-font-handle px) (mono-font-handle px :bold-p t))
+                                  (list nil nil (max 5 (round (* px 6) 10))
+                                        (max 10 (round (* px 12) 10)) (max 8 (round (* px 9) 10))))))
+                      (remove nil (list (face regular generix.canvas::*font-mono-bold*)
+                                        (face generix.canvas::*font-mono-small* nil))))))
+            (setf *terminal-face-cache* (list size regular faces))))))
+    (third *terminal-face-cache*)))
 
 (defun visible-rect (node root)
   "NODE's rectangle clipped by every ancestor, in canvas pixels."
@@ -1897,9 +1894,9 @@ auto-fit pair."
 
 (defun terminal-grid-size (node)
   "Columns, rows and cell size NODE has room for in its largest face."
-  (destructuring-bind (&optional font bold (cell-w 8) (cell-h 16) ascent)
+  (destructuring-bind (&optional font bold (cell-w 8) (cell-h 16) ascent draw)
       (first (terminal-fonts))
-    (declare (ignore font bold ascent))
+    (declare (ignore font bold ascent draw))
     (let ((cols (max 2 (min 512 (floor (- (ui-w node) (* 2 +term-inset+)) cell-w)))))
       (values cols (max 1 (min 512 (floor 32768 cols)
                                (floor (- (ui-h node) (* 2 +term-inset+)) cell-h)))
@@ -1916,26 +1913,26 @@ terminal has a grid to paint."
              (y1 (min (canvas-height canvas) (- bottom +term-inset+)))
              (fonts (terminal-fonts))
              ;; The largest face that shows the whole grid, else the smallest.
-             (face (or (find-if (lambda (face)
-                                  (and (<= (* cols (third face)) (- x1 x0))
-                                       (<= (* rows (fourth face)) (- y1 y0))))
-                                fonts)
+             (face (or (loop for f in fonts
+                             when (and (<= (* cols (third f)) (- x1 x0))
+                                       (<= (* rows (fourth f)) (- y1 y0)))
+                               return f)
                        (car (last fonts))
-                       (list nil nil 8 16 12)))
+                       '(nil nil 8 16 12)))
              (cell-w (third face)) (cell-h (fourth face))
              ;; A grid taller than the view keeps its last rows, where the prompt is.
              (grid-y (if (> (* rows cell-h) (- y1 y0)) (- y1 (* rows cell-h)) y0))
              (ansi (theme-ansi-palette theme))
-             (draw (and (first face)
-                        (sb-sys:find-foreign-symbol-address "generix_font_draw_clipped")))
+             (fields (list x0 grid-y x0 y0 x1 y1 x0 y0 x1 y1 cell-w cell-h (fifth face)))
              (layout (list cols rows state (ui-draw-x node root) (ui-draw-y node root)
                            (ui-w node) (ui-h node) (canvas-width canvas) (canvas-height canvas)
                            cell-w cell-h x0 grid-y y0)))
+        (declare (dynamic-extent fields layout))
         (flet ((address (font) (if font (sb-sys:sap-int font) 0)))
           (setf (sb-sys:sap-ref-64 sap 0) (address (first face))
                 (sb-sys:sap-ref-64 sap 8) (address (second face))
-                (sb-sys:sap-ref-64 sap 16) (or draw 0)))
-        (loop for value in (list x0 grid-y x0 y0 x1 y1 x0 y0 x1 y1 cell-w cell-h (fifth face))
+                (sb-sys:sap-ref-64 sap 16) (or (sixth face) 0)))
+        (loop for value in fields
               for offset from 24 by 4
               do (setf (sb-sys:signed-sap-ref-32 sap offset) value))
         (setf (sb-sys:sap-ref-32 sap 80) (ash (theme-well-fg theme) -8)
@@ -1948,14 +1945,15 @@ terminal has a grid to paint."
           (loop for value in layout for i from 0 do (setf (aref key i) value))
           (setf (term-canvas node) canvas
                 (term-row-saps node)
-                (let ((saps (make-array rows)) (stride (* 4 (canvas-width canvas)))
-                      (last-y (max 0 (1- (canvas-height canvas)))))
+                (let* ((saps (make-array rows)) (stride (canvas-stride canvas))
+                       (sfp (canvas-scale-fp canvas))
+                       (px (canvas-scale-px x0 sfp))
+                       (last-y (max 0 (1- (canvas-height canvas)))))
                   (dotimes (row rows saps)
-                    (setf (svref saps row)
-                          (sb-sys:sap+ (canvas-sap canvas)
-                                       (+ (* (min last-y (max y0 (+ grid-y (* row cell-h))))
-                                             stride)
-                                          (* 4 x0))))))))
+                    (let ((y (min last-y (max y0 (+ grid-y (* row cell-h))))))
+                      (setf (svref saps row)
+                            (sb-sys:sap+ (canvas-sap canvas)
+                                         (+ (* (canvas-scale-px y sfp) stride) (* 4 px)))))))))
         (and (plusp cols) (plusp rows) (< x0 x1) (< y0 y1))))))
 
 (defun terminal-message (terminal)
@@ -1983,18 +1981,29 @@ terminal has a grid to paint."
           (term-sel-dragging node) nil)
     (ui-invalidate node)))
 
+(defun %side2-physical-grid (key sfp)
+  "Match %CL-PAINT-TERMINAL: round the origin and each cell extent separately."
+  (values (canvas-scale-px (aref key +tk-grid-x+) sfp)
+          (canvas-scale-px (aref key +tk-grid-y+) sfp)
+          (canvas-scale-px (aref key +tk-cell-w+) sfp)
+          (canvas-scale-px (aref key +tk-cell-h+) sfp)))
+
 (defun %side2-term-point->cell (node x y)
+  "Map content-local logical pixels to the painted viewport row and column.
+The grid already maps viewport rows into scrollback for both paint and copy."
   (let* ((key (term-key node))
          (cols (aref key +tk-cols+))
          (rows (aref key +tk-rows+))
-         (cell-w (aref key +tk-cell-w+))
-         (cell-h (aref key +tk-cell-h+))
-         (root (ui-root-of node))
-         (ox (if root (- (ui-draw-x node root) (ui-x node)) 0))
-         (oy (if root (- (ui-draw-y node root) (ui-y node)) 0)))
-    (when (and (plusp cols) (plusp rows) (plusp cell-w) (plusp cell-h))
-      (values (max 0 (min (1- rows) (floor (- (+ y oy) (aref key +tk-grid-y+)) cell-h)))
-              (max 0 (min (1- cols) (floor (- (+ x ox) (aref key +tk-grid-x+)) cell-w)))))))
+         (canvas (term-canvas node)))
+    (when (and canvas (plusp cols) (plusp rows))
+      ;; The cached draw position includes the root origin, but not the
+      ;; grid inset or the upward shift when only the last rows fit.
+      (let* ((sfp (canvas-scale-fp canvas))
+             (px (canvas-scale-px (+ (aref key +tk-x+) (- x (ui-x node))) sfp))
+             (py (canvas-scale-px (+ (aref key +tk-y+) (- y (ui-y node))) sfp)))
+        (multiple-value-bind (gx gy cw ch) (%side2-physical-grid key sfp)
+          (values (max 0 (min (1- rows) (floor (- py gy) ch)))
+                  (max 0 (min (1- cols) (floor (- px gx) cw)))))))))
 
 (defun %side2-word-char-p (ch)
   (and ch (or (alphanumericp ch) (find ch "_-./:~+"))))
@@ -2162,39 +2171,24 @@ terminal has a grid to paint."
   (let* ((key (term-key node))
          (cols (aref key +tk-cols+))
          (rows (aref key +tk-rows+))
-         (cell-w (aref key +tk-cell-w+))
-         (cell-h (aref key +tk-cell-h+))
-         (gx (aref key +tk-grid-x+))
-         (gy (aref key +tk-grid-y+))
-         (vtop (aref key +tk-top+))
-         (sfp (generix.canvas:canvas-scale-fp canvas))
-         (hi-p (> sfp generix.canvas:+canvas-scale-fp-one+))
-         (sgx (if hi-p (generix.canvas:canvas-scale-px gx sfp) gx))
-         (sgy (if hi-p (generix.canvas:canvas-scale-px gy sfp) gy))
-         (svtop (if hi-p (generix.canvas:canvas-scale-px vtop sfp) vtop))
-         (scw (if hi-p (max 1 (generix.canvas:canvas-scale-px cell-w sfp)) cell-w))
-         (sch (if hi-p (max 1 (generix.canvas:canvas-scale-px cell-h sfp)) cell-h))
+         (sap (term-view node))
+         (x0 (sb-sys:signed-sap-ref-32 sap 32))
+         (y0 (sb-sys:signed-sap-ref-32 sap 36))
+         (x1 (sb-sys:signed-sap-ref-32 sap 40))
+         (y1 (sb-sys:signed-sap-ref-32 sap 44))
          (tint (bevel-ramp-base (theme-active-ramp theme))))
-    (when (and (plusp cols) (plusp rows) (plusp scw) (plusp sch))
+    (multiple-value-bind (gx gy cw ch) (%side2-physical-grid key (canvas-scale-fp canvas))
       (multiple-value-bind (sr sc er ec) (%side2-term-normalize-selection node)
-        (setf sr (max 0 (min (1- rows) sr))
-              er (max 0 (min (1- rows) er))
-              sc (max 0 (min (1- cols) sc))
-              ec (max 0 (min (1- cols) ec)))
-        (loop for r from sr to er
-              for start-c = (if (= r sr) sc 0)
-              for end-c = (if (= r er) ec (1- cols))
-              for ry0 = (+ sgy (* r sch))
-              for ry1 = (+ ry0 sch)
-              for cy0 = (max svtop ry0)
-              when (and (<= start-c end-c) (< cy0 ry1))
-                do (%side2-blend-selection-rect-phys
-                    canvas
-                    (+ sgx (* start-c scw))
-                    cy0
-                    (* (1+ (- end-c start-c)) scw)
-                    (- ry1 cy0)
-                    tint))))))
+        ;; Use the same inset viewport as the native painter, including partially
+        ;; visible first and last cells of a clipped grid.
+        (with-widget-clip (canvas x0 y0 (- x1 x0) (- y1 y0))
+          (loop for r from sr to (min er (1- rows))
+                for start-c = (if (= r sr) sc 0)
+                for end-c = (if (= r er) (min ec (1- cols)) (1- cols))
+                when (<= start-c end-c)
+                  do (%side2-blend-selection-rect-phys
+                      canvas (+ gx (* start-c cw)) (+ gy (* r ch))
+                      (* (1+ (- end-c start-c)) cw) ch tint)))))))
 
 (defmethod ui-render ((node ui-side2-terminal) canvas theme root)
   (let* ((x (ui-draw-x node root)) (y (ui-draw-y node root))
@@ -2267,16 +2261,22 @@ steady path allocates nothing."
                       (w (sb-sys:signed-sap-ref-32 sap 168)) (h (sb-sys:signed-sap-ref-32 sap 172))
                       (cell-h (aref key +tk-cell-h+)) (grid-y (aref key +tk-grid-y+))
                       (row (floor (- y grid-y) cell-h)) (saps (term-row-saps node))
-                      (stride (* 4 (canvas-width canvas)))
+                      ;; Damage comes back in logical pixels. The texture and
+                      ;; backing store both use physical coordinates.
+                      (stride (canvas-stride canvas))
+                      (sfp (canvas-scale-fp canvas))
+                      (px (canvas-scale-px x sfp)) (py (canvas-scale-px y sfp))
                       (texture (generix.tier1:surface-entry-texture-id (window-entry win)))
                       (rect (term-last-rect node)))
                  (when (and (plusp w) (plusp h))
                    (generix.hal:backend-upload-texture
-                    (generix.tier1:engine-backend engine) texture x y w h
+                    (generix.tier1:engine-backend engine) texture px py
+                    (- (canvas-scale-px (+ x w) sfp) px)
+                    (- (canvas-scale-px (+ y h) sfp) py)
                     (if (and (= x (aref key +tk-grid-x+)) (< -1 row (length saps))
                              (= y (max (aref key +tk-top+) (+ grid-y (* row cell-h)))))
                         (svref saps row)
-                        (sb-sys:sap+ (canvas-sap canvas) (+ (* y stride) (* 4 x))))
+                        (sb-sys:sap+ (canvas-sap canvas) (+ (* py stride) (* 4 px))))
                     stride)
                    (generix.tier1:engine-mark-dirty engine)
                    (setf (aref rect 0) x (aref rect 1) y (aref rect 2) w (aref rect 3) h)

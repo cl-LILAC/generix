@@ -457,7 +457,68 @@ Each VIEW-ID maintains independent dirty-row damage tracking."
           (endpoint-daemon endpoint) daemon)
     daemon))
 
-(defun %cl-project-session (daemon s &key lifecycle-override)
+(defconstant +completion-idle-ms+ 5000
+  "Continuous idle required before treating a pause between tools as a completion.")
+(defvar *poll-clock* #'cl-side2:monotonic-ms
+  "Monotonic millisecond clock for scheduling and polling SIDE2 deadlines.")
+(defvar *next-completion-ms* nil
+  "Earliest possible idle deadline. Cancelled deadlines cost at most one extra scan.")
+
+(defun %schedule-completion (deadline)
+  (when (or (null *next-completion-ms*) (< deadline *next-completion-ms*))
+    (setf *next-completion-ms* deadline))
+  nil)
+
+(defun %track-agent-turn (term agent previous snapshot)
+  ;; Observe each status, even when several arrive in a single client poll.
+  ;; SIDE2 v2 supplies no turn id. Only work arms the next idle notification.
+  (let ((state (side2-agent-state agent)))
+    (when (or (eq snapshot :welcome) (not (eq state previous)))
+      (setf (%terminal-idle-deadline term) nil)
+      (case state
+        (:working (setf (%terminal-turn term) :working))
+        (:blocked
+         (unless (or snapshot (eq :blocked (%terminal-turn term)))
+           (%signal :agent-blocked agent))
+         (setf (%terminal-turn term) :blocked))
+        (:idle
+         (cond (snapshot (setf (%terminal-turn term) nil))
+               ((eq :working (%terminal-turn term))
+                (%schedule-completion
+                 (setf (%terminal-idle-deadline term)
+                       (+ (funcall *poll-clock*) +completion-idle-ms+))))))
+        ;; Unknown breaks continuous idle but cannot itself arm a new turn.
+        (otherwise
+         (when (or snapshot (eq state :exited))
+           (setf (%terminal-turn term) nil)))))))
+
+(defun %confirm-completion (term now)
+  (let ((due (%terminal-idle-deadline term)))
+    (when due
+      (if (> due now)
+          (%schedule-completion due)
+          (let ((agent (side2-terminal-agent term)))
+            (setf (%terminal-idle-deadline term) nil)
+            (when (and agent (eq :idle (side2-agent-state agent))
+                       (side2-terminal-alive-p term))
+              (setf (%terminal-turn term) :finished)
+              (%signal :agent-finished term)
+              t))))))
+
+(defun %poll-completions (now)
+  "Confirm idle only after draining incoming statuses. Wake the UI even on a silent socket."
+  (when (and *next-completion-ms* (>= now *next-completion-ms*))
+    (setf *next-completion-ms* nil)
+    (let ((changed nil))
+      (dolist (ep *endpoints*)
+        (let ((daemon (endpoint-daemon ep)))
+          (when (and daemon (side2-daemon-live-p daemon))
+            (dolist (term (side2-daemon-terminals daemon))
+              (when (%confirm-completion term now)
+                (setf changed t))))))
+      (when changed (%touch) t))))
+
+(defun %cl-project-session (daemon s &key lifecycle-override snapshot)
   "Project one cl-side2:side2-session into interned SIDE2-TERMINAL and SIDE2-AGENT."
   (let* ((sid (cl-side2:session-id s))
          (lifecycle (or lifecycle-override (cl-side2:session-lifecycle s)))
@@ -523,8 +584,7 @@ Each VIEW-ID maintains independent dirty-row damage tracking."
                   (when new-p
                     (setf (side2-daemon-agents daemon)
                           (append (side2-daemon-agents daemon) (list agent))))
-                  (when (and (eq new-state :blocked) (not (eq prev-state :blocked)))
-                    (%signal :agent-blocked agent))
+                  (%track-agent-turn term agent prev-state snapshot)
                   (unless (eq new-state prev-state)
                     (%fire :on-agent-state-change agent prev-state))))))
           term))))
@@ -647,7 +707,7 @@ Each VIEW-ID maintains independent dirty-row damage tracking."
     (setf (side2-daemon-prompts daemon) (nreverse seen))
     (%retain daemon 'side2-prompt seen)))
 
-(defun %cl-project-full-fleet (endpoint)
+(defun %cl-project-full-fleet (endpoint &optional (snapshot :refresh))
   "Synchronize all spaces, tabs, panes, sessions, agents, and prompts from cl-side2 into Generix."
   (let* ((client (cl-endpoint-client endpoint))
          (fleet (cl-side2:client-fleet client))
@@ -655,7 +715,7 @@ Each VIEW-ID maintains independent dirty-row damage tracking."
          (live-terms nil)
          (live-agents nil))
     (dolist (s (cl-side2:fleet-list-sessions fleet))
-      (let ((term (%cl-project-session daemon s)))
+      (let ((term (%cl-project-session daemon s :snapshot snapshot)))
         (when term
           (push term live-terms)
           (let ((ag (%lookup daemon 'side2-agent (side2-object-id term))))
@@ -683,7 +743,7 @@ Each VIEW-ID maintains independent dirty-row damage tracking."
            (%fire :on-endpoint-state endpoint prev))))
       (:welcome
        (let ((prev (endpoint-state endpoint)))
-         (%cl-project-full-fleet endpoint)
+         (%cl-project-full-fleet endpoint :welcome)
          (setf (endpoint-state endpoint) :connected
                (endpoint-synced-p endpoint) t
                (endpoint-message endpoint) ""
@@ -742,6 +802,9 @@ Each VIEW-ID maintains independent dirty-row damage tracking."
            (%dispatch-transcript-stream endpoint ev))))
       (:disconnected
        (let ((prev (endpoint-state endpoint)))
+         (when daemon
+           (dolist (term (side2-daemon-terminals daemon))
+             (side2-acknowledge-completion term)))
          (setf (endpoint-state endpoint) :disconnected
                (endpoint-synced-p endpoint) nil
                (endpoint-message endpoint) (if (stringp payload) payload "disconnected"))
@@ -835,8 +898,10 @@ Rebuild borrowed descriptor numbers each cycle so reconnects never leave stale w
     (setf timeout-ms (%tunnel-wait-ms timeout-ms (cl-side2:monotonic-ms))))
   (unless *endpoints*
     (return-from side2-wait-events (generix.hal:backend-wait-events backend timeout-ms)))
-  (let ((now (cl-side2:monotonic-ms)) (count 0))
+  (let ((now (funcall *poll-clock*)) (count 0))
     (declare (type fixnum count))
+    (when *next-completion-ms*
+      (setf timeout-ms (min timeout-ms (max 0 (- *next-completion-ms* now)))))
     (flet ((watch (fd write-p)
              (when fd
                (when (= (* 2 count) (length *wait-pairs*))
@@ -864,9 +929,10 @@ Rebuild borrowed descriptor numbers each cycle so reconnects never leave stale w
 
 (defun %poll-cl-side2-endpoints ()
   (when *endpoints*
-    (let ((now (cl-side2:monotonic-ms)) (changed nil))
-      (dolist (ep *endpoints* changed)
-        (when (%cl-poll-endpoint ep now) (setf changed t))))))
+    (let ((now (funcall *poll-clock*)) (changed nil))
+      (dolist (ep *endpoints*)
+        (when (%cl-poll-endpoint ep now) (setf changed t)))
+      (or (%poll-completions now) changed))))
 
 (defun %connect-cl-side2-endpoint (socket-path name endpoint transport min-ms max-ms)
   (load-side2-grid-library)

@@ -908,6 +908,115 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
       (check "TO can explicitly select the remaining peer"
         (and (eq (side2-find-agent da 41) (mc::review-target app)) (ui-enabled-p send))))))
 
+(defun completion-tests ()
+  "Drive the real reducer, poll and desktop queue with deterministic monotonic time."
+  (let* ((now 0)
+         (generix.side2::*poll-clock* (lambda () now))
+         (generix.side2::*next-completion-ms* nil)
+         (mc::*attention-queue* nil)
+         (idle-ms generix.side2::+completion-idle-ms+)
+         (tr (cl-side2:make-mock-transport :auto-open-p t))
+         (ep (side2-connect :transport tr)))
+    (labels ((tick (&optional (ms 0))
+               (incf now ms)
+               (when (side2-poll) (mc:side2-flush-attention)))
+             (inject (msg)
+               (cl-side2:mock-transport-inject-text tr (cl-side2:json-stringify msg)))
+             (session (state)
+               (cl-side2:jhash "session_id" "41" "alive" :true "harness" "codex" "state" state))
+             (welcome (state)
+               (inject (cl-side2:jhash "type" "welcome" "protocol" "side2.v2" "peer_id" "turns"
+                                      "epoch" "1" "daemon_id" "490" "terminals" (vector (session state))))
+               (tick))
+             (status (&rest states)
+               (dolist (state states)
+                 (inject (cl-side2:jhash "type" "event" "event" "terminal.status"
+                                        "payload" (session state))))
+               (tick))
+             (only-toast (word)
+               (let ((all (list-notifications)))
+                 (and (= 1 (length all)) (search word (notification-summary (first all)))))))
+      (unwind-protect
+           (progn
+             (dismiss-notification :all)
+             (welcome "idle")
+             (let ((term (side2-find-terminal (endpoint-daemon ep) 41)))
+               (status "working")
+               (status "idle")
+               (tick (1- idle-ms))
+               ;; Even transitions within a single socket drain interrupt the timer.
+               (status "working" "idle")
+               (tick 1)
+               (status "unknown")
+               (tick idle-ms)
+               (status "working")
+               (check "Pauses and unknown status between tools do not finish the turn"
+                 (and (not (notifications-present-p)) (eq :working (mc:side2-node-status-dot term))))
+               (status "idle")
+               (tick (1- idle-ms))
+               (status "idle")
+               (check "Repeated idle samples neither notify early nor set the local unread dot"
+                 (and (not (notifications-present-p)) (eq :idle (mc:side2-node-status-dot term))))
+               (tick 1)
+               (check "A silent socket still delivers one completion at sustained idle"
+                 (and (only-toast "finished") (eq :done-unread (mc:side2-node-status-dot term))))
+               (status "idle" "unknown" "idle")
+               (mc:side2-workbench-poll)
+               (mc:side2-flush-attention)
+               (tick idle-ms)
+               (check "Repeated views and status samples do not repeat completion"
+                 (only-toast "finished"))
+               (dismiss-notification :all)
+               (status "working" "idle")
+               (tick idle-ms)
+               (check "New work in the same session can complete independently"
+                 (only-toast "finished"))
+               (dismiss-notification :all)
+               (status "working" "idle")
+               (mc::side2-mark-terminal-viewed term)
+               (tick idle-ms)
+               (check "Viewing the pending result consumes both the toast and the badge"
+                 (and (not (notifications-present-p)) (eq :idle (mc:side2-node-status-dot term))))
+               (status "working" "idle")
+               (welcome "idle")
+               (tick idle-ms)
+               (status "working")
+               (welcome "idle")
+               (welcome "blocked")
+               (tick idle-ms)
+               (check "Reconnect snapshots reusing the same terminal never replay idle or blocked"
+                 (and (eq term (side2-find-terminal (endpoint-daemon ep) 41))
+                      (not (notifications-present-p))))
+               (status "working" "idle")
+               (status "blocked")
+               (status "unknown" "blocked")
+               (tick idle-ms)
+               (check "Blocked alerts once, immediately, and supersedes pending completion"
+                 (and (only-toast "blocked") (eq :blocked (mc:side2-node-status-dot term))))
+               (dismiss-notification :all)
+               (inject (cl-side2:jhash "type" "event" "event" "prompt.created"
+                                      "payload" (cl-side2:jhash "session_id" "41" "prompt_id" "7"
+                                                               "prompt_epoch" "2" "question" "Run?"
+                                                               "options" #("Yes" "No"))))
+               (status "working" "blocked")
+               (status "working" "idle")
+               (tick idle-ms)
+               (check "An open prompt gets only its own question toast"
+                 (and (only-toast "asks") (not (side2-terminal-done-unread-p term))))
+               (dismiss-notification :all)
+               (welcome "idle")
+               (let ((mc:*side2-notify-on-idle-p* nil))
+                 (status "working" "idle")
+                 (tick idle-ms)
+                 (check "Disabling toasts keeps the confirmed unread badge"
+                   (and (not (notifications-present-p)) (eq :done-unread (mc:side2-node-status-dot term)))))
+               (status "working" "idle")
+               (status "exited")
+               (tick idle-ms)
+               (check "Exit cancels pending completion" (not (notifications-present-p)))))
+        (side2-disconnect ep)
+        (dismiss-notification :all)))))
+
 (defun peer-prompt-tests ()
   "Two synthetic daemons deliberately reuse the session, prompt ID and epoch."
   (let* ((left (cl-side2:make-mock-transport :auto-open-p t))
@@ -990,6 +1099,152 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
         (side2-disconnect a)
         (side2-disconnect b)
         (dismiss-notification :all)))))
+
+(defun selection-capture (canvas percent)
+  (let* ((w (canvas-pixel-width canvas)) (h (canvas-pixel-height canvas))
+         (rgba (make-array (* 4 w h) :element-type '(unsigned-byte 8))))
+    (loop for i from 0 below (length rgba) by 4
+          for bgra = (sb-sys:sap-ref-32 (canvas-sap canvas) i)
+          do (setf (aref rgba i) (ldb (byte 8 16) bgra)
+                   (aref rgba (+ i 1)) (ldb (byte 8 8) bgra)
+                   (aref rgba (+ i 2)) (ldb (byte 8 0) bgra)
+                   (aref rgba (+ i 3)) 255))
+    (write-rgba-png (format nil "build/side2-selection-~D.png" percent) rgba w h)))
+
+(defun selection-tests-at-scale (term percent)
+  ;; Locate the colored word in the C painter's pixels, independently of
+  ;; the Lisp view key. The tall grid is bottom-aligned and partly clipped.
+  (let* ((scale (round (* percent +canvas-scale-fp-one+) 100))
+         (canvas (make-rgba-canvas 680 375 :scale-fp scale))
+         (root (make-instance 'ui-root))
+         (node (make-instance 'mc::ui-side2-terminal))
+         (theme (generix.theme:active-theme))
+         (mc:*side2-terminal-font-size* 15)
+         (mc:*chat-input-max-lines* 2)
+         (input (make-instance 'mc:chat-composer-input
+                               :value (format nil "Hidden~%Earlier~%Select message text~%Last line"))))
+    (flet ((pixel (x y)
+             (sb-sys:sap-ref-32 (canvas-sap canvas) (+ (* y (canvas-stride canvas)) (* x 4))))
+           (inside-start (p) (ceiling (* p +canvas-scale-fp-one+) scale))
+           (inside-end (p) (floor (* p +canvas-scale-fp-one+) scale))
+           (drag (widget x1 y1 x2 y2)
+             (multiple-value-bind (handled generix.ui::*captured-target*)
+                 (ui-handle-pointer widget :press x1 y1 272 0)
+               (assert (and handled (eq widget generix.ui::*captured-target*)))
+               (ui-handle-pointer widget :motion x2 y2 0 0)
+               (ui-handle-pointer widget :release x2 y2 272 0))))
+      (unwind-protect
+           (progn
+             (canvas-clear canvas (generix.theme:theme-well-base theme))
+             (setf (generix.ui::root-origin-x root) 9 (generix.ui::root-origin-y root) 23
+                   (mc::term-terminal node) term)
+             (ui-attach root node)
+             (ui-attach root input)
+             (ui-layout root 0 0 660 350)
+             (ui-layout node 27 31 600 210)
+             (ui-layout input 27 259 600 70)
+             (ui-render root canvas theme root)
+             (let ((left (canvas-pixel-width canvas)) (right 0)
+                   (top (canvas-pixel-height canvas)) (bottom 0))
+               (dotimes (y (canvas-pixel-height canvas))
+                 (dotimes (x (canvas-pixel-width canvas))
+                   (when (= #xff275260 (pixel x y))
+                     (setf left (min left x) right (max right x)
+                           top (min top y) bottom (max bottom y)))))
+               (assert (and (< left right) (< top bottom)))
+               ;; Drag corner to corner, one representable pointer position
+               ;; inside each edge. Either axis drifting a cell will fail.
+               (drag node (- (inside-start left) 9) (- (inside-start top) 23)
+                          (- (inside-end right) 9) (- (inside-end bottom) 23))
+               (check (format nil "Drag selects the painted cells and text in scrollback at ~D%" percent)
+                 (and (mc::term-sel-active node)
+                      (equal '(20 47 20 52) (multiple-value-list (mc::%side2-term-normalize-selection node)))
+                      (equal "TARGET" (mc::side2-terminal-extract-text term
+                                       (mc::term-sel-r0 node) (mc::term-sel-c0 node)
+                                       (mc::term-sel-r1 node) (mc::term-sel-c1 node)))))
+               (ui-render node canvas theme root)
+               (check (format nil "Selection tint spans the painted word at ~D%" percent)
+                 (and (/= #xff275260 (pixel left top)) (/= #xff275260 (pixel right bottom)))))
+             (ui-focus root input)
+             (ui-handle-pointer input :press (+ 27 6) (+ 259 70 -1) 272 0)
+             (check (format nil "Bottom padding hits the last visible composer line at ~D%" percent)
+               (and (= 7 (generix.ui::text-cursor input)) (zerop (mc::composer-scroll-line input))))
+             (ui-handle-scroll input 0 1 1)
+             (ui-handle-scroll input 0 1 1)
+             (ui-render input canvas theme root)
+             (let ((x (+ 27 6)) (y (+ 259 5 (floor (mc::composer-line-h input) 2))))
+               (drag input (+ x (measure-text-at-scale "Select " scale :font :ui)) y
+                           (+ x (measure-text-at-scale "Select message" scale :font :ui)) y))
+             (check (format nil "Scrolled composer selects the displayed character range at ~D%" percent)
+               (and (= 2 (mc::composer-scroll-line input))
+                    (equal "message" (subseq (ui-value input) (generix.ui::text-anchor input)
+                                             (generix.ui::text-cursor input)))))
+             (ui-render root canvas theme root)
+             (when *capture* (selection-capture canvas percent))
+             (dotimes (i 4) (ui-render root canvas theme root))
+             (let ((before (settled-heap-bytes)))
+               (dotimes (i 32) (ui-render root canvas theme root))
+               (let ((bytes (- (settled-heap-bytes) before)))
+                 (check (format nil "Steady selected terminal and composer at ~D% allocate 0 B (actual ~D)" percent bytes)
+                   (zerop bytes)))))
+        (mc::release-terminal-view node)
+        (destroy-rgba-canvas canvas)))))
+
+(defun selection-tests (term)
+  (let* ((grid (generix.side2::%cl-terminal-grid term))
+         (history (make-instance 'cl-side2:side2-session :scrollback-total 3
+                                 :scrollback-rows #("one" "two" "three")))
+         (frame (cl-side2:encode-s2f2-frame
+                 :snapshot nil :session-id (side2-object-id term) :generation 6
+                 :dirty-rows (list (cons 17 (list (list :text (format nil "~47A" "Look for the highlighted word"))
+                                                  (list :text "TARGET" :bg-tag 2 :bg-r 39 :bg-g 82 :bg-b 96)
+                                                  (list :text " here.")))))))
+    (assert (zerop (side2-grid-apply-s2f2 grid frame)))
+    (generix.side2::%install-history grid history)
+    (unwind-protect
+         (progn
+           (assert (= 3 (side2-grid-scroll grid :lines 3)))
+           (dolist (percent '(100 125 150 200))
+             (selection-tests-at-scale term percent)))
+      (side2-grid-scroll grid :tail))))
+
+(defun capture-embedded-selection ()
+  "Exercise the actual Workbench frame, rail, header and captured drag."
+  (let* ((win (invoke-command 'open-workbench nil))
+         (app (native-window-app win))
+         (entry (window-entry win))
+         (backend (session-backend *session*)))
+    (unwind-protect
+         (progn
+           (wb:select-mode app :side2)
+           (pump 4)
+           (let* ((control (wb::%workbench-mounted-side2-mc app))
+                  (node (mc::widget control :terminal-view))
+                  (key (mc::term-key node)))
+             (mc:set-side2-auto-claim control nil)
+             (mc:set-side2-active-view control :terminal)
+             (mc:set-side2-terminal-focus control t)
+             (pump 4)
+             (flet ((point (col)
+                      (hal-inject-pointer-motion
+                       backend
+                       (float (+ (surface-entry-x entry) (aref key mc::+tk-grid-x+)
+                                 (* (aref key mc::+tk-cell-w+) (+ col 1/2))))
+                       (float (+ (surface-entry-y entry) (aref key mc::+tk-grid-y+)
+                                 (* (aref key mc::+tk-cell-h+) (+ 17 1/2)))))
+                      (pump)))
+               (point 47)
+               (hal-inject-pointer-button backend 272 1 0)
+               (pump)
+               (point 52)
+               (hal-inject-pointer-button backend 272 0 0))
+             (dotimes (i 10) (session-step *session* :timeout-ms 16))
+             (capture-session-png *session* "build/side2-workbench.png")
+             (check "Headless Workbench routes a screen-space drag to the embedded terminal"
+               (and (mc::term-sel-active node)
+                    (equal '(17 47 17 52) (multiple-value-list (mc::%side2-term-normalize-selection node)))
+                    (probe-file "build/side2-workbench.png")))))
+      (window-close-request win (session-engine *session*)))))
 
 (defun lifecycle-tests ()
   (check "Workbench starts with the shared client"
@@ -1104,6 +1359,7 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                      (and (= gc 80) (= gr 24) (= gstate 2)
                           (= 1 (side2-terminal-frames cterm))
                           (string= "cl-side2 live!" (side2-terminal-row-text cterm 0))))))
+               (selection-tests cterm)
                ;; TranscriptStream monotonic rev upsert RUNNING -> DONE in side2-chat-ui!
                (setf mc-win (invoke-command 'open-side2-mission-control nil))
                (pump 4)
@@ -1171,10 +1427,10 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                           (string= "All checks passed" (mc::chat-message-tool-output tool1))
                           (not (mc::chat-message-tool-error-p tool1))))))
                (when *capture*
-                 (dotimes (i 10) (session-step *session* :timeout-ms 16))
-                 (capture-session-png *session* "build/side2-workbench.png")
-                 (check "Headless Workbench renders a frame"
-                   (probe-file "build/side2-workbench.png"))
+                 (window-close-request mc-win (session-engine *session*))
+                 (setf mc-win nil)
+                 (pump 2)
+                 (capture-embedded-selection)
                  (return-from lifecycle-tests t))
                (dismiss-notification :all)
                (pump 40)
@@ -1208,6 +1464,7 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                 (progn
                   (side2-grid-cabi-tests)
                   (chat-rendering-tests)
+                  (completion-tests)
                   (peer-prompt-tests)
                   (lifecycle-tests)
                   ;; Keep forced-disconnect teardown outside the idle measurement.
