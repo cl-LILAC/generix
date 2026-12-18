@@ -71,6 +71,36 @@
         (and (eq p (first (q:quota-providers))) (eq b (first (q:provider-buckets p)))
              (eq :current (q:quota-state p)))))))
 
+(defun async-quota-test (path)
+  (let ((saved (uiop:read-file-string path))
+        (provider (first (q:quota-providers))))
+    (flet ((await-result ()
+             (loop repeat 500
+                   when (sb-thread:with-mutex (q::*async-parse-lock*) q::*async-parse-result*)
+                     return t
+                   do (sleep .01)
+                   finally (error "Quota parser did not reply"))))
+      (unwind-protect
+           (progn
+             (write-text path (concatenate 'string (snapshot 147 180)
+                                           (make-string 66000 :initial-element #\Space)))
+             (q::read-snapshot :allow-async t)
+             (await-result)
+             (check "Large collector snapshots install once on the compositor thread"
+               (and (q::%drain-async-snapshot) (null (q::%drain-async-snapshot))
+                    (eq provider (first (q:quota-providers))) (= 147 (q::captured provider))
+                    (> q::*snapshot-size* q::*async-parse-threshold-bytes*)
+                    (not (q::read-snapshot :allow-async t))))
+             ;; Force the worker to open the file after a collector rename.
+             (write-text path (snapshot 148 180))
+             (q::%start-async-snapshot-parse path q::*snapshot-ino* q::*snapshot-mtime* q::*snapshot-size*)
+             (await-result)
+             (check "The worker cannot stamp a replacement with stale metadata"
+               (and (null (q::%drain-async-snapshot)) (= 147 (q::captured provider))
+                    (q::read-snapshot) (= 148 (q::captured provider)))))
+        (write-text path saved)
+        (q:refresh-quota)))))
+
 (defun polling-test (path)
   (let* ((fp (fp:make-front-panel-state)) (q::*next-check* 0)
          (start (get-internal-real-time)) (now (q::unix-now)) (source (uiop:read-file-string path)))
@@ -314,6 +344,7 @@
       (dolist (fixture *fixtures*)
         (write-text (merge-pathnames (format nil "~(~A~).json" (car fixture)) dir) (cdr fixture)))
       (quota-tests (merge-pathnames "status.json" dir))
+      (async-quota-test (merge-pathnames "status.json" dir))
       (polling-test (merge-pathnames "status.json" dir))
       (unless (and (probe-file "build/libhal_wlroots.so") (probe-file "build/libgenerix_font.so"))
         (uiop:run-program '("make" "-j1" "wlroots" "font") :output t :error-output t))

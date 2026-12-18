@@ -146,7 +146,16 @@
          (let ((res (handler-case
                         (with-open-file (in path :if-does-not-exist nil :external-format :utf-8)
                           (unless in (error "Awaiting status.json"))
-                          (list :ok (parse-json (uiop:slurp-stream-string in)) path ino mtime size))
+                          ;; The collector replaces the file atomically. Do not
+                          ;; parse or stamp a replacement using the earlier stat.
+                          (let ((opened (sb-posix:fstat (sb-sys:fd-stream-fd in))))
+                            (when (> (sb-posix:stat-size opened) (* 8 1024 1024))
+                              (error "Quota snapshot too large"))
+                            (if (and (= ino (sb-posix:stat-ino opened))
+                                     (= mtime (sb-posix:stat-mtime opened))
+                                     (= size (sb-posix:stat-size opened)))
+                                (list :ok (parse-json (uiop:slurp-stream-string in)) path ino mtime size)
+                                '(:changed))))
                       (error (e) (list :err (princ-to-string e))))))
            (sb-thread:with-mutex (*async-parse-lock*)
              (setf *async-parse-result* res
@@ -159,8 +168,11 @@
       (sb-thread:with-mutex (*async-parse-lock*)
         (setf res (shiftf *async-parse-result* nil))))
     (when res
-      (cond ((eq :ok (first res))
-             (destructuring-bind (nil snap path ino mtime size) res
+      (cond ((eq :changed (first res))
+             ;; Returning NIL lets REFRESH-QUOTA request the current file.
+             nil)
+            ((eq :ok (first res))
+             (destructuring-bind (snap path ino mtime size) (rest res)
                (handler-case
                    (progn
                      (install-snapshot snap)
