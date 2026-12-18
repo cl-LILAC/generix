@@ -145,9 +145,17 @@
   (%make-lesson :card card :buffer (editor:make-editor-buffer
                                     :name (card-title card) :text (card-source card))))
 
+(defun target-refusal (lesson target)
+  (let ((card (lesson-card lesson)))
+    (unless (member target (card-targets card))
+      (format nil "Use RUN ~A for this lesson" (card-target card)))))
+
 (defun submit-lesson-source (lesson source target package)
   "Use this lesson's sandbox and record its declared setting before a live run."
   (when (lesson-closed-p lesson) (error "Lesson closed"))
+  ;; Editor form submissions also use this path. Reject before recording state.
+  (let ((refusal (target-refusal lesson target)))
+    (when refusal (error "~A" refusal)))
   (when (and (eq target :live) (member (card-revert-scope (lesson-card lesson)) '(:theme :workspace)))
     (setf (gethash (lesson-evaluator lesson) *preview-lessons*) lesson))
   (let ((setting (card-setting (lesson-card lesson))))
@@ -159,7 +167,6 @@
 
 (defun run-lesson (lesson &key (target (card-target (lesson-card lesson))))
   "Evaluate the current lesson buffer on one of the card's supported targets."
-  (unless (member target (card-targets (lesson-card lesson))) (error "Unsupported lesson target ~S" target))
   (let ((buffer (lesson-buffer lesson)))
     (submit-lesson-source lesson (editor:buffer-text buffer) target (editor:buffer-package-name buffer))))
 

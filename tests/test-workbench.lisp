@@ -447,7 +447,28 @@
              (generix.ui::activate (find-id :run-live)) (await-state :ok)
              (ui-object (current-chip)))
            (revert () (generix.ui::activate (find-id :revert)) (pump)))
-      (select :keymaps)
+      (select :functions) (pump)
+      (let* ((owner (tour:lesson-evaluator (wb::selected-lesson *app*)))
+             (prior (ev::evaluator-current owner)))
+        ;; Use a harmless probe even if the regression returns.
+        (replace-code "(+ 20 22)")
+        (click (find-id :target))
+        (dolist (id '(:eval-form :eval-buffer))
+          (wb::status *app* "Ready")
+          (click (find-id id))
+          (check (format nil "~A refuses LIVE on a sandbox-only lesson before submission" id)
+            (and (search "RUN SANDBOX" (ui-label-text (find-id :status)))
+                 (null (wb::active-job *app*)) (eq prior (ev::evaluator-current owner)))))
+        (click (find-id :run-sandbox))
+        (await-state :ok)
+        (check "The suggested lesson button runs the same text in the sandbox"
+          (typep (ui-object (current-chip)) 'generix.worker:worker-eval-result)))
+      (select :keymaps) (pump)
+      (click (find-id :target))
+      (click (find-id :eval-buffer))
+      (check "A live-only lesson suggests RUN LIVE"
+        (and (search "RUN LIVE" (ui-label-text (find-id :status)))
+             (null (wb::active-job *app*))))
       (let ((expected (find-command 'open-workbench)))
         (check "Super+E resolves the actual Workbench command in the Keybinding Tour"
           (and expected (eq expected (run)))))
@@ -460,6 +481,14 @@
                    (and expected (eq expected (run))))))
           (if bound-p (bind-key :global-wm #x40 #x65 cmd arg)
               (unbind-key :global-wm #x40 #x65))))
+      ;; The selected lesson is remembered even when its strip is hidden.
+      (wb::select-buffer *app* (ed:make-editor-buffer :text "(+ 20 22)"))
+      (pump)
+      (click (find-id :target))
+      (click (find-id :eval-buffer))
+      (await-state :ok)
+      (check "A scratch buffer can use SANDBOX after a LIVE-only lesson"
+        (typep (ui-object (current-chip)) 'generix.worker:worker-eval-result))
       (select :themes)
       (let ((theme (setting-value :active-theme)) (backdrop (setting-value :backdrop-pattern)))
         (unwind-protect
