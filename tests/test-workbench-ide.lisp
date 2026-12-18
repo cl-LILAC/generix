@@ -23,7 +23,7 @@
 (in-package #:generix.test-workbench-ide)
 
 (defmacro check (label form)
-  `(run-check ,label (lambda () ,form)))
+  `(run-check ,label ,form))
 
 (defun test-ide-workbench ()
   (let ((session (sess:make-workspace-session :library "build/libhal_mock.so"

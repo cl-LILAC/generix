@@ -388,11 +388,14 @@
     (unless (eq (ed:buffer-language b) :lisp)
       (status app "Smart Lisp indent applies to Lisp buffers")
       (return-from ide-indent-line-or-region nil))
-    (multiple-value-bind (sl sc el ec) (ed:editor-selection-range view)
-      (declare (ignore sc ec))
+    (multiple-value-bind (sl sc el ec linewise) (ed:editor-selection-range view)
+      (declare (ignore sc))
       (let* ((lines (ed:buffer-lines b))
              (start (or sl (ed:buffer-cursor-line b)))
-             (end (or el (ed:buffer-cursor-line b))))
+             ;; INDENT-REGION-LINES takes an exclusive end line. A selection
+             ;; ending at column zero leaves that next line untouched.
+             (end (if (and el (> el start) (zerop ec) (not linewise))
+                      el (1+ (or el start)))))
         (multiple-value-bind (new-lines changed-count)
             (generix.lisp-structural:indent-region-lines lines start end)
           (if (plusp changed-count)
