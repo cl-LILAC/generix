@@ -63,7 +63,7 @@
    #:svc-app-service-action #:svc-app-invoke-fault-restart
    #:svc-app-arm-power-action #:svc-app-confirm-power-action
    #:svc-app-cancel-power-action
-   #:svc-app-inspect #:svc-app-send-to-agent #:svc-app-open-workbench-logs
+   #:svc-app-inspect #:svc-app-send-to-agent #:svc-app-open-workbench-logs #:svc-app-open-epoch
    #:svc-list-view #:svc-log-view #:svc-fault-list-view))
 
 (in-package #:generix.service-manager)

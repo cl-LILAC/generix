@@ -1,6 +1,6 @@
 ;;;; Generix Service & System Manager — Native Motif/CDE × Chroma Lithograph
 ;;;; pluggable service supervisor, log tailer, fault restart resolver
-;;;; and safe 2-step system power console. Epoch owns generation workflows.
+;;;; and safe 2-step system power console. Epoch owns generations and OS recovery.
 
 (in-package #:generix.service-manager)
 
@@ -528,9 +528,13 @@
                 (svc-app-pending-power-action . "Armed destructive power action awaiting 2-click confirmation, or NIL.")))
   (setf (documentation (car pair) 'function) (cdr pair)))
 
-(defun %svc-set-footer (app text)
-  (when (%w-footer-status app)
-    (setf (ui-label-text (%w-footer-status app)) text)))
+(defun %svc-set-footer (app text &key error-p)
+  ;; Keep the backend's full explanation available when a denial is clipped.
+  (let ((status (%w-footer-status app)))
+    (when status
+      (setf (label-color-role status) (if error-p :err :well)
+            (ui-node-tooltip status) (when error-p text)
+            (ui-label-text status) text))))
 
 (defun %svc-sync-p (app)
   (typep (svc-app-backend app) 'mock-service-backend))
@@ -702,26 +706,39 @@
 (defun svc-app-switch-backend (app choice &key backend)
   "Switch APP to backend CHOICE (:AUTO, :LILAC-INIT, :SYSTEMD-USER, :SYSTEMD-SYSTEM, :MOCK) or explicit BACKEND."
   (let ((resolved (or backend (detect-service-backend :prefer choice))))
-    ;; Discard pending snapshots and selection before switching service providers.
+    ;; Invalidate replies from the old provider, including logs for a namesake.
     (incf (%svc-refresh-seq app))
+    (incf (%svc-log-seq app))
     (setf (svc-app-backend-choice app) choice
           (svc-app-backend app) resolved)
     (when (%w-backend-btn app)
       (setf (ui-value (%w-backend-btn app)) choice))
     (svc-app-cancel-power-action app)
+    ;; Until the new inventory arrives no action or Epoch handoff should
+    ;; target a service or fault left over from the previous backend.
+    (unless (%svc-sync-p app)
+      (%svc-apply-snapshot app nil nil nil))
     (svc-app-refresh app)
     resolved))
 
-(defun open-generations (app)
-  (generix.epoch:open-epoch :view :local :backend (svc-app-backend app)
-    :service (let ((fault (and (eq :faults (svc-app-tab app)) (svc-app-selected-fault app))))
-               (if fault (fault-service-name fault)
-                   (when (svc-app-selected-service app) (service-name (svc-app-selected-service app)))))))
+(defun svc-app-open-epoch (app &key (view :local))
+  "Open Generix Epoch for :LOCAL generations or :OS snapshots without changing APP's tab.
+Pass the visible service or fault to Local only. Epoch owns review and OS approval."
+  (let* ((service (svc-app-selected-service app))
+         (fault (svc-app-selected-fault app))
+         (context (ecase view
+                    (:local (case (svc-app-tab app)
+                              (:services (and service (service-name service)))
+                              (:faults (and fault (fault-service-name fault)))))
+                    (:os nil)))
+         (window (generix.epoch:open-epoch :view view :backend (svc-app-backend app) :service context)))
+    (unless window (%svc-set-footer app "Could not open Generix Epoch." :error-p t))
+    window))
 
 (defun svc-app-select-tab (app tab)
   "Show services or faults. The old generations shortcut opens the separate Epoch window."
   (if (eq tab :generations)
-      (open-generations app)
+      (svc-app-open-epoch app)
       (let ((idx (if (eq tab :faults) 1 0)))
         (setf (svc-app-tab app) (if (zerop idx) :services :faults))
         (when (%w-tab-bar app) (setf (ui-value (%w-tab-bar app)) (svc-app-tab app)))
@@ -796,7 +813,7 @@
           ((%svc-sync-p app)
            (multiple-value-bind (ok msg) (run-op)
              (svc-app-refresh app)
-             (%svc-set-footer app (or msg (if ok "OK" "Failed")))
+             (%svc-set-footer app (or msg (if ok "OK" "Failed")) :error-p (not ok))
              (values ok msg)))
           (t
            (let ((inbox (%svc-inbox app)))
@@ -804,7 +821,7 @@
              (async:submit-async-job
               (lambda ()
                 (multiple-value-bind (ok msg) (run-op)
-                  (async:channel-post inbox (list :action-done ok msg t))))
+                  (async:channel-post inbox (list :action-done backend ok msg))))
               :name "service-manager-action")
              (values t "Dispatched"))))))))
 
@@ -820,7 +837,7 @@
         ((%svc-sync-p app)
          (multiple-value-bind (ok msg) (svc-invoke-restart backend fid restart-sym)
            (svc-app-refresh app)
-           (%svc-set-footer app (or msg (if ok "Fault resolved" "Restart failed")))
+           (%svc-set-footer app (or msg (if ok "Fault resolved" "Restart failed")) :error-p (not ok))
            (values ok msg)))
         (t
          (let ((inbox (%svc-inbox app)))
@@ -828,7 +845,7 @@
            (async:submit-async-job
             (lambda ()
               (multiple-value-bind (ok msg) (svc-invoke-restart backend fid restart-sym)
-                (async:channel-post inbox (list :action-done ok msg t))))
+                (async:channel-post inbox (list :action-done backend ok msg))))
             :name "service-manager-fault-restart")
            (values t "Dispatched")))))))
 
@@ -837,7 +854,7 @@
   (validate-power-action action)
   (if (eq action :lock)
       (multiple-value-bind (ok msg) (svc-system-power (svc-app-backend app) :lock)
-        (%svc-set-footer app (or msg (if ok "Locked" "Lock failed")))
+        (%svc-set-footer app (or msg (if ok "Locked" "Lock failed")) :error-p (not ok))
         (values ok msg))
       (progn
         (setf (svc-app-pending-power-action app) action)
@@ -874,7 +891,8 @@
     (when (%w-power-banner app)
       (setf (ui-visible-p (%w-power-banner app)) nil))
     (multiple-value-bind (ok msg) (svc-system-power backend action)
-      (%svc-set-footer app (or msg (format nil "~A dispatched" (%power-action-label action))))
+      (%svc-set-footer app (or msg (format nil "~A ~:[failed~;dispatched~]" (%power-action-label action) ok))
+                       :error-p (not ok))
       (values ok msg))))
 
 (defun %svc-current-presentation (app)
@@ -944,11 +962,13 @@
                  (%svc-update-inspector app)
                  (setf changed t))))
             (:action-done
-             (destructuring-bind (_ ok msg refresh-p) msg
+             (destructuring-bind (_ backend ok detail) msg
                (declare (ignore _))
-               (when (and ok refresh-p) (svc-app-refresh app))
-               (%svc-set-footer app (or msg (if ok "Operation succeeded" "Operation failed")))
-               (setf changed t)))))
+               (when (eq backend (svc-app-backend app))
+                 (when ok (svc-app-refresh app))
+                 (%svc-set-footer app (or detail (if ok "Operation succeeded" "Operation failed"))
+                                  :error-p (not ok))
+                 (setf changed t))))))
         changed))))
 
 (defun poll-service-manager (session)
@@ -1036,10 +1056,16 @@
                     :on-change (lambda (bar val)
                                  (declare (ignore bar))
                                  (svc-app-select-tab app val))))
-         (tab-strip (make-instance 'ui-hstack :gap 6 :padding 2
-                      :children (list tab-bar
-                                      (ui-btn "Generix Epoch…" (lambda () (open-generations app))
-                                              :id :svc-epoch :hint "Open generations and recovery [3]"))))
+         (approval-hint "When Epoch requests OS approval, use Ctrl+Alt+F12. Verify the request code and target on the console.")
+         (tab-strip (ui-row :gap 6 :padding 2
+                      tab-bar
+                      (ui-lbl "Generix Epoch" :font :ui-bold)
+                      (ui-btn "Generations…" (lambda () (svc-app-open-epoch app))
+                              :id :svc-epoch :hint "Open local generations in Generix Epoch [3]"
+                              :tooltip (list :title "Generix Epoch • Local" :body approval-hint :shortcut "3"))
+                      (ui-btn "OS & Btrfs…" (lambda () (svc-app-open-epoch app :view :os))
+                              :id :svc-epoch-os :hint "Open OS snapshots and recovery in Generix Epoch [4]"
+                              :tooltip (list :title "Generix Epoch • OS snapshots" :body approval-hint :shortcut "4"))))
          ;; --- Tab 1: Services ---
          (filter-bar (make-instance 'ui-segmented-bar
                        :id :svc-filter-bar
@@ -1098,7 +1124,7 @@
                                                 :id :svc-btn-inspect :hint "Inspect CLOS presentation [i]")
                                         (ui-btn "Agent" (lambda () (svc-app-send-to-agent app))
                                                 :id :svc-btn-agent :hint "Send context to Agent Desk [a]")
-                                        (ui-btn "Workbench Logs" (lambda () (svc-app-open-workbench-logs app))
+                                        (ui-btn "Logs [l]" (lambda () (svc-app-open-workbench-logs app))
                                                 :id :svc-btn-wb-logs :hint "Open Super-Workbench Logs [l]"))))
          (log-hdr (make-instance 'ui-label :id :svc-log-hdr :font :mono-small :color-role :kw
                     :text "RECENT LOGS"))
@@ -1149,7 +1175,7 @@
          (footer-status (make-instance 'ui-label :id :svc-footer-status :font :mono-small :color-role :well
                           :text "Ready" :weight 1))
          (footer-keys (make-instance 'ui-label :font :mono-small :color-role :muted
-                        :text "[1-2] Tabs  [3] Epoch  [j/k] Nav  [/] Search  [r] Refresh  [b] Backend  [i] Inspect  [a] Agent"))
+                        :text "[3–4] Epoch  [j/k] Nav  [/] Search  [r] Refresh  [b] Backend  [i] Inspect  [a] Agent"))
          (footer-bar (make-instance 'ui-readout-strip :padding 4 :gap 8
                        :children (list footer-status footer-keys)))
          (root-stack (make-instance 'ui-vstack :gap 4 :padding 4
@@ -1223,7 +1249,8 @@
       (cond
         ((= ks #x31) (svc-app-select-tab app :services) (ui-play-sound :click) (return-from win:app-handle-key t))
         ((= ks #x32) (svc-app-select-tab app :faults) (ui-play-sound :click) (return-from win:app-handle-key t))
-        ((= ks #x33) (svc-app-select-tab app :generations) (ui-play-sound :click) (return-from win:app-handle-key t))
+        ((= ks #x33) (svc-app-open-epoch app) (ui-play-sound :click) (return-from win:app-handle-key t))
+        ((= ks #x34) (svc-app-open-epoch app :view :os) (ui-play-sound :click) (return-from win:app-handle-key t))
         ((= ks #x2f) ; '/' -> focus search input on Services tab
          (svc-app-select-tab app :services)
          (ui-focus root (%w-search-input app))

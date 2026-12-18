@@ -433,6 +433,91 @@
     (write-rgba-png path rgba w h))
   (format t "~&Captured ~A~%" path))
 
+(defun check-epoch-links (s win app mock)
+  ;; The selected fault and the service behind it on the other tab differ.
+  (let* ((root (ui-app-root app))
+         (local (ui-find-node root :svc-epoch))
+         (os (ui-find-node root :svc-epoch-os))
+         (fault (sm:svc-app-selected-fault app))
+         (service (sm:svc-app-selected-service app)))
+    (check "Only services and faults are local pages. Both Epoch links explain console approval"
+      (and (= 2 (length (ui-children (ui-find-node root :svc-deck))))
+           (every (lambda (btn) (search "Ctrl+Alt+F12" (getf (ui-tooltip btn) :body)))
+                  (list local os))))
+    (ui-handle-key local 0 #xff0d 0 1)
+    (let* ((window ep::*epoch-window*) (epoch (native-window-app window)))
+      (loop repeat 200 do (pump s 2) until (not (ep::loading epoch)))
+      (check "Generations opens the fault's service on the same provider without authorizing a change"
+        (and (eq :local (ep:epoch-view epoch)) (eq mock (ep::provider epoch))
+             (string= "syncthing" (ep::service-context epoch))
+             (not (string= (sm:service-name service) (ep::service-context epoch)))
+             (null (ep::loading epoch)) (null (ep::pending-plan epoch))))
+      (ui-handle-key os 0 #xff0d 0 1)
+      (check "OS & Btrfs reuses Epoch without a service selection or unavailable snapshot actions"
+        (and (eq window ep::*epoch-window*) (eq :os (ep:epoch-view epoch))
+             (null (ep::service-context epoch)) (null (ep::selection epoch))
+             (null (ui-find-node (ui-app-root epoch) :os-create))
+             (eq :faults (sm:svc-app-tab app)) (eq fault (sm:svc-app-selected-fault app))
+             (eq service (sm:svc-app-selected-service app))))
+      (sm:svc-app-select-tab app :services)
+      (let ((desktop (find "lisp-de" (sm:svc-app-services app) :key #'sm:service-name :test #'string=)))
+        (sm:svc-app-select-service app desktop)
+        (check "The legacy :generations selector still opens the matching Local slot"
+          (and (eq window (sm:svc-app-select-tab app :generations))
+               (eq :services (sm:svc-app-tab app)) (eq :local (ep:epoch-view epoch))
+               (equal '(:slot (:lisp-de "gen-2026-12-16-03")) (ep::selection epoch))))
+        (app-handle-key app win (session-engine s) 0 #x34 0 1)
+        (check "Key 4 opens OS recovery and leaves the selected service and its logs in place"
+          (and (eq :os (ep:epoch-view epoch)) (eq window ep::*epoch-window*)
+               (null (ep::service-context epoch)) (null (ep::pending-plan epoch))
+               (eq :services (sm:svc-app-tab app)) (eq desktop (sm:svc-app-selected-service app))
+               (sm:svc-app-logs app) (null (sm:mock-power-history mock)))))
+      (invoke-command 'close-window (window-entry window))
+      (pump s 3))
+    (sm:svc-app-select-tab app :faults)))
+
+(defun check-backend-denial (s app mock)
+  ;; Exercise the actual async completion path with a process-free systemd runner.
+  (let* ((denial "Interactive authentication required.")
+         (calls nil)
+         (backend (make-instance 'sm:systemd-backend :scope :system
+                    :command-runner
+                    (lambda (argv &key timeout)
+                      (declare (ignore timeout))
+                      (cond ((member "list-units" argv :test #'equal)
+                             (values "pipewire.service loaded active running PipeWire" "" 0))
+                            ((member "is-system-running" argv :test #'equal) (values "running" "" 0))
+                            ((or (member "list-unit-files" argv :test #'equal)
+                                 (equal "journalctl" (first argv))) (values "" "" 0))
+                            (t (push argv calls) (values "" denial 1))))))
+         (status (ui-find-node (ui-app-root app) :svc-footer-status)))
+    (sm:svc-app-arm-power-action app :reboot)
+    (sm:svc-app-switch-backend app :systemd-system :backend backend)
+    (check "Changing provider clears pending power, service, logs and fault context before refresh"
+      (and (null (sm:svc-app-pending-power-action app)) (null (sm:svc-app-selected-service app))
+           (null (sm:svc-app-logs app)) (null (sm:svc-app-selected-fault app))
+           (not (sm:svc-app-service-action app :restart))))
+    (loop repeat 200 do (pump s 2) until (sm:svc-app-selected-service app))
+    (sm:svc-app-service-action app :restart)
+    (loop repeat 200 do (pump s 2) until (ui-tooltip status))
+    (check "A denied restart reports the backend explanation without a privileged retry"
+      (and (equal calls '(("systemctl" "restart" "pipewire.service")))
+           (eq :err (label-color-role status)) (equal denial (ui-label-text status))
+           (equal denial (ui-tooltip status))))
+    (sm:svc-app-arm-power-action app :suspend)
+    (check "Confirming power expresses intent only. A denied request stays disarmed"
+      (and (not (sm:svc-app-confirm-power-action app))
+           (not (sm:svc-app-confirm-power-action app))
+           (null (sm:svc-app-pending-power-action app)) (equal denial (ui-tooltip status))
+           (equal calls '(("loginctl" "suspend") ("systemctl" "restart" "pipewire.service")))))
+    (sm:svc-app-switch-backend app :mock :backend mock)
+    (let ((fresh (ui-label-text status)))
+      (async:channel-post (sm::%svc-inbox app) (list :action-done backend nil denial))
+      (pump s 2)
+      (check "The previous provider's denial clears and a late reply cannot restore it"
+        (and (null (ui-tooltip status)) (eq :well (label-color-role status))
+             (equal fresh (ui-label-text status)))))))
+
 (defun compositor-tests (s)
   (let* ((eng (session-engine s))
          (mock (make-instance 'sm:mock-service-backend :mode :lilac-init))
@@ -474,6 +559,10 @@
     (pump s 2)
     (check "Pressing '/' focuses search input"
       (eq (sm::%w-search-input app) (ui-focused-node (ui-app-root app))))
+    (app-handle-key app win eng 0 #x33 0 1)
+    (app-handle-key app win eng 0 #x34 0 1)
+    (check "Typing 3 and 4 in search never launches Epoch"
+      (and (string= "34" (ui-value (sm::%w-search-input app))) (null ep::*epoch-window*)))
     (setf (ui-value (sm::%w-search-input app)) "tailscaled")
     (app-handle-key app win eng 0 #xff1b 0 1) ; Escape
     (pump s 2)
@@ -505,6 +594,7 @@
     (check "Key '2' switches to Faults & Restarts tab with pending syncthing fault"
       (and (eq :faults (sm:svc-app-tab app))
            (= 1 (length (sm:svc-app-faults app)))))
+    (check-epoch-links s win app mock)
     ;; Compare two resolutions of the same mock fault, keeping the original for Retry.
     (sm:svc-app-switch-backend app :mock :backend (make-instance 'sm:mock-service-backend :mode :lilac-init))
     (sm:svc-app-invoke-fault-restart app :mark-failed)
@@ -540,7 +630,8 @@
                  (third-gen () (ep::by-id "gen-2026-12-16-03" (rows))))
           (settle)
           (check "Key 3 opens the independent Epoch Local view with all three service generations"
-            (and (eq tab (sm:svc-app-tab app)) (eq :local (ep:epoch-view ep)) (= 3 (length (rows)))))
+            (and (eq tab (sm:svc-app-tab app)) (eq :local (ep:epoch-view ep)) (= 3 (length (rows)))
+                 (null (ep::service-context ep))))
           (action :rollback (find-if (lambda (row) (getf row :active-p)) (rows)))
           (action :activate (third-gen))
           (check "Generation trial updates the selected supervisor slot" (getf (third-gen) :trial-p))
@@ -603,6 +694,8 @@
       (check "Session poller poll-service-manager drains async worker mailbox on compositor thread"
         (and (= 1 (length (sm:svc-app-services app)))
              (string= "async-svc" (sm:service-name (first (sm:svc-app-services app)))))))
+
+    (check-backend-denial s app mock)
 
     ;; Restore full mock services before 0 B idle allocation gate
     (sm:svc-app-refresh app)
