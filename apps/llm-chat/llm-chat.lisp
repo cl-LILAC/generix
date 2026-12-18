@@ -697,6 +697,7 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
    (cancel-cell :initform nil :accessor %llm-cancel-cell)
    (stream-seq :initform 0 :accessor %llm-stream-seq)
    (probe-seq :initform 0 :accessor %llm-probe-seq)
+   (active-conversation :initform nil :accessor %llm-active-conversation)
    (active-assistant-msg :initform nil :accessor %llm-active-msg)
    (inbox :initform (async:make-async-channel) :reader llm-app-inbox)
    (closed-p :initform nil :accessor %llm-closed-p)
@@ -932,6 +933,8 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
   "Branch the current conversation from MESSAGE-INDEX (default: end), save, and select it."
   (let ((cur (llm-app-conversation app)))
     (when cur
+      (when (llm-app-streaming-p app)
+        (llm-app-cancel-stream app))
       (let ((branch (fork-conversation cur message-index)))
         (save-conversation branch)
         (setf (llm-app-conversation app) branch)
@@ -981,23 +984,40 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
   (%llm-update-attachments-label app)
   (%llm-set-status app "Cleared pending attachments"))
 
+(defun %llm-current-turn-p (app seq)
+  ;; The compositor owns the turn. A sequence alone still matches after
+  ;; Stop or the first terminal callback, until the next Send.
+  (and (= seq (%llm-stream-seq app))
+       (llm-app-streaming-p app)
+       (%llm-active-msg app)
+       (eq (%llm-active-conversation app) (llm-app-conversation app))))
+
+(defun %llm-release-turn (app)
+  (setf (llm-app-streaming-p app) nil
+        (%llm-cancel-cell app) nil
+        (%llm-active-conversation app) nil
+        (%llm-active-msg app) nil))
+
 (defun llm-app-cancel-stream (app)
-  "Cancel an in-flight LLM stream cleanly."
-  (let ((cell (%llm-cancel-cell app)))
-    (when cell (setf (car cell) t)))
+  "Stop accepting replies immediately. Keep the displayed turn in memory without saving it."
   (when (llm-app-streaming-p app)
-    (setf (llm-app-streaming-p app) nil)
+    (let ((cell (%llm-cancel-cell app))
+          (msg (%llm-active-msg app)))
+      (when cell (setf (car cell) t))
+      (%llm-release-turn app)
+      (when msg
+        (setf (message-code-blocks msg) (parse-code-blocks (message-content msg)))))
     (%llm-update-telemetry-ui app (llm-app-telemetry app))
     (%llm-refresh-transcript app)
-    (%llm-set-status app "Stream cancelled")
+    (%llm-set-status app "Stopped · turn unsaved")
     t))
 
 (defun %llm-finalize-stream-turn (app stats &optional error-text)
+  (when (getf stats :cancelled-p)
+    (return-from %llm-finalize-stream-turn (llm-app-cancel-stream app)))
   (let ((msg (%llm-active-msg app))
-        (conv (llm-app-conversation app)))
-    (setf (llm-app-streaming-p app) nil
-          (%llm-cancel-cell app) nil
-          (%llm-active-msg app) nil)
+        (conv (%llm-active-conversation app)))
+    (%llm-release-turn app)
     (when msg
       (when error-text
         (setf (message-content msg)
@@ -1021,7 +1041,6 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
     (%llm-set-status app
       (cond
         (error-text (format nil "Error: ~A" (subseq error-text 0 (min 64 (length error-text)))))
-        ((and stats (getf stats :cancelled-p)) "Stream stopped")
         ((and stats (getf stats :tok-per-sec))
          (format nil "Done · ~,1F tok/s (~A tok)"
                  (getf stats :tok-per-sec) (or (getf stats :completion-tokens) "?")))
@@ -1070,6 +1089,7 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
             (conversation-updated-ut conv) (get-universal-time)
             (llm-app-streaming-p app) t
             (%llm-cancel-cell app) cancel-cell
+            (%llm-active-conversation app) conv
             (%llm-active-msg app) asst-msg)
       (%llm-ensure-conv-in-list app conv)
       (%llm-update-telemetry-ui app (llm-app-telemetry app))
@@ -1089,14 +1109,17 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
                :model model :system-prompt sys-prompt :temperature temp :max-tokens max-tok
                :cancel-fn (lambda () (car cancel-cell))
                :on-thinking (lambda (chunk)
-                              (setf (message-thinking asst-msg)
-                                    (concatenate 'string (message-thinking asst-msg) chunk)))
+                              (when (%llm-current-turn-p app seq)
+                                (setf (message-thinking asst-msg)
+                                      (concatenate 'string (message-thinking asst-msg) chunk))))
                :on-token (lambda (chunk)
-                           (setf (message-content asst-msg)
-                                 (concatenate 'string (message-content asst-msg) chunk)))
+                           (when (%llm-current-turn-p app seq)
+                             (setf (message-content asst-msg)
+                                   (concatenate 'string (message-content asst-msg) chunk))))
                :on-done (lambda (st) (setf done-stats st))
                :on-error (lambda (e) (setf err-msg e)))
-              (%llm-finalize-stream-turn app done-stats err-msg))
+              (when (%llm-current-turn-p app seq)
+                (%llm-finalize-stream-turn app done-stats err-msg)))
             (let ((inbox (llm-app-inbox app)))
               (async:submit-async-job
                (lambda ()
@@ -1221,27 +1244,27 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
             (:think
              (destructuring-bind (_ seq chunk) msg
                (declare (ignore _))
-               (when (and (= seq (%llm-stream-seq app)) (%llm-active-msg app))
+               (when (%llm-current-turn-p app seq)
                  (let ((m (%llm-active-msg app)))
                    (setf (message-thinking m) (concatenate 'string (message-thinking m) chunk)
                          needs-transcript t changed t)))))
             (:token
              (destructuring-bind (_ seq chunk) msg
                (declare (ignore _))
-               (when (and (= seq (%llm-stream-seq app)) (%llm-active-msg app))
+               (when (%llm-current-turn-p app seq)
                  (let ((m (%llm-active-msg app)))
                    (setf (message-content m) (concatenate 'string (message-content m) chunk)
                          needs-transcript t changed t)))))
             (:done
              (destructuring-bind (_ seq stats) msg
                (declare (ignore _))
-               (when (= seq (%llm-stream-seq app))
+               (when (%llm-current-turn-p app seq)
                  (%llm-finalize-stream-turn app stats nil)
                  (setf needs-transcript nil changed t))))
             (:error
              (destructuring-bind (_ seq err) msg
                (declare (ignore _))
-               (when (= seq (%llm-stream-seq app))
+               (when (%llm-current-turn-p app seq)
                  (%llm-finalize-stream-turn app nil err)
                  (setf needs-transcript nil changed t))))
             (:status
