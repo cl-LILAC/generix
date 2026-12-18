@@ -1,0 +1,29 @@
+{
+  "schema":"generix-handbook-preview/2",
+  "repos":{"generix":"index-fixture"},
+  "volumes":[{"id":"home","label":"Desktop","start":"front"},{"id":"build","label":"Building Generix","start":"keys"}],
+  "shortcuts":[{"kind":"key","target":"open-meta-run","label":"open-meta-run","chords":["Super+Space"],"doc":"Open Meta-Run."}],
+  "files":[],
+  "catalog":[
+    {"kind":"cmd","owner":"generix.protocol","target":"open-meta-run","label":"open-meta-run","doc":"Open Meta-Run.",
+     "detail":"Accepts presentation-object","chords":["Super+Space"],"chapters":["front"],"guide":"keys"},
+    {"kind":"setting","target":"window-gap","label":"window-gap","doc":"Distance between adjacent windows.",
+     "detail":"(integer 0 100) · Default 12","chords":[],"chapters":["keys"],"guide":"front"},
+    {"kind":"mcp","owner":"other","target":"opaque","label":"opaque","doc":"Another server","chapters":[]},
+    {"kind":"mcp","owner":"sample","target":"opaque","label":"opaque","doc":"#.(error \"Treat descriptions as text\")",
+     "detail":"Unique-index-only-text","chords":[],"chapters":[]}
+  ],
+  "pages":[
+    {"id":"front","volume":"home","title":"A question","label":"Start","precis":"Start here.",
+     "verified":"index-fixture","verification":"current","status":"draft","examples":[],"figures":[],
+     "lines":[
+       {"kind":"heading","line":1,"layer":"user","parts":["# A question"]},
+       {"kind":"text","line":2,"layer":"user","parts":["Press ",{"kind":"key","target":"open-meta-run","label":"Super+Space","chords":["Super+Space"]}]}]},
+    {"id":"keys","volume":"build","title":"Use a setting","label":"My gap","precis":"Measure two windows.",
+     "verified":"index-fixture","verification":"current","status":"draft","examples":[],"figures":[],
+     "lines":[
+       {"kind":"heading","line":9,"layer":"user","parts":["# Use a setting"]},
+       {"kind":"heading","line":10,"layer":"hacker","parts":["## Under the hood"]},
+       {"kind":"text","line":12,"layer":"hacker","parts":["Watch ",{"kind":"setting","target":"window-gap","label":"window-gap"}]}]}
+  ]
+}

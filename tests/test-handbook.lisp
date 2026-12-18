@@ -70,6 +70,8 @@
              (gethash "open-meta-run" (hb::live-keys panel))))
       (run-check "The fixture installs in place" (hb:reload-handbook app fixture))
       (pump s)
+      (run-check "An older v2 edition needs neither a new index nor multiple volumes"
+        (and (not (ui-visible-p (node :reader-index))) (not (ui-visible-p (node :reader-volumes)))))
       (run-check "User sees the task without the deeper sections"
         (and (equal "start" (where)) (node 2) (not (node 7)) (not (node 9))
              (not (node :reader-review))))
@@ -204,7 +206,90 @@
              (progn (hb::toggle-contents reader) (ui-layout reader 0 0 260 480)
                     (and (ui-visible-p nav) (not (ui-visible-p pane))))
              (progn (hb::visit-page reader "next") (ui-layout reader 0 0 260 480)
-                    (and (not (ui-visible-p nav)) (ui-visible-p pane))))))))
+                    (and (not (ui-visible-p nav)) (ui-visible-p pane))))))
+    (hb:reload-handbook reader "tests/fixtures/handbook/indexed.json")
+    (ui-layout reader 0 0 260 480)
+    (run-check "The index button fits the narrow layout"
+      (let ((index (ui-find-node reader :reader-index)))
+        (and (ui-visible-p index) (plusp (ui-w index)) (<= (+ (ui-x index) (ui-w index)) 260))))))
+
+(defun index-checks (s win dir)
+  (let* ((panel (hb::app-panel (w:native-window-app win)))
+         (path "tests/fixtures/handbook/indexed.json")
+         (invalid (merge-pathnames "bad-catalog.json" dir)))
+    (labels ((node (id) (ui-find-node panel id))
+             (click (id) (generix.ui::activate (node id)) (pump s 2))
+             (here () (hb::place-value (hb::current panel)))
+             (kind () (hb::place-kind (hb::current panel))))
+      (assert (hb:reload-handbook panel path))
+      (pump s)
+      (run-check "Reload preserves an open search even across editions"
+        (and (eq :search (kind)) (equal "open-meta-run" (here))))
+      (hb::visit-page panel "front")
+      (pump s 2)
+      (run-check "Only the current volume's chapters appear in Contents"
+        (and (ui-visible-p (node :reader-volumes)) (node '(:page "front"))
+             (not (node '(:page "keys"))) (ui-visible-p (node :reader-index))))
+      (let ((history (hb::past panel)))
+        (click :reader-volumes)
+        (click '(:volume "build"))
+        (run-check "Browsing a different volume leaves the article and history alone"
+          (and (node '(:page "keys")) (equal "front" (here)) (eq history (hb::past panel)))))
+      (click '(:page "keys"))
+      (click :reader-back)
+      (run-check "Following history switches volumes as well as chapters"
+        (and (equal "front" (here)) (ui-button-latched-p (node '(:page "front")))))
+      (click :reader-index)
+      (click '(:category "setting"))
+      (click '(:entry "setting" "window-gap" nil))
+      (run-check "A stock setting leads to its declaration and live descriptor"
+        (and (eq :reference (kind)) (equal "window-gap" (hb::item-target (here)))
+             (eq (find-setting :window-gap) (ui-object (node :reader-inspect)))
+             (search "Default 12" (aref (hb::passage-parts (node :reader-detail)) 0))))
+      (let ((old (here)))
+        (assert (hb:reload-handbook panel path))
+        (pump s 2)
+        (run-check "Reload re-resolves catalog identity in the replacement edition"
+          (and (not (eq old (here))) (equal (hb::item-target old) (hb::item-target (here))))))
+      (click '(:page "keys"))
+      (run-check "A related chapter opens its exact cited layer across volumes"
+        (and (equal "keys" (here)) (= 1 (hb::depth-of panel)) (node 12)
+             (equal "build" (hb::contents-volume panel))))
+      (run-check "Inline references can use the published detail"
+        (and (press-ref (node 12)) (node :reader-detail)))
+      (setf (ui-value (node :reader-query)) "unique-index-only")
+      (click :reader-find)
+      (run-check "Find searches catalog text even without a chapter or bound key"
+        (node '(:entry "mcp" "opaque" "sample")))
+      (click '(:entry "mcp" "opaque" "sample"))
+      (run-check "Lisp syntax in an index description stays inert"
+        (and (eq :reference (kind)) (null (node :reader-source)) (node :reader-detail)))
+      (hb::show-target panel "setting:window-gap")
+      (let ((old (here)))
+        (hb::show-target panel "mcp:opaque")
+        (run-check "An ambiguous name leaves the requested setting in view"
+          (and (eq old (here)) (equal "window-gap" (hb::item-target old))
+               (search "Ambiguous" (ui-label-text (node :reader-status))))))
+      (invoke-command 'hb:open-handbook "mcp:sample/opaque")
+      (run-check "A qualified address opens the named server's entry"
+        (and (equal "opaque" (hb::item-target (here)))
+             (equal "sample" (generix.json:json-field (here) "owner"))))
+      (click :reader-index)
+      (click '(:category "cmd"))
+      (click '(:entry "cmd" "open-meta-run" "generix.protocol"))
+      (run-check "A command entry also offers the live key list and Settings"
+        (and (node '(:key "open-meta-run")) (node :reader-settings)))
+      (let* ((text (uiop:read-file-string path :external-format :utf-8))
+             (offset (search "[\"front\"]" text)) (old (hb::book panel)) (position (here)))
+        (with-open-file (out invalid :direction :output :if-exists :supersede)
+          (write-string text out :end offset)
+          (write-string "[\"gone\"]" out)
+          (write-string text out :start (+ offset (length "[\"front\"]"))))
+        (run-check "An unknown catalog destination rejects the entire replacement"
+          (and (null (hb:reload-handbook panel invalid)) (eq old (hb::book panel))
+               (eq position (here)) (search "Unknown chapter" (ui-label-text (node :reader-status))))))
+      (setf (ui-value (node :reader-query)) "")
+      (hb::visit-page panel "front"))))
 
 (defun whole-book (s win path)
   (let* ((panel (hb::app-panel (w:native-window-app win)))
@@ -214,6 +299,28 @@
     (setf (ui-value (ui-find-node panel :reader-query)) "")
     (capture s "reader")
     (idle-check s win)
+    (when (> (length (hb::edition-volumes book)) 1)
+      (generix.ui::activate (ui-find-node panel :reader-volumes))
+      (capture s "volumes")
+      (let ((id (hb::item-id (aref (hb::edition-volumes book) 0))))
+        (generix.ui::activate (ui-find-node panel (list :volume id)))))
+    (when (hb::catalog-lookup book "setting:ui-font-mode")
+      (generix.ui::activate (ui-find-node panel :reader-index))
+      (capture s "index")
+      (generix.ui::activate (ui-find-node panel '(:category "setting")))
+      (generix.ui::activate (ui-find-node panel '(:entry "setting" "ui-font-mode" nil)))
+      (capture s "reference")
+      (idle-check s win)
+      (setf (ui-value (ui-find-node panel :reader-query)) "open")
+      (hb::run-search panel)
+      (pump s 2)
+      (let ((show (ui-find-node panel :reader-all-declarations)))
+        (run-check "Broad searches keep chapters close and offer all matching declarations"
+          (and show (progn (generix.ui::activate show)
+                           (eq :declarations (hb::place-kind (hb::current panel))))
+               (progn (hb::history-step panel t)
+                      (eq :search (hb::place-kind (hb::current panel)))))))
+      (setf (ui-value (ui-find-node panel :reader-query)) ""))
     (run-check "Every chapter lays out at full depth with links to valid sections"
       (loop for page across (hb::edition-pages book) always
         (progn
@@ -271,5 +378,6 @@
                (null (wb:audit-exported-docstrings '(:generix.handbook))))
              (fixture-check s win dir)
              (layout-checks)
+             (index-checks s win dir)
              (if published (whole-book s win published) (idle-check s win)))
         (s:destroy-desktop-session s)))))

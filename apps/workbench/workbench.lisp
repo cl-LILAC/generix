@@ -1955,7 +1955,7 @@ One column stays free for the cursor after the last character of a row."
                         (docs-section app) :tour)))
 
 (defun open-workbench-handbook (&optional chapter-id)
-  "Open the book at a page ID or page#anchor. A keyword selects a built-in quick guide."
+  "Open at a page ID, page#anchor or kind:name. A keyword selects a built-in quick guide."
   (let ((win (surface-workbench)))
     (when win (display-docs (native-window-app win) :handbook :chapter chapter-id) win)))
 

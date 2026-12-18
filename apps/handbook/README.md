@@ -5,11 +5,13 @@ Choose **Applications → Handbook**, type `>open-handbook` in Meta-Run, or sele
 ## Try a question
 
 1. Press **Ctrl+F**, type `Super+Space` and choose **Keys**. Search matches the current global map and the published defaults. Select a command to compare them. **Find in Settings** shows its rows without changing a binding. Watch the argument on each row.
-2. Choose **Find** to search the text of both volumes as well. Follow a result into a chapter. **User**, **Lisp hacker** and **System designer** show progressively more of the same explanation. A link can reveal a deeper section. **Alt+Left** and **Alt+Right** return to previous locations.
+2. Choose **Find** to search all volumes and the published declarations as well. If a term like `open` matches many declarations, use **Show all** for the full list. Follow a result into a chapter. **User**, **Lisp hacker** and **System designer** show progressively more of the same explanation. A link can reveal a deeper section. **Alt+Left** and **Alt+Right** return to previous locations.
 3. Select an underlined command to inspect its live object or visit its definition in Editor. In Inspector, **Find in Handbook** searches for the selected command, application or setting. File links that only have an edition line number can move with later edits.
-4. Click a figure to see it in Image Viewer. **Copy example** copies the original text, including line breaks. Review examples before running them.
+4. Choose **Index → Settings → ui-font-mode** to see the type and default from the book, inspect the live descriptor and open one of the linked chapters at its first citation. Selecting **Read in context** links can reveal a deeper layer. **Index** lists published names. **Keys** also finds custom entries from this session.
+5. Open **All volumes** above the chapter list. Pick a volume to browse its chapters. Your current article stays put until you select one. Use **Contents** to reveal the list on a narrow tile. **Quick guides** keeps the built-in reference handy.
+6. Click a figure to see it in Image Viewer. **Copy example** copies the original text, including line breaks. Review examples before running them.
 
-The edition stays local. **Reload** rereads it and the keymap. A failed reload keeps the previous book open. A successful reload starts a fresh navigation history and keeps the current chapter or shortcut when available. **Needs review** means an author’s preview has changed since verification or the chapter has no recorded check. Even a reviewed edition can differ from the running image. Quick guides and the live key list work without a book.
+The edition stays local. **Reload** rereads it and the keymap. A failed reload keeps the previous book open. A successful reload starts a fresh navigation history and keeps the current chapter, search, shortcut or index entry when available. **Needs review** means an author’s preview has changed since verification or the chapter has no recorded check. Even a reviewed edition can differ from the running image. Quick guides and the live key list work without a book.
 
 ## Supply the edition
 
@@ -27,12 +29,14 @@ This stages the data in the ignored `handbook/edition/` directory. The desktop b
 
 ```lisp
 (generix.handbook:open-handbook "bindings#move")
+(generix.handbook:open-handbook "setting:ui-font-mode")
+(generix.handbook:open-handbook "cmd:snap-window")
 (generix.handbook:open-handbook (generix.protocol:find-setting :window-gap))
 (generix.workbench:open-workbench-handbook "studio-anatomy")
 (generix.workbench:open-workbench-handbook :quickstart)
 (generix.handbook:handbook-path)
 ```
 
-`generix/handbook` installs the reader in the aggregate desktop. A core-only image keeps the six Workbench quick guides. Both reader hosts use the same retained UI. The session owns the reveal operation. The data reader accepts JSON and PNGs, never evaluates markup or examples, and resolves registered commands, applications and settings against the running image. The book repository owns the prose, examples, figures and pinned source evidence.
+`generix/handbook` installs the reader in the aggregate desktop. A core-only image keeps the six Workbench quick guides. Both reader hosts use the same retained UI. The session owns the reveal operation. The data reader accepts JSON and PNGs, never evaluates markup or examples, and resolves registered commands, protocols, applications and settings against the running image. An edition can omit the optional `catalog` array. In that case **Index** stays hidden. The `kind:name` form supports package qualification, and `mcp:server/tool` disambiguates tool names. The book repository owns the prose, examples, figures and pinned source evidence.
 
 `make test-handbook` exercises a small local fixture in headless wlroots. When the published book is available it also lays out every chapter, verifies links and captures both hosts under `build/handbook-*.png`.

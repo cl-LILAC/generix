@@ -9,12 +9,27 @@
    (forward :initform nil :accessor future)
    (keys :initform nil :accessor live-keys)
    (contents :initform :auto :accessor contents-mode)
+   (volume :initform nil :accessor contents-volume)
    (problem :initform nil :accessor load-problem))
   (:default-initargs :id :handbook-reader :padding 6 :gap 5 :weight 1))
 
 (defclass reading-pane (ui-scroll-view)
   ((jump :initform nil :accessor pending-jump))
   (:default-initargs :id :reader-scroll :weight 1 :well-p t :shrink-p t))
+
+(defclass contents-pane (ui-scroll-view)
+  ((destination :initform nil :accessor pending-link))
+  (:default-initargs :id :reader-nav-scroll :weight 1 :shrink-p t))
+
+(defmethod ui-layout :after ((pane contents-pane) x y w h)
+  (declare (ignore x w h))
+  ;; Reveal the chapter once on navigation. Continuous recentering would
+  ;; prevent the reader from scrolling the table of contents independently.
+  (let ((link (shiftf (pending-link pane) nil)))
+    (when link
+      (let ((top (- (ui-y link) y)) (height (generix.ui::viewport-height pane)))
+        (when (or (minusp top) (> (+ top (ui-h link)) height))
+          (ui-scroll-to pane :y (+ (ui-scroll-y pane) top (- (floor height 3)))))))))
 
 (defun widget (reader id) (ui-find-node reader id))
 (defun reading-pane (reader) (widget reader :reader-scroll))
@@ -144,23 +159,52 @@
             (:architecture "Architecture") (t (second guide)))
           (lambda () (visit reader :guide (first guide))) :tooltip (second guide)))
 
-(defun build-contents (reader)
-  (let ((book (book reader)) (items nil))
-    (when book
-      (loop for vol across (edition-volumes book) do
-        (when items (push (make-instance 'ui-divider) items))
-        (push (ui-lbl (string-upcase (item-label vol)) :font :ui-bold :color-role :accent) items)
-        (loop with group = nil for page across (edition-pages book)
-              when (equal (json-field page "volume") (item-id vol)) do
-          (let ((next (json-field page "group")))
-            (when (and next (not (equal next group)))
-              (setf group next)
-              (push (ui-lbl next :font :ui-bold :color-role :muted) items)))
-          (push (page-link reader page) items))))
-    (push (ui-lbl "QUICK GUIDES" :font :ui-bold :color-role :accent) items)
-    (dolist (guide generix.workbench::*handbook-chapters*)
-      (push (guide-link reader guide) items))
-    (ui-rebuild-children (widget reader :reader-list) (nreverse items))))
+(defun build-contents (reader &optional selection)
+  ;; Choosing a volume browses its table of contents. It should neither
+  ;; displace the current article nor add an entry to reading history.
+  (let* ((book (book reader)) (volumes (and book (edition-volumes book)))
+         (selected (or selection (and book (item-id (aref volumes 0))) :quick))
+         (shelf (eq selected :volumes)) (many (> (length volumes) 1))
+         (items nil))
+    (setf (contents-volume reader) selected)
+    (visible (widget reader :reader-volumes) (and many (not shelf)))
+    (visible (widget reader :reader-index) (plusp (length (edition-catalog book))))
+    (cond
+      (shelf
+       (push (ui-lbl "VOLUMES" :font :ui-bold :color-role :accent) items)
+       (loop for vol across volumes do
+         (let* ((id (item-id vol))
+                (count (count id (edition-pages book) :test #'equal
+                              :key (lambda (p) (json-field p "volume")))))
+           (push (ui-btn (format nil "~A  (~D)" (item-label vol) count)
+                         (lambda () (build-contents reader id)) :id (list :volume id))
+                 items)))
+       (push (ui-btn "Quick guides" (lambda () (build-contents reader :quick))
+                     :id :reader-guides) items))
+      ((stringp selected)
+       (let ((vol (find selected volumes :test #'equal :key #'item-id)))
+         (push (ui-lbl (string-upcase (item-label vol)) :font :ui-bold :color-role :accent) items))
+       (loop with group = nil for page across (edition-pages book)
+             when (equal selected (json-field page "volume")) do
+         (let ((next (json-field page "group")))
+           (when (and next (not (equal next group)))
+             (setf group next)
+             (push (ui-lbl next :font :ui-bold :color-role :muted) items)))
+         (let ((button (page-link reader page)) (here (current reader)))
+           (when (and here (eq (place-kind here) :chapter)
+                      (equal (place-value here) (item-id page)))
+             (setf (ui-button-latched-p button) t))
+           (push button items)))))
+    (when (or (not many) (eq selected :quick))
+      (push (ui-lbl "QUICK GUIDES" :font :ui-bold :color-role :accent) items)
+      (dolist (guide generix.workbench::*handbook-chapters*)
+        (push (guide-link reader guide) items)))
+    (ui-rebuild-children (widget reader :reader-list) (nreverse items))
+    (let ((pane (widget reader :reader-nav-scroll)))
+      (setf (pending-link pane) (find-if (lambda (node) (and (typep node 'ui-button)
+                                                             (ui-button-latched-p node)))
+                                         (ui-children (widget reader :reader-list))))
+      (ui-scroll-to pane :y 0))))
 
 (defun volume-label (book page)
   (item-label (find (json-field page "volume") (edition-volumes book) :key #'item-id :test #'equal)))
@@ -234,6 +278,7 @@
          (find (subseq name 0 (position #\Space name)) (list-commands)
                :key #'command-name :test #'string-equal))
         ((equal kind "app") (find name (list-applications) :key #'application-name :test #'string-equal))
+        ((equal kind "protocol") (find name (list-protocols) :key #'protocol-name :test #'string-equal))
         ((equal kind "setting") (find name (list-settings) :key #'setting-name :test #'string-equal))))
 
 (defun local-source (ref)
@@ -264,26 +309,48 @@
             (generix.settings:settings-app-keymap-name app) :global-wm
             (generix.settings:settings-app-filter app) (string-downcase (command-name command))))))
 
+(defun related-pages (reader ref entry)
+  (let* ((book (book reader))
+         (ids (and entry (strings-field entry "chapters")))
+         (guide (and entry (find-page book (json-field entry "guide"))))
+         (cover (format nil "~A:~A" (item-kind ref) (item-target ref)))
+         (links (when book
+                  (loop for page across (edition-pages book)
+                        when (or (find (item-id page) ids :test #'equal)
+                                 (find cover (strings-field page "covers") :test #'equal))
+                          collect (page-link reader page
+                                             :line (when entry (chapter-citation page entry)))))))
+    (append (when links (cons (paragraph "Read in context" :style :heading) links))
+            (when (and guide (not (find (item-id guide) ids :test #'equal)))
+              (list (paragraph "Overview" :style :section) (page-link reader guide))))))
+
+(declaim (ftype function shortcut-index key-result))
+
 (defun reference-widgets (reader ref)
-  (let* ((kind (item-kind ref)) (name (item-target ref))
-         (key (equal kind "key")) (owner (json-field ref "owner"))
+  (let* ((entry (find-catalog-entry (book reader) ref))
+         (kind (item-kind ref)) (name (item-target ref))
+         (key (equal kind "key")) (command (equal kind "cmd"))
+         (owner (json-field ref "owner"))
          (live (live-descriptor kind name))
          (source (or live (local-source ref)))
          (file (json-field ref "source"))
-         (location (and file (format nil "~A~@[:~D~]" file (json-field ref "source-line"))))
-         (cover (format nil "~A:~A" kind name)))
+         (location (and file (format nil "~A~@[:~D~]" file (json-field ref "source-line")))))
     (append
      (remove nil
        (list (paragraph (format nil "~A~@[   /   ~A~]" (string-upcase kind) owner) :style :section)
-             (paragraph name :style :title)
+             (paragraph (if (and entry (not key)) (item-label entry) name) :style :title)
+             (when (and entry (not key) (not (string-equal name (item-label entry))))
+               (paragraph name :style :code))
              (when key (paragraph (format nil "**Live global key**   ~A"
                                           (chord-summary (gethash name (live-keys reader))))))
              (when key (paragraph (format nil "**Published default**   ~A"
                                           (chord-summary (strings-field ref "chords")))))
              (when (json-field ref "doc") (paragraph (json-field ref "doc")))
-             (when (and key live)
+             (when (json-field entry "detail")
+               (paragraph (json-field entry "detail") :id :reader-detail :style :code))
+             (when (and (or key command) live)
                (ui-btn "Find in Settings" (lambda () (show-binding live)) :id :reader-settings))
-             (when (and key (find-page (book reader) "bindings"))
+             (when (and (or key command) (find-page (book reader) "bindings"))
                (ui-btn "How to move a shortcut" (lambda () (visit-page reader "bindings#move"))))
              (when live
                (ui-btn "Inspect live object"
@@ -301,10 +368,13 @@
                                   (lambda () (invoke-command 'edit-source source))
                                   :id :reader-source))
              (when location (copy-action reader location "Copy location"))))
-     (when (book reader)
-       (loop for page across (edition-pages (book reader))
-             when (member cover (coerce (strings-field page "covers") 'list) :test #'equal)
-               collect (page-link reader page))))))
+     (when command
+       (let ((rows (loop for binding in (shortcut-index reader)
+                         for target = (item-target binding)
+                         when (equal name (subseq target 0 (position #\Space target)))
+                           collect (key-result reader binding))))
+         (when rows (cons (paragraph "Global shortcuts" :style :heading) rows))))
+     (related-pages reader ref entry))))
 
 (defun shortcut-index (reader)
   (let ((rows (make-hash-table :test #'equal)))
@@ -329,6 +399,54 @@
     (paragraph (vector ref "    " detail) :id (list :key name)
                :follow (lambda (row) (visit reader :reference row)))))
 
+(defparameter *catalog-headings*
+  '(("app" . "Applications") ("mode" . "Workbench modes") ("cmd" . "Commands")
+    ("setting" . "Settings") ("tour" . "Tour cards") ("mcp" . "MCP tools")
+    ("protocol" . "Protocols") ("presentation" . "Presentation types")))
+
+(defun catalog-heading (kind)
+  (or (cdr (assoc kind *catalog-headings* :test #'equal)) kind))
+
+(defun catalog-result (reader entry &optional show-kind)
+  (let* ((name (item-target entry)) (kind (item-kind entry))
+         (title (item-label entry)) (doc (json-field entry "doc")))
+    (list (ui-btn title (lambda () (visit reader :reference entry))
+                  :id (list :entry kind name (json-field entry "owner"))
+                  :tooltip (or doc name))
+          (paragraph (format nil "~@[~A   /   ~]~@[~A   ·   ~]~A"
+                             (when show-kind (catalog-heading kind))
+                             (unless (string-equal title name) name)
+                             (or doc (json-field entry "detail") "See declaration"))
+                     :style :caption))))
+
+(defun catalog-widgets (reader kind)
+  (let ((rows (edition-catalog (book reader))))
+    (if kind
+        (list* (paragraph (catalog-heading kind) :style :title)
+               (ui-btn "All categories" (lambda () (visit reader :catalog nil)))
+               (loop for entry across rows when (equal kind (item-kind entry))
+                     append (catalog-result reader entry)))
+        (list* (paragraph "Reference index" :style :title)
+               (paragraph "Browse the published declarations. Choose a name to see its source and the chapters that use it. Find searches all categories. Keys shows your live shortcuts.")
+               (loop for kind in (remove-duplicates (map 'list #'item-kind rows) :test #'equal :from-end t)
+                     for total = (count kind rows :test #'equal :key #'item-kind)
+                     collect (let ((selection kind))
+                               (ui-btn (format nil "~A    (~D)" (catalog-heading kind) total)
+                                       (lambda () (visit reader :catalog selection))
+                                       :id (list :category kind))))))))
+
+(defun declaration-results (reader query &optional limit)
+  ;; Keep a broad match (e.g. "open") from burying the text of the book.
+  (when (plusp (length query))
+    (let* ((matches (catalog-matches (book reader) query)) (count (length matches)))
+      (when matches
+        (append
+         (list (paragraph (format nil "~D declaration~:P" count) :style :heading))
+         (loop for entry in matches repeat (or limit count) append (catalog-result reader entry t))
+         (when (and limit (> count limit))
+           (list (ui-btn (format nil "Show all ~D declarations" count)
+                         (lambda () (visit reader :declarations query)) :id :reader-all-declarations))))))))
+
 (defun result-widgets (reader query keys-only)
   (let* ((book (book reader))
          (terms (uiop:split-string query :separator '(#\Space #\Tab)))
@@ -340,6 +458,7 @@
                                               (paragraph (json-field page "precis") :style :caption))
                                         (list (page-link reader page :line match)
                                               (paragraph (line-text match (live-keys reader)) :style :caption))))))
+         (matches (unless keys-only (declaration-results reader query 4)))
          (keys (loop for ref in (shortcut-index reader)
                      when (matches-all-p
                            terms (format nil "~A ~A ~A ~A" (item-target ref) (or (json-field ref "doc") "")
@@ -348,20 +467,20 @@
                        collect (key-result reader ref))))
     (append (list (paragraph (if keys-only "Global shortcuts" "Search the Handbook") :style :title))
             (when (plusp (length query)) (list (paragraph (format nil "Results for “~A”" query))))
-            (unless (or keys chapters)
+            (unless (or keys chapters matches)
               (list (paragraph "No matches. Try a command, a key like Super+Space or part of a sentence.")))
-            (unless (find #\+ query) chapters)
+            (unless (find #\+ query) (append matches chapters))
             (when keys
               (list (paragraph (format nil "~D global command~:P" (length keys)) :style :heading)
                     (paragraph "Keys come from this session. A different published default appears beside the live key. Select a command for details." :style :caption)))
             keys
-            (when (find #\+ query) chapters))))
+            (when (find #\+ query) (append matches chapters)))))
 
 (defun reader-help (reader)
   (append
    (list (paragraph "Generix Handbook" :style :title)
          (paragraph (or (load-problem reader) "No local edition found.") :style :warning)
-         (paragraph "The full Desktop and CHROMA Studio volumes live in cl-LILAC/generix-handbook. Put that checkout beside generix and choose Reload. For a desktop build, run `make stage-handbook` before packaging.")
+         (paragraph "The full volumes and reference index live in cl-LILAC/generix-handbook. Put that checkout beside generix and choose Reload. For a desktop build, run `make stage-handbook` before packaging.")
          (paragraph "These quick guides and the live Keys list work without an edition." :style :heading))
    (loop for guide in generix.workbench::*handbook-chapters* collect (guide-link reader guide))))
 
@@ -372,6 +491,10 @@
       (:guide (let ((guide (assoc value generix.workbench::*handbook-chapters*)))
                 (cons (paragraph (second guide) :style :title) (mapcar #'paragraph (cddr guide)))))
       (:reference (reference-widgets reader value))
+      (:catalog (catalog-widgets reader value))
+      (:declarations (cons (paragraph (format nil "Results for “~A”" value) :style :title)
+                           (or (declaration-results reader value)
+                               (list (paragraph "No matching declarations in this edition.")))))
       (:example (let ((file (find value (edition-files book) :test #'equal
                                   :key (lambda (file) (json-field file "name")))))
                   (cons (paragraph value :style :title)
@@ -387,6 +510,7 @@
                        (find-page (book reader) (place-value place))))
          (title (if chapter (item-label chapter)
                     (case (place-kind place)
+                      ((:catalog :declarations) "Reference index")
                       (:reference "Reference") (:search "Search") (:keys "Global shortcuts")
                       (:guide "Quick guides") (:example "Companion file") (t "Handbook")))))
     (when (narrow-p reader) (setf (contents-mode reader) :auto))
@@ -395,11 +519,15 @@
           (ui-label-text (widget reader :reader-heading)) title
           (ui-enabled-p (widget reader :reader-back)) (not (null (past reader)))
           (ui-enabled-p (widget reader :reader-forward)) (not (null (future reader))))
-    (when (member (place-kind place) '(:keys :search))
+    (when (member (place-kind place) '(:keys :search :declarations))
       (setf (ui-value (widget reader :reader-query)) (place-value place)))
+    (when (and chapter (not (equal (contents-volume reader) (json-field chapter "volume"))))
+      (build-contents reader (json-field chapter "volume")))
     (dolist (link (ui-children (widget reader :reader-list)))
       (when (typep link 'ui-button)
-        (setf (ui-button-latched-p link) (and chapter (equal (ui-id link) (list :page (item-id chapter)))))))
+        (let ((selected (and chapter (equal (ui-id link) (list :page (item-id chapter))))))
+          (setf (ui-button-latched-p link) selected)
+          (when selected (setf (pending-link (widget reader :reader-nav-scroll)) link)))))
     (ui-rebuild-children article (place-widgets reader place))
     (setf (pending-jump pane)
           (or (when (place-line place)
@@ -426,15 +554,20 @@
   (when old
     (let ((value (place-value old)) (book (book reader)))
       (case (place-kind old)
-        ((:keys :search :guide) old)
+        ((:keys :search :guide :declarations) old)
+        (:catalog (let ((entries (edition-catalog book)))
+                    (when (and (plusp (length entries))
+                               (or (null value) (find value entries :test #'equal :key #'item-kind))) old)))
         (:chapter (when (find-page book value) old))
         (:example (when (find value (edition-files book) :test #'equal
                               :key (lambda (file) (json-field file "name"))) old))
         (:reference
-         (when (equal "key" (item-kind value))
-           (setf (live-keys reader) (global-chords))
-           (let ((ref (find (item-target value) (shortcut-index reader) :key #'item-target :test #'equal)))
-             (when ref (make-place :kind :reference :value ref :depth (place-depth old))))))))))
+         (let ((ref (if (equal "key" (item-kind value))
+                        (progn
+                          (setf (live-keys reader) (global-chords))
+                          (find (item-target value) (shortcut-index reader) :key #'item-target :test #'equal))
+                        (find-catalog-entry book value))))
+           (when ref (make-place :kind :reference :value ref :depth (place-depth old)))))))))
 
 (defun reload-handbook (host &optional path)
   "Reread the local edition and live keys in HOST. Keep the previous book on failure.
@@ -486,10 +619,10 @@ HOST can be a Handbook app or its reader panel. Return the new book or NIL."
   (let* ((panel (make-instance 'reader-panel))
          (back (ui-btn "Back" (lambda () (history-step panel t))
                        :id :reader-back :hint "Alt+Left"))
-         (forward (ui-btn "Forward" (lambda () (history-step panel nil))
+         (forward (ui-btn "Fwd" (lambda () (history-step panel nil))
                           :id :reader-forward :hint "Alt+Right"))
          (query (make-instance 'ui-text-input :id :reader-query :weight 1 :min-w 36
-                               :tooltip "Search both volumes and live global shortcuts"
+                               :tooltip "Search all chapters, declarations and live global shortcuts"
                                :action (lambda (field) (declare (ignore field)) (run-search panel))))
          (layers (make-instance 'ui-segmented-bar :id :reader-layers :weight 1
                                 :hint "Each depth includes the preceding text"
@@ -498,7 +631,9 @@ HOST can be a Handbook app or its reader panel. Return the new book or NIL."
                                              (set-depth panel depth))))
          (navigation (ui-toolbar :padding 0
                                  (ui-btn "Contents" (lambda () (toggle-contents panel)) :id :reader-toggle)
-                                 back forward))
+                                 back forward
+                                 (ui-btn "Index" (lambda () (visit panel :catalog nil))
+                                         :id :reader-index :hint "Browse stock declarations by kind")))
          (search (ui-toolbar :padding 0
                              (ui-lbl "Search" :id :reader-hint :color-role :muted)
                              query
@@ -510,8 +645,11 @@ HOST can be a Handbook app or its reader panel. Return the new book or NIL."
          (section (ui-row :padding 0
                           (ui-lbl "" :id :reader-heading :shrink-p t :weight 1 :font :ui-bold)
                           layers))
-         (contents (ui-scroll (ui-col :id :reader-list :padding 2 :gap 3)
-                              :id :reader-contents :shrink-p t :min-w 220 :weight 0))
+         (contents (ui-col :id :reader-contents :min-w 220 :weight 0 :padding 0 :gap 4
+                           (ui-btn "All volumes" (lambda () (build-contents panel :volumes))
+                                   :id :reader-volumes)
+                           (make-instance 'contents-pane
+                                          :children (list (ui-col :id :reader-list :padding 2 :gap 3)))))
          (scroll (make-instance 'reading-pane
                                 :children (list (ui-col :id :reader-article :padding 18 :gap 9))))
          (body (ui-row :padding 0 :gap 6 :weight 1 contents scroll)))
@@ -542,19 +680,25 @@ HOST can be a Handbook app or its reader panel. Return the new book or NIL."
 (defclass handbook-app (ui-window-app)
   ((panel :initform (make-reader) :reader app-panel))
   (:default-initargs :title "Handbook")
-  (:documentation "A native reader for the Desktop and CHROMA Studio volumes."))
+  (:documentation "Read the Generix Handbook and explore live bindings alongside published declarations."))
 
 (defmethod initialize-instance :after ((app handbook-app) &key)
   (ui-attach (ui-app-root app) (app-panel app))
   (focus-pane (app-panel app)))
 
 (define-application handbook (:title "Handbook" :default-activity :dev)
-  "Explore Generix, live keyboard shortcuts and CHROMA Studio at three reading depths."
+  "Read the Handbook, search live shortcuts and look up stock declarations across the system."
   (make-instance 'handbook-app))
 
 (defun show-target (reader target)
   (typecase target
-    (string (visit-page reader target))
+    (string
+     (if (find #\: target)
+         (multiple-value-bind (ref problem) (catalog-lookup (book reader) target)
+           (cond (ref (visit reader :reference ref))
+                 (problem (message reader "Ambiguous reference. Include the server or package." :warn))
+                 (t (message reader (format nil "Unknown reference – ~A" target) :warn))))
+         (visit-page reader target)))
     (command-descriptor (visit reader :search (string-downcase (command-name target))))
     (setting-descriptor (visit reader :search (string-downcase (setting-name target))))
     (application-descriptor (visit reader :search (string-downcase (application-name target))))
@@ -563,7 +707,7 @@ HOST can be a Handbook app or its reader panel. Return the new book or NIL."
          (show-place reader (current reader))))))
 
 (define-command open-handbook ((target presentation-object)) ()
-  "Open or reveal Handbook. Pass NIL to resume, a page ID, page#anchor or a desktop descriptor."
+  "Open Handbook at a page ID, page#anchor, kind:name or a desktop descriptor. NIL resumes."
   (let ((session generix.session:*active-session*))
     (when session
       (let* ((existing (find-if (lambda (win)

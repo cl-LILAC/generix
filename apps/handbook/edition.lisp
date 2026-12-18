@@ -8,6 +8,12 @@
 (in-package #:generix.handbook)
 
 (defstruct edition path pages volumes shortcuts files revision)
+;; Keep open readers valid across a Lisp source reload. A v2 book from
+;; before the reference index still works and still has live shortcuts.
+(defstruct (indexed-edition (:include edition)) (catalog #()))
+
+(defun edition-catalog (book)
+  (if (indexed-edition-p book) (indexed-edition-catalog book) #()))
 
 (defun desktop-root ()
   (or (generix.world:generation-root)
@@ -61,6 +67,20 @@ GENERIX_HANDBOOK_DIR can select a particular checkout or edition directory."
     (when (and n (not (typep n '(integer 1 *)))) (error "Invalid source line")))
   (strings-field ref "chords"))
 
+(defun validate-catalog (rows pages)
+  (let ((names (make-hash-table :test #'equal)))
+    (loop for ref across rows do
+      (validate-reference ref)
+      (let ((key (list (item-kind ref) (json-field ref "owner") (item-target ref))))
+        (when (gethash key names) (error "Duplicate reference ~A" (item-target ref)))
+        (setf (gethash key names) t))
+      (when (json-field ref "detail") (string-field ref "detail"))
+      (flet ((check-id (id)
+               (unless (find id pages :key #'item-id :test #'equal)
+                 (error "Unknown chapter ~A in reference ~A" id (item-target ref)))))
+        (when (json-field ref "guide") (check-id (string-field ref "guide")))
+        (map nil #'check-id (strings-field ref "chapters"))))))
+
 (defun validate-chapter (page)
   (dolist (key '("id" "volume" "title" "label" "precis" "status"))
     (string-field page key))
@@ -95,12 +115,15 @@ GENERIX_HANDBOOK_DIR can select a particular checkout or edition directory."
          (pages (json-records data "pages"))
          (volumes (json-records data "volumes"))
          (files (json-records data "files"))
+         (catalog (if (nth-value 1 (json-field data "catalog")) (json-records data "catalog") #()))
          (keys (json-records data "shortcuts")))
     (unless (and (equal "generix-handbook-preview/2" (json-field data "schema"))
                  (plusp (length pages)) (plusp (length volumes)))
       (error "Expected a Handbook v2 edition with chapters"))
-    (loop for volume across volumes do
-      (string-field volume "id") (string-field volume "label"))
+    (loop for volume across volumes for i from 0 do
+      (string-field volume "id") (string-field volume "label")
+      (unless (= i (position (item-id volume) volumes :key #'item-id :test #'equal))
+        (error "Duplicate volume ~A" (item-id volume))))
     (loop for page across pages for i from 0 do
       (validate-chapter page)
       (unless (and (find (json-field page "volume") volumes :key #'item-id :test #'equal)
@@ -108,8 +131,10 @@ GENERIX_HANDBOOK_DIR can select a particular checkout or edition directory."
         (error "Invalid chapter index for ~A" (item-id page))))
     (loop for file across files do (string-field file "name") (string-field file "text"))
     (map nil #'validate-reference keys)
-    (make-edition :pages pages :volumes volumes :shortcuts keys :files files :path (truename path)
-                  :revision (string-field (json-field data "repos") "generix"))))
+    (validate-catalog catalog pages)
+    (make-indexed-edition :pages pages :volumes volumes :shortcuts keys :files files
+                          :path (truename path) :catalog catalog
+                          :revision (string-field (json-field data "repos") "generix"))))
 
 (defun review-warning (page)
   ;; Verification compares the author's evidence to the exported snapshot.
@@ -122,6 +147,49 @@ GENERIX_HANDBOOK_DIR can select a particular checkout or edition directory."
 
 (defun find-page (book id)
   (when book (find id (edition-pages book) :test #'equal :key #'item-id)))
+
+(defun reference-matches-p (part entry)
+  "Match a citation to its stock descriptor without interning any names."
+  (when (hash-table-p part)
+    (let* ((kind (item-kind part))
+           (owner (json-field part "owner"))
+           (command-key (and (equal kind "key") (equal (item-kind entry) "cmd")))
+           (raw (item-target part))
+           (name (if command-key (subseq raw 0 (position #\Space raw)) raw)))
+      (and (or (equal kind (item-kind entry)) command-key
+               (and (equal kind "sym")
+                    (equal (json-field part "source") (json-field entry "source"))
+                    (eql (json-field part "source-line") (json-field entry "source-line"))))
+           (or (not owner) (equal owner (json-field entry "owner")))
+           (or (equal name (item-target entry))
+               (and owner (equal name (format nil "~a~a~a" owner (if (equal kind "mcp") "/" ":")
+                                               (item-target entry)))))))))
+
+(defun find-catalog-entry (book ref)
+  (find-if (lambda (entry) (reference-matches-p ref entry)) (edition-catalog book)))
+
+(defun catalog-lookup (book address)
+  ;; Use the same spelling as source references, including server/tool or
+  ;; package:name. Never guess when two registries share an unqualified name.
+  (let ((colon (position #\: address)) (match nil))
+    (when colon
+      (let ((kind (subseq address 0 colon)) (name (subseq address (1+ colon))))
+        (loop for entry across (edition-catalog book)
+              for owner = (json-field entry "owner")
+              for target = (item-target entry)
+              when (and (string-equal kind (item-kind entry))
+                        (or (string-equal name target)
+                            (and owner (string-equal name (format nil "~A~A~A" owner
+                                                                   (if (string-equal kind "mcp") "/" ":")
+                                                                   target)))))
+                do (when match (return-from catalog-lookup (values nil :ambiguous)))
+                   (setf match entry))))
+    match))
+
+(defun chapter-citation (page ref)
+  (find-if (lambda (line)
+             (some (lambda (part) (reference-matches-p part ref)) (line-parts line)))
+           (chapter-lines page)))
 
 (defun line-anchor (line)
   (loop for part across (line-parts line)
@@ -176,6 +244,27 @@ GENERIX_HANDBOOK_DIR can select a particular checkout or edition directory."
 
 (defun matches-all-p (terms text)
   (every (lambda (word) (search word text :test #'char-equal)) terms))
+
+(defun catalog-match-p (ref terms)
+  (matches-all-p terms
+    (with-output-to-string (out)
+      (dolist (key '("kind" "target" "label" "owner" "doc" "detail" "source"))
+        (let ((text (json-field ref key)))
+          (when text (write-string text out) (write-char #\Space out))))
+      (loop for chord across (strings-field ref "chords")
+            do (write-string chord out) (write-char #\Space out)))))
+
+(defun catalog-matches (book query)
+  (let* ((terms (uiop:split-string query :separator '(#\Space #\Tab)))
+         (exact (catalog-lookup book query))
+         (matches (loop for r across (edition-catalog book)
+                        when (or (eq r exact) (catalog-match-p r terms)) collect r)))
+    (stable-sort matches #'<
+                 :key (lambda (r)
+                        (cond ((or (eq r exact) (string-equal query (item-target r))) 0)
+                              ((or (matches-all-p terms (item-target r))
+                                   (matches-all-p terms (item-label r))) 1)
+                              (t 2))))))
 
 (defun chapter-match (page query keys)
   "Return a title or the first matching passage, including hidden depths."
