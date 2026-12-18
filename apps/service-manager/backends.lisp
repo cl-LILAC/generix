@@ -88,7 +88,7 @@
 (dolist (pair '((lilac-init-socket-path        . "Explicit Unix domain socket path for LILAC-INIT-BACKEND, or NIL for auto-resolution.")
                 (lilac-init-cli-path           . "Optional fallback lilac-ctl executable name/path for LILAC-INIT-BACKEND.")
                 (lilac-init-timeout            . "Socket RPC timeout in seconds for LILAC-INIT-BACKEND.")
-                (lilac-init-use-cli-fallback-p . "Whether LILAC-INIT-BACKEND falls back to lilac-ctl if direct socket connection fails.")))
+                (lilac-init-use-cli-fallback-p . "Allow lilac-ctl to retry service, fault and generation listings on the same socket after a transport error. Defaults to T.")))
   (setf (documentation (car pair) 'function) (cdr pair)))
 
 (defun %lilac-effective-socket (backend)
@@ -166,66 +166,79 @@
       (ignore-errors (sb-bsd-sockets:socket-close socket)))))
 
 (defun %lilac-cli-args-for-op (socket-path op args)
-  "Translate a cl-init v0 OP/ARGS pair to lilac-ctl CLI arguments when supported, or NIL."
-  (let ((base (list "--socket" socket-path)))
+  "Translate only reads that lilac-ctl can direct to this exact supervisor.
+Status also queries other providers, logs prefer logd, and a mutation might
+already have taken effect before the transport failed."
+  (let ((base (list "--init-sock" socket-path "--sexp")))
     (case op
-      (:ping (append base '("ping")))
-      (:list-services (append base '("list")))
-      (:list-faults (append base '("faults")))
-      (:recent-logs (append base '("logs")))
-      (:list-generations (append base '("generations")))
-      (:start-service (when (getf args :name)
-                        (append base (list "start" (string-downcase (symbol-name (getf args :name)))))))
-      (:stop-service (when (getf args :name)
-                       (append base (list "stop" (string-downcase (symbol-name (getf args :name)))))))
-      (:restart-service (when (getf args :name)
-                          (append base (list "restart" (string-downcase (symbol-name (getf args :name)))))))
-      (:system-power (when (getf args :action)
-                       (append base (list (string-downcase (symbol-name (getf args :action)))))))
-      (otherwise nil))))
+      (:list-services (unless args (append base '("services"))))
+      (:list-faults (unless args (append base '("faults"))))
+      (:list-generations
+       (let ((slot (getf args :slot)))
+         ;; Never discard an unknown filter or let --sexp consume a slot name.
+         (when (or (null args) (equal args (list :slot slot)))
+           (cond ((null slot) (append base '("gen" "list")))
+                 ((and (keywordp slot) (safe-service-name-p (symbol-name slot))
+                       (not (find #\: (symbol-name slot)))
+                       (string= (symbol-name slot) (string-upcase slot)))
+                  (append base (list "gen" "list" (string-downcase slot)))))))))))
 
-(defun lilac-init-rpc (backend op &optional args)
-  "Send one cl-init v0 RPC (OP with ARGS plist) through BACKEND.
-Returns (VALUES OK-P RESULT-OR-NIL ERROR-MESSAGE-OR-NIL)."
+(defun %lilac-cli-rows (stdout op args)
+  "Read the bare list emitted by execute-ctl-command, including NIL for an empty list."
+  (let ((rows (%safe-read-cl-init-sexp stdout)))
+    (unless (and (listp rows)
+                 (every (lambda (row)
+                          (and (consp row) (evenp (length row))
+                               (case op
+                                 (:list-services (and (getf row :name) (getf row :state)))
+                                 (:list-faults (and (getf row :service)
+                                                    (typep (getf row :id) '(integer 1 *))))
+                                 (:list-generations
+                                  (and (keywordp (getf row :slot)) (stringp (getf row :id))
+                                       (or (null (getf args :slot))
+                                           (eq (getf args :slot) (getf row :slot))))))))
+                        rows))
+      (error "Invalid lilac-ctl ~S listing" op))
+    rows))
+
+(defun %lilac-init-rpc (backend op args socket-rpc run-command)
+  "Keep transports explicit so a failed exchange can be tested without contacting a supervisor."
   (let* ((sock (%lilac-effective-socket backend))
          (id (sb-thread:with-mutex ((%lilac-lock backend))
                (incf (%lilac-next-id backend))))
          (timeout (max 0.25 (or (lilac-init-timeout backend) 2.0)))
          (max-bytes (%lilac-max-line-bytes backend)))
     (handler-case
-        (let ((reply (%lilac-socket-rpc-once sock id op args timeout max-bytes)))
+        (let ((reply (funcall socket-rpc sock id op args timeout max-bytes)))
           (if (getf reply :ok)
               (values t (getf reply :result) nil)
               (let* ((err (getf reply :error))
                      (msg (or (and (listp err) (getf err :message))
                               (format nil "cl-init ~S failed" op))))
                 (values nil nil msg))))
-      (error (sock-err)
-        ;; Optional lilac-ctl fallback if configured and installed
-        (let ((cli (lilac-init-cli-path backend))
-              (cli-args (and (lilac-init-use-cli-fallback-p backend)
-                             (%lilac-cli-args-for-op sock op args))))
-          (if (and cli cli-args (%command-in-path-p cli))
-              (handler-case
-                  (multiple-value-bind (stdout stderr code)
-                      (async:run-bounded-command (cons cli cli-args)
-                                                 :timeout (max 1 (ceiling timeout)))
-                    (if (zerop code)
-                        (let* ((trimmed (%trim-ws stdout))
-                               (reply (and (plusp (length trimmed))
-                                           (%safe-read-cl-init-sexp trimmed))))
-                          (cond
-                            ((and (listp reply) (member :ok reply))
-                             (if (getf reply :ok)
-                                 (values t (getf reply :result) nil)
-                                 (values nil nil (or (getf (getf reply :error) :message) "lilac-ctl error"))))
-                            (t (values t reply nil))))
-                        (values nil nil (if (plusp (length (%trim-ws stderr)))
-                                            (%trim-ws stderr)
-                                            (format nil "lilac-ctl exited with code ~D" code)))))
-                (error (cli-err)
-                  (values nil nil (format nil "~A (lilac-ctl fallback: ~A)" sock-err cli-err))))
-              (values nil nil (princ-to-string sock-err))))))))
+      ((or error sb-ext:timeout) (sock-err)
+        (let ((cli (lilac-init-cli-path backend)))
+          (unless (and cli (lilac-init-use-cli-fallback-p backend))
+            (return-from %lilac-init-rpc (values nil nil (princ-to-string sock-err))))
+          (handler-case
+              (let ((argv (%lilac-cli-args-for-op sock op args)))
+                (unless argv
+                  (error "No equivalent read-only fallback for ~S. Request not retried." op))
+                (multiple-value-bind (out err code truncated)
+                    (funcall run-command (cons cli argv) :timeout (ceiling timeout)
+                             :output-limit max-bytes)
+                  (unless (zerop code)
+                    (error "Exit ~D~@[: ~A~]" code (and (plusp (length (%trim-ws err))) (%trim-ws err))))
+                  (when truncated (error "Truncated ~S listing" op))
+                  (values t (%lilac-cli-rows out op args) nil)))
+            (error (cli-err)
+              (values nil nil (format nil "~A (lilac-ctl fallback: ~A)" sock-err cli-err)))))))))
+
+(defun lilac-init-rpc (backend op &optional args)
+  "Send one cl-init v0 RPC (OP with ARGS plist) through BACKEND.
+Returns (VALUES OK-P RESULT-OR-NIL ERROR-MESSAGE-OR-NIL).
+Only service, fault and generation listings can fall back to lilac-ctl."
+  (%lilac-init-rpc backend op args #'%lilac-socket-rpc-once #'async:run-bounded-command))
 
 (defun %lilac-plist->service (plist)
   (let* ((raw-name (or (getf plist :name) "unknown"))
