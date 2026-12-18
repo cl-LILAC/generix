@@ -347,12 +347,33 @@
              (eql ed:*editor-save-flash-rgba* (ed:editor-spark-rgba buf))))
       ;; Send form at line 2 -> Lisp Shell (glish)
       (setf (ed:buffer-cursor-line buf) 1 (ed:buffer-cursor-col buf) 1)
-      (let ((payload (wb:send-to-lisp-shell *app*)))
-        (check "send-to-lisp-shell wraps bare S-expr with glish ',' prefix and switches to :lisp-shell"
-          (and (equal ",(+ 20 22)" payload)
-               (eq :lisp-shell (wb:workbench-mode *app*)))))
+      ;; A plain echo process stands in for glish. The tab with the same title
+      ;; but a different executable must not receive a line from the editor.
+      (wb:select-mode *app* :lisp-shell)
+      (let* ((host (wb::%get-term-host *app* :lisp-shell))
+             (term:*glish-executable-override* "/bin/cat"))
+        (wb::add-terminal-tab host :label "glish" :argv '("/bin/sh"))
+        (wb:select-mode *app* :code)
+        (check "The glish bridge refuses a shell or program sharing the workspace"
+          (and (not (wb:send-to-lisp-shell *app*)) (eq :lisp-shell (wb:workbench-mode *app*))
+               (search "Nothing sent" (ui-label-text (find-id :status)))))
+        (let* ((tab (wb::add-terminal-tab host))
+               (receiver (wb::term-tab-view tab)))
+          (wb:select-mode *app* :code)
+          (let ((payload (wb:send-to-lisp-shell *app*)))
+            (check "A bare S-expression goes to the glish PTY with a comma and Return"
+              (and (equal ",(+ 20 22)" payload) (eq :lisp-shell (wb:workbench-mode *app*))
+                   (await-pred (lambda () (search payload (term:terminal-screen-text receiver)))
+                               :timeout-sec 3.0))))
+          (setf (wb::term-tab-exited-p tab) t)
+          (check "An exited glish tab cannot acknowledge delivery"
+            (not (wb:send-to-lisp-shell *app*))))
+        (wb::close-active-terminal-tab host)
+        (wb::close-active-terminal-tab host))
       ;; Terminal Ctrl+click file:line extraction & open-file-at-line
       (let ((tview (wb::active-terminal-view *app* :lisp-shell)))
+        ;; Keep the full absolute path on one row even in a deep worktree.
+        (term:terminal-resize tview (+ 32 (length (namestring (truename f)))) 24)
         (term:terminal-clear tview :scrollback nil)
         (term:terminal-feed tview (format nil "Error at ~A:3:1~C~%" (namestring (truename f)) #\Return))
         (multiple-value-bind (path line) (term:terminal-path-at-cell tview 0 12)

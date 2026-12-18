@@ -408,13 +408,25 @@
                         (concatenate 'string "," trimmed)
                         trimmed)))
       (select-mode app :lisp-shell)
-      (let ((tview (active-terminal-view app :lisp-shell)))
-        (when tview
-          (term:terminal-write-string tview (format nil "~A~C" payload #\Return))
-          (generix.jewel:jewel-pulse-lambda :eval)
-          (generix.jewel:jewel-sound :eval)
-          (status app "Sent to Lisp Shell (glish)")
-          payload)))))
+      ;; The glish workspace also hosts pinned programs and a fallback shell.
+      ;; Neither the workspace name nor a mutable terminal title is a recipient.
+      (let* ((host (%get-term-host app :lisp-shell))
+             (tab (%active-term-tab host))
+             (tview (and tab (term-tab-view tab)))
+             (glish (term:find-glish-executable)))
+        (unless (and glish tview (equal (term-tab-argv tab) (list glish))
+                     (not (term-tab-exited-p tab)) (term:terminal-alive-p tview))
+          (status app "Nothing sent. Select a running glish tab or open + GLISH.")
+          (return-from send-to-lisp-shell nil))
+        (let* ((line (format nil "~A~C" payload #\Return))
+               (written (term:terminal-write-string tview line)))
+          (unless (and written (= written (length (sb-ext:string-to-octets line :external-format :utf-8))))
+            (status app "Incomplete write. Inspect the glish prompt before retrying.")
+            (return-from send-to-lisp-shell nil)))
+        (generix.jewel:jewel-pulse-lambda :eval)
+        (generix.jewel:jewel-sound :eval)
+        (status app "Sent to the glish terminal")
+        payload))))
 
 (define-command open-workbench-lisp-shell ((target presentation-object)) ()
   "Open the Workbench glish shell."
