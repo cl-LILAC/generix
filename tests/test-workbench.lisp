@@ -1068,7 +1068,8 @@ Edited here, in the Workbench. Nothing was sent while I typed.
 
 (with-checks ("Workbench UI")
   (with-temp-dir (dir "workbench-f3-")
-    (let* ((wb:*notes-dir* dir)
+    (let* ((wb:*workbench-state-path* (merge-pathnames "test-workbench-state.sexp" dir))
+           (wb:*notes-dir* dir)
            (wb:*notes-outbox-dir* (merge-pathnames "outbox/" dir))
            (wb::*notes-cache-dir* (merge-pathnames "cache/" dir))
            (wb:*notes-clock-fn* (lambda () *now*))
