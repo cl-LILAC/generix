@@ -8,7 +8,7 @@
 ;;;     generated GLSL ES 3.00 source toggle inside a headerless ui-deck
 ;;;   - Retained ui-shader-preview widget (EGL/GLES3 -> pure-CL CPU fallback)
 ;;;     with 0 B steady-state idle rendering when paused
-;;;   - Fault Guard keeping the last-good shader alive on syntax/type/GL errors
+;;;   - Fault Guard retaining the last valid source on compiler errors and using CPU on GL errors
 ;;;   - Auto-generated float uniform sliders synced live to the preview
 ;;;   - One-click APPLY BACKDROP / CLEAR integration with :BACKDROP-SHADER
 ;;; ---------------------------------------------------------------------------
@@ -31,7 +31,7 @@
   (view-tab :lisp)                ; :lisp | :glsl
   (uniform-overrides nil)         ; alist ((:u-foo . value) ...)
   (uniform-signature nil)         ; cached list of (name min max step) to avoid needless rebuilds
-  (status-kind :ok)               ; :ok | :err
+  (status-kind :ok)               ; :ok | :err (source) | :gles-fault
   (backend-tag "CPU")             ; "GLES3" | "CPU"
   (error-text nil)
   ;; Retained widgets
@@ -201,8 +201,8 @@ Returns (VALUES CPU-ALIST GPU-LIST)."
 
 (defun %preview-ensure-egl-program (preview prog)
   "Compile or reuse PREVIEW's cached EGL/GLES3 program handle for PROG.
-On GLES compilation failure, preserves the previous valid handle (Fault Guard) and returns
-(VALUES PREV-HANDLE ERR-STRING)."
+On failure keep the previous handle cached for its own name and revision only.
+Return (VALUES NIL ERR-STRING) so the preview uses PROG on the CPU."
   (let ((name (gx.shader:shader-name prog))
         (rev (gx.shader:shader-revision prog))
         (old-id (shader-preview-egl-prog-id preview)))
@@ -221,8 +221,7 @@ On GLES compilation failure, preserves the previous valid handle (Fault Guard) a
                    (shader-preview-compiled-rev preview) rev)
              (values new-id nil))
             (t
-             (values (if (and (integerp old-id) (plusp old-id)) old-id nil)
-                     (or err "GLES3 compilation failed"))))))))
+             (values nil (or err "GLES3 compilation failed"))))))))
 
 (defun %preview-target-dims (iw ih scale-fp)
   "Compute physical preview buffer dimensions from logical (IW, IH) and SCALE-FP, capped to 512x384."
@@ -238,11 +237,19 @@ On GLES compilation failure, preserves the previous valid handle (Fault Guard) a
                   (max 16 (round (* ph ratio)))))
         (values pw ph))))
 
+(defun %preview-current-p (preview prog)
+  (and (eq (gx.shader:shader-name prog) (shader-preview-rendered-name preview))
+       (= (gx.shader:shader-revision prog) (shader-preview-rendered-rev preview))))
+
 (defun %update-playground-status-widgets (st)
   "Synchronize status LED, status badge, metadata readout, and Fault Guard banner on ST."
   (let* ((prog (gx.shader:find-shader (shader-playground-state-shader-name st)))
-         (faulted (eq (shader-playground-state-status-kind st) :err))
-         (tag (shader-playground-state-backend-tag st))
+         (kind (shader-playground-state-status-kind st))
+         (faulted (not (eq kind :ok)))
+         (preview (shader-playground-state-preview st))
+         (tag (if (and prog preview (not (%preview-current-p preview prog)))
+                  "PENDING"
+                  (shader-playground-state-backend-tag st)))
          (led (shader-playground-state-status-led st))
          (badge (shader-playground-state-status-badge st))
          (meta (shader-playground-state-meta-label st))
@@ -252,9 +259,10 @@ On GLES compilation failure, preserves the previous valid handle (Fault Guard) a
       (setf (led-state led) (if faulted :err :ok)))
     (when badge
       (let ((new-role (if faulted :err :ok))
-            (new-txt (if faulted
-                         "FAULT · LAST GOOD"
-                         (format nil "OK · ~A" tag))))
+            (new-txt (case kind
+                       (:err "FAULT · LAST GOOD")
+                       (:gles-fault "GLES3 FAULT")
+                       (t (format nil "OK · ~A" tag)))))
         (unless (eq (ui-badge-color-role badge) new-role)
           (setf (ui-badge-color-role badge) new-role))
         (unless (equal (ui-label-text badge) new-txt)
@@ -294,23 +302,30 @@ On GLES compilation failure, preserves the previous valid handle (Fault Guard) a
             (shader-preview-canvas node) cur))
     (when prog
       (let ((time (shader-playground-state-preview-time st))
-            (rendered-p nil)
+            (gl-err nil)
             (new-backend :cpu))
         (multiple-value-bind (cpu-alist gpu-list)
             (%playground-build-uniforms prog theme (shader-playground-state-uniform-overrides st))
           (when (gx.shader-hal:egl-shader-available-p)
             (multiple-value-bind (pid err) (%preview-ensure-egl-program node prog)
-              (declare (ignore err))
-              (when (and pid (plusp pid))
-                (when (gx.shader-hal:egl-shader-render-to-canvas pid cur time 1.0f0 gpu-list)
-                  (setf rendered-p t
-                        new-backend :gles3)))))
-          (unless rendered-p
+              (cond (err (setf gl-err err))
+                    ((gx.shader-hal:egl-shader-render-to-canvas pid cur time 1.0f0 gpu-list)
+                     (setf new-backend :gles3))
+                    (t (setf gl-err "GLES3 preview rendering failed")))))
+          (when (eq new-backend :cpu)
             (gx.shader:shader-render-to-canvas prog cur
                                                :time time
                                                :uniforms cpu-alist
-                                               :downsample (if (> tw 320) 2 1))
-            (setf new-backend :cpu)))
+                                               :downsample (if (> tw 320) 2 1))))
+        ;; A driver retry can succeed on a later paint. Never clear a source
+        ;; error when repainting the retained revision.
+        (unless (eq (shader-playground-state-status-kind st) :err)
+          (cond (gl-err
+                 (setf (shader-playground-state-status-kind st) :gles-fault
+                       (shader-playground-state-error-text st) gl-err))
+                ((eq new-backend :gles3)
+                 (setf (shader-playground-state-status-kind st) :ok
+                       (shader-playground-state-error-text st) nil))))
         (setf (shader-preview-backend node) new-backend)
         (let ((tag (if (eq new-backend :gles3) "GLES3" "CPU")))
           (unless (equal tag (shader-playground-state-backend-tag st))
@@ -354,11 +369,7 @@ On GLES compilation failure, preserves the previous valid handle (Fault Guard) a
                                   (/= (canvas-pixel-width cur) tw)
                                   (/= (canvas-pixel-height cur) th)
                                   (/= (shader-preview-last-theme-gen node) (theme-generation))
-                                  (and prog
-                                       (or (not (eq (gx.shader:shader-name prog)
-                                                    (shader-preview-rendered-name node)))
-                                           (/= (gx.shader:shader-revision prog)
-                                               (shader-preview-rendered-rev node)))))))
+                                  (and prog (not (%preview-current-p node prog))))))
             (when need-render
               (%render-shader-preview node tw th theme))
             (when (shader-preview-canvas node)
@@ -572,18 +583,18 @@ On GLES compilation failure, preserves the previous valid handle (Fault Guard) a
                    (when err (setf gl-err err))))
                (if gl-err
                    (progn
-                     (setf (shader-playground-state-status-kind st) :err
+                     (setf (shader-playground-state-status-kind st) :gles-fault
                            (shader-playground-state-error-text st) gl-err)
                      (status app (format nil "GLES3 fault: ~A" gl-err)))
                    (progn
                      (setf (shader-playground-state-status-kind st) :ok
                            (shader-playground-state-error-text st) nil)
-                     (when preview
-                       (setf (shader-preview-dirty-p preview) t))
                      (%mark-session-backdrop-if-active (gx.shader:shader-name prog))
                      (status app (format nil "Compiled ~A (rev #~D)"
                                          (gx.shader:shader-title prog)
                                          (gx.shader:shader-revision prog))))))
+             ;; Both paths registered a new CPU program.
+             (when preview (setf (shader-preview-dirty-p preview) t))
              (%rebuild-shader-uniform-sliders st)
              (%update-playground-status-widgets st)
              (when (ui-app-root app)
@@ -745,7 +756,7 @@ On GLES compilation failure, preserves the previous valid handle (Fault Guard) a
                                  :id :shader-error-box
                                  :well-p t :padding 6 :gap 2 :visible-p nil
                                  :children (list (make-instance 'ui-label
-                                                                :text "FAULT GUARD · LAST-GOOD SHADER PRESERVED"
+                                                                :text "FAULT GUARD"
                                                                 :font :ui-bold :color-role :err)
                                                  err-lbl)))
          (uniforms-box (make-instance 'ui-vstack :id :shader-uniforms-box :padding 2 :gap 4))
