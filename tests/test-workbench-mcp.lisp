@@ -149,6 +149,64 @@
       (remhash buffer (wb::note-buffers notes))
       (setf (wb::documents app) old (wb::notes-model app) saved-notes))))
 
+(defun check-note-file-route (app)
+  "Return a retained note's unsaved contents and position to its own view."
+  (let* ((path (merge-pathnames "Route.md" wb:*notes-dir*))
+         (notes (make-instance 'wb::notes-state))
+         (old-state (wb::notes-model app))
+         (old-docs (wb::documents app))
+         (view (wb::widget app :note-view))
+         (prior (wb::code-buffer view))
+         (editor (wb::%wb-active-editor-buffer app))
+         (line (ed:buffer-cursor-line editor))
+         (col (ed:buffer-cursor-col editor)))
+    (with-open-file (out path :direction :output :if-exists :error)
+      (write-string "# Route" out))
+    (let* ((file (truename path))
+           (page (wb:make-page :id "Route" :kind :local :title "Route" :path file))
+           (buffer (ed:make-editor-buffer :name "Route.md" :pathname file
+                                          :text (format nil "# Route~%Unsent~%More"))))
+      (unwind-protect
+           (progn
+             ;; Preinstall the model so entering Notes cannot start a provider.
+             (setf (wb::notes-model app) notes
+                   (wb::local-pages notes) (list page)
+                   (gethash buffer (wb::note-buffers notes)) page
+                   (wb::documents app) (cons buffer old-docs))
+             (let ((reply (tool-payload
+                           (tool-call 88 "wb_open_file" :app app
+                                      :args (jobj "path" (namestring file) "line" 9)))))
+               (run-check "Opening a retained note focuses and reports Notes without moving Editor"
+                 (and (equal "notes" (jget reply "mode"))
+                      (equal (namestring file) (jget reply "path"))
+                      (eql 3 (jget reply "line")) (eql 3 (jget reply "lines"))
+                      (eq view (generix.ui:ui-focused-node (generix.ui:ui-app-root app)))
+                      (eq buffer (wb::code-buffer view))
+                      (= 2 (ed:buffer-cursor-line buffer))
+                      (eq editor (wb::%wb-active-editor-buffer app))
+                      (= line (ed:buffer-cursor-line editor)) (= col (ed:buffer-cursor-col editor))
+                      (equal "# Route" (uiop:read-file-string file))))))
+        (wb::select-mode app :code)
+        (setf (wb::code-buffer view) prior
+              (wb::notes-model app) old-state
+              (wb::documents app) old-docs)
+        (wb::reset-notes-page app)))))
+
+(defun check-mode-and-font-validation (app)
+  (run-check "Terminal aliases resolve to the published glish mode without launching it"
+    (every (lambda (name) (eq :lisp-shell (wb::%wb-parse-mode app name)))
+           '("glish" "lisp-shell" "terminal" "term")))
+  (let* ((before (wb::%wb-font-sizes-json app))
+         (size (if (= 17 (jget before "code")) 18 17)))
+    (dolist (bad (list (jobj "scale_all" size "terminal" "bad")
+                       (jobj "code" size "notes" 8)
+                       (jobj "scale_all" size "ui" 23)
+                       (jobj "code" size "repl" 13.5)
+                       (jobj "code" size "notes" nil)))
+      (run-check "Invalid later font fields leave every earlier font unchanged"
+        (and (eql -32602 (jget (tool-call 89 "wb_set_fonts" :app app :args bad) "error" "code"))
+             (equalp before (wb::%wb-font-sizes-json app)))))))
+
 (defun check-local-note-targets ()
   "Exercise ambiguous reads and literal writes inside the temporary notebook."
   (flet ((put (id text)
@@ -425,6 +483,9 @@
                                (string= (or (jget sm2 "mode") "") "code")
                                (eq (wb:workbench-mode app) :code)
                                (eql (jget sm-bad "error" "code") -32602))))
+
+                      (check-note-file-route app)
+                      (check-mode-and-font-validation app)
 
                       ;; wb_open_file, wb_list_buffers, wb_read_buffer, wb_edit_buffer, wb_save_buffer
                       (let ((sample-path (namestring (merge-pathnames "sample.lisp" home))))

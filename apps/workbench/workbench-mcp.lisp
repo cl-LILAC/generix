@@ -380,8 +380,7 @@ through the compositor main-loop eval mailbox."
          (mapped (cond
                    ((string= norm "editor") "code")
                    ((string= norm "shell") "repl")
-                   ((string= norm "glish") "lisp-shell")
-                   ((string= norm "term") "terminal")
+                   ((member norm '("glish" "term" "terminal") :test #'string=) "lisp-shell")
                    (t norm)))
          (modes (or (and app (published-modes app)) (list-workbench-modes)))
          (spec (find mapped modes :key (lambda (s) (string-downcase (symbol-name (extension-id s))))
@@ -652,7 +651,7 @@ HANDLER takes (APP ARGS-HASH) and returns a JSON-encodable hash-table/value."
                      "description" "Inspect active Generix Super-Workbench status: mode, rail_mode, drawer_open, notes_sidebar_open, zen_mode, font sizes, open buffer count, pins count, active buffer, and MCP socket path."
                      "inputSchema" (%wb-schema-obj (%wb-jobj)))
            (%wb-jobj "name" "wb_select_mode"
-                     "description" "Switch the active Super-Workbench workspace mode (code, repl, notes, docs, lisp-shell, terminal, logs, settings, or any registered extension mode)."
+                     "description" "Select a published Workbench mode. Both terminal and term select lisp-shell (glish), which may start a process."
                      "inputSchema" (%wb-schema-obj
                                     (%wb-jobj "mode" (%wb-jobj "type" "string"
                                                                "description" "Target mode name (e.g. code, repl, notes, docs, lisp-shell, terminal, logs, settings)."))
@@ -661,7 +660,7 @@ HANDLER takes (APP ARGS-HASH) and returns a JSON-encodable hash-table/value."
                      "description" "List open Super-Workbench Editor buffers with name, path, modified flag, line count, 1-based cursor_line, 0-based cursor_col, and active flag."
                      "inputSchema" (%wb-schema-obj (%wb-jobj)))
            (%wb-jobj "name" "wb_open_file"
-                     "description" "Open a file in Super-Workbench Editor mode, optionally jumping to a 1-based line number."
+                     "description" "Open a file in Editor or its retained Notes view, optionally jumping to a 1-based line number. Check the returned mode and path."
                      "inputSchema" (%wb-schema-obj
                                     (%wb-jobj "path" (%wb-jobj "type" "string" "description" "Filesystem path to open.")
                                               "line" (%wb-jobj "type" "integer" "minimum" 1
@@ -768,7 +767,7 @@ HANDLER takes (APP ARGS-HASH) and returns a JSON-encodable hash-table/value."
                                               "notes" (%wb-jobj "type" "integer" "minimum" 9 "maximum" 28 "description" "Notes Editor font size (9..28 px).")
                                               "repl" (%wb-jobj "type" "integer" "minimum" 9 "maximum" 28 "description" "REPL transcript font size (9..28 px).")
                                               "lisp_shell" (%wb-jobj "type" "integer" "minimum" 9 "maximum" 28 "description" "Lisp Shell (glish) font size (9..28 px).")
-                                              "terminal" (%wb-jobj "type" "integer" "minimum" 9 "maximum" 28 "description" "Terminal ($SHELL) font size (9..28 px)."))))
+                                              "terminal" (%wb-jobj "type" "integer" "minimum" 9 "maximum" 28 "description" "Alias for lisp_shell (9..28 px). Applied last."))))
            (%wb-jobj "name" "wb_layout"
                      "description" "Read or update Super-Workbench layout chrome: rail_mode, drawer_open, notes_sidebar_open, zen_mode, and optional side2_terminal_focus."
                      "inputSchema" (%wb-schema-obj
@@ -834,14 +833,12 @@ HANDLER takes (APP ARGS-HASH) and returns a JSON-encodable hash-table/value."
       (%wb-invalid-params "'line' must be a positive integer"))
     (unless (ignore-errors (probe-file path))
       (%wb-invalid-params "File does not exist: ~A" path))
-    (open-file-at-line wb path line)
-    (let* ((buf (%wb-active-editor-buffer wb))
-           (bpath (and buf (ed:buffer-pathname buf))))
+    (let ((buf (nth-value 1 (open-file-at-line wb path line))))
       (%wb-jobj "ok" t
-                "name" (and buf (ed:buffer-name buf))
-                "path" (and bpath (namestring bpath))
-                "line" (if buf (1+ (ed:buffer-cursor-line buf)) 1)
-                "lines" (if buf (length (ed:buffer-lines buf)) 0)
+                "name" (ed:buffer-name buf)
+                "path" (namestring (ed:buffer-pathname buf))
+                "line" (1+ (ed:buffer-cursor-line buf))
+                "lines" (length (ed:buffer-lines buf))
                 "mode" (string-downcase (symbol-name (workbench-mode wb)))))))
 
 (defun %tool-wb-read-buffer (app args)
@@ -1273,26 +1270,23 @@ in vector LINES with REPLACEMENT."
                     "error" (princ-to-string c)))))))
 
 (defun %tool-wb-set-fonts (app args)
-  (let ((wb (%require-mcp-workbench app)))
-    (flet ((check-px (key)
-             (when (and (%wb-arg-present-p args key)
-                        (not (null (gethash key args))))
-               (let ((v (gethash key args)))
-                 (unless (and (realp v) (plusp v))
-                   (%wb-invalid-params "'~A' must be a positive number" key))
-                 v))))
-      (let ((scale-all (check-px "scale_all")))
-        (when scale-all
-          (workbench-apply-font-scale wb (round scale-all))))
-      (dolist (pair '(("ui" . :ui)
-                      ("code" . :code)
-                      ("notes" . :notes)
-                      ("repl" . :repl)
-                      ("lisp_shell" . :lisp-shell)
-                      ("terminal" . :terminal)))
-        (let ((v (check-px (car pair))))
-          (when v
-            (workbench-set-font-size wb (cdr pair) (round v))))))
+  (let ((wb (%require-mcp-workbench app))
+        (fields '(("scale_all" . :all) ("ui" . :ui) ("code" . :code)
+                  ("notes" . :notes) ("repl" . :repl)
+                  ("lisp_shell" . :lisp-shell) ("terminal" . :terminal))))
+    ;; Some setters update shared desktop settings immediately. Validate
+    ;; the whole request before applying the scale or any override.
+    (dolist (field fields)
+      (multiple-value-bind (px supplied) (gethash (car field) args)
+        (let ((max-px (if (eq :ui (cdr field)) 22 28)))
+          (when (and supplied (not (and (integerp px) (<= 9 px max-px))))
+            (%wb-invalid-params "'~A' must be an integer in 9..~D" (car field) max-px)))))
+    (dolist (field fields)
+      (let ((px (gethash (car field) args)))
+        (when px
+          (if (eq :all (cdr field))
+              (workbench-apply-font-scale wb px)
+              (workbench-set-font-size wb (cdr field) px)))))
     (%wb-jobj "ok" t
               "fonts" (%wb-font-sizes-json wb))))
 
