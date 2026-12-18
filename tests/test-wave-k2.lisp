@@ -59,6 +59,12 @@
         (= argb (sb-sys:sap-ref-32 (generix.canvas:canvas-sap canvas)
                                     (* 4 (+ col (* row (generix.canvas:canvas-width canvas))))))))))
 
+(defun warning-badge-painted-p (win app badge)
+  (and (eq :warn (ui-badge-color-role badge))
+       (eq :sunken-well (ui-badge-surface badge))
+       (contains-ink-p win app badge
+                       (generix.theme:theme-semantic-fg (generix.theme:active-theme) :warn :surface :well))))
+
 (defun editor-checks (s win app dir)
   (let ((path (merge-pathnames "example.lisp" dir)))
     (with-open-file (out path :direction :output :if-does-not-exist :create) (write-string "abc" out))
@@ -66,15 +72,15 @@
     (let ((view (wb:workbench-code app)) (badge (wb::widget app :file-status)))
       (ui-handle-key view 0 (char-code #\x) 0 1)
       (pump s)
-      (run-check "Editing adds a star, amber badge and precisely two amber viewport rows"
+      (run-check "Editing adds a star, warning badge and precisely two amber viewport rows"
         (and (equal "example.lisp*" (ui-label-text (wb::widget app :document-name)))
-             (equal "● UNSAVED" (ui-label-text badge)) (contains-ink-p win app badge #xF5B942FF)
+             (equal "● UNSAVED" (ui-label-text badge)) (warning-badge-painted-p win app badge)
              (amber-rows-p win app view)))
       (ui-handle-key view 0 #x73 4 1)
       (pump s)
       (run-check "Ctrl+S persists text, clears the star and edge, and paints the saved badge"
         (and (equal "xabc" (uiop:read-file-string path)) (equal "✓ SAVED" (ui-label-text badge))
-             (= #x52D17AFF (wb::badge-ink badge)) (equal "example.lisp" (ui-label-text (wb::widget app :document-name)))
+             (eq :ok (ui-badge-color-role badge)) (equal "example.lisp" (ui-label-text (wb::widget app :document-name)))
              (not (amber-rows-p win app view)))))))
 
 (defun notes-checks (s win app)
@@ -92,24 +98,27 @@
       (run-check "An unsent Switchyard edit marks its tree row, sync badge and viewport"
         (let ((row (find page (wb::page-rows (wb::widget app :note-pages)) :key #'ui-object)))
           (and (wb::entry-dirty-p entry) (equal "● Sample" (ui-label-text row))
-               (equal "● UNSYNCED" (wb::badge-caption badge)) (contains-ink-p win app badge #xF5B942FF)
-               (contains-ink-p win app row #xF5B942FF)
+               (equal "● UNSYNCED" (ui-badge-caption badge)) (warning-badge-painted-p win app badge)
+               (contains-ink-p win app row
+                               (generix.theme:theme-semantic-fg (generix.theme:active-theme) :warn
+                                 :surface (if (eq page (ui-value (wb::widget app :note-pages)))
+                                              :active :chrome)))
                (amber-rows-p win app view))))
       (setf (wb::entry-sending entry) (ed:buffer-revision (wb:code-buffer view)))
       (wb::update-note-status app)
-      (run-check "An outstanding publish has a cyan syncing badge"
-        (and (equal "● SYNCING…" (wb::badge-caption badge)) (= #x66D9EFFF (wb::badge-ink badge))))
+      (run-check "An outstanding publish has a syncing accent badge"
+        (and (equal "● SYNCING…" (ui-badge-caption badge)) (eq :accent (ui-badge-color-role badge))))
       (setf (wb::entry-sending entry) nil (wb::entry-conflict-p entry) t)
       (wb::update-note-status app)
-      (run-check "A rejected revision has a crimson conflict badge"
-        (and (equal "! CONFLICT" (wb::badge-caption badge)) (= #xF25567FF (wb::badge-ink badge))))
+      (run-check "A rejected revision has a conflict error badge"
+        (and (equal "! CONFLICT" (ui-badge-caption badge)) (eq :err (ui-badge-color-role badge))))
       (setf (wb::entry-sending entry) (ed:buffer-revision (wb:code-buffer view))
             (wb::entry-sent-text entry) (ed:buffer-text (wb:code-buffer view)))
       (wb::finish-publish app state entry :ok (wb:make-page :kind :switchyard :id "sample" :revision "2" :title "Sample"))
       (wb::update-note-status app)
       (pump s)
       (run-check "Acknowledgement removes the tree bullet and dirty edge and shows synced"
-        (and (equal "✓ SYNCED" (wb::badge-caption badge)) (= #x52D17AFF (wb::badge-ink badge))
+        (and (equal "✓ SYNCED" (ui-badge-caption badge)) (eq :ok (ui-badge-color-role badge))
              (equal "Sample" (ui-label-text (find page (wb::page-rows (wb::widget app :note-pages)) :key #'ui-object)))
              (not (amber-rows-p win app view)))))))
 
@@ -141,7 +150,7 @@
           (and (eq key (wb::handbook-chapter app))
                (equal (second chapter) (ui-label-text (wb::widget app :chapter-title)))
                (equal (third chapter) (subseq (ui-label-text article) 0 (length (third chapter))))
-               (> (length (wb::paragraph-lines article)) 3) (plusp (ui-h article))))))))
+               (> (length (generix.ui::wrapped-cached-lines article)) 3) (plusp (ui-h article))))))))
 
 (defun standalone-editor-check (s dir)
   (let* ((win (session:open-editor nil)) (app (generix.windows:native-window-app win))

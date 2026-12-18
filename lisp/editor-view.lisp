@@ -10,7 +10,17 @@
    (read-only-p :initarg :read-only-p :initform t :accessor editor-view-read-only-p)
    (on-save :initarg :on-save :initform nil :accessor editor-view-on-save)
    (on-status :initarg :on-status :initform nil :accessor editor-view-on-status))
-  (:default-initargs :focusable-p t :weight 1 :min-w 160 :min-h 120 :mode :normal))
+  (:default-initargs :focusable-p t :weight 1 :min-w 160 :min-h 120 :mode :normal)
+  (:documentation "An embeddable editor for one buffer, initially a read-only preview."))
+
+(setf (documentation 'editor-view-buffer 'function)
+      "Return the editor buffer displayed by this view."
+      (documentation 'editor-view-read-only-p 'function)
+      "Return true when this view disallows editing and saving its buffer."
+      (documentation 'editor-view-on-save 'function)
+      "Return the optional callback invoked with the buffer after the view saves it."
+      (documentation 'editor-view-on-status 'function)
+      "Return the optional callback that receives nonempty status text from this view.")
 
 (defmethod editor-current-buffer ((view ui-editor-view))
   (editor-view-buffer view))
