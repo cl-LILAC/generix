@@ -315,9 +315,9 @@
 
 (defun consed (thunk)
   (sb-ext:gc :full t)
-  (let ((before (sb-ext:get-bytes-consed)))
+  (let ((before (settled-heap-bytes)))
     (funcall thunk)
-    (- (sb-ext:get-bytes-consed) before)))
+    (- (settled-heap-bytes) before)))
 
 (defun check-menu-idle (state canvas theme)
   (let ((bytes (consed (lambda ()
@@ -802,30 +802,38 @@
     (check "Escape cancels the quit" (not (generix.session::quit-confirmation-p s)))))
 
 (defun check-meta-run-idle (s)
-  (let* ((win (open-meta-run* s)) (app (native-window-app win)) (root (ui-app-root app)))
+  (let* ((win (open-meta-run* s)) (app (native-window-app win)) (root (ui-app-root app))
+         (next-poll (generix.session::next-widget-poll s)))
     (type-text s "lisp")
     (key s #x61 +ctrl+)
     (generix.notifications:dismiss-notification :all)
-    (pump s)
-    (dotimes (i 64) (session-step s :timeout-ms 0))
-    (let ((uploads (ui-upload-count root)) (paints (ui-paint-count root)))
-      (sb-ext:gc :full t)
-      (let ((before (sb-ext:get-bytes-consed)))
-        (dotimes (i 4096) (session-step s :timeout-ms 0))
-        (let ((bytes (- (sb-ext:get-bytes-consed) before)))
-          (check (format nil "4,096 idle session steps with Meta-Run open allocated ~D B" bytes)
-                 (zerop bytes))
-          (check "An idle Meta-Run is neither repainted nor uploaded again"
-                 (and (= uploads (ui-upload-count root)) (= paints (ui-paint-count root)))))))
-    (key s #xff1b)
-    (pump s)
-    (dotimes (i 64) (session-step s :timeout-ms 0))
-    (sb-ext:gc :full t)
-    (let ((before (sb-ext:get-bytes-consed)))
-      (dotimes (i 4096) (session-step s :timeout-ms 0))
-      (let ((bytes (- (sb-ext:get-bytes-consed) before)))
-        (check (format nil "4,096 idle session steps after closing Meta-Run allocated ~D B" bytes)
-               (zerop bytes))))))
+    (flet ((measure (where &optional dialog)
+             (pump s)
+             ;; As in test-settings, finish finalizers and warm up after GC.
+             ;; Counts are process-wide, even for a dialog with no repaints.
+             (sb-ext:gc :full t)
+             (when (fboundp 'sb-impl::run-pending-finalizers) (sb-impl::run-pending-finalizers))
+             (dotimes (i 64) (session-step s :timeout-ms 0))
+             (let ((uploads (when dialog (ui-upload-count dialog)))
+                   (paints (when dialog (ui-paint-count dialog)))
+                   (before (settled-heap-bytes)))
+               (dotimes (i 4096) (session-step s :timeout-ms 0))
+               (let ((bytes (- (settled-heap-bytes) before)))
+                 (check (format nil "4,096 idle session steps ~A allocated ~D B" where bytes)
+                        (zerop bytes)))
+               (when dialog
+                 (check "An idle Meta-Run is neither repainted nor uploaded again"
+                        (and (= uploads (ui-upload-count dialog))
+                             (= paints (ui-paint-count dialog))))))))
+      ;; A scheduled bar update (e.g. the clock changing minute) is real
+      ;; desktop work, outside the two idle samples.
+      (unwind-protect
+           (progn
+             (setf (generix.session::next-widget-poll s) most-positive-fixnum)
+             (measure "with Meta-Run open" root)
+             (key s #xff1b)
+             (measure "after closing Meta-Run"))
+        (setf (generix.session::next-widget-poll s) next-poll)))))
 
 (with-checks ("Wave G2")
   (check-readline)
