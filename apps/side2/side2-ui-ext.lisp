@@ -1813,7 +1813,17 @@ updating a sole-pane tab's title via SIDE2-UPDATE-TAB-LAYOUT when SYNC-TAB is tr
       (call-next-method)))
 
 (defclass side2-rename-bar (ui-hstack)
-  ((target-terminal :initform nil :accessor rename-bar-target)))
+  ((target-terminal :initform nil :accessor rename-bar-target)
+   (revision :initform nil :accessor rename-bar-revision)))
+
+(defun current-rename-target (app bar)
+  (let ((obj (rename-bar-target bar)))
+    (if (and (ui-visible-p bar) (side2-object-current-p obj)
+             (eql (rename-bar-revision bar)
+                  (side2-daemon-workspace-rev (side2-object-daemon obj))))
+        obj
+        (progn (setf (layout-note app) "Workspace changed. Reopen Rename to verify the target.")
+               nil))))
 
 (defun %refocus-after-rename (app)
   (when (terminal-shown-p app)
@@ -1839,9 +1849,7 @@ updating a sole-pane tab's title via SIDE2-UPDATE-TAB-LAYOUT when SYNC-TAB is tr
   (let ((bar (widget app :term-rename-bar))
         (input (widget app :term-rename-input)))
     (when (and bar input)
-      (let ((term (or (rename-bar-target bar)
-                      (let ((tv (widget app :terminal-view)))
-                        (and tv (term-terminal tv))))))
+      (let ((term (current-rename-target app bar)))
         (setf (rename-bar-target bar) nil
               (ui-visible-p bar) nil)
         (when term
@@ -1895,6 +1903,7 @@ with its current custom or display name."
                               (terminal-name term))))
             (when (and bar input)
               (setf (rename-bar-target bar) term
+                    (rename-bar-revision bar) (side2-daemon-workspace-rev (side2-object-daemon term))
                     (ui-value input) initial
                     (ui-visible-p bar) t)
               (ui-text-set-caret input 0 nil)
@@ -2935,7 +2944,7 @@ Returns true if a rename was applied/queued, else NIL and a reason."
       (let ((bar (widget app :target-rename-bar))
             (input (widget app :target-rename-input)))
         (when (and bar input)
-          (let ((obj (or (rename-bar-target bar) (%resolve-rename-target app)))
+          (let ((obj (current-rename-target app bar))
                 (new-val (ui-value input)))
             (setf (rename-bar-target bar) nil
                   (ui-visible-p bar) nil)
@@ -3006,6 +3015,7 @@ or SIDE2-TERMINAL), or TARGET's currently selected Space/Tab/Terminal."
             (when (and bar input)
               (when lbl (set-text lbl (%rename-target-kind-label obj)))
               (setf (rename-bar-target bar) obj
+                    (rename-bar-revision bar) (side2-daemon-workspace-rev (side2-object-daemon obj))
                     (ui-value input) initial
                     (ui-visible-p bar) t)
               (ui-text-set-caret input 0 nil)

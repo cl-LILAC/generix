@@ -124,6 +124,8 @@
 
 (defun side2-close-tab (tab &optional continuation)
   "Close TAB through the shared client."
+  (unless (%tab-current-p tab)
+    (return-from side2-close-tab (%refuse continuation "That tab is gone")))
   (%workspace-edit (side2-object-daemon tab) continuation #'cl-side2:close-tab
                    (list (side2-object-id tab))))
 
@@ -149,7 +151,8 @@
   (let* ((pane (when (typep target 'side2-pane) target))
          (tab (if pane (side2-pane-tab pane) target))
          (item (or terminal buffer)))
-    (unless (and (typep tab 'side2-tab) (%tab-current-p tab))
+    (unless (and (typep tab 'side2-tab) (%tab-current-p tab)
+                 (or (null pane) (%pane-current-p pane)))
       (return-from side2-add-shell (%refuse continuation "Select a tab first")))
     (when (and item (not (eq (side2-object-daemon item) (side2-object-daemon tab))))
       (return-from side2-add-shell (%refuse continuation "Item belongs to a different daemon")))
@@ -191,7 +194,11 @@
        (if (and ok select-tab (not (eq tab (side2-space-active-tab (side2-tab-space tab)))))
            (side2-select-tab tab continuation)
            (when continuation (funcall continuation ok error))))
-     #'cl-side2:select-shell (list (side2-object-id tab) :index (side2-pane-index pane))
+     #'cl-side2:select-shell
+     (let ((term (side2-pane-terminal pane)))
+       (if term
+           (list (side2-object-id tab) :session-id (side2-object-id term))
+           (list (side2-object-id tab) :index (side2-pane-index pane))))
      (constantly tab))))
 
 (defun side2-fetch-image (target path &key (cwd "") (max-bytes (* 2 1024 1024)) continuation)

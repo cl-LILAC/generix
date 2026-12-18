@@ -388,7 +388,7 @@ GX_GRID_API int side2_grid_apply_s2f2(void *handle, const uint8_t *buf,
 
         if (text_bytes == 0) {
           GxCell blank{};
-          blank.cp = 0x20;
+          blank.cp = wide == 2 ? 0 : 0x20;
           blank.fg = fg;
           blank.bg = bg;
           blank.flags = base_flags;
@@ -404,9 +404,9 @@ GX_GRID_API int side2_grid_apply_s2f2(void *handle, const uint8_t *buf,
             size_t next = 0;
             decode_utf8_cp(buf, tpos, tend, cp, next);
             tpos = next;
-            if (is_combining_mark(cp) && last_base_col >= 0 &&
-                row_cells[last_base_col].cp2 == 0) {
-              row_cells[last_base_col].cp2 = cp;
+            if (is_combining_mark(cp) && last_base_col >= 0) {
+              if (row_cells[last_base_col].cp2 == 0)
+                row_cells[last_base_col].cp2 = cp;
               continue;
             }
             if (col < cols) {
@@ -426,7 +426,9 @@ GX_GRID_API int side2_grid_apply_s2f2(void *handle, const uint8_t *buf,
                 cell.flags = uint16_t((base_flags & ~(3u << 8)) | (1u << 8));
                 last_base_col = int32_t(col);
                 row_cells[col++] = cell;
-                if (col < cols) {
+                // The daemon sends a separate wide=2 run. Older fixtures omit it.
+                const bool explicit_tail = k + 1 < run_count && buf[tend + 10] == 2;
+                if (!explicit_tail && col < cols) {
                   GxCell spacer{};
                   spacer.cp = 0;
                   spacer.fg = fg;
