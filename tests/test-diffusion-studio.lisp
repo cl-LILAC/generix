@@ -284,6 +284,86 @@
     (write-rgba-png path rgba w h))
   (format t "~&Captured ~A~%" path))
 
+(defun render-owner-tests (app original)
+  ;; The mock worker posts to the normal channel. Hold its reply outside the
+  ;; compositor until we have exercised every pending-refresh action.
+  (let* ((old (first (ds:diff-app-gallery app)))
+         (job (ds:gen-image-job old))
+         (toast (ds::%push-render-toast app job))
+         (inbox (ds::diff-app-inbox app))
+         (old-seq (ds::%diff-poll-seq app))
+         (endpoint (ds:make-diffusion-endpoint :id "other" :name "Other" :kind :mock
+                                               :base-url "mock://other"))
+         (path (ds:gen-image-path (second (ds:diff-app-gallery app))))
+         (other (ds:make-diffusion-job :id "fresh" :endpoint-id "other" :status :done
+                                       :image-path path :seed 22))
+         (collision (ds:make-diffusion-job :id (ds:job-id job) :endpoint-id "other" :status :done
+                                           :image-path path :seed 33 :prompt "Other print"))
+         (next (make-instance 'ds:mock-diffusion-backend :seed-demo-p nil :endpoint endpoint
+                              :sync-p nil :history (list other collision))))
+    (ds:diff-app-send-to-img2img app old)
+    (setf (ui-value (ds::%diff-prompt-input app)) "Draft")
+    (check "The original render has a staged source and an actionable notification"
+      (and (ds:diff-app-src-image-path app) toast (notif::notification-action-fn toast)))
+    (ds:diff-app-select-endpoint app endpoint :backend next)
+    (unless (sb-ext:wait-for (symbol-value inbox) :timeout 5)
+      (error "No mock Diffusion Studio refresh reply"))
+    (let ((reply (first (async:channel-drain inbox)))
+          (footer (ui-label-text (ds::%diff-footer-status app))))
+      (check "Switch clears gallery, metadata, queue and staged pixels while retaining the draft"
+        (and (ds::%diff-loading-p app)
+             (null (ds:diff-app-selected-image app))
+             (null (ds:diff-app-gallery app)) (null (ds:diff-app-history app))
+             (null (ds:diff-app-queue app)) (null (ds:diff-app-info app))
+             (null (ui-value (ds::%diff-gallery-grid app)))
+             (zerop (length (ui-rows (ds::%diff-gallery-grid app))))
+             (null (viewport-image (ds::%diff-hero-viewport app)))
+             (null (ds:diff-app-src-image-path app))
+             (equal "Draft" (ui-value (ds::%diff-prompt-input app)))))
+      (async:channel-post inbox (list :error old-seq "late failure"))
+      (async:channel-post inbox (list :sync old-seq nil nil (list job) nil))
+      (async:channel-post inbox (list :submitted old-seq nil nil (list job)))
+      (check "Obsolete cancel, submit and error replies leave the pending refresh alone"
+        (and (not (ds::%diff-drain-inbox app))
+             (ds::%diff-loading-p app)
+             (equal footer (ui-label-text (ds::%diff-footer-status app)))
+             (null (ds:diff-app-gallery app))))
+      (setf (ds:backend-sync-p next) t)
+      (check "Delete during a backend change cannot act on a retained selection"
+        (and (not (ds:diff-app-delete-selected app))
+             (not (ds:diff-app-delete-selected app old))
+             (= 2 (length (ds:mock-backend-history next)))))
+      (async:channel-post inbox reply)
+      (ds::%diff-drain-inbox app))
+    (let ((fresh (first (ds:diff-app-gallery app)))
+          (same-id (second (ds:diff-app-gallery app))))
+      (funcall (notif::notification-action-fn toast))
+      (check "Old toast and same-ID presentation cannot retarget another gallery"
+        (and (eq fresh (ds:diff-app-selected-image app))
+             (eq collision (ds:gen-image-job same-id))
+             (not (ds:diff-app-select-image app old))
+             (not (ds:diff-app-load-settings app old))
+             (not (ds:diff-app-reuse-seed app old))
+             (not (ds:diff-app-send-to-img2img app old))
+             (not (ds:diff-app-delete-selected app old))
+             (null (ds:diff-app-src-image-path app))
+             (equal "Draft" (ds:diff-app-prompt app))
+             (member collision (ds:mock-backend-history next))))
+      (check "Current selection, settings, img2img and deletion still work"
+        (and (ds:diff-app-select-image app same-id)
+             (eq collision (ds:diff-app-load-settings app))
+             (= 33 (ds:diff-app-reuse-seed app))
+             (ds:diff-app-send-to-img2img app)
+             (equal (namestring path) (ds:diff-app-src-image-path app))
+             (ds:diff-app-delete-selected app)
+             (equal (list other) (ds:mock-backend-history next))
+             (not (ds:diff-app-select-image app same-id)))))
+    (ds:diff-app-select-endpoint app (ds:backend-endpoint original) :backend original)
+    (check "Switching back cannot resurrect the first presentation"
+      (and (not (ds:diff-app-select-image app old))
+           (ds:diff-app-selected-image app)
+           (null (ds:diff-app-src-image-path app))))))
+
 (defun compositor-tests (s dir)
   (let* ((cache-dir (merge-pathnames "live-cache/" dir))
          (ds:*diffusion-cache-dir* cache-dir)
@@ -523,6 +603,10 @@
       ;; Restore gallery from mock backend & switch back to txt2img before idle gate
       (ds:diff-app-set-mode app :txt2img)
       (ds:diff-app-refresh app :fetch-info t :notify-completions nil)
+      (pump s 4)
+
+      (render-owner-tests app backend)
+      (ds:diff-app-set-mode app :txt2img)
       (pump s 4)
 
       ;; 8. Strict 0 B idle allocation gate across 4,096 idle session-step calls
