@@ -187,11 +187,49 @@
                (not (ui-visible-p (find-id :bus-view-merge-train)))
                ag-tbl
                (plusp (length (ui-children ag-tbl)))))
-        ;; Test [Jump to Merge Train] handoff
-        (let ((jump-btn (find-id :bus-btn-jump-train)))
-          (click-node jump-btn)
-          (check "[Jump to Merge Train] switches cleanly back to :merge-train sub-view"
-            (eq :merge-train (bus:agent-bus-subview *app*)))))
+        (let ((launcher (find-id :bus-btn-focus-side2)))
+          (check "Open SIDE2 advertises a launcher without requiring a linked session"
+            (and (string= "Open SIDE2" (ui-label-text launcher))
+                 (ui-enabled-p launcher))))
+        ;; Supply collisions in the displayed snapshot only, leaving the demo train intact.
+        (let* ((repo (bus::bus-ui-selected-repo st))
+               (lee (make-instance 'bus:bus-agent :id "lee" :branch "icons" :repo repo))
+               (hit (make-instance 'bus:merge-train-entry :id "match" :repo repo
+                                   :worktree "/demo/icons" :agent-id "lee" :branch "icons"))
+               (other (list (make-instance 'bus:merge-train-entry :id "same-agent" :repo repo
+                                           :agent-id "lee" :branch "labels")
+                            (make-instance 'bus:merge-train-entry :id "same-branch" :repo repo
+                                           :agent-id "other" :branch "icons")
+                            (make-instance 'bus:merge-train-entry :id "same-both" :repo "/demo/elsewhere"
+                                           :agent-id "lee" :branch "icons")))
+               (feedback (find-id :bus-feedback)))
+          (setf (ui-value ag-tbl) lee
+                (bus::mq-entries mq) (append other (list hit)))
+          (click-node (find-id :bus-btn-jump-train))
+          (check "Jump selects the one exact repo, branch and agent ID match"
+            (and (eq :merge-train (bus:agent-bus-subview *app*))
+                 (eq hit (ui-value mq))
+                 (search "match" (ui-label-text feedback))))
+          (setf (bus::mq-entries mq) (list hit (make-instance 'bus:merge-train-entry
+                                              :id "duplicate" :repo repo :agent-id "lee" :branch "icons")))
+          (bus::%bus-action-merge-confirm *app*)
+          (bus::%bus-action-jump-agent-to-train *app*)
+          (check "An ambiguous jump clears selection, detail and the old merge confirmation"
+            (and (null (ui-value mq))
+                 (not (ui-visible-p (bus::bus-ui-confirm-banner st)))
+                 (search "Select a Merge Train entry" (ui-label-text (bus::bus-ui-mq-detail-label st)))
+                 (search "Multiple" (ui-label-text feedback))))
+          (setf (bus::mq-entries mq) other (ui-value mq) (first other))
+          (bus::%bus-action-jump-agent-to-train *app*)
+          (check "A missed jump clears a previous selection and explains the miss"
+            (and (null (ui-value mq)) (search "No entry" (ui-label-text feedback))))
+          (check "Missing branch and mismatched roster repository both fail closed"
+            (and (null (bus::%bus-agent-train-entry
+                        (make-instance 'bus:bus-agent :id "lee" :repo repo) repo (list hit)))
+                 (null (bus::%bus-agent-train-entry lee "/demo/elsewhere" other))))
+          (bus:agent-bus-refresh-ui *app*)
+          (check "Polling after a failed jump keeps the populated queue unselected"
+            (and (bus::mq-entries mq) (null (ui-value mq))))))
 
       ;; 9. Switch to View 3: MCP Bus & Tap
       (let ((tab-mcp (find-id :bus-tab-mcp))
