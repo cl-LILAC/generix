@@ -61,7 +61,18 @@
 
 (defun data (app key) (getf (snapshot app) key))
 (defun ledger (app key) (getf (data app :status) key))
-(defun running (app) (or (ledger app :running) (ignore-errors (world:generation-id))))
+(defun session-generation () (ignore-errors (world:generation-id)))
+
+(defun running (app)
+  ;; The host reports one live session for the account. A locked login
+  ;; may come first. Only a source checkout lacks its own generation.
+  (if (world:packaged-p) (session-generation) (ledger app :running)))
+
+(defun confirmable-trial-p (state id)
+  ;; READY-P describes the host's record, even when the UI runs elsewhere.
+  (and id (equal id (getf state :trial)) (equal id (getf state :running))
+       (getf state :ready-p)))
+
 (defun metadata (row key) (getf (getf row :metadata) key))
 (defun by-id (id rows) (find id rows :test #'equal :key (lambda (row) (getf row :id))))
 (defun desktop (app &optional (id (shown app))) (by-id id (data app :desktops)))
@@ -101,9 +112,11 @@
           ((eq (getf point :restore-mode) :missing) :missing)
           (t :matched))))
 
-(defun row-state (row)
+(defun row-state (row &optional session-id)
   (cond ((getf row :unhealthy-p) "Unhealthy")
         ((getf row :trial-p) "Trial")
+        ((and session-id (equal session-id (getf row :id))) "This session")
+        ((and session-id (getf row :running-p)) "Host report")
         ((getf row :running-p) "Running")
         ((getf row :active-p) "Selected")
         ((getf row :known-good-p) "Known good")

@@ -16,7 +16,10 @@
       (make-instance 'tile-grid :row-height 63 :threshold 608
         :children (list
                    (cell :running "RUNNING DESKTOP" live
-                         (cond ((not live) "Standalone")
+                         (cond ((not live) (if (world:packaged-p) "Unavailable" "Standalone"))
+                               ((not (world:packaged-p)) "Host report")
+                               ((and (ledger app :running) (not (equal live (ledger app :running))))
+                                (format nil "Host reports ~A" (ledger app :running)))
                                ((equal trial live) "Trial running")
                                ((equal live (ledger app :known-good)) "Known good")
                                (t "Current session"))
@@ -73,7 +76,7 @@
                         (or (getf meta :channel) "Browse releases") :ok))
         (arrow (cond (parent "parent") ((getf meta :registry) "pull") (t "")))
         (map-object app :map-desktop :desktop id (if parent :child :desktop)
-                    (or id "Checkout") (if id (row-state row) "Development") :def)
+                    (or id "Checkout") (if id (row-state row (session-generation)) "Development") :def)
         (arrow (cond ((and parent fork) "save") (parent "base") (t "fork")) (and parent fork))
         (map-object app :map-fork :fork base (if fork :fork :make)
                     (if fork "Working copy" (if id "Fork World" "Build"))
@@ -109,11 +112,12 @@
      (when (service-context app)
        (list (paragraph (format nil "From Service Manager   ·   ~A" (service-context app)) :kw)))
      (list (heading "INSTALLED DESKTOPS"))
-     (or (loop for row in (data app :desktops) for id = (getf row :id)
+     (or (loop with session-id = (session-generation)
+               for row in (data app :desktops) for id = (getf row :id)
                collect (entry app :desktop id (if (metadata row :parent) :child :desktop) id
                               (format nil "~:(~A~)  ·  ~A" (getf row :scope)
                                       (or (getf row :description) "Desktop"))
-                              (row-state row) (if (getf row :unhealthy-p) :err :ok)))
+                              (row-state row session-id) (if (getf row :unhealthy-p) :err :ok)))
          (list (paragraph (or (data app :notice) "No personal desktop provider available.") :muted)))
      (list (heading "WORKING COPIES"))
      (or (loop for fork in (data app :forks) for id = (getf fork :id)
@@ -332,15 +336,18 @@
                 ((getf row :unhealthy-p) (paragraph "This generation failed a prior trial. Retry only through a new trial." :warn))
                 ((eq :map (epoch-view app))
                  (paragraph
-                  (cond ((and live fork) "Edit the working copy and reload it with Super+Shift+R. Save World builds a child and keeps the original.")
+                  (cond ((and live fork (world:packaged-p)) "Edit the working copy and reload it with Super+Shift+R. Save World builds a child and keeps the original.")
                         ((and live (null parent)) "Fork to edit this desktop. Save World can record the OS restore point separately.")
                         ((eq (restore-link app row) :matched) "The recorded OS base is available here. Desktop trials leave it alone.")
                         (t "Choose a desktop for your next login. The operating system and home stay in place.")))))
-          (when (and pending live (ledger app :ready-p))
-            (action app :world-confirm "Confirm running trial…" (lambda () (choose-desktop app :confirm id)) :primary t))
+          (when (confirmable-trial-p (data app :status) id)
+            (action app :world-confirm (if live "Confirm running trial…" "Confirm trial on host…")
+                    (lambda () (choose-desktop app :confirm id)) :primary t))
           (when (and pending good)
             (action app :world-cancel (format nil "Return to ~A…" good) (lambda () (choose-desktop app :rollback good))))
-          (when (and (not live) (not bad) (not trial) (not (equal id (ledger app :active))))
+          ;; A different desktop can have been selected for the next login
+          ;; while this one stays open. Returning to it is a valid choice.
+          (when (and (not bad) (not trial) (not (equal id (ledger app :active))))
             (if (or (equal id good) (equal id (ledger app :previous-good)))
                 (action app :world-rollback "Return at next login…" (lambda () (choose-desktop app :rollback id)) :primary t)
                 (action app :world-trial "Try at next login…" (lambda () (choose-desktop app :trial id)) :primary t)))
@@ -389,7 +396,7 @@
 
 
 (defun fork-info (app id)
-  (let ((fork (fork-row app id)) (live (and id (equal id (world:generation-id)))))
+  (let ((fork (fork-row app id)) (live (and id (equal id (session-generation)))))
     (cond ((null id) (desktop-info app nil))
           ((null fork)
            (panel "Fork World"
@@ -545,7 +552,9 @@
               ((and (not running) (eq mode :writable))
                (action app :os-trial "Try on next boot…"
                        (lambda ()
-                         (when (or (ledger app :trial) (not (equal (running app) (ledger app :active))))
+                         (when (or (ledger app :trial)
+                                   (not (equal (or (ledger app :running) (session-generation))
+                                               (ledger app :active))))
                            (error "Finish the desktop switch before starting an OS trial."))
                          (system-plan app :os-activate "Trial on next boot"
                                       (list :id id :identity (metadata row :restore-id))

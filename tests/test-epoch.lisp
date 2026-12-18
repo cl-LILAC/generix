@@ -177,6 +177,55 @@
                (assert (zerop n)))))
       (win:app-window-closing app nil))))
 
+(defun two-login-test ()
+  ;; A locked login can be the first one the host finds for this UID.
+  ;; Use the build loaded here for LIVE actions, regardless of list order.
+  (let* ((key "LILAC_DESKTOP_GENERATION") (old (uiop:getenv key))
+         (world::*build-root* (truename ".")) (world::*history* nil)
+         (world::*pending-review* nil)
+         (fixture (fixture-inventory)) (app nil))
+    (push (list :id "local-008" :path "/example/local-008/") (getf fixture :forks))
+    (setf (getf fixture :status) (list :running "gen-007" :active "local-008"
+                                       :trial "local-008" :ready-p t :known-good "gen-007"))
+    (unwind-protect
+         (progn
+           (sb-posix:setenv key "local-008" 1)
+           (setf app (make-instance 'epoch-app :snapshot fixture :auto-load nil))
+           (flet ((node (id) (ui-find-node (ui-app-root app) id)))
+             (assert (equal "local-008" (detail (node :running))))
+             (assert (equal "Host reports gen-007" (extra (node :running))))
+             (assert (equal "Host report" (row-state (desktop app "gen-007") (running app))))
+             (assert (equal "local-008" (shown app)))
+             ;; The host's readiness flag belongs to gen-007. It is not
+             ;; evidence that the trial in this window is ready to confirm.
+             (assert (null (node :world-confirm)))
+             (show-page app :map :desktop "gen-007")
+             (select-object app :review)
+             (generix.ui::activate (node :back-fork))
+             (assert (equal '(:fork "local-008") (selection app)))
+             (assert (node :world-reload))
+             (setf world::*pending-review*
+                   (world::make-review :entry (world::make-definition
+                                               :package "CL-USER" :text "(defun lamp () 7)")))
+             (select-object app :review)
+             (generix.ui::activate (node :world-discard))
+             (assert (null world::*pending-review*))
+             (assert (equal '(:fork "local-008") (selection app)))
+             (generix.ui::activate (node :world-save))
+             (assert (search "local-008" (first (plan-details (pending-plan app)))))
+             (setf (getf (getf fixture :status) :running) "local-008")
+             (show-page app :map :desktop "local-008")
+             (assert (node :world-confirm))
+             (setf (getf (getf fixture :status) :ready-p) nil)
+             (assert (handler-case (progn (choose-desktop app :confirm "local-008") nil)
+                       (error (e) (search "not reported" (princ-to-string e)))))
+             (setf (getf fixture :status) '(:running "gen-007" :active "gen-007"
+                                            :known-good "gen-007" :previous-good "local-008"))
+             (show-page app :local :desktop "local-008")
+             (assert (node :world-rollback))))
+      (when app (win:app-window-closing app nil))
+      (if old (sb-posix:setenv key old 1) (sb-posix:unsetenv key)))))
+
 (defun registry-config-test ()
   ;; Fake paths, including a space. No file access or user environment.
   (let* ((custom #p"/chosen folder/registry.sexp")
@@ -312,6 +361,7 @@
       (session:destroy-desktop-session s))))
 
 (exercise-epoch)
+(two-login-test)
 (registry-config-test)
 (registry-choice-test)
 (epoch-session-test)
