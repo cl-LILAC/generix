@@ -1,4 +1,4 @@
-# Generix GBC Studio — Phase 1 Parallel Architecture Contract
+# CHROMA Studio — Phase 1 Parallel Architecture Contract
 
 ## Overview
 

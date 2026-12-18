@@ -1,4 +1,4 @@
-# Generix GBC Studio & CHROMA Wave 3 Parallel Contract
+# CHROMA Studio Wave 3 Parallel Contract
 
 Base branch: `feat/gbc-wave3` (branched from `main` at `50669ed`).
 
@@ -54,7 +54,7 @@ Base branch: `feat/gbc-wave3` (branched from `main` at `50669ed`).
   - Hook into `gx_exec_cb` & `gx_read_mem_cb` (when `ctx->cdl_active` is true, enable callbacks even if `bp_count == 0` / `wp_read_count == 0`, with zero overhead when `cdl_active == false`!).
 - **Lisp (`apps/gbc-studio/cdl-lifter.lisp`, package `#:generix.gbc-studio`):**
   - FFI wrappers `gbc-cdl-start`, `gbc-cdl-stop`, `gbc-cdl-reset`, `gbc-cdl-active-p`, `gbc-cdl-snapshot` (returns `(simple-array (unsigned-byte 8) (*))`), `gbc-cdl-stats` (plist `:rom-bytes :code-bytes :data-bytes :unknown-bytes :coverage-pct :banks`).
-  - `lift-rom-to-chroma (rom-octets cdl-flags &key program-name symbol-table)` -> deterministic Stage-1 lifter emitting a **valid, self-contained CHROMA Layer 1 Lisp source string** (`defchroma-program` with header metadata, per-bank `defproc`/`defdata` sections, exact SM83 S-exprs for `CODE` runs and `(db ...)` for `DATA`/unknown runs, preserving exact byte offsets so re-assembling with CHROMA reproduces the original ROM **bit-for-bit identically**!).
+  - `lift-rom-to-chroma (rom-octets cdl-flags &key program-name symbol-table)` -> deterministic Stage-1 lifter emitting a **valid, self-contained CHROMA Layer 1 source string** (`defchroma-program` with header metadata, per-bank `defproc`/`defdata` sections, exact SM83 S-exprs for `CODE` runs and `(db ...)` for `DATA`/unknown runs, preserving exact byte offsets so re-assembling with CHROMA reproduces the original ROM **bit-for-bit identically**!).
   - `write-lifted-chroma-file (path rom-octets cdl-flags &key program-name symbol-table)`.
   - `gbc-lockstep-diff (rom-a-octets rom-b-octets &key (frames 60) input-schedule)` -> boots both ROMs on fresh machines (SameBoy when available, else mock), runs identical frames/inputs, and compares framebuffer FNV-1a hash + CPU registers + WRAM diff!
   - `register-gbc-cdl-mcp-tools` / `unregister-gbc-cdl-mcp-tools` registering 2 MCP tools: `gbc_cdl_export_chroma` and `gbc_lockstep_diff`.

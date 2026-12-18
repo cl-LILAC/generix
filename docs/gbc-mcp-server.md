@@ -1,14 +1,17 @@
-# Generix GBC Studio & CHROMA Dedicated MCP Server
+# CHROMA Studio Dedicated MCP Server
 
-`scripts/generix-gbc-mcp` is a dedicated, dual-mode JSON-RPC 2.0 Model Context Protocol (`2025-06-18`) server giving AI coding agents (Claude Code, Codex, Antigravity, etc.) complete programmatic control over Game Boy Color emulation (`libsameboy`), memory/register/VRAM/OAM/APU inspection, audio capture, rewind, Stage-1 CDL ROM lifting, and the full 3-layer **CHROMA** Common Lisp GBC compiler & debugger.
+`scripts/generix-gbc-mcp` is a dedicated, dual-mode JSON-RPC 2.0 Model Context Protocol (`2025-06-18`) server giving AI coding agents (Claude Code, Codex, Antigravity, etc.) complete programmatic control over Game Boy Color emulation (`libsameboy`), memory/register/VRAM/OAM/APU inspection, audio capture, rewind, Stage-1 CDL ROM lifting, and the three-layer **CHROMA** compiler and debugger.
+
+The MCP display title is **CHROMA Studio**. The server identifier
+`generix-gbc-studio` and tool names such as `gbc_studio_ui` stay stable for clients.
 
 ## Dual-Mode Operation
 
 | Mode | Flag | Behavior |
 |---|---|---|
-| **Auto (default)** | `--mode auto` | Connects to a live Generix GBC Studio GUI socket (`$XDG_RUNTIME_DIR/generix/gbc-mcp.sock`) if open; otherwise automatically launches a standalone headless `libsameboy` + CHROMA server over stdio. |
+| **Auto (default)** | `--mode auto` | Connects to a live CHROMA Studio GUI socket (`$XDG_RUNTIME_DIR/generix/gbc-mcp.sock`) if open; otherwise automatically launches a standalone headless `libsameboy` + CHROMA server over stdio. |
 | **Headless Standalone** | `--mode headless` | Always runs headless over stdio with zero Wayland/GUI requirements. Ideal for CLI agents, ROM hacking, Glittersmash/homebrew triage, and CI. |
-| **Live GUI Attach** | `--mode attach` | Requires a live GBC Studio window with MCP enabled (click **`MCP`** in GBC Studio's toolbar or run `(generix.gbc-studio:start-gbc-mcp-server)`). |
+| **Live GUI Attach** | `--mode attach` | Requires a live CHROMA Studio window with MCP enabled (click **`MCP`** in CHROMA Studio's toolbar or run `(generix.gbc-studio:start-gbc-mcp-server)`). |
 
 ### Fast Cold Startup (<150 ms)
 Build the optional pre-compiled SBCL executable core once:
@@ -27,7 +30,7 @@ When `build/generix-gbc-mcp.core` exists, `scripts/generix-gbc-mcp` uses it auto
 - **CDL Control:** `gbc_cdl_control` (`start`, `stop`, `reset`, `stats`)
 
 ### Stage-1 CDL Lifter & Lockstep Diff (2 tools)
-- `gbc_cdl_export_chroma` — lifts live-executed ROM bytes into bit-for-bit re-assemblable CHROMA Layer 1 Lisp
+- `gbc_cdl_export_chroma` — lifts live-executed ROM bytes into bit-for-bit re-assemblable CHROMA Layer 1
 - `gbc_lockstep_diff` — deterministic SameBoy lockstep diff (FNV-1a framebuffer hashes, CPU registers, WRAM)
 
 ### CHROMA Compiler, Semantic Debugger & Wave 3 Tools (11 tools)

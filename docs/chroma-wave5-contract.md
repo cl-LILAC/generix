@@ -1,4 +1,4 @@
-# CHROMA Always-Split IDE Deck — Wave 5 Parallel Contract
+# CHROMA Studio Always-Split IDE Deck — Wave 5 Parallel Contract
 
 Checkpoint tag before Wave 5: `gbc-studio-pre-chroma-v1`.
 Layout choice: **Option B — Always-Split IDE Deck** (permanent live LCD + Budget HUD on the left; grouped `LAB | MAKE` tabs on the right; 100% of existing hardcore tools preserved).
@@ -19,12 +19,12 @@ Every worker owns strictly disjoint NEW files. **No worker** may edit `generix.a
      - Multi-frame animation (`metasprite-editor-frames`, `metasprite-editor-active-frame`, up to 4 frames, clickable `FRM 0..3`, `+FRM` copy-frame button, `8x8`/`8x16`/`16x16` mode pills).
      - Hitbox overlay: `metasprite-editor-hitbox` (`(list x y w h)` in sprite-local pixels), `metasprite-editor-hitbox-visible-p` (`HB` toggle button).
      - Clickable zoom pixel canvas with 4-color OBJ palette bar; painting a pixel live-patches VRAM tiles via `chroma-hot-patch-tile` when attached to a live machine (`:machine` or `(gbc:studio-machine app)` or `gbc:*active-gbc-studio*`) with zero reset.
-     - `export-metasprite-lisp (editor &key (name 'hero-ship))` emitting valid parseable `(deftile ...)` + `(defmetasprite ...)` CHROMA Lisp.
+     - `export-metasprite-lisp (editor &key (name 'hero-ship))` emitting valid parseable `(deftile ...)` + `(defmetasprite ...)` CHROMA.
      - Strictly **0 B idle allocation**!
   2. `ui-chroma-layout-editor` (`ui-node` subclass, `:initarg :app` optional, `:initarg :machine` optional, `:initarg :live-patch-p` default `t`):
      - `layout-editor-mode`: `:room` (20×18 top-down room + `#` solid collision + actors/exits), `:strip` (32×18 scrolling BG strip for shmups/platformers with `layout-editor-scroll-x` pan controls), `:terminal` (20×18 BG/Window HUD & Drug-Wars/Space-Traders menu/table layout with border/header/row/value cell stamps!).
      - Clickable tile grid painting live to BG VRAM via `chroma-hot-patch-tilemap` (zero reset!).
-     - `export-layout-lisp (editor &key (name 'sector-map))` emitting valid parseable `(defscene ...)` / `(defmap ...)` CHROMA Lisp.
+     - `export-layout-lisp (editor &key (name 'sector-map))` emitting valid parseable `(defscene ...)` / `(defmap ...)` CHROMA.
      - Strictly **0 B idle allocation**!
   3. `tests/test-chroma-w5-spr-map.lisp`: standalone `with-checks` suite (loads `generix/chroma` + conditional load via `find-symbol`) verifying 8×8/8×16/16×16 metasprite painting, animation frames, hitbox overlay, live VRAM hot-patch on mock & SameBoy, Lisp export round-trip, `:room`/`:strip`/`:terminal` modes + live tilemap hot-patch, and 0-B idle gate.
 

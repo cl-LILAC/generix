@@ -3,7 +3,7 @@
 ## Overview
 
 Phase 2B builds **Layer 2 (GBC GOAL)** cleanly on top of Phase 2A's verified Layer 1
-SM83 macro-assembler, MBC5 linker, and GBC Studio bridge:
+SM83 macro-assembler, MBC5 linker, and CHROMA Studio bridge:
 - Typed WRAM structs (`defwram`) with fixed-point 8.8, enums, and bitflags
 - Static-Lisp 8-bit/16-bit gameplay expression compiler (`goal`)
 - GOAL `defentity` / `defstate` page-aligned Structure-of-Arrays (SoA) state machines

@@ -1,4 +1,4 @@
-# CHROMA Wave 6 Parallel Contract — `HACK` Deck (Disassembly / ROM-Hacking Workflows) & Embedded Workbench Editor
+# CHROMA Studio Wave 6 Parallel Contract — `HACK` Deck (Disassembly / ROM-Hacking Workflows) & Embedded Workbench Editor
 
 Layout: **Always-Split IDE Deck (`[LAB | MAKE | HACK]`)** — permanent live LCD + Budget HUD on the left; `LAB` (7 hardware debugger tabs), `MAKE` (6 creation tabs), and **`HACK`** (4 ROM-hacking & CHROMA code tabs: `CODE | LIFT | PATCH | DIFF`) on the right.
 
@@ -12,11 +12,11 @@ Every worker owns strictly disjoint NEW files. **No worker** may edit `generix.a
   - `tests/test-chroma-w6-code-editor.lisp` (NEW)
 - **Contract:**
   1. `ui-chroma-code-editor` (`generix.ui:ui-vstack` subclass, `:initarg :app` optional, `:initarg :machine` optional, `:initarg :text` optional, `:initarg :name` default `"*chroma*"`):
-     - Embeds a real editable `generix.editor:ui-editor-view` (`:read-only-p nil`) via `code-editor-view` / `code-editor-buffer` — reuses Workbench's `editor-core` (Evil Normal/Insert/Visual modes, `/search`, `:w` save, Wayland clipboard yank, CHROMA Lisp syntax highlighting) without reinventing an editor!
+     - Embeds a real editable `generix.editor:ui-editor-view` (`:read-only-p nil`) via `code-editor-view` / `code-editor-buffer` — reuses Workbench's `editor-core` (Evil Normal/Insert/Visual modes, `/search`, `:w` save, Wayland clipboard yank, CHROMA syntax highlighting) without reinventing an editor!
      - Top Motif action strip with buttons: `DEMO` / `QUEST` / `LIFT ROM` / `EVAL FORM` / `BUILD & RUN` / `SAVE` / `WORKBENCH` + status strip at the bottom.
      - `code-editor-load-text (ed text &key (name "*chroma*") pathname)`: replaces the embedded buffer text, resets cursor cleanly, invalidates view.
      - `code-editor-load-file (ed path)`: loads a `.lisp` / `.chroma.lisp` file into the embedded buffer (recording `:pathname` so `:w` / `SAVE` writes back!).
-     - `code-editor-lift-active-rom (ed &key (stage 2))`: lifts the attached/active machine's ROM via `gbc:lift-rom-to-chroma` (Stage 1 or Stage 2 symbolic) directly into the embedded editor buffer so the user can inspect, annotate, and hack it in CHROMA Lisp!
+     - `code-editor-lift-active-rom (ed &key (stage 2))`: lifts the attached/active machine's ROM via `gbc:lift-rom-to-chroma` (Stage 1 or Stage 2 symbolic) directly into the embedded editor buffer so the user can inspect, annotate, and hack it in CHROMA!
      - `code-editor-extract-top-level-form (buffer)`: returns the balanced top-level S-expression string enclosing `(generix.editor:buffer-cursor-line buffer)` (skipping comments/strings safely), or `NIL`.
      - `code-editor-eval-form-at-cursor (ed)`: extracts the top-level form at cursor and calls `chroma-workbench-eval-and-patch` against the attached machine (zero-reset live hot-patch for `defpalette`/`deftile`/`defscene`/`defproc`!), returning the result plist and updating status.
      - `code-editor-build-and-run (ed)`: evaluates the full buffer text in `:generix.chroma` (compiles any `defchroma-program` and loads it into the live machine via `chroma-compile-and-load` / `chroma-eval-form`), returning the compiled program or result plist and updating status.
@@ -39,7 +39,7 @@ Every worker owns strictly disjoint NEW files. **No worker** may edit `generix.a
      - Lifts the active ROM via `gbc:lift-rom-to-chroma` (`:stage stage`, `:symbol-table (gbc:gbc-symbol-table machine)`), evaluates & assembles the lifted `defchroma-program` in memory (restoring `*active-chroma-program*` / `*current-program*` cleanly!), and compares byte-for-byte `EQUALP` against the live ROM octets.
      - Returns plist `(:equal-p BOOL :rom-bytes N :diff-count D :first-diff-offset OFF :stage stage :source SRC)`.
   4. `ui-chroma-hack-lifter` (`generix.ui:ui-node` subclass, `:initarg :app` optional, `:initarg :machine` optional):
-     - Renders per-bank CDL coverage heatmap (`Code` emerald, `Data` amber, `Unknown` slate), clickable controls (`CDL ON/OFF`, `RESET`, `LIFT S1`, `LIFT S2`, `SEND->CODE`, `VERIFY 1:1`), discovered routine list (click to select), and side-by-side SM83 disassembly + lifted CHROMA Layer 1 Lisp preview!
+     - Renders per-bank CDL coverage heatmap (`Code` emerald, `Data` amber, `Unknown` slate), clickable controls (`CDL ON/OFF`, `RESET`, `LIFT S1`, `LIFT S2`, `SEND->CODE`, `VERIFY 1:1`), discovered routine list (click to select), and side-by-side SM83 disassembly + lifted CHROMA Layer 1 preview!
      - Clicking `SEND->CODE` calls `gbc:gbc-studio-send-to-code` (when `app` is attached and fboundp) to pipe the lifted CHROMA source straight into the `HACK -> CODE` embedded editor!
      - Strictly **0 B idle allocation**!
   5. `tests/test-chroma-w6-hack-lifter.lisp`: standalone `with-checks` suite testing `chroma-discover-routines`, `chroma-annotate-symbol` feeding straight into Stage-2 lifted source, `chroma-verify-lift-roundtrip` proving bit-for-bit `EQUALP` on `chroma-demo` & `chroma-quest` (mock & SameBoy), `ui-chroma-hack-lifter` render/clicks + `SEND->CODE` callback + 0-B idle gate.
@@ -64,7 +64,7 @@ Every worker owns strictly disjoint NEW files. **No worker** may edit `generix.a
      - `encode-ips-patch (entries)`: encodes enabled `:rom` patch entries into a standard IPS `(simple-array (unsigned-byte 8) (*))` (`"PATCH"` + 3-byte BE offset + 2-byte BE len + payload + `"EOF"`, safely backing up offset `#x454F46` by 1 byte if ever hit!).
      - `decode-ips-patch (octets)`: parses standard IPS (both normal records and RLE records!) into `((:offset OFF :bytes U8) ...)`.
      - `write-ips-patch-file (ledger output-path)`: writes `.ips` file to disk and returns `(values path byte-count)`.
-  6. `export-patch-ledger-chroma (ledger)`: emits clean, readable CHROMA Lisp code applying every enabled patch in `ledger`.
+  6. `export-patch-ledger-chroma (ledger)`: emits clean, readable CHROMA code applying every enabled patch in `ledger`.
   7. `ui-chroma-rom-patcher` (`generix.ui:ui-node` subclass, `:initarg :app` optional, `:initarg :machine` optional):
      - Interactive Motif patch workbench with quick-hack preset buttons (`NOP 1B`, `NOP 3B`, `RET`, `LD A,$63`, `REVERT ALL`, `EXPORT IPS`, `SEND->CODE`), live target address display (tracks current PC or user-set address), and clickable patch ledger rows (click row to toggle on/off live!) — **0 B idle**!
   8. `tests/test-chroma-w6-rom-patcher.lisp`: standalone `with-checks` suite testing `chroma-assemble-patch-spec` (hex & CHROMA SM83 Lisp), `chroma-apply-rom-patch` + `chroma-toggle-rom-patch` + `chroma-revert-all-patches` on mock & SameBoy, IPS encode/decode round-trip (including RLE & `#x454F46` edge case) + `write-ips-patch-file`, `export-patch-ledger-chroma`, `ui-chroma-rom-patcher` render/clicks + 0-B idle gate.

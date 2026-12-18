@@ -1,4 +1,4 @@
-# CHROMA Wave 8 — Cart Workspace, Scaffolds, Free-Space Detours & State Diff Contract
+# CHROMA Studio Wave 8 — Cart Workspace, Scaffolds, Free-Space Detours & State Diff Contract
 
 Governs 4 parallel source-only tracks on top of `feat/chroma-wave8`.
 All symbols below are **already exported** in `apps/chroma/package.lisp`.

@@ -1,4 +1,4 @@
-# Generix GBC Studio & CHROMA — Wave 4 Parallel Contract
+# CHROMA Studio — Wave 4 Parallel Contract
 
 Shared contract committed on `feat/gbc-wave4` before branching the 4 parallel source-only workers.
 Every track owns strictly disjoint files; **none** of the workers may edit `generix.asd`, `Makefile`, `apps/gbc-studio/package.lisp`, `apps/chroma/package.lisp`, `apps/gbc-studio/studio-ui.lisp`, or `apps/gbc-studio/mcp-server.lisp` (Integrator owns wiring & verification on Switchyard).
@@ -27,7 +27,7 @@ Every track owns strictly disjoint files; **none** of the workers may edit `gene
   1. `chroma-hot-patch-tile (machine tile-index bytes16 &key (vram-bank 0))` -> writes 16 bytes of 2bpp tile data directly into VRAM bank `0` or `1` (`offset = (+ (* vram-bank #x2000) (* tile-index 16))`) via `gbc-write-region` with ZERO reset; returns `bytes16`.
   2. `chroma-hot-patch-tilemap (machine tiles-20x18 &key (map-base #x9800) (vram-bank 0) attrs-20x18)` -> writes a 20×18 tilemap (and optional CGB attribute map into bank 1) directly into VRAM `$9800` or `$9C00` (strided by 32 bytes/row) with ZERO reset; returns count of bytes written.
   3. Upgrade `ui-chroma-tile-editor` and `ui-chroma-room-editor` in `apps/chroma/visual-editors.lisp` with live hot-patch toggle (`:live-patch-p`, default `t`), tile index & VRAM bank selection on Tile Editor, and live propagation on every painted pixel/tile to `*active-gbc-studio*` (or explicit `:machine`), preserving 0-B idle allocation.
-  4. `chroma-workbench-eval-and-patch (source-string &key machine)` -> reads/evaluates a CHROMA Lisp form string in `#:generix.chroma` (`defpalette`, `deftile`, `defscene`, `defproc`, or `defchroma-program`) and hot-patches it live into `machine` (or `*active-gbc-studio*`) without resetting when possible (`defpalette` -> `chroma-hot-patch-palette`, `deftile` -> `chroma-hot-patch-tile`, `defscene` -> `chroma-hot-patch-tilemap`, `defproc` -> `chroma-hot-patch-section` fallback to `chroma-compile-and-load`), returning a plist `(:mode :palette|:tile|:tilemap|:section|:full :ok t ...)`.
+  4. `chroma-workbench-eval-and-patch (source-string &key machine)` -> reads/evaluates a CHROMA form string in `#:generix.chroma` (`defpalette`, `deftile`, `defscene`, `defproc`, or `defchroma-program`) and hot-patches it live into `machine` (or `*active-gbc-studio*`) without resetting when possible (`defpalette` -> `chroma-hot-patch-palette`, `deftile` -> `chroma-hot-patch-tile`, `defscene` -> `chroma-hot-patch-tilemap`, `defproc` -> `chroma-hot-patch-section` fallback to `chroma-compile-and-load`), returning a plist `(:mode :palette|:tile|:tilemap|:section|:full :ok t ...)`.
   5. `tests/test-chroma-wave4-hotpatch.lisp`: standalone `with-checks` suite verifying live VRAM tile/tilemap hot-patch (bank 0 & bank 1, zero reset), UI pointer painting live propagation, `chroma-workbench-eval-and-patch`, and 0-B idle gate.
 
 ---

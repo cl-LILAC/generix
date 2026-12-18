@@ -1,4 +1,4 @@
-# CHROMA Wave 7 — Connected Studio UX Shared Contract
+# CHROMA Studio Wave 7 — Connected Studio UX Shared Contract
 
 This contract governs the 4 parallel source-only tracks on top of `feat/chroma-studio-ux`.
 Every exported symbol listed below is **already exported** in `apps/chroma/package.lisp` and
@@ -103,7 +103,7 @@ Note: Call Track 1 functions (`chroma-resolve-tile-provenance`, `chroma-build-ed
      - Otherwise (compressed/unknown) returns `(:ok nil :reason :compressed :provenance PROV)`.
    - For `ui-chroma-palette-editor`: searches ROM for the 8-byte little-endian original palette sequence via `chroma-scan-rom-for-bytes` (if fboundp); if found, patches via `chroma-apply-rom-patch` and returns `(:ok t :entry ENTRY :match MATCH)`, else `(:ok nil :reason :not-found-in-rom)`.
 8. `(chroma-emit-editor-to-code editor &key app machine)`
-   - Exports CHROMA Lisp (`export-metasprite-lisp` for SPR, `export-palette-lisp` for PAL) and sends it to `HACK -> CODE` via `gbc:gbc-studio-send-to-code` when `app` is provided. Returns the generated CHROMA Lisp string.
+   - Exports CHROMA (`export-metasprite-lisp` for SPR, `export-palette-lisp` for PAL) and sends it to `HACK -> CODE` via `gbc:gbc-studio-send-to-code` when `app` is provided. Returns the generated CHROMA string.
 9. `(chroma-handoff-editor-to-agent editor &key app machine notes)`
    - Calls `chroma-build-edit-intent-packet` (with graceful fallback if Track 1 not loaded yet), sends the packet's `:prompt` / `:chroma-code` to `HACK -> CODE` via `gbc:gbc-studio-send-to-code` when `app` is provided, and calls `chroma-copy-to-clipboard`. Returns the packet plist.
 10. `ui-chroma-commit-bar` (`generix.ui:ui-node` subclass):
@@ -155,7 +155,7 @@ Note: Call Track 1 functions (`chroma-resolve-tile-provenance`, `chroma-build-ed
    - `(chroma-promote-routine-to-patch app address &key (bank -1) label)`
      - Sets target address/bank on `app`'s `HACK -> PATCH` widget (if present) and switches `app` to `HACK -> :patch` tab. Returns plist `(:address ADDR :bank BANK :label LABEL)`.
    - `(chroma-promote-routine-to-code app address &key (bank -1) (max-insns 24) label)`
-     - Disassembles/lifts up to `max-insns` at `(address, bank)` into CHROMA Layer 1 Lisp text and sends it to `HACK -> CODE` via `gbc:gbc-studio-send-to-code`. Returns the generated string.
+     - Disassembles/lifts up to `max-insns` at `(address, bank)` into CHROMA Layer 1 text and sends it to `HACK -> CODE` via `gbc:gbc-studio-send-to-code`. Returns the generated string.
    - `(chroma-rename-symbol-live app address new-name &key (bank -1) (kind :label))`
      - Calls `(chroma-annotate-symbol (gbc:studio-machine app) address new-name :bank bank :kind kind)`, updates `app` status message, returns the `gbc:gbc-symbol`.
 

@@ -1,17 +1,22 @@
-# GBC Studio & CHROMA — Field Guide
+# CHROMA Studio — Field Guide
 
-Terse reference for building, hot-patching, debugging, and hacking Game Boy Color games in Generix.
+**CHROMA Studio** is the Generix app for playing, building and debugging Game Boy Color games.
+**CHROMA** is the language for writing those games, implemented in Common Lisp.
+**CHROMA Asset Editors** is a separate window for palettes, tiles and rooms.
 
 ---
 
 ## 1. Launch & Controls
 
+Open Meta-Run and search for **CHROMA Studio**. Choose **OPEN** → **CHROMA** for
+the built-in CHROMA Quest, Slime Arena and CHROMA Demo programs. Use **MCP**
+to toggle the [live agent connection](gbc-mcp-server.md). To open the separate
+editors, search Meta-Run for **CHROMA Asset Editors**.
+
+The commands `open-chroma` and `open-gbc-studio` both open CHROMA Studio.
+`open-chroma-visual-studio` opens CHROMA Asset Editors.
+
 ```sh
-# Inside Generix Desktop:
-#   Front Panel -> Tools -> GBC Studio   (or Meta-x: open-gbc-studio)
-#   Toolbar OPEN -> CHROMA tab           -> launch CHROMA Quest / Slime Arena / CHROMA Demo
-#   Toolbar EDITORS                      -> CHROMA Visual Studio (Palette / Tile / Room live editors)
-#   Toolbar MCP                          -> toggle live agent attach socket
 make gbc gamepad gbc-mcp-core            # build C shims + 72 ms headless MCP core
 ```
 
@@ -99,7 +104,7 @@ Every layer compiles down to real SM83 machine code + MBC5 `.gbc` + `.sym`. Copy
 ## 3. Live Lisp / Hot-Patch REPL Loop
 
 ```lisp
-;; Compile & load straight into the open GBC Studio window (zero disk round-trip)
+;; Compile & load straight into the open CHROMA Studio window (zero disk round-trip)
 (chroma:chroma-compile-and-load 'chroma:chroma-quest)
 
 ;; Zero-reset live patches while the game is running

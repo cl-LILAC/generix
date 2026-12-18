@@ -14,6 +14,7 @@ A Symbolics Genera × Motif/CDE-inspired, deeply dynamic desktop environment bui
 
 ## Documents
 
+- [CHROMA Studio field guide](docs/chroma-guide.md) — Play and debug Game Boy Color games, write games in CHROMA and edit palettes, tiles and rooms in CHROMA Asset Editors.
 - [docs/architecture.md](docs/architecture.md) — Design pillars, 3-tier memory architecture, two-layer fault isolation, discoverability model, and language/DSL strategy.
 - [docs/hal.md](docs/hal.md) — Hardware Abstraction Layer (HAL) contract between the Lisp desktop core and display/input backends (`wlroots` C shim today, bare-metal Lisp kernel tomorrow).
 - [docs/roadmap.md](docs/roadmap.md) — Standalone DRM/KMS launch guide (TTY & SDDM/GDM/greetd) and Option D roadmap (pure-Lisp software framebuffer backend for the concurrent Lisp kernel).
