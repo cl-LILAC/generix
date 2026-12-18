@@ -79,6 +79,18 @@
                        (= (engine-output-width engine) 1920)
                        (= (engine-output-height engine) 1080)))
 
+           (let ((sample (make-array 3 :element-type '(unsigned-byte 8) :initial-contents '(1 0 255))))
+             (check "Mock clipboard keeps the accepted source through failed writes"
+                    (and (copy-clipboard-text backend "first")
+                         (minusp (backend-clipboard-set-data backend "" sample))
+                         (equal "first" (backend-clipboard-get backend))
+                         (= 3 (backend-clipboard-set-data backend "image/png" sample))
+                         (null (backend-clipboard-get backend))
+                         (not (copy-clipboard-text backend (make-string 65536 :initial-element #\x)))
+                         (equalp sample (backend-clipboard-get-data backend "image/png"))
+                         (copy-clipboard-text backend "next")
+                         (null (backend-clipboard-get-data backend "image/png")))))
+
            ;; Inject two mock Wayland surfaces using C ring-backed string arena
            (let ((s1 (hal-mock-inject-surface-map backend "foot" "Terminal — SBCL" 800 600))
                  (s2 (hal-mock-inject-surface-map backend "firefox" "Symbolics Genera Docs" 1280 900)))

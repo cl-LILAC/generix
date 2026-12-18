@@ -107,27 +107,29 @@ void hal_priv_signal_ctrl(hal_ctx_t *ctx) {
     (void)r;
 }
 
-void hal_priv_push_ctrl(hal_ctx_t *ctx, ctrl_msg_t msg) {
+bool hal_priv_push_ctrl(hal_ctx_t *ctx, ctrl_msg_t msg) {
     /* Coalesce high-frequency texture refresh and frame commit notifications onto
      * atomic flags so they can never exhaust ctrl_q and drop critical commands. */
     if (msg.kind == CTRL_TEXTURE_REFRESH || msg.kind == CTRL_TEXTURE_DESTROY) {
         atomic_store_explicit(&ctx->tex_refresh_pending, true, memory_order_release);
         hal_priv_signal_ctrl(ctx);
-        return;
+        return true;
     }
     if (msg.kind == CTRL_FRAME_COMMIT) {
         atomic_store_explicit(&ctx->frame_commit_pending, true, memory_order_release);
         hal_priv_signal_ctrl(ctx);
-        return;
+        return true;
     }
     pthread_mutex_lock(&ctx->ctrl_lock);
     uint32_t next = (ctx->ctrl_head + 1u) % MAX_CTRL_Q;
-    if (next != ctx->ctrl_tail) {
+    bool queued = next != ctx->ctrl_tail;
+    if (queued) {
         ctx->ctrl_q[ctx->ctrl_head] = msg;
         ctx->ctrl_head = next;
     }
     pthread_mutex_unlock(&ctx->ctrl_lock);
     hal_priv_signal_ctrl(ctx);
+    return queued;
 }
 
 struct hal_surface_slot *hal_priv_find_surface(hal_ctx_t *ctx, hal_handle_t h) {
@@ -443,7 +445,7 @@ cleanup_full:
     ctx->output_request = NULL;
     pthread_cond_broadcast(&ctx->init_cond);
     pthread_mutex_unlock(&ctx->init_lock);
-    hal_priv_cancel_clip_reader(ctx);
+    hal_priv_stop_watching_clip(ctx);
     if (ctx->headless_timer) wl_event_source_remove(ctx->headless_timer);
     if (ctx->ctrl_source) wl_event_source_remove(ctx->ctrl_source);
 
@@ -625,9 +627,7 @@ void hal_destroy(hal_ctx_t *ctx) {
     ctx->retained_quad_cap = 0;
 
     pthread_mutex_lock(&ctx->clip_lock);
-    free(ctx->clip_data);
-    ctx->clip_data = NULL;
-    ctx->clip_data_len = 0;
+    hal_priv_clear_clip_locked(ctx);
     pthread_mutex_unlock(&ctx->clip_lock);
 
     pthread_cond_destroy(&ctx->shader_cond);
@@ -776,21 +776,44 @@ uint64_t hal_get_commit_count(hal_ctx_t *ctx) {
     return atomic_load_explicit(&ctx->swap.commit_count, memory_order_acquire);
 }
 
-int hal_clipboard_set_text(hal_ctx_t *ctx, const char *utf8, uint32_t len) {
-    if (!ctx || !utf8) return -1;
-    pthread_mutex_lock(&ctx->clip_lock);
-    uint32_t n = len < (uint32_t)(sizeof(ctx->clip_text) - 1u)
-                 ? len : (uint32_t)(sizeof(ctx->clip_text) - 1u);
-    if (n > 0) memcpy(ctx->clip_text, utf8, n);
-    ctx->clip_text[n] = '\0';
-    ctx->clip_len = n;
-    ctx->clip_mime[0] = '\0';
+/* Lock order: clip_lock then ctrl_lock. The consumer drops ctrl_lock before
+ * dispatch. Reserve a queue slot before replacing the last accepted copy. */
+void hal_priv_clear_clip_locked(hal_ctx_t *ctx) {
+    if (ctx->clip_pending) wlr_data_source_destroy(ctx->clip_pending);
+    ctx->clip_pending = NULL;
+    free(ctx->clip_data);
+    ctx->clip_data = NULL;
     ctx->clip_data_len = 0;
-    pthread_mutex_unlock(&ctx->clip_lock);
+    ctx->clip_mime[0] = '\0';
+    ctx->clip_text[0] = '\0';
+    ctx->clip_len = 0;
+    ++ctx->clip_generation;
+}
 
-    ctrl_msg_t msg = { .kind = CTRL_CLIPBOARD_SET };
-    hal_priv_push_ctrl(ctx, msg);
-    return (int)n;
+static bool stage_clip_locked(hal_ctx_t *ctx, struct wlr_data_source *source, ctrl_kind_t kind) {
+    ctrl_msg_t msg = { .kind = kind, .handle = ctx->clip_generation + 1 };
+    if (!hal_priv_push_ctrl(ctx, msg)) {
+        wlr_data_source_destroy(source);
+        return false;
+    }
+    hal_priv_clear_clip_locked(ctx);
+    ctx->clip_pending = source;
+    return true;
+}
+
+int hal_clipboard_set_text(hal_ctx_t *ctx, const char *utf8, uint32_t len) {
+    if (!ctx || !utf8 || len >= sizeof(ctx->clip_text)) return -1;
+    struct wlr_data_source *source = hal_priv_clip_source(NULL, utf8, len);
+    if (!source) return -1;
+    pthread_mutex_lock(&ctx->clip_lock);
+    bool ok = stage_clip_locked(ctx, source, CTRL_CLIPBOARD_SET);
+    if (ok) {
+        memcpy(ctx->clip_text, utf8, len);
+        ctx->clip_text[len] = '\0';
+        ctx->clip_len = len;
+    }
+    pthread_mutex_unlock(&ctx->clip_lock);
+    return ok ? (int)len : -1;
 }
 
 int hal_clipboard_get_text(hal_ctx_t *ctx, char *out_buf, uint32_t cap) {
@@ -805,7 +828,8 @@ int hal_clipboard_get_text(hal_ctx_t *ctx, char *out_buf, uint32_t cap) {
 
 int hal_clipboard_set_data(hal_ctx_t *ctx, const char *mime_type,
                            const uint8_t *data, uint32_t len) {
-    if (!ctx || !mime_type || !mime_type[0] || (!data && len > 0)) return -1;
+    if (!ctx || !mime_type || !mime_type[0] || strlen(mime_type) >= sizeof(ctx->clip_mime) ||
+        (!data && len > 0)) return -1;
     const uint32_t max_bytes = 32u * 1024u * 1024u;
     if (len > max_bytes) return -1;
     uint8_t *copy = NULL;
@@ -814,16 +838,21 @@ int hal_clipboard_set_data(hal_ctx_t *ctx, const char *mime_type,
         if (!copy) return -1;
         memcpy(copy, data, len);
     }
+    struct wlr_data_source *source = hal_priv_clip_source(mime_type, data, len);
+    if (!source) {
+        free(copy);
+        return -1;
+    }
     pthread_mutex_lock(&ctx->clip_lock);
-    free(ctx->clip_data);
-    ctx->clip_data = copy;
-    ctx->clip_data_len = len;
-    snprintf(ctx->clip_mime, sizeof(ctx->clip_mime), "%s", mime_type);
+    bool ok = stage_clip_locked(ctx, source, CTRL_CLIPBOARD_SET_DATA);
+    if (ok) {
+        ctx->clip_data = copy;
+        ctx->clip_data_len = len;
+        memcpy(ctx->clip_mime, mime_type, strlen(mime_type) + 1);
+    }
     pthread_mutex_unlock(&ctx->clip_lock);
-
-    ctrl_msg_t msg = { .kind = CTRL_CLIPBOARD_SET_DATA };
-    hal_priv_push_ctrl(ctx, msg);
-    return (int)len;
+    if (!ok) free(copy);
+    return ok ? (int)len : -1;
 }
 
 int hal_clipboard_get_data(hal_ctx_t *ctx, const char *mime_type,

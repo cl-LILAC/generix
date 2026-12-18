@@ -660,13 +660,14 @@ uint64_t hal_get_commit_count(hal_ctx_t *ctx) {
 }
 
 int hal_clipboard_set_text(hal_ctx_t *ctx, const char *utf8, uint32_t len) {
-    if (!ctx || !utf8) return -1;
+    if (!ctx || !utf8 || len >= sizeof(ctx->clip_text)) return -1;
     pthread_mutex_lock(&ctx->producer_lock);
-    uint32_t n = len < (uint32_t)(sizeof(ctx->clip_text) - 1u)
-                 ? len : (uint32_t)(sizeof(ctx->clip_text) - 1u);
+    uint32_t n = len;
     if (n > 0) memcpy(ctx->clip_text, utf8, n);
     ctx->clip_text[n] = '\0';
     ctx->clip_len = n;
+    free(ctx->clip_data);
+    ctx->clip_data = NULL;
     ctx->clip_mime[0] = '\0';
     ctx->clip_data_len = 0;
     pthread_mutex_unlock(&ctx->producer_lock);
@@ -685,7 +686,8 @@ int hal_clipboard_get_text(hal_ctx_t *ctx, char *out_buf, uint32_t cap) {
 
 int hal_clipboard_set_data(hal_ctx_t *ctx, const char *mime_type,
                            const uint8_t *data, uint32_t len) {
-    if (!ctx || !mime_type || !mime_type[0] || (!data && len > 0)) return -1;
+    if (!ctx || !mime_type || !mime_type[0] || strlen(mime_type) >= sizeof(ctx->clip_mime) ||
+        (!data && len > 0)) return -1;
     const uint32_t max_bytes = 32u * 1024u * 1024u;
     if (len > max_bytes) return -1;
     uint8_t *copy = NULL;
@@ -696,6 +698,8 @@ int hal_clipboard_set_data(hal_ctx_t *ctx, const char *mime_type,
     }
     pthread_mutex_lock(&ctx->producer_lock);
     free(ctx->clip_data);
+    ctx->clip_text[0] = '\0';
+    ctx->clip_len = 0;
     ctx->clip_data = copy;
     ctx->clip_data_len = len;
     snprintf(ctx->clip_mime, sizeof(ctx->clip_mime), "%s", mime_type);

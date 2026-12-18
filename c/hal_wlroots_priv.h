@@ -384,6 +384,10 @@ struct hal_ctx {
 
     /* Bidirectional Wayland clipboard (wlr_data_device) */
     pthread_mutex_t              clip_lock;
+    uint64_t                     clip_generation;
+    struct wlr_data_source      *clip_pending; /* private until handed to the seat */
+    struct wl_listener           clip_destroy; /* foreign text source only */
+    uint64_t                     clip_read_generation;
     char                         clip_text[65536];
     uint32_t                     clip_len;
     char                         clip_mime[128];
@@ -489,7 +493,10 @@ void hal_priv_surface_command(hal_ctx_t *ctx, ctrl_msg_t msg);
 
 /* Seat, input devices and clipboard */
 void hal_priv_on_session_active(struct wl_listener *listener, void *data);
-void hal_priv_cancel_clip_reader(hal_ctx_t *ctx);
+struct wlr_data_source *hal_priv_clip_source(const char *mime, const void *bytes, uint32_t len);
+void hal_priv_clear_clip_locked(hal_ctx_t *ctx);
+void hal_priv_init_clipboard(hal_ctx_t *ctx);
+void hal_priv_stop_watching_clip(hal_ctx_t *ctx);
 void hal_priv_update_touchpads(hal_ctx_t *ctx);
 void hal_priv_update_keyboard_repeat(hal_ctx_t *ctx);
 void hal_priv_init_seat(hal_ctx_t *ctx);
@@ -500,7 +507,7 @@ void hal_priv_ring_push_string(hal_event_ring_t *ring, const char *s,
                               uint32_t *out_off, uint32_t *out_len);
 bool hal_priv_ring_push_event(hal_ctx_t *ctx, const hal_event_t *ev);
 void hal_priv_signal_ctrl(hal_ctx_t *ctx);
-void hal_priv_push_ctrl(hal_ctx_t *ctx, ctrl_msg_t msg);
+bool hal_priv_push_ctrl(hal_ctx_t *ctx, ctrl_msg_t msg);
 struct hal_surface_slot *hal_priv_find_surface(hal_ctx_t *ctx, hal_handle_t h);
 
 #pragma GCC visibility pop

@@ -1048,27 +1048,21 @@ Use BACKEND-CLIPBOARD-SET directly to clear the clipboard."
     (when (> n 0)
       (sb-ext:octets-to-string octets :external-format :utf-8 :end n))))
 
-(defvar *clipboard-data-fallback* (make-hash-table :test #'eq)
-  "Fallback binary MIME clipboard map for backends/DSOs without hal_clipboard_set_data.")
-
 (defgeneric backend-clipboard-set-data (backend mime-type octets)
   (:documentation "Publish OCTETS with MIME-TYPE. Return the accepted byte count, or a negative value on rejection."))
 
 (defgeneric backend-clipboard-get-data (backend mime-type)
   (:documentation "Return binary octets for MIME-TYPE from the Wayland clipboard, or NIL if absent."))
 
+;; An independent fallback cache cannot observe native ownership changes.
+;; Backends without MIME support must decline the write.
 (defmethod backend-clipboard-set-data (backend mime-type octets)
-  (let ((bytes (if (typep octets '(simple-array (unsigned-byte 8) (*)))
-                   (copy-seq octets)
-                   (coerce octets '(simple-array (unsigned-byte 8) (*))))))
-    (setf (gethash backend *clipboard-data-fallback*) (cons (or mime-type "application/octet-stream") bytes))
-    (length bytes)))
+  (declare (ignore backend mime-type octets))
+  -1)
 
 (defmethod backend-clipboard-get-data (backend mime-type)
-  (let ((entry (gethash backend *clipboard-data-fallback*)))
-    (when (and entry (or (null mime-type) (zerop (length mime-type))
-                         (string= (car entry) mime-type)))
-      (copy-seq (cdr entry)))))
+  (declare (ignore backend mime-type))
+  nil)
 
 (defmethod backend-clipboard-set-data ((backend c-hal-backend) mime-type octets)
   (let* ((bytes (if (typep octets '(simple-array (unsigned-byte 8) (*)))

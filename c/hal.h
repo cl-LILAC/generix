@@ -386,7 +386,10 @@ uint32_t     hal_mock_get_last_op_count(hal_ctx_t *ctx);
 /* Frame commit telemetry (available on all backends for idle 0-commit verification) */
 uint64_t     hal_get_commit_count(hal_ctx_t *ctx);
 
-/* Wayland clipboard (wlr_data_device): bidirectional UTF-8 text & binary MIME between Lisp & Wayland clients */
+/* One clipboard selection. Successful setters return the byte count and
+ * replace the previous format. Rejection returns -1 without changing it.
+ * Native writes accept up to 65535 UTF-8 bytes or 32 MiB of binary data.
+ * Wayland publication is asynchronous. Only text is imported from clients. */
 int          hal_clipboard_set_text(hal_ctx_t *ctx, const char *utf8, uint32_t len);
 int          hal_clipboard_get_text(hal_ctx_t *ctx, char *out_buf, uint32_t cap);
 int          hal_clipboard_set_data(hal_ctx_t *ctx, const char *mime_type,

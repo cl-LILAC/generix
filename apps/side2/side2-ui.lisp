@@ -2034,17 +2034,17 @@ terminal has a grid to paint."
         (and s (fboundp 'generix.session:session-engine)
              (funcall 'generix.session:session-engine s)))))
 
+(defun %side2-copy-text (text &optional engine)
+  (let ((eng (%side2-resolve-engine engine)))
+    (when (generix.hal:copy-clipboard-text (and eng (generix.tier1:engine-backend eng)) text)
+      text)))
+
 (defun side2-terminal-copy-selection (node &optional engine)
-  "Copy NODE's active cell selection to the Wayland clipboard and return it (or NIL)."
+  "Return the active selection only if the clipboard accepted it."
   (let ((terminal (term-terminal node)))
     (when (and terminal (term-sel-active node))
       (multiple-value-bind (sr sc er ec) (%side2-term-normalize-selection node)
-        (let ((text (side2-terminal-extract-text terminal sr sc er ec)))
-          (when (and (stringp text) (plusp (length text)))
-            (let ((eng (%side2-resolve-engine engine)))
-              (when (and eng (generix.tier1:engine-backend eng))
-                (generix.hal:backend-clipboard-set (generix.tier1:engine-backend eng) text)))
-            text))))))
+        (%side2-copy-text (side2-terminal-extract-text terminal sr sc er ec) engine)))))
 
 (defun side2-terminal-paste-clipboard (node &optional engine)
   "Paste Wayland clipboard text into NODE's attached terminal."
@@ -2081,13 +2081,7 @@ terminal has a grid to paint."
 
 (defun side2-terminal-copy-screen (node &optional engine)
   "Copy NODE's full visible terminal text straight to the Wayland clipboard."
-  (let* ((terminal (term-terminal node))
-         (text (side2-terminal-screen-text terminal)))
-    (when (and (stringp text) (plusp (length text)))
-      (let ((eng (%side2-resolve-engine engine)))
-        (when (and eng (generix.tier1:engine-backend eng))
-          (generix.hal:backend-clipboard-set (generix.tier1:engine-backend eng) text)))
-      text)))
+  (%side2-copy-text (side2-terminal-screen-text (term-terminal node)) engine))
 
 (defun default-side2-copy-mode (terminal text)
   "Open TEXT from TERMINAL in a read-only Super-Workbench Editor buffer for Vim/Evil copy."
@@ -2114,10 +2108,7 @@ terminal has a grid to paint."
          buf))
       (t
        ;; Fallback when Workbench is not open: copy the full screen directly to clipboard.
-       (let ((eng (%side2-resolve-engine)))
-         (when (and eng (generix.tier1:engine-backend eng) (stringp text) (plusp (length text)))
-           (generix.hal:backend-clipboard-set (generix.tier1:engine-backend eng) text)))
-       text))))
+       (%side2-copy-text text)))))
 
 (defvar *side2-copy-mode-fn* 'default-side2-copy-mode
   "Function of (TERMINAL TEXT) invoked by Ctrl+Shift+E Copy Mode on UI-SIDE2-TERMINAL.")
@@ -2507,8 +2498,7 @@ Returns (VALUES resolved-path line col) or NIL."
          ((and (= button 273) (not (logbitp 6 mods)))
           (when (and terminal (side2-terminal-attached-p terminal))
             (if (term-sel-active node)
-                (progn
-                  (side2-terminal-copy-selection node)
+                (when (side2-terminal-copy-selection node)
                   (%side2-term-clear-selection node))
                 (side2-terminal-paste-clipboard node))
             (setf (term-took-input node) t))

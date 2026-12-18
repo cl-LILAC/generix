@@ -574,11 +574,9 @@ Returns T when the terminal changed."
   (when (and (terminal-handle view) (%term-sel-active view))
     (let ((text (terminal-extract-text view (%term-sel-r0 view) (%term-sel-c0 view)
                                        (%term-sel-r1 view) (%term-sel-c1 view))))
-      (when (plusp (length text))
-        (let ((eng (or engine generix.ui::*input-engine*)))
-          (when (and eng (engine-backend eng))
-            (backend-clipboard-set (engine-backend eng) text)))
-        text))))
+      (let ((eng (or engine generix.ui::*input-engine*)))
+        (when (copy-clipboard-text (and eng (engine-backend eng)) text)
+          text)))))
 
 (defun terminal-paste-text (view text)
   "Send TEXT into VIEW's PTY, honoring bracketed paste mode (?2004)."

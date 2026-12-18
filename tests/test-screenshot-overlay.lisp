@@ -233,6 +233,7 @@
              (so:selection-copied-p sel)
              (typep (so:selection-screenshot sel) 'is:generix-screenshot)
              clip-png (plusp (length clip-png))
+             (null (backend-clipboard-get backend))
              dec (= 600 (image-width dec)) (= 360 (image-height dec))))
 
       ;; Presentation & agentic context packet check
@@ -361,7 +362,13 @@
         (and (not (so:screenshot-overlay-active-p ov))
              dec (= 1400 (image-width dec)) (= 800 (image-height dec))
              (generix.notifications:notifications-present-p)))
-      (check-foreign-clipboard s png dir))
+      (check-foreign-clipboard s png dir)
+      (check "Rejected oversize text leaves the PNG intact, accepted text replaces it"
+        (and (not (copy-clipboard-text backend (make-string 65536 :initial-element #\x)))
+             (equalp png (backend-clipboard-get-data backend "image/png"))
+             (copy-clipboard-text backend "new selection")
+             (null (backend-clipboard-get-data backend "image/png"))
+             (equal "new selection" (backend-clipboard-get backend)))))
 
     ;; 10. Strict 0 B idle allocation gate over 4096 session-step calls
     (generix.notifications:dismiss-notification :all)
