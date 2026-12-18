@@ -1046,7 +1046,10 @@ Use BACKEND-CLIPBOARD-SET directly to clear the clipboard."
                                        (sb-sys:vector-sap octets)
                                        cap))))
     (when (> n 0)
-      (sb-ext:octets-to-string octets :external-format :utf-8 :end n))))
+      ;; A foreign text/plain provider can send malformed UTF-8. Show
+      ;; the bad byte in the destination instead of unwinding a key event.
+      (sb-ext:octets-to-string octets :end n
+                               :external-format (list :utf-8 :replacement (code-char #xfffd))))))
 
 (defgeneric backend-clipboard-set-data (backend mime-type octets)
   (:documentation "Publish OCTETS with MIME-TYPE. Return the accepted byte count, or a negative value on rejection."))

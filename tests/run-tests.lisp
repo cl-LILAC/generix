@@ -89,7 +89,13 @@
                          (not (copy-clipboard-text backend (make-string 65536 :initial-element #\x)))
                          (equalp sample (backend-clipboard-get-data backend "image/png"))
                          (copy-clipboard-text backend "next")
-                         (null (backend-clipboard-get-data backend "image/png")))))
+                         (null (backend-clipboard-get-data backend "image/png"))))
+             (replace sample '(65 255 66))
+             (sb-sys:with-pinned-objects (sample)
+               (generix.hal::%hal-clipboard-set-text (generix.hal::c-hal-backend-ctx backend)
+                                                     (sb-sys:vector-sap sample) (length sample)))
+             (check "Foreign text with a malformed byte stays visible on paste"
+                    (equal (format nil "A~CB" (code-char #xfffd)) (backend-clipboard-get backend))))
 
            ;; Inject two mock Wayland surfaces using C ring-backed string arena
            (let ((s1 (hal-mock-inject-surface-map backend "foot" "Terminal — SBCL" 800 600))

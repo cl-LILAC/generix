@@ -87,6 +87,64 @@ open(sys.argv[2], 'wb').write(png)"
     (hal-inject-pointer-button b 272 0 0)
     (pump session 4 0.01)))
 
+(defun check-external-text (session)
+  ;; Use only the display that this test created. Both utilities map a
+  ;; temporary surface to acquire keyboard focus without data-control.
+  (let* ((backend (session-backend session))
+         (display (backend-display-name backend))
+         (engine (session-engine session))
+         (runtime (uiop:getenvp "XDG_RUNTIME_DIR")))
+    (unless (and display runtime (probe-file "/usr/bin/wl-paste") (probe-file "/usr/bin/wl-copy"))
+      (format t "  [SKIP] External clipboard test needs wl-clipboard and an XDG runtime.~%")
+      (return-from check-external-text))
+    (labels ((start (program args)
+               (sb-ext:run-program
+                program args :wait nil :error *error-output* :output :stream
+                :environment (list (format nil "WAYLAND_DISPLAY=~A" display)
+                                   (format nil "XDG_RUNTIME_DIR=~A" runtime)
+                                   "LANG=C.UTF-8")))
+             (give-focus (child &optional wait-for)
+               (loop with focused = nil
+                     repeat 320 while (sb-ext:process-alive-p child)
+                     do (session-step session :timeout-ms 10)
+                        (let ((entry (find :foreign (engine-list-active-surfaces engine)
+                                           :key #'surface-entry-kind)))
+                          (when (and entry (not focused))
+                            (setf focused (invoke-command 'focus-window entry))))
+                     when (and wait-for (equal wait-for (backend-clipboard-get backend))) return t))
+             (stop (child)
+               (when (sb-ext:process-alive-p child)
+                 (ignore-errors (sb-ext:process-kill child 9)))
+               (sb-ext:process-wait child)
+               (sb-ext:process-close child)
+               (pump session 3)))
+      (let* ((text (format nil "Line 1: café~%Line 2: λ"))
+             (before (backend-clipboard-get backend)))
+        (unwind-protect
+             (progn
+               (check "Publish two UTF-8 lines" (copy-clipboard-text backend text))
+               (pump session 2)
+               (let ((child (start "/usr/bin/wl-paste" '("-n"))))
+                 (unwind-protect
+                      (progn
+                        (give-focus child)
+                        (check "A foreign client pastes both exact UTF-8 lines"
+                          (and (not (sb-ext:process-alive-p child))
+                               (zerop (sb-ext:process-exit-code child))
+                               (equal text (uiop:slurp-stream-string (sb-ext:process-output child))))))
+                   (stop child)))
+               (let* ((answer (format nil "From Wayland~%λ"))
+                      (child (start "/usr/bin/wl-copy"
+                                    (list "--foreground" "--type" "text/plain;charset=utf-8" answer))))
+                 (unwind-protect
+                      (check "Native input sees both lines copied by the foreground Wayland client"
+                        (give-focus child answer))
+                   (stop child)))
+               (check "Disconnecting the foreign source withdraws its text"
+                 (null (backend-clipboard-get backend))))
+          (backend-clipboard-set backend before)
+          (pump session 2))))))
+
 (defun run-clipboard-editor-tests ()
   (format t "~%=== Wayland Clipboard + Editor QoL Suite ===~%")
 
@@ -109,30 +167,7 @@ open(sys.argv[2], 'wb').write(png)"
                   (string= (backend-clipboard-get backend)
                            "hello from generix wlr_data_device!"))
 
-           ;; Optional real Wayland client interop if wl-paste exists on host
-           (let ((wl-paste (probe-file "/usr/bin/wl-paste"))
-                 (disp (backend-display-name backend)))
-             (when (and wl-paste disp)
-               (let* ((env (list (format nil "WAYLAND_DISPLAY=~A" disp)
-                                 (format nil "XDG_RUNTIME_DIR=~A"
-                                         (or (sb-ext:posix-getenv "XDG_RUNTIME_DIR") "/tmp"))))
-                      (proc (sb-ext:run-program
-                             "/usr/bin/wl-paste" '("--no-newline")
-                             :environment env :output :stream :wait nil))
-                      (out ""))
-                 ;; Pump compositor while wl-paste connects and reads the selection
-                 (dotimes (i 25)
-                   (engine-tick engine)
-                   (sleep 0.015)
-                   (when (not (sb-ext:process-alive-p proc)) (return)))
-                 (when (sb-ext:process-alive-p proc)
-                   (sb-ext:process-kill proc 9))
-                 (ignore-errors
-                   (setf out (with-output-to-string (s)
-                               (loop for ch = (read-char (sb-ext:process-output proc) nil nil)
-                                     while ch do (write-char ch s)))))
-                 (sb-ext:process-wait proc)
-                 (format t "  [INFO] wl-paste external client check -> ~S~%" out))))
+           (check-external-text session)
 
            ;; 2) Launch Lisp Editor and open a structured multi-line Lisp buffer
            (invoke-command 'open-editor nil)
