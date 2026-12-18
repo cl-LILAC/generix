@@ -31,13 +31,20 @@
     (setf (setting-value :default-layout :by (setting-modified-by (find-setting :default-layout))) value)))
 
 (defvar *auto-save-config-p* nil
-  "When T (enabled in interactive desktop sessions), setting & keybind edits auto-save to ~/.config/generix/config.lisp.")
+  "When true, auto-save setting and keybinding edits to generix/settings.lisp.")
 
 (defvar *suppress-config-autosave* nil
   "Bound dynamically to T while loading user config to avoid redundant save loops.")
 
 (defun settings-default-config-path ()
-  (merge-pathnames ".config/generix/config.lisp" (user-homedir-pathname)))
+  "Return the generated settings file. SETTINGS-STARTUP-PATH is reserved for user code."
+  (merge-pathnames "generix/settings.lisp"
+                   (or (uiop:getenv-absolute-directory "XDG_CONFIG_HOME")
+                       (merge-pathnames ".config/" (user-homedir-pathname)))))
+
+(defun settings-startup-path ()
+  "Return the handwritten startup file, also used by pre-split Generix configurations."
+  (make-pathname :name "config" :defaults (settings-default-config-path)))
 
 (defun %sorted-keymap-entries (km)
   "Return a deterministic list of ((MODS . KEYSYM) . (CMD . ARG)) sorted by command name."
@@ -69,7 +76,7 @@ new default keybinds are never wiped out by a saved config file."
     (ensure-directories-exist pn)
     (with-open-file (out tmp :direction :output :if-exists :supersede :if-does-not-exist :create)
       (format out ";;; generix live user configuration (auto-saved by Settings & Keybinding Studio)~%")
-      (format out ";;; Edit directly in Lisp Editor (C-c C-c -> C-c C-p) or via Super+, Settings Studio.~%~%")
+      (format out ";;; Replaced by Settings Studio. Put handwritten startup code in config.lisp.~%~%")
       (format out "(in-package #:generix.session)~%~%")
       (format out ";;; --- Live Desktop Settings ---~%")
       (dolist (s (sort (copy-list (list-settings)) #'string< :key (lambda (d) (symbol-name (setting-name d)))))
@@ -141,14 +148,23 @@ new default keybinds are never wiped out by a saved config file."
         (declare (ignore name new-val by))
         (auto-save-user-config)))
 
-(defun load-user-config (&optional (path (settings-default-config-path)))
-  "Load a saved Common Lisp user configuration file if it exists. Returns T if loaded."
-  (let ((pn (pathname path)))
-    (when (probe-file pn)
-      (let ((*suppress-config-autosave* t)
-            (*package* (or (find-package :generix.session) (find-package :cl-user))))
-        (load pn :verbose nil :print nil)
-        t))))
+(defun load-user-config (&optional path)
+  "Load explicit PATH alone, or startup Lisp and then the saved Settings Studio overrides.
+Legacy config.lisp files stay in place. Return true if any file was loaded."
+  (let ((*suppress-config-autosave* t)
+        (*package* (find-package :generix.session))
+        (loaded nil)
+        (failure nil))
+    (dolist (file (if path (list path)
+                      (remove-duplicates (list (settings-startup-path) (settings-default-config-path))
+                                         :test #'equal)))
+      (handler-case
+          (when (probe-file file)
+            (load file :verbose nil :print nil :external-format :utf-8)
+            (setf loaded t))
+        (error (e) (push (format nil "~A: ~A" file e) failure))))
+    (when failure (error "~{~A~^ / ~}" (nreverse failure)))
+    loaded))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 2. WM Settings & Keybinding Studio Application (WM-SETTINGS-APP)
@@ -777,8 +793,10 @@ new default keybinds are never wiped out by a saved config file."
                               (lambda () (setf (settings-app-status app)
                                          (format nil "Exported config to ~A" (export-user-config)))))
                             (studio-button "Edit config" :edit-cfg
-                              (lambda () (let ((path (settings-default-config-path)))
-                                           (unless (probe-file path) (export-user-config path))
+                              (lambda () (let ((path (settings-startup-path)))
+                                           (ensure-directories-exist path)
+                                           (with-open-file (out path :direction :output :if-exists nil)
+                                             (when out (write-line "(in-package #:generix.session)" out)))
                                            (invoke-command 'edit-source path))))
                             status))))
       (setf (studio-capture-prompt app) prompt (studio-filter app) filter

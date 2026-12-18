@@ -1089,6 +1089,7 @@
    #:settings-capture-target
    #:settings-app-status
    #:settings-default-config-path
+   #:settings-startup-path
    #:*auto-save-config-p*
    #:*suppress-config-autosave*
    #:auto-save-user-config
@@ -1230,7 +1231,7 @@
   (:local-nicknames (#:ed #:generix.editor) (#:ev #:generix.workbench-eval)
                     (#:tour #:generix.workbench-tour) (#:term #:generix.terminal))
   (:export
-   #:open-workbench-docs #:open-workbench-inspector #:open-workbench-shell
+   #:open-workbench-docs #:open-workbench-inspector #:open-workbench-shell #:define-workbench-mode
    #:open-workbench-notes #:open-workbench-lisp-shell #:open-workbench-terminal
    #:open-workbench-logs #:open-workbench-settings #:open-shader-playground
    #:ui-shader-preview #:shader-preview-canvas #:shader-preview-backend
@@ -1268,6 +1269,16 @@
   (:documentation "Side2 Mission Control window and the desktop toasts for waiting agents.")
   (:export #:side2-mission-control #:mission-control-app #:mission-control-sync
            #:side2-flush-attention #:ensure-side2-connection #:*side2-auto-connect*))
+
+(defpackage #:generix.world
+  (:use #:cl #:generix.ui #:generix.protocol)
+  (:local-nicknames (#:wb #:generix.workbench) (#:ed #:generix.editor)
+                    (#:async #:generix.async))
+  (:export #:prepare-image #:packaged-p #:generation-id #:generation-root #:working-root
+           #:resolve-source #:reload-sources #:install-world-tools #:poll-world-jobs
+           #:report-trial-ready #:open-workbench-world #:world-fork #:world-status
+           #:save-world #:world-trial #:world-rollback #:world-confirm
+           #:review-world-definition #:record-world-definition #:open-world-journal))
 
 (defpackage #:generix.session
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal

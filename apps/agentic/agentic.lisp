@@ -425,7 +425,7 @@ character names do not count."
   "Values: the defining file, and with EXCERPT (a character limit) the
 1-based line and text of the defining form as the file reads now."
   (dolist (source (definition-sources object))
-    (let* ((path (sb-introspect:definition-source-pathname source))
+    (let* ((path (generix.world:resolve-source (sb-introspect:definition-source-pathname source)))
            (file (and path (ignore-errors (namestring (translate-logical-pathname path))))))
       (when file
         (let* ((text (and excerpt

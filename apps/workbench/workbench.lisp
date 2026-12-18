@@ -1837,7 +1837,8 @@ One column stays free for the cursor after the last character of a row."
 
 (defun select-doc (app object)
   (setf (ui-value (widget app :doc-source)) object
-        (ui-enabled-p (widget app :doc-source)) (not (null (tour::doc-definition object))))
+        (ui-enabled-p (widget app :doc-source))
+        (or (generix.world:packaged-p) (not (null (tour::doc-definition object)))))
   (inspect-value app object)
   (let ((description (typecase object
                        (protocol-descriptor (protocol-documentation object))
@@ -1869,7 +1870,9 @@ One column stays free for the cursor after the last character of a row."
                 (ui-focus (ui-app-root app) view)
                 (status app (if line (format nil "~A · line ~D" (file-namestring path) line)
                                 "Definition not found in the open buffer"))))
-            (status app "No recorded source for this item"))
+            (status app (if (generix.world:packaged-p)
+                            "Source unavailable. Check this generation and its working tree in World."
+                            "No recorded source for this item")))
       (file-error (e) (status app (princ-to-string e))))))
 
 (defun refresh-docs (app)
@@ -2191,6 +2194,10 @@ One column stays free for the cursor after the last character of a row."
                             (:snippet "Snippet restored")))))
 
 (defun remember-result (app job model)
+  (let ((entry (gethash job ev::*live-definitions*)))
+    (when entry
+      (setf generix.world::*latest-definition* entry)
+      (remhash job ev::*live-definitions*)))
   (unless (submission-buffer app)
     (shell-result app (getf model :value))
     (return-from remember-result))

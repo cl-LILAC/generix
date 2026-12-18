@@ -34,6 +34,7 @@
      (:file "brightness"         :pathname "lisp/brightness"         :depends-on ("async-jobs" "hostd-client"))
      ;; Protocols, audio/motion feedback, fault isolation, HAL ABI, framebuffer & Tier-1 engine
      (:file "protocol"           :pathname "lisp/protocol"           :depends-on ("package"))
+     (:file "world"              :pathname "lisp/world"              :depends-on ("protocol"))
      (:file "sound"              :pathname "lisp/sound"              :depends-on ("protocol"))
      (:file "motion"             :pathname "lisp/motion"             :depends-on ("protocol"))
      (:file "isolation"          :pathname "lisp/isolation"          :depends-on ("package"))
@@ -59,7 +60,7 @@
      (:file "ui-widgets"         :pathname "lisp/ui-widgets"         :depends-on ("image-codec" "ui-core"))
      (:file "ui-primitives"      :pathname "lisp/ui-primitives"      :depends-on ("ui-widgets"))
      (:file "apps"               :pathname "lisp/apps"               :depends-on ("worker" "ui-primitives"))
-     (:file "editor"             :pathname "lisp/editor"             :depends-on ("lisp-structural" "syntax-engine" "worker" "desktop-menu" "windows"))
+     (:file "editor"             :pathname "lisp/editor"             :depends-on ("lisp-structural" "syntax-engine" "world" "worker" "desktop-menu" "windows"))
      (:file "editor-view"        :pathname "lisp/editor-view"        :depends-on ("ui-core" "editor"))
      (:file "shell"              :pathname "lisp/shell"              :depends-on ("ui-widgets"))
      (:file "terminal"           :pathname "lisp/terminal"           :depends-on ("ui-core"))
@@ -73,10 +74,11 @@
      (:file "bar-widgets"        :pathname "lisp/bar-widgets"        :depends-on ("front-panel"))
      (:file "notifications"      :pathname "lisp/notifications"      :depends-on ("theme"))
      ;; Workbench core (evaluator, tour/inspector, handbook, studio shell) & Side2 Mission Control UI
-     (:file "workbench-eval"     :pathname "apps/workbench/workbench-eval"     :depends-on ("worker"))
+     (:file "workbench-eval"     :pathname "apps/workbench/workbench-eval"     :depends-on ("worker" "world"))
      (:file "workbench-tour"     :pathname "apps/workbench/workbench-tour"     :depends-on ("apps" "editor" "settings" "workbench-eval"))
      (:file "workbench-handbook" :pathname "apps/workbench/workbench-handbook" :depends-on ("ui-widgets"))
      (:file "workbench"          :pathname "apps/workbench/workbench"          :depends-on ("sound" "motion" "shell" "workbench-tour" "workbench-handbook"))
+     (:file "workbench-world"    :pathname "apps/workbench/workbench-world"    :depends-on ("workbench" "notifications" "async-jobs" "hostd-client"))
      (:file "side2-ui"           :pathname "apps/side2/side2-ui"               :depends-on ("json" "ui-widgets" "side2-actions" "notifications" "workbench-eval"))
      (:file "side2-ui-ext"       :pathname "apps/side2/side2-ui-ext"           :depends-on ("side2-ui"))
      (:file "side2-chat-ui"      :pathname "apps/side2/side2-chat-ui"          :depends-on ("side2-ui-ext"))
@@ -85,7 +87,7 @@
      ;; Plugins, Litho overlays & desktop session
      (:file "litho-overlays"     :pathname "lisp/litho-overlays"     :depends-on ("tier1" "theme" "windows" "front-panel"))
      (:file "plugins"            :pathname "lisp/plugins"            :depends-on ("workbench"))
-     (:file "session"            :pathname "lisp/session"            :depends-on ("brightness" "overview" "screenshot-overlay" "palette" "front-panel" "side2-ui" "side2-ui-ext" "side2-chat-ui" "side2-dialogs" "side2-workbench" "litho-overlays" "plugins"))
+     (:file "session"            :pathname "lisp/session"            :depends-on ("brightness" "overview" "screenshot-overlay" "palette" "front-panel" "side2-ui" "side2-ui-ext" "side2-chat-ui" "side2-dialogs" "side2-workbench" "workbench-world" "litho-overlays" "plugins"))
      (:file "session-chrome"     :pathname "lisp/session-chrome"     :depends-on ("bar-widgets" "session" "shader-hal" "shader-library"))
      (:file "session-input"      :pathname "lisp/session-input"      :depends-on ("session-chrome"))
      (:file "session-workspace"  :pathname "lisp/session-workspace"  :depends-on ("bar-widgets" "session" "session-chrome"))))))

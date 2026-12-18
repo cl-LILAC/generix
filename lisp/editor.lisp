@@ -36,6 +36,8 @@
 (defclass editor-buffer ()
   ((name         :initarg :name         :initform "*scratch*" :accessor buffer-name)
    (pathname     :initarg :pathname     :initform nil         :accessor buffer-pathname)
+   ;; An appending journal writer or a second editor may race a source buffer.
+   (world-source :initarg :world-source :initform nil :accessor %world-source)
    (lines        :initarg :lines                              :accessor buffer-lines)
    (cursor-line  :initarg :cursor-line  :initform 0           :accessor buffer-cursor-line)
    (cursor-col   :initarg :cursor-col   :initform 0           :accessor buffer-cursor-col)
@@ -205,7 +207,10 @@ its sound, and a pulse of the Front Panel's lambda light."
 (defun %repo-file-p (path)
   (when path
     (let* ((pstr (namestring path))
-           (asd (ignore-errors (asdf:system-source-directory :generix))))
+           (asd (ignore-errors
+                  (if (generix.world:packaged-p)
+                      (or (generix.world:working-root) (generix.world:generation-root))
+                      (asdf:system-source-directory :generix)))))
       (and asd (search (namestring asd) pstr)))))
 
 (defun %detect-buffer-syntax (name pathname lines)
@@ -233,6 +238,9 @@ its sound, and a pulse of the Front Panel's lambda light."
     (make-instance 'editor-buffer
                    :name name
                    :pathname pathname
+                   :world-source (when (and pathname (generix.world:packaged-p))
+                                   (let ((work (ignore-errors (generix.world:working-root))))
+                                     (and work (uiop:subpathp pathname work) (cons work text))))
                    :lines lines
                    :package-name pkg
                    :syntax (or syntax (%detect-buffer-syntax name pathname lines))
@@ -504,12 +512,24 @@ Returns a simple-vector of the displaced elements."
 
 (defun buffer-save (buf &optional new-path)
   "Write BUF to NEW-PATH or its visited file as UTF-8. Clear the dirty flag after success."
-  (let ((path (or new-path (buffer-pathname buf))))
+  (let ((path (or new-path (buffer-pathname buf)))
+        (state (%world-source buf)))
     (unless path
       (error "Buffer ~A has no file path; use :w <path>" (buffer-name buf)))
-    (with-open-file (out path :direction :output :if-exists :supersede :if-does-not-exist :create
-                              :external-format :utf-8)
-      (write-string (buffer-text buf) out))
+    (cond
+      ((and (generix.world:packaged-p)
+            (uiop:subpathp (merge-pathnames path) (generix.world:generation-root)))
+       (error "Read-only generation. Fork World, then reopen the definition."))
+      ((and state (equal (pathname path) (buffer-pathname buf)))
+       (let ((text (buffer-text buf)))
+         (generix.world::replace-source (car state) (enough-namestring path (car state))
+                                        (cdr state) text)
+         (setf (cdr state) text)))
+      (t
+       (with-open-file (out path :direction :output :if-exists :supersede :if-does-not-exist :create
+                                 :external-format :utf-8)
+         (write-string (buffer-text buf) out))
+       (setf (%world-source buf) nil)))
     (setf (buffer-pathname buf) (pathname path)
           (buffer-name buf) (file-namestring (pathname path))
           (buffer-modified-p buf) nil)
@@ -792,7 +812,8 @@ Returns a simple-vector of the displaced elements."
            (sources (or sources (ignore-errors (sb-introspect:find-definition-sources-by-name sym :generic-function))))
            (sources (or sources (ignore-errors (sb-introspect:find-definition-sources-by-name sym :class))))
            (src (first sources))
-           (path (and src (sb-introspect:definition-source-pathname src))))
+           (path (and src (generix.world:resolve-source
+                           (sb-introspect:definition-source-pathname src)))))
       (when (and path (probe-file path))
         (values path (symbol-name sym))))))
 
@@ -2144,6 +2165,8 @@ worker has taken it."
               (setf last-val (eval form)
                     pos next-pos)
               (when (>= pos len) (return))))
+          (let ((entry (generix.world::definition-candidate code pkg-name last-val)))
+            (when entry (setf generix.world::*latest-definition* entry)))
           (setf (editor-last-promoted-object app) last-val
                 (%editor-sandbox-state app) :promoted
                 (editor-status-message app) (format nil "PROMOTED LIVE [~A] => ~S"
