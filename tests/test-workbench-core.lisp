@@ -261,6 +261,10 @@
                        (eq buf (tour:lesson-buffer lesson))
                        (equal (ed:buffer-text buf) (tour:card-source card))))))
              (:functions
+              (check "A direct lesson submission refuses LIVE before creating a job"
+                (and (handler-case (progn (tour:submit-lesson-source lesson "(+ 1 2)" :live "CL-USER") nil)
+                       (error (e) (search "RUN SANDBOX" (princ-to-string e))))
+                     (null (ev::evaluator-current (tour:lesson-evaluator lesson)))))
               (result (tour:run-lesson lesson))
               (ed:buffer-replace-text buf "(not (null (fboundp 'square)))")
               (check "Sandbox Revert discards definitions and preserves edited source"

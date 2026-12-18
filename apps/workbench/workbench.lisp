@@ -2168,8 +2168,12 @@ One column stays free for the cursor after the last character of a row."
   "Submit the form at point or the whole buffer to the selected evaluation target."
   (when (active-job app) (status app "Evaluation in progress") (return-from workbench-evaluate nil))
   (let* ((b (code-buffer (workbench-code app))) (pkg (ed::%detect-buffer-package (ed:buffer-lines b)))
-         (lesson (find b (lessons app) :key (lambda (pair) (tour:lesson-buffer (cdr pair)))))
-         (owner (if lesson (tour:lesson-evaluator (cdr lesson)) (evaluator app))))
+         (lesson (buffer-lesson app b))
+         (refusal (and lesson (tour::target-refusal lesson (run-target app))))
+         (owner (if lesson (tour:lesson-evaluator lesson) (evaluator app))))
+    (when refusal
+      (status app refusal)
+      (return-from workbench-evaluate nil))
     (setf (ed:buffer-package-name b) pkg)
     (update-header app)
     (multiple-value-bind (text start end)
@@ -2178,7 +2182,7 @@ One column stays free for the cursor after the last character of a row."
           (:buffer (values (ed:buffer-text b) 0 (1- (length (ed:buffer-lines b))))))
       (if text
           (prog1 (start-job app (if lesson
-                                    (tour:submit-lesson-source (cdr lesson) text (run-target app) pkg)
+                                    (tour:submit-lesson-source lesson text (run-target app) pkg)
                                     (ev:submit-evaluation owner text :target (run-target app) :package pkg
                                                           :revision (ed:buffer-revision b)))
                             owner b end text)
