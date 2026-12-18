@@ -107,6 +107,16 @@
       (when quota-bound-p
         (setf (symbol-value quota-sym) prev-quota-check)))))
 
+(defun render-allocation-test (id)
+  (let ((node (find-id id)) (canvas (native-window-canvas *win*))
+        (theme (generix.theme:active-theme)) (root (ui-app-root *app*)))
+    (dotimes (i 8) (ui-render node canvas theme root))
+    (sb-ext:gc :full t)
+    (let ((before (sb-ext:get-bytes-consed)))
+      (dotimes (i 256) (ui-render node canvas theme root))
+      (let ((bytes (- (sb-ext:get-bytes-consed) before)))
+        (check (format nil "~A, 256 steady renders: ~D B" id bytes) (zerop bytes))))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Two zones under one header
 ;;; ---------------------------------------------------------------------------
@@ -891,10 +901,6 @@
                (equal "Synced" (sync-label))))
         (type-in-note "g")
         (check "Real Switchyard wording is recognized" (wb::conflict-message-p "Note modified elsewhere"))
-        (let ((entry (find (note-buffer) (wb::open-entries (wb::notes-model *app*)) :key #'wb::entry-buffer)))
-          (wb::accept-note-content *app* entry "# Plan C" "8")
-          (check "A late read cannot advance the base revision of a dirty note"
-            (and (equal "7" (wb::entry-revision entry)) (equal "g# Plan B" (ed:buffer-text (note-buffer))))))
         (sb-thread:with-mutex (*sw-lock*)
           (let ((note (assoc "plan" *sw-notes* :test #'equal)))
             (setf (third note) "# Plan C" (fourth note) 8)))
@@ -949,6 +955,90 @@
         ;; The incident and reload tests left desktop toasts on screen.
         (generix.notifications:dismiss-notification :all)
         (allocation-test "Idle Notes with three synced Switchyard notes open")))))
+
+(defun reload-note-tests ()
+  (open-note "Plan")
+  (let* ((entry (wb::current-note-entry *app*))
+         (base (wb::entry-revision entry))
+         (buffer (note-buffer))
+         (publishes (sw-count :publish))
+         (server "# Plan from another client"))
+    (flet ((advance (text)
+             (sb-thread:with-mutex (*sw-lock*)
+               (let ((note (assoc "plan" *sw-notes* :test #'equal)))
+                 (setf (third note) text)
+                 (incf (fourth note)))))
+           (reload-server ()
+             (click (find-id :reload-note))
+             (key #xfe20 1) (key #xff0d)))
+      (type-in-note "x")
+      (advance server)
+      (wb::refresh-notes *app*) (wait-for-notes)
+      (let ((draft (ed:buffer-text buffer)) (journal (wb::entry-journal entry)))
+        (check "A changed listing stops auto-sync and offers review or reload for this note"
+          (and (wb::entry-conflict-p entry) (showing-p :note-conflict)
+               (showing-p :reload-note) (showing-p :resolve-note)
+               (equal base (wb::entry-revision entry)) (= publishes (sw-count :publish))
+               (uiop:string-prefix-p "conflict" (uiop:read-file-string journal))))
+        (wb::accept-note-content *app* entry server (princ-to-string (fourth (sw-note "plan"))))
+        (check "A late read cannot advance the base revision of a dirty note"
+          (and (equal base (wb::entry-revision entry)) (equal draft (ed:buffer-text buffer))))
+        (generix.notifications:dismiss-notification :all)
+        (allocation-test "Idle Notes with conflict actions")
+        (render-allocation-test :note-conflict)
+        (click (find-id :reload-note))
+        (check "Reload asks for confirmation" (showing-p :confirm-note-reload))
+        (key #xff1b)
+        (check "Escape cancels reload without losing the journal"
+          (and (showing-p :reload-note) (not (showing-p :confirm-note-reload))
+               (equal draft (ed:buffer-text buffer)) (probe-file journal)))
+        (setf *sw-offline* t)
+        (reload-server) (wait-for-notes)
+        (setf *sw-offline* nil)
+        (check "A failed reload keeps the draft and both choices"
+          (and (wb::entry-conflict-p entry) (showing-p :reload-note) (showing-p :resolve-note)
+               (equal draft (ed:buffer-text buffer)) (probe-file journal)))
+        (let ((gate (sb-thread:make-semaphore)))
+          (setf *sw-gate* gate)
+          (unwind-protect (progn (reload-server) (open-note "Remote page"))
+            (sb-thread:signal-semaphore gate))
+          (wait-for-notes))
+        (check "Changing notes during reload leaves the original draft untouched"
+          (and (not (eq buffer (note-buffer))) (not (showing-p :note-conflict))
+               (equal draft (ed:buffer-text buffer)) (probe-file journal)))
+        (open-note "Plan")
+        (let ((gate (sb-thread:make-semaphore)))
+          (setf *sw-gate* gate)
+          (unwind-protect
+               (progn
+                 (reload-server)
+                 (check "Reload waits asynchronously with conflicting actions unavailable"
+                   (and (wb::notes-busy-p *app*) (not (showing-p :resolve-note))
+                        (not (showing-p :reload-note))))
+                 (type-in-note "y"))
+            (sb-thread:signal-semaphore gate))
+          (wait-for-notes))
+        (check "A delayed reload preserves newer edits"
+          (and (wb::entry-conflict-p entry) (not (equal draft (ed:buffer-text buffer)))
+               (search (ed:buffer-text buffer) (uiop:read-file-string journal))))
+        (click (find-id :resolve-note)) (wait-for-notes) (rail :notes)
+        (advance "# Latest plan")
+        (wb::refresh-notes *app*) (wait-for-notes)
+        (check "A newer listing revokes Keep Mine until the new revision is reviewed"
+          (and (null (wb::entry-reviewed-revision entry))
+               (equal "REVIEW REMOTE" (ui-label-text (find-id :resolve-note)))))
+        (reload-server) (wait-for-notes)
+        (incf *now* wb:*notes-max-sync-ms*) (pump 3)
+        (let ((rev (princ-to-string (fourth (sw-note "plan")))))
+          (check "Confirmed reload updates the same buffer, base and cache without publishing"
+            (and (eq buffer (note-buffer)) (equal "# Latest plan" (ed:buffer-text buffer))
+                 (equal rev (wb::entry-revision entry)) (equal rev (wb:page-revision (wb::entry-page entry)))
+                 (equal "# Latest plan" (wb::read-cached-note "plan" rev))
+                 (not (wb::entry-dirty-p entry)) (not (ed:buffer-modified-p buffer))
+                 (not (probe-file journal)) (null (wb::entry-journal entry))
+                 (null (wb::entry-first-dirty-ms entry)) (null (wb::entry-retry-ms entry))
+                 (not (showing-p :note-conflict)) (equal "Synced" (sync-label))
+                 (= publishes (sw-count :publish)))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Quick overlay, docking and reload
@@ -1058,6 +1148,64 @@
           (and (equal (concatenate 'string "pq" text) (sw-content "plan")) (null (files)))))
       (wb::open-notes *app*) (wait-for-notes))))
 
+(defun populate-rail ()
+  (loop for i from 1 to 30
+        do (wb:pin-workbench-item :note (format nil "daily-~D" i) :label (format nil "Day ~2,'0D" i)))
+  (wb:pin-workbench-item :note "plan" :label "Plan")
+  (pump 3))
+
+(defun rail-scroll-tests ()
+  ;; The preceding studio rebuild closed the notebook. Load the inventory
+  ;; before using a pin that identifies a page in it.
+  (wb:select-mode *app* :notes) (wait-for-notes)
+  (wb:select-mode *app* :code)
+  (populate-rail)
+  (let* ((root (ui-app-root *app*)) (rail (find-id :rail))
+         (first (find-id :rail-code)) (last (find-id '(:rail-pin "note:plan"))))
+    (flet ((in-view (button)
+             (and (>= (ui-y button) (ui-y rail))
+                  (<= (+ (ui-y button) (ui-h button))
+                      (+ (ui-y rail) (generix.ui::viewport-height rail))))))
+      (check "A long rail starts at the active mode and keeps the full width"
+        (and (= 112 (ui-w rail)) (in-view first) (not (in-view last)) (plusp (ui-h last))))
+      (at (+ (ui-x first) 6) (+ (ui-y first) 6))
+      (check "Wheel events over rail buttons reach the scroll view"
+        (and (window-handle-scroll *win* (session-engine *session*) 0 1 120)
+             (plusp (ui-scroll-y rail))))
+      (ui-focus root first)
+      (key #xff56)
+      (check "Page Down moves focus into the pins without opening a note"
+        (and (> (ui-scroll-y rail) (floor (ui-h rail) 2))
+             (typep (ui-focused-node root) 'wb::pin-button)
+             (in-view (ui-focused-node root)) (eq :code (mode))))
+      (key #xff57)
+      (check "End reaches the final pin" (and (eq last (ui-focused-node root)) (in-view last)))
+      (key #xff52) (key #xff09)
+      (check "Up and Tab navigate the scrolled pins" (eq last (ui-focused-node root)))
+      (ui-invalidate root :layout t) (pump 2)
+      (check "Layout changes preserve a manual scroll" (and (in-view last) (not (in-view first))))
+      (generix.notifications:dismiss-notification :all)
+      (allocation-test "Scrolled rail with 31 pins")
+      (render-allocation-test :rail)
+      (click last) (wait-for-notes)
+      (check "A scrolled pin opens its note and reveals the selected mode"
+        (and (eq :notes (mode)) (equal "plan" (wb:page-id (wb::entry-page (wb::current-note-entry *app*))))
+             (in-view (find-id :rail-notes))))
+      (setf (wb:rail-mode *app*) :slim) (pump 2)
+      (ui-focus root rail) (key #xff57)
+      (check "The slim rail also reaches the last pin without horizontal scrolling"
+        (and (= 40 (ui-w rail)) (in-view last) (zerop (ui-scroll-x rail))))
+      (key #xff50)
+      (check "Home returns to the first button"
+        (and (zerop (ui-scroll-y rail)) (eq first (ui-focused-node root)) (in-view first)))
+      (render-allocation-test :rail)
+      (key #xff57)
+      (setf (wb:rail-mode *app*) :hidden)
+      (key #x31 4)
+      (setf (wb:rail-mode *app*) :full) (pump 2)
+      (check "Restoring the rail reveals a mode selected while hidden"
+        (and (eq :code (mode)) (in-view first) (= 112 (ui-w rail)))))))
+
 (defun flush-test ()
   "Closing the window with an unsent edit hands it to the worker once more."
   (invoke-command 'wb:open-workbench-notes nil) (wait-for-notes)
@@ -1077,6 +1225,31 @@
   (loop repeat 6 do (pump) (sleep .02))
   (capture-session-png *session* path)
   (check (format nil "Captured headless wlroots output ~A" path) (probe-file path)))
+
+(defun capture-conflict-and-pins ()
+  "GENERIX_WORKBENCH_CAPTURE=polish runs just these mock-notebook captures."
+  (populate-rail)
+  (wb:select-mode *app* :notes) (wait-for-notes)
+  (wb::visit-note *app* (ui-object (note-row "Plan"))) (wait-for-notes)
+  (ed:buffer-replace-text (note-buffer)
+                          (format nil "# Plan~%~%Friday review~%~%- [x] Check the draft~%- [ ] Share the agenda"))
+  (wb::edited (note-view))
+  (sb-thread:with-mutex (*sw-lock*)
+    (let ((plan (assoc "plan" *sw-notes* :test #'equal)))
+      (setf (third plan) "# Revised plan")
+      (incf (fourth plan))))
+  (wb::refresh-notes *app*) (wait-for-notes)
+  (save-capture "build/workbench-conflict-pins-top.png")
+  (ui-handle-scroll (find-id :rail) 0 2000 0)
+  (save-capture "build/workbench-conflict-pins-down.png")
+  (generix.theme:switch-theme :motif-parchment)
+  (wb::confirm-note-reload *app*)
+  (save-capture "build/workbench-reload-parchment.png")
+  (ui-handle-key (find-id :confirm-note-reload) 0 #xff1b 0 1)
+  (wb::resolve-current-note *app*) (wait-for-notes)
+  (wb:select-mode *app* :notes)
+  (generix.theme:switch-theme :litho-stone)
+  (save-capture "build/workbench-keep-mine-litho.png"))
 
 (defun capture-demo ()
   ;; Code, docked: a stopped calculation has opened the drawer on the Debugger.
@@ -1152,11 +1325,12 @@ Edited here, in the Workbench. Nothing was sent while I typed.
              (check (if capture "Headless Workbench opened" "Super+e opens the Workbench singleton")
                (and (typep *app* 'wb:workbench-app) (eq *win* (invoke-command 'open-workbench nil))))
              (pump 4)
-             (if capture (capture-demo)
+             (if capture (if (equal capture "polish") (capture-conflict-and-pins) (capture-demo))
                  (progn (allocation-test) (studio-tests) (navigation-tests) (code-tests)
                         (debugger-timeout-test) (restart-tests :sandbox) (restart-tests :live) (edit-during-stop) (scroll-test)
                         (docs-tests) (new-tour-tests) (lifecycle-tests) (repl-tests)
-                        (file-write-tests) (notebook-tests) (sync-tests) (outbox-tests) (overlay-tests)))
+                        (file-write-tests) (notebook-tests) (sync-tests) (reload-note-tests)
+                        (outbox-tests) (overlay-tests) (rail-scroll-tests)))
              (let ((job (wb::active-job *app*)))
                (if capture
                    (window-close-request *win* (session-engine *session*))
@@ -1169,6 +1343,7 @@ Edited here, in the Workbench. Nothing was sent while I typed.
 (with-checks ("Workbench UI")
   (with-temp-dir (dir "workbench-f3-")
     (let* ((wb:*workbench-state-path* (merge-pathnames "test-workbench-state.sexp" dir))
+           (wb:*workbench-pins-path* (merge-pathnames "test-workbench-pins.sexp" dir))
            (wb:*notes-dir* dir)
            (wb:*notes-outbox-dir* (merge-pathnames "outbox/" dir))
            (wb::*notes-cache-dir* (merge-pathnames "cache/" dir))

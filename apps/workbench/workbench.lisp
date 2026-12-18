@@ -500,8 +500,8 @@ primary and secondary so MODE becomes primary while keeping the split open."
               (generix.jewel:jewel-bevel canvas x y w h (bevel-ramp-base ramp) (bevel-ramp-hi ramp)
                                          (bevel-ramp-lo ramp) :bevel 2 :sunken-p pressed
                                          :accent-top-rgba accent)
-              (canvas-fill-bevel-rect canvas x y w h (bevel-ramp-base ramp) (bevel-ramp-hi ramp)
-                                      (bevel-ramp-lo ramp) :sunken-p pressed))))
+              (paint-bevel canvas x y w h (bevel-ramp-base ramp) (bevel-ramp-hi ramp)
+                           (bevel-ramp-lo ramp) :sunken-p pressed))))
     (if slim
         (unless (draw-workbench-icon canvas (rail-button-icon node)
                                      (+ x (max 2 (floor (- w +rail-icon-size+) 2)))
@@ -549,7 +549,83 @@ primary and secondary so MODE becomes primary while keeping the split open."
               (canvas-fill-rect canvas x (+ y h -2) w 2 (mode-accent-rgba (workbench-mode app) theme)))))))
   (call-next-method))
 
-(defclass mode-rail (ui-vstack) () (:default-initargs :min-w 112 :gap 4 :padding 6))
+;;; The rail owns the viewport. Its stack keeps the full height of every
+;;; button, including pins below the fold, but never scrolls horizontally.
+(defclass rail-items (ui-vstack) () (:default-initargs :gap 4 :padding 2))
+(defmethod ui-measure ((items rail-items) w h)
+  (multiple-value-bind (width height) (call-next-method)
+    (values (min w width) height)))
+
+(defmethod ui-layout ((items rail-items) x y w h)
+  ;; Keep the original side margins when the scrollbar is hidden.
+  (let ((inset (if (= w (ui-w (ui-parent items))) 4 0)))
+    (call-next-method items (+ x inset) y (max 0 (- w (* 2 inset))) h)))
+
+(defclass mode-rail (ui-scroll-view)
+  ((app :initarg :app :reader rail-app)
+   (last-mode :initform nil :accessor rail-last-mode)
+   (last-height :initform 0 :accessor rail-last-height))
+  (:default-initargs :min-w 112 :auto-hide-p t))
+
+(defmethod ui-measure ((rail mode-rail) w h)
+  ;; Preserve the old 6px margins in the preferred width. Let the scrollbar
+  ;; use the spare space rather than widening the rail when pins are added.
+  (values (+ 8 (ui-measure (first (ui-children rail)) w h)) (ui-min-h rail)))
+
+(defun reveal-rail-button (rail button)
+  (let* ((top (- (ui-y button) (ui-y rail)))
+         (bottom (+ top (ui-h button)))
+         (height (generix.ui::viewport-height rail)))
+    (cond ((minusp top) (ui-scroll-to rail :y (+ (ui-scroll-y rail) top)))
+          ((> bottom height) (ui-scroll-to rail :y (+ (ui-scroll-y rail) (- bottom height)))))))
+
+(defmethod ui-layout :after ((rail mode-rail) x y w h)
+  (declare (ignore x y w))
+  ;; Reveal on navigation or resize only. An unrelated layout (e.g. the
+  ;; Notes countdown) must leave a manually scrolled pin list alone.
+  (let* ((app (rail-app rail))
+         (mode (workbench-mode app))
+         (focus (ui-focused-node (ui-app-root app)))
+         (items (first (ui-children rail))))
+    (unless (and (eq mode (rail-last-mode rail)) (= h (rail-last-height rail)))
+      (setf (rail-last-mode rail) mode (rail-last-height rail) h)
+      (let ((button (if (and focus (eq items (ui-parent focus))) focus
+                        (third (gethash (find-workbench-mode mode) (extension-views app))))))
+        (when button (reveal-rail-button rail button))))))
+
+(defmethod ui-handle-key ((rail mode-rail) kc ks mods state)
+  (declare (ignore kc))
+  (when (and (= state 1) (zerop (logand mods #x4d))
+             (member ks '(#xff50 #xff52 #xff54 #xff55 #xff56 #xff57)))
+    ;; Home/End and the arrow and page keys move focus, never activate a pin.
+    (let* ((root (ui-root-of rail))
+           (focus (or (ui-focused-node root) rail))
+           (up (member ks '(#xff52 #xff55)))
+           (height (generix.ui::viewport-height rail))
+           (target (case ks
+                     (#xff50 most-negative-fixnum)
+                     (#xff57 most-positive-fixnum)
+                     (#xff55 (- (ui-y focus) height))
+                     (#xff56 (+ (ui-y focus) height))
+                     (#xff52 (1- (ui-y focus)))
+                     (#xff54 (1+ (ui-y focus)))))
+           (choice nil))
+      (dolist (item (ui-children (first (ui-children rail))))
+        (when (and (ui-focusable-p item) (ui-visible-p item) (ui-enabled-p item))
+          (when (or (not choice) (not up) (<= (ui-y item) target))
+            (setf choice item))
+          (when (and (not up) (>= (ui-y item) target)) (return))))
+      (when choice
+        (ui-focus root choice)
+        (case ks
+          (#xff50 (ui-scroll-to rail :y 0))
+          (#xff57 (ui-scroll-to rail :y (ui-h (first (ui-children rail)))))
+          ((#xff55 #xff56)
+           (ui-scroll-to rail :y (+ (ui-scroll-y rail) (if up (- height) height)))
+           (reveal-rail-button rail choice))
+          (otherwise (reveal-rail-button rail choice)))
+        t))))
+
 (defmethod ui-render ((node mode-rail) canvas theme root)
   (let ((x (ui-draw-x node root)) (y (ui-draw-y node root))
         (w (ui-w node)) (h (ui-h node)))
@@ -559,8 +635,8 @@ primary and secondary so MODE becomes primary while keeping the split open."
           (when (> w 1)
             (canvas-fill-rect canvas (+ x w -1) y 1 h (theme-hairline theme))))
         (let ((ramp (theme-chrome-ramp theme)))
-          (canvas-fill-bevel-rect canvas x y w h
-                                  (bevel-ramp-base ramp) (bevel-ramp-hi ramp) (bevel-ramp-lo ramp) :sunken-p t))))
+          (paint-bevel canvas x y w h
+                       (bevel-ramp-base ramp) (bevel-ramp-hi ramp) (bevel-ramp-lo ramp) :sunken-p t))))
   (call-next-method))
 
 ;;; Rail toggle button: left-click toggles Hide/Show; right-click cycles Full -> Slim -> Hidden.
@@ -689,7 +765,8 @@ primary and secondary so MODE becomes primary while keeping the split open."
     (unless (eq mode :hidden)
       (setf (gethash app *rail-last-visible*) mode))
     (when rail
-      (setf (ui-min-w rail) (if (eq mode :slim) 40 112)
+      (setf (rail-last-mode rail) nil
+            (ui-min-w rail) (if (eq mode :slim) 40 112)
             (ui-visible-p rail) (not (eq mode :hidden)))
       (ui-repair-root root)
       (unless (ui-focused-node root) (focus-workspace app))
@@ -1929,6 +2006,8 @@ One column stays free for the cursor after the last character of a row."
 (defmethod (setf ui-selected-index) :after (index (deck mode-deck))
   (unless *suppress-deck-hooks*
     (let* ((app (deck-app deck)) (spec (nth index (published-modes app))))
+      ;; A shortcut can select the current mode again from below the fold.
+      (setf (rail-last-mode (widget app :rail)) nil)
       (setf (ui-selected-index (widget app :actions)) index)
       (unless (eq :docs (extension-id spec)) (setf (docs-change-test app) nil))
       (call-extension spec (extension-on-enter spec) app)
@@ -2723,6 +2802,10 @@ When SWITCH-MODE-P is true, switches to :SIDE2 mode first if registered."
                       :test #'string-equal :key #'extension-key-chord)))
       (when spec (select-mode app (extension-id spec)) (return-from app-handle-key t))))
   (multiple-value-prog1 (call-next-method)
+    (when (and (= state 1) (member ks '(#xff09 #xfe20)))
+      (let ((focus (ui-focused-node (ui-app-root app))))
+        (when (and focus (eq (ui-parent focus) (widget app :rail-items)))
+          (reveal-rail-button (widget app :rail) focus))))
     (when (workbench-split-open-p app)
       (let ((slot (%split-slot-of-node app (ui-focused-node (ui-app-root app)))))
         (when slot (%set-focused-split app slot))))))
@@ -2853,7 +2936,7 @@ When SWITCH-MODE-P is true, switches to :SIDE2 mode first if registered."
       (ui-rebuild-children center (mapcar #'first views))
       (ui-rebuild-children right (mapcar #'first drawer-views))
       (ui-rebuild-children
-       (widget app :rail)
+       (widget app :rail-items)
        (append
         (when (find-class 'rail-section-label nil)
           (list (make-instance 'rail-section-label :app app :text "WORKBENCH")))
@@ -2893,7 +2976,10 @@ When SWITCH-MODE-P is true, switches to :SIDE2 mode first if registered."
 
 (defun refresh-workbench-extensions ()
   "Reconcile the retained trees of open and stowed Workbenches on the UI thread."
-  (maphash (lambda (app ignored) (declare (ignore ignored)) (refresh-one-workbench app))
+  ;; ENSURE-STUDIO upgrades pre-scroll Workbenches after the reload finishes.
+  (maphash (lambda (app ignored)
+             (declare (ignore ignored))
+             (when (widget app :rail-items) (refresh-one-workbench app)))
            *live-workbenches*))
 
 (let ((*registering-builtins* t))
@@ -3003,7 +3089,8 @@ When SWITCH-MODE-P is true, switches to :SIDE2 mode first if registered."
                                      :orientation :horizontal :collapsed-p t :min-w 240 :weight 1
                                      :children (list primary-frame secondary-frame)))
            (inner (control app 'drawer-split :inner :app app :weight 1 :children (list workspace-split right)))
-           (rail (control app 'mode-rail :rail))
+           (rail (control app 'mode-rail :rail :app app
+                          :children (list (control app 'rail-items :rail-items))))
            (actions
              (control app 'deck :actions :children
                (list (bar :code (button "EVAL FORM" (lambda () (workbench-evaluate app :form)) :id :eval-form
@@ -3131,7 +3218,7 @@ A live reload calls this for a window that was laid out by an earlier version."
     app))
 
 (defun ensure-studio (app)
-  (unless (widget app :file-status) (upgrade-studio app)))
+  (unless (widget app :rail-items) (upgrade-studio app)))
 
 (defun workbench-sync (app snapshots)
   "UI thread only. Unchanged and parked jobs leave the retained tree untouched."
