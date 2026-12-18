@@ -54,6 +54,8 @@
        (flet ((idle-step () (side2-wait-events backend 0) (side2-poll)))
          (dotimes (i 64) (idle-step))
          (sb-ext:gc :full t)
+         ;; Finish any unrelated compiler finalizers before the process-wide count.
+         (when (fboundp 'sb-impl::run-pending-finalizers) (sb-impl::run-pending-finalizers))
          (let ((start (sb-ext:get-bytes-consed)))
            (dotimes (i 4096) (idle-step))
            (let ((bytes (- (sb-ext:get-bytes-consed) start)))

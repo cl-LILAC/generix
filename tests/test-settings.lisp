@@ -413,6 +413,8 @@ open(sys.argv[2], 'wb').write(png)"
   (let ((paints (ui-paint-count *root*)) (uploads (ui-upload-count *root*))
         (layouts (ui-layout-count *root*)))
     (sb-ext:gc :full t)
+    ;; GET-BYTES-CONSED also counts SBCL's compiler and stream finalizers.
+    (when (fboundp 'sb-impl::run-pending-finalizers) (sb-impl::run-pending-finalizers))
     (let ((before (sb-ext:get-bytes-consed)))
       (pump 4096 0)
       (let ((bytes (- (sb-ext:get-bytes-consed) before)))
