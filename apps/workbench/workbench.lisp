@@ -1691,7 +1691,8 @@ One column stays free for the cursor after the last character of a row."
 (defun open-document (app path)
   (let ((true (truename path)))
     (record-recent-file app true)
-    (select-buffer app (read-document app true))))
+    (let ((buffer (read-document app true)))
+      (values (select-buffer app buffer) buffer))))
 
 (defun %presentation-chip-ptype (object &key target)
   "Choose a semantic presentation-type keyword for left-bar chip coloring."
@@ -2589,17 +2590,22 @@ One column stays free for the cursor after the last character of a row."
     win))
 
 (defun open-file-at-line (app path &optional line)
-  "Open PATH in APP's Editor mode and optionally jump to 1-based LINE."
-  (open-document app path)
-  (let* ((view (workbench-code app)) (b (code-buffer view)))
+  "Open PATH in its owning view and optionally jump to 1-based LINE.
+Return T and the displayed buffer. An existing local note stays in Notes."
+  (let* ((b (nth-value 1 (open-document app path)))
+         (view (ecase (workbench-mode app)
+                 (:code (workbench-code app))
+                 (:notes (widget app :note-view)))))
+    (unless (eq b (code-buffer view))
+      (error "Document selection changed while opening ~A" path))
     (when (and (integerp line) (plusp line))
       (setf (ed:buffer-cursor-line b) (max 0 (min (1- (length (ed:buffer-lines b))) (1- line)))
             (ed:buffer-cursor-col b) 0))
     (reveal-cursor view)
     (ui-focus (ui-app-root app) view)
-    (status app (if line (format nil "Opened ~A:~D" (file-namestring path) line)
-                    (format nil "Opened ~A" (file-namestring path)))))
-  t)
+    (status app (if line (format nil "Opened ~A:~D" (file-namestring path) (1+ (ed:buffer-cursor-line b)))
+                    (format nil "Opened ~A" (file-namestring path))))
+    (values t b)))
 
 (defun %workbench-mounted-side2-mc (app)
   "Return the embedded Side2 MISSION-CONTROL-APP mounted in Workbench APP, or NIL."
