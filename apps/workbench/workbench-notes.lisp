@@ -132,7 +132,12 @@ SilverBullet space lays them out. Symbolic links and hidden folders are skipped.
                 (lambda (path)
                   (let ((mode (sb-posix:stat-mode (sb-posix:lstat path))))
                     (cond ((hidden-note-name-p (file-namestring path)))
-                          ((sb-posix:s-isdir mode) (visit (uiop:ensure-directory-pathname path)))
+                          ;; MAP-DIRECTORY hands us a file pathname. Preserve
+                          ;; literal punctuation when moving its last component
+                          ;; into the directory, including brackets and stars.
+                          ((sb-posix:s-isdir mode)
+                           (visit (sb-ext:parse-native-namestring
+                                   (concatenate 'string (sb-ext:native-namestring path) "/"))))
                           ((and (sb-posix:s-isreg mode) (equal "md" (pathname-type path))
                                 (note-path-under-root-p path))
                            (let ((id (local-note-id path root)))
