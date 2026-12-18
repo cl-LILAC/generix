@@ -351,6 +351,8 @@
                            "Preserve the existing default. A new channel starts with its first release. The receiver chooses when to install and try it."))
              (if checkout "Build and publish" "Publish archive")
              (lambda ()
+               (unless (and (eq reg (registry app)) (equal ch (field app :channel (channel app))))
+                 (error "Publication destination changed. Review the registry and channel again."))
                (start app (format nil "Publish ~A" id)
                       (lambda () (send-desktop reg ch id digest paths))
                       (lambda (res)

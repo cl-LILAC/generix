@@ -257,7 +257,22 @@
            (apply-read app (list :read (incf (read-seq app)) :config (config)))
            (assert (and (equal "a" (registry-name app)) (null (retry-registry app))
                         (not (problem-p app)) (registry-status app)
-                        (equal calls '("new" "new" "old" nil)))))
+                        (equal calls '("new" "new" "old" nil))))
+           ;; The browser's destination controls remain visible beside a plan.
+           (setf rows (list a b) (registries app) (config))
+           (start-transfer app "local-008")
+           (let ((root (ui-app-root app)))
+             (funcall (generix.ui::button-on-click (ui-find-node root :publish)))
+             (assert (pending-plan app))
+             (funcall (generix.ui::button-on-click (ui-find-node root :herb-registry)))
+             (assert (and (null (pending-plan app)) (equal "b" (registry-name app))))
+             (funcall (generix.ui::button-on-click (ui-find-node root :publish)))
+             (assert (pending-plan app))
+             (setf (ui-value (ui-find-node root :channel)) "other/channel")
+             ;; Even if validation regresses, START cannot launch real work.
+             (let ((world::*pending-job* '("Fixture")))
+               (assert (handler-case (progn (accept-plan app (pending-plan app)) nil)
+                         (error (e) (search "Publication destination changed" (princ-to-string e))))))))
       (win:app-window-closing app nil))))
 
 (defun epoch-session-test ()
