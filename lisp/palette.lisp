@@ -457,7 +457,7 @@ Results are cached for *PROJECT-FILES-CACHE-TTL-SEC* seconds unless FORCE is tru
                    :kind :cmd
                    :label (string-downcase (symbol-name cname))
                    :detail (format nil "~@[ (~A)~] ~A"
-                                   (command-keybinding-hint cd)
+                                   (where-is-chord cname :keymaps '(:global-wm) :arg nil)
                                    (command-documentation cd))
                    :object cd
                    :action-fn (lambda () (invoke-command cname nil))))))

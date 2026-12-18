@@ -589,7 +589,10 @@ using the active Motif/CDE theme tokens."
 
             (t
              (canvas-draw-text canvas "OBJECT INSPECTOR" ix by muted-fg :scale 1)
-             (canvas-draw-text canvas "Click any pill, or press Super+? to probe any window."
+             (canvas-draw-text canvas
+                               (format nil "Click any pill~@[, or press ~A to probe any window~]."
+                                       (where-is-chord 'generix.session:toggle-inspection-mode
+                                                       :keymaps '(:global-wm) :arg nil))
                                ix (+ by 20) well-fg :scale 1)
              (canvas-draw-text canvas (format nil "PROTOCOLS: ~D  COMMANDS: ~D  SETTINGS: ~D  WORKERS: ~D"
                                               (length (list-protocols))
@@ -610,7 +613,7 @@ using the active Motif/CDE theme tokens."
         (dolist (c cmds)
           (let* ((lbl (format nil "[~A (~A)]"
                               (command-name c)
-                              (or (command-keybinding-hint c) "-")))
+                              (or (where-is-chord (command-name c) :keymaps '(:global-wm) :arg nil) "-")))
                  (cw (+ (measure-text lbl :scale 1) 12)))
             (when (< (+ cx cw) (- w 8))
               (let* ((hl (equal hovered-label lbl))
