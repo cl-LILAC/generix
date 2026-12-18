@@ -298,10 +298,9 @@ GENERIX.SCREENSHOT-OVERLAY:*CAPTURE-OUTPUT-ID* identifies the requested monitor.
                             :on-pick (lambda (v ix iy r g b a)
                                        (declare (ignore v))
                                        (let ((sw (make-color-swatch r g b a ix iy)))
-                                         (copy-swatch-hex sw)
                                          (setf (ui-label-text (studio-status-label app))
-                                               (format nil "Picked & copied ~A (#x~8,'0X) at (~D,~D)"
-                                                       (swatch-hex sw) (swatch-argb32 sw) ix iy))))))
+                                               (format nil "~A (#x~8,'0X) at (~D,~D)"
+                                                       (swatch-copy-message sw) (swatch-argb32 sw) ix iy))))))
          (win-tbl (make-instance 'ui-table :id :studio-windows :headers '("Window" "Size")))
          (cap-tbl (make-instance 'ui-table :id :studio-captures :headers '("Session Captures")))
          (bar1 (make-instance 'ui-hstack :gap 4 :padding 4 :raised-p t
@@ -339,10 +338,10 @@ GENERIX.SCREENSHOT-OVERLAY:*CAPTURE-OUTPUT-ID* identifies the requested monitor.
                                      (let* ((shot (studio-current-shot app))
                                             (p (and shot (or (screenshot-saved-path shot) (studio-save-png app)))))
                                        (when p
-                                         (copy-text-to-clipboard (sb-ext:native-namestring p))
-                                         (ui-play-sound :click)
                                          (setf (ui-label-text (studio-status-label app))
-                                               (format nil "Copied path: ~A" (sb-ext:native-namestring p)))))))
+                                               (if (copy-text-to-clipboard (sb-ext:native-namestring p))
+                                                   (format nil "Copied path: ~A" (sb-ext:native-namestring p))
+                                                   "Copy failed — image path"))))))
                                  (action-btn "Viewer"
                                    (lambda ()
                                      (when (studio-current-shot app)

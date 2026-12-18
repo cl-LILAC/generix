@@ -2253,9 +2253,11 @@ that expects full child materialization (e.g., Workbench's NOTE-TABLE / DOCS-TAB
      (cond
        ((= button 272)
         (multiple-value-bind (in-p ix iy) (viewport-screen-to-image n x y)
-          (declare (ignore in-p))
           (case (viewport-mode n)
             (:eyedropper
+             ;; Crop and annotation drags use clamped coordinates. A margin
+             ;; press has no pixel to sample and must not trigger a copy.
+             (unless in-p (return-from ui-handle-pointer t))
              (multiple-value-bind (r g b a) (generix.image:image-pixel-rgba (viewport-image n) ix iy)
                (play-sound :click)
                (when (viewport-on-pick n) (funcall (viewport-on-pick n) n ix iy r g b a)))

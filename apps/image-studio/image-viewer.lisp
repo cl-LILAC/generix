@@ -154,6 +154,10 @@
             (display-swatch box) sw))
     sw))
 
+(defun viewer-copy-swatch (app)
+  (setf (ui-label-text (viewer-status-label app))
+        (swatch-copy-message (display-swatch (viewer-swatch-box app)))))
+
 (defmethod initialize-instance :after ((app image-viewer-app) &key image path directory)
   (let* ((vp (make-instance 'ui-image-viewport :id :viewer-viewport :weight 1 :loupe-p t
                             :on-hover (lambda (v ix iy r g b a)
@@ -189,12 +193,7 @@
                                     (action-btn "Inspect" (lambda () (inspect-target (viewport-image vp))))
                                     (action-btn "Splice" (lambda () (splice-target (viewport-image vp)))))))
          (swatch-btns (make-instance 'ui-hstack :gap 4 :padding 2
-                        :children (list (action-btn "Copy #HEX"
-                                          (lambda ()
-                                            (let ((sw (display-swatch (viewer-swatch-box app))))
-                                              (copy-swatch-hex sw)
-                                              (setf (ui-label-text (viewer-status-label app))
-                                                    (format nil "Copied ~A to clipboard" (swatch-hex sw))))))
+                        :children (list (action-btn "Copy #HEX" (lambda () (viewer-copy-swatch app)))
                                         (action-btn "Splice #x"
                                           (lambda () (splice-swatch-color (display-swatch (viewer-swatch-box app)))))
                                         (action-btn "Motif Ramp"
@@ -258,10 +257,7 @@
         (#x67 (viewer-toggle-grid app) (return-from generix.windows:app-handle-key t))
         (#x70 (viewer-toggle-loupe app) (return-from generix.windows:app-handle-key t))
         (#x65 (viewer-toggle-pick-mode app) (return-from generix.windows:app-handle-key t))
-        (#x63 (let ((sw (display-swatch (viewer-swatch-box app))))
-                (copy-swatch-hex sw)
-                (setf (ui-label-text (viewer-status-label app)) (format nil "Copied ~A" (swatch-hex sw))))
-         (return-from generix.windows:app-handle-key t))
+        (#x63 (viewer-copy-swatch app) (return-from generix.windows:app-handle-key t))
         (#x69 (inspect-target (viewport-image vp)) (return-from generix.windows:app-handle-key t))
         (#x73 (splice-target (viewport-image vp)) (return-from generix.windows:app-handle-key t)))))
   (call-next-method))
@@ -297,12 +293,12 @@ and any other app needing inline image preview with zoom/grid/loupe/eyedropper).
                                           (refresh-status (format nil "#~2,'0X~2,'0X~2,'0X (~D,~D)" r g b ix iy)))
                               :on-pick (lambda (v ix iy r g b a)
                                          (declare (ignore v))
-                                         (let ((sw (make-color-swatch r g b a ix iy)))
-                                           (copy-swatch-hex sw)
-                                           (refresh-status (format nil "Copied ~A" (swatch-hex sw)))
+                                         (let* ((sw (make-color-swatch r g b a ix iy))
+                                                (message (swatch-copy-message sw)))
+                                           (refresh-status message)
                                            (when on-status
-                                             (funcall on-status (format nil "Copied ~A (#x~8,'0X)"
-                                                                        (swatch-hex sw) (swatch-argb32 sw))))))
+                                             (funcall on-status (format nil "~A (#x~8,'0X)"
+                                                                        message (swatch-argb32 sw))))))
                               :on-change (lambda (v reason)
                                            (declare (ignore v reason))
                                            (refresh-status)))
