@@ -170,7 +170,83 @@ open(sys.argv[2], 'wb').write(png)"
            (and (eq :settings (settings-app-tab app)) (= 1 (ui-selected-index tabs))
                 (typep (named-widget :settings) 'ui-scroll-view)))))
 
+(defun private-display-tests (app)
+  ;; Keep other rows available to the input panel, replacing only the fixture.
+  (let* ((original (list-settings))
+         (generix.protocol::*settings* (make-hash-table :test #'eq))
+         (*auto-save-config-p* nil)
+         (name :lock-passphrase))
+    (dolist (desc original)
+      (unless (eq name (setting-name desc))
+        (setf (gethash (setting-name desc) generix.protocol::*settings*) desc)))
+    (generix.protocol::%register-setting name 'string "fixture-default" "" nil)
+    (generix.settings::write-studio-setting app name "fixture-live")
+    (generix.settings::refresh-settings app)
+    (let* ((desc (find-setting name))
+           (rows (generix.settings::studio-settings-rows app))
+           (row (find desc (ui-children rows) :key #'generix.settings::row-descriptor))
+           (body (make-instance 'generix.apps::item-list))
+           (entry (find desc (generix.palette::%discovery-items) :key #'generix.palette::palette-item-object)))
+      (flet ((masked (text)
+               (and (search "[redacted]" text) (not (search "fixture-" text)))))
+        (check "Display masking preserves trusted values and ordinary setting displays"
+               (and (sensitive-setting-p desc) (sensitive-setting-p name)
+                    (masked (setting-display-value name)) (masked (setting-display-value desc :default-p t))
+                    (equal "fixture-live" (setting-value name)) (equal "fixture-default" (setting-default-value desc))
+                    (not (sensitive-setting-p :window-gap))
+                    (eql (setting-value :window-gap) (setting-display-value :window-gap))))
+        (check "Setting type errors withhold the rejected value"
+               (handler-case (progn (setf (setting-value name) '("fixture-invalid")) nil)
+                 (error (e) (masked (princ-to-string e)))))
+        (check "Settings masks the status and live summary"
+               (and (masked (settings-app-status app))
+                    (masked (ui-label-text (generix.settings::row-summary row)))))
+        (check "Meta-Run and the Document Examiner mask the setting"
+               (and (masked (generix.palette::palette-item-detail entry))
+                    (masked (first (find desc (generix.apps::examiner-items :settings) :key #'second)))))
+        (check "Presentation, pointer and hover fallback labels mask the setting"
+               (and (masked (nth-value 1 (present-object desc)))
+                    (masked (generix.theme:describe-pointer-actions desc))
+                    (masked (generix.litho-overlays::%describe-peek-detail desc nil))))
+        (generix.apps::render-inspection desc body)
+        (check "Inspector hides both live and default values"
+               (masked (second (generix.apps::list-model body))))))))
+
+(defun private-export-tests (dir)
+  (let* ((generix.protocol::*settings* (make-hash-table :test #'eq))
+         (generix.protocol::*keymaps* (make-hash-table :test #'eq))
+         (*auto-save-config-p* nil)
+         (*active-session* nil)
+         (path (merge-pathnames "private/settings.lisp" dir))
+         (folder (uiop:pathname-directory-pathname path)))
+    (generix.protocol::%register-setting :lock-passphrase 'string "" "" nil)
+    (setf (setting-value :lock-passphrase) "fixture-live")
+    (flet ((mode (file) (logand #o777 (sb-posix:stat-mode (sb-posix:stat file)))))
+      (export-user-config path)
+      (check "New generated settings are owner-only" (= #o600 (mode path)))
+      (sb-posix:chmod path #o644)
+      (let ((old (sb-posix:stat-ino (sb-posix:stat path))))
+        (export-user-config path)
+        (check "Replacement uses a new owner-only file"
+               (and (= #o600 (mode path)) (/= old (sb-posix:stat-ino (sb-posix:stat path))))))
+      (let ((saved (uiop:read-file-string path)) (private nil))
+        (catch 'abandon
+          (generix.settings::call-with-private-config path
+            (lambda (stream)
+              (let ((others (remove "settings.lisp" (uiop:directory-files folder) :key #'file-namestring :test #'string=)))
+                (setf private (and (= 1 (length others)) (= #o600 (mode (first others))))))
+              (write-line "partial" stream)
+              (throw 'abandon nil))))
+        (check "An interrupted save starts private and leaves only the prior export"
+               (and private (= 1 (length (uiop:directory-files folder)))
+                    (equal saved (uiop:read-file-string path)))))
+      (setf (setting-value :lock-passphrase) "")
+      (check "The trusted loader restores the original string"
+             (and (load-user-config path) (equal "fixture-live" (setting-value :lock-passphrase)))))))
+
 (defun setting-tests (app)
+  (private-display-tests app)
+  (generix.settings::refresh-settings app)
   (choose-option :active-theme :motif-broica)
   (check "Theme radio changes the live Motif theme"
          (eq :motif-broica (generix.theme:theme-name (generix.theme:active-theme))))
@@ -399,6 +475,7 @@ open(sys.argv[2], 'wb').write(png)"
        (progn
          (sb-posix:unsetenv "XDG_CONFIG_HOME")
          (setf (uiop:getenv "HOME") (namestring temporary))
+         (private-export-tests temporary)
          (run-settings-tests))
     (setf (uiop:getenv "HOME") home)
     (when config (setf (uiop:getenv "XDG_CONFIG_HOME") config))
