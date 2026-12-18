@@ -233,7 +233,9 @@ inline `code`, *italic* emphasis, and full decoded link URLs."
 ;;; ---------------------------------------------------------------------------
 
 (defclass firebase-hn-backend ()
-  ((timeout :initarg :timeout :initform 10 :reader backend-timeout)
+  ((json-reader :initarg :json-reader :initform nil :reader backend-json-reader
+                :documentation "Optional function of URL returning parsed JSON in place of curl.")
+   (timeout :initarg :timeout :initform 10 :reader backend-timeout)
    (firebase-base :initarg :firebase-base
                   :initform "https://hacker-news.firebaseio.com/v0"
                   :reader backend-firebase-base)
@@ -244,6 +246,8 @@ inline `code`, *italic* emphasis, and full decoded link URLs."
 
 (defun %hn-http-get-json (backend url)
   "Fetch URL with bounded curl (strict argument list, no shell) and parse JSON."
+  (when (backend-json-reader backend)
+    (return-from %hn-http-get-json (funcall (backend-json-reader backend) url)))
   (let ((timeout (max 2 (backend-timeout backend))))
     (multiple-value-bind (stdout stderr exit-code)
         (async:run-bounded-command
@@ -412,18 +416,25 @@ inline `code`, *italic* emphasis, and full decoded link URLs."
                                               (1+ depth) max-depth max-count acc))))))
 
 (defun %firebase-fetch-comments-rec (backend kid-ids story-id story-author depth max-depth max-count acc)
-  (when (and kid-ids (<= depth max-depth) (< (length acc) max-count))
-    (dolist (kid kid-ids)
-      (when (>= (length acc) max-count) (return))
-      (let* ((url (format nil "~A/item/~A.json" (backend-firebase-base backend) kid))
-             (rec (ignore-errors (%hn-http-get-json backend url)))
-             (item (%firebase-record-to-item rec :story-id story-id :depth depth
-                                                 :story-author story-author)))
-        (when (typep item 'hn-comment)
-          (unless (and (comment-deleted-p item) (null (comment-kids item)))
+  "Collect usable replies in ACC and return the first fetch failure, if any."
+  (let ((failure nil))
+    (when (and kid-ids (<= depth max-depth))
+      (dolist (kid kid-ids)
+        (when (>= (length acc) max-count) (return))
+        (let* ((url (format nil "~A/item/~A.json" (backend-firebase-base backend) kid))
+               (rec (handler-case (%hn-http-get-json backend url)
+                      (error (e) (unless failure (setf failure e)) nil)))
+               (item (%firebase-record-to-item rec :story-id story-id :depth depth
+                                                   :story-author story-author)))
+          ;; Deleted leaves and JSON null have no visible row. A failed
+          ;; request also has no row, but cannot prove the thread is empty.
+          (when (and (typep item 'hn-comment)
+                     (not (and (comment-deleted-p item) (null (comment-kids item)))))
             (vector-push-extend item acc)
-            (%firebase-fetch-comments-rec backend (comment-kids item) story-id story-author
-                                          (1+ depth) max-depth max-count acc)))))))
+            (let ((nested (%firebase-fetch-comments-rec backend (comment-kids item) story-id story-author
+                                                        (1+ depth) max-depth max-count acc)))
+              (unless failure (setf failure nested)))))))
+    failure))
 
 (defmethod hn-fetch-comments ((backend firebase-hn-backend) story &key (max-depth 8) (max-count 120))
   (let* ((sid (if (typep story 'hn-story) (story-id story) story))
@@ -435,19 +446,25 @@ inline `code`, *italic* emphasis, and full decoded link URLs."
               (let* ((url (format nil "~A/items/~A" (backend-algolia-base backend) sid))
                      (data (%hn-http-get-json backend url))
                      (children (and (hash-table-p data) (json:json-field data "children"))))
-                (when (and (typep story 'hn-story)
-                           (zerop (length (story-text story)))
-                           (stringp (json:json-field data "text")))
-                  (setf (story-text story) (hn-decode-html (json:json-field data "text"))))
-                (when (vectorp children)
+                (when (and (typep children 'simple-vector)
+                           (eql sid (%parse-int-id (json:json-field data "id"))))
                   (%flatten-algolia-children children sid author sid 0 max-depth max-count acc)
+                  (when (and (typep story 'hn-story)
+                             (zerop (length (story-text story)))
+                             (stringp (json:json-field data "text")))
+                    (setf (story-text story) (hn-decode-html (json:json-field data "text"))))
                   t)))))
       (unless algolia-ok
+        ;; Never mix a partially decoded Algolia response with Firebase.
+        (setf (fill-pointer acc) 0)
         (let ((kids (when (typep story 'hn-story) (story-kids story))))
           (unless kids
-            (let ((fresh (ignore-errors (hn-fetch-item backend sid))))
-              (when (typep fresh 'hn-story) (setf kids (story-kids fresh)))))
-          (%firebase-fetch-comments-rec backend kids sid author 0 max-depth max-count acc)))
+            (let ((fresh (hn-fetch-item backend sid)))
+              (unless (and (typep fresh 'hn-story) (eql sid (story-id fresh)))
+                (error "No discussion found for story ~A" sid))
+              (setf kids (story-kids fresh))))
+          (let ((failure (%firebase-fetch-comments-rec backend kids sid author 0 max-depth max-count acc)))
+            (when (and failure (zerop (length acc))) (error failure)))))
       (coerce acc 'list))))
 
 (defmethod hn-search ((backend firebase-hn-backend) query &key (limit 30))
