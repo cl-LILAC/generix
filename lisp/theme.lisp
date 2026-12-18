@@ -1369,7 +1369,7 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
            (eq (setting-value :active-theme) (theme-name *active-theme*)))
   (setf (theme-backdrop-pattern *active-theme*) (setting-value :backdrop-pattern)))
 
-;; Live observable desktop settings wired into Settings Studio & ~/.config/generix/config.lisp!
+;; Live observable desktop settings persisted by Studio in generix/settings.lisp.
 (define-setting :active-theme
   (member :motif-crimson :motif-indigo :motif-obsidian :motif-broica :motif-parchment
           :genera-beos :amiga-wb3
