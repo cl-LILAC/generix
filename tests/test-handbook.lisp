@@ -247,7 +247,12 @@
       (layout)
       (click :reader-toggle)
       (click :reader-volumes)
+      (run-check "All volumes leaves focus on a visible shelf button in a narrow tile"
+        (and (ui-focused-node root) (typep (ui-focused-node root) 'ui-button)
+             (member (ui-focused-node root) (ui-children (node :reader-list)))))
       (click '(:volume "build"))
+      (run-check "A replacement chapter list receives focus from its volume"
+        (eq (ui-focused-node root) (node '(:page "keys"))))
       (click '(:page "keys"))
       (run-check "Choosing a chapter on a narrow tile returns keyboard focus to the reading pane"
         (and (eq (ui-focused-node root) (hb::reading-pane reader))
@@ -256,6 +261,12 @@
       (click :reader-toggle)
       (click :reader-toggle)
       (run-check "Closing narrow Contents restores keyboard navigation"
+        (eq (ui-focused-node root) (hb::reading-pane reader)))
+      (setf (hb::contents-mode reader) :auto)
+      (ui-layout reader 0 0 1350 640)
+      (ui-focus root (node '(:page "keys")))
+      (layout)
+      (run-check "A split which hides the focused chapter list returns the keyboard to the article"
         (eq (ui-focused-node root) (hb::reading-pane reader)))
       (setf (ui-value (node :reader-query)) "keep this")
       (use-old-controls)
@@ -322,9 +333,21 @@
       (run-check "Only the current volume's chapters appear in Contents"
         (and (ui-visible-p (node :reader-volumes)) (node '(:page "front"))
              (not (node '(:page "keys"))) (ui-visible-p (node :reader-index))))
-      (let ((history (hb::past panel)))
+      (let* ((history (hb::past panel))
+             (root (ui-root-of panel))
+             (app (w:native-window-app win)))
+        ;; As for a real pointer press, give focus to the button which will
+        ;; disappear. Reader shortcuts are dispatched up the focused branch.
+        (ui-focus root (node :reader-volumes))
         (click :reader-volumes)
+        (run-check "Ctrl+F works after opening All volumes"
+          (and (w:app-handle-key app win (s:session-engine s) 0 #x66 4 1)
+               (eq (node :reader-query) (ui-focused-node root))))
+        (ui-focus root (node '(:volume "build")))
         (click '(:volume "build"))
+        (run-check "Choosing a different volume keeps keyboard navigation in the reader"
+          (and (w:app-handle-key app win (s:session-engine s) 0 #x66 4 1)
+               (eq (node :reader-query) (ui-focused-node root))))
         (run-check "Browsing a different volume leaves the article and history alone"
           (and (node '(:page "keys")) (equal "front" (here)) (eq history (hb::past panel)))))
       (click '(:page "keys"))
