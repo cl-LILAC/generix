@@ -236,33 +236,36 @@ When NIL, opens PATH via the canonical Generix EDIT-SOURCE command.")
           (format out "- (no scheduled events)~%"))
       (format out "~%## Notes~%~%"))))
 
-(defvar *daily-note-tmp-seq* 0)
+(defun %create-daily-note (path content)
+  "Publish a complete private file only if PATH is still free."
+  (let ((target (sb-ext:native-namestring path)))
+    (multiple-value-bind (fd temp) (sb-posix:mkstemp (concatenate 'string target ".XXXXXX"))
+      (unwind-protect
+           (progn
+             (with-open-stream (out (sb-sys:make-fd-stream fd :output t :external-format :utf-8))
+               (setf fd nil)
+               (write-string content out))
+             ;; A synchronizer or a second Calendar may have won while we
+             ;; rendered. Unlike rename, link cannot replace the winner.
+             (handler-case
+                 (progn (sb-posix:link temp target) t)
+               (sb-posix:syscall-error (e)
+                 (unless (and (= (sb-posix:syscall-errno e) sb-posix:eexist)
+                              (probe-file path))
+                   (error e))
+                 nil)))
+        (when fd (ignore-errors (sb-posix:close fd)))
+        (sb-posix:unlink temp)))))
 
 (defun ensure-daily-note (date &key (directory (resolve-daily-notes-directory)) events)
-  "Ensure Daily/YYYY-MM-DD.md exists with valid SilverBullet YAML frontmatter.
-Writes atomically via same-directory temp file + rename. Never overwrites an existing note.
-Returns (VALUES PATHNAME CREATED-P)."
+  "Create a missing Daily/YYYY-MM-DD.md with SilverBullet frontmatter.
+Return (VALUES PATHNAME CREATED-P). Never replace an existing note."
   (let* ((d (if (typep date 'calendar-date) date (calendar-date-today)))
-         (dir (uiop:ensure-directory-pathname directory))
-         (path (daily-note-path d :directory dir)))
+         (path (daily-note-path d :directory (uiop:ensure-directory-pathname directory))))
     (when (probe-file path)
       (return-from ensure-daily-note (values path nil)))
     (ensure-directories-exist path)
-    (let* ((seq (incf *daily-note-tmp-seq*))
-           (tmp (merge-pathnames (format nil ".daily-tmp-~D-~D.tmp" (get-internal-real-time) seq) dir))
-           (content (%render-daily-note-template d events))
-           (renamed nil))
-      (unwind-protect
-           (progn
-             (with-open-file (out tmp :direction :output :if-exists :supersede
-                                      :external-format :utf-8)
-               (write-string content out)
-               (finish-output out))
-             (uiop:rename-file-overwriting-target tmp path)
-             (setf renamed t)
-             (values path t))
-        (when (and (not renamed) (probe-file tmp))
-          (ignore-errors (delete-file tmp)))))))
+    (values path (%create-daily-note path (%render-daily-note-template d events)))))
 
 (defun open-daily-note (date &key (directory (resolve-daily-notes-directory)) events)
   "Create (if missing) and open the SilverBullet Daily Note for DATE in Generix Editor/Workbench.

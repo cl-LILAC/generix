@@ -381,6 +381,13 @@ END:VCALENDAR")))
       (let ((path (cal:daily-note-path d :directory daily-dir)))
         (with-open-file (out path :direction :output :if-exists :append :external-format :utf-8)
           (write-line "Custom user journal entry." out))
+        ;; Model another writer winning after the existence check, with
+        ;; no thread scheduling assumptions. Compare the complete contents.
+        (let ((before (uiop:read-file-string path :external-format :utf-8)))
+          (check "A note arriving during template creation wins without temp leftovers"
+            (and (not (cal::%create-daily-note path "This template lost the race."))
+                 (equal before (uiop:read-file-string path :external-format :utf-8))
+                 (equal '("2026-12-13.md") (list-dir-names daily-dir)))))
         (multiple-value-bind (path2 created2)
             (cal:ensure-daily-note d :directory daily-dir)
           (check "ensure-daily-note preserves existing daily notes without overwriting"
