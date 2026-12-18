@@ -17,7 +17,7 @@ The commands `open-chroma` and `open-gbc-studio` both open CHROMA Studio.
 `open-chroma-visual-studio` opens CHROMA Asset Editors.
 
 ```sh
-make gbc gamepad gbc-mcp-core            # build C shims + 72 ms headless MCP core
+make gbc gamepad gbc-mcp-core            # build C shims and a headless MCP core
 ```
 
 | Action | Keyboard | Gamepad (`evdev`) |
@@ -156,9 +156,9 @@ Every layer compiles down to real SM83 machine code + MBC5 `.gbc` + `.sym`. Copy
 
 ---
 
-## 5. Agent MCP Quick Sheet (`generix-gbc`, 37 Tools)
+## 5. Agent MCP quick sheet
 
-Already registered in Antigravity, Claude Code, and Codex (`scripts/generix-gbc-mcp --mode auto`).
+[Choose a transport](gbc-mcp-server.md) and confirm the target before changing a machine. The Handbook's [two-emulator exercise](https://github.com/cl-LILAC/generix-handbook/blob/main/examples/CHROMA.md#chapter-studio-automation) shows how to distinguish an attached window from a separate headless process. These are selected tools.
 
 | Task | MCP Tools |
 |---|---|
@@ -169,4 +169,4 @@ Already registered in Antigravity, Claude Code, and Codex (`scripts/generix-gbc-
 | CDL & ROM hack | `gbc_cdl_control`, `gbc_cdl_export_chroma`, `gbc_lockstep_diff` |
 | CHROMA live dev | `chroma_compile`, `chroma_eval`, `chroma_hot_patch`, `chroma_inspect_struct`, `chroma_inspect_entities`, `chroma_inspect_scene`, `chroma_profile_procs`, `chroma_run_scenario` |
 
-**Gotchas:** Wait ~120–130 frames to clear `cgb_boot.bin` before checking VRAM/WRAM/CDL · `~/syncthing/roms/{gbc,gb}/` may hold 0-byte `rom-autoshed` stubs (use built ROMs or `HOMEBREW` in picker) · On Bazzite, run `git pull && make gbc gamepad gbc-mcp-core` to stay in sync.
+Before drawing conclusions from VRAM, WRAM or code coverage, check that the boot ROM has handed control to the game. With `cgb_boot.bin` this can take around 120–130 frames. Check the file size if a synced ROM won't load. A zero-byte placeholder contains no game data. Try a locally built ROM or the **HOMEBREW** picker. After changing the emulation code, rebuild with `make gbc gamepad gbc-mcp-core` if you use the saved server image.

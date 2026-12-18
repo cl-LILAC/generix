@@ -47,6 +47,8 @@ a separate build and deployment. Reload leaves running system services alone.
 3. Choose **Record** to append the reviewed form to `.lilac/changes.lisp`, or
    **Keep transient** to leave the file unchanged. **Open journal** shows the
    ordered Lisp source. Resolve any unsaved edits or newer versions first.
+   **Back to working copy** leaves the decision pending. Use
+   **Review LIVE definition…** on that fork to resolve it before saving. Keeping a proposal transient leaves the evaluation live.
 
 Unrecorded evaluations, results, scratch buffers and sandbox jobs are excluded.
 The journal runs as trusted user code after the system loads during a new build.
@@ -64,19 +66,25 @@ multiple forms, new packages and anything needed while compiling callers.
    fallback and select **Schedule trial**. After logging out and back in,
    check the running ID and repeat the F1 evaluation. The REPL example
    should also return 42 from `(generix.session::world-answer)`.
-3. **Confirm running trial** is available after the first frame. The normal
+3. For a trial running here, **Confirm running trial…** appears once
+   the host reports it as running and ready. [Check for other logins](EPOCH.md#compare-two-logins)
+   if the host and this session disagree. The normal
    stability check also confirms automatically. To return to the previous
    known-good desktop, select it in **Local** and choose **Return at next
    login**. A returned parent starts with the installed code. The previous
    working tree stays available for editing or an explicit reload.
 
-The same operations are available to the desktop user in a terminal.
+In a terminal, read `BASE` as the generation you edited. Check it against
+the working directory first. Without an explicit base, the host can select
+a different login's generation. Inspect the parent of the returned child
+before scheduling a trial. [Trace the choice](https://github.com/cl-LILAC/generix-handbook/blob/main/examples/SYSTEM.md#chapter-next-login).
 
 | Operation | Command |
 | --- | --- |
 | Inspect the current selection | `lilac-ctl world status` |
-| Create or resume the fork and print its path | `lilac-ctl world fork` |
-| Build a child and print its ID | `lilac-ctl world save` |
+| Create or resume the fork and print its path | `lilac-ctl world fork --id BASE` |
+| Build a child and print its ID | `lilac-ctl world save --base BASE` |
+| Inspect the saved generation, including its parent | `lilac-ctl world epoch ID` |
 | Select the next trial | `lilac-ctl world trial ID` |
 | Keep the running trial | `lilac-ctl world confirm` |
 | Restore the previous or named generation | `lilac-ctl world rollback [ID]` |
@@ -93,6 +101,11 @@ Settings Studio writes `settings.lisp` beside it. Both files load at
 startup and on reload, in that order, followed by trusted external plugins.
 The config directory defaults to `~/.config`. Earlier `config.lisp` files stay
 in place. Later Studio overrides take precedence.
+
+One settings change can rewrite the generated file, including a readable
+lock passphrase. New exports are owner-only. Check permissions on earlier
+files and backups before sharing anything. If an older export changes DEV's
+layout after you saved on WEB, [check the final layout command](https://github.com/cl-LILAC/generix-handbook/blob/main/examples/DESKTOP.md#chapter-window-policy-layout).
 
 A standalone Generix checkout uses the usual ASDF development reload and
 needs no LILAC services. `make test-world` and `make test-world-workbench`

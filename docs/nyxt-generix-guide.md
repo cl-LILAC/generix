@@ -76,4 +76,5 @@ Nyxt 5.2.0's embedded CEF layer runs over XWayland (not Ozone Wayland). On HiDPI
 ## Socket Paths & Security
 
 - Outbound Generix → Nyxt eval: `$XDG_RUNTIME_DIR/generix/nyxt-bridge.sock` (override: `GENERIX_NYXT_SOCKET`), `#o600` in `#o700` dir.
-- Inbound Nyxt → Generix events: `$XDG_RUNTIME_DIR/generix/nyxt-events.sock` (override: `GENERIX_NYXT_EVENTS_SOCKET`), `#o600` in `#o700` dir. Generix **never evaluates** code from this socket — only a strict allowlist of data messages (`snapshot`, `splice-workbench`, `splice-notes`, `present-agent`, `inspect-buffer`, `open-desk`, `cycle-theme`) is accepted.
+- Inbound Nyxt → Generix events use `$XDG_RUNTIME_DIR/generix/nyxt-events.sock`. Override this with `GENERIX_NYXT_EVENTS_SOCKET`. The desktop creates a private socket (`0600`) and leaves the permissions of an existing parent directory alone. Choose a private directory. With two sessions, give each browser and its desktop a matching pair of distinct paths before launch. A second desktop cannot take over the first desktop's listener.
+- [`decode-event`](../apps/nyxt-bridge/nyxt-bridge.lisp) validates incoming data without evaluating code. It accepts `snapshot`, `splice-workbench`, `splice-notes`, `present-agent`, `inspect-buffer`, `set-clipboard`, `open-desk` and `cycle-theme`.

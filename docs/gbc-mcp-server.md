@@ -1,66 +1,66 @@
-# CHROMA Studio Dedicated MCP Server
+# Connecting a client to CHROMA Studio
 
-`scripts/generix-gbc-mcp` is a dedicated, dual-mode JSON-RPC 2.0 Model Context Protocol (`2025-06-18`) server giving AI coding agents (Claude Code, Codex, Antigravity, etc.) complete programmatic control over Game Boy Color emulation (`libsameboy`), memory/register/VRAM/OAM/APU inspection, audio capture, rewind, Stage-1 CDL ROM lifting, and the three-layer **CHROMA** compiler and debugger.
+You press Pause in Studio. The agent says it ran 60 frames. Your screen hasn't moved. Before sending another command, find out which emulator answered.
 
-The MCP display title is **CHROMA Studio**. The server identifier
-`generix-gbc-studio` and tool names such as `gbc_studio_ui` stay stable for clients.
+[`scripts/generix-gbc-mcp`](../scripts/generix-gbc-mcp) speaks newline-delimited JSON-RPC 2.0 over stdio. The MCP title is **CHROMA Studio**, the server ID is `generix-gbc-studio` and the language is **CHROMA**. Only connect clients you trust with your files and Lisp session. A client can load a ROM, write memory, save files and evaluate forms.
 
-## Dual-Mode Operation
+## Identify the machine
 
-| Mode | Flag | Behavior |
-|---|---|---|
-| **Auto (default)** | `--mode auto` | Connects to a live CHROMA Studio GUI socket (`$XDG_RUNTIME_DIR/generix/gbc-mcp.sock`) if open; otherwise automatically launches a standalone headless `libsameboy` + CHROMA server over stdio. |
-| **Headless Standalone** | `--mode headless` | Always runs headless over stdio with zero Wayland/GUI requirements. Ideal for CLI agents, ROM hacking, Glittersmash/homebrew triage, and CI. |
-| **Live GUI Attach** | `--mode attach` | Requires a live CHROMA Studio window with MCP enabled (click **`MCP`** in CHROMA Studio's toolbar or run `(generix.gbc-studio:start-gbc-mcp-server)`). |
+1. Choose **MCP** in the intended Studio's toolbar. Read the socket path in the status line. If the button already says `MCP*`, leave it alone for now. Pressing it again stops the shared server.
+2. Start the client with `--mode attach`. Call `gbc_status` with `{}`. Compare `server_pid` with `(sb-posix:getpid)` in that desktop's Listener. Check `socket_path`, `rom_path` and `rom_crc32_hex`. Read `backend` separately from `model`. The test machine (`mock`) and the emulator (`sameboy`) can both identify as `cgb-e`.
+3. Look for `mcp_transport` equal to `live-studio` and `studio_attached` equal to `true`. A PID alone can't distinguish two machines inside the same desktop. With `live-socket` the socket answered but the server's machine has no matching active Studio. With `headless` you're controlling a separate emulator.
+4. To retarget a live connection, finish any outstanding requests, stop the shared listener and start it from the desired Studio. Reconnect and repeat the checks. This interrupts other clients of that listener.
 
-### Fast Cold Startup (<150 ms)
-Build the optional pre-compiled SBCL executable core once:
+The [toolbar](../apps/gbc-studio/studio-ui.lisp) starts one listener per Lisp image, passing it the machine from that window. In [the server](../apps/gbc-studio/mcp-server.lisp), `%mcp-resolve-attached-studio` compares this machine with the active Studio's machine. Opening a second Studio can change the answer without changing where the socket points. The active CHROMA program also lives in the image. Check `active_chroma_program` before a patch.
+
+## Choose the launcher mode
+
+| Flag | If the socket is available | If the socket is unavailable |
+| --- | --- | --- |
+| `--mode attach` | Bridge to the listener. Startup ROM and backend arguments won't change its machine. | Exit with an error. |
+| `--mode headless` | Start an independent emulator. | Start an independent emulator. |
+| `--mode auto` (default) | Attach unless you specified `--rom`, `--sym`, `--model` or `--backend`. Any of these requests a separate emulator. | Start an independent emulator. |
+
+Both ends default to `$XDG_RUNTIME_DIR/generix/gbc-mcp.sock` and fall back to `/tmp/generix-gbc-mcp.sock`. For two logins choose a private directory per desktop. Set `generix.gbc-studio:*gbc-mcp-socket-path*` in each desktop before enabling MCP. Pass that same absolute path to the client with `--socket`. The `GENERIX_GBC_MCP_SOCKET` environment variable sets the launcher's default only. Don't unlink a live socket.
+
+For a first headless check, run the following from the Generix checkout. The mock backend can answer status but can't run your game.
+
 ```sh
-make gbc gamepad gbc-mcp-core
+make gbc gamepad
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"gbc_status","arguments":{}}}' |
+  scripts/generix-gbc-mcp --mode headless --backend mock
 ```
-When `build/generix-gbc-mcp.core` exists, `scripts/generix-gbc-mcp` uses it automatically for instant startup.
 
-## MCP Capabilities (35 Tools · 7 Resources · 4 Prompts)
+Use `--backend sameboy` for emulation. The optional `make gbc-mcp-core` writes an executable SBCL image to `build/generix-gbc-mcp.core`. Rebuild it after changing the Lisp sources. To use the current source directly, pass `--core ''`. Headless `--no-chroma` also bypasses the core and leaves the CHROMA system unloaded.
 
-### Core Emulator, Vision, Audio & Debugging (22 tools)
-- **Lifecycle & Stepping:** `gbc_status`, `gbc_load_rom`, `gbc_reload_rom`, `gbc_step`, `gbc_run_until`, `gbc_set_input`, `gbc_eval_debugger`
-- **Memory & Inspection:** `gbc_read_memory`, `gbc_write_memory`, `gbc_disassemble`, `gbc_oam`, `gbc_palettes`, `gbc_tilemap`, `gbc_symbols`, `gbc_breakpoints`
-- **Visual & Audio Capture:** `gbc_screenshot` (returns both PNG path/hash and an **inline MCP `image/png`** block by default for `screen`, `tileset`, or `tilemap`), `gbc_apu_status`, `gbc_capture_audio` (real 48 kHz stereo PCM RMS/peak stats + optional `.wav` export)
-- **Save States & Rewind:** `gbc_save_state`, `gbc_load_state`, `gbc_rewind`
-- **CDL Control:** `gbc_cdl_control` (`start`, `stop`, `reset`, `stats`)
+## Configure a trusted client
 
-### Stage-1 CDL Lifter & Lockstep Diff (2 tools)
-- `gbc_cdl_export_chroma` — lifts live-executed ROM bytes into bit-for-bit re-assemblable CHROMA Layer 1
-- `gbc_lockstep_diff` — deterministic SameBoy lockstep diff (FNV-1a framebuffer hashes, CPU registers, WRAM)
+Replace the example path with the absolute path to the launcher. These configurations require a live listener. For a separate machine, change `attach` to `headless`.
 
-### CHROMA Compiler, Semantic Debugger & Wave 3 Tools (11 tools)
-- **Layer 1:** `chroma_compile`, `chroma_eval`, `chroma_inspect_program`, `chroma_disassemble_proc`
-- **Layer 2:** `chroma_inspect_struct`, `chroma_inspect_entities`, `chroma_profile_procs`, `chroma_run_scenario`
-- **Wave 3 (Audio / Scenes / Hot-Patch):** `chroma_hot_patch` (live zero-reset CGB palette patch), `chroma_inspect_scene`, `chroma_import_uge` (Thor Tracker / hUGE `.uge` v5/v6 parser)
-
-### Resources (`resources/list` · `resources/read`)
-- `gbc://state/summary`, `gbc://state/cpu`, `gbc://state/oam`, `gbc://state/palettes`, `gbc://state/apu`, `gbc://state/tilemap`, `chroma://program/summary`
-
-### Prompts (`prompts/list` · `prompts/get`)
-- `triage_gbc_crash`, `verify_uge_audio`, `lift_rom_to_chroma`, `build_chroma_feature`
-
-## Client Configuration Examples
-
-### Claude Code / Antigravity (`mcpServers` JSON)
 ```json
 {
   "mcpServers": {
     "generix-gbc": {
-      "command": "/home/swatson/Repos/lilac/generix/scripts/generix-gbc-mcp",
-      "args": ["--mode", "auto"]
+      "command": "/path/to/generix/scripts/generix-gbc-mcp",
+      "args": ["--mode", "attach"]
     }
   }
 }
 ```
 
-### Codex (`~/.codex/config.toml`)
 ```toml
 [mcp_servers.generix-gbc]
-command = "/home/swatson/Repos/lilac/generix/scripts/generix-gbc-mcp"
-args = ["--mode", "auto"]
+command = "/path/to/generix/scripts/generix-gbc-mcp"
+args = ["--mode", "attach"]
 ```
+
+## Discover what this build can do
+
+Ask for `tools/list` on this connection. The running image supplies the schemas, including any tools registered when CHROMA loaded. `resources/list` includes emulator snapshots such as `gbc://state/cpu`. `prompts/list` offers workflows such as `triage_gbc_crash`. Use `resources/read` and `prompts/get` to retrieve them.
+
+- For a stopped game, start with `gbc_status`, `gbc_disassemble` and `gbc_read_memory`. For a visual check, `gbc_screenshot` can return an inline PNG.
+- To investigate a bad frame, compare `gbc_oam`, `gbc_tilemap` and `gbc_palettes`. For sound, `gbc_apu_status` describes the channels and `gbc_capture_audio` can export a WAV.
+- For a CHROMA build, read `chroma_inspect_program` and `chroma_disassemble_proc` before trying `chroma_hot_patch`. The [field guide](chroma-guide.md) covers the editor and compiler.
+- For a worked example, [Can one button press score twice?](https://github.com/cl-LILAC/generix-handbook/blob/main/examples/CHROMA.md#chapter-studio-automation) follows input from a client into the game's own memory. It explains how the button can be up while the game's last sample still says down.
+
+Run `make test-gbc-mcp-stdio test-gbc-mcp-hardening` to exercise the protocol and live attachment paths in a development checkout.

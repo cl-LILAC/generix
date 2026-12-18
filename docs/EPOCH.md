@@ -21,6 +21,25 @@ When a field has focus, type normally and press **Esc** to leave it. **Tab**
 and **Enter** navigate and activate controls. Scroll the browser and inspector
 independently on small screens.
 
+## Compare two logins
+
+On a packaged desktop, **Running desktop** identifies the image in this
+session. A second line such as **Host reports gen-010** can refer to another
+login under the same account. Compare the number at the top with
+`(generix.world:generation-id)` in this window's Listener. On a source
+checkout there is no local generation ID. A host report then describes the
+host's lookup.
+
+Under **Local**, select the working copy for this session to find
+**Reload** and **LIVE DEFINITIONS**. A different base can still be built.
+Check the parent and directory in the **Save World** review. A new child
+number alone cannot identify the edited tree.
+[Compare three working copies in the Handbook](https://github.com/cl-LILAC/generix-handbook/blob/main/examples/SYSTEM.md#chapter-next-login-button).
+
+Only a trial the host reports as running and ready can be confirmed here.
+**Confirm trial on host…** can refer to a trial outside this window. Check
+the target session before approving it.
+
 ## Edit the running desktop
 
 Select the running desktop and choose **Fork World**. Reopen any old source
