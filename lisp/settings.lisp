@@ -31,7 +31,7 @@
     (setf (setting-value :default-layout :by (setting-modified-by (find-setting :default-layout))) value)))
 
 (defvar *auto-save-config-p* nil
-  "When T (enabled in interactive desktop sessions), setting & keybind edits auto-save to ~/.config/generix/config.lisp.")
+  "When true, automatically persist live changes alongside existing user Lisp.")
 
 (defvar *suppress-config-autosave* nil
   "Bound dynamically to T while loading user config to avoid redundant save loops.")
@@ -60,16 +60,19 @@
                          (symbol-name (cadr pair))
                          (format-key-chord (caar pair) (cdar pair)))))))
 
-(defun export-user-config (&optional (path (settings-default-config-path)))
-  "Atomically write live settings and :GLOBAL-WM keybind overrides as clean Common Lisp to PATH.
-Writes ONLY keybind deltas (unbinds/adds/rebinds vs defaults) so future Generix updates that add
-new default keybinds are never wiped out by a saved config file."
-  (let* ((pn (pathname path))
-         (tmp (make-pathname :name (format nil "~A.tmp" (pathname-name pn)) :defaults pn)))
+(defun %config-sibling (path suffix type)
+  (make-pathname :name (concatenate 'string (pathname-name path) suffix)
+                 :type type :defaults path))
+
+(defun %file-text (path)
+  (when (probe-file path) (uiop:read-file-string path)))
+
+(defun %write-config (path &optional (expected nil automatic))
+  (let ((pn (merge-pathnames path)))
     (ensure-directories-exist pn)
-    (with-open-file (out tmp :direction :output :if-exists :supersede :if-does-not-exist :create)
-      (format out ";;; generix live user configuration (auto-saved by Settings & Keybinding Studio)~%")
-      (format out ";;; Edit directly in Lisp Editor (C-c C-c -> C-c C-p) or via Super+, Settings Studio.~%~%")
+    (uiop:with-temporary-file (:stream out :pathname tmp :direction :output
+                               :directory (uiop:pathname-directory-pathname pn))
+      (format out ";;; Generix settings snapshot. Once loaded, edits are saved separately.~%~%")
       (format out "(in-package #:generix.session)~%~%")
       (format out ";;; --- Live Desktop Settings ---~%")
       (dolist (s (sort (copy-list (list-settings)) #'string< :key (lambda (d) (symbol-name (setting-name d)))))
@@ -127,18 +130,160 @@ new default keybinds are never wiped out by a saved config file."
                             ks
                             cmd
                             arg
-                            chord)))))))))
-    (rename-file tmp pn)
-    pn))
+                            chord))))))))
+      (close out)
+      (let ((text (when automatic (uiop:read-file-string tmp))))
+        (when (and automatic (not (equal expected (%file-text pn))))
+          (error "~A changed during save" pn))
+        (uiop:rename-file-overwriting-target tmp pn)
+        (values pn text)))))
+
+(defun export-user-config (&optional (path (%config-sibling (settings-default-config-path) "-export" "lisp")))
+  "Export a standalone Lisp snapshot to PATH, defaulting to config-export.lisp.
+Replaces the destination. Global keybindings are deltas against the defaults."
+  (values (%write-config path)))
 
 (defvar *incomplete-config-paths* (make-hash-table :test #'equal)
   "Paths protected against automatic export until a clean reload, including across hot reloads.")
 
+(defvar *config-baselines* (make-hash-table :test #'equal)
+  "Live settings after evaluating each source file, before applying Studio edits.")
+(defvar *fresh-config-text* (make-hash-table :test #'equal)
+  "Exact snapshots created for missing configurations in this session only.")
+(defvar *loaded-settings-text* (make-hash-table :test #'equal)
+  "Last read or written generated data, to detect concurrent edits.")
+
+(defun %settings-file (path)
+  (%config-sibling path ".settings" "sexp"))
+
+(defun %config-engine ()
+  (and (boundp 'generix.session:*active-session*) generix.session:*active-session*
+       (generix.session:session-engine generix.session:*active-session*)))
+
+(defun %config-values ()
+  (let ((values (make-hash-table :test #'equal))
+        (engine (%config-engine))
+        (wm (find-keymap :global-wm)))
+    (dolist (setting (list-settings))
+      (let ((name (setting-name setting)))
+        (setf (gethash (list :setting name) values) (setting-value name))))
+    (when engine
+      (setf (gethash '(:activities) values) (generix.tier1::activity-config-records engine)
+            (gethash '(:layout) values) (engine-layout-mode engine)))
+    (when wm
+      (maphash (lambda (key binding)
+                 (setf (gethash (list :key (car key) (cdr key)) values) binding))
+               (keymap-bindings wm)))
+    values))
+
+(defun %same-config-value (a b)
+  (or (equal a b)
+      (and (simple-vector-p a) (simple-vector-p b) (= (length a) (length b))
+           (every #'%same-config-value a b))))
+
+(defun %config-delta (baseline)
+  ;; Missing bindings have value NIL, including brand new and removed chords.
+  (let ((live (%config-values)))
+    (maphash (lambda (key value)
+               (declare (ignore value))
+               (when (and (eq (first key) :key) (not (gethash key live)))
+                 (setf (gethash key live) nil)))
+             baseline)
+    (loop for key being the hash-keys of live using (hash-value value)
+          for old = (gethash key baseline)
+          unless (%same-config-value old value) collect (list key old value))))
+
+(defun %apply-config-change (key value)
+  (ecase (first key)
+    (:setting (setf (setting-value (second key) :by :config) value))
+    (:key (destructuring-bind (kind mods ks) key
+            (declare (ignore kind))
+            (if value
+                (bind-key :global-wm mods ks (car value) (cdr value))
+                (unbind-key :global-wm mods ks))))
+    (:activities (generix.tier1::apply-activity-config (%config-engine) value))
+    (:layout (invoke-command 'generix.session:switch-layout-mode value))))
+
+(defun %read-settings-data (text)
+  (with-standard-io-syntax
+    (let ((*read-eval* nil) (*readtable* (copy-readtable nil)))
+      ;; Accept ordinary vectors, characters and pathnames, never #S, #. or cycles.
+      (make-dispatch-macro-character #\#)
+      (dolist (c '(#\( #\P #\\))
+        (set-dispatch-macro-character #\# c (get-dispatch-macro-character #\# c nil)))
+      (with-input-from-string (in text)
+        (destructuring-bind (tag version rows) (read in)
+          (unless (and (eq tag :generix-settings) (eql version 1)
+                       (eq in (read in nil in)))
+            (error "Unexpected settings data"))
+          (dolist (row rows)
+            (destructuring-bind (key old new) row
+              (unless
+                  (ecase (first key)
+                    (:setting
+                     (let ((d (find-setting (second key))))
+                       (and d (= 2 (length key)) (typep new (setting-value-type d)))))
+                    (:key (and (= 3 (length key)) (typep (second key) '(or integer (eql :any)))
+                               (integerp (third key))
+                               (every (lambda (v) (or (null v) (and (consp v) (symbolp (car v)))))
+                                      (list old new))))
+                    (:layout (and (equal key '(:layout)) (member new '(:bsp :tabbed :floating))))
+                    (:activities (and (equal key '(:activities)) (listp new)
+                                      (every (lambda (v) (and (= 3 (length v)) (keywordp (second v)))) new))))
+                (error "Invalid settings data for ~S" key))))
+          rows)))))
+
+(defun %load-settings-data (pn)
+  (let* ((baseline (%config-values))
+         (path (%settings-file pn))
+         (text (%file-text path)))
+    (when text
+      (loop for (key old new) in (%read-settings-data text)
+            for live = (gethash key baseline)
+            do (cond ((%same-config-value live old) (%apply-config-change key new))
+                     ;; A hot reload may see the previously applied edit.
+                     ((%same-config-value live new) (setf (gethash key baseline) old))
+                     (t (format *error-output*
+                                "~&[generix] ~A changed in source, skipping saved edit.~%" key)))))
+    (setf (gethash pn *config-baselines*) baseline
+          (gethash path *loaded-settings-text*) text)
+    (remhash pn *fresh-config-text*)))
+
+(defun %save-settings-data (pn baseline)
+  (let ((path (%settings-file pn)))
+    (uiop:with-temporary-file (:stream out :pathname tmp :direction :output
+                               :directory (uiop:pathname-directory-pathname path))
+      (with-standard-io-syntax
+        (write (list :generix-settings 1 (%config-delta baseline)) :stream out)
+        (terpri out))
+      (close out)
+      (unless (equal (%file-text path) (gethash path *loaded-settings-text*))
+        (error "~A changed on disk, reload before saving" path))
+      (let ((text (uiop:read-file-string tmp)))
+        (%read-settings-data text)
+        (uiop:rename-file-overwriting-target tmp path)
+        (setf (gethash path *loaded-settings-text*) text)))
+    path))
+
 (defun auto-save-user-config (&optional (path (settings-default-config-path)))
-  "Save user config automatically when interactive auto-save is active and not suppressed."
-  (when (and *auto-save-config-p* (not *suppress-config-autosave*)
-             (not (gethash (merge-pathnames path) *incomplete-config-paths*)))
-    (ignore-errors (export-user-config path))))
+  "Save Studio changes as conditional data beside a successfully loaded PATH.
+A fresh install writes a Lisp snapshot until the first load or external edit.
+Never infer permission to overwrite a file from a generated header."
+  (let ((pn (merge-pathnames path)))
+    (when (and *auto-save-config-p* (not *suppress-config-autosave*)
+               (not (gethash pn *incomplete-config-paths*)))
+      (handler-case
+          (let ((baseline (gethash pn *config-baselines*))
+                (fresh (gethash pn *fresh-config-text*)))
+            (cond ((and (not (probe-file (%settings-file pn)))
+                        (if fresh (equal fresh (%file-text pn))
+                            (and (null baseline) (not (probe-file pn)))))
+                   (setf (gethash pn *fresh-config-text*) (nth-value 1 (%write-config pn fresh))
+                         (gethash pn *config-baselines*) (%config-values))
+                   pn)
+                  (baseline (%save-settings-data pn baseline))
+                  (t (error "Load ~A before saving changes" pn))))
+        (error (c) (format *error-output* "~&[generix] Cannot autosave: ~A~%" c) nil)))))
 
 (setf *setting-change-hook*
       (lambda (name new-val by)
@@ -146,7 +291,8 @@ new default keybinds are never wiped out by a saved config file."
         (auto-save-user-config)))
 
 (defun load-user-config (&optional (path (settings-default-config-path)))
-  "Evaluate trusted Lisp source in order, once per top-level form.
+  "Evaluate trusted Lisp source once per form, then restore saved Studio edits.
+A saved edit applies only while its original setting or binding still matches.
 Return T for a complete load, NIL for a missing or incomplete file, and
 the number of errors as a second value. Earlier side effects remain in
 place. Automatic saves to an incomplete file require a successful reload."
@@ -183,6 +329,9 @@ place. Automatic saves to an incomplete file require a successful reload."
                       (error (c) (report-error "evaluating" c)))
                     (incf index)))))
           (error (c) (report-error "reading" c))))
+      (when (zerop errors)
+        (handler-case (%load-settings-data pn)
+          (error (c) (report-error (format nil "reading ~A" (%settings-file pn)) c))))
       (when (zerop errors)
         (remhash pn *incomplete-config-paths*))
       (values (zerop errors) errors))))
