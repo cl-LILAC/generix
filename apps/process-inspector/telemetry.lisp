@@ -640,6 +640,7 @@ cpu, threads, nice). Otherwise use case-insensitive substring matching."
   ;; Timing & previous counters
   (last-sample-ms nil)
   (prev-cpu nil)           ; alist of (tag total idle sys)
+  (prev-proc-total nil)    ; aggregate ticks paired with prev-proc-ticks
   (prev-proc-ticks (make-hash-table :test #'eql))
   (prev-disk nil)          ; (read-sectors . write-sectors)
   (prev-net nil)           ; (rx-bytes . tx-bytes)
@@ -816,16 +817,10 @@ cpu, threads, nice). Otherwise use case-insensitive substring matching."
 (defun monotonic-ms ()
   (truncate (* 1000 (get-internal-real-time)) internal-time-units-per-second))
 
-(defun sample-host-telemetry (tel &optional processes)
-  "Collect a fresh host + SBCL telemetry snapshot, updating ring buffers and
-optional per-process delta CPU percentages in PROCESSES."
-  (let* ((now (monotonic-ms))
-         (dt-sec (if (telemetry-last-sample-ms tel)
-                     (max 0.05d0 (/ (- now (telemetry-last-sample-ms tel)) 1000d0))
-                     1.0d0))
-         (stat (parse-proc-stat))
-         (prev (telemetry-prev-cpu tel))
-         (agg-delta 0))
+(defun sample-cpu-telemetry (tel stat processes)
+  "Update CPU histories from parsed /proc/stat rows and any concurrent process survey."
+  (let ((prev (telemetry-prev-cpu tel))
+        (agg-total nil))
     ;; 1. CPU aggregate + per-core deltas
     (let ((core-list nil))
       (dolist (row stat)
@@ -837,17 +832,23 @@ optional per-process delta CPU percentages in PROCESSES."
                    (pct (if (plusp dt) (max 0 (min 100 (round (* 100 (- dt di)) dt))) 0))
                    (spct (if (plusp dt) (max 0 (min 100 (round (* 100 ds) dt))) 0)))
               (if (string= tag "cpu")
-                  (setf agg-delta dt
-                        (telemetry-cpu-pct tel) pct
-                        (telemetry-cpu-sys-pct tel) spct)
+                  (progn
+                    (when (and old (< total (second old)))
+                      (setf (telemetry-prev-proc-total tel) nil))
+                    (setf agg-total total
+                          (telemetry-cpu-pct tel) pct
+                          (telemetry-cpu-sys-pct tel) spct))
                   (push pct core-list))))))
       (setf (telemetry-core-pcts tel) (coerce (nreverse core-list) 'vector)
             (telemetry-prev-cpu tel) stat)
       (push-ring (telemetry-cpu-history tel) (telemetry-cpu-pct tel))
       (push-ring (telemetry-cpu-sys-history tel) (telemetry-cpu-sys-pct tel)))
-    ;; 2. Per-process delta CPU %
+    ;; Hardware and Lisp VM advance prev-cpu without a process survey.
+    ;; Compare the process counters only across two corresponding totals.
     (when processes
       (let* ((ncores (max 1 (length (telemetry-core-pcts tel))))
+             (old-total (telemetry-prev-proc-total tel))
+             (agg-delta (if (and agg-total old-total) (- agg-total old-total) 0))
              (prev-tbl (telemetry-prev-proc-ticks tel))
              (next-tbl (make-hash-table :test #'eql)))
         (dolist (p processes)
@@ -855,11 +856,21 @@ optional per-process delta CPU percentages in PROCESSES."
                  (cur (cons (process-start p) (process-total-ticks p)))
                  (old (gethash pid prev-tbl)))
             (setf (gethash pid next-tbl) cur)
-            (when (and old (= (car old) (car cur)) (plusp agg-delta))
-              (let* ((dp (max 0 (- (cdr cur) (cdr old))))
-                     (pct (min (* 100d0 ncores) (/ (* 100d0 ncores dp) agg-delta))))
-                (setf (process-delta-cpu p) pct)))))
-        (setf (telemetry-prev-proc-ticks tel) next-tbl)))
+            (setf (process-delta-cpu p)
+                  (when (and old (= (car old) (car cur)) (plusp agg-delta))
+                    (let ((dp (max 0 (- (cdr cur) (cdr old)))))
+                      (min (* 100d0 ncores) (/ (* 100d0 ncores dp) agg-delta)))))))
+        (setf (telemetry-prev-proc-ticks tel) next-tbl
+              (telemetry-prev-proc-total tel) agg-total)))))
+
+(defun sample-host-telemetry (tel &optional processes)
+  "Collect a fresh host + SBCL telemetry snapshot, updating ring buffers and
+optional per-process delta CPU percentages in PROCESSES."
+  (let* ((now (monotonic-ms))
+         (dt-sec (if (telemetry-last-sample-ms tel)
+                     (max 0.05d0 (/ (- now (telemetry-last-sample-ms tel)) 1000d0))
+                     1.0d0)))
+    (sample-cpu-telemetry tel (parse-proc-stat) processes)
     ;; 3. Memory & Swap
     (let* ((mem (parse-proc-meminfo))
            (total (gethash "MemTotal" mem 0))
