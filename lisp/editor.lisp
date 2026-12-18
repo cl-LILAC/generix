@@ -26,7 +26,7 @@
             editor-trigger-eval-spark editor-trigger-save-flash editor-spark-active-p editor-spark-alpha
             editor-spark-line-p editor-spark-rgba editor-spark-tint editor-spark-tick editor-eval-feedback
             buffer-toggle-markdown-checkbox buffer-word-count
-            buffer-language buffer-syntax-engine buffer-save-as
+            buffer-language buffer-syntax-engine buffer-save-as editor-decorate-spans
             *editor-spark-now-fn* *editor-spark-rgba* *editor-save-flash-rgba* *editor-spark-peak*)))
 
 ;;; ---------------------------------------------------------------------------
@@ -1505,6 +1505,7 @@ At the start of a line it joins the line above. Returns the text."
    (status-message       :initarg :status-message :initform "" :accessor editor-status-message)
    ;; The host records the wrap width of its last layout here: NIL for no wrap.
    (wrap-cols            :initform nil :accessor editor-wrap-cols)
+   (scale-fp             :initform +canvas-scale-fp-one+ :accessor %editor-scale-fp)
    ;; Per-view font pixel size override (NIL follows :editor-font-size setting).
    (font-size            :initarg :font-size :initform nil :accessor editor-font-size)
    ;; Cached font specs so steady-state painting never conses.
@@ -1762,8 +1763,24 @@ switching). Return true when handled.")
     ((:operator :punctuation)                (theme-muted-fg theme))
     (otherwise                               (theme-well-fg theme))))
 
+(defvar *rendering-editor* nil)
+
+(defgeneric editor-decorate-spans (view buffer line theme spans)
+  (:documentation "Return the syntax runs to paint for LINE in VIEW, before selection and cursor.
+SPANS are cached (start end color) triples. Preserve their coverage and never mutate them.")
+  (:method ((view editor-core) buffer line theme spans)
+    (declare (ignore buffer line theme))
+    spans))
+
 (defun buffer-syntax-spans (buf line &optional (theme (active-theme)))
-  "Return start, end and theme color triples for a zero-based buffer line, cached by line identity."
+  "Return start, end and theme color triples for a zero-based buffer line.
+Only the base syntax is cached by line identity. A view can add context-dependent colors."
+  (let ((spans (%base-syntax-spans buf line theme)))
+    (if (and *rendering-editor* (eq buf (editor-current-buffer *rendering-editor*)))
+        (editor-decorate-spans *rendering-editor* buf line theme spans)
+        spans)))
+
+(defun %base-syntax-spans (buf line theme)
   (let* ((syntax (buffer-language buf))
          (tgen (theme-generation))
          (lines (buffer-lines buf))
@@ -3268,7 +3285,8 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
       (setf (native-window-dirty-p win) t)
       t)))
 
-(defun %col-for-pixel-x (line code-x click-x insert-p &optional (font :mono))
+(defun %col-for-pixel-x (line code-x click-x insert-p
+                         &optional (font :mono) (scale-fp +canvas-scale-fp-one+))
   "Map pixel coordinate CLICK-X relative to CODE-X onto a character column via O(log L) binary search."
   (let ((len (length line)))
     (when (or (zerop len) (<= click-x code-x))
@@ -3279,8 +3297,8 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
       (declare (type fixnum len lo hi))
       (loop while (< lo hi) do
         (let* ((mid-idx (ash (+ lo hi) -1))
-               (w0 (if (zerop mid-idx) 0 (measure-text (subseq line 0 mid-idx) :font font)))
-               (w1 (+ w0 (measure-text (subseq line mid-idx (1+ mid-idx)) :font font)))
+               (w0 (measure-text-at-scale line scale-fp :font font :end mid-idx))
+               (w1 (measure-text-at-scale line scale-fp :font font :end (1+ mid-idx)))
                (mid-px (truncate (+ w0 w1) 2)))
           (if (< rel mid-px)
               (setf hi mid-idx)
@@ -3289,31 +3307,35 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
           lo
           (if insert-p len (max 0 (1- len)))))))
 
+(defun %editor-position-at-x (buf rows index cols x font scale-fp)
+  "Resolve a pointer X relative to the visible text, using the painted row's scale."
+  (let ((row (and (<= 0 index) (nth index rows))))
+    (if (and row (second row))
+        (destructuring-bind (line start end) row
+          (let* ((full (aref (buffer-lines buf) line))
+                 (from (if cols start (min (buffer-scroll-col buf) end)))
+                 (text (if (and (zerop from) (= end (length full))) full (subseq full from end)))
+                 (col (+ from (%col-for-pixel-x text 0 x t font scale-fp))))
+            ;; The end of a wrapped row is the start of the next one.
+            (values line (if (= end (length full)) col (min col (max from (1- end)))))))
+        (buffer-row-position buf rows index
+                             (+ (if cols 0 (buffer-scroll-col buf))
+                                (max 0 (round x (max 1 (measure-text-at-scale "M" scale-fp :font font)))))
+                             cols t))))
+
 (defun %viewport-position (app win eng)
   "The buffer line and insertion column under the pointer in APP's code viewport."
   (let* ((buf (editor-current-buffer app))
-         (lines (buffer-lines buf))
          (entry (window-entry win))
          (lx (- (truncate (engine-pointer-x eng)) (surface-entry-x entry)))
          (ly (- (truncate (engine-pointer-y eng)) (surface-entry-y entry)))
          (font (editor-font-spec app))
-         (adv (max 1 (measure-text "M" :font font)))
          (row-h (max 1 (%editor-viewport-row-h app)))
          (cols (%viewport-wrap-cols app))
          (rows (buffer-display-rows buf (%editor-viewport-rows app) cols))
-         (index (floor (- ly (%editor-viewport-code-y app)) row-h))
-         (row (and (<= 0 index) (nth index rows))))
-    (if (and row (second row))
-        ;; Inside a text row: measure the glyphs for a pixel-exact column.
-        (destructuring-bind (line start end) row
-          (let* ((full (aref lines line))
-                 (scroll (if cols 0 (min (buffer-scroll-col buf) end)))
-                 (from (+ start scroll))
-                 (col (+ from (%col-for-pixel-x (subseq full from end) (%editor-viewport-code-x app) lx t font))))
-            ;; The end of a wrapped row is the start of the next one.
-            (values line (if (= end (length full)) col (min col (max from (1- end)))))))
-        (buffer-row-position buf rows (if (minusp index) -1 (max index (length rows)))
-                             (max 0 (round (- lx (%editor-viewport-code-x app)) adv)) cols t))))
+         (index (floor (- ly (%editor-viewport-code-y app)) row-h)))
+    (%editor-position-at-x buf rows index cols (- lx (%editor-viewport-code-x app))
+                           font (%editor-scale-fp app))))
 
 (defmethod app-handle-click ((app lisp-editor-app) win eng box)
   (let ((obj (presentation-box-object box)))
@@ -3358,22 +3380,20 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
     (setf (%editor-pointer-down-p app) nil)
     (editor-handle-key app win eng ks mods)))
 
-(defun %row-x (text start col &optional (font :mono) canvas)
+(defun %row-x (text start col font canvas)
   "Pixels from the start of a display row to column COL of its line."
   (let ((end (max start (min col (length text)))))
-    (if (= start end)
-        0
-        (if canvas
-            (canvas-measure-text canvas (subseq text start end) :font font)
-            (measure-text (subseq text start end) :font font)))))
+    (cond ((= start end) 0)
+          ((zerop start) (measure-text-at-scale text (canvas-scale-fp canvas) :end end :font font))
+          (t (canvas-measure-text canvas (subseq text start end) :font font)))))
 
-(defun %measure-gap (text start end space-w font)
-  "Exact pixel width of TEXT[START..END), fast-pathed for all-space gaps."
-  (declare (type fixnum start end space-w))
-  (if (loop for k fixnum from start below end
-            always (char= (char text k) #\Space))
-      (* space-w (- end start))
-      (measure-text (subseq text start end) :font font)))
+(defun %editor-columns (width font scale-fp)
+  "Fit monospace cells in WIDTH without rounding each cell to a logical pixel."
+  (let ((handle (scaled-font-handle font scale-fp)))
+    (if handle
+        (floor (canvas-scale-px width scale-fp)
+               (max 1 (generix.canvas::%measure-prefix handle "M" 1)))
+        (floor width (max 1 (measure-text "M" :font font))))))
 
 (defun paint-unsaved-edge (canvas x y width &optional (height 2))
   (canvas-fill-rect canvas x y width (min height 2) #xF5B942FF))
@@ -3435,17 +3455,18 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
            (font (editor-font-spec app))
            (row-h (max 13 (+ font-px 4)))
            (vis-rows (max 1 (truncate code-h row-h)))
-           (advance (max 1 (measure-text "M" :font font)))
-           (space-w (measure-text " " :font font))
+           (scale-fp (canvas-scale-fp c))
+           (advance (max 1 (canvas-measure-text c "M" :font font)))
            (gutter-w (max 34 (+ 10 (* 3 advance))))
            (code-x (+ well-x 2 gutter-w 4))
            (code-right (+ well-x well-w -3))
            (text-left (+ well-x 3 gutter-w))
-           (hcols (max 16 (truncate (- code-right code-x) advance)))
+           (hcols (max 1 (%editor-columns (- code-right code-x) font scale-fp)))
            ;; One column is kept free for the cursor after the last character.
            (wrap-cols (and (editor-line-wrap-p) (max 8 (1- hcols))))
            (spat (editor-search-pattern app)))
-      (setf (%editor-viewport-code-x app) code-x
+      (setf (%editor-scale-fp app) scale-fp
+            (%editor-viewport-code-x app) code-x
             (%editor-viewport-code-y app) code-y
             (%editor-viewport-row-h app) row-h
             (%editor-viewport-rows app) vis-rows
@@ -3507,26 +3528,17 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
                                            (editor-spark-tint (theme-gutter-bg th)
                                                               (min 255 (* 2 spark)))))
                        ;; /search match highlights (drawn under the selection)
-                       (when (> (length spat) 0)
-                         (let ((pos from) (plen (length spat))
-                               (s-pen-x code-x) (s-pen-col from))
-                           (loop for hit = (search spat full :start2 pos :end2 end :test #'char-equal)
-                                 while hit do
-                                   (when (> hit s-pen-col)
-                                     (incf s-pen-x (%measure-gap full s-pen-col hit space-w font))
-                                     (setf s-pen-col hit))
-                                   (let* ((hit-end (min end (+ hit plen)))
-                                          (match-w (measure-text (subseq full hit hit-end) :font font))
-                                          (sx s-pen-x)
-                                          (sw (max 8 match-w)))
-                                     (when (< sx (- code-right 4))
-                                       (canvas-fill-rect c sx ry (min sw (max 0 (- code-right sx))) row-h
-                                                         (theme-search-bg th))
-                                       (canvas-stroke-rect c sx ry (min sw (max 0 (- code-right sx))) row-h 1
-                                                           (theme-search-border th)))
-                                     (incf s-pen-x match-w)
-                                     (setf s-pen-col hit-end
-                                           pos (+ hit (max 1 plen)))))))
+                       (when (plusp (length spat))
+                         (loop with pos = from
+                               for hit = (search spat full :start2 pos :end2 end :test #'char-equal)
+                               while hit
+                               for sx = (+ code-x (%row-x full from hit font c))
+                               while (< sx (- code-right 4))
+                               do (setf pos (+ hit (length spat)))
+                                  (let* ((right (+ code-x (%row-x full from pos font c)))
+                                         (sw (min (- code-right sx) (max 1 (- right sx)))))
+                                    (canvas-fill-rect c sx ry sw row-h (theme-search-bg th))
+                                    (canvas-stroke-rect c sx ry sw row-h 1 (theme-search-border th)))))
                        ;; Selection highlight (over search matches, under the text)
                        (when in-sel-line
                          (if sel-lines
@@ -3534,9 +3546,8 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
                              (let ((lo row-sel-lo)
                                    (hi row-sel-hi))
                                (when (or (< lo hi) (and (< li sel-el) lastp (<= lo end)))
-                                 (let* ((hx1 (+ code-x (%row-x full from lo font)))
-                                        (sel-w (if (< lo hi) (measure-text (subseq full lo hi) :font font) 0))
-                                        (hx2 (+ hx1 sel-w
+                                 (let* ((hx1 (+ code-x (%row-x full from lo font c)))
+                                        (hx2 (+ code-x (%row-x full from hi font c)
                                                 ;; The line break itself is selected.
                                                 (if (and (< li sel-el) lastp) advance 0)))
                                         (hw (max 2 (- hx2 hx1))))
@@ -3550,32 +3561,24 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
                                              (theme-muted-fg th) :font font))
                        ;; Matching paren highlight box
                        (when (and match-l (= li match-l) (<= from match-c) (< match-c end))
-                         (let ((px (+ code-x (%row-x full from match-c font)))
-                               (pw (max 8 (measure-text "(" :font font))))
+                         (let* ((left (%row-x full from match-c font c))
+                                (px (+ code-x left))
+                                (pw (max 1 (- (%row-x full from (1+ match-c) font c) left))))
                            (canvas-fill-rect c px ry pw row-h (theme-search-bg th))
                            (canvas-stroke-rect c px ry pw row-h 1 (theme-search-border th))))
-                       ;; Syntax-colored spans, cut to this row, advancing pen-x incrementally
-                       (let ((pen-x code-x)
-                             (pen-col from))
+                       ;; Anchor each segment at the caret's measured prefix. Adding
+                       ;; rounded logical advances drifts at fractional cell widths.
+                       (let ((limit (min end (+ from hcols))))
                          (flet ((draw-seg (sa sb fg)
                                   (when (< sa sb)
-                                    (when (> sa pen-col)
-                                      (incf pen-x (%measure-gap full pen-col sa space-w font)))
-                                    (when (< pen-x (- code-right 4))
-                                      (let* ((seg (subseq full sa sb))
-                                             (max-ch (max 1 (truncate (- code-right pen-x) (max 1 advance))))
-                                             (truncated-p (> (length seg) max-ch))
-                                             (drawn (canvas-draw-text
-                                                     c (if truncated-p (truncate-text seg max-ch) seg)
-                                                     pen-x (+ ry 1) fg :font font)))
-                                        (incf pen-x (if truncated-p (measure-text seg :font font) drawn))
-                                        (setf pen-col sb))))))
+                                    (let ((x (+ code-x (%row-x full from sa font c))))
+                                      (when (< x (- code-right 4))
+                                        (canvas-draw-text c (subseq full sa sb) x (+ ry 1) fg :font font))))))
                            (dolist (sp (buffer-syntax-spans buf li th))
                              (destructuring-bind (a b col) sp
-                               (let ((va (max a from)) (vb (min b end)))
+                               (when (>= a limit) (return))
+                               (let ((va (max a from)) (vb (min b limit)))
                                  (when (< va vb)
-                                   (when (>= pen-x (- code-right 4))
-                                     (return))
                                    (if (and row-sel-lo (< row-sel-lo row-sel-hi)
                                             (< va row-sel-hi) (< row-sel-lo vb))
                                        (progn
@@ -3595,8 +3598,8 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
                                (canvas-fill-rect c cx-pos ry 2 (- row-h 1)
                                                  (if caret-in-sel sel-fg (theme-ok-fg th)))
                                (let ((cur-w (if (< cur-c full-len)
-                                                (max 6 (canvas-measure-text c (string (char full cur-c)) :font font))
-                                                (max 9 advance))))
+                                                (max 1 (- (+ code-x (%row-x full from (1+ cur-c) font c)) cx-pos))
+                                                advance)))
                                  (canvas-stroke-rect c cx-pos ry cur-w (- row-h 1) 2
                                                      (if (member mode '(:visual :visual-line))
                                                          (bevel-ramp-hi ar)

@@ -5,6 +5,13 @@
 
 (in-package #:generix.editor)
 
+;; Scope syntax decorations to the view being painted, even when several
+;; editor widgets share the same buffer.
+(defmethod generix.ui:ui-render :around ((view editor-core) canvas theme root)
+  (setf (%editor-scale-fp view) (canvas-scale-fp canvas))
+  (let ((*rendering-editor* view))
+    (call-next-method)))
+
 (defclass ui-editor-view (generix.ui:ui-node editor-core)
   ((buffer :initarg :buffer :accessor editor-view-buffer)
    (read-only-p :initarg :read-only-p :initform t :accessor editor-view-read-only-p)
@@ -73,21 +80,21 @@
 (defconstant +ev-row-h+ 20)
 (defconstant +ev-gutter+ 40)
 
-(defun ev-char-w () (max 1 (measure-text "M" :font :mono-small)))
 (defun ev-visible-rows (view) (max 1 (floor (- (generix.ui:ui-h view) 8) +ev-row-h+)))
-(defun ev-visible-cols (view &optional (char-w (ev-char-w)))
-  (max 8 (floor (- (generix.ui:ui-w view) +ev-gutter+ 8) char-w)))
+(defun ev-visible-cols (view)
+  (max 8 (%editor-columns (- (generix.ui:ui-w view) +ev-gutter+ 8) :mono-small (%editor-scale-fp view))))
 
-(defun ev-wrap-cols (view &optional (char-w (ev-char-w)))
+(defun ev-wrap-cols (view &optional (visible (ev-visible-cols view)))
   (setf (editor-wrap-cols view)
         (and (editor-line-wrap-p) (> (generix.ui:ui-w view) (+ +ev-gutter+ 24))
-             (max 8 (1- (ev-visible-cols view char-w))))))
+             (max 8 (1- visible)))))
 
 (defun ev-display-rows (view &optional (extra 0))
   (buffer-display-rows (editor-view-buffer view) (+ (ev-visible-rows view) extra) (ev-wrap-cols view)))
 
 (defun ev-reveal-cursor (view)
-  (buffer-reveal-cursor (editor-view-buffer view) (ev-visible-rows view) (ev-wrap-cols view)))
+  (let ((visible (ev-visible-cols view)))
+    (buffer-reveal-cursor (editor-view-buffer view) (ev-visible-rows view) (ev-wrap-cols view visible) visible)))
 
 (defmethod generix.ui:ui-measure ((view ui-editor-view) w h)
   (declare (ignore w h))
@@ -106,9 +113,9 @@
          (w (generix.ui:ui-w view))
          (h (generix.ui:ui-h view))
          (r (theme-chrome-ramp theme))
-         (step (ev-char-w))
-         (cw (ev-visible-cols view step))
-         (cols (ev-wrap-cols view step))
+         (step (max 1 (canvas-measure-text c "M" :font :mono-small)))
+         (cw (ev-visible-cols view))
+         (cols (ev-wrap-cols view cw))
          (vis-rows (ev-visible-rows view))
          (scroll (if cols 0 (buffer-scroll-col b)))
          (text-x (+ x +ev-gutter+))
@@ -120,7 +127,7 @@
          (selected (bevel-ramp-base (theme-active-ramp theme))))
     (canvas-fill-bevel-rect c x y w h (theme-well-base theme) (bevel-ramp-hi r) (bevel-ramp-lo r)
                             :bevel 1 :sunken-p t)
-    (with-canvas-clip (c (+ x 1) (+ y 1) (max 0 (- w 2)) (max 0 (- h 2)))
+    (generix.ui:with-widget-clip (c (+ x 1) (+ y 1) (max 0 (- w 2)) (max 0 (- h 2)))
       (canvas-fill-rect c (+ x 1) (+ y 1) (- +ev-gutter+ 5) (max 0 (- h 2)) (theme-gutter-bg theme))
       (multiple-value-bind (sl sc el ec linewise) (editor-selection-range view)
         (loop for (line start end) in (buffer-display-rows b (+ vis-rows 1) cols)
@@ -129,7 +136,7 @@
                 (let* ((text (aref lines line)) (len (length text)) (lastp (= end len))
                        (lo (if cols start (min len scroll)))
                        (hi (if cols end (min len (+ scroll cw 1)))))
-                  (flet ((px (col) (+ text-x (* step (- col lo)))))
+                  (flet ((px (col) (+ text-x (%row-x text lo col :mono-small c))))
                     (when (and focused (= line cursor-line))
                       (canvas-fill-rect c (- text-x 3) sy (max 0 (- w +ev-gutter+)) +ev-row-h+
                                         (theme-cur-line-bg theme)))
@@ -137,8 +144,9 @@
                       (loop with at = lo
                             for hit = (and (< at hi) (search pattern text :start2 at :end2 hi :test #'char-equal))
                             while hit
-                            do (canvas-fill-rect c (px hit) sy (* step (length pattern)) +ev-row-h+ (theme-search-bg theme))
-                               (setf at (+ hit (length pattern)))))
+                            do (let ((left (px hit)))
+                                 (setf at (+ hit (length pattern)))
+                                 (canvas-fill-rect c left sy (- (px at) left) +ev-row-h+ (theme-search-bg theme)))))
                     (when (and sl (<= sl line el))
                       (if linewise
                           (canvas-fill-rect c (- text-x 3) sy (max 0 (- w +ev-gutter+)) +ev-row-h+ selected)
@@ -146,8 +154,9 @@
                                 (to (min hi (if (= line el) ec end)))
                                 (brk (if (and (< line el) lastp) step 0)))
                             (when (and (<= from hi) (or (< from to) (plusp brk)))
-                              (canvas-fill-rect c (px from) sy (+ (* step (max 0 (- to from))) brk)
-                                                +ev-row-h+ selected)))))
+                              (let ((left (px from)))
+                                (canvas-fill-rect c left sy (+ (max 0 (- (px to) left)) brk)
+                                                  +ev-row-h+ selected))))))
                     (if (zerop start)
                         (canvas-draw-text c (format nil "~3D" (1+ line)) (+ x 3) (+ sy 2)
                                           (theme-muted-fg theme) :font :mono-small)
@@ -163,10 +172,11 @@
                                (or (< cursor-col end) (and lastp (= cursor-col end))))
                       (if (eq mode :insert)
                           (canvas-fill-rect c (px cursor-col) (+ sy 2) 2 15 (theme-well-fg theme))
-                          (progn
-                            (canvas-fill-rect c (px cursor-col) (+ sy 2) step 15 (theme-well-fg theme))
+                          (let* ((left (px cursor-col))
+                                 (width (if (< cursor-col len) (max 1 (- (px (1+ cursor-col)) left)) step)))
+                            (canvas-fill-rect c left (+ sy 2) width 15 (theme-well-fg theme))
                             (when (< cursor-col len)
-                              (canvas-draw-text c (string (char text cursor-col)) (px cursor-col) (+ sy 2)
+                              (canvas-draw-text c (string (char text cursor-col)) left (+ sy 2)
                                                 (theme-well-base theme) :font :mono-small)))))))))
       ;; Bottom mode / minibuffer badge
       (if (editor-minibuffer-active-p view)
@@ -186,14 +196,11 @@
                                 (bevel-ramp-fg badge) :font :mono-small)))))))
 
 (defun ev-pointer-position (view x y)
-  (let* ((step (ev-char-w))
-         (cols (ev-wrap-cols view step))
+  (let* ((cols (ev-wrap-cols view))
          (b (editor-view-buffer view))
          (rows (buffer-display-rows b (ev-visible-rows view) cols)))
-    (buffer-row-position b rows (floor (- y (generix.ui:ui-y view) 3) +ev-row-h+)
-                         (+ (if cols 0 (buffer-scroll-col b))
-                            (max 0 (round (- x (generix.ui:ui-x view) +ev-gutter+) step)))
-                         cols t)))
+    (%editor-position-at-x b rows (floor (- y (generix.ui:ui-y view) 3) +ev-row-h+) cols
+                           (- x (generix.ui:ui-x view) +ev-gutter+) :mono-small (%editor-scale-fp view))))
 
 (defmethod generix.ui:ui-handle-pointer ((view ui-editor-view) phase x y button mods)
   (declare (ignore mods))

@@ -16,6 +16,8 @@
 (defpackage #:generix.test-workbench-ide
   (:use #:cl #:generix.test-helpers)
   (:local-nicknames (#:ed #:generix.editor)
+                    (#:cv #:generix.canvas)
+                    (#:th #:generix.theme)
                     (#:wb #:generix.workbench)
                     (#:ui #:generix.ui)
                     (#:sess #:generix.session)
@@ -24,6 +26,93 @@
 
 (defmacro check (label form)
   `(run-check ,label ,form))
+
+(defun same-pixels-p (a b x y w h)
+  (let ((scale (cv:canvas-scale-fp a)))
+    (flet ((px (v) (cv:canvas-scale-px v scale)))
+      (loop for row from (px y) below (px (+ y h))
+            for base = (* row (cv:canvas-stride a))
+            always (loop for off from (+ base (* 4 (px x))) below (+ base (* 4 (px (+ x w)))) by 4
+                         always (= (sb-sys:sap-ref-32 (cv:canvas-sap a) off)
+                                   (sb-sys:sap-ref-32 (cv:canvas-sap b) off)))))))
+
+(defun check-closing-parens (app class text size scale scroll)
+  ;; Compare the actual widget against a single draw per glyph. Include the
+  ;; empty area beyond EOL, where the old overlay painted extra parentheses.
+  (let* ((ed:*editor-line-wrap* nil)
+         (b (ed:make-editor-buffer :text text :syntax :lisp))
+         (view (make-instance class :app app :buffer b :font-size size :mode :insert))
+         (root (make-instance 'ui:ui-root :children (list view)))
+         (actual (cv:make-rgba-canvas 460 80 :scale-fp scale))
+         (expected (cv:make-rgba-canvas 460 80 :scale-fp scale))
+         (font (ed:editor-font-spec view))
+         (row-h (wb::code-row-height view))
+         (ch (nth-value 1 (cv:font-metrics :font font)))
+         (y (+ 3 (max 1 (floor (- row-h ch) 2))))
+         (end (length text)))
+    (flet ((x (col) (+ (wb::code-gutter view)
+                       (cv:canvas-measure-text actual (subseq text scroll col) :font font))))
+      (unwind-protect
+           (progn
+             (ui:ui-layout view 0 0 460 80)
+             (setf (ui:ui-focused-node root) view
+                   (ed:buffer-scroll-col b) scroll)
+             (dolist (theme (th:list-themes))
+               (loop for state in '(:pair :after :selection)
+                     for col = (if (eq state :pair) (- end 2) end)
+                     for ramp = (th:theme-active-ramp theme)
+                     for selected = (and (eq state :selection) (th:bevel-ramp-fg ramp))
+                     do
+                 (setf (ed:buffer-cursor-col b) col
+                       (ed:buffer-mark b) (when selected (cons 0 (- end 3))))
+                 (ui:ui-render view actual theme root)
+                 (cv:canvas-clear expected (th:theme-cur-line-bg theme))
+                 (when selected
+                   (cv:canvas-fill-rect expected (x (- end 3)) 3 (- (x end) (x (- end 3))) row-h
+                                        (th:bevel-ramp-base ramp)))
+                 (loop for i from (- end 3)
+                       for color in (list (th:theme-syn-num theme) (th:theme-syn-kw theme)
+                                          (th:theme-well-fg theme))
+                       do (cv:canvas-draw-text expected ")" (x i) y (or selected color) :font font))
+                 (when (< col end)
+                   (cv:canvas-stroke-rect expected (x col) 4 (- (x (1+ col)) (x col)) (- row-h 3)
+                                          1 (th:bevel-ramp-base ramp)))
+                 (cv:canvas-fill-rect expected (x col) y 2 (min ch (- row-h 2))
+                                      (or selected (th:theme-well-fg theme)))
+                 (unless (and (same-pixels-p actual expected (x (- end 3)) 3 70 row-h)
+                              (= col (nth-value 1 (wb::pointer-position view (x col) y))))
+                   (error "~A ~A size ~D at scale ~D ~A" class (th:theme-name theme) size scale state))))
+             t)
+        (cv:destroy-rgba-canvas expected)
+        (cv:destroy-rgba-canvas actual)))))
+
+(defun test-paren-rendering (app)
+  (cv:ensure-fonts-loaded)
+  (check "Editor draws each closing parenthesis once and aligns the caret and matching box across themes"
+    (and (check-closing-parens app 'wb:ui-code-view "(defun foo (bar (baz)))" 13 65536 0)
+         (check-closing-parens app 'wb:ui-code-view "(defun foo (bar (baz)))" 20 65536 0)
+         (check-closing-parens app 'wb:ui-code-view "(defun foo (bar (baz)))" 13 131072 0)))
+  (check "Shader Lisp keeps zoomed, horizontally scrolled parentheses and caret aligned at 1.5x"
+    (check-closing-parens app 'wb::shader-code-view "(vec4 (+ uv (sin 0.5)))" 16 98304 3))
+  (let* ((buf (ed:make-editor-buffer :text (format nil "(list~%  \"()\" #\\) ) ; )") :syntax :lisp))
+         (view (make-instance 'wb:ui-code-view :app app :buffer buf))
+         (theme (th:active-theme))
+         (base (ed:buffer-syntax-spans buf 1 theme)))
+    (flet ((runs () (ed:editor-decorate-spans view buf 1 theme base)))
+      (let ((first (runs)))
+        (check "Rainbow spans only split structural delimiters and leave the base runs intact"
+          (and (eq first (runs))
+               (eq base (ed:buffer-syntax-spans buf 1 theme))
+               (equal (find 11 first :key #'first) (list 11 12 (th:theme-well-fg theme)))
+               (equal (find 2 first :key #'first) (list 2 6 (th:theme-syn-str theme)))
+               (equal (find 13 first :key #'first) (list 13 16 (th:theme-syn-com theme)))))
+        (let ((before (settled-heap-bytes)))
+          (dotimes (i 1000) (runs))
+          (let ((delta (- (settled-heap-bytes) before)))
+            (check "Cached rainbow runs allocate 0 B" (zerop delta))))
+        (ed:buffer-insert-char buf #\;)
+        (check "Editing another line invalidates the matching state of unchanged closing parens"
+          (equal (find 11 (runs) :key #'first) (list 11 12 (th:theme-err-fg theme))))))))
 
 (defun test-ide-workbench ()
   (let ((session (sess:make-workspace-session :library "build/libhal_mock.so"
@@ -36,6 +125,7 @@
                 (app (win:native-window-app w))
                 (view (wb:workbench-code app)))
            (sess:session-step session :timeout-ms 1)
+           (test-paren-rendering app)
 
            ;; 1. Multi-language detection + syntax highlighting via generix.syntax
            (let ((c-buf (ed:make-editor-buffer :name "hal.c" :pathname #P"/tmp/hal.c"
@@ -165,7 +255,7 @@ uint32_t add_u32(uint32_t a, uint32_t b) {
                                            wb:ide-show-system-browser wb:ide-toggle-cheatsheet
                                            wb:ide-attach-lsp wb:ide-buffer-diagnostics
                                            wb:ide-arglist-text wb:ide-poll-lsp wb:ide-close-lsp-servers
-                                           ed:buffer-language ed:buffer-syntax-engine)
+                                           ed:buffer-language ed:buffer-syntax-engine ed:editor-decorate-spans)
                               unless (documentation sym 'function) collect sym)))
              (check "Every exported Workbench IDE integration function has a docstring"
                (null undoc)))

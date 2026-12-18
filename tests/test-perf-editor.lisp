@@ -369,6 +369,37 @@
     (check "%col-for-pixel-x binary search matches linear reference across every pixel"
       (zerop mismatches))))
 
+(defun scaled-view-tests ()
+  (ensure-fonts-loaded)
+  (let* ((ed:*editor-line-wrap* nil)
+         (text "(defun foo (bar (baz)))")
+         (buf (ed:make-editor-buffer :text text))
+         (view (make-instance 'ed:ui-editor-view :buffer buf :read-only-p nil :mode :insert))
+         (root (make-instance 'ui-root :children (list view)))
+         (theme (active-theme)))
+    (ui-layout view 0 0 400 80)
+    (setf (ui-focused-node root) view
+          (ed:buffer-scroll-col buf) 3
+          (ed:buffer-cursor-col buf) (length text))
+    (dolist (scale '(98304 131072))
+      (let ((canvas (make-rgba-canvas 400 80 :scale-fp scale)))
+        (unwind-protect
+             (progn
+               (ui-render view canvas theme root)
+               (let* ((x (+ ed::+ev-gutter+ (canvas-measure-text canvas (subseq text 3) :font :mono-small)))
+                      (offset (+ (* (canvas-stride canvas) (canvas-scale-px 9 scale))
+                                 (* 4 (canvas-scale-px x scale)))))
+                 (check "Embedded editor paints the caret just after the last scaled, scrolled glyph"
+                   (= (sb-sys:sap-ref-32 (canvas-sap canvas) offset)
+                      (generix.canvas::%rgba->premul-argb32 (theme-well-fg theme)))))
+               (check "Embedded and standalone clicks round-trip at scaled column boundaries"
+                 (loop for i from 3 to (length text)
+                       for x = (+ ed::+ev-gutter+ (canvas-measure-text canvas (subseq text 3 i) :font :mono-small))
+                       for sx = (measure-text-at-scale text scale :end i :font :mono)
+                       always (and (= i (nth-value 1 (ed::ev-pointer-position view x 9)))
+                                   (= i (ed::%col-for-pixel-x text 0 sx t :mono scale))))))
+          (destroy-rgba-canvas canvas))))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; 5. Incremental buffer-form-at-point Accuracy & Locality
 ;;; ---------------------------------------------------------------------------
@@ -490,4 +521,5 @@
   (syntax-cache-tests)
   (col-for-pixel-x-tests)
   (form-at-point-tests)
-  (search-count-cache-tests))
+  (search-count-cache-tests)
+  (scaled-view-tests))

@@ -115,8 +115,11 @@
                   (ide-state-arg-text st) text)
             text)))))
 
+(defstruct (paren-row (:constructor make-paren-row (delimiters)))
+  delimiters base runs)
+
 (defun %ide-paren-vec (app b)
-  "Return cached vector of per-line paren-span lists for Lisp buffer B (0 B when unchanged)."
+  "Cache delimiters by revision. Rows acquire their color runs lazily when displayed."
   (when (eq (ed:buffer-language b) :lisp)
     (let ((st (%ide-state app))
           (rev (ed:buffer-revision b)))
@@ -143,7 +146,10 @@
           (values (ide-state-match-partner-line st)
                   (ide-state-match-partner-col st))
           (multiple-value-bind (ml mc)
-              (ignore-errors (generix.lisp-structural:find-matching-paren (ed:buffer-lines b) line col))
+              (ignore-errors
+                (let ((text (aref (ed:buffer-lines b) line)))
+                  (when (and (< col (length text)) (find (char text col) "()"))
+                    (ed:buffer-matching-paren b))))
             (setf (ide-state-match-buf st) b
                   (ide-state-match-rev st) rev
                   (ide-state-match-line st) line
@@ -166,6 +172,41 @@
         (3 (theme-syn-str theme))
         (otherwise (theme-syn-def theme)))))
 
+(defun %rainbow-runs (spans parens theme)
+  "Split the ordered syntax runs at real Lisp delimiters. Each glyph is painted once."
+  (let ((runs nil))
+    (dolist (span spans (nreverse runs))
+      (destructuring-bind (start end color) span
+        (loop while parens
+              for p = (first parens)
+              for col = (generix.lisp-structural:paren-span-col p)
+              while (< col end)
+              do (when (< start col)
+                   (push (list start col color) runs))
+                 (push (list col (1+ col)
+                             (%rainbow-paren-color
+                              (generix.lisp-structural:paren-span-depth p)
+                              (generix.lisp-structural:paren-span-matched-p p) theme))
+                       runs)
+                 (setf start (1+ col))
+                 (pop parens))
+        (when (< start end)
+          (push (if (= start (first span)) span (list start end color)) runs))))))
+
+(defmethod ed:editor-decorate-spans ((view ui-code-view) b line theme spans)
+  ;; The structural scan depends on the entire document, whereas base runs
+  ;; change identity on a theme switch. Both must still match to reuse colors.
+  (let* ((rows (%ide-paren-vec (code-app view) b))
+         (entry (and rows (< line (length rows)) (aref rows line))))
+    (if entry
+        (let ((row (if (paren-row-p entry) entry
+                       (setf (aref rows line) (make-paren-row entry)))))
+          (unless (eq spans (paren-row-base row))
+            (setf (paren-row-runs row) (%rainbow-runs spans (paren-row-delimiters row) theme)
+                  (paren-row-base row) spans))
+          (paren-row-runs row))
+        spans)))
+
 (defun %diag-severity-color (severity theme)
   (case severity
     (:error (theme-err-fg theme))
@@ -173,7 +214,8 @@
     (otherwise (theme-syn-kw theme))))
 
 (defun ide-render-line-decorations (view c theme line text lo hi sy text-x content-x step row-h font)
-  "Paint rainbow paren tints, active matching-paren highlight, and diagnostic markers for one editor row."
+  "Paint matching outlines and diagnostics at the same measured boundaries as the caret."
+  (declare (ignore step))
   (let* ((app (code-app view))
          (b (code-buffer view))
          (diags (ide-buffer-diagnostics app b)))
@@ -192,30 +234,20 @@
             (canvas-fill-rect c (+ content-x 2) (+ sy (floor (- row-h 5) 2)) 4 4 col)
             (when (< lo hi)
               (canvas-fill-rect c text-x (+ sy row-h -2)
-                                (* step (max 1 (- hi lo))) 1 col))))))
-    ;; 2. Rainbow parens + matching paren box (Lisp buffers only)
-    (let ((pvec (%ide-paren-vec app b)))
-      (when (and pvec (< line (length pvec)))
-        (let ((lspans (aref pvec line))
-              (cline (ed:buffer-cursor-line b))
-              (ccol (ed:buffer-cursor-col b)))
-          (when lspans
-            (multiple-value-bind (ml mc) (%ide-matching-paren app b)
-              (dolist (sp lspans)
-                (let ((pcol (generix.lisp-structural:paren-span-col sp)))
-                  (when (and (<= lo pcol) (< pcol hi) (< pcol (length text)))
-                    (let* ((px (+ text-x (* step (- pcol lo))))
-                           (matched (generix.lisp-structural:paren-span-matched-p sp))
-                           (depth (generix.lisp-structural:paren-span-depth sp))
-                           (is-pair (and ml mc
-                                         (or (and (= line cline) (= pcol ccol))
-                                             (and (= line ml) (= pcol mc)))))
-                           (rgba (%rainbow-paren-color depth matched theme)))
-                      (when is-pair
-                        (canvas-stroke-rect c px (+ sy 1) step (max 12 (- row-h 3)) 1
-                                            (bevel-ramp-base (theme-active-ramp theme))))
-                      (canvas-draw-text c (if (eq (generix.lisp-structural:paren-span-kind sp) :open) "(" ")")
-                                        px (+ sy 2) rgba :font font))))))))))))
+                                (ed::%row-x text lo hi font c) 1 col))))))
+    ;; A rounded single-cell advance accumulates error on scaled canvases.
+    ;; Measure both edges from the visible row origin, including after wrap.
+    (multiple-value-bind (ml mc) (%ide-matching-paren app b)
+      (when ml
+        (flet ((outline (row col)
+                 (when (and (= line row) (<= lo col) (< col hi))
+                   (let ((left (ed::%row-x text lo col font c))
+                         (right (ed::%row-x text lo (1+ col) font c)))
+                     (canvas-stroke-rect c (+ text-x left) (+ sy 1)
+                                         (max 1 (- right left)) (max 12 (- row-h 3)) 1
+                                         (bevel-ramp-base (theme-active-ramp theme)))))))
+          (outline (ed:buffer-cursor-line b) (ed:buffer-cursor-col b))
+          (outline ml mc))))))
 
 (defun ide-render-code-footer (view c theme x y)
   "Paint the live arglist hint bar and optional F1 structural cheatsheet strip inside ui-code-view."
