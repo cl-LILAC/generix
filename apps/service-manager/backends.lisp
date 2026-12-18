@@ -289,6 +289,8 @@ Returns (VALUES OK-P RESULT-OR-NIL ERROR-MESSAGE-OR-NIL)."
      :known-good-p (not (null (getf plist :known-good-p)))
      :trial-p (not (null (getf plist :trial-p)))
      :unhealthy-p (not (null (getf plist :unhealthy-p)))
+     :metadata (append (list :running-p (getf plist :running-p) :scope (getf plist :scope))
+                       (getf plist :metadata))
      :created-at (getf plist :created-at))))
 
 (defun %lilac-plist->log-line (plist)

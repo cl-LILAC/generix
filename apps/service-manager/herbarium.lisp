@@ -23,9 +23,9 @@
             (error "~A failed (~A) ~A" (first argv) code detail))))
     out))
 
-(defun herb-ctl (args &optional (timeout 30))
+(defun herb-ctl (args &optional (timeout 30) (domain "gen"))
   (let ((reply (%safe-read-cl-init-sexp
-                (herb-command (append '("lilac-ctl" "gen") args '("--sexp")) timeout))))
+                (herb-command (append (list "lilac-ctl" domain) args '("--sexp")) timeout))))
     (cond ((or (eq reply :auth-required) (and (consp reply) (eq (car reply) :auth-required)))
            (error "Authorization required. Authenticate with LILAC and retry."))
           ((and (consp reply) (eq (car reply) :ok))
@@ -113,7 +113,11 @@
   (if (eq t (getf row :abi-compatible-p)) "Compatible"
       (format nil "ABI · ~A" (or (getf row :abi-reasons) "unknown"))))
 
-(defun herb-pull (registry channel row progress &optional (ctl #'herb-ctl))
+(defun herb-world-ctl (args &optional (timeout 30))
+  (herb-ctl args timeout "world"))
+
+(defun herb-pull (registry channel row progress &optional (ctl #'herb-ctl)
+                                                  (world-ctl #'herb-world-ctl))
   (unless (eq t (getf row :abi-compatible-p)) (error "ABI check failed"))
   (let ((args (list "pull" "desktop" "--registry" (getf registry :name)
                     "--channel" channel "--id" (getf row :id) "--activate")))
@@ -129,7 +133,16 @@
                    (equal (getf row :sha256) (getf plan :sha256)))
         (error "Unverified, incompatible or changed plan. Refresh the registry.")))
     (funcall progress "Downloading, verifying and starting trial…")
-    (funcall ctl args 1800)))
+    ;; Bind the bytes shown on the card to this pull, even if the channel
+    ;; changed between the final confirmation and the second index fetch.
+    (let ((installed (funcall world-ctl
+                              (list "pull" "--registry" (getf registry :name)
+                                    "--channel" channel "--id" (getf row :id)
+                                    "--sha256" (getf row :sha256)) 1800)))
+      (unless (and (getf installed :installed) (equal (getf installed :id) (getf row :id))
+                   (equal (getf installed :sha256) (getf row :sha256)))
+        (error "Could not verify the installed world"))
+      (funcall world-ctl (list "trial" (getf row :id))))))
 
 (defun herb-card (row pull)
   (let ((abi (herb-abi row)))
@@ -146,7 +159,12 @@
                             (%format-universal-time-short (getf row :created-at)))
                     :font :mono-small :color-role :muted)
             (ui-lbl (or (getf row :description) "") :shrink-p t :tooltip (or (getf row :description) ""))
-            (let ((git (format nil "Git  ~A" (or (getf row :git) "unreported"))))
+            (let* ((world (getf row :world))
+                   (git (if world
+                            (format nil "From ~A  ·  SBCL ~A  ·  ~A"
+                                    (getf world :parent) (or (getf world :sbcl-version) "?")
+                                    (or (getf world :os-snapshot) "No OS snapshot"))
+                            (format nil "Git  ~A" (or (getf row :git) "unreported")))))
               (ui-lbl git :shrink-p t :font :mono-small :tooltip git))))))
 
 (defun herb-panel (inbox refresh-local local-p
@@ -192,7 +210,7 @@
                         (herb-pull reg ch row #'progress)
                         (post (lambda ()
                                 (lock-controls nil)
-                                (setf (ui-label-text note) "Trial requested. Refresh to browse again.")
+                                (setf (ui-label-text note) "Trial scheduled for your next login.")
                                 (funcall refresh-local)))))))
              (card (reg ch row install)
                (herb-card row (when (and install (eq t (getf row :abi-compatible-p)))
@@ -260,17 +278,31 @@
            (probe-file "/run/lilac/hostd.sock")
            (%command-in-path-p "lilac-ctl"))
       (handler-case
-          (values (mapcar #'%lilac-plist->generation (herb-ctl '("list"))) t)
+          (let* ((worlds (herb-world-ctl '("list")))
+                 (system (ignore-errors (herb-ctl '("list"))))
+                 (others (remove :desktop system :key (lambda (row) (getf row :slot)))))
+            (values (mapcar #'%lilac-plist->generation (append worlds others)) :world))
         (error (e) (values nil t (princ-to-string e))))
       (svc-list-generations backend)))
 
-(defun herb-local-action (action slot id active)
+(defun herb-local-action (action slot id active &optional (world-ctl #'herb-world-ctl))
   (let ((name (string-downcase (string slot))))
     (handler-case
         (progn
-          (herb-ctl (ecase action
-                      (:activate (list "activate" name id))
-                      (:confirm (list "confirm" name))
-                      (:rollback (append (list "rollback" name) (unless active (list id))))))
-          (values t (format nil "~A succeeded for ~A" action name)))
+          (if (eq slot :desktop)
+              (funcall world-ctl
+                       (ecase action
+                         (:activate (list "trial" id))
+                         (:verify (list "verify" id))
+                         (:confirm (unless active (error "Select the active trial to confirm it"))
+                                   (list "confirm"))
+                         (:rollback (if active (list "rollback") (list "rollback" id)))))
+              (herb-ctl (ecase action
+                          (:activate (list "activate" name id))
+                          (:confirm (list "confirm" name))
+                          (:rollback (append (list "rollback" name) (unless active (list id)))))))
+          (values t (case action
+                      (:verify (format nil "~A matches its installed files" id))
+                      (:activate (format nil "~A scheduled for trial at next login" id))
+                      (t (format nil "~A succeeded for ~A" action name)))))
       (error (e) (values nil (princ-to-string e))))))

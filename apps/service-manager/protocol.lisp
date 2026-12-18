@@ -290,6 +290,7 @@
    (known-good-p :initarg :known-good-p :initform nil :accessor generation-known-good-p)
    (trial-p :initarg :trial-p :initform nil :accessor generation-trial-p)
    (unhealthy-p :initarg :unhealthy-p :initform nil :accessor generation-unhealthy-p)
+   (metadata :initarg :metadata :initform nil :reader %generation-metadata)
    (created-at :initarg :created-at :initform nil :accessor generation-created-at))
   (:documentation "A rollbackable lilac-init per-slot generation descriptor presentation."))
 
@@ -423,6 +424,10 @@
                           (if (generation-trial-p g) "yes" "no")
                           (if (generation-unhealthy-p g) "yes" "no")))
           (format nil "Created      ~A" (or (generation-created-at g) "--"))
+          (format nil "Origin       ~A" (or (getf (%generation-metadata g) :origin) "--"))
+          (format nil "Parent       ~A" (or (getf (%generation-metadata g) :parent) "--"))
+          (format nil "OS at save   ~A" (or (getf (%generation-metadata g) :os-snapshot) "--"))
+          (format nil "Bundle       ~A" (or (getf (%generation-metadata g) :bundle-sha256) "--"))
           (format nil "Command      ~S" (generation-command g))
           (format nil "Description  ~A" (generation-description g)))))
 
@@ -475,6 +480,9 @@
              "Trial" (if (generation-trial-p g) "yes" "no")
              "Unhealthy" (if (generation-unhealthy-p g) "yes" "no")
              "Command" (when (generation-command g) (format nil "~S" (generation-command g)))
+             "Origin" (getf (%generation-metadata g) :origin)
+             "Parent" (getf (%generation-metadata g) :parent)
+             "OS at save" (getf (%generation-metadata g) :os-snapshot)
              "Created" (generation-created-at g))
     :body (when (plusp (length (generation-description g))) (generation-description g))))
 

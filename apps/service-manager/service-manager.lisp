@@ -504,8 +504,13 @@
                                      (generation-known-good-p g) (generation-trial-p g)
                                      (generation-unhealthy-p g)))
              (pw (max 74 (+ 10 (measure-text pill :font :mono-small))))
+             (meta (%generation-metadata g))
              (cmd (generation-command g))
              (cmd-str (cond
+                        ((getf meta :origin)
+                         (format nil "~:[~;Running  ·  ~]~(~A~)~@[  ·  from ~A~]~@[  ·  ~A~]"
+                                 (getf meta :running-p) (getf meta :origin)
+                                 (getf meta :parent) (getf meta :os-snapshot)))
                         ((stringp cmd) cmd)
                         ((and (listp cmd) cmd) (format nil "~{~A~^ ~}" cmd))
                         (t ""))))
@@ -839,6 +844,8 @@
     (dolist (id '(:svc-gen-activate :svc-gen-confirm :svc-gen-rollback))
       (let ((button (ui-find-node (ui-app-root app) id)))
         (when button (setf (ui-enabled-p button) (not (null generations))))))
+    (let ((verify (ui-find-node (ui-app-root app) :svc-gen-verify)))
+      (when verify (setf (ui-enabled-p verify) (and (eq cli :world) (not (null generations))))))
     (svc-gen-list-rebuild-cache (%w-gen-list app) generations :empty-note note)
     (setf (svc-app-selected-generation app) (svc-gen-list-selected (%w-gen-list app)))
     (setf (ui-label-text (%w-gen-summary app))
@@ -1012,7 +1019,7 @@
            (values t "Dispatched")))))))
 
 (defun svc-app-generation-action (app action &optional gen)
-  "Run generation ACTION (:ACTIVATE, :CONFIRM, or :ROLLBACK) on GEN (defaulting to selected generation)."
+  "Run generation ACTION (:ACTIVATE, :CONFIRM, :VERIFY or :ROLLBACK) on GEN (defaulting to selected generation)."
   (let ((g (or gen (svc-app-selected-generation app)))
         (backend (svc-app-backend app)))
     (unless (and g backend)
@@ -1021,6 +1028,9 @@
     (let ((slot (generation-slot g))
           (id (generation-id g))
           (cli (%generation-cli app)))
+      (when (and (eq action :verify) (not (and (eq slot :desktop) (eq cli :world))))
+        (%svc-set-footer app "Select an installed desktop world to verify")
+        (return-from svc-app-generation-action (values nil "No desktop world selected")))
       (flet ((run-op ()
                (when cli
                  (return-from run-op (herb-local-action action slot id (generation-active-p g))))
@@ -1372,6 +1382,9 @@
                                                 (lambda () (svc-app-generation-action app :rollback))
                                                 :id :svc-gen-rollback
                                                 :hint "Roll slot back to KNOWN-GOOD or selected generation")
+                                        (ui-btn "Verify" (lambda () (svc-app-generation-action app :verify))
+                                                :id :svc-gen-verify :enabled-p nil
+                                                :hint "Check installed files against the saved digest")
                                         (ui-btn "Inspect" (lambda () (svc-app-inspect app))
                                                 :id :svc-gen-inspect :hint "Inspect generation presentation [i]")
                                         (ui-btn "Agent" (lambda () (svc-app-send-to-agent app))
