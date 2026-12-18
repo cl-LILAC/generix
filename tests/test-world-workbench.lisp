@@ -192,12 +192,22 @@
         (ed:buffer-save buffer)
         (run-check "Save As can create and revisit a new file in the working tree"
           (equal "updated" (uiop:read-file-string file))))))
+  ;; A second live login for this UID may be the host's default. Exercise
+  ;; the direct command as well as Epoch, which selects a fork on its map.
+  (world:save-world nil)
+  (wait-for-job)
+  (run-check "Save World builds the fork whose open buffers were checked"
+    (and (equal world::*saved-id* "gen-direct")
+         (member "world save --base gen-001"
+                 (uiop:read-file-lines (merge-pathnames "calls" dir)) :test #'equal)))
   (world:open-workbench-world *app*)
   (activate :map-fork)
   (activate :world-save)
   (activate :apply)
   (run-check "Save completes asynchronously and supplies an explicit trial ID"
     (and (equal world::*saved-id* "gen-002")
+         (member "world save --base gen-001 --sexp"
+                 (uiop:read-file-lines (merge-pathnames "calls" dir)) :test #'equal)
          (equal "gen-002" (ep::shown (epoch-app)))))
   (activate :world-trial)
   (run-check "First trial action only requests confirmation"
@@ -263,7 +273,13 @@ case \"$2\" in
     echo \"(:status $status :desktops ((:id \\\"gen-001\\\") $child) :forks ($forks))\" ;;
   status) echo \"$status\" ;;
   fork) touch forked; echo \"(:id \\\"gen-001\\\" :path \\\"$PWD/fork/\\\")\" ;;
-  save) touch saved; echo '(:id \"gen-002\")' ;;
+  save)
+    case \"$*\" in
+      'world save') echo gen-other-login ;;
+      'world save --base gen-001') echo gen-direct ;;
+      'world save --base gen-001 --sexp') touch saved; echo '(:id \"gen-002\")' ;;
+      *) exit 64 ;;
+    esac ;;
   trial) touch trial; echo '(:trial \"gen-002\")' ;;
   confirm) touch confirmed; echo '(:confirmed t)' ;;
   rollback) echo '(:active \"gen-001\")' ;;

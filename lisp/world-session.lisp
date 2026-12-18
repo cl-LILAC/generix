@@ -150,12 +150,15 @@
   (declare (ignore target))
   (with-world
     (when *pending-review* (error "Record or discard the open LIVE review before saving."))
-    (check-buffers (require-working-root))
-    (start-operation "Save World"
-      (lambda () (check-id (ctl '("save"))))
-      (lambda (id)
-        (setf *saved-id* id)
-        (format nil "Saved ~A. Start a trial to use it in a fresh session." id)))))
+    ;; The host's default running generation can belong to a different
+    ;; session of the same user. Pin the parent checked by this image.
+    (let ((base (generation-id)))
+      (check-buffers (require-working-root))
+      (start-operation "Save World"
+        (lambda () (check-id (ctl (list "save" "--base" base))))
+        (lambda (id)
+          (setf *saved-id* id)
+          (format nil "Saved ~A. Start a trial to use it in a fresh session." id))))))
 
 (defun request-switch (operation id)
   (let* ((args (if id (list operation (check-id id)) (list operation)))
