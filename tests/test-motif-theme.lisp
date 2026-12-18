@@ -155,7 +155,15 @@ open(sys.argv[2], 'wb').write(png)"
                    node
                    (some #'find-control (generix.ui:ui-active-children node)))))
       (let* ((group (or (find-control root) (error "Missing theme selector in Settings")))
+             (scroll (generix.settings::studio-settings-scroll app))
              (index (position name (generix.ui::radio-options group))))
+        ;; Input & Power sits above the theme selector. Reveal its rows before
+        ;; sending real pointer input so the click cannot hit the Front Panel.
+        (incf (generix.ui:ui-scroll-y scroll)
+              (- (generix.ui:ui-y group) (generix.ui:ui-y scroll) 32))
+        (pump session 2)
+        (assert (eq group (generix.ui:ui-hit-test root (+ (generix.ui:ui-x group) 10)
+                                                   (+ (generix.ui:ui-y group) (* 22 index) 10))))
         (hal-inject-pointer-motion backend
           (float (+ (surface-entry-x entry) (generix.ui:ui-draw-x group root) 10) 1f0)
           (float (+ (surface-entry-y entry) (generix.ui:ui-draw-y group root) (* 22 index) 10) 1f0))
