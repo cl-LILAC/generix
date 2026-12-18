@@ -195,6 +195,8 @@
    (template   :initform "shell"      :accessor add-dialog-template)
    (place-mode :initform :current-tab :accessor add-dialog-place-mode)
    (endpoint   :initform nil          :accessor add-dialog-endpoint)
+   (daemon     :initform nil          :accessor add-dialog-daemon)
+   (revision   :initform nil          :accessor add-dialog-revision)
    (space      :initform nil          :accessor add-dialog-space)
    (tab        :initform nil          :accessor add-dialog-tab)
    (pane       :initform nil          :accessor add-dialog-pane)
@@ -202,9 +204,11 @@
   (:documentation "Add Space / Tab / Shell-or-Agent dialog for Side2."))
 
 (defun %add-dialog-sync-host-targets (panel)
-  "Keep PANEL's space, tab & pane aligned with its currently selected endpoint."
+  "Capture the destination on open or an explicit change of host."
   (let* ((ep (add-dialog-endpoint panel))
          (daemon (and ep (endpoint-daemon ep))))
+    (setf (add-dialog-daemon panel) daemon
+          (add-dialog-revision panel) (and daemon (side2-daemon-workspace-rev daemon)))
     (cond
       ((not (and daemon (side2-daemon-live-p daemon)))
        (setf (add-dialog-space panel) nil
@@ -232,14 +236,20 @@
                  (and tb (or (side2-tab-active-pane tb)
                              (first (side2-tab-panes tb)))))))))))
 
+(defun %add-dialog-current-p (panel)
+  (let ((daemon (add-dialog-daemon panel))
+        (ep (add-dialog-endpoint panel)))
+    (and ep daemon (eq daemon (endpoint-daemon ep)) (side2-daemon-live-p daemon)
+         (eql (add-dialog-revision panel) (side2-daemon-workspace-rev daemon))
+         (every (lambda (obj) (or (null obj) (side2-object-current-p obj)))
+                (list (add-dialog-space panel) (add-dialog-tab panel) (add-dialog-pane panel))))))
+
 (defun %refresh-add-dialog-ui (app &optional error-text)
   (let ((panel (widget app :side2-add-dialog)))
     (when (and panel (ui-visible-p panel))
-      (%add-dialog-sync-host-targets panel)
       (let* ((eps (%live-side2-endpoints))
-             (ep (or (and (member (add-dialog-endpoint panel) eps :test #'eq)
-                          (add-dialog-endpoint panel))
-                     (setf (add-dialog-endpoint panel) (first eps))))
+             (ep (add-dialog-endpoint panel))
+             (current (%add-dialog-current-p panel))
              (kind (add-dialog-kind panel))
              (tpl (add-dialog-template panel))
              (sp (add-dialog-space panel))
@@ -249,9 +259,7 @@
                               (or (side2-cl-endpoint-p ep)
                                   (and (side2-tab-editable-p tb)
                                        (< (length (side2-tab-nodes tb)) 64)))))
-             (mode (if (and (eq kind :shell) (not can-append))
-                       (setf (add-dialog-place-mode panel) :new-tab)
-                       (add-dialog-place-mode panel)))
+             (mode (add-dialog-place-mode panel))
              (host-row (widget app :side2-add-host-row))
              (host-btn (widget app :side2-add-host-btn))
              (place-row (widget app :side2-add-place-row))
@@ -320,6 +328,7 @@
                      (cond
                        ((and (stringp error-text) (plusp (length error-text))) error-text)
                        ((add-dialog-busy-p panel) "Creating on side2d...")
+                       ((not current) "Workspace changed. Reopen Add to verify the target.")
                        ((null ep) "Connect to a side2d host first.")
                        ((eq kind :space)
                         (format nil "Creates Space + starter ~A tab via SpaceCreate / TabCreate" tpl))
@@ -337,8 +346,8 @@
                      86)))
         (when submit
           (set-enabled submit
-                       (and (not (add-dialog-busy-p panel))
-                            (not (null ep))
+                       (and current (not (add-dialog-busy-p panel))
+                            (or (not (eq kind :shell)) (not (eq mode :current-tab)) can-append)
                             (or (eq kind :space) (not (null sp))))))
         (ui-invalidate panel :layout t)))))
 
@@ -554,7 +563,9 @@
   (let* ((app (%resolve-mc-app target))
          (panel (and app (widget app :side2-add-dialog))))
     (when (and panel (ui-visible-p panel) (not (add-dialog-busy-p panel)))
-      (%add-dialog-sync-host-targets panel)
+      (unless (%add-dialog-current-p panel)
+        (%refresh-add-dialog-ui app "Workspace changed. Reopen Add to verify the target.")
+        (return-from side2-commit-add-dialog nil))
       (let* ((ep (add-dialog-endpoint panel))
              (kind (add-dialog-kind panel))
              (tpl (add-dialog-template panel))
@@ -634,6 +645,8 @@
                                     tb (side2-object-current-p tb)
                                     (or (side2-cl-endpoint-p ep)
                                         (side2-tab-editable-p tb)))))
+               (when (and (eq mode :current-tab) (not can-append))
+                 (return-from side2-commit-add-dialog (fail "Current tab unavailable.")))
                (setf (add-dialog-busy-p panel) t)
                (%refresh-add-dialog-ui app)
                (if can-append
@@ -667,6 +680,7 @@
 
 (defclass side2-delete-dialog-panel (side2-dialog-panel)
   ((kind     :initform :shell :accessor delete-dialog-kind)
+   (revision :initform nil    :accessor delete-dialog-revision)
    (terminal :initform nil    :accessor delete-dialog-terminal)
    (tab      :initform nil    :accessor delete-dialog-tab)
    (space    :initform nil    :accessor delete-dialog-space)
@@ -698,13 +712,7 @@
              (shell-ok (and term del-avail))
              (tab-ok (and tab (side2-layout-available-p)))
              (space-ok (and sp del-avail)))
-        ;; Fall back to an available target kind if the previously selected one disappeared
-        (unless (case kind
-                  (:shell shell-ok)
-                  (:tab tab-ok)
-                  (:space space-ok))
-          (setf kind (cond (shell-ok :shell) (tab-ok :tab) (space-ok :space) (t kind))
-                (delete-dialog-kind panel) kind))
+        ;; Never turn a pending shell deletion into a tab or space deletion.
         (%set-btn-selected (widget app :side2-delete-kind-shell) (eq kind :shell))
         (%set-btn-selected (widget app :side2-delete-kind-tab) (eq kind :tab))
         (%set-btn-selected (widget app :side2-delete-kind-space) (eq kind :space))
@@ -827,14 +835,15 @@ NEVER deletes anything until the user confirms via SIDE2-CONFIRM-DELETE-DIALOG."
         (when panel
           (%close-other-side2-overlays app :except :delete)
           (multiple-value-bind (_ep _daemon space tab _pane term) (%resolve-context-for-app app)
-            (declare (ignore _ep _daemon _pane))
+            (declare (ignore _ep _pane))
             (let* ((lt (layout-target app))
                    (default-kind (or kind
                                      (typecase lt
                                        (side2-space :space)
                                        (side2-tab :tab)
                                        (otherwise (cond (term :shell) (tab :tab) (space :space) (t :shell)))))))
-              (setf (delete-dialog-terminal panel) term
+              (setf (delete-dialog-revision panel) (and _daemon (side2-daemon-workspace-rev _daemon))
+                    (delete-dialog-terminal panel) term
                     (delete-dialog-tab panel) tab
                     (delete-dialog-space panel) space
                     (delete-dialog-kind panel) default-kind
@@ -889,6 +898,12 @@ NEVER deletes anything until the user confirms via SIDE2-CONFIRM-DELETE-DIALOG."
                    (refresh app)
                    (%dialog-root-repair app)
                    t))
+          (let ((object (ecase kind (:shell term) (:tab tab) (:space sp))))
+            (unless (and (%delete-target-alive-p object)
+                         (eql (delete-dialog-revision panel)
+                              (side2-daemon-workspace-rev (side2-object-daemon object))))
+              (return-from side2-confirm-delete-dialog
+                (fail "Workspace changed. Reopen Delete to verify the target."))))
           (ecase kind
             (:shell
              (unless (%delete-target-alive-p term)

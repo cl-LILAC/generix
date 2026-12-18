@@ -365,7 +365,7 @@
 (defmethod render-inspection ((obj command-descriptor) (body item-list))
   (show-rows body
     (list (format nil "Command   ~A" (command-name obj))
-          (format nil "Keybinding   ~A" (or (command-keybinding-hint obj) "-"))
+          (format nil "Keybinding   ~A" (or (where-is-chord (command-name obj) :keymaps '(:global-wm) :arg nil) "-"))
           (format nil "Arguments   ~S" (command-arg-specs obj)) (command-documentation obj)
           (edit-source-item obj))))
 
@@ -504,7 +504,10 @@
 
 (defun inspector-welcome (body)
   (show-rows body
-    (list "No object selected." "Right-click a presentation or use Super+? to probe a window."
+    (list "No object selected."
+          (format nil "Right-click a presentation~@[ or use ~A to probe a window~]."
+                  (where-is-chord 'generix.session:toggle-inspection-mode
+                                  :keymaps '(:global-wm) :arg nil))
           (format nil "~D protocols   ~D apps   ~D commands   ~D settings   ~D keymaps   ~D themes"
                   (length (list-protocols)) (length (list-applications)) (length (list-commands))
                   (length (list-settings)) (length (list-keymaps)) (length (list-themes))))))
@@ -587,7 +590,8 @@
                  (item (format nil "~S = ~S   (by ~S)" (setting-name s) (setting-value (setting-name s))
                                (setting-modified-by s)) s 'desktop-setting 'inspect-anything)))
     (:commands (loop for c in (list-commands) collect
-                 (item (format nil "~A (~A)   ~A" (command-name c) (or (command-keybinding-hint c) "-")
+                 (item (format nil "~A (~A)   ~A" (command-name c)
+                               (or (where-is-chord (command-name c) :keymaps '(:global-wm) :arg nil) "-")
                                (command-documentation c)) c 'desktop-command 'inspect-anything)))
     (:keymaps (loop for km in (list-keymaps) collect
                 (item (format nil "~A (~D bindings)" (keymap-name km) (hash-table-count (keymap-bindings km)))

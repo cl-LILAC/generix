@@ -830,7 +830,7 @@ Returns the live mission-control-app if available."
       (let* ((cname (command-name cd))
              (args (command-arg-specs cd))
              (argc (length args))
-             (hint (command-keybinding-hint cd))
+             (hint (where-is-chord cname :keymaps '(:global-wm) :arg nil))
              (doc (or (command-documentation cd) "")))
         (when (<= argc 1)
           (push (make-jump-item

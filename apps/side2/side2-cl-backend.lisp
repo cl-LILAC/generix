@@ -548,9 +548,11 @@ Each VIEW-ID maintains independent dirty-row damage tracking."
               (side2-tab-space tab) nil)
         (loop for cp in cpane-list
               for idx from 0
-              do (let* ((pane (%intern daemon 'side2-pane (cons tid idx)))
-                        (kind (%cl-pane-kind-keyword (cl-side2:pane-kind cp)))
+              do (let* ((kind (%cl-pane-kind-keyword (cl-side2:pane-kind cp)))
                         (sid (cl-side2:pane-session-id cp))
+                        ;; A shell can replace another at the same array index.
+                        (pane (%intern daemon 'side2-pane
+                                       (list tid idx kind sid (cl-side2:pane-buffer-id cp))))
                         (term (when (and (eq kind :terminal) (integerp sid) (plusp sid))
                                 (%ensure-terminal daemon sid)))
                         (new-name (or (cl-side2:pane-name cp) "")))

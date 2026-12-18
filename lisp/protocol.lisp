@@ -19,7 +19,7 @@
 (defvar *setting-aliases* (make-hash-table :test #'eq))
 
 (defvar *keymap-generation* 0
-  "Fixnum revision of the live keymaps, defaults and command aliases.")
+  "Fixnum revision of the live keymaps, defaults, command aliases and shortcut preferences.")
 (defvar *where-is-cache* (make-hash-table :test #'eq))
 
 (defun %keymaps-changed ()
@@ -191,7 +191,10 @@
          (presentation-subtypep (presentation-type-supertype desc) super))))))
 
 (defun %register-command (name doc arg-specs keybinding-hint fn source-path)
-  (when (remhash name *command-aliases*) (%keymaps-changed))
+  (let ((previous (gethash name *commands*)))
+    (when (or (remhash name *command-aliases*)
+              (not (equal keybinding-hint (and previous (command-keybinding-hint previous)))))
+      (%keymaps-changed)))
   (setf (gethash name *commands*)
         (make-instance 'command-descriptor
                        :name name
@@ -551,7 +554,10 @@ MODS is an integer modifier bitmask (or :ANY). KEYSYM is an XKB keysym integer o
           (t (< ma mb)))))
 
 (defun %where-is-rows (command arg supplied-p keymaps defaults-p)
-  (let ((preferred nil) (others nil))
+  (let* ((descriptor (gethash command *commands*))
+         (hint (and descriptor (command-keybinding-hint descriptor)))
+         (primary (when (stringp hint) (substitute #\+ #\- hint)))
+         (preferred nil) (others nil))
     (dolist (map keymaps)
       (let ((km (if (typep map 'keymap-descriptor) map (find-keymap map))))
         (when km
@@ -563,7 +569,14 @@ MODS is an integer modifier bitmask (or :ANY). KEYSYM is an XKB keysym integer o
                    (cond ((equal arg (cdr binding)) (push row matches))
                          ((not supplied-p) (push row fallback))))))
              (if defaults-p (keymap-default-bindings km) (keymap-bindings km)))
-            (setf preferred (nconc preferred (sort matches #'%chord-before-p))
+            ;; Only rank exact matches, within this map. A declaration never
+            ;; creates a binding or promotes a different command argument.
+            (setf matches (sort matches #'%chord-before-p))
+            (when (and primary (cdr matches))
+              (let ((row (find primary matches :test #'string-equal
+                               :key (lambda (r) (format-key-chord (second r) (third r))))))
+                (when row (setf matches (cons row (delete row matches :test #'eq))))))
+            (setf preferred (nconc preferred matches)
                   others (nconc others (sort fallback #'%chord-before-p)))))))
     (nconc preferred others)))
 
@@ -591,8 +604,9 @@ MODS is an integer modifier bitmask (or :ANY). KEYSYM is an XKB keysym integer o
   "Return shared read-only (KEYMAP-NAME MODS KEYSYM) rows for COMMAND.
 Explicit ARG restricts results to EQUAL arguments. Omission prefers NIL then
 includes all other arguments. KEYMAPS lists names or descriptors in priority
-order (default :ALL, global WM first). Within each map order by modifiers
-(:ANY last), then keysym. DEFAULTS-P ignores live overrides."
+order (default :ALL, global WM first). Within each map prefer the declared
+chord if it matches COMMAND and ARG. Remaining rows sort by modifiers (:ANY
+last), then keysym. DEFAULTS-P ignores live overrides."
   (where-is-result-rows (%where-is command arg supplied-p keymaps defaults-p)))
 
 (defun where-is-chord (command &key (arg nil supplied-p) (keymaps :all) defaults-p)

@@ -321,7 +321,11 @@ test-ui-toolkit: mock wlroots font
 	$(TEST_SBCL) --load tests/test-ui-toolkit.lisp
 	$(TEST_PREP) && GENERIX_UI_CAPTURE=1 $(TEST_ENV) sbcl --noinform --non-interactive --load tests/test-ui-toolkit.lisp
 
-.PHONY: test-handbook-foundations
+HANDBOOK_DIR ?= ../generix-handbook
+.PHONY: test-handbook-foundations test-handbook
+test-handbook: test-handbook-foundations
+	$(TEST_PREP) && $(TEST_ENV) GENERIX_DIR="$(CURDIR)" "$(HANDBOOK_DIR)/bin/lilac-handbook" integration
+
 test-handbook-foundations:
 	$(TEST_SBCL) --load tests/test-handbook-config.lisp
 	$(TEST_SBCL) --load tests/test-handbook-registry.lisp

@@ -503,7 +503,7 @@ Strictly 0 B GC when SPEC is NIL (already hidden) or OWNER/SPEC are EQ to the la
         (null "")
         (command-descriptor
          (let ((doc (%sanitize-single-line (command-documentation obj)))
-               (kb (command-keybinding-hint obj)))
+               (kb (where-is-chord (command-name obj) :keymaps '(:global-wm) :arg nil)))
            (cond
              ((and (plusp (length doc)) (stringp kb) (plusp (length kb)))
               (format nil "[~A] ~A" kb doc))
